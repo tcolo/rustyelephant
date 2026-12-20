@@ -24,6 +24,12 @@ fn float(d: &Datum) -> f64 {
 
 pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) -> PgResult<Datum> {
     use ScalarFunc as F;
+    if let F::Dt(op) = f {
+        if a.iter().any(|d| d.is_null()) {
+            return Ok(Datum::Null);
+        }
+        return crate::datetime_ops::call(op, &a);
+    }
     // Non-strict functions first
     match f {
         F::Coalesce => return Ok(a.into_iter().find(|d| !d.is_null()).unwrap_or(Datum::Null)),

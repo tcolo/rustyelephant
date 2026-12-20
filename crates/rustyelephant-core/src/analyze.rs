@@ -8,6 +8,7 @@ use crate::ast::{self, Expr, FromItem, JoinKind, Literal, SelectItem, SelectStmt
 use crate::catalog::{Catalog, Table};
 use crate::error::{PgError, PgResult, code};
 use crate::pg_err;
+use crate::datetime_ops::DtOp;
 use crate::plan::*;
 use crate::numeric::Numeric;
 use crate::types::{DataType, Datum, can_coerce, cast_datum, datum_from_text};
@@ -717,6 +718,12 @@ impl<'a> Binder<'a> {
                 let (b, t) = self.bind_expr(expr)?;
                 match op.as_str() {
                     "not" => Ok((BExpr::Not(Box::new(self.coerce_bool(b, &t, "NOT")?)), DataType::Bool)),
+                    "-" | "+" if t == DataType::Interval => {
+                        if op == "+" {
+                            return Ok((b, t));
+                        }
+                        Ok((BExpr::Func { func: ScalarFunc::Dt(DtOp::IntervalNeg), args: vec![b], ty: DataType::Interval }, DataType::Interval))
+                    }
                     "-" | "+" => {
                         let t2 = if t == DataType::Unknown { DataType::Float8 } else { t.clone() };
                         if !t2.is_numeric() {
@@ -918,6 +925,7 @@ impl<'a> Binder<'a> {
                 let r = self.coerce_to_text(r, &rt)?;
                 Ok((BExpr::Concat(Box::new(l), Box::new(r)), DataType::Text))
             }
+            "+" | "-" | "*" | "/" if lt.is_datetime() || rt.is_datetime() => self.bind_datetime_arith(op, l, &lt, r, &rt),
             "+" | "-" | "*" | "/" | "%" | "^" => {
                 let aop = match op {
                     "+" => ArithOp::Add,
@@ -947,6 +955,81 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// Date/time operators (the datetime rows of pg_operator).
+    fn bind_datetime_arith(&mut self, op: &str, l: BExpr, lt: &DataType, r: BExpr, rt: &DataType) -> PgResult<Typed> {
+        use DataType as T;
+        use DtOp::*;
+        let ts = T::Timestamp(None);
+        let tz = T::TimestampTz(None);
+        let iv = T::Interval;
+        let ambiguous = || {
+            PgError::new(code::AMBIGUOUS_FUNCTION, format!("operator is not unique: {} {op} {}", lt.name(), rt.name()))
+                .with_hint("Could not choose a best candidate operator. You might need to add explicit type casts.")
+        };
+        // an unknown literal takes the type that makes the operator unique
+        let (lt2, rt2) = match (lt, rt) {
+            (T::Unknown, T::Unknown) => return Err(ambiguous()),
+            (T::Unknown, o) | (o, T::Unknown) => {
+                let other = match (op, o) {
+                    ("-", _) => o.clone(),
+                    ("+", T::Timestamp(_) | T::TimestampTz(_) | T::Interval) => iv.clone(),
+                    ("*" | "/", T::Interval) => T::Float8,
+                    _ => return Err(ambiguous()),
+                };
+                if matches!(lt, T::Unknown) { (other, rt.clone()) } else { (lt.clone(), other) }
+            }
+            _ => (lt.clone(), rt.clone()),
+        };
+        let kind = |t: &DataType| match t {
+            T::Date => 'D',
+            T::Time(_) => 'T',
+            T::Timestamp(_) => 'S',
+            T::TimestampTz(_) => 'Z',
+            T::Interval => 'I',
+            t if t.is_integer() => 'N',
+            t if t.is_numeric() => 'F',
+            _ => '?',
+        };
+        let (a, b) = (kind(&lt2), kind(&rt2));
+        // (operator, swap operands, left type, right type, result)
+        let pick: Option<(DtOp, bool, DataType, DataType, DataType)> = match (op, a, b) {
+            ("+", 'D', 'N') => Some((DateAddInt, false, T::Date, T::Int4, T::Date)),
+            ("+", 'N', 'D') => Some((DateAddInt, true, T::Date, T::Int4, T::Date)),
+            ("+", 'D', 'I') => Some((DateAddInterval, false, T::Date, iv.clone(), ts.clone())),
+            ("+", 'I', 'D') => Some((DateAddInterval, true, T::Date, iv.clone(), ts.clone())),
+            ("+", 'D', 'T') => Some((DateAddTime, false, T::Date, T::Time(None), ts.clone())),
+            ("+", 'T', 'D') => Some((DateAddTime, true, T::Date, T::Time(None), ts.clone())),
+            ("+", 'S', 'I') => Some((TsAddInterval, false, ts.clone(), iv.clone(), ts.clone())),
+            ("+", 'I', 'S') => Some((TsAddInterval, true, ts.clone(), iv.clone(), ts.clone())),
+            ("+", 'Z', 'I') => Some((TstzAddInterval, false, tz.clone(), iv.clone(), tz.clone())),
+            ("+", 'I', 'Z') => Some((TstzAddInterval, true, tz.clone(), iv.clone(), tz.clone())),
+            ("+", 'T', 'I') => Some((TimeAddInterval, false, T::Time(None), iv.clone(), T::Time(None))),
+            ("+", 'I', 'T') => Some((TimeAddInterval, true, T::Time(None), iv.clone(), T::Time(None))),
+            ("+", 'I', 'I') => Some((IntervalAdd, false, iv.clone(), iv.clone(), iv.clone())),
+            ("-", 'D', 'N') => Some((DateSubInt, false, T::Date, T::Int4, T::Date)),
+            ("-", 'D', 'D') => Some((DateDiff, false, T::Date, T::Date, T::Int4)),
+            ("-", 'D', 'I') => Some((DateSubInterval, false, T::Date, iv.clone(), ts.clone())),
+            ("-", 'S' | 'D', 'S') | ("-", 'S', 'D') => Some((TsDiff, false, ts.clone(), ts.clone(), iv.clone())),
+            ("-", 'Z', 'Z' | 'S' | 'D') | ("-", 'S' | 'D', 'Z') => Some((TstzDiff, false, tz.clone(), tz.clone(), iv.clone())),
+            ("-", 'S', 'I') => Some((TsSubInterval, false, ts.clone(), iv.clone(), ts.clone())),
+            ("-", 'Z', 'I') => Some((TstzSubInterval, false, tz.clone(), iv.clone(), tz.clone())),
+            ("-", 'T', 'T') => Some((TimeDiff, false, T::Time(None), T::Time(None), iv.clone())),
+            ("-", 'T', 'I') => Some((TimeSubInterval, false, T::Time(None), iv.clone(), T::Time(None))),
+            ("-", 'I', 'I') => Some((IntervalSub, false, iv.clone(), iv.clone(), iv.clone())),
+            ("*", 'I', 'N' | 'F') => Some((IntervalMul, false, iv.clone(), T::Float8, iv.clone())),
+            ("*", 'N' | 'F', 'I') => Some((IntervalMul, true, iv.clone(), T::Float8, iv.clone())),
+            ("/", 'I', 'N' | 'F') => Some((IntervalDiv, false, iv.clone(), T::Float8, iv.clone())),
+            _ => None,
+        };
+        let Some((f, swap, want_l, want_r, ty)) = pick else {
+            return Err(op_not_exist(&format!("{} {op} {}", lt.name(), rt.name())));
+        };
+        let (l, lt, r, rt) = if swap { (r, rt.clone(), l, lt.clone()) } else { (l, lt.clone(), r, rt.clone()) };
+        let l = self.coerce(l, &lt, &want_l, false)?;
+        let r = self.coerce(r, &rt, &want_r, false)?;
+        Ok((BExpr::Func { func: ScalarFunc::Dt(f), args: vec![l, r], ty: ty.clone() }, ty))
+    }
+
     /// Resolve the operand types of a comparison operator (oper() + make_op()).
     fn resolve_cmp(&mut self, l: BExpr, lt: &DataType, r: BExpr, rt: &DataType, op: &str) -> PgResult<(BExpr, BExpr)> {
         let target = match (lt, rt) {
@@ -957,6 +1040,10 @@ impl<'a> Binder<'a> {
                 if matches!((a, b), (DataType::Char(_), DataType::Char(_))) { a.clone() } else { DataType::Text }
             }
             (a, b) if a == b => a.clone(),
+            (a, b) if a.datetime_rank().is_some() && b.datetime_rank().is_some() => {
+                if a.datetime_rank() >= b.datetime_rank() { base_type(a) } else { base_type(b) }
+            }
+            (a, b) if a.is_datetime() && a.same_base(b) => base_type(a),
             _ => return Err(op_not_exist(&format!("{} {op} {}", lt.name(), rt.name()))),
         };
         // char(n) compared with char(m): compare as text without trailing blanks
@@ -1012,7 +1099,12 @@ impl<'a> Binder<'a> {
     // Functions and aggregates
     // ------------------------------------------------------------------
 
-    fn bind_func(&mut self, name: &str, args: &[Expr], star: bool, distinct: bool, filter: Option<&Expr>) -> PgResult<Typed> {
+    fn bind_func(&mut self, qualified: &str, args: &[Expr], star: bool, distinct: bool, filter: Option<&Expr>) -> PgResult<Typed> {
+        let name = qualified.strip_prefix("pg_catalog.").unwrap_or(qualified);
+        self.bind_func_named(name, qualified, args, star, distinct, filter)
+    }
+
+    fn bind_func_named(&mut self, name: &str, display: &str, args: &[Expr], star: bool, distinct: bool, filter: Option<&Expr>) -> PgResult<Typed> {
         if let Some(agg) = agg_by_name(name, star, args.len()) {
             return self.bind_agg(agg, name, args, distinct, filter);
         }
@@ -1029,12 +1121,18 @@ impl<'a> Binder<'a> {
         for a in args {
             bound.push(self.bind_expr(a)?);
         }
-        let types: Vec<DataType> = bound.iter().map(|(_, t)| t.clone()).collect();
         use ScalarFunc as F;
         let text = DataType::Text;
         let int4 = DataType::Int4;
         let f8 = DataType::Float8;
         let num = DataType::Numeric(None);
+
+        if let Some(r) = self.bind_datetime_func(name, &mut bound).map_err(|e| {
+            if display != name { PgError { message: e.message.replace(&format!("function {name}("), &format!("function {display}(")), ..e } } else { e }
+        })? {
+            return Ok(r);
+        }
+        let types: Vec<DataType> = bound.iter().map(|(_, t)| t.clone()).collect();
 
         // pg_typeof is resolved at parse time
         if name == "pg_typeof" && bound.len() == 1 {
@@ -1144,6 +1242,116 @@ impl<'a> Binder<'a> {
         Ok((BExpr::Func { func, args: out, ty: ty.clone() }, ty))
     }
 
+    /// Date/time functions; None if `name` is not one of them.
+    fn bind_datetime_func(&mut self, name: &str, args: &mut Vec<Typed>) -> PgResult<Option<Typed>> {
+        use DataType as T;
+        use DtOp::*;
+        let types: Vec<DataType> = args.iter().map(|(_, t)| t.clone()).collect();
+        let n = args.len();
+        let kind = |t: &DataType| -> Option<u8> {
+            Some(match t {
+                T::Date => 0,
+                T::Time(_) => 1,
+                T::Timestamp(_) => 2,
+                T::TimestampTz(_) | T::Unknown => 3,
+                T::Interval => 4,
+                _ => return None,
+            })
+        };
+        let typed_kind = |t: &DataType| match t {
+            T::Date => T::Date,
+            T::Time(_) => T::Time(None),
+            T::Timestamp(_) => T::Timestamp(None),
+            T::Interval => T::Interval,
+            _ => T::TimestampTz(None),
+        };
+        let ts = T::Timestamp(None);
+        let tz = T::TimestampTz(None);
+        let (f, want, ty): (DtOp, Vec<DataType>, DataType) = match (name, n) {
+            ("now" | "transaction_timestamp", 0) | ("current_timestamp", 0) => (Now, vec![], tz.clone()),
+            ("statement_timestamp", 0) => (StatementTimestamp, vec![], tz.clone()),
+            ("clock_timestamp", 0) => (ClockTimestamp, vec![], tz.clone()),
+            ("current_date", 0) => (CurrentDate, vec![], T::Date),
+            // current_time is time with time zone in PostgreSQL; plain time here
+            ("current_time" | "localtime", 0) => (LocalTime, vec![], T::Time(None)),
+            ("localtimestamp", 0) => (LocalTimestamp, vec![], ts.clone()),
+            ("extract" | "date_part", 2) => {
+                let k = kind(&types[1]).ok_or_else(|| func_not_exist(name, &types))?;
+                let op = if name == "extract" { Extract(k) } else { DatePart(k) };
+                let ty = if name == "extract" { T::Numeric(None) } else { T::Float8 };
+                (op, vec![T::Text, typed_kind(&types[1])], ty)
+            }
+            ("date_trunc", 2) => match kind(&types[1]) {
+                Some(2) => (DateTrunc(2), vec![T::Text, ts.clone()], ts.clone()),
+                Some(4) => (DateTrunc(4), vec![T::Text, T::Interval], T::Interval),
+                Some(0 | 3) => (DateTrunc(3), vec![T::Text, tz.clone()], tz.clone()),
+                _ => return Err(func_not_exist(name, &types)),
+            },
+            ("date_trunc", 3) => (DateTruncZone, vec![T::Text, tz.clone(), T::Text], tz.clone()),
+            ("age", 1) => match kind(&types[0]) {
+                Some(2 | 0) => (Age1, vec![ts.clone()], T::Interval),
+                Some(3) => (AgeTz1, vec![tz.clone()], T::Interval),
+                _ => return Err(func_not_exist(name, &types)),
+            },
+            ("age", 2) => {
+                if matches!(types[0], T::TimestampTz(_)) || matches!(types[1], T::TimestampTz(_)) || (types[0] == T::Unknown && types[1] == T::Unknown) {
+                    (AgeTz2, vec![tz.clone(), tz.clone()], T::Interval)
+                } else {
+                    (Age2, vec![ts.clone(), ts.clone()], T::Interval)
+                }
+            }
+            ("make_date", 3) => (MakeDate, vec![T::Int4; 3], T::Date),
+            ("make_time", 3) => (MakeTime, vec![T::Int4, T::Int4, T::Float8], T::Time(None)),
+            ("make_timestamp", 6) => (MakeTimestamp, vec![T::Int4, T::Int4, T::Int4, T::Int4, T::Int4, T::Float8], ts.clone()),
+            ("make_timestamptz", 6 | 7) => {
+                let mut w = vec![T::Int4, T::Int4, T::Int4, T::Int4, T::Int4, T::Float8];
+                if n == 7 {
+                    w.push(T::Text);
+                }
+                (MakeTimestampTz, w, tz.clone())
+            }
+            ("make_interval", 0..=7) => {
+                let w = [T::Int4, T::Int4, T::Int4, T::Int4, T::Int4, T::Int4, T::Float8];
+                (MakeInterval, w[..n].to_vec(), T::Interval)
+            }
+            ("justify_days", 1) => (JustifyDays, vec![T::Interval], T::Interval),
+            ("justify_hours", 1) => (JustifyHours, vec![T::Interval], T::Interval),
+            ("justify_interval", 1) => (JustifyInterval, vec![T::Interval], T::Interval),
+            ("isfinite", 1) => {
+                let k = kind(&types[0]).ok_or_else(|| func_not_exist(name, &types))?;
+                (IsFinite(k), vec![typed_kind(&types[0])], T::Bool)
+            }
+            ("timezone", 2) => {
+                let interval_zone = types[0] == T::Interval;
+                match (kind(&types[1]), interval_zone) {
+                    (Some(2), false) => (AtTimeZone(0), vec![T::Text, ts.clone()], tz.clone()),
+                    (Some(2), true) => (AtTimeZone(2), vec![T::Interval, ts.clone()], tz.clone()),
+                    (Some(0 | 3), false) => (AtTimeZone(1), vec![T::Text, tz.clone()], ts.clone()),
+                    (Some(0 | 3), true) => (AtTimeZone(3), vec![T::Interval, tz.clone()], ts.clone()),
+                    _ => return Err(func_not_exist(name, &types)),
+                }
+            }
+            ("to_char", 2) => match kind(&types[0]) {
+                Some(2) => (ToChar(2), vec![ts.clone(), T::Text], T::Text),
+                Some(0 | 3) if types[0] != T::Unknown => (ToChar(3), vec![tz.clone(), T::Text], T::Text),
+                Some(4) => (ToChar(4), vec![T::Interval, T::Text], T::Text),
+                _ => return Ok(None),
+            },
+            ("to_timestamp", 1) => (ToTimestampEpoch, vec![T::Float8], tz.clone()),
+            ("to_timestamp", 2) => (ToTimestampFmt, vec![T::Text, T::Text], tz.clone()),
+            ("to_date", 2) => (ToDate, vec![T::Text, T::Text], T::Date),
+            _ => return Ok(None),
+        };
+        let mut out = Vec::new();
+        for ((b, t), w) in std::mem::take(args).into_iter().zip(want.iter()) {
+            if !can_coerce(&t, w, false) {
+                return Err(func_not_exist(name, &types));
+            }
+            out.push(self.coerce(b, &t, w, false)?);
+        }
+        Ok(Some((BExpr::Func { func: ScalarFunc::Dt(f), args: out, ty: ty.clone() }, ty)))
+    }
+
     fn bind_agg(&mut self, func: AggFunc, name: &str, args: &[Expr], distinct: bool, filter: Option<&Expr>) -> PgResult<Typed> {
         match self.scope().mode {
             Mode::NoAgg(what) => {
@@ -1196,9 +1404,11 @@ impl<'a> Binder<'a> {
                 DataType::Int2 | DataType::Int4 => (DataType::Int8, vec![arg_type.clone()]),
                 DataType::Int8 | DataType::Numeric(_) => (DataType::Numeric(None), vec![arg_type.clone()]),
                 DataType::Float4 | DataType::Float8 | DataType::Unknown => (DataType::Float8, vec![DataType::Float8]),
+                DataType::Interval => (DataType::Interval, vec![DataType::Interval]),
                 _ => return Err(func_not_exist(name, &types)),
             },
             AggFunc::Avg => match &arg_type {
+                DataType::Interval => (DataType::Interval, vec![DataType::Interval]),
                 t if t.is_integer() || t.is_decimal() => (DataType::Numeric(None), vec![arg_type.clone()]),
                 DataType::Float4 | DataType::Float8 | DataType::Unknown => (DataType::Float8, vec![DataType::Float8]),
                 _ => return Err(func_not_exist(name, &types)),
@@ -1328,6 +1538,16 @@ fn bind_literal(l: &Literal) -> Typed {
     }
 }
 
+/// The type without typmods (timestamp(3) -> timestamp).
+fn base_type(t: &DataType) -> DataType {
+    match t {
+        DataType::Time(_) => DataType::Time(None),
+        DataType::Timestamp(_) => DataType::Timestamp(None),
+        DataType::TimestampTz(_) => DataType::TimestampTz(None),
+        other => other.clone(),
+    }
+}
+
 /// select_common_type() from parse_coerce.c, simplified.
 pub fn select_common_type(types: &[DataType], context: &str) -> PgResult<DataType> {
     let known: Vec<&DataType> = types.iter().filter(|t| **t != DataType::Unknown).collect();
@@ -1339,6 +1559,10 @@ pub fn select_common_type(types: &[DataType], context: &str) -> PgResult<DataTyp
         }
         if t.is_numeric() && result.is_numeric() {
             result = DataType::numeric_common(&result, t);
+        } else if let (Some(a), Some(b)) = (result.datetime_rank(), t.datetime_rank()) {
+            result = if a >= b { base_type(&result) } else { base_type(t) };
+        } else if result.is_datetime() && result.same_base(t) {
+            result = base_type(&result);
         } else if t.is_string() && result.is_string() {
             result = DataType::Text;
         } else {
@@ -1467,7 +1691,7 @@ fn figure_colname(e: &Expr) -> String {
 fn figure_colname_internal(e: &Expr) -> (Option<String>, u8) {
     match e {
         Expr::ColumnRef(parts) => (parts.last().cloned(), 2),
-        Expr::Func { name, .. } => (Some(name.clone()), 2),
+        Expr::Func { name, .. } => (Some(name.strip_prefix("pg_catalog.").unwrap_or(name).to_string()), 2),
         Expr::Cast { expr, type_name } => {
             let (n, strength) = figure_colname_internal(expr);
             if strength <= 1

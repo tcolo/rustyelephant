@@ -73,7 +73,7 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **Expressions:** CASE, CAST and `::`, BETWEEN, IN, LIKE/ILIKE, IS [NOT] DISTINCT FROM, IS TRUE/UNKNOWN, three-valued logic, `E''` and `$$` strings, and `--` and nested `/* */` comments.
 - **Aggregates:** count (including `count(DISTINCT)`), sum, avg, min, max, bool_and/or and string_agg, all with FILTER.
 - **Functions:** about 45 built-ins, covering string, math and session functions plus `pg_typeof`.
-- **Types:** bool, int2/4/8, float4/8, **numeric** (arbitrary precision with PostgreSQL's scale rules, `select_div_scale`, NaN/±Infinity and `numeric(p,s)`), text, `varchar(n)` and `char(n)`. Unknown-literal and parameter type resolution work as in PostgreSQL.
+- **Types:** bool, int2/4/8, float4/8, **numeric** (arbitrary precision with PostgreSQL's scale rules, `select_div_scale`, NaN/±Infinity and `numeric(p,s)`), text, `varchar(n)` and `char(n)`, plus date/time types (below). Unknown-literal and parameter type resolution work as in PostgreSQL.
 - **DDL/DML:** CREATE TABLE (PRIMARY KEY, UNIQUE, NOT NULL, DEFAULT, serial), DROP and TRUNCATE, and `CREATE [UNIQUE] INDEX` / `DROP INDEX`. INSERT supports VALUES, SELECT and DEFAULT VALUES, and INSERT, UPDATE and DELETE all support RETURNING. Constraint errors carry PostgreSQL's messages and DETAIL lines.
 - **Transactions:** BEGIN, COMMIT and ROLLBACK at repeatable read, the aborted-transaction state (25P02), and implicit transactions for multi-statement queries. Statements outside a block retry with a fresh snapshot after a conflict, which gives them read committed behavior. Also CHECKPOINT, DEALLOCATE and DISCARD.
 - **Protocol:** simple and extended query, text and binary formats (including binary numeric), typed or inferred parameters, NOTICE/WARNING messages, SQLSTATE plus detail, hint and syntax-error position, and SET/SHOW.
@@ -115,6 +115,35 @@ With secondary indexes on the same table size:
 | update by email | 36 ms | 0.6 ms |
 | `city = …`, 100 matching rows | 42 ms | 1.1 ms |
 
+## Date and time
+
+`date`, `time(p)`, `timestamp(p)`, `timestamptz(p)` and `interval` use PostgreSQL's
+representations: days and microseconds since 2000-01-01, and intervals as separate
+months, days and microseconds. Binary wire format matches, so drivers can use it.
+
+- **Input and output:** ISO, `MDY`, month names, AM/PM, BC, `infinity`, `epoch`,
+  `allballs`, time zone names and offsets, and intervals in PostgreSQL syntax,
+  ISO 8601 (`P1Y2M`), `@ … ago` and SQL qualifiers (`interval '1 day 02:03' hour to minute`).
+  Output follows `DateStyle = ISO` and `IntervalStyle = postgres`.
+- **Time zones:** read from the system tzdata (TZif files plus POSIX rules for
+  dates past the table), so DST gaps and overlaps resolve as in PostgreSQL.
+  `SET TimeZone`, `SET TIME ZONE 2` and the client's `TimeZone` startup
+  parameter all work.
+- **Operators** follow PostgreSQL's operator table, including its unknown-literal
+  rules (`date + '1'` fails with "operator is not unique", as it does in
+  PostgreSQL). Intervals are added month first, then day, then time, with DST
+  taken into account for timestamptz.
+- **Functions:** `now()` and the `current_*` / `localtime*` values (fixed per
+  transaction), `clock_timestamp`, `extract` / `date_part` (numeric results,
+  every field), `date_trunc` (with an optional zone), `age`, `justify_*`,
+  `make_date/time/timestamp/timestamptz/interval`, `isfinite`, `AT TIME ZONE`,
+  `to_char`, `to_timestamp` and `to_date`.
+- Datetime columns can be keys, secondary indexes, sorted, grouped, aggregated
+  (`min`, `max`, `sum` and `avg` of interval), and survive crash recovery.
+
+Not yet: `timetz` (so `current_time` returns `time`), DateStyle other than ISO,
+IntervalStyle other than postgres, and set-returning functions such as `generate_series`.
+
 ## Testing
 
 ```
@@ -131,9 +160,10 @@ restart with a small page budget.
 `tests/compat` runs each `.sql` file through `psql -a` against a reference
 PostgreSQL (`REF_PORT`, default 5433) and against rustyelephant (`OXIDE_PORT`,
 default 5440), then diffs the output. Both files currently produce output
-identical to PostgreSQL 16. The comparison ignores error cursor positions,
-because only syntax errors report them so far. The psycopg check (22 cases)
-covers parameters, binary results, prepared statements, SQLSTATE-mapped
+identical to PostgreSQL 16; `datetime.sql` runs under UTC, Europe/Madrid,
+America/New_York, Asia/Kolkata and a numeric offset. The comparison ignores error cursor positions,
+because only syntax errors report them so far. The psycopg check (29 cases)
+covers parameters, binary results (including dates, timestamps and intervals), prepared statements, SQLSTATE-mapped
 exceptions and transaction status.
 
 ## Known gaps (next milestones)
@@ -141,5 +171,5 @@ exceptions and transaction status.
 - **Storage:** see the OrioleDB gaps above. Data files use rustyelephant's own format, not PostgreSQL's heap.
 - **Planner:** no cost model; plans are chosen by rule. There are no hash or merge joins, statistics, bitmap or index-only scans, or ORDER BY through an index. EXPLAIN shows plan shapes without costs.
 - **Indexes:** btree on plain columns only. Not yet: expression, partial, INCLUDE or concurrent builds, and ALTER TABLE ADD CONSTRAINT.
-- **Not implemented yet:** date/time, arrays, JSON, bytea and other types; WITH/CTEs, window functions, ALTER, indexes, views, sequences as objects, COPY, `pg_catalog` (so psql's `\d` doesn't work), and password authentication.
+- **Not implemented yet:** timetz, arrays, JSON, bytea and other types; set-returning functions; WITH/CTEs, window functions, ALTER, views, sequences as objects, COPY, `pg_catalog` (so psql's `\d` doesn't work), and password authentication.
 - **Numeric details:** `sqrt`, `exp`, `ln` and `^` with numeric arguments compute in float8.

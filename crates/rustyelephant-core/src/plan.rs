@@ -49,6 +49,8 @@ pub enum ScalarFunc {
     NullIf,
     Concat,
     ConcatWs,
+    /// date/time operators and functions
+    Dt(crate::datetime_ops::DtOp),
     Substr,
     Btrim,
     Ltrim,

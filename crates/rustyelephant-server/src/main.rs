@@ -51,8 +51,15 @@ struct Backend {
 impl Backend {
     fn session<C: ClientInfo>(&self, client: &C) -> Arc<ConnSession> {
         let user = client.metadata().get(METADATA_USER).cloned().unwrap_or_else(|| "postgres".into());
+        let tz = client.metadata().iter().find(|(k, _)| k.eq_ignore_ascii_case("timezone")).map(|(_, v)| v.clone());
         let db = self.db.clone();
-        client.session_extensions().get_or_insert_with(move || ConnSession(Mutex::new(Session::new(db, &user))))
+        client.session_extensions().get_or_insert_with(move || {
+            let mut s = Session::new(db, &user);
+            if let Some(tz) = tz {
+                s.set_startup_param("timezone", &tz);
+            }
+            ConnSession(Mutex::new(s))
+        })
     }
 }
 
@@ -75,6 +82,9 @@ impl StartupHandler for Backend {
             client.set_pid_and_secret_key(pid, key);
             let mut params = DefaultServerParameterProvider::default();
             params.server_version = "17.0 (rustyelephant 0.1.0)".to_string();
+            params.time_zone = self.db.default_timezone.lock().unwrap().clone();
+            params.date_style = "ISO, MDY".into();
+            params.interval_style = "postgres".into();
             finish_authentication(client, &params).await?;
         }
         Ok(())
@@ -102,6 +112,11 @@ fn hint_from_type(t: &Option<Type>) -> Option<DataType> {
         Type::TEXT => DataType::Text,
         Type::VARCHAR => DataType::Varchar(None),
         Type::BPCHAR => DataType::Char(1),
+        Type::DATE => DataType::Date,
+        Type::TIME => DataType::Time(None),
+        Type::TIMESTAMP => DataType::Timestamp(None),
+        Type::TIMESTAMPTZ => DataType::TimestampTz(None),
+        Type::INTERVAL => DataType::Interval,
         _ => return None,
     })
 }
@@ -155,6 +170,59 @@ impl ToSqlText for NumericWire {
     }
 }
 
+/// Pre-encoded binary value (date/time types: PostgreSQL's send format).
+#[derive(Debug)]
+struct RawWire(Vec<u8>);
+
+impl ToSql for RawWire {
+    fn to_sql(&self, _ty: &Type, out: &mut BytesMut) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        out.put_slice(&self.0);
+        Ok(IsNull::No)
+    }
+    fn accepts(_ty: &Type) -> bool {
+        true
+    }
+    to_sql_checked!();
+}
+
+impl ToSqlText for RawWire {
+    fn to_sql_text(&self, _ty: &Type, out: &mut BytesMut, _o: &FormatOptions) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        out.put_slice(&self.0);
+        Ok(IsNull::No)
+    }
+}
+
+/// date_send / time_send / timestamp_send / interval_send
+fn datetime_send(d: &Datum) -> Option<Vec<u8>> {
+    Some(match d {
+        Datum::Date(v) => v.to_be_bytes().to_vec(),
+        Datum::Time(v) | Datum::Timestamp(v) | Datum::TimestampTz(v) => v.to_be_bytes().to_vec(),
+        Datum::Interval(v) => {
+            let mut b = v.micros.to_be_bytes().to_vec();
+            b.extend_from_slice(&v.days.to_be_bytes());
+            b.extend_from_slice(&v.months.to_be_bytes());
+            b
+        }
+        _ => return None,
+    })
+}
+
+fn datetime_recv(dt: &DataType, b: &[u8]) -> Option<Datum> {
+    let i64be = |x: &[u8]| x.get(..8).map(|y| i64::from_be_bytes(y.try_into().unwrap()));
+    Some(match dt {
+        DataType::Date => Datum::Date(i32::from_be_bytes(b.get(..4)?.try_into().ok()?)),
+        DataType::Time(_) => Datum::Time(i64be(b)?),
+        DataType::Timestamp(_) => Datum::Timestamp(i64be(b)?),
+        DataType::TimestampTz(_) => Datum::TimestampTz(i64be(b)?),
+        DataType::Interval => Datum::Interval(rustyelephant_core::datetime::Interval {
+            micros: i64be(b)?,
+            days: i32::from_be_bytes(b.get(8..12)?.try_into().ok()?),
+            months: i32::from_be_bytes(b.get(12..16)?.try_into().ok()?),
+        }),
+        _ => return None,
+    })
+}
+
 fn numeric_recv(b: &[u8]) -> Option<Numeric> {
     if b.len() < 8 {
         return None;
@@ -194,6 +262,7 @@ fn encode_rows(fields: Arc<Vec<FieldInfo>>, rows: Vec<Vec<Datum>>) -> PgWireResu
                 Datum::Float8(v) => encoder.encode_field_with_type_and_format(v, &ty, FieldFormat::Binary, &opts)?,
                 Datum::Numeric(n) => encoder.encode_field_with_type_and_format(&NumericWire(n.clone()), &ty, FieldFormat::Binary, &opts)?,
                 Datum::Text(v) => encoder.encode_field_with_type_and_format(v, &ty, FieldFormat::Binary, &opts)?,
+                other => encoder.encode_field_with_type_and_format(&RawWire(datetime_send(other).unwrap_or_default()), &ty, FieldFormat::Binary, &opts)?,
             }
         }
         out.push(Ok(encoder.take_row()));
@@ -255,9 +324,12 @@ impl SimpleQueryHandler for Backend {
         let sess = self.session(client);
         let q = query.to_string();
         // statements may block on row locks: run them off the async workers
-        let results = tokio::task::spawn_blocking(move || sess.0.lock().unwrap().execute_sql(&q))
+        let s2 = sess.clone();
+        let results = tokio::task::spawn_blocking(move || s2.0.lock().unwrap().execute_sql(&q))
             .await
             .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
+        // text output of timestamptz depends on the session's TimeZone
+        rustyelephant_core::datetime::set_ctx(sess.0.lock().unwrap().datetime_ctx());
         let mut out = Vec::new();
         for r in results {
             match r {
@@ -311,6 +383,14 @@ fn decode_params(portal: &Portal<Statement>, types: &[DataType]) -> PgWireResult
             DataType::Int8 => portal.parameter::<i64>(i, &ty)?.map(Datum::Int8),
             DataType::Float4 => portal.parameter::<f32>(i, &ty)?.map(Datum::Float4),
             DataType::Float8 => portal.parameter::<f64>(i, &ty)?.map(Datum::Float8),
+            DataType::Date | DataType::Time(_) | DataType::Timestamp(_) | DataType::TimestampTz(_) | DataType::Interval
+                if portal.parameter_format.format_for(i) == FieldFormat::Binary =>
+            {
+                match portal.parameters.get(i).cloned().flatten() {
+                    None => None,
+                    Some(b) => Some(datetime_recv(&dt, &b).ok_or_else(|| user_error(PgError::new("22P03", "invalid binary date/time parameter")))?),
+                }
+            }
             DataType::Numeric(_) if portal.parameter_format.format_for(i) == FieldFormat::Binary => {
                 match portal.parameters.get(i).cloned().flatten() {
                     None => None,
@@ -357,11 +437,14 @@ impl ExtendedQueryHandler for Backend {
                 Err(e) => return Ok(Response::Error(Box::new(to_wire_error(e)))),
             }
         };
+        rustyelephant_core::datetime::set_ctx(sess.0.lock().unwrap().datetime_ctx());
         let params = decode_params(portal, &types)?;
         let hints: Vec<Option<DataType>> = types.into_iter().map(Some).collect();
+        let s3 = sess.clone();
         let result = tokio::task::spawn_blocking(move || sess.0.lock().unwrap().execute_stmt(&stmt, &params, &hints))
             .await
             .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
+        rustyelephant_core::datetime::set_ctx(s3.0.lock().unwrap().datetime_ctx());
         match result {
             Ok(r) => {
                 send_notices(client, &r.notices).await?;
@@ -422,10 +505,33 @@ struct Args {
     data: Option<std::path::PathBuf>,
     checkpoint_secs: u64,
     max_pages: usize,
+    timezone: String,
+}
+
+/// Default TimeZone: TZ, /etc/timezone, or UTC (initdb picks the system zone).
+fn system_timezone() -> String {
+    if let Ok(tz) = std::env::var("TZ") {
+        if !tz.is_empty() {
+            return tz.trim_start_matches(':').to_string();
+        }
+    }
+    if let Ok(s) = std::fs::read_to_string("/etc/timezone") {
+        let s = s.trim();
+        if !s.is_empty() {
+            return s.to_string();
+        }
+    }
+    if let Ok(p) = std::fs::read_link("/etc/localtime") {
+        let p = p.to_string_lossy().to_string();
+        if let Some(i) = p.find("zoneinfo/") {
+            return p[i + 9..].to_string();
+        }
+    }
+    "UTC".into()
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { host: "127.0.0.1".into(), port: 5432, data: Some("data".into()), checkpoint_secs: 60, max_pages: 65536 };
+    let mut a = Args { host: "127.0.0.1".into(), port: 5432, data: Some("data".into()), checkpoint_secs: 60, max_pages: 65536, timezone: system_timezone() };
     let mut args = std::env::args().skip(1);
     while let Some(x) = args.next() {
         let mut val = |name: &str| args.next().unwrap_or_else(|| {
@@ -439,10 +545,11 @@ fn parse_args() -> Args {
             "--in-memory" => a.data = None,
             "--checkpoint-timeout" => a.checkpoint_secs = val("--checkpoint-timeout").parse().expect("seconds"),
             "--max-pages" => a.max_pages = val("--max-pages").parse().expect("page count"),
+            "--timezone" => a.timezone = val("--timezone"),
             "--help" => {
                 println!(
                     "usage: rustyelephant-server [-h HOST] [-p PORT] [-D DATADIR | --in-memory]\n\
-                     \x20                           [--checkpoint-timeout SECS] [--max-pages N]"
+                     \x20                           [--checkpoint-timeout SECS] [--max-pages N] [--timezone ZONE]"
                 );
                 std::process::exit(0);
             }
@@ -466,6 +573,10 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    match rustyelephant_core::datetime::zone_from_setting(&args.timezone) {
+        Ok(tz) => *db.default_timezone.lock().unwrap() = tz.name().to_string(),
+        Err(_) => eprintln!("unknown time zone \"{}\", using UTC", args.timezone),
+    }
     let st = db.storage.stats();
     match &args.data {
         Some(d) => eprintln!("data directory {} (checkpoint {}, csn {})", d.display(), st.checkpoint, st.last_csn),

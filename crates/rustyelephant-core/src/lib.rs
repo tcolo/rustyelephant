@@ -5,6 +5,8 @@
 //!   minimal planner) -> exec (executor/) over catalog (in-memory heap).
 
 pub mod analyze;
+pub mod datetime;
+pub mod datetime_ops;
 pub mod ast;
 pub mod catalog;
 pub mod engine;

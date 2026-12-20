@@ -83,6 +83,35 @@ def workload(port):
         log(("after-commit", cur.fetchall()))
         cur.execute("DROP TABLE items")
         c.commit()
+        # date/time: text and binary, parameters and results
+        import datetime as dt
+        cur.execute("SET TimeZone = 'Europe/Madrid'")
+        cur.execute("CREATE TABLE ev (id int PRIMARY KEY, at timestamptz, d date, t time, ts timestamp, dur interval)")
+        rows = [
+            (1, dt.datetime(2024, 7, 1, 12, 0, tzinfo=dt.timezone.utc), dt.date(2024, 2, 29), dt.time(13, 4, 5, 123456),
+             dt.datetime(2024, 3, 31, 2, 30), dt.timedelta(days=1, hours=2, microseconds=5)),
+            (2, dt.datetime(1999, 12, 31, 23, 59, 59, tzinfo=dt.timezone(dt.timedelta(hours=-5))), dt.date(1, 1, 1),
+             dt.time(0, 0), dt.datetime(2100, 1, 1), dt.timedelta(seconds=-90)),
+        ]
+        for binary in (False, True):
+            bc = c.cursor(binary=binary)
+            bc.execute("DELETE FROM ev")
+            bc.executemany("INSERT INTO ev VALUES (%s, %s, %s, %s, %s, %s)", rows)
+            bc.execute("SELECT id, at, d, t, ts, dur FROM ev ORDER BY id")
+            log(("dt-rows", binary, bc.fetchall()))
+            bc.execute("SELECT %s::timestamptz + %s::interval, %s::date - 1, extract(epoch FROM %s::timestamptz)",
+                       (rows[0][1], dt.timedelta(hours=5), dt.date(2024, 3, 1), rows[0][1]))
+            log(("dt-expr", binary, bc.fetchall()))
+            bc.execute("SELECT id FROM ev WHERE at > %s ORDER BY id", (dt.datetime(2000, 1, 1, tzinfo=dt.timezone.utc),))
+            log(("dt-filter", binary, bc.fetchall()))
+        cur.execute("SELECT date 'infinity', timestamp '2024-01-01 10:00:00.5', interval '1 year 2 mons'")
+        try:
+            log(("dt-special", cur.fetchall()))
+        except Exception as e:
+            log(("dt-special-err", type(e).__name__))
+        cur.execute("DROP TABLE ev")
+        cur.execute("SET TimeZone = 'UTC'")
+        c.commit()
     return out
 
 

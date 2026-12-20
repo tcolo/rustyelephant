@@ -3,6 +3,7 @@
 //! (datum -> text), comparison and cast rules.
 
 use crate::error::{PgError, PgResult, code};
+use crate::datetime::Interval;
 use crate::numeric::Numeric;
 use crate::pg_err;
 use std::cmp::Ordering;
@@ -24,6 +25,14 @@ pub enum DataType {
     Text,
     Varchar(Option<u32>),
     Char(u32),
+    Date,
+    /// time(p) without time zone
+    Time(Option<u32>),
+    /// timestamp(p) without time zone
+    Timestamp(Option<u32>),
+    /// timestamp(p) with time zone
+    TimestampTz(Option<u32>),
+    Interval,
     Unknown,
 }
 
@@ -41,6 +50,11 @@ impl DataType {
             DataType::Text => 25,
             DataType::Varchar(_) => 1043,
             DataType::Char(_) => 1042,
+            DataType::Date => 1082,
+            DataType::Time(_) => 1083,
+            DataType::Timestamp(_) => 1114,
+            DataType::TimestampTz(_) => 1184,
+            DataType::Interval => 1186,
             DataType::Unknown => 705,
         }
     }
@@ -60,6 +74,14 @@ impl DataType {
             DataType::Varchar(None) => "character varying".into(),
             DataType::Varchar(Some(n)) => format!("character varying({n})"),
             DataType::Char(n) => format!("character({n})"),
+            DataType::Date => "date".into(),
+            DataType::Time(None) => "time without time zone".into(),
+            DataType::Time(Some(p)) => format!("time({p}) without time zone"),
+            DataType::Timestamp(None) => "timestamp without time zone".into(),
+            DataType::Timestamp(Some(p)) => format!("timestamp({p}) without time zone"),
+            DataType::TimestampTz(None) => "timestamp with time zone".into(),
+            DataType::TimestampTz(Some(p)) => format!("timestamp({p}) with time zone"),
+            DataType::Interval => "interval".into(),
             DataType::Unknown => "unknown".into(),
         }
     }
@@ -77,6 +99,11 @@ impl DataType {
             DataType::Text => "text",
             DataType::Varchar(_) => "varchar",
             DataType::Char(_) => "bpchar",
+            DataType::Date => "date",
+            DataType::Time(_) => "time",
+            DataType::Timestamp(_) => "timestamp",
+            DataType::TimestampTz(_) => "timestamptz",
+            DataType::Interval => "interval",
             DataType::Unknown => "unknown",
         }
     }
@@ -110,6 +137,14 @@ impl DataType {
             "text" => DataType::Text,
             "varchar" | "character varying" => DataType::Varchar(typmod),
             "char" | "character" | "bpchar" => DataType::Char(typmod.unwrap_or(1)),
+            "date" => DataType::Date,
+            "time" | "time without time zone" => DataType::Time(check_prec(typmod)?),
+            "timestamp" | "timestamp without time zone" => DataType::Timestamp(check_prec(typmod)?),
+            "timestamptz" | "timestamp with time zone" => DataType::TimestampTz(check_prec(typmod)?),
+            "interval" => DataType::Interval,
+            "timetz" | "time with time zone" => {
+                return pg_err!(code::FEATURE_NOT_SUPPORTED, "type time with time zone is not implemented yet");
+            }
             _ => return pg_err!(code::UNDEFINED_OBJECT, "type \"{name}\" does not exist"),
         })
     }
@@ -127,6 +162,23 @@ impl DataType {
     pub fn is_decimal(&self) -> bool {
         matches!(self, DataType::Numeric(_))
     }
+    /// date, timestamp, timestamptz (pg_type category 'D', ordered by preference)
+    pub fn datetime_rank(&self) -> Option<u8> {
+        match self {
+            DataType::Date => Some(1),
+            DataType::Timestamp(_) => Some(2),
+            DataType::TimestampTz(_) => Some(3),
+            _ => None,
+        }
+    }
+    pub fn is_datetime(&self) -> bool {
+        matches!(self, DataType::Date | DataType::Time(_) | DataType::Timestamp(_) | DataType::TimestampTz(_) | DataType::Interval)
+    }
+    /// Same type ignoring typmods (precision, length).
+    pub fn same_base(&self, o: &DataType) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(o)
+    }
+
     pub fn is_string(&self) -> bool {
         matches!(self, DataType::Text | DataType::Varchar(_) | DataType::Char(_))
     }
@@ -173,6 +225,15 @@ pub enum Datum {
     Float8(f64),
     Numeric(Numeric),
     Text(String),
+    /// days since 2000-01-01
+    Date(i32),
+    /// microseconds since midnight
+    Time(i64),
+    /// microseconds since 2000-01-01 (no zone)
+    Timestamp(i64),
+    /// microseconds since 2000-01-01 UTC
+    TimestampTz(i64),
+    Interval(Interval),
 }
 
 impl Datum {
@@ -227,6 +288,11 @@ impl Datum {
             Datum::Float8(v) => float_out(*v),
             Datum::Numeric(n) => n.to_string(),
             Datum::Text(s) => s.clone(),
+            Datum::Date(d) => crate::datetime::date_out(*d),
+            Datum::Time(t) => crate::datetime::time_out(*t),
+            Datum::Timestamp(t) => crate::datetime::timestamp_out(*t),
+            Datum::TimestampTz(t) => crate::datetime::timestamptz_out(*t),
+            Datum::Interval(v) => crate::datetime::interval_out(v),
         })
     }
 }
@@ -323,9 +389,32 @@ pub fn datum_from_text(s: &str, ty: &DataType) -> PgResult<Datum> {
             }
         }
         DataType::Text | DataType::Unknown => Datum::Text(s.to_string()),
+        DataType::Date => Datum::Date(crate::datetime::date_in(s)?),
+        DataType::Time(p) => Datum::Time(round_prec(crate::datetime::time_in(s)?, *p)),
+        DataType::Timestamp(p) => Datum::Timestamp(round_prec(crate::datetime::timestamp_in(s)?, *p)),
+        DataType::TimestampTz(p) => Datum::TimestampTz(round_prec(crate::datetime::timestamptz_in(s)?, *p)),
+        DataType::Interval => Datum::Interval(crate::datetime::interval_in(s)?),
         DataType::Varchar(n) => Datum::Text(check_length(s, *n, false)?),
         DataType::Char(n) => Datum::Text(check_length(s, Some(*n), true)?),
     })
+}
+
+fn check_prec(p: Option<u32>) -> PgResult<Option<u32>> {
+    match p {
+        Some(p) if p > 6 => Ok(Some(6)), // PostgreSQL warns and reduces to 6
+        other => Ok(other),
+    }
+}
+
+/// AdjustTimestampForTypmod(): round microseconds to `p` fractional digits.
+pub fn round_prec(t: i64, p: Option<u32>) -> i64 {
+    let Some(p) = p else { return t };
+    if p >= 6 || t == i64::MIN || t == i64::MAX {
+        return t;
+    }
+    let scale = 10i64.pow(6 - p);
+    let half = scale / 2;
+    if t >= 0 { (t + half) / scale * scale } else { -((-t + half) / scale * scale) }
 }
 
 fn out_of_range_input(s: &str, ty: &DataType) -> PgError {
@@ -384,6 +473,9 @@ pub fn cast_datum(d: Datum, from: &DataType, to: &DataType, explicit: bool) -> P
     if from.is_string() || matches!(from, DataType::Unknown) {
         let s = d.to_text().unwrap_or_default();
         return datum_from_text(&s, to);
+    }
+    if from.is_datetime() || to.is_datetime() {
+        return cast_datetime(d, from, to);
     }
     let range = || {
         let what = match to {
@@ -455,6 +547,40 @@ pub fn cast_datum(d: Datum, from: &DataType, to: &DataType, explicit: bool) -> P
     }
 }
 
+fn cast_datetime(d: Datum, from: &DataType, to: &DataType) -> PgResult<Datum> {
+    use crate::datetime::*;
+    let tz = session_tz();
+    let date_ts = |v: i32| match v {
+        DATE_NOBEGIN => TS_NOBEGIN,
+        DATE_NOEND => TS_NOEND,
+        _ => v as i64 * USECS_PER_DAY,
+    };
+    let ts_date = |t: i64| -> PgResult<Datum> {
+        Ok(Datum::Date(match t {
+            TS_NOBEGIN => DATE_NOBEGIN,
+            TS_NOEND => DATE_NOEND,
+            _ => i32::try_from(t.div_euclid(USECS_PER_DAY)).map_err(|_| PgError::new("22008", "date out of range"))?,
+        }))
+    };
+    Ok(match (&d, to) {
+        (Datum::Date(v), DataType::Timestamp(_)) => Datum::Timestamp(date_ts(*v)),
+        (Datum::Date(v), DataType::TimestampTz(_)) => Datum::TimestampTz(local_to_tz(date_ts(*v), &tz)),
+        (Datum::Timestamp(t), DataType::TimestampTz(p)) => Datum::TimestampTz(round_prec(local_to_tz(*t, &tz), *p)),
+        (Datum::Timestamp(t), DataType::Timestamp(p)) => Datum::Timestamp(round_prec(*t, *p)),
+        (Datum::TimestampTz(t), DataType::TimestampTz(p)) => Datum::TimestampTz(round_prec(*t, *p)),
+        (Datum::TimestampTz(t), DataType::Timestamp(p)) => Datum::Timestamp(round_prec(tz_to_local(*t, &tz).0, *p)),
+        (Datum::Timestamp(t), DataType::Date) => ts_date(*t)?,
+        (Datum::TimestampTz(t), DataType::Date) => ts_date(tz_to_local(*t, &tz).0)?,
+        (Datum::Timestamp(t), DataType::Time(p)) => Datum::Time(round_prec(t.rem_euclid(USECS_PER_DAY), *p)),
+        (Datum::TimestampTz(t), DataType::Time(p)) => Datum::Time(round_prec(tz_to_local(*t, &tz).0.rem_euclid(USECS_PER_DAY), *p)),
+        (Datum::Time(t), DataType::Time(p)) => Datum::Time(round_prec(*t, *p)),
+        (Datum::Time(t), DataType::Interval) => Datum::Interval(Interval { months: 0, days: 0, micros: *t }),
+        (Datum::Interval(v), DataType::Time(_)) => Datum::Time(v.micros.rem_euclid(USECS_PER_DAY)),
+        (Datum::Interval(_), DataType::Interval) | (Datum::Date(_), DataType::Date) => d,
+        _ => return cannot_cast(from, to),
+    })
+}
+
 fn cannot_cast_err(from: &DataType, to: &DataType) -> PgError {
     PgError::new(code::FEATURE_NOT_SUPPORTED, format!("cannot cast type {from} to {to}"))
 }
@@ -465,8 +591,17 @@ fn cannot_cast<T>(from: &DataType, to: &DataType) -> PgResult<T> {
 /// Can `from` be implicitly / by assignment coerced to `to`?
 /// (A simplified view of pg_cast castcontext 'i' and 'a'.)
 pub fn can_coerce(from: &DataType, to: &DataType, assignment: bool) -> bool {
-    if from == to || matches!(from, DataType::Unknown) {
+    if from == to || matches!(from, DataType::Unknown) || (from.is_datetime() && from.same_base(to)) {
         return true;
+    }
+    // date -> timestamp -> timestamptz implicitly; the reverse by assignment
+    if let (Some(a), Some(b)) = (from.datetime_rank(), to.datetime_rank()) {
+        return assignment || a <= b;
+    }
+    match (from, to) {
+        (DataType::Time(_), DataType::Interval) => return true,
+        (DataType::Timestamp(_) | DataType::TimestampTz(_) | DataType::Interval, DataType::Time(_)) => return assignment,
+        _ => {}
     }
     if from.is_numeric() && to.is_numeric() {
         // implicit: only widening; assignment: any numeric
@@ -493,6 +628,9 @@ pub fn compare_datums(a: &Datum, b: &Datum) -> Ordering {
         (Datum::Bool(x), Datum::Bool(y)) => x.cmp(y),
         (Datum::Text(x), Datum::Text(y)) => x.cmp(y),
         (Datum::Numeric(x), Datum::Numeric(y)) => x.cmp(y),
+        (Datum::Date(x), Datum::Date(y)) => x.cmp(y),
+        (Datum::Time(x), Datum::Time(y)) | (Datum::Timestamp(x), Datum::Timestamp(y)) | (Datum::TimestampTz(x), Datum::TimestampTz(y)) => x.cmp(y),
+        (Datum::Interval(x), Datum::Interval(y)) => x.cmp_span(y),
         _ => {
             if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
                 return x.cmp(&y);

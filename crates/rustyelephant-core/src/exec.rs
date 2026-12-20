@@ -391,6 +391,8 @@ enum AggState {
     SumNumeric(Option<Numeric>),
     Avg { sum: f64, n: i64 },
     AvgNumeric { sum: Numeric, n: i64 },
+    SumInterval(Option<crate::datetime::Interval>),
+    AvgInterval { sum: crate::datetime::Interval, n: i64 },
     MinMax(Option<Datum>),
     Bool(Option<bool>),
     Str(Option<String>),
@@ -400,10 +402,12 @@ fn init_state(a: &AggSpec) -> AggState {
     match a.func {
         AggFunc::CountStar | AggFunc::Count => AggState::Count(0),
         AggFunc::Sum => match a.result_type {
+            DataType::Interval => AggState::SumInterval(None),
             DataType::Int8 => AggState::SumInt(None),
             DataType::Numeric(_) => AggState::SumNumeric(None),
             _ => AggState::SumFloat(None),
         },
+        AggFunc::Avg if a.result_type == DataType::Interval => AggState::AvgInterval { sum: Default::default(), n: 0 },
         AggFunc::Avg => {
             if a.result_type.is_decimal() { AggState::AvgNumeric { sum: Numeric::zero(), n: 0 } } else { AggState::Avg { sum: 0.0, n: 0 } }
         }
@@ -419,6 +423,19 @@ fn advance(a: &AggSpec, st: &mut AggState, args: &[Datum]) -> PgResult<()> {
         return Ok(());
     }
     match st {
+        AggState::SumInterval(s) => {
+            let Datum::Interval(v) = args[0] else { return Ok(()) };
+            *s = Some(match s {
+                None => v,
+                Some(c) => crate::datetime::interval_add(c, &v)?,
+            });
+        }
+        AggState::AvgInterval { sum, n } => {
+            if let Datum::Interval(v) = args[0] {
+                *sum = crate::datetime::interval_add(sum, &v)?;
+                *n += 1;
+            }
+        }
         AggState::SumNumeric(s) => {
             let v = args[0].as_numeric().unwrap();
             *s = Some(match s {
@@ -481,6 +498,9 @@ fn finalize(st: &AggState) -> PgResult<Datum> {
         }
         AggState::SumFloat(Some(s)) => Datum::Float8(*s),
         AggState::SumNumeric(s) => s.clone().map(Datum::Numeric).unwrap_or(Datum::Null),
+        AggState::SumInterval(s) => s.map(Datum::Interval).unwrap_or(Datum::Null),
+        AggState::AvgInterval { n: 0, .. } => Datum::Null,
+        AggState::AvgInterval { sum, n } => Datum::Interval(crate::datetime::interval_div(sum, *n as f64)?),
         AggState::AvgNumeric { n: 0, .. } => Datum::Null,
         AggState::AvgNumeric { sum, n } => Datum::Numeric(sum.div(&Numeric::from_i64(*n))?),
         AggState::Avg { n: 0, .. } => Datum::Null,

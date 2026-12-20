@@ -29,6 +29,8 @@ use std::sync::{Arc, Mutex};
 pub struct Database {
     pub storage: Storage,
     pub name: String,
+    /// default TimeZone for new sessions
+    pub default_timezone: Mutex<String>,
     /// oid -> (definition SQL, parsed table)
     table_cache: Mutex<HashMap<u32, (String, Table)>>,
 }
@@ -42,7 +44,7 @@ impl Database {
     /// Open or initialize a data directory.
     pub fn open(name: &str, dir: Option<&Path>, opts: Options) -> PgResult<Arc<Database>> {
         let storage = Storage::open(dir, opts)?;
-        Ok(Arc::new(Database { storage, name: name.to_string(), table_cache: Mutex::new(HashMap::new()) }))
+        Ok(Arc::new(Database { storage, name: name.to_string(), default_timezone: Mutex::new("UTC".into()), table_cache: Mutex::new(HashMap::new()) }))
     }
 
     /// The catalog as visible to `txn` (read from the catalog tree).
@@ -159,6 +161,14 @@ struct TxnState {
     txn: Txn,
     failed: bool,
     implicit: bool,
+    /// transaction_timestamp()
+    start: i64,
+}
+
+impl TxnState {
+    fn new(txn: Txn, implicit: bool) -> Self {
+        TxnState { txn, failed: false, implicit, start: crate::datetime::now_usecs() }
+    }
 }
 
 pub struct Session {
@@ -166,6 +176,8 @@ pub struct Session {
     txn: Option<TxnState>,
     pub info: SessionInfo,
     settings: BTreeMap<String, String>,
+    /// session_timezone
+    tz: crate::datetime::Tz,
 }
 
 impl Drop for Session {
@@ -186,6 +198,7 @@ fn default_settings() -> BTreeMap<String, String> {
         ("client_encoding", "UTF8"),
         ("datestyle", "ISO, MDY"),
         ("timezone", "UTC"),
+        ("intervalstyle", "postgres"),
         ("standard_conforming_strings", "on"),
         ("integer_datetimes", "on"),
         ("search_path", "\"$user\", public"),
@@ -250,7 +263,22 @@ impl Session {
 
     pub fn new(db: Arc<Database>, user: &str) -> Session {
         let info = SessionInfo { user: user.to_string(), database: db.name.clone() };
-        Session { db, txn: None, info, settings: default_settings() }
+        let zone = db.default_timezone.lock().unwrap().clone();
+        let tz = crate::datetime::zone_from_setting(&zone).unwrap_or_else(|_| crate::datetime::Tz::utc());
+        let mut settings = default_settings();
+        settings.insert("timezone".into(), tz.name().to_string());
+        Session { db, txn: None, info, settings, tz }
+    }
+
+    /// Date/time context for this session (time zone, transaction start).
+    pub fn datetime_ctx(&self) -> crate::datetime::Ctx {
+        let now = crate::datetime::now_usecs();
+        crate::datetime::Ctx { tz: self.tz.clone(), txn_start: self.txn.as_ref().map(|t| t.start).unwrap_or(now), stmt_start: now }
+    }
+
+    /// Apply a startup parameter sent by the client (e.g. TimeZone).
+    pub fn set_startup_param(&mut self, name: &str, value: &str) {
+        let _ = self.execute_stmt(&Statement::Set { name: name.to_string(), value: value.to_string() }, &[], &[]);
     }
 
     pub fn transaction_status(&self) -> TxnStatus {
@@ -275,7 +303,7 @@ impl Session {
         };
         let implicit = stmts.len() > 1 && self.txn.is_none();
         if implicit {
-            self.txn = Some(TxnState { txn: self.db.storage.begin(), failed: false, implicit: true });
+            self.txn = Some(TxnState::new(self.db.storage.begin(), true));
         }
         let mut out = Vec::new();
         for s in &stmts {
@@ -329,6 +357,7 @@ impl Session {
 
     /// Describe a statement: parameter types and result columns.
     pub fn describe(&mut self, stmt: &Statement, hints: &[Option<DataType>]) -> PgResult<(Vec<DataType>, Option<Vec<OutputColumn>>)> {
+        crate::datetime::set_ctx(self.datetime_ctx());
         let stmt = stmt.clone();
         let hints = hints.to_vec();
         self.with_read_txn(move |db, txn, info| {
@@ -385,6 +414,7 @@ impl Session {
 
     /// Execute one parsed statement with bound parameter values.
     pub fn execute_stmt(&mut self, stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
+        crate::datetime::set_ctx(self.datetime_ctx());
         let db = self.db.clone();
         let storage = &db.storage;
         // Transaction control works in any state.
@@ -399,7 +429,7 @@ impl Session {
                     }
                     return Ok(ExecResult::command("BEGIN").with_warning("there is already a transaction in progress"));
                 }
-                self.txn = Some(TxnState { txn: storage.begin(), failed: false, implicit: false });
+                self.txn = Some(TxnState::new(storage.begin(), false));
                 let mut r = ExecResult::command("BEGIN");
                 r.txn_event = Some(TxnEvent::Begin);
                 return Ok(r);
@@ -449,8 +479,9 @@ impl Session {
         let autocommit = self.txn.is_none();
         let mut state = match self.txn.take() {
             Some(t) => t,
-            None => TxnState { txn: storage.begin(), failed: false, implicit: false },
+            None => TxnState::new(storage.begin(), false),
         };
+        crate::datetime::set_ctx(crate::datetime::Ctx { tz: self.tz.clone(), txn_start: state.start, stmt_start: crate::datetime::now_usecs() });
         let mut attempts = 0;
         loop {
             let result = loop {
@@ -488,7 +519,7 @@ impl Session {
                     // commit-time conflict (e.g. a concurrent CREATE INDEX): run it again
                     Err(e) if e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 100 => {
                         attempts += 1;
-                        state = TxnState { txn: storage.begin(), failed: false, implicit: false };
+                        state = TxnState::new(storage.begin(), false);
                     }
                     Err(e) => return Err(e),
                 },
@@ -633,6 +664,22 @@ impl Session {
                 let name = name.to_lowercase();
                 let value = match name.as_str() {
                     "transaction_isolation" | "default_transaction_isolation" => "repeatable read".to_string(),
+                    "timezone" => {
+                        let tz = crate::datetime::zone_from_setting(value)?;
+                        let shown = tz.name().to_string();
+                        self.tz = tz;
+                        shown
+                    }
+                    "datestyle" => {
+                        let v = value.to_lowercase();
+                        if v.contains("sql") || v.contains("german") || v.contains("postgres") || v.contains("dmy") || v.contains("ymd") {
+                            return pg_err!(code::FEATURE_NOT_SUPPORTED, "only DateStyle ISO, MDY is implemented yet");
+                        }
+                        "ISO, MDY".to_string()
+                    }
+                    "intervalstyle" if !value.eq_ignore_ascii_case("postgres") => {
+                        return pg_err!(code::FEATURE_NOT_SUPPORTED, "only IntervalStyle postgres is implemented yet");
+                    }
                     _ => value.clone(),
                 };
                 self.settings.insert(name, value);
@@ -643,8 +690,15 @@ impl Session {
                 let Some(v) = self.settings.get(&key) else {
                     return pg_err!(code::UNDEFINED_OBJECT, "unrecognized configuration parameter \"{name}\"");
                 };
+                // SHOW labels the column with the parameter's canonical name
+                let label = match key.as_str() {
+                    "timezone" => "TimeZone",
+                    "datestyle" => "DateStyle",
+                    "intervalstyle" => "IntervalStyle",
+                    other => other,
+                };
                 Ok(ExecResult {
-                    columns: Some(vec![OutputColumn { name: key.clone(), ty: DataType::Text, table_oid: None, attnum: None }]),
+                    columns: Some(vec![OutputColumn { name: label.to_string(), ty: DataType::Text, table_oid: None, attnum: None }]),
                     rows: vec![vec![Datum::Text(v.clone())]],
                     tag: "SHOW".into(),
                     notices: vec![],

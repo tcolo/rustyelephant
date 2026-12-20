@@ -255,6 +255,30 @@ impl<'a> Parser<'a> {
     fn set(&mut self) -> PgResult<Statement> {
         self.expect_kw("set")?;
         let _ = self.eat_kw("session") || self.eat_kw("local");
+        if self.is_kw("time") && self.is_kw_at(1, "zone") {
+            self.next();
+            self.next();
+            // SET TIME ZONE: a bare number is an ISO offset (hours east)
+            let neg = self.eat_op("-");
+            let value = match self.next() {
+                Token::Integer(n) | Token::Float(n) => {
+                    let h: f64 = n.parse().unwrap_or(0.0);
+                    let h = if neg { -h } else { h };
+                    let secs = (h * 3600.0).round() as i64;
+                    let fmt = |s: i64| {
+                        let a = s.abs();
+                        let (hh, mm) = (a / 3600, a % 3600 / 60);
+                        if mm == 0 { format!("{hh:02}") } else { format!("{hh:02}:{mm:02}") }
+                    };
+                    let east = if secs < 0 { format!("-{}", fmt(secs)) } else { format!("+{}", fmt(secs)) };
+                    let west = if secs > 0 { format!("-{}", fmt(secs)) } else { format!("+{}", fmt(secs)) };
+                    format!("<{east}>{west}")
+                }
+                Token::String(s) | Token::Word(s) | Token::QuotedIdent(s) => s,
+                _ => return Err(self.syntax_error()),
+            };
+            return Ok(Statement::Set { name: "timezone".into(), value });
+        }
         let mut name = self.label()?;
         while self.eat(&Token::Dot) {
             name.push('.');
@@ -379,7 +403,7 @@ impl<'a> Parser<'a> {
     /// Typename, incl. multi-word names and (n) modifiers.
     fn type_name(&mut self) -> PgResult<TypeName> {
         let first = self.label()?;
-        let name = match first.as_str() {
+        let name: String = match first.as_str() {
             "double" => {
                 self.expect_kw("precision")?;
                 "double precision".to_string()
@@ -409,8 +433,21 @@ impl<'a> Parser<'a> {
             }
             self.expect(&Token::RParen)?;
         }
-        if self.is_kw("without") || (self.is_kw("with") && self.is_kw_at(1, "time")) {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "time types are not implemented yet"));
+        let mut name = name;
+        if (name == "timestamp" || name == "time") && (self.is_kw("without") || (self.is_kw("with") && self.is_kw_at(1, "time"))) {
+            let with = self.eat_kw("with");
+            if !with {
+                self.expect_kw("without")?;
+            }
+            self.expect_kw("time")?;
+            self.expect_kw("zone")?;
+            if with {
+                name = if name == "timestamp" { "timestamptz".into() } else { "timetz".into() };
+            }
+        }
+        if name == "interval" {
+            // field qualifiers on a type name are accepted and ignored here
+            self.interval_qualifier();
         }
         if self.eat(&Token::LBracket) {
             return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "array types are not implemented yet"));
@@ -460,6 +497,42 @@ impl<'a> Parser<'a> {
             return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "INCLUDE, WITH and partial indexes are not implemented yet"));
         }
         Ok(Statement::CreateIndex(CreateIndexStmt { name, table, columns, unique, if_not_exists }))
+    }
+
+    /// interval field qualifier: YEAR | MONTH | DAY | HOUR | MINUTE | SECOND [TO ...]
+    fn interval_qualifier(&mut self) -> Option<String> {
+        const FIELDS: [&str; 6] = ["year", "month", "day", "hour", "minute", "second"];
+        let mut last = None;
+        if let Token::Word(w) = self.peek().clone() {
+            if FIELDS.contains(&w.as_str()) {
+                self.next();
+                last = Some(w);
+                if self.eat_kw("to") {
+                    if let Token::Word(w2) = self.peek().clone() {
+                        if FIELDS.contains(&w2.as_str()) {
+                            self.next();
+                            last = Some(w2);
+                        }
+                    }
+                }
+                if last.as_deref() == Some("second") && self.peek() == &Token::LParen {
+                    self.next();
+                    self.next();
+                    let _ = self.expect(&Token::RParen);
+                }
+            }
+        }
+        last
+    }
+
+    /// INTERVAL '2' HOUR: a bare number takes the qualifier's unit, and
+    /// fields below the qualifier are dropped.
+    fn apply_interval_qualifier(&mut self, lit: String) -> PgResult<String> {
+        let Some(field) = self.interval_qualifier() else { return Ok(lit) };
+        let text = if lit.trim().parse::<f64>().is_ok() { format!("{lit} {field}") } else { lit };
+        let iv = crate::datetime::interval_in(&text)?;
+        let t = if field == "second" { iv } else { crate::datetime::trunc_interval(&field, &iv)? };
+        Ok(crate::datetime::interval_out(&t))
     }
 
     fn drop(&mut self) -> PgResult<Statement> {
@@ -887,6 +960,7 @@ impl<'a> Parser<'a> {
         match self.peek() {
             Token::Word(w) => match w.as_str() {
                 "or" => Some((Prec::Or, Infix::Or)),
+                "at" if self.is_kw_at(1, "time") && self.is_kw_at(2, "zone") => Some((Prec::At, Infix::AtTimeZone)),
                 "and" => Some((Prec::And, Infix::And)),
                 "is" | "isnull" | "notnull" => Some((Prec::Is, Infix::Is)),
                 "between" | "in" | "like" | "ilike" => Some((Prec::Like, Infix::Special)),
@@ -933,6 +1007,13 @@ impl<'a> Parser<'a> {
                     }),
                     _ => Ok(Expr::BinaryOp { op, left: Box::new(left), right: Box::new(right) }),
                 }
+            }
+            Infix::AtTimeZone => {
+                self.next();
+                self.next();
+                self.next();
+                let zone = self.expr_prec(Prec::At.next())?;
+                Ok(Expr::Func { name: "pg_catalog.timezone".into(), args: vec![zone, left], star: false, distinct: false, filter: None })
             }
             Infix::Cast => {
                 self.next();
@@ -1105,8 +1186,40 @@ impl<'a> Parser<'a> {
                 let Token::String(s) = self.next() else { unreachable!() };
                 Ok(Expr::Cast { expr: Box::new(Expr::Literal(Literal::String(s))), type_name })
             }
+            "date" | "time" | "timestamp" | "timestamptz" | "interval" => {
+                // typed literal: TIMESTAMP [(p)] [WITH[OUT] TIME ZONE] 'x', INTERVAL 'x' [qualifier]
+                let save = self.i;
+                if let Ok(type_name) = self.type_name() {
+                    if let Token::String(lit) = self.peek().clone() {
+                        self.next();
+                        let lit = if type_name.name == "interval" { self.apply_interval_qualifier(lit)? } else { lit };
+                        return Ok(Expr::Cast { expr: Box::new(Expr::Literal(Literal::String(lit))), type_name });
+                    }
+                }
+                self.i = save;
+                self.column_or_func()
+            }
+            "extract" if self.peek_at(1) == &Token::LParen => {
+                self.next();
+                self.next();
+                let field = match self.next() {
+                    Token::Word(w) | Token::QuotedIdent(w) | Token::String(w) => w,
+                    _ => return Err(self.syntax_error()),
+                };
+                self.expect_kw("from")?;
+                let e = self.expr()?;
+                self.expect(&Token::RParen)?;
+                Ok(Expr::Func { name: "extract".into(), args: vec![Expr::Literal(Literal::String(field)), e], star: false, distinct: false, filter: None })
+            }
             "current_date" | "current_time" | "current_timestamp" | "localtime" | "localtimestamp" => {
-                Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "date/time types are not implemented yet"))
+                self.next();
+                // optional precision: CURRENT_TIMESTAMP(3)
+                if w != "current_date" && self.peek() == &Token::LParen {
+                    self.next();
+                    self.next();
+                    self.expect(&Token::RParen)?;
+                }
+                Ok(Expr::Func { name: w.to_string(), args: vec![], star: false, distinct: false, filter: None })
             }
             "current_user" | "session_user" | "user" | "current_catalog" | "current_schema" => {
                 self.next();
@@ -1216,6 +1329,7 @@ enum Prec {
     Add,
     Mul,
     Exp,
+    At,
     Unary,
     Cast,
 }
@@ -1233,7 +1347,8 @@ impl Prec {
             Other => Add,
             Add => Mul,
             Mul => Exp,
-            Exp => Unary,
+            Exp => At,
+            At => Unary,
             Unary => Cast,
             Cast => Cast,
         }
@@ -1242,6 +1357,7 @@ impl Prec {
 
 #[derive(Debug, Clone, Copy)]
 enum Infix {
+    AtTimeZone,
     Or,
     And,
     Bin,

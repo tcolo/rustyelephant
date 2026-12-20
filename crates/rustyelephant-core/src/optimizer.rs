@@ -137,6 +137,10 @@ fn expr(e: BExpr, cat: &Catalog, s: &Settings) -> BExpr {
     }
 }
 
+fn volatile(f: ScalarFunc) -> bool {
+    matches!(f, ScalarFunc::Random | ScalarFunc::Dt(crate::datetime_ops::DtOp::ClockTimestamp))
+}
+
 pub fn pk_name(t: &Table) -> String {
     t.unique.iter().find(|u| u.primary).map(|u| u.name.clone()).unwrap_or_default()
 }
@@ -160,7 +164,7 @@ fn is_const(e: &BExpr) -> bool {
         BExpr::Column(_) | BExpr::SubLink { .. } => false,
         BExpr::Arith { left, right, .. } | BExpr::Concat(left, right) => is_const(left) && is_const(right),
         BExpr::Neg { expr, .. } | BExpr::Cast { expr, .. } => is_const(expr),
-        BExpr::Func { func, args, .. } => *func != ScalarFunc::Random && args.iter().all(is_const),
+        BExpr::Func { func, args, .. } => !volatile(*func) && args.iter().all(is_const),
         BExpr::Case { whens, else_expr } => {
             whens.iter().all(|(a, b)| is_const(a) && is_const(b)) && else_expr.as_ref().is_none_or(|x| is_const(x))
         }
@@ -360,7 +364,7 @@ fn refs_only_left(e: &BExpr, left_width: usize) -> bool {
         BExpr::SubLink { .. } => false,
         BExpr::Cast { expr, .. } | BExpr::Neg { expr, .. } => refs_only_left(expr, left_width),
         BExpr::Arith { left, right, .. } | BExpr::Concat(left, right) => refs_only_left(left, left_width) && refs_only_left(right, left_width),
-        BExpr::Func { func, args, .. } => *func != ScalarFunc::Random && args.iter().all(|a| refs_only_left(a, left_width)),
+        BExpr::Func { func, args, .. } => !volatile(*func) && args.iter().all(|a| refs_only_left(a, left_width)),
         _ => false,
     }
 }

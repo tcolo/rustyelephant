@@ -68,6 +68,11 @@ const T_FLOAT4: u8 = 5;
 const T_FLOAT8: u8 = 6;
 const T_NUMERIC: u8 = 7;
 const T_TEXT: u8 = 8;
+const T_DATE: u8 = 9;
+const T_TIME: u8 = 10;
+const T_TIMESTAMP: u8 = 11;
+const T_TIMESTAMPTZ: u8 = 12;
+const T_INTERVAL: u8 = 13;
 
 pub fn encode_datum(out: &mut Vec<u8>, d: &Datum) {
     match d {
@@ -105,6 +110,24 @@ pub fn encode_datum(out: &mut Vec<u8>, d: &Datum) {
             out.push(T_TEXT);
             put_bytes(out, s.as_bytes());
         }
+        Datum::Date(v) => {
+            out.push(T_DATE);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Datum::Time(v) | Datum::Timestamp(v) | Datum::TimestampTz(v) => {
+            out.push(match d {
+                Datum::Time(_) => T_TIME,
+                Datum::Timestamp(_) => T_TIMESTAMP,
+                _ => T_TIMESTAMPTZ,
+            });
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Datum::Interval(v) => {
+            out.push(T_INTERVAL);
+            out.extend_from_slice(&v.months.to_le_bytes());
+            out.extend_from_slice(&v.days.to_le_bytes());
+            out.extend_from_slice(&v.micros.to_le_bytes());
+        }
     }
 }
 
@@ -119,6 +142,15 @@ pub fn decode_datum(r: &mut Reader) -> Option<Datum> {
         T_FLOAT8 => Datum::Float8(f64::from_le_bytes(r.take(8)?.try_into().ok()?)),
         T_NUMERIC => Datum::Numeric(Numeric::parse(std::str::from_utf8(r.bytes()?).ok()?).ok()?),
         T_TEXT => Datum::Text(String::from_utf8(r.bytes()?.to_vec()).ok()?),
+        T_DATE => Datum::Date(i32::from_le_bytes(r.take(4)?.try_into().ok()?)),
+        T_TIME => Datum::Time(i64::from_le_bytes(r.take(8)?.try_into().ok()?)),
+        T_TIMESTAMP => Datum::Timestamp(i64::from_le_bytes(r.take(8)?.try_into().ok()?)),
+        T_TIMESTAMPTZ => Datum::TimestampTz(i64::from_le_bytes(r.take(8)?.try_into().ok()?)),
+        T_INTERVAL => Datum::Interval(crate::datetime::Interval {
+            months: i32::from_le_bytes(r.take(4)?.try_into().ok()?),
+            days: i32::from_le_bytes(r.take(4)?.try_into().ok()?),
+            micros: i64::from_le_bytes(r.take(8)?.try_into().ok()?),
+        }),
         _ => return None,
     })
 }
@@ -157,6 +189,9 @@ pub fn encoded_len(row: &[Datum]) -> usize {
             Datum::Int8(_) | Datum::Float8(_) => 9,
             Datum::Numeric(n) => 5 + n.to_string().len(),
             Datum::Text(s) => 5 + s.len(),
+            Datum::Date(_) => 5,
+            Datum::Time(_) | Datum::Timestamp(_) | Datum::TimestampTz(_) => 9,
+            Datum::Interval(_) => 17,
         })
         .sum::<usize>()
 }
