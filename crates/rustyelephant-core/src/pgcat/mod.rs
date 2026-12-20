@@ -1,0 +1,172 @@
+//! PostgreSQL's built-in catalog contents (pg_type, pg_proc, pg_operator,
+//! pg_cast, pg_aggregate), generated from PostgreSQL 19.0's bootstrap data
+//! by tools/gen_catalog.py, plus lookups over them (the syscache role).
+//!
+//! Ported code that consults these catalogs lives in submodules named after
+//! the PostgreSQL source file they come from (`parse_coerce`, ...).
+
+pub mod data;
+pub mod parse_coerce;
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+/// A pg_type row (the columns rustyelephant uses).
+#[derive(Debug)]
+pub struct PgType {
+    pub oid: u32,
+    pub name: &'static str,
+    pub len: i16,
+    pub byval: bool,
+    pub typtype: char,
+    pub category: char,
+    pub preferred: bool,
+    pub delim: char,
+    pub elem: u32,
+    pub array: u32,
+    pub input: &'static str,
+    pub output: &'static str,
+    pub align: char,
+    pub storage: char,
+    pub collation: u32,
+}
+
+/// A pg_proc row.
+#[derive(Debug)]
+pub struct PgProc {
+    pub oid: u32,
+    pub name: &'static str,
+    pub args: &'static [u32],
+    pub ret: u32,
+    pub retset: bool,
+    pub strict: bool,
+    pub volatile: char,
+    pub kind: char,
+    pub variadic: u32,
+    pub nargdefaults: u16,
+    /// prosrc: the C function implementing it (internal language)
+    pub src: &'static str,
+}
+
+/// A pg_operator row.
+#[derive(Debug)]
+pub struct PgOperator {
+    pub oid: u32,
+    pub name: &'static str,
+    pub kind: char,
+    pub left: u32,
+    pub right: u32,
+    pub result: u32,
+    pub com: u32,
+    pub negate: u32,
+    pub code: u32,
+}
+
+/// A pg_cast row.
+#[derive(Debug)]
+pub struct PgCast {
+    pub source: u32,
+    pub target: u32,
+    pub func: u32,
+    pub context: char,
+    pub method: char,
+}
+
+/// A pg_aggregate row.
+#[derive(Debug)]
+pub struct PgAggregate {
+    pub func: u32,
+    pub kind: char,
+    pub transfn: u32,
+    pub finalfn: u32,
+    pub sortop: u32,
+    pub transtype: u32,
+    pub initval: Option<&'static str>,
+}
+
+// type oids used by ported code (pg_type_d.h)
+pub const BOOLOID: u32 = 16;
+pub const TEXTOID: u32 = 25;
+pub const UNKNOWNOID: u32 = 705;
+pub const INTERNALOID: u32 = 2281;
+pub const ANYOID: u32 = 2276;
+pub const ANYELEMENTOID: u32 = 2283;
+pub const ANYARRAYOID: u32 = 2277;
+pub const ANYNONARRAYOID: u32 = 2776;
+pub const ANYCOMPATIBLEOID: u32 = 5077;
+pub const ANYCOMPATIBLEARRAYOID: u32 = 5078;
+pub const ANYCOMPATIBLENONARRAYOID: u32 = 5079;
+pub const RECORDOID: u32 = 2249;
+pub const INT2VECTOROID: u32 = 22;
+pub const OIDVECTOROID: u32 = 30;
+
+struct Index {
+    types: HashMap<u32, &'static PgType>,
+    casts: HashMap<(u32, u32), &'static PgCast>,
+    procs: HashMap<u32, &'static PgProc>,
+    procs_by_name: HashMap<&'static str, Vec<&'static PgProc>>,
+    operators_by_name: HashMap<&'static str, Vec<&'static PgOperator>>,
+}
+
+fn index() -> &'static Index {
+    static I: OnceLock<Index> = OnceLock::new();
+    I.get_or_init(|| {
+        let mut procs_by_name: HashMap<&'static str, Vec<&'static PgProc>> = HashMap::new();
+        for p in data::PROCS {
+            procs_by_name.entry(p.name).or_default().push(p);
+        }
+        let mut operators_by_name: HashMap<&'static str, Vec<&'static PgOperator>> = HashMap::new();
+        for o in data::OPERATORS {
+            operators_by_name.entry(o.name).or_default().push(o);
+        }
+        Index {
+            types: data::TYPES.iter().map(|t| (t.oid, t)).collect(),
+            casts: data::CASTS.iter().map(|c| ((c.source, c.target), c)).collect(),
+            procs: data::PROCS.iter().map(|p| (p.oid, p)).collect(),
+            procs_by_name,
+            operators_by_name,
+        }
+    })
+}
+
+/// SearchSysCache(TYPEOID)
+pub fn type_row(oid: u32) -> Option<&'static PgType> {
+    index().types.get(&oid).copied()
+}
+
+/// SearchSysCache2(CASTSOURCETARGET)
+pub fn cast_row(source: u32, target: u32) -> Option<&'static PgCast> {
+    index().casts.get(&(source, target)).copied()
+}
+
+/// SearchSysCache(PROCOID)
+pub fn proc_row(oid: u32) -> Option<&'static PgProc> {
+    index().procs.get(&oid).copied()
+}
+
+/// Functions with a name (SearchSysCacheList(PROCNAMEARGSNSP) by name)
+pub fn procs_named(name: &str) -> &'static [&'static PgProc] {
+    index().procs_by_name.get(name).map(|v| v.as_slice()).unwrap_or(&[])
+}
+
+/// Operators with a name
+pub fn operators_named(name: &str) -> &'static [&'static PgOperator] {
+    index().operators_by_name.get(name).map(|v| v.as_slice()).unwrap_or(&[])
+}
+
+/// get_element_type(): the element type of a "true" array type (typelem
+/// set and typlen -1), or 0.
+pub fn get_element_type(oid: u32) -> u32 {
+    match type_row(oid) {
+        Some(t) if t.elem != 0 && t.len == -1 => t.elem,
+        _ => 0,
+    }
+}
+
+/// get_type_category_preferred()
+pub fn type_category_preferred(oid: u32) -> (char, bool) {
+    match type_row(oid) {
+        Some(t) => (t.category, t.preferred),
+        None => ('\0', false),
+    }
+}

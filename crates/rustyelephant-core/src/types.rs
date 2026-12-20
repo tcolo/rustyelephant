@@ -1089,35 +1089,22 @@ fn cannot_cast<T>(from: &DataType, to: &DataType) -> PgResult<T> {
 /// Can `from` be implicitly / by assignment coerced to `to`?
 /// (A simplified view of pg_cast castcontext 'i' and 'a'.)
 pub fn can_coerce(from: &DataType, to: &DataType, assignment: bool) -> bool {
-    if from == to || matches!(from, DataType::Unknown) || (from.is_datetime() && from.same_base(to)) {
+    use crate::pgcat::parse_coerce::CoercionContext as C;
+    can_coerce_ctx(from, to, if assignment { C::Assignment } else { C::Implicit })
+}
+
+/// can_coerce_type() from the PostgreSQL 19 port, on rustyelephant types.
+/// Types that differ only in typmod are the same pg_type (length coercion
+/// is applied separately, as in PostgreSQL).
+pub fn can_coerce_ctx(from: &DataType, to: &DataType, ccontext: crate::pgcat::parse_coerce::CoercionContext) -> bool {
+    if from == to || matches!(from, DataType::Unknown) {
         return true;
     }
-    // date -> timestamp -> timestamptz implicitly; the reverse by assignment
-    if let (Some(a), Some(b)) = (from.datetime_rank(), to.datetime_rank()) {
-        return assignment || a <= b;
+    let (f, t) = (from.oid(), to.oid());
+    if f == 0 || t == 0 {
+        return false;
     }
-    match (from, to) {
-        (a, DataType::Oid | DataType::Reg(_)) if a.is_integer() || a.is_oidlike() => return true,
-        (DataType::Oid | DataType::Reg(_), b) if b.is_integer() => return assignment && !matches!(b, DataType::Int2),
-        (DataType::Int2Vector | DataType::OidVector | DataType::Array(_), DataType::Array(b)) => {
-            return can_coerce(&from.elem_type().unwrap(), b, assignment);
-        }
-        (DataType::Time(_), DataType::Interval) => return true,
-        (DataType::Timestamp(_) | DataType::TimestampTz(_) | DataType::Interval, DataType::Time(_)) => return assignment,
-        _ => {}
-    }
-    if from.is_numeric() && to.is_numeric() {
-        // implicit: only widening; assignment: any numeric
-        return assignment || from.numeric_rank() <= to.numeric_rank();
-    }
-    if from.is_string() && to.is_string() {
-        return true;
-    }
-    // assignment to string columns from any type (I/O conversion)
-    if assignment && to.is_string() {
-        return true;
-    }
-    false
+    crate::pgcat::parse_coerce::can_coerce_type(f, t, ccontext)
 }
 
 /// Comparison used by btree opclasses, ORDER BY, GROUP BY, DISTINCT.

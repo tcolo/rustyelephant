@@ -893,13 +893,9 @@ impl<'a> Binder<'a> {
                 if from == to {
                     return Ok((b, to));
                 }
-                // explicit casts: numeric<->numeric, anything<->string, int<->bool
-                let ok = can_coerce(&from, &to, true)
-                    || from.is_string()
-                    || (from == DataType::Bool && to == DataType::Int4)
-                    || (from == DataType::Int4 && to == DataType::Bool);
-                if !ok {
-                    return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot cast type {} to {}", from.name(), to.name());
+                // explicit casts: whatever pg_cast allows in COERCION_EXPLICIT
+                if !crate::types::can_coerce_ctx(&from, &to, crate::pgcat::parse_coerce::CoercionContext::Explicit) {
+                    return pg_err!(code::CANNOT_COERCE, "cannot cast type {} to {}", from.name(), to.name());
                 }
                 Ok((BExpr::Cast { expr: Box::new(b), from, to: to.clone(), explicit: true }, to))
             }
@@ -926,10 +922,10 @@ impl<'a> Binder<'a> {
                     Some(e) => Some(self.bind_expr(e)?),
                     None => None,
                 };
-                let mut types: Vec<DataType> = results.iter().map(|(_, t)| t.clone()).collect();
-                if let Some((_, t)) = &else_b {
-                    types.push(t.clone());
-                }
+                // transformCaseExpr(): the ELSE result (a NULL when absent) comes
+                // first, as "the most significant type in determining preferred type"
+                let mut types: Vec<DataType> = vec![else_b.as_ref().map(|(_, t)| t.clone()).unwrap_or(DataType::Unknown)];
+                types.extend(results.iter().map(|(_, t)| t.clone()));
                 let ty = select_common_type(&types, "CASE")?;
                 let mut out = Vec::new();
                 for (c, (r, rt)) in conds.into_iter().zip(results) {
@@ -1956,6 +1952,8 @@ fn bind_literal(l: &Literal) -> Typed {
 /// The type without typmods (timestamp(3) -> timestamp).
 fn base_type(t: &DataType) -> DataType {
     match t {
+        DataType::Varchar(_) => DataType::Varchar(None),
+        DataType::Numeric(_) => DataType::Numeric(None),
         DataType::Time(_) => DataType::Time(None),
         DataType::Timestamp(_) => DataType::Timestamp(None),
         DataType::TimestampTz(_) => DataType::TimestampTz(None),
@@ -1964,29 +1962,27 @@ fn base_type(t: &DataType) -> DataType {
 }
 
 /// select_common_type() from parse_coerce.c, simplified.
+/// select_common_type() (ported in pgcat::parse_coerce) plus
+/// select_common_typmod(): the typmod survives only when every input with
+/// the chosen type has the same one.
 pub fn select_common_type(types: &[DataType], context: &str) -> PgResult<DataType> {
-    let known: Vec<&DataType> = types.iter().filter(|t| **t != DataType::Unknown).collect();
-    let Some(first) = known.first() else { return Ok(DataType::Text) };
-    let mut result = (*first).clone();
-    for t in &known[1..] {
-        if *t == &result {
-            continue;
+    let oids: Vec<u32> = types.iter().map(|t| t.oid()).collect();
+    let oid = crate::pgcat::parse_coerce::select_common_type_from_oids(&oids).map_err(|(a, b)| {
+        PgError::new(
+            code::DATATYPE_MISMATCH,
+            format!("{context} types {} and {} cannot be matched", crate::syscat::format_type(a, None), crate::syscat::format_type(b, None)),
+        )
+    })?;
+    let same: Vec<&DataType> = types.iter().filter(|t| t.oid() == oid).collect();
+    if let Some(first) = same.first() {
+        if same.iter().all(|t| t == first) && types.iter().all(|t| t.oid() == oid || *t == DataType::Unknown) {
+            return Ok((*first).clone());
         }
-        if t.is_numeric() && result.is_numeric() {
-            result = DataType::numeric_common(&result, t);
-        } else if let (Some(a), Some(b)) = (result.datetime_rank(), t.datetime_rank()) {
-            result = if a >= b { base_type(&result) } else { base_type(t) };
-        } else if result.is_datetime() && result.same_base(t) {
-            result = base_type(&result);
-        } else if t.is_string() && result.is_string() {
-            result = DataType::Text;
-        } else if (t.is_oidlike() || t.is_integer()) && (result.is_oidlike() || result.is_integer()) && (t.is_oidlike() || result.is_oidlike()) {
-            result = DataType::Oid;
-        } else {
-            return pg_err!(code::DATATYPE_MISMATCH, "{context} types {} and {} cannot be matched", result.name(), t.name());
-        }
+        return Ok(base_type(first));
     }
-    Ok(result)
+    crate::syscat::type_by_oid(oid)
+        .map(|t| base_type(&t))
+        .ok_or_else(|| PgError::new(code::FEATURE_NOT_SUPPORTED, format!("type {} is not implemented yet", crate::syscat::format_type(oid, None))))
 }
 
 fn agg_by_name(name: &str, star: bool, nargs: usize) -> Option<AggFunc> {
