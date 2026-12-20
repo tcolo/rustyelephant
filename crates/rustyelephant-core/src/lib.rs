@@ -1,4 +1,4 @@
-//! pgoxide-core: a Rust port of the PostgreSQL query engine.
+//! rustyelephant-core: a Rust port of the PostgreSQL query engine.
 //!
 //! Pipeline, mirroring PostgreSQL's backend:
 //!   lexer (scan.l) -> parser (gram.y) -> analyze (parser/analyze.c + a

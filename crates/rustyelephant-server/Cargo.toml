@@ -1,6 +1,6 @@
 [package]
-description = "PostgreSQL wire-protocol server for the pgoxide engine"
-name = "pgoxide-server"
+description = "PostgreSQL wire-protocol server for the rustyelephant engine"
+name = "rustyelephant-server"
 version = "0.1.0"
 edition = "2024"
 license = "PostgreSQL"
@@ -10,7 +10,7 @@ license = "PostgreSQL"
 async-trait = "0.1.92"
 bytes = "1"
 futures = "0.3.34"
-pgoxide-core = { version = "0.1.0", path = "../pgoxide-core" }
+rustyelephant-core = { version = "0.1.0", path = "../rustyelephant-core" }
 pgwire = "0.44.0"
 postgres-types = "0.2"
 tokio = { version = "1.54.2", features = ["full"] }

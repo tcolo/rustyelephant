@@ -1,0 +1,9 @@
+[package]
+description = "rustyelephant query engine: a Rust port of the PostgreSQL backend"
+name = "rustyelephant-core"
+version = "0.1.0"
+edition = "2024"
+license = "PostgreSQL"
+
+
+[dependencies]

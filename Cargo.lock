@@ -675,23 +675,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pgoxide-core"
-version = "0.1.0"
-
-[[package]]
-name = "pgoxide-server"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "futures",
- "pgoxide-core",
- "pgwire",
- "postgres-types",
- "tokio",
-]
-
-[[package]]
 name = "pgwire"
 version = "0.44.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1019,6 +1002,23 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "rustyelephant-core"
+version = "0.1.0"
+
+[[package]]
+name = "rustyelephant-server"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures",
+ "pgwire",
+ "postgres-types",
+ "rustyelephant-core",
+ "tokio",
+]
 
 [[package]]
 name = "ryu"

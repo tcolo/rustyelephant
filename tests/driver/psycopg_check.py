@@ -91,7 +91,7 @@ bad = 0
 for a, b in zip(ref, oxide):
     if a != b:
         bad += 1
-        print("MISMATCH\n  postgres:", a, "\n  pgoxide: ", b)
+        print("MISMATCH\n  postgres:", a, "\n  rustyelephant: ", b)
 if len(ref) != len(oxide):
     bad += 1
     print("length mismatch", len(ref), len(oxide))

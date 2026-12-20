@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Differential test: run each tests/compat/*.sql file through psql against a
-# reference PostgreSQL and against pgoxide, then diff the outputs.
+# reference PostgreSQL and against rustyelephant, then diff the outputs.
 #   REF_PORT  port of the reference PostgreSQL (default 5433)
-#   OXIDE_PORT port of pgoxide-server (default 5440)
-# Error cursor positions ("at character N") are only produced by pgoxide for
+#   OXIDE_PORT port of rustyelephant-server (default 5440)
+# Error cursor positions ("at character N") are only produced by rustyelephant for
 # syntax errors so far, so they are stripped before comparing.
 set -u
 REF_PORT=${REF_PORT:-5433}
 OXIDE_PORT=${OXIDE_PORT:-5440}
 DIR=$(cd "$(dirname "$0")" && pwd)
-OUT=${OUT:-/tmp/pgoxide-compat}
+OUT=${OUT:-/tmp/rustyelephant-compat}
 mkdir -p "$OUT"
 fail=0
 for f in "$DIR"/*.sql; do

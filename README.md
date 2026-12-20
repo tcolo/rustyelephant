@@ -1,4 +1,4 @@
-# pgoxide
+# rustyelephant
 
 A port of PostgreSQL to Rust, written from the PostgreSQL sources and
 documentation. It is an independent codebase and does not use pgrust.
@@ -8,7 +8,7 @@ to over the PostgreSQL v3 wire protocol. It has PostgreSQL's SQL grammar, type
 rules, error codes and output formatting, and stores data in memory.
 
 ```
-cargo run --release -p pgoxide-server -- -p 5432
+cargo run --release -p rustyelephant-server -- -p 5432
 psql -h 127.0.0.1 -p 5432 -U postgres
 ```
 
@@ -18,15 +18,15 @@ Authentication is `trust`, and data lives in memory until the server stops.
 
 | Crate / module | PostgreSQL counterpart |
 |---|---|
-| `pgoxide-core::lexer` | `src/backend/parser/scan.l` |
-| `pgoxide-core::parser`, `ast` | `gram.y`, `nodes/parsenodes.h` |
-| `pgoxide-core::analyze` | `parser/analyze.c`, `parse_expr.c`, `parse_coerce.c`, `parse_agg.c`, `parse_target.c` (plus a minimal planner) |
-| `pgoxide-core::plan` | `nodes/primnodes.h`, `nodes/plannodes.h` |
-| `pgoxide-core::exec` | `executor/nodeAgg.c`, `nodeNestloop.c`, `nodeSort.c`, `execExprInterp.c` … |
-| `pgoxide-core::types`, `numeric`, `funcs` | `utils/adt/*` (int, float, varlena, bool, numeric.c) |
-| `pgoxide-core::catalog` | system catalogs + heap, in memory |
-| `pgoxide-core::engine` | `tcop/postgres.c`, `tcop/utility.c`, `nodeModifyTable.c`, `access/transam/xact.c` |
-| `pgoxide-server` | `libpq` backend protocol, via [pgwire](https://github.com/sunng87/pgwire) (MIT/Apache-2.0) |
+| `rustyelephant-core::lexer` | `src/backend/parser/scan.l` |
+| `rustyelephant-core::parser`, `ast` | `gram.y`, `nodes/parsenodes.h` |
+| `rustyelephant-core::analyze` | `parser/analyze.c`, `parse_expr.c`, `parse_coerce.c`, `parse_agg.c`, `parse_target.c` (plus a minimal planner) |
+| `rustyelephant-core::plan` | `nodes/primnodes.h`, `nodes/plannodes.h` |
+| `rustyelephant-core::exec` | `executor/nodeAgg.c`, `nodeNestloop.c`, `nodeSort.c`, `execExprInterp.c` … |
+| `rustyelephant-core::types`, `numeric`, `funcs` | `utils/adt/*` (int, float, varlena, bool, numeric.c) |
+| `rustyelephant-core::catalog` | system catalogs + heap, in memory |
+| `rustyelephant-core::engine` | `tcop/postgres.c`, `tcop/utility.c`, `nodeModifyTable.c`, `access/transam/xact.c` |
+| `rustyelephant-server` | `libpq` backend protocol, via [pgwire](https://github.com/sunng87/pgwire) (MIT/Apache-2.0) |
 
 The design is idiomatic Rust rather than a line-by-line translation.
 `Result` takes the place of `ereport`/`longjmp`, and owned values take the
@@ -55,7 +55,7 @@ python3 tests/driver/psycopg_check.py 5433 5440   # driver-level comparison
 ```
 
 `tests/compat` runs each `.sql` file through `psql -a` against a reference
-PostgreSQL (`REF_PORT`, default 5433) and against pgoxide (`OXIDE_PORT`,
+PostgreSQL (`REF_PORT`, default 5433) and against rustyelephant (`OXIDE_PORT`,
 default 5440), then diffs the output. Both files currently produce output
 identical to PostgreSQL 16. The comparison ignores error cursor positions,
 because only syntax errors report them so far. The psycopg check (22 cases)

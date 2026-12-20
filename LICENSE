@@ -1,6 +1,6 @@
-pgoxide — a Rust port of PostgreSQL
+rustyelephant — a Rust port of PostgreSQL
 
-Copyright (c) 2026, the pgoxide contributors
+Copyright (c) 2026, the rustyelephant contributors
 
 Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 Portions Copyright (c) 1994, The Regents of the University of California

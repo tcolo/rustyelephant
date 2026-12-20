@@ -1,5 +1,5 @@
-//! pgoxide server: speaks the PostgreSQL v3 wire protocol (via pgwire) and
-//! runs queries on the pgoxide-core engine. One `Session` per connection,
+//! rustyelephant server: speaks the PostgreSQL v3 wire protocol (via pgwire) and
+//! runs queries on the rustyelephant-core engine. One `Session` per connection,
 //! like one backend process per connection in PostgreSQL.
 
 use std::fmt::Debug;
@@ -31,13 +31,13 @@ use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 use pgwire::tokio::process_socket;
 
 use bytes::{BufMut, BytesMut};
-use pgoxide_core::ast::Statement;
-use pgoxide_core::numeric::Numeric;
+use rustyelephant_core::ast::Statement;
+use rustyelephant_core::numeric::Numeric;
 use pgwire::types::ToSqlText;
 use pgwire::types::format::FormatOptions;
 use postgres_types::{IsNull, ToSql, to_sql_checked};
-use pgoxide_core::plan::OutputColumn;
-use pgoxide_core::{DataType, Database, Datum, ExecResult, PgError, Session, TxnEvent};
+use rustyelephant_core::plan::OutputColumn;
+use rustyelephant_core::{DataType, Database, Datum, ExecResult, PgError, Session, TxnEvent};
 
 /// Per-connection state stored in pgwire's session extensions.
 struct ConnSession(Mutex<Session>);
@@ -74,7 +74,7 @@ impl StartupHandler for Backend {
             let (pid, key) = self.pid_gen.generate(client);
             client.set_pid_and_secret_key(pid, key);
             let mut params = DefaultServerParameterProvider::default();
-            params.server_version = "17.0 (pgoxide 0.1.0)".to_string();
+            params.server_version = "17.0 (rustyelephant 0.1.0)".to_string();
             finish_authentication(client, &params).await?;
         }
         Ok(())
@@ -180,7 +180,7 @@ fn encode_rows(fields: Arc<Vec<FieldInfo>>, rows: Vec<Vec<Datum>>) -> PgWireResu
             let ty = f.datatype().clone();
             let opts = f.format_options().clone();
             if f.format() == FieldFormat::Text {
-                // use pgoxide's own output functions for exact PostgreSQL text output
+                // use rustyelephant's own output functions for exact PostgreSQL text output
                 encoder.encode_field_with_type_and_format(&d.to_text(), &ty, FieldFormat::Text, &opts)?;
                 continue;
             }
@@ -316,7 +316,7 @@ fn decode_params(portal: &Portal<Statement>, types: &[DataType]) -> PgWireResult
                 }
             }
             _ => portal.parameter::<String>(i, &Type::TEXT)?.map(|s| {
-                pgoxide_core::types::datum_from_text(&s, &dt).unwrap_or(Datum::Text(s))
+                rustyelephant_core::types::datum_from_text(&s, &dt).unwrap_or(Datum::Text(s))
             }),
         };
         out.push(d.unwrap_or(Datum::Null));
@@ -416,7 +416,7 @@ fn parse_args() -> (String, u16) {
             "-h" | "--host" => host = args.next().expect("missing value for --host"),
             "-p" | "--port" => port = args.next().and_then(|p| p.parse().ok()).expect("invalid --port"),
             "--help" => {
-                println!("usage: pgoxide-server [-h HOST] [-p PORT]");
+                println!("usage: rustyelephant-server [-h HOST] [-p PORT]");
                 std::process::exit(0);
             }
             other => {
@@ -442,7 +442,7 @@ async fn main() {
         eprintln!("could not bind {addr}: {e}");
         std::process::exit(1);
     });
-    eprintln!("pgoxide listening on {addr} (trust authentication, in-memory storage)");
+    eprintln!("rustyelephant listening on {addr} (trust authentication, in-memory storage)");
     loop {
         let Ok((socket, _)) = listener.accept().await else { continue };
         let f = factory.clone();
