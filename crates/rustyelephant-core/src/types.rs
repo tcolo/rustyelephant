@@ -47,6 +47,8 @@ pub enum DataType {
     /// int2vector / oidvector: zero-based vectors used in pg_index
     Int2Vector,
     OidVector,
+    /// json: validated text (only built by json_build_object/array so far)
+    Json,
     Unknown,
 }
 
@@ -128,6 +130,7 @@ impl DataType {
             DataType::Int2Vector => 22,
             DataType::OidVector => 30,
             DataType::Array(e) => e.array_oid(),
+            DataType::Json => 114,
             DataType::Unknown => 705,
         }
     }
@@ -162,6 +165,7 @@ impl DataType {
             DataType::QChar => 1002,
             DataType::Int2Vector => 1006,
             DataType::OidVector => 1013,
+            DataType::Json => 199,
             DataType::NodeTree | DataType::Array(_) | DataType::Unknown => 0,
         }
     }
@@ -216,6 +220,7 @@ impl DataType {
             DataType::Int2Vector => "int2vector".into(),
             DataType::OidVector => "oidvector".into(),
             DataType::Array(e) => format!("{}[]", e.name()),
+            DataType::Json => "json".into(),
             DataType::Unknown => "unknown".into(),
         }
     }
@@ -246,6 +251,7 @@ impl DataType {
             DataType::Int2Vector => "int2vector",
             DataType::OidVector => "oidvector",
             DataType::Array(e) => array_typname(e),
+            DataType::Json => "json",
             DataType::Unknown => "unknown",
         }
     }
@@ -284,6 +290,7 @@ impl DataType {
             "pg_node_tree" => DataType::NodeTree,
             "int2vector" => DataType::Int2Vector,
             "oidvector" => DataType::OidVector,
+            "json" => DataType::Json,
             "bool" | "boolean" => DataType::Bool,
             "int2" | "smallint" => DataType::Int2,
             "int" | "int4" | "integer" => DataType::Int4,
@@ -402,6 +409,7 @@ fn array_typname(e: &DataType) -> &'static str {
         DataType::Name => "_name",
         DataType::QChar => "_char",
         DataType::Int2Vector => "_int2vector",
+        DataType::Json => "_json",
         DataType::OidVector => "_oidvector",
         _ => "anyarray",
     }
@@ -640,6 +648,87 @@ pub fn array_in(s: &str, elem: &DataType, elem_in: &mut dyn FnMut(&str) -> PgRes
     Ok(Datum::Array(std::sync::Arc::new(ArrayVal { lower, items, elem_oid: elem.oid(), vector: false })))
 }
 
+/// Check that text is one JSON value (json_in's validation).
+fn json_check(s: &str) -> Result<(), ()> {
+    fn ws(b: &[u8], i: &mut usize) {
+        while *i < b.len() && (b[*i] as char).is_ascii_whitespace() {
+            *i += 1;
+        }
+    }
+    fn val(b: &[u8], i: &mut usize, depth: usize) -> Result<(), ()> {
+        if depth > 1000 {
+            return Err(());
+        }
+        ws(b, i);
+        match b.get(*i) {
+            Some(b'{') | Some(b'[') => {
+                let close = if b[*i] == b'{' { b'}' } else { b']' };
+                let obj = close == b'}';
+                *i += 1;
+                ws(b, i);
+                if b.get(*i) == Some(&close) {
+                    *i += 1;
+                    return Ok(());
+                }
+                loop {
+                    if obj {
+                        ws(b, i);
+                        if b.get(*i) != Some(&b'"') {
+                            return Err(());
+                        }
+                        val(b, i, depth + 1)?;
+                        ws(b, i);
+                        if b.get(*i) != Some(&b':') {
+                            return Err(());
+                        }
+                        *i += 1;
+                    }
+                    val(b, i, depth + 1)?;
+                    ws(b, i);
+                    match b.get(*i) {
+                        Some(b',') => *i += 1,
+                        Some(c) if *c == close => {
+                            *i += 1;
+                            return Ok(());
+                        }
+                        _ => return Err(()),
+                    }
+                }
+            }
+            Some(b'"') => {
+                *i += 1;
+                while let Some(&c) = b.get(*i) {
+                    *i += 1;
+                    match c {
+                        b'"' => return Ok(()),
+                        b'\\' => *i += 1,
+                        _ => {}
+                    }
+                }
+                Err(())
+            }
+            Some(_) => {
+                let start = *i;
+                while *i < b.len() && !matches!(b[*i], b',' | b'}' | b']' | b':') && !(b[*i] as char).is_ascii_whitespace() {
+                    *i += 1;
+                }
+                let w = &b[start..*i];
+                if w == b"true" || w == b"false" || w == b"null" || std::str::from_utf8(w).ok().and_then(|x| x.parse::<f64>().ok()).is_some() {
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            }
+            None => Err(()),
+        }
+    }
+    let b = s.as_bytes();
+    let mut i = 0;
+    val(b, &mut i, 0)?;
+    ws(b, &mut i);
+    if i == b.len() { Ok(()) } else { Err(()) }
+}
+
 /// int2vector / oidvector input: space-separated, zero-based.
 pub fn vector_in(s: &str, ty: &DataType) -> PgResult<Datum> {
     let elem = ty.elem_type().unwrap();
@@ -771,6 +860,10 @@ pub fn datum_from_text(s: &str, ty: &DataType) -> PgResult<Datum> {
         DataType::QChar => Datum::Text(s.chars().next().map(|c| c.to_string()).unwrap_or_default()),
         DataType::NodeTree => Datum::Text(s.to_string()),
         DataType::Int2Vector | DataType::OidVector => vector_in(s, ty)?,
+        DataType::Json => {
+            json_check(s).map_err(|_| PgError::new(code::INVALID_TEXT_REPRESENTATION, "invalid input syntax for type json"))?;
+            Datum::Text(s.to_string())
+        }
         DataType::Array(e) => array_in(s, e, &mut |v| datum_from_text(v, e))?,
         DataType::Varchar(n) => Datum::Text(check_length(s, *n, false)?),
         DataType::Char(n) => Datum::Text(check_length(s, Some(*n), true)?),

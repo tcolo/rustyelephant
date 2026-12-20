@@ -59,10 +59,12 @@ impl Scope {
 }
 
 /// Session information visible to SQL functions.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SessionInfo {
     pub user: String,
     pub database: String,
+    /// run-time settings (GUCs) as of the statement, for current_setting()
+    pub settings: std::sync::Arc<std::collections::BTreeMap<String, String>>,
 }
 
 pub struct Binder<'a> {
@@ -516,6 +518,18 @@ impl<'a> Binder<'a> {
                 Ok(out)
             }
             SelectItem::Expr { expr, alias } => {
+                if let Expr::Func { name, args, star: false, distinct: false, filter: None, order_by } = expr {
+                    let n = name.strip_prefix("pg_catalog.").unwrap_or(name);
+                    if order_by.is_empty() && matches!(n, "generate_series" | "unnest" | "generate_subscripts") {
+                        let mut b = Vec::new();
+                        for a in args {
+                            b.push(self.bind_expr(a)?);
+                        }
+                        let (func, bargs, ty) = self.bind_srf(n, b)?;
+                        let name = alias.clone().unwrap_or_else(|| figure_colname(expr));
+                        return Ok(vec![(BExpr::SrfCall { func, args: bargs }, OutputColumn { name, ty, table_oid: None, attnum: None })]);
+                    }
+                }
                 let (e, ty) = self.bind_expr(expr)?;
                 let name = alias.clone().unwrap_or_else(|| figure_colname(expr));
                 let (table_oid, attnum) = self.column_origin(expr);
@@ -927,7 +941,16 @@ impl<'a> Binder<'a> {
                 };
                 Ok((BExpr::Case { whens: out, else_expr }, ty))
             }
-            Expr::Func { name, args, star, distinct, filter } => self.bind_func(name, args, *star, *distinct, filter.as_deref()),
+            Expr::Func { name, args, star, distinct, filter, order_by } => {
+                if !order_by.is_empty() {
+                    let n = name.strip_prefix("pg_catalog.").unwrap_or(name);
+                    let Some(agg) = agg_by_name(n, *star, args.len()) else {
+                        return pg_err!(code::WRONG_OBJECT_TYPE, "ORDER BY specified, but {n} is not an aggregate function");
+                    };
+                    return self.bind_agg_ordered(agg, n, args, *distinct, filter.as_deref(), order_by);
+                }
+                self.bind_func(name, args, *star, *distinct, filter.as_deref())
+            }
             Expr::Exists { query, negated } => {
                 let q = self.bind_subquery(query)?;
                 Ok((BExpr::SubLink { kind: SubLinkKind::Exists, plan: Box::new(q), test: None, negated: *negated }, DataType::Bool))
@@ -1038,8 +1061,16 @@ impl<'a> Binder<'a> {
         let Some((func, params, optional, result)) = crate::syscat::cat_func(name) else { return Ok(None) };
         let types: Vec<DataType> = bound.iter().map(|x| x.1.clone()).collect();
         let n = bound.len();
-        if n > params.len() || n + optional < params.len() {
+        if !matches!(func, C::JsonBuildObject | C::JsonBuildArray) && (n > params.len() || n + optional < params.len()) {
             return Err(func_not_exist(display, &types));
+        }
+        if matches!(func, C::JsonBuildObject | C::JsonBuildArray) {
+            // variadic "any": unknown literals become text
+            let mut args = Vec::new();
+            for (e, t) in bound {
+                args.push(if t == DataType::Unknown { self.coerce(e, &t, &DataType::Text, false)? } else { e });
+            }
+            return Ok(Some((BExpr::Cat { func, args, ty: DataType::Json }, DataType::Json)));
         }
         if matches!(func, C::AlwaysTrue | C::AlwaysNull | C::Description) {
             let args = bound.into_iter().map(|x| x.0).collect();
@@ -1474,8 +1505,11 @@ impl<'a> Binder<'a> {
 
         // pg_typeof is resolved at parse time
         if name == "pg_typeof" && bound.len() == 1 {
-            let t = if types[0] == DataType::Unknown { "unknown".to_string() } else { types[0].name() };
-            return Ok((BExpr::Const(Datum::Text(t)), DataType::Text));
+            // a regtype: the type without its modifier, as format_type(oid, NULL) prints it
+            let oid = types[0].oid();
+            let t = crate::syscat::format_type(oid, None);
+            let ty = DataType::Reg(crate::types::RegKind::Type);
+            return Ok((BExpr::Const(Datum::Reg(oid, Some(std::sync::Arc::from(t.as_str())))), ty));
         }
 
         // (function, argument types (None = any), variadic last, result type)
@@ -1691,6 +1725,10 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_agg(&mut self, func: AggFunc, name: &str, args: &[Expr], distinct: bool, filter: Option<&Expr>) -> PgResult<Typed> {
+        self.bind_agg_ordered(func, name, args, distinct, filter, &[])
+    }
+
+    fn bind_agg_ordered(&mut self, func: AggFunc, name: &str, args: &[Expr], distinct: bool, filter: Option<&Expr>, order_by: &[ast::OrderItem]) -> PgResult<Typed> {
         match self.scope().mode {
             Mode::NoAgg(what) => {
                 return pg_err!(code::GROUPING_ERROR, "aggregate functions are not allowed in {what}");
@@ -1712,6 +1750,30 @@ impl<'a> Binder<'a> {
                 Err(e) => {
                     err = Some(e);
                     break;
+                }
+            }
+        }
+        let mut order = Vec::new();
+        if err.is_none() {
+            for o in order_by {
+                if contains_agg(&o.expr) {
+                    err = Some(PgError::new(code::GROUPING_ERROR, "aggregate function calls cannot be nested"));
+                    break;
+                }
+                match self.bind_expr(&o.expr) {
+                    Ok((e, _)) => order.push(SortKey { expr: e, desc: o.desc, nulls_first: o.nulls_first.unwrap_or(o.desc) }),
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+        if err.is_none() && distinct && !order_by.is_empty() {
+            // ORDER BY expressions of a DISTINCT aggregate must be among its arguments
+            for o in order_by {
+                if !args.contains(&o.expr) {
+                    err = Some(PgError::new(code::INVALID_COLUMN_REFERENCE, "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list"));
                 }
             }
         }
@@ -1767,6 +1829,15 @@ impl<'a> Binder<'a> {
                 }
                 (DataType::Text, vec![DataType::Text, DataType::Text])
             }
+            AggFunc::ArrayAgg => {
+                let t = match &arg_type {
+                    DataType::Unknown => DataType::Text,
+                    DataType::Int2Vector | DataType::OidVector => return pg_err!(code::FEATURE_NOT_SUPPORTED, "array_agg of arrays is not implemented yet"),
+                    t if t.is_array() => return pg_err!(code::FEATURE_NOT_SUPPORTED, "array_agg of arrays is not implemented yet"),
+                    t => t.clone(),
+                };
+                (DataType::Array(Box::new(t.clone())), vec![t])
+            }
         };
         let mut out = Vec::new();
         for ((b, t), w) in bound.into_iter().zip(want.iter()) {
@@ -1777,6 +1848,7 @@ impl<'a> Binder<'a> {
             args: out,
             distinct,
             filter: filter_b,
+            order,
             arg_type: want.first().cloned().unwrap_or(DataType::Int8),
             result_type: result_type.clone(),
         };
@@ -1923,12 +1995,14 @@ fn agg_by_name(name: &str, star: bool, nargs: usize) -> Option<AggFunc> {
         ("bool_and" | "every", false, 1) => AggFunc::BoolAnd,
         ("bool_or", false, 1) => AggFunc::BoolOr,
         ("string_agg", false, 2) => AggFunc::StringAgg,
+        ("array_agg", false, 1) => AggFunc::ArrayAgg,
         _ => return None,
     })
 }
 
 fn is_agg_name(name: &str) -> bool {
-    matches!(name, "count" | "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "every" | "string_agg")
+    let name = name.strip_prefix("pg_catalog.").unwrap_or(name);
+    matches!(name, "count" | "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "every" | "string_agg" | "array_agg")
 }
 
 /// Does the expression contain an aggregate call at this query level?
@@ -1943,7 +2017,7 @@ pub fn contains_agg(e: &Expr) -> bool {
     found
 }
 
-fn contains_sublink(e: &Expr) -> bool {
+pub fn contains_sublink(e: &Expr) -> bool {
     let mut found = false;
     walk_expr(e, &mut |x| {
         if matches!(x, Expr::Exists { .. } | Expr::ScalarSubquery(_) | Expr::InSubquery { .. } | Expr::ArraySubquery(_) | Expr::AnyAllSubquery { .. }) {
@@ -2025,7 +2099,7 @@ fn refs_current_row(e: &BExpr) -> bool {
         BExpr::Case { whens, else_expr } => {
             whens.iter().any(|(a, b)| refs_current_row(a) || refs_current_row(b)) || else_expr.as_ref().is_some_and(|x| refs_current_row(x))
         }
-        BExpr::Func { args, .. } | BExpr::Cat { args, .. } | BExpr::ArrayCons { items: args, .. } => args.iter().any(refs_current_row),
+        BExpr::Func { args, .. } | BExpr::Cat { args, .. } | BExpr::ArrayCons { items: args, .. } | BExpr::SrfCall { args, .. } => args.iter().any(refs_current_row),
         BExpr::Subscript { expr: left, index: right }
         | BExpr::ScalarArrayOp { left, right, .. }
         | BExpr::Regex { expr: left, pattern: right, .. } => refs_current_row(left) || refs_current_row(right),
@@ -2113,7 +2187,7 @@ fn plan_refs_outer(p: &Plan, depth: usize) -> bool {
         Plan::Agg { input, group_keys, aggs } => {
             plan_refs_outer(input, depth)
                 || group_keys.iter().any(e)
-                || aggs.iter().any(|a| a.args.iter().any(e) || a.filter.as_ref().is_some_and(e))
+                || aggs.iter().any(|a| a.args.iter().any(e) || a.filter.as_ref().is_some_and(e) || a.order.iter().any(|k| e(&k.expr)))
         }
         Plan::Project { input, exprs } => plan_refs_outer(input, depth) || exprs.iter().any(e),
         Plan::Unique { input, .. } | Plan::Trim { input, .. } => plan_refs_outer(input, depth),
@@ -2148,7 +2222,7 @@ fn expr_refs_outer(e: &BExpr, depth: usize) -> bool {
         BExpr::Neg { expr, .. } | BExpr::Not(expr) | BExpr::IsNull { expr, .. } | BExpr::IsBool { expr, .. } | BExpr::Cast { expr, .. } => r(expr),
         BExpr::InList { expr, list, .. } => r(expr) || list.iter().any(r),
         BExpr::Case { whens, else_expr } => whens.iter().any(|(a, b)| r(a) || r(b)) || else_expr.as_ref().is_some_and(|x| r(x)),
-        BExpr::Func { args, .. } | BExpr::Cat { args, .. } | BExpr::ArrayCons { items: args, .. } => args.iter().any(r),
+        BExpr::Func { args, .. } | BExpr::Cat { args, .. } | BExpr::ArrayCons { items: args, .. } | BExpr::SrfCall { args, .. } => args.iter().any(r),
         BExpr::Subscript { expr: left, index: right }
         | BExpr::ScalarArrayOp { left, right, .. }
         | BExpr::Regex { expr: left, pattern: right, .. } => r(left) || r(right),

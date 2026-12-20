@@ -127,19 +127,7 @@ pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec
             for a in args {
                 vals.push(eval(a, &empty, ctx, outer)?);
             }
-            let ty = match func {
-                crate::syscat::Srf::GenerateSeries => match vals.first() {
-                    Some(Datum::Int8(_)) => DataType::Int8,
-                    Some(Datum::Numeric(_)) => DataType::Numeric(None),
-                    _ => DataType::Int4,
-                },
-                crate::syscat::Srf::GenerateSeriesTs => match vals.first() {
-                    Some(Datum::TimestampTz(_)) => DataType::TimestampTz(None),
-                    _ => DataType::Timestamp(None),
-                },
-                _ => DataType::Unknown,
-            };
-            let out = crate::syscat::srf_rows(*func, &vals, &ty)?;
+            let out = srf_eval(*func, &vals)?;
             Ok(out
                 .into_iter()
                 .enumerate()
@@ -261,6 +249,39 @@ pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec
         Plan::Agg { input, group_keys, aggs } => {
             let rows = exec_plan(input, ctx, outer)?;
             exec_agg(rows, group_keys, aggs, ctx, outer)
+        }
+        Plan::Project { input, exprs } if exprs.iter().any(|e| matches!(e, BExpr::SrfCall { .. })) => {
+            // ProjectSet: set-returning functions run in lockstep; shorter
+            // results are padded with NULLs
+            let rows = exec_plan(input, ctx, outer)?;
+            let mut out = Vec::new();
+            for r in rows {
+                let mut cols: Vec<Result<Datum, Vec<Datum>>> = Vec::with_capacity(exprs.len());
+                for e in exprs {
+                    cols.push(match e {
+                        BExpr::SrfCall { func, args } => {
+                            let mut vals = Vec::with_capacity(args.len());
+                            for a in args {
+                                vals.push(eval(a, &r, ctx, outer)?);
+                            }
+                            Err(srf_eval(*func, &vals)?)
+                        }
+                        other => Ok(eval(other, &r, ctx, outer)?),
+                    });
+                }
+                let n = cols.iter().filter_map(|c| c.as_ref().err().map(|v| v.len())).max().unwrap_or(0);
+                for i in 0..n {
+                    out.push(
+                        cols.iter()
+                            .map(|c| match c {
+                                Ok(d) => d.clone(),
+                                Err(v) => v.get(i).cloned().unwrap_or(Datum::Null),
+                            })
+                            .collect(),
+                    );
+                }
+            }
+            Ok(out)
         }
         Plan::Project { input, exprs } => {
             let rows = exec_plan(input, ctx, outer)?;
@@ -429,6 +450,7 @@ enum AggState {
     MinMax(Option<Datum>),
     Bool(Option<bool>),
     Str(Option<String>),
+    Arr(Option<Vec<Datum>>),
 }
 
 fn init_state(a: &AggSpec) -> AggState {
@@ -447,12 +469,14 @@ fn init_state(a: &AggSpec) -> AggState {
         AggFunc::Min | AggFunc::Max => AggState::MinMax(None),
         AggFunc::BoolAnd | AggFunc::BoolOr => AggState::Bool(None),
         AggFunc::StringAgg => AggState::Str(None),
+        AggFunc::ArrayAgg => AggState::Arr(None),
     }
 }
 
 fn advance(a: &AggSpec, st: &mut AggState, args: &[Datum]) -> PgResult<()> {
     // strict transition functions skip NULL inputs
-    if a.func != AggFunc::CountStar && args.first().is_some_and(|d| d.is_null()) {
+    // (array_agg is not strict: it keeps NULLs)
+    if !matches!(a.func, AggFunc::CountStar | AggFunc::ArrayAgg) && args.first().is_some_and(|d| d.is_null()) {
         return Ok(());
     }
     match st {
@@ -506,6 +530,7 @@ fn advance(a: &AggSpec, st: &mut AggState, args: &[Datum]) -> PgResult<()> {
                 Some(c) => if a.func == AggFunc::BoolAnd { *c && v } else { *c || v },
             });
         }
+        AggState::Arr(cur) => cur.get_or_insert_with(Vec::new).push(args[0].clone()),
         AggState::Str(cur) => {
             let v = args[0].to_text().unwrap();
             match cur {
@@ -522,8 +547,10 @@ fn advance(a: &AggSpec, st: &mut AggState, args: &[Datum]) -> PgResult<()> {
     Ok(())
 }
 
-fn finalize(st: &AggState) -> PgResult<Datum> {
+fn finalize(a: &AggSpec, st: &AggState) -> PgResult<Datum> {
     Ok(match st {
+        AggState::Arr(None) => Datum::Null,
+        AggState::Arr(Some(v)) => crate::types::ArrayVal::new(v.clone(), &a.arg_type),
         AggState::Count(n) => Datum::Int8(*n),
         AggState::SumInt(None) | AggState::SumFloat(None) => Datum::Null,
         AggState::SumInt(Some(s)) => {
@@ -548,8 +575,14 @@ fn exec_agg(rows: Vec<Row>, keys: &[BExpr], aggs: &[AggSpec], ctx: &ExecCtx, out
     struct Group {
         states: Vec<AggState>,
         seen: Vec<BTreeSet<Key>>,
+        /// inputs of ordered aggregates: (sort values, arguments)
+        pending: Vec<Vec<(Vec<Datum>, Vec<Datum>)>>,
     }
-    let new_group = || Group { states: aggs.iter().map(init_state).collect(), seen: vec![BTreeSet::new(); aggs.len()] };
+    let new_group = || Group {
+        states: aggs.iter().map(init_state).collect(),
+        seen: vec![BTreeSet::new(); aggs.len()],
+        pending: vec![Vec::new(); aggs.len()],
+    };
     let mut groups: BTreeMap<Key, Group> = BTreeMap::new();
     for r in &rows {
         let mut k = Vec::with_capacity(keys.len());
@@ -569,6 +602,14 @@ fn exec_agg(rows: Vec<Row>, keys: &[BExpr], aggs: &[AggSpec], ctx: &ExecCtx, out
             if a.distinct && !g.seen[i].insert(Key(args.clone())) {
                 continue;
             }
+            if !a.order.is_empty() {
+                let mut keys = Vec::with_capacity(a.order.len());
+                for k in &a.order {
+                    keys.push(eval(&k.expr, r, ctx, outer)?);
+                }
+                g.pending[i].push((keys, args));
+                continue;
+            }
             advance(a, &mut g.states[i], &args)?;
         }
     }
@@ -577,10 +618,29 @@ fn exec_agg(rows: Vec<Row>, keys: &[BExpr], aggs: &[AggSpec], ctx: &ExecCtx, out
         groups.insert(Key(vec![]), new_group());
     }
     let mut out = Vec::with_capacity(groups.len());
-    for (k, g) in groups {
+    for (k, mut g) in groups {
+        for (i, a) in aggs.iter().enumerate() {
+            if a.order.is_empty() {
+                continue;
+            }
+            let mut inputs = std::mem::take(&mut g.pending[i]);
+            // a stable sort: rows with equal keys stay in input order
+            inputs.sort_by(|x, y| {
+                for (n, k) in a.order.iter().enumerate() {
+                    let c = sort_cmp(&x.0[n], &y.0[n], k.desc, k.nulls_first);
+                    if c != Ordering::Equal {
+                        return c;
+                    }
+                }
+                Ordering::Equal
+            });
+            for (_, args) in inputs {
+                advance(a, &mut g.states[i], &args)?;
+            }
+        }
         let mut row = k.0;
-        for s in &g.states {
-            row.push(finalize(s)?);
+        for (a, s) in aggs.iter().zip(&g.states) {
+            row.push(finalize(a, s)?);
         }
         out.push(row);
     }
@@ -802,6 +862,7 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
             let m = regex_match(&v, &p, *case_insensitive)?;
             Ok(Datum::Bool(m != *negated))
         }
+        BExpr::SrfCall { .. } => pg_err!(code::FEATURE_NOT_SUPPORTED, "set-returning functions are only implemented at the top of a select list"),
         BExpr::Cat { func, args, ty } => {
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
@@ -864,6 +925,23 @@ fn run_sublink(q: &Query, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> Pg
         ctx.cache.borrow_mut().insert(key, rows.clone());
     }
     Ok(rows)
+}
+
+/// Rows of a set-returning function; the result type follows the arguments.
+fn srf_eval(func: crate::syscat::Srf, vals: &[Datum]) -> PgResult<Vec<Datum>> {
+    let ty = match func {
+        crate::syscat::Srf::GenerateSeries => match vals.first() {
+            Some(Datum::Int8(_)) => DataType::Int8,
+            Some(Datum::Numeric(_)) => DataType::Numeric(None),
+            _ => DataType::Int4,
+        },
+        crate::syscat::Srf::GenerateSeriesTs => match vals.first() {
+            Some(Datum::TimestampTz(_)) => DataType::TimestampTz(None),
+            _ => DataType::Timestamp(None),
+        },
+        _ => DataType::Unknown,
+    };
+    crate::syscat::srf_rows(func, vals, &ty)
 }
 
 /// Equality conjuncts of a join qual with one side reading only the left

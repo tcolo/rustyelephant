@@ -11,10 +11,16 @@ pub enum Statement {
     DropTable { names: Vec<String>, if_exists: bool },
     CreateIndex(CreateIndexStmt),
     DropIndex { names: Vec<String>, if_exists: bool },
+    AlterTable(AlterTableStmt),
+    /// ALTER INDEX name RENAME TO new
+    AlterIndexRename { name: String, to: String, if_exists: bool },
     Truncate { names: Vec<String> },
     Begin,
     Commit,
     Rollback,
+    Savepoint { name: String },
+    Release { name: String },
+    RollbackTo { name: String },
     /// SET name = value / SET name TO value (accepted, mostly ignored)
     Set { name: String, value: String },
     /// SHOW name
@@ -146,12 +152,19 @@ pub struct ColumnDef {
     pub default: Option<Expr>,
     /// serial/bigserial: an implicit sequence default
     pub serial: bool,
+    /// CONSTRAINT names given for the column's PRIMARY KEY / UNIQUE
+    pub pk_name: Option<String>,
+    pub unique_name: Option<String>,
+    /// serial ... SEQUENCE NAME x (written by ALTER TABLE renames)
+    pub seq_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum TableConstraint {
-    PrimaryKey(Vec<String>),
-    Unique(Vec<String>),
+pub struct TableConstraint {
+    /// CONSTRAINT name, if given
+    pub name: Option<String>,
+    pub primary: bool,
+    pub columns: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -160,6 +173,163 @@ pub struct TypeName {
     pub typmod: Option<u32>,
     /// second modifier, e.g. the scale of numeric(p, s)
     pub scale: Option<i32>,
+}
+
+/// ALTER TABLE name action, ...
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterTableStmt {
+    pub table: String,
+    pub if_exists: bool,
+    pub actions: Vec<AlterAction>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterAction {
+    AddColumn { col: ColumnDef, if_not_exists: bool },
+    AddConstraint(TableConstraint),
+    DropColumn { name: String, if_exists: bool },
+    DropConstraint { name: String, if_exists: bool },
+    AlterType { column: String, type_name: TypeName, using: Option<Expr> },
+    SetDefault { column: String, default: Option<Expr> },
+    SetNotNull { column: String, not_null: bool },
+    RenameColumn { from: String, to: String },
+    RenameTable { to: String },
+    RenameConstraint { from: String, to: String },
+}
+
+impl TypeName {
+    /// SQL text that parses back to this type name.
+    pub fn to_sql(&self) -> String {
+        let (base, arr) = match self.name.strip_suffix("[]") {
+            Some(b) => (b, "[]"),
+            None => (self.name.as_str(), ""),
+        };
+        let mods = match (self.typmod, self.scale) {
+            (Some(p), Some(s)) => format!("({p},{s})"),
+            (Some(p), None) => format!("({p})"),
+            _ => String::new(),
+        };
+        let base = match base {
+            "timestamptz" => format!("timestamp{mods} with time zone"),
+            "timetz" => format!("time{mods} with time zone"),
+            b => format!("{b}{mods}"),
+        };
+        format!("{base}{arr}")
+    }
+}
+
+fn quote_id(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+fn quote_str(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+impl Expr {
+    /// SQL text that parses back to the same expression (used to store
+    /// definitions rewritten by ALTER TABLE). Fully parenthesized.
+    pub fn to_sql(&self) -> String {
+        let list = |v: &[Expr]| v.iter().map(|e| e.to_sql()).collect::<Vec<_>>().join(", ");
+        match self {
+            Expr::Literal(Literal::Null) => "NULL".into(),
+            Expr::Literal(Literal::Bool(b)) => if *b { "TRUE" } else { "FALSE" }.into(),
+            Expr::Literal(Literal::Integer(s)) | Expr::Literal(Literal::Float(s)) => {
+                if s.starts_with('-') { format!("({s})") } else { s.clone() }
+            }
+            Expr::Literal(Literal::String(s)) => quote_str(s),
+            Expr::ColumnRef(parts) => parts.iter().map(|p| quote_id(p)).collect::<Vec<_>>().join("."),
+            Expr::Param(n) => format!("${}", n + 1),
+            Expr::BinaryOp { op, left, right } => format!("({} {} {})", left.to_sql(), op.to_uppercase(), right.to_sql()),
+            Expr::UnaryOp { op, expr } => format!("({} {})", op.to_uppercase(), expr.to_sql()),
+            Expr::IsNull { expr, negated } => format!("({} IS {}NULL)", expr.to_sql(), if *negated { "NOT " } else { "" }),
+            Expr::IsBool { expr, value, negated } => format!(
+                "({} IS {}{})",
+                expr.to_sql(),
+                if *negated { "NOT " } else { "" },
+                match value {
+                    Some(true) => "TRUE",
+                    Some(false) => "FALSE",
+                    None => "UNKNOWN",
+                }
+            ),
+            Expr::IsDistinctFrom { left, right, negated } => {
+                format!("({} IS {}DISTINCT FROM {})", left.to_sql(), if *negated { "NOT " } else { "" }, right.to_sql())
+            }
+            Expr::Between { expr, low, high, negated } => {
+                format!("({} {}BETWEEN {} AND {})", expr.to_sql(), if *negated { "NOT " } else { "" }, low.to_sql(), high.to_sql())
+            }
+            Expr::InList { expr, list: l, negated } => format!("({} {}IN ({}))", expr.to_sql(), if *negated { "NOT " } else { "" }, list(l)),
+            Expr::Like { expr, pattern, case_insensitive, negated } => format!(
+                "({} {}{} {})",
+                expr.to_sql(),
+                if *negated { "NOT " } else { "" },
+                if *case_insensitive { "ILIKE" } else { "LIKE" },
+                pattern.to_sql()
+            ),
+            Expr::Cast { expr, type_name } => format!("CAST({} AS {})", expr.to_sql(), type_name.to_sql()),
+            Expr::Case { operand, whens, else_expr } => {
+                let mut s = String::from("CASE");
+                if let Some(o) = operand {
+                    s.push(' ');
+                    s.push_str(&o.to_sql());
+                }
+                for (w, t) in whens {
+                    s.push_str(&format!(" WHEN {} THEN {}", w.to_sql(), t.to_sql()));
+                }
+                if let Some(e) = else_expr {
+                    s.push_str(&format!(" ELSE {}", e.to_sql()));
+                }
+                s.push_str(" END");
+                s
+            }
+            Expr::Func { name, args, star, distinct, filter, order_by } => {
+                let bare = name.strip_prefix("pg_catalog.").unwrap_or(name);
+                // SQL value functions are written without parentheses
+                if args.is_empty()
+                    && !*star
+                    && matches!(
+                        bare,
+                        "current_date" | "current_time" | "current_timestamp" | "localtime" | "localtimestamp" | "current_user" | "session_user" | "current_role" | "current_catalog" | "user"
+                    )
+                {
+                    return bare.to_uppercase();
+                }
+                let mut inner = if *star { "*".to_string() } else { format!("{}{}", if *distinct { "DISTINCT " } else { "" }, list(args)) };
+                if !order_by.is_empty() {
+                    let keys: Vec<String> = order_by
+                        .iter()
+                        .map(|o| {
+                            let mut k = o.expr.to_sql();
+                            if o.desc {
+                                k.push_str(" DESC");
+                            }
+                            match o.nulls_first {
+                                Some(true) => k.push_str(" NULLS FIRST"),
+                                Some(false) => k.push_str(" NULLS LAST"),
+                                None => {}
+                            }
+                            k
+                        })
+                        .collect();
+                    inner.push_str(&format!(" ORDER BY {}", keys.join(", ")));
+                }
+                let schema = if name.starts_with("pg_catalog.") { "pg_catalog." } else { "" };
+                let mut s = format!("{schema}{}({inner})", quote_id(bare));
+                if let Some(f) = filter {
+                    s.push_str(&format!(" FILTER (WHERE {})", f.to_sql()));
+                }
+                s
+            }
+            Expr::Default => "DEFAULT".into(),
+            Expr::Array(items) => format!("ARRAY[{}]", list(items)),
+            Expr::Subscript { expr, index } => format!("({})[{}]", expr.to_sql(), index.to_sql()),
+            Expr::AnyAll { op, left, right, all } => format!("({} {op} {} ({}))", left.to_sql(), if *all { "ALL" } else { "ANY" }, right.to_sql()),
+            Expr::Collate { expr, collation } => format!("({} COLLATE {})", expr.to_sql(), quote_id(collation)),
+            // subqueries are rejected in stored expressions
+            Expr::InSubquery { .. } | Expr::Exists { .. } | Expr::ScalarSubquery(_) | Expr::ArraySubquery(_) | Expr::AnyAllSubquery { .. } => "NULL".into(),
+        }
+    }
 }
 
 impl TypeName {
@@ -198,7 +368,7 @@ pub enum Expr {
     Like { expr: Box<Expr>, pattern: Box<Expr>, case_insensitive: bool, negated: bool },
     Cast { expr: Box<Expr>, type_name: TypeName },
     Case { operand: Option<Box<Expr>>, whens: Vec<(Expr, Expr)>, else_expr: Option<Box<Expr>> },
-    Func { name: String, args: Vec<Expr>, star: bool, distinct: bool, filter: Option<Box<Expr>> },
+    Func { name: String, args: Vec<Expr>, star: bool, distinct: bool, filter: Option<Box<Expr>>, order_by: Vec<OrderItem> },
     /// DEFAULT keyword inside VALUES
     Default,
     /// ARRAY[a, b, c]

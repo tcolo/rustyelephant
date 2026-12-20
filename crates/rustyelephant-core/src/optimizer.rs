@@ -59,6 +59,7 @@ pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
                 .map(|mut a| {
                     a.args = a.args.into_iter().map(|e| expr(e, cat, s)).collect();
                     a.filter = a.filter.map(|e| expr(e, cat, s));
+                    a.order = a.order.into_iter().map(|k| SortKey { expr: expr(k.expr, cat, s), ..k }).collect();
                     a
                 })
                 .collect(),
@@ -135,6 +136,7 @@ fn expr(e: BExpr, cat: &Catalog, s: &Settings) -> BExpr {
         BExpr::Cast { expr: x, from, to, explicit } => BExpr::Cast { expr: r(x), from, to, explicit },
         BExpr::Func { func, args, ty } => BExpr::Func { func, args: args.into_iter().map(|y| expr(y, cat, s)).collect(), ty },
         BExpr::Cat { func, args, ty } => BExpr::Cat { func, args: args.into_iter().map(|y| expr(y, cat, s)).collect(), ty },
+        BExpr::SrfCall { func, args } => BExpr::SrfCall { func, args: args.into_iter().map(|y| expr(y, cat, s)).collect() },
         BExpr::ArrayCons { items, elem } => BExpr::ArrayCons { items: items.into_iter().map(|y| expr(y, cat, s)).collect(), elem },
         BExpr::Subscript { expr: x, index } => BExpr::Subscript { expr: r(x), index: r(index) },
         BExpr::ScalarArrayOp { op, left, right, all } => BExpr::ScalarArrayOp { op, left: r(left), right: r(right), all },

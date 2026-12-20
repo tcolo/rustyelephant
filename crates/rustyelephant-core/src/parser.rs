@@ -189,6 +189,7 @@ impl<'a> Parser<'a> {
                 "update" => self.update(),
                 "delete" => self.delete(),
                 "create" => self.create(),
+                "alter" => self.alter(),
                 "drop" => self.drop(),
                 "truncate" => {
                     self.next();
@@ -213,9 +214,29 @@ impl<'a> Parser<'a> {
                     Ok(Statement::Commit)
                 }
                 "rollback" | "abort" => {
+                    let is_rollback = w == "rollback";
                     self.next();
                     let _ = self.eat_kw("transaction") || self.eat_kw("work");
+                    if is_rollback && self.eat_kw("to") {
+                        self.eat_kw("savepoint");
+                        let name = self.ident()?;
+                        return Ok(Statement::RollbackTo { name });
+                    }
+                    if self.is_kw("and") {
+                        return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "ROLLBACK AND CHAIN is not implemented yet"));
+                    }
                     Ok(Statement::Rollback)
+                }
+                "savepoint" => {
+                    self.next();
+                    let name = self.ident()?;
+                    Ok(Statement::Savepoint { name })
+                }
+                "release" => {
+                    self.next();
+                    self.eat_kw("savepoint");
+                    let name = self.ident()?;
+                    Ok(Statement::Release { name })
                 }
                 "set" => self.set(),
                 "deallocate" => {
@@ -359,14 +380,8 @@ impl<'a> Parser<'a> {
         let mut columns = Vec::new();
         let mut constraints = Vec::new();
         loop {
-            if self.eat_kw("constraint") {
-                self.ident()?; // constraint name, ignored
-            }
-            if self.eat_kw("primary") {
-                self.expect_kw("key")?;
-                constraints.push(TableConstraint::PrimaryKey(self.paren_ident_list()?));
-            } else if self.eat_kw("unique") {
-                constraints.push(TableConstraint::Unique(self.paren_ident_list()?));
+            if self.is_kw("constraint") || self.is_kw("primary") || self.is_kw("unique") || self.is_kw("check") || self.is_kw("foreign") {
+                constraints.push(self.table_constraint()?);
             } else {
                 columns.push(self.column_def()?);
             }
@@ -378,6 +393,149 @@ impl<'a> Parser<'a> {
         let end = self.toks[self.i].pos;
         let source = self.sql[start..end].trim().to_string();
         Ok(Statement::CreateTable(CreateTableStmt { name, if_not_exists, columns, constraints, source }))
+    }
+
+    /// [CONSTRAINT name] PRIMARY KEY (cols) | UNIQUE (cols)
+    fn table_constraint(&mut self) -> PgResult<TableConstraint> {
+        let name = if self.eat_kw("constraint") { Some(self.ident()?) } else { None };
+        if self.eat_kw("primary") {
+            self.expect_kw("key")?;
+            return Ok(TableConstraint { name, primary: true, columns: self.paren_ident_list()? });
+        }
+        if self.eat_kw("unique") {
+            return Ok(TableConstraint { name, primary: false, columns: self.paren_ident_list()? });
+        }
+        if self.is_kw("check") || self.is_kw("foreign") || self.is_kw("exclude") {
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "CHECK, FOREIGN KEY and EXCLUDE constraints are not implemented yet"));
+        }
+        Err(self.syntax_error())
+    }
+
+    /// ALTER TABLE / ALTER INDEX (gram.y AlterTableStmt, RenameStmt)
+    fn alter(&mut self) -> PgResult<Statement> {
+        self.expect_kw("alter")?;
+        let is_index = self.eat_kw("index");
+        if !is_index && !self.eat_kw("table") {
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "only ALTER TABLE and ALTER INDEX are implemented yet"));
+        }
+        let mut if_exists = false;
+        if self.is_kw("if") && self.is_kw_at(1, "exists") {
+            self.next();
+            self.next();
+            if_exists = true;
+        }
+        self.eat_kw("only");
+        let table = self.qualified_name()?;
+        if is_index {
+            if self.eat_kw("rename") && self.eat_kw("to") {
+                let to = self.ident()?;
+                return Ok(Statement::AlterIndexRename { name: table, to, if_exists });
+            }
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "only ALTER INDEX ... RENAME TO is implemented yet"));
+        }
+        if self.eat_kw("rename") {
+            let action = if self.eat_kw("to") {
+                AlterAction::RenameTable { to: self.ident()? }
+            } else if self.eat_kw("constraint") {
+                let from = self.ident()?;
+                self.expect_kw("to")?;
+                AlterAction::RenameConstraint { from, to: self.ident()? }
+            } else {
+                self.eat_kw("column");
+                let from = self.ident()?;
+                self.expect_kw("to")?;
+                AlterAction::RenameColumn { from, to: self.ident()? }
+            };
+            return Ok(Statement::AlterTable(AlterTableStmt { table, if_exists, actions: vec![action] }));
+        }
+        let mut actions = Vec::new();
+        loop {
+            actions.push(self.alter_action()?);
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(Statement::AlterTable(AlterTableStmt { table, if_exists, actions }))
+    }
+
+    fn alter_action(&mut self) -> PgResult<AlterAction> {
+        let not_impl = |what: &str| Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("ALTER TABLE ... {what} is not implemented yet")));
+        if self.eat_kw("add") {
+            if self.is_kw("constraint") || self.is_kw("primary") || self.is_kw("unique") || self.is_kw("check") || self.is_kw("foreign") {
+                return Ok(AlterAction::AddConstraint(self.table_constraint()?));
+            }
+            self.eat_kw("column");
+            let mut if_not_exists = false;
+            if self.is_kw("if") && self.is_kw_at(1, "not") {
+                self.next();
+                self.next();
+                self.expect_kw("exists")?;
+                if_not_exists = true;
+            }
+            return Ok(AlterAction::AddColumn { col: self.column_def()?, if_not_exists });
+        }
+        if self.eat_kw("drop") {
+            let constraint = self.eat_kw("constraint");
+            if !constraint {
+                self.eat_kw("column");
+            }
+            let mut if_exists = false;
+            if self.is_kw("if") && self.is_kw_at(1, "exists") {
+                self.next();
+                self.next();
+                if_exists = true;
+            }
+            let name = self.ident()?;
+            if self.eat_kw("cascade") {
+                // nothing else depends on columns or constraints here
+            } else {
+                self.eat_kw("restrict");
+            }
+            return Ok(if constraint { AlterAction::DropConstraint { name, if_exists } } else { AlterAction::DropColumn { name, if_exists } });
+        }
+        if self.eat_kw("alter") {
+            self.eat_kw("column");
+            let column = self.ident()?;
+            let set_data = self.is_kw("set") && self.is_kw_at(1, "data");
+            if set_data {
+                self.next();
+                self.next();
+            }
+            if set_data || self.is_kw("type") {
+                self.expect_kw("type")?;
+                let type_name = self.type_name()?;
+                if self.is_kw("collate") {
+                    return not_impl("ALTER COLUMN TYPE ... COLLATE");
+                }
+                let using = if self.eat_kw("using") { Some(self.expr()?) } else { None };
+                return Ok(AlterAction::AlterType { column, type_name, using });
+            }
+            if self.eat_kw("set") {
+                if self.eat_kw("default") {
+                    return Ok(AlterAction::SetDefault { column, default: Some(self.expr()?) });
+                }
+                if self.eat_kw("not") {
+                    self.expect_kw("null")?;
+                    return Ok(AlterAction::SetNotNull { column, not_null: true });
+                }
+                return not_impl("ALTER COLUMN SET");
+            }
+            if self.eat_kw("drop") {
+                if self.eat_kw("default") {
+                    return Ok(AlterAction::SetDefault { column, default: None });
+                }
+                if self.eat_kw("not") {
+                    self.expect_kw("null")?;
+                    return Ok(AlterAction::SetNotNull { column, not_null: false });
+                }
+                return not_impl("ALTER COLUMN DROP");
+            }
+            return Err(self.syntax_error());
+        }
+        match self.peek() {
+            Token::Word(w) => not_impl(&w.to_uppercase()),
+            _ => Err(self.syntax_error()),
+        }
     }
 
     fn paren_ident_list(&mut self) -> PgResult<Vec<String>> {
@@ -409,10 +567,24 @@ impl<'a> Parser<'a> {
             }
             _ => {}
         }
-        let mut col = ColumnDef { name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial };
+        let mut col = ColumnDef { name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial, pk_name: None, unique_name: None, seq_name: None };
+        // rustyelephant extension, used in stored definitions: the name of a
+        // serial column's sequence after a rename
+        if serial && self.is_kw("sequence") && self.is_kw_at(1, "name") {
+            self.next();
+            self.next();
+            col.seq_name = Some(self.ident()?);
+        }
         loop {
-            if self.eat_kw("constraint") {
-                self.ident()?;
+            let cname = if self.eat_kw("constraint") { Some(self.ident()?) } else { None };
+            if cname.is_some() && self.is_kw("primary") {
+                col.pk_name = cname.clone();
+            }
+            if cname.is_some() && self.is_kw("unique") {
+                col.unique_name = cname.clone();
+            }
+            if self.is_kw("check") || self.is_kw("references") || self.is_kw("generated") {
+                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "CHECK, REFERENCES and generated columns are not implemented yet"));
             }
             if self.eat_kw("not") {
                 self.expect_kw("null")?;
@@ -823,32 +995,39 @@ impl<'a> Parser<'a> {
         Ok(s)
     }
 
+    /// sortby_list: expr [ASC|DESC] [NULLS FIRST|LAST], ...
+    fn order_list(&mut self) -> PgResult<Vec<OrderItem>> {
+        let mut out = Vec::new();
+        loop {
+            let expr = self.expr()?;
+            let desc = if self.eat_kw("desc") {
+                true
+            } else {
+                self.eat_kw("asc");
+                false
+            };
+            let mut nulls_first = None;
+            if self.eat_kw("nulls") {
+                if self.eat_kw("first") {
+                    nulls_first = Some(true);
+                } else {
+                    self.expect_kw("last")?;
+                    nulls_first = Some(false);
+                }
+            }
+            out.push(OrderItem { expr, desc, nulls_first });
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     /// ORDER BY / LIMIT / OFFSET / FETCH apply to the whole set-op result.
     fn select_tail(&mut self, s: &mut SelectStmt) -> PgResult<()> {
         if self.eat_kw("order") {
             self.expect_kw("by")?;
-            loop {
-                let expr = self.expr()?;
-                let desc = if self.eat_kw("desc") {
-                    true
-                } else {
-                    self.eat_kw("asc");
-                    false
-                };
-                let mut nulls_first = None;
-                if self.eat_kw("nulls") {
-                    if self.eat_kw("first") {
-                        nulls_first = Some(true);
-                    } else {
-                        self.expect_kw("last")?;
-                        nulls_first = Some(false);
-                    }
-                }
-                s.order_by.push(OrderItem { expr, desc, nulls_first });
-                if !self.eat(&Token::Comma) {
-                    break;
-                }
-            }
+            s.order_by = self.order_list()?;
         }
         for _ in 0..2 {
             if self.eat_kw("limit") {
@@ -1110,7 +1289,7 @@ impl<'a> Parser<'a> {
                 self.next();
                 self.next();
                 let zone = self.expr_prec(Prec::At.next())?;
-                Ok(Expr::Func { name: "pg_catalog.timezone".into(), args: vec![zone, left], star: false, distinct: false, filter: None })
+                Ok(Expr::Func { name: "pg_catalog.timezone".into(), args: vec![zone, left], star: false, distinct: false, filter: None, order_by: vec![] })
             }
             Infix::Cast => {
                 self.next();
@@ -1375,7 +1554,7 @@ impl<'a> Parser<'a> {
                 self.expect_kw("from")?;
                 let e = self.expr()?;
                 self.expect(&Token::RParen)?;
-                Ok(Expr::Func { name: "extract".into(), args: vec![Expr::Literal(Literal::String(field)), e], star: false, distinct: false, filter: None })
+                Ok(Expr::Func { name: "extract".into(), args: vec![Expr::Literal(Literal::String(field)), e], star: false, distinct: false, filter: None, order_by: vec![] })
             }
             "current_date" | "current_time" | "current_timestamp" | "localtime" | "localtimestamp" => {
                 self.next();
@@ -1385,7 +1564,7 @@ impl<'a> Parser<'a> {
                     self.next();
                     self.expect(&Token::RParen)?;
                 }
-                Ok(Expr::Func { name: w.to_string(), args: vec![], star: false, distinct: false, filter: None })
+                Ok(Expr::Func { name: w.to_string(), args: vec![], star: false, distinct: false, filter: None, order_by: vec![] })
             }
             "current_user" | "session_user" | "user" | "current_catalog" | "current_schema" => {
                 self.next();
@@ -1394,7 +1573,7 @@ impl<'a> Parser<'a> {
                     self.next();
                     self.next();
                 }
-                Ok(Expr::Func { name: w.to_string(), args: vec![], star: false, distinct: false, filter: None })
+                Ok(Expr::Func { name: w.to_string(), args: vec![], star: false, distinct: false, filter: None, order_by: vec![] })
             }
             // type_func_name_keyword: usable as function names
             "left" | "right" if self.peek_at(1) == &Token::LParen => self.column_or_func(),
@@ -1416,8 +1595,10 @@ impl<'a> Parser<'a> {
             parts.push(self.label()?);
         }
         if parts.len() > 1 && self.peek() == &Token::LParen {
-            // schema-qualified function: pg_catalog.lower(x)
+            // schema-qualified function: pg_catalog.lower(x) keeps its schema
+            // (the binder resolves it); public.f(x) is just f
             let name = parts.pop().unwrap();
+            let name = if parts.len() == 1 && parts[0] == "pg_catalog" { format!("pg_catalog.{name}") } else { name };
             return self.func_call(name);
         }
         Ok(Expr::ColumnRef(parts))
@@ -1428,7 +1609,7 @@ impl<'a> Parser<'a> {
         if self.eat_op("*") {
             self.expect(&Token::RParen)?;
             let filter = self.opt_filter()?;
-            return Ok(Expr::Func { name, args: vec![], star: true, distinct: false, filter });
+            return Ok(Expr::Func { name, args: vec![], star: true, distinct: false, filter, order_by: vec![] });
         }
         let distinct = self.eat_kw("distinct");
         if !distinct {
@@ -1441,15 +1622,19 @@ impl<'a> Parser<'a> {
                 args.push(self.expr()?);
             }
         }
-        if self.is_kw("order") {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "ordered aggregates are not implemented yet"));
-        }
+        let order_by = if self.is_kw("order") && self.is_kw_at(1, "by") {
+            self.next();
+            self.next();
+            self.order_list()?
+        } else {
+            vec![]
+        };
         self.expect(&Token::RParen)?;
         let filter = self.opt_filter()?;
         if self.is_kw("over") || self.is_kw("within") {
             return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "window functions are not implemented yet"));
         }
-        Ok(Expr::Func { name, args, star: false, distinct, filter })
+        Ok(Expr::Func { name, args, star: false, distinct, filter, order_by })
     }
 
     /// filter_clause: FILTER (WHERE a_expr)
@@ -1574,6 +1759,46 @@ fn chain_set_op(left: SelectStmt, op: SetOp, all: bool, right: SelectStmt) -> Se
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Expr::to_sql must parse back to the same expression: ALTER TABLE
+    /// stores definitions written with it.
+    #[test]
+    fn expr_sql_round_trip() {
+        for src in [
+            "1 + 2 * 3",
+            "-5",
+            "'it''s'",
+            "now()",
+            "CURRENT_DATE",
+            "current_timestamp(3)",
+            "CAST('1' AS numeric(10,2))",
+            "'x'::varchar(5)",
+            "a IS NOT NULL AND b IS DISTINCT FROM c",
+            "x BETWEEN 1 AND 10 OR y NOT IN (1, 2)",
+            "name ILIKE 'a%'",
+            "CASE WHEN a > 1 THEN 'big' ELSE 'small' END",
+            "CASE a WHEN 1 THEN 2 END",
+            "coalesce(a, b, 0)",
+            "ARRAY[1, 2][1]",
+            "a = ANY (ARRAY[1, 2])",
+            "'b' COLLATE \"C\"",
+            "'2024-01-01'::timestamptz(3)",
+            "'{1,2}'::int[]",
+            "string_agg(a, ',' ORDER BY b DESC NULLS LAST)",
+            "count(*) FILTER (WHERE a > 0)",
+            "x AT TIME ZONE 'UTC'",
+            "extract(year FROM d)",
+            "NOT (a OR b)",
+            "-(a + 1)",
+        ] {
+            let Statement::Select(s1) = one(&format!("SELECT {src}")) else { panic!() };
+            let SelectItem::Expr { expr: e1, .. } = &s1.targets[0] else { panic!() };
+            let printed = e1.to_sql();
+            let Statement::Select(s2) = one(&format!("SELECT {printed}")) else { panic!("{printed}") };
+            let SelectItem::Expr { expr: e2, .. } = &s2.targets[0] else { panic!() };
+            assert_eq!(e1, e2, "{src} printed as {printed}");
+        }
+    }
 
     fn one(sql: &str) -> Statement {
         let mut v = parse(sql).unwrap();

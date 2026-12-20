@@ -17,6 +17,8 @@ pub struct Column {
     pub default: Option<ast::Expr>,
     /// serial column: default is nextval of this table-local sequence
     pub serial: bool,
+    /// the sequence's name once it no longer follows <table>_<column>_seq
+    pub seq_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]

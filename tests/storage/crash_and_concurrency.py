@@ -261,6 +261,95 @@ try:
 except psycopg.errors.UniqueViolation:
     check("crash: unique index still enforced", True)
 
+# ---------------------------------------------------------------- ALTER TABLE
+q("CREATE TABLE alt (id serial PRIMARY KEY, a int, b text)")
+with conn() as c:
+    for i in range(5000):
+        c.execute("INSERT INTO alt (a, b) VALUES (%s, %s)", (i, f"b{i}"))
+    c.commit()
+q("CREATE INDEX alt_b ON alt (b)")
+q("ALTER TABLE alt ADD COLUMN c numeric(6,1) DEFAULT 2.5, ALTER COLUMN a TYPE bigint, DROP COLUMN b, ADD COLUMN d text DEFAULT 'x'")
+q("CREATE INDEX alt_d ON alt (d)")
+# an ALTER rolled back to a savepoint inside a committed transaction
+with conn() as c:
+    c.execute("SAVEPOINT s")
+    c.execute("ALTER TABLE alt ADD COLUMN junk int")
+    c.execute("ROLLBACK TO s")
+    c.execute("UPDATE alt SET d = 'y' WHERE id <= 10")
+    c.commit()
+# and one that never commits (it holds the table's lock until the crash)
+pend = conn()
+pend.execute("ALTER TABLE alt DROP COLUMN c")
+pend.execute("ALTER TABLE alt RENAME TO alt_gone")
+crash()
+pend = None
+start()
+cols = q("SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'alt' ORDER BY ordinal_position")
+check("alter: committed definition survives a crash",
+      cols == [("id", "integer"), ("a", "bigint"), ("c", "numeric"), ("d", "text")], cols)
+check("alter: rewritten rows survive a crash",
+      q("SELECT count(*), sum(a), sum(c), count(*) FILTER (WHERE d = 'y') FROM alt") == [(5000, 12497500, 12500, 10)],
+      q("SELECT count(*), sum(a), sum(c) FROM alt"))
+check("alter: uncommitted ALTER and savepoint rollback vanish",
+      q("SELECT count(*) FROM pg_class WHERE relname IN ('alt_gone')") == [(0,)] and
+      q("SELECT count(*) FROM information_schema.columns WHERE table_name = 'alt' AND column_name = 'junk'") == [(0,)])
+check("alter: index on dropped column is gone, new index used",
+      q("SELECT count(*) FROM pg_indexes WHERE indexname = 'alt_b'") == [(0,)]
+      and q("EXPLAIN SELECT * FROM alt WHERE d = 'y'")[0][0].startswith("Index Scan using alt_d")
+      and q("SELECT count(*) FROM alt WHERE d = 'y'") == [(10,)])
+n = q("INSERT INTO alt (a) VALUES (1) RETURNING id")[0][0]
+check("alter: serial continues after the rewrite", n == 5001, n)
+
+# a serial column that moves left keeps its sequence
+q("CREATE TABLE mv (x int, n serial PRIMARY KEY, y text)")
+q("INSERT INTO mv (x, y) VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+q("ALTER TABLE mv DROP COLUMN x")
+crash()
+start()
+q("INSERT INTO mv (y) VALUES ('d')")
+check("alter: moved serial column keeps counting", q("SELECT n, y FROM mv ORDER BY n") == [(1, "a"), (2, "b"), (3, "c"), (4, "d")], q("SELECT n, y FROM mv ORDER BY n"))
+
+# writers running against the table while ALTER TABLE rewrites it
+q("CREATE TABLE busy (id int PRIMARY KEY, v int)")
+q("INSERT INTO busy SELECT g, g FROM generate_series(1, 2000) g")
+stop = threading.Event()
+inserted = []
+errors = []
+
+
+def busy_writer(base):
+    i = 0
+    while not stop.is_set():
+        try:
+            with conn(autocommit=True) as c:
+                k = base + i
+                c.execute("INSERT INTO busy (id, v) VALUES (%s, %s)", (k, k))
+                inserted.append(k)
+        except psycopg.Error as e:
+            errors.append(e.sqlstate)
+        i += 1
+
+
+ths = [threading.Thread(target=busy_writer, args=(100000 * (n + 1),), daemon=True) for n in range(3)]
+for t in ths:
+    t.start()
+time.sleep(0.2)
+try:
+    q("ALTER TABLE busy ADD COLUMN w int DEFAULT 7, ALTER COLUMN v TYPE bigint")
+    q("ALTER TABLE busy ADD CONSTRAINT busy_v_key UNIQUE (v)")
+    altered = True
+finally:
+    time.sleep(0.2)
+    stop.set()
+    for t in ths:
+        t.join(10)
+total = q("SELECT count(*) FROM busy")[0][0]
+check("alter under concurrent inserts: no row lost", altered and total == 2000 + len(inserted), (total, len(inserted), set(errors)))
+check("alter under concurrent inserts: every row has the new column",
+      q("SELECT count(*) FROM busy WHERE w IS DISTINCT FROM 7") == [(0,)] and q("SELECT pg_typeof(v)::text FROM busy LIMIT 1") == [("bigint",)])
+check("alter under concurrent inserts: unique index complete",
+      q("SELECT count(*) FROM busy WHERE v = 100005") == q("SELECT count(*) FROM busy WHERE v + 0 = 100005"))
+
 proc.send_signal(signal.SIGKILL); proc.wait()
 shutil.rmtree(DATA)
 print("all storage checks passed" if failures == 0 else f"{failures} storage checks FAILED")

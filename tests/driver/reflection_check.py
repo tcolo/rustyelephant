@@ -1,19 +1,22 @@
 """Catalog introspection through drivers, compared between PostgreSQL and
 rustyelephant: psycopg's TypeInfo, reg* and array parameters, binary
-arrays, and (with --sqlalchemy) SQLAlchemy's inspector. SQLAlchemy needs
-SAVEPOINT on connect (psycopg wraps TypeInfo.fetch in one inside a
-transaction), which arrives with the next milestone.
+arrays, hand-written catalog queries, and SQLAlchemy's inspector plus an
+ORM round trip (skipped with --no-sqlalchemy or when it isn't installed).
 
-usage: python3 reflection_check.py REF_PORT OXIDE_PORT [--sqlalchemy]
+usage: python3 reflection_check.py REF_PORT OXIDE_PORT [--no-sqlalchemy]
 """
 import sys
 
 import psycopg
 from psycopg.types import TypeInfo
 
-WITH_SA = "--sqlalchemy" in sys.argv
+WITH_SA = "--no-sqlalchemy" not in sys.argv
 if WITH_SA:
-    import sqlalchemy as sa
+    try:
+        import sqlalchemy as sa
+    except ImportError:
+        print("sqlalchemy not installed: skipping its checks")
+        WITH_SA = False
 
 DDL = [
     "DROP TABLE IF EXISTS refl_items",

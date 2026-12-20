@@ -54,8 +54,10 @@ pub fn attrdef_oid(t: &Table, attnum: usize) -> u32 {
     0x7000_0000 | ((t.oid << 6) | attnum as u32)
 }
 
-pub fn seq_name(t: &Table, col: &str) -> String {
-    format!("{}_{}_seq", t.name, col)
+/// Name of a serial column's sequence: fixed once the table or column is
+/// renamed (as in PostgreSQL), otherwise <table>_<column>_seq.
+pub fn seq_name(t: &Table, col: &crate::catalog::Column) -> String {
+    col.seq_name.clone().unwrap_or_else(|| format!("{}_{}_seq", t.name, col.name))
 }
 
 /// quote_ident(): quote unless lower-case identifier characters only
@@ -147,6 +149,7 @@ static RELS: &[RelDef] = &[
     rel!(PC, "pg_type", 1247, 'r', "oid oid, typname name, typnamespace oid, typowner oid, typlen int2, typbyval bool, typtype \"char\", typcategory \"char\", typispreferred bool, typisdefined bool, typdelim \"char\", typrelid oid, typsubscript regproc, typelem oid, typarray oid, typinput regproc, typoutput regproc, typreceive regproc, typsend regproc, typmodin regproc, typmodout regproc, typanalyze regproc, typalign \"char\", typstorage \"char\", typnotnull bool, typbasetype oid, typtypmod int4, typndims int4, typcollation oid, typdefaultbin pg_node_tree, typdefault text, typacl text[]"),
     rel!(PC, "pg_index", 2610, 'r', "indexrelid oid, indrelid oid, indnatts int2, indnkeyatts int2, indisunique bool, indnullsnotdistinct bool, indisprimary bool, indisexclusion bool, indimmediate bool, indisclustered bool, indisvalid bool, indcheckxmin bool, indisready bool, indislive bool, indisreplident bool, indkey int2vector, indcollation oidvector, indclass oidvector, indoption int2vector, indexprs pg_node_tree, indpred pg_node_tree"),
     rel!(PC, "pg_constraint", 2606, 'r', "oid oid, conname name, connamespace oid, contype \"char\", condeferrable bool, condeferred bool, convalidated bool, conrelid oid, contypid oid, conindid oid, conparentid oid, confrelid oid, confupdtype \"char\", confdeltype \"char\", confmatchtype \"char\", conislocal bool, coninhcount int2, connoinherit bool, conkey int2[], confkey int2[], conpfeqop oid[], conppeqop oid[], conffeqop oid[], confdelsetcols int2[], conexclop oid[], conbin pg_node_tree"),
+    rel!(PC, "pg_opclass", 2616, 'r', "oid oid, opcmethod oid, opcname name, opcnamespace oid, opcowner oid, opcfamily oid, opcintype oid, opcdefault bool, opckeytype oid"),
     rel!(PC, "pg_attrdef", 2604, 'r', "oid oid, adrelid oid, adnum int2, adbin pg_node_tree"),
     rel!(PC, "pg_am", 2601, 'r', "oid oid, amname name, amhandler regproc, amtype \"char\""),
     rel!(PC, "pg_collation", 3456, 'r', "oid oid, collname name, collnamespace oid, collowner oid, collprovider \"char\", collisdeterministic bool, collencoding int4, collcollate text, collctype text, colliculocale text, collicurules text, collversion text"),
@@ -334,6 +337,7 @@ fn base_types() -> &'static [TypeRow] {
             r(D::Reg(RegKind::Type), 4, true, 'N', false, 'i'),
             r(D::Reg(RegKind::Namespace), 4, true, 'N', false, 'i'),
             r(D::Reg(RegKind::Role), 4, true, 'N', false, 'i'),
+            r(D::Json, -1, false, 'U', false, 'i'),
         ]
     })
 }
@@ -405,6 +409,36 @@ pub fn format_type(oid: u32, typmod: Option<i32>) -> String {
     format!("{name}{suffix}")
 }
 
+/// Default btree operator classes: (opclass oid, name, opfamily, input type).
+const BTREE_OPCLASSES: &[(u32, &str, u32, u32)] = &[
+    (424, "bool_ops", 424, 16),
+    (426, "bpchar_ops", 426, 1042),
+    (429, "char_ops", 429, 18),
+    (1970, "float4_ops", 1970, 700),
+    (1971, "float8_ops", 1970, 701),
+    (1978, "int4_ops", 1976, 23),
+    (1979, "int2_ops", 1976, 21),
+    (3124, "int8_ops", 1976, 20),
+    (1981, "oid_ops", 1989, 26),
+    (1982, "interval_ops", 1982, 1186),
+    (1986, "name_ops", 1994, 19),
+    (1996, "time_ops", 1996, 1083),
+    (3122, "date_ops", 434, 1082),
+    (3125, "numeric_ops", 1988, 1700),
+    (3126, "text_ops", 1994, 25),
+    (3127, "timestamptz_ops", 434, 1184),
+    (3128, "timestamp_ops", 434, 1114),
+];
+
+/// The default btree operator class for a column type (varchar uses text_ops).
+fn opclass_of(ty: &DataType) -> u32 {
+    let oid = match ty {
+        DataType::Varchar(_) => 25,
+        other => other.oid(),
+    };
+    BTREE_OPCLASSES.iter().find(|c| c.3 == oid).map(|c| c.0).unwrap_or(0)
+}
+
 fn collation_of(ty: &DataType) -> u32 {
     if matches!(ty, DataType::Text | DataType::Varchar(_) | DataType::Char(_)) { COLL_DEFAULT } else { 0 }
 }
@@ -441,7 +475,7 @@ fn relation_names(cat: &Catalog) -> Vec<(u32, String, u32)> {
         }
         for (i, c) in tb.columns.iter().enumerate() {
             if c.serial {
-                v.push((seq_oid(tb, i + 1), seq_name(tb, &c.name), NS_PUBLIC));
+                v.push((seq_oid(tb, i + 1), seq_name(tb, c), NS_PUBLIC));
             }
         }
     }
@@ -621,18 +655,206 @@ pub fn constraint_def(tb: &Table, ix: &IndexInfo) -> String {
     format!("{kind} ({})", col_list(tb, &ix.columns))
 }
 
-/// Column default as pg_get_expr(adbin) prints it (ruleutils.c style).
-pub fn default_expr(tb: &Table, attnum: usize) -> Option<String> {
+/// pg_attrdef.adbin: PostgreSQL stores a node tree; here it refers to the
+/// column, and pg_get_expr deparses the stored default from it.
+pub fn adbin_ref(tb: &Table, attnum: usize) -> String {
+    format!("{{COLUMNDEFAULT :relid {} :attnum {}}}", tb.oid, attnum)
+}
+
+fn parse_adbin_ref(s: &str) -> Option<(u32, usize)> {
+    let rest = s.strip_prefix("{COLUMNDEFAULT :relid ")?.strip_suffix('}')?;
+    let (rel, att) = rest.split_once(" :attnum ")?;
+    Some((rel.parse().ok()?, att.parse().ok()?))
+}
+
+pub fn has_default(c: &crate::catalog::Column) -> bool {
+    c.serial || c.default.as_ref().is_some_and(|e| !matches!(e, ast::Expr::Literal(ast::Literal::Null)))
+}
+
+/// Column default as pg_get_expr(adbin, adrelid[, pretty]) prints it.
+pub fn default_expr(tb: &Table, attnum: usize, pretty: bool) -> Option<String> {
     let c = &tb.columns[attnum - 1];
     if c.serial {
-        let seq = quote_ident(&seq_name(tb, &c.name));
+        let seq = quote_ident(&seq_name(tb, c));
         return Some(format!("nextval({}::regclass)", quote_literal(&seq)));
     }
-    let e = c.default.as_ref()?;
-    if matches!(e, ast::Expr::Literal(ast::Literal::Null)) {
+    if !has_default(c) {
         return None;
     }
-    Some(deparse(e, Some(&c.ty), false))
+    let e = c.default.as_ref()?;
+    Some(Deparser { pretty }.top(e, &c.ty))
+}
+
+/// get_const_expr(): how a constant of a type prints, with its label.
+fn const_out(text: &str, ty: &DataType) -> String {
+    let looks_numeric = text.starts_with(|c: char| c.is_ascii_digit());
+    match ty {
+        DataType::Int4 if looks_numeric => text.to_string(),
+        DataType::Bool => text.to_string(),
+        DataType::Numeric(_) if looks_numeric && text.contains(['.', 'e', 'E']) => text.to_string(),
+        DataType::Unknown => quote_literal(text),
+        _ => format!("{}::{}", quote_literal(text), format_type(ty.oid(), None)),
+    }
+}
+
+/// A small ruleutils.c: deparses a stored default with the types the
+/// analyzer gives its parts. Implicit casts show inside operator and
+/// function arguments; at the top the cast to the column type is hidden,
+/// and pretty mode parenthesizes an operator expression once per hidden
+/// cast. Pretty mode drops parentheses that operator precedence makes
+/// unnecessary.
+struct Deparser {
+    pretty: bool,
+}
+
+const SQL_VALUE_FUNCS: &[&str] =
+    &["current_date", "current_time", "current_timestamp", "localtime", "localtimestamp", "current_user", "session_user", "current_role", "current_catalog", "current_schema", "user"];
+
+/// The type the analyzer gives an expression on its own.
+fn type_of(e: &ast::Expr) -> Option<DataType> {
+    let cat = Catalog::new();
+    let sess = SessionInfo::default();
+    let mut b = crate::analyze::Binder::new(&cat, &sess, &[]);
+    b.push_empty_scope("DEFAULT expressions");
+    b.bind_scalar(e).ok().map(|(_, t)| t)
+}
+
+fn arith_op(op: &str) -> Option<bool> {
+    // Some(true): * / %, Some(false): + -
+    match op {
+        "*" | "/" | "%" => Some(true),
+        "+" | "-" => Some(false),
+        _ => None,
+    }
+}
+
+impl Deparser {
+    fn top(&self, e: &ast::Expr, col: &DataType) -> String {
+        use ast::{Expr as E, Literal as L};
+        match e {
+            // a literal is converted to the column type when the default is stored
+            E::Literal(L::String(s)) => match datum_from_text(s, col).ok().and_then(|d| d.to_text()) {
+                Some(txt) => const_out(&txt, &base(col)),
+                None => format!("{}::text", quote_literal(s)),
+            },
+            _ => {
+                let natural = type_of(e).unwrap_or(DataType::Unknown);
+                let inner = self.expr(e, None, true);
+                if !self.pretty || !matches!(e, E::BinaryOp { .. } | E::UnaryOp { .. }) {
+                    return inner;
+                }
+                let mut casts = 0;
+                if natural != DataType::Unknown && !base(&natural).same_base(col) {
+                    casts += 1;
+                }
+                if crate::syscat::typmod_of(col) >= 0 && natural != *col {
+                    casts += 1;
+                }
+                (0..casts).fold(inner, |s, _| format!("({s})"))
+            }
+        }
+    }
+
+    /// `want`: the type the parent coerces this argument to (shown as a
+    /// cast when it differs). `top`: no parent operator.
+    fn expr(&self, e: &ast::Expr, want: Option<&DataType>, top: bool) -> String {
+        use ast::{Expr as E, Literal as L};
+        let natural = || type_of(e).unwrap_or(DataType::Unknown);
+        let cast = |s: String, simple: bool, to: &DataType| -> String {
+            if self.pretty && simple { format!("{s}::{}", to.name()) } else { format!("({s})::{}", to.name()) }
+        };
+        match e {
+            E::Literal(L::String(s)) => {
+                // unknown literals take the wanted type directly
+                let ty = want.cloned().unwrap_or(DataType::Text);
+                let txt = datum_from_text(s, &ty).ok().and_then(|d| d.to_text()).unwrap_or_else(|| s.clone());
+                const_out(&txt, &base(&ty))
+            }
+            E::Literal(L::Null) => "NULL".into(),
+            E::Literal(L::Bool(v)) => if *v { "true" } else { "false" }.into(),
+            E::Literal(L::Integer(_)) | E::Literal(L::Float(_)) => {
+                let (txt, ty) = match e {
+                    E::Literal(L::Integer(i)) => (i.clone(), natural()),
+                    E::Literal(L::Float(f)) => (f.clone(), DataType::Numeric(None)),
+                    _ => unreachable!(),
+                };
+                let c = const_out(&txt, &ty);
+                match want {
+                    Some(w) if !base(w).same_base(&ty) => cast(c, true, &base(w)),
+                    _ => c,
+                }
+            }
+            E::ColumnRef(parts) => parts.iter().map(|p| quote_ident(p)).collect::<Vec<_>>().join("."),
+            E::Cast { expr, type_name } => {
+                let Ok(ty) = type_name.resolve() else { return self.expr(expr, None, top) };
+                match &**expr {
+                    E::Literal(L::String(_)) => self.expr(expr, Some(&ty), top),
+                    inner => {
+                        let simple = !matches!(inner, E::BinaryOp { .. } | E::UnaryOp { .. });
+                        cast(self.expr(inner, None, false), simple, &ty)
+                    }
+                }
+            }
+            E::Func { name, args, star, .. } => {
+                let n = name.strip_prefix("pg_catalog.").unwrap_or(name);
+                let s = if args.is_empty() && SQL_VALUE_FUNCS.contains(&n) {
+                    n.to_uppercase()
+                } else if *star {
+                    format!("{n}(*)")
+                } else {
+                    let a: Vec<String> = args.iter().map(|x| self.expr(x, None, true)).collect();
+                    format!("{n}({})", a.join(", "))
+                };
+                self.coerce(s, true, &natural(), want)
+            }
+            E::BinaryOp { op, left, right } => {
+                let lt = type_of(left).unwrap_or(DataType::Unknown);
+                let rt = type_of(right).unwrap_or(DataType::Unknown);
+                let operand = match op.as_str() {
+                    "||" => Some(DataType::Text),
+                    _ if lt.is_numeric() && rt.is_numeric() => Some(DataType::numeric_common(&lt, &rt)),
+                    _ if lt == DataType::Unknown && rt != DataType::Unknown => Some(rt.clone()),
+                    _ if rt == DataType::Unknown && lt != DataType::Unknown => Some(lt.clone()),
+                    _ => None,
+                };
+                let side = |x: &ast::Expr, first: bool| {
+                    let s = self.expr(x, operand.as_ref(), false);
+                    let child_op = matches!(x, E::BinaryOp { .. });
+                    if self.pretty && child_op {
+                        // isSimpleNode(): parentheses only where precedence needs them
+                        let E::BinaryOp { op: cop, .. } = x else { unreachable!() };
+                        let simple = match (arith_op(cop), arith_op(op)) {
+                            (Some(true), Some(false)) => true,
+                            (Some(c), Some(p)) if c == p => first,
+                            _ => false,
+                        };
+                        if simple { s } else { format!("({s})") }
+                    } else {
+                        s
+                    }
+                };
+                let body = format!("{} {} {}", side(left, true), op.to_uppercase(), side(right, false));
+                let s = if self.pretty { body } else { format!("({body})") };
+                let _ = top;
+                self.coerce(s, false, &natural(), want)
+            }
+            E::UnaryOp { op, expr } => {
+                let body = format!("{} {}", op.to_uppercase(), self.expr(expr, None, false));
+                if self.pretty { body } else { format!("({body})") }
+            }
+            _ => "NULL".into(),
+        }
+    }
+
+    /// An implicit cast inside an argument list is shown.
+    fn coerce(&self, s: String, simple: bool, natural: &DataType, want: Option<&DataType>) -> String {
+        match want {
+            Some(w) if *natural != DataType::Unknown && !base(w).same_base(natural) => {
+                if self.pretty && simple { format!("{s}::{}", base(w).name()) } else { format!("({s})::{}", base(w).name()) }
+            }
+            _ => s,
+        }
+    }
 }
 
 /// pretty-printing drops the parentheses around the whole expression
@@ -656,62 +878,6 @@ fn strip_outer_parens(s: &str) -> &str {
         return &s[1..s.len() - 1];
     }
     s
-}
-
-fn const_out(text: &str, ty: &DataType) -> String {
-    match ty {
-        DataType::Int4 if !text.starts_with('-') => text.to_string(),
-        DataType::Bool => text.to_string(),
-        DataType::Numeric(_) if !text.starts_with('-') && text.contains(['.', 'e', 'E']) && !text.contains("Inf") && text != "NaN" => text.to_string(),
-        _ => format!("{}::{}", quote_literal(text), format_type(ty.oid(), None).replace("bpchar", "bpchar")),
-    }
-}
-
-/// Deparse a stored (unanalyzed) expression. `target` is the column type a
-/// literal is coerced to; `top` controls the outer parentheses.
-pub fn deparse(e: &ast::Expr, target: Option<&DataType>, top: bool) -> String {
-    use ast::{Expr as E, Literal as L};
-    let paren = |s: String| if top { s } else { format!("({s})") };
-    match e {
-        E::Literal(L::Integer(i)) => {
-            // an int4 literal keeps its type; implicit casts to the column type are hidden
-            let ty = if i.parse::<i32>().is_ok() { DataType::Int4 } else if i.parse::<i64>().is_ok() { DataType::Int8 } else { DataType::Numeric(None) };
-            const_out(i, &ty)
-        }
-        E::Literal(L::Float(f)) => const_out(f, &DataType::Numeric(None)),
-        E::Literal(L::Bool(v)) => if *v { "true" } else { "false" }.into(),
-        E::Literal(L::Null) => "NULL".into(),
-        E::Literal(L::String(s)) => match target {
-            Some(ty) => match datum_from_text(s, ty).ok().and_then(|d| d.to_text()) {
-                Some(txt) => const_out(&txt, &base(ty)),
-                None => format!("{}::text", quote_literal(s)),
-            },
-            None => quote_literal(s),
-        },
-        E::Cast { expr, type_name } => match (&**expr, type_name.resolve()) {
-            (E::Literal(L::String(_)), Ok(ty)) => deparse(expr, Some(&ty), top),
-            (_, Ok(ty)) => format!("({})::{}", deparse(expr, None, true), ty.name()),
-            _ => deparse(expr, None, top),
-        },
-        E::ColumnRef(parts) => parts.iter().map(|p| quote_ident(p)).collect::<Vec<_>>().join("."),
-        E::Func { name, args, star, .. } => {
-            let n = name.strip_prefix("pg_catalog.").unwrap_or(name);
-            match n {
-                "current_date" | "current_time" | "current_timestamp" | "localtime" | "localtimestamp" | "current_user" | "session_user" | "current_role" | "current_catalog" | "current_schema" | "user"
-                    if args.is_empty() =>
-                {
-                    n.to_uppercase()
-                }
-                _ => {
-                    let a = if *star { "*".to_string() } else { args.iter().map(|x| deparse(x, None, true)).collect::<Vec<_>>().join(", ") };
-                    format!("{n}({a})")
-                }
-            }
-        }
-        E::BinaryOp { op, left, right } => paren(format!("{} {} {}", deparse(left, None, false), op.to_uppercase(), deparse(right, None, false))),
-        E::UnaryOp { op, expr } => paren(format!("{} {}", op.to_uppercase(), deparse(expr, None, false))),
-        _ => "NULL".into(),
-    }
 }
 
 fn base(ty: &DataType) -> DataType {
@@ -781,7 +947,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     if c.serial {
                         push(vec![
                             ("oid", o(seq_oid(tb, i + 1))),
-                            ("relname", t(seq_name(tb, &c.name))),
+                            ("relname", t(seq_name(tb, c))),
                             ("relnamespace", o(NS_PUBLIC)),
                             ("relowner", o(ROLE_OID)),
                             ("relpersistence", t("p")),
@@ -835,7 +1001,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             };
             for tb in cat.tables.values() {
                 for (i, c) in tb.columns.iter().enumerate() {
-                    let hasdef = default_expr(tb, i + 1).is_some();
+                    let hasdef = has_default(c);
                     attr(tb.oid, i + 1, &c.name, &c.ty, c.not_null, hasdef);
                 }
                 for ix in table_indexes(tb) {
@@ -930,7 +1096,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         ("indislive", b(true)),
                         ("indkey", int2vec(ix.columns.iter().map(|c| *c as i64 + 1).collect())),
                         ("indcollation", oidvec(ix.columns.iter().map(|c| collation_of(&tb.columns[*c].ty)).collect())),
-                        ("indclass", oidvec(vec![0; n])),
+                        ("indclass", oidvec(ix.columns.iter().map(|c| opclass_of(&tb.columns[*c].ty)).collect())),
                         ("indoption", int2vec(vec![0; n])),
                     ]);
                 }
@@ -962,8 +1128,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         (PC, "pg_attrdef") => {
             for tb in cat.tables.values() {
                 for i in 1..=tb.columns.len() {
-                    if let Some(d) = default_expr(tb, i) {
-                        push(vec![("oid", o(attrdef_oid(tb, i))), ("adrelid", o(tb.oid)), ("adnum", i2(i as i64)), ("adbin", t(d))]);
+                    if has_default(&tb.columns[i - 1]) {
+                        push(vec![("oid", o(attrdef_oid(tb, i))), ("adrelid", o(tb.oid)), ("adnum", i2(i as i64)), ("adbin", t(adbin_ref(tb, i)))]);
                     }
                 }
             }
@@ -1005,6 +1171,20 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         ]);
                     }
                 }
+            }
+        }
+        (PC, "pg_opclass") => {
+            for (oid, name, family, intype) in BTREE_OPCLASSES {
+                push(vec![
+                    ("oid", o(*oid)),
+                    ("opcmethod", o(AM_BTREE)),
+                    ("opcname", t(*name)),
+                    ("opcnamespace", o(NS_PG_CATALOG)),
+                    ("opcowner", o(ROLE_OID)),
+                    ("opcfamily", o(*family)),
+                    ("opcintype", o(*intype)),
+                    ("opcdefault", b(true)),
+                ]);
             }
         }
         (PC, "pg_am") => {
@@ -1100,7 +1280,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     };
                     push(vec![
                         ("schemaname", t("public")),
-                        ("sequencename", t(seq_name(tb, &c.name))),
+                        ("sequencename", t(seq_name(tb, c))),
                         ("sequenceowner", t(&user)),
                         ("data_type", Datum::Reg(ty, Some(Arc::from(format_type(ty, None))))),
                         ("start_value", Datum::Int8(1)),
@@ -1151,7 +1331,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         (IS, "columns") => {
             for tb in cat.tables.values() {
                 for (i, c) in tb.columns.iter().enumerate() {
-                    push(info_column(&db, "public", &tb.name, i + 1, &c.name, &c.ty, !c.not_null, default_expr(tb, i + 1)));
+                    push(info_column(&db, "public", &tb.name, i + 1, &c.name, &c.ty, !c.not_null, default_expr(tb, i + 1, false)));
                 }
             }
             for d in RELS {
@@ -1231,7 +1411,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     push(vec![
                         ("sequence_catalog", t(&db)),
                         ("sequence_schema", t("public")),
-                        ("sequence_name", t(seq_name(tb, &c.name))),
+                        ("sequence_name", t(seq_name(tb, c))),
                         ("data_type", t(ty)),
                         ("numeric_precision", i4(bits)),
                         ("numeric_precision_radix", i4(2)),
@@ -1382,6 +1562,9 @@ pub enum CatFunc {
     QuoteIdent,
     QuoteLiteral,
     QuoteNullable,
+    JsonBuildObject,
+    JsonBuildArray,
+    CurrentSetting,
 }
 
 /// Argument and result types: (function, args, optional trailing args, result).
@@ -1432,6 +1615,10 @@ pub fn cat_func(name: &str) -> Option<(CatFunc, Vec<Option<DataType>>, usize, Op
         "pg_table_size" | "pg_relation_size" | "pg_total_relation_size" | "pg_indexes_size" => {
             (F::RelationSize, vec![Some(D::Reg(RegKind::Class)), text()], 1, Some(D::Int8))
         }
+        // variadic "any": the binder accepts any arguments for these
+        "json_build_object" => (F::JsonBuildObject, vec![], 0, Some(D::Json)),
+        "json_build_array" => (F::JsonBuildArray, vec![], 0, Some(D::Json)),
+        "current_setting" => (F::CurrentSetting, vec![text(), bl()], 1, Some(D::Text)),
         "quote_ident" => (F::QuoteIdent, vec![text()], 0, Some(D::Text)),
         "quote_literal" => (F::QuoteLiteral, vec![text()], 0, Some(D::Text)),
         "quote_nullable" => (F::QuoteNullable, vec![text()], 0, Some(D::Text)),
@@ -1452,7 +1639,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
     let cat = ctx.catalog;
     let sess = ctx.session;
     // strict functions
-    let strict = !matches!(f, F::QuoteNullable | F::FormatType | F::ArrayCat | F::ArrayAppend | F::ArrayPrepend | F::ArrayToString | F::PgBackendPid);
+    let strict = !matches!(f, F::JsonBuildObject | F::JsonBuildArray | F::QuoteNullable | F::FormatType | F::ArrayCat | F::ArrayAppend | F::ArrayPrepend | F::ArrayToString | F::PgBackendPid);
     if strict && args.iter().any(|a| a.is_null()) {
         return Ok(Datum::Null);
     }
@@ -1487,7 +1674,14 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
         }
         F::GetExpr => {
             let txt = args[0].to_text().unwrap_or_default();
-            if flag(2) { t(strip_outer_parens(&txt)) } else { t(txt) }
+            match parse_adbin_ref(&txt) {
+                Some((rel, att)) => match cat.tables.values().find(|tb| tb.oid == rel).filter(|tb| att >= 1 && att <= tb.columns.len()) {
+                    Some(tb) => default_expr(tb, att, flag(2)).map(t).unwrap_or(Datum::Null),
+                    None => Datum::Null,
+                },
+                None if flag(2) => t(strip_outer_parens(&txt)),
+                None => t(txt),
+            }
         }
         F::GetIndexDef => {
             let col = args.get(1).and_then(|d| d.as_i64()).unwrap_or(0);
@@ -1515,7 +1709,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                 .iter()
                 .find(|c| c.name == cname)
                 .ok_or_else(|| PgError::new(code::UNDEFINED_COLUMN, format!("column \"{cname}\" of relation \"{tname}\" does not exist")))?;
-            if c.serial { t(format!("public.{}", quote_ident(&seq_name(tb, &c.name)))) } else { Datum::Null }
+            if c.serial { t(format!("public.{}", quote_ident(&seq_name(tb, c)))) } else { Datum::Null }
         }
         F::EncodingToChar => t(match args[0].as_i64() {
             Some(0) => "SQL_ASCII",
@@ -1609,6 +1803,32 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
         }
         F::PgBackendPid => i4(std::process::id() as i64),
         F::RelationSize => Datum::Null,
+        F::CurrentSetting => {
+            let name = args[0].to_text().unwrap_or_default();
+            match sess.settings.get(&name.to_lowercase()) {
+                Some(v) => t(v.clone()),
+                None if flag(1) => Datum::Null,
+                None => return pg_err!(code::UNDEFINED_OBJECT, "unrecognized configuration parameter \"{name}\""),
+            }
+        }
+        F::JsonBuildObject => {
+            if args.len() % 2 != 0 {
+                return pg_err!(code::INVALID_PARAMETER_VALUE, "argument list must have even number of elements")
+                    .map_err(|e: PgError| e.with_hint("The arguments of json_build_object() must consist of alternating keys and values."));
+            }
+            let mut parts = Vec::new();
+            for kv in args.chunks(2) {
+                let Some(k) = kv[0].to_text() else {
+                    return pg_err!(code::INVALID_PARAMETER_VALUE, "null value not allowed for object key");
+                };
+                parts.push(format!("{} : {}", json_string(&k), json_value(&kv[1])));
+            }
+            t(format!("{{{}}}", parts.join(", ")))
+        }
+        F::JsonBuildArray => {
+            let parts: Vec<String> = args.iter().map(json_value).collect();
+            t(format!("[{}]", parts.join(", ")))
+        }
         F::QuoteIdent => t(quote_ident(&args[0].to_text().unwrap_or_default())),
         F::QuoteLiteral => t(quote_literal_e(&args[0].to_text().unwrap_or_default())),
         F::QuoteNullable => match args[0].to_text() {
@@ -1734,9 +1954,9 @@ mod tests {
             name: "customers".into(),
             oid: 16390,
             columns: vec![
-                Column { name: "id".into(), ty: DataType::Int4, not_null: true, default: None, serial: true },
-                Column { name: "email".into(), ty: DataType::Varchar(Some(100)), not_null: true, default: None, serial: false },
-                Column { name: "score".into(), ty: DataType::Numeric(Some((8, 2))), not_null: false, default: Some(ast::Expr::Literal(ast::Literal::Integer("0".into()))), serial: false },
+                Column { name: "id".into(), ty: DataType::Int4, not_null: true, default: None, serial: true, seq_name: None },
+                Column { name: "email".into(), ty: DataType::Varchar(Some(100)), not_null: true, default: None, serial: false, seq_name: None },
+                Column { name: "score".into(), ty: DataType::Numeric(Some((8, 2))), not_null: false, default: Some(ast::Expr::Literal(ast::Literal::Integer("0".into()))), serial: false, seq_name: None },
             ],
             unique: vec![
                 UniqueConstraint { name: "customers_pkey".into(), columns: vec![0], primary: true },
@@ -1751,7 +1971,7 @@ mod tests {
     #[test]
     fn every_relation_builds() {
         let cat = sample();
-        let sess = SessionInfo { user: "postgres".into(), database: "postgres".into() };
+        let sess = SessionInfo { user: "postgres".into(), database: "postgres".into(), ..Default::default() };
         for d in all_relations() {
             let cols = columns(d);
             for r in rows(d, &cat, &sess) {
@@ -1764,8 +1984,8 @@ mod tests {
     fn deparse_and_defs() {
         let cat = sample();
         let tb = &cat.tables["customers"];
-        assert_eq!(default_expr(tb, 1).unwrap(), "nextval('customers_id_seq'::regclass)");
-        assert_eq!(default_expr(tb, 3).unwrap(), "0");
+        assert_eq!(default_expr(tb, 1, true).unwrap(), "nextval('customers_id_seq'::regclass)");
+        assert_eq!(default_expr(tb, 3, true).unwrap(), "0");
         let idx = table_indexes(tb);
         assert_eq!(index_def(tb, &idx[1]), "CREATE UNIQUE INDEX customers_email_key ON public.customers USING btree (email)");
         assert_eq!(constraint_def(tb, &idx[0]), "PRIMARY KEY (id)");
@@ -1773,17 +1993,18 @@ mod tests {
         assert_eq!(format_type(1700, Some(typmod_of(&DataType::Numeric(Some((8, 2)))))), "numeric(8,2)");
         assert_eq!(format_type(1184, Some(-1)), "timestamp with time zone");
         assert_eq!(format_type(1007, Some(-1)), "integer[]");
+        let d = Deparser { pretty: true };
         let neg = ast::Expr::Literal(ast::Literal::Integer("-1".into()));
-        assert_eq!(deparse(&neg, Some(&DataType::Int4), true), "'-1'::integer");
+        assert_eq!(d.top(&neg, &DataType::Int4), "'-1'::integer");
         let s = ast::Expr::Literal(ast::Literal::String("abc".into()));
-        assert_eq!(deparse(&s, Some(&DataType::Text), true), "'abc'::text");
-        assert_eq!(deparse(&s, Some(&DataType::Varchar(Some(5))), true), "'abc'::character varying");
+        assert_eq!(d.top(&s, &DataType::Text), "'abc'::text");
+        assert_eq!(d.top(&s, &DataType::Varchar(Some(5))), "'abc'::character varying");
     }
 
     #[test]
     fn reg_names() {
         let cat = sample();
-        let sess = SessionInfo { user: "postgres".into(), database: "postgres".into() };
+        let sess = SessionInfo { user: "postgres".into(), database: "postgres".into(), ..Default::default() };
         assert_eq!(reg_in(&cat, &sess, RegKind::Class, "customers").unwrap(), 16390);
         assert_eq!(reg_in(&cat, &sess, RegKind::Class, "pg_class").unwrap(), 1259);
         assert_eq!(reg_in(&cat, &sess, RegKind::Type, "integer").unwrap(), 23);
@@ -1795,5 +2016,41 @@ mod tests {
         assert!(reg_in(&cat, &sess, RegKind::Class, "nosuch").is_err());
         assert_eq!(reg_name(&cat, &sess, RegKind::Type, 1043).unwrap(), "character varying");
         assert_eq!(reg_name(&cat, &sess, RegKind::Class, 13201).unwrap(), "information_schema.tables");
+    }
+}
+
+
+fn json_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// How a value is written inside json (datum_to_json): numbers and
+/// booleans bare, arrays as JSON arrays, everything else as a string.
+fn json_value(d: &Datum) -> String {
+    match d {
+        Datum::Null => "null".into(),
+        Datum::Bool(b) => b.to_string(),
+        Datum::Int2(_) | Datum::Int4(_) | Datum::Int8(_) | Datum::Oid(_) => d.to_text().unwrap(),
+        Datum::Float4(_) | Datum::Float8(_) | Datum::Numeric(_) => {
+            let s = d.to_text().unwrap();
+            if s.parse::<f64>().is_ok_and(|v| v.is_finite()) { s } else { json_string(&s) }
+        }
+        Datum::Array(a) => format!("[{}]", a.items.iter().map(json_value).collect::<Vec<_>>().join(",")),
+        other => json_string(&other.to_text().unwrap_or_default()),
     }
 }

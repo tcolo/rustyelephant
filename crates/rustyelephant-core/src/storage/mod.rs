@@ -720,6 +720,27 @@ impl Storage {
         v
     }
 
+    /// Last value handed out by a table-local sequence (0 if none yet).
+    pub fn seq_value(&self, tree: TreeId, col: u16) -> i64 {
+        self.lock().seqs.get(&(tree, col)).copied().unwrap_or(0)
+    }
+
+    /// Move a sequence forward to at least `value` (ALTER TABLE moving a
+    /// serial column). Like nextval, not transactional: at worst it leaves
+    /// a gap.
+    pub fn seq_advance(&self, tree: TreeId, col: u16, value: i64) {
+        let mut g = self.lock();
+        let e = g.seqs.entry((tree, col)).or_insert(0);
+        if *e >= value {
+            return;
+        }
+        *e = value;
+        if let Some(w) = g.wal.as_mut() {
+            w.append(&WalRecord::Seq { tree, col, value });
+            let _ = w.flush(false);
+        }
+    }
+
     pub fn checkpoint(&self) -> PgResult<()> {
         let mut g = self.lock();
         checkpoint_locked(&mut g)

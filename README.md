@@ -72,12 +72,35 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **Combining queries:** UNION, INTERSECT and EXCEPT (with ALL), and VALUES.
 - **Subqueries:** in FROM (including column aliases and PostgreSQL 16's alias-less form), scalar subqueries, IN and EXISTS, including correlated ones.
 - **Expressions:** CASE, CAST and `::`, BETWEEN, IN, LIKE/ILIKE, IS [NOT] DISTINCT FROM, IS TRUE/UNKNOWN, three-valued logic, `E''` and `$$` strings, and `--` and nested `/* */` comments.
-- **Aggregates:** count (including `count(DISTINCT)`), sum, avg, min, max, bool_and/or and string_agg, all with FILTER.
+- **Aggregates:** count (including `count(DISTINCT)`), sum, avg, min, max, bool_and/or, string_agg and array_agg, all with FILTER and `ORDER BY` inside the call.
 - **Functions:** about 45 built-ins, covering string, math and session functions plus `pg_typeof`.
 - **Types:** bool, int2/4/8, float4/8, **numeric** (arbitrary precision with PostgreSQL's scale rules, `select_div_scale`, NaN/±Infinity and `numeric(p,s)`), text, `varchar(n)` and `char(n)`, plus date/time types (below). Unknown-literal and parameter type resolution work as in PostgreSQL.
-- **DDL/DML:** CREATE TABLE (PRIMARY KEY, UNIQUE, NOT NULL, DEFAULT, serial), DROP and TRUNCATE, and `CREATE [UNIQUE] INDEX` / `DROP INDEX`. INSERT supports VALUES, SELECT and DEFAULT VALUES, and INSERT, UPDATE and DELETE all support RETURNING. Constraint errors carry PostgreSQL's messages and DETAIL lines.
-- **Transactions:** BEGIN, COMMIT and ROLLBACK at repeatable read, the aborted-transaction state (25P02), and implicit transactions for multi-statement queries. Statements outside a block retry with a fresh snapshot after a conflict, which gives them read committed behavior. Also CHECKPOINT, DEALLOCATE and DISCARD.
+- **DDL/DML:** CREATE TABLE (PRIMARY KEY, UNIQUE, NOT NULL, DEFAULT, serial, named constraints), ALTER TABLE (see below), DROP and TRUNCATE, `CREATE [UNIQUE] INDEX` / `DROP INDEX` / `ALTER INDEX ... RENAME`. INSERT supports VALUES, SELECT and DEFAULT VALUES, and INSERT, UPDATE and DELETE all support RETURNING. Constraint errors carry PostgreSQL's messages and DETAIL lines.
+- **Transactions:** BEGIN, COMMIT and ROLLBACK at repeatable read, `SAVEPOINT` / `RELEASE` / `ROLLBACK TO` (which also leaves the aborted state), the aborted-transaction state (25P02), and implicit transactions for multi-statement queries. Statements outside a block retry with a fresh snapshot after a conflict, which gives them read committed behavior. Also CHECKPOINT, DEALLOCATE and DISCARD.
 - **Protocol:** simple and extended query, text and binary formats (including binary numeric), typed or inferred parameters, NOTICE/WARNING messages, SQLSTATE plus detail, hint and syntax-error position, and SET/SHOW.
+
+## ALTER TABLE and savepoints
+
+ALTER TABLE supports several subcommands per statement:
+- `ADD [COLUMN] [IF NOT EXISTS]`, with a default, NOT NULL, UNIQUE, PRIMARY KEY or serial
+- `DROP [COLUMN] [IF EXISTS]`
+- `ALTER [COLUMN] ... [SET DATA] TYPE ... [USING expr]`
+- `SET` / `DROP DEFAULT`, `SET` / `DROP NOT NULL`
+- `ADD [CONSTRAINT name] PRIMARY KEY | UNIQUE (...)`, `DROP CONSTRAINT [IF EXISTS]`
+- `RENAME [COLUMN]`, `RENAME TO`, `RENAME CONSTRAINT`, and `ALTER TABLE IF EXISTS`
+
+Errors, notices and constraint names follow PostgreSQL 16. For example, `column "x" of relation "t" contains null values`, `could not create unique index ...` with a `Key (...)=(...) is duplicated.` detail, and the `USING x::integer` hint.
+
+How it works:
+- **Lock:** the statement takes the table's DDL lock. It waits for running writers, and new writers wait for it; a commit-time check catches transactions that wrote with an older definition.
+- **Rewrite:** it computes the new definition and rewrites the rows when their shape or key changes. Adding or dropping a primary key re-keys the index-organized tree. Indexes are rebuilt or dropped as needed.
+- **Catalog:** the stored CREATE statement is regenerated, with constraint names written out. Expressions are printed with a round-trip-safe SQL printer that has its own unit test.
+- **Serial columns:** they keep their sequence when columns before them are dropped, and keep the sequence's name across renames.
+- **Crash safety:** everything is WAL-logged like other writes, so ALTER commits or rolls back atomically. Tests check this with `kill -9`, with three concurrent writers, and with ALTER rolled back to a savepoint.
+
+Savepoints use the storage engine's undo marks (the same ones statement-level rollback uses). `ROLLBACK TO` undoes row changes and DDL: created tables, dropped indexes, ALTERs. SQLAlchemy needs savepoints to connect with psycopg, and its inspector and ORM now work.
+
+Not yet: CHECK and FOREIGN KEY constraints, `ALTER TABLE ... OWNER` / `SET (...)` / `ATTACH`, and undoing `SET` on rollback.
 
 ## Query planning
 
@@ -176,38 +199,41 @@ PostgreSQL 16. Drivers and ORMs can introspect the database the same way.
 cargo test                                  # unit tests, including storage (MVCC, recovery, CoW, eviction)
 tests/compat/run.sh                         # psql output vs. a real PostgreSQL
 python3 tests/driver/psycopg_check.py 5433 5440   # driver-level comparison
-python3 tests/driver/reflection_check.py 5433 5440 # catalog introspection through psycopg
+python3 tests/driver/reflection_check.py 5433 5440 # catalog introspection through psycopg and SQLAlchemy
 python3 tests/storage/crash_and_concurrency.py target/release/rustyelephant-server
 ```
 
 The storage script kills the server with `kill -9` in the middle of work. It
-checks recovery, row locks, serialization failures, deadlocks, isolation, and
-restart with a small page budget.
+checks recovery, row locks, serialization failures, deadlocks, isolation,
+restart with a small page budget, and ALTER TABLE: committed and
+uncommitted rewrites across a crash, savepoint rollback of DDL, a serial
+column that moves, and ALTER under concurrent inserts.
 
 `tests/compat` runs each `.sql` file through `psql -a` against a reference
 PostgreSQL (`REF_PORT`, default 5433) and against rustyelephant (`OXIDE_PORT`,
 default 5440), then diffs the output. Every file currently produces output
 identical to PostgreSQL 16. `catalog.sql` covers psql's describe commands,
 catalog and information_schema queries, arrays, reg* types and
-set-returning functions; `datetime.sql` runs under UTC, Europe/Madrid,
+set-returning functions; `alter_savepoint.sql` covers ALTER TABLE (including
+psql's view of the result and its error messages) and savepoints; `datetime.sql` runs under UTC, Europe/Madrid,
 America/New_York, Asia/Kolkata and a numeric offset. The comparison ignores error cursor positions
 (`at character N` and psql's `LINE n:` lines), because only syntax errors
 report them so far. The psycopg check (29 cases)
 covers parameters, binary results (including dates, timestamps and intervals), prepared statements, SQLSTATE-mapped
-exceptions and transaction status. The reflection check (16 cases) covers psycopg's
-`TypeInfo` lookups, `reg*` and array parameters, binary arrays and hand-written
-catalog queries. SQLAlchemy's inspector needs SAVEPOINT on connect, so
-`--sqlalchemy` waits for the next milestone.
+exceptions and transaction status. The reflection check (29 cases) covers psycopg's
+`TypeInfo` lookups, `reg*` and array parameters, binary arrays, hand-written
+catalog queries, and SQLAlchemy 2's inspector (tables, columns with
+defaults, primary keys, indexes, unique constraints) plus an ORM round trip.
 
 ## Known gaps (next milestones)
 
 - **Storage:** see the OrioleDB gaps above. Data files use rustyelephant's own format, not PostgreSQL's heap.
 - **Planner:** no cost model; plans are chosen by rule. There are no merge joins, statistics, bitmap or index-only scans, or ORDER BY through an index. Hash joins run in the executor and don't appear in EXPLAIN. EXPLAIN shows plan shapes without costs.
-- **Indexes:** btree on plain columns only. Not yet: expression, partial, INCLUDE or concurrent builds, and ALTER TABLE ADD CONSTRAINT.
+- **Indexes:** btree on plain columns only. Not yet: expression, partial, INCLUDE or concurrent builds.
 - **Not implemented yet:**
-  - types: timetz, multidimensional arrays and array slices, JSON, bytea
-  - SAVEPOINT and ALTER TABLE (the next milestone)
-  - set-returning functions in the select list, LATERAL
+  - types: timetz, multidimensional arrays and array slices, jsonb, bytea (`json` exists only as the result of `json_build_object` / `json_build_array`)
+  - CHECK and FOREIGN KEY constraints
+  - set-returning functions nested inside select-list expressions, LATERAL
   - WITH/CTEs, window functions, views, sequences as standalone objects, COPY
   - password authentication
   - error positions for errors other than syntax errors

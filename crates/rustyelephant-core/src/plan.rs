@@ -101,6 +101,7 @@ pub enum AggFunc {
     BoolAnd,
     BoolOr,
     StringAgg,
+    ArrayAgg,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -110,6 +111,8 @@ pub struct AggSpec {
     pub distinct: bool,
     /// FILTER (WHERE ...)
     pub filter: Option<BExpr>,
+    /// ORDER BY inside the call: inputs are fed in this order
+    pub order: Vec<SortKey>,
     /// type of the first argument (for sum/min/max result typing)
     pub arg_type: DataType,
     pub result_type: DataType,
@@ -163,6 +166,9 @@ pub enum BExpr {
     /// functions that need the catalog (pg_get_indexdef, format_type, ...)
     /// and array functions
     Cat { func: crate::syscat::CatFunc, args: Vec<BExpr>, ty: DataType },
+    /// set-returning function in a select list (only at the top of a
+    /// target expression; Project expands it)
+    SrfCall { func: crate::syscat::Srf, args: Vec<BExpr> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -284,6 +290,7 @@ impl BExpr {
             BExpr::Cast { expr, from, to, explicit } => BExpr::Cast { expr: t(expr), from: from.clone(), to: to.clone(), explicit: *explicit },
             BExpr::Func { func, args, ty } => BExpr::Func { func: *func, args: args.iter().map(|x| x.transform(f)).collect(), ty: ty.clone() },
             BExpr::Cat { func, args, ty } => BExpr::Cat { func: *func, args: args.iter().map(|x| x.transform(f)).collect(), ty: ty.clone() },
+            BExpr::SrfCall { func, args } => BExpr::SrfCall { func: *func, args: args.iter().map(|x| x.transform(f)).collect() },
             BExpr::ArrayCons { items, elem } => BExpr::ArrayCons { items: items.iter().map(|x| x.transform(f)).collect(), elem: elem.clone() },
             BExpr::Subscript { expr, index } => BExpr::Subscript { expr: t(expr), index: t(index) },
             BExpr::ScalarArrayOp { op, left, right, all } => BExpr::ScalarArrayOp { op: *op, left: t(left), right: t(right), all: *all },

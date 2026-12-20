@@ -159,6 +159,8 @@ impl ExecResult {
 
 struct TxnState {
     txn: Txn,
+    /// SAVEPOINT stack: name and the storage mark it rolls back to
+    savepoints: Vec<(String, crate::storage::Mark)>,
     failed: bool,
     implicit: bool,
     /// transaction_timestamp()
@@ -167,7 +169,7 @@ struct TxnState {
 
 impl TxnState {
     fn new(txn: Txn, implicit: bool) -> Self {
-        TxnState { txn, failed: false, implicit, start: crate::datetime::now_usecs() }
+        TxnState { txn, savepoints: Vec::new(), failed: false, implicit, start: crate::datetime::now_usecs() }
     }
 }
 
@@ -262,11 +264,11 @@ impl Session {
     }
 
     pub fn new(db: Arc<Database>, user: &str) -> Session {
-        let info = SessionInfo { user: user.to_string(), database: db.name.clone() };
         let zone = db.default_timezone.lock().unwrap().clone();
         let tz = crate::datetime::zone_from_setting(&zone).unwrap_or_else(|_| crate::datetime::Tz::utc());
         let mut settings = default_settings();
         settings.insert("timezone".into(), tz.name().to_string());
+        let info = SessionInfo { user: user.to_string(), database: db.name.clone(), settings: Arc::new(settings.clone()) };
         Session { db, txn: None, info, settings, tz }
     }
 
@@ -457,6 +459,47 @@ impl Session {
                 r.txn_event = Some(TxnEvent::End);
                 return Ok(r);
             }
+            Statement::Savepoint { name } => {
+                let Some(t) = self.txn.as_mut().filter(|t| !t.implicit) else {
+                    return pg_err!(code::NO_ACTIVE_SQL_TRANSACTION, "SAVEPOINT can only be used in transaction blocks");
+                };
+                if t.failed {
+                    return pg_err!(code::IN_FAILED_SQL_TRANSACTION, "current transaction is aborted, commands ignored until end of transaction block");
+                }
+                let m = storage.mark(&t.txn);
+                t.savepoints.push((name.clone(), m));
+                return Ok(ExecResult::command("SAVEPOINT"));
+            }
+            Statement::Release { name } => {
+                let Some(t) = self.txn.as_mut().filter(|t| !t.implicit) else {
+                    return pg_err!(code::NO_ACTIVE_SQL_TRANSACTION, "RELEASE SAVEPOINT can only be used in transaction blocks");
+                };
+                if t.failed {
+                    return pg_err!(code::IN_FAILED_SQL_TRANSACTION, "current transaction is aborted, commands ignored until end of transaction block");
+                }
+                let Some(i) = t.savepoints.iter().rposition(|(n, _)| n == name) else {
+                    t.failed = true;
+                    return pg_err!(code::INVALID_SAVEPOINT_SPECIFICATION, "savepoint \"{name}\" does not exist");
+                };
+                // releasing a savepoint also releases every one defined after it
+                t.savepoints.truncate(i);
+                return Ok(ExecResult::command("RELEASE"));
+            }
+            Statement::RollbackTo { name } => {
+                let Some(t) = self.txn.as_mut().filter(|t| !t.implicit) else {
+                    return pg_err!(code::NO_ACTIVE_SQL_TRANSACTION, "ROLLBACK TO SAVEPOINT can only be used in transaction blocks");
+                };
+                let Some(i) = t.savepoints.iter().rposition(|(n, _)| n == name) else {
+                    t.failed = true;
+                    return pg_err!(code::INVALID_SAVEPOINT_SPECIFICATION, "savepoint \"{name}\" does not exist");
+                };
+                let m = t.savepoints[i].1;
+                // the savepoint itself stays; later ones are gone
+                t.savepoints.truncate(i + 1);
+                storage.rollback_to(&mut t.txn, m)?;
+                t.failed = false;
+                return Ok(ExecResult::command("ROLLBACK"));
+            }
             Statement::Utility { tag } => {
                 if tag == "DISCARD ALL" && self.txn.as_ref().is_some_and(|t| !t.implicit) {
                     return pg_err!(code::ACTIVE_SQL_TRANSACTION, "DISCARD ALL cannot run inside a transaction block");
@@ -595,6 +638,8 @@ impl Session {
                 Ok(ExecResult::command("CREATE TABLE"))
             }
             Statement::CreateIndex(ci) => create_index(storage, txn, &cat, ci),
+            Statement::AlterTable(a) => alter_table(storage, txn, &cat, &info, a),
+            Statement::AlterIndexRename { name, to, if_exists } => alter_index_rename(storage, txn, &cat, &info, name, to, *if_exists),
             Statement::DropIndex { names, if_exists } => {
                 let mut notices = vec![];
                 let mut found = Vec::new();
@@ -683,6 +728,7 @@ impl Session {
                     _ => value.clone(),
                 };
                 self.settings.insert(name, value);
+                self.info.settings = Arc::new(self.settings.clone());
                 Ok(ExecResult::command("SET"))
             }
             Statement::Show { name } => {
@@ -705,7 +751,14 @@ impl Session {
                     txn_event: None,
                 })
             }
-            Statement::Begin | Statement::Commit | Statement::Rollback | Statement::Checkpoint | Statement::Utility { .. } => unreachable!(),
+            Statement::Begin
+            | Statement::Commit
+            | Statement::Rollback
+            | Statement::Savepoint { .. }
+            | Statement::Release { .. }
+            | Statement::RollbackTo { .. }
+            | Statement::Checkpoint
+            | Statement::Utility { .. } => unreachable!(),
         }
     }
 }
@@ -739,6 +792,36 @@ fn describe_dml(
 
 /// Build table metadata from its definition; `validate` checks defaults
 /// and names (done once at CREATE time, not when reloading the catalog).
+/// cookDefault(): no column references or subqueries, and the value must
+/// coerce to the column type.
+fn check_default(info: &SessionInfo, d: &Expr, col: &str, ty: &DataType) -> PgResult<()> {
+    if crate::analyze::contains_sublink(d) {
+        return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot use subquery in DEFAULT expression");
+    }
+    let tmp = Catalog::new();
+    let mut b = Binder::new(&tmp, info, &[]);
+    b.push_empty_scope("DEFAULT expressions");
+    let (e, t) = b.bind_scalar(d).map_err(|e| {
+        if e.sqlstate == code::UNDEFINED_COLUMN {
+            PgError::new("0A000", "cannot use column reference in DEFAULT expression")
+        } else {
+            e
+        }
+    })?;
+    // length and precision are checked when a row is inserted, not here
+    let base = match ty {
+        DataType::Varchar(_) => DataType::Varchar(None),
+        DataType::Char(_) => DataType::Text,
+        DataType::Numeric(_) => DataType::Numeric(None),
+        DataType::Time(_) => DataType::Time(None),
+        DataType::Timestamp(_) => DataType::Timestamp(None),
+        DataType::TimestampTz(_) => DataType::TimestampTz(None),
+        other => other.clone(),
+    };
+    b.coerce_assign(e, &t, col, &base)?;
+    Ok(())
+}
+
 fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool) -> PgResult<Table> {
     if validate && c.name.len() > 63 {
         return pg_err!(code::SYNTAX_ERROR, "identifier too long");
@@ -751,32 +834,32 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
         let ty = cd.type_name.resolve()?;
         if validate {
             if let Some(d) = &cd.default {
-                // like cookDefault(): no column references, must coerce to the column type
-                let tmp = Catalog::new();
-                let mut b = Binder::new(&tmp, info, &[]);
-                b.push_empty_scope("DEFAULT expressions");
-                let (e, t) = b.bind_scalar(d).map_err(|e| {
-                    if e.sqlstate == code::UNDEFINED_COLUMN {
-                        PgError::new("0A000", "cannot use column reference in DEFAULT expression")
-                    } else {
-                        e
-                    }
-                })?;
-                b.coerce_assign(e, &t, &cd.name, &ty)?;
+                check_default(info, d, &cd.name, &ty)?;
             }
         }
-        columns.push(Column { name: cd.name.clone(), ty, not_null: cd.not_null, default: cd.default.clone(), serial: cd.serial });
+        columns.push(Column { name: cd.name.clone(), ty, not_null: cd.not_null, default: cd.default.clone(), serial: cd.serial, seq_name: cd.seq_name.clone() });
     }
     let mut unique: Vec<UniqueConstraint> = Vec::new();
-    let mut add = |cols: Vec<usize>, primary: bool, columns: &mut Vec<Column>| -> PgResult<()> {
+    let mut add = |cols: Vec<usize>, primary: bool, given: Option<&String>, columns: &mut Vec<Column>| -> PgResult<()> {
         if primary && unique.iter().any(|u| u.primary) {
             return pg_err!("42P16", "multiple primary keys for table \"{}\" are not allowed", c.name);
         }
-        let name = if primary {
-            format!("{}_pkey", c.name)
+        let name = match given {
+            Some(n) => n.clone(),
+            None if primary => format!("{}_pkey", c.name),
+            None => {
+                let names: Vec<&str> = cols.iter().map(|&i| columns[i].name.as_str()).collect();
+                format!("{}_{}_key", c.name, names.join("_"))
+            }
+        };
+        let name = if unique.iter().any(|u| u.name == name) {
+            if given.is_some() {
+                return pg_err!(code::DUPLICATE_TABLE, "relation \"{name}\" already exists");
+            }
+            // ChooseConstraintName(): t_a_key, t_a_key1, ...
+            (1..).map(|n| format!("{name}{n}")).find(|n| !unique.iter().any(|u| &u.name == n)).unwrap()
         } else {
-            let names: Vec<&str> = cols.iter().map(|&i| columns[i].name.as_str()).collect();
-            format!("{}_{}_key", c.name, names.join("_"))
+            name
         };
         if primary {
             for &i in &cols {
@@ -788,17 +871,14 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
     };
     for (i, cd) in c.columns.iter().enumerate() {
         if cd.primary_key {
-            add(vec![i], true, &mut columns)?;
+            add(vec![i], true, cd.pk_name.as_ref(), &mut columns)?;
         }
         if cd.unique {
-            add(vec![i], false, &mut columns)?;
+            add(vec![i], false, cd.unique_name.as_ref(), &mut columns)?;
         }
     }
     for tc in &c.constraints {
-        let (names, primary) = match tc {
-            TableConstraint::PrimaryKey(n) => (n, true),
-            TableConstraint::Unique(n) => (n, false),
-        };
+        let (names, primary) = (&tc.columns, tc.primary);
         let mut idx = Vec::new();
         for n in names {
             let i = columns
@@ -807,7 +887,7 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
                 .ok_or_else(|| PgError::new(code::UNDEFINED_COLUMN, format!("column \"{n}\" named in key does not exist")))?;
             idx.push(i);
         }
-        add(idx, primary, &mut columns)?;
+        add(idx, primary, tc.name.as_ref(), &mut columns)?;
     }
     Ok(Table { name: c.name.clone(), oid, columns, unique, indexes: vec![] })
 }
@@ -837,7 +917,7 @@ fn eval_default(storage: &Storage, t: &Table, ci: usize, info: &SessionInfo) -> 
     if col.serial {
         let v = storage.nextval(t.oid, ci as u16);
         return crate::exec::make_int(v, &col.ty).map_err(|_| {
-            PgError::new("2200H", format!("nextval: reached maximum value of sequence \"{}_{}_seq\"", t.name, col.name))
+            PgError::new("2200H", format!("nextval: reached maximum value of sequence \"{}\"", crate::syscat::seq_name(t, col)))
         });
     }
     let Some(d) = &col.default else { return Ok(Datum::Null) };
@@ -1172,9 +1252,13 @@ fn insert(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, i
                 provided[targets[k]] = true;
             }
         }
-        for ci in 0..t.columns.len() {
-            if !provided[ci] {
-                row[ci] = eval_default(storage, t, ci, info)?;
+        // plain defaults first: PostgreSQL folds constant defaults while
+        // planning, so an error there happens before any nextval()
+        for serial_pass in [false, true] {
+            for ci in 0..t.columns.len() {
+                if !provided[ci] && t.columns[ci].serial == serial_pass {
+                    row[ci] = eval_default(storage, t, ci, info)?;
+                }
             }
         }
         check_not_null(t, &row)?;
@@ -1337,3 +1421,431 @@ fn delete(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, d
 
 // keep the storage module reachable for callers that only import engine
 pub use storage::Stats as StorageStats;
+
+
+// ----------------------------------------------------------------------
+// ALTER TABLE (commands/tablecmds.c)
+// ----------------------------------------------------------------------
+
+/// Where a column of the altered table takes its value from.
+#[derive(Clone)]
+enum ColSrc {
+    /// column i of the old row
+    Old(usize),
+    /// a new column: its default, or NULL
+    Default,
+    /// computed from the old row (ALTER COLUMN TYPE)
+    Expr(BExpr),
+}
+
+/// The CREATE TABLE statement stored for a table definition changed by
+/// ALTER TABLE. Constraint names are always written out, so they survive
+/// later renames.
+fn table_sql(t: &Table) -> String {
+    let mut parts = Vec::new();
+    for c in &t.columns {
+        let ty = if c.serial {
+            match c.ty {
+                DataType::Int8 => "bigserial".to_string(),
+                DataType::Int2 => "smallserial".to_string(),
+                _ => "serial".to_string(),
+            }
+        } else {
+            c.ty.name()
+        };
+        let mut s = format!("{} {}", quote_ident(&c.name), ty);
+        if let Some(sn) = c.seq_name.as_ref().filter(|_| c.serial) {
+            s.push_str(&format!(" SEQUENCE NAME {}", quote_ident(sn)));
+        }
+        if c.not_null && !c.serial {
+            s.push_str(" NOT NULL");
+        } else if !c.not_null && c.serial {
+            s.push_str(" NULL");
+        }
+        if let Some(d) = &c.default {
+            s.push_str(&format!(" DEFAULT {}", d.to_sql()));
+        }
+        parts.push(s);
+    }
+    for u in &t.unique {
+        let cols: Vec<String> = u.columns.iter().map(|&i| quote_ident(&t.columns[i].name)).collect();
+        parts.push(format!("CONSTRAINT {} {} ({})", quote_ident(&u.name), if u.primary { "PRIMARY KEY" } else { "UNIQUE" }, cols.join(", ")));
+    }
+    format!("CREATE TABLE {} ({})", quote_ident(&t.name), parts.join(", "))
+}
+
+fn index_sql(t: &Table, i: &Index) -> String {
+    let cols: Vec<String> = i.columns.iter().map(|&c| quote_ident(&t.columns[c].name)).collect();
+    format!("CREATE {}INDEX {} ON {} ({})", if i.unique { "UNIQUE " } else { "" }, quote_ident(&i.name), quote_ident(&t.name), cols.join(", "))
+}
+
+/// Is a relation or constraint name taken (in the catalog or in the table
+/// being altered)?
+fn name_taken(cat: &Catalog, t: &Table, name: &str) -> bool {
+    cat.relation_exists(name)
+        || cat.tables.values().any(|x| x.oid != t.oid && x.unique.iter().any(|u| u.name == name))
+        || t.unique.iter().any(|u| u.name == name)
+        || t.indexes.iter().any(|i| i.name == name)
+}
+
+fn add_unique(cat: &Catalog, t: &mut Table, cols: Vec<usize>, primary: bool, given: Option<&String>) -> PgResult<()> {
+    if primary && t.unique.iter().any(|u| u.primary) {
+        return pg_err!("42P16", "multiple primary keys for table \"{}\" are not allowed", t.name);
+    }
+    let base = if primary {
+        format!("{}_pkey", t.name)
+    } else {
+        let names: Vec<&str> = cols.iter().map(|&i| t.columns[i].name.as_str()).collect();
+        format!("{}_{}_key", t.name, names.join("_"))
+    };
+    let name = match given {
+        Some(n) => {
+            if name_taken(cat, t, n) {
+                return pg_err!(code::DUPLICATE_TABLE, "relation \"{n}\" already exists");
+            }
+            n.clone()
+        }
+        None if !name_taken(cat, t, &base) => base,
+        None => (1..).map(|n| format!("{base}{n}")).find(|n| !name_taken(cat, t, n)).unwrap(),
+    };
+    if primary {
+        for &c in &cols {
+            t.columns[c].not_null = true;
+        }
+    } else {
+        t.indexes.push(Index { name: name.clone(), oid: 0, columns: cols.clone(), unique: true, constraint: true });
+    }
+    t.unique.push(UniqueConstraint { name, columns: cols, primary });
+    Ok(())
+}
+
+fn constraint_cols(t: &Table, names: &[String]) -> PgResult<Vec<usize>> {
+    names
+        .iter()
+        .map(|n| t.column_index(n).ok_or_else(|| PgError::new(code::UNDEFINED_COLUMN, format!("column \"{n}\" named in key does not exist"))))
+        .collect()
+}
+
+fn alter_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, a: &AlterTableStmt) -> PgResult<ExecResult> {
+    let Some(old) = cat.tables.get(&a.table) else {
+        if a.if_exists {
+            return Ok(ExecResult::command("ALTER TABLE").with_notice(format!("relation \"{}\" does not exist, skipping", a.table)));
+        }
+        return pg_err!(code::UNDEFINED_TABLE, "relation \"{}\" does not exist", a.table);
+    };
+    // ALTER TABLE takes an exclusive lock: wait for running writers, block new ones
+    storage.mark_ddl(txn, old.oid)?;
+    let mut t = old.clone();
+    let mut src: Vec<ColSrc> = (0..t.columns.len()).map(ColSrc::Old).collect();
+    let mut rewrite = false;
+    let mut check_nulls = false;
+    let mut notices = Vec::new();
+    let col_of = |t: &Table, name: &str| t.column_index(name).ok_or_else(|| no_column(name, &t.name));
+
+    for act in &a.actions {
+        match act {
+            AlterAction::AddColumn { col, if_not_exists } => {
+                if t.column_index(&col.name).is_some() {
+                    if *if_not_exists {
+                        notices.push(("NOTICE", format!("column \"{}\" of relation \"{}\" already exists, skipping", col.name, t.name)));
+                        continue;
+                    }
+                    return pg_err!(code::DUPLICATE_COLUMN, "column \"{}\" of relation \"{}\" already exists", col.name, t.name);
+                }
+                let ty = col.type_name.resolve()?;
+                if let Some(d) = &col.default {
+                    check_default(info, d, &col.name, &ty)?;
+                }
+                t.columns.push(Column { name: col.name.clone(), ty, not_null: col.not_null, default: col.default.clone(), serial: col.serial, seq_name: None });
+                src.push(ColSrc::Default);
+                let i = t.columns.len() - 1;
+                if col.primary_key {
+                    add_unique(cat, &mut t, vec![i], true, col.pk_name.as_ref())?;
+                }
+                if col.unique {
+                    add_unique(cat, &mut t, vec![i], false, col.unique_name.as_ref())?;
+                }
+                check_nulls |= t.columns[i].not_null;
+                rewrite = true;
+            }
+            AlterAction::AddConstraint(tc) => {
+                let cols = constraint_cols(&t, &tc.columns)?;
+                add_unique(cat, &mut t, cols, tc.primary, tc.name.as_ref())?;
+                if tc.primary {
+                    // the table tree is keyed by the primary key: re-key every row
+                    check_nulls = true;
+                    rewrite = true;
+                }
+            }
+            AlterAction::DropColumn { name, if_exists } => {
+                let Some(i) = t.column_index(name) else {
+                    if *if_exists {
+                        notices.push(("NOTICE", format!("column \"{name}\" of relation \"{}\" does not exist, skipping", t.name)));
+                        continue;
+                    }
+                    return Err(no_column(name, &t.name));
+                };
+                // constraints and indexes on the column go with it
+                t.unique.retain(|u| !u.columns.contains(&i));
+                t.indexes.retain(|x| !x.columns.contains(&i));
+                t.columns.remove(i);
+                src.remove(i);
+                let shift = |c: &mut usize| {
+                    if *c > i {
+                        *c -= 1;
+                    }
+                };
+                t.unique.iter_mut().for_each(|u| u.columns.iter_mut().for_each(shift));
+                t.indexes.iter_mut().for_each(|x| x.columns.iter_mut().for_each(shift));
+                rewrite = true;
+            }
+            AlterAction::DropConstraint { name, if_exists } => {
+                let Some(k) = t.unique.iter().position(|u| &u.name == name) else {
+                    if *if_exists {
+                        notices.push(("NOTICE", format!("constraint \"{name}\" of relation \"{}\" does not exist, skipping", t.name)));
+                        continue;
+                    }
+                    return pg_err!(code::UNDEFINED_OBJECT, "constraint \"{name}\" of relation \"{}\" does not exist", t.name);
+                };
+                let u = t.unique.remove(k);
+                if u.primary {
+                    // rows move to a hidden row-id key
+                    rewrite = true;
+                } else {
+                    t.indexes.retain(|x| !(x.constraint && x.name == u.name));
+                }
+            }
+            AlterAction::AlterType { column, type_name, using } => {
+                let i = col_of(&t, column)?;
+                let to = type_name.resolve()?;
+                let from = t.columns[i].ty.clone();
+                let e = match (&src[i], using) {
+                    (ColSrc::Old(j), Some(u)) => {
+                        if crate::analyze::contains_sublink(u) {
+                            return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot use subquery in transform expression");
+                        }
+                        let mut b = Binder::new(cat, info, &[]);
+                        b.push_table_scope(old, None);
+                        let (e, et) = b.bind_scalar(u)?;
+                        if !(et == to || et == DataType::Unknown || crate::types::can_coerce(&et, &to, true)) {
+                            return Err(PgError::new(
+                                code::DATATYPE_MISMATCH,
+                                format!("result of USING clause for column \"{column}\" cannot be cast automatically to type {}", to.name()),
+                            )
+                            .with_hint("You might need to add an explicit cast."));
+                        }
+                        let _ = j;
+                        b.coerce_assign(e, &et, column, &to)?
+                    }
+                    (ColSrc::Old(j), None) => {
+                        if from != to && !crate::types::can_coerce(&from, &to, true) {
+                            return Err(PgError::new(
+                                code::DATATYPE_MISMATCH,
+                                format!("column \"{column}\" cannot be cast automatically to type {}", to.name()),
+                            )
+                            .with_hint(format!("You might need to specify \"USING {}::{}\".", quote_ident_min(column), to.name())));
+                        }
+                        BExpr::Cast { expr: Box::new(BExpr::Column(*j)), from: old.columns[*j].ty.clone(), to: to.clone(), explicit: false }
+                    }
+                    _ => return pg_err!(code::FEATURE_NOT_SUPPORTED, "changing the type of column \"{column}\" twice in one ALTER TABLE is not implemented yet"),
+                };
+                if t.columns[i].serial && !to.is_integer() {
+                    return pg_err!(code::FEATURE_NOT_SUPPORTED, "changing a serial column to a non-integer type is not implemented yet");
+                }
+                if let Some(d) = &t.columns[i].default {
+                    check_default(info, d, column, &to).map_err(|_| {
+                        PgError::new(code::DATATYPE_MISMATCH, format!("default for column \"{column}\" cannot be cast automatically to type {}", to.name()))
+                    })?;
+                }
+                t.columns[i].ty = to;
+                src[i] = ColSrc::Expr(e);
+                rewrite = true;
+            }
+            AlterAction::SetDefault { column, default } => {
+                let i = col_of(&t, column)?;
+                if let Some(d) = default {
+                    check_default(info, d, column, &t.columns[i].ty)?;
+                }
+                // a serial column's default is its sequence; replacing or
+                // dropping it detaches the column from the sequence
+                t.columns[i].serial = false;
+                t.columns[i].default = default.clone();
+            }
+            AlterAction::SetNotNull { column, not_null } => {
+                let i = col_of(&t, column)?;
+                if !*not_null && t.unique.iter().any(|u| u.primary && u.columns.contains(&i)) {
+                    return pg_err!("42P16", "column \"{column}\" is in a primary key");
+                }
+                t.columns[i].not_null = *not_null;
+                check_nulls |= *not_null;
+            }
+            AlterAction::RenameColumn { from, to } => {
+                let Some(i) = t.column_index(from) else {
+                    return pg_err!(code::UNDEFINED_COLUMN, "column \"{from}\" does not exist");
+                };
+                if t.column_index(to).is_some() {
+                    return pg_err!(code::DUPLICATE_COLUMN, "column \"{to}\" of relation \"{}\" already exists", t.name);
+                }
+                freeze_seq_names(&mut t);
+                t.columns[i].name = to.clone();
+            }
+            AlterAction::RenameTable { to } => {
+                if to != &t.name && cat.relation_exists(to) {
+                    return pg_err!(code::DUPLICATE_TABLE, "relation \"{to}\" already exists");
+                }
+                freeze_seq_names(&mut t);
+                t.name = to.clone();
+            }
+            AlterAction::RenameConstraint { from, to } => {
+                let Some(k) = t.unique.iter().position(|u| &u.name == from) else {
+                    return pg_err!(code::UNDEFINED_OBJECT, "constraint \"{from}\" for table \"{}\" does not exist", t.name);
+                };
+                if name_taken(cat, &t, to) {
+                    return pg_err!(code::DUPLICATE_TABLE, "relation \"{to}\" already exists");
+                }
+                t.unique[k].name = to.clone();
+                for x in t.indexes.iter_mut().filter(|x| x.constraint && &x.name == from) {
+                    x.name = to.clone();
+                }
+            }
+        }
+    }
+
+    // serial columns that moved keep their sequence position
+    for (j, sc) in src.iter().enumerate() {
+        if let ColSrc::Old(i) = sc {
+            if t.columns[j].serial && *i != j {
+                storage.seq_advance(old.oid, j as u16, storage.seq_value(old.oid, *i as u16));
+            }
+        }
+    }
+
+    let new_indexes: Vec<bool> = t.indexes.iter().map(|x| rewrite || x.oid == 0).collect();
+    let need_rows = rewrite || check_nulls || new_indexes.iter().any(|b| *b);
+    let mut rows: Vec<(Vec<Datum>, Row)> = Vec::new();
+    if need_rows {
+        let old_rows = storage.scan(txn, old.oid)?;
+        let ectx = ExecCtx::new(cat, &NoRows, &[], info);
+        for (key, row) in &old_rows {
+            let new_row = if rewrite {
+                let mut r = Vec::with_capacity(src.len());
+                for (j, sc) in src.iter().enumerate() {
+                    r.push(match sc {
+                        ColSrc::Old(i) => row[*i].clone(),
+                        ColSrc::Default => eval_default(storage, &t, j, info)?,
+                        ColSrc::Expr(e) => eval(e, row, &ectx, None)?,
+                    });
+                }
+                r
+            } else {
+                row.clone()
+            };
+            if check_nulls {
+                for (c, d) in t.columns.iter().zip(&new_row) {
+                    if c.not_null && d.is_null() {
+                        return pg_err!(code::NOT_NULL_VIOLATION, "column \"{}\" of relation \"{}\" contains null values", c.name, t.name);
+                    }
+                }
+            }
+            rows.push((key.clone(), new_row));
+        }
+        if rewrite {
+            for (key, _) in &old_rows {
+                storage.write(txn, old.oid, key.clone(), WriteMode::Delete, None)?;
+            }
+            let pk = t.unique.iter().find(|u| u.primary).cloned();
+            for (key, row) in rows.iter_mut() {
+                *key = tree_key(storage, &t, row);
+                if storage.write(txn, old.oid, key.clone(), WriteMode::Insert, Some(row.clone()))? == Write::Duplicate {
+                    let pk = pk.as_ref().unwrap();
+                    let names: Vec<&str> = pk.columns.iter().map(|&c| t.columns[c].name.as_str()).collect();
+                    let vals: Vec<Datum> = pk.columns.iter().map(|&c| row[c].clone()).collect();
+                    return Err(PgError::new(code::UNIQUE_VIOLATION, format!("could not create unique index \"{}\"", pk.name))
+                        .with_detail(format!("Key ({})=({}) is duplicated.", names.join(", "), format_row(&vals))));
+                }
+            }
+        }
+    }
+
+    // indexes: drop the trees that go away or get rebuilt, build the new ones
+    for oi in &old.indexes {
+        let kept = t.indexes.iter().zip(&new_indexes).any(|(x, rebuild)| !rebuild && x.oid == oi.oid);
+        if !kept {
+            storage.drop_tree(txn, oi.oid);
+        }
+    }
+    for (k, rebuild) in new_indexes.iter().enumerate() {
+        if !rebuild {
+            continue;
+        }
+        let oid = storage.alloc_oid();
+        storage.create_tree(txn, oid)?;
+        t.indexes[k].oid = oid;
+        let idx = t.indexes[k].clone();
+        let mut seen: BTreeSet<KeyVec> = BTreeSet::new();
+        for (key, row) in &rows {
+            let vals = index_values(&idx, row);
+            if idx.unique && !vals.iter().any(|d| d.is_null()) && !seen.insert(KeyVec(vals.clone())) {
+                let names: Vec<&str> = idx.columns.iter().map(|&c| t.columns[c].name.as_str()).collect();
+                return Err(PgError::new(code::UNIQUE_VIOLATION, format!("could not create unique index \"{}\"", idx.name))
+                    .with_detail(format!("Key ({})=({}) is duplicated.", names.join(", "), format_row(&vals))));
+            }
+            storage.write(txn, oid, index_entry(&idx, key, row), WriteMode::Insert, Some(vec![]))?;
+        }
+    }
+
+    // catalog: replace the table's and its indexes' definitions
+    storage.write(txn, CATALOG_TREE, vec![Datum::Text(old.name.clone())], WriteMode::Delete, None)?;
+    for oi in &old.indexes {
+        storage.write(txn, CATALOG_TREE, vec![Datum::Text(oi.name.clone())], WriteMode::Delete, None)?;
+    }
+    catalog_insert(storage, txn, &t.name, t.oid, &table_sql(&t), "table")?;
+    for x in &t.indexes {
+        catalog_insert(storage, txn, &x.name, x.oid, &index_sql(&t, x), if x.constraint { "constraint" } else { "index" })?;
+    }
+    let mut r = ExecResult::command("ALTER TABLE");
+    r.notices = notices;
+    Ok(r)
+}
+
+/// A serial column keeps its sequence's name when the table or column is
+/// renamed.
+fn freeze_seq_names(t: &mut Table) {
+    let names: Vec<Option<String>> = t.columns.iter().map(|c| c.serial.then(|| crate::syscat::seq_name(t, c))).collect();
+    for (c, n) in t.columns.iter_mut().zip(names) {
+        if c.serial && c.seq_name.is_none() {
+            c.seq_name = n;
+        }
+    }
+}
+
+/// quote_ident() as PostgreSQL prints identifiers in messages and SQL
+fn quote_ident_min(s: &str) -> String {
+    crate::syscat::quote_ident(s)
+}
+
+fn alter_index_rename(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, name: &str, to: &str, if_exists: bool) -> PgResult<ExecResult> {
+    let owner = cat.tables.values().find(|t| t.indexes.iter().any(|i| i.name == name) || t.unique.iter().any(|u| u.primary && u.name == name));
+    let Some(t) = owner else {
+        if if_exists {
+            return Ok(ExecResult::command("ALTER INDEX").with_notice(format!("relation \"{name}\" does not exist, skipping")));
+        }
+        return pg_err!(code::UNDEFINED_TABLE, "relation \"{name}\" does not exist");
+    };
+    let constraint = t.unique.iter().any(|u| u.name == name);
+    if constraint {
+        // renaming a constraint's index renames the constraint too
+        let a = AlterTableStmt { table: t.name.clone(), if_exists: false, actions: vec![AlterAction::RenameConstraint { from: name.into(), to: to.into() }] };
+        alter_table(storage, txn, cat, info, &a)?;
+        return Ok(ExecResult::command("ALTER INDEX"));
+    }
+    if cat.relation_exists(to) || cat.tables.values().any(|x| x.unique.iter().any(|u| u.name == to)) {
+        return pg_err!(code::DUPLICATE_TABLE, "relation \"{to}\" already exists");
+    }
+    storage.mark_ddl(txn, t.oid)?;
+    let mut idx = t.indexes.iter().find(|i| i.name == name).unwrap().clone();
+    storage.write(txn, CATALOG_TREE, vec![Datum::Text(idx.name.clone())], WriteMode::Delete, None)?;
+    idx.name = to.to_string();
+    catalog_insert(storage, txn, &idx.name, idx.oid, &index_sql(t, &idx), "index")?;
+    Ok(ExecResult::command("ALTER INDEX"))
+}
