@@ -9,6 +9,7 @@ use crate::error::{PgError, PgResult, code};
 use crate::numeric::Numeric;
 use crate::pg_err;
 use crate::plan::*;
+use crate::storage::KeyRange;
 use crate::types::{DataType, Datum, cast_datum, compare_datums};
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -18,6 +19,10 @@ use std::rc::Rc;
 /// Where scans get their rows: the storage engine under a transaction snapshot.
 pub trait RowSource {
     fn scan(&self, table: &str) -> PgResult<Vec<Row>>;
+    /// rows whose primary key falls in the range, in key order
+    fn scan_range(&self, table: &str, range: &KeyRange) -> PgResult<Vec<Row>>;
+    /// the row with this primary key
+    fn get(&self, table: &str, key: &[Datum]) -> PgResult<Option<Row>>;
 }
 
 /// A source with no tables (DEFAULT expressions and the like).
@@ -26,6 +31,42 @@ impl RowSource for NoRows {
     fn scan(&self, table: &str) -> PgResult<Vec<Row>> {
         Err(PgError::new(code::UNDEFINED_TABLE, format!("relation \"{table}\" does not exist")))
     }
+    fn scan_range(&self, table: &str, _: &KeyRange) -> PgResult<Vec<Row>> {
+        self.scan(table)
+    }
+    fn get(&self, table: &str, _: &[Datum]) -> PgResult<Option<Row>> {
+        self.scan(table).map(|_| None)
+    }
+}
+
+/// Evaluate a key range for one execution; None if a bound is NULL
+/// (a comparison with NULL matches nothing).
+pub fn eval_range(r: &KeyRangeExpr, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Option<KeyRange>> {
+    let empty = vec![];
+    let mut prefix = Vec::with_capacity(r.prefix.len());
+    for e in &r.prefix {
+        let d = eval(e, &empty, ctx, outer)?;
+        if d.is_null() {
+            return Ok(None);
+        }
+        prefix.push(d);
+    }
+    let bound = |b: &Option<(BExpr, bool)>| -> PgResult<Result<Option<(Vec<Datum>, bool)>, ()>> {
+        match b {
+            None => Ok(Ok(if prefix.is_empty() { None } else { Some((prefix.clone(), true)) })),
+            Some((e, incl)) => {
+                let d = eval(e, &empty, ctx, outer)?;
+                if d.is_null() {
+                    return Ok(Err(()));
+                }
+                let mut k = prefix.clone();
+                k.push(d);
+                Ok(Ok(Some((k, *incl))))
+            }
+        }
+    };
+    let (Ok(lo), Ok(hi)) = (bound(&r.lower)?, bound(&r.upper)?) else { return Ok(None) };
+    Ok(Some(KeyRange { lo, hi }))
 }
 
 pub struct ExecCtx<'a> {
@@ -84,6 +125,61 @@ pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec
     match p {
         Plan::Result => Ok(vec![vec![]]),
         Plan::SeqScan { table } => ctx.rows.scan(table),
+        Plan::IndexScan { table, ranges, .. } => {
+            let mut evaluated = Vec::new();
+            for r in ranges {
+                if let Some(kr) = eval_range(r, ctx, outer)? {
+                    evaluated.push(kr);
+                }
+            }
+            if evaluated.len() > 1 {
+                // IN (1, 1, 2): scan each distinct key once, in key order
+                evaluated.sort_by(|a, b| match (&a.lo, &b.lo) {
+                    (Some((x, _)), Some((y, _))) => Key(x.clone()).cmp(&Key(y.clone())),
+                    _ => Ordering::Equal,
+                });
+                evaluated.dedup();
+            }
+            let mut out = Vec::new();
+            for kr in &evaluated {
+                out.extend(ctx.rows.scan_range(table, kr)?);
+            }
+            Ok(out)
+        }
+        Plan::IndexNestLoop { join, left, table, keys, qual, right_width, .. } => {
+            let l = exec_plan(left, ctx, outer)?;
+            let mut out = Vec::new();
+            for lr in &l {
+                let mut key = Vec::with_capacity(keys.len());
+                let mut null = false;
+                for k in keys {
+                    let d = eval(k, lr, ctx, outer)?;
+                    null |= d.is_null();
+                    key.push(d);
+                }
+                let mut matched = false;
+                if !null {
+                    if let Some(rr) = ctx.rows.get(table, &key)? {
+                        let mut row = lr.clone();
+                        row.extend(rr);
+                        let ok = match qual {
+                            None => true,
+                            Some(q) => eval(q, &row, ctx, outer)? == Datum::Bool(true),
+                        };
+                        if ok {
+                            matched = true;
+                            out.push(row);
+                        }
+                    }
+                }
+                if !matched && *join == JoinType::Left {
+                    let mut row = lr.clone();
+                    row.extend(std::iter::repeat_n(Datum::Null, *right_width));
+                    out.push(row);
+                }
+            }
+            Ok(out)
+        }
         Plan::SubqueryScan { query } => exec_query(query, ctx, outer),
         Plan::Filter { input, qual } => {
             let rows = exec_plan(input, ctx, outer)?;

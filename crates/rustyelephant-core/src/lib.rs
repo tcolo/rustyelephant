@@ -13,6 +13,7 @@ pub mod exec;
 pub mod funcs;
 pub mod lexer;
 pub mod numeric;
+pub mod optimizer;
 pub mod parser;
 pub mod storage;
 pub mod plan;

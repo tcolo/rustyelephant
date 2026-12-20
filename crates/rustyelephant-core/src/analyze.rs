@@ -1537,6 +1537,14 @@ fn plan_refs_outer(p: &Plan, depth: usize) -> bool {
             plan_refs_outer(input, depth) || limit.as_ref().is_some_and(e) || offset.as_ref().is_some_and(e)
         }
         Plan::SetOp { left, right, .. } => plan_refs_outer(left, depth) || plan_refs_outer(right, depth),
+        Plan::IndexScan { ranges, .. } => ranges.iter().any(|r| {
+            r.prefix.iter().any(e)
+                || r.lower.as_ref().is_some_and(|(x, _)| e(x))
+                || r.upper.as_ref().is_some_and(|(x, _)| e(x))
+        }),
+        Plan::IndexNestLoop { left, keys, qual, .. } => {
+            plan_refs_outer(left, depth) || keys.iter().any(e) || qual.as_ref().is_some_and(e)
+        }
     }
 }
 

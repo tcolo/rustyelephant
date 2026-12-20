@@ -218,6 +218,13 @@ impl<'a> Parser<'a> {
                     }
                     Ok(Statement::Utility { tag: format!("DISCARD {}", what.to_uppercase()) })
                 }
+                "explain" => {
+                    self.next();
+                    if self.is_kw("analyze") || self.is_kw("verbose") || self.peek() == &Token::LParen {
+                        return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "EXPLAIN options are not implemented yet"));
+                    }
+                    Ok(Statement::Explain(Box::new(self.statement()?)))
+                }
                 "checkpoint" => {
                     self.next();
                     Ok(Statement::Checkpoint)

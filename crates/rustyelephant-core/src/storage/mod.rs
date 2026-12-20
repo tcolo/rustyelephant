@@ -432,6 +432,23 @@ impl Storage {
             .collect())
     }
 
+    /// Rows in a key range visible to the transaction, in key order.
+    pub fn scan_range(&self, txn: &Txn, tree: TreeId, range: &codec::KeyRange) -> PgResult<Vec<(Key, Row)>> {
+        let mut g = self.lock();
+        if !g.bt.has_tree(tree) {
+            return Err(PgError::new("XX000", format!("storage tree {tree} does not exist")));
+        }
+        let mut tuples = Vec::new();
+        g.bt.for_each_range(tree, range, &mut |t| tuples.push(t.clone()))?;
+        Ok(tuples
+            .into_iter()
+            .filter_map(|t| {
+                let r = g.read_version(&t, txn.oxid, txn.snapshot)?;
+                Some((t.key, r))
+            })
+            .collect())
+    }
+
     pub fn get(&self, txn: &Txn, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<Option<Row>> {
         let mut g = self.lock();
         let t = g.bt.get(tree, key)?;
@@ -953,3 +970,5 @@ fn recover(g: &mut Inner, dir: &Path) -> PgResult<()> {
 
 #[cfg(test)]
 mod tests;
+
+pub use codec::KeyRange;

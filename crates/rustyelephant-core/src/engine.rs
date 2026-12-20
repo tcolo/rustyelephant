@@ -16,8 +16,9 @@ use crate::catalog::{Catalog, Column, Row, Table, UniqueConstraint};
 use crate::error::{PgError, PgResult, code};
 use crate::exec::{ExecCtx, NoRows, RowSource, eval, exec_query};
 use crate::pg_err;
-use crate::plan::{BExpr, OutputColumn};
-use crate::storage::{self, CATALOG_TREE, CTID_SEQ, Options, Storage, Txn, WAIT_SQLSTATE, Write, WriteMode};
+use crate::plan::{BExpr, OutputColumn, Plan};
+use crate::optimizer::{self, Settings};
+use crate::storage::{self, CATALOG_TREE, CTID_SEQ, KeyRange, Options, Storage, Txn, WAIT_SQLSTATE, Write, WriteMode};
 use crate::types::{DataType, Datum, compare_datums};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -151,6 +152,7 @@ fn default_settings() -> BTreeMap<String, String> {
         ("max_identifier_length", "63"),
         ("is_superuser", "on"),
         ("default_table_access_method", "orioledb"),
+        ("enable_indexscan", "on"),
     ] {
         m.insert(k.to_string(), v.to_string());
     }
@@ -173,9 +175,24 @@ impl RowSource for TxnRows<'_> {
             .ok_or_else(|| PgError::new(code::UNDEFINED_TABLE, format!("relation \"{table}\" does not exist")))?;
         Ok(self.storage.scan(self.txn, t.oid)?.into_iter().map(|(_, r)| r).collect())
     }
+
+    fn scan_range(&self, table: &str, range: &KeyRange) -> PgResult<Vec<Row>> {
+        let t = lookup(self.catalog, table)?;
+        Ok(self.storage.scan_range(self.txn, t.oid, range)?.into_iter().map(|(_, r)| r).collect())
+    }
+
+    fn get(&self, table: &str, key: &[Datum]) -> PgResult<Option<Row>> {
+        let t = lookup(self.catalog, table)?;
+        self.storage.get(self.txn, t.oid, key)
+    }
 }
 
 impl Session {
+    fn planner_settings(&self) -> Settings {
+        let on = |k: &str| !matches!(self.settings.get(k).map(|v| v.to_lowercase()).as_deref(), Some("off" | "false" | "0" | "no"));
+        Settings { index_scans: on("enable_indexscan") }
+    }
+
     pub fn new(db: Arc<Database>, user: &str) -> Session {
         let info = SessionInfo { user: user.to_string(), database: db.name.clone() };
         Session { db, txn: None, info, settings: default_settings() }
@@ -421,10 +438,27 @@ impl Session {
         let db = self.db.clone();
         let storage = &db.storage;
         let cat = db.catalog(txn, &info)?;
+        let ps = self.planner_settings();
         match stmt {
+            Statement::Explain(inner) => {
+                let Statement::Select(s) = &**inner else {
+                    return pg_err!(code::FEATURE_NOT_SUPPORTED, "EXPLAIN is only implemented for SELECT");
+                };
+                let mut b = Binder::new(&cat, &info, param_types);
+                let q = optimizer::optimize_query(b.bind_select(s)?, &cat, &ps);
+                let rows: Vec<Row> = optimizer::explain(&q.plan).into_iter().map(|l| vec![Datum::Text(l)]).collect();
+                let n = rows.len();
+                Ok(ExecResult {
+                    columns: Some(vec![OutputColumn { name: "QUERY PLAN".into(), ty: DataType::Text, table_oid: None, attnum: None }]),
+                    rows,
+                    tag: format!("EXPLAIN {n}"),
+                    notices: vec![],
+                    txn_event: None,
+                })
+            }
             Statement::Select(s) => {
                 let mut b = Binder::new(&cat, &info, param_types);
-                let q = b.bind_select(s)?;
+                let q = optimizer::optimize_query(b.bind_select(s)?, &cat, &ps);
                 let src = TxnRows { storage, txn, catalog: &cat };
                 let ctx = ExecCtx::new(&cat, &src, params, &info);
                 let rows = exec_query(&q, &ctx, None)?;
@@ -432,8 +466,8 @@ impl Session {
                 Ok(ExecResult { columns: Some(q.columns), rows, tag, notices: vec![], txn_event: None })
             }
             Statement::Insert(i) => insert(storage, txn, &cat, &info, i, params, param_types),
-            Statement::Update(u) => update(storage, txn, &cat, &info, u, params, param_types),
-            Statement::Delete(d) => delete(storage, txn, &cat, &info, d, params, param_types),
+            Statement::Update(u) => update(storage, txn, &cat, &info, u, params, param_types, &ps),
+            Statement::Delete(d) => delete(storage, txn, &cat, &info, d, params, param_types, &ps),
             Statement::CreateTable(c) => {
                 if cat.tables.contains_key(&c.name) {
                     if c.if_not_exists {
@@ -890,14 +924,37 @@ fn matching_rows(
     w: &Option<Expr>,
     params: &[Datum],
     param_types: &[Option<DataType>],
+    ps: &Settings,
 ) -> PgResult<Vec<(Vec<Datum>, Row)>> {
-    let rows = storage.scan(txn, t.oid)?;
-    let Some(w) = w else { return Ok(rows) };
+    let Some(w) = w else { return storage.scan(txn, t.oid) };
     let mut b = Binder::new(cat, info, param_types);
     b.push_table_scope(t, alias);
     let q = b.bind_bool(w, "WHERE")?;
+    let q = match optimizer::optimize(Plan::Filter { input: Box::new(Plan::Result), qual: q }, cat, ps) {
+        Plan::Filter { qual, .. } => qual,
+        _ => unreachable!(),
+    };
     let src = TxnRows { storage, txn, catalog: cat };
     let ctx = ExecCtx::new(cat, &src, params, info);
+    // UPDATE/DELETE ... WHERE pk = ...: visit only the matching key ranges
+    let ranges = if ps.index_scans { optimizer::index_ranges(t, &q, 0) } else { None };
+    let rows = match ranges {
+        None => storage.scan(txn, t.oid)?,
+        Some(rs) => {
+            let mut seen = BTreeSet::new();
+            let mut out = Vec::new();
+            for r in &rs {
+                if let Some(kr) = crate::exec::eval_range(r, &ctx, None)? {
+                    for (k, row) in storage.scan_range(txn, t.oid, &kr)? {
+                        if seen.insert(KeyVec(k.clone())) {
+                            out.push((k, row));
+                        }
+                    }
+                }
+            }
+            out
+        }
+    };
     let mut out = Vec::new();
     for (k, r) in rows {
         if eval(&q, &r, &ctx, None)? == Datum::Bool(true) {
@@ -907,9 +964,10 @@ fn matching_rows(
     Ok(out)
 }
 
-fn update(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, u: &UpdateStmt, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
+#[allow(clippy::too_many_arguments)]
+fn update(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, u: &UpdateStmt, params: &[Datum], param_types: &[Option<DataType>], ps: &Settings) -> PgResult<ExecResult> {
     let t = lookup(cat, &u.table)?;
-    let targets = matching_rows(storage, txn, cat, info, t, u.alias.as_deref(), &u.where_clause, params, param_types)?;
+    let targets = matching_rows(storage, txn, cat, info, t, u.alias.as_deref(), &u.where_clause, params, param_types, ps)?;
     let mut b = Binder::new(cat, info, param_types);
     b.push_table_scope(t, u.alias.as_deref());
     let mut assigns: Vec<(usize, Option<BExpr>)> = Vec::new();
@@ -970,9 +1028,10 @@ fn update(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, u
     returning_result(storage, txn, cat, info, t, u.alias.as_deref(), &u.returning, &new_rows, params, param_types, format!("UPDATE {n}"))
 }
 
-fn delete(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, d: &DeleteStmt, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
+#[allow(clippy::too_many_arguments)]
+fn delete(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, d: &DeleteStmt, params: &[Datum], param_types: &[Option<DataType>], ps: &Settings) -> PgResult<ExecResult> {
     let t = lookup(cat, &d.table)?;
-    let targets = matching_rows(storage, txn, cat, info, t, d.alias.as_deref(), &d.where_clause, params, param_types)?;
+    let targets = matching_rows(storage, txn, cat, info, t, d.alias.as_deref(), &d.where_clause, params, param_types, ps)?;
     let mut deleted = Vec::new();
     for (key, row) in targets {
         if storage.write(txn, t.oid, key, WriteMode::Delete, None)? == Write::Done {

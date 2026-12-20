@@ -342,6 +342,44 @@ impl Btrees {
         self.visit(tree, root, f)
     }
 
+    /// Visit the leaf tuples whose keys fall in `range`, pruning subtrees
+    /// by their separator keys (only pages that can match are loaded).
+    pub fn for_each_range(&mut self, tree: TreeId, range: &codec::KeyRange, f: &mut dyn FnMut(&LeafTuple)) -> PgResult<()> {
+        let root = self.root_page(tree)?;
+        self.visit_range(tree, root, range, f)
+    }
+
+    fn visit_range(&mut self, tree: TreeId, pid: PageId, range: &codec::KeyRange, f: &mut dyn FnMut(&LeafTuple)) -> PgResult<()> {
+        let wanted: Vec<usize> = match &self.page(pid).body {
+            Body::Leaf(items) => {
+                // binary search to the first candidate, stop past the upper bound
+                let start = match &range.lo {
+                    Some((b, _)) => items.partition_point(|t| codec::cmp_prefix(&t.key, b) == Ordering::Less),
+                    None => 0,
+                };
+                for t in &items[start..] {
+                    if let Some((b, _)) = &range.hi {
+                        if codec::cmp_prefix(&t.key, b) == Ordering::Greater {
+                            break;
+                        }
+                    }
+                    if range.contains(&t.key) {
+                        f(t);
+                    }
+                }
+                return Ok(());
+            }
+            Body::Inner { keys, children, .. } => (0..children.len())
+                .filter(|&i| range.may_overlap(if i == 0 { None } else { Some(&keys[i - 1]) }, keys.get(i)))
+                .collect(),
+        };
+        for i in wanted {
+            let c = self.child(tree, pid, i)?;
+            self.visit_range(tree, c, range, f)?;
+        }
+        Ok(())
+    }
+
     fn visit(&mut self, tree: TreeId, pid: PageId, f: &mut dyn FnMut(&LeafTuple)) -> PgResult<()> {
         let n = match &self.page(pid).body {
             Body::Leaf(items) => {

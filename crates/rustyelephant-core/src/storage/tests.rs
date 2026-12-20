@@ -350,3 +350,30 @@ fn randomized_against_model_with_restarts() {
     }
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn range_scan_prunes_and_respects_mvcc() {
+    let dir = tmpdir("range");
+    let s = Storage::open(Some(&dir), Options { max_pages: 10, ..Options::default() }).unwrap();
+    setup(&s, 700);
+    let mut w = s.begin();
+    for i in 0..20000 {
+        s.write(&mut w, 700, k(i), WriteMode::Insert, Some(row(i, &"r".repeat(50)))).unwrap();
+    }
+    s.commit(w).unwrap();
+    s.checkpoint().unwrap();
+    drop(s);
+    let s = Storage::open(Some(&dir), Options::default()).unwrap();
+    let r = s.begin();
+    let range = KeyRange { lo: Some((k(100), true)), hi: Some((k(110), false)) };
+    let got: Vec<i64> = s.scan_range(&r, 700, &range).unwrap().iter().map(|(key, _)| key[0].as_i64().unwrap()).collect();
+    assert_eq!(got, (100..110).collect::<Vec<_>>());
+    assert!(s.stats().pages_loaded < 10, "only the path to the range is loaded, got {}", s.stats().pages_loaded);
+    let mut w = s.begin();
+    s.write(&mut w, 700, k(105), WriteMode::Delete, None).unwrap();
+    assert_eq!(s.scan_range(&w, 700, &range).unwrap().len(), 9);
+    assert_eq!(s.scan_range(&r, 700, &range).unwrap().len(), 10, "old snapshot still sees the row");
+    s.commit(w).unwrap();
+    s.commit(r).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+}

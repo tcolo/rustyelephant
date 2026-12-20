@@ -19,6 +19,8 @@ pub enum Statement {
     Show { name: String },
     /// CHECKPOINT
     Checkpoint,
+    /// EXPLAIN statement
+    Explain(Box<Statement>),
     /// DEALLOCATE [PREPARE] name|ALL, DISCARD ALL|PLANS|...: accepted (tag only)
     Utility { tag: String },
 }

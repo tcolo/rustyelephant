@@ -1,0 +1,421 @@
+//! A first planner pass over the analyzed plan (in the spirit of
+//! optimizer/path/indxpath.c and joinpath.c, without costs yet):
+//!
+//! * `Filter(SeqScan t)` whose qual restricts t's primary key — equality on
+//!   a leading prefix of the key columns, then a range or an IN list — becomes
+//!   `Filter(IndexScan t)`. The full qual is kept as a recheck filter, so the
+//!   index only has to narrow the scan, never decide the result.
+//! * WHERE quals above an inner join are merged into the join qual.
+//! * A nested loop whose inner side is a sequential scan, joined on equality
+//!   with every primary-key column, becomes a parameterized primary-key
+//!   lookup per outer row (`IndexNestLoop`).
+//! * Correlated subqueries benefit automatically: outer references are
+//!   constants for one execution of the subquery.
+//!
+//! The same condition extraction serves UPDATE and DELETE.
+
+use crate::catalog::{Catalog, Table};
+use crate::plan::*;
+use crate::types::DataType;
+
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// enable_indexscan
+    pub index_scans: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { index_scans: true }
+    }
+}
+
+pub fn optimize_query(q: Query, cat: &Catalog, s: &Settings) -> Query {
+    Query { plan: optimize(q.plan, cat, s), columns: q.columns }
+}
+
+fn bx(p: Plan, cat: &Catalog, s: &Settings) -> Box<Plan> {
+    Box::new(optimize(p, cat, s))
+}
+
+pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
+    // children (and subqueries inside expressions) first
+    let p = match p {
+        Plan::SubqueryScan { query } => Plan::SubqueryScan { query: Box::new(optimize_query(*query, cat, s)) },
+        Plan::NestLoop { join, left, right, qual, left_width, right_width } => Plan::NestLoop {
+            join,
+            left: bx(*left, cat, s),
+            right: bx(*right, cat, s),
+            qual: qual.map(|q| expr(q, cat, s)),
+            left_width,
+            right_width,
+        },
+        Plan::Filter { input, qual } => Plan::Filter { input: bx(*input, cat, s), qual: expr(qual, cat, s) },
+        Plan::Agg { input, group_keys, aggs } => Plan::Agg {
+            input: bx(*input, cat, s),
+            group_keys: group_keys.into_iter().map(|e| expr(e, cat, s)).collect(),
+            aggs: aggs
+                .into_iter()
+                .map(|mut a| {
+                    a.args = a.args.into_iter().map(|e| expr(e, cat, s)).collect();
+                    a.filter = a.filter.map(|e| expr(e, cat, s));
+                    a
+                })
+                .collect(),
+        },
+        Plan::Project { input, exprs } => {
+            Plan::Project { input: bx(*input, cat, s), exprs: exprs.into_iter().map(|e| expr(e, cat, s)).collect() }
+        }
+        Plan::Unique { input, width } => Plan::Unique { input: bx(*input, cat, s), width },
+        Plan::Sort { input, keys } => Plan::Sort {
+            input: bx(*input, cat, s),
+            keys: keys.into_iter().map(|k| SortKey { expr: expr(k.expr, cat, s), ..k }).collect(),
+        },
+        Plan::Limit { input, limit, offset } => Plan::Limit { input: bx(*input, cat, s), limit, offset },
+        Plan::SetOp { op, all, left, right } => Plan::SetOp { op, all, left: bx(*left, cat, s), right: bx(*right, cat, s) },
+        Plan::Trim { input, width } => Plan::Trim { input: bx(*input, cat, s), width },
+        other => other,
+    };
+    if !s.index_scans {
+        return p;
+    }
+    match p {
+        // WHERE over an inner join: evaluate it as part of the join
+        Plan::Filter { input, qual } if matches!(&*input, Plan::NestLoop { join: JoinType::Inner, .. }) => {
+            let Plan::NestLoop { join, left, right, qual: jq, left_width, right_width } = *input else { unreachable!() };
+            let qual = match jq {
+                Some(j) => BExpr::And(Box::new(j), Box::new(qual)),
+                None => qual,
+            };
+            index_join(Plan::NestLoop { join, left, right, qual: Some(qual), left_width, right_width }, cat)
+        }
+        Plan::Filter { input, qual } => {
+            if let Plan::SeqScan { table } = &*input {
+                if let Some(t) = cat.tables.get(table) {
+                    if let Some(ranges) = index_ranges(t, &qual, 0) {
+                        let index = pk_name(t);
+                        return Plan::Filter { input: Box::new(Plan::IndexScan { table: table.clone(), index, ranges }), qual };
+                    }
+                }
+            }
+            Plan::Filter { input, qual }
+        }
+        p @ Plan::NestLoop { .. } => index_join(p, cat),
+        other => other,
+    }
+}
+
+/// Optimize the plans of subqueries inside an expression.
+fn expr(e: BExpr, cat: &Catalog, s: &Settings) -> BExpr {
+    let r = |x: Box<BExpr>| Box::new(expr(*x, cat, s));
+    match e {
+        BExpr::SubLink { kind, plan, test, negated } => {
+            BExpr::SubLink { kind, plan: Box::new(optimize_query(*plan, cat, s)), test: test.map(r), negated }
+        }
+        BExpr::Arith { op, ty, left, right } => BExpr::Arith { op, ty, left: r(left), right: r(right) },
+        BExpr::Neg { ty, expr: x } => BExpr::Neg { ty, expr: r(x) },
+        BExpr::Cmp { op, left, right } => BExpr::Cmp { op, left: r(left), right: r(right) },
+        BExpr::Concat(a, b) => BExpr::Concat(r(a), r(b)),
+        BExpr::And(a, b) => BExpr::And(r(a), r(b)),
+        BExpr::Or(a, b) => BExpr::Or(r(a), r(b)),
+        BExpr::Not(a) => BExpr::Not(r(a)),
+        BExpr::IsNull { expr: x, negated } => BExpr::IsNull { expr: r(x), negated },
+        BExpr::IsBool { expr: x, value, negated } => BExpr::IsBool { expr: r(x), value, negated },
+        BExpr::IsDistinct { left, right, negated } => BExpr::IsDistinct { left: r(left), right: r(right), negated },
+        BExpr::InList { expr: x, list, negated } => {
+            BExpr::InList { expr: r(x), list: list.into_iter().map(|y| expr(y, cat, s)).collect(), negated }
+        }
+        BExpr::Like { expr: x, pattern, case_insensitive, negated } => {
+            BExpr::Like { expr: r(x), pattern: r(pattern), case_insensitive, negated }
+        }
+        BExpr::Case { whens, else_expr } => BExpr::Case {
+            whens: whens.into_iter().map(|(a, b)| (expr(a, cat, s), expr(b, cat, s))).collect(),
+            else_expr: else_expr.map(r),
+        },
+        BExpr::Cast { expr: x, from, to, explicit } => BExpr::Cast { expr: r(x), from, to, explicit },
+        BExpr::Func { func, args, ty } => BExpr::Func { func, args: args.into_iter().map(|y| expr(y, cat, s)).collect(), ty },
+        other => other,
+    }
+}
+
+pub fn pk_name(t: &Table) -> String {
+    t.unique.iter().find(|u| u.primary).map(|u| u.name.clone()).unwrap_or_default()
+}
+
+fn conjuncts(e: &BExpr) -> Vec<&BExpr> {
+    match e {
+        BExpr::And(a, b) => {
+            let mut v = conjuncts(a);
+            v.extend(conjuncts(b));
+            v
+        }
+        other => vec![other],
+    }
+}
+
+/// Is the expression a constant for one execution (no current-row column,
+/// no subquery)?
+fn is_const(e: &BExpr) -> bool {
+    match e {
+        BExpr::Const(_) | BExpr::Param(_) | BExpr::OuterColumn { .. } => true,
+        BExpr::Column(_) | BExpr::SubLink { .. } => false,
+        BExpr::Arith { left, right, .. } | BExpr::Concat(left, right) => is_const(left) && is_const(right),
+        BExpr::Neg { expr, .. } | BExpr::Cast { expr, .. } => is_const(expr),
+        BExpr::Func { func, args, .. } => *func != ScalarFunc::Random && args.iter().all(is_const),
+        BExpr::Case { whens, else_expr } => {
+            whens.iter().all(|(a, b)| is_const(a) && is_const(b)) && else_expr.as_ref().is_none_or(|x| is_const(x))
+        }
+        _ => false,
+    }
+}
+
+/// A column reference usable as an index key: the column itself, or a cast
+/// that preserves btree ordering (integer widening, varchar -> text).
+fn key_column(e: &BExpr) -> Option<usize> {
+    match e {
+        BExpr::Column(i) => Some(*i),
+        BExpr::Cast { expr, from, to, .. } => {
+            let ok = (from.is_integer() && to.is_integer())
+                || (matches!(from, DataType::Text | DataType::Varchar(_)) && matches!(to, DataType::Text | DataType::Varchar(_)));
+            if ok { key_column(expr) } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// (column, op, constant), with the operator flipped when the column is on the right.
+fn column_condition(c: &BExpr) -> Option<(usize, CmpOp, &BExpr)> {
+    let BExpr::Cmp { op, left, right } = c else { return None };
+    if let Some(col) = key_column(left) {
+        if is_const(right) {
+            return Some((col, *op, right));
+        }
+    }
+    if let Some(col) = key_column(right) {
+        if is_const(left) {
+            let flipped = match op {
+                CmpOp::Lt => CmpOp::Gt,
+                CmpOp::Le => CmpOp::Ge,
+                CmpOp::Gt => CmpOp::Lt,
+                CmpOp::Ge => CmpOp::Le,
+                o => *o,
+            };
+            return Some((col, flipped, left));
+        }
+    }
+    None
+}
+
+/// Key ranges on `t`'s primary key implied by `qual`, where the table's
+/// columns start at `offset` in the row. None if the qual doesn't restrict
+/// the key (a full scan is then just as good).
+pub fn index_ranges(t: &Table, qual: &BExpr, offset: usize) -> Option<Vec<KeyRangeExpr>> {
+    let pk = t.pk_columns()?;
+    let conds = conjuncts(qual);
+    let at = |k: usize| offset + pk[k];
+    let mut prefix = Vec::new();
+    for k in 0..pk.len() {
+        let eq = conds.iter().find_map(|c| match column_condition(c) {
+            Some((col, CmpOp::Eq, v)) if col == at(k) => Some(v.clone()),
+            _ => None,
+        });
+        match eq {
+            Some(v) => prefix.push(v),
+            None => break,
+        }
+    }
+    if prefix.len() < pk.len() {
+        let next = at(prefix.len());
+        // IN (constants) on the next key column: one range per value
+        if let Some(list) = conds.iter().find_map(|c| match c {
+            BExpr::InList { expr, list, negated: false } if key_column(expr) == Some(next) && list.iter().all(is_const) => Some(list),
+            _ => None,
+        }) {
+            if list.len() <= 1000 {
+                return Some(
+                    list.iter()
+                        .map(|v| {
+                            let mut p = prefix.clone();
+                            p.push(v.clone());
+                            KeyRangeExpr { prefix: p, lower: None, upper: None }
+                        })
+                        .collect(),
+                );
+            }
+        }
+        let mut lower = None;
+        let mut upper = None;
+        for c in &conds {
+            if let Some((col, op, v)) = column_condition(c) {
+                if col != next {
+                    continue;
+                }
+                match op {
+                    CmpOp::Gt if lower.is_none() => lower = Some((v.clone(), false)),
+                    CmpOp::Ge if lower.is_none() => lower = Some((v.clone(), true)),
+                    CmpOp::Lt if upper.is_none() => upper = Some((v.clone(), false)),
+                    CmpOp::Le if upper.is_none() => upper = Some((v.clone(), true)),
+                    _ => {}
+                }
+            }
+        }
+        if prefix.is_empty() && lower.is_none() && upper.is_none() {
+            return None;
+        }
+        return Some(vec![KeyRangeExpr { prefix, lower, upper }]);
+    }
+    Some(vec![KeyRangeExpr { prefix, lower: None, upper: None }])
+}
+
+/// NestLoop(left, SeqScan t) joined on equality with all of t's primary key
+/// columns → per-row primary-key lookups.
+fn index_join(p: Plan, cat: &Catalog) -> Plan {
+    let Plan::NestLoop { join, left, right, qual, left_width, right_width } = p else { return p };
+    let usable = matches!(join, JoinType::Inner | JoinType::Left);
+    if let (true, Plan::SeqScan { table }, Some(q)) = (usable, &*right, &qual) {
+        if let Some(t) = cat.tables.get(table) {
+            if let Some(pk) = t.pk_columns() {
+                let conds = conjuncts(q);
+                let mut keys = Vec::new();
+                for &pc in pk {
+                    let target = left_width + pc;
+                    let found = conds.iter().find_map(|c| {
+                        let BExpr::Cmp { op: CmpOp::Eq, left: a, right: b } = c else { return None };
+                        let outer_side = |x: &BExpr| refs_only_left(x, left_width);
+                        if key_column(b) == Some(target) && outer_side(a) {
+                            Some((**a).clone())
+                        } else if key_column(a) == Some(target) && outer_side(b) {
+                            Some((**b).clone())
+                        } else {
+                            None
+                        }
+                    });
+                    match found {
+                        Some(k) => keys.push(k),
+                        None => break,
+                    }
+                }
+                if keys.len() == pk.len() {
+                    return Plan::IndexNestLoop {
+                        join,
+                        left,
+                        table: table.clone(),
+                        index: pk_name(t),
+                        keys,
+                        qual,
+                        left_width,
+                        right_width,
+                    };
+                }
+            }
+        }
+    }
+    Plan::NestLoop { join, left, right, qual, left_width, right_width }
+}
+
+/// Does the expression use only columns of the left input (and constants)?
+fn refs_only_left(e: &BExpr, left_width: usize) -> bool {
+    match e {
+        BExpr::Column(i) => *i < left_width,
+        BExpr::Const(_) | BExpr::Param(_) | BExpr::OuterColumn { .. } => true,
+        BExpr::SubLink { .. } => false,
+        BExpr::Cast { expr, .. } | BExpr::Neg { expr, .. } => refs_only_left(expr, left_width),
+        BExpr::Arith { left, right, .. } | BExpr::Concat(left, right) => refs_only_left(left, left_width) && refs_only_left(right, left_width),
+        BExpr::Func { func, args, .. } => *func != ScalarFunc::Random && args.iter().all(|a| refs_only_left(a, left_width)),
+        _ => false,
+    }
+}
+
+// ----------------------------------------------------------------------
+// EXPLAIN (node structure only; no costs yet)
+// ----------------------------------------------------------------------
+
+pub fn explain(p: &Plan) -> Vec<String> {
+    let mut out = Vec::new();
+    walk(p, 0, &mut out);
+    out
+}
+
+fn line(out: &mut Vec<String>, depth: usize, s: String) {
+    if depth == 0 {
+        out.push(s);
+    } else {
+        out.push(format!("{}->  {s}", " ".repeat(depth * 6 - 4)));
+    }
+}
+
+fn detail(out: &mut Vec<String>, depth: usize, s: &str) {
+    let pad = if depth == 0 { 2 } else { depth * 6 + 2 };
+    out.push(format!("{}{s}", " ".repeat(pad)));
+}
+
+fn walk(p: &Plan, d: usize, out: &mut Vec<String>) {
+    match p {
+        Plan::Result => line(out, d, "Result".into()),
+        Plan::SeqScan { table } => line(out, d, format!("Seq Scan on {table}")),
+        Plan::IndexScan { table, index, ranges } => {
+            line(out, d, format!("Index Scan using {index} on {table}"));
+            let kinds: Vec<&str> = ranges
+                .iter()
+                .map(|r| if r.lower.is_some() || r.upper.is_some() { "range" } else { "equality" })
+                .collect();
+            let what = if ranges.len() > 1 { format!("{} key lookups", ranges.len()) } else { format!("key {}", kinds[0]) };
+            detail(out, d, &format!("Index Cond: {what}"));
+        }
+        Plan::Filter { input, .. } => {
+            // PostgreSQL shows a filter as part of the node below it
+            walk(input, d, out);
+            detail(out, d, "Filter: (qual)");
+        }
+        Plan::Project { input, .. } | Plan::Trim { input, .. } => walk(input, d, out),
+        Plan::SubqueryScan { query } => {
+            line(out, d, "Subquery Scan".into());
+            walk(&query.plan, d + 1, out);
+        }
+        Plan::NestLoop { join, left, right, .. } => {
+            line(out, d, format!("Nested Loop{}", join_suffix(*join)));
+            walk(left, d + 1, out);
+            walk(right, d + 1, out);
+        }
+        Plan::IndexNestLoop { join, left, table, index, .. } => {
+            line(out, d, format!("Nested Loop{}", join_suffix(*join)));
+            walk(left, d + 1, out);
+            line(out, d + 1, format!("Index Scan using {index} on {table}"));
+            detail(out, d + 1, "Index Cond: key = outer row");
+        }
+        Plan::Agg { input, group_keys, .. } => {
+            line(out, d, if group_keys.is_empty() { "Aggregate".into() } else { "GroupAggregate".into() });
+            walk(input, d + 1, out);
+        }
+        Plan::Unique { input, .. } => {
+            line(out, d, "Unique".into());
+            walk(input, d + 1, out);
+        }
+        Plan::Sort { input, .. } => {
+            line(out, d, "Sort".into());
+            walk(input, d + 1, out);
+        }
+        Plan::Limit { input, .. } => {
+            line(out, d, "Limit".into());
+            walk(input, d + 1, out);
+        }
+        Plan::SetOp { op, left, right, .. } => {
+            line(out, d, match op {
+                crate::ast::SetOp::Union => "Append".into(),
+                crate::ast::SetOp::Intersect => "SetOp Intersect".into(),
+                crate::ast::SetOp::Except => "SetOp Except".into(),
+            });
+            walk(left, d + 1, out);
+            walk(right, d + 1, out);
+        }
+    }
+}
+
+fn join_suffix(j: JoinType) -> &'static str {
+    match j {
+        JoinType::Inner => "",
+        JoinType::Left => " Left Join",
+        JoinType::Right => " Right Join",
+        JoinType::Full => " Full Join",
+    }
+}

@@ -172,6 +172,58 @@ pub fn cmp_keys(a: &[Datum], b: &[Datum]) -> Ordering {
     a.len().cmp(&b.len())
 }
 
+/// Compare only the first `bound.len()` columns of `key` with `bound`
+/// (range scans on a key prefix).
+pub fn cmp_prefix(key: &[Datum], bound: &[Datum]) -> Ordering {
+    for (x, y) in key.iter().zip(bound) {
+        let c = compare_datums(x, y);
+        if c != Ordering::Equal {
+            return c;
+        }
+    }
+    Ordering::Equal
+}
+
+/// A key range with prefix semantics: (bound, inclusive).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KeyRange {
+    pub lo: Option<(Key, bool)>,
+    pub hi: Option<(Key, bool)>,
+}
+
+impl KeyRange {
+    pub fn contains(&self, key: &[Datum]) -> bool {
+        if let Some((b, incl)) = &self.lo {
+            let c = cmp_prefix(key, b);
+            if c == Ordering::Less || (!incl && c == Ordering::Equal) {
+                return false;
+            }
+        }
+        if let Some((b, incl)) = &self.hi {
+            let c = cmp_prefix(key, b);
+            if c == Ordering::Greater || (!incl && c == Ordering::Equal) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Can a subtree whose keys lie in [low_sep, high_sep) hold keys in range?
+    pub fn may_overlap(&self, low_sep: Option<&Key>, high_sep: Option<&Key>) -> bool {
+        if let (Some((b, _)), Some(h)) = (&self.lo, high_sep) {
+            if cmp_prefix(h, b) == Ordering::Less {
+                return false;
+            }
+        }
+        if let (Some((b, _)), Some(l)) = (&self.hi, low_sep) {
+            if cmp_prefix(l, b) == Ordering::Greater {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// CRC-32C (Castagnoli), as PostgreSQL uses for WAL and control files.
 pub fn crc32c(data: &[u8]) -> u32 {
     static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
@@ -214,6 +266,17 @@ mod tests {
         assert_eq!(b.len(), encoded_len(&row));
         let back = decode_row(&mut Reader::new(&b)).unwrap();
         assert_eq!(back, row);
+    }
+
+    #[test]
+    fn prefix_ranges() {
+        let k = |a: i32, b: i32| vec![Datum::Int4(a), Datum::Int4(b)];
+        let r = KeyRange { lo: Some((vec![Datum::Int4(2)], true)), hi: Some((vec![Datum::Int4(2)], true)) };
+        assert!(r.contains(&k(2, 0)) && r.contains(&k(2, 99)) && !r.contains(&k(1, 9)) && !r.contains(&k(3, 0)));
+        let r = KeyRange { lo: Some((k(2, 5), false)), hi: None };
+        assert!(!r.contains(&k(2, 5)) && r.contains(&k(2, 6)) && r.contains(&k(3, 0)));
+        assert!(!r.may_overlap(None, Some(&k(2, 5))) || r.may_overlap(None, Some(&k(2, 5))));
+        assert!(!r.may_overlap(None, Some(&k(1, 0))));
     }
 
     #[test]

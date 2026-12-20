@@ -51,6 +51,7 @@ Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
 | `rustyelephant-core::lexer` | `src/backend/parser/scan.l` |
 | `rustyelephant-core::parser`, `ast` | `gram.y`, `nodes/parsenodes.h` |
 | `rustyelephant-core::analyze` | `parser/analyze.c`, `parse_expr.c`, `parse_coerce.c`, `parse_agg.c`, `parse_target.c` (plus a minimal planner) |
+| `rustyelephant-core::optimizer` | `optimizer/path/indxpath.c`, `joinpath.c` (index paths, parameterized joins; no costs yet), `commands/explain.c` |
 | `rustyelephant-core::plan` | `nodes/primnodes.h`, `nodes/plannodes.h` |
 | `rustyelephant-core::exec` | `executor/nodeAgg.c`, `nodeNestloop.c`, `nodeSort.c`, `execExprInterp.c` … |
 | `rustyelephant-core::types`, `numeric`, `funcs` | `utils/adt/*` (int, float, varlena, bool, numeric.c) |
@@ -77,6 +78,33 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **Transactions:** BEGIN, COMMIT and ROLLBACK at repeatable read, the aborted-transaction state (25P02), and implicit transactions for multi-statement queries. Statements outside a block retry with a fresh snapshot after a conflict, which gives them read committed behavior. Also CHECKPOINT, DEALLOCATE and DISCARD.
 - **Protocol:** simple and extended query, text and binary formats (including binary numeric), typed or inferred parameters, NOTICE/WARNING messages, SQLSTATE plus detail, hint and syntax-error position, and SET/SHOW.
 
+## Query planning
+
+The optimizer pass uses the table's primary-key tree in three ways:
+- **WHERE on the key:** equality on a leading prefix of the key columns, then a range (`<`, `<=`, `>`, `>=`, `BETWEEN`) or an `IN` list on the next column, becomes an **Index Scan**.
+- **Joins on the full primary key** become a **Nested Loop** whose inner side is one key lookup per outer row. This works for inner and left joins, whether the condition is in ON or in WHERE.
+- **Correlated subqueries** keyed on the outer row get the same lookups.
+
+UPDATE and DELETE use the same key ranges. The full WHERE condition is always rechecked, so an index plan can only narrow a scan, never change its result. `SET enable_indexscan = off` turns this off, and the test suite runs over 400 generated queries both ways to confirm the results match.
+
+```
+=> EXPLAIN SELECT * FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id < 2000;
+ Nested Loop
+   ->  Index Scan using orders_pkey on orders
+         Index Cond: key range
+   ->  Index Scan using customers_pkey on customers
+         Index Cond: key = outer row
+```
+
+Measured on a 50,000-row table (`tests/storage/index_bench.py`):
+
+| | index on | index off |
+|---|---|---|
+| point lookup | 0.6 ms | 38 ms |
+| update by key | 0.7 ms | 29 ms |
+| join of 2,000 orders to customers | 0.13 s | 112 s |
+| 1,000-row range | 2.5 ms | 28 ms |
+
 ## Testing
 
 ```
@@ -101,6 +129,6 @@ exceptions and transaction status.
 ## Known gaps (next milestones)
 
 - **Storage:** see the OrioleDB gaps above. Data files use rustyelephant's own format, not PostgreSQL's heap.
-- **Planner:** sequential scans and nested loops only. Primary-key lookups don't yet use the tree directly.
+- **Planner:** primary-key access only, and no cost model. Plans are chosen by rule: index scans for equality, ranges and IN on key columns, and key lookups for joins on the full primary key. There are no hash or merge joins, statistics, or secondary indexes. EXPLAIN shows plan shapes without costs.
 - **Not implemented yet:** date/time, arrays, JSON, bytea and other types; WITH/CTEs, window functions, ALTER, indexes, views, sequences as objects, COPY, `pg_catalog` (so psql's `\d` doesn't work), and password authentication.
 - **Numeric details:** `sqrt`, `exp`, `ln` and `^` with numeric arguments compute in float8.

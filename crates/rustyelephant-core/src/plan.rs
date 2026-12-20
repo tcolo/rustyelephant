@@ -184,6 +184,34 @@ pub enum Plan {
     SetOp { op: crate::ast::SetOp, all: bool, left: Box<Plan>, right: Box<Plan> },
     /// Keep only the first `width` columns (drop resjunk sort columns)
     Trim { input: Box<Plan>, width: usize },
+    /// Scan of the table's primary-key tree restricted to key ranges
+    /// (one per IN-list value); the original WHERE stays as a Filter above.
+    IndexScan { table: String, index: String, ranges: Vec<KeyRangeExpr> },
+    /// Nested loop whose inner side is a primary-key lookup with keys
+    /// computed from the outer row (a parameterized index scan).
+    IndexNestLoop {
+        join: JoinType,
+        left: Box<Plan>,
+        table: String,
+        index: String,
+        /// one expression per primary-key column, over the left row
+        keys: Vec<BExpr>,
+        qual: Option<BExpr>,
+        left_width: usize,
+        right_width: usize,
+    },
+}
+
+/// Range on a primary key: equal values for a leading prefix of the key
+/// columns, then optional bounds on the next column. Expressions are
+/// constant for one execution of the scan (constants, parameters, outer
+/// references).
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyRangeExpr {
+    pub prefix: Vec<BExpr>,
+    /// (bound, inclusive)
+    pub lower: Option<(BExpr, bool)>,
+    pub upper: Option<(BExpr, bool)>,
 }
 
 /// An analyzed query with its output description.
