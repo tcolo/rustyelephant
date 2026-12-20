@@ -73,6 +73,10 @@ const T_TIME: u8 = 10;
 const T_TIMESTAMP: u8 = 11;
 const T_TIMESTAMPTZ: u8 = 12;
 const T_INTERVAL: u8 = 13;
+const T_OID: u8 = 14;
+/// reg* value: stored as its oid, like PostgreSQL
+const T_REG: u8 = 15;
+const T_ARRAY: u8 = 16;
 
 pub fn encode_datum(out: &mut Vec<u8>, d: &Datum) {
     match d {
@@ -128,6 +132,20 @@ pub fn encode_datum(out: &mut Vec<u8>, d: &Datum) {
             out.extend_from_slice(&v.days.to_le_bytes());
             out.extend_from_slice(&v.micros.to_le_bytes());
         }
+        Datum::Oid(o) | Datum::Reg(o, _) => {
+            out.push(if matches!(d, Datum::Oid(_)) { T_OID } else { T_REG });
+            out.extend_from_slice(&o.to_le_bytes());
+        }
+        Datum::Array(a) => {
+            out.push(T_ARRAY);
+            out.extend_from_slice(&a.lower.to_le_bytes());
+            out.extend_from_slice(&a.elem_oid.to_le_bytes());
+            out.push(a.vector as u8);
+            out.extend_from_slice(&(a.items.len() as u32).to_le_bytes());
+            for it in &a.items {
+                encode_datum(out, it);
+            }
+        }
     }
 }
 
@@ -151,6 +169,19 @@ pub fn decode_datum(r: &mut Reader) -> Option<Datum> {
             days: i32::from_le_bytes(r.take(4)?.try_into().ok()?),
             micros: i64::from_le_bytes(r.take(8)?.try_into().ok()?),
         }),
+        T_OID => Datum::Oid(u32::from_le_bytes(r.take(4)?.try_into().ok()?)),
+        T_REG => Datum::Reg(u32::from_le_bytes(r.take(4)?.try_into().ok()?), None),
+        T_ARRAY => {
+            let lower = i32::from_le_bytes(r.take(4)?.try_into().ok()?);
+            let elem_oid = u32::from_le_bytes(r.take(4)?.try_into().ok()?);
+            let vector = r.u8()? != 0;
+            let n = u32::from_le_bytes(r.take(4)?.try_into().ok()?) as usize;
+            let mut items = Vec::with_capacity(n.min(4096));
+            for _ in 0..n {
+                items.push(decode_datum(r)?);
+            }
+            Datum::Array(std::sync::Arc::new(crate::types::ArrayVal { lower, items, elem_oid, vector }))
+        }
         _ => return None,
     })
 }
@@ -192,6 +223,12 @@ pub fn encoded_len(row: &[Datum]) -> usize {
             Datum::Date(_) => 5,
             Datum::Time(_) | Datum::Timestamp(_) | Datum::TimestampTz(_) => 9,
             Datum::Interval(_) => 17,
+            Datum::Oid(_) | Datum::Reg(..) => 5,
+            Datum::Array(_) => {
+                let mut v = Vec::new();
+                encode_datum(&mut v, d);
+                v.len()
+            }
         })
         .sum::<usize>()
 }

@@ -62,6 +62,8 @@ pub enum FromItem {
     /// alias is empty for an unaliased subquery (allowed since PG 16)
     Subquery { query: Box<SelectStmt>, alias: String, col_aliases: Vec<String> },
     Join { kind: JoinKind, left: Box<FromItem>, right: Box<FromItem>, on: Option<Expr>, using: Vec<String> },
+    /// set-returning function in FROM: generate_series(1, 3) AS g(x)
+    Function { name: String, args: Vec<Expr>, alias: Option<String>, col_aliases: Vec<String>, ordinality: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -199,4 +201,16 @@ pub enum Expr {
     Func { name: String, args: Vec<Expr>, star: bool, distinct: bool, filter: Option<Box<Expr>> },
     /// DEFAULT keyword inside VALUES
     Default,
+    /// ARRAY[a, b, c]
+    Array(Vec<Expr>),
+    /// ARRAY(SELECT ...)
+    ArraySubquery(Box<SelectStmt>),
+    /// expr[index]
+    Subscript { expr: Box<Expr>, index: Box<Expr> },
+    /// expr op ANY/ALL (array expression)
+    AnyAll { op: String, left: Box<Expr>, right: Box<Expr>, all: bool },
+    /// expr op ANY/ALL (subquery)
+    AnyAllSubquery { op: String, left: Box<Expr>, query: Box<SelectStmt>, all: bool },
+    /// expr COLLATE name
+    Collate { expr: Box<Expr>, collation: String },
 }

@@ -56,6 +56,7 @@ Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
 | `rustyelephant-core::exec` | `executor/nodeAgg.c`, `nodeNestloop.c`, `nodeSort.c`, `execExprInterp.c` … |
 | `rustyelephant-core::types`, `numeric`, `funcs` | `utils/adt/*` (int, float, varlena, bool, numeric.c) |
 | `rustyelephant-core::catalog` | system catalog metadata (stored in the catalog tree) |
+| `rustyelephant-core::syscat` | `pg_catalog` / `information_schema` relations, `utils/adt/regproc.c`, `format_type.c`, `ruleutils.c` (deparsing), `arrayfuncs.c` |
 | `rustyelephant-core::storage` | OrioleDB `src/btree`, `src/transam` (undo, CSN), `src/recovery` (WAL), `src/checkpoint` |
 | `rustyelephant-core::engine` | `tcop/postgres.c`, `tcop/utility.c`, `nodeModifyTable.c`, `access/transam/xact.c` |
 | `rustyelephant-server` | `libpq` backend protocol, via [pgwire](https://github.com/sunng87/pgwire) (MIT/Apache-2.0) |
@@ -84,6 +85,7 @@ The optimizer pass uses the primary-key tree and secondary indexes in three ways
 - **WHERE on indexed columns:** equality on a leading prefix of an index's columns, then a range (`<`, `<=`, `>`, `>=`, `BETWEEN`) or an `IN` list on the next column, becomes an **Index Scan**. When several indexes fit, the planner prefers a unique index fully matched by equalities, then the most matched columns, then the primary key, because it needs no second lookup.
 - **Joins on an index's leading columns** become a **Nested Loop** whose inner side is an index lookup per outer row. This works for inner and left joins, whether the condition is in ON or in WHERE, and lookups through non-unique indexes return every match.
 - **Correlated subqueries** keyed on the outer row get the same lookups.
+- **Other joins:** conditions in WHERE that read only one side of an inner join are pushed down to that side, and an equality between the two sides makes the join a **hash join** (inner and left joins). Catalog queries such as psql's `\d` rely on this: they list several relations in FROM and put every condition in WHERE.
 
 UPDATE and DELETE use the same key ranges. The full WHERE condition is always rechecked, so an index plan can only narrow a scan, never change its result. `SET enable_indexscan = off` turns this off, and the test suite runs over 400 generated queries both ways to confirm the results match.
 
@@ -144,12 +146,37 @@ months, days and microseconds. Binary wire format matches, so drivers can use it
 Not yet: `timetz` (so `current_time` returns `time`), DateStyle other than ISO,
 IntervalStyle other than postgres, and set-returning functions such as `generate_series`.
 
+## System catalogs
+
+psql's describe commands (`\d`, `\d table`, `\d index`, `\d sequence`, `\dt`,
+`\di`, `\ds`, `\dn`, `\du`, with patterns) print the same output as
+PostgreSQL 16. Drivers and ORMs can introspect the database the same way.
+
+- **Catalog relations:** about 45 relations and views under `pg_catalog`, with PostgreSQL 16's column names, types and oids. They include pg_class, pg_attribute, pg_type, pg_namespace, pg_index, pg_constraint, pg_attrdef, pg_am, pg_collation, pg_database, pg_roles, pg_depend, pg_sequence, pg_tables, pg_indexes and pg_sequences. `information_schema` has `tables`, `columns`, `schemata`, `table_constraints`, `key_column_usage`, `sequences` and `views`.
+- **How they're built:** rustyelephant stores only the CREATE statements, in catalog tree 1. These relations are computed from that catalog under the statement's snapshot. Objects the engine keeps implicitly get derived oids: the primary-key index (the table tree itself), the sequence behind a serial column, constraints and column defaults. Relations with nothing to show (policies, publications, inheritance, triggers, functions, comments) are present and empty.
+- **Name resolution:** `pg_catalog` is searched before `public`, as in PostgreSQL.
+- **Types:**
+  - `oid` and `regclass` / `regtype` / `regnamespace` / `regrole`, with name input and output
+  - `name`, `"char"`, `pg_node_tree`, `int2vector`, `oidvector`
+  - one-dimensional arrays: literals, `ARRAY[...]`, `ARRAY(subquery)`, subscripts, `op ANY/ALL (array)`, `||`, text and binary wire formats
+- **Functions:** `format_type`, `pg_get_expr`, `pg_get_indexdef`, `pg_get_constraintdef`, `pg_get_userbyid`, `pg_table_is_visible`, `pg_get_serial_sequence`, `to_regclass`, `current_schemas`, `quote_ident`, `array_to_string`, `array_upper`, `cardinality` and more. `pg_get_expr` deparses column defaults the way `ruleutils.c` does (`'-1'::integer`, `'x'::character varying`, `(1 + 2)`).
+- **Set-returning functions in FROM:** `generate_series` (integer, numeric and timestamp), `unnest` and `generate_subscripts`, with `WITH ORDINALITY` and column aliases.
+- **Other syntax:** POSIX regular expressions (`~`, `~*`, `!~`, `!~*`, using the `regex` crate), `OPERATOR(pg_catalog.op)`, `COLLATE`, and `SHOW TRANSACTION ISOLATION LEVEL`.
+- **Speed:** `\d table` takes about 80 ms with 300 tables.
+
+**Differences from PostgreSQL:**
+- `\d+` reports `Access method: orioledb`.
+- `pg_table_size` and the other size functions return NULL, because page counts aren't visible to the catalog layer.
+- `pg_database` lists only the current database, with collation `C`, the byte order rustyelephant compares text in.
+- `pg_proc` is empty.
+
 ## Testing
 
 ```
 cargo test                                  # unit tests, including storage (MVCC, recovery, CoW, eviction)
 tests/compat/run.sh                         # psql output vs. a real PostgreSQL
 python3 tests/driver/psycopg_check.py 5433 5440   # driver-level comparison
+python3 tests/driver/reflection_check.py 5433 5440 # catalog introspection through psycopg
 python3 tests/storage/crash_and_concurrency.py target/release/rustyelephant-server
 ```
 
@@ -159,17 +186,29 @@ restart with a small page budget.
 
 `tests/compat` runs each `.sql` file through `psql -a` against a reference
 PostgreSQL (`REF_PORT`, default 5433) and against rustyelephant (`OXIDE_PORT`,
-default 5440), then diffs the output. Both files currently produce output
-identical to PostgreSQL 16; `datetime.sql` runs under UTC, Europe/Madrid,
-America/New_York, Asia/Kolkata and a numeric offset. The comparison ignores error cursor positions,
-because only syntax errors report them so far. The psycopg check (29 cases)
+default 5440), then diffs the output. Every file currently produces output
+identical to PostgreSQL 16. `catalog.sql` covers psql's describe commands,
+catalog and information_schema queries, arrays, reg* types and
+set-returning functions; `datetime.sql` runs under UTC, Europe/Madrid,
+America/New_York, Asia/Kolkata and a numeric offset. The comparison ignores error cursor positions
+(`at character N` and psql's `LINE n:` lines), because only syntax errors
+report them so far. The psycopg check (29 cases)
 covers parameters, binary results (including dates, timestamps and intervals), prepared statements, SQLSTATE-mapped
-exceptions and transaction status.
+exceptions and transaction status. The reflection check (16 cases) covers psycopg's
+`TypeInfo` lookups, `reg*` and array parameters, binary arrays and hand-written
+catalog queries. SQLAlchemy's inspector needs SAVEPOINT on connect, so
+`--sqlalchemy` waits for the next milestone.
 
 ## Known gaps (next milestones)
 
 - **Storage:** see the OrioleDB gaps above. Data files use rustyelephant's own format, not PostgreSQL's heap.
-- **Planner:** no cost model; plans are chosen by rule. There are no hash or merge joins, statistics, bitmap or index-only scans, or ORDER BY through an index. EXPLAIN shows plan shapes without costs.
+- **Planner:** no cost model; plans are chosen by rule. There are no merge joins, statistics, bitmap or index-only scans, or ORDER BY through an index. Hash joins run in the executor and don't appear in EXPLAIN. EXPLAIN shows plan shapes without costs.
 - **Indexes:** btree on plain columns only. Not yet: expression, partial, INCLUDE or concurrent builds, and ALTER TABLE ADD CONSTRAINT.
-- **Not implemented yet:** timetz, arrays, JSON, bytea and other types; set-returning functions; WITH/CTEs, window functions, ALTER, views, sequences as objects, COPY, `pg_catalog` (so psql's `\d` doesn't work), and password authentication.
+- **Not implemented yet:**
+  - types: timetz, multidimensional arrays and array slices, JSON, bytea
+  - SAVEPOINT and ALTER TABLE (the next milestone)
+  - set-returning functions in the select list, LATERAL
+  - WITH/CTEs, window functions, views, sequences as standalone objects, COPY
+  - password authentication
+  - error positions for errors other than syntax errors
 - **Numeric details:** `sqrt`, `exp`, `ln` and `^` with numeric arguments compute in float8.

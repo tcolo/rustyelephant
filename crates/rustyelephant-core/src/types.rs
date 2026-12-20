@@ -33,7 +33,66 @@ pub enum DataType {
     /// timestamp(p) with time zone
     TimestampTz(Option<u32>),
     Interval,
+    /// oid, and the reg* aliases that print as names
+    Oid,
+    Reg(RegKind),
+    /// name: identifier type, at most 63 bytes
+    Name,
+    /// "char": a single byte
+    QChar,
+    /// pg_node_tree: stored expressions (kept as SQL text here)
+    NodeTree,
+    /// one-dimensional array of the element type
+    Array(Box<DataType>),
+    /// int2vector / oidvector: zero-based vectors used in pg_index
+    Int2Vector,
+    OidVector,
     Unknown,
+}
+
+/// The reg* object identifier types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RegKind {
+    Class,
+    Type,
+    Proc,
+    Namespace,
+    Role,
+}
+
+impl RegKind {
+    pub fn typname(self) -> &'static str {
+        match self {
+            RegKind::Class => "regclass",
+            RegKind::Type => "regtype",
+            RegKind::Proc => "regproc",
+            RegKind::Namespace => "regnamespace",
+            RegKind::Role => "regrole",
+        }
+    }
+}
+
+/// A one-dimensional array value. `vector` marks int2vector/oidvector,
+/// whose text form is space-separated.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArrayVal {
+    pub lower: i32,
+    pub items: Vec<Datum>,
+    pub elem_oid: u32,
+    pub vector: bool,
+}
+
+impl ArrayVal {
+    pub fn new(items: Vec<Datum>, elem: &DataType) -> Datum {
+        Datum::Array(std::sync::Arc::new(ArrayVal { lower: 1, items, elem_oid: elem.oid(), vector: false }))
+    }
+    pub fn get(&self, i: i64) -> Datum {
+        let k = i - self.lower as i64;
+        if k < 0 { Datum::Null } else { self.items.get(k as usize).cloned().unwrap_or(Datum::Null) }
+    }
+    pub fn upper(&self) -> i32 {
+        self.lower + self.items.len() as i32 - 1
+    }
 }
 
 impl DataType {
@@ -55,8 +114,75 @@ impl DataType {
             DataType::Timestamp(_) => 1114,
             DataType::TimestampTz(_) => 1184,
             DataType::Interval => 1186,
+            DataType::Oid => 26,
+            DataType::Reg(k) => match k {
+                RegKind::Class => 2205,
+                RegKind::Type => 2206,
+                RegKind::Proc => 24,
+                RegKind::Namespace => 4089,
+                RegKind::Role => 4096,
+            },
+            DataType::Name => 19,
+            DataType::QChar => 18,
+            DataType::NodeTree => 194,
+            DataType::Int2Vector => 22,
+            DataType::OidVector => 30,
+            DataType::Array(e) => e.array_oid(),
             DataType::Unknown => 705,
         }
+    }
+
+    /// pg_type.typarray of this type (0 if it has none).
+    pub fn array_oid(&self) -> u32 {
+        match self {
+            DataType::Bool => 1000,
+            DataType::Int2 => 1005,
+            DataType::Int4 => 1007,
+            DataType::Int8 => 1016,
+            DataType::Float4 => 1021,
+            DataType::Float8 => 1022,
+            DataType::Numeric(_) => 1231,
+            DataType::Text => 1009,
+            DataType::Varchar(_) => 1015,
+            DataType::Char(_) => 1014,
+            DataType::Date => 1182,
+            DataType::Time(_) => 1183,
+            DataType::Timestamp(_) => 1115,
+            DataType::TimestampTz(_) => 1185,
+            DataType::Interval => 1187,
+            DataType::Oid => 1028,
+            DataType::Reg(k) => match k {
+                RegKind::Class => 2210,
+                RegKind::Type => 2211,
+                RegKind::Proc => 1008,
+                RegKind::Namespace => 4090,
+                RegKind::Role => 4097,
+            },
+            DataType::Name => 1003,
+            DataType::QChar => 1002,
+            DataType::Int2Vector => 1006,
+            DataType::OidVector => 1013,
+            DataType::NodeTree | DataType::Array(_) | DataType::Unknown => 0,
+        }
+    }
+
+    /// Element type of an array or vector type.
+    pub fn elem_type(&self) -> Option<DataType> {
+        match self {
+            DataType::Array(e) => Some((**e).clone()),
+            DataType::Int2Vector => Some(DataType::Int2),
+            DataType::OidVector => Some(DataType::Oid),
+            _ => None,
+        }
+    }
+
+    pub fn is_array(&self) -> bool {
+        self.elem_type().is_some()
+    }
+
+    /// oid or one of the reg* types
+    pub fn is_oidlike(&self) -> bool {
+        matches!(self, DataType::Oid | DataType::Reg(_))
     }
 
     /// Name as `format_type()` would print it.
@@ -82,6 +208,14 @@ impl DataType {
             DataType::TimestampTz(None) => "timestamp with time zone".into(),
             DataType::TimestampTz(Some(p)) => format!("timestamp({p}) with time zone"),
             DataType::Interval => "interval".into(),
+            DataType::Oid => "oid".into(),
+            DataType::Reg(k) => k.typname().into(),
+            DataType::Name => "name".into(),
+            DataType::QChar => "\"char\"".into(),
+            DataType::NodeTree => "pg_node_tree".into(),
+            DataType::Int2Vector => "int2vector".into(),
+            DataType::OidVector => "oidvector".into(),
+            DataType::Array(e) => format!("{}[]", e.name()),
             DataType::Unknown => "unknown".into(),
         }
     }
@@ -104,6 +238,14 @@ impl DataType {
             DataType::Timestamp(_) => "timestamp",
             DataType::TimestampTz(_) => "timestamptz",
             DataType::Interval => "interval",
+            DataType::Oid => "oid",
+            DataType::Reg(k) => k.typname(),
+            DataType::Name => "name",
+            DataType::QChar => "char",
+            DataType::NodeTree => "pg_node_tree",
+            DataType::Int2Vector => "int2vector",
+            DataType::OidVector => "oidvector",
+            DataType::Array(e) => array_typname(e),
             DataType::Unknown => "unknown",
         }
     }
@@ -114,7 +256,34 @@ impl DataType {
     }
 
     pub fn from_sql_name_mods(name: &str, typmod: Option<u32>, scale: Option<i32>) -> PgResult<DataType> {
+        let name = name.strip_prefix("pg_catalog.").unwrap_or(name);
+        if let Some(inner) = name.strip_suffix("[]") {
+            let e = Self::from_sql_name_mods(inner, typmod, scale)?;
+            if e.is_array() && !matches!(e, DataType::Int2Vector | DataType::OidVector) {
+                return pg_err!(code::FEATURE_NOT_SUPPORTED, "multidimensional arrays are not implemented yet");
+            }
+            return Ok(DataType::Array(Box::new(e)));
+        }
+        if let Some(inner) = name.strip_prefix('_') {
+            // internal array type names: _int4, _text, ...
+            if let Ok(e) = Self::from_sql_name_mods(inner, typmod, scale) {
+                if !e.is_array() && e.typname() == inner {
+                    return Ok(DataType::Array(Box::new(e)));
+                }
+            }
+        }
         Ok(match name {
+            "oid" => DataType::Oid,
+            "regclass" => DataType::Reg(RegKind::Class),
+            "regtype" => DataType::Reg(RegKind::Type),
+            "regproc" | "regprocedure" => DataType::Reg(RegKind::Proc),
+            "regnamespace" => DataType::Reg(RegKind::Namespace),
+            "regrole" => DataType::Reg(RegKind::Role),
+            "name" => DataType::Name,
+            "\"char\"" => DataType::QChar,
+            "pg_node_tree" => DataType::NodeTree,
+            "int2vector" => DataType::Int2Vector,
+            "oidvector" => DataType::OidVector,
             "bool" | "boolean" => DataType::Bool,
             "int2" | "smallint" => DataType::Int2,
             "int" | "int4" | "integer" => DataType::Int4,
@@ -180,7 +349,7 @@ impl DataType {
     }
 
     pub fn is_string(&self) -> bool {
-        matches!(self, DataType::Text | DataType::Varchar(_) | DataType::Char(_))
+        matches!(self, DataType::Text | DataType::Varchar(_) | DataType::Char(_) | DataType::Name | DataType::QChar | DataType::NodeTree)
     }
 
     /// Category + preference like pg_type.typcategory/typispreferred.
@@ -204,6 +373,37 @@ impl DataType {
             DataType::Numeric(_) => DataType::Numeric(None),
             other => other.clone(),
         }
+    }
+}
+
+fn array_typname(e: &DataType) -> &'static str {
+    match e {
+        DataType::Bool => "_bool",
+        DataType::Int2 => "_int2",
+        DataType::Int4 => "_int4",
+        DataType::Int8 => "_int8",
+        DataType::Float4 => "_float4",
+        DataType::Float8 => "_float8",
+        DataType::Numeric(_) => "_numeric",
+        DataType::Text => "_text",
+        DataType::Varchar(_) => "_varchar",
+        DataType::Char(_) => "_bpchar",
+        DataType::Date => "_date",
+        DataType::Time(_) => "_time",
+        DataType::Timestamp(_) => "_timestamp",
+        DataType::TimestampTz(_) => "_timestamptz",
+        DataType::Interval => "_interval",
+        DataType::Oid => "_oid",
+        DataType::Reg(RegKind::Class) => "_regclass",
+        DataType::Reg(RegKind::Type) => "_regtype",
+        DataType::Reg(RegKind::Proc) => "_regproc",
+        DataType::Reg(RegKind::Namespace) => "_regnamespace",
+        DataType::Reg(RegKind::Role) => "_regrole",
+        DataType::Name => "_name",
+        DataType::QChar => "_char",
+        DataType::Int2Vector => "_int2vector",
+        DataType::OidVector => "_oidvector",
+        _ => "anyarray",
     }
 }
 
@@ -234,11 +434,25 @@ pub enum Datum {
     /// microseconds since 2000-01-01 UTC
     TimestampTz(i64),
     Interval(Interval),
+    Oid(u32),
+    /// reg* value: the oid plus the name it prints as (None: no such object)
+    Reg(u32, Option<std::sync::Arc<str>>),
+    Array(std::sync::Arc<ArrayVal>),
 }
 
 impl Datum {
     pub fn is_null(&self) -> bool {
         matches!(self, Datum::Null)
+    }
+
+    pub fn as_oid(&self) -> Option<u32> {
+        match self {
+            Datum::Oid(o) | Datum::Reg(o, _) => Some(*o),
+            Datum::Int2(v) => Some(*v as u32),
+            Datum::Int4(v) => Some(*v as u32),
+            Datum::Int8(v) => Some(*v as u32),
+            _ => None,
+        }
     }
 
     pub fn as_i64(&self) -> Option<i64> {
@@ -293,8 +507,158 @@ impl Datum {
             Datum::Timestamp(t) => crate::datetime::timestamp_out(*t),
             Datum::TimestampTz(t) => crate::datetime::timestamptz_out(*t),
             Datum::Interval(v) => crate::datetime::interval_out(v),
+            Datum::Oid(o) => o.to_string(),
+            Datum::Reg(o, name) => match name {
+                Some(n) => n.to_string(),
+                None if *o == 0 => "-".into(),
+                None => o.to_string(),
+            },
+            Datum::Array(a) => array_out(a),
         })
     }
+}
+
+/// array_out(): {a,b,"c d",NULL}; vectors print space-separated.
+pub fn array_out(a: &ArrayVal) -> String {
+    if a.vector {
+        return a.items.iter().map(|d| d.to_text().unwrap_or_default()).collect::<Vec<_>>().join(" ");
+    }
+    let mut out = String::new();
+    if a.lower != 1 && !a.items.is_empty() {
+        out.push_str(&format!("[{}:{}]=", a.lower, a.upper()));
+    }
+    out.push('{');
+    for (i, d) in a.items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match d.to_text() {
+            None => out.push_str("NULL"),
+            Some(t) => {
+                let quote = t.is_empty()
+                    || t.eq_ignore_ascii_case("null")
+                    || t.chars().any(|c| matches!(c, '{' | '}' | ',' | '"' | '\\') || c.is_ascii_whitespace());
+                if quote {
+                    out.push('"');
+                    for c in t.chars() {
+                        if c == '"' || c == '\\' {
+                            out.push('\\');
+                        }
+                        out.push(c);
+                    }
+                    out.push('"');
+                } else {
+                    out.push_str(&t);
+                }
+            }
+        }
+    }
+    out.push('}');
+    out
+}
+
+/// array_in() for one-dimensional arrays.
+pub fn array_in(s: &str, elem: &DataType, elem_in: &mut dyn FnMut(&str) -> PgResult<Datum>) -> PgResult<Datum> {
+    let bad = || PgError::new(code::INVALID_TEXT_REPRESENTATION, format!("malformed array literal: \"{s}\""));
+    let mut t = s.trim();
+    let mut lower = 1;
+    if t.starts_with('[') {
+        let (dims, rest) = t.split_once('=').ok_or_else(bad)?;
+        let inner = dims.trim().strip_prefix('[').and_then(|d| d.strip_suffix(']')).ok_or_else(bad)?;
+        let (lo, _) = inner.split_once(':').ok_or_else(bad)?;
+        lower = lo.trim().parse().map_err(|_| bad())?;
+        t = rest.trim();
+    }
+    let body = t.strip_prefix('{').and_then(|b| b.strip_suffix('}')).ok_or_else(bad)?;
+    let mut items = Vec::new();
+    let chars: Vec<char> = body.chars().collect();
+    let mut i = 0;
+    if chars.iter().all(|c| c.is_whitespace()) {
+        return Ok(Datum::Array(std::sync::Arc::new(ArrayVal { lower, items, elem_oid: elem.oid(), vector: false })));
+    }
+    loop {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if chars.get(i) == Some(&'{') {
+            return pg_err!(code::FEATURE_NOT_SUPPORTED, "multidimensional arrays are not implemented yet");
+        }
+        let mut val = String::new();
+        let mut quoted = false;
+        if chars.get(i) == Some(&'"') {
+            quoted = true;
+            i += 1;
+            loop {
+                match chars.get(i) {
+                    None => return Err(bad()),
+                    Some('"') => {
+                        i += 1;
+                        break;
+                    }
+                    Some('\\') => {
+                        val.push(*chars.get(i + 1).ok_or_else(bad)?);
+                        i += 2;
+                    }
+                    Some(c) => {
+                        val.push(*c);
+                        i += 1;
+                    }
+                }
+            }
+            while i < chars.len() && chars[i].is_whitespace() {
+                i += 1;
+            }
+        } else {
+            while i < chars.len() && chars[i] != ',' {
+                if chars[i] == '"' || chars[i] == '{' || chars[i] == '}' {
+                    return Err(bad());
+                }
+                if chars[i] == '\\' {
+                    i += 1;
+                }
+                if let Some(c) = chars.get(i) {
+                    val.push(*c);
+                }
+                i += 1;
+            }
+            val = val.trim_end().to_string();
+            if val.is_empty() {
+                return Err(bad());
+            }
+        }
+        if !quoted && val.eq_ignore_ascii_case("null") {
+            items.push(Datum::Null);
+        } else {
+            items.push(elem_in(&val)?);
+        }
+        match chars.get(i) {
+            None => break,
+            Some(',') => i += 1,
+            _ => return Err(bad()),
+        }
+    }
+    Ok(Datum::Array(std::sync::Arc::new(ArrayVal { lower, items, elem_oid: elem.oid(), vector: false })))
+}
+
+/// int2vector / oidvector input: space-separated, zero-based.
+pub fn vector_in(s: &str, ty: &DataType) -> PgResult<Datum> {
+    let elem = ty.elem_type().unwrap();
+    let mut items = Vec::new();
+    for w in s.split_whitespace() {
+        items.push(datum_from_text(w, &elem)?);
+    }
+    Ok(Datum::Array(std::sync::Arc::new(ArrayVal { lower: 0, items, elem_oid: elem.oid(), vector: true })))
+}
+
+fn oid_in(s: &str, ty: &DataType) -> PgResult<u32> {
+    let t = s.trim();
+    let v: i64 = t.parse().map_err(|_| {
+        PgError::new(code::INVALID_TEXT_REPRESENTATION, format!("invalid input syntax for type {}: \"{}\"", ty.name(), s))
+    })?;
+    if !(-2147483648..=4294967295).contains(&v) {
+        return pg_err!(code::NUMERIC_VALUE_OUT_OF_RANGE, "value \"{s}\" is out of range for type oid");
+    }
+    Ok(v as u32)
 }
 
 /// float8out with extra_float_digits = 1 (the default since PG 12):
@@ -394,6 +758,20 @@ pub fn datum_from_text(s: &str, ty: &DataType) -> PgResult<Datum> {
         DataType::Timestamp(p) => Datum::Timestamp(round_prec(crate::datetime::timestamp_in(s)?, *p)),
         DataType::TimestampTz(p) => Datum::TimestampTz(round_prec(crate::datetime::timestamptz_in(s)?, *p)),
         DataType::Interval => Datum::Interval(crate::datetime::interval_in(s)?),
+        DataType::Oid => Datum::Oid(oid_in(s, ty)?),
+        // names are resolved by syscat::datum_in, which has the catalog
+        DataType::Reg(_) => Datum::Reg(oid_in(s, ty)?, None),
+        DataType::Name => {
+            let mut n = s.to_string();
+            while n.len() > 63 {
+                n.pop();
+            }
+            Datum::Text(n)
+        }
+        DataType::QChar => Datum::Text(s.chars().next().map(|c| c.to_string()).unwrap_or_default()),
+        DataType::NodeTree => Datum::Text(s.to_string()),
+        DataType::Int2Vector | DataType::OidVector => vector_in(s, ty)?,
+        DataType::Array(e) => array_in(s, e, &mut |v| datum_from_text(v, e))?,
         DataType::Varchar(n) => Datum::Text(check_length(s, *n, false)?),
         DataType::Char(n) => Datum::Text(check_length(s, Some(*n), true)?),
     })
@@ -476,6 +854,33 @@ pub fn cast_datum(d: Datum, from: &DataType, to: &DataType, explicit: bool) -> P
     }
     if from.is_datetime() || to.is_datetime() {
         return cast_datetime(d, from, to);
+    }
+    match to {
+        DataType::Oid => return d.as_oid().map(Datum::Oid).ok_or_else(|| cannot_cast_err(from, to)),
+        DataType::Reg(_) => {
+            return match d {
+                Datum::Reg(..) if from == to => Ok(d),
+                _ => d.as_oid().map(|o| Datum::Reg(o, None)).ok_or_else(|| cannot_cast_err(from, to)),
+            };
+        }
+        DataType::Array(e) => {
+            let fe = from.elem_type().ok_or_else(|| cannot_cast_err(from, to))?;
+            let Datum::Array(a) = d else { return cannot_cast(from, to) };
+            let mut items = Vec::with_capacity(a.items.len());
+            for it in &a.items {
+                items.push(cast_datum(it.clone(), &fe, e, explicit)?);
+            }
+            return Ok(Datum::Array(std::sync::Arc::new(ArrayVal { lower: a.lower, items, elem_oid: e.oid(), vector: false })));
+        }
+        _ => {}
+    }
+    if from.is_oidlike() && to.is_integer() {
+        let v = d.as_oid().unwrap() as i64;
+        return Ok(match to {
+            DataType::Int8 => Datum::Int8(v),
+            DataType::Int4 => Datum::Int4(v as u32 as i32),
+            _ => return cannot_cast(from, to),
+        });
     }
     let range = || {
         let what = match to {
@@ -599,6 +1004,11 @@ pub fn can_coerce(from: &DataType, to: &DataType, assignment: bool) -> bool {
         return assignment || a <= b;
     }
     match (from, to) {
+        (a, DataType::Oid | DataType::Reg(_)) if a.is_integer() || a.is_oidlike() => return true,
+        (DataType::Oid | DataType::Reg(_), b) if b.is_integer() => return assignment && !matches!(b, DataType::Int2),
+        (DataType::Int2Vector | DataType::OidVector | DataType::Array(_), DataType::Array(b)) => {
+            return can_coerce(&from.elem_type().unwrap(), b, assignment);
+        }
         (DataType::Time(_), DataType::Interval) => return true,
         (DataType::Timestamp(_) | DataType::TimestampTz(_) | DataType::Interval, DataType::Time(_)) => return assignment,
         _ => {}
@@ -631,6 +1041,16 @@ pub fn compare_datums(a: &Datum, b: &Datum) -> Ordering {
         (Datum::Date(x), Datum::Date(y)) => x.cmp(y),
         (Datum::Time(x), Datum::Time(y)) | (Datum::Timestamp(x), Datum::Timestamp(y)) | (Datum::TimestampTz(x), Datum::TimestampTz(y)) => x.cmp(y),
         (Datum::Interval(x), Datum::Interval(y)) => x.cmp_span(y),
+        (Datum::Oid(x) | Datum::Reg(x, _), Datum::Oid(y) | Datum::Reg(y, _)) => x.cmp(y),
+        (Datum::Array(x), Datum::Array(y)) => {
+            for (p, q) in x.items.iter().zip(&y.items) {
+                let c = compare_datums(p, q);
+                if c != Ordering::Equal {
+                    return c;
+                }
+            }
+            x.items.len().cmp(&y.items.len())
+        }
         _ => {
             if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
                 return x.cmp(&y);

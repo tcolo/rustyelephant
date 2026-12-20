@@ -7,3 +7,4 @@ license = "PostgreSQL"
 
 
 [dependencies]
+regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }

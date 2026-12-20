@@ -120,6 +120,32 @@ pub fn exec_query(q: &Query, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<V
 pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec<Row>> {
     match p {
         Plan::Result => Ok(vec![vec![]]),
+        Plan::Values { rows } => Ok(rows.clone()),
+        Plan::FunctionScan { func, args, ordinality } => {
+            let empty: Row = vec![];
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(eval(a, &empty, ctx, outer)?);
+            }
+            let ty = match func {
+                crate::syscat::Srf::GenerateSeries => match vals.first() {
+                    Some(Datum::Int8(_)) => DataType::Int8,
+                    Some(Datum::Numeric(_)) => DataType::Numeric(None),
+                    _ => DataType::Int4,
+                },
+                crate::syscat::Srf::GenerateSeriesTs => match vals.first() {
+                    Some(Datum::TimestampTz(_)) => DataType::TimestampTz(None),
+                    _ => DataType::Timestamp(None),
+                },
+                _ => DataType::Unknown,
+            };
+            let out = crate::syscat::srf_rows(*func, &vals, &ty)?;
+            Ok(out
+                .into_iter()
+                .enumerate()
+                .map(|(i, d)| if *ordinality { vec![d, Datum::Int8(i as i64 + 1)] } else { vec![d] })
+                .collect())
+        }
         Plan::SeqScan { table } => ctx.rows.scan(table),
         Plan::IndexScan { table, index, ranges } => {
             let mut evaluated = Vec::new();
@@ -191,6 +217,13 @@ pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec
         Plan::NestLoop { join, left, right, qual, left_width, right_width } => {
             let l = exec_plan(left, ctx, outer)?;
             let r = exec_plan(right, ctx, outer)?;
+            if matches!(join, JoinType::Inner | JoinType::Left) {
+                if let Some(q) = qual {
+                    if let Some(keys) = hash_keys(q, *left_width) {
+                        return hash_join(*join, &l, &r, q, &keys, *right_width, ctx, outer);
+                    }
+                }
+            }
             let mut out = Vec::new();
             let mut right_matched = vec![false; r.len()];
             for lr in &l {
@@ -704,7 +737,77 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
         }
         BExpr::Cast { expr, from, to, explicit } => {
             let v = eval(expr, row, ctx, outer)?;
+            if let DataType::Reg(k) = to {
+                if v.is_null() {
+                    return Ok(v);
+                }
+                if from.is_string() || *from == DataType::Unknown {
+                    return crate::syscat::datum_in(ctx.catalog, ctx.session, &v.to_text().unwrap_or_default(), to);
+                }
+                let d = cast_datum(v, from, to, *explicit)?;
+                return Ok(crate::syscat::reg_fill(ctx.catalog, ctx.session, *k, d));
+            }
             cast_datum(v, from, to, *explicit)
+        }
+        BExpr::ArrayCons { items, elem } => {
+            let mut vals = Vec::with_capacity(items.len());
+            for x in items {
+                vals.push(eval(x, row, ctx, outer)?);
+            }
+            Ok(crate::types::ArrayVal::new(vals, elem))
+        }
+        BExpr::Subscript { expr, index } => {
+            let a = eval(expr, row, ctx, outer)?;
+            let i = eval(index, row, ctx, outer)?;
+            match (a, i.as_i64()) {
+                (Datum::Array(a), Some(i)) => Ok(a.get(i)),
+                _ => Ok(Datum::Null),
+            }
+        }
+        BExpr::ScalarArrayOp { op, left, right, all } => {
+            let l = eval(left, row, ctx, outer)?;
+            let r = eval(right, row, ctx, outer)?;
+            let Datum::Array(a) = r else { return Ok(Datum::Null) };
+            if a.items.is_empty() {
+                return Ok(Datum::Bool(*all));
+            }
+            if l.is_null() {
+                return Ok(Datum::Null);
+            }
+            let mut saw_null = false;
+            for d in &a.items {
+                if d.is_null() {
+                    saw_null = true;
+                    continue;
+                }
+                let c = compare_datums(&l, d);
+                let m = match op {
+                    CmpOp::Eq => c == Ordering::Equal,
+                    CmpOp::Ne => c != Ordering::Equal,
+                    CmpOp::Lt => c == Ordering::Less,
+                    CmpOp::Le => c != Ordering::Greater,
+                    CmpOp::Gt => c == Ordering::Greater,
+                    CmpOp::Ge => c != Ordering::Less,
+                };
+                if m != *all {
+                    return Ok(Datum::Bool(m));
+                }
+            }
+            Ok(if saw_null { Datum::Null } else { Datum::Bool(*all) })
+        }
+        BExpr::Regex { expr, pattern, case_insensitive, negated } => {
+            let v = eval(expr, row, ctx, outer)?;
+            let p = eval(pattern, row, ctx, outer)?;
+            let (Some(v), Some(p)) = (v.to_text(), p.to_text()) else { return Ok(Datum::Null) };
+            let m = regex_match(&v, &p, *case_insensitive)?;
+            Ok(Datum::Bool(m != *negated))
+        }
+        BExpr::Cat { func, args, ty } => {
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(eval(a, row, ctx, outer)?);
+            }
+            crate::syscat::call(*func, vals, ty, ctx)
         }
         BExpr::Func { func, args, ty } => {
             let mut vals = Vec::with_capacity(args.len());
@@ -717,6 +820,10 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
             let rows = run_sublink(plan, row, ctx, outer)?;
             match kind {
                 SubLinkKind::Exists => Ok(Datum::Bool(!rows.is_empty() != *negated)),
+                SubLinkKind::Array => {
+                    let elem = plan.columns[0].ty.clone();
+                    Ok(crate::types::ArrayVal::new(rows.iter().map(|r| r[0].clone()).collect(), &elem))
+                }
                 SubLinkKind::Scalar => {
                     if rows.len() > 1 {
                         return pg_err!(code::CARDINALITY_VIOLATION, "more than one row returned by a subquery used as an expression");
@@ -757,6 +864,126 @@ fn run_sublink(q: &Query, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> Pg
         ctx.cache.borrow_mut().insert(key, rows.clone());
     }
     Ok(rows)
+}
+
+/// Equality conjuncts of a join qual with one side reading only the left
+/// input and the other only the right: (left expr, right expr over the
+/// right row alone).
+fn hash_keys(q: &BExpr, lw: usize) -> Option<Vec<(BExpr, BExpr)>> {
+    fn conj<'a>(e: &'a BExpr, v: &mut Vec<&'a BExpr>) {
+        match e {
+            BExpr::And(a, b) => {
+                conj(a, v);
+                conj(b, v);
+            }
+            other => v.push(other),
+        }
+    }
+    let mut cs = Vec::new();
+    conj(q, &mut cs);
+    let side = |e: &BExpr| -> Option<bool> {
+        let cols = e.columns_used()?;
+        if cols.is_empty() {
+            None
+        } else if cols.iter().all(|&i| i < lw) {
+            Some(true)
+        } else if cols.iter().all(|&i| i >= lw) {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    let mut keys = Vec::new();
+    for c in cs {
+        if let BExpr::Cmp { op: CmpOp::Eq, left, right } = c {
+            match (side(left), side(right)) {
+                (Some(true), Some(false)) => keys.push(((**left).clone(), right.map_columns(&|i| i - lw))),
+                (Some(false), Some(true)) => keys.push(((**right).clone(), left.map_columns(&|i| i - lw))),
+                _ => {}
+            }
+        }
+    }
+    if keys.is_empty() { None } else { Some(keys) }
+}
+
+/// Hash join for inner and left joins: right rows are grouped by their key
+/// values; the full qual is still checked on every candidate pair.
+#[allow(clippy::too_many_arguments)]
+fn hash_join(
+    join: JoinType,
+    l: &[Row],
+    r: &[Row],
+    qual: &BExpr,
+    keys: &[(BExpr, BExpr)],
+    right_width: usize,
+    ctx: &ExecCtx,
+    outer: Option<&Outer>,
+) -> PgResult<Vec<Row>> {
+    let mut table: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
+    'rows: for (i, rr) in r.iter().enumerate() {
+        let mut k = Vec::with_capacity(keys.len());
+        for (_, re) in keys {
+            let v = eval(re, rr, ctx, outer)?;
+            if v.is_null() {
+                continue 'rows;
+            }
+            k.push(v);
+        }
+        table.entry(Key(k)).or_default().push(i);
+    }
+    let mut out = Vec::new();
+    for lr in l {
+        let mut k = Vec::with_capacity(keys.len());
+        let mut null = false;
+        for (le, _) in keys {
+            let v = eval(le, lr, ctx, outer)?;
+            null |= v.is_null();
+            k.push(v);
+        }
+        let mut matched = false;
+        if !null {
+            if let Some(ix) = table.get(&Key(k)) {
+                for &i in ix {
+                    let mut row = lr.clone();
+                    row.extend(r[i].iter().cloned());
+                    if eval(qual, &row, ctx, outer)? == Datum::Bool(true) {
+                        matched = true;
+                        out.push(row);
+                    }
+                }
+            }
+        }
+        if !matched && join == JoinType::Left {
+            let mut row = lr.clone();
+            row.extend(std::iter::repeat_n(Datum::Null, right_width));
+            out.push(row);
+        }
+    }
+    Ok(out)
+}
+
+/// POSIX regex match (textregexeq). PostgreSQL's ARE syntax is close to
+/// the regex crate's for the patterns clients use; compiled patterns are
+/// cached per thread.
+pub fn regex_match(s: &str, pattern: &str, case_insensitive: bool) -> PgResult<bool> {
+    thread_local! {
+        static CACHE: RefCell<HashMap<(String, bool), regex::Regex>> = RefCell::new(HashMap::new());
+    }
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let key = (pattern.to_string(), case_insensitive);
+        if !c.contains_key(&key) {
+            let re = regex::RegexBuilder::new(pattern)
+                .case_insensitive(case_insensitive)
+                .build()
+                .map_err(|e| PgError::new(code::INVALID_REGULAR_EXPRESSION, format!("invalid regular expression: {}", e.to_string().lines().last().unwrap_or("syntax error").trim())))?;
+            if c.len() > 256 {
+                c.clear();
+            }
+            c.insert(key.clone(), re);
+        }
+        Ok(c[&key].is_match(s))
+    })
 }
 
 pub fn int_range(ty: &DataType) -> PgError {

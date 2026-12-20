@@ -76,6 +76,11 @@ pub mod code {
     pub const AMBIGUOUS_FUNCTION: &str = "42725";
     pub const INVALID_COLUMN_REFERENCE: &str = "42P10";
     pub const UNDEFINED_SCHEMA: &str = "3F000";
+    pub const INTERNAL_ERROR: &str = "XX000";
+    pub const INVALID_REGULAR_EXPRESSION: &str = "2201B";
+    pub const INDETERMINATE_DATATYPE: &str = "42P18";
+    pub const WRONG_OBJECT_TYPE: &str = "42809";
+    pub const INSUFFICIENT_PRIVILEGE: &str = "42501";
 }
 
 #[macro_export]

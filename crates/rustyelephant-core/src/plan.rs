@@ -121,6 +121,8 @@ pub enum SubLinkKind {
     /// expr IN (subquery), with comparison already resolved
     Any,
     Scalar,
+    /// ARRAY(subquery)
+    Array,
 }
 
 /// An analyzed, typed expression.
@@ -150,6 +152,17 @@ pub enum BExpr {
     Cast { expr: Box<BExpr>, from: DataType, to: DataType, explicit: bool },
     Func { func: ScalarFunc, args: Vec<BExpr>, ty: DataType },
     SubLink { kind: SubLinkKind, plan: Box<Query>, test: Option<Box<BExpr>>, negated: bool },
+    /// ARRAY[a, b, ...]
+    ArrayCons { items: Vec<BExpr>, elem: DataType },
+    /// array[index]
+    Subscript { expr: Box<BExpr>, index: Box<BExpr> },
+    /// left op ANY/ALL (array)
+    ScalarArrayOp { op: CmpOp, left: Box<BExpr>, right: Box<BExpr>, all: bool },
+    /// POSIX regular expression match: ~ ~* !~ !~*
+    Regex { expr: Box<BExpr>, pattern: Box<BExpr>, case_insensitive: bool, negated: bool },
+    /// functions that need the catalog (pg_get_indexdef, format_type, ...)
+    /// and array functions
+    Cat { func: crate::syscat::CatFunc, args: Vec<BExpr>, ty: DataType },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -184,6 +197,10 @@ pub enum Plan {
     Sort { input: Box<Plan>, keys: Vec<SortKey> },
     Limit { input: Box<Plan>, limit: Option<BExpr>, offset: Option<BExpr> },
     SetOp { op: crate::ast::SetOp, all: bool, left: Box<Plan>, right: Box<Plan> },
+    /// precomputed rows (system catalog relations)
+    Values { rows: Vec<Vec<Datum>> },
+    /// set-returning function in FROM; arguments may reference outer rows
+    FunctionScan { func: crate::syscat::Srf, args: Vec<BExpr>, ordinality: bool },
     /// Keep only the first `width` columns (drop resjunk sort columns)
     Trim { input: Box<Plan>, width: usize },
     /// Scan of the table's primary-key tree restricted to key ranges
@@ -230,4 +247,79 @@ pub struct OutputColumn {
     /// source table oid / attnum for RowDescription, when it is a plain column
     pub table_oid: Option<u32>,
     pub attnum: Option<i16>,
+}
+
+impl BExpr {
+    /// Rebuild the expression bottom-up; `f` may replace a node (it sees each
+    /// node before its children; returning Some stops the descent there).
+    /// Subquery plans are not entered.
+    pub fn transform(&self, f: &mut dyn FnMut(&BExpr) -> Option<BExpr>) -> BExpr {
+        if let Some(r) = f(self) {
+            return r;
+        }
+        let mut t = |x: &BExpr| Box::new(x.transform(f));
+        match self {
+            BExpr::Const(_) | BExpr::Column(_) | BExpr::OuterColumn { .. } | BExpr::Param(_) => self.clone(),
+            BExpr::Arith { op, ty, left, right } => BExpr::Arith { op: *op, ty: ty.clone(), left: t(left), right: t(right) },
+            BExpr::Neg { ty, expr } => BExpr::Neg { ty: ty.clone(), expr: t(expr) },
+            BExpr::Cmp { op, left, right } => BExpr::Cmp { op: *op, left: t(left), right: t(right) },
+            BExpr::Concat(a, b) => BExpr::Concat(t(a), t(b)),
+            BExpr::And(a, b) => BExpr::And(t(a), t(b)),
+            BExpr::Or(a, b) => BExpr::Or(t(a), t(b)),
+            BExpr::Not(a) => BExpr::Not(t(a)),
+            BExpr::IsNull { expr, negated } => BExpr::IsNull { expr: t(expr), negated: *negated },
+            BExpr::IsBool { expr, value, negated } => BExpr::IsBool { expr: t(expr), value: *value, negated: *negated },
+            BExpr::IsDistinct { left, right, negated } => BExpr::IsDistinct { left: t(left), right: t(right), negated: *negated },
+            BExpr::InList { expr, list, negated } => {
+                let e2 = t(expr);
+                BExpr::InList { expr: e2, list: list.iter().map(|x| x.transform(f)).collect(), negated: *negated }
+            }
+            BExpr::Like { expr, pattern, case_insensitive, negated } => {
+                BExpr::Like { expr: t(expr), pattern: t(pattern), case_insensitive: *case_insensitive, negated: *negated }
+            }
+            BExpr::Case { whens, else_expr } => BExpr::Case {
+                whens: whens.iter().map(|(a, b)| (a.transform(f), b.transform(f))).collect(),
+                else_expr: else_expr.as_ref().map(|x| Box::new(x.transform(f))),
+            },
+            BExpr::Cast { expr, from, to, explicit } => BExpr::Cast { expr: t(expr), from: from.clone(), to: to.clone(), explicit: *explicit },
+            BExpr::Func { func, args, ty } => BExpr::Func { func: *func, args: args.iter().map(|x| x.transform(f)).collect(), ty: ty.clone() },
+            BExpr::Cat { func, args, ty } => BExpr::Cat { func: *func, args: args.iter().map(|x| x.transform(f)).collect(), ty: ty.clone() },
+            BExpr::ArrayCons { items, elem } => BExpr::ArrayCons { items: items.iter().map(|x| x.transform(f)).collect(), elem: elem.clone() },
+            BExpr::Subscript { expr, index } => BExpr::Subscript { expr: t(expr), index: t(index) },
+            BExpr::ScalarArrayOp { op, left, right, all } => BExpr::ScalarArrayOp { op: *op, left: t(left), right: t(right), all: *all },
+            BExpr::Regex { expr, pattern, case_insensitive, negated } => {
+                BExpr::Regex { expr: t(expr), pattern: t(pattern), case_insensitive: *case_insensitive, negated: *negated }
+            }
+            BExpr::SubLink { kind, plan, test, negated } => BExpr::SubLink {
+                kind: kind.clone(),
+                plan: plan.clone(),
+                test: test.as_ref().map(|x| Box::new(x.transform(f))),
+                negated: *negated,
+            },
+        }
+    }
+
+    /// Current-row columns the expression reads; None if it contains a
+    /// subquery (whose correlation is not tracked here).
+    pub fn columns_used(&self) -> Option<Vec<usize>> {
+        let mut cols = Vec::new();
+        let mut sub = false;
+        self.transform(&mut |e| {
+            match e {
+                BExpr::Column(i) => cols.push(*i),
+                BExpr::SubLink { .. } => sub = true,
+                _ => {}
+            }
+            None
+        });
+        if sub { None } else { Some(cols) }
+    }
+
+    /// Renumber current-row columns.
+    pub fn map_columns(&self, m: &dyn Fn(usize) -> usize) -> BExpr {
+        self.transform(&mut |e| match e {
+            BExpr::Column(i) => Some(BExpr::Column(m(*i))),
+            _ => None,
+        })
+    }
 }

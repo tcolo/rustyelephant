@@ -117,7 +117,12 @@ fn hint_from_type(t: &Option<Type>) -> Option<DataType> {
         Type::TIMESTAMP => DataType::Timestamp(None),
         Type::TIMESTAMPTZ => DataType::TimestampTz(None),
         Type::INTERVAL => DataType::Interval,
-        _ => return None,
+        Type::OID => DataType::Oid,
+        Type::NAME => DataType::Name,
+        ref other => match rustyelephant_core::syscat::type_by_oid(other.oid()) {
+            Some(t) => t,
+            None => return None,
+        },
     })
 }
 
@@ -192,6 +197,89 @@ impl ToSqlText for RawWire {
     }
 }
 
+/// Binary send format of any datum (the typsend functions).
+fn datum_send(d: &Datum) -> Option<Vec<u8>> {
+    Some(match d {
+        Datum::Null => return None,
+        Datum::Bool(v) => vec![*v as u8],
+        Datum::Int2(v) => v.to_be_bytes().to_vec(),
+        Datum::Int4(v) => v.to_be_bytes().to_vec(),
+        Datum::Int8(v) => v.to_be_bytes().to_vec(),
+        Datum::Float4(v) => v.to_be_bytes().to_vec(),
+        Datum::Float8(v) => v.to_be_bytes().to_vec(),
+        Datum::Text(v) => v.as_bytes().to_vec(),
+        Datum::Numeric(n) => {
+            let mut b = BytesMut::new();
+            NumericWire(n.clone()).to_sql(&Type::NUMERIC, &mut b).ok()?;
+            b.to_vec()
+        }
+        Datum::Oid(o) | Datum::Reg(o, _) => o.to_be_bytes().to_vec(),
+        Datum::Array(a) => {
+            // array_send: ndim, has-null flag, element type, dims, elements
+            let mut b = Vec::new();
+            let ndim: i32 = if a.items.is_empty() { 0 } else { 1 };
+            b.extend_from_slice(&ndim.to_be_bytes());
+            b.extend_from_slice(&(a.items.iter().any(|x| x.is_null()) as i32).to_be_bytes());
+            b.extend_from_slice(&a.elem_oid.to_be_bytes());
+            if ndim == 1 {
+                b.extend_from_slice(&(a.items.len() as i32).to_be_bytes());
+                b.extend_from_slice(&a.lower.to_be_bytes());
+            }
+            for it in &a.items {
+                match datum_send(it) {
+                    None => b.extend_from_slice(&(-1i32).to_be_bytes()),
+                    Some(v) => {
+                        b.extend_from_slice(&(v.len() as i32).to_be_bytes());
+                        b.extend_from_slice(&v);
+                    }
+                }
+            }
+            b
+        }
+        other => datetime_send(other)?,
+    })
+}
+
+/// array_recv for one-dimensional arrays of simple element types.
+fn array_recv(elem: &DataType, b: &[u8]) -> Option<Datum> {
+    let i32at = |i: usize| b.get(i..i + 4).map(|x| i32::from_be_bytes(x.try_into().unwrap()));
+    let ndim = i32at(0)?;
+    let mut items = Vec::new();
+    let mut lower = 1;
+    if ndim == 0 {
+        return Some(rustyelephant_core::types::ArrayVal::new(items, elem));
+    }
+    if ndim != 1 {
+        return None;
+    }
+    let n = i32at(12)? as usize;
+    lower = i32at(16).unwrap_or(lower);
+    let mut pos = 20;
+    for _ in 0..n {
+        let len = i32at(pos)?;
+        pos += 4;
+        if len < 0 {
+            items.push(Datum::Null);
+            continue;
+        }
+        let v = b.get(pos..pos + len as usize)?;
+        pos += len as usize;
+        items.push(match elem {
+            DataType::Bool => Datum::Bool(*v.first()? != 0),
+            DataType::Int2 => Datum::Int2(i16::from_be_bytes(v.try_into().ok()?)),
+            DataType::Int4 => Datum::Int4(i32::from_be_bytes(v.try_into().ok()?)),
+            DataType::Int8 => Datum::Int8(i64::from_be_bytes(v.try_into().ok()?)),
+            DataType::Float4 => Datum::Float4(f32::from_be_bytes(v.try_into().ok()?)),
+            DataType::Float8 => Datum::Float8(f64::from_be_bytes(v.try_into().ok()?)),
+            DataType::Oid => Datum::Oid(u32::from_be_bytes(v.try_into().ok()?)),
+            DataType::Numeric(_) => Datum::Numeric(numeric_recv(v)?),
+            t if t.is_string() => Datum::Text(String::from_utf8(v.to_vec()).ok()?),
+            t => datetime_recv(t, v)?,
+        });
+    }
+    Some(Datum::Array(std::sync::Arc::new(rustyelephant_core::types::ArrayVal { lower, items, elem_oid: elem.oid(), vector: false })))
+}
+
 /// date_send / time_send / timestamp_send / interval_send
 fn datetime_send(d: &Datum) -> Option<Vec<u8>> {
     Some(match d {
@@ -249,7 +337,12 @@ fn encode_rows(fields: Arc<Vec<FieldInfo>>, rows: Vec<Vec<Datum>>) -> PgWireResu
             let opts = f.format_options().clone();
             if f.format() == FieldFormat::Text {
                 // use rustyelephant's own output functions for exact PostgreSQL text output
-                encoder.encode_field_with_type_and_format(&d.to_text(), &ty, FieldFormat::Text, &opts)?;
+                // (arrays go out as raw bytes: pgwire would quote them again)
+                if let Datum::Array(_) = d {
+                    encoder.encode_field_with_type_and_format(&RawWire(d.to_text().unwrap_or_default().into_bytes()), &ty, FieldFormat::Text, &opts)?;
+                } else {
+                    encoder.encode_field_with_type_and_format(&d.to_text(), &ty, FieldFormat::Text, &opts)?;
+                }
                 continue;
             }
             match d {
@@ -262,7 +355,7 @@ fn encode_rows(fields: Arc<Vec<FieldInfo>>, rows: Vec<Vec<Datum>>) -> PgWireResu
                 Datum::Float8(v) => encoder.encode_field_with_type_and_format(v, &ty, FieldFormat::Binary, &opts)?,
                 Datum::Numeric(n) => encoder.encode_field_with_type_and_format(&NumericWire(n.clone()), &ty, FieldFormat::Binary, &opts)?,
                 Datum::Text(v) => encoder.encode_field_with_type_and_format(v, &ty, FieldFormat::Binary, &opts)?,
-                other => encoder.encode_field_with_type_and_format(&RawWire(datetime_send(other).unwrap_or_default()), &ty, FieldFormat::Binary, &opts)?,
+                other => encoder.encode_field_with_type_and_format(&RawWire(datum_send(other).unwrap_or_default()), &ty, FieldFormat::Binary, &opts)?,
             }
         }
         out.push(Ok(encoder.take_row()));
@@ -389,6 +482,13 @@ fn decode_params(portal: &Portal<Statement>, types: &[DataType]) -> PgWireResult
                 match portal.parameters.get(i).cloned().flatten() {
                     None => None,
                     Some(b) => Some(datetime_recv(&dt, &b).ok_or_else(|| user_error(PgError::new("22P03", "invalid binary date/time parameter")))?),
+                }
+            }
+            DataType::Oid if portal.parameter_format.format_for(i) == FieldFormat::Binary => portal.parameter::<u32>(i, &ty)?.map(Datum::Oid),
+            DataType::Array(ref e) if portal.parameter_format.format_for(i) == FieldFormat::Binary => {
+                match portal.parameters.get(i).cloned().flatten() {
+                    None => None,
+                    Some(b) => Some(array_recv(e, &b).ok_or_else(|| user_error(PgError::new("22P03", "invalid binary array parameter")))?),
                 }
             }
             DataType::Numeric(_) if portal.parameter_format.format_for(i) == FieldFormat::Binary => {

@@ -18,6 +18,7 @@ pub mod numeric;
 pub mod optimizer;
 pub mod parser;
 pub mod storage;
+pub mod syscat;
 pub mod plan;
 pub mod types;
 

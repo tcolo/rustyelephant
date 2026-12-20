@@ -35,6 +35,21 @@ pub fn parse(sql: &str) -> PgResult<Vec<Statement>> {
     Ok(stmts)
 }
 
+/// Parse a type name written as text, as regtypein / to_regtype do.
+pub fn parse_type_name(s: &str) -> PgResult<TypeName> {
+    let tokens = tokenize(s)?;
+    let mut p = Parser { toks: tokens, i: 0, sql: s };
+    let t = p.type_name()?;
+    if p.peek() != &Token::Eof {
+        return Err(p.syntax_error());
+    }
+    Ok(t)
+}
+
+pub fn is_reserved_keyword(w: &str) -> bool {
+    RESERVED.contains(&w)
+}
+
 struct Parser<'a> {
     toks: Vec<Spanned>,
     i: usize,
@@ -151,10 +166,12 @@ impl<'a> Parser<'a> {
         let first = self.ident()?;
         if self.eat(&Token::Dot) {
             let second = self.label()?;
-            if first != "public" {
-                return Err(PgError::new(code::UNDEFINED_TABLE, format!("schema \"{first}\" does not exist")));
-            }
-            return Ok(second);
+            return match first.as_str() {
+                "public" => Ok(second),
+                // system schemas keep their prefix; the binder resolves them
+                "pg_catalog" | "information_schema" => Ok(format!("{first}.{second}")),
+                _ => Err(PgError::new(code::UNDEFINED_TABLE, format!("schema \"{first}\" does not exist"))),
+            };
         }
         Ok(first)
     }
@@ -231,6 +248,23 @@ impl<'a> Parser<'a> {
                 }
                 "show" => {
                     self.next();
+                    // multi-word forms of SHOW (gram.y VariableShowStmt)
+                    if self.is_kw("transaction") && self.is_kw_at(1, "isolation") && self.is_kw_at(2, "level") {
+                        self.next();
+                        self.next();
+                        self.next();
+                        return Ok(Statement::Show { name: "transaction_isolation".into() });
+                    }
+                    if self.is_kw("time") && self.is_kw_at(1, "zone") {
+                        self.next();
+                        self.next();
+                        return Ok(Statement::Show { name: "timezone".into() });
+                    }
+                    if self.is_kw("session") && self.is_kw_at(1, "authorization") {
+                        self.next();
+                        self.next();
+                        return Ok(Statement::Show { name: "session_authorization".into() });
+                    }
                     let mut name = self.label()?;
                     while self.eat(&Token::Dot) {
                         name.push('.');
@@ -402,7 +436,18 @@ impl<'a> Parser<'a> {
 
     /// Typename, incl. multi-word names and (n) modifiers.
     fn type_name(&mut self) -> PgResult<TypeName> {
-        let first = self.label()?;
+        let quoted_char = matches!(self.peek(), Token::QuotedIdent(q) if q == "char");
+        let mut first = self.label()?;
+        if quoted_char {
+            first = "\"char\"".into();
+        }
+        if first == "pg_catalog" && self.eat(&Token::Dot) {
+            let quoted_char = matches!(self.peek(), Token::QuotedIdent(q) if q == "char");
+            first = self.label()?;
+            if quoted_char {
+                first = "\"char\"".into();
+            }
+        }
         let name: String = match first.as_str() {
             "double" => {
                 self.expect_kw("precision")?;
@@ -449,8 +494,22 @@ impl<'a> Parser<'a> {
             // field qualifiers on a type name are accepted and ignored here
             self.interval_qualifier();
         }
-        if self.eat(&Token::LBracket) {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "array types are not implemented yet"));
+        let mut dims = 0;
+        while self.eat(&Token::LBracket) {
+            if let Token::Integer(_) = self.peek() {
+                self.next();
+            }
+            self.expect(&Token::RBracket)?;
+            dims += 1;
+        }
+        if self.eat_kw("array") {
+            dims += 1;
+        }
+        if dims > 1 {
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "multidimensional arrays are not implemented yet"));
+        }
+        if dims == 1 {
+            name.push_str("[]");
         }
         Ok(TypeName { name, typmod, scale })
     }
@@ -920,6 +979,28 @@ impl<'a> Parser<'a> {
         }
         self.eat_kw("only");
         let name = self.qualified_name()?;
+        if self.peek() == &Token::LParen {
+            self.next();
+            let mut args = Vec::new();
+            if self.peek() != &Token::RParen {
+                args.push(self.expr()?);
+                while self.eat(&Token::Comma) {
+                    args.push(self.expr()?);
+                }
+            }
+            self.expect(&Token::RParen)?;
+            let ordinality = if self.is_kw("with") && self.is_kw_at(1, "ordinality") {
+                self.next();
+                self.next();
+                true
+            } else {
+                false
+            };
+            let alias = self.opt_alias()?;
+            let col_aliases = if alias.is_some() { self.opt_col_aliases()? } else { vec![] };
+            let name = name.strip_prefix("pg_catalog.").unwrap_or(&name).to_string();
+            return Ok(FromItem::Function { name, args, alias, col_aliases, ordinality });
+        }
         let alias = self.opt_alias()?;
         let col_aliases = if alias.is_some() { self.opt_col_aliases()? } else { vec![] };
         Ok(FromItem::Table { name, alias, col_aliases })
@@ -962,6 +1043,8 @@ impl<'a> Parser<'a> {
                 "or" => Some((Prec::Or, Infix::Or)),
                 "at" if self.is_kw_at(1, "time") && self.is_kw_at(2, "zone") => Some((Prec::At, Infix::AtTimeZone)),
                 "and" => Some((Prec::And, Infix::And)),
+                "operator" if self.peek_at(1) == &Token::LParen => Some((Prec::Other, Infix::Operator)),
+                "collate" => Some((Prec::Collate, Infix::Collate)),
                 "is" | "isnull" | "notnull" => Some((Prec::Is, Infix::Is)),
                 "between" | "in" | "like" | "ilike" => Some((Prec::Like, Infix::Special)),
                 "not" if matches!(self.peek_at(1), Token::Word(n) if ["between", "in", "like", "ilike"].contains(&n.as_str())) => {
@@ -991,23 +1074,37 @@ impl<'a> Parser<'a> {
                 let right = self.expr_prec(prec.next())?;
                 Ok(Expr::BinaryOp { op, left: Box::new(left), right: Box::new(right) })
             }
+            Infix::Operator => {
+                // OPERATOR(pg_catalog.~): an explicitly qualified operator
+                self.next();
+                self.expect(&Token::LParen)?;
+                if let Token::Word(w) = self.peek().clone() {
+                    if w != "pg_catalog" {
+                        return Err(PgError::new(code::UNDEFINED_TABLE, format!("schema \"{w}\" does not exist")));
+                    }
+                    self.next();
+                    self.expect(&Token::Dot)?;
+                }
+                let Token::Op(op) = self.next() else { return Err(self.syntax_error()) };
+                self.expect(&Token::RParen)?;
+                self.binary_rhs(left, op, prec)
+            }
+            Infix::Collate => {
+                self.next();
+                let mut name = self.label()?;
+                if self.eat(&Token::Dot) {
+                    if name != "pg_catalog" {
+                        return Err(PgError::new(code::UNDEFINED_TABLE, format!("schema \"{name}\" does not exist")));
+                    }
+                    name = self.label()?;
+                }
+                Ok(Expr::Collate { expr: Box::new(left), collation: name })
+            }
             Infix::Bin => {
                 let Token::Op(op) = self.next() else { unreachable!() };
-                // comparisons are %nonassoc: a < b < c is an error
-                let right = self.expr_prec(prec.next())?;
-                if prec == Prec::Cmp && matches!(self.infix_info(), Some((Prec::Cmp, _))) {
-                    return Err(self.syntax_error());
-                }
-                match op.as_str() {
-                    "~~" | "!~~" | "~~*" | "!~~*" => Ok(Expr::Like {
-                        expr: Box::new(left),
-                        pattern: Box::new(right),
-                        case_insensitive: op.ends_with('*'),
-                        negated: op.starts_with('!'),
-                    }),
-                    _ => Ok(Expr::BinaryOp { op, left: Box::new(left), right: Box::new(right) }),
-                }
+                self.binary_rhs(left, op, prec)
             }
+
             Infix::AtTimeZone => {
                 self.next();
                 self.next();
@@ -1083,6 +1180,51 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Right operand of a binary operator, including op ANY/ALL (...).
+    fn binary_rhs(&mut self, left: Expr, op: String, prec: Prec) -> PgResult<Expr> {
+        if (self.is_kw("any") || self.is_kw("some") || self.is_kw("all")) && self.peek_at(1) == &Token::LParen {
+            let all = self.is_kw("all");
+            self.next();
+            self.next();
+            if self.is_kw("select") || self.is_kw("values") {
+                let q = self.select_stmt()?;
+                self.expect(&Token::RParen)?;
+                return Ok(Expr::AnyAllSubquery { op, left: Box::new(left), query: Box::new(q), all });
+            }
+            let right = self.expr()?;
+            self.expect(&Token::RParen)?;
+            return Ok(Expr::AnyAll { op, left: Box::new(left), right: Box::new(right), all });
+        }
+        // comparisons are %nonassoc: a < b < c is an error
+        let right = self.expr_prec(prec.next())?;
+        if prec == Prec::Cmp && matches!(self.infix_info(), Some((Prec::Cmp, _))) {
+            return Err(self.syntax_error());
+        }
+        match op.as_str() {
+            "~~" | "!~~" | "~~*" | "!~~*" => Ok(Expr::Like {
+                expr: Box::new(left),
+                pattern: Box::new(right),
+                case_insensitive: op.ends_with('*'),
+                negated: op.starts_with('!'),
+            }),
+            _ => Ok(Expr::BinaryOp { op, left: Box::new(left), right: Box::new(right) }),
+        }
+    }
+
+    /// Subscripts after a primary expression: a[1], f(x)[2]
+    fn subscripts(&mut self, mut e: Expr) -> PgResult<Expr> {
+        while self.peek() == &Token::LBracket {
+            self.next();
+            let index = self.expr()?;
+            if self.is_op(":") {
+                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "array slices are not implemented yet"));
+            }
+            self.expect(&Token::RBracket)?;
+            e = Expr::Subscript { expr: Box::new(e), index: Box::new(index) };
+        }
+        Ok(e)
+    }
+
     fn unary(&mut self) -> PgResult<Expr> {
         if self.is_op("-") || self.is_op("+") {
             let Token::Op(op) = self.next() else { unreachable!() };
@@ -1098,7 +1240,8 @@ impl<'a> Parser<'a> {
             }
             return Ok(Expr::UnaryOp { op, expr: Box::new(e) });
         }
-        self.primary()
+        let e = self.primary()?;
+        self.subscripts(e)
     }
 
     fn primary(&mut self) -> PgResult<Expr> {
@@ -1155,6 +1298,29 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Literal(Literal::Bool(false)))
             }
             "case" => self.case_expr(),
+            "array" if matches!(self.peek_at(1), Token::LBracket | Token::LParen) => {
+                self.next();
+                if self.eat(&Token::LParen) {
+                    let q = self.select_stmt()?;
+                    self.expect(&Token::RParen)?;
+                    return Ok(Expr::ArraySubquery(Box::new(q)));
+                }
+                self.expect(&Token::LBracket)?;
+                let mut items = Vec::new();
+                if self.peek() != &Token::RBracket {
+                    loop {
+                        if self.peek() == &Token::LBracket {
+                            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "multidimensional arrays are not implemented yet"));
+                        }
+                        items.push(self.expr()?);
+                        if !self.eat(&Token::Comma) {
+                            break;
+                        }
+                    }
+                }
+                self.expect(&Token::RBracket)?;
+                Ok(Expr::Array(items))
+            }
             "cast" => {
                 self.next();
                 self.expect(&Token::LParen)?;
@@ -1330,6 +1496,7 @@ enum Prec {
     Mul,
     Exp,
     At,
+    Collate,
     Unary,
     Cast,
 }
@@ -1348,7 +1515,8 @@ impl Prec {
             Add => Mul,
             Mul => Exp,
             Exp => At,
-            At => Unary,
+            At => Collate,
+            Collate => Unary,
             Unary => Cast,
             Cast => Cast,
         }
@@ -1364,6 +1532,8 @@ enum Infix {
     Cast,
     Is,
     Special,
+    Operator,
+    Collate,
 }
 
 fn empty_select() -> SelectStmt {

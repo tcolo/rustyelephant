@@ -87,7 +87,8 @@ pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
                 Some(j) => BExpr::And(Box::new(j), Box::new(qual)),
                 None => qual,
             };
-            index_join(Plan::NestLoop { join, left, right, qual: Some(qual), left_width, right_width }, cat)
+            let p = push_down(Plan::NestLoop { join, left, right, qual: Some(qual), left_width, right_width }, cat, s);
+            index_join(p, cat)
         }
         Plan::Filter { input, qual } => {
             if let Plan::SeqScan { table } = &*input {
@@ -99,7 +100,7 @@ pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
             }
             Plan::Filter { input, qual }
         }
-        p @ Plan::NestLoop { .. } => index_join(p, cat),
+        p @ Plan::NestLoop { .. } => index_join(push_down(p, cat, s), cat),
         other => other,
     }
 }
@@ -133,8 +134,43 @@ fn expr(e: BExpr, cat: &Catalog, s: &Settings) -> BExpr {
         },
         BExpr::Cast { expr: x, from, to, explicit } => BExpr::Cast { expr: r(x), from, to, explicit },
         BExpr::Func { func, args, ty } => BExpr::Func { func, args: args.into_iter().map(|y| expr(y, cat, s)).collect(), ty },
+        BExpr::Cat { func, args, ty } => BExpr::Cat { func, args: args.into_iter().map(|y| expr(y, cat, s)).collect(), ty },
+        BExpr::ArrayCons { items, elem } => BExpr::ArrayCons { items: items.into_iter().map(|y| expr(y, cat, s)).collect(), elem },
+        BExpr::Subscript { expr: x, index } => BExpr::Subscript { expr: r(x), index: r(index) },
+        BExpr::ScalarArrayOp { op, left, right, all } => BExpr::ScalarArrayOp { op, left: r(left), right: r(right), all },
+        BExpr::Regex { expr: x, pattern, case_insensitive, negated } => BExpr::Regex { expr: r(x), pattern: r(pattern), case_insensitive, negated },
         other => other,
     }
+}
+
+/// Push conjuncts of an inner join's qual that read only one side down to
+/// that side (as a Filter, which is optimized again there). Joins of
+/// catalog relations depend on this: psql's queries list several relations
+/// in FROM and put every condition in WHERE.
+fn push_down(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
+    let Plan::NestLoop { join: JoinType::Inner, left, right, qual: Some(qual), left_width, right_width } = p else { return p };
+    let mut keep = Vec::new();
+    let (mut lq, mut rq) = (Vec::new(), Vec::new());
+    for c in conjuncts(&qual) {
+        match c.columns_used() {
+            Some(cols) if !cols.is_empty() && cols.iter().all(|&i| i < left_width) => lq.push(c.clone()),
+            Some(cols) if !cols.is_empty() && cols.iter().all(|&i| i >= left_width) => rq.push(c.map_columns(&|i| i - left_width)),
+            _ => keep.push(c.clone()),
+        }
+    }
+    if lq.is_empty() && rq.is_empty() {
+        return Plan::NestLoop { join: JoinType::Inner, left, right, qual: Some(qual), left_width, right_width };
+    }
+    let and_all = |v: Vec<BExpr>| v.into_iter().reduce(|a, b| BExpr::And(Box::new(a), Box::new(b)));
+    let left = match and_all(lq) {
+        Some(q) => Box::new(optimize(Plan::Filter { input: left, qual: q }, cat, s)),
+        None => left,
+    };
+    let right = match and_all(rq) {
+        Some(q) => Box::new(optimize(Plan::Filter { input: right, qual: q }, cat, s)),
+        None => right,
+    };
+    Plan::NestLoop { join: JoinType::Inner, left, right, qual: and_all(keep), left_width, right_width }
 }
 
 fn volatile(f: ScalarFunc) -> bool {
@@ -395,6 +431,8 @@ fn detail(out: &mut Vec<String>, depth: usize, s: &str) {
 fn walk(p: &Plan, d: usize, out: &mut Vec<String>) {
     match p {
         Plan::Result => line(out, d, "Result".into()),
+        Plan::Values { .. } => line(out, d, "Values Scan".into()),
+        Plan::FunctionScan { func, .. } => line(out, d, format!("Function Scan on {}", format!("{func:?}").to_lowercase())),
         Plan::SeqScan { table } => line(out, d, format!("Seq Scan on {table}")),
         Plan::IndexScan { table, index, ranges } => {
             line(out, d, format!("Index Scan using {index} on {table}"));
