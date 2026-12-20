@@ -1,0 +1,352 @@
+use super::*;
+use crate::types::Datum;
+use std::sync::Arc;
+
+fn k(i: i64) -> Key {
+    vec![Datum::Int8(i)]
+}
+fn row(i: i64, s: &str) -> Row {
+    vec![Datum::Int8(i), Datum::Text(s.into())]
+}
+fn tmpdir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("re-storage-{}-{}", name, std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    d
+}
+fn mem() -> Storage {
+    Storage::open(None, Options::default()).unwrap()
+}
+fn setup(s: &Storage, tree: TreeId) {
+    let mut t = s.begin();
+    s.create_tree(&mut t, tree).unwrap();
+    s.commit(t).unwrap();
+}
+fn values(s: &Storage, txn: &Txn, tree: TreeId) -> Vec<(i64, String)> {
+    s.scan(txn, tree)
+        .unwrap()
+        .into_iter()
+        .map(|(_, r)| (r[0].as_i64().unwrap(), r[1].to_text().unwrap()))
+        .collect()
+}
+
+#[test]
+fn snapshot_isolation_and_undo_chain() {
+    let s = mem();
+    setup(&s, 100);
+    let mut w = s.begin();
+    s.write(&mut w, 100, k(1), WriteMode::Insert, Some(row(1, "v1"))).unwrap();
+    s.commit(w).unwrap();
+
+    let reader = s.begin(); // sees v1
+    let mut w = s.begin();
+    s.write(&mut w, 100, k(1), WriteMode::Update, Some(row(1, "v2"))).unwrap();
+    s.write(&mut w, 100, k(2), WriteMode::Insert, Some(row(2, "new"))).unwrap();
+    // uncommitted changes are invisible to others, visible to the writer
+    assert_eq!(values(&s, &reader, 100), vec![(1, "v1".into())]);
+    assert_eq!(values(&s, &w, 100), vec![(1, "v2".into()), (2, "new".into())]);
+    s.commit(w).unwrap();
+    // the old snapshot still reads v1 through the undo chain
+    assert_eq!(values(&s, &reader, 100), vec![(1, "v1".into())]);
+    s.commit(reader).unwrap();
+    let fresh = s.begin();
+    assert_eq!(values(&s, &fresh, 100), vec![(1, "v2".into()), (2, "new".into())]);
+    s.commit(fresh).unwrap();
+    // undo is reclaimed once no snapshot needs it
+    assert_eq!(s.stats().undo_records, 0);
+}
+
+#[test]
+fn rollback_and_savepoint() {
+    let s = mem();
+    setup(&s, 100);
+    let mut w = s.begin();
+    s.write(&mut w, 100, k(1), WriteMode::Insert, Some(row(1, "a"))).unwrap();
+    s.commit(w).unwrap();
+    let mut w = s.begin();
+    s.write(&mut w, 100, k(1), WriteMode::Update, Some(row(1, "b"))).unwrap();
+    let m = s.mark(&w);
+    s.write(&mut w, 100, k(1), WriteMode::Delete, None).unwrap();
+    s.write(&mut w, 100, k(5), WriteMode::Insert, Some(row(5, "x"))).unwrap();
+    s.rollback_to(&mut w, m).unwrap();
+    assert_eq!(values(&s, &w, 100), vec![(1, "b".into())]);
+    s.abort(w).unwrap();
+    let r = s.begin();
+    assert_eq!(values(&s, &r, 100), vec![(1, "a".into())]);
+}
+
+#[test]
+fn duplicate_and_not_found() {
+    let s = mem();
+    setup(&s, 100);
+    let mut w = s.begin();
+    assert_eq!(s.write(&mut w, 100, k(1), WriteMode::Insert, Some(row(1, "a"))).unwrap(), Write::Done);
+    assert_eq!(s.write(&mut w, 100, k(1), WriteMode::Insert, Some(row(1, "a"))).unwrap(), Write::Duplicate);
+    assert_eq!(s.write(&mut w, 100, k(9), WriteMode::Update, Some(row(9, "a"))).unwrap(), Write::NotFound);
+    s.write(&mut w, 100, k(1), WriteMode::Delete, None).unwrap();
+    // re-insert after own delete
+    assert_eq!(s.write(&mut w, 100, k(1), WriteMode::Insert, Some(row(1, "again"))).unwrap(), Write::Done);
+    s.commit(w).unwrap();
+}
+
+#[test]
+fn row_lock_wait_then_serialization_failure() {
+    let s = Arc::new(mem());
+    setup(&s, 100);
+    let mut w = s.begin();
+    s.write(&mut w, 100, k(1), WriteMode::Insert, Some(row(1, "a"))).unwrap();
+    s.commit(w).unwrap();
+
+    let mut a = s.begin();
+    let mut b = s.begin();
+    s.write(&mut a, 100, k(1), WriteMode::Update, Some(row(1, "A"))).unwrap();
+    let e = s.write(&mut b, 100, k(1), WriteMode::Update, Some(row(1, "B"))).unwrap_err();
+    assert_eq!(e.sqlstate, WAIT_SQLSTATE);
+    let s2 = s.clone();
+    let h = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        s2.commit(a).unwrap();
+    });
+    s.wait(&mut b).unwrap(); // blocks until A commits
+    h.join().unwrap();
+    let e = s.write(&mut b, 100, k(1), WriteMode::Update, Some(row(1, "B"))).unwrap_err();
+    assert_eq!(e.sqlstate, "40001");
+    s.abort(b).unwrap();
+}
+
+#[test]
+fn wait_then_success_when_holder_aborts() {
+    let s = Arc::new(mem());
+    setup(&s, 100);
+    let mut a = s.begin();
+    let mut b = s.begin();
+    s.write(&mut a, 100, k(7), WriteMode::Insert, Some(row(7, "A"))).unwrap();
+    assert!(s.write(&mut b, 100, k(7), WriteMode::Insert, Some(row(7, "B"))).is_err());
+    let s2 = s.clone();
+    let h = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        s2.abort(a).unwrap();
+    });
+    s.wait(&mut b).unwrap();
+    h.join().unwrap();
+    assert_eq!(s.write(&mut b, 100, k(7), WriteMode::Insert, Some(row(7, "B"))).unwrap(), Write::Done);
+    s.commit(b).unwrap();
+}
+
+#[test]
+fn deadlock_detected() {
+    let s = Arc::new(mem());
+    setup(&s, 100);
+    let mut w = s.begin();
+    s.write(&mut w, 100, k(1), WriteMode::Insert, Some(row(1, "a"))).unwrap();
+    s.write(&mut w, 100, k(2), WriteMode::Insert, Some(row(2, "b"))).unwrap();
+    s.commit(w).unwrap();
+    let mut a = s.begin();
+    let mut b = s.begin();
+    s.write(&mut a, 100, k(1), WriteMode::Update, Some(row(1, "a2"))).unwrap();
+    s.write(&mut b, 100, k(2), WriteMode::Update, Some(row(2, "b2"))).unwrap();
+    assert!(s.write(&mut a, 100, k(2), WriteMode::Update, Some(row(2, "x"))).is_err());
+    let s2 = s.clone();
+    let h = std::thread::spawn(move || {
+        let r = s2.wait(&mut a); // a waits for b
+        (r, a)
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(s.write(&mut b, 100, k(1), WriteMode::Update, Some(row(1, "y"))).is_err());
+    let e = s.wait(&mut b).unwrap_err(); // b would wait for a: cycle
+    assert_eq!(e.sqlstate, "40P01");
+    s.abort(b).unwrap();
+    let (r, a) = h.join().unwrap();
+    r.unwrap();
+    s.commit(a).unwrap();
+}
+
+#[test]
+fn recovery_from_wal_without_checkpoint() {
+    let dir = tmpdir("wal");
+    {
+        let s = Storage::open(Some(&dir), Options::default()).unwrap();
+        setup(&s, 200);
+        let mut w = s.begin();
+        for i in 0..500 {
+            s.write(&mut w, 200, k(i), WriteMode::Insert, Some(row(i, &format!("row{i}")))).unwrap();
+        }
+        s.commit(w).unwrap();
+        let mut w = s.begin();
+        s.write(&mut w, 200, k(3), WriteMode::Delete, None).unwrap();
+        s.write(&mut w, 200, k(4), WriteMode::Update, Some(row(4, "changed"))).unwrap();
+        s.commit(w).unwrap();
+        // uncommitted work must not survive
+        let mut w = s.begin();
+        s.write(&mut w, 200, k(1000), WriteMode::Insert, Some(row(1000, "lost"))).unwrap();
+        std::mem::forget(w);
+        assert_eq!(s.nextval(200, 0), 1);
+        assert_eq!(s.nextval(200, 0), 2);
+        // simulated crash: no checkpoint, no clean shutdown
+    }
+    let s = Storage::open(Some(&dir), Options::default()).unwrap();
+    let r = s.begin();
+    let v = values(&s, &r, 200);
+    assert_eq!(v.len(), 499);
+    assert!(v.iter().all(|(i, _)| *i != 3 && *i != 1000));
+    assert_eq!(v.iter().find(|(i, _)| *i == 4).unwrap().1, "changed");
+    s.commit(r).unwrap();
+    assert_eq!(s.nextval(200, 0), 3, "sequence survives a crash");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn checkpoint_copy_on_write_and_reload() {
+    let dir = tmpdir("cow");
+    let s = Storage::open(Some(&dir), Options::default()).unwrap();
+    setup(&s, 300);
+    let mut w = s.begin();
+    for i in 0..3000 {
+        s.write(&mut w, 300, k(i), WriteMode::Insert, Some(row(i, &"p".repeat(40)))).unwrap();
+    }
+    s.commit(w).unwrap();
+    s.checkpoint().unwrap();
+    let used1 = s.lock().bt.trees[&300].file.used.clone();
+    assert!(used1.len() > 10);
+
+    // modify a few rows; the next image must not overwrite blocks of the current one
+    let mut w = s.begin();
+    for i in [5, 1500, 2999] {
+        s.write(&mut w, 300, k(i), WriteMode::Update, Some(row(i, "updated"))).unwrap();
+    }
+    s.commit(w).unwrap();
+    let in_progress = {
+        let mut t = s.begin();
+        s.write(&mut t, 300, k(10), WriteMode::Update, Some(row(10, "uncommitted"))).unwrap();
+        t
+    };
+    s.checkpoint().unwrap();
+    let (allocated, used2) = {
+        let g = s.lock();
+        let f = &g.bt.trees[&300].file;
+        (f.used.difference(&used1).copied().collect::<Vec<_>>(), f.used.clone())
+    };
+    assert!(!allocated.is_empty());
+    assert!(allocated.iter().all(|b| !used1.contains(b)), "copy-on-write: new blocks only");
+    assert!(used2.len() as f64 <= used1.len() as f64 * 1.1, "unchanged pages keep their blocks");
+    s.abort(in_progress).unwrap();
+    drop(s);
+
+    // the image holds committed data only, and loads lazily via dual pointers
+    let s = Storage::open(Some(&dir), Options::default()).unwrap();
+    assert!(s.stats().pages_in_memory < 5, "pages load on demand");
+    let r = s.begin();
+    assert_eq!(s.get(&r, 300, &k(1500)).unwrap().unwrap()[1], Datum::Text("updated".into()));
+    assert_eq!(s.get(&r, 300, &k(10)).unwrap().unwrap()[1], Datum::Text("p".repeat(40)));
+    assert_eq!(s.scan(&r, 300).unwrap().len(), 3000);
+    s.commit(r).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn eviction_keeps_memory_bounded() {
+    let dir = tmpdir("evict");
+    let opts = Options { max_pages: 20, ..Options::default() };
+    let s = Storage::open(Some(&dir), opts).unwrap();
+    setup(&s, 400);
+    for batch in 0..10 {
+        let mut w = s.begin();
+        for i in 0..1000 {
+            let key = batch * 1000 + i;
+            s.write(&mut w, 400, k(key), WriteMode::Insert, Some(row(key, &"e".repeat(60)))).unwrap();
+        }
+        s.commit(w).unwrap();
+    }
+    s.checkpoint().unwrap();
+    assert!(s.stats().pages_in_memory <= 40, "clean pages evicted, got {}", s.stats().pages_in_memory);
+    let r = s.begin();
+    assert_eq!(s.get(&r, 400, &k(4321)).unwrap().unwrap()[0], Datum::Int8(4321));
+    assert_eq!(s.scan(&r, 400).unwrap().len(), 10000);
+    s.commit(r).unwrap();
+    assert!(s.stats().pages_loaded > 0);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn drop_tree_is_transactional() {
+    let dir = tmpdir("drop");
+    let s = Storage::open(Some(&dir), Options::default()).unwrap();
+    setup(&s, 500);
+    let mut t = s.begin();
+    s.drop_tree(&mut t, 500);
+    s.abort(t).unwrap();
+    assert!(s.lock().bt.has_tree(500));
+    let mut t = s.begin();
+    s.drop_tree(&mut t, 500);
+    s.commit(t).unwrap();
+    s.checkpoint().unwrap();
+    assert!(!s.lock().bt.has_tree(500));
+    assert!(!dir.join("trees").join("500.data").exists());
+    drop(s);
+    let s = Storage::open(Some(&dir), Options::default()).unwrap();
+    assert!(!s.lock().bt.has_tree(500));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn randomized_against_model_with_restarts() {
+    let dir = tmpdir("random");
+    let mut model: std::collections::BTreeMap<i64, String> = Default::default();
+    let mut x: u64 = 42;
+    let mut rnd = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    {
+        let s = Storage::open(Some(&dir), Options { max_pages: 30, ..Options::default() }).unwrap();
+        setup(&s, 600);
+    }
+    for round in 0..6 {
+        let s = Storage::open(Some(&dir), Options { max_pages: 30, ..Options::default() }).unwrap();
+        for _ in 0..20 {
+            let mut t = s.begin();
+            let mut local = model.clone();
+            for _ in 0..100 {
+                let key = (rnd() % 3000) as i64;
+                let v = format!("{round}-{}", rnd() % 1000);
+                match rnd() % 3 {
+                    0 => {
+                        if s.write(&mut t, 600, k(key), WriteMode::Insert, Some(row(key, &v))).unwrap() == Write::Done {
+                            local.insert(key, v);
+                        }
+                    }
+                    1 => {
+                        if s.write(&mut t, 600, k(key), WriteMode::Update, Some(row(key, &v))).unwrap() == Write::Done {
+                            local.insert(key, v);
+                        }
+                    }
+                    _ => {
+                        if s.write(&mut t, 600, k(key), WriteMode::Delete, None).unwrap() == Write::Done {
+                            local.remove(&key);
+                        }
+                    }
+                }
+            }
+            if rnd() % 4 == 0 {
+                s.abort(t).unwrap();
+            } else {
+                s.commit(t).unwrap();
+                model = local;
+            }
+            if rnd() % 7 == 0 {
+                s.checkpoint().unwrap();
+            }
+        }
+        let r = s.begin();
+        let got: Vec<(i64, String)> = values(&s, &r, 600);
+        let want: Vec<(i64, String)> = model.iter().map(|(a, b)| (*a, b.clone())).collect();
+        assert_eq!(got, want, "round {round}");
+        s.commit(r).unwrap();
+        // crash: drop without checkpoint every other round
+        if round % 2 == 0 {
+            s.checkpoint().unwrap();
+        }
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}

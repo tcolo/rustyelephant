@@ -253,7 +253,11 @@ impl SimpleQueryHandler for Backend {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let sess = self.session(client);
-        let results = sess.0.lock().unwrap().execute_sql(query);
+        let q = query.to_string();
+        // statements may block on row locks: run them off the async workers
+        let results = tokio::task::spawn_blocking(move || sess.0.lock().unwrap().execute_sql(&q))
+            .await
+            .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
         let mut out = Vec::new();
         for r in results {
             match r {
@@ -341,18 +345,23 @@ impl ExtendedQueryHandler for Backend {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let sess = self.session(client);
-        let stmt = &portal.statement.statement;
+        let stmt = portal.statement.statement.clone();
         let hints: Vec<Option<DataType>> = portal.statement.parameter_types.iter().map(hint_from_type).collect();
-        let result = {
-            let mut s = sess.0.lock().unwrap();
-            let types = match s.describe(stmt, &hints) {
+        let types = {
+            let (s2, st, h) = (sess.clone(), stmt.clone(), hints.clone());
+            match tokio::task::spawn_blocking(move || s2.0.lock().unwrap().describe(&st, &h))
+                .await
+                .map_err(|e| PgWireError::ApiError(Box::new(e)))?
+            {
                 Ok((t, _)) => t,
                 Err(e) => return Ok(Response::Error(Box::new(to_wire_error(e)))),
-            };
-            let params = decode_params(portal, &types)?;
-            let hints: Vec<Option<DataType>> = types.into_iter().map(Some).collect();
-            s.execute_stmt(stmt, &params, &hints)
+            }
         };
+        let params = decode_params(portal, &types)?;
+        let hints: Vec<Option<DataType>> = types.into_iter().map(Some).collect();
+        let result = tokio::task::spawn_blocking(move || sess.0.lock().unwrap().execute_stmt(&stmt, &params, &hints))
+            .await
+            .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
         match result {
             Ok(r) => {
                 send_notices(client, &r.notices).await?;
@@ -407,16 +416,34 @@ impl PgWireServerHandlers for Factory {
     }
 }
 
-fn parse_args() -> (String, u16) {
-    let mut host = "127.0.0.1".to_string();
-    let mut port = 5432u16;
+struct Args {
+    host: String,
+    port: u16,
+    data: Option<std::path::PathBuf>,
+    checkpoint_secs: u64,
+    max_pages: usize,
+}
+
+fn parse_args() -> Args {
+    let mut a = Args { host: "127.0.0.1".into(), port: 5432, data: Some("data".into()), checkpoint_secs: 60, max_pages: 65536 };
     let mut args = std::env::args().skip(1);
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "-h" | "--host" => host = args.next().expect("missing value for --host"),
-            "-p" | "--port" => port = args.next().and_then(|p| p.parse().ok()).expect("invalid --port"),
+    while let Some(x) = args.next() {
+        let mut val = |name: &str| args.next().unwrap_or_else(|| {
+            eprintln!("missing value for {name}");
+            std::process::exit(2)
+        });
+        match x.as_str() {
+            "-h" | "--host" => a.host = val("--host"),
+            "-p" | "--port" => a.port = val("--port").parse().expect("invalid --port"),
+            "-D" | "--data" => a.data = Some(val("--data").into()),
+            "--in-memory" => a.data = None,
+            "--checkpoint-timeout" => a.checkpoint_secs = val("--checkpoint-timeout").parse().expect("seconds"),
+            "--max-pages" => a.max_pages = val("--max-pages").parse().expect("page count"),
             "--help" => {
-                println!("usage: rustyelephant-server [-h HOST] [-p PORT]");
+                println!(
+                    "usage: rustyelephant-server [-h HOST] [-p PORT] [-D DATADIR | --in-memory]\n\
+                     \x20                           [--checkpoint-timeout SECS] [--max-pages N]"
+                );
                 std::process::exit(0);
             }
             other => {
@@ -425,24 +452,62 @@ fn parse_args() -> (String, u16) {
             }
         }
     }
-    (host, port)
+    a
 }
 
 #[tokio::main]
 async fn main() {
-    let (host, port) = parse_args();
-    let backend = Arc::new(Backend {
-        db: Database::new("postgres"),
-        parser: Arc::new(OxideQueryParser),
-        pid_gen: RandomPidSecretKeyGenerator::default(),
-    });
+    let args = parse_args();
+    let opts = rustyelephant_core::storage::Options { max_pages: args.max_pages, ..Default::default() };
+    let db = match Database::open("postgres", args.data.as_deref(), opts) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("could not open data directory: {}", e.message);
+            std::process::exit(1);
+        }
+    };
+    let st = db.storage.stats();
+    match &args.data {
+        Some(d) => eprintln!("data directory {} (checkpoint {}, csn {})", d.display(), st.checkpoint, st.last_csn),
+        None => eprintln!("in-memory mode: nothing is written to disk"),
+    }
+    let backend = Arc::new(Backend { db: db.clone(), parser: Arc::new(OxideQueryParser), pid_gen: RandomPidSecretKeyGenerator::default() });
     let factory = Arc::new(Factory { backend });
-    let addr = format!("{host}:{port}");
+
+    // background checkpointer (like the checkpointer process)
+    if args.data.is_some() {
+        let db = db.clone();
+        let every = std::time::Duration::from_secs(args.checkpoint_secs.max(1));
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let db = db.clone();
+                if let Ok(Err(e)) = tokio::task::spawn_blocking(move || db.storage.checkpoint()).await {
+                    eprintln!("checkpoint failed: {}", e.message);
+                }
+            }
+        });
+    }
+    // checkpoint on Ctrl-C for a fast restart (a kill -9 is fine too: WAL replay)
+    {
+        let db = db.clone();
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                eprintln!("shutting down: writing checkpoint");
+                let _ = tokio::task::spawn_blocking(move || db.storage.checkpoint()).await;
+                std::process::exit(0);
+            }
+        });
+    }
+
+    let addr = format!("{}:{}", args.host, args.port);
     let listener = TcpListener::bind(&addr).await.unwrap_or_else(|e| {
         eprintln!("could not bind {addr}: {e}");
         std::process::exit(1);
     });
-    eprintln!("rustyelephant listening on {addr} (trust authentication, in-memory storage)");
+    eprintln!("rustyelephant listening on {addr} (trust authentication)");
     loop {
         let Ok((socket, _)) = listener.accept().await else { continue };
         let f = factory.clone();

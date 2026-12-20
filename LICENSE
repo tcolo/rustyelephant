@@ -2,6 +2,10 @@ rustyelephant — a Rust port of PostgreSQL
 
 Copyright (c) 2026, the rustyelephant contributors
 
+Portions Copyright (c) 2021-2026, Oriole DB Inc. and Supabase
+  (storage engine design and structures ported from OrioleDB, which is
+  dual-licensed under the Apache License 2.0 and the PostgreSQL License;
+  this port uses it under the PostgreSQL License)
 Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 Portions Copyright (c) 1994, The Regents of the University of California
 

@@ -17,6 +17,10 @@ pub enum Statement {
     Set { name: String, value: String },
     /// SHOW name
     Show { name: String },
+    /// CHECKPOINT
+    Checkpoint,
+    /// DEALLOCATE [PREPARE] name|ALL, DISCARD ALL|PLANS|...: accepted (tag only)
+    Utility { tag: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -112,6 +116,8 @@ pub struct CreateTableStmt {
     pub columns: Vec<ColumnDef>,
     /// table-level PRIMARY KEY (cols) / UNIQUE (cols)
     pub constraints: Vec<TableConstraint>,
+    /// the statement's SQL text, stored in the catalog
+    pub source: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]

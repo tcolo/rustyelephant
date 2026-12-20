@@ -1,33 +1,73 @@
 //! Sessions, transactions, utility commands and DML.
 //! Roughly tcop/postgres.c + tcop/utility.c + executor/nodeModifyTable.c +
-//! access/transam/xact.c, minus MVCC (see Transactions below).
+//! access/transam/xact.c, running on the OrioleDB-style storage engine.
 //!
-//! Transactions: until MVCC and the heap AM are ported, BEGIN takes a
-//! private copy of the catalog. COMMIT installs it if nobody else committed
-//! a write in the meantime; otherwise it fails with a serialization error
-//! (first committer wins). Single statements outside a block are atomic.
+//! Transactions are repeatable read: one snapshot per transaction. A write
+//! that hits a row locked by a running transaction rolls the statement back
+//! to its start, waits for that transaction, and retries; if the other
+//! transaction committed a change we cannot see, the statement fails with
+//! a serialization error (40001). Single statements outside a transaction
+//! block retry with a fresh snapshot instead, which gives them read
+//! committed behavior.
 
 use crate::analyze::{Binder, SessionInfo};
 use crate::ast::*;
 use crate::catalog::{Catalog, Column, Row, Table, UniqueConstraint};
 use crate::error::{PgError, PgResult, code};
-use crate::exec::{ExecCtx, eval, exec_query};
+use crate::exec::{ExecCtx, NoRows, RowSource, eval, exec_query};
 use crate::pg_err;
 use crate::plan::{BExpr, OutputColumn};
+use crate::storage::{self, CATALOG_TREE, CTID_SEQ, Options, Storage, Txn, WAIT_SQLSTATE, Write, WriteMode};
 use crate::types::{DataType, Datum, compare_datums};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-/// The shared database ("the cluster" for now: a single database).
+/// The database: storage engine plus a cache of parsed table definitions.
 pub struct Database {
-    committed: Mutex<Catalog>,
+    pub storage: Storage,
     pub name: String,
+    /// oid -> (definition SQL, parsed table)
+    table_cache: Mutex<HashMap<u32, (String, Table)>>,
 }
 
 impl Database {
+    /// In-memory database (nothing is written to disk).
     pub fn new(name: &str) -> Arc<Database> {
-        Arc::new(Database { committed: Mutex::new(Catalog::new()), name: name.to_string() })
+        Self::open(name, None, Options::default()).expect("in-memory storage")
+    }
+
+    /// Open or initialize a data directory.
+    pub fn open(name: &str, dir: Option<&Path>, opts: Options) -> PgResult<Arc<Database>> {
+        let storage = Storage::open(dir, opts)?;
+        Ok(Arc::new(Database { storage, name: name.to_string(), table_cache: Mutex::new(HashMap::new()) }))
+    }
+
+    /// The catalog as visible to `txn` (read from the catalog tree).
+    fn catalog(&self, txn: &Txn, info: &SessionInfo) -> PgResult<Catalog> {
+        let rows = self.storage.scan(txn, CATALOG_TREE)?;
+        let mut cat = Catalog::new();
+        let mut cache = self.table_cache.lock().unwrap();
+        for (_, r) in rows {
+            let (Some(Datum::Text(name)), Some(Datum::Int8(oid)), Some(Datum::Text(sql))) = (r.first(), r.get(1), r.get(2)) else {
+                return pg_err!("XX001", "corrupt catalog row");
+            };
+            let oid = *oid as u32;
+            let table = match cache.get(&oid) {
+                Some((s, t)) if s == sql => t.clone(),
+                _ => {
+                    let Some(Statement::CreateTable(c)) = crate::parser::parse(sql)?.into_iter().next() else {
+                        return pg_err!("XX001", "corrupt catalog definition for \"{name}\"");
+                    };
+                    let t = build_table(&c, oid, info, false)?;
+                    cache.insert(oid, (sql.clone(), t.clone()));
+                    t
+                }
+            };
+            cat.tables.insert(name.clone(), table);
+        }
+        Ok(cat)
     }
 }
 
@@ -70,19 +110,26 @@ impl ExecResult {
     }
 }
 
-struct Txn {
-    catalog: Catalog,
-    base_version: u64,
-    dirty: bool,
+struct TxnState {
+    txn: Txn,
     failed: bool,
     implicit: bool,
 }
 
 pub struct Session {
     db: Arc<Database>,
-    txn: Option<Txn>,
+    txn: Option<TxnState>,
     pub info: SessionInfo,
     settings: BTreeMap<String, String>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // a connection that goes away aborts its transaction
+        if let Some(t) = self.txn.take() {
+            let _ = self.db.storage.abort(t.txn);
+        }
+    }
 }
 
 fn default_settings() -> BTreeMap<String, String> {
@@ -97,39 +144,34 @@ fn default_settings() -> BTreeMap<String, String> {
         ("standard_conforming_strings", "on"),
         ("integer_datetimes", "on"),
         ("search_path", "\"$user\", public"),
-        ("transaction_isolation", "serializable"),
-        ("default_transaction_isolation", "serializable"),
+        ("transaction_isolation", "repeatable read"),
+        ("default_transaction_isolation", "repeatable read"),
         ("application_name", ""),
         ("extra_float_digits", "1"),
         ("max_identifier_length", "63"),
         ("is_superuser", "on"),
+        ("default_table_access_method", "orioledb"),
     ] {
         m.insert(k.to_string(), v.to_string());
     }
     m
 }
 
-/// Read-only or writable access to the catalog a statement runs against.
-enum CatalogRef<'a> {
-    Shared(std::sync::MutexGuard<'a, Catalog>),
-    Txn(&'a mut Catalog),
+/// Rows for the executor: scans go to storage under the transaction's snapshot.
+struct TxnRows<'a> {
+    storage: &'a Storage,
+    txn: &'a Txn,
+    catalog: &'a Catalog,
 }
 
-impl std::ops::Deref for CatalogRef<'_> {
-    type Target = Catalog;
-    fn deref(&self) -> &Catalog {
-        match self {
-            CatalogRef::Shared(g) => g,
-            CatalogRef::Txn(c) => c,
-        }
-    }
-}
-impl std::ops::DerefMut for CatalogRef<'_> {
-    fn deref_mut(&mut self) -> &mut Catalog {
-        match self {
-            CatalogRef::Shared(g) => &mut *g,
-            CatalogRef::Txn(c) => c,
-        }
+impl RowSource for TxnRows<'_> {
+    fn scan(&self, table: &str) -> PgResult<Vec<Row>> {
+        let t = self
+            .catalog
+            .tables
+            .get(table)
+            .ok_or_else(|| PgError::new(code::UNDEFINED_TABLE, format!("relation \"{table}\" does not exist")))?;
+        Ok(self.storage.scan(self.txn, t.oid)?.into_iter().map(|(_, r)| r).collect())
     }
 }
 
@@ -161,7 +203,7 @@ impl Session {
         };
         let implicit = stmts.len() > 1 && self.txn.is_none();
         if implicit {
-            self.begin(true);
+            self.txn = Some(TxnState { txn: self.db.storage.begin(), failed: false, implicit: true });
         }
         let mut out = Vec::new();
         for s in &stmts {
@@ -172,50 +214,20 @@ impl Session {
                 break;
             }
         }
-        if implicit
-            && let Some(t) = &self.txn
-                && t.implicit {
-                    if t.failed {
-                        self.txn = None;
-                    } else if let Err(e) = self.commit() {
-                        out.push(Err(e));
-                    }
-                }
+        if implicit && self.txn.as_ref().is_some_and(|t| t.implicit) {
+            let t = self.txn.take().unwrap();
+            if t.failed {
+                let _ = self.db.storage.abort(t.txn);
+            } else if let Err(e) = self.db.storage.commit(t.txn) {
+                out.push(Err(e));
+            }
+        }
         out
     }
 
     fn mark_failed(&mut self) {
         if let Some(t) = &mut self.txn {
             t.failed = true;
-        }
-    }
-
-    fn begin(&mut self, implicit: bool) {
-        let g = self.db.committed.lock().unwrap();
-        self.txn = Some(Txn { catalog: g.clone(), base_version: g.version, dirty: false, failed: false, implicit });
-    }
-
-    fn commit(&mut self) -> PgResult<()> {
-        let Some(t) = self.txn.take() else { return Ok(()) };
-        if !t.dirty {
-            return Ok(());
-        }
-        let mut g = self.db.committed.lock().unwrap();
-        if g.version != t.base_version {
-            return Err(PgError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update")
-                .with_detail("Another transaction committed changes after this transaction started.")
-                .with_hint("The transaction might succeed if retried."));
-        }
-        let mut c = t.catalog;
-        c.version = g.version + 1;
-        *g = c;
-        Ok(())
-    }
-
-    fn catalog(&mut self) -> CatalogRef<'_> {
-        match &mut self.txn {
-            Some(t) => CatalogRef::Txn(&mut t.catalog),
-            None => CatalogRef::Shared(self.db.committed.lock().unwrap()),
         }
     }
 
@@ -229,61 +241,80 @@ impl Session {
         }
     }
 
+    /// Run `f` with the session's transaction, or a short read-only one.
+    fn with_read_txn<T>(&mut self, f: impl FnOnce(&Database, &Txn, &SessionInfo) -> PgResult<T>) -> PgResult<T> {
+        let info = self.info.clone();
+        match &self.txn {
+            Some(t) => f(&self.db, &t.txn, &info),
+            None => {
+                let txn = self.db.storage.begin();
+                let r = f(&self.db, &txn, &info);
+                self.db.storage.commit(txn)?;
+                r
+            }
+        }
+    }
+
     /// Describe a statement: parameter types and result columns.
     pub fn describe(&mut self, stmt: &Statement, hints: &[Option<DataType>]) -> PgResult<(Vec<DataType>, Option<Vec<OutputColumn>>)> {
-        let info = self.info.clone();
-        let cat = self.catalog();
-        let mut b = Binder::new(&cat, &info, hints);
-        let cols = match stmt {
-            Statement::Select(s) => Some(b.bind_select(s)?.columns),
-            Statement::Insert(i) => describe_dml(&mut b, &i.table, None, &i.returning, |b| {
-                if let InsertSource::Values(rows) = &i.source {
-                    let t = b.lookup_table(&i.table)?;
-                    b.push_empty_scope("VALUES");
-                    let targets = insert_targets(t, &i.columns)?;
-                    for row in rows {
-                        for (e, &ci) in row.iter().zip(&targets) {
-                            if !matches!(e, Expr::Default) {
-                                let (x, ty) = b.bind_scalar(e)?;
-                                b.coerce_assign(x, &ty, &t.columns[ci].name, &t.columns[ci].ty)?;
+        let stmt = stmt.clone();
+        let hints = hints.to_vec();
+        self.with_read_txn(move |db, txn, info| {
+            let cat = db.catalog(txn, info)?;
+            let mut b = Binder::new(&cat, info, &hints);
+            let cols = match &stmt {
+                Statement::Select(s) => Some(b.bind_select(s)?.columns),
+                Statement::Insert(i) => describe_dml(&mut b, &i.table, None, &i.returning, |b| {
+                    if let InsertSource::Values(rows) = &i.source {
+                        let t = b.lookup_table(&i.table)?;
+                        b.push_empty_scope("VALUES");
+                        let targets = insert_targets(t, &i.columns)?;
+                        for row in rows {
+                            for (e, &ci) in row.iter().zip(&targets) {
+                                if !matches!(e, Expr::Default) {
+                                    let (x, ty) = b.bind_scalar(e)?;
+                                    b.coerce_assign(x, &ty, &t.columns[ci].name, &t.columns[ci].ty)?;
+                                }
                             }
                         }
+                        b.pop_scope();
+                    } else if let InsertSource::Select(s) = &i.source {
+                        b.bind_select(s)?;
                     }
-                    b.pop_scope();
-                } else if let InsertSource::Select(s) = &i.source {
-                    b.bind_select(s)?;
-                }
-                Ok(())
-            })?,
-            Statement::Update(u) => describe_dml(&mut b, &u.table, u.alias.as_deref(), &u.returning, |b| {
-                let t = b.lookup_table(&u.table)?;
-                for (c, e) in &u.assignments {
-                    if matches!(e, Expr::Default) {
-                        continue;
+                    Ok(())
+                })?,
+                Statement::Update(u) => describe_dml(&mut b, &u.table, u.alias.as_deref(), &u.returning, |b| {
+                    let t = b.lookup_table(&u.table)?;
+                    for (c, e) in &u.assignments {
+                        if matches!(e, Expr::Default) {
+                            continue;
+                        }
+                        let ci = t.column_index(c).ok_or_else(|| no_column(c, &t.name))?;
+                        let (x, ty) = b.bind_scalar(e)?;
+                        b.coerce_assign(x, &ty, c, &t.columns[ci].ty)?;
                     }
-                    let ci = t.column_index(c).ok_or_else(|| no_column(c, &t.name))?;
-                    let (x, ty) = b.bind_scalar(e)?;
-                    b.coerce_assign(x, &ty, c, &t.columns[ci].ty)?;
-                }
-                if let Some(w) = &u.where_clause {
-                    b.bind_bool(w, "WHERE")?;
-                }
-                Ok(())
-            })?,
-            Statement::Delete(d) => describe_dml(&mut b, &d.table, d.alias.as_deref(), &d.returning, |b| {
-                if let Some(w) = &d.where_clause {
-                    b.bind_bool(w, "WHERE")?;
-                }
-                Ok(())
-            })?,
-            Statement::Show { name } => Some(vec![OutputColumn { name: name.clone(), ty: DataType::Text, table_oid: None, attnum: None }]),
-            _ => None,
-        };
-        Ok((b.param_types(), cols))
+                    if let Some(w) = &u.where_clause {
+                        b.bind_bool(w, "WHERE")?;
+                    }
+                    Ok(())
+                })?,
+                Statement::Delete(d) => describe_dml(&mut b, &d.table, d.alias.as_deref(), &d.returning, |b| {
+                    if let Some(w) = &d.where_clause {
+                        b.bind_bool(w, "WHERE")?;
+                    }
+                    Ok(())
+                })?,
+                Statement::Show { name } => Some(vec![OutputColumn { name: name.clone(), ty: DataType::Text, table_oid: None, attnum: None }]),
+                _ => None,
+            };
+            Ok((b.param_types(), cols))
+        })
     }
 
     /// Execute one parsed statement with bound parameter values.
     pub fn execute_stmt(&mut self, stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
+        let db = self.db.clone();
+        let storage = &db.storage;
         // Transaction control works in any state.
         match stmt {
             Statement::Begin => {
@@ -296,83 +327,131 @@ impl Session {
                     }
                     return Ok(ExecResult::command("BEGIN").with_warning("there is already a transaction in progress"));
                 }
-                self.begin(false);
+                self.txn = Some(TxnState { txn: storage.begin(), failed: false, implicit: false });
                 let mut r = ExecResult::command("BEGIN");
                 r.txn_event = Some(TxnEvent::Begin);
                 return Ok(r);
             }
             Statement::Commit => {
-                let Some(t) = &self.txn else {
+                let Some(t) = self.txn.take() else {
                     return Ok(ExecResult::command("COMMIT").with_warning("there is no transaction in progress"));
                 };
                 let mut r = if t.failed {
-                    self.txn = None;
+                    storage.abort(t.txn)?;
                     ExecResult::command("ROLLBACK")
                 } else {
-                    self.commit()?;
+                    storage.commit(t.txn)?;
                     ExecResult::command("COMMIT")
                 };
                 r.txn_event = Some(TxnEvent::End);
                 return Ok(r);
             }
             Statement::Rollback => {
-                if self.txn.take().is_none() {
+                let Some(t) = self.txn.take() else {
                     return Ok(ExecResult::command("ROLLBACK").with_warning("there is no transaction in progress"));
-                }
+                };
+                storage.abort(t.txn)?;
                 let mut r = ExecResult::command("ROLLBACK");
                 r.txn_event = Some(TxnEvent::End);
                 return Ok(r);
+            }
+            Statement::Utility { tag } => {
+                if tag == "DISCARD ALL" && self.txn.as_ref().is_some_and(|t| !t.implicit) {
+                    return pg_err!(code::ACTIVE_SQL_TRANSACTION, "DISCARD ALL cannot run inside a transaction block");
+                }
+                return Ok(ExecResult::command(tag.clone()));
+            }
+            Statement::Checkpoint => {
+                if self.txn.as_ref().is_some_and(|t| t.failed) {
+                    return pg_err!(code::IN_FAILED_SQL_TRANSACTION, "current transaction is aborted, commands ignored until end of transaction block");
+                }
+                storage.checkpoint()?;
+                return Ok(ExecResult::command("CHECKPOINT"));
             }
             _ => {}
         }
         if self.txn.as_ref().is_some_and(|t| t.failed) {
             return pg_err!(code::IN_FAILED_SQL_TRANSACTION, "current transaction is aborted, commands ignored until end of transaction block");
         }
-        let r = self.execute_inner(stmt, params, param_types);
-        match &r {
-            Err(_) => self.mark_failed(),
-            Ok(_) => {
-                if is_write(stmt) {
-                    match &mut self.txn {
-                        Some(t) => t.dirty = true,
-                        None => self.db.committed.lock().unwrap().version += 1,
+
+        let autocommit = self.txn.is_none();
+        let mut state = match self.txn.take() {
+            Some(t) => t,
+            None => TxnState { txn: storage.begin(), failed: false, implicit: false },
+        };
+        let mut attempts = 0;
+        let result = loop {
+            let mark = storage.mark(&state.txn);
+            let r = self.execute_inner(stmt, &mut state.txn, params, param_types);
+            match r {
+                Err(e) if e.sqlstate == WAIT_SQLSTATE => {
+                    storage.rollback_to(&mut state.txn, mark)?;
+                    if let Err(e) = storage.wait(&mut state.txn) {
+                        break Err(e);
                     }
                 }
+                Err(e) if autocommit && e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 100 => {
+                    // single statement: retry with a new snapshot (read committed behavior)
+                    attempts += 1;
+                    storage.abort(std::mem::replace(&mut state.txn, storage.begin()))?;
+                }
+                Err(e) => {
+                    storage.rollback_to(&mut state.txn, mark)?;
+                    break Err(e);
+                }
+                Ok(v) => break Ok(v),
             }
+        };
+        if autocommit {
+            match &result {
+                Ok(_) => storage.commit(state.txn)?,
+                Err(_) => storage.abort(state.txn)?,
+            }
+        } else {
+            if result.is_err() {
+                state.failed = true;
+            }
+            self.txn = Some(state);
         }
-        r
+        result
     }
 
-    fn execute_inner(&mut self, stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
+    fn execute_inner(&mut self, stmt: &Statement, txn: &mut Txn, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
         let info = self.info.clone();
+        let db = self.db.clone();
+        let storage = &db.storage;
+        let cat = db.catalog(txn, &info)?;
         match stmt {
             Statement::Select(s) => {
-                let cat = self.catalog();
                 let mut b = Binder::new(&cat, &info, param_types);
                 let q = b.bind_select(s)?;
-                let ctx = ExecCtx::new(&cat, params, &info);
+                let src = TxnRows { storage, txn, catalog: &cat };
+                let ctx = ExecCtx::new(&cat, &src, params, &info);
                 let rows = exec_query(&q, &ctx, None)?;
                 let tag = format!("SELECT {}", rows.len());
                 Ok(ExecResult { columns: Some(q.columns), rows, tag, notices: vec![], txn_event: None })
             }
-            Statement::Insert(i) => {
-                let mut cat = self.catalog();
-                insert(&mut cat, &info, i, params, param_types)
-            }
-            Statement::Update(u) => {
-                let mut cat = self.catalog();
-                update(&mut cat, &info, u, params, param_types)
-            }
-            Statement::Delete(d) => {
-                let mut cat = self.catalog();
-                delete(&mut cat, &info, d, params, param_types)
-            }
+            Statement::Insert(i) => insert(storage, txn, &cat, &info, i, params, param_types),
+            Statement::Update(u) => update(storage, txn, &cat, &info, u, params, param_types),
+            Statement::Delete(d) => delete(storage, txn, &cat, &info, d, params, param_types),
             Statement::CreateTable(c) => {
-                let mut cat = self.catalog();
-                create_table(&mut cat, &info, c)
+                if cat.tables.contains_key(&c.name) {
+                    if c.if_not_exists {
+                        return Ok(ExecResult::command("CREATE TABLE").with_notice(format!("relation \"{}\" already exists, skipping", c.name)));
+                    }
+                    return pg_err!(code::DUPLICATE_TABLE, "relation \"{}\" already exists", c.name);
+                }
+                // validate before allocating anything
+                build_table(c, 0, &info, true)?;
+                let oid = storage.alloc_oid();
+                storage.create_tree(txn, oid)?;
+                let row = vec![Datum::Text(c.name.clone()), Datum::Int8(oid as i64), Datum::Text(c.source.clone())];
+                match storage.write(txn, CATALOG_TREE, vec![Datum::Text(c.name.clone())], WriteMode::Insert, Some(row))? {
+                    Write::Done => Ok(ExecResult::command("CREATE TABLE")),
+                    _ => pg_err!(code::DUPLICATE_TABLE, "relation \"{}\" already exists", c.name),
+                }
             }
             Statement::DropTable { names, if_exists } => {
-                let mut cat = self.catalog();
                 let mut notices = vec![];
                 for n in names {
                     if !cat.tables.contains_key(n) {
@@ -384,28 +463,33 @@ impl Session {
                     }
                 }
                 for n in names {
-                    cat.tables.remove(n);
+                    let Some(t) = cat.tables.get(n) else { continue };
+                    if storage.write(txn, CATALOG_TREE, vec![Datum::Text(n.clone())], WriteMode::Delete, None)? == Write::Done {
+                        storage.drop_tree(txn, t.oid);
+                    }
                 }
                 let mut r = ExecResult::command("DROP TABLE");
                 r.notices = notices;
                 Ok(r)
             }
             Statement::Truncate { names } => {
-                let mut cat = self.catalog();
                 for n in names {
                     if !cat.tables.contains_key(n) {
                         return pg_err!(code::UNDEFINED_TABLE, "relation \"{n}\" does not exist");
                     }
                 }
                 for n in names {
-                    cat.tables.get_mut(n).unwrap().rows.clear();
+                    let t = &cat.tables[n];
+                    for (key, _) in storage.scan(txn, t.oid)? {
+                        storage.write(txn, t.oid, key, WriteMode::Delete, None)?;
+                    }
                 }
                 Ok(ExecResult::command("TRUNCATE TABLE"))
             }
             Statement::Set { name, value } => {
                 let name = name.to_lowercase();
-                let value = match (name.as_str(), value.to_lowercase().as_str()) {
-                    ("transaction_isolation" | "default_transaction_isolation", _) => "serializable".to_string(),
+                let value = match name.as_str() {
+                    "transaction_isolation" | "default_transaction_isolation" => "repeatable read".to_string(),
                     _ => value.clone(),
                 };
                 self.settings.insert(name, value);
@@ -424,16 +508,9 @@ impl Session {
                     txn_event: None,
                 })
             }
-            Statement::Begin | Statement::Commit | Statement::Rollback => unreachable!(),
+            Statement::Begin | Statement::Commit | Statement::Rollback | Statement::Checkpoint | Statement::Utility { .. } => unreachable!(),
         }
     }
-}
-
-fn is_write(s: &Statement) -> bool {
-    matches!(
-        s,
-        Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::CreateTable(_) | Statement::DropTable { .. } | Statement::Truncate { .. }
-    )
 }
 
 fn no_column(c: &str, t: &str) -> PgError {
@@ -463,14 +540,10 @@ fn describe_dml(
 // CREATE TABLE
 // ----------------------------------------------------------------------
 
-fn create_table(cat: &mut Catalog, info: &SessionInfo, c: &CreateTableStmt) -> PgResult<ExecResult> {
-    if cat.tables.contains_key(&c.name) {
-        if c.if_not_exists {
-            return Ok(ExecResult::command("CREATE TABLE").with_notice(format!("relation \"{}\" already exists, skipping", c.name)));
-        }
-        return pg_err!(code::DUPLICATE_TABLE, "relation \"{}\" already exists", c.name);
-    }
-    if c.name.len() > 63 {
+/// Build table metadata from its definition; `validate` checks defaults
+/// and names (done once at CREATE time, not when reloading the catalog).
+fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool) -> PgResult<Table> {
+    if validate && c.name.len() > 63 {
         return pg_err!(code::SYNTAX_ERROR, "identifier too long");
     }
     let mut columns: Vec<Column> = Vec::new();
@@ -479,19 +552,21 @@ fn create_table(cat: &mut Catalog, info: &SessionInfo, c: &CreateTableStmt) -> P
             return pg_err!(code::DUPLICATE_COLUMN, "column \"{}\" specified more than once", cd.name);
         }
         let ty = cd.type_name.resolve()?;
-        if let Some(d) = &cd.default {
-            // validate the default now, like transformColumnDefinition/cookDefault
-            let tmp = Catalog::new();
-            let mut b = Binder::new(&tmp, info, &[]);
-            b.push_empty_scope("DEFAULT expressions");
-            let (e, t) = b.bind_scalar(d).map_err(|e| {
-                if e.sqlstate == code::UNDEFINED_COLUMN {
-                    PgError::new("0A000", "cannot use column reference in DEFAULT expression")
-                } else {
-                    e
-                }
-            })?;
-            b.coerce_assign(e, &t, &cd.name, &ty)?;
+        if validate {
+            if let Some(d) = &cd.default {
+                // like cookDefault(): no column references, must coerce to the column type
+                let tmp = Catalog::new();
+                let mut b = Binder::new(&tmp, info, &[]);
+                b.push_empty_scope("DEFAULT expressions");
+                let (e, t) = b.bind_scalar(d).map_err(|e| {
+                    if e.sqlstate == code::UNDEFINED_COLUMN {
+                        PgError::new("0A000", "cannot use column reference in DEFAULT expression")
+                    } else {
+                        e
+                    }
+                })?;
+                b.coerce_assign(e, &t, &cd.name, &ty)?;
+            }
         }
         columns.push(Column { name: cd.name.clone(), ty, not_null: cd.not_null, default: cd.default.clone(), serial: cd.serial });
     }
@@ -537,10 +612,7 @@ fn create_table(cat: &mut Catalog, info: &SessionInfo, c: &CreateTableStmt) -> P
         }
         add(idx, primary, &mut columns)?;
     }
-    let oid = cat.alloc_oid();
-    let table = Table { name: c.name.clone(), oid, columns, rows: vec![], unique, sequences: BTreeMap::new() };
-    cat.tables.insert(c.name.clone(), table);
-    Ok(ExecResult::command("CREATE TABLE"))
+    Ok(Table { name: c.name.clone(), oid, columns, unique })
 }
 
 // ----------------------------------------------------------------------
@@ -563,21 +635,21 @@ fn insert_targets(t: &Table, cols: &[String]) -> PgResult<Vec<usize>> {
 }
 
 /// Evaluate a column's default; serial columns draw from the table sequence.
-fn eval_default(t: &Table, ci: usize, seqs: &mut BTreeMap<usize, i64>, info: &SessionInfo, cat: &Catalog) -> PgResult<Datum> {
+fn eval_default(storage: &Storage, t: &Table, ci: usize, info: &SessionInfo) -> PgResult<Datum> {
     let col = &t.columns[ci];
     if col.serial {
-        let v = seqs.entry(ci).or_insert(0);
-        *v += 1;
-        return crate::exec::make_int(*v, &col.ty).map_err(|_| {
+        let v = storage.nextval(t.oid, ci as u16);
+        return crate::exec::make_int(v, &col.ty).map_err(|_| {
             PgError::new("2200H", format!("nextval: reached maximum value of sequence \"{}_{}_seq\"", t.name, col.name))
         });
     }
     let Some(d) = &col.default else { return Ok(Datum::Null) };
-    let mut b = Binder::new(cat, info, &[]);
+    let cat = Catalog::new();
+    let mut b = Binder::new(&cat, info, &[]);
     b.push_empty_scope("DEFAULT expressions");
     let (e, ty) = b.bind_scalar(d)?;
     let e = b.coerce_assign(e, &ty, &col.name, &col.ty)?;
-    let ctx = ExecCtx::new(cat, &[], info);
+    let ctx = ExecCtx::new(&cat, &NoRows, &[], info);
     eval(&e, &vec![], &ctx, None)
 }
 
@@ -594,37 +666,23 @@ fn check_not_null(t: &Table, row: &Row) -> PgResult<()> {
     Ok(())
 }
 
-fn format_row(row: &Row) -> String {
+fn format_row(row: &[Datum]) -> String {
     row.iter().map(|d| d.to_text().unwrap_or_else(|| "null".into())).collect::<Vec<_>>().join(", ")
 }
 
-/// Unique / primary key check over the complete resulting set of rows
-/// (btree unique index check, done in bulk).
-fn check_unique(t: &Table, existing: &[&Row], new: &[Row]) -> PgResult<()> {
-    for u in &t.unique {
-        let mut seen: BTreeSet<KeyVec> = BTreeSet::new();
-        let key = |r: &Row| -> Option<KeyVec> {
-            let k: Vec<Datum> = u.columns.iter().map(|&i| r[i].clone()).collect();
-            if k.iter().any(|d| d.is_null()) { None } else { Some(KeyVec(k)) }
-        };
-        for r in existing {
-            if let Some(k) = key(r) {
-                seen.insert(k);
-            }
-        }
-        for r in new {
-            if let Some(k) = key(r)
-                && !seen.insert(k.clone()) {
-                    let cols: Vec<&str> = u.columns.iter().map(|&i| t.columns[i].name.as_str()).collect();
-                    return Err(PgError::new(
-                        code::UNIQUE_VIOLATION,
-                        format!("duplicate key value violates unique constraint \"{}\"", u.name),
-                    )
-                    .with_detail(format!("Key ({})=({}) already exists.", cols.join(", "), format_row(&k.0))));
-                }
-        }
+fn unique_violation(t: &Table, u: &UniqueConstraint, row: &Row) -> PgError {
+    let cols: Vec<&str> = u.columns.iter().map(|&i| t.columns[i].name.as_str()).collect();
+    let vals: Vec<Datum> = u.columns.iter().map(|&i| row[i].clone()).collect();
+    PgError::new(code::UNIQUE_VIOLATION, format!("duplicate key value violates unique constraint \"{}\"", u.name))
+        .with_detail(format!("Key ({})=({}) already exists.", cols.join(", "), format_row(&vals)))
+}
+
+/// Key of a row in the table's index-organized tree.
+fn tree_key(storage: &Storage, t: &Table, row: &Row) -> Vec<Datum> {
+    match t.pk_columns() {
+        Some(cols) => cols.iter().map(|&i| row[i].clone()).collect(),
+        None => vec![Datum::Int8(storage.nextval(t.oid, CTID_SEQ))],
     }
-    Ok(())
 }
 
 #[derive(Clone)]
@@ -646,7 +704,56 @@ impl Ord for KeyVec {
     }
 }
 
+/// UNIQUE constraints other than the primary key (the tree enforces that
+/// one). Checked against the latest row versions, including those of
+/// running transactions: a conflict with one of them means "wait".
+fn check_secondary_unique(storage: &Storage, txn: &mut Txn, t: &Table, removed: &BTreeSet<KeyVec>, new_rows: &[Row]) -> PgResult<()> {
+    let secondary: Vec<&UniqueConstraint> = t.unique.iter().filter(|u| !u.primary).collect();
+    if secondary.is_empty() {
+        return Ok(());
+    }
+    let latest = storage.scan_latest(txn, t.oid)?;
+    let pk = t.pk_columns();
+    for u in secondary {
+        let key = |r: &Row| -> Option<KeyVec> {
+            let k: Vec<Datum> = u.columns.iter().map(|&i| r[i].clone()).collect();
+            if k.iter().any(|d| d.is_null()) { None } else { Some(KeyVec(k)) }
+        };
+        let mut seen: BTreeMap<KeyVec, Option<u64>> = BTreeMap::new();
+        for (r, holder) in &latest {
+            // rows this statement replaces or deletes don't count
+            if let Some(pk) = pk {
+                let rk = KeyVec(pk.iter().map(|&i| r[i].clone()).collect());
+                if removed.contains(&rk) && holder.is_none() {
+                    continue;
+                }
+            }
+            if let Some(k) = key(r) {
+                seen.entry(k).or_insert(*holder);
+            }
+        }
+        for r in new_rows {
+            if let Some(k) = key(r) {
+                match seen.get(&k) {
+                    Some(Some(holder)) => {
+                        txn.wait_on = Some(*holder);
+                        return Err(PgError::new(WAIT_SQLSTATE, "unique key held by another transaction"));
+                    }
+                    Some(None) => return Err(unique_violation(t, u, r)),
+                    None => {
+                        seen.insert(k, None);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn returning_result(
+    storage: &Storage,
+    txn: &Txn,
     cat: &Catalog,
     info: &SessionInfo,
     t: &Table,
@@ -663,7 +770,8 @@ fn returning_result(
     let mut b = Binder::new(cat, info, param_types);
     b.push_table_scope(t, alias);
     let (exprs, cols) = b.bind_target_list(items)?;
-    let ctx = ExecCtx::new(cat, params, info);
+    let src = TxnRows { storage, txn, catalog: cat };
+    let ctx = ExecCtx::new(cat, &src, params, info);
     let mut out = Vec::new();
     for r in rows {
         let mut o = Vec::new();
@@ -675,11 +783,13 @@ fn returning_result(
     Ok(ExecResult { columns: Some(cols), rows: out, tag, notices: vec![], txn_event: None })
 }
 
-fn insert(cat: &mut Catalog, info: &SessionInfo, i: &InsertStmt, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
-    let t = cat.tables.get(&i.table).ok_or_else(|| PgError::new(code::UNDEFINED_TABLE, format!("relation \"{}\" does not exist", i.table)))?;
+fn lookup<'c>(cat: &'c Catalog, name: &str) -> PgResult<&'c Table> {
+    cat.tables.get(name).ok_or_else(|| PgError::new(code::UNDEFINED_TABLE, format!("relation \"{name}\" does not exist")))
+}
+
+fn insert(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, i: &InsertStmt, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
+    let t = lookup(cat, &i.table)?;
     let targets = insert_targets(t, &i.columns)?;
-    let mut seqs = t.sequences.clone();
-    let mut new_rows: Vec<Row> = Vec::new();
 
     // Build the source rows as (target index -> value or DEFAULT)
     let source: Vec<Vec<Option<Datum>>> = match &i.source {
@@ -687,7 +797,8 @@ fn insert(cat: &mut Catalog, info: &SessionInfo, i: &InsertStmt, params: &[Datum
         InsertSource::Values(rows) => {
             let mut b = Binder::new(cat, info, param_types);
             b.push_empty_scope("VALUES");
-            let ctx = ExecCtx::new(cat, params, info);
+            let src = TxnRows { storage, txn, catalog: cat };
+            let ctx = ExecCtx::new(cat, &src, params, info);
             let mut out = Vec::new();
             for row in rows {
                 if row.len() > targets.len() {
@@ -717,13 +828,13 @@ fn insert(cat: &mut Catalog, info: &SessionInfo, i: &InsertStmt, params: &[Datum
             if q.columns.len() > targets.len() {
                 return pg_err!(code::SYNTAX_ERROR, "INSERT has more expressions than target columns");
             }
-            // assignment casts for each output column
             let mut casts: Vec<BExpr> = Vec::new();
             for (k, oc) in q.columns.iter().enumerate() {
                 let col = &t.columns[targets[k]];
                 casts.push(b.coerce_assign(BExpr::Column(k), &oc.ty, &col.name, &col.ty)?);
             }
-            let ctx = ExecCtx::new(cat, params, info);
+            let src = TxnRows { storage, txn, catalog: cat };
+            let ctx = ExecCtx::new(cat, &src, params, info);
             let rows = exec_query(&q, &ctx, None)?;
             let mut out = Vec::new();
             for r in rows {
@@ -737,6 +848,7 @@ fn insert(cat: &mut Catalog, info: &SessionInfo, i: &InsertStmt, params: &[Datum
         }
     };
 
+    let mut new_rows: Vec<Row> = Vec::new();
     for vals in source {
         let mut row: Row = vec![Datum::Null; t.columns.len()];
         let mut provided = vec![false; t.columns.len()];
@@ -748,41 +860,56 @@ fn insert(cat: &mut Catalog, info: &SessionInfo, i: &InsertStmt, params: &[Datum
         }
         for ci in 0..t.columns.len() {
             if !provided[ci] {
-                row[ci] = eval_default(t, ci, &mut seqs, info, cat)?;
+                row[ci] = eval_default(storage, t, ci, info)?;
             }
         }
         check_not_null(t, &row)?;
         new_rows.push(row);
     }
-    let existing: Vec<&Row> = t.rows.iter().collect();
-    check_unique(t, &existing, &new_rows)?;
+    check_secondary_unique(storage, txn, t, &BTreeSet::new(), &new_rows)?;
+    for row in &new_rows {
+        let key = tree_key(storage, t, row);
+        if storage.write(txn, t.oid, key, WriteMode::Insert, Some(row.clone()))? == Write::Duplicate {
+            let pk = t.unique.iter().find(|u| u.primary).unwrap();
+            return Err(unique_violation(t, pk, row));
+        }
+    }
     let n = new_rows.len();
-    let res = returning_result(cat, info, t, None, &i.returning, &new_rows, params, param_types, format!("INSERT 0 {n}"))?;
-    let t = cat.tables.get_mut(&i.table).unwrap();
-    t.sequences = seqs;
-    t.rows.extend(new_rows);
-    Ok(res)
+    returning_result(storage, txn, cat, info, t, None, &i.returning, &new_rows, params, param_types, format!("INSERT 0 {n}"))
 }
 
-fn matching_rows(cat: &Catalog, info: &SessionInfo, t: &Table, alias: Option<&str>, w: &Option<Expr>, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<Vec<usize>> {
-    let Some(w) = w else { return Ok((0..t.rows.len()).collect()) };
+/// Rows of the table matching WHERE, with their tree keys.
+#[allow(clippy::too_many_arguments)]
+fn matching_rows(
+    storage: &Storage,
+    txn: &Txn,
+    cat: &Catalog,
+    info: &SessionInfo,
+    t: &Table,
+    alias: Option<&str>,
+    w: &Option<Expr>,
+    params: &[Datum],
+    param_types: &[Option<DataType>],
+) -> PgResult<Vec<(Vec<Datum>, Row)>> {
+    let rows = storage.scan(txn, t.oid)?;
+    let Some(w) = w else { return Ok(rows) };
     let mut b = Binder::new(cat, info, param_types);
     b.push_table_scope(t, alias);
     let q = b.bind_bool(w, "WHERE")?;
-    let ctx = ExecCtx::new(cat, params, info);
+    let src = TxnRows { storage, txn, catalog: cat };
+    let ctx = ExecCtx::new(cat, &src, params, info);
     let mut out = Vec::new();
-    for (i, r) in t.rows.iter().enumerate() {
-        if eval(&q, r, &ctx, None)? == Datum::Bool(true) {
-            out.push(i);
+    for (k, r) in rows {
+        if eval(&q, &r, &ctx, None)? == Datum::Bool(true) {
+            out.push((k, r));
         }
     }
     Ok(out)
 }
 
-fn update(cat: &mut Catalog, info: &SessionInfo, u: &UpdateStmt, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
-    let t = cat.tables.get(&u.table).ok_or_else(|| PgError::new(code::UNDEFINED_TABLE, format!("relation \"{}\" does not exist", u.table)))?;
-    let targets = matching_rows(cat, info, t, u.alias.as_deref(), &u.where_clause, params, param_types)?;
-    let mut seqs = t.sequences.clone();
+fn update(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, u: &UpdateStmt, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
+    let t = lookup(cat, &u.table)?;
+    let targets = matching_rows(storage, txn, cat, info, t, u.alias.as_deref(), &u.where_clause, params, param_types)?;
     let mut b = Binder::new(cat, info, param_types);
     b.push_table_scope(t, u.alias.as_deref());
     let mut assigns: Vec<(usize, Option<BExpr>)> = Vec::new();
@@ -798,46 +925,63 @@ fn update(cat: &mut Catalog, info: &SessionInfo, u: &UpdateStmt, params: &[Datum
         let (x, ty) = b.bind_scalar(e)?;
         assigns.push((ci, Some(b.coerce_assign(x, &ty, c, &t.columns[ci].ty)?)));
     }
-    let ctx = ExecCtx::new(cat, params, info);
-    let mut new_rows = Vec::new();
-    for &ri in &targets {
-        let old = &t.rows[ri];
+    let src = TxnRows { storage, txn, catalog: cat };
+    let ctx = ExecCtx::new(cat, &src, params, info);
+    let mut changes: Vec<(Vec<Datum>, Row)> = Vec::new();
+    for (key, old) in &targets {
         let mut row = old.clone();
         for (ci, e) in &assigns {
             row[*ci] = match e {
                 Some(e) => eval(e, old, &ctx, None)?,
-                None => eval_default(t, *ci, &mut seqs, info, cat)?,
+                None => eval_default(storage, t, *ci, info)?,
             };
         }
         check_not_null(t, &row)?;
-        new_rows.push(row);
+        changes.push((key.clone(), row));
     }
-    let set: BTreeSet<usize> = targets.iter().copied().collect();
-    let untouched: Vec<&Row> = t.rows.iter().enumerate().filter(|(i, _)| !set.contains(i)).map(|(_, r)| r).collect();
-    check_unique(t, &untouched, &new_rows)?;
-    let n = new_rows.len();
-    let res = returning_result(cat, info, t, u.alias.as_deref(), &u.returning, &new_rows, params, param_types, format!("UPDATE {n}"))?;
-    let t = cat.tables.get_mut(&u.table).unwrap();
-    t.sequences = seqs;
-    for (ri, row) in targets.into_iter().zip(new_rows) {
-        t.rows[ri] = row;
+    let new_rows: Vec<Row> = changes.iter().map(|(_, r)| r.clone()).collect();
+    let removed: BTreeSet<KeyVec> = changes.iter().map(|(k, _)| KeyVec(k.clone())).collect();
+    check_secondary_unique(storage, txn, t, &removed, &new_rows)?;
+
+    // Rows whose primary key changes are deleted first and re-inserted
+    // afterwards, so the result only has to be unique as a whole.
+    let mut moved = Vec::new();
+    let mut n = 0;
+    for (key, row) in &changes {
+        let new_key = match t.pk_columns() {
+            Some(cols) => cols.iter().map(|&i| row[i].clone()).collect::<Vec<_>>(),
+            None => key.clone(),
+        };
+        if KeyVec(new_key.clone()) == KeyVec(key.clone()) {
+            if storage.write(txn, t.oid, key.clone(), WriteMode::Update, Some(row.clone()))? == Write::Done {
+                n += 1;
+            }
+        } else if storage.write(txn, t.oid, key.clone(), WriteMode::Delete, None)? == Write::Done {
+            moved.push((new_key, row.clone()));
+        }
     }
-    Ok(res)
+    for (key, row) in moved {
+        if storage.write(txn, t.oid, key, WriteMode::Insert, Some(row.clone()))? == Write::Duplicate {
+            let pk = t.unique.iter().find(|u| u.primary).unwrap();
+            return Err(unique_violation(t, pk, &row));
+        }
+        n += 1;
+    }
+    returning_result(storage, txn, cat, info, t, u.alias.as_deref(), &u.returning, &new_rows, params, param_types, format!("UPDATE {n}"))
 }
 
-fn delete(cat: &mut Catalog, info: &SessionInfo, d: &DeleteStmt, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
-    let t = cat.tables.get(&d.table).ok_or_else(|| PgError::new(code::UNDEFINED_TABLE, format!("relation \"{}\" does not exist", d.table)))?;
-    let targets = matching_rows(cat, info, t, d.alias.as_deref(), &d.where_clause, params, param_types)?;
-    let old: Vec<Row> = targets.iter().map(|&i| t.rows[i].clone()).collect();
-    let n = old.len();
-    let res = returning_result(cat, info, t, d.alias.as_deref(), &d.returning, &old, params, param_types, format!("DELETE {n}"))?;
-    let set: BTreeSet<usize> = targets.into_iter().collect();
-    let t = cat.tables.get_mut(&d.table).unwrap();
-    let mut i = 0;
-    t.rows.retain(|_| {
-        let keep = !set.contains(&i);
-        i += 1;
-        keep
-    });
-    Ok(res)
+fn delete(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, d: &DeleteStmt, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
+    let t = lookup(cat, &d.table)?;
+    let targets = matching_rows(storage, txn, cat, info, t, d.alias.as_deref(), &d.where_clause, params, param_types)?;
+    let mut deleted = Vec::new();
+    for (key, row) in targets {
+        if storage.write(txn, t.oid, key, WriteMode::Delete, None)? == Write::Done {
+            deleted.push(row);
+        }
+    }
+    let n = deleted.len();
+    returning_result(storage, txn, cat, info, t, d.alias.as_deref(), &d.returning, &deleted, params, param_types, format!("DELETE {n}"))
 }
+
+// keep the storage module reachable for callers that only import engine
+pub use storage::Stats as StorageStats;

@@ -1,0 +1,955 @@
+//! Storage engine modeled on OrioleDB.
+//!
+//! * index-organized B+-trees with dual pointers ([`btree`])
+//! * MVCC through an undo log: the newest version of a row lives in the
+//!   page, older versions form a chain of undo records; 64-bit transaction
+//!   ids (oxid) and commit sequence numbers (CSN) for snapshots
+//! * row-level WAL written as one group per commit ([`wal`])
+//! * copy-on-write checkpoints: modified pages (and their parents) are
+//!   written to free blocks; a new checkpoint becomes current by atomically
+//!   replacing the control file, so storage always holds a consistent image
+//!
+//! Differences from OrioleDB, for now: one engine-wide lock instead of
+//! lock-free page reads; checkpoint images contain committed versions only,
+//! so the undo log never needs to be persisted; no compression, TOAST, or
+//! secondary trees.
+
+pub mod btree;
+pub mod codec;
+pub mod wal;
+
+use btree::{BlockNo, Body, Btrees, Downlink, LeafTuple, Oxid, PageId, TreeId, TupleHdr, UndoLoc};
+use codec::{Key, Reader};
+use crate::catalog::Row;
+use crate::error::{PgError, PgResult};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, MutexGuard};
+use wal::{WalOp, WalRecord, WalWriter};
+
+/// Tree holding the system catalog (table definitions).
+pub const CATALOG_TREE: TreeId = 1;
+/// First OID handed out to user objects (FirstNormalObjectId).
+pub const FIRST_NORMAL_OID: u32 = 16384;
+/// SQLSTATE used internally to ask the caller to wait for a row lock.
+pub const WAIT_SQLSTATE: &str = "XXW01";
+/// Column number used for the hidden ctid sequence of tables without a primary key.
+pub const CTID_SEQ: u16 = u16::MAX;
+
+pub type Csn = u64;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum XState {
+    InProgress,
+    Committed(Csn),
+    Aborted,
+}
+
+#[derive(Debug, Clone)]
+struct UndoRec {
+    /// transaction that replaced the version stored here
+    writer: Oxid,
+    /// previous version; None = the key did not exist
+    prev: Option<(TupleHdr, Row, u32)>,
+}
+
+struct Undo {
+    base: UndoLoc,
+    recs: VecDeque<UndoRec>,
+}
+
+impl Undo {
+    fn push(&mut self, r: UndoRec) -> UndoLoc {
+        let loc = self.base + self.recs.len() as u64;
+        self.recs.push_back(r);
+        loc
+    }
+    fn get(&self, loc: UndoLoc) -> Option<&UndoRec> {
+        if loc < self.base { None } else { self.recs.get((loc - self.base) as usize) }
+    }
+}
+
+/// A transaction. Owned by the session; passed to every storage call.
+#[derive(Debug)]
+pub struct Txn {
+    pub oxid: Oxid,
+    /// repeatable-read snapshot: sees commits with csn <= snapshot
+    pub snapshot: Csn,
+    undo: Vec<(TreeId, Key, UndoLoc)>,
+    ops: Vec<WalOp>,
+    created: Vec<TreeId>,
+    dropped: Vec<TreeId>,
+    /// set when a write hit a row locked by another transaction
+    pub wait_on: Option<Oxid>,
+}
+
+/// Savepoint inside a transaction (used for statement-level retry).
+#[derive(Debug, Clone, Copy)]
+pub struct Mark {
+    undo: usize,
+    ops: usize,
+    created: usize,
+    dropped: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WriteMode {
+    Insert,
+    Update,
+    Delete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Write {
+    Done,
+    /// insert found a live row with the same key
+    Duplicate,
+    /// update/delete found no live row
+    NotFound,
+}
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// checkpoint after this much WAL
+    pub checkpoint_wal_bytes: u64,
+    /// evict clean pages beyond this many in-memory pages
+    pub max_pages: usize,
+    /// fsync WAL at commit
+    pub sync_commit: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { checkpoint_wal_bytes: 64 << 20, max_pages: 65536, sync_commit: true }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Stats {
+    pub checkpoint: u64,
+    pub pages_in_memory: usize,
+    pub pages_loaded: u64,
+    pub undo_records: usize,
+    pub last_csn: Csn,
+}
+
+struct Inner {
+    bt: Btrees,
+    xacts: HashMap<Oxid, XState>,
+    /// running transactions and their snapshots
+    active: BTreeMap<Oxid, Csn>,
+    next_oxid: Oxid,
+    last_csn: Csn,
+    undo: Undo,
+    /// waits-for graph for deadlock detection
+    waits: HashMap<Oxid, Oxid>,
+    wal: Option<WalWriter>,
+    seqs: BTreeMap<(TreeId, u16), i64>,
+    next_oid: u32,
+    pending_drops: Vec<(TreeId, Csn)>,
+    chkp: u64,
+    dir: Option<PathBuf>,
+    opts: Options,
+    commits_since_prune: u32,
+}
+
+pub struct Storage {
+    inner: Mutex<Inner>,
+    cv: Condvar,
+}
+
+fn io_err(e: std::io::Error) -> PgError {
+    PgError::new("58030", format!("could not access storage: {e}"))
+}
+
+fn serialization_failure() -> PgError {
+    PgError::new(crate::error::code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update")
+}
+
+impl Inner {
+    fn xstate(&self, x: Oxid) -> XState {
+        if x == 0 {
+            return XState::Committed(0);
+        }
+        // pruned entries are old commits, visible to everyone
+        self.xacts.get(&x).copied().unwrap_or(XState::Committed(0))
+    }
+
+    fn visible(&self, h: &TupleHdr, own: Oxid, snap: Csn) -> bool {
+        (own != 0 && h.xact == own) || matches!(self.xstate(h.xact), XState::Committed(c) if c <= snap)
+    }
+
+    /// Walk the version chain to the version visible to (own, snap).
+    fn read_version(&self, t: &LeafTuple, own: Oxid, snap: Csn) -> Option<Row> {
+        let (mut hdr, mut row) = (&t.hdr, &t.row);
+        loop {
+            if self.visible(hdr, own, snap) {
+                return if hdr.deleted { None } else { Some(row.clone()) };
+            }
+            let rec = self.undo.get(hdr.undo)?;
+            let (h, r, _) = rec.prev.as_ref()?;
+            hdr = h;
+            row = r;
+        }
+    }
+
+    fn horizon(&self) -> Csn {
+        self.active.values().min().copied().unwrap_or(self.last_csn)
+    }
+
+    /// Release undo records and transaction-status entries no snapshot needs.
+    fn trim(&mut self) {
+        let h = self.horizon();
+        while let Some(front) = self.undo.recs.front() {
+            match self.xstate(front.writer) {
+                XState::Committed(c) if c <= h => {}
+                XState::Aborted => {}
+                _ => break,
+            }
+            self.undo.recs.pop_front();
+            self.undo.base += 1;
+        }
+        self.commits_since_prune += 1;
+        if self.commits_since_prune >= 1024 {
+            self.commits_since_prune = 0;
+            self.xacts.retain(|_, s| !matches!(s, XState::Committed(c) if *c <= h));
+        }
+    }
+
+    fn rollback_entries(&mut self, entries: Vec<(TreeId, Key, UndoLoc)>) -> PgResult<()> {
+        for (tree, key, loc) in entries.into_iter().rev() {
+            if !self.bt.has_tree(tree) {
+                continue;
+            }
+            let rec = self.undo.get(loc).cloned().expect("undo record of a running transaction");
+            match rec.prev {
+                Some((hdr, row, reserve)) => {
+                    let l = self.bt.locate(tree, &key)?;
+                    let i = l.pos.expect("rolled-back tuple exists");
+                    *self.bt.tuple_mut(l.leaf, i) = LeafTuple { key, hdr, row, reserve };
+                }
+                None => {
+                    self.bt.remove(tree, &key)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_abort(&mut self, txn: &mut Txn) -> PgResult<()> {
+        let entries = std::mem::take(&mut txn.undo);
+        self.rollback_entries(entries)?;
+        for t in txn.created.drain(..) {
+            if let Some(p) = self.bt.drop_tree(t) {
+                let _ = fs::remove_file(p);
+            }
+        }
+        txn.ops.clear();
+        txn.dropped.clear();
+        self.xacts.insert(txn.oxid, XState::Aborted);
+        self.active.remove(&txn.oxid);
+        self.trim();
+        // nothing references the aborted oxid any more
+        self.xacts.remove(&txn.oxid);
+        Ok(())
+    }
+}
+
+impl Storage {
+    /// Open (or initialize) a data directory; `None` keeps everything in memory.
+    pub fn open(dir: Option<&Path>, opts: Options) -> PgResult<Storage> {
+        let mut inner = Inner {
+            bt: Btrees::new(dir.map(|d| d.to_path_buf())),
+            xacts: HashMap::new(),
+            active: BTreeMap::new(),
+            next_oxid: 1,
+            last_csn: 0,
+            undo: Undo { base: 1, recs: VecDeque::new() },
+            waits: HashMap::new(),
+            wal: None,
+            seqs: BTreeMap::new(),
+            next_oid: FIRST_NORMAL_OID,
+            pending_drops: vec![],
+            chkp: 0,
+            dir: dir.map(|d| d.to_path_buf()),
+            opts,
+            commits_since_prune: 0,
+        };
+        match dir {
+            None => inner.bt.create_tree(CATALOG_TREE)?,
+            Some(d) => {
+                fs::create_dir_all(d.join("trees")).map_err(io_err)?;
+                fs::create_dir_all(d.join("wal")).map_err(io_err)?;
+                if d.join("control").exists() {
+                    recover(&mut inner, d)?;
+                } else {
+                    inner.bt.create_tree(CATALOG_TREE)?;
+                    checkpoint_locked(&mut inner)?;
+                }
+            }
+        }
+        Ok(Storage { inner: Mutex::new(inner), cv: Condvar::new() })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn is_persistent(&self) -> bool {
+        self.lock().dir.is_some()
+    }
+
+    pub fn stats(&self) -> Stats {
+        let g = self.lock();
+        Stats {
+            checkpoint: g.chkp,
+            pages_in_memory: g.bt.page_count(),
+            pages_loaded: g.bt.loads,
+            undo_records: g.undo.recs.len(),
+            last_csn: g.last_csn,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Transactions
+    // ------------------------------------------------------------------
+
+    pub fn begin(&self) -> Txn {
+        let mut g = self.lock();
+        let oxid = g.next_oxid;
+        g.next_oxid += 1;
+        let snapshot = g.last_csn;
+        g.xacts.insert(oxid, XState::InProgress);
+        g.active.insert(oxid, snapshot);
+        Txn { oxid, snapshot, undo: vec![], ops: vec![], created: vec![], dropped: vec![], wait_on: None }
+    }
+
+    pub fn mark(&self, txn: &Txn) -> Mark {
+        Mark { undo: txn.undo.len(), ops: txn.ops.len(), created: txn.created.len(), dropped: txn.dropped.len() }
+    }
+
+    /// Undo everything done after `m` (statement-level rollback).
+    pub fn rollback_to(&self, txn: &mut Txn, m: Mark) -> PgResult<()> {
+        let mut g = self.lock();
+        let entries = txn.undo.split_off(m.undo);
+        g.rollback_entries(entries)?;
+        for t in txn.created.split_off(m.created) {
+            if let Some(p) = g.bt.drop_tree(t) {
+                let _ = fs::remove_file(p);
+            }
+        }
+        txn.ops.truncate(m.ops);
+        txn.dropped.truncate(m.dropped);
+        self.cv.notify_all();
+        Ok(())
+    }
+
+    pub fn abort(&self, mut txn: Txn) -> PgResult<()> {
+        let mut g = self.lock();
+        let r = g.finish_abort(&mut txn);
+        self.cv.notify_all();
+        r
+    }
+
+    /// Commit: assign a CSN, write the WAL group and make it durable.
+    pub fn commit(&self, mut txn: Txn) -> PgResult<()> {
+        let mut g = self.lock();
+        if txn.ops.is_empty() {
+            // read-only: nothing to log
+            g.xacts.remove(&txn.oxid);
+            g.active.remove(&txn.oxid);
+            g.trim();
+            self.cv.notify_all();
+            return Ok(());
+        }
+        let csn = g.last_csn + 1;
+        if let Some(w) = g.wal.as_mut() {
+            w.append(&WalRecord::Commit { oxid: txn.oxid, csn, ops: std::mem::take(&mut txn.ops) });
+            if let Err(e) = w.flush(true) {
+                let _ = g.finish_abort(&mut txn);
+                self.cv.notify_all();
+                return Err(e);
+            }
+        }
+        g.last_csn = csn;
+        g.xacts.insert(txn.oxid, XState::Committed(csn));
+        g.active.remove(&txn.oxid);
+        for d in txn.dropped.drain(..) {
+            g.pending_drops.push((d, csn));
+        }
+        g.trim();
+        self.cv.notify_all();
+        let wal_big = g.wal.as_ref().is_some_and(|w| w.size > g.opts.checkpoint_wal_bytes);
+        let too_many_pages = g.bt.page_count() > g.opts.max_pages + g.opts.max_pages / 4;
+        if wal_big || (too_many_pages && g.dir.is_some()) {
+            checkpoint_locked(&mut g)?;
+        }
+        Ok(())
+    }
+
+    /// Block until the transaction we conflicted with finishes.
+    pub fn wait(&self, txn: &mut Txn) -> PgResult<()> {
+        let Some(holder) = txn.wait_on.take() else { return Ok(()) };
+        let mut g = self.lock();
+        // deadlock detection on the waits-for graph
+        let mut h = holder;
+        while let Some(&next) = g.waits.get(&h) {
+            if next == txn.oxid {
+                return Err(PgError::new("40P01", "deadlock detected").with_detail(format!(
+                    "Transaction {} waits for transaction {}, which waits for transaction {}.",
+                    txn.oxid, holder, txn.oxid
+                )));
+            }
+            h = next;
+        }
+        g.waits.insert(txn.oxid, holder);
+        while g.xstate(holder) == XState::InProgress {
+            g = self.cv.wait(g).unwrap_or_else(|p| p.into_inner());
+        }
+        g.waits.remove(&txn.oxid);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Reads
+    // ------------------------------------------------------------------
+
+    /// All rows of a tree visible to the transaction, in key order.
+    pub fn scan(&self, txn: &Txn, tree: TreeId) -> PgResult<Vec<(Key, Row)>> {
+        let mut g = self.lock();
+        if !g.bt.has_tree(tree) {
+            return Err(PgError::new("XX000", format!("storage tree {tree} does not exist")));
+        }
+        let mut tuples = Vec::new();
+        g.bt.for_each(tree, &mut |t| tuples.push(t.clone()))?;
+        Ok(tuples
+            .into_iter()
+            .filter_map(|t| {
+                let r = g.read_version(&t, txn.oxid, txn.snapshot)?;
+                Some((t.key, r))
+            })
+            .collect())
+    }
+
+    pub fn get(&self, txn: &Txn, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<Option<Row>> {
+        let mut g = self.lock();
+        let t = g.bt.get(tree, key)?;
+        Ok(t.and_then(|t| g.read_version(&t, txn.oxid, txn.snapshot)))
+    }
+
+    /// Latest versions regardless of snapshot, for uniqueness checks:
+    /// (row, Some(oxid)) when another running transaction holds the row.
+    pub fn scan_latest(&self, txn: &Txn, tree: TreeId) -> PgResult<Vec<(Row, Option<Oxid>)>> {
+        let mut g = self.lock();
+        let mut tuples = Vec::new();
+        g.bt.for_each(tree, &mut |t| tuples.push(t.clone()))?;
+        let mut out = Vec::new();
+        for t in tuples {
+            if t.hdr.xact == txn.oxid {
+                if !t.hdr.deleted {
+                    out.push((t.row, None));
+                }
+                continue;
+            }
+            match g.xstate(t.hdr.xact) {
+                XState::InProgress => out.push((t.row, Some(t.hdr.xact))),
+                XState::Committed(_) if !t.hdr.deleted => out.push((t.row, None)),
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    // ------------------------------------------------------------------
+    // Writes
+    // ------------------------------------------------------------------
+
+    /// Insert, update or delete the row with `key`, taking the row lock.
+    /// On a conflict with a running transaction this returns an error with
+    /// WAIT_SQLSTATE and sets `txn.wait_on`; the caller rolls back to its
+    /// statement mark, calls [`Storage::wait`] and retries.
+    pub fn write(&self, txn: &mut Txn, tree: TreeId, key: Key, mode: WriteMode, row: Option<Row>) -> PgResult<Write> {
+        let mut g = self.lock();
+        let own = txn.oxid;
+        let horizon = g.horizon();
+        let l = g.bt.locate(tree, &key)?;
+        let loc = match l.pos {
+            Ok(i) => {
+                let t = g.bt.tuple(l.leaf, i).clone();
+                if t.hdr.xact != own {
+                    match g.xstate(t.hdr.xact) {
+                        XState::InProgress => {
+                            txn.wait_on = Some(t.hdr.xact);
+                            return Err(PgError::new(WAIT_SQLSTATE, "row is locked by another transaction"));
+                        }
+                        XState::Committed(c) if c > txn.snapshot && mode != WriteMode::Insert => {
+                            return Err(serialization_failure());
+                        }
+                        _ => {}
+                    }
+                }
+                let exists = !t.hdr.deleted;
+                match mode {
+                    WriteMode::Insert if exists => return Ok(Write::Duplicate),
+                    WriteMode::Update | WriteMode::Delete if !exists => return Ok(Write::NotFound),
+                    _ => {}
+                }
+                let reserve = t.reserve.max(t.data_size() as u32);
+                let new_row = match mode {
+                    WriteMode::Delete => t.row.clone(),
+                    _ => row.clone().expect("row for insert/update"),
+                };
+                let probe = LeafTuple { key: key.clone(), hdr: TupleHdr::frozen(), row: new_row.clone(), reserve };
+                Btrees::check_tuple_size(&probe)?;
+                let loc = g.undo.push(UndoRec { writer: own, prev: Some((t.hdr.clone(), t.row.clone(), t.reserve)) });
+                let hdr = TupleHdr { xact: own, deleted: mode == WriteMode::Delete, undo: loc };
+                *g.bt.tuple_mut(l.leaf, i) = LeafTuple { key: key.clone(), hdr, row: new_row, reserve };
+                let Inner { bt, xacts, .. } = &mut *g;
+                bt.refit(tree, &key, &|x| {
+                    x.hdr.deleted
+                        && (x.hdr.xact == 0 || matches!(xacts.get(&x.hdr.xact), Some(XState::Committed(c)) if *c <= horizon) || !xacts.contains_key(&x.hdr.xact))
+                })?;
+                loc
+            }
+            Err(_) => {
+                if mode != WriteMode::Insert {
+                    return Ok(Write::NotFound);
+                }
+                let row = row.clone().expect("row for insert");
+                let t = LeafTuple::new(key.clone(), TupleHdr { xact: own, deleted: false, undo: 0 }, row);
+                Btrees::check_tuple_size(&t)?;
+                let loc = g.undo.push(UndoRec { writer: own, prev: None });
+                let mut t = t;
+                t.hdr.undo = loc;
+                let Inner { bt, xacts, .. } = &mut *g;
+                let dead = |x: &LeafTuple| {
+                    x.hdr.deleted
+                        && (x.hdr.xact == 0 || matches!(xacts.get(&x.hdr.xact), Some(XState::Committed(c)) if *c <= horizon) || !xacts.contains_key(&x.hdr.xact))
+                };
+                if let Err(e) = bt.insert(tree, t, &dead) {
+                    g.undo.recs.pop_back();
+                    return Err(e);
+                }
+                loc
+            }
+        };
+        txn.undo.push((tree, key.clone(), loc));
+        txn.ops.push(match mode {
+            WriteMode::Delete => WalOp::Delete { tree, key },
+            _ => WalOp::Put { tree, key, row: row.unwrap() },
+        });
+        Ok(Write::Done)
+    }
+
+    // ------------------------------------------------------------------
+    // DDL and non-transactional counters
+    // ------------------------------------------------------------------
+
+    pub fn create_tree(&self, txn: &mut Txn, tree: TreeId) -> PgResult<()> {
+        let mut g = self.lock();
+        g.bt.create_tree(tree)?;
+        txn.created.push(tree);
+        txn.ops.push(WalOp::CreateTree { tree });
+        Ok(())
+    }
+
+    /// Drop takes effect at commit; storage is reclaimed once no snapshot
+    /// can see the table any more.
+    pub fn drop_tree(&self, txn: &mut Txn, tree: TreeId) {
+        txn.dropped.push(tree);
+        txn.ops.push(WalOp::DropTree { tree });
+    }
+
+    pub fn alloc_oid(&self) -> u32 {
+        let mut g = self.lock();
+        let o = g.next_oid;
+        g.next_oid += 1;
+        let next = g.next_oid;
+        if let Some(w) = g.wal.as_mut() {
+            w.append(&WalRecord::Oid { next });
+            let _ = w.flush(false);
+        }
+        o
+    }
+
+    /// nextval() of a table-local sequence (serial column or hidden ctid).
+    pub fn nextval(&self, tree: TreeId, col: u16) -> i64 {
+        let mut g = self.lock();
+        let v = {
+            let e = g.seqs.entry((tree, col)).or_insert(0);
+            *e += 1;
+            *e
+        };
+        if let Some(w) = g.wal.as_mut() {
+            w.append(&WalRecord::Seq { tree, col, value: v });
+            // written out (not fsynced) right away; commits that use the value make it durable
+            let _ = w.flush(false);
+        }
+        v
+    }
+
+    pub fn checkpoint(&self) -> PgResult<()> {
+        let mut g = self.lock();
+        checkpoint_locked(&mut g)
+    }
+}
+
+// ----------------------------------------------------------------------
+// Copy-on-write checkpoint
+// ----------------------------------------------------------------------
+
+const CONTROL_MAGIC: u32 = 0x5245_4354; // "RECT"
+const MAP_MAGIC: u32 = 0x5245_4D50; // "REMP"
+
+fn map_path(dir: &Path, tree: TreeId, chkp: u64) -> PathBuf {
+    dir.join("trees").join(format!("{tree}.{chkp}.map"))
+}
+
+fn wal_path(dir: &Path, chkp: u64) -> PathBuf {
+    dir.join("wal").join(format!("{chkp}.wal"))
+}
+
+fn write_durable(path: &Path, data: &[u8]) -> PgResult<()> {
+    use std::io::Write as _;
+    let tmp = path.with_extension("tmp");
+    {
+        let mut f = fs::File::create(&tmp).map_err(io_err)?;
+        f.write_all(data).map_err(io_err)?;
+        f.sync_all().map_err(io_err)?;
+    }
+    fs::rename(&tmp, path).map_err(io_err)?;
+    if let Some(parent) = path.parent() {
+        if let Ok(d) = fs::File::open(parent) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
+}
+
+fn with_crc(mut b: Vec<u8>) -> Vec<u8> {
+    let c = codec::crc32c(&b);
+    codec::put_u32(&mut b, c);
+    b
+}
+
+fn check_crc(b: &[u8]) -> Option<&[u8]> {
+    if b.len() < 4 {
+        return None;
+    }
+    let (body, c) = b.split_at(b.len() - 4);
+    (codec::crc32c(body) == u32::from_le_bytes(c.try_into().ok()?)).then_some(body)
+}
+
+/// Write the image of a page (and, for inner pages, its in-memory
+/// subtree). Unchanged pages keep their block; changed ones go to free
+/// blocks. Returns the page's block in the new image.
+fn write_page(g: &mut Inner, tree: TreeId, pid: PageId, ckpt: u32, horizon: Csn, evict: bool) -> PgResult<BlockNo> {
+    let is_leaf = matches!(g.bt.body(pid), Body::Leaf(_));
+    if is_leaf {
+        // freeze tuples visible to everyone and drop dead ones (page-level cleanup)
+        let mut in_progress = false;
+        let states: Vec<XState> = match g.bt.body(pid) {
+            Body::Leaf(items) => items.iter().map(|t| g.xstate(t.hdr.xact)).collect(),
+            _ => unreachable!(),
+        };
+        if let Body::Leaf(items) = g.bt.body_mut(pid) {
+            let mut keep = Vec::with_capacity(items.len());
+            for (mut t, s) in std::mem::take(items).into_iter().zip(states) {
+                match s {
+                    XState::Committed(c) if c <= horizon => {
+                        if t.hdr.deleted {
+                            continue;
+                        }
+                        t.hdr = TupleHdr::frozen();
+                        t.reserve = 0;
+                    }
+                    XState::InProgress => in_progress = true,
+                    _ => {}
+                }
+                keep.push(t);
+            }
+            *items = keep;
+        }
+        let (dirty, block) = {
+            let p = g.bt.page(pid);
+            (p.dirty, p.block)
+        };
+        if dirty || block.is_none() {
+            // the image holds the latest committed version of every row
+            let rows: Vec<(Key, Row)> = match g.bt.body(pid) {
+                Body::Leaf(items) => items.iter().filter_map(|t| g.read_version(t, 0, g.last_csn).map(|r| (t.key.clone(), r))).collect(),
+                _ => unreachable!(),
+            };
+            let refs: Vec<(&Key, &Row)> = rows.iter().map(|(k, r)| (k, r)).collect();
+            let img = btree::serialize_leaf(&refs, ckpt);
+            let b = g.bt.alloc_block(tree);
+            g.bt.write_block(tree, b, &img)?;
+            if let Some(old) = block {
+                g.bt.trees.get_mut(&tree).unwrap().file.released.push(old);
+            }
+            let p = g.bt.page_mut(pid);
+            p.block = Some(b);
+            p.dirty = in_progress;
+            return Ok(b);
+        }
+        return Ok(block.unwrap());
+    }
+
+    let children: Vec<Downlink> = match g.bt.body(pid) {
+        Body::Inner { children, .. } => children.clone(),
+        _ => unreachable!(),
+    };
+    let mut blocks = Vec::with_capacity(children.len());
+    let mut changed = false;
+    for (i, dl) in children.into_iter().enumerate() {
+        match dl {
+            Downlink::Disk(b) => blocks.push(b),
+            Downlink::Mem(c) => {
+                let before = g.bt.page(c).block;
+                let b = write_page(g, tree, c, ckpt, horizon, evict)?;
+                if before != Some(b) {
+                    changed = true;
+                }
+                blocks.push(b);
+                if evict && evictable(g, c) {
+                    g.bt.evict_child(pid, i, b);
+                }
+            }
+        }
+    }
+    let (dirty, block) = {
+        let p = g.bt.page(pid);
+        (p.dirty, p.block)
+    };
+    if dirty || changed || block.is_none() {
+        let img = match g.bt.body(pid) {
+            Body::Inner { level, keys, .. } => btree::serialize_inner(*level, keys, &blocks, ckpt),
+            _ => unreachable!(),
+        };
+        let b = g.bt.alloc_block(tree);
+        g.bt.write_block(tree, b, &img)?;
+        if let Some(old) = block {
+            g.bt.trees.get_mut(&tree).unwrap().file.released.push(old);
+        }
+        let p = g.bt.page_mut(pid);
+        p.block = Some(b);
+        p.dirty = false;
+        return Ok(b);
+    }
+    Ok(block.unwrap())
+}
+
+fn evictable(g: &Inner, pid: PageId) -> bool {
+    let p = g.bt.page(pid);
+    if p.dirty || p.block.is_none() {
+        return false;
+    }
+    match &p.body {
+        Body::Leaf(items) => items.iter().all(|t| t.hdr.xact == 0),
+        Body::Inner { children, .. } => children.iter().all(|c| matches!(c, Downlink::Disk(_))),
+    }
+}
+
+fn checkpoint_locked(g: &mut Inner) -> PgResult<()> {
+    let Some(dir) = g.dir.clone() else { return Ok(()) };
+    let new = g.chkp + 1;
+    let horizon = g.horizon();
+    let evict = g.bt.page_count() > g.opts.max_pages;
+
+    // reclaim dropped trees nobody can see any more
+    let mut dropped_files = Vec::new();
+    let drops = std::mem::take(&mut g.pending_drops);
+    for (t, c) in drops {
+        if c <= horizon {
+            if let Some(p) = g.bt.drop_tree(t) {
+                dropped_files.push(p);
+            }
+        } else {
+            g.pending_drops.push((t, c));
+        }
+    }
+
+    let mut ids: Vec<TreeId> = g.bt.trees.keys().copied().collect();
+    ids.sort();
+    let mut maps = Vec::new();
+    for &id in &ids {
+        {
+            let f = &mut g.bt.trees.get_mut(&id).unwrap().file;
+            f.free = (0..f.nblocks).filter(|b| !f.used.contains(b)).rev().collect();
+            f.allocated.clear();
+            f.released.clear();
+        }
+        let root = match g.bt.trees[&id].root {
+            Downlink::Disk(b) => b,
+            Downlink::Mem(pid) => write_page(g, id, pid, new as u32, horizon, evict)?,
+        };
+        let f = &g.bt.trees[&id].file;
+        if let Some(file) = &f.file {
+            file.sync_data().map_err(io_err)?;
+        }
+        let mut used: BTreeSet<BlockNo> = f.used.clone();
+        for b in &f.released {
+            used.remove(b);
+        }
+        used.extend(f.allocated.iter().copied());
+        let mut m = Vec::new();
+        codec::put_u32(&mut m, MAP_MAGIC);
+        codec::put_u32(&mut m, root);
+        codec::put_u32(&mut m, f.nblocks);
+        codec::put_u32(&mut m, used.len() as u32);
+        for b in &used {
+            codec::put_u32(&mut m, *b);
+        }
+        write_durable(&map_path(&dir, id, new), &with_crc(m))?;
+        maps.push((id, used));
+    }
+
+    // fresh WAL for the new checkpoint
+    let new_wal = wal_path(&dir, new);
+    let mut writer = WalWriter::open(&new_wal, 0)?;
+    writer.sync = g.opts.sync_commit;
+    writer.flush(true)?;
+
+    // the control file switch makes the checkpoint current
+    let mut c = Vec::new();
+    codec::put_u32(&mut c, CONTROL_MAGIC);
+    codec::put_u64(&mut c, new);
+    codec::put_u64(&mut c, g.last_csn);
+    codec::put_u64(&mut c, g.next_oxid);
+    codec::put_u32(&mut c, g.next_oid);
+    codec::put_u32(&mut c, g.seqs.len() as u32);
+    for ((t, col), v) in &g.seqs {
+        codec::put_u32(&mut c, *t);
+        codec::put_u16(&mut c, *col);
+        codec::put_u64(&mut c, *v as u64);
+    }
+    codec::put_u32(&mut c, ids.len() as u32);
+    for id in &ids {
+        codec::put_u32(&mut c, *id);
+    }
+    write_durable(&dir.join("control"), &with_crc(c))?;
+
+    // old image's exclusive blocks are free from now on
+    for (id, used) in maps {
+        let f = &mut g.bt.trees.get_mut(&id).unwrap().file;
+        f.used = used;
+        f.free.clear();
+        f.allocated.clear();
+        f.released.clear();
+        let _ = fs::remove_file(map_path(&dir, id, g.chkp));
+    }
+    let _ = fs::remove_file(wal_path(&dir, g.chkp));
+    for p in dropped_files {
+        let _ = fs::remove_file(p);
+    }
+    g.chkp = new;
+    g.wal = Some(writer);
+    Ok(())
+}
+
+// ----------------------------------------------------------------------
+// Recovery
+// ----------------------------------------------------------------------
+
+fn recover(g: &mut Inner, dir: &Path) -> PgResult<()> {
+    let bad = |what: &str| PgError::new("XX001", format!("invalid {what} in {}", dir.display()));
+    let data = fs::read(dir.join("control")).map_err(io_err)?;
+    let body = check_crc(&data).ok_or_else(|| bad("control file"))?;
+    let mut r = Reader::new(body);
+    if r.u32() != Some(CONTROL_MAGIC) {
+        return Err(bad("control file"));
+    }
+    let parse = |r: &mut Reader| -> Option<(u64, u64, u64, u32, BTreeMap<(TreeId, u16), i64>, Vec<TreeId>)> {
+        let chkp = r.u64()?;
+        let csn = r.u64()?;
+        let oxid = r.u64()?;
+        let oid = r.u32()?;
+        let mut seqs = BTreeMap::new();
+        for _ in 0..r.u32()? {
+            let t = r.u32()?;
+            let c = r.u16()?;
+            seqs.insert((t, c), r.u64()? as i64);
+        }
+        let mut ids = Vec::new();
+        for _ in 0..r.u32()? {
+            ids.push(r.u32()?);
+        }
+        Some((chkp, csn, oxid, oid, seqs, ids))
+    };
+    let (chkp, csn, oxid, oid, seqs, ids) = parse(&mut r).ok_or_else(|| bad("control file"))?;
+    g.chkp = chkp;
+    g.last_csn = csn;
+    g.next_oxid = oxid;
+    g.next_oid = oid;
+    g.seqs = seqs;
+
+    for id in ids {
+        let m = fs::read(map_path(dir, id, chkp)).map_err(io_err)?;
+        let body = check_crc(&m).ok_or_else(|| bad("map file"))?;
+        let mut r = Reader::new(body);
+        let parsed = (|| {
+            if r.u32()? != MAP_MAGIC {
+                return None;
+            }
+            let root = r.u32()?;
+            let nblocks = r.u32()?;
+            let mut used = BTreeSet::new();
+            for _ in 0..r.u32()? {
+                used.insert(r.u32()?);
+            }
+            Some((root, nblocks, used))
+        })();
+        let (root, nblocks, used) = parsed.ok_or_else(|| bad("map file"))?;
+        g.bt.open_tree(id, Some(root), nblocks, used)?;
+    }
+
+    // redo committed work after the checkpoint
+    let path = wal_path(dir, chkp);
+    let (recs, end) = wal::read_all(&path)?;
+    for rec in recs {
+        match rec {
+            WalRecord::Commit { oxid, csn, ops } => {
+                g.next_oxid = g.next_oxid.max(oxid + 1);
+                g.last_csn = g.last_csn.max(csn);
+                for op in ops {
+                    match op {
+                        WalOp::CreateTree { tree } => {
+                            if !g.bt.has_tree(tree) {
+                                g.bt.create_tree(tree)?;
+                            }
+                        }
+                        WalOp::DropTree { tree } => {
+                            if let Some(p) = g.bt.drop_tree(tree) {
+                                let _ = fs::remove_file(p);
+                            }
+                        }
+                        WalOp::Put { tree, key, row } => {
+                            let l = g.bt.locate(tree, &key)?;
+                            match l.pos {
+                                Ok(i) => *g.bt.tuple_mut(l.leaf, i) = LeafTuple::new(key.clone(), TupleHdr::frozen(), row),
+                                Err(_) => g.bt.insert(tree, LeafTuple::new(key.clone(), TupleHdr::frozen(), row), &|_| false)?,
+                            }
+                            g.bt.refit(tree, &key, &|_| false)?;
+                        }
+                        WalOp::Delete { tree, key } => {
+                            g.bt.remove(tree, &key)?;
+                        }
+                    }
+                }
+            }
+            WalRecord::Seq { tree, col, value } => {
+                let e = g.seqs.entry((tree, col)).or_insert(0);
+                *e = (*e).max(value);
+            }
+            WalRecord::Oid { next } => g.next_oid = g.next_oid.max(next),
+        }
+    }
+    let mut w = WalWriter::open(&path, end)?;
+    w.sync = g.opts.sync_commit;
+    g.wal = Some(w);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

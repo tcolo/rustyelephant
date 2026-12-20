@@ -14,6 +14,7 @@ pub mod funcs;
 pub mod lexer;
 pub mod numeric;
 pub mod parser;
+pub mod storage;
 pub mod plan;
 pub mod types;
 

@@ -201,6 +201,27 @@ impl<'a> Parser<'a> {
                     Ok(Statement::Rollback)
                 }
                 "set" => self.set(),
+                "deallocate" => {
+                    self.next();
+                    self.eat_kw("prepare");
+                    let tag = if self.eat_kw("all") { "DEALLOCATE ALL" } else {
+                        self.label()?;
+                        "DEALLOCATE"
+                    };
+                    Ok(Statement::Utility { tag: tag.into() })
+                }
+                "discard" => {
+                    self.next();
+                    let what = self.label()?;
+                    if !["all", "plans", "sequences", "temp", "temporary"].contains(&what.as_str()) {
+                        return Err(self.syntax_error());
+                    }
+                    Ok(Statement::Utility { tag: format!("DISCARD {}", what.to_uppercase()) })
+                }
+                "checkpoint" => {
+                    self.next();
+                    Ok(Statement::Checkpoint)
+                }
                 "show" => {
                     self.next();
                     let mut name = self.label()?;
@@ -251,6 +272,7 @@ impl<'a> Parser<'a> {
     }
 
     fn create(&mut self) -> PgResult<Statement> {
+        let start = self.toks[self.i].pos;
         self.expect_kw("create")?;
         let _ = self.eat_kw("temp") || self.eat_kw("temporary") || self.eat_kw("unlogged");
         if !self.eat_kw("table") {
@@ -284,7 +306,9 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(&Token::RParen)?;
-        Ok(Statement::CreateTable(CreateTableStmt { name, if_not_exists, columns, constraints }))
+        let end = self.toks[self.i].pos;
+        let source = self.sql[start..end].trim().to_string();
+        Ok(Statement::CreateTable(CreateTableStmt { name, if_not_exists, columns, constraints, source }))
     }
 
     fn paren_ident_list(&mut self) -> PgResult<Vec<String>> {

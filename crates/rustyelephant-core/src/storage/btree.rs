@@ -1,0 +1,656 @@
+//! Index-organized B+-trees with dual pointers (OrioleDB src/btree/*).
+//!
+//! Every table is a tree keyed by its primary key; leaf tuples are the rows.
+//! A downlink in an in-memory non-leaf page points either to another
+//! in-memory page or to a storage block ("dual pointers"), so there is no
+//! buffer mapping table: storage pages are loaded on demand and the
+//! downlink is swapped to the in-memory page.
+//!
+//! On-disk page format (8 KB, little endian):
+//!   0  magic u32 "OREL"   4 flags u16 (LEAF=4)   6 level u16
+//!   8  nitems u16         10 reserved u16        12 checkpoint number u32
+//!   16 items ...          8188 CRC-32C of bytes 0..8188
+//! leaf item:  key row, data row         (versions on disk are always frozen)
+//! inner page: child0 block u32, then (key row, child block u32) per separator
+
+use super::codec::{self, Key, Reader, cmp_keys};
+use crate::catalog::Row;
+use crate::error::{PgError, PgResult};
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, HashMap};
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+
+pub const BLCKSZ: usize = 8192;
+const PAGE_HEADER: usize = 16;
+const PAGE_USABLE: usize = BLCKSZ - PAGE_HEADER - 4;
+const MAGIC: u32 = 0x4C45_524F; // "OREL"
+const FLAG_LEAF: u16 = 0x0004;
+/// Largest tuple accepted: a page must hold at least two of them.
+pub const MAX_TUPLE: usize = PAGE_USABLE / 2 - 32;
+
+pub type PageId = usize;
+pub type BlockNo = u32;
+pub type TreeId = u32;
+pub type Oxid = u64;
+pub type UndoLoc = u64;
+
+/// Downlink of a non-leaf page: the dual pointer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Downlink {
+    Mem(PageId),
+    Disk(BlockNo),
+}
+
+/// Leaf tuple header (BTreeLeafTuphdr): writer transaction, deleted flag,
+/// and the location of the previous version in the undo log.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TupleHdr {
+    /// oxid of the transaction that wrote this version; 0 = frozen
+    pub xact: Oxid,
+    pub deleted: bool,
+    /// previous version in the undo log; 0 = none
+    pub undo: UndoLoc,
+}
+
+impl TupleHdr {
+    pub fn frozen() -> Self {
+        TupleHdr { xact: 0, deleted: false, undo: 0 }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LeafTuple {
+    pub key: Key,
+    pub hdr: TupleHdr,
+    pub row: Row,
+    /// space reserved for an older (possibly larger) version that a
+    /// checkpoint image may still need; cleared when the tuple is frozen
+    pub reserve: u32,
+}
+
+impl LeafTuple {
+    pub fn new(key: Key, hdr: TupleHdr, row: Row) -> Self {
+        LeafTuple { key, hdr, row, reserve: 0 }
+    }
+    pub fn data_size(&self) -> usize {
+        codec::encoded_len(&self.key) + codec::encoded_len(&self.row)
+    }
+    fn size(&self) -> usize {
+        self.data_size().max(self.reserve as usize) + 16
+    }
+}
+
+#[derive(Debug)]
+pub enum Body {
+    Leaf(Vec<LeafTuple>),
+    /// children.len() == keys.len() + 1; child i holds keys in [keys[i-1], keys[i])
+    Inner { level: u16, keys: Vec<Key>, children: Vec<Downlink> },
+}
+
+#[derive(Debug)]
+pub struct Page {
+    pub body: Body,
+    /// block holding this page's image in the latest checkpoint
+    pub block: Option<BlockNo>,
+    /// modified since that image was written
+    pub dirty: bool,
+}
+
+impl Page {
+    fn size(&self) -> usize {
+        match &self.body {
+            Body::Leaf(items) => items.iter().map(|t| t.size() - 16 + 4).sum(),
+            Body::Inner { keys, children, .. } => 4 * children.len() + keys.iter().map(|k| codec::encoded_len(k)).sum::<usize>(),
+        }
+    }
+}
+
+/// Storage file of one tree plus its copy-on-write free-space state.
+#[derive(Debug, Default)]
+pub struct TreeFile {
+    pub path: Option<PathBuf>,
+    pub file: Option<File>,
+    /// file length in blocks, as recorded by the latest checkpoint map
+    pub nblocks: u32,
+    /// blocks referenced by the latest checkpoint image
+    pub used: BTreeSet<BlockNo>,
+    /// blocks of the current image that the running checkpoint replaced
+    pub released: Vec<BlockNo>,
+    /// blocks written by the running checkpoint
+    pub allocated: Vec<BlockNo>,
+    /// free blocks usable by the running checkpoint
+    pub free: Vec<BlockNo>,
+}
+
+#[derive(Debug)]
+pub struct Tree {
+    pub id: TreeId,
+    pub root: Downlink,
+    pub file: TreeFile,
+}
+
+/// Result of looking a key up in a leaf.
+pub struct Located {
+    pub leaf: PageId,
+    pub pos: Result<usize, usize>,
+}
+
+#[derive(Default)]
+pub struct Btrees {
+    pages: Vec<Option<Page>>,
+    free_pages: Vec<PageId>,
+    pub trees: HashMap<TreeId, Tree>,
+    pub dir: Option<PathBuf>,
+    /// pages loaded from storage (statistics)
+    pub loads: u64,
+}
+
+fn io_err(e: std::io::Error) -> PgError {
+    PgError::new("58030", format!("could not access storage: {e}"))
+}
+
+fn corrupt(what: &str) -> PgError {
+    PgError::new("XX001", format!("invalid page in block: {what}"))
+}
+
+impl Btrees {
+    pub fn new(dir: Option<PathBuf>) -> Self {
+        Btrees { dir, ..Default::default() }
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.pages.len() - self.free_pages.len()
+    }
+
+    pub fn alloc_page(&mut self, p: Page) -> PageId {
+        if let Some(id) = self.free_pages.pop() {
+            self.pages[id] = Some(p);
+            id
+        } else {
+            self.pages.push(Some(p));
+            self.pages.len() - 1
+        }
+    }
+
+    pub fn free_page(&mut self, id: PageId) {
+        self.pages[id] = None;
+        self.free_pages.push(id);
+    }
+
+    pub fn page(&self, id: PageId) -> &Page {
+        self.pages[id].as_ref().expect("page in pool")
+    }
+
+    pub fn page_mut(&mut self, id: PageId) -> &mut Page {
+        self.pages[id].as_mut().expect("page in pool")
+    }
+
+    pub fn tree_path(dir: &Path, id: TreeId) -> PathBuf {
+        dir.join("trees").join(format!("{id}.data"))
+    }
+
+    /// Create an empty tree (a single empty leaf in memory).
+    pub fn create_tree(&mut self, id: TreeId) -> PgResult<()> {
+        let root = self.alloc_page(Page { body: Body::Leaf(vec![]), block: None, dirty: true });
+        let mut file = TreeFile::default();
+        if let Some(dir) = &self.dir {
+            let path = Self::tree_path(dir, id);
+            let f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).map_err(io_err)?;
+            file.path = Some(path);
+            file.file = Some(f);
+        }
+        self.trees.insert(id, Tree { id, root: Downlink::Mem(root), file });
+        Ok(())
+    }
+
+    /// Open a tree whose image is in storage (used by recovery).
+    pub fn open_tree(&mut self, id: TreeId, root: Option<BlockNo>, nblocks: u32, used: BTreeSet<BlockNo>) -> PgResult<()> {
+        let dir = self.dir.clone().expect("open_tree needs a data directory");
+        let path = Self::tree_path(&dir, id);
+        let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(io_err)?;
+        let root = match root {
+            Some(b) => Downlink::Disk(b),
+            None => Downlink::Mem(self.alloc_page(Page { body: Body::Leaf(vec![]), block: None, dirty: true })),
+        };
+        let file = TreeFile { path: Some(path), file: Some(f), nblocks, used, ..Default::default() };
+        self.trees.insert(id, Tree { id, root, file });
+        Ok(())
+    }
+
+    /// Remove a tree from memory; returns its file path (deleted by the caller).
+    pub fn drop_tree(&mut self, id: TreeId) -> Option<PathBuf> {
+        let tree = self.trees.remove(&id)?;
+        let mut stack = vec![tree.root];
+        while let Some(dl) = stack.pop() {
+            if let Downlink::Mem(pid) = dl {
+                if let Body::Inner { children, .. } = &self.page(pid).body {
+                    stack.extend(children.iter().copied());
+                }
+                self.free_page(pid);
+            }
+        }
+        tree.file.path
+    }
+
+    pub fn has_tree(&self, id: TreeId) -> bool {
+        self.trees.contains_key(&id)
+    }
+
+    // ------------------------------------------------------------------
+    // Page I/O
+    // ------------------------------------------------------------------
+
+    fn load(&mut self, tree: TreeId, block: BlockNo) -> PgResult<PageId> {
+        let t = self.trees.get(&tree).expect("tree");
+        let f = t.file.file.as_ref().ok_or_else(|| corrupt("tree has no storage file"))?;
+        let mut buf = vec![0u8; BLCKSZ];
+        f.read_exact_at(&mut buf, block as u64 * BLCKSZ as u64).map_err(io_err)?;
+        let body = deserialize_page(&buf).ok_or_else(|| corrupt(&format!("tree {tree} block {block}")))?;
+        self.loads += 1;
+        Ok(self.alloc_page(Page { body, block: Some(block), dirty: false }))
+    }
+
+    pub fn write_block(&mut self, tree: TreeId, block: BlockNo, data: &[u8]) -> PgResult<()> {
+        let t = self.trees.get(&tree).expect("tree");
+        let f = t.file.file.as_ref().ok_or_else(|| corrupt("tree has no storage file"))?;
+        f.write_all_at(data, block as u64 * BLCKSZ as u64).map_err(io_err)
+    }
+
+    /// Resolve the root downlink to an in-memory page.
+    fn root_page(&mut self, tree: TreeId) -> PgResult<PageId> {
+        match self.trees[&tree].root {
+            Downlink::Mem(p) => Ok(p),
+            Downlink::Disk(b) => {
+                let p = self.load(tree, b)?;
+                self.trees.get_mut(&tree).unwrap().root = Downlink::Mem(p);
+                Ok(p)
+            }
+        }
+    }
+
+    /// Resolve child `idx` of an inner page, loading it from storage if needed.
+    fn child(&mut self, tree: TreeId, parent: PageId, idx: usize) -> PgResult<PageId> {
+        let dl = match &self.page(parent).body {
+            Body::Inner { children, .. } => children[idx],
+            Body::Leaf(_) => unreachable!(),
+        };
+        match dl {
+            Downlink::Mem(p) => Ok(p),
+            Downlink::Disk(b) => {
+                let p = self.load(tree, b)?;
+                if let Body::Inner { children, .. } = &mut self.page_mut(parent).body {
+                    children[idx] = Downlink::Mem(p);
+                }
+                Ok(p)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Search
+    // ------------------------------------------------------------------
+
+    /// Descend to the leaf that holds `key`; returns the path of (inner page, child index).
+    fn descend(&mut self, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<(Vec<(PageId, usize)>, PageId)> {
+        let mut path = Vec::new();
+        let mut pid = self.root_page(tree)?;
+        loop {
+            let idx = match &self.page(pid).body {
+                Body::Leaf(_) => return Ok((path, pid)),
+                Body::Inner { keys, .. } => keys.partition_point(|k| cmp_keys(k, key) != Ordering::Greater),
+            };
+            path.push((pid, idx));
+            pid = self.child(tree, pid, idx)?;
+        }
+    }
+
+    pub fn locate(&mut self, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<Located> {
+        let (_, leaf) = self.descend(tree, key)?;
+        let pos = match &self.page(leaf).body {
+            Body::Leaf(items) => items.binary_search_by(|t| cmp_keys(&t.key, key)),
+            _ => unreachable!(),
+        };
+        Ok(Located { leaf, pos })
+    }
+
+    pub fn tuple(&self, leaf: PageId, i: usize) -> &LeafTuple {
+        match &self.page(leaf).body {
+            Body::Leaf(items) => &items[i],
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn tuple_mut(&mut self, leaf: PageId, i: usize) -> &mut LeafTuple {
+        let p = self.page_mut(leaf);
+        p.dirty = true;
+        match &mut p.body {
+            Body::Leaf(items) => &mut items[i],
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn get(&mut self, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<Option<LeafTuple>> {
+        let l = self.locate(tree, key)?;
+        Ok(l.pos.ok().map(|i| self.tuple(l.leaf, i).clone()))
+    }
+
+    /// Visit every leaf tuple in key order (loading pages as needed).
+    pub fn for_each(&mut self, tree: TreeId, f: &mut dyn FnMut(&LeafTuple)) -> PgResult<()> {
+        let root = self.root_page(tree)?;
+        self.visit(tree, root, f)
+    }
+
+    fn visit(&mut self, tree: TreeId, pid: PageId, f: &mut dyn FnMut(&LeafTuple)) -> PgResult<()> {
+        let n = match &self.page(pid).body {
+            Body::Leaf(items) => {
+                items.iter().for_each(|t| f(t));
+                return Ok(());
+            }
+            Body::Inner { children, .. } => children.len(),
+        };
+        for i in 0..n {
+            let c = self.child(tree, pid, i)?;
+            self.visit(tree, c, f)?;
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Modification
+    // ------------------------------------------------------------------
+
+    /// Insert a tuple whose key is not present. `is_dead` tells page
+    /// compaction which tuples may be removed before splitting.
+    pub fn insert(&mut self, tree: TreeId, t: LeafTuple, is_dead: &dyn Fn(&LeafTuple) -> bool) -> PgResult<()> {
+        Self::check_tuple_size(&t)?;
+        let (path, leaf) = self.descend(tree, &t.key)?;
+        {
+            let p = self.page_mut(leaf);
+            p.dirty = true;
+            let Body::Leaf(items) = &mut p.body else { unreachable!() };
+            let pos = items.binary_search_by(|x| cmp_keys(&x.key, &t.key)).unwrap_err();
+            items.insert(pos, t);
+        }
+        if self.page(leaf).size() <= PAGE_USABLE {
+            return Ok(());
+        }
+        // compaction first (OrioleDB compacts a page before splitting it)
+        {
+            let p = self.page_mut(leaf);
+            let Body::Leaf(items) = &mut p.body else { unreachable!() };
+            items.retain(|x| !is_dead(x));
+        }
+        if self.page(leaf).size() <= PAGE_USABLE {
+            return Ok(());
+        }
+        self.split(tree, path, leaf)
+    }
+
+    /// Re-check page fill after a tuple grew in place; compacts or splits.
+    pub fn refit(&mut self, tree: TreeId, key: &[crate::types::Datum], is_dead: &dyn Fn(&LeafTuple) -> bool) -> PgResult<()> {
+        let (path, leaf) = self.descend(tree, key)?;
+        if self.page(leaf).size() <= PAGE_USABLE {
+            return Ok(());
+        }
+        {
+            let p = self.page_mut(leaf);
+            let Body::Leaf(items) = &mut p.body else { unreachable!() };
+            items.retain(|x| !is_dead(x) || cmp_keys(&x.key, key) == Ordering::Equal);
+        }
+        if self.page(leaf).size() <= PAGE_USABLE {
+            return Ok(());
+        }
+        self.split(tree, path, leaf)
+    }
+
+    pub fn check_tuple_size(t: &LeafTuple) -> PgResult<()> {
+        if t.size() > MAX_TUPLE {
+            return Err(PgError::new("54000", format!("row is too big: size {}, maximum size {}", t.data_size(), MAX_TUPLE)));
+        }
+        Ok(())
+    }
+
+    /// Physically remove a tuple (rollback of an insert, replay, compaction).
+    pub fn remove(&mut self, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<bool> {
+        let l = self.locate(tree, key)?;
+        if let Ok(i) = l.pos {
+            let p = self.page_mut(l.leaf);
+            p.dirty = true;
+            if let Body::Leaf(items) = &mut p.body {
+                items.remove(i);
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Split an overfull page and propagate separators upward.
+    fn split(&mut self, tree: TreeId, mut path: Vec<(PageId, usize)>, mut pid: PageId) -> PgResult<()> {
+        loop {
+            let (sep, right_body) = {
+                let p = self.page_mut(pid);
+                p.dirty = true;
+                match &mut p.body {
+                    Body::Leaf(items) => {
+                        // split by size, so both halves fit
+                        let total: usize = items.iter().map(|t| t.size()).sum();
+                        let mut acc = 0;
+                        let mut at = items.len() / 2;
+                        for (i, t) in items.iter().enumerate() {
+                            acc += t.size();
+                            if acc >= total / 2 {
+                                at = (i + 1).clamp(1, items.len() - 1);
+                                break;
+                            }
+                        }
+                        let right = items.split_off(at);
+                        (right[0].key.clone(), Body::Leaf(right))
+                    }
+                    Body::Inner { level, keys, children } => {
+                        let mid = keys.len() / 2;
+                        let right_keys = keys.split_off(mid + 1);
+                        let sep = keys.pop().unwrap();
+                        let right_children = children.split_off(mid + 1);
+                        (sep, Body::Inner { level: *level, keys: right_keys, children: right_children })
+                    }
+                }
+            };
+            let level = match &self.page(pid).body {
+                Body::Leaf(_) => 0,
+                Body::Inner { level, .. } => *level,
+            };
+            let right = self.alloc_page(Page { body: right_body, block: None, dirty: true });
+            match path.pop() {
+                None => {
+                    // split the root: the tree grows by one level
+                    let new_root = self.alloc_page(Page {
+                        body: Body::Inner { level: level + 1, keys: vec![sep], children: vec![Downlink::Mem(pid), Downlink::Mem(right)] },
+                        block: None,
+                        dirty: true,
+                    });
+                    self.trees.get_mut(&tree).unwrap().root = Downlink::Mem(new_root);
+                    return Ok(());
+                }
+                Some((parent, idx)) => {
+                    let p = self.page_mut(parent);
+                    p.dirty = true;
+                    if let Body::Inner { keys, children, .. } = &mut p.body {
+                        keys.insert(idx, sep);
+                        children.insert(idx + 1, Downlink::Mem(right));
+                    }
+                    if self.page(parent).size() <= PAGE_USABLE {
+                        return Ok(());
+                    }
+                    pid = parent;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Checkpoint support
+    // ------------------------------------------------------------------
+
+    /// Take the inner structure for a copy-on-write checkpoint walk.
+    pub fn body(&self, pid: PageId) -> &Body {
+        &self.page(pid).body
+    }
+
+    pub fn body_mut(&mut self, pid: PageId) -> &mut Body {
+        &mut self.page_mut(pid).body
+    }
+
+    /// Allocate a block for the running checkpoint (never one used by the
+    /// latest checkpoint image).
+    pub fn alloc_block(&mut self, tree: TreeId) -> BlockNo {
+        let f = &mut self.trees.get_mut(&tree).unwrap().file;
+        let b = match f.free.pop() {
+            Some(b) => b,
+            None => {
+                let b = f.nblocks;
+                f.nblocks += 1;
+                b
+            }
+        };
+        f.allocated.push(b);
+        b
+    }
+
+    /// Replace child `idx` of an inner page by its storage block (eviction).
+    pub fn evict_child(&mut self, parent: PageId, idx: usize, block: BlockNo) {
+        let old = if let Body::Inner { children, .. } = &mut self.page_mut(parent).body {
+            std::mem::replace(&mut children[idx], Downlink::Disk(block))
+        } else {
+            unreachable!()
+        };
+        if let Downlink::Mem(p) = old {
+            self.free_page(p);
+        }
+    }
+}
+
+pub fn serialize_leaf(items: &[(&Key, &Row)], ckpt: u32) -> Vec<u8> {
+    let mut b = Vec::with_capacity(BLCKSZ);
+    codec::put_u32(&mut b, MAGIC);
+    codec::put_u16(&mut b, FLAG_LEAF);
+    codec::put_u16(&mut b, 0);
+    codec::put_u16(&mut b, items.len() as u16);
+    codec::put_u16(&mut b, 0);
+    codec::put_u32(&mut b, ckpt);
+    for (k, r) in items {
+        codec::encode_row(&mut b, k);
+        codec::encode_row(&mut b, r);
+    }
+    finish_page(b)
+}
+
+pub fn serialize_inner(level: u16, keys: &[Key], blocks: &[BlockNo], ckpt: u32) -> Vec<u8> {
+    let mut b = Vec::with_capacity(BLCKSZ);
+    codec::put_u32(&mut b, MAGIC);
+    codec::put_u16(&mut b, 0);
+    codec::put_u16(&mut b, level);
+    codec::put_u16(&mut b, keys.len() as u16);
+    codec::put_u16(&mut b, 0);
+    codec::put_u32(&mut b, ckpt);
+    codec::put_u32(&mut b, blocks[0]);
+    for (k, c) in keys.iter().zip(&blocks[1..]) {
+        codec::encode_row(&mut b, k);
+        codec::put_u32(&mut b, *c);
+    }
+    finish_page(b)
+}
+
+fn finish_page(mut b: Vec<u8>) -> Vec<u8> {
+    assert!(b.len() <= BLCKSZ - 4, "page image overflow: {} bytes", b.len());
+    b.resize(BLCKSZ - 4, 0);
+    let crc = codec::crc32c(&b);
+    codec::put_u32(&mut b, crc);
+    b
+}
+
+fn deserialize_page(buf: &[u8]) -> Option<Body> {
+    if buf.len() != BLCKSZ {
+        return None;
+    }
+    let crc = u32::from_le_bytes(buf[BLCKSZ - 4..].try_into().ok()?);
+    if crc != codec::crc32c(&buf[..BLCKSZ - 4]) {
+        return None;
+    }
+    let mut r = Reader::new(&buf[..BLCKSZ - 4]);
+    if r.u32()? != MAGIC {
+        return None;
+    }
+    let flags = r.u16()?;
+    let level = r.u16()?;
+    let n = r.u16()? as usize;
+    r.u16()?;
+    r.u32()?;
+    if flags & FLAG_LEAF != 0 {
+        let mut items = Vec::with_capacity(n);
+        for _ in 0..n {
+            let key = codec::decode_row(&mut r)?;
+            let row = codec::decode_row(&mut r)?;
+            items.push(LeafTuple::new(key, TupleHdr::frozen(), row));
+        }
+        Some(Body::Leaf(items))
+    } else {
+        let mut children = vec![Downlink::Disk(r.u32()?)];
+        let mut keys = Vec::with_capacity(n);
+        for _ in 0..n {
+            keys.push(codec::decode_row(&mut r)?);
+            children.push(Downlink::Disk(r.u32()?));
+        }
+        Some(Body::Inner { level, keys, children })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Datum;
+    use std::collections::BTreeMap;
+
+    fn tup(k: i64, pad: usize) -> LeafTuple {
+        LeafTuple::new(vec![Datum::Int8(k)], TupleHdr::frozen(), vec![Datum::Int8(k), Datum::Text("x".repeat(pad))])
+    }
+
+    #[test]
+    fn insert_split_scan_against_model() {
+        let mut bt = Btrees::new(None);
+        bt.create_tree(1).unwrap();
+        let mut model = BTreeMap::new();
+        // pseudo-random order
+        let mut x: i64 = 12345;
+        for _ in 0..5000 {
+            x = (x * 1103515245 + 12345) % 2147483648;
+            let k = x % 20000;
+            if bt.get(1, &[Datum::Int8(k)]).unwrap().is_none() {
+                bt.insert(1, tup(k, (k % 50) as usize), &|_| false).unwrap();
+                model.insert(k, ());
+            } else if k % 3 == 0 {
+                bt.remove(1, &[Datum::Int8(k)]).unwrap();
+                model.remove(&k);
+            }
+        }
+        let mut keys = vec![];
+        bt.for_each(1, &mut |t| keys.push(t.key[0].as_i64().unwrap())).unwrap();
+        assert_eq!(keys, model.keys().copied().collect::<Vec<_>>());
+        assert!(bt.page_count() > 10, "tree should have split");
+    }
+
+    #[test]
+    fn page_roundtrip() {
+        let k1 = vec![Datum::Int4(1)];
+        let r1 = vec![Datum::Int4(1), Datum::Text("a".into())];
+        let img = serialize_leaf(&[(&k1, &r1)], 7);
+        match deserialize_page(&img).unwrap() {
+            Body::Leaf(items) => assert_eq!(items[0].row, r1),
+            _ => panic!(),
+        }
+        let mut bad = img.clone();
+        bad[20] ^= 1;
+        assert!(deserialize_page(&bad).is_none(), "checksum must catch corruption");
+    }
+}

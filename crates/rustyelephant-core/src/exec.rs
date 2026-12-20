@@ -15,8 +15,22 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
+/// Where scans get their rows: the storage engine under a transaction snapshot.
+pub trait RowSource {
+    fn scan(&self, table: &str) -> PgResult<Vec<Row>>;
+}
+
+/// A source with no tables (DEFAULT expressions and the like).
+pub struct NoRows;
+impl RowSource for NoRows {
+    fn scan(&self, table: &str) -> PgResult<Vec<Row>> {
+        Err(PgError::new(code::UNDEFINED_TABLE, format!("relation \"{table}\" does not exist")))
+    }
+}
+
 pub struct ExecCtx<'a> {
     pub catalog: &'a Catalog,
+    pub rows: &'a dyn RowSource,
     pub params: &'a [Datum],
     pub session: &'a SessionInfo,
     /// results of uncorrelated subqueries (InitPlans), keyed by plan address
@@ -24,8 +38,8 @@ pub struct ExecCtx<'a> {
 }
 
 impl<'a> ExecCtx<'a> {
-    pub fn new(catalog: &'a Catalog, params: &'a [Datum], session: &'a SessionInfo) -> Self {
-        ExecCtx { catalog, params, session, cache: RefCell::new(HashMap::new()) }
+    pub fn new(catalog: &'a Catalog, rows: &'a dyn RowSource, params: &'a [Datum], session: &'a SessionInfo) -> Self {
+        ExecCtx { catalog, rows, params, session, cache: RefCell::new(HashMap::new()) }
     }
 }
 
@@ -69,14 +83,7 @@ pub fn exec_query(q: &Query, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<V
 pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec<Row>> {
     match p {
         Plan::Result => Ok(vec![vec![]]),
-        Plan::SeqScan { table } => {
-            let t = ctx
-                .catalog
-                .tables
-                .get(table)
-                .ok_or_else(|| PgError::new(code::UNDEFINED_TABLE, format!("relation \"{table}\" does not exist")))?;
-            Ok(t.rows.clone())
-        }
+        Plan::SeqScan { table } => ctx.rows.scan(table),
         Plan::SubqueryScan { query } => exec_query(query, ctx, outer),
         Plan::Filter { input, qual } => {
             let rows = exec_plan(input, ctx, outer)?;

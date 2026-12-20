@@ -27,40 +27,37 @@ pub struct UniqueConstraint {
     pub primary: bool,
 }
 
+/// Table metadata (pg_class + pg_attribute + pg_constraint). The rows live
+/// in the storage tree with id `oid`.
 #[derive(Debug, Clone)]
 pub struct Table {
     pub name: String,
+    /// also the id of the table's index-organized storage tree
     pub oid: u32,
     pub columns: Vec<Column>,
-    pub rows: Vec<Row>,
     pub unique: Vec<UniqueConstraint>,
-    /// per-column sequence state for serial columns (last value)
-    pub sequences: BTreeMap<usize, i64>,
 }
 
 impl Table {
     pub fn column_index(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|c| c.name == name)
     }
+
+    /// Primary key columns: the table's tree is ordered by them. Tables
+    /// without a primary key use a hidden ctid key.
+    pub fn pk_columns(&self) -> Option<&[usize]> {
+        self.unique.iter().find(|u| u.primary).map(|u| u.columns.as_slice())
+    }
 }
 
+/// The catalog as seen by one statement's snapshot.
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
     pub tables: BTreeMap<String, Table>,
-    pub next_oid: u32,
-    /// bumped on every committed write; used for commit conflict detection
-    pub version: u64,
 }
 
 impl Catalog {
     pub fn new() -> Self {
-        // user OIDs start at FirstNormalObjectId
-        Catalog { tables: BTreeMap::new(), next_oid: 16384, version: 0 }
-    }
-
-    pub fn alloc_oid(&mut self) -> u32 {
-        let o = self.next_oid;
-        self.next_oid += 1;
-        o
+        Catalog { tables: BTreeMap::new() }
     }
 }
