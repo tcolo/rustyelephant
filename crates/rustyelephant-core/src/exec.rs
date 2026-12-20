@@ -19,10 +19,9 @@ use std::rc::Rc;
 /// Where scans get their rows: the storage engine under a transaction snapshot.
 pub trait RowSource {
     fn scan(&self, table: &str) -> PgResult<Vec<Row>>;
-    /// rows whose primary key falls in the range, in key order
-    fn scan_range(&self, table: &str, range: &KeyRange) -> PgResult<Vec<Row>>;
-    /// the row with this primary key
-    fn get(&self, table: &str, key: &[Datum]) -> PgResult<Option<Row>>;
+    /// rows found through an index (primary key or secondary) whose key
+    /// falls in the range, in index order
+    fn index_scan(&self, table: &str, index: &str, range: &KeyRange) -> PgResult<Vec<Row>>;
 }
 
 /// A source with no tables (DEFAULT expressions and the like).
@@ -31,11 +30,8 @@ impl RowSource for NoRows {
     fn scan(&self, table: &str) -> PgResult<Vec<Row>> {
         Err(PgError::new(code::UNDEFINED_TABLE, format!("relation \"{table}\" does not exist")))
     }
-    fn scan_range(&self, table: &str, _: &KeyRange) -> PgResult<Vec<Row>> {
+    fn index_scan(&self, table: &str, _: &str, _: &KeyRange) -> PgResult<Vec<Row>> {
         self.scan(table)
-    }
-    fn get(&self, table: &str, _: &[Datum]) -> PgResult<Option<Row>> {
-        self.scan(table).map(|_| None)
     }
 }
 
@@ -125,7 +121,7 @@ pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec
     match p {
         Plan::Result => Ok(vec![vec![]]),
         Plan::SeqScan { table } => ctx.rows.scan(table),
-        Plan::IndexScan { table, ranges, .. } => {
+        Plan::IndexScan { table, index, ranges } => {
             let mut evaluated = Vec::new();
             for r in ranges {
                 if let Some(kr) = eval_range(r, ctx, outer)? {
@@ -142,11 +138,11 @@ pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec
             }
             let mut out = Vec::new();
             for kr in &evaluated {
-                out.extend(ctx.rows.scan_range(table, kr)?);
+                out.extend(ctx.rows.index_scan(table, index, kr)?);
             }
             Ok(out)
         }
-        Plan::IndexNestLoop { join, left, table, keys, qual, right_width, .. } => {
+        Plan::IndexNestLoop { join, left, table, index, keys, qual, right_width, .. } => {
             let l = exec_plan(left, ctx, outer)?;
             let mut out = Vec::new();
             for lr in &l {
@@ -159,7 +155,8 @@ pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec
                 }
                 let mut matched = false;
                 if !null {
-                    if let Some(rr) = ctx.rows.get(table, &key)? {
+                    let range = KeyRange { lo: Some((key.clone(), true)), hi: Some((key, true)) };
+                    for rr in ctx.rows.index_scan(table, index, &range)? {
                         let mut row = lr.clone();
                         row.extend(rr);
                         let ok = match qual {

@@ -30,7 +30,8 @@ WAL is replayed on startup.
 | Row locks | The writer of the newest version holds the row. A conflicting writer rolls its statement back, waits for that transaction, then retries or fails with 40001. A waits-for graph detects deadlocks (40P01). |
 | Row-level WAL | Each commit writes its row changes as one group with a checksum and syncs before acknowledging. A torn tail is detected and ignored (`wal.rs`). |
 | Copy-on-write checkpoints | Changed pages, and the parents that point to them, go to blocks that the current image doesn't use. Per-tree map files hold the root and used blocks, and an atomically replaced `control` file makes the new image current. A crash at any point leaves a consistent image plus WAL. |
-| System trees | Table definitions live in a catalog tree, so CREATE, DROP and TRUNCATE TABLE are transactional. |
+| Secondary indexes | Each index is its own tree. An entry is the indexed values followed by the primary key, with no payload, and entries are versioned like rows. A lookup finds entries, then fetches rows by primary key. Every UNIQUE constraint gets an index, and uniqueness is checked against the newest entries: a live one is a violation, and one written by a running transaction means waiting for it. |
+| System trees | Table and index definitions live in a catalog tree, so CREATE, DROP and TRUNCATE TABLE and CREATE and DROP INDEX are transactional. |
 
 Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
 `trees/<oid>.<checkpoint>.map` and `wal/<checkpoint>.wal`.
@@ -41,7 +42,6 @@ Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
 - persisting the undo log (checkpoint images hold committed versions only, so recovery is plain redo)
 - compression
 - TOAST (rows must fit in half a page)
-- secondary index trees (non-primary-key UNIQUE checks scan the table)
 - parallel WAL apply
 
 ## Layout
@@ -74,15 +74,15 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **Aggregates:** count (including `count(DISTINCT)`), sum, avg, min, max, bool_and/or and string_agg, all with FILTER.
 - **Functions:** about 45 built-ins, covering string, math and session functions plus `pg_typeof`.
 - **Types:** bool, int2/4/8, float4/8, **numeric** (arbitrary precision with PostgreSQL's scale rules, `select_div_scale`, NaN/±Infinity and `numeric(p,s)`), text, `varchar(n)` and `char(n)`. Unknown-literal and parameter type resolution work as in PostgreSQL.
-- **DDL/DML:** CREATE TABLE (PRIMARY KEY, UNIQUE, NOT NULL, DEFAULT, serial), DROP and TRUNCATE. INSERT supports VALUES, SELECT and DEFAULT VALUES, and INSERT, UPDATE and DELETE all support RETURNING. Constraint errors carry PostgreSQL's messages and DETAIL lines.
+- **DDL/DML:** CREATE TABLE (PRIMARY KEY, UNIQUE, NOT NULL, DEFAULT, serial), DROP and TRUNCATE, and `CREATE [UNIQUE] INDEX` / `DROP INDEX`. INSERT supports VALUES, SELECT and DEFAULT VALUES, and INSERT, UPDATE and DELETE all support RETURNING. Constraint errors carry PostgreSQL's messages and DETAIL lines.
 - **Transactions:** BEGIN, COMMIT and ROLLBACK at repeatable read, the aborted-transaction state (25P02), and implicit transactions for multi-statement queries. Statements outside a block retry with a fresh snapshot after a conflict, which gives them read committed behavior. Also CHECKPOINT, DEALLOCATE and DISCARD.
 - **Protocol:** simple and extended query, text and binary formats (including binary numeric), typed or inferred parameters, NOTICE/WARNING messages, SQLSTATE plus detail, hint and syntax-error position, and SET/SHOW.
 
 ## Query planning
 
-The optimizer pass uses the table's primary-key tree in three ways:
-- **WHERE on the key:** equality on a leading prefix of the key columns, then a range (`<`, `<=`, `>`, `>=`, `BETWEEN`) or an `IN` list on the next column, becomes an **Index Scan**.
-- **Joins on the full primary key** become a **Nested Loop** whose inner side is one key lookup per outer row. This works for inner and left joins, whether the condition is in ON or in WHERE.
+The optimizer pass uses the primary-key tree and secondary indexes in three ways:
+- **WHERE on indexed columns:** equality on a leading prefix of an index's columns, then a range (`<`, `<=`, `>`, `>=`, `BETWEEN`) or an `IN` list on the next column, becomes an **Index Scan**. When several indexes fit, the planner prefers a unique index fully matched by equalities, then the most matched columns, then the primary key, because it needs no second lookup.
+- **Joins on an index's leading columns** become a **Nested Loop** whose inner side is an index lookup per outer row. This works for inner and left joins, whether the condition is in ON or in WHERE, and lookups through non-unique indexes return every match.
 - **Correlated subqueries** keyed on the outer row get the same lookups.
 
 UPDATE and DELETE use the same key ranges. The full WHERE condition is always rechecked, so an index plan can only narrow a scan, never change its result. `SET enable_indexscan = off` turns this off, and the test suite runs over 400 generated queries both ways to confirm the results match.
@@ -96,6 +96,8 @@ UPDATE and DELETE use the same key ranges. The full WHERE condition is always re
          Index Cond: key = outer row
 ```
 
+CREATE INDEX holds a per-table DDL lock, like PostgreSQL's ShareLock. New writers to the table wait, writers already running are waited for, and the build then reads a fresh snapshot, so it can't miss rows. As a safety net, a writer whose commit overlaps an index change of the same table fails with 40001 (single statements retry automatically).
+
 Measured on a 50,000-row table (`tests/storage/index_bench.py`):
 
 | | index on | index off |
@@ -104,6 +106,14 @@ Measured on a 50,000-row table (`tests/storage/index_bench.py`):
 | update by key | 0.7 ms | 29 ms |
 | join of 2,000 orders to customers | 0.13 s | 112 s |
 | 1,000-row range | 2.5 ms | 28 ms |
+
+With secondary indexes on the same table size:
+
+| | no secondary index | with index |
+|---|---|---|
+| lookup by email (unique index) | 38 ms | 0.6 ms |
+| update by email | 36 ms | 0.6 ms |
+| `city = …`, 100 matching rows | 42 ms | 1.1 ms |
 
 ## Testing
 
@@ -129,6 +139,7 @@ exceptions and transaction status.
 ## Known gaps (next milestones)
 
 - **Storage:** see the OrioleDB gaps above. Data files use rustyelephant's own format, not PostgreSQL's heap.
-- **Planner:** primary-key access only, and no cost model. Plans are chosen by rule: index scans for equality, ranges and IN on key columns, and key lookups for joins on the full primary key. There are no hash or merge joins, statistics, or secondary indexes. EXPLAIN shows plan shapes without costs.
+- **Planner:** no cost model; plans are chosen by rule. There are no hash or merge joins, statistics, bitmap or index-only scans, or ORDER BY through an index. EXPLAIN shows plan shapes without costs.
+- **Indexes:** btree on plain columns only. Not yet: expression, partial, INCLUDE or concurrent builds, and ALTER TABLE ADD CONSTRAINT.
 - **Not implemented yet:** date/time, arrays, JSON, bytea and other types; WITH/CTEs, window functions, ALTER, indexes, views, sequences as objects, COPY, `pg_catalog` (so psql's `\d` doesn't work), and password authentication.
 - **Numeric details:** `sqrt`, `exp`, `ln` and `^` with numeric arguments compute in float8.

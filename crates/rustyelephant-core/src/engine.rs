@@ -12,7 +12,7 @@
 
 use crate::analyze::{Binder, SessionInfo};
 use crate::ast::*;
-use crate::catalog::{Catalog, Column, Row, Table, UniqueConstraint};
+use crate::catalog::{Catalog, Column, Index, Row, Table, UniqueConstraint};
 use crate::error::{PgError, PgResult, code};
 use crate::exec::{ExecCtx, NoRows, RowSource, eval, exec_query};
 use crate::pg_err;
@@ -46,15 +46,27 @@ impl Database {
     }
 
     /// The catalog as visible to `txn` (read from the catalog tree).
+    /// Rows: [name, oid, definition SQL, kind]; kind is "table", "index" or
+    /// "constraint" (an index backing a UNIQUE constraint). Catalogs written
+    /// before indexes existed have no kind column: those rows are tables.
     fn catalog(&self, txn: &Txn, info: &SessionInfo) -> PgResult<Catalog> {
         let rows = self.storage.scan(txn, CATALOG_TREE)?;
         let mut cat = Catalog::new();
         let mut cache = self.table_cache.lock().unwrap();
+        let mut index_rows = Vec::new();
         for (_, r) in rows {
             let (Some(Datum::Text(name)), Some(Datum::Int8(oid)), Some(Datum::Text(sql))) = (r.first(), r.get(1), r.get(2)) else {
                 return pg_err!("XX001", "corrupt catalog row");
             };
+            let kind = match r.get(3) {
+                Some(Datum::Text(k)) => k.clone(),
+                _ => "table".to_string(),
+            };
             let oid = *oid as u32;
+            if kind != "table" {
+                index_rows.push((name.clone(), oid, sql.clone(), kind));
+                continue;
+            }
             let table = match cache.get(&oid) {
                 Some((s, t)) if s == sql => t.clone(),
                 _ => {
@@ -68,7 +80,39 @@ impl Database {
             };
             cat.tables.insert(name.clone(), table);
         }
+        for (name, oid, sql, kind) in index_rows {
+            let Some(Statement::CreateIndex(ci)) = crate::parser::parse(&sql)?.into_iter().next() else {
+                return pg_err!("XX001", "corrupt catalog definition for index \"{name}\"");
+            };
+            let Some(t) = cat.tables.get_mut(&ci.table) else { continue };
+            let columns = ci
+                .columns
+                .iter()
+                .map(|c| t.column_index(c).ok_or_else(|| PgError::new("XX001", format!("index \"{name}\" refers to a missing column"))))
+                .collect::<PgResult<Vec<_>>>()?;
+            t.indexes.push(Index { name, oid, columns, unique: ci.unique, constraint: kind == "constraint" });
+        }
         Ok(cat)
+    }
+}
+
+/// Quote an identifier for SQL stored in the catalog.
+fn quote_ident(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+impl Catalog {
+    fn relation_exists(&self, name: &str) -> bool {
+        self.tables.contains_key(name) || self.tables.values().any(|t| t.indexes.iter().any(|i| i.name == name))
+    }
+}
+
+/// Write a catalog row for a new relation.
+fn catalog_insert(storage: &Storage, txn: &mut Txn, name: &str, oid: u32, sql: &str, kind: &str) -> PgResult<()> {
+    let row = vec![Datum::Text(name.into()), Datum::Int8(oid as i64), Datum::Text(sql.into()), Datum::Text(kind.into())];
+    match storage.write(txn, CATALOG_TREE, vec![Datum::Text(name.into())], WriteMode::Insert, Some(row))? {
+        Write::Done => Ok(()),
+        _ => pg_err!(code::DUPLICATE_TABLE, "relation \"{name}\" already exists"),
     }
 }
 
@@ -176,15 +220,26 @@ impl RowSource for TxnRows<'_> {
         Ok(self.storage.scan(self.txn, t.oid)?.into_iter().map(|(_, r)| r).collect())
     }
 
-    fn scan_range(&self, table: &str, range: &KeyRange) -> PgResult<Vec<Row>> {
+    fn index_scan(&self, table: &str, index: &str, range: &KeyRange) -> PgResult<Vec<Row>> {
         let t = lookup(self.catalog, table)?;
-        Ok(self.storage.scan_range(self.txn, t.oid, range)?.into_iter().map(|(_, r)| r).collect())
+        Ok(rows_by_index(self.storage, self.txn, t, index, range)?.into_iter().map(|(_, r)| r).collect())
     }
+}
 
-    fn get(&self, table: &str, key: &[Datum]) -> PgResult<Option<Row>> {
-        let t = lookup(self.catalog, table)?;
-        self.storage.get(self.txn, t.oid, key)
+/// Rows (with primary keys) found through an index: the primary key tree
+/// directly, or a secondary tree whose entries end with the primary key.
+fn rows_by_index(storage: &Storage, txn: &Txn, t: &Table, index: &str, range: &KeyRange) -> PgResult<Vec<(Vec<Datum>, Row)>> {
+    let Some(idx) = t.indexes.iter().find(|i| i.name == index) else {
+        return storage.scan_range(txn, t.oid, range);
+    };
+    let mut out = Vec::new();
+    for (entry, _) in storage.scan_range(txn, idx.oid, range)? {
+        let pk = entry[idx.columns.len()..].to_vec();
+        if let Some(row) = storage.get(txn, t.oid, &pk)? {
+            out.push((pk, row));
+        }
     }
+    Ok(out)
 }
 
 impl Session {
@@ -397,40 +452,52 @@ impl Session {
             None => TxnState { txn: storage.begin(), failed: false, implicit: false },
         };
         let mut attempts = 0;
-        let result = loop {
-            let mark = storage.mark(&state.txn);
-            let r = self.execute_inner(stmt, &mut state.txn, params, param_types);
-            match r {
-                Err(e) if e.sqlstate == WAIT_SQLSTATE => {
-                    storage.rollback_to(&mut state.txn, mark)?;
-                    if let Err(e) = storage.wait(&mut state.txn) {
+        loop {
+            let result = loop {
+                let mark = storage.mark(&state.txn);
+                let r = self.execute_inner(stmt, &mut state.txn, params, param_types);
+                match r {
+                    Err(e) if e.sqlstate == WAIT_SQLSTATE => {
+                        storage.rollback_to(&mut state.txn, mark)?;
+                        if let Err(e) = storage.wait(&mut state.txn) {
+                            break Err(e);
+                        }
+                    }
+                    Err(e) if autocommit && e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 100 => {
+                        // single statement: retry with a new snapshot (read committed behavior)
+                        attempts += 1;
+                        storage.abort(std::mem::replace(&mut state.txn, storage.begin()))?;
+                    }
+                    Err(e) => {
+                        storage.rollback_to(&mut state.txn, mark)?;
                         break Err(e);
                     }
+                    Ok(v) => break Ok(v),
                 }
-                Err(e) if autocommit && e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 100 => {
-                    // single statement: retry with a new snapshot (read committed behavior)
-                    attempts += 1;
-                    storage.abort(std::mem::replace(&mut state.txn, storage.begin()))?;
+            };
+            if !autocommit {
+                if result.is_err() {
+                    state.failed = true;
                 }
+                self.txn = Some(state);
+                return result;
+            }
+            match result {
+                Ok(v) => match storage.commit(state.txn) {
+                    Ok(()) => return Ok(v),
+                    // commit-time conflict (e.g. a concurrent CREATE INDEX): run it again
+                    Err(e) if e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 100 => {
+                        attempts += 1;
+                        state = TxnState { txn: storage.begin(), failed: false, implicit: false };
+                    }
+                    Err(e) => return Err(e),
+                },
                 Err(e) => {
-                    storage.rollback_to(&mut state.txn, mark)?;
-                    break Err(e);
+                    storage.abort(state.txn)?;
+                    return Err(e);
                 }
-                Ok(v) => break Ok(v),
             }
-        };
-        if autocommit {
-            match &result {
-                Ok(_) => storage.commit(state.txn)?,
-                Err(_) => storage.abort(state.txn)?,
-            }
-        } else {
-            if result.is_err() {
-                state.failed = true;
-            }
-            self.txn = Some(state);
         }
-        result
     }
 
     fn execute_inner(&mut self, stmt: &Statement, txn: &mut Txn, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
@@ -475,15 +542,51 @@ impl Session {
                     }
                     return pg_err!(code::DUPLICATE_TABLE, "relation \"{}\" already exists", c.name);
                 }
+                if cat.relation_exists(&c.name) {
+                    return pg_err!(code::DUPLICATE_TABLE, "relation \"{}\" already exists", c.name);
+                }
                 // validate before allocating anything
-                build_table(c, 0, &info, true)?;
+                let t = build_table(c, 0, &info, true)?;
                 let oid = storage.alloc_oid();
                 storage.create_tree(txn, oid)?;
-                let row = vec![Datum::Text(c.name.clone()), Datum::Int8(oid as i64), Datum::Text(c.source.clone())];
-                match storage.write(txn, CATALOG_TREE, vec![Datum::Text(c.name.clone())], WriteMode::Insert, Some(row))? {
-                    Write::Done => Ok(ExecResult::command("CREATE TABLE")),
-                    _ => pg_err!(code::DUPLICATE_TABLE, "relation \"{}\" already exists", c.name),
+                catalog_insert(storage, txn, &c.name, oid, &c.source, "table")?;
+                // every UNIQUE constraint other than the primary key gets an index tree
+                for u in t.unique.iter().filter(|u| !u.primary) {
+                    if cat.relation_exists(&u.name) {
+                        return pg_err!(code::DUPLICATE_TABLE, "relation \"{}\" already exists", u.name);
+                    }
+                    let cols: Vec<String> = u.columns.iter().map(|&i| quote_ident(&t.columns[i].name)).collect();
+                    let sql = format!("CREATE UNIQUE INDEX {} ON {} ({})", quote_ident(&u.name), quote_ident(&c.name), cols.join(", "));
+                    let ioid = storage.alloc_oid();
+                    storage.create_tree(txn, ioid)?;
+                    catalog_insert(storage, txn, &u.name, ioid, &sql, "constraint")?;
                 }
+                Ok(ExecResult::command("CREATE TABLE"))
+            }
+            Statement::CreateIndex(ci) => create_index(storage, txn, &cat, ci),
+            Statement::DropIndex { names, if_exists } => {
+                let mut notices = vec![];
+                let mut found = Vec::new();
+                for n in names {
+                    let hit = cat.tables.values().find_map(|t| t.indexes.iter().find(|i| &i.name == n).map(|i| (t, i)));
+                    match hit {
+                        Some((t, i)) if i.constraint => {
+                            return Err(PgError::new("2BP01", format!("cannot drop index {n} because constraint {n} on table {} requires it", t.name))
+                                .with_hint(format!("You can drop constraint {n} on table {} instead.", t.name)));
+                        }
+                        Some(x) => found.push(x),
+                        None if *if_exists => notices.push(("NOTICE", format!("index \"{n}\" does not exist, skipping"))),
+                        None => return pg_err!(code::UNDEFINED_OBJECT, "index \"{n}\" does not exist"),
+                    }
+                }
+                for (t, i) in found {
+                    storage.write(txn, CATALOG_TREE, vec![Datum::Text(i.name.clone())], WriteMode::Delete, None)?;
+                    storage.drop_tree(txn, i.oid);
+                    storage.mark_ddl(txn, t.oid)?;
+                }
+                let mut r = ExecResult::command("DROP INDEX");
+                r.notices = notices;
+                Ok(r)
             }
             Statement::DropTable { names, if_exists } => {
                 let mut notices = vec![];
@@ -500,6 +603,11 @@ impl Session {
                     let Some(t) = cat.tables.get(n) else { continue };
                     if storage.write(txn, CATALOG_TREE, vec![Datum::Text(n.clone())], WriteMode::Delete, None)? == Write::Done {
                         storage.drop_tree(txn, t.oid);
+                        for i in &t.indexes {
+                            storage.write(txn, CATALOG_TREE, vec![Datum::Text(i.name.clone())], WriteMode::Delete, None)?;
+                            storage.drop_tree(txn, i.oid);
+                        }
+                        storage.mark_ddl(txn, t.oid)?;
                     }
                 }
                 let mut r = ExecResult::command("DROP TABLE");
@@ -514,8 +622,9 @@ impl Session {
                 }
                 for n in names {
                     let t = &cat.tables[n];
-                    for (key, _) in storage.scan(txn, t.oid)? {
-                        storage.write(txn, t.oid, key, WriteMode::Delete, None)?;
+                    for (key, row) in storage.scan(txn, t.oid)? {
+                        storage.write(txn, t.oid, key.clone(), WriteMode::Delete, None)?;
+                        remove_index_entries(storage, txn, t, &key, &row, None)?;
                     }
                 }
                 Ok(ExecResult::command("TRUNCATE TABLE"))
@@ -646,7 +755,7 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
         }
         add(idx, primary, &mut columns)?;
     }
-    Ok(Table { name: c.name.clone(), oid, columns, unique })
+    Ok(Table { name: c.name.clone(), oid, columns, unique, indexes: vec![] })
 }
 
 // ----------------------------------------------------------------------
@@ -742,7 +851,8 @@ impl Ord for KeyVec {
 /// one). Checked against the latest row versions, including those of
 /// running transactions: a conflict with one of them means "wait".
 fn check_secondary_unique(storage: &Storage, txn: &mut Txn, t: &Table, removed: &BTreeSet<KeyVec>, new_rows: &[Row]) -> PgResult<()> {
-    let secondary: Vec<&UniqueConstraint> = t.unique.iter().filter(|u| !u.primary).collect();
+    // constraints backed by an index are checked through it (add_index_entries)
+    let secondary: Vec<&UniqueConstraint> = t.unique.iter().filter(|u| !u.primary && t.constraint_index(u).is_none()).collect();
     if secondary.is_empty() {
         return Ok(());
     }
@@ -782,6 +892,122 @@ fn check_secondary_unique(storage: &Storage, txn: &mut Txn, t: &Table, removed: 
         }
     }
     Ok(())
+}
+
+// ----------------------------------------------------------------------
+// Secondary indexes
+// ----------------------------------------------------------------------
+
+fn index_values(i: &Index, row: &Row) -> Vec<Datum> {
+    i.columns.iter().map(|&c| row[c].clone()).collect()
+}
+
+fn index_values_differ(i: &Index, a: &Row, b: &Row) -> bool {
+    i.columns.iter().any(|&c| a[c].is_null() != b[c].is_null() || compare_datums(&a[c], &b[c]) != Ordering::Equal)
+}
+
+/// Entry key in a secondary tree: indexed values, then the primary key.
+fn index_entry(i: &Index, key: &[Datum], row: &Row) -> Vec<Datum> {
+    let mut e = index_values(i, row);
+    e.extend(key.iter().cloned());
+    e
+}
+
+fn index_unique_violation(t: &Table, i: &Index, row: &Row) -> PgError {
+    let cols: Vec<&str> = i.columns.iter().map(|&c| t.columns[c].name.as_str()).collect();
+    PgError::new(code::UNIQUE_VIOLATION, format!("duplicate key value violates unique constraint \"{}\"", i.name))
+        .with_detail(format!("Key ({})=({}) already exists.", cols.join(", "), format_row(&index_values(i, row))))
+}
+
+/// Add the row's entries to (some of) the table's indexes, enforcing
+/// uniqueness against the latest entries: a live one is a violation; one
+/// written by a running transaction means "wait for it".
+fn add_index_entries(storage: &Storage, txn: &mut Txn, t: &Table, key: &[Datum], row: &Row, only: Option<&[&Index]>) -> PgResult<()> {
+    for i in &t.indexes {
+        if only.is_some_and(|o| !o.iter().any(|x| x.name == i.name)) {
+            continue;
+        }
+        let vals = index_values(i, row);
+        if i.unique && !vals.iter().any(|d| d.is_null()) {
+            let range = KeyRange { lo: Some((vals.clone(), true)), hi: Some((vals.clone(), true)) };
+            if let Some((_, holder)) = storage.scan_latest_range(txn, i.oid, &range)?.into_iter().next() {
+                if let Some(h) = holder {
+                    txn.wait_on = Some(h);
+                    return Err(PgError::new(WAIT_SQLSTATE, "unique key held by another transaction"));
+                }
+                return Err(index_unique_violation(t, i, row));
+            }
+        }
+        storage.write(txn, i.oid, index_entry(i, key, row), WriteMode::Insert, Some(vec![]))?;
+    }
+    Ok(())
+}
+
+fn remove_index_entries(storage: &Storage, txn: &mut Txn, t: &Table, key: &[Datum], row: &Row, only: Option<&[&Index]>) -> PgResult<()> {
+    for i in &t.indexes {
+        if only.is_some_and(|o| !o.iter().any(|x| x.name == i.name)) {
+            continue;
+        }
+        storage.write(txn, i.oid, index_entry(i, key, row), WriteMode::Delete, None)?;
+    }
+    Ok(())
+}
+
+/// ChooseRelationName(): "<table>_<col>_..._idx", numbered if taken.
+fn choose_index_name(cat: &Catalog, table: &str, cols: &[String]) -> String {
+    let base = format!("{}_{}_idx", table, cols.join("_"));
+    let base: String = base.chars().take(63).collect();
+    if !cat.relation_exists(&base) {
+        return base;
+    }
+    (1..).map(|n| format!("{base}{n}")).find(|n| !cat.relation_exists(n)).unwrap()
+}
+
+fn create_index(storage: &Storage, txn: &mut Txn, cat: &Catalog, ci: &CreateIndexStmt) -> PgResult<ExecResult> {
+    let t = lookup(cat, &ci.table)?;
+    let mut columns = Vec::new();
+    for c in &ci.columns {
+        columns.push(t.column_index(c).ok_or_else(|| PgError::new(code::UNDEFINED_COLUMN, format!("column \"{c}\" does not exist")))?);
+    }
+    let name = match &ci.name {
+        Some(n) => {
+            if cat.relation_exists(n) {
+                if ci.if_not_exists {
+                    return Ok(ExecResult::command("CREATE INDEX").with_notice(format!("relation \"{n}\" already exists, skipping")));
+                }
+                return pg_err!(code::DUPLICATE_TABLE, "relation \"{n}\" already exists");
+            }
+            n.clone()
+        }
+        None => choose_index_name(cat, &t.name, &ci.columns),
+    };
+    // like CREATE INDEX's ShareLock: block writers, wait for running ones
+    storage.mark_ddl(txn, t.oid)?;
+    let oid = storage.alloc_oid();
+    storage.create_tree(txn, oid)?;
+    let cols: Vec<String> = ci.columns.iter().map(|c| quote_ident(c)).collect();
+    let sql = format!(
+        "CREATE {}INDEX {} ON {} ({})",
+        if ci.unique { "UNIQUE " } else { "" },
+        quote_ident(&name),
+        quote_ident(&t.name),
+        cols.join(", ")
+    );
+    catalog_insert(storage, txn, &name, oid, &sql, "index")?;
+    // build from the rows this transaction sees; concurrent writers are
+    // caught at commit (see Storage::commit)
+    let idx = Index { name: name.clone(), oid, columns, unique: ci.unique, constraint: false };
+    let mut seen: BTreeSet<KeyVec> = BTreeSet::new();
+    for (key, row) in storage.scan(txn, t.oid)? {
+        let vals = index_values(&idx, &row);
+        if idx.unique && !vals.iter().any(|d| d.is_null()) && !seen.insert(KeyVec(vals.clone())) {
+            let names: Vec<&str> = idx.columns.iter().map(|&c| t.columns[c].name.as_str()).collect();
+            return Err(PgError::new(code::UNIQUE_VIOLATION, format!("could not create unique index \"{name}\""))
+                .with_detail(format!("Key ({})=({}) is duplicated.", names.join(", "), format_row(&vals))));
+        }
+        storage.write(txn, oid, index_entry(&idx, &key, &row), WriteMode::Insert, Some(vec![]))?;
+    }
+    Ok(ExecResult::command("CREATE INDEX"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -903,10 +1129,11 @@ fn insert(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, i
     check_secondary_unique(storage, txn, t, &BTreeSet::new(), &new_rows)?;
     for row in &new_rows {
         let key = tree_key(storage, t, row);
-        if storage.write(txn, t.oid, key, WriteMode::Insert, Some(row.clone()))? == Write::Duplicate {
+        if storage.write(txn, t.oid, key.clone(), WriteMode::Insert, Some(row.clone()))? == Write::Duplicate {
             let pk = t.unique.iter().find(|u| u.primary).unwrap();
             return Err(unique_violation(t, pk, row));
         }
+        add_index_entries(storage, txn, t, &key, row, None)?;
     }
     let n = new_rows.len();
     returning_result(storage, txn, cat, info, t, None, &i.returning, &new_rows, params, param_types, format!("INSERT 0 {n}"))
@@ -936,16 +1163,16 @@ fn matching_rows(
     };
     let src = TxnRows { storage, txn, catalog: cat };
     let ctx = ExecCtx::new(cat, &src, params, info);
-    // UPDATE/DELETE ... WHERE pk = ...: visit only the matching key ranges
-    let ranges = if ps.index_scans { optimizer::index_ranges(t, &q, 0) } else { None };
-    let rows = match ranges {
+    // UPDATE/DELETE ... WHERE <indexed columns>: visit only the matching key ranges
+    let choice = if ps.index_scans { optimizer::best_index(t, &q, 0) } else { None };
+    let rows = match choice {
         None => storage.scan(txn, t.oid)?,
-        Some(rs) => {
+        Some(ch) => {
             let mut seen = BTreeSet::new();
             let mut out = Vec::new();
-            for r in &rs {
+            for r in &ch.ranges {
                 if let Some(kr) = crate::exec::eval_range(r, &ctx, None)? {
-                    for (k, row) in storage.scan_range(txn, t.oid, &kr)? {
+                    for (k, row) in rows_by_index(storage, txn, t, &ch.index, &kr)? {
                         if seen.insert(KeyVec(k.clone())) {
                             out.push((k, row));
                         }
@@ -1003,9 +1230,12 @@ fn update(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, u
 
     // Rows whose primary key changes are deleted first and re-inserted
     // afterwards, so the result only has to be unique as a whole.
+    // Index entries follow the same two phases: all old entries go first,
+    // then the new ones are added (with uniqueness checks).
     let mut moved = Vec::new();
+    let mut in_place = Vec::new();
     let mut n = 0;
-    for (key, row) in &changes {
+    for ((key, row), (_, old)) in changes.iter().zip(&targets) {
         let new_key = match t.pk_columns() {
             Some(cols) => cols.iter().map(|&i| row[i].clone()).collect::<Vec<_>>(),
             None => key.clone(),
@@ -1013,16 +1243,24 @@ fn update(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, u
         if KeyVec(new_key.clone()) == KeyVec(key.clone()) {
             if storage.write(txn, t.oid, key.clone(), WriteMode::Update, Some(row.clone()))? == Write::Done {
                 n += 1;
+                let changed: Vec<&Index> = t.indexes.iter().filter(|i| index_values_differ(i, old, row)).collect();
+                remove_index_entries(storage, txn, t, key, old, Some(&changed))?;
+                in_place.push((key.clone(), row.clone(), changed));
             }
         } else if storage.write(txn, t.oid, key.clone(), WriteMode::Delete, None)? == Write::Done {
+            remove_index_entries(storage, txn, t, key, old, None)?;
             moved.push((new_key, row.clone()));
         }
     }
+    for (key, row, changed) in &in_place {
+        add_index_entries(storage, txn, t, key, row, Some(changed))?;
+    }
     for (key, row) in moved {
-        if storage.write(txn, t.oid, key, WriteMode::Insert, Some(row.clone()))? == Write::Duplicate {
+        if storage.write(txn, t.oid, key.clone(), WriteMode::Insert, Some(row.clone()))? == Write::Duplicate {
             let pk = t.unique.iter().find(|u| u.primary).unwrap();
             return Err(unique_violation(t, pk, &row));
         }
+        add_index_entries(storage, txn, t, &key, &row, None)?;
         n += 1;
     }
     returning_result(storage, txn, cat, info, t, u.alias.as_deref(), &u.returning, &new_rows, params, param_types, format!("UPDATE {n}"))
@@ -1034,7 +1272,8 @@ fn delete(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, d
     let targets = matching_rows(storage, txn, cat, info, t, d.alias.as_deref(), &d.where_clause, params, param_types, ps)?;
     let mut deleted = Vec::new();
     for (key, row) in targets {
-        if storage.write(txn, t.oid, key, WriteMode::Delete, None)? == Write::Done {
+        if storage.write(txn, t.oid, key.clone(), WriteMode::Delete, None)? == Write::Done {
+            remove_index_entries(storage, txn, t, &key, &row, None)?;
             deleted.push(row);
         }
     }

@@ -282,8 +282,12 @@ impl<'a> Parser<'a> {
         let start = self.toks[self.i].pos;
         self.expect_kw("create")?;
         let _ = self.eat_kw("temp") || self.eat_kw("temporary") || self.eat_kw("unlogged");
-        if !self.eat_kw("table") {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "only CREATE TABLE is implemented yet"));
+        let unique = self.eat_kw("unique");
+        if self.eat_kw("index") {
+            return self.create_index(unique);
+        }
+        if unique || !self.eat_kw("table") {
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "only CREATE TABLE and CREATE INDEX are implemented yet"));
         }
         let mut if_not_exists = false;
         if self.is_kw("if") {
@@ -414,10 +418,68 @@ impl<'a> Parser<'a> {
         Ok(TypeName { name, typmod, scale })
     }
 
+    /// CREATE [UNIQUE] INDEX [CONCURRENTLY] [IF NOT EXISTS] [name] ON table [USING btree] (col [ASC|DESC] [NULLS ...], ...)
+    fn create_index(&mut self, unique: bool) -> PgResult<Statement> {
+        if self.eat_kw("concurrently") {
+            // a normal build is already safe against concurrent writers (they retry)
+        }
+        let mut if_not_exists = false;
+        if self.is_kw("if") {
+            self.next();
+            self.expect_kw("not")?;
+            self.expect_kw("exists")?;
+            if_not_exists = true;
+        }
+        let name = if self.is_kw("on") { None } else { Some(self.ident()?) };
+        self.expect_kw("on")?;
+        self.eat_kw("only");
+        let table = self.qualified_name()?;
+        if self.eat_kw("using") {
+            let m = self.label()?;
+            if m != "btree" {
+                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("access method \"{m}\" is not supported")));
+            }
+        }
+        self.expect(&Token::LParen)?;
+        let mut columns = Vec::new();
+        loop {
+            if self.peek() == &Token::LParen {
+                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "expression indexes are not implemented yet"));
+            }
+            columns.push(self.ident()?);
+            let _ = self.eat_kw("asc") || self.eat_kw("desc");
+            if self.eat_kw("nulls") {
+                let _ = self.eat_kw("first") || self.eat_kw("last");
+            }
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect(&Token::RParen)?;
+        if self.is_kw("include") || self.is_kw("where") || self.is_kw("with") {
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "INCLUDE, WITH and partial indexes are not implemented yet"));
+        }
+        Ok(Statement::CreateIndex(CreateIndexStmt { name, table, columns, unique, if_not_exists }))
+    }
+
     fn drop(&mut self) -> PgResult<Statement> {
         self.expect_kw("drop")?;
+        if self.eat_kw("index") {
+            self.eat_kw("concurrently");
+            let mut if_exists = false;
+            if self.eat_kw("if") {
+                self.expect_kw("exists")?;
+                if_exists = true;
+            }
+            let mut names = vec![self.qualified_name()?];
+            while self.eat(&Token::Comma) {
+                names.push(self.qualified_name()?);
+            }
+            let _ = self.eat_kw("cascade") || self.eat_kw("restrict");
+            return Ok(Statement::DropIndex { names, if_exists });
+        }
         if !self.eat_kw("table") {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "only DROP TABLE is implemented yet"));
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "only DROP TABLE and DROP INDEX are implemented yet"));
         }
         let mut if_exists = false;
         if self.eat_kw("if") {

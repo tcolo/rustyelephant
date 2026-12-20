@@ -192,6 +192,75 @@ check("files: one map per tree for the current checkpoint", all(f.endswith(".dat
 wals = os.listdir(os.path.join(DATA, "wal"))
 check("files: old WAL removed after checkpoint", len(wals) == 1, wals)
 
+# ---------------------------------------------------------------- secondary indexes
+q("CREATE TABLE people (id int PRIMARY KEY, email text UNIQUE, city text)")
+q("INSERT INTO people SELECT id, 'e' || id, 'city' || (id % 10) FROM big WHERE id < 5000")
+
+# CREATE INDEX while writers run: no writer's rows may be missing from the index
+stop = threading.Event()
+def writer(seed):
+    import random
+    r = random.Random(seed)
+    with conn(autocommit=True) as c:
+        while not stop.is_set():
+            i = r.randrange(5000, 1_000_000)
+            try:
+                c.execute("INSERT INTO people VALUES (%s, %s, %s)", (i, f"e{i}", f"city{i % 10}"))
+            except psycopg.errors.UniqueViolation:
+                pass
+ws = [threading.Thread(target=writer, args=(s,), daemon=True) for s in range(3)]
+[w.start() for w in ws]
+try:
+    time.sleep(0.3)
+    t0 = time.time()
+    q("CREATE INDEX people_city ON people (city)")
+    print(f"      (index built in {time.time() - t0:.2f}s with 3 concurrent writers)")
+    time.sleep(0.5)
+finally:
+    stop.set(); [w.join() for w in ws]
+by_index = q("SELECT city, count(*) FROM people WHERE city IN ('city1', 'city2', 'city3') GROUP BY city ORDER BY city")
+q("SET enable_indexscan = off")
+with conn(autocommit=True) as c:
+    c.execute("SET enable_indexscan = off")
+    by_scan = c.execute("SELECT city, count(*) FROM people WHERE city IN ('city1', 'city2', 'city3') GROUP BY city ORDER BY city").fetchall()
+check("create index under concurrent inserts: index complete", by_index == by_scan, (by_index, by_scan))
+with conn(autocommit=True) as c:
+    p = [r[0] for r in c.execute("EXPLAIN SELECT * FROM people WHERE city = 'city4'").fetchall()]
+check("planner uses the new index", p[0].startswith("Index Scan using people_city"), p)
+
+# two transactions race for the same UNIQUE value
+a, b = conn(), conn()
+a.execute("INSERT INTO people VALUES (2000001, 'race@x', 'x')")
+res = {}
+def second():
+    try:
+        b.execute("INSERT INTO people VALUES (2000002, 'race@x', 'y')")
+        res["b"] = "inserted"
+    except psycopg.Error as e:
+        res["b"] = e.sqlstate
+th = threading.Thread(target=second); th.start(); time.sleep(0.3)
+check("unique race: second inserter waits", th.is_alive())
+a.commit(); th.join(5); b.rollback()
+check("unique race: loser gets 23505 after the winner commits", res.get("b") == "23505", res)
+a.execute("INSERT INTO people VALUES (2000003, 'race2@x', 'x')")
+th = threading.Thread(target=lambda: (b.execute("INSERT INTO people VALUES (2000004, 'race2@x', 'y')"), res.__setitem__("c", "inserted")))
+th.start(); time.sleep(0.3)
+a.rollback(); th.join(5); b.commit()
+check("unique race: second inserter wins when the first rolls back", res.get("c") == "inserted", res)
+
+# indexes survive a crash (their trees are WAL-logged like tables)
+q("UPDATE people SET city = 'moved' WHERE id < 100")
+q("DELETE FROM people WHERE id BETWEEN 100 AND 199")
+crash()
+start()
+check("crash: secondary index entries replayed",
+      q("SELECT count(*) FROM people WHERE city = 'moved'") == [(100,)] and q("SELECT count(*) FROM people WHERE email = 'e150'") == [(0,)])
+try:
+    q("INSERT INTO people VALUES (3000000, 'e7', 'z')")
+    check("crash: unique index still enforced", False)
+except psycopg.errors.UniqueViolation:
+    check("crash: unique index still enforced", True)
+
 proc.send_signal(signal.SIGKILL); proc.wait()
 shutil.rmtree(DATA)
 print("all storage checks passed" if failures == 0 else f"{failures} storage checks FAILED")

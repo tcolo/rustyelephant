@@ -80,6 +80,11 @@ pub struct Txn {
     ops: Vec<WalOp>,
     created: Vec<TreeId>,
     dropped: Vec<TreeId>,
+    /// tables whose index set this transaction changes (CREATE/DROP INDEX);
+    /// it holds their DDL lock until it ends
+    ddl: Vec<TreeId>,
+    /// trees this transaction has written (for the DDL lock's writer set)
+    wrote: BTreeSet<TreeId>,
     /// set when a write hit a row locked by another transaction
     pub wait_on: Option<Oxid>,
 }
@@ -152,6 +157,14 @@ struct Inner {
     dir: Option<PathBuf>,
     opts: Options,
     commits_since_prune: u32,
+    /// csn of the latest committed write per tree
+    last_write: HashMap<TreeId, Csn>,
+    /// csn of the latest committed index-set change per table
+    ddl_change: HashMap<TreeId, Csn>,
+    /// table -> transaction holding its DDL lock (like the ShareLock of CREATE INDEX)
+    ddl_locks: HashMap<TreeId, Oxid>,
+    /// running transactions that wrote each tree
+    tree_writers: HashMap<TreeId, BTreeSet<Oxid>>,
 }
 
 pub struct Storage {
@@ -237,7 +250,25 @@ impl Inner {
         Ok(())
     }
 
+    /// Drop the transaction's DDL locks and writer registrations.
+    fn release(&mut self, txn: &mut Txn) {
+        for t in std::mem::take(&mut txn.wrote) {
+            if let Some(w) = self.tree_writers.get_mut(&t) {
+                w.remove(&txn.oxid);
+                if w.is_empty() {
+                    self.tree_writers.remove(&t);
+                }
+            }
+        }
+        for t in &txn.ddl {
+            if self.ddl_locks.get(t) == Some(&txn.oxid) {
+                self.ddl_locks.remove(t);
+            }
+        }
+    }
+
     fn finish_abort(&mut self, txn: &mut Txn) -> PgResult<()> {
+        self.release(txn);
         let entries = std::mem::take(&mut txn.undo);
         self.rollback_entries(entries)?;
         for t in txn.created.drain(..) {
@@ -275,6 +306,10 @@ impl Storage {
             dir: dir.map(|d| d.to_path_buf()),
             opts,
             commits_since_prune: 0,
+            last_write: HashMap::new(),
+            ddl_change: HashMap::new(),
+            ddl_locks: HashMap::new(),
+            tree_writers: HashMap::new(),
         };
         match dir {
             None => inner.bt.create_tree(CATALOG_TREE)?,
@@ -322,7 +357,7 @@ impl Storage {
         let snapshot = g.last_csn;
         g.xacts.insert(oxid, XState::InProgress);
         g.active.insert(oxid, snapshot);
-        Txn { oxid, snapshot, undo: vec![], ops: vec![], created: vec![], dropped: vec![], wait_on: None }
+        Txn { oxid, snapshot, undo: vec![], ops: vec![], created: vec![], dropped: vec![], ddl: vec![], wrote: BTreeSet::new(), wait_on: None }
     }
 
     pub fn mark(&self, txn: &Txn) -> Mark {
@@ -357,11 +392,30 @@ impl Storage {
         let mut g = self.lock();
         if txn.ops.is_empty() {
             // read-only: nothing to log
+            g.release(&mut txn);
             g.xacts.remove(&txn.oxid);
             g.active.remove(&txn.oxid);
             g.trim();
             self.cv.notify_all();
             return Ok(());
+        }
+        // Index builds and writers of the same table must not overlap: the
+        // builder would miss the writer's rows, or the writer would skip the
+        // new index. Whoever commits second retries (optimistic DDL locking).
+        let written: BTreeSet<TreeId> = txn
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                WalOp::Put { tree, .. } | WalOp::Delete { tree, .. } => Some(*tree),
+                _ => None,
+            })
+            .collect();
+        let conflict = written.iter().any(|t| g.ddl_change.get(t).is_some_and(|c| *c > txn.snapshot))
+            || txn.ddl.iter().any(|t| g.last_write.get(t).is_some_and(|c| *c > txn.snapshot));
+        if conflict {
+            let _ = g.finish_abort(&mut txn);
+            self.cv.notify_all();
+            return Err(serialization_failure().with_detail("A concurrent transaction changed the indexes of a table this transaction wrote, or wrote a table whose indexes this transaction changed."));
         }
         let csn = g.last_csn + 1;
         if let Some(w) = g.wal.as_mut() {
@@ -373,6 +427,13 @@ impl Storage {
             }
         }
         g.last_csn = csn;
+        for t in written {
+            g.last_write.insert(t, csn);
+        }
+        g.release(&mut txn);
+        for t in txn.ddl.drain(..) {
+            g.ddl_change.insert(t, csn);
+        }
         g.xacts.insert(txn.oxid, XState::Committed(csn));
         g.active.remove(&txn.oxid);
         for d in txn.dropped.drain(..) {
@@ -458,24 +519,68 @@ impl Storage {
     /// Latest versions regardless of snapshot, for uniqueness checks:
     /// (row, Some(oxid)) when another running transaction holds the row.
     pub fn scan_latest(&self, txn: &Txn, tree: TreeId) -> PgResult<Vec<(Row, Option<Oxid>)>> {
+        Ok(self.latest(txn, tree, None)?.into_iter().map(|(_, r, h)| (r, h)).collect())
+    }
+
+    /// Like scan_latest, restricted to a key range; returns (key, holder).
+    pub fn scan_latest_range(&self, txn: &Txn, tree: TreeId, range: &KeyRange) -> PgResult<Vec<(Key, Option<Oxid>)>> {
+        Ok(self.latest(txn, tree, Some(range))?.into_iter().map(|(k, _, h)| (k, h)).collect())
+    }
+
+    fn latest(&self, txn: &Txn, tree: TreeId, range: Option<&KeyRange>) -> PgResult<Vec<(Key, Row, Option<Oxid>)>> {
         let mut g = self.lock();
         let mut tuples = Vec::new();
-        g.bt.for_each(tree, &mut |t| tuples.push(t.clone()))?;
+        match range {
+            Some(r) => g.bt.for_each_range(tree, r, &mut |t| tuples.push(t.clone()))?,
+            None => g.bt.for_each(tree, &mut |t| tuples.push(t.clone()))?,
+        }
         let mut out = Vec::new();
         for t in tuples {
             if t.hdr.xact == txn.oxid {
                 if !t.hdr.deleted {
-                    out.push((t.row, None));
+                    out.push((t.key, t.row, None));
                 }
                 continue;
             }
             match g.xstate(t.hdr.xact) {
-                XState::InProgress => out.push((t.row, Some(t.hdr.xact))),
-                XState::Committed(_) if !t.hdr.deleted => out.push((t.row, None)),
+                // a running transaction's insert or delete: the value is in doubt
+                XState::InProgress => out.push((t.key, t.row, Some(t.hdr.xact))),
+                XState::Committed(_) if !t.hdr.deleted => out.push((t.key, t.row, None)),
                 _ => {}
             }
         }
         Ok(out)
+    }
+
+    /// Take the DDL lock on `table` before changing its index set. New
+    /// writers then wait; running writers are waited for (the caller
+    /// retries after [`Storage::wait`]).
+    pub fn mark_ddl(&self, txn: &mut Txn, table: TreeId) -> PgResult<()> {
+        let mut g = self.lock();
+        let own = txn.oxid;
+        if let Some(&h) = g.ddl_locks.get(&table) {
+            if h != own && g.xstate(h) == XState::InProgress {
+                txn.wait_on = Some(h);
+                return Err(PgError::new(WAIT_SQLSTATE, "table is locked by a concurrent index build"));
+            }
+        }
+        g.ddl_locks.insert(table, own);
+        if !txn.ddl.contains(&table) {
+            txn.ddl.push(table);
+        }
+        let other = g.tree_writers.get(&table).and_then(|w| w.iter().copied().find(|&x| x != own && g.xstate(x) == XState::InProgress));
+        if let Some(w) = other {
+            txn.wait_on = Some(w);
+            return Err(PgError::new(WAIT_SQLSTATE, "waiting for running writers of the table"));
+        }
+        // Lock held, no writers running: a fresh snapshot sees every row the
+        // table will have until we commit (if we haven't written anything yet).
+        if txn.ops.is_empty() && txn.undo.is_empty() {
+            let snap = g.last_csn;
+            txn.snapshot = snap;
+            g.active.insert(own, snap);
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -489,6 +594,15 @@ impl Storage {
     pub fn write(&self, txn: &mut Txn, tree: TreeId, key: Key, mode: WriteMode, row: Option<Row>) -> PgResult<Write> {
         let mut g = self.lock();
         let own = txn.oxid;
+        if let Some(&h) = g.ddl_locks.get(&tree) {
+            if h != own && g.xstate(h) == XState::InProgress {
+                txn.wait_on = Some(h);
+                return Err(PgError::new(WAIT_SQLSTATE, "table is locked by a concurrent index build"));
+            }
+        }
+        if txn.wrote.insert(tree) {
+            g.tree_writers.entry(tree).or_default().insert(own);
+        }
         let horizon = g.horizon();
         let l = g.bt.locate(tree, &key)?;
         let loc = match l.pos {

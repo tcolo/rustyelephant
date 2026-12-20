@@ -92,9 +92,8 @@ pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
         Plan::Filter { input, qual } => {
             if let Plan::SeqScan { table } = &*input {
                 if let Some(t) = cat.tables.get(table) {
-                    if let Some(ranges) = index_ranges(t, &qual, 0) {
-                        let index = pk_name(t);
-                        return Plan::Filter { input: Box::new(Plan::IndexScan { table: table.clone(), index, ranges }), qual };
+                    if let Some(ch) = best_index(t, &qual, 0) {
+                        return Plan::Filter { input: Box::new(Plan::IndexScan { table: table.clone(), index: ch.index, ranges: ch.ranges }), qual };
                     }
                 }
             }
@@ -206,15 +205,53 @@ fn column_condition(c: &BExpr) -> Option<(usize, CmpOp, &BExpr)> {
     None
 }
 
-/// Key ranges on `t`'s primary key implied by `qual`, where the table's
-/// columns start at `offset` in the row. None if the qual doesn't restrict
-/// the key (a full scan is then just as good).
+/// An index the planner chose, with the key ranges to visit.
+#[derive(Debug, Clone)]
+pub struct IndexChoice {
+    pub index: String,
+    pub ranges: Vec<KeyRangeExpr>,
+}
+
+/// Indexes of a table as (name, key columns, unique); the primary key first.
+fn candidate_indexes(t: &Table) -> Vec<(String, Vec<usize>, bool)> {
+    let mut v = Vec::new();
+    if let Some(pk) = t.pk_columns() {
+        v.push((pk_name(t), pk.to_vec(), true));
+    }
+    for i in &t.indexes {
+        v.push((i.name.clone(), i.columns.clone(), i.unique));
+    }
+    v
+}
+
+/// The best index for `qual` on table `t` (columns at `offset` in the row):
+/// most leading equalities, then a range or IN list; a unique index fully
+/// matched by equalities wins; the primary key wins ties (no extra lookup).
+pub fn best_index(t: &Table, qual: &BExpr, offset: usize) -> Option<IndexChoice> {
+    let conds = conjuncts(qual);
+    let mut best: Option<((usize, usize, bool, bool), IndexChoice)> = None;
+    for (pos, (name, cols, unique)) in candidate_indexes(t).into_iter().enumerate() {
+        let Some((ranges, eq, bounded)) = ranges_for_columns(&cols, &conds, offset) else { continue };
+        let full_unique = unique && eq == cols.len();
+        let score = (full_unique as usize, eq, bounded, pos == 0 && t.pk_columns().is_some());
+        if best.as_ref().is_none_or(|(b, _)| score > *b) {
+            best = Some((score, IndexChoice { index: name, ranges }));
+        }
+    }
+    best.map(|(_, c)| c)
+}
+
+/// Kept for callers that only care about the primary key.
 pub fn index_ranges(t: &Table, qual: &BExpr, offset: usize) -> Option<Vec<KeyRangeExpr>> {
     let pk = t.pk_columns()?;
-    let conds = conjuncts(qual);
-    let at = |k: usize| offset + pk[k];
+    ranges_for_columns(pk, &conjuncts(qual), offset).map(|(r, _, _)| r)
+}
+
+/// Ranges on an index over `cols`: (ranges, leading equalities, has range/IN).
+fn ranges_for_columns(cols: &[usize], conds: &[&BExpr], offset: usize) -> Option<(Vec<KeyRangeExpr>, usize, bool)> {
+    let at = |k: usize| offset + cols[k];
     let mut prefix = Vec::new();
-    for k in 0..pk.len() {
+    for k in 0..cols.len() {
         let eq = conds.iter().find_map(|c| match column_condition(c) {
             Some((col, CmpOp::Eq, v)) if col == at(k) => Some(v.clone()),
             _ => None,
@@ -224,28 +261,29 @@ pub fn index_ranges(t: &Table, qual: &BExpr, offset: usize) -> Option<Vec<KeyRan
             None => break,
         }
     }
-    if prefix.len() < pk.len() {
-        let next = at(prefix.len());
+    let eqs = prefix.len();
+    if eqs < cols.len() {
+        let next = at(eqs);
         // IN (constants) on the next key column: one range per value
         if let Some(list) = conds.iter().find_map(|c| match c {
             BExpr::InList { expr, list, negated: false } if key_column(expr) == Some(next) && list.iter().all(is_const) => Some(list),
             _ => None,
         }) {
             if list.len() <= 1000 {
-                return Some(
-                    list.iter()
-                        .map(|v| {
-                            let mut p = prefix.clone();
-                            p.push(v.clone());
-                            KeyRangeExpr { prefix: p, lower: None, upper: None }
-                        })
-                        .collect(),
-                );
+                let ranges = list
+                    .iter()
+                    .map(|v| {
+                        let mut p = prefix.clone();
+                        p.push(v.clone());
+                        KeyRangeExpr { prefix: p, lower: None, upper: None }
+                    })
+                    .collect();
+                return Some((ranges, eqs, true));
             }
         }
         let mut lower = None;
         let mut upper = None;
-        for c in &conds {
+        for c in conds {
             if let Some((col, op, v)) = column_condition(c) {
                 if col != next {
                     continue;
@@ -259,28 +297,31 @@ pub fn index_ranges(t: &Table, qual: &BExpr, offset: usize) -> Option<Vec<KeyRan
                 }
             }
         }
-        if prefix.is_empty() && lower.is_none() && upper.is_none() {
+        let bounded = lower.is_some() || upper.is_some();
+        if eqs == 0 && !bounded {
             return None;
         }
-        return Some(vec![KeyRangeExpr { prefix, lower, upper }]);
+        return Some((vec![KeyRangeExpr { prefix, lower, upper }], eqs, bounded));
     }
-    Some(vec![KeyRangeExpr { prefix, lower: None, upper: None }])
+    Some((vec![KeyRangeExpr { prefix, lower: None, upper: None }], eqs, false))
 }
 
-/// NestLoop(left, SeqScan t) joined on equality with all of t's primary key
-/// columns → per-row primary-key lookups.
+/// NestLoop(left, SeqScan t) joined on equality with the leading columns
+/// of one of t's indexes → per-row index lookups. The primary key fully
+/// matched is best; otherwise the index with the most matched columns.
 fn index_join(p: Plan, cat: &Catalog) -> Plan {
     let Plan::NestLoop { join, left, right, qual, left_width, right_width } = p else { return p };
     let usable = matches!(join, JoinType::Inner | JoinType::Left);
     if let (true, Plan::SeqScan { table }, Some(q)) = (usable, &*right, &qual) {
         if let Some(t) = cat.tables.get(table) {
-            if let Some(pk) = t.pk_columns() {
-                let conds = conjuncts(q);
+            let conds = conjuncts(q);
+            let mut best: Option<((bool, usize, bool), String, Vec<BExpr>)> = None;
+            for (pos, (name, cols, unique)) in candidate_indexes(t).into_iter().enumerate() {
                 let mut keys = Vec::new();
-                for &pc in pk {
-                    let target = left_width + pc;
-                    let found = conds.iter().find_map(|c| {
-                        let BExpr::Cmp { op: CmpOp::Eq, left: a, right: b } = c else { return None };
+                for &c in &cols {
+                    let target = left_width + c;
+                    let found = conds.iter().find_map(|cond| {
+                        let BExpr::Cmp { op: CmpOp::Eq, left: a, right: b } = cond else { return None };
                         let outer_side = |x: &BExpr| refs_only_left(x, left_width);
                         if key_column(b) == Some(target) && outer_side(a) {
                             Some((**a).clone())
@@ -295,18 +336,16 @@ fn index_join(p: Plan, cat: &Catalog) -> Plan {
                         None => break,
                     }
                 }
-                if keys.len() == pk.len() {
-                    return Plan::IndexNestLoop {
-                        join,
-                        left,
-                        table: table.clone(),
-                        index: pk_name(t),
-                        keys,
-                        qual,
-                        left_width,
-                        right_width,
-                    };
+                if keys.is_empty() {
+                    continue;
                 }
+                let score = (unique && keys.len() == cols.len(), keys.len(), pos == 0 && t.pk_columns().is_some());
+                if best.as_ref().is_none_or(|(b, _, _)| score > *b) {
+                    best = Some((score, name, keys));
+                }
+            }
+            if let Some((_, index, keys)) = best {
+                return Plan::IndexNestLoop { join, left, table: table.clone(), index, keys, qual, left_width, right_width };
             }
         }
     }

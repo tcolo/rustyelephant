@@ -9,6 +9,8 @@ pub enum Statement {
     Delete(DeleteStmt),
     CreateTable(CreateTableStmt),
     DropTable { names: Vec<String>, if_exists: bool },
+    CreateIndex(CreateIndexStmt),
+    DropIndex { names: Vec<String>, if_exists: bool },
     Truncate { names: Vec<String> },
     Begin,
     Commit,
@@ -120,6 +122,16 @@ pub struct CreateTableStmt {
     pub constraints: Vec<TableConstraint>,
     /// the statement's SQL text, stored in the catalog
     pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateIndexStmt {
+    /// None: derive "<table>_<cols>_idx" like ChooseRelationName()
+    pub name: Option<String>,
+    pub table: String,
+    pub columns: Vec<String>,
+    pub unique: bool,
+    pub if_not_exists: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
