@@ -1,0 +1,455 @@
+//! pgoxide server: speaks the PostgreSQL v3 wire protocol (via pgwire) and
+//! runs queries on the pgoxide-core engine. One `Session` per connection,
+//! like one backend process per connection in PostgreSQL.
+
+use std::fmt::Debug;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use futures::{Sink, SinkExt, stream};
+use tokio::net::TcpListener;
+
+use pgwire::api::auth::{
+    DefaultServerParameterProvider, StartupHandler, finish_authentication, protocol_negotiation,
+    save_startup_parameters_to_metadata,
+};
+use pgwire::api::portal::{Format, Portal};
+use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
+use pgwire::api::results::{
+    DataRowEncoder, DescribePortalResponse, DescribeStatementResponse, FieldFormat, FieldInfo, QueryResponse,
+    Response, Tag,
+};
+use pgwire::api::stmt::{QueryParser, StoredStatement};
+use pgwire::api::store::PortalStore;
+use pgwire::api::{
+    ClientInfo, ClientPortalStore, METADATA_USER, PgWireServerHandlers, PidSecretKeyGenerator,
+    RandomPidSecretKeyGenerator, Type,
+};
+use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+use pgwire::messages::response::NoticeResponse;
+use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
+use pgwire::tokio::process_socket;
+
+use bytes::{BufMut, BytesMut};
+use pgoxide_core::ast::Statement;
+use pgoxide_core::numeric::Numeric;
+use pgwire::types::ToSqlText;
+use pgwire::types::format::FormatOptions;
+use postgres_types::{IsNull, ToSql, to_sql_checked};
+use pgoxide_core::plan::OutputColumn;
+use pgoxide_core::{DataType, Database, Datum, ExecResult, PgError, Session, TxnEvent};
+
+/// Per-connection state stored in pgwire's session extensions.
+struct ConnSession(Mutex<Session>);
+
+struct Backend {
+    db: Arc<Database>,
+    parser: Arc<OxideQueryParser>,
+    pid_gen: RandomPidSecretKeyGenerator,
+}
+
+impl Backend {
+    fn session<C: ClientInfo>(&self, client: &C) -> Arc<ConnSession> {
+        let user = client.metadata().get(METADATA_USER).cloned().unwrap_or_else(|| "postgres".into());
+        let db = self.db.clone();
+        client.session_extensions().get_or_insert_with(move || ConnSession(Mutex::new(Session::new(db, &user))))
+    }
+}
+
+// ----------------------------------------------------------------------
+// Startup: trust authentication (like `trust` in pg_hba.conf)
+// ----------------------------------------------------------------------
+
+#[async_trait]
+impl StartupHandler for Backend {
+    async fn on_startup<C>(&self, client: &mut C, message: PgWireFrontendMessage) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        if let PgWireFrontendMessage::Startup(ref startup) = message {
+            protocol_negotiation(client, startup).await?;
+            save_startup_parameters_to_metadata(client, startup);
+            let (pid, key) = self.pid_gen.generate(client);
+            client.set_pid_and_secret_key(pid, key);
+            let mut params = DefaultServerParameterProvider::default();
+            params.server_version = "17.0 (pgoxide 0.1.0)".to_string();
+            finish_authentication(client, &params).await?;
+        }
+        Ok(())
+    }
+}
+
+// ----------------------------------------------------------------------
+// Type and value conversion
+// ----------------------------------------------------------------------
+
+fn pg_type(t: &DataType) -> Type {
+    Type::from_oid(t.oid()).unwrap_or(Type::TEXT)
+}
+
+fn hint_from_type(t: &Option<Type>) -> Option<DataType> {
+    let t = t.as_ref()?;
+    Some(match *t {
+        Type::BOOL => DataType::Bool,
+        Type::INT2 => DataType::Int2,
+        Type::INT4 => DataType::Int4,
+        Type::INT8 => DataType::Int8,
+        Type::FLOAT4 => DataType::Float4,
+        Type::FLOAT8 => DataType::Float8,
+        Type::NUMERIC => DataType::Numeric(None),
+        Type::TEXT => DataType::Text,
+        Type::VARCHAR => DataType::Varchar(None),
+        Type::BPCHAR => DataType::Char(1),
+        _ => return None,
+    })
+}
+
+fn field_info(cols: &[OutputColumn], format: &Format) -> Vec<FieldInfo> {
+    cols.iter()
+        .enumerate()
+        .map(|(i, c)| FieldInfo::new(c.name.clone(), c.table_oid.map(|o| o as i32), c.attnum, pg_type(&c.ty), format.format_for(i)))
+        .collect()
+}
+
+fn to_wire_error(e: PgError) -> ErrorInfo {
+    let mut info = ErrorInfo::new("ERROR".to_string(), e.sqlstate.to_string(), e.message);
+    info.detail = e.detail;
+    info.hint = e.hint;
+    info.position = e.position.map(|p| p.to_string());
+    info
+}
+
+fn user_error(e: PgError) -> PgWireError {
+    PgWireError::UserError(Box::new(to_wire_error(e)))
+}
+
+/// NUMERIC in binary wire format (numeric_send): ndigits, weight, sign,
+/// dscale, then base-10000 digits.
+#[derive(Debug)]
+struct NumericWire(Numeric);
+
+impl ToSql for NumericWire {
+    fn to_sql(&self, _ty: &Type, out: &mut BytesMut) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        let (weight, sign, dscale, digits) = self.0.to_nbase();
+        out.put_i16(digits.len() as i16);
+        out.put_i16(weight);
+        out.put_u16(sign);
+        out.put_u16(dscale);
+        for d in digits {
+            out.put_i16(d);
+        }
+        Ok(IsNull::No)
+    }
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::NUMERIC
+    }
+    to_sql_checked!();
+}
+
+impl ToSqlText for NumericWire {
+    fn to_sql_text(&self, _ty: &Type, out: &mut BytesMut, _o: &FormatOptions) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        out.put_slice(self.0.to_string().as_bytes());
+        Ok(IsNull::No)
+    }
+}
+
+fn numeric_recv(b: &[u8]) -> Option<Numeric> {
+    if b.len() < 8 {
+        return None;
+    }
+    let rd = |i: usize| i16::from_be_bytes([b[i], b[i + 1]]);
+    let n = rd(0) as usize;
+    let weight = rd(2);
+    let sign = rd(4) as u16;
+    let dscale = rd(6) as u16;
+    if b.len() < 8 + 2 * n {
+        return None;
+    }
+    let digits: Vec<i16> = (0..n).map(|k| rd(8 + 2 * k)).collect();
+    Numeric::from_nbase(weight, sign, dscale, &digits).ok()
+}
+
+fn encode_rows(fields: Arc<Vec<FieldInfo>>, rows: Vec<Vec<Datum>>) -> PgWireResult<Vec<PgWireResult<pgwire::messages::data::DataRow>>> {
+    let mut encoder = DataRowEncoder::new(fields.clone());
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        for (i, d) in row.iter().enumerate() {
+            let f = &fields[i];
+            let ty = f.datatype().clone();
+            let opts = f.format_options().clone();
+            if f.format() == FieldFormat::Text {
+                // use pgoxide's own output functions for exact PostgreSQL text output
+                encoder.encode_field_with_type_and_format(&d.to_text(), &ty, FieldFormat::Text, &opts)?;
+                continue;
+            }
+            match d {
+                Datum::Null => encoder.encode_field_with_type_and_format(&None::<i32>, &ty, FieldFormat::Binary, &opts)?,
+                Datum::Bool(v) => encoder.encode_field_with_type_and_format(v, &ty, FieldFormat::Binary, &opts)?,
+                Datum::Int2(v) => encoder.encode_field_with_type_and_format(v, &ty, FieldFormat::Binary, &opts)?,
+                Datum::Int4(v) => encoder.encode_field_with_type_and_format(v, &ty, FieldFormat::Binary, &opts)?,
+                Datum::Int8(v) => encoder.encode_field_with_type_and_format(v, &ty, FieldFormat::Binary, &opts)?,
+                Datum::Float4(v) => encoder.encode_field_with_type_and_format(v, &ty, FieldFormat::Binary, &opts)?,
+                Datum::Float8(v) => encoder.encode_field_with_type_and_format(v, &ty, FieldFormat::Binary, &opts)?,
+                Datum::Numeric(n) => encoder.encode_field_with_type_and_format(&NumericWire(n.clone()), &ty, FieldFormat::Binary, &opts)?,
+                Datum::Text(v) => encoder.encode_field_with_type_and_format(v, &ty, FieldFormat::Binary, &opts)?,
+            }
+        }
+        out.push(Ok(encoder.take_row()));
+    }
+    Ok(out)
+}
+
+fn to_response(r: ExecResult, format: &Format) -> PgWireResult<Response> {
+    if let Some(cols) = r.columns {
+        let fields = Arc::new(field_info(&cols, format));
+        let rows = encode_rows(fields.clone(), r.rows)?;
+        let mut qr = QueryResponse::new(fields, stream::iter(rows));
+        // pgwire appends the row count itself ("SELECT" -> "SELECT 3")
+        let tag = match r.tag.rsplit_once(' ') {
+            Some((head, n)) if n.chars().all(|c| c.is_ascii_digit()) => head.to_string(),
+            _ => r.tag.clone(),
+        };
+        qr.set_command_tag(&tag);
+        return Ok(Response::Query(qr));
+    }
+    let tag = Tag::new(&r.tag);
+    Ok(match r.txn_event {
+        Some(TxnEvent::Begin) => Response::TransactionStart(tag),
+        Some(TxnEvent::End) => Response::TransactionEnd(tag),
+        None => Response::Execution(tag),
+    })
+}
+
+async fn send_notices<C>(client: &mut C, notices: &[(&'static str, String)]) -> PgWireResult<()>
+where
+    C: Sink<PgWireBackendMessage> + Unpin + Send,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    for (severity, n) in notices {
+        let code = match (*severity, n.contains("no transaction")) {
+            ("WARNING", true) => "25P01",
+            ("WARNING", false) => "25001",
+            _ => "00000",
+        };
+        let info = ErrorInfo::new(severity.to_string(), code.to_string(), n.clone());
+        client.feed(PgWireBackendMessage::NoticeResponse(NoticeResponse::from(info))).await?;
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------------------
+// Simple Query protocol
+// ----------------------------------------------------------------------
+
+#[async_trait]
+impl SimpleQueryHandler for Backend {
+    async fn do_query<C>(&self, client: &mut C, query: &str) -> PgWireResult<Vec<Response>>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let sess = self.session(client);
+        let results = sess.0.lock().unwrap().execute_sql(query);
+        let mut out = Vec::new();
+        for r in results {
+            match r {
+                Ok(res) => {
+                    send_notices(client, &res.notices).await?;
+                    out.push(to_response(res, &Format::UnifiedText)?);
+                }
+                Err(e) => out.push(Response::Error(Box::new(to_wire_error(e)))),
+            }
+        }
+        Ok(out)
+    }
+}
+
+// ----------------------------------------------------------------------
+// Extended Query protocol (Parse / Bind / Describe / Execute)
+// ----------------------------------------------------------------------
+
+struct OxideQueryParser;
+
+#[async_trait]
+impl QueryParser for OxideQueryParser {
+    type Statement = Statement;
+
+    async fn parse_sql<C>(&self, _client: &C, sql: &str, _types: &[Option<Type>]) -> PgWireResult<Option<Statement>>
+    where
+        C: ClientInfo + Unpin + Send + Sync,
+    {
+        Session::parse_one(sql).map_err(user_error)
+    }
+
+    fn get_parameter_types(&self, _stmt: &Statement) -> PgWireResult<Vec<Type>> {
+        Ok(vec![])
+    }
+
+    fn get_result_schema(&self, _stmt: &Statement, _format: Option<&Format>) -> PgWireResult<Vec<FieldInfo>> {
+        Ok(vec![])
+    }
+}
+
+/// Decode bound parameter values according to the resolved parameter types.
+fn decode_params(portal: &Portal<Statement>, types: &[DataType]) -> PgWireResult<Vec<Datum>> {
+    let mut out = Vec::with_capacity(portal.parameter_len());
+    for i in 0..portal.parameter_len() {
+        let dt = types.get(i).cloned().unwrap_or(DataType::Text);
+        let ty = pg_type(&dt);
+        let d = match dt {
+            DataType::Bool => portal.parameter::<bool>(i, &ty)?.map(Datum::Bool),
+            DataType::Int2 => portal.parameter::<i16>(i, &ty)?.map(Datum::Int2),
+            DataType::Int4 => portal.parameter::<i32>(i, &ty)?.map(Datum::Int4),
+            DataType::Int8 => portal.parameter::<i64>(i, &ty)?.map(Datum::Int8),
+            DataType::Float4 => portal.parameter::<f32>(i, &ty)?.map(Datum::Float4),
+            DataType::Float8 => portal.parameter::<f64>(i, &ty)?.map(Datum::Float8),
+            DataType::Numeric(_) if portal.parameter_format.format_for(i) == FieldFormat::Binary => {
+                match portal.parameters.get(i).cloned().flatten() {
+                    None => None,
+                    Some(b) => Some(Datum::Numeric(numeric_recv(&b).ok_or_else(|| {
+                        user_error(PgError::new("22P03", "invalid binary numeric parameter"))
+                    })?)),
+                }
+            }
+            _ => portal.parameter::<String>(i, &Type::TEXT)?.map(|s| {
+                pgoxide_core::types::datum_from_text(&s, &dt).unwrap_or(Datum::Text(s))
+            }),
+        };
+        out.push(d.unwrap_or(Datum::Null));
+    }
+    Ok(out)
+}
+
+#[async_trait]
+impl ExtendedQueryHandler for Backend {
+    type Statement = Statement;
+    type QueryParser = OxideQueryParser;
+
+    fn query_parser(&self) -> Arc<Self::QueryParser> {
+        self.parser.clone()
+    }
+
+    async fn do_query<C>(&self, client: &mut C, portal: &Portal<Statement>, _max_rows: usize) -> PgWireResult<Response>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let sess = self.session(client);
+        let stmt = &portal.statement.statement;
+        let hints: Vec<Option<DataType>> = portal.statement.parameter_types.iter().map(hint_from_type).collect();
+        let result = {
+            let mut s = sess.0.lock().unwrap();
+            let types = match s.describe(stmt, &hints) {
+                Ok((t, _)) => t,
+                Err(e) => return Ok(Response::Error(Box::new(to_wire_error(e)))),
+            };
+            let params = decode_params(portal, &types)?;
+            let hints: Vec<Option<DataType>> = types.into_iter().map(Some).collect();
+            s.execute_stmt(stmt, &params, &hints)
+        };
+        match result {
+            Ok(r) => {
+                send_notices(client, &r.notices).await?;
+                to_response(r, &portal.result_column_format)
+            }
+            Err(e) => Ok(Response::Error(Box::new(to_wire_error(e)))),
+        }
+    }
+
+    async fn do_describe_statement<C>(&self, client: &mut C, stmt: &StoredStatement<Statement>) -> PgWireResult<DescribeStatementResponse>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let sess = self.session(client);
+        let hints: Vec<Option<DataType>> = stmt.parameter_types.iter().map(hint_from_type).collect();
+        let (params, cols) = sess.0.lock().unwrap().describe(&stmt.statement, &hints).map_err(user_error)?;
+        let fields = cols.map(|c| field_info(&c, &Format::UnifiedText)).unwrap_or_default();
+        Ok(DescribeStatementResponse::new(params.iter().map(pg_type).collect(), fields))
+    }
+
+    async fn do_describe_portal<C>(&self, client: &mut C, portal: &Portal<Statement>) -> PgWireResult<DescribePortalResponse>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let sess = self.session(client);
+        let hints: Vec<Option<DataType>> = portal.statement.parameter_types.iter().map(hint_from_type).collect();
+        let (_, cols) = sess.0.lock().unwrap().describe(&portal.statement.statement, &hints).map_err(user_error)?;
+        let fields = cols.map(|c| field_info(&c, &portal.result_column_format)).unwrap_or_default();
+        Ok(DescribePortalResponse::new(fields))
+    }
+}
+
+struct Factory {
+    backend: Arc<Backend>,
+}
+
+impl PgWireServerHandlers for Factory {
+    fn simple_query_handler(&self) -> Arc<impl SimpleQueryHandler> {
+        self.backend.clone()
+    }
+    fn extended_query_handler(&self) -> Arc<impl ExtendedQueryHandler> {
+        self.backend.clone()
+    }
+    fn startup_handler(&self) -> Arc<impl StartupHandler> {
+        self.backend.clone()
+    }
+}
+
+fn parse_args() -> (String, u16) {
+    let mut host = "127.0.0.1".to_string();
+    let mut port = 5432u16;
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "-h" | "--host" => host = args.next().expect("missing value for --host"),
+            "-p" | "--port" => port = args.next().and_then(|p| p.parse().ok()).expect("invalid --port"),
+            "--help" => {
+                println!("usage: pgoxide-server [-h HOST] [-p PORT]");
+                std::process::exit(0);
+            }
+            other => {
+                eprintln!("unknown argument: {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    (host, port)
+}
+
+#[tokio::main]
+async fn main() {
+    let (host, port) = parse_args();
+    let backend = Arc::new(Backend {
+        db: Database::new("postgres"),
+        parser: Arc::new(OxideQueryParser),
+        pid_gen: RandomPidSecretKeyGenerator::default(),
+    });
+    let factory = Arc::new(Factory { backend });
+    let addr = format!("{host}:{port}");
+    let listener = TcpListener::bind(&addr).await.unwrap_or_else(|e| {
+        eprintln!("could not bind {addr}: {e}");
+        std::process::exit(1);
+    });
+    eprintln!("pgoxide listening on {addr} (trust authentication, in-memory storage)");
+    loop {
+        let Ok((socket, _)) = listener.accept().await else { continue };
+        let f = factory.clone();
+        tokio::spawn(async move {
+            if let Err(e) = process_socket(socket, None, f).await {
+                eprintln!("connection error: {e}");
+            }
+        });
+    }
+}

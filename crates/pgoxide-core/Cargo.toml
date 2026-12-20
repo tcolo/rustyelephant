@@ -1,0 +1,9 @@
+[package]
+description = "pgoxide query engine: a Rust port of the PostgreSQL backend"
+name = "pgoxide-core"
+version = "0.1.0"
+edition = "2024"
+license = "PostgreSQL"
+
+
+[dependencies]

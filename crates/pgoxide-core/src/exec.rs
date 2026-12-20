@@ -1,0 +1,792 @@
+//! Executor: evaluates plans (src/backend/executor/node*.c) and expressions
+//! (execExprInterp.c). Plans are fully materialized for now; a pull-based
+//! iterator model can replace this without changing the plan shape.
+
+use crate::analyze::{SessionInfo, is_correlated};
+use crate::ast::SetOp;
+use crate::catalog::{Catalog, Row};
+use crate::error::{PgError, PgResult, code};
+use crate::numeric::Numeric;
+use crate::pg_err;
+use crate::plan::*;
+use crate::types::{DataType, Datum, cast_datum, compare_datums};
+use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
+
+pub struct ExecCtx<'a> {
+    pub catalog: &'a Catalog,
+    pub params: &'a [Datum],
+    pub session: &'a SessionInfo,
+    /// results of uncorrelated subqueries (InitPlans), keyed by plan address
+    cache: RefCell<HashMap<usize, Rc<Vec<Row>>>>,
+}
+
+impl<'a> ExecCtx<'a> {
+    pub fn new(catalog: &'a Catalog, params: &'a [Datum], session: &'a SessionInfo) -> Self {
+        ExecCtx { catalog, params, session, cache: RefCell::new(HashMap::new()) }
+    }
+}
+
+/// Stack of enclosing rows for correlated subqueries.
+pub struct Outer<'o> {
+    row: &'o Row,
+    parent: Option<&'o Outer<'o>>,
+}
+
+/// Row wrapper with SQL ordering (NULLs equal to each other), used for
+/// grouping, DISTINCT and set operations.
+#[derive(Clone, Debug)]
+struct Key(Vec<Datum>);
+impl PartialEq for Key {
+    fn eq(&self, o: &Self) -> bool {
+        self.cmp(o) == Ordering::Equal
+    }
+}
+impl Eq for Key {}
+impl PartialOrd for Key {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Key {
+    fn cmp(&self, o: &Self) -> Ordering {
+        for (a, b) in self.0.iter().zip(&o.0) {
+            let c = compare_datums(a, b);
+            if c != Ordering::Equal {
+                return c;
+            }
+        }
+        self.0.len().cmp(&o.0.len())
+    }
+}
+
+pub fn exec_query(q: &Query, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec<Row>> {
+    exec_plan(&q.plan, ctx, outer)
+}
+
+pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec<Row>> {
+    match p {
+        Plan::Result => Ok(vec![vec![]]),
+        Plan::SeqScan { table } => {
+            let t = ctx
+                .catalog
+                .tables
+                .get(table)
+                .ok_or_else(|| PgError::new(code::UNDEFINED_TABLE, format!("relation \"{table}\" does not exist")))?;
+            Ok(t.rows.clone())
+        }
+        Plan::SubqueryScan { query } => exec_query(query, ctx, outer),
+        Plan::Filter { input, qual } => {
+            let rows = exec_plan(input, ctx, outer)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for r in rows {
+                if eval(qual, &r, ctx, outer)? == Datum::Bool(true) {
+                    out.push(r);
+                }
+            }
+            Ok(out)
+        }
+        Plan::NestLoop { join, left, right, qual, left_width, right_width } => {
+            let l = exec_plan(left, ctx, outer)?;
+            let r = exec_plan(right, ctx, outer)?;
+            let mut out = Vec::new();
+            let mut right_matched = vec![false; r.len()];
+            for lr in &l {
+                let mut matched = false;
+                for (ri, rr) in r.iter().enumerate() {
+                    let mut row = lr.clone();
+                    row.extend(rr.iter().cloned());
+                    let ok = match qual {
+                        None => true,
+                        Some(q) => eval(q, &row, ctx, outer)? == Datum::Bool(true),
+                    };
+                    if ok {
+                        matched = true;
+                        right_matched[ri] = true;
+                        out.push(row);
+                    }
+                }
+                if !matched && matches!(join, JoinType::Left | JoinType::Full) {
+                    let mut row = lr.clone();
+                    row.extend(std::iter::repeat_n(Datum::Null, *right_width));
+                    out.push(row);
+                }
+            }
+            if matches!(join, JoinType::Right | JoinType::Full) {
+                for (ri, rr) in r.iter().enumerate() {
+                    if !right_matched[ri] {
+                        let mut row = vec![Datum::Null; *left_width];
+                        row.extend(rr.iter().cloned());
+                        out.push(row);
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Plan::Agg { input, group_keys, aggs } => {
+            let rows = exec_plan(input, ctx, outer)?;
+            exec_agg(rows, group_keys, aggs, ctx, outer)
+        }
+        Plan::Project { input, exprs } => {
+            let rows = exec_plan(input, ctx, outer)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for r in rows {
+                let mut o = Vec::with_capacity(exprs.len());
+                for e in exprs {
+                    o.push(eval(e, &r, ctx, outer)?);
+                }
+                out.push(o);
+            }
+            Ok(out)
+        }
+        Plan::Unique { input, width } => {
+            let rows = exec_plan(input, ctx, outer)?;
+            let mut seen = BTreeSet::new();
+            Ok(rows.into_iter().filter(|r| seen.insert(Key(r[..*width].to_vec()))).collect())
+        }
+        Plan::Sort { input, keys } => {
+            let rows = exec_plan(input, ctx, outer)?;
+            let mut keyed = Vec::with_capacity(rows.len());
+            for r in rows {
+                let mut k = Vec::with_capacity(keys.len());
+                for key in keys {
+                    k.push(eval(&key.expr, &r, ctx, outer)?);
+                }
+                keyed.push((k, r));
+            }
+            keyed.sort_by(|(a, _), (b, _)| {
+                for (i, key) in keys.iter().enumerate() {
+                    let c = sort_cmp(&a[i], &b[i], key.desc, key.nulls_first);
+                    if c != Ordering::Equal {
+                        return c;
+                    }
+                }
+                Ordering::Equal
+            });
+            Ok(keyed.into_iter().map(|(_, r)| r).collect())
+        }
+        Plan::Limit { input, limit, offset } => {
+            let empty = vec![];
+            let lim = match limit {
+                Some(e) => match eval(e, &empty, ctx, outer)? {
+                    Datum::Null => None,
+                    d => {
+                        let v = d.as_i64().unwrap_or(0);
+                        if v < 0 {
+                            return pg_err!(code::INVALID_ROW_COUNT, "LIMIT must not be negative");
+                        }
+                        Some(v as usize)
+                    }
+                },
+                None => None,
+            };
+            let off = match offset {
+                Some(e) => match eval(e, &empty, ctx, outer)? {
+                    Datum::Null => 0,
+                    d => {
+                        let v = d.as_i64().unwrap_or(0);
+                        if v < 0 {
+                            return pg_err!("2201X", "OFFSET must not be negative");
+                        }
+                        v as usize
+                    }
+                },
+                None => 0,
+            };
+            let rows = exec_plan(input, ctx, outer)?;
+            let it = rows.into_iter().skip(off);
+            Ok(match lim {
+                Some(n) => it.take(n).collect(),
+                None => it.collect(),
+            })
+        }
+        Plan::Trim { input, width } => {
+            let rows = exec_plan(input, ctx, outer)?;
+            Ok(rows.into_iter().map(|mut r| {
+                r.truncate(*width);
+                r
+            }).collect())
+        }
+        Plan::SetOp { op, all, left, right } => {
+            let l = exec_plan(left, ctx, outer)?;
+            let r = exec_plan(right, ctx, outer)?;
+            Ok(set_op(*op, *all, l, r))
+        }
+    }
+}
+
+fn set_op(op: SetOp, all: bool, l: Vec<Row>, r: Vec<Row>) -> Vec<Row> {
+    match (op, all) {
+        (SetOp::Union, true) => {
+            let mut l = l;
+            l.extend(r);
+            l
+        }
+        (SetOp::Union, false) => {
+            let mut seen = BTreeSet::new();
+            l.into_iter().chain(r).filter(|x| seen.insert(Key(x.clone()))).collect()
+        }
+        (SetOp::Intersect | SetOp::Except, _) => {
+            let mut counts: BTreeMap<Key, usize> = BTreeMap::new();
+            for x in r {
+                *counts.entry(Key(x)).or_default() += 1;
+            }
+            let mut out = Vec::new();
+            let mut emitted = BTreeSet::new();
+            for x in l {
+                let k = Key(x.clone());
+                let c = counts.get(&k).copied().unwrap_or(0);
+                match op {
+                    SetOp::Intersect => {
+                        if c > 0 {
+                            if all {
+                                *counts.get_mut(&k).unwrap() -= 1;
+                                out.push(x);
+                            } else if emitted.insert(k) {
+                                out.push(x);
+                            }
+                        }
+                    }
+                    _ => {
+                        if all {
+                            if c > 0 {
+                                *counts.get_mut(&k).unwrap() -= 1;
+                            } else {
+                                out.push(x);
+                            }
+                        } else if c == 0 && emitted.insert(k) {
+                            out.push(x);
+                        }
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+fn sort_cmp(a: &Datum, b: &Datum, desc: bool, nulls_first: bool) -> Ordering {
+    match (a.is_null(), b.is_null()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => if nulls_first { Ordering::Less } else { Ordering::Greater },
+        (false, true) => if nulls_first { Ordering::Greater } else { Ordering::Less },
+        _ => {
+            let c = compare_datums(a, b);
+            if desc { c.reverse() } else { c }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------
+// Aggregation (nodeAgg.c)
+// ----------------------------------------------------------------------
+
+#[derive(Clone)]
+enum AggState {
+    Count(i64),
+    SumInt(Option<i128>),
+    SumFloat(Option<f64>),
+    SumNumeric(Option<Numeric>),
+    Avg { sum: f64, n: i64 },
+    AvgNumeric { sum: Numeric, n: i64 },
+    MinMax(Option<Datum>),
+    Bool(Option<bool>),
+    Str(Option<String>),
+}
+
+fn init_state(a: &AggSpec) -> AggState {
+    match a.func {
+        AggFunc::CountStar | AggFunc::Count => AggState::Count(0),
+        AggFunc::Sum => match a.result_type {
+            DataType::Int8 => AggState::SumInt(None),
+            DataType::Numeric(_) => AggState::SumNumeric(None),
+            _ => AggState::SumFloat(None),
+        },
+        AggFunc::Avg => {
+            if a.result_type.is_decimal() { AggState::AvgNumeric { sum: Numeric::zero(), n: 0 } } else { AggState::Avg { sum: 0.0, n: 0 } }
+        }
+        AggFunc::Min | AggFunc::Max => AggState::MinMax(None),
+        AggFunc::BoolAnd | AggFunc::BoolOr => AggState::Bool(None),
+        AggFunc::StringAgg => AggState::Str(None),
+    }
+}
+
+fn advance(a: &AggSpec, st: &mut AggState, args: &[Datum]) -> PgResult<()> {
+    // strict transition functions skip NULL inputs
+    if a.func != AggFunc::CountStar && args.first().is_some_and(|d| d.is_null()) {
+        return Ok(());
+    }
+    match st {
+        AggState::SumNumeric(s) => {
+            let v = args[0].as_numeric().unwrap();
+            *s = Some(match s {
+                None => v,
+                Some(c) => c.add(&v)?,
+            });
+        }
+        AggState::AvgNumeric { sum, n } => {
+            *sum = sum.add(&args[0].as_numeric().unwrap())?;
+            *n += 1;
+        }
+        AggState::Count(n) => *n += 1,
+        AggState::SumInt(s) => *s = Some(s.unwrap_or(0) + args[0].as_i64().unwrap() as i128),
+        AggState::SumFloat(s) => *s = Some(s.unwrap_or(0.0) + args[0].as_f64().unwrap()),
+        AggState::Avg { sum, n } => {
+            *sum += args[0].as_f64().unwrap();
+            *n += 1;
+        }
+        AggState::MinMax(cur) => {
+            let replace = match cur {
+                None => true,
+                Some(c) => {
+                    let o = compare_datums(&args[0], c);
+                    if a.func == AggFunc::Min { o == Ordering::Less } else { o == Ordering::Greater }
+                }
+            };
+            if replace {
+                *cur = Some(args[0].clone());
+            }
+        }
+        AggState::Bool(cur) => {
+            let v = args[0].as_bool().unwrap();
+            *cur = Some(match cur {
+                None => v,
+                Some(c) => if a.func == AggFunc::BoolAnd { *c && v } else { *c || v },
+            });
+        }
+        AggState::Str(cur) => {
+            let v = args[0].to_text().unwrap();
+            match cur {
+                None => *cur = Some(v),
+                Some(c) => {
+                    if let Some(d) = args.get(1).and_then(|d| d.to_text()) {
+                        c.push_str(&d);
+                    }
+                    c.push_str(&v);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn finalize(st: &AggState) -> PgResult<Datum> {
+    Ok(match st {
+        AggState::Count(n) => Datum::Int8(*n),
+        AggState::SumInt(None) | AggState::SumFloat(None) => Datum::Null,
+        AggState::SumInt(Some(s)) => {
+            Datum::Int8(i64::try_from(*s).map_err(|_| PgError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, "bigint out of range"))?)
+        }
+        AggState::SumFloat(Some(s)) => Datum::Float8(*s),
+        AggState::SumNumeric(s) => s.clone().map(Datum::Numeric).unwrap_or(Datum::Null),
+        AggState::AvgNumeric { n: 0, .. } => Datum::Null,
+        AggState::AvgNumeric { sum, n } => Datum::Numeric(sum.div(&Numeric::from_i64(*n))?),
+        AggState::Avg { n: 0, .. } => Datum::Null,
+        AggState::Avg { sum, n } => Datum::Float8(sum / *n as f64),
+        AggState::MinMax(v) => v.clone().unwrap_or(Datum::Null),
+        AggState::Bool(v) => v.map(Datum::Bool).unwrap_or(Datum::Null),
+        AggState::Str(v) => v.clone().map(Datum::Text).unwrap_or(Datum::Null),
+    })
+}
+
+fn exec_agg(rows: Vec<Row>, keys: &[BExpr], aggs: &[AggSpec], ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec<Row>> {
+    struct Group {
+        states: Vec<AggState>,
+        seen: Vec<BTreeSet<Key>>,
+    }
+    let new_group = || Group { states: aggs.iter().map(init_state).collect(), seen: vec![BTreeSet::new(); aggs.len()] };
+    let mut groups: BTreeMap<Key, Group> = BTreeMap::new();
+    for r in &rows {
+        let mut k = Vec::with_capacity(keys.len());
+        for e in keys {
+            k.push(eval(e, r, ctx, outer)?);
+        }
+        let g = groups.entry(Key(k)).or_insert_with(new_group);
+        for (i, a) in aggs.iter().enumerate() {
+            if let Some(f) = &a.filter
+                && eval(f, r, ctx, outer)? != Datum::Bool(true) {
+                    continue;
+                }
+            let mut args = Vec::with_capacity(a.args.len());
+            for e in &a.args {
+                args.push(eval(e, r, ctx, outer)?);
+            }
+            if a.distinct && !g.seen[i].insert(Key(args.clone())) {
+                continue;
+            }
+            advance(a, &mut g.states[i], &args)?;
+        }
+    }
+    // plain aggregation over an empty input still yields one row
+    if keys.is_empty() && groups.is_empty() {
+        groups.insert(Key(vec![]), new_group());
+    }
+    let mut out = Vec::with_capacity(groups.len());
+    for (k, g) in groups {
+        let mut row = k.0;
+        for s in &g.states {
+            row.push(finalize(s)?);
+        }
+        out.push(row);
+    }
+    Ok(out)
+}
+
+// ----------------------------------------------------------------------
+// Expression evaluation
+// ----------------------------------------------------------------------
+
+pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Datum> {
+    match e {
+        BExpr::Const(d) => Ok(d.clone()),
+        BExpr::Column(i) => Ok(row[*i].clone()),
+        BExpr::OuterColumn { levels_up, index } => {
+            let mut o = outer;
+            for _ in 1..*levels_up {
+                o = o.and_then(|x| x.parent);
+            }
+            Ok(o.map(|x| x.row[*index].clone()).unwrap_or(Datum::Null))
+        }
+        BExpr::Param(i) => ctx
+            .params
+            .get(*i)
+            .cloned()
+            .ok_or_else(|| PgError::new(code::UNDEFINED_PARAMETER, format!("there is no parameter ${}", i + 1))),
+        BExpr::Arith { op, ty, left, right } => {
+            let l = eval(left, row, ctx, outer)?;
+            let r = eval(right, row, ctx, outer)?;
+            if l.is_null() || r.is_null() {
+                return Ok(Datum::Null);
+            }
+            arith(*op, ty, &l, &r)
+        }
+        BExpr::Neg { ty, expr } => {
+            let v = eval(expr, row, ctx, outer)?;
+            if v.is_null() {
+                return Ok(v);
+            }
+            if ty.is_integer() {
+                let i = v.as_i64().unwrap();
+                make_int(i.checked_neg().ok_or_else(|| int_range(ty))?, ty)
+            } else if ty.is_decimal() {
+                Ok(Datum::Numeric(v.as_numeric().unwrap().neg()))
+            } else {
+                Ok(make_float(-v.as_f64().unwrap(), ty))
+            }
+        }
+        BExpr::Cmp { op, left, right } => {
+            let l = eval(left, row, ctx, outer)?;
+            let r = eval(right, row, ctx, outer)?;
+            if l.is_null() || r.is_null() {
+                return Ok(Datum::Null);
+            }
+            let c = compare_datums(&l, &r);
+            Ok(Datum::Bool(match op {
+                CmpOp::Eq => c == Ordering::Equal,
+                CmpOp::Ne => c != Ordering::Equal,
+                CmpOp::Lt => c == Ordering::Less,
+                CmpOp::Le => c != Ordering::Greater,
+                CmpOp::Gt => c == Ordering::Greater,
+                CmpOp::Ge => c != Ordering::Less,
+            }))
+        }
+        BExpr::Concat(l, r) => {
+            let l = eval(l, row, ctx, outer)?;
+            let r = eval(r, row, ctx, outer)?;
+            match (l.to_text(), r.to_text()) {
+                (Some(a), Some(b)) => Ok(Datum::Text(a + &b)),
+                _ => Ok(Datum::Null),
+            }
+        }
+        BExpr::And(l, r) => {
+            let a = eval(l, row, ctx, outer)?;
+            if a == Datum::Bool(false) {
+                return Ok(a);
+            }
+            let b = eval(r, row, ctx, outer)?;
+            Ok(match (a, b) {
+                (_, Datum::Bool(false)) => Datum::Bool(false),
+                (Datum::Bool(true), Datum::Bool(true)) => Datum::Bool(true),
+                _ => Datum::Null,
+            })
+        }
+        BExpr::Or(l, r) => {
+            let a = eval(l, row, ctx, outer)?;
+            if a == Datum::Bool(true) {
+                return Ok(a);
+            }
+            let b = eval(r, row, ctx, outer)?;
+            Ok(match (a, b) {
+                (_, Datum::Bool(true)) => Datum::Bool(true),
+                (Datum::Bool(false), Datum::Bool(false)) => Datum::Bool(false),
+                _ => Datum::Null,
+            })
+        }
+        BExpr::Not(x) => Ok(match eval(x, row, ctx, outer)? {
+            Datum::Bool(b) => Datum::Bool(!b),
+            _ => Datum::Null,
+        }),
+        BExpr::IsNull { expr, negated } => Ok(Datum::Bool(eval(expr, row, ctx, outer)?.is_null() != *negated)),
+        BExpr::IsBool { expr, value, negated } => {
+            let v = eval(expr, row, ctx, outer)?;
+            let r = match (value, &v) {
+                (None, Datum::Null) => true,
+                (Some(b), Datum::Bool(x)) => b == x,
+                _ => false,
+            };
+            Ok(Datum::Bool(r != *negated))
+        }
+        BExpr::IsDistinct { left, right, negated } => {
+            let l = eval(left, row, ctx, outer)?;
+            let r = eval(right, row, ctx, outer)?;
+            let distinct = match (l.is_null(), r.is_null()) {
+                (true, true) => false,
+                (true, false) | (false, true) => true,
+                _ => compare_datums(&l, &r) != Ordering::Equal,
+            };
+            Ok(Datum::Bool(distinct != *negated))
+        }
+        BExpr::InList { expr, list, negated } => {
+            let v = eval(expr, row, ctx, outer)?;
+            if v.is_null() {
+                return Ok(Datum::Null);
+            }
+            let mut saw_null = false;
+            for x in list {
+                let d = eval(x, row, ctx, outer)?;
+                if d.is_null() {
+                    saw_null = true;
+                } else if compare_datums(&v, &d) == Ordering::Equal {
+                    return Ok(Datum::Bool(!*negated));
+                }
+            }
+            Ok(if saw_null { Datum::Null } else { Datum::Bool(*negated) })
+        }
+        BExpr::Like { expr, pattern, case_insensitive, negated } => {
+            let v = eval(expr, row, ctx, outer)?;
+            let p = eval(pattern, row, ctx, outer)?;
+            let (Some(v), Some(p)) = (v.to_text(), p.to_text()) else { return Ok(Datum::Null) };
+            let m = if *case_insensitive { like_match(&v.to_lowercase(), &p.to_lowercase()) } else { like_match(&v, &p) };
+            Ok(Datum::Bool(m != *negated))
+        }
+        BExpr::Case { whens, else_expr } => {
+            for (c, r) in whens {
+                if eval(c, row, ctx, outer)? == Datum::Bool(true) {
+                    return eval(r, row, ctx, outer);
+                }
+            }
+            match else_expr {
+                Some(e) => eval(e, row, ctx, outer),
+                None => Ok(Datum::Null),
+            }
+        }
+        BExpr::Cast { expr, from, to, explicit } => {
+            let v = eval(expr, row, ctx, outer)?;
+            cast_datum(v, from, to, *explicit)
+        }
+        BExpr::Func { func, args, ty } => {
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(eval(a, row, ctx, outer)?);
+            }
+            crate::funcs::call(*func, vals, ty, ctx.session)
+        }
+        BExpr::SubLink { kind, plan, test, negated } => {
+            let rows = run_sublink(plan, row, ctx, outer)?;
+            match kind {
+                SubLinkKind::Exists => Ok(Datum::Bool(!rows.is_empty() != *negated)),
+                SubLinkKind::Scalar => {
+                    if rows.len() > 1 {
+                        return pg_err!(code::CARDINALITY_VIOLATION, "more than one row returned by a subquery used as an expression");
+                    }
+                    Ok(rows.first().map(|r| r[0].clone()).unwrap_or(Datum::Null))
+                }
+                SubLinkKind::Any => {
+                    let v = eval(test.as_ref().unwrap(), row, ctx, outer)?;
+                    if rows.is_empty() {
+                        return Ok(Datum::Bool(*negated));
+                    }
+                    if v.is_null() {
+                        return Ok(Datum::Null);
+                    }
+                    let mut saw_null = false;
+                    for r in rows.iter() {
+                        if r[0].is_null() {
+                            saw_null = true;
+                        } else if compare_datums(&v, &r[0]) == Ordering::Equal {
+                            return Ok(Datum::Bool(!*negated));
+                        }
+                    }
+                    Ok(if saw_null { Datum::Null } else { Datum::Bool(*negated) })
+                }
+            }
+        }
+    }
+}
+
+fn run_sublink(q: &Query, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Rc<Vec<Row>>> {
+    let key = q as *const Query as usize;
+    if let Some(r) = ctx.cache.borrow().get(&key) {
+        return Ok(r.clone());
+    }
+    let o = Outer { row, parent: outer };
+    let rows = Rc::new(exec_query(q, ctx, Some(&o))?);
+    if !is_correlated(q) {
+        ctx.cache.borrow_mut().insert(key, rows.clone());
+    }
+    Ok(rows)
+}
+
+pub fn int_range(ty: &DataType) -> PgError {
+    let n = match ty {
+        DataType::Int2 => "smallint",
+        DataType::Int8 => "bigint",
+        _ => "integer",
+    };
+    PgError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, format!("{n} out of range"))
+}
+
+pub fn make_int(v: i64, ty: &DataType) -> PgResult<Datum> {
+    Ok(match ty {
+        DataType::Int2 => Datum::Int2(i16::try_from(v).map_err(|_| int_range(ty))?),
+        DataType::Int4 => Datum::Int4(i32::try_from(v).map_err(|_| int_range(ty))?),
+        _ => Datum::Int8(v),
+    })
+}
+
+fn make_float(v: f64, ty: &DataType) -> Datum {
+    if *ty == DataType::Float4 { Datum::Float4(v as f32) } else { Datum::Float8(v) }
+}
+
+fn arith(op: ArithOp, ty: &DataType, l: &Datum, r: &Datum) -> PgResult<Datum> {
+    let div0 = || PgError::new(code::DIVISION_BY_ZERO, "division by zero");
+    if ty.is_decimal() {
+        let (a, b) = (l.as_numeric().unwrap(), r.as_numeric().unwrap());
+        return Ok(Datum::Numeric(match op {
+            ArithOp::Add => a.add(&b)?,
+            ArithOp::Sub => a.sub(&b)?,
+            ArithOp::Mul => a.mul(&b)?,
+            ArithOp::Div => a.div(&b)?,
+            ArithOp::Mod => a.rem(&b)?,
+            ArithOp::Pow => unreachable!("pow is float8"),
+        }));
+    }
+    if ty.is_integer() {
+        let (a, b) = (l.as_i64().unwrap(), r.as_i64().unwrap());
+        let v = match op {
+            ArithOp::Add => a.checked_add(b),
+            ArithOp::Sub => a.checked_sub(b),
+            ArithOp::Mul => a.checked_mul(b),
+            ArithOp::Div => {
+                if b == 0 {
+                    return Err(div0());
+                }
+                a.checked_div(b)
+            }
+            ArithOp::Mod => {
+                if b == 0 {
+                    return Err(div0());
+                }
+                Some(a.checked_rem(b).unwrap_or(0))
+            }
+            ArithOp::Pow => unreachable!("pow is float8"),
+        };
+        return make_int(v.ok_or_else(|| int_range(ty))?, ty);
+    }
+    let (a, b) = (l.as_f64().unwrap(), r.as_f64().unwrap());
+    let v = match op {
+        ArithOp::Add => a + b,
+        ArithOp::Sub => a - b,
+        ArithOp::Mul => a * b,
+        ArithOp::Div => {
+            if b == 0.0 {
+                return Err(div0());
+            }
+            a / b
+        }
+        ArithOp::Mod => unreachable!("no float %"),
+        ArithOp::Pow => {
+            if a == 0.0 && b < 0.0 {
+                return pg_err!("2201F", "zero raised to a negative power is undefined");
+            }
+            if a < 0.0 && b.fract() != 0.0 {
+                return pg_err!("2201F", "a negative number raised to a non-integer power yields a complex result");
+            }
+            a.powf(b)
+        }
+    };
+    if v.is_infinite() && a.is_finite() && b.is_finite() {
+        return pg_err!(code::NUMERIC_VALUE_OUT_OF_RANGE, "value out of range: overflow");
+    }
+    Ok(make_float(v, ty))
+}
+
+/// LIKE matching with % and _ and backslash escape (like_match.c).
+pub fn like_match(s: &str, p: &str) -> bool {
+    let s: Vec<char> = s.chars().collect();
+    let p: Vec<char> = p.chars().collect();
+    fn m(s: &[char], p: &[char]) -> bool {
+        let mut si = 0;
+        let mut pi = 0;
+        let mut star: Option<(usize, usize)> = None;
+        while si < s.len() {
+            if pi < p.len() {
+                match p[pi] {
+                    '%' => {
+                        star = Some((pi, si));
+                        pi += 1;
+                        continue;
+                    }
+                    '_' => {
+                        si += 1;
+                        pi += 1;
+                        continue;
+                    }
+                    '\\' if pi + 1 < p.len() => {
+                        if p[pi + 1] == s[si] {
+                            si += 1;
+                            pi += 2;
+                            continue;
+                        }
+                    }
+                    c if c == s[si] => {
+                        si += 1;
+                        pi += 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            match star {
+                Some((sp, ss)) => {
+                    pi = sp + 1;
+                    si = ss + 1;
+                    star = Some((sp, ss + 1));
+                }
+                None => return false,
+            }
+        }
+        while pi < p.len() && p[pi] == '%' {
+            pi += 1;
+        }
+        pi == p.len()
+    }
+    m(&s, &p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::like_match;
+
+    #[test]
+    fn like() {
+        assert!(like_match("hello", "h%o"));
+        assert!(like_match("hello", "_ello"));
+        assert!(!like_match("hello", "h%x"));
+        assert!(like_match("50%", "50\\%"));
+        assert!(!like_match("500", "50\\%"));
+        assert!(like_match("", "%"));
+    }
+}

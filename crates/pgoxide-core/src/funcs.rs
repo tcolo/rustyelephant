@@ -1,0 +1,294 @@
+//! Built-in scalar functions (src/backend/utils/adt/varlena.c, float.c,
+//! oracle_compat.c, misc.c ...). Arguments arrive already coerced.
+
+use crate::analyze::SessionInfo;
+use crate::error::{PgError, PgResult, code};
+use crate::pg_err;
+use crate::plan::ScalarFunc;
+use crate::types::{DataType, Datum, compare_datums};
+use std::cmp::Ordering;
+
+pub const VERSION: &str = "PostgreSQL 17.0 (pgoxide 0.1.0, a Rust port) on x86_64, compiled by rustc";
+
+fn text(d: &Datum) -> String {
+    d.to_text().unwrap_or_default()
+}
+
+fn int(d: &Datum) -> i64 {
+    d.as_i64().unwrap_or(0)
+}
+
+fn float(d: &Datum) -> f64 {
+    d.as_f64().unwrap_or(0.0)
+}
+
+pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) -> PgResult<Datum> {
+    use ScalarFunc as F;
+    // Non-strict functions first
+    match f {
+        F::Coalesce => return Ok(a.into_iter().find(|d| !d.is_null()).unwrap_or(Datum::Null)),
+        F::Concat => return Ok(Datum::Text(a.iter().filter_map(|d| d.to_text()).collect())),
+        F::ConcatWs => {
+            let Some(sep) = a[0].to_text() else { return Ok(Datum::Null) };
+            let parts: Vec<String> = a[1..].iter().filter_map(|d| d.to_text()).collect();
+            return Ok(Datum::Text(parts.join(&sep)));
+        }
+        F::NullIf => {
+            if !a[0].is_null() && !a[1].is_null() && compare_datums(&a[0], &a[1]) == Ordering::Equal {
+                return Ok(Datum::Null);
+            }
+            return Ok(a[0].clone());
+        }
+        F::Greatest | F::Least => {
+            let want = if f == F::Greatest { Ordering::Greater } else { Ordering::Less };
+            let mut best: Option<Datum> = None;
+            for d in a.into_iter().filter(|d| !d.is_null()) {
+                if best.as_ref().is_none_or(|b| compare_datums(&d, b) == want) {
+                    best = Some(d);
+                }
+            }
+            return Ok(best.unwrap_or(Datum::Null));
+        }
+        F::Random => return Ok(Datum::Float8(random_f64())),
+        F::Pi => return Ok(Datum::Float8(std::f64::consts::PI)),
+        F::Version => return Ok(Datum::Text(VERSION.into())),
+        F::CurrentUser => return Ok(Datum::Text(session.user.clone())),
+        F::CurrentDatabase => return Ok(Datum::Text(session.database.clone())),
+        F::CurrentSchema => return Ok(Datum::Text("public".into())),
+        _ => {}
+    }
+    // Strict functions: NULL in, NULL out
+    if a.iter().any(|d| d.is_null()) {
+        return Ok(Datum::Null);
+    }
+    let t = |s: String| Ok(Datum::Text(s));
+    let f8 = |v: f64| Ok(Datum::Float8(v));
+    match f {
+        F::Lower => t(text(&a[0]).to_lowercase()),
+        F::Upper => t(text(&a[0]).to_uppercase()),
+        F::InitCap => {
+            let mut out = String::new();
+            let mut prev_alnum = false;
+            for c in text(&a[0]).chars() {
+                if prev_alnum { out.extend(c.to_lowercase()) } else { out.extend(c.to_uppercase()) }
+                prev_alnum = c.is_alphanumeric();
+            }
+            t(out)
+        }
+        F::Length => Ok(Datum::Int4(text(&a[0]).chars().count() as i32)),
+        F::Reverse => t(text(&a[0]).chars().rev().collect()),
+        F::Md5 => t(md5_hex(text(&a[0]).as_bytes())),
+        F::Ascii => Ok(Datum::Int4(text(&a[0]).chars().next().map(|c| c as i32).unwrap_or(0))),
+        F::Chr => {
+            let n = int(&a[0]);
+            if n == 0 {
+                return pg_err!(code::INVALID_PARAMETER_VALUE, "null character not permitted");
+            }
+            match u32::try_from(n).ok().and_then(char::from_u32) {
+                Some(c) => t(c.to_string()),
+                None => pg_err!(code::INVALID_PARAMETER_VALUE, "requested character too large for encoding: {n}"),
+            }
+        }
+        F::Btrim | F::Ltrim | F::Rtrim => {
+            let s = text(&a[0]);
+            let chars: Vec<char> = if a.len() > 1 { text(&a[1]).chars().collect() } else { vec![' '] };
+            let pat = |c: char| chars.contains(&c);
+            t(match f {
+                F::Btrim => s.trim_matches(pat).to_string(),
+                F::Ltrim => s.trim_start_matches(pat).to_string(),
+                _ => s.trim_end_matches(pat).to_string(),
+            })
+        }
+        F::Substr => {
+            // text_substr: 1-based start, may be <= 0
+            let s: Vec<char> = text(&a[0]).chars().collect();
+            let start = int(&a[1]);
+            let end = if a.len() > 2 {
+                let len = int(&a[2]);
+                if len < 0 {
+                    return pg_err!("22011", "negative substring length not allowed");
+                }
+                start.saturating_add(len)
+            } else {
+                i64::MAX
+            };
+            let lo = (start.max(1) - 1) as usize;
+            let hi = if end == i64::MAX { s.len() } else { (end.max(1) - 1).max(0) as usize };
+            let hi = hi.min(s.len());
+            t(if lo >= hi { String::new() } else { s[lo..hi].iter().collect() })
+        }
+        F::Replace => {
+            let from = text(&a[1]);
+            if from.is_empty() { t(text(&a[0])) } else { t(text(&a[0]).replace(&from, &text(&a[2]))) }
+        }
+        F::Strpos => {
+            let s = text(&a[0]);
+            let sub = text(&a[1]);
+            Ok(Datum::Int4(match s.find(&sub) {
+                Some(b) => s[..b].chars().count() as i32 + 1,
+                None => 0,
+            }))
+        }
+        F::Left | F::Right => {
+            let s: Vec<char> = text(&a[0]).chars().collect();
+            let n = int(&a[1]);
+            let len = s.len() as i64;
+            let k = if n >= 0 { n.min(len) } else { (len + n).max(0) } as usize;
+            t(if f == F::Left { s[..k].iter().collect() } else { s[s.len() - k..].iter().collect() })
+        }
+        F::Repeat => {
+            let n = int(&a[1]).max(0) as usize;
+            t(text(&a[0]).repeat(n))
+        }
+        F::Lpad | F::Rpad => {
+            let s: Vec<char> = text(&a[0]).chars().collect();
+            let n = int(&a[1]).max(0) as usize;
+            let fill: Vec<char> = if a.len() > 2 { text(&a[2]).chars().collect() } else { vec![' '] };
+            if s.len() >= n || fill.is_empty() {
+                return t(s[..n.min(s.len())].iter().collect());
+            }
+            let pad: String = fill.iter().cycle().take(n - s.len()).collect();
+            let s: String = s.into_iter().collect();
+            t(if f == F::Lpad { pad + &s } else { s + &pad })
+        }
+        F::SplitPart => {
+            let s = text(&a[0]);
+            let d = text(&a[1]);
+            let n = int(&a[2]);
+            if n == 0 {
+                return pg_err!(code::INVALID_PARAMETER_VALUE, "field position must not be zero");
+            }
+            let parts: Vec<&str> = if d.is_empty() { vec![s.as_str()] } else { s.split(d.as_str()).collect() };
+            let idx = if n > 0 { n - 1 } else { parts.len() as i64 + n };
+            t(parts.get(idx as usize).filter(|_| idx >= 0).map(|x| x.to_string()).unwrap_or_default())
+        }
+        F::Abs | F::Round | F::Trunc | F::Floor | F::Ceil | F::Sign if ty.is_decimal() => {
+            let n = a[0].as_numeric().unwrap();
+            let digits = if a.len() > 1 { int(&a[1]).clamp(-2000, 2000) as i32 } else { 0 };
+            Ok(Datum::Numeric(match f {
+                F::Abs => n.abs(),
+                F::Round => n.round(digits),
+                F::Trunc => n.trunc(digits),
+                F::Floor => n.floor(),
+                F::Ceil => n.ceil(),
+                _ => n.sign(),
+            }))
+        }
+        F::Abs => {
+            if ty.is_integer() {
+                crate::exec::make_int(int(&a[0]).checked_abs().ok_or_else(|| crate::exec::int_range(ty))?, ty)
+            } else {
+                f8(float(&a[0]).abs())
+            }
+        }
+        F::Mod => {
+            let b = int(&a[1]);
+            if b == 0 {
+                return pg_err!(code::DIVISION_BY_ZERO, "division by zero");
+            }
+            crate::exec::make_int(int(&a[0]).checked_rem(b).unwrap_or(0), ty)
+        }
+        // float8 variants: round(double) uses rint(), i.e. half to even
+        F::Round => f8(float(&a[0]).round_ties_even()),
+        F::Trunc => f8(float(&a[0]).trunc()),
+        F::Floor => f8(float(&a[0]).floor()),
+        F::Ceil => f8(float(&a[0]).ceil()),
+        F::Sqrt => {
+            let v = float(&a[0]);
+            if v < 0.0 {
+                return pg_err!("2201F", "cannot take square root of a negative number");
+            }
+            f8(v.sqrt())
+        }
+        F::Exp => f8(float(&a[0]).exp()),
+        F::Ln | F::Log10 => {
+            let v = float(&a[0]);
+            if v == 0.0 {
+                return pg_err!("2201E", "cannot take logarithm of zero");
+            }
+            if v < 0.0 {
+                return pg_err!("2201E", "cannot take logarithm of a negative number");
+            }
+            f8(if f == F::Ln { v.ln() } else { v.log10() })
+        }
+        F::Power => {
+            let (x, y) = (float(&a[0]), float(&a[1]));
+            if x == 0.0 && y < 0.0 {
+                return pg_err!("2201F", "zero raised to a negative power is undefined");
+            }
+            f8(x.powf(y))
+        }
+        F::Sign => {
+            let v = float(&a[0]);
+            f8(if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 })
+        }
+        _ => Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("function {f:?} not implemented"))),
+    }
+}
+
+fn random_f64() -> f64 {
+    use std::cell::Cell;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    thread_local! {
+        static STATE: Cell<u64> = Cell::new(
+            SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0x9E3779B97F4A7C15) | 1
+        );
+    }
+    STATE.with(|s| {
+        // xorshift64*
+        let mut x = s.get();
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        s.set(x);
+        (x.wrapping_mul(0x2545F4914F6CDD1D) >> 11) as f64 / (1u64 << 53) as f64
+    })
+}
+
+/// MD5 (RFC 1321), as used by md5() and md5 password auth.
+pub fn md5_hex(input: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4,
+        11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    let k: Vec<u32> = (0..64).map(|i| ((i as f64 + 1.0).sin().abs() * 4294967296.0) as u32).collect();
+    let mut msg = input.to_vec();
+    let bitlen = (input.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bitlen.to_le_bytes());
+    let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
+    for chunk in msg.chunks(64) {
+        let m: Vec<u32> = chunk.chunks(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | (!b & d), i),
+                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let f2 = f.wrapping_add(a).wrapping_add(k[i]).wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(f2.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    [a0, b0, c0, d0].iter().flat_map(|v| v.to_le_bytes()).map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn md5() {
+        assert_eq!(super::md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(super::md5_hex(b"hello"), "5d41402abc4b2a76b9719d911017c592");
+    }
+}

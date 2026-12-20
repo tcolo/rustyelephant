@@ -1,0 +1,86 @@
+//! Error reporting, modeled on PostgreSQL's `ereport` + SQLSTATE codes
+//! (src/backend/utils/errcodes.txt). Instead of longjmp we return `Result`.
+
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PgError {
+    pub sqlstate: &'static str,
+    pub message: String,
+    /// errdetail()
+    pub detail: Option<String>,
+    /// errhint()
+    pub hint: Option<String>,
+    /// error cursor position (1-based, in characters), like errposition()
+    pub position: Option<usize>,
+}
+
+pub type PgResult<T> = Result<T, PgError>;
+
+impl PgError {
+    pub fn new(sqlstate: &'static str, message: impl Into<String>) -> Self {
+        PgError { sqlstate, message: message.into(), detail: None, hint: None, position: None }
+    }
+
+    pub fn with_detail(mut self, d: impl Into<String>) -> Self {
+        self.detail = Some(d.into());
+        self
+    }
+
+    pub fn with_position(mut self, p: usize) -> Self {
+        self.position = Some(p);
+        self
+    }
+
+    pub fn with_hint(mut self, h: impl Into<String>) -> Self {
+        self.hint = Some(h.into());
+        self
+    }
+}
+
+impl fmt::Display for PgError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ERROR:  {} (SQLSTATE {})", self.message, self.sqlstate)
+    }
+}
+
+impl std::error::Error for PgError {}
+
+/// SQLSTATE codes used by the engine (subset of errcodes.txt).
+pub mod code {
+    pub const SYNTAX_ERROR: &str = "42601";
+    pub const UNDEFINED_TABLE: &str = "42P01";
+    pub const UNDEFINED_COLUMN: &str = "42703";
+    pub const AMBIGUOUS_COLUMN: &str = "42702";
+    pub const DUPLICATE_TABLE: &str = "42P07";
+    pub const DUPLICATE_COLUMN: &str = "42701";
+    pub const UNDEFINED_FUNCTION: &str = "42883";
+    pub const UNDEFINED_OBJECT: &str = "42704";
+    pub const DATATYPE_MISMATCH: &str = "42804";
+    pub const GROUPING_ERROR: &str = "42803";
+    pub const UNIQUE_VIOLATION: &str = "23505";
+    pub const NOT_NULL_VIOLATION: &str = "23502";
+    pub const DIVISION_BY_ZERO: &str = "22012";
+    pub const NUMERIC_VALUE_OUT_OF_RANGE: &str = "22003";
+    pub const INVALID_TEXT_REPRESENTATION: &str = "22P02";
+    pub const STRING_DATA_RIGHT_TRUNCATION: &str = "22001";
+    pub const CARDINALITY_VIOLATION: &str = "21000";
+    pub const FEATURE_NOT_SUPPORTED: &str = "0A000";
+    pub const IN_FAILED_SQL_TRANSACTION: &str = "25P02";
+    pub const ACTIVE_SQL_TRANSACTION: &str = "25001";
+    pub const NO_ACTIVE_SQL_TRANSACTION: &str = "25P01";
+    pub const UNDEFINED_PARAMETER: &str = "42P02";
+    pub const INVALID_PARAMETER_VALUE: &str = "22023";
+    pub const SERIALIZATION_FAILURE: &str = "40001";
+    pub const INVALID_ROW_COUNT: &str = "2201W";
+    pub const AMBIGUOUS_FUNCTION: &str = "42725";
+    pub const INVALID_COLUMN_REFERENCE: &str = "42P10";
+    pub const UNDEFINED_SCHEMA: &str = "3F000";
+}
+
+#[macro_export]
+macro_rules! pg_err {
+    ($code:expr, $($arg:tt)*) => {
+        Err($crate::error::PgError::new($code, format!($($arg)*)))
+    };
+}
