@@ -194,8 +194,8 @@ impl Drop for Session {
 fn default_settings() -> BTreeMap<String, String> {
     let mut m = BTreeMap::new();
     for (k, v) in [
-        ("server_version", "17.0"),
-        ("server_version_num", "170000"),
+        ("server_version", "19.0"),
+        ("server_version_num", "190000"),
         ("server_encoding", "UTF8"),
         ("client_encoding", "UTF8"),
         ("datestyle", "ISO, MDY"),
@@ -837,7 +837,7 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
                 check_default(info, d, &cd.name, &ty)?;
             }
         }
-        columns.push(Column { name: cd.name.clone(), ty, not_null: cd.not_null, default: cd.default.clone(), serial: cd.serial, seq_name: cd.seq_name.clone() });
+        columns.push(Column { name: cd.name.clone(), ty, not_null: cd.not_null, default: cd.default.clone(), serial: cd.serial, seq_name: cd.seq_name.clone(), not_null_name: cd.not_null_name.clone() });
     }
     let mut unique: Vec<UniqueConstraint> = Vec::new();
     let mut add = |cols: Vec<usize>, primary: bool, given: Option<&String>, columns: &mut Vec<Column>| -> PgResult<()> {
@@ -878,6 +878,15 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
         }
     }
     for tc in &c.constraints {
+        if tc.not_null {
+            let n = &tc.columns[0];
+            let i = columns.iter().position(|x| &x.name == n).ok_or_else(|| PgError::new(code::UNDEFINED_COLUMN, format!("column \"{n}\" of relation \"{}\" does not exist", c.name)))?;
+            columns[i].not_null = true;
+            if tc.name.is_some() {
+                columns[i].not_null_name = tc.name.clone();
+            }
+            continue;
+        }
         let (names, primary) = (&tc.columns, tc.primary);
         let mut idx = Vec::new();
         for n in names {
@@ -1457,7 +1466,9 @@ fn table_sql(t: &Table) -> String {
         if let Some(sn) = c.seq_name.as_ref().filter(|_| c.serial) {
             s.push_str(&format!(" SEQUENCE NAME {}", quote_ident(sn)));
         }
-        if c.not_null && !c.serial {
+        if let Some(nn) = c.not_null_name.as_ref().filter(|_| c.not_null) {
+            s.push_str(&format!(" CONSTRAINT {} NOT NULL", quote_ident(nn)));
+        } else if c.not_null && !c.serial {
             s.push_str(" NOT NULL");
         } else if !c.not_null && c.serial {
             s.push_str(" NULL");
@@ -1556,7 +1567,7 @@ fn alter_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionIn
                 if let Some(d) = &col.default {
                     check_default(info, d, &col.name, &ty)?;
                 }
-                t.columns.push(Column { name: col.name.clone(), ty, not_null: col.not_null, default: col.default.clone(), serial: col.serial, seq_name: None });
+                t.columns.push(Column { name: col.name.clone(), ty, not_null: col.not_null, default: col.default.clone(), serial: col.serial, seq_name: None, not_null_name: col.not_null_name.clone() });
                 src.push(ColSrc::Default);
                 let i = t.columns.len() - 1;
                 if col.primary_key {
@@ -1567,6 +1578,28 @@ fn alter_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionIn
                 }
                 check_nulls |= t.columns[i].not_null;
                 rewrite = true;
+            }
+            AlterAction::AddConstraint(tc) if tc.not_null => {
+                let i = col_of(&t, &tc.columns[0])?;
+                if t.columns[i].not_null {
+                    let existing = crate::syscat::not_null_name(&t, &t.columns[i]);
+                    if let Some(n) = tc.name.as_ref().filter(|n| **n != existing) {
+                        return Err(PgError::new(
+                            "42710",
+                            format!("cannot create not-null constraint \"{n}\" on column \"{}\" of table \"{}\"", t.columns[i].name, t.name),
+                        )
+                        .with_detail(format!("A not-null constraint named \"{existing}\" already exists for this column.")));
+                    }
+                } else {
+                    if let Some(n) = &tc.name {
+                        if name_taken(cat, &t, n) || t.columns.iter().any(|c| c.not_null && crate::syscat::not_null_name(&t, c) == *n) {
+                            return pg_err!("42710", "constraint \"{n}\" for relation \"{}\" already exists", t.name);
+                        }
+                    }
+                    t.columns[i].not_null = true;
+                    t.columns[i].not_null_name = tc.name.clone();
+                    check_nulls = true;
+                }
             }
             AlterAction::AddConstraint(tc) => {
                 let cols = constraint_cols(&t, &tc.columns)?;
@@ -1598,6 +1631,16 @@ fn alter_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionIn
                 t.unique.iter_mut().for_each(|u| u.columns.iter_mut().for_each(shift));
                 t.indexes.iter_mut().for_each(|x| x.columns.iter_mut().for_each(shift));
                 rewrite = true;
+            }
+            AlterAction::DropConstraint { name, .. }
+                if t.columns.iter().any(|c| c.not_null && crate::syscat::not_null_name(&t, c) == *name) =>
+            {
+                let i = t.columns.iter().position(|c| c.not_null && crate::syscat::not_null_name(&t, c) == *name).unwrap();
+                if t.unique.iter().any(|u| u.primary && u.columns.contains(&i)) {
+                    return pg_err!("42P16", "column \"{}\" is in a primary key", t.columns[i].name);
+                }
+                t.columns[i].not_null = false;
+                t.columns[i].not_null_name = None;
             }
             AlterAction::DropConstraint { name, if_exists } => {
                 let Some(k) = t.unique.iter().position(|u| &u.name == name) else {
@@ -1675,6 +1718,10 @@ fn alter_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionIn
                 let i = col_of(&t, column)?;
                 if !*not_null && t.unique.iter().any(|u| u.primary && u.columns.contains(&i)) {
                     return pg_err!("42P16", "column \"{column}\" is in a primary key");
+                }
+                if t.columns[i].not_null != *not_null {
+                    // a new NOT NULL constraint is named after the current table and column
+                    t.columns[i].not_null_name = None;
                 }
                 t.columns[i].not_null = *not_null;
                 check_nulls |= *not_null;
@@ -1812,9 +1859,14 @@ fn alter_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionIn
 /// renamed.
 fn freeze_seq_names(t: &mut Table) {
     let names: Vec<Option<String>> = t.columns.iter().map(|c| c.serial.then(|| crate::syscat::seq_name(t, c))).collect();
-    for (c, n) in t.columns.iter_mut().zip(names) {
+    let nn: Vec<String> = t.columns.iter().map(|c| crate::syscat::not_null_name(t, c)).collect();
+    for ((c, n), nn) in t.columns.iter_mut().zip(names).zip(nn) {
         if c.serial && c.seq_name.is_none() {
             c.seq_name = n;
+        }
+        // NOT NULL constraints keep their names too
+        if c.not_null && c.not_null_name.is_none() {
+            c.not_null_name = Some(nn);
         }
     }
 }

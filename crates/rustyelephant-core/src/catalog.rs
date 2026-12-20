@@ -19,6 +19,9 @@ pub struct Column {
     pub serial: bool,
     /// the sequence's name once it no longer follows <table>_<column>_seq
     pub seq_name: Option<String>,
+    /// the NOT NULL constraint's name, when given or fixed by a rename
+    /// (otherwise <table>_<column>_not_null)
+    pub not_null_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]

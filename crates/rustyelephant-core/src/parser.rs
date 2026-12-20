@@ -380,7 +380,7 @@ impl<'a> Parser<'a> {
         let mut columns = Vec::new();
         let mut constraints = Vec::new();
         loop {
-            if self.is_kw("constraint") || self.is_kw("primary") || self.is_kw("unique") || self.is_kw("check") || self.is_kw("foreign") {
+            if self.is_kw("constraint") || self.is_kw("primary") || self.is_kw("unique") || self.is_kw("check") || self.is_kw("foreign") || self.is_kw("not") {
                 constraints.push(self.table_constraint()?);
             } else {
                 columns.push(self.column_def()?);
@@ -400,10 +400,15 @@ impl<'a> Parser<'a> {
         let name = if self.eat_kw("constraint") { Some(self.ident()?) } else { None };
         if self.eat_kw("primary") {
             self.expect_kw("key")?;
-            return Ok(TableConstraint { name, primary: true, columns: self.paren_ident_list()? });
+            return Ok(TableConstraint { name, primary: true, not_null: false, columns: self.paren_ident_list()? });
         }
         if self.eat_kw("unique") {
-            return Ok(TableConstraint { name, primary: false, columns: self.paren_ident_list()? });
+            return Ok(TableConstraint { name, primary: false, not_null: false, columns: self.paren_ident_list()? });
+        }
+        if self.is_kw("not") && self.is_kw_at(1, "null") {
+            self.next();
+            self.next();
+            return Ok(TableConstraint { name, primary: false, not_null: true, columns: vec![self.ident()?] });
         }
         if self.is_kw("check") || self.is_kw("foreign") || self.is_kw("exclude") {
             return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "CHECK, FOREIGN KEY and EXCLUDE constraints are not implemented yet"));
@@ -461,7 +466,7 @@ impl<'a> Parser<'a> {
     fn alter_action(&mut self) -> PgResult<AlterAction> {
         let not_impl = |what: &str| Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("ALTER TABLE ... {what} is not implemented yet")));
         if self.eat_kw("add") {
-            if self.is_kw("constraint") || self.is_kw("primary") || self.is_kw("unique") || self.is_kw("check") || self.is_kw("foreign") {
+            if self.is_kw("constraint") || self.is_kw("primary") || self.is_kw("unique") || self.is_kw("check") || self.is_kw("foreign") || (self.is_kw("not") && self.is_kw_at(1, "null")) {
                 return Ok(AlterAction::AddConstraint(self.table_constraint()?));
             }
             self.eat_kw("column");
@@ -567,7 +572,7 @@ impl<'a> Parser<'a> {
             }
             _ => {}
         }
-        let mut col = ColumnDef { name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial, pk_name: None, unique_name: None, seq_name: None };
+        let mut col = ColumnDef { name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial, pk_name: None, unique_name: None, seq_name: None, not_null_name: None };
         // rustyelephant extension, used in stored definitions: the name of a
         // serial column's sequence after a rename
         if serial && self.is_kw("sequence") && self.is_kw_at(1, "name") {
@@ -582,6 +587,9 @@ impl<'a> Parser<'a> {
             }
             if cname.is_some() && self.is_kw("unique") {
                 col.unique_name = cname.clone();
+            }
+            if cname.is_some() && self.is_kw("not") {
+                col.not_null_name = cname.clone();
             }
             if self.is_kw("check") || self.is_kw("references") || self.is_kw("generated") {
                 return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "CHECK, REFERENCES and generated columns are not implemented yet"));

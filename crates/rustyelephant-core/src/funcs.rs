@@ -8,7 +8,7 @@ use crate::plan::ScalarFunc;
 use crate::types::{DataType, Datum, compare_datums};
 use std::cmp::Ordering;
 
-pub const VERSION: &str = "PostgreSQL 17.0 (rustyelephant 0.1.0, a Rust port) on x86_64, compiled by rustc";
+pub const VERSION: &str = "PostgreSQL 19.0 (rustyelephant 0.1.0, a Rust port) on x86_64, compiled by rustc";
 
 fn text(d: &Datum) -> String {
     d.to_text().unwrap_or_default()

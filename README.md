@@ -1,14 +1,23 @@
 # rustyelephant
 
-A port of PostgreSQL to Rust, written from the PostgreSQL sources and
-documentation. It is an independent codebase and does not use pgrust.
+A reimplementation of PostgreSQL in Rust. It follows PostgreSQL's
+architecture and documented behavior, but no PostgreSQL (or OrioleDB) source
+code was translated or copied; it is an independent codebase and does not use
+pgrust.
+
+**Compatibility target: PostgreSQL 19.0.** The server reports version 19.0,
+and every compatibility test diffs its output against a real PostgreSQL 19.0
+server (catalog layouts, psql's `\d` output, error messages and driver
+behavior).
 
 - **Milestone 1:** a server that `psql` and ordinary drivers connect to over the
   PostgreSQL v3 wire protocol. It has PostgreSQL's SQL grammar, type rules, error
   codes and output formatting.
-- **Milestone 2 (this release):** persistent, transactional storage modeled on
+- **Milestone 2:** persistent, transactional storage modeled on
   [OrioleDB](https://github.com/orioledb/orioledb), PostgreSQL's alternative
   storage engine, in place of the heap.
+- **Since then:** index-aware planning, secondary indexes, date/time types,
+  system catalogs (psql's `\d`, drivers, ORMs), ALTER TABLE and savepoints.
 
 ```
 cargo run --release -p rustyelephant-server -- -p 5432 -D ./data
@@ -70,7 +79,7 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **SQL:** SELECT with WHERE, GROUP BY, HAVING, ORDER BY (ordinals, aliases, NULLS FIRST/LAST), LIMIT/OFFSET/FETCH and DISTINCT.
 - **Joins:** INNER, LEFT, RIGHT, FULL and CROSS, with ON or USING.
 - **Combining queries:** UNION, INTERSECT and EXCEPT (with ALL), and VALUES.
-- **Subqueries:** in FROM (including column aliases and PostgreSQL 16's alias-less form), scalar subqueries, IN and EXISTS, including correlated ones.
+- **Subqueries:** in FROM (including column aliases and the alias-less form allowed since PostgreSQL 16), scalar subqueries, IN and EXISTS, including correlated ones.
 - **Expressions:** CASE, CAST and `::`, BETWEEN, IN, LIKE/ILIKE, IS [NOT] DISTINCT FROM, IS TRUE/UNKNOWN, three-valued logic, `E''` and `$$` strings, and `--` and nested `/* */` comments.
 - **Aggregates:** count (including `count(DISTINCT)`), sum, avg, min, max, bool_and/or, string_agg and array_agg, all with FILTER and `ORDER BY` inside the call.
 - **Functions:** about 45 built-ins, covering string, math and session functions plus `pg_typeof`.
@@ -89,7 +98,7 @@ ALTER TABLE supports several subcommands per statement:
 - `ADD [CONSTRAINT name] PRIMARY KEY | UNIQUE (...)`, `DROP CONSTRAINT [IF EXISTS]`
 - `RENAME [COLUMN]`, `RENAME TO`, `RENAME CONSTRAINT`, and `ALTER TABLE IF EXISTS`
 
-Errors, notices and constraint names follow PostgreSQL 16. For example, `column "x" of relation "t" contains null values`, `could not create unique index ...` with a `Key (...)=(...) is duplicated.` detail, and the `USING x::integer` hint.
+Errors, notices and constraint names follow PostgreSQL 19, including named NOT NULL constraints (PostgreSQL 18+: `t_col_not_null` rows in `pg_constraint`, kept across renames, droppable and addable with `ADD CONSTRAINT name NOT NULL col`). For example, `column "x" of relation "t" contains null values`, `could not create unique index ...` with a `Key (...)=(...) is duplicated.` detail, and the `USING x::integer` hint.
 
 How it works:
 - **Lock:** the statement takes the table's DDL lock. It waits for running writers, and new writers wait for it; a commit-time check catches transactions that wrote with an older definition.
@@ -173,9 +182,9 @@ IntervalStyle other than postgres, and set-returning functions such as `generate
 
 psql's describe commands (`\d`, `\d table`, `\d index`, `\d sequence`, `\dt`,
 `\di`, `\ds`, `\dn`, `\du`, with patterns) print the same output as
-PostgreSQL 16. Drivers and ORMs can introspect the database the same way.
+PostgreSQL 19. Drivers and ORMs can introspect the database the same way.
 
-- **Catalog relations:** about 45 relations and views under `pg_catalog`, with PostgreSQL 16's column names, types and oids. They include pg_class, pg_attribute, pg_type, pg_namespace, pg_index, pg_constraint, pg_attrdef, pg_am, pg_collation, pg_database, pg_roles, pg_depend, pg_sequence, pg_tables, pg_indexes and pg_sequences. `information_schema` has `tables`, `columns`, `schemata`, `table_constraints`, `key_column_usage`, `sequences` and `views`.
+- **Catalog relations:** about 45 relations and views under `pg_catalog`, with PostgreSQL 19's column names, types and oids (the column lists were taken from a PostgreSQL 19 server's `pg_attribute`; `xid`, `aclitem[]`, `anyarray` and information_schema's domains map to the nearest types rustyelephant has). They include pg_class, pg_attribute, pg_type, pg_namespace, pg_index, pg_constraint, pg_attrdef, pg_am, pg_collation, pg_database, pg_roles, pg_depend, pg_sequence, pg_tables, pg_indexes and pg_sequences. `information_schema` has `tables`, `columns`, `schemata`, `table_constraints`, `key_column_usage`, `sequences` and `views`.
 - **How they're built:** rustyelephant stores only the CREATE statements, in catalog tree 1. These relations are computed from that catalog under the statement's snapshot. Objects the engine keeps implicitly get derived oids: the primary-key index (the table tree itself), the sequence behind a serial column, constraints and column defaults. Relations with nothing to show (policies, publications, inheritance, triggers, functions, comments) are present and empty.
 - **Name resolution:** `pg_catalog` is searched before `public`, as in PostgreSQL.
 - **Types:**
@@ -209,10 +218,12 @@ restart with a small page budget, and ALTER TABLE: committed and
 uncommitted rewrites across a crash, savepoint rollback of DDL, a serial
 column that moves, and ALTER under concurrent inserts.
 
-`tests/compat` runs each `.sql` file through `psql -a` against a reference
-PostgreSQL (`REF_PORT`, default 5433) and against rustyelephant (`OXIDE_PORT`,
+`tests/compat` runs each `.sql` file through `psql -a` (the PostgreSQL 19
+client) against a reference PostgreSQL 19.0 (`REF_PORT`, default 5433; the
+`postgresql-19` package from apt.postgresql.org, initialized with
+`--locale=C.UTF-8`, `TimeZone = 'Europe/Madrid'`, trust authentication) and against rustyelephant (`OXIDE_PORT`,
 default 5440), then diffs the output. Every file currently produces output
-identical to PostgreSQL 16. `catalog.sql` covers psql's describe commands,
+identical to PostgreSQL 19.0. `catalog.sql` covers psql's describe commands,
 catalog and information_schema queries, arrays, reg* types and
 set-returning functions; `alter_savepoint.sql` covers ALTER TABLE (including
 psql's view of the result and its error messages) and savepoints; `datetime.sql` runs under UTC, Europe/Madrid,

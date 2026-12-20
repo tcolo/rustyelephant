@@ -81,7 +81,7 @@ impl StartupHandler for Backend {
             let (pid, key) = self.pid_gen.generate(client);
             client.set_pid_and_secret_key(pid, key);
             let mut params = DefaultServerParameterProvider::default();
-            params.server_version = "17.0 (rustyelephant 0.1.0)".to_string();
+            params.server_version = "19.0 (rustyelephant 0.1.0)".to_string();
             params.time_zone = self.db.default_timezone.lock().unwrap().clone();
             params.date_style = "ISO, MDY".into();
             params.interval_style = "postgres".into();

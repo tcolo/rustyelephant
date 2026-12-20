@@ -105,6 +105,28 @@ DROP TABLE nk;
 -- information_schema and catalogs after ALTER
 SELECT column_name, data_type, column_default, is_nullable FROM information_schema.columns WHERE table_name = 'al2' ORDER BY ordinal_position;
 SELECT conname, contype, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'al2'::regclass ORDER BY 1;
+-- NOT NULL constraints are named catalog objects (PostgreSQL 18+)
+CREATE TABLE nn (id int PRIMARY KEY, a text NOT NULL, b int, c int CONSTRAINT c_must NOT NULL);
+SELECT conname, contype, pg_get_constraintdef(oid), conkey, connoinherit, conislocal, convalidated, conenforced FROM pg_constraint WHERE conrelid = 'nn'::regclass ORDER BY 1;
+ALTER TABLE nn RENAME COLUMN a TO aa;
+ALTER TABLE nn ALTER COLUMN b SET NOT NULL;
+ALTER TABLE nn ADD CONSTRAINT my_nn NOT NULL b;
+ALTER TABLE nn ADD CONSTRAINT my_nn NOT NULL aa;
+ALTER TABLE nn DROP CONSTRAINT nn_aa_not_null;
+ALTER TABLE nn DROP CONSTRAINT nn_a_not_null;
+ALTER TABLE nn DROP CONSTRAINT nn_id_not_null;
+ALTER TABLE nn RENAME TO nn2;
+SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'nn2'::regclass AND contype = 'n' ORDER BY 1;
+INSERT INTO nn2 VALUES (1, NULL, 2, 3);
+ALTER TABLE nn2 ADD CONSTRAINT aa_nn NOT NULL aa;
+ALTER TABLE nn2 ADD CONSTRAINT aa_nn NOT NULL aa;
+UPDATE nn2 SET aa = 'x';
+ALTER TABLE nn2 ADD CONSTRAINT aa_nn NOT NULL aa;
+ALTER TABLE nn2 ALTER COLUMN c DROP NOT NULL;
+SELECT conname FROM pg_constraint WHERE conrelid = 'nn2'::regclass AND contype = 'n' ORDER BY 1;
+SELECT constraint_name, constraint_type FROM information_schema.table_constraints WHERE table_name = 'nn2' ORDER BY 1;
+\d nn2
+DROP TABLE nn2;
 -- savepoints
 BEGIN;
 INSERT INTO al2 (amount) VALUES (1000);

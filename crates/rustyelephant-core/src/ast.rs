@@ -65,7 +65,7 @@ pub enum SelectItem {
 #[derive(Debug, Clone, PartialEq)]
 pub enum FromItem {
     Table { name: String, alias: Option<String>, col_aliases: Vec<String> },
-    /// alias is empty for an unaliased subquery (allowed since PG 16)
+    /// alias is empty for an unaliased subquery (allowed since PostgreSQL 16)
     Subquery { query: Box<SelectStmt>, alias: String, col_aliases: Vec<String> },
     Join { kind: JoinKind, left: Box<FromItem>, right: Box<FromItem>, on: Option<Expr>, using: Vec<String> },
     /// set-returning function in FROM: generate_series(1, 3) AS g(x)
@@ -157,6 +157,8 @@ pub struct ColumnDef {
     pub unique_name: Option<String>,
     /// serial ... SEQUENCE NAME x (written by ALTER TABLE renames)
     pub seq_name: Option<String>,
+    /// CONSTRAINT name NOT NULL
+    pub not_null_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -164,6 +166,8 @@ pub struct TableConstraint {
     /// CONSTRAINT name, if given
     pub name: Option<String>,
     pub primary: bool,
+    /// [CONSTRAINT name] NOT NULL column (table form, PostgreSQL 18+)
+    pub not_null: bool,
     pub columns: Vec<String>,
 }
 

@@ -520,7 +520,7 @@ impl<'a> Binder<'a> {
             SelectItem::Expr { expr, alias } => {
                 if let Expr::Func { name, args, star: false, distinct: false, filter: None, order_by } = expr {
                     let n = name.strip_prefix("pg_catalog.").unwrap_or(name);
-                    if order_by.is_empty() && matches!(n, "generate_series" | "unnest" | "generate_subscripts") {
+                    if order_by.is_empty() && matches!(n, "generate_series" | "unnest" | "generate_subscripts" | "pg_partition_ancestors") {
                         let mut b = Vec::new();
                         for a in args {
                             b.push(self.bind_expr(a)?);
@@ -1032,6 +1032,11 @@ impl<'a> Binder<'a> {
                     }
                 })?;
                 Ok((Srf::Unnest, vec![b.remove(0).0], ty))
+            }
+            ("pg_partition_ancestors", 1) => {
+                let (e, t) = b.remove(0);
+                let reg = DataType::Reg(crate::types::RegKind::Class);
+                Ok((Srf::PartitionAncestors, vec![self.coerce(e, &t, &reg, false)?], reg))
             }
             ("generate_subscripts", 2 | 3) => {
                 if !types[0].is_array() {
@@ -2159,14 +2164,119 @@ fn figure_colname_internal(e: &Expr) -> (Option<String>, u8) {
 }
 
 fn op_not_exist(sig: &str) -> PgError {
-    PgError::new(code::UNDEFINED_FUNCTION, format!("operator does not exist: {sig}"))
-        .with_hint("No operator matches the given name and argument types. You might need to add explicit type casts.")
+    // a prefix operator signature has one argument ("- text")
+    let unary = sig.split(' ').count() == 2;
+    let e = PgError::new(code::UNDEFINED_FUNCTION, format!("operator does not exist: {sig}"));
+    if unary {
+        e.with_detail("No operator of that name accepts the given argument type.").with_hint("You might need to add an explicit type cast.")
+    } else {
+        e.with_detail("No operator of that name accepts the given argument types.").with_hint("You might need to add explicit type casts.")
+    }
 }
 
+/// Built-in scalar functions and the argument counts they accept (an empty
+/// list: any number), for PostgreSQL's "function does not exist" details.
+const KNOWN_FUNCS: &[(&str, &[usize])] = &[
+    ("abs", &[1]),
+    ("age", &[1, 2]),
+    ("ascii", &[1]),
+    ("btrim", &[1, 2]),
+    ("ceil", &[1]),
+    ("ceiling", &[1]),
+    ("char_length", &[1]),
+    ("character_length", &[1]),
+    ("chr", &[1]),
+    ("clock_timestamp", &[0]),
+    ("coalesce", &[]),
+    ("concat", &[]),
+    ("concat_ws", &[]),
+    ("current_catalog", &[0]),
+    ("current_database", &[0]),
+    ("current_date", &[0]),
+    ("current_schema", &[0]),
+    ("current_time", &[0]),
+    ("current_timestamp", &[0]),
+    ("current_user", &[0]),
+    ("date_part", &[2]),
+    ("date_trunc", &[2, 3]),
+    ("exp", &[1]),
+    ("extract", &[2]),
+    ("floor", &[1]),
+    ("greatest", &[]),
+    ("initcap", &[1]),
+    ("isfinite", &[1]),
+    ("justify_days", &[1]),
+    ("justify_hours", &[1]),
+    ("justify_interval", &[1]),
+    ("least", &[]),
+    ("left", &[2]),
+    ("length", &[1]),
+    ("ln", &[1]),
+    ("localtime", &[0]),
+    ("localtimestamp", &[0]),
+    ("log", &[1]),
+    ("log10", &[1]),
+    ("lower", &[1]),
+    ("lpad", &[2, 3]),
+    ("ltrim", &[1, 2]),
+    ("make_date", &[3]),
+    ("make_interval", &[0, 1, 2, 3, 4, 5, 6, 7]),
+    ("make_time", &[3]),
+    ("make_timestamp", &[6]),
+    ("make_timestamptz", &[6, 7]),
+    ("md5", &[1]),
+    ("mod", &[2]),
+    ("now", &[0]),
+    ("nullif", &[2]),
+    ("pg_typeof", &[1]),
+    ("pi", &[0]),
+    ("pow", &[2]),
+    ("power", &[2]),
+    ("random", &[0]),
+    ("repeat", &[2]),
+    ("replace", &[3]),
+    ("reverse", &[1]),
+    ("right", &[2]),
+    ("round", &[1, 2]),
+    ("rpad", &[2, 3]),
+    ("rtrim", &[1, 2]),
+    ("session_user", &[0]),
+    ("sign", &[1]),
+    ("split_part", &[3]),
+    ("sqrt", &[1]),
+    ("statement_timestamp", &[0]),
+    ("strpos", &[2]),
+    ("substr", &[2, 3]),
+    ("substring", &[2, 3]),
+    ("timezone", &[2]),
+    ("to_char", &[2]),
+    ("to_date", &[2]),
+    ("to_timestamp", &[1, 2]),
+    ("transaction_timestamp", &[0]),
+    ("trunc", &[1, 2]),
+    ("upper", &[1]),
+    ("user", &[0]),
+    ("version", &[0]),
+];
+
+/// ParseFuncOrColumn's error: the DETAIL says whether the name, the number
+/// of arguments or their types failed to match.
 fn func_not_exist(name: &str, types: &[DataType]) -> PgError {
     let args: Vec<String> = types.iter().map(|t| t.name()).collect();
-    PgError::new(code::UNDEFINED_FUNCTION, format!("function {name}({}) does not exist", args.join(", ")))
-        .with_hint("No function matches the given name and argument types. You might need to add explicit type casts.")
+    let bare = name.rsplit('.').next().unwrap_or(name);
+    let e = PgError::new(code::UNDEFINED_FUNCTION, format!("function {name}({}) does not exist", args.join(", ")));
+    let counts = KNOWN_FUNCS.iter().find(|(n, _)| *n == bare).map(|(_, c)| *c);
+    let known = counts.is_some()
+        || crate::syscat::cat_func(bare).is_some()
+        || is_agg_name(bare)
+        || matches!(bare, "generate_series" | "unnest" | "generate_subscripts" | "pg_partition_ancestors");
+    if !known {
+        return e.with_detail("There is no function of that name.");
+    }
+    if counts.is_some_and(|c| !c.is_empty() && !c.contains(&types.len())) {
+        return e.with_detail("No function of that name accepts the given number of arguments.");
+    }
+    e.with_detail("No function of that name accepts the given argument types.").with_hint("You might need to add explicit type casts.")
 }
 
 /// Is a query correlated, i.e. does it reference rows of queries outside it?

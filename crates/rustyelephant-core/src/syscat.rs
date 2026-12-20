@@ -6,7 +6,7 @@
 //! PostgreSQL keeps these as real heap tables; rustyelephant keeps one
 //! catalog tree (tree 1) with the CREATE statements, so the familiar
 //! relations are views over it, with the same names, column names, types
-//! and object ids as in PostgreSQL 16. That is what psql's `\d` family,
+//! and object ids as in PostgreSQL 19. That is what psql's `\d` family,
 //! drivers and ORMs read.
 //!
 //! Objects PostgreSQL has but the engine models implicitly get derived oids:
@@ -26,7 +26,7 @@ use std::sync::{Arc, OnceLock};
 pub const NS_PG_CATALOG: u32 = 11;
 pub const NS_PG_TOAST: u32 = 99;
 pub const NS_PUBLIC: u32 = 2200;
-pub const NS_INFORMATION_SCHEMA: u32 = 13181;
+pub const NS_INFORMATION_SCHEMA: u32 = 13314;
 /// bootstrap superuser oid; every session runs as it
 pub const ROLE_OID: u32 = 10;
 pub const DATABASE_OID: u32 = 5;
@@ -56,6 +56,22 @@ pub fn attrdef_oid(t: &Table, attnum: usize) -> u32 {
 
 /// Name of a serial column's sequence: fixed once the table or column is
 /// renamed (as in PostgreSQL), otherwise <table>_<column>_seq.
+/// Name of a column's NOT NULL constraint (PostgreSQL 18+ keeps these in
+/// pg_constraint): given, fixed by a rename, or <table>_<column>_not_null.
+pub fn not_null_name(t: &Table, col: &crate::catalog::Column) -> String {
+    col.not_null_name.clone().unwrap_or_else(|| {
+        let mut n = format!("{}_{}_not_null", t.name, col.name);
+        while n.len() > 63 {
+            n.pop();
+        }
+        n
+    })
+}
+
+pub fn not_null_oid(t: &Table, attnum: usize) -> u32 {
+    0x3000_0000 | ((t.oid << 6) | attnum as u32)
+}
+
 pub fn seq_name(t: &Table, col: &crate::catalog::Column) -> String {
     col.seq_name.clone().unwrap_or_else(|| format!("{}_{}_seq", t.name, col.name))
 }
@@ -121,7 +137,9 @@ pub fn table_indexes(t: &Table) -> Vec<IndexInfo> {
 }
 
 // ----------------------------------------------------------------------
-// Relation definitions (column lists as in PostgreSQL 16)
+// Relation definitions (column lists as in PostgreSQL 19, taken from its
+// pg_attribute; xid, aclitem[], anyarray and information_schema's domains
+// map to the nearest types this server has)
 // ----------------------------------------------------------------------
 
 pub struct RelDef {
@@ -144,53 +162,53 @@ const IS: &str = "information_schema";
 
 static RELS: &[RelDef] = &[
     rel!(PC, "pg_namespace", 2615, 'r', "oid oid, nspname name, nspowner oid, nspacl text[]"),
-    rel!(PC, "pg_class", 1259, 'r', "oid oid, relname name, relnamespace oid, reltype oid, reloftype oid, relowner oid, relam oid, relfilenode oid, reltablespace oid, relpages int4, reltuples float4, relallvisible int4, reltoastrelid oid, relhasindex bool, relisshared bool, relpersistence \"char\", relkind \"char\", relnatts int2, relchecks int2, relhasrules bool, relhastriggers bool, relhassubclass bool, relrowsecurity bool, relforcerowsecurity bool, relispopulated bool, relreplident \"char\", relispartition bool, relrewrite oid, relacl text[], reloptions text[], relpartbound pg_node_tree"),
-    rel!(PC, "pg_attribute", 1249, 'r', "attrelid oid, attname name, atttypid oid, attlen int2, attnum int2, attcacheoff int4, atttypmod int4, attndims int2, attbyval bool, attalign \"char\", attstorage \"char\", attcompression \"char\", attnotnull bool, atthasdef bool, atthasmissing bool, attidentity \"char\", attgenerated \"char\", attisdropped bool, attislocal bool, attinhcount int2, attstattarget int2, attcollation oid, attacl text[], attoptions text[], attfdwoptions text[]"),
-    rel!(PC, "pg_type", 1247, 'r', "oid oid, typname name, typnamespace oid, typowner oid, typlen int2, typbyval bool, typtype \"char\", typcategory \"char\", typispreferred bool, typisdefined bool, typdelim \"char\", typrelid oid, typsubscript regproc, typelem oid, typarray oid, typinput regproc, typoutput regproc, typreceive regproc, typsend regproc, typmodin regproc, typmodout regproc, typanalyze regproc, typalign \"char\", typstorage \"char\", typnotnull bool, typbasetype oid, typtypmod int4, typndims int4, typcollation oid, typdefaultbin pg_node_tree, typdefault text, typacl text[]"),
-    rel!(PC, "pg_index", 2610, 'r', "indexrelid oid, indrelid oid, indnatts int2, indnkeyatts int2, indisunique bool, indnullsnotdistinct bool, indisprimary bool, indisexclusion bool, indimmediate bool, indisclustered bool, indisvalid bool, indcheckxmin bool, indisready bool, indislive bool, indisreplident bool, indkey int2vector, indcollation oidvector, indclass oidvector, indoption int2vector, indexprs pg_node_tree, indpred pg_node_tree"),
-    rel!(PC, "pg_constraint", 2606, 'r', "oid oid, conname name, connamespace oid, contype \"char\", condeferrable bool, condeferred bool, convalidated bool, conrelid oid, contypid oid, conindid oid, conparentid oid, confrelid oid, confupdtype \"char\", confdeltype \"char\", confmatchtype \"char\", conislocal bool, coninhcount int2, connoinherit bool, conkey int2[], confkey int2[], conpfeqop oid[], conppeqop oid[], conffeqop oid[], confdelsetcols int2[], conexclop oid[], conbin pg_node_tree"),
-    rel!(PC, "pg_opclass", 2616, 'r', "oid oid, opcmethod oid, opcname name, opcnamespace oid, opcowner oid, opcfamily oid, opcintype oid, opcdefault bool, opckeytype oid"),
-    rel!(PC, "pg_attrdef", 2604, 'r', "oid oid, adrelid oid, adnum int2, adbin pg_node_tree"),
+    rel!(PC, "pg_class", 1259, 'r', "oid oid, relname name, relnamespace oid, reltype oid, reloftype oid, relowner oid, relam oid, relfilenode oid, reltablespace oid, relpages integer, reltuples real, relallvisible integer, relallfrozen integer, reltoastrelid oid, relhasindex boolean, relisshared boolean, relpersistence \"char\", relkind \"char\", relnatts smallint, relchecks smallint, relhasrules boolean, relhastriggers boolean, relhassubclass boolean, relrowsecurity boolean, relforcerowsecurity boolean, relispopulated boolean, relreplident \"char\", relispartition boolean, relrewrite oid, relfrozenxid oid, relminmxid oid, relacl text[], reloptions text[], relpartbound pg_node_tree"),
+    rel!(PC, "pg_attribute", 1249, 'r', "attrelid oid, attname name, atttypid oid, attlen smallint, attnum smallint, atttypmod integer, attndims smallint, attbyval boolean, attalign \"char\", attstorage \"char\", attcompression \"char\", attnotnull boolean, atthasdef boolean, atthasmissing boolean, attidentity \"char\", attgenerated \"char\", attisdropped boolean, attislocal boolean, attinhcount smallint, attcollation oid, attstattarget smallint, attacl text[], attoptions text[], attfdwoptions text[], attmissingval text[]"),
+    rel!(PC, "pg_type", 1247, 'r', "oid oid, typname name, typnamespace oid, typowner oid, typlen smallint, typbyval boolean, typtype \"char\", typcategory \"char\", typispreferred boolean, typisdefined boolean, typdelim \"char\", typrelid oid, typsubscript regproc, typelem oid, typarray oid, typinput regproc, typoutput regproc, typreceive regproc, typsend regproc, typmodin regproc, typmodout regproc, typanalyze regproc, typalign \"char\", typstorage \"char\", typnotnull boolean, typbasetype oid, typtypmod integer, typndims integer, typcollation oid, typdefaultbin pg_node_tree, typdefault text, typacl text[]"),
+    rel!(PC, "pg_index", 2610, 'r', "indexrelid oid, indrelid oid, indnatts smallint, indnkeyatts smallint, indisunique boolean, indnullsnotdistinct boolean, indisprimary boolean, indisexclusion boolean, indimmediate boolean, indisclustered boolean, indisvalid boolean, indcheckxmin boolean, indisready boolean, indislive boolean, indisreplident boolean, indkey int2vector, indcollation oidvector, indclass oidvector, indoption int2vector, indexprs pg_node_tree, indpred pg_node_tree"),
+    rel!(PC, "pg_constraint", 2606, 'r', "oid oid, conname name, connamespace oid, contype \"char\", condeferrable boolean, condeferred boolean, conenforced boolean, convalidated boolean, conrelid oid, contypid oid, conindid oid, conparentid oid, confrelid oid, confupdtype \"char\", confdeltype \"char\", confmatchtype \"char\", conislocal boolean, coninhcount smallint, connoinherit boolean, conperiod boolean, conkey smallint[], confkey smallint[], conpfeqop oid[], conppeqop oid[], conffeqop oid[], confdelsetcols smallint[], conexclop oid[], conbin pg_node_tree"),
+    rel!(PC, "pg_opclass", 2616, 'r', "oid oid, opcmethod oid, opcname name, opcnamespace oid, opcowner oid, opcfamily oid, opcintype oid, opcdefault boolean, opckeytype oid"),
+    rel!(PC, "pg_attrdef", 2604, 'r', "oid oid, adrelid oid, adnum smallint, adbin pg_node_tree"),
     rel!(PC, "pg_am", 2601, 'r', "oid oid, amname name, amhandler regproc, amtype \"char\""),
-    rel!(PC, "pg_collation", 3456, 'r', "oid oid, collname name, collnamespace oid, collowner oid, collprovider \"char\", collisdeterministic bool, collencoding int4, collcollate text, collctype text, colliculocale text, collicurules text, collversion text"),
-    rel!(PC, "pg_database", 1262, 'r', "oid oid, datname name, datdba oid, encoding int4, datlocprovider \"char\", datistemplate bool, datallowconn bool, datconnlimit int4, dattablespace oid, datcollate text, datctype text, daticulocale text, daticurules text, datcollversion text, datacl text[]"),
-    rel!(PC, "pg_authid", 1260, 'r', "oid oid, rolname name, rolsuper bool, rolinherit bool, rolcreaterole bool, rolcreatedb bool, rolcanlogin bool, rolreplication bool, rolbypassrls bool, rolconnlimit int4, rolpassword text, rolvaliduntil timestamptz"),
-    rel!(PC, "pg_auth_members", 1261, 'r', "oid oid, roleid oid, member oid, grantor oid, admin_option bool, inherit_option bool, set_option bool"),
-    rel!(PC, "pg_roles", 12001, 'v', "rolname name, rolsuper bool, rolinherit bool, rolcreaterole bool, rolcreatedb bool, rolcanlogin bool, rolreplication bool, rolconnlimit int4, rolpassword text, rolvaliduntil timestamptz, rolbypassrls bool, rolconfig text[], oid oid"),
-    rel!(PC, "pg_user", 12002, 'v', "usename name, usesysid oid, usecreatedb bool, usesuper bool, userepl bool, usebypassrls bool, passwd text, valuntil timestamptz, useconfig text[]"),
+    rel!(PC, "pg_collation", 3456, 'r', "oid oid, collname name, collnamespace oid, collowner oid, collprovider \"char\", collisdeterministic boolean, collencoding integer, collcollate text, collctype text, colllocale text, collicurules text, collversion text"),
+    rel!(PC, "pg_database", 1262, 'r', "oid oid, datname name, datdba oid, encoding integer, datlocprovider \"char\", datistemplate boolean, datallowconn boolean, dathasloginevt boolean, datconnlimit integer, datfrozenxid oid, datminmxid oid, dattablespace oid, datcollate text, datctype text, datlocale text, daticurules text, datcollversion text, datacl text[]"),
+    rel!(PC, "pg_authid", 1260, 'r', "oid oid, rolname name, rolsuper boolean, rolinherit boolean, rolcreaterole boolean, rolcreatedb boolean, rolcanlogin boolean, rolreplication boolean, rolbypassrls boolean, rolconnlimit integer, rolpassword text, rolvaliduntil timestamp with time zone"),
+    rel!(PC, "pg_auth_members", 1261, 'r', "oid oid, roleid oid, member oid, grantor oid, admin_option boolean, inherit_option boolean, set_option boolean"),
+    rel!(PC, "pg_roles", 12000, 'v', "rolname name, rolsuper boolean, rolinherit boolean, rolcreaterole boolean, rolcreatedb boolean, rolcanlogin boolean, rolreplication boolean, rolconnlimit integer, rolpassword text, rolvaliduntil timestamp with time zone, rolbypassrls boolean, rolconfig text[], oid oid"),
+    rel!(PC, "pg_user", 12014, 'v', "usename name, usesysid oid, usecreatedb boolean, usesuper boolean, userepl boolean, usebypassrls boolean, passwd text, valuntil timestamp with time zone, useconfig text[]"),
     rel!(PC, "pg_tablespace", 1213, 'r', "oid oid, spcname name, spcowner oid, spcacl text[], spcoptions text[]"),
-    rel!(PC, "pg_description", 2609, 'r', "objoid oid, classoid oid, objsubid int4, description text"),
+    rel!(PC, "pg_description", 2609, 'r', "objoid oid, classoid oid, objsubid integer, description text"),
     rel!(PC, "pg_shdescription", 2396, 'r', "objoid oid, classoid oid, description text"),
-    rel!(PC, "pg_policy", 3256, 'r', "oid oid, polname name, polrelid oid, polcmd \"char\", polpermissive bool, polroles oid[], polqual pg_node_tree, polwithcheck pg_node_tree"),
-    rel!(PC, "pg_statistic_ext", 3381, 'r', "oid oid, stxrelid oid, stxname name, stxnamespace oid, stxowner oid, stxstattarget int4, stxkeys int2vector, stxkind \"char\"[], stxexprs pg_node_tree"),
-    rel!(PC, "pg_publication", 6104, 'r', "oid oid, pubname name, pubowner oid, puballtables bool, pubinsert bool, pubupdate bool, pubdelete bool, pubtruncate bool, pubviaroot bool"),
+    rel!(PC, "pg_policy", 3256, 'r', "oid oid, polname name, polrelid oid, polcmd \"char\", polpermissive boolean, polroles oid[], polqual pg_node_tree, polwithcheck pg_node_tree"),
+    rel!(PC, "pg_statistic_ext", 3381, 'r', "oid oid, stxrelid oid, stxname name, stxnamespace oid, stxowner oid, stxkeys int2vector, stxstattarget smallint, stxkind \"char\"[], stxexprs pg_node_tree"),
+    rel!(PC, "pg_publication", 6104, 'r', "oid oid, pubname name, pubowner oid, puballtables boolean, puballsequences boolean, pubinsert boolean, pubupdate boolean, pubdelete boolean, pubtruncate boolean, pubviaroot boolean, pubgencols \"char\""),
     rel!(PC, "pg_publication_namespace", 6237, 'r', "oid oid, pnpubid oid, pnnspid oid"),
-    rel!(PC, "pg_publication_rel", 6106, 'r', "oid oid, prpubid oid, prrelid oid, prqual pg_node_tree, prattrs int2vector"),
-    rel!(PC, "pg_inherits", 2611, 'r', "inhrelid oid, inhparent oid, inhseqno int4, inhdetachpending bool"),
-    rel!(PC, "pg_partitioned_table", 3350, 'r', "partrelid oid, partstrat \"char\", partnatts int2, partdefid oid, partattrs int2vector, partclass oidvector, partcollation oidvector, partexprs pg_node_tree"),
-    rel!(PC, "pg_trigger", 2620, 'r', "oid oid, tgrelid oid, tgparentid oid, tgname name, tgfoid oid, tgtype int2, tgenabled \"char\", tgisinternal bool, tgconstrrelid oid, tgconstrindid oid, tgconstraint oid, tgdeferrable bool, tginitdeferred bool, tgnargs int2, tgattr int2vector, tgqual pg_node_tree, tgoldtable name, tgnewtable name"),
-    rel!(PC, "pg_rewrite", 2618, 'r', "oid oid, rulename name, ev_class oid, ev_type \"char\", ev_enabled \"char\", is_instead bool, ev_qual pg_node_tree, ev_action pg_node_tree"),
-    rel!(PC, "pg_sequence", 2224, 'r', "seqrelid oid, seqtypid oid, seqstart int8, seqincrement int8, seqmax int8, seqmin int8, seqcache int8, seqcycle bool"),
-    rel!(PC, "pg_proc", 1255, 'r', "oid oid, proname name, pronamespace oid, proowner oid, prolang oid, procost float4, prorows float4, provariadic oid, prosupport regproc, prokind \"char\", prosecdef bool, proleakproof bool, proisstrict bool, proretset bool, provolatile \"char\", proparallel \"char\", pronargs int2, pronargdefaults int2, prorettype oid, proargtypes oidvector, proallargtypes oid[], proargmodes \"char\"[], proargnames text[], proargdefaults pg_node_tree, protrftypes oid[], prosrc text, probin text, prosqlbody pg_node_tree, proconfig text[], proacl text[]"),
-    rel!(PC, "pg_extension", 3079, 'r', "oid oid, extname name, extowner oid, extnamespace oid, extrelocatable bool, extversion text, extconfig oid[], extcondition text[]"),
-    rel!(PC, "pg_enum", 3501, 'r', "oid oid, enumtypid oid, enumsortorder float4, enumlabel name"),
-    rel!(PC, "pg_range", 3541, 'r', "rngtypid oid, rngsubtype oid, rngmultitypid oid, rngcollation oid, rngsubopc oid, rngcanonical regproc, rngsubdiff regproc"),
-    rel!(PC, "pg_depend", 2608, 'r', "classid oid, objid oid, objsubid int4, refclassid oid, refobjid oid, refobjsubid int4, deptype \"char\""),
+    rel!(PC, "pg_publication_rel", 6106, 'r', "oid oid, prpubid oid, prrelid oid, prexcept boolean, prqual pg_node_tree, prattrs int2vector"),
+    rel!(PC, "pg_inherits", 2611, 'r', "inhrelid oid, inhparent oid, inhseqno integer, inhdetachpending boolean"),
+    rel!(PC, "pg_partitioned_table", 3350, 'r', "partrelid oid, partstrat \"char\", partnatts smallint, partdefid oid, partattrs int2vector, partclass oidvector, partcollation oidvector, partexprs pg_node_tree"),
+    rel!(PC, "pg_trigger", 2620, 'r', "oid oid, tgrelid oid, tgparentid oid, tgname name, tgfoid oid, tgtype smallint, tgenabled \"char\", tgisinternal boolean, tgconstrrelid oid, tgconstrindid oid, tgconstraint oid, tgdeferrable boolean, tginitdeferred boolean, tgnargs smallint, tgattr int2vector, tgargs text, tgqual pg_node_tree, tgoldtable name, tgnewtable name"),
+    rel!(PC, "pg_rewrite", 2618, 'r', "oid oid, rulename name, ev_class oid, ev_type \"char\", ev_enabled \"char\", is_instead boolean, ev_qual pg_node_tree, ev_action pg_node_tree"),
+    rel!(PC, "pg_sequence", 2224, 'r', "seqrelid oid, seqtypid oid, seqstart bigint, seqincrement bigint, seqmax bigint, seqmin bigint, seqcache bigint, seqcycle boolean"),
+    rel!(PC, "pg_proc", 1255, 'r', "oid oid, proname name, pronamespace oid, proowner oid, prolang oid, procost real, prorows real, provariadic oid, prosupport regproc, prokind \"char\", prosecdef boolean, proleakproof boolean, proisstrict boolean, proretset boolean, provolatile \"char\", proparallel \"char\", pronargs smallint, pronargdefaults smallint, prorettype oid, proargtypes oidvector, proallargtypes oid[], proargmodes \"char\"[], proargnames text[], proargdefaults pg_node_tree, protrftypes oid[], prosrc text, probin text, prosqlbody pg_node_tree, proconfig text[], proacl text[]"),
+    rel!(PC, "pg_extension", 3079, 'r', "oid oid, extname name, extowner oid, extnamespace oid, extrelocatable boolean, extversion text, extconfig oid[], extcondition text[]"),
+    rel!(PC, "pg_enum", 3501, 'r', "oid oid, enumtypid oid, enumsortorder real, enumlabel name"),
+    rel!(PC, "pg_range", 3541, 'r', "rngtypid oid, rngsubtype oid, rngmultitypid oid, rngcollation oid, rngsubopc oid, rngconstruct2 regproc, rngconstruct3 regproc, rngmltconstruct0 regproc, rngmltconstruct1 regproc, rngmltconstruct2 regproc, rngcanonical regproc, rngsubdiff regproc"),
+    rel!(PC, "pg_depend", 2608, 'r', "classid oid, objid oid, objsubid integer, refclassid oid, refobjid oid, refobjsubid integer, deptype \"char\""),
     rel!(PC, "pg_foreign_table", 3118, 'r', "ftrelid oid, ftserver oid, ftoptions text[]"),
     rel!(PC, "pg_event_trigger", 3466, 'r', "oid oid, evtname name, evtevent name, evtowner oid, evtfoid oid, evtenabled \"char\", evttags text[]"),
-    rel!(PC, "pg_tables", 12003, 'v', "schemaname name, tablename name, tableowner name, tablespace name, hasindexes bool, hasrules bool, hastriggers bool, rowsecurity bool"),
-    rel!(PC, "pg_indexes", 12004, 'v', "schemaname name, tablename name, indexname name, tablespace name, indexdef text"),
-    rel!(PC, "pg_views", 12005, 'v', "schemaname name, viewname name, viewowner name, definition text"),
-    rel!(PC, "pg_matviews", 12006, 'v', "schemaname name, matviewname name, matviewowner name, tablespace name, hasindexes bool, ispopulated bool, definition text"),
-    rel!(PC, "pg_sequences", 12007, 'v', "schemaname name, sequencename name, sequenceowner name, data_type regtype, start_value int8, min_value int8, max_value int8, increment_by int8, cycle bool, cache_size int8, last_value int8"),
-    rel!(PC, "pg_settings", 12008, 'v', "name text, setting text, unit text, category text, short_desc text, extra_desc text, context text, vartype text, source text, min_val text, max_val text, enumvals text[], boot_val text, reset_val text, sourcefile text, sourceline int4, pending_restart bool"),
-    rel!(IS, "schemata", 13200, 'v', "catalog_name name, schema_name name, schema_owner name, default_character_set_catalog name, default_character_set_schema name, default_character_set_name name, sql_path text"),
-    rel!(IS, "tables", 13201, 'v', "table_catalog name, table_schema name, table_name name, table_type text, self_referencing_column_name name, reference_generation text, user_defined_type_catalog name, user_defined_type_schema name, user_defined_type_name name, is_insertable_into text, is_typed text, commit_action text"),
-    rel!(IS, "columns", 13202, 'v', "table_catalog name, table_schema name, table_name name, column_name name, ordinal_position int4, column_default text, is_nullable text, data_type text, character_maximum_length int4, character_octet_length int4, numeric_precision int4, numeric_precision_radix int4, numeric_scale int4, datetime_precision int4, interval_type text, interval_precision int4, character_set_catalog name, character_set_schema name, character_set_name name, collation_catalog name, collation_schema name, collation_name name, domain_catalog name, domain_schema name, domain_name name, udt_catalog name, udt_schema name, udt_name name, scope_catalog name, scope_schema name, scope_name name, maximum_cardinality int4, dtd_identifier name, is_self_referencing text, is_identity text, identity_generation text, identity_start text, identity_increment text, identity_maximum text, identity_minimum text, identity_cycle text, is_generated text, generation_expression text, is_updatable text"),
-    rel!(IS, "table_constraints", 13203, 'v', "constraint_catalog name, constraint_schema name, constraint_name name, table_catalog name, table_schema name, table_name name, constraint_type text, is_deferrable text, initially_deferred text, enforced text, nulls_distinct text"),
-    rel!(IS, "key_column_usage", 13204, 'v', "constraint_catalog name, constraint_schema name, constraint_name name, table_catalog name, table_schema name, table_name name, column_name name, ordinal_position int4, position_in_unique_constraint int4"),
-    rel!(IS, "views", 13205, 'v', "table_catalog name, table_schema name, table_name name, view_definition text, check_option text, is_updatable text, is_insertable_into text, is_trigger_updatable text, is_trigger_deletable text, is_trigger_insertable_into text"),
-    rel!(IS, "sequences", 13206, 'v', "sequence_catalog name, sequence_schema name, sequence_name name, data_type text, numeric_precision int4, numeric_precision_radix int4, numeric_scale int4, start_value text, minimum_value text, maximum_value text, increment text, cycle_option text"),
+    rel!(PC, "pg_tables", 12033, 'v', "schemaname name, tablename name, tableowner name, tablespace name, hasindexes boolean, hasrules boolean, hastriggers boolean, rowsecurity boolean"),
+    rel!(PC, "pg_indexes", 12043, 'v', "schemaname name, tablename name, indexname name, tablespace name, indexdef text"),
+    rel!(PC, "pg_views", 12028, 'v', "schemaname name, viewname name, viewowner name, definition text"),
+    rel!(PC, "pg_matviews", 12038, 'v', "schemaname name, matviewname name, matviewowner name, tablespace name, hasindexes boolean, ispopulated boolean, definition text"),
+    rel!(PC, "pg_sequences", 12048, 'v', "schemaname name, sequencename name, sequenceowner name, data_type regtype, start_value bigint, min_value bigint, max_value bigint, increment_by bigint, cycle boolean, cache_size bigint, last_value bigint"),
+    rel!(PC, "pg_settings", 12110, 'v', "name text, setting text, unit text, category text, short_desc text, extra_desc text, context text, vartype text, source text, min_val text, max_val text, enumvals text[], boot_val text, reset_val text, sourcefile text, sourceline integer, pending_restart boolean"),
+    rel!(IS, "schemata", 13489, 'v', "catalog_name name, schema_name name, schema_owner name, default_character_set_catalog name, default_character_set_schema name, default_character_set_name name, sql_path text"),
+    rel!(IS, "tables", 13533, 'v', "table_catalog name, table_schema name, table_name name, table_type text, self_referencing_column_name name, reference_generation text, user_defined_type_catalog name, user_defined_type_schema name, user_defined_type_name name, is_insertable_into text, is_typed text, commit_action text"),
+    rel!(IS, "columns", 13402, 'v', "table_catalog name, table_schema name, table_name name, column_name name, ordinal_position int4, column_default text, is_nullable text, data_type text, character_maximum_length int4, character_octet_length int4, numeric_precision int4, numeric_precision_radix int4, numeric_scale int4, datetime_precision int4, interval_type text, interval_precision int4, character_set_catalog name, character_set_schema name, character_set_name name, collation_catalog name, collation_schema name, collation_name name, domain_catalog name, domain_schema name, domain_name name, udt_catalog name, udt_schema name, udt_name name, scope_catalog name, scope_schema name, scope_name name, maximum_cardinality int4, dtd_identifier name, is_self_referencing text, is_identity text, identity_generation text, identity_start text, identity_increment text, identity_maximum text, identity_minimum text, identity_cycle text, is_generated text, generation_expression text, is_updatable text"),
+    rel!(IS, "table_constraints", 13519, 'v', "constraint_catalog name, constraint_schema name, constraint_name name, table_catalog name, table_schema name, table_name name, constraint_type text, is_deferrable text, initially_deferred text, enforced text, nulls_distinct text"),
+    rel!(IS, "key_column_usage", 13436, 'v', "constraint_catalog name, constraint_schema name, constraint_name name, table_catalog name, table_schema name, table_name name, column_name name, ordinal_position int4, position_in_unique_constraint int4"),
+    rel!(IS, "views", 13591, 'v', "table_catalog name, table_schema name, table_name name, view_definition text, check_option text, is_updatable text, is_insertable_into text, is_trigger_updatable text, is_trigger_deletable text, is_trigger_insertable_into text"),
+    rel!(IS, "sequences", 13494, 'v', "sequence_catalog name, sequence_schema name, sequence_name name, data_type text, numeric_precision int4, numeric_precision_radix int4, numeric_scale int4, start_value text, minimum_value text, maximum_value text, increment text, cycle_option text"),
 ];
 
 /// Column list of a catalog relation, parsed once.
@@ -986,7 +1004,6 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("atttypid", o(ty_oid)),
                     ("attlen", i2(len as i64)),
                     ("attnum", i2(num as i64)),
-                    ("attcacheoff", i4(-1)),
                     ("atttypmod", i4(typmod_of(ty) as i64)),
                     ("attndims", i2(matches!(ty, DataType::Array(_)) as i64)),
                     ("attbyval", b(byval)),
@@ -1111,6 +1128,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                             ("conname", t(&ix.name)),
                             ("connamespace", o(NS_PUBLIC)),
                             ("contype", t(kind.to_string())),
+                            ("conenforced", b(true)),
                             ("convalidated", b(true)),
                             ("conrelid", o(tb.oid)),
                             ("conindid", o(ix.oid)),
@@ -1122,6 +1140,22 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                             ("conkey", int2arr(ix.columns.iter().map(|c| *c as i64 + 1).collect())),
                         ]);
                     }
+                }
+                for (k, c) in tb.columns.iter().enumerate().filter(|(_, c)| c.not_null) {
+                    push(vec![
+                        ("oid", o(not_null_oid(tb, k + 1))),
+                        ("conname", t(not_null_name(tb, c))),
+                        ("connamespace", o(NS_PUBLIC)),
+                        ("contype", t("n")),
+                        ("conenforced", b(true)),
+                        ("convalidated", b(true)),
+                        ("conrelid", o(tb.oid)),
+                        ("confupdtype", t(" ")),
+                        ("confdeltype", t(" ")),
+                        ("confmatchtype", t(" ")),
+                        ("conislocal", b(true)),
+                        ("conkey", int2arr(vec![k as i64 + 1])),
+                    ]);
                 }
             }
         }
@@ -1360,12 +1394,12 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     }
                 }
                 // NOT NULL constraints are listed as CHECK constraints
-                for (i, c) in tb.columns.iter().enumerate() {
+                for c in &tb.columns {
                     if c.not_null {
                         push(vec![
                             ("constraint_catalog", t(&db)),
                             ("constraint_schema", t("public")),
-                            ("constraint_name", t(format!("{}_{}_{}_not_null", NS_PUBLIC, tb.oid, i + 1))),
+                            ("constraint_name", t(not_null_name(tb, c))),
                             ("table_catalog", t(&db)),
                             ("table_schema", t("public")),
                             ("table_name", t(&tb.name)),
@@ -1593,6 +1627,8 @@ pub fn cat_func(name: &str) -> Option<(CatFunc, Vec<Option<DataType>>, usize, Op
         "pg_relation_is_publishable" => (F::RelationIsPublishable, vec![Some(D::Reg(RegKind::Class))], 0, Some(D::Bool)),
         "pg_get_statisticsobjdef_columns" | "pg_get_viewdef" | "pg_get_triggerdef" | "pg_get_functiondef" => (F::AlwaysNull, vec![oid(), bl()], 1, Some(D::Text)),
         "pg_get_partkeydef" => (F::AlwaysNull, vec![oid()], 0, Some(D::Text)),
+        // no partitioning: never part of a partition tree
+        "pg_partition_root" => (F::AlwaysNull, vec![Some(D::Reg(RegKind::Class))], 0, Some(D::Reg(RegKind::Class))),
         "has_table_privilege" | "has_schema_privilege" | "has_database_privilege" | "has_sequence_privilege" | "has_column_privilege" | "has_any_column_privilege" => {
             (F::AlwaysTrue, vec![text(), text(), text()], 1, Some(D::Bool))
         }
@@ -1696,6 +1732,12 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
         }
         F::GetConstraintDef => match find_constraint(cat, oid_arg(0)) {
             Some((tb, ix)) => t(constraint_def(tb, &ix)),
+            None if let Some((tb, k)) = cat.tables.values().find_map(|tb| {
+                tb.columns.iter().enumerate().find(|(k, c)| c.not_null && not_null_oid(tb, k + 1) == oid_arg(0)).map(|(k, _)| (tb, k))
+            }) =>
+            {
+                t(format!("NOT NULL {}", quote_ident(&tb.columns[k].name)))
+            }
             None => pg_err!(code::INTERNAL_ERROR, "cache lookup failed for constraint {}", oid_arg(0))?,
         },
         F::GetSerialSequence => {
@@ -1860,6 +1902,8 @@ pub enum Srf {
     GenerateSeriesTs,
     Unnest,
     GenerateSubscripts,
+    /// pg_partition_ancestors(regclass): no partitioning here, so the relation itself
+    PartitionAncestors,
 }
 
 /// Rows of a set-returning function (one column, plus ordinality).
@@ -1928,6 +1972,7 @@ pub fn srf_rows(f: Srf, args: &[Datum], ty: &DataType) -> PgResult<Vec<Datum>> {
             }
         }
         Srf::Unnest => out = arr(&args[0]).map(|a| a.items.clone()).unwrap_or_default(),
+        Srf::PartitionAncestors => out = vec![args[0].clone()],
         Srf::GenerateSubscripts => {
             let a = arr(&args[0]).unwrap();
             let rev = args.get(2).and_then(|d| d.as_bool()).unwrap_or(false);
@@ -1954,9 +1999,9 @@ mod tests {
             name: "customers".into(),
             oid: 16390,
             columns: vec![
-                Column { name: "id".into(), ty: DataType::Int4, not_null: true, default: None, serial: true, seq_name: None },
-                Column { name: "email".into(), ty: DataType::Varchar(Some(100)), not_null: true, default: None, serial: false, seq_name: None },
-                Column { name: "score".into(), ty: DataType::Numeric(Some((8, 2))), not_null: false, default: Some(ast::Expr::Literal(ast::Literal::Integer("0".into()))), serial: false, seq_name: None },
+                Column { name: "id".into(), ty: DataType::Int4, not_null: true, default: None, serial: true, seq_name: None, not_null_name: None },
+                Column { name: "email".into(), ty: DataType::Varchar(Some(100)), not_null: true, default: None, serial: false, seq_name: None, not_null_name: None },
+                Column { name: "score".into(), ty: DataType::Numeric(Some((8, 2))), not_null: false, default: Some(ast::Expr::Literal(ast::Literal::Integer("0".into()))), serial: false, seq_name: None, not_null_name: None },
             ],
             unique: vec![
                 UniqueConstraint { name: "customers_pkey".into(), columns: vec![0], primary: true },
@@ -2015,7 +2060,8 @@ mod tests {
         assert_eq!(reg_in(&cat, &sess, RegKind::Type, "\"char\"").unwrap(), 18);
         assert!(reg_in(&cat, &sess, RegKind::Class, "nosuch").is_err());
         assert_eq!(reg_name(&cat, &sess, RegKind::Type, 1043).unwrap(), "character varying");
-        assert_eq!(reg_name(&cat, &sess, RegKind::Class, 13201).unwrap(), "information_schema.tables");
+        let tables = lookup("information_schema.tables").unwrap().oid;
+        assert_eq!(reg_name(&cat, &sess, RegKind::Class, tables).unwrap(), "information_schema.tables");
     }
 }
 
