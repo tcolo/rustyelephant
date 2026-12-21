@@ -1,6 +1,7 @@
-//! Port of numeric_power() and the NumericVar routines it needs from
+//! Port of numeric_power(), numeric_sqrt(), numeric_exp(), numeric_ln(),
+//! numeric_log() and the NumericVar routines they need from
 //! src/backend/utils/adt/numeric.c (PostgreSQL 19.0): power_var,
-//! power_var_int, exp_var, ln_var, estimate_ln_dweight, sqrt_var.
+//! power_var_int, exp_var, ln_var, log_var, estimate_ln_dweight, sqrt_var.
 //!
 //! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 //! Portions Copyright (c) 1994, Regents of the University of California
@@ -573,6 +574,98 @@ impl Numeric {
     }
 }
 
+fn clamp_rscale(r: i32, dscale: i32) -> i32 {
+    r.max(dscale).max(NUMERIC_MIN_DISPLAY_SCALE).min(NUMERIC_MAX_DISPLAY_SCALE_I)
+}
+
+impl Numeric {
+    /// numeric_sqrt()
+    pub fn sqrt(&self) -> PgResult<Numeric> {
+        if !self.is_finite() {
+            if self.kind == Kind::NegInf {
+                return Err(power_error("cannot take square root of a negative number"));
+            }
+            return Ok(self.clone());
+        }
+        let arg = Var::from_num(self);
+        // assume the input was normalized, so arg.weight is accurate
+        let sweight = arg.weight() * DEC_DIGITS / 2 + 1;
+        let rscale = clamp_rscale(NUMERIC_MIN_SIG_DIGITS_I - sweight, arg.dscale);
+        Ok(sqrt_var(&arg, rscale)?.into_numeric())
+    }
+
+    /// numeric_exp()
+    pub fn exp(&self) -> PgResult<Numeric> {
+        if !self.is_finite() {
+            if self.kind == Kind::NegInf {
+                return Ok(Numeric::zero());
+            }
+            return Ok(self.clone());
+        }
+        let arg = Var::from_num(self);
+        // the result scale from an estimate of the result's decimal weight
+        let val = (arg.to_f64() * 0.434294481903252).clamp(-NUMERIC_MAX_RESULT_SCALE, NUMERIC_MAX_RESULT_SCALE);
+        let rscale = clamp_rscale(NUMERIC_MIN_SIG_DIGITS_I - val as i32, arg.dscale);
+        Ok(exp_var(&arg, rscale)?.into_numeric())
+    }
+
+    /// numeric_ln()
+    pub fn ln(&self) -> PgResult<Numeric> {
+        if !self.is_finite() {
+            if self.kind == Kind::NegInf {
+                return Err(log_error("cannot take logarithm of a negative number"));
+            }
+            return Ok(self.clone());
+        }
+        let arg = Var::from_num(self);
+        let ln_dweight = estimate_ln_dweight(&arg);
+        let rscale = clamp_rscale(NUMERIC_MIN_SIG_DIGITS_I - ln_dweight, arg.dscale);
+        Ok(ln_var(&arg, rscale)?.into_numeric())
+    }
+
+    /// numeric_log(): logarithm of `num` in base `self`
+    pub fn log(&self, num: &Numeric) -> PgResult<Numeric> {
+        if !self.is_finite() || !num.is_finite() {
+            if self.is_nan() || num.is_nan() {
+                return Ok(Numeric::nan());
+            }
+            let s1 = if self.is_negative() { -1 } else if self.is_zero() { 0 } else { 1 };
+            let s2 = if num.is_negative() { -1 } else if num.is_zero() { 0 } else { 1 };
+            if s1 < 0 || s2 < 0 {
+                return Err(log_error("cannot take logarithm of a negative number"));
+            }
+            if s1 == 0 || s2 == 0 {
+                return Err(log_error("cannot take logarithm of zero"));
+            }
+            if self.kind == Kind::PosInf {
+                return Ok(if num.kind == Kind::PosInf { Numeric::nan() } else { Numeric::zero() });
+            }
+            return Ok(Numeric::inf(false));
+        }
+        Ok(log_var(&Var::from_num(self), &Var::from_num(num))?.into_numeric())
+    }
+}
+
+/// log_var(): logarithm of num in the given base; chooses the result scale
+fn log_var(base: &Var, num: &Var) -> PgResult<Var> {
+    // estimated dweights of ln(base), ln(num) and the final result
+    let ln_base_dweight = estimate_ln_dweight(base);
+    let ln_num_dweight = estimate_ln_dweight(num);
+    let result_dweight = ln_num_dweight - ln_base_dweight;
+    // select the result scale, so it has at least NUMERIC_MIN_SIG_DIGITS
+    // significant digits and is not less than either input's display scale
+    let rscale = clamp_rscale(NUMERIC_MIN_SIG_DIGITS_I - result_dweight, base.dscale.max(num.dscale));
+    // set the scales for ln(base) and ln(num) so that they each have more
+    // significant digits than the final result
+    let ln_base_rscale = (rscale + result_dweight - ln_base_dweight + 8).max(NUMERIC_MIN_DISPLAY_SCALE);
+    let ln_num_rscale = (rscale + result_dweight - ln_num_dweight + 8).max(NUMERIC_MIN_DISPLAY_SCALE);
+    // form natural logarithms
+    let ln_base = ln_var(base, ln_base_rscale)?;
+    let ln_num = ln_var(num, ln_num_rscale)?;
+    // divide and round to the required scale
+    div_var(&ln_num, &ln_base, rscale, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,5 +689,11 @@ mod tests {
         assert_eq!(p("0.9", "0.1"), "0.9895192582062144");
         assert_eq!(p("-8", "0.3333333333333333"), "a negative number raised to a non-integer power yields a complex result");
         assert_eq!(p("0", "-1"), "zero raised to a negative power is undefined");
+        let n = |x: &str| Numeric::parse(x).unwrap();
+        assert_eq!(n("2").sqrt().unwrap().to_string(), "1.414213562373095");
+        assert_eq!(n("1").exp().unwrap().to_string(), "2.7182818284590452");
+        assert_eq!(n("10").ln().unwrap().to_string(), "2.3025850929940457");
+        assert_eq!(n("10").log(&n("1000")).unwrap().to_string(), "3.0000000000000000");
+        assert_eq!(n("2").log(&n("10")).unwrap().to_string(), "3.3219280948873623");
     }
 }

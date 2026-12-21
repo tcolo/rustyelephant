@@ -12,6 +12,7 @@ pub mod catalog;
 pub mod engine;
 pub mod error;
 pub mod exec;
+pub mod fmgr;
 pub mod funcs;
 pub mod lexer;
 pub mod numeric;

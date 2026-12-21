@@ -180,6 +180,18 @@ pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) 
                 _ => n.sign(),
             }))
         }
+        F::Mod | F::Sqrt | F::Exp | F::Ln | F::Log | F::Power if ty.is_decimal() => {
+            let x = a[0].as_numeric().unwrap();
+            Ok(Datum::Numeric(match f {
+                F::Mod => x.rem(&a[1].as_numeric().unwrap())?,
+                F::Sqrt => x.sqrt()?,
+                F::Exp => x.exp()?,
+                F::Ln => x.ln()?,
+                F::Log => x.log(&a[1].as_numeric().unwrap())?,
+                _ => x.power(&a[1].as_numeric().unwrap())?,
+            }))
+        }
+        F::Abs if *ty == DataType::Float4 => Ok(Datum::Float4(float(&a[0]).abs() as f32)),
         F::Abs => {
             if ty.is_integer() {
                 crate::exec::make_int(int(&a[0]).checked_abs().ok_or_else(|| crate::exec::int_range(ty))?, ty)
@@ -221,6 +233,9 @@ pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) 
             let (x, y) = (float(&a[0]), float(&a[1]));
             if x == 0.0 && y < 0.0 {
                 return pg_err!("2201F", "zero raised to a negative power is undefined");
+            }
+            if x < 0.0 && y.fract() != 0.0 {
+                return pg_err!("2201F", "a negative number raised to a non-integer power yields a complex result");
             }
             f8(x.powf(y))
         }

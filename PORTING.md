@@ -57,9 +57,11 @@ step.
 | `parser/parse_oper.c`: `oper`, `left_oper`, `binary_oper_exact`, `oper_select_candidate`, `op_error`, and `make_op` / `make_scalar_array_op` | `pgcat/parse_oper.rs`; the binder's `make_op` | done; every operator expression is resolved this way |
 | `parser/parse_func.c`: `func_get_detail`, `func_match_argtypes`, `func_select_candidate`, `FuncNameAsType`, the error reports | `pgcat/parse_func.rs` | done; every scalar function call is resolved this way |
 | `parser/parse_expr.c`: `transformCaseExpr`'s result-type order | `analyze.rs` | done |
-| `utils/adt/numeric.c`: `numeric_power`, `power_var`, `power_var_int`, `exp_var`, `ln_var`, `estimate_ln_dweight`, `sqrt_var` | `numeric/power.rs` | done |
+| `utils/adt/numeric.c`: `numeric_power`, `numeric_sqrt`, `numeric_exp`, `numeric_ln`, `numeric_log`, `power_var`, `power_var_int`, `exp_var`, `ln_var`, `log_var`, `estimate_ln_dweight`, `sqrt_var` | `numeric/power.rs` | done |
+| `src/backend/catalog/system_functions.sql` and SQL-language `prosrc`: single-expression bodies | `pgcat/data.rs` (`sql_body`), inlined by the binder as `inline_function()` does | done (multi-statement `BEGIN ATOMIC` bodies not yet) |
 | `parse_coerce.c`: `coerce_type` node building, domains | | not yet |
-| dispatch from `prosrc` to Rust implementations | operators: by prosrc (`op_impl`); cast functions called by name; other functions: hand-written builders checked against the resolved function | partly |
+| fmgrtab: dispatch from `prosrc` to Rust implementations | `fmgr.rs` (64 entries, each checked against pg_proc); operators by prosrc (`op_impl`); set-returning functions by prosrc; cast functions called by name | done for the built-ins rustyelephant implements; catalog and date/time functions still go through hand-written builders checked against the resolved type |
+| aggregates: resolution over pg_proc/pg_aggregate | `bind_agg` | done; execution is still hand-written (nodeAgg.c not ported) |
 | `utils/adt/int.c`, `int8.c`, `float.c`, the rest of `numeric.c`, `varlena.c`, `datetime.c`, `timestamp.c`, `arrayfuncs.c` | existing Rust code, to be checked against the C | later |
 | `utils/adt/ruleutils.c` (deparsing) | small approximation in `syscat.rs` | later |
 | `executor/nodeAgg.c` with pg_aggregate transition functions | hand-written aggregates | later |
@@ -80,8 +82,14 @@ step.
   catalog behind them. `typename(x)` calls that PostgreSQL treats as casts
   become casts, and so do cast functions called by name (`float8(int4)` is
   `i4tod`). Found functions are built by the existing hand-written code. The
-  binder checks that its result type equals the type PostgreSQL resolves,
-  and reports an internal error if not. A function PostgreSQL has but
+  binder then builds the call from the pg_proc row: an internal-language
+  function is looked up by `prosrc` in `fmgr.rs`, with its arguments
+  coerced to the declared types; a SQL-language function's body is parsed
+  and inlined with the arguments substituted for `$n`. The remaining
+  hand-written builders (catalog and date/time functions) are checked
+  against the type PostgreSQL resolves, and a mismatch is an internal error.
+- **Aggregates and set-returning functions** resolve the same way; the
+  argument and result types come from the chosen pg_proc row. A function PostgreSQL has but
   rustyelephant does not implement reports `0A000 ... is not implemented
   yet` with the C function that implements it.
 - **Known deviations.** `numeric.c`'s `mul_var` and inexact `div_var` skip
@@ -92,9 +100,7 @@ step.
 ## Order and why
 
 1. ~~Operator and function resolution~~ (done).
-2. **Built-in function dispatch** keyed by `prosrc`, replacing the
-   hand-written function builders, so each ported `utils/adt` function
-   plugs in by its C name; aggregates and set-returning functions through
-   the same resolution.
+2. ~~Built-in function dispatch keyed by `prosrc`~~ (done for scalar and
+   set-returning functions; the catalog and date/time builders move next).
 3. **`utils/adt` types and functions**, checked against the C code.
 4. **`ruleutils.c`**, then **`nodeAgg.c`**, then the grammar.

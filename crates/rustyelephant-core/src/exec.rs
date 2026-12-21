@@ -442,6 +442,8 @@ enum AggState {
     Count(i64),
     SumInt(Option<i128>),
     SumFloat(Option<f64>),
+    /// sum(float4) adds in single precision (float4pl)
+    SumFloat4(Option<f32>),
     SumNumeric(Option<Numeric>),
     Avg { sum: f64, n: i64 },
     AvgNumeric { sum: Numeric, n: i64 },
@@ -460,6 +462,7 @@ fn init_state(a: &AggSpec) -> AggState {
             DataType::Interval => AggState::SumInterval(None),
             DataType::Int8 => AggState::SumInt(None),
             DataType::Numeric(_) => AggState::SumNumeric(None),
+            DataType::Float4 => AggState::SumFloat4(None),
             _ => AggState::SumFloat(None),
         },
         AggFunc::Avg if a.result_type == DataType::Interval => AggState::AvgInterval { sum: Default::default(), n: 0 },
@@ -507,6 +510,7 @@ fn advance(a: &AggSpec, st: &mut AggState, args: &[Datum]) -> PgResult<()> {
         AggState::Count(n) => *n += 1,
         AggState::SumInt(s) => *s = Some(s.unwrap_or(0) + args[0].as_i64().unwrap() as i128),
         AggState::SumFloat(s) => *s = Some(s.unwrap_or(0.0) + args[0].as_f64().unwrap()),
+        AggState::SumFloat4(s) => *s = Some(s.unwrap_or(0.0) + args[0].as_f64().unwrap() as f32),
         AggState::Avg { sum, n } => {
             *sum += args[0].as_f64().unwrap();
             *n += 1;
@@ -557,6 +561,7 @@ fn finalize(a: &AggSpec, st: &AggState) -> PgResult<Datum> {
             Datum::Int8(i64::try_from(*s).map_err(|_| PgError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, "bigint out of range"))?)
         }
         AggState::SumFloat(Some(s)) => Datum::Float8(*s),
+        AggState::SumFloat4(s) => s.map(Datum::Float4).unwrap_or(Datum::Null),
         AggState::SumNumeric(s) => s.clone().map(Datum::Numeric).unwrap_or(Datum::Null),
         AggState::SumInterval(s) => s.map(Datum::Interval).unwrap_or(Datum::Null),
         AggState::AvgInterval { n: 0, .. } => Datum::Null,

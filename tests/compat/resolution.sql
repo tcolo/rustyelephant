@@ -47,4 +47,28 @@ SELECT round(1, 2, 3);
 SELECT pg_catalog.lower('ABC'), pg_catalog.nosuch(1);
 SELECT public.lower('x');
 SELECT nosuchschema.lower('x');
+-- SQL-language built-ins are inlined from their bodies (round(numeric) is round($1, 0))
+SELECT round(2.5::numeric), trunc(-2.7::numeric), log(1000::numeric), log10(100::numeric), lpad('x', 3), rpad('x', 3), pg_typeof(log(2.0)) FROM rs;
+-- numeric math (numeric.c)
+SELECT sqrt(2::numeric), sqrt(16.0), exp(1::numeric), ln(10::numeric), log(2::numeric, 10), power(2::numeric, 0.5), mod(10.5, 3), mod(i8, 7) FROM rs;
+SELECT sqrt(-1.0);
+SELECT ln(0::numeric);
+SELECT pg_typeof(sqrt(i4)), pg_typeof(sqrt(n)), pg_typeof(exp(f4)), pg_typeof(power(i4, 2)), abs(f4), pg_typeof(abs(f4)), pg_typeof(mod(i2, i2)) FROM rs;
+-- aggregates resolved from pg_aggregate
+SELECT pg_typeof(sum(i2)), pg_typeof(sum(i8)), pg_typeof(sum(f4)), pg_typeof(avg(f4)), pg_typeof(avg(i8)), pg_typeof(min(v)), pg_typeof(max(c)), pg_typeof(count('x')) FROM rs;
+SELECT sum(f4), avg(f4), min(v), max(c), count('x'), sum(iv), array_agg(t), string_agg(v, ',') FROM rs;
+SELECT sum(t) FROM rs;
+SELECT avg(b) FROM rs;
+SELECT max(a) FROM rs;
+SELECT string_agg(i4, ',') FROM rs;
+-- set-returning functions
+SELECT * FROM generate_series(1, 3);
+SELECT * FROM generate_series(1::int8, 5, 2);
+SELECT * FROM generate_series(1.5, 3);
+SELECT pg_typeof(g), g FROM generate_series('2024-01-01'::date, '2024-01-03', '1 day') g;
+SELECT pg_typeof(g), g FROM generate_series('2024-01-01'::timestamp, '2024-01-02', '12 hours') g;
+SELECT * FROM unnest(ARRAY['a', 'b']);
+SELECT * FROM generate_series(1, 'x');
+SELECT * FROM generate_series('a'::text, 'b');
+SELECT * FROM unnest(1);
 DROP TABLE rs;

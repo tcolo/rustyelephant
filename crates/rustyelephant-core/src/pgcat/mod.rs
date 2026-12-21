@@ -52,6 +52,11 @@ pub struct PgProc {
     pub defaults: &'static [Option<&'static str>],
     /// prosrc: the C function implementing it (internal language)
     pub src: &'static str,
+    /// prolang: 'i' internal, 's' sql, 'c' C
+    pub lang: char,
+    /// for SQL-language functions with a single-expression body (from
+    /// prosrc or system_functions.sql): the expression, with $n arguments
+    pub sql_body: Option<&'static str>,
 }
 
 /// A pg_operator row.

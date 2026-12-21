@@ -35,6 +35,17 @@ pub fn parse(sql: &str) -> PgResult<Vec<Statement>> {
     Ok(stmts)
 }
 
+/// Parse a single expression (the body of a SQL-language built-in).
+pub fn parse_expr(s: &str) -> PgResult<Expr> {
+    let tokens = tokenize(s)?;
+    let mut p = Parser { toks: tokens, i: 0, sql: s };
+    let e = p.expr()?;
+    if p.peek() != &Token::Eof {
+        return Err(p.syntax_error());
+    }
+    Ok(e)
+}
+
 /// Parse a type name written as text, as regtypein / to_regtype do.
 pub fn parse_type_name(s: &str) -> PgResult<TypeName> {
     let tokens = tokenize(s)?;

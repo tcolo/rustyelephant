@@ -74,13 +74,16 @@ pub struct Binder<'a> {
     /// Resolved types of $1..$n (None = not yet known)
     pub params: Vec<Option<DataType>>,
     scopes: Vec<Scope>,
+    /// arguments of the SQL-language functions being inlined ($n inside
+    /// their bodies), innermost last
+    inline_args: Vec<Vec<Typed>>,
 }
 
 type Typed = (BExpr, DataType);
 
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, session: &'a SessionInfo, param_hints: &[Option<DataType>]) -> Self {
-        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()] }
+        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new() }
     }
 
     /// Final parameter types; unresolved ones default to text (as PG does
@@ -777,6 +780,9 @@ impl<'a> Binder<'a> {
                     return pg_err!(code::UNDEFINED_PARAMETER, "there is no parameter $0");
                 }
                 let i = n - 1;
+                if let Some(args) = self.inline_args.last() {
+                    return args.get(i).cloned().ok_or_else(|| PgError::new(code::UNDEFINED_PARAMETER, format!("there is no parameter ${n}")));
+                }
                 if self.params.len() <= i {
                     self.params.resize(i + 1, None);
                 }
@@ -968,75 +974,43 @@ impl<'a> Binder<'a> {
     }
 
     /// Set-returning functions allowed in FROM.
-    fn bind_srf(&mut self, name: &str, mut b: Vec<Typed>) -> PgResult<(crate::syscat::Srf, Vec<BExpr>, DataType)> {
+    /// Set-returning functions: resolved with func_get_detail() and
+    /// dispatched by prosrc.
+    fn bind_srf(&mut self, name: &str, b: Vec<Typed>) -> PgResult<(crate::syscat::Srf, Vec<BExpr>, DataType)> {
         use crate::syscat::Srf;
-        let types: Vec<DataType> = b.iter().map(|x| x.1.clone()).collect();
-        match (name, b.len()) {
-            ("generate_series", 2 | 3) => {
-                let common = select_common_type(&types[..2], "generate_series")?;
-                if common.datetime_rank().is_some() {
-                    if b.len() != 3 || !matches!(types[2], DataType::Interval | DataType::Unknown) {
-                        return Err(func_not_exist("generate_series", &types));
-                    }
-                    let ty = if matches!(common, DataType::Date) { DataType::Timestamp(None) } else { base_type(&common) };
-                    let step = b.pop().unwrap();
-                    let mut out = Vec::new();
-                    for (e, t) in b {
-                        out.push(self.coerce(e, &t, &ty, false)?);
-                    }
-                    out.push(self.coerce(step.0, &step.1, &DataType::Interval, false)?);
-                    return Ok((Srf::GenerateSeriesTs, out, ty));
-                }
-                let all = select_common_type(&types, "generate_series")?;
-                let ty = match all {
-                    DataType::Int2 | DataType::Int4 | DataType::Unknown | DataType::Text if types.iter().all(|t| t.is_integer() || *t == DataType::Unknown) => {
-                        if types.iter().any(|t| *t == DataType::Int8) { DataType::Int8 } else { DataType::Int4 }
-                    }
-                    DataType::Int8 => DataType::Int8,
-                    DataType::Numeric(_) => DataType::Numeric(None),
-                    _ => return Err(func_not_exist("generate_series", &types)),
-                };
-                let mut out = Vec::new();
-                for (e, t) in b {
-                    out.push(self.coerce(e, &t, &ty, false)?);
-                }
-                Ok((Srf::GenerateSeries, out, ty))
+        use pgcat::parse_func::{FuncDetail, func_get_detail, func_lookup_error};
+        let oids: Vec<u32> = b.iter().map(|x| x.1.oid()).collect();
+        let m = match func_get_detail(name, &oids, false, true, true)? {
+            FuncDetail::Found(m) => m,
+            d @ (FuncDetail::NotFound { .. } | FuncDetail::Multiple) => return Err(func_lookup_error(name, &oids, &d)),
+            FuncDetail::Coercion { .. } => return pg_err!(code::FEATURE_NOT_SUPPORTED, "function {name} in FROM is not implemented yet"),
+        };
+        let mut declared = m.true_typeids.clone();
+        let expected = pgcat::parse_coerce::enforce_generic_type_consistency(&oids, &mut declared, m.proc.ret, false)?;
+        let srf = match m.proc.src {
+            "generate_series_int4" | "generate_series_step_int4" | "generate_series_int8" | "generate_series_step_int8"
+            | "generate_series_numeric" | "generate_series_step_numeric" => Srf::GenerateSeries,
+            "generate_series_timestamp" | "generate_series_timestamptz" => Srf::GenerateSeriesTs,
+            "array_unnest" => Srf::Unnest,
+            "generate_subscripts" | "generate_subscripts_nodir" => Srf::GenerateSubscripts,
+            "pg_partition_ancestors" => Srf::PartitionAncestors,
+            _ if !m.proc.retset => {
+                return pg_err!(code::FEATURE_NOT_SUPPORTED, "function {name} in FROM is not implemented yet");
             }
-            ("unnest", 1) => {
-                let ty = types[0].elem_type().ok_or_else(|| {
-                    if types[0] == DataType::Unknown {
-                        PgError::new(code::DATATYPE_MISMATCH, "could not determine polymorphic type because input has type unknown")
-                    } else {
-                        func_not_exist("unnest", &types)
-                    }
-                })?;
-                Ok((Srf::Unnest, vec![b.remove(0).0], ty))
+            _ => return Err(func_not_implemented(name, &oids, &m)),
+        };
+        let Some(ty) = DataType::from_oid(expected) else { return Err(func_not_implemented(name, &oids, &m)) };
+        // make_fn_arguments()
+        let mut out = Vec::new();
+        for ((e, t), d) in b.into_iter().zip(declared.iter()) {
+            if pgcat::parse_coerce::is_polymorphic_type(*d) {
+                out.push(e);
+                continue;
             }
-            ("pg_partition_ancestors", 1) => {
-                let (e, t) = b.remove(0);
-                let reg = DataType::Reg(crate::types::RegKind::Class);
-                Ok((Srf::PartitionAncestors, vec![self.coerce(e, &t, &reg, false)?], reg))
-            }
-            ("generate_subscripts", 2 | 3) => {
-                if !types[0].is_array() {
-                    return Err(func_not_exist("generate_subscripts", &types));
-                }
-                let mut out = vec![b.remove(0).0];
-                let (d, dt) = b.remove(0);
-                out.push(self.coerce(d, &dt, &DataType::Int4, false)?);
-                if let Some((r, rt)) = b.pop() {
-                    out.push(self.coerce(r, &rt, &DataType::Bool, false)?);
-                }
-                Ok((Srf::GenerateSubscripts, out, DataType::Int4))
-            }
-            _ => {
-                if crate::syscat::cat_func(name).is_some() || agg_by_name(name, false, b.len()).is_some() {
-                    pg_err!(code::FEATURE_NOT_SUPPORTED, "function {name} in FROM is not implemented yet")
-                } else {
-                    Err(func_not_exist(name, &types))
-                }
-            }
+            let Some(want) = DataType::from_oid(*d) else { return Err(func_not_implemented(name, &oids, &m)) };
+            out.push(if want.oid() == t.oid() { e } else { self.coerce(e, &t, &want, false)? });
         }
+        Ok((srf, out, ty))
     }
 
     /// Catalog and array functions (syscat::CatFunc).
@@ -1567,6 +1541,9 @@ impl<'a> Binder<'a> {
         }
         let mut declared = m.true_typeids.clone();
         let expected = pgcat::parse_coerce::enforce_generic_type_consistency(&oids, &mut declared, m.proc.ret, false)?;
+        if let Some(r) = self.call_builtin(display, &oids, &m, &declared, expected, &mut bound)? {
+            return Ok(r);
+        }
         let (e, ty) = self.bind_scalar_func(name, display, bound).map_err(|e| {
             if e.sqlstate == code::UNDEFINED_FUNCTION || e.sqlstate == code::AMBIGUOUS_FUNCTION { func_not_implemented(display, &oids, &m) } else { e }
         })?;
@@ -1584,14 +1561,79 @@ impl<'a> Binder<'a> {
         Ok((e, ty))
     }
 
+    /// Build a resolved call from the pg_proc row: inline a SQL-language
+    /// function's body, or dispatch an internal one by prosrc through the
+    /// built-in table (fmgr). None leaves the call to the remaining
+    /// hand-written builders.
+    fn call_builtin(
+        &mut self,
+        display: &str,
+        oids: &[u32],
+        m: &pgcat::parse_func::FuncMatch,
+        declared: &[u32],
+        expected: u32,
+        bound: &mut Vec<Typed>,
+    ) -> PgResult<Option<Typed>> {
+        let proc = m.proc;
+        let builtin = if proc.lang == 'i' { crate::fmgr::lookup(proc.src) } else { None };
+        if proc.lang == 's' && proc.sql_body.is_none() {
+            return Err(func_not_implemented(display, oids, m));
+        }
+        if proc.lang != 's' && builtin.is_none() {
+            return Ok(None);
+        }
+        let Some(ret) = DataType::from_oid(expected) else { return Err(func_not_implemented(display, oids, m)) };
+        // default arguments: the literals of proargdefaults, typed as their
+        // parameters
+        let mut args: Vec<Typed> = std::mem::take(bound);
+        for lit in &m.argdefaults {
+            args.push(match lit {
+                Some(s) => (BExpr::Const(Datum::Text(s.to_string())), DataType::Unknown),
+                None => (BExpr::Const(Datum::Null), DataType::Unknown),
+            });
+        }
+        // make_fn_arguments(): coerce to the declared types (polymorphic and
+        // "any" parameters keep the argument's type)
+        let mode = builtin.map(|b| b.args).unwrap_or(crate::fmgr::ArgMode::Declared);
+        let mut out: Vec<Typed> = Vec::new();
+        for (i, (b, t)) in args.into_iter().enumerate() {
+            let d = declared.get(i).copied().unwrap_or(0);
+            if mode == crate::fmgr::ArgMode::Text {
+                let b = if t == DataType::Unknown { self.coerce(b, &t, &DataType::Text, false)? } else { self.coerce_to_text(b, &t)? };
+                out.push((b, DataType::Text));
+                continue;
+            }
+            if pgcat::parse_coerce::is_polymorphic_type(d) || d == pgcat::ANYOID {
+                out.push((b, t));
+                continue;
+            }
+            match DataType::from_oid(d) {
+                None => return Err(func_not_implemented(display, oids, m)),
+                Some(want) if want.oid() != t.oid() => {
+                    let want = if let DataType::Char(_) = want { DataType::Text } else { want };
+                    out.push((self.coerce(b, &t, &want, false)?, want));
+                }
+                Some(_) => out.push((b, t)),
+            }
+        }
+        if proc.lang == 's' {
+            // inline_function(): substitute the arguments into the body
+            let body = crate::parser::parse_expr(proc.sql_body.unwrap())?;
+            self.inline_args.push(out);
+            let r = self.bind_expr(&body);
+            self.inline_args.pop();
+            let (e, t) = r?;
+            let e = if t.oid() != ret.oid() { self.coerce(e, &t, &ret, false)? } else { e };
+            return Ok(Some((e, ret)));
+        }
+        let func = builtin.unwrap().func;
+        Ok(Some((BExpr::Func { func, args: out.into_iter().map(|(b, _)| b).collect(), ty: ret.clone() }, ret)))
+    }
+
     /// The hand-written builders for the scalar functions rustyelephant
     /// implements (to be replaced by prosrc dispatch).
     fn bind_scalar_func(&mut self, name: &str, display: &str, mut bound: Vec<Typed>) -> PgResult<Typed> {
         use ScalarFunc as F;
-        let text = DataType::Text;
-        let int4 = DataType::Int4;
-        let f8 = DataType::Float8;
-        let num = DataType::Numeric(None);
 
         if crate::syscat::cat_func(name).is_some() {
             if let Some(r) = self.bind_cat_func(name, display, bound.clone())? {
@@ -1616,69 +1658,9 @@ impl<'a> Binder<'a> {
 
         // (function, argument types (None = any), variadic last, result type)
         let sig: Option<(F, Vec<DataType>, DataType)> = match (name, bound.len()) {
-            ("lower", 1) => Some((F::Lower, vec![text.clone()], text.clone())),
-            ("upper", 1) => Some((F::Upper, vec![text.clone()], text.clone())),
-            ("initcap", 1) => Some((F::InitCap, vec![text.clone()], text.clone())),
-            ("length" | "char_length" | "character_length", 1) => Some((F::Length, vec![text.clone()], int4.clone())),
-            ("reverse", 1) => Some((F::Reverse, vec![text.clone()], text.clone())),
-            ("md5", 1) => Some((F::Md5, vec![text.clone()], text.clone())),
-            ("ascii", 1) => Some((F::Ascii, vec![text.clone()], int4.clone())),
-            ("chr", 1) => Some((F::Chr, vec![int4.clone()], text.clone())),
-            ("btrim", 1 | 2) => Some((F::Btrim, vec![text.clone(); bound.len()], text.clone())),
-            ("ltrim", 1 | 2) => Some((F::Ltrim, vec![text.clone(); bound.len()], text.clone())),
-            ("rtrim", 1 | 2) => Some((F::Rtrim, vec![text.clone(); bound.len()], text.clone())),
-            ("substr" | "substring", 2) => Some((F::Substr, vec![text.clone(), int4.clone()], text.clone())),
-            ("substr" | "substring", 3) => Some((F::Substr, vec![text.clone(), int4.clone(), int4.clone()], text.clone())),
-            ("replace", 3) => Some((F::Replace, vec![text.clone(); 3], text.clone())),
-            ("strpos", 2) => Some((F::Strpos, vec![text.clone(); 2], int4.clone())),
-            ("left", 2) => Some((F::Left, vec![text.clone(), int4.clone()], text.clone())),
-            ("right", 2) => Some((F::Right, vec![text.clone(), int4.clone()], text.clone())),
-            ("repeat", 2) => Some((F::Repeat, vec![text.clone(), int4.clone()], text.clone())),
-            ("lpad", 2) => Some((F::Lpad, vec![text.clone(), int4.clone()], text.clone())),
-            ("lpad", 3) => Some((F::Lpad, vec![text.clone(), int4.clone(), text.clone()], text.clone())),
-            ("rpad", 2) => Some((F::Rpad, vec![text.clone(), int4.clone()], text.clone())),
-            ("rpad", 3) => Some((F::Rpad, vec![text.clone(), int4.clone(), text.clone()], text.clone())),
-            ("split_part", 3) => Some((F::SplitPart, vec![text.clone(), text.clone(), int4.clone()], text.clone())),
-            // numeric variants win for numeric input; float8 is preferred otherwise
-            ("round" | "trunc" | "floor" | "ceil" | "ceiling" | "sign", 1) => {
-                let t = if types[0].is_decimal() { num.clone() } else { f8.clone() };
-                let f = match name {
-                    "round" => F::Round,
-                    "trunc" => F::Trunc,
-                    "floor" => F::Floor,
-                    "sign" => F::Sign,
-                    _ => F::Ceil,
-                };
-                Some((f, vec![t.clone()], t))
-            }
-            ("round", 2) => Some((F::Round, vec![num.clone(), int4.clone()], num.clone())),
-            ("trunc", 2) => Some((F::Trunc, vec![num.clone(), int4.clone()], num.clone())),
-            ("sqrt", 1) => Some((F::Sqrt, vec![f8.clone()], f8.clone())),
-            ("exp", 1) => Some((F::Exp, vec![f8.clone()], f8.clone())),
-            ("ln", 1) => Some((F::Ln, vec![f8.clone()], f8.clone())),
-            ("log" | "log10", 1) => Some((F::Log10, vec![f8.clone()], f8.clone())),
-            ("power" | "pow", 2) => Some((F::Power, vec![f8.clone(), f8.clone()], f8.clone())),
-            ("random", 0) => Some((F::Random, vec![], f8.clone())),
-            ("pi", 0) => Some((F::Pi, vec![], f8.clone())),
-            ("version", 0) => Some((F::Version, vec![], text.clone())),
-            ("current_user" | "session_user" | "user", 0) => Some((F::CurrentUser, vec![], DataType::Name)),
-            ("current_database" | "current_catalog", 0) => Some((F::CurrentDatabase, vec![], DataType::Name)),
-            ("current_schema", 0) => Some((F::CurrentSchema, vec![], DataType::Name)),
-            ("abs", 1) => {
-                let t = if types[0] == DataType::Unknown { f8.clone() } else { types[0].clone() };
-                if !t.is_numeric() {
-                    return Err(func_not_exist(name, &types));
-                }
-                Some((F::Abs, vec![t.clone()], t))
-            }
-            ("mod", 2) => {
-                let t = select_common_type(&types, "mod").map_err(|_| func_not_exist(name, &types))?;
-                let t = if t == DataType::Unknown || t == DataType::Text { int4.clone() } else { t };
-                if !t.is_integer() {
-                    return Err(func_not_exist(name, &types));
-                }
-                Some((F::Mod, vec![t.clone(), t.clone()], t))
-            }
+            // SQLValueFunctions of the grammar (CURRENT_USER, CURRENT_CATALOG, ...)
+            ("current_user" | "session_user" | "user" | "current_role", 0) => Some((F::CurrentUser, vec![], DataType::Name)),
+            ("current_catalog", 0) => Some((F::CurrentDatabase, vec![], DataType::Name)),
             ("coalesce" | "greatest" | "least", n) if n >= 1 => {
                 let t = select_common_type(&types, &name.to_uppercase())?;
                 let f = match name {
@@ -1692,8 +1674,6 @@ impl<'a> Binder<'a> {
                 let t = select_common_type(&types, "NULLIF")?;
                 Some((F::NullIf, vec![t.clone(), t.clone()], t))
             }
-            ("concat", n) if n >= 1 => Some((F::Concat, vec![DataType::Text; n], text.clone())),
-            ("concat_ws", n) if n >= 2 => Some((F::ConcatWs, vec![DataType::Text; n], text.clone())),
             _ => None,
         };
         let Some((func, arg_types, ty)) = sig else {
@@ -1897,49 +1877,50 @@ impl<'a> Binder<'a> {
             return Err(e);
         }
         let types: Vec<DataType> = bound.iter().map(|(_, t)| t.clone()).collect();
-        let arg_type = types.first().cloned().unwrap_or(DataType::Int8);
-        let (result_type, want): (DataType, Vec<DataType>) = match func {
-            AggFunc::CountStar => (DataType::Int8, vec![]),
-            AggFunc::Count => (DataType::Int8, vec![if arg_type == DataType::Unknown { DataType::Text } else { arg_type.clone() }]),
-            // int2/int4 -> int8; int8/numeric -> numeric; float -> float8 (as in pg_aggregate)
-            AggFunc::Sum => match &arg_type {
-                DataType::Int2 | DataType::Int4 => (DataType::Int8, vec![arg_type.clone()]),
-                DataType::Int8 | DataType::Numeric(_) => (DataType::Numeric(None), vec![arg_type.clone()]),
-                DataType::Float4 | DataType::Float8 | DataType::Unknown => (DataType::Float8, vec![DataType::Float8]),
-                DataType::Interval => (DataType::Interval, vec![DataType::Interval]),
-                _ => return Err(func_not_exist(name, &types)),
-            },
-            AggFunc::Avg => match &arg_type {
-                DataType::Interval => (DataType::Interval, vec![DataType::Interval]),
-                t if t.is_integer() || t.is_decimal() => (DataType::Numeric(None), vec![arg_type.clone()]),
-                DataType::Float4 | DataType::Float8 | DataType::Unknown => (DataType::Float8, vec![DataType::Float8]),
-                _ => return Err(func_not_exist(name, &types)),
-            },
-            AggFunc::Min | AggFunc::Max => {
-                let t = if arg_type == DataType::Unknown { DataType::Text } else { arg_type.clone() };
-                (t.clone(), vec![t])
-            }
-            AggFunc::BoolAnd | AggFunc::BoolOr => {
-                if !(arg_type == DataType::Bool || arg_type == DataType::Unknown) {
-                    return Err(func_not_exist(name, &types));
+        // func_get_detail(): the pg_aggregate entry decides the argument and
+        // result types (count(*) is count())
+        use pgcat::parse_func::{FuncDetail, func_get_detail, func_lookup_error};
+        let qualified = name.to_string();
+        let oids: Vec<u32> = types.iter().map(|t| t.oid()).collect();
+        let m = match func_get_detail(&qualified, &oids, false, true, true)? {
+            FuncDetail::Found(m) if m.proc.kind == 'a' => m,
+            d @ (FuncDetail::NotFound { .. } | FuncDetail::Multiple) => return Err(func_lookup_error(&qualified, &oids, &d)),
+            _ => return Err(func_not_exist(&qualified, &types)),
+        };
+        let mut declared = m.true_typeids.clone();
+        let expected = pgcat::parse_coerce::enforce_generic_type_consistency(&oids, &mut declared, m.proc.ret, false)?;
+        let not_impl = || func_not_implemented(&qualified, &oids, &m);
+        let Some(result_type) = DataType::from_oid(expected) else { return Err(not_impl()) };
+        let mut want = Vec::new();
+        for (i, t) in types.iter().enumerate() {
+            let d = declared[i];
+            let w = if d == pgcat::ANYOID || pgcat::parse_coerce::is_polymorphic_type(d) {
+                // "any" and polymorphic parameters keep the argument's type
+                if *t == DataType::Unknown { DataType::Text } else { t.clone() }
+            } else {
+                match DataType::from_oid(d) {
+                    Some(w) if w.oid() == t.oid() => t.clone(),
+                    Some(DataType::Char(_)) => DataType::Text,
+                    Some(w) => w,
+                    None => return Err(not_impl()),
                 }
-                (DataType::Bool, vec![DataType::Bool])
-            }
-            AggFunc::StringAgg => {
-                if !types.iter().all(|t| t.is_string() || *t == DataType::Unknown) {
-                    return Err(func_not_exist(name, &types));
-                }
-                (DataType::Text, vec![DataType::Text, DataType::Text])
-            }
-            AggFunc::ArrayAgg => {
-                let t = match &arg_type {
-                    DataType::Unknown => DataType::Text,
-                    DataType::Int2Vector | DataType::OidVector => return pg_err!(code::FEATURE_NOT_SUPPORTED, "array_agg of arrays is not implemented yet"),
-                    t if t.is_array() => return pg_err!(code::FEATURE_NOT_SUPPORTED, "array_agg of arrays is not implemented yet"),
-                    t => t.clone(),
-                };
-                (DataType::Array(Box::new(t.clone())), vec![t])
-            }
+            };
+            want.push(w);
+        }
+        // aggregates whose transition functions are implemented (nodeAgg.c
+        // with pg_aggregate is not ported yet)
+        let implemented = match m.proc.src {
+            _ if func == AggFunc::ArrayAgg => !want[0].is_array(),
+            _ if func == AggFunc::StringAgg => want[0] == DataType::Text,
+            _ => true,
+        };
+        if !implemented {
+            return Err(not_impl());
+        }
+        let result_type = match (&result_type, want.first()) {
+            // min/max(char(n)) keep the typmod, as the argument does
+            (DataType::Char(_), Some(w @ DataType::Char(_))) => w.clone(),
+            _ => result_type,
         };
         let mut out = Vec::new();
         for ((b, t), w) in bound.into_iter().zip(want.iter()) {

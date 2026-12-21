@@ -186,6 +186,45 @@ casts = with_defaults("pg_cast", parse_dat("pg_cast"))
 aggs = with_defaults("pg_aggregate", parse_dat("pg_aggregate"))
 ranges = with_defaults("pg_range", parse_dat("pg_range"))
 
+# SQL-language built-ins whose bodies are in system_functions.sql
+# ("CREATE OR REPLACE FUNCTION f(args) ... RETURN expr;"); multi-statement
+# BEGIN ATOMIC bodies are not taken.
+SQL_TYPE = {
+    "integer": "int4", "int": "int4", "bigint": "int8", "smallint": "int2", "real": "float4",
+    "double precision": "float8", "boolean": "bool", "character varying": "varchar",
+    "character": "bpchar", "char": "bpchar", "decimal": "numeric", "bit varying": "varbit",
+    "timestamp with time zone": "timestamptz", "timestamp without time zone": "timestamp",
+    "time with time zone": "timetz", "time without time zone": "time",
+}
+
+
+def sql_arg_type(arg):
+    arg = re.sub(r"\s+DEFAULT\s+.*$", "", arg.strip(), flags=re.S | re.I)
+    words = arg.split()
+    if words and words[0].upper() in ("IN", "OUT", "INOUT", "VARIADIC"):
+        words = words[1:]
+    for cand in (" ".join(words), " ".join(words[1:])):
+        t = SQL_TYPE.get(cand, cand)
+        if t.endswith("[]") and "_" + t[:-2] in type_oid:
+            return type_oid["_" + t[:-2]]
+        if t in type_oid:
+            return type_oid[t]
+    return None
+
+
+sql_bodies = {}
+sysfuncs = open(os.path.join(SRC, "src/backend/catalog/system_functions.sql")).read()
+for m in re.finditer(r'CREATE OR REPLACE FUNCTION\s+(?:pg_catalog\.)?"?(\w+)"?\s*\((.*?)\)\s*\n\s*RETURNS(.*?);\n', sysfuncs, re.S):
+    name, args, rest = m.group(1), m.group(2), m.group(3)
+    body = re.search(r"\nRETURN (.*)$", rest, re.S)
+    if not body:
+        continue
+    argtys = [sql_arg_type(a) for a in args.split(",")] if args.strip() else []
+    if None in argtys:
+        continue
+    sql_bodies[(name, tuple(argtys))] = " ".join(body.group(1).split())
+
+
 
 def text_array(v):
     """array_in for a one-dimensional cstring[] literal: elements, None = NULL"""
@@ -247,12 +286,21 @@ for p in sorted(procs, key=lambda p: int(p["oid"])):
     # InsertOneProargdefaultsValue (bootstrap.c): pronargdefaults is the
     # number of proargdefaults entries
     defs = text_array(p.get("proargdefaults"))
+    lang = (p.get("prolang") or "internal")
+    body = None
+    if lang == "sql":
+        src = p.get("prosrc") or ""
+        if src.lower().startswith("select "):
+            body = src[7:]
+        else:
+            body = sql_bodies.get((p["proname"], tuple(args)))
     print(
         f"    PgProc {{ oid: {p['oid']}, name: {rs_str(p['proname'])}, args: &{args}, ret: {toid(p['prorettype'])}, "
         f"retset: {b(p['proretset'])}, strict: {b(p['proisstrict'])}, volatile: {ch(p['provolatile'])}, kind: {ch(p['prokind'])}, "
         f"variadic: {toid(p['provariadic'])}, nargdefaults: {len(defs)}, "
         f"defaults: &[{', '.join('None' if d is None else 'Some(' + rs_str(d) + ')' for d in defs)}], "
-        f"src: {rs_str(p.get('prosrc') or p['proname'])} }},"
+        f"src: {rs_str(p.get('prosrc') or p['proname'])}, lang: {ch(lang[0])}, "
+        f"sql_body: {'None' if body is None else 'Some(' + rs_str(body) + ')'} }},"
     )
 print("];")
 print()

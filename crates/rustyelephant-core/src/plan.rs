@@ -72,6 +72,8 @@ pub enum ScalarFunc {
     Exp,
     Ln,
     Log10,
+    /// log(base, x) on numeric
+    Log,
     Mod,
     Sign,
     Greatest,

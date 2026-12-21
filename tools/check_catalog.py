@@ -50,11 +50,11 @@ report(
 )
 report(
     "pg_proc",
-    {(str(o), f'"{n}"', "&[" + ", ".join(str(x) for x in a) + "]", str(r), bl(rs), bl(s), ch(v), ch(k), str(var), str(nd))
-     for o, n, a, r, rs, s, v, k, var, nd in c.execute(
+    {(str(o), f'"{n}"', "&[" + ", ".join(str(x) for x in a) + "]", str(r), bl(rs), bl(s), ch(v), ch(k), str(var), str(nd), ch(lang[0]))
+     for o, n, a, r, rs, s, v, k, var, nd, lang in c.execute(
          "select oid::int, proname, array(select x::int from unnest(proargtypes) x), prorettype::int, proretset,"
-         " proisstrict, provolatile, prokind, provariadic::int, pronargdefaults from pg_proc where oid < 10000")},
-    {(p["oid"], p["name"], p["args"], p["ret"], p["retset"], p["strict"], p["volatile"], p["kind"], p["variadic"], p["nargdefaults"]) for p in rows("PgProc")},
+         " proisstrict, provolatile, prokind, provariadic::int, pronargdefaults, (select lanname from pg_language l where l.oid = prolang) from pg_proc where oid < 10000")},
+    {(p["oid"], p["name"], p["args"], p["ret"], p["retset"], p["strict"], p["volatile"], p["kind"], p["variadic"], p["nargdefaults"], p["lang"]) for p in rows("PgProc")},
 )
 report(
     "pg_operator",
