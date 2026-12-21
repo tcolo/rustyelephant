@@ -32,10 +32,11 @@ SELECT table_catalog, table_schema, table_name, table_type, is_insertable_into F
 SELECT column_name, ordinal_position, column_default, is_nullable, data_type, character_maximum_length, numeric_precision, numeric_precision_radix, numeric_scale, datetime_precision, udt_name FROM information_schema.columns WHERE table_name = 'tst_a' ORDER BY ordinal_position;
 SELECT constraint_name, table_name, constraint_type, is_deferrable FROM information_schema.table_constraints WHERE table_name LIKE 'tst%' AND constraint_type <> 'CHECK' ORDER BY 1;
 SELECT constraint_name, table_name, column_name, ordinal_position FROM information_schema.key_column_usage WHERE table_name LIKE 'tst%' ORDER BY 1, 4;
-SELECT schema_name FROM information_schema.schemata ORDER BY 1;
+-- temporary-table schemas (pg_temp_N) depend on the reference server's history
+SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT LIKE 'pg\_%temp\_%' ORDER BY 1;
 SELECT sequence_name, data_type, start_value, increment FROM information_schema.sequences WHERE sequence_name LIKE 'tst%';
 -- catalog contents that do not depend on objects
-SELECT nspname FROM pg_namespace ORDER BY 1;
+SELECT nspname FROM pg_namespace WHERE nspname NOT LIKE 'pg\_%temp\_%' ORDER BY 1;
 SELECT typname, typlen, typbyval, typcategory, typdelim, typarray::regtype, typelem FROM pg_type WHERE oid IN (16, 18, 19, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1114, 1184, 1186, 1700, 1007, 1009) ORDER BY oid;
 SELECT oid, typname FROM pg_type WHERE typname IN ('int4', '_int4', 'text', '_text', 'regclass') ORDER BY oid;
 SELECT amname, amtype FROM pg_am WHERE amname = 'btree';

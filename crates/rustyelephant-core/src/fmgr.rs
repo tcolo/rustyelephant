@@ -119,6 +119,12 @@ static TABLE: &[(&str, ScalarFunc, ArgMode)] = &[
     ("float8_timestamptz", F::Dt(DtOp::ToTimestampEpoch), Declared),
     ("to_timestamp", F::Dt(DtOp::ToTimestampFmt), Declared),
     ("to_date", F::Dt(DtOp::ToDate), Declared),
+    ("numeric_to_char", F::Text(TextOp::ToChar(0)), Declared),
+    ("int4_to_char", F::Text(TextOp::ToChar(1)), Declared),
+    ("int8_to_char", F::Text(TextOp::ToChar(2)), Declared),
+    ("float4_to_char", F::Text(TextOp::ToChar(3)), Declared),
+    ("float8_to_char", F::Text(TextOp::ToChar(4)), Declared),
+    ("numeric_to_number", F::Text(TextOp::ToNumber), Declared),
     // varlena.c, oracle_compat.c
     ("lower", F::Lower, Declared),
     ("upper", F::Upper, Declared),

@@ -70,6 +70,7 @@ step.
 | `common/pg_prng.c` and `utils/adt/pseudorandomfuncs.c`: xoroshiro128** with splitmix64 seeding; `random()`, `random_normal()`, `random(min, max)`, `setseed()` | `adt/pg_prng.rs`, `funcs.rs` | done; a seed gives PostgreSQL's exact sequence |
 | `parser/scan.l`: numeric literal rules (`decinteger`, `hexinteger`, `octinteger`, `bininteger`, `numeric`, `real`, fail and junk rules, `process_integer_literal`); `parse_node.c` `make_const` for oversize integers | `lexer.rs` (`scan_number`), `analyze.rs` (`bind_literal`) | done; the parser also accepts generic prefix operators (`~x`) |
 | `utils/adt/varlena.c`: `text_overlay`, `text_substring`'s length rules, `text_to_array` / `text_to_table` (`split_text`), `text_format` (`format()` with positions, widths, `*` widths, `%I`/`%L`, and VARIADIC), `text_starts_with` (`^@`), `textoctetlen`, `to_hex`/`to_bin`/`to_oct`, `unistr`, `replace_text_regexp` and its replacement escapes; `oracle_compat.c` `translate`, `chr`; `misc.c` `parse_ident` | `adt/varlena.rs`, `adt/regexp.rs` | done |
+| `utils/adt/formatting.c`, number half: `parse_format` (NUM keywords, quoted literals), `NUMDesc_prepare` with its errors, `NUM_processor`, `NUM_numpart_to_char`, `NUM_numpart_from_char`, `NUM_eat_non_data_chars`, `int_to_roman`, `roman_to_int`, `get_th`, `numeric_to_char`, `int4_to_char`, `int8_to_char`, `float4_to_char`, `float8_to_char`, `numeric_to_number`; `numeric.c` `numeric_out_sci` | `adt/formatting.rs` | done; the C locale's symbols (as the server's LC_NUMERIC/LC_MONETARY are C); the date/time half of formatting.c is still the older code in `datetime_ops.rs` |
 | `utils/adt/like.c`, `like_match.c`: `MatchText`, `do_like_escape` (`LIKE ... ESCAPE`) | `adt/like.rs` | done; ILIKE lowercases both sides first, as in multibyte databases |
 | `utils/adt/regexp.c`: `parse_re_flags`, `setup_regexp_matches`, `regexp_replace` (all forms), `regexp_count`, `regexp_instr`, `regexp_like`, `regexp_match`, `regexp_matches`, `regexp_split_to_table`/`_array`, `regexp_substr`, `substring(... FROM pattern)`, `similar_escape_internal` (`SIMILAR TO` and `substring(... SIMILAR ...)`) | `adt/regexp.rs` | done |
 | `regex/regc_lex.c` (the whole lexer: `***` directors, embedded options, escapes, brackets, bounds, expanded mode) and the checking parts of `regcomp.c` (`parse`, `parseqatom`, `scannum`, `brackpart`) | `adt/regexp.rs`, which translates the checked pattern for the `regex` crate | done for syntax and error messages; the matching engine itself (`regcomp.c` NFA building, `regexec.c`, `rege_dfa.c`) is not ported, see the deviations below |
@@ -114,7 +115,7 @@ step.
   The AST carries no source locations yet, so errors raised after parsing
   (bad literal input, unknown columns) have no error cursor; syntax and
   lexer errors do. `1..2` reports "." where PostgreSQL's scanner has a
-  ".." token. `to_char` for numbers (`formatting.c`) is not ported yet.
+  ".." token.
   Regular expressions run on the `regex` crate until the Spencer engine in
   `src/backend/regex` is ported: it finds the leftmost-first match where
   PostgreSQL prefers the longest match at the leftmost position

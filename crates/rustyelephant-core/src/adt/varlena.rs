@@ -6,6 +6,7 @@
 
 use crate::error::{PgError, PgResult, code};
 use crate::pg_err;
+use crate::numeric::Numeric;
 use crate::types::{ArrayVal, DataType, Datum};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +33,11 @@ pub enum TextOp {
     ParseIdent,
     LikeEscape,
     Chr,
+    /// formatting.c to_char(number, fmt): 0 numeric, 1 int4, 2 int8,
+    /// 3 float4, 4 float8
+    ToChar(u8),
+    /// formatting.c to_number(text, fmt)
+    ToNumber,
     /// a value's text output (the type output function), as concat() and
     /// format() apply it to their "any" arguments
     Output,
@@ -115,6 +121,21 @@ pub fn call(op: TextOp, a: &[Datum]) -> PgResult<Datum> {
         TextOp::LikeEscape => t(crate::adt::like::like_escape(&text(&a[0]), &text(&a[1]))?),
         TextOp::Chr => t(chr(a[0].as_i64().unwrap_or(0))?.to_string()),
         TextOp::Output => t(text(&a[0])),
+        TextOp::ToChar(kind) => {
+            use crate::adt::formatting::ToCharArg as A;
+            let v = match kind {
+                0 => A::Numeric(a[0].as_numeric().unwrap_or_else(Numeric::nan)),
+                1 => A::Int4(a[0].as_i64().unwrap_or(0) as i32),
+                2 => A::Int8(a[0].as_i64().unwrap_or(0)),
+                3 => A::Float4(a[0].as_f64().unwrap_or(f64::NAN) as f32),
+                _ => A::Float8(a[0].as_f64().unwrap_or(f64::NAN)),
+            };
+            t(crate::adt::formatting::to_char(v, &text(&a[1]))?)
+        }
+        TextOp::ToNumber => Ok(match crate::adt::formatting::to_number(&text(&a[0]), &text(&a[1]))? {
+            Some(n) => Datum::Numeric(n),
+            None => Datum::Null,
+        }),
         TextOp::TextToArray | TextOp::Format { .. } | TextOp::ConcatVariadic | TextOp::ConcatWsVariadic => unreachable!(),
     }
 }

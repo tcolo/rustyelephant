@@ -199,6 +199,7 @@ PostgreSQL 19. Drivers and ORMs can introspect the database the same way.
   - one-dimensional arrays: literals, `ARRAY[...]`, `ARRAY(subquery)`, subscripts, `op ANY/ALL (array)`, `||`, text and binary wire formats
 - **Functions:** `format_type`, `pg_get_expr`, `pg_get_indexdef`, `pg_get_constraintdef`, `pg_get_userbyid`, `pg_table_is_visible`, `pg_get_serial_sequence`, `to_regclass`, `current_schemas`, `quote_ident`, `array_to_string`, `array_upper`, `cardinality` and more. `pg_get_expr` deparses column defaults the way `ruleutils.c` does (`'-1'::integer`, `'x'::character varying`, `(1 + 2)`).
 - **Set-returning functions in FROM:** `generate_series` (integer, numeric and timestamp), `unnest`, `generate_subscripts`, `string_to_table`, `regexp_matches` and `regexp_split_to_table`, with `WITH ORDINALITY` and column aliases.
+- **Number formatting:** `to_char` for numeric, integer and float values and `to_number`, with every picture element (`9`, `0`, `.`, `D`, `,`, `G`, `S`, `MI`, `PL`, `SG`, `PR`, `L`, `RN`, `TH`, `V`, `EEEE`, `FM`, quoted text) and PostgreSQL's picture errors.
 - **Text functions:** `format()`, `string_to_array` / `string_to_table`, `translate`, `starts_with` and `^@`, `overlay`, `to_hex`/`to_bin`/`to_oct`, `unistr`, `parse_ident` and the rest of varlena.c's functions.
 - **Regular expressions:** `~`, `~*`, `!~`, `!~*`, `regexp_replace`, `regexp_match`, `regexp_matches`, `regexp_split_to_table`/`_array`, `regexp_count`, `regexp_instr`, `regexp_substr`, `regexp_like` and `substring(... FROM pattern)`, with PostgreSQL's flags and error messages. Patterns are checked by a port of the regex lexer and run on the `regex` crate (see PORTING.md for the differences).
 - **Other syntax:** `OPERATOR(pg_catalog.op)`, `COLLATE`, and `SHOW TRANSACTION ISOLATION LEVEL`.
@@ -238,7 +239,9 @@ integer input, numeric literals and the int.c functions; `floats.sql` covers
 float input and output, arithmetic errors, the math and trig functions,
 the float aggregates and seeded `random()`; `numerics.sql` covers numeric
 input, typmods, the numeric functions, the integer and numeric statistics
-aggregates and the hash functions; `texts.sql` covers the text functions,
+aggregates and the hash functions; `formatting.sql` runs the to_char/to_number
+queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
+float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their
 errors; `catalog.sql` covers psql's describe commands,
 catalog and information_schema queries, arrays, reg* types and
@@ -261,6 +264,7 @@ defaults, primary keys, indexes, unique constraints) plus an ORM round trip.
 - **Not implemented yet:**
   - types: timetz, multidimensional arrays and array slices, jsonb, bytea (`json` exists only as the result of `json_build_object` / `json_build_array`)
   - CHECK and FOREIGN KEY constraints
+  - session-local temporary tables (`CREATE TEMP TABLE` creates an ordinary table that outlives the session)
   - set-returning functions nested inside select-list expressions, LATERAL
   - WITH/CTEs, window functions, views, sequences as standalone objects, COPY
   - password authentication
