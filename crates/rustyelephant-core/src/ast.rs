@@ -24,7 +24,14 @@ pub enum Statement {
     AlterTable(AlterTableStmt),
     /// ALTER INDEX name RENAME TO new
     AlterIndexRename { name: String, to: String, if_exists: bool },
-    Truncate { names: Vec<String>, cascade: bool },
+    /// TRUNCATE [TABLE] names [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE]
+    Truncate { names: Vec<String>, cascade: bool, restart_identity: bool },
+    /// CREATE SEQUENCE [IF NOT EXISTS] name [options]
+    CreateSequence { name: String, if_not_exists: bool, options: Vec<SeqOption> },
+    /// ALTER SEQUENCE [IF EXISTS] name ...
+    AlterSequence { name: String, if_exists: bool, action: AlterSeqAction },
+    /// DROP SEQUENCE [IF EXISTS] names [CASCADE | RESTRICT]
+    DropSequence { names: Vec<String>, if_exists: bool, cascade: bool },
     Begin,
     /// COMMIT / END [AND [NO] CHAIN]
     Commit { chain: bool },
@@ -270,6 +277,8 @@ pub struct InsertStmt {
     pub columns: Vec<String>,
     pub source: InsertSource,
     pub returning: Vec<SelectItem>,
+    /// OVERRIDING SYSTEM VALUE (Some(true)) / USER VALUE (Some(false))
+    pub overriding: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -321,6 +330,48 @@ pub struct CreateIndexStmt {
     pub if_not_exists: bool,
 }
 
+/// SeqOptElem: an option of CREATE/ALTER SEQUENCE or of an identity
+/// column (the DefElem list of the grammar)
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeqOption {
+    pub kind: SeqOpt,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SeqOpt {
+    As(TypeName),
+    /// NumericOnly arguments as written (ICONST or FCONST, sign included)
+    Cache(String),
+    Cycle(bool),
+    Increment(String),
+    /// None: NO MAXVALUE
+    MaxValue(Option<String>),
+    MinValue(Option<String>),
+    OwnedBy(Vec<String>),
+    SequenceName(Vec<String>),
+    Start(String),
+    /// None: RESTART without a value
+    Restart(Option<String>),
+    Logged,
+    Unlogged,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterSeqAction {
+    Options(Vec<SeqOption>),
+    Rename(String),
+    OwnerTo(String),
+}
+
+/// GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY [ ( options ) ]
+#[derive(Debug, Clone, PartialEq)]
+pub struct IdentitySpec {
+    pub always: bool,
+    pub options: Vec<SeqOption>,
+    pub loc: Loc,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnDef {
     pub name: String,
@@ -336,6 +387,11 @@ pub struct ColumnDef {
     pub unique_name: Option<String>,
     /// serial ... SEQUENCE NAME x (written by ALTER TABLE renames)
     pub seq_name: Option<String>,
+    /// GENERATED ... AS IDENTITY
+    pub identity: Option<IdentitySpec>,
+    /// stored definitions: OWNED SEQUENCE name [OID n] (options), the
+    /// sequence the column owns
+    pub owned_seq: Option<(String, Option<u32>, Vec<SeqOption>)>,
     /// CONSTRAINT name NOT NULL
     pub not_null_name: Option<String>,
     /// column CHECK and REFERENCES constraints (their `columns` hold this
@@ -459,6 +515,12 @@ pub enum AlterAction {
     RenameColumn { from: String, to: String },
     RenameTable { to: String },
     RenameConstraint { from: String, to: String },
+    /// ALTER COLUMN ADD GENERATED ... AS IDENTITY [(options)]
+    AddIdentity { column: String, always: bool, options: Vec<SeqOption> },
+    /// ALTER COLUMN { SET GENERATED ... | SET option | RESTART [WITH n] } ...
+    SetIdentity { column: String, always: Option<bool>, options: Vec<SeqOption> },
+    /// ALTER COLUMN DROP IDENTITY [IF EXISTS]
+    DropIdentity { column: String, if_exists: bool },
 }
 
 impl TypeName {

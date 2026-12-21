@@ -151,6 +151,8 @@ struct Inner {
     waits: HashMap<Oxid, Oxid>,
     wal: Option<WalWriter>,
     seqs: BTreeMap<(TreeId, u16), i64>,
+    /// sequence objects: (last_value, log_cnt, is_called)
+    seq_state: BTreeMap<(TreeId, u16), SeqVal>,
     next_oid: u32,
     pending_drops: Vec<(TreeId, Csn)>,
     chkp: u64,
@@ -300,6 +302,7 @@ impl Storage {
             waits: HashMap::new(),
             wal: None,
             seqs: BTreeMap::new(),
+            seq_state: BTreeMap::new(),
             next_oid: FIRST_NORMAL_OID,
             pending_drops: vec![],
             chkp: 0,
@@ -741,6 +744,26 @@ impl Storage {
         }
     }
 
+    /// The state of a sequence object, if it has one yet.
+    pub fn seq_get(&self, tree: TreeId, col: u16) -> Option<SeqVal> {
+        self.lock().seq_state.get(&(tree, col)).copied()
+    }
+
+    /// Read-modify-write of a sequence's state under the storage lock
+    /// (the buffer lock of nextval_internal()); the new state is logged
+    /// right away, not transactionally.
+    pub fn seq_update<R>(&self, tree: TreeId, col: u16, f: impl FnOnce(Option<SeqVal>) -> PgResult<(SeqVal, R)>) -> PgResult<R> {
+        let mut g = self.lock();
+        let cur = g.seq_state.get(&(tree, col)).copied();
+        let (v, r) = f(cur)?;
+        g.seq_state.insert((tree, col), v);
+        if let Some(w) = g.wal.as_mut() {
+            w.append(&WalRecord::SeqSet { tree, col, last: v.last, log_cnt: v.log_cnt, called: v.called });
+            let _ = w.flush(false);
+        }
+        Ok(r)
+    }
+
     pub fn checkpoint(&self) -> PgResult<()> {
         let mut g = self.lock();
         checkpoint_locked(&mut g)
@@ -750,6 +773,14 @@ impl Storage {
 // ----------------------------------------------------------------------
 // Copy-on-write checkpoint
 // ----------------------------------------------------------------------
+
+/// The data of a sequence relation (FormData_pg_sequence_data)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeqVal {
+    pub last: i64,
+    pub log_cnt: i64,
+    pub called: bool,
+}
 
 const CONTROL_MAGIC: u32 = 0x5245_4354; // "RECT"
 const MAP_MAGIC: u32 = 0x5245_4D50; // "REMP"
@@ -980,6 +1011,15 @@ fn checkpoint_locked(g: &mut Inner) -> PgResult<()> {
     for id in &ids {
         codec::put_u32(&mut c, *id);
     }
+    // sequence objects (absent in control files of older versions)
+    codec::put_u32(&mut c, g.seq_state.len() as u32);
+    for ((t, col), v) in &g.seq_state {
+        codec::put_u32(&mut c, *t);
+        codec::put_u16(&mut c, *col);
+        codec::put_u64(&mut c, v.last as u64);
+        codec::put_u64(&mut c, v.log_cnt as u64);
+        c.push(v.called as u8);
+    }
     write_durable(&dir.join("control"), &with_crc(c))?;
 
     // old image's exclusive blocks are free from now on
@@ -1030,6 +1070,13 @@ fn recover(g: &mut Inner, dir: &Path) -> PgResult<()> {
         Some((chkp, csn, oxid, oid, seqs, ids))
     };
     let (chkp, csn, oxid, oid, seqs, ids) = parse(&mut r).ok_or_else(|| bad("control file"))?;
+    if let Some(n) = r.u32() {
+        for _ in 0..n {
+            let p = (|| Some(((r.u32()?, r.u16()?), SeqVal { last: r.u64()? as i64, log_cnt: r.u64()? as i64, called: r.u8()? != 0 })))();
+            let (k, v) = p.ok_or_else(|| bad("control file"))?;
+            g.seq_state.insert(k, v);
+        }
+    }
     g.chkp = chkp;
     g.last_csn = csn;
     g.next_oxid = oxid;
@@ -1095,6 +1142,10 @@ fn recover(g: &mut Inner, dir: &Path) -> PgResult<()> {
                 *e = (*e).max(value);
             }
             WalRecord::Oid { next } => g.next_oid = g.next_oid.max(next),
+            // records are in the order the states were set
+            WalRecord::SeqSet { tree, col, last, log_cnt, called } => {
+                g.seq_state.insert((tree, col), SeqVal { last, log_cnt, called });
+            }
         }
     }
     let mut w = WalWriter::open(&path, end)?;

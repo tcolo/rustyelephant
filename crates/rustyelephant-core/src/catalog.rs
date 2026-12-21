@@ -15,13 +15,99 @@ pub struct Column {
     pub not_null: bool,
     /// DEFAULT expression (raw, bound at use time like adbin/adsrc)
     pub default: Option<ast::Expr>,
-    /// serial column: default is nextval of this table-local sequence
+    /// serial column: the default is nextval() of the column's own sequence
     pub serial: bool,
-    /// the sequence's name once it no longer follows <table>_<column>_seq
-    pub seq_name: Option<String>,
+    /// identity column: 'a' (GENERATED ALWAYS) or 'd' (BY DEFAULT)
+    pub identity: Option<char>,
+    /// the sequence the column owns (serial, identity or OWNED BY); its
+    /// definition is part of the table's
+    pub seq: Option<OwnedSeq>,
     /// the NOT NULL constraint's name, when given or fixed by a rename
     /// (otherwise <table>_<column>_not_null)
     pub not_null_name: Option<String>,
+}
+
+/// The parameters of a sequence (pg_sequence)
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeqParams {
+    /// smallint, integer or bigint
+    pub ty: DataType,
+    pub start: i64,
+    pub increment: i64,
+    pub max: i64,
+    pub min: i64,
+    pub cache: i64,
+    pub cycle: bool,
+}
+
+impl SeqParams {
+    /// An ascending sequence of type `ty` starting at 1 (serial's)
+    pub fn ascending(ty: DataType) -> Self {
+        let max = match ty {
+            DataType::Int2 => i16::MAX as i64,
+            DataType::Int4 => i32::MAX as i64,
+            _ => i64::MAX,
+        };
+        SeqParams { ty, start: 1, increment: 1, max, min: 1, cache: 1, cycle: false }
+    }
+}
+
+/// A sequence owned by a column
+#[derive(Debug, Clone, PartialEq)]
+pub struct OwnedSeq {
+    pub name: String,
+    /// the sequence's oid; None in definitions written by older versions,
+    /// whose sequence state is kept under (table oid, column index)
+    pub oid: Option<u32>,
+    pub params: SeqParams,
+}
+
+/// The column that owns a sequence (pg_depend deptype 'a', or 'i' for an
+/// identity column)
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeqOwner {
+    pub table: String,
+    pub table_oid: u32,
+    pub column: usize,
+    pub identity: bool,
+}
+
+/// A sequence relation (relkind 'S')
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sequence {
+    pub name: String,
+    pub oid: u32,
+    pub params: SeqParams,
+    /// where the storage keeps its state
+    pub key: (u32, u16),
+    /// the key is an older version's serial counter
+    pub legacy: bool,
+    pub owner: Option<SeqOwner>,
+}
+
+/// oid of a sequence that an older version kept for a serial column
+pub fn legacy_seq_oid(table_oid: u32, attnum: usize) -> u32 {
+    0x5000_0000 | ((table_oid << 6) | attnum as u32)
+}
+
+impl Sequence {
+    /// The sequence owned by column `ci` of `t`
+    pub fn owned(t: &Table, ci: usize) -> Option<Sequence> {
+        let c = &t.columns[ci];
+        let s = c.seq.as_ref()?;
+        let (oid, key, legacy) = match s.oid {
+            Some(o) => (o, (o, 0), false),
+            None => (legacy_seq_oid(t.oid, ci + 1), (t.oid, ci as u16), true),
+        };
+        Some(Sequence {
+            name: s.name.clone(),
+            oid,
+            params: s.params.clone(),
+            key,
+            legacy,
+            owner: Some(SeqOwner { table: t.name.clone(), table_oid: t.oid, column: ci, identity: c.identity.is_some() }),
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +199,8 @@ pub struct Catalog {
     /// relations whose stored definition could not be read; they can
     /// only be dropped
     pub broken: BTreeMap<String, BrokenRel>,
+    /// sequences, standalone and owned by columns
+    pub sequences: BTreeMap<String, Sequence>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -126,7 +214,22 @@ pub struct BrokenRel {
 
 impl Catalog {
     pub fn new() -> Self {
-        Catalog { tables: BTreeMap::new(), broken: BTreeMap::new() }
+        Catalog { tables: BTreeMap::new(), broken: BTreeMap::new(), sequences: BTreeMap::new() }
+    }
+
+    /// Add the sequences that columns own (after the tables are loaded)
+    pub fn add_owned_sequences(&mut self) {
+        for t in self.tables.values() {
+            for ci in 0..t.columns.len() {
+                if let Some(s) = Sequence::owned(t, ci) {
+                    self.sequences.insert(s.name.clone(), s);
+                }
+            }
+        }
+    }
+
+    pub fn sequence_by_oid(&self, oid: u32) -> Option<&Sequence> {
+        self.sequences.values().find(|s| s.oid == oid)
     }
 
     /// The error for a relation that is missing, or whose stored

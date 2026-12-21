@@ -135,8 +135,6 @@ pub fn attrdef_oid(t: &Table, attnum: usize) -> u32 {
     0x7000_0000 | ((t.oid << 6) | attnum as u32)
 }
 
-/// Name of a serial column's sequence: fixed once the table or column is
-/// renamed (as in PostgreSQL), otherwise <table>_<column>_seq.
 /// Name of a column's NOT NULL constraint (PostgreSQL 18+ keeps these in
 /// pg_constraint): given, fixed by a rename, or <table>_<column>_not_null.
 pub fn not_null_name(t: &Table, col: &crate::catalog::Column) -> String {
@@ -153,8 +151,22 @@ pub fn not_null_oid(t: &Table, attnum: usize) -> u32 {
     0x3000_0000 | ((t.oid << 6) | attnum as u32)
 }
 
-pub fn seq_name(t: &Table, col: &crate::catalog::Column) -> String {
-    col.seq_name.clone().unwrap_or_else(|| format!("{}_{}_seq", t.name, col.name))
+/// Name of the sequence a column owns
+pub fn seq_name(col: &crate::catalog::Column) -> String {
+    col.seq.as_ref().map(|s| s.name.clone()).unwrap_or_default()
+}
+
+fn seq_type_oid(ty: &DataType) -> u32 {
+    match ty {
+        DataType::Int2 => 21,
+        DataType::Int4 => 23,
+        _ => 20,
+    }
+}
+
+/// The sequence's data, as the session sees it
+fn seq_data(sess: &SessionInfo, s: &crate::catalog::Sequence) -> Option<crate::storage::SeqVal> {
+    sess.seq.as_ref().map(|ss| crate::sequence::read_state(&ss.db.storage, s))
 }
 
 /// quote_ident() / quote_identifier() (ruleutils.c)
@@ -585,11 +597,9 @@ fn relation_names(cat: &Catalog) -> Vec<(u32, String, u32)> {
         for ix in table_indexes(tb) {
             v.push((ix.oid, ix.name, NS_PUBLIC));
         }
-        for (i, c) in tb.columns.iter().enumerate() {
-            if c.serial {
-                v.push((seq_oid(tb, i + 1), seq_name(tb, c), NS_PUBLIC));
-            }
-        }
+    }
+    for s in cat.sequences.values() {
+        v.push((s.oid, s.name.clone(), NS_PUBLIC));
     }
     for d in RELS {
         v.push((d.oid, d.name.to_string(), nsp_oid(d.schema)));
@@ -631,7 +641,7 @@ pub fn reg_fill(cat: &Catalog, sess: &SessionInfo, kind: RegKind, d: Datum) -> D
 }
 
 /// Strip quotes / fold case of an identifier written as text.
-fn ident_from_text(s: &str) -> String {
+pub(crate) fn ident_from_text(s: &str) -> String {
     let s = s.trim();
     if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
         s[1..s.len() - 1].replace("\"\"", "\"")
@@ -787,7 +797,7 @@ pub fn has_default(c: &crate::catalog::Column) -> bool {
 pub fn default_expr(tb: &Table, attnum: usize, pretty: bool) -> Option<String> {
     let c = &tb.columns[attnum - 1];
     if c.serial {
-        let seq = quote_ident(&seq_name(tb, c));
+        let seq = quote_ident(&seq_name(c));
         return Some(format!("nextval({}::regclass)", quote_literal(&seq)));
     }
     if !has_default(c) {
@@ -877,21 +887,19 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         ("relreplident", t("n")),
                     ]);
                 }
-                for (i, c) in tb.columns.iter().enumerate() {
-                    if c.serial {
-                        push(vec![
-                            ("oid", o(seq_oid(tb, i + 1))),
-                            ("relname", t(seq_name(tb, c))),
-                            ("relnamespace", o(NS_PUBLIC)),
-                            ("relowner", o(ROLE_OID)),
-                            ("relpersistence", t("p")),
-                            ("relkind", t("S")),
-                            ("relnatts", i2(3)),
-                            ("relispopulated", b(true)),
-                            ("relreplident", t("n")),
-                        ]);
-                    }
-                }
+            }
+            for s in cat.sequences.values() {
+                push(vec![
+                    ("oid", o(s.oid)),
+                    ("relname", t(&s.name)),
+                    ("relnamespace", o(NS_PUBLIC)),
+                    ("relowner", o(ROLE_OID)),
+                    ("relpersistence", t("p")),
+                    ("relkind", t("S")),
+                    ("relnatts", i2(3)),
+                    ("relispopulated", b(true)),
+                    ("relreplident", t("n")),
+                ]);
             }
             for d in RELS {
                 push(vec![
@@ -908,7 +916,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
         }
         (PC, "pg_attribute") => {
-            let mut attr = |relid: u32, num: usize, name: &str, ty: &DataType, notnull: bool, hasdef: bool| {
+            let mut attr = |relid: u32, num: usize, name: &str, ty: &DataType, notnull: bool, hasdef: bool, identity: Option<char>| {
                 let (len, byval, align) = type_len(ty);
                 let ty_oid = match ty {
                     DataType::Array(e) => e.array_oid(),
@@ -927,6 +935,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("attstorage", t(type_storage(ty))),
                     ("attnotnull", b(notnull)),
                     ("atthasdef", b(hasdef)),
+                    ("attidentity", t(identity.map(String::from).unwrap_or_default())),
+                    ("attgenerated", t("")),
                     ("attislocal", b(true)),
                     ("attstattarget", i2(-1)),
                     ("attcollation", o(collation_of(ty))),
@@ -935,26 +945,23 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             for tb in cat.tables.values() {
                 for (i, c) in tb.columns.iter().enumerate() {
                     let hasdef = has_default(c);
-                    attr(tb.oid, i + 1, &c.name, &c.ty, c.not_null, hasdef);
+                    attr(tb.oid, i + 1, &c.name, &c.ty, c.not_null, hasdef, c.identity);
                 }
                 for ix in table_indexes(tb) {
                     for (k, c) in ix.columns.iter().enumerate() {
                         let col = &tb.columns[*c];
-                        attr(ix.oid, k + 1, &col.name, &col.ty, false, false);
-                    }
-                }
-                for (i, c) in tb.columns.iter().enumerate() {
-                    if c.serial {
-                        let so = seq_oid(tb, i + 1);
-                        attr(so, 1, "last_value", &DataType::Int8, true, false);
-                        attr(so, 2, "log_cnt", &DataType::Int8, true, false);
-                        attr(so, 3, "is_called", &DataType::Bool, true, false);
+                        attr(ix.oid, k + 1, &col.name, &col.ty, false, false, None);
                     }
                 }
             }
+            for s in cat.sequences.values() {
+                attr(s.oid, 1, "last_value", &DataType::Int8, true, false, None);
+                attr(s.oid, 2, "log_cnt", &DataType::Int8, true, false, None);
+                attr(s.oid, 3, "is_called", &DataType::Bool, true, false, None);
+            }
             for d in RELS {
                 for (i, (n, ty)) in columns(d).iter().enumerate() {
-                    attr(d.oid, i + 1, n, ty, d.kind == 'r', false);
+                    attr(d.oid, i + 1, n, ty, d.kind == 'r', false, None);
                 }
             }
         }
@@ -1133,41 +1140,34 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
         }
         (PC, "pg_sequence") => {
-            for tb in cat.tables.values() {
-                for (i, c) in tb.columns.iter().enumerate() {
-                    if c.serial {
-                        let (ty, max) = match c.ty {
-                            DataType::Int2 => (21, i16::MAX as i64),
-                            DataType::Int8 => (20, i64::MAX),
-                            _ => (23, i32::MAX as i64),
-                        };
-                        push(vec![
-                            ("seqrelid", o(seq_oid(tb, i + 1))),
-                            ("seqtypid", o(ty)),
-                            ("seqstart", Datum::Int8(1)),
-                            ("seqincrement", Datum::Int8(1)),
-                            ("seqmax", Datum::Int8(max)),
-                            ("seqmin", Datum::Int8(1)),
-                            ("seqcache", Datum::Int8(1)),
-                        ]);
-                    }
-                }
+            for s in cat.sequences.values() {
+                let p = &s.params;
+                push(vec![
+                    ("seqrelid", o(s.oid)),
+                    ("seqtypid", o(seq_type_oid(&p.ty))),
+                    ("seqstart", Datum::Int8(p.start)),
+                    ("seqincrement", Datum::Int8(p.increment)),
+                    ("seqmax", Datum::Int8(p.max)),
+                    ("seqmin", Datum::Int8(p.min)),
+                    ("seqcache", Datum::Int8(p.cache)),
+                    ("seqcycle", b(p.cycle)),
+                ]);
             }
         }
         (PC, "pg_depend") => {
-            // a serial column's sequence is owned by the column (deptype 'a')
-            for tb in cat.tables.values() {
-                for (i, c) in tb.columns.iter().enumerate() {
-                    if c.serial {
-                        push(vec![
-                            ("classid", o(1259)),
-                            ("objid", o(seq_oid(tb, i + 1))),
-                            ("refclassid", o(1259)),
-                            ("refobjid", o(tb.oid)),
-                            ("refobjsubid", i4(i as i64 + 1)),
-                            ("deptype", t("a")),
-                        ]);
-                    }
+            // a sequence owned by a column: deptype 'a', or 'i' for an
+            // identity column's
+            for s in cat.sequences.values() {
+                if let Some(ow) = &s.owner {
+                    push(vec![
+                        ("classid", o(1259)),
+                        ("objid", o(s.oid)),
+                        ("objsubid", i4(0)),
+                        ("refclassid", o(1259)),
+                        ("refobjid", o(ow.table_oid)),
+                        ("refobjsubid", i4(ow.column as i64 + 1)),
+                        ("deptype", t(if ow.identity { "i" } else { "a" })),
+                    ]);
                 }
             }
         }
@@ -1269,26 +1269,27 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
         }
         (PC, "pg_sequences") => {
-            for tb in cat.tables.values() {
-                for c in tb.columns.iter().filter(|c| c.serial) {
-                    let (ty, max) = match c.ty {
-                        DataType::Int2 => (21, i16::MAX as i64),
-                        DataType::Int8 => (20, i64::MAX),
-                        _ => (23, i32::MAX as i64),
-                    };
-                    push(vec![
-                        ("schemaname", t("public")),
-                        ("sequencename", t(seq_name(tb, c))),
-                        ("sequenceowner", t(&user)),
-                        ("data_type", Datum::Reg(ty, Some(Arc::from(format_type(ty, None))))),
-                        ("start_value", Datum::Int8(1)),
-                        ("min_value", Datum::Int8(1)),
-                        ("max_value", Datum::Int8(max)),
-                        ("increment_by", Datum::Int8(1)),
-                        ("cache_size", Datum::Int8(1)),
-                        ("last_value", Datum::Null),
-                    ]);
-                }
+            for s in cat.sequences.values() {
+                let p = &s.params;
+                let ty = seq_type_oid(&p.ty);
+                // pg_sequence_last_value(): NULL until the first nextval()
+                let last = match seq_data(sess, s) {
+                    Some(v) if v.called => Datum::Int8(v.last),
+                    _ => Datum::Null,
+                };
+                push(vec![
+                    ("schemaname", t("public")),
+                    ("sequencename", t(&s.name)),
+                    ("sequenceowner", t(&user)),
+                    ("data_type", Datum::Reg(ty, Some(Arc::from(format_type(ty, None))))),
+                    ("start_value", Datum::Int8(p.start)),
+                    ("min_value", Datum::Int8(p.min)),
+                    ("max_value", Datum::Int8(p.max)),
+                    ("increment_by", Datum::Int8(p.increment)),
+                    ("cycle", b(p.cycle)),
+                    ("cache_size", Datum::Int8(p.cache)),
+                    ("last_value", last),
+                ]);
             }
         }
         (IS, "schemata") => {
@@ -1329,7 +1330,23 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         (IS, "columns") => {
             for tb in cat.tables.values() {
                 for (i, c) in tb.columns.iter().enumerate() {
-                    push(info_column(&db, "public", &tb.name, i + 1, &c.name, &c.ty, !c.not_null, default_expr(tb, i + 1, false)));
+                    let mut r = info_column(&db, "public", &tb.name, i + 1, &c.name, &c.ty, !c.not_null, default_expr(tb, i + 1, false));
+                    if let (Some(kind), Some(sq)) = (c.identity, &c.seq) {
+                        let p = &sq.params;
+                        for (k, v) in r.iter_mut() {
+                            *v = match *k {
+                                "is_identity" => yn(true),
+                                "identity_generation" => t(if kind == 'a' { "ALWAYS" } else { "BY DEFAULT" }),
+                                "identity_start" => t(p.start.to_string()),
+                                "identity_increment" => t(p.increment.to_string()),
+                                "identity_maximum" => t(p.max.to_string()),
+                                "identity_minimum" => t(p.min.to_string()),
+                                "identity_cycle" => yn(p.cycle),
+                                _ => continue,
+                            };
+                        }
+                    }
+                    push(r);
                 }
             }
             for d in RELS {
@@ -1531,28 +1548,27 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
         }
         (IS, "sequences") => {
-            for tb in cat.tables.values() {
-                for c in tb.columns.iter().filter(|c| c.serial) {
-                    let (ty, bits, max) = match c.ty {
-                        DataType::Int2 => ("smallint", 16, i16::MAX as i64),
-                        DataType::Int8 => ("bigint", 64, i64::MAX),
-                        _ => ("integer", 32, i32::MAX as i64),
-                    };
-                    push(vec![
-                        ("sequence_catalog", t(&db)),
-                        ("sequence_schema", t("public")),
-                        ("sequence_name", t(seq_name(tb, c))),
-                        ("data_type", t(ty)),
-                        ("numeric_precision", i4(bits)),
-                        ("numeric_precision_radix", i4(2)),
-                        ("numeric_scale", i4(0)),
-                        ("start_value", t("1")),
-                        ("minimum_value", t("1")),
-                        ("maximum_value", t(max.to_string())),
-                        ("increment", t("1")),
-                        ("cycle_option", yn(false)),
-                    ]);
-                }
+            for s in cat.sequences.values() {
+                let p = &s.params;
+                let bits = match p.ty {
+                    DataType::Int2 => 16,
+                    DataType::Int4 => 32,
+                    _ => 64,
+                };
+                push(vec![
+                    ("sequence_catalog", t(&db)),
+                    ("sequence_schema", t("public")),
+                    ("sequence_name", t(&s.name)),
+                    ("data_type", t(crate::sequence::type_name(&p.ty))),
+                    ("numeric_precision", i4(bits)),
+                    ("numeric_precision_radix", i4(2)),
+                    ("numeric_scale", i4(0)),
+                    ("start_value", t(p.start.to_string())),
+                    ("minimum_value", t(p.min.to_string())),
+                    ("maximum_value", t(p.max.to_string())),
+                    ("increment", t(p.increment.to_string())),
+                    ("cycle_option", yn(p.cycle)),
+                ]);
             }
         }
         // empty in this server: no comments, policies, publications,
@@ -1695,6 +1711,11 @@ pub enum CatFunc {
     JsonBuildObject,
     JsonBuildArray,
     CurrentSetting,
+    /// sequence.c
+    NextVal,
+    CurrVal,
+    SetVal,
+    LastVal,
 }
 
 fn arr(d: &Datum) -> Option<&ArrayVal> {
@@ -1792,8 +1813,19 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                 .iter()
                 .find(|c| c.name == cname)
                 .ok_or_else(|| PgError::new(code::UNDEFINED_COLUMN, format!("column \"{cname}\" of relation \"{tname}\" does not exist")))?;
-            if c.serial { t(format!("public.{}", quote_ident(&seq_name(tb, c)))) } else { Datum::Null }
+            match &c.seq {
+                Some(s) => t(format!("public.{}", quote_ident(&s.name))),
+                None => Datum::Null,
+            }
         }
+        F::NextVal => Datum::Int8(crate::sequence::nextval(sess, crate::sequence::by_oid(cat, oid_arg(0))?)?),
+        F::CurrVal => Datum::Int8(crate::sequence::currval(sess, crate::sequence::by_oid(cat, oid_arg(0))?)?),
+        F::SetVal => {
+            let v = args[1].as_i64().unwrap_or(0);
+            let called = args.get(2).map_or(true, |d| *d == Datum::Bool(true));
+            Datum::Int8(crate::sequence::setval(sess, crate::sequence::by_oid(cat, oid_arg(0))?, v, called)?)
+        }
+        F::LastVal => Datum::Int8(crate::sequence::lastval(sess, cat)?),
         F::EncodingToChar => t(match args[0].as_i64() {
             Some(0) => "SQL_ASCII",
             Some(6) => "UTF8",
@@ -2058,9 +2090,9 @@ mod tests {
             name: "customers".into(),
             oid: 16390,
             columns: vec![
-                Column { name: "id".into(), ty: DataType::Int4, not_null: true, default: None, serial: true, seq_name: None, not_null_name: None },
-                Column { name: "email".into(), ty: DataType::Varchar(Some(100)), not_null: true, default: None, serial: false, seq_name: None, not_null_name: None },
-                Column { name: "score".into(), ty: DataType::Numeric(Some((8, 2))), not_null: false, default: Some(ast::Expr::Literal(ast::Literal::Integer("0".into()), ast::Loc::NONE)), serial: false, seq_name: None, not_null_name: None },
+                Column { name: "id".into(), ty: DataType::Int4, not_null: true, default: None, serial: true, identity: None, seq: Some(crate::catalog::OwnedSeq { name: "customers_id_seq".into(), oid: None, params: crate::catalog::SeqParams::ascending(DataType::Int4) }), not_null_name: None },
+                Column { name: "email".into(), ty: DataType::Varchar(Some(100)), not_null: true, default: None, serial: false, identity: None, seq: None, not_null_name: None },
+                Column { name: "score".into(), ty: DataType::Numeric(Some((8, 2))), not_null: false, default: Some(ast::Expr::Literal(ast::Literal::Integer("0".into()), ast::Loc::NONE)), serial: false, identity: None, seq: None, not_null_name: None },
             ],
             unique: vec![
                 UniqueConstraint { name: "customers_pkey".into(), columns: vec![0], primary: true },
@@ -2071,6 +2103,7 @@ mod tests {
             fkeys: vec![],
         };
         cat.tables.insert(tb.name.clone(), tb);
+        cat.add_owned_sequences();
         cat
     }
 

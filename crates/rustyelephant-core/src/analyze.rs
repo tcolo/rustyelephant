@@ -98,6 +98,8 @@ pub struct SessionInfo {
     /// the session's random() generator (pseudorandomfuncs.c's prng_state),
     /// seeded on first use unless setseed() was called
     pub prng: std::sync::Arc<std::sync::Mutex<Option<crate::adt::pg_prng::PgPrngState>>>,
+    /// the session's sequence state (currval/lastval) and storage access
+    pub seq: Option<std::sync::Arc<crate::sequence::SeqSession>>,
 }
 
 pub struct Binder<'a> {
@@ -797,6 +799,22 @@ impl<'a> Binder<'a> {
                 // parserOpenTable(): at the RangeVar
                 if name.contains('.') {
                     return Err(errpos(PgError::new(code::UNDEFINED_TABLE, format!("relation \"{name}\" does not exist")), loc.get()));
+                }
+                // a sequence reads as its one data row
+                if let Some(s) = self.catalog.sequences.get(name) {
+                    let cols = [("last_value", DataType::Int8), ("log_cnt", DataType::Int8), ("is_called", DataType::Bool)];
+                    let mut ent = RangeEntry {
+                        alias: alias.clone().unwrap_or_else(|| name.clone()),
+                        table_oid: Some(s.oid),
+                        cols: cols.iter().enumerate().map(|(i, (n, ty))| ScopeCol { name: n.to_string(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) }).collect(),
+                        offset: 0,
+                    };
+                    apply_col_aliases(&mut ent, col_aliases)?;
+                    let row = match &self.session.seq {
+                        Some(ss) => crate::sequence::data_row(&ss.db.storage, s),
+                        None => vec![Datum::Int8(s.params.start), Datum::Int8(0), Datum::Bool(false)],
+                    };
+                    return Ok((Plan::Values { rows: vec![row] }, vec![ent], 3));
                 }
                 let hidden = self.hidden_ctes.contains(name);
                 let t = self.lookup_table(name).map_err(|e| {
@@ -1708,7 +1726,9 @@ pub fn sole_literal_child(e: &Expr) -> Option<usize> {
 /// Errors of a datatype's input function (as opposed to a length coercion
 /// applied afterwards, which reports no position).
 pub fn is_input_error(e: &PgError) -> bool {
-    matches!(e.sqlstate, "22P02" | "22007" | "22008" | "22003" | "22015" | "22009") && !e.message.starts_with("numeric field overflow")
+    // 42P01: regclassin() of a missing relation
+    (matches!(e.sqlstate, "22P02" | "22007" | "22008" | "22003" | "22015" | "22009") && !e.message.starts_with("numeric field overflow"))
+        || (e.sqlstate == "42P01" && e.message.starts_with("relation \""))
 }
 
 pub fn own_location(e: &Expr) -> Option<usize> {

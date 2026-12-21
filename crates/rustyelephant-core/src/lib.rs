@@ -17,6 +17,7 @@ pub mod exec;
 pub mod fmgr;
 pub mod funcs;
 pub mod scan;
+pub mod sequence;
 pub mod node_agg;
 pub mod node_window;
 pub mod nodes;

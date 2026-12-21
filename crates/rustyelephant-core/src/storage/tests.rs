@@ -181,6 +181,9 @@ fn recovery_from_wal_without_checkpoint() {
         std::mem::forget(w);
         assert_eq!(s.nextval(200, 0), 1);
         assert_eq!(s.nextval(200, 0), 2);
+        // sequence objects: the last state set wins, also when it goes down
+        s.seq_update(300, 0, |_| Ok((SeqVal { last: 50, log_cnt: 32, called: true }, ()))).unwrap();
+        s.seq_update(300, 0, |cur| Ok((SeqVal { last: cur.unwrap().last - 40, log_cnt: 0, called: false }, ()))).unwrap();
         // simulated crash: no checkpoint, no clean shutdown
     }
     let s = Storage::open(Some(&dir), Options::default()).unwrap();
@@ -191,6 +194,11 @@ fn recovery_from_wal_without_checkpoint() {
     assert_eq!(v.iter().find(|(i, _)| *i == 4).unwrap().1, "changed");
     s.commit(r).unwrap();
     assert_eq!(s.nextval(200, 0), 3, "sequence survives a crash");
+    assert_eq!(s.seq_get(300, 0), Some(SeqVal { last: 10, log_cnt: 0, called: false }), "sequence state survives a crash");
+    s.checkpoint().unwrap();
+    drop(s);
+    let s = Storage::open(Some(&dir), Options::default()).unwrap();
+    assert_eq!(s.seq_get(300, 0), Some(SeqVal { last: 10, log_cnt: 0, called: false }), "sequence state survives a checkpoint");
     fs::remove_dir_all(&dir).unwrap();
 }
 

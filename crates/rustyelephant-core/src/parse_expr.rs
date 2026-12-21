@@ -89,6 +89,12 @@ impl ParseState for DefaultState {
         Err(unsupported("a parameter"))
     }
     fn input_literal(&mut self, s: &str, ty: &DataType) -> PgResult<Datum> {
+        // a stored default names relations as regclassout() prints them
+        // (the default was checked against the catalog when it was set)
+        if *ty == DataType::Reg(crate::types::RegKind::Class) && !s.trim().bytes().all(|b| b.is_ascii_digit()) {
+            let name = crate::syscat::quote_ident(&crate::syscat::ident_from_text(s.trim()));
+            return Ok(Datum::Reg(0, Some(std::sync::Arc::from(name.as_str()))));
+        }
         crate::types::datum_from_text(s, ty)
     }
     fn fallback(&mut self, _e: &Expr) -> PgResult<Node> {

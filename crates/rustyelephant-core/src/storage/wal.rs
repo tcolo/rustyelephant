@@ -30,11 +30,14 @@ pub enum WalRecord {
     Seq { tree: TreeId, col: u16, value: i64 },
     /// OID counter advance
     Oid { next: u32 },
+    /// the full state of a sequence (nextval(), setval(), ALTER SEQUENCE)
+    SeqSet { tree: TreeId, col: u16, last: i64, log_cnt: i64, called: bool },
 }
 
 const R_COMMIT: u8 = 1;
 const R_SEQ: u8 = 2;
 const R_OID: u8 = 3;
+const R_SEQSET: u8 = 4;
 const OP_PUT: u8 = 1;
 const OP_DELETE: u8 = 2;
 const OP_CREATE: u8 = 3;
@@ -82,6 +85,14 @@ pub fn encode(rec: &WalRecord) -> Vec<u8> {
             p.push(R_OID);
             codec::put_u32(&mut p, *next);
         }
+        WalRecord::SeqSet { tree, col, last, log_cnt, called } => {
+            p.push(R_SEQSET);
+            codec::put_u32(&mut p, *tree);
+            codec::put_u16(&mut p, *col);
+            codec::put_u64(&mut p, *last as u64);
+            codec::put_u64(&mut p, *log_cnt as u64);
+            p.push(*called as u8);
+        }
     }
     let mut out = Vec::with_capacity(p.len() + 8);
     codec::put_u32(&mut out, p.len() as u32);
@@ -111,6 +122,7 @@ fn decode_payload(p: &[u8]) -> Option<WalRecord> {
         }
         R_SEQ => WalRecord::Seq { tree: r.u32()?, col: r.u16()?, value: r.u64()? as i64 },
         R_OID => WalRecord::Oid { next: r.u32()? },
+        R_SEQSET => WalRecord::SeqSet { tree: r.u32()?, col: r.u16()?, last: r.u64()? as i64, log_cnt: r.u64()? as i64, called: r.u8()? != 0 },
         _ => return None,
     };
     if !r.done() {

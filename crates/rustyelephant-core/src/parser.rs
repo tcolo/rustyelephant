@@ -252,7 +252,9 @@ impl<'a> Parser<'a> {
                         names.push(self.qualified_name()?);
                     }
                     // opt_restart_seqs, opt_drop_behavior
+                    let mut restart_identity = false;
                     if self.is_kw("continue") || self.is_kw("restart") {
+                        restart_identity = self.is_kw("restart");
                         self.next();
                         self.expect_kw("identity")?;
                     }
@@ -260,7 +262,7 @@ impl<'a> Parser<'a> {
                     if !cascade {
                         self.eat_kw("restrict");
                     }
-                    Ok(Statement::Truncate { names, cascade })
+                    Ok(Statement::Truncate { names, cascade, restart_identity })
                 }
                 "begin" | "start" => {
                     self.next();
@@ -473,6 +475,21 @@ impl<'a> Parser<'a> {
         if self.eat_kw("index") {
             return self.create_index(unique);
         }
+        if !unique && self.eat_kw("sequence") {
+            let mut if_not_exists = false;
+            if self.is_kw("if") && self.is_kw_at(1, "not") {
+                self.next();
+                self.next();
+                self.expect_kw("exists")?;
+                if_not_exists = true;
+            }
+            let name = self.qualified_name()?;
+            let mut options = Vec::new();
+            while let Some(o) = self.seq_opt_elem()? {
+                options.push(o);
+            }
+            return Ok(Statement::CreateSequence { name, if_not_exists, options });
+        }
         if unique || !self.eat_kw("table") {
             return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "only CREATE TABLE and CREATE INDEX are implemented yet"));
         }
@@ -513,7 +530,7 @@ impl<'a> Parser<'a> {
             if self.is_kw("constraint") || self.is_kw("primary") || self.is_kw("unique") || self.is_kw("check") || self.is_kw("foreign") || self.is_kw("not") {
                 constraints.push(self.table_constraint()?);
             } else {
-                columns.push(self.column_def()?);
+                columns.push(self.column_def(&name)?);
             }
             if !self.eat(&Token::Comma) {
                 break;
@@ -717,6 +734,32 @@ impl<'a> Parser<'a> {
     /// ALTER TABLE / ALTER INDEX (gram.y AlterTableStmt, RenameStmt)
     fn alter(&mut self) -> PgResult<Statement> {
         self.expect_kw("alter")?;
+        if self.eat_kw("sequence") {
+            let mut if_exists = false;
+            if self.is_kw("if") && self.is_kw_at(1, "exists") {
+                self.next();
+                self.next();
+                if_exists = true;
+            }
+            let name = self.qualified_name()?;
+            let action = if self.eat_kw("rename") {
+                self.expect_kw("to")?;
+                AlterSeqAction::Rename(self.ident()?)
+            } else if self.eat_kw("owner") {
+                self.expect_kw("to")?;
+                AlterSeqAction::OwnerTo(self.ident()?)
+            } else {
+                let mut options = Vec::new();
+                while let Some(o) = self.seq_opt_elem()? {
+                    options.push(o);
+                }
+                if options.is_empty() {
+                    return Err(self.syntax_error());
+                }
+                AlterSeqAction::Options(options)
+            };
+            return Ok(Statement::AlterSequence { name, if_exists, action });
+        }
         let is_index = self.eat_kw("index");
         if !is_index && !self.eat_kw("table") {
             return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "only ALTER TABLE and ALTER INDEX are implemented yet"));
@@ -753,7 +796,7 @@ impl<'a> Parser<'a> {
         }
         let mut actions = Vec::new();
         loop {
-            actions.push(self.alter_action()?);
+            actions.push(self.alter_action(&table)?);
             if !self.eat(&Token::Comma) {
                 break;
             }
@@ -761,7 +804,7 @@ impl<'a> Parser<'a> {
         Ok(Statement::AlterTable(AlterTableStmt { table, if_exists, actions }))
     }
 
-    fn alter_action(&mut self) -> PgResult<AlterAction> {
+    fn alter_action(&mut self, table: &str) -> PgResult<AlterAction> {
         let not_impl = |what: &str| Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("ALTER TABLE ... {what} is not implemented yet")));
         if self.eat_kw("add") {
             if self.is_kw("constraint") || self.is_kw("primary") || self.is_kw("unique") || self.is_kw("check") || self.is_kw("foreign") || (self.is_kw("not") && self.is_kw_at(1, "null")) {
@@ -775,7 +818,7 @@ impl<'a> Parser<'a> {
                 self.expect_kw("exists")?;
                 if_not_exists = true;
             }
-            return Ok(AlterAction::AddColumn { col: self.column_def()?, if_not_exists });
+            return Ok(AlterAction::AddColumn { col: self.column_def(table)?, if_not_exists });
         }
         if self.eat_kw("drop") {
             let constraint = self.eat_kw("constraint");
@@ -816,6 +859,35 @@ impl<'a> Parser<'a> {
                 let using = if self.eat_kw("using") { Some(self.expr()?) } else { None };
                 return Ok(AlterAction::AlterType { column, type_name, using });
             }
+            // ADD GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY [ ( options ) ]
+            if self.is_kw("add") && self.is_kw_at(1, "generated") {
+                self.next();
+                let spec = self.identity_spec()?;
+                return Ok(AlterAction::AddIdentity { column, always: spec.always, options: spec.options });
+            }
+            // alter_identity_column_option_list
+            if self.is_kw("restart") || (self.is_kw("set") && !self.is_kw_at(1, "default") && !self.is_kw_at(1, "not") && !self.is_kw_at(1, "data")) {
+                let mut always = None;
+                let mut options = Vec::new();
+                loop {
+                    if self.is_kw("restart") {
+                        options.push(self.seq_opt_elem()?.unwrap());
+                    } else if self.is_kw("set") && self.is_kw_at(1, "generated") {
+                        self.next();
+                        self.next();
+                        always = Some(self.generated_when()?);
+                    } else if self.is_kw("set") {
+                        self.next();
+                        match self.seq_opt_elem()? {
+                            Some(o) => options.push(o),
+                            None => return Err(self.syntax_error()),
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                return Ok(AlterAction::SetIdentity { column, always, options });
+            }
             if self.eat_kw("set") {
                 if self.eat_kw("default") {
                     return Ok(AlterAction::SetDefault { column, default: Some(self.expr()?) });
@@ -829,6 +901,15 @@ impl<'a> Parser<'a> {
             if self.eat_kw("drop") {
                 if self.eat_kw("default") {
                     return Ok(AlterAction::SetDefault { column, default: None });
+                }
+                if self.eat_kw("identity") {
+                    let mut if_exists = false;
+                    if self.is_kw("if") && self.is_kw_at(1, "exists") {
+                        self.next();
+                        self.next();
+                        if_exists = true;
+                    }
+                    return Ok(AlterAction::DropIdentity { column, if_exists });
                 }
                 if self.eat_kw("not") {
                     self.expect_kw("null")?;
@@ -854,7 +935,7 @@ impl<'a> Parser<'a> {
         Ok(v)
     }
 
-    fn column_def(&mut self) -> PgResult<ColumnDef> {
+    fn column_def(&mut self, table: &str) -> PgResult<ColumnDef> {
         let name = self.ident()?;
         let mut type_name = self.type_name()?;
         let mut serial = false;
@@ -873,7 +954,7 @@ impl<'a> Parser<'a> {
             }
             _ => {}
         }
-        let mut col = ColumnDef { name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial, pk_name: None, unique_name: None, seq_name: None, not_null_name: None, constraints: vec![] };
+        let mut col = ColumnDef { name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial, pk_name: None, unique_name: None, seq_name: None, identity: None, owned_seq: None, not_null_name: None, constraints: vec![] };
         // rustyelephant extension, used in stored definitions: the name of a
         // serial column's sequence after a rename
         if serial && self.is_kw("sequence") && self.is_kw_at(1, "name") {
@@ -881,6 +962,39 @@ impl<'a> Parser<'a> {
             self.next();
             col.seq_name = Some(self.ident()?);
         }
+        // rustyelephant extension, used in stored definitions: the
+        // sequence the column owns
+        if self.is_kw("owned") && self.is_kw_at(1, "sequence") {
+            self.next();
+            self.next();
+            let sname = self.ident()?;
+            let oid = if self.eat_kw("oid") {
+                match self.next() {
+                    Token::Integer(s) | Token::Float(s) => Some(s.parse::<u32>().map_err(|_| self.syntax_error())?),
+                    _ => return Err(self.syntax_error()),
+                }
+            } else {
+                None
+            };
+            self.expect(&Token::LParen)?;
+            let mut opts = Vec::new();
+            while let Some(o) = self.seq_opt_elem()? {
+                opts.push(o);
+            }
+            self.expect(&Token::RParen)?;
+            col.owned_seq = Some((sname, oid, opts));
+        }
+        // transformColumnDefinition()'s checks of the constraint list
+        let mut saw_nullable = false;
+        let mut saw_default = false;
+        let cerr = |what: &str, at: Option<Loc>| {
+            let e = PgError::new(code::SYNTAX_ERROR, format!("{what} for column \"{}\" of table \"{table}\"", col.name));
+            match at {
+                Some(l) => errpos_loc(e, l),
+                None => e,
+            }
+        };
+        let mut conflict: Option<PgError> = None;
         // the constraint before an attribute: 1 FOREIGN KEY, 2 CHECK, 3 other
         let mut last_con = 0u8;
         let (mut saw_def, mut saw_init, mut saw_enf) = (false, false, false);
@@ -896,7 +1010,23 @@ impl<'a> Parser<'a> {
                 col.not_null_name = cname.clone();
             }
             if self.is_kw("generated") {
-                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "generated columns are not implemented yet"));
+                let spec = self.identity_spec()?;
+                if conflict.is_none() {
+                    if col.identity.is_some() {
+                        conflict = Some(cerr("multiple identity specifications", Some(spec.loc)));
+                    } else if saw_nullable && !col.not_null {
+                        conflict = Some(cerr("conflicting NULL/NOT NULL declarations", Some(spec.loc)));
+                    } else if saw_default {
+                        conflict = Some(cerr("both default and identity specified", Some(spec.loc)));
+                    }
+                }
+                col.not_null = true;
+                col.identity = Some(spec);
+                last_con = 3;
+                saw_def = false;
+                saw_init = false;
+                saw_enf = false;
+                continue;
             }
             if self.is_kw("check") || self.is_kw("references") {
                 let loc = self.loc();
@@ -994,12 +1124,21 @@ impl<'a> Parser<'a> {
             // base_yylex() turns NOT before BETWEEN/IN/LIKE/ILIKE/SIMILAR
             // into NOT_LA, which cannot start NOT NULL
             let not_la = ["between", "in", "like", "ilike", "similar"].iter().any(|k| self.is_kw_at(1, k));
+            let at = self.loc();
             if self.is_kw("not") && !not_la {
                 self.next();
                 self.expect_kw("null")?;
+                if conflict.is_none() && saw_nullable && !col.not_null {
+                    conflict = Some(cerr("conflicting NULL/NOT NULL declarations", Some(at)));
+                }
                 col.not_null = true;
+                saw_nullable = true;
             } else if self.eat_kw("null") {
+                if conflict.is_none() && ((saw_nullable && col.not_null) || col.identity.is_some()) {
+                    conflict = Some(cerr("conflicting NULL/NOT NULL declarations", Some(at)));
+                }
                 col.not_null = false;
+                saw_nullable = true;
             } else if self.eat_kw("primary") {
                 self.expect_kw("key")?;
                 col.primary_key = true;
@@ -1007,10 +1146,25 @@ impl<'a> Parser<'a> {
             } else if self.eat_kw("unique") {
                 col.unique = true;
             } else if self.eat_kw("default") {
+                if conflict.is_none() {
+                    if saw_default {
+                        conflict = Some(cerr("multiple default values specified", Some(at)));
+                    } else if col.identity.is_some() {
+                        conflict = Some(cerr("both default and identity specified", Some(at)));
+                    }
+                }
+                saw_default = true;
                 col.default = Some(self.b_expr()?);
             } else {
                 break;
             }
+        }
+        if let Some(e) = conflict {
+            return Err(e);
+        }
+        // serial's default comes after the column's own constraints
+        if serial && col.identity.is_some() {
+            return Err(cerr("both default and identity specified", None));
         }
         Ok(col)
     }
@@ -1203,8 +1357,9 @@ impl<'a> Parser<'a> {
             let _ = self.eat_kw("cascade") || self.eat_kw("restrict");
             return Ok(Statement::DropIndex { names, if_exists });
         }
-        if !self.eat_kw("table") {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "only DROP TABLE and DROP INDEX are implemented yet"));
+        let sequence = self.eat_kw("sequence");
+        if !sequence && !self.eat_kw("table") {
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "only DROP TABLE, DROP SEQUENCE and DROP INDEX are implemented yet"));
         }
         let mut if_exists = false;
         if self.eat_kw("if") {
@@ -1219,7 +1374,122 @@ impl<'a> Parser<'a> {
         if !cascade {
             self.eat_kw("restrict");
         }
+        if sequence {
+            return Ok(Statement::DropSequence { names, if_exists, cascade });
+        }
         Ok(Statement::DropTable { names, if_exists, cascade })
+    }
+
+    /// SeqOptElem, or None when the next token does not start one
+    fn seq_opt_elem(&mut self) -> PgResult<Option<SeqOption>> {
+        let loc = self.loc();
+        let no = |p: &Self, w: &str| p.is_kw("no") && p.is_kw_at(1, w);
+        let kind = if self.eat_kw("as") {
+            SeqOpt::As(self.type_name()?)
+        } else if self.eat_kw("cache") {
+            SeqOpt::Cache(self.numeric_only()?)
+        } else if self.eat_kw("cycle") {
+            SeqOpt::Cycle(true)
+        } else if no(self, "cycle") || no(self, "maxvalue") || no(self, "minvalue") {
+            self.next();
+            match self.next() {
+                Token::Word(w) if w == "cycle" => SeqOpt::Cycle(false),
+                Token::Word(w) if w == "maxvalue" => SeqOpt::MaxValue(None),
+                _ => SeqOpt::MinValue(None),
+            }
+        } else if self.eat_kw("increment") {
+            self.eat_kw("by");
+            SeqOpt::Increment(self.numeric_only()?)
+        } else if self.eat_kw("logged") {
+            SeqOpt::Logged
+        } else if self.eat_kw("unlogged") {
+            SeqOpt::Unlogged
+        } else if self.eat_kw("maxvalue") {
+            SeqOpt::MaxValue(Some(self.numeric_only()?))
+        } else if self.eat_kw("minvalue") {
+            SeqOpt::MinValue(Some(self.numeric_only()?))
+        } else if self.is_kw("owned") && self.is_kw_at(1, "by") {
+            self.next();
+            self.next();
+            SeqOpt::OwnedBy(self.any_name()?)
+        } else if self.is_kw("sequence") && self.is_kw_at(1, "name") {
+            self.next();
+            self.next();
+            SeqOpt::SequenceName(self.any_name()?)
+        } else if self.eat_kw("start") {
+            self.eat_kw("with");
+            SeqOpt::Start(self.numeric_only()?)
+        } else if self.eat_kw("restart") {
+            if self.eat_kw("with") || matches!(self.peek(), Token::Integer(_) | Token::Float(_)) || self.is_op("+") || self.is_op("-") {
+                SeqOpt::Restart(Some(self.numeric_only()?))
+            } else {
+                SeqOpt::Restart(None)
+            }
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(SeqOption { kind, loc }))
+    }
+
+    /// NumericOnly: [+|-] ICONST | FCONST, as written
+    fn numeric_only(&mut self) -> PgResult<String> {
+        let neg = if self.eat_op("-") {
+            true
+        } else {
+            self.eat_op("+");
+            false
+        };
+        match self.next() {
+            Token::Integer(s) | Token::Float(s) => Ok(if neg { format!("-{s}") } else { s }),
+            _ => {
+                self.i -= 1;
+                Err(self.syntax_error())
+            }
+        }
+    }
+
+    /// any_name: name { . name }
+    fn any_name(&mut self) -> PgResult<Vec<String>> {
+        let mut v = vec![self.ident()?];
+        while self.eat(&Token::Dot) {
+            v.push(self.label()?);
+        }
+        Ok(v)
+    }
+
+    /// generated_when: ALWAYS | BY DEFAULT
+    fn generated_when(&mut self) -> PgResult<bool> {
+        if self.eat_kw("always") {
+            return Ok(true);
+        }
+        self.expect_kw("by")?;
+        self.expect_kw("default")?;
+        Ok(false)
+    }
+
+    /// GENERATED generated_when AS IDENTITY [ ( SeqOptList ) ]
+    fn identity_spec(&mut self) -> PgResult<IdentitySpec> {
+        let loc = self.loc();
+        self.expect_kw("generated")?;
+        let always = self.generated_when()?;
+        self.expect_kw("as")?;
+        if !self.is_kw("identity") {
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "generated columns are not implemented yet"));
+        }
+        self.next();
+        let mut options = Vec::new();
+        if self.eat(&Token::LParen) {
+            loop {
+                match self.seq_opt_elem()? {
+                    Some(o) => options.push(o),
+                    None => return Err(self.syntax_error()),
+                }
+                if self.eat(&Token::RParen) {
+                    break;
+                }
+            }
+        }
+        Ok(IdentitySpec { always, options, loc })
     }
 
     fn insert(&mut self) -> PgResult<Statement> {
@@ -1230,6 +1500,17 @@ impl<'a> Parser<'a> {
         let mut columns = Vec::new();
         if self.peek() == &Token::LParen && !self.is_kw_at(1, "select") && !self.is_kw_at(1, "values") {
             columns = self.paren_ident_list()?;
+        }
+        // OVERRIDING override_kind VALUE
+        let mut overriding = None;
+        if self.eat_kw("overriding") {
+            overriding = Some(if self.eat_kw("system") {
+                true
+            } else {
+                self.expect_kw("user")?;
+                false
+            });
+            self.expect_kw("value")?;
         }
         let source = if self.eat_kw("default") {
             self.expect_kw("values")?;
@@ -1266,7 +1547,7 @@ impl<'a> Parser<'a> {
             return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "ON CONFLICT is not implemented yet"));
         }
         let returning = self.returning()?;
-        Ok(Statement::Insert(InsertStmt { table, table_loc, columns, source, returning }))
+        Ok(Statement::Insert(InsertStmt { table, table_loc, columns, source, returning, overriding }))
     }
 
     fn looks_like_set_op_after_values(&self) -> bool {

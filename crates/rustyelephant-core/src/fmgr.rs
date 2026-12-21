@@ -358,6 +358,12 @@ static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
     ("to_regnamespace", C::ToReg(crate::types::RegKind::Namespace), Declared),
     ("to_regrole", C::ToReg(crate::types::RegKind::Role), Declared),
     ("current_schemas", C::CurrentSchemas, Declared),
+    // sequence.c
+    ("nextval_oid", C::NextVal, Declared),
+    ("currval_oid", C::CurrVal, Declared),
+    ("setval_oid", C::SetVal, Declared),
+    ("setval3_oid", C::SetVal, Declared),
+    ("lastval", C::LastVal, Declared),
     ("array_to_text", C::ArrayToString, Declared),
     ("array_to_text_null", C::ArrayToString, Declared),
     ("array_upper", C::ArrayUpper, Declared),

@@ -108,6 +108,10 @@ pub mod code {
     pub const INDETERMINATE_DATATYPE: &str = "42P18";
     pub const WRONG_OBJECT_TYPE: &str = "42809";
     pub const INSUFFICIENT_PRIVILEGE: &str = "42501";
+    pub const SEQUENCE_GENERATOR_LIMIT_EXCEEDED: &str = "2200H";
+    pub const OBJECT_NOT_IN_PREREQUISITE_STATE: &str = "55000";
+    pub const DEPENDENT_OBJECTS_STILL_EXIST: &str = "2BP01";
+    pub const GENERATED_ALWAYS: &str = "428C9";
 }
 
 #[macro_export]

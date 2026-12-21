@@ -97,7 +97,7 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **Window functions:** `OVER (...)`, `OVER name` and the `WINDOW` clause (with PARTITION BY, ORDER BY, and windows built on other windows), ROWS, RANGE and GROUPS frames with offset PRECEDING/FOLLOWING and EXCLUDE CURRENT ROW / GROUP / TIES, row_number, rank, dense_rank, percent_rank, cume_dist, ntile, lag, lead, first_value, last_value and nth_value (with PostgreSQL 19's RESPECT/IGNORE NULLS), and every supported aggregate as a window aggregate (with FILTER). RANGE offsets use the btree `in_range` rules for integers, floats, numeric, date, time, timestamp, timestamptz and interval. Window functions work in grouped queries (`rank() over (order by sum(x))`), and give PostgreSQL's errors in every clause that forbids them.
 - **Functions:** about 45 built-ins, covering string, math and session functions plus `pg_typeof`.
 - **Types:** bool, int2/4/8, float4/8, **numeric** (arbitrary precision with PostgreSQL's scale rules, `select_div_scale`, NaN/±Infinity and `numeric(p,s)`), text, `varchar(n)` and `char(n)`, `bit(n)` and `bit varying(n)` (with `B''`/`X''` constants, the bitwise operators and functions), plus date/time types (below). Unknown-literal and parameter type resolution work as in PostgreSQL.
-- **DDL/DML:** CREATE TABLE (PRIMARY KEY, UNIQUE, NOT NULL, CHECK, FOREIGN KEY / REFERENCES, DEFAULT, serial, named constraints), CREATE TABLE AS and SELECT INTO, ALTER TABLE (see below), DROP and TRUNCATE, `CREATE [UNIQUE] INDEX` / `DROP INDEX` / `ALTER INDEX ... RENAME`. INSERT supports VALUES, SELECT and DEFAULT VALUES, and INSERT, UPDATE and DELETE all support RETURNING. Constraint errors carry PostgreSQL's messages and DETAIL lines.
+- **DDL/DML:** CREATE TABLE (PRIMARY KEY, UNIQUE, NOT NULL, CHECK, FOREIGN KEY / REFERENCES, DEFAULT, serial and identity columns, named constraints), CREATE / ALTER / DROP SEQUENCE, CREATE TABLE AS and SELECT INTO, ALTER TABLE (see below), DROP and TRUNCATE, `CREATE [UNIQUE] INDEX` / `DROP INDEX` / `ALTER INDEX ... RENAME`. INSERT supports VALUES, SELECT, DEFAULT VALUES and OVERRIDING SYSTEM / USER VALUE, and INSERT, UPDATE and DELETE all support RETURNING. Constraint errors carry PostgreSQL's messages and DETAIL lines.
 - **Transactions:** BEGIN, COMMIT and ROLLBACK (with AND CHAIN) at repeatable read, `SAVEPOINT` / `RELEASE` / `ROLLBACK TO` (which also leaves the aborted state), the aborted-transaction state (25P02), and implicit transactions for multi-statement queries. Statements outside a block retry with a fresh snapshot after a conflict, which gives them read committed behavior. Also CHECKPOINT, DEALLOCATE and DISCARD.
 - **Protocol:** simple and extended query, text and binary formats (including binary numeric), typed or inferred parameters, NOTICE/WARNING messages, SQLSTATE plus detail, hint and the error position PostgreSQL reports, and SET/SHOW.
 
@@ -110,13 +110,23 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **ALTER TABLE:** `ADD CHECK` / `ADD FOREIGN KEY` check the existing rows unless NOT VALID, and `VALIDATE CONSTRAINT` checks them later. `DROP` / `RENAME CONSTRAINT` work on these constraints. Renaming a table or column updates the CHECK expressions and the foreign keys of other tables. Dropping a column drops the constraints on it. DROP TABLE, DROP COLUMN and DROP CONSTRAINT refuse to break other tables' foreign keys without CASCADE, and with it drop them with PostgreSQL's notices. TRUNCATE requires the referencing tables too, or CASCADE.
 - **Catalogs:** `pg_constraint` (`contype` c and f with conkey, confkey, confrelid, the action and match codes, deferrability, validation and enforcement), `pg_get_constraintdef()`, psql's "Check constraints", "Foreign-key constraints" and "Referenced by" sections, and `information_schema.table_constraints`, `check_constraints`, `referential_constraints`, `key_column_usage` and `constraint_column_usage`. SQLAlchemy reflects them as it does from PostgreSQL.
 
+## Sequences and identity columns
+
+- **Sequences:** `CREATE SEQUENCE [IF NOT EXISTS]` with AS, INCREMENT, MINVALUE / MAXVALUE (and NO ...), START, CACHE, [NO] CYCLE and OWNED BY; `ALTER SEQUENCE [IF EXISTS]` with the same options plus RESTART [WITH], RENAME TO and OWNER TO; `DROP SEQUENCE [IF EXISTS] [CASCADE]`. Option checks, defaults and errors are ported from `init_params()`, including how MINVALUE / MAXVALUE follow an `AS` type change.
+- **Functions:** `nextval`, `currval`, `lastval` and both forms of `setval`, with PostgreSQL's errors. `currval` and `lastval` are per session. Values taken by a rolled-back transaction stay used. `SELECT * FROM seq` shows `last_value`, `log_cnt` and `is_called`, and `log_cnt` follows `nextval_internal()`'s 32-value logging.
+- **Serial columns:** `serial` / `bigserial` / `smallserial` own a real sequence (`t_col_seq`, or `t_col_seq1` and so on when the name is taken), which can be altered, renamed and set like any other. `ALTER SEQUENCE ... OWNED BY` moves a sequence to a column or frees it, and `DROP SEQUENCE` refuses to break a default that uses it without CASCADE.
+- **Identity columns:** `GENERATED ALWAYS | BY DEFAULT AS IDENTITY [(options, SEQUENCE NAME)]`; INSERT's `OVERRIDING SYSTEM VALUE` / `USER VALUE`, and PostgreSQL's errors for values given to GENERATED ALWAYS columns in INSERT and UPDATE. `ALTER COLUMN` supports `ADD GENERATED ... AS IDENTITY`, `SET GENERATED`, `SET` sequence options, `RESTART [WITH]` and `DROP IDENTITY [IF EXISTS]`. `TRUNCATE ... RESTART IDENTITY` restarts the tables' sequences.
+- **Catalogs:** `pg_class` relkind `S`, `pg_sequence`, `pg_sequences` (with `last_value`), `pg_depend` (deptype `a`, or `i` for identity), `pg_attribute.attidentity`, `information_schema.sequences` and the identity columns of `information_schema.columns`, `pg_get_serial_sequence`, and psql's `\ds`, `\d seq` ("Owned by", "Sequence for identity column") and `\d t` ("generated always as identity").
+- **pg_dump:** the sequence statements of a plain dump restore as they do in PostgreSQL: `CREATE SEQUENCE`, `ALTER SEQUENCE ... OWNED BY`, `ALTER TABLE ONLY ... SET DEFAULT nextval(...)`, `ADD GENERATED ... AS IDENTITY (SEQUENCE NAME ...)` and `setval`. The rest of a dump's preamble (`set_config`, `OWNER TO`) is the next step.
+- **Storage:** a sequence's state is set outside transactions and WAL-logged at once, kept in the control file at checkpoints, and survives `kill -9`. A sequence owned by a column is part of its table's stored definition, so it follows table and column renames and is dropped with its column or table. Data directories from earlier versions keep their serial counters.
+
 ## ALTER TABLE and savepoints
 
 ALTER TABLE supports several subcommands per statement:
-- `ADD [COLUMN] [IF NOT EXISTS]`, with a default, NOT NULL, UNIQUE, PRIMARY KEY or serial
+- `ADD [COLUMN] [IF NOT EXISTS]`, with a default, NOT NULL, UNIQUE, PRIMARY KEY, serial or identity
 - `DROP [COLUMN] [IF EXISTS]`
 - `ALTER [COLUMN] ... [SET DATA] TYPE ... [USING expr]`
-- `SET` / `DROP DEFAULT`, `SET` / `DROP NOT NULL`
+- `SET` / `DROP DEFAULT`, `SET` / `DROP NOT NULL`, and the identity subcommands (see above)
 - `ADD [CONSTRAINT name] PRIMARY KEY | UNIQUE (...) | CHECK (...) | FOREIGN KEY (...) REFERENCES ...` (NOT VALID), `VALIDATE CONSTRAINT`, `DROP CONSTRAINT [IF EXISTS] [CASCADE]`
 - `RENAME [COLUMN]`, `RENAME TO`, `RENAME CONSTRAINT`, and `ALTER TABLE IF EXISTS`
 
@@ -127,7 +137,7 @@ How it works:
 - **Rewrite:** it computes the new definition and rewrites the rows when their shape or key changes. Adding or dropping a primary key re-keys the index-organized tree. Indexes are rebuilt or dropped as needed.
 - **Catalog:** a stored definition that cannot be read (from a bug) affects only its relation: the server logs it, statements on the relation get an `XX001` error, and `DROP TABLE` removes it with its indexes. The rest of the database stays usable.
 - **Catalog:** the stored CREATE statement is regenerated, with constraint names written out. Expressions are printed with a round-trip-safe SQL printer that has its own unit test.
-- **Serial columns:** they keep their sequence when columns before them are dropped, and keep the sequence's name across renames.
+- **Serial and identity columns:** they keep their sequence when columns before them are dropped, and keep the sequence's name across renames.
 - **Crash safety:** everything is WAL-logged like other writes, so ALTER commits or rolls back atomically. Tests check this with `kill -9`, with three concurrent writers, and with ALTER rolled back to a savepoint.
 
 Savepoints use the storage engine's undo marks (the same ones statement-level rollback uses). `ROLLBACK TO` undoes row changes and DDL: created tables, dropped indexes, ALTERs. SQLAlchemy needs savepoints to connect with psycopg, and its inspector and ORM now work.
@@ -208,7 +218,7 @@ psql's describe commands (`\d`, `\d table`, `\d index`, `\d sequence`, `\dt`,
 PostgreSQL 19. Drivers and ORMs can introspect the database the same way.
 
 - **Catalog relations:** about 45 relations and views under `pg_catalog`, with PostgreSQL 19's column names, types and oids (the column lists were taken from a PostgreSQL 19 server's `pg_attribute`; `xid`, `aclitem[]`, `anyarray` and information_schema's domains map to the nearest types rustyelephant has). They include pg_class, pg_attribute, pg_type, pg_namespace, pg_index, pg_constraint, pg_attrdef, pg_am, pg_collation, pg_database, pg_roles, pg_depend, pg_sequence, pg_tables, pg_indexes and pg_sequences. `information_schema` has `tables`, `columns`, `schemata`, `table_constraints`, `key_column_usage`, `sequences` and `views`.
-- **How they're built:** rustyelephant stores only the CREATE statements, in catalog tree 1. These relations are computed from that catalog under the statement's snapshot. Objects the engine keeps implicitly get derived oids: the primary-key index (the table tree itself), the sequence behind a serial column, constraints and column defaults. Relations with nothing to show (policies, publications, inheritance, triggers, functions, comments) are present and empty.
+- **How they're built:** rustyelephant stores only the CREATE statements, in catalog tree 1. These relations are computed from that catalog under the statement's snapshot. Objects the engine keeps implicitly get derived oids: the primary-key index (the table tree itself), constraints and column defaults. Sequences have oids of their own. Relations with nothing to show (policies, publications, inheritance, triggers, functions, comments) are present and empty.
 - **Name resolution:** `pg_catalog` is searched before `public`, as in PostgreSQL.
 - **Types:**
   - `oid` and `regclass` / `regtype` / `regnamespace` / `regrole`, with name input and output
@@ -236,6 +246,7 @@ tests/compat/run.sh                         # psql output vs. a real PostgreSQL
 python3 tests/driver/psycopg_check.py 5433 5440   # driver-level comparison
 python3 tests/driver/reflection_check.py 5433 5440 # catalog introspection through psycopg and SQLAlchemy
 python3 tests/driver/scan_check.py 5433 5440      # scanner errors psql cannot send as written
+python3 tests/driver/sequence_check.py 5433 5440  # currval/lastval per session, concurrent nextval
 python3 tests/storage/crash_and_concurrency.py target/release/rustyelephant-server
 ```
 
@@ -259,7 +270,7 @@ the float aggregates and seeded `random()`; `numerics.sql` covers numeric
 input, typmods, the numeric functions, the integer and numeric statistics
 aggregates and the hash functions; `aggregates.sql` covers the aggregates, their NULL, NaN and infinity rules and the input
 order ordered aggregates impose; `ruleutils.sql` covers how pg_get_expr, information_schema and psql show column defaults;
-`constraints.sql` covers CHECK and FOREIGN KEY constraints: naming, enforcement, every referential action, MATCH FULL, deferral and SET CONSTRAINTS, ALTER TABLE, DROP/TRUNCATE dependencies, psql's \d and the catalogs; `copy.sql` covers COPY in both directions: formats, every option and its errors, headers, ON_ERROR, files, programs, `\copy`, transactions and the error contexts; `windows.sql` covers the window functions, every frame mode and bound, RANGE offsets over each in_range type, IGNORE NULLS, window clauses and their errors; `formatting.sql` runs the to_char/to_number
+`constraints.sql` covers CHECK and FOREIGN KEY constraints: naming, enforcement, every referential action, MATCH FULL, deferral and SET CONSTRAINTS, ALTER TABLE, DROP/TRUNCATE dependencies, psql's \d and the catalogs; `sequences.sql` covers sequences and their options and errors, serial and identity columns through CREATE and ALTER TABLE, OWNED BY, the catalogs and psql's \d, and a pg_dump-style restore; `copy.sql` covers COPY in both directions: formats, every option and its errors, headers, ON_ERROR, files, programs, `\copy`, transactions and the error contexts; `windows.sql` covers the window functions, every frame mode and bound, RANGE offsets over each in_range type, IGNORE NULLS, window clauses and their errors; `formatting.sql` runs the to_char/to_number
 queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their
@@ -295,9 +306,10 @@ frame offsets and lag defaults over the extended protocol, in text and binary.
   - DEFERRABLE UNIQUE and PRIMARY KEY constraints, EXCLUDE constraints, temporal (PERIOD) foreign keys and `ALTER CONSTRAINT`
   - session-local temporary tables (`CREATE TEMP TABLE` creates an ordinary table that outlives the session)
   - set-returning functions nested inside select-list expressions, LATERAL
-  - views, sequences as standalone objects, COPY's BINARY and JSON formats; data-modifying statements in WITH, SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference)
+  - views, COPY's BINARY and JSON formats; data-modifying statements in WITH, SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference)
   - record input, named composite types, and rows compared with subqueries
   - password authentication
+- **Sequences:** CACHE is stored and shown but values are handed out one at a time (as with CACHE 1), and a column can own only one sequence. `log_cnt` does not restart after a checkpoint as PostgreSQL's does.
 - **UPDATE and unique keys:** an UPDATE that changes several primary or unique keys succeeds whenever the result is unique (as the SQL standard says), while PostgreSQL checks each row as it goes and fails `UPDATE t SET id = id + 1` when the next key still exists.
 - **Sort order of ties:** rows that compare equal under ORDER BY or a window's sort come out in a stable order, while PostgreSQL's sort (quicksort, and radix sort for 40 or more integer keys in PostgreSQL 19) does not preserve their input order. Results agree whenever the sort keys decide the order; `row_number()` over tied rows can number them differently.
 - **Numeric details:** `sqrt`, `exp`, `ln` and `^` with numeric arguments compute in float8.

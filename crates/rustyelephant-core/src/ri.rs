@@ -394,7 +394,7 @@ fn process(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
                         }
                         _ => {
                             for &cc in &set_cols {
-                                new[cc] = crate::engine::eval_default(ctx.storage, c, cc, ctx.info)?;
+                                new[cc] = crate::engine::eval_default(ctx.cat, c, cc, ctx.info)?;
                             }
                         }
                     }

@@ -67,6 +67,26 @@ impl Database {
                 _ => "table".to_string(),
             };
             let oid = *oid as u32;
+            if kind == "sequence" {
+                let parsed = match crate::parser::parse(sql) {
+                    Ok(stmts) => match stmts.into_iter().next() {
+                        Some(Statement::CreateSequence { options, .. }) => crate::sequence::params_from(&options),
+                        _ => Err(PgError::new("XX001", "not a CREATE SEQUENCE statement")),
+                    },
+                    Err(e) => Err(e),
+                };
+                match parsed {
+                    Ok(params) => {
+                        cat.sequences.insert(name.clone(), crate::catalog::Sequence { name: name.clone(), oid, params, key: (oid, 0), legacy: false, owner: None });
+                    }
+                    Err(e) => {
+                        if self.reported_broken.lock().unwrap_or_else(|e| e.into_inner()).insert(oid) {
+                            eprintln!("catalog: the definition of sequence \"{name}\" (oid {oid}) cannot be read: {}; stored as: {sql}", e.message);
+                        }
+                    }
+                }
+                continue;
+            }
             if kind != "table" {
                 index_rows.push((name.clone(), oid, sql.clone(), kind));
                 continue;
@@ -79,7 +99,7 @@ impl Database {
                     // dropped
                     let built = match crate::parser::parse(sql) {
                         Ok(stmts) => match stmts.into_iter().next() {
-                            Some(Statement::CreateTable(c)) => build_table(&c, oid, info, false, &|_| false),
+                            Some(Statement::CreateTable(c)) => build_table(&c, oid, info, false, &|_| false, &Catalog::new()),
                             _ => Err(PgError::new("XX001", "not a CREATE TABLE statement")),
                         },
                         Err(e) => Err(e),
@@ -118,6 +138,7 @@ impl Database {
             };
             t.indexes.push(Index { name, oid, columns, unique: ci.unique, constraint: kind == "constraint" });
         }
+        cat.add_owned_sequences();
         Ok(cat)
     }
 }
@@ -129,12 +150,12 @@ fn quote_ident(s: &str) -> String {
 
 impl Catalog {
     fn relation_exists(&self, name: &str) -> bool {
-        self.tables.contains_key(name) || self.tables.values().any(|t| t.indexes.iter().any(|i| i.name == name))
+        self.tables.contains_key(name) || self.sequences.contains_key(name) || self.tables.values().any(|t| t.indexes.iter().any(|i| i.name == name))
     }
 }
 
 /// Write a catalog row for a new relation.
-fn catalog_insert(storage: &Storage, txn: &mut Txn, name: &str, oid: u32, sql: &str, kind: &str) -> PgResult<()> {
+pub(crate) fn catalog_insert(storage: &Storage, txn: &mut Txn, name: &str, oid: u32, sql: &str, kind: &str) -> PgResult<()> {
     let row = vec![Datum::Text(name.into()), Datum::Int8(oid as i64), Datum::Text(sql.into()), Datum::Text(kind.into())];
     match storage.write(txn, CATALOG_TREE, vec![Datum::Text(name.into())], WriteMode::Insert, Some(row))? {
         Write::Done => Ok(()),
@@ -179,10 +200,10 @@ pub enum TxnStatus {
 }
 
 impl ExecResult {
-    fn command(tag: impl Into<String>) -> Self {
+    pub(crate) fn command(tag: impl Into<String>) -> Self {
         ExecResult { columns: None, rows: vec![], tag: tag.into(), notices: vec![], txn_event: None, copy: None }
     }
-    fn with_notice(mut self, n: impl Into<String>) -> Self {
+    pub(crate) fn with_notice(mut self, n: impl Into<String>) -> Self {
         self.notices.push(("NOTICE", n.into()));
         self
     }
@@ -316,7 +337,7 @@ impl Session {
         let tz = crate::datetime::zone_from_setting(&zone).unwrap_or_else(|_| crate::datetime::Tz::utc());
         let mut settings = default_settings();
         settings.insert("timezone".into(), tz.name().to_string());
-        let info = SessionInfo { user: user.to_string(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default() };
+        let info = SessionInfo { user: user.to_string(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default(), seq: Some(Arc::new(crate::sequence::SeqSession::new(db.clone()))) };
         Session { db, txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, pending_copy: None, copy_buf: Vec::new() }
     }
 
@@ -839,12 +860,15 @@ impl Session {
                     return Ok(ExecResult::command("CREATE TABLE AS"));
                 }
                 let cat2 = db.catalog(txn, &info)?;
-                let ins = InsertStmt { table: name.clone(), table_loc: crate::ast::Loc::NONE, columns: vec![], source: InsertSource::Select(query.clone()), returning: vec![] };
+                let ins = InsertStmt { table: name.clone(), table_loc: crate::ast::Loc::NONE, columns: vec![], source: InsertSource::Select(query.clone()), returning: vec![], overriding: None };
                 let r = insert(storage, txn, &cat2, &info, &ins, params, param_types, &mut self.ri)?;
                 let n = r.tag.rsplit(' ').next().unwrap_or("0").to_string();
                 Ok(ExecResult::command(&format!("SELECT {n}")))
             }
             Statement::CreateIndex(ci) => create_index(storage, txn, &cat, ci),
+            Statement::CreateSequence { name, if_not_exists, options } => crate::sequence::create_sequence(storage, txn, &cat, name, *if_not_exists, options),
+            Statement::AlterSequence { name, if_exists, action } => crate::sequence::alter_sequence(storage, txn, &cat, &info, name, *if_exists, action),
+            Statement::DropSequence { names, if_exists, cascade } => crate::sequence::drop_sequences(storage, txn, &cat, names, *if_exists, *cascade),
             Statement::AlterTable(a) => alter_table(storage, txn, &cat, &info, a),
             Statement::AlterIndexRename { name, to, if_exists } => alter_index_rename(storage, txn, &cat, &info, name, to, *if_exists),
             Statement::DropIndex { names, if_exists } => {
@@ -874,6 +898,9 @@ impl Session {
             Statement::DropTable { names, if_exists, cascade } => {
                 let mut notices = vec![];
                 for n in names {
+                    if cat.sequences.contains_key(n) {
+                        return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("\"{n}\" is not a table")).with_hint("Use DROP SEQUENCE to remove a sequence."));
+                    }
                     if !cat.tables.contains_key(n) && !cat.broken.contains_key(n) {
                         if *if_exists {
                             notices.push(("NOTICE", format!("table \"{n}\" does not exist, skipping")));
@@ -933,7 +960,7 @@ impl Session {
                 r.notices = notices;
                 Ok(r)
             }
-            Statement::Truncate { names, cascade } => {
+            Statement::Truncate { names, cascade, restart_identity } => {
                 for n in names {
                     if !cat.tables.contains_key(n) {
                         return pg_err!(code::UNDEFINED_TABLE, "relation \"{n}\" does not exist");
@@ -962,6 +989,9 @@ impl Session {
                 }
                 for n in &names {
                     let t = &cat.tables[n];
+                    if *restart_identity {
+                        crate::sequence::restart_owned(storage, t);
+                    }
                     for (key, row) in storage.scan(txn, t.oid)? {
                         storage.write(txn, t.oid, key.clone(), WriteMode::Delete, None)?;
                         remove_index_entries(storage, txn, t, &key, &row, None)?;
@@ -1112,12 +1142,11 @@ fn describe_dml(
 /// and names (done once at CREATE time, not when reloading the catalog).
 /// cookDefault(): no column references or subqueries, and the value must
 /// coerce to the column type.
-fn check_default(info: &SessionInfo, d: &Expr, col: &str, ty: &DataType) -> PgResult<()> {
+fn check_default(cat: &Catalog, info: &SessionInfo, d: &Expr, col: &str, ty: &DataType) -> PgResult<()> {
     if crate::analyze::contains_sublink(d) {
         return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot use subquery in DEFAULT expression");
     }
-    let tmp = Catalog::new();
-    let mut b = Binder::new(&tmp, info, &[]);
+    let mut b = Binder::new(cat, info, &[]);
     b.push_empty_scope("DEFAULT expressions");
     let (e, t) = b.bind_scalar(d).map_err(|e| {
         if e.sqlstate == code::UNDEFINED_COLUMN {
@@ -1140,11 +1169,13 @@ fn check_default(info: &SessionInfo, d: &Expr, col: &str, ty: &DataType) -> PgRe
     Ok(())
 }
 
-fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool, taken: &dyn Fn(&str) -> bool) -> PgResult<Table> {
+fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool, taken: &dyn Fn(&str) -> bool, cat: &Catalog) -> PgResult<Table> {
     if validate && c.name.len() > 63 {
         return pg_err!(code::SYNTAX_ERROR, "identifier too long");
     }
     let mut columns: Vec<Column> = Vec::new();
+    // names of the sequences made for this table's columns
+    let mut seq_names: Vec<String> = Vec::new();
     for cd in &c.columns {
         if columns.iter().any(|x| x.name == cd.name) {
             return pg_err!(code::DUPLICATE_COLUMN, "column \"{}\" specified more than once", cd.name);
@@ -1152,10 +1183,11 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
         let ty = cd.type_name.resolve()?;
         if validate {
             if let Some(d) = &cd.default {
-                check_default(info, d, &cd.name, &ty)?;
+                check_default(cat, info, d, &cd.name, &ty)?;
             }
         }
-        columns.push(Column { name: cd.name.clone(), ty, not_null: cd.not_null, default: cd.default.clone(), serial: cd.serial, seq_name: cd.seq_name.clone(), not_null_name: cd.not_null_name.clone() });
+        let col = column_from_def(cd, ty, &c.name, validate, cat, &mut seq_names)?;
+        columns.push(col);
     }
     let mut unique: Vec<UniqueConstraint> = Vec::new();
     let mut add = |cols: Vec<usize>, primary: bool, given: Option<&String>, columns: &mut Vec<Column>| -> PgResult<()> {
@@ -1232,6 +1264,44 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
     Ok(t)
 }
 
+/// The catalog column of a column definition. A new serial or identity
+/// column (`validate`) gets its sequence, without an oid yet; a stored
+/// one has its sequence written out.
+fn column_from_def(cd: &crate::ast::ColumnDef, ty: DataType, table: &str, validate: bool, cat: &Catalog, seq_names: &mut Vec<String>) -> PgResult<Column> {
+    let identity = cd.identity.as_ref().map(|i| if i.always { 'a' } else { 'd' });
+    let seq = if let Some((name, oid, opts)) = &cd.owned_seq {
+        Some(crate::catalog::OwnedSeq { name: name.clone(), oid: *oid, params: crate::sequence::params_from(opts)? })
+    } else if validate && (cd.serial || cd.identity.is_some()) {
+        let opts = cd.identity.as_ref().map(|i| i.options.as_slice()).unwrap_or(&[]);
+        let s = crate::sequence::column_sequence(cat, table, &cd.name, &ty, cd.identity.is_some(), opts, seq_names)?;
+        seq_names.push(s.name.clone());
+        Some(s)
+    } else if cd.serial || cd.identity.is_some() {
+        // written by an older version: the sequence follows the column
+        let name = cd.seq_name.clone().unwrap_or_else(|| format!("{table}_{}_seq", cd.name));
+        Some(crate::catalog::OwnedSeq { name, oid: None, params: crate::catalog::SeqParams::ascending(ty.clone()) })
+    } else {
+        None
+    };
+    let default = cd.default.as_ref().map(canonical_default);
+    Ok(Column { name: cd.name.clone(), ty, not_null: cd.not_null, default, serial: cd.serial, identity, seq, not_null_name: cd.not_null_name.clone() })
+}
+
+/// A default as stored: nextval() names its sequence without a schema,
+/// as regclass output would
+fn canonical_default(e: &Expr) -> Expr {
+    let mut e = e.clone();
+    fn walk(e: &mut Expr) {
+        if let Some(n) = crate::sequence::nextval_target(e) {
+            *e = crate::sequence::nextval_expr(&n);
+            return;
+        }
+        e.for_each_child_mut(&mut walk);
+    }
+    walk(&mut e);
+    e
+}
+
 /// ALTER TABLE ... ADD CHECK / FOREIGN KEY (and those of ADD COLUMN)
 fn add_table_constraint(
     cat: &Catalog,
@@ -1278,7 +1348,7 @@ fn rename_column_refs(e: &mut Expr, from: &str, to: &str) {
 
 /// reportDependentObjects()'s NOTICE: one object, or a count and a DETAIL
 /// line for each ("message\u{1}detail")
-fn cascade_notice(objs: &[String]) -> String {
+pub(crate) fn cascade_notice(objs: &[String]) -> String {
     if objs.len() == 1 {
         format!("drop cascades to {}", objs[0])
     } else {
@@ -1301,7 +1371,7 @@ fn drop_fkeys(storage: &Storage, txn: &mut Txn, cat: &Catalog, which: &[(String,
 }
 
 /// Replace a table's stored definition (its indexes keep theirs)
-fn write_table_def(storage: &Storage, txn: &mut Txn, t: &Table) -> PgResult<()> {
+pub(crate) fn write_table_def(storage: &Storage, txn: &mut Txn, t: &Table) -> PgResult<()> {
     storage.write(txn, CATALOG_TREE, vec![Datum::Text(t.name.clone())], WriteMode::Delete, None)?;
     catalog_insert(storage, txn, &t.name, t.oid, &table_sql(t), "table")
 }
@@ -1536,18 +1606,15 @@ fn insert_targets(t: &Table, cols: &[String]) -> PgResult<Vec<usize>> {
     Ok(out)
 }
 
-/// Evaluate a column's default; serial columns draw from the table sequence.
-pub(crate) fn eval_default(storage: &Storage, t: &Table, ci: usize, info: &SessionInfo) -> PgResult<Datum> {
+/// Evaluate a column's default; serial and identity columns draw from
+/// their sequence.
+pub(crate) fn eval_default(cat: &Catalog, t: &Table, ci: usize, info: &SessionInfo) -> PgResult<Datum> {
     let col = &t.columns[ci];
-    if col.serial {
-        let v = storage.nextval(t.oid, ci as u16);
-        return crate::exec::make_int(v, &col.ty).map_err(|_| {
-            PgError::new("2200H", format!("nextval: reached maximum value of sequence \"{}\"", crate::syscat::seq_name(t, col)))
-        });
+    if col.serial || col.identity.is_some() {
+        return crate::sequence::column_nextval(info, t, ci);
     }
     let Some(d) = &col.default else { return Ok(Datum::Null) };
-    let cat = Catalog::new();
-    let mut b = Binder::new(&cat, info, &[]);
+    let mut b = Binder::new(cat, info, &[]);
     b.push_empty_scope("DEFAULT expressions");
     // the default's locations refer to the CREATE TABLE text
     let nopos = |mut e: PgError| {
@@ -1556,7 +1623,7 @@ pub(crate) fn eval_default(storage: &Storage, t: &Table, ci: usize, info: &Sessi
     };
     let (e, ty) = b.bind_scalar(d).map_err(nopos)?;
     let e = b.coerce_assign(e, &ty, &col.name, &col.ty).map_err(nopos)?;
-    let ctx = ExecCtx::new(&cat, &NoRows, &[], info);
+    let ctx = ExecCtx::new(cat, &NoRows, &[], info);
     eval(&e, &vec![], &ctx, None)
 }
 
@@ -1819,6 +1886,30 @@ fn insert(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, i
     // setTargetTable(): at the relation
     let t = lookup(cat, &i.table).map_err(|e| crate::analyze::errpos(e, i.table_loc.get()))?;
     let targets = insert_targets(t, &i.columns)?;
+    // rewriteTargetListIU(): GENERATED ALWAYS columns take only DEFAULT
+    // unless OVERRIDING SYSTEM VALUE; OVERRIDING USER VALUE ignores what
+    // is given for identity columns
+    let mut ignore = vec![false; targets.len()];
+    for (k, &ci) in targets.iter().enumerate() {
+        let col = &t.columns[ci];
+        let Some(kind) = col.identity else { continue };
+        if i.overriding == Some(false) {
+            ignore[k] = true;
+            continue;
+        }
+        if kind == 'a' && i.overriding != Some(true) {
+            let given = match &i.source {
+                InsertSource::DefaultValues => false,
+                InsertSource::Values(rows) => rows.iter().any(|r| r.get(k).is_some_and(|e| !matches!(e, Expr::Default))),
+                InsertSource::Select(_) => true,
+            };
+            if given {
+                return Err(PgError::new(code::GENERATED_ALWAYS, format!("cannot insert a non-DEFAULT value into column \"{}\"", col.name))
+                    .with_detail(format!("Column \"{}\" is an identity column defined as GENERATED ALWAYS.", col.name))
+                    .with_hint("Use OVERRIDING SYSTEM VALUE to override."));
+            }
+        }
+    }
 
     // Build the source rows as (target index -> value or DEFAULT)
     let source: Vec<Vec<Option<Datum>>> = match &i.source {
@@ -1885,7 +1976,7 @@ fn insert(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, i
         let mut row: Row = vec![Datum::Null; t.columns.len()];
         let mut provided = vec![false; t.columns.len()];
         for (k, v) in vals.into_iter().enumerate() {
-            if let Some(d) = v {
+            if let Some(d) = v.filter(|_| !ignore[k]) {
                 row[targets[k]] = d;
                 provided[targets[k]] = true;
             }
@@ -1894,8 +1985,8 @@ fn insert(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, i
         // planning, so an error there happens before any nextval()
         for serial_pass in [false, true] {
             for ci in 0..t.columns.len() {
-                if !provided[ci] && t.columns[ci].serial == serial_pass {
-                    row[ci] = eval_default(storage, t, ci, info)?;
+                if !provided[ci] && seq_default(&t.columns[ci]) == serial_pass {
+                    row[ci] = eval_default(cat, t, ci, info)?;
                 }
             }
         }
@@ -1988,6 +2079,10 @@ fn update(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, u
             assigns.push((ci, None));
             continue;
         }
+        if t.columns[ci].identity == Some('a') {
+            return Err(PgError::new(code::GENERATED_ALWAYS, format!("column \"{c}\" can only be updated to DEFAULT"))
+                .with_detail(format!("Column \"{c}\" is an identity column defined as GENERATED ALWAYS.")));
+        }
         let (x, ty) = b.bind_scalar(e)?;
         assigns.push((ci, Some(b.coerce_assign(x, &ty, c, &t.columns[ci].ty).map_err(|er| crate::analyze::assign_errpos(er, e))?)));
     }
@@ -1999,7 +2094,7 @@ fn update(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, u
         for (ci, e) in &assigns {
             row[*ci] = match e {
                 Some(e) => eval(e, old, &ctx, None)?,
-                None => eval_default(storage, t, *ci, info)?,
+                None => eval_default(cat, t, *ci, info)?,
             };
         }
         check_not_null(t, &row)?;
@@ -2062,10 +2157,15 @@ pub(crate) fn write_update(storage: &Storage, txn: &mut Txn, t: &Table, changes:
     Ok(done)
 }
 
+/// The column's default is its own sequence's nextval() (serial, identity)
+fn seq_default(c: &crate::catalog::Column) -> bool {
+    c.serial || c.identity.is_some()
+}
+
 /// contain_volatile_functions() of a column's default: serial's nextval(),
 /// or a volatile function
 fn default_is_volatile(c: &crate::catalog::Column) -> bool {
-    if c.serial {
+    if seq_default(c) {
         return true;
     }
     let Some(d) = &c.default else { return false };
@@ -2202,8 +2302,8 @@ fn copy_from(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo
             }
             for serial_pass in [false, true] {
                 for ci in 0..t.columns.len() {
-                    if !provided[ci] && t.columns[ci].serial == serial_pass {
-                        row[ci] = eval_default(storage, t, ci, info)?;
+                    if !provided[ci] && seq_default(&t.columns[ci]) == serial_pass {
+                        row[ci] = eval_default(cat, t, ci, info)?;
                     }
                 }
             }
@@ -2311,15 +2411,24 @@ fn table_sql(t: &Table) -> String {
             c.ty.name()
         };
         let mut s = format!("{} {}", quote_ident(&c.name), ty);
-        if let Some(sn) = c.seq_name.as_ref().filter(|_| c.serial) {
-            s.push_str(&format!(" SEQUENCE NAME {}", quote_ident(sn)));
+        if let Some(sq) = &c.seq {
+            s.push_str(&format!(" OWNED SEQUENCE {}", quote_ident(&sq.name)));
+            if let Some(o) = sq.oid {
+                s.push_str(&format!(" OID {o}"));
+            }
+            s.push_str(&format!(" ({})", crate::sequence::params_sql(&sq.params)));
         }
         if let Some(nn) = c.not_null_name.as_ref().filter(|_| c.not_null) {
             s.push_str(&format!(" CONSTRAINT {} NOT NULL", quote_ident(nn)));
-        } else if c.not_null && !c.serial {
+        } else if c.not_null && !c.serial && c.identity.is_none() {
             s.push_str(" NOT NULL");
         } else if !c.not_null && c.serial {
             s.push_str(" NULL");
+        }
+        match c.identity {
+            Some('a') => s.push_str(" GENERATED ALWAYS AS IDENTITY"),
+            Some(_) => s.push_str(" GENERATED BY DEFAULT AS IDENTITY"),
+            None => {}
         }
         if let Some(d) = &c.default {
             s.push_str(&format!(" DEFAULT {}", d.to_sql()));
@@ -2428,6 +2537,9 @@ fn constraint_cols(t: &Table, names: &[String]) -> PgResult<Vec<usize>> {
 
 fn alter_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, a: &AlterTableStmt) -> PgResult<ExecResult> {
     let Some(old) = cat.tables.get(&a.table) else {
+        if let Some(s) = cat.sequences.get(&a.table) {
+            return crate::sequence::alter_table_on_sequence(storage, txn, cat, s, &a.actions);
+        }
         if a.if_exists {
             return Ok(ExecResult::command("ALTER TABLE").with_notice(format!("relation \"{}\" does not exist, skipping", a.table)));
         }
@@ -2436,6 +2548,8 @@ fn alter_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionIn
     // ALTER TABLE takes an exclusive lock: wait for running writers, block new ones
     storage.mark_ddl(txn, old.oid)?;
     let mut t = old.clone();
+    // sequences of older versions get oids before columns can move
+    crate::sequence::migrate_legacy(storage, &mut t);
     let mut src: Vec<ColSrc> = (0..t.columns.len()).map(ColSrc::Old).collect();
     let mut rewrite = false;
     let mut check_nulls = false;
@@ -2466,9 +2580,12 @@ fn alter_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionIn
                 }
                 let ty = col.type_name.resolve()?;
                 if let Some(d) = &col.default {
-                    check_default(info, d, &col.name, &ty)?;
+                    check_default(cat, info, d, &col.name, &ty)?;
                 }
-                t.columns.push(Column { name: col.name.clone(), ty, not_null: col.not_null, default: col.default.clone(), serial: col.serial, seq_name: None, not_null_name: col.not_null_name.clone() });
+                let taken_seqs: Vec<String> = t.columns.iter().filter_map(|c| c.seq.as_ref().map(|s| s.name.clone())).collect();
+                let mut new_seqs = taken_seqs.clone();
+                let newcol = column_from_def(col, ty, &t.name, true, cat, &mut new_seqs)?;
+                t.columns.push(newcol);
                 src.push(ColSrc::Default);
                 let i = t.columns.len() - 1;
                 if col.primary_key {
@@ -2671,7 +2788,7 @@ fn alter_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionIn
                     return pg_err!(code::FEATURE_NOT_SUPPORTED, "changing a serial column to a non-integer type is not implemented yet");
                 }
                 if let Some(d) = &t.columns[i].default {
-                    check_default(info, d, column, &to).map_err(|_| {
+                    check_default(cat, info, d, column, &to).map_err(|_| {
                         PgError::new(code::DATATYPE_MISMATCH, format!("default for column \"{column}\" cannot be cast automatically to type {}", to.name()))
                     })?;
                 }
@@ -2683,15 +2800,29 @@ fn alter_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionIn
             AlterAction::SetDefault { column, default } => {
                 let i = col_of(&t, column)?;
                 if let Some(d) = default {
-                    check_default(info, d, column, &t.columns[i].ty)?;
+                    check_default(cat, info, d, column, &t.columns[i].ty)?;
                 }
-                // a serial column's default is its sequence; replacing or
-                // dropping it detaches the column from the sequence
-                t.columns[i].serial = false;
-                t.columns[i].default = default.clone();
+                if default.is_some() && t.columns[i].identity.is_some() {
+                    return pg_err!(code::SYNTAX_ERROR, "column \"{column}\" of relation \"{}\" is an identity column", t.name);
+                }
+                // a serial column's default is its sequence's nextval();
+                // replacing or dropping it leaves the sequence owned by the
+                // column, as PostgreSQL's dependency does
+                let c = &mut t.columns[i];
+                c.serial = false;
+                c.default = default.as_ref().map(canonical_default);
+                if let (Some(d), Some(s)) = (&c.default, &c.seq)
+                    && crate::sequence::default_is_nextval_of(d, &s.name)
+                {
+                    c.serial = true;
+                    c.default = None;
+                }
             }
             AlterAction::SetNotNull { column, not_null } => {
                 let i = col_of(&t, column)?;
+                if !*not_null && t.columns[i].identity.is_some() {
+                    return pg_err!(code::SYNTAX_ERROR, "column \"{column}\" of relation \"{}\" is an identity column", t.name);
+                }
                 if !*not_null && t.unique.iter().any(|u| u.primary && u.columns.contains(&i)) {
                     return pg_err!("42P16", "column \"{column}\" is in a primary key");
                 }
@@ -2744,6 +2875,20 @@ fn alter_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionIn
                     f.name = to.clone();
                 }
             }
+            AlterAction::AddIdentity { column, always, options } => {
+                let i = col_of(&t, column)?;
+                crate::sequence::add_identity(cat, &mut t, i, *always, options)?;
+            }
+            AlterAction::SetIdentity { column, always, options } => {
+                let i = col_of(&t, column)?;
+                crate::sequence::set_identity(storage, &mut t, i, *always, options)?;
+            }
+            AlterAction::DropIdentity { column, if_exists } => {
+                let i = col_of(&t, column)?;
+                if !crate::sequence::drop_identity(&mut t, i, *if_exists)? {
+                    notices.push(("NOTICE", format!("column \"{column}\" of relation \"{}\" is not an identity column, skipping", t.name)));
+                }
+            }
             AlterAction::RenameConstraint { from, to } => {
                 let Some(k) = t.unique.iter().position(|u| &u.name == from) else {
                     return pg_err!(code::UNDEFINED_OBJECT, "constraint \"{from}\" for table \"{}\" does not exist", t.name);
@@ -2771,14 +2916,8 @@ fn alter_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionIn
         }
     }
 
-    // serial columns that moved keep their sequence position
-    for (j, sc) in src.iter().enumerate() {
-        if let ColSrc::Old(i) = sc {
-            if t.columns[j].serial && *i != j {
-                storage.seq_advance(old.oid, j as u16, storage.seq_value(old.oid, *i as u16));
-            }
-        }
-    }
+    // new serial and identity columns' sequences
+    crate::sequence::create_column_sequences(storage, &mut t);
 
     let new_indexes: Vec<bool> = t.indexes.iter().map(|x| rewrite || x.oid == 0).collect();
     let need_rows = rewrite || check_nulls || new_indexes.iter().any(|b| *b) || !verify_checks.is_empty();
@@ -2792,7 +2931,7 @@ fn alter_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionIn
                 for (j, sc) in src.iter().enumerate() {
                     r.push(match sc {
                         ColSrc::Old(i) => row[*i].clone(),
-                        ColSrc::Default => eval_default(storage, &t, j, info)?,
+                        ColSrc::Default => eval_default(cat, &t, j, info)?,
                         ColSrc::Expr(e) => eval(e, row, &ectx, None)?,
                     });
                 }
@@ -2918,15 +3057,11 @@ fn alter_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionIn
     Ok(r)
 }
 
-/// A serial column keeps its sequence's name when the table or column is
-/// renamed.
+/// NOT NULL constraints keep their names when the table or column is
+/// renamed (sequence names are always stored).
 fn freeze_seq_names(t: &mut Table) {
-    let names: Vec<Option<String>> = t.columns.iter().map(|c| c.serial.then(|| crate::syscat::seq_name(t, c))).collect();
     let nn: Vec<String> = t.columns.iter().map(|c| crate::syscat::not_null_name(t, c)).collect();
-    for ((c, n), nn) in t.columns.iter_mut().zip(names).zip(nn) {
-        if c.serial && c.seq_name.is_none() {
-            c.seq_name = n;
-        }
+    for (c, nn) in t.columns.iter_mut().zip(nn) {
         // NOT NULL constraints keep their names too
         if c.not_null && c.not_null_name.is_none() {
             c.not_null_name = Some(nn);
@@ -2977,7 +3112,7 @@ fn create_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionI
         }
         // validate before allocating anything
         let names = schema_constraint_names(cat);
-        let mut t = build_table(c, 0, info, true, &|n| names.contains(n))?;
+        let mut t = build_table(c, 0, info, true, &|n| names.contains(n), cat)?;
         // NOT VALID means nothing in CREATE TABLE (transformCheckConstraints,
         // transformFKConstraints): only NOT ENFORCED leaves them unvalidated
         t.checks.iter_mut().for_each(|c| c.not_valid = !c.enforced);
@@ -2992,8 +3127,12 @@ fn create_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionI
         }
         let oid = storage.alloc_oid();
         storage.create_tree(txn, oid)?;
-        // constraint names chosen here are stored with the definition
-        let sql = if t.checks.is_empty() && t.fkeys.is_empty() { c.source.clone() } else { table_sql(&t) };
+        t.oid = oid;
+        // serial and identity columns' sequences (generateSerialSequence)
+        crate::sequence::create_column_sequences(storage, &mut t);
+        // constraint names and sequences chosen here are stored with the definition
+        let has_seq = t.columns.iter().any(|c| c.seq.is_some());
+        let sql = if t.checks.is_empty() && t.fkeys.is_empty() && !has_seq { c.source.clone() } else { table_sql(&t) };
         catalog_insert(storage, txn, &c.name, oid, &sql, "table")?;
         // every UNIQUE constraint other than the primary key gets an index tree
         for u in t.unique.iter().filter(|u| !u.primary) {
