@@ -1,0 +1,611 @@
+//! Port of the transition machinery of src/backend/executor/nodeAgg.c
+//! (PostgreSQL 19.0) and of the aggregate support functions it calls:
+//! every plain aggregate runs as pg_aggregate describes it — an initial
+//! value parsed from agginitval with the transition type's input function,
+//! the transition function (aggtransfn) applied per input row with
+//! nodeAgg.c's strictness rules, and the final function (aggfinalfn).
+//!
+//! The support functions come from int8.c (int8inc*), int.c/int8.c/float.c
+//! /numeric.c/varlena.c/date.c/timestamp.c/oid.c/arrayfuncs.c (the
+//! *larger/*smaller and bitwise transition functions), bool.c
+//! (booland/boolor_statefunc), float.c (float8_accum, float8_regr_accum and
+//! their finals), numeric.c (NumericAggState and Int128AggState
+//! aggregates, int2/int4_sum, int2/int4_avg_accum, int8_avg), timestamp.c
+//! (interval_avg_accum, interval_avg, interval_sum), array_userfuncs.c
+//! (array_agg_transfn/finalfn), varlena.c (string_agg_transfn/finalfn) and
+//! any_value_transfn. Internal-typed states are Rust structs.
+//!
+//! Not ported: moving-aggregate (inverse transition), combine and
+//! serialization functions (no parallel aggregation), ordered-set and
+//! hypothetical-set aggregates, and the aggregates over types rustyelephant
+//! lacks (money, bit, inet, json/jsonb, xml, ranges, bytea, ...).
+
+use crate::adt::float::{Accum, AccumFinal, RegrAccum, RegrFinal};
+use crate::datetime::Interval;
+use crate::error::{PgError, PgResult, code};
+use crate::numeric::Numeric;
+use crate::pg_err;
+use crate::types::{ArrayVal, DataType, Datum, compare_datums};
+use std::cmp::Ordering;
+
+/// numeric.c NumericAggState (sums kept exactly; maxScale is only needed
+/// by the inverse transition functions)
+#[derive(Debug, Clone)]
+pub struct NumericAggState {
+    calc_sum_x2: bool,
+    n: i64,
+    sum_x: Numeric,
+    sum_x2: Numeric,
+    nan: i64,
+    pinf: i64,
+    ninf: i64,
+}
+
+/// numeric.c Int128AggState
+#[derive(Debug, Clone)]
+pub struct Int128AggState {
+    calc_sum_x2: bool,
+    n: i64,
+    sum_x: i128,
+    sum_x2: i128,
+}
+
+/// timestamp.c IntervalAggState
+#[derive(Debug, Clone, Default)]
+pub struct IntervalAggState {
+    n: i64,
+    sum_x: Interval,
+    pinf: i64,
+    ninf: i64,
+}
+
+/// An internal-typed transition value
+#[derive(Debug, Clone)]
+pub enum Internal {
+    Numeric(NumericAggState),
+    Int128(Int128AggState),
+    Interval(IntervalAggState),
+    /// array_userfuncs.c ArrayBuildState
+    ArrayBuild(Vec<Datum>),
+    /// varlena.c string_agg's StringInfo, with the length of the leading
+    /// delimiter to skip
+    StringAgg { buf: String, cursor: usize },
+}
+
+/// A transition value: a datum (possibly NULL) or an internal state
+#[derive(Debug, Clone)]
+pub enum TransValue {
+    Datum(Datum),
+    Internal(Box<Internal>),
+}
+
+impl TransValue {
+    fn is_null(&self) -> bool {
+        matches!(self, TransValue::Datum(Datum::Null))
+    }
+    fn datum(&self) -> &Datum {
+        match self {
+            TransValue::Datum(d) => d,
+            TransValue::Internal(_) => &Datum::Null,
+        }
+    }
+}
+
+/// AggStatePerGroupData: the transition value of one group
+#[derive(Debug, Clone)]
+pub struct PerGroup {
+    value: TransValue,
+    /// noTransValue: a strict transition function with a NULL initial
+    /// value takes the first non-NULL input as its state
+    no_trans_value: bool,
+}
+
+/// The parts of an aggregate the executor needs (AggStatePerTransData and
+/// AggStatePerAggData), from pg_aggregate and pg_proc
+#[derive(Debug, Clone, PartialEq)]
+pub struct AggDef {
+    pub aggfnoid: u32,
+    pub transfn: &'static str,
+    pub transfn_strict: bool,
+    pub finalfn: Option<&'static str>,
+    pub finalfn_strict: bool,
+    pub trans_type: u32,
+    pub init: Option<Datum>,
+}
+
+const INTERNALOID: u32 = 2281;
+
+/// Build the definition of aggregate `aggfnoid`; None when one of its
+/// support functions is not ported
+pub fn agg_def(aggfnoid: u32, input: &[DataType]) -> PgResult<Option<AggDef>> {
+    let Some(agg) = crate::pgcat::data::AGGREGATES.iter().find(|a| a.func == aggfnoid) else { return Ok(None) };
+    let Some(tf) = crate::pgcat::proc_row(agg.transfn) else { return Ok(None) };
+    let ff = if agg.finalfn != 0 { crate::pgcat::proc_row(agg.finalfn) } else { None };
+    if !has_transfn(tf.src, input) || ff.is_some_and(|f| !has_finalfn(f.src)) {
+        return Ok(None);
+    }
+    // the transition type of a polymorphic aggregate follows the input
+    let trans_type = match agg.transtype {
+        t if crate::pgcat::parse_coerce::is_polymorphic_type(t) => input.first().map(|t| t.oid()).unwrap_or(t),
+        t => t,
+    };
+    let init = match agg.initval {
+        None => None,
+        Some(s) => {
+            let Some(ty) = DataType::from_oid(trans_type) else { return Ok(None) };
+            Some(crate::types::datum_from_text(s, &ty)?)
+        }
+    };
+    // nodeAgg.c: a strict transition function with no initial value takes
+    // the first input as its state, so the types must agree
+    if tf.strict && init.is_none() && trans_type != INTERNALOID {
+        let first = input.first().map(|t| t.oid()).unwrap_or(0);
+        if !crate::pgcat::parse_coerce::is_binary_coercible(first, trans_type) && first != trans_type {
+            return pg_err!("42P13", "aggregate {aggfnoid} needs to have compatible input type and transition type");
+        }
+    }
+    Ok(Some(AggDef {
+        aggfnoid,
+        transfn: tf.src,
+        transfn_strict: tf.strict,
+        finalfn: ff.map(|f| f.src),
+        finalfn_strict: ff.is_some_and(|f| f.strict),
+        trans_type,
+        init,
+    }))
+}
+
+/// initialize_aggregate()
+pub fn initialize(def: &AggDef) -> PerGroup {
+    PerGroup { value: TransValue::Datum(def.init.clone().unwrap_or(Datum::Null)), no_trans_value: def.init.is_none() }
+}
+
+/// advance_transition_function()
+pub fn advance(def: &AggDef, g: &mut PerGroup, args: &[Datum], arg_type: &DataType) -> PgResult<()> {
+    if def.transfn_strict {
+        // skip any NULL input; a strict function never sees them
+        if args.iter().any(|a| a.is_null()) {
+            return Ok(());
+        }
+        if g.no_trans_value {
+            // the first non-NULL input becomes the transition value
+            g.value = TransValue::Datum(args[0].clone());
+            g.no_trans_value = false;
+            return Ok(());
+        }
+        if g.value.is_null() {
+            // a strict transition function returned NULL: it stays NULL
+            return Ok(());
+        }
+    }
+    let old = std::mem::replace(&mut g.value, TransValue::Datum(Datum::Null));
+    g.value = transfn(def, old, args, arg_type)?;
+    Ok(())
+}
+
+/// finalize_aggregate()
+pub fn finalize(def: &AggDef, g: &PerGroup, arg_type: &DataType) -> PgResult<Datum> {
+    match def.finalfn {
+        None => Ok(g.value.datum().clone()),
+        Some(_) if def.finalfn_strict && g.value.is_null() => Ok(Datum::Null),
+        Some(f) => finalfn(f, &g.value, arg_type),
+    }
+}
+
+// ----------------------------------------------------------------------
+// transition functions
+
+fn has_transfn(src: &str, input: &[DataType]) -> bool {
+    match src {
+        "int8inc" | "int8inc_any" | "int8inc_float8_float8" | "int2_sum" | "int4_sum" | "float4pl" | "float8pl" | "booland_statefunc"
+        | "boolor_statefunc" | "float4_accum" | "float8_accum" | "float8_regr_accum" | "int2_avg_accum" | "int4_avg_accum"
+        | "numeric_avg_accum" | "numeric_accum" | "int8_accum" | "int2_accum" | "int4_accum" | "int8_avg_accum" | "interval_avg_accum"
+        | "string_agg_transfn" | "any_value_transfn" => true,
+        // array_agg over a type rustyelephant has arrays of
+        "array_agg_transfn" => input.first().is_some_and(|t| !t.is_array() && DataType::from_oid(t.array_oid()).is_some()),
+        "int2and" | "int4and" | "int8and" | "int2or" | "int4or" | "int8or" | "int2xor" | "int4xor" | "int8xor" => true,
+        _ => larger_smaller(src).is_some(),
+    }
+}
+
+/// the *larger / *smaller transition functions: Some(larger)
+fn larger_smaller(src: &str) -> Option<bool> {
+    let (base, larger) = if let Some(b) = src.strip_suffix("larger") {
+        (b, true)
+    } else if let Some(b) = src.strip_suffix("smaller") {
+        (b, false)
+    } else {
+        return None;
+    };
+    let base = base.strip_suffix('_').unwrap_or(base);
+    matches!(base, "int2" | "int4" | "int8" | "float4" | "float8" | "numeric" | "text" | "bpchar" | "date" | "time" | "timestamp" | "timestamptz" | "interval" | "oid" | "array")
+        .then_some(larger)
+}
+
+fn int_arg(d: &Datum) -> i64 {
+    d.as_i64().unwrap_or(0)
+}
+
+fn bigint_range() -> PgError {
+    PgError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, "bigint out of range")
+}
+
+fn float_array(d: &Datum) -> Vec<f64> {
+    match d {
+        Datum::Array(a) => a.items.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect(),
+        _ => vec![],
+    }
+}
+
+fn to_float_array(v: &[f64]) -> TransValue {
+    TransValue::Datum(ArrayVal::new(v.iter().map(|x| Datum::Float8(*x)).collect(), &DataType::Float8))
+}
+
+fn int8_array(d: &Datum) -> PgResult<(i64, i64)> {
+    match d {
+        Datum::Array(a) if a.items.len() == 2 && !a.items.iter().any(|x| x.is_null()) => Ok((int_arg(&a.items[0]), int_arg(&a.items[1]))),
+        _ => pg_err!(code::INTERNAL_ERROR, "expected 2-element int8 array"),
+    }
+}
+
+fn internal_mut(v: &mut TransValue) -> Option<&mut Internal> {
+    match v {
+        TransValue::Internal(b) => Some(b),
+        _ => None,
+    }
+}
+
+fn transfn(def: &AggDef, state: TransValue, args: &[Datum], arg_type: &DataType) -> PgResult<TransValue> {
+    let src = def.transfn;
+    let d = |v: Datum| Ok(TransValue::Datum(v));
+    if let Some(larger) = larger_smaller(src) {
+        // (state > input) ? state : input, and the mirror image
+        let s = state.datum().clone();
+        let o = compare_datums(&s, &args[0]);
+        let keep = if larger { o == Ordering::Greater } else { o == Ordering::Less };
+        return d(if keep { s } else { args[0].clone() });
+    }
+    match src {
+        // int8.c: count(*) and count(x)
+        "int8inc" | "int8inc_any" | "int8inc_float8_float8" => d(Datum::Int8(int_arg(state.datum()).checked_add(1).ok_or_else(bigint_range)?)),
+        // numeric.c int2_sum / int4_sum: not strict, int8 state, no
+        // overflow check
+        "int2_sum" | "int4_sum" => {
+            let s = state.datum();
+            match (s.is_null(), args[0].is_null()) {
+                (true, true) => d(Datum::Null),
+                (true, false) => d(Datum::Int8(int_arg(&args[0]))),
+                (false, true) => d(s.clone()),
+                (false, false) => d(Datum::Int8(int_arg(s).wrapping_add(int_arg(&args[0])))),
+            }
+        }
+        "float4pl" => {
+            let (a, b) = (state.datum().as_f64().unwrap_or(0.0) as f32, args[0].as_f64().unwrap_or(0.0) as f32);
+            d(Datum::Float4(crate::adt::float::float4_arith(crate::adt::float::ArithKind::Add, a, b)?))
+        }
+        "float8pl" => {
+            let (a, b) = (state.datum().as_f64().unwrap_or(0.0), args[0].as_f64().unwrap_or(0.0));
+            d(Datum::Float8(crate::adt::float::float8_arith(crate::adt::float::ArithKind::Add, a, b)?))
+        }
+        "int2and" | "int4and" | "int8and" | "int2or" | "int4or" | "int8or" | "int2xor" | "int4xor" | "int8xor" => {
+            use crate::adt::int::IntOp;
+            let op = if src.ends_with("and") {
+                IntOp::And
+            } else if src.ends_with("xor") {
+                IntOp::Xor
+            } else {
+                IntOp::Or
+            };
+            let ty = DataType::from_oid(def.trans_type).unwrap_or(DataType::Int8);
+            d(crate::adt::int::call(op, &[state.datum().clone(), args[0].clone()], &ty)?)
+        }
+        // bool.c
+        "booland_statefunc" => d(Datum::Bool(state.datum().as_bool().unwrap_or(false) && args[0].as_bool().unwrap_or(false))),
+        "boolor_statefunc" => d(Datum::Bool(state.datum().as_bool().unwrap_or(false) || args[0].as_bool().unwrap_or(false))),
+        // float.c: float8[] transition values
+        "float4_accum" | "float8_accum" => {
+            let mut acc = Accum::from_array(&float_array(state.datum()));
+            acc.add(args[0].as_f64().unwrap_or(0.0))?;
+            Ok(to_float_array(&acc.to_array()))
+        }
+        "float8_regr_accum" => {
+            let mut acc = RegrAccum::from_array(&float_array(state.datum()));
+            acc.add(args[0].as_f64().unwrap_or(0.0), args[1].as_f64().unwrap_or(0.0))?;
+            Ok(to_float_array(&acc.to_array()))
+        }
+        // numeric.c: int8[] {count, sum}
+        "int2_avg_accum" | "int4_avg_accum" => {
+            let (count, sum) = int8_array(state.datum())?;
+            let items = vec![Datum::Int8(count + 1), Datum::Int8(sum.wrapping_add(int_arg(&args[0])))];
+            d(ArrayVal::new(items, &DataType::Int8))
+        }
+        // numeric.c: NumericAggState / Int128AggState (not strict)
+        "numeric_avg_accum" | "numeric_accum" | "int8_accum" => {
+            let mut state = state;
+            if state.is_null() {
+                state = TransValue::Internal(Box::new(Internal::Numeric(NumericAggState {
+                    calc_sum_x2: src != "numeric_avg_accum",
+                    n: 0,
+                    sum_x: Numeric::zero(),
+                    sum_x2: Numeric::zero(),
+                    nan: 0,
+                    pinf: 0,
+                    ninf: 0,
+                })));
+            }
+            if !args[0].is_null() {
+                let x = match &args[0] {
+                    Datum::Numeric(n) => n.clone(),
+                    other => Numeric::from_i64(int_arg(other)),
+                };
+                if let Some(Internal::Numeric(st)) = internal_mut(&mut state) {
+                    do_numeric_accum(st, &x)?;
+                }
+            }
+            Ok(state)
+        }
+        "int2_accum" | "int4_accum" | "int8_avg_accum" => {
+            let mut state = state;
+            if state.is_null() {
+                state = TransValue::Internal(Box::new(Internal::Int128(Int128AggState { calc_sum_x2: src != "int8_avg_accum", n: 0, sum_x: 0, sum_x2: 0 })));
+            }
+            if !args[0].is_null() {
+                let v = int_arg(&args[0]) as i128;
+                if let Some(Internal::Int128(st)) = internal_mut(&mut state) {
+                    // do_int128_accum()
+                    if st.calc_sum_x2 {
+                        st.sum_x2 += v * v;
+                    }
+                    st.sum_x += v;
+                    st.n += 1;
+                }
+            }
+            Ok(state)
+        }
+        // timestamp.c
+        "interval_avg_accum" => {
+            let mut state = state;
+            if state.is_null() {
+                state = TransValue::Internal(Box::new(Internal::Interval(IntervalAggState::default())));
+            }
+            if let (Datum::Interval(v), Some(Internal::Interval(st))) = (&args[0], internal_mut(&mut state)) {
+                // do_interval_accum(): infinite intervals are only counted
+                if v.months == i32::MIN && v.days == i32::MIN && v.micros == i64::MIN {
+                    st.ninf += 1;
+                } else if v.months == i32::MAX && v.days == i32::MAX && v.micros == i64::MAX {
+                    st.pinf += 1;
+                } else {
+                    st.sum_x = crate::datetime::interval_add(&st.sum_x, v)?;
+                    st.n += 1;
+                }
+            }
+            Ok(state)
+        }
+        // array_userfuncs.c: NULL inputs are kept
+        "array_agg_transfn" => {
+            let mut state = state;
+            if state.is_null() {
+                state = TransValue::Internal(Box::new(Internal::ArrayBuild(Vec::new())));
+            }
+            if let Some(Internal::ArrayBuild(items)) = internal_mut(&mut state) {
+                items.push(args[0].clone());
+            }
+            let _ = arg_type;
+            Ok(state)
+        }
+        // varlena.c string_agg_transfn(state, value, delimiter)
+        "string_agg_transfn" => {
+            let mut state = state;
+            if let Some(v) = args[0].to_text() {
+                let first = state.is_null();
+                if first {
+                    state = TransValue::Internal(Box::new(Internal::StringAgg { buf: String::new(), cursor: 0 }));
+                }
+                if let Some(Internal::StringAgg { buf, cursor }) = internal_mut(&mut state) {
+                    if let Some(delim) = args.get(1).and_then(|x| x.to_text()) {
+                        buf.push_str(&delim);
+                        if first {
+                            *cursor = delim.len();
+                        }
+                    }
+                    buf.push_str(&v);
+                }
+            }
+            Ok(state)
+        }
+        // any_value_transfn(state, value): keep the first value
+        "any_value_transfn" => Ok(state),
+        other => pg_err!(code::FEATURE_NOT_SUPPORTED, "transition function {other} is not implemented yet"),
+    }
+}
+
+/// do_numeric_accum()
+fn do_numeric_accum(st: &mut NumericAggState, x: &Numeric) -> PgResult<()> {
+    if !x.is_finite() {
+        if x.is_nan() {
+            st.nan += 1;
+        } else if x.is_negative() {
+            st.ninf += 1;
+        } else {
+            st.pinf += 1;
+        }
+        return Ok(());
+    }
+    if st.calc_sum_x2 {
+        st.sum_x2 = st.sum_x2.add(&x.mul(x)?)?;
+    }
+    st.n += 1;
+    st.sum_x = st.sum_x.add(x)?;
+    Ok(())
+}
+
+// ----------------------------------------------------------------------
+// final functions
+
+fn has_finalfn(src: &str) -> bool {
+    matches!(
+        src,
+        "float8_avg"
+            | "float8_var_pop"
+            | "float8_var_samp"
+            | "float8_stddev_pop"
+            | "float8_stddev_samp"
+            | "float8_regr_sxx"
+            | "float8_regr_syy"
+            | "float8_regr_sxy"
+            | "float8_regr_avgx"
+            | "float8_regr_avgy"
+            | "float8_regr_r2"
+            | "float8_regr_slope"
+            | "float8_regr_intercept"
+            | "float8_covar_pop"
+            | "float8_covar_samp"
+            | "float8_corr"
+            | "int8_avg"
+            | "numeric_avg"
+            | "numeric_sum"
+            | "numeric_var_pop"
+            | "numeric_var_samp"
+            | "numeric_stddev_pop"
+            | "numeric_stddev_samp"
+            | "numeric_poly_sum"
+            | "numeric_poly_avg"
+            | "numeric_poly_var_pop"
+            | "numeric_poly_var_samp"
+            | "numeric_poly_stddev_pop"
+            | "numeric_poly_stddev_samp"
+            | "interval_avg"
+            | "interval_sum"
+            | "array_agg_finalfn"
+            | "string_agg_finalfn"
+    )
+}
+
+fn numeric_nan_inf(nan: i64, pinf: i64, ninf: i64) -> Option<Numeric> {
+    if nan > 0 || (pinf > 0 && ninf > 0) {
+        Some(Numeric::nan())
+    } else if pinf > 0 {
+        Some(Numeric::inf(false))
+    } else if ninf > 0 {
+        Some(Numeric::inf(true))
+    } else {
+        None
+    }
+}
+
+/// numeric_stddev_internal() over a NumericAggState
+fn numeric_stddev(st: Option<&NumericAggState>, variance: bool, sample: bool) -> PgResult<Datum> {
+    let Some(st) = st else { return Ok(Datum::Null) };
+    let total = st.n + st.nan + st.pinf + st.ninf;
+    if total == 0 || (sample && total <= 1) {
+        return Ok(Datum::Null);
+    }
+    if st.nan + st.pinf + st.ninf > 0 {
+        return Ok(Datum::Numeric(Numeric::nan()));
+    }
+    Ok(crate::numeric::stddev_internal(st.n, &st.sum_x, &st.sum_x2, variance, sample)?.map(Datum::Numeric).unwrap_or(Datum::Null))
+}
+
+fn finalfn(src: &str, state: &TransValue, arg_type: &DataType) -> PgResult<Datum> {
+    let internal = match state {
+        TransValue::Internal(b) => Some(&**b),
+        _ => None,
+    };
+    let num_state = match internal {
+        Some(Internal::Numeric(s)) => Some(s),
+        _ => None,
+    };
+    // numeric_poly_*: an Int128AggState as a NumericAggState
+    let poly_state = match internal {
+        Some(Internal::Int128(s)) => Some(NumericAggState {
+            calc_sum_x2: s.calc_sum_x2,
+            n: s.n,
+            sum_x: Numeric::from_i128(s.sum_x),
+            sum_x2: Numeric::from_i128(s.sum_x2),
+            nan: 0,
+            pinf: 0,
+            ninf: 0,
+        }),
+        _ => None,
+    };
+    let float_final = |f: AccumFinal| Accum::from_array(&float_array(state.datum())).finish(f).map(Datum::Float8).unwrap_or(Datum::Null);
+    let regr_final = |f: RegrFinal| RegrAccum::from_array(&float_array(state.datum())).finish(f).map(Datum::Float8).unwrap_or(Datum::Null);
+    Ok(match src {
+        "float8_avg" => float_final(AccumFinal::Avg),
+        "float8_var_pop" => float_final(AccumFinal::VarPop),
+        "float8_var_samp" => float_final(AccumFinal::VarSamp),
+        "float8_stddev_pop" => float_final(AccumFinal::StddevPop),
+        "float8_stddev_samp" => float_final(AccumFinal::StddevSamp),
+        "float8_regr_sxx" => regr_final(RegrFinal::Sxx),
+        "float8_regr_syy" => regr_final(RegrFinal::Syy),
+        "float8_regr_sxy" => regr_final(RegrFinal::Sxy),
+        "float8_regr_avgx" => regr_final(RegrFinal::AvgX),
+        "float8_regr_avgy" => regr_final(RegrFinal::AvgY),
+        "float8_regr_r2" => regr_final(RegrFinal::R2),
+        "float8_regr_slope" => regr_final(RegrFinal::Slope),
+        "float8_regr_intercept" => regr_final(RegrFinal::Intercept),
+        "float8_covar_pop" => regr_final(RegrFinal::CovarPop),
+        "float8_covar_samp" => regr_final(RegrFinal::CovarSamp),
+        "float8_corr" => regr_final(RegrFinal::Corr),
+        "int8_avg" => {
+            let (count, sum) = int8_array(state.datum())?;
+            if count == 0 {
+                Datum::Null
+            } else {
+                Datum::Numeric(Numeric::from_i64(sum).div(&Numeric::from_i64(count))?)
+            }
+        }
+        "numeric_avg" | "numeric_sum" => {
+            let Some(st) = num_state else { return Ok(Datum::Null) };
+            if st.n + st.nan + st.pinf + st.ninf == 0 {
+                return Ok(Datum::Null);
+            }
+            if let Some(v) = numeric_nan_inf(st.nan, st.pinf, st.ninf) {
+                return Ok(Datum::Numeric(v));
+            }
+            Datum::Numeric(if src == "numeric_avg" { st.sum_x.div(&Numeric::from_i64(st.n))? } else { st.sum_x.clone() })
+        }
+        "numeric_var_pop" => numeric_stddev(num_state, true, false)?,
+        "numeric_var_samp" => numeric_stddev(num_state, true, true)?,
+        "numeric_stddev_pop" => numeric_stddev(num_state, false, false)?,
+        "numeric_stddev_samp" => numeric_stddev(num_state, false, true)?,
+        "numeric_poly_sum" | "numeric_poly_avg" => {
+            let Some(st) = &poly_state else { return Ok(Datum::Null) };
+            if st.n == 0 {
+                return Ok(Datum::Null);
+            }
+            Datum::Numeric(if src == "numeric_poly_avg" { st.sum_x.div(&Numeric::from_i64(st.n))? } else { st.sum_x.clone() })
+        }
+        "numeric_poly_var_pop" => numeric_stddev(poly_state.as_ref(), true, false)?,
+        "numeric_poly_var_samp" => numeric_stddev(poly_state.as_ref(), true, true)?,
+        "numeric_poly_stddev_pop" => numeric_stddev(poly_state.as_ref(), false, false)?,
+        "numeric_poly_stddev_samp" => numeric_stddev(poly_state.as_ref(), false, true)?,
+        "interval_avg" | "interval_sum" => {
+            let Some(Internal::Interval(st)) = internal else { return Ok(Datum::Null) };
+            if st.n + st.pinf + st.ninf == 0 {
+                return Ok(Datum::Null);
+            }
+            if st.pinf > 0 && st.ninf > 0 {
+                return pg_err!("22008", "interval out of range");
+            }
+            if st.pinf > 0 {
+                Datum::Interval(Interval { months: i32::MAX, days: i32::MAX, micros: i64::MAX })
+            } else if st.ninf > 0 {
+                Datum::Interval(Interval { months: i32::MIN, days: i32::MIN, micros: i64::MIN })
+            } else if src == "interval_avg" {
+                Datum::Interval(crate::datetime::interval_div(&st.sum_x, st.n as f64)?)
+            } else {
+                Datum::Interval(st.sum_x)
+            }
+        }
+        "array_agg_finalfn" => match internal {
+            Some(Internal::ArrayBuild(items)) => ArrayVal::new(items.clone(), arg_type),
+            _ => Datum::Null,
+        },
+        "string_agg_finalfn" => match internal {
+            Some(Internal::StringAgg { buf, cursor }) => Datum::Text(buf[*cursor..].to_string()),
+            _ => Datum::Null,
+        },
+        other => return pg_err!(code::FEATURE_NOT_SUPPORTED, "final function {other} is not implemented yet"),
+    })
+}

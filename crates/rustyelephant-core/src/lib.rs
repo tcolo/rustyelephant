@@ -16,6 +16,7 @@ pub mod exec;
 pub mod fmgr;
 pub mod funcs;
 pub mod lexer;
+pub mod node_agg;
 pub mod nodes;
 pub mod numeric;
 pub mod optimizer;

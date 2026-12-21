@@ -113,30 +113,10 @@ pub enum ScalarFunc {
     SplitPart,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum AggFunc {
-    CountStar,
-    Count,
-    Sum,
-    Avg,
-    Min,
-    Max,
-    BoolAnd,
-    BoolOr,
-    StringAgg,
-    ArrayAgg,
-    /// float8_accum aggregates over float4/float8 (avg, variance, stddev, ...)
-    FloatAccum(crate::adt::float::AccumFinal),
-    /// numeric_accum / int*_accum aggregates over integer and numeric inputs
-    /// (variance and stddev variants)
-    NumericAccum(crate::adt::float::AccumFinal),
-    /// float8_regr_accum aggregates (regr_*, covar_*, corr)
-    Regr(crate::adt::float::RegrFinal),
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct AggSpec {
-    pub func: AggFunc,
+    /// pg_aggregate's transition and final functions (node_agg)
+    pub def: crate::node_agg::AggDef,
     pub args: Vec<BExpr>,
     pub distinct: bool,
     /// FILTER (WHERE ...)

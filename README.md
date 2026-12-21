@@ -88,7 +88,7 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **Combining queries:** UNION, INTERSECT and EXCEPT (with ALL), and VALUES.
 - **Subqueries:** in FROM (including column aliases and the alias-less form allowed since PostgreSQL 16), scalar subqueries, IN and EXISTS, including correlated ones.
 - **Expressions:** CASE, CAST and `::`, BETWEEN, IN, LIKE/ILIKE with ESCAPE, SIMILAR TO, the SQL forms of SUBSTRING, POSITION, OVERLAY and TRIM, `VARIADIC` arguments, IS [NOT] DISTINCT FROM, IS TRUE/UNKNOWN, three-valued logic, `E''` and `$$` strings, and `--` and nested `/* */` comments.
-- **Aggregates:** count (including `count(DISTINCT)`), sum, avg, min, max, bool_and/or, string_agg and array_agg, all with FILTER and `ORDER BY` inside the call.
+- **Aggregates:** every plain aggregate of pg_aggregate over the supported types (count, sum, avg, min, max, bool_and/or, every, bit_and/or/xor, any_value, string_agg, array_agg, the variance, stddev, regression and correlation aggregates), run by a port of nodeAgg.c through their transition and final functions, with DISTINCT, FILTER and `ORDER BY` inside the call.
 - **Functions:** about 45 built-ins, covering string, math and session functions plus `pg_typeof`.
 - **Types:** bool, int2/4/8, float4/8, **numeric** (arbitrary precision with PostgreSQL's scale rules, `select_div_scale`, NaN/±Infinity and `numeric(p,s)`), text, `varchar(n)` and `char(n)`, plus date/time types (below). Unknown-literal and parameter type resolution work as in PostgreSQL.
 - **DDL/DML:** CREATE TABLE (PRIMARY KEY, UNIQUE, NOT NULL, DEFAULT, serial, named constraints), ALTER TABLE (see below), DROP and TRUNCATE, `CREATE [UNIQUE] INDEX` / `DROP INDEX` / `ALTER INDEX ... RENAME`. INSERT supports VALUES, SELECT and DEFAULT VALUES, and INSERT, UPDATE and DELETE all support RETURNING. Constraint errors carry PostgreSQL's messages and DETAIL lines.
@@ -240,7 +240,8 @@ integer input, numeric literals and the int.c functions; `floats.sql` covers
 float input and output, arithmetic errors, the math and trig functions,
 the float aggregates and seeded `random()`; `numerics.sql` covers numeric
 input, typmods, the numeric functions, the integer and numeric statistics
-aggregates and the hash functions; `ruleutils.sql` covers how pg_get_expr, information_schema and psql show column defaults;
+aggregates and the hash functions; `aggregates.sql` covers the aggregates, their NULL, NaN and infinity rules and the input
+order ordered aggregates impose; `ruleutils.sql` covers how pg_get_expr, information_schema and psql show column defaults;
 `formatting.sql` runs the to_char/to_number
 queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,

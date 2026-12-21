@@ -1153,6 +1153,14 @@ pub struct Accum {
 }
 
 impl Accum {
+    /// the float8[] transition value {N, Sx, Sxx}
+    pub fn from_array(v: &[f64]) -> Accum {
+        Accum { n: v[0], sx: v[1], sxx: v[2] }
+    }
+    pub fn to_array(&self) -> [f64; 3] {
+        [self.n, self.sx, self.sxx]
+    }
+
     /// float8_accum() (and float4_accum(), whose input is widened first)
     pub fn add(&mut self, newval: f64) -> PgResult<()> {
         let n = self.n + 1.0;
@@ -1210,6 +1218,14 @@ pub struct RegrAccum {
 }
 
 impl RegrAccum {
+    /// the float8[] transition value {N, Sx, Sxx, Sy, Syy, Sxy, commonX, commonY}
+    pub fn from_array(v: &[f64]) -> RegrAccum {
+        RegrAccum { n: v[0], sx: v[1], sxx: v[2], sy: v[3], syy: v[4], sxy: v[5], common_x: v[6], common_y: v[7], count: 0 }
+    }
+    pub fn to_array(&self) -> [f64; 8] {
+        [self.n, self.sx, self.sxx, self.sy, self.syy, self.sxy, self.common_x, self.common_y]
+    }
+
     /// float8_regr_accum(Y, X)
     pub fn add(&mut self, new_y: f64, new_x: f64) -> PgResult<()> {
         let t = *self;

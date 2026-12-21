@@ -936,10 +936,10 @@ impl<'a> Binder<'a> {
             Expr::Func { name, args, star, distinct, filter, order_by, .. } => {
                 if !order_by.is_empty() {
                     let n = name.strip_prefix("pg_catalog.").unwrap_or(name);
-                    let Some(agg) = agg_by_name(n, *star, args.len()) else {
+                    if !is_aggregate(n) {
                         return pg_err!(code::WRONG_OBJECT_TYPE, "ORDER BY specified, but {n} is not an aggregate function");
-                    };
-                    return self.bind_agg_ordered(agg, n, args, *distinct, filter.as_deref(), order_by);
+                    }
+                    return self.bind_agg_ordered(n, args, *distinct, filter.as_deref(), order_by);
                 }
                 self.bind_func(name, args, *star, *distinct, filter.as_deref())
             }
@@ -1454,8 +1454,8 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_func_named(&mut self, name: &str, display: &str, args: &[Expr], star: bool, distinct: bool, filter: Option<&Expr>) -> PgResult<Typed> {
-        if let Some(agg) = agg_by_name(name, star, args.len()) {
-            return self.bind_agg(agg, name, args, distinct, filter);
+        if is_aggregate(name) {
+            return self.bind_agg(name, args, distinct, filter);
         }
         if filter.is_some() {
             return pg_err!("42809", "FILTER specified, but {name} is not an aggregate function");
@@ -1473,7 +1473,7 @@ impl<'a> Binder<'a> {
             let a = if let Expr::Variadic(x) = a { &**x } else { a };
             bound.push(self.bind_expr(a)?);
         }
-        if func_variadic && agg_by_name(name, false, args.len()).is_some() {
+        if func_variadic && is_aggregate(name) {
             return pg_err!(code::FEATURE_NOT_SUPPORTED, "VARIADIC in aggregate calls is not implemented yet");
         }
         // grammar constructs that reach here as calls are not pg_proc functions
@@ -1730,11 +1730,11 @@ impl<'a> Binder<'a> {
         Ok(Some((BExpr::Func { func: ScalarFunc::Dt(f), args: vec![], ty: ty.clone() }, ty)))
     }
 
-    fn bind_agg(&mut self, func: AggFunc, name: &str, args: &[Expr], distinct: bool, filter: Option<&Expr>) -> PgResult<Typed> {
-        self.bind_agg_ordered(func, name, args, distinct, filter, &[])
+    fn bind_agg(&mut self, name: &str, args: &[Expr], distinct: bool, filter: Option<&Expr>) -> PgResult<Typed> {
+        self.bind_agg_ordered(name, args, distinct, filter, &[])
     }
 
-    fn bind_agg_ordered(&mut self, func: AggFunc, name: &str, args: &[Expr], distinct: bool, filter: Option<&Expr>, order_by: &[ast::OrderItem]) -> PgResult<Typed> {
+    fn bind_agg_ordered(&mut self, name: &str, args: &[Expr], distinct: bool, filter: Option<&Expr>, order_by: &[ast::OrderItem]) -> PgResult<Typed> {
         match self.scope().mode {
             Mode::NoAgg(what) => {
                 return pg_err!(code::GROUPING_ERROR, "aggregate functions are not allowed in {what}");
@@ -1831,67 +1831,8 @@ impl<'a> Binder<'a> {
             };
             want.push(w);
         }
-        // the float.c aggregates are chosen by their pg_aggregate transition
-        // and final functions
-        let mut func = func;
-        if let Some(agg) = pgcat::data::AGGREGATES.iter().find(|a| a.func == m.proc.oid) {
-            use crate::adt::float::{AccumFinal as A, RegrFinal as R};
-            let fname = |oid: u32| pgcat::proc_row(oid).map(|p| p.src).unwrap_or("");
-            let fin = fname(agg.finalfn);
-            match fname(agg.transfn) {
-                "float8_accum" | "float4_accum" => {
-                    func = AggFunc::FloatAccum(match fin {
-                        "float8_avg" => A::Avg,
-                        "float8_var_pop" => A::VarPop,
-                        "float8_var_samp" => A::VarSamp,
-                        "float8_stddev_pop" => A::StddevPop,
-                        "float8_stddev_samp" => A::StddevSamp,
-                        _ => return Err(not_impl()),
-                    })
-                }
-                "float8_regr_accum" => {
-                    func = AggFunc::Regr(match fin {
-                        "float8_regr_sxx" => R::Sxx,
-                        "float8_regr_syy" => R::Syy,
-                        "float8_regr_sxy" => R::Sxy,
-                        "float8_regr_avgx" => R::AvgX,
-                        "float8_regr_avgy" => R::AvgY,
-                        "float8_regr_r2" => R::R2,
-                        "float8_regr_slope" => R::Slope,
-                        "float8_regr_intercept" => R::Intercept,
-                        "float8_covar_pop" => R::CovarPop,
-                        "float8_covar_samp" => R::CovarSamp,
-                        "float8_corr" => R::Corr,
-                        _ => return Err(not_impl()),
-                    })
-                }
-                "int8inc_float8_float8" => func = AggFunc::Regr(R::Count),
-                // numeric_accum (numeric), int8_accum (numeric sums of
-                // int8) and int2_accum / int4_accum (int128 sums); all end
-                // in numeric_stddev_internal()
-                "numeric_accum" | "int8_accum" | "int2_accum" | "int4_accum" => {
-                    func = AggFunc::NumericAccum(match fin {
-                        "numeric_var_pop" | "numeric_poly_var_pop" => A::VarPop,
-                        "numeric_var_samp" | "numeric_poly_var_samp" => A::VarSamp,
-                        "numeric_stddev_pop" | "numeric_poly_stddev_pop" => A::StddevPop,
-                        "numeric_stddev_samp" | "numeric_poly_stddev_samp" => A::StddevSamp,
-                        _ => return Err(not_impl()),
-                    })
-                }
-                _ if matches!(func, AggFunc::FloatAccum(_) | AggFunc::Regr(_)) => return Err(not_impl()),
-                _ => {}
-            }
-        }
-        // aggregates whose transition functions are implemented (nodeAgg.c
-        // with pg_aggregate is not ported yet)
-        let implemented = match m.proc.src {
-            _ if func == AggFunc::ArrayAgg => !want[0].is_array(),
-            _ if func == AggFunc::StringAgg => want[0] == DataType::Text,
-            _ => true,
-        };
-        if !implemented {
-            return Err(not_impl());
-        }
+        // nodeAgg.c runs the pg_aggregate transition and final functions
+        let Some(def) = crate::node_agg::agg_def(m.proc.oid, &want)? else { return Err(not_impl()) };
         let result_type = match (&result_type, want.first()) {
             // min/max(char(n)) keep the typmod, as the argument does
             (DataType::Char(_), Some(w @ DataType::Char(_))) => w.clone(),
@@ -1902,7 +1843,7 @@ impl<'a> Binder<'a> {
             out.push(self.coerce(b, &t, w, false)?);
         }
         let spec = AggSpec {
-            func,
+            def,
             args: out,
             distinct,
             filter: filter_b,
@@ -2067,41 +2008,12 @@ pub fn select_common_type(types: &[DataType], context: &str) -> PgResult<DataTyp
         .ok_or_else(|| PgError::new(code::FEATURE_NOT_SUPPORTED, format!("type {} is not implemented yet", crate::syscat::format_type(oid, None))))
 }
 
-fn agg_by_name(name: &str, star: bool, nargs: usize) -> Option<AggFunc> {
-    Some(match (name, star, nargs) {
-        ("count", true, _) => AggFunc::CountStar,
-        ("count", false, 1) => AggFunc::Count,
-        ("sum", false, 1) => AggFunc::Sum,
-        ("avg", false, 1) => AggFunc::Avg,
-        ("min", false, 1) => AggFunc::Min,
-        ("max", false, 1) => AggFunc::Max,
-        ("bool_and" | "every", false, 1) => AggFunc::BoolAnd,
-        ("bool_or", false, 1) => AggFunc::BoolOr,
-        ("string_agg", false, 2) => AggFunc::StringAgg,
-        ("array_agg", false, 1) => AggFunc::ArrayAgg,
-        // the statistics aggregates; the binder picks the variant from
-        // pg_aggregate (numeric and integer inputs are not implemented yet)
-        ("var_pop" | "var_samp" | "variance" | "stddev_pop" | "stddev_samp" | "stddev", false, 1) => {
-            AggFunc::FloatAccum(crate::adt::float::AccumFinal::VarSamp)
-        }
-        (
-            "regr_count" | "regr_sxx" | "regr_syy" | "regr_sxy" | "regr_avgx" | "regr_avgy" | "regr_r2" | "regr_slope" | "regr_intercept"
-            | "covar_pop" | "covar_samp" | "corr",
-            false,
-            2,
-        ) => AggFunc::Regr(crate::adt::float::RegrFinal::Count),
-        _ => return None,
-    })
-}
-
-fn is_agg_name(name: &str) -> bool {
+/// Is the name an aggregate (FUNCDETAIL_AGGREGATE)? Ordered-set and
+/// hypothetical-set aggregates need WITHIN GROUP, which is not parsed.
+fn is_aggregate(name: &str) -> bool {
     let name = name.strip_prefix("pg_catalog.").unwrap_or(name);
-    matches!(
-        name,
-        "count" | "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "every" | "string_agg" | "array_agg" | "var_pop" | "var_samp"
-            | "variance" | "stddev_pop" | "stddev_samp" | "stddev" | "regr_count" | "regr_sxx" | "regr_syy" | "regr_sxy" | "regr_avgx"
-            | "regr_avgy" | "regr_r2" | "regr_slope" | "regr_intercept" | "covar_pop" | "covar_samp" | "corr"
-    )
+    let procs = pgcat::procs_named(name);
+    !procs.is_empty() && procs.iter().all(|p| p.kind == 'a')
 }
 
 /// Does the expression contain an aggregate call at this query level?
@@ -2109,7 +2021,7 @@ pub fn contains_agg(e: &Expr) -> bool {
     let mut found = false;
     walk_expr(e, &mut |x| {
         if let Expr::Func { name, .. } = x
-            && is_agg_name(name) {
+            && is_aggregate(name) {
                 found = true;
             }
     });

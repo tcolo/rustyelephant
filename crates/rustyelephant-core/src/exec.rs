@@ -6,7 +6,6 @@ use crate::analyze::{SessionInfo, is_correlated};
 use crate::ast::SetOp;
 use crate::catalog::{Catalog, Row};
 use crate::error::{PgError, PgResult, code};
-use crate::numeric::Numeric;
 use crate::pg_err;
 use crate::plan::*;
 use crate::storage::KeyRange;
@@ -437,218 +436,147 @@ fn sort_cmp(a: &Datum, b: &Datum, desc: bool, nulls_first: bool) -> Ordering {
 // Aggregation (nodeAgg.c)
 // ----------------------------------------------------------------------
 
-#[derive(Clone)]
-enum AggState {
-    Count(i64),
-    SumInt(Option<i128>),
-    SumFloat(Option<f64>),
-    /// sum(float4) adds in single precision (float4pl)
-    SumFloat4(Option<f32>),
-    SumNumeric(Option<Numeric>),
-    Avg { sum: f64, n: i64 },
-    AvgNumeric { sum: Numeric, n: i64 },
-    SumInterval(Option<crate::datetime::Interval>),
-    AvgInterval { sum: crate::datetime::Interval, n: i64 },
-    MinMax(Option<Datum>),
-    Bool(Option<bool>),
-    Str(Option<String>),
-    Arr(Option<Vec<Datum>>),
-    FloatAccum(crate::adt::float::Accum),
-    /// numeric_accum's NumericAggState: N, sumX, sumX2 and the special
-    /// value counts
-    NumAccum { n: i64, sum_x: Numeric, sum_x2: Numeric, nan: i64, pinf: i64, ninf: i64 },
-    Regr(crate::adt::float::RegrAccum),
+/// A pathkey of the presorted-aggregate choice: expression and direction
+#[derive(Clone, Copy)]
+struct PathKey<'a> {
+    expr: &'a BExpr,
+    desc: bool,
+    nulls_first: bool,
 }
 
-fn init_state(a: &AggSpec) -> AggState {
-    match a.func {
-        AggFunc::CountStar | AggFunc::Count => AggState::Count(0),
-        AggFunc::Sum => match a.result_type {
-            DataType::Interval => AggState::SumInterval(None),
-            DataType::Int8 => AggState::SumInt(None),
-            DataType::Numeric(_) => AggState::SumNumeric(None),
-            DataType::Float4 => AggState::SumFloat4(None),
-            _ => AggState::SumFloat(None),
-        },
-        AggFunc::Avg if a.result_type == DataType::Interval => AggState::AvgInterval { sum: Default::default(), n: 0 },
-        AggFunc::Avg => {
-            if a.result_type.is_decimal() { AggState::AvgNumeric { sum: Numeric::zero(), n: 0 } } else { AggState::Avg { sum: 0.0, n: 0 } }
-        }
-        AggFunc::Min | AggFunc::Max => AggState::MinMax(None),
-        AggFunc::BoolAnd | AggFunc::BoolOr => AggState::Bool(None),
-        AggFunc::StringAgg => AggState::Str(None),
-        AggFunc::ArrayAgg => AggState::Arr(None),
-        AggFunc::FloatAccum(_) => AggState::FloatAccum(Default::default()),
-        AggFunc::NumericAccum(_) => AggState::NumAccum { n: 0, sum_x: Numeric::zero(), sum_x2: Numeric::zero(), nan: 0, pinf: 0, ninf: 0 },
-        AggFunc::Regr(_) => AggState::Regr(Default::default()),
+impl PartialEq for PathKey<'_> {
+    fn eq(&self, o: &Self) -> bool {
+        self.expr == o.expr && self.desc == o.desc && self.nulls_first == o.nulls_first
     }
 }
 
-fn advance(a: &AggSpec, st: &mut AggState, args: &[Datum]) -> PgResult<()> {
-    // strict transition functions skip NULL inputs
-    // (array_agg is not strict: it keeps NULLs)
-    if !matches!(a.func, AggFunc::CountStar | AggFunc::ArrayAgg) && args.first().is_some_and(|d| d.is_null()) {
-        return Ok(());
+/// make_pathkeys_for_sortclauses() / append_pathkeys(): constants and
+/// repeated expressions are redundant
+fn append_pathkeys<'a>(mut target: Vec<PathKey<'a>>, source: impl IntoIterator<Item = PathKey<'a>>) -> Vec<PathKey<'a>> {
+    for k in source {
+        if matches!(k.expr, BExpr::Const(_)) || target.iter().any(|t| t.expr == k.expr) {
+            continue;
+        }
+        target.push(k);
     }
-    match st {
-        AggState::FloatAccum(acc) => acc.add(args[0].as_f64().unwrap())?,
-        AggState::NumAccum { n, sum_x, sum_x2, nan, pinf, ninf } => {
-            // do_numeric_accum()
-            let x = args[0].as_numeric().unwrap();
-            if !x.is_finite() {
-                if x.is_nan() {
-                    *nan += 1;
-                } else if x.is_negative() {
-                    *ninf += 1;
-                } else {
-                    *pinf += 1;
+    target
+}
+
+/// The sort an ordered or DISTINCT aggregate wants of its input
+fn agg_pathkeys(a: &AggSpec) -> Vec<PathKey<'_>> {
+    if a.distinct {
+        append_pathkeys(vec![], a.args.iter().map(|e| PathKey { expr: e, desc: false, nulls_first: false }))
+    } else {
+        append_pathkeys(vec![], a.order.iter().map(|k| PathKey { expr: &k.expr, desc: k.desc, nulls_first: k.nulls_first }))
+    }
+}
+
+#[derive(PartialEq)]
+enum PathkeysCmp {
+    Equal,
+    Better1,
+    Better2,
+    Different,
+}
+
+/// compare_pathkeys()
+fn compare_pathkeys(a: &[PathKey], b: &[PathKey]) -> PathkeysCmp {
+    for (x, y) in a.iter().zip(b) {
+        if x != y {
+            return PathkeysCmp::Different;
+        }
+    }
+    match a.len().cmp(&b.len()) {
+        Ordering::Equal => PathkeysCmp::Equal,
+        Ordering::Greater => PathkeysCmp::Better1,
+        Ordering::Less => PathkeysCmp::Better2,
+    }
+}
+
+/// planner.c adjust_group_pathkeys_for_groupagg(): the input sort that
+/// serves the most ordered/DISTINCT aggregates, and which aggregates it
+/// presorts
+fn presorted_aggregates<'a>(keys: &'a [BExpr], aggs: &'a [AggSpec]) -> (Vec<PathKey<'a>>, Vec<bool>) {
+    let group: Vec<PathKey> = append_pathkeys(vec![], keys.iter().map(|e| PathKey { expr: e, desc: false, nulls_first: false }));
+    let mut unprocessed: Vec<usize> = aggs
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.distinct || !a.order.is_empty())
+        // a FILTER is only allowed when the arguments are plain columns or
+        // constants
+        .filter(|(_, a)| a.filter.is_none() || a.args.iter().all(|e| matches!(e, BExpr::Column(_) | BExpr::Const(_))))
+        .map(|(i, _)| i)
+        .collect();
+    let mut best: Vec<PathKey> = vec![];
+    let mut best_aggs: Vec<usize> = vec![];
+    while unprocessed.len() > best_aggs.len() {
+        let mut curr: Option<Vec<PathKey>> = None;
+        let mut indexes = vec![];
+        for &i in &unprocessed {
+            let pk = append_pathkeys(group.clone(), agg_pathkeys(&aggs[i]));
+            match &curr {
+                None => {
+                    curr = Some(pk);
+                    indexes.push(i);
                 }
-            } else {
-                *n += 1;
-                *sum_x = sum_x.add(&x)?;
-                *sum_x2 = sum_x2.add(&x.mul(&x)?)?;
-            }
-        }
-        AggState::Regr(acc) => {
-            // strict in both arguments
-            if args[1].is_null() {
-                return Ok(());
-            }
-            acc.add(args[0].as_f64().unwrap(), args[1].as_f64().unwrap())?
-        }
-        AggState::SumInterval(s) => {
-            let Datum::Interval(v) = args[0] else { return Ok(()) };
-            *s = Some(match s {
-                None => v,
-                Some(c) => crate::datetime::interval_add(c, &v)?,
-            });
-        }
-        AggState::AvgInterval { sum, n } => {
-            if let Datum::Interval(v) = args[0] {
-                *sum = crate::datetime::interval_add(sum, &v)?;
-                *n += 1;
-            }
-        }
-        AggState::SumNumeric(s) => {
-            let v = args[0].as_numeric().unwrap();
-            *s = Some(match s {
-                None => v,
-                Some(c) => c.add(&v)?,
-            });
-        }
-        AggState::AvgNumeric { sum, n } => {
-            *sum = sum.add(&args[0].as_numeric().unwrap())?;
-            *n += 1;
-        }
-        AggState::Count(n) => *n += 1,
-        AggState::SumInt(s) => *s = Some(s.unwrap_or(0) + args[0].as_i64().unwrap() as i128),
-        AggState::SumFloat(s) => *s = Some(s.unwrap_or(0.0) + args[0].as_f64().unwrap()),
-        AggState::SumFloat4(s) => *s = Some(s.unwrap_or(0.0) + args[0].as_f64().unwrap() as f32),
-        AggState::Avg { sum, n } => {
-            *sum += args[0].as_f64().unwrap();
-            *n += 1;
-        }
-        AggState::MinMax(cur) => {
-            let replace = match cur {
-                None => true,
-                Some(c) => {
-                    let o = compare_datums(&args[0], c);
-                    if a.func == AggFunc::Min { o == Ordering::Less } else { o == Ordering::Greater }
-                }
-            };
-            if replace {
-                *cur = Some(args[0].clone());
-            }
-        }
-        AggState::Bool(cur) => {
-            let v = args[0].as_bool().unwrap();
-            *cur = Some(match cur {
-                None => v,
-                Some(c) => if a.func == AggFunc::BoolAnd { *c && v } else { *c || v },
-            });
-        }
-        AggState::Arr(cur) => cur.get_or_insert_with(Vec::new).push(args[0].clone()),
-        AggState::Str(cur) => {
-            let v = args[0].to_text().unwrap();
-            match cur {
-                None => *cur = Some(v),
-                Some(c) => {
-                    if let Some(d) = args.get(1).and_then(|d| d.to_text()) {
-                        c.push_str(&d);
+                Some(c) => match compare_pathkeys(c, &pk) {
+                    PathkeysCmp::Better2 => {
+                        curr = Some(pk);
+                        indexes.push(i);
                     }
-                    c.push_str(&v);
-                }
+                    PathkeysCmp::Better1 | PathkeysCmp::Equal => indexes.push(i),
+                    PathkeysCmp::Different => {}
+                },
             }
+        }
+        unprocessed.retain(|i| !indexes.contains(i));
+        if indexes.len() > best_aggs.len() {
+            best_aggs = indexes;
+            best = curr.unwrap_or_default();
         }
     }
-    Ok(())
+    let presorted = (0..aggs.len()).map(|i| best_aggs.contains(&i)).collect();
+    (best, presorted)
 }
 
-fn finalize(a: &AggSpec, st: &AggState) -> PgResult<Datum> {
-    Ok(match st {
-        AggState::NumAccum { n, sum_x, sum_x2, nan, pinf, ninf } => {
-            use crate::adt::float::AccumFinal as A;
-            let AggFunc::NumericAccum(f) = a.func else { unreachable!() };
-            let total = n + nan + pinf + ninf;
-            let sample = matches!(f, A::VarSamp | A::StddevSamp);
-            if total == 0 || (sample && total <= 1) {
-                Datum::Null
-            } else if nan + pinf + ninf > 0 {
-                // NaN or infinite inputs make the result NaN
-                Datum::Numeric(Numeric::nan())
-            } else {
-                match crate::numeric::stddev_internal(*n, sum_x, sum_x2, matches!(f, A::VarPop | A::VarSamp), sample)? {
-                    Some(v) => Datum::Numeric(v),
-                    None => Datum::Null,
-                }
-            }
-        }
-        AggState::FloatAccum(acc) => {
-            let AggFunc::FloatAccum(f) = a.func else { unreachable!() };
-            acc.finish(f).map(Datum::Float8).unwrap_or(Datum::Null)
-        }
-        AggState::Regr(acc) => {
-            let AggFunc::Regr(f) = a.func else { unreachable!() };
-            match (f, acc.finish(f)) {
-                (crate::adt::float::RegrFinal::Count, Some(c)) => Datum::Int8(c as i64),
-                (_, v) => v.map(Datum::Float8).unwrap_or(Datum::Null),
-            }
-        }
-        AggState::Arr(None) => Datum::Null,
-        AggState::Arr(Some(v)) => crate::types::ArrayVal::new(v.clone(), &a.arg_type),
-        AggState::Count(n) => Datum::Int8(*n),
-        AggState::SumInt(None) | AggState::SumFloat(None) => Datum::Null,
-        AggState::SumInt(Some(s)) => {
-            Datum::Int8(i64::try_from(*s).map_err(|_| PgError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, "bigint out of range"))?)
-        }
-        AggState::SumFloat(Some(s)) => Datum::Float8(*s),
-        AggState::SumFloat4(s) => s.map(Datum::Float4).unwrap_or(Datum::Null),
-        AggState::SumNumeric(s) => s.clone().map(Datum::Numeric).unwrap_or(Datum::Null),
-        AggState::SumInterval(s) => s.map(Datum::Interval).unwrap_or(Datum::Null),
-        AggState::AvgInterval { n: 0, .. } => Datum::Null,
-        AggState::AvgInterval { sum, n } => Datum::Interval(crate::datetime::interval_div(sum, *n as f64)?),
-        AggState::AvgNumeric { n: 0, .. } => Datum::Null,
-        AggState::AvgNumeric { sum, n } => Datum::Numeric(sum.div(&Numeric::from_i64(*n))?),
-        AggState::Avg { n: 0, .. } => Datum::Null,
-        AggState::Avg { sum, n } => Datum::Float8(sum / *n as f64),
-        AggState::MinMax(v) => v.clone().unwrap_or(Datum::Null),
-        AggState::Bool(v) => v.map(Datum::Bool).unwrap_or(Datum::Null),
-        AggState::Str(v) => v.clone().map(Datum::Text).unwrap_or(Datum::Null),
-    })
-}
-
-fn exec_agg(rows: Vec<Row>, keys: &[BExpr], aggs: &[AggSpec], ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec<Row>> {
+fn exec_agg(mut rows: Vec<Row>, keys: &[BExpr], aggs: &[AggSpec], ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec<Row>> {
+    use crate::node_agg as na;
     struct Group {
-        states: Vec<AggState>,
-        seen: Vec<BTreeSet<Key>>,
-        /// inputs of ordered aggregates: (sort values, arguments)
+        states: Vec<na::PerGroup>,
+        /// presorted DISTINCT aggregates: the previous input
+        last: Vec<Option<Vec<Datum>>>,
+        /// inputs of aggregates that sort for themselves: (sort values,
+        /// arguments)
         pending: Vec<Vec<(Vec<Datum>, Vec<Datum>)>>,
     }
+    let (sort, presorted) = presorted_aggregates(keys, aggs);
+    if !sort.is_empty() {
+        // the Sort below the Agg node
+        let mut keyed = Vec::with_capacity(rows.len());
+        for r in rows {
+            let mut k = Vec::with_capacity(sort.len());
+            for p in &sort {
+                k.push(eval(p.expr, &r, ctx, outer)?);
+            }
+            keyed.push((k, r));
+        }
+        keyed.sort_by(|x, y| {
+            for (n, p) in sort.iter().enumerate() {
+                let c = sort_cmp(&x.0[n], &y.0[n], p.desc, p.nulls_first);
+                if c != Ordering::Equal {
+                    return c;
+                }
+            }
+            Ordering::Equal
+        });
+        rows = keyed.into_iter().map(|(_, r)| r).collect();
+    }
     let new_group = || Group {
-        states: aggs.iter().map(init_state).collect(),
-        seen: vec![BTreeSet::new(); aggs.len()],
+        states: aggs.iter().map(|a| na::initialize(&a.def)).collect(),
+        last: vec![None; aggs.len()],
         pending: vec![Vec::new(); aggs.len()],
     };
+    let same = |a: &[Datum], b: &[Datum]| a.iter().zip(b).all(|(x, y)| (x.is_null() && y.is_null()) || (!x.is_null() && !y.is_null() && compare_datums(x, y) == Ordering::Equal));
     let mut groups: BTreeMap<Key, Group> = BTreeMap::new();
     for r in &rows {
         let mut k = Vec::with_capacity(keys.len());
@@ -665,18 +593,29 @@ fn exec_agg(rows: Vec<Row>, keys: &[BExpr], aggs: &[AggSpec], ctx: &ExecCtx, out
             for e in &a.args {
                 args.push(eval(e, r, ctx, outer)?);
             }
-            if a.distinct && !g.seen[i].insert(Key(args.clone())) {
-                continue;
-            }
-            if !a.order.is_empty() {
-                let mut keys = Vec::with_capacity(a.order.len());
-                for k in &a.order {
-                    keys.push(eval(&k.expr, r, ctx, outer)?);
+            if presorted[i] || (!a.distinct && a.order.is_empty()) {
+                if a.distinct {
+                    // presorted: duplicates are adjacent
+                    if g.last[i].as_ref().is_some_and(|p| same(p, &args)) {
+                        continue;
+                    }
+                    g.last[i] = Some(args.clone());
                 }
-                g.pending[i].push((keys, args));
+                na::advance(&a.def, &mut g.states[i], &args, &a.arg_type)?;
                 continue;
             }
-            advance(a, &mut g.states[i], &args)?;
+            // process_ordered_aggregate_*(): sort the inputs (by the
+            // arguments for DISTINCT), then skip duplicates
+            let sort_vals = if a.distinct && a.order.is_empty() {
+                args.clone()
+            } else {
+                let mut v = Vec::with_capacity(a.order.len());
+                for k in &a.order {
+                    v.push(eval(&k.expr, r, ctx, outer)?);
+                }
+                v
+            };
+            g.pending[i].push((sort_vals, args));
         }
     }
     // plain aggregation over an empty input still yields one row
@@ -686,27 +625,35 @@ fn exec_agg(rows: Vec<Row>, keys: &[BExpr], aggs: &[AggSpec], ctx: &ExecCtx, out
     let mut out = Vec::with_capacity(groups.len());
     for (k, mut g) in groups {
         for (i, a) in aggs.iter().enumerate() {
-            if a.order.is_empty() {
+            if g.pending[i].is_empty() {
                 continue;
             }
             let mut inputs = std::mem::take(&mut g.pending[i]);
-            // a stable sort: rows with equal keys stay in input order
+            let dirs: Vec<(bool, bool)> =
+                if a.distinct && a.order.is_empty() { vec![(false, false); a.args.len()] } else { a.order.iter().map(|k| (k.desc, k.nulls_first)).collect() };
             inputs.sort_by(|x, y| {
-                for (n, k) in a.order.iter().enumerate() {
-                    let c = sort_cmp(&x.0[n], &y.0[n], k.desc, k.nulls_first);
+                for (n, (desc, nf)) in dirs.iter().enumerate() {
+                    let c = sort_cmp(&x.0[n], &y.0[n], *desc, *nf);
                     if c != Ordering::Equal {
                         return c;
                     }
                 }
                 Ordering::Equal
             });
+            let mut prev: Option<Vec<Datum>> = None;
             for (_, args) in inputs {
-                advance(a, &mut g.states[i], &args)?;
+                if a.distinct {
+                    if prev.as_ref().is_some_and(|p| same(p, &args)) {
+                        continue;
+                    }
+                    prev = Some(args.clone());
+                }
+                na::advance(&a.def, &mut g.states[i], &args, &a.arg_type)?;
             }
         }
         let mut row = k.0;
         for (a, s) in aggs.iter().zip(&g.states) {
-            row.push(finalize(a, s)?);
+            row.push(na::finalize(&a.def, s, &a.arg_type)?);
         }
         out.push(row);
     }
