@@ -83,6 +83,12 @@ pub enum Node {
     Var { index: usize, levels_up: usize, ty: DataType },
     /// Param: $n (0-based), with the type the parameter has so far
     Param { index: usize, ty: DataType },
+    /// SubscriptingRef: container[index] (one array subscript), of the
+    /// element type
+    SubscriptingRef { container: Box<Node>, index: Box<Node>, ty: DataType },
+    /// SubLink: EXISTS, EXPR, ARRAY and ANY (IN) sublinks over an analyzed
+    /// subquery; `test` is the left operand of IN, already coerced
+    SubLink { kind: crate::plan::SubLinkKind, test: Option<Box<Node>>, query: Box<crate::plan::Query>, ty: DataType },
     /// An expression the binder built itself (aggregates, sublinks, and the
     /// other forms parse_expr.rs does not transform yet)
     Bound { expr: crate::plan::BExpr, ty: DataType },
@@ -106,7 +112,7 @@ pub fn expr_type(n: &Node) -> u32 {
         }
         Node::CollateExpr { arg, .. } => expr_type(arg),
         Node::ArrayExpr { array_ty, .. } => *array_ty,
-        Node::Var { ty, .. } | Node::Param { ty, .. } | Node::Bound { ty, .. } => ty.oid(),
+        Node::Var { ty, .. } | Node::Param { ty, .. } | Node::Bound { ty, .. } | Node::SubscriptingRef { ty, .. } | Node::SubLink { ty, .. } => ty.oid(),
     }
 }
 
@@ -147,7 +153,9 @@ pub fn expr_typmod(n: &Node) -> i32 {
             if t >= 0 && args.iter().all(|a| expr_type(a) == *ty && expr_typmod(a) == t) { t } else { -1 }
         }
         Node::NullIfExpr { args, .. } => args.first().map(expr_typmod).unwrap_or(-1),
-        Node::Var { ty, .. } | Node::Param { ty, .. } | Node::Bound { ty, .. } => crate::syscat::typmod_of(ty),
+        Node::Var { ty, .. } | Node::Param { ty, .. } | Node::Bound { ty, .. } | Node::SubscriptingRef { ty, .. } | Node::SubLink { ty, .. } => {
+            crate::syscat::typmod_of(ty)
+        }
         Node::ArrayExpr { elements, multidims, array_ty, elem_ty } => {
             // the elements agree on type and typmod
             let Some(first) = elements.first() else { return -1 };

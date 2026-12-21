@@ -72,7 +72,7 @@ fn parent_is_cast_or_sql_syntax(parent: &Node) -> Option<bool> {
 /// isSimpleNode()
 fn is_simple_node(node: &Node, parent: &Node, flags: u32) -> bool {
     match node {
-        Node::Const { .. } => true,
+        Node::Const { .. } | Node::Var { .. } | Node::Param { .. } | Node::SubscriptingRef { .. } => true,
         Node::ArrayExpr { .. }
         | Node::CoalesceExpr { .. }
         | Node::MinMaxExpr { .. }
@@ -247,7 +247,22 @@ impl Ctx {
             // column default never has
             Node::Param { index, .. } => self.buf.push_str(&format!("${}", index + 1)),
             Node::Var { index, .. } => self.buf.push_str(&format!("?column{}?", index + 1)),
-            Node::Bound { .. } => self.buf.push_str("?"),
+            Node::Bound { .. } | Node::SubLink { .. } => self.buf.push_str("?"),
+            Node::SubscriptingRef { container, index, .. } => {
+                // the container is parenthesized unless it is a Var
+                let parens = !matches!(**container, Node::Var { .. });
+                if parens {
+                    self.buf.push('(');
+                }
+                self.rule_expr(container, showimplicit);
+                if parens {
+                    self.buf.push(')');
+                }
+                // printSubscripts()
+                self.buf.push('[');
+                self.rule_expr(index, showimplicit);
+                self.buf.push(']');
+            }
             Node::FuncExpr { .. } => self.func_expr(node, showimplicit),
             Node::OpExpr { opno, args, .. } => {
                 self.open();

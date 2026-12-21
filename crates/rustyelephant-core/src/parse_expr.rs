@@ -43,6 +43,8 @@ pub trait ParseState {
     fn input_literal(&mut self, s: &str, ty: &DataType) -> PgResult<Datum>;
     /// a form transformExpr() does not handle here yet
     fn fallback(&mut self, e: &Expr) -> PgResult<Node>;
+    /// parse analysis of a sublink's subquery, one query level down
+    fn subquery(&mut self, s: &ast::SelectStmt) -> PgResult<crate::plan::Query>;
     /// called before each expression is transformed: the binder's check of
     /// a grouped query's target list (sub-expressions that match a GROUP BY
     /// key become references to it)
@@ -69,6 +71,9 @@ impl ParseState for DefaultState {
     }
     fn fallback(&mut self, _e: &Expr) -> PgResult<Node> {
         Err(unsupported("this expression"))
+    }
+    fn subquery(&mut self, _s: &ast::SelectStmt) -> PgResult<crate::plan::Query> {
+        Err(unsupported("a subquery"))
     }
 }
 
@@ -168,6 +173,35 @@ impl Transformer<'_> {
     fn transform_expr_node(&mut self, e: &Expr) -> PgResult<Node> {
         match e {
             Expr::ColumnRef(parts, _) => self.ps.column_ref(parts),
+            Expr::Subscript { expr, index } => self.transform_subscript(expr, index),
+            Expr::Exists { query, negated, .. } => {
+                let q = self.ps.subquery(query)?;
+                let s = Node::SubLink { kind: crate::plan::SubLinkKind::Exists, test: None, query: Box::new(q), ty: DataType::Bool };
+                Ok(if *negated { Node::BoolExpr { op: BoolOp::Not, args: vec![s] } } else { s })
+            }
+            Expr::ScalarSubquery(query, loc) | Expr::ArraySubquery(query, loc) => {
+                let q = self.ps.subquery(query)?;
+                if q.columns.len() != 1 {
+                    return Err(crate::analyze::errpos(PgError::new(code::SYNTAX_ERROR, "subquery must return only one column"), loc.get()));
+                }
+                let col = q.columns[0].ty.clone();
+                let (kind, ty) = if matches!(e, Expr::ArraySubquery(..)) {
+                    let elem = if col == DataType::Unknown { DataType::Text } else { col };
+                    (crate::plan::SubLinkKind::Array, DataType::Array(Box::new(elem)))
+                } else {
+                    (crate::plan::SubLinkKind::Scalar, col)
+                };
+                Ok(Node::SubLink { kind, test: None, query: Box::new(q), ty })
+            }
+            Expr::InSubquery { expr, query, negated, .. } => self.transform_in_sublink(expr, query, *negated),
+            Expr::AnyAllSubquery { op, left, query, all, .. } => {
+                // = ANY is IN; <> ALL is NOT IN; other operators are not yet
+                match (op.as_str(), all) {
+                    ("=", false) => self.transform_in_sublink(left, query, false),
+                    ("<>", true) => self.transform_in_sublink(left, query, true),
+                    _ => pg_err!(code::FEATURE_NOT_SUPPORTED, "{op} {} (subquery) is not implemented yet", if *all { "ALL" } else { "ANY" }),
+                }
+            }
             Expr::Param(n, _) => self.ps.param_ref(*n),
             Expr::Literal(l, _) => Ok(self.make_const(l)),
             Expr::Cast { expr, type_name, .. } => self.transform_type_cast(expr, type_name),
@@ -299,6 +333,52 @@ impl Transformer<'_> {
             }
             _ => self.ps.fallback(e),
         }
+    }
+
+    /// transformContainerSubscripts(): an array subscript, coerced to int4
+    fn transform_subscript(&mut self, expr: &Expr, index: &Expr) -> PgResult<Node> {
+        let c = self.transform_expr(expr)?;
+        let ct = expr_type(&c);
+        // arrays, and the int2vector/oidvector types
+        let elem_ty = DataType::from_oid(ct).and_then(|t| t.elem_type());
+        let Some(elem_ty) = elem_ty else {
+            return Err(crate::analyze::errpos(
+                PgError::new(code::DATATYPE_MISMATCH, format!("cannot subscript type {} because it does not support subscripting", pgcat::format_type_be(ct))),
+                expr.location(),
+            ));
+        };
+        let i = self.transform_expr(index)?;
+        let it = expr_type(&i);
+        let Some(i) = self.coerce_to_target_type(i, it, INT4OID, -1, CoercionContext::Assignment, CoercionForm::ImplicitCast)? else {
+            return Err(crate::analyze::errpos(PgError::new(code::DATATYPE_MISMATCH, "array subscript must have type integer"), index.location()));
+        };
+        Ok(Node::SubscriptingRef { container: Box::new(c), index: Box::new(i), ty: elem_ty })
+    }
+
+    /// transformSubLink() for ANY_SUBLINK from IN: the left operand and the
+    /// subquery's column are brought to their common type
+    fn transform_in_sublink(&mut self, expr: &Expr, query: &ast::SelectStmt, negated: bool) -> PgResult<Node> {
+        let l = self.transform_expr(expr)?;
+        let mut q = self.ps.subquery(query)?;
+        if q.columns.len() != 1 {
+            return pg_err!(code::SYNTAX_ERROR, "subquery has too many columns");
+        }
+        let lt = expr_type(&l);
+        let st = q.columns[0].ty.clone();
+        let common = self.select_common_type(&[l.clone(), Node::Const { ty: st.oid(), typmod: -1, value: Datum::Null }], "IN", &[])?;
+        let l = self.coerce_to_common_type(l, common, "IN")?;
+        let _ = lt;
+        if st.oid() != common {
+            let to = DataType::from_oid(common).ok_or_else(|| unsupported("this IN subquery"))?;
+            let plan = std::mem::replace(&mut q.plan, crate::plan::Plan::Result);
+            q.plan = crate::plan::Plan::Project {
+                input: Box::new(plan),
+                exprs: vec![crate::plan::BExpr::Cast { expr: Box::new(crate::plan::BExpr::Column(0)), from: st, to: to.clone(), explicit: false }],
+            };
+            q.columns[0].ty = to;
+        }
+        let s = Node::SubLink { kind: crate::plan::SubLinkKind::Any, test: Some(Box::new(l)), query: Box::new(q), ty: DataType::Bool };
+        Ok(if negated { Node::BoolExpr { op: BoolOp::Not, args: vec![s] } } else { s })
     }
 
     /// make_const()

@@ -82,16 +82,13 @@ pub struct Binder<'a> {
     inline_args: Vec<Vec<Typed>>,
     /// the operand of the CASE being built (CaseTestExpr)
     case_test: Vec<Option<BExpr>>,
-    /// for the call being built: the location of each argument that is an
-    /// unknown literal (coerce_type() reports its input errors there)
-    arg_lits: Vec<Option<usize>>,
 }
 
 type Typed = (BExpr, DataType);
 
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, session: &'a SessionInfo, param_hints: &[Option<DataType>]) -> Self {
-        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), arg_lits: Vec::new(), case_test: Vec::new() }
+        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), case_test: Vec::new() }
     }
 
     /// Final parameter types; unresolved ones default to text (as PG does
@@ -799,53 +796,7 @@ impl<'a> Binder<'a> {
         match e {
             Expr::Default => pg_err!(code::SYNTAX_ERROR, "DEFAULT is not allowed in this context"),
             Expr::Variadic(_) => pg_err!(code::SYNTAX_ERROR, "VARIADIC is only allowed for the last argument of a function call"),
-            Expr::ArraySubquery(..) | Expr::Subscript { .. } | Expr::AnyAllSubquery { .. } => {
-                self.bind_array_expr(e)
-            }
-            Expr::Func { name, args, star, distinct, filter, order_by, .. } => {
-                if !order_by.is_empty() {
-                    let n = name.strip_prefix("pg_catalog.").unwrap_or(name);
-                    if !is_aggregate(n) {
-                        return pg_err!(code::WRONG_OBJECT_TYPE, "ORDER BY specified, but {n} is not an aggregate function");
-                    }
-                    return self.bind_agg_ordered(n, args, *distinct, filter.as_deref(), order_by);
-                }
-                self.bind_func(name, args, *star, *distinct, filter.as_deref())
-            }
-            Expr::Exists { query, negated, .. } => {
-                let q = self.bind_subquery(query)?;
-                Ok((BExpr::SubLink { kind: SubLinkKind::Exists, plan: Box::new(q), test: None, negated: *negated }, DataType::Bool))
-            }
-            Expr::ScalarSubquery(query, loc) => {
-                let q = self.bind_subquery(query)?;
-                if q.columns.len() != 1 {
-                    return Err(errpos(PgError::new(code::SYNTAX_ERROR, "subquery must return only one column"), loc.get()));
-                }
-                let ty = q.columns[0].ty.clone();
-                Ok((BExpr::SubLink { kind: SubLinkKind::Scalar, plan: Box::new(q), test: None, negated: false }, ty))
-            }
-            Expr::InSubquery { expr, query, negated, .. } => {
-                let (l, lt) = self.bind_expr(expr)?;
-                let mut q = self.bind_subquery(query)?;
-                if q.columns.len() != 1 {
-                    return pg_err!(code::SYNTAX_ERROR, "subquery has too many columns");
-                }
-                let st = q.columns[0].ty.clone();
-                let common = select_common_type(&[lt.clone(), st.clone()], "IN")?;
-                let l = self.coerce(l, &lt, &common, false)?;
-                if st != common {
-                    let plan = std::mem::replace(&mut q.plan, Plan::Result);
-                    q.plan = Plan::Project {
-                        input: Box::new(plan),
-                        exprs: vec![BExpr::Cast { expr: Box::new(BExpr::Column(0)), from: st, to: common.clone(), explicit: false }],
-                    };
-                    q.columns[0].ty = common;
-                }
-                Ok((
-                    BExpr::SubLink { kind: SubLinkKind::Any, plan: Box::new(q), test: Some(Box::new(l)), negated: *negated },
-                    DataType::Bool,
-                ))
-            }
+            Expr::Func { name, args, star, distinct, filter, order_by, .. } => self.bind_func_fallback(name, args, *star, *distinct, filter.as_deref(), order_by),
             other => pg_err!(code::INTERNAL_ERROR, "the binder has no fallback for {}", other.to_sql()),
         }
     }
@@ -892,48 +843,6 @@ impl<'a> Binder<'a> {
             out.push(if want.oid() == t.oid() { e } else { self.coerce(e, &t, &want, false)? });
         }
         Ok((srf, out, ty))
-    }
-
-    fn bind_array_expr(&mut self, e: &Expr) -> PgResult<Typed> {
-        match e {
-            Expr::ArraySubquery(q, loc) => {
-                let bq = self.bind_subquery(q)?;
-                if bq.columns.len() != 1 {
-                    return Err(errpos(PgError::new(code::SYNTAX_ERROR, "subquery must return only one column"), loc.get()));
-                }
-                let elem = bq.columns[0].ty.clone();
-                let elem = if elem == DataType::Unknown { DataType::Text } else { elem };
-                Ok((BExpr::SubLink { kind: SubLinkKind::Array, plan: Box::new(bq), test: None, negated: false }, DataType::Array(Box::new(elem))))
-            }
-            Expr::Subscript { expr, index } => {
-                let (b, t) = self.bind_expr(expr)?;
-                let Some(elem) = t.elem_type() else {
-                    return Err(errpos(
-                        PgError::new(code::DATATYPE_MISMATCH, format!("cannot subscript type {} because it does not support subscripting", t.name())),
-                        expr.location(),
-                    ));
-                };
-                let (i, it) = self.bind_expr(index)?;
-                if !(it.is_integer() || it == DataType::Unknown) {
-                    return pg_err!(code::DATATYPE_MISMATCH, "array subscript must have type integer");
-                }
-                let i = self.coerce(i, &it, &DataType::Int8, false)?;
-                Ok((BExpr::Subscript { expr: Box::new(b), index: Box::new(i) }, elem))
-            }
-            Expr::AnyAllSubquery { op, left, query, all, .. } => {
-                let negated = match (op.as_str(), all) {
-                    ("=", false) => false,
-                    ("<>", true) => true,
-                    _ => return pg_err!(code::FEATURE_NOT_SUPPORTED, "{op} {} (subquery) is not implemented yet", if *all { "ALL" } else { "ANY" }),
-                };
-                self.bind_expr(&Expr::InSubquery { expr: left.clone(), query: query.clone(), negated, loc: Loc::NONE })
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    fn bind_subquery(&mut self, s: &SelectStmt) -> PgResult<Query> {
-        self.bind_select(s)
     }
 
     // ------------------------------------------------------------------
@@ -1234,15 +1143,20 @@ impl<'a> Binder<'a> {
     // ------------------------------------------------------------------
     // Functions and aggregates
     // ------------------------------------------------------------------
-
-    fn bind_func(&mut self, qualified: &str, args: &[Expr], star: bool, distinct: bool, filter: Option<&Expr>) -> PgResult<Typed> {
+    /// Function calls transformExpr() leaves to the binder: aggregates
+    /// (Aggref is built here, with the Agg plan), the aggregate-only
+    /// syntax used on plain functions, and set-returning and window
+    /// functions outside the places they are implemented
+    fn bind_func_fallback(&mut self, qualified: &str, args: &[Expr], star: bool, distinct: bool, filter: Option<&Expr>, order_by: &[ast::OrderItem]) -> PgResult<Typed> {
         let name = qualified.strip_prefix("pg_catalog.").unwrap_or(qualified);
-        self.bind_func_named(name, qualified, args, star, distinct, filter)
-    }
-
-    fn bind_func_named(&mut self, name: &str, display: &str, args: &[Expr], star: bool, distinct: bool, filter: Option<&Expr>) -> PgResult<Typed> {
         if is_aggregate(name) {
-            return self.bind_agg(name, args, distinct, filter);
+            if matches!(args.last(), Some(Expr::Variadic(_))) {
+                return pg_err!(code::FEATURE_NOT_SUPPORTED, "VARIADIC in aggregate calls is not implemented yet");
+            }
+            return self.bind_agg_ordered(name, args, distinct, filter, order_by);
+        }
+        if !order_by.is_empty() {
+            return pg_err!(code::WRONG_OBJECT_TYPE, "ORDER BY specified, but {name} is not an aggregate function");
         }
         if filter.is_some() {
             return pg_err!("42809", "FILTER specified, but {name} is not an aggregate function");
@@ -1253,280 +1167,24 @@ impl<'a> Binder<'a> {
         if distinct {
             return pg_err!(code::SYNTAX_ERROR, "DISTINCT specified, but {name} is not an aggregate function");
         }
-        // f(..., VARIADIC arr): the array is the variadic argument itself
-        let func_variadic = matches!(args.last(), Some(Expr::Variadic(_)));
-        let mut bound = Vec::new();
+        let mut oids = Vec::new();
         for a in args {
             let a = if let Expr::Variadic(x) = a { &**x } else { a };
-            bound.push(self.bind_expr(a)?);
+            oids.push(self.bind_expr(a)?.1.oid());
         }
-        if func_variadic && is_aggregate(name) {
-            return pg_err!(code::FEATURE_NOT_SUPPORTED, "VARIADIC in aggregate calls is not implemented yet");
-        }
-        // grammar constructs that reach here as calls are not pg_proc functions
-        if matches!(
-            name,
-            "coalesce" | "greatest" | "least" | "nullif" | "current_date" | "current_time" | "current_timestamp" | "localtime" | "localtimestamp" | "current_catalog" | "current_user" | "user" | "session_user" | "current_role" | "system_user"
-        ) {
-            return self.bind_scalar_func(name, display, bound);
-        }
-        // func_get_detail(): PostgreSQL's choice of function decides whether
-        // the call is valid, whether it is really a cast, and its result type
         use pgcat::parse_func::{FuncDetail, func_get_detail, func_lookup_error};
-        let oids: Vec<u32> = bound.iter().map(|(_, t)| t.oid()).collect();
-        let unknown_const = bound.len() == 1 && matches!(bound[0], (BExpr::Const(_), DataType::Unknown));
-        let m = match func_get_detail(display, &oids, unknown_const, !func_variadic, true)? {
-            d @ (FuncDetail::NotFound { .. } | FuncDetail::Multiple) => return Err(func_lookup_error(display, &oids, &d)),
-            FuncDetail::Coercion { target } => {
-                let (b, t) = bound.pop().unwrap();
-                let Some(to) = DataType::from_oid(target) else { return Err(func_not_exist(display, &[t])) };
-                let to = if let DataType::Char(_) = to { DataType::Char(1) } else { to };
-                return Ok((self.coerce(b, &t, &to, true)?, to));
+        let func_variadic = matches!(args.last(), Some(Expr::Variadic(_)));
+        let unknown_const = args.len() == 1 && matches!(args[0], Expr::Literal(Literal::String(_), _));
+        match func_get_detail(qualified, &oids, unknown_const, !func_variadic, true)? {
+            FuncDetail::Found(m) if m.proc.kind == 'w' => pg_err!("42809", "window function {name} requires an OVER clause"),
+            FuncDetail::Found(m) if m.proc.retset => {
+                pg_err!(code::FEATURE_NOT_SUPPORTED, "set-returning functions inside other expressions are not implemented yet")
             }
-            FuncDetail::Found(m) => m,
-        };
-        // a cast function called by name (float8(int4) is i4tod): the cast
-        if bound.len() == 1 {
-            if let Some(c) = pgcat::data::CASTS.iter().find(|c| c.func == m.proc.oid && c.target == m.proc.ret) {
-                if let Some(to) = DataType::from_oid(c.target) {
-                    let src = DataType::from_oid(c.source);
-                    let (b, t) = bound.pop().unwrap();
-                    let b = match src {
-                        Some(ref s) if s.oid() != t.oid() => self.coerce(b, &t, s, false)?,
-                        _ => b,
-                    };
-                    let from = src.unwrap_or(t);
-                    return Ok((self.coerce(b, &from, &to, true)?, to));
-                }
-            }
+            FuncDetail::Found(m) => pg_err!(code::INTERNAL_ERROR, "function {} reached the binder's fallback", m.proc.name),
+            d => Err(func_lookup_error(qualified, &oids, &d)),
         }
-        if func_variadic {
-            // ParseFuncOrColumn(): a VARIADIC "any" argument must be an array
-            if m.proc.variadic == pgcat::ANYOID && !matches!(bound.last(), Some((_, DataType::Array(_)))) {
-                return Err(errpos(PgError::new(code::DATATYPE_MISMATCH, "VARIADIC argument must be an array"), args.last().and_then(|a| a.location())));
-            }
-            return self.call_variadic(display, &oids, &m, bound);
-        }
-        let mut declared = m.true_typeids.clone();
-        let expected = pgcat::parse_coerce::enforce_generic_type_consistency(&oids, &mut declared, m.proc.ret, false)?;
-        self.arg_lits = args.iter().map(|a| if matches!(a, Expr::Literal(Literal::String(_), _)) { a.location() } else { None }).collect();
-        if let Some(r) = self.call_builtin(display, &oids, &m, &declared, expected, &mut bound)? {
-            return Ok(r);
-        }
-        let (e, ty) = self.bind_scalar_func(name, display, bound).map_err(|e| {
-            if e.sqlstate == code::UNDEFINED_FUNCTION || e.sqlstate == code::AMBIGUOUS_FUNCTION { func_not_implemented(display, &oids, &m) } else { e }
-        })?;
-        // the hand-written builders must agree with the catalog
-        if ty.oid() != expected && !(ty == DataType::Unknown || m.proc.retset) {
-            return pg_err!(
-                code::INTERNAL_ERROR,
-                "rustyelephant computes {} for {}, but PostgreSQL's {} returns {}",
-                ty.name(),
-                pgcat::parse_func::func_signature_string(display, &oids),
-                m.proc.name,
-                pgcat::format_type_be(expected)
-            );
-        }
-        Ok((e, ty))
     }
 
-    /// A call with an explicit VARIADIC array: the "any"-variadic text
-    /// functions take the array's elements as their arguments
-    fn call_variadic(&mut self, display: &str, oids: &[u32], m: &pgcat::parse_func::FuncMatch, mut bound: Vec<Typed>) -> PgResult<Typed> {
-        use crate::adt::varlena::TextOp;
-        let func = match crate::fmgr::lookup(m.proc.src).map(|b| b.func) {
-            Some(crate::fmgr::Impl::Scalar(ScalarFunc::Text(TextOp::Format { .. }))) => TextOp::Format { variadic: true },
-            Some(crate::fmgr::Impl::Scalar(ScalarFunc::Concat)) => TextOp::ConcatVariadic,
-            Some(crate::fmgr::Impl::Scalar(ScalarFunc::ConcatWs)) => TextOp::ConcatWsVariadic,
-            _ => return Err(func_not_implemented(display, oids, m)),
-        };
-        let (arr, arr_ty) = bound.pop().unwrap();
-        let mut args = Vec::new();
-        for (b, t) in bound {
-            args.push(if t == DataType::Unknown { self.coerce(b, &t, &DataType::Text, false)? } else { self.coerce_to_text(b, &t)? });
-        }
-        let _ = arr_ty;
-        args.push(arr);
-        Ok((BExpr::Func { func: ScalarFunc::Text(func), args, ty: DataType::Text }, DataType::Text))
-    }
-
-    /// Build a resolved call from the pg_proc row: inline a SQL-language
-    /// function's body, or dispatch an internal one by prosrc through the
-    /// built-in table (fmgr). None leaves the call to the remaining
-    /// hand-written builders.
-    fn call_builtin(
-        &mut self,
-        display: &str,
-        oids: &[u32],
-        m: &pgcat::parse_func::FuncMatch,
-        declared: &[u32],
-        expected: u32,
-        bound: &mut Vec<Typed>,
-    ) -> PgResult<Option<Typed>> {
-        let proc = m.proc;
-        let builtin = if proc.lang == 'i' { crate::fmgr::lookup(proc.src) } else { None };
-        if proc.lang == 's' && proc.sql_body.is_none() {
-            return Err(func_not_implemented(display, oids, m));
-        }
-        if proc.lang != 's' && builtin.is_none() {
-            return Ok(None);
-        }
-        let Some(ret) = DataType::from_oid(expected) else { return Err(func_not_implemented(display, oids, m)) };
-        // default arguments: the literals of proargdefaults, typed as their
-        // parameters
-        let mut args: Vec<Typed> = std::mem::take(bound);
-        for lit in &m.argdefaults {
-            args.push(match lit {
-                Some(s) => (BExpr::Const(Datum::Text(s.to_string())), DataType::Unknown),
-                None => (BExpr::Const(Datum::Null), DataType::Unknown),
-            });
-        }
-        // make_fn_arguments(): coerce to the declared types (polymorphic and
-        // "any" parameters keep the argument's type)
-        let mode = builtin.map(|b| b.args).unwrap_or(crate::fmgr::ArgMode::Declared);
-        let lits = std::mem::take(&mut self.arg_lits);
-        let mut out: Vec<Typed> = Vec::new();
-        for (i, (b, t)) in args.into_iter().enumerate() {
-            let d = declared.get(i).copied().unwrap_or(0);
-            if mode == crate::fmgr::ArgMode::Text {
-                let b = if t == DataType::Unknown { self.coerce(b, &t, &DataType::Text, false)? } else { self.coerce_to_text(b, &t)? };
-                out.push((b, DataType::Text));
-                continue;
-            }
-            if pgcat::parse_coerce::is_polymorphic_type(d) || d == pgcat::ANYOID {
-                // an unknown literal for an "any" parameter is passed as text
-                if t == DataType::Unknown && d == pgcat::ANYOID {
-                    out.push((self.coerce(b, &t, &DataType::Text, false)?, DataType::Text));
-                } else {
-                    out.push((b, t));
-                }
-                continue;
-            }
-            match DataType::from_oid(d) {
-                None => return Err(func_not_implemented(display, oids, m)),
-                Some(want) if want.oid() != t.oid() => {
-                    let want = if let DataType::Char(_) = want { DataType::Text } else { want };
-                    let lit = lits.get(i).copied().flatten();
-                    out.push((self.coerce(b, &t, &want, false).map_err(|e| if is_input_error(&e) { errpos(e, lit) } else { e })?, want));
-                }
-                Some(_) => out.push((b, t)),
-            }
-        }
-        if proc.lang == 's' {
-            let args_const = out.iter().all(|(b, _)| matches!(b, BExpr::Const(_)));
-            // inline_function(): substitute the arguments into the body
-            let body = crate::parser::parse_expr(proc.sql_body.unwrap())?;
-            self.inline_args.push(out);
-            // locations in the body refer to the function's text
-            let r = self.bind_expr(&body).map_err(|mut e| {
-                e.position = None;
-                e
-            });
-            self.inline_args.pop();
-            let (e, t) = r?;
-            let e = if t.oid() != ret.oid() { self.coerce(e, &t, &ret, false)? } else { e };
-            // eval_const_expressions(): an immutable function of constants
-            // is run as a function (evaluate_function), not inlined, so its
-            // errors name it
-            let e = if proc.volatile == 'i' && args_const {
-                BExpr::Context { expr: Box::new(e), context: format!("SQL function \"{}\" statement 1", proc.name) }
-            } else {
-                e
-            };
-            return Ok(Some((e, ret)));
-        }
-        let args = out.into_iter().map(|(b, _)| b).collect();
-        let e = match builtin.unwrap().func {
-            crate::fmgr::Impl::Scalar(func) => BExpr::Func { func, args, ty: ret.clone() },
-            crate::fmgr::Impl::Cat(func) => BExpr::Cat { func, args, ty: ret.clone() },
-        };
-        Ok(Some((e, ret)))
-    }
-
-    /// The hand-written builders for the scalar functions rustyelephant
-    /// implements (to be replaced by prosrc dispatch).
-    fn bind_scalar_func(&mut self, name: &str, display: &str, mut bound: Vec<Typed>) -> PgResult<Typed> {
-        use ScalarFunc as F;
-
-        if let Some(r) = self.bind_datetime_func(name, &mut bound).map_err(|e| {
-            if display != name { PgError { message: e.message.replace(&format!("function {name}("), &format!("function {display}(")), ..e } } else { e }
-        })? {
-            return Ok(r);
-        }
-        let types: Vec<DataType> = bound.iter().map(|(_, t)| t.clone()).collect();
-
-        // pg_typeof is resolved at parse time
-        if name == "pg_typeof" && bound.len() == 1 {
-            // a regtype: the type without its modifier, as format_type(oid, NULL) prints it
-            let oid = types[0].oid();
-            let t = crate::syscat::format_type(oid, None);
-            let ty = DataType::Reg(crate::types::RegKind::Type);
-            return Ok((BExpr::Const(Datum::Reg(oid, Some(std::sync::Arc::from(t.as_str())))), ty));
-        }
-
-        // (function, argument types (None = any), variadic last, result type)
-        let sig: Option<(F, Vec<DataType>, DataType)> = match (name, bound.len()) {
-            // SQLValueFunctions of the grammar (CURRENT_USER, CURRENT_CATALOG, ...)
-            ("current_user" | "session_user" | "user" | "current_role", 0) => Some((F::CurrentUser, vec![], DataType::Name)),
-            ("current_catalog", 0) => Some((F::CurrentDatabase, vec![], DataType::Name)),
-            ("coalesce" | "greatest" | "least", n) if n >= 1 => {
-                let t = select_common_type(&types, &name.to_uppercase())?;
-                let f = match name {
-                    "coalesce" => F::Coalesce,
-                    "greatest" => F::Greatest,
-                    _ => F::Least,
-                };
-                Some((f, vec![t.clone(); n], t))
-            }
-            ("nullif", 2) => {
-                let t = select_common_type(&types, "NULLIF")?;
-                Some((F::NullIf, vec![t.clone(), t.clone()], t))
-            }
-            _ => None,
-        };
-        let Some((func, arg_types, ty)) = sig else {
-            return Err(func_not_exist(name, &types));
-        };
-        let mut out = Vec::new();
-        for ((b, t), want) in bound.into_iter().zip(arg_types.iter()) {
-            let implicit_ok = can_coerce(&t, want, false)
-                // concat() and friends accept "any"
-                || matches!(func, F::Concat | F::ConcatWs);
-            if !implicit_ok {
-                return Err(func_not_exist(name, &types));
-            }
-            if matches!(func, F::Concat | F::ConcatWs) {
-                out.push(self.coerce_to_text(b, &t)?);
-            } else {
-                out.push(self.coerce(b, &t, want, false)?);
-            }
-        }
-        Ok((BExpr::Func { func, args: out, ty: ty.clone() }, ty))
-    }
-
-    /// Date/time functions; None if `name` is not one of them.
-    /// The date/time SQLValueFunctions of the grammar (CURRENT_DATE,
-    /// LOCALTIMESTAMP, ...); called date/time functions go through fmgr.
-    fn bind_datetime_func(&mut self, name: &str, args: &mut Vec<Typed>) -> PgResult<Option<Typed>> {
-        use DataType as T;
-        use DtOp::*;
-        if !args.is_empty() {
-            return Ok(None);
-        }
-        let (f, ty) = match name {
-            "current_timestamp" => (Now, T::TimestampTz(None)),
-            "current_date" => (CurrentDate, T::Date),
-            // current_time is time with time zone in PostgreSQL; plain time here
-            "current_time" | "localtime" => (LocalTime, T::Time(None)),
-            "localtimestamp" => (LocalTimestamp, T::Timestamp(None)),
-            _ => return Ok(None),
-        };
-        Ok(Some((BExpr::Func { func: ScalarFunc::Dt(f), args: vec![], ty: ty.clone() }, ty)))
-    }
-
-    fn bind_agg(&mut self, name: &str, args: &[Expr], distinct: bool, filter: Option<&Expr>) -> PgResult<Typed> {
-        self.bind_agg_ordered(name, args, distinct, filter, &[])
-    }
 
     fn bind_agg_ordered(&mut self, name: &str, args: &[Expr], distinct: bool, filter: Option<&Expr>, order_by: &[ast::OrderItem]) -> PgResult<Typed> {
         match self.scope().mode {
@@ -2356,6 +2014,10 @@ impl crate::parse_expr::ParseState for Binder<'_> {
         Ok(Node::Bound { expr, ty })
     }
 
+    fn subquery(&mut self, s: &SelectStmt) -> PgResult<Query> {
+        self.bind_select(s)
+    }
+
     /// In an aggregated query, a sub-expression that matches a GROUP BY
     /// key (or contains no column references at all) is computed below
     /// the Agg node and referenced by position.
@@ -2409,6 +2071,19 @@ impl Binder<'_> {
             Node::Var { index, levels_up, .. } => Ok((BExpr::OuterColumn { levels_up, index }, ty)),
             Node::Param { index, .. } => Ok((BExpr::Param(index), ty)),
             Node::Bound { expr, .. } => Ok((expr, ty)),
+            Node::SubscriptingRef { container, index, .. } => {
+                let (c, _) = self.exec_node(*container)?;
+                let (i, it) = self.exec_node(*index)?;
+                let i = self.coerce(i, &it, &DataType::Int8, false)?;
+                Ok((BExpr::Subscript { expr: Box::new(c), index: Box::new(i) }, ty))
+            }
+            Node::SubLink { kind, test, query, .. } => {
+                let test = match test {
+                    Some(t) => Some(Box::new(self.exec_node(*t)?.0)),
+                    None => None,
+                };
+                Ok((BExpr::SubLink { kind, plan: query, test, negated: false }, ty))
+            }
             Node::BoolExpr { op, args } => {
                 let mut it = args.into_iter();
                 let first = self.exec_node(it.next().expect("BoolExpr has arguments"))?.0;
