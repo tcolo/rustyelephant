@@ -217,12 +217,23 @@ sysfuncs = open(os.path.join(SRC, "src/backend/catalog/system_functions.sql")).r
 for m in re.finditer(r'CREATE OR REPLACE FUNCTION\s+(?:pg_catalog\.)?"?(\w+)"?\s*\((.*?)\)\s*\n\s*RETURNS(.*?);\n', sysfuncs, re.S):
     name, args, rest = m.group(1), m.group(2), m.group(3)
     body = re.search(r"\nRETURN (.*)$", rest, re.S)
-    if not body:
-        continue
+    if body:
+        body = " ".join(body.group(1).split())
+    else:
+        # BEGIN ATOMIC with one SELECT, for a function returning a scalar:
+        # its value is the first row's, which a LIMIT 1 scalar subquery gives
+        # (the header pattern stops at the statement's own ";")
+        atomic = re.search(r"\nBEGIN ATOMIC\n(.*)$", rest, re.S)
+        if not atomic or "SETOF" in rest.split("\n")[0].upper():
+            continue
+        stmt = atomic.group(1).strip().rstrip(";")
+        if ";" in stmt or not stmt.lower().startswith("select"):
+            continue
+        body = "(" + " ".join(stmt.split()) + " LIMIT 1)"
     argtys = [sql_arg_type(a) for a in args.split(",")] if args.strip() else []
     if None in argtys:
         continue
-    sql_bodies[(name, tuple(argtys))] = " ".join(body.group(1).split())
+    sql_bodies[(name, tuple(argtys))] = body
 
 
 

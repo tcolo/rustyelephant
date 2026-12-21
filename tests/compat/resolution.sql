@@ -71,4 +71,13 @@ SELECT * FROM unnest(ARRAY['a', 'b']);
 SELECT * FROM generate_series(1, 'x');
 SELECT * FROM generate_series('a'::text, 'b');
 SELECT * FROM unnest(1);
+-- catalog and date/time built-ins through the dispatch table
+SELECT obj_description(1259, 'pg_class'), obj_description(1259), col_description(1259, 1), shobj_description(0, 'pg_database');
+SELECT age('2020-01-01'::timestamp, '2019-11-15'::timestamp), date_part('year', '2024-03-01'::date), pg_typeof(date_part('day', d)), extract(month from d), pg_typeof(extract(month from d)) FROM rs;
+SELECT make_interval(1, 2), make_interval(0, 0, 0, 3), make_timestamp(2024, 1, 2, 3, 4, 5.5), make_date(2024, 2, 29), isfinite(d), isfinite(iv), justify_hours('27 hours') FROM rs;
+SELECT date_trunc('month', ts), date_trunc('hour', iv), to_char(ts, 'YYYY-MM-DD HH24'), ts AT TIME ZONE 'UTC', pg_typeof(timezone('UTC', tz)) FROM rs;
+SELECT has_table_privilege('rs', 'select'), has_schema_privilege('public', 'usage'), pg_has_role('postgres', 'member'), pg_relation_size('rs') >= 0 IS NOT FALSE, format_type(23, NULL), quote_ident('a b'), quote_literal(42), quote_nullable(NULL::text);
+SELECT array_to_string(a, '-'), array_length(a, 1), cardinality(a), array_position(a, 2), array_upper(a, 1), json_build_object('k', i4, 'b', b), json_build_array(1, 'x', NULL) FROM rs;
+SELECT pg_get_viewdef(1259);
+SELECT make_date(2024, 2, 30);
 DROP TABLE rs;

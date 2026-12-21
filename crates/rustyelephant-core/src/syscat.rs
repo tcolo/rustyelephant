@@ -1601,68 +1601,6 @@ pub enum CatFunc {
     CurrentSetting,
 }
 
-/// Argument and result types: (function, args, optional trailing args, result).
-/// `None` in the arg list means "any array"; the result `None` means the
-/// first argument's type.
-pub fn cat_func(name: &str) -> Option<(CatFunc, Vec<Option<DataType>>, usize, Option<DataType>)> {
-    use DataType as D;
-    use CatFunc as F;
-    let oid = || Some(D::Oid);
-    let text = || Some(D::Text);
-    let i4 = || Some(D::Int4);
-    let bl = || Some(D::Bool);
-    Some(match name {
-        "pg_get_userbyid" => (F::GetUserById, vec![oid()], 0, Some(D::Name)),
-        "pg_table_is_visible" => (F::TableIsVisible, vec![oid()], 0, Some(D::Bool)),
-        "pg_type_is_visible" | "pg_function_is_visible" | "pg_collation_is_visible" => (F::TypeIsVisible, vec![oid()], 0, Some(D::Bool)),
-        "format_type" => (F::FormatType, vec![oid(), i4()], 0, Some(D::Text)),
-        "pg_get_expr" => (F::GetExpr, vec![Some(D::NodeTree), oid(), bl()], 1, Some(D::Text)),
-        "pg_get_indexdef" => (F::GetIndexDef, vec![oid(), i4(), bl()], 2, Some(D::Text)),
-        "pg_get_constraintdef" => (F::GetConstraintDef, vec![oid(), bl()], 1, Some(D::Text)),
-        "pg_get_serial_sequence" => (F::GetSerialSequence, vec![text(), text()], 0, Some(D::Text)),
-        "pg_encoding_to_char" => (F::EncodingToChar, vec![i4()], 0, Some(D::Name)),
-        "col_description" => (F::Description, vec![oid(), i4()], 0, Some(D::Text)),
-        "obj_description" => (F::Description, vec![oid(), Some(D::Name)], 1, Some(D::Text)),
-        "shobj_description" => (F::Description, vec![oid(), Some(D::Name)], 0, Some(D::Text)),
-        "pg_relation_is_publishable" => (F::RelationIsPublishable, vec![Some(D::Reg(RegKind::Class))], 0, Some(D::Bool)),
-        "pg_get_statisticsobjdef_columns" | "pg_get_viewdef" | "pg_get_triggerdef" | "pg_get_functiondef" => (F::AlwaysNull, vec![oid(), bl()], 1, Some(D::Text)),
-        "pg_get_partkeydef" => (F::AlwaysNull, vec![oid()], 0, Some(D::Text)),
-        // no partitioning: never part of a partition tree
-        "pg_partition_root" => (F::AlwaysNull, vec![Some(D::Reg(RegKind::Class))], 0, Some(D::Reg(RegKind::Class))),
-        "has_table_privilege" | "has_schema_privilege" | "has_database_privilege" | "has_sequence_privilege" | "has_column_privilege" | "has_any_column_privilege" => {
-            (F::AlwaysTrue, vec![text(), text(), text()], 1, Some(D::Bool))
-        }
-        "pg_has_role" => (F::AlwaysTrue, vec![text(), text(), text()], 1, Some(D::Bool)),
-        "to_regclass" => (F::ToReg(RegKind::Class), vec![text()], 0, Some(D::Reg(RegKind::Class))),
-        "to_regtype" => (F::ToReg(RegKind::Type), vec![text()], 0, Some(D::Reg(RegKind::Type))),
-        "to_regnamespace" => (F::ToReg(RegKind::Namespace), vec![text()], 0, Some(D::Reg(RegKind::Namespace))),
-        "to_regrole" => (F::ToReg(RegKind::Role), vec![text()], 0, Some(D::Reg(RegKind::Role))),
-        "current_schemas" => (F::CurrentSchemas, vec![bl()], 0, Some(D::Array(Box::new(D::Name)))),
-        "array_to_string" => (F::ArrayToString, vec![None, text(), text()], 1, Some(D::Text)),
-        "array_upper" => (F::ArrayUpper, vec![None, i4()], 0, Some(D::Int4)),
-        "array_lower" => (F::ArrayLower, vec![None, i4()], 0, Some(D::Int4)),
-        "array_length" => (F::ArrayLength, vec![None, i4()], 0, Some(D::Int4)),
-        "cardinality" => (F::Cardinality, vec![None], 0, Some(D::Int4)),
-        "array_cat" => (F::ArrayCat, vec![None, None], 0, None),
-        "array_append" => (F::ArrayAppend, vec![None, Some(D::Unknown)], 0, None),
-        "array_prepend" => (F::ArrayPrepend, vec![Some(D::Unknown), None], 0, None),
-        "array_position" => (F::ArrayPosition, vec![None, Some(D::Unknown)], 0, Some(D::Int4)),
-        "pg_backend_pid" => (F::PgBackendPid, vec![], 0, Some(D::Int4)),
-        "pg_table_size" | "pg_relation_size" | "pg_total_relation_size" | "pg_indexes_size" => {
-            (F::RelationSize, vec![Some(D::Reg(RegKind::Class)), text()], 1, Some(D::Int8))
-        }
-        // variadic "any": the binder accepts any arguments for these
-        "json_build_object" => (F::JsonBuildObject, vec![], 0, Some(D::Json)),
-        "json_build_array" => (F::JsonBuildArray, vec![], 0, Some(D::Json)),
-        "current_setting" => (F::CurrentSetting, vec![text(), bl()], 1, Some(D::Text)),
-        "quote_ident" => (F::QuoteIdent, vec![text()], 0, Some(D::Text)),
-        "quote_literal" => (F::QuoteLiteral, vec![text()], 0, Some(D::Text)),
-        "quote_nullable" => (F::QuoteNullable, vec![text()], 0, Some(D::Text)),
-        "pg_size_pretty" => (F::SizePretty, vec![Some(D::Int8)], 0, Some(D::Text)),
-        _ => return None,
-    })
-}
-
 fn arr(d: &Datum) -> Option<&ArrayVal> {
     match d {
         Datum::Array(a) => Some(a),

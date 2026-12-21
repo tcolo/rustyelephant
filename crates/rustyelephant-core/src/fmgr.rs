@@ -7,7 +7,9 @@
 //! coerces the arguments to its declared types and looks its prosrc up here.
 //! A built-in that is not listed is reported as not implemented yet.
 
+use crate::datetime_ops::DtOp;
 use crate::plan::ScalarFunc;
+use crate::syscat::CatFunc;
 
 /// How the binder prepares the arguments of a built-in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,9 +22,17 @@ pub enum ArgMode {
     Text,
 }
 
+/// The executor node that runs a built-in.
+#[derive(Debug, Clone, Copy)]
+pub enum Impl {
+    Scalar(ScalarFunc),
+    /// catalog, array, json and settings functions (syscat::call)
+    Cat(CatFunc),
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Builtin {
-    pub func: ScalarFunc,
+    pub func: Impl,
     pub args: ArgMode,
 }
 
@@ -31,6 +41,47 @@ use ScalarFunc as F;
 
 /// (prosrc, implementation, argument handling)
 static TABLE: &[(&str, ScalarFunc, ArgMode)] = &[
+    // timestamp.c, date.c, formatting.c
+    ("now", F::Dt(DtOp::Now), Declared),
+    ("statement_timestamp", F::Dt(DtOp::StatementTimestamp), Declared),
+    ("clock_timestamp", F::Dt(DtOp::ClockTimestamp), Declared),
+    ("extract_date", F::Dt(DtOp::Extract(0)), Declared),
+    ("extract_time", F::Dt(DtOp::Extract(1)), Declared),
+    ("extract_timestamp", F::Dt(DtOp::Extract(2)), Declared),
+    ("extract_timestamptz", F::Dt(DtOp::Extract(3)), Declared),
+    ("extract_interval", F::Dt(DtOp::Extract(4)), Declared),
+    ("time_part", F::Dt(DtOp::DatePart(1)), Declared),
+    ("timestamp_part", F::Dt(DtOp::DatePart(2)), Declared),
+    ("timestamptz_part", F::Dt(DtOp::DatePart(3)), Declared),
+    ("interval_part", F::Dt(DtOp::DatePart(4)), Declared),
+    ("timestamp_trunc", F::Dt(DtOp::DateTrunc(2)), Declared),
+    ("timestamptz_trunc", F::Dt(DtOp::DateTrunc(3)), Declared),
+    ("interval_trunc", F::Dt(DtOp::DateTrunc(4)), Declared),
+    ("timestamptz_trunc_zone", F::Dt(DtOp::DateTruncZone), Declared),
+    ("timestamp_age", F::Dt(DtOp::Age2), Declared),
+    ("timestamptz_age", F::Dt(DtOp::AgeTz2), Declared),
+    ("make_date", F::Dt(DtOp::MakeDate), Declared),
+    ("make_time", F::Dt(DtOp::MakeTime), Declared),
+    ("make_timestamp", F::Dt(DtOp::MakeTimestamp), Declared),
+    ("make_timestamptz", F::Dt(DtOp::MakeTimestampTz), Declared),
+    ("make_timestamptz_at_timezone", F::Dt(DtOp::MakeTimestampTz), Declared),
+    ("make_interval", F::Dt(DtOp::MakeInterval), Declared),
+    ("interval_justify_days", F::Dt(DtOp::JustifyDays), Declared),
+    ("interval_justify_hours", F::Dt(DtOp::JustifyHours), Declared),
+    ("interval_justify_interval", F::Dt(DtOp::JustifyInterval), Declared),
+    ("date_finite", F::Dt(DtOp::IsFinite(0)), Declared),
+    ("timestamp_finite", F::Dt(DtOp::IsFinite(2)), Declared),
+    ("interval_finite", F::Dt(DtOp::IsFinite(4)), Declared),
+    ("timestamp_zone", F::Dt(DtOp::AtTimeZone(0)), Declared),
+    ("timestamptz_zone", F::Dt(DtOp::AtTimeZone(1)), Declared),
+    ("timestamp_izone", F::Dt(DtOp::AtTimeZone(2)), Declared),
+    ("timestamptz_izone", F::Dt(DtOp::AtTimeZone(3)), Declared),
+    ("timestamp_to_char", F::Dt(DtOp::ToChar(2)), Declared),
+    ("timestamptz_to_char", F::Dt(DtOp::ToChar(3)), Declared),
+    ("interval_to_char", F::Dt(DtOp::ToChar(4)), Declared),
+    ("float8_timestamptz", F::Dt(DtOp::ToTimestampEpoch), Declared),
+    ("to_timestamp", F::Dt(DtOp::ToTimestampFmt), Declared),
+    ("to_date", F::Dt(DtOp::ToDate), Declared),
     // varlena.c, oracle_compat.c
     ("lower", F::Lower, Declared),
     ("upper", F::Upper, Declared),
@@ -100,9 +151,85 @@ static TABLE: &[(&str, ScalarFunc, ArgMode)] = &[
     ("current_schema", F::CurrentSchema, Declared),
 ];
 
+use CatFunc as C;
+
+/// Catalog, array, json and settings functions (ruleutils.c, acl.c,
+/// namespace.c, regproc.c, arrayfuncs.c, array_userfuncs.c, json.c, guc.c,
+/// quote.c, dbsize.c, ...)
+static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
+    ("pg_get_userbyid", C::GetUserById, Declared),
+    ("pg_table_is_visible", C::TableIsVisible, Declared),
+    ("pg_type_is_visible", C::TypeIsVisible, Declared),
+    ("pg_function_is_visible", C::TypeIsVisible, Declared),
+    ("pg_collation_is_visible", C::TypeIsVisible, Declared),
+    ("format_type", C::FormatType, Declared),
+    ("pg_get_expr", C::GetExpr, Declared),
+    ("pg_get_expr_ext", C::GetExpr, Declared),
+    ("pg_get_indexdef", C::GetIndexDef, Declared),
+    ("pg_get_indexdef_ext", C::GetIndexDef, Declared),
+    ("pg_get_constraintdef", C::GetConstraintDef, Declared),
+    ("pg_get_constraintdef_ext", C::GetConstraintDef, Declared),
+    ("pg_get_serial_sequence", C::GetSerialSequence, Declared),
+    ("PG_encoding_to_char", C::EncodingToChar, Declared),
+    ("pg_relation_is_publishable", C::RelationIsPublishable, Declared),
+    // no views, triggers, statistics objects, user functions or partitioning
+    ("pg_get_statisticsobjdef_columns", C::AlwaysNull, Declared),
+    ("pg_get_viewdef", C::AlwaysNull, Declared),
+    ("pg_get_viewdef_ext", C::AlwaysNull, Declared),
+    ("pg_get_viewdef_wrap", C::AlwaysNull, Declared),
+    ("pg_get_viewdef_name", C::AlwaysNull, Declared),
+    ("pg_get_viewdef_name_ext", C::AlwaysNull, Declared),
+    ("pg_get_triggerdef", C::AlwaysNull, Declared),
+    ("pg_get_triggerdef_ext", C::AlwaysNull, Declared),
+    ("pg_get_functiondef", C::AlwaysNull, Declared),
+    ("pg_get_partkeydef", C::AlwaysNull, Declared),
+    ("pg_partition_root", C::AlwaysNull, Declared),
+    ("to_regclass", C::ToReg(crate::types::RegKind::Class), Declared),
+    ("to_regtype", C::ToReg(crate::types::RegKind::Type), Declared),
+    ("to_regnamespace", C::ToReg(crate::types::RegKind::Namespace), Declared),
+    ("to_regrole", C::ToReg(crate::types::RegKind::Role), Declared),
+    ("current_schemas", C::CurrentSchemas, Declared),
+    ("array_to_text", C::ArrayToString, Declared),
+    ("array_to_text_null", C::ArrayToString, Declared),
+    ("array_upper", C::ArrayUpper, Declared),
+    ("array_lower", C::ArrayLower, Declared),
+    ("array_length", C::ArrayLength, Declared),
+    ("array_cardinality", C::Cardinality, Declared),
+    ("array_cat", C::ArrayCat, Declared),
+    ("array_append", C::ArrayAppend, Declared),
+    ("array_prepend", C::ArrayPrepend, Declared),
+    ("array_position", C::ArrayPosition, Declared),
+    ("pg_backend_pid", C::PgBackendPid, Declared),
+    ("pg_table_size", C::RelationSize, Declared),
+    ("pg_relation_size", C::RelationSize, Declared),
+    ("pg_total_relation_size", C::RelationSize, Declared),
+    ("pg_indexes_size", C::RelationSize, Declared),
+    ("json_build_object", C::JsonBuildObject, Declared),
+    ("json_build_object_noargs", C::JsonBuildObject, Declared),
+    ("json_build_array", C::JsonBuildArray, Declared),
+    ("json_build_array_noargs", C::JsonBuildArray, Declared),
+    ("show_config_by_name", C::CurrentSetting, Declared),
+    ("show_config_by_name_missing_ok", C::CurrentSetting, Declared),
+    ("quote_ident", C::QuoteIdent, Declared),
+    ("quote_literal", C::QuoteLiteral, Declared),
+    ("quote_nullable", C::QuoteNullable, Declared),
+    ("pg_size_pretty", C::SizePretty, Declared),
+];
+
 /// The implementation of a built-in, by its prosrc.
 pub fn lookup(prosrc: &str) -> Option<Builtin> {
-    TABLE.iter().find(|(s, _, _)| *s == prosrc).map(|(_, func, args)| Builtin { func: *func, args: *args })
+    if let Some((_, func, args)) = TABLE.iter().find(|(s, _, _)| *s == prosrc) {
+        return Some(Builtin { func: Impl::Scalar(*func), args: *args });
+    }
+    if let Some((_, func, args)) = CAT_TABLE.iter().find(|(s, _, _)| *s == prosrc) {
+        return Some(Builtin { func: Impl::Cat(*func), args: *args });
+    }
+    // acl.c: has_*_privilege_* and pg_has_role_*; there are no privileges
+    // to check (every session is a superuser)
+    if (prosrc.starts_with("has_") && prosrc.contains("_privilege")) || prosrc.starts_with("pg_has_role_") {
+        return Some(Builtin { func: Impl::Cat(C::AlwaysTrue), args: ArgMode::Declared });
+    }
+    None
 }
 
 #[cfg(test)]
@@ -111,9 +238,9 @@ mod tests {
 
     #[test]
     fn every_entry_is_an_internal_builtin() {
-        for (src, _, _) in TABLE {
+        for src in TABLE.iter().map(|x| x.0).chain(CAT_TABLE.iter().map(|x| x.0)) {
             assert!(
-                crate::pgcat::data::PROCS.iter().any(|p| p.src == *src && p.lang == 'i'),
+                crate::pgcat::data::PROCS.iter().any(|p| p.src == src && p.lang == 'i'),
                 "{src} is not the prosrc of an internal-language pg_proc row"
             );
         }

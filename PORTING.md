@@ -58,9 +58,9 @@ step.
 | `parser/parse_func.c`: `func_get_detail`, `func_match_argtypes`, `func_select_candidate`, `FuncNameAsType`, the error reports | `pgcat/parse_func.rs` | done; every scalar function call is resolved this way |
 | `parser/parse_expr.c`: `transformCaseExpr`'s result-type order | `analyze.rs` | done |
 | `utils/adt/numeric.c`: `numeric_power`, `numeric_sqrt`, `numeric_exp`, `numeric_ln`, `numeric_log`, `power_var`, `power_var_int`, `exp_var`, `ln_var`, `log_var`, `estimate_ln_dweight`, `sqrt_var` | `numeric/power.rs` | done |
-| `src/backend/catalog/system_functions.sql` and SQL-language `prosrc`: single-expression bodies | `pgcat/data.rs` (`sql_body`), inlined by the binder as `inline_function()` does | done (multi-statement `BEGIN ATOMIC` bodies not yet) |
+| `src/backend/catalog/system_functions.sql` and SQL-language `prosrc`: `RETURN` bodies and single-`SELECT` `BEGIN ATOMIC` bodies (`obj_description`, `col_description`, ...) | `pgcat/data.rs` (`sql_body`), inlined by the binder as `inline_function()` does | done except `ts_debug` (set-returning) |
 | `parse_coerce.c`: `coerce_type` node building, domains | | not yet |
-| fmgrtab: dispatch from `prosrc` to Rust implementations | `fmgr.rs` (64 entries, each checked against pg_proc); operators by prosrc (`op_impl`); set-returning functions by prosrc; cast functions called by name | done for the built-ins rustyelephant implements; catalog and date/time functions still go through hand-written builders checked against the resolved type |
+| fmgrtab: dispatch from `prosrc` to Rust implementations | `fmgr.rs` (about 160 entries plus the `has_*_privilege` family, each checked against pg_proc); operators by prosrc (`op_impl`); set-returning functions by prosrc; cast functions called by name | done: every called built-in goes through resolution and the table; only grammar constructs (`COALESCE`, `NULLIF`, `GREATEST`, `LEAST`, `CURRENT_DATE` and the other SQL value functions) and `pg_typeof` are built by hand |
 | aggregates: resolution over pg_proc/pg_aggregate | `bind_agg` | done; execution is still hand-written (nodeAgg.c not ported) |
 | `utils/adt/int.c`, `int8.c`, `float.c`, the rest of `numeric.c`, `varlena.c`, `datetime.c`, `timestamp.c`, `arrayfuncs.c` | existing Rust code, to be checked against the C | later |
 | `utils/adt/ruleutils.c` (deparsing) | small approximation in `syscat.rs` | later |
@@ -84,10 +84,9 @@ step.
   `i4tod`). Found functions are built by the existing hand-written code. The
   binder then builds the call from the pg_proc row: an internal-language
   function is looked up by `prosrc` in `fmgr.rs`, with its arguments
-  coerced to the declared types; a SQL-language function's body is parsed
-  and inlined with the arguments substituted for `$n`. The remaining
-  hand-written builders (catalog and date/time functions) are checked
-  against the type PostgreSQL resolves, and a mismatch is an internal error.
+  coerced to the declared types (defaults appended from `proargdefaults`);
+  a SQL-language function's body is parsed and inlined with the arguments
+  substituted for `$n`.
 - **Aggregates and set-returning functions** resolve the same way; the
   argument and result types come from the chosen pg_proc row. A function PostgreSQL has but
   rustyelephant does not implement reports `0A000 ... is not implemented
@@ -95,12 +94,14 @@ step.
 - **Known deviations.** `numeric.c`'s `mul_var` and inexact `div_var` skip
   digits beyond a few guard digits; the port computes exactly and then
   rounds, which can differ only when a carry would have crossed the guard
-  digits. A bare `bpchar` (no length) operand compares as text.
+  digits. A bare `bpchar` (no length) operand compares as text. Inlined
+  SQL-language functions evaluate an argument once per use in the body
+  (PostgreSQL declines to inline when that would repeat a volatile
+  argument). Named arguments (`make_interval(days => 3)`) are not parsed.
 
 ## Order and why
 
 1. ~~Operator and function resolution~~ (done).
-2. ~~Built-in function dispatch keyed by `prosrc`~~ (done for scalar and
-   set-returning functions; the catalog and date/time builders move next).
+2. ~~Built-in function dispatch keyed by `prosrc`~~ (done).
 3. **`utils/adt` types and functions**, checked against the C code.
 4. **`ruleutils.c`**, then **`nodeAgg.c`**, then the grammar.

@@ -1013,62 +1013,6 @@ impl<'a> Binder<'a> {
         Ok((srf, out, ty))
     }
 
-    /// Catalog and array functions (syscat::CatFunc).
-    fn bind_cat_func(&mut self, name: &str, display: &str, mut bound: Vec<Typed>) -> PgResult<Option<Typed>> {
-        use crate::syscat::CatFunc as C;
-        let Some((func, params, optional, result)) = crate::syscat::cat_func(name) else { return Ok(None) };
-        let types: Vec<DataType> = bound.iter().map(|x| x.1.clone()).collect();
-        let n = bound.len();
-        if !matches!(func, C::JsonBuildObject | C::JsonBuildArray) && (n > params.len() || n + optional < params.len()) {
-            return Err(func_not_exist(display, &types));
-        }
-        if matches!(func, C::JsonBuildObject | C::JsonBuildArray) {
-            // variadic "any": unknown literals become text
-            let mut args = Vec::new();
-            for (e, t) in bound {
-                args.push(if t == DataType::Unknown { self.coerce(e, &t, &DataType::Text, false)? } else { e });
-            }
-            return Ok(Some((BExpr::Cat { func, args, ty: DataType::Json }, DataType::Json)));
-        }
-        if matches!(func, C::AlwaysTrue | C::AlwaysNull | C::Description) {
-            let args = bound.into_iter().map(|x| x.0).collect();
-            return Ok(Some((BExpr::Cat { func, args, ty: result.clone().unwrap() }, result.unwrap())));
-        }
-        // anyarray arguments fix the element type
-        let mut arr_ty: Option<DataType> = None;
-        for (i, p) in params.iter().enumerate().take(n) {
-            if p.is_none() {
-                let t = &types[i];
-                let at = match t {
-                    DataType::Int2Vector | DataType::OidVector => DataType::Array(Box::new(t.elem_type().unwrap())),
-                    t if t.is_array() => t.clone(),
-                    DataType::Unknown => continue,
-                    _ => return Err(func_not_exist(display, &types)),
-                };
-                if arr_ty.is_none() {
-                    arr_ty = Some(at);
-                }
-            }
-        }
-        if params.iter().take(n).any(|p| p.is_none()) && arr_ty.is_none() {
-            return pg_err!(code::DATATYPE_MISMATCH, "could not determine polymorphic type because input has type unknown");
-        }
-        let mut args = Vec::new();
-        for (i, (e, t)) in bound.drain(..).enumerate() {
-            let want = match &params[i] {
-                None => arr_ty.clone().unwrap(),
-                Some(DataType::Unknown) => arr_ty.as_ref().and_then(|a| a.elem_type()).unwrap_or(DataType::Text),
-                Some(p) => p.clone(),
-            };
-            if t != want && !(t == DataType::Unknown || can_coerce(&t, &want, false)) {
-                return Err(func_not_exist(display, &types));
-            }
-            args.push(self.coerce(e, &t, &want, false)?);
-        }
-        let ty = result.unwrap_or_else(|| arr_ty.clone().unwrap_or(DataType::Text));
-        Ok(Some((BExpr::Cat { func, args, ty: ty.clone() }, ty)))
-    }
-
     fn bind_array_expr(&mut self, e: &Expr) -> PgResult<Typed> {
         match e {
             Expr::Array(items) => {
@@ -1604,7 +1548,12 @@ impl<'a> Binder<'a> {
                 continue;
             }
             if pgcat::parse_coerce::is_polymorphic_type(d) || d == pgcat::ANYOID {
-                out.push((b, t));
+                // an unknown literal for an "any" parameter is passed as text
+                if t == DataType::Unknown && d == pgcat::ANYOID {
+                    out.push((self.coerce(b, &t, &DataType::Text, false)?, DataType::Text));
+                } else {
+                    out.push((b, t));
+                }
                 continue;
             }
             match DataType::from_oid(d) {
@@ -1626,8 +1575,12 @@ impl<'a> Binder<'a> {
             let e = if t.oid() != ret.oid() { self.coerce(e, &t, &ret, false)? } else { e };
             return Ok(Some((e, ret)));
         }
-        let func = builtin.unwrap().func;
-        Ok(Some((BExpr::Func { func, args: out.into_iter().map(|(b, _)| b).collect(), ty: ret.clone() }, ret)))
+        let args = out.into_iter().map(|(b, _)| b).collect();
+        let e = match builtin.unwrap().func {
+            crate::fmgr::Impl::Scalar(func) => BExpr::Func { func, args, ty: ret.clone() },
+            crate::fmgr::Impl::Cat(func) => BExpr::Cat { func, args, ty: ret.clone() },
+        };
+        Ok(Some((e, ret)))
     }
 
     /// The hand-written builders for the scalar functions rustyelephant
@@ -1635,11 +1588,6 @@ impl<'a> Binder<'a> {
     fn bind_scalar_func(&mut self, name: &str, display: &str, mut bound: Vec<Typed>) -> PgResult<Typed> {
         use ScalarFunc as F;
 
-        if crate::syscat::cat_func(name).is_some() {
-            if let Some(r) = self.bind_cat_func(name, display, bound.clone())? {
-                return Ok(r);
-            }
-        }
         if let Some(r) = self.bind_datetime_func(name, &mut bound).map_err(|e| {
             if display != name { PgError { message: e.message.replace(&format!("function {name}("), &format!("function {display}(")), ..e } } else { e }
         })? {
@@ -1697,113 +1645,23 @@ impl<'a> Binder<'a> {
     }
 
     /// Date/time functions; None if `name` is not one of them.
+    /// The date/time SQLValueFunctions of the grammar (CURRENT_DATE,
+    /// LOCALTIMESTAMP, ...); called date/time functions go through fmgr.
     fn bind_datetime_func(&mut self, name: &str, args: &mut Vec<Typed>) -> PgResult<Option<Typed>> {
         use DataType as T;
         use DtOp::*;
-        let types: Vec<DataType> = args.iter().map(|(_, t)| t.clone()).collect();
-        let n = args.len();
-        let kind = |t: &DataType| -> Option<u8> {
-            Some(match t {
-                T::Date => 0,
-                T::Time(_) => 1,
-                T::Timestamp(_) => 2,
-                T::TimestampTz(_) | T::Unknown => 3,
-                T::Interval => 4,
-                _ => return None,
-            })
-        };
-        let typed_kind = |t: &DataType| match t {
-            T::Date => T::Date,
-            T::Time(_) => T::Time(None),
-            T::Timestamp(_) => T::Timestamp(None),
-            T::Interval => T::Interval,
-            _ => T::TimestampTz(None),
-        };
-        let ts = T::Timestamp(None);
-        let tz = T::TimestampTz(None);
-        let (f, want, ty): (DtOp, Vec<DataType>, DataType) = match (name, n) {
-            ("now" | "transaction_timestamp", 0) | ("current_timestamp", 0) => (Now, vec![], tz.clone()),
-            ("statement_timestamp", 0) => (StatementTimestamp, vec![], tz.clone()),
-            ("clock_timestamp", 0) => (ClockTimestamp, vec![], tz.clone()),
-            ("current_date", 0) => (CurrentDate, vec![], T::Date),
+        if !args.is_empty() {
+            return Ok(None);
+        }
+        let (f, ty) = match name {
+            "current_timestamp" => (Now, T::TimestampTz(None)),
+            "current_date" => (CurrentDate, T::Date),
             // current_time is time with time zone in PostgreSQL; plain time here
-            ("current_time" | "localtime", 0) => (LocalTime, vec![], T::Time(None)),
-            ("localtimestamp", 0) => (LocalTimestamp, vec![], ts.clone()),
-            ("extract" | "date_part", 2) => {
-                let k = kind(&types[1]).ok_or_else(|| func_not_exist(name, &types))?;
-                let op = if name == "extract" { Extract(k) } else { DatePart(k) };
-                let ty = if name == "extract" { T::Numeric(None) } else { T::Float8 };
-                (op, vec![T::Text, typed_kind(&types[1])], ty)
-            }
-            ("date_trunc", 2) => match kind(&types[1]) {
-                Some(2) => (DateTrunc(2), vec![T::Text, ts.clone()], ts.clone()),
-                Some(4) => (DateTrunc(4), vec![T::Text, T::Interval], T::Interval),
-                Some(0 | 3) => (DateTrunc(3), vec![T::Text, tz.clone()], tz.clone()),
-                _ => return Err(func_not_exist(name, &types)),
-            },
-            ("date_trunc", 3) => (DateTruncZone, vec![T::Text, tz.clone(), T::Text], tz.clone()),
-            ("age", 1) => match kind(&types[0]) {
-                Some(2 | 0) => (Age1, vec![ts.clone()], T::Interval),
-                Some(3) => (AgeTz1, vec![tz.clone()], T::Interval),
-                _ => return Err(func_not_exist(name, &types)),
-            },
-            ("age", 2) => {
-                if matches!(types[0], T::TimestampTz(_)) || matches!(types[1], T::TimestampTz(_)) || (types[0] == T::Unknown && types[1] == T::Unknown) {
-                    (AgeTz2, vec![tz.clone(), tz.clone()], T::Interval)
-                } else {
-                    (Age2, vec![ts.clone(), ts.clone()], T::Interval)
-                }
-            }
-            ("make_date", 3) => (MakeDate, vec![T::Int4; 3], T::Date),
-            ("make_time", 3) => (MakeTime, vec![T::Int4, T::Int4, T::Float8], T::Time(None)),
-            ("make_timestamp", 6) => (MakeTimestamp, vec![T::Int4, T::Int4, T::Int4, T::Int4, T::Int4, T::Float8], ts.clone()),
-            ("make_timestamptz", 6 | 7) => {
-                let mut w = vec![T::Int4, T::Int4, T::Int4, T::Int4, T::Int4, T::Float8];
-                if n == 7 {
-                    w.push(T::Text);
-                }
-                (MakeTimestampTz, w, tz.clone())
-            }
-            ("make_interval", 0..=7) => {
-                let w = [T::Int4, T::Int4, T::Int4, T::Int4, T::Int4, T::Int4, T::Float8];
-                (MakeInterval, w[..n].to_vec(), T::Interval)
-            }
-            ("justify_days", 1) => (JustifyDays, vec![T::Interval], T::Interval),
-            ("justify_hours", 1) => (JustifyHours, vec![T::Interval], T::Interval),
-            ("justify_interval", 1) => (JustifyInterval, vec![T::Interval], T::Interval),
-            ("isfinite", 1) => {
-                let k = kind(&types[0]).ok_or_else(|| func_not_exist(name, &types))?;
-                (IsFinite(k), vec![typed_kind(&types[0])], T::Bool)
-            }
-            ("timezone", 2) => {
-                let interval_zone = types[0] == T::Interval;
-                match (kind(&types[1]), interval_zone) {
-                    (Some(2), false) => (AtTimeZone(0), vec![T::Text, ts.clone()], tz.clone()),
-                    (Some(2), true) => (AtTimeZone(2), vec![T::Interval, ts.clone()], tz.clone()),
-                    (Some(0 | 3), false) => (AtTimeZone(1), vec![T::Text, tz.clone()], ts.clone()),
-                    (Some(0 | 3), true) => (AtTimeZone(3), vec![T::Interval, tz.clone()], ts.clone()),
-                    _ => return Err(func_not_exist(name, &types)),
-                }
-            }
-            ("to_char", 2) => match kind(&types[0]) {
-                Some(2) => (ToChar(2), vec![ts.clone(), T::Text], T::Text),
-                Some(0 | 3) if types[0] != T::Unknown => (ToChar(3), vec![tz.clone(), T::Text], T::Text),
-                Some(4) => (ToChar(4), vec![T::Interval, T::Text], T::Text),
-                _ => return Ok(None),
-            },
-            ("to_timestamp", 1) => (ToTimestampEpoch, vec![T::Float8], tz.clone()),
-            ("to_timestamp", 2) => (ToTimestampFmt, vec![T::Text, T::Text], tz.clone()),
-            ("to_date", 2) => (ToDate, vec![T::Text, T::Text], T::Date),
+            "current_time" | "localtime" => (LocalTime, T::Time(None)),
+            "localtimestamp" => (LocalTimestamp, T::Timestamp(None)),
             _ => return Ok(None),
         };
-        let mut out = Vec::new();
-        for ((b, t), w) in std::mem::take(args).into_iter().zip(want.iter()) {
-            if !can_coerce(&t, w, false) {
-                return Err(func_not_exist(name, &types));
-            }
-            out.push(self.coerce(b, &t, w, false)?);
-        }
-        Ok(Some((BExpr::Func { func: ScalarFunc::Dt(f), args: out, ty: ty.clone() }, ty)))
+        Ok(Some((BExpr::Func { func: ScalarFunc::Dt(f), args: vec![], ty: ty.clone() }, ty)))
     }
 
     fn bind_agg(&mut self, func: AggFunc, name: &str, args: &[Expr], distinct: bool, filter: Option<&Expr>) -> PgResult<Typed> {
