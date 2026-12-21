@@ -200,6 +200,9 @@ impl<'a> Binder<'a> {
     /// Bind a SELECT; unknown-typed output columns are resolved to text
     /// (as PostgreSQL does for a complete query / subquery).
     pub fn bind_select(&mut self, s: &SelectStmt) -> PgResult<Query> {
+        if let Some((_, loc)) = &s.into {
+            return Err(errpos(PgError::new(code::SYNTAX_ERROR, "SELECT ... INTO is not allowed here"), loc.get()));
+        }
         // transformWithClause(): the WITH queries are visible to the
         // statement (and, in WITH RECURSIVE, to each other)
         if let Some(w) = &s.with {
@@ -308,13 +311,45 @@ impl<'a> Binder<'a> {
         // ORDER BY (may add resjunk columns)
         let ntargets = exprs.len();
         let mut sort_keys = Vec::new();
+        let mut order_idx = Vec::new();
         for o in &s.order_by {
             let idx = self.resolve_order_item(o, &s.targets, &cols, &mut exprs, s.distinct)?;
+            order_idx.push(idx);
             sort_keys.push(SortKey {
                 expr: BExpr::Column(idx),
                 desc: o.desc,
                 nulls_first: o.nulls_first.unwrap_or(o.desc),
             });
+        }
+        // transformDistinctOnClause(): the DISTINCT ON expressions (output
+        // names and positions allowed, else resjunk columns) must match the
+        // leading ORDER BY items; those not in ORDER BY are sorted after it
+        let mut distinct_on = Vec::new();
+        for e in &s.distinct_on {
+            let item = ast::OrderItem { expr: e.clone(), desc: false, nulls_first: None };
+            let idx = self.resolve_order_item(&item, &s.targets, &cols, &mut exprs, false).map_err(|mut err| {
+                err.message = err.message.replace("ORDER BY", "DISTINCT ON");
+                err
+            })?;
+            distinct_on.push((idx, e));
+        }
+        if !distinct_on.is_empty() {
+            let keys: Vec<usize> = distinct_on.iter().map(|(i, _)| *i).collect();
+            let lead = order_idx.len().min(keys.len());
+            if let Some(bad) = order_idx[..lead].iter().position(|i| !keys.contains(i)) {
+                let _ = bad;
+                let loc = distinct_on.iter().find(|(i, _)| !order_idx[..lead].contains(i)).and_then(|(_, e)| e.location());
+                return Err(errpos(
+                    PgError::new(code::INVALID_COLUMN_REFERENCE, "SELECT DISTINCT ON expressions must match initial ORDER BY expressions"),
+                    loc,
+                ));
+            }
+            for k in &keys {
+                if !order_idx.contains(k) {
+                    order_idx.push(*k);
+                    sort_keys.push(SortKey { expr: BExpr::Column(*k), desc: false, nulls_first: false });
+                }
+            }
         }
 
         // Assemble the plan
@@ -332,6 +367,9 @@ impl<'a> Binder<'a> {
         }
         if !sort_keys.is_empty() {
             plan = Plan::Sort { input: Box::new(plan), keys: sort_keys };
+        }
+        if !distinct_on.is_empty() {
+            plan = Plan::DistinctOn { input: Box::new(plan), keys: distinct_on.iter().map(|(i, _)| *i).collect() };
         }
         plan = self.bind_limit(plan, s)?;
         if junk {
@@ -400,7 +438,7 @@ impl<'a> Binder<'a> {
         if let Expr::Literal(Literal::Integer(n), _) = &o.expr {
             let n: usize = n.parse().unwrap_or(0);
             if n == 0 || n > cols.len() {
-                return pg_err!(code::INVALID_COLUMN_REFERENCE, "ORDER BY position {n} is not in select list");
+                return Err(errpos(PgError::new(code::INVALID_COLUMN_REFERENCE, format!("ORDER BY position {n} is not in select list")), o.expr.location()));
             }
             return Ok(n - 1);
         }
@@ -2135,7 +2173,7 @@ fn plan_refs_outer(p: &Plan, depth: usize) -> bool {
                 || aggs.iter().any(|a| a.args.iter().any(e) || a.filter.as_ref().is_some_and(e) || a.order.iter().any(|k| e(&k.expr)))
         }
         Plan::Project { input, exprs } => plan_refs_outer(input, depth) || exprs.iter().any(e),
-        Plan::Unique { input, .. } | Plan::Trim { input, .. } => plan_refs_outer(input, depth),
+        Plan::Unique { input, .. } | Plan::Trim { input, .. } | Plan::DistinctOn { input, .. } => plan_refs_outer(input, depth),
         Plan::Sort { input, keys } => plan_refs_outer(input, depth) || keys.iter().any(|k| e(&k.expr)),
         Plan::Limit { input, limit, offset } => {
             plan_refs_outer(input, depth) || limit.as_ref().is_some_and(e) || offset.as_ref().is_some_and(e)

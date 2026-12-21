@@ -228,7 +228,14 @@ impl<'a> Parser<'a> {
     fn statement(&mut self) -> PgResult<Statement> {
         match self.peek() {
             Token::Word(w) => match w.as_str() {
-                "select" | "values" | "table" => Ok(Statement::Select(Box::new(self.select_stmt()?))),
+                "select" | "values" | "table" => {
+                    let mut s = self.select_stmt()?;
+                    // SELECT ... INTO name: CREATE TABLE AS
+                    if let Some((name, _)) = s.into.take() {
+                        return Ok(Statement::CreateTableAs { name, if_not_exists: false, columns: vec![], query: Box::new(s), with_data: true, select_into: true });
+                    }
+                    Ok(Statement::Select(Box::new(s)))
+                }
                 "with" => Ok(Statement::Select(Box::new(self.select_stmt()?))),
                 "insert" => self.insert(),
                 "update" => self.update(),
@@ -448,9 +455,8 @@ impl<'a> Parser<'a> {
             if_not_exists = true;
         }
         let name = self.qualified_name()?;
-        let ctas = || PgError::new(code::FEATURE_NOT_SUPPORTED, "CREATE TABLE AS is not implemented yet");
         if self.is_kw("as") {
-            return Err(ctas());
+            return self.create_table_as(name, if_not_exists, vec![]);
         }
         // create_as_target: name (col, ...) AS ... -- a list of bare names
         // is a CREATE TABLE AS column list, not column definitions
@@ -460,11 +466,9 @@ impl<'a> Parser<'a> {
                 k += 2;
                 if self.peek_at(k - 1) == &Token::RParen {
                     if self.peek() == &Token::LParen {
-                        for _ in 0..k {
-                            self.next();
-                        }
+                        let columns = self.paren_ident_list()?;
                         if self.is_kw("as") {
-                            return Err(ctas());
+                            return self.create_table_as(name, if_not_exists, columns);
                         }
                         return Err(self.syntax_error());
                     }
@@ -1026,6 +1030,22 @@ impl<'a> Parser<'a> {
         Ok(s)
     }
 
+    /// CreateAsStmt: ... AS SelectStmt [WITH [NO] DATA]
+    fn create_table_as(&mut self, name: String, if_not_exists: bool, columns: Vec<String>) -> PgResult<Statement> {
+        self.expect_kw("as")?;
+        if !(self.is_kw("select") || self.is_kw("values") || self.is_kw("with") || self.is_kw("table") || self.peek() == &Token::LParen) {
+            return Err(self.syntax_error());
+        }
+        let query = self.select_stmt()?;
+        let mut with_data = true;
+        if self.is_kw("with") && (self.is_kw_at(1, "data") || (self.is_kw_at(1, "no") && self.is_kw_at(2, "data"))) {
+            self.next();
+            with_data = !self.eat_kw("no");
+            self.expect_kw("data")?;
+        }
+        Ok(Statement::CreateTableAs { name, if_not_exists, columns, query: Box::new(query), with_data, select_into: false })
+    }
+
     /// with_clause: WITH [RECURSIVE] cte_list
     fn with_clause(&mut self) -> PgResult<WithClause> {
         self.expect_kw("with")?;
@@ -1153,10 +1173,17 @@ impl<'a> Parser<'a> {
         self.expect_kw("select")?;
         let mut s = empty_select();
         if self.eat_kw("distinct") {
-            if self.is_kw("on") {
-                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "SELECT DISTINCT ON is not implemented yet"));
+            if self.eat_kw("on") {
+                // DISTINCT ON '(' expr_list ')'
+                self.expect(&Token::LParen)?;
+                s.distinct_on.push(self.expr()?);
+                while self.eat(&Token::Comma) {
+                    s.distinct_on.push(self.expr()?);
+                }
+                self.expect(&Token::RParen)?;
+            } else {
+                s.distinct = true;
             }
-            s.distinct = true;
         } else {
             self.eat_kw("all");
         }
@@ -1168,8 +1195,8 @@ impl<'a> Parser<'a> {
             // into_clause: INTO OptTempTableName
             let _ = self.eat_kw("temporary") || self.eat_kw("temp") || self.eat_kw("unlogged");
             self.eat_kw("table");
-            self.qualified_name()?;
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "SELECT INTO is not implemented yet"));
+            let at = self.loc();
+            s.into = Some((self.qualified_name()?, at));
         }
         if self.eat_kw("from") {
             s.from.push(self.from_item()?);
@@ -2203,6 +2230,7 @@ enum Infix {
 fn empty_select() -> SelectStmt {
     SelectStmt {
         distinct: false,
+        distinct_on: vec![],
         targets: vec![],
         from: vec![],
         where_clause: None,
@@ -2213,6 +2241,7 @@ fn empty_select() -> SelectStmt {
         offset: None,
         set_op: None,
         with: None,
+        into: None,
     }
 }
 

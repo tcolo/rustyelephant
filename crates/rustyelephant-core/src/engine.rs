@@ -628,33 +628,50 @@ impl Session {
             Statement::Insert(i) => insert(storage, txn, &cat, &info, i, params, param_types),
             Statement::Update(u) => update(storage, txn, &cat, &info, u, params, param_types, &ps),
             Statement::Delete(d) => delete(storage, txn, &cat, &info, d, params, param_types, &ps),
-            Statement::CreateTable(c) => {
-                if cat.tables.contains_key(&c.name) {
-                    if c.if_not_exists {
-                        return Ok(ExecResult::command("CREATE TABLE").with_notice(format!("relation \"{}\" already exists, skipping", c.name)));
+            Statement::CreateTable(c) => create_table(storage, txn, &cat, &info, c),
+            Statement::CreateTableAs { name, if_not_exists, columns, query, with_data, select_into } => {
+                // ExecCreateTableAs(): the table takes the query's output
+                // columns, then INSERT INTO name query fills it
+                let tag = if *select_into { "SELECT" } else { "CREATE TABLE AS" };
+                if cat.relation_exists(name) {
+                    if *if_not_exists {
+                        return Ok(ExecResult::command(tag).with_notice(format!("relation \"{name}\" already exists, skipping")));
                     }
-                    return pg_err!(code::DUPLICATE_TABLE, "relation \"{}\" already exists", c.name);
+                    return pg_err!(code::DUPLICATE_TABLE, "relation \"{name}\" already exists");
                 }
-                if cat.relation_exists(&c.name) {
-                    return pg_err!(code::DUPLICATE_TABLE, "relation \"{}\" already exists", c.name);
+                let mut b = Binder::new(&cat, &info, param_types);
+                let q = b.bind_select(query)?;
+                if columns.len() > q.columns.len() {
+                    return pg_err!(code::SYNTAX_ERROR, "too many column names were specified");
                 }
-                // validate before allocating anything
-                let t = build_table(c, 0, &info, true)?;
-                let oid = storage.alloc_oid();
-                storage.create_tree(txn, oid)?;
-                catalog_insert(storage, txn, &c.name, oid, &c.source, "table")?;
-                // every UNIQUE constraint other than the primary key gets an index tree
-                for u in t.unique.iter().filter(|u| !u.primary) {
-                    if cat.relation_exists(&u.name) {
-                        return pg_err!(code::DUPLICATE_TABLE, "relation \"{}\" already exists", u.name);
+                let mut defs = Vec::new();
+                for (i, c) in q.columns.iter().enumerate() {
+                    let cname = columns.get(i).cloned().unwrap_or_else(|| c.name.clone());
+                    if defs.iter().any(|(n, _): &(String, String)| *n == cname) {
+                        return pg_err!(code::DUPLICATE_COLUMN, "column \"{cname}\" specified more than once");
                     }
-                    let cols: Vec<String> = u.columns.iter().map(|&i| quote_ident(&t.columns[i].name)).collect();
-                    let sql = format!("CREATE UNIQUE INDEX {} ON {} ({})", quote_ident(&u.name), quote_ident(&c.name), cols.join(", "));
-                    let ioid = storage.alloc_oid();
-                    storage.create_tree(txn, ioid)?;
-                    catalog_insert(storage, txn, &u.name, ioid, &sql, "constraint")?;
+                    let ty = match &c.ty {
+                        DataType::Unknown => "text".to_string(),
+                        DataType::Void => return pg_err!("42P16", "column \"{cname}\" has pseudo-type void"),
+                        DataType::Char(0) => "bpchar".to_string(),
+                        t => t.name(),
+                    };
+                    defs.push((cname, ty));
                 }
-                Ok(ExecResult::command("CREATE TABLE"))
+                let cols: Vec<String> = defs.iter().map(|(n, t)| format!("{} {t}", quote_ident(n))).collect();
+                let sql = format!("CREATE TABLE {} ({})", quote_ident(name), cols.join(", "));
+                let Some(Statement::CreateTable(c)) = crate::parser::parse(&sql)?.into_iter().next() else {
+                    return pg_err!(code::INTERNAL_ERROR, "could not build the table for CREATE TABLE AS");
+                };
+                create_table(storage, txn, &cat, &info, &c)?;
+                if !*with_data {
+                    return Ok(ExecResult::command("CREATE TABLE AS"));
+                }
+                let cat2 = db.catalog(txn, &info)?;
+                let ins = InsertStmt { table: name.clone(), table_loc: crate::ast::Loc::NONE, columns: vec![], source: InsertSource::Select(query.clone()), returning: vec![] };
+                let r = insert(storage, txn, &cat2, &info, &ins, params, param_types)?;
+                let n = r.tag.rsplit(' ').next().unwrap_or("0").to_string();
+                Ok(ExecResult::command(&format!("SELECT {n}")))
             }
             Statement::CreateIndex(ci) => create_index(storage, txn, &cat, ci),
             Statement::AlterTable(a) => alter_table(storage, txn, &cat, &info, a),
@@ -1947,4 +1964,33 @@ fn alter_index_rename(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &Se
     idx.name = to.to_string();
     catalog_insert(storage, txn, &idx.name, idx.oid, &index_sql(t, &idx), "index")?;
     Ok(ExecResult::command("ALTER INDEX"))
+}
+
+fn create_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, c: &CreateTableStmt) -> PgResult<ExecResult> {
+        if cat.tables.contains_key(&c.name) {
+            if c.if_not_exists {
+                return Ok(ExecResult::command("CREATE TABLE").with_notice(format!("relation \"{}\" already exists, skipping", c.name)));
+            }
+            return pg_err!(code::DUPLICATE_TABLE, "relation \"{}\" already exists", c.name);
+        }
+        if cat.relation_exists(&c.name) {
+            return pg_err!(code::DUPLICATE_TABLE, "relation \"{}\" already exists", c.name);
+        }
+        // validate before allocating anything
+        let t = build_table(c, 0, info, true)?;
+        let oid = storage.alloc_oid();
+        storage.create_tree(txn, oid)?;
+        catalog_insert(storage, txn, &c.name, oid, &c.source, "table")?;
+        // every UNIQUE constraint other than the primary key gets an index tree
+        for u in t.unique.iter().filter(|u| !u.primary) {
+            if cat.relation_exists(&u.name) {
+                return pg_err!(code::DUPLICATE_TABLE, "relation \"{}\" already exists", u.name);
+            }
+            let cols: Vec<String> = u.columns.iter().map(|&i| quote_ident(&t.columns[i].name)).collect();
+            let sql = format!("CREATE UNIQUE INDEX {} ON {} ({})", quote_ident(&u.name), quote_ident(&c.name), cols.join(", "));
+            let ioid = storage.alloc_oid();
+            storage.create_tree(txn, ioid)?;
+            catalog_insert(storage, txn, &u.name, ioid, &sql, "constraint")?;
+        }
+        Ok(ExecResult::command("CREATE TABLE"))
 }

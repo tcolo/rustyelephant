@@ -8,6 +8,9 @@ pub enum Statement {
     Update(UpdateStmt),
     Delete(DeleteStmt),
     CreateTable(CreateTableStmt),
+    /// CREATE TABLE name [(columns)] AS query [WITH [NO] DATA], and
+    /// SELECT ... INTO name
+    CreateTableAs { name: String, if_not_exists: bool, columns: Vec<String>, query: Box<SelectStmt>, with_data: bool, select_into: bool },
     DropTable { names: Vec<String>, if_exists: bool },
     CreateIndex(CreateIndexStmt),
     DropIndex { names: Vec<String>, if_exists: bool },
@@ -40,6 +43,8 @@ pub enum Statement {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectStmt {
     pub distinct: bool,
+    /// DISTINCT ON (expressions); empty for none
+    pub distinct_on: Vec<Expr>,
     pub targets: Vec<SelectItem>,
     pub from: Vec<FromItem>,
     pub where_clause: Option<Expr>,
@@ -52,6 +57,8 @@ pub struct SelectStmt {
     pub set_op: Option<(SetOp, bool /* all */, Box<SelectStmt>)>,
     /// WITH [RECURSIVE] ... in front of the statement
     pub with: Option<WithClause>,
+    /// SELECT ... INTO name (only at the top of a statement)
+    pub into: Option<(String, Loc)>,
 }
 
 /// WithClause

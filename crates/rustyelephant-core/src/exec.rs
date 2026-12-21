@@ -320,6 +320,11 @@ pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec
             }
             Ok(out)
         }
+        Plan::DistinctOn { input, keys } => {
+            let rows = exec_plan(input, ctx, outer)?;
+            let mut seen = BTreeSet::new();
+            Ok(rows.into_iter().filter(|r| seen.insert(Key(keys.iter().map(|&k| r[k].clone()).collect()))).collect())
+        }
         Plan::Unique { input, width } => {
             let rows = exec_plan(input, ctx, outer)?;
             let mut seen = BTreeSet::new();

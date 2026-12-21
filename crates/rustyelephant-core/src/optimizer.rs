@@ -68,6 +68,7 @@ pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
             Plan::Project { input: bx(*input, cat, s), exprs: exprs.into_iter().map(|e| expr(e, cat, s)).collect() }
         }
         Plan::Unique { input, width } => Plan::Unique { input: bx(*input, cat, s), width },
+        Plan::DistinctOn { input, keys } => Plan::DistinctOn { input: bx(*input, cat, s), keys },
         Plan::Sort { input, keys } => Plan::Sort {
             input: bx(*input, cat, s),
             keys: keys.into_iter().map(|k| SortKey { expr: expr(k.expr, cat, s), ..k }).collect(),
@@ -477,7 +478,7 @@ fn walk(p: &Plan, d: usize, out: &mut Vec<String>) {
             line(out, d, if group_keys.is_empty() { "Aggregate".into() } else { "GroupAggregate".into() });
             walk(input, d + 1, out);
         }
-        Plan::Unique { input, .. } => {
+        Plan::Unique { input, .. } | Plan::DistinctOn { input, .. } => {
             line(out, d, "Unique".into());
             walk(input, d + 1, out);
         }

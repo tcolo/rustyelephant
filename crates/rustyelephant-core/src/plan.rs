@@ -213,6 +213,9 @@ pub enum Plan {
     Project { input: Box<Plan>, exprs: Vec<BExpr> },
     /// DISTINCT over the first `width` columns
     Unique { input: Box<Plan>, width: usize },
+    /// DISTINCT ON: the first row (in the input's order) of each group of
+    /// equal `keys` columns
+    DistinctOn { input: Box<Plan>, keys: Vec<usize> },
     Sort { input: Box<Plan>, keys: Vec<SortKey> },
     Limit { input: Box<Plan>, limit: Option<BExpr>, offset: Option<BExpr> },
     SetOp { op: crate::ast::SetOp, all: bool, left: Box<Plan>, right: Box<Plan> },
