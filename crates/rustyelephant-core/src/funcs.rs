@@ -346,7 +346,7 @@ fn random(op: crate::plan::RandomOp, a: &[Datum], ty: &DataType, session: &Sessi
     if a.iter().any(|d| d.is_null()) {
         return Ok(Datum::Null);
     }
-    let mut guard = session.prng.lock().unwrap();
+    let mut guard = session.prng.lock().unwrap_or_else(|e| e.into_inner());
     if op == RandomOp::Setseed {
         let seed = a[0].as_f64().unwrap();
         if !(-1.0..=1.0).contains(&seed) || seed.is_nan() {

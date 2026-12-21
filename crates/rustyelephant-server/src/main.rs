@@ -82,7 +82,7 @@ impl StartupHandler for Backend {
             client.set_pid_and_secret_key(pid, key);
             let mut params = DefaultServerParameterProvider::default();
             params.server_version = "19.0 (rustyelephant 0.1.0)".to_string();
-            params.time_zone = self.db.default_timezone.lock().unwrap().clone();
+            params.time_zone = self.db.default_timezone.lock().unwrap_or_else(|e| e.into_inner()).clone();
             params.date_style = "ISO, MDY".into();
             params.interval_style = "postgres".into();
             finish_authentication(client, &params).await?;
@@ -425,11 +425,11 @@ impl SimpleQueryHandler for Backend {
         let q = query.to_string();
         // statements may block on row locks: run them off the async workers
         let s2 = sess.clone();
-        let results = tokio::task::spawn_blocking(move || s2.0.lock().unwrap().execute_sql(&q))
+        let results = tokio::task::spawn_blocking(move || s2.0.lock().unwrap_or_else(|e| e.into_inner()).execute_sql(&q))
             .await
             .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
         // text output of timestamptz depends on the session's TimeZone
-        rustyelephant_core::datetime::set_ctx(sess.0.lock().unwrap().datetime_ctx());
+        rustyelephant_core::datetime::set_ctx(sess.0.lock().unwrap_or_else(|e| e.into_inner()).datetime_ctx());
         let mut out = Vec::new();
         for r in results {
             match r {
@@ -536,7 +536,7 @@ impl ExtendedQueryHandler for Backend {
         let hints: Vec<Option<DataType>> = portal.statement.parameter_types.iter().map(hint_from_type).collect();
         let types = {
             let (s2, st, h) = (sess.clone(), stmt.clone(), hints.clone());
-            match tokio::task::spawn_blocking(move || s2.0.lock().unwrap().describe(&st, &h))
+            match tokio::task::spawn_blocking(move || s2.0.lock().unwrap_or_else(|e| e.into_inner()).describe(&st, &h))
                 .await
                 .map_err(|e| PgWireError::ApiError(Box::new(e)))?
             {
@@ -544,14 +544,14 @@ impl ExtendedQueryHandler for Backend {
                 Err(e) => return Ok(Response::Error(Box::new(to_wire_error(e)))),
             }
         };
-        rustyelephant_core::datetime::set_ctx(sess.0.lock().unwrap().datetime_ctx());
+        rustyelephant_core::datetime::set_ctx(sess.0.lock().unwrap_or_else(|e| e.into_inner()).datetime_ctx());
         let params = decode_params(portal, &types)?;
         let hints: Vec<Option<DataType>> = types.into_iter().map(Some).collect();
         let s3 = sess.clone();
-        let result = tokio::task::spawn_blocking(move || sess.0.lock().unwrap().execute_stmt(&stmt, &params, &hints))
+        let result = tokio::task::spawn_blocking(move || sess.0.lock().unwrap_or_else(|e| e.into_inner()).execute_stmt(&stmt, &params, &hints))
             .await
             .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
-        rustyelephant_core::datetime::set_ctx(s3.0.lock().unwrap().datetime_ctx());
+        rustyelephant_core::datetime::set_ctx(s3.0.lock().unwrap_or_else(|e| e.into_inner()).datetime_ctx());
         match result {
             Ok(r) => {
                 send_notices(client, &r.notices).await?;
@@ -570,7 +570,7 @@ impl ExtendedQueryHandler for Backend {
     {
         let sess = self.session(client);
         let hints: Vec<Option<DataType>> = stmt.parameter_types.iter().map(hint_from_type).collect();
-        let (params, cols) = sess.0.lock().unwrap().describe(&stmt.statement, &hints).map_err(user_error)?;
+        let (params, cols) = sess.0.lock().unwrap_or_else(|e| e.into_inner()).describe(&stmt.statement, &hints).map_err(user_error)?;
         let fields = cols.map(|c| field_info(&c, &Format::UnifiedText)).unwrap_or_default();
         Ok(DescribeStatementResponse::new(params.iter().map(pg_type).collect(), fields))
     }
@@ -584,7 +584,7 @@ impl ExtendedQueryHandler for Backend {
     {
         let sess = self.session(client);
         let hints: Vec<Option<DataType>> = portal.statement.parameter_types.iter().map(hint_from_type).collect();
-        let (_, cols) = sess.0.lock().unwrap().describe(&portal.statement.statement, &hints).map_err(user_error)?;
+        let (_, cols) = sess.0.lock().unwrap_or_else(|e| e.into_inner()).describe(&portal.statement.statement, &hints).map_err(user_error)?;
         let fields = cols.map(|c| field_info(&c, &portal.result_column_format)).unwrap_or_default();
         Ok(DescribePortalResponse::new(fields))
     }
@@ -681,7 +681,7 @@ async fn main() {
         }
     };
     match rustyelephant_core::datetime::zone_from_setting(&args.timezone) {
-        Ok(tz) => *db.default_timezone.lock().unwrap() = tz.name().to_string(),
+        Ok(tz) => *db.default_timezone.lock().unwrap_or_else(|e| e.into_inner()) = tz.name().to_string(),
         Err(_) => eprintln!("unknown time zone \"{}\", using UTC", args.timezone),
     }
     let st = db.storage.stats();

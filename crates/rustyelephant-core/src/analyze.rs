@@ -51,7 +51,14 @@ enum Mode {
     NoAgg(&'static str),
     /// target list / HAVING / ORDER BY of an aggregated query
     PostAgg,
+    /// target list of a query without aggregation: an aggregate of this
+    /// level found in a subquery makes it an aggregated query
+    Plain,
 }
+
+/// the error a subquery's outer-level aggregate raises to have the query
+/// it belongs to bound again as an aggregated query
+const FORCE_AGG: &str = "XXAGG";
 
 #[derive(Debug, Clone)]
 struct AggCtx {
@@ -65,11 +72,13 @@ struct Scope {
     width: usize,
     agg: Option<AggCtx>,
     mode: Mode,
+    /// bound again because a subquery holds an aggregate of this level
+    force_agg: bool,
 }
 
 impl Scope {
     fn new() -> Self {
-        Scope { entries: vec![], width: 0, agg: None, mode: Mode::NoAgg("this context") }
+        Scope { entries: vec![], width: 0, agg: None, mode: Mode::NoAgg("this context"), force_agg: false }
     }
 }
 
@@ -98,6 +107,12 @@ pub struct Binder<'a> {
     case_test: Vec<Option<BExpr>>,
     /// the WITH queries in scope, innermost last
     ctes: Vec<CteDef>,
+    /// the aggregation state set aside while an aggregate's arguments are
+    /// analyzed
+    agg_saved: Vec<(Mode, Option<AggCtx>)>,
+    /// the scope (by position) whose query must be bound again as an
+    /// aggregated query
+    force_agg: Option<usize>,
     /// the next RecursiveUnion's work table number
     next_worktable: usize,
     /// WITH queries of the list being analyzed that are not visible yet
@@ -109,7 +124,7 @@ type Typed = (BExpr, DataType);
 
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, session: &'a SessionInfo, param_hints: &[Option<DataType>]) -> Self {
-        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), case_test: Vec::new(), ctes: Vec::new(), next_worktable: 0, hidden_ctes: Vec::new() }
+        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new() }
     }
 
     /// Final parameter types; unresolved ones default to text (as PG does
@@ -145,6 +160,12 @@ impl<'a> Binder<'a> {
         s.entries.push(table_entry(table, alias, 0));
         s.width = table.columns.len();
         self.scopes.push(s);
+    }
+
+    /// the ParseExprKind of the expressions bound next in the innermost
+    /// scope: aggregates there are an error naming `what`
+    pub fn set_expr_kind(&mut self, what: &'static str) {
+        self.scope().mode = Mode::NoAgg(what);
     }
 
     pub fn push_empty_scope(&mut self, what: &'static str) {
@@ -234,8 +255,18 @@ impl<'a> Binder<'a> {
             return self.bind_set_op(s);
         }
         self.scopes.push(Scope::new());
-        let r = self.bind_select_core(s);
+        let me = self.scopes.len() - 1;
+        let mut r = self.bind_select_core(s);
         self.scopes.pop();
+        if r.is_err() && self.force_agg == Some(me) {
+            // parseCheckAggregates(): a subquery's aggregate belongs here
+            self.force_agg = None;
+            let mut scope = Scope::new();
+            scope.force_agg = true;
+            self.scopes.push(scope);
+            r = self.bind_select_core(s);
+            self.scopes.pop();
+        }
         r
     }
 
@@ -273,7 +304,8 @@ impl<'a> Binder<'a> {
         }
 
         // Is this an aggregate query?
-        let has_agg = !s.group_by.is_empty()
+        let has_agg = self.scope().force_agg
+            || !s.group_by.is_empty()
             || s.having.is_some()
             || s.targets.iter().any(|t| matches!(t, SelectItem::Expr { expr, .. } if contains_agg(expr)))
             || s.order_by.iter().any(|o| contains_agg(&o.expr));
@@ -289,7 +321,7 @@ impl<'a> Binder<'a> {
             self.scope().agg = Some(AggCtx { group_exprs: keys, aggs: vec![] });
             self.scope().mode = Mode::PostAgg;
         } else {
-            self.scope().mode = Mode::NoAgg("this context");
+            self.scope().mode = Mode::Plain;
         }
 
         // Target list
@@ -943,6 +975,20 @@ impl<'a> Binder<'a> {
                     }
                     return Ok((BExpr::Column(idx), ty));
                 }
+                if scope.mode == Mode::PostAgg {
+                    // check_ungrouped_columns(): an outer reference into an
+                    // aggregated query sees its grouped row
+                    let keys = &scope.agg.as_ref().expect("aggregated scope").group_exprs;
+                    if let Some(k) = keys.iter().position(|k| *k == BExpr::Column(idx)) {
+                        return Ok((BExpr::OuterColumn { levels_up: level, index: k }, ty));
+                    }
+                    let alias = scope.entries.iter().find(|e| idx >= e.offset && idx < e.offset + e.cols.len()).map(|e| e.alias.clone());
+                    let colname = match alias {
+                        Some(a) if !a.is_empty() && !a.starts_with('*') => format!("{a}.{name}"),
+                        _ => name.to_string(),
+                    };
+                    return pg_err!(code::GROUPING_ERROR, "subquery uses ungrouped column \"{colname}\" from outer query");
+                }
                 return Ok((BExpr::OuterColumn { levels_up: level, index: idx }, ty));
             }
         }
@@ -950,6 +996,26 @@ impl<'a> Binder<'a> {
             Some(q) => pg_err!(code::UNDEFINED_TABLE, "missing FROM-clause entry for table \"{q}\""),
             None => pg_err!(code::UNDEFINED_COLUMN, "column \"{name}\" does not exist"),
         }
+    }
+
+    /// the query level (0 = this one) a column reference resolves to
+    fn ref_level(&self, parts: &[String]) -> Option<usize> {
+        let (qual, name) = match parts {
+            [n] => (None, n.as_str()),
+            [q, n] => (Some(q.as_str()), n.as_str()),
+            [_, q, n] => (Some(q.as_str()), n.as_str()),
+            _ => return None,
+        };
+        for (level, scope) in self.scopes.iter().rev().enumerate() {
+            let hit = match qual {
+                None => matches!(find_in_entries(&scope.entries, name), Ok(Some(_)) | Err(_)) || scope.entries.iter().any(|e| e.alias == name),
+                Some(q) => scope.entries.iter().any(|e| e.alias == q),
+            };
+            if hit {
+                return Some(level);
+            }
+        }
+        None
     }
 
     // ------------------------------------------------------------------
@@ -1388,12 +1454,6 @@ impl<'a> Binder<'a> {
     /// functions outside the places they are implemented
     fn bind_func_fallback(&mut self, qualified: &str, args: &[Expr], star: bool, distinct: bool, filter: Option<&Expr>, order_by: &[ast::OrderItem]) -> PgResult<Typed> {
         let name = qualified.strip_prefix("pg_catalog.").unwrap_or(qualified);
-        if is_aggregate(name) {
-            if matches!(args.last(), Some(Expr::Variadic(_))) {
-                return pg_err!(code::FEATURE_NOT_SUPPORTED, "VARIADIC in aggregate calls is not implemented yet");
-            }
-            return self.bind_agg_ordered(name, args, distinct, filter, order_by);
-        }
         if !order_by.is_empty() {
             return pg_err!(code::WRONG_OBJECT_TYPE, "ORDER BY specified, but {name} is not an aggregate function");
         }
@@ -1424,135 +1484,6 @@ impl<'a> Binder<'a> {
         }
     }
 
-
-    fn bind_agg_ordered(&mut self, name: &str, args: &[Expr], distinct: bool, filter: Option<&Expr>, order_by: &[ast::OrderItem]) -> PgResult<Typed> {
-        match self.scope().mode {
-            Mode::NoAgg(what) => {
-                return pg_err!(code::GROUPING_ERROR, "aggregate functions are not allowed in {what}");
-            }
-            Mode::PostAgg => {}
-        }
-        // Arguments are evaluated below the Agg node; nested aggregates are an error.
-        self.scope().mode = Mode::NoAgg("aggregate function calls");
-        let saved_agg = self.scope().agg.take();
-        let mut bound = Vec::new();
-        let mut err = None;
-        for a in args {
-            if contains_agg(a) {
-                err = Some(errpos(PgError::new(code::GROUPING_ERROR, "aggregate function calls cannot be nested"), first_agg_location(a)));
-                break;
-            }
-            match self.bind_expr(a) {
-                Ok(b) => bound.push(b),
-                Err(e) => {
-                    err = Some(e);
-                    break;
-                }
-            }
-        }
-        let mut order = Vec::new();
-        if err.is_none() {
-            for o in order_by {
-                if contains_agg(&o.expr) {
-                    err = Some(errpos(PgError::new(code::GROUPING_ERROR, "aggregate function calls cannot be nested"), first_agg_location(&o.expr)));
-                    break;
-                }
-                match self.bind_expr(&o.expr) {
-                    Ok((e, _)) => order.push(SortKey { expr: e, desc: o.desc, nulls_first: o.nulls_first.unwrap_or(o.desc) }),
-                    Err(e) => {
-                        err = Some(e);
-                        break;
-                    }
-                }
-            }
-        }
-        if err.is_none() && distinct && !order_by.is_empty() {
-            // ORDER BY expressions of a DISTINCT aggregate must be among its arguments
-            for o in order_by {
-                if !args.contains(&o.expr) {
-                    err = Some(PgError::new(code::INVALID_COLUMN_REFERENCE, "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list"));
-                }
-            }
-        }
-        let mut filter_b = None;
-        if err.is_none()
-            && let Some(f) = filter {
-                if contains_agg(f) {
-                    err = Some(PgError::new(code::GROUPING_ERROR, "aggregate functions are not allowed in FILTER"));
-                } else {
-                    match self.bind_bool(f, "FILTER") {
-                        Ok(b) => filter_b = Some(b),
-                        Err(e) => err = Some(e),
-                    }
-                }
-            }
-        self.scope().agg = saved_agg;
-        self.scope().mode = Mode::PostAgg;
-        if let Some(e) = err {
-            return Err(e);
-        }
-        let types: Vec<DataType> = bound.iter().map(|(_, t)| t.clone()).collect();
-        // func_get_detail(): the pg_aggregate entry decides the argument and
-        // result types (count(*) is count())
-        use pgcat::parse_func::{FuncDetail, func_get_detail, func_lookup_error};
-        let qualified = name.to_string();
-        let oids: Vec<u32> = types.iter().map(|t| t.oid()).collect();
-        let m = match func_get_detail(&qualified, &oids, false, true, true)? {
-            FuncDetail::Found(m) if m.proc.kind == 'a' => m,
-            d @ (FuncDetail::NotFound { .. } | FuncDetail::Multiple) => return Err(func_lookup_error(&qualified, &oids, &d)),
-            _ => return Err(func_not_exist(&qualified, &types)),
-        };
-        let mut declared = m.true_typeids.clone();
-        let expected = pgcat::parse_coerce::enforce_generic_type_consistency(&oids, &mut declared, m.proc.ret, false)?;
-        let not_impl = || func_not_implemented(&qualified, &oids, &m);
-        let Some(result_type) = DataType::from_oid(expected) else { return Err(not_impl()) };
-        let mut want = Vec::new();
-        for (i, t) in types.iter().enumerate() {
-            let d = declared[i];
-            let w = if d == pgcat::ANYOID || pgcat::parse_coerce::is_polymorphic_type(d) {
-                // "any" and polymorphic parameters keep the argument's type
-                if *t == DataType::Unknown { DataType::Text } else { t.clone() }
-            } else {
-                match DataType::from_oid(d) {
-                    Some(w) if w.oid() == t.oid() => t.clone(),
-                    Some(DataType::Char(_)) => DataType::Text,
-                    Some(w) => w,
-                    None => return Err(not_impl()),
-                }
-            };
-            want.push(w);
-        }
-        // nodeAgg.c runs the pg_aggregate transition and final functions
-        let Some(def) = crate::node_agg::agg_def(m.proc.oid, &want)? else { return Err(not_impl()) };
-        let result_type = match (&result_type, want.first()) {
-            // min/max(char(n)) keep the typmod, as the argument does
-            (DataType::Char(_), Some(w @ DataType::Char(_))) => w.clone(),
-            _ => result_type,
-        };
-        let mut out = Vec::new();
-        for ((b, t), w) in bound.into_iter().zip(want.iter()) {
-            out.push(self.coerce(b, &t, w, false)?);
-        }
-        let spec = AggSpec {
-            def,
-            args: out,
-            distinct,
-            filter: filter_b,
-            order,
-            arg_type: want.first().cloned().unwrap_or(DataType::Int8),
-            result_type: result_type.clone(),
-        };
-        let ctx = self.scope().agg.as_mut().unwrap();
-        let ngroups = ctx.group_exprs.len();
-        let idx = match ctx.aggs.iter().position(|a| a == &spec) {
-            Some(i) => i,
-            None => {
-                ctx.aggs.push(spec);
-                ctx.aggs.len() - 1
-            }
-        };
-        Ok((BExpr::Column(ngroups + idx), result_type))
-    }
 }
 
 // ----------------------------------------------------------------------
@@ -1696,7 +1627,7 @@ fn target_expr(s: &SelectStmt, i: usize) -> Option<&Expr> {
 }
 
 /// Location of the first aggregate call inside an expression.
-fn first_agg_location(e: &Expr) -> Option<usize> {
+pub fn first_agg_location(e: &Expr) -> Option<usize> {
     let mut found = None;
     walk_expr(e, &mut |x| {
         if found.is_none()
@@ -2309,6 +2240,62 @@ impl crate::parse_expr::ParseState for Binder<'_> {
         self.bind_select(s)
     }
 
+    fn begin_aggregate(&mut self) -> PgResult<()> {
+        match self.scope().mode {
+            Mode::NoAgg(what) => return pg_err!(code::GROUPING_ERROR, "aggregate functions are not allowed in {what}"),
+            Mode::Plain => return pg_err!(code::GROUPING_ERROR, "aggregate functions are not allowed in this context"),
+            Mode::PostAgg => {}
+        }
+        // the arguments are evaluated below the Agg node
+        let mode = std::mem::replace(&mut self.scope().mode, Mode::NoAgg("aggregate function calls"));
+        let saved = self.scope().agg.take();
+        self.agg_saved.push((mode, saved));
+        Ok(())
+    }
+
+    fn end_aggregate(&mut self) {
+        let (mode, saved) = self.agg_saved.pop().expect("begin_aggregate");
+        self.scope().agg = saved;
+        self.scope().mode = mode;
+    }
+
+    /// check_agg_arguments()'s agglevelsup: the lowest query level any
+    /// column of the arguments belongs to (0 without columns)
+    fn aggregate_level(&mut self, exprs: &[&Expr]) -> usize {
+        let mut level: Option<usize> = None;
+        for e in exprs {
+            walk_expr(e, &mut |x| {
+                if let Expr::ColumnRef(parts, _) = x
+                    && let Some(l) = self.ref_level(parts) {
+                        level = Some(level.map_or(l, |m| m.min(l)));
+                    }
+            });
+        }
+        level.unwrap_or(0)
+    }
+
+    /// An aggregate of an outer query level: it is analyzed in that query
+    /// (as an Aggref there) and referenced from here as an outer column
+    fn outer_aggregate(&mut self, levels_up: usize, e: &Expr) -> PgResult<Node> {
+        let ti = self.scopes.len() - 1 - levels_up;
+        match self.scopes[ti].mode {
+            Mode::NoAgg(what) => return pg_err!(code::GROUPING_ERROR, "aggregate functions are not allowed in {what}"),
+            Mode::Plain => {
+                self.force_agg = Some(ti);
+                return pg_err!(FORCE_AGG, "aggregate of an outer query level");
+            }
+            Mode::PostAgg => {}
+        }
+        let inner = self.scopes.split_off(ti + 1);
+        let r = crate::parse_expr::Transformer { ps: self }.transform_expr(e).and_then(|n| self.exec_node(n));
+        self.scopes.extend(inner);
+        let (b, ty) = r?;
+        match b {
+            BExpr::Column(index) => Ok(Node::Var { index, levels_up, ty }),
+            _ => pg_err!(code::INTERNAL_ERROR, "outer-level aggregate did not bind to a column"),
+        }
+    }
+
     /// In an aggregated query, a sub-expression that matches a GROUP BY
     /// key (or contains no column references at all) is computed below
     /// the Agg node and referenced by position.
@@ -2362,6 +2349,7 @@ impl Binder<'_> {
             Node::Var { index, levels_up, .. } => Ok((BExpr::OuterColumn { levels_up, index }, ty)),
             Node::Param { index, .. } => Ok((BExpr::Param(index), ty)),
             Node::Bound { expr, .. } => Ok((expr, ty)),
+            Node::Aggref { aggfnoid, name, args, order, distinct, filter, declared, ret } => self.exec_aggref(aggfnoid, &name, args, order, distinct, filter, &declared, ret),
             Node::RowExpr { args, .. } => {
                 let mut items = Vec::new();
                 for a in args {
@@ -2522,6 +2510,84 @@ impl Binder<'_> {
             }
             Node::FuncExpr { funcid, ret, variadic, args, format } => self.exec_func(funcid, ret, variadic, format, args, ty),
         }
+    }
+
+    /// An Aggref: the aggregate's transition input types decide the
+    /// argument coercions; nodeAgg.c's definition (agg_def) runs it. The
+    /// aggregate becomes a column of the Agg node's output
+    #[allow(clippy::too_many_arguments)]
+    fn exec_aggref(
+        &mut self,
+        aggfnoid: u32,
+        name: &str,
+        args: Vec<Node>,
+        order: Vec<(Node, bool, bool)>,
+        distinct: bool,
+        filter: Option<Box<Node>>,
+        declared: &[u32],
+        ret: u32,
+    ) -> PgResult<Typed> {
+        let mut bound = Vec::new();
+        for a in args {
+            bound.push(self.exec_node(a)?);
+        }
+        let types: Vec<DataType> = bound.iter().map(|(_, t)| t.clone()).collect();
+        let oids: Vec<u32> = types.iter().map(|t| t.oid()).collect();
+        let proc = pgcat::proc_row(aggfnoid).expect("aggregate in pg_proc");
+        let not_impl = || {
+            PgError::new(code::FEATURE_NOT_SUPPORTED, format!("function {} is not implemented yet", pgcat::parse_func::func_signature_string(name, &oids)))
+                .with_detail(format!(
+                    "PostgreSQL resolves the call to {}, implemented by {}, which has not been ported.",
+                    pgcat::parse_func::func_signature_string(proc.name, &declared[..proc.args.len().min(declared.len())]),
+                    proc.src
+                ))
+        };
+        let Some(result_type) = DataType::from_oid(ret) else { return Err(not_impl()) };
+        let mut want = Vec::new();
+        for (i, t) in types.iter().enumerate() {
+            let d = declared[i];
+            let w = if d == pgcat::ANYOID || pgcat::parse_coerce::is_polymorphic_type(d) {
+                // "any" and polymorphic parameters keep the argument's type
+                if *t == DataType::Unknown { DataType::Text } else { t.clone() }
+            } else {
+                match DataType::from_oid(d) {
+                    Some(w) if w.oid() == t.oid() => t.clone(),
+                    Some(DataType::Char(_)) => DataType::Text,
+                    Some(w) => w,
+                    None => return Err(not_impl()),
+                }
+            };
+            want.push(w);
+        }
+        let Some(def) = crate::node_agg::agg_def(aggfnoid, &want)? else { return Err(not_impl()) };
+        let result_type = match (&result_type, want.first()) {
+            // min/max(char(n)) keep the typmod, as the argument does
+            (DataType::Char(_), Some(w @ DataType::Char(_))) => w.clone(),
+            _ => result_type,
+        };
+        let mut out = Vec::new();
+        for ((b, t), w) in bound.into_iter().zip(want.iter()) {
+            out.push(self.coerce(b, &t, w, false)?);
+        }
+        let mut sort = Vec::new();
+        for (o, desc, nulls_first) in order {
+            sort.push(SortKey { expr: self.exec_node(o)?.0, desc, nulls_first });
+        }
+        let filter = match filter {
+            Some(f) => Some(self.exec_node(*f)?.0),
+            None => None,
+        };
+        let spec = AggSpec { def, args: out, distinct, filter, order: sort, arg_type: want.first().cloned().unwrap_or(DataType::Int8), result_type: result_type.clone() };
+        let Some(ctx) = self.scope().agg.as_mut() else { return pg_err!(code::INTERNAL_ERROR, "Aggref outside an aggregated query") };
+        let ngroups = ctx.group_exprs.len();
+        let idx = match ctx.aggs.iter().position(|a| a == &spec) {
+            Some(i) => i,
+            None => {
+                ctx.aggs.push(spec);
+                ctx.aggs.len() - 1
+            }
+        };
+        Ok((BExpr::Column(ngroups + idx), result_type))
     }
 
     fn exec_func_args(&mut self, func: ScalarFunc, args: Vec<Node>, ty: DataType) -> PgResult<Typed> {

@@ -54,7 +54,7 @@ impl Database {
     fn catalog(&self, txn: &Txn, info: &SessionInfo) -> PgResult<Catalog> {
         let rows = self.storage.scan(txn, CATALOG_TREE)?;
         let mut cat = Catalog::new();
-        let mut cache = self.table_cache.lock().unwrap();
+        let mut cache = self.table_cache.lock().unwrap_or_else(|e| e.into_inner());
         let mut index_rows = Vec::new();
         for (_, r) in rows {
             let (Some(Datum::Text(name)), Some(Datum::Int8(oid)), Some(Datum::Text(sql))) = (r.first(), r.get(1), r.get(2)) else {
@@ -264,7 +264,7 @@ impl Session {
     }
 
     pub fn new(db: Arc<Database>, user: &str) -> Session {
-        let zone = db.default_timezone.lock().unwrap().clone();
+        let zone = db.default_timezone.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let tz = crate::datetime::zone_from_setting(&zone).unwrap_or_else(|_| crate::datetime::Tz::utc());
         let mut settings = default_settings();
         settings.insert("timezone".into(), tz.name().to_string());
@@ -281,7 +281,7 @@ impl Session {
     /// The value RESET and SET ... TO DEFAULT restore (the server default)
     fn default_setting(&self, name: &str) -> String {
         if name == "timezone" {
-            return self.db.default_timezone.lock().unwrap().clone();
+            return self.db.default_timezone.lock().unwrap_or_else(|e| e.into_inner()).clone();
         }
         default_settings().get(name).cloned().unwrap_or_default()
     }
@@ -831,6 +831,7 @@ fn describe_dml(
     let t = b.lookup_table(table)?;
     b.push_table_scope(t, alias);
     let r = check(b);
+    b.set_expr_kind("RETURNING");
     let cols = if r.is_ok() && !returning.is_empty() { Some(b.bind_target_list(returning).map(|(_, c)| c)) } else { None };
     b.pop_scope();
     r?;
@@ -1233,6 +1234,7 @@ fn returning_result(
     }
     let mut b = Binder::new(cat, info, param_types);
     b.push_table_scope(t, alias);
+    b.set_expr_kind("RETURNING");
     let (exprs, cols) = b.bind_target_list(items)?;
     let src = TxnRows { storage, txn, catalog: cat };
     let ctx = ExecCtx::new(cat, &src, params, info);
@@ -1365,6 +1367,7 @@ fn matching_rows(
     let Some(w) = w else { return storage.scan(txn, t.oid) };
     let mut b = Binder::new(cat, info, param_types);
     b.push_table_scope(t, alias);
+    b.set_expr_kind("WHERE");
     let q = b.bind_bool(w, "WHERE")?;
     let q = match optimizer::optimize(Plan::Filter { input: Box::new(Plan::Result), qual: q }, cat, ps) {
         Plan::Filter { qual, .. } => qual,
@@ -1407,6 +1410,7 @@ fn update(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, u
     let targets = matching_rows(storage, txn, cat, info, t, u.alias.as_deref(), &u.where_clause, params, param_types, ps)?;
     let mut b = Binder::new(cat, info, param_types);
     b.push_table_scope(t, u.alias.as_deref());
+    b.set_expr_kind("UPDATE");
     let mut assigns: Vec<(usize, Option<BExpr>)> = Vec::new();
     for (c, e) in &u.assignments {
         let ci = t.column_index(c).ok_or_else(|| no_column(c, &t.name))?;

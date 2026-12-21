@@ -45,6 +45,19 @@ pub trait ParseState {
     fn fallback(&mut self, e: &Expr) -> PgResult<Node>;
     /// parse analysis of a sublink's subquery, one query level down
     fn subquery(&mut self, s: &ast::SelectStmt) -> PgResult<crate::plan::Query>;
+    /// transformAggregateCall(): may an aggregate appear here? (the error
+    /// names the clause that forbids it); its arguments are then analyzed
+    /// below the aggregation, where aggregates cannot nest
+    fn begin_aggregate(&mut self) -> PgResult<()>;
+    fn end_aggregate(&mut self);
+    /// the query level an aggregate over these expressions belongs to
+    fn aggregate_level(&mut self, _exprs: &[&Expr]) -> usize {
+        0
+    }
+    /// analyze an aggregate of an outer query level there
+    fn outer_aggregate(&mut self, _levels_up: usize, _e: &Expr) -> PgResult<Node> {
+        Err(unsupported("an outer-level aggregate"))
+    }
     /// called before each expression is transformed: the binder's check of
     /// a grouped query's target list (sub-expressions that match a GROUP BY
     /// key become references to it)
@@ -75,6 +88,10 @@ impl ParseState for DefaultState {
     fn subquery(&mut self, _s: &ast::SelectStmt) -> PgResult<crate::plan::Query> {
         Err(unsupported("a subquery"))
     }
+    fn begin_aggregate(&mut self) -> PgResult<()> {
+        pg_err!(code::GROUPING_ERROR, "aggregate functions are not allowed in DEFAULT expressions")
+    }
+    fn end_aggregate(&mut self) {}
 }
 
 /// transformExpr() and the coercion builders, over a ParseState
@@ -355,9 +372,19 @@ impl Transformer<'_> {
             }
             Expr::Case { operand, whens, else_expr, .. } => self.transform_case(operand.as_deref(), whens, else_expr.as_deref()),
             Expr::Func { name, args, star, distinct, filter, order_by, sql_syntax, .. } => {
-                // aggregates are the binder's (Aggref is not built here yet)
                 let base = name.strip_prefix("pg_catalog.").unwrap_or(name);
-                if *star || *distinct || filter.is_some() || !order_by.is_empty() || crate::analyze::is_aggregate(base) {
+                if crate::analyze::is_aggregate(base) {
+                    let mut parts: Vec<&Expr> = args.iter().collect();
+                    parts.extend(order_by.iter().map(|o| &o.expr));
+                    parts.extend(filter.as_deref());
+                    let level = self.ps.aggregate_level(&parts);
+                    if level > 0 {
+                        return self.ps.outer_aggregate(level, e);
+                    }
+                    return self.transform_aggregate(name, args, *star, *distinct, filter.as_deref(), order_by);
+                }
+                // aggregate syntax on a plain function: the binder's errors
+                if *star || *distinct || filter.is_some() || !order_by.is_empty() {
                     return self.ps.fallback(e);
                 }
                 self.transform_func(e, name, args, *sql_syntax)
@@ -461,6 +488,63 @@ impl Transformer<'_> {
                 "could not determine interpretation of row comparison operator {op}"
             ),
         }
+    }
+
+    /// ParseFuncOrColumn() for an aggregate and transformAggregateCall():
+    /// an Aggref over the transformed arguments, ORDER BY items and FILTER
+    fn transform_aggregate(&mut self, qualified: &str, args: &[Expr], star: bool, distinct: bool, filter: Option<&Expr>, order_by: &[ast::OrderItem]) -> PgResult<Node> {
+        use crate::analyze::{contains_agg, errpos, first_agg_location};
+        use pgcat::parse_func::{FuncDetail, func_get_detail, func_lookup_error};
+        let name = qualified.strip_prefix("pg_catalog.").unwrap_or(qualified);
+        self.ps.begin_aggregate()?;
+        let r = (|| -> PgResult<(Vec<Node>, Vec<(Node, bool, bool)>, Option<Box<Node>>)> {
+            // check_agg_arguments(): no aggregate inside an aggregate
+            let nested = |e: &Expr| errpos(PgError::new(code::GROUPING_ERROR, "aggregate function calls cannot be nested"), first_agg_location(e));
+            let mut nodes = Vec::new();
+            for a in args {
+                if contains_agg(a) {
+                    return Err(nested(a));
+                }
+                if matches!(a, Expr::Variadic(_)) {
+                    return pg_err!(code::FEATURE_NOT_SUPPORTED, "VARIADIC in aggregate calls is not implemented yet");
+                }
+                nodes.push(self.transform_expr(a)?);
+            }
+            let mut order = Vec::new();
+            for o in order_by {
+                if contains_agg(&o.expr) {
+                    return Err(nested(&o.expr));
+                }
+                order.push((self.transform_expr(&o.expr)?, o.desc, o.nulls_first.unwrap_or(o.desc)));
+            }
+            if distinct
+                && let Some(o) = order_by.iter().find(|o| !args.contains(&o.expr)) {
+                    return Err(errpos(PgError::new(code::INVALID_COLUMN_REFERENCE, "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list"), o.expr.location()));
+                }
+            let f = match filter {
+                Some(f) if contains_agg(f) => return Err(errpos(PgError::new(code::GROUPING_ERROR, "aggregate functions are not allowed in FILTER"), first_agg_location(f))),
+                Some(f) => {
+                    let n = self.transform_expr(f)?;
+                    Some(Box::new(self.coerce_to_boolean(n, "FILTER", f.location())?))
+                }
+                None => None,
+            };
+            Ok((nodes, order, f))
+        })();
+        self.ps.end_aggregate();
+        let (nodes, order, filter) = r?;
+        let _ = star;
+        // func_get_detail(): the pg_aggregate entry decides the argument and
+        // result types (count(*) is count())
+        let oids: Vec<u32> = nodes.iter().map(expr_type).collect();
+        let m = match func_get_detail(name, &oids, false, true, true)? {
+            FuncDetail::Found(m) if m.proc.kind == 'a' => m,
+            d @ (FuncDetail::NotFound { .. } | FuncDetail::Multiple) => return Err(func_lookup_error(name, &oids, &d)),
+            d => return Err(func_lookup_error(name, &oids, &d)),
+        };
+        let mut declared = m.true_typeids.clone();
+        let ret = pgcat::parse_coerce::enforce_generic_type_consistency(&oids, &mut declared, m.proc.ret, false)?;
+        Ok(Node::Aggref { aggfnoid: m.proc.oid, name: name.to_string(), args: nodes, order, distinct, filter, declared, ret })
     }
 
     /// make_const()

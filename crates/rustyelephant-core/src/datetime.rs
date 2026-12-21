@@ -453,7 +453,7 @@ fn load_zone(name: &str) -> Option<Arc<ZoneData>> {
     if name.is_empty() || name.contains("..") || name.starts_with('/') || !name.chars().all(|c| c.is_ascii_alphanumeric() || "/_+-".contains(c)) {
         return None;
     }
-    let mut cache = zone_cache().lock().unwrap();
+    let mut cache = zone_cache().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(z) = cache.get(name) {
         return z.clone();
     }

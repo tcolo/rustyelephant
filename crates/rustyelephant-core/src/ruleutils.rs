@@ -248,6 +248,41 @@ impl Ctx {
             Node::Param { index, .. } => self.buf.push_str(&format!("${}", index + 1)),
             Node::Var { index, .. } => self.buf.push_str(&format!("?column{}?", index + 1)),
             Node::Bound { .. } | Node::SubLink { .. } | Node::RowCompare { .. } => self.buf.push_str("?"),
+            // get_agg_expr()
+            Node::Aggref { name, args, distinct, order, filter, .. } => {
+                self.buf.push_str(name);
+                self.buf.push('(');
+                if *distinct {
+                    self.buf.push_str("DISTINCT ");
+                }
+                if args.is_empty() && name == "count" {
+                    self.buf.push('*');
+                }
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        self.buf.push_str(", ");
+                    }
+                    self.rule_expr(a, true);
+                }
+                if !order.is_empty() {
+                    self.buf.push_str(" ORDER BY ");
+                    for (i, (o, desc, _)) in order.iter().enumerate() {
+                        if i > 0 {
+                            self.buf.push_str(", ");
+                        }
+                        self.rule_expr(o, true);
+                        if *desc {
+                            self.buf.push_str(" DESC");
+                        }
+                    }
+                }
+                self.buf.push(')');
+                if let Some(f) = filter {
+                    self.buf.push_str(" FILTER (WHERE ");
+                    self.rule_expr(f, false);
+                    self.buf.push(')');
+                }
+            }
             Node::RowExpr { args, explicit } => {
                 self.buf.push_str(if *explicit { "ROW(" } else { "(" });
                 for (i, a) in args.iter().enumerate() {
