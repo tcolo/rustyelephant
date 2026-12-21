@@ -51,6 +51,8 @@ pub enum ScalarFunc {
     ConcatWs,
     /// date/time operators and functions
     Dt(crate::datetime_ops::DtOp),
+    /// int.c / int8.c functions (adt::int)
+    Int(crate::adt::int::IntOp),
     Substr,
     Btrim,
     Ltrim,

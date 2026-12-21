@@ -231,7 +231,8 @@ client) against a reference PostgreSQL 19.0 (`REF_PORT`, default 5433; the
 default 5440), then diffs the output. Every file currently produces output
 identical to PostgreSQL 19.0. `coercion.sql` covers type coercion and common-type resolution
 (the parse_coerce.c port); `resolution.sql` covers operator and function
-resolution, including PostgreSQL's error reports; `catalog.sql` covers psql's describe commands,
+resolution, including PostgreSQL's error reports; `integers.sql` covers
+integer input, numeric literals and the int.c functions; `catalog.sql` covers psql's describe commands,
 catalog and information_schema queries, arrays, reg* types and
 set-returning functions; `alter_savepoint.sql` covers ALTER TABLE (including
 psql's view of the result and its error messages) and savepoints; `datetime.sql` runs under UTC, Europe/Madrid,

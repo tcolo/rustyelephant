@@ -856,21 +856,10 @@ pub fn datum_from_text(s: &str, ty: &DataType) -> PgResult<Datum> {
             "f" | "false" | "no" | "n" | "off" | "0" => Datum::Bool(false),
             _ => return Err(bad()),
         },
-        DataType::Int2 => {
-            let v: i64 = t.parse().map_err(|_| bad())?;
-            Datum::Int2(i16::try_from(v).map_err(|_| out_of_range_input(s, ty))?)
-        }
-        DataType::Int4 => {
-            let v: i64 = t.parse().map_err(|_| {
-                if t.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '+') && !t.is_empty() {
-                    out_of_range_input(s, ty)
-                } else {
-                    bad()
-                }
-            })?;
-            Datum::Int4(i32::try_from(v).map_err(|_| out_of_range_input(s, ty))?)
-        }
-        DataType::Int8 => Datum::Int8(t.parse().map_err(|_| bad())?),
+        // int2in / int4in / int8in: pg_strtoint*_safe() (numutils.c)
+        DataType::Int2 => Datum::Int2(crate::adt::numutils::pg_strtoint16(s)?),
+        DataType::Int4 => Datum::Int4(crate::adt::numutils::pg_strtoint32(s)?),
+        DataType::Int8 => Datum::Int8(crate::adt::numutils::pg_strtoint64(s)?),
         DataType::Float4 | DataType::Float8 => {
             let v = match t.to_ascii_lowercase().as_str() {
                 "nan" => f64::NAN,
@@ -932,13 +921,6 @@ pub fn round_prec(t: i64, p: Option<u32>) -> i64 {
     let scale = 10i64.pow(6 - p);
     let half = scale / 2;
     if t >= 0 { (t + half) / scale * scale } else { -((-t + half) / scale * scale) }
-}
-
-fn out_of_range_input(s: &str, ty: &DataType) -> PgError {
-    PgError::new(
-        code::NUMERIC_VALUE_OUT_OF_RANGE,
-        format!("value \"{}\" is out of range for type {}", s, ty.name()),
-    )
 }
 
 /// varchar(n)/char(n) length check (varchar_input / bpchar_input).

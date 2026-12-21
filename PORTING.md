@@ -62,6 +62,9 @@ step.
 | `parse_coerce.c`: `coerce_type` node building, domains | | not yet |
 | fmgrtab: dispatch from `prosrc` to Rust implementations | `fmgr.rs` (about 160 entries plus the `has_*_privilege` family, each checked against pg_proc); operators by prosrc (`op_impl`); set-returning functions by prosrc; cast functions called by name | done: every called built-in goes through resolution and the table; only grammar constructs (`COALESCE`, `NULLIF`, `GREATEST`, `LEAST`, `CURRENT_DATE` and the other SQL value functions) and `pg_typeof` are built by hand |
 | aggregates: resolution over pg_proc/pg_aggregate | `bind_agg` | done; execution is still hand-written (nodeAgg.c not ported) |
+| `utils/adt/numutils.c`: `pg_strtoint16_safe`, `pg_strtoint32_safe`, `pg_strtoint64_safe` (int2in/int4in/int8in: hex, octal, binary, underscores) | `adt/numutils.rs` | done |
+| `utils/adt/int.c`, `int8.c`: bitwise operators, shifts, `gcd`, `lcm`, `larger`/`smaller`; `numeric_fac` | `adt/int.rs` | done (arithmetic and comparisons were already matched; to be checked against the C) |
+| `parser/scan.l`: numeric literal rules (`decinteger`, `hexinteger`, `octinteger`, `bininteger`, `numeric`, `real`, fail and junk rules, `process_integer_literal`); `parse_node.c` `make_const` for oversize integers | `lexer.rs` (`scan_number`), `analyze.rs` (`bind_literal`) | done; the parser also accepts generic prefix operators (`~x`) |
 | `utils/adt/int.c`, `int8.c`, `float.c`, the rest of `numeric.c`, `varlena.c`, `datetime.c`, `timestamp.c`, `arrayfuncs.c` | existing Rust code, to be checked against the C | later |
 | `utils/adt/ruleutils.c` (deparsing) | small approximation in `syscat.rs` | later |
 | `executor/nodeAgg.c` with pg_aggregate transition functions | hand-written aggregates | later |
@@ -98,6 +101,10 @@ step.
   SQL-language functions evaluate an argument once per use in the body
   (PostgreSQL declines to inline when that would repeat a volatile
   argument). Named arguments (`make_interval(days => 3)`) are not parsed.
+  The AST carries no source locations yet, so errors raised after parsing
+  (bad literal input, unknown columns) have no error cursor; syntax and
+  lexer errors do. `1..2` reports "." where PostgreSQL's scanner has a
+  ".." token.
 
 ## Order and why
 

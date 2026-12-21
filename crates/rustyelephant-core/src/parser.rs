@@ -1438,6 +1438,15 @@ impl<'a> Parser<'a> {
             }
             return Ok(Expr::UnaryOp { op, expr: Box::new(e) });
         }
+        // a prefix operator other than + and - (gram.y "qual_Op a_expr
+        // %prec Op"): the operand binds every tighter operator
+        if let Token::Op(o) = self.peek() {
+            if !matches!(o.as_str(), "*" | "::" | ":" | "=") {
+                let Token::Op(op) = self.next() else { unreachable!() };
+                let e = self.expr_prec(Prec::Other.next())?;
+                return Ok(Expr::UnaryOp { op, expr: Box::new(e) });
+            }
+        }
         let e = self.primary()?;
         self.subscripts(e)
     }

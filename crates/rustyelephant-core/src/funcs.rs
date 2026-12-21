@@ -30,6 +30,9 @@ pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) 
         }
         return crate::datetime_ops::call(op, &a);
     }
+    if let F::Int(op) = f {
+        return crate::adt::int::call(op, &a, ty);
+    }
     // Non-strict functions first
     match f {
         F::Coalesce => return Ok(a.into_iter().find(|d| !d.is_null()).unwrap_or(Datum::Null)),

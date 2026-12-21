@@ -7,6 +7,7 @@
 //! coerces the arguments to its declared types and looks its prosrc up here.
 //! A built-in that is not listed is reported as not implemented yet.
 
+use crate::adt::int::IntOp;
 use crate::datetime_ops::DtOp;
 use crate::plan::ScalarFunc;
 use crate::syscat::CatFunc;
@@ -41,6 +42,36 @@ use ScalarFunc as F;
 
 /// (prosrc, implementation, argument handling)
 static TABLE: &[(&str, ScalarFunc, ArgMode)] = &[
+    // int.c, int8.c
+    ("int2and", F::Int(IntOp::And), Declared),
+    ("int4and", F::Int(IntOp::And), Declared),
+    ("int8and", F::Int(IntOp::And), Declared),
+    ("int2or", F::Int(IntOp::Or), Declared),
+    ("int4or", F::Int(IntOp::Or), Declared),
+    ("int8or", F::Int(IntOp::Or), Declared),
+    ("int2xor", F::Int(IntOp::Xor), Declared),
+    ("int4xor", F::Int(IntOp::Xor), Declared),
+    ("int8xor", F::Int(IntOp::Xor), Declared),
+    ("int2not", F::Int(IntOp::Not), Declared),
+    ("int4not", F::Int(IntOp::Not), Declared),
+    ("int8not", F::Int(IntOp::Not), Declared),
+    ("int2shl", F::Int(IntOp::Shl), Declared),
+    ("int4shl", F::Int(IntOp::Shl), Declared),
+    ("int8shl", F::Int(IntOp::Shl), Declared),
+    ("int2shr", F::Int(IntOp::Shr), Declared),
+    ("int4shr", F::Int(IntOp::Shr), Declared),
+    ("int8shr", F::Int(IntOp::Shr), Declared),
+    ("int4gcd", F::Int(IntOp::Gcd), Declared),
+    ("int8gcd", F::Int(IntOp::Gcd), Declared),
+    ("int4lcm", F::Int(IntOp::Lcm), Declared),
+    ("int8lcm", F::Int(IntOp::Lcm), Declared),
+    ("int2larger", F::Int(IntOp::Larger), Declared),
+    ("int4larger", F::Int(IntOp::Larger), Declared),
+    ("int8larger", F::Int(IntOp::Larger), Declared),
+    ("int2smaller", F::Int(IntOp::Smaller), Declared),
+    ("int4smaller", F::Int(IntOp::Smaller), Declared),
+    ("int8smaller", F::Int(IntOp::Smaller), Declared),
+    ("numeric_fac", F::Int(IntOp::Fac), Declared),
     // timestamp.c, date.c, formatting.c
     ("now", F::Dt(DtOp::Now), Declared),
     ("statement_timestamp", F::Dt(DtOp::StatementTimestamp), Declared),

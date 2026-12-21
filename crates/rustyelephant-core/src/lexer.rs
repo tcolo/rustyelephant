@@ -136,38 +136,9 @@ pub fn tokenize(sql: &str) -> PgResult<Vec<Spanned>> {
             continue;
         }
         if c.is_ascii_digit() || (c == '.' && b.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
-            let mut is_float = false;
-            while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'_') {
-                i += 1;
-            }
-            if i < b.len() && b[i] == b'.' && b.get(i + 1) != Some(&b'.') {
-                is_float = true;
-                i += 1;
-                while i < b.len() && b[i].is_ascii_digit() {
-                    i += 1;
-                }
-            }
-            if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
-                let mut j = i + 1;
-                if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
-                    j += 1;
-                }
-                if j < b.len() && b[j].is_ascii_digit() {
-                    is_float = true;
-                    i = j;
-                    while i < b.len() && b[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                }
-            }
-            if i < b.len() && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
-                return Err(PgError::new(
-                    code::SYNTAX_ERROR,
-                    format!("trailing junk after numeric literal at or near \"{}\"", &sql[start..=i]),
-                ));
-            }
-            let text = sql[start..i].replace('_', "");
-            out.push(Spanned { tok: if is_float { Token::Float(text) } else { Token::Integer(text) }, pos: start });
+            let (tok, len) = scan_number(sql, i)?;
+            out.push(Spanned { tok, pos: start });
+            i += len;
             continue;
         }
         // $tag$ ... $tag$ dollar-quoted string (tag: optional identifier, not starting with a digit)
@@ -352,5 +323,123 @@ mod tests {
     #[test]
     fn escape_strings() {
         assert_eq!(toks("E'a\\nb'")[0], Token::String("a\nb".into()));
+    }
+}
+
+/// The numeric-literal rules of scan.l (PostgreSQL 19.0): decinteger,
+/// hexinteger, octinteger, bininteger, numeric, real and their fail/junk
+/// rules. Returns the token and its length. An integer that fits int4
+/// becomes an Integer token holding its decimal value (ICONST, via
+/// process_integer_literal); anything else keeps its text as a Float token
+/// (FCONST), which the binder turns into int8 or numeric (make_const).
+fn scan_number(sql: &str, start: usize) -> PgResult<(Token, usize)> {
+    let b = sql.as_bytes();
+    let at = |i: usize| b.get(i).copied().unwrap_or(0);
+    let ident_start = |c: u8| c.is_ascii_alphabetic() || c == b'_' || c >= 0x80;
+    let near = |end: usize| &sql[start..end.min(sql.len())];
+    // SET_YYLLOC(): errors point at the literal (1-based, in characters)
+    let pos = sql[..start].chars().count() + 1;
+    let junk = |end: usize| {
+        // {integer_junk} etc.: the literal followed by an identifier
+        let mut e = end;
+        while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] == b'_' || b[e] == b'$' || b[e] >= 0x80) {
+            e += 1;
+        }
+        PgError::new(code::SYNTAX_ERROR, format!("trailing junk after numeric literal at or near \"{}\"", near(e))).with_position(pos)
+    };
+    // {digit}(_?{digit})* starting at i; returns the end
+    let digits = |mut i: usize, is_digit: &dyn Fn(u8) -> bool| -> usize {
+        if !is_digit(at(i)) {
+            return i;
+        }
+        i += 1;
+        loop {
+            if is_digit(at(i)) {
+                i += 1;
+            } else if at(i) == b'_' && is_digit(at(i + 1)) {
+                i += 2;
+            } else {
+                return i;
+            }
+        }
+    };
+    let dec = |c: u8| c.is_ascii_digit();
+    let mut i = start;
+    // hexinteger, octinteger, bininteger and their fail rules
+    if at(i) == b'0' && matches!(at(i + 1), b'x' | b'X' | b'o' | b'O' | b'b' | b'B') {
+        let (radix, kind): (u32, &str) = match at(i + 1) {
+            b'x' | b'X' => (16, "hexadecimal"),
+            b'o' | b'O' => (8, "octal"),
+            _ => (2, "binary"),
+        };
+        let is_digit = move |c: u8| (c as char).is_digit(radix);
+        let mut j = i + 2;
+        // (_?{digit})+
+        let mut any = false;
+        loop {
+            if is_digit(at(j)) {
+                j += 1;
+                any = true;
+            } else if at(j) == b'_' && is_digit(at(j + 1)) {
+                j += 2;
+                any = true;
+            } else {
+                break;
+            }
+        }
+        if !any {
+            // {hexfail}: 0x or 0x_ (unless an identifier follows: junk)
+            // flex takes the longest match: {integer_junk} ("0" followed by
+            // an identifier) wins when that identifier is longer than the
+            // fail text; on a tie the earlier {hexfail} rule wins
+            let fail_end = if at(i + 2) == b'_' { i + 3 } else { i + 2 };
+            let mut ident_end = i + 1;
+            while ident_end < b.len() && (b[ident_end].is_ascii_alphanumeric() || b[ident_end] == b'_' || b[ident_end] == b'$' || b[ident_end] >= 0x80) {
+                ident_end += 1;
+            }
+            if ident_end > fail_end {
+                return Err(junk(i + 1));
+            }
+            return Err(PgError::new(code::SYNTAX_ERROR, format!("invalid {kind} integer at or near \"{}\"", near(fail_end))).with_position(pos));
+        }
+        if ident_start(at(j)) {
+            return Err(junk(j));
+        }
+        return Ok((integer_token(&sql[start..j]), j - start));
+    }
+    let mut is_float = false;
+    i = digits(i, &dec);
+    if at(i) == b'.' && at(i + 1) != b'.' {
+        // {numeric}
+        is_float = true;
+        i += 1;
+        i = digits(i, &dec);
+    }
+    if matches!(at(i), b'e' | b'E') {
+        let mut j = i + 1;
+        if matches!(at(j), b'+' | b'-') {
+            j += 1;
+        }
+        if dec(at(j)) {
+            // {real}
+            is_float = true;
+            i = digits(j, &dec);
+        } else if j > i + 1 {
+            // {realfail}: an exponent sign with no digits
+            return Err(PgError::new(code::SYNTAX_ERROR, format!("trailing junk after numeric literal at or near \"{}\"", near(j))).with_position(pos));
+        }
+    }
+    if ident_start(at(i)) {
+        return Err(junk(i));
+    }
+    let text = &sql[start..i];
+    Ok((if is_float { Token::Float(text.to_string()) } else { integer_token(text) }, i - start))
+}
+
+/// process_integer_literal(): int4 if it fits, else a float constant
+fn integer_token(text: &str) -> Token {
+    match crate::adt::numutils::pg_strtoint32(text) {
+        Ok(v) => Token::Integer(v.to_string()),
+        Err(_) => Token::Float(text.to_string()),
     }
 }

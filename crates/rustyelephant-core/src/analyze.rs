@@ -1190,6 +1190,10 @@ impl<'a> Binder<'a> {
                 }
                 Some(OpImpl::Neg) if target.is_numeric() => Ok((BExpr::Neg { ty: target.clone(), expr: Box::new(e) }, target)),
                 Some(OpImpl::Plus) if target.is_numeric() => Ok((e, target)),
+                Some(OpImpl::Builtin(func)) => {
+                    let Some(rty) = DataType::from_oid(ro.result) else { return Err(Self::op_not_implemented(&ro)) };
+                    Ok((BExpr::Func { func, args: vec![e], ty: rty.clone() }, rty))
+                }
                 _ => Err(Self::op_not_implemented(&ro)),
             };
         };
@@ -1250,6 +1254,11 @@ impl<'a> Binder<'a> {
                 let l = self.coerce_to_text(l, &tl)?;
                 let r = self.coerce_to_text(r, &tr)?;
                 Ok((BExpr::Like { expr: Box::new(l), pattern: Box::new(r), case_insensitive: ci, negated }, DataType::Bool))
+            }
+            OpImpl::Builtin(func) => {
+                let l = self.coerce(l, &lt, &tl, false)?;
+                let r = self.coerce(r, &rt, &tr, false)?;
+                Ok((BExpr::Func { func, args: vec![l, r], ty: rty.clone() }, rty))
             }
             OpImpl::Neg | OpImpl::Plus => Err(Self::op_not_implemented(&ro)),
         }
@@ -1885,8 +1894,47 @@ fn bind_literal(l: &Literal) -> Typed {
                 (BExpr::Const(Datum::Numeric(Numeric::parse(s).unwrap_or_else(|_| Numeric::nan()))), DataType::Numeric(None))
             }
         }
-        Literal::Float(s) => (BExpr::Const(Datum::Numeric(Numeric::parse(s).unwrap_or_else(|_| Numeric::nan()))), DataType::Numeric(None)),
+        // make_const() for a T_Float: an oversize integer becomes int8 if it
+        // fits, otherwise the literal is numeric
+        Literal::Float(s) => {
+            if let Ok(v) = crate::adt::numutils::pg_strtoint64(s) {
+                // it might actually fit in int32 (-2147483648 does)
+                if let Ok(v32) = i32::try_from(v) {
+                    return (BExpr::Const(Datum::Int4(v32)), DataType::Int4);
+                }
+                return (BExpr::Const(Datum::Int8(v)), DataType::Int8);
+            }
+            (BExpr::Const(Datum::Numeric(numeric_literal(s))), DataType::Numeric(None))
+        }
     }
+}
+
+/// numeric_in() for a numeric literal: underscores between digits, and
+/// (for oversize integers) a 0x / 0o / 0b prefix
+fn numeric_literal(s: &str) -> Numeric {
+    let (neg, body) = match s.strip_prefix('-') {
+        Some(b) => (true, b),
+        None => (false, s),
+    };
+    let body = body.replace('_', "");
+    let radix = match body.get(..2) {
+        Some("0x" | "0X") => 16,
+        Some("0o" | "0O") => 8,
+        Some("0b" | "0B") => 2,
+        _ => 10,
+    };
+    let n = if radix == 10 {
+        Numeric::parse(&body).unwrap_or_else(|_| Numeric::nan())
+    } else {
+        let mut v = Numeric::zero();
+        let r = Numeric::from_i64(radix);
+        for c in body[2..].chars() {
+            let d = Numeric::from_i64(c.to_digit(radix as u32).unwrap_or(0) as i64);
+            v = v.mul(&r).and_then(|x| x.add(&d)).unwrap_or_else(|_| Numeric::nan());
+        }
+        v
+    };
+    if neg { n.neg() } else { n }
 }
 
 /// The type without typmods (timestamp(3) -> timestamp).
@@ -2123,9 +2171,14 @@ enum OpImpl {
     Like { ci: bool, negated: bool },
     Neg,
     Plus,
+    /// an operator whose implementation function is in the built-in table
+    Builtin(ScalarFunc),
 }
 
 fn op_impl(r: &ResolvedOp) -> Option<OpImpl> {
+    if let Some(crate::fmgr::Builtin { func: crate::fmgr::Impl::Scalar(f @ ScalarFunc::Int(_)), .. }) = crate::fmgr::lookup(r.src) {
+        return Some(OpImpl::Builtin(f));
+    }
     use pgcat::parse_coerce::type_category as cat;
     let src = r.src;
     // regular expression and LIKE operators: {text,name,bpchar}[ic]regex{eq,ne},

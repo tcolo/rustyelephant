@@ -4,6 +4,7 @@
 //!   lexer (scan.l) -> parser (gram.y) -> analyze (parser/analyze.c + a
 //!   minimal planner) -> exec (executor/) over catalog (in-memory heap).
 
+pub mod adt;
 pub mod analyze;
 pub mod datetime;
 pub mod datetime_ops;
