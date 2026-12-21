@@ -157,7 +157,7 @@ impl<'a> Binder<'a> {
         self.catalog
             .tables
             .get(name)
-            .ok_or_else(|| PgError::new(code::UNDEFINED_TABLE, format!("relation \"{name}\" does not exist")))
+            .ok_or_else(|| self.catalog.missing(name))
     }
 
     pub fn push_table_scope(&mut self, table: &Table, alias: Option<&str>) {

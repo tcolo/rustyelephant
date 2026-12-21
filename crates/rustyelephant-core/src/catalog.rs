@@ -110,11 +110,33 @@ impl Table {
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
     pub tables: BTreeMap<String, Table>,
+    /// relations whose stored definition could not be read; they can
+    /// only be dropped
+    pub broken: BTreeMap<String, BrokenRel>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BrokenRel {
+    pub oid: u32,
+    /// why the definition could not be read
+    pub why: String,
+    /// the relation's indexes: (name, oid)
+    pub indexes: Vec<(String, u32)>,
 }
 
 impl Catalog {
     pub fn new() -> Self {
-        Catalog { tables: BTreeMap::new() }
+        Catalog { tables: BTreeMap::new(), broken: BTreeMap::new() }
+    }
+
+    /// The error for a relation that is missing, or whose stored
+    /// definition is unreadable
+    pub fn missing(&self, name: &str) -> crate::error::PgError {
+        match self.broken.get(name) {
+            Some(b) => crate::error::PgError::new("XX001", format!("the stored definition of relation \"{name}\" cannot be read: {}", b.why))
+                .with_hint(format!("DROP TABLE \"{name}\" removes it.")),
+            None => crate::error::PgError::new(crate::error::code::UNDEFINED_TABLE, format!("relation \"{name}\" does not exist")),
+        }
     }
 
     /// The foreign keys that reference a table: (referencing table, key)

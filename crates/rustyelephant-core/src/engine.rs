@@ -33,6 +33,8 @@ pub struct Database {
     pub default_timezone: Mutex<String>,
     /// oid -> (definition SQL, parsed table)
     table_cache: Mutex<HashMap<u32, (String, Table)>>,
+    /// unreadable catalog entries already logged
+    reported_broken: Mutex<std::collections::HashSet<u32>>,
 }
 
 impl Database {
@@ -44,7 +46,7 @@ impl Database {
     /// Open or initialize a data directory.
     pub fn open(name: &str, dir: Option<&Path>, opts: Options) -> PgResult<Arc<Database>> {
         let storage = Storage::open(dir, opts)?;
-        Ok(Arc::new(Database { storage, name: name.to_string(), default_timezone: Mutex::new("UTC".into()), table_cache: Mutex::new(HashMap::new()) }))
+        Ok(Arc::new(Database { storage, name: name.to_string(), default_timezone: Mutex::new("UTC".into()), table_cache: Mutex::new(HashMap::new()), reported_broken: Mutex::new(Default::default()) }))
     }
 
     /// The catalog as visible to `txn` (read from the catalog tree).
@@ -72,26 +74,48 @@ impl Database {
             let table = match cache.get(&oid) {
                 Some((s, t)) if s == sql => t.clone(),
                 _ => {
-                    let Some(Statement::CreateTable(c)) = crate::parser::parse(sql)?.into_iter().next() else {
-                        return pg_err!("XX001", "corrupt catalog definition for \"{name}\"");
+                    // an unreadable definition leaves the rest of the
+                    // catalog usable: the relation is reported, and can be
+                    // dropped
+                    let built = match crate::parser::parse(sql) {
+                        Ok(stmts) => match stmts.into_iter().next() {
+                            Some(Statement::CreateTable(c)) => build_table(&c, oid, info, false, &|_| false),
+                            _ => Err(PgError::new("XX001", "not a CREATE TABLE statement")),
+                        },
+                        Err(e) => Err(e),
                     };
-                    let t = build_table(&c, oid, info, false, &|_| false)?;
-                    cache.insert(oid, (sql.clone(), t.clone()));
-                    t
+                    match built {
+                        Ok(t) => {
+                            cache.insert(oid, (sql.clone(), t.clone()));
+                            t
+                        }
+                        Err(e) => {
+                            if self.reported_broken.lock().unwrap_or_else(|e| e.into_inner()).insert(oid) {
+                                eprintln!("catalog: the definition of relation \"{name}\" (oid {oid}) cannot be read: {}; stored as: {sql}", e.message);
+                            }
+                            cat.broken.insert(name.clone(), crate::catalog::BrokenRel { oid, why: e.message, indexes: vec![] });
+                            continue;
+                        }
+                    }
                 }
             };
             cat.tables.insert(name.clone(), table);
         }
         for (name, oid, sql, kind) in index_rows {
-            let Some(Statement::CreateIndex(ci)) = crate::parser::parse(&sql)?.into_iter().next() else {
-                return pg_err!("XX001", "corrupt catalog definition for index \"{name}\"");
+            let Some(Statement::CreateIndex(ci)) = crate::parser::parse(&sql).ok().and_then(|v| v.into_iter().next()) else {
+                eprintln!("catalog: the definition of index \"{name}\" (oid {oid}) cannot be read; stored as: {sql}");
+                continue;
             };
-            let Some(t) = cat.tables.get_mut(&ci.table) else { continue };
-            let columns = ci
-                .columns
-                .iter()
-                .map(|c| t.column_index(c).ok_or_else(|| PgError::new("XX001", format!("index \"{name}\" refers to a missing column"))))
-                .collect::<PgResult<Vec<_>>>()?;
+            let Some(t) = cat.tables.get_mut(&ci.table) else {
+                if let Some(b) = cat.broken.get_mut(&ci.table) {
+                    b.indexes.push((name, oid));
+                }
+                continue;
+            };
+            let Some(columns) = ci.columns.iter().map(|c| t.column_index(c)).collect::<Option<Vec<_>>>() else {
+                eprintln!("catalog: index \"{name}\" (oid {oid}) refers to a missing column of \"{}\"", ci.table);
+                continue;
+            };
             t.indexes.push(Index { name, oid, columns, unique: ci.unique, constraint: kind == "constraint" });
         }
         Ok(cat)
@@ -739,12 +763,25 @@ impl Session {
             Statement::DropTable { names, if_exists, cascade } => {
                 let mut notices = vec![];
                 for n in names {
-                    if !cat.tables.contains_key(n) {
+                    if !cat.tables.contains_key(n) && !cat.broken.contains_key(n) {
                         if *if_exists {
                             notices.push(("NOTICE", format!("table \"{n}\" does not exist, skipping")));
                             continue;
                         }
                         return pg_err!(code::UNDEFINED_TABLE, "table \"{n}\" does not exist");
+                    }
+                }
+                // a relation with an unreadable definition: its catalog row
+                // and tree go (its indexes cannot be identified any more)
+                for n in names {
+                    if let Some(b) = cat.broken.get(n) {
+                        storage.write(txn, CATALOG_TREE, vec![Datum::Text(n.clone())], WriteMode::Delete, None)?;
+                        storage.drop_tree(txn, b.oid);
+                        for (iname, ioid) in &b.indexes {
+                            storage.write(txn, CATALOG_TREE, vec![Datum::Text(iname.clone())], WriteMode::Delete, None)?;
+                            storage.drop_tree(txn, *ioid);
+                        }
+                        storage.mark_ddl(txn, b.oid)?;
                     }
                 }
                 // foreign keys of other tables depend on the dropped tables
@@ -1662,7 +1699,7 @@ fn returning_result(
 }
 
 fn lookup<'c>(cat: &'c Catalog, name: &str) -> PgResult<&'c Table> {
-    cat.tables.get(name).ok_or_else(|| PgError::new(code::UNDEFINED_TABLE, format!("relation \"{name}\" does not exist")))
+    cat.tables.get(name).ok_or_else(|| cat.missing(name))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2667,4 +2704,40 @@ fn create_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionI
             catalog_insert(storage, txn, &u.name, ioid, &sql, "constraint")?;
         }
         Ok(ExecResult::command("CREATE TABLE"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(s: &mut Session, sql: &str) -> PgResult<ExecResult> {
+        s.execute_sql(sql).pop().unwrap()
+    }
+
+    /// An unreadable stored definition affects only its own relation
+    #[test]
+    fn unreadable_catalog_entry() {
+        let db = Database::new("test");
+        let mut s = Session::new(db.clone(), "postgres");
+        run(&mut s, "create table good (a int primary key)").unwrap();
+        run(&mut s, "insert into good values (1)").unwrap();
+        {
+            let mut txn = db.storage.begin();
+            let oid = db.storage.alloc_oid();
+            db.storage.create_tree(&mut txn, oid).unwrap();
+            catalog_insert(&db.storage, &mut txn, "bad", oid, "CREATE TABLE \"bad\" (\"a\" integer, CONSTRAINT \"x\" UNIQUE ())", "table").unwrap();
+            catalog_insert(&db.storage, &mut txn, "bad_idx", db.storage.alloc_oid(), "CREATE INDEX \"bad_idx\" ON \"bad\" (\"a\")", "index").unwrap();
+            db.storage.commit(txn).unwrap();
+        }
+        let r = run(&mut s, "select a from good").unwrap();
+        assert_eq!(r.rows.len(), 1);
+        let e = run(&mut s, "select * from bad").unwrap_err();
+        assert_eq!(e.sqlstate, "XX001");
+        assert!(e.message.contains("cannot be read"), "{}", e.message);
+        run(&mut s, "drop table bad").unwrap();
+        let e = run(&mut s, "select * from bad").unwrap_err();
+        assert_eq!(e.sqlstate, code::UNDEFINED_TABLE);
+        run(&mut s, "create table bad (b text)").unwrap();
+        run(&mut s, "create index bad_idx on bad (b)").unwrap();
+    }
 }

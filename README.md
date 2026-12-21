@@ -120,6 +120,7 @@ Errors, notices and constraint names follow PostgreSQL 19, including named NOT N
 How it works:
 - **Lock:** the statement takes the table's DDL lock. It waits for running writers, and new writers wait for it; a commit-time check catches transactions that wrote with an older definition.
 - **Rewrite:** it computes the new definition and rewrites the rows when their shape or key changes. Adding or dropping a primary key re-keys the index-organized tree. Indexes are rebuilt or dropped as needed.
+- **Catalog:** a stored definition that cannot be read (from a bug) affects only its relation: the server logs it, statements on the relation get an `XX001` error, and `DROP TABLE` removes it with its indexes. The rest of the database stays usable.
 - **Catalog:** the stored CREATE statement is regenerated, with constraint names written out. Expressions are printed with a round-trip-safe SQL printer that has its own unit test.
 - **Serial columns:** they keep their sequence when columns before them are dropped, and keep the sequence's name across renames.
 - **Crash safety:** everything is WAL-logged like other writes, so ALTER commits or rolls back atomically. Tests check this with `kill -9`, with three concurrent writers, and with ALTER rolled back to a savepoint.
