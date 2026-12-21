@@ -4,6 +4,11 @@
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     Select(Box<SelectStmt>),
+    /// COPY
+    Copy(Box<CopyStmt>),
+    /// the data of a COPY FROM STDIN, once the client has sent it all
+    /// (not produced by the parser)
+    CopyFromData { stmt: Box<CopyStmt>, data: Vec<u8> },
     Insert(InsertStmt),
     Update(UpdateStmt),
     Delete(DeleteStmt),
@@ -63,6 +68,40 @@ pub struct SelectStmt {
     pub into: Option<(String, Loc)>,
     /// WINDOW name AS (...), ...
     pub window: Vec<WindowSpec>,
+}
+
+/// CopyStmt
+#[derive(Debug, Clone, PartialEq)]
+pub struct CopyStmt {
+    pub table: Option<String>,
+    pub table_loc: Loc,
+    /// COPY (query) TO
+    pub query: Option<Box<SelectStmt>>,
+    pub columns: Vec<String>,
+    pub is_from: bool,
+    pub is_program: bool,
+    /// None: STDIN / STDOUT
+    pub filename: Option<String>,
+    pub options: Vec<CopyOption>,
+    pub where_clause: Option<Expr>,
+}
+
+/// A COPY option (DefElem)
+#[derive(Debug, Clone, PartialEq)]
+pub struct CopyOption {
+    pub name: String,
+    pub arg: CopyArg,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CopyArg {
+    None,
+    Str(String),
+    Num(String),
+    Bool(bool),
+    Star,
+    List(Vec<String>),
 }
 
 /// WindowDef: a window specification (OVER (...), OVER name, or an entry

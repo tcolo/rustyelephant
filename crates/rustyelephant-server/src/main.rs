@@ -37,7 +37,10 @@ use pgwire::types::ToSqlText;
 use pgwire::types::format::FormatOptions;
 use postgres_types::{IsNull, ToSql, to_sql_checked};
 use rustyelephant_core::plan::OutputColumn;
-use rustyelephant_core::{DataType, Database, Datum, ExecResult, PgError, Session, TxnEvent};
+use rustyelephant_core::{CopyIo, DataType, Database, Datum, ExecResult, PgError, Session, TxnEvent};
+use pgwire::api::copy::CopyHandler;
+use pgwire::api::results::CopyResponse;
+use pgwire::messages::copy::{CopyData, CopyDone, CopyFail};
 
 /// Per-connection state stored in pgwire's session extensions.
 struct ConnSession(Mutex<Session>);
@@ -371,6 +374,23 @@ fn encode_rows(fields: Arc<Vec<FieldInfo>>, rows: Vec<Vec<Datum>>) -> PgWireResu
 }
 
 fn to_response(r: ExecResult, format: &Format) -> PgWireResult<Response> {
+    match r.copy {
+        Some(CopyIo::In { columns }) => {
+            return Ok(Response::CopyIn(CopyResponse::new(0, columns, stream::empty())));
+        }
+        Some(CopyIo::Out { columns, mut data }) => {
+            // pgwire counts the messages for the tag: a header line goes out
+            // with the first row
+            let n: usize = r.tag.rsplit(' ').next().and_then(|x| x.parse().ok()).unwrap_or(data.len());
+            if data.len() == n + 1 && n > 0 {
+                let first = data.remove(0);
+                data[0].splice(0..0, first);
+            }
+            let msgs: Vec<PgWireResult<CopyData>> = data.into_iter().map(|d| Ok(CopyData::new(bytes::Bytes::from(d)))).collect();
+            return Ok(Response::CopyOut(CopyResponse::new(0, columns, stream::iter(msgs))));
+        }
+        None => {}
+    }
     if let Some(cols) = r.columns {
         let fields = Arc::new(field_info(&cols, format));
         let rows = encode_rows(fields.clone(), r.rows)?;
@@ -596,6 +616,57 @@ impl ExtendedQueryHandler for Backend {
     }
 }
 
+// ----------------------------------------------------------------------
+// COPY FROM STDIN: the client's CopyData / CopyDone / CopyFail
+// ----------------------------------------------------------------------
+
+#[async_trait]
+impl CopyHandler for Backend {
+    async fn on_copy_data<C>(&self, client: &mut C, copy_data: CopyData) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let sess = self.session(client);
+        sess.0.lock().unwrap_or_else(|e| e.into_inner()).copy_in_data(&copy_data.data);
+        Ok(())
+    }
+
+    async fn on_copy_done<C>(&self, client: &mut C, _done: CopyDone) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let sess = self.session(client);
+        let s2 = sess.clone();
+        let result = tokio::task::spawn_blocking(move || s2.0.lock().unwrap_or_else(|e| e.into_inner()).copy_in_done())
+            .await
+            .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
+        match result {
+            Ok(r) => {
+                send_notices(client, &r.notices).await?;
+                let tag = Tag::new(&r.tag);
+                client.send(PgWireBackendMessage::CommandComplete(tag.into())).await?;
+                Ok(())
+            }
+            Err(e) => Err(PgWireError::UserError(Box::new(to_wire_error(e)))),
+        }
+    }
+
+    async fn on_copy_fail<C>(&self, client: &mut C, fail: CopyFail) -> PgWireError
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let sess = self.session(client);
+        let e = sess.0.lock().unwrap_or_else(|e| e.into_inner()).copy_in_fail(&fail.message);
+        PgWireError::UserError(Box::new(to_wire_error(e)))
+    }
+}
+
 struct Factory {
     backend: Arc<Backend>,
 }
@@ -608,6 +679,9 @@ impl PgWireServerHandlers for Factory {
         self.backend.clone()
     }
     fn startup_handler(&self) -> Arc<impl StartupHandler> {
+        self.backend.clone()
+    }
+    fn copy_handler(&self) -> Arc<impl CopyHandler> {
         self.backend.clone()
     }
 }

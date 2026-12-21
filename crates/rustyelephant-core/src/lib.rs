@@ -10,6 +10,7 @@ pub mod datetime;
 pub mod datetime_ops;
 pub mod ast;
 pub mod catalog;
+pub mod copy;
 pub mod engine;
 pub mod error;
 pub mod exec;
@@ -31,6 +32,6 @@ pub mod ri;
 pub mod ruleutils;
 pub mod types;
 
-pub use engine::{Database, ExecResult, Session, TxnEvent, TxnStatus};
+pub use engine::{CopyIo, Database, ExecResult, Session, TxnEvent, TxnStatus};
 pub use error::{PgError, PgResult};
 pub use types::{DataType, Datum};

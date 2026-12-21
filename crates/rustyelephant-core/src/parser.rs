@@ -243,6 +243,7 @@ impl<'a> Parser<'a> {
                 "create" => self.create(),
                 "alter" => self.alter(),
                 "drop" => self.drop(),
+                "copy" => self.copy(),
                 "truncate" => {
                     self.next();
                     self.eat_kw("table");
@@ -1535,6 +1536,225 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(s)
+    }
+
+    /// CopyStmt
+    fn copy(&mut self) -> PgResult<Statement> {
+        self.expect_kw("copy")?;
+        let mut st = CopyStmt {
+            table: None,
+            table_loc: Loc::NONE,
+            query: None,
+            columns: vec![],
+            is_from: false,
+            is_program: false,
+            filename: None,
+            options: vec![],
+            where_clause: None,
+        };
+        if self.eat(&Token::LParen) {
+            // COPY '(' PreparableStmt ')' TO ...
+            if !self.is_kw("select") && !self.is_kw("values") && !self.is_kw("with") && !self.is_kw("table") {
+                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "COPY (INSERT/UPDATE/DELETE ... RETURNING) is not implemented yet"));
+            }
+            st.query = Some(Box::new(self.select_stmt()?));
+            self.expect(&Token::RParen)?;
+            let to_at = self.loc();
+            self.expect_kw("to")?;
+            st.is_program = self.eat_kw("program");
+            st.filename = self.copy_file_name()?;
+            if st.is_program && st.filename.is_none() {
+                return Err(errpos_loc(PgError::new(code::SYNTAX_ERROR, "STDIN/STDOUT not allowed with PROGRAM"), to_at));
+            }
+            self.eat_kw("with");
+            st.options = self.copy_options()?;
+            return Ok(Statement::Copy(Box::new(st)));
+        }
+        let mut opts = Vec::new();
+        if self.is_kw("binary") {
+            let loc = self.loc();
+            self.next();
+            opts.push(CopyOption { name: "format".into(), arg: CopyArg::Str("binary".into()), loc });
+        }
+        st.table_loc = self.loc();
+        st.table = Some(self.qualified_name()?);
+        if self.peek() == &Token::LParen {
+            st.columns = self.paren_ident_list()?;
+        }
+        st.is_from = if self.eat_kw("from") {
+            true
+        } else {
+            self.expect_kw("to")?;
+            false
+        };
+        st.is_program = self.eat_kw("program");
+        let file_at = self.loc();
+        st.filename = self.copy_file_name()?;
+        // copy_delimiter: [USING] DELIMITERS 'x'
+        let delim_at = self.loc();
+        if self.is_kw("delimiters") || (self.is_kw("using") && self.is_kw_at(1, "delimiters")) {
+            self.eat_kw("using");
+            let at = self.loc();
+            self.next();
+            let _ = delim_at;
+            opts.push(CopyOption { name: "delimiter".into(), arg: CopyArg::Str(self.sconst()?), loc: at });
+        }
+        if st.is_program && st.filename.is_none() {
+            return Err(errpos_loc(PgError::new(code::SYNTAX_ERROR, "STDIN/STDOUT not allowed with PROGRAM"), file_at));
+        }
+        self.eat_kw("with");
+        opts.extend(self.copy_options()?);
+        st.options = opts;
+        if self.is_kw("where") {
+            let at = self.loc();
+            self.next();
+            let e = self.expr()?;
+            if !st.is_from {
+                return Err(errpos_loc(PgError::new(code::SYNTAX_ERROR, "WHERE clause not allowed with COPY TO").with_hint("Try the COPY (SELECT ... WHERE ...) TO variant."), at));
+            }
+            st.where_clause = Some(e);
+        }
+        Ok(Statement::Copy(Box::new(st)))
+    }
+
+    /// copy_file_name: Sconst | STDIN | STDOUT
+    fn copy_file_name(&mut self) -> PgResult<Option<String>> {
+        if self.eat_kw("stdin") || self.eat_kw("stdout") {
+            return Ok(None);
+        }
+        Ok(Some(self.sconst()?))
+    }
+
+    fn sconst(&mut self) -> PgResult<String> {
+        match self.peek().clone() {
+            Token::String(s) => {
+                self.next();
+                Ok(s)
+            }
+            _ => Err(self.syntax_error()),
+        }
+    }
+
+    /// copy_options: copy_opt_list | '(' copy_generic_opt_list ')'
+    fn copy_options(&mut self) -> PgResult<Vec<CopyOption>> {
+        let mut out = Vec::new();
+        if self.peek() == &Token::LParen {
+            self.next();
+            loop {
+                let loc = self.loc();
+                let name = self.label()?;
+                // copy_generic_opt_arg
+                let arg = match self.peek().clone() {
+                    Token::Comma | Token::RParen => CopyArg::None,
+                    Token::String(s) => {
+                        self.next();
+                        CopyArg::Str(s)
+                    }
+                    Token::Integer(n) | Token::Float(n) => {
+                        self.next();
+                        CopyArg::Num(n)
+                    }
+                    Token::Op(o) if o == "-" || o == "+" => {
+                        self.next();
+                        match self.next() {
+                            Token::Integer(n) | Token::Float(n) => CopyArg::Num(if o == "-" { format!("-{n}") } else { n }),
+                            _ => return Err(self.syntax_error()),
+                        }
+                    }
+                    Token::Op(o) if o == "*" => {
+                        self.next();
+                        CopyArg::Star
+                    }
+                    Token::LParen => {
+                        self.next();
+                        let mut v = Vec::new();
+                        loop {
+                            match self.next() {
+                                Token::String(s) | Token::Word(s) | Token::QuotedIdent(s) => v.push(s),
+                                _ => return Err(self.syntax_error()),
+                            }
+                            if !self.eat(&Token::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect(&Token::RParen)?;
+                        CopyArg::List(v)
+                    }
+                    Token::Word(w) if w == "true" || w == "on" => {
+                        self.next();
+                        CopyArg::Bool(true)
+                    }
+                    Token::Word(w) if w == "false" || w == "off" => {
+                        self.next();
+                        CopyArg::Bool(false)
+                    }
+                    Token::Word(w) | Token::QuotedIdent(w) => {
+                        self.next();
+                        CopyArg::Str(w)
+                    }
+                    _ => return Err(self.syntax_error()),
+                };
+                out.push(CopyOption { name, arg, loc });
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+            return Ok(out);
+        }
+        // copy_opt_list
+        loop {
+            let loc = self.loc();
+            let o = |name: &str, arg: CopyArg| CopyOption { name: name.into(), arg, loc };
+            if self.eat_kw("binary") {
+                out.push(o("format", CopyArg::Str("binary".into())));
+            } else if self.eat_kw("freeze") {
+                out.push(o("freeze", CopyArg::Bool(true)));
+            } else if self.eat_kw("delimiter") {
+                self.eat_kw("as");
+                out.push(o("delimiter", CopyArg::Str(self.sconst()?)));
+            } else if self.eat_kw("null") {
+                self.eat_kw("as");
+                out.push(o("null", CopyArg::Str(self.sconst()?)));
+            } else if self.eat_kw("csv") {
+                out.push(o("format", CopyArg::Str("csv".into())));
+            } else if self.eat_kw("json") {
+                out.push(o("format", CopyArg::Str("json".into())));
+            } else if self.eat_kw("header") {
+                out.push(o("header", CopyArg::Bool(true)));
+            } else if self.eat_kw("quote") {
+                self.eat_kw("as");
+                out.push(o("quote", CopyArg::Str(self.sconst()?)));
+            } else if self.eat_kw("escape") {
+                self.eat_kw("as");
+                out.push(o("escape", CopyArg::Str(self.sconst()?)));
+            } else if self.eat_kw("encoding") {
+                out.push(o("encoding", CopyArg::Str(self.sconst()?)));
+            } else if self.eat_kw("force") {
+                let name = if self.eat_kw("quote") {
+                    "force_quote"
+                } else if self.eat_kw("not") {
+                    self.expect_kw("null")?;
+                    "force_not_null"
+                } else {
+                    self.expect_kw("null")?;
+                    "force_null"
+                };
+                let arg = if self.eat_op("*") {
+                    CopyArg::Star
+                } else {
+                    let mut v = vec![self.ident()?];
+                    while self.eat(&Token::Comma) {
+                        v.push(self.ident()?);
+                    }
+                    CopyArg::List(v)
+                };
+                out.push(o(name, arg));
+            } else {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     /// window_specification: '(' [existing_window_name] [PARTITION BY

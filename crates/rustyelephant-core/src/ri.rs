@@ -76,7 +76,7 @@ pub fn validate_check(cat: &Catalog, info: &crate::analyze::SessionInfo, t: &Tab
     Ok(())
 }
 
-fn first_sublink(e: &crate::ast::Expr) -> Option<Option<usize>> {
+pub fn first_sublink(e: &crate::ast::Expr) -> Option<Option<usize>> {
     use crate::ast::Expr;
     let mut found = None;
     crate::analyze::walk_expr(e, &mut |x| {

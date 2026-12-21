@@ -89,6 +89,11 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **Subqueries:** in FROM (including column aliases and the alias-less form allowed since PostgreSQL 16), scalar subqueries, IN and EXISTS, including correlated ones.
 - **Expressions:** row constructors (`ROW(1, 'a')`, `(a, b)`) and row comparisons, CASE, CAST and `::`, BETWEEN [SYMMETRIC], IN, LIKE/ILIKE with ESCAPE, SIMILAR TO, the SQL forms of SUBSTRING, POSITION, OVERLAY and TRIM, `VARIADIC` arguments, IS [NOT] DISTINCT FROM, IS TRUE/UNKNOWN, three-valued logic, `E''` and `$$` strings, and `--` and nested `/* */` comments.
 - **Aggregates:** every plain aggregate of pg_aggregate over the supported types (count, sum, avg, min, max, bool_and/or, every, bit_and/or/xor, any_value, string_agg, array_agg, the variance, stddev, regression and correlation aggregates), run by a port of nodeAgg.c through their transition and final functions, with DISTINCT, FILTER and `ORDER BY` inside the call. Aggregate calls are `Aggref` nodes of the parse tree (parse_agg.c), including aggregates of an outer query level (`select (select sum(o.b)) from t o` aggregates the outer query), and subqueries see only the grouped columns of an aggregated outer query.
+- **COPY:** `COPY table [(cols)] FROM / TO STDIN | STDOUT | 'file' | PROGRAM 'cmd'` and `COPY (query) TO`, in the text and CSV formats.
+  - Options: the new and old option syntaxes, with DELIMITER, NULL, DEFAULT, HEADER (true, match or a line count), QUOTE, ESCAPE, FORCE_QUOTE / FORCE_NOT_NULL / FORCE_NULL, ENCODING (UTF8, LATIN1), FREEZE, ON_ERROR ignore / set_null with LOG_VERBOSITY and REJECT_LIMIT, and `COPY FROM ... WHERE`.
+  - Input: parsed as copyfromparse.c does, with newline-style detection, backslash and octal/hex escapes, quoted CSV fields across lines and the `\.` end marker.
+  - Rows: they get their defaults, CHECK, NOT NULL, unique and foreign key checks. Errors carry PostgreSQL's `COPY t, line n[, column c]: "..."` context, including the line-number-only form for rows that PostgreSQL buffers for multi-insert.
+  - Clients: psql's `\copy`, psycopg's `cursor.copy()` and `pg_dump`'s data sections work.
 - **Window functions:** `OVER (...)`, `OVER name` and the `WINDOW` clause (with PARTITION BY, ORDER BY, and windows built on other windows), ROWS, RANGE and GROUPS frames with offset PRECEDING/FOLLOWING and EXCLUDE CURRENT ROW / GROUP / TIES, row_number, rank, dense_rank, percent_rank, cume_dist, ntile, lag, lead, first_value, last_value and nth_value (with PostgreSQL 19's RESPECT/IGNORE NULLS), and every supported aggregate as a window aggregate (with FILTER). RANGE offsets use the btree `in_range` rules for integers, floats, numeric, date, time, timestamp, timestamptz and interval. Window functions work in grouped queries (`rank() over (order by sum(x))`), and give PostgreSQL's errors in every clause that forbids them.
 - **Functions:** about 45 built-ins, covering string, math and session functions plus `pg_typeof`.
 - **Types:** bool, int2/4/8, float4/8, **numeric** (arbitrary precision with PostgreSQL's scale rules, `select_div_scale`, NaN/±Infinity and `numeric(p,s)`), text, `varchar(n)` and `char(n)`, `bit(n)` and `bit varying(n)` (with `B''`/`X''` constants, the bitwise operators and functions), plus date/time types (below). Unknown-literal and parameter type resolution work as in PostgreSQL.
@@ -254,7 +259,7 @@ the float aggregates and seeded `random()`; `numerics.sql` covers numeric
 input, typmods, the numeric functions, the integer and numeric statistics
 aggregates and the hash functions; `aggregates.sql` covers the aggregates, their NULL, NaN and infinity rules and the input
 order ordered aggregates impose; `ruleutils.sql` covers how pg_get_expr, information_schema and psql show column defaults;
-`constraints.sql` covers CHECK and FOREIGN KEY constraints: naming, enforcement, every referential action, MATCH FULL, deferral and SET CONSTRAINTS, ALTER TABLE, DROP/TRUNCATE dependencies, psql's \d and the catalogs; `windows.sql` covers the window functions, every frame mode and bound, RANGE offsets over each in_range type, IGNORE NULLS, window clauses and their errors; `formatting.sql` runs the to_char/to_number
+`constraints.sql` covers CHECK and FOREIGN KEY constraints: naming, enforcement, every referential action, MATCH FULL, deferral and SET CONSTRAINTS, ALTER TABLE, DROP/TRUNCATE dependencies, psql's \d and the catalogs; `copy.sql` covers COPY in both directions: formats, every option and its errors, headers, ON_ERROR, files, programs, `\copy`, transactions and the error contexts; `windows.sql` covers the window functions, every frame mode and bound, RANGE offsets over each in_range type, IGNORE NULLS, window clauses and their errors; `formatting.sql` runs the to_char/to_number
 queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their
@@ -274,7 +279,9 @@ covers parameters, binary results (including dates, timestamps and intervals), p
 exceptions and transaction status. The reflection check (29 cases) covers psycopg's
 `TypeInfo` lookups, `reg*` and array parameters, binary arrays, hand-written
 catalog queries, and SQLAlchemy 2's inspector (tables, columns with
-defaults, primary keys, indexes, unique constraints) plus an ORM round trip. The constraint check compares SQLAlchemy's reflection of foreign keys and
+defaults, primary keys, indexes, unique constraints) plus an ORM round trip. The copy check runs psycopg's COPY API (write_row, raw writes,
+reading rows, a failed COPY, COPY inside a rolled-back transaction).
+The constraint check compares SQLAlchemy's reflection of foreign keys and
 CHECK constraints. The window check runs window queries with bound
 frame offsets and lag defaults over the extended protocol, in text and binary.
 
@@ -288,7 +295,7 @@ frame offsets and lag defaults over the extended protocol, in text and binary.
   - DEFERRABLE UNIQUE and PRIMARY KEY constraints, EXCLUDE constraints, temporal (PERIOD) foreign keys and `ALTER CONSTRAINT`
   - session-local temporary tables (`CREATE TEMP TABLE` creates an ordinary table that outlives the session)
   - set-returning functions nested inside select-list expressions, LATERAL
-  - views, sequences as standalone objects, COPY; data-modifying statements in WITH, SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference)
+  - views, sequences as standalone objects, COPY's BINARY and JSON formats; data-modifying statements in WITH, SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference)
   - record input, named composite types, and rows compared with subqueries
   - password authentication
 - **UPDATE and unique keys:** an UPDATE that changes several primary or unique keys succeeds whenever the result is unique (as the SQL standard says), while PostgreSQL checks each row as it goes and fails `UPDATE t SET id = id + 1` when the next key still exists.

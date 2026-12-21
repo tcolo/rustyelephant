@@ -152,6 +152,17 @@ pub struct ExecResult {
     /// (severity, message): NOTICE / WARNING
     pub notices: Vec<(&'static str, String)>,
     pub txn_event: Option<TxnEvent>,
+    /// COPY FROM STDIN / TO STDOUT
+    pub copy: Option<CopyIo>,
+}
+
+/// The client side of a COPY
+#[derive(Debug, Clone, PartialEq)]
+pub enum CopyIo {
+    /// the client sends the data next (copy_in_data, copy_in_done)
+    In { columns: usize },
+    /// the data, one line per message
+    Out { columns: usize, data: Vec<Vec<u8>> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -169,7 +180,7 @@ pub enum TxnStatus {
 
 impl ExecResult {
     fn command(tag: impl Into<String>) -> Self {
-        ExecResult { columns: None, rows: vec![], tag: tag.into(), notices: vec![], txn_event: None }
+        ExecResult { columns: None, rows: vec![], tag: tag.into(), notices: vec![], txn_event: None, copy: None }
     }
     fn with_notice(mut self, n: impl Into<String>) -> Self {
         self.notices.push(("NOTICE", n.into()));
@@ -208,6 +219,9 @@ pub struct Session {
     ri: crate::ri::RiState,
     /// the statement runs in its own transaction
     autocommit_stmt: bool,
+    /// a COPY FROM STDIN waiting for its data
+    pending_copy: Option<Box<CopyStmt>>,
+    copy_buf: Vec<u8>,
 }
 
 impl Drop for Session {
@@ -247,10 +261,16 @@ fn default_settings() -> BTreeMap<String, String> {
 }
 
 /// Rows for the executor: scans go to storage under the transaction's snapshot.
-struct TxnRows<'a> {
+pub(crate) struct TxnRows<'a> {
     storage: &'a Storage,
     txn: &'a Txn,
     catalog: &'a Catalog,
+}
+
+impl<'a> TxnRows<'a> {
+    pub(crate) fn new(storage: &'a Storage, txn: &'a Txn, catalog: &'a Catalog) -> Self {
+        TxnRows { storage, txn, catalog }
+    }
 }
 
 impl RowSource for TxnRows<'_> {
@@ -297,7 +317,7 @@ impl Session {
         let mut settings = default_settings();
         settings.insert("timezone".into(), tz.name().to_string());
         let info = SessionInfo { user: user.to_string(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default() };
-        Session { db, txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false }
+        Session { db, txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, pending_copy: None, copy_buf: Vec::new() }
     }
 
     /// Date/time context for this session (time zone, transaction start).
@@ -356,15 +376,22 @@ impl Session {
                 res.notices = std::mem::take(&mut scan_notices);
             }
             let failed = r.is_err();
+            // the client sends a COPY's data before anything else runs
+            let copy_in = matches!(&r, Ok(res) if matches!(res.copy, Some(CopyIo::In { .. })));
             out.push(r);
-            if failed {
+            if failed || copy_in {
                 break;
             }
         }
         if implicit && self.txn.as_ref().is_some_and(|t| t.implicit) {
             let t = self.txn.take().unwrap();
             if t.failed {
+                self.ri.reset();
                 let _ = self.db.storage.abort(t.txn);
+            } else if let Err(e) = self.run_deferred(&t.txn) {
+                self.ri.reset();
+                let _ = self.db.storage.abort(t.txn);
+                out.push(Err(e));
             } else if let Err(e) = self.db.storage.commit(t.txn) {
                 out.push(Err(e));
             }
@@ -643,6 +670,30 @@ impl Session {
         }
     }
 
+    /// CopyGetData(): data of the COPY FROM STDIN in progress
+    pub fn copy_in_data(&mut self, bytes: &[u8]) {
+        if self.pending_copy.is_some() {
+            self.copy_buf.extend_from_slice(bytes);
+        }
+    }
+
+    /// The client's CopyDone: load the data, as the COPY statement
+    pub fn copy_in_done(&mut self) -> PgResult<ExecResult> {
+        let Some(stmt) = self.pending_copy.take() else {
+            return pg_err!("08P01", "unexpected message type 0x63 during COPY from stdin");
+        };
+        let data = std::mem::take(&mut self.copy_buf);
+        self.execute_stmt(&Statement::CopyFromData { stmt, data }, &[], &[])
+    }
+
+    /// The client's CopyFail
+    pub fn copy_in_fail(&mut self, msg: &str) -> PgError {
+        self.pending_copy = None;
+        self.copy_buf.clear();
+        self.mark_failed();
+        PgError::new("57014", format!("COPY from stdin failed: {msg}"))
+    }
+
     /// The deferred RI checks, at the end of the transaction
     fn run_deferred(&mut self, txn: &Txn) -> PgResult<()> {
         if self.ri.deferred.is_empty() {
@@ -674,6 +725,7 @@ impl Session {
                     tag: format!("EXPLAIN {n}"),
                     notices: vec![],
                     txn_event: None,
+                    copy: None,
                 })
             }
             Statement::Select(s) => {
@@ -683,8 +735,67 @@ impl Session {
                 let ctx = ExecCtx::new(&cat, &src, params, &info);
                 let rows = exec_query(&q, &ctx, None)?;
                 let tag = format!("SELECT {}", rows.len());
-                Ok(ExecResult { columns: Some(q.columns), rows, tag, notices: vec![], txn_event: None })
+                Ok(ExecResult { columns: Some(q.columns), rows, tag, notices: vec![], txn_event: None, copy: None })
             }
+            Statement::Copy(st) => {
+                let o = crate::copy::process_options(&st.options, st.is_from)?;
+                if !st.is_from {
+                    let (names, rows, cols) = crate::copy::copy_to_rows(storage, txn, &cat, &info, st, params, &ps)?;
+                    let t = st.table.as_ref().and_then(|n| cat.tables.get(n));
+                    let cols = cols.unwrap_or_else(|| (0..names.len()).collect());
+                    let fq = crate::copy::force_quote_flags(&o, t, &names, &cols)?;
+                    let lines = crate::copy::copy_to_lines(&o, &names, &rows, &fq)?;
+                    let n = rows.len();
+                    return match &st.filename {
+                        None => {
+                            let mut r = ExecResult::command(format!("COPY {n}"));
+                            r.copy = Some(CopyIo::Out { columns: names.len(), data: lines });
+                            Ok(r)
+                        }
+                        Some(f) if st.is_program => {
+                            program_write(f, &lines.concat())?;
+                            Ok(ExecResult::command(format!("COPY {n}")))
+                        }
+                        Some(f) => {
+                            if !f.starts_with('/') {
+                                return pg_err!("42602", "relative path not allowed for COPY to file");
+                            }
+                            let bytes: Vec<u8> = lines.concat();
+                            std::fs::write(f, bytes).map_err(|e| file_error(&e, format!("could not open file \"{f}\" for writing"), "COPY TO instructs the PostgreSQL server process to write a file. You may want a client-side facility such as psql's \\copy."))?;
+                            Ok(ExecResult::command(format!("COPY {n}")))
+                        }
+                    };
+                }
+                // COPY FROM: the table, columns and WHERE first
+                let name = st.table.as_ref().unwrap();
+                let t = cat.tables.get(name).ok_or_else(|| cat.missing(name))?;
+                crate::copy::attnums(t, &st.columns)?;
+                if let Some(w) = &st.where_clause {
+                    crate::copy::bind_where(&cat, &info, t, w)?;
+                }
+                if o.format == crate::copy::Format::Binary {
+                    return pg_err!(code::FEATURE_NOT_SUPPORTED, "COPY BINARY is not implemented yet");
+                }
+                match &st.filename {
+                    None => {
+                        let ncols = crate::copy::attnums(t, &st.columns)?.len();
+                        self.pending_copy = Some(st.clone());
+                        self.copy_buf.clear();
+                        let mut r = ExecResult::command("COPY");
+                        r.copy = Some(CopyIo::In { columns: ncols });
+                        Ok(r)
+                    }
+                    Some(f) if st.is_program => {
+                        let data = program_read(f)?;
+                        copy_from(storage, txn, &cat, &info, st, &data, &mut self.ri)
+                    }
+                    Some(f) => {
+                        let data = std::fs::read(f).map_err(|e| file_error(&e, format!("could not open file \"{f}\" for reading"), "COPY FROM instructs the PostgreSQL server process to read a file. You may want a client-side facility such as psql's \\copy."))?;
+                        copy_from(storage, txn, &cat, &info, st, &data, &mut self.ri)
+                    }
+                }
+            }
+            Statement::CopyFromData { stmt, data } => copy_from(storage, txn, &cat, &info, stmt, data, &mut self.ri),
             Statement::Insert(i) => insert(storage, txn, &cat, &info, i, params, param_types, &mut self.ri),
             Statement::Update(u) => update(storage, txn, &cat, &info, u, params, param_types, &ps, &mut self.ri),
             Statement::Delete(d) => delete(storage, txn, &cat, &info, d, params, param_types, &ps, &mut self.ri),
@@ -954,6 +1065,7 @@ impl Session {
                     tag: "SHOW".into(),
                     notices: vec![],
                     txn_event: None,
+                    copy: None,
                 })
             }
             Statement::Begin
@@ -1695,7 +1807,7 @@ fn returning_result(
         }
         out.push(o);
     }
-    Ok(ExecResult { columns: Some(cols), rows: out, tag, notices: vec![], txn_event: None })
+    Ok(ExecResult { columns: Some(cols), rows: out, tag, notices: vec![], txn_event: None, copy: None })
 }
 
 fn lookup<'c>(cat: &'c Catalog, name: &str) -> PgResult<&'c Table> {
@@ -1948,6 +2060,197 @@ pub(crate) fn write_update(storage: &Storage, txn: &mut Txn, t: &Table, changes:
         add_index_entries(storage, txn, t, &key, &row, None)?;
     }
     Ok(done)
+}
+
+/// contain_volatile_functions() of a column's default: serial's nextval(),
+/// or a volatile function
+fn default_is_volatile(c: &crate::catalog::Column) -> bool {
+    if c.serial {
+        return true;
+    }
+    let Some(d) = &c.default else { return false };
+    let mut v = false;
+    crate::analyze::walk_expr(d, &mut |x| {
+        if let Expr::Func { name, .. } = x {
+            let n = name.strip_prefix("pg_catalog.").unwrap_or(name);
+            if crate::pgcat::procs_named(n).iter().any(|p| p.volatile == 'v') {
+                v = true;
+            }
+        }
+    });
+    v
+}
+
+/// errcode_for_file_access() and %m, with the hint for missing or
+/// unreadable files
+fn file_error(e: &std::io::Error, what: String, hint: &str) -> PgError {
+    let (code, hinted) = match e.kind() {
+        std::io::ErrorKind::NotFound => ("58P01", true),
+        std::io::ErrorKind::PermissionDenied => ("42501", true),
+        _ => ("58030", false),
+    };
+    let err = PgError::new(code, format!("{what}: {}", io_message(e)));
+    if hinted { err.with_hint(hint) } else { err }
+}
+
+/// wait_result_to_str()
+fn wait_result(status: std::process::ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    match (status.code(), status.signal()) {
+        (Some(c), _) => format!("child process exited with exit code {c}"),
+        (None, Some(sig)) => format!("child process was terminated by signal {sig}"),
+        _ => "child process exited with unrecognized status".into(),
+    }
+}
+
+/// COPY ... TO PROGRAM: the data goes to the command's standard input
+fn program_write(cmd: &str, data: &[u8]) -> PgResult<()> {
+    use std::io::Write;
+    let mut child = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(cmd)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| PgError::new("58030", format!("could not execute command \"{cmd}\": {}", io_message(&e))))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(data);
+    }
+    let status = child.wait().map_err(|e| PgError::new("58030", format!("could not close pipe to external command: {}", io_message(&e))))?;
+    if !status.success() {
+        return Err(PgError::new("38000", format!("program \"{cmd}\" failed")).with_detail(wait_result(status)));
+    }
+    Ok(())
+}
+
+/// COPY ... FROM PROGRAM: the command's standard output
+fn program_read(cmd: &str) -> PgResult<Vec<u8>> {
+    let out = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(cmd)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| PgError::new("58030", format!("could not execute command \"{cmd}\": {}", io_message(&e))))?;
+    if !out.status.success() {
+        return Err(PgError::new("38000", format!("program \"{cmd}\" failed")).with_detail(wait_result(out.status)));
+    }
+    Ok(out.stdout)
+}
+
+/// strerror() for file errors
+fn io_message(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => "No such file or directory".into(),
+        std::io::ErrorKind::PermissionDenied => "Permission denied".into(),
+        _ => {
+            let s = e.to_string();
+            s.split(" (os error").next().unwrap_or(&s).to_string()
+        }
+    }
+}
+
+/// CopyFrom(): parse the data, then build, check and insert each row;
+/// errors name the line (CopyFromErrorCallback)
+fn copy_from(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, st: &CopyStmt, data: &[u8], ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
+    let name = st.table.as_ref().unwrap();
+    let t = cat.tables.get(name).ok_or_else(|| cat.missing(name))?;
+    let o = crate::copy::process_options(&st.options, true)?;
+    let cols = crate::copy::attnums(t, &st.columns)?;
+    let mut notices = Vec::new();
+    let (rows, _) = crate::copy::parse_rows(data, &o, t, &cols, cat, info, &mut notices)?;
+    let where_e = match &st.where_clause {
+        Some(w) => Some(crate::copy::bind_where(cat, info, t, w)?),
+        None => None,
+    };
+    let checks = crate::ri::compile_checks(cat, info, t)?;
+    // CopyFrom() buffers rows for table_multi_insert() unless a default it
+    // fills in is volatile; index (unique) errors of buffered rows come
+    // when the buffer is flushed, and name only the line number
+    let volatile_defaults = (0..t.columns.len()).any(|c| !cols.contains(&c) && default_is_volatile(&t.columns[c]));
+    let multi = !volatile_defaults;
+    let mut inserted: Vec<Row> = Vec::new();
+    let mut buffer: Vec<(u64, Row)> = Vec::new();
+    let mut buffered_bytes = 0usize;
+    let flush = |storage: &Storage, txn: &mut Txn, buffer: &mut Vec<(u64, Row)>, inserted: &mut Vec<Row>| -> PgResult<()> {
+        for (lineno, row) in buffer.drain(..) {
+            let r = (|| -> PgResult<()> {
+                check_secondary_unique(storage, txn, t, &BTreeSet::new(), std::slice::from_ref(&row))?;
+                let key = tree_key(storage, t, &row);
+                if storage.write(txn, t.oid, key.clone(), WriteMode::Insert, Some(row.clone()))? == Write::Duplicate {
+                    let pk = t.unique.iter().find(|u| u.primary).unwrap();
+                    return Err(unique_violation(t, pk, &row));
+                }
+                add_index_entries(storage, txn, t, &key, &row, None)
+            })();
+            match r {
+                Ok(()) => inserted.push(row),
+                Err(e) if e.sqlstate == WAIT_SQLSTATE => return Err(e),
+                Err(e) => return Err(crate::copy::add_context(e, format!("COPY {}, line {lineno}", t.name))),
+            }
+        }
+        Ok(())
+    };
+    for pr in &rows {
+        let r = (|| -> PgResult<Option<Row>> {
+            let mut row: Row = vec![Datum::Null; t.columns.len()];
+            let mut provided = vec![false; t.columns.len()];
+            for (k, &c) in cols.iter().enumerate() {
+                if pr.defaults[k] {
+                    continue;
+                }
+                row[c] = pr.values[k].clone().unwrap_or(Datum::Null);
+                provided[c] = true;
+            }
+            for serial_pass in [false, true] {
+                for ci in 0..t.columns.len() {
+                    if !provided[ci] && t.columns[ci].serial == serial_pass {
+                        row[ci] = eval_default(storage, t, ci, info)?;
+                    }
+                }
+            }
+            {
+                let src = TxnRows { storage, txn, catalog: cat };
+                let ctx = ExecCtx::new(cat, &src, &[], info);
+                if let Some(w) = &where_e
+                    && !crate::copy::where_passes(w, &row, &ctx)? {
+                        return Ok(None);
+                    }
+                check_not_null(t, &row)?;
+                crate::ri::check_row(t, &checks, &row, &ctx)?;
+            }
+            if multi {
+                return Ok(Some(row));
+            }
+            check_secondary_unique(storage, txn, t, &BTreeSet::new(), std::slice::from_ref(&row))?;
+            let key = tree_key(storage, t, &row);
+            if storage.write(txn, t.oid, key.clone(), WriteMode::Insert, Some(row.clone()))? == Write::Duplicate {
+                let pk = t.unique.iter().find(|u| u.primary).unwrap();
+                return Err(unique_violation(t, pk, &row));
+            }
+            add_index_entries(storage, txn, t, &key, &row, None)?;
+            Ok(Some(row))
+        })();
+        match r {
+            Ok(Some(row)) if multi => {
+                buffered_bytes += pr.line.len() + 24;
+                buffer.push((pr.lineno, row));
+                // MAX_BUFFERED_TUPLES / MAX_BUFFERED_BYTES
+                if buffer.len() >= 1000 || buffered_bytes >= 65535 {
+                    flush(storage, txn, &mut buffer, &mut inserted)?;
+                    buffered_bytes = 0;
+                }
+            }
+            Ok(Some(row)) => inserted.push(row),
+            Ok(None) => {}
+            Err(e) if e.sqlstate == WAIT_SQLSTATE => return Err(e),
+            Err(e) => return Err(crate::copy::add_context(e, crate::copy::row_context(t, pr))),
+        }
+    }
+    flush(storage, txn, &mut buffer, &mut inserted)?;
+    let n = inserted.len();
+    crate::ri::after_statement(&mut crate::ri::RiCtx::new(storage, txn, cat, info, ri), t, inserted.into_iter().map(crate::ri::Event::Insert).collect())?;
+    let mut r = ExecResult::command(format!("COPY {n}"));
+    r.notices = notices;
+    Ok(r)
 }
 
 /// ExecDelete()'s writes: the rows actually deleted
