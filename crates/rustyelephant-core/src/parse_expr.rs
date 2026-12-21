@@ -50,6 +50,15 @@ pub trait ParseState {
     /// below the aggregation, where aggregates cannot nest
     fn begin_aggregate(&mut self) -> PgResult<()>;
     fn end_aggregate(&mut self);
+    /// transformWindowFuncCall()'s ParseExprKind check
+    fn begin_window(&mut self) -> PgResult<()> {
+        pg_err!("42P20", "window functions are not allowed in DEFAULT expressions")
+    }
+    /// transformWindowFuncCall(): the window definition (p_windowdefs
+    /// index) an OVER clause names or matches
+    fn window_ref(&mut self, _w: &ast::WindowSpec) -> PgResult<usize> {
+        Err(unsupported("a window function"))
+    }
     /// the query level an aggregate over these expressions belongs to
     fn aggregate_level(&mut self, _exprs: &[&Expr]) -> usize {
         0
@@ -389,6 +398,7 @@ impl Transformer<'_> {
                 }
                 self.transform_func(e, name, args, *sql_syntax)
             }
+            Expr::Over { func, window, ignore_nulls } => self.transform_window_call(func, window.as_deref(), *ignore_nulls),
             Expr::Array(items, _) => self.transform_array(items, 0, 0, -1),
             Expr::Collate { expr, collation, .. } => {
                 let arg = self.transform_expr(expr)?;
@@ -501,6 +511,15 @@ impl Transformer<'_> {
             // check_agg_arguments(): no aggregate inside an aggregate
             let nested = |e: &Expr| errpos(PgError::new(code::GROUPING_ERROR, "aggregate function calls cannot be nested"), first_agg_location(e));
             let mut nodes = Vec::new();
+            for a in args.iter().chain(order_by.iter().map(|o| &o.expr)) {
+                if crate::analyze::contains_window(a) {
+                    return Err(errpos(PgError::new(code::GROUPING_ERROR, "aggregate function calls cannot contain window function calls"), crate::analyze::first_window_location(a)));
+                }
+            }
+            if let Some(f) = filter
+                && crate::analyze::contains_window(f) {
+                    return Err(errpos(PgError::new("42P20", "window functions are not allowed in FILTER"), crate::analyze::first_window_location(f)));
+                }
             for a in args {
                 if contains_agg(a) {
                     return Err(nested(a));
@@ -545,6 +564,93 @@ impl Transformer<'_> {
         let mut declared = m.true_typeids.clone();
         let ret = pgcat::parse_coerce::enforce_generic_type_consistency(&oids, &mut declared, m.proc.ret, false)?;
         Ok(Node::Aggref { aggfnoid: m.proc.oid, name: name.to_string(), args: nodes, order, distinct, filter, declared, ret })
+    }
+
+    /// ParseFuncOrColumn() for a call with OVER (or RESPECT/IGNORE NULLS)
+    /// and transformWindowFuncCall()
+    fn transform_window_call(&mut self, func: &Expr, window: Option<&ast::WindowSpec>, ignore_nulls: Option<bool>) -> PgResult<Node> {
+        use crate::analyze::{contains_agg, contains_window, errpos, first_agg_location, first_window_location};
+        use pgcat::parse_func::{FuncDetail, func_get_detail, func_lookup_error};
+        let Expr::Func { name, args, star, distinct, filter, order_by, loc, .. } = func else {
+            return Err(unsupported("OVER on this expression"));
+        };
+        let at = loc.get();
+        let fname = name.strip_prefix("pg_catalog.").unwrap_or(name);
+        let procs = pgcat::procs_named(fname);
+        if !procs.is_empty() && !procs.iter().any(|p| p.kind == 'w' || p.kind == 'a') {
+            // a plain function: its own errors first, then the OVER one
+            if *star || *distinct || filter.is_some() || !order_by.is_empty() {
+                return self.ps.fallback(func);
+            }
+            self.transform_expr(func)?;
+            let msg = if window.is_some() {
+                format!("OVER specified, but {fname} is not a window function nor an aggregate function")
+            } else {
+                format!("RESPECT/IGNORE NULLS specified, but {fname} is not a window function")
+            };
+            return Err(errpos(PgError::new(code::WRONG_OBJECT_TYPE, msg), at));
+        }
+        let mut nodes = Vec::new();
+        for a in args {
+            if matches!(a, Expr::Variadic(_)) {
+                return pg_err!(code::FEATURE_NOT_SUPPORTED, "VARIADIC in window function calls is not implemented yet");
+            }
+            nodes.push(self.transform_expr(a)?);
+        }
+        // EXPR_KIND_FILTER
+        let filter_node = match filter {
+            Some(f) if contains_agg(f) => return Err(errpos(PgError::new(code::GROUPING_ERROR, "aggregate functions are not allowed in FILTER"), first_agg_location(f))),
+            Some(f) if contains_window(f) => return Err(errpos(PgError::new("42P20", "window functions are not allowed in FILTER"), first_window_location(f))),
+            Some(f) => {
+                let n = self.transform_expr(f)?;
+                Some(Box::new(self.coerce_to_boolean(n, "FILTER", f.location())?))
+            }
+            None => None,
+        };
+        let oids: Vec<u32> = nodes.iter().map(expr_type).collect();
+        let m = match func_get_detail(fname, &oids, false, true, true)? {
+            FuncDetail::Found(m) if m.proc.kind == 'w' || m.proc.kind == 'a' => m,
+            d => return Err(func_lookup_error(fname, &oids, &d)),
+        };
+        let winagg = m.proc.kind == 'a';
+        let werr = |c: &'static str, m: String| Err(errpos(PgError::new(c, m), at));
+        if winagg && ignore_nulls.is_some() {
+            return werr(code::WRONG_OBJECT_TYPE, "aggregate functions do not accept RESPECT/IGNORE NULLS".into());
+        }
+        let Some(window) = window else {
+            return werr(code::WRONG_OBJECT_TYPE, format!("window function {fname} requires an OVER clause"));
+        };
+        if *distinct {
+            return werr(code::FEATURE_NOT_SUPPORTED, "DISTINCT is not implemented for window functions".into());
+        }
+        if winagg && nodes.is_empty() && !*star {
+            return werr(code::WRONG_OBJECT_TYPE, format!("{fname}(*) must be used to call a parameterless aggregate function"));
+        }
+        if !order_by.is_empty() {
+            return werr(code::FEATURE_NOT_SUPPORTED, "aggregate ORDER BY is not implemented for window functions".into());
+        }
+        if !winagg && filter.is_some() {
+            return werr(code::FEATURE_NOT_SUPPORTED, "FILTER is not implemented for non-aggregate window functions".into());
+        }
+        // transformWindowFuncCall()
+        if let Some(inner) = args.iter().find(|a| contains_window(a)) {
+            return Err(errpos(PgError::new("42P20", "window function calls cannot be nested"), first_window_location(inner)));
+        }
+        self.ps.begin_window().map_err(|e| errpos(e, at))?;
+        let winref = self.ps.window_ref(window)?;
+        let mut declared = m.true_typeids.clone();
+        let ret = pgcat::parse_coerce::enforce_generic_type_consistency(&oids, &mut declared, m.proc.ret, false)?;
+        Ok(Node::WindowFunc {
+            winfnoid: m.proc.oid,
+            name: fname.to_string(),
+            args: nodes,
+            filter: filter_node,
+            winref,
+            winagg,
+            ignore_nulls,
+            declared,
+            ret,
+        })
     }
 
     /// make_const()

@@ -1226,7 +1226,139 @@ impl<'a> Parser<'a> {
         if self.eat_kw("having") {
             s.having = Some(self.expr()?);
         }
+        // window_clause: WINDOW name AS (...), ...
+        if self.eat_kw("window") {
+            loop {
+                let name = self.ident()?;
+                self.expect_kw("as")?;
+                let mut w = self.window_specification()?;
+                w.name = Some(name);
+                s.window.push(w);
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+        }
         Ok(s)
+    }
+
+    /// window_specification: '(' [existing_window_name] [PARTITION BY
+    /// expr_list] [ORDER BY sortby_list] [frame_clause] ')'
+    fn window_specification(&mut self) -> PgResult<WindowSpec> {
+        let loc = self.loc();
+        self.expect(&Token::LParen)?;
+        // opt_existing_window_name: a ColId other than PARTITION, RANGE,
+        // ROWS and GROUPS (which resolve the conflict towards no name)
+        let refname = match self.peek() {
+            Token::Word(w) if !["partition", "range", "rows", "groups"].contains(&w.as_str()) && !RESERVED.contains(&w.as_str()) => Some(self.ident()?),
+            Token::QuotedIdent(_) => Some(self.ident()?),
+            _ => None,
+        };
+        let mut partition_by = Vec::new();
+        if self.is_kw("partition") && self.is_kw_at(1, "by") {
+            self.next();
+            self.next();
+            partition_by = self.expr_list()?;
+        }
+        let order_by = if self.is_kw("order") && self.is_kw_at(1, "by") {
+            self.next();
+            self.next();
+            self.order_list()?
+        } else {
+            vec![]
+        };
+        let mode = if self.eat_kw("range") {
+            Some(FrameMode::Range)
+        } else if self.eat_kw("rows") {
+            Some(FrameMode::Rows)
+        } else if self.eat_kw("groups") {
+            Some(FrameMode::Groups)
+        } else {
+            None
+        };
+        let frame = match mode {
+            None => None,
+            Some(mode) => {
+                let werr = |m: &str, at: Loc| errpos_loc(PgError::new("42P20", m), at);
+                let (start, end, between) = if self.eat_kw("between") {
+                    let l1 = self.loc();
+                    let s = self.frame_bound()?;
+                    self.expect_kw("and")?;
+                    let l2 = self.loc();
+                    let e = self.frame_bound()?;
+                    use FrameBound as B;
+                    if matches!(s, B::UnboundedFollowing) {
+                        return Err(werr("frame start cannot be UNBOUNDED FOLLOWING", l1));
+                    }
+                    if matches!(e, B::UnboundedPreceding) {
+                        return Err(werr("frame end cannot be UNBOUNDED PRECEDING", l2));
+                    }
+                    if matches!(s, B::CurrentRow) && matches!(e, B::Preceding(_)) {
+                        return Err(werr("frame starting from current row cannot have preceding rows", l2));
+                    }
+                    if matches!(s, B::Following(_)) && matches!(e, B::Preceding(_) | B::CurrentRow) {
+                        return Err(werr("frame starting from following row cannot have preceding rows", l2));
+                    }
+                    (s, e, true)
+                } else {
+                    let l1 = self.loc();
+                    let s = self.frame_bound()?;
+                    if matches!(s, FrameBound::UnboundedFollowing) {
+                        return Err(werr("frame start cannot be UNBOUNDED FOLLOWING", l1));
+                    }
+                    if matches!(s, FrameBound::Following(_)) {
+                        return Err(werr("frame starting from following row cannot end with current row", l1));
+                    }
+                    (s, FrameBound::CurrentRow, false)
+                };
+                // opt_window_exclusion_clause
+                let exclude = if self.eat_kw("exclude") {
+                    if self.eat_kw("current") {
+                        self.expect_kw("row")?;
+                        FrameExclude::CurrentRow
+                    } else if self.eat_kw("group") {
+                        FrameExclude::Group
+                    } else if self.eat_kw("ties") {
+                        FrameExclude::Ties
+                    } else {
+                        self.expect_kw("no")?;
+                        self.expect_kw("others")?;
+                        FrameExclude::NoOthers
+                    }
+                } else {
+                    FrameExclude::NoOthers
+                };
+                Some(WindowFrame { mode, start, end, between, exclude })
+            }
+        };
+        self.expect(&Token::RParen)?;
+        Ok(WindowSpec { name: None, refname, partition_by, order_by, frame, loc })
+    }
+
+    /// frame_bound
+    fn frame_bound(&mut self) -> PgResult<FrameBound> {
+        if self.is_kw("unbounded") && (self.is_kw_at(1, "preceding") || self.is_kw_at(1, "following")) {
+            self.next();
+            return Ok(if self.eat_kw("preceding") {
+                FrameBound::UnboundedPreceding
+            } else {
+                self.next();
+                FrameBound::UnboundedFollowing
+            });
+        }
+        if self.is_kw("current") && self.is_kw_at(1, "row") {
+            self.next();
+            self.next();
+            return Ok(FrameBound::CurrentRow);
+        }
+        let e = self.expr()?;
+        if self.eat_kw("preceding") {
+            Ok(FrameBound::Preceding(Box::new(e)))
+        } else if self.eat_kw("following") {
+            Ok(FrameBound::Following(Box::new(e)))
+        } else {
+            Err(self.syntax_error())
+        }
     }
 
     /// sortby_list: expr [ASC|DESC] [NULLS FIRST|LAST], ...
@@ -2146,7 +2278,8 @@ impl<'a> Parser<'a> {
         if self.eat_op("*") {
             self.expect(&Token::RParen)?;
             let filter = self.opt_filter()?;
-            return Ok(Expr::Func { name, args: vec![], star: true, distinct: false, filter, order_by: vec![], sql_syntax: false, loc: at });
+            let f = Expr::Func { name, args: vec![], star: true, distinct: false, filter, order_by: vec![], sql_syntax: false, loc: at };
+            return self.func_over(f);
         }
         let distinct = self.eat_kw("distinct");
         if !distinct {
@@ -2175,10 +2308,38 @@ impl<'a> Parser<'a> {
         };
         self.expect(&Token::RParen)?;
         let filter = self.opt_filter()?;
-        if self.is_kw("over") || self.is_kw("within") {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "window functions are not implemented yet"));
+        if self.is_kw("within") {
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "WITHIN GROUP is not implemented yet"));
         }
-        Ok(Expr::Func { name, args, star: false, distinct, filter, order_by, sql_syntax: false, loc: at })
+        let f = Expr::Func { name, args, star: false, distinct, filter, order_by, sql_syntax: false, loc: at };
+        self.func_over(f)
+    }
+
+    /// null_treatment over_clause after a func_application
+    fn func_over(&mut self, f: Expr) -> PgResult<Expr> {
+        let ignore_nulls = if (self.is_kw("ignore") || self.is_kw("respect")) && self.is_kw_at(1, "nulls") {
+            let ignore = self.is_kw("ignore");
+            self.next();
+            self.next();
+            Some(ignore)
+        } else {
+            None
+        };
+        let window = if self.eat_kw("over") {
+            if self.peek() == &Token::LParen {
+                Some(Box::new(self.window_specification()?))
+            } else {
+                let loc = self.loc();
+                let name = self.ident()?;
+                Some(Box::new(WindowSpec { name: Some(name), refname: None, partition_by: vec![], order_by: vec![], frame: None, loc }))
+            }
+        } else {
+            None
+        };
+        if window.is_none() && ignore_nulls.is_none() {
+            return Ok(f);
+        }
+        Ok(Expr::Over { func: Box::new(f), window, ignore_nulls })
     }
 
     /// filter_clause: FILTER (WHERE a_expr)
@@ -2281,6 +2442,7 @@ fn empty_select() -> SelectStmt {
         set_op: None,
         with: None,
         into: None,
+        window: vec![],
     }
 }
 
@@ -2430,4 +2592,10 @@ fn unicode_form(t: &Token) -> Option<&'static str> {
         },
         _ => None,
     }
+}
+
+/// parser_errposition() at a token
+fn errpos_loc(mut e: PgError, at: Loc) -> PgError {
+    e.position = at.get().map(|l| l + 1);
+    e
 }

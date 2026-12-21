@@ -59,6 +59,106 @@ pub struct SelectStmt {
     pub with: Option<WithClause>,
     /// SELECT ... INTO name (only at the top of a statement)
     pub into: Option<(String, Loc)>,
+    /// WINDOW name AS (...), ...
+    pub window: Vec<WindowSpec>,
+}
+
+/// WindowDef: a window specification (OVER (...), OVER name, or an entry
+/// of the WINDOW clause)
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowSpec {
+    /// the window's own name (WINDOW clause, or OVER name)
+    pub name: Option<String>,
+    /// the existing window this one is based on: OVER (w ...)
+    pub refname: Option<String>,
+    pub partition_by: Vec<Expr>,
+    pub order_by: Vec<OrderItem>,
+    pub frame: Option<WindowFrame>,
+    /// the '(' of the specification, or the name of OVER name
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameMode {
+    Range,
+    Rows,
+    Groups,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FrameBound {
+    UnboundedPreceding,
+    Preceding(Box<Expr>),
+    CurrentRow,
+    Following(Box<Expr>),
+    UnboundedFollowing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameExclude {
+    NoOthers,
+    CurrentRow,
+    Group,
+    Ties,
+}
+
+/// opt_frame_clause: the frame mode, its bounds (the end is CURRENT ROW
+/// without BETWEEN) and its exclusion
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowFrame {
+    pub mode: FrameMode,
+    pub start: FrameBound,
+    pub end: FrameBound,
+    pub between: bool,
+    pub exclude: FrameExclude,
+}
+
+impl FrameBound {
+    pub fn to_sql(&self) -> String {
+        match self {
+            FrameBound::UnboundedPreceding => "UNBOUNDED PRECEDING".into(),
+            FrameBound::Preceding(e) => format!("{} PRECEDING", e.to_sql()),
+            FrameBound::CurrentRow => "CURRENT ROW".into(),
+            FrameBound::Following(e) => format!("{} FOLLOWING", e.to_sql()),
+            FrameBound::UnboundedFollowing => "UNBOUNDED FOLLOWING".into(),
+        }
+    }
+}
+
+impl WindowSpec {
+    pub fn to_sql(&self) -> String {
+        if self.refname.is_none() && self.partition_by.is_empty() && self.order_by.is_empty() && self.frame.is_none()
+            && let Some(n) = &self.name {
+                return quote_id(n);
+            }
+        let mut parts = Vec::new();
+        if let Some(r) = &self.refname {
+            parts.push(quote_id(r));
+        }
+        if !self.partition_by.is_empty() {
+            parts.push(format!("PARTITION BY {}", self.partition_by.iter().map(|e| e.to_sql()).collect::<Vec<_>>().join(", ")));
+        }
+        if !self.order_by.is_empty() {
+            let items: Vec<String> = self.order_by.iter().map(|o| format!("{}{}", o.expr.to_sql(), if o.desc { " DESC" } else { "" })).collect();
+            parts.push(format!("ORDER BY {}", items.join(", ")));
+        }
+        if let Some(f) = &self.frame {
+            let mode = match f.mode {
+                FrameMode::Range => "RANGE",
+                FrameMode::Rows => "ROWS",
+                FrameMode::Groups => "GROUPS",
+            };
+            let ext = if f.between { format!("BETWEEN {} AND {}", f.start.to_sql(), f.end.to_sql()) } else { f.start.to_sql() };
+            let excl = match f.exclude {
+                FrameExclude::NoOthers => "",
+                FrameExclude::CurrentRow => " EXCLUDE CURRENT ROW",
+                FrameExclude::Group => " EXCLUDE GROUP",
+                FrameExclude::Ties => " EXCLUDE TIES",
+            };
+            parts.push(format!("{mode} {ext}{excl}"));
+        }
+        format!("({})", parts.join(" "))
+    }
 }
 
 /// WithClause
@@ -406,6 +506,19 @@ impl Expr {
             }
             Expr::Default => "DEFAULT".into(),
             Expr::Variadic(e) => format!("VARIADIC {}", e.to_sql()),
+            Expr::Over { func, window, ignore_nulls } => {
+                let mut s = func.to_sql();
+                match ignore_nulls {
+                    Some(true) => s.push_str(" IGNORE NULLS"),
+                    Some(false) => s.push_str(" RESPECT NULLS"),
+                    None => {}
+                }
+                if let Some(w) = window {
+                    s.push_str(" OVER ");
+                    s.push_str(&w.to_sql());
+                }
+                s
+            }
             Expr::Array(items, _) => format!("ARRAY[{}]", list(items)),
             Expr::Subscript { expr, index } => format!("({})[{}]", expr.to_sql(), index.to_sql()),
             Expr::AnyAll { op, left, right, all, .. } => format!("({} {op} {} ({}))", left.to_sql(), if *all { "ALL" } else { "ANY" }, right.to_sql()),
@@ -494,6 +607,9 @@ pub enum Expr {
     /// VARIADIC arg: the last argument of a call, passed as the variadic
     /// array itself
     Variadic(Box<Expr>),
+    /// a function call with OVER and/or RESPECT/IGNORE NULLS (FuncCall's
+    /// over and ignore_nulls); `func` is the Expr::Func
+    Over { func: Box<Expr>, window: Option<Box<WindowSpec>>, ignore_nulls: Option<bool> },
     /// DEFAULT keyword inside VALUES
     Default,
     /// ARRAY[a, b, c]; `loc`: the ARRAY keyword
@@ -539,6 +655,7 @@ impl Expr {
             | Expr::Collate { expr, loc, .. } => leftmost(loc.get(), expr.location()),
             Expr::Func { args, loc, .. } => args.iter().fold(loc.get(), |acc, a| leftmost(acc, a.location())),
             Expr::Variadic(e) | Expr::Subscript { expr: e, .. } => e.location(),
+            Expr::Over { func, .. } => func.location(),
             Expr::ScalarSubquery(_, l) | Expr::ArraySubquery(_, l) | Expr::Exists { loc: l, .. } => l.get(),
             _ => None,
         }

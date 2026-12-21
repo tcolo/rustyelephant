@@ -275,6 +275,10 @@ pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec
             let rows = exec_plan(input, ctx, outer)?;
             exec_agg(rows, group_keys, aggs, ctx, outer)
         }
+        Plan::WindowAgg { input, windows, funcs } => {
+            let rows = exec_plan(input, ctx, outer)?;
+            crate::node_window::exec_window_agg(rows, windows, funcs, ctx, outer)
+        }
         Plan::Project { input, exprs } if exprs.iter().any(|e| matches!(e, BExpr::SrfCall { .. })) => {
             // ProjectSet: set-returning functions run in lockstep; shorter
             // results are padded with NULLs
@@ -451,7 +455,7 @@ fn set_op(op: SetOp, all: bool, l: Vec<Row>, r: Vec<Row>) -> Vec<Row> {
     }
 }
 
-fn sort_cmp(a: &Datum, b: &Datum, desc: bool, nulls_first: bool) -> Ordering {
+pub fn sort_cmp(a: &Datum, b: &Datum, desc: bool, nulls_first: bool) -> Ordering {
     match (a.is_null(), b.is_null()) {
         (true, true) => Ordering::Equal,
         (true, false) => if nulls_first { Ordering::Less } else { Ordering::Greater },
@@ -699,6 +703,7 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
     match e {
         BExpr::Const(d) => Ok(d.clone()),
         BExpr::Column(i) => Ok(row[*i].clone()),
+        BExpr::WindowRef(k) => Ok(crate::node_window::window_ref(row, *k)),
         BExpr::OuterColumn { levels_up, index } => {
             let mut o = outer;
             for _ in 1..*levels_up {

@@ -248,6 +248,21 @@ impl Ctx {
             Node::Param { index, .. } => self.buf.push_str(&format!("${}", index + 1)),
             Node::Var { index, .. } => self.buf.push_str(&format!("?column{}?", index + 1)),
             Node::Bound { .. } | Node::SubLink { .. } | Node::RowCompare { .. } => self.buf.push_str("?"),
+            // get_windowfunc_expr()
+            Node::WindowFunc { name, args, .. } => {
+                self.buf.push_str(name);
+                self.buf.push('(');
+                if args.is_empty() && name == "count" {
+                    self.buf.push('*');
+                }
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        self.buf.push_str(", ");
+                    }
+                    self.rule_expr(a, true);
+                }
+                self.buf.push_str(") OVER (...)");
+            }
             // get_agg_expr()
             Node::Aggref { name, args, distinct, order, filter, .. } => {
                 self.buf.push_str(name);

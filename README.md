@@ -89,6 +89,7 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **Subqueries:** in FROM (including column aliases and the alias-less form allowed since PostgreSQL 16), scalar subqueries, IN and EXISTS, including correlated ones.
 - **Expressions:** row constructors (`ROW(1, 'a')`, `(a, b)`) and row comparisons, CASE, CAST and `::`, BETWEEN [SYMMETRIC], IN, LIKE/ILIKE with ESCAPE, SIMILAR TO, the SQL forms of SUBSTRING, POSITION, OVERLAY and TRIM, `VARIADIC` arguments, IS [NOT] DISTINCT FROM, IS TRUE/UNKNOWN, three-valued logic, `E''` and `$$` strings, and `--` and nested `/* */` comments.
 - **Aggregates:** every plain aggregate of pg_aggregate over the supported types (count, sum, avg, min, max, bool_and/or, every, bit_and/or/xor, any_value, string_agg, array_agg, the variance, stddev, regression and correlation aggregates), run by a port of nodeAgg.c through their transition and final functions, with DISTINCT, FILTER and `ORDER BY` inside the call. Aggregate calls are `Aggref` nodes of the parse tree (parse_agg.c), including aggregates of an outer query level (`select (select sum(o.b)) from t o` aggregates the outer query), and subqueries see only the grouped columns of an aggregated outer query.
+- **Window functions:** `OVER (...)`, `OVER name` and the `WINDOW` clause (with PARTITION BY, ORDER BY, and windows built on other windows), ROWS, RANGE and GROUPS frames with offset PRECEDING/FOLLOWING and EXCLUDE CURRENT ROW / GROUP / TIES, row_number, rank, dense_rank, percent_rank, cume_dist, ntile, lag, lead, first_value, last_value and nth_value (with PostgreSQL 19's RESPECT/IGNORE NULLS), and every supported aggregate as a window aggregate (with FILTER). RANGE offsets use the btree `in_range` rules for integers, floats, numeric, date, time, timestamp, timestamptz and interval. Window functions work in grouped queries (`rank() over (order by sum(x))`), and give PostgreSQL's errors in every clause that forbids them.
 - **Functions:** about 45 built-ins, covering string, math and session functions plus `pg_typeof`.
 - **Types:** bool, int2/4/8, float4/8, **numeric** (arbitrary precision with PostgreSQL's scale rules, `select_div_scale`, NaN/±Infinity and `numeric(p,s)`), text, `varchar(n)` and `char(n)`, `bit(n)` and `bit varying(n)` (with `B''`/`X''` constants, the bitwise operators and functions), plus date/time types (below). Unknown-literal and parameter type resolution work as in PostgreSQL.
 - **DDL/DML:** CREATE TABLE (PRIMARY KEY, UNIQUE, NOT NULL, DEFAULT, serial, named constraints), CREATE TABLE AS and SELECT INTO, ALTER TABLE (see below), DROP and TRUNCATE, `CREATE [UNIQUE] INDEX` / `DROP INDEX` / `ALTER INDEX ... RENAME`. INSERT supports VALUES, SELECT and DEFAULT VALUES, and INSERT, UPDATE and DELETE all support RETURNING. Constraint errors carry PostgreSQL's messages and DETAIL lines.
@@ -243,7 +244,7 @@ the float aggregates and seeded `random()`; `numerics.sql` covers numeric
 input, typmods, the numeric functions, the integer and numeric statistics
 aggregates and the hash functions; `aggregates.sql` covers the aggregates, their NULL, NaN and infinity rules and the input
 order ordered aggregates impose; `ruleutils.sql` covers how pg_get_expr, information_schema and psql show column defaults;
-`formatting.sql` runs the to_char/to_number
+`windows.sql` covers the window functions, every frame mode and bound, RANGE offsets over each in_range type, IGNORE NULLS, window clauses and their errors; `formatting.sql` runs the to_char/to_number
 queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their
@@ -263,7 +264,8 @@ covers parameters, binary results (including dates, timestamps and intervals), p
 exceptions and transaction status. The reflection check (29 cases) covers psycopg's
 `TypeInfo` lookups, `reg*` and array parameters, binary arrays, hand-written
 catalog queries, and SQLAlchemy 2's inspector (tables, columns with
-defaults, primary keys, indexes, unique constraints) plus an ORM round trip.
+defaults, primary keys, indexes, unique constraints) plus an ORM round trip. The window check runs window queries with bound
+frame offsets and lag defaults over the extended protocol, in text and binary.
 
 ## Known gaps (next milestones)
 
@@ -275,7 +277,8 @@ defaults, primary keys, indexes, unique constraints) plus an ORM round trip.
   - CHECK and FOREIGN KEY constraints
   - session-local temporary tables (`CREATE TEMP TABLE` creates an ordinary table that outlives the session)
   - set-returning functions nested inside select-list expressions, LATERAL
-  - window functions, views, sequences as standalone objects, COPY; data-modifying statements in WITH, SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference)
+  - views, sequences as standalone objects, COPY; data-modifying statements in WITH, SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference)
   - record input, named composite types, and rows compared with subqueries
   - password authentication
+- **Sort order of ties:** rows that compare equal under ORDER BY or a window's sort come out in a stable order, while PostgreSQL's sort (quicksort, and radix sort for 40 or more integer keys in PostgreSQL 19) does not preserve their input order. Results agree whenever the sort keys decide the order; `row_number()` over tied rows can number them differently.
 - **Numeric details:** `sqrt`, `exp`, `ln` and `^` with numeric arguments compute in float8.

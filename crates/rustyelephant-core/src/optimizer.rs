@@ -67,6 +67,7 @@ pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
         Plan::Project { input, exprs } => {
             Plan::Project { input: bx(*input, cat, s), exprs: exprs.into_iter().map(|e| expr(e, cat, s)).collect() }
         }
+        Plan::WindowAgg { input, windows, funcs } => Plan::WindowAgg { input: bx(*input, cat, s), windows, funcs },
         Plan::Unique { input, width } => Plan::Unique { input: bx(*input, cat, s), width },
         Plan::DistinctOn { input, keys } => Plan::DistinctOn { input: bx(*input, cat, s), keys },
         Plan::Sort { input, keys } => Plan::Sort {
@@ -490,6 +491,10 @@ fn walk(p: &Plan, d: usize, out: &mut Vec<String>) {
         }
         Plan::Sort { input, .. } => {
             line(out, d, "Sort".into());
+            walk(input, d + 1, out);
+        }
+        Plan::WindowAgg { input, .. } => {
+            line(out, d, "WindowAgg".into());
             walk(input, d + 1, out);
         }
         Plan::Limit { input, .. } => {

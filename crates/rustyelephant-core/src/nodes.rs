@@ -102,6 +102,20 @@ pub enum Node {
         declared: Vec<u32>,
         ret: u32,
     },
+    /// WindowFunc: a window function or an aggregate over a window;
+    /// `winref` indexes the query's window definitions. Arguments are not
+    /// yet coerced to `declared`
+    WindowFunc {
+        winfnoid: u32,
+        name: String,
+        args: Vec<Node>,
+        filter: Option<Box<Node>>,
+        winref: usize,
+        winagg: bool,
+        ignore_nulls: Option<bool>,
+        declared: Vec<u32>,
+        ret: u32,
+    },
     /// RowExpr: ROW(...) or (a, b, ...), of type record
     RowExpr { args: Vec<Node>, explicit: bool },
     /// RowCompareExpr: (a, b) < (c, d) and the other ordering operators;
@@ -126,7 +140,7 @@ pub fn expr_type(n: &Node) -> u32 {
         | Node::SqlValueFunction { ty, .. } => *ty,
         Node::FuncExpr { ret, .. } | Node::OpExpr { ret, .. } | Node::NullIfExpr { ret, .. } => *ret,
         Node::RowExpr { .. } => 2249,
-        Node::Aggref { ret, .. } => *ret,
+        Node::Aggref { ret, .. } | Node::WindowFunc { ret, .. } => *ret,
         Node::DistinctExpr { .. } | Node::ScalarArrayOpExpr { .. } | Node::BoolExpr { .. } | Node::NullTest { .. } | Node::BooleanTest { .. } | Node::RowCompare { .. } => {
             pgcat::BOOLOID
         }

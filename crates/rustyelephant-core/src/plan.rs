@@ -115,6 +115,62 @@ pub enum ScalarFunc {
     SplitPart,
 }
 
+/// A frame bound with its bound offset expression
+#[derive(Debug, Clone, PartialEq)]
+pub enum FrameBoundSpec {
+    UnboundedPreceding,
+    Preceding(BExpr),
+    CurrentRow,
+    Following(BExpr),
+    UnboundedFollowing,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowFrame {
+    pub mode: crate::ast::FrameMode,
+    pub start: FrameBoundSpec,
+    pub end: FrameBoundSpec,
+    pub exclude: crate::ast::FrameExclude,
+}
+
+/// WindowClause: partitioning, ordering and framing of a window
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowClause {
+    pub partition: Vec<BExpr>,
+    pub order: Vec<SortKey>,
+    pub frame: WindowFrame,
+}
+
+/// windowfuncs.c's functions, or an aggregate run over the frame
+#[derive(Debug, Clone, PartialEq)]
+pub enum WinKind {
+    RowNumber,
+    Rank,
+    DenseRank,
+    PercentRank,
+    CumeDist,
+    Ntile,
+    Lag,
+    Lead,
+    FirstValue,
+    LastValue,
+    NthValue,
+    Agg(Box<AggSpec>),
+}
+
+/// WindowFunc
+#[derive(Debug, Clone, PartialEq)]
+pub struct WinFunc {
+    pub kind: WinKind,
+    /// index of its window clause
+    pub winref: usize,
+    pub args: Vec<BExpr>,
+    pub filter: Option<BExpr>,
+    /// RESPECT (false) / IGNORE (true) NULLS
+    pub ignore_nulls: Option<bool>,
+    pub ty: DataType,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AggSpec {
     /// pg_aggregate's transition and final functions (node_agg)
@@ -183,6 +239,9 @@ pub enum BExpr {
     SrfCall { func: crate::syscat::Srf, args: Vec<BExpr> },
     /// ROW(a, b, ...): a record value
     Row(Vec<BExpr>),
+    /// the k-th window function result, which the WindowAgg node appends
+    /// to its input row (from the end of the row)
+    WindowRef(usize),
     /// a row comparison: the first pair whose `eqs` comparison is not true
     /// decides, by its `ops` comparison (NULL if the = was NULL); all equal:
     /// `or_equal`
@@ -218,6 +277,8 @@ pub enum Plan {
     /// Output row = group keys followed by aggregate results.
     /// With no group keys, always yields exactly one row (plain aggregation).
     Agg { input: Box<Plan>, group_keys: Vec<BExpr>, aggs: Vec<AggSpec> },
+    /// WindowAgg nodes (one per window clause, in processing order)
+    WindowAgg { input: Box<Plan>, windows: Vec<WindowClause>, funcs: Vec<WinFunc> },
     Project { input: Box<Plan>, exprs: Vec<BExpr> },
     /// DISTINCT over the first `width` columns
     Unique { input: Box<Plan>, width: usize },
@@ -295,7 +356,7 @@ impl BExpr {
         }
         let mut t = |x: &BExpr| Box::new(x.transform(f));
         match self {
-            BExpr::Const(_) | BExpr::Column(_) | BExpr::OuterColumn { .. } | BExpr::Param(_) => self.clone(),
+            BExpr::Const(_) | BExpr::Column(_) | BExpr::OuterColumn { .. } | BExpr::Param(_) | BExpr::WindowRef(_) => self.clone(),
             BExpr::Arith { op, ty, left, right } => BExpr::Arith { op: *op, ty: ty.clone(), left: t(left), right: t(right) },
             BExpr::Neg { ty, expr } => BExpr::Neg { ty: ty.clone(), expr: t(expr) },
             BExpr::Cmp { op, left, right } => BExpr::Cmp { op: *op, left: t(left), right: t(right) },

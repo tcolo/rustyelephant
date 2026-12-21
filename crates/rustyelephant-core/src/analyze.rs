@@ -74,11 +74,17 @@ struct Scope {
     mode: Mode,
     /// bound again because a subquery holds an aggregate of this level
     force_agg: bool,
+    /// p_windowdefs: the WINDOW clause, then the OVER (...) clauses met
+    windows: Vec<ast::WindowSpec>,
+    /// the window functions of this query level
+    win_funcs: Vec<WinFunc>,
+    /// window functions are not allowed here (the clause, for the error)
+    win_forbid: Option<&'static str>,
 }
 
 impl Scope {
     fn new() -> Self {
-        Scope { entries: vec![], width: 0, agg: None, mode: Mode::NoAgg("this context"), force_agg: false }
+        Scope { entries: vec![], width: 0, agg: None, mode: Mode::NoAgg("this context"), force_agg: false, windows: vec![], win_funcs: vec![], win_forbid: None }
     }
 }
 
@@ -303,8 +309,20 @@ impl<'a> Binder<'a> {
             plan = Plan::Filter { input: Box::new(plan), qual: q };
         }
 
+        // the WINDOW clause starts p_windowdefs
+        self.scope().windows = s.window.clone();
+
         // Is this an aggregate query?
-        let has_agg = self.scope().force_agg
+        let has_agg = s.window.iter().any(|w| {
+            let mut found = false;
+            walk_window(w, &mut |x| {
+                if let Expr::Func { name, .. } = x
+                    && is_aggregate(name) {
+                        found = true;
+                    }
+            });
+            found
+        }) || self.scope().force_agg
             || !s.group_by.is_empty()
             || s.having.is_some()
             || s.targets.iter().any(|t| matches!(t, SelectItem::Expr { expr, .. } if contains_agg(expr)))
@@ -335,10 +353,13 @@ impl<'a> Binder<'a> {
         }
 
         // HAVING
+        self.scope().win_forbid = Some("HAVING");
         let having = match &s.having {
-            Some(h) => Some(self.bind_bool(h, "HAVING")?),
+            Some(h) => Some(self.bind_bool(h, "HAVING")),
             None => None,
         };
+        self.scope().win_forbid = None;
+        let having = having.transpose()?;
 
         // ORDER BY (may add resjunk columns)
         let ntargets = exprs.len();
@@ -400,13 +421,22 @@ impl<'a> Binder<'a> {
             }
         }
 
+        // the window definitions, after the target list and ORDER BY
+        let windows = if self.scope().windows.is_empty() { vec![] } else { self.transform_window_definitions()? };
+
         // Assemble the plan
+        let group_count = self.scope().agg.as_ref().map(|a| a.group_exprs.len()).unwrap_or(0);
         if has_agg {
             let agg = self.scope().agg.take().unwrap();
             plan = Plan::Agg { input: Box::new(plan), group_keys: agg.group_exprs, aggs: agg.aggs };
             if let Some(h) = having {
                 plan = Plan::Filter { input: Box::new(plan), qual: h };
             }
+        }
+        let funcs = std::mem::take(&mut self.scope().win_funcs);
+        if !funcs.is_empty() {
+            let sort_refs: Vec<BExpr> = order_idx.iter().map(|&i| exprs[i].clone()).chain((0..group_count).map(BExpr::Column)).collect();
+            plan = window_agg_plan(plan, windows, funcs, sort_refs);
         }
         let junk = exprs.len() > ntargets;
         plan = Plan::Project { input: Box::new(plan), exprs };
@@ -1699,6 +1729,7 @@ pub fn own_location(e: &Expr) -> Option<usize> {
         | Expr::AnyAll { loc, .. }
         | Expr::AnyAllSubquery { loc, .. }
         | Expr::Collate { loc, .. } => loc.get(),
+        Expr::Over { func, .. } => own_location(func),
         _ => None,
     }
 }
@@ -1867,14 +1898,109 @@ fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
         }
         Expr::AnyAllSubquery { left, .. } => walk_expr(left, f),
         Expr::Collate { expr, .. } => walk_expr(expr, f),
+        // the window function's arguments and window, not the call itself
+        // (an aggregate there is a window aggregate)
+        Expr::Over { func, window, .. } => {
+            if let Expr::Func { args, filter, .. } = &**func {
+                args.iter().for_each(|x| walk_expr(x, f));
+                if let Some(x) = filter {
+                    walk_expr(x, f);
+                }
+            }
+            if let Some(w) = window {
+                walk_window(w, f);
+            }
+        }
         _ => {}
     }
+}
+
+fn walk_window(w: &ast::WindowSpec, f: &mut dyn FnMut(&Expr)) {
+    w.partition_by.iter().for_each(|x| walk_expr(x, f));
+    w.order_by.iter().for_each(|o| walk_expr(&o.expr, f));
+    // frame offsets are their own expression kind (window ROWS etc.):
+    // aggregates there do not make an aggregated query
+}
+
+/// Does the expression contain a window function call at this level?
+pub fn contains_window(e: &Expr) -> bool {
+    first_window_location(e).is_some() || {
+        let mut found = false;
+        walk_expr(e, &mut |x| {
+            if matches!(x, Expr::Over { window: Some(_), .. }) {
+                found = true;
+            }
+        });
+        found
+    }
+}
+
+/// locate_windowfunc(): the first window function call's location
+pub fn first_window_location(e: &Expr) -> Option<usize> {
+    let mut found = None;
+    walk_expr(e, &mut |x| {
+        if found.is_none()
+            && let Expr::Over { func, window: Some(_), .. } = x
+        {
+            found = func.location().or(Some(0));
+        }
+    });
+    found
+}
+
+/// select_active_windows(): the windows that have functions, sorted so
+/// that windows needing the same sort are adjacent and stronger sorts come
+/// first (common_prefix_cmp(), with tleSortGroupRef assigned in the order
+/// ORDER BY, GROUP BY, window clauses); each becomes a WindowAgg step
+fn window_agg_plan(input: Plan, windows: Vec<WindowClause>, mut funcs: Vec<WinFunc>, mut refs: Vec<BExpr>) -> Plan {
+    let mut active: Vec<(usize, Vec<(usize, bool, bool)>)> = Vec::new();
+    let ref_of = |e: &BExpr, refs: &mut Vec<BExpr>| match refs.iter().position(|r| r == e) {
+        Some(i) => i + 1,
+        None => {
+            refs.push(e.clone());
+            refs.len()
+        }
+    };
+    for (i, w) in windows.iter().enumerate() {
+        let mut uo: Vec<(usize, bool, bool)> = Vec::new();
+        for p in &w.partition {
+            let item = (ref_of(p, &mut refs), false, false);
+            if !uo.contains(&item) {
+                uo.push(item);
+            }
+        }
+        for k in &w.order {
+            let item = (ref_of(&k.expr, &mut refs), k.desc, k.nulls_first);
+            if !uo.contains(&item) {
+                uo.push(item);
+            }
+        }
+        if funcs.iter().any(|f| f.winref == i) {
+            active.push((i, uo));
+        }
+    }
+    active.sort_by(|(_, a), (_, b)| {
+        for (x, y) in a.iter().zip(b) {
+            let c = y.0.cmp(&x.0).then(y.1.cmp(&x.1)).then(y.2.cmp(&x.2));
+            if c != std::cmp::Ordering::Equal {
+                return c;
+            }
+        }
+        b.len().cmp(&a.len())
+    });
+    let order: Vec<usize> = active.iter().map(|(i, _)| *i).collect();
+    for f in funcs.iter_mut() {
+        f.winref = order.iter().position(|&i| i == f.winref).unwrap();
+    }
+    let mut ws: Vec<Option<WindowClause>> = windows.into_iter().map(Some).collect();
+    let windows = order.iter().map(|&i| ws[i].take().unwrap()).collect();
+    Plan::WindowAgg { input: Box::new(input), windows, funcs }
 }
 
 /// Does a bound expression reference the current input row?
 fn refs_current_row(e: &BExpr) -> bool {
     match e {
-        BExpr::Column(_) => true,
+        BExpr::Column(_) | BExpr::WindowRef(_) => true,
         BExpr::Const(_) | BExpr::Param(_) | BExpr::OuterColumn { .. } => false,
         BExpr::Context { expr, .. } => refs_current_row(expr),
         BExpr::Arith { left, right, .. }
@@ -1913,6 +2039,7 @@ fn figure_colname_internal(e: &Expr) -> (Option<String>, u8) {
         Expr::ColumnRef(parts, _) => (parts.last().cloned(), 2),
         Expr::Row { .. } => (Some("row".into()), 2),
         Expr::Func { name, .. } => (Some(name.strip_prefix("pg_catalog.").unwrap_or(name).to_string()), 2),
+        Expr::Over { func, .. } => figure_colname_internal(func),
         Expr::Cast { expr, type_name, .. } => {
             let (n, strength) = figure_colname_internal(expr);
             if strength <= 1
@@ -2128,6 +2255,15 @@ fn plan_refs_outer(p: &Plan, depth: usize) -> bool {
                 || aggs.iter().any(|a| a.args.iter().any(e) || a.filter.as_ref().is_some_and(e) || a.order.iter().any(|k| e(&k.expr)))
         }
         Plan::Project { input, exprs } => plan_refs_outer(input, depth) || exprs.iter().any(e),
+        Plan::WindowAgg { input, windows, funcs } => {
+            plan_refs_outer(input, depth)
+                || windows.iter().any(|w| {
+                    w.partition.iter().any(e)
+                        || w.order.iter().any(|k| e(&k.expr))
+                        || [&w.frame.start, &w.frame.end].iter().any(|b| matches!(b, FrameBoundSpec::Preceding(x) | FrameBoundSpec::Following(x) if e(x)))
+                })
+                || funcs.iter().any(|f| f.args.iter().any(e) || f.filter.as_ref().is_some_and(e))
+        }
         Plan::Unique { input, .. } | Plan::Trim { input, .. } | Plan::DistinctOn { input, .. } => plan_refs_outer(input, depth),
         Plan::Sort { input, keys } => plan_refs_outer(input, depth) || keys.iter().any(|k| e(&k.expr)),
         Plan::Limit { input, limit, offset } => {
@@ -2149,7 +2285,7 @@ fn expr_refs_outer(e: &BExpr, depth: usize) -> bool {
     let r = |x: &BExpr| expr_refs_outer(x, depth);
     match e {
         BExpr::OuterColumn { levels_up, .. } => *levels_up > depth,
-        BExpr::Const(_) | BExpr::Param(_) | BExpr::Column(_) => false,
+        BExpr::Const(_) | BExpr::Param(_) | BExpr::Column(_) | BExpr::WindowRef(_) => false,
         BExpr::Context { expr, .. } => r(expr),
         BExpr::Arith { left, right, .. }
         | BExpr::Cmp { left, right, .. }
@@ -2253,6 +2389,42 @@ impl crate::parse_expr::ParseState for Binder<'_> {
         Ok(())
     }
 
+    fn begin_window(&mut self) -> PgResult<()> {
+        if let Some(what) = self.scope().win_forbid {
+            return pg_err!("42P20", "window functions are not allowed in {what}");
+        }
+        match self.scope().mode {
+            Mode::NoAgg("aggregate function calls") => return pg_err!(code::GROUPING_ERROR, "aggregate function calls cannot contain window function calls"),
+            Mode::NoAgg(what) => return pg_err!("42P20", "window functions are not allowed in {what}"),
+            _ => {}
+        }
+        if let Some(what) = self.scope().win_forbid {
+            return pg_err!("42P20", "window functions are not allowed in {what}");
+        }
+        Ok(())
+    }
+
+    fn window_ref(&mut self, w: &ast::WindowSpec) -> PgResult<usize> {
+        let defs = &mut self.scope().windows;
+        let plain_name = w.refname.is_none() && w.partition_by.is_empty() && w.order_by.is_empty() && w.frame.is_none();
+        if let Some(name) = &w.name
+            && plain_name {
+                // OVER name: the WINDOW clause entry
+                return match defs.iter().position(|d| d.name.as_ref() == Some(name)) {
+                    Some(i) => Ok(i),
+                    None => Err(errpos(PgError::new(code::UNDEFINED_OBJECT, format!("window \"{name}\" does not exist")), w.loc.get())),
+                };
+            }
+        // a duplicate specification shares its window
+        if let Some(i) = defs.iter().position(|d| d.refname == w.refname && d.partition_by == w.partition_by && d.order_by == w.order_by && d.frame == w.frame) {
+            return Ok(i);
+        }
+        let mut d = w.clone();
+        d.name = None;
+        defs.push(d);
+        Ok(defs.len() - 1)
+    }
+
     fn end_aggregate(&mut self) {
         let (mode, saved) = self.agg_saved.pop().expect("begin_aggregate");
         self.scope().agg = saved;
@@ -2300,7 +2472,7 @@ impl crate::parse_expr::ParseState for Binder<'_> {
     /// key (or contains no column references at all) is computed below
     /// the Agg node and referenced by position.
     fn before_transform(&mut self, e: &Expr) -> Option<PgResult<Node>> {
-        if self.scope().mode != Mode::PostAgg || contains_agg(e) || contains_sublink(e) || matches!(e, Expr::Literal(_, _)) {
+        if self.scope().mode != Mode::PostAgg || contains_agg(e) || contains_window(e) || contains_sublink(e) || matches!(e, Expr::Literal(_, _)) {
             return None;
         }
         self.scope().mode = Mode::NoAgg("GROUP BY");
@@ -2350,6 +2522,9 @@ impl Binder<'_> {
             Node::Param { index, .. } => Ok((BExpr::Param(index), ty)),
             Node::Bound { expr, .. } => Ok((expr, ty)),
             Node::Aggref { aggfnoid, name, args, order, distinct, filter, declared, ret } => self.exec_aggref(aggfnoid, &name, args, order, distinct, filter, &declared, ret),
+            Node::WindowFunc { winfnoid, name, args, filter, winref, winagg, ignore_nulls, declared, ret } => {
+                self.exec_window_func(winfnoid, &name, args, filter, winref, winagg, ignore_nulls, &declared, ret)
+            }
             Node::RowExpr { args, .. } => {
                 let mut items = Vec::new();
                 for a in args {
@@ -2588,6 +2763,304 @@ impl Binder<'_> {
             }
         };
         Ok((BExpr::Column(ngroups + idx), result_type))
+    }
+
+    /// A WindowFunc: its arguments coerced to the function's declared
+    /// types (an aggregate's to its transition input types); the result
+    /// is a column the WindowAgg node appends
+    #[allow(clippy::too_many_arguments)]
+    fn exec_window_func(
+        &mut self,
+        winfnoid: u32,
+        name: &str,
+        args: Vec<Node>,
+        filter: Option<Box<Node>>,
+        winref: usize,
+        winagg: bool,
+        ignore_nulls: Option<bool>,
+        declared: &[u32],
+        ret: u32,
+    ) -> PgResult<Typed> {
+        let mut bound = Vec::new();
+        for a in args {
+            bound.push(self.exec_node(a)?);
+        }
+        let types: Vec<DataType> = bound.iter().map(|(_, t)| t.clone()).collect();
+        let oids: Vec<u32> = types.iter().map(|t| t.oid()).collect();
+        let proc = pgcat::proc_row(winfnoid).expect("window function in pg_proc");
+        let not_impl = || {
+            PgError::new(code::FEATURE_NOT_SUPPORTED, format!("function {} is not implemented yet", pgcat::parse_func::func_signature_string(name, &oids)))
+                .with_detail(format!(
+                    "PostgreSQL resolves the call to {}, implemented by {}, which has not been ported.",
+                    pgcat::parse_func::func_signature_string(proc.name, &declared[..proc.args.len().min(declared.len())]),
+                    proc.src
+                ))
+        };
+        let Some(mut result_type) = DataType::from_oid(ret) else { return Err(not_impl()) };
+        let mut want = Vec::new();
+        for (i, t) in types.iter().enumerate() {
+            let d = declared[i];
+            let w = if d == pgcat::ANYOID || pgcat::parse_coerce::is_polymorphic_type(d) {
+                if winagg {
+                    if *t == DataType::Unknown { DataType::Text } else { t.clone() }
+                } else {
+                    // lag/lead/first_value/...: the resolved anycompatible type
+                    result_type.clone()
+                }
+            } else {
+                match DataType::from_oid(d) {
+                    Some(w) if w.oid() == t.oid() => t.clone(),
+                    Some(DataType::Char(_)) => DataType::Text,
+                    Some(w) => w,
+                    None => return Err(not_impl()),
+                }
+            };
+            want.push(w);
+        }
+        let kind = if winagg {
+            let Some(def) = crate::node_agg::agg_def(winfnoid, &want)? else { return Err(not_impl()) };
+            if let (DataType::Char(_), Some(w @ DataType::Char(_))) = (&result_type, want.first()) {
+                result_type = w.clone();
+            }
+            WinKind::Agg(Box::new(AggSpec {
+                def,
+                args: vec![],
+                distinct: false,
+                filter: None,
+                order: vec![],
+                arg_type: want.first().cloned().unwrap_or(DataType::Int8),
+                result_type: result_type.clone(),
+            }))
+        } else {
+            match proc.src {
+                "window_row_number" => WinKind::RowNumber,
+                "window_rank" => WinKind::Rank,
+                "window_dense_rank" => WinKind::DenseRank,
+                "window_percent_rank" => WinKind::PercentRank,
+                "window_cume_dist" => WinKind::CumeDist,
+                "window_ntile" => WinKind::Ntile,
+                "window_lag" | "window_lag_with_offset" | "window_lag_with_offset_and_default" => WinKind::Lag,
+                "window_lead" | "window_lead_with_offset" | "window_lead_with_offset_and_default" => WinKind::Lead,
+                "window_first_value" => WinKind::FirstValue,
+                "window_last_value" => WinKind::LastValue,
+                "window_nth_value" => WinKind::NthValue,
+                _ => return Err(not_impl()),
+            }
+        };
+        let mut out = Vec::new();
+        for ((b, t), w) in bound.into_iter().zip(want.iter()) {
+            out.push(self.coerce(b, &t, w, false)?);
+        }
+        let filter = match filter {
+            Some(f) => Some(self.exec_node(*f)?.0),
+            None => None,
+        };
+        let wf = WinFunc { kind, winref, args: out, filter, ignore_nulls, ty: result_type.clone() };
+        let funcs = &mut self.scope().win_funcs;
+        let k = match funcs.iter().position(|f| f == &wf) {
+            Some(k) => k,
+            None => {
+                funcs.push(wf);
+                funcs.len() - 1
+            }
+        };
+        Ok((BExpr::WindowRef(k), result_type))
+    }
+
+    /// transformWindowDefinitions(): bind each window definition of this
+    /// query level
+    fn transform_window_definitions(&mut self) -> PgResult<Vec<WindowClause>> {
+        struct Done {
+            name: Option<String>,
+            clause: WindowClause,
+            has_frame: bool,
+        }
+        let specs = self.scope().windows.clone();
+        let mut done: Vec<Done> = Vec::new();
+        let saved_forbid = self.scope().win_forbid;
+        let r = (|| -> PgResult<()> {
+            for w in &specs {
+                let at = w.loc.get();
+                if let Some(n) = &w.name
+                    && done.iter().any(|d| d.name.as_ref() == Some(n)) {
+                        return Err(errpos(PgError::new("42P20", format!("window \"{n}\" is already defined")), at));
+                    }
+                let refwc = match &w.refname {
+                    Some(r) => match done.iter().position(|d| d.name.as_ref() == Some(r)) {
+                        Some(i) => Some(i),
+                        None => return Err(errpos(PgError::new(code::UNDEFINED_OBJECT, format!("window \"{r}\" does not exist")), at)),
+                    },
+                    None => None,
+                };
+                self.scope().win_forbid = Some("window definitions");
+                let mut order: Vec<SortKey> = Vec::new();
+                for o in &w.order_by {
+                    let (e, _) = self.bind_expr(&o.expr)?;
+                    let desc = match &o.using {
+                        Some((op, _)) => op == ">",
+                        None => o.desc,
+                    };
+                    if !order.iter().any(|k| k.expr == e) {
+                        order.push(SortKey { expr: e, desc, nulls_first: o.nulls_first.unwrap_or(desc) });
+                    }
+                }
+                let mut partition: Vec<BExpr> = Vec::new();
+                for p in &w.partition_by {
+                    let (e, _) = self.bind_expr(p)?;
+                    if !partition.contains(&e) {
+                        partition.push(e);
+                    }
+                }
+                let refname = w.refname.clone().unwrap_or_default();
+                if let Some(ri) = refwc {
+                    if !partition.is_empty() {
+                        return Err(errpos(PgError::new("42P20", format!("cannot override PARTITION BY clause of window \"{refname}\"")), at));
+                    }
+                    partition = done[ri].clause.partition.clone();
+                    if !order.is_empty() && !done[ri].clause.order.is_empty() {
+                        return Err(errpos(PgError::new("42P20", format!("cannot override ORDER BY clause of window \"{refname}\"")), at));
+                    }
+                    if order.is_empty() {
+                        order = done[ri].clause.order.clone();
+                    }
+                    if done[ri].has_frame {
+                        let e = PgError::new("42P20", format!("cannot copy window \"{refname}\" because it has a frame clause"));
+                        if w.name.is_some() || !w.order_by.is_empty() || w.frame.is_some() {
+                            return Err(errpos(e, at));
+                        }
+                        return Err(errpos(e.with_hint("Omit the parentheses in this OVER clause."), at));
+                    }
+                }
+                let frame = match &w.frame {
+                    None => WindowFrame { mode: ast::FrameMode::Range, start: FrameBoundSpec::UnboundedPreceding, end: FrameBoundSpec::CurrentRow, exclude: ast::FrameExclude::NoOthers },
+                    Some(f) => {
+                        let has_offset = |b: &ast::FrameBound| matches!(b, ast::FrameBound::Preceding(_) | ast::FrameBound::Following(_));
+                        let mut range_key = None;
+                        if f.mode == ast::FrameMode::Range && (has_offset(&f.start) || has_offset(&f.end)) {
+                            if order.len() != 1 {
+                                return Err(errpos(PgError::new("42P20", "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column"), at));
+                            }
+                            // the type of the ORDER BY column
+                            let first = w.order_by.first().map(|o| o.expr.clone()).or_else(|| refwc.and_then(|ri| specs.iter().find(|s| s.name == done[ri].name).and_then(|s| s.order_by.first().map(|o| o.expr.clone()))));
+                            if let Some(e) = first {
+                                range_key = Some(self.bind_expr(&e)?.1);
+                            }
+                        }
+                        if f.mode == ast::FrameMode::Groups && order.is_empty() {
+                            return Err(errpos(PgError::new("42P20", "GROUPS mode requires an ORDER BY clause"), at));
+                        }
+                        let start = self.frame_bound(&f.start, f.mode, range_key.as_ref())?;
+                        let end = self.frame_bound(&f.end, f.mode, range_key.as_ref())?;
+                        WindowFrame { mode: f.mode, start, end, exclude: f.exclude }
+                    }
+                };
+                done.push(Done { name: w.name.clone(), clause: WindowClause { partition, order, frame }, has_frame: w.frame.is_some() });
+            }
+            Ok(())
+        })();
+        self.scope().win_forbid = saved_forbid;
+        r?;
+        Ok(done.into_iter().map(|d| d.clause).collect())
+    }
+
+    /// transformFrameOffset()
+    fn frame_bound(&mut self, b: &ast::FrameBound, mode: ast::FrameMode, range_key: Option<&DataType>) -> PgResult<FrameBoundSpec> {
+        let (e, preceding) = match b {
+            ast::FrameBound::UnboundedPreceding => return Ok(FrameBoundSpec::UnboundedPreceding),
+            ast::FrameBound::CurrentRow => return Ok(FrameBoundSpec::CurrentRow),
+            ast::FrameBound::UnboundedFollowing => return Ok(FrameBoundSpec::UnboundedFollowing),
+            ast::FrameBound::Preceding(e) => (e, true),
+            ast::FrameBound::Following(e) => (e, false),
+        };
+        let what = match mode {
+            ast::FrameMode::Rows => "ROWS",
+            ast::FrameMode::Range => "RANGE",
+            ast::FrameMode::Groups => "GROUPS",
+        };
+        let kind: &'static str = match mode {
+            ast::FrameMode::Rows => "window ROWS",
+            ast::FrameMode::Range => "window RANGE",
+            ast::FrameMode::Groups => "window GROUPS",
+        };
+        let saved = std::mem::replace(&mut self.scope().mode, Mode::NoAgg(kind));
+        let r = self.bind_expr(e);
+        self.scope().mode = saved;
+        let (x, t) = r?;
+        let target = match mode {
+            ast::FrameMode::Rows | ast::FrameMode::Groups => DataType::Int8,
+            ast::FrameMode::Range => {
+                let key = range_key.cloned().unwrap_or(DataType::Int4);
+                // the in_range support functions of the column's btree
+                // opfamily, in pg_amproc order
+                let cands: &[u32] = match key.oid() {
+                    21 | 23 => &[20, 21, 23],
+                    20 => &[20],
+                    700 | 701 => &[701],
+                    1700 => &[1700],
+                    1082 | 1114 | 1184 | 1083 | 1266 | 1186 => &[1186],
+                    _ => &[],
+                };
+                let pos = e.location();
+                if cands.is_empty() {
+                    return Err(errpos(
+                        PgError::new(code::FEATURE_NOT_SUPPORTED, format!("RANGE with offset PRECEDING/FOLLOWING is not supported for column type {}", key.name())),
+                        pos,
+                    ));
+                }
+                let node_ty = t.oid();
+                let preferred = if t == DataType::Unknown { key.oid() } else { node_ty };
+                let mut selected = 0u32;
+                let mut nmatches = 0;
+                for &c in cands {
+                    if !pgcat::parse_coerce::can_coerce_type(node_ty, c, pgcat::parse_coerce::CoercionContext::Implicit) {
+                        continue;
+                    }
+                    nmatches += 1;
+                    if selected != preferred {
+                        selected = c;
+                    }
+                }
+                if nmatches == 0 {
+                    return Err(errpos(
+                        PgError::new(
+                            code::FEATURE_NOT_SUPPORTED,
+                            format!("RANGE with offset PRECEDING/FOLLOWING is not supported for column type {} and offset type {}", key.name(), t.name()),
+                        )
+                        .with_hint("Cast the offset value to an appropriate type."),
+                        pos,
+                    ));
+                }
+                if nmatches != 1 && selected != preferred {
+                    return Err(errpos(
+                        PgError::new(
+                            code::FEATURE_NOT_SUPPORTED,
+                            format!("RANGE with offset PRECEDING/FOLLOWING has multiple interpretations for column type {} and offset type {}", key.name(), t.name()),
+                        )
+                        .with_hint("Cast the offset value to the exact intended type."),
+                        pos,
+                    ));
+                }
+                DataType::from_oid(selected).unwrap_or(DataType::Int8)
+            }
+        };
+        // coerce_to_specific_type()
+        if t != target && !can_coerce(&t, &target, false) {
+            return Err(errpos(PgError::new(code::DATATYPE_MISMATCH, format!("argument of {what} must be type {}, not type {}", target.name(), t.name())), e.location()));
+        }
+        let x = self.coerce(x, &t, &target, false).map_err(|er| errpos(er, e.location()))?;
+        // checkExprIsVarFree()
+        let mut var = None;
+        walk_expr(e, &mut |n| {
+            if var.is_none()
+                && let Expr::ColumnRef(parts, l) = n
+                && self.ref_level(parts) == Some(0) {
+                    var = Some(l.get());
+                }
+        });
+        if let Some(l) = var {
+            return Err(errpos(PgError::new(code::INVALID_COLUMN_REFERENCE, format!("argument of {what} must not contain variables")), l));
+        }
+        Ok(if preceding { FrameBoundSpec::Preceding(x) } else { FrameBoundSpec::Following(x) })
     }
 
     fn exec_func_args(&mut self, func: ScalarFunc, args: Vec<Node>, ty: DataType) -> PgResult<Typed> {
