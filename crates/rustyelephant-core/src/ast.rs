@@ -64,12 +64,12 @@ pub enum SelectItem {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FromItem {
-    Table { name: String, alias: Option<String>, col_aliases: Vec<String> },
+    Table { name: String, alias: Option<String>, col_aliases: Vec<String>, loc: Loc },
     /// alias is empty for an unaliased subquery (allowed since PostgreSQL 16)
     Subquery { query: Box<SelectStmt>, alias: String, col_aliases: Vec<String> },
     Join { kind: JoinKind, left: Box<FromItem>, right: Box<FromItem>, on: Option<Expr>, using: Vec<String> },
     /// set-returning function in FROM: generate_series(1, 3) AS g(x)
-    Function { name: String, args: Vec<Expr>, alias: Option<String>, col_aliases: Vec<String>, ordinality: bool },
+    Function { name: String, args: Vec<Expr>, alias: Option<String>, col_aliases: Vec<String>, ordinality: bool, loc: Loc },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -138,6 +138,8 @@ pub struct CreateIndexStmt {
     pub name: Option<String>,
     pub table: String,
     pub columns: Vec<String>,
+    /// location of each key column, for error cursors
+    pub column_locs: Vec<Loc>,
     pub unique: bool,
     pub if_not_exists: bool,
 }
@@ -177,6 +179,8 @@ pub struct TypeName {
     pub typmod: Option<u32>,
     /// second modifier, e.g. the scale of numeric(p, s)
     pub scale: Option<i32>,
+    /// location of the type name (typenameType() reports there)
+    pub loc: Loc,
 }
 
 /// ALTER TABLE name action, ...
@@ -236,18 +240,18 @@ impl Expr {
     pub fn to_sql(&self) -> String {
         let list = |v: &[Expr]| v.iter().map(|e| e.to_sql()).collect::<Vec<_>>().join(", ");
         match self {
-            Expr::Literal(Literal::Null) => "NULL".into(),
-            Expr::Literal(Literal::Bool(b)) => if *b { "TRUE" } else { "FALSE" }.into(),
-            Expr::Literal(Literal::Integer(s)) | Expr::Literal(Literal::Float(s)) => {
+            Expr::Literal(Literal::Null, _) => "NULL".into(),
+            Expr::Literal(Literal::Bool(b), _) => if *b { "TRUE" } else { "FALSE" }.into(),
+            Expr::Literal(Literal::Integer(s), _) | Expr::Literal(Literal::Float(s), _) => {
                 if s.starts_with('-') { format!("({s})") } else { s.clone() }
             }
-            Expr::Literal(Literal::String(s)) => quote_str(s),
-            Expr::ColumnRef(parts) => parts.iter().map(|p| quote_id(p)).collect::<Vec<_>>().join("."),
-            Expr::Param(n) => format!("${}", n + 1),
-            Expr::BinaryOp { op, left, right } => format!("({} {} {})", left.to_sql(), op.to_uppercase(), right.to_sql()),
-            Expr::UnaryOp { op, expr } => format!("({} {})", op.to_uppercase(), expr.to_sql()),
-            Expr::IsNull { expr, negated } => format!("({} IS {}NULL)", expr.to_sql(), if *negated { "NOT " } else { "" }),
-            Expr::IsBool { expr, value, negated } => format!(
+            Expr::Literal(Literal::String(s), _) => quote_str(s),
+            Expr::ColumnRef(parts, _) => parts.iter().map(|p| quote_id(p)).collect::<Vec<_>>().join("."),
+            Expr::Param(n, _) => format!("${}", n + 1),
+            Expr::BinaryOp { op, left, right, .. } => format!("({} {} {})", left.to_sql(), op.to_uppercase(), right.to_sql()),
+            Expr::UnaryOp { op, expr, .. } => format!("({} {})", op.to_uppercase(), expr.to_sql()),
+            Expr::IsNull { expr, negated, .. } => format!("({} IS {}NULL)", expr.to_sql(), if *negated { "NOT " } else { "" }),
+            Expr::IsBool { expr, value, negated, .. } => format!(
                 "({} IS {}{})",
                 expr.to_sql(),
                 if *negated { "NOT " } else { "" },
@@ -257,22 +261,22 @@ impl Expr {
                     None => "UNKNOWN",
                 }
             ),
-            Expr::IsDistinctFrom { left, right, negated } => {
+            Expr::IsDistinctFrom { left, right, negated, .. } => {
                 format!("({} IS {}DISTINCT FROM {})", left.to_sql(), if *negated { "NOT " } else { "" }, right.to_sql())
             }
-            Expr::Between { expr, low, high, negated } => {
+            Expr::Between { expr, low, high, negated, .. } => {
                 format!("({} {}BETWEEN {} AND {})", expr.to_sql(), if *negated { "NOT " } else { "" }, low.to_sql(), high.to_sql())
             }
-            Expr::InList { expr, list: l, negated } => format!("({} {}IN ({}))", expr.to_sql(), if *negated { "NOT " } else { "" }, list(l)),
-            Expr::Like { expr, pattern, case_insensitive, negated } => format!(
+            Expr::InList { expr, list: l, negated, .. } => format!("({} {}IN ({}))", expr.to_sql(), if *negated { "NOT " } else { "" }, list(l)),
+            Expr::Like { expr, pattern, case_insensitive, negated, .. } => format!(
                 "({} {}{} {})",
                 expr.to_sql(),
                 if *negated { "NOT " } else { "" },
                 if *case_insensitive { "ILIKE" } else { "LIKE" },
                 pattern.to_sql()
             ),
-            Expr::Cast { expr, type_name } => format!("CAST({} AS {})", expr.to_sql(), type_name.to_sql()),
-            Expr::Case { operand, whens, else_expr } => {
+            Expr::Cast { expr, type_name, .. } => format!("CAST({} AS {})", expr.to_sql(), type_name.to_sql()),
+            Expr::Case { operand, whens, else_expr, .. } => {
                 let mut s = String::from("CASE");
                 if let Some(o) = operand {
                     s.push(' ');
@@ -287,13 +291,13 @@ impl Expr {
                 s.push_str(" END");
                 s
             }
-            Expr::Func { name, args, star, distinct, filter, order_by, sql_syntax } => {
+            Expr::Func { name, args, star, distinct, filter, order_by, sql_syntax, .. } => {
                 let bare = name.strip_prefix("pg_catalog.").unwrap_or(name);
                 // the grammar's own syntax, which parses back to the same call
                 if *sql_syntax {
                     let a = |i: usize| format!("({})", args[i].to_sql());
                     let word = |i: usize| match &args[i] {
-                        Expr::Literal(Literal::String(w)) => Some(w.clone()),
+                        Expr::Literal(Literal::String(w), _) => Some(w.clone()),
                         _ => None,
                     };
                     let form = match (bare, args.len()) {
@@ -360,12 +364,12 @@ impl Expr {
             }
             Expr::Default => "DEFAULT".into(),
             Expr::Variadic(e) => format!("VARIADIC {}", e.to_sql()),
-            Expr::Array(items) => format!("ARRAY[{}]", list(items)),
+            Expr::Array(items, _) => format!("ARRAY[{}]", list(items)),
             Expr::Subscript { expr, index } => format!("({})[{}]", expr.to_sql(), index.to_sql()),
-            Expr::AnyAll { op, left, right, all } => format!("({} {op} {} ({}))", left.to_sql(), if *all { "ALL" } else { "ANY" }, right.to_sql()),
-            Expr::Collate { expr, collation } => format!("({} COLLATE {})", expr.to_sql(), quote_id(collation)),
+            Expr::AnyAll { op, left, right, all, .. } => format!("({} {op} {} ({}))", left.to_sql(), if *all { "ALL" } else { "ANY" }, right.to_sql()),
+            Expr::Collate { expr, collation, .. } => format!("({} COLLATE {})", expr.to_sql(), quote_id(collation)),
             // subqueries are rejected in stored expressions
-            Expr::InSubquery { .. } | Expr::Exists { .. } | Expr::ScalarSubquery(_) | Expr::ArraySubquery(_) | Expr::AnyAllSubquery { .. } => "NULL".into(),
+            Expr::InSubquery { .. } | Expr::Exists { .. } | Expr::ScalarSubquery(..) | Expr::ArraySubquery(..) | Expr::AnyAllSubquery { .. } => "NULL".into(),
         }
     }
 }
@@ -385,45 +389,111 @@ pub enum Literal {
     String(String),
 }
 
+/// A token location: the 0-based character offset of the token in the
+/// query string, or -1 (the `location` fields of parsenodes.h). Locations
+/// never take part in comparisons, as in equal().
+#[derive(Debug, Clone, Copy)]
+pub struct Loc(pub i32);
+
+impl Loc {
+    pub const NONE: Loc = Loc(-1);
+    pub fn get(self) -> Option<usize> {
+        (self.0 >= 0).then_some(self.0 as usize)
+    }
+}
+
+impl Default for Loc {
+    fn default() -> Self {
+        Loc::NONE
+    }
+}
+
+impl PartialEq for Loc {
+    fn eq(&self, _: &Loc) -> bool {
+        true
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
-    Literal(Literal),
+    Literal(Literal, Loc),
     /// a, t.a
-    ColumnRef(Vec<String>),
-    Param(usize),
-    /// Binary operator: + - * / % || = <> < <= > >= AND OR, LIKE, ILIKE
-    BinaryOp { op: String, left: Box<Expr>, right: Box<Expr> },
-    UnaryOp { op: String, expr: Box<Expr> },
-    IsNull { expr: Box<Expr>, negated: bool },
+    ColumnRef(Vec<String>, Loc),
+    Param(usize, Loc),
+    /// Binary operator: + - * / % || = <> < <= > >= AND OR, LIKE, ILIKE;
+    /// `loc`: the operator
+    BinaryOp { op: String, left: Box<Expr>, right: Box<Expr>, loc: Loc },
+    UnaryOp { op: String, expr: Box<Expr>, loc: Loc },
+    /// `loc`: the IS keyword
+    IsNull { expr: Box<Expr>, negated: bool, loc: Loc },
     /// IS [NOT] TRUE/FALSE/UNKNOWN
-    IsBool { expr: Box<Expr>, value: Option<bool>, negated: bool },
-    IsDistinctFrom { left: Box<Expr>, right: Box<Expr>, negated: bool },
-    Between { expr: Box<Expr>, low: Box<Expr>, high: Box<Expr>, negated: bool },
-    InList { expr: Box<Expr>, list: Vec<Expr>, negated: bool },
-    InSubquery { expr: Box<Expr>, query: Box<SelectStmt>, negated: bool },
-    Exists { query: Box<SelectStmt>, negated: bool },
-    ScalarSubquery(Box<SelectStmt>),
-    Like { expr: Box<Expr>, pattern: Box<Expr>, case_insensitive: bool, negated: bool },
-    Cast { expr: Box<Expr>, type_name: TypeName },
-    Case { operand: Option<Box<Expr>>, whens: Vec<(Expr, Expr)>, else_expr: Option<Box<Expr>> },
+    IsBool { expr: Box<Expr>, value: Option<bool>, negated: bool, loc: Loc },
+    IsDistinctFrom { left: Box<Expr>, right: Box<Expr>, negated: bool, loc: Loc },
+    /// `loc`: the BETWEEN keyword
+    Between { expr: Box<Expr>, low: Box<Expr>, high: Box<Expr>, negated: bool, loc: Loc },
+    /// `loc`: the IN keyword
+    InList { expr: Box<Expr>, list: Vec<Expr>, negated: bool, loc: Loc },
+    InSubquery { expr: Box<Expr>, query: Box<SelectStmt>, negated: bool, loc: Loc },
+    Exists { query: Box<SelectStmt>, negated: bool, loc: Loc },
+    ScalarSubquery(Box<SelectStmt>, Loc),
+    /// `loc`: the LIKE keyword
+    Like { expr: Box<Expr>, pattern: Box<Expr>, case_insensitive: bool, negated: bool, loc: Loc },
+    /// `loc`: the :: or the CAST keyword
+    Cast { expr: Box<Expr>, type_name: TypeName, loc: Loc },
+    /// `loc`: the CASE keyword
+    Case { operand: Option<Box<Expr>>, whens: Vec<(Expr, Expr)>, else_expr: Option<Box<Expr>>, loc: Loc },
     /// a function call; `sql_syntax`: written by the grammar for SQL
-    /// syntax such as SUBSTRING(... FROM ...) (COERCE_SQL_SYNTAX)
-    Func { name: String, args: Vec<Expr>, star: bool, distinct: bool, filter: Option<Box<Expr>>, order_by: Vec<OrderItem>, sql_syntax: bool },
+    /// syntax such as SUBSTRING(... FROM ...) (COERCE_SQL_SYNTAX);
+    /// `loc`: the function name
+    Func { name: String, args: Vec<Expr>, star: bool, distinct: bool, filter: Option<Box<Expr>>, order_by: Vec<OrderItem>, sql_syntax: bool, loc: Loc },
     /// VARIADIC arg: the last argument of a call, passed as the variadic
     /// array itself
     Variadic(Box<Expr>),
     /// DEFAULT keyword inside VALUES
     Default,
-    /// ARRAY[a, b, c]
-    Array(Vec<Expr>),
+    /// ARRAY[a, b, c]; `loc`: the ARRAY keyword
+    Array(Vec<Expr>, Loc),
     /// ARRAY(SELECT ...)
-    ArraySubquery(Box<SelectStmt>),
+    ArraySubquery(Box<SelectStmt>, Loc),
     /// expr[index]
     Subscript { expr: Box<Expr>, index: Box<Expr> },
-    /// expr op ANY/ALL (array expression)
-    AnyAll { op: String, left: Box<Expr>, right: Box<Expr>, all: bool },
+    /// expr op ANY/ALL (array expression); `loc`: the operator
+    AnyAll { op: String, left: Box<Expr>, right: Box<Expr>, all: bool, loc: Loc },
     /// expr op ANY/ALL (subquery)
-    AnyAllSubquery { op: String, left: Box<Expr>, query: Box<SelectStmt>, all: bool },
-    /// expr COLLATE name
-    Collate { expr: Box<Expr>, collation: String },
+    AnyAllSubquery { op: String, left: Box<Expr>, query: Box<SelectStmt>, all: bool, loc: Loc },
+    /// expr COLLATE name; `loc`: the COLLATE keyword
+    Collate { expr: Box<Expr>, collation: String, loc: Loc },
+}
+
+fn leftmost(a: Option<usize>, b: Option<usize>) -> Option<usize> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, None) => x,
+        (None, y) => y,
+    }
+}
+
+impl Expr {
+    /// nodeFuncs.c exprLocation() for raw parse trees: the leftmost
+    /// location of the construct
+    pub fn location(&self) -> Option<usize> {
+        match self {
+            Expr::Literal(_, l) | Expr::ColumnRef(_, l) | Expr::Param(_, l) | Expr::Array(_, l) | Expr::Case { loc: l, .. } => l.get(),
+            Expr::BinaryOp { left, loc, .. } | Expr::AnyAll { left, loc, .. } | Expr::IsDistinctFrom { left, loc, .. } => leftmost(loc.get(), left.location()),
+            Expr::AnyAllSubquery { left, loc, .. } => leftmost(loc.get(), left.location()),
+            Expr::UnaryOp { expr, loc, .. }
+            | Expr::IsNull { expr, loc, .. }
+            | Expr::IsBool { expr, loc, .. }
+            | Expr::Between { expr, loc, .. }
+            | Expr::InList { expr, loc, .. }
+            | Expr::InSubquery { expr, loc, .. }
+            | Expr::Like { expr, loc, .. }
+            | Expr::Cast { expr, loc, .. }
+            | Expr::Collate { expr, loc, .. } => leftmost(loc.get(), expr.location()),
+            Expr::Func { args, loc, .. } => args.iter().fold(loc.get(), |acc, a| leftmost(acc, a.location())),
+            Expr::Variadic(e) | Expr::Subscript { expr: e, .. } => e.location(),
+            Expr::ScalarSubquery(_, l) | Expr::ArraySubquery(_, l) | Expr::Exists { loc: l, .. } => l.get(),
+            _ => None,
+        }
+    }
 }

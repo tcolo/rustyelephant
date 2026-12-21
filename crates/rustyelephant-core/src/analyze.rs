@@ -4,7 +4,7 @@
 //! deliberately simple planner folded in (seq scans, nested loops, sort/hash-free
 //! aggregation) until the real optimizer is ported.
 
-use crate::ast::{self, Expr, FromItem, JoinKind, Literal, SelectItem, SelectStmt};
+use crate::ast::{self, Expr, FromItem, JoinKind, Literal, Loc, SelectItem, SelectStmt};
 use crate::catalog::{Catalog, Table};
 use crate::error::{PgError, PgResult, code};
 use crate::pg_err;
@@ -141,7 +141,8 @@ impl<'a> Binder<'a> {
 
     pub fn bind_bool(&mut self, e: &Expr, what: &str) -> PgResult<BExpr> {
         let (b, t) = self.bind_expr(e)?;
-        self.coerce_bool(b, &t, what)
+        // coerce_to_boolean() reports at exprLocation()
+        self.coerce_bool(b, &t, what).map_err(|er| errpos(er, e.location()))
     }
 
     /// Assignment coercion for INSERT/UPDATE targets (transformAssignedExpr).
@@ -327,14 +328,14 @@ impl<'a> Binder<'a> {
     /// GROUP BY items: ordinal, output alias, or input expression
     /// (findTargetlistEntrySQL92: input columns take precedence over aliases).
     fn resolve_group_item(&mut self, g: &Expr, targets: &[SelectItem]) -> PgResult<Expr> {
-        if let Expr::Literal(Literal::Integer(n)) = g {
+        if let Expr::Literal(Literal::Integer(n), _) = g {
             let n: usize = n.parse().unwrap_or(0);
             return match targets.get(n.wrapping_sub(1)) {
                 Some(SelectItem::Expr { expr, .. }) => Ok(expr.clone()),
                 _ => pg_err!(code::INVALID_COLUMN_REFERENCE, "GROUP BY position {n} is not in select list"),
             };
         }
-        if let Expr::ColumnRef(parts) = g
+        if let Expr::ColumnRef(parts, _) = g
             && parts.len() == 1 && self.find_column(&parts[0]).is_none() {
                 for t in targets {
                     if let SelectItem::Expr { expr, alias: Some(a) } = t
@@ -357,14 +358,14 @@ impl<'a> Binder<'a> {
         distinct: bool,
     ) -> PgResult<usize> {
         let _ = targets;
-        if let Expr::Literal(Literal::Integer(n)) = &o.expr {
+        if let Expr::Literal(Literal::Integer(n), _) = &o.expr {
             let n: usize = n.parse().unwrap_or(0);
             if n == 0 || n > cols.len() {
                 return pg_err!(code::INVALID_COLUMN_REFERENCE, "ORDER BY position {n} is not in select list");
             }
             return Ok(n - 1);
         }
-        if let Expr::ColumnRef(parts) = &o.expr
+        if let Expr::ColumnRef(parts, _) = &o.expr
             && parts.len() == 1 {
                 let matches: Vec<usize> = cols.iter().enumerate().filter(|(_, c)| c.name == parts[0]).map(|(i, _)| i).collect();
                 if matches.len() > 1 {
@@ -404,11 +405,25 @@ impl<'a> Binder<'a> {
             ast::SetOp::Except => "EXCEPT",
         };
         if left.columns.len() != right.columns.len() {
-            return pg_err!(code::SYNTAX_ERROR, "each {opname} query must have the same number of columns");
+            // transformSetOperationTree(): at exprLocation(rtargetlist)
+            return Err(errpos(
+                PgError::new(code::SYNTAX_ERROR, format!("each {opname} query must have the same number of columns")),
+                target_expr(&right_stmt, 0).and_then(|e| e.location()),
+            ));
         }
         let mut types = Vec::new();
-        for (l, r) in left.columns.iter().zip(&right.columns) {
-            types.push(select_common_type(&[l.ty.clone(), r.ty.clone()], opname)?);
+        for (i, (l, r)) in left.columns.iter().zip(&right.columns).enumerate() {
+            let (le, re) = (target_expr(&left_stmt, i), target_expr(&right_stmt, i));
+            let t = select_common_type_at(&[l.ty.clone(), r.ty.clone()], opname, &[le.and_then(|e| e.location()), re.and_then(|e| e.location())])?;
+            // an unknown literal arm is coerced at parse time, at its own location
+            for (c, e) in [(l, le), (r, re)] {
+                if let (DataType::Unknown, Some(Expr::Literal(Literal::String(v), loc))) = (&c.ty, e) {
+                    if t != DataType::Unknown && t != DataType::Text {
+                        self.coerce(BExpr::Const(Datum::Text(v.clone())), &DataType::Unknown, &t, false).map_err(|er| errpos(er, loc.get()))?;
+                    }
+                }
+            }
+            types.push(t);
         }
         let cast_side = |q: Query, types: &[DataType]| -> PgResult<Plan> {
             if q.columns.iter().zip(types).all(|(c, t)| &c.ty == t) {
@@ -456,7 +471,7 @@ impl<'a> Binder<'a> {
             self.scopes.push(scope);
             let mut keys = Vec::new();
             for o in &s.order_by {
-                let e = if let Expr::Literal(Literal::Integer(n)) = &o.expr {
+                let e = if let Expr::Literal(Literal::Integer(n), _) = &o.expr {
                     let n: usize = n.parse().unwrap_or(0);
                     if n == 0 || n > columns.len() {
                         self.scopes.pop();
@@ -509,9 +524,9 @@ impl<'a> Binder<'a> {
                             continue;
                         }
                         // bind through a ColumnRef so GROUP BY checks apply
-                        let cref = Expr::ColumnRef(vec![ent.alias.clone(), c.name.clone()]);
+                        let cref = Expr::ColumnRef(vec![ent.alias.clone(), c.name.clone()], Loc::NONE);
                         let (e, ty) = if ent.alias.is_empty() || ent.alias.starts_with('*') {
-                            self.bind_expr(&Expr::ColumnRef(vec![c.name.clone()]))?
+                            self.bind_expr(&Expr::ColumnRef(vec![c.name.clone()], Loc::NONE))?
                         } else {
                             self.bind_expr(&cref)?
                         };
@@ -549,7 +564,7 @@ impl<'a> Binder<'a> {
     }
 
     fn column_origin(&self, e: &Expr) -> (Option<u32>, Option<i16>) {
-        if let Expr::ColumnRef(parts) = e {
+        if let Expr::ColumnRef(parts, _) = e {
             let scope = self.scopes.last().unwrap();
             let (alias, name) = match parts.as_slice() {
                 [n] => (None, n),
@@ -574,7 +589,7 @@ impl<'a> Binder<'a> {
 
     fn bind_from_item(&mut self, item: &FromItem) -> PgResult<(Plan, Vec<RangeEntry>, usize)> {
         match item {
-            FromItem::Table { name, alias, col_aliases } => {
+            FromItem::Table { name, alias, col_aliases, loc } => {
                 // pg_catalog comes first on the search path, then public
                 if let Some(def) = crate::syscat::lookup(name) {
                     let cols = crate::syscat::columns(def);
@@ -592,16 +607,17 @@ impl<'a> Binder<'a> {
                     let rows = crate::syscat::rows(def, self.catalog, self.session);
                     return Ok((Plan::Values { rows }, vec![ent], cols.len()));
                 }
+                // parserOpenTable(): at the RangeVar
                 if name.contains('.') {
-                    return pg_err!(code::UNDEFINED_TABLE, "relation \"{name}\" does not exist");
+                    return Err(errpos(PgError::new(code::UNDEFINED_TABLE, format!("relation \"{name}\" does not exist")), loc.get()));
                 }
-                let t = self.lookup_table(name)?;
+                let t = self.lookup_table(name).map_err(|e| errpos(e, loc.get()))?;
                 let width = t.columns.len();
                 let mut ent = table_entry(t, alias.as_deref(), 0);
                 apply_col_aliases(&mut ent, col_aliases)?;
                 Ok((Plan::SeqScan { table: name.clone() }, vec![ent], width))
             }
-            FromItem::Function { name, args, alias, col_aliases, ordinality } => {
+            FromItem::Function { name, args, alias, col_aliases, ordinality, loc } => {
                 // arguments see enclosing queries, not sibling FROM items (no LATERAL)
                 let saved = std::mem::take(&mut self.scope().entries);
                 let saved_w = std::mem::replace(&mut self.scope().width, 0);
@@ -612,7 +628,11 @@ impl<'a> Binder<'a> {
                     for a in args {
                         b.push(self.bind_expr(a)?);
                     }
-                    self.bind_srf(name, b)
+                    self.bind_srf(name, b).map_err(|e| {
+                        let lits: Vec<&Expr> = args.iter().filter(|a| matches!(a, Expr::Literal(Literal::String(_), _))).collect();
+                        let e = if is_input_error(&e) && lits.len() == 1 { errpos(e, lits[0].location()) } else { e };
+                        errpos(e, loc.get())
+                    })
                 })();
                 self.scope().entries = saved;
                 self.scope().width = saved_w;
@@ -760,11 +780,20 @@ impl<'a> Binder<'a> {
     // Expressions
     // ------------------------------------------------------------------
 
+    /// Errors raised while binding a node point at the node's own
+    /// location (parser_errposition), unless a more specific one was set.
     fn bind_expr(&mut self, e: &Expr) -> PgResult<Typed> {
+        self.bind_expr_node(e).map_err(|err| {
+            let err = if is_input_error(&err) { errpos(err, sole_literal_child(e)) } else { err };
+            errpos(err, own_location(e))
+        })
+    }
+
+    fn bind_expr_node(&mut self, e: &Expr) -> PgResult<Typed> {
         // In an aggregated query, a sub-expression that matches a GROUP BY
         // key (or contains no column references at all) is computed below
         // the Agg node and referenced by position.
-        if self.scope().mode == Mode::PostAgg && !contains_agg(e) && !contains_sublink(e) && !matches!(e, Expr::Literal(_)) {
+        if self.scope().mode == Mode::PostAgg && !contains_agg(e) && !contains_sublink(e) && !matches!(e, Expr::Literal(_, _)) {
             self.scope().mode = Mode::NoAgg("GROUP BY");
             let pre = self.bind_expr(e);
             self.scope().mode = Mode::PostAgg;
@@ -779,9 +808,9 @@ impl<'a> Binder<'a> {
             }
         }
         match e {
-            Expr::Literal(l) => Ok(bind_literal(l)),
-            Expr::ColumnRef(parts) => self.resolve_column(parts),
-            Expr::Param(n) => {
+            Expr::Literal(l, _) => Ok(bind_literal(l)),
+            Expr::ColumnRef(parts, _) => self.resolve_column(parts),
+            Expr::Param(n, _) => {
                 if *n == 0 {
                     return pg_err!(code::UNDEFINED_PARAMETER, "there is no parameter $0");
                 }
@@ -797,44 +826,59 @@ impl<'a> Binder<'a> {
             }
             Expr::Default => pg_err!(code::SYNTAX_ERROR, "DEFAULT is not allowed in this context"),
             Expr::Variadic(_) => pg_err!(code::SYNTAX_ERROR, "VARIADIC is only allowed for the last argument of a function call"),
-            Expr::UnaryOp { op, expr } => {
+            Expr::UnaryOp { op, expr, .. } => {
                 let (b, t) = self.bind_expr(expr)?;
                 match op.as_str() {
-                    "not" => Ok((BExpr::Not(Box::new(self.coerce_bool(b, &t, "NOT")?)), DataType::Bool)),
+                    "not" => Ok((BExpr::Not(Box::new(self.coerce_bool(b, &t, "NOT").map_err(|er| errpos(er, expr.location()))?)), DataType::Bool)),
                     _ => self.make_op(op, None, (b, t)),
                 }
             }
-            Expr::BinaryOp { op, left, right } => self.bind_binary(op, left, right),
-            Expr::IsNull { expr, negated } => {
+            Expr::BinaryOp { op, left, right, .. } => self.bind_binary(op, left, right),
+            Expr::IsNull { expr, negated, .. } => {
                 let (b, _) = self.bind_expr(expr)?;
                 Ok((BExpr::IsNull { expr: Box::new(b), negated: *negated }, DataType::Bool))
             }
-            Expr::IsBool { expr, value, negated } => {
+            Expr::IsBool { expr, value, negated, .. } => {
                 let (b, t) = self.bind_expr(expr)?;
-                let b = self.coerce_bool(b, &t, "IS TRUE")?;
+                let b = self.coerce_bool(b, &t, "IS TRUE").map_err(|er| errpos(er, expr.location()))?;
                 Ok((BExpr::IsBool { expr: Box::new(b), value: *value, negated: *negated }, DataType::Bool))
             }
-            Expr::IsDistinctFrom { left, right, negated } => {
+            Expr::IsDistinctFrom { left, right, negated, .. } => {
                 let (l, lt) = self.bind_expr(left)?;
                 let (r, rt) = self.bind_expr(right)?;
                 let (l, r) = self.resolve_cmp(l, &lt, r, &rt, "=")?;
                 Ok((BExpr::IsDistinct { left: Box::new(l), right: Box::new(r), negated: *negated }, DataType::Bool))
             }
-            Expr::Between { expr, low, high, negated } => {
+            Expr::Between { expr, low, high, negated, .. } => {
                 // transformAExprBetween: a BETWEEN x AND y  =>  a >= x AND a <= y
-                let ge = Expr::BinaryOp { op: ">=".into(), left: expr.clone(), right: low.clone() };
-                let le = Expr::BinaryOp { op: "<=".into(), left: expr.clone(), right: high.clone() };
-                let both = Expr::BinaryOp { op: "and".into(), left: Box::new(ge), right: Box::new(le) };
+                let ge = Expr::BinaryOp { op: ">=".into(), left: expr.clone(), right: low.clone(), loc: Loc::NONE };
+                let le = Expr::BinaryOp { op: "<=".into(), left: expr.clone(), right: high.clone(), loc: Loc::NONE };
+                let both = Expr::BinaryOp { op: "and".into(), left: Box::new(ge), right: Box::new(le), loc: Loc::NONE };
                 let (b, _) = self.bind_expr(&both)?;
                 Ok((if *negated { BExpr::Not(Box::new(b)) } else { b }, DataType::Bool))
             }
-            Expr::InList { expr, list, negated } => {
+            Expr::InList { expr, list, negated, .. } => {
                 let mut bound = vec![self.bind_expr(expr)?];
                 for x in list {
                     bound.push(self.bind_expr(x)?);
                 }
                 let types: Vec<DataType> = bound.iter().map(|(_, t)| t.clone()).collect();
-                let common = select_common_type(&types, "IN")?;
+                // transformAExprIn(): without a common type the list becomes
+                // a = x OR a = y ... (a <> x AND ... for NOT IN)
+                let Ok(common) = select_common_type(&types, "IN") else {
+                    let (opname, mut out) = (if *negated { "<>" } else { "=" }, None);
+                    let mut it = bound.into_iter();
+                    let left = it.next().unwrap();
+                    for r in it {
+                        let (c, _) = self.make_op(opname, Some(left.clone()), r)?;
+                        out = Some(match out {
+                            None => c,
+                            Some(p) if *negated => BExpr::And(Box::new(p), Box::new(c)),
+                            Some(p) => BExpr::Or(Box::new(p), Box::new(c)),
+                        });
+                    }
+                    return Ok((out.unwrap(), DataType::Bool));
+                };
                 let mut casted = Vec::new();
                 for (b, t) in bound {
                     casted.push(self.coerce(b, &t, &common, false)?);
@@ -842,7 +886,7 @@ impl<'a> Binder<'a> {
                 let first = casted.remove(0);
                 Ok((BExpr::InList { expr: Box::new(first), list: casted, negated: *negated }, DataType::Bool))
             }
-            Expr::Like { expr, pattern, case_insensitive, negated } => {
+            Expr::Like { expr, pattern, case_insensitive, negated, .. } => {
                 let (l, lt) = self.bind_expr(expr)?;
                 let (r, rt) = self.bind_expr(pattern)?;
                 // transformAExprOp on the operator the grammar makes of LIKE
@@ -854,12 +898,12 @@ impl<'a> Binder<'a> {
                 };
                 self.make_op(opname, Some((l, lt)), (r, rt))
             }
-            Expr::Array(_) | Expr::ArraySubquery(_) | Expr::Subscript { .. } | Expr::AnyAll { .. } | Expr::AnyAllSubquery { .. } | Expr::Collate { .. } => {
+            Expr::Array(_, _) | Expr::ArraySubquery(..) | Expr::Subscript { .. } | Expr::AnyAll { .. } | Expr::AnyAllSubquery { .. } | Expr::Collate { .. } => {
                 self.bind_array_expr(e)
             }
-            Expr::Cast { expr, type_name } => {
-                let to = type_name.resolve()?;
-                if let (Expr::Array(items), Some(elem)) = (&**expr, to.elem_type()) {
+            Expr::Cast { expr, type_name, .. } => {
+                let to = type_name.resolve().map_err(|e| errpos(e, type_name.loc.get()))?;
+                if let (Expr::Array(items, _), Some(elem)) = (&**expr, to.elem_type()) {
                     if items.is_empty() {
                         return Ok((BExpr::Const(crate::types::ArrayVal::new(vec![], &elem)), to));
                     }
@@ -895,7 +939,7 @@ impl<'a> Binder<'a> {
                 }
                 Ok((BExpr::Cast { expr: Box::new(b), from, to: to.clone(), explicit: true }, to))
             }
-            Expr::Case { operand, whens, else_expr } => {
+            Expr::Case { operand, whens, else_expr, .. } => {
                 let mut conds = Vec::new();
                 let mut results = Vec::new();
                 let op = match operand {
@@ -906,7 +950,10 @@ impl<'a> Binder<'a> {
                     let c = match &op {
                         Some((ob, ot)) => {
                             let (wb, wt) = self.bind_expr(w)?;
-                            let (l, r) = self.resolve_cmp(ob.clone(), ot, wb, &wt, "=")?;
+                            let lit = matches!(w, Expr::Literal(Literal::String(_), _));
+                            let (l, r) = self
+                                .resolve_cmp(ob.clone(), ot, wb, &wt, "=")
+                                .map_err(|e| if lit && is_input_error(&e) { errpos(e, w.location()) } else { e })?;
                             BExpr::Cmp { op: CmpOp::Eq, left: Box::new(l), right: Box::new(r) }
                         }
                         None => self.bind_bool(w, "CASE/WHEN")?,
@@ -922,7 +969,9 @@ impl<'a> Binder<'a> {
                 // first, as "the most significant type in determining preferred type"
                 let mut types: Vec<DataType> = vec![else_b.as_ref().map(|(_, t)| t.clone()).unwrap_or(DataType::Unknown)];
                 types.extend(results.iter().map(|(_, t)| t.clone()));
-                let ty = select_common_type(&types, "CASE")?;
+                let mut locs = vec![else_expr.as_ref().and_then(|e| e.location())];
+                locs.extend(whens.iter().map(|(_, r)| r.location()));
+                let ty = select_common_type_at(&types, "CASE", &locs)?;
                 let mut out = Vec::new();
                 for (c, (r, rt)) in conds.into_iter().zip(results) {
                     out.push((c, self.coerce(r, &rt, &ty, false)?));
@@ -943,19 +992,19 @@ impl<'a> Binder<'a> {
                 }
                 self.bind_func(name, args, *star, *distinct, filter.as_deref())
             }
-            Expr::Exists { query, negated } => {
+            Expr::Exists { query, negated, .. } => {
                 let q = self.bind_subquery(query)?;
                 Ok((BExpr::SubLink { kind: SubLinkKind::Exists, plan: Box::new(q), test: None, negated: *negated }, DataType::Bool))
             }
-            Expr::ScalarSubquery(query) => {
+            Expr::ScalarSubquery(query, loc) => {
                 let q = self.bind_subquery(query)?;
                 if q.columns.len() != 1 {
-                    return pg_err!(code::SYNTAX_ERROR, "subquery must return only one column");
+                    return Err(errpos(PgError::new(code::SYNTAX_ERROR, "subquery must return only one column"), loc.get()));
                 }
                 let ty = q.columns[0].ty.clone();
                 Ok((BExpr::SubLink { kind: SubLinkKind::Scalar, plan: Box::new(q), test: None, negated: false }, ty))
             }
-            Expr::InSubquery { expr, query, negated } => {
+            Expr::InSubquery { expr, query, negated, .. } => {
                 let (l, lt) = self.bind_expr(expr)?;
                 let mut q = self.bind_subquery(query)?;
                 if q.columns.len() != 1 {
@@ -1025,7 +1074,7 @@ impl<'a> Binder<'a> {
 
     fn bind_array_expr(&mut self, e: &Expr) -> PgResult<Typed> {
         match e {
-            Expr::Array(items) => {
+            Expr::Array(items, _) => {
                 if items.is_empty() {
                     return Err(PgError::new(code::INDETERMINATE_DATATYPE, "cannot determine type of empty array")
                         .with_hint("Explicitly cast to the desired type, for example ARRAY[]::integer[]."));
@@ -1035,7 +1084,8 @@ impl<'a> Binder<'a> {
                     bound.push(self.bind_expr(x)?);
                 }
                 let types: Vec<DataType> = bound.iter().map(|x| x.1.clone()).collect();
-                let elem = match select_common_type(&types, "ARRAY")? {
+                let locs: Vec<Option<usize>> = items.iter().map(|x| x.location()).collect();
+                let elem = match select_common_type_at(&types, "ARRAY", &locs)? {
                     DataType::Unknown => DataType::Text,
                     t => t,
                 };
@@ -1053,10 +1103,10 @@ impl<'a> Binder<'a> {
                 }
                 Ok((BExpr::ArrayCons { items: out, elem }, ty))
             }
-            Expr::ArraySubquery(q) => {
+            Expr::ArraySubquery(q, loc) => {
                 let bq = self.bind_subquery(q)?;
                 if bq.columns.len() != 1 {
-                    return pg_err!(code::SYNTAX_ERROR, "subquery must return only one column");
+                    return Err(errpos(PgError::new(code::SYNTAX_ERROR, "subquery must return only one column"), loc.get()));
                 }
                 let elem = bq.columns[0].ty.clone();
                 let elem = if elem == DataType::Unknown { DataType::Text } else { elem };
@@ -1065,7 +1115,10 @@ impl<'a> Binder<'a> {
             Expr::Subscript { expr, index } => {
                 let (b, t) = self.bind_expr(expr)?;
                 let Some(elem) = t.elem_type() else {
-                    return pg_err!(code::DATATYPE_MISMATCH, "cannot subscript type {} because it does not support subscripting", t.name());
+                    return Err(errpos(
+                        PgError::new(code::DATATYPE_MISMATCH, format!("cannot subscript type {} because it does not support subscripting", t.name())),
+                        expr.location(),
+                    ));
                 };
                 let (i, it) = self.bind_expr(index)?;
                 if !(it.is_integer() || it == DataType::Unknown) {
@@ -1074,20 +1127,20 @@ impl<'a> Binder<'a> {
                 let i = self.coerce(i, &it, &DataType::Int8, false)?;
                 Ok((BExpr::Subscript { expr: Box::new(b), index: Box::new(i) }, elem))
             }
-            Expr::AnyAll { op, left, right, all } => {
+            Expr::AnyAll { op, left, right, all, .. } => {
                 let (l, lt) = self.bind_expr(left)?;
                 let (r, rt) = self.bind_expr(right)?;
                 self.make_scalar_array_op(op, (l, lt), (r, rt), *all)
             }
-            Expr::AnyAllSubquery { op, left, query, all } => {
+            Expr::AnyAllSubquery { op, left, query, all, .. } => {
                 let negated = match (op.as_str(), all) {
                     ("=", false) => false,
                     ("<>", true) => true,
                     _ => return pg_err!(code::FEATURE_NOT_SUPPORTED, "{op} {} (subquery) is not implemented yet", if *all { "ALL" } else { "ANY" }),
                 };
-                self.bind_expr(&Expr::InSubquery { expr: left.clone(), query: query.clone(), negated })
+                self.bind_expr(&Expr::InSubquery { expr: left.clone(), query: query.clone(), negated, loc: Loc::NONE })
             }
-            Expr::Collate { expr, collation } => {
+            Expr::Collate { expr, collation, .. } => {
                 let (b, t) = self.bind_expr(expr)?;
                 if !matches!(collation.as_str(), "default" | "C" | "POSIX" | "ucs_basic") {
                     return pg_err!(code::UNDEFINED_OBJECT, "collation \"{collation}\" for encoding \"UTF8\" does not exist");
@@ -1115,8 +1168,8 @@ impl<'a> Binder<'a> {
         match op {
             "and" | "or" => {
                 let what = if op == "and" { "AND" } else { "OR" };
-                let l = self.coerce_bool(l, &lt, what)?;
-                let r = self.coerce_bool(r, &rt, what)?;
+                let l = self.coerce_bool(l, &lt, what).map_err(|er| errpos(er, left.location()))?;
+                let r = self.coerce_bool(r, &rt, what).map_err(|er| errpos(er, right.location()))?;
                 let e = if op == "and" { BExpr::And(Box::new(l), Box::new(r)) } else { BExpr::Or(Box::new(l), Box::new(r)) };
                 Ok((e, DataType::Bool))
             }
@@ -1516,7 +1569,7 @@ impl<'a> Binder<'a> {
         if func_variadic {
             // ParseFuncOrColumn(): a VARIADIC "any" argument must be an array
             if m.proc.variadic == pgcat::ANYOID && !matches!(bound.last(), Some((_, DataType::Array(_)))) {
-                return pg_err!(code::DATATYPE_MISMATCH, "VARIADIC argument must be an array");
+                return Err(errpos(PgError::new(code::DATATYPE_MISMATCH, "VARIADIC argument must be an array"), args.last().and_then(|a| a.location())));
             }
             return self.call_variadic(display, &oids, &m, bound);
         }
@@ -1627,7 +1680,11 @@ impl<'a> Binder<'a> {
             // inline_function(): substitute the arguments into the body
             let body = crate::parser::parse_expr(proc.sql_body.unwrap())?;
             self.inline_args.push(out);
-            let r = self.bind_expr(&body);
+            // locations in the body refer to the function's text
+            let r = self.bind_expr(&body).map_err(|mut e| {
+                e.position = None;
+                e
+            });
             self.inline_args.pop();
             let (e, t) = r?;
             let e = if t.oid() != ret.oid() { self.coerce(e, &t, &ret, false)? } else { e };
@@ -1748,7 +1805,7 @@ impl<'a> Binder<'a> {
         let mut err = None;
         for a in args {
             if contains_agg(a) {
-                err = Some(PgError::new(code::GROUPING_ERROR, "aggregate function calls cannot be nested"));
+                err = Some(errpos(PgError::new(code::GROUPING_ERROR, "aggregate function calls cannot be nested"), first_agg_location(a)));
                 break;
             }
             match self.bind_expr(a) {
@@ -1763,7 +1820,7 @@ impl<'a> Binder<'a> {
         if err.is_none() {
             for o in order_by {
                 if contains_agg(&o.expr) {
-                    err = Some(PgError::new(code::GROUPING_ERROR, "aggregate function calls cannot be nested"));
+                    err = Some(errpos(PgError::new(code::GROUPING_ERROR, "aggregate function calls cannot be nested"), first_agg_location(&o.expr)));
                     break;
                 }
                 match self.bind_expr(&o.expr) {
@@ -1929,6 +1986,129 @@ fn find_in_entries(entries: &[RangeEntry], name: &str) -> PgResult<Option<(usize
     Ok(found)
 }
 
+/// parser_errposition(): attach a 0-based character location as the
+/// error cursor, unless the error already has one
+pub fn errpos(mut e: PgError, loc: Option<usize>) -> PgError {
+    if e.position.is_none() {
+        if let Some(l) = loc {
+            e.position = Some(l + 1);
+        }
+    }
+    e
+}
+
+/// The location a node's own errors report (the operator of an A_Expr,
+/// the name of a FuncCall, the :: of a TypeCast, ...)
+/// transformAssignedExpr(): a type mismatch reports at the expression; an
+/// unknown literal's input error at the literal; length coercions (applied
+/// at execution) report no position.
+pub fn assign_errpos(err: PgError, e: &Expr) -> PgError {
+    if err.sqlstate == code::DATATYPE_MISMATCH {
+        errpos(err, e.location())
+    } else if is_input_error(&err) && matches!(e, Expr::Literal(Literal::String(_), _)) {
+        errpos(err, e.location())
+    } else {
+        err
+    }
+}
+
+/// The i-th target expression of a plain SELECT (None after a `*`).
+fn target_expr(s: &SelectStmt, i: usize) -> Option<&Expr> {
+    if s.set_op.is_some() {
+        return None;
+    }
+    let mut k = 0;
+    for t in &s.targets {
+        match t {
+            SelectItem::Star(_) => return None,
+            SelectItem::Expr { expr, .. } => {
+                if k == i {
+                    return Some(expr);
+                }
+                k += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Location of the first aggregate call inside an expression.
+fn first_agg_location(e: &Expr) -> Option<usize> {
+    let mut found = None;
+    walk_expr(e, &mut |x| {
+        if found.is_none()
+            && let Expr::Func { name, loc, .. } = x
+            && is_aggregate(name)
+        {
+            found = loc.get();
+        }
+    });
+    found
+}
+
+/// select_common_type() with the error at the conflicting input's
+/// exprLocation(), as parser_errposition() does there.
+pub fn select_common_type_at(types: &[DataType], context: &str, locs: &[Option<usize>]) -> PgResult<DataType> {
+    select_common_type(types, context).map_err(|e| {
+        let oids: Vec<u32> = types.iter().map(|t| t.oid()).collect();
+        match crate::pgcat::parse_coerce::select_common_type_from_oids(&oids) {
+            Err((_, b)) => {
+                let i = oids.iter().skip(1).position(|o| *o == b).map(|i| i + 1);
+                errpos(e, i.and_then(|i| locs.get(i).copied().flatten()))
+            }
+            Ok(_) => e,
+        }
+    })
+}
+
+/// The only unknown-literal argument of a node: a coercion of it that
+/// fails reports at the literal (coerce_type() on a Const).
+fn sole_literal_child(e: &Expr) -> Option<usize> {
+    let kids: Vec<&Expr> = match e {
+        Expr::BinaryOp { left, right, .. } => vec![left, right],
+        Expr::UnaryOp { expr, .. } | Expr::Cast { expr, .. } | Expr::IsBool { expr, .. } => vec![expr],
+        Expr::Func { args, .. } | Expr::Array(args, _) => args.iter().collect(),
+        Expr::InList { expr, list, .. } => std::iter::once(&**expr).chain(list.iter()).collect(),
+        Expr::Between { expr, low, high, .. } => vec![expr, low, high],
+        Expr::IsDistinctFrom { left, right, .. } => vec![left, right],
+        Expr::AnyAll { left, .. } => vec![left],
+        _ => vec![],
+    };
+    let lits: Vec<&Expr> = kids.into_iter().filter(|k| matches!(k, Expr::Literal(Literal::String(_), _))).collect();
+    match lits.as_slice() {
+        [one] => one.location(),
+        _ => None,
+    }
+}
+
+/// Errors of a datatype's input function (as opposed to a length coercion
+/// applied afterwards, which reports no position).
+fn is_input_error(e: &PgError) -> bool {
+    matches!(e.sqlstate, "22P02" | "22007" | "22008" | "22003" | "22015" | "22009") && !e.message.starts_with("numeric field overflow")
+}
+
+fn own_location(e: &Expr) -> Option<usize> {
+    match e {
+        Expr::Literal(_, l) | Expr::ColumnRef(_, l) | Expr::Param(_, l) | Expr::Array(_, l) => l.get(),
+        Expr::BinaryOp { loc, .. }
+        | Expr::UnaryOp { loc, .. }
+        | Expr::IsNull { loc, .. }
+        | Expr::IsBool { loc, .. }
+        | Expr::IsDistinctFrom { loc, .. }
+        | Expr::Between { loc, .. }
+        | Expr::InList { loc, .. }
+        | Expr::InSubquery { loc, .. }
+        | Expr::Like { loc, .. }
+        | Expr::Cast { loc, .. }
+        | Expr::Case { loc, .. }
+        | Expr::Func { loc, .. }
+        | Expr::AnyAll { loc, .. }
+        | Expr::AnyAllSubquery { loc, .. }
+        | Expr::Collate { loc, .. } => loc.get(),
+        _ => None,
+    }
+}
+
 /// make_const(): a literal's value and type
 pub fn literal_datum(l: &Literal) -> (Datum, DataType) {
     match bind_literal(l) {
@@ -2031,7 +2211,7 @@ pub fn contains_agg(e: &Expr) -> bool {
 pub fn contains_sublink(e: &Expr) -> bool {
     let mut found = false;
     walk_expr(e, &mut |x| {
-        if matches!(x, Expr::Exists { .. } | Expr::ScalarSubquery(_) | Expr::InSubquery { .. } | Expr::ArraySubquery(_) | Expr::AnyAllSubquery { .. }) {
+        if matches!(x, Expr::Exists { .. } | Expr::ScalarSubquery(..) | Expr::InSubquery { .. } | Expr::ArraySubquery(..) | Expr::AnyAllSubquery { .. }) {
             found = true;
         }
     });
@@ -2064,7 +2244,7 @@ fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             walk_expr(expr, f);
             walk_expr(pattern, f);
         }
-        Expr::Case { operand, whens, else_expr } => {
+        Expr::Case { operand, whens, else_expr, .. } => {
             if let Some(o) = operand {
                 walk_expr(o, f);
             }
@@ -2076,7 +2256,7 @@ fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
                 walk_expr(x, f);
             }
         }
-        Expr::Func { args, .. } | Expr::Array(args) => args.iter().for_each(|x| walk_expr(x, f)),
+        Expr::Func { args, .. } | Expr::Array(args, _) => args.iter().for_each(|x| walk_expr(x, f)),
         Expr::Subscript { expr, index } => {
             walk_expr(expr, f);
             walk_expr(index, f);
@@ -2129,9 +2309,9 @@ fn figure_colname(e: &Expr) -> String {
 /// type or keyword, 0 = nothing useful (FigureColnameInternal()).
 fn figure_colname_internal(e: &Expr) -> (Option<String>, u8) {
     match e {
-        Expr::ColumnRef(parts) => (parts.last().cloned(), 2),
+        Expr::ColumnRef(parts, _) => (parts.last().cloned(), 2),
         Expr::Func { name, .. } => (Some(name.strip_prefix("pg_catalog.").unwrap_or(name).to_string()), 2),
-        Expr::Cast { expr, type_name } => {
+        Expr::Cast { expr, type_name, .. } => {
             let (n, strength) = figure_colname_internal(expr);
             if strength <= 1
                 && let Ok(t) = type_name.resolve() {
@@ -2155,7 +2335,7 @@ fn figure_colname_internal(e: &Expr) -> (Option<String>, u8) {
             (Some("case".into()), 1)
         }
         Expr::Exists { .. } => (Some("exists".into()), 2),
-        Expr::ScalarSubquery(q) => match q.targets.first() {
+        Expr::ScalarSubquery(q, _) => match q.targets.first() {
             Some(SelectItem::Expr { alias: Some(a), .. }) => (Some(a.clone()), 2),
             Some(SelectItem::Expr { expr, .. }) => {
                 let (n, s) = figure_colname_internal(expr);
@@ -2163,8 +2343,8 @@ fn figure_colname_internal(e: &Expr) -> (Option<String>, u8) {
             }
             _ => (None, 0),
         },
-        Expr::Literal(Literal::Bool(_)) => (Some("bool".into()), 1),
-        Expr::Array(_) | Expr::ArraySubquery(_) => (Some("array".into()), 2),
+        Expr::Literal(Literal::Bool(_), _) => (Some("bool".into()), 1),
+        Expr::Array(_, _) | Expr::ArraySubquery(..) => (Some("array".into()), 2),
         Expr::Subscript { expr, .. } | Expr::Collate { expr, .. } => figure_colname_internal(expr),
         _ => (None, 0),
     }

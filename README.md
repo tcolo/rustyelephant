@@ -93,7 +93,7 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **Types:** bool, int2/4/8, float4/8, **numeric** (arbitrary precision with PostgreSQL's scale rules, `select_div_scale`, NaN/±Infinity and `numeric(p,s)`), text, `varchar(n)` and `char(n)`, plus date/time types (below). Unknown-literal and parameter type resolution work as in PostgreSQL.
 - **DDL/DML:** CREATE TABLE (PRIMARY KEY, UNIQUE, NOT NULL, DEFAULT, serial, named constraints), ALTER TABLE (see below), DROP and TRUNCATE, `CREATE [UNIQUE] INDEX` / `DROP INDEX` / `ALTER INDEX ... RENAME`. INSERT supports VALUES, SELECT and DEFAULT VALUES, and INSERT, UPDATE and DELETE all support RETURNING. Constraint errors carry PostgreSQL's messages and DETAIL lines.
 - **Transactions:** BEGIN, COMMIT and ROLLBACK at repeatable read, `SAVEPOINT` / `RELEASE` / `ROLLBACK TO` (which also leaves the aborted state), the aborted-transaction state (25P02), and implicit transactions for multi-statement queries. Statements outside a block retry with a fresh snapshot after a conflict, which gives them read committed behavior. Also CHECKPOINT, DEALLOCATE and DISCARD.
-- **Protocol:** simple and extended query, text and binary formats (including binary numeric), typed or inferred parameters, NOTICE/WARNING messages, SQLSTATE plus detail, hint and syntax-error position, and SET/SHOW.
+- **Protocol:** simple and extended query, text and binary formats (including binary numeric), typed or inferred parameters, NOTICE/WARNING messages, SQLSTATE plus detail, hint and the error position PostgreSQL reports, and SET/SHOW.
 
 ## ALTER TABLE and savepoints
 
@@ -250,9 +250,9 @@ errors; `catalog.sql` covers psql's describe commands,
 catalog and information_schema queries, arrays, reg* types and
 set-returning functions; `alter_savepoint.sql` covers ALTER TABLE (including
 psql's view of the result and its error messages) and savepoints; `datetime.sql` runs under UTC, Europe/Madrid,
-America/New_York, Asia/Kolkata and a numeric offset. The comparison ignores error cursor positions
-(`at character N` and psql's `LINE n:` lines), because only syntax errors
-report them so far. The psycopg check (29 cases)
+America/New_York, Asia/Kolkata and a numeric offset. The comparison is byte for byte, error cursors
+(`at character N` and psql's `LINE n:` lines) included; `cursors.sql` covers
+where those cursors point (`LOOSE=1` strips them). The psycopg check (29 cases)
 covers parameters, binary results (including dates, timestamps and intervals), prepared statements, SQLSTATE-mapped
 exceptions and transaction status. The reflection check (29 cases) covers psycopg's
 `TypeInfo` lookups, `reg*` and array parameters, binary arrays, hand-written
@@ -271,5 +271,4 @@ defaults, primary keys, indexes, unique constraints) plus an ORM round trip.
   - set-returning functions nested inside select-list expressions, LATERAL
   - WITH/CTEs, window functions, views, sequences as standalone objects, COPY
   - password authentication
-  - error positions for errors other than syntax errors
 - **Numeric details:** `sqrt`, `exp`, `ln` and `^` with numeric arguments compute in float8.

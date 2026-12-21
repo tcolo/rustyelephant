@@ -376,7 +376,7 @@ impl Session {
                             for (e, &ci) in row.iter().zip(&targets) {
                                 if !matches!(e, Expr::Default) {
                                     let (x, ty) = b.bind_scalar(e)?;
-                                    b.coerce_assign(x, &ty, &t.columns[ci].name, &t.columns[ci].ty)?;
+                                    b.coerce_assign(x, &ty, &t.columns[ci].name, &t.columns[ci].ty).map_err(|er| crate::analyze::assign_errpos(er, e))?;
                                 }
                             }
                         }
@@ -394,7 +394,7 @@ impl Session {
                         }
                         let ci = t.column_index(c).ok_or_else(|| no_column(c, &t.name))?;
                         let (x, ty) = b.bind_scalar(e)?;
-                        b.coerce_assign(x, &ty, c, &t.columns[ci].ty)?;
+                        b.coerce_assign(x, &ty, c, &t.columns[ci].ty).map_err(|er| crate::analyze::assign_errpos(er, e))?;
                     }
                     if let Some(w) = &u.where_clause {
                         b.bind_bool(w, "WHERE")?;
@@ -933,8 +933,13 @@ fn eval_default(storage: &Storage, t: &Table, ci: usize, info: &SessionInfo) -> 
     let cat = Catalog::new();
     let mut b = Binder::new(&cat, info, &[]);
     b.push_empty_scope("DEFAULT expressions");
-    let (e, ty) = b.bind_scalar(d)?;
-    let e = b.coerce_assign(e, &ty, &col.name, &col.ty)?;
+    // the default's locations refer to the CREATE TABLE text
+    let nopos = |mut e: PgError| {
+        e.position = None;
+        e
+    };
+    let (e, ty) = b.bind_scalar(d).map_err(nopos)?;
+    let e = b.coerce_assign(e, &ty, &col.name, &col.ty).map_err(nopos)?;
     let ctx = ExecCtx::new(&cat, &NoRows, &[], info);
     eval(&e, &vec![], &ctx, None)
 }
@@ -1109,8 +1114,10 @@ fn choose_index_name(cat: &Catalog, table: &str, cols: &[String]) -> String {
 fn create_index(storage: &Storage, txn: &mut Txn, cat: &Catalog, ci: &CreateIndexStmt) -> PgResult<ExecResult> {
     let t = lookup(cat, &ci.table)?;
     let mut columns = Vec::new();
-    for c in &ci.columns {
-        columns.push(t.column_index(c).ok_or_else(|| PgError::new(code::UNDEFINED_COLUMN, format!("column \"{c}\" does not exist")))?);
+    for (k, c) in ci.columns.iter().enumerate() {
+        // ComputeIndexAttrs(): at the IndexElem
+        let at = ci.column_locs.get(k).and_then(|l| l.get());
+        columns.push(t.column_index(c).ok_or_else(|| crate::analyze::errpos(PgError::new(code::UNDEFINED_COLUMN, format!("column \"{c}\" does not exist")), at))?);
     }
     let name = match &ci.name {
         Some(n) => {
@@ -1218,7 +1225,7 @@ fn insert(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, i
                     }
                     let (x, ty) = b.bind_scalar(e)?;
                     let col = &t.columns[ci];
-                    let x = b.coerce_assign(x, &ty, &col.name, &col.ty)?;
+                    let x = b.coerce_assign(x, &ty, &col.name, &col.ty).map_err(|er| crate::analyze::assign_errpos(er, e))?;
                     vals.push(Some(eval(&x, &vec![], &ctx, None)?));
                 }
                 out.push(vals);
@@ -1355,7 +1362,7 @@ fn update(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, u
             continue;
         }
         let (x, ty) = b.bind_scalar(e)?;
-        assigns.push((ci, Some(b.coerce_assign(x, &ty, c, &t.columns[ci].ty)?)));
+        assigns.push((ci, Some(b.coerce_assign(x, &ty, c, &t.columns[ci].ty).map_err(|er| crate::analyze::assign_errpos(er, e))?)));
     }
     let src = TxnRows { storage, txn, catalog: cat };
     let ctx = ExecCtx::new(cat, &src, params, info);

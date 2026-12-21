@@ -685,7 +685,7 @@ fn parse_adbin_ref(s: &str) -> Option<(u32, usize)> {
 }
 
 pub fn has_default(c: &crate::catalog::Column) -> bool {
-    c.serial || c.default.as_ref().is_some_and(|e| !matches!(e, ast::Expr::Literal(ast::Literal::Null)))
+    c.serial || c.default.as_ref().is_some_and(|e| !matches!(e, ast::Expr::Literal(ast::Literal::Null, _)))
 }
 
 /// Column default as pg_get_expr(adbin, adrelid[, pretty]) prints it.
@@ -1777,7 +1777,7 @@ mod tests {
             columns: vec![
                 Column { name: "id".into(), ty: DataType::Int4, not_null: true, default: None, serial: true, seq_name: None, not_null_name: None },
                 Column { name: "email".into(), ty: DataType::Varchar(Some(100)), not_null: true, default: None, serial: false, seq_name: None, not_null_name: None },
-                Column { name: "score".into(), ty: DataType::Numeric(Some((8, 2))), not_null: false, default: Some(ast::Expr::Literal(ast::Literal::Integer("0".into()))), serial: false, seq_name: None, not_null_name: None },
+                Column { name: "score".into(), ty: DataType::Numeric(Some((8, 2))), not_null: false, default: Some(ast::Expr::Literal(ast::Literal::Integer("0".into()), ast::Loc::NONE)), serial: false, seq_name: None, not_null_name: None },
             ],
             unique: vec![
                 UniqueConstraint { name: "customers_pkey".into(), columns: vec![0], primary: true },

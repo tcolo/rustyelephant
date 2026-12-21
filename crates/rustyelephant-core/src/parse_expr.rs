@@ -50,9 +50,9 @@ pub fn cook_default(e: &Expr, col: &DataType) -> PgResult<Node> {
 /// transformExprRecurse()
 pub fn transform_expr(e: &Expr) -> PgResult<Node> {
     match e {
-        Expr::Literal(l) => Ok(make_const(l)),
-        Expr::Cast { expr, type_name } => transform_type_cast(expr, type_name),
-        Expr::BinaryOp { op, left, right } => match op.as_str() {
+        Expr::Literal(l, _) => Ok(make_const(l)),
+        Expr::Cast { expr, type_name, .. } => transform_type_cast(expr, type_name),
+        Expr::BinaryOp { op, left, right, .. } => match op.as_str() {
             "and" | "or" => {
                 let bop = if op == "and" { BoolOp::And } else { BoolOp::Or };
                 let ctx = if op == "and" { "AND" } else { "OR" };
@@ -60,7 +60,7 @@ pub fn transform_expr(e: &Expr) -> PgResult<Node> {
                 // of the same operator on its left side
                 let mut items = vec![&**right];
                 let mut l = &**left;
-                while let Expr::BinaryOp { op: lop, left: ll, right: lr } = l {
+                while let Expr::BinaryOp { op: lop, left: ll, right: lr, .. } = l {
                     if lop != op {
                         break;
                     }
@@ -81,12 +81,12 @@ pub fn transform_expr(e: &Expr) -> PgResult<Node> {
                 make_op(op, Some(l), r)
             }
         },
-        Expr::UnaryOp { op, expr } if op == "not" => {
+        Expr::UnaryOp { op, expr, .. } if op == "not" => {
             Ok(Node::BoolExpr { op: BoolOp::Not, args: vec![coerce_to_boolean(transform_expr(expr)?, "NOT")?] })
         }
-        Expr::UnaryOp { op, expr } => make_op(op, None, transform_expr(expr)?),
-        Expr::IsNull { expr, negated } => Ok(Node::NullTest { arg: Box::new(transform_expr(expr)?), is_null: !negated }),
-        Expr::IsBool { expr, value, negated } => {
+        Expr::UnaryOp { op, expr, .. } => make_op(op, None, transform_expr(expr)?),
+        Expr::IsNull { expr, negated, .. } => Ok(Node::NullTest { arg: Box::new(transform_expr(expr)?), is_null: !negated }),
+        Expr::IsBool { expr, value, negated, .. } => {
             let (kind, ctx) = match (value, negated) {
                 (Some(true), false) => (BoolTestType::IsTrue, "IS TRUE"),
                 (Some(true), true) => (BoolTestType::IsNotTrue, "IS NOT TRUE"),
@@ -97,7 +97,7 @@ pub fn transform_expr(e: &Expr) -> PgResult<Node> {
             };
             Ok(Node::BooleanTest { arg: Box::new(coerce_to_boolean(transform_expr(expr)?, ctx)?), kind })
         }
-        Expr::IsDistinctFrom { left, right, negated } => {
+        Expr::IsDistinctFrom { left, right, negated, .. } => {
             // transformAExprDistinct(): an = operator relabeled
             let Node::OpExpr { opno, ret, args } = make_op("=", Some(transform_expr(left)?), transform_expr(right)?)? else {
                 return Err(unsupported("IS DISTINCT FROM"));
@@ -108,7 +108,7 @@ pub fn transform_expr(e: &Expr) -> PgResult<Node> {
             let d = Node::DistinctExpr { opno, args };
             Ok(if *negated { Node::BoolExpr { op: BoolOp::Not, args: vec![d] } } else { d })
         }
-        Expr::Between { expr, low, high, negated } => {
+        Expr::Between { expr, low, high, negated, .. } => {
             // transformAExprBetween(): a >= b AND a <= c / a < b OR a > c
             let (o1, o2, bop) = if *negated { ("<", ">", BoolOp::Or) } else { (">=", "<=", BoolOp::And) };
             let a1 = make_op(o1, Some(transform_expr(expr)?), transform_expr(low)?)?;
@@ -116,8 +116,8 @@ pub fn transform_expr(e: &Expr) -> PgResult<Node> {
             let ctx = if *negated { "NOT BETWEEN" } else { "BETWEEN" };
             Ok(Node::BoolExpr { op: bop, args: vec![coerce_to_boolean(a1, ctx)?, coerce_to_boolean(a2, ctx)?] })
         }
-        Expr::InList { expr, list, negated } => transform_in(expr, list, *negated),
-        Expr::Like { expr, pattern, case_insensitive, negated } => {
+        Expr::InList { expr, list, negated, .. } => transform_in(expr, list, *negated),
+        Expr::Like { expr, pattern, case_insensitive, negated, .. } => {
             let op = match (case_insensitive, negated) {
                 (false, false) => "~~",
                 (false, true) => "!~~",
@@ -126,15 +126,15 @@ pub fn transform_expr(e: &Expr) -> PgResult<Node> {
             };
             make_op(op, Some(transform_expr(expr)?), transform_expr(pattern)?)
         }
-        Expr::Case { operand, whens, else_expr } => transform_case(operand.as_deref(), whens, else_expr.as_deref()),
-        Expr::Func { name, args, star, distinct, filter, order_by, sql_syntax } => {
+        Expr::Case { operand, whens, else_expr, .. } => transform_case(operand.as_deref(), whens, else_expr.as_deref()),
+        Expr::Func { name, args, star, distinct, filter, order_by, sql_syntax, .. } => {
             if *star || *distinct || filter.is_some() || !order_by.is_empty() {
                 return Err(unsupported("aggregate call"));
             }
             transform_func(name, args, *sql_syntax)
         }
-        Expr::Array(items) => transform_array(items, 0, 0, -1),
-        Expr::Collate { expr, collation } => {
+        Expr::Array(items, _) => transform_array(items, 0, 0, -1),
+        Expr::Collate { expr, collation, .. } => {
             let arg = transform_expr(expr)?;
             Ok(Node::CollateExpr { arg: Box::new(arg), collation: collation.clone() })
         }
@@ -154,7 +154,7 @@ fn transform_type_cast(arg: &Expr, tn: &ast::TypeName) -> PgResult<Node> {
     let target = tn.resolve()?;
     let (toid, tmod) = (target.oid(), crate::syscat::typmod_of(&target));
     let expr = match (arg, target.elem_type()) {
-        (Expr::Array(items), Some(elem)) => transform_array(items, toid, elem.oid(), tmod)?,
+        (Expr::Array(items, _), Some(elem)) => transform_array(items, toid, elem.oid(), tmod)?,
         _ => transform_expr(arg)?,
     };
     let input = expr_type(&expr);
@@ -169,7 +169,7 @@ fn transform_array(items: &[Expr], array_ty: u32, elem_ty: u32, typmod: i32) -> 
     let mut multidims = false;
     let mut elems = Vec::new();
     for e in items {
-        if let Expr::Array(sub) = e {
+        if let Expr::Array(sub, _) = e {
             elems.push(transform_array(sub, array_ty, elem_ty, typmod)?);
             multidims = true;
         } else {
