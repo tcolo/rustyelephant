@@ -20,6 +20,8 @@ pub enum DataType {
     Int8,
     Float4,
     Float8,
+    /// the void pseudo-type (results of functions like setseed())
+    Void,
     /// numeric(precision, scale); None = unconstrained
     Numeric(Option<(u32, i32)>),
     Text,
@@ -132,6 +134,7 @@ impl DataType {
             DataType::Array(e) => e.array_oid(),
             DataType::Json => 114,
             DataType::Unknown => 705,
+            DataType::Void => 2278,
         }
     }
 
@@ -167,6 +170,7 @@ impl DataType {
             30 => DataType::OidVector,
             114 => DataType::Json,
             705 => DataType::Unknown,
+            2278 => DataType::Void,
             _ => {
                 let elem = crate::pgcat::get_element_type(oid);
                 if elem == 0 || elem == 22 || elem == 30 {
@@ -212,7 +216,7 @@ impl DataType {
             DataType::Int2Vector => 1006,
             DataType::OidVector => 1013,
             DataType::Json => 199,
-            DataType::NodeTree | DataType::Array(_) | DataType::Unknown => 0,
+            DataType::NodeTree | DataType::Array(_) | DataType::Unknown | DataType::Void => 0,
         }
     }
 
@@ -268,6 +272,7 @@ impl DataType {
             DataType::Array(e) => format!("{}[]", e.name()),
             DataType::Json => "json".into(),
             DataType::Unknown => "unknown".into(),
+            DataType::Void => "void".into(),
         }
     }
 
@@ -299,6 +304,7 @@ impl DataType {
             DataType::Array(e) => array_typname(e),
             DataType::Json => "json",
             DataType::Unknown => "unknown",
+            DataType::Void => "void",
         }
     }
 
@@ -531,7 +537,9 @@ impl Datum {
     pub fn as_numeric(&self) -> Option<Numeric> {
         match self {
             Datum::Numeric(n) => Some(n.clone()),
-            Datum::Float4(_) | Datum::Float8(_) => Numeric::from_f64(self.as_f64()?).ok(),
+            // float4_numeric / float8_numeric
+            Datum::Float4(v) => crate::adt::float::float_to_numeric(*v as f64, true).ok(),
+            Datum::Float8(v) => crate::adt::float::float_to_numeric(*v, false).ok(),
             other => other.as_i64().map(Numeric::from_i64),
         }
     }
@@ -552,8 +560,8 @@ impl Datum {
             Datum::Int2(v) => v.to_string(),
             Datum::Int4(v) => v.to_string(),
             Datum::Int8(v) => v.to_string(),
-            Datum::Float4(v) => float4_out(*v),
-            Datum::Float8(v) => float_out(*v),
+            Datum::Float4(v) => crate::adt::float::float4out(*v),
+            Datum::Float8(v) => crate::adt::float::float8out(*v),
             Datum::Numeric(n) => n.to_string(),
             Datum::Text(s) => s.clone(),
             Datum::Date(d) => crate::datetime::date_out(*d),
@@ -796,49 +804,14 @@ fn oid_in(s: &str, ty: &DataType) -> PgResult<u32> {
     Ok(v as u32)
 }
 
-/// float8out with extra_float_digits = 1 (the default since PG 12):
-/// shortest representation that round-trips.
+/// float8out (adt::float)
 pub fn float_out(v: f64) -> String {
-    if v.is_nan() {
-        "NaN".into()
-    } else if v.is_infinite() {
-        if v > 0.0 { "Infinity".into() } else { "-Infinity".into() }
-    } else if v == 0.0 && v.is_sign_negative() {
-        "-0".into()
-    } else {
-        let abs = v.abs();
-        if abs != 0.0 && !(1e-4..1e15).contains(&abs) {
-            // PostgreSQL switches to exponent notation like printf %g
-            let s = format!("{:e}", v);
-            // Rust: 1e20 -> "1e20"; PG prints "1e+20"
-            if let Some((m, e)) = s.split_once('e') {
-                let (sign, digits) = if let Some(d) = e.strip_prefix('-') { ("-", d) } else { ("+", e) };
-                let digits = if digits.len() < 2 { format!("0{digits}") } else { digits.to_string() };
-                return format!("{m}e{sign}{digits}");
-            }
-            s
-        } else {
-            format!("{}", v)
-        }
-    }
+    crate::adt::float::float8out(v)
 }
 
-/// float4out: shortest representation that round-trips as float4.
+/// float4out (adt::float)
 pub fn float4_out(v: f32) -> String {
-    if v.is_nan() || v.is_infinite() || v == 0.0 {
-        return float_out(v as f64);
-    }
-    let abs = v.abs();
-    if !(1e-4..1e15).contains(&abs) {
-        let s = format!("{:e}", v);
-        if let Some((m, e)) = s.split_once('e') {
-            let (sign, digits) = if let Some(d) = e.strip_prefix('-') { ("-", d) } else { ("+", e) };
-            let digits = if digits.len() < 2 { format!("0{digits}") } else { digits.to_string() };
-            return format!("{m}e{sign}{digits}");
-        }
-        return s;
-    }
-    format!("{}", v)
+    crate::adt::float::float4out(v)
 }
 
 /// Type input functions (int4in, boolin, float8in, ...).
@@ -860,15 +833,9 @@ pub fn datum_from_text(s: &str, ty: &DataType) -> PgResult<Datum> {
         DataType::Int2 => Datum::Int2(crate::adt::numutils::pg_strtoint16(s)?),
         DataType::Int4 => Datum::Int4(crate::adt::numutils::pg_strtoint32(s)?),
         DataType::Int8 => Datum::Int8(crate::adt::numutils::pg_strtoint64(s)?),
-        DataType::Float4 | DataType::Float8 => {
-            let v = match t.to_ascii_lowercase().as_str() {
-                "nan" => f64::NAN,
-                "infinity" | "inf" | "+infinity" | "+inf" => f64::INFINITY,
-                "-infinity" | "-inf" => f64::NEG_INFINITY,
-                _ => t.parse::<f64>().map_err(|_| bad())?,
-            };
-            if matches!(ty, DataType::Float4) { Datum::Float4(v as f32) } else { Datum::Float8(v) }
-        }
+        // float4in / float8in
+        DataType::Float4 => Datum::Float4(crate::adt::float::float4in(s)?),
+        DataType::Float8 => Datum::Float8(crate::adt::float::float8in(s)?),
         DataType::Numeric(m) => {
             let n = Numeric::parse(s)?;
             match m {
@@ -877,6 +844,8 @@ pub fn datum_from_text(s: &str, ty: &DataType) -> PgResult<Datum> {
             }
         }
         DataType::Text | DataType::Unknown => Datum::Text(s.to_string()),
+        // void_in accepts anything
+        DataType::Void => Datum::Text(String::new()),
         DataType::Date => Datum::Date(crate::datetime::date_in(s)?),
         DataType::Time(p) => Datum::Time(round_prec(crate::datetime::time_in(s)?, *p)),
         DataType::Timestamp(p) => Datum::Timestamp(round_prec(crate::datetime::timestamp_in(s)?, *p)),
@@ -1061,8 +1030,20 @@ pub fn cast_datum(d: Datum, from: &DataType, to: &DataType, explicit: bool) -> P
             })
         }
         DataType::Float4 | DataType::Float8 => {
+            let single = matches!(to, DataType::Float4);
+            // numeric_float4 / numeric_float8 go through the text form and
+            // float4in / float8in
+            if let Datum::Numeric(n) = &d {
+                let t = n.to_string();
+                return Ok(if single { Datum::Float4(crate::adt::float::float4in(&t)?) } else { Datum::Float8(crate::adt::float::float8in(&t)?) });
+            }
             let f = d.as_f64().ok_or_else(|| cannot_cast_err(from, to))?;
-            Ok(if matches!(to, DataType::Float4) { Datum::Float4(f as f32) } else { Datum::Float8(f) })
+            Ok(if single {
+                // dtof() checks the narrowing; i4tof and friends cannot fail
+                if let Datum::Float8(_) = d { Datum::Float4(crate::adt::float::dtof(f)?) } else { Datum::Float4(f as f32) }
+            } else {
+                Datum::Float8(f)
+            })
         }
         DataType::Bool => match d {
             Datum::Int4(i) if explicit => Ok(Datum::Bool(i != 0)),

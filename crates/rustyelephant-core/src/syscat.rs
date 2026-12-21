@@ -408,7 +408,10 @@ fn apply_typmod(ty: DataType, typmod: i32) -> DataType {
 /// format_type(oid, typmod). A NULL typmod prints the plain SQL name
 /// ("character"); an explicit -1 prints bpchar as "bpchar", as PostgreSQL does.
 pub fn format_type(oid: u32, typmod: Option<i32>) -> String {
-    let Some(ty) = type_by_oid(oid) else { return "???".into() };
+    let Some(ty) = type_by_oid(oid) else {
+        // any other built-in type (void, point, ...) by its catalog row
+        return if crate::pgcat::type_row(oid).is_some() { crate::pgcat::format_type_be(oid) } else { "???".into() };
+    };
     let (inner, suffix) = match ty {
         DataType::Array(e) => (*e, "[]"),
         other => (other, ""),

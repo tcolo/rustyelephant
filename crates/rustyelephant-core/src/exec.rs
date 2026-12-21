@@ -453,6 +453,8 @@ enum AggState {
     Bool(Option<bool>),
     Str(Option<String>),
     Arr(Option<Vec<Datum>>),
+    FloatAccum(crate::adt::float::Accum),
+    Regr(crate::adt::float::RegrAccum),
 }
 
 fn init_state(a: &AggSpec) -> AggState {
@@ -473,6 +475,8 @@ fn init_state(a: &AggSpec) -> AggState {
         AggFunc::BoolAnd | AggFunc::BoolOr => AggState::Bool(None),
         AggFunc::StringAgg => AggState::Str(None),
         AggFunc::ArrayAgg => AggState::Arr(None),
+        AggFunc::FloatAccum(_) => AggState::FloatAccum(Default::default()),
+        AggFunc::Regr(_) => AggState::Regr(Default::default()),
     }
 }
 
@@ -483,6 +487,14 @@ fn advance(a: &AggSpec, st: &mut AggState, args: &[Datum]) -> PgResult<()> {
         return Ok(());
     }
     match st {
+        AggState::FloatAccum(acc) => acc.add(args[0].as_f64().unwrap())?,
+        AggState::Regr(acc) => {
+            // strict in both arguments
+            if args[1].is_null() {
+                return Ok(());
+            }
+            acc.add(args[0].as_f64().unwrap(), args[1].as_f64().unwrap())?
+        }
         AggState::SumInterval(s) => {
             let Datum::Interval(v) = args[0] else { return Ok(()) };
             *s = Some(match s {
@@ -553,6 +565,17 @@ fn advance(a: &AggSpec, st: &mut AggState, args: &[Datum]) -> PgResult<()> {
 
 fn finalize(a: &AggSpec, st: &AggState) -> PgResult<Datum> {
     Ok(match st {
+        AggState::FloatAccum(acc) => {
+            let AggFunc::FloatAccum(f) = a.func else { unreachable!() };
+            acc.finish(f).map(Datum::Float8).unwrap_or(Datum::Null)
+        }
+        AggState::Regr(acc) => {
+            let AggFunc::Regr(f) = a.func else { unreachable!() };
+            match (f, acc.finish(f)) {
+                (crate::adt::float::RegrFinal::Count, Some(c)) => Datum::Int8(c as i64),
+                (_, v) => v.map(Datum::Float8).unwrap_or(Datum::Null),
+            }
+        }
         AggState::Arr(None) => Datum::Null,
         AggState::Arr(Some(v)) => crate::types::ArrayVal::new(v.clone(), &a.arg_type),
         AggState::Count(n) => Datum::Int8(*n),
@@ -1125,32 +1148,22 @@ fn arith(op: ArithOp, ty: &DataType, l: &Datum, r: &Datum) -> PgResult<Datum> {
         };
         return make_int(v.ok_or_else(|| int_range(ty))?, ty);
     }
+    // float.h: float4_pl ... float8_div with their overflow, underflow
+    // and division checks; ^ is dpow()
+    use crate::adt::float::{ArithKind, FloatOp, float4_arith, float8_arith};
     let (a, b) = (l.as_f64().unwrap(), r.as_f64().unwrap());
-    let v = match op {
-        ArithOp::Add => a + b,
-        ArithOp::Sub => a - b,
-        ArithOp::Mul => a * b,
-        ArithOp::Div => {
-            if b == 0.0 {
-                return Err(div0());
-            }
-            a / b
-        }
+    let kind = match op {
+        ArithOp::Add => ArithKind::Add,
+        ArithOp::Sub => ArithKind::Sub,
+        ArithOp::Mul => ArithKind::Mul,
+        ArithOp::Div => ArithKind::Div,
         ArithOp::Mod => unreachable!("no float %"),
-        ArithOp::Pow => {
-            if a == 0.0 && b < 0.0 {
-                return pg_err!("2201F", "zero raised to a negative power is undefined");
-            }
-            if a < 0.0 && b.fract() != 0.0 {
-                return pg_err!("2201F", "a negative number raised to a non-integer power yields a complex result");
-            }
-            a.powf(b)
-        }
+        ArithOp::Pow => return Ok(make_float(crate::adt::float::call(FloatOp::Pow, &[a, b], 0)?, ty)),
     };
-    if v.is_infinite() && a.is_finite() && b.is_finite() {
-        return pg_err!(code::NUMERIC_VALUE_OUT_OF_RANGE, "value out of range: overflow");
+    if *ty == DataType::Float4 {
+        return Ok(Datum::Float4(float4_arith(kind, a as f32, b as f32)?));
     }
-    Ok(make_float(v, ty))
+    Ok(make_float(float8_arith(kind, a, b)?, ty))
 }
 
 /// LIKE matching with % and _ and backslash escape (like_match.c).

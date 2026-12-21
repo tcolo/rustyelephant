@@ -38,6 +38,15 @@ impl CmpOp {
     }
 }
 
+/// pseudorandomfuncs.c
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum RandomOp {
+    Double,
+    Normal,
+    IntRange,
+    Setseed,
+}
+
 /// Built-in scalar functions (a tiny pg_proc).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ScalarFunc {
@@ -53,6 +62,10 @@ pub enum ScalarFunc {
     Dt(crate::datetime_ops::DtOp),
     /// int.c / int8.c functions (adt::int)
     Int(crate::adt::int::IntOp),
+    /// float.c functions (adt::float)
+    Float(crate::adt::float::FloatOp),
+    /// random(), random_normal(), random(min, max), setseed()
+    Random(RandomOp),
     Substr,
     Btrim,
     Ltrim,
@@ -80,7 +93,6 @@ pub enum ScalarFunc {
     Sign,
     Greatest,
     Least,
-    Random,
     Pi,
     Version,
     CurrentUser,
@@ -106,6 +118,10 @@ pub enum AggFunc {
     BoolOr,
     StringAgg,
     ArrayAgg,
+    /// float8_accum aggregates over float4/float8 (avg, variance, stddev, ...)
+    FloatAccum(crate::adt::float::AccumFinal),
+    /// float8_regr_accum aggregates (regr_*, covar_*, corr)
+    Regr(crate::adt::float::RegrFinal),
 }
 
 #[derive(Debug, Clone, PartialEq)]

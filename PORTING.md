@@ -64,6 +64,8 @@ step.
 | aggregates: resolution over pg_proc/pg_aggregate | `bind_agg` | done; execution is still hand-written (nodeAgg.c not ported) |
 | `utils/adt/numutils.c`: `pg_strtoint16_safe`, `pg_strtoint32_safe`, `pg_strtoint64_safe` (int2in/int4in/int8in: hex, octal, binary, underscores) | `adt/numutils.rs` | done |
 | `utils/adt/int.c`, `int8.c`: bitwise operators, shifts, `gcd`, `lcm`, `larger`/`smaller`; `numeric_fac` | `adt/int.rs` | done (arithmetic and comparisons were already matched; to be checked against the C) |
+| `utils/adt/float.c` and `utils/float.h`: `float4in`/`float8in` (with a `strtod` that accepts hex floats and reports ERANGE like glibc), arithmetic overflow/underflow checks, `dtof`, `dpow`, `dexp`, `dlog1`, `dlog10`, `dsqrt`, `dcbrt`, the trig and degree-trig functions (`sind` etc. with their exactness tricks), hyperbolic functions, `erf`, `erfc`, `gamma`, `lgamma`, `width_bucket_float8`, and the `float8_accum` / `float8_regr_accum` aggregates (`avg`, `variance`, `stddev`, `regr_*`, `covar_*`, `corr` over float inputs); `common/d2s.c`/`f2s.c` output thresholds; `numeric.c` `float4_numeric`/`float8_numeric` | `adt/float.rs` | done; math functions call glibc's libm, as PostgreSQL does |
+| `common/pg_prng.c` and `utils/adt/pseudorandomfuncs.c`: xoroshiro128** with splitmix64 seeding; `random()`, `random_normal()`, `random(min, max)`, `setseed()` | `adt/pg_prng.rs`, `funcs.rs` | done; a seed gives PostgreSQL's exact sequence |
 | `parser/scan.l`: numeric literal rules (`decinteger`, `hexinteger`, `octinteger`, `bininteger`, `numeric`, `real`, fail and junk rules, `process_integer_literal`); `parse_node.c` `make_const` for oversize integers | `lexer.rs` (`scan_number`), `analyze.rs` (`bind_literal`) | done; the parser also accepts generic prefix operators (`~x`) |
 | `utils/adt/int.c`, `int8.c`, `float.c`, the rest of `numeric.c`, `varlena.c`, `datetime.c`, `timestamp.c`, `arrayfuncs.c` | existing Rust code, to be checked against the C | later |
 | `utils/adt/ruleutils.c` (deparsing) | small approximation in `syscat.rs` | later |
@@ -104,7 +106,9 @@ step.
   The AST carries no source locations yet, so errors raised after parsing
   (bad literal input, unknown columns) have no error cursor; syntax and
   lexer errors do. `1..2` reports "." where PostgreSQL's scanner has a
-  ".." token.
+  ".." token. The statistics aggregates over integer and numeric inputs
+  (`stddev(int)` and friends, `numeric_accum` in `numeric.c`) are not
+  implemented yet.
 
 ## Order and why
 

@@ -268,7 +268,7 @@ impl Session {
         let tz = crate::datetime::zone_from_setting(&zone).unwrap_or_else(|_| crate::datetime::Tz::utc());
         let mut settings = default_settings();
         settings.insert("timezone".into(), tz.name().to_string());
-        let info = SessionInfo { user: user.to_string(), database: db.name.clone(), settings: Arc::new(settings.clone()) };
+        let info = SessionInfo { user: user.to_string(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default() };
         Session { db, txn: None, info, settings, tz }
     }
 

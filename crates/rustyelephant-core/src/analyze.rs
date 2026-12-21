@@ -66,6 +66,9 @@ pub struct SessionInfo {
     pub database: String,
     /// run-time settings (GUCs) as of the statement, for current_setting()
     pub settings: std::sync::Arc<std::collections::BTreeMap<String, String>>,
+    /// the session's random() generator (pseudorandomfuncs.c's prng_state),
+    /// seeded on first use unless setseed() was called
+    pub prng: std::sync::Arc<std::sync::Mutex<Option<crate::adt::pg_prng::PgPrngState>>>,
 }
 
 pub struct Binder<'a> {
@@ -1774,6 +1777,45 @@ impl<'a> Binder<'a> {
             };
             want.push(w);
         }
+        // the float.c aggregates are chosen by their pg_aggregate transition
+        // and final functions
+        let mut func = func;
+        if let Some(agg) = pgcat::data::AGGREGATES.iter().find(|a| a.func == m.proc.oid) {
+            use crate::adt::float::{AccumFinal as A, RegrFinal as R};
+            let fname = |oid: u32| pgcat::proc_row(oid).map(|p| p.src).unwrap_or("");
+            let fin = fname(agg.finalfn);
+            match fname(agg.transfn) {
+                "float8_accum" | "float4_accum" => {
+                    func = AggFunc::FloatAccum(match fin {
+                        "float8_avg" => A::Avg,
+                        "float8_var_pop" => A::VarPop,
+                        "float8_var_samp" => A::VarSamp,
+                        "float8_stddev_pop" => A::StddevPop,
+                        "float8_stddev_samp" => A::StddevSamp,
+                        _ => return Err(not_impl()),
+                    })
+                }
+                "float8_regr_accum" => {
+                    func = AggFunc::Regr(match fin {
+                        "float8_regr_sxx" => R::Sxx,
+                        "float8_regr_syy" => R::Syy,
+                        "float8_regr_sxy" => R::Sxy,
+                        "float8_regr_avgx" => R::AvgX,
+                        "float8_regr_avgy" => R::AvgY,
+                        "float8_regr_r2" => R::R2,
+                        "float8_regr_slope" => R::Slope,
+                        "float8_regr_intercept" => R::Intercept,
+                        "float8_covar_pop" => R::CovarPop,
+                        "float8_covar_samp" => R::CovarSamp,
+                        "float8_corr" => R::Corr,
+                        _ => return Err(not_impl()),
+                    })
+                }
+                "int8inc_float8_float8" => func = AggFunc::Regr(R::Count),
+                _ if matches!(func, AggFunc::FloatAccum(_) | AggFunc::Regr(_)) => return Err(not_impl()),
+                _ => {}
+            }
+        }
         // aggregates whose transition functions are implemented (nodeAgg.c
         // with pg_aggregate is not ported yet)
         let implemented = match m.proc.src {
@@ -1985,13 +2027,29 @@ fn agg_by_name(name: &str, star: bool, nargs: usize) -> Option<AggFunc> {
         ("bool_or", false, 1) => AggFunc::BoolOr,
         ("string_agg", false, 2) => AggFunc::StringAgg,
         ("array_agg", false, 1) => AggFunc::ArrayAgg,
+        // the statistics aggregates; the binder picks the variant from
+        // pg_aggregate (numeric and integer inputs are not implemented yet)
+        ("var_pop" | "var_samp" | "variance" | "stddev_pop" | "stddev_samp" | "stddev", false, 1) => {
+            AggFunc::FloatAccum(crate::adt::float::AccumFinal::VarSamp)
+        }
+        (
+            "regr_count" | "regr_sxx" | "regr_syy" | "regr_sxy" | "regr_avgx" | "regr_avgy" | "regr_r2" | "regr_slope" | "regr_intercept"
+            | "covar_pop" | "covar_samp" | "corr",
+            false,
+            2,
+        ) => AggFunc::Regr(crate::adt::float::RegrFinal::Count),
         _ => return None,
     })
 }
 
 fn is_agg_name(name: &str) -> bool {
     let name = name.strip_prefix("pg_catalog.").unwrap_or(name);
-    matches!(name, "count" | "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "every" | "string_agg" | "array_agg")
+    matches!(
+        name,
+        "count" | "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "every" | "string_agg" | "array_agg" | "var_pop" | "var_samp"
+            | "variance" | "stddev_pop" | "stddev_samp" | "stddev" | "regr_count" | "regr_sxx" | "regr_syy" | "regr_sxy" | "regr_avgx"
+            | "regr_avgy" | "regr_r2" | "regr_slope" | "regr_intercept" | "covar_pop" | "covar_samp" | "corr"
+    )
 }
 
 /// Does the expression contain an aggregate call at this query level?

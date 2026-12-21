@@ -33,6 +33,22 @@ pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) 
     if let F::Int(op) = f {
         return crate::adt::int::call(op, &a, ty);
     }
+    if let F::Float(op) = f {
+        // all float.c functions are strict
+        if a.iter().any(|d| d.is_null()) {
+            return Ok(Datum::Null);
+        }
+        let count = if op == crate::adt::float::FloatOp::WidthBucket { a[3].as_i64().unwrap_or(0) } else { 0 };
+        let args: Vec<f64> = a.iter().take(3).map(|d| d.as_f64().unwrap_or(f64::NAN)).collect();
+        let v = crate::adt::float::call(op, &args, count)?;
+        return Ok(match ty {
+            DataType::Int4 => Datum::Int4(v as i32),
+            _ => Datum::Float8(v),
+        });
+    }
+    if let F::Random(op) = f {
+        return random(op, &a, ty, session);
+    }
     // Non-strict functions first
     match f {
         F::Coalesce => return Ok(a.into_iter().find(|d| !d.is_null()).unwrap_or(Datum::Null)),
@@ -58,7 +74,7 @@ pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) 
             }
             return Ok(best.unwrap_or(Datum::Null));
         }
-        F::Random => return Ok(Datum::Float8(random_f64())),
+
         F::Pi => return Ok(Datum::Float8(std::f64::consts::PI)),
         F::Version => return Ok(Datum::Text(VERSION.into())),
         F::CurrentUser => return Ok(Datum::Text(session.user.clone())),
@@ -314,5 +330,65 @@ mod tests {
     fn md5() {
         assert_eq!(super::md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
         assert_eq!(super::md5_hex(b"hello"), "5d41402abc4b2a76b9719d911017c592");
+    }
+}
+
+/// pseudorandomfuncs.c: drandom, drandom_normal, int4random/int8random,
+/// setseed, over the session's pg_prng state
+fn random(op: crate::plan::RandomOp, a: &[Datum], ty: &DataType, session: &SessionInfo) -> PgResult<Datum> {
+    use crate::adt::pg_prng::PgPrngState;
+    use crate::plan::RandomOp;
+    if a.iter().any(|d| d.is_null()) {
+        return Ok(Datum::Null);
+    }
+    let mut guard = session.prng.lock().unwrap();
+    if op == RandomOp::Setseed {
+        let seed = a[0].as_f64().unwrap();
+        if !(-1.0..=1.0).contains(&seed) || seed.is_nan() {
+            return pg_err!(
+                code::INVALID_PARAMETER_VALUE,
+                "setseed parameter {} is out of allowed range [-1,1]",
+                crate::funcs::fmt_g(seed)
+            );
+        }
+        *guard = Some(PgPrngState::fseed(seed));
+        // a void result prints as an empty string (void_out)
+        return Ok(Datum::Text(String::new()));
+    }
+    // initialize_prng(): seed from a random source on first use
+    let state = guard.get_or_insert_with(|| PgPrngState::seed(random_f64().to_bits() ^ std::process::id() as u64));
+    Ok(match op {
+        RandomOp::Double => Datum::Float8(state.double()),
+        RandomOp::Normal => {
+            let (mean, stddev) = (a[0].as_f64().unwrap(), a[1].as_f64().unwrap());
+            Datum::Float8(stddev * state.double_normal() + mean)
+        }
+        RandomOp::IntRange => {
+            let (rmin, rmax) = (a[0].as_i64().unwrap(), a[1].as_i64().unwrap());
+            if rmin > rmax {
+                return pg_err!(code::INVALID_PARAMETER_VALUE, "lower bound must be less than or equal to upper bound");
+            }
+            let v = state.int64_range(rmin, rmax);
+            if *ty == DataType::Int4 { Datum::Int4(v as i32) } else { Datum::Int8(v) }
+        }
+        RandomOp::Setseed => unreachable!(),
+    })
+}
+
+/// printf("%g")
+pub fn fmt_g(v: f64) -> String {
+    if v.is_nan() {
+        return "nan".into();
+    }
+    let s = format!("{:.5e}", v);
+    let (m, e) = s.split_once('e').unwrap();
+    let e: i32 = e.parse().unwrap();
+    if (-4..6).contains(&e) {
+        let digits = (5 - e).max(0) as usize;
+        let f = format!("{:.*}", digits, v);
+        if f.contains('.') { f.trim_end_matches('0').trim_end_matches('.').to_string() } else { f }
+    } else {
+        let m = if m.contains('.') { m.trim_end_matches('0').trim_end_matches('.') } else { m };
+        format!("{m}e{}{:02}", if e < 0 { '-' } else { '+' }, e.abs())
     }
 }

@@ -176,7 +176,7 @@ fn push_down(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
 }
 
 fn volatile(f: ScalarFunc) -> bool {
-    matches!(f, ScalarFunc::Random | ScalarFunc::Dt(crate::datetime_ops::DtOp::ClockTimestamp))
+    matches!(f, ScalarFunc::Random(_) | ScalarFunc::Dt(crate::datetime_ops::DtOp::ClockTimestamp))
 }
 
 pub fn pk_name(t: &Table) -> String {

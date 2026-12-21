@@ -250,7 +250,7 @@ impl Numeric {
     pub fn nan() -> Self {
         Numeric { kind: Kind::NaN, neg: false, mag: BigUint::zero(), scale: 0 }
     }
-    fn inf(neg: bool) -> Self {
+    pub fn inf(neg: bool) -> Self {
         Numeric { kind: if neg { Kind::NegInf } else { Kind::PosInf }, neg, mag: BigUint::zero(), scale: 0 }
     }
     fn finite(neg: bool, mag: BigUint, scale: u32) -> Self {
