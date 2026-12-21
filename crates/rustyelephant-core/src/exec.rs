@@ -1095,7 +1095,7 @@ fn arith(op: ArithOp, ty: &DataType, l: &Datum, r: &Datum) -> PgResult<Datum> {
             ArithOp::Mul => a.mul(&b)?,
             ArithOp::Div => a.div(&b)?,
             ArithOp::Mod => a.rem(&b)?,
-            ArithOp::Pow => unreachable!("pow is float8"),
+            ArithOp::Pow => a.power(&b)?,
         }));
     }
     if ty.is_integer() {
@@ -1116,7 +1116,7 @@ fn arith(op: ArithOp, ty: &DataType, l: &Datum, r: &Datum) -> PgResult<Datum> {
                 }
                 Some(a.checked_rem(b).unwrap_or(0))
             }
-            ArithOp::Pow => unreachable!("pow is float8"),
+            ArithOp::Pow => unreachable!("no integer ^ operator"),
         };
         return make_int(v.ok_or_else(|| int_range(ty))?, ty);
     }

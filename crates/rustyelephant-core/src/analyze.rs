@@ -12,6 +12,7 @@ use crate::datetime_ops::DtOp;
 use crate::plan::*;
 use crate::numeric::Numeric;
 use crate::types::{DataType, Datum, can_coerce, cast_datum};
+use crate::pgcat;
 
 #[derive(Debug, Clone)]
 struct ScopeCol {
@@ -787,21 +788,7 @@ impl<'a> Binder<'a> {
                 let (b, t) = self.bind_expr(expr)?;
                 match op.as_str() {
                     "not" => Ok((BExpr::Not(Box::new(self.coerce_bool(b, &t, "NOT")?)), DataType::Bool)),
-                    "-" | "+" if t == DataType::Interval => {
-                        if op == "+" {
-                            return Ok((b, t));
-                        }
-                        Ok((BExpr::Func { func: ScalarFunc::Dt(DtOp::IntervalNeg), args: vec![b], ty: DataType::Interval }, DataType::Interval))
-                    }
-                    "-" | "+" => {
-                        let t2 = if t == DataType::Unknown { DataType::Float8 } else { t.clone() };
-                        if !t2.is_numeric() {
-                            return Err(op_not_exist(&format!("{op} {}", t.name())));
-                        }
-                        let b = self.coerce(b, &t, &t2, false)?;
-                        if op == "+" { Ok((b, t2)) } else { Ok((BExpr::Neg { ty: t2.clone(), expr: Box::new(b) }, t2)) }
-                    }
-                    _ => Err(op_not_exist(&format!("{op} {}", t.name()))),
+                    _ => self.make_op(op, None, (b, t)),
                 }
             }
             Expr::BinaryOp { op, left, right } => self.bind_binary(op, left, right),
@@ -845,18 +832,14 @@ impl<'a> Binder<'a> {
             Expr::Like { expr, pattern, case_insensitive, negated } => {
                 let (l, lt) = self.bind_expr(expr)?;
                 let (r, rt) = self.bind_expr(pattern)?;
-                let opname = if *case_insensitive { "~~*" } else { "~~" };
-                for t in [&lt, &rt] {
-                    if !(t.is_string() || *t == DataType::Unknown) {
-                        return Err(op_not_exist(&format!("{} {opname} {}", lt.name(), rt.name())));
-                    }
-                }
-                let l = self.coerce(l, &lt, &DataType::Text, false)?;
-                let r = self.coerce(r, &rt, &DataType::Text, false)?;
-                Ok((
-                    BExpr::Like { expr: Box::new(l), pattern: Box::new(r), case_insensitive: *case_insensitive, negated: *negated },
-                    DataType::Bool,
-                ))
+                // transformAExprOp on the operator the grammar makes of LIKE
+                let opname = match (*case_insensitive, *negated) {
+                    (false, false) => "~~",
+                    (false, true) => "!~~",
+                    (true, false) => "~~*",
+                    (true, true) => "!~~*",
+                };
+                self.make_op(opname, Some((l, lt)), (r, rt))
             }
             Expr::Array(_) | Expr::ArraySubquery(_) | Expr::Subscript { .. } | Expr::AnyAll { .. } | Expr::AnyAllSubquery { .. } | Expr::Collate { .. } => {
                 self.bind_array_expr(e)
@@ -1166,27 +1149,7 @@ impl<'a> Binder<'a> {
             Expr::AnyAll { op, left, right, all } => {
                 let (l, lt) = self.bind_expr(left)?;
                 let (r, rt) = self.bind_expr(right)?;
-                let Some(cmp) = CmpOp::from_sql(op) else {
-                    return pg_err!(code::FEATURE_NOT_SUPPORTED, "operator {op} with ANY/ALL is not implemented yet");
-                };
-                let (r, rt) = if rt == DataType::Unknown {
-                    let at = DataType::Array(Box::new(if lt == DataType::Unknown { DataType::Text } else { lt.clone() }));
-                    (self.coerce(r, &rt, &at, false)?, at)
-                } else {
-                    (r, rt)
-                };
-                let Some(elem) = rt.elem_type() else {
-                    return pg_err!(code::WRONG_OBJECT_TYPE, "op ANY/ALL (array) requires array on right side");
-                };
-                let target = self.cmp_target(&lt, &elem, op)?;
-                let l = self.coerce(l, &lt, &target, false)?;
-                let r = if target != elem {
-                    let at = DataType::Array(Box::new(target.clone()));
-                    BExpr::Cast { expr: Box::new(r), from: rt.clone(), to: at, explicit: false }
-                } else {
-                    r
-                };
-                Ok((BExpr::ScalarArrayOp { op: cmp, left: Box::new(l), right: Box::new(r), all: *all }, DataType::Bool))
+                self.make_scalar_array_op(op, (l, lt), (r, rt), *all)
             }
             Expr::AnyAllSubquery { op, left, query, all } => {
                 let negated = match (op.as_str(), all) {
@@ -1229,78 +1192,178 @@ impl<'a> Binder<'a> {
                 let e = if op == "and" { BExpr::And(Box::new(l), Box::new(r)) } else { BExpr::Or(Box::new(l), Box::new(r)) };
                 Ok((e, DataType::Bool))
             }
-            "=" | "<>" | "<" | "<=" | ">" | ">=" => {
-                let (l, r) = self.resolve_cmp(l, &lt, r, &rt, op)?;
-                Ok((BExpr::Cmp { op: CmpOp::from_sql(op).unwrap(), left: Box::new(l), right: Box::new(r) }, DataType::Bool))
+            _ => self.make_op(op, Some((l, lt)), (r, rt)),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Operators: make_op() of parse_oper.c. The operator is chosen by the
+    // ported oper()/left_oper() over PostgreSQL 19.0's pg_operator; its
+    // implementation function (oprcode's prosrc) picks the executor node.
+    // ------------------------------------------------------------------
+
+    /// The type an operand is coerced to for a declared argument type:
+    /// the operand's own type when it already is that type (keeping its
+    /// typmod), the other operand's type for an unknown literal that
+    /// binary_oper_exact() matched to it, else the declared type.
+    fn operand_type(actual: &DataType, other: Option<&DataType>, declared: u32) -> Option<DataType> {
+        if *actual != DataType::Unknown && actual.oid() == declared {
+            return Some(actual.clone());
+        }
+        if let Some(o) = other {
+            if *o != DataType::Unknown && o.oid() == declared {
+                return Some(o.clone());
             }
-            "||" if lt.is_array() || rt.is_array() => {
-                use crate::syscat::CatFunc as C;
-                let (func, ty, l, r) = if lt.is_array() && (rt.is_array() || rt == DataType::Unknown) {
-                    let r = self.coerce(r, &rt, &lt, false)?;
-                    (C::ArrayCat, lt.clone(), l, r)
-                } else if lt.is_array() {
-                    let e = lt.elem_type().unwrap();
-                    let r = self.coerce(r, &rt, &e, false)?;
-                    (C::ArrayAppend, lt.clone(), l, r)
-                } else if lt == DataType::Unknown {
-                    let l = self.coerce(l, &lt, &rt, false)?;
-                    (C::ArrayCat, rt.clone(), l, r)
-                } else {
-                    let e = rt.elem_type().unwrap();
-                    let l = self.coerce(l, &lt, &e, false)?;
-                    (C::ArrayPrepend, rt.clone(), l, r)
-                };
-                Ok((BExpr::Cat { func, args: vec![l, r], ty: ty.clone() }, ty))
+        }
+        match DataType::from_oid(declared)? {
+            // bpchar without a length: compare as text (no padding)
+            DataType::Char(_) => Some(DataType::Text),
+            t => Some(t),
+        }
+    }
+
+    /// Look up an operator (oper() or left_oper()) and resolve its
+    /// polymorphic argument and result types.
+    fn lookup_op(&self, opname: &str, lt: Option<&DataType>, rt: &DataType) -> PgResult<ResolvedOp> {
+        let name = opname.strip_prefix("pg_catalog.").map(|n| format!("pg_catalog.{n}")).unwrap_or_else(|| opname.to_string());
+        let (op, mut actual, mut declared) = match lt {
+            Some(lt) => {
+                let op = pgcat::parse_oper::oper(&name, lt.oid(), rt.oid())?;
+                (op, vec![lt.oid(), rt.oid()], vec![op.left, op.right])
             }
-            "~" | "~*" | "!~" | "!~*" => {
-                let ok = |t: &DataType| t.is_string() || *t == DataType::Unknown;
-                if !ok(&lt) || !ok(&rt) {
-                    return Err(op_not_exist(&format!("{} {op} {}", lt.name(), rt.name())));
+            None => {
+                let op = pgcat::parse_oper::left_oper(&name, rt.oid())?;
+                (op, vec![rt.oid()], vec![op.right])
+            }
+        };
+        let result = pgcat::parse_coerce::enforce_generic_type_consistency(&actual, &mut declared, op.result, false)?;
+        // make_fn_arguments(): an argument declared with a polymorphic type
+        // keeps its own type
+        for (d, a) in declared.iter_mut().zip(actual.iter_mut()) {
+            if pgcat::parse_coerce::is_polymorphic_type(*d) {
+                *d = *a;
+            }
+        }
+        let proc = pgcat::proc_row(op.code);
+        let src = proc.map(|p| p.src).unwrap_or("");
+        let proname = proc.map(|p| p.name).unwrap_or("");
+        Ok(ResolvedOp { op, declared, result, src, proname })
+    }
+
+    fn op_not_implemented(r: &ResolvedOp) -> PgError {
+        let (l, rt) = if r.declared.len() == 2 { (r.declared[0], r.declared[1]) } else { (0, r.declared[0]) };
+        PgError::new(
+            code::FEATURE_NOT_SUPPORTED,
+            format!("operator {} is not implemented yet", pgcat::parse_oper::op_signature_string(r.op.name, l, rt)),
+        )
+        .with_detail(format!("Its implementation function {} has not been ported.", r.proname))
+    }
+
+    /// make_op(): an operator expression. `l` is None for a prefix operator.
+    fn make_op(&mut self, opname: &str, l: Option<Typed>, r: Typed) -> PgResult<Typed> {
+        let (r, rt) = r;
+        let Some((l, lt)) = l else {
+            let ro = self.lookup_op(opname, None, &rt)?;
+            let Some(target) = Self::operand_type(&rt, None, ro.declared[0]) else { return Err(Self::op_not_implemented(&ro)) };
+            let e = self.coerce(r, &rt, &target, false)?;
+            return match op_impl(&ro) {
+                Some(OpImpl::Neg) if target == DataType::Interval => {
+                    Ok((BExpr::Func { func: ScalarFunc::Dt(DtOp::IntervalNeg), args: vec![e], ty: DataType::Interval }, DataType::Interval))
                 }
-                let l = self.coerce_to_text(l, &lt)?;
-                let r = self.coerce_to_text(r, &rt)?;
-                Ok((
-                    BExpr::Regex { expr: Box::new(l), pattern: Box::new(r), case_insensitive: op.ends_with('*'), negated: op.starts_with('!') },
-                    DataType::Bool,
-                ))
+                Some(OpImpl::Neg) if target.is_numeric() => Ok((BExpr::Neg { ty: target.clone(), expr: Box::new(e) }, target)),
+                Some(OpImpl::Plus) if target.is_numeric() => Ok((e, target)),
+                _ => Err(Self::op_not_implemented(&ro)),
+            };
+        };
+        let ro = self.lookup_op(opname, Some(&lt), &rt)?;
+        let (Some(tl), Some(tr), Some(rty)) = (
+            Self::operand_type(&lt, Some(&rt), ro.declared[0]),
+            Self::operand_type(&rt, Some(&lt), ro.declared[1]),
+            DataType::from_oid(ro.result),
+        ) else {
+            return Err(Self::op_not_implemented(&ro));
+        };
+        let Some(imp) = op_impl(&ro) else { return Err(Self::op_not_implemented(&ro)) };
+        match imp {
+            OpImpl::Cmp(cmp) => {
+                let target = cmp_operand_type(&tl, &tr)?;
+                let l = self.coerce(l, &lt, &target, false)?;
+                let r = self.coerce(r, &rt, &target, false)?;
+                Ok((BExpr::Cmp { op: cmp, left: Box::new(l), right: Box::new(r) }, DataType::Bool))
             }
-            "||" => {
-                let ok = |t: &DataType| t.is_string() || *t == DataType::Unknown;
-                if !ok(&lt) && !ok(&rt) {
-                    return Err(op_not_exist(&format!("{} || {}", lt.name(), rt.name())));
-                }
-                let l = self.coerce_to_text(l, &lt)?;
-                let r = self.coerce_to_text(r, &rt)?;
+            OpImpl::Arith(aop) => {
+                // cross-type operators (int48pl, float48mul, ...) compute
+                // in the result type
+                let l = self.coerce(l, &lt, &tl, false)?;
+                let l = self.coerce(l, &tl, &rty, false)?;
+                let r = self.coerce(r, &rt, &tr, false)?;
+                let r = self.coerce(r, &tr, &rty, false)?;
+                Ok((BExpr::Arith { op: aop, ty: rty.clone(), left: Box::new(l), right: Box::new(r) }, rty))
+            }
+            OpImpl::Datetime => {
+                let l = self.coerce(l, &lt, &tl, false)?;
+                let r = self.coerce(r, &rt, &tr, false)?;
+                self.bind_datetime_arith(ro.op.name, l, &tl, r, &tr).map_err(|_| Self::op_not_implemented(&ro))
+            }
+            OpImpl::TextCat => {
+                // textcat, and anytextcat/textanycat, which apply the other
+                // operand's output function
+                let l = self.coerce(l, &lt, &tl, false)?;
+                let r = self.coerce(r, &rt, &tr, false)?;
+                let l = self.coerce_to_text(l, &tl)?;
+                let r = self.coerce_to_text(r, &tr)?;
                 Ok((BExpr::Concat(Box::new(l), Box::new(r)), DataType::Text))
             }
-            "+" | "-" | "*" | "/" if lt.is_datetime() || rt.is_datetime() => self.bind_datetime_arith(op, l, &lt, r, &rt),
-            "+" | "-" | "*" | "/" | "%" | "^" => {
-                let aop = match op {
-                    "+" => ArithOp::Add,
-                    "-" => ArithOp::Sub,
-                    "*" => ArithOp::Mul,
-                    "/" => ArithOp::Div,
-                    "%" => ArithOp::Mod,
-                    _ => ArithOp::Pow,
-                };
-                let ty = match (&lt, &rt) {
-                    (DataType::Unknown, DataType::Unknown) => {
-                        return pg_err!(code::AMBIGUOUS_FUNCTION, "operator is not unique: unknown {op} unknown");
-                    }
-                    (DataType::Unknown, t) | (t, DataType::Unknown) if t.is_numeric() => t.clone(),
-                    (a, b) if a.is_numeric() && b.is_numeric() => DataType::numeric_common(a, b),
-                    _ => return Err(op_not_exist(&format!("{} {op} {}", lt.name(), rt.name()))),
-                };
-                let ty = if aop == ArithOp::Pow { DataType::Float8 } else { ty };
-                if aop == ArithOp::Mod && ty.is_float() {
-                    return Err(op_not_exist(&format!("{} % {}", ty.name(), ty.name())));
-                }
-                let l = self.coerce(l, &lt, &ty, false)?;
-                let r = self.coerce(r, &rt, &ty, false)?;
-                Ok((BExpr::Arith { op: aop, ty: ty.clone(), left: Box::new(l), right: Box::new(r) }, ty))
+            OpImpl::Array(func) => {
+                let l = self.coerce(l, &lt, &tl, false)?;
+                let r = self.coerce(r, &rt, &tr, false)?;
+                Ok((BExpr::Cat { func, args: vec![l, r], ty: rty.clone() }, rty))
             }
-            _ => Err(op_not_exist(&format!("{} {op} {}", lt.name(), rt.name()))),
+            OpImpl::Regex { ci, negated } => {
+                let l = self.coerce(l, &lt, &tl, false)?;
+                let r = self.coerce(r, &rt, &tr, false)?;
+                let l = self.coerce_to_text(l, &tl)?;
+                let r = self.coerce_to_text(r, &tr)?;
+                Ok((BExpr::Regex { expr: Box::new(l), pattern: Box::new(r), case_insensitive: ci, negated }, DataType::Bool))
+            }
+            OpImpl::Like { ci, negated } => {
+                let l = self.coerce(l, &lt, &tl, false)?;
+                let r = self.coerce(r, &rt, &tr, false)?;
+                let l = self.coerce_to_text(l, &tl)?;
+                let r = self.coerce_to_text(r, &tr)?;
+                Ok((BExpr::Like { expr: Box::new(l), pattern: Box::new(r), case_insensitive: ci, negated }, DataType::Bool))
+            }
+            OpImpl::Neg | OpImpl::Plus => Err(Self::op_not_implemented(&ro)),
         }
+    }
+
+    /// make_scalar_array_op(): `l op ANY/ALL (array)`.
+    fn make_scalar_array_op(&mut self, opname: &str, l: Typed, r: Typed, all: bool) -> PgResult<Typed> {
+        let ((l, lt), (r, at)) = (l, r);
+        let rtype = if at == DataType::Unknown {
+            DataType::Unknown
+        } else {
+            match at.elem_type() {
+                Some(e) => e,
+                None => return pg_err!(code::WRONG_OBJECT_TYPE, "op ANY/ALL (array) requires array on right side"),
+            }
+        };
+        let ro = self.lookup_op(opname, Some(&lt), &rtype)?;
+        if ro.result != pgcat::BOOLOID {
+            return pg_err!(code::WRONG_OBJECT_TYPE, "op ANY/ALL (array) requires operator to yield boolean");
+        }
+        let (Some(tl), Some(tr), Some(OpImpl::Cmp(cmp))) = (
+            Self::operand_type(&lt, Some(&rtype), ro.declared[0]),
+            Self::operand_type(&rtype, Some(&lt), ro.declared[1]),
+            op_impl(&ro),
+        ) else {
+            return Err(Self::op_not_implemented(&ro));
+        };
+        let target = cmp_operand_type(&tl, &tr)?;
+        let l = self.coerce(l, &lt, &target, false)?;
+        let want = DataType::Array(Box::new(target));
+        let r = self.coerce(r, &at, &want, false)?;
+        Ok((BExpr::ScalarArrayOp { op: cmp, left: Box::new(l), right: Box::new(r), all }, DataType::Bool))
     }
 
     /// Date/time operators (the datetime rows of pg_operator).
@@ -1378,41 +1441,20 @@ impl<'a> Binder<'a> {
         Ok((BExpr::Func { func: ScalarFunc::Dt(f), args: vec![l, r], ty: ty.clone() }, ty))
     }
 
-    /// Resolve the operand types of a comparison operator (oper() + make_op()).
+    /// Resolve the operand types of a comparison operator (oper() +
+    /// make_op()), for the places that build the comparison node themselves
+    /// (IS DISTINCT FROM, USING joins, simple CASE).
     fn resolve_cmp(&mut self, l: BExpr, lt: &DataType, r: BExpr, rt: &DataType, op: &str) -> PgResult<(BExpr, BExpr)> {
-        let target = self.cmp_target(lt, rt, op)?;
+        let ro = self.lookup_op(op, Some(lt), rt)?;
+        let (Some(tl), Some(tr), Some(OpImpl::Cmp(_))) = (
+            Self::operand_type(lt, Some(rt), ro.declared[0]),
+            Self::operand_type(rt, Some(lt), ro.declared[1]),
+            op_impl(&ro),
+        ) else {
+            return Err(Self::op_not_implemented(&ro));
+        };
+        let target = cmp_operand_type(&tl, &tr)?;
         Ok((self.coerce(l, lt, &target, false)?, self.coerce(r, rt, &target, false)?))
-    }
-
-    /// The type both sides of a comparison are coerced to.
-    fn cmp_target(&mut self, lt: &DataType, rt: &DataType, op: &str) -> PgResult<DataType> {
-        let target = match (lt, rt) {
-            (DataType::Unknown, DataType::Unknown) => DataType::Text,
-            (DataType::Unknown, t) | (t, DataType::Unknown) => t.clone(),
-            (a, b) if (a.is_oidlike() && (b.is_oidlike() || b.is_integer())) || (b.is_oidlike() && a.is_integer()) => {
-                if a == b { a.clone() } else { DataType::Oid }
-            }
-            (a, b) if a.is_array() && b.is_array() => {
-                let (ea, eb) = (a.elem_type().unwrap(), b.elem_type().unwrap());
-                if ea == eb { DataType::Array(Box::new(ea)) } else { return Err(op_not_exist(&format!("{} {op} {}", lt.name(), rt.name()))) }
-            }
-            (a, b) if a.is_numeric() && b.is_numeric() => DataType::numeric_common(a, b),
-            (a, b) if a.is_string() && b.is_string() => {
-                if matches!((a, b), (DataType::Char(_), DataType::Char(_))) { a.clone() } else { DataType::Text }
-            }
-            (a, b) if a == b => a.clone(),
-            (a, b) if a.datetime_rank().is_some() && b.datetime_rank().is_some() => {
-                if a.datetime_rank() >= b.datetime_rank() { base_type(a) } else { base_type(b) }
-            }
-            (a, b) if a.is_datetime() && a.same_base(b) => base_type(a),
-            _ => return Err(op_not_exist(&format!("{} {op} {}", lt.name(), rt.name()))),
-        };
-        // char(n) compared with char(m): compare as text without trailing blanks
-        let target = match (&target, lt, rt) {
-            (DataType::Char(_), DataType::Char(a), DataType::Char(b)) if a != b => DataType::Text,
-            _ => target,
-        };
-        Ok(target)
     }
 
     fn coerce_bool(&mut self, e: BExpr, t: &DataType, what: &str) -> PgResult<BExpr> {
@@ -1486,6 +1528,65 @@ impl<'a> Binder<'a> {
         for a in args {
             bound.push(self.bind_expr(a)?);
         }
+        // grammar constructs that reach here as calls are not pg_proc functions
+        if matches!(
+            name,
+            "coalesce" | "greatest" | "least" | "nullif" | "current_date" | "current_time" | "current_timestamp" | "localtime" | "localtimestamp" | "current_catalog" | "current_user" | "user" | "session_user" | "current_role" | "system_user"
+        ) {
+            return self.bind_scalar_func(name, display, bound);
+        }
+        // func_get_detail(): PostgreSQL's choice of function decides whether
+        // the call is valid, whether it is really a cast, and its result type
+        use pgcat::parse_func::{FuncDetail, func_get_detail, func_lookup_error};
+        let oids: Vec<u32> = bound.iter().map(|(_, t)| t.oid()).collect();
+        let unknown_const = bound.len() == 1 && matches!(bound[0], (BExpr::Const(_), DataType::Unknown));
+        let m = match func_get_detail(display, &oids, unknown_const, true, true)? {
+            d @ (FuncDetail::NotFound { .. } | FuncDetail::Multiple) => return Err(func_lookup_error(display, &oids, &d)),
+            FuncDetail::Coercion { target } => {
+                let (b, t) = bound.pop().unwrap();
+                let Some(to) = DataType::from_oid(target) else { return Err(func_not_exist(display, &[t])) };
+                let to = if let DataType::Char(_) = to { DataType::Char(1) } else { to };
+                return Ok((self.coerce(b, &t, &to, true)?, to));
+            }
+            FuncDetail::Found(m) => m,
+        };
+        // a cast function called by name (float8(int4) is i4tod): the cast
+        if bound.len() == 1 {
+            if let Some(c) = pgcat::data::CASTS.iter().find(|c| c.func == m.proc.oid && c.target == m.proc.ret) {
+                if let Some(to) = DataType::from_oid(c.target) {
+                    let src = DataType::from_oid(c.source);
+                    let (b, t) = bound.pop().unwrap();
+                    let b = match src {
+                        Some(ref s) if s.oid() != t.oid() => self.coerce(b, &t, s, false)?,
+                        _ => b,
+                    };
+                    let from = src.unwrap_or(t);
+                    return Ok((self.coerce(b, &from, &to, true)?, to));
+                }
+            }
+        }
+        let mut declared = m.true_typeids.clone();
+        let expected = pgcat::parse_coerce::enforce_generic_type_consistency(&oids, &mut declared, m.proc.ret, false)?;
+        let (e, ty) = self.bind_scalar_func(name, display, bound).map_err(|e| {
+            if e.sqlstate == code::UNDEFINED_FUNCTION || e.sqlstate == code::AMBIGUOUS_FUNCTION { func_not_implemented(display, &oids, &m) } else { e }
+        })?;
+        // the hand-written builders must agree with the catalog
+        if ty.oid() != expected && !(ty == DataType::Unknown || m.proc.retset) {
+            return pg_err!(
+                code::INTERNAL_ERROR,
+                "rustyelephant computes {} for {}, but PostgreSQL's {} returns {}",
+                ty.name(),
+                pgcat::parse_func::func_signature_string(display, &oids),
+                m.proc.name,
+                pgcat::format_type_be(expected)
+            );
+        }
+        Ok((e, ty))
+    }
+
+    /// The hand-written builders for the scalar functions rustyelephant
+    /// implements (to be replaced by prosrc dispatch).
+    fn bind_scalar_func(&mut self, name: &str, display: &str, mut bound: Vec<Typed>) -> PgResult<Typed> {
         use ScalarFunc as F;
         let text = DataType::Text;
         let int4 = DataType::Int4;
@@ -1560,9 +1661,9 @@ impl<'a> Binder<'a> {
             ("random", 0) => Some((F::Random, vec![], f8.clone())),
             ("pi", 0) => Some((F::Pi, vec![], f8.clone())),
             ("version", 0) => Some((F::Version, vec![], text.clone())),
-            ("current_user" | "session_user" | "user", 0) => Some((F::CurrentUser, vec![], DataType::Text)),
-            ("current_database" | "current_catalog", 0) => Some((F::CurrentDatabase, vec![], DataType::Text)),
-            ("current_schema", 0) => Some((F::CurrentSchema, vec![], DataType::Text)),
+            ("current_user" | "session_user" | "user", 0) => Some((F::CurrentUser, vec![], DataType::Name)),
+            ("current_database" | "current_catalog", 0) => Some((F::CurrentDatabase, vec![], DataType::Name)),
+            ("current_schema", 0) => Some((F::CurrentSchema, vec![], DataType::Name)),
             ("abs", 1) => {
                 let t = if types[0] == DataType::Unknown { f8.clone() } else { types[0].clone() };
                 if !t.is_numeric() {
@@ -2159,6 +2260,107 @@ fn figure_colname_internal(e: &Expr) -> (Option<String>, u8) {
     }
 }
 
+/// An operator chosen by oper()/left_oper(), with its argument and
+/// result types resolved by enforce_generic_type_consistency().
+struct ResolvedOp {
+    op: &'static pgcat::PgOperator,
+    declared: Vec<u32>,
+    result: u32,
+    /// prosrc of the operator's implementation function
+    src: &'static str,
+    /// its name (SQL-language functions have SQL text as prosrc)
+    proname: &'static str,
+}
+
+/// The executor node families, chosen by the implementation function.
+#[derive(Debug, Clone, Copy)]
+enum OpImpl {
+    Cmp(CmpOp),
+    Arith(ArithOp),
+    Datetime,
+    TextCat,
+    Array(crate::syscat::CatFunc),
+    Regex { ci: bool, negated: bool },
+    Like { ci: bool, negated: bool },
+    Neg,
+    Plus,
+}
+
+fn op_impl(r: &ResolvedOp) -> Option<OpImpl> {
+    use pgcat::parse_coerce::type_category as cat;
+    let src = r.src;
+    // regular expression and LIKE operators: {text,name,bpchar}[ic]regex{eq,ne},
+    // {text,name,bpchar}[ic][n]like
+    for base in ["text", "name", "bpchar"] {
+        if let Some(rest) = src.strip_prefix(base) {
+            let (ci, rest) = match rest.strip_prefix("ic") {
+                Some(x) => (true, x),
+                None => (false, rest),
+            };
+            match rest {
+                "regexeq" => return Some(OpImpl::Regex { ci, negated: false }),
+                "regexne" => return Some(OpImpl::Regex { ci, negated: true }),
+                "like" => return Some(OpImpl::Like { ci, negated: false }),
+                "nlike" => return Some(OpImpl::Like { ci, negated: true }),
+                _ => {}
+            }
+        }
+    }
+    match r.proname {
+        "textcat" | "anytextcat" | "textanycat" => return Some(OpImpl::TextCat),
+        "array_cat" => return Some(OpImpl::Array(crate::syscat::CatFunc::ArrayCat)),
+        "array_append" => return Some(OpImpl::Array(crate::syscat::CatFunc::ArrayAppend)),
+        "array_prepend" => return Some(OpImpl::Array(crate::syscat::CatFunc::ArrayPrepend)),
+        _ => {}
+    }
+    let name = r.op.name;
+    if r.declared.len() == 1 {
+        return match name {
+            "-" if src.ends_with("um") || src == "numeric_uminus" => Some(OpImpl::Neg),
+            "+" if src.ends_with("up") || src == "numeric_uplus" => Some(OpImpl::Plus),
+            _ => None,
+        };
+    }
+    if r.result == pgcat::BOOLOID {
+        if let Some(c) = CmpOp::from_sql(name) {
+            return Some(OpImpl::Cmp(c));
+        }
+    }
+    let cats = [cat(r.declared[0]), cat(r.declared[1]), cat(r.result)];
+    if cats.iter().any(|c| *c == 'D' || *c == 'T') {
+        return matches!(name, "+" | "-" | "*" | "/").then_some(OpImpl::Datetime);
+    }
+    if cats.iter().all(|c| *c == 'N') {
+        return Some(OpImpl::Arith(match name {
+            "+" => ArithOp::Add,
+            "-" => ArithOp::Sub,
+            "*" => ArithOp::Mul,
+            "/" => ArithOp::Div,
+            "%" => ArithOp::Mod,
+            "^" => ArithOp::Pow,
+            _ => return None,
+        }));
+    }
+    None
+}
+
+/// The executor compares two values of one type: after coercion to the
+/// operator's declared types, cross-type comparisons (int48eq,
+/// date_lt_timestamp, texteqname, ...) compare in the common type, which
+/// is exact for every such operator rustyelephant can hold values of.
+fn cmp_operand_type(tl: &DataType, tr: &DataType) -> PgResult<DataType> {
+    if tl == tr {
+        return Ok(tl.clone());
+    }
+    match (tl, tr) {
+        // char(n) with char(m): compare as text without trailing blanks
+        (DataType::Char(_), DataType::Char(_)) => Ok(DataType::Text),
+        (DataType::Array(a), DataType::Array(b)) if a.oid() == b.oid() => Ok(base_type(tl)),
+        _ if tl.oid() == tr.oid() => Ok(base_type(tl)),
+        _ => select_common_type(&[tl.clone(), tr.clone()], "operator"),
+    }
+}
+
 fn op_not_exist(sig: &str) -> PgError {
     // a prefix operator signature has one argument ("- text")
     let unary = sig.split(' ').count() == 2;
@@ -2172,107 +2374,35 @@ fn op_not_exist(sig: &str) -> PgError {
 
 /// Built-in scalar functions and the argument counts they accept (an empty
 /// list: any number), for PostgreSQL's "function does not exist" details.
-const KNOWN_FUNCS: &[(&str, &[usize])] = &[
-    ("abs", &[1]),
-    ("age", &[1, 2]),
-    ("ascii", &[1]),
-    ("btrim", &[1, 2]),
-    ("ceil", &[1]),
-    ("ceiling", &[1]),
-    ("char_length", &[1]),
-    ("character_length", &[1]),
-    ("chr", &[1]),
-    ("clock_timestamp", &[0]),
-    ("coalesce", &[]),
-    ("concat", &[]),
-    ("concat_ws", &[]),
-    ("current_catalog", &[0]),
-    ("current_database", &[0]),
-    ("current_date", &[0]),
-    ("current_schema", &[0]),
-    ("current_time", &[0]),
-    ("current_timestamp", &[0]),
-    ("current_user", &[0]),
-    ("date_part", &[2]),
-    ("date_trunc", &[2, 3]),
-    ("exp", &[1]),
-    ("extract", &[2]),
-    ("floor", &[1]),
-    ("greatest", &[]),
-    ("initcap", &[1]),
-    ("isfinite", &[1]),
-    ("justify_days", &[1]),
-    ("justify_hours", &[1]),
-    ("justify_interval", &[1]),
-    ("least", &[]),
-    ("left", &[2]),
-    ("length", &[1]),
-    ("ln", &[1]),
-    ("localtime", &[0]),
-    ("localtimestamp", &[0]),
-    ("log", &[1]),
-    ("log10", &[1]),
-    ("lower", &[1]),
-    ("lpad", &[2, 3]),
-    ("ltrim", &[1, 2]),
-    ("make_date", &[3]),
-    ("make_interval", &[0, 1, 2, 3, 4, 5, 6, 7]),
-    ("make_time", &[3]),
-    ("make_timestamp", &[6]),
-    ("make_timestamptz", &[6, 7]),
-    ("md5", &[1]),
-    ("mod", &[2]),
-    ("now", &[0]),
-    ("nullif", &[2]),
-    ("pg_typeof", &[1]),
-    ("pi", &[0]),
-    ("pow", &[2]),
-    ("power", &[2]),
-    ("random", &[0]),
-    ("repeat", &[2]),
-    ("replace", &[3]),
-    ("reverse", &[1]),
-    ("right", &[2]),
-    ("round", &[1, 2]),
-    ("rpad", &[2, 3]),
-    ("rtrim", &[1, 2]),
-    ("session_user", &[0]),
-    ("sign", &[1]),
-    ("split_part", &[3]),
-    ("sqrt", &[1]),
-    ("statement_timestamp", &[0]),
-    ("strpos", &[2]),
-    ("substr", &[2, 3]),
-    ("substring", &[2, 3]),
-    ("timezone", &[2]),
-    ("to_char", &[2]),
-    ("to_date", &[2]),
-    ("to_timestamp", &[1, 2]),
-    ("transaction_timestamp", &[0]),
-    ("trunc", &[1, 2]),
-    ("upper", &[1]),
-    ("user", &[0]),
-    ("version", &[0]),
-];
 
 /// ParseFuncOrColumn's error: the DETAIL says whether the name, the number
 /// of arguments or their types failed to match.
+/// The error for a call the binder cannot build: PostgreSQL's own "does
+/// not exist" / "is not unique" report when func_get_detail() fails, else
+/// a "not implemented yet" naming the function PostgreSQL would call.
 fn func_not_exist(name: &str, types: &[DataType]) -> PgError {
-    let args: Vec<String> = types.iter().map(|t| t.name()).collect();
-    let bare = name.rsplit('.').next().unwrap_or(name);
-    let e = PgError::new(code::UNDEFINED_FUNCTION, format!("function {name}({}) does not exist", args.join(", ")));
-    let counts = KNOWN_FUNCS.iter().find(|(n, _)| *n == bare).map(|(_, c)| *c);
-    let known = counts.is_some()
-        || crate::syscat::cat_func(bare).is_some()
-        || is_agg_name(bare)
-        || matches!(bare, "generate_series" | "unnest" | "generate_subscripts" | "pg_partition_ancestors");
-    if !known {
-        return e.with_detail("There is no function of that name.");
+    use pgcat::parse_func::{FuncDetail, func_get_detail, func_lookup_error, func_signature_string};
+    let oids: Vec<u32> = types.iter().map(|t| t.oid()).collect();
+    match func_get_detail(name, &oids, false, true, true) {
+        Err(e) => e,
+        Ok(d @ (FuncDetail::NotFound { .. } | FuncDetail::Multiple)) => func_lookup_error(name, &oids, &d),
+        Ok(FuncDetail::Found(m)) => func_not_implemented(name, &oids, &m),
+        Ok(FuncDetail::Coercion { target }) => PgError::new(
+            code::FEATURE_NOT_SUPPORTED,
+            format!("{} as a cast to {} is not implemented yet", func_signature_string(name, &oids), pgcat::format_type_be(target)),
+        ),
     }
-    if counts.is_some_and(|c| !c.is_empty() && !c.contains(&types.len())) {
-        return e.with_detail("No function of that name accepts the given number of arguments.");
-    }
-    e.with_detail("No function of that name accepts the given argument types.").with_hint("You might need to add explicit type casts.")
+}
+
+fn func_not_implemented(name: &str, oids: &[u32], m: &pgcat::parse_func::FuncMatch) -> PgError {
+    use pgcat::parse_func::func_signature_string;
+    let decl: Vec<u32> = m.true_typeids.clone();
+    PgError::new(code::FEATURE_NOT_SUPPORTED, format!("function {} is not implemented yet", func_signature_string(name, oids)))
+        .with_detail(format!(
+            "PostgreSQL resolves the call to {}, implemented by {}, which has not been ported.",
+            func_signature_string(m.proc.name, &decl[..m.proc.args.len().min(decl.len())]),
+            m.proc.src
+        ))
 }
 
 /// Is a query correlated, i.e. does it reference rows of queries outside it?

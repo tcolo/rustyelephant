@@ -1603,10 +1603,10 @@ impl<'a> Parser<'a> {
             parts.push(self.label()?);
         }
         if parts.len() > 1 && self.peek() == &Token::LParen {
-            // schema-qualified function: pg_catalog.lower(x) keeps its schema
-            // (the binder resolves it); public.f(x) is just f
+            // schema-qualified function: keep the schema for the binder's
+            // FuncnameGetCandidates() (a leading database name is dropped)
             let name = parts.pop().unwrap();
-            let name = if parts.len() == 1 && parts[0] == "pg_catalog" { format!("pg_catalog.{name}") } else { name };
+            let name = format!("{}.{name}", parts.last().unwrap());
             return self.func_call(name);
         }
         Ok(Expr::ColumnRef(parts))

@@ -6,7 +6,10 @@
 //! the PostgreSQL source file they come from (`parse_coerce`, ...).
 
 pub mod data;
+pub mod namespace;
 pub mod parse_coerce;
+pub mod parse_func;
+pub mod parse_oper;
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -44,6 +47,9 @@ pub struct PgProc {
     pub kind: char,
     pub variadic: u32,
     pub nargdefaults: u16,
+    /// proargdefaults: input literals for the last `nargdefaults`
+    /// arguments (None = NULL), as bootstrap.c reads them
+    pub defaults: &'static [Option<&'static str>],
     /// prosrc: the C function implementing it (internal language)
     pub src: &'static str,
 }
@@ -84,6 +90,14 @@ pub struct PgAggregate {
     pub initval: Option<&'static str>,
 }
 
+/// A pg_range row.
+#[derive(Debug)]
+pub struct PgRange {
+    pub typid: u32,
+    pub subtype: u32,
+    pub multitypid: u32,
+}
+
 // type oids used by ported code (pg_type_d.h)
 pub const BOOLOID: u32 = 16;
 pub const TEXTOID: u32 = 25;
@@ -97,6 +111,13 @@ pub const ANYCOMPATIBLEOID: u32 = 5077;
 pub const ANYCOMPATIBLEARRAYOID: u32 = 5078;
 pub const ANYCOMPATIBLENONARRAYOID: u32 = 5079;
 pub const RECORDOID: u32 = 2249;
+pub const ANYENUMOID: u32 = 3500;
+pub const ANYRANGEOID: u32 = 3831;
+pub const ANYMULTIRANGEOID: u32 = 4537;
+pub const ANYCOMPATIBLERANGEOID: u32 = 5080;
+pub const ANYCOMPATIBLEMULTIRANGEOID: u32 = 4538;
+pub const TEXTARRAYOID: u32 = 1009;
+pub const RECORDARRAYOID: u32 = 2287;
 pub const INT2VECTOROID: u32 = 22;
 pub const OIDVECTOROID: u32 = 30;
 
@@ -105,6 +126,7 @@ struct Index {
     casts: HashMap<(u32, u32), &'static PgCast>,
     procs: HashMap<u32, &'static PgProc>,
     procs_by_name: HashMap<&'static str, Vec<&'static PgProc>>,
+    types_by_name: HashMap<&'static str, &'static PgType>,
     operators_by_name: HashMap<&'static str, Vec<&'static PgOperator>>,
 }
 
@@ -124,6 +146,7 @@ fn index() -> &'static Index {
             casts: data::CASTS.iter().map(|c| ((c.source, c.target), c)).collect(),
             procs: data::PROCS.iter().map(|p| (p.oid, p)).collect(),
             procs_by_name,
+            types_by_name: data::TYPES.iter().map(|t| (t.name, t)).collect(),
             operators_by_name,
         }
     })
@@ -144,6 +167,11 @@ pub fn proc_row(oid: u32) -> Option<&'static PgProc> {
     index().procs.get(&oid).copied()
 }
 
+/// TypenameGetTypid() in pg_catalog
+pub fn type_named(name: &str) -> Option<&'static PgType> {
+    index().types_by_name.get(name).copied()
+}
+
 /// Functions with a name (SearchSysCacheList(PROCNAMEARGSNSP) by name)
 pub fn procs_named(name: &str) -> &'static [&'static PgProc] {
     index().procs_by_name.get(name).map(|v| v.as_slice()).unwrap_or(&[])
@@ -161,6 +189,56 @@ pub fn get_element_type(oid: u32) -> u32 {
         Some(t) if t.elem != 0 && t.len == -1 => t.elem,
         _ => 0,
     }
+}
+
+/// get_array_type(): pg_type.typarray, or 0.
+pub fn get_array_type(oid: u32) -> u32 {
+    type_row(oid).map(|t| t.array).unwrap_or(0)
+}
+
+/// get_range_subtype(): the subtype of a range type, or 0.
+pub fn get_range_subtype(oid: u32) -> u32 {
+    data::RANGES.iter().find(|r| r.typid == oid).map(|r| r.subtype).unwrap_or(0)
+}
+
+/// get_multirange_range(): the range type of a multirange type, or 0.
+pub fn get_multirange_range(oid: u32) -> u32 {
+    data::RANGES.iter().find(|r| r.multitypid == oid).map(|r| r.typid).unwrap_or(0)
+}
+
+/// type_is_enum()
+pub fn type_is_enum(oid: u32) -> bool {
+    type_row(oid).is_some_and(|t| t.typtype == 'e')
+}
+
+/// format_type_be() for built-in types: the SQL-standard spellings that
+/// format_type.c uses, otherwise the type name; arrays get "[]".
+pub fn format_type_be(oid: u32) -> String {
+    let Some(t) = type_row(oid) else { return "???".into() };
+    let elem = get_element_type(oid);
+    if elem != 0 && t.name.starts_with('_') {
+        return format!("{}[]", format_type_be(elem));
+    }
+    match oid {
+        16 => "boolean",
+        21 => "smallint",
+        23 => "integer",
+        20 => "bigint",
+        700 => "real",
+        701 => "double precision",
+        1700 => "numeric",
+        1043 => "character varying",
+        1042 => "character",
+        18 => "\"char\"",
+        1083 => "time without time zone",
+        1266 => "time with time zone",
+        1114 => "timestamp without time zone",
+        1184 => "timestamp with time zone",
+        1560 => "bit",
+        1562 => "bit varying",
+        _ => t.name,
+    }
+    .to_string()
 }
 
 /// get_type_category_preferred()

@@ -135,6 +135,52 @@ impl DataType {
         }
     }
 
+    /// The DataType for a pg_type oid, without a typmod; None for types
+    /// rustyelephant cannot hold values of (and for pseudo-types).
+    pub fn from_oid(oid: u32) -> Option<DataType> {
+        Some(match oid {
+            16 => DataType::Bool,
+            21 => DataType::Int2,
+            23 => DataType::Int4,
+            20 => DataType::Int8,
+            700 => DataType::Float4,
+            701 => DataType::Float8,
+            1700 => DataType::Numeric(None),
+            25 => DataType::Text,
+            1043 => DataType::Varchar(None),
+            1042 => DataType::Char(0),
+            1082 => DataType::Date,
+            1083 => DataType::Time(None),
+            1114 => DataType::Timestamp(None),
+            1184 => DataType::TimestampTz(None),
+            1186 => DataType::Interval,
+            26 => DataType::Oid,
+            2205 => DataType::Reg(RegKind::Class),
+            2206 => DataType::Reg(RegKind::Type),
+            24 => DataType::Reg(RegKind::Proc),
+            4089 => DataType::Reg(RegKind::Namespace),
+            4096 => DataType::Reg(RegKind::Role),
+            19 => DataType::Name,
+            18 => DataType::QChar,
+            194 => DataType::NodeTree,
+            22 => DataType::Int2Vector,
+            30 => DataType::OidVector,
+            114 => DataType::Json,
+            705 => DataType::Unknown,
+            _ => {
+                let elem = crate::pgcat::get_element_type(oid);
+                if elem == 0 || elem == 22 || elem == 30 {
+                    return None;
+                }
+                let e = DataType::from_oid(elem)?;
+                if e.is_array() || e == DataType::Unknown {
+                    return None;
+                }
+                DataType::Array(Box::new(e))
+            }
+        })
+    }
+
     /// pg_type.typarray of this type (0 if it has none).
     pub fn array_oid(&self) -> u32 {
         match self {

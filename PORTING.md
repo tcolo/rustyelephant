@@ -51,24 +51,50 @@ step.
 
 | PostgreSQL 19.0 source | rustyelephant | State |
 |---|---|---|
-| `src/include/catalog/pg_{type,proc,operator,cast,aggregate}.dat` | `pgcat/data.rs` (generated) | done, verified row by row |
-| `parser/parse_coerce.c`: `can_coerce_type`, `find_coercion_pathway`, `IsBinaryCoercible`, `select_common_type[_from_oids]`, `TypeCategory`, `IsPreferredType` | `pgcat/parse_coerce.rs`, used by the binder's coercion and common-type choice | done |
+| `src/include/catalog/pg_{type,proc,operator,cast,aggregate,range}.dat`, including `proargdefaults` | `pgcat/data.rs` (generated) | done, verified row by row |
+| `parser/parse_coerce.c`: `can_coerce_type`, `find_coercion_pathway`, `IsBinaryCoercible`, `select_common_type[_from_oids]`, `TypeCategory`, `IsPreferredType`, `check_generic_type_consistency`, `enforce_generic_type_consistency` | `pgcat/parse_coerce.rs` | done |
+| `catalog/namespace.c`: `FuncnameGetCandidates` (variadic and default expansion), `OpernameGetOprid`, `OpernameGetCandidates` | `pgcat/namespace.rs` | done, without named arguments |
+| `parser/parse_oper.c`: `oper`, `left_oper`, `binary_oper_exact`, `oper_select_candidate`, `op_error`, and `make_op` / `make_scalar_array_op` | `pgcat/parse_oper.rs`; the binder's `make_op` | done; every operator expression is resolved this way |
+| `parser/parse_func.c`: `func_get_detail`, `func_match_argtypes`, `func_select_candidate`, `FuncNameAsType`, the error reports | `pgcat/parse_func.rs` | done; every scalar function call is resolved this way |
 | `parser/parse_expr.c`: `transformCaseExpr`'s result-type order | `analyze.rs` | done |
-| `parse_coerce.c`: `coerce_type` node building, polymorphic resolution (`enforce_generic_type_consistency`), domains | | not yet |
-| `parser/parse_oper.c`, `parser/parse_func.c`: operator and function resolution over pg_operator / pg_proc | | next |
-| `utils/fmgr` builtins: dispatch from `prosrc` to Rust implementations of `utils/adt/*.c` | | after resolution |
-| `utils/adt/int.c`, `int8.c`, `float.c`, `numeric.c`, `varlena.c`, `datetime.c`, `timestamp.c`, `arrayfuncs.c` | existing Rust code, to be checked against the C | later |
+| `utils/adt/numeric.c`: `numeric_power`, `power_var`, `power_var_int`, `exp_var`, `ln_var`, `estimate_ln_dweight`, `sqrt_var` | `numeric/power.rs` | done |
+| `parse_coerce.c`: `coerce_type` node building, domains | | not yet |
+| dispatch from `prosrc` to Rust implementations | operators: by prosrc (`op_impl`); cast functions called by name; other functions: hand-written builders checked against the resolved function | partly |
+| `utils/adt/int.c`, `int8.c`, `float.c`, the rest of `numeric.c`, `varlena.c`, `datetime.c`, `timestamp.c`, `arrayfuncs.c` | existing Rust code, to be checked against the C | later |
 | `utils/adt/ruleutils.c` (deparsing) | small approximation in `syscat.rs` | later |
 | `executor/nodeAgg.c` with pg_aggregate transition functions | hand-written aggregates | later |
 | `parser/scan.l`, `parser/gram.y` | hand-written recursive-descent parser | later |
 
+### How resolution is wired in
+
+- **Operators.** The binder hands the operand types to `oper()` /
+  `left_oper()`. Errors ("operator does not exist", "is not unique", with
+  PostgreSQL's DETAIL and HINT) come from the port. The chosen operator's
+  declared types decide the coercions, and its implementation function
+  (`oprcode`, by `prosrc`) picks the executor node: comparison, arithmetic,
+  date/time arithmetic, text or array concatenation, LIKE or regex. An
+  operator PostgreSQL has but rustyelephant cannot execute reports
+  `0A000 operator ... is not implemented yet` and names the C function.
+- **Functions.** Every call goes through `func_get_detail()`. "Does not
+  exist" and "is not unique" errors come from the port, with the real
+  catalog behind them. `typename(x)` calls that PostgreSQL treats as casts
+  become casts, and so do cast functions called by name (`float8(int4)` is
+  `i4tod`). Found functions are built by the existing hand-written code. The
+  binder checks that its result type equals the type PostgreSQL resolves,
+  and reports an internal error if not. A function PostgreSQL has but
+  rustyelephant does not implement reports `0A000 ... is not implemented
+  yet` with the C function that implements it.
+- **Known deviations.** `numeric.c`'s `mul_var` and inexact `div_var` skip
+  digits beyond a few guard digits; the port computes exactly and then
+  rounds, which can differ only when a carry would have crossed the guard
+  digits. A bare `bpchar` (no length) operand compares as text.
+
 ## Order and why
 
-1. **Operator and function resolution** (`parse_oper.c`, `parse_func.c`):
-   with pg_proc and pg_operator generated, rustyelephant can resolve every
-   built-in call exactly as PostgreSQL does, and report "not implemented"
-   (not "does not exist") for the functions it can't run yet.
-2. **Built-in function dispatch** keyed by `prosrc`, so each ported
-   `utils/adt` function plugs in by its C name.
+1. ~~Operator and function resolution~~ (done).
+2. **Built-in function dispatch** keyed by `prosrc`, replacing the
+   hand-written function builders, so each ported `utils/adt` function
+   plugs in by its C name; aggregates and set-returning functions through
+   the same resolution.
 3. **`utils/adt` types and functions**, checked against the C code.
 4. **`ruleutils.c`**, then **`nodeAgg.c`**, then the grammar.

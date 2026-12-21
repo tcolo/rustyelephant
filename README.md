@@ -5,8 +5,9 @@ PostgreSQL's architecture and documented behavior; it is now being ported
 module by module from the **PostgreSQL 19.0 source code** (see
 [PORTING.md](PORTING.md) for the method and status). The built-in catalogs
 (pg_type, pg_proc, pg_operator, pg_cast, pg_aggregate) are generated from
-PostgreSQL 19.0's catalog data, and type coercion is ported from
-`parse_coerce.c`. The storage engine follows OrioleDB's design rather than
+PostgreSQL 19.0's catalog data; type coercion, operator and function
+resolution are ported from `parse_coerce.c`, `parse_oper.c`, `parse_func.c`
+and `namespace.c`, and numeric `^` from `numeric.c`. The storage engine follows OrioleDB's design rather than
 porting the heap, and no OrioleDB code is copied. Nothing comes from pgrust.
 
 **Compatibility target: PostgreSQL 19.0.** The server reports version 19.0,
@@ -68,7 +69,7 @@ Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
 | `rustyelephant-core::plan` | `nodes/primnodes.h`, `nodes/plannodes.h` |
 | `rustyelephant-core::exec` | `executor/nodeAgg.c`, `nodeNestloop.c`, `nodeSort.c`, `execExprInterp.c` … |
 | `rustyelephant-core::types`, `numeric`, `funcs` | `utils/adt/*` (int, float, varlena, bool, numeric.c) |
-| `rustyelephant-core::pgcat` | built-in catalog contents generated from PostgreSQL 19.0's `src/include/catalog/*.dat` (`tools/gen_catalog.py`), and ports of the code that consults them: `pgcat::parse_coerce` ← `parser/parse_coerce.c` |
+| `rustyelephant-core::pgcat` | built-in catalog contents generated from PostgreSQL 19.0's `src/include/catalog/*.dat` (`tools/gen_catalog.py`), and ports of the code that consults them: `pgcat::parse_coerce` ← `parser/parse_coerce.c`, `pgcat::parse_oper` ← `parser/parse_oper.c`, `pgcat::parse_func` ← `parser/parse_func.c`, `pgcat::namespace` ← `catalog/namespace.c` |
 | `rustyelephant-core::catalog` | system catalog metadata (stored in the catalog tree) |
 | `rustyelephant-core::syscat` | `pg_catalog` / `information_schema` relations, `utils/adt/regproc.c`, `format_type.c`, `ruleutils.c` (deparsing), `arrayfuncs.c` |
 | `rustyelephant-core::storage` | OrioleDB `src/btree`, `src/transam` (undo, CSN), `src/recovery` (WAL), `src/checkpoint` |
@@ -229,7 +230,8 @@ client) against a reference PostgreSQL 19.0 (`REF_PORT`, default 5433; the
 `--locale=C.UTF-8`, `TimeZone = 'Europe/Madrid'`, trust authentication) and against rustyelephant (`OXIDE_PORT`,
 default 5440), then diffs the output. Every file currently produces output
 identical to PostgreSQL 19.0. `coercion.sql` covers type coercion and common-type resolution
-(the parse_coerce.c port); `catalog.sql` covers psql's describe commands,
+(the parse_coerce.c port); `resolution.sql` covers operator and function
+resolution, including PostgreSQL's error reports; `catalog.sql` covers psql's describe commands,
 catalog and information_schema queries, arrays, reg* types and
 set-returning functions; `alter_savepoint.sql` covers ALTER TABLE (including
 psql's view of the result and its error messages) and savepoints; `datetime.sql` runs under UTC, Europe/Madrid,

@@ -1,0 +1,244 @@
+//! Port of the function and operator candidate searches of
+//! src/backend/catalog/namespace.c (PostgreSQL 19.0): FuncnameGetCandidates,
+//! OpernameGetOprid, OpernameGetCandidates.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
+//!
+//! All built-in functions and operators live in pg_catalog, which is always
+//! first in the search path, and rustyelephant has no user-defined functions
+//! or operators yet, so every candidate has search-path position 0. Named
+//! arguments (`f(a => 1)`) are not ported yet: the parser does not accept
+//! them.
+
+use super::*;
+use crate::error::{PgError, code};
+
+pub const PG_CATALOG_NAMESPACE: u32 = 11;
+
+// fgc_flags bits (namespace.h)
+pub const FGC_SCHEMA_GIVEN: u32 = 0x0001;
+pub const FGC_SCHEMA_EXISTS: u32 = 0x0002;
+pub const FGC_NAME_EXISTS: u32 = 0x0004;
+pub const FGC_NAME_VISIBLE: u32 = 0x0008;
+pub const FGC_ARGCOUNT_MATCH: u32 = 0x0010;
+
+/// One entry of a FuncCandidateList (namespace.h).
+#[derive(Debug, Clone)]
+pub struct FuncCandidate {
+    pub pathpos: i32,
+    /// the function or operator; 0 when ambiguous
+    pub oid: u32,
+    pub nominalnargs: usize,
+    /// effective number of arguments (variadic expansion included)
+    pub nargs: usize,
+    /// number of arguments collapsed into the variadic array
+    pub nvargs: usize,
+    /// number of defaulted arguments
+    pub ndargs: usize,
+    pub args: Vec<u32>,
+}
+
+/// A possibly schema-qualified name, split (DeconstructQualifiedName).
+pub fn deconstruct_qualified_name(name: &str) -> (Option<&str>, &str) {
+    match name.rsplit_once('.') {
+        Some((schema, n)) => (Some(schema), n),
+        None => (None, name),
+    }
+}
+
+/// The schemas rustyelephant has (LookupExplicitNamespace's catalog).
+fn namespace_oid(schema: &str) -> Option<u32> {
+    match schema {
+        "pg_catalog" => Some(PG_CATALOG_NAMESPACE),
+        "public" => Some(2200),
+        "information_schema" => Some(13314),
+        "pg_toast" => Some(99),
+        _ => None,
+    }
+}
+
+/// LookupExplicitNamespace(missing_ok = false)
+fn lookup_explicit_namespace(schema: &str) -> Result<u32, PgError> {
+    namespace_oid(schema).ok_or_else(|| PgError::new(code::UNDEFINED_SCHEMA, format!("schema \"{schema}\" does not exist")))
+}
+
+/// FuncnameGetCandidates(): the functions of a given name that could take
+/// `nargs` arguments, with variadic arrays expanded and defaults applied as
+/// requested. Also returns the fgc_flags describing how far the search got.
+pub fn funcname_get_candidates(
+    name: &str,
+    nargs: usize,
+    expand_variadic: bool,
+    expand_defaults: bool,
+) -> Result<(Vec<FuncCandidate>, u32), PgError> {
+    let mut fgc_flags = 0;
+    let (schemaname, funcname) = deconstruct_qualified_name(name);
+    let namespace_id = match schemaname {
+        Some(s) => {
+            fgc_flags |= FGC_SCHEMA_GIVEN; // report that a schema is given
+            let id = lookup_explicit_namespace(s)?;
+            fgc_flags |= FGC_SCHEMA_EXISTS; // report that the schema exists
+            Some(id)
+        }
+        None => None,
+    };
+
+    // the list is built by prepending, as in the C code
+    let mut result: Vec<FuncCandidate> = Vec::new();
+    let mut any_special = false;
+    for proc in procs_named(funcname) {
+        let pronargs = proc.args.len();
+        fgc_flags |= FGC_NAME_EXISTS; // the name is present in pg_proc
+
+        // consider only procs in specified namespace, or in the search path
+        if namespace_id.is_some_and(|ns| ns != PG_CATALOG_NAMESPACE) {
+            continue;
+        }
+        let pathpos = 0;
+        fgc_flags |= FGC_NAME_VISIBLE; // routine is in the right schema
+
+        // check if function is variadic, and get variadic element type if so;
+        // if expand_variadic is false, we should just ignore variadic-ness
+        let (variadic, va_elem_type) = if pronargs <= nargs && expand_variadic {
+            let v = proc.variadic;
+            any_special |= v != 0;
+            (v != 0, v)
+        } else {
+            (false, 0)
+        };
+
+        // check if function can match by using parameter defaults
+        let use_defaults = if pronargs > nargs && expand_defaults {
+            // ignore if not enough default expressions
+            if nargs + (proc.nargdefaults as usize) < pronargs {
+                continue;
+            }
+            any_special = true;
+            true
+        } else {
+            false
+        };
+
+        // ignore if it doesn't match requested argument count
+        if pronargs != nargs && !variadic && !use_defaults {
+            continue;
+        }
+        // we found a routine with a suitable number of arguments
+        fgc_flags |= FGC_ARGCOUNT_MATCH;
+
+        // the effective argument list, so we can compare it to earlier results
+        let effective_nargs = pronargs.max(nargs);
+        let mut args = proc.args.to_vec();
+        args.resize(effective_nargs, 0);
+        let nvargs = if variadic {
+            for a in args.iter_mut().take(effective_nargs).skip(pronargs - 1) {
+                *a = va_elem_type;
+            }
+            effective_nargs - pronargs + 1
+        } else {
+            0
+        };
+        let new = FuncCandidate {
+            pathpos,
+            oid: proc.oid,
+            nominalnargs: pronargs,
+            nargs: effective_nargs,
+            nvargs,
+            ndargs: if use_defaults { pronargs - nargs } else { 0 },
+            args,
+        };
+
+        // Does it have the same arguments as something we already accepted?
+        // If so, decide what to do (the variadic and defaults cases are the
+        // only ones that can collide among built-ins).
+        if !result.is_empty() && (any_special || namespace_id.is_none()) {
+            let cmp_nargs = new.nargs - new.ndargs;
+            let prev = result
+                .iter()
+                .position(|p| cmp_nargs == p.nargs - p.ndargs && new.args[..cmp_nargs] == p.args[..cmp_nargs]);
+            if let Some(pi) = prev {
+                let p = &result[pi];
+                // We have a match with a previous result. Decide which one to
+                // keep, or mark it ambiguous if we can't decide. The logic
+                // here is preference > 0 means prefer the old result,
+                // preference < 0 means prefer the new, preference = 0 means
+                // ambiguous.
+                let preference = if pathpos != p.pathpos {
+                    pathpos - p.pathpos
+                } else if variadic && p.nvargs == 0 {
+                    // with variadic functions we could have, eg, foo(numeric)
+                    // and foo(variadic numeric[]) in the same namespace; if
+                    // so we prefer the non-variadic match on efficiency
+                    // grounds
+                    1
+                } else if !variadic && p.nvargs > 0 {
+                    -1
+                } else {
+                    // we can't decide; this can happen with default
+                    // arguments, eg foo(int, int default 0) and foo(int)
+                    0
+                };
+                if preference > 0 {
+                    // keep previous result
+                    continue;
+                } else if preference < 0 {
+                    // remove previous result from the list
+                    result.remove(pi);
+                } else {
+                    // mark old result as ambiguous, discard new
+                    result[pi].oid = 0;
+                    continue;
+                }
+            }
+        }
+        // okay to add it to result list
+        result.insert(0, new);
+    }
+    Ok((result, fgc_flags))
+}
+
+/// OpernameGetOprid(): the operator of exactly these input types, or 0.
+/// Prefix operators have `oprleft` 0.
+pub fn opername_get_oprid(name: &str, oprleft: u32, oprright: u32) -> u32 {
+    let (schemaname, opername) = deconstruct_qualified_name(name);
+    if let Some(s) = schemaname {
+        // search only in exact schema given
+        if namespace_oid(s) != Some(PG_CATALOG_NAMESPACE) {
+            return 0;
+        }
+    }
+    operators_named(opername).iter().find(|o| o.left == oprleft && o.right == oprright).map(|o| o.oid).unwrap_or(0)
+}
+
+/// OpernameGetCandidates(): the operators of a name and kind ('b' binary,
+/// 'l' prefix). Candidates have two argument types (left 0 for prefix).
+pub fn opername_get_candidates(name: &str, oprkind: char) -> Result<(Vec<FuncCandidate>, u32), PgError> {
+    let mut fgc_flags = 0;
+    let (schemaname, opername) = deconstruct_qualified_name(name);
+    let namespace_id = match schemaname {
+        Some(s) => {
+            fgc_flags |= FGC_SCHEMA_GIVEN;
+            let id = lookup_explicit_namespace(s)?;
+            fgc_flags |= FGC_SCHEMA_EXISTS;
+            Some(id)
+        }
+        None => None,
+    };
+    let mut result: Vec<FuncCandidate> = Vec::new();
+    for o in operators_named(opername) {
+        if o.kind != oprkind {
+            continue;
+        }
+        fgc_flags |= FGC_NAME_EXISTS; // the name is present in pg_operator
+        if namespace_id.is_some_and(|ns| ns != PG_CATALOG_NAMESPACE) {
+            continue;
+        }
+        fgc_flags |= FGC_NAME_VISIBLE; // operator is in the right schema
+        result.insert(
+            0,
+            FuncCandidate { pathpos: 0, oid: o.oid, nominalnargs: 2, nargs: 2, nvargs: 0, ndargs: 0, args: vec![o.left, o.right] },
+        );
+    }
+    Ok((result, fgc_flags))
+}

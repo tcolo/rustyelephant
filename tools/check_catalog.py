@@ -50,11 +50,11 @@ report(
 )
 report(
     "pg_proc",
-    {(str(o), f'"{n}"', "&[" + ", ".join(str(x) for x in a) + "]", str(r), bl(rs), bl(s), ch(v), ch(k), str(var))
-     for o, n, a, r, rs, s, v, k, var in c.execute(
+    {(str(o), f'"{n}"', "&[" + ", ".join(str(x) for x in a) + "]", str(r), bl(rs), bl(s), ch(v), ch(k), str(var), str(nd))
+     for o, n, a, r, rs, s, v, k, var, nd in c.execute(
          "select oid::int, proname, array(select x::int from unnest(proargtypes) x), prorettype::int, proretset,"
-         " proisstrict, provolatile, prokind, provariadic::int from pg_proc where oid < 10000")},
-    {(p["oid"], p["name"], p["args"], p["ret"], p["retset"], p["strict"], p["volatile"], p["kind"], p["variadic"]) for p in rows("PgProc")},
+         " proisstrict, provolatile, prokind, provariadic::int, pronargdefaults from pg_proc where oid < 10000")},
+    {(p["oid"], p["name"], p["args"], p["ret"], p["retset"], p["strict"], p["volatile"], p["kind"], p["variadic"], p["nargdefaults"]) for p in rows("PgProc")},
 )
 report(
     "pg_operator",
@@ -63,6 +63,11 @@ report(
          "select oid::int, oprname, oprkind, oprleft::int, oprright::int, oprresult::int, oprcom::int,"
          " oprnegate::int, oprcode::oid::int from pg_operator")},
     {(o["oid"], o["name"], o["kind"], o["left"], o["right"], o["result"], o["com"], o["negate"], o["code"]) for o in rows("PgOperator")},
+)
+report(
+    "pg_range",
+    {(str(a), str(b), str(m)) for a, b, m in c.execute("select rngtypid::int, rngsubtype::int, rngmultitypid::int from pg_range")},
+    {(x["typid"], x["subtype"], x["multitypid"]) for x in rows("PgRange")},
 )
 report(
     "pg_cast",

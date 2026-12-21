@@ -1,0 +1,50 @@
+-- Operator and function resolution (parse_oper.c / parse_func.c port)
+CREATE TABLE rs (i2 int2, i4 int4, i8 int8, f4 float4, f8 float8, n numeric(10,2), t text, v varchar(10), c char(4), d date, ts timestamp, tz timestamptz, iv interval, b bool, a int4[]);
+INSERT INTO rs VALUES (2, 40, 800, 1.5, 2.25, 3.50, 'abc', 'Abc', 'ab', '2024-02-29', '2024-02-29 10:00', '2024-02-29 10:00+00', '1 day', true, '{1,2,3}');
+
+-- cross-type arithmetic picks the operator, result types follow pg_operator
+SELECT pg_typeof(i2 + i2), pg_typeof(i2 + i4), pg_typeof(i4 + i8), pg_typeof(i2 * i8), pg_typeof(f4 + f8), pg_typeof(f4 * f4) FROM rs;
+SELECT pg_typeof(i4 + n), pg_typeof(i8 / n), pg_typeof(f4 + n), pg_typeof(n % 3), pg_typeof(i4 % i2), pg_typeof(i4 / 2) FROM rs;
+SELECT i2 + i4, i4 + i8, i2 * i8, f4 + f8, i8 / n, n % 3, i4 % i2, i4 / 3, -i4, +n FROM rs;
+-- unknown literals take the other operand's type, or the preferred type
+SELECT pg_typeof(i2 + '1'), pg_typeof('1' + i8), pg_typeof(n * '2'), pg_typeof(1 + 1.5), pg_typeof(2 ^ 2), pg_typeof(2.0 ^ 2) FROM rs;
+SELECT pg_typeof(- '1'::text::int), pg_typeof(abs(-2)), pg_typeof(abs('-2')), abs('-2'), pg_typeof(round(i4)), pg_typeof(round(n)) FROM rs;
+-- numeric ^ (numeric_power)
+SELECT 2 ^ 0.5, 1.5 ^ 3, 0.5 ^ 100, 2.0 ^ -2, 12.34 ^ 5.6, 1.000001 ^ 1000000, (-2.0) ^ 3, 0 ^ 0.0, 9.0 ^ 0.5;
+SELECT 0.0 ^ -1;
+SELECT (-8.0) ^ 0.5;
+SELECT 'NaN'::numeric ^ 0, 1 ^ 'NaN'::numeric, 2 ^ 'Infinity'::numeric, 0.5 ^ 'Infinity'::numeric, 'Infinity'::numeric ^ -1;
+-- comparisons across types
+SELECT i2 < i8, i4 = 40.0, f4 = 1.5, n > 3, d < ts, ts = tz, d = '2024-02-29', t = v, c = 'ab  ', v < 'b', t > c FROM rs;
+SELECT 'a'::char(3) = 'a'::char(5), 'a '::varchar = 'a', 'abc'::name = 'abc'::text, 1::oid = 1, 'pg_class'::regclass = 1259 FROM rs;
+SELECT a = '{1,2,3}', a < '{1,3}', a = ARRAY[1,2,3]::int8[]::int4[], 2 = ANY(a), 5 > ALL(a), i2 = ANY(a), 'x' = ANY('{x,y}') FROM rs;
+-- string operators
+SELECT t || v, v || c, t || 1, 1 || t, t || NULL, pg_typeof(v || v), pg_typeof(c || c) FROM rs;
+SELECT t LIKE 'a%', v ILIKE 'a%', t NOT LIKE '%c', c LIKE 'ab%', t ~ '^a', v ~* '^a', t !~ 'z', 'abc'::name ~~ 'a%' FROM rs;
+SELECT a || 4, 0 || a, a || a, a || '{9}', pg_typeof(a || 4::int8) FROM rs;
+-- date/time operators
+SELECT d + 1, d - 1, d - '2024-01-01'::date, d + iv, ts - iv, tz + iv, iv * 2, 2 * iv, iv / 4, ts - d, -iv FROM rs;
+-- errors from resolution
+SELECT '1' + '1';
+SELECT b + b FROM rs;
+SELECT t - t FROM rs;
+SELECT 1 <%%> 1;
+SELECT - true;
+SELECT a = ARRAY[1]::int8[] FROM rs;
+SELECT f8 % 2 FROM rs;
+SELECT t = 1 FROM rs;
+SELECT i4 = ANY(i4) FROM rs;
+-- functions: resolution, defaults, variadic, casts by function syntax
+SELECT pg_typeof(length(v)), pg_typeof(length(c)), length(c), pg_typeof(lower(v)), pg_typeof(abs(f4)), pg_typeof(abs(i8)), pg_typeof(abs(n)) FROM rs;
+SELECT pg_typeof(round(f4)), pg_typeof(round(2.5)), round(2.5), round(-2.5), pg_typeof(trunc(i2)), pg_typeof(sign(i4)) FROM rs;
+SELECT concat(1, 'a', true, NULL, 2.5), concat_ws('-', 1, 2, 3), pg_typeof(concat(1)) FROM rs;
+SELECT text(i4), pg_typeof(text(i4)), int4('5'), pg_typeof(float8(i4)) FROM rs;
+SELECT upper(1);
+SELECT nosuchfunction(1);
+SELECT length(1, 2);
+SELECT lower(b) FROM rs;
+SELECT round(1, 2, 3);
+SELECT pg_catalog.lower('ABC'), pg_catalog.nosuch(1);
+SELECT public.lower('x');
+SELECT nosuchschema.lower('x');
+DROP TABLE rs;

@@ -9,6 +9,8 @@ use crate::error::{PgError, PgResult, code};
 use std::cmp::Ordering;
 use std::fmt;
 
+mod power;
+
 const BASE: u64 = 1_000_000_000;
 
 /// Unsigned big integer, little-endian base 1e9 limbs, no trailing zero limbs.
