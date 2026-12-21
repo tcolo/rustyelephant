@@ -174,6 +174,45 @@ impl Transformer<'_> {
         match e {
             Expr::ColumnRef(parts, _) => self.ps.column_ref(parts),
             Expr::Subscript { expr, index } => self.transform_subscript(expr, index),
+            Expr::Row { items, explicit, .. } => {
+                let mut args = Vec::new();
+                for i in items {
+                    args.push(self.transform_expr(i)?);
+                }
+                Ok(Node::RowExpr { args, explicit: *explicit })
+            }
+            // row comparisons: make_row_comparison_op()
+            Expr::BinaryOp { op, left, right, .. } if matches!((&**left, &**right), (Expr::Row { .. }, Expr::Row { .. })) && op != "and" && op != "or" => {
+                let (Expr::Row { items: l, .. }, Expr::Row { items: r, .. }) = (&**left, &**right) else { unreachable!() };
+                self.row_comparison(op, l, r)
+            }
+            Expr::IsNull { expr, negated, .. } if matches!(&**expr, Expr::Row { .. }) => {
+                // a row IS NULL when every field is; IS NOT NULL when none is
+                let Expr::Row { items, .. } = &**expr else { unreachable!() };
+                let mut args = Vec::new();
+                for i in items {
+                    args.push(Node::NullTest { arg: Box::new(self.transform_expr(i)?), is_null: !negated });
+                }
+                Ok(if args.len() == 1 { args.pop().unwrap() } else { Node::BoolExpr { op: BoolOp::And, args } })
+            }
+            Expr::IsDistinctFrom { left, right, negated, .. } if matches!((&**left, &**right), (Expr::Row { .. }, Expr::Row { .. })) => {
+                // make_row_distinct_op(): OR of the fields' IS DISTINCT FROM
+                let (Expr::Row { items: l, .. }, Expr::Row { items: r, .. }) = (&**left, &**right) else { unreachable!() };
+                if l.len() != r.len() {
+                    return pg_err!(code::SYNTAX_ERROR, "unequal number of entries in row expressions");
+                }
+                let mut args = Vec::new();
+                for (a, b) in l.iter().zip(r) {
+                    let (a, b) = (self.transform_expr(a)?, self.transform_expr(b)?);
+                    let Node::OpExpr { opno, ret, args: oa } = self.make_op("=", Some(a), b)? else { return Err(unsupported("IS DISTINCT FROM")) };
+                    if ret != BOOLOID {
+                        return pg_err!(code::DATATYPE_MISMATCH, "IS DISTINCT FROM requires = operator to yield boolean");
+                    }
+                    args.push(Node::DistinctExpr { opno, args: oa });
+                }
+                let d = if args.len() == 1 { args.pop().unwrap() } else { Node::BoolExpr { op: BoolOp::Or, args } };
+                Ok(if *negated { Node::BoolExpr { op: BoolOp::Not, args: vec![d] } } else { d })
+            }
             Expr::Exists { query, negated, .. } => {
                 let q = self.ps.subquery(query)?;
                 let s = Node::SubLink { kind: crate::plan::SubLinkKind::Exists, test: None, query: Box::new(q), ty: DataType::Bool };
@@ -379,6 +418,44 @@ impl Transformer<'_> {
         }
         let s = Node::SubLink { kind: crate::plan::SubLinkKind::Any, test: Some(Box::new(l)), query: Box::new(q), ty: DataType::Bool };
         Ok(if negated { Node::BoolExpr { op: BoolOp::Not, args: vec![s] } } else { s })
+    }
+
+    /// make_row_comparison_op(): = is the AND of the fields' =, <> the OR of
+    /// their <>, and the ordering operators a RowCompareExpr
+    fn row_comparison(&mut self, op: &str, l: &[Expr], r: &[Expr]) -> PgResult<Node> {
+        if l.len() != r.len() {
+            return pg_err!(code::SYNTAX_ERROR, "unequal number of entries in row expressions");
+        }
+        if l.is_empty() {
+            return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot compare rows of zero length");
+        }
+        let mut ops = Vec::new();
+        let mut eqs = Vec::new();
+        for (a, b) in l.iter().zip(r) {
+            let (x, y) = (self.transform_expr(a)?, self.transform_expr(b)?);
+            // a literal field fails its input at its own location
+            let lit = [a, b].into_iter().find(|e| matches!(e, Expr::Literal(Literal::String(_), _))).and_then(|e| e.location());
+            let c = self
+                .make_op(op, Some(x.clone()), y.clone())
+                .map_err(|e| if crate::analyze::is_input_error(&e) { crate::analyze::errpos(e, lit) } else { e })?;
+            if expr_type(&c) != BOOLOID {
+                return pg_err!(code::DATATYPE_MISMATCH, "row comparison operator must yield type boolean, not type {}", pgcat::format_type_be(expr_type(&c)));
+            }
+            ops.push(c);
+            if !matches!(op, "=" | "<>") {
+                eqs.push(self.make_op("=", Some(x), y)?);
+            }
+        }
+        match op {
+            "=" | "<>" if ops.len() == 1 => Ok(ops.pop().unwrap()),
+            "=" => Ok(Node::BoolExpr { op: BoolOp::And, args: ops }),
+            "<>" => Ok(Node::BoolExpr { op: BoolOp::Or, args: ops }),
+            "<" | "<=" | ">" | ">=" => Ok(Node::RowCompare { op: op.to_string(), eqs, ops }),
+            _ => pg_err!(
+                code::FEATURE_NOT_SUPPORTED,
+                "could not determine interpretation of row comparison operator {op}"
+            ),
+        }
     }
 
     /// make_const()
@@ -673,6 +750,18 @@ impl Transformer<'_> {
 
     /// transformAExprIn()
     fn transform_in(&mut self, expr: &Expr, list: &[Expr], negated: bool) -> PgResult<Node> {
+        // a row: each element is a row comparison, ORed (ANDed for NOT IN)
+        if let Expr::Row { items, .. } = expr {
+            let op = if negated { "<>" } else { "=" };
+            let mut args = Vec::new();
+            for x in list {
+                let Expr::Row { items: r, .. } = x else {
+                    return pg_err!(code::FEATURE_NOT_SUPPORTED, "IN with a row and a non-row element is not implemented yet");
+                };
+                args.push(self.row_comparison(op, items, r)?);
+            }
+            return Ok(if args.len() == 1 { args.pop().unwrap() } else { Node::BoolExpr { op: if negated { BoolOp::And } else { BoolOp::Or }, args } });
+        }
         let (opname, use_or) = if negated { ("<>", false) } else { ("=", true) };
         let lexpr = self.transform_expr(expr)?;
         let mut rexprs = Vec::new();

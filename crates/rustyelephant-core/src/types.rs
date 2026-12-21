@@ -51,6 +51,8 @@ pub enum DataType {
     OidVector,
     /// json: validated text (only built by json_build_object/array so far)
     Json,
+    /// record: an anonymous row (ROW(...))
+    Record,
     Unknown,
 }
 
@@ -133,6 +135,7 @@ impl DataType {
             DataType::OidVector => 30,
             DataType::Array(e) => e.array_oid(),
             DataType::Json => 114,
+            DataType::Record => 2249,
             DataType::Unknown => 705,
             DataType::Void => 2278,
         }
@@ -169,6 +172,7 @@ impl DataType {
             22 => DataType::Int2Vector,
             30 => DataType::OidVector,
             114 => DataType::Json,
+            2249 => DataType::Record,
             705 => DataType::Unknown,
             2278 => DataType::Void,
             _ => {
@@ -216,6 +220,7 @@ impl DataType {
             DataType::Int2Vector => 1006,
             DataType::OidVector => 1013,
             DataType::Json => 199,
+            DataType::Record => 2287,
             DataType::NodeTree | DataType::Array(_) | DataType::Unknown | DataType::Void => 0,
         }
     }
@@ -273,6 +278,7 @@ impl DataType {
             DataType::OidVector => "oidvector".into(),
             DataType::Array(e) => format!("{}[]", e.name()),
             DataType::Json => "json".into(),
+            DataType::Record => "record".into(),
             DataType::Unknown => "unknown".into(),
             DataType::Void => "void".into(),
         }
@@ -305,6 +311,7 @@ impl DataType {
             DataType::OidVector => "oidvector",
             DataType::Array(e) => array_typname(e),
             DataType::Json => "json",
+            DataType::Record => "record",
             DataType::Unknown => "unknown",
             DataType::Void => "void",
         }
@@ -503,6 +510,8 @@ pub enum Datum {
     /// reg* value: the oid plus the name it prints as (None: no such object)
     Reg(u32, Option<std::sync::Arc<str>>),
     Array(std::sync::Arc<ArrayVal>),
+    /// an anonymous record's field values
+    Record(std::sync::Arc<Vec<Datum>>),
 }
 
 impl Datum {
@@ -581,8 +590,37 @@ impl Datum {
                 None => o.to_string(),
             },
             Datum::Array(a) => array_out(a),
+            Datum::Record(r) => record_out(r),
         })
     }
+}
+
+/// record_out(): (a,b,"c d",) -- NULL fields are empty, and a field is
+/// quoted when empty or holding a quote, backslash, parenthesis, comma or
+/// white space
+pub fn record_out(fields: &[Datum]) -> String {
+    let mut out = String::from("(");
+    for (i, d) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let Some(v) = d.to_text() else { continue };
+        let quote = v.is_empty() || v.chars().any(|c| matches!(c, '"' | '\\' | '(' | ')' | ',') || c.is_ascii_whitespace());
+        if quote {
+            out.push('"');
+            for c in v.chars() {
+                if c == '"' || c == '\\' {
+                    out.push(c);
+                }
+                out.push(c);
+            }
+            out.push('"');
+        } else {
+            out.push_str(&v);
+        }
+    }
+    out.push(')');
+    out
 }
 
 /// array_out(): {a,b,"c d",NULL}; vectors print space-separated.
@@ -869,6 +907,7 @@ pub fn datum_from_text(s: &str, ty: &DataType) -> PgResult<Datum> {
         DataType::QChar => Datum::Text(s.chars().next().map(|c| c.to_string()).unwrap_or_default()),
         DataType::NodeTree => Datum::Text(s.to_string()),
         DataType::Int2Vector | DataType::OidVector => vector_in(s, ty)?,
+        DataType::Record => return pg_err!(code::FEATURE_NOT_SUPPORTED, "input of anonymous composite types is not implemented"),
         DataType::Json => {
             json_check(s).map_err(|_| PgError::new(code::INVALID_TEXT_REPRESENTATION, "invalid input syntax for type json"))?;
             Datum::Text(s.to_string())

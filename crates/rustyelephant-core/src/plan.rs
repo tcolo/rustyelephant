@@ -179,6 +179,12 @@ pub enum BExpr {
     /// set-returning function in a select list (only at the top of a
     /// target expression; Project expands it)
     SrfCall { func: crate::syscat::Srf, args: Vec<BExpr> },
+    /// ROW(a, b, ...): a record value
+    Row(Vec<BExpr>),
+    /// a row comparison: the first pair whose `eqs` comparison is not true
+    /// decides, by its `ops` comparison (NULL if the = was NULL); all equal:
+    /// `or_equal`
+    RowCompare { eqs: Vec<BExpr>, ops: Vec<BExpr>, or_equal: bool },
     /// an expression whose errors carry an error context line (the body of
     /// a SQL function that PostgreSQL would run as a function, not inline)
     Context { expr: Box<BExpr>, context: String },
@@ -315,6 +321,12 @@ impl BExpr {
             BExpr::Cat { func, args, ty } => BExpr::Cat { func: *func, args: args.iter().map(|x| x.transform(f)).collect(), ty: ty.clone() },
             BExpr::SrfCall { func, args } => BExpr::SrfCall { func: *func, args: args.iter().map(|x| x.transform(f)).collect() },
             BExpr::ArrayCons { items, elem } => BExpr::ArrayCons { items: items.iter().map(|x| x.transform(f)).collect(), elem: elem.clone() },
+            BExpr::Row(items) => BExpr::Row(items.iter().map(|x| x.transform(f)).collect()),
+            BExpr::RowCompare { eqs, ops, or_equal } => BExpr::RowCompare {
+                eqs: eqs.iter().map(|x| x.transform(f)).collect(),
+                ops: ops.iter().map(|x| x.transform(f)).collect(),
+                or_equal: *or_equal,
+            },
             BExpr::Subscript { expr, index } => BExpr::Subscript { expr: t(expr), index: t(index) },
             BExpr::ScalarArrayOp { op, left, right, all } => BExpr::ScalarArrayOp { op: *op, left: t(left), right: t(right), all: *all },
             BExpr::Regex { expr, pattern, case_insensitive, negated } => {

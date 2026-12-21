@@ -89,6 +89,11 @@ pub enum Node {
     /// SubLink: EXISTS, EXPR, ARRAY and ANY (IN) sublinks over an analyzed
     /// subquery; `test` is the left operand of IN, already coerced
     SubLink { kind: crate::plan::SubLinkKind, test: Option<Box<Node>>, query: Box<crate::plan::Query>, ty: DataType },
+    /// RowExpr: ROW(...) or (a, b, ...), of type record
+    RowExpr { args: Vec<Node>, explicit: bool },
+    /// RowCompareExpr: (a, b) < (c, d) and the other ordering operators;
+    /// `eqs` are the pairwise = comparisons, `ops` the pairwise operator ones
+    RowCompare { op: String, eqs: Vec<Node>, ops: Vec<Node> },
     /// An expression the binder built itself (aggregates, sublinks, and the
     /// other forms parse_expr.rs does not transform yet)
     Bound { expr: crate::plan::BExpr, ty: DataType },
@@ -107,7 +112,8 @@ pub fn expr_type(n: &Node) -> u32 {
         | Node::MinMaxExpr { ty, .. }
         | Node::SqlValueFunction { ty, .. } => *ty,
         Node::FuncExpr { ret, .. } | Node::OpExpr { ret, .. } | Node::NullIfExpr { ret, .. } => *ret,
-        Node::DistinctExpr { .. } | Node::ScalarArrayOpExpr { .. } | Node::BoolExpr { .. } | Node::NullTest { .. } | Node::BooleanTest { .. } => {
+        Node::RowExpr { .. } => 2249,
+        Node::DistinctExpr { .. } | Node::ScalarArrayOpExpr { .. } | Node::BoolExpr { .. } | Node::NullTest { .. } | Node::BooleanTest { .. } | Node::RowCompare { .. } => {
             pgcat::BOOLOID
         }
         Node::CollateExpr { arg, .. } => expr_type(arg),

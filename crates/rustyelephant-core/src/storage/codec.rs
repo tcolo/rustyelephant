@@ -136,6 +136,8 @@ pub fn encode_datum(out: &mut Vec<u8>, d: &Datum) {
             out.push(if matches!(d, Datum::Oid(_)) { T_OID } else { T_REG });
             out.extend_from_slice(&o.to_le_bytes());
         }
+        // record values are never stored (no table column is a record)
+        Datum::Record(_) => encode_datum(out, &Datum::Text(d.to_text().unwrap_or_default())),
         Datum::Array(a) => {
             out.push(T_ARRAY);
             out.extend_from_slice(&a.lower.to_le_bytes());
@@ -215,6 +217,7 @@ pub fn encoded_len(row: &[Datum]) -> usize {
         .map(|d| match d {
             Datum::Null => 1,
             Datum::Bool(_) => 2,
+            Datum::Record(_) => 5 + d.to_text().map_or(0, |t| t.len()),
             Datum::Int2(_) => 3,
             Datum::Int4(_) | Datum::Float4(_) => 5,
             Datum::Int8(_) | Datum::Float8(_) => 9,

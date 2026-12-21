@@ -315,18 +315,34 @@ impl<'a> Binder<'a> {
         for o in &s.order_by {
             let idx = self.resolve_order_item(o, &s.targets, &cols, &mut exprs, s.distinct)?;
             order_idx.push(idx);
-            sort_keys.push(SortKey {
-                expr: BExpr::Column(idx),
-                desc: o.desc,
-                nulls_first: o.nulls_first.unwrap_or(o.desc),
-            });
+            let desc = match &o.using {
+                None => o.desc,
+                Some((op, loc)) => {
+                    // addTargetToSortList(): the operator must be the "<" or
+                    // ">" of a btree operator family for the sort type
+                    let ty = if idx < cols.len() { cols[idx].ty.clone() } else { self.bind_expr(&o.expr)?.1 };
+                    pgcat::parse_oper::oper(op, ty.oid(), ty.oid()).map_err(|e| errpos(e, loc.get()))?;
+                    match op.as_str() {
+                        "<" | "~<~" => false,
+                        ">" | "~>~" => true,
+                        _ => {
+                            return Err(errpos(
+                                PgError::new(code::WRONG_OBJECT_TYPE, format!("operator {op} is not a valid ordering operator"))
+                                    .with_hint("Ordering operators must be \"<\" or \">\" members of btree operator families."),
+                                loc.get(),
+                            ));
+                        }
+                    }
+                }
+            };
+            sort_keys.push(SortKey { expr: BExpr::Column(idx), desc, nulls_first: o.nulls_first.unwrap_or(desc) });
         }
         // transformDistinctOnClause(): the DISTINCT ON expressions (output
         // names and positions allowed, else resjunk columns) must match the
         // leading ORDER BY items; those not in ORDER BY are sorted after it
         let mut distinct_on = Vec::new();
         for e in &s.distinct_on {
-            let item = ast::OrderItem { expr: e.clone(), desc: false, nulls_first: None };
+            let item = ast::OrderItem { expr: e.clone(), desc: false, nulls_first: None, using: None };
             let idx = self.resolve_order_item(&item, &s.targets, &cols, &mut exprs, false).map_err(|mut err| {
                 err.message = err.message.replace("ORDER BY", "DISTINCT ON");
                 err
@@ -1938,7 +1954,8 @@ fn refs_current_row(e: &BExpr) -> bool {
         BExpr::Case { whens, else_expr } => {
             whens.iter().any(|(a, b)| refs_current_row(a) || refs_current_row(b)) || else_expr.as_ref().is_some_and(|x| refs_current_row(x))
         }
-        BExpr::Func { args, .. } | BExpr::Cat { args, .. } | BExpr::ArrayCons { items: args, .. } | BExpr::SrfCall { args, .. } => args.iter().any(refs_current_row),
+        BExpr::Func { args, .. } | BExpr::Cat { args, .. } | BExpr::ArrayCons { items: args, .. } | BExpr::SrfCall { args, .. } | BExpr::Row(args) => args.iter().any(refs_current_row),
+        BExpr::RowCompare { eqs, ops, .. } => eqs.iter().chain(ops).any(refs_current_row),
         BExpr::Subscript { expr: left, index: right }
         | BExpr::ScalarArrayOp { left, right, .. }
         | BExpr::Regex { expr: left, pattern: right, .. } => refs_current_row(left) || refs_current_row(right),
@@ -1957,6 +1974,7 @@ fn figure_colname(e: &Expr) -> String {
 fn figure_colname_internal(e: &Expr) -> (Option<String>, u8) {
     match e {
         Expr::ColumnRef(parts, _) => (parts.last().cloned(), 2),
+        Expr::Row { .. } => (Some("row".into()), 2),
         Expr::Func { name, .. } => (Some(name.strip_prefix("pg_catalog.").unwrap_or(name).to_string()), 2),
         Expr::Cast { expr, type_name, .. } => {
             let (n, strength) = figure_colname_internal(expr);
@@ -2206,7 +2224,8 @@ fn expr_refs_outer(e: &BExpr, depth: usize) -> bool {
         BExpr::Neg { expr, .. } | BExpr::Not(expr) | BExpr::IsNull { expr, .. } | BExpr::IsBool { expr, .. } | BExpr::Cast { expr, .. } => r(expr),
         BExpr::InList { expr, list, .. } => r(expr) || list.iter().any(r),
         BExpr::Case { whens, else_expr } => whens.iter().any(|(a, b)| r(a) || r(b)) || else_expr.as_ref().is_some_and(|x| r(x)),
-        BExpr::Func { args, .. } | BExpr::Cat { args, .. } | BExpr::ArrayCons { items: args, .. } | BExpr::SrfCall { args, .. } => args.iter().any(r),
+        BExpr::Func { args, .. } | BExpr::Cat { args, .. } | BExpr::ArrayCons { items: args, .. } | BExpr::SrfCall { args, .. } | BExpr::Row(args) => args.iter().any(r),
+        BExpr::RowCompare { eqs, ops, .. } => eqs.iter().chain(ops).any(r),
         BExpr::Subscript { expr: left, index: right }
         | BExpr::ScalarArrayOp { left, right, .. }
         | BExpr::Regex { expr: left, pattern: right, .. } => r(left) || r(right),
@@ -2223,7 +2242,18 @@ use crate::nodes::{BoolOp, BoolTestType, CoercionForm, MinMaxOp, Node, SvfOp, ex
 
 impl crate::parse_expr::ParseState for Binder<'_> {
     fn column_ref(&mut self, parts: &[String]) -> PgResult<Node> {
-        let (b, ty) = self.resolve_column(parts)?;
+        let (b, ty) = match self.resolve_column(parts) {
+            Ok(r) => r,
+            // a bare relation name: the whole-row reference (a record of
+            // its columns)
+            Err(e) if parts.len() == 1 && e.sqlstate == code::UNDEFINED_COLUMN => {
+                let scope = self.scopes.last().unwrap();
+                let Some(ent) = scope.entries.iter().find(|en| en.alias == parts[0]) else { return Err(e) };
+                let args = ent.cols.iter().enumerate().map(|(i, c)| Node::Var { index: ent.offset + i, levels_up: 0, ty: c.ty.clone() }).collect();
+                return Ok(Node::RowExpr { args, explicit: false });
+            }
+            Err(e) => return Err(e),
+        };
         Ok(match b {
             BExpr::Column(index) => Node::Var { index, levels_up: 0, ty },
             BExpr::OuterColumn { levels_up, index } => Node::Var { index, levels_up, ty },
@@ -2326,6 +2356,26 @@ impl Binder<'_> {
             Node::Var { index, levels_up, .. } => Ok((BExpr::OuterColumn { levels_up, index }, ty)),
             Node::Param { index, .. } => Ok((BExpr::Param(index), ty)),
             Node::Bound { expr, .. } => Ok((expr, ty)),
+            Node::RowExpr { args, .. } => {
+                let mut items = Vec::new();
+                for a in args {
+                    let (b, t) = self.exec_node(a)?;
+                    // an unknown literal field is text
+                    items.push(if t == DataType::Unknown { self.coerce(b, &t, &DataType::Text, false)? } else { b });
+                }
+                Ok((BExpr::Row(items), DataType::Record))
+            }
+            Node::RowCompare { op, eqs, ops } => {
+                let mut e = Vec::new();
+                for x in eqs {
+                    e.push(self.exec_node(x)?.0);
+                }
+                let mut o = Vec::new();
+                for x in ops {
+                    o.push(self.exec_node(x)?.0);
+                }
+                Ok((BExpr::RowCompare { eqs: e, ops: o, or_equal: op == "<=" || op == ">=" }, DataType::Bool))
+            }
             Node::SubscriptingRef { container, index, .. } => {
                 let (c, _) = self.exec_node(*container)?;
                 let (i, it) = self.exec_node(*index)?;

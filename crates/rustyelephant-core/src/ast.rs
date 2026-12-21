@@ -117,6 +117,8 @@ pub struct OrderItem {
     pub desc: bool,
     /// None = default (NULLS LAST for ASC, NULLS FIRST for DESC)
     pub nulls_first: Option<bool>,
+    /// ORDER BY ... USING operator: the operator and its location
+    pub using: Option<(String, Loc)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -406,6 +408,7 @@ impl Expr {
             Expr::Array(items, _) => format!("ARRAY[{}]", list(items)),
             Expr::Subscript { expr, index } => format!("({})[{}]", expr.to_sql(), index.to_sql()),
             Expr::AnyAll { op, left, right, all, .. } => format!("({} {op} {} ({}))", left.to_sql(), if *all { "ALL" } else { "ANY" }, right.to_sql()),
+            Expr::Row { items, .. } => format!("ROW({})", list(items)),
             Expr::Collate { expr, collation, .. } => format!("({} COLLATE {})", expr.to_sql(), quote_id(collation)),
             // subqueries are rejected in stored expressions
             Expr::InSubquery { .. } | Expr::Exists { .. } | Expr::ScalarSubquery(..) | Expr::ArraySubquery(..) | Expr::AnyAllSubquery { .. } => "NULL".into(),
@@ -498,6 +501,8 @@ pub enum Expr {
     Subscript { expr: Box<Expr>, index: Box<Expr> },
     /// expr op ANY/ALL (array expression); `loc`: the operator
     AnyAll { op: String, left: Box<Expr>, right: Box<Expr>, all: bool, loc: Loc },
+    /// ROW(a, b, ...) or (a, b, ...); `explicit`: written with ROW
+    Row { items: Vec<Expr>, explicit: bool, loc: Loc },
     /// expr op ANY/ALL (subquery)
     AnyAllSubquery { op: String, left: Box<Expr>, query: Box<SelectStmt>, all: bool, loc: Loc },
     /// expr COLLATE name; `loc`: the COLLATE keyword
@@ -517,7 +522,7 @@ impl Expr {
     /// location of the construct
     pub fn location(&self) -> Option<usize> {
         match self {
-            Expr::Literal(_, l) | Expr::ColumnRef(_, l) | Expr::Param(_, l) | Expr::Array(_, l) | Expr::Case { loc: l, .. } => l.get(),
+            Expr::Literal(_, l) | Expr::ColumnRef(_, l) | Expr::Param(_, l) | Expr::Array(_, l) | Expr::Case { loc: l, .. } | Expr::Row { loc: l, .. } => l.get(),
             Expr::BinaryOp { left, loc, .. } | Expr::AnyAll { left, loc, .. } | Expr::IsDistinctFrom { left, loc, .. } => leftmost(loc.get(), left.location()),
             Expr::AnyAllSubquery { left, loc, .. } => leftmost(loc.get(), left.location()),
             Expr::UnaryOp { expr, loc, .. }

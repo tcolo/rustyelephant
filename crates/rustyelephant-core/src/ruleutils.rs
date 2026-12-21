@@ -247,7 +247,17 @@ impl Ctx {
             // column default never has
             Node::Param { index, .. } => self.buf.push_str(&format!("${}", index + 1)),
             Node::Var { index, .. } => self.buf.push_str(&format!("?column{}?", index + 1)),
-            Node::Bound { .. } | Node::SubLink { .. } => self.buf.push_str("?"),
+            Node::Bound { .. } | Node::SubLink { .. } | Node::RowCompare { .. } => self.buf.push_str("?"),
+            Node::RowExpr { args, explicit } => {
+                self.buf.push_str(if *explicit { "ROW(" } else { "(" });
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        self.buf.push_str(", ");
+                    }
+                    self.rule_expr(a, true);
+                }
+                self.buf.push(')');
+            }
             Node::SubscriptingRef { container, index, .. } => {
                 // the container is parenthesized unless it is a Var
                 let parens = !matches!(**container, Node::Var { .. });

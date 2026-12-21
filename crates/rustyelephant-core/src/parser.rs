@@ -1225,22 +1225,21 @@ impl<'a> Parser<'a> {
         let mut out = Vec::new();
         loop {
             let expr = self.expr()?;
+            let mut using = None;
             let desc = if self.eat_kw("desc") {
                 true
             } else if self.eat_kw("using") {
-                // USING qual_all_Op: the type's btree < or > (others would
-                // need opfamily lookup)
+                // USING qual_all_Op: checked against the sort type's btree
+                // operators by the binder
+                let at = self.loc();
                 match self.next() {
-                    Token::Op(o) if o == "<" => false,
-                    Token::Op(o) if o == ">" => true,
-                    Token::Op(o) => {
-                        return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("ORDER BY USING {o} is not implemented yet")));
-                    }
+                    Token::Op(o) => using = Some((o, at)),
                     _ => {
                         self.i -= 1;
                         return Err(self.syntax_error());
                     }
                 }
+                false
             } else {
                 self.eat_kw("asc");
                 false
@@ -1256,7 +1255,7 @@ impl<'a> Parser<'a> {
                     nulls_first = Some(false);
                 }
             }
-            out.push(OrderItem { expr, desc, nulls_first });
+            out.push(OrderItem { expr, desc, nulls_first, using });
             if !self.eat(&Token::Comma) {
                 break;
             }
@@ -1807,8 +1806,14 @@ impl<'a> Parser<'a> {
                     return Ok(Expr::ScalarSubquery(Box::new(q), at));
                 }
                 let e = self.expr()?;
-                if self.peek() == &Token::Comma {
-                    return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "row constructors are not implemented yet"));
+                // implicit_row: '(' expr_list ',' a_expr ')'
+                if self.eat(&Token::Comma) {
+                    let mut items = vec![e, self.expr()?];
+                    while self.eat(&Token::Comma) {
+                        items.push(self.expr()?);
+                    }
+                    self.expect(&Token::RParen)?;
+                    return Ok(Expr::Row { items, explicit: false, loc: at });
                 }
                 self.expect(&Token::RParen)?;
                 Ok(e)
@@ -1866,6 +1871,20 @@ impl<'a> Parser<'a> {
                 let type_name = self.type_name()?;
                 self.expect(&Token::RParen)?;
                 Ok(Expr::Cast { expr: Box::new(e), type_name, loc: at })
+            }
+            // explicit_row: ROW '(' [expr_list] ')'
+            "row" if self.peek_at(1) == &Token::LParen => {
+                self.next();
+                self.next();
+                let mut items = Vec::new();
+                if self.peek() != &Token::RParen {
+                    items.push(self.expr()?);
+                    while self.eat(&Token::Comma) {
+                        items.push(self.expr()?);
+                    }
+                }
+                self.expect(&Token::RParen)?;
+                Ok(Expr::Row { items, explicit: true, loc: at })
             }
             "exists" if self.peek_at(1) == &Token::LParen => {
                 self.next();

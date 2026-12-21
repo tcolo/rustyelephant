@@ -140,6 +140,12 @@ fn expr(e: BExpr, cat: &Catalog, s: &Settings) -> BExpr {
         BExpr::Cat { func, args, ty } => BExpr::Cat { func, args: args.into_iter().map(|y| expr(y, cat, s)).collect(), ty },
         BExpr::SrfCall { func, args } => BExpr::SrfCall { func, args: args.into_iter().map(|y| expr(y, cat, s)).collect() },
         BExpr::ArrayCons { items, elem } => BExpr::ArrayCons { items: items.into_iter().map(|y| expr(y, cat, s)).collect(), elem },
+        BExpr::Row(items) => BExpr::Row(items.into_iter().map(|y| expr(y, cat, s)).collect()),
+        BExpr::RowCompare { eqs, ops, or_equal } => BExpr::RowCompare {
+            eqs: eqs.into_iter().map(|y| expr(y, cat, s)).collect(),
+            ops: ops.into_iter().map(|y| expr(y, cat, s)).collect(),
+            or_equal,
+        },
         BExpr::Subscript { expr: x, index } => BExpr::Subscript { expr: r(x), index: r(index) },
         BExpr::ScalarArrayOp { op, left, right, all } => BExpr::ScalarArrayOp { op, left: r(left), right: r(right), all },
         BExpr::Regex { expr: x, pattern, case_insensitive, negated } => BExpr::Regex { expr: r(x), pattern: r(pattern), case_insensitive, negated },

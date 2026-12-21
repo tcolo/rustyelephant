@@ -907,6 +907,23 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
             Ok(Datum::Bool(m != *negated))
         }
         BExpr::Context { expr, context } => eval(expr, row, ctx, outer).map_err(|e| e.with_context(context.clone())),
+        BExpr::Row(items) => {
+            let mut vals = Vec::with_capacity(items.len());
+            for i in items {
+                vals.push(eval(i, row, ctx, outer)?);
+            }
+            Ok(Datum::Record(std::sync::Arc::new(vals)))
+        }
+        BExpr::RowCompare { eqs, ops, or_equal } => {
+            for (eq, op) in eqs.iter().zip(ops) {
+                match eval(eq, row, ctx, outer)? {
+                    Datum::Bool(true) => continue,
+                    Datum::Null => return Ok(Datum::Null),
+                    _ => return eval(op, row, ctx, outer),
+                }
+            }
+            Ok(Datum::Bool(*or_equal))
+        }
         BExpr::SrfCall { .. } => pg_err!(code::FEATURE_NOT_SUPPORTED, "set-returning functions are only implemented at the top of a select list"),
         BExpr::Cat { func, args, ty } => {
             let mut vals = Vec::with_capacity(args.len());
