@@ -1245,9 +1245,11 @@ impl<'a> Parser<'a> {
                 "collate" => Some((Prec::Collate, Infix::Collate)),
                 "is" | "isnull" | "notnull" => Some((Prec::Is, Infix::Is)),
                 "between" | "in" | "like" | "ilike" => Some((Prec::Like, Infix::Special)),
+                "similar" if self.is_kw_at(1, "to") => Some((Prec::Like, Infix::Special)),
                 "not" if matches!(self.peek_at(1), Token::Word(n) if ["between", "in", "like", "ilike"].contains(&n.as_str())) => {
                     Some((Prec::Like, Infix::Special))
                 }
+                "not" if self.is_kw_at(1, "similar") && self.is_kw_at(2, "to") => Some((Prec::Like, Infix::Special)),
                 _ => None,
             },
             Token::Op(o) => match o.as_str() {
@@ -1332,6 +1334,16 @@ impl<'a> Parser<'a> {
                     Ok(Expr::IsBool { expr: Box::new(left), value: Some(false), negated })
                 } else if self.eat_kw("unknown") {
                     Ok(Expr::IsBool { expr: Box::new(left), value: None, negated })
+                } else if self.is_kw("normalized") || (unicode_form(self.peek()).is_some() && self.is_kw_at(1, "normalized")) {
+                    // a IS [NOT] [form] NORMALIZED: is_normalized(a [, 'form'])
+                    let mut args = vec![left];
+                    if let Some(f) = unicode_form(self.peek()) {
+                        self.next();
+                        args.push(Expr::Literal(Literal::String(f.into())));
+                    }
+                    self.expect_kw("normalized")?;
+                    let e = sys_func("is_normalized", args);
+                    Ok(if negated { Expr::UnaryOp { op: "not".into(), expr: Box::new(e) } } else { e })
                 } else if self.eat_kw("distinct") {
                     self.expect_kw("from")?;
                     let right = self.expr_prec(Prec::Is.next())?;
@@ -1361,6 +1373,16 @@ impl<'a> Parser<'a> {
                     }
                     self.expect(&Token::RParen)?;
                     Ok(Expr::InList { expr: Box::new(left), list, negated })
+                } else if self.eat_kw("similar") {
+                    // a SIMILAR TO b [ESCAPE c]: a ~ similar_to_escape(b [, c])
+                    self.expect_kw("to")?;
+                    let pattern = self.expr_prec(Prec::Like.next())?;
+                    let mut args = vec![pattern];
+                    if self.eat_kw("escape") {
+                        args.push(self.expr_prec(Prec::Like.next())?);
+                    }
+                    let right = sys_func("similar_to_escape", args);
+                    Ok(Expr::BinaryOp { op: if negated { "!~" } else { "~" }.into(), left: Box::new(left), right: Box::new(right) })
                 } else {
                     let ci = if self.eat_kw("ilike") {
                         true
@@ -1368,9 +1390,11 @@ impl<'a> Parser<'a> {
                         self.expect_kw("like")?;
                         false
                     };
-                    let pattern = self.expr_prec(Prec::Like.next())?;
-                    if self.is_kw("escape") {
-                        return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "LIKE ... ESCAPE is not implemented yet"));
+                    let mut pattern = self.expr_prec(Prec::Like.next())?;
+                    // a LIKE b ESCAPE c: a ~~ like_escape(b, c)
+                    if self.eat_kw("escape") {
+                        let esc = self.expr_prec(Prec::Like.next())?;
+                        pattern = sys_func("like_escape", vec![pattern, esc]);
                     }
                     Ok(Expr::Like { expr: Box::new(left), pattern: Box::new(pattern), case_insensitive: ci, negated })
                 }
@@ -1572,6 +1596,59 @@ impl<'a> Parser<'a> {
                 self.i = save;
                 self.column_or_func()
             }
+            "substring" | "position" | "overlay" if self.peek_at(1) == &Token::LParen => {
+                let save = self.i;
+                if let Some(e) = self.sql_syntax_func(w)? {
+                    return Ok(e);
+                }
+                self.i = save;
+                self.column_or_func()
+            }
+            "trim" if self.peek_at(1) == &Token::LParen => {
+                // TRIM([BOTH | LEADING | TRAILING] trim_list)
+                self.next();
+                self.next();
+                let name = if self.eat_kw("leading") {
+                    "ltrim"
+                } else if self.eat_kw("trailing") {
+                    "rtrim"
+                } else {
+                    self.eat_kw("both");
+                    "btrim"
+                };
+                // trim_list: a FROM list | FROM list | list
+                let args = if self.eat_kw("from") {
+                    self.expr_list()?
+                } else {
+                    let first = self.expr()?;
+                    if self.eat_kw("from") {
+                        let mut l = self.expr_list()?;
+                        l.push(first);
+                        l
+                    } else {
+                        let mut l = vec![first];
+                        while self.eat(&Token::Comma) {
+                            l.push(self.expr()?);
+                        }
+                        l
+                    }
+                };
+                self.expect(&Token::RParen)?;
+                Ok(sys_func(name, args))
+            }
+            "normalize" if self.peek_at(1) == &Token::LParen => {
+                // NORMALIZE(a [, form])
+                self.next();
+                self.next();
+                let mut args = vec![self.expr()?];
+                if self.eat(&Token::Comma) {
+                    let Some(f) = unicode_form(self.peek()) else { return Err(self.syntax_error()) };
+                    self.next();
+                    args.push(Expr::Literal(Literal::String(f.into())));
+                }
+                self.expect(&Token::RParen)?;
+                Ok(sys_func("normalize", args))
+            }
             "extract" if self.peek_at(1) == &Token::LParen => {
                 self.next();
                 self.next();
@@ -1632,6 +1709,72 @@ impl<'a> Parser<'a> {
         Ok(Expr::ColumnRef(parts))
     }
 
+    /// The SQL-syntax forms of SUBSTRING, POSITION and OVERLAY (gram.y
+    /// substr_list, position_list, overlay_list), positioned at the
+    /// keyword. None when the call uses the ordinary argument list.
+    fn sql_syntax_func(&mut self, w: &str) -> PgResult<Option<Expr>> {
+        self.next();
+        self.next();
+        if self.peek() == &Token::RParen {
+            if w == "position" {
+                return Err(self.syntax_error());
+            }
+            return Ok(None);
+        }
+        // b_expr in position_list: IN must not be taken as an IN list
+        let first = if w == "position" { self.expr_prec(Prec::Like.next())? } else { self.expr()? };
+        let args = match w {
+            "substring" => {
+                if self.eat_kw("from") {
+                    let from = self.expr()?;
+                    if self.eat_kw("for") { vec![first, from, self.expr()?] } else { vec![first, from] }
+                } else if self.eat_kw("for") {
+                    let count = self.expr()?;
+                    if self.eat_kw("from") {
+                        let from = self.expr()?;
+                        vec![first, from, count]
+                    } else {
+                        // SUBSTRING(a FOR b): substring(a, 1, b::int4)
+                        let count = Expr::Cast { expr: Box::new(count), type_name: TypeName { name: "int4".into(), typmod: None, scale: None } };
+                        vec![first, Expr::Literal(Literal::Integer("1".into())), count]
+                    }
+                } else if self.eat_kw("similar") {
+                    let pat = self.expr()?;
+                    self.expect_kw("escape")?;
+                    vec![first, pat, self.expr()?]
+                } else {
+                    return Ok(None);
+                }
+            }
+            "position" => {
+                if !self.eat_kw("in") {
+                    return Err(self.syntax_error());
+                }
+                let within = self.expr_prec(Prec::Like.next())?;
+                vec![within, first]
+            }
+            _ => {
+                if !self.eat_kw("placing") {
+                    return Ok(None);
+                }
+                let repl = self.expr()?;
+                self.expect_kw("from")?;
+                let from = self.expr()?;
+                if self.eat_kw("for") { vec![first, repl, from, self.expr()?] } else { vec![first, repl, from] }
+            }
+        };
+        self.expect(&Token::RParen)?;
+        Ok(Some(sys_func(w, args)))
+    }
+
+    fn expr_list(&mut self) -> PgResult<Vec<Expr>> {
+        let mut l = vec![self.expr()?];
+        while self.eat(&Token::Comma) {
+            l.push(self.expr()?);
+        }
+        Ok(l)
+    }
+
     fn func_call(&mut self, name: String) -> PgResult<Expr> {
         self.expect(&Token::LParen)?;
         if self.eat_op("*") {
@@ -1645,9 +1788,16 @@ impl<'a> Parser<'a> {
         }
         let mut args = Vec::new();
         if self.peek() != &Token::RParen {
-            args.push(self.expr()?);
-            while self.eat(&Token::Comma) {
+            loop {
+                // VARIADIC marks the last argument as the variadic array
+                if self.eat_kw("variadic") {
+                    args.push(Expr::Variadic(Box::new(self.expr()?)));
+                    break;
+                }
                 args.push(self.expr()?);
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
             }
         }
         let order_by = if self.is_kw("order") && self.is_kw_at(1, "by") {
@@ -1876,5 +2026,24 @@ mod tests {
     #[test]
     fn chained_comparison_is_error() {
         assert!(parse("select 1 < 2 < 3").is_err());
+    }
+}
+
+/// A call of a pg_catalog function written by the grammar (SystemFuncName)
+fn sys_func(name: &str, args: Vec<Expr>) -> Expr {
+    Expr::Func { name: format!("pg_catalog.{name}"), args, star: false, distinct: false, filter: None, order_by: vec![] }
+}
+
+/// unicode_normal_form: NFC | NFD | NFKC | NFKD
+fn unicode_form(t: &Token) -> Option<&'static str> {
+    match t {
+        Token::Word(w) => match w.as_str() {
+            "nfc" => Some("NFC"),
+            "nfd" => Some("NFD"),
+            "nfkc" => Some("NFKC"),
+            "nfkd" => Some("NFKD"),
+            _ => None,
+        },
+        _ => None,
     }
 }

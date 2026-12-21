@@ -11,6 +11,8 @@ use crate::adt::float::FloatOp;
 use crate::adt::hashfn::HashOp;
 use crate::numeric::NumOp;
 use crate::adt::int::IntOp;
+use crate::adt::regexp::RegexpOp;
+use crate::adt::varlena::TextOp;
 use crate::plan::RandomOp;
 use crate::datetime_ops::DtOp;
 use crate::plan::ScalarFunc;
@@ -126,7 +128,6 @@ static TABLE: &[(&str, ScalarFunc, ArgMode)] = &[
     ("text_reverse", F::Reverse, Declared),
     ("md5_text", F::Md5, Declared),
     ("ascii", F::Ascii, Declared),
-    ("chr", F::Chr, Declared),
     ("btrim", F::Btrim, Declared),
     ("btrim1", F::Btrim, Declared),
     ("ltrim", F::Ltrim, Declared),
@@ -145,6 +146,56 @@ static TABLE: &[(&str, ScalarFunc, ArgMode)] = &[
     ("split_part", F::SplitPart, Declared),
     ("text_concat", F::Concat, Text),
     ("text_concat_ws", F::ConcatWs, Text),
+    ("chr", F::Text(TextOp::Chr), Declared),
+    ("textoverlay", F::Text(TextOp::Overlay), Declared),
+    ("textoverlay_no_len", F::Text(TextOp::Overlay), Declared),
+    ("translate", F::Text(TextOp::Translate), Declared),
+    ("text_starts_with", F::Text(TextOp::StartsWith), Declared),
+    ("text_to_array", F::Text(TextOp::TextToArray), Declared),
+    ("text_to_array_null", F::Text(TextOp::TextToArray), Declared),
+    ("text_format", F::Text(TextOp::Format { variadic: false }), Text),
+    ("text_format_nv", F::Text(TextOp::Format { variadic: false }), Text),
+    ("to_hex32", F::Text(TextOp::ToHex32), Declared),
+    ("to_hex64", F::Text(TextOp::ToHex64), Declared),
+    ("to_bin32", F::Text(TextOp::ToBin32), Declared),
+    ("to_bin64", F::Text(TextOp::ToBin64), Declared),
+    ("to_oct32", F::Text(TextOp::ToOct32), Declared),
+    ("to_oct64", F::Text(TextOp::ToOct64), Declared),
+    ("unistr", F::Text(TextOp::Unistr), Declared),
+    ("textoctetlen", F::Text(TextOp::OctetLength), Declared),
+    ("parse_ident", F::Text(TextOp::ParseIdent), Declared),
+    // like.c, like_match.c
+    ("like_escape", F::Text(TextOp::LikeEscape), Declared),
+    // regexp.c
+    ("textregexsubstr", F::Regexp(RegexpOp::Substr), Declared),
+    ("textregexreplace_noopt", F::Regexp(RegexpOp::ReplaceNoOpt), Declared),
+    ("textregexreplace", F::Regexp(RegexpOp::Replace), Declared),
+    ("textregexreplace_extended", F::Regexp(RegexpOp::ReplaceExtended), Declared),
+    ("textregexreplace_extended_no_n", F::Regexp(RegexpOp::ReplaceExtended), Declared),
+    ("textregexreplace_extended_no_flags", F::Regexp(RegexpOp::ReplaceExtended), Declared),
+    ("regexp_count", F::Regexp(RegexpOp::Count), Declared),
+    ("regexp_count_no_start", F::Regexp(RegexpOp::Count), Declared),
+    ("regexp_count_no_flags", F::Regexp(RegexpOp::Count), Declared),
+    ("regexp_instr", F::Regexp(RegexpOp::Instr), Declared),
+    ("regexp_instr_no_start", F::Regexp(RegexpOp::Instr), Declared),
+    ("regexp_instr_no_n", F::Regexp(RegexpOp::Instr), Declared),
+    ("regexp_instr_no_endoption", F::Regexp(RegexpOp::Instr), Declared),
+    ("regexp_instr_no_flags", F::Regexp(RegexpOp::Instr), Declared),
+    ("regexp_instr_no_subexpr", F::Regexp(RegexpOp::Instr), Declared),
+    ("regexp_like", F::Regexp(RegexpOp::Like), Declared),
+    ("regexp_like_no_flags", F::Regexp(RegexpOp::Like), Declared),
+    ("regexp_match", F::Regexp(RegexpOp::Match), Declared),
+    ("regexp_match_no_flags", F::Regexp(RegexpOp::Match), Declared),
+    ("regexp_split_to_array", F::Regexp(RegexpOp::SplitToArray), Declared),
+    ("regexp_split_to_array_no_flags", F::Regexp(RegexpOp::SplitToArray), Declared),
+    ("regexp_substr", F::Regexp(RegexpOp::Substring), Declared),
+    ("regexp_substr_no_start", F::Regexp(RegexpOp::Substring), Declared),
+    ("regexp_substr_no_n", F::Regexp(RegexpOp::Substring), Declared),
+    ("regexp_substr_no_flags", F::Regexp(RegexpOp::Substring), Declared),
+    ("regexp_substr_no_subexpr", F::Regexp(RegexpOp::Substring), Declared),
+    ("similar_to_escape_1", F::Regexp(RegexpOp::SimilarToEscape), Declared),
+    ("similar_to_escape_2", F::Regexp(RegexpOp::SimilarToEscape), Declared),
+    ("similar_escape", F::Regexp(RegexpOp::SimilarEscape), Declared),
     // float.c, int.c, int8.c, numeric.c
     ("dround", F::Float(FloatOp::Round), Declared),
     ("numeric_round", F::Round, Declared),

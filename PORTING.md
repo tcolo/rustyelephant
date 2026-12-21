@@ -62,14 +62,20 @@ step.
 | `common/hashfn.c` (`hash_bytes`, `hash_bytes_uint32`) and the hash support functions of `access/hash/hashfunc.c` and `numeric.c` (`hashint2/4/8`, `hashoid`, `hashfloat4/8`, `hashtext`, `hashname`, `hash_numeric`) | `adt/hashfn.rs` | done; values match PostgreSQL on little-endian machines |
 | `src/backend/catalog/system_functions.sql` and SQL-language `prosrc`: `RETURN` bodies and single-`SELECT` `BEGIN ATOMIC` bodies (`obj_description`, `col_description`, ...) | `pgcat/data.rs` (`sql_body`), inlined by the binder as `inline_function()` does | done except `ts_debug` (set-returning) |
 | `parse_coerce.c`: `coerce_type` node building, domains | | not yet |
-| fmgrtab: dispatch from `prosrc` to Rust implementations | `fmgr.rs` (about 160 entries plus the `has_*_privilege` family, each checked against pg_proc); operators by prosrc (`op_impl`); set-returning functions by prosrc; cast functions called by name | done: every called built-in goes through resolution and the table; only grammar constructs (`COALESCE`, `NULLIF`, `GREATEST`, `LEAST`, `CURRENT_DATE` and the other SQL value functions) and `pg_typeof` are built by hand |
+| fmgrtab: dispatch from `prosrc` to Rust implementations | `fmgr.rs` (about 290 entries plus the `has_*_privilege` family, each checked against pg_proc); operators by prosrc (`op_impl`); set-returning functions by prosrc; cast functions called by name | done: every called built-in goes through resolution and the table; only grammar constructs (`COALESCE`, `NULLIF`, `GREATEST`, `LEAST`, `CURRENT_DATE` and the other SQL value functions) and `pg_typeof` are built by hand |
 | aggregates: resolution over pg_proc/pg_aggregate | `bind_agg` | done; execution is still hand-written (nodeAgg.c not ported) |
 | `utils/adt/numutils.c`: `pg_strtoint16_safe`, `pg_strtoint32_safe`, `pg_strtoint64_safe` (int2in/int4in/int8in: hex, octal, binary, underscores) | `adt/numutils.rs` | done |
 | `utils/adt/int.c`, `int8.c`: bitwise operators, shifts, `gcd`, `lcm`, `larger`/`smaller`; `numeric_fac` | `adt/int.rs` | done (arithmetic and comparisons were already matched; to be checked against the C) |
 | `utils/adt/float.c` and `utils/float.h`: `float4in`/`float8in` (with a `strtod` that accepts hex floats and reports ERANGE like glibc), arithmetic overflow/underflow checks, `dtof`, `dpow`, `dexp`, `dlog1`, `dlog10`, `dsqrt`, `dcbrt`, the trig and degree-trig functions (`sind` etc. with their exactness tricks), hyperbolic functions, `erf`, `erfc`, `gamma`, `lgamma`, `width_bucket_float8`, and the `float8_accum` / `float8_regr_accum` aggregates (`avg`, `variance`, `stddev`, `regr_*`, `covar_*`, `corr` over float inputs); `common/d2s.c`/`f2s.c` output thresholds; `numeric.c` `float4_numeric`/`float8_numeric` | `adt/float.rs` | done; math functions call glibc's libm, as PostgreSQL does |
 | `common/pg_prng.c` and `utils/adt/pseudorandomfuncs.c`: xoroshiro128** with splitmix64 seeding; `random()`, `random_normal()`, `random(min, max)`, `setseed()` | `adt/pg_prng.rs`, `funcs.rs` | done; a seed gives PostgreSQL's exact sequence |
 | `parser/scan.l`: numeric literal rules (`decinteger`, `hexinteger`, `octinteger`, `bininteger`, `numeric`, `real`, fail and junk rules, `process_integer_literal`); `parse_node.c` `make_const` for oversize integers | `lexer.rs` (`scan_number`), `analyze.rs` (`bind_literal`) | done; the parser also accepts generic prefix operators (`~x`) |
-| `utils/adt/int.c`, `int8.c`, `float.c`, the rest of `numeric.c`, `varlena.c`, `datetime.c`, `timestamp.c`, `arrayfuncs.c` | existing Rust code, to be checked against the C | later |
+| `utils/adt/varlena.c`: `text_overlay`, `text_substring`'s length rules, `text_to_array` / `text_to_table` (`split_text`), `text_format` (`format()` with positions, widths, `*` widths, `%I`/`%L`, and VARIADIC), `text_starts_with` (`^@`), `textoctetlen`, `to_hex`/`to_bin`/`to_oct`, `unistr`, `replace_text_regexp` and its replacement escapes; `oracle_compat.c` `translate`, `chr`; `misc.c` `parse_ident` | `adt/varlena.rs`, `adt/regexp.rs` | done |
+| `utils/adt/like.c`, `like_match.c`: `MatchText`, `do_like_escape` (`LIKE ... ESCAPE`) | `adt/like.rs` | done; ILIKE lowercases both sides first, as in multibyte databases |
+| `utils/adt/regexp.c`: `parse_re_flags`, `setup_regexp_matches`, `regexp_replace` (all forms), `regexp_count`, `regexp_instr`, `regexp_like`, `regexp_match`, `regexp_matches`, `regexp_split_to_table`/`_array`, `regexp_substr`, `substring(... FROM pattern)`, `similar_escape_internal` (`SIMILAR TO` and `substring(... SIMILAR ...)`) | `adt/regexp.rs` | done |
+| `regex/regc_lex.c` (the whole lexer: `***` directors, embedded options, escapes, brackets, bounds, expanded mode) and the checking parts of `regcomp.c` (`parse`, `parseqatom`, `scannum`, `brackpart`) | `adt/regexp.rs`, which translates the checked pattern for the `regex` crate | done for syntax and error messages; the matching engine itself (`regcomp.c` NFA building, `regexec.c`, `rege_dfa.c`) is not ported, see the deviations below |
+| `parser/gram.y`: `substr_list`, `position_list`, `overlay_list`, `trim_list`, `NORMALIZE`, `IS [NOT] [form] NORMALIZED`, `LIKE/ILIKE ... ESCAPE`, `SIMILAR TO ... ESCAPE`, `VARIADIC` arguments | `parser.rs` | done; they produce the same calls gram.y does |
+| `optimizer/util/clauses.c` `evaluate_function`: an immutable SQL function of constants runs as a function, so its errors carry `CONTEXT: SQL function "..." statement 1` | `analyze.rs` (`BExpr::Context`) | done (at execution, not plan, time) |
+| `utils/adt/int.c`, `int8.c`, `float.c`, the rest of `numeric.c`, the older text functions in `funcs.rs`, `datetime.c`, `timestamp.c`, `arrayfuncs.c` | existing Rust code, to be checked against the C | later |
 | `utils/adt/ruleutils.c` (deparsing) | small approximation in `syscat.rs` | later |
 | `executor/nodeAgg.c` with pg_aggregate transition functions | hand-written aggregates | later |
 | `parser/scan.l`, `parser/gram.y` | hand-written recursive-descent parser | later |
@@ -109,6 +115,15 @@ step.
   (bad literal input, unknown columns) have no error cursor; syntax and
   lexer errors do. `1..2` reports "." where PostgreSQL's scanner has a
   ".." token. `to_char` for numbers (`formatting.c`) is not ported yet.
+  Regular expressions run on the `regex` crate until the Spencer engine in
+  `src/backend/regex` is ported: it finds the leftmost-first match where
+  PostgreSQL prefers the longest match at the leftmost position
+  (`regexp_replace('ab', 'a|ab', 'X')` gives `Xb`, PostgreSQL `X`), and
+  back references, lookahead/lookbehind constraints and basic regular
+  expressions (flag `b`) report "not implemented yet". Character classes
+  use Unicode properties. `normalize()`, `is_normalized()` and `casefold()`
+  parse but are not implemented (they need the Unicode normalization
+  tables).
 
 ## Order and why
 

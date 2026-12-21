@@ -86,7 +86,7 @@ pub fn quote_ident(s: &str) -> String {
 }
 
 /// quote_literal(): backslashes force the E'' form
-fn quote_literal_e(s: &str) -> String {
+pub fn quote_literal_e(s: &str) -> String {
     if s.contains('\\') {
         format!("E'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
     } else {
@@ -1845,10 +1845,19 @@ pub enum Srf {
     GenerateSubscripts,
     /// pg_partition_ancestors(regclass): no partitioning here, so the relation itself
     PartitionAncestors,
+    /// string_to_table() (varlena.c text_to_table): not strict
+    TextToTable,
+    /// regexp_matches()
+    RegexpMatches,
+    /// regexp_split_to_table()
+    RegexpSplitToTable,
 }
 
 /// Rows of a set-returning function (one column, plus ordinality).
 pub fn srf_rows(f: Srf, args: &[Datum], ty: &DataType) -> PgResult<Vec<Datum>> {
+    if f == Srf::TextToTable {
+        return Ok(crate::adt::varlena::text_to_array(args).unwrap_or_default());
+    }
     if args.iter().any(|a| a.is_null()) {
         return Ok(vec![]);
     }
@@ -1911,6 +1920,15 @@ pub fn srf_rows(f: Srf, args: &[Datum], ty: &DataType) -> PgResult<Vec<Datum>> {
                     break;
                 }
             }
+        }
+        Srf::TextToTable => unreachable!(),
+        Srf::RegexpMatches => {
+            let t = |i: usize| args.get(i).and_then(|d| d.to_text());
+            out = crate::adt::regexp::regexp_matches(&t(0).unwrap_or_default(), &t(1).unwrap_or_default(), t(2).as_deref())?;
+        }
+        Srf::RegexpSplitToTable => {
+            let t = |i: usize| args.get(i).and_then(|d| d.to_text());
+            out = crate::adt::regexp::regexp_split(&t(0).unwrap_or_default(), &t(1).unwrap_or_default(), t(2).as_deref(), "regexp_split_to_table()")?;
         }
         Srf::Unnest => out = arr(&args[0]).map(|a| a.items.clone()).unwrap_or_default(),
         Srf::PartitionAncestors => out = vec![args[0].clone()],

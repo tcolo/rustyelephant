@@ -86,7 +86,7 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **Joins:** INNER, LEFT, RIGHT, FULL and CROSS, with ON or USING.
 - **Combining queries:** UNION, INTERSECT and EXCEPT (with ALL), and VALUES.
 - **Subqueries:** in FROM (including column aliases and the alias-less form allowed since PostgreSQL 16), scalar subqueries, IN and EXISTS, including correlated ones.
-- **Expressions:** CASE, CAST and `::`, BETWEEN, IN, LIKE/ILIKE, IS [NOT] DISTINCT FROM, IS TRUE/UNKNOWN, three-valued logic, `E''` and `$$` strings, and `--` and nested `/* */` comments.
+- **Expressions:** CASE, CAST and `::`, BETWEEN, IN, LIKE/ILIKE with ESCAPE, SIMILAR TO, the SQL forms of SUBSTRING, POSITION, OVERLAY and TRIM, `VARIADIC` arguments, IS [NOT] DISTINCT FROM, IS TRUE/UNKNOWN, three-valued logic, `E''` and `$$` strings, and `--` and nested `/* */` comments.
 - **Aggregates:** count (including `count(DISTINCT)`), sum, avg, min, max, bool_and/or, string_agg and array_agg, all with FILTER and `ORDER BY` inside the call.
 - **Functions:** about 45 built-ins, covering string, math and session functions plus `pg_typeof`.
 - **Types:** bool, int2/4/8, float4/8, **numeric** (arbitrary precision with PostgreSQL's scale rules, `select_div_scale`, NaN/±Infinity and `numeric(p,s)`), text, `varchar(n)` and `char(n)`, plus date/time types (below). Unknown-literal and parameter type resolution work as in PostgreSQL.
@@ -198,8 +198,10 @@ PostgreSQL 19. Drivers and ORMs can introspect the database the same way.
   - `name`, `"char"`, `pg_node_tree`, `int2vector`, `oidvector`
   - one-dimensional arrays: literals, `ARRAY[...]`, `ARRAY(subquery)`, subscripts, `op ANY/ALL (array)`, `||`, text and binary wire formats
 - **Functions:** `format_type`, `pg_get_expr`, `pg_get_indexdef`, `pg_get_constraintdef`, `pg_get_userbyid`, `pg_table_is_visible`, `pg_get_serial_sequence`, `to_regclass`, `current_schemas`, `quote_ident`, `array_to_string`, `array_upper`, `cardinality` and more. `pg_get_expr` deparses column defaults the way `ruleutils.c` does (`'-1'::integer`, `'x'::character varying`, `(1 + 2)`).
-- **Set-returning functions in FROM:** `generate_series` (integer, numeric and timestamp), `unnest` and `generate_subscripts`, with `WITH ORDINALITY` and column aliases.
-- **Other syntax:** POSIX regular expressions (`~`, `~*`, `!~`, `!~*`, using the `regex` crate), `OPERATOR(pg_catalog.op)`, `COLLATE`, and `SHOW TRANSACTION ISOLATION LEVEL`.
+- **Set-returning functions in FROM:** `generate_series` (integer, numeric and timestamp), `unnest`, `generate_subscripts`, `string_to_table`, `regexp_matches` and `regexp_split_to_table`, with `WITH ORDINALITY` and column aliases.
+- **Text functions:** `format()`, `string_to_array` / `string_to_table`, `translate`, `starts_with` and `^@`, `overlay`, `to_hex`/`to_bin`/`to_oct`, `unistr`, `parse_ident` and the rest of varlena.c's functions.
+- **Regular expressions:** `~`, `~*`, `!~`, `!~*`, `regexp_replace`, `regexp_match`, `regexp_matches`, `regexp_split_to_table`/`_array`, `regexp_count`, `regexp_instr`, `regexp_substr`, `regexp_like` and `substring(... FROM pattern)`, with PostgreSQL's flags and error messages. Patterns are checked by a port of the regex lexer and run on the `regex` crate (see PORTING.md for the differences).
+- **Other syntax:** `OPERATOR(pg_catalog.op)`, `COLLATE`, and `SHOW TRANSACTION ISOLATION LEVEL`.
 - **Speed:** `\d table` takes about 80 ms with 300 tables.
 
 **Differences from PostgreSQL:**
@@ -236,7 +238,9 @@ integer input, numeric literals and the int.c functions; `floats.sql` covers
 float input and output, arithmetic errors, the math and trig functions,
 the float aggregates and seeded `random()`; `numerics.sql` covers numeric
 input, typmods, the numeric functions, the integer and numeric statistics
-aggregates and the hash functions; `catalog.sql` covers psql's describe commands,
+aggregates and the hash functions; `texts.sql` covers the text functions,
+LIKE/SIMILAR TO, `format()` and the regular expression functions and their
+errors; `catalog.sql` covers psql's describe commands,
 catalog and information_schema queries, arrays, reg* types and
 set-returning functions; `alter_savepoint.sql` covers ALTER TABLE (including
 psql's view of the result and its error messages) and savepoints; `datetime.sql` runs under UTC, Europe/Madrid,

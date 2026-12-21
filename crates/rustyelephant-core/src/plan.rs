@@ -70,6 +70,10 @@ pub enum ScalarFunc {
     Float(crate::adt::float::FloatOp),
     /// random(), random_normal(), random(min, max), setseed()
     Random(RandomOp),
+    /// varlena.c text functions (adt::varlena)
+    Text(crate::adt::varlena::TextOp),
+    /// regexp.c functions (adt::regexp)
+    Regexp(crate::adt::regexp::RegexpOp),
     Substr,
     Btrim,
     Ltrim,
@@ -105,7 +109,6 @@ pub enum ScalarFunc {
     PgTypeof,
     Md5,
     InitCap,
-    Chr,
     Ascii,
     SplitPart,
 }
@@ -196,6 +199,9 @@ pub enum BExpr {
     /// set-returning function in a select list (only at the top of a
     /// target expression; Project expands it)
     SrfCall { func: crate::syscat::Srf, args: Vec<BExpr> },
+    /// an expression whose errors carry an error context line (the body of
+    /// a SQL function that PostgreSQL would run as a function, not inline)
+    Context { expr: Box<BExpr>, context: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -315,6 +321,7 @@ impl BExpr {
                 else_expr: else_expr.as_ref().map(|x| Box::new(x.transform(f))),
             },
             BExpr::Cast { expr, from, to, explicit } => BExpr::Cast { expr: t(expr), from: from.clone(), to: to.clone(), explicit: *explicit },
+            BExpr::Context { expr, context } => BExpr::Context { expr: t(expr), context: context.clone() },
             BExpr::Func { func, args, ty } => BExpr::Func { func: *func, args: args.iter().map(|x| x.transform(f)).collect(), ty: ty.clone() },
             BExpr::Cat { func, args, ty } => BExpr::Cat { func: *func, args: args.iter().map(|x| x.transform(f)).collect(), ty: ty.clone() },
             BExpr::SrfCall { func, args } => BExpr::SrfCall { func: *func, args: args.iter().map(|x| x.transform(f)).collect() },

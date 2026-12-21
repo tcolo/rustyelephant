@@ -326,6 +326,7 @@ impl Expr {
                 s
             }
             Expr::Default => "DEFAULT".into(),
+            Expr::Variadic(e) => format!("VARIADIC {}", e.to_sql()),
             Expr::Array(items) => format!("ARRAY[{}]", list(items)),
             Expr::Subscript { expr, index } => format!("({})[{}]", expr.to_sql(), index.to_sql()),
             Expr::AnyAll { op, left, right, all } => format!("({} {op} {} ({}))", left.to_sql(), if *all { "ALL" } else { "ANY" }, right.to_sql()),
@@ -373,6 +374,9 @@ pub enum Expr {
     Cast { expr: Box<Expr>, type_name: TypeName },
     Case { operand: Option<Box<Expr>>, whens: Vec<(Expr, Expr)>, else_expr: Option<Box<Expr>> },
     Func { name: String, args: Vec<Expr>, star: bool, distinct: bool, filter: Option<Box<Expr>>, order_by: Vec<OrderItem> },
+    /// VARIADIC arg: the last argument of a call, passed as the variadic
+    /// array itself
+    Variadic(Box<Expr>),
     /// DEFAULT keyword inside VALUES
     Default,
     /// ARRAY[a, b, c]

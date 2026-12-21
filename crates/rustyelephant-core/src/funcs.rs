@@ -52,6 +52,12 @@ pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) 
             _ => Datum::Float8(v),
         });
     }
+    if let F::Text(op) = f {
+        return crate::adt::varlena::call(op, &a);
+    }
+    if let F::Regexp(op) = f {
+        return crate::adt::regexp::call(op, &a);
+    }
     if let F::Random(op) = f {
         return random(op, &a, ty, session);
     }
@@ -110,16 +116,6 @@ pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) 
         F::Reverse => t(text(&a[0]).chars().rev().collect()),
         F::Md5 => t(md5_hex(text(&a[0]).as_bytes())),
         F::Ascii => Ok(Datum::Int4(text(&a[0]).chars().next().map(|c| c as i32).unwrap_or(0))),
-        F::Chr => {
-            let n = int(&a[0]);
-            if n == 0 {
-                return pg_err!(code::INVALID_PARAMETER_VALUE, "null character not permitted");
-            }
-            match u32::try_from(n).ok().and_then(char::from_u32) {
-                Some(c) => t(c.to_string()),
-                None => pg_err!(code::INVALID_PARAMETER_VALUE, "requested character too large for encoding: {n}"),
-            }
-        }
         F::Btrim | F::Ltrim | F::Rtrim => {
             let s = text(&a[0]);
             let chars: Vec<char> = if a.len() > 1 { text(&a[1]).chars().collect() } else { vec![' '] };

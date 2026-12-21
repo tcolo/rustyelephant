@@ -847,7 +847,7 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
             let v = eval(expr, row, ctx, outer)?;
             let p = eval(pattern, row, ctx, outer)?;
             let (Some(v), Some(p)) = (v.to_text(), p.to_text()) else { return Ok(Datum::Null) };
-            let m = if *case_insensitive { like_match(&v.to_lowercase(), &p.to_lowercase()) } else { like_match(&v, &p) };
+            let m = crate::adt::like::like(&v, &p, *case_insensitive)?;
             Ok(Datum::Bool(m != *negated))
         }
         BExpr::Case { whens, else_expr } => {
@@ -928,6 +928,7 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
             let m = regex_match(&v, &p, *case_insensitive)?;
             Ok(Datum::Bool(m != *negated))
         }
+        BExpr::Context { expr, context } => eval(expr, row, ctx, outer).map_err(|e| e.with_context(context.clone())),
         BExpr::SrfCall { .. } => pg_err!(code::FEATURE_NOT_SUPPORTED, "set-returning functions are only implemented at the top of a select list"),
         BExpr::Cat { func, args, ty } => {
             let mut vals = Vec::with_capacity(args.len());
@@ -1106,28 +1107,10 @@ fn hash_join(
     Ok(out)
 }
 
-/// POSIX regex match (textregexeq). PostgreSQL's ARE syntax is close to
-/// the regex crate's for the patterns clients use; compiled patterns are
-/// cached per thread.
+/// textregexeq / texticregexeq (adt::regexp)
 pub fn regex_match(s: &str, pattern: &str, case_insensitive: bool) -> PgResult<bool> {
-    thread_local! {
-        static CACHE: RefCell<HashMap<(String, bool), regex::Regex>> = RefCell::new(HashMap::new());
-    }
-    CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        let key = (pattern.to_string(), case_insensitive);
-        if !c.contains_key(&key) {
-            let re = regex::RegexBuilder::new(pattern)
-                .case_insensitive(case_insensitive)
-                .build()
-                .map_err(|e| PgError::new(code::INVALID_REGULAR_EXPRESSION, format!("invalid regular expression: {}", e.to_string().lines().last().unwrap_or("syntax error").trim())))?;
-            if c.len() > 256 {
-                c.clear();
-            }
-            c.insert(key.clone(), re);
-        }
-        Ok(c[&key].is_match(s))
-    })
+    let flags = crate::adt::regexp::REG_ADVANCED | if case_insensitive { crate::adt::regexp::REG_ICASE } else { 0 };
+    crate::adt::regexp::re_match(s, pattern, flags)
 }
 
 pub fn int_range(ty: &DataType) -> PgError {
@@ -1203,72 +1186,4 @@ fn arith(op: ArithOp, ty: &DataType, l: &Datum, r: &Datum) -> PgResult<Datum> {
         return Ok(Datum::Float4(float4_arith(kind, a as f32, b as f32)?));
     }
     Ok(make_float(float8_arith(kind, a, b)?, ty))
-}
-
-/// LIKE matching with % and _ and backslash escape (like_match.c).
-pub fn like_match(s: &str, p: &str) -> bool {
-    let s: Vec<char> = s.chars().collect();
-    let p: Vec<char> = p.chars().collect();
-    fn m(s: &[char], p: &[char]) -> bool {
-        let mut si = 0;
-        let mut pi = 0;
-        let mut star: Option<(usize, usize)> = None;
-        while si < s.len() {
-            if pi < p.len() {
-                match p[pi] {
-                    '%' => {
-                        star = Some((pi, si));
-                        pi += 1;
-                        continue;
-                    }
-                    '_' => {
-                        si += 1;
-                        pi += 1;
-                        continue;
-                    }
-                    '\\' if pi + 1 < p.len() => {
-                        if p[pi + 1] == s[si] {
-                            si += 1;
-                            pi += 2;
-                            continue;
-                        }
-                    }
-                    c if c == s[si] => {
-                        si += 1;
-                        pi += 1;
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            match star {
-                Some((sp, ss)) => {
-                    pi = sp + 1;
-                    si = ss + 1;
-                    star = Some((sp, ss + 1));
-                }
-                None => return false,
-            }
-        }
-        while pi < p.len() && p[pi] == '%' {
-            pi += 1;
-        }
-        pi == p.len()
-    }
-    m(&s, &p)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::like_match;
-
-    #[test]
-    fn like() {
-        assert!(like_match("hello", "h%o"));
-        assert!(like_match("hello", "_ello"));
-        assert!(!like_match("hello", "h%x"));
-        assert!(like_match("50%", "50\\%"));
-        assert!(!like_match("500", "50\\%"));
-        assert!(like_match("", "%"));
-    }
 }

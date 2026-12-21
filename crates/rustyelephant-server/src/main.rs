@@ -138,6 +138,7 @@ fn to_wire_error(e: PgError) -> ErrorInfo {
     info.detail = e.detail;
     info.hint = e.hint;
     info.position = e.position.map(|p| p.to_string());
+    info.where_context = e.context;
     info
 }
 

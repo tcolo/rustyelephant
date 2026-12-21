@@ -924,7 +924,11 @@ pub fn cast_datum(d: Datum, from: &DataType, to: &DataType, explicit: bool) -> P
     }
     // Anything -> string types: via output function (I/O conversion cast).
     if to.is_string() {
-        let s = d.to_text().unwrap_or_default();
+        // bool -> text is the booltext() cast function, not boolout
+        let s = match d {
+            Datum::Bool(b) => if b { "true" } else { "false" }.to_string(),
+            _ => d.to_text().unwrap_or_default(),
+        };
         let s = if matches!(from, DataType::Char(_)) { s.trim_end_matches(' ').to_string() } else { s };
         return match to {
             DataType::Varchar(Some(n)) if explicit => Ok(Datum::Text(s.chars().take(*n as usize).collect())),

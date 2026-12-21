@@ -13,13 +13,15 @@ pub struct PgError {
     pub hint: Option<String>,
     /// error cursor position (1-based, in characters), like errposition()
     pub position: Option<usize>,
+    /// errcontext() lines, innermost first
+    pub context: Option<String>,
 }
 
 pub type PgResult<T> = Result<T, PgError>;
 
 impl PgError {
     pub fn new(sqlstate: &'static str, message: impl Into<String>) -> Self {
-        PgError { sqlstate, message: message.into(), detail: None, hint: None, position: None }
+        PgError { sqlstate, message: message.into(), detail: None, hint: None, position: None, context: None }
     }
 
     pub fn with_detail(mut self, d: impl Into<String>) -> Self {
@@ -29,6 +31,16 @@ impl PgError {
 
     pub fn with_position(mut self, p: usize) -> Self {
         self.position = Some(p);
+        self
+    }
+
+    /// add an outer errcontext() line
+    pub fn with_context(mut self, c: impl Into<String>) -> Self {
+        let c = c.into();
+        self.context = Some(match self.context.take() {
+            Some(inner) => format!("{inner}\n{c}"),
+            None => c,
+        });
         self
     }
 
@@ -80,6 +92,13 @@ pub mod code {
     pub const CANNOT_COERCE: &str = "42846";
     pub const INVALID_SAVEPOINT_SPECIFICATION: &str = "3B001";
     pub const INVALID_REGULAR_EXPRESSION: &str = "2201B";
+    pub const INVALID_ESCAPE_SEQUENCE: &str = "22025";
+    pub const INVALID_USE_OF_ESCAPE_CHARACTER: &str = "2200C";
+    pub const NULL_VALUE_NOT_ALLOWED: &str = "22004";
+    pub const PROGRAM_LIMIT_EXCEEDED: &str = "54000";
+    pub const SUBSTRING_ERROR: &str = "22011";
+    pub const INVALID_NAME: &str = "42602";
+    pub const CHARACTER_NOT_IN_REPERTOIRE: &str = "22021";
     pub const INDETERMINATE_DATATYPE: &str = "42P18";
     pub const WRONG_OBJECT_TYPE: &str = "42809";
     pub const INSUFFICIENT_PRIVILEGE: &str = "42501";

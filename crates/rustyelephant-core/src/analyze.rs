@@ -527,7 +527,10 @@ impl<'a> Binder<'a> {
             SelectItem::Expr { expr, alias } => {
                 if let Expr::Func { name, args, star: false, distinct: false, filter: None, order_by } = expr {
                     let n = name.strip_prefix("pg_catalog.").unwrap_or(name);
-                    if order_by.is_empty() && matches!(n, "generate_series" | "unnest" | "generate_subscripts" | "pg_partition_ancestors") {
+                    if order_by.is_empty() && matches!(
+                            n,
+                            "generate_series" | "unnest" | "generate_subscripts" | "pg_partition_ancestors" | "string_to_table" | "regexp_matches" | "regexp_split_to_table"
+                        ) {
                         let mut b = Vec::new();
                         for a in args {
                             b.push(self.bind_expr(a)?);
@@ -793,6 +796,7 @@ impl<'a> Binder<'a> {
                 Ok((BExpr::Param(i), ty))
             }
             Expr::Default => pg_err!(code::SYNTAX_ERROR, "DEFAULT is not allowed in this context"),
+            Expr::Variadic(_) => pg_err!(code::SYNTAX_ERROR, "VARIADIC is only allowed for the last argument of a function call"),
             Expr::UnaryOp { op, expr } => {
                 let (b, t) = self.bind_expr(expr)?;
                 match op.as_str() {
@@ -997,6 +1001,9 @@ impl<'a> Binder<'a> {
             "array_unnest" => Srf::Unnest,
             "generate_subscripts" | "generate_subscripts_nodir" => Srf::GenerateSubscripts,
             "pg_partition_ancestors" => Srf::PartitionAncestors,
+            "text_to_table" | "text_to_table_null" => Srf::TextToTable,
+            "regexp_matches" | "regexp_matches_no_flags" => Srf::RegexpMatches,
+            "regexp_split_to_table" | "regexp_split_to_table_no_flags" => Srf::RegexpSplitToTable,
             _ if !m.proc.retset => {
                 return pg_err!(code::FEATURE_NOT_SUPPORTED, "function {name} in FROM is not implemented yet");
             }
@@ -1235,8 +1242,9 @@ impl<'a> Binder<'a> {
                 // operand's output function
                 let l = self.coerce(l, &lt, &tl, false)?;
                 let r = self.coerce(r, &rt, &tr, false)?;
-                let l = self.coerce_to_text(l, &tl)?;
-                let r = self.coerce_to_text(r, &tr)?;
+                // anytextcat is "select $1::text || $2": the cast to text
+                let l = self.coerce(l, &tl, &DataType::Text, true)?;
+                let r = self.coerce(r, &tr, &DataType::Text, true)?;
                 Ok((BExpr::Concat(Box::new(l), Box::new(r)), DataType::Text))
             }
             OpImpl::Array(func) => {
@@ -1402,6 +1410,10 @@ impl<'a> Binder<'a> {
         if *t == DataType::Unknown {
             return self.coerce(e, t, &DataType::Text, false);
         }
+        // the output function, which differs from the cast for bool
+        if *t == DataType::Bool {
+            return Ok(BExpr::Func { func: ScalarFunc::Text(crate::adt::varlena::TextOp::Output), args: vec![e], ty: DataType::Text });
+        }
         Ok(BExpr::Cast { expr: Box::new(e), from: t.clone(), to: DataType::Text, explicit: false })
     }
 
@@ -1454,9 +1466,15 @@ impl<'a> Binder<'a> {
         if distinct {
             return pg_err!(code::SYNTAX_ERROR, "DISTINCT specified, but {name} is not an aggregate function");
         }
+        // f(..., VARIADIC arr): the array is the variadic argument itself
+        let func_variadic = matches!(args.last(), Some(Expr::Variadic(_)));
         let mut bound = Vec::new();
         for a in args {
+            let a = if let Expr::Variadic(x) = a { &**x } else { a };
             bound.push(self.bind_expr(a)?);
+        }
+        if func_variadic && agg_by_name(name, false, args.len()).is_some() {
+            return pg_err!(code::FEATURE_NOT_SUPPORTED, "VARIADIC in aggregate calls is not implemented yet");
         }
         // grammar constructs that reach here as calls are not pg_proc functions
         if matches!(
@@ -1470,7 +1488,7 @@ impl<'a> Binder<'a> {
         use pgcat::parse_func::{FuncDetail, func_get_detail, func_lookup_error};
         let oids: Vec<u32> = bound.iter().map(|(_, t)| t.oid()).collect();
         let unknown_const = bound.len() == 1 && matches!(bound[0], (BExpr::Const(_), DataType::Unknown));
-        let m = match func_get_detail(display, &oids, unknown_const, true, true)? {
+        let m = match func_get_detail(display, &oids, unknown_const, !func_variadic, true)? {
             d @ (FuncDetail::NotFound { .. } | FuncDetail::Multiple) => return Err(func_lookup_error(display, &oids, &d)),
             FuncDetail::Coercion { target } => {
                 let (b, t) = bound.pop().unwrap();
@@ -1495,6 +1513,13 @@ impl<'a> Binder<'a> {
                 }
             }
         }
+        if func_variadic {
+            // ParseFuncOrColumn(): a VARIADIC "any" argument must be an array
+            if m.proc.variadic == pgcat::ANYOID && !matches!(bound.last(), Some((_, DataType::Array(_)))) {
+                return pg_err!(code::DATATYPE_MISMATCH, "VARIADIC argument must be an array");
+            }
+            return self.call_variadic(display, &oids, &m, bound);
+        }
         let mut declared = m.true_typeids.clone();
         let expected = pgcat::parse_coerce::enforce_generic_type_consistency(&oids, &mut declared, m.proc.ret, false)?;
         if let Some(r) = self.call_builtin(display, &oids, &m, &declared, expected, &mut bound)? {
@@ -1515,6 +1540,26 @@ impl<'a> Binder<'a> {
             );
         }
         Ok((e, ty))
+    }
+
+    /// A call with an explicit VARIADIC array: the "any"-variadic text
+    /// functions take the array's elements as their arguments
+    fn call_variadic(&mut self, display: &str, oids: &[u32], m: &pgcat::parse_func::FuncMatch, mut bound: Vec<Typed>) -> PgResult<Typed> {
+        use crate::adt::varlena::TextOp;
+        let func = match crate::fmgr::lookup(m.proc.src).map(|b| b.func) {
+            Some(crate::fmgr::Impl::Scalar(ScalarFunc::Text(TextOp::Format { .. }))) => TextOp::Format { variadic: true },
+            Some(crate::fmgr::Impl::Scalar(ScalarFunc::Concat)) => TextOp::ConcatVariadic,
+            Some(crate::fmgr::Impl::Scalar(ScalarFunc::ConcatWs)) => TextOp::ConcatWsVariadic,
+            _ => return Err(func_not_implemented(display, oids, m)),
+        };
+        let (arr, arr_ty) = bound.pop().unwrap();
+        let mut args = Vec::new();
+        for (b, t) in bound {
+            args.push(if t == DataType::Unknown { self.coerce(b, &t, &DataType::Text, false)? } else { self.coerce_to_text(b, &t)? });
+        }
+        let _ = arr_ty;
+        args.push(arr);
+        Ok((BExpr::Func { func: ScalarFunc::Text(func), args, ty: DataType::Text }, DataType::Text))
     }
 
     /// Build a resolved call from the pg_proc row: inline a SQL-language
@@ -1578,6 +1623,7 @@ impl<'a> Binder<'a> {
             }
         }
         if proc.lang == 's' {
+            let args_const = out.iter().all(|(b, _)| matches!(b, BExpr::Const(_)));
             // inline_function(): substitute the arguments into the body
             let body = crate::parser::parse_expr(proc.sql_body.unwrap())?;
             self.inline_args.push(out);
@@ -1585,6 +1631,14 @@ impl<'a> Binder<'a> {
             self.inline_args.pop();
             let (e, t) = r?;
             let e = if t.oid() != ret.oid() { self.coerce(e, &t, &ret, false)? } else { e };
+            // eval_const_expressions(): an immutable function of constants
+            // is run as a function (evaluate_function), not inlined, so its
+            // errors name it
+            let e = if proc.volatile == 'i' && args_const {
+                BExpr::Context { expr: Box::new(e), context: format!("SQL function \"{}\" statement 1", proc.name) }
+            } else {
+                e
+            };
             return Ok(Some((e, ret)));
         }
         let args = out.into_iter().map(|(b, _)| b).collect();
@@ -2122,6 +2176,7 @@ fn refs_current_row(e: &BExpr) -> bool {
     match e {
         BExpr::Column(_) => true,
         BExpr::Const(_) | BExpr::Param(_) | BExpr::OuterColumn { .. } => false,
+        BExpr::Context { expr, .. } => refs_current_row(expr),
         BExpr::Arith { left, right, .. }
         | BExpr::Cmp { left, right, .. }
         | BExpr::IsDistinct { left, right, .. }
@@ -2224,7 +2279,9 @@ enum OpImpl {
 }
 
 fn op_impl(r: &ResolvedOp) -> Option<OpImpl> {
-    if let Some(crate::fmgr::Builtin { func: crate::fmgr::Impl::Scalar(f @ ScalarFunc::Int(_)), .. }) = crate::fmgr::lookup(r.src) {
+    if let Some(crate::fmgr::Builtin { func: crate::fmgr::Impl::Scalar(f @ (ScalarFunc::Int(_) | ScalarFunc::Text(_) | ScalarFunc::Regexp(_))), .. }) =
+        crate::fmgr::lookup(r.src)
+    {
         return Some(OpImpl::Builtin(f));
     }
     use pgcat::parse_coerce::type_category as cat;
@@ -2388,6 +2445,7 @@ fn expr_refs_outer(e: &BExpr, depth: usize) -> bool {
     match e {
         BExpr::OuterColumn { levels_up, .. } => *levels_up > depth,
         BExpr::Const(_) | BExpr::Param(_) | BExpr::Column(_) => false,
+        BExpr::Context { expr, .. } => r(expr),
         BExpr::Arith { left, right, .. }
         | BExpr::Cmp { left, right, .. }
         | BExpr::IsDistinct { left, right, .. }
