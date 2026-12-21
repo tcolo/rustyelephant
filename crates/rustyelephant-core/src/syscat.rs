@@ -1716,6 +1716,8 @@ pub enum CatFunc {
     CurrVal,
     SetVal,
     LastVal,
+    SetConfig,
+    IsolationTestSessionIsBlocked,
 }
 
 fn arr(d: &Datum) -> Option<&ArrayVal> {
@@ -1730,7 +1732,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
     let cat = ctx.catalog;
     let sess = ctx.session;
     // strict functions
-    let strict = !matches!(f, F::JsonBuildObject | F::JsonBuildArray | F::QuoteNullable | F::FormatType | F::ArrayCat | F::ArrayAppend | F::ArrayPrepend | F::ArrayToString | F::PgBackendPid);
+    let strict = !matches!(f, F::JsonBuildObject | F::JsonBuildArray | F::QuoteNullable | F::FormatType | F::ArrayCat | F::ArrayAppend | F::ArrayPrepend | F::ArrayToString | F::PgBackendPid | F::SetConfig);
     if strict && args.iter().any(|a| a.is_null()) {
         return Ok(Datum::Null);
     }
@@ -1916,7 +1918,22 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                 None => Datum::Null,
             }
         }
-        F::PgBackendPid => i4(std::process::id() as i64),
+        F::PgBackendPid => i4(if sess.pid != 0 { sess.pid as i64 } else { std::process::id() as i64 }),
+        // guc.c: set_config_by_name(). The new value is visible from the next
+        // statement on, and is_local is not honored (nor is SET LOCAL yet)
+        F::SetConfig => {
+            let Some(name) = args[0].to_text() else {
+                return pg_err!("22004", "SET requires parameter name");
+            };
+            let value = args[1].to_text().unwrap_or_else(|| "default".into());
+            sess.set_config.lock().unwrap_or_else(|e| e.into_inner()).push((name, value.clone()));
+            t(value)
+        }
+        // waitfuncs.c: is the first session waiting for one of the others?
+        F::IsolationTestSessionIsBlocked => {
+            let blocker = ctx.rows.blocking_pid(args[0].as_i64().unwrap_or(0) as i32);
+            b(blocker.is_some_and(|p| arr(&args[1]).is_some_and(|a| a.items.iter().any(|d| d.as_i64() == Some(p as i64)))))
+        }
         F::RelationSize => Datum::Null,
         F::CurrentSetting => {
             let name = args[0].to_text().unwrap_or_default();

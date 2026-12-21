@@ -308,6 +308,10 @@ impl RowSource for TxnRows<'_> {
         let t = lookup(self.catalog, table)?;
         Ok(rows_by_index(self.storage, self.txn, t, index, range)?.into_iter().map(|(_, r)| r).collect())
     }
+
+    fn blocking_pid(&self, pid: i32) -> Option<i32> {
+        self.storage.blocking_pid(pid)
+    }
 }
 
 /// Rows (with primary keys) found through an index: the primary key tree
@@ -337,7 +341,7 @@ impl Session {
         let tz = crate::datetime::zone_from_setting(&zone).unwrap_or_else(|_| crate::datetime::Tz::utc());
         let mut settings = default_settings();
         settings.insert("timezone".into(), tz.name().to_string());
-        let info = SessionInfo { user: user.to_string(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default(), seq: Some(Arc::new(crate::sequence::SeqSession::new(db.clone()))) };
+        let info = SessionInfo { user: user.to_string(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default(), seq: Some(Arc::new(crate::sequence::SeqSession::new(db.clone()))), pid: 0, set_config: Default::default() };
         Session { db, txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, pending_copy: None, copy_buf: Vec::new() }
     }
 
@@ -385,7 +389,7 @@ impl Session {
         let mut scan_notices: Vec<(&'static str, String)> = crate::scan::take_notices().into_iter().map(|n| ("NOTICE", n)).collect();
         let implicit = stmts.len() > 1 && self.txn.is_none();
         if implicit {
-            self.txn = Some(TxnState::new(self.db.storage.begin(), true));
+            self.txn = Some(TxnState::new(self.db.storage.begin_for(self.info.pid), true));
         }
         let mut out = Vec::new();
         for s in &stmts {
@@ -442,7 +446,7 @@ impl Session {
         match &self.txn {
             Some(t) => f(&self.db, &t.txn, &info),
             None => {
-                let txn = self.db.storage.begin();
+                let txn = self.db.storage.begin_for(self.info.pid);
                 let r = f(&self.db, &txn, &info);
                 self.db.storage.commit(txn)?;
                 r
@@ -509,6 +513,17 @@ impl Session {
 
     /// Execute one parsed statement with bound parameter values.
     pub fn execute_stmt(&mut self, stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
+        let r = self.execute_stmt_guts(stmt, params, param_types);
+        let set = std::mem::take(&mut *self.info.set_config.lock().unwrap_or_else(|e| e.into_inner()));
+        if r.is_ok() {
+            for (name, value) in set {
+                self.execute_stmt_guts(&Statement::Set { name, value }, &[], &[])?;
+            }
+        }
+        r
+    }
+
+    fn execute_stmt_guts(&mut self, stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
         crate::datetime::set_ctx(self.datetime_ctx());
         let db = self.db.clone();
         let storage = &db.storage;
@@ -524,7 +539,7 @@ impl Session {
                     }
                     return Ok(ExecResult::command("BEGIN").with_warning("there is already a transaction in progress"));
                 }
-                self.txn = Some(TxnState::new(storage.begin(), false));
+                self.txn = Some(TxnState::new(storage.begin_for(self.info.pid), false));
                 let mut r = ExecResult::command("BEGIN");
                 r.txn_event = Some(TxnEvent::Begin);
                 return Ok(r);
@@ -555,7 +570,7 @@ impl Session {
                 };
                 if *chain {
                     // a new transaction starts at once, still in a block
-                    self.txn = Some(TxnState::new(storage.begin(), false));
+                    self.txn = Some(TxnState::new(storage.begin_for(self.info.pid), false));
                     return Ok(r);
                 }
                 r.txn_event = Some(TxnEvent::End);
@@ -631,7 +646,7 @@ impl Session {
         self.autocommit_stmt = autocommit;
         let mut state = match self.txn.take() {
             Some(t) => t,
-            None => TxnState::new(storage.begin(), false),
+            None => TxnState::new(storage.begin_for(self.info.pid), false),
         };
         crate::datetime::set_ctx(crate::datetime::Ctx { tz: self.tz.clone(), txn_start: state.start, stmt_start: crate::datetime::now_usecs() });
         let mut attempts = 0;
@@ -649,7 +664,7 @@ impl Session {
                     Err(e) if autocommit && e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 100 => {
                         // single statement: retry with a new snapshot (read committed behavior)
                         attempts += 1;
-                        storage.abort(std::mem::replace(&mut state.txn, storage.begin()))?;
+                        storage.abort(std::mem::replace(&mut state.txn, storage.begin_for(self.info.pid)))?;
                     }
                     Err(e) => {
                         storage.rollback_to(&mut state.txn, mark)?;
@@ -679,7 +694,7 @@ impl Session {
                     // commit-time conflict (e.g. a concurrent CREATE INDEX): run it again
                     Err(e) if e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 100 => {
                         attempts += 1;
-                        state = TxnState::new(storage.begin(), false);
+                        state = TxnState::new(storage.begin_for(self.info.pid), false);
                     }
                     Err(e) => return Err(e),
                 },

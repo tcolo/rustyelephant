@@ -383,6 +383,8 @@ static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
     ("json_build_object_noargs", C::JsonBuildObject, Declared),
     ("json_build_array", C::JsonBuildArray, Declared),
     ("json_build_array_noargs", C::JsonBuildArray, Declared),
+    ("set_config_by_name", C::SetConfig, Declared),
+    ("pg_isolation_test_session_is_blocked", C::IsolationTestSessionIsBlocked, Declared),
     ("show_config_by_name", C::CurrentSetting, Declared),
     ("show_config_by_name_missing_ok", C::CurrentSetting, Declared),
     ("quote_ident", C::QuoteIdent, Declared),

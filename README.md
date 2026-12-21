@@ -248,7 +248,11 @@ python3 tests/driver/reflection_check.py 5433 5440 # catalog introspection throu
 python3 tests/driver/scan_check.py 5433 5440      # scanner errors psql cannot send as written
 python3 tests/driver/sequence_check.py 5433 5440  # currval/lastval per session, concurrent nextval
 python3 tests/storage/crash_and_concurrency.py target/release/rustyelephant-server
+tests/pg_regress/run.py --psql /path/to/pg19/bin/psql  # PostgreSQL's own regression suite
 ```
+
+`tests/pg_regress` holds PostgreSQL 19.0's regression and isolation suites, scored per
+statement against a baseline; see [its README](tests/pg_regress/README.md).
 
 The storage script kills the server with `kill -9` in the middle of work. It
 checks recovery, row locks, serialization failures, deadlocks, isolation,

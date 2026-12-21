@@ -149,6 +149,8 @@ struct Inner {
     undo: Undo,
     /// waits-for graph for deadlock detection
     waits: HashMap<Oxid, Oxid>,
+    /// the backend (session pid) running each transaction, when known
+    owners: HashMap<Oxid, i32>,
     wal: Option<WalWriter>,
     seqs: BTreeMap<(TreeId, u16), i64>,
     /// sequence objects: (last_value, log_cnt, is_called)
@@ -282,6 +284,7 @@ impl Inner {
         txn.dropped.clear();
         self.xacts.insert(txn.oxid, XState::Aborted);
         self.active.remove(&txn.oxid);
+        self.owners.remove(&txn.oxid);
         self.trim();
         // nothing references the aborted oxid any more
         self.xacts.remove(&txn.oxid);
@@ -300,6 +303,7 @@ impl Storage {
             last_csn: 0,
             undo: Undo { base: 1, recs: VecDeque::new() },
             waits: HashMap::new(),
+            owners: HashMap::new(),
             wal: None,
             seqs: BTreeMap::new(),
             seq_state: BTreeMap::new(),
@@ -363,6 +367,21 @@ impl Storage {
         Txn { oxid, snapshot, undo: vec![], ops: vec![], created: vec![], dropped: vec![], ddl: vec![], wrote: BTreeSet::new(), wait_on: None }
     }
 
+    /// Begin a transaction on behalf of a session, so that blocking_pid()
+    /// can name it.
+    pub fn begin_for(&self, pid: i32) -> Txn {
+        let txn = self.begin();
+        self.lock().owners.insert(txn.oxid, pid);
+        txn
+    }
+
+    /// The session that the given session is waiting for, if it is blocked.
+    pub fn blocking_pid(&self, pid: i32) -> Option<i32> {
+        let g = self.lock();
+        let holder = g.waits.iter().find(|(w, _)| g.owners.get(w) == Some(&pid)).map(|(_, h)| *h)?;
+        g.owners.get(&holder).copied()
+    }
+
     pub fn mark(&self, txn: &Txn) -> Mark {
         Mark { undo: txn.undo.len(), ops: txn.ops.len(), created: txn.created.len(), dropped: txn.dropped.len() }
     }
@@ -398,6 +417,7 @@ impl Storage {
             g.release(&mut txn);
             g.xacts.remove(&txn.oxid);
             g.active.remove(&txn.oxid);
+            g.owners.remove(&txn.oxid);
             g.trim();
             self.cv.notify_all();
             return Ok(());
@@ -439,6 +459,7 @@ impl Storage {
         }
         g.xacts.insert(txn.oxid, XState::Committed(csn));
         g.active.remove(&txn.oxid);
+        g.owners.remove(&txn.oxid);
         for d in txn.dropped.drain(..) {
             g.pending_drops.push((d, csn));
         }

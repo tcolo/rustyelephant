@@ -385,3 +385,30 @@ fn range_scan_prunes_and_respects_mvcc() {
     s.commit(r).unwrap();
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn blocking_pid_names_the_holder() {
+    let s = Arc::new(mem());
+    setup(&s, 100);
+    let mut w = s.begin();
+    s.write(&mut w, 100, k(1), WriteMode::Insert, Some(row(1, "a"))).unwrap();
+    s.commit(w).unwrap();
+    let mut a = s.begin_for(11);
+    let mut b = s.begin_for(22);
+    s.write(&mut a, 100, k(1), WriteMode::Update, Some(row(1, "a2"))).unwrap();
+    assert!(s.write(&mut b, 100, k(1), WriteMode::Update, Some(row(1, "b2"))).is_err());
+    assert_eq!(s.blocking_pid(22), None); // not waiting yet
+    let s2 = s.clone();
+    let h = std::thread::spawn(move || {
+        let r = s2.wait(&mut b);
+        (r, b)
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(s.blocking_pid(22), Some(11));
+    assert_eq!(s.blocking_pid(11), None);
+    s.commit(a).unwrap();
+    let (r, b) = h.join().unwrap();
+    r.unwrap();
+    assert_eq!(s.blocking_pid(22), None);
+    s.abort(b).unwrap();
+}

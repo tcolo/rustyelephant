@@ -56,8 +56,10 @@ impl Backend {
         let user = client.metadata().get(METADATA_USER).cloned().unwrap_or_else(|| "postgres".into());
         let tz = client.metadata().iter().find(|(k, _)| k.eq_ignore_ascii_case("timezone")).map(|(_, v)| v.clone());
         let db = self.db.clone();
+        let pid = client.pid_and_secret_key().0;
         client.session_extensions().get_or_insert_with(move || {
             let mut s = Session::new(db, &user);
+            s.info.pid = pid;
             if let Some(tz) = tz {
                 s.set_startup_param("timezone", &tz);
             }

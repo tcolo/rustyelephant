@@ -100,6 +100,11 @@ pub struct SessionInfo {
     pub prng: std::sync::Arc<std::sync::Mutex<Option<crate::adt::pg_prng::PgPrngState>>>,
     /// the session's sequence state (currval/lastval) and storage access
     pub seq: Option<std::sync::Arc<crate::sequence::SeqSession>>,
+    /// the pid sent to the client in BackendKeyData (0: none)
+    pub pid: i32,
+    /// settings changed by set_config() in the running statement; the
+    /// session applies them when the statement ends
+    pub set_config: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
 }
 
 pub struct Binder<'a> {

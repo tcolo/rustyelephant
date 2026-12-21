@@ -1,0 +1,6 @@
+# verbatim copies from PostgreSQL: never normalize line endings
+sql/** -text linguist-vendored
+expected/** -text linguist-vendored
+data/** -text linguist-vendored
+isolation/specs/** -text linguist-vendored
+isolation/expected/** -text linguist-vendored

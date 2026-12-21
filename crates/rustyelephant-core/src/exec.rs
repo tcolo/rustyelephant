@@ -21,6 +21,10 @@ pub trait RowSource {
     /// rows found through an index (primary key or secondary) whose key
     /// falls in the range, in index order
     fn index_scan(&self, table: &str, index: &str, range: &KeyRange) -> PgResult<Vec<Row>>;
+    /// the session that the given session waits for
+    fn blocking_pid(&self, _pid: i32) -> Option<i32> {
+        None
+    }
 }
 
 /// A source with no tables (DEFAULT expressions and the like).
