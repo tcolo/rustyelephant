@@ -34,7 +34,9 @@ pub const DATABASE_OID: u32 = 5;
 pub const ROLE_DATABASE_OWNER: u32 = 6171;
 pub const AM_BTREE: u32 = 403;
 /// table access method of every user table (default_table_access_method)
-pub const AM_ORIOLEDB: u32 = 9900;
+/// tables report the heap access method, so that pg_dump output restores
+/// into PostgreSQL as it is (the storage underneath is OrioleDB-style)
+pub const AM_HEAP: u32 = 2;
 pub const COLL_DEFAULT: u32 = 100;
 
 // ----------------------------------------------------------------------
@@ -78,12 +80,39 @@ pub fn check_def(t: &Table, c: &crate::catalog::CheckConstraint, pretty: bool) -
     s
 }
 
+/// The schemas of the session's search_path that exist ("$user" names
+/// none here)
+pub fn search_path(sess: &SessionInfo) -> Vec<String> {
+    let sp = sess.settings.get("search_path").cloned().unwrap_or_else(|| "\"$user\", public".into());
+    sp.split(',')
+        .map(|p| {
+            let p = p.trim();
+            match p.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+                Some(q) => q.replace("\"\"", "\""),
+                None => p.to_lowercase(),
+            }
+        })
+        .filter(|p| namespaces().iter().any(|(_, n)| n == p))
+        .collect()
+}
+
+/// Are the relations of schema public visible (RelationIsVisible)? If
+/// not, ruleutils.c qualifies their names.
+pub fn public_visible(sess: &SessionInfo) -> bool {
+    search_path(sess).iter().any(|s| s == "public")
+}
+
+/// A relation name as generate_relation_name() prints it
+pub fn rel_name(name: &str, visible: bool) -> String {
+    if visible { quote_ident(name) } else { format!("public.{}", quote_ident(name)) }
+}
+
 /// pg_get_constraintdef() of a FOREIGN KEY constraint
-pub fn fkey_def(t: &Table, f: &crate::catalog::ForeignKey) -> String {
+pub fn fkey_def(t: &Table, f: &crate::catalog::ForeignKey, visible: bool) -> String {
     use ast::FkAction;
     let cols: Vec<String> = f.columns.iter().map(|&i| quote_ident(&t.columns[i].name)).collect();
     let rcols: Vec<String> = f.ref_columns.iter().map(|c| quote_ident(c)).collect();
-    let mut s = format!("FOREIGN KEY ({}) REFERENCES {}({})", cols.join(", "), quote_ident(&f.ref_table), rcols.join(", "));
+    let mut s = format!("FOREIGN KEY ({}) REFERENCES {}({})", cols.join(", "), rel_name(&f.ref_table, visible), rcols.join(", "));
     if f.match_full {
         s.push_str(" MATCH FULL");
     }
@@ -279,6 +308,32 @@ static RELS: &[RelDef] = &[
     rel!(PC, "pg_rewrite", 2618, 'r', "oid oid, rulename name, ev_class oid, ev_type \"char\", ev_enabled \"char\", is_instead boolean, ev_qual pg_node_tree, ev_action pg_node_tree"),
     rel!(PC, "pg_sequence", 2224, 'r', "seqrelid oid, seqtypid oid, seqstart bigint, seqincrement bigint, seqmax bigint, seqmin bigint, seqcache bigint, seqcycle boolean"),
     rel!(PC, "pg_proc", 1255, 'r', "oid oid, proname name, pronamespace oid, proowner oid, prolang oid, procost real, prorows real, provariadic oid, prosupport regproc, prokind \"char\", prosecdef boolean, proleakproof boolean, proisstrict boolean, proretset boolean, provolatile \"char\", proparallel \"char\", pronargs smallint, pronargdefaults smallint, prorettype oid, proargtypes oidvector, proallargtypes oid[], proargmodes \"char\"[], proargnames text[], proargdefaults pg_node_tree, protrftypes oid[], prosrc text, probin text, prosqlbody pg_node_tree, proconfig text[], proacl text[]"),
+    rel!(PC, "pg_init_privs", 3394, 'r', "objoid oid, classoid oid, objsubid integer, privtype \"char\", initprivs text[]"),
+    rel!(PC, "pg_ts_template", 3764, 'r', "oid oid, tmplname name, tmplnamespace oid, tmplinit regproc, tmpllexize regproc"),
+    rel!(PC, "pg_ts_parser", 3601, 'r', "oid oid, prsname name, prsnamespace oid, prsstart regproc, prstoken regproc, prsend regproc, prsheadline regproc, prslextype regproc"),
+    rel!(PC, "pg_ts_dict", 3600, 'r', "oid oid, dictname name, dictnamespace oid, dictowner oid, dicttemplate oid, dictinitoption text"),
+    rel!(PC, "pg_ts_config", 3602, 'r', "oid oid, cfgname name, cfgnamespace oid, cfgowner oid, cfgparser oid"),
+    rel!(PC, "pg_transform", 3576, 'r', "oid oid, trftype oid, trflang oid, trffromsql regproc, trftosql regproc"),
+    rel!(PC, "pg_subscription", 6100, 'r', "oid oid, subdbid oid, subskiplsn text, subname name, subowner oid, subenabled boolean, subbinary boolean, substream \"char\", subtwophasestate \"char\", subdisableonerr boolean, subpasswordrequired boolean, subrunasowner boolean, subfailover boolean, subretaindeadtuples boolean, submaxretention integer, subretentionactive boolean, subserver oid, subconninfo text, subslotname name, subsynccommit text, subwalrcvtimeout text, subpublications text[], suborigin text"),
+    rel!(PC, "pg_opfamily", 2753, 'r', "oid oid, opfmethod oid, opfname name, opfnamespace oid, opfowner oid"),
+    rel!(PC, "pg_operator", 2617, 'r', "oid oid, oprname name, oprnamespace oid, oprowner oid, oprkind \"char\", oprcanmerge boolean, oprcanhash boolean, oprleft oid, oprright oid, oprresult oid, oprcom oid, oprnegate oid, oprcode regproc, oprrest regproc, oprjoin regproc"),
+    rel!(PC, "pg_largeobject_metadata", 2995, 'r', "oid oid, lomowner oid, lomacl text[]"),
+    rel!(PC, "pg_language", 2612, 'r', "oid oid, lanname name, lanowner oid, lanispl boolean, lanpltrusted boolean, lanplcallfoid oid, laninline oid, lanvalidator oid, lanacl text[]"),
+    rel!(PC, "pg_foreign_server", 1417, 'r', "oid oid, srvname name, srvowner oid, srvfdw oid, srvtype text, srvversion text, srvacl text[], srvoptions text[]"),
+    rel!(PC, "pg_foreign_data_wrapper", 2328, 'r', "oid oid, fdwname name, fdwowner oid, fdwhandler oid, fdwvalidator oid, fdwconnection oid, fdwacl text[], fdwoptions text[]"),
+    rel!(PC, "pg_default_acl", 826, 'r', "oid oid, defaclrole oid, defaclnamespace oid, defaclobjtype \"char\", defaclacl text[]"),
+    rel!(PC, "pg_conversion", 2607, 'r', "oid oid, conname name, connamespace oid, conowner oid, conforencoding integer, contoencoding integer, conproc regproc, condefault boolean"),
+    rel!(PC, "pg_seclabels", 12105, 'v', "objoid oid, classoid oid, objsubid integer, objtype text, objnamespace oid, objname text, provider text, label text"),
+    rel!(PC, "pg_cast", 2605, 'r', "oid oid, castsource oid, casttarget oid, castfunc oid, castcontext \"char\", castmethod \"char\""),
+    rel!(PC, "pg_amop", 2602, 'r', "oid oid, amopfamily oid, amoplefttype oid, amoprighttype oid, amopstrategy smallint, amoppurpose \"char\", amopopr oid, amopmethod oid, amopsortfamily oid"),
+    rel!(PC, "pg_amproc", 2603, 'r', "oid oid, amprocfamily oid, amproclefttype oid, amprocrighttype oid, amprocnum smallint, amproc regproc"),
+    rel!(PC, "pg_user_mapping", 1418, 'r', "oid oid, umuser oid, umserver oid, umoptions text[]"),
+    rel!(PC, "pg_ts_config_map", 3603, 'r', "mapcfg oid, maptokentype integer, mapseqno integer, mapdict oid"),
+    rel!(PC, "pg_aggregate", 2600, 'r', "aggfnoid regproc, aggkind \"char\", aggnumdirectargs smallint, aggtransfn regproc, aggfinalfn regproc, aggcombinefn regproc, aggserialfn regproc, aggdeserialfn regproc, aggmtransfn regproc, aggminvtransfn regproc, aggmfinalfn regproc, aggfinalextra boolean, aggmfinalextra boolean, aggfinalmodify \"char\", aggmfinalmodify \"char\", aggsortop oid, aggtranstype oid, aggtransspace integer, aggmtranstype oid, aggmtransspace integer, agginitval text, aggminitval text"),
+    rel!(PC, "pg_shseclabel", 3592, 'r', "objoid oid, classoid oid, provider text, label text"),
+    rel!(PC, "pg_db_role_setting", 2964, 'r', "setdatabase oid, setrole oid, setconfig text[]"),
+    rel!(PC, "pg_seclabel", 3596, 'r', "objoid oid, classoid oid, objsubid integer, provider text, label text"),
+    rel!(PC, "pg_parameter_acl", 6243, 'r', "oid oid, parname text, paracl text[]"),
     rel!(PC, "pg_extension", 3079, 'r', "oid oid, extname name, extowner oid, extnamespace oid, extrelocatable boolean, extversion text, extconfig oid[], extcondition text[]"),
     rel!(PC, "pg_enum", 3501, 'r', "oid oid, enumtypid oid, enumsortorder real, enumlabel name"),
     rel!(PC, "pg_range", 3541, 'r', "rngtypid oid, rngsubtype oid, rngmultitypid oid, rngcollation oid, rngsubopc oid, rngconstruct2 regproc, rngconstruct3 regproc, rngmltconstruct0 regproc, rngmltconstruct1 regproc, rngmltconstruct2 regproc, rngcanonical regproc, rngsubdiff regproc"),
@@ -795,9 +850,14 @@ pub fn has_default(c: &crate::catalog::Column) -> bool {
 
 /// Column default as pg_get_expr(adbin, adrelid[, pretty]) prints it.
 pub fn default_expr(tb: &Table, attnum: usize, pretty: bool) -> Option<String> {
+    default_expr_in(tb, attnum, pretty, true)
+}
+
+/// default_expr() with relation names qualified unless `visible`
+pub fn default_expr_in(tb: &Table, attnum: usize, pretty: bool, visible: bool) -> Option<String> {
     let c = &tb.columns[attnum - 1];
     if c.serial {
-        let seq = quote_ident(&seq_name(c));
+        let seq = rel_name(&seq_name(c), visible);
         return Some(format!("nextval({}::regclass)", quote_literal(&seq)));
     }
     if !has_default(c) {
@@ -805,7 +865,7 @@ pub fn default_expr(tb: &Table, attnum: usize, pretty: bool) -> Option<String> {
     }
     let e = c.default.as_ref()?;
     // cookDefault() and pg_get_expr(): the analyzed tree, deparsed
-    if let Ok(node) = crate::parse_expr::cook_default(e, &c.ty) {
+    if let Ok(node) = crate::parse_expr::cook_default_in(e, &c.ty, visible) {
         return Some(crate::ruleutils::deparse_expression(&node, crate::ruleutils::pretty_flags(pretty), false));
     }
     // not transformable (parse_expr.rs lacks the construct): the SQL text
@@ -850,7 +910,13 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         (PC, "pg_namespace") => {
             for (oid, n) in namespaces() {
                 let owner = if oid == NS_PUBLIC { ROLE_DATABASE_OWNER } else { ROLE_OID };
-                push(vec![("oid", o(oid)), ("nspname", t(n)), ("nspowner", o(owner))]);
+                // the ACLs initdb gives the schemas
+                let acl = match n {
+                    "public" => ArrayVal::new(vec![t("pg_database_owner=UC/pg_database_owner"), t("=U/pg_database_owner")], &DataType::Text),
+                    "pg_catalog" | "information_schema" => ArrayVal::new(vec![t(format!("{user}=UC/{user}")), t(format!("=U/{user}"))], &DataType::Text),
+                    _ => Datum::Null,
+                };
+                push(vec![("oid", o(oid)), ("nspname", t(n)), ("nspowner", o(owner)), ("nspacl", acl)]);
             }
         }
         (PC, "pg_class") => {
@@ -862,7 +928,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("relchecks", i2(tb.checks.len() as i64)),
                     ("relnamespace", o(NS_PUBLIC)),
                     ("relowner", o(ROLE_OID)),
-                    ("relam", o(AM_ORIOLEDB)),
+                    ("relam", o(AM_HEAP)),
                     ("relfilenode", o(tb.oid)),
                     ("reltuples", Datum::Float4(-1.0)),
                     ("relhasindex", b(!idx.is_empty())),
@@ -1139,6 +1205,64 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 }
             }
         }
+        (PC, "pg_init_privs") => {
+            // initdb's privileges on the schemas (pg_dump leaves them out)
+            let acl = |a: &str, b: &str| ArrayVal::new(vec![t(a), t(b)], &DataType::Text);
+            push(vec![("objoid", o(NS_PG_CATALOG)), ("classoid", o(2615)), ("objsubid", i4(0)), ("privtype", t("i")), ("initprivs", acl(&format!("{user}=UC/{user}"), &format!("=U/{user}")))]);
+            push(vec![
+                ("objoid", o(NS_PUBLIC)),
+                ("classoid", o(2615)),
+                ("objsubid", i4(0)),
+                ("privtype", t("i")),
+                ("initprivs", acl("pg_database_owner=UC/pg_database_owner", "=U/pg_database_owner")),
+            ]);
+        }
+        (PC, "pg_description") => {
+            let mut d = |objoid: u32, classoid: u32, sub: i64, text: &str| {
+                push(vec![("objoid", o(objoid)), ("classoid", o(classoid)), ("objsubid", i4(sub)), ("description", t(text))]);
+            };
+            match &cat.schema_comment {
+                None => d(NS_PUBLIC, 2615, 0, "standard public schema"),
+                Some(Some(c)) => d(NS_PUBLIC, 2615, 0, c),
+                Some(None) => {}
+            }
+            for tb in cat.tables.values() {
+                use crate::catalog::CommentTarget as T;
+                let idx = table_indexes(tb);
+                for (k, text) in &tb.comments {
+                    match k {
+                        T::Table => d(tb.oid, 1259, 0, text),
+                        T::Column(c) => {
+                            if let Some(i) = tb.column_index(c) {
+                                d(tb.oid, 1259, i as i64 + 1, text)
+                            }
+                        }
+                        T::Index(n) => {
+                            if let Some(ix) = idx.iter().find(|x| &x.name == n) {
+                                d(ix.oid, 1259, 0, text)
+                            }
+                        }
+                        T::Constraint(n) => {
+                            let oid = idx
+                                .iter()
+                                .find(|x| &x.name == n)
+                                .and_then(|x| x.constraint.map(|c| c.0))
+                                .or_else(|| tb.checks.iter().position(|c| &c.name == n).map(|k| check_oid(tb, k)))
+                                .or_else(|| tb.fkeys.iter().position(|f| &f.name == n).map(|k| fkey_oid(tb, k)))
+                                .or_else(|| tb.columns.iter().position(|c| c.not_null && &not_null_name(tb, c) == n).map(|k| not_null_oid(tb, k + 1)));
+                            if let Some(oid) = oid {
+                                d(oid, 2606, 0, text)
+                            }
+                        }
+                    }
+                }
+            }
+            for s in cat.sequences.values() {
+                if let Some(c) = &s.comment {
+                    d(s.oid, 1259, 0, c);
+                }
+            }
+        }
         (PC, "pg_sequence") => {
             for s in cat.sequences.values() {
                 let p = &s.params;
@@ -1155,6 +1279,47 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
         }
         (PC, "pg_depend") => {
+            let mut dep = |classid: u32, objid: u32, refclassid: u32, refobjid: u32, refsub: i64, deptype: &str| {
+                push(vec![
+                    ("classid", o(classid)),
+                    ("objid", o(objid)),
+                    ("objsubid", i4(0)),
+                    ("refclassid", o(refclassid)),
+                    ("refobjid", o(refobjid)),
+                    ("refobjsubid", i4(refsub)),
+                    ("deptype", t(deptype)),
+                ]);
+            };
+            // relations are in their schema
+            for tb in cat.tables.values() {
+                dep(1259, tb.oid, 2615, NS_PUBLIC, 0, "n");
+            }
+            for s in cat.sequences.values() {
+                dep(1259, s.oid, 2615, NS_PUBLIC, 0, "n");
+            }
+            // a default belongs to its column and depends on the sequences
+            // it calls nextval() of
+            for tb in cat.tables.values() {
+                for (i, c) in tb.columns.iter().enumerate() {
+                    if !has_default(c) {
+                        continue;
+                    }
+                    let ad = attrdef_oid(tb, i + 1);
+                    dep(2604, ad, 1259, tb.oid, i as i64 + 1, "a");
+                    let mut seqs: Vec<String> = Vec::new();
+                    if c.serial {
+                        seqs.push(seq_name(c));
+                    }
+                    if let Some(d) = &c.default {
+                        crate::sequence::default_sequences(d, &mut seqs);
+                    }
+                    for n in seqs {
+                        if let Some(s) = cat.sequences.get(&n) {
+                            dep(2604, ad, 1259, s.oid, 0, "n");
+                        }
+                    }
+                }
+            }
             // a sequence owned by a column: deptype 'a', or 'i' for an
             // identity column's
             for s in cat.sequences.values() {
@@ -1187,7 +1352,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         }
         (PC, "pg_am") => {
             push(vec![("oid", o(AM_BTREE)), ("amname", t("btree")), ("amhandler", Datum::Reg(0, Some(Arc::from("bthandler")))), ("amtype", t("i"))]);
-            push(vec![("oid", o(AM_ORIOLEDB)), ("amname", t("orioledb")), ("amhandler", Datum::Reg(0, Some(Arc::from("orioledb_tableam_handler")))), ("amtype", t("t"))]);
+            push(vec![("oid", o(AM_HEAP)), ("amname", t("heap")), ("amhandler", Datum::Reg(0, Some(Arc::from("heap_tableam_handler")))), ("amtype", t("t"))]);
         }
         (PC, "pg_collation") => {
             for (oid, name, prov) in [(COLL_DEFAULT, "default", "d"), (950, "C", "c"), (951, "POSIX", "c")] {
@@ -1330,7 +1495,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         (IS, "columns") => {
             for tb in cat.tables.values() {
                 for (i, c) in tb.columns.iter().enumerate() {
-                    let mut r = info_column(&db, "public", &tb.name, i + 1, &c.name, &c.ty, !c.not_null, default_expr(tb, i + 1, false));
+                    let mut r = info_column(&db, "public", &tb.name, i + 1, &c.name, &c.ty, !c.not_null, default_expr_in(tb, i + 1, false, public_visible(sess)));
                     if let (Some(kind), Some(sq)) = (c.identity, &c.seq) {
                         let p = &sq.params;
                         for (k, v) in r.iter_mut() {
@@ -1690,6 +1855,12 @@ pub enum CatFunc {
     AlwaysNull,
     /// has_*_privilege: the only role is a superuser
     AlwaysTrue,
+    /// pg_is_in_recovery(): never a standby
+    AlwaysFalse,
+    /// acldefault(objtype, owner)
+    AclDefault,
+    /// pg_export_snapshot(): the transaction's snapshot as an identifier
+    ExportSnapshot,
     ToReg(RegKind),
     CurrentSchemas,
     ArrayToString,
@@ -1701,6 +1872,7 @@ pub enum CatFunc {
     ArrayAppend,
     ArrayPrepend,
     ArrayPosition,
+    ArrayRemove,
     PgBackendPid,
     /// pg_table_size and friends: page counts are not visible here
     RelationSize,
@@ -1732,7 +1904,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
     let cat = ctx.catalog;
     let sess = ctx.session;
     // strict functions
-    let strict = !matches!(f, F::JsonBuildObject | F::JsonBuildArray | F::QuoteNullable | F::FormatType | F::ArrayCat | F::ArrayAppend | F::ArrayPrepend | F::ArrayToString | F::PgBackendPid | F::SetConfig);
+    let strict = !matches!(f, F::JsonBuildObject | F::JsonBuildArray | F::QuoteNullable | F::FormatType | F::ArrayCat | F::ArrayAppend | F::ArrayPrepend | F::ArrayToString | F::PgBackendPid | F::SetConfig | F::ArrayRemove);
     if strict && args.iter().any(|a| a.is_null()) {
         return Ok(Datum::Null);
     }
@@ -1769,7 +1941,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             let txt = args[0].to_text().unwrap_or_default();
             match parse_adbin_ref(&txt) {
                 Some((rel, att)) => match cat.tables.values().find(|tb| tb.oid == rel).filter(|tb| att >= 1 && att <= tb.columns.len()) {
-                    Some(tb) => default_expr(tb, att, flag(2)).map(t).unwrap_or(Datum::Null),
+                    Some(tb) => default_expr_in(tb, att, flag(2), public_visible(sess)).map(t).unwrap_or(Datum::Null),
                     None => Datum::Null,
                 },
                 None if flag(2) => t(strip_outer_parens(&txt)),
@@ -1794,7 +1966,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                 t(check_def(tb, &tb.checks[k], pretty))
             }
             None if let Some((tb, k)) = cat.tables.values().find_map(|tb| (0..tb.fkeys.len()).find(|k| fkey_oid(tb, *k) == oid_arg(0)).map(|k| (tb, k))) => {
-                t(fkey_def(tb, &tb.fkeys[k]))
+                t(fkey_def(tb, &tb.fkeys[k], public_visible(sess)))
             }
             None if let Some((tb, k)) = cat.tables.values().find_map(|tb| {
                 tb.columns.iter().enumerate().find(|(k, c)| c.not_null && not_null_oid(tb, k + 1) == oid_arg(0)).map(|(k, _)| (tb, k))
@@ -1839,6 +2011,41 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             b(cat.tables.values().any(|tb| tb.oid == o))
         }
         F::AlwaysTrue => b(true),
+        F::AlwaysFalse => b(false),
+        F::ExportSnapshot => match sess.txn_snapshot {
+            Some((oxid, csn)) => t(format!("{csn:016X}-{oxid:X}")),
+            None => return pg_err!(code::OBJECT_NOT_IN_PREREQUISITE_STATE, "cannot export a snapshot here"),
+        },
+        F::AclDefault => {
+            let owner = match oid_arg(1) {
+                ROLE_OID => sess.user.clone(),
+                ROLE_DATABASE_OWNER => "pg_database_owner".into(),
+                o => o.to_string(),
+            };
+            let kind = args[0].to_text().unwrap_or_default();
+            // acldefault() (acl.c): PUBLIC's and the owner's privileges
+            let (public, own) = match kind.as_str() {
+                "r" => ("", "arwdDxtm"),
+                "s" => ("", "rwU"),
+                "f" => ("X", "X"),
+                "l" => ("U", "U"),
+                "L" => ("", "rw"),
+                "n" => ("", "UC"),
+                "T" => ("U", "U"),
+                "F" | "S" => ("", "U"),
+                "d" => ("Tc", "CTc"),
+                "p" => ("", "sA"),
+                _ => ("", ""),
+            };
+            let mut items = Vec::new();
+            if !public.is_empty() {
+                items.push(t(format!("={public}/{owner}")));
+            }
+            if !own.is_empty() {
+                items.push(t(format!("{owner}={own}/{owner}")));
+            }
+            ArrayVal::new(items, &DataType::Text)
+        }
         F::ToReg(k) => {
             let s = args[0].to_text().unwrap_or_default();
             match reg_in(cat, sess, k, &s) {
@@ -1847,11 +2054,13 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             }
         }
         F::CurrentSchemas => {
+            // fetch_search_path(): pg_catalog first when implicit
+            let path = search_path(sess);
             let mut v = vec![];
-            if flag(0) {
+            if flag(0) && !path.iter().any(|p| p == "pg_catalog") {
                 v.push(t("pg_catalog"));
             }
-            v.push(t("public"));
+            v.extend(path.iter().map(t));
             ArrayVal::new(v, &DataType::Name)
         }
         F::ArrayToString => {
@@ -1917,6 +2126,25 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                 Some(i) => i4(i as i64 + a.lower as i64),
                 None => Datum::Null,
             }
+        }
+        F::ArrayRemove => {
+            // array_remove(): not strict; NULL elements match a NULL
+            let Some(a) = arr(&args[0]) else { return Ok(Datum::Null) };
+            let items: Vec<Datum> = a
+                .items
+                .iter()
+                .filter(|d| match (d.is_null(), args[1].is_null()) {
+                    (true, true) => false,
+                    (false, false) => crate::types::compare_datums(d, &args[1]) != std::cmp::Ordering::Equal,
+                    _ => true,
+                })
+                .cloned()
+                .collect();
+            let elem = match ty {
+                DataType::Array(e) => (**e).clone(),
+                other => other.clone(),
+            };
+            ArrayVal::new(items, &elem)
         }
         F::PgBackendPid => i4(if sess.pid != 0 { sess.pid as i64 } else { std::process::id() as i64 }),
         // guc.c: set_config_by_name(). The new value is visible from the next
@@ -2000,6 +2228,20 @@ pub enum Srf {
     RegexpMatches,
     /// regexp_split_to_table()
     RegexpSplitToTable,
+    /// pg_get_sequence_data(regclass): (last_value, is_called)
+    PgGetSequenceData,
+    /// pg_options_to_table(text[]): (option_name, option_value)
+    PgOptionsToTable,
+}
+
+/// The output columns of a function returning a record (its OUT
+/// parameters); None for the one-column functions
+pub fn srf_columns(f: Srf) -> Option<Vec<(&'static str, DataType)>> {
+    match f {
+        Srf::PgGetSequenceData => Some(vec![("last_value", DataType::Int8), ("is_called", DataType::Bool)]),
+        Srf::PgOptionsToTable => Some(vec![("option_name", DataType::Text), ("option_value", DataType::Text)]),
+        _ => None,
+    }
 }
 
 /// Rows of a set-returning function (one column, plus ordinality).
@@ -2012,6 +2254,19 @@ pub fn srf_rows(f: Srf, args: &[Datum], ty: &DataType) -> PgResult<Vec<Datum>> {
     }
     let mut out = Vec::new();
     match f {
+        Srf::PgGetSequenceData => unreachable!("evaluated by the executor"),
+        Srf::PgOptionsToTable => {
+            if let Datum::Array(a) = &args[0] {
+                for d in &a.items {
+                    let s = d.to_text().unwrap_or_default();
+                    let (k, v) = match s.split_once('=') {
+                        Some((k, v)) => (Datum::Text(k.into()), Datum::Text(v.into())),
+                        None => (Datum::Text(s.as_str().into()), Datum::Null),
+                    };
+                    out.push(Datum::Record(Arc::new(vec![k, v])));
+                }
+            }
+        }
         Srf::GenerateSeries => {
             if let DataType::Numeric(_) = ty {
                 let start = args[0].as_numeric().unwrap();
@@ -2107,7 +2362,7 @@ mod tests {
             name: "customers".into(),
             oid: 16390,
             columns: vec![
-                Column { name: "id".into(), ty: DataType::Int4, not_null: true, default: None, serial: true, identity: None, seq: Some(crate::catalog::OwnedSeq { name: "customers_id_seq".into(), oid: None, params: crate::catalog::SeqParams::ascending(DataType::Int4) }), not_null_name: None },
+                Column { name: "id".into(), ty: DataType::Int4, not_null: true, default: None, serial: true, identity: None, seq: Some(crate::catalog::OwnedSeq { name: "customers_id_seq".into(), oid: None, params: crate::catalog::SeqParams::ascending(DataType::Int4), comment: None }), not_null_name: None },
                 Column { name: "email".into(), ty: DataType::Varchar(Some(100)), not_null: true, default: None, serial: false, identity: None, seq: None, not_null_name: None },
                 Column { name: "score".into(), ty: DataType::Numeric(Some((8, 2))), not_null: false, default: Some(ast::Expr::Literal(ast::Literal::Integer("0".into()), ast::Loc::NONE)), serial: false, identity: None, seq: None, not_null_name: None },
             ],
@@ -2118,6 +2373,7 @@ mod tests {
             indexes: vec![Index { name: "customers_email_key".into(), oid: 16391, columns: vec![1], unique: true, constraint: true }],
             checks: vec![],
             fkeys: vec![],
+            comments: Default::default(),
         };
         cat.tables.insert(tb.name.clone(), tb);
         cat.add_owned_sequences();

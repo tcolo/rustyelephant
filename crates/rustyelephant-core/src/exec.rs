@@ -156,12 +156,36 @@ pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec
             for a in args {
                 vals.push(eval(a, &empty, ctx, outer)?);
             }
-            let out = srf_eval(*func, &vals)?;
+            let out = srf_eval(*func, &vals, ctx)?;
             Ok(out
                 .into_iter()
                 .enumerate()
-                .map(|(i, d)| if *ordinality { vec![d, Datum::Int8(i as i64 + 1)] } else { vec![d] })
+                .map(|(i, d)| {
+                    let mut row = srf_row(*func, d);
+                    if *ordinality {
+                        row.push(Datum::Int8(i as i64 + 1));
+                    }
+                    row
+                })
                 .collect())
+        }
+        Plan::LateralFunction { left, func, args, ordinality } => {
+            let mut out = Vec::new();
+            for lr in exec_plan(left, ctx, outer)? {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(eval(a, &lr, ctx, outer)?);
+                }
+                for (i, d) in srf_eval(*func, &vals, ctx)?.into_iter().enumerate() {
+                    let mut row = lr.clone();
+                    row.extend(srf_row(*func, d));
+                    if *ordinality {
+                        row.push(Datum::Int8(i as i64 + 1));
+                    }
+                    out.push(row);
+                }
+            }
+            Ok(out)
         }
         Plan::SeqScan { table } => ctx.rows.scan(table),
         Plan::IndexScan { table, index, ranges } => {
@@ -297,7 +321,7 @@ pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec
                             for a in args {
                                 vals.push(eval(a, &r, ctx, outer)?);
                             }
-                            Err(srf_eval(*func, &vals)?)
+                            Err(srf_eval(*func, &vals, ctx)?)
                         }
                         other => Ok(eval(other, &r, ctx, outer)?),
                     });
@@ -874,6 +898,10 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
             let i = eval(index, row, ctx, outer)?;
             match (a, i.as_i64()) {
                 (Datum::Array(a), Some(i)) => Ok(a.get(i)),
+                // name[i]: its bytes, from 0 to NAMEDATALEN - 1
+                (Datum::Text(s), Some(i)) if (0..64).contains(&i) => {
+                    Ok(Datum::Text(s.as_bytes().get(i as usize).map(|b| (*b as char).to_string()).unwrap_or_default()))
+                }
                 _ => Ok(Datum::Null),
             }
         }
@@ -999,7 +1027,28 @@ fn run_sublink(q: &Query, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> Pg
 }
 
 /// Rows of a set-returning function; the result type follows the arguments.
-fn srf_eval(func: crate::syscat::Srf, vals: &[Datum]) -> PgResult<Vec<Datum>> {
+/// A function result as FROM columns: a record's fields, or the value
+fn srf_row(func: crate::syscat::Srf, d: Datum) -> Row {
+    match (crate::syscat::srf_columns(func), d) {
+        (Some(_), Datum::Record(r)) => (*r).clone(),
+        (Some(cs), _) => vec![Datum::Null; cs.len()],
+        (None, d) => vec![d],
+    }
+}
+
+fn srf_eval(func: crate::syscat::Srf, vals: &[Datum], ctx: &ExecCtx) -> PgResult<Vec<Datum>> {
+    if func == crate::syscat::Srf::PgGetSequenceData {
+        // pg_get_sequence_data(): NULLs for a relation that is not a sequence
+        let s = vals.first().and_then(|d| d.as_oid()).and_then(|o| ctx.catalog.sequence_by_oid(o));
+        let data = match (s, &ctx.session.seq) {
+            (Some(s), Some(ss)) => {
+                let v = crate::sequence::read_state(&ss.db.storage, s);
+                vec![Datum::Int8(v.last), Datum::Bool(v.called)]
+            }
+            _ => vec![Datum::Null, Datum::Null],
+        };
+        return Ok(vec![Datum::Record(std::sync::Arc::new(data))]);
+    }
     let ty = match func {
         crate::syscat::Srf::GenerateSeries => match vals.first() {
             Some(Datum::Int8(_)) => DataType::Int8,

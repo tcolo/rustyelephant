@@ -60,6 +60,7 @@ pub struct OwnedSeq {
     /// whose sequence state is kept under (table oid, column index)
     pub oid: Option<u32>,
     pub params: SeqParams,
+    pub comment: Option<String>,
 }
 
 /// The column that owns a sequence (pg_depend deptype 'a', or 'i' for an
@@ -83,6 +84,7 @@ pub struct Sequence {
     /// the key is an older version's serial counter
     pub legacy: bool,
     pub owner: Option<SeqOwner>,
+    pub comment: Option<String>,
 }
 
 /// oid of a sequence that an older version kept for a serial column
@@ -106,6 +108,7 @@ impl Sequence {
             key,
             legacy,
             owner: Some(SeqOwner { table: t.name.clone(), table_oid: t.oid, column: ci, identity: c.identity.is_some() }),
+            comment: s.comment.clone(),
         })
     }
 }
@@ -173,9 +176,43 @@ pub struct Table {
     pub indexes: Vec<Index>,
     pub checks: Vec<CheckConstraint>,
     pub fkeys: Vec<ForeignKey>,
+    /// COMMENT ON the table, its columns, constraints and indexes
+    pub comments: BTreeMap<CommentTarget, String>,
+}
+
+/// What a comment of a table's definition is on
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CommentTarget {
+    Table,
+    Column(String),
+    Constraint(String),
+    Index(String),
 }
 
 impl Table {
+    /// Drop the comments whose objects are gone
+    pub fn prune_comments(&mut self) {
+        let cols: Vec<String> = self.columns.iter().map(|c| c.name.clone()).collect();
+        let mut cons: Vec<String> = self.unique.iter().map(|u| u.name.clone()).collect();
+        cons.extend(self.checks.iter().map(|c| c.name.clone()));
+        cons.extend(self.fkeys.iter().map(|f| f.name.clone()));
+        cons.extend(self.columns.iter().filter(|c| c.not_null).map(|c| crate::syscat::not_null_name(self, c)));
+        let mut idx: Vec<String> = self.indexes.iter().map(|i| i.name.clone()).collect();
+        idx.extend(self.unique.iter().filter(|u| u.primary).map(|u| u.name.clone()));
+        self.comments.retain(|k, _| match k {
+            CommentTarget::Table => true,
+            CommentTarget::Column(c) => cols.contains(c),
+            CommentTarget::Constraint(c) => cons.contains(c),
+            CommentTarget::Index(i) => idx.contains(i),
+        });
+    }
+
+    /// Follow a rename of a column, constraint or index
+    pub fn rename_comment(&mut self, from: CommentTarget, to: CommentTarget) {
+        if let Some(c) = self.comments.remove(&from) {
+            self.comments.insert(to, c);
+        }
+    }
     pub fn column_index(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|c| c.name == name)
     }
@@ -201,6 +238,8 @@ pub struct Catalog {
     pub broken: BTreeMap<String, BrokenRel>,
     /// sequences, standalone and owned by columns
     pub sequences: BTreeMap<String, Sequence>,
+    /// COMMENT ON SCHEMA public (None: the default comment)
+    pub schema_comment: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -214,7 +253,7 @@ pub struct BrokenRel {
 
 impl Catalog {
     pub fn new() -> Self {
-        Catalog { tables: BTreeMap::new(), broken: BTreeMap::new(), sequences: BTreeMap::new() }
+        Catalog { tables: BTreeMap::new(), broken: BTreeMap::new(), sequences: BTreeMap::new(), schema_comment: None }
     }
 
     /// Add the sequences that columns own (after the tables are loaded)

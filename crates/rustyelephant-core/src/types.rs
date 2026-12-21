@@ -179,6 +179,8 @@ impl DataType {
             30 => DataType::OidVector,
             114 => DataType::Json,
             2249 => DataType::Record,
+            // aclitem: handled as its text form
+            1033 => DataType::Text,
             1560 => DataType::Bit(0),
             1562 => DataType::Varbit(None),
             705 => DataType::Unknown,

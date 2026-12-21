@@ -1,0 +1,55 @@
+-- A database for the dump/restore round trip (tests/dump/run.sh)
+CREATE TABLE customers (
+    id serial PRIMARY KEY,
+    email varchar(100) NOT NULL UNIQUE,
+    name text DEFAULT 'anonymous',
+    score numeric(8,2) DEFAULT 0 CHECK (score >= 0),
+    signed_up date DEFAULT CURRENT_DATE,
+    active boolean NOT NULL DEFAULT true
+);
+CREATE TABLE "Order Items" (
+    order_id bigint GENERATED ALWAYS AS IDENTITY (START 1000 INCREMENT 10),
+    line int NOT NULL,
+    customer_id int REFERENCES customers ON DELETE CASCADE,
+    "Qty" smallint CONSTRAINT qty_positive CHECK ("Qty" > 0),
+    price double precision,
+    tags text[],
+    note char(5),
+    flags bit(4) DEFAULT B'0000',
+    placed timestamp with time zone,
+    took interval,
+    PRIMARY KEY (order_id, line)
+);
+CREATE TABLE audit (
+    at timestamp DEFAULT '2024-01-01 00:00:00',
+    who text CONSTRAINT who_nn NOT NULL,
+    what text,
+    n real,
+    big bigint DEFAULT (2 * 21)
+);
+CREATE INDEX audit_who ON audit (who);
+CREATE UNIQUE INDEX audit_at_who ON audit (at, who);
+CREATE SEQUENCE ticket_seq START 500 INCREMENT 5 MAXVALUE 100000 CYCLE;
+CREATE TABLE tickets (
+    t int DEFAULT nextval('ticket_seq'),
+    ref int,
+    CONSTRAINT tickets_ref_fk FOREIGN KEY (ref) REFERENCES customers (id) DEFERRABLE INITIALLY DEFERRED
+);
+CREATE TABLE gone (a int, b text, c int);
+ALTER TABLE gone DROP COLUMN b;
+ALTER TABLE gone ADD COLUMN d bigserial;
+COMMENT ON TABLE customers IS 'people who buy things';
+COMMENT ON COLUMN customers.email IS 'unique, it''s the login';
+COMMENT ON COLUMN "Order Items"."Qty" IS 'how many';
+COMMENT ON INDEX audit_who IS 'lookups by who';
+COMMENT ON CONSTRAINT qty_positive ON "Order Items" IS 'no empty lines';
+COMMENT ON SEQUENCE ticket_seq IS 'ticket numbers';
+INSERT INTO customers (email, name, score) VALUES ('a@x.org', 'Ann', 12.5), ('b@x.org', NULL, 0), ('c@x.org', 'Tab	and ''quote''', 3);
+INSERT INTO "Order Items" (line, customer_id, "Qty", price, tags, note, flags, placed, took)
+VALUES (1, 1, 2, 9.99, '{a,b}', 'xy', B'1010', '2024-05-01 10:00:00+02', '1 day 2 hours'),
+       (2, 1, 1, NULL, '{}', NULL, DEFAULT, NULL, NULL),
+       (1, 2, 5, 1e10, '{"with space",NULL}', 'abcde', B'1111', '1999-12-31 23:59:59.5+00', '-3 mons');
+INSERT INTO audit (who, what, n) VALUES ('ann', E'line1\nline2', 1.5), ('bob', 'back\\slash', NULL);
+INSERT INTO tickets (ref) VALUES (1), (NULL), (3);
+INSERT INTO gone (a, c) VALUES (1, 2), (3, 4);
+SELECT setval('customers_id_seq', 10);

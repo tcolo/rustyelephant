@@ -450,6 +450,11 @@ fn walk(p: &Plan, d: usize, out: &mut Vec<String>) {
             walk(rec, d + 1, out);
         }
         Plan::FunctionScan { func, .. } => line(out, d, format!("Function Scan on {}", format!("{func:?}").to_lowercase())),
+        Plan::LateralFunction { left, func, .. } => {
+            line(out, d, "Nested Loop".into());
+            walk(left, d + 1, out);
+            line(out, d + 1, format!("Function Scan on {}", format!("{func:?}").to_lowercase()));
+        }
         Plan::SeqScan { table } => line(out, d, format!("Seq Scan on {table}")),
         Plan::IndexScan { table, index, ranges } => {
             line(out, d, format!("Index Scan using {index} on {table}"));

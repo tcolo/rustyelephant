@@ -105,6 +105,8 @@ pub struct SessionInfo {
     /// settings changed by set_config() in the running statement; the
     /// session applies them when the statement ends
     pub set_config: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    /// the running transaction's (oxid, snapshot), for pg_export_snapshot()
+    pub txn_snapshot: Option<(u64, u64)>,
 }
 
 pub struct Binder<'a> {
@@ -115,7 +117,7 @@ pub struct Binder<'a> {
     scopes: Vec<Scope>,
     /// arguments of the SQL-language functions being inlined ($n inside
     /// their bodies), innermost last
-    inline_args: Vec<Vec<Typed>>,
+    inline_args: Vec<(Vec<Typed>, usize)>,
     /// the operand of the CASE being built (CaseTestExpr)
     case_test: Vec<Option<BExpr>>,
     /// the WITH queries in scope, innermost last
@@ -131,13 +133,15 @@ pub struct Binder<'a> {
     /// WITH queries of the list being analyzed that are not visible yet
     /// (forward references), for the error's detail
     hidden_ctes: Vec<String>,
+    /// binding a function in FROM that may see the FROM items before it
+    lateral_from: bool,
 }
 
 type Typed = (BExpr, DataType);
 
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, session: &'a SessionInfo, param_hints: &[Option<DataType>]) -> Self {
-        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new() }
+        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), lateral_from: false }
     }
 
     /// Final parameter types; unresolved ones default to text (as PG does
@@ -287,7 +291,26 @@ impl<'a> Binder<'a> {
         // FROM
         let mut plan = Plan::Result;
         for (i, item) in s.from.iter().enumerate() {
-            let (p, entries, width) = self.bind_from_item(item)?;
+            let bound = self.bind_from_item(item);
+            // a function whose arguments name earlier FROM items is LATERAL
+            let lateral_retry = i > 0
+                && matches!(item, FromItem::Function { .. })
+                && matches!(&bound, Err(e) if e.sqlstate == code::UNDEFINED_COLUMN || e.sqlstate == code::UNDEFINED_TABLE);
+            if lateral_retry {
+                self.lateral_from = true;
+                let lat = self.bind_from_item(item);
+                self.lateral_from = false;
+                let (p, entries, width) = lat?;
+                let Plan::FunctionScan { func, args, ordinality } = p else { unreachable!() };
+                let left_width = self.scope().width;
+                let shifted = shift_entries(entries, left_width);
+                check_duplicate_aliases(&self.scope().entries, &shifted)?;
+                self.scope().entries.extend(shifted);
+                self.scope().width += width;
+                plan = Plan::LateralFunction { left: Box::new(plan), func, args, ordinality };
+                continue;
+            }
+            let (p, entries, width) = bound?;
             if i == 0 {
                 plan = p;
                 self.scope().entries = entries;
@@ -838,9 +861,10 @@ impl<'a> Binder<'a> {
                 Ok((Plan::SeqScan { table: name.clone() }, vec![ent], width))
             }
             FromItem::Function { name, args, alias, col_aliases, ordinality, loc } => {
-                // arguments see enclosing queries, not sibling FROM items (no LATERAL)
-                let saved = std::mem::take(&mut self.scope().entries);
-                let saved_w = std::mem::replace(&mut self.scope().width, 0);
+                // arguments see enclosing queries, and the FROM items before
+                // them only when bound as LATERAL
+                let saved = if self.lateral_from { self.scope().entries.clone() } else { std::mem::take(&mut self.scope().entries) };
+                let saved_w = if self.lateral_from { self.scope().width } else { std::mem::replace(&mut self.scope().width, 0) };
                 let saved_mode = self.scope().mode;
                 self.scope().mode = Mode::NoAgg("functions in FROM");
                 let bound = (|| -> PgResult<(crate::syscat::Srf, Vec<BExpr>, DataType)> {
@@ -859,7 +883,10 @@ impl<'a> Binder<'a> {
                 self.scope().mode = saved_mode;
                 let (func, bargs, ty) = bound?;
                 let alias_name = alias.clone().unwrap_or_else(|| name.clone());
-                let mut cols = vec![ScopeCol { name: alias.clone().unwrap_or_else(|| name.clone()), ty, hidden: false, attnum: None }];
+                let mut cols = match crate::syscat::srf_columns(func) {
+                    Some(cs) => cs.into_iter().map(|(n, ty)| ScopeCol { name: n.to_string(), ty, hidden: false, attnum: None }).collect(),
+                    None => vec![ScopeCol { name: alias.clone().unwrap_or_else(|| name.clone()), ty, hidden: false, attnum: None }],
+                };
                 if *ordinality {
                     cols.push(ScopeCol { name: "ordinality".into(), ty: DataType::Int8, hidden: false, attnum: None });
                 }
@@ -1009,6 +1036,9 @@ impl<'a> Binder<'a> {
                     let Some(ent) = scope.entries.iter().find(|e| e.alias == q) else { continue };
                     match ent.cols.iter().position(|c| c.name == name) {
                         Some(i) => Some((ent.offset + i, ent.cols[i].ty.clone())),
+                        None if name == "tableoid" && ent.table_oid.is_some() => {
+                            return Ok((BExpr::Const(Datum::Oid(ent.table_oid.unwrap())), DataType::Oid));
+                        }
                         None => return pg_err!(code::UNDEFINED_COLUMN, "column {q}.{name} does not exist"),
                     }
                 }
@@ -1043,6 +1073,17 @@ impl<'a> Binder<'a> {
                     return pg_err!(code::GROUPING_ERROR, "subquery uses ungrouped column \"{colname}\" from outer query");
                 }
                 return Ok((BExpr::OuterColumn { levels_up: level, index: idx }, ty));
+            }
+        }
+        // the system column tableoid: the relation's oid
+        if name == "tableoid" {
+            for scope in self.scopes.iter().rev() {
+                let hits: Vec<u32> = scope.entries.iter().filter(|e| qual.is_none_or(|q| e.alias == q)).filter_map(|e| e.table_oid).collect();
+                match hits.as_slice() {
+                    [] => continue,
+                    [o] => return Ok((BExpr::Const(Datum::Oid(*o)), DataType::Oid)),
+                    _ => return pg_err!(code::AMBIGUOUS_COLUMN, "column reference \"tableoid\" is ambiguous"),
+                }
             }
         }
         match qual {
@@ -1119,6 +1160,8 @@ impl<'a> Binder<'a> {
             "text_to_table" | "text_to_table_null" => Srf::TextToTable,
             "regexp_matches" | "regexp_matches_no_flags" => Srf::RegexpMatches,
             "regexp_split_to_table" | "regexp_split_to_table_no_flags" => Srf::RegexpSplitToTable,
+            "pg_get_sequence_data" => Srf::PgGetSequenceData,
+            "pg_options_to_table" => Srf::PgOptionsToTable,
             _ if !m.proc.retset => {
                 return pg_err!(code::FEATURE_NOT_SUPPORTED, "function {name} in FROM is not implemented yet");
             }
@@ -2269,6 +2312,7 @@ fn plan_refs_outer(p: &Plan, depth: usize) -> bool {
         Plan::WorkTableScan { .. } => true,
         Plan::RecursiveUnion { nonrec, rec, .. } => plan_refs_outer(nonrec, depth) || plan_refs_outer(rec, depth),
         Plan::FunctionScan { args, .. } => args.iter().any(e),
+        Plan::LateralFunction { left, args, .. } => plan_refs_outer(left, depth) || args.iter().any(e),
         Plan::SubqueryScan { query } => plan_refs_outer(&query.plan, depth),
         Plan::NestLoop { left, right, qual, .. } => {
             plan_refs_outer(left, depth) || plan_refs_outer(right, depth) || qual.as_ref().is_some_and(e)
@@ -2365,8 +2409,19 @@ impl crate::parse_expr::ParseState for Binder<'_> {
         }
         let i = n - 1;
         // inline_function(): $n of a SQL function body is the argument
-        if let Some(args) = self.inline_args.last() {
+        if let Some((args, depth)) = self.inline_args.last() {
             let (expr, ty) = args.get(i).cloned().ok_or_else(|| PgError::new(code::UNDEFINED_PARAMETER, format!("there is no parameter ${n}")))?;
+            // inside a sublink of the body, the caller's columns are outer
+            let diff = self.scopes.len() - depth;
+            let expr = if diff == 0 {
+                expr
+            } else {
+                expr.transform(&mut |x| match x {
+                    BExpr::Column(c) => Some(BExpr::OuterColumn { levels_up: diff, index: *c }),
+                    BExpr::OuterColumn { levels_up, index } => Some(BExpr::OuterColumn { levels_up: levels_up + diff, index: *index }),
+                    _ => None,
+                })
+            };
             return Ok(Node::Bound { expr, ty });
         }
         if self.params.len() <= i {
@@ -3240,7 +3295,7 @@ impl Binder<'_> {
             let body = crate::parser::parse_expr(body)?;
             // inline_function(): substitute the arguments into the body;
             // locations in the body refer to the function's text
-            self.inline_args.push(bound);
+            self.inline_args.push((bound, self.scopes.len()));
             let r = self.bind_expr(&body).map_err(|mut e| {
                 e.position = None;
                 e

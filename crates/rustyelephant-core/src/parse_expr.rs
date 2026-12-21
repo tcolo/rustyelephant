@@ -76,7 +76,10 @@ pub trait ParseState {
 }
 
 /// The ParseState of a column default: no range table, no parameters
-struct DefaultState;
+struct DefaultState {
+    /// relations of schema public are visible: names stay unqualified
+    visible: bool,
+}
 
 impl ParseState for DefaultState {
     fn column_ref(&mut self, _parts: &[String]) -> PgResult<Node> {
@@ -92,7 +95,7 @@ impl ParseState for DefaultState {
         // a stored default names relations as regclassout() prints them
         // (the default was checked against the catalog when it was set)
         if *ty == DataType::Reg(crate::types::RegKind::Class) && !s.trim().bytes().all(|b| b.is_ascii_digit()) {
-            let name = crate::syscat::quote_ident(&crate::syscat::ident_from_text(s.trim()));
+            let name = crate::syscat::rel_name(&crate::syscat::ident_from_text(s.trim()), self.visible);
             return Ok(Datum::Reg(0, Some(std::sync::Arc::from(name.as_str()))));
         }
         crate::types::datum_from_text(s, ty)
@@ -168,7 +171,12 @@ fn unsupported(what: &str) -> PgError {
 /// cookDefault(): transform a column default and coerce it to the
 /// column's type (assignment coercion, shown as an implicit cast)
 pub fn cook_default(e: &Expr, col: &DataType) -> PgResult<Node> {
-    let mut st = DefaultState;
+    cook_default_in(e, col, true)
+}
+
+/// cook_default() with relation names qualified unless `visible`
+pub fn cook_default_in(e: &Expr, col: &DataType, visible: bool) -> PgResult<Node> {
+    let mut st = DefaultState { visible };
     let mut tx = Transformer { ps: &mut st };
     let n = tx.transform_expr(e)?;
     let ty = expr_type(&n);
@@ -473,8 +481,9 @@ impl Transformer<'_> {
     fn transform_subscript(&mut self, expr: &Expr, index: &Expr) -> PgResult<Node> {
         let c = self.transform_expr(expr)?;
         let ct = expr_type(&c);
-        // arrays, and the int2vector/oidvector types
-        let elem_ty = DataType::from_oid(ct).and_then(|t| t.elem_type());
+        // arrays, the int2vector/oidvector types, and name (a fixed-length
+        // array of "char", typsubscript raw_array_subscript_handler)
+        let elem_ty = if ct == 19 { Some(DataType::QChar) } else { DataType::from_oid(ct).and_then(|t| t.elem_type()) };
         let Some(elem_ty) = elem_ty else {
             return Err(crate::analyze::errpos(
                 PgError::new(code::DATATYPE_MISMATCH, format!("cannot subscript type {} because it does not support subscripting", pgcat::format_type_be(ct))),

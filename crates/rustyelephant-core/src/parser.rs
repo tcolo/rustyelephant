@@ -247,9 +247,15 @@ impl<'a> Parser<'a> {
                 "truncate" => {
                     self.next();
                     self.eat_kw("table");
-                    let mut names = vec![self.qualified_name()?];
-                    while self.eat(&Token::Comma) {
+                    // relation_expr_list: [ONLY] name [*], ...
+                    let mut names = Vec::new();
+                    loop {
+                        self.eat_kw("only");
                         names.push(self.qualified_name()?);
+                        self.eat_op("*");
+                        if !self.eat(&Token::Comma) {
+                            break;
+                        }
                     }
                     // opt_restart_seqs, opt_drop_behavior
                     let mut restart_identity = false;
@@ -322,11 +328,177 @@ impl<'a> Parser<'a> {
                 "deallocate" => {
                     self.next();
                     self.eat_kw("prepare");
-                    let tag = if self.eat_kw("all") { "DEALLOCATE ALL" } else {
-                        self.label()?;
-                        "DEALLOCATE"
+                    let name = if self.eat_kw("all") { None } else { Some(self.ident()?) };
+                    Ok(Statement::Deallocate { name })
+                }
+                "prepare" => {
+                    self.next();
+                    let name = self.ident()?;
+                    let mut types = Vec::new();
+                    if self.eat(&Token::LParen) {
+                        loop {
+                            types.push(self.type_name()?);
+                            if !self.eat(&Token::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect(&Token::RParen)?;
+                    }
+                    self.expect_kw("as")?;
+                    let stmt = self.statement()?;
+                    Ok(Statement::Prepare { name, types, stmt: Box::new(stmt) })
+                }
+                "execute" => {
+                    self.next();
+                    let name = self.ident()?;
+                    let mut args = Vec::new();
+                    if self.eat(&Token::LParen) {
+                        args = self.expr_list()?;
+                        self.expect(&Token::RParen)?;
+                    }
+                    Ok(Statement::Execute { name, args })
+                }
+                "comment" => {
+                    self.next();
+                    self.expect_kw("on")?;
+                    let on = if self.eat_kw("table") {
+                        CommentOn::Table(self.qualified_name()?)
+                    } else if self.eat_kw("column") {
+                        let mut parts = self.any_name()?;
+                        if parts.len() == 1 {
+                            return Err(PgError::new(code::SYNTAX_ERROR, "column name must be qualified"));
+                        }
+                        let col = parts.pop().unwrap();
+                        let rel = match parts.as_slice() {
+                            [t] => t.clone(),
+                            [s, t] if s == "public" => t.clone(),
+                            [s, _] => return Err(PgError::new(code::UNDEFINED_SCHEMA, format!("schema \"{s}\" does not exist"))),
+                            _ => return Err(PgError::new(code::SYNTAX_ERROR, format!("improper relation name (too many dotted names): {}", parts.join(".")))),
+                        };
+                        CommentOn::Column(rel, col)
+                    } else if self.eat_kw("index") {
+                        CommentOn::Index(self.qualified_name()?)
+                    } else if self.eat_kw("sequence") {
+                        CommentOn::Sequence(self.qualified_name()?)
+                    } else if self.eat_kw("constraint") {
+                        let name = self.ident()?;
+                        self.expect_kw("on")?;
+                        if self.is_kw("domain") {
+                            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "COMMENT ON CONSTRAINT ... ON DOMAIN is not implemented yet"));
+                        }
+                        CommentOn::Constraint(name, self.qualified_name()?)
+                    } else if self.eat_kw("schema") {
+                        CommentOn::Schema(self.ident()?)
+                    } else {
+                        let what = match self.peek() {
+                            Token::Word(w) => w.to_uppercase(),
+                            _ => return Err(self.syntax_error()),
+                        };
+                        return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("COMMENT ON {what} is not implemented yet")));
                     };
-                    Ok(Statement::Utility { tag: tag.into() })
+                    self.expect_kw("is")?;
+                    let text = if self.eat_kw("null") { None } else { Some(self.sconst()?) };
+                    Ok(Statement::Comment { on, text })
+                }
+                "declare" => {
+                    self.next();
+                    let name = self.ident()?;
+                    // cursor_options
+                    loop {
+                        if self.eat_kw("binary") || self.eat_kw("insensitive") || self.eat_kw("asensitive") || self.eat_kw("scroll") {
+                            continue;
+                        }
+                        if self.is_kw("no") && self.is_kw_at(1, "scroll") {
+                            self.next();
+                            self.next();
+                            continue;
+                        }
+                        if self.is_kw("sensitive") {
+                            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "cursor \"".to_string() + &name + "\" cannot be declared SENSITIVE"));
+                        }
+                        break;
+                    }
+                    self.expect_kw("cursor")?;
+                    let mut hold = false;
+                    if self.eat_kw("with") {
+                        self.expect_kw("hold")?;
+                        hold = true;
+                    } else if self.eat_kw("without") {
+                        self.expect_kw("hold")?;
+                    }
+                    self.expect_kw("for")?;
+                    let query = self.select_stmt()?;
+                    Ok(Statement::DeclareCursor { name, hold, query: Box::new(query) })
+                }
+                "fetch" | "move" => {
+                    let move_only = self.is_kw("move");
+                    self.next();
+                    let signed = |p: &mut Self| -> PgResult<Option<i64>> {
+                        let neg = p.eat_op("-");
+                        if !neg {
+                            p.eat_op("+");
+                        }
+                        match p.peek().clone() {
+                            Token::Integer(s) => {
+                                p.next();
+                                let v: i64 = s.parse().unwrap_or(0);
+                                Ok(Some(if neg { -v } else { v }))
+                            }
+                            _ if neg => Err(p.syntax_error()),
+                            _ => Ok(None),
+                        }
+                    };
+                    let dir = if self.eat_kw("next") {
+                        FetchDir::Forward(Some(1))
+                    } else if self.eat_kw("prior") {
+                        FetchDir::Backward(Some(1))
+                    } else if self.eat_kw("first") {
+                        FetchDir::Absolute(1)
+                    } else if self.eat_kw("last") {
+                        FetchDir::Absolute(-1)
+                    } else if self.eat_kw("absolute") {
+                        FetchDir::Absolute(signed(self)?.ok_or_else(|| self.syntax_error())?)
+                    } else if self.eat_kw("relative") {
+                        FetchDir::Relative(signed(self)?.ok_or_else(|| self.syntax_error())?)
+                    } else if self.eat_kw("all") {
+                        FetchDir::Forward(None)
+                    } else if self.eat_kw("forward") {
+                        if self.eat_kw("all") { FetchDir::Forward(None) } else { FetchDir::Forward(Some(signed(self)?.unwrap_or(1))) }
+                    } else if self.eat_kw("backward") {
+                        if self.eat_kw("all") { FetchDir::Backward(None) } else { FetchDir::Backward(Some(signed(self)?.unwrap_or(1))) }
+                    } else if let Some(n) = signed(self)? {
+                        if n < 0 { FetchDir::Backward(Some(-n)) } else { FetchDir::Forward(Some(n)) }
+                    } else {
+                        FetchDir::Forward(Some(1))
+                    };
+                    let _ = self.eat_kw("from") || self.eat_kw("in");
+                    let name = self.ident()?;
+                    Ok(Statement::Fetch { name, dir, move_only })
+                }
+                "close" => {
+                    self.next();
+                    let name = if self.eat_kw("all") { None } else { Some(self.ident()?) };
+                    Ok(Statement::CloseCursor { name })
+                }
+                "lock" => {
+                    self.next();
+                    self.eat_kw("table");
+                    self.eat_kw("only");
+                    let mut names = vec![self.qualified_name()?];
+                    while self.eat(&Token::Comma) {
+                        names.push(self.qualified_name()?);
+                    }
+                    // IN lock_type MODE
+                    if self.eat_kw("in") {
+                        while !self.eat_kw("mode") {
+                            if !matches!(self.peek(), Token::Word(_)) {
+                                return Err(self.syntax_error());
+                            }
+                            self.next();
+                        }
+                    }
+                    self.eat_kw("nowait");
+                    Ok(Statement::Lock { names })
                 }
                 "discard" => {
                     self.next();
@@ -418,6 +590,18 @@ impl<'a> Parser<'a> {
             };
             return Ok(Statement::SetConstraints { names, deferred });
         }
+        // SET TRANSACTION ... / SET SESSION CHARACTERISTICS AS TRANSACTION ...
+        if self.is_kw("transaction") && self.is_kw_at(1, "snapshot") {
+            self.next();
+            self.next();
+            return Ok(Statement::SetTransactionSnapshot { id: self.sconst()? });
+        }
+        if self.is_kw("transaction") || (self.is_kw("session") && self.is_kw_at(1, "characteristics")) {
+            while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
+                self.next();
+            }
+            return Ok(Statement::Utility { tag: "SET".into() });
+        }
         let _ = self.eat_kw("session") || self.eat_kw("local");
         if self.is_kw("time") && self.is_kw_at(1, "zone") {
             self.next();
@@ -488,7 +672,9 @@ impl<'a> Parser<'a> {
             while let Some(o) = self.seq_opt_elem()? {
                 options.push(o);
             }
-            return Ok(Statement::CreateSequence { name, if_not_exists, options });
+            // rustyelephant extension, in stored definitions: the comment
+            let comment = if self.eat_kw("comment") { Some(self.sconst()?) } else { None };
+            return Ok(Statement::CreateSequence { name, if_not_exists, options, comment });
         }
         if unique || !self.eat_kw("table") {
             return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "only CREATE TABLE and CREATE INDEX are implemented yet"));
@@ -542,7 +728,31 @@ impl<'a> Parser<'a> {
         self.expect(&Token::RParen)?;
         let end = self.toks[self.i].pos;
         let source = self.sql[start..end].trim().to_string();
-        Ok(Statement::CreateTable(CreateTableStmt { name, if_not_exists, columns, constraints, source }))
+        // rustyelephant extension, in stored definitions: COMMENTS (TABLE
+        // 'x', COLUMN "c" 'y', CONSTRAINT "n" 'z', INDEX "i" 'w')
+        let mut comments = Vec::new();
+        if self.eat_kw("comments") {
+            use crate::catalog::CommentTarget as T;
+            self.expect(&Token::LParen)?;
+            loop {
+                let target = if self.eat_kw("table") {
+                    T::Table
+                } else if self.eat_kw("column") {
+                    T::Column(self.ident()?)
+                } else if self.eat_kw("constraint") {
+                    T::Constraint(self.ident()?)
+                } else {
+                    self.expect_kw("index")?;
+                    T::Index(self.ident()?)
+                };
+                comments.push((target, self.sconst()?));
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+        }
+        Ok(Statement::CreateTable(CreateTableStmt { name, if_not_exists, columns, constraints, source, comments }))
     }
 
     /// [CONSTRAINT name] PRIMARY KEY (cols) | UNIQUE (cols)
@@ -838,6 +1048,11 @@ impl<'a> Parser<'a> {
             }
             return Ok(if constraint { AlterAction::DropConstraint { name, if_exists, cascade } } else { AlterAction::DropColumn { name, if_exists, cascade } });
         }
+        if self.is_kw("owner") && self.is_kw_at(1, "to") {
+            self.next();
+            self.next();
+            return Ok(AlterAction::OwnerTo { role: self.ident()? });
+        }
         if self.eat_kw("validate") {
             self.expect_kw("constraint")?;
             return Ok(AlterAction::ValidateConstraint { name: self.ident()? });
@@ -954,7 +1169,7 @@ impl<'a> Parser<'a> {
             }
             _ => {}
         }
-        let mut col = ColumnDef { name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial, pk_name: None, unique_name: None, seq_name: None, identity: None, owned_seq: None, not_null_name: None, constraints: vec![] };
+        let mut col = ColumnDef { name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial, pk_name: None, unique_name: None, seq_name: None, identity: None, owned_seq: None, owned_seq_comment: None, not_null_name: None, constraints: vec![] };
         // rustyelephant extension, used in stored definitions: the name of a
         // serial column's sequence after a rename
         if serial && self.is_kw("sequence") && self.is_kw_at(1, "name") {
@@ -982,6 +1197,9 @@ impl<'a> Parser<'a> {
                 opts.push(o);
             }
             self.expect(&Token::RParen)?;
+            if self.eat_kw("comment") {
+                col.owned_seq_comment = Some(self.sconst()?);
+            }
             col.owned_seq = Some((sname, oid, opts));
         }
         // transformColumnDefinition()'s checks of the constraint list

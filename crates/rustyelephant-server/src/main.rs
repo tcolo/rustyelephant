@@ -468,6 +468,10 @@ impl SimpleQueryHandler for Backend {
                 Err(e) => out.push(Response::Error(Box::new(to_wire_error(e)))),
             }
         }
+        // a query string with no statements (only comments or semicolons)
+        if out.is_empty() {
+            out.push(Response::EmptyQuery);
+        }
         Ok(out)
     }
 }
