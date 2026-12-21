@@ -453,26 +453,28 @@ impl Session {
                 r.txn_event = Some(TxnEvent::Begin);
                 return Ok(r);
             }
-            Statement::Commit => {
+            Statement::Commit { chain } | Statement::Rollback { chain } => {
+                let commit = matches!(stmt, Statement::Commit { .. });
+                let word = if commit { "COMMIT" } else { "ROLLBACK" };
+                // AND CHAIN needs an explicit transaction block
+                if *chain && self.txn.as_ref().is_none_or(|t| t.implicit) {
+                    return pg_err!(code::NO_ACTIVE_SQL_TRANSACTION, "{word} AND CHAIN can only be used in transaction blocks");
+                }
                 let Some(t) = self.txn.take() else {
-                    return Ok(ExecResult::command("COMMIT").with_warning("there is no transaction in progress"));
+                    return Ok(ExecResult::command(word).with_warning("there is no transaction in progress"));
                 };
-                let mut r = if t.failed {
+                let mut r = if t.failed || !commit {
                     storage.abort(t.txn)?;
                     ExecResult::command("ROLLBACK")
                 } else {
                     storage.commit(t.txn)?;
                     ExecResult::command("COMMIT")
                 };
-                r.txn_event = Some(TxnEvent::End);
-                return Ok(r);
-            }
-            Statement::Rollback => {
-                let Some(t) = self.txn.take() else {
-                    return Ok(ExecResult::command("ROLLBACK").with_warning("there is no transaction in progress"));
-                };
-                storage.abort(t.txn)?;
-                let mut r = ExecResult::command("ROLLBACK");
+                if *chain {
+                    // a new transaction starts at once, still in a block
+                    self.txn = Some(TxnState::new(storage.begin(), false));
+                    return Ok(r);
+                }
                 r.txn_event = Some(TxnEvent::End);
                 return Ok(r);
             }
@@ -787,8 +789,8 @@ impl Session {
                 })
             }
             Statement::Begin
-            | Statement::Commit
-            | Statement::Rollback
+            | Statement::Commit { .. }
+            | Statement::Rollback { .. }
             | Statement::Savepoint { .. }
             | Statement::Release { .. }
             | Statement::RollbackTo { .. }

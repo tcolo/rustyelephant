@@ -229,7 +229,7 @@ impl<'a> Parser<'a> {
         match self.peek() {
             Token::Word(w) => match w.as_str() {
                 "select" | "values" | "table" => Ok(Statement::Select(Box::new(self.select_stmt()?))),
-                "with" => Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "WITH queries are not implemented yet")),
+                "with" => Ok(Statement::Select(Box::new(self.select_stmt()?))),
                 "insert" => self.insert(),
                 "update" => self.update(),
                 "delete" => self.delete(),
@@ -256,7 +256,7 @@ impl<'a> Parser<'a> {
                 "commit" | "end" => {
                     self.next();
                     let _ = self.eat_kw("transaction") || self.eat_kw("work");
-                    Ok(Statement::Commit)
+                    Ok(Statement::Commit { chain: self.opt_transaction_chain()? })
                 }
                 "rollback" | "abort" => {
                     let is_rollback = w == "rollback";
@@ -267,10 +267,7 @@ impl<'a> Parser<'a> {
                         let name = self.ident()?;
                         return Ok(Statement::RollbackTo { name });
                     }
-                    if self.is_kw("and") {
-                        return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "ROLLBACK AND CHAIN is not implemented yet"));
-                    }
-                    Ok(Statement::Rollback)
+                    Ok(Statement::Rollback { chain: self.opt_transaction_chain()? })
                 }
                 "savepoint" => {
                     self.next();
@@ -362,6 +359,16 @@ impl<'a> Parser<'a> {
             Token::LParen => Ok(Statement::Select(Box::new(self.select_stmt()?))),
             _ => Err(self.syntax_error()),
         }
+    }
+
+    /// opt_transaction_chain: AND CHAIN | AND NO CHAIN | (nothing)
+    fn opt_transaction_chain(&mut self) -> PgResult<bool> {
+        if !self.eat_kw("and") {
+            return Ok(false);
+        }
+        let no = self.eat_kw("no");
+        self.expect_kw("chain")?;
+        Ok(!no)
     }
 
     fn skip_transaction_modes(&mut self) {
@@ -1008,6 +1015,55 @@ impl<'a> Parser<'a> {
 
     /// select_stmt with set operations. UNION/EXCEPT bind looser than INTERSECT.
     fn select_stmt(&mut self) -> PgResult<SelectStmt> {
+        let with = if self.is_kw("with") { Some(self.with_clause()?) } else { None };
+        let mut s = self.select_body()?;
+        if with.is_some() {
+            if s.with.is_some() {
+                return Err(PgError::new(code::SYNTAX_ERROR, "multiple WITH clauses not allowed"));
+            }
+            s.with = with;
+        }
+        Ok(s)
+    }
+
+    /// with_clause: WITH [RECURSIVE] cte_list
+    fn with_clause(&mut self) -> PgResult<WithClause> {
+        self.expect_kw("with")?;
+        let recursive = self.eat_kw("recursive");
+        let mut ctes = Vec::new();
+        loop {
+            let loc = self.loc();
+            let name = self.ident()?;
+            let columns = if self.peek() == &Token::LParen { self.paren_ident_list()? } else { vec![] };
+            self.expect_kw("as")?;
+            // opt_materialized: accepted; rustyelephant evaluates each
+            // reference on its own
+            if self.eat_kw("not") {
+                self.expect_kw("materialized")?;
+            } else {
+                self.eat_kw("materialized");
+            }
+            self.expect(&Token::LParen)?;
+            if self.is_kw("insert") || self.is_kw("update") || self.is_kw("delete") || self.is_kw("merge") {
+                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "data-modifying statements in WITH are not implemented yet"));
+            }
+            let query = self.select_stmt()?;
+            self.expect(&Token::RParen)?;
+            if self.is_kw("search") || self.is_kw("cycle") {
+                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "SEARCH and CYCLE clauses are not implemented yet"));
+            }
+            ctes.push(Cte { name, columns, query: Box::new(query), loc });
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        if self.is_kw("insert") || self.is_kw("update") || self.is_kw("delete") || self.is_kw("merge") {
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "WITH in front of INSERT, UPDATE, DELETE or MERGE is not implemented yet"));
+        }
+        Ok(WithClause { recursive, ctes })
+    }
+
+    fn select_body(&mut self) -> PgResult<SelectStmt> {
         let mut left = self.select_intersect()?;
         loop {
             let op = if self.eat_kw("union") {
@@ -1272,17 +1328,26 @@ impl<'a> Parser<'a> {
                 JoinKind::Cross
             } else if self.eat_kw("natural") {
                 // NATURAL join_type JOIN table_ref: no ON or USING may follow
-                if self.eat_kw("left") || self.eat_kw("right") || self.eat_kw("full") {
-                    self.eat_kw("outer");
+                let kind = if self.eat_kw("left") {
+                    JoinKind::Left
+                } else if self.eat_kw("right") {
+                    JoinKind::Right
+                } else if self.eat_kw("full") {
+                    JoinKind::Full
                 } else {
                     self.eat_kw("inner");
+                    JoinKind::Inner
+                };
+                if kind != JoinKind::Inner {
+                    self.eat_kw("outer");
                 }
                 self.expect_kw("join")?;
-                self.from_primary()?;
+                let right = self.from_primary()?;
                 if self.is_kw("on") || self.is_kw("using") {
                     return Err(self.syntax_error());
                 }
-                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "NATURAL JOIN is not implemented yet"));
+                left = FromItem::Join { kind, left: Box::new(left), right: Box::new(right), on: None, using: vec![], natural: true };
+                continue;
             } else if self.eat_kw("join") {
                 JoinKind::Inner
             } else if self.eat_kw("inner") {
@@ -1314,14 +1379,14 @@ impl<'a> Parser<'a> {
                     return Err(self.syntax_error());
                 }
             }
-            left = FromItem::Join { kind, left: Box::new(left), right: Box::new(right), on, using };
+            left = FromItem::Join { kind, left: Box::new(left), right: Box::new(right), on, using, natural: false };
         }
         Ok(left)
     }
 
     fn from_primary(&mut self) -> PgResult<FromItem> {
         if self.peek() == &Token::LParen {
-            if self.is_kw_at(1, "select") || self.is_kw_at(1, "values") || self.peek_at(1) == &Token::LParen {
+            if self.is_kw_at(1, "select") || self.is_kw_at(1, "values") || self.is_kw_at(1, "with") || self.peek_at(1) == &Token::LParen {
                 self.next();
                 let q = self.select_stmt()?;
                 self.expect(&Token::RParen)?;
@@ -1566,7 +1631,7 @@ impl<'a> Parser<'a> {
                     Ok(Expr::Between { expr: Box::new(left), low: Box::new(low), high: Box::new(high), negated, symmetric, loc: at })
                 } else if self.eat_kw("in") {
                     self.expect(&Token::LParen)?;
-                    if self.is_kw("select") || self.is_kw("values") {
+                    if self.is_kw("select") || self.is_kw("values") || self.is_kw("with") {
                         let q = self.select_stmt()?;
                         self.expect(&Token::RParen)?;
                         return Ok(Expr::InSubquery { expr: Box::new(left), query: Box::new(q), negated, loc: at });
@@ -1614,7 +1679,7 @@ impl<'a> Parser<'a> {
             let all = self.is_kw("all");
             self.next();
             self.expect(&Token::LParen)?;
-            if self.is_kw("select") || self.is_kw("values") {
+            if self.is_kw("select") || self.is_kw("values") || self.is_kw("with") {
                 let q = self.select_stmt()?;
                 self.expect(&Token::RParen)?;
                 return Ok(Expr::AnyAllSubquery { op, left: Box::new(left), query: Box::new(q), all, loc: at });
@@ -1709,7 +1774,7 @@ impl<'a> Parser<'a> {
             }
             Token::LParen => {
                 self.next();
-                if self.is_kw("select") || self.is_kw("values") {
+                if self.is_kw("select") || self.is_kw("values") || self.is_kw("with") {
                     let q = self.select_stmt()?;
                     self.expect(&Token::RParen)?;
                     return Ok(Expr::ScalarSubquery(Box::new(q), at));
@@ -2147,6 +2212,7 @@ fn empty_select() -> SelectStmt {
         limit: None,
         offset: None,
         set_op: None,
+        with: None,
     }
 }
 

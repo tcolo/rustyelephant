@@ -222,6 +222,12 @@ pub enum Plan {
     FunctionScan { func: crate::syscat::Srf, args: Vec<BExpr>, ordinality: bool },
     /// Keep only the first `width` columns (drop resjunk sort columns)
     Trim { input: Box<Plan>, width: usize },
+    /// RecursiveUnion: the non-recursive term, then the recursive term run
+    /// again over the rows the last round produced (the work table `id`)
+    /// until it produces none; UNION (not ALL) drops rows already seen
+    RecursiveUnion { id: usize, all: bool, nonrec: Box<Plan>, rec: Box<Plan> },
+    /// WorkTableScan: the rows of the current round of RecursiveUnion `id`
+    WorkTableScan { id: usize },
     /// Scan of the table's primary-key tree restricted to key ranges
     /// (one per IN-list value); the original WHERE stays as a Filter above.
     IndexScan { table: String, index: String, ranges: Vec<KeyRangeExpr> },

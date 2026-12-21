@@ -4,7 +4,7 @@
 //! deliberately simple planner folded in (seq scans, nested loops, sort/hash-free
 //! aggregation) until the real optimizer is ported.
 
-use crate::ast::{self, Expr, FromItem, JoinKind, Literal, Loc, SelectItem, SelectStmt};
+use crate::ast::{self, Expr, FromItem, JoinKind, Literal, Loc, SelectItem, SelectStmt, SetOp};
 use crate::catalog::{Catalog, Table};
 use crate::error::{PgError, PgResult, code};
 use crate::pg_err;
@@ -29,6 +29,20 @@ struct RangeEntry {
     table_oid: Option<u32>,
     cols: Vec<ScopeCol>,
     offset: usize,
+}
+
+/// A WITH query in scope
+#[derive(Debug, Clone)]
+struct CteDef {
+    name: String,
+    columns: Vec<String>,
+    query: SelectStmt,
+    recursive: bool,
+    loc: Loc,
+    /// while its recursive term is being analyzed: the work table and the
+    /// non-recursive term's columns (usize::MAX: while the non-recursive
+    /// term is analyzed, where a reference is an error)
+    worktable: Option<(usize, Vec<OutputColumn>)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -82,13 +96,20 @@ pub struct Binder<'a> {
     inline_args: Vec<Vec<Typed>>,
     /// the operand of the CASE being built (CaseTestExpr)
     case_test: Vec<Option<BExpr>>,
+    /// the WITH queries in scope, innermost last
+    ctes: Vec<CteDef>,
+    /// the next RecursiveUnion's work table number
+    next_worktable: usize,
+    /// WITH queries of the list being analyzed that are not visible yet
+    /// (forward references), for the error's detail
+    hidden_ctes: Vec<String>,
 }
 
 type Typed = (BExpr, DataType);
 
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, session: &'a SessionInfo, param_hints: &[Option<DataType>]) -> Self {
-        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), case_test: Vec::new() }
+        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), case_test: Vec::new(), ctes: Vec::new(), next_worktable: 0, hidden_ctes: Vec::new() }
     }
 
     /// Final parameter types; unresolved ones default to text (as PG does
@@ -179,6 +200,22 @@ impl<'a> Binder<'a> {
     /// Bind a SELECT; unknown-typed output columns are resolved to text
     /// (as PostgreSQL does for a complete query / subquery).
     pub fn bind_select(&mut self, s: &SelectStmt) -> PgResult<Query> {
+        // transformWithClause(): the WITH queries are visible to the
+        // statement (and, in WITH RECURSIVE, to each other)
+        if let Some(w) = &s.with {
+            let base = self.ctes.len();
+            for (i, c) in w.ctes.iter().enumerate() {
+                if w.ctes[..i].iter().any(|d| d.name == c.name) {
+                    return Err(errpos(PgError::new("42712", format!("WITH query name \"{}\" specified more than once", c.name)), c.loc.get()));
+                }
+                self.ctes.push(CteDef { name: c.name.clone(), columns: c.columns.clone(), query: (*c.query).clone(), recursive: w.recursive, loc: c.loc, worktable: None });
+            }
+            let mut inner = s.clone();
+            inner.with = None;
+            let r = self.bind_select(&inner);
+            self.ctes.truncate(base);
+            return r;
+        }
         let mut q = self.bind_select_raw(s)?;
         for c in q.columns.iter_mut() {
             if c.ty == DataType::Unknown {
@@ -591,6 +628,38 @@ impl<'a> Binder<'a> {
 
     fn bind_from_item(&mut self, item: &FromItem) -> PgResult<(Plan, Vec<RangeEntry>, usize)> {
         match item {
+            FromItem::Table { name, alias, col_aliases, loc } if !name.contains('.') && self.ctes.iter().any(|c| &c.name == name) => {
+                let k = self.ctes.iter().rposition(|c| &c.name == name).unwrap();
+                let cte = self.ctes[k].clone();
+                let (plan, mut cols) = match &cte.worktable {
+                    Some((usize::MAX, _)) => {
+                        return Err(errpos(
+                            PgError::new(code::INVALID_RECURSION, format!("recursive reference to query \"{name}\" must not appear within its non-recursive term")),
+                            loc.get(),
+                        ));
+                    }
+                    // the recursive reference: the work table
+                    Some((id, cols)) => (Plan::WorkTableScan { id: *id }, cols.clone()),
+                    None => {
+                        let q = self.bind_cte(k)?;
+                        (Plan::SubqueryScan { query: Box::new(Query { plan: q.plan, columns: q.columns.clone() }) }, q.columns)
+                    }
+                };
+                if cte.columns.len() > cols.len() {
+                    return Err(errpos(
+                        PgError::new(code::INVALID_COLUMN_REFERENCE, format!("WITH query \"{}\" has {} columns available but {} columns specified", cte.name, cols.len(), cte.columns.len())),
+                        cte.loc.get(),
+                    ));
+                }
+                for (c, n) in cols.iter_mut().zip(&cte.columns) {
+                    c.name = n.clone();
+                }
+                let scols: Vec<ScopeCol> = cols.iter().map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: None }).collect();
+                let width = scols.len();
+                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols: scols, offset: 0 };
+                apply_col_aliases(&mut ent, col_aliases)?;
+                Ok((plan, vec![ent], width))
+            }
             FromItem::Table { name, alias, col_aliases, loc } => {
                 // pg_catalog comes first on the search path, then public
                 if let Some(def) = crate::syscat::lookup(name) {
@@ -613,7 +682,17 @@ impl<'a> Binder<'a> {
                 if name.contains('.') {
                     return Err(errpos(PgError::new(code::UNDEFINED_TABLE, format!("relation \"{name}\" does not exist")), loc.get()));
                 }
-                let t = self.lookup_table(name).map_err(|e| errpos(e, loc.get()))?;
+                let hidden = self.hidden_ctes.contains(name);
+                let t = self.lookup_table(name).map_err(|e| {
+                    let e = errpos(e, loc.get());
+                    // a WITH query of the same list that is not visible yet
+                    if hidden {
+                        e.with_detail(format!("There is a WITH item named \"{name}\", but it cannot be referenced from this part of the query."))
+                            .with_hint("Use WITH RECURSIVE, or re-order the WITH items to remove forward references.")
+                    } else {
+                        e
+                    }
+                })?;
                 let width = t.columns.len();
                 let mut ent = table_entry(t, alias.as_deref(), 0);
                 apply_col_aliases(&mut ent, col_aliases)?;
@@ -662,11 +741,23 @@ impl<'a> Binder<'a> {
                 apply_col_aliases(&mut ent, col_aliases)?;
                 Ok((Plan::SubqueryScan { query: Box::new(q) }, vec![ent], width))
             }
-            FromItem::Join { kind, left, right, on, using } => {
-                let (lp, lents, lw) = self.bind_from_item(left)?;
+            FromItem::Join { kind, left, right, on, using, natural } => {
+                let (lp, mut lents, lw) = self.bind_from_item(left)?;
                 let (rp, rents, rw) = self.bind_from_item(right)?;
                 let mut rents = shift_entries(rents, lw);
                 check_duplicate_aliases(&lents, &rents)?;
+                // NATURAL: the column names both sides have, in the left
+                // side's order (none: a cross join)
+                let natural_cols: Vec<String>;
+                let using: &Vec<String> = if *natural {
+                    let visible = |ents: &[RangeEntry]| -> Vec<String> { ents.iter().flat_map(|e| e.cols.iter().filter(|c| !c.hidden).map(|c| c.name.clone())).collect() };
+                    let rnames = visible(&rents);
+                    natural_cols = visible(&lents).into_iter().filter(|n| rnames.contains(n)).collect();
+                    &natural_cols
+                } else {
+                    using
+                };
+                let kind = if *natural && using.is_empty() && *kind == JoinKind::Inner { &JoinKind::Cross } else { kind };
                 // Evaluate ON / USING against the combined scope.
                 let saved = std::mem::replace(&mut self.scope().entries, lents.clone());
                 let saved_w = self.scope().width;
@@ -674,12 +765,19 @@ impl<'a> Binder<'a> {
                 self.scope().entries.extend(rents.clone());
                 self.scope().width = lw + rw;
                 self.scope().mode = Mode::NoAgg("JOIN conditions");
+                // transformJoinUsingClause(): l.col = r.col for each column,
+                // and the merged column the join exposes (the left value for
+                // INNER and LEFT joins, the right one for RIGHT, COALESCE for FULL)
+                let mut merged: Vec<(String, BExpr, DataType)> = Vec::new();
                 let qual = (|| -> PgResult<Option<BExpr>> {
                     if let Some(on) = on {
                         return Ok(Some(self.bind_bool(on, "JOIN/ON")?));
                     }
                     let mut q: Option<BExpr> = None;
-                    for col in using {
+                    for (k, col) in using.iter().enumerate() {
+                        if using[..k].contains(col) {
+                            return pg_err!(code::DUPLICATE_COLUMN, "column name \"{col}\" appears more than once in USING clause");
+                        }
                         let l = find_in_entries(&lents, col)?.ok_or_else(|| {
                             PgError::new(code::UNDEFINED_COLUMN, format!("column \"{col}\" specified in USING clause does not exist in left table"))
                         })?;
@@ -688,6 +786,15 @@ impl<'a> Binder<'a> {
                         })?;
                         let (le, re) = self.resolve_cmp(BExpr::Column(l.0), &l.1, BExpr::Column(r.0), &r.1, "=")?;
                         let c = BExpr::Cmp { op: CmpOp::Eq, left: Box::new(le), right: Box::new(re) };
+                        let common = select_common_type(&[l.1.clone(), r.1.clone()], "JOIN/USING")?;
+                        let lc = self.coerce(BExpr::Column(l.0), &l.1, &common, false)?;
+                        let rc = self.coerce(BExpr::Column(r.0), &r.1, &common, false)?;
+                        let m = match kind {
+                            JoinKind::Right => rc,
+                            JoinKind::Full => BExpr::Func { func: ScalarFunc::Coalesce, args: vec![lc, rc], ty: common.clone() },
+                            _ => lc,
+                        };
+                        merged.push((col.clone(), m, common));
                         q = Some(match q {
                             None => c,
                             Some(p) => BExpr::And(Box::new(p), Box::new(c)),
@@ -699,8 +806,9 @@ impl<'a> Binder<'a> {
                 self.scope().width = saved_w;
                 self.scope().mode = saved_mode;
                 let qual = qual?;
+                // the USING columns of both sides are reachable only qualified
                 for col in using {
-                    for e in rents.iter_mut() {
+                    for e in lents.iter_mut().chain(rents.iter_mut()) {
                         for c in e.cols.iter_mut() {
                             if &c.name == col {
                                 c.hidden = true;
@@ -714,13 +822,25 @@ impl<'a> Binder<'a> {
                     JoinKind::Right => JoinType::Right,
                     JoinKind::Full => JoinType::Full,
                 };
-                let mut ents = lents;
+                let plan = Plan::NestLoop { join, left: Box::new(lp), right: Box::new(rp), qual, left_width: lw, right_width: rw };
+                if merged.is_empty() {
+                    let mut ents = lents;
+                    ents.extend(rents);
+                    return Ok((plan, ents, lw + rw));
+                }
+                // the merged columns follow the two sides' columns in the row,
+                // and come first in the join's column list (and in *)
+                let n = merged.len();
+                let mut exprs: Vec<BExpr> = (0..lw + rw).map(BExpr::Column).collect();
+                let mut cols = Vec::new();
+                for (name, e, ty) in merged {
+                    exprs.push(e);
+                    cols.push(ScopeCol { name, ty, hidden: false, attnum: None });
+                }
+                let mut ents = vec![RangeEntry { alias: String::new(), table_oid: None, cols, offset: lw + rw }];
+                ents.extend(lents);
                 ents.extend(rents);
-                Ok((
-                    Plan::NestLoop { join, left: Box::new(lp), right: Box::new(rp), qual, left_width: lw, right_width: rw },
-                    ents,
-                    lw + rw,
-                ))
+                Ok((Plan::Project { input: Box::new(plan), exprs }, ents, lw + rw + n))
             }
         }
     }
@@ -1143,6 +1263,71 @@ impl<'a> Binder<'a> {
     // ------------------------------------------------------------------
     // Functions and aggregates
     // ------------------------------------------------------------------
+    /// A WITH query's own analysis, with the WITH queries it may see: the
+    /// earlier ones (all of its list in WITH RECURSIVE). A recursive query
+    /// becomes a RecursiveUnion (transformSetOperationTree() on a
+    /// self-referencing CTE)
+    fn bind_cte(&mut self, k: usize) -> PgResult<Query> {
+        let cte = self.ctes[k].clone();
+        let self_ref = cte.recursive && stmt_references(&cte.query, &cte.name);
+        let saved = if cte.recursive { Vec::new() } else { self.ctes.split_off(k) };
+        let nhidden = self.hidden_ctes.len();
+        self.hidden_ctes.extend(saved.iter().map(|c| c.name.clone()));
+        let r = if self_ref { self.bind_recursive_cte(k, &cte) } else { self.bind_select(&cte.query) };
+        self.hidden_ctes.truncate(nhidden);
+        self.ctes.extend(saved);
+        r
+    }
+
+    fn bind_recursive_cte(&mut self, k: usize, cte: &CteDef) -> PgResult<Query> {
+        let name = &cte.name;
+        let bad_form = || {
+            PgError::new(code::INVALID_RECURSION, format!("recursive query \"{name}\" does not have the form non-recursive-term UNION [ALL] recursive-term"))
+        };
+        let q = &cte.query;
+        let Some((SetOp::Union, all, rec)) = &q.set_op else { return Err(errpos(bad_form(), cte.loc.get())) };
+        if let Some(o) = q.order_by.first() {
+            return Err(errpos(PgError::new(code::FEATURE_NOT_SUPPORTED, "ORDER BY in a recursive query is not implemented"), o.expr.location()));
+        }
+        if let Some(l) = q.offset.as_ref().or(q.limit.as_ref()) {
+            let what = if q.offset.is_some() { "OFFSET" } else { "LIMIT" };
+            return Err(errpos(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("{what} in a recursive query is not implemented")), l.location()));
+        }
+        let mut nonrec = q.clone();
+        nonrec.set_op = None;
+        self.ctes[k].worktable = Some((usize::MAX, vec![]));
+        let q1 = self.bind_select(&nonrec);
+        self.ctes[k].worktable = None;
+        let q1 = q1?;
+        let id = self.next_worktable;
+        self.next_worktable += 1;
+        self.ctes[k].worktable = Some((id, q1.columns.clone()));
+        let r = self.bind_select(rec);
+        self.ctes[k].worktable = None;
+        let q2 = r?;
+        if q1.columns.len() != q2.columns.len() {
+            return pg_err!(code::SYNTAX_ERROR, "each UNION query must have the same number of columns");
+        }
+        // the non-recursive term decides the column types
+        let mut casts = Vec::new();
+        let mut need = false;
+        for (i, (a, b)) in q1.columns.iter().zip(&q2.columns).enumerate() {
+            let common = select_common_type(&[a.ty.clone(), b.ty.clone()], "UNION")?;
+            if common.oid() != a.ty.oid() {
+                let e = PgError::new(
+                    code::DATATYPE_MISMATCH,
+                    format!("recursive query \"{name}\" column {} has type {} in non-recursive term but type {} overall", i + 1, a.ty.name(), common.name()),
+                )
+                .with_hint("Cast the output of the non-recursive term to the correct type.");
+                return Err(errpos(e, target_expr(&nonrec, i).and_then(|e| e.location())));
+            }
+            need |= b.ty != a.ty;
+            casts.push(self.coerce(BExpr::Column(i), &b.ty, &a.ty, false)?);
+        }
+        let rec_plan = if need { Plan::Project { input: Box::new(q2.plan), exprs: casts } } else { q2.plan };
+        Ok(Query { plan: Plan::RecursiveUnion { id, all: *all, nonrec: Box::new(q1.plan), rec: Box::new(rec_plan) }, columns: q1.columns })
+    }
+
     /// Function calls transformExpr() leaves to the binder: aggregates
     /// (Aggref is built here, with the Agg plan), the aggregate-only
     /// syntax used on plain functions, and set-returning and window
@@ -1379,6 +1564,35 @@ fn find_in_entries(entries: &[RangeEntry], name: &str) -> PgResult<Option<(usize
         }
     }
     Ok(found)
+}
+
+/// Does a statement read the relation `name` (an unqualified FROM item,
+/// at any depth: subqueries, joins, sublinks, set operations)?
+fn stmt_references(s: &SelectStmt, name: &str) -> bool {
+    fn from(f: &FromItem, name: &str) -> bool {
+        match f {
+            FromItem::Table { name: n, .. } => n == name,
+            FromItem::Subquery { query, .. } => stmt_references(query, name),
+            FromItem::Join { left, right, on, .. } => from(left, name) || from(right, name) || on.as_ref().is_some_and(|e| expr(e, name)),
+            FromItem::Function { args, .. } => args.iter().any(|e| expr(e, name)),
+        }
+    }
+    fn expr(e: &Expr, name: &str) -> bool {
+        let mut found = false;
+        walk_expr(e, &mut |x| match x {
+            Expr::Exists { query, .. } | Expr::ScalarSubquery(query, _) | Expr::ArraySubquery(query, _) | Expr::InSubquery { query, .. } | Expr::AnyAllSubquery { query, .. } => {
+                found |= stmt_references(query, name)
+            }
+            _ => {}
+        });
+        found
+    }
+    s.from.iter().any(|f| from(f, name))
+        || s.targets.iter().any(|t| matches!(t, SelectItem::Expr { expr: e, .. } if expr(e, name)))
+        || s.where_clause.as_ref().is_some_and(|e| expr(e, name))
+        || s.having.as_ref().is_some_and(|e| expr(e, name))
+        || s.set_op.as_ref().is_some_and(|(_, _, r)| stmt_references(r, name))
+        || s.with.as_ref().is_some_and(|w| w.ctes.iter().any(|c| stmt_references(&c.query, name)))
 }
 
 /// parser_errposition(): attach a 0-based character location as the
@@ -1906,6 +2120,9 @@ fn plan_refs_outer(p: &Plan, depth: usize) -> bool {
     let e = |x: &BExpr| expr_refs_outer(x, depth);
     match p {
         Plan::Result | Plan::SeqScan { .. } | Plan::Values { .. } => false,
+        // a work table changes every round: never an InitPlan
+        Plan::WorkTableScan { .. } => true,
+        Plan::RecursiveUnion { nonrec, rec, .. } => plan_refs_outer(nonrec, depth) || plan_refs_outer(rec, depth),
         Plan::FunctionScan { args, .. } => args.iter().any(e),
         Plan::SubqueryScan { query } => plan_refs_outer(&query.plan, depth),
         Plan::NestLoop { left, right, qual, .. } => {

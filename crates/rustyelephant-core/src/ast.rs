@@ -16,8 +16,10 @@ pub enum Statement {
     AlterIndexRename { name: String, to: String, if_exists: bool },
     Truncate { names: Vec<String> },
     Begin,
-    Commit,
-    Rollback,
+    /// COMMIT / END [AND [NO] CHAIN]
+    Commit { chain: bool },
+    /// ROLLBACK / ABORT [AND [NO] CHAIN]
+    Rollback { chain: bool },
     Savepoint { name: String },
     Release { name: String },
     RollbackTo { name: String },
@@ -48,6 +50,24 @@ pub struct SelectStmt {
     pub offset: Option<Expr>,
     /// UNION / INTERSECT / EXCEPT chain
     pub set_op: Option<(SetOp, bool /* all */, Box<SelectStmt>)>,
+    /// WITH [RECURSIVE] ... in front of the statement
+    pub with: Option<WithClause>,
+}
+
+/// WithClause
+#[derive(Debug, Clone, PartialEq)]
+pub struct WithClause {
+    pub recursive: bool,
+    pub ctes: Vec<Cte>,
+}
+
+/// CommonTableExpr: name [(columns)] AS [[NOT] MATERIALIZED] (query)
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cte {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub query: Box<SelectStmt>,
+    pub loc: Loc,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -69,7 +89,8 @@ pub enum FromItem {
     Table { name: String, alias: Option<String>, col_aliases: Vec<String>, loc: Loc },
     /// alias is empty for an unaliased subquery (allowed since PostgreSQL 16)
     Subquery { query: Box<SelectStmt>, alias: String, col_aliases: Vec<String> },
-    Join { kind: JoinKind, left: Box<FromItem>, right: Box<FromItem>, on: Option<Expr>, using: Vec<String> },
+    /// `natural`: NATURAL join, whose USING list is the common column names
+    Join { kind: JoinKind, left: Box<FromItem>, right: Box<FromItem>, on: Option<Expr>, using: Vec<String>, natural: bool },
     /// set-returning function in FROM: generate_series(1, 3) AS g(x)
     Function { name: String, args: Vec<Expr>, alias: Option<String>, col_aliases: Vec<String>, ordinality: bool, loc: Loc },
 }

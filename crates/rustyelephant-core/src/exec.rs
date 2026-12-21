@@ -71,11 +71,13 @@ pub struct ExecCtx<'a> {
     pub session: &'a SessionInfo,
     /// results of uncorrelated subqueries (InitPlans), keyed by plan address
     cache: RefCell<HashMap<usize, Rc<Vec<Row>>>>,
+    /// the work tables of running recursive unions
+    worktables: RefCell<HashMap<usize, Rc<Vec<Row>>>>,
 }
 
 impl<'a> ExecCtx<'a> {
     pub fn new(catalog: &'a Catalog, rows: &'a dyn RowSource, params: &'a [Datum], session: &'a SessionInfo) -> Self {
-        ExecCtx { catalog, rows, params, session, cache: RefCell::new(HashMap::new()) }
+        ExecCtx { catalog, rows, params, session, cache: RefCell::new(HashMap::new()), worktables: RefCell::new(HashMap::new()) }
     }
 }
 
@@ -120,6 +122,30 @@ pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec
     match p {
         Plan::Result => Ok(vec![vec![]]),
         Plan::Values { rows } => Ok(rows.clone()),
+        Plan::WorkTableScan { id } => Ok(ctx.worktables.borrow().get(id).map(|r| (**r).clone()).unwrap_or_default()),
+        Plan::RecursiveUnion { id, all, nonrec, rec } => {
+            // ExecRecursiveUnion()
+            let mut seen = BTreeSet::new();
+            let mut out = Vec::new();
+            let mut work = Vec::new();
+            for r in exec_plan(nonrec, ctx, outer)? {
+                if *all || seen.insert(Key(r.clone())) {
+                    out.push(r.clone());
+                    work.push(r);
+                }
+            }
+            while !work.is_empty() {
+                ctx.worktables.borrow_mut().insert(*id, Rc::new(std::mem::take(&mut work)));
+                for r in exec_plan(rec, ctx, outer)? {
+                    if *all || seen.insert(Key(r.clone())) {
+                        out.push(r.clone());
+                        work.push(r);
+                    }
+                }
+            }
+            ctx.worktables.borrow_mut().remove(id);
+            Ok(out)
+        }
         Plan::FunctionScan { func, args, ordinality } => {
             let empty: Row = vec![];
             let mut vals = Vec::with_capacity(args.len());
