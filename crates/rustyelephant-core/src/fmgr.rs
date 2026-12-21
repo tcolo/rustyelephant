@@ -8,6 +8,8 @@
 //! A built-in that is not listed is reported as not implemented yet.
 
 use crate::adt::float::FloatOp;
+use crate::adt::hashfn::HashOp;
+use crate::numeric::NumOp;
 use crate::adt::int::IntOp;
 use crate::plan::RandomOp;
 use crate::datetime_ops::DtOp;
@@ -176,6 +178,27 @@ static TABLE: &[(&str, ScalarFunc, ArgMode)] = &[
     ("numeric_power", F::Power, Declared),
     ("drandom", F::Random(RandomOp::Double), Declared),
     ("dpi", F::Pi, Declared),
+    // hashfunc.c, varlena.c, numeric.c: hash support functions
+    ("hashint2", F::Hash(HashOp::Int32), Declared),
+    ("hashint4", F::Hash(HashOp::Int32), Declared),
+    ("hashoid", F::Hash(HashOp::Int32), Declared),
+    ("hashchar", F::Hash(HashOp::Int32), Declared),
+    ("hashbool", F::Hash(HashOp::Int32), Declared),
+    ("hashint8", F::Hash(HashOp::Int8), Declared),
+    ("hashfloat4", F::Hash(HashOp::Float4), Declared),
+    ("hashfloat8", F::Hash(HashOp::Float8), Declared),
+    ("hashtext", F::Hash(HashOp::Text), Declared),
+    ("hashname", F::Hash(HashOp::Text), Declared),
+    ("hash_numeric", F::Hash(HashOp::Numeric), Declared),
+    // numeric.c
+    ("numeric_scale", F::Num(NumOp::Scale), Declared),
+    ("numeric_min_scale", F::Num(NumOp::MinScale), Declared),
+    ("numeric_trim_scale", F::Num(NumOp::TrimScale), Declared),
+    ("numeric_div_trunc", F::Num(NumOp::DivTrunc), Declared),
+    ("numeric_gcd", F::Num(NumOp::Gcd), Declared),
+    ("numeric_lcm", F::Num(NumOp::Lcm), Declared),
+    ("numeric_inc", F::Num(NumOp::Inc), Declared),
+    ("width_bucket_numeric", F::Num(NumOp::WidthBucket), Declared),
     // float.c
     ("dcbrt", F::Float(FloatOp::Cbrt), Declared),
     ("dacos", F::Float(FloatOp::Acos), Declared),

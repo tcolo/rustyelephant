@@ -1812,6 +1812,18 @@ impl<'a> Binder<'a> {
                     })
                 }
                 "int8inc_float8_float8" => func = AggFunc::Regr(R::Count),
+                // numeric_accum (numeric), int8_accum (numeric sums of
+                // int8) and int2_accum / int4_accum (int128 sums); all end
+                // in numeric_stddev_internal()
+                "numeric_accum" | "int8_accum" | "int2_accum" | "int4_accum" => {
+                    func = AggFunc::NumericAccum(match fin {
+                        "numeric_var_pop" | "numeric_poly_var_pop" => A::VarPop,
+                        "numeric_var_samp" | "numeric_poly_var_samp" => A::VarSamp,
+                        "numeric_stddev_pop" | "numeric_poly_stddev_pop" => A::StddevPop,
+                        "numeric_stddev_samp" | "numeric_poly_stddev_samp" => A::StddevSamp,
+                        _ => return Err(not_impl()),
+                    })
+                }
                 _ if matches!(func, AggFunc::FloatAccum(_) | AggFunc::Regr(_)) => return Err(not_impl()),
                 _ => {}
             }
@@ -1954,29 +1966,7 @@ fn bind_literal(l: &Literal) -> Typed {
 /// numeric_in() for a numeric literal: underscores between digits, and
 /// (for oversize integers) a 0x / 0o / 0b prefix
 fn numeric_literal(s: &str) -> Numeric {
-    let (neg, body) = match s.strip_prefix('-') {
-        Some(b) => (true, b),
-        None => (false, s),
-    };
-    let body = body.replace('_', "");
-    let radix = match body.get(..2) {
-        Some("0x" | "0X") => 16,
-        Some("0o" | "0O") => 8,
-        Some("0b" | "0B") => 2,
-        _ => 10,
-    };
-    let n = if radix == 10 {
-        Numeric::parse(&body).unwrap_or_else(|_| Numeric::nan())
-    } else {
-        let mut v = Numeric::zero();
-        let r = Numeric::from_i64(radix);
-        for c in body[2..].chars() {
-            let d = Numeric::from_i64(c.to_digit(radix as u32).unwrap_or(0) as i64);
-            v = v.mul(&r).and_then(|x| x.add(&d)).unwrap_or_else(|_| Numeric::nan());
-        }
-        v
-    };
-    if neg { n.neg() } else { n }
+    Numeric::parse(s).unwrap_or_else(|_| Numeric::nan())
 }
 
 /// The type without typmods (timestamp(3) -> timestamp).

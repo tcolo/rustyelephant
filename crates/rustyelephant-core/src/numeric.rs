@@ -9,7 +9,11 @@ use crate::error::{PgError, PgResult, code};
 use std::cmp::Ordering;
 use std::fmt;
 
+mod input;
+pub use input::NumOp;
+pub use input::call as call_num;
 mod power;
+pub use power::stddev_internal;
 
 const BASE: u64 = 1_000_000_000;
 
@@ -297,50 +301,6 @@ impl Numeric {
     }
 
     /// numeric_in()
-    pub fn parse(s: &str) -> PgResult<Self> {
-        let bad = || PgError::new(code::INVALID_TEXT_REPRESENTATION, format!("invalid input syntax for type numeric: \"{s}\""));
-        let t = s.trim();
-        let lower = t.to_ascii_lowercase();
-        match lower.as_str() {
-            "nan" => return Ok(Numeric::nan()),
-            "infinity" | "+infinity" | "inf" | "+inf" => return Ok(Numeric::inf(false)),
-            "-infinity" | "-inf" => return Ok(Numeric::inf(true)),
-            _ => {}
-        }
-        let (neg, body) = match t.as_bytes().first() {
-            Some(b'-') => (true, &t[1..]),
-            Some(b'+') => (false, &t[1..]),
-            _ => (false, t),
-        };
-        let body = body.replace('_', "");
-        let (mant, exp) = match body.find(['e', 'E']) {
-            Some(i) => (&body[..i], body[i + 1..].parse::<i64>().map_err(|_| bad())?),
-            None => (&body[..], 0),
-        };
-        let (ip, fp) = match mant.split_once('.') {
-            Some((a, b)) => (a, b),
-            None => (mant, ""),
-        };
-        if (ip.is_empty() && fp.is_empty()) || !ip.bytes().all(|c| c.is_ascii_digit()) || !fp.bytes().all(|c| c.is_ascii_digit()) {
-            return Err(bad());
-        }
-        if exp.abs() > 1_000_000 {
-            return Err(overflow());
-        }
-        let digits = format!("{ip}{fp}");
-        let digits = digits.trim_start_matches('0');
-        let mag = BigUint::from_decimal(if digits.is_empty() { "0" } else { digits });
-        let frac = fp.len() as i64;
-        let dscale = (frac - exp).max(0);
-        // value = mag * 10^(exp - frac); expressed with scale dscale:
-        let shift = dscale - (frac - exp); // >= 0
-        let mag = mag.mul_pow10(shift as u32);
-        if dscale > NUMERIC_MAX_DISPLAY_SCALE * 16 {
-            return Err(overflow());
-        }
-        Ok(Numeric::finite(neg, mag, dscale as u32))
-    }
-
     pub fn to_f64(&self) -> f64 {
         match self.kind {
             Kind::NaN => f64::NAN,
@@ -431,9 +391,10 @@ impl Numeric {
             return Ok(Numeric::inf(self.is_negative() != o.is_negative()));
         }
         let scale = self.scale + o.scale;
-        // mul_var keeps at most NUMERIC_MAX_DISPLAY_SCALE digits
+        // numeric_mul: an exact product, rounded only if it has more digits
+        // after the decimal point than a numeric can store
         let r = Numeric::finite(self.neg != o.neg, self.mag.mul(&o.mag), scale);
-        if scale as i64 > NUMERIC_MAX_DISPLAY_SCALE { Ok(r.round(NUMERIC_MAX_DISPLAY_SCALE as i32)) } else { Ok(r) }
+        if scale > 0x3FFF { Ok(r.round(0x3FFF)) } else { Ok(r) }
     }
 
     /// The (weight, first digit) of the value in NBASE=10000 representation.
@@ -620,7 +581,8 @@ impl Numeric {
         if int_digits > maxdigits {
             return Err(PgError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, "numeric field overflow").with_detail(format!(
                 "A field with precision {precision}, scale {scale} must round to an absolute value less than {}.",
-                if maxdigits <= 0 { "1".to_string() } else { format!("10^{maxdigits}") }
+                // maxdigits ? "10^" : "", maxdigits ? maxdigits : 1
+                if maxdigits != 0 { format!("10^{maxdigits}") } else { "1".to_string() }
             )));
         }
         Ok(r)

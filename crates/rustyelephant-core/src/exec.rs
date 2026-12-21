@@ -454,6 +454,9 @@ enum AggState {
     Str(Option<String>),
     Arr(Option<Vec<Datum>>),
     FloatAccum(crate::adt::float::Accum),
+    /// numeric_accum's NumericAggState: N, sumX, sumX2 and the special
+    /// value counts
+    NumAccum { n: i64, sum_x: Numeric, sum_x2: Numeric, nan: i64, pinf: i64, ninf: i64 },
     Regr(crate::adt::float::RegrAccum),
 }
 
@@ -476,6 +479,7 @@ fn init_state(a: &AggSpec) -> AggState {
         AggFunc::StringAgg => AggState::Str(None),
         AggFunc::ArrayAgg => AggState::Arr(None),
         AggFunc::FloatAccum(_) => AggState::FloatAccum(Default::default()),
+        AggFunc::NumericAccum(_) => AggState::NumAccum { n: 0, sum_x: Numeric::zero(), sum_x2: Numeric::zero(), nan: 0, pinf: 0, ninf: 0 },
         AggFunc::Regr(_) => AggState::Regr(Default::default()),
     }
 }
@@ -488,6 +492,23 @@ fn advance(a: &AggSpec, st: &mut AggState, args: &[Datum]) -> PgResult<()> {
     }
     match st {
         AggState::FloatAccum(acc) => acc.add(args[0].as_f64().unwrap())?,
+        AggState::NumAccum { n, sum_x, sum_x2, nan, pinf, ninf } => {
+            // do_numeric_accum()
+            let x = args[0].as_numeric().unwrap();
+            if !x.is_finite() {
+                if x.is_nan() {
+                    *nan += 1;
+                } else if x.is_negative() {
+                    *ninf += 1;
+                } else {
+                    *pinf += 1;
+                }
+            } else {
+                *n += 1;
+                *sum_x = sum_x.add(&x)?;
+                *sum_x2 = sum_x2.add(&x.mul(&x)?)?;
+            }
+        }
         AggState::Regr(acc) => {
             // strict in both arguments
             if args[1].is_null() {
@@ -565,6 +586,23 @@ fn advance(a: &AggSpec, st: &mut AggState, args: &[Datum]) -> PgResult<()> {
 
 fn finalize(a: &AggSpec, st: &AggState) -> PgResult<Datum> {
     Ok(match st {
+        AggState::NumAccum { n, sum_x, sum_x2, nan, pinf, ninf } => {
+            use crate::adt::float::AccumFinal as A;
+            let AggFunc::NumericAccum(f) = a.func else { unreachable!() };
+            let total = n + nan + pinf + ninf;
+            let sample = matches!(f, A::VarSamp | A::StddevSamp);
+            if total == 0 || (sample && total <= 1) {
+                Datum::Null
+            } else if nan + pinf + ninf > 0 {
+                // NaN or infinite inputs make the result NaN
+                Datum::Numeric(Numeric::nan())
+            } else {
+                match crate::numeric::stddev_internal(*n, sum_x, sum_x2, matches!(f, A::VarPop | A::VarSamp), sample)? {
+                    Some(v) => Datum::Numeric(v),
+                    None => Datum::Null,
+                }
+            }
+        }
         AggState::FloatAccum(acc) => {
             let AggFunc::FloatAccum(f) = a.func else { unreachable!() };
             acc.finish(f).map(Datum::Float8).unwrap_or(Datum::Null)
@@ -1124,7 +1162,8 @@ fn arith(op: ArithOp, ty: &DataType, l: &Datum, r: &Datum) -> PgResult<Datum> {
             ArithOp::Div => a.div(&b)?,
             ArithOp::Mod => a.rem(&b)?,
             ArithOp::Pow => a.power(&b)?,
-        }));
+        }
+        .check_format()?));
     }
     if ty.is_integer() {
         let (a, b) = (l.as_i64().unwrap(), r.as_i64().unwrap());

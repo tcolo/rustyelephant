@@ -62,6 +62,10 @@ pub enum ScalarFunc {
     Dt(crate::datetime_ops::DtOp),
     /// int.c / int8.c functions (adt::int)
     Int(crate::adt::int::IntOp),
+    /// hash support functions (adt::hashfn)
+    Hash(crate::adt::hashfn::HashOp),
+    /// numeric.c functions (numeric::input)
+    Num(crate::numeric::NumOp),
     /// float.c functions (adt::float)
     Float(crate::adt::float::FloatOp),
     /// random(), random_normal(), random(min, max), setseed()
@@ -120,6 +124,9 @@ pub enum AggFunc {
     ArrayAgg,
     /// float8_accum aggregates over float4/float8 (avg, variance, stddev, ...)
     FloatAccum(crate::adt::float::AccumFinal),
+    /// numeric_accum / int*_accum aggregates over integer and numeric inputs
+    /// (variance and stddev variants)
+    NumericAccum(crate::adt::float::AccumFinal),
     /// float8_regr_accum aggregates (regr_*, covar_*, corr)
     Regr(crate::adt::float::RegrFinal),
 }

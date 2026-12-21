@@ -33,6 +33,12 @@ pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) 
     if let F::Int(op) = f {
         return crate::adt::int::call(op, &a, ty);
     }
+    if let F::Hash(op) = f {
+        return crate::adt::hashfn::call(op, &a);
+    }
+    if let F::Num(op) = f {
+        return crate::numeric::call_num(op, &a);
+    }
     if let F::Float(op) = f {
         // all float.c functions are strict
         if a.iter().any(|d| d.is_null()) {

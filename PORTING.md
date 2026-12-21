@@ -58,6 +58,8 @@ step.
 | `parser/parse_func.c`: `func_get_detail`, `func_match_argtypes`, `func_select_candidate`, `FuncNameAsType`, the error reports | `pgcat/parse_func.rs` | done; every scalar function call is resolved this way |
 | `parser/parse_expr.c`: `transformCaseExpr`'s result-type order | `analyze.rs` | done |
 | `utils/adt/numeric.c`: `numeric_power`, `numeric_sqrt`, `numeric_exp`, `numeric_ln`, `numeric_log`, `power_var`, `power_var_int`, `exp_var`, `ln_var`, `log_var`, `estimate_ln_dweight`, `sqrt_var` | `numeric/power.rs` | done |
+| `utils/adt/numeric.c`: `numeric_in` (`set_var_from_str`, `set_var_from_non_decimal_integer_str`), `make_result`'s format limits (weight, display scale 16383), `apply_typmod`'s report, `numeric_mul`'s scale rule, `numeric_scale`, `numeric_min_scale`, `numeric_trim_scale`, `numeric_div_trunc`, `numeric_gcd`/`lcm` (`gcd_var`), `width_bucket_numeric`, `numeric_inc`, and `numeric_accum`/`int*_accum` with `numeric_stddev_internal` (variance and stddev over integer and numeric inputs) | `numeric/input.rs`, `numeric/power.rs`, `exec.rs` | done; the representation is still rustyelephant's own (base 10^9), not NumericVar |
+| `common/hashfn.c` (`hash_bytes`, `hash_bytes_uint32`) and the hash support functions of `access/hash/hashfunc.c` and `numeric.c` (`hashint2/4/8`, `hashoid`, `hashfloat4/8`, `hashtext`, `hashname`, `hash_numeric`) | `adt/hashfn.rs` | done; values match PostgreSQL on little-endian machines |
 | `src/backend/catalog/system_functions.sql` and SQL-language `prosrc`: `RETURN` bodies and single-`SELECT` `BEGIN ATOMIC` bodies (`obj_description`, `col_description`, ...) | `pgcat/data.rs` (`sql_body`), inlined by the binder as `inline_function()` does | done except `ts_debug` (set-returning) |
 | `parse_coerce.c`: `coerce_type` node building, domains | | not yet |
 | fmgrtab: dispatch from `prosrc` to Rust implementations | `fmgr.rs` (about 160 entries plus the `has_*_privilege` family, each checked against pg_proc); operators by prosrc (`op_impl`); set-returning functions by prosrc; cast functions called by name | done: every called built-in goes through resolution and the table; only grammar constructs (`COALESCE`, `NULLIF`, `GREATEST`, `LEAST`, `CURRENT_DATE` and the other SQL value functions) and `pg_typeof` are built by hand |
@@ -106,9 +108,7 @@ step.
   The AST carries no source locations yet, so errors raised after parsing
   (bad literal input, unknown columns) have no error cursor; syntax and
   lexer errors do. `1..2` reports "." where PostgreSQL's scanner has a
-  ".." token. The statistics aggregates over integer and numeric inputs
-  (`stddev(int)` and friends, `numeric_accum` in `numeric.c`) are not
-  implemented yet.
+  ".." token. `to_char` for numbers (`formatting.c`) is not ported yet.
 
 ## Order and why
 

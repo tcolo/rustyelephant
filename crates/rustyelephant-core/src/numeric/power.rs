@@ -697,3 +697,32 @@ mod tests {
         assert_eq!(n("2").log(&n("10")).unwrap().to_string(), "3.3219280948873623");
     }
 }
+
+/// numeric_stddev_internal(): variance or standard deviation from the
+/// count, sum and sum of squares accumulated by numeric_accum (or the
+/// int2/int4/int8 accumulators, whose sums are integers)
+pub fn stddev_internal(n: i64, sum_x: &Numeric, sum_x2: &Numeric, variance: bool, sample: bool) -> PgResult<Option<Numeric>> {
+    if n == 0 || (sample && n <= 1) {
+        return Ok(None);
+    }
+    let vn = Var::int(n);
+    let vsum_x = Var::from_num(sum_x);
+    let vsum_x2 = Var::from_num(sum_x2);
+    let vnminus1 = sub_var(&vn, &Var::int(1));
+    // compute rscale for mul_var calls
+    let rscale = vsum_x.dscale * 2;
+    let sq = mul_var(&vsum_x, &vsum_x, rscale); // sumX * sumX
+    let nx2 = mul_var(&vn, &vsum_x2, rscale); // N * sumX2
+    let num = sub_var(&nx2, &sq); // N * sumX2 - sumX * sumX
+    if num.cmp(&Var::int(0)) != Ordering::Greater {
+        // watch out for roundoff error producing a negative numerator
+        return Ok(Some(Numeric::zero()));
+    }
+    let den = if sample { mul_var(&vn, &vnminus1, 0) } else { mul_var(&vn, &vn, 0) };
+    let num_n = num.clone().into_numeric();
+    let den_n = den.clone().into_numeric();
+    let rscale = num_n.select_div_scale(&den_n) as i32;
+    let var = div_var(&num, &den, rscale, true)?; // variance
+    let r = if variance { var } else { sqrt_var(&var, rscale)? }; // stddev
+    Ok(Some(r.into_numeric().check_format()?))
+}

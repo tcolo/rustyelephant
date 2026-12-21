@@ -1,0 +1,179 @@
+//! Port of Bob Jenkins' hash (hash_bytes, hash_bytes_uint32) from
+//! src/common/hashfn.c and of the hash support functions of
+//! src/backend/access/hash/hashfunc.c and numeric.c (hash_numeric)
+//! (PostgreSQL 19.0), so that hashint4(), hashtext(), hash_numeric() and
+//! the rest give PostgreSQL's values (on a little-endian machine).
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
+//! hashfn.c is based on lookup3.c by Bob Jenkins (public domain).
+
+use crate::error::PgResult;
+use crate::types::Datum;
+
+fn mix(a: &mut u32, b: &mut u32, c: &mut u32) {
+    *a = a.wrapping_sub(*c);
+    *a ^= c.rotate_left(4);
+    *c = c.wrapping_add(*b);
+    *b = b.wrapping_sub(*a);
+    *b ^= a.rotate_left(6);
+    *a = a.wrapping_add(*c);
+    *c = c.wrapping_sub(*b);
+    *c ^= b.rotate_left(8);
+    *b = b.wrapping_add(*a);
+    *a = a.wrapping_sub(*c);
+    *a ^= c.rotate_left(16);
+    *c = c.wrapping_add(*b);
+    *b = b.wrapping_sub(*a);
+    *b ^= a.rotate_left(19);
+    *a = a.wrapping_add(*c);
+    *c = c.wrapping_sub(*b);
+    *c ^= b.rotate_left(4);
+    *b = b.wrapping_add(*a);
+}
+
+fn finalize(a: &mut u32, b: &mut u32, c: &mut u32) {
+    *c ^= *b;
+    *c = c.wrapping_sub(b.rotate_left(14));
+    *a ^= *c;
+    *a = a.wrapping_sub(c.rotate_left(11));
+    *b ^= *a;
+    *b = b.wrapping_sub(a.rotate_left(25));
+    *c ^= *b;
+    *c = c.wrapping_sub(b.rotate_left(16));
+    *a ^= *c;
+    *a = a.wrapping_sub(c.rotate_left(4));
+    *b ^= *a;
+    *b = b.wrapping_sub(a.rotate_left(14));
+    *c ^= *b;
+    *c = c.wrapping_sub(b.rotate_left(24));
+}
+
+/// hash_bytes(): hash a variable-length key into a 32-bit value. The
+/// aligned and unaligned paths of the C code agree on a little-endian
+/// machine: bytes are read as little-endian words, a short tail padded
+/// with zero bytes.
+pub fn hash_bytes(k: &[u8]) -> u32 {
+    let len = k.len() as u32;
+    let init = 0x9e3779b9u32.wrapping_add(len).wrapping_add(3923095);
+    let (mut a, mut b, mut c) = (init, init, init);
+    let word = |s: &[u8]| -> u32 {
+        let mut w = [0u8; 4];
+        w[..s.len()].copy_from_slice(s);
+        u32::from_le_bytes(w)
+    };
+    let mut rest = k;
+    // handle most of the key
+    while rest.len() >= 12 {
+        a = a.wrapping_add(word(&rest[0..4]));
+        b = b.wrapping_add(word(&rest[4..8]));
+        c = c.wrapping_add(word(&rest[8..12]));
+        mix(&mut a, &mut b, &mut c);
+        rest = &rest[12..];
+    }
+    // handle the last 11 bytes
+    let n = rest.len();
+    if n > 8 {
+        c = c.wrapping_add(word(&rest[8..]) << 8);
+    }
+    if n > 4 {
+        b = b.wrapping_add(word(&rest[4..n.min(8)]));
+    }
+    if n > 0 {
+        a = a.wrapping_add(word(&rest[..n.min(4)]));
+    }
+    finalize(&mut a, &mut b, &mut c);
+    c
+}
+
+/// hash_bytes_uint32(): hash a single 32-bit value
+pub fn hash_uint32(k: u32) -> u32 {
+    let init = 0x9e3779b9u32.wrapping_add(4).wrapping_add(3923095);
+    let (mut a, mut b, mut c) = (init, init, init);
+    a = a.wrapping_add(k);
+    finalize(&mut a, &mut b, &mut c);
+    c
+}
+
+/// The hash support functions, by C name
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum HashOp {
+    /// hashint2, hashint4, hashoid, hashchar, hashbool: hash_uint32 of the
+    /// value widened to int32
+    Int32,
+    Int8,
+    Float4,
+    Float8,
+    /// hashtext, hashname, hashbpchar (deterministic collations)
+    Text,
+    Numeric,
+}
+
+/// Run a hash support function; results are int4, as in pg_proc
+pub fn call(op: HashOp, a: &[Datum]) -> PgResult<Datum> {
+    if a[0].is_null() {
+        return Ok(Datum::Null);
+    }
+    let h: u32 = match op {
+        HashOp::Int32 => match &a[0] {
+            Datum::Bool(v) => hash_uint32(*v as u32),
+            d => hash_uint32(d.as_i64().unwrap_or(0) as i32 as u32),
+        },
+        HashOp::Int8 => {
+            // hashint8: hash the low half xor the high half (complemented
+            // for negative values), so that values fitting int4 hash as
+            // hashint4 does
+            let val = a[0].as_i64().unwrap();
+            let lohalf = val as u32;
+            let hihalf = (val >> 32) as u32;
+            hash_uint32(lohalf ^ if val >= 0 { hihalf } else { !hihalf })
+        }
+        HashOp::Float4 | HashOp::Float8 => {
+            // hashfloat4 widens to float8 so that cross-type equal values
+            // hash alike; +0 and -0 hash as 0, and all NaNs alike
+            let key = a[0].as_f64().unwrap();
+            if key == 0.0 {
+                0
+            } else {
+                let key = if key.is_nan() { f64::NAN } else { key };
+                hash_bytes(&key.to_ne_bytes())
+            }
+        }
+        HashOp::Text => {
+            let s = a[0].to_text().unwrap_or_default();
+            // hashbpchar ignores trailing blanks
+            hash_bytes(s.as_bytes())
+        }
+        HashOp::Numeric => {
+            let n = a[0].as_numeric().unwrap();
+            // hash_numeric(): NaN and infinities hash as 0, zero as -1;
+            // otherwise the significant NBASE digits, xor the weight of the
+            // first one (the scale is not hashed: 1.0 = 1.00)
+            if !n.is_finite() {
+                0
+            } else if n.is_zero() {
+                u32::MAX
+            } else {
+                let (weight, _, _, digits) = n.to_nbase();
+                let mut bytes = Vec::with_capacity(digits.len() * 2);
+                for d in &digits {
+                    bytes.extend_from_slice(&d.to_ne_bytes());
+                }
+                hash_bytes(&bytes) ^ (weight as i32 as u32)
+            }
+        }
+    };
+    Ok(Datum::Int4(h as i32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashes_like_postgres() {
+        // values from PostgreSQL 19.0 (x86-64)
+        assert_eq!(hash_uint32(42) as i32, 1509752520);
+        assert_eq!(hash_bytes(b"abc") as i32, -785388649);
+    }
+}
