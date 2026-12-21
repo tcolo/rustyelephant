@@ -108,15 +108,32 @@ pub fn transform_expr(e: &Expr) -> PgResult<Node> {
             let d = Node::DistinctExpr { opno, args };
             Ok(if *negated { Node::BoolExpr { op: BoolOp::Not, args: vec![d] } } else { d })
         }
-        Expr::Between { expr, low, high, negated, .. } => {
-            // transformAExprBetween(): a >= b AND a <= c / a < b OR a > c
+        Expr::Between { expr, low, high, negated, symmetric, .. } => {
+            // transformAExprBetween(): a >= b AND a <= c / a < b OR a > c;
+            // SYMMETRIC adds the same with b and c swapped (OR / AND)
             let (o1, o2, bop) = if *negated { ("<", ">", BoolOp::Or) } else { (">=", "<=", BoolOp::And) };
-            let a1 = make_op(o1, Some(transform_expr(expr)?), transform_expr(low)?)?;
-            let a2 = make_op(o2, Some(transform_expr(expr)?), transform_expr(high)?)?;
-            let ctx = if *negated { "NOT BETWEEN" } else { "BETWEEN" };
-            Ok(Node::BoolExpr { op: bop, args: vec![coerce_to_boolean(a1, ctx)?, coerce_to_boolean(a2, ctx)?] })
+            let ctx = match (*negated, *symmetric) {
+                (false, false) => "BETWEEN",
+                (true, false) => "NOT BETWEEN",
+                (false, true) => "BETWEEN SYMMETRIC",
+                (true, true) => "NOT BETWEEN SYMMETRIC",
+            };
+            let pair = |lo: &Expr, hi: &Expr| -> PgResult<Node> {
+                let a1 = make_op(o1, Some(transform_expr(expr)?), transform_expr(lo)?)?;
+                let a2 = make_op(o2, Some(transform_expr(expr)?), transform_expr(hi)?)?;
+                Ok(Node::BoolExpr { op: bop, args: vec![coerce_to_boolean(a1, ctx)?, coerce_to_boolean(a2, ctx)?] })
+            };
+            let first = pair(low, high)?;
+            if !*symmetric {
+                return Ok(first);
+            }
+            let second = pair(high, low)?;
+            let outer = if *negated { BoolOp::And } else { BoolOp::Or };
+            Ok(Node::BoolExpr { op: outer, args: vec![first, second] })
         }
         Expr::InList { expr, list, negated, .. } => transform_in(expr, list, *negated),
+        // transformAExprOpAny() / transformAExprOpAll(): make_scalar_array_op()
+        Expr::AnyAll { op, left, right, all, .. } => make_scalar_array_op(op, !*all, transform_expr(left)?, transform_expr(right)?),
         Expr::Like { expr, pattern, case_insensitive, negated, .. } => {
             let op = match (case_insensitive, negated) {
                 (false, false) => "~~",

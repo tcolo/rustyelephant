@@ -80,13 +80,16 @@ pub struct Binder<'a> {
     /// arguments of the SQL-language functions being inlined ($n inside
     /// their bodies), innermost last
     inline_args: Vec<Vec<Typed>>,
+    /// for the call being built: the location of each argument that is an
+    /// unknown literal (coerce_type() reports its input errors there)
+    arg_lits: Vec<Option<usize>>,
 }
 
 type Typed = (BExpr, DataType);
 
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, session: &'a SessionInfo, param_hints: &[Option<DataType>]) -> Self {
-        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new() }
+        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), arg_lits: Vec::new() }
     }
 
     /// Final parameter types; unresolved ones default to text (as PG does
@@ -849,11 +852,18 @@ impl<'a> Binder<'a> {
                 let (l, r) = self.resolve_cmp(l, &lt, r, &rt, "=")?;
                 Ok((BExpr::IsDistinct { left: Box::new(l), right: Box::new(r), negated: *negated }, DataType::Bool))
             }
-            Expr::Between { expr, low, high, negated, .. } => {
-                // transformAExprBetween: a BETWEEN x AND y  =>  a >= x AND a <= y
-                let ge = Expr::BinaryOp { op: ">=".into(), left: expr.clone(), right: low.clone(), loc: Loc::NONE };
-                let le = Expr::BinaryOp { op: "<=".into(), left: expr.clone(), right: high.clone(), loc: Loc::NONE };
-                let both = Expr::BinaryOp { op: "and".into(), left: Box::new(ge), right: Box::new(le), loc: Loc::NONE };
+            Expr::Between { expr, low, high, negated, symmetric, .. } => {
+                // transformAExprBetween: a BETWEEN x AND y  =>  a >= x AND a <= y;
+                // SYMMETRIC: ... OR (a >= y AND a <= x)
+                let range = |lo: &Expr, hi: &Expr| {
+                    let ge = Expr::BinaryOp { op: ">=".into(), left: expr.clone(), right: Box::new(lo.clone()), loc: Loc::NONE };
+                    let le = Expr::BinaryOp { op: "<=".into(), left: expr.clone(), right: Box::new(hi.clone()), loc: Loc::NONE };
+                    Expr::BinaryOp { op: "and".into(), left: Box::new(ge), right: Box::new(le), loc: Loc::NONE }
+                };
+                let mut both = range(low, high);
+                if *symmetric {
+                    both = Expr::BinaryOp { op: "or".into(), left: Box::new(both), right: Box::new(range(high, low)), loc: Loc::NONE };
+                }
                 let (b, _) = self.bind_expr(&both)?;
                 Ok((if *negated { BExpr::Not(Box::new(b)) } else { b }, DataType::Bool))
             }
@@ -1257,7 +1267,12 @@ impl<'a> Binder<'a> {
                     let Some(rty) = DataType::from_oid(ro.result) else { return Err(Self::op_not_implemented(&ro)) };
                     Ok((BExpr::Func { func, args: vec![e], ty: rty.clone() }, rty))
                 }
-                _ => Err(Self::op_not_implemented(&ro)),
+                // any other built-in function of the operator (int4abs for
+                // @, dsqrt for |/ ...), called like the function itself
+                _ => match (crate::fmgr::lookup(ro.src).map(|b| b.func), DataType::from_oid(ro.result)) {
+                    (Some(crate::fmgr::Impl::Scalar(func)), Some(rty)) => Ok((BExpr::Func { func, args: vec![e], ty: rty.clone() }, rty)),
+                    _ => Err(Self::op_not_implemented(&ro)),
+                },
             };
         };
         let ro = self.lookup_op(opname, Some(&lt), &rt)?;
@@ -1575,6 +1590,7 @@ impl<'a> Binder<'a> {
         }
         let mut declared = m.true_typeids.clone();
         let expected = pgcat::parse_coerce::enforce_generic_type_consistency(&oids, &mut declared, m.proc.ret, false)?;
+        self.arg_lits = args.iter().map(|a| if matches!(a, Expr::Literal(Literal::String(_), _)) { a.location() } else { None }).collect();
         if let Some(r) = self.call_builtin(display, &oids, &m, &declared, expected, &mut bound)? {
             return Ok(r);
         }
@@ -1649,6 +1665,7 @@ impl<'a> Binder<'a> {
         // make_fn_arguments(): coerce to the declared types (polymorphic and
         // "any" parameters keep the argument's type)
         let mode = builtin.map(|b| b.args).unwrap_or(crate::fmgr::ArgMode::Declared);
+        let lits = std::mem::take(&mut self.arg_lits);
         let mut out: Vec<Typed> = Vec::new();
         for (i, (b, t)) in args.into_iter().enumerate() {
             let d = declared.get(i).copied().unwrap_or(0);
@@ -1670,7 +1687,8 @@ impl<'a> Binder<'a> {
                 None => return Err(func_not_implemented(display, oids, m)),
                 Some(want) if want.oid() != t.oid() => {
                     let want = if let DataType::Char(_) = want { DataType::Text } else { want };
-                    out.push((self.coerce(b, &t, &want, false)?, want));
+                    let lit = lits.get(i).copied().flatten();
+                    out.push((self.coerce(b, &t, &want, false).map_err(|e| if is_input_error(&e) { errpos(e, lit) } else { e })?, want));
                 }
                 Some(_) => out.push((b, t)),
             }

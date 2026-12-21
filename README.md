@@ -255,7 +255,9 @@ America/New_York, Asia/Kolkata and a numeric offset. The comparison is byte for 
 (`at character N` and psql's `LINE n:` lines) included; `scan.sql` covers the scanner (string
 continuation, E'' and U&'' escapes with UESCAPE, dollar quoting, identifier
 folding and truncation, operator splitting, numeric literals and their
-errors); `cursors.sql` covers
+errors); `grammar.sql` checks operator precedence and associativity by reading
+expressions back through `pg_get_expr`, and `statements.sql` the
+statement-level grammar and its syntax errors; `cursors.sql` covers
 where those cursors point (`LOOSE=1` strips them). The psycopg check (29 cases)
 covers parameters, binary results (including dates, timestamps and intervals), prepared statements, SQLSTATE-mapped
 exceptions and transaction status. The reflection check (29 cases) covers psycopg's
@@ -274,5 +276,6 @@ defaults, primary keys, indexes, unique constraints) plus an ORM round trip.
   - session-local temporary tables (`CREATE TEMP TABLE` creates an ordinary table that outlives the session)
   - set-returning functions nested inside select-list expressions, LATERAL
   - WITH/CTEs, window functions, views, sequences as standalone objects, COPY
+  - CREATE TABLE AS and SELECT INTO, SELECT DISTINCT ON, NATURAL joins, row constructors (`ROW(1, 2)`, `(1, 2)`), COMMIT/ROLLBACK AND CHAIN, ORDER BY USING with operators other than `<` and `>`, the `bit` type (so `B''`/`X''` constants)
   - password authentication
 - **Numeric details:** `sqrt`, `exp`, `ln` and `^` with numeric arguments compute in float8.

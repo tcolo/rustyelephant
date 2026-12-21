@@ -38,6 +38,11 @@ QUERIES = [
     "SELECT E'\\uD83D\\'",
     "SELECT 1 \\ 2",
     "SELECT 1 AS \"x\"\"y\", U&\"\\0041\"\"\"",
+    # unbalanced parentheses, which psql would hold back
+    "SELECT foo(",
+    "SELECT (1",
+    "SELECT (1));",
+    "CREATE TABLE p (a int",
 ]
 
 

@@ -269,6 +269,14 @@ pub fn keyword_category(w: &str) -> Option<KeywordCategory> {
     kwlist::KEYWORDS.binary_search_by(|(k, _, _)| (*k).cmp(w)).ok().map(|i| kwlist::KEYWORDS[i].1)
 }
 
+/// BareColLabel: an identifier, or a keyword marked BARE_LABEL in kwlist.h
+pub fn is_bare_label(w: &str) -> bool {
+    match kwlist::KEYWORDS.binary_search_by(|(k, _, _)| (*k).cmp(w)) {
+        Ok(i) => kwlist::KEYWORDS[i].2,
+        Err(_) => true,
+    }
+}
+
 /// ruleutils.c quote_identifier(): quote unless the name is a lower-case
 /// identifier that is not a keyword (unreserved keywords are fine)
 pub fn quote_identifier(ident: &str) -> String {

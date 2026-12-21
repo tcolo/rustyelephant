@@ -228,7 +228,7 @@ impl<'a> Parser<'a> {
     fn statement(&mut self) -> PgResult<Statement> {
         match self.peek() {
             Token::Word(w) => match w.as_str() {
-                "select" | "values" => Ok(Statement::Select(Box::new(self.select_stmt()?))),
+                "select" | "values" | "table" => Ok(Statement::Select(Box::new(self.select_stmt()?))),
                 "with" => Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "WITH queries are not implemented yet")),
                 "insert" => self.insert(),
                 "update" => self.update(),
@@ -284,6 +284,25 @@ impl<'a> Parser<'a> {
                     Ok(Statement::Release { name })
                 }
                 "set" => self.set(),
+                "reset" => {
+                    // VariableResetStmt: RESET var_name | RESET ALL (and the
+                    // multi-word names SET accepts)
+                    self.next();
+                    if self.eat_kw("all") {
+                        return Ok(Statement::Reset { name: None });
+                    }
+                    if self.is_kw("time") && self.is_kw_at(1, "zone") {
+                        self.next();
+                        self.next();
+                        return Ok(Statement::Reset { name: Some("timezone".into()) });
+                    }
+                    let mut name = self.label()?;
+                    while self.eat(&Token::Dot) {
+                        name.push('.');
+                        name.push_str(&self.label()?);
+                    }
+                    Ok(Statement::Reset { name: Some(name) })
+                }
                 "deallocate" => {
                     self.next();
                     self.eat_kw("prepare");
@@ -389,12 +408,13 @@ impl<'a> Parser<'a> {
         }
         let mut parts = Vec::new();
         loop {
-            match self.next() {
+            match self.peek().clone() {
                 Token::Word(w) => parts.push(w),
                 Token::QuotedIdent(s) | Token::String(s) => parts.push(s),
                 Token::Integer(s) | Token::Float(s) => parts.push(s),
                 _ => return Err(self.syntax_error()),
             }
+            self.next();
             if !self.eat(&Token::Comma) {
                 break;
             }
@@ -421,10 +441,35 @@ impl<'a> Parser<'a> {
             if_not_exists = true;
         }
         let name = self.qualified_name()?;
+        let ctas = || PgError::new(code::FEATURE_NOT_SUPPORTED, "CREATE TABLE AS is not implemented yet");
+        if self.is_kw("as") {
+            return Err(ctas());
+        }
+        // create_as_target: name (col, ...) AS ... -- a list of bare names
+        // is a CREATE TABLE AS column list, not column definitions
+        {
+            let mut k = 1;
+            while matches!(self.peek_at(k), Token::Word(_) | Token::QuotedIdent(_)) && matches!(self.peek_at(k + 1), Token::Comma | Token::RParen) {
+                k += 2;
+                if self.peek_at(k - 1) == &Token::RParen {
+                    if self.peek() == &Token::LParen {
+                        for _ in 0..k {
+                            self.next();
+                        }
+                        if self.is_kw("as") {
+                            return Err(ctas());
+                        }
+                        return Err(self.syntax_error());
+                    }
+                    break;
+                }
+            }
+        }
         self.expect(&Token::LParen)?;
         let mut columns = Vec::new();
         let mut constraints = Vec::new();
-        loop {
+        // OptTableElementList may be empty
+        while self.peek() != &Token::RParen {
             if self.is_kw("constraint") || self.is_kw("primary") || self.is_kw("unique") || self.is_kw("check") || self.is_kw("foreign") || self.is_kw("not") {
                 constraints.push(self.table_constraint()?);
             } else {
@@ -432,6 +477,9 @@ impl<'a> Parser<'a> {
             }
             if !self.eat(&Token::Comma) {
                 break;
+            }
+            if self.peek() == &Token::RParen {
+                return Err(self.syntax_error());
             }
         }
         self.expect(&Token::RParen)?;
@@ -861,6 +909,7 @@ impl<'a> Parser<'a> {
     fn insert(&mut self) -> PgResult<Statement> {
         self.expect_kw("insert")?;
         self.expect_kw("into")?;
+        let table_loc = self.loc();
         let table = self.qualified_name()?;
         let mut columns = Vec::new();
         if self.peek() == &Token::LParen && !self.is_kw_at(1, "select") && !self.is_kw_at(1, "values") {
@@ -871,7 +920,7 @@ impl<'a> Parser<'a> {
             InsertSource::DefaultValues
         } else if self.is_kw("values") && !self.looks_like_set_op_after_values() {
             self.next();
-            let mut rows = Vec::new();
+            let mut rows: Vec<Vec<Expr>> = Vec::new();
             loop {
                 self.expect(&Token::LParen)?;
                 let mut row = vec![self.insert_value()?];
@@ -879,6 +928,15 @@ impl<'a> Parser<'a> {
                     row.push(self.insert_value()?);
                 }
                 self.expect(&Token::RParen)?;
+                // transformValuesClause(): at exprLocation() of the sublist
+                if let Some(first) = rows.first()
+                    && row.len() != first.len()
+                {
+                    let at = row[0].location().map(|l| l + 1);
+                    let mut e = PgError::new(code::SYNTAX_ERROR, "VALUES lists must all be the same length");
+                    e.position = at;
+                    return Err(e);
+                }
                 rows.push(row);
                 if !self.eat(&Token::Comma) {
                     break;
@@ -892,7 +950,7 @@ impl<'a> Parser<'a> {
             return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "ON CONFLICT is not implemented yet"));
         }
         let returning = self.returning()?;
-        Ok(Statement::Insert(InsertStmt { table, columns, source, returning }))
+        Ok(Statement::Insert(InsertStmt { table, table_loc, columns, source, returning }))
     }
 
     fn looks_like_set_op_after_values(&self) -> bool {
@@ -909,6 +967,7 @@ impl<'a> Parser<'a> {
 
     fn update(&mut self) -> PgResult<Statement> {
         self.expect_kw("update")?;
+        let table_loc = self.loc();
         let table = self.qualified_name()?;
         let alias = self.opt_alias()?;
         self.expect_kw("set")?;
@@ -929,17 +988,18 @@ impl<'a> Parser<'a> {
         }
         let where_clause = if self.eat_kw("where") { Some(self.expr()?) } else { None };
         let returning = self.returning()?;
-        Ok(Statement::Update(UpdateStmt { table, alias, assignments, where_clause, returning }))
+        Ok(Statement::Update(UpdateStmt { table, table_loc, alias, assignments, where_clause, returning }))
     }
 
     fn delete(&mut self) -> PgResult<Statement> {
         self.expect_kw("delete")?;
         self.expect_kw("from")?;
+        let table_loc = self.loc();
         let table = self.qualified_name()?;
         let alias = self.opt_alias()?;
         let where_clause = if self.eat_kw("where") { Some(self.expr()?) } else { None };
         let returning = self.returning()?;
-        Ok(Statement::Delete(DeleteStmt { table, alias, where_clause, returning }))
+        Ok(Statement::Delete(DeleteStmt { table, table_loc, alias, where_clause, returning }))
     }
 
     // ------------------------------------------------------------------
@@ -987,9 +1047,19 @@ impl<'a> Parser<'a> {
             self.expect(&Token::RParen)?;
             return Ok(s);
         }
+        if self.eat_kw("table") {
+            // TABLE relation_expr: SELECT * FROM relation_expr
+            self.eat_kw("only");
+            let at = self.loc();
+            let name = self.qualified_name()?;
+            let mut s = empty_select();
+            s.targets = vec![SelectItem::Star(None)];
+            s.from = vec![FromItem::Table { name, alias: None, col_aliases: vec![], loc: at }];
+            return Ok(s);
+        }
         if self.eat_kw("values") {
             // VALUES (..), (..) as a SELECT: represented as UNION ALL of single rows
-            let mut rows = Vec::new();
+            let mut rows: Vec<Vec<Expr>> = Vec::new();
             loop {
                 self.expect(&Token::LParen)?;
                 let mut row = vec![self.expr()?];
@@ -997,6 +1067,14 @@ impl<'a> Parser<'a> {
                     row.push(self.expr()?);
                 }
                 self.expect(&Token::RParen)?;
+                // transformValuesClause(): at exprLocation() of the sublist
+                if let Some(first) = rows.first()
+                    && row.len() != first.len()
+                {
+                    let mut e = PgError::new(code::SYNTAX_ERROR, "VALUES lists must all be the same length");
+                    e.position = row[0].location().map(|l| l + 1);
+                    return Err(e);
+                }
                 rows.push(row);
                 if !self.eat(&Token::Comma) {
                     break;
@@ -1030,7 +1108,11 @@ impl<'a> Parser<'a> {
         if !self.is_kw("from") && self.peek() != &Token::Eof && self.peek() != &Token::Semicolon {
             s.targets = self.target_list()?;
         }
-        if self.is_kw("into") {
+        if self.eat_kw("into") {
+            // into_clause: INTO OptTempTableName
+            let _ = self.eat_kw("temporary") || self.eat_kw("temp") || self.eat_kw("unlogged");
+            self.eat_kw("table");
+            self.qualified_name()?;
             return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "SELECT INTO is not implemented yet"));
         }
         if self.eat_kw("from") {
@@ -1062,12 +1144,28 @@ impl<'a> Parser<'a> {
             let expr = self.expr()?;
             let desc = if self.eat_kw("desc") {
                 true
+            } else if self.eat_kw("using") {
+                // USING qual_all_Op: the type's btree < or > (others would
+                // need opfamily lookup)
+                match self.next() {
+                    Token::Op(o) if o == "<" => false,
+                    Token::Op(o) if o == ">" => true,
+                    Token::Op(o) => {
+                        return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("ORDER BY USING {o} is not implemented yet")));
+                    }
+                    _ => {
+                        self.i -= 1;
+                        return Err(self.syntax_error());
+                    }
+                }
             } else {
                 self.eat_kw("asc");
                 false
             };
             let mut nulls_first = None;
-            if self.eat_kw("nulls") {
+            // NULLS_LA: NULLS followed by FIRST or LAST
+            if self.is_kw("nulls") && (self.is_kw_at(1, "first") || self.is_kw_at(1, "last")) {
+                self.next();
                 if self.eat_kw("first") {
                     nulls_first = Some(true);
                 } else {
@@ -1132,12 +1230,21 @@ impl<'a> Parser<'a> {
             return Ok(SelectItem::Star(Some(t)));
         }
         let expr = self.expr()?;
+        // target_el: a_expr AS ColLabel | a_expr BareColLabel | a_expr
         let alias = if self.eat_kw("as") {
             Some(self.label()?)
-        } else if self.at_ident() {
-            Some(self.ident()?)
         } else {
-            None
+            match self.peek().clone() {
+                Token::QuotedIdent(s) => {
+                    self.next();
+                    Some(s)
+                }
+                Token::Word(w) if crate::pgcat::is_bare_label(&w) => {
+                    self.next();
+                    Some(w)
+                }
+                _ => None,
+            }
         };
         Ok(SelectItem::Expr { expr, alias })
     }
@@ -1164,6 +1271,17 @@ impl<'a> Parser<'a> {
                 self.expect_kw("join")?;
                 JoinKind::Cross
             } else if self.eat_kw("natural") {
+                // NATURAL join_type JOIN table_ref: no ON or USING may follow
+                if self.eat_kw("left") || self.eat_kw("right") || self.eat_kw("full") {
+                    self.eat_kw("outer");
+                } else {
+                    self.eat_kw("inner");
+                }
+                self.expect_kw("join")?;
+                self.from_primary()?;
+                if self.is_kw("on") || self.is_kw("using") {
+                    return Err(self.syntax_error());
+                }
                 return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "NATURAL JOIN is not implemented yet"));
             } else if self.eat_kw("join") {
                 JoinKind::Inner
@@ -1296,7 +1414,21 @@ impl<'a> Parser<'a> {
             if prec < min {
                 break;
             }
+            // %nonassoc levels: after a rule that ends in an a_expr (a < b,
+            // a IS DISTINCT FROM b, a BETWEEN b AND c, a LIKE b), an operator
+            // of the same level is a syntax error. The postfix forms (IS NULL,
+            // IS TRUE, ISNULL, IN (...)) leave no conflict, so they chain.
+            let ends_in_expr = match prec {
+                // a = ANY (...) ends in a parenthesis
+                Prec::Cmp => !(self.is_kw_at(1, "any") || self.is_kw_at(1, "some") || self.is_kw_at(1, "all")),
+                Prec::Is => self.is_kw("is") && (self.is_kw_at(1, "distinct") || (self.is_kw_at(1, "not") && self.is_kw_at(2, "distinct"))),
+                Prec::Like => !(self.is_kw("in") || (self.is_kw("not") && self.is_kw_at(1, "in"))),
+                _ => false,
+            };
             left = self.infix(left, prec, kind)?;
+            if ends_in_expr && matches!(self.infix_info(), Some((p, _)) if p == prec) {
+                return Err(self.syntax_error());
+            }
         }
         Ok(left)
     }
@@ -1324,7 +1456,6 @@ impl<'a> Parser<'a> {
                 "*" | "/" | "%" => Some((Prec::Mul, Infix::Bin)),
                 "^" => Some((Prec::Exp, Infix::Bin)),
                 "::" => Some((Prec::Cast, Infix::Cast)),
-                "~~" | "!~~" | "~~*" | "!~~*" => Some((Prec::Like, Infix::Bin)),
                 // single-character tokens without a rule, DOT_DOT,
                 // COLON_EQUALS and EQUALS_GREATER are not operators
                 ":" | ".." | ":=" | "=>" => None,
@@ -1424,11 +1555,15 @@ impl<'a> Parser<'a> {
             Infix::Special => {
                 let negated = self.eat_kw("not");
                 if self.eat_kw("between") {
-                    self.eat_kw("symmetric");
+                    // opt_asymmetric / SYMMETRIC
+                    let symmetric = self.eat_kw("symmetric");
+                    if !symmetric {
+                        self.eat_kw("asymmetric");
+                    }
                     let low = self.expr_prec(Prec::Like.next())?;
                     self.expect_kw("and")?;
                     let high = self.expr_prec(Prec::Like.next())?;
-                    Ok(Expr::Between { expr: Box::new(left), low: Box::new(low), high: Box::new(high), negated, loc: at })
+                    Ok(Expr::Between { expr: Box::new(left), low: Box::new(low), high: Box::new(high), negated, symmetric, loc: at })
                 } else if self.eat_kw("in") {
                     self.expect(&Token::LParen)?;
                     if self.is_kw("select") || self.is_kw("values") {
@@ -1473,10 +1608,12 @@ impl<'a> Parser<'a> {
 
     /// Right operand of a binary operator, including op ANY/ALL (...).
     fn binary_rhs(&mut self, left: Expr, op: String, prec: Prec, at: Loc) -> PgResult<Expr> {
-        if (self.is_kw("any") || self.is_kw("some") || self.is_kw("all")) && self.peek_at(1) == &Token::LParen {
+        // a_expr subquery_Op sub_type '(' ... ')': ANY, SOME and ALL are
+        // reserved, so the parenthesis must follow
+        if self.is_kw("any") || self.is_kw("some") || self.is_kw("all") {
             let all = self.is_kw("all");
             self.next();
-            self.next();
+            self.expect(&Token::LParen)?;
             if self.is_kw("select") || self.is_kw("values") {
                 let q = self.select_stmt()?;
                 self.expect(&Token::RParen)?;
@@ -1486,11 +1623,7 @@ impl<'a> Parser<'a> {
             self.expect(&Token::RParen)?;
             return Ok(Expr::AnyAll { op, left: Box::new(left), right: Box::new(right), all, loc: at });
         }
-        // comparisons are %nonassoc: a < b < c is an error
         let right = self.expr_prec(prec.next())?;
-        if prec == Prec::Cmp && matches!(self.infix_info(), Some((Prec::Cmp, _))) {
-            return Err(self.syntax_error());
-        }
         match op.as_str() {
             "~~" | "!~~" | "~~*" | "!~~*" => Ok(Expr::Like {
                 expr: Box::new(left),
@@ -1522,11 +1655,13 @@ impl<'a> Parser<'a> {
             let e = self.expr_prec(Prec::Unary)?;
             // fold -<numeric literal> into the literal, as gram.y doNegate() does
             if op == "-" {
+                // doNegate(): an already negative constant loses its sign
+                let neg = |s: &str| s.strip_prefix('-').map(str::to_string).unwrap_or_else(|| format!("-{s}"));
                 if let Expr::Literal(Literal::Integer(s), _) = &e {
-                    return Ok(Expr::Literal(Literal::Integer(format!("-{s}")), at));
+                    return Ok(Expr::Literal(Literal::Integer(neg(s)), at));
                 }
                 if let Expr::Literal(Literal::Float(s), _) = &e {
-                    return Ok(Expr::Literal(Literal::Float(format!("-{s}")), at));
+                    return Ok(Expr::Literal(Literal::Float(neg(s)), at));
                 }
             }
             return Ok(Expr::UnaryOp { op, expr: Box::new(e), loc: at });
@@ -1543,8 +1678,11 @@ impl<'a> Parser<'a> {
                 return Ok(Expr::UnaryOp { op, expr: Box::new(e), loc: at });
             }
         }
+        // c_expr: only a columnref, a PARAM and a parenthesized expression
+        // or subquery take subscripts (opt_indirection)
+        let paren = self.peek() == &Token::LParen;
         let e = self.primary()?;
-        self.subscripts(e)
+        if paren || matches!(e, Expr::ColumnRef(..) | Expr::Param(..)) { self.subscripts(e) } else { Ok(e) }
     }
 
     fn primary(&mut self) -> PgResult<Expr> {
@@ -1637,7 +1775,7 @@ impl<'a> Parser<'a> {
                 self.expect(&Token::RParen)?;
                 Ok(Expr::Cast { expr: Box::new(e), type_name, loc: at })
             }
-            "exists" => {
+            "exists" if self.peek_at(1) == &Token::LParen => {
                 self.next();
                 self.expect(&Token::LParen)?;
                 let q = self.select_stmt()?;
@@ -1768,7 +1906,16 @@ impl<'a> Parser<'a> {
             }
             // type_func_name_keyword: usable as function names
             "left" | "right" if self.peek_at(1) == &Token::LParen => self.column_or_func(),
-            _ if RESERVED.contains(&w) => Err(self.syntax_error()),
+            // columnref: ColId, which takes unreserved and col_name keywords;
+            // a type_func_name keyword can only start a function call
+            _ if crate::pgcat::keyword_category(w) == Some(crate::pgcat::KeywordCategory::TypeFuncName) => {
+                if self.peek_at(1) == &Token::LParen {
+                    return self.column_or_func();
+                }
+                self.next();
+                Err(self.syntax_error())
+            }
+            _ if crate::pgcat::keyword_category(w) == Some(crate::pgcat::KeywordCategory::Reserved) => Err(self.syntax_error()),
             _ => self.column_or_func(),
         }
     }
@@ -2046,7 +2193,7 @@ mod tests {
             "CASE WHEN a > 1 THEN 'big' ELSE 'small' END",
             "CASE a WHEN 1 THEN 2 END",
             "coalesce(a, b, 0)",
-            "ARRAY[1, 2][1]",
+            "(ARRAY[1, 2])[1]",
             "a = ANY (ARRAY[1, 2])",
             "'b' COLLATE \"C\"",
             "'2024-01-01'::timestamptz(3)",

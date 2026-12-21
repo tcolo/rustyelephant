@@ -278,6 +278,14 @@ impl Session {
         crate::datetime::Ctx { tz: self.tz.clone(), txn_start: self.txn.as_ref().map(|t| t.start).unwrap_or(now), stmt_start: now }
     }
 
+    /// The value RESET and SET ... TO DEFAULT restore (the server default)
+    fn default_setting(&self, name: &str) -> String {
+        if name == "timezone" {
+            return self.db.default_timezone.lock().unwrap().clone();
+        }
+        default_settings().get(name).cloned().unwrap_or_default()
+    }
+
     /// Apply a startup parameter sent by the client (e.g. TimeZone).
     pub fn set_startup_param(&mut self, name: &str, value: &str) {
         let _ = self.execute_stmt(&Statement::Set { name: name.to_string(), value: value.to_string() }, &[], &[]);
@@ -713,6 +721,24 @@ impl Session {
                     }
                 }
                 Ok(ExecResult::command("TRUNCATE TABLE"))
+            }
+            Statement::Reset { name } => {
+                let names: Vec<String> = match name {
+                    Some(n) => vec![n.to_lowercase()],
+                    None => default_settings().keys().cloned().chain(["timezone".to_string()]).collect(),
+                };
+                for n in names {
+                    if !self.settings.contains_key(&n) {
+                        return pg_err!(code::UNDEFINED_OBJECT, "unrecognized configuration parameter \"{n}\"");
+                    }
+                    let v = self.default_setting(&n);
+                    self.execute_stmt(&Statement::Set { name: n, value: v }, &[], &[])?;
+                }
+                Ok(ExecResult::command("RESET"))
+            }
+            Statement::Set { name, value } if value.eq_ignore_ascii_case("default") => {
+                let v = self.default_setting(&name.to_lowercase());
+                self.execute_stmt(&Statement::Set { name: name.clone(), value: v }, &[], &[])
             }
             Statement::Set { name, value } => {
                 let name = name.to_lowercase();
@@ -1207,7 +1233,8 @@ fn lookup<'c>(cat: &'c Catalog, name: &str) -> PgResult<&'c Table> {
 }
 
 fn insert(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, i: &InsertStmt, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
-    let t = lookup(cat, &i.table)?;
+    // setTargetTable(): at the relation
+    let t = lookup(cat, &i.table).map_err(|e| crate::analyze::errpos(e, i.table_loc.get()))?;
     let targets = insert_targets(t, &i.columns)?;
 
     // Build the source rows as (target index -> value or DEFAULT)
@@ -1356,7 +1383,8 @@ fn matching_rows(
 
 #[allow(clippy::too_many_arguments)]
 fn update(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, u: &UpdateStmt, params: &[Datum], param_types: &[Option<DataType>], ps: &Settings) -> PgResult<ExecResult> {
-    let t = lookup(cat, &u.table)?;
+    // setTargetTable(): at the relation
+    let t = lookup(cat, &u.table).map_err(|e| crate::analyze::errpos(e, u.table_loc.get()))?;
     let targets = matching_rows(storage, txn, cat, info, t, u.alias.as_deref(), &u.where_clause, params, param_types, ps)?;
     let mut b = Binder::new(cat, info, param_types);
     b.push_table_scope(t, u.alias.as_deref());
@@ -1431,7 +1459,8 @@ fn update(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, u
 
 #[allow(clippy::too_many_arguments)]
 fn delete(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, d: &DeleteStmt, params: &[Datum], param_types: &[Option<DataType>], ps: &Settings) -> PgResult<ExecResult> {
-    let t = lookup(cat, &d.table)?;
+    // setTargetTable(): at the relation
+    let t = lookup(cat, &d.table).map_err(|e| crate::analyze::errpos(e, d.table_loc.get()))?;
     let targets = matching_rows(storage, txn, cat, info, t, d.alias.as_deref(), &d.where_clause, params, param_types, ps)?;
     let mut deleted = Vec::new();
     for (key, row) in targets {

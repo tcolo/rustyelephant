@@ -23,6 +23,8 @@ pub enum Statement {
     RollbackTo { name: String },
     /// SET name = value / SET name TO value (accepted, mostly ignored)
     Set { name: String, value: String },
+    /// RESET name / RESET ALL (None)
+    Reset { name: Option<String> },
     /// SHOW name
     Show { name: String },
     /// CHECKPOINT
@@ -92,6 +94,8 @@ pub struct OrderItem {
 #[derive(Debug, Clone, PartialEq)]
 pub struct InsertStmt {
     pub table: String,
+    /// location of the target relation
+    pub table_loc: Loc,
     pub columns: Vec<String>,
     pub source: InsertSource,
     pub returning: Vec<SelectItem>,
@@ -107,6 +111,7 @@ pub enum InsertSource {
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpdateStmt {
     pub table: String,
+    pub table_loc: Loc,
     pub alias: Option<String>,
     pub assignments: Vec<(String, Expr)>,
     pub where_clause: Option<Expr>,
@@ -116,6 +121,7 @@ pub struct UpdateStmt {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeleteStmt {
     pub table: String,
+    pub table_loc: Loc,
     pub alias: Option<String>,
     pub where_clause: Option<Expr>,
     pub returning: Vec<SelectItem>,
@@ -264,9 +270,14 @@ impl Expr {
             Expr::IsDistinctFrom { left, right, negated, .. } => {
                 format!("({} IS {}DISTINCT FROM {})", left.to_sql(), if *negated { "NOT " } else { "" }, right.to_sql())
             }
-            Expr::Between { expr, low, high, negated, .. } => {
-                format!("({} {}BETWEEN {} AND {})", expr.to_sql(), if *negated { "NOT " } else { "" }, low.to_sql(), high.to_sql())
-            }
+            Expr::Between { expr, low, high, negated, symmetric, .. } => format!(
+                "({} {}BETWEEN {}{} AND {})",
+                expr.to_sql(),
+                if *negated { "NOT " } else { "" },
+                if *symmetric { "SYMMETRIC " } else { "" },
+                low.to_sql(),
+                high.to_sql()
+            ),
             Expr::InList { expr, list: l, negated, .. } => format!("({} {}IN ({}))", expr.to_sql(), if *negated { "NOT " } else { "" }, list(l)),
             Expr::Like { expr, pattern, case_insensitive, negated, .. } => format!(
                 "({} {}{} {})",
@@ -430,7 +441,7 @@ pub enum Expr {
     IsBool { expr: Box<Expr>, value: Option<bool>, negated: bool, loc: Loc },
     IsDistinctFrom { left: Box<Expr>, right: Box<Expr>, negated: bool, loc: Loc },
     /// `loc`: the BETWEEN keyword
-    Between { expr: Box<Expr>, low: Box<Expr>, high: Box<Expr>, negated: bool, loc: Loc },
+    Between { expr: Box<Expr>, low: Box<Expr>, high: Box<Expr>, negated: bool, symmetric: bool, loc: Loc },
     /// `loc`: the IN keyword
     InList { expr: Box<Expr>, list: Vec<Expr>, negated: bool, loc: Loc },
     InSubquery { expr: Box<Expr>, query: Box<SelectStmt>, negated: bool, loc: Loc },
