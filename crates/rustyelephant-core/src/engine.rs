@@ -296,6 +296,7 @@ impl Session {
     /// Multiple statements run in an implicit transaction block, like
     /// PostgreSQL; execution stops at the first error.
     pub fn execute_sql(&mut self, sql: &str) -> Vec<PgResult<ExecResult>> {
+        crate::scan::take_notices();
         let stmts = match crate::parser::parse(sql) {
             Ok(s) => s,
             Err(e) => {
@@ -303,13 +304,21 @@ impl Session {
                 return vec![Err(e)];
             }
         };
+        // notices from the scanner (identifier truncation) come first
+        let mut scan_notices: Vec<(&'static str, String)> = crate::scan::take_notices().into_iter().map(|n| ("NOTICE", n)).collect();
         let implicit = stmts.len() > 1 && self.txn.is_none();
         if implicit {
             self.txn = Some(TxnState::new(self.db.storage.begin(), true));
         }
         let mut out = Vec::new();
         for s in &stmts {
-            let r = self.execute_stmt(s, &[], &[]);
+            let mut r = self.execute_stmt(s, &[], &[]);
+            if let Ok(res) = &mut r
+                && !scan_notices.is_empty()
+            {
+                scan_notices.append(&mut res.notices);
+                res.notices = std::mem::take(&mut scan_notices);
+            }
             let failed = r.is_err();
             out.push(r);
             if failed {

@@ -372,6 +372,7 @@ pub fn type_by_oid(oid: u32) -> Option<DataType> {
 /// atttypmod as PostgreSQL encodes it.
 pub fn typmod_of(ty: &DataType) -> i32 {
     match ty {
+        DataType::Char(0) => -1,
         DataType::Varchar(Some(n)) | DataType::Char(n) => *n as i32 + 4,
         DataType::Numeric(Some((p, s))) => (((*p as i32) << 16) | (*s & 0xffff)) + 4,
         DataType::Time(Some(p)) | DataType::Timestamp(Some(p)) | DataType::TimestampTz(Some(p)) => *p as i32,
@@ -1307,8 +1308,8 @@ fn info_column(db: &str, schema: &str, table: &str, pos: usize, name: &str, ty: 
         }
     };
     let (char_len, octet_len) = match ty {
-        DataType::Varchar(Some(n)) | DataType::Char(n) => (i4(*n as i64), i4(*n as i64 * 4)),
-        DataType::Varchar(None) | DataType::Text => (null.clone(), i4(1073741824)),
+        DataType::Varchar(Some(n)) | DataType::Char(n) if *n > 0 => (i4(*n as i64), i4(*n as i64 * 4)),
+        DataType::Varchar(None) | DataType::Char(0) | DataType::Text => (null.clone(), i4(1073741824)),
         _ => (null.clone(), null.clone()),
     };
     let (prec, radix, scale) = match ty {

@@ -4,7 +4,7 @@
 
 use crate::ast::*;
 use crate::error::{PgError, PgResult, code};
-use crate::lexer::{Spanned, Token, tokenize};
+use crate::scan::{Scanned, Spanned, Token, tokenize};
 
 /// Reserved keywords (gram.y "reserved_keyword" plus a few col_name ones
 /// that would make bare aliases ambiguous).
@@ -19,12 +19,15 @@ const RESERVED: &[&str] = &[
 ];
 
 pub fn parse(sql: &str) -> PgResult<Vec<Statement>> {
-    let tokens = tokenize(sql)?;
-    let mut p = Parser::new(tokens, sql);
+    let mut p = Parser::new(tokenize(sql), sql);
     let mut stmts = Vec::new();
     loop {
         while p.eat(&Token::Semicolon) {}
         if p.peek() == &Token::Eof {
+            // a lexical error surfaces when the grammar reads its token
+            if let Some(e) = p.lex_err.take() {
+                return Err(e);
+            }
             break;
         }
         stmts.push(p.statement()?);
@@ -37,10 +40,9 @@ pub fn parse(sql: &str) -> PgResult<Vec<Statement>> {
 
 /// Parse a single expression (the body of a SQL-language built-in).
 pub fn parse_expr(s: &str) -> PgResult<Expr> {
-    let tokens = tokenize(s)?;
-    let mut p = Parser::new(tokens, s);
+    let mut p = Parser::new(tokenize(s), s);
     let e = p.expr()?;
-    if p.peek() != &Token::Eof {
+    if p.peek() != &Token::Eof || p.lex_err.is_some() {
         return Err(p.syntax_error());
     }
     Ok(e)
@@ -48,10 +50,9 @@ pub fn parse_expr(s: &str) -> PgResult<Expr> {
 
 /// Parse a type name written as text, as regtypein / to_regtype do.
 pub fn parse_type_name(s: &str) -> PgResult<TypeName> {
-    let tokens = tokenize(s)?;
-    let mut p = Parser::new(tokens, s);
+    let mut p = Parser::new(tokenize(s), s);
     let t = p.type_name()?;
-    if p.peek() != &Token::Eof {
+    if p.peek() != &Token::Eof || p.lex_err.is_some() {
         return Err(p.syntax_error());
     }
     Ok(t)
@@ -67,10 +68,13 @@ struct Parser<'a> {
     sql: &'a str,
     /// 0-based character offset of each token (scanbuf locations)
     cpos: Vec<i32>,
+    /// the scanner's error, raised when the parser reaches the final token
+    lex_err: Option<PgError>,
 }
 
 impl<'a> Parser<'a> {
-    fn new(toks: Vec<Spanned>, sql: &'a str) -> Self {
+    fn new(scanned: Scanned, sql: &'a str) -> Self {
+        let Scanned { toks, err: lex_err } = scanned;
         let mut cpos = Vec::with_capacity(toks.len());
         let (mut byte, mut chars) = (0usize, 0i32);
         for t in &toks {
@@ -81,7 +85,7 @@ impl<'a> Parser<'a> {
             }
             cpos.push(chars);
         }
-        Parser { toks, i: 0, sql, cpos }
+        Parser { toks, i: 0, sql, cpos, lex_err }
     }
 
     /// the location of the current token
@@ -150,13 +154,17 @@ impl<'a> Parser<'a> {
     /// "syntax error at or near "X"" / "at end of input", like the bison error.
     fn syntax_error(&self) -> PgError {
         let sp = &self.toks[self.i];
-        let charpos = self.sql[..sp.pos].chars().count() + 1;
+        if sp.tok == Token::Eof
+            && let Some(e) = &self.lex_err
+        {
+            return e.clone();
+        }
+        let charpos = crate::scan::char_position(self.sql, sp.pos);
         if sp.tok == Token::Eof {
             return PgError::new(code::SYNTAX_ERROR, "syntax error at end of input").with_position(charpos);
         }
-        let rest = &self.sql[sp.pos..];
-        let end = self.toks.get(self.i + 1).map(|t| t.pos - sp.pos).unwrap_or(rest.len());
-        let text = rest[..end].trim_end();
+        // base_yyerror(): the text of the token
+        let text = &self.sql[sp.pos..sp.end];
         PgError::new(code::SYNTAX_ERROR, format!("syntax error at or near \"{text}\"")).with_position(charpos)
     }
 
@@ -1317,7 +1325,9 @@ impl<'a> Parser<'a> {
                 "^" => Some((Prec::Exp, Infix::Bin)),
                 "::" => Some((Prec::Cast, Infix::Cast)),
                 "~~" | "!~~" | "~~*" | "!~~*" => Some((Prec::Like, Infix::Bin)),
-                ":" => None,
+                // single-character tokens without a rule, DOT_DOT,
+                // COLON_EQUALS and EQUALS_GREATER are not operators
+                ":" | ".." | ":=" | "=>" => None,
                 _ => Some((Prec::Other, Infix::Bin)),
             },
             Token::LBracket => None,
@@ -1524,7 +1534,10 @@ impl<'a> Parser<'a> {
         // a prefix operator other than + and - (gram.y "qual_Op a_expr
         // %prec Op"): the operand binds every tighter operator
         if let Token::Op(o) = self.peek() {
-            if !matches!(o.as_str(), "*" | "::" | ":" | "=") {
+            // only the generic Op token (not a self character or one of
+            // the special two-character tokens) is a prefix qual_Op
+            let special = matches!(o.as_str(), "::" | ".." | ":=" | "=>" | "<=" | ">=" | "<>");
+            if !special && !(o.len() == 1 && ",()[].;:+-*/%^<>=".contains(o.as_str())) {
                 let Token::Op(op) = self.next() else { unreachable!() };
                 let e = self.expr_prec(Prec::Other.next())?;
                 return Ok(Expr::UnaryOp { op, expr: Box::new(e), loc: at });
@@ -1550,6 +1563,8 @@ impl<'a> Parser<'a> {
                 self.next();
                 Ok(Expr::Literal(Literal::String(s), at))
             }
+            // BCONST/XCONST would make a bit-string constant
+            Token::BitString(_) => Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "bit string constants are not implemented yet").with_position(crate::scan::char_position(self.sql, self.toks[self.i].pos))),
             Token::Param(n) => {
                 self.next();
                 Ok(Expr::Param(n, at))
@@ -1635,6 +1650,13 @@ impl<'a> Parser<'a> {
                 // the NOT is an A_Expr over the sublink in gram.y
                 let _ = loc;
                 Ok(Expr::Exists { query, negated: true, loc: at })
+            }
+            // NCHAR 'x', as scan.l makes of N'x': ConstCharacter Sconst
+            "nchar" | "char" | "character" if matches!(self.peek_at(1), Token::String(_)) => {
+                self.next();
+                let Token::String(s) = self.next() else { unreachable!() };
+                let type_name = TypeName { name: "bpchar".into(), typmod: None, scale: None, loc: at };
+                Ok(Expr::Cast { expr: Box::new(Expr::Literal(Literal::String(s), self.loc_back(1))), type_name, loc: Loc::NONE })
             }
             // typed literal: int4 '42', text 'x', boolean 't' ...
             "int" | "int2" | "int4" | "int8" | "integer" | "smallint" | "bigint" | "text" | "boolean" | "bool"

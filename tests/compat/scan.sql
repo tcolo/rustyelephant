@@ -1,0 +1,73 @@
+-- the scanner (scan.l): literals, identifiers, operators, comments
+SELECT 'a' 'b';
+SELECT 'a'
+  'b';
+SELECT 'a' -- comment
+  'b';
+SELECT 'a' /* not here */
+  'b';
+SELECT E'tab\there', E'nl\nx', E'\\', E'\'', E'\x41\102', E'\u00e9\U0001F600', E'\v\f' = chr(11) || chr(12);
+SELECT E'a\qb', E'\x', E'\8';
+SELECT E'\uD83D\uDE00' = E'\U0001F600';
+SELECT E'\u00';
+SELECT E'\uD83Dx';
+SELECT E'\uDE00';
+SELECT E'\U00110000';
+SELECT E'\u0000';
+SELECT E'\xc3\x28';
+SELECT E'\000';
+SELECT E'\377';
+SELECT U&'d\0061t\+000061', U&'\0441\043B\043E\043D';
+SELECT U&'d!0061t\+000061' UESCAPE '!';
+SELECT U&'wrong: \db99';
+SELECT U&'wrong: \db99xy';
+SELECT U&'wrong: \db99\\';
+SELECT U&'wrong: \db99\0061';
+SELECT U&'wrong: \+00db99\+000061';
+SELECT U&'wrong: \+2FFFFF';
+SELECT U&'wrong: \061';
+SELECT U&'a' UESCAPE 'xy';
+SELECT U&'a' UESCAPE '+';
+SELECT U&'a' UESCAPE 1;
+SELECT U&"d\0061t\+000061" FROM (SELECT 1 AS data) s;
+SELECT U&"d!0061t" UESCAPE '!' FROM (SELECT 1 AS dat) s;
+SELECT 1 AS U&"";
+SELECT 1 AS "";
+SELECT u&a;
+SELECT $$dollar 'quoted'$$, $tag$a$$b$tag$, $a$x$$a$, $_1$y$_1$;
+SELECT $1x;
+SELECT $99999999999;
+SELECT $a;
+SELECT N'national', pg_typeof(N'x');
+SELECT 1 AS ÉCOLE, 2 AS "ÉCOLE", 3 AS straße, 4 AS a€b;
+SELECT 1 AS abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnop;
+SELECT 1 AS "ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOP";
+SELECT 1 AS ééééééééééééééééééééééééééééééééé;
+SELECT 1 AS a$b, 2 AS _x;
+SELECT 2 !=-1, 2<>-1, 2<=-1, 2>=+1, 2=-1, 3 *-1;
+SELECT 1 ~~ 'x';
+SELECT 1 @- 1;
+SELECT 1 ===================================================================== 1;
+SELECT 1 +/* c */ 2, 1 --
+ + 2;
+SELECT 1 /* nested /* comment */ still */ + 1;
+SELECT 1..2;
+SELECT 1 := 2;
+SELECT 1 => 2;
+SELECT 1 { 2;
+SELECT 0x1F, 0o17, 0b101, 1_000, 0x_1F, 1_000.5, .5, 5., 1e3, 1.5E-3;
+SELECT 0x;
+SELECT 0x_;
+SELECT 1_;
+SELECT 123abc;
+SELECT 1.5e;
+SELECT 1.5e+;
+SELECT 0x1Fg;
+SELECT 2147483647, 2147483648, 0x7FFFFFFF, 0x80000000, -2147483648;
+SELECT 'a'::text||'b';
+SELECT	1,
+	2;
+SELECT / 1;
+SELECT <= 1;
+SELECT ~ 1, !! 1;
+SELECT char 'abc', pg_typeof(char 'abc');

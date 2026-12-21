@@ -253,6 +253,8 @@ impl DataType {
             DataType::Text => "text".into(),
             DataType::Varchar(None) => "character varying".into(),
             DataType::Varchar(Some(n)) => format!("character varying({n})"),
+            // Char(0): bpchar without a length modifier
+            DataType::Char(0) => "character".into(),
             DataType::Char(n) => format!("character({n})"),
             DataType::Date => "date".into(),
             DataType::Time(None) => "time without time zone".into(),
@@ -364,7 +366,10 @@ impl DataType {
             },
             "text" => DataType::Text,
             "varchar" | "character varying" => DataType::Varchar(typmod),
-            "char" | "character" | "bpchar" => DataType::Char(typmod.unwrap_or(1)),
+            // "character" defaults to character(1); the bare type name
+            // bpchar has no length limit
+            "char" | "character" => DataType::Char(typmod.unwrap_or(1)),
+            "bpchar" => DataType::Char(typmod.unwrap_or(0)),
             "date" => DataType::Date,
             "time" | "time without time zone" => DataType::Time(check_prec(typmod)?),
             "timestamp" | "timestamp without time zone" => DataType::Timestamp(check_prec(typmod)?),
@@ -870,7 +875,7 @@ pub fn datum_from_text(s: &str, ty: &DataType) -> PgResult<Datum> {
         }
         DataType::Array(e) => array_in(s, e, &mut |v| datum_from_text(v, e))?,
         DataType::Varchar(n) => Datum::Text(check_length(s, *n, false)?),
-        DataType::Char(n) => Datum::Text(check_length(s, Some(*n), true)?),
+        DataType::Char(n) => Datum::Text(check_length(s, Some(*n).filter(|n| *n > 0), true)?),
     })
 }
 
@@ -932,7 +937,7 @@ pub fn cast_datum(d: Datum, from: &DataType, to: &DataType, explicit: bool) -> P
         let s = if matches!(from, DataType::Char(_)) { s.trim_end_matches(' ').to_string() } else { s };
         return match to {
             DataType::Varchar(Some(n)) if explicit => Ok(Datum::Text(s.chars().take(*n as usize).collect())),
-            DataType::Char(n) if explicit => {
+            DataType::Char(n) if explicit && *n > 0 => {
                 let mut t: String = s.chars().take(*n as usize).collect();
                 let l = t.chars().count();
                 t.extend(std::iter::repeat_n(' ', *n as usize - l));

@@ -1,7 +1,7 @@
 //! rustyelephant-core: a Rust port of the PostgreSQL query engine.
 //!
 //! Pipeline, mirroring PostgreSQL's backend:
-//!   lexer (scan.l) -> parser (gram.y) -> analyze (parser/analyze.c + a
+//!   scan (scan.l) -> parser (gram.y) -> analyze (parser/analyze.c + a
 //!   minimal planner) -> exec (executor/) over catalog (in-memory heap).
 
 pub mod adt;
@@ -15,7 +15,7 @@ pub mod error;
 pub mod exec;
 pub mod fmgr;
 pub mod funcs;
-pub mod lexer;
+pub mod scan;
 pub mod node_agg;
 pub mod nodes;
 pub mod numeric;

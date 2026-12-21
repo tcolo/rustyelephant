@@ -62,7 +62,7 @@ Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
 
 | Crate / module | PostgreSQL counterpart |
 |---|---|
-| `rustyelephant-core::lexer` | `src/backend/parser/scan.l` |
+| `rustyelephant-core::scan` | `src/backend/parser/scan.l` and the UESCAPE part of `parser.c` |
 | `rustyelephant-core::parser`, `ast` | `gram.y`, `nodes/parsenodes.h` |
 | `rustyelephant-core::analyze` | `parser/analyze.c`, `parse_expr.c`, `parse_coerce.c`, `parse_agg.c`, `parse_target.c` (plus a minimal planner) |
 | `rustyelephant-core::optimizer` | `optimizer/path/indxpath.c`, `joinpath.c` (index paths, parameterized joins; no costs yet), `commands/explain.c` |
@@ -219,6 +219,7 @@ cargo test                                  # unit tests, including storage (MVC
 tests/compat/run.sh                         # psql output vs. a real PostgreSQL
 python3 tests/driver/psycopg_check.py 5433 5440   # driver-level comparison
 python3 tests/driver/reflection_check.py 5433 5440 # catalog introspection through psycopg and SQLAlchemy
+python3 tests/driver/scan_check.py 5433 5440      # scanner errors psql cannot send as written
 python3 tests/storage/crash_and_concurrency.py target/release/rustyelephant-server
 ```
 
@@ -251,7 +252,10 @@ catalog and information_schema queries, arrays, reg* types and
 set-returning functions; `alter_savepoint.sql` covers ALTER TABLE (including
 psql's view of the result and its error messages) and savepoints; `datetime.sql` runs under UTC, Europe/Madrid,
 America/New_York, Asia/Kolkata and a numeric offset. The comparison is byte for byte, error cursors
-(`at character N` and psql's `LINE n:` lines) included; `cursors.sql` covers
+(`at character N` and psql's `LINE n:` lines) included; `scan.sql` covers the scanner (string
+continuation, E'' and U&'' escapes with UESCAPE, dollar quoting, identifier
+folding and truncation, operator splitting, numeric literals and their
+errors); `cursors.sql` covers
 where those cursors point (`LOOSE=1` strips them). The psycopg check (29 cases)
 covers parameters, binary results (including dates, timestamps and intervals), prepared statements, SQLSTATE-mapped
 exceptions and transaction status. The reflection check (29 cases) covers psycopg's
