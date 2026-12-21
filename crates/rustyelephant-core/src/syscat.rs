@@ -76,13 +76,9 @@ pub fn seq_name(t: &Table, col: &crate::catalog::Column) -> String {
     col.seq_name.clone().unwrap_or_else(|| format!("{}_{}_seq", t.name, col.name))
 }
 
-/// quote_ident(): quote unless lower-case identifier characters only
+/// quote_ident() / quote_identifier() (ruleutils.c)
 pub fn quote_ident(s: &str) -> String {
-    let plain = !s.is_empty()
-        && s.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
-        && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-        && !crate::parser::is_reserved_keyword(s);
-    if plain { s.to_string() } else { format!("\"{}\"", s.replace('"', "\"\"")) }
+    crate::pgcat::quote_identifier(s)
 }
 
 /// quote_literal(): backslashes force the E'' form
@@ -703,179 +699,12 @@ pub fn default_expr(tb: &Table, attnum: usize, pretty: bool) -> Option<String> {
         return None;
     }
     let e = c.default.as_ref()?;
-    Some(Deparser { pretty }.top(e, &c.ty))
-}
-
-/// get_const_expr(): how a constant of a type prints, with its label.
-fn const_out(text: &str, ty: &DataType) -> String {
-    let looks_numeric = text.starts_with(|c: char| c.is_ascii_digit());
-    match ty {
-        DataType::Int4 if looks_numeric => text.to_string(),
-        DataType::Bool => text.to_string(),
-        DataType::Numeric(_) if looks_numeric && text.contains(['.', 'e', 'E']) => text.to_string(),
-        DataType::Unknown => quote_literal(text),
-        _ => format!("{}::{}", quote_literal(text), format_type(ty.oid(), None)),
+    // cookDefault() and pg_get_expr(): the analyzed tree, deparsed
+    if let Ok(node) = crate::parse_expr::cook_default(e, &c.ty) {
+        return Some(crate::ruleutils::deparse_expression(&node, crate::ruleutils::pretty_flags(pretty), false));
     }
-}
-
-/// A small ruleutils.c: deparses a stored default with the types the
-/// analyzer gives its parts. Implicit casts show inside operator and
-/// function arguments; at the top the cast to the column type is hidden,
-/// and pretty mode parenthesizes an operator expression once per hidden
-/// cast. Pretty mode drops parentheses that operator precedence makes
-/// unnecessary.
-struct Deparser {
-    pretty: bool,
-}
-
-const SQL_VALUE_FUNCS: &[&str] =
-    &["current_date", "current_time", "current_timestamp", "localtime", "localtimestamp", "current_user", "session_user", "current_role", "current_catalog", "current_schema", "user"];
-
-/// The type the analyzer gives an expression on its own.
-fn type_of(e: &ast::Expr) -> Option<DataType> {
-    let cat = Catalog::new();
-    let sess = SessionInfo::default();
-    let mut b = crate::analyze::Binder::new(&cat, &sess, &[]);
-    b.push_empty_scope("DEFAULT expressions");
-    b.bind_scalar(e).ok().map(|(_, t)| t)
-}
-
-fn arith_op(op: &str) -> Option<bool> {
-    // Some(true): * / %, Some(false): + -
-    match op {
-        "*" | "/" | "%" => Some(true),
-        "+" | "-" => Some(false),
-        _ => None,
-    }
-}
-
-impl Deparser {
-    fn top(&self, e: &ast::Expr, col: &DataType) -> String {
-        use ast::{Expr as E, Literal as L};
-        match e {
-            // a literal is converted to the column type when the default is stored
-            E::Literal(L::String(s)) => match datum_from_text(s, col).ok().and_then(|d| d.to_text()) {
-                Some(txt) => const_out(&txt, &base(col)),
-                None => format!("{}::text", quote_literal(s)),
-            },
-            _ => {
-                let natural = type_of(e).unwrap_or(DataType::Unknown);
-                let inner = self.expr(e, None, true);
-                if !self.pretty || !matches!(e, E::BinaryOp { .. } | E::UnaryOp { .. }) {
-                    return inner;
-                }
-                let mut casts = 0;
-                if natural != DataType::Unknown && !base(&natural).same_base(col) {
-                    casts += 1;
-                }
-                if crate::syscat::typmod_of(col) >= 0 && natural != *col {
-                    casts += 1;
-                }
-                (0..casts).fold(inner, |s, _| format!("({s})"))
-            }
-        }
-    }
-
-    /// `want`: the type the parent coerces this argument to (shown as a
-    /// cast when it differs). `top`: no parent operator.
-    fn expr(&self, e: &ast::Expr, want: Option<&DataType>, top: bool) -> String {
-        use ast::{Expr as E, Literal as L};
-        let natural = || type_of(e).unwrap_or(DataType::Unknown);
-        let cast = |s: String, simple: bool, to: &DataType| -> String {
-            if self.pretty && simple { format!("{s}::{}", to.name()) } else { format!("({s})::{}", to.name()) }
-        };
-        match e {
-            E::Literal(L::String(s)) => {
-                // unknown literals take the wanted type directly
-                let ty = want.cloned().unwrap_or(DataType::Text);
-                let txt = datum_from_text(s, &ty).ok().and_then(|d| d.to_text()).unwrap_or_else(|| s.clone());
-                const_out(&txt, &base(&ty))
-            }
-            E::Literal(L::Null) => "NULL".into(),
-            E::Literal(L::Bool(v)) => if *v { "true" } else { "false" }.into(),
-            E::Literal(L::Integer(_)) | E::Literal(L::Float(_)) => {
-                let (txt, ty) = match e {
-                    E::Literal(L::Integer(i)) => (i.clone(), natural()),
-                    E::Literal(L::Float(f)) => (f.clone(), DataType::Numeric(None)),
-                    _ => unreachable!(),
-                };
-                let c = const_out(&txt, &ty);
-                match want {
-                    Some(w) if !base(w).same_base(&ty) => cast(c, true, &base(w)),
-                    _ => c,
-                }
-            }
-            E::ColumnRef(parts) => parts.iter().map(|p| quote_ident(p)).collect::<Vec<_>>().join("."),
-            E::Cast { expr, type_name } => {
-                let Ok(ty) = type_name.resolve() else { return self.expr(expr, None, top) };
-                match &**expr {
-                    E::Literal(L::String(_)) => self.expr(expr, Some(&ty), top),
-                    inner => {
-                        let simple = !matches!(inner, E::BinaryOp { .. } | E::UnaryOp { .. });
-                        cast(self.expr(inner, None, false), simple, &ty)
-                    }
-                }
-            }
-            E::Func { name, args, star, .. } => {
-                let n = name.strip_prefix("pg_catalog.").unwrap_or(name);
-                let s = if args.is_empty() && SQL_VALUE_FUNCS.contains(&n) {
-                    n.to_uppercase()
-                } else if *star {
-                    format!("{n}(*)")
-                } else {
-                    let a: Vec<String> = args.iter().map(|x| self.expr(x, None, true)).collect();
-                    format!("{n}({})", a.join(", "))
-                };
-                self.coerce(s, true, &natural(), want)
-            }
-            E::BinaryOp { op, left, right } => {
-                let lt = type_of(left).unwrap_or(DataType::Unknown);
-                let rt = type_of(right).unwrap_or(DataType::Unknown);
-                let operand = match op.as_str() {
-                    "||" => Some(DataType::Text),
-                    _ if lt.is_numeric() && rt.is_numeric() => Some(DataType::numeric_common(&lt, &rt)),
-                    _ if lt == DataType::Unknown && rt != DataType::Unknown => Some(rt.clone()),
-                    _ if rt == DataType::Unknown && lt != DataType::Unknown => Some(lt.clone()),
-                    _ => None,
-                };
-                let side = |x: &ast::Expr, first: bool| {
-                    let s = self.expr(x, operand.as_ref(), false);
-                    let child_op = matches!(x, E::BinaryOp { .. });
-                    if self.pretty && child_op {
-                        // isSimpleNode(): parentheses only where precedence needs them
-                        let E::BinaryOp { op: cop, .. } = x else { unreachable!() };
-                        let simple = match (arith_op(cop), arith_op(op)) {
-                            (Some(true), Some(false)) => true,
-                            (Some(c), Some(p)) if c == p => first,
-                            _ => false,
-                        };
-                        if simple { s } else { format!("({s})") }
-                    } else {
-                        s
-                    }
-                };
-                let body = format!("{} {} {}", side(left, true), op.to_uppercase(), side(right, false));
-                let s = if self.pretty { body } else { format!("({body})") };
-                let _ = top;
-                self.coerce(s, false, &natural(), want)
-            }
-            E::UnaryOp { op, expr } => {
-                let body = format!("{} {}", op.to_uppercase(), self.expr(expr, None, false));
-                if self.pretty { body } else { format!("({body})") }
-            }
-            _ => "NULL".into(),
-        }
-    }
-
-    /// An implicit cast inside an argument list is shown.
-    fn coerce(&self, s: String, simple: bool, natural: &DataType, want: Option<&DataType>) -> String {
-        match want {
-            Some(w) if *natural != DataType::Unknown && !base(w).same_base(natural) => {
-                if self.pretty && simple { format!("{s}::{}", base(w).name()) } else { format!("({s})::{}", base(w).name()) }
-            }
-            _ => s,
-        }
-    }
+    // not transformable (parse_expr.rs lacks the construct): the SQL text
+    Some(e.to_sql())
 }
 
 /// pretty-printing drops the parentheses around the whole expression
@@ -899,18 +728,6 @@ fn strip_outer_parens(s: &str) -> &str {
         return &s[1..s.len() - 1];
     }
     s
-}
-
-fn base(ty: &DataType) -> DataType {
-    match ty {
-        DataType::Varchar(_) => DataType::Varchar(None),
-        DataType::Char(_) => DataType::Char(1),
-        DataType::Numeric(_) => DataType::Numeric(None),
-        DataType::Time(_) => DataType::Time(None),
-        DataType::Timestamp(_) => DataType::Timestamp(None),
-        DataType::TimestampTz(_) => DataType::TimestampTz(None),
-        other => other.clone(),
-    }
 }
 
 // ----------------------------------------------------------------------
@@ -1997,12 +1814,7 @@ mod tests {
         assert_eq!(format_type(1700, Some(typmod_of(&DataType::Numeric(Some((8, 2)))))), "numeric(8,2)");
         assert_eq!(format_type(1184, Some(-1)), "timestamp with time zone");
         assert_eq!(format_type(1007, Some(-1)), "integer[]");
-        let d = Deparser { pretty: true };
-        let neg = ast::Expr::Literal(ast::Literal::Integer("-1".into()));
-        assert_eq!(d.top(&neg, &DataType::Int4), "'-1'::integer");
-        let s = ast::Expr::Literal(ast::Literal::String("abc".into()));
-        assert_eq!(d.top(&s, &DataType::Text), "'abc'::text");
-        assert_eq!(d.top(&s, &DataType::Varchar(Some(5))), "'abc'::character varying");
+
     }
 
     #[test]

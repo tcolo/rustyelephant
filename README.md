@@ -71,7 +71,8 @@ Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
 | `rustyelephant-core::types`, `numeric`, `funcs` | `utils/adt/*` (int, float, varlena, bool, numeric.c) |
 | `rustyelephant-core::pgcat` | built-in catalog contents generated from PostgreSQL 19.0's `src/include/catalog/*.dat` (`tools/gen_catalog.py`), and ports of the code that consults them: `pgcat::parse_coerce` ← `parser/parse_coerce.c`, `pgcat::parse_oper` ← `parser/parse_oper.c`, `pgcat::parse_func` ← `parser/parse_func.c`, `pgcat::namespace` ← `catalog/namespace.c` |
 | `rustyelephant-core::catalog` | system catalog metadata (stored in the catalog tree) |
-| `rustyelephant-core::syscat` | `pg_catalog` / `information_schema` relations, `utils/adt/regproc.c`, `format_type.c`, `ruleutils.c` (deparsing), `arrayfuncs.c` |
+| `rustyelephant-core::syscat` | `pg_catalog` / `information_schema` relations, `utils/adt/regproc.c`, `format_type.c`, `arrayfuncs.c` |
+| `rustyelephant-core::nodes`, `parse_expr`, `ruleutils` | `nodes/primnodes.h`, `parser/parse_expr.c` and the node builders of `parse_coerce.c`, `utils/adt/ruleutils.c` |
 | `rustyelephant-core::storage` | OrioleDB `src/btree`, `src/transam` (undo, CSN), `src/recovery` (WAL), `src/checkpoint` |
 | `rustyelephant-core::engine` | `tcop/postgres.c`, `tcop/utility.c`, `nodeModifyTable.c`, `access/transam/xact.c` |
 | `rustyelephant-server` | `libpq` backend protocol, via [pgwire](https://github.com/sunng87/pgwire) (MIT/Apache-2.0) |
@@ -197,7 +198,7 @@ PostgreSQL 19. Drivers and ORMs can introspect the database the same way.
   - `oid` and `regclass` / `regtype` / `regnamespace` / `regrole`, with name input and output
   - `name`, `"char"`, `pg_node_tree`, `int2vector`, `oidvector`
   - one-dimensional arrays: literals, `ARRAY[...]`, `ARRAY(subquery)`, subscripts, `op ANY/ALL (array)`, `||`, text and binary wire formats
-- **Functions:** `format_type`, `pg_get_expr`, `pg_get_indexdef`, `pg_get_constraintdef`, `pg_get_userbyid`, `pg_table_is_visible`, `pg_get_serial_sequence`, `to_regclass`, `current_schemas`, `quote_ident`, `array_to_string`, `array_upper`, `cardinality` and more. `pg_get_expr` deparses column defaults the way `ruleutils.c` does (`'-1'::integer`, `'x'::character varying`, `(1 + 2)`).
+- **Functions:** `format_type`, `pg_get_expr`, `pg_get_indexdef`, `pg_get_constraintdef`, `pg_get_userbyid`, `pg_table_is_visible`, `pg_get_serial_sequence`, `to_regclass`, `current_schemas`, `quote_ident`, `array_to_string`, `array_upper`, `cardinality` and more. `pg_get_expr` deparses column defaults with a port of `ruleutils.c`, from the expression tree that a port of parse analysis builds (`'-1'::integer`, `(1 + (2 * 3))` or `1 + 2 * 3` when pretty, `SUBSTRING(... FROM ...)`, `CASE` with its line breaks, `= ANY (ARRAY[...])`).
 - **Set-returning functions in FROM:** `generate_series` (integer, numeric and timestamp), `unnest`, `generate_subscripts`, `string_to_table`, `regexp_matches` and `regexp_split_to_table`, with `WITH ORDINALITY` and column aliases.
 - **Number formatting:** `to_char` for numeric, integer and float values and `to_number`, with every picture element (`9`, `0`, `.`, `D`, `,`, `G`, `S`, `MI`, `PL`, `SG`, `PR`, `L`, `RN`, `TH`, `V`, `EEEE`, `FM`, quoted text) and PostgreSQL's picture errors.
 - **Text functions:** `format()`, `string_to_array` / `string_to_table`, `translate`, `starts_with` and `^@`, `overlay`, `to_hex`/`to_bin`/`to_oct`, `unistr`, `parse_ident` and the rest of varlena.c's functions.
@@ -239,7 +240,8 @@ integer input, numeric literals and the int.c functions; `floats.sql` covers
 float input and output, arithmetic errors, the math and trig functions,
 the float aggregates and seeded `random()`; `numerics.sql` covers numeric
 input, typmods, the numeric functions, the integer and numeric statistics
-aggregates and the hash functions; `formatting.sql` runs the to_char/to_number
+aggregates and the hash functions; `ruleutils.sql` covers how pg_get_expr, information_schema and psql show column defaults;
+`formatting.sql` runs the to_char/to_number
 queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their

@@ -16,13 +16,16 @@ pub mod exec;
 pub mod fmgr;
 pub mod funcs;
 pub mod lexer;
+pub mod nodes;
 pub mod numeric;
 pub mod optimizer;
+pub mod parse_expr;
 pub mod parser;
 pub mod storage;
 pub mod syscat;
 pub mod pgcat;
 pub mod plan;
+pub mod ruleutils;
 pub mod types;
 
 pub use engine::{Database, ExecResult, Session, TxnEvent, TxnStatus};

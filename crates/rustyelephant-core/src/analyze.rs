@@ -525,7 +525,7 @@ impl<'a> Binder<'a> {
                 Ok(out)
             }
             SelectItem::Expr { expr, alias } => {
-                if let Expr::Func { name, args, star: false, distinct: false, filter: None, order_by } = expr {
+                if let Expr::Func { name, args, star: false, distinct: false, filter: None, order_by, .. } = expr {
                     let n = name.strip_prefix("pg_catalog.").unwrap_or(name);
                     if order_by.is_empty() && matches!(
                             n,
@@ -933,7 +933,7 @@ impl<'a> Binder<'a> {
                 };
                 Ok((BExpr::Case { whens: out, else_expr }, ty))
             }
-            Expr::Func { name, args, star, distinct, filter, order_by } => {
+            Expr::Func { name, args, star, distinct, filter, order_by, .. } => {
                 if !order_by.is_empty() {
                     let n = name.strip_prefix("pg_catalog.").unwrap_or(name);
                     let Some(agg) = agg_by_name(n, *star, args.len()) else {
@@ -1986,6 +1986,14 @@ fn find_in_entries(entries: &[RangeEntry], name: &str) -> PgResult<Option<(usize
         }
     }
     Ok(found)
+}
+
+/// make_const(): a literal's value and type
+pub fn literal_datum(l: &Literal) -> (Datum, DataType) {
+    match bind_literal(l) {
+        (BExpr::Const(d), t) => (d, t),
+        (_, t) => (Datum::Null, t),
+    }
 }
 
 fn bind_literal(l: &Literal) -> Typed {

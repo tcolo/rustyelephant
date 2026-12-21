@@ -287,8 +287,41 @@ impl Expr {
                 s.push_str(" END");
                 s
             }
-            Expr::Func { name, args, star, distinct, filter, order_by } => {
+            Expr::Func { name, args, star, distinct, filter, order_by, sql_syntax } => {
                 let bare = name.strip_prefix("pg_catalog.").unwrap_or(name);
+                // the grammar's own syntax, which parses back to the same call
+                if *sql_syntax {
+                    let a = |i: usize| format!("({})", args[i].to_sql());
+                    let word = |i: usize| match &args[i] {
+                        Expr::Literal(Literal::String(w)) => Some(w.clone()),
+                        _ => None,
+                    };
+                    let form = match (bare, args.len()) {
+                        ("timezone", 2) => Some(format!("({} AT TIME ZONE {})", a(1), a(0))),
+                        ("extract", 2) => word(0).map(|f| format!("EXTRACT({} FROM {})", quote_id(&f), a(1))),
+                        ("substring", 2) => Some(format!("SUBSTRING({} FROM {})", a(0), a(1))),
+                        ("substring", 3) => Some(format!("SUBSTRING({} FROM {} FOR {})", a(0), a(1), a(2))),
+                        ("position", 2) => Some(format!("POSITION({} IN {})", a(1), a(0))),
+                        ("overlay", 3) => Some(format!("OVERLAY({} PLACING {} FROM {})", a(0), a(1), a(2))),
+                        ("overlay", 4) => Some(format!("OVERLAY({} PLACING {} FROM {} FOR {})", a(0), a(1), a(2), a(3))),
+                        ("btrim" | "ltrim" | "rtrim", 1 | 2) => {
+                            let how = match bare {
+                                "btrim" => "BOTH",
+                                "ltrim" => "LEADING",
+                                _ => "TRAILING",
+                            };
+                            Some(if args.len() == 2 { format!("TRIM({how} {} FROM {})", a(1), a(0)) } else { format!("TRIM({how} FROM {})", a(0)) })
+                        }
+                        ("normalize", 1) => Some(format!("NORMALIZE({})", a(0))),
+                        ("normalize", 2) => word(1).map(|f| format!("NORMALIZE({}, {f})", a(0))),
+                        ("is_normalized", 1) => Some(format!("({} IS NORMALIZED)", a(0))),
+                        ("is_normalized", 2) => word(1).map(|f| format!("({} IS {f} NORMALIZED)", a(0))),
+                        _ => None,
+                    };
+                    if let Some(f) = form {
+                        return f;
+                    }
+                }
                 // SQL value functions are written without parentheses
                 if args.is_empty()
                     && !*star
@@ -373,7 +406,9 @@ pub enum Expr {
     Like { expr: Box<Expr>, pattern: Box<Expr>, case_insensitive: bool, negated: bool },
     Cast { expr: Box<Expr>, type_name: TypeName },
     Case { operand: Option<Box<Expr>>, whens: Vec<(Expr, Expr)>, else_expr: Option<Box<Expr>> },
-    Func { name: String, args: Vec<Expr>, star: bool, distinct: bool, filter: Option<Box<Expr>>, order_by: Vec<OrderItem> },
+    /// a function call; `sql_syntax`: written by the grammar for SQL
+    /// syntax such as SUBSTRING(... FROM ...) (COERCE_SQL_SYNTAX)
+    Func { name: String, args: Vec<Expr>, star: bool, distinct: bool, filter: Option<Box<Expr>>, order_by: Vec<OrderItem>, sql_syntax: bool },
     /// VARIADIC arg: the last argument of a call, passed as the variadic
     /// array itself
     Variadic(Box<Expr>),

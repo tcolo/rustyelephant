@@ -1,0 +1,150 @@
+//! The expression nodes of src/include/nodes/primnodes.h (PostgreSQL 19.0)
+//! that parse analysis produces for expressions rustyelephant stores and
+//! deparses, plus nodeFuncs.c's exprType() and exprTypmod().
+//!
+//! parse_expr.rs builds these trees the way transformExpr() does and
+//! ruleutils.rs prints them back. Query execution still runs on the
+//! binder's own plan nodes (plan.rs).
+
+use crate::pgcat;
+use crate::types::Datum;
+
+/// CoercionForm
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoercionForm {
+    ExplicitCall,
+    ExplicitCast,
+    ImplicitCast,
+    SqlSyntax,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoolOp {
+    And,
+    Or,
+    Not,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoolTestType {
+    IsTrue,
+    IsNotTrue,
+    IsFalse,
+    IsNotFalse,
+    IsUnknown,
+    IsNotUnknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MinMaxOp {
+    Greatest,
+    Least,
+}
+
+/// SQLValueFunctionOp
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SvfOp {
+    CurrentDate,
+    CurrentTime,
+    CurrentTimestamp,
+    Localtime,
+    Localtimestamp,
+    CurrentRole,
+    CurrentUser,
+    User,
+    SessionUser,
+    CurrentCatalog,
+    CurrentSchema,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Node {
+    Const { ty: u32, typmod: i32, value: Datum },
+    FuncExpr { funcid: u32, ret: u32, variadic: bool, format: CoercionForm, args: Vec<Node> },
+    OpExpr { opno: u32, ret: u32, args: Vec<Node> },
+    DistinctExpr { opno: u32, args: Vec<Node> },
+    NullIfExpr { opno: u32, ret: u32, args: Vec<Node> },
+    ScalarArrayOpExpr { opno: u32, use_or: bool, args: Vec<Node> },
+    BoolExpr { op: BoolOp, args: Vec<Node> },
+    RelabelType { arg: Box<Node>, ty: u32, typmod: i32, format: CoercionForm },
+    CoerceViaIO { arg: Box<Node>, ty: u32, format: CoercionForm },
+    ArrayCoerceExpr { arg: Box<Node>, elem: Box<Node>, ty: u32, typmod: i32, format: CoercionForm },
+    CollateExpr { arg: Box<Node>, collation: String },
+    CaseExpr { ty: u32, arg: Option<Box<Node>>, whens: Vec<(Node, Node)>, defresult: Box<Node> },
+    CaseTestExpr { ty: u32, typmod: i32 },
+    ArrayExpr { array_ty: u32, elem_ty: u32, elements: Vec<Node>, multidims: bool },
+    CoalesceExpr { ty: u32, args: Vec<Node> },
+    MinMaxExpr { ty: u32, op: MinMaxOp, args: Vec<Node> },
+    SqlValueFunction { op: SvfOp, ty: u32, typmod: i32 },
+    NullTest { arg: Box<Node>, is_null: bool },
+    BooleanTest { arg: Box<Node>, kind: BoolTestType },
+}
+
+/// exprType()
+pub fn expr_type(n: &Node) -> u32 {
+    match n {
+        Node::Const { ty, .. }
+        | Node::RelabelType { ty, .. }
+        | Node::CoerceViaIO { ty, .. }
+        | Node::ArrayCoerceExpr { ty, .. }
+        | Node::CaseExpr { ty, .. }
+        | Node::CaseTestExpr { ty, .. }
+        | Node::CoalesceExpr { ty, .. }
+        | Node::MinMaxExpr { ty, .. }
+        | Node::SqlValueFunction { ty, .. } => *ty,
+        Node::FuncExpr { ret, .. } | Node::OpExpr { ret, .. } | Node::NullIfExpr { ret, .. } => *ret,
+        Node::DistinctExpr { .. } | Node::ScalarArrayOpExpr { .. } | Node::BoolExpr { .. } | Node::NullTest { .. } | Node::BooleanTest { .. } => {
+            pgcat::BOOLOID
+        }
+        Node::CollateExpr { arg, .. } => expr_type(arg),
+        Node::ArrayExpr { array_ty, .. } => *array_ty,
+    }
+}
+
+/// exprIsLengthCoercion(): a length coercion function call (a cast
+/// function whose second argument is the int4 typmod); the typmod
+pub fn length_coercion_typmod(n: &Node) -> Option<i32> {
+    let Node::FuncExpr { format: CoercionForm::ExplicitCast | CoercionForm::ImplicitCast, args, .. } = n else { return None };
+    match args.get(1) {
+        Some(Node::Const { ty: 23, value: Datum::Int4(m), .. }) if args.len() >= 2 => Some(*m),
+        _ => None,
+    }
+}
+
+/// exprTypmod()
+pub fn expr_typmod(n: &Node) -> i32 {
+    match n {
+        Node::Const { typmod, .. } | Node::RelabelType { typmod, .. } | Node::ArrayCoerceExpr { typmod, .. } | Node::CaseTestExpr { typmod, .. } => *typmod,
+        Node::SqlValueFunction { typmod, ty, .. } => {
+            // only the time types carry the precision
+            if matches!(*ty, 1083 | 1266 | 1114 | 1184) { *typmod } else { -1 }
+        }
+        Node::FuncExpr { .. } => length_coercion_typmod(n).unwrap_or(-1),
+        Node::CollateExpr { arg, .. } => expr_typmod(arg),
+        Node::CaseExpr { ty, whens, defresult, .. } => {
+            // all results the same type and typmod
+            let t = expr_typmod(defresult);
+            if t < 0 || expr_type(defresult) != *ty {
+                return -1;
+            }
+            if whens.iter().all(|(_, r)| expr_type(r) == *ty && expr_typmod(r) == t) { t } else { -1 }
+        }
+        Node::CoalesceExpr { ty, args } | Node::MinMaxExpr { ty, args, .. } => {
+            let Some(first) = args.first() else { return -1 };
+            if expr_type(first) != *ty {
+                return -1;
+            }
+            let t = expr_typmod(first);
+            if t >= 0 && args.iter().all(|a| expr_type(a) == *ty && expr_typmod(a) == t) { t } else { -1 }
+        }
+        Node::NullIfExpr { args, .. } => args.first().map(expr_typmod).unwrap_or(-1),
+        Node::ArrayExpr { elements, multidims, array_ty, elem_ty } => {
+            // the elements agree on type and typmod
+            let Some(first) = elements.first() else { return -1 };
+            let t = expr_typmod(first);
+            let common = if *multidims { *array_ty } else { *elem_ty };
+            if t >= 0 && elements.iter().all(|e| expr_type(e) == common && expr_typmod(e) == t) { t } else { -1 }
+        }
+        _ => -1,
+    }
+}

@@ -6,6 +6,7 @@
 //! the PostgreSQL source file they come from (`parse_coerce`, ...).
 
 pub mod data;
+pub mod kwlist;
 pub mod namespace;
 pub mod parse_coerce;
 pub mod parse_func;
@@ -252,4 +253,27 @@ pub fn type_category_preferred(oid: u32) -> (char, bool) {
         Some(t) => (t.category, t.preferred),
         None => ('\0', false),
     }
+}
+
+/// Keyword categories (src/include/common/keywords.h)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeywordCategory {
+    Unreserved,
+    ColName,
+    TypeFuncName,
+    Reserved,
+}
+
+/// ScanKeywordLookup(): the category of a keyword (lower case)
+pub fn keyword_category(w: &str) -> Option<KeywordCategory> {
+    kwlist::KEYWORDS.binary_search_by(|(k, _, _)| (*k).cmp(w)).ok().map(|i| kwlist::KEYWORDS[i].1)
+}
+
+/// ruleutils.c quote_identifier(): quote unless the name is a lower-case
+/// identifier that is not a keyword (unreserved keywords are fine)
+pub fn quote_identifier(ident: &str) -> String {
+    let safe = ident.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && ident.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && !matches!(keyword_category(ident), Some(k) if k != KeywordCategory::Unreserved);
+    if safe { ident.to_string() } else { format!("\"{}\"", ident.replace('"', "\"\"")) }
 }

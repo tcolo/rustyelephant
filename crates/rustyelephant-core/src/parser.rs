@@ -605,7 +605,11 @@ impl<'a> Parser<'a> {
             if self.is_kw("check") || self.is_kw("references") || self.is_kw("generated") {
                 return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "CHECK, REFERENCES and generated columns are not implemented yet"));
             }
-            if self.eat_kw("not") {
+            // base_yylex() turns NOT before BETWEEN/IN/LIKE/ILIKE/SIMILAR
+            // into NOT_LA, which cannot start NOT NULL
+            let not_la = ["between", "in", "like", "ilike", "similar"].iter().any(|k| self.is_kw_at(1, k));
+            if self.is_kw("not") && !not_la {
+                self.next();
                 self.expect_kw("null")?;
                 col.not_null = true;
             } else if self.eat_kw("null") {
@@ -617,7 +621,7 @@ impl<'a> Parser<'a> {
             } else if self.eat_kw("unique") {
                 col.unique = true;
             } else if self.eat_kw("default") {
-                col.default = Some(self.expr_prec(Prec::Cmp)?);
+                col.default = Some(self.b_expr()?);
             } else {
                 break;
             }
@@ -1217,6 +1221,29 @@ impl<'a> Parser<'a> {
         self.expr_prec(Prec::Or)
     }
 
+    /// gram.y b_expr (column DEFAULT): no AND/OR/NOT, IS [NOT] NULL/TRUE,
+    /// IN, LIKE, BETWEEN, COLLATE or AT TIME ZONE at its top level, so a
+    /// following NOT NULL or COLLATE belongs to the column definition
+    fn b_expr(&mut self) -> PgResult<Expr> {
+        if self.is_kw("not") {
+            return Err(self.syntax_error());
+        }
+        let mut left = self.unary()?;
+        loop {
+            let Some((prec, kind)) = self.infix_info() else { break };
+            let allowed = match kind {
+                Infix::Or | Infix::And | Infix::Special | Infix::Collate | Infix::AtTimeZone => false,
+                Infix::Is => self.is_kw("is") && (self.is_kw_at(1, "distinct") || (self.is_kw_at(1, "not") && self.is_kw_at(2, "distinct"))),
+                _ => true,
+            };
+            if !allowed {
+                break;
+            }
+            left = self.infix(left, prec, kind)?;
+        }
+        Ok(left)
+    }
+
     fn expr_prec(&mut self, min: Prec) -> PgResult<Expr> {
         let mut left = if min <= Prec::Not && self.is_kw("not") && !self.is_kw_at(1, "exists") {
             self.next();
@@ -1310,7 +1337,7 @@ impl<'a> Parser<'a> {
                 self.next();
                 self.next();
                 let zone = self.expr_prec(Prec::At.next())?;
-                Ok(Expr::Func { name: "pg_catalog.timezone".into(), args: vec![zone, left], star: false, distinct: false, filter: None, order_by: vec![] })
+                Ok(Expr::Func { name: "pg_catalog.timezone".into(), args: vec![zone, left], star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: true })
             }
             Infix::Cast => {
                 self.next();
@@ -1381,7 +1408,7 @@ impl<'a> Parser<'a> {
                     if self.eat_kw("escape") {
                         args.push(self.expr_prec(Prec::Like.next())?);
                     }
-                    let right = sys_func("similar_to_escape", args);
+                    let right = sys_call("similar_to_escape", args);
                     Ok(Expr::BinaryOp { op: if negated { "!~" } else { "~" }.into(), left: Box::new(left), right: Box::new(right) })
                 } else {
                     let ci = if self.eat_kw("ilike") {
@@ -1394,7 +1421,7 @@ impl<'a> Parser<'a> {
                     // a LIKE b ESCAPE c: a ~~ like_escape(b, c)
                     if self.eat_kw("escape") {
                         let esc = self.expr_prec(Prec::Like.next())?;
-                        pattern = sys_func("like_escape", vec![pattern, esc]);
+                        pattern = sys_call("like_escape", vec![pattern, esc]);
                     }
                     Ok(Expr::Like { expr: Box::new(left), pattern: Box::new(pattern), case_insensitive: ci, negated })
                 }
@@ -1659,7 +1686,7 @@ impl<'a> Parser<'a> {
                 self.expect_kw("from")?;
                 let e = self.expr()?;
                 self.expect(&Token::RParen)?;
-                Ok(Expr::Func { name: "extract".into(), args: vec![Expr::Literal(Literal::String(field)), e], star: false, distinct: false, filter: None, order_by: vec![] })
+                Ok(sys_func("extract", vec![Expr::Literal(Literal::String(field)), e]))
             }
             "current_date" | "current_time" | "current_timestamp" | "localtime" | "localtimestamp" => {
                 self.next();
@@ -1669,7 +1696,7 @@ impl<'a> Parser<'a> {
                     self.next();
                     self.expect(&Token::RParen)?;
                 }
-                Ok(Expr::Func { name: w.to_string(), args: vec![], star: false, distinct: false, filter: None, order_by: vec![] })
+                Ok(Expr::Func { name: w.to_string(), args: vec![], star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false })
             }
             "current_user" | "session_user" | "user" | "current_catalog" | "current_schema" => {
                 self.next();
@@ -1678,7 +1705,7 @@ impl<'a> Parser<'a> {
                     self.next();
                     self.next();
                 }
-                Ok(Expr::Func { name: w.to_string(), args: vec![], star: false, distinct: false, filter: None, order_by: vec![] })
+                Ok(Expr::Func { name: w.to_string(), args: vec![], star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false })
             }
             // type_func_name_keyword: usable as function names
             "left" | "right" if self.peek_at(1) == &Token::LParen => self.column_or_func(),
@@ -1780,7 +1807,7 @@ impl<'a> Parser<'a> {
         if self.eat_op("*") {
             self.expect(&Token::RParen)?;
             let filter = self.opt_filter()?;
-            return Ok(Expr::Func { name, args: vec![], star: true, distinct: false, filter, order_by: vec![] });
+            return Ok(Expr::Func { name, args: vec![], star: true, distinct: false, filter, order_by: vec![], sql_syntax: false });
         }
         let distinct = self.eat_kw("distinct");
         if !distinct {
@@ -1812,7 +1839,7 @@ impl<'a> Parser<'a> {
         if self.is_kw("over") || self.is_kw("within") {
             return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "window functions are not implemented yet"));
         }
-        Ok(Expr::Func { name, args, star: false, distinct, filter, order_by })
+        Ok(Expr::Func { name, args, star: false, distinct, filter, order_by, sql_syntax: false })
     }
 
     /// filter_clause: FILTER (WHERE a_expr)
@@ -1966,6 +1993,14 @@ mod tests {
             "count(*) FILTER (WHERE a > 0)",
             "x AT TIME ZONE 'UTC'",
             "extract(year FROM d)",
+            "substring(s FROM 2 FOR 3)",
+            "substring(s FOR 3)",
+            "position('a' IN s)",
+            "overlay(s PLACING 'x' FROM 2)",
+            "trim(leading 'x' FROM s)",
+            "trim(s)",
+            "s IS NFC NORMALIZED",
+            "s LIKE 'a#%' ESCAPE '#'",
             "NOT (a OR b)",
             "-(a + 1)",
         ] {
@@ -2031,7 +2066,13 @@ mod tests {
 
 /// A call of a pg_catalog function written by the grammar (SystemFuncName)
 fn sys_func(name: &str, args: Vec<Expr>) -> Expr {
-    Expr::Func { name: format!("pg_catalog.{name}"), args, star: false, distinct: false, filter: None, order_by: vec![] }
+    Expr::Func { name: format!("pg_catalog.{name}"), args, star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: true }
+}
+
+/// A plain call of a pg_catalog function written by the grammar
+/// (COERCE_EXPLICIT_CALL: like_escape, similar_to_escape)
+fn sys_call(name: &str, args: Vec<Expr>) -> Expr {
+    Expr::Func { name: format!("pg_catalog.{name}"), args, star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false }
 }
 
 /// unicode_normal_form: NFC | NFD | NFKC | NFKD
