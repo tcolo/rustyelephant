@@ -27,6 +27,7 @@ pub mod storage;
 pub mod syscat;
 pub mod pgcat;
 pub mod plan;
+pub mod ri;
 pub mod ruleutils;
 pub mod types;
 

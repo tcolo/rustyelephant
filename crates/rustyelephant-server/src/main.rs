@@ -397,12 +397,18 @@ where
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
     for (severity, n) in notices {
-        let code = match (*severity, n.contains("no transaction")) {
+        let code = match (*severity, n.contains("no transaction") || n.contains("transaction blocks")) {
             ("WARNING", true) => "25P01",
             ("WARNING", false) => "25001",
             _ => "00000",
         };
-        let info = ErrorInfo::new(severity.to_string(), code.to_string(), n.clone());
+        // "message\u{1}detail": a notice with a DETAIL line
+        let (msg, detail) = match n.split_once('\u{1}') {
+            Some((m, d)) => (m.to_string(), Some(d.to_string())),
+            None => (n.clone(), None),
+        };
+        let mut info = ErrorInfo::new(severity.to_string(), code.to_string(), msg);
+        info.detail = detail;
         client.feed(PgWireBackendMessage::NoticeResponse(NoticeResponse::from(info))).await?;
     }
     Ok(())

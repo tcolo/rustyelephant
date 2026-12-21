@@ -103,6 +103,53 @@ impl ParseState for DefaultState {
     fn end_aggregate(&mut self) {}
 }
 
+/// A CHECK constraint's ParseState: the table's columns are Vars
+struct CheckState<'c> {
+    table: &'c str,
+    cols: &'c [(String, DataType)],
+}
+
+impl ParseState for CheckState<'_> {
+    fn column_ref(&mut self, parts: &[String]) -> PgResult<Node> {
+        let name = match parts {
+            [n] => n,
+            [q, n] if q == self.table => n,
+            _ => return Err(unsupported("a column reference")),
+        };
+        match self.cols.iter().position(|(c, _)| c == name) {
+            Some(i) => Ok(Node::Var { index: i, levels_up: 0, ty: self.cols[i].1.clone() }),
+            None => pg_err!(code::UNDEFINED_COLUMN, "column \"{name}\" does not exist"),
+        }
+    }
+    fn param_ref(&mut self, _n: usize) -> PgResult<Node> {
+        Err(unsupported("a parameter"))
+    }
+    fn coerce_param(&mut self, _index: usize, _target: &DataType) -> PgResult<Node> {
+        Err(unsupported("a parameter"))
+    }
+    fn input_literal(&mut self, s: &str, ty: &DataType) -> PgResult<Datum> {
+        crate::types::datum_from_text(s, ty)
+    }
+    fn fallback(&mut self, _e: &Expr) -> PgResult<Node> {
+        Err(unsupported("this expression"))
+    }
+    fn subquery(&mut self, _s: &ast::SelectStmt) -> PgResult<crate::plan::Query> {
+        Err(unsupported("a subquery"))
+    }
+    fn begin_aggregate(&mut self) -> PgResult<()> {
+        pg_err!(code::GROUPING_ERROR, "aggregate functions are not allowed in check constraints")
+    }
+    fn end_aggregate(&mut self) {}
+}
+
+/// The analyzed tree of a CHECK constraint (as conbin holds it)
+pub fn cook_check(e: &Expr, table: &str, cols: &[(String, DataType)]) -> PgResult<Node> {
+    let mut st = CheckState { table, cols };
+    let mut tx = Transformer { ps: &mut st };
+    let n = tx.transform_expr(e)?;
+    tx.coerce_to_boolean(n, "CHECK", None)
+}
+
 /// transformExpr() and the coercion builders, over a ParseState
 pub struct Transformer<'a> {
     pub ps: &'a mut dyn ParseState,

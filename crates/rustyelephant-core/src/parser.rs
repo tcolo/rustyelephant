@@ -250,7 +250,16 @@ impl<'a> Parser<'a> {
                     while self.eat(&Token::Comma) {
                         names.push(self.qualified_name()?);
                     }
-                    Ok(Statement::Truncate { names })
+                    // opt_restart_seqs, opt_drop_behavior
+                    if self.is_kw("continue") || self.is_kw("restart") {
+                        self.next();
+                        self.expect_kw("identity")?;
+                    }
+                    let cascade = self.eat_kw("cascade");
+                    if !cascade {
+                        self.eat_kw("restrict");
+                    }
+                    Ok(Statement::Truncate { names, cascade })
                 }
                 "begin" | "start" => {
                     self.next();
@@ -387,6 +396,25 @@ impl<'a> Parser<'a> {
 
     fn set(&mut self) -> PgResult<Statement> {
         self.expect_kw("set")?;
+        // ConstraintsSetStmt
+        if self.eat_kw("constraints") {
+            let names = if self.eat_kw("all") {
+                None
+            } else {
+                let mut v = vec![self.qualified_name()?];
+                while self.eat(&Token::Comma) {
+                    v.push(self.qualified_name()?);
+                }
+                Some(v)
+            };
+            let deferred = if self.eat_kw("deferred") {
+                true
+            } else {
+                self.expect_kw("immediate")?;
+                false
+            };
+            return Ok(Statement::SetConstraints { names, deferred });
+        }
         let _ = self.eat_kw("session") || self.eat_kw("local");
         if self.is_kw("time") && self.is_kw_at(1, "zone") {
             self.next();
@@ -504,20 +532,185 @@ impl<'a> Parser<'a> {
         let name = if self.eat_kw("constraint") { Some(self.ident()?) } else { None };
         if self.eat_kw("primary") {
             self.expect_kw("key")?;
-            return Ok(TableConstraint { name, primary: true, not_null: false, columns: self.paren_ident_list()? });
+            return Ok(TableConstraint { name, primary: true, not_null: false, columns: self.paren_ident_list()? , ..Default::default() });
         }
         if self.eat_kw("unique") {
-            return Ok(TableConstraint { name, primary: false, not_null: false, columns: self.paren_ident_list()? });
+            return Ok(TableConstraint { name, primary: false, not_null: false, columns: self.paren_ident_list()? , ..Default::default() });
         }
         if self.is_kw("not") && self.is_kw_at(1, "null") {
             self.next();
             self.next();
-            return Ok(TableConstraint { name, primary: false, not_null: true, columns: vec![self.ident()?] });
+            return Ok(TableConstraint { name, primary: false, not_null: true, columns: vec![self.ident()?] , ..Default::default() });
         }
-        if self.is_kw("check") || self.is_kw("foreign") || self.is_kw("exclude") {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "CHECK, FOREIGN KEY and EXCLUDE constraints are not implemented yet"));
+        if self.is_kw("check") {
+            let loc = self.loc();
+            self.next();
+            let mut tc = TableConstraint { name, loc, check: Some(self.paren_expr()?), ..Default::default() };
+            self.constraint_attrs(&mut tc)?;
+            return Ok(tc);
+        }
+        if self.is_kw("foreign") {
+            let loc = self.loc();
+            self.next();
+            self.expect_kw("key")?;
+            let columns = self.paren_ident_list()?;
+            self.expect_kw("references")?;
+            let fk = self.references_tail()?;
+            let mut tc = TableConstraint { name, loc, columns, fk: Some(fk), ..Default::default() };
+            self.constraint_attrs(&mut tc)?;
+            return Ok(tc);
+        }
+        if self.is_kw("exclude") {
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "EXCLUDE constraints are not implemented yet"));
         }
         Err(self.syntax_error())
+    }
+
+    fn paren_expr(&mut self) -> PgResult<Expr> {
+        self.expect(&Token::LParen)?;
+        let e = self.expr()?;
+        self.expect(&Token::RParen)?;
+        Ok(e)
+    }
+
+    /// REFERENCES qualified_name opt_column_list key_match key_actions
+    /// (after REFERENCES)
+    fn references_tail(&mut self) -> PgResult<ForeignKeyDef> {
+        let ref_table = self.qualified_name()?;
+        let ref_columns = if self.peek() == &Token::LParen { self.paren_ident_list()? } else { vec![] };
+        let mut fk = ForeignKeyDef { ref_table, ref_columns, match_full: false, on_delete: FkAction::NoAction, on_update: FkAction::NoAction, del_set_cols: None };
+        let match_at = self.loc();
+        if self.eat_kw("match") {
+            if self.eat_kw("full") {
+                fk.match_full = true;
+            } else if self.is_kw("partial") {
+                return Err(errpos_loc(PgError::new(code::FEATURE_NOT_SUPPORTED, "MATCH PARTIAL not yet implemented"), match_at));
+            } else {
+                self.expect_kw("simple")?;
+            }
+        }
+        let mut seen_del = false;
+        let mut seen_upd = false;
+        while self.is_kw("on") && (self.is_kw_at(1, "delete") || self.is_kw_at(1, "update")) {
+            let on_at = self.loc();
+            self.next();
+            let del = self.eat_kw("delete");
+            if !del {
+                self.next();
+            }
+            if (del && seen_del) || (!del && seen_upd) {
+                return Err(self.syntax_error());
+            }
+            let at = on_at;
+            let action = if self.eat_kw("no") {
+                self.expect_kw("action")?;
+                FkAction::NoAction
+            } else if self.eat_kw("restrict") {
+                FkAction::Restrict
+            } else if self.eat_kw("cascade") {
+                FkAction::Cascade
+            } else {
+                self.expect_kw("set")?;
+                let a = if self.eat_kw("null") {
+                    FkAction::SetNull
+                } else {
+                    self.expect_kw("default")?;
+                    FkAction::SetDefault
+                };
+                if self.peek() == &Token::LParen {
+                    let cols = self.paren_ident_list()?;
+                    if !del {
+                        let what = if a == FkAction::SetNull { "SET NULL" } else { "SET DEFAULT" };
+                        return Err(errpos_loc(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("a column list with {what} is only supported for ON DELETE actions")), at));
+                    }
+                    fk.del_set_cols = Some(cols);
+                }
+                a
+            };
+            if del {
+                fk.on_delete = action;
+                seen_del = true;
+            } else {
+                fk.on_update = action;
+                seen_upd = true;
+            }
+        }
+        Ok(fk)
+    }
+
+    /// ConstraintAttributeSpec and processCASbits(): [NOT] DEFERRABLE,
+    /// INITIALLY DEFERRED | IMMEDIATE, NOT VALID, NO INHERIT, [NOT] ENFORCED
+    fn constraint_attrs(&mut self, tc: &mut TableConstraint) -> PgResult<()> {
+        const NOT_DEF: u32 = 1;
+        const DEF: u32 = 2;
+        const INIT_IMM: u32 = 4;
+        const INIT_DEF: u32 = 8;
+        const NOT_VALID: u32 = 16;
+        const NO_INH: u32 = 32;
+        const NOT_ENF: u32 = 64;
+        const ENF: u32 = 128;
+        let start = self.loc();
+        let mut bits = 0u32;
+        loop {
+            let at = self.loc();
+            let b = if self.is_kw("not") && self.is_kw_at(1, "deferrable") {
+                NOT_DEF
+            } else if self.is_kw("deferrable") {
+                DEF
+            } else if self.is_kw("initially") && self.is_kw_at(1, "immediate") {
+                INIT_IMM
+            } else if self.is_kw("initially") && self.is_kw_at(1, "deferred") {
+                INIT_DEF
+            } else if self.is_kw("not") && self.is_kw_at(1, "valid") {
+                NOT_VALID
+            } else if self.is_kw("no") && self.is_kw_at(1, "inherit") {
+                NO_INH
+            } else if self.is_kw("not") && self.is_kw_at(1, "enforced") {
+                NOT_ENF
+            } else if self.is_kw("enforced") {
+                ENF
+            } else {
+                break;
+            };
+            self.next();
+            if b != DEF && b != ENF {
+                self.next();
+            }
+            let n = bits | b;
+            if n & (NOT_DEF | INIT_DEF) == (NOT_DEF | INIT_DEF) {
+                return Err(errpos_loc(PgError::new(code::SYNTAX_ERROR, "constraint declared INITIALLY DEFERRED must be DEFERRABLE"), at));
+            }
+            if n & (NOT_DEF | DEF) == (NOT_DEF | DEF) || n & (INIT_IMM | INIT_DEF) == (INIT_IMM | INIT_DEF) || n & (NOT_ENF | ENF) == (NOT_ENF | ENF) {
+                return Err(errpos_loc(PgError::new(code::SYNTAX_ERROR, "conflicting constraint properties"), at));
+            }
+            bits = n;
+        }
+        let fk = tc.fk.is_some();
+        let kind = if fk { "FOREIGN KEY" } else { "CHECK" };
+        let bad = |what: &str| Err(errpos_loc(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("{kind} constraints cannot be marked {what}")), start));
+        if bits & (DEF | INIT_DEF) != 0 {
+            if !fk {
+                return bad("DEFERRABLE");
+            }
+            tc.deferrable = true;
+        }
+        if bits & INIT_DEF != 0 {
+            tc.initially_deferred = true;
+        }
+        if bits & NOT_VALID != 0 {
+            tc.not_valid = true;
+        }
+        if bits & NO_INH != 0 {
+            if fk {
+                return bad("NO INHERIT");
+            }
+            tc.no_inherit = true;
+        }
+        if bits & NOT_ENF != 0 {
+            tc.enforced = false;
+            tc.not_valid = true;
+        }
+        Ok(())
     }
 
     /// ALTER TABLE / ALTER INDEX (gram.y AlterTableStmt, RenameStmt)
@@ -595,12 +788,15 @@ impl<'a> Parser<'a> {
                 if_exists = true;
             }
             let name = self.ident()?;
-            if self.eat_kw("cascade") {
-                // nothing else depends on columns or constraints here
-            } else {
+            let cascade = self.eat_kw("cascade");
+            if !cascade {
                 self.eat_kw("restrict");
             }
-            return Ok(if constraint { AlterAction::DropConstraint { name, if_exists } } else { AlterAction::DropColumn { name, if_exists } });
+            return Ok(if constraint { AlterAction::DropConstraint { name, if_exists, cascade } } else { AlterAction::DropColumn { name, if_exists, cascade } });
+        }
+        if self.eat_kw("validate") {
+            self.expect_kw("constraint")?;
+            return Ok(AlterAction::ValidateConstraint { name: self.ident()? });
         }
         if self.eat_kw("alter") {
             self.eat_kw("column");
@@ -676,7 +872,7 @@ impl<'a> Parser<'a> {
             }
             _ => {}
         }
-        let mut col = ColumnDef { name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial, pk_name: None, unique_name: None, seq_name: None, not_null_name: None };
+        let mut col = ColumnDef { name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial, pk_name: None, unique_name: None, seq_name: None, not_null_name: None, constraints: vec![] };
         // rustyelephant extension, used in stored definitions: the name of a
         // serial column's sequence after a rename
         if serial && self.is_kw("sequence") && self.is_kw_at(1, "name") {
@@ -684,6 +880,9 @@ impl<'a> Parser<'a> {
             self.next();
             col.seq_name = Some(self.ident()?);
         }
+        // the constraint before an attribute: 1 FOREIGN KEY, 2 CHECK, 3 other
+        let mut last_con = 0u8;
+        let (mut saw_def, mut saw_init, mut saw_enf) = (false, false, false);
         loop {
             let cname = if self.eat_kw("constraint") { Some(self.ident()?) } else { None };
             if cname.is_some() && self.is_kw("primary") {
@@ -695,9 +894,102 @@ impl<'a> Parser<'a> {
             if cname.is_some() && self.is_kw("not") {
                 col.not_null_name = cname.clone();
             }
-            if self.is_kw("check") || self.is_kw("references") || self.is_kw("generated") {
-                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "CHECK, REFERENCES and generated columns are not implemented yet"));
+            if self.is_kw("generated") {
+                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "generated columns are not implemented yet"));
             }
+            if self.is_kw("check") || self.is_kw("references") {
+                let loc = self.loc();
+                let mut tc = TableConstraint { name: cname.clone(), loc, ..Default::default() };
+                if self.eat_kw("check") {
+                    tc.check = Some(self.paren_expr()?);
+                    if self.is_kw("no") && self.is_kw_at(1, "inherit") {
+                        self.next();
+                        self.next();
+                        tc.no_inherit = true;
+                    }
+                } else {
+                    self.next();
+                    tc.columns = vec![col.name.clone()];
+                    tc.fk = Some(self.references_tail()?);
+                }
+                last_con = if tc.fk.is_some() { 1 } else { 2 };
+                saw_def = false;
+                saw_init = false;
+                saw_enf = false;
+                col.constraints.push(tc);
+                continue;
+            }
+            // ConstraintAttr after a column constraint (transformConstraintAttrs)
+            let attr = if self.is_kw("deferrable") {
+                Some(("DEFERRABLE", 1))
+            } else if self.is_kw("not") && self.is_kw_at(1, "deferrable") {
+                Some(("NOT DEFERRABLE", 2))
+            } else if self.is_kw("initially") && self.is_kw_at(1, "deferred") {
+                Some(("INITIALLY DEFERRED", 2))
+            } else if self.is_kw("initially") && self.is_kw_at(1, "immediate") {
+                Some(("INITIALLY IMMEDIATE", 2))
+            } else if self.is_kw("enforced") {
+                Some(("ENFORCED", 1))
+            } else if self.is_kw("not") && self.is_kw_at(1, "enforced") {
+                Some(("NOT ENFORCED", 2))
+            } else {
+                None
+            };
+            if let Some((what, ntok)) = attr {
+                let at = self.loc();
+                for _ in 0..ntok {
+                    self.next();
+                }
+                let err = |m: String| Err(errpos_loc(PgError::new(code::SYNTAX_ERROR, m), at));
+                let enforce = what.ends_with("ENFORCED");
+                let target = match (last_con, col.constraints.last_mut()) {
+                    (1, Some(tc)) => tc,
+                    (2, Some(tc)) if enforce => tc,
+                    _ => return err(format!("misplaced {what} clause")),
+                };
+                match what {
+                    "DEFERRABLE" | "NOT DEFERRABLE" => {
+                        if saw_def {
+                            return err("multiple DEFERRABLE/NOT DEFERRABLE clauses not allowed".into());
+                        }
+                        saw_def = true;
+                        target.deferrable = what == "DEFERRABLE";
+                        if !target.deferrable && saw_init && target.initially_deferred {
+                            return err("constraint declared INITIALLY DEFERRED must be DEFERRABLE".into());
+                        }
+                    }
+                    "INITIALLY DEFERRED" | "INITIALLY IMMEDIATE" => {
+                        if saw_init {
+                            return err("multiple INITIALLY IMMEDIATE/DEFERRED clauses not allowed".into());
+                        }
+                        saw_init = true;
+                        target.initially_deferred = what == "INITIALLY DEFERRED";
+                        if target.initially_deferred {
+                            if !saw_def {
+                                target.deferrable = true;
+                            } else if !target.deferrable {
+                                return err("constraint declared INITIALLY DEFERRED must be DEFERRABLE".into());
+                            }
+                        }
+                    }
+                    _ => {
+                        if saw_enf {
+                            return err("multiple ENFORCED/NOT ENFORCED clauses not allowed".into());
+                        }
+                        saw_enf = true;
+                        target.enforced = what == "ENFORCED";
+                        if !target.enforced {
+                            target.not_valid = true;
+                        }
+                    }
+                }
+                continue;
+            }
+            // any other constraint starts a new primary constraint
+            saw_def = false;
+            saw_init = false;
+            saw_enf = false;
+            last_con = 3;
             // base_yylex() turns NOT before BETWEEN/IN/LIKE/ILIKE/SIMILAR
             // into NOT_LA, which cannot start NOT NULL
             let not_la = ["between", "in", "like", "ilike", "similar"].iter().any(|k| self.is_kw_at(1, k));
@@ -922,8 +1214,11 @@ impl<'a> Parser<'a> {
         while self.eat(&Token::Comma) {
             names.push(self.qualified_name()?);
         }
-        let _ = self.eat_kw("cascade") || self.eat_kw("restrict");
-        Ok(Statement::DropTable { names, if_exists })
+        let cascade = self.eat_kw("cascade");
+        if !cascade {
+            self.eat_kw("restrict");
+        }
+        Ok(Statement::DropTable { names, if_exists, cascade })
     }
 
     fn insert(&mut self) -> PgResult<Statement> {

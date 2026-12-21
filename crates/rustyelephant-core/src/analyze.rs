@@ -1850,7 +1850,7 @@ pub fn contains_sublink(e: &Expr) -> bool {
 }
 
 /// Visit an expression tree, not descending into subqueries.
-fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+pub fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     f(e);
     match e {
         Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {

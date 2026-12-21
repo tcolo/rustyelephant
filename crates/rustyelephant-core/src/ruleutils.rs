@@ -24,7 +24,13 @@ pub fn pretty_flags(pretty: bool) -> u32 {
 
 /// deparse_expression_pretty() with no column context
 pub fn deparse_expression(n: &Node, pretty_flags: u32, showimplicit: bool) -> String {
-    let mut c = Ctx { buf: String::new(), flags: pretty_flags, indent: 0 };
+    deparse_expression_cols(n, pretty_flags, showimplicit, &[])
+}
+
+/// deparse_expression_pretty() with deparse_context_for() one relation:
+/// Vars print as its column names
+pub fn deparse_expression_cols(n: &Node, pretty_flags: u32, showimplicit: bool, cols: &[String]) -> String {
+    let mut c = Ctx { buf: String::new(), flags: pretty_flags, indent: 0, cols: cols.to_vec() };
     c.rule_expr(n, showimplicit);
     c.buf
 }
@@ -33,6 +39,7 @@ struct Ctx {
     buf: String,
     flags: u32,
     indent: i32,
+    cols: Vec<String>,
 }
 
 /// format_type_with_typemod()
@@ -246,7 +253,10 @@ impl Ctx {
             // get_parameter(); Vars need the range table, which deparsing a
             // column default never has
             Node::Param { index, .. } => self.buf.push_str(&format!("${}", index + 1)),
-            Node::Var { index, .. } => self.buf.push_str(&format!("?column{}?", index + 1)),
+            Node::Var { index, .. } => match self.cols.get(*index) {
+                Some(name) => self.buf.push_str(&quote_identifier(name)),
+                None => self.buf.push_str(&format!("?column{}?", index + 1)),
+            },
             Node::Bound { .. } | Node::SubLink { .. } | Node::RowCompare { .. } => self.buf.push_str("?"),
             // get_windowfunc_expr()
             Node::WindowFunc { name, args, .. } => {

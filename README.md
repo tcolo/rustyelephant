@@ -92,9 +92,18 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **Window functions:** `OVER (...)`, `OVER name` and the `WINDOW` clause (with PARTITION BY, ORDER BY, and windows built on other windows), ROWS, RANGE and GROUPS frames with offset PRECEDING/FOLLOWING and EXCLUDE CURRENT ROW / GROUP / TIES, row_number, rank, dense_rank, percent_rank, cume_dist, ntile, lag, lead, first_value, last_value and nth_value (with PostgreSQL 19's RESPECT/IGNORE NULLS), and every supported aggregate as a window aggregate (with FILTER). RANGE offsets use the btree `in_range` rules for integers, floats, numeric, date, time, timestamp, timestamptz and interval. Window functions work in grouped queries (`rank() over (order by sum(x))`), and give PostgreSQL's errors in every clause that forbids them.
 - **Functions:** about 45 built-ins, covering string, math and session functions plus `pg_typeof`.
 - **Types:** bool, int2/4/8, float4/8, **numeric** (arbitrary precision with PostgreSQL's scale rules, `select_div_scale`, NaN/±Infinity and `numeric(p,s)`), text, `varchar(n)` and `char(n)`, `bit(n)` and `bit varying(n)` (with `B''`/`X''` constants, the bitwise operators and functions), plus date/time types (below). Unknown-literal and parameter type resolution work as in PostgreSQL.
-- **DDL/DML:** CREATE TABLE (PRIMARY KEY, UNIQUE, NOT NULL, DEFAULT, serial, named constraints), CREATE TABLE AS and SELECT INTO, ALTER TABLE (see below), DROP and TRUNCATE, `CREATE [UNIQUE] INDEX` / `DROP INDEX` / `ALTER INDEX ... RENAME`. INSERT supports VALUES, SELECT and DEFAULT VALUES, and INSERT, UPDATE and DELETE all support RETURNING. Constraint errors carry PostgreSQL's messages and DETAIL lines.
+- **DDL/DML:** CREATE TABLE (PRIMARY KEY, UNIQUE, NOT NULL, CHECK, FOREIGN KEY / REFERENCES, DEFAULT, serial, named constraints), CREATE TABLE AS and SELECT INTO, ALTER TABLE (see below), DROP and TRUNCATE, `CREATE [UNIQUE] INDEX` / `DROP INDEX` / `ALTER INDEX ... RENAME`. INSERT supports VALUES, SELECT and DEFAULT VALUES, and INSERT, UPDATE and DELETE all support RETURNING. Constraint errors carry PostgreSQL's messages and DETAIL lines.
 - **Transactions:** BEGIN, COMMIT and ROLLBACK (with AND CHAIN) at repeatable read, `SAVEPOINT` / `RELEASE` / `ROLLBACK TO` (which also leaves the aborted state), the aborted-transaction state (25P02), and implicit transactions for multi-statement queries. Statements outside a block retry with a fresh snapshot after a conflict, which gives them read committed behavior. Also CHECKPOINT, DEALLOCATE and DISCARD.
 - **Protocol:** simple and extended query, text and binary formats (including binary numeric), typed or inferred parameters, NOTICE/WARNING messages, SQLSTATE plus detail, hint and the error position PostgreSQL reports, and SET/SHOW.
+
+## CHECK and FOREIGN KEY constraints
+
+- **CHECK:** column and table CHECK constraints, with PostgreSQL's generated names (`t_col_check`, `t_check`, then `1`, `2`, ... across the schema), NO INHERIT, NOT VALID and NOT ENFORCED. They are enforced on INSERT and UPDATE in name order after NOT NULL, and give PostgreSQL's errors for subqueries, aggregates, window functions and non-boolean expressions.
+- **FOREIGN KEY:** column `REFERENCES` and table `FOREIGN KEY (...) REFERENCES t [(...)]` constraints. They check the referenced table's primary key or matching unique constraint and the column types, and support MATCH SIMPLE / FULL and ON DELETE / ON UPDATE NO ACTION, RESTRICT, CASCADE, SET NULL and SET DEFAULT, with PostgreSQL 15's column lists for ON DELETE SET NULL / SET DEFAULT.
+- **How checks run:** as in ri_triggers.c, they fire at the end of each statement. Cascades recurse through other foreign keys, NO ACTION re-checks that the old key has really gone, and the integer and float families compare across their types. Errors come from inside the cascaded statement, with PostgreSQL's `SQL statement "UPDATE ONLY ..."` context.
+- **Deferral:** DEFERRABLE / INITIALLY DEFERRED foreign keys and `SET CONSTRAINTS ALL | names DEFERRED | IMMEDIATE`. Deferred checks run at COMMIT (or at statement end in autocommit), and savepoints roll back the checks queued after them.
+- **ALTER TABLE:** `ADD CHECK` / `ADD FOREIGN KEY` check the existing rows unless NOT VALID, and `VALIDATE CONSTRAINT` checks them later. `DROP` / `RENAME CONSTRAINT` work on these constraints. Renaming a table or column updates the CHECK expressions and the foreign keys of other tables. Dropping a column drops the constraints on it. DROP TABLE, DROP COLUMN and DROP CONSTRAINT refuse to break other tables' foreign keys without CASCADE, and with it drop them with PostgreSQL's notices. TRUNCATE requires the referencing tables too, or CASCADE.
+- **Catalogs:** `pg_constraint` (`contype` c and f with conkey, confkey, confrelid, the action and match codes, deferrability, validation and enforcement), `pg_get_constraintdef()`, psql's "Check constraints", "Foreign-key constraints" and "Referenced by" sections, and `information_schema.table_constraints`, `check_constraints`, `referential_constraints`, `key_column_usage` and `constraint_column_usage`. SQLAlchemy reflects them as it does from PostgreSQL.
 
 ## ALTER TABLE and savepoints
 
@@ -103,7 +112,7 @@ ALTER TABLE supports several subcommands per statement:
 - `DROP [COLUMN] [IF EXISTS]`
 - `ALTER [COLUMN] ... [SET DATA] TYPE ... [USING expr]`
 - `SET` / `DROP DEFAULT`, `SET` / `DROP NOT NULL`
-- `ADD [CONSTRAINT name] PRIMARY KEY | UNIQUE (...)`, `DROP CONSTRAINT [IF EXISTS]`
+- `ADD [CONSTRAINT name] PRIMARY KEY | UNIQUE (...) | CHECK (...) | FOREIGN KEY (...) REFERENCES ...` (NOT VALID), `VALIDATE CONSTRAINT`, `DROP CONSTRAINT [IF EXISTS] [CASCADE]`
 - `RENAME [COLUMN]`, `RENAME TO`, `RENAME CONSTRAINT`, and `ALTER TABLE IF EXISTS`
 
 Errors, notices and constraint names follow PostgreSQL 19, including named NOT NULL constraints (PostgreSQL 18+: `t_col_not_null` rows in `pg_constraint`, kept across renames, droppable and addable with `ADD CONSTRAINT name NOT NULL col`). For example, `column "x" of relation "t" contains null values`, `could not create unique index ...` with a `Key (...)=(...) is duplicated.` detail, and the `USING x::integer` hint.
@@ -117,7 +126,7 @@ How it works:
 
 Savepoints use the storage engine's undo marks (the same ones statement-level rollback uses). `ROLLBACK TO` undoes row changes and DDL: created tables, dropped indexes, ALTERs. SQLAlchemy needs savepoints to connect with psycopg, and its inspector and ORM now work.
 
-Not yet: CHECK and FOREIGN KEY constraints, `ALTER TABLE ... OWNER` / `SET (...)` / `ATTACH`, and undoing `SET` on rollback.
+Not yet: `ALTER TABLE ... OWNER` / `SET (...)` / `ATTACH`, and undoing `SET` on rollback.
 
 ## Query planning
 
@@ -244,7 +253,7 @@ the float aggregates and seeded `random()`; `numerics.sql` covers numeric
 input, typmods, the numeric functions, the integer and numeric statistics
 aggregates and the hash functions; `aggregates.sql` covers the aggregates, their NULL, NaN and infinity rules and the input
 order ordered aggregates impose; `ruleutils.sql` covers how pg_get_expr, information_schema and psql show column defaults;
-`windows.sql` covers the window functions, every frame mode and bound, RANGE offsets over each in_range type, IGNORE NULLS, window clauses and their errors; `formatting.sql` runs the to_char/to_number
+`constraints.sql` covers CHECK and FOREIGN KEY constraints: naming, enforcement, every referential action, MATCH FULL, deferral and SET CONSTRAINTS, ALTER TABLE, DROP/TRUNCATE dependencies, psql's \d and the catalogs; `windows.sql` covers the window functions, every frame mode and bound, RANGE offsets over each in_range type, IGNORE NULLS, window clauses and their errors; `formatting.sql` runs the to_char/to_number
 queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their
@@ -264,7 +273,8 @@ covers parameters, binary results (including dates, timestamps and intervals), p
 exceptions and transaction status. The reflection check (29 cases) covers psycopg's
 `TypeInfo` lookups, `reg*` and array parameters, binary arrays, hand-written
 catalog queries, and SQLAlchemy 2's inspector (tables, columns with
-defaults, primary keys, indexes, unique constraints) plus an ORM round trip. The window check runs window queries with bound
+defaults, primary keys, indexes, unique constraints) plus an ORM round trip. The constraint check compares SQLAlchemy's reflection of foreign keys and
+CHECK constraints. The window check runs window queries with bound
 frame offsets and lag defaults over the extended protocol, in text and binary.
 
 ## Known gaps (next milestones)
@@ -274,11 +284,12 @@ frame offsets and lag defaults over the extended protocol, in text and binary.
 - **Indexes:** btree on plain columns only. Not yet: expression, partial, INCLUDE or concurrent builds.
 - **Not implemented yet:**
   - types: timetz, multidimensional arrays and array slices, jsonb, bytea (`json` exists only as the result of `json_build_object` / `json_build_array`)
-  - CHECK and FOREIGN KEY constraints
+  - DEFERRABLE UNIQUE and PRIMARY KEY constraints, EXCLUDE constraints, temporal (PERIOD) foreign keys and `ALTER CONSTRAINT`
   - session-local temporary tables (`CREATE TEMP TABLE` creates an ordinary table that outlives the session)
   - set-returning functions nested inside select-list expressions, LATERAL
   - views, sequences as standalone objects, COPY; data-modifying statements in WITH, SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference)
   - record input, named composite types, and rows compared with subqueries
   - password authentication
+- **UPDATE and unique keys:** an UPDATE that changes several primary or unique keys succeeds whenever the result is unique (as the SQL standard says), while PostgreSQL checks each row as it goes and fails `UPDATE t SET id = id + 1` when the next key still exists.
 - **Sort order of ties:** rows that compare equal under ORDER BY or a window's sort come out in a stable order, while PostgreSQL's sort (quicksort, and radix sort for 40 or more integer keys in PostgreSQL 19) does not preserve their input order. Results agree whenever the sort keys decide the order; `row_number()` over tied rows can number them differently.
 - **Numeric details:** `sqrt`, `exp`, `ln` and `^` with numeric arguments compute in float8.

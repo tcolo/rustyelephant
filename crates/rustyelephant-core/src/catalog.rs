@@ -32,6 +32,37 @@ pub struct UniqueConstraint {
     pub primary: bool,
 }
 
+/// A CHECK constraint (pg_constraint contype 'c'); the expression is kept
+/// as written, with column references by name
+#[derive(Debug, Clone)]
+pub struct CheckConstraint {
+    pub name: String,
+    pub expr: ast::Expr,
+    pub no_inherit: bool,
+    pub not_valid: bool,
+    pub enforced: bool,
+}
+
+/// A FOREIGN KEY constraint (pg_constraint contype 'f')
+#[derive(Debug, Clone)]
+pub struct ForeignKey {
+    pub name: String,
+    /// referencing columns of this table
+    pub columns: Vec<usize>,
+    pub ref_table: String,
+    /// referenced columns, by name (the referenced table resolves them)
+    pub ref_columns: Vec<String>,
+    pub match_full: bool,
+    pub on_delete: ast::FkAction,
+    pub on_update: ast::FkAction,
+    /// ON DELETE SET NULL / SET DEFAULT (columns)
+    pub del_set_cols: Option<Vec<usize>>,
+    pub deferrable: bool,
+    pub deferred: bool,
+    pub not_valid: bool,
+    pub enforced: bool,
+}
+
 /// A secondary index: its own tree, keyed by the indexed columns followed
 /// by the table's primary key (as in OrioleDB), with empty payload.
 #[derive(Debug, Clone, PartialEq)]
@@ -54,6 +85,8 @@ pub struct Table {
     pub columns: Vec<Column>,
     pub unique: Vec<UniqueConstraint>,
     pub indexes: Vec<Index>,
+    pub checks: Vec<CheckConstraint>,
+    pub fkeys: Vec<ForeignKey>,
 }
 
 impl Table {
@@ -82,5 +115,18 @@ pub struct Catalog {
 impl Catalog {
     pub fn new() -> Self {
         Catalog { tables: BTreeMap::new() }
+    }
+
+    /// The foreign keys that reference a table: (referencing table, key)
+    pub fn referencing(&self, table: &str) -> Vec<(&Table, &ForeignKey)> {
+        let mut out = Vec::new();
+        for t in self.tables.values() {
+            for fk in &t.fkeys {
+                if fk.ref_table == table {
+                    out.push((t, fk));
+                }
+            }
+        }
+        out
     }
 }

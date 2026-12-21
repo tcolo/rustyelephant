@@ -11,13 +11,15 @@ pub enum Statement {
     /// CREATE TABLE name [(columns)] AS query [WITH [NO] DATA], and
     /// SELECT ... INTO name
     CreateTableAs { name: String, if_not_exists: bool, columns: Vec<String>, query: Box<SelectStmt>, with_data: bool, select_into: bool },
-    DropTable { names: Vec<String>, if_exists: bool },
+    DropTable { names: Vec<String>, if_exists: bool, cascade: bool },
+    /// SET CONSTRAINTS { ALL | name, ... } { DEFERRED | IMMEDIATE }
+    SetConstraints { names: Option<Vec<String>>, deferred: bool },
     CreateIndex(CreateIndexStmt),
     DropIndex { names: Vec<String>, if_exists: bool },
     AlterTable(AlterTableStmt),
     /// ALTER INDEX name RENAME TO new
     AlterIndexRename { name: String, to: String, if_exists: bool },
-    Truncate { names: Vec<String> },
+    Truncate { names: Vec<String>, cascade: bool },
     Begin,
     /// COMMIT / END [AND [NO] CHAIN]
     Commit { chain: bool },
@@ -297,6 +299,9 @@ pub struct ColumnDef {
     pub seq_name: Option<String>,
     /// CONSTRAINT name NOT NULL
     pub not_null_name: Option<String>,
+    /// column CHECK and REFERENCES constraints (their `columns` hold this
+    /// column for REFERENCES)
+    pub constraints: Vec<TableConstraint>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -307,6 +312,81 @@ pub struct TableConstraint {
     /// [CONSTRAINT name] NOT NULL column (table form, PostgreSQL 18+)
     pub not_null: bool,
     pub columns: Vec<String>,
+    /// CHECK (expr)
+    pub check: Option<Expr>,
+    /// FOREIGN KEY (columns) REFERENCES ...
+    pub fk: Option<ForeignKeyDef>,
+    pub deferrable: bool,
+    pub initially_deferred: bool,
+    pub not_valid: bool,
+    pub no_inherit: bool,
+    /// [NOT] ENFORCED (PostgreSQL 18+)
+    pub enforced: bool,
+    /// the constraint's first token
+    pub loc: Loc,
+}
+
+impl Default for TableConstraint {
+    fn default() -> Self {
+        TableConstraint {
+            name: None,
+            primary: false,
+            not_null: false,
+            columns: vec![],
+            check: None,
+            fk: None,
+            deferrable: false,
+            initially_deferred: false,
+            not_valid: false,
+            no_inherit: false,
+            enforced: true,
+            loc: Loc::NONE,
+        }
+    }
+}
+
+/// FKCONSTR_ACTION_*
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FkAction {
+    NoAction,
+    Restrict,
+    Cascade,
+    SetNull,
+    SetDefault,
+}
+
+impl FkAction {
+    pub fn sql(self) -> &'static str {
+        match self {
+            FkAction::NoAction => "NO ACTION",
+            FkAction::Restrict => "RESTRICT",
+            FkAction::Cascade => "CASCADE",
+            FkAction::SetNull => "SET NULL",
+            FkAction::SetDefault => "SET DEFAULT",
+        }
+    }
+    /// pg_constraint.confupdtype / confdeltype
+    pub fn code(self) -> char {
+        match self {
+            FkAction::NoAction => 'a',
+            FkAction::Restrict => 'r',
+            FkAction::Cascade => 'c',
+            FkAction::SetNull => 'n',
+            FkAction::SetDefault => 'd',
+        }
+    }
+}
+
+/// REFERENCES table [(columns)] [MATCH ...] [ON DELETE ...] [ON UPDATE ...]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForeignKeyDef {
+    pub ref_table: String,
+    pub ref_columns: Vec<String>,
+    pub match_full: bool,
+    pub on_delete: FkAction,
+    pub on_update: FkAction,
+    /// ON DELETE SET NULL / SET DEFAULT (columns)
+    pub del_set_cols: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -331,8 +411,9 @@ pub struct AlterTableStmt {
 pub enum AlterAction {
     AddColumn { col: ColumnDef, if_not_exists: bool },
     AddConstraint(TableConstraint),
-    DropColumn { name: String, if_exists: bool },
-    DropConstraint { name: String, if_exists: bool },
+    DropColumn { name: String, if_exists: bool, cascade: bool },
+    DropConstraint { name: String, if_exists: bool, cascade: bool },
+    ValidateConstraint { name: String },
     AlterType { column: String, type_name: TypeName, using: Option<Expr> },
     SetDefault { column: String, default: Option<Expr> },
     SetNotNull { column: String, not_null: bool },
@@ -626,6 +707,75 @@ pub enum Expr {
     AnyAllSubquery { op: String, left: Box<Expr>, query: Box<SelectStmt>, all: bool, loc: Loc },
     /// expr COLLATE name; `loc`: the COLLATE keyword
     Collate { expr: Box<Expr>, collation: String, loc: Loc },
+}
+
+impl Expr {
+    /// Visit the direct child expressions (not subqueries), mutably
+    pub fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
+        match self {
+            Expr::Literal(..) | Expr::ColumnRef(..) | Expr::Param(..) | Expr::Default | Expr::Exists { .. } | Expr::ScalarSubquery(..) | Expr::ArraySubquery(..) => {}
+            Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } | Expr::AnyAll { left, right, .. } => {
+                f(left);
+                f(right);
+            }
+            Expr::UnaryOp { expr, .. }
+            | Expr::IsNull { expr, .. }
+            | Expr::IsBool { expr, .. }
+            | Expr::Cast { expr, .. }
+            | Expr::Collate { expr, .. }
+            | Expr::InSubquery { expr, .. }
+            | Expr::Variadic(expr) => f(expr),
+            Expr::AnyAllSubquery { left, .. } => f(left),
+            Expr::Between { expr, low, high, .. } => {
+                f(expr);
+                f(low);
+                f(high);
+            }
+            Expr::InList { expr, list, .. } => {
+                f(expr);
+                list.iter_mut().for_each(f);
+            }
+            Expr::Like { expr, pattern, .. } => {
+                f(expr);
+                f(pattern);
+            }
+            Expr::Case { operand, whens, else_expr, .. } => {
+                if let Some(o) = operand {
+                    f(o);
+                }
+                for (w, t) in whens {
+                    f(w);
+                    f(t);
+                }
+                if let Some(e) = else_expr {
+                    f(e);
+                }
+            }
+            Expr::Func { args, filter, order_by, .. } => {
+                args.iter_mut().for_each(&mut *f);
+                if let Some(x) = filter {
+                    f(x);
+                }
+                for o in order_by {
+                    f(&mut o.expr);
+                }
+            }
+            Expr::Over { func, window, .. } => {
+                f(func);
+                if let Some(w) = window {
+                    w.partition_by.iter_mut().for_each(&mut *f);
+                    for o in w.order_by.iter_mut() {
+                        f(&mut o.expr);
+                    }
+                }
+            }
+            Expr::Array(items, _) | Expr::Row { items, .. } => items.iter_mut().for_each(f),
+            Expr::Subscript { expr, index } => {
+                f(expr);
+                f(index);
+            }
+        }
+    }
 }
 
 fn leftmost(a: Option<usize>, b: Option<usize>) -> Option<usize> {

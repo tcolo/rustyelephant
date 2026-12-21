@@ -47,6 +47,87 @@ pub fn pk_index_oid(t: &Table) -> u32 {
 pub fn seq_oid(t: &Table, attnum: usize) -> u32 {
     0x5000_0000 | ((t.oid << 6) | attnum as u32)
 }
+/// pg_constraint oids of CHECK and FOREIGN KEY constraints
+pub fn check_oid(t: &Table, k: usize) -> u32 {
+    0x2000_0000 | ((t.oid & 0x7F_FFFF) << 6) | k as u32
+}
+pub fn fkey_oid(t: &Table, k: usize) -> u32 {
+    0x2800_0000 | ((t.oid & 0x7F_FFFF) << 6) | k as u32
+}
+
+/// The CHECK expression as pg_get_constraintdef() prints it
+pub fn check_expr_sql(t: &Table, e: &ast::Expr, pretty: bool) -> String {
+    let cols: Vec<(String, DataType)> = t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect();
+    match crate::parse_expr::cook_check(e, &t.name, &cols) {
+        Ok(n) => {
+            let names: Vec<String> = cols.into_iter().map(|(n, _)| n).collect();
+            crate::ruleutils::deparse_expression_cols(&n, crate::ruleutils::pretty_flags(pretty), false, &names)
+        }
+        Err(_) => e.to_sql(),
+    }
+}
+
+/// pg_get_constraintdef() of a CHECK constraint (pg_get_constraintdef_worker)
+pub fn check_def(t: &Table, c: &crate::catalog::CheckConstraint, pretty: bool) -> String {
+    let mut s = format!("CHECK ({}){}", check_expr_sql(t, &c.expr, pretty), if c.no_inherit { " NO INHERIT" } else { "" });
+    if !c.enforced {
+        s.push_str(" NOT ENFORCED");
+    } else if c.not_valid {
+        s.push_str(" NOT VALID");
+    }
+    s
+}
+
+/// pg_get_constraintdef() of a FOREIGN KEY constraint
+pub fn fkey_def(t: &Table, f: &crate::catalog::ForeignKey) -> String {
+    use ast::FkAction;
+    let cols: Vec<String> = f.columns.iter().map(|&i| quote_ident(&t.columns[i].name)).collect();
+    let rcols: Vec<String> = f.ref_columns.iter().map(|c| quote_ident(c)).collect();
+    let mut s = format!("FOREIGN KEY ({}) REFERENCES {}({})", cols.join(", "), quote_ident(&f.ref_table), rcols.join(", "));
+    if f.match_full {
+        s.push_str(" MATCH FULL");
+    }
+    if f.on_update != FkAction::NoAction {
+        s.push_str(&format!(" ON UPDATE {}", f.on_update.sql()));
+    }
+    if f.on_delete != FkAction::NoAction {
+        s.push_str(&format!(" ON DELETE {}", f.on_delete.sql()));
+    }
+    if let Some(dc) = &f.del_set_cols {
+        let v: Vec<String> = dc.iter().map(|&i| quote_ident(&t.columns[i].name)).collect();
+        s.push_str(&format!(" ({})", v.join(", ")));
+    }
+    if f.deferrable {
+        s.push_str(" DEFERRABLE");
+    }
+    if f.deferred {
+        s.push_str(" INITIALLY DEFERRED");
+    }
+    if !f.enforced {
+        s.push_str(" NOT ENFORCED");
+    } else if f.not_valid {
+        s.push_str(" NOT VALID");
+    }
+    s
+}
+
+/// The column numbers a CHECK expression uses (pull_varattnos), ascending
+pub fn check_conkey(t: &Table, e: &ast::Expr) -> Vec<i64> {
+    let mut v: Vec<i64> = crate::ri::check_columns(t, e).iter().filter_map(|n| t.column_index(n)).map(|i| i as i64 + 1).collect();
+    v.sort();
+    v
+}
+
+/// The referenced table and the index that backs a foreign key's
+/// referenced columns
+fn fkey_target(cat: &Catalog, f: &crate::catalog::ForeignKey) -> Option<(u32, Vec<i64>, u32)> {
+    let p = cat.tables.get(&f.ref_table)?;
+    let cols: Vec<usize> = f.ref_columns.iter().map(|n| p.column_index(n)).collect::<Option<Vec<_>>>()?;
+    let set: std::collections::BTreeSet<usize> = cols.iter().copied().collect();
+    let index = table_indexes(p).into_iter().find(|ix| ix.unique && ix.columns.iter().copied().collect::<std::collections::BTreeSet<_>>() == set).map(|ix| ix.oid).unwrap_or(0);
+    Some((p.oid, cols.iter().map(|&c| c as i64 + 1).collect(), index))
+}
+
 pub fn constraint_oid(index_oid: u32) -> u32 {
     0x6000_0000 | (index_oid & 0x1FFF_FFFF)
 }
@@ -202,6 +283,9 @@ static RELS: &[RelDef] = &[
     rel!(IS, "tables", 13533, 'v', "table_catalog name, table_schema name, table_name name, table_type text, self_referencing_column_name name, reference_generation text, user_defined_type_catalog name, user_defined_type_schema name, user_defined_type_name name, is_insertable_into text, is_typed text, commit_action text"),
     rel!(IS, "columns", 13402, 'v', "table_catalog name, table_schema name, table_name name, column_name name, ordinal_position int4, column_default text, is_nullable text, data_type text, character_maximum_length int4, character_octet_length int4, numeric_precision int4, numeric_precision_radix int4, numeric_scale int4, datetime_precision int4, interval_type text, interval_precision int4, character_set_catalog name, character_set_schema name, character_set_name name, collation_catalog name, collation_schema name, collation_name name, domain_catalog name, domain_schema name, domain_name name, udt_catalog name, udt_schema name, udt_name name, scope_catalog name, scope_schema name, scope_name name, maximum_cardinality int4, dtd_identifier name, is_self_referencing text, is_identity text, identity_generation text, identity_start text, identity_increment text, identity_maximum text, identity_minimum text, identity_cycle text, is_generated text, generation_expression text, is_updatable text"),
     rel!(IS, "table_constraints", 13519, 'v', "constraint_catalog name, constraint_schema name, constraint_name name, table_catalog name, table_schema name, table_name name, constraint_type text, is_deferrable text, initially_deferred text, enforced text, nulls_distinct text"),
+    rel!(IS, "check_constraints", 13367, 'v', "constraint_catalog name, constraint_schema name, constraint_name name, check_clause text"),
+    rel!(IS, "constraint_column_usage", 13407, 'v', "table_catalog name, table_schema name, table_name name, column_name name, constraint_catalog name, constraint_schema name, constraint_name name"),
+    rel!(IS, "referential_constraints", 13446, 'v', "constraint_catalog name, constraint_schema name, constraint_name name, unique_constraint_catalog name, unique_constraint_schema name, unique_constraint_name name, match_option text, update_rule text, delete_rule text"),
     rel!(IS, "key_column_usage", 13436, 'v', "constraint_catalog name, constraint_schema name, constraint_name name, table_catalog name, table_schema name, table_name name, column_name name, ordinal_position int4, position_in_unique_constraint int4"),
     rel!(IS, "views", 13591, 'v', "table_catalog name, table_schema name, table_name name, view_definition text, check_option text, is_updatable text, is_insertable_into text, is_trigger_updatable text, is_trigger_deletable text, is_trigger_insertable_into text"),
     rel!(IS, "sequences", 13494, 'v', "sequence_catalog name, sequence_schema name, sequence_name name, data_type text, numeric_precision int4, numeric_precision_radix int4, numeric_scale int4, start_value text, minimum_value text, maximum_value text, increment text, cycle_option text"),
@@ -765,6 +849,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 push(vec![
                     ("oid", o(tb.oid)),
                     ("relname", t(&tb.name)),
+                    ("relchecks", i2(tb.checks.len() as i64)),
                     ("relnamespace", o(NS_PUBLIC)),
                     ("relowner", o(ROLE_OID)),
                     ("relam", o(AM_ORIOLEDB)),
@@ -971,6 +1056,54 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                             ("conkey", int2arr(ix.columns.iter().map(|c| *c as i64 + 1).collect())),
                         ]);
                     }
+                }
+                for (k, c) in tb.checks.iter().enumerate() {
+                    push(vec![
+                        ("oid", o(check_oid(tb, k))),
+                        ("conname", t(&c.name)),
+                        ("connamespace", o(NS_PUBLIC)),
+                        ("contype", t("c")),
+                        ("conenforced", b(c.enforced)),
+                        ("convalidated", b(!c.not_valid)),
+                        ("conrelid", o(tb.oid)),
+                        ("confupdtype", t(" ")),
+                        ("confdeltype", t(" ")),
+                        ("confmatchtype", t(" ")),
+                        ("conislocal", b(true)),
+                        ("connoinherit", b(c.no_inherit)),
+                        ("conkey", int2arr(check_conkey(tb, &c.expr))),
+                        ("conbin", t(format!("{{CHECK :relid {} :name {}}}", tb.oid, c.name))),
+                    ]);
+                }
+                for (k, f) in tb.fkeys.iter().enumerate() {
+                    let (frel, fkey, findex) = fkey_target(cat, f).unwrap_or((0, vec![], 0));
+                    push(vec![
+                        ("oid", o(fkey_oid(tb, k))),
+                        ("conname", t(&f.name)),
+                        ("connamespace", o(NS_PUBLIC)),
+                        ("contype", t("f")),
+                        ("condeferrable", b(f.deferrable)),
+                        ("condeferred", b(f.deferred)),
+                        ("conenforced", b(f.enforced)),
+                        ("convalidated", b(!f.not_valid)),
+                        ("conrelid", o(tb.oid)),
+                        ("conindid", o(findex)),
+                        ("confrelid", o(frel)),
+                        ("confupdtype", t(f.on_update.code().to_string())),
+                        ("confdeltype", t(f.on_delete.code().to_string())),
+                        ("confmatchtype", t(if f.match_full { "f" } else { "s" })),
+                        ("conislocal", b(true)),
+                        ("connoinherit", b(true)),
+                        ("conkey", int2arr(f.columns.iter().map(|c| *c as i64 + 1).collect())),
+                        ("confkey", int2arr(fkey)),
+                        (
+                            "confdelsetcols",
+                            match &f.del_set_cols {
+                                Some(c) => int2arr(c.iter().map(|c| *c as i64 + 1).collect()),
+                                None => Datum::Null,
+                            },
+                        ),
+                    ]);
                 }
                 for (k, c) in tb.columns.iter().enumerate().filter(|(_, c)| c.not_null) {
                     push(vec![
@@ -1224,6 +1357,36 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         ]);
                     }
                 }
+                for c in &tb.checks {
+                    push(vec![
+                        ("constraint_catalog", t(&db)),
+                        ("constraint_schema", t("public")),
+                        ("constraint_name", t(&c.name)),
+                        ("table_catalog", t(&db)),
+                        ("table_schema", t("public")),
+                        ("table_name", t(&tb.name)),
+                        ("constraint_type", t("CHECK")),
+                        ("is_deferrable", yn(false)),
+                        ("initially_deferred", yn(false)),
+                        ("enforced", yn(c.enforced)),
+                        ("nulls_distinct", Datum::Null),
+                    ]);
+                }
+                for f in &tb.fkeys {
+                    push(vec![
+                        ("constraint_catalog", t(&db)),
+                        ("constraint_schema", t("public")),
+                        ("constraint_name", t(&f.name)),
+                        ("table_catalog", t(&db)),
+                        ("table_schema", t("public")),
+                        ("table_name", t(&tb.name)),
+                        ("constraint_type", t("FOREIGN KEY")),
+                        ("is_deferrable", yn(f.deferrable)),
+                        ("initially_deferred", yn(f.deferred)),
+                        ("enforced", yn(f.enforced)),
+                        ("nulls_distinct", Datum::Null),
+                    ]);
+                }
                 // NOT NULL constraints are listed as CHECK constraints
                 for c in &tb.columns {
                     if c.not_null {
@@ -1244,8 +1407,110 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 }
             }
         }
+        (IS, "check_constraints") => {
+            for tb in cat.tables.values() {
+                for c in &tb.checks {
+                    push(vec![
+                        ("constraint_catalog", t(&db)),
+                        ("constraint_schema", t("public")),
+                        ("constraint_name", t(&c.name)),
+                        ("check_clause", t(check_expr_sql(tb, &c.expr, false))),
+                    ]);
+                }
+                for c in tb.columns.iter().filter(|c| c.not_null) {
+                    push(vec![
+                        ("constraint_catalog", t(&db)),
+                        ("constraint_schema", t("public")),
+                        ("constraint_name", t(not_null_name(tb, c))),
+                        ("check_clause", t(format!("{} IS NOT NULL", c.name))),
+                    ]);
+                }
+            }
+        }
+        (IS, "referential_constraints") => {
+            for tb in cat.tables.values() {
+                for f in &tb.fkeys {
+                    let uname = cat.tables.get(&f.ref_table).and_then(|p| {
+                        let set: std::collections::BTreeSet<String> = f.ref_columns.iter().cloned().collect();
+                        p.unique.iter().find(|u| u.columns.iter().map(|&c| p.columns[c].name.clone()).collect::<std::collections::BTreeSet<_>>() == set).map(|u| u.name.clone())
+                    });
+                    let rule = |a: ast::FkAction| t(a.sql());
+                    push(vec![
+                        ("constraint_catalog", t(&db)),
+                        ("constraint_schema", t("public")),
+                        ("constraint_name", t(&f.name)),
+                        ("unique_constraint_catalog", t(&db)),
+                        ("unique_constraint_schema", t("public")),
+                        ("unique_constraint_name", uname.map(t).unwrap_or(Datum::Null)),
+                        ("match_option", t(if f.match_full { "FULL" } else { "NONE" })),
+                        ("update_rule", rule(f.on_update)),
+                        ("delete_rule", rule(f.on_delete)),
+                    ]);
+                }
+            }
+        }
+        (IS, "constraint_column_usage") => {
+            for tb in cat.tables.values() {
+                let mut add = |table: &str, col: &str, con: &str| {
+                    push(vec![
+                        ("table_catalog", t(&db)),
+                        ("table_schema", t("public")),
+                        ("table_name", t(table)),
+                        ("column_name", t(col)),
+                        ("constraint_catalog", t(&db)),
+                        ("constraint_schema", t("public")),
+                        ("constraint_name", t(con)),
+                    ]);
+                };
+                for u in &tb.unique {
+                    for &c in &u.columns {
+                        add(&tb.name, &tb.columns[c].name, &u.name);
+                    }
+                }
+                for c in &tb.checks {
+                    for col in crate::ri::check_columns(tb, &c.expr) {
+                        add(&tb.name, &col, &c.name);
+                    }
+                }
+                for c in tb.columns.iter().filter(|c| c.not_null) {
+                    add(&tb.name, &c.name, &not_null_name(tb, c));
+                }
+                for f in &tb.fkeys {
+                    for col in &f.ref_columns {
+                        add(&f.ref_table, col, &f.name);
+                    }
+                }
+            }
+        }
         (IS, "key_column_usage") => {
             for tb in cat.tables.values() {
+                for f in &tb.fkeys {
+                    // the referenced column's position in its unique constraint
+                    let upos: Vec<Option<i64>> = match cat.tables.get(&f.ref_table) {
+                        Some(p) => {
+                            let set: std::collections::BTreeSet<String> = f.ref_columns.iter().cloned().collect();
+                            let u = p.unique.iter().find(|u| u.columns.iter().map(|&c| p.columns[c].name.clone()).collect::<std::collections::BTreeSet<_>>() == set);
+                            f.ref_columns
+                                .iter()
+                                .map(|rc| u.and_then(|u| u.columns.iter().position(|&c| &p.columns[c].name == rc)).map(|k| k as i64 + 1))
+                                .collect()
+                        }
+                        None => vec![None; f.columns.len()],
+                    };
+                    for (k, c) in f.columns.iter().enumerate() {
+                        push(vec![
+                            ("constraint_catalog", t(&db)),
+                            ("constraint_schema", t("public")),
+                            ("constraint_name", t(&f.name)),
+                            ("table_catalog", t(&db)),
+                            ("table_schema", t("public")),
+                            ("table_name", t(&tb.name)),
+                            ("column_name", t(&tb.columns[*c].name)),
+                            ("ordinal_position", i4(k as i64 + 1)),
+                            ("position_in_unique_constraint", upos.get(k).copied().flatten().map(i4).unwrap_or(Datum::Null)),
+                        ]);
+                    }
+                }
                 for ix in table_indexes(tb) {
                     if ix.constraint.is_some() {
                         for (k, c) in ix.columns.iter().enumerate() {
@@ -1501,6 +1766,13 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
         }
         F::GetConstraintDef => match find_constraint(cat, oid_arg(0)) {
             Some((tb, ix)) => t(constraint_def(tb, &ix)),
+            None if let Some((tb, k)) = cat.tables.values().find_map(|tb| (0..tb.checks.len()).find(|k| check_oid(tb, *k) == oid_arg(0)).map(|k| (tb, k))) => {
+                let pretty = args.get(1).is_some_and(|d| *d == Datum::Bool(true));
+                t(check_def(tb, &tb.checks[k], pretty))
+            }
+            None if let Some((tb, k)) = cat.tables.values().find_map(|tb| (0..tb.fkeys.len()).find(|k| fkey_oid(tb, *k) == oid_arg(0)).map(|k| (tb, k))) => {
+                t(fkey_def(tb, &tb.fkeys[k]))
+            }
             None if let Some((tb, k)) = cat.tables.values().find_map(|tb| {
                 tb.columns.iter().enumerate().find(|(k, c)| c.not_null && not_null_oid(tb, k + 1) == oid_arg(0)).map(|(k, _)| (tb, k))
             }) =>
@@ -1795,6 +2067,8 @@ mod tests {
                 UniqueConstraint { name: "customers_email_key".into(), columns: vec![1], primary: false },
             ],
             indexes: vec![Index { name: "customers_email_key".into(), oid: 16391, columns: vec![1], unique: true, constraint: true }],
+            checks: vec![],
+            fkeys: vec![],
         };
         cat.tables.insert(tb.name.clone(), tb);
         cat
