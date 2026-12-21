@@ -215,6 +215,12 @@ fn datum_send(d: &Datum) -> Option<Vec<u8>> {
             b.to_vec()
         }
         Datum::Oid(o) | Datum::Reg(o, _) => o.to_be_bytes().to_vec(),
+        // varbit_send: the bit length, then the bytes
+        Datum::Bit(v) => {
+            let mut b = (v.len as i32).to_be_bytes().to_vec();
+            b.extend_from_slice(&v.bytes);
+            b
+        }
         Datum::Array(a) => {
             // array_send: ndim, has-null flag, element type, dims, elements
             let mut b = Vec::new();

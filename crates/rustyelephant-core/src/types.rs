@@ -53,6 +53,10 @@ pub enum DataType {
     Json,
     /// record: an anonymous row (ROW(...))
     Record,
+    /// bit(n); 0: no length modifier
+    Bit(u32),
+    /// bit varying(n)
+    Varbit(Option<u32>),
     Unknown,
 }
 
@@ -136,6 +140,8 @@ impl DataType {
             DataType::Array(e) => e.array_oid(),
             DataType::Json => 114,
             DataType::Record => 2249,
+            DataType::Bit(_) => 1560,
+            DataType::Varbit(_) => 1562,
             DataType::Unknown => 705,
             DataType::Void => 2278,
         }
@@ -173,6 +179,8 @@ impl DataType {
             30 => DataType::OidVector,
             114 => DataType::Json,
             2249 => DataType::Record,
+            1560 => DataType::Bit(0),
+            1562 => DataType::Varbit(None),
             705 => DataType::Unknown,
             2278 => DataType::Void,
             _ => {
@@ -221,6 +229,8 @@ impl DataType {
             DataType::OidVector => 1013,
             DataType::Json => 199,
             DataType::Record => 2287,
+            DataType::Bit(_) => 1561,
+            DataType::Varbit(_) => 1563,
             DataType::NodeTree | DataType::Array(_) | DataType::Unknown | DataType::Void => 0,
         }
     }
@@ -279,6 +289,10 @@ impl DataType {
             DataType::Array(e) => format!("{}[]", e.name()),
             DataType::Json => "json".into(),
             DataType::Record => "record".into(),
+            DataType::Bit(0) => "bit".into(),
+            DataType::Bit(n) => format!("bit({n})"),
+            DataType::Varbit(None) => "bit varying".into(),
+            DataType::Varbit(Some(n)) => format!("bit varying({n})"),
             DataType::Unknown => "unknown".into(),
             DataType::Void => "void".into(),
         }
@@ -312,6 +326,8 @@ impl DataType {
             DataType::Array(e) => array_typname(e),
             DataType::Json => "json",
             DataType::Record => "record",
+            DataType::Bit(_) => "bit",
+            DataType::Varbit(_) => "varbit",
             DataType::Unknown => "unknown",
             DataType::Void => "void",
         }
@@ -377,6 +393,18 @@ impl DataType {
             // bpchar has no length limit
             "char" | "character" => DataType::Char(typmod.unwrap_or(1)),
             "bpchar" => DataType::Char(typmod.unwrap_or(0)),
+            // BIT defaults to bit(1); the type name "bit" has no length
+            "bit" | "\"bit\"" | "varbit" | "bit varying" => {
+                if typmod == Some(0) {
+                    let t = if name.starts_with('v') || name.contains("varying") { "bit varying" } else { "bit" };
+                    return pg_err!(code::INVALID_PARAMETER_VALUE, "length for type {t} must be at least 1");
+                }
+                match name {
+                    "bit" => DataType::Bit(typmod.unwrap_or(1)),
+                    "\"bit\"" => DataType::Bit(typmod.unwrap_or(0)),
+                    _ => DataType::Varbit(typmod),
+                }
+            }
             "date" => DataType::Date,
             "time" | "time without time zone" => DataType::Time(check_prec(typmod)?),
             "timestamp" | "timestamp without time zone" => DataType::Timestamp(check_prec(typmod)?),
@@ -474,6 +502,8 @@ fn array_typname(e: &DataType) -> &'static str {
         DataType::QChar => "_char",
         DataType::Int2Vector => "_int2vector",
         DataType::Json => "_json",
+        DataType::Bit(_) => "_bit",
+        DataType::Varbit(_) => "_varbit",
         DataType::OidVector => "_oidvector",
         _ => "anyarray",
     }
@@ -512,6 +542,8 @@ pub enum Datum {
     Array(std::sync::Arc<ArrayVal>),
     /// an anonymous record's field values
     Record(std::sync::Arc<Vec<Datum>>),
+    /// bit / bit varying
+    Bit(std::sync::Arc<crate::adt::varbit::VarBit>),
 }
 
 impl Datum {
@@ -591,6 +623,7 @@ impl Datum {
             },
             Datum::Array(a) => array_out(a),
             Datum::Record(r) => record_out(r),
+            Datum::Bit(v) => crate::adt::varbit::varbit_out(v),
         })
     }
 }
@@ -908,6 +941,8 @@ pub fn datum_from_text(s: &str, ty: &DataType) -> PgResult<Datum> {
         DataType::NodeTree => Datum::Text(s.to_string()),
         DataType::Int2Vector | DataType::OidVector => vector_in(s, ty)?,
         DataType::Record => return pg_err!(code::FEATURE_NOT_SUPPORTED, "input of anonymous composite types is not implemented"),
+        DataType::Bit(n) => crate::adt::varbit::datum(crate::adt::varbit::bit_in(s, if *n == 0 { -1 } else { *n as i32 })?),
+        DataType::Varbit(n) => crate::adt::varbit::datum(crate::adt::varbit::varbit_in(s, n.map_or(-1, |n| n as i32))?),
         DataType::Json => {
             json_check(s).map_err(|_| PgError::new(code::INVALID_TEXT_REPRESENTATION, "invalid input syntax for type json"))?;
             Datum::Text(s.to_string())
@@ -963,7 +998,7 @@ pub fn cast_datum(d: Datum, from: &DataType, to: &DataType, explicit: bool) -> P
     if d.is_null() {
         return Ok(Datum::Null);
     }
-    if from == to && !matches!(to, DataType::Varchar(Some(_)) | DataType::Char(_) | DataType::Numeric(Some(_))) {
+    if from == to && !matches!(to, DataType::Varchar(Some(_)) | DataType::Char(_) | DataType::Numeric(Some(_)) | DataType::Bit(_) | DataType::Varbit(Some(_))) {
         return Ok(d);
     }
     // Anything -> string types: via output function (I/O conversion cast).
@@ -992,6 +1027,21 @@ pub fn cast_datum(d: Datum, from: &DataType, to: &DataType, explicit: bool) -> P
     }
     if from.is_datetime() || to.is_datetime() {
         return cast_datetime(d, from, to);
+    }
+    // the bit types: length coercions (bit(), varbit()) and the integer
+    // casts (bitfromint4/8, bittoint4/8)
+    {
+        use crate::adt::varbit as vb;
+        let tm = |n: u32| if n == 0 { -1 } else { n as i32 };
+        match (&d, to) {
+            (Datum::Bit(v), DataType::Bit(n)) => return Ok(vb::datum(vb::bit_coerce(v, tm(*n), explicit)?)),
+            (Datum::Bit(v), DataType::Varbit(n)) => return Ok(vb::datum(vb::varbit_coerce(v, n.map_or(-1, |n| n as i32), explicit)?)),
+            (Datum::Bit(v), DataType::Int4) => return Ok(Datum::Int4(vb::to_int4(v)?)),
+            (Datum::Bit(v), DataType::Int8) => return Ok(Datum::Int8(vb::to_int8(v)?)),
+            (Datum::Int4(a), DataType::Bit(n)) => return Ok(vb::datum(vb::from_int4(*a, tm(*n)))),
+            (Datum::Int8(a), DataType::Bit(n)) => return Ok(vb::datum(vb::from_int8(*a, tm(*n)))),
+            _ => {}
+        }
     }
     match to {
         DataType::Oid => return d.as_oid().map(Datum::Oid).ok_or_else(|| cannot_cast_err(from, to)),
@@ -1173,6 +1223,7 @@ pub fn compare_datums(a: &Datum, b: &Datum) -> Ordering {
         (Datum::Null, _) => Ordering::Greater,
         (_, Datum::Null) => Ordering::Less,
         (Datum::Bool(x), Datum::Bool(y)) => x.cmp(y),
+        (Datum::Bit(x), Datum::Bit(y)) => crate::adt::varbit::bit_cmp(x, y),
         (Datum::Text(x), Datum::Text(y)) => x.cmp(y),
         (Datum::Numeric(x), Datum::Numeric(y)) => x.cmp(y),
         (Datum::Date(x), Datum::Date(y)) => x.cmp(y),

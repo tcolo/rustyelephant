@@ -1,6 +1,7 @@
 //! Ports of src/backend/utils/adt (PostgreSQL 19.0), one module per C file.
 
 pub mod float;
+pub mod varbit;
 pub mod formatting;
 pub mod hashfn;
 pub mod int;

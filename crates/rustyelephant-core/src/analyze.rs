@@ -1785,6 +1785,12 @@ fn bind_literal(l: &Literal) -> Typed {
         Literal::Null => (BExpr::Const(Datum::Null), DataType::Unknown),
         Literal::Bool(b) => (BExpr::Const(Datum::Bool(*b)), DataType::Bool),
         Literal::String(s) => (BExpr::Const(Datum::Text(s.clone())), DataType::Unknown),
+        // transformExpr() runs bit_in() on these (with its error); this is
+        // only reached for literals already checked
+        Literal::BitString(s) => match crate::adt::varbit::bit_in(s, -1) {
+            Ok(v) => (BExpr::Const(crate::adt::varbit::datum(v)), DataType::Bit(0)),
+            Err(_) => (BExpr::Const(Datum::Null), DataType::Bit(0)),
+        },
         Literal::Integer(s) => {
             if let Ok(v) = s.parse::<i32>() {
                 (BExpr::Const(Datum::Int4(v)), DataType::Int4)
@@ -2044,7 +2050,7 @@ enum OpImpl {
 }
 
 fn op_impl(r: &ResolvedOp) -> Option<OpImpl> {
-    if let Some(crate::fmgr::Builtin { func: crate::fmgr::Impl::Scalar(f @ (ScalarFunc::Int(_) | ScalarFunc::Text(_) | ScalarFunc::Regexp(_))), .. }) =
+    if let Some(crate::fmgr::Builtin { func: crate::fmgr::Impl::Scalar(f @ (ScalarFunc::Int(_) | ScalarFunc::Text(_) | ScalarFunc::Regexp(_) | ScalarFunc::Bit(_))), .. }) =
         crate::fmgr::lookup(r.src)
     {
         return Some(OpImpl::Builtin(f));

@@ -352,6 +352,8 @@ fn base_types() -> &'static [TypeRow] {
             r(D::Reg(RegKind::Namespace), 4, true, 'N', false, 'i'),
             r(D::Reg(RegKind::Role), 4, true, 'N', false, 'i'),
             r(D::Json, -1, false, 'U', false, 'i'),
+            r(D::Bit(0), -1, false, 'V', false, 'i'),
+            r(D::Varbit(None), -1, false, 'V', true, 'i'),
         ]
     })
 }
@@ -372,6 +374,8 @@ pub fn type_by_oid(oid: u32) -> Option<DataType> {
 /// atttypmod as PostgreSQL encodes it.
 pub fn typmod_of(ty: &DataType) -> i32 {
     match ty {
+        DataType::Bit(0) | DataType::Varbit(None) => -1,
+        DataType::Bit(n) | DataType::Varbit(Some(n)) => *n as i32,
         DataType::Char(0) => -1,
         DataType::Varchar(Some(n)) | DataType::Char(n) => *n as i32 + 4,
         DataType::Numeric(Some((p, s))) => (((*p as i32) << 16) | (*s & 0xffff)) + 4,
@@ -384,11 +388,15 @@ pub fn apply_typmod(ty: DataType, typmod: i32) -> DataType {
     if typmod < 0 {
         return match ty {
             DataType::Char(_) => DataType::Char(0),
+            DataType::Bit(_) => DataType::Bit(0),
+            DataType::Varbit(_) => DataType::Varbit(None),
             other => other,
         };
     }
     match ty {
         DataType::Varchar(_) => DataType::Varchar(Some((typmod - 4) as u32)),
+        DataType::Bit(_) => DataType::Bit(typmod as u32),
+        DataType::Varbit(_) => DataType::Varbit(Some(typmod as u32)),
         DataType::Char(_) => DataType::Char((typmod - 4) as u32),
         DataType::Numeric(_) => {
             let v = typmod - 4;
@@ -416,6 +424,8 @@ pub fn format_type(oid: u32, typmod: Option<i32>) -> String {
     let name = match (&inner, typmod) {
         (DataType::Char(_), None) => "character".to_string(),
         (DataType::Char(_), Some(m)) if m < 0 => "bpchar".to_string(),
+        // a bit with typmod -1 is not BIT (which means bit(1)): quoted
+        (DataType::Bit(_), Some(m)) if m < 0 => "\"bit\"".to_string(),
         (_, Some(m)) if suffix.is_empty() => apply_typmod(inner.clone(), m).name(),
         (DataType::Varchar(_), _) => "character varying".to_string(),
         (DataType::Numeric(_), _) => "numeric".to_string(),

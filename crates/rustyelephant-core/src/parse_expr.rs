@@ -173,6 +173,11 @@ impl Transformer<'_> {
     fn transform_expr_node(&mut self, e: &Expr) -> PgResult<Node> {
         match e {
             Expr::ColumnRef(parts, _) => self.ps.column_ref(parts),
+            // make_const(): T_BitString through bit_in() with typmod -1
+            Expr::Literal(Literal::BitString(s), _) => {
+                let v = crate::adt::varbit::bit_in(s, -1)?;
+                Ok(Node::Const { ty: 1560, typmod: -1, value: crate::adt::varbit::datum(v) })
+            }
             Expr::Subscript { expr, index } => self.transform_subscript(expr, index),
             Expr::Row { items, explicit, .. } => {
                 let mut args = Vec::new();

@@ -1,0 +1,43 @@
+-- bit and bit varying (varbit.c)
+SELECT B'1010', X'1F', B'', X'', pg_typeof(B'1'), pg_typeof(X'F');
+SELECT B'102';
+SELECT X'1G';
+SELECT '1010'::bit(4), '1010'::bit, '1010'::bit(6), '1010'::bit(2), 'x1f'::bit(8), '1010'::"bit", pg_typeof('1'::"bit");
+SELECT '1010'::varbit, '1010'::bit varying(2), '1010'::bit varying(9), 'x1f'::varbit;
+SELECT bit '1101', varbit '11', pg_typeof(bit '1');
+SELECT '1012'::bit(4);
+SELECT B'1010' = B'1010', B'1010' < B'1011', B'10' < B'100', B'1010' = '1010'::varbit, B'101' > B'1';
+SELECT B'1100' & B'1010', B'1100' | B'1010', B'1100' # B'1010', ~ B'1100', B'1001' << 1, B'1001' >> 2, B'1001' << -1, B'1001' << 10;
+SELECT B'11' & B'101';
+SELECT B'101' || B'0011', X'F' || B'1', pg_typeof(B'1' || B'0');
+SELECT length(B'10101'), octet_length(B'101010101'), bit_count(B'1101011'), bit_length(B'10101');
+SELECT get_bit(B'1010', 0), get_bit(B'1010', 3), set_bit(B'1010', 1, 1), set_bit(B'1010', 0, 0);
+SELECT get_bit(B'1010', 4);
+SELECT set_bit(B'1010', 1, 2);
+SELECT substring(B'110011' FROM 2 FOR 3), substring(B'110011' FROM 3), substring(B'110011', 5, 9), substring(B'1100' FROM -1 FOR 3);
+SELECT substring(B'1100' FROM 1 FOR -1);
+SELECT position(B'11' IN B'0011011'), position(B'' IN B'01'), position(B'111' IN B'0110'), overlay(B'110011' PLACING B'00' FROM 2), overlay(B'1111' PLACING B'0' FROM 2 FOR 2);
+SELECT 5::bit(8), (-1)::bit(4), 255::bit(4), (-2)::bit(40), 5::bigint::bit(70), B'101'::int, B'11111111'::int, X'FFFFFFFF'::int, X'FFFFFFFFF'::int;
+SELECT X'FFFFFFFFFFFFFFFFF'::bigint;
+SELECT B'101'::text, B'101'::varchar(2), '0101'::text::bit(4);
+CREATE TABLE bt (a bit(4), b varbit(6), c bit varying);
+INSERT INTO bt VALUES (B'1010', B'111', B'0'), ('0001', '110011', '11111111111');
+INSERT INTO bt VALUES (B'101', NULL, NULL);
+INSERT INTO bt VALUES (B'1010', B'1110001', NULL);
+SELECT * FROM bt ORDER BY a;
+SELECT a, b FROM bt WHERE a = B'0001';
+UPDATE bt SET b = b || B'1' WHERE a = B'1010' RETURNING b;
+\d bt
+SELECT bit_and(a), bit_or(a), bit_xor(a) FROM bt;
+SELECT DISTINCT a FROM bt ORDER BY 1 DESC;
+CREATE INDEX bt_a ON bt (a);
+SELECT a FROM bt WHERE a > B'0010';
+DROP TABLE bt;
+SELECT ARRAY[B'1', B'01'], pg_typeof(ARRAY[B'1']);
+SELECT B'1' = 1;
+SELECT CAST(B'101' AS bit(0));
+CREATE TABLE bd (a bit(3) DEFAULT B'101', b varbit DEFAULT X'F', c bit(4) DEFAULT '1'::bit(4), d bit DEFAULT B'1' || B'0');
+\d bd
+INSERT INTO bd DEFAULT VALUES;
+SELECT * FROM bd;
+DROP TABLE bd;

@@ -204,6 +204,8 @@ fn has_transfn(src: &str, input: &[DataType]) -> bool {
         // array_agg over a type rustyelephant has arrays of
         "array_agg_transfn" => input.first().is_some_and(|t| !t.is_array() && DataType::from_oid(t.array_oid()).is_some()),
         "int2and" | "int4and" | "int8and" | "int2or" | "int4or" | "int8or" | "int2xor" | "int4xor" | "int8xor" => true,
+        // bit_and/bit_or/bit_xor over bit: bitand, bitor, bitxor
+        "bit_and" | "bit_or" | "bitxor" => true,
         _ => larger_smaller(src).is_some(),
     }
 }
@@ -286,6 +288,15 @@ fn transfn(def: &AggDef, state: TransValue, args: &[Datum], arg_type: &DataType)
         "float8pl" => {
             let (a, b) = (state.datum().as_f64().unwrap_or(0.0), args[0].as_f64().unwrap_or(0.0));
             d(Datum::Float8(crate::adt::float::float8_arith(crate::adt::float::ArithKind::Add, a, b)?))
+        }
+        "bit_and" | "bit_or" | "bitxor" => {
+            use crate::adt::varbit::BitOp;
+            let op = match src {
+                "bit_and" => BitOp::And,
+                "bit_or" => BitOp::Or,
+                _ => BitOp::Xor,
+            };
+            d(crate::adt::varbit::call(op, &[state.datum().clone(), args[0].clone()])?)
         }
         "int2and" | "int4and" | "int8and" | "int2or" | "int4or" | "int8or" | "int2xor" | "int4xor" | "int8xor" => {
             use crate::adt::int::IntOp;

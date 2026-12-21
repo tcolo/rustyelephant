@@ -278,6 +278,7 @@ impl Expr {
         match self {
             Expr::Literal(Literal::Null, _) => "NULL".into(),
             Expr::Literal(Literal::Bool(b), _) => if *b { "TRUE" } else { "FALSE" }.into(),
+            Expr::Literal(Literal::BitString(s), _) => format!("{}'{}'", s[..1].to_uppercase(), &s[1..]),
             Expr::Literal(Literal::Integer(s), _) | Expr::Literal(Literal::Float(s), _) => {
                 if s.starts_with('-') { format!("({s})") } else { s.clone() }
             }
@@ -429,6 +430,8 @@ pub enum Literal {
     Integer(String),
     Float(String),
     String(String),
+    /// B'...' / X'...': the digits behind a leading b or x (BCONST, XCONST)
+    BitString(String),
 }
 
 /// A token location: the 0-based character offset of the token in the

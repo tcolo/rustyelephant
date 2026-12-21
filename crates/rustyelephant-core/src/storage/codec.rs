@@ -77,6 +77,7 @@ const T_OID: u8 = 14;
 /// reg* value: stored as its oid, like PostgreSQL
 const T_REG: u8 = 15;
 const T_ARRAY: u8 = 16;
+const T_BIT: u8 = 17;
 
 pub fn encode_datum(out: &mut Vec<u8>, d: &Datum) {
     match d {
@@ -136,6 +137,11 @@ pub fn encode_datum(out: &mut Vec<u8>, d: &Datum) {
             out.push(if matches!(d, Datum::Oid(_)) { T_OID } else { T_REG });
             out.extend_from_slice(&o.to_le_bytes());
         }
+        Datum::Bit(v) => {
+            out.push(T_BIT);
+            out.extend_from_slice(&(v.len as u32).to_le_bytes());
+            out.extend_from_slice(&v.bytes);
+        }
         // record values are never stored (no table column is a record)
         Datum::Record(_) => encode_datum(out, &Datum::Text(d.to_text().unwrap_or_default())),
         Datum::Array(a) => {
@@ -184,6 +190,11 @@ pub fn decode_datum(r: &mut Reader) -> Option<Datum> {
             }
             Datum::Array(std::sync::Arc::new(crate::types::ArrayVal { lower, items, elem_oid, vector }))
         }
+        T_BIT => {
+            let len = u32::from_le_bytes(r.take(4)?.try_into().ok()?) as usize;
+            let bytes = r.take(len.div_ceil(8))?.to_vec();
+            Datum::Bit(std::sync::Arc::new(crate::adt::varbit::VarBit { len, bytes }))
+        }
         _ => return None,
     })
 }
@@ -218,6 +229,7 @@ pub fn encoded_len(row: &[Datum]) -> usize {
             Datum::Null => 1,
             Datum::Bool(_) => 2,
             Datum::Record(_) => 5 + d.to_text().map_or(0, |t| t.len()),
+            Datum::Bit(v) => 5 + v.bytes.len(),
             Datum::Int2(_) => 3,
             Datum::Int4(_) | Datum::Float4(_) => 5,
             Datum::Int8(_) | Datum::Float8(_) => 9,
@@ -336,6 +348,7 @@ mod tests {
             Datum::Float8(-0.25),
             Datum::Numeric(Numeric::parse("123.4500").unwrap()),
             Datum::Text("héllo".into()),
+            crate::adt::varbit::datum(crate::adt::varbit::bit_in("10110", -1).unwrap()),
         ];
         let b = row_bytes(&row);
         assert_eq!(b.len(), encoded_len(&row));

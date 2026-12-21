@@ -8,6 +8,7 @@
 //! A built-in that is not listed is reported as not implemented yet.
 
 use crate::adt::float::FloatOp;
+use crate::adt::varbit::BitOp;
 use crate::adt::hashfn::HashOp;
 use crate::numeric::NumOp;
 use crate::adt::int::IntOp;
@@ -48,6 +49,25 @@ use ScalarFunc as F;
 
 /// (prosrc, implementation, argument handling)
 static TABLE: &[(&str, ScalarFunc, ArgMode)] = &[
+    // varbit.c
+    ("bitcat", F::Bit(BitOp::Cat), Declared),
+    ("bit_and", F::Bit(BitOp::And), Declared),
+    ("bit_or", F::Bit(BitOp::Or), Declared),
+    ("bitxor", F::Bit(BitOp::Xor), Declared),
+    ("bitnot", F::Bit(BitOp::Not), Declared),
+    ("bitshiftleft", F::Bit(BitOp::ShiftLeft), Declared),
+    ("bitshiftright", F::Bit(BitOp::ShiftRight), Declared),
+    ("bitlength", F::Bit(BitOp::Length), Declared),
+    ("bitoctetlength", F::Bit(BitOp::OctetLength), Declared),
+    ("bit_bit_count", F::Bit(BitOp::BitCount), Declared),
+    ("bitgetbit", F::Bit(BitOp::GetBit), Declared),
+    ("bitsetbit", F::Bit(BitOp::SetBit), Declared),
+    ("bitsubstr", F::Bit(BitOp::Substr), Declared),
+    ("bitsubstr_no_len", F::Bit(BitOp::SubstrNoLen), Declared),
+    ("bitoverlay", F::Bit(BitOp::Overlay), Declared),
+    ("bitoverlay_no_len", F::Bit(BitOp::OverlayNoLen), Declared),
+    ("bitposition", F::Bit(BitOp::Position), Declared),
+    ("bitcmp", F::Bit(BitOp::Cmp), Declared),
     // int.c, int8.c
     ("int2and", F::Int(IntOp::And), Declared),
     ("int4and", F::Int(IntOp::And), Declared),

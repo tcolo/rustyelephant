@@ -726,9 +726,14 @@ impl<'a> Parser<'a> {
     fn type_name(&mut self) -> PgResult<TypeName> {
         let at = self.loc();
         let quoted_char = matches!(self.peek(), Token::QuotedIdent(q) if q == "char");
+        // "bit" quoted is the type name, without BIT's default length
+        let quoted_bit = matches!(self.peek(), Token::QuotedIdent(q) if q == "bit");
         let mut first = self.label()?;
         if quoted_char {
             first = "\"char\"".into();
+        }
+        if quoted_bit {
+            first = "\"bit\"".into();
         }
         if first == "pg_catalog" && self.eat(&Token::Dot) {
             let quoted_char = matches!(self.peek(), Token::QuotedIdent(q) if q == "char");
@@ -745,6 +750,10 @@ impl<'a> Parser<'a> {
             "character" | "char" if self.is_kw("varying") => {
                 self.next();
                 "varchar".to_string()
+            }
+            "bit" if !quoted_bit && self.is_kw("varying") => {
+                self.next();
+                "varbit".to_string()
             }
             _ => first,
         };
@@ -1793,7 +1802,11 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Literal(Literal::String(s), at))
             }
             // BCONST/XCONST would make a bit-string constant
-            Token::BitString(_) => Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "bit string constants are not implemented yet").with_position(crate::scan::char_position(self.sql, self.toks[self.i].pos))),
+            // BCONST/XCONST: makeBitStringConst()
+            Token::BitString(s) => {
+                self.next();
+                Ok(Expr::Literal(Literal::BitString(s), at))
+            }
             Token::Param(n) => {
                 self.next();
                 Ok(Expr::Param(n, at))
@@ -1901,6 +1914,13 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Exists { query, negated: true, loc: at })
             }
             // NCHAR 'x', as scan.l makes of N'x': ConstCharacter Sconst
+            // ConstBit Sconst: bit without a length modifier
+            "bit" if matches!(self.peek_at(1), Token::String(_)) => {
+                self.next();
+                let Token::String(s) = self.next() else { unreachable!() };
+                let type_name = TypeName { name: "\"bit\"".into(), typmod: None, scale: None, loc: at };
+                Ok(Expr::Cast { expr: Box::new(Expr::Literal(Literal::String(s), self.loc_back(1))), type_name, loc: Loc::NONE })
+            }
             "nchar" | "char" | "character" if matches!(self.peek_at(1), Token::String(_)) => {
                 self.next();
                 let Token::String(s) = self.next() else { unreachable!() };
@@ -1909,7 +1929,7 @@ impl<'a> Parser<'a> {
             }
             // typed literal: int4 '42', text 'x', boolean 't' ...
             "int" | "int2" | "int4" | "int8" | "integer" | "smallint" | "bigint" | "text" | "boolean" | "bool"
-            | "real" | "float4" | "float8" | "varchar" | "numeric" | "double"
+            | "real" | "float4" | "float8" | "varchar" | "numeric" | "double" | "varbit"
                 if matches!(self.peek_at(1), Token::String(_))
                     || (w == "double" && self.is_kw_at(1, "precision") && matches!(self.peek_at(2), Token::String(_))) =>
             {
