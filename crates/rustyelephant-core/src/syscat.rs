@@ -380,7 +380,7 @@ pub fn typmod_of(ty: &DataType) -> i32 {
     }
 }
 
-fn apply_typmod(ty: DataType, typmod: i32) -> DataType {
+pub fn apply_typmod(ty: DataType, typmod: i32) -> DataType {
     if typmod < 0 {
         return match ty {
             DataType::Char(_) => DataType::Char(0),

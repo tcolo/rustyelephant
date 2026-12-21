@@ -243,6 +243,11 @@ impl Ctx {
     fn rule_expr(&mut self, node: &Node, showimplicit: bool) {
         match node {
             Node::Const { .. } => self.const_expr(node, 0),
+            // get_parameter(); Vars need the range table, which deparsing a
+            // column default never has
+            Node::Param { index, .. } => self.buf.push_str(&format!("${}", index + 1)),
+            Node::Var { index, .. } => self.buf.push_str(&format!("?column{}?", index + 1)),
+            Node::Bound { .. } => self.buf.push_str("?"),
             Node::FuncExpr { .. } => self.func_expr(node, showimplicit),
             Node::OpExpr { opno, args, .. } => {
                 self.open();

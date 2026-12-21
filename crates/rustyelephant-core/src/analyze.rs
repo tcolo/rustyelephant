@@ -11,7 +11,7 @@ use crate::pg_err;
 use crate::datetime_ops::DtOp;
 use crate::plan::*;
 use crate::numeric::Numeric;
-use crate::types::{DataType, Datum, can_coerce, cast_datum};
+use crate::types::{DataType, Datum, can_coerce};
 use crate::pgcat;
 
 #[derive(Debug, Clone)]
@@ -80,6 +80,8 @@ pub struct Binder<'a> {
     /// arguments of the SQL-language functions being inlined ($n inside
     /// their bodies), innermost last
     inline_args: Vec<Vec<Typed>>,
+    /// the operand of the CASE being built (CaseTestExpr)
+    case_test: Vec<Option<BExpr>>,
     /// for the call being built: the location of each argument that is an
     /// unknown literal (coerce_type() reports its input errors there)
     arg_lits: Vec<Option<usize>>,
@@ -89,7 +91,7 @@ type Typed = (BExpr, DataType);
 
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, session: &'a SessionInfo, param_hints: &[Option<DataType>]) -> Self {
-        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), arg_lits: Vec::new() }
+        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), arg_lits: Vec::new(), case_test: Vec::new() }
     }
 
     /// Final parameter types; unresolved ones default to text (as PG does
@@ -786,211 +788,19 @@ impl<'a> Binder<'a> {
     /// Errors raised while binding a node point at the node's own
     /// location (parser_errposition), unless a more specific one was set.
     fn bind_expr(&mut self, e: &Expr) -> PgResult<Typed> {
-        self.bind_expr_node(e).map_err(|err| {
-            let err = if is_input_error(&err) { errpos(err, sole_literal_child(e)) } else { err };
-            errpos(err, own_location(e))
-        })
+        // transformExpr() builds the parse-analysis tree; the executor's
+        // expression is made from it
+        let node = crate::parse_expr::Transformer { ps: self }.transform_expr(e)?;
+        self.exec_node(node).map_err(|err| errpos(err, own_location(e)))
     }
 
+    /// The forms parse_expr.rs does not transform yet (ParseState::fallback)
     fn bind_expr_node(&mut self, e: &Expr) -> PgResult<Typed> {
-        // In an aggregated query, a sub-expression that matches a GROUP BY
-        // key (or contains no column references at all) is computed below
-        // the Agg node and referenced by position.
-        if self.scope().mode == Mode::PostAgg && !contains_agg(e) && !contains_sublink(e) && !matches!(e, Expr::Literal(_, _)) {
-            self.scope().mode = Mode::NoAgg("GROUP BY");
-            let pre = self.bind_expr(e);
-            self.scope().mode = Mode::PostAgg;
-            if let Ok((b, ty)) = pre {
-                let keys = &self.scopes.last().unwrap().agg.as_ref().unwrap().group_exprs;
-                if let Some(i) = keys.iter().position(|k| k == &b) {
-                    return Ok((BExpr::Column(i), ty));
-                }
-                if !refs_current_row(&b) {
-                    return Ok((b, ty));
-                }
-            }
-        }
         match e {
-            Expr::Literal(l, _) => Ok(bind_literal(l)),
-            Expr::ColumnRef(parts, _) => self.resolve_column(parts),
-            Expr::Param(n, _) => {
-                if *n == 0 {
-                    return pg_err!(code::UNDEFINED_PARAMETER, "there is no parameter $0");
-                }
-                let i = n - 1;
-                if let Some(args) = self.inline_args.last() {
-                    return args.get(i).cloned().ok_or_else(|| PgError::new(code::UNDEFINED_PARAMETER, format!("there is no parameter ${n}")));
-                }
-                if self.params.len() <= i {
-                    self.params.resize(i + 1, None);
-                }
-                let ty = self.params[i].clone().unwrap_or(DataType::Unknown);
-                Ok((BExpr::Param(i), ty))
-            }
             Expr::Default => pg_err!(code::SYNTAX_ERROR, "DEFAULT is not allowed in this context"),
             Expr::Variadic(_) => pg_err!(code::SYNTAX_ERROR, "VARIADIC is only allowed for the last argument of a function call"),
-            Expr::UnaryOp { op, expr, .. } => {
-                let (b, t) = self.bind_expr(expr)?;
-                match op.as_str() {
-                    "not" => Ok((BExpr::Not(Box::new(self.coerce_bool(b, &t, "NOT").map_err(|er| errpos(er, expr.location()))?)), DataType::Bool)),
-                    _ => self.make_op(op, None, (b, t)),
-                }
-            }
-            Expr::BinaryOp { op, left, right, .. } => self.bind_binary(op, left, right),
-            Expr::IsNull { expr, negated, .. } => {
-                let (b, _) = self.bind_expr(expr)?;
-                Ok((BExpr::IsNull { expr: Box::new(b), negated: *negated }, DataType::Bool))
-            }
-            Expr::IsBool { expr, value, negated, .. } => {
-                let (b, t) = self.bind_expr(expr)?;
-                let b = self.coerce_bool(b, &t, "IS TRUE").map_err(|er| errpos(er, expr.location()))?;
-                Ok((BExpr::IsBool { expr: Box::new(b), value: *value, negated: *negated }, DataType::Bool))
-            }
-            Expr::IsDistinctFrom { left, right, negated, .. } => {
-                let (l, lt) = self.bind_expr(left)?;
-                let (r, rt) = self.bind_expr(right)?;
-                let (l, r) = self.resolve_cmp(l, &lt, r, &rt, "=")?;
-                Ok((BExpr::IsDistinct { left: Box::new(l), right: Box::new(r), negated: *negated }, DataType::Bool))
-            }
-            Expr::Between { expr, low, high, negated, symmetric, .. } => {
-                // transformAExprBetween: a BETWEEN x AND y  =>  a >= x AND a <= y;
-                // SYMMETRIC: ... OR (a >= y AND a <= x)
-                let range = |lo: &Expr, hi: &Expr| {
-                    let ge = Expr::BinaryOp { op: ">=".into(), left: expr.clone(), right: Box::new(lo.clone()), loc: Loc::NONE };
-                    let le = Expr::BinaryOp { op: "<=".into(), left: expr.clone(), right: Box::new(hi.clone()), loc: Loc::NONE };
-                    Expr::BinaryOp { op: "and".into(), left: Box::new(ge), right: Box::new(le), loc: Loc::NONE }
-                };
-                let mut both = range(low, high);
-                if *symmetric {
-                    both = Expr::BinaryOp { op: "or".into(), left: Box::new(both), right: Box::new(range(high, low)), loc: Loc::NONE };
-                }
-                let (b, _) = self.bind_expr(&both)?;
-                Ok((if *negated { BExpr::Not(Box::new(b)) } else { b }, DataType::Bool))
-            }
-            Expr::InList { expr, list, negated, .. } => {
-                let mut bound = vec![self.bind_expr(expr)?];
-                for x in list {
-                    bound.push(self.bind_expr(x)?);
-                }
-                let types: Vec<DataType> = bound.iter().map(|(_, t)| t.clone()).collect();
-                // transformAExprIn(): without a common type the list becomes
-                // a = x OR a = y ... (a <> x AND ... for NOT IN)
-                let Ok(common) = select_common_type(&types, "IN") else {
-                    let (opname, mut out) = (if *negated { "<>" } else { "=" }, None);
-                    let mut it = bound.into_iter();
-                    let left = it.next().unwrap();
-                    for r in it {
-                        let (c, _) = self.make_op(opname, Some(left.clone()), r)?;
-                        out = Some(match out {
-                            None => c,
-                            Some(p) if *negated => BExpr::And(Box::new(p), Box::new(c)),
-                            Some(p) => BExpr::Or(Box::new(p), Box::new(c)),
-                        });
-                    }
-                    return Ok((out.unwrap(), DataType::Bool));
-                };
-                let mut casted = Vec::new();
-                for (b, t) in bound {
-                    casted.push(self.coerce(b, &t, &common, false)?);
-                }
-                let first = casted.remove(0);
-                Ok((BExpr::InList { expr: Box::new(first), list: casted, negated: *negated }, DataType::Bool))
-            }
-            Expr::Like { expr, pattern, case_insensitive, negated, .. } => {
-                let (l, lt) = self.bind_expr(expr)?;
-                let (r, rt) = self.bind_expr(pattern)?;
-                // transformAExprOp on the operator the grammar makes of LIKE
-                let opname = match (*case_insensitive, *negated) {
-                    (false, false) => "~~",
-                    (false, true) => "!~~",
-                    (true, false) => "~~*",
-                    (true, true) => "!~~*",
-                };
-                self.make_op(opname, Some((l, lt)), (r, rt))
-            }
-            Expr::Array(_, _) | Expr::ArraySubquery(..) | Expr::Subscript { .. } | Expr::AnyAll { .. } | Expr::AnyAllSubquery { .. } | Expr::Collate { .. } => {
+            Expr::ArraySubquery(..) | Expr::Subscript { .. } | Expr::AnyAllSubquery { .. } => {
                 self.bind_array_expr(e)
-            }
-            Expr::Cast { expr, type_name, .. } => {
-                let to = type_name.resolve().map_err(|e| errpos(e, type_name.loc.get()))?;
-                if let (Expr::Array(items, _), Some(elem)) = (&**expr, to.elem_type()) {
-                    if items.is_empty() {
-                        return Ok((BExpr::Const(crate::types::ArrayVal::new(vec![], &elem)), to));
-                    }
-                }
-                let (b, from) = self.bind_expr(expr)?;
-                // literal 'xyz'::type is folded at parse time, like PG
-                if let (BExpr::Const(Datum::Text(s)), DataType::Unknown) = (&b, &from) {
-                    let d = if matches!(to, DataType::Varchar(Some(_)) | DataType::Char(_)) {
-                        cast_datum(Datum::Text(s.clone()), &DataType::Text, &to, true)?
-                    } else {
-                        crate::syscat::datum_in(self.catalog, self.session, s, &to)?
-                    };
-                    return Ok((BExpr::Const(d), to));
-                }
-                if let (BExpr::Param(i), DataType::Unknown) = (&b, &from) {
-                    if let DataType::Reg(_) = to {
-                        // $1::regclass: the parameter arrives as a name; resolve it at run time
-                        self.params[*i] = Some(DataType::Text);
-                        return Ok((BExpr::Cast { expr: Box::new(BExpr::Param(*i)), from: DataType::Text, to: to.clone(), explicit: true }, to));
-                    }
-                    self.params[*i] = Some(to.clone());
-                    return Ok((BExpr::Param(*i), to));
-                }
-                if b == BExpr::Const(Datum::Null) {
-                    return Ok((BExpr::Const(Datum::Null), to));
-                }
-                if from == to {
-                    return Ok((b, to));
-                }
-                // explicit casts: whatever pg_cast allows in COERCION_EXPLICIT
-                if !crate::types::can_coerce_ctx(&from, &to, crate::pgcat::parse_coerce::CoercionContext::Explicit) {
-                    return pg_err!(code::CANNOT_COERCE, "cannot cast type {} to {}", from.name(), to.name());
-                }
-                Ok((BExpr::Cast { expr: Box::new(b), from, to: to.clone(), explicit: true }, to))
-            }
-            Expr::Case { operand, whens, else_expr, .. } => {
-                let mut conds = Vec::new();
-                let mut results = Vec::new();
-                let op = match operand {
-                    Some(o) => Some(self.bind_expr(o)?),
-                    None => None,
-                };
-                for (w, r) in whens {
-                    let c = match &op {
-                        Some((ob, ot)) => {
-                            let (wb, wt) = self.bind_expr(w)?;
-                            let lit = matches!(w, Expr::Literal(Literal::String(_), _));
-                            let (l, r) = self
-                                .resolve_cmp(ob.clone(), ot, wb, &wt, "=")
-                                .map_err(|e| if lit && is_input_error(&e) { errpos(e, w.location()) } else { e })?;
-                            BExpr::Cmp { op: CmpOp::Eq, left: Box::new(l), right: Box::new(r) }
-                        }
-                        None => self.bind_bool(w, "CASE/WHEN")?,
-                    };
-                    conds.push(c);
-                    results.push(self.bind_expr(r)?);
-                }
-                let else_b = match else_expr {
-                    Some(e) => Some(self.bind_expr(e)?),
-                    None => None,
-                };
-                // transformCaseExpr(): the ELSE result (a NULL when absent) comes
-                // first, as "the most significant type in determining preferred type"
-                let mut types: Vec<DataType> = vec![else_b.as_ref().map(|(_, t)| t.clone()).unwrap_or(DataType::Unknown)];
-                types.extend(results.iter().map(|(_, t)| t.clone()));
-                let mut locs = vec![else_expr.as_ref().and_then(|e| e.location())];
-                locs.extend(whens.iter().map(|(_, r)| r.location()));
-                let ty = select_common_type_at(&types, "CASE", &locs)?;
-                let mut out = Vec::new();
-                for (c, (r, rt)) in conds.into_iter().zip(results) {
-                    out.push((c, self.coerce(r, &rt, &ty, false)?));
-                }
-                let else_expr = match else_b {
-                    Some((e, t)) => Some(Box::new(self.coerce(e, &t, &ty, false)?)),
-                    None => None,
-                };
-                Ok((BExpr::Case { whens: out, else_expr }, ty))
             }
             Expr::Func { name, args, star, distinct, filter, order_by, .. } => {
                 if !order_by.is_empty() {
@@ -1036,8 +846,10 @@ impl<'a> Binder<'a> {
                     DataType::Bool,
                 ))
             }
+            other => pg_err!(code::INTERNAL_ERROR, "the binder has no fallback for {}", other.to_sql()),
         }
     }
+
 
     /// Set-returning functions allowed in FROM.
     /// Set-returning functions: resolved with func_get_detail() and
@@ -1084,35 +896,6 @@ impl<'a> Binder<'a> {
 
     fn bind_array_expr(&mut self, e: &Expr) -> PgResult<Typed> {
         match e {
-            Expr::Array(items, _) => {
-                if items.is_empty() {
-                    return Err(PgError::new(code::INDETERMINATE_DATATYPE, "cannot determine type of empty array")
-                        .with_hint("Explicitly cast to the desired type, for example ARRAY[]::integer[]."));
-                }
-                let mut bound = Vec::new();
-                for x in items {
-                    bound.push(self.bind_expr(x)?);
-                }
-                let types: Vec<DataType> = bound.iter().map(|x| x.1.clone()).collect();
-                let locs: Vec<Option<usize>> = items.iter().map(|x| x.location()).collect();
-                let elem = match select_common_type_at(&types, "ARRAY", &locs)? {
-                    DataType::Unknown => DataType::Text,
-                    t => t,
-                };
-                if elem.is_array() {
-                    return pg_err!(code::FEATURE_NOT_SUPPORTED, "multidimensional arrays are not implemented yet");
-                }
-                let mut out = Vec::new();
-                for (b, t) in bound {
-                    out.push(self.coerce(b, &t, &elem, false)?);
-                }
-                let ty = DataType::Array(Box::new(elem.clone()));
-                if out.iter().all(|x| matches!(x, BExpr::Const(_))) {
-                    let vals = out.into_iter().map(|x| if let BExpr::Const(d) = x { d } else { unreachable!() }).collect();
-                    return Ok((BExpr::Const(crate::types::ArrayVal::new(vals, &elem)), ty));
-                }
-                Ok((BExpr::ArrayCons { items: out, elem }, ty))
-            }
             Expr::ArraySubquery(q, loc) => {
                 let bq = self.bind_subquery(q)?;
                 if bq.columns.len() != 1 {
@@ -1137,11 +920,6 @@ impl<'a> Binder<'a> {
                 let i = self.coerce(i, &it, &DataType::Int8, false)?;
                 Ok((BExpr::Subscript { expr: Box::new(b), index: Box::new(i) }, elem))
             }
-            Expr::AnyAll { op, left, right, all, .. } => {
-                let (l, lt) = self.bind_expr(left)?;
-                let (r, rt) = self.bind_expr(right)?;
-                self.make_scalar_array_op(op, (l, lt), (r, rt), *all)
-            }
             Expr::AnyAllSubquery { op, left, query, all, .. } => {
                 let negated = match (op.as_str(), all) {
                     ("=", false) => false,
@@ -1150,41 +928,12 @@ impl<'a> Binder<'a> {
                 };
                 self.bind_expr(&Expr::InSubquery { expr: left.clone(), query: query.clone(), negated, loc: Loc::NONE })
             }
-            Expr::Collate { expr, collation, .. } => {
-                let (b, t) = self.bind_expr(expr)?;
-                if !matches!(collation.as_str(), "default" | "C" | "POSIX" | "ucs_basic") {
-                    return pg_err!(code::UNDEFINED_OBJECT, "collation \"{collation}\" for encoding \"UTF8\" does not exist");
-                }
-                if !(t.is_string() || t == DataType::Unknown) {
-                    return pg_err!(code::DATATYPE_MISMATCH, "collations are not supported by type {}", t.name());
-                }
-                // one byte-order collation: COLLATE changes nothing
-                if t == DataType::Unknown {
-                    return Ok((self.coerce(b, &t, &DataType::Text, false)?, DataType::Text));
-                }
-                Ok((b, t))
-            }
             _ => unreachable!(),
         }
     }
 
     fn bind_subquery(&mut self, s: &SelectStmt) -> PgResult<Query> {
         self.bind_select(s)
-    }
-
-    fn bind_binary(&mut self, op: &str, left: &Expr, right: &Expr) -> PgResult<Typed> {
-        let (l, lt) = self.bind_expr(left)?;
-        let (r, rt) = self.bind_expr(right)?;
-        match op {
-            "and" | "or" => {
-                let what = if op == "and" { "AND" } else { "OR" };
-                let l = self.coerce_bool(l, &lt, what).map_err(|er| errpos(er, left.location()))?;
-                let r = self.coerce_bool(r, &rt, what).map_err(|er| errpos(er, right.location()))?;
-                let e = if op == "and" { BExpr::And(Box::new(l), Box::new(r)) } else { BExpr::Or(Box::new(l), Box::new(r)) };
-                Ok((e, DataType::Bool))
-            }
-            _ => self.make_op(op, Some((l, lt)), (r, rt)),
-        }
     }
 
     // ------------------------------------------------------------------
@@ -1250,11 +999,11 @@ impl<'a> Binder<'a> {
         .with_detail(format!("Its implementation function {} has not been ported.", r.proname))
     }
 
-    /// make_op(): an operator expression. `l` is None for a prefix operator.
-    fn make_op(&mut self, opname: &str, l: Option<Typed>, r: Typed) -> PgResult<Typed> {
+    /// The executor node for a resolved operator (ExecInitExpr of an
+    /// OpExpr): chosen by the operator's implementation function
+    fn build_op(&mut self, ro: ResolvedOp, l: Option<Typed>, r: Typed) -> PgResult<Typed> {
         let (r, rt) = r;
         let Some((l, lt)) = l else {
-            let ro = self.lookup_op(opname, None, &rt)?;
             let Some(target) = Self::operand_type(&rt, None, ro.declared[0]) else { return Err(Self::op_not_implemented(&ro)) };
             let e = self.coerce(r, &rt, &target, false)?;
             return match op_impl(&ro) {
@@ -1275,7 +1024,6 @@ impl<'a> Binder<'a> {
                 },
             };
         };
-        let ro = self.lookup_op(opname, Some(&lt), &rt)?;
         let (Some(tl), Some(tr), Some(rty)) = (
             Self::operand_type(&lt, Some(&rt), ro.declared[0]),
             Self::operand_type(&rt, Some(&lt), ro.declared[1]),
@@ -1341,35 +1089,6 @@ impl<'a> Binder<'a> {
             }
             OpImpl::Neg | OpImpl::Plus => Err(Self::op_not_implemented(&ro)),
         }
-    }
-
-    /// make_scalar_array_op(): `l op ANY/ALL (array)`.
-    fn make_scalar_array_op(&mut self, opname: &str, l: Typed, r: Typed, all: bool) -> PgResult<Typed> {
-        let ((l, lt), (r, at)) = (l, r);
-        let rtype = if at == DataType::Unknown {
-            DataType::Unknown
-        } else {
-            match at.elem_type() {
-                Some(e) => e,
-                None => return pg_err!(code::WRONG_OBJECT_TYPE, "op ANY/ALL (array) requires array on right side"),
-            }
-        };
-        let ro = self.lookup_op(opname, Some(&lt), &rtype)?;
-        if ro.result != pgcat::BOOLOID {
-            return pg_err!(code::WRONG_OBJECT_TYPE, "op ANY/ALL (array) requires operator to yield boolean");
-        }
-        let (Some(tl), Some(tr), Some(OpImpl::Cmp(cmp))) = (
-            Self::operand_type(&lt, Some(&rtype), ro.declared[0]),
-            Self::operand_type(&rtype, Some(&lt), ro.declared[1]),
-            op_impl(&ro),
-        ) else {
-            return Err(Self::op_not_implemented(&ro));
-        };
-        let target = cmp_operand_type(&tl, &tr)?;
-        let l = self.coerce(l, &lt, &target, false)?;
-        let want = DataType::Array(Box::new(target));
-        let r = self.coerce(r, &at, &want, false)?;
-        Ok((BExpr::ScalarArrayOp { op: cmp, left: Box::new(l), right: Box::new(r), all }, DataType::Bool))
     }
 
     /// Date/time operators (the datetime rows of pg_operator).
@@ -2081,7 +1800,7 @@ pub fn select_common_type_at(types: &[DataType], context: &str, locs: &[Option<u
 
 /// The only unknown-literal argument of a node: a coercion of it that
 /// fails reports at the literal (coerce_type() on a Const).
-fn sole_literal_child(e: &Expr) -> Option<usize> {
+pub fn sole_literal_child(e: &Expr) -> Option<usize> {
     let kids: Vec<&Expr> = match e {
         Expr::BinaryOp { left, right, .. } => vec![left, right],
         Expr::UnaryOp { expr, .. } | Expr::Cast { expr, .. } | Expr::IsBool { expr, .. } => vec![expr],
@@ -2101,11 +1820,11 @@ fn sole_literal_child(e: &Expr) -> Option<usize> {
 
 /// Errors of a datatype's input function (as opposed to a length coercion
 /// applied afterwards, which reports no position).
-fn is_input_error(e: &PgError) -> bool {
+pub fn is_input_error(e: &PgError) -> bool {
     matches!(e.sqlstate, "22P02" | "22007" | "22008" | "22003" | "22015" | "22009") && !e.message.starts_with("numeric field overflow")
 }
 
-fn own_location(e: &Expr) -> Option<usize> {
+pub fn own_location(e: &Expr) -> Option<usize> {
     match e {
         Expr::Literal(_, l) | Expr::ColumnRef(_, l) | Expr::Param(_, l) | Expr::Array(_, l) => l.get(),
         Expr::BinaryOp { loc, .. }
@@ -2208,7 +1927,7 @@ pub fn select_common_type(types: &[DataType], context: &str) -> PgResult<DataTyp
 
 /// Is the name an aggregate (FUNCDETAIL_AGGREGATE)? Ordered-set and
 /// hypothetical-set aggregates need WITHIN GROUP, which is not parsed.
-fn is_aggregate(name: &str) -> bool {
+pub fn is_aggregate(name: &str) -> bool {
     let name = name.strip_prefix("pg_catalog.").unwrap_or(name);
     let procs = pgcat::procs_named(name);
     !procs.is_empty() && procs.iter().all(|p| p.kind == 'a')
@@ -2579,5 +2298,455 @@ fn expr_refs_outer(e: &BExpr, depth: usize) -> bool {
         | BExpr::ScalarArrayOp { left, right, .. }
         | BExpr::Regex { expr: left, pattern: right, .. } => r(left) || r(right),
         BExpr::SubLink { plan, test, .. } => test.as_ref().is_some_and(|t| r(t)) || plan_refs_outer(&plan.plan, depth + 1),
+    }
+}
+
+// ----------------------------------------------------------------------
+// The binder as parse_expr.rs's ParseState, and ExecInitExpr(): the
+// executor's expressions built from the parse-analysis nodes
+// ----------------------------------------------------------------------
+
+use crate::nodes::{BoolOp, BoolTestType, CoercionForm, MinMaxOp, Node, SvfOp, expr_type, expr_typmod};
+
+impl crate::parse_expr::ParseState for Binder<'_> {
+    fn column_ref(&mut self, parts: &[String]) -> PgResult<Node> {
+        let (b, ty) = self.resolve_column(parts)?;
+        Ok(match b {
+            BExpr::Column(index) => Node::Var { index, levels_up: 0, ty },
+            BExpr::OuterColumn { levels_up, index } => Node::Var { index, levels_up, ty },
+            expr => Node::Bound { expr, ty },
+        })
+    }
+
+    fn param_ref(&mut self, n: usize) -> PgResult<Node> {
+        if n == 0 {
+            return pg_err!(code::UNDEFINED_PARAMETER, "there is no parameter $0");
+        }
+        let i = n - 1;
+        // inline_function(): $n of a SQL function body is the argument
+        if let Some(args) = self.inline_args.last() {
+            let (expr, ty) = args.get(i).cloned().ok_or_else(|| PgError::new(code::UNDEFINED_PARAMETER, format!("there is no parameter ${n}")))?;
+            return Ok(Node::Bound { expr, ty });
+        }
+        if self.params.len() <= i {
+            self.params.resize(i + 1, None);
+        }
+        let ty = self.params[i].clone().unwrap_or(DataType::Unknown);
+        Ok(Node::Param { index: i, ty })
+    }
+
+    fn coerce_param(&mut self, index: usize, target: &DataType) -> PgResult<Node> {
+        if let DataType::Reg(_) = target {
+            // $1::regclass: the parameter arrives as a name, resolved at run time
+            self.params[index] = Some(DataType::Text);
+            let expr = BExpr::Cast { expr: Box::new(BExpr::Param(index)), from: DataType::Text, to: target.clone(), explicit: false };
+            return Ok(Node::Bound { expr, ty: target.clone() });
+        }
+        let target = if let DataType::Char(_) = target { DataType::Char(0) } else { target.clone() };
+        self.params[index] = Some(target.clone());
+        Ok(Node::Param { index, ty: target })
+    }
+
+    fn input_literal(&mut self, s: &str, ty: &DataType) -> PgResult<Datum> {
+        crate::syscat::datum_in(self.catalog, self.session, s, ty)
+    }
+
+    fn fallback(&mut self, e: &Expr) -> PgResult<Node> {
+        let (expr, ty) = self.bind_expr_node(e)?;
+        Ok(Node::Bound { expr, ty })
+    }
+
+    /// In an aggregated query, a sub-expression that matches a GROUP BY
+    /// key (or contains no column references at all) is computed below
+    /// the Agg node and referenced by position.
+    fn before_transform(&mut self, e: &Expr) -> Option<PgResult<Node>> {
+        if self.scope().mode != Mode::PostAgg || contains_agg(e) || contains_sublink(e) || matches!(e, Expr::Literal(_, _)) {
+            return None;
+        }
+        self.scope().mode = Mode::NoAgg("GROUP BY");
+        let pre = self.bind_expr(e);
+        self.scope().mode = Mode::PostAgg;
+        if let Ok((b, ty)) = pre {
+            let keys = &self.scopes.last().unwrap().agg.as_ref().unwrap().group_exprs;
+            if let Some(i) = keys.iter().position(|k| k == &b) {
+                return Some(Ok(Node::Bound { expr: BExpr::Column(i), ty }));
+            }
+            if !refs_current_row(&b) {
+                return Some(Ok(Node::Bound { expr: b, ty }));
+            }
+        }
+        None
+    }
+}
+
+/// SearchSysCache(OPEROID)
+fn oper_row(oid: u32) -> Option<&'static pgcat::PgOperator> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static IDX: OnceLock<HashMap<u32, &'static pgcat::PgOperator>> = OnceLock::new();
+    IDX.get_or_init(|| pgcat::data::OPERATORS.iter().map(|o| (o.oid, o)).collect()).get(&oid).copied()
+}
+
+impl Binder<'_> {
+    /// The binder's type for a node's type and typmod
+    fn node_type(n: &Node) -> PgResult<DataType> {
+        if let Node::Var { ty, .. } | Node::Param { ty, .. } | Node::Bound { ty, .. } = n {
+            return Ok(ty.clone());
+        }
+        let oid = expr_type(n);
+        match DataType::from_oid(oid) {
+            Some(t) => Ok(crate::syscat::apply_typmod(t, expr_typmod(n))),
+            None => pg_err!(code::FEATURE_NOT_SUPPORTED, "type {} is not implemented yet", pgcat::format_type_be(oid)),
+        }
+    }
+
+    /// ExecInitExpr(): the executor expression for a parse-analysis node
+    fn exec_node(&mut self, n: Node) -> PgResult<Typed> {
+        let ty = Self::node_type(&n)?;
+        match n {
+            Node::Const { value, .. } => Ok((BExpr::Const(value), ty)),
+            Node::Var { index, levels_up: 0, .. } => Ok((BExpr::Column(index), ty)),
+            Node::Var { index, levels_up, .. } => Ok((BExpr::OuterColumn { levels_up, index }, ty)),
+            Node::Param { index, .. } => Ok((BExpr::Param(index), ty)),
+            Node::Bound { expr, .. } => Ok((expr, ty)),
+            Node::BoolExpr { op, args } => {
+                let mut it = args.into_iter();
+                let first = self.exec_node(it.next().expect("BoolExpr has arguments"))?.0;
+                if op == BoolOp::Not {
+                    return Ok((BExpr::Not(Box::new(first)), DataType::Bool));
+                }
+                let mut acc = first;
+                for a in it {
+                    let b = self.exec_node(a)?.0;
+                    acc = if op == BoolOp::And { BExpr::And(Box::new(acc), Box::new(b)) } else { BExpr::Or(Box::new(acc), Box::new(b)) };
+                }
+                Ok((acc, DataType::Bool))
+            }
+            Node::NullTest { arg, is_null } => {
+                let (b, _) = self.exec_node(*arg)?;
+                Ok((BExpr::IsNull { expr: Box::new(b), negated: !is_null }, DataType::Bool))
+            }
+            Node::BooleanTest { arg, kind } => {
+                let (b, _) = self.exec_node(*arg)?;
+                let (value, negated) = match kind {
+                    BoolTestType::IsTrue => (Some(true), false),
+                    BoolTestType::IsNotTrue => (Some(true), true),
+                    BoolTestType::IsFalse => (Some(false), false),
+                    BoolTestType::IsNotFalse => (Some(false), true),
+                    BoolTestType::IsUnknown => (None, false),
+                    BoolTestType::IsNotUnknown => (None, true),
+                };
+                Ok((BExpr::IsBool { expr: Box::new(b), value, negated }, DataType::Bool))
+            }
+            Node::OpExpr { opno, ret, args } => self.exec_op(opno, ret, args),
+            Node::DistinctExpr { opno, args } => {
+                let (l, r) = self.exec_cmp_operands(opno, args)?;
+                Ok((BExpr::IsDistinct { left: Box::new(l), right: Box::new(r), negated: false }, DataType::Bool))
+            }
+            Node::NullIfExpr { opno, args, .. } => {
+                // NULLIF(a, b): CASE WHEN a = b THEN NULL ELSE a END, with the
+                // result in a's own type
+                let first = self.exec_node(args[0].clone())?.0;
+                let (l, r) = self.exec_cmp_operands(opno, args)?;
+                let cond = BExpr::Cmp { op: CmpOp::Eq, left: Box::new(l), right: Box::new(r) };
+                Ok((BExpr::Case { whens: vec![(cond, BExpr::Const(Datum::Null))], else_expr: Some(Box::new(first)) }, ty))
+            }
+            Node::ScalarArrayOpExpr { opno, use_or, args } => self.exec_saop(opno, use_or, args),
+            Node::CaseExpr { arg, whens, defresult, .. } => {
+                let test = match arg {
+                    Some(a) => Some(self.exec_node(*a)?.0),
+                    None => None,
+                };
+                self.case_test.push(test);
+                let r = (|| {
+                    let mut out = Vec::new();
+                    for (c, v) in whens {
+                        out.push((self.exec_node(c)?.0, self.exec_node(v)?.0));
+                    }
+                    let d = self.exec_node(*defresult)?.0;
+                    Ok::<_, PgError>((out, d))
+                })();
+                self.case_test.pop();
+                let (whens, d) = r?;
+                let else_expr = if d == BExpr::Const(Datum::Null) { None } else { Some(Box::new(d)) };
+                Ok((BExpr::Case { whens, else_expr }, ty))
+            }
+            Node::CaseTestExpr { .. } => match self.case_test.last() {
+                Some(Some(b)) => Ok((b.clone(), ty)),
+                _ => pg_err!(code::INTERNAL_ERROR, "CaseTestExpr outside a CASE"),
+            },
+            Node::CoerceViaIO { arg, format, .. } | Node::ArrayCoerceExpr { arg, format, .. } => {
+                let (b, from) = self.exec_node(*arg)?;
+                self.exec_cast(b, from, ty, format == CoercionForm::ExplicitCast)
+            }
+            Node::RelabelType { arg, format, .. } => {
+                let (b, from) = self.exec_node(*arg)?;
+                if from == ty || (from.oid() == ty.oid() && !matches!(ty, DataType::Varchar(Some(_)) | DataType::Char(_) | DataType::Numeric(Some(_)))) {
+                    return Ok((b, ty));
+                }
+                self.exec_cast(b, from, ty, format == CoercionForm::ExplicitCast)
+            }
+            Node::CollateExpr { arg, .. } => {
+                // one byte-order collation: COLLATE changes nothing
+                let (b, t) = self.exec_node(*arg)?;
+                if t == DataType::Unknown {
+                    return Ok((self.coerce(b, &t, &DataType::Text, false)?, DataType::Text));
+                }
+                Ok((b, t))
+            }
+            Node::ArrayExpr { elem_ty, elements, multidims, .. } => {
+                if multidims {
+                    return pg_err!(code::FEATURE_NOT_SUPPORTED, "multidimensional arrays are not implemented yet");
+                }
+                let elem = match DataType::from_oid(elem_ty) {
+                    Some(DataType::Unknown) | None if elem_ty == pgcat::UNKNOWNOID => DataType::Text,
+                    Some(t) => t,
+                    None => return pg_err!(code::FEATURE_NOT_SUPPORTED, "type {} is not implemented yet", pgcat::format_type_be(elem_ty)),
+                };
+                let mut items = Vec::new();
+                for e in elements {
+                    items.push(self.exec_node(e)?.0);
+                }
+                let ty = DataType::Array(Box::new(elem.clone()));
+                if items.iter().all(|x| matches!(x, BExpr::Const(_))) {
+                    let vals = items.into_iter().map(|x| if let BExpr::Const(d) = x { d } else { unreachable!() }).collect();
+                    return Ok((BExpr::Const(crate::types::ArrayVal::new(vals, &elem)), ty));
+                }
+                Ok((BExpr::ArrayCons { items, elem }, ty))
+            }
+            Node::CoalesceExpr { args, .. } | Node::MinMaxExpr { args, .. } if false => unreachable!("{args:?}"),
+            Node::CoalesceExpr { args, .. } => self.exec_func_args(ScalarFunc::Coalesce, args, ty),
+            Node::MinMaxExpr { op, args, .. } => {
+                let f = if op == MinMaxOp::Greatest { ScalarFunc::Greatest } else { ScalarFunc::Least };
+                self.exec_func_args(f, args, ty)
+            }
+            Node::SqlValueFunction { op, .. } => {
+                use DataType as T;
+                let (f, ty) = match op {
+                    SvfOp::CurrentTimestamp => (ScalarFunc::Dt(DtOp::Now), T::TimestampTz(None)),
+                    SvfOp::CurrentDate => (ScalarFunc::Dt(DtOp::CurrentDate), T::Date),
+                    // current_time is time with time zone in PostgreSQL; plain time here
+                    SvfOp::CurrentTime | SvfOp::Localtime => (ScalarFunc::Dt(DtOp::LocalTime), T::Time(None)),
+                    SvfOp::Localtimestamp => (ScalarFunc::Dt(DtOp::LocalTimestamp), T::Timestamp(None)),
+                    SvfOp::CurrentRole | SvfOp::CurrentUser | SvfOp::User | SvfOp::SessionUser => (ScalarFunc::CurrentUser, T::Name),
+                    SvfOp::CurrentCatalog => (ScalarFunc::CurrentDatabase, T::Name),
+                    SvfOp::CurrentSchema => (ScalarFunc::CurrentSchema, T::Name),
+                };
+                Ok((BExpr::Func { func: f, args: vec![], ty: ty.clone() }, ty))
+            }
+            Node::FuncExpr { funcid, ret, variadic, args, format } => self.exec_func(funcid, ret, variadic, format, args, ty),
+        }
+    }
+
+    fn exec_func_args(&mut self, func: ScalarFunc, args: Vec<Node>, ty: DataType) -> PgResult<Typed> {
+        let mut out = Vec::new();
+        for a in args {
+            out.push(self.exec_node(a)?.0);
+        }
+        Ok((BExpr::Func { func, args: out, ty: ty.clone() }, ty))
+    }
+
+    /// A coercion node: the cast the executor runs
+    fn exec_cast(&mut self, b: BExpr, from: DataType, to: DataType, explicit: bool) -> PgResult<Typed> {
+        if from == to {
+            return Ok((b, to));
+        }
+        let e = self.coerce(b, &from, &to, explicit)?;
+        Ok((e, to))
+    }
+
+    /// The ResolvedOp of an operator chosen at parse time; the declared
+    /// argument types are those the arguments were coerced to
+    fn resolved_op(opno: u32, ret: u32, args: &[Node]) -> PgResult<ResolvedOp> {
+        let Some(op) = oper_row(opno) else { return pg_err!(code::INTERNAL_ERROR, "cache lookup failed for operator {opno}") };
+        let proc = pgcat::proc_row(op.code);
+        Ok(ResolvedOp {
+            op,
+            declared: args.iter().map(expr_type).collect(),
+            result: ret,
+            src: proc.map(|p| p.src).unwrap_or(""),
+            proname: proc.map(|p| p.name).unwrap_or(""),
+        })
+    }
+
+    fn exec_op(&mut self, opno: u32, ret: u32, args: Vec<Node>) -> PgResult<Typed> {
+        let ro = Self::resolved_op(opno, ret, &args)?;
+        let mut it = args.into_iter();
+        let a = self.exec_node(it.next().expect("operator argument"))?;
+        match it.next() {
+            Some(b) => {
+                let b = self.exec_node(b)?;
+                self.build_op(ro, Some(a), b)
+            }
+            None => self.build_op(ro, None, a),
+        }
+    }
+
+    /// The operands of a comparison operator, coerced to the type the
+    /// comparison runs in (DistinctExpr, NullIfExpr)
+    fn exec_cmp_operands(&mut self, opno: u32, args: Vec<Node>) -> PgResult<(BExpr, BExpr)> {
+        let (bool_oid, sig) = (pgcat::BOOLOID, args.iter().map(expr_type).collect::<Vec<_>>());
+        let _ = sig;
+        match self.exec_op(opno, bool_oid, args)? {
+            (BExpr::Cmp { left, right, .. }, _) => Ok((*left, *right)),
+            _ => pg_err!(code::FEATURE_NOT_SUPPORTED, "this comparison operator is not implemented yet"),
+        }
+    }
+
+    /// ScalarArrayOpExpr: `a op ANY/ALL (array)`, and IN lists
+    fn exec_saop(&mut self, opno: u32, use_or: bool, mut args: Vec<Node>) -> PgResult<Typed> {
+        let r = args.pop().expect("array operand");
+        let l = args.pop().expect("scalar operand");
+        let elem_oid = pgcat::get_element_type(expr_type(&r));
+        let ro = Self::resolved_op(opno, pgcat::BOOLOID, &[l.clone(), Node::CaseTestExpr { ty: elem_oid, typmod: -1 }])?;
+        let (lb, lt) = self.exec_node(l)?;
+        let rtype = match DataType::from_oid(elem_oid) {
+            Some(t) => t,
+            None => return Err(Self::op_not_implemented(&ro)),
+        };
+        let (Some(tl), Some(tr), Some(OpImpl::Cmp(cmp))) = (
+            Self::operand_type(&lt, Some(&rtype), ro.declared[0]),
+            Self::operand_type(&rtype, Some(&lt), ro.declared[1]),
+            op_impl(&ro),
+        ) else {
+            return Err(Self::op_not_implemented(&ro));
+        };
+        let target = cmp_operand_type(&tl, &tr)?;
+        let lb = self.coerce(lb, &lt, &target, false)?;
+        // an IN list: the elements one by one
+        if let Node::ArrayExpr { elements, multidims: false, .. } = &r
+            && ((cmp == CmpOp::Eq && use_or) || (cmp == CmpOp::Ne && !use_or))
+        {
+            let mut list = Vec::new();
+            for e in elements.clone() {
+                let (b, t) = self.exec_node(e)?;
+                list.push(self.coerce(b, &t, &target, false)?);
+            }
+            return Ok((BExpr::InList { expr: Box::new(lb), list, negated: !use_or }, DataType::Bool));
+        }
+        let (rb, at) = self.exec_node(r)?;
+        let want = DataType::Array(Box::new(target));
+        let rb = self.coerce(rb, &at, &want, false)?;
+        Ok((BExpr::ScalarArrayOp { op: cmp, left: Box::new(lb), right: Box::new(rb), all: !use_or }, DataType::Bool))
+    }
+
+    /// FuncExpr: a cast function runs as the cast; pg_typeof is resolved
+    /// here; SQL-language functions are inlined; internal ones dispatch by
+    /// prosrc through fmgr
+    fn exec_func(&mut self, funcid: u32, ret: u32, variadic: bool, format: CoercionForm, args: Vec<Node>, ty: DataType) -> PgResult<Typed> {
+        let Some(proc) = pgcat::proc_row(funcid) else { return pg_err!(code::INTERNAL_ERROR, "cache lookup failed for function {funcid}") };
+        let oids: Vec<u32> = args.iter().map(expr_type).collect();
+        let not_implemented = |name: &str| {
+            let decl: Vec<u32> = proc.args.to_vec();
+            PgError::new(code::FEATURE_NOT_SUPPORTED, format!("function {} is not implemented yet", pgcat::parse_func::func_signature_string(name, &oids)))
+                .with_detail(format!(
+                    "PostgreSQL resolves the call to {}, implemented by {}, which has not been ported.",
+                    pgcat::parse_func::func_signature_string(proc.name, &decl),
+                    proc.src
+                ))
+        };
+        // a cast or length-coercion function: the cast
+        let is_cast = pgcat::data::CASTS.iter().any(|c| c.func == funcid && c.target == ret);
+        if is_cast && !args.is_empty() {
+            let explicit = format == CoercionForm::ExplicitCast
+                || format == CoercionForm::ExplicitCall
+                || matches!(args.get(2), Some(Node::Const { value: Datum::Bool(true), .. }));
+            let mut it = args.into_iter();
+            let (b, from) = self.exec_node(it.next().unwrap())?;
+            return self.exec_cast(b, from, ty, explicit);
+        }
+        // pg_typeof is resolved at parse time: a regtype, printed without
+        // the typmod as format_type(oid, NULL) prints it
+        if proc.src == "pg_typeof" && args.len() == 1 {
+            let oid = oids[0];
+            let t = crate::syscat::format_type(oid, None);
+            let ty = DataType::Reg(crate::types::RegKind::Type);
+            return Ok((BExpr::Const(Datum::Reg(oid, Some(std::sync::Arc::from(t.as_str())))), ty));
+        }
+        let mut bound = Vec::new();
+        let nargs = args.len();
+        for a in args {
+            bound.push(self.exec_node(a)?);
+        }
+        // expand_function_arguments(): the default arguments, typed as
+        // their parameters
+        if nargs < proc.args.len() && proc.nargdefaults > 0 {
+            let missing = proc.args.len() - nargs;
+            if missing <= proc.defaults.len() {
+                for (k, lit) in proc.defaults[proc.defaults.len() - missing..].iter().enumerate() {
+                    let d = proc.args[nargs + k];
+                    let (b, t) = match lit {
+                        Some(s) => (BExpr::Const(Datum::Text(s.to_string())), DataType::Unknown),
+                        None => (BExpr::Const(Datum::Null), DataType::Unknown),
+                    };
+                    let want = DataType::from_oid(d).ok_or_else(|| not_implemented(proc.name))?;
+                    bound.push((self.coerce(b, &t, &want, false)?, want));
+                }
+            }
+        }
+        if proc.lang == 's' {
+            let Some(body) = proc.sql_body else { return Err(not_implemented(proc.name)) };
+            let args_const = bound.iter().all(|(b, _)| matches!(b, BExpr::Const(_)));
+            let body = crate::parser::parse_expr(body)?;
+            // inline_function(): substitute the arguments into the body;
+            // locations in the body refer to the function's text
+            self.inline_args.push(bound);
+            let r = self.bind_expr(&body).map_err(|mut e| {
+                e.position = None;
+                e
+            });
+            self.inline_args.pop();
+            let (e, t) = r?;
+            let e = if t.oid() != ty.oid() { self.coerce(e, &t, &ty, false)? } else { e };
+            // eval_const_expressions(): an immutable function of constants
+            // is run as a function (evaluate_function), not inlined, so its
+            // errors name it
+            let e = if proc.volatile == 'i' && args_const {
+                BExpr::Context { expr: Box::new(e), context: format!("SQL function \"{}\" statement 1", proc.name) }
+            } else {
+                e
+            };
+            return Ok((e, ty));
+        }
+        let Some(builtin) = (if proc.lang == 'i' { crate::fmgr::lookup(proc.src) } else { None }) else {
+            return Err(not_implemented(proc.name));
+        };
+        // an explicit VARIADIC array for a VARIADIC "any" function
+        if variadic && proc.variadic == pgcat::ANYOID {
+            use crate::adt::varlena::TextOp;
+            let func = match builtin.func {
+                crate::fmgr::Impl::Scalar(ScalarFunc::Text(TextOp::Format { .. })) => TextOp::Format { variadic: true },
+                crate::fmgr::Impl::Scalar(ScalarFunc::Concat) => TextOp::ConcatVariadic,
+                crate::fmgr::Impl::Scalar(ScalarFunc::ConcatWs) => TextOp::ConcatWsVariadic,
+                _ => return Err(not_implemented(proc.name)),
+            };
+            let (arr, _) = bound.pop().unwrap();
+            let mut args = Vec::new();
+            for (b, t) in bound {
+                args.push(self.coerce_to_text(b, &t)?);
+            }
+            args.push(arr);
+            return Ok((BExpr::Func { func: ScalarFunc::Text(func), args, ty: DataType::Text }, DataType::Text));
+        }
+        let mut out = Vec::new();
+        for (i, (b, t)) in bound.into_iter().enumerate() {
+            let d = proc.args.get(i).copied().unwrap_or(proc.variadic);
+            if builtin.args == crate::fmgr::ArgMode::Text {
+                out.push(self.coerce_to_text(b, &t)?);
+            } else if t == DataType::Unknown && (d == pgcat::ANYOID || pgcat::parse_coerce::is_polymorphic_type(d) || d == 0) {
+                // an unknown literal for an "any" parameter is passed as text
+                out.push(self.coerce(b, &t, &DataType::Text, false)?);
+            } else if let DataType::Char(_) = t {
+                // bpchar arguments compute as text
+                out.push(self.coerce(b, &t, &DataType::Text, false)?);
+            } else {
+                out.push(b);
+            }
+        }
+        let e = match builtin.func {
+            crate::fmgr::Impl::Scalar(func) => BExpr::Func { func, args: out, ty: ty.clone() },
+            crate::fmgr::Impl::Cat(func) => BExpr::Cat { func, args: out, ty: ty.clone() },
+        };
+        Ok((e, ty))
     }
 }

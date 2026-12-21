@@ -2,12 +2,12 @@
 //! that parse analysis produces for expressions rustyelephant stores and
 //! deparses, plus nodeFuncs.c's exprType() and exprTypmod().
 //!
-//! parse_expr.rs builds these trees the way transformExpr() does and
-//! ruleutils.rs prints them back. Query execution still runs on the
-//! binder's own plan nodes (plan.rs).
+//! parse_expr.rs builds these trees the way transformExpr() does,
+//! ruleutils.rs prints them back, and the binder (analyze.rs) turns them
+//! into the executor's plan expressions (plan.rs), as ExecInitExpr() does.
 
 use crate::pgcat;
-use crate::types::Datum;
+use crate::types::{DataType, Datum};
 
 /// CoercionForm
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +78,14 @@ pub enum Node {
     SqlValueFunction { op: SvfOp, ty: u32, typmod: i32 },
     NullTest { arg: Box<Node>, is_null: bool },
     BooleanTest { arg: Box<Node>, kind: BoolTestType },
+    /// Var: a column of the query's row (`levels_up` > 0: an enclosing
+    /// query's row); the position is that of the binder's flat row
+    Var { index: usize, levels_up: usize, ty: DataType },
+    /// Param: $n (0-based), with the type the parameter has so far
+    Param { index: usize, ty: DataType },
+    /// An expression the binder built itself (aggregates, sublinks, and the
+    /// other forms parse_expr.rs does not transform yet)
+    Bound { expr: crate::plan::BExpr, ty: DataType },
 }
 
 /// exprType()
@@ -98,6 +106,7 @@ pub fn expr_type(n: &Node) -> u32 {
         }
         Node::CollateExpr { arg, .. } => expr_type(arg),
         Node::ArrayExpr { array_ty, .. } => *array_ty,
+        Node::Var { ty, .. } | Node::Param { ty, .. } | Node::Bound { ty, .. } => ty.oid(),
     }
 }
 
@@ -138,6 +147,7 @@ pub fn expr_typmod(n: &Node) -> i32 {
             if t >= 0 && args.iter().all(|a| expr_type(a) == *ty && expr_typmod(a) == t) { t } else { -1 }
         }
         Node::NullIfExpr { args, .. } => args.first().map(expr_typmod).unwrap_or(-1),
+        Node::Var { ty, .. } | Node::Param { ty, .. } | Node::Bound { ty, .. } => crate::syscat::typmod_of(ty),
         Node::ArrayExpr { elements, multidims, array_ty, elem_ty } => {
             // the elements agree on type and typmod
             let Some(first) = elements.first() else { return -1 };
