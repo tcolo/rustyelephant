@@ -336,18 +336,29 @@ fn process(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
         let ptypes = types(t, &pcols);
         let ctypes = types(c, &fk.columns);
         let index: BTreeMap<KeyVec, usize> = affected.iter().enumerate().map(|(i, (k, _))| (KeyVec(cmp_key(k, &ptypes, &ptypes).unwrap_or_default()), i)).collect();
+        // rows committed since our snapshot count too: writing them below
+        // fails with a serialization error, as the crosscheck snapshot does
         let mut hits: Vec<(usize, Vec<Datum>, Row)> = Vec::new();
-        for (key, row) in ctx.storage.scan(ctx.txn, c.oid)? {
+        let mut doubtful = None;
+        for (key, row, deleter) in ctx.storage.scan_committed(ctx.txn, c.oid)? {
             let ck = key_of(&row, &fk.columns);
             if ck.iter().any(|d| d.is_null()) {
                 continue;
             }
             let Some(cmp) = cmp_key(&ck, &ctypes, &ptypes) else { continue };
             if let Some(&i) = index.get(&KeyVec(cmp)) {
+                if deleter.is_some() && action == FkAction::Restrict {
+                    doubtful = deleter;
+                    continue;
+                }
                 hits.push((i, key, row));
             }
         }
         if hits.is_empty() {
+            // someone is deleting the last references: wait for the outcome
+            if let Some(x) = doubtful {
+                return Err(Storage::wait_error(ctx.txn, x));
+            }
             continue;
         }
         match action {
@@ -477,37 +488,69 @@ fn apply_update(ctx: &mut RiCtx, t: &Table, changes: Vec<(Vec<Datum>, Row, Row)>
 /// Key sets of tables, built once per evaluation
 struct KeySets<'s> {
     storage: &'s Storage,
-    txn: &'s Txn,
-    sets: HashMap<(u32, Vec<usize>, String), BTreeSet<KeyVec>>,
+    /// key values -> the row's storage key, under the snapshot
+    sets: HashMap<(u32, Vec<usize>, String), BTreeMap<KeyVec, Vec<Datum>>>,
+    /// key values as of the latest commit -> the running transaction that
+    /// has deleted every row with them, if any
+    latest: HashMap<(u32, Vec<usize>, String), BTreeMap<KeyVec, Option<u64>>>,
 }
 
 impl KeySets<'_> {
-    fn get(&mut self, t: &Table, cols: &[usize], pk: &[&DataType]) -> PgResult<&BTreeSet<KeyVec>> {
+    fn new(storage: &Storage) -> KeySets<'_> {
+        KeySets { storage, sets: HashMap::new(), latest: HashMap::new() }
+    }
+
+    fn get(&mut self, txn: &Txn, t: &Table, cols: &[usize], pk: &[&DataType]) -> PgResult<&BTreeMap<KeyVec, Vec<Datum>>> {
         let id = (t.oid, cols.to_vec(), format!("{pk:?}"));
         if !self.sets.contains_key(&id) {
             let from = types(t, cols);
-            let mut set = BTreeSet::new();
-            for (_, row) in self.storage.scan(self.txn, t.oid)? {
+            let mut set = BTreeMap::new();
+            for (key, row) in self.storage.scan(txn, t.oid)? {
                 let k = key_of(&row, cols);
                 if k.iter().any(|d| d.is_null()) {
                     continue;
                 }
                 if let Some(c) = cmp_key(&k, &from, pk) {
-                    set.insert(KeyVec(c));
+                    set.insert(KeyVec(c), key);
                 }
             }
             self.sets.insert(id.clone(), set);
         }
         Ok(&self.sets[&id])
     }
+
+    fn get_latest(&mut self, txn: &Txn, t: &Table, cols: &[usize], pk: &[&DataType]) -> PgResult<&BTreeMap<KeyVec, Option<u64>>> {
+        let id = (t.oid, cols.to_vec(), format!("{pk:?}"));
+        if !self.latest.contains_key(&id) {
+            let from = types(t, cols);
+            let mut set = BTreeMap::new();
+            for (_, row, deleter) in self.storage.scan_committed(txn, t.oid)? {
+                let k = key_of(&row, cols);
+                if k.iter().any(|d| d.is_null()) {
+                    continue;
+                }
+                if let Some(c) = cmp_key(&k, &from, pk) {
+                    let e = set.entry(KeyVec(c)).or_insert(deleter);
+                    if deleter.is_none() {
+                        *e = None;
+                    }
+                }
+            }
+            self.latest.insert(id.clone(), set);
+        }
+        Ok(&self.latest[&id])
+    }
 }
 
-/// Run queued checks; the first violation is the error
-pub fn evaluate(storage: &Storage, txn: &Txn, cat: &Catalog, pend: &[Pending]) -> PgResult<()> {
+/// Run queued checks; the first violation is the error. A referenced key
+/// that is found is locked until the transaction ends. The error can ask
+/// the caller to wait (WAIT_SQLSTATE) and run the checks again.
+pub fn evaluate(storage: &Storage, txn: &mut Txn, cat: &Catalog, pend: &[Pending]) -> PgResult<()> {
     if pend.is_empty() {
         return Ok(());
     }
-    let mut ks = KeySets { storage, txn, sets: HashMap::new() };
+    let mut ks = KeySets::new(storage);
+    let mut locked: BTreeSet<(u32, Vec<usize>, KeyVec)> = BTreeSet::new();
     for p in pend {
         let Some(fk) = find_fk(cat, p) else { continue };
         let Some((pt, pcols)) = ref_columns(cat, fk) else { continue };
@@ -519,26 +562,33 @@ pub fn evaluate(storage: &Storage, txn: &Txn, cat: &Catalog, pend: &[Pending]) -
                 // the referencing row is still there (RI_FKey_check skips
                 // rows deleted since)
                 let own = cmp_key(key, &ctypes, &ctypes).unwrap_or_default();
-                if !ks.get(c, &fk.columns, &ctypes)?.contains(&KeyVec(own)) {
+                if !ks.get(txn, c, &fk.columns, &ctypes)?.contains_key(&KeyVec(own)) {
                     continue;
                 }
                 let present = match cmp_key(key, &ctypes, &ptypes) {
-                    Some(k) => ks.get(pt, &pcols, &ptypes)?.contains(&KeyVec(k)),
-                    None => false,
+                    Some(k) => ks.get(txn, pt, &pcols, &ptypes)?.get(&KeyVec(k)).cloned(),
+                    None => None,
                 };
-                if !present {
+                let Some(row_key) = present else {
                     return Err(PgError::new(code::FOREIGN_KEY_VIOLATION, format!("insert or update on table \"{}\" violates foreign key constraint \"{}\"", c.name, fk.name))
                         .with_detail(format!("Key ({})=({}) is not present in table \"{}\".", names(c, &fk.columns), format_row(key), pt.name)));
+                };
+                if locked.insert((pt.oid, pcols.clone(), KeyVec(row_key.clone()))) {
+                    storage.lock_key_share(txn, pt.oid, &row_key, &pcols)?;
                 }
             }
             Pending::Unreferenced { table, key, .. } => {
                 let c = &cat.tables[table];
                 let k = KeyVec(cmp_key(key, &ptypes, &ptypes).unwrap_or_default());
                 // ri_Check_Pk_Match(): another row has the key now
-                if ks.get(pt, &pcols, &ptypes)?.contains(&k) {
+                if ks.get(txn, pt, &pcols, &ptypes)?.contains_key(&k) {
                     continue;
                 }
-                if ks.get(c, &fk.columns, &ptypes)?.contains(&k) {
+                let referenced = ks.get_latest(txn, c, &fk.columns, &ptypes)?.get(&k).copied();
+                if let Some(Some(deleter)) = referenced {
+                    return Err(Storage::wait_error(txn, deleter));
+                }
+                if referenced.is_some() {
                     return Err(PgError::new(
                         code::FOREIGN_KEY_VIOLATION,
                         format!("update or delete on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\"", pt.name, fk.name, c.name),
@@ -557,7 +607,7 @@ pub fn initial_check(storage: &Storage, txn: &Txn, cat: &Catalog, c: &Table, fk:
     let Some((pt, pcols)) = ref_columns(cat, fk) else { return Ok(()) };
     let ptypes = types(pt, &pcols);
     let ctypes = types(c, &fk.columns);
-    let mut ks = KeySets { storage, txn, sets: HashMap::new() };
+    let mut ks = KeySets::new(storage);
     for (_, row) in storage.scan(txn, c.oid)? {
         let k = key_of(&row, &fk.columns);
         let nulls = k.iter().filter(|d| d.is_null()).count();
@@ -569,7 +619,7 @@ pub fn initial_check(storage: &Storage, txn: &Txn, cat: &Catalog, c: &Table, fk:
             continue;
         }
         let present = match cmp_key(&k, &ctypes, &ptypes) {
-            Some(x) => ks.get(pt, &pcols, &ptypes)?.contains(&KeyVec(x)),
+            Some(x) => ks.get(txn, pt, &pcols, &ptypes)?.contains_key(&KeyVec(x)),
             None => false,
         };
         if !present {

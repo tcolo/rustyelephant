@@ -409,11 +409,11 @@ impl Session {
             }
         }
         if implicit && self.txn.as_ref().is_some_and(|t| t.implicit) {
-            let t = self.txn.take().unwrap();
+            let mut t = self.txn.take().unwrap();
             if t.failed {
                 self.ri.reset();
                 let _ = self.db.storage.abort(t.txn);
-            } else if let Err(e) = self.run_deferred(&t.txn) {
+            } else if let Err(e) = self.run_deferred(&mut t.txn) {
                 self.ri.reset();
                 let _ = self.db.storage.abort(t.txn);
                 out.push(Err(e));
@@ -425,8 +425,21 @@ impl Session {
     }
 
     fn mark_failed(&mut self) {
-        if let Some(t) = &mut self.txn {
-            t.failed = true;
+        if let Some(mut t) = self.txn.take() {
+            self.fail_txn(&mut t);
+            self.txn = Some(t);
+        }
+    }
+
+    /// AbortCurrentTransaction(): an error ends the transaction's work at
+    /// once, so that sessions waiting for its locks go on; the block itself
+    /// stays until ROLLBACK. With savepoints it may still be resumed by
+    /// ROLLBACK TO, and keeps its locks.
+    fn fail_txn(&self, t: &mut TxnState) {
+        t.failed = true;
+        if t.savepoints.is_empty() {
+            let done = std::mem::replace(&mut t.txn, self.db.storage.begin_for(self.info.pid));
+            let _ = self.db.storage.abort(done);
         }
     }
 
@@ -551,7 +564,7 @@ impl Session {
                 if *chain && self.txn.as_ref().is_none_or(|t| t.implicit) {
                     return pg_err!(code::NO_ACTIVE_SQL_TRANSACTION, "{word} AND CHAIN can only be used in transaction blocks");
                 }
-                let Some(t) = self.txn.take() else {
+                let Some(mut t) = self.txn.take() else {
                     return Ok(ExecResult::command(word).with_warning("there is no transaction in progress"));
                 };
                 let mut r = if t.failed || !commit {
@@ -560,7 +573,7 @@ impl Session {
                     ExecResult::command("ROLLBACK")
                 } else {
                     // deferred RI checks fire at COMMIT
-                    if let Err(e) = self.run_deferred(&t.txn) {
+                    if let Err(e) = self.run_deferred(&mut t.txn) {
                         self.ri.reset();
                         storage.abort(t.txn)?;
                         return Err(e);
@@ -653,7 +666,12 @@ impl Session {
         loop {
             let result = loop {
                 let mark = storage.mark(&state.txn);
+                let queued = self.ri.deferred.len();
                 let r = self.execute_inner(stmt, &mut state.txn, params, param_types);
+                if r.is_err() {
+                    // the checks of the undone statement go with it
+                    self.ri.deferred.truncate(queued);
+                }
                 match r {
                     Err(e) if e.sqlstate == WAIT_SQLSTATE => {
                         storage.rollback_to(&mut state.txn, mark)?;
@@ -675,13 +693,13 @@ impl Session {
             };
             if !autocommit {
                 if result.is_err() {
-                    state.failed = true;
+                    self.fail_txn(&mut state);
                 }
                 self.txn = Some(state);
                 return result;
             }
             let result = match result {
-                Ok(v) => match self.run_deferred(&state.txn) {
+                Ok(v) => match self.run_deferred(&mut state.txn) {
                     Ok(()) => Ok(v),
                     Err(e) => Err(e),
                 },
@@ -698,6 +716,12 @@ impl Session {
                     }
                     Err(e) => return Err(e),
                 },
+                // a deferred check met a key changed since the snapshot
+                Err(e) if e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 100 => {
+                    attempts += 1;
+                    storage.abort(state.txn)?;
+                    state = TxnState::new(storage.begin_for(self.info.pid), false);
+                }
                 Err(e) => {
                     storage.abort(state.txn)?;
                     return Err(e);
@@ -731,13 +755,18 @@ impl Session {
     }
 
     /// The deferred RI checks, at the end of the transaction
-    fn run_deferred(&mut self, txn: &Txn) -> PgResult<()> {
+    fn run_deferred(&mut self, txn: &mut Txn) -> PgResult<()> {
         if self.ri.deferred.is_empty() {
             return Ok(());
         }
         let cat = self.db.catalog(txn, &self.info)?;
         let pend = std::mem::take(&mut self.ri.deferred);
-        crate::ri::evaluate(&self.db.storage, txn, &cat, &pend)
+        loop {
+            match crate::ri::evaluate(&self.db.storage, txn, &cat, &pend) {
+                Err(e) if e.sqlstate == WAIT_SQLSTATE => self.db.storage.wait(txn)?,
+                r => return r,
+            }
+        }
     }
 
     fn execute_inner(&mut self, stmt: &Statement, txn: &mut Txn, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
@@ -1042,8 +1071,13 @@ impl Session {
                     }
                 }
                 if !*deferred {
+                    let queue = self.ri.deferred.clone();
                     let now = self.ri.take_immediate(&cat);
-                    crate::ri::evaluate(storage, txn, &cat, &now)?;
+                    if let Err(e) = crate::ri::evaluate(storage, txn, &cat, &now) {
+                        // still queued if this has to wait and run again
+                        self.ri.deferred = queue;
+                        return Err(e);
+                    }
                 }
                 let r = ExecResult::command("SET CONSTRAINTS");
                 Ok(if warn { r.with_warning("SET CONSTRAINTS can only be used in transaction blocks") } else { r })
@@ -2918,6 +2952,8 @@ fn alter_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionIn
             }
         }
     }
+    let new_fkeys: Vec<_> = t.fkeys.iter().filter(|f| !old.fkeys.iter().any(|o| o.name == f.name)).cloned().collect();
+    lock_referenced(storage, txn, cat, &old.name, &new_fkeys)?;
 
     if retype {
         for c in &t.checks {
@@ -3115,6 +3151,18 @@ fn alter_index_rename(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &Se
     Ok(ExecResult::command("ALTER INDEX"))
 }
 
+/// Adding a foreign key locks the referenced table too (the
+/// ShareRowExclusiveLock of ATAddForeignKeyConstraint): a transaction that
+/// doesn't know the constraint yet must not delete the rows it relies on.
+fn lock_referenced(storage: &Storage, txn: &mut Txn, cat: &Catalog, table: &str, fkeys: &[crate::catalog::ForeignKey]) -> PgResult<()> {
+    for fk in fkeys.iter().filter(|f| f.enforced && f.ref_table != table) {
+        if let Some(p) = cat.tables.get(&fk.ref_table) {
+            storage.mark_ddl(txn, p.oid)?;
+        }
+    }
+    Ok(())
+}
+
 fn create_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, c: &CreateTableStmt) -> PgResult<ExecResult> {
         if cat.tables.contains_key(&c.name) {
             if c.if_not_exists {
@@ -3140,6 +3188,7 @@ fn create_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionI
             let cols = resolve_fkey(cat, &t, k)?;
             t.fkeys[k].ref_columns = cols;
         }
+        lock_referenced(storage, txn, cat, &t.name, &t.fkeys)?;
         let oid = storage.alloc_oid();
         storage.create_tree(txn, oid)?;
         t.oid = oid;
