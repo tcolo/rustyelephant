@@ -1368,6 +1368,54 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     }
                 }
             }
+            // Constraints and indexes belong to the columns they use, a
+            // constraint's index to the constraint, and a foreign key needs
+            // the referenced columns and their unique index. pg_restore -j
+            // orders its work by these.
+            for tb in cat.tables.values() {
+                for ix in table_indexes(tb) {
+                    let (class, id) = match ix.constraint {
+                        Some((coid, _)) => {
+                            dep(1259, ix.oid, 2606, coid, 0, "i");
+                            (2606, coid)
+                        }
+                        None => (1259, ix.oid),
+                    };
+                    let cols: std::collections::BTreeSet<usize> = ix.columns.iter().copied().collect();
+                    for c in cols {
+                        dep(class, id, 1259, tb.oid, c as i64 + 1, "a");
+                    }
+                }
+                for (k, c) in tb.checks.iter().enumerate() {
+                    let cols = check_conkey(tb, &c.expr);
+                    if cols.is_empty() {
+                        dep(2606, check_oid(tb, k), 1259, tb.oid, 0, "a");
+                    }
+                    for c in cols {
+                        dep(2606, check_oid(tb, k), 1259, tb.oid, c, "a");
+                        dep(2606, check_oid(tb, k), 1259, tb.oid, c, "n");
+                    }
+                }
+                for (k, c) in tb.columns.iter().enumerate() {
+                    if c.not_null {
+                        dep(2606, not_null_oid(tb, k + 1), 1259, tb.oid, k as i64 + 1, "a");
+                    }
+                }
+                for (k, f) in tb.fkeys.iter().enumerate() {
+                    let id = fkey_oid(tb, k);
+                    for &c in &f.columns {
+                        dep(2606, id, 1259, tb.oid, c as i64 + 1, "a");
+                    }
+                    if let Some((rel, cols, index)) = fkey_target(cat, f) {
+                        for c in cols {
+                            dep(2606, id, 1259, rel, c, "n");
+                        }
+                        if index != 0 {
+                            dep(2606, id, 1259, index, 0, "n");
+                        }
+                    }
+                }
+            }
             // a default belongs to its column and depends on the sequences
             // it calls nextval() of
             for tb in cat.tables.values() {
