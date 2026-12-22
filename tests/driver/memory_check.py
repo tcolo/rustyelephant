@@ -121,27 +121,46 @@ with k.cursor().copy("copy sink from stdin") as c:
     c.write(b"1\tok\n")
 check("the next copy works", run(k, "select b from sink") == "ok")
 
-# many sessions together pass the server's limit before their own
-peak = 0
-out = []
+# many sessions together pass the server's limit before their own: they give
+# way one at a time, so that some always finish
+SORT = "select count(*) from (select g, g::text || 'x' from generate_series(1, 800000) g order by 2 offset {}) s"
+LOAD = "insert into sink select g, repeat('y', 100) || g from generate_series(1, 100000) g offset {}"
 
 
-def session(q):
-    with connect() as s:
-        out.append(run(s, q))
+def together(queries):
+    global peak
+    peak = 0
+    out = []
+
+    def session(q):
+        with connect() as s:
+            s.execute("begin")
+            out.append(run(s, q))
+            s.execute("rollback")
+    ts = [threading.Thread(target=session, args=(q,)) for q in queries]
+    [t.start() for t in ts]
+    small = []
+    while any(t.is_alive() for t in ts):
+        small.append(run(k, "select count(*) from sink"))
+        time.sleep(0.02)
+    [t.join() for t in ts]
+    return out, set(small)
 
 
-ts = [threading.Thread(target=session, args=(f"select count(*) from (select g, g::text || 'x' from generate_series(1, 800000) g order by 2 offset {i}) s",)) for i in range(8)]
-[t.start() for t in ts]
-small = []
-while any(t.is_alive() for t in ts):
-    small.append(run(k, "select count(*) from sink"))
-    time.sleep(0.02)
-[t.join() for t in ts]
-check("concurrent large statements", peak < LIMIT and all(r == "53200" or isinstance(r, int) for r in out), (out, f"peak {peak} MB"))
-check("some of them finish", any(isinstance(r, int) for r in out), out)
-print("      results:", *out, f"- peak {peak} MB")
-check("small ones go on meanwhile", set(small) == {1}, set(small))
+done = lambda r: isinstance(r, int) or str(r).startswith("INSERT")
+# (what is counted stays within a few percent of the limit; inserts leave more
+# free memory in malloc's hands than sorts do)
+for name, limit, queries in (("sorts", LIMIT, [SORT.format(i) for i in range(8)]), ("sixteen sorts", SERVER * 1.5, [SORT.format(i) for i in range(16)]),
+                             ("sorts and inserts", SERVER * 1.75, [(SORT if i % 2 else LOAD).format(i) for i in range(8)])):
+    rounds, highest = [], 0
+    for _ in range(5):
+        rounds.append(together(queries))
+        highest = max(highest, peak)
+    outs = [r for r, _ in rounds]
+    check(f"concurrent {name}", highest < limit and all(r == "53200" or done(r) for o in outs for r in o), (outs, f"peak {highest} MB"))
+    check(f"concurrent {name}: some finish every time", all(sum(map(done, o)) >= 2 for o in outs), outs)
+    check(f"concurrent {name}: small ones go on meanwhile", all(s == {1} for _, s in rounds), [s for _, s in rounds])
+    print("      finished:", *[sum(map(done, o)) for o in outs], f"- peak {highest} MB")
 check("server is up", proc.poll() is None and run(connect(), "select 1") == 1)
 proc.terminate()
 sys.exit(bool(bad))

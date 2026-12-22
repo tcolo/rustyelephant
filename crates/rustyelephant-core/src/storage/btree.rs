@@ -358,7 +358,7 @@ impl Btrees {
     }
 
     fn visit_range(&mut self, tree: TreeId, pid: PageId, range: &codec::KeyRange, f: &mut dyn FnMut(&LeafTuple) -> bool) -> PgResult<bool> {
-        crate::interrupt::check_for_interrupts()?;
+        crate::interrupt::check_for_interrupts_locked()?;
         let wanted: Vec<usize> = match &self.page(pid).body {
             Body::Leaf(items) => {
                 // binary search to the first candidate, stop past the upper bound
@@ -392,7 +392,7 @@ impl Btrees {
     }
 
     fn visit(&mut self, tree: TreeId, pid: PageId, f: &mut dyn FnMut(&LeafTuple)) -> PgResult<()> {
-        crate::interrupt::check_for_interrupts()?;
+        crate::interrupt::check_for_interrupts_locked()?;
         let n = match &self.page(pid).body {
             Body::Leaf(items) => {
                 items.iter().for_each(|t| f(t));

@@ -56,13 +56,20 @@ pub(crate) fn unpend() {
 /// reported here too.
 #[inline(always)]
 pub fn check_for_interrupts() -> PgResult<()> {
-    if PENDING.load(Ordering::Relaxed) == 0 { Ok(()) } else { process_interrupts() }
+    if PENDING.load(Ordering::Relaxed) == 0 { Ok(()) } else { process_interrupts(false) }
+}
+
+/// The same where a lock is held that other sessions need: this returns at
+/// once, while the other one may pause a large statement
+#[inline(always)]
+pub fn check_for_interrupts_locked() -> PgResult<()> {
+    if PENDING.load(Ordering::Relaxed) == 0 { Ok(()) } else { process_interrupts(true) }
 }
 
 #[cold]
 #[inline(never)]
-fn process_interrupts() -> PgResult<()> {
-    crate::memory::check_limits()?;
+fn process_interrupts(locked: bool) -> PgResult<()> {
+    crate::memory::check_limits(locked, || CURRENT.with(|c| c.borrow().0.load(Ordering::Relaxed)))?;
     CURRENT.with(|c| {
         let c = c.borrow();
         if c.0.load(Ordering::Relaxed) {

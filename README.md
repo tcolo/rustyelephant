@@ -416,7 +416,7 @@ Not yet: `statement_timeout`, `lock_timeout` and `pg_cancel_backend()`.
 Sorts, hash tables, windows, aggregates and results are kept in memory (there is no `work_mem` and no spilling to disk yet), so a statement that needs too much fails with `53200 out of memory` rather than having the kernel kill the server:
 
 - `--statement-memory MB`: what one statement may use; half of `--max-memory` by default.
-- `--max-memory MB`: what the server may use; 60% of the machine's or container's memory by default. Past it, one large statement at a time is stopped, and small ones go on. The process can grow about a third larger than this, since malloc needs more than what is counted.
+- `--max-memory MB`: what the server may use; 60% of the machine's or container's memory by default. Past it, one large statement at a time is stopped; the other large ones pause until its memory is back, and small ones go on. What is counted stays within a few percent of the limit, but malloc needs more: the process can grow about a third larger, and up to 60% larger while many sessions load and sort large amounts at once.
 
 The server's allocator does the counting (`memory.rs`), and `check_for_interrupts()` raises the error. Single values are limited to 1 GB as in PostgreSQL (`MaxAllocSize`). With `--in-memory`, stored data counts toward `--max-memory` too, but small statements are never stopped, so the data itself can still outgrow the machine.
 

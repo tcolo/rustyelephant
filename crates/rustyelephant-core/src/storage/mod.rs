@@ -224,7 +224,15 @@ pub fn serialization_failure() -> PgError {
     PgError::new(crate::error::code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update")
 }
 
-impl Inner {
+/// What decides which version of a tuple a snapshot sees, apart from the
+/// trees, so that a scan can look at the tuples where they are
+#[derive(Clone, Copy)]
+struct Versions<'a> {
+    xacts: &'a HashMap<Oxid, XState>,
+    undo: &'a Undo,
+}
+
+impl Versions<'_> {
     fn xstate(&self, x: Oxid) -> XState {
         if x == 0 {
             return XState::Committed(0);
@@ -249,6 +257,25 @@ impl Inner {
             hdr = h;
             row = r;
         }
+    }
+}
+
+impl Inner {
+    fn versions(&self) -> Versions<'_> {
+        Versions { xacts: &self.xacts, undo: &self.undo }
+    }
+
+    /// The trees, and what tells their tuples' versions apart
+    fn split(&mut self) -> (&mut Btrees, Versions<'_>) {
+        (&mut self.bt, Versions { xacts: &self.xacts, undo: &self.undo })
+    }
+
+    fn xstate(&self, x: Oxid) -> XState {
+        self.versions().xstate(x)
+    }
+
+    fn read_version(&self, t: &LeafTuple, own: Oxid, snap: Csn) -> Option<Row> {
+        self.versions().read_version(t, own, snap)
     }
 
     fn horizon(&self) -> Csn {
@@ -618,7 +645,7 @@ impl Storage {
         while g.blocks(holder, writes) {
             // wake up now and then to see a cancellation
             g = self.cv.wait_timeout(g, std::time::Duration::from_millis(50)).unwrap_or_else(|p| p.into_inner()).0;
-            if let Err(e) = crate::interrupt::check_for_interrupts() {
+            if let Err(e) = crate::interrupt::check_for_interrupts_locked() {
                 g.waits.remove(&txn.oxid);
                 return Err(e);
             }
@@ -637,15 +664,10 @@ impl Storage {
         if !g.bt.has_tree(tree) {
             return Err(PgError::new("XX000", format!("storage tree {tree} does not exist")));
         }
-        let mut tuples = Vec::new();
-        g.bt.for_each(tree, &mut |t| tuples.push(t.clone()))?;
-        Ok(tuples
-            .into_iter()
-            .filter_map(|t| {
-                let r = g.read_version(&t, txn.oxid, txn.snapshot)?;
-                Some((t.key, r))
-            })
-            .collect())
+        let (bt, v) = g.split();
+        let mut out = Vec::new();
+        bt.for_each(tree, &mut |t| out.extend(v.read_version(t, txn.oxid, txn.snapshot).map(|r| (t.key.clone(), r))))?;
+        Ok(out)
     }
 
     /// The first `n` tuples of a tree: their visible rows, and the last
@@ -655,13 +677,17 @@ impl Storage {
         if !g.bt.has_tree(tree) {
             return Err(PgError::new("XX000", format!("storage tree {tree} does not exist")));
         }
-        let mut tuples = Vec::new();
-        g.bt.for_each_range_while(tree, &KeyRange::default(), &mut |t| {
-            tuples.push(t.clone());
-            tuples.len() < n
+        let (bt, v) = g.split();
+        let (mut seen, mut out, mut last) = (0, Vec::new(), None);
+        bt.for_each_range_while(tree, &KeyRange::default(), &mut |t| {
+            seen += 1;
+            out.extend(v.read_version(t, txn.oxid, txn.snapshot));
+            if seen == n {
+                last = Some(t.key.clone());
+            }
+            seen < n
         })?;
-        let more = if tuples.len() == n { tuples.last().map(|t| t.key.clone()) } else { None };
-        Ok((tuples.into_iter().filter_map(|t| g.read_version(&t, txn.oxid, txn.snapshot)).collect(), more))
+        Ok((out, last))
     }
 
     /// Visible rows whose keys follow `key`.
@@ -676,15 +702,10 @@ impl Storage {
         if !g.bt.has_tree(tree) {
             return Err(PgError::new("XX000", format!("storage tree {tree} does not exist")));
         }
-        let mut tuples = Vec::new();
-        g.bt.for_each_range(tree, range, &mut |t| tuples.push(t.clone()))?;
-        Ok(tuples
-            .into_iter()
-            .filter_map(|t| {
-                let r = g.read_version(&t, txn.oxid, txn.snapshot)?;
-                Some((t.key, r))
-            })
-            .collect())
+        let (bt, v) = g.split();
+        let mut out = Vec::new();
+        bt.for_each_range(tree, range, &mut |t| out.extend(v.read_version(t, txn.oxid, txn.snapshot).map(|r| (t.key.clone(), r))))?;
+        Ok(out)
     }
 
     pub fn get(&self, txn: &Txn, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<Option<Row>> {
@@ -706,25 +727,25 @@ impl Storage {
 
     fn latest(&self, txn: &Txn, tree: TreeId, range: Option<&KeyRange>) -> PgResult<Vec<(Key, Row, Option<Oxid>)>> {
         let mut g = self.lock();
-        let mut tuples = Vec::new();
-        match range {
-            Some(r) => g.bt.for_each_range(tree, r, &mut |t| tuples.push(t.clone()))?,
-            None => g.bt.for_each(tree, &mut |t| tuples.push(t.clone()))?,
-        }
+        let (bt, v) = g.split();
         let mut out = Vec::new();
-        for t in tuples {
+        let mut add = |t: &LeafTuple| {
             if t.hdr.xact == txn.oxid {
                 if !t.hdr.deleted {
-                    out.push((t.key, t.row, None));
+                    out.push((t.key.clone(), t.row.clone(), None));
                 }
-                continue;
+                return;
             }
-            match g.xstate(t.hdr.xact) {
+            match v.xstate(t.hdr.xact) {
                 // a running transaction's insert or delete: the value is in doubt
-                XState::InProgress => out.push((t.key, t.row, Some(t.hdr.xact))),
-                XState::Committed(_) if !t.hdr.deleted => out.push((t.key, t.row, None)),
+                XState::InProgress => out.push((t.key.clone(), t.row.clone(), Some(t.hdr.xact))),
+                XState::Committed(_) if !t.hdr.deleted => out.push((t.key.clone(), t.row.clone(), None)),
                 _ => {}
             }
+        };
+        match range {
+            Some(r) => bt.for_each_range(tree, r, &mut add)?,
+            None => bt.for_each(tree, &mut add)?,
         }
         Ok(out)
     }
@@ -779,17 +800,16 @@ impl Storage {
         if !g.bt.has_tree(tree) {
             return Err(PgError::new("XX000", format!("storage tree {tree} does not exist")));
         }
-        let mut tuples = Vec::new();
-        g.bt.for_each(tree, &mut |t| tuples.push(t.clone()))?;
         let last = g.last_csn;
-        Ok(tuples
-            .into_iter()
-            .filter_map(|t| {
-                let r = g.read_version(&t, txn.oxid, last)?;
-                let doubt = (t.hdr.deleted && t.hdr.xact != txn.oxid && g.xstate(t.hdr.xact) == XState::InProgress).then_some(t.hdr.xact);
-                Some((t.key, r, doubt))
-            })
-            .collect())
+        let (bt, v) = g.split();
+        let mut out = Vec::new();
+        bt.for_each(tree, &mut |t| {
+            if let Some(r) = v.read_version(t, txn.oxid, last) {
+                let doubt = (t.hdr.deleted && t.hdr.xact != txn.oxid && v.xstate(t.hdr.xact) == XState::InProgress).then_some(t.hdr.xact);
+                out.push((t.key.clone(), r, doubt));
+            }
+        })?;
+        Ok(out)
     }
 
     /// Ask the caller to wait for `holder`, as a conflicting write does.

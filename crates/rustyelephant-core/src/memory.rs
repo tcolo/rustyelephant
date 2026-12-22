@@ -8,6 +8,9 @@
 //! the statement began is what the statement uses. When that passes the
 //! statement limit, or a large statement runs while the whole process is
 //! past the server limit, the next check_for_interrupts() raises the error.
+//! For the server limit that is one statement at a time: the other large
+//! ones pause until its memory is back. If they went on, they would use up
+//! any margin before it is, with more threads than processors, and all fail.
 
 use crate::error::{PgError, PgResult, code};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -72,11 +75,13 @@ static SERVER_LIMIT: AtomicIsize = AtomicIsize::new(isize::MAX);
 static TOTAL: AtomicIsize = AtomicIsize::new(0);
 
 /// A statement was picked to give up its memory because the server is past
-/// its limit. While it unwinds the others go on, up to a margin.
+/// its limit. While it unwinds the other large ones pause.
 static VICTIM: AtomicBool = AtomicBool::new(false);
 
 /// Threads add to the totals in batches of this size
 const BATCH: isize = 1 << 20;
+/// How long a statement pauses for a victim at most, in case that is stuck
+const MAX_PAUSE: std::time::Duration = std::time::Duration::from_secs(5);
 /// Below this, a statement never makes malloc return free memory
 const TRIM_MIN: isize = 16 << 20;
 
@@ -108,6 +113,8 @@ struct Thread {
 enum Limit {
     Statement,
     Server,
+    /// another statement gives up its memory: wait for it
+    Pause,
 }
 
 thread_local! {
@@ -131,9 +138,9 @@ impl Thread {
         let server = SERVER_LIMIT.load(Ordering::Relaxed);
         let over = if used > STATEMENT_LIMIT.load(Ordering::Relaxed) {
             Limit::Statement
-        } else if total > server && used > server / 16 && (self.pick_victim() || total - server > server / 8) {
+        } else if total > server && used > server / 16 {
             // small statements go on: stopping them would not help
-            Limit::Server
+            if self.pick_victim() { Limit::Server } else { Limit::Pause }
         } else {
             return;
         };
@@ -230,13 +237,14 @@ impl Drop for StatementMemory {
             t.active.set(false);
             t.clear();
             t.flush();
-            t.peak.get()
+            // what it held, or what it freed of others': a ROLLBACK
+            t.peak.get().max(-t.used.get())
         });
         // glibc keeps free memory in the thread's arena. Returning it takes
         // time, so only do it after a statement that is large for the server,
-        // or when memory is short.
+        // or when a good part of what the process holds is free.
         let server = SERVER_LIMIT.load(Ordering::Relaxed);
-        if peak > TRIM_MIN && (peak > server / 8 || TOTAL.load(Ordering::Relaxed) + peak > server / 2) {
+        if peak > TRIM_MIN && (peak > server / 8 || much_free()) {
             trim();
         }
         // its memory is free now
@@ -258,11 +266,22 @@ fn trim() {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn trim() {}
 
+/// Does the process hold much more than what is in use?
+fn much_free() -> bool {
+    resident().saturating_sub(TOTAL.load(Ordering::Relaxed)) > SERVER_LIMIT.load(Ordering::Relaxed) / 8
+}
+
+/// What the process holds in memory, where /proc tells
+fn resident() -> isize {
+    let pages = std::fs::read_to_string("/proc/self/statm").ok().and_then(|s| s.split(' ').nth(1)?.parse::<isize>().ok());
+    pages.unwrap_or(0) * 4096
+}
+
 fn error(limit: Limit) -> PgError {
     let mb = |v: &AtomicIsize| v.load(Ordering::Relaxed) >> 20;
     let detail = match limit {
         Limit::Statement => format!("The statement needs more than the {} MB that one statement may use.", mb(&STATEMENT_LIMIT)),
-        Limit::Server => format!("The server uses more than its {} MB, and this statement is one of the large ones.", mb(&SERVER_LIMIT)),
+        Limit::Server | Limit::Pause => format!("The server uses more than its {} MB, and this statement is one of the large ones.", mb(&SERVER_LIMIT)),
     };
     PgError::new("53200", "out of memory").with_detail(detail)
 }
@@ -272,10 +291,58 @@ pub fn statement_too_large() -> PgError {
     error(Limit::Statement)
 }
 
-/// Called by check_for_interrupts() when something is pending
-pub fn check_limits() -> PgResult<()> {
-    match THREAD.with(|t| t.clear()) {
-        Some(l) => Err(error(l)),
+/// Called by check_for_interrupts() when something is pending. `locked`:
+/// the caller holds a lock that others need, so this cannot pause
+pub fn check_limits(locked: bool, cancelled: impl Fn() -> bool) -> PgResult<()> {
+    THREAD.with(|t| match t.over.get() {
         None => Ok(()),
+        Some(Limit::Pause) if locked => {
+            // at the next check, unless this is where the memory goes
+            if far_over() {
+                t.clear();
+                return Err(error(Limit::Server));
+            }
+            Ok(())
+        }
+        Some(Limit::Pause) => {
+            t.clear();
+            pause(t, cancelled)
+        }
+        Some(l) => {
+            t.clear();
+            Err(error(l))
+        }
+    })
+}
+
+fn over_by() -> isize {
+    TOTAL.load(Ordering::Relaxed) - SERVER_LIMIT.load(Ordering::Relaxed)
+}
+
+fn far_over() -> bool {
+    over_by() > SERVER_LIMIT.load(Ordering::Relaxed) / 8
+}
+
+/// Wait until the server is below its limit again. If the victim's memory
+/// was not enough, this statement is the next one
+fn pause(t: &Thread, cancelled: impl Fn() -> bool) -> PgResult<()> {
+    // the time to return what malloc keeps, by one thread
+    static TRIMMING: AtomicBool = AtomicBool::new(false);
+    if !TRIMMING.swap(true, Ordering::Relaxed) {
+        if much_free() {
+            trim();
+        }
+        TRIMMING.store(false, Ordering::Relaxed);
     }
+    let start = std::time::Instant::now();
+    while over_by() > 0 && !cancelled() {
+        if t.pick_victim() || (start.elapsed() > MAX_PAUSE && far_over()) {
+            return Err(error(Limit::Server));
+        }
+        if start.elapsed() > MAX_PAUSE {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    Ok(())
 }
