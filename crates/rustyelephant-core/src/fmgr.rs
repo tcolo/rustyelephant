@@ -358,6 +358,11 @@ static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
     ("to_regnamespace", C::ToReg(crate::types::RegKind::Namespace), Declared),
     ("to_regrole", C::ToReg(crate::types::RegKind::Role), Declared),
     ("current_schemas", C::CurrentSchemas, Declared),
+    ("pg_is_in_recovery", C::AlwaysFalse, Declared),
+    ("acldefault_sql", C::AclDefault, Declared),
+    ("pg_export_snapshot", C::ExportSnapshot, Declared),
+    // no tablespaces besides the built-in ones
+    ("pg_tablespace_location", C::AlwaysNull, Declared),
     // sequence.c
     ("nextval_oid", C::NextVal, Declared),
     ("currval_oid", C::CurrVal, Declared),
@@ -374,6 +379,7 @@ static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
     ("array_append", C::ArrayAppend, Declared),
     ("array_prepend", C::ArrayPrepend, Declared),
     ("array_position", C::ArrayPosition, Declared),
+    ("array_remove", C::ArrayRemove, Declared),
     ("pg_backend_pid", C::PgBackendPid, Declared),
     ("pg_table_size", C::RelationSize, Declared),
     ("pg_relation_size", C::RelationSize, Declared),

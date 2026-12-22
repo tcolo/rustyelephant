@@ -67,17 +67,21 @@ impl Database {
                 _ => "table".to_string(),
             };
             let oid = *oid as u32;
+            if kind == "schema" {
+                cat.schema_comment = Some(if sql == "\u{0}" { None } else { Some(sql.clone()) });
+                continue;
+            }
             if kind == "sequence" {
                 let parsed = match crate::parser::parse(sql) {
                     Ok(stmts) => match stmts.into_iter().next() {
-                        Some(Statement::CreateSequence { options, .. }) => crate::sequence::params_from(&options),
+                        Some(Statement::CreateSequence { options, comment, .. }) => crate::sequence::params_from(&options).map(|p| (p, comment)),
                         _ => Err(PgError::new("XX001", "not a CREATE SEQUENCE statement")),
                     },
                     Err(e) => Err(e),
                 };
                 match parsed {
-                    Ok(params) => {
-                        cat.sequences.insert(name.clone(), crate::catalog::Sequence { name: name.clone(), oid, params, key: (oid, 0), legacy: false, owner: None });
+                    Ok((params, comment)) => {
+                        cat.sequences.insert(name.clone(), crate::catalog::Sequence { name: name.clone(), oid, params, key: (oid, 0), legacy: false, owner: None, comment });
                     }
                     Err(e) => {
                         if self.reported_broken.lock().unwrap_or_else(|e| e.into_inner()).insert(oid) {
@@ -243,6 +247,74 @@ pub struct Session {
     /// a COPY FROM STDIN waiting for its data
     pending_copy: Option<Box<CopyStmt>>,
     copy_buf: Vec<u8>,
+    /// PREPARE'd statements: the statement and its parameter types
+    prepared: HashMap<String, (Statement, Vec<DataType>)>,
+    /// open cursors (DECLARE), with their rows materialized
+    cursors: HashMap<String, Cursor>,
+}
+
+/// A cursor: its query's result, read with FETCH / MOVE
+struct Cursor {
+    columns: Vec<OutputColumn>,
+    rows: Vec<Row>,
+    /// 0: before the first row; rows.len() + 1: after the last
+    pos: usize,
+    hold: bool,
+    /// declared in the running transaction
+    in_txn: bool,
+}
+
+impl Cursor {
+    /// PortalRunFetch(): the rows a FETCH returns (or MOVE passes)
+    fn fetch(&mut self, dir: &crate::ast::FetchDir) -> Vec<Row> {
+        use crate::ast::FetchDir as D;
+        let n = self.rows.len() as i64;
+        let mut out = Vec::new();
+        let mut pos = self.pos as i64;
+        match dir {
+            D::Forward(k) => {
+                let k = k.unwrap_or(i64::MAX);
+                let mut taken = 0;
+                while taken < k {
+                    if pos >= n {
+                        pos = n + 1;
+                        break;
+                    }
+                    pos += 1;
+                    out.push(self.rows[pos as usize - 1].clone());
+                    taken += 1;
+                }
+            }
+            D::Backward(k) => {
+                let k = k.unwrap_or(i64::MAX);
+                let mut taken = 0;
+                while taken < k {
+                    if pos <= 1 {
+                        pos = 0;
+                        break;
+                    }
+                    pos -= 1;
+                    out.push(self.rows[pos as usize - 1].clone());
+                    taken += 1;
+                }
+            }
+            D::Absolute(a) => {
+                pos = if *a >= 0 { *a } else { n + 1 + a };
+                pos = pos.clamp(0, n + 1);
+                if pos >= 1 && pos <= n {
+                    out.push(self.rows[pos as usize - 1].clone());
+                }
+            }
+            D::Relative(r) => {
+                pos = (pos + r).clamp(0, n + 1);
+                if pos >= 1 && pos <= n {
+                    out.push(self.rows[pos as usize - 1].clone());
+                }
+            }
+        }
+        self.pos = pos as usize;
+        out
+    }
 }
 
 impl Drop for Session {
@@ -341,8 +413,8 @@ impl Session {
         let tz = crate::datetime::zone_from_setting(&zone).unwrap_or_else(|_| crate::datetime::Tz::utc());
         let mut settings = default_settings();
         settings.insert("timezone".into(), tz.name().to_string());
-        let info = SessionInfo { user: user.to_string(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default(), seq: Some(Arc::new(crate::sequence::SeqSession::new(db.clone()))), pid: 0, set_config: Default::default() };
-        Session { db, txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, pending_copy: None, copy_buf: Vec::new() }
+        let info = SessionInfo { user: user.to_string(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default(), seq: Some(Arc::new(crate::sequence::SeqSession::new(db.clone()))), pid: 0, set_config: Default::default(), txn_snapshot: None };
+        Session { db, txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, pending_copy: None, copy_buf: Vec::new(), prepared: HashMap::new(), cursors: HashMap::new() }
     }
 
     /// Date/time context for this session (time zone, transaction start).
@@ -473,12 +545,34 @@ impl Session {
     pub fn describe(&mut self, stmt: &Statement, hints: &[Option<DataType>]) -> PgResult<(Vec<DataType>, Option<Vec<OutputColumn>>)> {
         crate::stack::set_stack_base();
         crate::datetime::set_ctx(self.datetime_ctx());
+        // FETCH returns its cursor's columns; EXECUTE its statement's
+        match stmt {
+            Statement::Fetch { name, move_only: false, .. } => {
+                return match self.cursors.get(name) {
+                    Some(c) => Ok((vec![], Some(c.columns.clone()))),
+                    None => pg_err!("34000", "cursor \"{name}\" does not exist"),
+                };
+            }
+            Statement::Execute { name, .. } => {
+                if let Some((inner, types)) = self.prepared.get(name).cloned() {
+                    let hints: Vec<Option<DataType>> = types.into_iter().map(Some).collect();
+                    let (_, cols) = self.describe(&inner, &hints)?;
+                    return Ok((vec![], cols));
+                }
+            }
+            _ => {}
+        }
         let stmt = stmt.clone();
         let hints = hints.to_vec();
         self.with_read_txn(move |db, txn, info| {
             let cat = db.catalog(txn, info)?;
             let mut b = Binder::new(&cat, info, &hints);
             let cols = match &stmt {
+                Statement::DeclareCursor { .. } | Statement::CloseCursor { .. } => None,
+                Statement::Execute { name, .. } => {
+                    let _ = name;
+                    None
+                }
                 Statement::Select(s) => Some(b.bind_select(s)?.columns),
                 Statement::Insert(i) => describe_dml(&mut b, &i.table, None, &i.returning, |b| {
                     if let InsertSource::Values(rows) = &i.source {
@@ -546,6 +640,66 @@ impl Session {
         let storage = &db.storage;
         // Transaction control works in any state.
         match stmt {
+            Statement::Prepare { name, types, stmt: inner } => {
+                if self.txn.as_ref().is_some_and(|t| t.failed) {
+                    return pg_err!(code::IN_FAILED_SQL_TRANSACTION, "current transaction is aborted, commands ignored until end of transaction block");
+                }
+                if self.prepared.contains_key(name) {
+                    return pg_err!("42P05", "prepared statement \"{name}\" already exists");
+                }
+                let mut hints = Vec::new();
+                for t in types {
+                    hints.push(Some(t.resolve()?));
+                }
+                let (ptypes, _) = self.describe(inner, &hints)?;
+                self.prepared.insert(name.clone(), ((**inner).clone(), ptypes));
+                return Ok(ExecResult::command("PREPARE"));
+            }
+            Statement::Deallocate { name } => {
+                match name {
+                    None => self.prepared.clear(),
+                    Some(n) => {
+                        if self.prepared.remove(n).is_none() {
+                            return pg_err!("26000", "prepared statement \"{n}\" does not exist");
+                        }
+                    }
+                }
+                return Ok(ExecResult::command(if name.is_none() { "DEALLOCATE ALL" } else { "DEALLOCATE" }));
+            }
+            Statement::Execute { name, args } => {
+                let Some((inner, ptypes)) = self.prepared.get(name).cloned() else {
+                    return pg_err!("26000", "prepared statement \"{name}\" does not exist");
+                };
+                if args.len() != ptypes.len() {
+                    return Err(PgError::new(code::SYNTAX_ERROR, format!("wrong number of parameters for prepared statement \"{name}\""))
+                        .with_detail(format!("Expected {} parameters but got {}.", ptypes.len(), args.len())));
+                }
+                // EvaluateParams(): each argument coerced to its parameter's type
+                let args = args.clone();
+                let want = ptypes.clone();
+                let vals = self.with_read_txn(move |db, txn, info| {
+                    let cat = db.catalog(txn, info)?;
+                    let mut b = Binder::new(&cat, info, &[]);
+                    b.push_empty_scope("EXECUTE parameters");
+                    let src = TxnRows { storage: &db.storage, txn, catalog: &cat };
+                    let ctx = ExecCtx::new(&cat, &src, &[], info);
+                    let mut vals = Vec::new();
+                    for (k, (a, ty)) in args.iter().zip(&want).enumerate() {
+                        let (x, t) = b.bind_scalar(a)?;
+                        let x = b.coerce_assign(x, &t, &format!("${}", k + 1), ty).map_err(|e| {
+                            if crate::analyze::is_input_error(&e) {
+                                return crate::analyze::errpos(e, a.location());
+                            }
+                            PgError::new(code::DATATYPE_MISMATCH, format!("parameter ${} of type {} cannot be coerced to the expected type {}", k + 1, t.name(), ty.name()))
+                                .with_hint("You will need to rewrite or cast the expression.")
+                        })?;
+                        vals.push(eval(&x, &vec![], &ctx, None)?);
+                    }
+                    Ok(vals)
+                })?;
+                let types: Vec<Option<DataType>> = ptypes.into_iter().map(Some).collect();
+                return self.execute_stmt(&inner, &vals, &types);
+            }
             Statement::Begin => {
                 if let Some(t) = &mut self.txn {
                     if t.implicit {
@@ -571,6 +725,10 @@ impl Session {
                 let Some(mut t) = self.txn.take() else {
                     return Ok(ExecResult::command(word).with_warning("there is no transaction in progress"));
                 };
+                let committed = !(t.failed || !commit);
+                // portals end with the transaction, except held ones it committed
+                self.cursors.retain(|_, c| c.hold && (committed || !c.in_txn));
+                self.cursors.values_mut().for_each(|c| c.in_txn = false);
                 let mut r = if t.failed || !commit {
                     self.ri.reset();
                     storage.abort(t.txn)?;
@@ -774,7 +932,8 @@ impl Session {
     }
 
     fn execute_inner(&mut self, stmt: &Statement, txn: &mut Txn, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
-        let info = self.info.clone();
+        let mut info = self.info.clone();
+        info.txn_snapshot = Some((txn.oxid, txn.snapshot));
         let db = self.db.clone();
         let storage = &db.storage;
         let cat = db.catalog(txn, &info)?;
@@ -914,7 +1073,70 @@ impl Session {
                 Ok(ExecResult::command(&format!("SELECT {n}")))
             }
             Statement::CreateIndex(ci) => create_index(storage, txn, &cat, ci),
-            Statement::CreateSequence { name, if_not_exists, options } => crate::sequence::create_sequence(storage, txn, &cat, name, *if_not_exists, options),
+            Statement::DeclareCursor { name, hold, query } => {
+                if self.autocommit_stmt && !*hold {
+                    return pg_err!(code::NO_ACTIVE_SQL_TRANSACTION, "DECLARE CURSOR can only be used in transaction blocks");
+                }
+                if self.cursors.contains_key(name) {
+                    return pg_err!("42P03", "cursor \"{name}\" already exists");
+                }
+                let mut b = Binder::new(&cat, &info, param_types);
+                let q = optimizer::optimize_query(b.bind_select(query)?, &cat, &ps);
+                let src = TxnRows { storage, txn, catalog: &cat };
+                let ctx = ExecCtx::new(&cat, &src, params, &info);
+                let rows = exec_query(&q, &ctx, None)?;
+                self.cursors.insert(name.clone(), Cursor { columns: q.columns, rows, pos: 0, hold: *hold, in_txn: !self.autocommit_stmt });
+                Ok(ExecResult::command("DECLARE CURSOR"))
+            }
+            Statement::Fetch { name, dir, move_only } => {
+                let Some(c) = self.cursors.get_mut(name) else {
+                    return pg_err!("34000", "cursor \"{name}\" does not exist");
+                };
+                let rows = c.fetch(dir);
+                let n = rows.len();
+                if *move_only {
+                    return Ok(ExecResult::command(format!("MOVE {n}")));
+                }
+                Ok(ExecResult { columns: Some(c.columns.clone()), rows, tag: format!("FETCH {n}"), notices: vec![], txn_event: None, copy: None })
+            }
+            Statement::CloseCursor { name } => {
+                match name {
+                    None => self.cursors.clear(),
+                    Some(n) => {
+                        if self.cursors.remove(n).is_none() {
+                            return pg_err!("34000", "cursor \"{n}\" does not exist");
+                        }
+                    }
+                }
+                Ok(ExecResult::command("CLOSE CURSOR"))
+            }
+            Statement::SetTransactionSnapshot { id } => {
+                if self.autocommit_stmt {
+                    return pg_err!(code::NO_ACTIVE_SQL_TRANSACTION, "SET TRANSACTION can only be used in transaction blocks");
+                }
+                let bad = || PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid snapshot identifier: \"{id}\""));
+                let (c, o) = id.split_once('-').ok_or_else(bad)?;
+                let csn = u64::from_str_radix(c, 16).map_err(|_| bad())?;
+                let oxid = u64::from_str_radix(o, 16).map_err(|_| bad())?;
+                if !storage.import_snapshot(txn, oxid, csn) {
+                    return pg_err!(code::INVALID_PARAMETER_VALUE, "could not import the requested snapshot");
+                }
+                Ok(ExecResult::command("SET"))
+            }
+            Statement::Lock { names } => {
+                if self.autocommit_stmt {
+                    return pg_err!(code::NO_ACTIVE_SQL_TRANSACTION, "LOCK TABLE can only be used in transaction blocks");
+                }
+                for n in names {
+                    if !cat.tables.contains_key(n) && !cat.sequences.contains_key(n) {
+                        return Err(cat.missing(n));
+                    }
+                }
+                Ok(ExecResult::command("LOCK TABLE"))
+            }
+            Statement::Prepare { .. } | Statement::Execute { .. } | Statement::Deallocate { .. } => unreachable!(),
+            Statement::Comment { on, text } => comment_on(storage, txn, &cat, on, text.as_deref()),
+            Statement::CreateSequence { name, if_not_exists, options, .. } => crate::sequence::create_sequence(storage, txn, &cat, name, *if_not_exists, options),
             Statement::AlterSequence { name, if_exists, action } => crate::sequence::alter_sequence(storage, txn, &cat, &info, name, *if_exists, action),
             Statement::DropSequence { names, if_exists, cascade } => crate::sequence::drop_sequences(storage, txn, &cat, names, *if_exists, *cascade),
             Statement::AlterTable(a) => alter_table(storage, txn, &cat, &info, a),
@@ -1108,6 +1330,8 @@ impl Session {
                 let name = name.to_lowercase();
                 let value = match name.as_str() {
                     "transaction_isolation" | "default_transaction_isolation" => "repeatable read".to_string(),
+                    // an empty path shows as ""
+                    "search_path" if value.trim().is_empty() => "\"\"".to_string(),
                     "timezone" => {
                         let tz = crate::datetime::zone_from_setting(value)?;
                         let shown = tz.name().to_string();
@@ -1304,7 +1528,7 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
         }
         add(idx, primary, tc.name.as_ref(), &mut columns)?;
     }
-    let mut t = Table { name: c.name.clone(), oid, columns, unique, indexes: vec![], checks: vec![], fkeys: vec![] };
+    let mut t = Table { name: c.name.clone(), oid, columns, unique, indexes: vec![], checks: vec![], fkeys: vec![], comments: c.comments.iter().cloned().collect() };
     // CHECK and FOREIGN KEY constraints in the order they appear
     let mut cons: Vec<&TableConstraint> = c.columns.iter().flat_map(|cd| cd.constraints.iter()).chain(c.constraints.iter().filter(|tc| tc.check.is_some() || tc.fk.is_some())).collect();
     cons.sort_by_key(|tc| tc.loc.get().unwrap_or(usize::MAX));
@@ -1323,7 +1547,7 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
 fn column_from_def(cd: &crate::ast::ColumnDef, ty: DataType, table: &str, validate: bool, cat: &Catalog, seq_names: &mut Vec<String>) -> PgResult<Column> {
     let identity = cd.identity.as_ref().map(|i| if i.always { 'a' } else { 'd' });
     let seq = if let Some((name, oid, opts)) = &cd.owned_seq {
-        Some(crate::catalog::OwnedSeq { name: name.clone(), oid: *oid, params: crate::sequence::params_from(opts)? })
+        Some(crate::catalog::OwnedSeq { name: name.clone(), oid: *oid, params: crate::sequence::params_from(opts)?, comment: cd.owned_seq_comment.clone() })
     } else if validate && (cd.serial || cd.identity.is_some()) {
         let opts = cd.identity.as_ref().map(|i| i.options.as_slice()).unwrap_or(&[]);
         let s = crate::sequence::column_sequence(cat, table, &cd.name, &ty, cd.identity.is_some(), opts, seq_names)?;
@@ -1332,7 +1556,7 @@ fn column_from_def(cd: &crate::ast::ColumnDef, ty: DataType, table: &str, valida
     } else if cd.serial || cd.identity.is_some() {
         // written by an older version: the sequence follows the column
         let name = cd.seq_name.clone().unwrap_or_else(|| format!("{table}_{}_seq", cd.name));
-        Some(crate::catalog::OwnedSeq { name, oid: None, params: crate::catalog::SeqParams::ascending(ty.clone()) })
+        Some(crate::catalog::OwnedSeq { name, oid: None, params: crate::catalog::SeqParams::ascending(ty.clone()), comment: None })
     } else {
         None
     };
@@ -2470,6 +2694,9 @@ fn table_sql(t: &Table) -> String {
                 s.push_str(&format!(" OID {o}"));
             }
             s.push_str(&format!(" ({})", crate::sequence::params_sql(&sq.params)));
+            if let Some(cm) = &sq.comment {
+                s.push_str(&format!(" COMMENT {}", crate::sequence::quote_literal(cm)));
+            }
         }
         if let Some(nn) = c.not_null_name.as_ref().filter(|_| c.not_null) {
             s.push_str(&format!(" CONSTRAINT {} NOT NULL", quote_ident(nn)));
@@ -2507,7 +2734,27 @@ fn table_sql(t: &Table) -> String {
     for f in &t.fkeys {
         parts.push(fkey_sql(t, f));
     }
-    format!("CREATE TABLE {} ({})", quote_ident(&t.name), parts.join(", "))
+    let mut sql = format!("CREATE TABLE {} ({})", quote_ident(&t.name), parts.join(", "));
+    let mut tc = t.clone();
+    tc.prune_comments();
+    if !tc.comments.is_empty() {
+        use crate::catalog::CommentTarget as T;
+        let items: Vec<String> = tc
+            .comments
+            .iter()
+            .map(|(k, v)| {
+                let v = crate::sequence::quote_literal(v);
+                match k {
+                    T::Table => format!("TABLE {v}"),
+                    T::Column(c) => format!("COLUMN {} {v}", quote_ident(c)),
+                    T::Constraint(c) => format!("CONSTRAINT {} {v}", quote_ident(c)),
+                    T::Index(i) => format!("INDEX {} {v}", quote_ident(i)),
+                }
+            })
+            .collect();
+        sql.push_str(&format!(" COMMENTS ({})", items.join(", ")));
+    }
+    sql
 }
 
 fn fkey_sql(t: &Table, f: &crate::catalog::ForeignKey) -> String {
@@ -2895,6 +3142,7 @@ fn alter_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionIn
                 }
                 freeze_seq_names(&mut t);
                 t.columns[i].name = to.clone();
+                t.rename_comment(crate::catalog::CommentTarget::Column(from.clone()), crate::catalog::CommentTarget::Column(to.clone()));
                 // CHECK expressions and foreign keys name the column
                 for c in t.checks.iter_mut() {
                     rename_column_refs(&mut c.expr, from, to);
@@ -2924,10 +3172,12 @@ fn alter_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionIn
                 for c in t.checks.iter_mut().filter(|c| &c.name == from) {
                     c.name = to.clone();
                 }
+                t.rename_comment(crate::catalog::CommentTarget::Constraint(from.clone()), crate::catalog::CommentTarget::Constraint(to.clone()));
                 for f in t.fkeys.iter_mut().filter(|f| &f.name == from) {
                     f.name = to.clone();
                 }
             }
+            AlterAction::OwnerTo { role } => check_role(info, role)?,
             AlterAction::AddIdentity { column, always, options } => {
                 let i = col_of(&t, column)?;
                 crate::sequence::add_identity(cat, &mut t, i, *always, options)?;
@@ -2950,6 +3200,8 @@ fn alter_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionIn
                     return pg_err!(code::DUPLICATE_TABLE, "relation \"{to}\" already exists");
                 }
                 t.unique[k].name = to.clone();
+                t.rename_comment(crate::catalog::CommentTarget::Constraint(from.clone()), crate::catalog::CommentTarget::Constraint(to.clone()));
+                t.rename_comment(crate::catalog::CommentTarget::Index(from.clone()), crate::catalog::CommentTarget::Index(to.clone()));
                 for x in t.indexes.iter_mut().filter(|x| x.constraint && &x.name == from) {
                     x.name = to.clone();
                 }
@@ -3112,6 +3364,86 @@ fn alter_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionIn
     Ok(r)
 }
 
+/// CommentObject(): COMMENT ON ... IS 'text' (NULL or '' removes it)
+fn comment_on(storage: &Storage, txn: &mut Txn, cat: &Catalog, on: &crate::ast::CommentOn, text: Option<&str>) -> PgResult<ExecResult> {
+    use crate::ast::CommentOn as O;
+    use crate::catalog::CommentTarget as T;
+    let text = text.filter(|s| !s.is_empty()).map(str::to_string);
+    let table = |n: &str| -> PgResult<&Table> {
+        match cat.tables.get(n) {
+            Some(t) => Ok(t),
+            None if cat.sequences.contains_key(n) || cat.relation_exists(n) => pg_err!(code::WRONG_OBJECT_TYPE, "\"{n}\" is not a table"),
+            None => Err(cat.missing(n)),
+        }
+    };
+    let (t, target) = match on {
+        O::Table(n) => (table(n)?, T::Table),
+        O::Column(n, c) => {
+            let t = table(n)?;
+            if t.column_index(c).is_none() {
+                return pg_err!(code::UNDEFINED_COLUMN, "column \"{c}\" of relation \"{n}\" does not exist");
+            }
+            (t, T::Column(c.clone()))
+        }
+        O::Constraint(c, n) => {
+            let t = table(n)?;
+            let mut names = own_constraint_names(t);
+            names.extend(t.columns.iter().filter(|x| x.not_null).map(|x| crate::syscat::not_null_name(t, x)));
+            if !names.contains(c) {
+                return pg_err!(code::UNDEFINED_OBJECT, "constraint \"{c}\" for table \"{n}\" does not exist");
+            }
+            (t, T::Constraint(c.clone()))
+        }
+        O::Index(n) => {
+            let owner = cat.tables.values().find(|t| t.indexes.iter().any(|i| &i.name == n) || t.unique.iter().any(|u| u.primary && &u.name == n));
+            match owner {
+                Some(t) => (t, T::Index(n.clone())),
+                None if cat.relation_exists(n) => return pg_err!(code::WRONG_OBJECT_TYPE, "\"{n}\" is not an index"),
+                None => return Err(cat.missing(n)),
+            }
+        }
+        O::Sequence(n) => {
+            let Some(s) = cat.sequences.get(n) else {
+                if cat.relation_exists(n) {
+                    return pg_err!(code::WRONG_OBJECT_TYPE, "\"{n}\" is not a sequence");
+                }
+                return Err(cat.missing(n));
+            };
+            crate::sequence::set_comment(storage, txn, cat, s, text)?;
+            return Ok(ExecResult::command("COMMENT"));
+        }
+        O::Schema(s) => {
+            if s != "public" {
+                return pg_err!(code::UNDEFINED_SCHEMA, "schema \"{s}\" does not exist");
+            }
+            let key = vec![Datum::Text("\u{0}schema public".into())];
+            storage.write(txn, CATALOG_TREE, key, WriteMode::Delete, None)?;
+            catalog_insert(storage, txn, "\u{0}schema public", 2200, text.as_deref().unwrap_or("\u{0}"), "schema")?;
+            return Ok(ExecResult::command("COMMENT"));
+        }
+    };
+    let mut t = t.clone();
+    match text {
+        Some(s) => {
+            t.comments.insert(target, s);
+        }
+        None => {
+            t.comments.remove(&target);
+        }
+    }
+    storage.mark_ddl(txn, t.oid)?;
+    write_table_def(storage, txn, &t)?;
+    Ok(ExecResult::command("COMMENT"))
+}
+
+/// OWNER TO: the only role is the session's user, who owns everything
+pub(crate) fn check_role(info: &SessionInfo, role: &str) -> PgResult<()> {
+    if role == info.user || matches!(role, "current_user" | "current_role" | "session_user") {
+        return Ok(());
+    }
+    pg_err!(code::UNDEFINED_OBJECT, "role \"{role}\" does not exist")
+}
+
 /// NOT NULL constraints keep their names when the table or column is
 /// renamed (sequence names are always stored).
 fn freeze_seq_names(t: &mut Table) {
@@ -3152,6 +3484,12 @@ fn alter_index_rename(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &Se
     storage.write(txn, CATALOG_TREE, vec![Datum::Text(idx.name.clone())], WriteMode::Delete, None)?;
     idx.name = to.to_string();
     catalog_insert(storage, txn, &idx.name, idx.oid, &index_sql(t, &idx), "index")?;
+    if t.comments.contains_key(&crate::catalog::CommentTarget::Index(name.to_string())) {
+        let mut t2 = t.clone();
+        t2.rename_comment(crate::catalog::CommentTarget::Index(name.to_string()), crate::catalog::CommentTarget::Index(to.to_string()));
+        t2.indexes.iter_mut().filter(|i| i.name == name).for_each(|i| i.name = to.to_string());
+        write_table_def(storage, txn, &t2)?;
+    }
     Ok(ExecResult::command("ALTER INDEX"))
 }
 

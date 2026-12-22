@@ -316,8 +316,16 @@ fn quote_ident(s: &str) -> String {
 }
 
 /// The catalog row of a sequence that no column owns
-pub fn create_sql(name: &str, p: &SeqParams) -> String {
-    format!("CREATE SEQUENCE {} {}", quote_ident(name), params_sql(p))
+pub fn create_sql(name: &str, p: &SeqParams, comment: Option<&str>) -> String {
+    let mut s = format!("CREATE SEQUENCE {} {}", quote_ident(name), params_sql(p));
+    if let Some(c) = comment {
+        s.push_str(&format!(" COMMENT {}", quote_literal(c)));
+    }
+    s
+}
+
+pub fn quote_literal(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
 }
 
 // ----------------------------------------------------------------------
@@ -549,7 +557,7 @@ pub fn column_sequence(cat: &Catalog, table: &str, col: &str, ty: &DataType, ide
         }
         None => choose_relation_name(cat, table, col, "seq", taken),
     };
-    Ok(OwnedSeq { name, oid: None, params: p })
+    Ok(OwnedSeq { name, oid: None, params: p, comment: None })
 }
 
 /// A name list (schema.name) in the public schema
@@ -614,7 +622,7 @@ pub fn nextval_target(e: &Expr) -> Option<String> {
 }
 
 /// The sequences a default expression calls nextval() of
-fn default_sequences(e: &Expr, out: &mut Vec<String>) {
+pub fn default_sequences(e: &Expr, out: &mut Vec<String>) {
     if let Some(n) = nextval_target(e) {
         out.push(n);
         return;
@@ -704,8 +712,8 @@ pub fn create_sequence(storage: &Storage, txn: &mut Txn, cat: &Catalog, name: &s
         return pg_err!(code::SYNTAX_ERROR, "identifier too long");
     }
     let oid = storage.alloc_oid();
-    crate::engine::catalog_insert(storage, txn, name, oid, &create_sql(name, &p), "sequence")?;
-    let seq = Sequence { name: name.to_string(), oid, params: p.clone(), key: (oid, 0), legacy: false, owner: None };
+    crate::engine::catalog_insert(storage, txn, name, oid, &create_sql(name, &p, None), "sequence")?;
+    let seq = Sequence { name: name.to_string(), oid, params: p.clone(), key: (oid, 0), legacy: false, owner: None, comment: None };
     write_state(storage, &seq, SeqVal { last: lv, log_cnt: 0, called: false });
     if let Some(owned_by) = init.owned_by {
         let mut ch = Changed::new(cat);
@@ -745,9 +753,7 @@ pub fn alter_sequence(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &Se
             Ok(ExecResult::command("ALTER SEQUENCE"))
         }
         AlterSeqAction::OwnerTo(role) => {
-            if role != &info.user && role != "current_user" && role != "session_user" {
-                return pg_err!(code::UNDEFINED_OBJECT, "role \"{role}\" does not exist");
-            }
+            crate::engine::check_role(info, role)?;
             Ok(ExecResult::command("ALTER SEQUENCE"))
         }
         AlterSeqAction::Options(opts) => {
@@ -776,7 +782,7 @@ fn alter_options(storage: &Storage, txn: &mut Txn, cat: &Catalog, seq: &Sequence
             }
             None => {
                 delete_row(storage, txn, &seq.name)?;
-                crate::engine::catalog_insert(storage, txn, &seq.name, seq.oid, &create_sql(&seq.name, &seq.params), "sequence")?;
+                crate::engine::catalog_insert(storage, txn, &seq.name, seq.oid, &create_sql(&seq.name, &seq.params, seq.comment.as_deref()), "sequence")?;
             }
         }
     }
@@ -791,7 +797,7 @@ fn alter_options(storage: &Storage, txn: &mut Txn, cat: &Catalog, seq: &Sequence
         if was && !standalone {
             delete_row(storage, txn, &seq.name)?;
         } else if !was && standalone {
-            crate::engine::catalog_insert(storage, txn, &seq.name, seq.oid, &create_sql(&seq.name, &seq.params), "sequence")?;
+            crate::engine::catalog_insert(storage, txn, &seq.name, seq.oid, &create_sql(&seq.name, &seq.params, seq.comment.as_deref()), "sequence")?;
         }
     }
     ch.write(storage, txn)
@@ -826,7 +832,7 @@ fn process_owned_by(storage: &Storage, ch: &mut Changed, seq: &Sequence, owned_b
         return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot change ownership of identity sequence")
             .with_detail(format!("Sequence \"{}\" is linked to table \"{}\".", seq.name, o.table)));
     }
-    let def = OwnedSeq { name: seq.name.clone(), oid: Some(seq.oid), params: seq.params.clone() };
+    let def = OwnedSeq { name: seq.name.clone(), oid: Some(seq.oid), params: seq.params.clone(), comment: seq.comment.clone() };
     // detach from the current owner
     if let Some(o) = &seq.owner {
         if target.as_ref().is_some_and(|(t, c)| *t == o.table && *c == o.column) {
@@ -867,6 +873,19 @@ pub fn nextval_expr(seq: &str) -> Expr {
     Expr::Func { name: "nextval".into(), args: vec![arg], star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc: Loc::NONE }
 }
 
+/// COMMENT ON SEQUENCE
+pub fn set_comment(storage: &Storage, txn: &mut Txn, cat: &Catalog, seq: &Sequence, text: Option<String>) -> PgResult<()> {
+    let mut ch = Changed::new(cat);
+    match &seq.owner {
+        Some(o) => ch.table(storage, &o.table).columns[o.column].seq.as_mut().unwrap().comment = text,
+        None => {
+            delete_row(storage, txn, &seq.name)?;
+            crate::engine::catalog_insert(storage, txn, &seq.name, seq.oid, &create_sql(&seq.name, &seq.params, text.as_deref()), "sequence")?;
+        }
+    }
+    ch.write(storage, txn)
+}
+
 /// RenameRelation() of a sequence; defaults that name it follow
 pub fn rename(storage: &Storage, txn: &mut Txn, cat: &Catalog, seq: &Sequence, to: &str) -> PgResult<()> {
     if relation_taken(cat, to) {
@@ -879,7 +898,7 @@ pub fn rename(storage: &Storage, txn: &mut Txn, cat: &Catalog, seq: &Sequence, t
         }
         None => {
             delete_row(storage, txn, &seq.name)?;
-            crate::engine::catalog_insert(storage, txn, to, seq.oid, &create_sql(to, &seq.params), "sequence")?;
+            crate::engine::catalog_insert(storage, txn, to, seq.oid, &create_sql(to, &seq.params, seq.comment.as_deref()), "sequence")?;
         }
     }
     for (tn, ci) in dependent_defaults(cat, &seq.name) {
@@ -1032,6 +1051,7 @@ pub fn alter_table_on_sequence(storage: &Storage, txn: &mut Txn, cat: &Catalog, 
             rename(storage, txn, cat, seq, to)?;
             Ok(ExecResult::command("ALTER TABLE"))
         }
+        [crate::ast::AlterAction::OwnerTo { .. }] => Ok(ExecResult::command("ALTER TABLE")),
         _ => pg_err!(code::WRONG_OBJECT_TYPE, "\"{}\" is not a table", seq.name),
     }
 }

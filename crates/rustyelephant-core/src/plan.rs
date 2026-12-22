@@ -294,6 +294,10 @@ pub enum Plan {
     ValuesScan { rows: Vec<Vec<BExpr>> },
     /// set-returning function in FROM; arguments may reference outer rows
     FunctionScan { func: crate::syscat::Srf, args: Vec<BExpr>, ordinality: bool },
+    /// a function in FROM whose arguments use the FROM items before it
+    /// (implicitly LATERAL): its arguments are evaluated against each row
+    /// of `left`, whose columns come first
+    LateralFunction { left: Box<Plan>, func: crate::syscat::Srf, args: Vec<BExpr>, ordinality: bool },
     /// Keep only the first `width` columns (drop resjunk sort columns)
     Trim { input: Box<Plan>, width: usize },
     /// RecursiveUnion: the non-recursive term, then the recursive term run

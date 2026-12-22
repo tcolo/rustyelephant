@@ -98,8 +98,8 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **Functions:** about 45 built-ins, covering string, math and session functions plus `pg_typeof`.
 - **Types:** bool, int2/4/8, float4/8, **numeric** (arbitrary precision with PostgreSQL's scale rules, `select_div_scale`, NaN/±Infinity and `numeric(p,s)`), text, `varchar(n)` and `char(n)`, `bit(n)` and `bit varying(n)` (with `B''`/`X''` constants, the bitwise operators and functions), plus date/time types (below). Unknown-literal and parameter type resolution work as in PostgreSQL.
 - **DDL/DML:** CREATE TABLE (PRIMARY KEY, UNIQUE, NOT NULL, CHECK, FOREIGN KEY / REFERENCES, DEFAULT, serial and identity columns, named constraints), CREATE / ALTER / DROP SEQUENCE, CREATE TABLE AS and SELECT INTO, ALTER TABLE (see below), DROP and TRUNCATE, `CREATE [UNIQUE] INDEX` / `DROP INDEX` / `ALTER INDEX ... RENAME`. INSERT supports VALUES, SELECT, DEFAULT VALUES and OVERRIDING SYSTEM / USER VALUE, and INSERT, UPDATE and DELETE all support RETURNING. Constraint errors carry PostgreSQL's messages and DETAIL lines.
-- **Transactions:** BEGIN, COMMIT and ROLLBACK (with AND CHAIN) at repeatable read, `SAVEPOINT` / `RELEASE` / `ROLLBACK TO` (which also leaves the aborted state), the aborted-transaction state (25P02), and implicit transactions for multi-statement queries. Statements outside a block retry with a fresh snapshot after a conflict, which gives them read committed behavior. Also CHECKPOINT, DEALLOCATE and DISCARD.
-- **Protocol:** simple and extended query, text and binary formats (including binary numeric), typed or inferred parameters, NOTICE/WARNING messages, SQLSTATE plus detail, hint and the error position PostgreSQL reports, and SET/SHOW.
+- **Transactions:** BEGIN, COMMIT and ROLLBACK (with AND CHAIN) at repeatable read, `SAVEPOINT` / `RELEASE` / `ROLLBACK TO` (which also leaves the aborted state), the aborted-transaction state (25P02), and implicit transactions for multi-statement queries. Statements outside a block retry with a fresh snapshot after a conflict, which gives them read committed behavior. Also CHECKPOINT, DISCARD, `LOCK TABLE`, `SET TRANSACTION` (and `SET TRANSACTION SNAPSHOT` with `pg_export_snapshot()`), `PREPARE` / `EXECUTE` / `DEALLOCATE`, and SQL cursors (`DECLARE [SCROLL] CURSOR [WITH HOLD]`, `FETCH` and `MOVE` in every direction, `CLOSE`), whose results are computed at DECLARE.
+- **Protocol:** simple and extended query, text and binary formats (including binary numeric), typed or inferred parameters, NOTICE/WARNING messages, SQLSTATE plus detail, hint and the error position PostgreSQL reports, SET/SHOW and `set_config()`, and empty queries.
 
 ## CHECK and FOREIGN KEY constraints
 
@@ -143,7 +143,7 @@ How it works:
 
 Savepoints use the storage engine's undo marks (the same ones statement-level rollback uses). `ROLLBACK TO` undoes row changes and DDL: created tables, dropped indexes, ALTERs. SQLAlchemy needs savepoints to connect with psycopg, and its inspector and ORM now work.
 
-Not yet: `ALTER TABLE ... OWNER` / `SET (...)` / `ATTACH`, and undoing `SET` on rollback.
+`ALTER TABLE ... OWNER TO` accepts the session's user (the only role). Not yet: `SET (...)` / `ATTACH`, and undoing `SET` on rollback.
 
 ## Query planning
 
@@ -234,10 +234,22 @@ PostgreSQL 19. Drivers and ORMs can introspect the database the same way.
 - **Speed:** `\d table` takes about 80 ms with 300 tables.
 
 **Differences from PostgreSQL:**
-- `\d+` reports `Access method: orioledb`.
+- Tables report the `heap` access method (`pg_am` lists `heap` and `btree`), so that dumps restore into PostgreSQL unchanged; the storage underneath is the OrioleDB-style engine described above.
 - `pg_table_size` and the other size functions return NULL, because page counts aren't visible to the catalog layer.
 - `pg_database` lists only the current database, with collation `C`, the byte order rustyelephant compares text in.
 - `pg_proc` is empty.
+
+## pg_dump and pg_restore
+
+`pg_dump` runs against rustyelephant in every format (plain, custom, directory with parallel `-j` workers, tar, `--inserts`, `--column-inserts`, `-s`, `-a`), and its output restores with psql or `pg_restore` (also in parallel). A dump of a database made in PostgreSQL 19, restored into rustyelephant and dumped again, is byte for byte the dump PostgreSQL makes, and it restores back into PostgreSQL unchanged. `tests/dump/run.sh` checks this round trip for every format, and after a restart.
+
+What it takes:
+- **Statements of a dump:** the `SET` preamble, `set_config()`, `ALTER TABLE [ONLY] ... OWNER TO` and `ALTER SEQUENCE ... OWNER TO`, `COMMENT ON` (below), the sequence statements, `TRUNCATE ONLY` (parallel pg_restore), and empty queries (pg_restore sends comment blocks).
+- **What pg_dump asks:** the `tableoid` system column, implicitly LATERAL functions in FROM (`FROM pg_sequence, pg_get_sequence_data(seqrelid)`), record-returning functions (`pg_get_sequence_data`, `pg_options_to_table`), `PREPARE` / `EXECUTE`, cursors for `--inserts`, `LOCK TABLE`, `pg_export_snapshot()` and `SET TRANSACTION SNAPSHOT` (parallel workers see the leader's snapshot), `acldefault()`, `array_remove()`, `name[i]`, `pg_is_in_recovery()`, about 30 more catalog relations (empty where nothing of the kind exists), `pg_init_privs` and the schemas' ACLs, `pg_depend` rows for schemas and for defaults that use sequences, and `current_schemas()` following `search_path`.
+- **search_path:** with `public` off the path (pg_dump sets it empty), `pg_get_expr` and `pg_get_constraintdef` qualify relation names as PostgreSQL does (`nextval('public.s'::regclass)`, `REFERENCES public.t(id)`). Name lookup itself still finds `public` objects either way.
+- **COMMENT ON** `TABLE`, `COLUMN`, `INDEX`, `SEQUENCE`, `CONSTRAINT ... ON` and `SCHEMA public`, with PostgreSQL's errors; NULL or `''` removes a comment. Comments are kept with the objects' definitions, so they follow renames and go with drops, and they show in `pg_description`, `obj_description()`, `col_description()` and psql's `\d+` and `\dn+`. The public schema keeps its default comment ("standard public schema") until it is changed.
+
+Not yet: restoring `pg_dumpall` output (`CREATE ROLE`, `CREATE DATABASE`), and other object kinds a dump can contain (views, functions, types, extensions, ...).
 
 ## Testing
 
@@ -252,6 +264,7 @@ python3 tests/driver/deep_query_check.py 5440     # very deep and very long stat
 python3 tests/driver/sequence_check.py 5433 5440  # currval/lastval per session, concurrent nextval
 python3 tests/storage/crash_and_concurrency.py target/release/rustyelephant-server
 tests/pg_regress/run.py --psql /path/to/pg19/bin/psql  # PostgreSQL's own regression suite
+tests/dump/run.sh                           # pg_dump / pg_restore round trip in every format
 ```
 
 `tests/pg_regress` holds PostgreSQL 19.0's regression and isolation suites, scored per
@@ -277,7 +290,7 @@ the float aggregates and seeded `random()`; `numerics.sql` covers numeric
 input, typmods, the numeric functions, the integer and numeric statistics
 aggregates and the hash functions; `aggregates.sql` covers the aggregates, their NULL, NaN and infinity rules and the input
 order ordered aggregates impose; `ruleutils.sql` covers how pg_get_expr, information_schema and psql show column defaults;
-`constraints.sql` covers CHECK and FOREIGN KEY constraints: naming, enforcement, every referential action, MATCH FULL, deferral and SET CONSTRAINTS, ALTER TABLE, DROP/TRUNCATE dependencies, psql's \d and the catalogs; `sequences.sql` covers sequences and their options and errors, serial and identity columns through CREATE and ALTER TABLE, OWNED BY, the catalogs and psql's \d, and a pg_dump-style restore; `copy.sql` covers COPY in both directions: formats, every option and its errors, headers, ON_ERROR, files, programs, `\copy`, transactions and the error contexts; `windows.sql` covers the window functions, every frame mode and bound, RANGE offsets over each in_range type, IGNORE NULLS, window clauses and their errors; `formatting.sql` runs the to_char/to_number
+`constraints.sql` covers CHECK and FOREIGN KEY constraints: naming, enforcement, every referential action, MATCH FULL, deferral and SET CONSTRAINTS, ALTER TABLE, DROP/TRUNCATE dependencies, psql's \d and the catalogs; `comments.sql` covers COMMENT ON and pg_description; `prepare_cursor.sql` covers PREPARE / EXECUTE and SQL cursors; `sequences.sql` covers sequences and their options and errors, serial and identity columns through CREATE and ALTER TABLE, OWNED BY, the catalogs and psql's \d, and a pg_dump-style restore; `copy.sql` covers COPY in both directions: formats, every option and its errors, headers, ON_ERROR, files, programs, `\copy`, transactions and the error contexts; `windows.sql` covers the window functions, every frame mode and bound, RANGE offsets over each in_range type, IGNORE NULLS, window clauses and their errors; `formatting.sql` runs the to_char/to_number
 queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their

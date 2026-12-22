@@ -430,6 +430,19 @@ impl Storage {
         g.owners.get(&holder).copied()
     }
 
+    /// SET TRANSACTION SNAPSHOT: take the snapshot of transaction
+    /// `exporter`, which must still be running (so the undo it needs is
+    /// kept); false if it is not
+    pub fn import_snapshot(&self, txn: &mut Txn, exporter: Oxid, csn: Csn) -> bool {
+        let mut g = self.lock();
+        if g.active.get(&exporter) != Some(&csn) {
+            return false;
+        }
+        txn.snapshot = csn;
+        g.active.insert(txn.oxid, csn);
+        true
+    }
+
     pub fn mark(&self, txn: &Txn) -> Mark {
         Mark { undo: txn.undo.len(), ops: txn.ops.len(), created: txn.created.len(), dropped: txn.dropped.len(), key_locks: txn.key_locks.len() }
     }

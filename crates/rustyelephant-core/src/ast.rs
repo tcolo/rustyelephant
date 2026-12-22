@@ -27,9 +27,27 @@ pub enum Statement {
     /// TRUNCATE [TABLE] names [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE]
     Truncate { names: Vec<String>, cascade: bool, restart_identity: bool },
     /// CREATE SEQUENCE [IF NOT EXISTS] name [options]
-    CreateSequence { name: String, if_not_exists: bool, options: Vec<SeqOption> },
+    CreateSequence { name: String, if_not_exists: bool, options: Vec<SeqOption>, comment: Option<String> },
+    /// COMMENT ON object IS 'text' | NULL
+    Comment { on: CommentOn, text: Option<String> },
     /// ALTER SEQUENCE [IF EXISTS] name ...
     AlterSequence { name: String, if_exists: bool, action: AlterSeqAction },
+    /// PREPARE name [(types)] AS statement
+    Prepare { name: String, types: Vec<TypeName>, stmt: Box<Statement> },
+    /// EXECUTE name [(args)]
+    Execute { name: String, args: Vec<Expr> },
+    /// DEALLOCATE [PREPARE] name | ALL (None)
+    Deallocate { name: Option<String> },
+    /// DECLARE name ... CURSOR [WITH HOLD] FOR query
+    DeclareCursor { name: String, hold: bool, query: Box<SelectStmt> },
+    /// FETCH / MOVE [direction] [FROM | IN] name
+    Fetch { name: String, dir: FetchDir, move_only: bool },
+    /// CLOSE name | ALL (None)
+    CloseCursor { name: Option<String> },
+    /// SET TRANSACTION SNAPSHOT 'id'
+    SetTransactionSnapshot { id: String },
+    /// LOCK [TABLE] names [IN mode MODE] [NOWAIT]
+    Lock { names: Vec<String> },
     /// DROP SEQUENCE [IF EXISTS] names [CASCADE | RESTRICT]
     DropSequence { names: Vec<String>, if_exists: bool, cascade: bool },
     Begin,
@@ -319,6 +337,8 @@ pub struct CreateTableStmt {
     pub constraints: Vec<TableConstraint>,
     /// the statement's SQL text, stored in the catalog
     pub source: String,
+    /// stored definitions: COMMENTS (...), the comments of the table
+    pub comments: Vec<(crate::catalog::CommentTarget, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -367,6 +387,29 @@ pub enum AlterSeqAction {
     OwnerTo(String),
 }
 
+/// fetch_args: how far FETCH / MOVE goes
+#[derive(Debug, Clone, PartialEq)]
+pub enum FetchDir {
+    /// FORWARD n (None: ALL)
+    Forward(Option<i64>),
+    /// BACKWARD n (None: ALL)
+    Backward(Option<i64>),
+    Absolute(i64),
+    Relative(i64),
+}
+
+/// The object of COMMENT ON
+#[derive(Debug, Clone, PartialEq)]
+pub enum CommentOn {
+    Table(String),
+    Column(String, String),
+    Index(String),
+    Sequence(String),
+    /// CONSTRAINT name ON table
+    Constraint(String, String),
+    Schema(String),
+}
+
 /// GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY [ ( options ) ]
 #[derive(Debug, Clone, PartialEq)]
 pub struct IdentitySpec {
@@ -395,6 +438,7 @@ pub struct ColumnDef {
     /// stored definitions: OWNED SEQUENCE name [OID n] (options), the
     /// sequence the column owns
     pub owned_seq: Option<(String, Option<u32>, Vec<SeqOption>)>,
+    pub owned_seq_comment: Option<String>,
     /// CONSTRAINT name NOT NULL
     pub not_null_name: Option<String>,
     /// column CHECK and REFERENCES constraints (their `columns` hold this
@@ -524,6 +568,8 @@ pub enum AlterAction {
     SetIdentity { column: String, always: Option<bool>, options: Vec<SeqOption> },
     /// ALTER COLUMN DROP IDENTITY [IF EXISTS]
     DropIdentity { column: String, if_exists: bool },
+    /// OWNER TO role
+    OwnerTo { role: String },
 }
 
 impl TypeName {
