@@ -290,6 +290,8 @@ pub enum Plan {
     SetOp { op: crate::ast::SetOp, all: bool, left: Box<Plan>, right: Box<Plan> },
     /// precomputed rows (system catalog relations)
     Values { rows: Vec<Vec<Datum>> },
+    /// VALUES lists: one row of expressions each
+    ValuesScan { rows: Vec<Vec<BExpr>> },
     /// set-returning function in FROM; arguments may reference outer rows
     FunctionScan { func: crate::syscat::Srf, args: Vec<BExpr>, ordinality: bool },
     /// Keep only the first `width` columns (drop resjunk sort columns)

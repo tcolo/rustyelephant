@@ -751,8 +751,19 @@ fn parse_args() -> Args {
     a
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // sessions run on tokio's threads: give them room for nested statements
+    rustyelephant_core::stack::set_stack_size(rustyelephant_core::stack::SESSION_STACK);
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(rustyelephant_core::stack::SESSION_STACK)
+        .build()
+        .expect("tokio runtime")
+        // the listener too: a task on the main thread has its small stack
+        .block_on(async { tokio::spawn(serve()).await.expect("server task") })
+}
+
+async fn serve() {
     let args = parse_args();
     let opts = rustyelephant_core::storage::Options { max_pages: args.max_pages, ..Default::default() };
     let db = match Database::open("postgres", args.data.as_deref(), opts) {

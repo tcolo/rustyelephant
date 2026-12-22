@@ -62,6 +62,10 @@ pub fn is_reserved_keyword(w: &str) -> bool {
     RESERVED.contains(&w)
 }
 
+/// What a join counts for in Parser::nesting: the passes over join trees
+/// need more stack per level than those over expressions
+const JOIN_LEVELS: usize = 10;
+
 struct Parser<'a> {
     toks: Vec<Spanned>,
     i: usize,
@@ -70,9 +74,29 @@ struct Parser<'a> {
     cpos: Vec<i32>,
     /// the scanner's error, raised when the parser reaches the final token
     lex_err: Option<PgError>,
+    /// depth of the deepest tree built so far within the current rule
+    nesting: usize,
 }
 
 impl<'a> Parser<'a> {
+    /// Run a recursive rule: its tree is one level deeper than the deepest
+    /// one built inside it.
+    fn nested<T>(&mut self, rule: impl FnOnce(&mut Self) -> PgResult<T>) -> PgResult<T> {
+        crate::stack::check_stack_depth()?;
+        let outer = std::mem::take(&mut self.nesting);
+        let r = rule(self)?;
+        self.deeper(1)?;
+        self.nesting = self.nesting.max(outer);
+        Ok(r)
+    }
+
+    /// The tree at hand became the child of a new node (a loop that builds a
+    /// left-deep chain).
+    fn deeper(&mut self, levels: usize) -> PgResult<()> {
+        self.nesting += levels;
+        if self.nesting > crate::stack::max_nesting() { Err(crate::stack::too_deep()) } else { Ok(()) }
+    }
+
     fn new(scanned: Scanned, sql: &'a str) -> Self {
         let Scanned { toks, err: lex_err } = scanned;
         let mut cpos = Vec::with_capacity(toks.len());
@@ -85,7 +109,7 @@ impl<'a> Parser<'a> {
             }
             cpos.push(chars);
         }
-        Parser { toks, i: 0, sql, cpos, lex_err }
+        Parser { toks, i: 0, sql, cpos, lex_err, nesting: 0 }
     }
 
     /// the location of the current token
@@ -1670,6 +1694,10 @@ impl<'a> Parser<'a> {
     }
 
     fn select_body(&mut self) -> PgResult<SelectStmt> {
+        self.nested(Self::select_body_rule)
+    }
+
+    fn select_body_rule(&mut self) -> PgResult<SelectStmt> {
         let mut left = self.select_intersect()?;
         loop {
             let op = if self.eat_kw("union") {
@@ -1685,6 +1713,7 @@ impl<'a> Parser<'a> {
             }
             let right = self.select_intersect()?;
             left = chain_set_op(left, op, all, right);
+            self.deeper(1)?;
         }
         self.select_tail(&mut left)?;
         Ok(left)
@@ -1699,6 +1728,7 @@ impl<'a> Parser<'a> {
             }
             let right = self.select_primary()?;
             left = chain_set_op(left, SetOp::Intersect, all, right);
+            self.deeper(1)?;
         }
         Ok(left)
     }
@@ -1720,7 +1750,6 @@ impl<'a> Parser<'a> {
             return Ok(s);
         }
         if self.eat_kw("values") {
-            // VALUES (..), (..) as a SELECT: represented as UNION ALL of single rows
             let mut rows: Vec<Vec<Expr>> = Vec::new();
             loop {
                 self.expect(&Token::LParen)?;
@@ -1742,19 +1771,17 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            let mut iter = rows.into_iter().map(|row| SelectStmt {
-                targets: row
+            // a single row is a SELECT of its expressions
+            let first = rows[0].clone();
+            return Ok(SelectStmt {
+                targets: first
                     .into_iter()
                     .enumerate()
                     .map(|(i, e)| SelectItem::Expr { expr: e, alias: Some(format!("column{}", i + 1)) })
                     .collect(),
+                values: if rows.len() > 1 { rows } else { vec![] },
                 ..empty_select()
             });
-            let mut s = iter.next().unwrap();
-            for r in iter {
-                s = chain_set_op(s, SetOp::Union, true, r);
-            }
-            return Ok(s);
         }
         self.expect_kw("select")?;
         let mut s = empty_select();
@@ -1788,6 +1815,7 @@ impl<'a> Parser<'a> {
             s.from.push(self.from_item()?);
             while self.eat(&Token::Comma) {
                 s.from.push(self.from_item()?);
+                self.deeper(JOIN_LEVELS)?;
             }
         }
         if self.eat_kw("where") {
@@ -2284,6 +2312,10 @@ impl<'a> Parser<'a> {
     }
 
     fn from_item(&mut self) -> PgResult<FromItem> {
+        self.nested(Self::from_item_rule)
+    }
+
+    fn from_item_rule(&mut self) -> PgResult<FromItem> {
         let mut left = self.from_primary()?;
         loop {
             let kind = if self.eat_kw("cross") {
@@ -2310,6 +2342,7 @@ impl<'a> Parser<'a> {
                     return Err(self.syntax_error());
                 }
                 left = FromItem::Join { kind, left: Box::new(left), right: Box::new(right), on: None, using: vec![], natural: true };
+                self.deeper(JOIN_LEVELS)?;
                 continue;
             } else if self.eat_kw("join") {
                 JoinKind::Inner
@@ -2343,6 +2376,7 @@ impl<'a> Parser<'a> {
                 }
             }
             left = FromItem::Join { kind, left: Box::new(left), right: Box::new(right), on, using, natural: false };
+            self.deeper(JOIN_LEVELS)?;
         }
         Ok(left)
     }
@@ -2424,11 +2458,16 @@ impl<'a> Parser<'a> {
                 break;
             }
             left = self.infix(left, prec, kind)?;
+            self.deeper(1)?;
         }
         Ok(left)
     }
 
     fn expr_prec(&mut self, min: Prec) -> PgResult<Expr> {
+        self.nested(|p| p.expr_prec_rule(min))
+    }
+
+    fn expr_prec_rule(&mut self, min: Prec) -> PgResult<Expr> {
         let mut left = if min <= Prec::Not && self.is_kw("not") && !self.is_kw_at(1, "exists") {
             let at = self.loc();
             self.next();
@@ -2454,6 +2493,7 @@ impl<'a> Parser<'a> {
                 _ => false,
             };
             left = self.infix(left, prec, kind)?;
+            self.deeper(1)?;
             if ends_in_expr && matches!(self.infix_info(), Some((p, _)) if p == prec) {
                 return Err(self.syntax_error());
             }
@@ -2672,6 +2712,7 @@ impl<'a> Parser<'a> {
             }
             self.expect(&Token::RBracket)?;
             e = Expr::Subscript { expr: Box::new(e), index: Box::new(index) };
+            self.deeper(1)?;
         }
         Ok(e)
     }
@@ -3228,6 +3269,7 @@ fn empty_select() -> SelectStmt {
         distinct: false,
         distinct_on: vec![],
         targets: vec![],
+        values: vec![],
         from: vec![],
         where_clause: None,
         group_by: vec![],
@@ -3394,4 +3436,24 @@ fn unicode_form(t: &Token) -> Option<&'static str> {
 fn errpos_loc(mut e: PgError, at: Loc) -> PgError {
     e.position = at.get().map(|l| l + 1);
     e
+}
+
+#[cfg(test)]
+mod depth_tests {
+    /// On a thread with a small stack, deep statements are refused rather
+    /// than overflowing it, and long flat ones work.
+    #[test]
+    fn deep_statements_are_refused() {
+        let n = 100_000;
+        for sql in [
+            format!("select {}1{}", "(".repeat(n), ")".repeat(n)),
+            format!("select {}true", "not ".repeat(n)),
+            format!("select 1{}", " + 1".repeat(n)),
+            format!("select 1{}", " union all select 1".repeat(n)),
+            format!("select * from t{}", " cross join t".repeat(n)),
+        ] {
+            assert_eq!(super::parse(&sql).unwrap_err().sqlstate, "54001", "{}", &sql[..30]);
+        }
+        assert!(super::parse(&format!("values (1){}", ", (1)".repeat(n))).is_ok());
+    }
 }

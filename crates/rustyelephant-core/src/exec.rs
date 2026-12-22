@@ -123,9 +123,14 @@ pub fn exec_query(q: &Query, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<V
 }
 
 pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec<Row>> {
+    crate::stack::check_stack_depth()?;
     match p {
         Plan::Result => Ok(vec![vec![]]),
         Plan::Values { rows } => Ok(rows.clone()),
+        Plan::ValuesScan { rows } => {
+            let none: Row = vec![];
+            rows.iter().map(|r| r.iter().map(|e| eval(e, &none, ctx, outer)).collect()).collect()
+        }
         Plan::WorkTableScan { id } => Ok(ctx.worktables.borrow().get(id).map(|r| (**r).clone()).unwrap_or_default()),
         Plan::RecursiveUnion { id, all, nonrec, rec } => {
             // ExecRecursiveUnion()
@@ -220,7 +225,12 @@ pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec
             }
             Ok(out)
         }
-        Plan::SubqueryScan { query } => exec_query(query, ctx, outer),
+        Plan::SubqueryScan { query } => {
+            // the enclosing query is a level of its own for references
+            // further out; its columns are not visible (there is no LATERAL)
+            let none: Row = vec![];
+            exec_query(query, ctx, Some(&Outer { row: &none, parent: outer }))
+        }
         Plan::Filter { input, qual } => {
             let rows = exec_plan(input, ctx, outer)?;
             let mut out = Vec::with_capacity(rows.len());

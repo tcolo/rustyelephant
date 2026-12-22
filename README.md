@@ -106,6 +106,7 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **CHECK:** column and table CHECK constraints, with PostgreSQL's generated names (`t_col_check`, `t_check`, then `1`, `2`, ... across the schema), NO INHERIT, NOT VALID and NOT ENFORCED. They are enforced on INSERT and UPDATE in name order after NOT NULL, and give PostgreSQL's errors for subqueries, aggregates, window functions and non-boolean expressions.
 - **FOREIGN KEY:** column `REFERENCES` and table `FOREIGN KEY (...) REFERENCES t [(...)]` constraints. They check the referenced table's primary key or matching unique constraint and the column types, and support MATCH SIMPLE / FULL and ON DELETE / ON UPDATE NO ACTION, RESTRICT, CASCADE, SET NULL and SET DEFAULT, with PostgreSQL 15's column lists for ON DELETE SET NULL / SET DEFAULT.
 - **How checks run:** as in ri_triggers.c, they fire at the end of each statement. Cascades recurse through other foreign keys, NO ACTION re-checks that the old key has really gone, and the integer and float families compare across their types. Errors come from inside the cascaded statement, with PostgreSQL's `SQL statement "UPDATE ONLY ..."` context.
+- **Concurrency:** as RI_FKey_check does, a new reference takes a KEY SHARE lock on the referenced key, so a concurrent delete or key change waits (other updates of the row go on). Checks and actions on the referenced side look at the latest committed rows, not the transaction's snapshot. Adding a foreign key locks the referenced table.
 - **Deferral:** DEFERRABLE / INITIALLY DEFERRED foreign keys and `SET CONSTRAINTS ALL | names DEFERRED | IMMEDIATE`. Deferred checks run at COMMIT (or at statement end in autocommit), and savepoints roll back the checks queued after them.
 - **ALTER TABLE:** `ADD CHECK` / `ADD FOREIGN KEY` check the existing rows unless NOT VALID, and `VALIDATE CONSTRAINT` checks them later. `DROP` / `RENAME CONSTRAINT` work on these constraints. Renaming a table or column updates the CHECK expressions and the foreign keys of other tables. Dropping a column drops the constraints on it. DROP TABLE, DROP COLUMN and DROP CONSTRAINT refuse to break other tables' foreign keys without CASCADE, and with it drop them with PostgreSQL's notices. TRUNCATE requires the referencing tables too, or CASCADE.
 - **Catalogs:** `pg_constraint` (`contype` c and f with conkey, confkey, confrelid, the action and match codes, deferrability, validation and enforcement), `pg_get_constraintdef()`, psql's "Check constraints", "Foreign-key constraints" and "Referenced by" sections, and `information_schema.table_constraints`, `check_constraints`, `referential_constraints`, `key_column_usage` and `constraint_column_usage`. SQLAlchemy reflects them as it does from PostgreSQL.
@@ -246,6 +247,8 @@ tests/compat/run.sh                         # psql output vs. a real PostgreSQL
 python3 tests/driver/psycopg_check.py 5433 5440   # driver-level comparison
 python3 tests/driver/reflection_check.py 5433 5440 # catalog introspection through psycopg and SQLAlchemy
 python3 tests/driver/scan_check.py 5433 5440      # scanner errors psql cannot send as written
+python3 tests/driver/fk_race_check.py 5433 5440   # foreign keys under concurrency, and a stress run
+python3 tests/driver/deep_query_check.py 5440     # very deep and very long statements
 python3 tests/driver/sequence_check.py 5433 5440  # currval/lastval per session, concurrent nextval
 python3 tests/storage/crash_and_concurrency.py target/release/rustyelephant-server
 tests/pg_regress/run.py --psql /path/to/pg19/bin/psql  # PostgreSQL's own regression suite
@@ -299,6 +302,10 @@ reading rows, a failed COPY, COPY inside a rolled-back transaction).
 The constraint check compares SQLAlchemy's reflection of foreign keys and
 CHECK constraints. The window check runs window queries with bound
 frame offsets and lag defaults over the extended protocol, in text and binary.
+
+## Statement depth
+
+Sessions run on 256 MB stacks (only deep statements touch the memory). The parser limits nesting and the recursive passes check the stack they use, so a statement that is too deep fails with `54001 stack depth limit exceeded` instead of ending the server (`stack.rs`). Chains of 10,000 operators work; VALUES, IN and ARRAY lists don't nest and have no such limit.
 
 ## Known gaps (next milestones)
 

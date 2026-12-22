@@ -377,6 +377,7 @@ impl Session {
     /// Multiple statements run in an implicit transaction block, like
     /// PostgreSQL; execution stops at the first error.
     pub fn execute_sql(&mut self, sql: &str) -> Vec<PgResult<ExecResult>> {
+        crate::stack::set_stack_base();
         crate::scan::take_notices();
         let stmts = match crate::parser::parse(sql) {
             Ok(s) => s,
@@ -445,6 +446,7 @@ impl Session {
 
     /// Parse a single statement for the extended protocol.
     pub fn parse_one(sql: &str) -> PgResult<Option<Statement>> {
+        crate::stack::set_stack_base();
         let mut v = crate::parser::parse(sql)?;
         match v.len() {
             0 => Ok(None),
@@ -469,6 +471,7 @@ impl Session {
 
     /// Describe a statement: parameter types and result columns.
     pub fn describe(&mut self, stmt: &Statement, hints: &[Option<DataType>]) -> PgResult<(Vec<DataType>, Option<Vec<OutputColumn>>)> {
+        crate::stack::set_stack_base();
         crate::datetime::set_ctx(self.datetime_ctx());
         let stmt = stmt.clone();
         let hints = hints.to_vec();
@@ -526,6 +529,7 @@ impl Session {
 
     /// Execute one parsed statement with bound parameter values.
     pub fn execute_stmt(&mut self, stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
+        crate::stack::set_stack_base();
         let r = self.execute_stmt_guts(stmt, params, param_types);
         let set = std::mem::take(&mut *self.info.set_config.lock().unwrap_or_else(|e| e.into_inner()));
         if r.is_ok() {

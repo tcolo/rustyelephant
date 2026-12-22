@@ -240,6 +240,7 @@ impl Transformer<'_> {
     /// the node's own location unless a more specific one was set
     pub fn transform_expr(&mut self, e: &Expr) -> PgResult<Node> {
         use crate::analyze::{errpos, is_input_error, own_location, sole_literal_child};
+        crate::stack::check_stack_depth()?;
         if let Some(r) = self.ps.before_transform(e) {
             return r;
         }

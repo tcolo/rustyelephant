@@ -25,6 +25,7 @@ pub mod numeric;
 pub mod optimizer;
 pub mod parse_expr;
 pub mod parser;
+pub mod stack;
 pub mod storage;
 pub mod syscat;
 pub mod pgcat;

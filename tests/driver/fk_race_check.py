@@ -184,4 +184,5 @@ for act in ("", "on delete cascade", "on delete set null", "deferrable initially
     msg, fail = stress(NEW, act)
     bad += bool(fail)
     print("ok   " if not fail else "FAIL ", "stress", act or "no action", "-", msg)
+reset(REF, ""), reset(NEW, "")  # leave no tables behind
 sys.exit(bool(bad))

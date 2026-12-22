@@ -60,6 +60,9 @@ pub struct SelectStmt {
     /// DISTINCT ON (expressions); empty for none
     pub distinct_on: Vec<Expr>,
     pub targets: Vec<SelectItem>,
+    /// VALUES with several rows: all of them (`targets` is the first);
+    /// empty for a SELECT
+    pub values: Vec<Vec<Expr>>,
     pub from: Vec<FromItem>,
     pub where_clause: Option<Expr>,
     pub group_by: Vec<Expr>,

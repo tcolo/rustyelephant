@@ -264,12 +264,23 @@ impl<'a> Binder<'a> {
 
     /// Bind without resolving unknown output columns (UNION arms).
     fn bind_select_raw(&mut self, s: &SelectStmt) -> PgResult<Query> {
+        crate::stack::check_stack_depth()?;
         if s.set_op.is_some() {
             return self.bind_set_op(s);
         }
+        if !s.values.is_empty() {
+            return self.bind_values(s, true);
+        }
+        self.bind_select_arm(s, true)
+    }
+
+    /// A SELECT without its set operation. `tail`: with its ORDER BY and
+    /// LIMIT, which belong to the whole when it is the left arm of a set
+    /// operation (whose statement is not copied: chains can be long).
+    fn bind_select_arm(&mut self, s: &SelectStmt, tail: bool) -> PgResult<Query> {
         self.scopes.push(Scope::new());
         let me = self.scopes.len() - 1;
-        let mut r = self.bind_select_core(s);
+        let mut r = self.bind_select_core(s, tail);
         self.scopes.pop();
         if r.is_err() && self.force_agg == Some(me) {
             // parseCheckAggregates(): a subquery's aggregate belongs here
@@ -277,13 +288,14 @@ impl<'a> Binder<'a> {
             let mut scope = Scope::new();
             scope.force_agg = true;
             self.scopes.push(scope);
-            r = self.bind_select_core(s);
+            r = self.bind_select_core(s, tail);
             self.scopes.pop();
         }
         r
     }
 
-    fn bind_select_core(&mut self, s: &SelectStmt) -> PgResult<Query> {
+    fn bind_select_core(&mut self, s: &SelectStmt, tail: bool) -> PgResult<Query> {
+        let order_by: &[ast::OrderItem] = if tail { &s.order_by } else { &[] };
         // FROM
         let mut plan = Plan::Result;
         for (i, item) in s.from.iter().enumerate() {
@@ -333,7 +345,7 @@ impl<'a> Binder<'a> {
             || !s.group_by.is_empty()
             || s.having.is_some()
             || s.targets.iter().any(|t| matches!(t, SelectItem::Expr { expr, .. } if contains_agg(expr)))
-            || s.order_by.iter().any(|o| contains_agg(&o.expr));
+            || order_by.iter().any(|o| contains_agg(&o.expr));
 
         if has_agg {
             self.scope().mode = Mode::NoAgg("GROUP BY");
@@ -372,7 +384,7 @@ impl<'a> Binder<'a> {
         let ntargets = exprs.len();
         let mut sort_keys = Vec::new();
         let mut order_idx = Vec::new();
-        for o in &s.order_by {
+        for o in order_by {
             let idx = self.resolve_order_item(o, &s.targets, &cols, &mut exprs, s.distinct)?;
             order_idx.push(idx);
             let desc = match &o.using {
@@ -456,7 +468,14 @@ impl<'a> Binder<'a> {
         if !distinct_on.is_empty() {
             plan = Plan::DistinctOn { input: Box::new(plan), keys: distinct_on.iter().map(|(i, _)| *i).collect() };
         }
-        plan = self.bind_limit(plan, s)?;
+        if tail {
+            // LIMIT sees no columns of this query: its scope takes the place
+            // of the query's own, as the executor evaluates it at that level
+            let me = self.scopes.pop().expect("the query's scope");
+            let r = self.bind_limit(plan, s);
+            self.scopes.push(me);
+            plan = r?;
+        }
         if junk {
             plan = Plan::Trim { input: Box::new(plan), width: ntargets };
         }
@@ -553,14 +572,10 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_set_op(&mut self, s: &SelectStmt) -> PgResult<Query> {
-        let (op, all, right_stmt) = s.set_op.clone().unwrap();
-        let mut left_stmt = s.clone();
-        left_stmt.set_op = None;
-        left_stmt.order_by.clear();
-        left_stmt.limit = None;
-        left_stmt.offset = None;
-        let left = self.bind_select_raw(&left_stmt)?;
-        let right = self.bind_select_raw(&right_stmt)?;
+        let Some((op, all, right_stmt)) = &s.set_op else { unreachable!() };
+        let (op, all) = (*op, *all);
+        let left = if s.values.is_empty() { self.bind_select_arm(s, false)? } else { self.bind_values(s, false)? };
+        let right = self.bind_select_raw(right_stmt)?;
         let opname = match op {
             ast::SetOp::Union => "UNION",
             ast::SetOp::Intersect => "INTERSECT",
@@ -570,12 +585,12 @@ impl<'a> Binder<'a> {
             // transformSetOperationTree(): at exprLocation(rtargetlist)
             return Err(errpos(
                 PgError::new(code::SYNTAX_ERROR, format!("each {opname} query must have the same number of columns")),
-                target_expr(&right_stmt, 0).and_then(|e| e.location()),
+                target_expr(right_stmt, 0).and_then(|e| e.location()),
             ));
         }
         let mut types = Vec::new();
         for (i, (l, r)) in left.columns.iter().zip(&right.columns).enumerate() {
-            let (le, re) = (target_expr(&left_stmt, i), target_expr(&right_stmt, i));
+            let (le, re) = (arm_target_expr(s, i), target_expr(right_stmt, i));
             let t = select_common_type_at(&[l.ty.clone(), r.ty.clone()], opname, &[le.and_then(|e| e.location()), re.and_then(|e| e.location())])?;
             // an unknown literal arm is coerced at parse time, at its own location
             for (c, e) in [(l, le), (r, re)] {
@@ -614,8 +629,51 @@ impl<'a> Binder<'a> {
             .collect();
         let lp = cast_side(left, &types)?;
         let rp = cast_side(right, &types)?;
-        let mut plan = Plan::SetOp { op, all, left: Box::new(lp), right: Box::new(rp) };
+        let plan = Plan::SetOp { op, all, left: Box::new(lp), right: Box::new(rp) };
+        self.bind_result_order(plan, columns, s)
+    }
 
+    /// transformValuesClause() for several rows: a column's type is the
+    /// common type of its expressions in all rows.
+    fn bind_values(&mut self, s: &SelectStmt, tail: bool) -> PgResult<Query> {
+        self.push_empty_scope("VALUES");
+        let r = self.bind_values_lists(&s.values);
+        self.pop_scope();
+        let (rows, columns) = r?;
+        let plan = Plan::ValuesScan { rows };
+        if tail { self.bind_result_order(plan, columns, s) } else { Ok(Query { plan, columns }) }
+    }
+
+    fn bind_values_lists(&mut self, lists: &[Vec<Expr>]) -> PgResult<(Vec<Vec<BExpr>>, Vec<OutputColumn>)> {
+        let mut rows = Vec::with_capacity(lists.len());
+        for l in lists {
+            rows.push(l.iter().map(|e| self.bind_expr(e)).collect::<PgResult<Vec<Typed>>>()?);
+        }
+        let mut out: Vec<Vec<BExpr>> = lists.iter().map(|l| Vec::with_capacity(l.len())).collect();
+        let mut columns = Vec::new();
+        for c in (0..lists[0].len()).rev() {
+            // columns are taken off the end of each row
+            let cells: Vec<Typed> = rows.iter_mut().map(|r| r.pop().expect("equal lengths")).collect();
+            let types: Vec<DataType> = cells.iter().map(|x| x.1.clone()).collect();
+            let locs: Vec<Option<usize>> = lists.iter().map(|l| l[c].location()).collect();
+            let mut ty = select_common_type_at(&types, "VALUES", &locs)?;
+            if ty == DataType::Unknown {
+                ty = DataType::Text;
+            }
+            for (k, (e, from)) in cells.into_iter().enumerate() {
+                let e = if from == ty { e } else { self.coerce(e, &from, &ty, false).map_err(|er| assign_errpos(er, &lists[k][c]))? };
+                out[k].push(e);
+            }
+            columns.push(OutputColumn { name: format!("column{}", c + 1), ty, table_oid: None, attnum: None });
+        }
+        out.iter_mut().for_each(|r| r.reverse());
+        columns.reverse();
+        Ok((out, columns))
+    }
+
+    /// ORDER BY and LIMIT over the output columns of a set operation or
+    /// VALUES
+    fn bind_result_order(&mut self, mut plan: Plan, columns: Vec<OutputColumn>, s: &SelectStmt) -> PgResult<Query> {
         if !s.order_by.is_empty() {
             // ORDER BY over the set-op output columns
             let mut scope = Scope::new();
@@ -749,7 +807,17 @@ impl<'a> Binder<'a> {
     // FROM
     // ------------------------------------------------------------------
 
+    /// Bind a query in FROM: without LATERAL, the FROM items before it
+    /// cannot be referenced, and don't hide names of outer queries.
+    fn without_siblings<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = std::mem::take(&mut self.scope().entries);
+        let r = f(self);
+        self.scope().entries = saved;
+        r
+    }
+
     fn bind_from_item(&mut self, item: &FromItem) -> PgResult<(Plan, Vec<RangeEntry>, usize)> {
+        crate::stack::check_stack_depth()?;
         match item {
             FromItem::Table { name, alias, col_aliases, loc } if !name.contains('.') && self.ctes.iter().any(|c| &c.name == name) => {
                 let k = self.ctes.iter().rposition(|c| &c.name == name).unwrap();
@@ -764,7 +832,7 @@ impl<'a> Binder<'a> {
                     // the recursive reference: the work table
                     Some((id, cols)) => (Plan::WorkTableScan { id: *id }, cols.clone()),
                     None => {
-                        let q = self.bind_cte(k)?;
+                        let q = self.without_siblings(|b| b.bind_cte(k))?;
                         (Plan::SubqueryScan { query: Box::new(Query { plan: q.plan, columns: q.columns.clone() }) }, q.columns)
                     }
                 };
@@ -869,7 +937,7 @@ impl<'a> Binder<'a> {
                 Ok((Plan::FunctionScan { func, args: bargs, ordinality: *ordinality }, vec![ent], width))
             }
             FromItem::Subquery { query, alias, col_aliases } => {
-                let q = self.bind_select(query)?;
+                let q = self.without_siblings(|b| b.bind_select(query))?;
                 let cols = q
                     .columns
                     .iter()
@@ -1627,6 +1695,7 @@ fn stmt_references(s: &SelectStmt, name: &str) -> bool {
     }
     s.from.iter().any(|f| from(f, name))
         || s.targets.iter().any(|t| matches!(t, SelectItem::Expr { expr: e, .. } if expr(e, name)))
+        || s.values.iter().flatten().any(|e| expr(e, name))
         || s.where_clause.as_ref().is_some_and(|e| expr(e, name))
         || s.having.as_ref().is_some_and(|e| expr(e, name))
         || s.set_op.as_ref().is_some_and(|(_, _, r)| stmt_references(r, name))
@@ -1661,7 +1730,12 @@ pub fn assign_errpos(err: PgError, e: &Expr) -> PgError {
 
 /// The i-th target expression of a plain SELECT (None after a `*`).
 fn target_expr(s: &SelectStmt, i: usize) -> Option<&Expr> {
-    if s.set_op.is_some() {
+    if s.set_op.is_some() { None } else { arm_target_expr(s, i) }
+}
+
+/// The same, of the left arm when the SELECT has a set operation
+fn arm_target_expr(s: &SelectStmt, i: usize) -> Option<&Expr> {
+    if !s.values.is_empty() {
         return None;
     }
     let mut k = 0;
@@ -2265,11 +2339,12 @@ fn plan_refs_outer(p: &Plan, depth: usize) -> bool {
     let e = |x: &BExpr| expr_refs_outer(x, depth);
     match p {
         Plan::Result | Plan::SeqScan { .. } | Plan::Values { .. } => false,
+        Plan::ValuesScan { rows } => rows.iter().flatten().any(e),
         // a work table changes every round: never an InitPlan
         Plan::WorkTableScan { .. } => true,
         Plan::RecursiveUnion { nonrec, rec, .. } => plan_refs_outer(nonrec, depth) || plan_refs_outer(rec, depth),
         Plan::FunctionScan { args, .. } => args.iter().any(e),
-        Plan::SubqueryScan { query } => plan_refs_outer(&query.plan, depth),
+        Plan::SubqueryScan { query } => plan_refs_outer(&query.plan, depth + 1),
         Plan::NestLoop { left, right, qual, .. } => {
             plan_refs_outer(left, depth) || plan_refs_outer(right, depth) || qual.as_ref().is_some_and(e)
         }
@@ -2539,6 +2614,7 @@ impl Binder<'_> {
 
     /// ExecInitExpr(): the executor expression for a parse-analysis node
     fn exec_node(&mut self, n: Node) -> PgResult<Typed> {
+        crate::stack::check_stack_depth()?;
         let ty = Self::node_type(&n)?;
         match n {
             Node::Const { value, .. } => Ok((BExpr::Const(value), ty)),
@@ -2584,17 +2660,29 @@ impl Binder<'_> {
                 Ok((BExpr::SubLink { kind, plan: query, test, negated: false }, ty))
             }
             Node::BoolExpr { op, args } => {
-                let mut it = args.into_iter();
-                let first = self.exec_node(it.next().expect("BoolExpr has arguments"))?.0;
+                let mut args = args.into_iter().map(|a| Ok(self.exec_node(a)?.0)).collect::<PgResult<Vec<BExpr>>>()?;
                 if op == BoolOp::Not {
-                    return Ok((BExpr::Not(Box::new(first)), DataType::Bool));
+                    return Ok((BExpr::Not(Box::new(args.pop().expect("NOT has an argument"))), DataType::Bool));
                 }
-                let mut acc = first;
-                for a in it {
-                    let b = self.exec_node(a)?.0;
-                    acc = if op == BoolOp::And { BExpr::And(Box::new(acc), Box::new(b)) } else { BExpr::Or(Box::new(acc), Box::new(b)) };
+                // ROW() IS [NOT] NULL has nothing to test
+                if args.is_empty() {
+                    return Ok((BExpr::Const(Datum::Bool(op == BoolOp::And)), DataType::Bool));
                 }
-                Ok((acc, DataType::Bool))
+                // pair neighbours until one is left: the operands keep their
+                // order, and a long list makes a shallow tree
+                while args.len() > 1 {
+                    let mut next = Vec::with_capacity(args.len().div_ceil(2));
+                    let mut it = args.into_iter();
+                    while let Some(a) = it.next() {
+                        next.push(match it.next() {
+                            Some(b) if op == BoolOp::And => BExpr::And(Box::new(a), Box::new(b)),
+                            Some(b) => BExpr::Or(Box::new(a), Box::new(b)),
+                            None => a,
+                        });
+                    }
+                    args = next;
+                }
+                Ok((args.pop().unwrap(), DataType::Bool))
             }
             Node::NullTest { arg, is_null } => {
                 let (b, _) = self.exec_node(*arg)?;

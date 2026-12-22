@@ -78,6 +78,7 @@ pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
         Plan::SetOp { op, all, left, right } => Plan::SetOp { op, all, left: bx(*left, cat, s), right: bx(*right, cat, s) },
         Plan::Trim { input, width } => Plan::Trim { input: bx(*input, cat, s), width },
         Plan::RecursiveUnion { id, all, nonrec, rec } => Plan::RecursiveUnion { id, all, nonrec: bx(*nonrec, cat, s), rec: bx(*rec, cat, s) },
+        Plan::ValuesScan { rows } => Plan::ValuesScan { rows: rows.into_iter().map(|r| r.into_iter().map(|e| expr(e, cat, s)).collect()).collect() },
         other => other,
     };
     if !s.index_scans {
@@ -442,7 +443,7 @@ fn detail(out: &mut Vec<String>, depth: usize, s: &str) {
 fn walk(p: &Plan, d: usize, out: &mut Vec<String>) {
     match p {
         Plan::Result => line(out, d, "Result".into()),
-        Plan::Values { .. } => line(out, d, "Values Scan".into()),
+        Plan::Values { .. } | Plan::ValuesScan { .. } => line(out, d, "Values Scan".into()),
         Plan::WorkTableScan { .. } => line(out, d, "WorkTable Scan".into()),
         Plan::RecursiveUnion { nonrec, rec, .. } => {
             line(out, d, "Recursive Union".into());
