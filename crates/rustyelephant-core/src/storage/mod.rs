@@ -552,7 +552,12 @@ impl Storage {
         }
         g.waits.insert(txn.oxid, holder);
         while g.xstate(holder) == XState::InProgress {
-            g = self.cv.wait(g).unwrap_or_else(|p| p.into_inner());
+            // wake up now and then to see a cancellation
+            g = self.cv.wait_timeout(g, std::time::Duration::from_millis(50)).unwrap_or_else(|p| p.into_inner()).0;
+            if let Err(e) = crate::interrupt::check_for_interrupts() {
+                g.waits.remove(&txn.oxid);
+                return Err(e);
+            }
         }
         g.waits.remove(&txn.oxid);
         Ok(())
@@ -735,6 +740,7 @@ impl Storage {
     /// WAIT_SQLSTATE and sets `txn.wait_on`; the caller rolls back to its
     /// statement mark, calls [`Storage::wait`] and retries.
     pub fn write(&self, txn: &mut Txn, tree: TreeId, key: Key, mode: WriteMode, row: Option<Row>) -> PgResult<Write> {
+        crate::interrupt::check_for_interrupts()?;
         let mut g = self.lock();
         let own = txn.oxid;
         if let Some(&h) = g.ddl_locks.get(&tree) {

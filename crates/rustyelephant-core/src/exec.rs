@@ -182,6 +182,7 @@ pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec
                     vals.push(eval(a, &lr, ctx, outer)?);
                 }
                 for (i, d) in srf_eval(*func, &vals, ctx)?.into_iter().enumerate() {
+                    crate::interrupt::check_for_interrupts()?;
                     let mut row = lr.clone();
                     row.extend(srf_row(*func, d));
                     if *ordinality {
@@ -280,6 +281,7 @@ pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec
             for lr in &l {
                 let mut matched = false;
                 for (ri, rr) in r.iter().enumerate() {
+                    crate::interrupt::check_for_interrupts()?;
                     let mut row = lr.clone();
                     row.extend(rr.iter().cloned());
                     let ok = match qual {
@@ -738,6 +740,8 @@ fn exec_agg(mut rows: Vec<Row>, keys: &[BExpr], aggs: &[AggSpec], ctx: &ExecCtx,
 // ----------------------------------------------------------------------
 
 pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Datum> {
+    // every loop over rows comes through here
+    crate::interrupt::check_for_interrupts()?;
     match e {
         BExpr::Const(d) => Ok(d.clone()),
         BExpr::Column(i) => Ok(row[*i].clone()),

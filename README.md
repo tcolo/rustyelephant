@@ -260,6 +260,7 @@ python3 tests/driver/psycopg_check.py 5433 5440   # driver-level comparison
 python3 tests/driver/reflection_check.py 5433 5440 # catalog introspection through psycopg and SQLAlchemy
 python3 tests/driver/scan_check.py 5433 5440      # scanner errors psql cannot send as written
 python3 tests/driver/fk_race_check.py 5433 5440   # foreign keys under concurrency, and a stress run
+python3 tests/driver/cancel_check.py 5440         # cancel requests and clients that go away
 python3 tests/driver/deep_query_check.py 5440     # very deep and very long statements
 python3 tests/driver/sequence_check.py 5433 5440  # currval/lastval per session, concurrent nextval
 python3 tests/storage/crash_and_concurrency.py target/release/rustyelephant-server
@@ -319,6 +320,12 @@ frame offsets and lag defaults over the extended protocol, in text and binary.
 ## Statement depth
 
 Sessions run on 256 MB stacks (only deep statements touch the memory). The parser limits nesting and the recursive passes check the stack they use, so a statement that is too deep fails with `54001 stack depth limit exceeded` instead of ending the server (`stack.rs`). Chains of 10,000 operators work; VALUES, IN and ARRAY lists don't nest and have no such limit.
+
+## Cancelling statements
+
+A cancel request (Ctrl-C in psql, `PQcancel`, a driver's `cancel()`) stops the running statement with `57014 canceling statement due to user request`, also while it waits for a row lock. When a client goes away in the middle of a statement, the statement stops the same way and its transaction is rolled back. `check_for_interrupts()` (`interrupt.rs`) runs in every row loop.
+
+Not yet: `statement_timeout`, `lock_timeout`, `pg_cancel_backend()`, and a limit on the memory one statement may use.
 
 ## Known gaps (next milestones)
 

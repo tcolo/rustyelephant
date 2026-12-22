@@ -2,6 +2,7 @@
 //! runs queries on the rustyelephant-core engine. One `Session` per connection,
 //! like one backend process per connection in PostgreSQL.
 
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
 
@@ -31,7 +32,10 @@ use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 use pgwire::tokio::process_socket;
 
 use bytes::{BufMut, BytesMut};
+use pgwire::api::cancel::CancelHandler;
+use pgwire::messages::cancel::CancelRequest;
 use rustyelephant_core::ast::Statement;
+use rustyelephant_core::interrupt::Interrupt;
 use rustyelephant_core::numeric::Numeric;
 use pgwire::types::ToSqlText;
 use pgwire::types::format::FormatOptions;
@@ -43,12 +47,42 @@ use pgwire::api::results::CopyResponse;
 use pgwire::messages::copy::{CopyData, CopyDone, CopyFail};
 
 /// Per-connection state stored in pgwire's session extensions.
-struct ConnSession(Mutex<Session>);
+struct ConnSession {
+    session: Mutex<Session>,
+    /// outside the mutex, which a running statement holds
+    interrupt: Interrupt,
+    /// where the interrupt is registered, and its key there
+    registry: Interrupts,
+    key: CancelKey,
+}
+
+impl Drop for ConnSession {
+    fn drop(&mut self) {
+        self.registry.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+        self.interrupt.clear();
+    }
+}
 
 struct Backend {
     db: Arc<Database>,
     parser: Arc<OxideQueryParser>,
     pid_gen: RandomPidSecretKeyGenerator,
+    /// the sessions' interrupts by pid and cancel key
+    interrupts: Interrupts,
+}
+
+type CancelKey = (i32, bytes::Bytes);
+type Interrupts = Arc<Mutex<HashMap<CancelKey, Interrupt>>>;
+
+/// Runs both for a cancel request (psql's Ctrl-C) and, through
+/// set_cancel_on_disconnect(), when the client of a running statement is gone
+#[async_trait]
+impl CancelHandler for Backend {
+    async fn on_cancel_request(&self, r: CancelRequest) {
+        if let Some(i) = self.interrupts.lock().unwrap_or_else(|e| e.into_inner()).get(&(r.pid, r.secret_key.to_bytes())) {
+            i.cancel();
+        }
+    }
 }
 
 impl Backend {
@@ -56,15 +90,25 @@ impl Backend {
         let user = client.metadata().get(METADATA_USER).cloned().unwrap_or_else(|| "postgres".into());
         let tz = client.metadata().iter().find(|(k, _)| k.eq_ignore_ascii_case("timezone")).map(|(_, v)| v.clone());
         let db = self.db.clone();
-        let pid = client.pid_and_secret_key().0;
+        let (pid, secret) = client.pid_and_secret_key();
+        let key = (pid, secret.to_bytes());
         client.session_extensions().get_or_insert_with(move || {
             let mut s = Session::new(db, &user);
             s.info.pid = pid;
             if let Some(tz) = tz {
                 s.set_startup_param("timezone", &tz);
             }
-            ConnSession(Mutex::new(s))
+            self.interrupts.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), s.interrupt.clone());
+            ConnSession { interrupt: s.interrupt.clone(), registry: self.interrupts.clone(), key, session: Mutex::new(s) }
         })
+    }
+
+    /// The session, about to run a statement that can be cancelled
+    fn session_for_statement<C: ClientInfo>(&self, client: &mut C) -> Arc<ConnSession> {
+        let s = self.session(client);
+        s.interrupt.clear();
+        client.set_cancel_on_disconnect(true);
+        s
     }
 }
 
@@ -449,15 +493,15 @@ impl SimpleQueryHandler for Backend {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let sess = self.session(client);
+        let sess = self.session_for_statement(client);
         let q = query.to_string();
         // statements may block on row locks: run them off the async workers
         let s2 = sess.clone();
-        let results = tokio::task::spawn_blocking(move || s2.0.lock().unwrap_or_else(|e| e.into_inner()).execute_sql(&q))
+        let results = tokio::task::spawn_blocking(move || s2.session.lock().unwrap_or_else(|e| e.into_inner()).execute_sql(&q))
             .await
             .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
         // text output of timestamptz depends on the session's TimeZone
-        rustyelephant_core::datetime::set_ctx(sess.0.lock().unwrap_or_else(|e| e.into_inner()).datetime_ctx());
+        rustyelephant_core::datetime::set_ctx(sess.session.lock().unwrap_or_else(|e| e.into_inner()).datetime_ctx());
         let mut out = Vec::new();
         for r in results {
             match r {
@@ -563,12 +607,12 @@ impl ExtendedQueryHandler for Backend {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let sess = self.session(client);
+        let sess = self.session_for_statement(client);
         let stmt = portal.statement.statement.clone();
         let hints: Vec<Option<DataType>> = portal.statement.parameter_types.iter().map(hint_from_type).collect();
         let types = {
             let (s2, st, h) = (sess.clone(), stmt.clone(), hints.clone());
-            match tokio::task::spawn_blocking(move || s2.0.lock().unwrap_or_else(|e| e.into_inner()).describe(&st, &h))
+            match tokio::task::spawn_blocking(move || s2.session.lock().unwrap_or_else(|e| e.into_inner()).describe(&st, &h))
                 .await
                 .map_err(|e| PgWireError::ApiError(Box::new(e)))?
             {
@@ -576,14 +620,14 @@ impl ExtendedQueryHandler for Backend {
                 Err(e) => return Ok(Response::Error(Box::new(to_wire_error(e)))),
             }
         };
-        rustyelephant_core::datetime::set_ctx(sess.0.lock().unwrap_or_else(|e| e.into_inner()).datetime_ctx());
+        rustyelephant_core::datetime::set_ctx(sess.session.lock().unwrap_or_else(|e| e.into_inner()).datetime_ctx());
         let params = decode_params(portal, &types)?;
         let hints: Vec<Option<DataType>> = types.into_iter().map(Some).collect();
         let s3 = sess.clone();
-        let result = tokio::task::spawn_blocking(move || sess.0.lock().unwrap_or_else(|e| e.into_inner()).execute_stmt(&stmt, &params, &hints))
+        let result = tokio::task::spawn_blocking(move || sess.session.lock().unwrap_or_else(|e| e.into_inner()).execute_stmt(&stmt, &params, &hints))
             .await
             .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
-        rustyelephant_core::datetime::set_ctx(s3.0.lock().unwrap_or_else(|e| e.into_inner()).datetime_ctx());
+        rustyelephant_core::datetime::set_ctx(s3.session.lock().unwrap_or_else(|e| e.into_inner()).datetime_ctx());
         match result {
             Ok(r) => {
                 send_notices(client, &r.notices).await?;
@@ -602,7 +646,7 @@ impl ExtendedQueryHandler for Backend {
     {
         let sess = self.session(client);
         let hints: Vec<Option<DataType>> = stmt.parameter_types.iter().map(hint_from_type).collect();
-        let (params, cols) = sess.0.lock().unwrap_or_else(|e| e.into_inner()).describe(&stmt.statement, &hints).map_err(user_error)?;
+        let (params, cols) = sess.session.lock().unwrap_or_else(|e| e.into_inner()).describe(&stmt.statement, &hints).map_err(user_error)?;
         let fields = cols.map(|c| field_info(&c, &Format::UnifiedText)).unwrap_or_default();
         Ok(DescribeStatementResponse::new(params.iter().map(pg_type).collect(), fields))
     }
@@ -616,7 +660,7 @@ impl ExtendedQueryHandler for Backend {
     {
         let sess = self.session(client);
         let hints: Vec<Option<DataType>> = portal.statement.parameter_types.iter().map(hint_from_type).collect();
-        let (_, cols) = sess.0.lock().unwrap_or_else(|e| e.into_inner()).describe(&portal.statement.statement, &hints).map_err(user_error)?;
+        let (_, cols) = sess.session.lock().unwrap_or_else(|e| e.into_inner()).describe(&portal.statement.statement, &hints).map_err(user_error)?;
         let fields = cols.map(|c| field_info(&c, &portal.result_column_format)).unwrap_or_default();
         Ok(DescribePortalResponse::new(fields))
     }
@@ -635,7 +679,7 @@ impl CopyHandler for Backend {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let sess = self.session(client);
-        sess.0.lock().unwrap_or_else(|e| e.into_inner()).copy_in_data(&copy_data.data);
+        sess.session.lock().unwrap_or_else(|e| e.into_inner()).copy_in_data(&copy_data.data);
         Ok(())
     }
 
@@ -645,9 +689,9 @@ impl CopyHandler for Backend {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let sess = self.session(client);
+        let sess = self.session_for_statement(client);
         let s2 = sess.clone();
-        let result = tokio::task::spawn_blocking(move || s2.0.lock().unwrap_or_else(|e| e.into_inner()).copy_in_done())
+        let result = tokio::task::spawn_blocking(move || s2.session.lock().unwrap_or_else(|e| e.into_inner()).copy_in_done())
             .await
             .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
         match result {
@@ -668,7 +712,7 @@ impl CopyHandler for Backend {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let sess = self.session(client);
-        let e = sess.0.lock().unwrap_or_else(|e| e.into_inner()).copy_in_fail(&fail.message);
+        let e = sess.session.lock().unwrap_or_else(|e| e.into_inner()).copy_in_fail(&fail.message);
         PgWireError::UserError(Box::new(to_wire_error(e)))
     }
 }
@@ -688,6 +732,9 @@ impl PgWireServerHandlers for Factory {
         self.backend.clone()
     }
     fn copy_handler(&self) -> Arc<impl CopyHandler> {
+        self.backend.clone()
+    }
+    fn cancel_handler(&self) -> Arc<impl CancelHandler> {
         self.backend.clone()
     }
 }
@@ -786,7 +833,7 @@ async fn serve() {
         Some(d) => eprintln!("data directory {} (checkpoint {}, csn {})", d.display(), st.checkpoint, st.last_csn),
         None => eprintln!("in-memory mode: nothing is written to disk"),
     }
-    let backend = Arc::new(Backend { db: db.clone(), parser: Arc::new(OxideQueryParser), pid_gen: RandomPidSecretKeyGenerator::default() });
+    let backend = Arc::new(Backend { db: db.clone(), parser: Arc::new(OxideQueryParser), pid_gen: RandomPidSecretKeyGenerator::default(), interrupts: Default::default() });
     let factory = Arc::new(Factory { backend });
 
     // background checkpointer (like the checkpointer process)

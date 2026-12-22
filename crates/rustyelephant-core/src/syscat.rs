@@ -2271,13 +2271,27 @@ pub fn srf_rows(f: Srf, args: &[Datum], ty: &DataType) -> PgResult<Vec<Datum>> {
             if let DataType::Numeric(_) = ty {
                 let start = args[0].as_numeric().unwrap();
                 let stop = args[1].as_numeric().unwrap();
+                // generate_series_step_numeric() rejects special values
+                let special = |what: &str, d: &crate::numeric::Numeric| -> PgResult<()> {
+                    if d.is_nan() {
+                        return pg_err!(code::INVALID_PARAMETER_VALUE, "{what} cannot be NaN");
+                    }
+                    if !d.is_finite() {
+                        return pg_err!(code::INVALID_PARAMETER_VALUE, "{what} cannot be infinity");
+                    }
+                    Ok(())
+                };
+                special("start value", &start)?;
+                special("stop value", &stop)?;
                 let step = args.get(2).and_then(|d| d.as_numeric()).unwrap_or_else(|| crate::numeric::Numeric::from_i64(1));
+                special("step size", &step)?;
                 if step.is_zero() {
                     return pg_err!(code::INVALID_PARAMETER_VALUE, "step size cannot equal zero");
                 }
                 let up = step.cmp(&crate::numeric::Numeric::from_i64(0)) == std::cmp::Ordering::Greater;
                 let mut cur = start;
                 while if up { cur.cmp(&stop) != std::cmp::Ordering::Greater } else { cur.cmp(&stop) != std::cmp::Ordering::Less } {
+                    crate::interrupt::check_for_interrupts()?;
                     out.push(Datum::Numeric(cur.clone()));
                     cur = cur.add(&step)?;
                     if out.len() > 100_000_000 {
@@ -2294,6 +2308,7 @@ pub fn srf_rows(f: Srf, args: &[Datum], ty: &DataType) -> PgResult<Vec<Datum>> {
             }
             let mut cur = start;
             while if step > 0 { cur <= stop } else { cur >= stop } {
+                crate::interrupt::check_for_interrupts()?;
                 out.push(match ty {
                     DataType::Int8 => Datum::Int8(cur),
                     _ => Datum::Int4(cur as i32),
@@ -2318,6 +2333,7 @@ pub fn srf_rows(f: Srf, args: &[Datum], ty: &DataType) -> PgResult<Vec<Datum>> {
             let tz = matches!(ty, DataType::TimestampTz(_));
             let (mut cur, stop) = (get(&args[0]), get(&args[1]));
             while if dir == std::cmp::Ordering::Greater { cur <= stop } else { cur >= stop } {
+                crate::interrupt::check_for_interrupts()?;
                 out.push(if tz { Datum::TimestampTz(cur) } else { Datum::Timestamp(cur) });
                 cur = if tz { crate::datetime::timestamptz_add(cur, step)? } else { crate::datetime::timestamp_add(cur, step)? };
                 if out.len() > 100_000_000 {

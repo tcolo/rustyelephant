@@ -1241,6 +1241,10 @@ pub fn compare_datums(a: &Datum, b: &Datum) -> Ordering {
             }
             x.items.len().cmp(&y.items.len())
         }
+        // record_cmp(): field by field, NULLs equal and last
+        (Datum::Record(x), Datum::Record(y)) => {
+            x.iter().zip(y.iter()).map(|(p, q)| compare_datums(p, q)).find(|c| *c != Ordering::Equal).unwrap_or_else(|| x.len().cmp(&y.len()))
+        }
         _ => {
             if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
                 return x.cmp(&y);

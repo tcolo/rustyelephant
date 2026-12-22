@@ -1,0 +1,21 @@
+-- grouping, sorting and set operations over row values: record_cmp()
+select distinct x from (values (row(1, 2)), (row(1, 3)), (row(1, 2))) v(x) order by x;
+select x, count(*) from (values (row(1, 2)), (row(1, 3)), (row(1, 2))) v(x) group by x order by x;
+select x from (values (row(1, 2)), (row(1, 3))) v(x) union select x from (values (row(1, 2)), (row(1, 4))) v(x) order by x;
+select x from (values (row(1, 2)), (row(1, 3))) v(x) intersect select x from (values (row(1, 2)), (row(1, 4))) v(x);
+select x from (values (row(1, 2)), (row(1, 3))) v(x) except select x from (values (row(1, 2)), (row(1, 4))) v(x);
+select x from (values (row(2, 'a'::text)), (row(1, 'b'::text)), (row(1, 'a'::text)), (row(1, null::text)), (row(null::int, 'a'::text))) v(x) order by x;
+select x from (values (row(2, 'a'::text)), (row(1, 'b'::text)), (row(1, null::text))) v(x) order by x desc;
+select distinct x from (values (row(1, null::int)), (row(1, null::int)), (row(null::int, null::int))) v(x) order by x;
+select distinct x from (values (row(row(1, 2), 3)), (row(row(1, 2), 4)), (row(row(1, 2), 3))) v(x) order by x;
+select count(distinct x) from (values (row(1, 2)), (row(1, 3)), (row(1, 2))) v(x);
+select x, row_number() over (partition by x) from (values (row(1, 2)), (row(1, 3)), (row(1, 2))) v(x) order by 1, 2;
+select a.x from (values (row(1, 2)), (row(1, 3))) a(x) join (values (row(1, 3)), (row(1, 4))) b(x) on a.x = b.x;
+select * from generate_series(1::numeric, 'nan'::numeric);
+select * from generate_series('nan'::numeric, 10::numeric, 2);
+select * from generate_series(1::numeric, 10::numeric, 'nan'::numeric);
+select * from generate_series(1::numeric, 'infinity'::numeric);
+select * from generate_series('-infinity'::numeric, 10::numeric);
+select * from generate_series(1::numeric, 10::numeric, '-infinity'::numeric);
+select * from generate_series(1::numeric, 10::numeric, 0);
+select * from generate_series(1::numeric, 2::numeric, 0.5);

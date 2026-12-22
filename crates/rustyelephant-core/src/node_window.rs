@@ -504,6 +504,7 @@ fn compute(f: &WinFunc, p: &Partition, w: &WindowClause, so: Option<&Datum>, eo:
             let mut cur: Option<(usize, usize)> = None;
             let mut last: Option<Datum> = None;
             for i in 0..n {
+                crate::interrupt::check_for_interrupts()?;
                 let (h, t) = fr.bounds[i];
                 let t = t.max(h);
                 if w.frame.exclude == FrameExclude::NoOthers {
