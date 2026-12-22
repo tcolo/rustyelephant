@@ -58,6 +58,15 @@ def workload(port):
         cur.execute("DELETE FROM stock WHERE left_over = %s", (9,))
         log(("view delete", cur.rowcount))
         cur.execute("DROP VIEW stock")
+        # upserts: parameters in SET and WHERE take their types from the columns
+        up = "INSERT INTO items AS i (id, name, qty) VALUES (%s, %s, %s) ON CONFLICT (id) DO UPDATE SET qty = excluded.qty + %s, price = %s WHERE i.name <> %s RETURNING id, name, qty, price"
+        for c2 in (cur, bcur):
+            for args in ((1, "x", 5, 2, Decimal("9.5"), "none"), (1, "x", 5, 2, None, "apple"), (77, "new", 1, 1, None, "")):
+                c2.execute(up, args)
+                log(("upsert", c2.fetchall(), [d.type_code for d in c2.description], c2.statusmessage))
+        cur.executemany("INSERT INTO items (id, name) VALUES (%s, %s) ON CONFLICT DO NOTHING", [(1, "a"), (78, "b"), (78, "c")])
+        log(("upsert many", cur.rowcount))
+        cur.execute("DELETE FROM items WHERE id > 70 OR name = 'apple'")
         # errors map to the right exception classes / SQLSTATEs
         for sql, params in [
             ("INSERT INTO items (id, name) VALUES (%s, %s)", (1, "dup")),

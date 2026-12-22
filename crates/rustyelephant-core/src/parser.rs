@@ -1991,6 +1991,7 @@ impl<'a> Parser<'a> {
         self.expect_kw("into")?;
         let table_loc = self.loc();
         let table = self.qualified_name()?;
+        let alias = if self.eat_kw("as") { Some(self.ident()?) } else { None };
         let mut columns = Vec::new();
         let mut column_locs = Vec::new();
         if self.peek() == &Token::LParen && !self.is_kw_at(1, "select") && !self.is_kw_at(1, "values") {
@@ -2046,11 +2047,173 @@ impl<'a> Parser<'a> {
         } else {
             InsertSource::Select(Box::new(self.select_stmt()?))
         };
-        if self.is_kw("on") {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "ON CONFLICT is not implemented yet"));
-        }
+        let on_conflict = if self.is_kw("on") { Some(Box::new(self.on_conflict(&table)?)) } else { None };
         let returning = self.returning()?;
-        Ok(Statement::Insert(InsertStmt { table, table_loc, columns, column_locs, source, returning, overriding }))
+        Ok(Statement::Insert(InsertStmt { table, table_loc, alias, columns, column_locs, source, on_conflict, returning, overriding }))
+    }
+
+    /// opt_on_conflict
+    fn on_conflict(&mut self, table: &str) -> PgResult<OnConflict> {
+        let loc = self.loc();
+        self.expect_kw("on")?;
+        self.expect_kw("conflict")?;
+        let infer = if self.is_kw("on") {
+            self.next();
+            self.expect_kw("constraint")?;
+            Some(InferClause { elems: vec![], where_clause: None, constraint: Some(self.ident()?) })
+        } else if self.peek() == &Token::LParen {
+            // a plain column is reported at the parenthesis
+            let at = self.loc();
+            self.next();
+            let mut elems = Vec::new();
+            loop {
+                elems.push(self.infer_elem(at)?);
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+            let where_clause = if self.eat_kw("where") { Some(self.expr()?) } else { None };
+            Some(InferClause { elems, where_clause, constraint: None })
+        } else {
+            None
+        };
+        self.expect_kw("do")?;
+        let mut update = UpdateStmt { table: table.to_string(), table_loc: Loc::NONE, alias: None, assignments: vec![], target_locs: vec![], subscripts: vec![], where_clause: None, returning: vec![] };
+        let action = if self.eat_kw("nothing") {
+            return Ok(OnConflict { action: ConflictAction::Nothing, infer, update, loc });
+        } else if self.eat_kw("select") {
+            if self.is_kw("for") {
+                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "row locking clauses are not implemented yet"));
+            }
+            ConflictAction::Select
+        } else {
+            self.expect_kw("update")?;
+            self.expect_kw("set")?;
+            (update.assignments, update.target_locs, update.subscripts) = self.set_clause_list()?;
+            ConflictAction::Update
+        };
+        if self.eat_kw("where") {
+            update.where_clause = Some(self.expr()?);
+        }
+        Ok(OnConflict { action, infer, update, loc })
+    }
+
+    /// index_elem of an inference clause
+    fn infer_elem(&mut self, clause: Loc) -> PgResult<InferElem> {
+        let loc = self.loc();
+        let expr = if self.eat(&Token::LParen) {
+            let e = self.expr()?;
+            self.expect(&Token::RParen)?;
+            e
+        } else if self.peek_at(1) == &Token::LParen {
+            self.column_or_func()?
+        } else {
+            Expr::ColumnRef(vec![self.ident()?], clause)
+        };
+        let collation = if self.eat_kw("collate") { Some(self.qualified_name()?) } else { None };
+        let opclass = if matches!(self.peek(), Token::Comma | Token::RParen) || ["asc", "desc", "nulls"].iter().any(|k| self.is_kw(k)) {
+            None
+        } else {
+            Some(self.qualified_name()?)
+        };
+        let ordering = self.eat_kw("asc") || self.eat_kw("desc");
+        let nulls = self.eat_kw("nulls");
+        if nulls && !self.eat_kw("first") {
+            self.expect_kw("last")?;
+        }
+        Ok(InferElem { expr, collation, opclass, ordering, nulls, loc })
+    }
+
+    /// set_clause_list: the assignments, the locations of their columns,
+    /// and their subscripts
+    #[allow(clippy::type_complexity)]
+    fn set_clause_list(&mut self) -> PgResult<(Vec<(String, Expr)>, Vec<Loc>, Vec<Vec<Expr>>)> {
+        let mut assignments = Vec::new();
+        let mut target_locs = Vec::new();
+        let mut subscripts = Vec::new();
+        loop {
+            if self.eat(&Token::LParen) {
+                // (a, b) = ROW(x, y) or (x, y)
+                let mut cols = Vec::new();
+                loop {
+                    target_locs.push(self.loc());
+                    cols.push(self.ident()?);
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RParen)?;
+                if !self.eat_op("=") {
+                    return Err(self.syntax_error());
+                }
+                let at = self.loc();
+                let vals = self.multi_values()?;
+                let cerr = |m: &str| errpos_loc(PgError::new(code::SYNTAX_ERROR, m), at);
+                if vals.len() != cols.len() {
+                    return Err(cerr("number of columns does not match number of values"));
+                }
+                for (c, e) in cols.into_iter().zip(vals) {
+                    assignments.push((c, e));
+                    subscripts.push(vec![]);
+                }
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+                continue;
+            }
+            target_locs.push(self.loc());
+            let col = self.ident()?;
+            let mut subs = Vec::new();
+            while self.peek() == &Token::LBracket {
+                self.next();
+                subs.push(self.expr()?);
+                self.expect(&Token::RBracket)?;
+            }
+            subscripts.push(subs);
+            if !self.eat_op("=") {
+                return Err(self.syntax_error());
+            }
+            let e = if self.eat_kw("default") { Expr::Default } else { self.expr()? };
+            assignments.push((col, e));
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        Ok((assignments, target_locs, subscripts))
+    }
+
+    /// The right side of (a, b) = ...: a row's fields, each an expression
+    /// or DEFAULT
+    fn multi_values(&mut self) -> PgResult<Vec<Expr>> {
+        let at = self.loc();
+        let row = self.is_kw("row") && self.peek_at(1) == &Token::LParen;
+        if !row && self.peek() == &Token::LParen && (self.is_kw_at(1, "select") || self.is_kw_at(1, "with") || self.is_kw_at(1, "values")) {
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "UPDATE ... SET (columns) = (SELECT ...) is not implemented yet"));
+        }
+        let not_row = |at: Loc| errpos_loc(PgError::new(code::FEATURE_NOT_SUPPORTED, "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression"), at);
+        if row {
+            self.next();
+        } else if self.peek() != &Token::LParen {
+            self.expr()?;
+            return Err(not_row(at));
+        }
+        self.expect(&Token::LParen)?;
+        let mut vals = Vec::new();
+        if row && self.eat(&Token::RParen) {
+            return Ok(vals);
+        }
+        loop {
+            vals.push(self.insert_value()?);
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect(&Token::RParen)?;
+        if vals.len() == 1 && !row {
+            return Err(not_row(vals[0].location().map_or(at, |l| Loc(l as i32))));
+        }
+        Ok(vals)
     }
 
     fn looks_like_set_op_after_values(&self) -> bool {
@@ -2071,28 +2234,7 @@ impl<'a> Parser<'a> {
         let table = self.qualified_name()?;
         let alias = self.opt_alias()?;
         self.expect_kw("set")?;
-        let mut assignments = Vec::new();
-        let mut target_locs = Vec::new();
-        let mut subscripts = Vec::new();
-        loop {
-            target_locs.push(self.loc());
-            let col = self.ident()?;
-            let mut subs = Vec::new();
-            while self.peek() == &Token::LBracket {
-                self.next();
-                subs.push(self.expr()?);
-                self.expect(&Token::RBracket)?;
-            }
-            subscripts.push(subs);
-            if !self.eat_op("=") {
-                return Err(self.syntax_error());
-            }
-            let e = if self.eat_kw("default") { Expr::Default } else { self.expr()? };
-            assignments.push((col, e));
-            if !self.eat(&Token::Comma) {
-                break;
-            }
-        }
+        let (assignments, target_locs, subscripts) = self.set_clause_list()?;
         if self.is_kw("from") {
             return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "UPDATE ... FROM is not implemented yet"));
         }

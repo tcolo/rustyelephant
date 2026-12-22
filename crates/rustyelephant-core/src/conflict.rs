@@ -1,0 +1,448 @@
+//! INSERT ... ON CONFLICT: transformOnConflictClause() and
+//! transformOnConflictArbiter() of the parser, infer_arbiter_indexes() of
+//! plancat.c, and the conflict handling of ExecInsert(),
+//! ExecOnConflictUpdate() and ExecOnConflictSelect() in nodeModifyTable.c.
+//!
+//! PostgreSQL inserts row by row, and its expressions see the database as
+//! it was before the statement. Here the statement first decides what to
+//! do with each row, remembering the keys it will have written, and then
+//! writes: nothing evaluated along the way can see its changes.
+
+use crate::analyze::{Binder, SessionInfo, errpos};
+use crate::ast::*;
+use crate::catalog::{Catalog, Index, Row, Table, UniqueConstraint};
+use crate::engine::{KeyVec, TxnRows, check_not_null, eval_default, no_column};
+use crate::error::{PgError, PgResult, code};
+use crate::exec::{ExecCtx, eval};
+use crate::pg_err;
+use crate::plan::BExpr;
+use crate::rewrite::{Target, TargetRel};
+use crate::storage::codec::KeyRange;
+use crate::storage::{Storage, Txn, serialization_failure};
+use crate::types::{DataType, Datum};
+use std::collections::BTreeMap;
+
+/// What a SET item assigns
+pub(crate) enum SetTo {
+    Default,
+    Expr(BExpr),
+}
+
+/// The assignments of a set_clause_list, by column of `rel`, bound in the
+/// current scope
+pub(crate) fn bind_set(b: &mut Binder, rel: &TargetRel, u: &UpdateStmt) -> PgResult<Vec<(usize, SetTo)>> {
+    b.set_expr_kind("UPDATE");
+    let mut assigns: Vec<(usize, SetTo)> = Vec::new();
+    let mut subscripted = Vec::new();
+    for (k, (c, e)) in u.assignments.iter().enumerate() {
+        let subs = &u.subscripts[k];
+        let ci = rel.column_index(c).ok_or_else(|| errpos(no_column(c, rel.name()), u.target_locs[k].get()))?;
+        let (_, want) = rel.column(ci);
+        if !subs.is_empty() {
+            // several elements of one column may be assigned: each
+            // assignment applies to the result of the one before
+            let at = assigns.iter().position(|(x, _)| *x == ci);
+            if at.is_none() || subscripted.contains(&ci) {
+                let prev = at.and_then(|i| match assigns.remove(i).1 {
+                    SetTo::Expr(e) => Some(e),
+                    SetTo::Default => None,
+                });
+                assigns.push((ci, SetTo::Expr(b.bind_subscript_assign(ci, c, want, subs, e, prev)?)));
+                subscripted.push(ci);
+                continue;
+            }
+        }
+        if assigns.iter().any(|(x, _)| *x == ci) {
+            return pg_err!(code::SYNTAX_ERROR, "multiple assignments to same column \"{c}\"");
+        }
+        if matches!(e, Expr::Default) {
+            // a view's own default, which may be missing (NULL)
+            assigns.push((ci, match rel {
+                TargetRel::Table(_) => SetTo::Default,
+                TargetRel::View(v) => SetTo::Expr(crate::rewrite::view_default(b.catalog, b.session, v, ci)?.unwrap_or(BExpr::Const(Datum::Null))),
+            }));
+            continue;
+        }
+        let (x, ty) = b.bind_scalar(e)?;
+        assigns.push((ci, SetTo::Expr(b.coerce_assign(x, &ty, c, want).map_err(|er| crate::analyze::assign_errpos(er, e))?)));
+    }
+    Ok(assigns)
+}
+
+/// rewriteTargetListIU() for UPDATE: GENERATED ALWAYS identity columns
+/// only take DEFAULT. The columns are the table's
+pub(crate) fn check_identity(t: &Table, sets: &[(usize, SetTo)]) -> PgResult<()> {
+    for (c, to) in sets {
+        let col = &t.columns[*c];
+        if col.identity == Some('a') && !matches!(to, SetTo::Default) {
+            return Err(PgError::new(code::GENERATED_ALWAYS, format!("column \"{}\" can only be updated to DEFAULT", col.name))
+                .with_detail(format!("Column \"{}\" is an identity column defined as GENERATED ALWAYS.", col.name)));
+        }
+    }
+    Ok(())
+}
+
+/// The clause after parse analysis, over the target's row and the one of
+/// `excluded`
+pub(crate) struct Analyzed {
+    /// the columns of the inference clause; None for an expression, which
+    /// no index can have
+    elems: Option<Vec<Option<usize>>>,
+    sets: Vec<(usize, SetTo)>,
+    qual: Option<BExpr>,
+}
+
+/// transformOnConflictClause(). The target's scope is the innermost one
+pub(crate) fn analyze(b: &mut Binder, rel: &TargetRel, c: &OnConflict, returning: bool) -> PgResult<Analyzed> {
+    let at = |code, m: String| errpos(PgError::new(code, m), c.loc.get());
+    if c.action == ConflictAction::Select && !returning {
+        return Err(at(code::SYNTAX_ERROR, "ON CONFLICT DO SELECT requires a RETURNING clause".into()));
+    }
+    // transformOnConflictArbiter()
+    if c.action != ConflictAction::Nothing && c.infer.is_none() {
+        let what = if c.action == ConflictAction::Update { "UPDATE" } else { "SELECT" };
+        return Err(at(code::SYNTAX_ERROR, format!("ON CONFLICT DO {what} requires inference specification or constraint name"))
+            .with_hint("For example, ON CONFLICT (column_name)."));
+    }
+    if c.action != ConflictAction::Nothing {
+        b.mention_excluded();
+    }
+    let mut elems = None;
+    if let Some(infer) = &c.infer {
+        if infer.constraint.is_none() {
+            // resolve_unique_index_expr()
+            let mut out = Vec::new();
+            for e in &infer.elems {
+                for (given, what) in [(e.ordering, "ASC/DESC"), (e.nulls, "NULLS FIRST/LAST")] {
+                    if given {
+                        return Err(errpos(PgError::new("42P10", format!("{what} is not allowed in ON CONFLICT clause")), e.loc.get()));
+                    }
+                }
+                if let Some(loc) = crate::ri::first_sublink(&e.expr) {
+                    return Err(errpos(PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot use subquery in index expression"), loc));
+                }
+                b.set_expr_kind("index expressions");
+                let (x, ty) = b.bind_scalar(&e.expr)?;
+                // infer_collation_opclass_match(): indexes have the
+                // default operator class, and the column's collation
+                let mut fits = true;
+                if let Some(o) = &e.collation {
+                    fits &= o.trim_start_matches("pg_catalog.") == "default";
+                }
+                if let Some(o) = &e.opclass {
+                    match crate::syscat::check_opclass(o, &ty) {
+                        Ok(()) => {}
+                        // one that exists, but that no index has
+                        Err(er) if er.sqlstate == code::FEATURE_NOT_SUPPORTED => fits = false,
+                        Err(er) => return Err(errpos(er, None)),
+                    }
+                }
+                out.push(match x {
+                    BExpr::Column(i) if fits => Some(i),
+                    _ => None,
+                });
+            }
+            elems = Some(out);
+        }
+        if let Some(w) = &infer.where_clause {
+            // for partial indexes, which there are none of: any index
+            // without a predicate will do
+            if let Some(loc) = crate::ri::first_sublink(w) {
+                return Err(errpos(PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot use subquery in index predicate"), loc));
+            }
+            b.set_expr_kind("index predicates");
+            b.bind_scalar(w)?;
+        }
+    }
+    let (mut sets, mut qual) = (Vec::new(), None);
+    if c.action != ConflictAction::Nothing {
+        b.push_excluded();
+        sets = bind_set(b, rel, &c.update)?;
+        if let Some(w) = &c.update.where_clause {
+            b.set_expr_kind("WHERE");
+            qual = Some(b.bind_bool(w, "WHERE")?);
+        }
+        b.pop_excluded();
+    }
+    Ok(Analyzed { elems, sets, qual })
+}
+
+/// A unique index that decides what is a conflict
+pub(crate) enum Arbiter<'t> {
+    /// the table's own tree
+    Primary(&'t UniqueConstraint),
+    Index(&'t Index),
+    /// a constraint of a catalog written before there were indexes
+    Legacy(&'t UniqueConstraint),
+}
+
+impl Arbiter<'_> {
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Arbiter::Primary(u) | Arbiter::Legacy(u) => &u.name,
+            Arbiter::Index(i) => &i.name,
+        }
+    }
+    fn columns(&self) -> &[usize] {
+        match self {
+            Arbiter::Primary(u) | Arbiter::Legacy(u) => &u.columns,
+            Arbiter::Index(i) => &i.columns,
+        }
+    }
+    /// The key of a row, unless it has a null, which is never a conflict
+    fn key(&self, r: &Row) -> Option<Vec<Datum>> {
+        let k: Vec<Datum> = self.columns().iter().map(|&c| r[c].clone()).collect();
+        (!k.iter().any(Datum::is_null)).then_some(k)
+    }
+}
+
+/// The unique indexes of a table
+fn unique_indexes(t: &Table) -> Vec<Arbiter<'_>> {
+    let mut out: Vec<Arbiter> = t
+        .unique
+        .iter()
+        .map(|u| match t.constraint_index(u) {
+            _ if u.primary => Arbiter::Primary(u),
+            Some(i) => Arbiter::Index(i),
+            None => Arbiter::Legacy(u),
+        })
+        .collect();
+    out.extend(t.indexes.iter().filter(|i| i.unique && !i.constraint).map(Arbiter::Index));
+    out
+}
+
+/// The clause over the rows of the table
+pub(crate) struct Conflict<'t> {
+    pub action: ConflictAction,
+    /// has the clause a target; without one, every unique index arbitrates
+    pub named: bool,
+    pub arbiters: Vec<Arbiter<'t>>,
+    sets: Vec<(usize, SetTo)>,
+    pub qual: Option<BExpr>,
+}
+
+/// infer_arbiter_indexes(), and the clause's expressions on the table.
+/// `column` gives the table's column for one of `rel` that is assigned
+pub(crate) fn plan<'t>(rel: &TargetRel, target: &Target<'t>, c: &OnConflict, a: Analyzed, column: impl Fn(usize) -> usize) -> PgResult<Conflict<'t>> {
+    let t = target.table;
+    let mut arbiters = unique_indexes(t);
+    let infer = c.infer.as_ref();
+    if let Some(name) = infer.and_then(|i| i.constraint.as_ref()) {
+        // get_relation_constraint_attnos(), on the relation named
+        let own = matches!(rel, TargetRel::Table(_));
+        let known = own && (t.unique.iter().any(|u| &u.name == name) || t.checks.iter().any(|k| &k.name == name) || t.fkeys.iter().any(|k| &k.name == name) || t.columns.iter().any(|c| c.not_null && &crate::syscat::not_null_name(t, c) == name));
+        if !known {
+            return pg_err!(code::UNDEFINED_OBJECT, "constraint \"{name}\" for table \"{}\" does not exist", rel.name());
+        }
+        arbiters.retain(|x| x.name() == name && !matches!(x, Arbiter::Index(i) if !i.constraint));
+        if arbiters.is_empty() {
+            return pg_err!(code::WRONG_OBJECT_TYPE, "constraint in ON CONFLICT clause has no associated index");
+        }
+    } else if let Some(elems) = a.elems {
+        let cols: Option<Vec<usize>> = elems
+            .into_iter()
+            .map(|e| match target.on_table(BExpr::Column(e?)) {
+                BExpr::Column(i) => Some(i),
+                _ => None,
+            })
+            .collect();
+        arbiters.retain(|x| cols.as_ref().is_some_and(|c| c.iter().all(|i| x.columns().contains(i)) && x.columns().iter().all(|i| c.contains(i))));
+        if arbiters.is_empty() {
+            return pg_err!("42P10", "there is no unique or exclusion constraint matching the ON CONFLICT specification");
+        }
+    }
+    let sets: Vec<(usize, SetTo)> = a
+        .sets
+        .into_iter()
+        .map(|(ci, to)| {
+            (column(ci), match to {
+                SetTo::Expr(e) => SetTo::Expr(target.on_conflict(e)),
+                d => d,
+            })
+        })
+        .collect();
+    for (i, (x, _)) in sets.iter().enumerate() {
+        // two columns of a view that are the same one of the table
+        if sets[..i].iter().any(|(y, _)| x == y) {
+            return pg_err!(code::SYNTAX_ERROR, "multiple assignments to same column \"{}\"", t.columns[*x].name);
+        }
+    }
+    check_identity(t, &sets)?;
+    Ok(Conflict { action: c.action, named: infer.is_some(), arbiters, sets, qual: a.qual.map(|q| target.on_conflict(q)) })
+}
+
+/// What becomes of a row proposed for insertion
+pub(crate) enum Action {
+    Insert(Row),
+    Update { key: Vec<Datum>, old: Row, new: Row },
+    Select(Row),
+}
+
+impl Action {
+    /// the row RETURNING shows
+    pub(crate) fn row(&self) -> &Row {
+        match self {
+            Action::Insert(r) | Action::Update { new: r, .. } | Action::Select(r) => r,
+        }
+    }
+}
+
+enum Hit {
+    /// a row that this statement writes
+    Own(usize),
+    Stored(Vec<Datum>, Row),
+}
+
+/// Decides, row by row; the writes come after
+pub(crate) struct Decider<'a> {
+    pub storage: &'a Storage,
+    pub cat: &'a Catalog,
+    pub info: &'a SessionInfo,
+    pub params: &'a [Datum],
+    pub target: &'a Target<'a>,
+    pub conflict: &'a Conflict<'a>,
+    pub checks: &'a [(String, BExpr)],
+    pub actions: Vec<Action>,
+    /// the keys the statement takes (by the action), or frees, by arbiter
+    keys: BTreeMap<(usize, KeyVec), Option<usize>>,
+}
+
+impl<'a> Decider<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(storage: &'a Storage, cat: &'a Catalog, info: &'a SessionInfo, params: &'a [Datum], target: &'a Target<'a>, conflict: &'a Conflict<'a>, checks: &'a [(String, BExpr)]) -> Self {
+        Decider { storage, cat, info, params, target, conflict, checks, actions: vec![], keys: BTreeMap::new() }
+    }
+
+    /// ExecCheckIndexConstraints(): the first row in the way
+    fn find(&self, txn: &mut Txn, row: &Row) -> PgResult<Option<Hit>> {
+        for (n, a) in self.conflict.arbiters.iter().enumerate() {
+            let Some(key) = a.key(row) else { continue };
+            match self.keys.get(&(n, KeyVec(key.clone()))) {
+                Some(Some(i)) => return Ok(Some(Hit::Own(*i))),
+                Some(None) => continue,
+                None => {}
+            }
+            if let Some((k, r)) = stored(self.storage, txn, self.target.table, a, key)? {
+                return Ok(Some(Hit::Stored(k, r)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn take_keys(&mut self, old: Option<&Row>, new: &Row) {
+        let i = self.actions.len();
+        for (n, a) in self.conflict.arbiters.iter().enumerate() {
+            if let Some(k) = old.and_then(|r| a.key(r)) {
+                self.keys.insert((n, KeyVec(k)), None);
+            }
+            if let Some(k) = a.key(new) {
+                self.keys.insert((n, KeyVec(k)), Some(i));
+            }
+        }
+    }
+
+    /// A row that passed its table's constraints
+    pub(crate) fn row(&mut self, txn: &mut Txn, row: Row) -> PgResult<()> {
+        let hit = self.find(txn, &row)?;
+        let c = self.conflict;
+        let t = self.target.table;
+        let src = TxnRows::new(self.storage, txn, self.cat);
+        let ctx = ExecCtx::new(self.cat, &src, self.params, self.info);
+        let (key, old) = match hit {
+            None => {
+                self.target.check_new_row(&row, &ctx)?;
+                self.take_keys(None, &row);
+                self.actions.push(Action::Insert(row));
+                return Ok(());
+            }
+            Some(_) if c.action == ConflictAction::Nothing => return Ok(()),
+            Some(Hit::Own(_)) if c.action == ConflictAction::Update => {
+                return Err(PgError::new("21000", "ON CONFLICT DO UPDATE command cannot affect row a second time")
+                    .with_hint("Ensure that no rows proposed for insertion within the same command have duplicate constrained values."));
+            }
+            Some(Hit::Own(i)) => (vec![], self.actions[i].row().clone()),
+            Some(Hit::Stored(k, r)) => (k, r),
+        };
+        self.target.check_visible(&old, &ctx)?;
+        // the existing row, then excluded's
+        let mut both = old.clone();
+        both.extend(row);
+        if let Some(q) = &c.qual
+            && eval(q, &both, &ctx, None)? != Datum::Bool(true)
+        {
+            return Ok(());
+        }
+        if c.action == ConflictAction::Select {
+            self.actions.push(Action::Select(old));
+            return Ok(());
+        }
+        let mut new = old.clone();
+        for (ci, to) in &c.sets {
+            new[*ci] = match to {
+                SetTo::Expr(e) => eval(e, &both, &ctx, None)?,
+                SetTo::Default => eval_default(self.cat, t, *ci, self.info)?,
+            };
+        }
+        check_not_null(t, &new)?;
+        crate::ri::check_row(t, self.checks, &new, &ctx)?;
+        self.target.check_new_row(&new, &ctx)?;
+        self.take_keys(Some(&old), &new);
+        self.actions.push(Action::Update { key, old, new });
+        Ok(())
+    }
+}
+
+/// The stored row with a key, as of the latest commit. It has to be the
+/// one the snapshot shows (ExecCheckTupleVisible); a running transaction
+/// that holds the key is waited for
+fn stored(storage: &Storage, txn: &mut Txn, t: &Table, a: &Arbiter, key: Vec<Datum>) -> PgResult<Option<(Vec<Datum>, Row)>> {
+    let same = |r: &Row| a.key(r).is_some_and(|k| KeyVec(k) == KeyVec(key.clone()));
+    let (tree, n) = match a {
+        Arbiter::Primary(_) => (t.oid, 0),
+        Arbiter::Index(i) => (i.oid, i.columns.len()),
+        Arbiter::Legacy(_) => return Ok(storage.scan(txn, t.oid)?.into_iter().find(|(_, r)| same(r))),
+    };
+    let range = KeyRange { lo: Some((key.clone(), true)), hi: Some((key.clone(), true)) };
+    let Some((mut entry, holder)) = storage.scan_latest_range(txn, tree, &range)?.into_iter().next() else { return Ok(None) };
+    if let Some(h) = holder {
+        return Err(Storage::wait_error(txn, h));
+    }
+    let row_key = entry.split_off(n);
+    match storage.get(txn, t.oid, &row_key)? {
+        Some(r) if same(&r) => Ok(Some((row_key, r))),
+        _ => Err(serialization_failure()),
+    }
+}
+
+impl Conflict<'_> {
+    /// Is the index with this name one of the arbiters? A row that shows up
+    /// there between the decision and the write is not a duplicate key, but
+    /// a reason to decide again
+    pub(crate) fn arbitrates(&self, name: &str) -> bool {
+        self.arbiters.iter().any(|a| a.name() == name)
+    }
+
+    /// An error of writing to an arbiter: the statement runs again, or the
+    /// transaction's snapshot is too old
+    pub(crate) fn late(&self, e: PgError, index: &str) -> PgError {
+        if e.sqlstate == code::UNIQUE_VIOLATION && self.arbitrates(index) { serialization_failure() } else { e }
+    }
+
+    /// The arbiters as EXPLAIN shows them: none if any index will do
+    pub(crate) fn names(&self) -> Vec<String> {
+        if self.named { self.arbiters.iter().map(|a| a.name().to_string()).collect() } else { vec![] }
+    }
+
+    pub(crate) fn resolution(&self) -> &'static str {
+        match self.action {
+            ConflictAction::Nothing => "NOTHING",
+            ConflictAction::Update => "UPDATE",
+            ConflictAction::Select => "SELECT",
+        }
+    }
+}
+
+/// The columns of a table, for EXPLAIN
+pub(crate) fn columns(t: &Table) -> Vec<(String, DataType)> {
+    t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect()
+}

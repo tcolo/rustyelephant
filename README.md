@@ -156,6 +156,16 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **What is updatable:** `pg_relation_is_updatable`, `pg_column_is_updatable`, and `is_updatable` / `is_insertable_into` in information_schema.
 - **Not yet:** INSTEAD OF triggers and rules, the `security_barrier` and `security_invoker` options; restoring a dump of a view with a whole-row column (`x.*::tab`); `CREATE RECURSIVE VIEW`, `WITH` in a view's query, materialized views, and renaming a table or column that a view uses.
 
+## INSERT ... ON CONFLICT
+
+- **Actions:** `DO NOTHING`, `DO UPDATE SET ... [WHERE ...]` and PostgreSQL 19's `DO SELECT [WHERE ...]`, all with RETURNING. `excluded` is the row proposed for insertion; `INSERT INTO t AS alias` names the target.
+- **Which index:** `ON CONFLICT (columns)` finds the unique indexes on exactly these columns, `ON CONSTRAINT name` a primary key or unique constraint, and DO NOTHING without a target takes any unique index. Other unique indexes still raise their errors.
+- **Semantics:** NOT NULL and CHECK constraints come before the conflict, defaults (sequences too) are drawn for every row, a second hit on the same row is error 21000, and foreign keys follow what was done to each row. Subqueries see the table as it was before the statement.
+- **Concurrency:** a statement waits for a running transaction that holds its key, then acts on the outcome. Concurrent upserts of the same row lose no update. In a transaction block, a conflict with a row that its snapshot does not see is error 40001, as in PostgreSQL at repeatable read.
+- **Views:** through updatable views, with `excluded` in the view's columns. An existing row has to be visible through the view.
+- **EXPLAIN:** Conflict Resolution, Conflict Arbiter Indexes and Conflict Filter.
+- **Not yet:** `DO SELECT FOR UPDATE / SHARE`, `row(excluded.*)` in a multiple-column SET, and anything that needs expression or partial indexes.
+
 ## ALTER TABLE and savepoints
 
 ALTER TABLE supports several subcommands per statement:
@@ -309,6 +319,7 @@ tests/compat/run.sh                         # psql output vs. a real PostgreSQL
 python3 tests/driver/psycopg_check.py 5433 5440   # driver-level comparison
 python3 tests/driver/reflection_check.py 5433 5440 # catalog introspection through psycopg and SQLAlchemy
 python3 tests/driver/scan_check.py 5433 5440      # scanner errors psql cannot send as written
+python3 tests/driver/upsert_check.py 5433 5440    # ON CONFLICT under concurrency, and a stress run
 python3 tests/driver/fk_race_check.py 5433 5440   # foreign keys under concurrency, and a stress run
 python3 tests/driver/cancel_check.py 5440         # cancel requests and clients that go away
 python3 tests/driver/memory_check.py target/release/rustyelephant-server  # memory limits; starts its own server
@@ -349,7 +360,7 @@ order ordered aggregates impose; `ruleutils.sql` covers how pg_get_expr, informa
 queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their
-errors; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
+errors; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
 columns, views on views, check options, view defaults, RETURNING, the catalogs and EXPLAIN; `catalog.sql` covers psql's describe commands,
 catalog and information_schema queries, arrays, reg* types and
 set-returning functions; `alter_savepoint.sql` covers ALTER TABLE (including
@@ -409,7 +420,7 @@ The server's allocator does the counting (`memory.rs`), and `check_for_interrupt
   - DEFERRABLE UNIQUE and PRIMARY KEY constraints, EXCLUDE constraints, temporal (PERIOD) foreign keys and `ALTER CONSTRAINT`
   - session-local temporary tables (`CREATE TEMP TABLE` creates an ordinary table that outlives the session)
   - set-returning functions nested inside select-list expressions, LATERAL subqueries
-  - MERGE, ON CONFLICT, `UPDATE ... FROM` and `DELETE ... USING`, `old` / `new` in RETURNING, COPY's BINARY and JSON formats; data-modifying statements in WITH, SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference)
+  - MERGE, `UPDATE ... FROM`, `UPDATE ... SET (a, b) = (SELECT ...)` and `DELETE ... USING`, `old` / `new` in RETURNING, COPY's BINARY and JSON formats; data-modifying statements in WITH, SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference)
   - record input, named composite types, and rows compared with subqueries
   - password authentication
 - **Sequences:** CACHE is stored and shown but values are handed out one at a time (as with CACHE 1), and a column can own only one sequence. `log_cnt` does not restart after a checkpoint as PostgreSQL's does.

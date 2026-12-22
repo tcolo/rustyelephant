@@ -1,0 +1,155 @@
+-- INSERT ... ON CONFLICT
+CREATE TABLE oc (id int PRIMARY KEY, code text UNIQUE, a int, b int DEFAULT 7, note text, CHECK (a < 100));
+CREATE UNIQUE INDEX oc_ab ON oc (a, b);
+INSERT INTO oc VALUES (1, 'one', 1, 1, 'first'), (2, 'two', 2, 2, 'second'), (3, NULL, 3, 3, 'third');
+
+-- DO NOTHING
+INSERT INTO oc VALUES (1, 'x', 9, 9) ON CONFLICT DO NOTHING RETURNING *;
+INSERT INTO oc VALUES (4, 'one', 9, 9) ON CONFLICT DO NOTHING;
+INSERT INTO oc VALUES (4, 'four', 1, 1) ON CONFLICT DO NOTHING;
+INSERT INTO oc VALUES (4, 'four', 4, 4), (4, 'dup', 5, 5), (5, 'four', 6, 6), (6, NULL, 4, 4), (6, NULL, 6, 6) ON CONFLICT DO NOTHING RETURNING id, code;
+INSERT INTO oc VALUES (1, 'x', 9, 9) ON CONFLICT (id) DO NOTHING;
+INSERT INTO oc VALUES (1, 'x', 9, 9) ON CONFLICT (code) DO NOTHING;
+INSERT INTO oc VALUES (7, 'one', 9, 9) ON CONFLICT (id) DO NOTHING;
+INSERT INTO oc VALUES (1, 'x', 100, 9) ON CONFLICT DO NOTHING;
+INSERT INTO oc VALUES (NULL, 'one', 1, 9) ON CONFLICT DO NOTHING;
+INSERT INTO oc (id) SELECT g FROM generate_series(1, 9) g ON CONFLICT DO NOTHING RETURNING *;
+INSERT INTO oc DEFAULT VALUES ON CONFLICT DO NOTHING;
+
+-- DO UPDATE
+INSERT INTO oc VALUES (1, 'uno', 11, 11, 'new') ON CONFLICT (id) DO UPDATE SET code = excluded.code, note = oc.note || '+' || excluded.note RETURNING *;
+INSERT INTO oc AS t (id, a) VALUES (2, 22), (10, 10) ON CONFLICT (id) DO UPDATE SET a = excluded.a + t.a, b = excluded.b RETURNING t.*, t.id * 2;
+INSERT INTO oc (id, note) VALUES (1, 'kept'), (2, 'changed') ON CONFLICT (id) DO UPDATE SET note = excluded.note WHERE oc.code = 'two' RETURNING id, note;
+INSERT INTO oc (id, code) VALUES (50, 'two') ON CONFLICT (code) DO UPDATE SET id = excluded.id RETURNING *;
+INSERT INTO oc (id, a, b) VALUES (51, 24, 7) ON CONFLICT (b, a) DO UPDATE SET b = DEFAULT, a = 25 RETURNING *;
+INSERT INTO oc (id, a, b) VALUES (51, 3, 3) ON CONFLICT ON CONSTRAINT oc_pkey DO UPDATE SET a = 0;
+INSERT INTO oc (id) VALUES (3) ON CONFLICT ON CONSTRAINT oc_pkey DO UPDATE SET (a, b) = (excluded.id, -1), note = (SELECT count(*) || ' rows' FROM oc x WHERE x.id < excluded.id AND x.id < oc.id + 1) RETURNING *;
+INSERT INTO oc (id, a) VALUES (3, 1), (3, 2) ON CONFLICT (id) DO UPDATE SET a = excluded.a;
+INSERT INTO oc (id, a) VALUES (60, 1), (60, 2) ON CONFLICT (id) DO UPDATE SET a = excluded.a;
+INSERT INTO oc (id, a) VALUES (3, 1), (3, 2) ON CONFLICT (id) DO UPDATE SET a = 44 WHERE excluded.a = 2 RETURNING id, a;
+INSERT INTO oc (id) VALUES (3) ON CONFLICT (id) DO UPDATE SET id = 1;
+INSERT INTO oc (id) VALUES (3) ON CONFLICT (id) DO UPDATE SET code = 'one';
+INSERT INTO oc (id) VALUES (3) ON CONFLICT (id) DO UPDATE SET code = 'uno';
+INSERT INTO oc (id) VALUES (3) ON CONFLICT (id) DO UPDATE SET a = 100;
+INSERT INTO oc (id) VALUES (3) ON CONFLICT (id) DO UPDATE SET id = NULL;
+-- a key freed and taken within the statement
+INSERT INTO oc (id, a, b) VALUES (3, 70, 70), (3, 71, 71) ON CONFLICT (id) DO UPDATE SET id = 80 RETURNING id, a;
+-- subqueries see the table as it was
+INSERT INTO oc (id, a, b) SELECT g, g, 90 FROM generate_series(80, 82) g ON CONFLICT (id) DO UPDATE SET note = (SELECT max(id) FROM oc)::text RETURNING id, note, (SELECT count(*) FROM oc WHERE id >= 80);
+SELECT * FROM oc ORDER BY id;
+
+-- DO SELECT
+INSERT INTO oc (id, a) VALUES (1, 5), (90, 90), (90, 91) ON CONFLICT (id) DO SELECT RETURNING id, code, a;
+INSERT INTO oc (id, a) VALUES (1, 5), (2, 6), (50, 7) ON CONFLICT (id) DO SELECT WHERE oc.code <> 'uno' AND excluded.a > 1 RETURNING *;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (id) DO SELECT;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT DO SELECT RETURNING *;
+
+-- which index
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (note) DO NOTHING;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (a) DO NOTHING;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (id, code) DO NOTHING;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (id, id) DO NOTHING;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT ((id)) DO NOTHING;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (lower(code)) DO NOTHING;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT ((id + 1)) DO NOTHING;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (id) WHERE id > 5 DO NOTHING;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (id) WHERE id DO NOTHING;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (id int4_ops) DO NOTHING;
+INSERT INTO oc (code) VALUES ('uno') ON CONFLICT (code text_ops) DO NOTHING;
+INSERT INTO oc (id, code) VALUES (1, 'uno') ON CONFLICT (code COLLATE "default") DO NOTHING;
+INSERT INTO oc (id, code) VALUES (1, 'uno') ON CONFLICT (code COLLATE "C") DO NOTHING;
+INSERT INTO oc (id, code) VALUES (1, 'uno') ON CONFLICT (code text_pattern_ops) DO NOTHING;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (id nope_ops) DO NOTHING;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (id DESC) DO NOTHING;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (code, id NULLS FIRST) DO NOTHING;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT ((SELECT 1)) DO NOTHING;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT ((count(*))) DO NOTHING;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT ON CONSTRAINT oc_code_key DO NOTHING;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT ON CONSTRAINT nope DO NOTHING;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT ON CONSTRAINT oc_ab DO NOTHING;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT ON CONSTRAINT oc_a_check DO NOTHING;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT ON CONSTRAINT oc_id_not_null DO NOTHING;
+
+-- errors of the clause
+INSERT INTO oc (id) VALUES (1) ON CONFLICT DO UPDATE SET a = 1;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (nope) DO UPDATE SET a = 1;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (nope) DO NOTHING;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET nope = 1;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET a = nope;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET a = a + 1;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET a = excluded.nope;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 'x';
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET a = now();
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 1, a = 2;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET a = max(excluded.a);
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 1 WHERE a;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 1 WHERE excluded.a;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET (a, b) = (1, 2, 3);
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET (a) = (1);
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 1 RETURNING excluded.a;
+INSERT INTO oc AS t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET a = oc.a;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (id) DO;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT id DO NOTHING;
+UPDATE oc SET (a, b) = ROW (b, DEFAULT), note = 'multi' WHERE id = 90 RETURNING *;
+UPDATE oc SET (a, a) = (1, 2);
+
+INSERT INTO oc AS excluded (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET a = excluded.a;
+INSERT INTO oc AS excluded (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 1 RETURNING excluded.a;
+
+-- identity and sequences: values are drawn for every row
+CREATE TABLE oci (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, k text UNIQUE, n int DEFAULT 1);
+INSERT INTO oci (k) VALUES ('a'), ('b'), ('a') ON CONFLICT (k) DO NOTHING RETURNING *;
+INSERT INTO oci (k) VALUES ('a'), ('c') ON CONFLICT (k) DO UPDATE SET n = oci.n + 1 RETURNING *;
+INSERT INTO oci (k) VALUES ('a') ON CONFLICT (k) DO UPDATE SET id = 9;
+INSERT INTO oci (k) VALUES ('a') ON CONFLICT (k) DO UPDATE SET id = DEFAULT RETURNING *;
+WITH w AS (SELECT 1) SELECT * FROM oci ORDER BY id;
+
+-- foreign keys and actions follow what was done
+CREATE TABLE occ (id int PRIMARY KEY, r int REFERENCES oc ON UPDATE CASCADE);
+INSERT INTO occ VALUES (1, 1), (2, 2) ON CONFLICT DO NOTHING;
+INSERT INTO occ VALUES (1, 80) ON CONFLICT (id) DO UPDATE SET r = 12345;
+INSERT INTO occ VALUES (1, 12345) ON CONFLICT (id) DO NOTHING;
+INSERT INTO occ VALUES (3, 12345) ON CONFLICT (id) DO NOTHING;
+INSERT INTO oc (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET id = 1000;
+SELECT * FROM occ ORDER BY id;
+
+-- through views
+CREATE VIEW ov AS SELECT code AS c, id AS i, a, a * 2 AS dbl FROM oc WHERE id < 100 WITH CHECK OPTION;
+CREATE VIEW ov2 AS SELECT i, c, dbl, a FROM ov WHERE a > 0;
+ALTER VIEW ov2 ALTER c SET DEFAULT 'view default';
+INSERT INTO ov (i, a) VALUES (81, 5) ON CONFLICT (i) DO UPDATE SET a = excluded.dbl + ov.dbl, c = excluded.c || '!' RETURNING *;
+INSERT INTO ov2 (i, a) VALUES (81, 5), (95, 95) ON CONFLICT (i) DO UPDATE SET a = excluded.a, c = excluded.c || excluded.dbl RETURNING *;
+INSERT INTO ov2 (i, a) VALUES (81, 5) ON CONFLICT (i) DO UPDATE SET c = DEFAULT WHERE ov2.dbl = excluded.dbl RETURNING *;
+INSERT INTO ov (i, a) VALUES (1000, 5) ON CONFLICT (i) DO UPDATE SET a = 1;
+INSERT INTO ov (i, a) VALUES (1000, 5) ON CONFLICT (i) DO NOTHING;
+INSERT INTO ov (i, a) VALUES (1000, 5) ON CONFLICT (i) DO SELECT RETURNING *;
+INSERT INTO ov (i, a) VALUES (1001, 5) ON CONFLICT (i) DO NOTHING;
+INSERT INTO ov (i, a) VALUES (81, 5) ON CONFLICT (i) DO UPDATE SET i = 200;
+UPDATE oc SET a = -1 WHERE id = 82;
+INSERT INTO ov2 (i, a) VALUES (82, 5) ON CONFLICT (i) DO UPDATE SET a = 6;
+INSERT INTO ov (i, a) VALUES (82, 5) ON CONFLICT (i) DO UPDATE SET a = 6 RETURNING *;
+INSERT INTO ov (i, a) VALUES (81, 5) ON CONFLICT (dbl) DO UPDATE SET a = 6;
+INSERT INTO ov (i, a) VALUES (81, 5) ON CONFLICT (i) DO UPDATE SET dbl = 6;
+INSERT INTO ov (i, a) VALUES (81, 5) ON CONFLICT (id) DO NOTHING;
+INSERT INTO ov (i, a) VALUES (81, 5) ON CONFLICT ON CONSTRAINT oc_pkey DO NOTHING;
+SELECT * FROM oc ORDER BY id;
+
+-- plans
+EXPLAIN (COSTS OFF) INSERT INTO oc (id) VALUES (1) ON CONFLICT DO NOTHING;
+EXPLAIN (COSTS OFF) INSERT INTO oc (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
+EXPLAIN (COSTS OFF) INSERT INTO oc AS t (id) VALUES (1), (2) ON CONFLICT (a, b) DO UPDATE SET a = 1 WHERE t.a > excluded.a AND excluded.note = 'x';
+EXPLAIN (COSTS OFF) INSERT INTO oc (id) SELECT id FROM oci WHERE n > 1 ON CONFLICT ON CONSTRAINT oc_code_key DO SELECT WHERE oc.note IS NULL RETURNING id;
+EXPLAIN (COSTS OFF, FORMAT JSON) INSERT INTO oc (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 1;
+EXPLAIN (COSTS OFF) INSERT INTO ov (i) VALUES (1) ON CONFLICT (i) DO UPDATE SET a = 1 WHERE ov.c = excluded.c;
+
+-- prepared, and in a transaction
+PREPARE up(int, text) AS INSERT INTO oc (id, note) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET note = excluded.note || $2, a = $1 WHERE oc.id = $1 RETURNING id, note;
+EXECUTE up(81, 'p');
+EXECUTE up(85, 'q');
+BEGIN;
+INSERT INTO oc (id, note) VALUES (200, 'mine') ON CONFLICT (id) DO UPDATE SET note = 'twice' RETURNING note;
+INSERT INTO oc (id, note) VALUES (200, 'mine') ON CONFLICT (id) DO UPDATE SET note = 'twice' RETURNING note;
+DELETE FROM oc WHERE id = 200;
+INSERT INTO oc (id, note) VALUES (200, 'again') ON CONFLICT (id) DO UPDATE SET note = 'twice' RETURNING note;
+ROLLBACK;
+DROP TABLE oc, oci, occ CASCADE;

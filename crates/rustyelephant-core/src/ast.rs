@@ -305,12 +305,52 @@ pub struct InsertStmt {
     pub table: String,
     /// location of the target relation
     pub table_loc: Loc,
+    pub alias: Option<String>,
     pub columns: Vec<String>,
     pub column_locs: Vec<Loc>,
     pub source: InsertSource,
+    pub on_conflict: Option<Box<OnConflict>>,
     pub returning: Vec<SelectItem>,
     /// OVERRIDING SYSTEM VALUE (Some(true)) / USER VALUE (Some(false))
     pub overriding: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ConflictAction {
+    Nothing,
+    Update,
+    Select,
+}
+
+/// OnConflictClause
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnConflict {
+    pub action: ConflictAction,
+    pub infer: Option<InferClause>,
+    /// SET and WHERE (DO SELECT has only the latter), as an UPDATE of the
+    /// target
+    pub update: UpdateStmt,
+    pub loc: Loc,
+}
+
+/// InferClause: the unique index meant
+#[derive(Debug, Clone, PartialEq)]
+pub struct InferClause {
+    pub elems: Vec<InferElem>,
+    pub where_clause: Option<Expr>,
+    /// ON CONSTRAINT
+    pub constraint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InferElem {
+    pub expr: Expr,
+    pub collation: Option<String>,
+    pub opclass: Option<String>,
+    /// ASC or DESC, and NULLS FIRST or LAST, which are errors
+    pub ordering: bool,
+    pub nulls: bool,
+    pub loc: Loc,
 }
 
 #[derive(Debug, Clone, PartialEq)]

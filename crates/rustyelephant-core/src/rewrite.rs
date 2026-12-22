@@ -78,6 +78,8 @@ pub struct Target<'c> {
     pub quals: Vec<BExpr>,
     /// WITH CHECK OPTION: what new rows must satisfy, and for which view
     pub checks: Vec<(String, BExpr)>,
+    /// ON CONFLICT: what the existing row must satisfy to be in each view
+    pub visible: Vec<(String, BExpr)>,
 }
 
 impl Target<'_> {
@@ -96,6 +98,26 @@ impl Target<'_> {
             Some(BExpr::Column(c)) => *c,
             Some(_) => unreachable!("the column was checked to be updatable"),
         }
+    }
+
+    /// An expression over the view's row and the one of `excluded`, over
+    /// both rows of the table
+    pub fn on_conflict(&self, e: BExpr) -> BExpr {
+        let Some(c) = &self.columns else { return e };
+        let n = self.table.columns.len();
+        let shift: Vec<BExpr> = (0..n).map(|i| BExpr::Column(n + i)).collect();
+        let map: Vec<BExpr> = c.iter().cloned().chain(c.iter().map(|x| substitute(x, &shift))).collect();
+        substitute(&e, &map)
+    }
+
+    /// WCO_VIEW_CONFLICT_CHECK
+    pub fn check_visible(&self, row: &crate::catalog::Row, ctx: &crate::exec::ExecCtx) -> PgResult<()> {
+        for (view, qual) in &self.visible {
+            if crate::exec::eval(qual, row, ctx, None)? != Datum::Bool(true) {
+                return Err(PgError::new("55000", format!("conflicting row is not visible through view \"{view}\"")));
+            }
+        }
+        Ok(())
     }
 
     /// ExecWithCheckOptions()
@@ -264,13 +286,14 @@ pub fn view_default(cat: &Catalog, info: &SessionInfo, v: &View, i: usize) -> Pg
 /// the table
 pub fn resolve<'c>(cat: &'c Catalog, info: &SessionInfo, rel: TargetRel<'c>, cmd: Command, items: &mut Vec<InsertItem>) -> PgResult<Target<'c>> {
     let mut v = match rel {
-        TargetRel::Table(table) => return Ok(Target { table, alias: table.name.clone(), columns: None, quals: vec![], checks: vec![] }),
+        TargetRel::Table(table) => return Ok(Target { table, alias: table.name.clone(), columns: None, quals: vec![], checks: vec![], visible: vec![] }),
         TargetRel::View(v) => v,
     };
     // the named view's columns, and conditions, over the row reached so far
     let mut columns: Vec<BExpr> = (0..v.columns.len()).map(BExpr::Column).collect();
     let mut quals: Vec<BExpr> = Vec::new();
     let mut checks: Vec<(String, Option<BExpr>)> = Vec::new();
+    let mut visible: Vec<(String, BExpr)> = Vec::new();
     let mut cascaded = false;
     loop {
         let level = analyze(cat, info, v)?.map_err(|why| not_updatable_error(v, cmd, why))?;
@@ -305,6 +328,7 @@ pub fn resolve<'c>(cat: &'c Catalog, info: &SessionInfo, rel: TargetRel<'c>, cmd
         columns = columns.into_iter().map(below).collect();
         quals = quals.into_iter().map(below).collect();
         checks = checks.into_iter().map(|(n, q)| (n, q.map(below))).collect();
+        visible = visible.into_iter().map(|(n, q)| (n, below(q))).collect();
         // a cascaded check option covers the views below
         let own = v.check_option.as_deref();
         if own.is_some() || cascaded {
@@ -312,6 +336,7 @@ pub fn resolve<'c>(cat: &'c Catalog, info: &SessionInfo, rel: TargetRel<'c>, cmd
             checks.insert(0, (v.name.clone(), level.qual.clone()));
         }
         if let Some(q) = level.qual {
+            visible.insert(0, (v.name.clone(), q.clone()));
             quals.push(q);
         }
         match TargetRel::open(cat, &level.base)? {
@@ -325,7 +350,7 @@ pub fn resolve<'c>(cat: &'c Catalog, info: &SessionInfo, rel: TargetRel<'c>, cmd
                 }
                 let checks = if cmd == Command::Delete { vec![] } else { checks.into_iter().filter_map(|(n, q)| q.map(|q| (n, q))).collect() };
                 let quals = if cmd == Command::Insert { vec![] } else { quals };
-                return Ok(Target { table, alias: level.alias, columns: Some(columns), quals, checks });
+                return Ok(Target { table, alias: level.alias, columns: Some(columns), quals, checks, visible });
             }
         }
     }

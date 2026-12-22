@@ -235,6 +235,7 @@ enum Prop {
     Keys(Vec<(Node, String)>),
     Window { name: String, partition: Vec<(Node, String)>, order: Vec<(Node, String)>, frame: Vec<Frag> },
     Text(String),
+    List(Vec<String>),
 }
 
 /// a frame clause's text and offset expressions
@@ -1817,6 +1818,7 @@ impl Printer<'_> {
                     self.w.list(label, &ks);
                 }
                 Prop::Text(s) => self.w.text(label, s),
+                Prop::List(l) => self.w.list(label, l),
                 Prop::Window { name, partition, order, frame } => {
                     let mut parts = Vec::new();
                     if !partition.is_empty() {
@@ -1876,6 +1878,17 @@ pub struct Modify<'a> {
     pub operation: &'static str,
     pub table: &'a str,
     pub alias: String,
+    pub conflict: Option<Conflict<'a>>,
+}
+
+/// ON CONFLICT, as show_modifytable_info() prints it
+pub struct Conflict<'a> {
+    pub resolution: &'static str,
+    pub arbiters: Vec<String>,
+    /// DO UPDATE and DO SELECT: the target's columns, and the condition
+    /// over them and those of `excluded`
+    pub columns: Option<Vec<(String, DataType)>>,
+    pub filter: Option<&'a BExpr>,
 }
 
 pub struct Statement<'a> {
@@ -1927,7 +1940,29 @@ pub fn explain(cat: &Catalog, reg: &Registry, o: Options, st: &Statement) -> Vec
     top.ex.output = top.out;
     let mut ex = top.ex;
     if let (Some(m), Some(target)) = (&st.modify, target) {
-        ex = Ex { pname: m.operation.into(), sname: "ModifyTable", operation: Some(m.operation), target: Some(target), children: vec![ex], ..Default::default() };
+        let mut props = Vec::new();
+        if let Some(c) = &m.conflict {
+            props.push(("Conflict Resolution", Prop::Text(c.resolution.into())));
+            if !c.arbiters.is_empty() {
+                props.push(("Conflict Arbiter Indexes", Prop::List(c.arbiters.clone())));
+            }
+            if let Some(cols) = &c.columns {
+                e.rtable += 1;
+                let excluded = e.unique_name("excluded");
+                let mut nodes = Vec::new();
+                for name in [&target.alias, &excluded] {
+                    let base = e.vars.len();
+                    e.vars.extend(cols.iter().map(|(c, _)| (name.clone(), c.clone())));
+                    nodes.extend(cols.iter().enumerate().map(|(i, (_, ty))| Node::Var { index: base + i, levels_up: 0, ty: ty.clone() }));
+                }
+                if let Some(f) = c.filter {
+                    let quals = e.quals(f, &nodes, &vec![]);
+                    props.push(("Conflict Filter", Prop::Upper(quals)));
+                }
+            }
+        }
+        ex = Ex { props, pname: m.operation.into(), sname: "ModifyTable", operation: Some(m.operation), target: Some(target), children: vec![ex], ..Default::default() };
+        e.take_subs(&mut ex);
     }
     let several = e.rtable > 1;
     let w = Writer { format: o.format, buf: String::new(), indent: 0, groups: vec![false] };

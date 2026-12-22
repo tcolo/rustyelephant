@@ -10,6 +10,7 @@ pub mod datetime;
 pub mod datetime_ops;
 pub mod ast;
 pub mod catalog;
+pub mod conflict;
 pub mod copy;
 pub mod engine;
 pub mod error;

@@ -80,6 +80,9 @@ struct AggCtx {
 #[derive(Debug, Clone)]
 struct Scope {
     entries: Vec<RangeEntry>,
+    /// relations of the statement that cannot be referenced here, for the
+    /// hints of errors
+    unseen: Vec<RangeEntry>,
     width: usize,
     agg: Option<AggCtx>,
     mode: Mode,
@@ -95,7 +98,7 @@ struct Scope {
 
 impl Scope {
     fn new() -> Self {
-        Scope { entries: vec![], width: 0, agg: None, mode: Mode::NoAgg("this context"), force_agg: false, windows: vec![], win_funcs: vec![], win_forbid: None }
+        Scope { entries: vec![], unseen: vec![], width: 0, agg: None, mode: Mode::NoAgg("this context"), force_agg: false, windows: vec![], win_funcs: vec![], win_forbid: None }
     }
 }
 
@@ -214,6 +217,32 @@ impl<'a> Binder<'a> {
         });
         s.width = v.columns.len();
         self.scopes.push(s);
+    }
+
+    /// ON CONFLICT: the row proposed for insertion, as a second relation
+    /// next to the target, whose columns come first
+    pub fn push_excluded(&mut self) {
+        let s = self.scope();
+        let mut e = s.unseen.pop().expect("mention_excluded() came first");
+        e.offset = s.width;
+        s.width *= 2;
+        s.entries.push(e);
+    }
+
+    /// `excluded` is there, but cannot be referenced
+    pub fn mention_excluded(&mut self) {
+        let s = self.scope();
+        let mut e = s.entries[0].clone();
+        e.alias = "excluded".into();
+        e.table_oid = None;
+        s.unseen.push(e);
+    }
+
+    pub fn pop_excluded(&mut self) {
+        let s = self.scope();
+        let e = s.entries.pop();
+        s.unseen.extend(e);
+        s.width /= 2;
     }
 
     /// the ParseExprKind of the expressions bound next in the innermost
@@ -871,7 +900,7 @@ impl<'a> Binder<'a> {
                 }
                 if !found {
                     let q = qual.clone().unwrap_or_default();
-                    return pg_err!(code::UNDEFINED_TABLE, "missing FROM-clause entry for table \"{q}\"");
+                    return Err(self.missing_rte(&q));
                 }
                 if self.stars.is_some() {
                     self.note_star(&entries, qual.as_deref(), *at);
@@ -1293,12 +1322,15 @@ impl<'a> Binder<'a> {
                 None => find_in_entries(&scope.entries, name)?,
                 Some(q) => {
                     let Some(ent) = scope.entries.iter().find(|e| e.alias == q) else { continue };
+                    if scope.entries.iter().filter(|e| e.alias == q).count() > 1 {
+                        return pg_err!("42P09", "table reference \"{q}\" is ambiguous");
+                    }
                     match ent.cols.iter().position(|c| c.name == name) {
                         Some(i) => Some((ent.offset + i, ent.cols[i].ty.clone())),
                         None if name == "tableoid" && ent.table_oid.is_some() => {
                             return Ok((BExpr::Const(Datum::Oid(ent.table_oid.unwrap())), DataType::Oid));
                         }
-                        None => return pg_err!(code::UNDEFINED_COLUMN, "column {q}.{name} does not exist"),
+                        None => return Err(self.missing_column(Some(q), name)),
                     }
                 }
             };
@@ -1346,8 +1378,80 @@ impl<'a> Binder<'a> {
             }
         }
         match qual {
-            Some(q) => pg_err!(code::UNDEFINED_TABLE, "missing FROM-clause entry for table \"{q}\""),
-            None => pg_err!(code::UNDEFINED_COLUMN, "column \"{name}\" does not exist"),
+            Some(q) => Err(self.missing_rte(q)),
+            None => Err(self.missing_column(None, name)),
+        }
+    }
+
+    /// errorMissingRTE()
+    fn missing_rte(&self, rel: &str) -> PgError {
+        // searchRangeTableForRel(): by the relation meant, or by alias
+        let oid = self.catalog.tables.get(rel).map(|t| t.oid).or_else(|| self.catalog.views.get(rel).map(|v| v.oid));
+        let hit = self.scopes.iter().rev().find_map(|s| {
+            let of = |v: &'_ [RangeEntry]| v.iter().find(|e| (oid.is_some() && e.table_oid == oid) || e.alias == rel).map(|e| e.alias.clone());
+            of(&s.entries).map(|a| (a, true)).or_else(|| of(&s.unseen).map(|a| (a, false)))
+        });
+        let invalid = || PgError::new(code::UNDEFINED_TABLE, format!("invalid reference to FROM-clause entry for table \"{rel}\""));
+        match hit {
+            Some((alias, true)) if alias != rel => invalid().with_hint(format!("Perhaps you meant to reference the table alias \"{alias}\".")),
+            Some((alias, _)) => invalid().with_detail(format!("There is an entry for table \"{alias}\", but it cannot be referenced from this part of the query.")),
+            None => PgError::new(code::UNDEFINED_TABLE, format!("missing FROM-clause entry for table \"{rel}\"")),
+        }
+    }
+
+    /// errorMissingColumn(), with searchRangeTableForCol() and
+    /// updateFuzzyAttrMatchState()
+    fn missing_column(&self, rel: Option<&str>, name: &str) -> PgError {
+        const MAX_FUZZY_DISTANCE: usize = 3;
+        let err = PgError::new(code::UNDEFINED_COLUMN, match rel {
+            Some(q) => format!("column {q}.{name} does not exist"),
+            None => format!("column \"{name}\" does not exist"),
+        });
+        let mut distance = MAX_FUZZY_DISTANCE + 1;
+        let mut exact: Vec<&str> = Vec::new();
+        let (mut first, mut second): (Option<(&str, &str)>, Option<(&str, &str)>) = (None, None);
+        for e in self.scopes.iter().rev().flat_map(|s| s.entries.iter().chain(&s.unseen)) {
+            // joins duplicate the columns of other relations
+            if e.alias.is_empty() {
+                continue;
+            }
+            let penalty = rel.map_or(0, |q| levenshtein(q, &e.alias));
+            if penalty == 0 && e.cols.iter().any(|c| c.name == name) {
+                exact.push(&e.alias);
+            }
+            for c in &e.cols {
+                if penalty > distance || c.name.is_empty() {
+                    continue;
+                }
+                let d = levenshtein(&c.name, name);
+                if d > name.len() / 2 {
+                    continue;
+                }
+                let d = d + penalty;
+                if d < distance {
+                    distance = d;
+                    first = Some((&e.alias, &c.name));
+                    second = None;
+                } else if d == distance {
+                    if second.is_some() {
+                        // too many at this distance
+                        first = None;
+                        second = None;
+                    } else if first.is_some() {
+                        second = Some((&e.alias, &c.name));
+                    }
+                }
+            }
+        }
+        match (exact.as_slice(), first, second) {
+            ([one], ..) => err.with_detail(format!("There is a column named \"{name}\" in table \"{one}\", but it cannot be referenced from this part of the query.")),
+            ([_, _, ..], ..) => {
+                let err = err.with_detail(format!("There are columns named \"{name}\", but they are in tables that cannot be referenced from this part of the query."));
+                if rel.is_none() { err.with_hint("Try using a table-qualified name.") } else { err }
+            }
+            (_, Some((t, c)), None) => err.with_hint(format!("Perhaps you meant to reference the column \"{t}.{c}\".")),
+            (_, Some((t, c)), Some((t2, c2))) => err.with_hint(format!("Perhaps you meant to reference the column \"{t}.{c}\" or the column \"{t2}.{c2}\".")),
+            _ => err,
         }
     }
 
@@ -1984,6 +2088,21 @@ fn check_duplicate_aliases(a: &[RangeEntry], b: &[RangeEntry]) -> PgResult<()> {
         }
     }
     Ok(())
+}
+
+/// The edit distance of two names, in characters
+fn levenshtein(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let d = (diagonal + (x != *y) as usize).min(row[j] + 1).min(row[j + 1] + 1);
+            diagonal = std::mem::replace(&mut row[j + 1], d);
+        }
+    }
+    row[b.len()]
 }
 
 fn find_in_entries(entries: &[RangeEntry], name: &str) -> PgResult<Option<(usize, DataType)>> {
@@ -2790,7 +2909,7 @@ impl crate::parse_expr::ParseState for Binder<'_> {
             p => (p, false),
         };
         let resolved = if star {
-            pg_err!(code::UNDEFINED_COLUMN, "missing FROM-clause entry for table \"{}\"", parts[0])
+            Err(PgError { sqlstate: code::UNDEFINED_COLUMN.into(), ..self.missing_rte(&parts[0]) })
         } else {
             self.resolve_column(parts)
         };
@@ -2802,7 +2921,7 @@ impl crate::parse_expr::ParseState for Binder<'_> {
                 let depth = self.scopes.len();
                 let hit = (0..depth).find_map(|l| self.scopes[depth - 1 - l].entries.iter().find(|en| en.alias == parts[0]).map(|en| (l, en.clone())));
                 let Some((level, ent)) = hit else {
-                    return Err(if star { PgError::new(code::UNDEFINED_TABLE, e.message) } else { e });
+                    return Err(if star { PgError { sqlstate: code::UNDEFINED_TABLE.into(), ..e } } else { e });
                 };
                 let grouped = self.scopes[depth - 1 - level].mode == Mode::PostAgg;
                 let (mut args, mut names) = (Vec::new(), Vec::new());

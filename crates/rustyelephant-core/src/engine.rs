@@ -14,6 +14,7 @@ use crate::analyze::{Binder, SessionInfo};
 use crate::ast::*;
 use crate::catalog::{Catalog, Column, Index, Row, Table, UniqueConstraint};
 use crate::error::{PgError, PgResult, code};
+use crate::conflict::SetTo;
 use crate::rewrite::{Command, Given, InsertItem, Target, TargetRel};
 use crate::exec::{ExecCtx, NoRows, RowSource, eval, exec_query};
 use crate::pg_err;
@@ -655,7 +656,7 @@ impl Session {
                     None
                 }
                 Statement::Select(s) => Some(b.bind_select(s)?.columns),
-                Statement::Insert(i) => describe_dml(&mut b, &i.table, None, &i.returning, |b| {
+                Statement::Insert(i) => describe_dml(&mut b, &i.table, i.alias.as_deref(), &i.returning, |b| {
                     if let InsertSource::Values(rows) = &i.source {
                         let t = TargetRel::open(b.catalog, &i.table)?;
                         b.push_empty_scope("VALUES");
@@ -672,22 +673,16 @@ impl Session {
                     } else if let InsertSource::Select(s) = &i.source {
                         b.bind_select(s)?;
                     }
+                    if let Some(c) = &i.on_conflict {
+                        let t = TargetRel::open(b.catalog, &i.table)?;
+                        crate::conflict::analyze(b, &t, c, !i.returning.is_empty())?;
+                    }
                     Ok(())
                 })?,
                 Statement::Update(u) => describe_dml(&mut b, &u.table, u.alias.as_deref(), &u.returning, |b| {
                     let t = TargetRel::open(b.catalog, &u.table)?;
-                    for ((c, e), subs) in u.assignments.iter().zip(&u.subscripts) {
-                        if matches!(e, Expr::Default) {
-                            continue;
-                        }
-                        let ci = t.column_index(c).ok_or_else(|| no_column(c, t.name()))?;
-                        if !subs.is_empty() {
-                            b.bind_subscript_assign(ci, c, t.column(ci).1, subs, e, None)?;
-                            continue;
-                        }
-                        let (x, ty) = b.bind_scalar(e)?;
-                        b.coerce_assign(x, &ty, c, t.column(ci).1).map_err(|er| crate::analyze::assign_errpos(er, e))?;
-                    }
+                    crate::conflict::bind_set(b, &t, u)?;
+                    b.set_expr_kind("WHERE");
                     if let Some(w) = &u.where_clause {
                         b.bind_bool(w, "WHERE")?;
                     }
@@ -1197,7 +1192,7 @@ impl Session {
                     return Ok(ExecResult::command("CREATE TABLE AS"));
                 }
                 let cat2 = db.catalog(txn, &info)?;
-                let ins = InsertStmt { table: name.clone(), table_loc: crate::ast::Loc::NONE, columns: vec![], column_locs: vec![], source: InsertSource::Select(query.clone()), returning: vec![], overriding: None };
+                let ins = InsertStmt { table: name.clone(), table_loc: crate::ast::Loc::NONE, alias: None, on_conflict: None, columns: vec![], column_locs: vec![], source: InsertSource::Select(query.clone()), returning: vec![], overriding: None };
                 let r = insert(storage, txn, &cat2, &info, &ins, params, param_types, &mut self.ri)?;
                 let n = r.tag.rsplit(' ').next().unwrap_or("0").to_string();
                 Ok(ExecResult::command(&format!("SELECT {n}")))
@@ -1525,7 +1520,7 @@ impl Session {
     }
 }
 
-fn no_column(c: &str, t: &str) -> PgError {
+pub(crate) fn no_column(c: &str, t: &str) -> PgError {
     PgError::new(code::UNDEFINED_COLUMN, format!("column \"{c}\" of relation \"{t}\" does not exist"))
 }
 
@@ -2070,6 +2065,8 @@ fn explain_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
     };
     let plan_select = |b: &mut Binder, s: &SelectStmt| -> PgResult<Query> { Ok(optimizer::optimize_query(b.bind_select(s)?, cat, ps)) };
     let mut modify = None;
+    let mut planned_conflict = None;
+    let mut conflict_columns = Vec::new();
     let q = match stmt {
         Statement::Select(s) => plan_select(&mut b, s)?,
         Statement::DeclareCursor { query, .. } => plan_select(&mut b, query)?,
@@ -2086,8 +2083,17 @@ fn explain_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
             let rel = open(&i.table, i.table_loc)?;
             let targets = insert_targets(&rel, i)?;
             let mut items = insert_items(&targets, &i.source, targets.len());
+            let given = items.len();
+            let update_set = conflict_items(&rel, i, &mut items)?;
             let target = crate::rewrite::resolve(cat, info, rel, Command::Insert, &mut items)?;
-            modify = Some(Modify { operation: "Insert", table: &target.table.name, alias: shown(&rel, &target, None) });
+            if let Some(c) = &i.on_conflict {
+                rel.push_scope(&mut b, i.alias.as_deref());
+                let a = crate::conflict::analyze(&mut b, &rel, c, !i.returning.is_empty())?;
+                b.pop_scope();
+                planned_conflict = Some(crate::conflict::plan(&rel, &target, c, a, |ci| items[given + update_set.iter().position(|&x| x == ci).expect("listed above")].column)?);
+            }
+            modify = Some(Modify { operation: "Insert", table: &target.table.name, alias: shown(&rel, &target, i.alias.as_deref()), conflict: None });
+            conflict_columns = crate::conflict::columns(target.table);
             match &i.source {
                 InsertSource::Select(s) => optimizer::optimize_query(b.bind_insert_select(s)?, cat, ps),
                 InsertSource::DefaultValues => Query { plan: Plan::Result, columns: vec![] },
@@ -2116,17 +2122,25 @@ fn explain_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
         Statement::Update(u) => {
             let rel = open(&u.table, u.table_loc)?;
             let target = crate::rewrite::resolve(cat, info, rel, Command::Update, &mut update_items(&rel, u)?)?;
-            modify = Some(Modify { operation: "Update", table: &target.table.name, alias: shown(&rel, &target, u.alias.as_deref()) });
+            modify = Some(Modify { operation: "Update", table: &target.table.name, alias: shown(&rel, &target, u.alias.as_deref()), conflict: None });
             target_scan(&mut b, &rel, &target, u.alias.as_deref(), &u.where_clause)?
         }
         Statement::Delete(d) => {
             let rel = open(&d.table, d.table_loc)?;
             let target = crate::rewrite::resolve(cat, info, rel, Command::Delete, &mut vec![])?;
-            modify = Some(Modify { operation: "Delete", table: &target.table.name, alias: shown(&rel, &target, d.alias.as_deref()) });
+            modify = Some(Modify { operation: "Delete", table: &target.table.name, alias: shown(&rel, &target, d.alias.as_deref()), conflict: None });
             target_scan(&mut b, &rel, &target, d.alias.as_deref(), &d.where_clause)?
         }
         _ => return pg_err!(code::FEATURE_NOT_SUPPORTED, "EXPLAIN of this statement is not implemented yet"),
     };
+    if let (Some(m), Some(c)) = (&mut modify, &planned_conflict) {
+        m.conflict = Some(crate::explain::Conflict {
+            resolution: c.resolution(),
+            arbiters: c.names(),
+            columns: (c.action != crate::ast::ConflictAction::Nothing).then_some(conflict_columns),
+            filter: c.qual.as_ref(),
+        });
+    }
     let planning = start.elapsed();
     let reg = b.explain.take().expect("set above");
     let instr = Instrumentation { timing: o.timing, nodes: Default::default() };
@@ -2259,7 +2273,7 @@ fn tree_key(storage: &Storage, t: &Table, row: &Row) -> Vec<Datum> {
 }
 
 #[derive(Clone)]
-struct KeyVec(Vec<Datum>);
+pub(crate) struct KeyVec(pub(crate) Vec<Datum>);
 impl PartialEq for KeyVec {
     fn eq(&self, o: &Self) -> bool {
         self.cmp(o) == Ordering::Equal
@@ -2466,12 +2480,16 @@ fn returning_result(
     rows: &[Row],
     params: &[Datum],
     param_types: &[Option<DataType>],
+    excluded: bool,
 ) -> PgResult<ExecResult> {
     if items.is_empty() {
         return Ok(ExecResult::command(""));
     }
     let mut b = Binder::new(cat, info, param_types);
     rel.push_scope(&mut b, alias);
+    if excluded {
+        b.mention_excluded();
+    }
     b.set_expr_kind("RETURNING");
     let (exprs, cols) = b.bind_target_list(items)?;
     let exprs: Vec<BExpr> = exprs.into_iter().map(|e| target.on_table(e)).collect();
@@ -2517,8 +2535,11 @@ fn insert(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, i
         _ => None,
     };
     let mut items = insert_items(&targets, &i.source, query.as_ref().map_or(0, |(_, q)| q.columns.len()));
+    let given = items.len();
+    let update_set = conflict_items(&rel, i, &mut items)?;
     let target = crate::rewrite::resolve(cat, info, rel, Command::Insert, &mut items)?;
     let t = target.table;
+    let set_column: Vec<usize> = update_set.iter().enumerate().map(|(k, _)| items[given + k].column).collect();
     // rewriteTargetListIU(): GENERATED ALWAYS columns take only DEFAULT
     // unless OVERRIDING SYSTEM VALUE; OVERRIDING USER VALUE ignores what
     // is given for identity columns
@@ -2585,11 +2606,21 @@ fn insert(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, i
         }
     };
 
+    let conflict = match &i.on_conflict {
+        Some(c) => {
+            let mut b = Binder::new(cat, info, param_types);
+            rel.push_scope(&mut b, i.alias.as_deref());
+            let a = crate::conflict::analyze(&mut b, &rel, c, !i.returning.is_empty())?;
+            Some(crate::conflict::plan(&rel, &target, c, a, |ci| set_column[update_set.iter().position(|&x| x == ci).expect("listed above")])?)
+        }
+        None => None,
+    };
     let checks = crate::ri::compile_checks(cat, info, t)?;
-    let check_src = TxnRows { storage, txn, catalog: cat };
-    let check_ctx = ExecCtx::new(cat, &check_src, params, info);
+    let mut decider = conflict.as_ref().map(|c| crate::conflict::Decider::new(storage, cat, info, params, &target, c, &checks));
     let mut new_rows: Vec<Row> = Vec::new();
     for mut vals in source {
+        let check_src = TxnRows { storage, txn, catalog: cat };
+        let check_ctx = ExecCtx::new(cat, &check_src, params, info);
         let mut row: Row = vec![Datum::Null; t.columns.len()];
         let mut provided = vec![false; t.columns.len()];
         for x in &items {
@@ -2613,10 +2644,22 @@ fn insert(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, i
         }
         check_not_null(t, &row)?;
         crate::ri::check_row(t, &checks, &row, &check_ctx)?;
+        if let Some(d) = &mut decider {
+            d.row(txn, row)?;
+            continue;
+        }
         target.check_new_row(&row, &check_ctx)?;
         new_rows.push(row);
     }
-    let returned = returning_result(storage, txn, cat, info, &rel, &target, None, &i.returning, &new_rows, params, param_types);
+    let actions = decider.map(|d| d.actions).unwrap_or_default();
+    if let Some(c) = &conflict {
+        new_rows = actions.iter().map(|a| a.row().clone()).collect();
+        let returned = returning_result(storage, txn, cat, info, &rel, &target, i.alias.as_deref(), &i.returning, &new_rows, params, param_types, c.action != crate::ast::ConflictAction::Nothing);
+        let events = write_actions(storage, txn, t, c, actions)?;
+        crate::ri::after_statement(&mut crate::ri::RiCtx::new(storage, txn, cat, info, ri), t, events)?;
+        return Ok(ExecResult { tag: format!("INSERT 0 {}", new_rows.len()), ..returned? });
+    }
+    let returned = returning_result(storage, txn, cat, info, &rel, &target, i.alias.as_deref(), &i.returning, &new_rows, params, param_types, false);
     check_secondary_unique(storage, txn, t, &BTreeSet::new(), &new_rows)?;
     for row in &new_rows {
         let key = tree_key(storage, t, row);
@@ -2629,6 +2672,44 @@ fn insert(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, i
     let n = new_rows.len();
     crate::ri::after_statement(&mut crate::ri::RiCtx::new(storage, txn, cat, info, ri), t, new_rows.iter().map(|r| crate::ri::Event::Insert(r.clone())).collect())?;
     Ok(ExecResult { tag: format!("INSERT 0 {n}"), ..returned? })
+}
+
+/// The columns that DO UPDATE sets, added to those of the INSERT: a view
+/// has to have them as updatable columns
+fn conflict_items(rel: &TargetRel, i: &InsertStmt, items: &mut Vec<InsertItem>) -> PgResult<Vec<usize>> {
+    let Some(c) = &i.on_conflict else { return Ok(vec![]) };
+    let set = update_items(rel, &c.update)?;
+    let columns = set.iter().map(|x| x.column).collect();
+    items.extend(set.into_iter().map(|x| InsertItem { given: Given::Name, ..x }));
+    Ok(columns)
+}
+
+/// What ON CONFLICT decided, in order
+fn write_actions(storage: &Storage, txn: &mut Txn, t: &Table, c: &crate::conflict::Conflict, actions: Vec<crate::conflict::Action>) -> PgResult<Vec<crate::ri::Event>> {
+    use crate::conflict::Action;
+    let mut events = Vec::new();
+    for a in actions {
+        match a {
+            Action::Select(_) => {}
+            Action::Update { key, old, new } => {
+                let done = write_update(storage, txn, t, &[(key, old, new)], &mut Vec::new())?;
+                events.extend(done.into_iter().map(|(o, n)| crate::ri::Event::Update(o, n)));
+            }
+            Action::Insert(row) => {
+                check_secondary_unique(storage, txn, t, &BTreeSet::new(), std::slice::from_ref(&row))?;
+                let key = tree_key(storage, t, &row);
+                if storage.write(txn, t.oid, key.clone(), WriteMode::Insert, Some(row.clone()))? == Write::Duplicate {
+                    let pk = t.unique.iter().find(|u| u.primary).unwrap();
+                    return Err(c.late(unique_violation(t, pk, &row), &pk.name));
+                }
+                for i in &t.indexes {
+                    add_index_entries(storage, txn, t, &key, &row, Some(&[i])).map_err(|e| c.late(e, &i.name))?;
+                }
+                events.push(crate::ri::Event::Insert(row));
+            }
+        }
+    }
+    Ok(events)
 }
 
 /// The columns UPDATE sets, each once
@@ -2716,44 +2797,16 @@ fn update(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, u
     let targets = matching_rows(storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.where_clause, params, param_types, ps)?;
     let mut b = Binder::new(cat, info, param_types);
     rel.push_scope(&mut b, u.alias.as_deref());
-    b.set_expr_kind("UPDATE");
-    let mut assigns: Vec<(usize, Option<BExpr>)> = Vec::new();
-    let mut subscripted = Vec::new();
-    for ((c, e), subs) in u.assignments.iter().zip(&u.subscripts) {
-        let ci = rel.column_index(c).ok_or_else(|| no_column(c, rel.name()))?;
-        let (_, want) = rel.column(ci);
-        if !subs.is_empty() {
-            // several elements of one column may be assigned: each
-            // assignment applies to the result of the one before
-            let at = assigns.iter().position(|(x, _)| *x == ci);
-            if at.is_none() || subscripted.contains(&ci) {
-                let prev = at.and_then(|i| assigns.remove(i).1);
-                let x = b.bind_subscript_assign(ci, c, want, subs, e, prev)?;
-                assigns.push((ci, Some(x)));
-                subscripted.push(ci);
-                continue;
-            }
-        }
-        if assigns.iter().any(|(x, _)| *x == ci) {
-            return pg_err!(code::SYNTAX_ERROR, "multiple assignments to same column \"{c}\"");
-        }
-        if matches!(e, Expr::Default) {
-            // a view's own default, which may be missing (NULL)
-            assigns.push((ci, match &rel {
-                TargetRel::Table(_) => None,
-                TargetRel::View(v) => Some(crate::rewrite::view_default(cat, info, v, ci)?.unwrap_or(BExpr::Const(Datum::Null))),
-            }));
-            continue;
-        }
-        let col = &t.columns[table_column(ci)];
-        if col.identity == Some('a') {
-            return Err(PgError::new(code::GENERATED_ALWAYS, format!("column \"{}\" can only be updated to DEFAULT", col.name))
-                .with_detail(format!("Column \"{}\" is an identity column defined as GENERATED ALWAYS.", col.name)));
-        }
-        let (x, ty) = b.bind_scalar(e)?;
-        assigns.push((ci, Some(b.coerce_assign(x, &ty, c, want).map_err(|er| crate::analyze::assign_errpos(er, e))?)));
-    }
-    let assigns: Vec<(usize, Option<BExpr>)> = assigns.into_iter().map(|(ci, e)| (table_column(ci), e.map(|e| target.on_table(e)))).collect();
+    let assigns: Vec<(usize, SetTo)> = crate::conflict::bind_set(&mut b, &rel, u)?
+        .into_iter()
+        .map(|(ci, to)| {
+            (table_column(ci), match to {
+                SetTo::Expr(e) => SetTo::Expr(target.on_table(e)),
+                d => d,
+            })
+        })
+        .collect();
+    crate::conflict::check_identity(t, &assigns)?;
     let src = TxnRows { storage, txn, catalog: cat };
     let ctx = ExecCtx::new(cat, &src, params, info);
     let mut changes: Vec<(Vec<Datum>, Row)> = Vec::new();
@@ -2761,8 +2814,8 @@ fn update(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, u
         let mut row = old.clone();
         for (ci, e) in &assigns {
             row[*ci] = match e {
-                Some(e) => eval(e, old, &ctx, None)?,
-                None => eval_default(cat, t, *ci, info)?,
+                SetTo::Expr(e) => eval(e, old, &ctx, None)?,
+                SetTo::Default => eval_default(cat, t, *ci, info)?,
             };
         }
         check_not_null(t, &row)?;
@@ -2774,7 +2827,7 @@ fn update(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, u
         target.check_new_row(row, &ctx)?;
     }
     let new_rows: Vec<Row> = changes.iter().map(|(_, r)| r.clone()).collect();
-    let returned = returning_result(storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.returning, &new_rows, params, param_types);
+    let returned = returning_result(storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.returning, &new_rows, params, param_types, false);
     let triples: Vec<(Vec<Datum>, Row, Row)> = changes.into_iter().zip(&targets).map(|((k, new), (_, old))| (k, old.clone(), new)).collect();
     let mut written = Vec::new();
     let pairs = write_update(storage, txn, t, &triples, &mut written)?;
@@ -3051,7 +3104,7 @@ fn delete(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, d
     let t = target.table;
     let targets = matching_rows(storage, txn, cat, info, &rel, &target, d.alias.as_deref(), &d.where_clause, params, param_types, ps)?;
     let old_rows: Vec<Row> = if d.returning.is_empty() { vec![] } else { targets.iter().map(|(_, r)| r.clone()).collect() };
-    let returned = returning_result(storage, txn, cat, info, &rel, &target, d.alias.as_deref(), &d.returning, &old_rows, params, param_types);
+    let returned = returning_result(storage, txn, cat, info, &rel, &target, d.alias.as_deref(), &d.returning, &old_rows, params, param_types, false);
     let mut written = Vec::new();
     let deleted = write_delete(storage, txn, t, targets, &mut written)?;
     let n = deleted.len();

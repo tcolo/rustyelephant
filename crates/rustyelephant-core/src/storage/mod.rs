@@ -216,7 +216,7 @@ fn io_err(e: std::io::Error) -> PgError {
     PgError::new("58030", format!("could not access storage: {e}"))
 }
 
-fn serialization_failure() -> PgError {
+pub fn serialization_failure() -> PgError {
     PgError::new(crate::error::code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update")
 }
 
