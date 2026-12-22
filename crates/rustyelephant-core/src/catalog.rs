@@ -180,6 +180,20 @@ pub struct Table {
     pub comments: BTreeMap<CommentTarget, String>,
 }
 
+/// A view (relkind 'v'): its query, rebound wherever the view is used
+#[derive(Debug, Clone)]
+pub struct View {
+    pub name: String,
+    pub oid: u32,
+    pub columns: Vec<(String, DataType)>,
+    pub query: ast::SelectStmt,
+    /// the query as stored (and as written, unless rewritten by a rename)
+    pub query_sql: String,
+    pub check_option: Option<String>,
+    /// COMMENT ON the view and its columns
+    pub comments: BTreeMap<CommentTarget, String>,
+}
+
 /// What a comment of a table's definition is on
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CommentTarget {
@@ -240,6 +254,7 @@ pub struct Catalog {
     pub sequences: BTreeMap<String, Sequence>,
     /// COMMENT ON SCHEMA public (None: the default comment)
     pub schema_comment: Option<Option<String>>,
+    pub views: BTreeMap<String, View>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -253,7 +268,7 @@ pub struct BrokenRel {
 
 impl Catalog {
     pub fn new() -> Self {
-        Catalog { tables: BTreeMap::new(), broken: BTreeMap::new(), sequences: BTreeMap::new(), schema_comment: None }
+        Catalog { tables: BTreeMap::new(), broken: BTreeMap::new(), sequences: BTreeMap::new(), schema_comment: None, views: BTreeMap::new() }
     }
 
     /// Add the sequences that columns own (after the tables are loaded)
@@ -274,6 +289,9 @@ impl Catalog {
     /// The error for a relation that is missing, or whose stored
     /// definition is unreadable
     pub fn missing(&self, name: &str) -> crate::error::PgError {
+        if self.views.contains_key(name) {
+            return crate::error::PgError::new(crate::error::code::FEATURE_NOT_SUPPORTED, format!("\"{name}\" is a view; this statement does not work on views yet"));
+        }
         match self.broken.get(name) {
             Some(b) => crate::error::PgError::new("XX001", format!("the stored definition of relation \"{name}\" cannot be read: {}", b.why))
                 .with_hint(format!("DROP TABLE \"{name}\" removes it.")),

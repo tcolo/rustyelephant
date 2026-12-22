@@ -6,6 +6,7 @@
 //! generate_operator_name — and pg_get_expr()'s entry point.
 
 use crate::nodes::*;
+use crate::viewdef::{DFrom, DQuery, DSetOp, DWindow};
 use crate::pgcat::{self, quote_identifier};
 use crate::types::Datum;
 
@@ -30,17 +31,37 @@ pub fn deparse_expression(n: &Node, pretty_flags: u32, showimplicit: bool) -> St
 /// deparse_expression_pretty() with deparse_context_for() one relation:
 /// Vars print as its column names
 pub fn deparse_expression_cols(n: &Node, pretty_flags: u32, showimplicit: bool, cols: &[String]) -> String {
-    let mut c = Ctx { buf: String::new(), flags: pretty_flags, indent: 0, cols: cols.to_vec() };
+    let mut c = Ctx { buf: String::new(), flags: pretty_flags, indent: 0, cols: cols.to_vec(), ..Default::default() };
     c.rule_expr(n, showimplicit);
     c.buf
 }
 
+/// get_query_def() of an analyzed view query (viewdef.rs), with
+/// wrapColumn WRAP_COLUMN_DEFAULT (0); `qualify`: relations of schema
+/// public are not on the search path
+pub fn deparse_query(q: &DQuery, subs: Vec<DQuery>, pretty_flags: u32, result_names: Option<&[String]>, qualify: bool) -> String {
+    let mut c = Ctx { flags: pretty_flags, subs: std::rc::Rc::new(subs), qualify, ..Default::default() };
+    c.query_def(q, true, result_names);
+    c.buf
+}
+
+#[derive(Default)]
 struct Ctx {
     buf: String,
     flags: u32,
     indent: i32,
     cols: Vec<String>,
+    /// the (reference name, column name) of Vars, per query level
+    levels: Vec<Vec<(String, String)>>,
+    /// the window definitions of the query levels
+    windows: Vec<Vec<DWindow>>,
+    varprefix: bool,
+    subs: std::rc::Rc<Vec<DQuery>>,
+    qualify: bool,
 }
+
+const PRETTYINDENT_JOIN: i32 = 4;
+const WRAP_COLUMN: usize = 0;
 
 /// format_type_with_typemod()
 fn fmt_type(t: u32, typmod: i32) -> String {
@@ -253,10 +274,16 @@ impl Ctx {
             // get_parameter(); Vars need the range table, which deparsing a
             // column default never has
             Node::Param { index, .. } => self.buf.push_str(&format!("${}", index + 1)),
+            Node::Var { index, levels_up, .. } if !self.levels.is_empty() => {
+                self.variable(*index, *levels_up);
+            }
             Node::Var { index, .. } => match self.cols.get(*index) {
                 Some(name) => self.buf.push_str(&quote_identifier(name)),
                 None => self.buf.push_str(&format!("?column{}?", index + 1)),
             },
+            Node::SubLink { kind, test, query, .. } if crate::viewdef::sublink_id(query).is_some() => {
+                self.sublink_expr(node, *kind, test.as_deref(), crate::viewdef::sublink_id(query).unwrap());
+            }
             Node::Bound { .. } | Node::SubLink { .. } | Node::RowCompare { .. } => self.buf.push_str("?"),
             // get_windowfunc_expr()
             Node::WindowFunc { name, args, .. } => {
@@ -271,7 +298,14 @@ impl Ctx {
                     }
                     self.rule_expr(a, true);
                 }
-                self.buf.push_str(") OVER (...)");
+                self.buf.push_str(") OVER ");
+                let Node::WindowFunc { winref, .. } = node else { unreachable!() };
+                let w = self.windows.last().and_then(|ws| ws.get(*winref)).cloned();
+                match w {
+                    Some(w) if w.name.is_some() => self.buf.push_str(&quote_identifier(w.name.as_ref().unwrap())),
+                    Some(w) => self.window_spec(&w),
+                    None => self.buf.push_str("(...)"),
+                }
             }
             // get_agg_expr()
             Node::Aggref { name, args, distinct, order, filter, .. } => {
@@ -723,5 +757,490 @@ impl Ctx {
         if needlabel || showtype > 0 {
             self.buf.push_str(&format!("::{}", fmt_type(*ty, *typmod)));
         }
+    }
+}
+
+// ----------------------------------------------------------------------
+// get_query_def() and friends, for views
+// ----------------------------------------------------------------------
+
+impl Ctx {
+    /// get_query_def(): a query level in a context of its own (its
+    /// indentation is the caller's at this point)
+    fn query_def(&mut self, q: &DQuery, col_names_visible: bool, result_names: Option<&[String]>) {
+        let saved_indent = self.indent;
+        let saved_prefix = self.varprefix;
+        self.levels.push(q.names.clone());
+        self.windows.push(q.windows.clone());
+        self.varprefix = q.varprefix;
+        self.select_query_def(q, col_names_visible, result_names);
+        self.levels.pop();
+        self.windows.pop();
+        self.varprefix = saved_prefix;
+        self.indent = saved_indent;
+    }
+
+    /// get_select_query_def()
+    fn select_query_def(&mut self, q: &DQuery, col_names_visible: bool, result_names: Option<&[String]>) {
+        let force_colno = match &q.setop {
+            Some(s) => {
+                self.setop_query(s, col_names_visible, result_names);
+                true
+            }
+            None => {
+                self.basic_select(q, col_names_visible, result_names);
+                false
+            }
+        };
+        if !q.order.is_empty() {
+            self.context_keyword(" ORDER BY ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
+            self.orderby(&q.order, &q.targets, force_colno);
+        }
+        if let Some(o) = &q.offset {
+            self.context_keyword(" OFFSET ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 0);
+            self.rule_expr(o, false);
+        }
+        if let Some(l) = &q.limit {
+            self.context_keyword(" LIMIT ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 0);
+            if matches!(l, Node::Const { value: Datum::Null, .. }) {
+                self.buf.push_str("ALL");
+            } else {
+                self.rule_expr(l, false);
+            }
+        }
+    }
+
+    /// get_basic_select_query()
+    fn basic_select(&mut self, q: &DQuery, col_names_visible: bool, result_names: Option<&[String]>) {
+        if self.pretty_indent() {
+            self.indent += PRETTYINDENT_STD;
+            self.buf.push(' ');
+        }
+        self.buf.push_str("SELECT");
+        match &q.distinct {
+            Some(on) if !on.is_empty() => {
+                self.buf.push_str(" DISTINCT ON (");
+                for (i, e) in on.iter().enumerate() {
+                    if i > 0 {
+                        self.buf.push_str(", ");
+                    }
+                    self.sortgroupclause(e, &q.targets, false);
+                }
+                self.buf.push(')');
+            }
+            Some(_) => self.buf.push_str(" DISTINCT"),
+            None => {}
+        }
+        self.target_list(&q.targets, col_names_visible, result_names);
+        self.from_clause(&q.from, " FROM ");
+        if let Some(w) = &q.quals {
+            self.context_keyword(" WHERE ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
+            self.rule_expr(w, false);
+        }
+        if !q.group.is_empty() {
+            self.context_keyword(" GROUP BY ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
+            for (i, g) in q.group.iter().enumerate() {
+                if i > 0 {
+                    self.buf.push_str(", ");
+                }
+                self.sortgroupclause(g, &q.targets, false);
+            }
+        }
+        if let Some(h) = &q.having {
+            self.context_keyword(" HAVING ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 0);
+            self.rule_expr(h, false);
+        }
+        // get_rule_windowclause(): the named windows
+        let mut first = true;
+        let mut seen: Vec<String> = Vec::new();
+        for w in &q.windows {
+            let Some(n) = &w.name else { continue };
+            if seen.contains(n) {
+                continue;
+            }
+            seen.push(n.clone());
+            if first {
+                self.context_keyword(" WINDOW ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
+                first = false;
+            } else {
+                self.buf.push_str(", ");
+            }
+            self.buf.push_str(&format!("{} AS ", quote_identifier(n)));
+            let mut anon = w.clone();
+            anon.name = None;
+            self.window_spec(&anon);
+        }
+    }
+
+    /// get_variable(): the column's name, qualified when the context says
+    fn variable(&mut self, index: usize, levels_up: usize) -> String {
+        let lvl = self.levels.len().saturating_sub(1 + levels_up);
+        let (refname, col) = self.levels.get(lvl).and_then(|l| l.get(index)).cloned().unwrap_or_else(|| (String::new(), format!("?column{}?", index + 1)));
+        if self.varprefix && !refname.is_empty() {
+            self.buf.push_str(&quote_identifier(&refname));
+            self.buf.push('.');
+        }
+        self.buf.push_str(&quote_identifier(&col));
+        col
+    }
+
+    /// get_target_list()
+    fn target_list(&mut self, targets: &[(Node, String)], col_names_visible: bool, result_names: Option<&[String]>) {
+        let mut sep = " ";
+        let mut last_was_multiline = false;
+        for (colno, (e, resname)) in targets.iter().enumerate() {
+            self.buf.push_str(sep);
+            sep = ", ";
+            let outer = std::mem::take(&mut self.buf);
+            let attname = match e {
+                Node::Var { index, levels_up, .. } => Some(self.variable(*index, *levels_up)),
+                _ => {
+                    self.rule_expr(e, true);
+                    if col_names_visible { None } else { Some("?column?".to_string()) }
+                }
+            };
+            let colname = result_names.and_then(|r| r.get(colno)).unwrap_or(resname);
+            if attname.as_deref() != Some(colname.as_str()) {
+                self.buf.push_str(&format!(" AS {}", quote_identifier(colname)));
+            }
+            let target = std::mem::replace(&mut self.buf, outer);
+            if self.pretty_indent() {
+                let leading_nl = target.starts_with('\n');
+                if leading_nl {
+                    while self.buf.ends_with(' ') {
+                        self.buf.pop();
+                    }
+                } else {
+                    let trailing = self.buf.rsplit('\n').next().unwrap_or("").len();
+                    if colno > 0 && (trailing + target.len() > WRAP_COLUMN || last_was_multiline) {
+                        self.context_keyword("", -PRETTYINDENT_STD, PRETTYINDENT_STD, PRETTYINDENT_VAR);
+                    }
+                }
+                last_was_multiline = target[if leading_nl { 1 } else { 0 }..].contains('\n');
+            }
+            self.buf.push_str(&target);
+        }
+    }
+
+    /// get_rule_sortgroupclause()
+    fn sortgroupclause(&mut self, e: &Node, targets: &[(Node, String)], force_colno: bool) {
+        if force_colno {
+            let n = targets.iter().position(|t| &t.0 == e).map(|i| i + 1).unwrap_or(0);
+            self.buf.push_str(&n.to_string());
+            return;
+        }
+        match e {
+            Node::Const { .. } => self.const_expr(e, 1),
+            Node::Var { index, levels_up, .. } => {
+                self.variable(*index, *levels_up);
+            }
+            _ => {
+                let need = self.pretty_paren() || matches!(e, Node::FuncExpr { .. } | Node::Aggref { .. } | Node::WindowFunc { .. });
+                if need {
+                    self.buf.push('(');
+                }
+                self.rule_expr(e, true);
+                if need {
+                    self.buf.push(')');
+                }
+            }
+        }
+    }
+
+    /// get_rule_orderby()
+    fn orderby(&mut self, order: &[(Node, bool, bool)], targets: &[(Node, String)], force_colno: bool) {
+        for (i, (e, desc, nulls_first)) in order.iter().enumerate() {
+            if i > 0 {
+                self.buf.push_str(", ");
+            }
+            self.sortgroupclause(e, targets, force_colno);
+            if !desc {
+                if *nulls_first {
+                    self.buf.push_str(" NULLS FIRST");
+                }
+            } else {
+                self.buf.push_str(" DESC");
+                if !nulls_first {
+                    self.buf.push_str(" NULLS LAST");
+                }
+            }
+        }
+    }
+
+    /// get_rule_windowspec()
+    fn window_spec(&mut self, w: &DWindow) {
+        self.buf.push('(');
+        let mut needspace = false;
+        if !w.partition.is_empty() {
+            self.buf.push_str("PARTITION BY ");
+            for (i, e) in w.partition.iter().enumerate() {
+                if i > 0 {
+                    self.buf.push_str(", ");
+                }
+                self.sortgroupclause(e, &[], false);
+            }
+            needspace = true;
+        }
+        if !w.order.is_empty() {
+            if needspace {
+                self.buf.push(' ');
+            }
+            self.buf.push_str("ORDER BY ");
+            self.orderby(&w.order, &[], false);
+            needspace = true;
+        }
+        if let Some(f) = &w.frame {
+            use crate::ast::{FrameBound as B, FrameExclude as X, FrameMode as M};
+            if needspace {
+                self.buf.push(' ');
+            }
+            let mut s = match f.mode {
+                M::Range => "RANGE ",
+                M::Rows => "ROWS ",
+                M::Groups => "GROUPS ",
+            }
+            .to_string();
+            if f.between {
+                s.push_str("BETWEEN ");
+            }
+            self.buf.push_str(&s);
+            let mut k = 0;
+            let mut bound = |c: &mut Self, b: &B| match b {
+                B::UnboundedPreceding => c.buf.push_str("UNBOUNDED PRECEDING "),
+                B::UnboundedFollowing => c.buf.push_str("UNBOUNDED FOLLOWING "),
+                B::CurrentRow => c.buf.push_str("CURRENT ROW "),
+                B::Preceding(_) | B::Following(_) => {
+                    if let Some(n) = w.frame_nodes.get(k) {
+                        c.rule_expr(n, false);
+                    }
+                    k += 1;
+                    c.buf.push_str(if matches!(b, B::Preceding(_)) { " PRECEDING " } else { " FOLLOWING " });
+                }
+            };
+            bound(self, &f.start);
+            if f.between {
+                self.buf.push_str("AND ");
+                bound(self, &f.end);
+            }
+            match f.exclude {
+                X::CurrentRow => self.buf.push_str("EXCLUDE CURRENT ROW "),
+                X::Group => self.buf.push_str("EXCLUDE GROUP "),
+                X::Ties => self.buf.push_str("EXCLUDE TIES "),
+                X::NoOthers => {}
+            }
+            self.buf.pop();
+        }
+        self.buf.push(')');
+    }
+
+    /// get_from_clause()
+    fn from_clause(&mut self, from: &[DFrom], prefix: &str) {
+        for (i, f) in from.iter().enumerate() {
+            if i == 0 {
+                self.context_keyword(prefix, -PRETTYINDENT_STD, PRETTYINDENT_STD, 2);
+                self.from_item(f);
+            } else {
+                self.buf.push_str(", ");
+                let outer = std::mem::take(&mut self.buf);
+                self.from_item(f);
+                let item = std::mem::replace(&mut self.buf, outer);
+                if self.pretty_indent() {
+                    if item.starts_with('\n') {
+                        while self.buf.ends_with(' ') {
+                            self.buf.pop();
+                        }
+                    } else {
+                        let trailing = self.buf.rsplit('\n').next().unwrap_or("").len();
+                        if trailing + item.len() > WRAP_COLUMN {
+                            self.context_keyword("", -PRETTYINDENT_STD, PRETTYINDENT_STD, PRETTYINDENT_VAR);
+                        }
+                    }
+                }
+                self.buf.push_str(&item);
+            }
+        }
+    }
+
+    fn column_alias_list(&mut self, aliases: &[String]) {
+        if aliases.is_empty() {
+            return;
+        }
+        let v: Vec<String> = aliases.iter().map(|a| quote_identifier(a)).collect();
+        self.buf.push_str(&format!("({})", v.join(", ")));
+    }
+
+    /// get_from_clause_item()
+    fn from_item(&mut self, f: &DFrom) {
+        match f {
+            DFrom::Rel { name, alias, col_aliases } => {
+                // generate_relation_name()
+                let visible = !self.qualify || crate::syscat::lookup(name).is_some();
+                self.buf.push_str(&if visible { quote_identifier(name) } else { format!("public.{}", quote_identifier(name)) });
+                // get_rte_alias()
+                if let Some(a) = alias {
+                    self.buf.push_str(&format!(" {}", quote_identifier(a)));
+                }
+                self.column_alias_list(col_aliases);
+            }
+            DFrom::Sub { query, alias, col_aliases } => {
+                self.buf.push('(');
+                self.query_def(query, true, None);
+                self.buf.push(')');
+                self.buf.push_str(&format!(" {}", quote_identifier(alias)));
+                self.column_alias_list(col_aliases);
+            }
+            DFrom::Func { expr, alias, col_aliases, ordinality } => {
+                self.rule_expr(expr, true);
+                if *ordinality {
+                    self.buf.push_str(" WITH ORDINALITY");
+                }
+                // a function always gets its alias
+                let refname = match (alias, expr) {
+                    (Some(a), _) => a.clone(),
+                    (None, Node::FuncExpr { funcid, .. }) => crate::pgcat::proc_row(*funcid).map(|p| p.name.to_string()).unwrap_or_default(),
+                    _ => String::new(),
+                };
+                if !refname.is_empty() {
+                    self.buf.push_str(&format!(" {}", quote_identifier(&refname)));
+                }
+                self.column_alias_list(col_aliases);
+            }
+            DFrom::Join { kind, left, right, quals, using } => {
+                use crate::ast::JoinKind as J;
+                let need_paren_on_right = self.pretty_paren() && matches!(**right, DFrom::Join { .. });
+                if !self.pretty_paren() {
+                    self.buf.push('(');
+                }
+                self.from_item(left);
+                let kw = match kind {
+                    J::Inner if quals.is_some() || !using.is_empty() => " JOIN ",
+                    J::Inner | J::Cross => " CROSS JOIN ",
+                    J::Left => " LEFT JOIN ",
+                    J::Full => " FULL JOIN ",
+                    J::Right => " RIGHT JOIN ",
+                };
+                self.context_keyword(kw, -PRETTYINDENT_STD, PRETTYINDENT_STD, PRETTYINDENT_JOIN);
+                if need_paren_on_right {
+                    self.buf.push('(');
+                }
+                self.from_item(right);
+                if need_paren_on_right {
+                    self.buf.push(')');
+                }
+                if !using.is_empty() {
+                    let v: Vec<String> = using.iter().map(|u| quote_identifier(u)).collect();
+                    self.buf.push_str(&format!(" USING ({})", v.join(", ")));
+                } else if let Some(qu) = quals {
+                    self.buf.push_str(" ON ");
+                    if !self.pretty_paren() {
+                        self.buf.push('(');
+                    }
+                    self.rule_expr(qu, false);
+                    if !self.pretty_paren() {
+                        self.buf.push(')');
+                    }
+                } else if !matches!(kind, J::Inner | J::Cross) {
+                    self.buf.push_str(" ON TRUE");
+                }
+                if !self.pretty_paren() {
+                    self.buf.push(')');
+                }
+            }
+        }
+    }
+
+    /// get_setop_query()
+    fn setop_query(&mut self, s: &DSetOp, col_names_visible: bool, result_names: Option<&[String]>) {
+        match s {
+            DSetOp::Leaf(q) => {
+                let need_paren = !q.order.is_empty() || q.limit.is_some() || q.offset.is_some() || q.setop.is_some();
+                if need_paren {
+                    self.buf.push('(');
+                }
+                self.query_def(q, col_names_visible, result_names);
+                if need_paren {
+                    self.buf.push(')');
+                }
+            }
+            DSetOp::Op { op, all, left, right } => {
+                let need_paren = match &**left {
+                    DSetOp::Op { op: lop, all: lall, .. } => !(lop == op && lall == all),
+                    DSetOp::Leaf(_) => false,
+                };
+                let mut subindent = 0;
+                if need_paren {
+                    self.buf.push('(');
+                    subindent = PRETTYINDENT_STD;
+                    self.context_keyword("", subindent, 0, 0);
+                }
+                self.setop_query(left, col_names_visible, result_names);
+                if need_paren {
+                    self.context_keyword(") ", -subindent, 0, 0);
+                } else if self.pretty_indent() {
+                    self.context_keyword("", -subindent, 0, 0);
+                } else {
+                    self.buf.push(' ');
+                }
+                self.buf.push_str(match op {
+                    crate::ast::SetOp::Union => "UNION ",
+                    crate::ast::SetOp::Intersect => "INTERSECT ",
+                    crate::ast::SetOp::Except => "EXCEPT ",
+                });
+                if *all {
+                    self.buf.push_str("ALL ");
+                }
+                let need_paren = matches!(&**right, DSetOp::Op { .. });
+                let subindent = if need_paren {
+                    self.buf.push('(');
+                    PRETTYINDENT_STD
+                } else {
+                    0
+                };
+                self.context_keyword("", subindent, 0, 0);
+                self.setop_query(right, false, result_names);
+                if self.pretty_indent() {
+                    self.indent -= subindent;
+                }
+                if need_paren {
+                    self.context_keyword(")", 0, 0, 0);
+                }
+            }
+        }
+    }
+
+    /// get_sublink_expr()
+    fn sublink_expr(&mut self, node: &Node, kind: crate::plan::SubLinkKind, test: Option<&Node>, id: usize) {
+        use crate::plan::SubLinkKind as K;
+        self.buf.push_str(if kind == K::Array { "ARRAY(" } else { "(" });
+        if kind == K::Quantified {
+            // the left operand of the ScalarArrayOpExpr, then the operator
+            if let Some(Node::ScalarArrayOpExpr { opno, use_or, args }) = test {
+                self.rule_expr_paren(&args[0], true, node);
+                let name = generate_operator_name(*opno, expr_type(&args[0]), pgcat::get_element_type(expr_type(&args[1])));
+                self.buf.push_str(&format!(" {name} {} ", if *use_or { "ANY" } else { "ALL" }));
+            }
+        } else if let Some(t) = test {
+            self.rule_expr_paren(t, true, node);
+        }
+        let need_paren = match kind {
+            K::Quantified => true,
+            K::Exists => {
+                self.buf.push_str("EXISTS ");
+                true
+            }
+            K::Any => {
+                self.buf.push_str(" IN ");
+                true
+            }
+            K::Scalar | K::Array => false,
+        };
+        if need_paren {
+            self.buf.push('(');
+        }
+        let subs = self.subs.clone();
+        if let Some(q) = subs.get(id) {
+            self.query_def(q, false, None);
+        }
+        self.buf.push_str(if need_paren { "))" } else { ")" });
     }
 }

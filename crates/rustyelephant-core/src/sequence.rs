@@ -535,7 +535,7 @@ pub fn choose_relation_name(cat: &Catalog, name1: &str, name2: &str, label: &str
 
 /// A relation (table, index, sequence) of this name exists
 pub fn relation_taken(cat: &Catalog, name: &str) -> bool {
-    cat.tables.contains_key(name) || cat.sequences.contains_key(name) || cat.tables.values().any(|t| t.indexes.iter().any(|i| i.name == name) || t.unique.iter().any(|u| !u.primary && u.name == name))
+    cat.tables.contains_key(name) || cat.sequences.contains_key(name) || cat.views.contains_key(name) || cat.tables.values().any(|t| t.indexes.iter().any(|i| i.name == name) || t.unique.iter().any(|u| !u.primary && u.name == name))
 }
 
 /// generateSerialSequence(): the sequence of a new serial or identity
