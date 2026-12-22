@@ -35,6 +35,13 @@ struct RangeEntry {
     nullable: bool,
 }
 
+impl RangeEntry {
+    /// What EXPLAIN needs to know of a scan
+    fn rel(&self, name: &str) -> std::sync::Arc<Rel> {
+        Rel { alias: self.alias.clone(), name: name.into(), system: false, cols: self.cols.iter().map(|c| (c.name.clone(), c.ty.clone())).collect() }.into()
+    }
+}
+
 /// A WITH query in scope
 #[derive(Debug, Clone)]
 struct CteDef {
@@ -137,6 +144,14 @@ pub struct Binder<'a> {
     /// WITH queries of the list being analyzed that are not visible yet
     /// (forward references), for the error's detail
     hidden_ctes: Vec<String>,
+    /// CREATE VIEW: the place of each `*` in the text, and its columns
+    pub stars: Option<Vec<(usize, usize, String)>>,
+    /// EXPLAIN: a record of the expressions
+    pub explain: Option<crate::explain::Registry>,
+    /// and what aggregates, window functions and constant expressions in
+    /// them became
+    became: Vec<(Node, Node)>,
+    explain_depth: usize,
     /// binding a function in FROM that may see the FROM items before it
     lateral_from: bool,
     /// views being expanded (rewriter recursion)
@@ -147,7 +162,7 @@ type Typed = (BExpr, DataType);
 
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, session: &'a SessionInfo, param_hints: &[Option<DataType>]) -> Self {
-        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), lateral_from: false, view_depth: 0 }
+        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), lateral_from: false, view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None }
     }
 
     /// Final parameter types; unresolved ones default to text (as PG does
@@ -244,6 +259,16 @@ impl<'a> Binder<'a> {
     /// Bind a SELECT; unknown-typed output columns are resolved to text
     /// (as PostgreSQL does for a complete query / subquery).
     pub fn bind_select(&mut self, s: &SelectStmt) -> PgResult<Query> {
+        self.bind_query(s, true)
+    }
+
+    /// The query of INSERT ... SELECT: unknown literals take the types of
+    /// the target columns
+    pub fn bind_insert_select(&mut self, s: &SelectStmt) -> PgResult<Query> {
+        self.bind_query(s, false)
+    }
+
+    fn bind_query(&mut self, s: &SelectStmt, resolve: bool) -> PgResult<Query> {
         if let Some((_, loc)) = &s.into {
             return Err(errpos(PgError::new(code::SYNTAX_ERROR, "SELECT ... INTO is not allowed here"), loc.get()));
         }
@@ -260,13 +285,13 @@ impl<'a> Binder<'a> {
             let r = if w.recursive { crate::parse_cte::check_recursion(w) } else { Ok(()) };
             let mut inner = s.clone();
             inner.with = None;
-            let r = r.and_then(|()| self.bind_select(&inner));
+            let r = r.and_then(|()| self.bind_query(&inner, resolve));
             self.ctes.truncate(base);
             return r;
         }
         let mut q = self.bind_select_raw(s)?;
         for c in q.columns.iter_mut() {
-            if c.ty == DataType::Unknown {
+            if resolve && c.ty == DataType::Unknown {
                 c.ty = DataType::Text;
             }
         }
@@ -320,13 +345,13 @@ impl<'a> Binder<'a> {
                 let lat = self.bind_from_item(item);
                 self.lateral_from = false;
                 let (p, entries, width) = lat?;
-                let Plan::FunctionScan { func, args, ordinality } = p else { unreachable!() };
+                let Plan::FunctionScan { func, args, ordinality, rel } = p else { unreachable!() };
                 let left_width = self.scope().width;
                 let shifted = shift_entries(entries, left_width);
                 check_duplicate_aliases(&self.scope().entries, &shifted)?;
                 self.scope().entries.extend(shifted);
                 self.scope().width += width;
-                plan = Plan::LateralFunction { left: Box::new(plan), func, args, ordinality, qual: None, outer: false, width };
+                plan = Plan::LateralFunction { left: Box::new(plan), func, args, ordinality, qual: None, outer: false, width, rel };
                 continue;
             }
             let (p, entries, width) = bound?;
@@ -768,9 +793,32 @@ impl<'a> Binder<'a> {
         Ok(Query { plan, columns })
     }
 
+    /// CREATE VIEW: the text that says what a `*` stands for. Columns that
+    /// have no name of their own (duplicates) leave it as it is
+    fn note_star(&mut self, entries: &[RangeEntry], qual: Option<&str>, at: (Loc, Loc)) {
+        let (Some(start), Some(end)) = (at.0.get(), at.1.get()) else { return };
+        let mut names: Vec<(String, String)> = Vec::new();
+        for ent in entries.iter().filter(|e| qual.is_none_or(|q| e.alias == q)) {
+            for c in ent.cols.iter().filter(|c| !c.hidden || qual.is_some()) {
+                let alias = if ent.alias.starts_with('*') { String::new() } else { ent.alias.clone() };
+                names.push((alias, c.name.clone()));
+            }
+        }
+        let bare = |n: &str| entries.iter().flat_map(|e| &e.cols).filter(|c| c.name == n && !c.hidden).count();
+        let unclear = names.iter().enumerate().any(|(i, n)| names[..i].contains(n) || (n.0.is_empty() && bare(&n.1) > 1));
+        if unclear || names.is_empty() {
+            return;
+        }
+        let q = crate::pgcat::quote_identifier;
+        let list: Vec<String> = names.iter().map(|(a, n)| if a.is_empty() { q(n) } else { format!("{}.{}", q(a), q(n)) }).collect();
+        if let Some(s) = &mut self.stars {
+            s.push((start, end, list.join(", ")));
+        }
+    }
+
     fn bind_target(&mut self, t: &SelectItem) -> PgResult<Vec<(BExpr, OutputColumn)>> {
         match t {
-            SelectItem::Star(qual) => {
+            SelectItem::Star(qual, at) => {
                 let entries = self.scopes.last().unwrap().entries.clone();
                 if entries.is_empty() {
                     return pg_err!(code::SYNTAX_ERROR, "SELECT * with no tables specified is not valid");
@@ -808,6 +856,9 @@ impl<'a> Binder<'a> {
                 if !found {
                     let q = qual.clone().unwrap_or_default();
                     return pg_err!(code::UNDEFINED_TABLE, "missing FROM-clause entry for table \"{q}\"");
+                }
+                if self.stars.is_some() {
+                    self.note_star(&entries, qual.as_deref(), *at);
                 }
                 Ok(out)
             }
@@ -883,10 +934,10 @@ impl<'a> Binder<'a> {
                         ));
                     }
                     // the recursive reference: the work table
-                    Some((id, cols)) => (Plan::WorkTableScan { id: *id }, cols.clone()),
+                    Some((id, cols)) => (Plan::WorkTableScan { id: *id, rel: Default::default() }, cols.clone()),
                     None => {
                         let q = self.without_siblings(|b| b.bind_cte(k))?;
-                        (Plan::SubqueryScan { query: Box::new(Query { plan: q.plan, columns: q.columns.clone() }) }, q.columns)
+                        (Plan::SubqueryScan { query: Box::new(Query { plan: q.plan, columns: q.columns.clone() }), rel: Default::default() }, q.columns)
                     }
                 };
                 if cte.columns.len() > cols.len() {
@@ -902,6 +953,10 @@ impl<'a> Binder<'a> {
                 let width = scols.len();
                 let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols: scols, offset: 0, scalar: false, nullable: false };
                 apply_col_aliases(&mut ent, col_aliases)?;
+                let mut plan = plan;
+                if let Plan::WorkTableScan { rel, .. } | Plan::SubqueryScan { rel, .. } = &mut plan {
+                    *rel = ent.rel(name);
+                }
                 Ok((plan, vec![ent], width))
             }
             FromItem::Table { name, alias, col_aliases, loc } => {
@@ -920,7 +975,8 @@ impl<'a> Binder<'a> {
                     };
                     apply_col_aliases(&mut ent, col_aliases)?;
                     let rows = crate::syscat::rows(def, self.catalog, self.session);
-                    return Ok((Plan::Values { rows }, vec![ent], cols.len()));
+                    let rel = Rel { system: true, ..(*ent.rel(def.name)).clone() };
+                    return Ok((Plan::Values { rows, rel: rel.into() }, vec![ent], cols.len()));
                 }
                 // parserOpenTable(): at the RangeVar
                 if name.contains('.') {
@@ -969,7 +1025,7 @@ impl<'a> Binder<'a> {
                         offset: 0, scalar: false, nullable: false,
                     };
                     apply_col_aliases(&mut ent, col_aliases)?;
-                    return Ok((Plan::SubqueryScan { query: Box::new(q) }, vec![ent], n));
+                    return Ok((Plan::SubqueryScan { query: Box::new(q), rel: ent.rel(name) }, vec![ent], n));
                 }
                 // a sequence reads as its one data row
                 if let Some(s) = self.catalog.sequences.get(name) {
@@ -985,7 +1041,7 @@ impl<'a> Binder<'a> {
                         Some(ss) => crate::sequence::data_row(&ss.db.storage, s),
                         None => vec![Datum::Int8(s.params.start), Datum::Int8(0), Datum::Bool(false)],
                     };
-                    return Ok((Plan::Values { rows: vec![row] }, vec![ent], 3));
+                    return Ok((Plan::Values { rows: vec![row], rel: ent.rel(name) }, vec![ent], 3));
                 }
                 let hidden = self.hidden_ctes.contains(name);
                 let t = self.lookup_table(name).map_err(|e| {
@@ -1001,7 +1057,7 @@ impl<'a> Binder<'a> {
                 let width = t.columns.len();
                 let mut ent = table_entry(t, alias.as_deref(), 0);
                 apply_col_aliases(&mut ent, col_aliases)?;
-                Ok((Plan::SeqScan { table: name.clone() }, vec![ent], width))
+                Ok((Plan::SeqScan { table: name.clone(), rel: ent.rel(name) }, vec![ent], width))
             }
             FromItem::Function { name, args, alias, col_aliases, col_defs, ordinality, loc } => {
                 // arguments see enclosing queries, and the FROM items before
@@ -1055,7 +1111,7 @@ impl<'a> Binder<'a> {
                 let width = cols.len();
                 let mut ent = RangeEntry { alias: alias_name, table_oid: None, cols, offset: 0, scalar, nullable: false };
                 apply_col_aliases(&mut ent, col_aliases)?;
-                Ok((Plan::FunctionScan { func, args: bargs, ordinality: *ordinality }, vec![ent], width))
+                Ok((Plan::FunctionScan { func, args: bargs, ordinality: *ordinality, rel: ent.rel(&func.name()) }, vec![ent], width))
             }
             FromItem::Subquery { query, alias, col_aliases } => {
                 let q = self.without_siblings(|b| b.bind_select(query))?;
@@ -1067,7 +1123,7 @@ impl<'a> Binder<'a> {
                 let width = cols.len();
                 let mut ent = RangeEntry { alias: alias.clone(), table_oid: None, cols, offset: 0, scalar: false, nullable: false };
                 apply_col_aliases(&mut ent, col_aliases)?;
-                Ok((Plan::SubqueryScan { query: Box::new(q) }, vec![ent], width))
+                Ok((Plan::SubqueryScan { query: Box::new(q), rel: ent.rel("") }, vec![ent], width))
             }
             FromItem::Join { kind, left, right, on, using, natural } => {
                 let (lp, mut lents, lw) = self.bind_from_item(left)?;
@@ -1171,8 +1227,8 @@ impl<'a> Binder<'a> {
                     JoinKind::Full => JoinType::Full,
                 };
                 let plan = match rp {
-                    Plan::FunctionScan { func, args, ordinality } if lateral => {
-                        Plan::LateralFunction { left: Box::new(lp), func, args, ordinality, qual, outer: join == JoinType::Left, width: rw }
+                    Plan::FunctionScan { func, args, ordinality, rel } if lateral => {
+                        Plan::LateralFunction { left: Box::new(lp), func, args, ordinality, qual, outer: join == JoinType::Left, width: rw, rel }
                     }
                     rp => Plan::NestLoop { join, left: Box::new(lp), right: Box::new(rp), qual, left_width: lw, right_width: rw },
                 };
@@ -1969,7 +2025,7 @@ fn arm_target_expr(s: &SelectStmt, i: usize) -> Option<&Expr> {
     let mut k = 0;
     for t in &s.targets {
         match t {
-            SelectItem::Star(_) => return None,
+            SelectItem::Star(..) => return None,
             SelectItem::Expr { expr, .. } => {
                 if k == i {
                     return Some(expr);
@@ -2624,7 +2680,7 @@ fn plan_refs(p: &Plan, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> bool
         Plan::RecursiveUnion { nonrec, rec, .. } => plan_refs(nonrec, depth, hit) || plan_refs(rec, depth, hit),
         Plan::FunctionScan { args, .. } => args.iter().any(e),
         Plan::LateralFunction { left, args, qual, .. } => plan_refs(left, depth, hit) || args.iter().chain(qual).any(e),
-        Plan::SubqueryScan { query } => plan_refs(&query.plan, depth + 1, hit),
+        Plan::SubqueryScan { query, .. } => plan_refs(&query.plan, depth + 1, hit),
         Plan::NestLoop { left, right, qual, .. } => {
             plan_refs(left, depth, hit) || plan_refs(right, depth, hit) || qual.as_ref().is_some_and(e)
         }
@@ -2683,6 +2739,23 @@ fn expr_refs(e: &BExpr, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> boo
         | BExpr::ScalarArrayOp { left, right, .. }
         | BExpr::Regex { expr: left, pattern: right, .. } => r(left) || r(right),
         BExpr::SubLink { plan, test, .. } => test.as_ref().is_some_and(|t| r(t)) || plan_refs(&plan.plan, depth + 1, hit),
+    }
+}
+
+/// May the node be evaluated in advance (its function, operator or cast
+/// is immutable)? The operands are looked at when they are known
+fn is_immutable(n: &Node) -> bool {
+    let proc = |oid: u32| pgcat::proc_row(oid).is_some_and(|p| p.volatile == 'i' && !p.retset && p.kind == 'f');
+    match n {
+        Node::FuncExpr { funcid, .. } => proc(*funcid),
+        Node::OpExpr { opno, .. } | Node::DistinctExpr { opno, .. } => pgcat::data::OPERATORS.iter().find(|o| o.oid == *opno).is_some_and(|o| proc(o.code)),
+        Node::RelabelType { .. } => true,
+        // the I/O functions of the other types depend on settings
+        Node::CoerceViaIO { arg, ty, .. } => {
+            let plain = |t: u32| matches!(t, 16 | 18 | 19 | 20 | 21 | 23 | 25 | 700 | 701 | 1042 | 1043 | 1700);
+            plain(*ty) && plain(crate::nodes::expr_type(arg))
+        }
+        _ => false,
     }
 }
 
@@ -2934,6 +3007,55 @@ impl Binder<'_> {
 
     /// ExecInitExpr(): the executor expression for a parse-analysis node
     fn exec_node(&mut self, n: Node) -> PgResult<Typed> {
+        let fold = is_immutable(&n);
+        // for EXPLAIN: what the expression came from
+        let kept = if self.explain.is_some() { Some((n.clone(), self.became.len())) } else { None };
+        if kept.is_some() {
+            // each level keeps a copy of what is below it
+            self.explain_depth += 1;
+            if self.explain_depth > 1000 {
+                return pg_err!("54001", "expression is nested too deeply for EXPLAIN");
+            }
+        }
+        let r = self.exec_node_guts(n);
+        self.explain_depth = self.explain_depth.saturating_sub(kept.is_some() as usize);
+        let (mut e, ty) = r?;
+        let mut folded = false;
+        if fold && let Some(d) = self.fold(&e) {
+            e = BExpr::Const(d);
+            folded = true;
+        }
+        if let (Some((n, base)), Some(reg)) = (kept, self.explain.as_mut()) {
+            if matches!(n, Node::Aggref { .. } | Node::WindowFunc { .. }) {
+                self.became.push((n, Node::Bound { expr: e.clone(), ty: ty.clone() }));
+            } else if let (BExpr::Const(d), true) = (&e, folded) {
+                let c = Node::Const { ty: crate::nodes::expr_type(&n), typmod: crate::nodes::expr_typmod(&n), value: d.clone() };
+                reg.record(&e, c.clone(), &[]);
+                self.became.push((n, c));
+            } else {
+                reg.record(&e, n, &self.became[base..]);
+            }
+        }
+        Ok((e, ty))
+    }
+
+    /// evaluate_expr(): the value of an expression of constants. One that
+    /// fails is left to fail when (and if) it runs
+    fn fold(&mut self, e: &BExpr) -> Option<Datum> {
+        let mut constant = !matches!(e, BExpr::Const(_));
+        let mut top = true;
+        e.transform(&mut |x| {
+            constant &= std::mem::take(&mut top) || matches!(x, BExpr::Const(_) | BExpr::Cast { .. });
+            None
+        });
+        if !constant || matches!(e, BExpr::Column(_) | BExpr::OuterColumn { .. } | BExpr::Param(_) | BExpr::WindowRef(_) | BExpr::SubLink { .. } | BExpr::SrfCall { .. }) {
+            return None;
+        }
+        let ctx = crate::exec::ExecCtx::new(self.catalog, &crate::exec::NoRows, &[], self.session);
+        crate::exec::eval(e, &vec![], &ctx, None).ok()
+    }
+
+    fn exec_node_guts(&mut self, n: Node) -> PgResult<Typed> {
         crate::stack::check_stack_depth()?;
         let ty = Self::node_type(&n)?;
         match n {
@@ -2942,9 +3064,47 @@ impl Binder<'_> {
             Node::Var { index, levels_up, .. } => Ok((BExpr::OuterColumn { levels_up, index }, ty)),
             Node::Param { index, .. } => Ok((BExpr::Param(index), ty)),
             Node::Bound { expr, .. } => Ok((expr, ty)),
-            Node::Aggref { aggfnoid, name, args, order, distinct, filter, declared, ret } => self.exec_aggref(aggfnoid, &name, args, order, distinct, filter, &declared, ret),
+            Node::Raw(..) | Node::Below(_) | Node::Any(_) | Node::Call { .. } | Node::Over { .. } => pg_err!(code::INTERNAL_ERROR, "an EXPLAIN node in a query"),
+            Node::Aggref { aggfnoid, name, args, order, distinct, filter, declared, ret } => {
+                let kept = self.explain.is_some().then(|| Node::Aggref {
+                    aggfnoid,
+                    name: name.clone(),
+                    args: args.clone(),
+                    order: order.clone(),
+                    distinct,
+                    filter: filter.clone(),
+                    declared: declared.clone(),
+                    ret,
+                });
+                let r = self.exec_aggref(aggfnoid, &name, args, order, distinct, filter, &declared, ret)?;
+                if let (Some(n), BExpr::Column(i)) = (kept, &r.0) {
+                    let spec = self.scope().agg.as_ref().and_then(|a| a.aggs.get(i - a.group_exprs.len()).cloned());
+                    if let (Some(reg), Some(spec)) = (self.explain.as_mut(), spec) {
+                        reg.record_agg(&spec, n);
+                    }
+                }
+                Ok(r)
+            }
             Node::WindowFunc { winfnoid, name, args, filter, winref, winagg, ignore_nulls, declared, ret } => {
-                self.exec_window_func(winfnoid, &name, args, filter, winref, winagg, ignore_nulls, &declared, ret)
+                let kept = self.explain.is_some().then(|| Node::WindowFunc {
+                    winfnoid,
+                    name: name.clone(),
+                    args: args.clone(),
+                    filter: filter.clone(),
+                    winref,
+                    winagg,
+                    ignore_nulls,
+                    declared: declared.clone(),
+                    ret,
+                });
+                let r = self.exec_window_func(winfnoid, &name, args, filter, winref, winagg, ignore_nulls, &declared, ret)?;
+                if let (Some(n), BExpr::WindowRef(k)) = (kept, &r.0) {
+                    let f = self.scope().win_funcs.get(*k).cloned();
+                    if let (Some(reg), Some(f)) = (self.explain.as_mut(), f) {
+                        reg.record_window(&f, n);
+                    }
+                }
+                Ok(r)
             }
             Node::RowExpr { args, names, nullable, .. } => {
                 let mut items = Vec::new();
@@ -3406,7 +3566,7 @@ impl Binder<'_> {
                         WindowFrame { mode: f.mode, start, end, exclude: f.exclude }
                     }
                 };
-                done.push(Done { name: w.name.clone(), clause: WindowClause { partition, order, frame }, has_frame: w.frame.is_some() });
+                done.push(Done { name: w.name.clone(), clause: WindowClause { name: w.name.clone(), partition, order, frame }, has_frame: w.frame.is_some() });
             }
             Ok(())
         })();

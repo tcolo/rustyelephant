@@ -138,6 +138,7 @@ pub struct WindowFrame {
 /// WindowClause: partitioning, ordering and framing of a window
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowClause {
+    pub name: Option<String>,
     pub partition: Vec<BExpr>,
     pub order: Vec<SortKey>,
     pub frame: WindowFrame,
@@ -285,12 +286,22 @@ pub struct SortKey {
     pub nulls_first: bool,
 }
 
+/// A relation in FROM as the query names it (for EXPLAIN)
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Rel {
+    pub alias: String,
+    /// the table, function or WITH query
+    pub name: String,
+    pub system: bool,
+    pub cols: Vec<(String, DataType)>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Plan {
     /// One row with no columns (SELECT without FROM)
     Result,
-    SeqScan { table: String },
-    SubqueryScan { query: Box<Query> },
+    SeqScan { table: String, rel: std::sync::Arc<Rel> },
+    SubqueryScan { query: Box<Query>, rel: std::sync::Arc<Rel> },
     NestLoop { join: JoinType, left: Box<Plan>, right: Box<Plan>, qual: Option<BExpr>, left_width: usize, right_width: usize },
     Filter { input: Box<Plan>, qual: BExpr },
     /// a qual that does not depend on the input's rows: checked once,
@@ -311,17 +322,17 @@ pub enum Plan {
     Limit { input: Box<Plan>, limit: Option<BExpr>, offset: Option<BExpr> },
     SetOp { op: crate::ast::SetOp, all: bool, left: Box<Plan>, right: Box<Plan> },
     /// precomputed rows (system catalog relations)
-    Values { rows: Vec<Vec<Datum>> },
+    Values { rows: Vec<Vec<Datum>>, rel: std::sync::Arc<Rel> },
     /// VALUES lists: one row of expressions each
     ValuesScan { rows: Vec<Vec<BExpr>> },
     /// set-returning function in FROM; arguments may reference outer rows
-    FunctionScan { func: crate::syscat::Srf, args: Vec<BExpr>, ordinality: bool },
+    FunctionScan { func: crate::syscat::Srf, args: Vec<BExpr>, ordinality: bool, rel: std::sync::Arc<Rel> },
     /// a function in FROM whose arguments use the FROM items before it
     /// (implicitly LATERAL): its arguments are evaluated against each row
     /// of `left`, whose columns come first
     /// `outer`: LEFT JOIN LATERAL, whose rows without a match (of `qual`)
     /// get `width` NULLs
-    LateralFunction { left: Box<Plan>, func: crate::syscat::Srf, args: Vec<BExpr>, ordinality: bool, qual: Option<BExpr>, outer: bool, width: usize },
+    LateralFunction { left: Box<Plan>, func: crate::syscat::Srf, args: Vec<BExpr>, ordinality: bool, qual: Option<BExpr>, outer: bool, width: usize, rel: std::sync::Arc<Rel> },
     /// Keep only the first `width` columns (drop resjunk sort columns)
     Trim { input: Box<Plan>, width: usize },
     /// RecursiveUnion: the non-recursive term, then the recursive term run
@@ -329,10 +340,10 @@ pub enum Plan {
     /// until it produces none; UNION (not ALL) drops rows already seen
     RecursiveUnion { id: usize, all: bool, nonrec: Box<Plan>, rec: Box<Plan> },
     /// WorkTableScan: the rows of the current round of RecursiveUnion `id`
-    WorkTableScan { id: usize },
+    WorkTableScan { id: usize, rel: std::sync::Arc<Rel> },
     /// Scan of the table's primary-key tree restricted to key ranges
     /// (one per IN-list value); the original WHERE stays as a Filter above.
-    IndexScan { table: String, index: String, ranges: Vec<KeyRangeExpr> },
+    IndexScan { table: String, index: String, ranges: Vec<KeyRangeExpr>, rel: std::sync::Arc<Rel> },
     /// Nested loop whose inner side is a primary-key lookup with keys
     /// computed from the outer row (a parameterized index scan).
     IndexNestLoop {
@@ -346,6 +357,7 @@ pub enum Plan {
         qual: Option<BExpr>,
         left_width: usize,
         right_width: usize,
+        rel: std::sync::Arc<Rel>,
     },
 }
 

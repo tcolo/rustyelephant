@@ -65,7 +65,8 @@ Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
 | `rustyelephant-core::scan` | `src/backend/parser/scan.l` and the UESCAPE part of `parser.c` |
 | `rustyelephant-core::parser`, `ast` | `gram.y`, `nodes/parsenodes.h` |
 | `rustyelephant-core::analyze` | `parser/analyze.c`, `parse_expr.c`, `parse_coerce.c`, `parse_agg.c`, `parse_target.c` (plus a minimal planner) |
-| `rustyelephant-core::optimizer` | `optimizer/path/indxpath.c`, `joinpath.c` (index paths, parameterized joins; no costs yet), `commands/explain.c` |
+| `rustyelephant-core::optimizer` | `optimizer/path/indxpath.c`, `joinpath.c` (index paths, parameterized joins; no costs yet) |
+| `rustyelephant-core::explain` | `commands/explain.c`, `explain_state.c`, `explain_format.c` |
 | `rustyelephant-core::plan` | `nodes/primnodes.h`, `nodes/plannodes.h` |
 | `rustyelephant-core::exec` | `executor/nodeAgg.c`, `nodeNestloop.c`, `nodeSort.c`, `execExprInterp.c` … |
 | `rustyelephant-core::types`, `numeric`, `funcs` | `utils/adt/*` (int, float, varlena, bool, numeric.c) |
@@ -185,6 +186,8 @@ The optimizer pass:
 - **Conditions joined by OR** on one indexed column (`t.a = o.x OR t.a = o.y`) become one lookup for each alternative.
 - **Correlated subqueries** keyed on the outer row get the same lookups. Without a usable index, `EXISTS` and `NOT EXISTS` on an equality with the outer row run once as a **hash table**, as do `IN` and `NOT IN` over a subquery that does not depend on the outer row.
 - **Conditions that do not depend on a row** (`WHERE (SELECT ...)`) are checked once, before the scan starts.
+- **Subqueries and views:** conditions on their columns move into them, below DISTINCT, GROUP BY (for the grouping columns) and set operations, so a filter on a view can use an index of its table.
+- **Conditions** are simplified (`NOT (a = 1)` is `a <> 1`, constant expressions are computed once) and cheap ones run first. A condition that is never true skips its scan.
 - **Other joins:** conditions in WHERE that read only one side of an inner join are pushed down to that side, and an equality between the two sides makes the join a **hash join** (inner and left joins). Catalog queries such as psql's `\d` rely on this: they list several relations in FROM and put every condition in WHERE.
 
 UPDATE and DELETE use the same key ranges. The full WHERE condition is always rechecked, so an index plan can only narrow a scan, never change its result. `SET enable_indexscan = off` turns this off, and the test suite runs over 400 generated queries both ways to confirm the results match.
@@ -192,11 +195,20 @@ UPDATE and DELETE use the same key ranges. The full WHERE condition is always re
 ```
 => EXPLAIN SELECT * FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id < 2000;
  Nested Loop
-   ->  Index Scan using orders_pkey on orders
-         Index Cond: key range
-   ->  Index Scan using customers_pkey on customers
-         Index Cond: key = outer row
+   ->  Index Scan using orders_pkey on orders o
+         Index Cond: (id < 2000)
+   ->  Index Scan using customers_pkey on customers c
+         Index Cond: (id = o.customer)
 ```
+
+### EXPLAIN
+
+EXPLAIN shows the plan that runs, in PostgreSQL's words, with conditions, sort and group keys, subplans and window definitions printed by the port of ruleutils.c.
+- **Options:** ANALYZE (actual times, rows and loops of each node, rows removed by filters), VERBOSE, TIMING, SUMMARY and FORMAT (text, JSON, XML, YAML). The others are checked as in PostgreSQL but have nothing to show: there is no cost model, so COSTS prints no estimates, and BUFFERS, WAL and SETTINGS print nothing.
+- **Statements:** SELECT, INSERT, UPDATE, DELETE, EXECUTE, DECLARE CURSOR and CREATE TABLE AS; with ANALYZE only queries, since the scans of INSERT, UPDATE and DELETE are not measured yet.
+- **Differences from PostgreSQL's plans** are differences of the planner: no costs or statistics means no choice of a sequential scan for a small table, no merge joins, index-only scans or incremental sorts, and joins run in the order they are written.
+
+`ANALYZE` and `VACUUM` are accepted and check their arguments; there is nothing for them to do.
 
 CREATE INDEX holds a per-table DDL lock, like PostgreSQL's ShareLock. New writers to the table wait, writers already running are waited for, and the build then reads a fresh snapshot, so it can't miss rows. As a safety net, a writer whose commit overlaps an index change of the same table fails with 40001 (single statements retry automatically).
 
@@ -329,7 +341,7 @@ the float aggregates and seeded `random()`; `numerics.sql` covers numeric
 input, typmods, the numeric functions, the integer and numeric statistics
 aggregates and the hash functions; `aggregates.sql` covers the aggregates, their NULL, NaN and infinity rules and the input
 order ordered aggregates impose; `ruleutils.sql` covers how pg_get_expr, information_schema and psql show column defaults;
-`constraints.sql` covers CHECK and FOREIGN KEY constraints: naming, enforcement, every referential action, MATCH FULL, deferral and SET CONSTRAINTS, ALTER TABLE, DROP/TRUNCATE dependencies, psql's \d and the catalogs; `comments.sql` covers COMMENT ON and pg_description; `streaming.sql` covers reading only as many rows as needed, hashed subqueries, divisions of long numerics and the checks of WITH RECURSIVE; `json.sql` covers json and jsonb: input errors, operators, functions, aggregates, set-returning functions, whole rows, subscripts, tables and views; `views.sql` covers views: creation and its errors, queries through views, dependencies and CASCADE, pg_get_viewdef in both forms over a wide range of query shapes, the catalogs, psql's \d and \dv, and `op ANY/ALL (subquery)`; `prepare_cursor.sql` covers PREPARE / EXECUTE and SQL cursors; `sequences.sql` covers sequences and their options and errors, serial and identity columns through CREATE and ALTER TABLE, OWNED BY, the catalogs and psql's \d, and a pg_dump-style restore; `copy.sql` covers COPY in both directions: formats, every option and its errors, headers, ON_ERROR, files, programs, `\copy`, transactions and the error contexts; `windows.sql` covers the window functions, every frame mode and bound, RANGE offsets over each in_range type, IGNORE NULLS, window clauses and their errors; `formatting.sql` runs the to_char/to_number
+`constraints.sql` covers CHECK and FOREIGN KEY constraints: naming, enforcement, every referential action, MATCH FULL, deferral and SET CONSTRAINTS, ALTER TABLE, DROP/TRUNCATE dependencies, psql's \d and the catalogs; `comments.sql` covers COMMENT ON and pg_description; `explain.sql` covers EXPLAIN's options, formats and conditions on plans both servers choose, conditions moved into views, and ANALYZE / VACUUM; `streaming.sql` covers reading only as many rows as needed, hashed subqueries, divisions of long numerics and the checks of WITH RECURSIVE; `json.sql` covers json and jsonb: input errors, operators, functions, aggregates, set-returning functions, whole rows, subscripts, tables and views; `views.sql` covers views: creation and its errors, queries through views, dependencies and CASCADE, pg_get_viewdef in both forms over a wide range of query shapes, the catalogs, psql's \d and \dv, and `op ANY/ALL (subquery)`; `prepare_cursor.sql` covers PREPARE / EXECUTE and SQL cursors; `sequences.sql` covers sequences and their options and errors, serial and identity columns through CREATE and ALTER TABLE, OWNED BY, the catalogs and psql's \d, and a pg_dump-style restore; `copy.sql` covers COPY in both directions: formats, every option and its errors, headers, ON_ERROR, files, programs, `\copy`, transactions and the error contexts; `windows.sql` covers the window functions, every frame mode and bound, RANGE offsets over each in_range type, IGNORE NULLS, window clauses and their errors; `formatting.sql` runs the to_char/to_number
 queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their
@@ -384,7 +396,7 @@ The server's allocator does the counting (`memory.rs`), and `check_for_interrupt
 ## Known gaps (next milestones)
 
 - **Storage:** see the OrioleDB gaps above. Data files use rustyelephant's own format, not PostgreSQL's heap.
-- **Planner:** no cost model; plans are chosen by rule. There are no merge joins, statistics, bitmap or index-only scans, or ORDER BY through an index. Hash joins run in the executor and don't appear in EXPLAIN. EXPLAIN shows plan shapes without costs.
+- **Planner:** no cost model; plans are chosen by rule. There are no merge joins, statistics, index-only scans, or ORDER BY through an index. EXPLAIN shows no cost estimates, and EXPLAIN ANALYZE does not run INSERT, UPDATE or DELETE.
 - **Indexes:** btree on plain columns only. Not yet: expression, partial, INCLUDE or concurrent builds.
 - **Not implemented yet:**
   - types: timetz, multidimensional arrays and array slices, uuid, jsonpath

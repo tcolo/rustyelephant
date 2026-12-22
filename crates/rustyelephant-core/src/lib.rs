@@ -14,6 +14,7 @@ pub mod copy;
 pub mod engine;
 pub mod error;
 pub mod exec;
+pub mod explain;
 pub mod fmgr;
 pub mod funcs;
 pub mod scan;

@@ -113,7 +113,7 @@ impl Walker<'_> {
         {
             let targets = s.targets.iter().filter_map(|t| match t {
                 SelectItem::Expr { expr, .. } => Some(expr),
-                SelectItem::Star(_) => None,
+                SelectItem::Star(..) => None,
             });
             if let Some(at) = targets.chain(&s.having).find_map(first_agg_location) {
                 let e = PgError::new(code::INVALID_RECURSION, "aggregate functions are not allowed in a recursive query's recursive term");

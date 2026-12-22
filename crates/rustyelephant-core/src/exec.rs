@@ -9,6 +9,7 @@ use crate::analyze::{SessionInfo, is_correlated};
 use crate::ast::SetOp;
 use crate::catalog::{Catalog, Row};
 use crate::error::{PgError, PgResult, code};
+use crate::explain::{Instr, Instrumentation, node_key};
 use crate::pg_err;
 use crate::plan::*;
 use crate::storage::KeyRange;
@@ -32,6 +33,15 @@ pub trait RowSource {
     /// rows found through an index (primary key or secondary) whose key
     /// falls in the range, in index order
     fn index_scan(&self, table: &str, index: &str, range: &KeyRange) -> PgResult<Vec<Row>>;
+    /// the rows of several ranges, each once: by a secondary index in the
+    /// table's order (a bitmap scan)
+    fn index_scan_all(&self, table: &str, index: &str, ranges: &[KeyRange]) -> PgResult<Vec<Row>> {
+        let mut out = Vec::new();
+        for r in ranges {
+            out.extend(self.index_scan(table, index, r)?);
+        }
+        Ok(out)
+    }
     /// the session that the given session waits for
     fn blocking_pid(&self, _pid: i32) -> Option<i32> {
         None
@@ -95,11 +105,13 @@ pub struct ExecCtx<'a> {
     hashed: RefCell<SubplanCache<(BTreeSet<Key>, bool)>>,
     /// the work tables of running recursive unions
     worktables: RefCell<HashMap<usize, Rc<Vec<Row>>>>,
+    /// EXPLAIN ANALYZE counts what each node does
+    pub instr: Option<&'a Instrumentation>,
 }
 
 impl<'a> ExecCtx<'a> {
     pub fn new(catalog: &'a Catalog, rows: &'a dyn RowSource, params: &'a [Datum], session: &'a SessionInfo) -> Self {
-        ExecCtx { catalog, rows, params, session, cache: RefCell::new(HashMap::new()), hashed: RefCell::new(HashMap::new()), worktables: RefCell::new(HashMap::new()) }
+        ExecCtx { catalog, rows, params, session, cache: RefCell::new(HashMap::new()), hashed: RefCell::new(HashMap::new()), worktables: RefCell::new(HashMap::new()), instr: None }
     }
 }
 
@@ -143,8 +155,8 @@ pub fn exec_query(q: &Query, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<V
 pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec<Row>> {
     match p {
         // no row by row copy for the rows of a whole table
-        Plan::SeqScan { table } => return ctx.rows.scan(table),
-        Plan::Values { rows } => return Ok(rows.clone()),
+        Plan::SeqScan { table, .. } if ctx.instr.is_none() => return ctx.rows.scan(table),
+        Plan::Values { rows, .. } if ctx.instr.is_none() => return Ok(rows.clone()),
         _ => {}
     }
     let mut out = Vec::new();
@@ -153,6 +165,11 @@ pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec
         Ok(true)
     })?;
     Ok(out)
+}
+
+/// Run a query for what EXPLAIN ANALYZE counts, not for its rows
+pub fn run_discard(q: &Query, ctx: &ExecCtx) -> PgResult<()> {
+    run(&q.plan, ctx, None, &mut |_| Ok(true)).map(|_| ())
 }
 
 /// Where a node's rows go. The answer is whether more rows are wanted.
@@ -219,10 +236,34 @@ fn limit_value(e: &Option<BExpr>, state: &'static str, what: &str, ctx: &ExecCtx
 
 /// Run a plan, sending its rows to `sink`. False if the sink wanted no more.
 fn run(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> PgResult<bool> {
+    let Some(instr) = ctx.instr else { return run_node(p, ctx, outer, sink) };
+    let mut seen = Instr { loops: 1, ..Default::default() };
+    // the time the consumers take is not the node's
+    let mut elsewhere = std::time::Duration::ZERO;
+    let start = instr.now();
+    let r = run_node(p, ctx, outer, &mut |row| {
+        let at = instr.now();
+        if let (Some(s), Some(a), 0) = (start, at, seen.rows) {
+            seen.startup = a - s;
+        }
+        seen.rows += 1;
+        let r = sink(row);
+        elsewhere += at.map(|a| a.elapsed()).unwrap_or_default();
+        r
+    });
+    seen.total = start.map(|s| s.elapsed().saturating_sub(elsewhere)).unwrap_or_default();
+    if seen.rows == 0 {
+        seen.startup = seen.total;
+    }
+    instr.add(node_key(p), seen);
+    r
+}
+
+fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> PgResult<bool> {
     crate::stack::check_stack_depth()?;
     match p {
         Plan::Result => sink(vec![]),
-        Plan::Values { rows } => push_all(rows.iter().cloned(), sink),
+        Plan::Values { rows, .. } => push_all(rows.iter().cloned(), sink),
         Plan::ValuesScan { rows } => {
             let none: Row = vec![];
             for r in rows {
@@ -233,7 +274,7 @@ fn run(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> PgRes
             }
             Ok(true)
         }
-        Plan::WorkTableScan { id } => {
+        Plan::WorkTableScan { id, .. } => {
             let rows = ctx.worktables.borrow().get(id).cloned();
             push_all(rows.iter().flat_map(|r| r.iter().cloned()), sink)
         }
@@ -249,7 +290,7 @@ fn run(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> PgRes
             };
             r
         }
-        Plan::FunctionScan { func, args, ordinality } => {
+        Plan::FunctionScan { func, args, ordinality, .. } => {
             let empty: Row = vec![];
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
@@ -267,13 +308,18 @@ fn run(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> PgRes
                 sink,
             )
         }
-        Plan::LateralFunction { left, func, args, ordinality, qual, outer: left_join, width } => run(left, ctx, outer, &mut |lr| {
+        Plan::LateralFunction { left, func, args, ordinality, qual, outer: left_join, width, .. } => run(left, ctx, outer, &mut |lr| {
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
                 vals.push(eval(a, &lr, ctx, outer)?);
             }
             let mut matched = false;
-            for (i, d) in srf_eval(*func, &vals, ctx)?.into_iter().enumerate() {
+            let found = srf_eval(*func, &vals, ctx)?;
+            if let Some(instr) = ctx.instr {
+                let n = found.len() as u64;
+                instr.add(node_key(p) + 1, Instr { loops: 1, rows: n, fetched: n, ..Default::default() });
+            }
+            for (i, d) in found.into_iter().enumerate() {
                 crate::interrupt::check_for_interrupts()?;
                 let mut row = lr.clone();
                 row.extend(srf_row(*func, d));
@@ -289,7 +335,7 @@ fn run(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> PgRes
             }
             if *left_join && !matched { sink(null_extend(lr, *width)) } else { Ok(true) }
         }),
-        Plan::SeqScan { table } => {
+        Plan::SeqScan { table, .. } => {
             // a few rows first: often enough for LIMIT or EXISTS
             let (rows, next) = ctx.rows.scan_first(table, 100)?;
             if !push_all(rows, sink)? {
@@ -300,7 +346,7 @@ fn run(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> PgRes
                 None => Ok(true),
             }
         }
-        Plan::IndexScan { table, index, ranges } => {
+        Plan::IndexScan { table, index, ranges, .. } => {
             let mut evaluated = Vec::new();
             for r in ranges {
                 if let Some(kr) = eval_range(r, ctx, outer)? {
@@ -315,12 +361,13 @@ fn run(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> PgRes
                 });
                 evaluated.dedup();
             }
-            for kr in &evaluated {
-                if !push_all(ctx.rows.index_scan(table, index, kr)?, sink)? {
-                    return Ok(false);
-                }
+            if evaluated.len() > 1 {
+                return push_all(ctx.rows.index_scan_all(table, index, &evaluated)?, sink);
             }
-            Ok(true)
+            match evaluated.first() {
+                Some(kr) => push_all(ctx.rows.index_scan(table, index, kr)?, sink),
+                None => Ok(true),
+            }
         }
         Plan::IndexNestLoop { join, left, table, index, keys, qual, right_width, .. } => run(left, ctx, outer, &mut |lr| {
             let mut matched = false;
@@ -339,22 +386,34 @@ fn run(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> PgRes
                     lookups.push(key);
                 }
             }
+            let mut seen = Instr { loops: 1, ..Default::default() };
+            let start = ctx.instr.and_then(|i| i.now());
             for Key(key) in lookups {
                 let range = KeyRange { lo: Some((key.clone(), true)), hi: Some((key, true)) };
-                for rr in ctx.rows.index_scan(table, index, &range)? {
+                let found = ctx.rows.index_scan(table, index, &range)?;
+                seen.fetched += found.len() as u64;
+                seen.total = start.map(|s| s.elapsed()).unwrap_or_default();
+                for rr in found {
                     let mut row = lr.clone();
                     row.extend(rr);
                     if is_true(qual.as_ref(), &row, ctx, outer)? {
                         matched = true;
+                        seen.rows += 1;
                         if !sink(row)? {
+                            if let Some(instr) = ctx.instr {
+                                instr.add(node_key(p) + 1, seen);
+                            }
                             return Ok(false);
                         }
                     }
                 }
             }
+            if let Some(instr) = ctx.instr {
+                instr.add(node_key(p) + 1, seen);
+            }
             if !matched && *join == JoinType::Left { sink(null_extend(lr, *right_width)) } else { Ok(true) }
         }),
-        Plan::SubqueryScan { query } => {
+        Plan::SubqueryScan { query, .. } => {
             // the enclosing query is a level of its own for references
             // further out; its columns are not visible (there is no LATERAL)
             let none: Row = vec![];
@@ -573,10 +632,10 @@ pub fn sort_cmp(a: &Datum, b: &Datum, desc: bool, nulls_first: bool) -> Ordering
 
 /// A pathkey of the presorted-aggregate choice: expression and direction
 #[derive(Clone, Copy)]
-struct PathKey<'a> {
-    expr: &'a BExpr,
-    desc: bool,
-    nulls_first: bool,
+pub struct PathKey<'a> {
+    pub expr: &'a BExpr,
+    pub desc: bool,
+    pub nulls_first: bool,
 }
 
 impl PartialEq for PathKey<'_> {
@@ -631,7 +690,7 @@ fn compare_pathkeys(a: &[PathKey], b: &[PathKey]) -> PathkeysCmp {
 /// planner.c adjust_group_pathkeys_for_groupagg(): the input sort that
 /// serves the most ordered/DISTINCT aggregates, and which aggregates it
 /// presorts
-fn presorted_aggregates<'a>(keys: &'a [BExpr], aggs: &'a [AggSpec]) -> (Vec<PathKey<'a>>, Vec<bool>) {
+pub fn presorted_aggregates<'a>(keys: &'a [BExpr], aggs: &'a [AggSpec]) -> (Vec<PathKey<'a>>, Vec<bool>) {
     let group: Vec<PathKey> = append_pathkeys(vec![], keys.iter().map(|e| PathKey { expr: e, desc: false, nulls_first: false }));
     let mut unprocessed: Vec<usize> = aggs
         .iter()
@@ -1222,7 +1281,7 @@ fn srf_eval(func: crate::syscat::Srf, vals: &[Datum], ctx: &ExecCtx) -> PgResult
 /// Equality conjuncts of a join qual with one side reading only the left
 /// input and the other only the right: (left expr, right expr over the
 /// right row alone).
-fn hash_keys(q: &BExpr, lw: usize) -> Option<Vec<(BExpr, BExpr)>> {
+pub fn hash_keys(q: &BExpr, lw: usize) -> Option<Vec<(BExpr, BExpr)>> {
     fn conj<'a>(e: &'a BExpr, v: &mut Vec<&'a BExpr>) {
         match e {
             BExpr::And(a, b) => {

@@ -409,6 +409,11 @@ impl RowSource for TxnRows<'_> {
         Ok(rows_by_index(self.storage, self.txn, t, index, range)?.into_iter().map(|(_, r)| r).collect())
     }
 
+    fn index_scan_all(&self, table: &str, index: &str, ranges: &[KeyRange]) -> PgResult<Vec<Row>> {
+        let t = lookup(self.catalog, table)?;
+        Ok(rows_by_index_ranges(self.storage, self.txn, t, index, ranges)?.into_iter().map(|(_, r)| r).collect())
+    }
+
     fn blocking_pid(&self, pid: i32) -> Option<i32> {
         self.storage.blocking_pid(pid)
     }
@@ -417,13 +422,25 @@ impl RowSource for TxnRows<'_> {
 /// Rows (with primary keys) found through an index: the primary key tree
 /// directly, or a secondary tree whose entries end with the primary key.
 fn rows_by_index(storage: &Storage, txn: &Txn, t: &Table, index: &str, range: &KeyRange) -> PgResult<Vec<(Vec<Datum>, Row)>> {
+    rows_by_index_ranges(storage, txn, t, index, std::slice::from_ref(range))
+}
+
+fn rows_by_index_ranges(storage: &Storage, txn: &Txn, t: &Table, index: &str, ranges: &[KeyRange]) -> PgResult<Vec<(Vec<Datum>, Row)>> {
     let Some(idx) = t.indexes.iter().find(|i| i.name == index) else {
-        return storage.scan_range(txn, t.oid, range);
+        let mut out = Vec::new();
+        for r in ranges {
+            out.extend(storage.scan_range(txn, t.oid, r)?);
+        }
+        return Ok(out);
     };
     let mut out = Vec::new();
     // fetched in table order, as a bitmap heap scan does
-    let mut keys: Vec<KeyVec> = storage.scan_range(txn, idx.oid, range)?.into_iter().map(|(mut e, _)| KeyVec(e.split_off(idx.columns.len()))).collect();
+    let mut keys: Vec<KeyVec> = Vec::new();
+    for r in ranges {
+        keys.extend(storage.scan_range(txn, idx.oid, r)?.into_iter().map(|(mut e, _)| KeyVec(e.split_off(idx.columns.len()))));
+    }
     keys.sort();
+    keys.dedup();
     for KeyVec(pk) in keys {
         if let Some(row) = storage.get(txn, t.oid, &pk)? {
             out.push((pk, row));
@@ -680,11 +697,48 @@ impl Session {
                     }
                     Ok(())
                 })?,
+                Statement::Explain { options, .. } => Some(explain_columns(crate::explain::options(options)?.format)),
                 Statement::Show { name } => Some(vec![OutputColumn { name: name.clone(), ty: DataType::Text, table_oid: None, attnum: None }]),
                 _ => None,
             };
             Ok((b.param_types(), cols))
         })
+    }
+
+    /// A prepared statement and the values of its parameters
+    fn evaluate_params(&mut self, name: &str, args: &[Expr]) -> PgResult<(Statement, Vec<Datum>, Vec<Option<DataType>>)> {
+        let Some((inner, ptypes)) = self.prepared.get(name).cloned() else {
+            return pg_err!("26000", "prepared statement \"{name}\" does not exist");
+        };
+        if args.len() != ptypes.len() {
+            return Err(PgError::new(code::SYNTAX_ERROR, format!("wrong number of parameters for prepared statement \"{name}\""))
+                .with_detail(format!("Expected {} parameters but got {}.", ptypes.len(), args.len())));
+        }
+        // EvaluateParams(): each argument coerced to its parameter's type
+        let args = args.to_vec();
+        let want = ptypes.clone();
+        let vals = self.with_read_txn(move |db, txn, info| {
+            let cat = db.catalog(txn, info)?;
+            let mut b = Binder::new(&cat, info, &[]);
+            b.push_empty_scope("EXECUTE parameters");
+            let src = TxnRows { storage: &db.storage, txn, catalog: &cat };
+            let ctx = ExecCtx::new(&cat, &src, &[], info);
+            let mut vals = Vec::new();
+            for (k, (a, ty)) in args.iter().zip(&want).enumerate() {
+                let (x, t) = b.bind_scalar(a)?;
+                let x = b.coerce_assign(x, &t, &format!("${}", k + 1), ty).map_err(|e| {
+                    if crate::analyze::is_input_error(&e) {
+                        return crate::analyze::errpos(e, a.location());
+                    }
+                    PgError::new(code::DATATYPE_MISMATCH, format!("parameter ${} of type {} cannot be coerced to the expected type {}", k + 1, t.name(), ty.name()))
+                        .with_hint("You will need to rewrite or cast the expression.")
+                })?;
+                vals.push(eval(&x, &vec![], &ctx, None)?);
+            }
+            Ok(vals)
+        })?;
+        let types: Vec<Option<DataType>> = ptypes.into_iter().map(Some).collect();
+        Ok((inner, vals, types))
     }
 
     /// Execute one parsed statement with bound parameter values.
@@ -741,38 +795,14 @@ impl Session {
                 return Ok(ExecResult::command(if name.is_none() { "DEALLOCATE ALL" } else { "DEALLOCATE" }));
             }
             Statement::Execute { name, args } => {
-                let Some((inner, ptypes)) = self.prepared.get(name).cloned() else {
-                    return pg_err!("26000", "prepared statement \"{name}\" does not exist");
-                };
-                if args.len() != ptypes.len() {
-                    return Err(PgError::new(code::SYNTAX_ERROR, format!("wrong number of parameters for prepared statement \"{name}\""))
-                        .with_detail(format!("Expected {} parameters but got {}.", ptypes.len(), args.len())));
-                }
-                // EvaluateParams(): each argument coerced to its parameter's type
-                let args = args.clone();
-                let want = ptypes.clone();
-                let vals = self.with_read_txn(move |db, txn, info| {
-                    let cat = db.catalog(txn, info)?;
-                    let mut b = Binder::new(&cat, info, &[]);
-                    b.push_empty_scope("EXECUTE parameters");
-                    let src = TxnRows { storage: &db.storage, txn, catalog: &cat };
-                    let ctx = ExecCtx::new(&cat, &src, &[], info);
-                    let mut vals = Vec::new();
-                    for (k, (a, ty)) in args.iter().zip(&want).enumerate() {
-                        let (x, t) = b.bind_scalar(a)?;
-                        let x = b.coerce_assign(x, &t, &format!("${}", k + 1), ty).map_err(|e| {
-                            if crate::analyze::is_input_error(&e) {
-                                return crate::analyze::errpos(e, a.location());
-                            }
-                            PgError::new(code::DATATYPE_MISMATCH, format!("parameter ${} of type {} cannot be coerced to the expected type {}", k + 1, t.name(), ty.name()))
-                                .with_hint("You will need to rewrite or cast the expression.")
-                        })?;
-                        vals.push(eval(&x, &vec![], &ctx, None)?);
-                    }
-                    Ok(vals)
-                })?;
-                let types: Vec<Option<DataType>> = ptypes.into_iter().map(Some).collect();
+                let (inner, vals, types) = self.evaluate_params(name, args)?;
                 return self.execute_stmt(&inner, &vals, &types);
+            }
+            Statement::Explain { options, stmt } if matches!(**stmt, Statement::Execute { .. }) => {
+                // ExplainExecuteQuery(): the plan for these parameter values
+                let Statement::Execute { name, args } = &**stmt else { unreachable!() };
+                let (inner, vals, types) = self.evaluate_params(name, args)?;
+                return self.execute_stmt(&Statement::Explain { options: options.clone(), stmt: Box::new(inner) }, &vals, &types);
             }
             Statement::Begin => {
                 if let Some(t) = &mut self.txn {
@@ -871,6 +901,9 @@ impl Session {
                 storage.rollback_to(&mut t.txn, m)?;
                 t.failed = false;
                 return Ok(ExecResult::command("ROLLBACK"));
+            }
+            Statement::Vacuum { vacuum: true, .. } if self.txn.as_ref().is_some_and(|t| !t.implicit) => {
+                return pg_err!(code::ACTIVE_SQL_TRANSACTION, "VACUUM cannot run inside a transaction block");
             }
             Statement::Utility { tag } => {
                 if tag == "DISCARD ALL" && self.txn.as_ref().is_some_and(|t| !t.implicit) {
@@ -1034,23 +1067,8 @@ impl Session {
         let cat = db.catalog(txn, &info)?;
         let ps = self.planner_settings();
         match stmt {
-            Statement::Explain(inner) => {
-                let Statement::Select(s) = &**inner else {
-                    return pg_err!(code::FEATURE_NOT_SUPPORTED, "EXPLAIN is only implemented for SELECT");
-                };
-                let mut b = Binder::new(&cat, &info, param_types);
-                let q = optimizer::optimize_query(b.bind_select(s)?, &cat, &ps);
-                let rows: Vec<Row> = optimizer::explain(&q.plan).into_iter().map(|l| vec![Datum::Text(l)]).collect();
-                let n = rows.len();
-                Ok(ExecResult {
-                    columns: Some(vec![OutputColumn { name: "QUERY PLAN".into(), ty: DataType::Text, table_oid: None, attnum: None }]),
-                    rows,
-                    tag: format!("EXPLAIN {n}"),
-                    notices: vec![],
-                    txn_event: None,
-                    copy: None,
-                })
-            }
+            Statement::Vacuum { vacuum, rels } => vacuum_stmt(&cat, *vacuum, rels),
+            Statement::Explain { options, stmt } => explain_stmt(storage, txn, &cat, &info, options, stmt, params, param_types, &ps),
             Statement::Select(s) => {
                 let mut b = Binder::new(&cat, &info, param_types);
                 let q = optimizer::optimize_query(b.bind_select(s)?, &cat, &ps);
@@ -1971,6 +1989,150 @@ pub(crate) fn resolve_fkey(cat: &Catalog, t: &Table, k: usize) -> PgResult<Vec<S
 // INSERT / UPDATE / DELETE (nodeModifyTable.c)
 // ----------------------------------------------------------------------
 
+/// VACUUM and ANALYZE. There is nothing to do: old row versions live in the
+/// undo log, which cleans up after itself, and the planner uses no
+/// statistics. The names are checked as PostgreSQL does.
+fn vacuum_stmt(cat: &Catalog, vacuum: bool, rels: &[(String, Vec<String>, crate::ast::Loc)]) -> PgResult<ExecResult> {
+    let mut r = ExecResult::command(if vacuum { "VACUUM" } else { "ANALYZE" });
+    for (name, cols, _) in rels {
+        if let Some(t) = cat.tables.get(name) {
+            for (i, c) in cols.iter().enumerate() {
+                if t.column_index(c).is_none() {
+                    return Err(no_column(c, name));
+                }
+                if cols[..i].contains(c) {
+                    return pg_err!(code::DUPLICATE_COLUMN, "column \"{c}\" of relation \"{name}\" appears more than once");
+                }
+            }
+        } else if cat.relation_exists(name) {
+            let what = if vacuum { "vacuum" } else { "analyze" };
+            r.notices.push(("WARNING", format!("skipping \"{name}\" --- cannot {what} non-tables or special system tables")));
+        } else if crate::syscat::lookup(name).is_none() {
+            return pg_err!(code::UNDEFINED_TABLE, "relation \"{name}\" does not exist");
+        }
+    }
+    Ok(r)
+}
+
+/// EXPLAIN: the statement is analyzed and planned as it would be to run
+#[allow(clippy::too_many_arguments)]
+fn explain_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, options: &[ExplainOption], stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>], ps: &Settings) -> PgResult<ExecResult> {
+    use crate::explain::{Instrumentation, Modify, Registry};
+    use crate::plan::{Plan, Query};
+    let o = crate::explain::options(options)?;
+    let start = std::time::Instant::now();
+    let mut b = Binder::new(cat, info, param_types);
+    b.explain = Some(Registry::default());
+    // UPDATE and DELETE: the scan that finds the rows (matching_rows)
+    let target_scan = |b: &mut Binder, table: &str, loc: crate::ast::Loc, alias: Option<&str>, w: &Option<Expr>| -> PgResult<Query> {
+        let t = lookup(cat, table).map_err(|e| crate::analyze::errpos(e, loc.get()))?;
+        b.push_table_scope(t, alias);
+        let rel = std::sync::Arc::new(crate::plan::Rel {
+            alias: alias.unwrap_or(table).to_string(),
+            name: table.to_string(),
+            system: false,
+            cols: t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(),
+        });
+        let scan = Plan::SeqScan { table: table.to_string(), rel: rel.clone() };
+        let Some(w) = w else { return Ok(Query { plan: scan, columns: vec![] }) };
+        b.set_expr_kind("WHERE");
+        let qual = optimizer::scan_qual(b.bind_bool(w, "WHERE")?, cat, ps);
+        let choice = if ps.index_scans { optimizer::best_index(t, &qual, 0) } else { None };
+        let input = match choice {
+            Some(ch) => Plan::IndexScan { table: table.to_string(), index: ch.index, ranges: ch.ranges, rel },
+            None => scan,
+        };
+        Ok(Query { plan: Plan::Filter { input: Box::new(input), qual }, columns: vec![] })
+    };
+    let plan_select = |b: &mut Binder, s: &SelectStmt| -> PgResult<Query> { Ok(optimizer::optimize_query(b.bind_select(s)?, cat, ps)) };
+    let mut modify = None;
+    let q = match stmt {
+        Statement::Select(s) => plan_select(&mut b, s)?,
+        Statement::DeclareCursor { query, .. } => plan_select(&mut b, query)?,
+        Statement::CreateTableAs { query, name, if_not_exists, .. } => {
+            if cat.relation_exists(name) {
+                if !*if_not_exists {
+                    return pg_err!(code::DUPLICATE_TABLE, "relation \"{name}\" already exists");
+                }
+                return Ok(ExecResult { notices: vec![], ..explain_result(vec![], o.format) });
+            }
+            plan_select(&mut b, query)?
+        }
+        Statement::Insert(i) => {
+            let t = lookup(cat, &i.table).map_err(|e| crate::analyze::errpos(e, i.table_loc.get()))?;
+            modify = Some(Modify { operation: "Insert", table: &i.table, alias: &i.table });
+            let targets = insert_targets(t, &i.columns)?;
+            match &i.source {
+                InsertSource::Select(s) => optimizer::optimize_query(b.bind_insert_select(s)?, cat, ps),
+                InsertSource::DefaultValues => Query { plan: Plan::Result, columns: vec![] },
+                InsertSource::Values(rows) => {
+                    b.push_empty_scope("VALUES");
+                    let mut out = Vec::new();
+                    for r in rows {
+                        if r.len() > targets.len() {
+                            return pg_err!(code::SYNTAX_ERROR, "INSERT has more expressions than target columns");
+                        }
+                        let mut vals = Vec::new();
+                        for (e, &ci) in r.iter().zip(&targets) {
+                            if matches!(e, Expr::Default) {
+                                continue;
+                            }
+                            let (x, ty) = b.bind_scalar(e)?;
+                            let x = b.coerce_assign(x, &ty, &t.columns[ci].name, &t.columns[ci].ty).map_err(|er| crate::analyze::assign_errpos(er, e))?;
+                            vals.push(optimizer::expr(x, cat, ps));
+                        }
+                        out.push(vals);
+                    }
+                    Query { plan: Plan::ValuesScan { rows: out }, columns: vec![] }
+                }
+            }
+        }
+        Statement::Update(u) => {
+            modify = Some(Modify { operation: "Update", table: &u.table, alias: u.alias.as_deref().unwrap_or(&u.table) });
+            target_scan(&mut b, &u.table, u.table_loc, u.alias.as_deref(), &u.where_clause)?
+        }
+        Statement::Delete(d) => {
+            modify = Some(Modify { operation: "Delete", table: &d.table, alias: d.alias.as_deref().unwrap_or(&d.table) });
+            target_scan(&mut b, &d.table, d.table_loc, d.alias.as_deref(), &d.where_clause)?
+        }
+        _ => return pg_err!(code::FEATURE_NOT_SUPPORTED, "EXPLAIN of this statement is not implemented yet"),
+    };
+    let planning = start.elapsed();
+    let reg = b.explain.take().expect("set above");
+    let instr = Instrumentation { timing: o.timing, nodes: Default::default() };
+    let mut run = None;
+    if o.analyze {
+        if modify.is_some() || matches!(stmt, Statement::CreateTableAs { .. }) {
+            return pg_err!(code::FEATURE_NOT_SUPPORTED, "EXPLAIN ANALYZE is only implemented for queries");
+        }
+        let src = TxnRows { storage, txn, catalog: cat };
+        let mut ctx = ExecCtx::new(cat, &src, params, info);
+        ctx.instr = Some(&instr);
+        let start = std::time::Instant::now();
+        crate::exec::run_discard(&q, &ctx)?;
+        run = Some((&instr, start.elapsed()));
+    }
+    let lines = crate::explain::explain(cat, &reg, o, &crate::explain::Statement { query: &q, modify, params, param_types, planning, run });
+    Ok(explain_result(lines, o.format))
+}
+
+/// ExplainResultDesc()
+fn explain_columns(f: crate::explain::Format) -> Vec<OutputColumn> {
+    let ty = if f == crate::explain::Format::Json { DataType::Json } else { DataType::Text };
+    vec![OutputColumn { name: "QUERY PLAN".into(), ty, table_oid: None, attnum: None }]
+}
+
+fn explain_result(lines: Vec<String>, f: crate::explain::Format) -> ExecResult {
+    ExecResult {
+        columns: Some(explain_columns(f)),
+        rows: lines.into_iter().map(|l| vec![Datum::Text(l)]).collect(),
+        tag: "EXPLAIN".into(),
+        notices: vec![],
+        txn_event: None,
+        copy: None,
+    }
+}
+
 fn insert_targets(t: &Table, cols: &[String]) -> PgResult<Vec<usize>> {
     if cols.is_empty() {
         return Ok((0..t.columns.len()).collect());
@@ -2329,7 +2491,7 @@ fn insert(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, i
         }
         InsertSource::Select(s) => {
             let mut b = Binder::new(cat, info, param_types);
-            let q = b.bind_select(s)?;
+            let q = b.bind_insert_select(s)?;
             if q.columns.len() > targets.len() {
                 return pg_err!(code::SYNTAX_ERROR, "INSERT has more expressions than target columns");
             }
@@ -2412,7 +2574,7 @@ fn matching_rows(
     b.push_table_scope(t, alias);
     b.set_expr_kind("WHERE");
     let q = b.bind_bool(w, "WHERE")?;
-    let q = optimizer::expr(q, cat, ps);
+    let q = optimizer::scan_qual(q, cat, ps);
     let src = TxnRows { storage, txn, catalog: cat };
     let ctx = ExecCtx::new(cat, &src, params, info);
     // UPDATE/DELETE ... WHERE <indexed columns>: visit only the matching key ranges

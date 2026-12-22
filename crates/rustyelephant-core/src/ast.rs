@@ -71,11 +71,16 @@ pub enum Statement {
     Show { name: String },
     /// CHECKPOINT
     Checkpoint,
-    /// EXPLAIN statement
-    Explain(Box<Statement>),
+    /// VACUUM and ANALYZE: (table, columns, location)
+    Vacuum { vacuum: bool, rels: Vec<(String, Vec<String>, Loc)> },
+    /// EXPLAIN [(options)] statement
+    Explain { options: Vec<ExplainOption>, stmt: Box<Statement> },
     /// DEALLOCATE [PREPARE] name|ALL, DISCARD ALL|PLANS|...: accepted (tag only)
     Utility { tag: String },
 }
+
+/// an option of EXPLAIN: name, value, location
+pub type ExplainOption = (String, Option<String>, Loc);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectStmt {
@@ -260,8 +265,8 @@ pub enum SetOp {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SelectItem {
-    /// `*` or `t.*`
-    Star(Option<String>),
+    /// `*` or `t.*`, and where it starts and ends (TABLE t: the keyword)
+    Star(Option<String>, (Loc, Loc)),
     Expr { expr: Expr, alias: Option<String> },
 }
 

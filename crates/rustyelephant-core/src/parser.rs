@@ -536,10 +536,85 @@ impl<'a> Parser<'a> {
                 }
                 "explain" => {
                     self.next();
-                    if self.is_kw("analyze") || self.is_kw("verbose") || self.peek() == &Token::LParen {
-                        return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "EXPLAIN options are not implemented yet"));
+                    let mut options = Vec::new();
+                    // EXPLAIN (SELECT ...) has no options
+                    let query = self.peek() == &Token::LParen && (["select", "values", "with", "table"].iter().any(|k| self.is_kw_at(1, k)) || self.peek_at(1) == &Token::LParen);
+                    if !query && self.eat(&Token::LParen) {
+                        // utility_option_list
+                        loop {
+                            let loc = self.loc();
+                            let name = self.label()?.to_lowercase();
+                            let name = if name == "analyse" { "analyze".to_string() } else { name };
+                            let value = match self.peek().clone() {
+                                Token::Comma | Token::RParen => None,
+                                Token::Word(s) | Token::QuotedIdent(s) | Token::String(s) | Token::Integer(s) | Token::Float(s) => {
+                                    self.next();
+                                    Some(s)
+                                }
+                                _ => return Err(self.syntax_error()),
+                            };
+                            options.push((name, value, loc));
+                            if !self.eat(&Token::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect(&Token::RParen)?;
+                    } else {
+                        let loc = self.loc();
+                        if self.eat_kw("analyze") || self.eat_kw("analyse") {
+                            options.push(("analyze".into(), None, loc));
+                        }
+                        let loc = self.loc();
+                        if self.eat_kw("verbose") {
+                            options.push(("verbose".into(), None, loc));
+                        }
                     }
-                    Ok(Statement::Explain(Box::new(self.statement()?)))
+                    Ok(Statement::Explain { options, stmt: Box::new(self.statement()?) })
+                }
+                "vacuum" | "analyze" | "analyse" => {
+                    let vacuum = self.is_kw("vacuum");
+                    let what = if vacuum { "VACUUM" } else { "ANALYZE" };
+                    self.next();
+                    if self.eat(&Token::LParen) {
+                        // utility_option_list
+                        let known: &[&str] = if vacuum {
+                            &["full", "freeze", "verbose", "analyze", "analyse", "disable_page_skipping", "skip_locked", "index_cleanup", "process_main", "process_toast", "truncate", "parallel", "skip_database_stats", "only_database_stats", "buffer_usage_limit"]
+                        } else {
+                            &["verbose", "skip_locked", "buffer_usage_limit"]
+                        };
+                        loop {
+                            let loc = self.loc();
+                            let name = self.label()?;
+                            if !known.contains(&name.as_str()) {
+                                return Err(crate::analyze::errpos(PgError::new(code::SYNTAX_ERROR, format!("unrecognized {what} option \"{name}\"")), loc.get()));
+                            }
+                            if !matches!(self.peek(), Token::Comma | Token::RParen) {
+                                self.next();
+                            }
+                            if !self.eat(&Token::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect(&Token::RParen)?;
+                    } else if vacuum {
+                        for k in ["full", "freeze", "verbose", "analyze"] {
+                            self.eat_kw(k);
+                        }
+                    } else {
+                        self.eat_kw("verbose");
+                    }
+                    let mut rels = Vec::new();
+                    while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
+                        self.eat_kw("only");
+                        let loc = self.loc();
+                        let name = self.qualified_name()?;
+                        let cols = if self.peek() == &Token::LParen { self.paren_ident_list()? } else { vec![] };
+                        rels.push((name, cols, loc));
+                        if !self.eat(&Token::Comma) {
+                            break;
+                        }
+                    }
+                    Ok(Statement::Vacuum { vacuum, rels })
                 }
                 "checkpoint" => {
                     self.next();
@@ -2076,13 +2151,14 @@ impl<'a> Parser<'a> {
             self.expect(&Token::RParen)?;
             return Ok(s);
         }
+        let table_at = (self.loc(), Loc(self.loc().0 + 5));
         if self.eat_kw("table") {
             // TABLE relation_expr: SELECT * FROM relation_expr
             self.eat_kw("only");
             let at = self.loc();
             let name = self.qualified_name()?;
             let mut s = empty_select();
-            s.targets = vec![SelectItem::Star(None)];
+            s.targets = vec![SelectItem::Star(None, table_at)];
             s.from = vec![FromItem::Table { name, alias: None, col_aliases: vec![], loc: at }];
             return Ok(s);
         }
@@ -2603,15 +2679,17 @@ impl<'a> Parser<'a> {
     }
 
     fn target(&mut self) -> PgResult<SelectItem> {
+        let start = self.loc();
         if self.eat_op("*") {
-            return Ok(SelectItem::Star(None));
+            return Ok(SelectItem::Star(None, (start, Loc(start.0 + 1))));
         }
         // t.*
         if self.at_ident() && self.peek_at(1) == &Token::Dot && matches!(self.peek_at(2), Token::Op(o) if o == "*") {
             let t = self.ident()?;
             self.next();
+            let end = Loc(self.loc().0 + 1);
             self.next();
-            return Ok(SelectItem::Star(Some(t)));
+            return Ok(SelectItem::Star(Some(t), (start, end)));
         }
         let expr = self.expr()?;
         // target_el: a_expr AS ColLabel | a_expr BareColLabel | a_expr
@@ -3670,7 +3748,7 @@ fn chain_set_op(left: SelectStmt, op: SetOp, all: bool, right: SelectStmt) -> Se
     } else {
         // left is itself a set-op result: treat it as a subquery
         let mut wrapper = empty_select();
-        wrapper.targets = vec![SelectItem::Star(None)];
+        wrapper.targets = vec![SelectItem::Star(None, (Loc::NONE, Loc::NONE))];
         wrapper.from = vec![FromItem::Subquery { query: Box::new(left), alias: "*SELECT*".into(), col_aliases: vec![] }];
         wrapper.set_op = Some((op, all, Box::new(right)));
         wrapper

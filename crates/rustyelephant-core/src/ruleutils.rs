@@ -36,6 +36,14 @@ pub fn deparse_expression_cols(n: &Node, pretty_flags: u32, showimplicit: bool, 
     c.buf
 }
 
+/// deparse_expression() for EXPLAIN: Vars index `vars` (reference name,
+/// column name), and those of level 1 are always qualified
+pub fn deparse_for_explain(n: &Node, vars: &[(String, String)], qualify: bool) -> String {
+    let mut c = Ctx { levels: vec![vars.to_vec()], varprefix: qualify, explain: true, ..Default::default() };
+    c.rule_expr(n, false);
+    c.buf
+}
+
 /// get_query_def() of an analyzed view query (viewdef.rs), with
 /// wrapColumn WRAP_COLUMN_DEFAULT (0); `qualify`: relations of schema
 /// public are not on the search path
@@ -58,6 +66,7 @@ struct Ctx {
     varprefix: bool,
     subs: std::rc::Rc<Vec<DQuery>>,
     qualify: bool,
+    explain: bool,
 }
 
 const PRETTYINDENT_JOIN: i32 = 4;
@@ -274,6 +283,43 @@ impl Ctx {
             // get_parameter(); Vars need the range table, which deparsing a
             // column default never has
             Node::Param { index, .. } => self.buf.push_str(&format!("${}", index + 1)),
+            Node::Var { index, levels_up, .. } if self.explain => {
+                let saved = self.varprefix;
+                self.varprefix |= *levels_up > 0;
+                self.variable(*index, 0);
+                self.varprefix = saved;
+            }
+            Node::Raw(s, _) => self.buf.push_str(s),
+            // get_special_variable()
+            Node::Below(x) => {
+                self.buf.push('(');
+                self.rule_expr(x, true);
+                self.buf.push(')');
+            }
+            Node::Any(x) => {
+                self.buf.push_str("(ANY ");
+                self.rule_expr(x, showimplicit);
+                self.buf.push(')');
+            }
+            Node::Call { name, args } => {
+                self.buf.push_str(&format!("{}(", quote_identifier(name)));
+                self.rule_list(args, true);
+                self.buf.push(')');
+            }
+            Node::Over { name, args, filter, window, .. } => {
+                self.buf.push_str(&format!("{}(", quote_identifier(name)));
+                if args.is_empty() && name == "count" {
+                    self.buf.push('*');
+                }
+                self.rule_list(args, true);
+                self.buf.push(')');
+                if let Some(f) = filter {
+                    self.buf.push_str(" FILTER (WHERE ");
+                    self.rule_expr(f, false);
+                    self.buf.push(')');
+                }
+                self.buf.push_str(&format!(" OVER {}", quote_identifier(window)));
+            }
             Node::Var { index, levels_up, .. } if !self.levels.is_empty() => {
                 self.variable(*index, *levels_up);
             }
@@ -284,7 +330,16 @@ impl Ctx {
             Node::SubLink { kind, test, query, .. } if crate::viewdef::sublink_id(query).is_some() => {
                 self.sublink_expr(node, *kind, test.as_deref(), crate::viewdef::sublink_id(query).unwrap());
             }
-            Node::Bound { .. } | Node::SubLink { .. } | Node::RowCompare { .. } => self.buf.push_str("?"),
+            Node::RowCompare { op, eqs, .. } => {
+                // each pair of operands is that of its = operator
+                let side = |k: usize| -> Vec<Node> { eqs.iter().filter_map(|e| if let Node::OpExpr { args, .. } = e { args.get(k).cloned() } else { None }).collect() };
+                self.buf.push_str("(ROW(");
+                self.rule_list(&side(0), true);
+                self.buf.push_str(&format!(") {op} ROW("));
+                self.rule_list(&side(1), true);
+                self.buf.push_str("))");
+            }
+            Node::Bound { .. } | Node::SubLink { .. } => self.buf.push_str("?"),
             // get_windowfunc_expr()
             Node::WindowFunc { name, args, .. } => {
                 self.buf.push_str(name);

@@ -125,6 +125,84 @@ pub enum Node {
     /// An expression the binder built itself (aggregates, sublinks, and the
     /// other forms parse_expr.rs does not transform yet)
     Bound { expr: crate::plan::BExpr, ty: DataType },
+    /// EXPLAIN only: text such as (InitPlan expr_1).col1
+    Raw(String, DataType),
+    /// EXPLAIN only: an expression the plan node below has computed
+    Below(Box<Node>),
+    /// EXPLAIN only: (ANY test), the test naming the subplan
+    Any(Box<Node>),
+    /// EXPLAIN only: a call whose function is known by name
+    Call { name: String, args: Vec<Node> },
+    /// EXPLAIN only: a window function over a window with a name
+    Over { name: String, args: Vec<Node>, filter: Option<Box<Node>>, window: String, ty: DataType },
+}
+
+impl Node {
+    pub fn call(name: String, args: Vec<Node>) -> Node {
+        Node::Call { name, args }
+    }
+
+    /// Rebuild the tree from the top down: where `f` returns a node, it
+    /// takes the place of the one given
+    pub fn map(self, f: &mut dyn FnMut(&Node) -> Option<Node>) -> Node {
+        if let Some(n) = f(&self) {
+            return n;
+        }
+        fn one(b: Box<Node>, f: &mut dyn FnMut(&Node) -> Option<Node>) -> Box<Node> {
+            Box::new(b.map(f))
+        }
+        fn all(v: Vec<Node>, f: &mut dyn FnMut(&Node) -> Option<Node>) -> Vec<Node> {
+            v.into_iter().map(|n| n.map(f)).collect()
+        }
+        match self {
+            n @ (Node::Const { .. } | Node::CaseTestExpr { .. } | Node::SqlValueFunction { .. } | Node::Var { .. } | Node::Param { .. } | Node::Bound { .. } | Node::Raw(..)) => n,
+            Node::FuncExpr { funcid, ret, variadic, format, args } => Node::FuncExpr { funcid, ret, variadic, format, args: all(args, f) },
+            Node::OpExpr { opno, ret, args } => Node::OpExpr { opno, ret, args: all(args, f) },
+            Node::DistinctExpr { opno, args } => Node::DistinctExpr { opno, args: all(args, f) },
+            Node::NullIfExpr { opno, ret, args } => Node::NullIfExpr { opno, ret, args: all(args, f) },
+            Node::ScalarArrayOpExpr { opno, use_or, args } => Node::ScalarArrayOpExpr { opno, use_or, args: all(args, f) },
+            Node::BoolExpr { op, args } => Node::BoolExpr { op, args: all(args, f) },
+            Node::RelabelType { arg, ty, typmod, format } => Node::RelabelType { arg: one(arg, f), ty, typmod, format },
+            Node::CoerceViaIO { arg, ty, format } => Node::CoerceViaIO { arg: one(arg, f), ty, format },
+            Node::ArrayCoerceExpr { arg, elem, ty, typmod, format } => Node::ArrayCoerceExpr { arg: one(arg, f), elem, ty, typmod, format },
+            Node::CollateExpr { arg, collation } => Node::CollateExpr { arg: one(arg, f), collation },
+            Node::CaseExpr { ty, arg, whens, defresult } => Node::CaseExpr {
+                ty,
+                arg: arg.map(|a| one(a, f)),
+                whens: whens.into_iter().map(|(a, b)| (a.map(f), b.map(f))).collect(),
+                defresult: one(defresult, f),
+            },
+            Node::ArrayExpr { array_ty, elem_ty, elements, multidims } => Node::ArrayExpr { array_ty, elem_ty, elements: all(elements, f), multidims },
+            Node::CoalesceExpr { ty, args } => Node::CoalesceExpr { ty, args: all(args, f) },
+            Node::MinMaxExpr { ty, op, args } => Node::MinMaxExpr { ty, op, args: all(args, f) },
+            Node::NullTest { arg, is_null } => Node::NullTest { arg: one(arg, f), is_null },
+            Node::BooleanTest { arg, kind } => Node::BooleanTest { arg: one(arg, f), kind },
+            Node::SubscriptingRef { container, index, ty } => Node::SubscriptingRef { container: one(container, f), index: one(index, f), ty },
+            // an IN's operand belongs to the sublink; op ANY (subquery) is
+            // its test over ARRAY(subquery)
+            Node::SubLink { kind: crate::plan::SubLinkKind::Quantified, test: Some(t), .. } => t.map(f),
+            n @ Node::SubLink { .. } => n,
+            Node::Aggref { aggfnoid, name, args, order, distinct, filter, declared, ret } => Node::Aggref {
+                aggfnoid,
+                name,
+                args: all(args, f),
+                order: order.into_iter().map(|(n, d, l)| (n.map(f), d, l)).collect(),
+                distinct,
+                filter: filter.map(|x| one(x, f)),
+                declared,
+                ret,
+            },
+            Node::WindowFunc { winfnoid, name, args, filter, winref, winagg, ignore_nulls, declared, ret } => {
+                Node::WindowFunc { winfnoid, name, args: all(args, f), filter: filter.map(|x| one(x, f)), winref, winagg, ignore_nulls, declared, ret }
+            }
+            Node::RowExpr { args, explicit, names, nullable } => Node::RowExpr { args: all(args, f), explicit, names, nullable },
+            Node::RowCompare { op, eqs, ops } => Node::RowCompare { op, eqs: all(eqs, f), ops: all(ops, f) },
+            Node::Below(x) => Node::Below(one(x, f)),
+            Node::Any(x) => Node::Any(one(x, f)),
+            Node::Call { name, args } => Node::Call { name, args: all(args, f) },
+            Node::Over { name, args, filter, window, ty } => Node::Over { name, args: all(args, f), filter: filter.map(|x| one(x, f)), window, ty },
+        }
+    }
 }
 
 /// exprType()
@@ -141,6 +219,10 @@ pub fn expr_type(n: &Node) -> u32 {
         | Node::SqlValueFunction { ty, .. } => *ty,
         Node::FuncExpr { ret, .. } | Node::OpExpr { ret, .. } | Node::NullIfExpr { ret, .. } => *ret,
         Node::RowExpr { .. } => 2249,
+        Node::Raw(_, ty) | Node::Over { ty, .. } => ty.oid(),
+        Node::Below(x) => expr_type(x),
+        Node::Any(_) => pgcat::BOOLOID,
+        Node::Call { .. } => 0,
         Node::Aggref { ret, .. } | Node::WindowFunc { ret, .. } => *ret,
         Node::DistinctExpr { .. } | Node::ScalarArrayOpExpr { .. } | Node::BoolExpr { .. } | Node::NullTest { .. } | Node::BooleanTest { .. } | Node::RowCompare { .. } => {
             pgcat::BOOLOID

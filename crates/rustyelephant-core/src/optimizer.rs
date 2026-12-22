@@ -16,7 +16,7 @@
 
 use crate::catalog::{Catalog, Table};
 use crate::plan::*;
-use crate::types::DataType;
+use crate::types::{DataType, Datum};
 
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -39,9 +39,10 @@ fn bx(p: Plan, cat: &Catalog, s: &Settings) -> Box<Plan> {
 }
 
 pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
+    let p = if s.index_scans { move_quals(p) } else { p };
     // children (and subqueries inside expressions) first
     let p = match p {
-        Plan::SubqueryScan { query } => Plan::SubqueryScan { query: Box::new(optimize_query(*query, cat, s)) },
+        Plan::SubqueryScan { query, rel } => Plan::SubqueryScan { query: Box::new(optimize_query(*query, cat, s)), rel },
         Plan::NestLoop { join, left, right, qual, left_width, right_width } => Plan::NestLoop {
             join,
             left: bx(*left, cat, s),
@@ -52,12 +53,21 @@ pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
         },
         Plan::Filter { input, qual } => {
             let input = bx(*input, cat, s);
-            let qual = expr(qual, cat, s);
+            let qual = expr(if s.index_scans { simplify_qual(qual) } else { qual }, cat, s);
             // gating quals: those that do not depend on the input's rows
             let once = |c: &BExpr| s.index_scans && !matches!(c, BExpr::Const(_)) && !crate::analyze::reads_row(c) && !has_volatile(c);
-            let (gate, rest): (Vec<&BExpr>, Vec<&BExpr>) = conjuncts(&qual).into_iter().partition(|c| once(c));
-            let and_all = |v: Vec<&BExpr>| v.into_iter().cloned().reduce(|a, b| BExpr::And(Box::new(a), Box::new(b)));
-            match (and_all(gate), and_all(rest)) {
+            // a condition that is never true: no rows, whatever the others say
+            if s.index_scans && conjuncts(&qual).iter().any(|c| matches!(c, BExpr::Const(Datum::Null | Datum::Bool(false)))) {
+                return Plan::OneTimeFilter { input, qual: BExpr::Const(Datum::Bool(false)) };
+            }
+            let (gate, rest): (Vec<&BExpr>, Vec<&BExpr>) = conjuncts(&qual).into_iter().filter(|c| **c != BExpr::Const(Datum::Bool(true))).partition(|c| once(c));
+            if gate.is_empty() && rest.is_empty() {
+                return *input;
+            }
+            let dropped = gate.len() + rest.len() < conjuncts(&qual).len();
+            let all = |v: Vec<&BExpr>| and_all(v.into_iter().cloned().collect());
+            match (all(gate), all(rest)) {
+                (None, Some(q)) if dropped => Plan::Filter { input, qual: q },
                 (None, _) => Plan::Filter { input, qual },
                 (Some(g), None) => return Plan::OneTimeFilter { input, qual: g },
                 (Some(g), Some(q)) => {
@@ -83,7 +93,22 @@ pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
         Plan::Project { input, exprs } => {
             Plan::Project { input: bx(*input, cat, s), exprs: exprs.into_iter().map(|e| expr(e, cat, s)).collect() }
         }
-        Plan::WindowAgg { input, windows, funcs } => Plan::WindowAgg { input: bx(*input, cat, s), windows, funcs },
+        Plan::WindowAgg { input, mut windows, funcs } => {
+            // optimize_window_clauses(): the ranking functions do not look
+            // at the frame, so it can be the cheapest one
+            for (i, w) in windows.iter_mut().enumerate() {
+                let ranking = |k: &WinKind| matches!(k, WinKind::RowNumber | WinKind::Rank | WinKind::DenseRank | WinKind::PercentRank | WinKind::CumeDist | WinKind::Ntile);
+                if funcs.iter().filter(|f| f.winref == i).all(|f| ranking(&f.kind)) {
+                    w.frame = WindowFrame {
+                        mode: crate::ast::FrameMode::Rows,
+                        start: FrameBoundSpec::UnboundedPreceding,
+                        end: FrameBoundSpec::CurrentRow,
+                        exclude: crate::ast::FrameExclude::NoOthers,
+                    };
+                }
+            }
+            Plan::WindowAgg { input: bx(*input, cat, s), windows, funcs }
+        }
         Plan::Unique { input, width } => Plan::Unique { input: bx(*input, cat, s), width },
         Plan::DistinctOn { input, keys } => Plan::DistinctOn { input: bx(*input, cat, s), keys },
         Plan::Sort { input, keys } => Plan::Sort {
@@ -112,10 +137,11 @@ pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
             index_join(p, cat)
         }
         Plan::Filter { input, qual } => {
-            if let Plan::SeqScan { table } = &*input {
+            let qual = order_quals(qual, !matches!(*input, Plan::Agg { .. }));
+            if let Plan::SeqScan { table, rel } = &*input {
                 if let Some(t) = cat.tables.get(table) {
                     if let Some(ch) = best_index(t, &qual, 0) {
-                        return Plan::Filter { input: Box::new(Plan::IndexScan { table: table.clone(), index: ch.index, ranges: ch.ranges }), qual };
+                        return Plan::Filter { input: Box::new(Plan::IndexScan { table: table.clone(), index: ch.index, ranges: ch.ranges, rel: rel.clone() }), qual };
                     }
                 }
             }
@@ -178,6 +204,219 @@ pub fn expr(e: BExpr, cat: &Catalog, s: &Settings) -> BExpr {
         BExpr::Regex { expr: x, pattern, case_insensitive, negated } => BExpr::Regex { expr: r(x), pattern: r(pattern), case_insensitive, negated },
         other => other,
     }
+}
+
+fn and_all(v: Vec<BExpr>) -> Option<BExpr> {
+    v.into_iter().reduce(|a, b| BExpr::And(Box::new(a), Box::new(b)))
+}
+
+fn filter(input: Plan, quals: Vec<BExpr>) -> Plan {
+    match and_all(quals) {
+        Some(qual) => Plan::Filter { input: Box::new(input), qual },
+        None => input,
+    }
+}
+
+/// Merge a condition with the one below it, or move it into the subquery
+/// it reads
+fn move_quals(p: Plan) -> Plan {
+    let Plan::Filter { input, qual } = p else { return p };
+    match *input {
+        Plan::Filter { input, qual: first } => move_quals(Plan::Filter { input, qual: BExpr::And(Box::new(first), Box::new(qual)) }),
+        Plan::SubqueryScan { query, rel } => {
+            // subquery_is_pushdown_safe(), qual_is_pushdown_safe()
+            let (safe, rest): (Vec<BExpr>, Vec<BExpr>) = conjuncts(&qual).into_iter().cloned().partition(|c| !has_sublink(c) && !has_volatile(c));
+            // one query level down
+            let safe = safe
+                .into_iter()
+                .map(|c| {
+                    c.transform(&mut |e| match e {
+                        BExpr::OuterColumn { levels_up, index } => Some(BExpr::OuterColumn { levels_up: levels_up + 1, index: *index }),
+                        _ => None,
+                    })
+                })
+                .collect();
+            let (plan, left) = push_into(query.plan, safe);
+            let left = left.into_iter().map(|c| {
+                c.transform(&mut |e| match e {
+                    BExpr::OuterColumn { levels_up, index } => Some(BExpr::OuterColumn { levels_up: levels_up - 1, index: *index }),
+                    _ => None,
+                })
+            });
+            let quals = left.chain(rest).collect();
+            filter(Plan::SubqueryScan { query: Box::new(Query { plan, columns: query.columns }), rel }, quals)
+        }
+        input => Plan::Filter { input: Box::new(input), qual },
+    }
+}
+
+/// subquery_push_qual(): conditions on a query's output columns, moved
+/// down as far as its result stays the same; also those that cannot be
+fn push_into(p: Plan, quals: Vec<BExpr>) -> (Plan, Vec<BExpr>) {
+    if quals.is_empty() {
+        return (p, quals);
+    }
+    match p {
+        Plan::Sort { input, keys } => {
+            let (input, left) = push_into(*input, quals);
+            (Plan::Sort { input: Box::new(input), keys }, left)
+        }
+        Plan::Trim { input, width } => {
+            let (input, left) = push_into(*input, quals);
+            (Plan::Trim { input: Box::new(input), width }, left)
+        }
+        // DISTINCT: any of the equal rows will do
+        Plan::Unique { input, width } => {
+            let (input, left) = push_into(*input, quals);
+            (Plan::Unique { input: Box::new(input), width }, left)
+        }
+        Plan::SetOp { op, all, left, right } => {
+            let arm = |p: Plan| {
+                let (p, left) = push_into(p, quals.clone());
+                filter(p, left)
+            };
+            (Plan::SetOp { op, all, left: Box::new(arm(*left)), right: Box::new(arm(*right)) }, vec![])
+        }
+        Plan::Project { input, exprs } if !matches!(*input, Plan::WindowAgg { .. }) && !exprs.iter().any(|e| matches!(e, BExpr::SrfCall { .. })) => {
+            let ok = |c: &BExpr| c.columns_used().is_some_and(|v| v.iter().all(|&i| exprs.get(i).is_some_and(|e| !has_volatile(e) && !has_sublink(e))));
+            let (down, left): (Vec<BExpr>, Vec<BExpr>) = quals.into_iter().partition(ok);
+            let down = down
+                .into_iter()
+                .map(|c| {
+                    c.transform(&mut |e| match e {
+                        BExpr::Column(i) => Some(exprs[*i].clone()),
+                        _ => None,
+                    })
+                })
+                .collect();
+            let input = push_rows(*input, down);
+            (Plan::Project { input: Box::new(input), exprs }, left)
+        }
+        p => (p, quals),
+    }
+}
+
+/// Conditions on the rows a select list is computed from. Those on the
+/// GROUP BY columns alone choose groups, and can choose their rows instead
+fn push_rows(input: Plan, quals: Vec<BExpr>) -> Plan {
+    match input {
+        Plan::Agg { input, group_keys, aggs } => {
+            let on_keys = |c: &BExpr| c.columns_used().is_some_and(|v| !v.is_empty() && v.iter().all(|&i| i < group_keys.len() && !has_volatile(&group_keys[i]) && !has_sublink(&group_keys[i])));
+            let (down, stay): (Vec<BExpr>, Vec<BExpr>) = quals.into_iter().partition(on_keys);
+            let down = down
+                .into_iter()
+                .map(|c| {
+                    c.transform(&mut |e| match e {
+                        BExpr::Column(i) => Some(group_keys[*i].clone()),
+                        _ => None,
+                    })
+                })
+                .collect();
+            filter(Plan::Agg { input: Box::new(filter(*input, down)), group_keys, aggs }, stay)
+        }
+        Plan::Filter { input, qual } if matches!(*input, Plan::Agg { .. }) => {
+            let input = push_rows(*input, quals);
+            match input {
+                Plan::Filter { input, qual: more } => Plan::Filter { input, qual: BExpr::And(Box::new(qual), Box::new(more)) },
+                input => Plan::Filter { input: Box::new(input), qual },
+            }
+        }
+        input => filter(input, quals),
+    }
+}
+
+/// canonicalize_qual() and simplify_boolean...: NOT goes down to the
+/// comparisons, and a condition that must be true needs no IS TRUE
+fn simplify_qual(e: BExpr) -> BExpr {
+    match e {
+        BExpr::And(a, b) => BExpr::And(Box::new(simplify_qual(*a)), Box::new(simplify_qual(*b))),
+        BExpr::Or(a, b) => BExpr::Or(Box::new(simplify_qual(*a)), Box::new(simplify_qual(*b))),
+        BExpr::IsBool { expr, value: Some(true), negated: false } => simplify_qual(*expr),
+        BExpr::Not(x) => negate(*x),
+        e => e,
+    }
+}
+
+/// negate_clause()
+fn negate(e: BExpr) -> BExpr {
+    let b = Box::new;
+    match e {
+        BExpr::Not(x) => *x,
+        BExpr::And(x, y) => BExpr::Or(b(negate(*x)), b(negate(*y))),
+        BExpr::Or(x, y) => BExpr::And(b(negate(*x)), b(negate(*y))),
+        BExpr::Cmp { op, left, right } => {
+            let op = match op {
+                CmpOp::Eq => CmpOp::Ne,
+                CmpOp::Ne => CmpOp::Eq,
+                CmpOp::Lt => CmpOp::Ge,
+                CmpOp::Le => CmpOp::Gt,
+                CmpOp::Gt => CmpOp::Le,
+                CmpOp::Ge => CmpOp::Lt,
+            };
+            BExpr::Cmp { op, left, right }
+        }
+        BExpr::IsNull { expr, negated } => BExpr::IsNull { expr, negated: !negated },
+        BExpr::InList { expr, list, negated } => BExpr::InList { expr, list, negated: !negated },
+        BExpr::Like { expr, pattern, case_insensitive, negated } => BExpr::Like { expr, pattern, case_insensitive, negated: !negated },
+        e => BExpr::Not(b(e)),
+    }
+}
+
+/// order_qual_clauses(): the cheap conditions first, otherwise as written.
+/// `equal_last`: comparisons of a column with a constant come after the
+/// others of the same cost, as those made from equivalence classes do
+pub fn order_quals(qual: BExpr, equal_last: bool) -> BExpr {
+    let quals = conjuncts(&qual);
+    if quals.len() < 2 {
+        return qual;
+    }
+    let late = |c: &BExpr| match c {
+        BExpr::Cmp { op: CmpOp::Eq, left, right } if equal_last && !has_volatile(c) => (is_const(left) || is_const(right)) && !(is_const(left) && is_const(right)),
+        _ => false,
+    };
+    let (last, first): (Vec<&BExpr>, Vec<&BExpr>) = quals.into_iter().partition(|c| late(c));
+    let mut all: Vec<(u32, BExpr)> = first.into_iter().chain(last).map(|c| (eval_cost(c), c.clone())).collect();
+    all.sort_by_key(|c| c.0);
+    and_all(all.into_iter().map(|c| c.1).collect()).expect("there are several")
+}
+
+/// cost_qual_eval(), in halves of cpu_operator_cost
+fn eval_cost(e: &BExpr) -> u32 {
+    let mut cost = 0u32;
+    e.transform(&mut |x| {
+        let textual = |t: &DataType| matches!(t, DataType::Text | DataType::Varchar(_) | DataType::Name | DataType::Char(_) | DataType::Unknown);
+        cost = cost.saturating_add(match x {
+            BExpr::Arith { .. } | BExpr::Neg { .. } | BExpr::Cmp { .. } | BExpr::Concat(..) | BExpr::Like { .. } | BExpr::Regex { .. } | BExpr::IsDistinct { .. } => 2,
+            BExpr::Func { func: ScalarFunc::Coalesce, .. } => 0,
+            BExpr::Func { .. } | BExpr::Cat { .. } | BExpr::JsonConv { .. } => 2,
+            BExpr::Cast { from, to, .. } if (textual(from) && textual(to)) || from.oid() == to.oid() => 0,
+            BExpr::Cast { expr, .. } if matches!(**expr, BExpr::Const(_)) => 0,
+            BExpr::Cast { from, to, .. } if textual(from) || textual(to) => 4,
+            BExpr::Cast { from, to, explicit: false, .. } if from.is_integer() && to.is_integer() => 0,
+            BExpr::Cast { .. } => 2,
+            BExpr::InList { list, .. } => if list.len() < 9 { list.len() as u32 } else { 4 },
+            BExpr::ScalarArrayOp { right, .. } => match &**right {
+                BExpr::Const(Datum::Array(a)) => a.items.len() as u32,
+                BExpr::ArrayCons { items, .. } => items.len() as u32,
+                _ => 10,
+            },
+            BExpr::RowCompare { ops, .. } => 2 * ops.len() as u32,
+            BExpr::SubLink { kind, plan, .. } => match (kind, crate::analyze::is_correlated(plan)) {
+                (SubLinkKind::Any | SubLinkKind::HashExists, false) => 2,
+                (_, false) => 0,
+                _ => 100_000,
+            },
+            _ => 0,
+        });
+        // the eqs of a row comparison repeat its operands
+        matches!(x, BExpr::RowCompare { .. }).then(|| x.clone())
+    });
+    cost
+}
+
+/// The condition of an UPDATE's or DELETE's scan, as a query would have it
+pub fn scan_qual(e: BExpr, cat: &Catalog, s: &Settings) -> BExpr {
+    if s.index_scans { order_quals(expr(simplify_qual(e), cat, s), true) } else { expr(e, cat, s) }
 }
 
 /// convert_EXISTS_to_ANY(): EXISTS (SELECT ... FROM t WHERE t.a = outer.x
@@ -269,7 +508,6 @@ fn push_down(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
     if lq.is_empty() && rq.is_empty() {
         return Plan::NestLoop { join: JoinType::Inner, left, right, qual: Some(qual), left_width, right_width };
     }
-    let and_all = |v: Vec<BExpr>| v.into_iter().reduce(|a, b| BExpr::And(Box::new(a), Box::new(b)));
     let left = match and_all(lq) {
         Some(q) => Box::new(optimize(Plan::Filter { input: left, qual: q }, cat, s)),
         None => left,
@@ -329,7 +567,7 @@ fn is_const(e: &BExpr) -> bool {
 
 /// A column reference usable as an index key: the column itself, or a cast
 /// that preserves btree ordering (integer widening, varchar -> text).
-fn key_column(e: &BExpr) -> Option<usize> {
+pub fn key_column(e: &BExpr) -> Option<usize> {
     match e {
         BExpr::Column(i) => Some(*i),
         BExpr::Cast { expr, from, to, .. } => {
@@ -342,7 +580,7 @@ fn key_column(e: &BExpr) -> Option<usize> {
 }
 
 /// (column, op, constant), with the operator flipped when the column is on the right.
-fn column_condition(c: &BExpr) -> Option<(usize, CmpOp, &BExpr)> {
+pub fn column_condition(c: &BExpr) -> Option<(usize, CmpOp, &BExpr)> {
     let BExpr::Cmp { op, left, right } = c else { return None };
     if let Some(col) = key_column(left) {
         if is_const(right) {
@@ -471,7 +709,7 @@ fn ranges_for_columns(cols: &[usize], conds: &[&BExpr], offset: usize) -> Option
 fn index_join(p: Plan, cat: &Catalog) -> Plan {
     let Plan::NestLoop { join, left, right, qual, left_width, right_width } = p else { return p };
     let usable = matches!(join, JoinType::Inner | JoinType::Left);
-    if let (true, Plan::SeqScan { table }, Some(q)) = (usable, &*right, &qual) {
+    if let (true, Plan::SeqScan { table, rel }, Some(q)) = (usable, &*right, &qual) {
         if let Some(t) = cat.tables.get(table) {
             let conds = conjuncts(q);
             let mut best: Option<((bool, usize, bool), String, Vec<BExpr>)> = None;
@@ -504,7 +742,7 @@ fn index_join(p: Plan, cat: &Catalog) -> Plan {
                 }
             }
             if let Some((_, index, keys)) = best {
-                return Plan::IndexNestLoop { join, left, table: table.clone(), index, keys: vec![keys], qual, left_width, right_width };
+                return Plan::IndexNestLoop { join, left, table: table.clone(), index, keys: vec![keys], qual, left_width, right_width, rel: rel.clone() };
             }
             // a = outer.x OR a = outer.y OR ...: a lookup for each
             for (index, cols, _) in candidate_indexes(t) {
@@ -530,7 +768,7 @@ fn index_join(p: Plan, cat: &Catalog) -> Plan {
                         .collect::<Option<Vec<_>>>()
                 });
                 if let Some(keys) = keys {
-                    return Plan::IndexNestLoop { join, left, table: table.clone(), index, keys, qual, left_width, right_width };
+                    return Plan::IndexNestLoop { join, left, table: table.clone(), index, keys, qual, left_width, right_width, rel: rel.clone() };
                 }
             }
         }
@@ -548,121 +786,5 @@ fn refs_only_left(e: &BExpr, left_width: usize) -> bool {
         BExpr::Arith { left, right, .. } | BExpr::Concat(left, right) => refs_only_left(left, left_width) && refs_only_left(right, left_width),
         BExpr::Func { func, args, .. } => !volatile(*func) && args.iter().all(|a| refs_only_left(a, left_width)),
         _ => false,
-    }
-}
-
-// ----------------------------------------------------------------------
-// EXPLAIN (node structure only; no costs yet)
-// ----------------------------------------------------------------------
-
-pub fn explain(p: &Plan) -> Vec<String> {
-    let mut out = Vec::new();
-    walk(p, 0, &mut out);
-    out
-}
-
-fn line(out: &mut Vec<String>, depth: usize, s: String) {
-    if depth == 0 {
-        out.push(s);
-    } else {
-        out.push(format!("{}->  {s}", " ".repeat(depth * 6 - 4)));
-    }
-}
-
-fn detail(out: &mut Vec<String>, depth: usize, s: &str) {
-    let pad = if depth == 0 { 2 } else { depth * 6 + 2 };
-    out.push(format!("{}{s}", " ".repeat(pad)));
-}
-
-fn walk(p: &Plan, d: usize, out: &mut Vec<String>) {
-    match p {
-        Plan::Result => line(out, d, "Result".into()),
-        Plan::Values { .. } | Plan::ValuesScan { .. } => line(out, d, "Values Scan".into()),
-        Plan::WorkTableScan { .. } => line(out, d, "WorkTable Scan".into()),
-        Plan::RecursiveUnion { nonrec, rec, .. } => {
-            line(out, d, "Recursive Union".into());
-            walk(nonrec, d + 1, out);
-            walk(rec, d + 1, out);
-        }
-        Plan::FunctionScan { func, .. } => line(out, d, format!("Function Scan on {}", func.name())),
-        Plan::LateralFunction { left, func, .. } => {
-            line(out, d, "Nested Loop".into());
-            walk(left, d + 1, out);
-            line(out, d + 1, format!("Function Scan on {}", func.name()));
-        }
-        Plan::SeqScan { table } => line(out, d, format!("Seq Scan on {table}")),
-        Plan::IndexScan { table, index, ranges } => {
-            line(out, d, format!("Index Scan using {index} on {table}"));
-            let kinds: Vec<&str> = ranges
-                .iter()
-                .map(|r| if r.lower.is_some() || r.upper.is_some() { "range" } else { "equality" })
-                .collect();
-            let what = if ranges.len() > 1 { format!("{} key lookups", ranges.len()) } else { format!("key {}", kinds[0]) };
-            detail(out, d, &format!("Index Cond: {what}"));
-        }
-        Plan::Filter { input, .. } => {
-            // PostgreSQL shows a filter as part of the node below it
-            walk(input, d, out);
-            detail(out, d, "Filter: (qual)");
-        }
-        Plan::OneTimeFilter { input, .. } => {
-            line(out, d, "Result".into());
-            detail(out, d, "One-Time Filter: (qual)");
-            walk(input, d + 1, out);
-        }
-        Plan::Project { input, .. } | Plan::Trim { input, .. } => walk(input, d, out),
-        Plan::SubqueryScan { query } => {
-            line(out, d, "Subquery Scan".into());
-            walk(&query.plan, d + 1, out);
-        }
-        Plan::NestLoop { join, left, right, .. } => {
-            line(out, d, format!("Nested Loop{}", join_suffix(*join)));
-            walk(left, d + 1, out);
-            walk(right, d + 1, out);
-        }
-        Plan::IndexNestLoop { join, left, table, index, .. } => {
-            line(out, d, format!("Nested Loop{}", join_suffix(*join)));
-            walk(left, d + 1, out);
-            line(out, d + 1, format!("Index Scan using {index} on {table}"));
-            detail(out, d + 1, "Index Cond: key = outer row");
-        }
-        Plan::Agg { input, group_keys, .. } => {
-            line(out, d, if group_keys.is_empty() { "Aggregate".into() } else { "GroupAggregate".into() });
-            walk(input, d + 1, out);
-        }
-        Plan::Unique { input, .. } | Plan::DistinctOn { input, .. } => {
-            line(out, d, "Unique".into());
-            walk(input, d + 1, out);
-        }
-        Plan::Sort { input, .. } => {
-            line(out, d, "Sort".into());
-            walk(input, d + 1, out);
-        }
-        Plan::WindowAgg { input, .. } => {
-            line(out, d, "WindowAgg".into());
-            walk(input, d + 1, out);
-        }
-        Plan::Limit { input, .. } => {
-            line(out, d, "Limit".into());
-            walk(input, d + 1, out);
-        }
-        Plan::SetOp { op, left, right, .. } => {
-            line(out, d, match op {
-                crate::ast::SetOp::Union => "Append".into(),
-                crate::ast::SetOp::Intersect => "SetOp Intersect".into(),
-                crate::ast::SetOp::Except => "SetOp Except".into(),
-            });
-            walk(left, d + 1, out);
-            walk(right, d + 1, out);
-        }
-    }
-}
-
-fn join_suffix(j: JoinType) -> &'static str {
-    match j {
-        JoinType::Inner => "",
-        JoinType::Left => " Left Join",
-        JoinType::Right => " Right Join",
-        JoinType::Full => " Full Join",
     }
 }

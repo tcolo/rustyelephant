@@ -292,7 +292,7 @@ impl<'c> Analyzer<'c> {
             // operation: SELECT * FROM (left) "*SELECT*" op right
             let wrapped = match s.from.as_slice() {
                 [FromItem::Subquery { query, alias, col_aliases }]
-                    if alias == "*SELECT*" && col_aliases.is_empty() && matches!(s.targets.as_slice(), [SelectItem::Star(None)]) && s.where_clause.is_none() && s.group_by.is_empty() && s.having.is_none() && s.distinct_on.is_empty() && !s.distinct =>
+                    if alias == "*SELECT*" && col_aliases.is_empty() && matches!(s.targets.as_slice(), [SelectItem::Star(None, _)]) && s.where_clause.is_none() && s.group_by.is_empty() && s.having.is_none() && s.distinct_on.is_empty() && !s.distinct =>
                 {
                     Some(query.clone())
                 }
@@ -328,7 +328,7 @@ impl<'c> Analyzer<'c> {
         let mut k = 0;
         for t in &s.targets {
             match t {
-                SelectItem::Star(qual) => {
+                SelectItem::Star(qual, _) => {
                     // with USING joins, * shows each merged column once
                     let mut seen_merged: Vec<String> = Vec::new();
                     for (i, (rn, cn, ty)) in cols.iter().enumerate() {
@@ -473,12 +473,12 @@ pub fn leftmost(s: &DSetOp) -> &DQuery {
 
 /// The marker of a sublink's query: its index in `Analyzer::subs`
 pub fn sublink_marker(id: usize, columns: Vec<crate::plan::OutputColumn>) -> crate::plan::Query {
-    crate::plan::Query { plan: crate::plan::Plan::Values { rows: vec![vec![Datum::Int8(id as i64)]] }, columns }
+    crate::plan::Query { plan: crate::plan::Plan::Values { rows: vec![vec![Datum::Int8(id as i64)]], rel: Default::default() }, columns }
 }
 
 pub fn sublink_id(q: &crate::plan::Query) -> Option<usize> {
     match &q.plan {
-        crate::plan::Plan::Values { rows } => match rows.first().and_then(|r| r.first()) {
+        crate::plan::Plan::Values { rows, .. } => match rows.first().and_then(|r| r.first()) {
             Some(Datum::Int8(i)) => Some(*i as usize),
             _ => None,
         },

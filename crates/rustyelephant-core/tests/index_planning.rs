@@ -60,10 +60,10 @@ fn setup() -> Session {
 fn explain_uses_the_primary_key() {
     let mut s = setup();
     assert!(plan(&mut s, "SELECT * FROM a WHERE id = 5").starts_with("Index Scan using a_pkey on a"));
-    assert!(plan(&mut s, "SELECT * FROM a WHERE id BETWEEN 5 AND 9").contains("Index Cond: key range"));
-    assert!(plan(&mut s, "SELECT * FROM a WHERE id IN (1, 2, 3)").contains("3 key lookups"));
+    assert!(plan(&mut s, "SELECT * FROM a WHERE id BETWEEN 5 AND 9").contains("Index Cond: ((id >= 5) AND (id <= 9))"));
+    assert!(plan(&mut s, "SELECT * FROM a WHERE id IN (1, 2, 3)").contains("Index Cond: (id = ANY ('{1,2,3}'::integer[]))"));
     assert!(plan(&mut s, "SELECT * FROM b WHERE x = 3").contains("Index Scan using b_pkey"));
-    assert!(plan(&mut s, "SELECT * FROM b WHERE x = 3 AND y > 4").contains("key range"));
+    assert!(plan(&mut s, "SELECT * FROM b WHERE x = 3 AND y > 4").contains("Index Cond: ((x = 3) AND (y > 4))"));
     assert!(plan(&mut s, "SELECT * FROM b WHERE y = 3").starts_with("Seq Scan on b"), "y alone is not a key prefix");
     assert!(plan(&mut s, "SELECT * FROM a WHERE g = 3").starts_with("Seq Scan"));
     assert!(plan(&mut s, "SELECT * FROM h WHERE n = 3").starts_with("Seq Scan"), "no primary key");

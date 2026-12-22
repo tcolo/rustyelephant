@@ -1,0 +1,1970 @@
+//! EXPLAIN: a port of the output of src/backend/commands/explain.c,
+//! explain_state.c (options) and explain_format.c (text, JSON, XML, YAML)
+//! for the plans of this executor.
+//!
+//! The tree shown is the plan that runs. Plan nodes that only pass rows on
+//! (a filter, a projection, a simple subquery) are shown as part of the
+//! node below them, as PostgreSQL's planner arranges them; joins that the
+//! executor hashes are shown as hash joins, and so on. There is no cost
+//! model, so there are no cost estimates to print.
+//!
+//! Executor expressions have no names or operator OIDs. While a statement
+//! is bound for EXPLAIN, the binder records the parse-analysis node of each
+//! expression it builds ([`Registry`]); here an expression is found again
+//! by its shape, and the node is printed by ruleutils.rs with the columns
+//! the plan really reads.
+
+use crate::ast::SetOp;
+use crate::catalog::Catalog;
+use crate::error::{PgError, PgResult, code};
+use crate::nodes::{BoolOp, BoolTestType, CoercionForm, Node, expr_type};
+use crate::pgcat::{self, quote_identifier};
+use crate::plan::*;
+use crate::types::{ArrayVal, DataType, Datum};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+// ----------------------------------------------------------------------
+// Options (ParseExplainOptionList)
+// ----------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Format {
+    Text,
+    Json,
+    Xml,
+    Yaml,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    pub analyze: bool,
+    pub verbose: bool,
+    pub timing: bool,
+    pub summary: bool,
+    pub format: Format,
+}
+
+fn def_boolean(name: &str, v: &Option<String>) -> PgResult<bool> {
+    match v.as_deref().map(str::to_lowercase).as_deref() {
+        None | Some("true" | "on" | "1") => Ok(true),
+        Some("false" | "off" | "0") => Ok(false),
+        _ => Err(PgError::new(code::SYNTAX_ERROR, format!("{name} requires a Boolean value"))),
+    }
+}
+
+pub fn options(list: &[crate::ast::ExplainOption]) -> PgResult<Options> {
+    let mut o = Options { analyze: false, verbose: false, timing: false, summary: false, format: Format::Text };
+    let (mut timing, mut summary) = (None, None);
+    let (mut wal, mut io, mut generic, mut serialize) = (false, false, false, false);
+    for (name, value, loc) in list {
+        let bad_value = |v: &str| {
+            let e = PgError::new(code::INVALID_PARAMETER_VALUE, format!("unrecognized value for EXPLAIN option \"{name}\": \"{v}\""));
+            crate::analyze::errpos(e, loc.get())
+        };
+        let on = || def_boolean(name, value);
+        match name.as_str() {
+            "analyze" => o.analyze = on()?,
+            "verbose" => o.verbose = on()?,
+            "timing" => timing = Some(on()?),
+            "summary" => summary = Some(on()?),
+            // nothing here has a cost, buffer counts or non-default settings
+            // to show: the options are checked and change nothing
+            "costs" | "buffers" | "settings" | "memory" => drop(on()?),
+            "wal" => wal = on()?,
+            "io" => io = on()?,
+            "generic_plan" => generic = on()?,
+            "serialize" => match value.as_deref() {
+                None | Some("text" | "binary") => serialize = true,
+                Some("none" | "off") => serialize = false,
+                Some(v) => return Err(bad_value(v)),
+            },
+            "format" => {
+                o.format = match value.as_deref() {
+                    Some("text") => Format::Text,
+                    Some("json") => Format::Json,
+                    Some("xml") => Format::Xml,
+                    Some("yaml") => Format::Yaml,
+                    Some(v) => return Err(bad_value(v)),
+                    None => return Err(PgError::new(code::SYNTAX_ERROR, "format requires a parameter")),
+                }
+            }
+            _ => return Err(crate::analyze::errpos(PgError::new(code::SYNTAX_ERROR, format!("unrecognized EXPLAIN option \"{name}\"")), loc.get())),
+        }
+    }
+    let needs = |on: bool, what: &str| {
+        if on && !o.analyze { Err(PgError::new(code::INVALID_PARAMETER_VALUE, format!("EXPLAIN option {what} requires ANALYZE"))) } else { Ok(()) }
+    };
+    needs(wal, "WAL")?;
+    needs(timing == Some(true), "TIMING")?;
+    needs(io, "IO")?;
+    needs(serialize, "SERIALIZE")?;
+    if generic && o.analyze {
+        return Err(PgError::new(code::INVALID_PARAMETER_VALUE, "EXPLAIN options ANALYZE and GENERIC_PLAN cannot be used together"));
+    }
+    o.timing = timing.unwrap_or(o.analyze);
+    o.summary = summary.unwrap_or(o.analyze);
+    Ok(o)
+}
+
+// ----------------------------------------------------------------------
+// Instrumentation (instrument.c)
+// ----------------------------------------------------------------------
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Instr {
+    pub loops: u64,
+    pub rows: u64,
+    /// rows the inner side of an index join read (before its filter)
+    pub fetched: u64,
+    /// time until the first row, and in all (without the consumers' time)
+    pub startup: Duration,
+    pub total: Duration,
+}
+
+/// What EXPLAIN ANALYZE counts, by the address of the plan node. An index
+/// join's inner scan, which is no plan node, has the address plus one.
+pub struct Instrumentation {
+    pub timing: bool,
+    pub nodes: RefCell<HashMap<usize, Instr>>,
+}
+
+impl Instrumentation {
+    pub fn now(&self) -> Option<Instant> {
+        self.timing.then(Instant::now)
+    }
+    pub fn add(&self, key: usize, i: Instr) {
+        let mut m = self.nodes.borrow_mut();
+        let e = m.entry(key).or_default();
+        e.loops += i.loops;
+        e.rows += i.rows;
+        e.fetched += i.fetched;
+        e.startup += i.startup;
+        e.total += i.total;
+    }
+}
+
+pub fn node_key(p: &Plan) -> usize {
+    p as *const Plan as usize
+}
+
+// ----------------------------------------------------------------------
+// The binder's record of where expressions came from
+// ----------------------------------------------------------------------
+
+/// An expression with its columns and subqueries taken out: what is left,
+/// and those parts in order.
+struct Shape {
+    expr: BExpr,
+    /// (levels up, column)
+    refs: Vec<(usize, usize)>,
+    subs: Vec<BExpr>,
+}
+
+fn shape(e: &BExpr) -> Shape {
+    let (mut refs, mut subs) = (Vec::new(), Vec::new());
+    let expr = e.transform(&mut |x| match x {
+        BExpr::Column(i) => {
+            refs.push((0, *i));
+            Some(BExpr::Column(0))
+        }
+        BExpr::OuterColumn { levels_up, index } => {
+            refs.push((*levels_up, *index));
+            Some(BExpr::Column(0))
+        }
+        BExpr::SubLink { .. } => {
+            subs.push(x.clone());
+            Some(BExpr::Param(usize::MAX))
+        }
+        _ => None,
+    });
+    Shape { expr, refs, subs }
+}
+
+#[derive(Default)]
+pub struct Registry {
+    /// by the text of the shape's expression
+    exprs: HashMap<String, Vec<(Shape, Node)>>,
+    aggs: Vec<(AggSpec, Node)>,
+    wins: Vec<(WinFunc, Node)>,
+}
+
+impl Registry {
+    /// `n` became `e`. Of the nodes inside `n`, aggregates and window
+    /// functions became columns, and others constants: `became` has them.
+    pub fn record(&mut self, e: &BExpr, n: Node, became: &[(Node, Node)]) {
+        if matches!(e, BExpr::Column(_) | BExpr::OuterColumn { .. } | BExpr::WindowRef(_) | BExpr::Param(_)) {
+            return;
+        }
+        let n = if became.is_empty() { n } else { n.map(&mut |x| became.iter().find(|(c, _)| c == x).map(|(_, b)| b.clone())) };
+        let s = shape(e);
+        self.exprs.entry(format!("{:?}", s.expr)).or_default().push((s, n));
+    }
+    fn find(&self, e: &BExpr) -> &[(Shape, Node)] {
+        self.exprs.get(&format!("{e:?}")).map(Vec::as_slice).unwrap_or(&[])
+    }
+    pub fn record_agg(&mut self, a: &AggSpec, n: Node) {
+        self.aggs.push((a.clone(), n));
+    }
+    pub fn record_window(&mut self, w: &WinFunc, n: Node) {
+        self.wins.push((w.clone(), n));
+    }
+}
+
+// ----------------------------------------------------------------------
+// The tree to print
+// ----------------------------------------------------------------------
+
+/// ExplainTargetRel()
+struct Target {
+    tag: Option<&'static str>,
+    name: Option<String>,
+    schema: Option<&'static str>,
+    alias: String,
+}
+
+enum Prop {
+    /// a condition: qualified column names only in VERBOSE (a scan's) or
+    /// whenever there are several relations
+    Scan(Vec<Node>),
+    Upper(Vec<Node>),
+    /// keys, each with its sort options
+    Keys(Vec<(Node, String)>),
+    Window { name: String, partition: Vec<(Node, String)>, order: Vec<(Node, String)>, frame: Vec<Frag> },
+    Text(String),
+}
+
+/// a frame clause's text and offset expressions
+enum Frag {
+    Text(&'static str),
+    Expr(Node),
+}
+
+#[derive(Default)]
+struct Ex {
+    /// the name in text format, and "Node Type"
+    pname: String,
+    sname: &'static str,
+    strategy: Option<&'static str>,
+    operation: Option<&'static str>,
+    index: Option<String>,
+    target: Option<Target>,
+    join: Option<&'static str>,
+    command: Option<&'static str>,
+    props: Vec<(&'static str, Prop)>,
+    filter: Vec<Node>,
+    is_scan: bool,
+    /// (rows in, rows out) of the plan nodes that filter
+    removed: Vec<(usize, usize)>,
+    /// whose counts are shown
+    key: usize,
+    /// counts taken from elsewhere: (key of the rows, key of the loops)
+    derived: Option<(usize, usize)>,
+    output: Vec<Node>,
+    no_output: bool,
+    /// can compute expressions of its own
+    projects: bool,
+    /// (relationship, name, plan)
+    before: Vec<(&'static str, String, Ex)>,
+    children: Vec<Ex>,
+    members: bool,
+    after: Vec<(&'static str, String, Ex)>,
+}
+
+impl Ex {
+    fn new(name: &'static str, p: &Plan) -> Ex {
+        Ex { pname: name.into(), sname: name, key: node_key(p), projects: true, ..Default::default() }
+    }
+}
+
+/// A plan as shown, and its output columns in its own terms
+struct Shown {
+    ex: Ex,
+    out: Vec<Node>,
+    /// a subquery whose Subquery Scan is only shown if it does something
+    pending: Option<(Arc<Rel>, usize)>,
+    /// columns were dropped from the node's output
+    trimmed: bool,
+}
+
+type Env = Vec<Rc<Vec<Node>>>;
+
+struct Explainer<'a> {
+    cat: &'a Catalog,
+    reg: &'a Registry,
+    params: &'a [Datum],
+    param_types: &'a [Option<DataType>],
+    verbose: bool,
+    /// all columns: (reference name, column name)
+    vars: Vec<(String, String)>,
+    names: HashSet<String>,
+    /// the names of relations given in advance, by address
+    named: HashMap<usize, String>,
+    /// subqueries of expressions and recursive WITH queries, in the order
+    /// they are planned
+    planned: Vec<Arc<Query>>,
+    rtable: usize,
+    /// subquery names by address, and how many there are of each kind
+    subnames: HashMap<usize, (usize, String)>,
+    counts: HashMap<&'static str, usize>,
+    shown_subs: HashSet<usize>,
+    /// SubPlans of the node being shown, and InitPlans of the query
+    subs: Vec<(&'static str, String, Ex)>,
+    inits: Vec<(usize, (&'static str, String, Ex))>,
+    windows: usize,
+}
+
+/// A column of the node below, as an upper node prints it: an expression
+/// is computed there, and is put in parentheses
+fn below(n: Node) -> Node {
+    match n {
+        Node::Var { .. } | Node::Below(_) => n,
+        n => Node::Below(Box::new(n)),
+    }
+}
+
+/// A value from an outer query or the other side of a join: its columns
+/// are always qualified
+fn param(n: &Node) -> Node {
+    let n = match n {
+        Node::Below(x) if matches!(**x, Node::Aggref { .. }) => &**x,
+        n => n,
+    };
+    let forced = n.clone().map(&mut |x| match x {
+        Node::Var { index, ty, .. } => Some(Node::Var { index: *index, levels_up: 1, ty: ty.clone() }),
+        _ => None,
+    });
+    if matches!(forced, Node::Aggref { .. }) { forced } else { below(forced) }
+}
+
+fn conjuncts(e: &BExpr) -> Vec<&BExpr> {
+    match e {
+        BExpr::And(a, b) => {
+            let mut v = conjuncts(a);
+            v.extend(conjuncts(b));
+            v
+        }
+        other => vec![other],
+    }
+}
+
+fn identity(exprs: &[BExpr], width: usize) -> bool {
+    exprs.len() == width && exprs.iter().enumerate().all(|(i, e)| *e == BExpr::Column(i))
+}
+
+/// show_sortorder_options()
+fn sort_options(desc: bool, nulls_first: bool) -> String {
+    match (desc, nulls_first) {
+        (false, false) => "",
+        (false, true) => " NULLS FIRST",
+        (true, true) => " DESC",
+        (true, false) => " DESC NULLS LAST",
+    }
+    .into()
+}
+
+/// is_simple_subquery(): only scans, joins and conditions, which the
+/// planner merges into the query above. Here its rows pass straight through
+fn is_simple(p: &Plan) -> bool {
+    fn flat(p: &Plan) -> bool {
+        match p {
+            Plan::Filter { input, .. } | Plan::OneTimeFilter { input, .. } => flat(input),
+            Plan::Project { input, exprs } => !exprs.iter().any(|e| matches!(e, BExpr::SrfCall { .. })) && flat(input),
+            Plan::Result
+            | Plan::ValuesScan { .. }
+            | Plan::SeqScan { .. }
+            | Plan::IndexScan { .. }
+            | Plan::Values { .. }
+            | Plan::FunctionScan { .. }
+            | Plan::LateralFunction { .. }
+            | Plan::NestLoop { .. }
+            | Plan::IndexNestLoop { .. }
+            | Plan::WorkTableScan { .. }
+            | Plan::SubqueryScan { .. } => true,
+            _ => false,
+        }
+    }
+    flat(p)
+}
+
+impl Explainer<'_> {
+    // ------------------------------------------------------------------
+    // Expressions
+    // ------------------------------------------------------------------
+
+    fn const_node(&self, d: &Datum, ty: Option<&DataType>) -> Node {
+        let ty = match (ty, d) {
+            (Some(t), _) => t.clone(),
+            (None, Datum::Bool(_)) => DataType::Bool,
+            (None, Datum::Int2(_)) => DataType::Int2,
+            (None, Datum::Int4(_)) => DataType::Int4,
+            (None, Datum::Int8(_)) => DataType::Int8,
+            (None, Datum::Numeric(_)) => DataType::Numeric(None),
+            (None, Datum::Float8(_)) => DataType::Float8,
+            (None, Datum::Array(a)) => DataType::Array(Box::new(DataType::from_oid(a.elem_oid).unwrap_or(DataType::Text))),
+            _ => DataType::Text,
+        };
+        Node::Const { ty: ty.oid(), typmod: -1, value: d.clone() }
+    }
+
+    /// The node an expression came from, over the columns `cols`
+    fn expr(&mut self, e: &BExpr, cols: &[Node], env: &Env) -> Node {
+        let reg = self.reg;
+        match e {
+            BExpr::Column(i) => return cols.get(*i).cloned().unwrap_or(Node::Raw(format!("?column{}?", i + 1), DataType::Text)),
+            BExpr::WindowRef(k) => return cols[cols.len() - 1 - k].clone(),
+            BExpr::OuterColumn { levels_up, index } => {
+                return env.get(levels_up - 1).and_then(|c| c.get(*index)).map(param).unwrap_or(Node::Raw("?".into(), DataType::Text));
+            }
+            BExpr::Param(i) => {
+                let ty = self.param_types.get(*i).cloned().flatten().unwrap_or(DataType::Text);
+                return match self.params.get(*i) {
+                    // a custom plan: the values are in it
+                    Some(d) => self.const_node(d, Some(&ty)),
+                    None => Node::Param { index: *i, ty },
+                };
+            }
+            BExpr::SubLink { kind, plan, test, negated } => {
+                let n = self.sublink(*kind, plan, test.as_deref(), cols, env);
+                return if *negated { Node::BoolExpr { op: BoolOp::Not, args: vec![n] } } else { n };
+            }
+            BExpr::Const(d) => {
+                let found = reg.find(e).iter().find(|(_, n)| matches!(n, Node::Const { .. }));
+                return match found {
+                    // an unknown literal that stayed one is text
+                    Some((_, Node::Const { ty: 705, value, .. })) => Node::Const { ty: 25, typmod: -1, value: value.clone() },
+                    Some((_, n)) => n.clone(),
+                    None => self.const_node(d, None),
+                };
+            }
+            BExpr::And(..) | BExpr::Or(..) => {
+                fn arms<'e>(e: &'e BExpr, and: bool, out: &mut Vec<&'e BExpr>) {
+                    match e {
+                        BExpr::And(a, b) if and => [a, b].iter().for_each(|x| arms(x, and, out)),
+                        BExpr::Or(a, b) if !and => [a, b].iter().for_each(|x| arms(x, and, out)),
+                        other => out.push(other),
+                    }
+                }
+                let and = matches!(e, BExpr::And(..));
+                let mut v = Vec::new();
+                arms(e, and, &mut v);
+                let args = v.into_iter().map(|x| self.expr(x, cols, env)).collect();
+                return Node::BoolExpr { op: if and { BoolOp::And } else { BoolOp::Or }, args };
+            }
+            _ => {}
+        }
+        let s = shape(e);
+        // columns of the types the analyzer saw, if there is a choice
+        let type_of = |cols: &[Node], env: &Env, (up, i): (usize, usize)| -> Option<u32> {
+            if up == 0 { cols.get(i).map(expr_type) } else { env.get(up - 1).and_then(|c| c.get(i)).map(expr_type) }
+        };
+        let candidates: Vec<&(Shape, Node)> = reg.find(&s.expr).iter().filter(|(r, _)| r.refs.len() == s.refs.len() && r.subs.len() == s.subs.len()).collect();
+        let fits = |c: &(Shape, Node)| {
+            let mut ok = true;
+            c.1.clone().map(&mut |x| {
+                if let Node::Var { index, levels_up, ty } = x
+                    && let Some(k) = c.0.refs.iter().position(|r| *r == (*levels_up, *index))
+                {
+                    ok &= type_of(cols, env, s.refs[k]) == Some(ty.oid());
+                }
+                None
+            });
+            ok
+        };
+        let found = candidates.iter().find(|c| c.0.refs == s.refs && fits(c)).or_else(|| candidates.iter().find(|c| fits(c))).or(candidates.first());
+        if let Some((r, n)) = found {
+            let at = |this: &mut Self, up: usize, i: usize| -> Option<Node> {
+                let k = r.refs.iter().position(|x| *x == (up, i))?;
+                let (u, j) = s.refs[k];
+                let e = if u == 0 { BExpr::Column(j) } else { BExpr::OuterColumn { levels_up: u, index: j } };
+                Some(this.expr(&e, cols, env))
+            };
+            let mut subs = s.subs.iter();
+            return n.clone().map(&mut |x| match x {
+                Node::Var { index, levels_up, .. } => at(self, *levels_up, *index),
+                Node::Bound { expr: BExpr::Column(i), .. } => at(self, 0, *i),
+                Node::Bound { expr: BExpr::OuterColumn { levels_up, index }, .. } => at(self, *levels_up, *index),
+                Node::Bound { expr: b @ BExpr::WindowRef(_), .. } => Some(self.expr(b, cols, env)),
+                // bound by itself: its columns are among these
+                Node::Bound { expr: b, .. } => {
+                    let b = b.transform(&mut |e| {
+                        let (up, i) = match e {
+                            BExpr::Column(i) => (0, *i),
+                            BExpr::OuterColumn { levels_up, index } => (*levels_up, *index),
+                            _ => return None,
+                        };
+                        let (u, j) = r.refs.iter().position(|x| *x == (up, i)).map(|k| s.refs[k])?;
+                        Some(if u == 0 { BExpr::Column(j) } else { BExpr::OuterColumn { levels_up: u, index: j } })
+                    });
+                    Some(self.expr(&b, cols, env))
+                }
+                Node::Param { index, .. } => Some(self.expr(&BExpr::Param(*index), cols, env)),
+                Node::SubLink { kind: SubLinkKind::Quantified, .. } => None,
+                Node::SubLink { .. } => subs.next().map(|q| self.expr(q, cols, env)),
+                // eval_const_expressions(): an array of constants is one
+                Node::ArrayExpr { array_ty, elem_ty, elements, .. } if !elements.is_empty() && elements.iter().all(|a| matches!(a, Node::Const { .. })) => {
+                    let vals = elements.iter().map(|a| if let Node::Const { value, .. } = a { value.clone() } else { Datum::Null }).collect();
+                    Some(Node::Const { ty: *array_ty, typmod: -1, value: ArrayVal::new(vals, &DataType::from_oid(*elem_ty)?) })
+                }
+                _ => None,
+            });
+        }
+        // built by the binder or the optimizer itself
+        let mut sub = |x: &BExpr| self.expr(x, cols, env);
+        match e {
+            BExpr::Not(a) => Node::BoolExpr { op: BoolOp::Not, args: vec![sub(a)] },
+            BExpr::IsNull { expr, negated } => Node::NullTest { arg: Box::new(sub(expr)), is_null: !negated },
+            BExpr::IsBool { expr, value, negated } => {
+                let kind = match (value, negated) {
+                    (Some(true), false) => BoolTestType::IsTrue,
+                    (Some(true), true) => BoolTestType::IsNotTrue,
+                    (Some(false), false) => BoolTestType::IsFalse,
+                    (Some(false), true) => BoolTestType::IsNotFalse,
+                    (None, false) => BoolTestType::IsUnknown,
+                    (None, true) => BoolTestType::IsNotUnknown,
+                };
+                Node::BooleanTest { arg: Box::new(sub(expr)), kind }
+            }
+            BExpr::Cmp { op, left, right } => {
+                let name = match op {
+                    CmpOp::Eq => "=",
+                    CmpOp::Ne => "<>",
+                    CmpOp::Lt => "<",
+                    CmpOp::Le => "<=",
+                    CmpOp::Gt => ">",
+                    CmpOp::Ge => ">=",
+                };
+                // the operator on the operands' own types
+                let strip = |x: &BExpr| match x {
+                    BExpr::Cast { expr, explicit: false, .. } => (**expr).clone(),
+                    x => x.clone(),
+                };
+                let (l, r) = (sub(&strip(left)), sub(&strip(right)));
+                match pgcat::parse_oper::oper(name, expr_type(&l), expr_type(&r)) {
+                    Ok(o) => Node::OpExpr { opno: o.oid, ret: pgcat::BOOLOID, args: vec![l, r] },
+                    Err(_) => Node::Raw("?".into(), DataType::Bool),
+                }
+            }
+            BExpr::Cast { expr, to, explicit, .. } => Node::RelabelType {
+                arg: Box::new(sub(expr)),
+                ty: to.oid(),
+                typmod: -1,
+                format: if *explicit { CoercionForm::ExplicitCast } else { CoercionForm::ImplicitCast },
+            },
+            BExpr::InList { expr, list, negated } => {
+                let l = sub(expr);
+                let elements: Vec<Node> = list.iter().map(&mut sub).collect();
+                let elem_ty = elements.first().map(expr_type).unwrap_or(expr_type(&l));
+                let elem = DataType::from_oid(elem_ty).unwrap_or(DataType::Text);
+                let array_ty = DataType::Array(Box::new(elem.clone())).oid();
+                let array = if elements.iter().all(|a| matches!(a, Node::Const { .. })) {
+                    let vals = elements.iter().map(|a| if let Node::Const { value, .. } = a { value.clone() } else { Datum::Null }).collect();
+                    Node::Const { ty: array_ty, typmod: -1, value: ArrayVal::new(vals, &elem) }
+                } else {
+                    Node::ArrayExpr { array_ty, elem_ty, elements, multidims: false }
+                };
+                match pgcat::parse_oper::oper(if *negated { "<>" } else { "=" }, expr_type(&l), elem_ty) {
+                    Ok(o) => Node::ScalarArrayOpExpr { opno: o.oid, use_or: !negated, args: vec![l, array] },
+                    Err(_) => Node::Raw("?".into(), DataType::Bool),
+                }
+            }
+            BExpr::Like { expr, pattern, case_insensitive, negated } => {
+                let (l, r) = (sub(expr), sub(pattern));
+                let name = match (case_insensitive, negated) {
+                    (false, false) => "~~",
+                    (false, true) => "!~~",
+                    (true, false) => "~~*",
+                    (true, true) => "!~~*",
+                };
+                match pgcat::parse_oper::oper(name, expr_type(&l), expr_type(&r)) {
+                    Ok(o) => Node::OpExpr { opno: o.oid, ret: pgcat::BOOLOID, args: vec![l, r] },
+                    Err(_) => Node::Raw("?".into(), DataType::Bool),
+                }
+            }
+            BExpr::Func { func: ScalarFunc::Coalesce, args, ty } => Node::CoalesceExpr { ty: ty.oid(), args: args.iter().map(sub).collect() },
+            BExpr::Context { expr, .. } => sub(expr),
+            _ => Node::Raw("?".into(), DataType::Text),
+        }
+    }
+
+    /// Conditions joined by AND, each on its own
+    fn quals(&mut self, e: &BExpr, cols: &[Node], env: &Env) -> Vec<Node> {
+        conjuncts(e).into_iter().map(|c| self.expr(c, cols, env)).collect()
+    }
+
+    /// A subquery in an expression: shown once, named where it is used
+    fn sublink(&mut self, kind: SubLinkKind, plan: &Arc<Query>, test: Option<&BExpr>, cols: &[Node], env: &Env) -> Node {
+        let key = Arc::as_ptr(plan) as usize;
+        let (order, name) = self.subnames.get(&key).cloned().unwrap_or_else(|| (0, "expr".into()));
+        let correlated = crate::analyze::is_correlated(plan);
+        let init = !correlated && matches!(kind, SubLinkKind::Scalar | SubLinkKind::Exists | SubLinkKind::Array);
+        let what = if init { "InitPlan" } else { "SubPlan" };
+        if self.shown_subs.insert(key) {
+            let mut inner: Env = vec![Rc::new(cols.to_vec())];
+            inner.extend(env.iter().cloned());
+            let saved = std::mem::take(&mut self.subs);
+            let q = self.query(plan, &inner);
+            let mut ex = q.ex;
+            // EXISTS wants no columns
+            ex.output = if kind == SubLinkKind::Exists { vec![] } else { q.out };
+            self.subs = saved;
+            let item = (what, format!("{what} {name}"), ex);
+            if init { self.inits.push((order, item)) } else { self.subs.push(item) }
+        }
+        let ty = plan.columns.first().map(|c| c.ty.clone()).unwrap_or(DataType::Bool);
+        let column = |hashed: bool, k: usize, ty: DataType| Node::Raw(format!("({}{what} {name}).col{}", if hashed { "hashed " } else { "" }, k + 1), ty);
+        let equal = |l: Node, r: Node| match pgcat::parse_oper::oper("=", expr_type(&l), expr_type(&l)) {
+            Ok(o) => Node::OpExpr { opno: o.oid, ret: pgcat::BOOLOID, args: vec![l, r] },
+            Err(_) => Node::Raw("?".into(), DataType::Bool),
+        };
+        match kind {
+            SubLinkKind::Any | SubLinkKind::HashExists => {
+                let keys: Vec<&BExpr> = match test {
+                    Some(BExpr::Row(keys, _)) if kind == SubLinkKind::HashExists => keys.iter().collect(),
+                    t => t.into_iter().collect(),
+                };
+                let mut args = Vec::new();
+                for (k, t) in keys.into_iter().enumerate() {
+                    let l = self.expr(t, cols, env);
+                    let lt = DataType::from_oid(expr_type(&l)).unwrap_or(DataType::Text);
+                    args.push(equal(l, column(!correlated, k, lt)));
+                }
+                Node::Any(Box::new(if args.len() == 1 { args.pop().unwrap() } else { Node::BoolExpr { op: BoolOp::And, args } }))
+            }
+            _ if init => column(false, 0, if kind == SubLinkKind::Array { DataType::Array(Box::new(ty)) } else { ty }),
+            SubLinkKind::Exists => Node::Raw(format!("EXISTS(SubPlan {name})"), DataType::Bool),
+            SubLinkKind::Array => Node::Raw(format!("ARRAY(SubPlan {name})"), DataType::Array(Box::new(ty))),
+            _ => Node::Raw(format!("(SubPlan {name})"), ty),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Names
+    // ------------------------------------------------------------------
+
+    /// set_rtable_names(): a reference name used before gets _1, _2, ...
+    fn unique_name(&mut self, alias: &str) -> String {
+        let mut name = alias.to_string();
+        let mut n = 0;
+        while !self.names.insert(name.clone()) {
+            n += 1;
+            let suffix = format!("_{n}");
+            // within NAMEDATALEN
+            let mut end = alias.len().min(63 - suffix.len());
+            while !alias.is_char_boundary(end) {
+                end -= 1;
+            }
+            name = format!("{}{suffix}", &alias[..end]);
+        }
+        name
+    }
+
+    /// The columns of a relation in FROM, under a name of its own
+    fn relation(&mut self, rel: &Rel) -> (String, Vec<Node>) {
+        let name = match self.named.get(&(rel as *const Rel as usize)) {
+            Some(n) => n.clone(),
+            None => self.unique_name(&rel.alias),
+        };
+        let base = self.vars.len();
+        self.vars.extend(rel.cols.iter().map(|(c, _)| (name.clone(), c.clone())));
+        (name, rel.cols.iter().enumerate().map(|(i, (_, ty))| Node::Var { index: base + i, levels_up: 0, ty: ty.clone() }).collect())
+    }
+
+    /// Name the relations in the order of PostgreSQL's range table: those
+    /// of a query, then those of the subqueries in FROM that it keeps
+    fn name_relations(&mut self, p: &Plan) {
+        let mut kept = Vec::new();
+        self.name_level(p, &mut kept);
+        for q in kept {
+            self.name_relations(q);
+        }
+    }
+
+    fn name_level<'p>(&mut self, p: &'p Plan, kept: &mut Vec<&'p Plan>) {
+        let name = |this: &mut Self, rel: &Arc<Rel>| {
+            let n = this.unique_name(&rel.alias);
+            this.named.insert(Arc::as_ptr(rel) as usize, n);
+        };
+        match p {
+            Plan::SeqScan { rel, .. } | Plan::IndexScan { rel, .. } | Plan::Values { rel, .. } | Plan::FunctionScan { rel, .. } | Plan::WorkTableScan { rel, .. } => name(self, rel),
+            Plan::SubqueryScan { query, rel } => match &query.plan {
+                p @ Plan::RecursiveUnion { .. } => {
+                    name(self, rel);
+                    kept.push(p);
+                }
+                p if is_simple(p) => self.name_level(p, kept),
+                p => kept.push(p),
+            },
+            Plan::NestLoop { left, right, .. } | Plan::SetOp { left, right, .. } => {
+                self.name_level(left, kept);
+                self.name_level(right, kept);
+            }
+            Plan::RecursiveUnion { nonrec, rec, .. } => {
+                self.name_level(nonrec, kept);
+                self.name_level(rec, kept);
+            }
+            Plan::IndexNestLoop { left, rel, .. } | Plan::LateralFunction { left, rel, .. } => {
+                self.name_level(left, kept);
+                name(self, rel);
+            }
+            Plan::Filter { input, .. }
+            | Plan::OneTimeFilter { input, .. }
+            | Plan::Agg { input, .. }
+            | Plan::Project { input, .. }
+            | Plan::WindowAgg { input, .. }
+            | Plan::Unique { input, .. }
+            | Plan::DistinctOn { input, .. }
+            | Plan::Sort { input, .. }
+            | Plan::Limit { input, .. }
+            | Plan::Trim { input, .. } => self.name_level(input, kept),
+            Plan::Result | Plan::ValuesScan { .. } => {}
+        }
+    }
+
+    /// Number the subqueries in the order PostgreSQL plans them: a query's
+    /// select list, then its conditions
+    fn number(&mut self, p: &Plan) {
+        let mut exprs: Vec<&BExpr> = Vec::new();
+        let mut below: Vec<&Plan> = Vec::new();
+        match p {
+            Plan::Project { input, exprs: e } => {
+                exprs.extend(e);
+                below.push(input);
+            }
+            Plan::Filter { input, qual } | Plan::OneTimeFilter { input, qual } => {
+                exprs.push(qual);
+                below.push(input);
+            }
+            Plan::Agg { input, group_keys, aggs } => {
+                exprs.extend(aggs.iter().flat_map(|a| a.args.iter().chain(&a.filter)).chain(group_keys));
+                below.push(input);
+            }
+            Plan::NestLoop { left, right, qual, .. } => {
+                exprs.extend(qual);
+                below.extend([&**left, &**right]);
+            }
+            Plan::IndexNestLoop { left, qual, .. } | Plan::LateralFunction { left, qual, .. } => {
+                exprs.extend(qual);
+                below.push(left);
+            }
+            Plan::SubqueryScan { query, .. } => below.push(&query.plan),
+            Plan::WindowAgg { input, .. } | Plan::Unique { input, .. } | Plan::DistinctOn { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Trim { input, .. } => below.push(input),
+            Plan::SetOp { left, right, .. } => below.extend([&**left, &**right]),
+            Plan::RecursiveUnion { nonrec, rec, .. } => below.extend([&**nonrec, &**rec]),
+            _ => {}
+        }
+        for e in exprs {
+            let mut found = Vec::new();
+            e.transform(&mut |x| {
+                if let BExpr::SubLink { kind, plan, .. } = x {
+                    found.push((*kind, plan.clone()));
+                }
+                None
+            });
+            for (kind, q) in found {
+                let key = Arc::as_ptr(&q) as usize;
+                if self.subnames.contains_key(&key) {
+                    continue;
+                }
+                let what = match kind {
+                    SubLinkKind::Exists | SubLinkKind::HashExists => "exists",
+                    SubLinkKind::Any => "any",
+                    SubLinkKind::Array => "array",
+                    _ => "expr",
+                };
+                let n = self.counts.entry(what).or_default();
+                *n += 1;
+                let name = format!("{what}_{n}");
+                self.subnames.insert(key, (self.subnames.len(), name));
+                self.planned.push(q.clone());
+                self.number(&q.plan);
+            }
+        }
+        for b in below {
+            self.number(b);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Plans
+    // ------------------------------------------------------------------
+
+    /// A query of its own: its InitPlans belong to its top node
+    fn query(&mut self, q: &Query, env: &Env) -> Shown {
+        let saved = std::mem::take(&mut self.inits);
+        let mut s = self.plan(&q.plan, env);
+        s = self.settle(s);
+        let mut mine = std::mem::replace(&mut self.inits, saved);
+        mine.sort_by_key(|i| i.0);
+        s.ex.before.splice(0..0, mine.into_iter().map(|i| i.1));
+        s
+    }
+
+    /// Give the node the subqueries its expressions used
+    fn take_subs(&mut self, ex: &mut Ex) {
+        ex.after.append(&mut self.subs);
+    }
+
+    /// A subquery that nothing was done to needs no Subquery Scan
+    fn settle(&mut self, mut s: Shown) -> Shown {
+        if s.trimmed && s.pending.is_some() {
+            return self.subquery_scan(s);
+        }
+        s.pending = None;
+        s
+    }
+
+    /// Show the Subquery Scan of a pending subquery
+    fn subquery_scan(&mut self, s: Shown) -> Shown {
+        let Some((rel, key)) = s.pending else { return s };
+        let (alias, out) = self.relation(&rel);
+        let mut inner = s.ex;
+        inner.output = s.out;
+        let ex = Ex {
+            pname: "Subquery Scan".into(),
+            sname: "Subquery Scan",
+            key,
+            is_scan: true,
+            projects: true,
+            target: Some(Target { tag: None, name: None, schema: None, alias }),
+            children: vec![inner],
+            ..Default::default()
+        };
+        Shown { ex, out, pending: None, trimmed: false }
+    }
+
+    /// The plan below a node, and its columns as that node sees them
+    fn child(&mut self, p: &Plan, env: &Env) -> (Ex, Vec<Node>) {
+        let s = self.plan(p, env);
+        let mut s = self.settle(s);
+        let out = s.out.iter().cloned().map(below).collect();
+        s.ex.output = s.out;
+        (s.ex, out)
+    }
+
+    fn add_filter(&mut self, s: Shown, p: &Plan, input: &Plan, quals: Vec<Node>) -> Shown {
+        let mut s = s;
+        if !s.ex.projects {
+            // nothing below can filter
+            let mut inner = s.ex;
+            let out: Vec<Node> = s.out.iter().cloned().map(below).collect();
+            inner.output = s.out;
+            s = Shown { ex: Ex { children: vec![inner], ..Ex::new("Result", p) }, out, pending: None, trimmed: false };
+        }
+        s.ex.filter.extend(quals);
+        s.ex.removed.push((node_key(input), node_key(p)));
+        s.ex.key = node_key(p);
+        self.take_subs(&mut s.ex);
+        s
+    }
+
+    fn scan(&mut self, p: &Plan, name: &'static str, tag: &'static str, rel: &Rel) -> Shown {
+        self.rtable += 1;
+        let (alias, out) = self.relation(rel);
+        let schema = match tag {
+            "CTE Name" => None,
+            "Function Name" => Some("pg_catalog"),
+            _ if rel.system => Some("pg_catalog"),
+            _ => Some("public"),
+        };
+        let target = Target { tag: Some(tag), name: Some(rel.name.clone()), schema: schema.filter(|_| self.verbose), alias };
+        let ex = Ex { target: Some(target), is_scan: true, ..Ex::new(name, p) };
+        Shown { ex, out, pending: None, trimmed: false }
+    }
+
+    /// Put an index's column on the left of its condition
+    fn commute(n: Node, column_left: bool) -> Node {
+        match n {
+            Node::OpExpr { opno, ret, mut args } if !column_left && args.len() == 2 => match pgcat::data::OPERATORS.iter().find(|o| o.oid == opno).map(|o| o.com) {
+                Some(com) if com != 0 => {
+                    args.reverse();
+                    Node::OpExpr { opno: com, ret, args }
+                }
+                _ => Node::OpExpr { opno, ret, args },
+            },
+            n => n,
+        }
+    }
+
+    /// An index scan: `conds` found the rows, `rest` is checked on them.
+    /// Rows of a full key come out in table order; the others are sorted
+    /// by table position first, which is a bitmap scan
+    fn index_scan(&mut self, p: &Plan, index: &str, table: &str, s: Shown, conds: Vec<Node>, rest: Vec<Node>, full_key: bool) -> Shown {
+        let primary = self.cat.tables.get(table).is_some_and(|t| !t.indexes.iter().any(|i| i.name == index));
+        let mut ex = s.ex;
+        if primary || full_key {
+            ex.pname = "Index Scan".into();
+            ex.sname = "Index Scan";
+            ex.index = Some(index.to_string());
+            ex.props.push(("Index Cond", Prop::Scan(conds)));
+        } else {
+            ex.pname = "Bitmap Heap Scan".into();
+            ex.sname = "Bitmap Heap Scan";
+            ex.props.push(("Recheck Cond", Prop::Scan(conds.clone())));
+            let inner = Ex { index: Some(index.to_string()), props: vec![("Index Cond", Prop::Scan(conds))], is_scan: true, no_output: true, ..Ex::new("Bitmap Index Scan", p) };
+            ex.children.push(inner);
+        }
+        ex.filter = rest;
+        Shown { ex, out: s.out, pending: None, trimmed: false }
+    }
+
+    /// Filter(IndexScan): the conditions the index served, and the others
+    fn filtered_index_scan(&mut self, p: &Plan, input: &Plan, qual: &BExpr, env: &Env) -> Shown {
+        let Plan::IndexScan { table, index, ranges, rel } = input else { unreachable!() };
+        let s = self.scan(input, "Index Scan", "Relation Name", rel);
+        let t = &self.cat.tables[table];
+        let cols: Vec<usize> = match t.indexes.iter().find(|i| i.name == *index) {
+            Some(i) => i.columns.clone(),
+            None => t.pk_columns().map(<[usize]>::to_vec).unwrap_or_default(),
+        };
+        let r0 = &ranges[0];
+        let list = ranges.len() > 1 || (r0.prefix.len() == 1 && ranges.len() == 1);
+        // (position in the key, is the column on the left)
+        let served = |c: &BExpr| -> Option<(usize, bool)> {
+            if let BExpr::InList { expr, list: l, negated: false } = c {
+                let k = cols.iter().position(|&i| Some(i) == crate::optimizer::key_column(expr))?;
+                let hit = list && l.len() == ranges.len() && ranges.iter().zip(l).all(|(r, v)| r.prefix.get(k) == Some(v));
+                return hit.then_some((k, true));
+            }
+            let (col, _, v) = crate::optimizer::column_condition(c)?;
+            let k = cols.iter().position(|&i| i == col)?;
+            let hit = r0.prefix.get(k) == Some(v) || (k == r0.prefix.len() && [&r0.lower, &r0.upper].into_iter().flatten().any(|(b, _)| b == v));
+            let BExpr::Cmp { left, .. } = c else { return None };
+            hit.then_some((k, crate::optimizer::key_column(left) == Some(col)))
+        };
+        let (mut conds, mut rest) = (Vec::new(), Vec::new());
+        for c in conjuncts(qual) {
+            let n = self.expr(c, &s.out, env);
+            match served(c) {
+                Some((k, left)) => conds.push((k, Self::commute(n, left))),
+                None => rest.push(n),
+            }
+        }
+        conds.sort_by_key(|c| c.0);
+        let conds = conds.into_iter().map(|c| c.1).collect();
+        let full = ranges.len() == 1 && r0.prefix.len() == cols.len();
+        let mut s = self.index_scan(input, index, table, s, conds, rest, full);
+        s.ex.key = node_key(p);
+        s.ex.removed.push((node_key(input), node_key(p)));
+        self.take_subs(&mut s.ex);
+        s
+    }
+
+    fn join_name(ex: &mut Ex, kind: &str, join: JoinType) {
+        let (text, name) = match join {
+            JoinType::Inner => ("", "Inner"),
+            JoinType::Left => (" Left Join", "Left"),
+            JoinType::Right => (" Right Join", "Right"),
+            JoinType::Full => (" Full Join", "Full"),
+        };
+        ex.pname = if text.is_empty() && kind == "Hash" { "Hash Join".into() } else { format!("{kind}{text}") };
+        ex.join = Some(name);
+    }
+
+    /// The arms of a chain of UNION ALL
+    fn append(&mut self, p: &Plan, env: &Env, out: &mut Vec<(Ex, Vec<Node>)>) {
+        match p {
+            Plan::SetOp { op: SetOp::Union, all: true, left, right } => {
+                self.append(left, env, out);
+                self.append(right, env, out);
+            }
+            p => {
+                self.rtable += 1;
+                let c = self.child(p, env);
+                out.push(c);
+            }
+        }
+    }
+
+    fn plan(&mut self, p: &Plan, env: &Env) -> Shown {
+        let shown = |ex: Ex, out: Vec<Node>| Shown { ex, out, pending: None, trimmed: false };
+        match p {
+            Plan::Result => shown(Ex::new("Result", p), vec![]),
+            Plan::Values { rel, .. } => self.scan(p, "Seq Scan", "Relation Name", rel),
+            Plan::SeqScan { rel, .. } => self.scan(p, "Seq Scan", "Relation Name", rel),
+            Plan::IndexScan { rel, .. } => self.scan(p, "Index Scan", "Relation Name", rel),
+            Plan::ValuesScan { rows } if rows.len() == 1 => {
+                self.rtable += 1;
+                let mut ex = Ex::new("Result", p);
+                let out = rows[0].iter().map(|e| self.expr(e, &[], env)).collect();
+                self.take_subs(&mut ex);
+                shown(ex, out)
+            }
+            Plan::ValuesScan { rows } => {
+                let cols = rows[0]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| {
+                        let n = self.expr(e, &[], env);
+                        (format!("column{}", i + 1), DataType::from_oid(expr_type(&n)).unwrap_or(DataType::Text))
+                    })
+                    .collect();
+                for r in &rows[1..] {
+                    r.iter().for_each(|e| drop(self.expr(e, &[], env)));
+                }
+                self.rtable += 1;
+                let (alias, out) = self.relation(&Rel { alias: "*VALUES*".into(), name: String::new(), system: false, cols });
+                let mut ex = Ex { target: Some(Target { tag: None, name: None, schema: None, alias }), is_scan: true, ..Ex::new("Values Scan", p) };
+                self.take_subs(&mut ex);
+                shown(ex, out)
+            }
+            Plan::FunctionScan { func, args, rel, .. } => {
+                let mut s = self.scan(p, "Function Scan", "Function Name", rel);
+                self.function_call(&mut s.ex, *func, args, &[], env);
+                s
+            }
+            Plan::LateralFunction { left, func, args, qual, outer, rel, .. } => {
+                let (l, lout) = self.child(left, env);
+                let mut inner = self.scan(p, "Function Scan", "Function Name", rel);
+                let outer_cols: Vec<Node> = lout.iter().map(param).collect();
+                self.function_call(&mut inner.ex, *func, args, &outer_cols, env);
+                inner.ex.key = node_key(p) + 1;
+                inner.ex.output = inner.out.clone();
+                self.rtable += 1;
+                let mut ex = Ex::new("Nested Loop", p);
+                Self::join_name(&mut ex, "Nested Loop", if *outer { JoinType::Left } else { JoinType::Inner });
+                let mut out = lout;
+                out.extend(inner.out);
+                if let Some(q) = qual {
+                    ex.props.push(("Join Filter", Prop::Upper(self.quals(q, &out, env))));
+                    self.take_subs(&mut ex);
+                }
+                ex.children = vec![l, inner.ex];
+                shown(ex, out)
+            }
+            Plan::WorkTableScan { rel, .. } => self.scan(p, "WorkTable Scan", "CTE Name", rel),
+            Plan::RecursiveUnion { nonrec, rec, .. } => {
+                let (a, out) = self.child(nonrec, env);
+                let (b, _) = self.child(rec, env);
+                shown(Ex { children: vec![a, b], no_output: true, projects: false, ..Ex::new("Recursive Union", p) }, out)
+            }
+            Plan::SubqueryScan { query, rel } => {
+                let mut inner: Env = vec![Rc::new(vec![])];
+                inner.extend(env.iter().cloned());
+                if matches!(query.plan, Plan::RecursiveUnion { .. }) {
+                    let mut s = self.scan(p, "CTE Scan", "CTE Name", rel);
+                    let q = self.query(query, &inner);
+                    let mut ex = q.ex;
+                    ex.output = q.out;
+                    s.ex.before.push(("InitPlan", format!("CTE {}", rel.name), ex));
+                    return s;
+                }
+                self.rtable += 1;
+                if is_simple(&query.plan) {
+                    return self.plan(&query.plan, &inner);
+                }
+                let s = self.query(query, &inner);
+                Shown { pending: Some((rel.clone(), node_key(p))), ..s }
+            }
+            Plan::Filter { input, qual } => {
+                if matches!(**input, Plan::IndexScan { .. }) {
+                    return self.filtered_index_scan(p, input, qual, env);
+                }
+                let s = self.plan(input, env);
+                let s = self.subquery_scan(s);
+                let quals = self.quals(qual, &s.out, env);
+                self.add_filter(s, p, input, quals)
+            }
+            Plan::OneTimeFilter { input, qual } => {
+                let mut ex = Ex::new("Result", p);
+                if *qual == BExpr::Const(Datum::Bool(false)) {
+                    // show_result_replacement_info(): the input never runs
+                    let first = self.vars.len();
+                    let s = self.plan(input, env);
+                    let mut rels: Vec<String> = Vec::new();
+                    for (r, _) in &self.vars[first..] {
+                        if !rels.contains(r) {
+                            rels.push(r.clone());
+                        }
+                    }
+                    let what = match &**input {
+                        Plan::Agg { .. } => "Aggregate",
+                        _ if rels.len() > 1 => "Join",
+                        _ => "Scan",
+                    };
+                    if !rels.is_empty() {
+                        ex.props.push(("Replaces", Prop::Text(format!("{what} on {}", rels.join(", ")))));
+                    }
+                    ex.props.push(("One-Time Filter", Prop::Upper(vec![self.const_node(&Datum::Bool(false), None)])));
+                    return shown(ex, s.out);
+                }
+                let (c, out) = self.child(input, env);
+                let quals = self.quals(qual, &[], env);
+                ex.props.push(("One-Time Filter", Prop::Upper(quals)));
+                if !matches!(**input, Plan::Result) {
+                    ex.children.push(c);
+                }
+                self.take_subs(&mut ex);
+                shown(ex, out)
+            }
+            Plan::NestLoop { join, left, right, qual, .. } => {
+                let (l, lout) = self.child(left, env);
+                let (r, rout) = self.child(right, env);
+                self.rtable += 1;
+                let lw = lout.len();
+                let mut out = lout;
+                out.extend(rout);
+                let hashes = |c: &BExpr| matches!(join, JoinType::Inner | JoinType::Left) && crate::exec::hash_keys(c, lw).is_some();
+                let (hash, rest): (Vec<&BExpr>, Vec<&BExpr>) = qual.iter().flat_map(conjuncts).partition(|c| hashes(c));
+                let mut ex = Ex::new("Nested Loop", p);
+                let rkey = node_key(right);
+                let inner = if hash.is_empty() {
+                    Self::join_name(&mut ex, "Nested Loop", *join);
+                    // kept in memory; the rows of these are already
+                    if matches!(r.sname, "Result" | "Function Scan" | "Values Scan") {
+                        r
+                    } else {
+                        let output = r.output.iter().cloned().map(below).collect();
+                        Ex { children: vec![r], output, derived: Some((rkey, node_key(left))), ..Ex::new("Materialize", p) }
+                    }
+                } else {
+                    ex.sname = "Hash Join";
+                    Self::join_name(&mut ex, "Hash", *join);
+                    let conds = hash
+                        .into_iter()
+                        .map(|c| {
+                            let n = self.expr(c, &out, env);
+                            let BExpr::Cmp { left: a, .. } = c else { return n };
+                            Self::commute(n, a.columns_used().is_some_and(|v| v.iter().all(|&i| i < lw)))
+                        })
+                        .collect();
+                    ex.props.push(("Hash Cond", Prop::Upper(conds)));
+                    let output = r.output.iter().cloned().map(below).collect();
+                    Ex { children: vec![r], output, derived: Some((rkey, rkey)), ..Ex::new("Hash", p) }
+                };
+                if !rest.is_empty() {
+                    let quals = rest.into_iter().map(|c| self.expr(c, &out, env)).collect();
+                    ex.props.push(("Join Filter", Prop::Upper(quals)));
+                }
+                self.take_subs(&mut ex);
+                ex.children = vec![l, inner];
+                shown(ex, out)
+            }
+            Plan::IndexNestLoop { join, left, table, index, keys, qual, rel, .. } => {
+                let (l, lout) = self.child(left, env);
+                let lw = lout.len();
+                let s = self.scan(p, "Index Scan", "Relation Name", rel);
+                self.rtable += 1;
+                let mut out = lout.clone();
+                out.extend(s.out.iter().cloned());
+                // the inner scan sees the outer row's values as parameters
+                let mut seen: Vec<Node> = lout.iter().map(param).collect();
+                seen.extend(s.out.iter().cloned());
+                let t = &self.cat.tables[table];
+                let cols: Vec<usize> = match t.indexes.iter().find(|i| i.name == *index) {
+                    Some(i) => i.columns.clone(),
+                    None => t.pk_columns().map(<[usize]>::to_vec).unwrap_or_default(),
+                };
+                let (mut conds, mut rest) = (Vec::new(), Vec::new());
+                for c in qual.iter().flat_map(conjuncts) {
+                    let side = |x: &BExpr| crate::optimizer::key_column(x).and_then(|i| cols.iter().position(|&k| lw + k == i));
+                    let hit = match c {
+                        BExpr::Cmp { op: CmpOp::Eq, left: a, right: b } if keys.len() == 1 => match (side(a), side(b)) {
+                            (_, Some(k)) if keys[0].get(k) == Some(&**a) => Some((k, false)),
+                            (Some(k), _) if keys[0].get(k) == Some(&**b) => Some((k, true)),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let n = self.expr(c, &seen, env);
+                    match hit {
+                        Some((k, left)) => conds.push((k, Self::commute(n, left))),
+                        None => rest.push(n),
+                    }
+                }
+                conds.sort_by_key(|c| c.0);
+                let mut conds: Vec<Node> = conds.into_iter().map(|c| c.1).collect();
+                if keys.len() > 1 {
+                    // one lookup for each alternative of an OR
+                    let col = s.out[cols[0]].clone();
+                    let elements: Vec<Node> = keys.iter().map(|k| self.expr(&k[0], &seen, env)).collect();
+                    let (ct, et) = (expr_type(&col), expr_type(&elements[0]));
+                    if let Ok(o) = pgcat::parse_oper::oper("=", ct, et) {
+                        let array_ty = DataType::from_oid(et).map(|t| DataType::Array(Box::new(t)).oid()).unwrap_or(0);
+                        conds.push(Node::ScalarArrayOpExpr { opno: o.oid, use_or: true, args: vec![col, Node::ArrayExpr { array_ty, elem_ty: et, elements, multidims: false }] });
+                    }
+                }
+                let full = keys[0].len() == cols.len();
+                let inner_key = node_key(p) + 1;
+                let mut inner = self.index_scan(p, index, table, s, conds, rest, full);
+                inner.ex.key = inner_key;
+                inner.ex.children.iter_mut().for_each(|c| c.key = inner_key);
+                self.take_subs(&mut inner.ex);
+                inner.ex.output = inner.out;
+                let mut ex = Ex::new("Nested Loop", p);
+                Self::join_name(&mut ex, "Nested Loop", *join);
+                ex.children = vec![l, inner.ex];
+                shown(ex, out)
+            }
+            Plan::Agg { input, group_keys, aggs } => {
+                let (mut c, cols) = self.child(input, env);
+                let (sort, _) = crate::exec::presorted_aggregates(group_keys, aggs);
+                let own = c.output.clone();
+                let mut ex = Ex::new("Aggregate", p);
+                let keys: Vec<Node> = group_keys.iter().map(|k| self.expr(k, &own, env)).collect();
+                if !sort.is_empty() {
+                    let ks = sort.iter().map(|k| (below(self.expr(k.expr, &own, env)), sort_options(k.desc, k.nulls_first))).collect();
+                    let output = c.output.iter().cloned().map(below).collect();
+                    let rows = node_key(input);
+                    c = Ex { children: vec![c], output, projects: false, derived: Some((rows, rows)), props: vec![("Sort Key", Prop::Keys(ks))], ..Ex::new("Sort", p) };
+                }
+                (ex.pname, ex.strategy) = match (group_keys.is_empty(), sort.is_empty()) {
+                    (true, _) => ("Aggregate".into(), Some("Plain")),
+                    (false, true) => ("HashAggregate".into(), Some("Hashed")),
+                    (false, false) => ("GroupAggregate".into(), Some("Sorted")),
+                };
+                if !keys.is_empty() {
+                    let ks = keys.iter().cloned().map(|k| (if sort.is_empty() { k } else { below(k) }, String::new())).collect();
+                    ex.props.push(("Group Key", Prop::Keys(ks)));
+                }
+                let mut out: Vec<Node> = keys.into_iter().map(below).collect();
+                for a in aggs {
+                    out.push(self.aggregate(a, &cols, env));
+                }
+                self.take_subs(&mut ex);
+                ex.children.push(c);
+                shown(ex, out)
+            }
+            Plan::WindowAgg { input, windows, funcs } => self.window_agg(p, input, windows, funcs, env),
+            Plan::Project { input, exprs } if exprs.iter().any(|e| matches!(e, BExpr::SrfCall { .. })) => {
+                let (c, cols) = self.child(input, env);
+                let mut ex = Ex { projects: false, ..Ex::new("ProjectSet", p) };
+                let out = exprs
+                    .iter()
+                    .map(|e| match e {
+                        BExpr::SrfCall { func, args } => {
+                            let args = args.iter().map(|a| self.expr(a, &cols, env)).collect();
+                            Node::call(func.name(), args)
+                        }
+                        e => self.expr(e, &cols, env),
+                    })
+                    .collect();
+                self.take_subs(&mut ex);
+                ex.children.push(c);
+                shown(ex, out)
+            }
+            Plan::Project { input, exprs } => {
+                let s = self.plan(input, env);
+                if identity(exprs, s.out.len()) {
+                    return s;
+                }
+                let mut s = self.subquery_scan(s);
+                if !s.ex.projects && !exprs.iter().all(|e| matches!(e, BExpr::Column(_))) {
+                    let mut c = s.ex;
+                    let out = s.out.iter().cloned().map(below).collect();
+                    c.output = s.out;
+                    s = shown(Ex { children: vec![c], ..Ex::new("Result", p) }, out);
+                }
+                let out = exprs.iter().map(|e| self.expr(e, &s.out, env)).collect();
+                self.take_subs(&mut s.ex);
+                shown(s.ex, out)
+            }
+            Plan::Unique { input, width } => {
+                let (c, out) = self.child(input, env);
+                let keys = c.output[..*width].iter().cloned().map(|k| (k, String::new())).collect();
+                let ex = Ex { pname: "HashAggregate".into(), strategy: Some("Hashed"), props: vec![("Group Key", Prop::Keys(keys))], children: vec![c], ..Ex::new("Aggregate", p) };
+                shown(ex, out)
+            }
+            Plan::DistinctOn { input, .. } => {
+                let (c, out) = self.child(input, env);
+                shown(Ex { children: vec![c], projects: false, ..Ex::new("Unique", p) }, out)
+            }
+            Plan::Sort { input, keys } => {
+                let (c, out) = self.child(input, env);
+                let ks = keys.iter().map(|k| (self.expr(&k.expr, &out, env), sort_options(k.desc, k.nulls_first))).collect();
+                let mut ex = Ex { children: vec![c], projects: false, props: vec![("Sort Key", Prop::Keys(ks))], ..Ex::new("Sort", p) };
+                self.take_subs(&mut ex);
+                shown(ex, out)
+            }
+            Plan::Limit { input, limit, offset } => {
+                let (c, out) = self.child(input, env);
+                let mut ex = Ex { children: vec![c], projects: false, ..Ex::new("Limit", p) };
+                for e in [limit, offset].into_iter().flatten() {
+                    self.expr(e, &[], env);
+                }
+                self.take_subs(&mut ex);
+                shown(ex, out)
+            }
+            Plan::Trim { input, width } => {
+                let s = self.plan(input, env);
+                let mut out = s.out;
+                out.truncate(*width);
+                Shown { out, trimmed: true, ..s }
+            }
+            Plan::SetOp { op: SetOp::Union, all, left, right } => {
+                let mut arms = Vec::new();
+                if *all {
+                    self.append(p, env, &mut arms);
+                } else {
+                    for side in [left, right] {
+                        self.append(side, env, &mut arms);
+                    }
+                }
+                let out = arms[0].1.clone();
+                let children = arms.into_iter().map(|a| a.0).collect();
+                let append = Ex { children, members: true, no_output: true, projects: false, ..Ex::new("Append", p) };
+                if *all {
+                    return shown(append, out);
+                }
+                let keys = out.iter().cloned().map(|k| (k, String::new())).collect();
+                let rows = [node_key(left), node_key(right)];
+                let append = Ex { removed: vec![(rows[0], rows[1])], derived: Some((0, 0)), ..append };
+                let ex = Ex { pname: "HashAggregate".into(), strategy: Some("Hashed"), props: vec![("Group Key", Prop::Keys(keys))], children: vec![append], ..Ex::new("Aggregate", p) };
+                shown(ex, out)
+            }
+            Plan::SetOp { op, all, left, right } => {
+                self.rtable += 2;
+                let (l, out) = self.child(left, env);
+                let (r, _) = self.child(right, env);
+                let command = match (op, all) {
+                    (SetOp::Intersect, false) => "Intersect",
+                    (SetOp::Intersect, true) => "Intersect All",
+                    (_, false) => "Except",
+                    (_, true) => "Except All",
+                };
+                let ex = Ex { pname: "HashSetOp".into(), strategy: Some("Hashed"), command: Some(command), children: vec![l, r], projects: false, ..Ex::new("SetOp", p) };
+                shown(ex, out)
+            }
+        }
+    }
+
+    fn function_call(&mut self, ex: &mut Ex, func: crate::syscat::Srf, args: &[BExpr], cols: &[Node], env: &Env) {
+        let args = args.iter().map(|a| self.expr(a, cols, env)).collect();
+        if self.verbose {
+            ex.props.push(("Function Call", Prop::Scan(vec![Node::call(func.name(), args)])));
+        }
+        self.take_subs(ex);
+    }
+
+    /// An aggregate call over the Agg node's input
+    fn aggregate(&mut self, a: &AggSpec, cols: &[Node], env: &Env) -> Node {
+        let reg = self.reg;
+        let same = |x: &AggSpec| x.def == a.def && x.distinct == a.distinct && x.args.len() == a.args.len() && x.order.len() == a.order.len() && x.filter.is_some() == a.filter.is_some();
+        let found = reg.aggs.iter().find(|(x, _)| x == a).or_else(|| {
+            reg.aggs.iter().find(|(x, _)| same(x) && x.args.iter().zip(&a.args).chain(x.filter.iter().zip(&a.filter)).all(|(p, q)| shape(p).expr == shape(q).expr))
+        });
+        let Some((_, Node::Aggref { aggfnoid, name, order, distinct, declared, ret, args, .. })) = found else { return Node::Raw("?".into(), a.result_type.clone()) };
+        // the arguments as the call has them, without the casts to the
+        // transition function's types
+        let args = a
+            .args
+            .iter()
+            .zip(args)
+            .map(|(x, n)| {
+                let bare = match (x, n) {
+                    (_, Node::RelabelType { .. } | Node::CoerceViaIO { .. } | Node::FuncExpr { .. }) => x,
+                    (BExpr::Cast { expr, explicit: false, .. }, _) => expr,
+                    (x, _) => x,
+                };
+                self.expr(bare, cols, env)
+            })
+            .collect();
+        let order = a.order.iter().zip(order).map(|(k, o)| (self.expr(&k.expr, cols, env), o.1, o.2)).collect();
+        let filter = a.filter.as_ref().map(|f| Box::new(self.expr(f, cols, env)));
+        Node::Aggref { aggfnoid: *aggfnoid, name: name.clone(), args, order, distinct: *distinct, filter, declared: declared.clone(), ret: *ret }
+    }
+
+    /// One WindowAgg for each window, over a Sort by its keys
+    fn window_agg(&mut self, p: &Plan, input: &Plan, windows: &[WindowClause], funcs: &[WinFunc], env: &Env) -> Shown {
+        let (mut c, mut cols) = self.child(input, env);
+        let ncols = cols.len();
+        let rows = node_key(input);
+        let base = self.windows;
+        self.windows += windows.len();
+        let mut results: Vec<Node> = vec![Node::Raw("?".into(), DataType::Text); funcs.len()];
+        for (wi, w) in windows.iter().enumerate() {
+            let own: Vec<Node> = c.output.clone();
+            // name_active_windows()
+            let name = w.name.clone().unwrap_or_else(|| {
+                let taken = |n: &String| windows.iter().any(|x| x.name.as_ref() == Some(n));
+                let unnamed = windows[..wi].iter().filter(|x| x.name.is_none()).count();
+                (1..).map(|k| format!("w{k}")).filter(|n| !taken(n)).nth(base + unnamed).expect("a free name")
+            });
+            let keys = |this: &mut Self, own: &[Node]| -> (Vec<(Node, String)>, Vec<(Node, String)>) {
+                let part = w.partition.iter().map(|e| (this.expr(e, own, env), String::new())).collect();
+                let ord = w.order.iter().map(|k| (this.expr(&k.expr, own, env), sort_options(k.desc, k.nulls_first))).collect();
+                (part, ord)
+            };
+            let sorted = !w.partition.is_empty() || !w.order.is_empty();
+            let (mut part, mut ord) = keys(self, &own);
+            if sorted {
+                part.iter_mut().chain(ord.iter_mut()).for_each(|(n, _)| *n = below(n.clone()));
+                let mut ks: Vec<(Node, String)> = Vec::new();
+                for k in part.iter().chain(&ord) {
+                    if !ks.iter().any(|x| x.0 == k.0) {
+                        ks.push(k.clone());
+                    }
+                }
+                let output = c.output.iter().cloned().map(below).collect();
+                c = Ex { children: vec![c], output, projects: false, derived: Some((rows, rows)), props: vec![("Sort Key", Prop::Keys(ks))], ..Ex::new("Sort", p) };
+            }
+            for (i, f) in funcs.iter().enumerate().filter(|(_, f)| f.winref == wi) {
+                results[i] = self.window_func(f, &name, &cols, env);
+            }
+            // PostgreSQL shows no direction here
+            let bare = |v: Vec<(Node, String)>| v.into_iter().map(|(n, _)| (n, String::new())).collect();
+            let frame = self.frame(&w.frame, env);
+            let last = wi + 1 == windows.len();
+            let mut ex = Ex::new("WindowAgg", p);
+            ex.props.push(("Window", Prop::Window { name, partition: bare(part), order: bare(ord), frame }));
+            if !last {
+                ex.derived = Some((rows, rows));
+            }
+            self.take_subs(&mut ex);
+            ex.children.push(c);
+            ex.output = cols[..ncols].iter().cloned().chain(funcs.iter().enumerate().filter(|(_, f)| f.winref <= wi).map(|(i, f)| if f.winref < wi { below(results[i].clone()) } else { results[i].clone() })).collect();
+            c = ex;
+        }
+        for (f, r) in funcs.iter().zip(results).rev() {
+            cols.push(if f.winref + 1 == windows.len() { r } else { below(r) });
+        }
+        Shown { ex: c, out: cols, pending: None, trimmed: false }
+    }
+
+    fn window_func(&mut self, f: &WinFunc, window: &str, cols: &[Node], env: &Env) -> Node {
+        let reg = self.reg;
+        let found = reg.wins.iter().find(|(x, _)| x.kind == f.kind && x.args.len() == f.args.len() && x.args.iter().zip(&f.args).all(|(a, b)| shape(a).expr == shape(b).expr));
+        let Some((_, Node::WindowFunc { name, args, .. })) = found else { return Node::Raw("?".into(), f.ty.clone()) };
+        let mut out = Vec::new();
+        for (x, n) in f.args.iter().zip(args) {
+            let bare = match (x, n) {
+                (_, Node::RelabelType { .. } | Node::CoerceViaIO { .. } | Node::FuncExpr { .. }) => x,
+                (BExpr::Cast { expr, explicit: false, .. }, _) => expr,
+                (x, _) => x,
+            };
+            out.push(self.expr(bare, cols, env));
+        }
+        let filter = f.filter.as_ref().map(|e| Box::new(self.expr(e, cols, env)));
+        Node::Over { name: name.clone(), args: out, filter, window: window.to_string(), ty: f.ty.clone() }
+    }
+
+    /// get_window_frame_options(), for a frame other than the default
+    fn frame(&mut self, f: &WindowFrame, env: &Env) -> Vec<Frag> {
+        use crate::ast::{FrameExclude as X, FrameMode as M};
+        let mut v = Vec::new();
+        let default = f.mode == M::Range && f.start == FrameBoundSpec::UnboundedPreceding && f.end == FrameBoundSpec::CurrentRow && f.exclude == X::NoOthers;
+        if default {
+            return v;
+        }
+        v.push(Frag::Text(match f.mode {
+            M::Range => "RANGE ",
+            M::Rows => "ROWS ",
+            M::Groups => "GROUPS ",
+        }));
+        let between = f.end != FrameBoundSpec::CurrentRow;
+        if between {
+            v.push(Frag::Text("BETWEEN "));
+        }
+        for (i, b) in [&f.start, &f.end].into_iter().enumerate().take(1 + between as usize) {
+            if i == 1 {
+                v.push(Frag::Text("AND "));
+            }
+            match b {
+                FrameBoundSpec::UnboundedPreceding => v.push(Frag::Text("UNBOUNDED PRECEDING ")),
+                FrameBoundSpec::UnboundedFollowing => v.push(Frag::Text("UNBOUNDED FOLLOWING ")),
+                FrameBoundSpec::CurrentRow => v.push(Frag::Text("CURRENT ROW ")),
+                FrameBoundSpec::Preceding(e) | FrameBoundSpec::Following(e) => {
+                    // the offsets of ROWS and GROUPS are bigint
+                    let e = if let BExpr::Cast { expr, .. } = e { &**expr } else { e };
+                    v.push(Frag::Expr(match e {
+                        BExpr::Const(d) if f.mode != M::Range && d.as_i64().is_some() => self.const_node(&Datum::Int8(d.as_i64().expect("tested")), None),
+                        e => self.expr(e, &[], env),
+                    }));
+                    v.push(Frag::Text(if matches!(b, FrameBoundSpec::Preceding(_)) { " PRECEDING " } else { " FOLLOWING " }));
+                }
+            }
+        }
+        match f.exclude {
+            X::CurrentRow => v.push(Frag::Text("EXCLUDE CURRENT ROW ")),
+            X::Group => v.push(Frag::Text("EXCLUDE GROUP ")),
+            X::Ties => v.push(Frag::Text("EXCLUDE TIES ")),
+            X::NoOthers => {}
+        }
+        v
+    }
+}
+
+// ----------------------------------------------------------------------
+// Output (explain_format.c)
+// ----------------------------------------------------------------------
+
+struct Writer {
+    format: Format,
+    buf: String,
+    indent: usize,
+    /// JSON and YAML: whether each open group has had an item
+    groups: Vec<bool>,
+}
+
+impl Writer {
+    fn spaces(&mut self) {
+        self.buf.extend(std::iter::repeat_n(' ', 2 * self.indent));
+    }
+
+    /// ExplainJSONLineEnding() and ExplainYAMLLineStarting()
+    fn item(&mut self) {
+        let first = !std::mem::replace(self.groups.last_mut().expect("an open group"), true);
+        match self.format {
+            Format::Json => {
+                if !first {
+                    self.buf.push(',');
+                }
+                self.buf.push('\n');
+                self.spaces();
+            }
+            Format::Yaml if !first => {
+                self.buf.push('\n');
+                self.spaces();
+            }
+            _ => {}
+        }
+    }
+
+    fn open(&mut self, kind: &str, label: Option<&str>, labeled: bool) {
+        match self.format {
+            Format::Text => return,
+            Format::Xml => {
+                self.spaces();
+                self.buf.push_str(&format!("<{}>\n", kind.replace(' ', "-")));
+            }
+            Format::Json => {
+                self.item();
+                if let Some(l) = label {
+                    self.buf.push_str(&format!("{}: ", json_string(l)));
+                }
+                self.buf.push(if labeled { '{' } else { '[' });
+                self.groups.push(false);
+            }
+            Format::Yaml => {
+                self.item();
+                match label {
+                    Some(l) => self.buf.push_str(&format!("{l}: ")),
+                    None => self.buf.push_str("- "),
+                }
+                self.groups.push(label.is_some());
+            }
+        }
+        self.indent += 1;
+    }
+
+    fn close(&mut self, kind: &str, labeled: bool) {
+        match self.format {
+            Format::Text => return,
+            Format::Xml => {
+                self.indent -= 1;
+                self.spaces();
+                self.buf.push_str(&format!("</{}>\n", kind.replace(' ', "-")));
+                return;
+            }
+            Format::Json => {
+                self.indent -= 1;
+                self.buf.push('\n');
+                self.spaces();
+                self.buf.push(if labeled { '}' } else { ']' });
+            }
+            Format::Yaml => self.indent -= 1,
+        }
+        self.groups.pop();
+    }
+
+    /// ExplainProperty(): `raw` values are numbers and booleans
+    fn property(&mut self, label: &str, value: &str, unit: &str, raw: bool) {
+        match self.format {
+            Format::Text => {
+                self.spaces();
+                let sep = if unit.is_empty() { "" } else { " " };
+                self.buf.push_str(&format!("{label}: {value}{sep}{unit}\n"));
+            }
+            Format::Xml => {
+                self.spaces();
+                let tag = label.replace(' ', "-");
+                self.buf.push_str(&format!("<{tag}>{}</{tag}>\n", xml_text(value)));
+            }
+            Format::Json | Format::Yaml => {
+                self.item();
+                let v = if raw { value.to_string() } else { json_string(value) };
+                let l = if self.format == Format::Json { json_string(label) } else { label.to_string() };
+                self.buf.push_str(&format!("{l}: {v}"));
+            }
+        }
+    }
+    fn text(&mut self, label: &str, value: &str) {
+        self.property(label, value, "", false);
+    }
+    fn raw(&mut self, label: &str, value: &str) {
+        self.property(label, value, "", true);
+    }
+
+    fn list(&mut self, label: &str, items: &[String]) {
+        match self.format {
+            Format::Text => self.text(label, &items.join(", ")),
+            Format::Xml => {
+                let tag = label.replace(' ', "-");
+                self.spaces();
+                self.buf.push_str(&format!("<{tag}>\n"));
+                for i in items {
+                    self.spaces();
+                    self.buf.push_str(&format!("  <Item>{}</Item>\n", xml_text(i)));
+                }
+                self.spaces();
+                self.buf.push_str(&format!("</{tag}>\n"));
+            }
+            Format::Json => {
+                self.item();
+                let v: Vec<String> = items.iter().map(|i| json_string(i)).collect();
+                self.buf.push_str(&format!("{}: [{}]", json_string(label), v.join(", ")));
+            }
+            Format::Yaml => {
+                self.item();
+                self.buf.push_str(&format!("{label}: "));
+                for i in items {
+                    self.buf.push('\n');
+                    self.spaces();
+                    self.buf.push_str(&format!("  - {}", json_string(i)));
+                }
+            }
+        }
+    }
+}
+
+fn json_string(s: &str) -> String {
+    let mut b = String::new();
+    crate::adt::json::escape_json(&mut b, s);
+    b
+}
+
+/// escape_xml()
+fn xml_text(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\r', "&#x0d;")
+}
+
+struct Printer<'a> {
+    w: Writer,
+    o: Options,
+    vars: &'a [(String, String)],
+    several: bool,
+    instr: Option<&'a Instrumentation>,
+}
+
+impl Printer<'_> {
+    fn expr(&self, n: &Node, qualify: bool) -> String {
+        crate::ruleutils::deparse_for_explain(n, self.vars, qualify)
+    }
+
+    /// Conditions as one expression (make_ands_explicit)
+    fn quals(&self, q: &[Node], qualify: bool) -> String {
+        match q {
+            [one] => self.expr(one, qualify),
+            many => self.expr(&Node::BoolExpr { op: BoolOp::And, args: many.to_vec() }, qualify),
+        }
+    }
+
+    fn keys(&self, ks: &[(Node, String)]) -> Vec<String> {
+        ks.iter().map(|(n, o)| format!("{}{o}", self.expr(n, self.several || self.o.verbose))).collect()
+    }
+
+    /// What the node did: loops, rows a loop, times, rows filtered out
+    fn counts(&self, ex: &Ex) -> Option<(f64, f64, Duration, Duration, f64)> {
+        let m = self.instr?.nodes.borrow();
+        let get = |k: usize| m.get(&k).copied().unwrap_or_default();
+        if let Some((rows, loops)) = ex.derived {
+            if rows == 0 {
+                // an Append below a UNION
+                let (a, b) = (get(ex.removed[0].0), get(ex.removed[0].1));
+                return (a.loops > 0).then(|| (a.loops as f64, (a.rows + b.rows) as f64 / a.loops as f64, a.startup, a.total + b.total, 0.0));
+            }
+            let r = get(rows);
+            let n = if rows == loops { r.loops } else { get(loops).rows };
+            if n == 0 || r.loops == 0 {
+                return None;
+            }
+            let per = if rows == loops { r.rows as f64 / n as f64 } else { r.rows as f64 };
+            return Some((n as f64, per, r.total, r.total, 0.0));
+        }
+        let i = get(ex.key);
+        if i.loops == 0 {
+            return None;
+        }
+        let mut removed: u64 = ex.removed.iter().map(|(a, b)| get(*a).rows.saturating_sub(get(*b).rows)).sum();
+        removed += i.fetched.saturating_sub(i.rows);
+        let n = i.loops as f64;
+        Some((n, i.rows as f64 / n, i.startup / i.loops as u32, i.total / i.loops as u32, removed as f64 / n))
+    }
+
+    /// ExplainNode()
+    fn node(&mut self, ex: &Ex, relationship: Option<&str>, name: Option<&str>) {
+        let text = self.o.format == Format::Text;
+        let saved = self.w.indent;
+        self.w.open("Plan", if relationship.is_some() { None } else { Some("Plan") }, true);
+        if text {
+            if let Some(n) = name {
+                self.w.spaces();
+                self.w.buf.push_str(&format!("{n}\n"));
+                self.w.indent += 1;
+            }
+            if self.w.indent > 0 {
+                self.w.spaces();
+                self.w.buf.push_str("->  ");
+                self.w.indent += 2;
+            }
+            self.w.buf.push_str(&ex.pname);
+            self.w.indent += 1;
+        } else {
+            self.w.text("Node Type", ex.sname);
+            if let Some(s) = ex.strategy {
+                self.w.text("Strategy", s);
+            }
+            if ex.sname == "Aggregate" {
+                self.w.text("Partial Mode", "Simple");
+            }
+            if let Some(o) = ex.operation {
+                self.w.text("Operation", o);
+            }
+            if let Some(r) = relationship {
+                self.w.text("Parent Relationship", r);
+            }
+            if let Some(n) = name {
+                self.w.text("Subplan Name", n);
+            }
+            self.w.raw("Parallel Aware", "false");
+            self.w.raw("Async Capable", "false");
+        }
+        if let Some(i) = &ex.index {
+            let bitmap = ex.sname == "Bitmap Index Scan";
+            if text {
+                self.w.buf.push_str(&format!(" {} {}", if bitmap { "on" } else { "using" }, quote_identifier(i)));
+            } else {
+                if !bitmap {
+                    self.w.text("Scan Direction", "Forward");
+                }
+                self.w.text("Index Name", i);
+            }
+        }
+        if let Some(t) = &ex.target {
+            if text {
+                self.w.buf.push_str(" on");
+                if let Some(n) = &t.name {
+                    let schema = t.schema.map(|s| format!("{s}.")).unwrap_or_default();
+                    self.w.buf.push_str(&format!(" {schema}{}", quote_identifier(n)));
+                }
+                if t.name.as_ref() != Some(&t.alias) {
+                    self.w.buf.push_str(&format!(" {}", quote_identifier(&t.alias)));
+                }
+            } else {
+                if let (Some(tag), Some(n)) = (t.tag, &t.name) {
+                    self.w.text(tag, n);
+                }
+                if let Some(s) = t.schema {
+                    self.w.text("Schema", s);
+                }
+                self.w.text("Alias", &t.alias);
+            }
+        }
+        if let (Some(j), false) = (ex.join, text) {
+            self.w.text("Join Type", j);
+        }
+        if let Some(c) = ex.command {
+            if text { self.w.buf.push_str(&format!(" {c}")) } else { self.w.text("Command", c) }
+        }
+        let counts = self.counts(ex);
+        if self.o.analyze {
+            let ms = |d: Duration| format!("{:.3}", d.as_secs_f64() * 1000.0);
+            match (counts, text) {
+                (Some((loops, rows, startup, total, _)), true) => {
+                    let time = if self.o.timing { format!("time={}..{} ", ms(startup), ms(total)) } else { String::new() };
+                    self.w.buf.push_str(&format!(" (actual {time}rows={rows:.2} loops={loops:.0})"));
+                }
+                (None, true) => self.w.buf.push_str(" (never executed)"),
+                (c, false) => {
+                    let (loops, rows, startup, total, _) = c.unwrap_or_default();
+                    if self.o.timing {
+                        self.w.raw("Actual Startup Time", &ms(startup));
+                        self.w.raw("Actual Total Time", &ms(total));
+                    }
+                    self.w.raw("Actual Rows", &if c.is_some() { format!("{rows:.2}") } else { "0".into() });
+                    self.w.raw("Actual Loops", &format!("{loops:.0}"));
+                }
+            }
+        }
+        if text { self.w.buf.push('\n') } else { self.w.raw("Disabled", "false") }
+        let upper = self.several || self.o.verbose;
+        if self.o.verbose && !ex.no_output && !ex.output.is_empty() {
+            let items: Vec<String> = ex.output.iter().map(|n| self.expr(n, self.several)).collect();
+            self.w.list("Output", &items);
+        }
+        let removed = counts.map(|c| c.4).unwrap_or(0.0);
+        let say_removed = |p: &mut Self, what: &str| {
+            if p.o.analyze && (removed > 0.0 || !text) {
+                p.w.raw(&format!("Rows Removed by {what}"), &format!("{removed:.0}"));
+            }
+        };
+        for (label, prop) in &ex.props {
+            match prop {
+                Prop::Scan(q) | Prop::Upper(q) if q.is_empty() => {}
+                Prop::Scan(q) => {
+                    let s = self.quals(q, self.o.verbose);
+                    self.w.text(label, &s);
+                }
+                Prop::Upper(q) => {
+                    let s = self.quals(q, upper);
+                    self.w.text(label, &s);
+                }
+                Prop::Keys(ks) => {
+                    let ks = self.keys(ks);
+                    self.w.list(label, &ks);
+                }
+                Prop::Text(s) => self.w.text(label, s),
+                Prop::Window { name, partition, order, frame } => {
+                    let mut parts = Vec::new();
+                    if !partition.is_empty() {
+                        parts.push(format!("PARTITION BY {}", self.keys(partition).join(", ")));
+                    }
+                    if !order.is_empty() {
+                        parts.push(format!("ORDER BY {}", self.keys(order).join(", ")));
+                    }
+                    if !frame.is_empty() {
+                        let f: String = frame
+                            .iter()
+                            .map(|x| match x {
+                                Frag::Text(t) => t.to_string(),
+                                Frag::Expr(n) => self.expr(n, upper),
+                            })
+                            .collect();
+                        parts.push(f.trim_end().to_string());
+                    }
+                    let s = format!("{} AS ({})", quote_identifier(name), parts.join(" "));
+                    self.w.text(label, &s);
+                }
+            }
+        }
+        if !ex.filter.is_empty() {
+            let s = self.quals(&ex.filter, if ex.is_scan { self.o.verbose || ex.pname == "Subquery Scan" } else { upper });
+            self.w.text("Filter", &s);
+            say_removed(self, "Filter");
+        }
+        if !ex.before.is_empty() || !ex.children.is_empty() || !ex.after.is_empty() {
+            self.w.open("Plans", Some("Plans"), false);
+            for (rel, name, x) in &ex.before {
+                self.node(x, Some(rel), Some(name));
+            }
+            for (i, x) in ex.children.iter().enumerate() {
+                let rel = match i {
+                    _ if ex.members => "Member",
+                    _ if ex.sname == "Subquery Scan" => "Subquery",
+                    0 => "Outer",
+                    _ => "Inner",
+                };
+                self.node(x, Some(rel), None);
+            }
+            for (rel, name, x) in &ex.after {
+                self.node(x, Some(rel), Some(name));
+            }
+            self.w.close("Plans", false);
+        }
+        self.w.close("Plan", true);
+        if text {
+            self.w.indent = saved;
+        }
+    }
+}
+
+/// The target of INSERT, UPDATE or DELETE
+pub struct Modify<'a> {
+    pub operation: &'static str,
+    pub table: &'a str,
+    pub alias: &'a str,
+}
+
+pub struct Statement<'a> {
+    pub query: &'a Query,
+    pub modify: Option<Modify<'a>>,
+    pub params: &'a [Datum],
+    pub param_types: &'a [Option<DataType>],
+    pub planning: Duration,
+    /// ANALYZE: the counts and the time it took
+    pub run: Option<(&'a Instrumentation, Duration)>,
+}
+
+/// ExplainOnePlan(): the rows of the result
+pub fn explain(cat: &Catalog, reg: &Registry, o: Options, st: &Statement) -> Vec<String> {
+    let mut e = Explainer {
+        cat,
+        reg,
+        params: st.params,
+        param_types: st.param_types,
+        verbose: o.verbose,
+        vars: vec![],
+        names: HashSet::new(),
+        named: HashMap::new(),
+        planned: vec![],
+        rtable: 0,
+        subnames: HashMap::new(),
+        counts: HashMap::new(),
+        shown_subs: HashSet::new(),
+        subs: vec![],
+        inits: vec![],
+        windows: 0,
+    };
+    let target = st.modify.as_ref().map(|m| {
+        // an INSERT's target is a relation of its own
+        let alias = if m.operation == "Insert" {
+            e.rtable += 1;
+            e.unique_name(m.alias)
+        } else {
+            m.alias.to_string()
+        };
+        Target { tag: Some("Relation Name"), name: Some(m.table.to_string()), schema: o.verbose.then_some("public"), alias }
+    });
+    e.number(&st.query.plan);
+    e.name_relations(&st.query.plan);
+    for q in std::mem::take(&mut e.planned) {
+        e.name_relations(&q.plan);
+    }
+    let mut top = e.query(st.query, &vec![]);
+    top.ex.output = top.out;
+    let mut ex = top.ex;
+    if let (Some(m), Some(target)) = (&st.modify, target) {
+        ex = Ex { pname: m.operation.into(), sname: "ModifyTable", operation: Some(m.operation), target: Some(target), children: vec![ex], ..Default::default() };
+    }
+    let several = e.rtable > 1;
+    let w = Writer { format: o.format, buf: String::new(), indent: 0, groups: vec![false] };
+    let mut p = Printer { w, o, vars: &e.vars, several, instr: st.run.map(|r| r.0) };
+    match o.format {
+        Format::Text => {}
+        Format::Json => {
+            p.w.buf.push('[');
+            p.w.indent = 1;
+        }
+        Format::Xml => {
+            p.w.buf.push_str("<explain xmlns=\"http://www.postgresql.org/2009/explain\">\n");
+            p.w.indent = 1;
+        }
+        Format::Yaml => {}
+    }
+    p.w.open("Query", None, true);
+    p.node(&ex, None, None);
+    let ms = |d: Duration| format!("{:.3}", d.as_secs_f64() * 1000.0);
+    if o.summary {
+        p.w.property("Planning Time", &ms(st.planning), "ms", true);
+    }
+    if let Some((_, took)) = st.run {
+        if o.format != Format::Text {
+            p.w.open("Triggers", Some("Triggers"), false);
+            p.w.close("Triggers", false);
+        }
+        if o.summary {
+            p.w.property("Execution Time", &ms(took), "ms", true);
+        }
+    }
+    p.w.close("Query", true);
+    let buf = match o.format {
+        Format::Text => return p.w.buf.lines().map(String::from).collect(),
+        Format::Json => format!("{}\n]", p.w.buf),
+        Format::Xml => format!("{}</explain>", p.w.buf),
+        Format::Yaml => p.w.buf,
+    };
+    vec![buf]
+}

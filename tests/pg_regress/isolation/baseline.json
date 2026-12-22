@@ -17,7 +17,7 @@
  "partial-index": {"file": "fail", "pass": 0, "order": 0, "fail": 20, "lost": 0, "total": 20},
  "two-ids": {"file": "fail", "pass": 59, "order": 0, "fail": 31, "lost": 0, "total": 90},
  "multiple-row-versions": {"file": "fail", "pass": 0, "order": 0, "fail": 1, "lost": 0, "total": 1},
- "index-only-scan": {"file": "fail", "pass": 0, "order": 0, "fail": 6, "lost": 0, "total": 6},
+ "index-only-scan": {"file": "fail", "pass": 2, "order": 0, "fail": 4, "lost": 0, "total": 6},
  "index-only-bitmapscan": {"file": "fail", "pass": 0, "order": 0, "fail": 1, "lost": 0, "total": 1},
  "predicate-lock-hot-tuple": {"file": "fail", "pass": 0, "order": 0, "fail": 1, "lost": 0, "total": 1},
  "update-conflict-out": {"file": "fail", "pass": 0, "order": 0, "fail": 2, "lost": 0, "total": 2},

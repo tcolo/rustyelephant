@@ -144,7 +144,7 @@ pub fn query_uses_column(q: &SelectStmt, col: &str) -> bool {
         let mut exprs: Vec<&Expr> = Vec::new();
         for t in &q.targets {
             match t {
-                crate::ast::SelectItem::Star(_) => return true,
+                crate::ast::SelectItem::Star(..) => return true,
                 crate::ast::SelectItem::Expr { expr, .. } => exprs.push(expr),
             }
         }
@@ -256,12 +256,42 @@ fn delete_row(storage: &Storage, txn: &mut Txn, name: &str) -> PgResult<()> {
     Ok(())
 }
 
+/// `*` stands for the columns there are when the view is created, not for
+/// those its relations get later: write them into the stored query
+fn expand_stars(cat: &Catalog, info: &SessionInfo, c: &CreateViewStmt) -> PgResult<CreateViewStmt> {
+    let mut c = c.clone();
+    let parse = |sql: &str| match crate::parser::parse(sql).ok().and_then(|v| v.into_iter().next()) {
+        Some(Statement::Select(q)) => Some(q),
+        _ => None,
+    };
+    let Some(q) = parse(&c.query_sql) else { return Ok(c) };
+    let mut b = Binder::new(cat, info, &[]);
+    b.stars = Some(Vec::new());
+    b.bind_select(&q)?;
+    let mut stars = b.stars.take().unwrap_or_default();
+    stars.sort_by_key(|s| std::cmp::Reverse(s.0));
+    stars.dedup_by_key(|s| s.0);
+    let mut text: Vec<char> = c.query_sql.chars().collect();
+    for (start, end, columns) in stars {
+        let table = text[start..end].iter().collect::<String>().eq_ignore_ascii_case("table");
+        let new = if table { format!("SELECT {columns} FROM") } else { columns };
+        text.splice(start..end, new.chars());
+    }
+    let sql: String = text.into_iter().collect();
+    if let Some(q) = parse(&sql) {
+        c.query = *q;
+        c.query_sql = sql;
+    }
+    Ok(c)
+}
+
 /// DefineView()
 pub fn create_view(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, c: &CreateViewStmt) -> PgResult<ExecResult> {
     if c.query.into.is_some() {
         return pg_err!(code::FEATURE_NOT_SUPPORTED, "views must not contain SELECT INTO");
     }
     let mut columns = query_columns(cat, info, &c.query)?;
+    let c = &expand_stars(cat, info, c)?;
     if c.columns.len() > columns.len() {
         return pg_err!(code::SYNTAX_ERROR, "CREATE VIEW specifies more column names than columns");
     }

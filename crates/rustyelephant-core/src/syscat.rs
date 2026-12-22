@@ -2455,7 +2455,21 @@ impl Srf {
     pub fn name(self) -> String {
         match self {
             Srf::Json(j) => j.name(),
-            other => format!("{other:?}").to_lowercase(),
+            Srf::GenerateSeries | Srf::GenerateSeriesTs => "generate_series".into(),
+            // the variants are named after their functions
+            other => {
+                let mut s = String::new();
+                for c in format!("{other:?}").chars() {
+                    if c.is_ascii_uppercase() && !s.is_empty() {
+                        s.push('_');
+                    }
+                    s.push(c.to_ascii_lowercase());
+                }
+                match s.as_str() {
+                    "text_to_table" => "string_to_table".into(),
+                    _ => s,
+                }
+            }
         }
     }
 
