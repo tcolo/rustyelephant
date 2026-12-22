@@ -38,7 +38,7 @@ struct RangeEntry {
 impl RangeEntry {
     /// What EXPLAIN needs to know of a scan
     fn rel(&self, name: &str) -> std::sync::Arc<Rel> {
-        Rel { alias: self.alias.clone(), name: name.into(), system: false, cols: self.cols.iter().map(|c| (c.name.clone(), c.ty.clone())).collect() }.into()
+        Rel { alias: self.alias.clone(), name: name.into(), system: false, cte: false, cols: self.cols.iter().map(|c| (c.name.clone(), c.ty.clone())).collect() }.into()
     }
 }
 
@@ -50,6 +50,11 @@ struct CteDef {
     query: SelectStmt,
     recursive: bool,
     loc: Loc,
+    /// a data-modifying statement instead of the query, what it returns,
+    /// and whether the statement is running, so that this has to be there
+    dml: Option<Box<ast::Statement>>,
+    result: Option<ast::CteResult>,
+    running: bool,
     /// while its recursive term is being analyzed: the work table and the
     /// non-recursive term's columns (usize::MAX: while the non-recursive
     /// term is analyzed, where a reference is an error)
@@ -147,6 +152,9 @@ pub struct Binder<'a> {
     /// WITH queries of the list being analyzed that are not visible yet
     /// (forward references), for the error's detail
     hidden_ctes: Vec<String>,
+    /// the next WITH clause is that of the whole statement, which may have
+    /// data-modifying queries
+    pub modifying_with: bool,
     /// CREATE VIEW: the place of each `*` in the text, and its columns
     pub stars: Option<Vec<(usize, usize, String)>>,
     /// EXPLAIN: a record of the expressions
@@ -165,7 +173,7 @@ type Typed = (BExpr, DataType);
 
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, session: &'a SessionInfo, param_hints: &[Option<DataType>]) -> Self {
-        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), lateral_from: false, view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None }
+        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), modifying_with: false, lateral_from: false, view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None }
     }
 
     /// Final parameter types; unresolved ones default to text (as PG does
@@ -442,13 +450,78 @@ impl<'a> Binder<'a> {
 
     /// The WITH clause of INSERT, UPDATE or DELETE, for the whole statement
     pub fn push_with(&mut self, w: &ast::WithClause) -> PgResult<()> {
+        let top = std::mem::take(&mut self.modifying_with);
+        let def = |c: &ast::Cte, recursive: bool| CteDef {
+            name: c.name.clone(),
+            columns: c.columns.clone(),
+            query: (*c.query).clone(),
+            recursive,
+            loc: c.loc,
+            dml: c.dml.clone(),
+            result: c.result.clone(),
+            running: c.result.is_some(),
+            worktable: None,
+        };
+        if let Some(o) = &w.outer {
+            self.ctes.extend(o.ctes.iter().map(|c| def(c, o.recursive)));
+        }
         for (i, c) in w.ctes.iter().enumerate() {
             if w.ctes[..i].iter().any(|d| d.name == c.name) {
                 return Err(errpos(PgError::new("42712", format!("WITH query name \"{}\" specified more than once", c.name)), c.loc.get()));
             }
-            self.ctes.push(CteDef { name: c.name.clone(), columns: c.columns.clone(), query: (*c.query).clone(), recursive: w.recursive, loc: c.loc, worktable: None });
         }
-        if w.recursive { crate::parse_cte::check_recursion(w) } else { Ok(()) }
+        let base = self.ctes.len();
+        if w.recursive {
+            self.ctes.extend(w.ctes.iter().map(|c| def(c, true)));
+            crate::parse_cte::check_recursion(w)?;
+        }
+        for (i, c) in w.ctes.iter().enumerate() {
+            if !w.recursive {
+                self.ctes.push(def(c, false));
+            }
+            if c.dml.is_some() && c.result.is_none() {
+                if self.ctes[base + i].result.is_none() {
+                    self.describe_cte(base + i, &w.ctes[i + 1..])?;
+                }
+                // analyzeCTE()
+                if !top {
+                    let e = PgError::new(code::FEATURE_NOT_SUPPORTED, "WITH clause containing a data-modifying statement must be at the top level");
+                    return Err(errpos(e, c.loc.get()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The columns a data-modifying WITH query returns
+    fn describe_cte(&mut self, k: usize, later: &[ast::Cte]) -> PgResult<()> {
+        let explain = self.explain.take();
+        let r = self.within_cte(k, later, |b, s| crate::engine::describe_statement(b, s));
+        self.explain = explain;
+        self.ctes[k].result = Some(ast::CteResult { columns: r?, rows: None });
+        Ok(())
+    }
+
+    /// Analyze a data-modifying WITH query, which sees those before it (or
+    /// all of a WITH RECURSIVE), but nothing else of the statement; `later`
+    /// are those not known yet
+    pub fn within_cte<T>(&mut self, k: usize, later: &[ast::Cte], f: impl FnOnce(&mut Self, &ast::Statement) -> PgResult<T>) -> PgResult<T> {
+        let s = self.ctes[k].dml.clone().expect("a data-modifying query");
+        let saved = if self.ctes[k].recursive { Vec::new() } else { self.ctes.split_off(k) };
+        let (nhidden, nctes) = (self.hidden_ctes.len(), self.ctes.len());
+        self.hidden_ctes.extend(saved.iter().map(|c| c.name.clone()).chain(later.iter().map(|c| c.name.clone())));
+        let scopes = std::mem::replace(&mut self.scopes, vec![Scope::new()]);
+        let r = f(self, &s);
+        self.scopes = scopes;
+        self.hidden_ctes.truncate(nhidden);
+        self.ctes.truncate(nctes);
+        self.ctes.extend(saved);
+        r
+    }
+
+    /// What the data-modifying queries among the first WITH queries return
+    pub fn cte_results(&self) -> Vec<Option<ast::CteResult>> {
+        self.ctes.iter().map(|c| c.result.clone()).collect()
     }
 
     fn bind_select_core(&mut self, s: &SelectStmt, tail: bool) -> PgResult<Query> {
@@ -1024,6 +1097,20 @@ impl<'a> Binder<'a> {
                     }
                     // the recursive reference: the work table
                     Some((id, cols)) => (Plan::WorkTableScan { id: *id, rel: Default::default() }, cols.clone()),
+                    None if cte.dml.is_some() => {
+                        if cte.result.is_none() {
+                            self.describe_cte(k, &[])?;
+                        }
+                        let result = self.ctes[k].result.clone().expect("described");
+                        let Some(columns) = result.columns else {
+                            return Err(errpos(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("WITH query \"{name}\" does not have a RETURNING clause")), loc.get()));
+                        };
+                        if cte.running && result.rows.is_none() {
+                            return pg_err!(code::INTERNAL_ERROR, "WITH query \"{name}\" has not run yet");
+                        }
+                        let rows = result.rows.map(|r| (*r).clone()).unwrap_or_default();
+                        (Plan::Values { rows, rel: Default::default() }, columns)
+                    }
                     None => {
                         let q = self.without_siblings(|b| b.bind_cte(k))?;
                         (Plan::SubqueryScan { query: Box::new(Query { plan: q.plan, columns: q.columns.clone() }), rel: Default::default() }, q.columns)
@@ -1045,6 +1132,9 @@ impl<'a> Binder<'a> {
                 let mut plan = plan;
                 if let Plan::WorkTableScan { rel, .. } | Plan::SubqueryScan { rel, .. } = &mut plan {
                     *rel = ent.rel(name);
+                }
+                if let Plan::Values { rel, .. } = &mut plan {
+                    *rel = Rel { cte: true, ..(*ent.rel(name)).clone() }.into();
                 }
                 Ok((plan, vec![ent], width))
             }

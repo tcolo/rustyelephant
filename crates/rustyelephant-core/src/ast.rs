@@ -248,6 +248,9 @@ impl WindowSpec {
 pub struct WithClause {
     pub recursive: bool,
     pub ctes: Vec<Cte>,
+    /// while one of its data-modifying queries runs: the WITH clause that
+    /// query is in, as far as it sees it
+    pub outer: Option<Box<WithClause>>,
 }
 
 /// CommonTableExpr: name [(columns)] AS [[NOT] MATERIALIZED] (query)
@@ -256,7 +259,55 @@ pub struct Cte {
     pub name: String,
     pub columns: Vec<String>,
     pub query: Box<SelectStmt>,
+    /// INSERT, UPDATE or DELETE instead of the query
+    pub dml: Option<Box<Statement>>,
+    /// what that returns, while the statement runs
+    pub result: Option<CteResult>,
     pub loc: Loc,
+}
+
+/// What a data-modifying WITH query returns
+#[derive(Debug, Clone, PartialEq)]
+pub struct CteResult {
+    /// None without RETURNING
+    pub columns: Option<Vec<crate::plan::OutputColumn>>,
+    /// None until it has run
+    pub rows: Option<std::sync::Arc<Vec<crate::catalog::Row>>>,
+}
+
+impl WithClause {
+    /// the first data-modifying query (hasModifyingCTE)
+    pub fn modifying(&self) -> Option<&Cte> {
+        self.ctes.iter().find(|c| c.dml.is_some())
+    }
+}
+
+/// The first data-modifying query of an optional WITH clause
+pub fn modifying(w: &Option<WithClause>) -> Option<&Cte> {
+    w.as_ref().and_then(WithClause::modifying)
+}
+
+impl Statement {
+    /// The WITH clause of a query or of INSERT, UPDATE or DELETE
+    pub fn with(&self) -> Option<&WithClause> {
+        match self {
+            Statement::Select(s) => s.with.as_ref(),
+            Statement::Insert(i) => i.with.as_ref(),
+            Statement::Update(u) => u.with.as_ref(),
+            Statement::Delete(d) => d.with.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn with_mut(&mut self) -> Option<&mut Option<WithClause>> {
+        match self {
+            Statement::Select(s) => Some(&mut s.with),
+            Statement::Insert(i) => Some(&mut i.with),
+            Statement::Update(u) => Some(&mut u.with),
+            Statement::Delete(d) => Some(&mut d.with),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

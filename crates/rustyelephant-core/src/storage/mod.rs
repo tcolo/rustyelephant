@@ -77,6 +77,9 @@ pub struct Txn {
     pub oxid: Oxid,
     /// repeatable-read snapshot: sees commits with csn <= snapshot
     pub snapshot: Csn,
+    /// its own changes from here on are not visible to it: those of the
+    /// running statement, if that has several parts
+    hide: UndoLoc,
     undo: Vec<(TreeId, Key, UndoLoc)>,
     ops: Vec<WalOp>,
     created: Vec<TreeId>,
@@ -92,6 +95,13 @@ pub struct Txn {
     pub wait_on: Option<Oxid>,
     /// it is only waited for as a writer of this table
     wait_writes: Option<TreeId>,
+}
+
+impl Txn {
+    /// what read_version() needs to know its versions
+    fn own(&self) -> (Oxid, UndoLoc) {
+        (self.oxid, self.hide)
+    }
 }
 
 /// Savepoint inside a transaction (used for statement-level retry).
@@ -241,12 +251,17 @@ impl Versions<'_> {
         self.xacts.get(&x).copied().unwrap_or(XState::Committed(0))
     }
 
-    fn visible(&self, h: &TupleHdr, own: Oxid, snap: Csn) -> bool {
-        (own != 0 && h.xact == own) || matches!(self.xstate(h.xact), XState::Committed(c) if c <= snap)
+    fn visible(&self, h: &TupleHdr, own: (Oxid, UndoLoc), snap: Csn) -> bool {
+        if own.0 != 0 && h.xact == own.0 {
+            return h.undo < own.1;
+        }
+        matches!(self.xstate(h.xact), XState::Committed(c) if c <= snap)
     }
 
-    /// Walk the version chain to the version visible to (own, snap).
-    fn read_version(&self, t: &LeafTuple, own: Oxid, snap: Csn) -> Option<Row> {
+    /// Walk the version chain to the version visible to (own, snap); own:
+    /// a transaction, and where those of its changes start that it does
+    /// not see
+    fn read_version(&self, t: &LeafTuple, own: (Oxid, UndoLoc), snap: Csn) -> Option<Row> {
         let (mut hdr, mut row) = (&t.hdr, &t.row);
         loop {
             if self.visible(hdr, own, snap) {
@@ -274,7 +289,7 @@ impl Inner {
         self.versions().xstate(x)
     }
 
-    fn read_version(&self, t: &LeafTuple, own: Oxid, snap: Csn) -> Option<Row> {
+    fn read_version(&self, t: &LeafTuple, own: (Oxid, UndoLoc), snap: Csn) -> Option<Row> {
         self.versions().read_version(t, own, snap)
     }
 
@@ -464,7 +479,7 @@ impl Storage {
         let snapshot = g.last_csn;
         g.xacts.insert(oxid, XState::InProgress);
         g.active.insert(oxid, snapshot);
-        Txn { oxid, snapshot, undo: vec![], ops: vec![], created: vec![], dropped: vec![], ddl: vec![], wrote: BTreeSet::new(), key_locks: vec![], wait_on: None, wait_writes: None }
+        Txn { oxid, snapshot, hide: UndoLoc::MAX, undo: vec![], ops: vec![], created: vec![], dropped: vec![], ddl: vec![], wrote: BTreeSet::new(), key_locks: vec![], wait_on: None, wait_writes: None }
     }
 
     /// Begin a transaction on behalf of a session, so that blocking_pid()
@@ -501,6 +516,28 @@ impl Storage {
         txn.snapshot = csn;
         g.active.insert(txn.oxid, csn);
         true
+    }
+
+    /// Until [`Storage::show_changes`], the transaction does not see what
+    /// it changes: a statement with several parts, all of which see the
+    /// state before it (CommandCounterIncrement() comes after it)
+    pub fn hide_changes(&self, txn: &mut Txn) {
+        let undo = &self.lock().undo;
+        txn.hide = undo.base + undo.recs.len() as u64;
+    }
+
+    pub fn show_changes(&self, txn: &mut Txn) {
+        txn.hide = UndoLoc::MAX;
+    }
+
+    /// Was this tuple changed since hide_changes()? With its latest row,
+    /// unless it was deleted
+    pub fn hidden_change(&self, txn: &Txn, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<Option<Option<Row>>> {
+        if txn.hide == UndoLoc::MAX {
+            return Ok(None);
+        }
+        let t = self.lock().bt.get(tree, key)?;
+        Ok(t.filter(|t| t.hdr.xact == txn.oxid && t.hdr.undo >= txn.hide).map(|t| (!t.hdr.deleted).then_some(t.row)))
     }
 
     pub fn mark(&self, txn: &Txn) -> Mark {
@@ -666,7 +703,7 @@ impl Storage {
         }
         let (bt, v) = g.split();
         let mut out = Vec::new();
-        bt.for_each(tree, &mut |t| out.extend(v.read_version(t, txn.oxid, txn.snapshot).map(|r| (t.key.clone(), r))))?;
+        bt.for_each(tree, &mut |t| out.extend(v.read_version(t, txn.own(), txn.snapshot).map(|r| (t.key.clone(), r))))?;
         Ok(out)
     }
 
@@ -681,7 +718,7 @@ impl Storage {
         let (mut seen, mut out, mut last) = (0, Vec::new(), None);
         bt.for_each_range_while(tree, &KeyRange::default(), &mut |t| {
             seen += 1;
-            out.extend(v.read_version(t, txn.oxid, txn.snapshot));
+            out.extend(v.read_version(t, txn.own(), txn.snapshot));
             if seen == n {
                 last = Some(t.key.clone());
             }
@@ -704,14 +741,14 @@ impl Storage {
         }
         let (bt, v) = g.split();
         let mut out = Vec::new();
-        bt.for_each_range(tree, range, &mut |t| out.extend(v.read_version(t, txn.oxid, txn.snapshot).map(|r| (t.key.clone(), r))))?;
+        bt.for_each_range(tree, range, &mut |t| out.extend(v.read_version(t, txn.own(), txn.snapshot).map(|r| (t.key.clone(), r))))?;
         Ok(out)
     }
 
     pub fn get(&self, txn: &Txn, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<Option<Row>> {
         let mut g = self.lock();
         let t = g.bt.get(tree, key)?;
-        Ok(t.and_then(|t| g.read_version(&t, txn.oxid, txn.snapshot)))
+        Ok(t.and_then(|t| g.read_version(&t, txn.own(), txn.snapshot)))
     }
 
     /// Latest versions regardless of snapshot, for uniqueness checks:
@@ -804,7 +841,7 @@ impl Storage {
         let (bt, v) = g.split();
         let mut out = Vec::new();
         bt.for_each(tree, &mut |t| {
-            if let Some(r) = v.read_version(t, txn.oxid, last) {
+            if let Some(r) = v.read_version(t, txn.own(), last) {
                 let doubt = (t.hdr.deleted && t.hdr.xact != txn.oxid && v.xstate(t.hdr.xact) == XState::InProgress).then_some(t.hdr.xact);
                 out.push((t.key.clone(), r, doubt));
             }
@@ -829,13 +866,13 @@ impl Storage {
         let Ok(i) = l.pos else { return Err(serialization_failure()) };
         let t = g.bt.tuple(l.leaf, i).clone();
         if t.hdr.xact != txn.oxid {
-            let seen = g.read_version(&t, txn.oxid, txn.snapshot);
+            let seen = g.read_version(&t, txn.own(), txn.snapshot);
             let changed = t.hdr.deleted || seen.is_none_or(|r| columns_differ(&r, &t.row, cols));
             // a running transaction has put the row back after a delete that
             // the snapshot does not see: if it aborts, there is no row
             let last = g.last_csn;
             let in_doubt = g.xstate(t.hdr.xact) == XState::InProgress;
-            if in_doubt && !changed && g.read_version(&t, txn.oxid, last).is_none_or(|r| columns_differ(&r, &t.row, cols)) {
+            if in_doubt && !changed && g.read_version(&t, txn.own(), last).is_none_or(|r| columns_differ(&r, &t.row, cols)) {
                 return Err(serialization_failure());
             }
             if changed {
@@ -1143,7 +1180,7 @@ fn write_page(g: &mut Inner, tree: TreeId, pid: PageId, ckpt: u32, horizon: Csn,
         if dirty || block.is_none() {
             // the image holds the latest committed version of every row
             let rows: Vec<(Key, Row)> = match g.bt.body(pid) {
-                Body::Leaf(items) => items.iter().filter_map(|t| g.read_version(t, 0, g.last_csn).map(|r| (t.key.clone(), r))).collect(),
+                Body::Leaf(items) => items.iter().filter_map(|t| g.read_version(t, (0, 0), g.last_csn).map(|r| (t.key.clone(), r))).collect(),
                 _ => unreachable!(),
             };
             let refs: Vec<(&Key, &Row)> = rows.iter().map(|(k, r)| (k, r)).collect();

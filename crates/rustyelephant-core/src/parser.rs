@@ -2389,6 +2389,15 @@ impl<'a> Parser<'a> {
         Ok(Statement::CreateTableAs { name, if_not_exists, columns, query: Box::new(query), with_data, select_into: false })
     }
 
+    /// PreparableStmt, in a WITH clause
+    fn preparable_stmt(&mut self) -> PgResult<Statement> {
+        if self.is_kw("with") || self.is_kw("insert") || self.is_kw("update") || self.is_kw("delete") || self.is_kw("merge") {
+            self.statement()
+        } else {
+            Ok(Statement::Select(Box::new(self.select_stmt()?)))
+        }
+    }
+
     /// with_clause: WITH [RECURSIVE] cte_list
     fn with_clause(&mut self) -> PgResult<WithClause> {
         self.expect_kw("with")?;
@@ -2407,15 +2416,16 @@ impl<'a> Parser<'a> {
                 self.eat_kw("materialized");
             }
             self.expect(&Token::LParen)?;
-            if self.is_kw("insert") || self.is_kw("update") || self.is_kw("delete") || self.is_kw("merge") {
-                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "data-modifying statements in WITH are not implemented yet"));
+            let (mut query, mut dml) = (SelectStmt::default(), None);
+            match self.preparable_stmt()? {
+                Statement::Select(s) => query = *s,
+                s => dml = Some(Box::new(s)),
             }
-            let query = self.select_stmt()?;
             self.expect(&Token::RParen)?;
             if self.is_kw("search") || self.is_kw("cycle") {
                 return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "SEARCH and CYCLE clauses are not implemented yet"));
             }
-            ctes.push(Cte { name, columns, query: Box::new(query), loc });
+            ctes.push(Cte { name, columns, query: Box::new(query), dml, result: None, loc });
             if !self.eat(&Token::Comma) {
                 break;
             }
@@ -2423,7 +2433,7 @@ impl<'a> Parser<'a> {
         if self.is_kw("merge") {
             return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "WITH in front of MERGE is not implemented yet"));
         }
-        Ok(WithClause { recursive, ctes })
+        Ok(WithClause { recursive, ctes, outer: None })
     }
 
     fn select_body(&mut self) -> PgResult<SelectStmt> {

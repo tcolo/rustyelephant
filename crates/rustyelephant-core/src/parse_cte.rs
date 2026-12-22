@@ -55,22 +55,80 @@ impl Walker<'_> {
     fn select(&mut self, s: &SelectStmt) -> PgResult<()> {
         crate::stack::check_stack_depth()?;
         let n = self.inner.len();
-        if let Some(w) = &s.with {
-            if w.recursive {
-                // every name is visible to every query of the list
-                self.inner.extend(w.ctes.iter().map(|c| c.name.clone()));
-                w.ctes.iter().try_for_each(|c| self.select(&c.query))?;
-            } else {
-                // names are visible to the queries after them
-                for c in &w.ctes {
-                    self.select(&c.query)?;
-                    self.inner.push(c.name.clone());
-                }
-            }
-        }
+        self.with(&s.with)?;
         let r = self.select_body(s);
         self.inner.truncate(n);
         r
+    }
+
+    /// The queries of a WITH clause; their names stay in `inner`
+    fn with(&mut self, w: &Option<WithClause>) -> PgResult<()> {
+        let Some(w) = w else { return Ok(()) };
+        if w.recursive {
+            // every name is visible to every query of the list
+            self.inner.extend(w.ctes.iter().map(|c| c.name.clone()));
+            w.ctes.iter().try_for_each(|c| self.cte(c))
+        } else {
+            // names are visible to the queries after them
+            for c in &w.ctes {
+                self.cte(c)?;
+                self.inner.push(c.name.clone());
+            }
+            Ok(())
+        }
+    }
+
+    fn cte(&mut self, c: &Cte) -> PgResult<()> {
+        match &c.dml {
+            Some(s) => self.statement(s),
+            None => self.select(&c.query),
+        }
+    }
+
+    /// A query, or INSERT, UPDATE or DELETE
+    fn statement(&mut self, s: &Statement) -> PgResult<()> {
+        if let Statement::Select(s) = s {
+            return self.select(s);
+        }
+        crate::stack::check_stack_depth()?;
+        let n = self.inner.len();
+        self.with(&s.with().cloned())?;
+        let r = match s {
+            Statement::Insert(i) => {
+                match &i.source {
+                    InsertSource::Values(rows) => rows.iter().flatten().try_for_each(|e| self.expr(e))?,
+                    InsertSource::Select(q) => self.select(q)?,
+                    InsertSource::DefaultValues => {}
+                }
+                if let Some(c) = &i.on_conflict {
+                    self.update(&c.update)?;
+                }
+                self.targets(&i.returning)
+            }
+            Statement::Update(u) => self.update(u),
+            Statement::Delete(d) => {
+                d.using.iter().try_for_each(|f| self.from(f))?;
+                d.where_clause.iter().try_for_each(|e| self.expr(e))?;
+                self.targets(&d.returning)
+            }
+            _ => Ok(()),
+        };
+        self.inner.truncate(n);
+        r
+    }
+
+    fn update(&mut self, u: &UpdateStmt) -> PgResult<()> {
+        u.from.iter().try_for_each(|f| self.from(f))?;
+        let set = u.assignments.iter().map(|(_, e)| e);
+        set.chain(u.subscripts.iter().flatten()).chain(&u.where_clause).try_for_each(|e| self.expr(e))?;
+        self.targets(&u.returning)
+    }
+
+    fn targets(&mut self, t: &[SelectItem]) -> PgResult<()> {
+        t.iter().try_for_each(|t| match t {
+            SelectItem::Expr { expr, .. } => self.expr(expr),
+            SelectItem::Star(..) => Ok(()),
+        })
     }
 
     /// checkWellFormedSelectStmt()
@@ -98,11 +156,7 @@ impl Walker<'_> {
 
     /// The SELECT itself, or the left operand of its set operation
     fn arm(&mut self, s: &SelectStmt) -> PgResult<()> {
-        for t in &s.targets {
-            if let SelectItem::Expr { expr, .. } = t {
-                self.expr(expr)?;
-            }
-        }
+        self.targets(&s.targets)?;
         s.from.iter().try_for_each(|f| self.from(f))?;
         s.where_clause.iter().chain(&s.group_by).chain(&s.having).chain(s.values.iter().flatten()).try_for_each(|e| self.expr(e))?;
         // parseCheckAggregates()
@@ -168,27 +222,41 @@ fn reads(f: &FromItem, name: &str) -> bool {
     }
 }
 
-/// The unqualified table names a query reads that are not its own WITH
-/// queries
-fn references(s: &SelectStmt) -> Vec<String> {
+/// The unqualified table names a statement reads that are not its own
+/// WITH queries
+fn references(walk: impl FnOnce(&mut Walker) -> PgResult<()>) -> Vec<String> {
     let mut out = Vec::new();
     let mut on_ref = |n: &str, _: Loc, _: Context| {
         out.push(n.to_string());
         Ok(())
     };
     // the only error is a too deep statement, which analysis reports
-    let _ = Walker { context: Context::Ok, inner: vec![], recursive: None, on_ref: &mut on_ref }.select(s);
+    let _ = walk(&mut Walker { context: Context::Ok, inner: vec![], recursive: None, on_ref: &mut on_ref });
     out
+}
+
+/// What a WITH query reads
+pub fn cte_references(c: &Cte) -> Vec<String> {
+    references(|w| w.cte(c))
+}
+
+/// What a statement reads, its WITH queries aside; their names are among it
+pub fn body_references(s: &Statement) -> Vec<String> {
+    let mut s = s.clone();
+    if let Some(w) = s.with_mut() {
+        *w = None;
+    }
+    references(|w| w.statement(&s))
 }
 
 /// Does the query read `name`, unless captured by a WITH inside it?
 pub fn is_self_reference(s: &SelectStmt, name: &str) -> bool {
-    references(s).iter().any(|n| n == name)
+    references(|w| w.select(s)).iter().any(|n| n == name)
 }
 
 /// Check the queries of a WITH RECURSIVE clause.
 pub fn check_recursion(w: &WithClause) -> PgResult<()> {
-    let refs: Vec<Vec<String>> = w.ctes.iter().map(|c| references(&c.query)).collect();
+    let refs: Vec<Vec<String>> = w.ctes.iter().map(cte_references).collect();
     // TopologicalSort(): a query after those it depends on
     let mut order: Vec<usize> = (0..w.ctes.len()).collect();
     for i in 0..order.len() {
@@ -207,6 +275,10 @@ pub fn check_recursion(w: &WithClause) -> PgResult<()> {
 /// checkWellFormedRecursion(), for one self-referencing query
 fn check_well_formed(cte: &Cte) -> PgResult<()> {
     let (name, q) = (cte.name.as_str(), &*cte.query);
+    if cte.dml.is_some() {
+        let e = PgError::new(code::INVALID_RECURSION, format!("recursive query \"{name}\" must not contain data-modifying statements"));
+        return Err(errpos(e, cte.loc.get()));
+    }
     let Some((SetOp::Union, _, rarg)) = &q.set_op else {
         let e = PgError::new(code::INVALID_RECURSION, format!("recursive query \"{name}\" does not have the form non-recursive-term UNION [ALL] recursive-term"));
         return Err(errpos(e, cte.loc.get()));
@@ -226,7 +298,7 @@ fn check_well_formed(cte: &Cte) -> PgResult<()> {
     };
     let mut w = Walker { context: Context::SubLink, inner: vec![], recursive: Some(name), on_ref: &mut on_ref };
     if let Some(with) = &q.with {
-        with.ctes.iter().try_for_each(|c| w.select(&c.query))?;
+        with.ctes.iter().try_for_each(|c| w.cte(c))?;
     }
     for (what, e) in [("ORDER BY", q.order_by.first().map(|o| &o.expr)), ("OFFSET", q.offset.as_ref()), ("LIMIT", q.limit.as_ref())] {
         if let Some(e) = e {

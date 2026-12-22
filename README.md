@@ -164,6 +164,16 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **`SET (a, b) = (SELECT ...)`** and `= ROW(...)`. The subquery runs once for each column, which only shows if it has volatile functions.
 - Both work on updatable views, on tables without a primary key, and in EXPLAIN.
 
+## WITH queries that change data
+
+`WITH d AS (DELETE FROM a WHERE ... RETURNING *) INSERT INTO b SELECT * FROM d` moves rows in one statement. INSERT, UPDATE and DELETE can be WITH queries of any SELECT, INSERT, UPDATE or DELETE, and of CREATE TABLE AS and COPY.
+
+- **What the parts see:** all of them see the tables as they were before the statement. Only RETURNING passes changes from one part to another.
+- **How often they run:** exactly once and to the end, even if nothing reads them or a LIMIT stops early.
+- **The same row in two parts:** the first change stays, and the other part skips the row. A query that something reads runs before its reader; one that nothing reads runs at the end. PostgreSQL mixes the parts row by row, so it can choose differently where the outcome depends on that.
+- **Constraints:** foreign keys are checked, and their actions run, after all parts.
+- **Not supported:** MERGE in WITH, and EXPLAIN ANALYZE of such statements.
+
 ## INSERT ... ON CONFLICT
 
 - **Actions:** `DO NOTHING`, `DO UPDATE SET ... [WHERE ...]` and PostgreSQL 19's `DO SELECT [WHERE ...]`, all with RETURNING. `excluded` is the row proposed for insertion; `INSERT INTO t AS alias` names the target.
@@ -336,6 +346,7 @@ tests/compat/run.sh                         # psql output vs. a real PostgreSQL
 python3 tests/driver/psycopg_check.py 5433 5440   # driver-level comparison
 python3 tests/driver/reflection_check.py 5433 5440 # catalog introspection through psycopg and SQLAlchemy
 python3 tests/driver/scan_check.py 5433 5440      # scanner errors psql cannot send as written
+python3 tests/driver/modifying_with_check.py 5433 5440   # INSERT, UPDATE and DELETE in WITH: extended protocol, and a queue emptied by six sessions
 python3 tests/driver/read_committed_check.py 5433 5440   # READ COMMITTED blocks under concurrency, stress runs included
 python3 tests/driver/upsert_check.py 5433 5440    # ON CONFLICT under concurrency, and a stress run
 python3 tests/driver/fk_race_check.py 5433 5440   # foreign keys under concurrency, and a stress run
@@ -378,7 +389,7 @@ order ordered aggregates impose; `ruleutils.sql` covers how pg_get_expr, informa
 queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their
-errors; `update_from.sql` covers UPDATE ... FROM, DELETE ... USING, WITH in front of INSERT, UPDATE and DELETE, and multiple-column SET; `transaction_modes.sql` covers isolation levels, read-only transactions and their settings; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
+errors; `modifying_with.sql` covers INSERT, UPDATE and DELETE inside WITH: what each part sees, rows and keys that two parts change, order, constraints, failures, savepoints, CREATE TABLE AS, COPY, prepared statements, EXPLAIN and the errors; `update_from.sql` covers UPDATE ... FROM, DELETE ... USING, WITH in front of INSERT, UPDATE and DELETE, and multiple-column SET; `transaction_modes.sql` covers isolation levels, read-only transactions and their settings; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
 columns, views on views, check options, view defaults, RETURNING, the catalogs and EXPLAIN; `catalog.sql` covers psql's describe commands,
 catalog and information_schema queries, arrays, reg* types and
 set-returning functions; `alter_savepoint.sql` covers ALTER TABLE (including
@@ -439,7 +450,7 @@ The server's allocator does the counting (`memory.rs`), and `check_for_interrupt
   - DEFERRABLE UNIQUE and PRIMARY KEY constraints, EXCLUDE constraints, temporal (PERIOD) foreign keys and `ALTER CONSTRAINT`
   - session-local temporary tables (`CREATE TEMP TABLE` creates an ordinary table that outlives the session)
   - set-returning functions nested inside select-list expressions, LATERAL subqueries
-  - MERGE, `WHERE CURRENT OF`, `old` / `new` in RETURNING, COPY's BINARY and JSON formats; data-modifying statements in WITH, SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference)
+  - MERGE, `WHERE CURRENT OF`, `old` / `new` in RETURNING, COPY's BINARY and JSON formats; SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference, except those that change data, which run once)
   - record input, named composite types, and rows compared with subqueries
   - password authentication
 - **Sequences:** CACHE is stored and shown but values are handed out one at a time (as with CACHE 1), and a column can own only one sequence. `log_cnt` does not restart after a checkpoint as PostgreSQL's does.

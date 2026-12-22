@@ -145,6 +145,9 @@ pub struct RiState {
     pub all: Option<bool>,
     /// SET CONSTRAINTS name DEFERRED / IMMEDIATE
     pub named: BTreeMap<String, bool>,
+    /// the events so far, by table, of a statement with several parts:
+    /// their triggers fire after all of them
+    pub collect: Option<Vec<(String, Vec<Event>)>>,
 }
 
 impl RiState {
@@ -191,6 +194,7 @@ fn find_fk<'c>(cat: &'c Catalog, p: &Pending) -> Option<&'c ForeignKey> {
 // Row events
 // ----------------------------------------------------------------------
 
+#[derive(Debug)]
 pub enum Event {
     Insert(Row),
     Update(Row, Row),
@@ -215,6 +219,10 @@ impl<'a> RiCtx<'a> {
 /// The end of a DML statement on `t`: run its RI actions and checks
 pub fn after_statement(ctx: &mut RiCtx, t: &Table, events: Vec<Event>) -> PgResult<()> {
     if events.is_empty() {
+        return Ok(());
+    }
+    if let Some(c) = &mut ctx.state.collect {
+        c.push((t.name.clone(), events));
         return Ok(());
     }
     process(ctx, t, &events)?;

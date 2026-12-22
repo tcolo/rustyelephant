@@ -295,6 +295,8 @@ impl Action {
 }
 
 enum Hit {
+    /// another part of the statement (a WITH query) has written it
+    New(Row),
     /// a row that this statement writes
     Own(usize),
     Stored(Vec<Datum>, Row),
@@ -310,6 +312,10 @@ pub(crate) struct Decider<'a> {
     pub conflict: &'a Conflict<'a>,
     pub checks: &'a [(String, BExpr)],
     pub actions: Vec<Action>,
+    /// no WITH query runs before the conflict is found, only for the SET
+    /// list or later: a row that one has changed stays as it is
+    /// (TM_SelfModified)
+    pub with_later: bool,
     /// the keys the statement takes (by the action), or frees, by arbiter
     keys: BTreeMap<(usize, KeyVec), Option<usize>>,
 }
@@ -317,7 +323,7 @@ pub(crate) struct Decider<'a> {
 impl<'a> Decider<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(storage: &'a Storage, cat: &'a Catalog, info: &'a SessionInfo, params: &'a [Datum], target: &'a Target<'a>, conflict: &'a Conflict<'a>, checks: &'a [(String, BExpr)]) -> Self {
-        Decider { storage, cat, info, params, target, conflict, checks, actions: vec![], keys: BTreeMap::new() }
+        Decider { storage, cat, info, params, target, conflict, checks, actions: vec![], with_later: false, keys: BTreeMap::new() }
     }
 
     /// ExecCheckIndexConstraints(): the first row in the way
@@ -329,8 +335,8 @@ impl<'a> Decider<'a> {
                 Some(None) => continue,
                 None => {}
             }
-            if let Some((k, r)) = stored(self.storage, txn, self.target.table, a, key)? {
-                return Ok(Some(Hit::Stored(k, r)));
+            if let Some(hit) = stored(self.storage, txn, self.target.table, a, key)? {
+                return Ok(Some(hit));
             }
         }
         Ok(None)
@@ -363,11 +369,13 @@ impl<'a> Decider<'a> {
                 return Ok(());
             }
             Some(_) if c.action == ConflictAction::Nothing => return Ok(()),
-            Some(Hit::Own(_)) if c.action == ConflictAction::Update => {
+            Some(Hit::New(_)) if self.with_later && c.action == ConflictAction::Update => return Ok(()),
+            Some(Hit::Own(_) | Hit::New(_)) if c.action == ConflictAction::Update => {
                 return Err(PgError::new("21000", "ON CONFLICT DO UPDATE command cannot affect row a second time")
                     .with_hint("Ensure that no rows proposed for insertion within the same command have duplicate constrained values."));
             }
             Some(Hit::Own(i)) => (vec![], self.actions[i].row().clone()),
+            Some(Hit::New(r)) => (vec![], r),
             Some(Hit::Stored(k, r)) => (k, r),
         };
         self.target.check_visible(&old, &ctx)?;
@@ -402,12 +410,12 @@ impl<'a> Decider<'a> {
 /// The stored row with a key, as of the latest commit. It has to be the
 /// one the snapshot shows (ExecCheckTupleVisible); a running transaction
 /// that holds the key is waited for
-fn stored(storage: &Storage, txn: &mut Txn, t: &Table, a: &Arbiter, key: Vec<Datum>) -> PgResult<Option<(Vec<Datum>, Row)>> {
+fn stored(storage: &Storage, txn: &mut Txn, t: &Table, a: &Arbiter, key: Vec<Datum>) -> PgResult<Option<Hit>> {
     let same = |r: &Row| a.key(r).is_some_and(|k| KeyVec(k) == KeyVec(key.clone()));
     let (tree, n) = match a {
         Arbiter::Primary(_) => (t.oid, 0),
         Arbiter::Index(i) => (i.oid, i.columns.len()),
-        Arbiter::Legacy(_) => return Ok(storage.scan(txn, t.oid)?.into_iter().find(|(_, r)| same(r))),
+        Arbiter::Legacy(_) => return Ok(storage.scan(txn, t.oid)?.into_iter().find(|(_, r)| same(r)).map(|(k, r)| Hit::Stored(k, r))),
     };
     let range = KeyRange { lo: Some((key.clone(), true)), hi: Some((key.clone(), true)) };
     let Some((mut entry, holder)) = storage.scan_latest_range(txn, tree, &range)?.into_iter().next() else { return Ok(None) };
@@ -415,8 +423,11 @@ fn stored(storage: &Storage, txn: &mut Txn, t: &Table, a: &Arbiter, key: Vec<Dat
         return Err(Storage::wait_error(txn, h));
     }
     let row_key = entry.split_off(n);
+    if let Some(Some(r)) = storage.hidden_change(txn, t.oid, &row_key)? {
+        return Ok(Some(Hit::New(r)));
+    }
     match storage.get(txn, t.oid, &row_key)? {
-        Some(r) if same(&r) => Ok(Some((row_key, r))),
+        Some(r) if same(&r) => Ok(Some(Hit::Stored(row_key, r))),
         _ => Err(serialization_failure()),
     }
 }

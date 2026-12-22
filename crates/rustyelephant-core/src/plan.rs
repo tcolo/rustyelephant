@@ -293,6 +293,8 @@ pub struct Rel {
     /// the table, function or WITH query
     pub name: String,
     pub system: bool,
+    /// the result of a data-modifying WITH query
+    pub cte: bool,
     pub cols: Vec<(String, DataType)>,
 }
 

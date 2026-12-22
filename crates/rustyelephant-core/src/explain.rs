@@ -804,6 +804,50 @@ impl Explainer<'_> {
         s
     }
 
+    /// What INSERT, UPDATE or DELETE changes
+    fn target(&mut self, m: &Modify) -> Target {
+        // an INSERT's target is a relation of its own; the others' is the
+        // first one scanned
+        let alias = if m.operation == "Insert" {
+            self.rtable += 1;
+            self.unique_name(&m.alias)
+        } else {
+            let names = self.names.clone();
+            let alias = self.unique_name(&m.alias);
+            self.names = names;
+            alias
+        };
+        Target { tag: Some("Relation Name"), name: Some(m.table.clone()), schema: self.verbose.then_some("public"), alias }
+    }
+
+    /// ModifyTable over the plan that finds its rows
+    fn modify(&mut self, m: &Modify, target: Target, child: Ex) -> Ex {
+        let mut props = Vec::new();
+        if let Some(c) = &m.conflict {
+            props.push(("Conflict Resolution", Prop::Text(c.resolution.into())));
+            if !c.arbiters.is_empty() {
+                props.push(("Conflict Arbiter Indexes", Prop::List(c.arbiters.clone())));
+            }
+            if let Some(cols) = &c.columns {
+                self.rtable += 1;
+                let excluded = self.unique_name("excluded");
+                let mut nodes = Vec::new();
+                for name in [&target.alias, &excluded] {
+                    let base = self.vars.len();
+                    self.vars.extend(cols.iter().map(|(c, _)| (name.clone(), c.clone())));
+                    nodes.extend(cols.iter().enumerate().map(|(i, (_, ty))| Node::Var { index: base + i, levels_up: 0, ty: ty.clone() }));
+                }
+                if let Some(f) = &c.filter {
+                    let quals = self.quals(f, &nodes, &vec![]);
+                    props.push(("Conflict Filter", Prop::Upper(quals)));
+                }
+            }
+        }
+        let mut ex = Ex { props, pname: m.operation.into(), sname: "ModifyTable", operation: Some(m.operation), target: Some(target), children: vec![child], ..Default::default() };
+        self.take_subs(&mut ex);
+        ex
+    }
+
     /// Give the node the subqueries its expressions used
     fn take_subs(&mut self, ex: &mut Ex) {
         ex.after.append(&mut self.subs);
@@ -984,6 +1028,7 @@ impl Explainer<'_> {
         let shown = |ex: Ex, out: Vec<Node>| Shown { ex, out, pending: None, trimmed: false };
         match p {
             Plan::Result => shown(Ex::new("Result", p), vec![]),
+            Plan::Values { rel, .. } if rel.cte => self.scan(p, "CTE Scan", "CTE Name", rel),
             Plan::Values { rel, .. } => self.scan(p, "Seq Scan", "Relation Name", rel),
             Plan::SeqScan { rel, .. } => self.scan(p, "Seq Scan", "Relation Name", rel),
             Plan::IndexScan { rel, .. } => self.scan(p, "Index Scan", "Relation Name", rel),
@@ -1007,7 +1052,7 @@ impl Explainer<'_> {
                     r.iter().for_each(|e| drop(self.expr(e, &[], env)));
                 }
                 self.rtable += 1;
-                let (alias, out) = self.relation(&Rel { alias: "*VALUES*".into(), name: String::new(), system: false, cols });
+                let (alias, out) = self.relation(&Rel { alias: "*VALUES*".into(), name: String::new(), system: false, cte: false, cols });
                 let mut ex = Ex { target: Some(Target { tag: None, name: None, schema: None, alias }), is_scan: true, ..Ex::new("Values Scan", p) };
                 self.take_subs(&mut ex);
                 shown(ex, out)
@@ -1874,26 +1919,28 @@ impl Printer<'_> {
 }
 
 /// The target of INSERT, UPDATE or DELETE
-pub struct Modify<'a> {
+pub struct Modify {
     pub operation: &'static str,
-    pub table: &'a str,
+    pub table: String,
     pub alias: String,
-    pub conflict: Option<Conflict<'a>>,
+    pub conflict: Option<Conflict>,
 }
 
 /// ON CONFLICT, as show_modifytable_info() prints it
-pub struct Conflict<'a> {
+pub struct Conflict {
     pub resolution: &'static str,
     pub arbiters: Vec<String>,
     /// DO UPDATE and DO SELECT: the target's columns, and the condition
     /// over them and those of `excluded`
     pub columns: Option<Vec<(String, DataType)>>,
-    pub filter: Option<&'a BExpr>,
+    pub filter: Option<BExpr>,
 }
 
 pub struct Statement<'a> {
     pub query: &'a Query,
-    pub modify: Option<Modify<'a>>,
+    pub modify: Option<Modify>,
+    /// the data-modifying WITH queries, by name
+    pub ctes: &'a [(String, Query, Modify)],
     pub params: &'a [Datum],
     pub param_types: &'a [Option<DataType>],
     pub planning: Duration,
@@ -1921,49 +1968,38 @@ pub fn explain(cat: &Catalog, reg: &Registry, o: Options, st: &Statement) -> Vec
         inits: vec![],
         windows: 0,
     };
-    let target = st.modify.as_ref().map(|m| {
-        // an INSERT's target is a relation of its own
-        let alias = if m.operation == "Insert" {
-            e.rtable += 1;
-            e.unique_name(&m.alias)
-        } else {
-            m.alias.to_string()
-        };
-        Target { tag: Some("Relation Name"), name: Some(m.table.to_string()), schema: o.verbose.then_some("public"), alias }
-    });
+    // the WITH queries are planned first, but come later in the range table
+    let mut subqueries = Vec::new();
+    for (_, q, _) in st.ctes {
+        e.number(&q.plan);
+        subqueries.push(std::mem::take(&mut e.planned));
+    }
+    let target = st.modify.as_ref().map(|m| e.target(m));
     e.number(&st.query.plan);
     e.name_relations(&st.query.plan);
-    for q in std::mem::take(&mut e.planned) {
+    let own = std::mem::take(&mut e.planned);
+    let mut targets = Vec::new();
+    for ((_, q, m), sub) in st.ctes.iter().zip(&subqueries) {
+        sub.iter().for_each(|q| e.name_relations(&q.plan));
+        targets.push(e.target(m));
+        e.name_relations(&q.plan);
+    }
+    for q in own {
         e.name_relations(&q.plan);
     }
     let mut top = e.query(st.query, &vec![]);
     top.ex.output = top.out;
     let mut ex = top.ex;
     if let (Some(m), Some(target)) = (&st.modify, target) {
-        let mut props = Vec::new();
-        if let Some(c) = &m.conflict {
-            props.push(("Conflict Resolution", Prop::Text(c.resolution.into())));
-            if !c.arbiters.is_empty() {
-                props.push(("Conflict Arbiter Indexes", Prop::List(c.arbiters.clone())));
-            }
-            if let Some(cols) = &c.columns {
-                e.rtable += 1;
-                let excluded = e.unique_name("excluded");
-                let mut nodes = Vec::new();
-                for name in [&target.alias, &excluded] {
-                    let base = e.vars.len();
-                    e.vars.extend(cols.iter().map(|(c, _)| (name.clone(), c.clone())));
-                    nodes.extend(cols.iter().enumerate().map(|(i, (_, ty))| Node::Var { index: base + i, levels_up: 0, ty: ty.clone() }));
-                }
-                if let Some(f) = c.filter {
-                    let quals = e.quals(f, &nodes, &vec![]);
-                    props.push(("Conflict Filter", Prop::Upper(quals)));
-                }
-            }
-        }
-        ex = Ex { props, pname: m.operation.into(), sname: "ModifyTable", operation: Some(m.operation), target: Some(target), children: vec![ex], ..Default::default() };
-        e.take_subs(&mut ex);
+        ex = e.modify(m, target, ex);
     }
+    let mut before = Vec::new();
+    for ((name, q, m), target) in st.ctes.iter().zip(targets) {
+        let mut s = e.query(q, &vec![]);
+        s.ex.output = s.out;
+        before.push(("InitPlan", format!("CTE {name}"), e.modify(m, target, s.ex)));
+    }
+    ex.before.splice(0..0, before);
     let several = e.rtable > 1;
     let w = Writer { format: o.format, buf: String::new(), indent: 0, groups: vec![false] };
     let mut p = Printer { w, o, vars: &e.vars, several, instr: st.run.map(|r| r.0) };

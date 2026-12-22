@@ -446,3 +446,31 @@ fn drop_redone_by_recovery_survives_a_second_crash() {
     drop(s);
     fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The parts of a statement with data-modifying WITH queries
+#[test]
+fn hidden_changes_are_written_but_not_seen() {
+    let s = Storage::open(None, Options::default()).unwrap();
+    setup(&s, 700);
+    let mut w = s.begin();
+    for i in 0..3 {
+        s.write(&mut w, 700, k(i), WriteMode::Insert, Some(row(i, "old"))).unwrap();
+    }
+    s.commit(w).unwrap();
+    let mut t = s.begin();
+    // a change of an earlier statement stays visible
+    s.write(&mut t, 700, k(0), WriteMode::Update, Some(row(0, "mine"))).unwrap();
+    s.hide_changes(&mut t);
+    s.write(&mut t, 700, k(0), WriteMode::Update, Some(row(0, "new"))).unwrap();
+    s.write(&mut t, 700, k(1), WriteMode::Delete, None).unwrap();
+    s.write(&mut t, 700, k(9), WriteMode::Insert, Some(row(9, "new"))).unwrap();
+    let rows = |t: &Txn| s.scan(t, 700).unwrap().into_iter().map(|(_, r)| r).collect::<Vec<_>>();
+    assert_eq!(rows(&t), vec![row(0, "mine"), row(1, "old"), row(2, "old")]);
+    assert_eq!(s.hidden_change(&t, 700, &k(0)).unwrap(), Some(Some(row(0, "new"))));
+    assert_eq!(s.hidden_change(&t, 700, &k(1)).unwrap(), Some(None));
+    assert_eq!(s.hidden_change(&t, 700, &k(2)).unwrap(), None);
+    assert!(matches!(s.write(&mut t, 700, k(9), WriteMode::Insert, Some(row(9, "again"))), Ok(Write::Duplicate)));
+    s.show_changes(&mut t);
+    assert_eq!(rows(&t), vec![row(0, "new"), row(2, "old"), row(9, "new")]);
+    assert_eq!(s.hidden_change(&t, 700, &k(0)).unwrap(), None);
+}

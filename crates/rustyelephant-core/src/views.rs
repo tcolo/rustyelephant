@@ -284,6 +284,7 @@ pub fn dependent_views_deep(cat: &Catalog, rel: &str) -> Vec<String> {
 /// The output columns of a view's query (unknown literals become text)
 fn query_columns(cat: &Catalog, info: &SessionInfo, q: &SelectStmt) -> PgResult<Vec<(String, DataType)>> {
     let mut b = Binder::new(cat, info, &[]);
+    b.modifying_with = crate::ast::modifying(&q.with).is_some();
     let bq = b.bind_select(q)?;
     Ok(bq.columns.into_iter().map(|c| (c.name, if c.ty == DataType::Unknown { DataType::Text } else { c.ty })).collect())
 }
@@ -338,6 +339,9 @@ pub fn create_view(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &Sessi
         return pg_err!(code::FEATURE_NOT_SUPPORTED, "views must not contain SELECT INTO");
     }
     let mut columns = query_columns(cat, info, &c.query)?;
+    if crate::ast::modifying(&c.query.with).is_some() {
+        return pg_err!(code::FEATURE_NOT_SUPPORTED, "views must not contain data-modifying statements in WITH");
+    }
     let c = &expand_stars(cat, info, c)?;
     if c.columns.len() > columns.len() {
         return pg_err!(code::SYNTAX_ERROR, "CREATE VIEW specifies more column names than columns");
