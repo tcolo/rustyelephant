@@ -79,3 +79,13 @@ INSERT INTO ev VALUES (7, '2024-01-01', '2024-13-01', NULL, NULL);
 SELECT pg_typeof(at), pg_typeof(d), pg_typeof(dur), pg_typeof(t), pg_typeof(at - at), pg_typeof(d - d), pg_typeof(d + 1), pg_typeof(d + t) FROM ev LIMIT 1;
 DROP TABLE ev;
 SELECT date '2024-01-01' + interval '1 day' AT TIME ZONE 'UTC';
+
+-- precision of the SQL value functions
+SELECT localtime(3) = now()::time(3) AS lt, localtimestamp(0) = now()::timestamp(0) AS lts, current_timestamp(2) = now()::timestamptz(2) AS ct, current_timestamp = now() AS full;
+SELECT pg_typeof(localtime(3)), pg_typeof(current_timestamp(1));
+SELECT localtime(x);
+CREATE TABLE svf (a timestamptz DEFAULT current_timestamp(3), b time DEFAULT localtime(0), c timestamp DEFAULT localtimestamp);
+\d svf
+INSERT INTO svf DEFAULT VALUES;
+SELECT a = date_trunc('milliseconds', a), b = date_trunc('second', b::interval)::time FROM svf;
+DROP TABLE svf;

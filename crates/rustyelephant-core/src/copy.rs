@@ -635,6 +635,9 @@ pub fn copy_to_rows(
         return Ok((names, rows, None));
     }
     let name = st.table.as_ref().unwrap();
+    if cat.views.contains_key(name) {
+        return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("cannot copy from view \"{name}\"")).with_hint("Try the COPY (SELECT ...) TO variant."));
+    }
     let t = cat.tables.get(name).ok_or_else(|| cat.missing(name))?;
     let cols = attnums(t, &st.columns)?;
     let rows: Vec<Row> = storage.scan(txn, t.oid)?.into_iter().map(|(_, r)| cols.iter().map(|&c| r[c].clone()).collect()).collect();

@@ -150,7 +150,11 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **pg_get_viewdef:** a port of ruleutils.c's get_query_def() deparses the view's analyzed query: the target list with its AS rules, FROM with joins, aliases and column alias lists, WHERE, GROUP BY, HAVING, WINDOW, ORDER BY, LIMIT / OFFSET, DISTINCT [ON], set operations with their parentheses, sublinks (`IN`, `EXISTS`, `op ANY/ALL`, scalar, `ARRAY(...)`) and window specs, in the plain and the pretty forms. `pg_get_ruledef` gives the `_RETURN` rule.
 - **Catalogs:** `pg_class` relkind `v`, `pg_attribute`, `pg_rewrite`, `pg_depend` (the rule's `i` and `n` rows), `pg_views`, `pg_description`, `information_schema.tables` / `columns` / `views`, and psql's `\dv`, `\d v` and `\d+ v` (with "View definition:").
 - **pg_dump:** views dump and restore in every format, in dependency order, with their comments and check options.
-- **Not yet:** INSERT, UPDATE and DELETE through views (auto-updatable views and INSTEAD OF triggers), so `information_schema.views.is_updatable` says NO; `CREATE RECURSIVE VIEW`, `WITH` in a view's query, materialized views, and renaming a table or column that a view uses.
+- **Writing through views:** INSERT, UPDATE and DELETE work on automatically updatable views, by rewriteTargetView()'s rules: one table or updatable view in FROM, no DISTINCT, GROUP BY, HAVING, LIMIT, OFFSET, WITH, set operations, aggregates, window or set-returning functions. Columns that are plain columns of the table can be written, in any order and under any name; the others can be read in WHERE, SET and RETURNING. The view's conditions join the statement's, so its indexes are used. The errors name the reason, as PostgreSQL's do.
+- **Check options:** `LOCAL` and `CASCADED`, given as `WITH ... CHECK OPTION`, as `CREATE VIEW ... WITH (check_option = ...)` or with `ALTER VIEW ... SET / RESET (check_option)`. They are checked for each new row, innermost view first.
+- **View column defaults:** `ALTER VIEW ... ALTER COLUMN ... SET / DROP DEFAULT`; they win over the table's defaults for rows inserted through the view.
+- **What is updatable:** `pg_relation_is_updatable`, `pg_column_is_updatable`, and `is_updatable` / `is_insertable_into` in information_schema.
+- **Not yet:** INSTEAD OF triggers and rules, the `security_barrier` and `security_invoker` options; restoring a dump of a view with a whole-row column (`x.*::tab`); `CREATE RECURSIVE VIEW`, `WITH` in a view's query, materialized views, and renaming a table or column that a view uses.
 
 ## ALTER TABLE and savepoints
 
@@ -345,7 +349,8 @@ order ordered aggregates impose; `ruleutils.sql` covers how pg_get_expr, informa
 queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their
-errors; `catalog.sql` covers psql's describe commands,
+errors; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
+columns, views on views, check options, view defaults, RETURNING, the catalogs and EXPLAIN; `catalog.sql` covers psql's describe commands,
 catalog and information_schema queries, arrays, reg* types and
 set-returning functions; `alter_savepoint.sql` covers ALTER TABLE (including
 psql's view of the result and its error messages) and savepoints; `datetime.sql` runs under UTC, Europe/Madrid,
@@ -363,6 +368,7 @@ exceptions and transaction status. The reflection check (29 cases) covers psycop
 catalog queries, and SQLAlchemy 2's inspector (tables, columns with
 defaults, primary keys, indexes, unique constraints) plus an ORM round trip. The copy check runs psycopg's COPY API (write_row, raw writes,
 reading rows, a failed COPY, COPY inside a rolled-back transaction).
+The psycopg check also writes through a view with a check option.
 The constraint check compares SQLAlchemy's reflection of foreign keys and
 CHECK constraints. The window check runs window queries with bound
 frame offsets and lag defaults over the extended protocol, in text and binary.
@@ -403,7 +409,7 @@ The server's allocator does the counting (`memory.rs`), and `check_for_interrupt
   - DEFERRABLE UNIQUE and PRIMARY KEY constraints, EXCLUDE constraints, temporal (PERIOD) foreign keys and `ALTER CONSTRAINT`
   - session-local temporary tables (`CREATE TEMP TABLE` creates an ordinary table that outlives the session)
   - set-returning functions nested inside select-list expressions, LATERAL subqueries
-  - DML through views, COPY's BINARY and JSON formats; data-modifying statements in WITH, SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference)
+  - MERGE, ON CONFLICT, `UPDATE ... FROM` and `DELETE ... USING`, `old` / `new` in RETURNING, COPY's BINARY and JSON formats; data-modifying statements in WITH, SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference)
   - record input, named composite types, and rows compared with subqueries
   - password authentication
 - **Sequences:** CACHE is stored and shown but values are handed out one at a time (as with CACHE 1), and a column can own only one sequence. `log_cnt` does not restart after a checkpoint as PostgreSQL's does.

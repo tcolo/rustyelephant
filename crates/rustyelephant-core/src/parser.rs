@@ -1122,6 +1122,12 @@ impl<'a> Parser<'a> {
             };
             return Ok(Statement::AlterTable(AlterTableStmt { view, table, if_exists, actions: vec![action] }));
         }
+        if view && (self.is_kw("set") || self.is_kw("reset")) && self.peek_at(1) == &Token::LParen {
+            let set = self.is_kw("set");
+            self.next();
+            let option = self.view_options(set)?;
+            return Ok(Statement::AlterTable(AlterTableStmt { view, table, if_exists, actions: vec![AlterAction::SetCheckOption { option }] }));
+        }
         let mut actions = Vec::new();
         loop {
             actions.push(self.alter_action(&table)?);
@@ -1694,6 +1700,27 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// ( TABLE 'text', COLUMN name 'text', ... ) in stored definitions
+    fn view_comments(&mut self) -> PgResult<Vec<(crate::catalog::CommentTarget, String)>> {
+        use crate::catalog::CommentTarget as T;
+        let mut comments = Vec::new();
+        self.expect(&Token::LParen)?;
+        loop {
+            let target = if self.eat_kw("table") {
+                T::Table
+            } else {
+                self.expect_kw("column")?;
+                T::Column(self.ident()?)
+            };
+            comments.push((target, self.sconst()?));
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect(&Token::RParen)?;
+        Ok(comments)
+    }
+
     fn create_view(&mut self, or_replace: bool) -> PgResult<Statement> {
         let name = self.qualified_name()?;
         let mut columns = Vec::new();
@@ -1711,15 +1738,27 @@ impl<'a> Parser<'a> {
             }
             self.expect(&Token::RParen)?;
         }
-        if self.is_kw("with") && self.peek_at(1) == &Token::LParen {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "view options (WITH (...)) are not implemented yet"));
+        // more of them. They come before AS: after the query, their names
+        // could be read as the alias of its last table.
+        let mut defaults = Vec::new();
+        if self.eat_kw("defaults") {
+            self.expect(&Token::LParen)?;
+            loop {
+                let c = self.ident()?;
+                defaults.push((c, self.expr()?));
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
         }
+        let mut comments = if self.eat_kw("comments") { self.view_comments()? } else { vec![] };
+        let mut check_option = if self.eat_kw("with") { self.view_options(true)? } else { None };
         self.expect_kw("as")?;
         let start = self.toks[self.i].pos;
         let query = self.select_stmt()?;
         let end = self.toks[self.i].pos;
         let query_sql = self.sql[start..end].trim().to_string();
-        let mut check_option = None;
         if self.is_kw("with") && (self.is_kw_at(1, "check") || self.is_kw_at(1, "cascaded") || self.is_kw_at(1, "local")) {
             self.next();
             let kind = if self.eat_kw("local") {
@@ -1730,27 +1769,54 @@ impl<'a> Parser<'a> {
             };
             self.expect_kw("check")?;
             self.expect_kw("option")?;
+            if check_option.is_some() {
+                return Err(PgError::new(code::SYNTAX_ERROR, "parameter \"check_option\" specified more than once"));
+            }
             check_option = Some(kind.to_string());
         }
-        let mut comments = Vec::new();
+        // where definitions stored before DEFAULTS existed have them
         if self.eat_kw("comments") {
-            use crate::catalog::CommentTarget as T;
-            self.expect(&Token::LParen)?;
-            loop {
-                let target = if self.eat_kw("table") {
-                    T::Table
-                } else {
-                    self.expect_kw("column")?;
-                    T::Column(self.ident()?)
-                };
-                comments.push((target, self.sconst()?));
-                if !self.eat(&Token::Comma) {
-                    break;
-                }
-            }
-            self.expect(&Token::RParen)?;
+            comments = self.view_comments()?;
         }
-        Ok(Statement::CreateView(Box::new(CreateViewStmt { name, or_replace, columns, col_types, query, query_sql, check_option, comments })))
+        Ok(Statement::CreateView(Box::new(CreateViewStmt { name, or_replace, columns, col_types, query, query_sql, check_option, defaults, comments })))
+    }
+
+    /// reloptions of a view: (check_option = local | cascaded), or just
+    /// their names for RESET
+    fn view_options(&mut self, values: bool) -> PgResult<Option<String>> {
+        self.expect(&Token::LParen)?;
+        let mut found = None;
+        loop {
+            let name = self.label()?;
+            let value = if self.eat_op("=") {
+                match self.next() {
+                    Token::Word(s) | Token::QuotedIdent(s) | Token::String(s) | Token::Integer(s) | Token::Float(s) => Some(s),
+                    _ => return Err(self.syntax_error()),
+                }
+            } else {
+                None
+            };
+            match name.as_str() {
+                "check_option" if values => {
+                    let v = value.unwrap_or_else(|| "true".into());
+                    if v != "local" && v != "cascaded" {
+                        return Err(PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for enum option \"check_option\": {v}"))
+                            .with_detail("Valid values are \"local\" and \"cascaded\"."));
+                    }
+                    found = Some(v);
+                }
+                "check_option" => {}
+                "security_barrier" | "security_invoker" => {
+                    return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("the view option {name} is not implemented yet")));
+                }
+                _ => return Err(PgError::new(code::INVALID_PARAMETER_VALUE, format!("unrecognized parameter \"{name}\""))),
+            }
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect(&Token::RParen)?;
+        Ok(found)
     }
 
     fn drop(&mut self) -> PgResult<Statement> {
@@ -1926,8 +1992,17 @@ impl<'a> Parser<'a> {
         let table_loc = self.loc();
         let table = self.qualified_name()?;
         let mut columns = Vec::new();
+        let mut column_locs = Vec::new();
         if self.peek() == &Token::LParen && !self.is_kw_at(1, "select") && !self.is_kw_at(1, "values") {
-            columns = self.paren_ident_list()?;
+            self.next();
+            loop {
+                column_locs.push(self.loc());
+                columns.push(self.ident()?);
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
         }
         // OVERRIDING override_kind VALUE
         let mut overriding = None;
@@ -1975,7 +2050,7 @@ impl<'a> Parser<'a> {
             return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "ON CONFLICT is not implemented yet"));
         }
         let returning = self.returning()?;
-        Ok(Statement::Insert(InsertStmt { table, table_loc, columns, source, returning, overriding }))
+        Ok(Statement::Insert(InsertStmt { table, table_loc, columns, column_locs, source, returning, overriding }))
     }
 
     fn looks_like_set_op_after_values(&self) -> bool {
@@ -1997,8 +2072,10 @@ impl<'a> Parser<'a> {
         let alias = self.opt_alias()?;
         self.expect_kw("set")?;
         let mut assignments = Vec::new();
+        let mut target_locs = Vec::new();
         let mut subscripts = Vec::new();
         loop {
+            target_locs.push(self.loc());
             let col = self.ident()?;
             let mut subs = Vec::new();
             while self.peek() == &Token::LBracket {
@@ -2021,7 +2098,7 @@ impl<'a> Parser<'a> {
         }
         let where_clause = if self.eat_kw("where") { Some(self.expr()?) } else { None };
         let returning = self.returning()?;
-        Ok(Statement::Update(UpdateStmt { table, table_loc, alias, assignments, subscripts, where_clause, returning }))
+        Ok(Statement::Update(UpdateStmt { table, table_loc, alias, assignments, target_locs, subscripts, where_clause, returning }))
     }
 
     fn delete(&mut self) -> PgResult<Statement> {
@@ -3436,12 +3513,14 @@ impl<'a> Parser<'a> {
             "current_date" | "current_time" | "current_timestamp" | "localtime" | "localtimestamp" => {
                 self.next();
                 // optional precision: CURRENT_TIMESTAMP(3)
-                if w != "current_date" && self.peek() == &Token::LParen {
-                    self.next();
+                let mut args = vec![];
+                if w != "current_date" && self.eat(&Token::LParen) {
+                    let Token::Integer(n) = self.peek().clone() else { return Err(self.syntax_error()) };
+                    args.push(Expr::Literal(Literal::Integer(n), self.loc()));
                     self.next();
                     self.expect(&Token::RParen)?;
                 }
-                Ok(Expr::Func { name: w.to_string(), args: vec![], star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc: at })
+                Ok(Expr::Func { name: w.to_string(), args, star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc: at })
             }
             "current_user" | "session_user" | "user" | "current_catalog" | "current_schema" => {
                 self.next();

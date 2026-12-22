@@ -1875,7 +1875,7 @@ impl Printer<'_> {
 pub struct Modify<'a> {
     pub operation: &'static str,
     pub table: &'a str,
-    pub alias: &'a str,
+    pub alias: String,
 }
 
 pub struct Statement<'a> {
@@ -1912,7 +1912,7 @@ pub fn explain(cat: &Catalog, reg: &Registry, o: Options, st: &Statement) -> Vec
         // an INSERT's target is a relation of its own
         let alias = if m.operation == "Insert" {
             e.rtable += 1;
-            e.unique_name(m.alias)
+            e.unique_name(&m.alias)
         } else {
             m.alias.to_string()
         };

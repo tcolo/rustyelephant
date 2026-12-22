@@ -22,43 +22,80 @@ fn quote_ident(s: &str) -> String {
 }
 
 /// The catalog row of a view
-pub fn view_sql(v: &View) -> String {
+fn view_sql(v: &View) -> String {
     let cols: Vec<String> = v.columns.iter().map(|(n, t)| format!("{} {}", quote_ident(n), t.name())).collect();
-    let mut s = format!("CREATE VIEW {} ({}) AS {}", quote_ident(&v.name), cols.join(", "), v.query_sql);
+    let mut s = format!("CREATE VIEW {} ({})", quote_ident(&v.name), cols.join(", "));
+    if !v.defaults.is_empty() {
+        let items: Vec<String> = v.defaults.iter().map(|(c, e)| format!("{} {}", quote_ident(c), e.to_sql())).collect();
+        s.push_str(&format!(" DEFAULTS ({})", items.join(", ")));
+    }
+    let comments: Vec<String> = v
+        .comments
+        .iter()
+        .filter_map(|(k, c)| {
+            let c = crate::sequence::quote_literal(c);
+            match k {
+                CommentTarget::Table => Some(format!("TABLE {c}")),
+                CommentTarget::Column(n) if v.columns.iter().any(|x| &x.0 == n) => Some(format!("COLUMN {} {c}", quote_ident(n))),
+                _ => None,
+            }
+        })
+        .collect();
+    if !comments.is_empty() {
+        s.push_str(&format!(" COMMENTS ({})", comments.join(", ")));
+    }
+    s.push_str(&format!(" AS {}", v.query_sql));
     if let Some(k) = &v.check_option {
         s.push_str(&format!(" WITH {} CHECK OPTION", k.to_uppercase()));
-    }
-    if !v.comments.is_empty() {
-        let items: Vec<String> = v
-            .comments
-            .iter()
-            .filter_map(|(k, c)| {
-                let c = crate::sequence::quote_literal(c);
-                match k {
-                    CommentTarget::Table => Some(format!("TABLE {c}")),
-                    CommentTarget::Column(n) if v.columns.iter().any(|x| &x.0 == n) => Some(format!("COLUMN {} {c}", quote_ident(n))),
-                    _ => None,
-                }
-            })
-            .collect();
-        if !items.is_empty() {
-            s.push_str(&format!(" COMMENTS ({})", items.join(", ")));
-        }
     }
     s
 }
 
+/// Write a view's catalog row, which must read back as the same view: a
+/// row that does not would lose it
+fn store(storage: &Storage, txn: &mut Txn, v: &View) -> PgResult<()> {
+    let sql = view_sql(v);
+    let back = load(&v.name, v.oid, &sql).map_err(|e| PgError::new(code::FEATURE_NOT_SUPPORTED, format!("the definition of view \"{}\" cannot be stored: {}", v.name, e.message)))?;
+    if back.columns != v.columns || back.query_sql != v.query_sql || back.check_option != v.check_option || back.defaults.len() != v.defaults.len() {
+        return pg_err!(code::FEATURE_NOT_SUPPORTED, "the definition of view \"{}\" cannot be stored", v.name);
+    }
+    crate::engine::catalog_insert(storage, txn, &v.name, v.oid, &sql, "view")
+}
+
 /// A view from its catalog row
 pub fn load(name: &str, oid: u32, sql: &str) -> PgResult<View> {
-    let stmt = crate::parser::parse(sql)?.into_iter().next();
-    let Some(Statement::CreateView(c)) = stmt else {
+    let stmts = match crate::parser::parse(sql) {
+        Ok(s) => s,
+        Err(e) => parse_trailing_comments(sql).ok_or(e)?,
+    };
+    let Some(Statement::CreateView(c)) = stmts.into_iter().next() else {
         return pg_err!("XX001", "not a CREATE VIEW statement");
     };
     let mut columns = Vec::new();
     for (n, t) in c.columns.iter().zip(&c.col_types) {
-        columns.push((n.clone(), t.resolve()?));
+        // whole rows; no type name in SQL stands for them
+        let ty = match t.name.as_str() {
+            "record" => DataType::Record,
+            "record[]" => DataType::Array(Box::new(DataType::Record)),
+            _ => t.resolve()?,
+        };
+        columns.push((n.clone(), ty));
     }
-    Ok(View { name: name.to_string(), oid, columns, query: c.query, query_sql: c.query_sql, check_option: c.check_option, comments: c.comments.into_iter().collect() })
+    Ok(View { name: name.to_string(), oid, columns, query: c.query, query_sql: c.query_sql, check_option: c.check_option, defaults: c.defaults.into_iter().collect(), comments: c.comments.into_iter().collect() })
+}
+
+/// Definitions used to end in COMMENTS (...), which does not parse where
+/// the query ends in a table without an alias: ... FROM t COMMENTS (...)
+fn parse_trailing_comments(sql: &str) -> Option<Vec<Statement>> {
+    for (at, _) in sql.match_indices(" COMMENTS (") {
+        let Ok(mut stmts) = crate::parser::parse(&sql[..at]) else { continue };
+        let Ok(c) = crate::parser::parse(&format!("CREATE VIEW c{} AS SELECT 1", &sql[at..])) else { continue };
+        if let (Some(Statement::CreateView(v)), Some(Statement::CreateView(c))) = (stmts.first_mut(), c.into_iter().next()) {
+            v.comments = c.comments;
+            return Some(stmts);
+        }
+    }
+    None
 }
 
 /// The relations a query names (tables, views, sequences), outside its
@@ -256,6 +293,16 @@ fn delete_row(storage: &Storage, txn: &mut Txn, name: &str) -> PgResult<()> {
     Ok(())
 }
 
+/// WITH CHECK OPTION needs a view that can be updated
+fn check_check_option(cat: &Catalog, info: &SessionInfo, v: &View) -> PgResult<()> {
+    if v.check_option.is_some()
+        && let Some(why) = crate::rewrite::not_updatable(cat, info, v)?
+    {
+        return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "WITH CHECK OPTION is supported only on automatically updatable views").with_hint(why));
+    }
+    Ok(())
+}
+
 /// `*` stands for the columns there are when the view is created, not for
 /// those its relations get later: write them into the stored query
 fn expand_stars(cat: &Catalog, info: &SessionInfo, c: &CreateViewStmt) -> PgResult<CreateViewStmt> {
@@ -333,19 +380,21 @@ pub fn create_view(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &Sessi
     }
     let oid = existing.map(|v| v.oid).unwrap_or_else(|| storage.alloc_oid());
     let comments = existing.map(|v| v.comments.clone()).unwrap_or_default();
-    let v = View { name: c.name.clone(), oid, columns, query: c.query.clone(), query_sql: c.query_sql.clone(), check_option: c.check_option.clone(), comments };
+    let defaults = existing.map(|v| v.defaults.clone()).unwrap_or_default();
+    let v = View { name: c.name.clone(), oid, columns, query: c.query.clone(), query_sql: c.query_sql.clone(), check_option: c.check_option.clone(), defaults, comments };
+    check_check_option(cat, info, &v)?;
     if existing.is_some() {
         storage.mark_ddl(txn, oid)?;
         delete_row(storage, txn, &c.name)?;
     }
-    crate::engine::catalog_insert(storage, txn, &c.name, oid, &view_sql(&v), "view")?;
+    store(storage, txn, &v)?;
     Ok(ExecResult::command("CREATE VIEW"))
 }
 
 /// Replace a view's stored definition
 pub fn write_view(storage: &Storage, txn: &mut Txn, v: &View) -> PgResult<()> {
     delete_row(storage, txn, &v.name)?;
-    crate::engine::catalog_insert(storage, txn, &v.name, v.oid, &view_sql(v), "view")
+    store(storage, txn, v)
 }
 
 /// The DETAIL lines and notices of views depending on `what`
@@ -363,6 +412,9 @@ pub fn drop_views(storage: &Storage, txn: &mut Txn, cat: &Catalog, names: &[Stri
     for n in names {
         if cat.views.contains_key(n) {
             found.push(n.clone());
+        } else if let Some(b) = cat.broken.get(n).filter(|b| b.view) {
+            storage.mark_ddl(txn, b.oid)?;
+            delete_row(storage, txn, n)?;
         } else if cat.tables.contains_key(n) || cat.sequences.contains_key(n) {
             let hint = if cat.tables.contains_key(n) { "Use DROP TABLE to remove a table." } else { "Use DROP SEQUENCE to remove a sequence." };
             return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("\"{n}\" is not a view")).with_hint(hint));
@@ -455,8 +507,27 @@ pub fn alter_view(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &Sessio
                     return pg_err!(code::FEATURE_NOT_SUPPORTED, "renaming a view column that other views use is not implemented yet");
                 }
                 nv.columns[i].0 = to.clone();
+                if let Some(d) = nv.defaults.remove(from) {
+                    nv.defaults.insert(to.clone(), d);
+                }
                 if let Some(c) = nv.comments.remove(&CommentTarget::Column(from.clone())) {
                     nv.comments.insert(CommentTarget::Column(to.clone()), c);
+                }
+            }
+            A::SetCheckOption { option } => {
+                nv.check_option = option.clone();
+                check_check_option(cat, info, &nv)?;
+            }
+            A::SetDefault { column, default } => {
+                let Some((_, ty)) = nv.columns.iter().find(|c| &c.0 == column) else {
+                    return pg_err!(code::UNDEFINED_COLUMN, "column \"{column}\" of relation \"{}\" does not exist", v.name);
+                };
+                match default {
+                    Some(d) => {
+                        crate::engine::check_default(cat, info, d, column, ty)?;
+                        nv.defaults.insert(column.clone(), d.clone());
+                    }
+                    None => drop(nv.defaults.remove(column)),
                 }
             }
             _ => return pg_err!(code::WRONG_OBJECT_TYPE, "\"{}\" is not a table", v.name),
@@ -464,11 +535,30 @@ pub fn alter_view(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &Sessio
     }
     storage.mark_ddl(txn, v.oid)?;
     delete_row(storage, txn, &v.name)?;
-    crate::engine::catalog_insert(storage, txn, &nv.name, nv.oid, &view_sql(&nv), "view")?;
+    store(storage, txn, &nv)?;
     Ok(ExecResult::command(if as_view { "ALTER VIEW" } else { "ALTER TABLE" }))
 }
 
 /// For the catalogs: the view's columns by attribute number
 pub fn columns_of(v: &View) -> BTreeMap<usize, (String, DataType)> {
     v.columns.iter().cloned().enumerate().map(|(i, c)| (i + 1, c)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Definitions as versions before DEFAULTS wrote them
+    #[test]
+    fn trailing_comments() {
+        let v = load("v", 1, r#"CREATE VIEW "v" ("a" integer) AS SELECT a FROM t COMMENTS (TABLE 'x COMMENTS (y', COLUMN "a" 'it''s')"#).unwrap();
+        assert_eq!(v.query_sql, "SELECT a FROM t");
+        assert_eq!(v.comments.get(&CommentTarget::Table).unwrap(), "x COMMENTS (y");
+        assert_eq!(v.comments.get(&CommentTarget::Column("a".into())).unwrap(), "it's");
+        let v = load("v", 1, r#"CREATE VIEW "v" ("a" integer) AS SELECT a FROM t WHERE a > 0 WITH LOCAL CHECK OPTION COMMENTS (TABLE 'x')"#).unwrap();
+        assert_eq!((v.check_option.as_deref(), v.comments.len()), (Some("local"), 1));
+        // written anew, it reads back
+        assert_eq!(load("v", 1, &view_sql(&v)).unwrap().comments, v.comments);
+        assert!(load("v", 1, "CREATE VIEW v (a nope) AS SELECT 1").is_err());
+    }
 }

@@ -43,6 +43,21 @@ def workload(port):
         log(("returning", cur.fetchall(), cur.statusmessage))
         cur.execute("DELETE FROM items WHERE id = %s", (3,))
         log(("rowcount", cur.rowcount, cur.statusmessage))
+        # writing through a view: parameters take the view's column types
+        cur.execute("DROP VIEW IF EXISTS stock")
+        cur.execute("CREATE VIEW stock AS SELECT qty AS left_over, name, id, price * 2 AS dbl FROM items WHERE qty >= 0 WITH CHECK OPTION")
+        for c2 in (cur, bcur):
+            c2.execute("INSERT INTO stock (name, left_over) VALUES (%s, %s) RETURNING *", ("plum", 8))
+            log(("view insert", c2.fetchall(), [d.name for d in c2.description], [d.type_code for d in c2.description], c2.statusmessage))
+            c2.execute("UPDATE stock SET left_over = left_over + %s WHERE name = %s AND left_over = %s RETURNING id, left_over, dbl", (1, "plum", 8))
+            log(("view update", c2.fetchall(), [d.type_code for d in c2.description], c2.statusmessage))
+        try:
+            cur.execute("UPDATE stock SET left_over = %s", (-1,))
+        except psycopg.Error as e:
+            log(("view check", e.sqlstate, e.diag.message_primary, e.diag.message_detail))
+        cur.execute("DELETE FROM stock WHERE left_over = %s", (9,))
+        log(("view delete", cur.rowcount))
+        cur.execute("DROP VIEW stock")
         # errors map to the right exception classes / SQLSTATEs
         for sql, params in [
             ("INSERT INTO items (id, name) VALUES (%s, %s)", (1, "dup")),

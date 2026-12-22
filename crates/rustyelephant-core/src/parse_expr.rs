@@ -1170,6 +1170,22 @@ impl Transformer<'_> {
                 _ => {}
             }
         }
+        // CURRENT_TIMESTAMP(3) and so on: only the grammar makes these names
+        // with an argument (they are reserved)
+        if let ([Expr::Literal(Literal::Integer(n), _)], true) = (args, qualified == name) {
+            // anytimestamp_typmod_check()
+            let typmod = n.parse::<i32>().unwrap_or(i32::MAX).min(6);
+            let op = match name {
+                "current_time" => Some((SvfOp::CurrentTime, 1266)),
+                "current_timestamp" => Some((SvfOp::CurrentTimestamp, 1184)),
+                "localtime" => Some((SvfOp::Localtime, 1083)),
+                "localtimestamp" => Some((SvfOp::Localtimestamp, 1114)),
+                _ => None,
+            };
+            if let Some((op, ty)) = op {
+                return Ok(Node::SqlValueFunction { op, ty, typmod });
+            }
+        }
         if qualified == name {
             match name {
                 "coalesce" | "greatest" | "least" => {

@@ -161,7 +161,11 @@ pub fn constraint_oid(index_oid: u32) -> u32 {
     0x6000_0000 | (index_oid & 0x1FFF_FFFF)
 }
 pub fn attrdef_oid(t: &Table, attnum: usize) -> u32 {
-    0x7000_0000 | ((t.oid << 6) | attnum as u32)
+    rel_attrdef_oid(t.oid, attnum)
+}
+
+fn rel_attrdef_oid(rel: u32, attnum: usize) -> u32 {
+    0x7000_0000 | ((rel << 6) | attnum as u32)
 }
 
 /// Name of a column's NOT NULL constraint (PostgreSQL 18+ keeps these in
@@ -859,8 +863,8 @@ pub fn constraint_def(tb: &Table, ix: &IndexInfo) -> String {
 
 /// pg_attrdef.adbin: PostgreSQL stores a node tree; here it refers to the
 /// column, and pg_get_expr deparses the stored default from it.
-pub fn adbin_ref(tb: &Table, attnum: usize) -> String {
-    format!("{{COLUMNDEFAULT :relid {} :attnum {}}}", tb.oid, attnum)
+pub fn adbin_ref(rel: u32, attnum: usize) -> String {
+    format!("{{COLUMNDEFAULT :relid {rel} :attnum {attnum}}}")
 }
 
 fn parse_adbin_ref(s: &str) -> Option<(u32, usize)> {
@@ -888,13 +892,22 @@ pub fn default_expr_in(tb: &Table, attnum: usize, pretty: bool, visible: bool) -
     if !has_default(c) {
         return None;
     }
-    let e = c.default.as_ref()?;
+    Some(deparse_default(c.default.as_ref()?, &c.ty, pretty, visible))
+}
+
+/// The default of a view's column, as default_expr_in()
+fn view_default_expr(v: &crate::catalog::View, attnum: usize, pretty: bool, visible: bool) -> Option<String> {
+    let (name, ty) = v.columns.get(attnum.checked_sub(1)?)?;
+    v.defaults.get(name).map(|e| deparse_default(e, ty, pretty, visible))
+}
+
+fn deparse_default(e: &ast::Expr, ty: &DataType, pretty: bool, visible: bool) -> String {
     // cookDefault() and pg_get_expr(): the analyzed tree, deparsed
-    if let Ok(node) = crate::parse_expr::cook_default_in(e, &c.ty, visible) {
-        return Some(crate::ruleutils::deparse_expression(&node, crate::ruleutils::pretty_flags(pretty), false));
+    if let Ok(node) = crate::parse_expr::cook_default_in(e, ty, visible) {
+        return crate::ruleutils::deparse_expression(&node, crate::ruleutils::pretty_flags(pretty), false);
     }
     // not transformable (parse_expr.rs lacks the construct): the SQL text
-    Some(e.to_sql())
+    e.to_sql()
 }
 
 /// pretty-printing drops the parentheses around the whole expression
@@ -1072,7 +1085,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
             for v in cat.views.values() {
                 for (i, (n, ty)) in v.columns.iter().enumerate() {
-                    attr(v.oid, i + 1, n, ty, false, false, None);
+                    attr(v.oid, i + 1, n, ty, false, v.defaults.contains_key(n), None);
                 }
             }
             for d in RELS {
@@ -1250,7 +1263,14 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             for tb in cat.tables.values() {
                 for i in 1..=tb.columns.len() {
                     if has_default(&tb.columns[i - 1]) {
-                        push(vec![("oid", o(attrdef_oid(tb, i))), ("adrelid", o(tb.oid)), ("adnum", i2(i as i64)), ("adbin", t(adbin_ref(tb, i)))]);
+                        push(vec![("oid", o(attrdef_oid(tb, i))), ("adrelid", o(tb.oid)), ("adnum", i2(i as i64)), ("adbin", t(adbin_ref(tb.oid, i)))]);
+                    }
+                }
+            }
+            for v in cat.views.values() {
+                for (i, (n, _)) in v.columns.iter().enumerate() {
+                    if v.defaults.contains_key(n) {
+                        push(vec![("oid", o(rel_attrdef_oid(v.oid, i + 1))), ("adrelid", o(v.oid)), ("adnum", i2(i as i64 + 1)), ("adbin", t(adbin_ref(v.oid, i + 1)))]);
                     }
                 }
             }
@@ -1589,8 +1609,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("table_name", t(&v.name)),
                     ("view_definition", t(crate::viewdef::viewdef(cat, sess, v, false))),
                     ("check_option", t(v.check_option.as_ref().map(|c| c.to_uppercase()).unwrap_or_else(|| "NONE".into()))),
-                    ("is_updatable", yn(false)),
-                    ("is_insertable_into", yn(false)),
+                    ("is_updatable", yn(crate::rewrite::updatable_events(cat, sess, v.oid, None) & 20 == 20)),
+                    ("is_insertable_into", yn(crate::rewrite::updatable_events(cat, sess, v.oid, None) & crate::rewrite::EVENT_INSERT != 0)),
                     ("is_trigger_updatable", yn(false)),
                     ("is_trigger_deletable", yn(false)),
                     ("is_trigger_insertable_into", yn(false)),
@@ -1658,7 +1678,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("user_defined_type_catalog", Datum::Null),
                     ("user_defined_type_schema", Datum::Null),
                     ("user_defined_type_name", Datum::Null),
-                    ("is_insertable_into", yn(false)),
+                    ("is_insertable_into", yn(crate::rewrite::updatable_events(cat, sess, v.oid, None) & crate::rewrite::EVENT_INSERT != 0)),
                     ("is_typed", yn(false)),
                 ]);
             }
@@ -1701,10 +1721,10 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
             for v in cat.views.values() {
                 for (i, (n, ty)) in v.columns.iter().enumerate() {
-                    let mut r = info_column(&db, "public", &v.name, i + 1, n, ty, true, None);
+                    let mut r = info_column(&db, "public", &v.name, i + 1, n, ty, true, view_default_expr(v, i + 1, false, public_visible(sess)));
                     for (k, val) in r.iter_mut() {
                         if *k == "is_updatable" {
-                            *val = yn(false);
+                            *val = yn(crate::rewrite::column_is_updatable(cat, sess, v.oid, i as i64 + 1));
                         }
                     }
                     push(r);
@@ -2035,6 +2055,10 @@ fn info_column(db: &str, schema: &str, table: &str, pos: usize, name: &str, ty: 
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CatFunc {
+    /// pg_relation_is_updatable(regclass, boolean)
+    RelationIsUpdatable,
+    /// pg_column_is_updatable(regclass, smallint, boolean)
+    ColumnIsUpdatable,
     GetUserById,
     TableIsVisible,
     TypeIsVisible,
@@ -2117,6 +2141,8 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                 _ => format!("unknown (OID={o})"),
             })
         }
+        F::RelationIsUpdatable => i4(crate::rewrite::updatable_events(cat, sess, oid_arg(0), None) as i64),
+        F::ColumnIsUpdatable => b(crate::rewrite::column_is_updatable(cat, sess, oid_arg(0), args[1].as_i64().unwrap_or(0))),
         F::TableIsVisible => {
             let o = oid_arg(0);
             match relation_names(cat).into_iter().find(|r| r.0 == o) {
@@ -2140,7 +2166,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             match parse_adbin_ref(&txt) {
                 Some((rel, att)) => match cat.tables.values().find(|tb| tb.oid == rel).filter(|tb| att >= 1 && att <= tb.columns.len()) {
                     Some(tb) => default_expr_in(tb, att, flag(2), public_visible(sess)).map(t).unwrap_or(Datum::Null),
-                    None => Datum::Null,
+                    None => cat.views.values().find(|v| v.oid == rel).and_then(|v| view_default_expr(v, att, flag(2), public_visible(sess))).map(t).unwrap_or(Datum::Null),
                 },
                 None if flag(2) => t(strip_outer_parens(&txt)),
                 None => t(txt),

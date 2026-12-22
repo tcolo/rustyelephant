@@ -409,6 +409,8 @@ use CatFunc as C;
 /// namespace.c, regproc.c, arrayfuncs.c, array_userfuncs.c, json.c, guc.c,
 /// quote.c, dbsize.c, ...)
 static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
+    ("pg_relation_is_updatable", C::RelationIsUpdatable, Declared),
+    ("pg_column_is_updatable", C::ColumnIsUpdatable, Declared),
     ("pg_get_userbyid", C::GetUserById, Declared),
     ("pg_table_is_visible", C::TableIsVisible, Declared),
     ("pg_type_is_visible", C::TypeIsVisible, Declared),

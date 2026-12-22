@@ -1,0 +1,472 @@
+//! INSERT, UPDATE and DELETE through views: the automatically updatable
+//! views of src/backend/rewrite/rewriteHandler.c (rewriteTargetView,
+//! view_query_is_auto_updatable, relation_is_updatable) with their WITH
+//! CHECK OPTIONs and column defaults.
+//!
+//! The statement is analyzed against the view's columns. Then each column
+//! is replaced by its expression over the base table's row, so that the
+//! executor only ever sees the base table.
+
+use crate::analyze::{Binder, SessionInfo, contains_agg, contains_window};
+use crate::ast::{Expr, FromItem, SelectItem};
+use crate::catalog::{Catalog, Table, View};
+use crate::error::{PgError, PgResult, code};
+use crate::plan::*;
+use crate::types::{DataType, Datum};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Command {
+    Insert,
+    Update,
+    Delete,
+}
+
+/// What a statement names as its target
+#[derive(Clone, Copy)]
+pub enum TargetRel<'c> {
+    Table(&'c Table),
+    View(&'c View),
+}
+
+impl<'c> TargetRel<'c> {
+    pub fn open(cat: &'c Catalog, name: &str) -> PgResult<TargetRel<'c>> {
+        match (cat.tables.get(name), cat.views.get(name)) {
+            (Some(t), _) => Ok(TargetRel::Table(t)),
+            (_, Some(v)) => Ok(TargetRel::View(v)),
+            _ => Err(cat.missing(name)),
+        }
+    }
+    pub fn name(&self) -> &'c str {
+        match self {
+            TargetRel::Table(t) => &t.name,
+            TargetRel::View(v) => &v.name,
+        }
+    }
+    pub fn width(&self) -> usize {
+        match self {
+            TargetRel::Table(t) => t.columns.len(),
+            TargetRel::View(v) => v.columns.len(),
+        }
+    }
+    pub fn column(&self, i: usize) -> (&'c str, &'c DataType) {
+        match self {
+            TargetRel::Table(t) => (&t.columns[i].name, &t.columns[i].ty),
+            TargetRel::View(v) => (&v.columns[i].0, &v.columns[i].1),
+        }
+    }
+    pub fn column_index(&self, name: &str) -> Option<usize> {
+        (0..self.width()).find(|&i| self.column(i).0 == name)
+    }
+    /// Its columns as the names of a statement's expressions
+    pub fn push_scope(&self, b: &mut Binder, alias: Option<&str>) {
+        match self {
+            TargetRel::Table(t) => b.push_table_scope(t, alias),
+            TargetRel::View(v) => b.push_view_scope(v, alias),
+        }
+    }
+}
+
+/// The base table a statement changes, seen through the views above it
+pub struct Target<'c> {
+    pub table: &'c Table,
+    /// the table's name in the innermost view
+    pub alias: String,
+    /// the named view's columns over the table's row (None: the table itself)
+    columns: Option<Vec<BExpr>>,
+    /// the conditions of the views, over the table's row
+    pub quals: Vec<BExpr>,
+    /// WITH CHECK OPTION: what new rows must satisfy, and for which view
+    pub checks: Vec<(String, BExpr)>,
+}
+
+impl Target<'_> {
+    /// An expression over the view's row as one over the table's
+    pub fn on_table(&self, e: BExpr) -> BExpr {
+        match &self.columns {
+            Some(c) => substitute(&e, c),
+            None => e,
+        }
+    }
+
+    /// The table column of an updatable view column
+    pub fn table_column(&self, i: usize) -> usize {
+        match self.columns.as_ref().map(|c| &c[i]) {
+            None => i,
+            Some(BExpr::Column(c)) => *c,
+            Some(_) => unreachable!("the column was checked to be updatable"),
+        }
+    }
+
+    /// ExecWithCheckOptions()
+    pub fn check_new_row(&self, row: &crate::catalog::Row, ctx: &crate::exec::ExecCtx) -> PgResult<()> {
+        for (view, qual) in &self.checks {
+            if crate::exec::eval(qual, row, ctx, None)? != Datum::Bool(true) {
+                return Err(PgError::new("44000", format!("new row violates check option for view \"{view}\""))
+                    .with_detail(format!("Failing row contains ({}).", crate::engine::format_row(row))));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What a statement says for a column it names
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Given {
+    Value,
+    /// DEFAULT in each of several VALUES rows
+    Defaults,
+    /// DEFAULT in the only row: the column is named, and so has to be
+    /// updatable, but gets no value unless a view has a default for it
+    Name,
+}
+
+/// A column given a value by INSERT: the statement's `source`-th one, a
+/// view's default, or both (the default where a row says DEFAULT)
+pub struct InsertItem {
+    pub given: Given,
+    pub source: Option<usize>,
+    pub default: Option<BExpr>,
+    pub column: usize,
+}
+
+impl InsertItem {
+    /// is there a target list entry for it
+    fn has_value(&self) -> bool {
+        self.given != Given::Name || self.default.is_some()
+    }
+
+    /// is it more than the column's own default
+    pub fn overrides_default(&self) -> bool {
+        self.given == Given::Value || self.default.is_some()
+    }
+}
+
+const NOT_SIMPLE: &str = "Views that do not select from a single table or view are not automatically updatable.";
+
+/// One view, as something to update
+struct Level {
+    base: String,
+    alias: String,
+    /// its columns over the base relation's row, and why one is not updatable
+    columns: Vec<(BExpr, Option<&'static str>)>,
+    qual: Option<BExpr>,
+}
+
+/// view_query_is_auto_updatable(): the view's parts, or why it is not
+fn analyze(cat: &Catalog, info: &SessionInfo, v: &View) -> PgResult<Result<Level, &'static str>> {
+    let q = &v.query;
+    let exprs = || q.targets.iter().filter_map(|t| if let SelectItem::Expr { expr, .. } = t { Some(expr) } else { None });
+    let reason = if q.distinct || !q.distinct_on.is_empty() {
+        "Views containing DISTINCT are not automatically updatable."
+    } else if !q.group_by.is_empty() {
+        "Views containing GROUP BY are not automatically updatable."
+    } else if q.having.is_some() {
+        "Views containing HAVING are not automatically updatable."
+    } else if q.set_op.is_some() {
+        "Views containing UNION, INTERSECT, or EXCEPT are not automatically updatable."
+    } else if q.with.is_some() {
+        "Views containing WITH are not automatically updatable."
+    } else if q.limit.is_some() || q.offset.is_some() {
+        "Views containing LIMIT or OFFSET are not automatically updatable."
+    } else if exprs().any(contains_agg) {
+        "Views that return aggregate functions are not automatically updatable."
+    } else if exprs().any(contains_window) {
+        "Views that return window functions are not automatically updatable."
+    } else {
+        ""
+    };
+    if !reason.is_empty() {
+        return Ok(Err(reason));
+    }
+    let mut b = Binder::new(cat, info, &[]);
+    let bound = b.bind_select(q).map_err(|mut e| {
+        e.position = None;
+        e
+    })?;
+    let mut p = bound.plan;
+    let (input, mut columns) = loop {
+        match p {
+            Plan::Trim { input, .. } | Plan::Sort { input, .. } => p = *input,
+            Plan::Project { input, exprs } => break (*input, exprs),
+            _ => return Ok(Err(NOT_SIMPLE)),
+        }
+    };
+    columns.truncate(v.columns.len());
+    if columns.iter().any(|e| matches!(e, BExpr::SrfCall { .. })) {
+        return Ok(Err("Views that return set-returning functions are not automatically updatable."));
+    }
+    let [FromItem::Table { name, alias, .. }] = q.from.as_slice() else { return Ok(Err(NOT_SIMPLE)) };
+    // tables come after system catalogs on the search path
+    if crate::syscat::lookup(name).is_some() || !(cat.tables.contains_key(name) || cat.views.contains_key(name)) {
+        return Ok(Err(NOT_SIMPLE));
+    }
+    let qual = match input {
+        Plan::Filter { qual, .. } => Some(qual),
+        _ => None,
+    };
+    // a * stands for several columns, all of them plain
+    let written: Vec<Option<&Expr>> = if q.targets.len() == columns.len() { q.targets.iter().map(|t| if let SelectItem::Expr { expr, .. } = t { Some(expr) } else { None }).collect() } else { vec![None; columns.len()] };
+    let columns = columns
+        .into_iter()
+        .zip(written)
+        .map(|(e, w)| {
+            let why = match (&e, w) {
+                (BExpr::Column(_), _) => None,
+                (_, Some(Expr::ColumnRef(parts, _))) if parts.last().is_some_and(|c| ["tableoid", "ctid", "xmin", "xmax", "cmin", "cmax"].contains(&c.as_str())) => {
+                    Some("View columns that refer to system columns are not updatable.")
+                }
+                (BExpr::Row(..), Some(Expr::ColumnRef(..))) => Some("View columns that return whole-row references are not updatable."),
+                _ => Some("View columns that are not columns of their base relation are not updatable."),
+            };
+            (e, why)
+        })
+        .collect();
+    Ok(Ok(Level { base: name.clone(), alias: alias.clone().unwrap_or_else(|| name.clone()), columns, qual }))
+}
+
+/// Why WITH CHECK OPTION cannot be used for a view, if so
+pub fn not_updatable(cat: &Catalog, info: &SessionInfo, v: &View) -> PgResult<Option<&'static str>> {
+    Ok(match analyze(cat, info, v)? {
+        Err(why) => Some(why),
+        Ok(l) if l.columns.iter().all(|c| c.1.is_some()) => Some("Views that have no updatable columns are not automatically updatable."),
+        Ok(_) => None,
+    })
+}
+
+/// error_view_not_updatable()
+fn not_updatable_error(v: &View, cmd: Command, why: &str) -> PgError {
+    let (what, doing, event) = match cmd {
+        Command::Insert => ("insert into", "inserting into", "INSERT"),
+        Command::Update => ("update", "updating", "UPDATE"),
+        Command::Delete => ("delete from", "deleting from", "DELETE"),
+    };
+    PgError::new("55000", format!("cannot {what} view \"{}\"", v.name)).with_detail(why).with_hint(format!(
+        "To enable {doing} the view, provide an INSTEAD OF {event} trigger or an unconditional ON {event} DO INSTEAD rule."
+    ))
+}
+
+/// The default of a view's column (ALTER VIEW ... SET DEFAULT)
+pub fn view_default(cat: &Catalog, info: &SessionInfo, v: &View, i: usize) -> PgResult<Option<BExpr>> {
+    let (name, ty) = &v.columns[i];
+    let Some(d) = v.defaults.get(name) else { return Ok(None) };
+    let mut b = Binder::new(cat, info, &[]);
+    b.push_empty_scope("DEFAULT expressions");
+    let r = b.bind_scalar(d).and_then(|(e, t)| b.coerce_assign(e, &t, name, ty));
+    r.map(Some).map_err(|mut e| {
+        e.position = None;
+        e
+    })
+}
+
+/// rewriteTargetView(), down to the base table. `items` are the columns
+/// the statement sets, as columns of `rel`; they come back as columns of
+/// the table
+pub fn resolve<'c>(cat: &'c Catalog, info: &SessionInfo, rel: TargetRel<'c>, cmd: Command, items: &mut Vec<InsertItem>) -> PgResult<Target<'c>> {
+    let mut v = match rel {
+        TargetRel::Table(table) => return Ok(Target { table, alias: table.name.clone(), columns: None, quals: vec![], checks: vec![] }),
+        TargetRel::View(v) => v,
+    };
+    // the named view's columns, and conditions, over the row reached so far
+    let mut columns: Vec<BExpr> = (0..v.columns.len()).map(BExpr::Column).collect();
+    let mut quals: Vec<BExpr> = Vec::new();
+    let mut checks: Vec<(String, Option<BExpr>)> = Vec::new();
+    let mut cascaded = false;
+    loop {
+        let level = analyze(cat, info, v)?.map_err(|why| not_updatable_error(v, cmd, why))?;
+        if cmd != Command::Delete && level.columns.iter().all(|c| c.1.is_some()) {
+            return Err(not_updatable_error(v, cmd, "Views that have no updatable columns are not automatically updatable."));
+        }
+        if cmd == Command::Insert {
+            // rewriteTargetListIU(): this view's defaults
+            for (i, (name, _)) in v.columns.iter().enumerate() {
+                if !v.defaults.contains_key(name) {
+                    continue;
+                }
+                match items.iter_mut().find(|x| x.column == i) {
+                    Some(x) if x.default.is_some() => {}
+                    Some(x) => x.default = view_default(cat, info, v, i)?,
+                    None => items.push(InsertItem { given: Given::Value, source: None, default: view_default(cat, info, v, i)?, column: i }),
+                }
+            }
+        }
+        // view_cols_are_auto_updatable(): in the view's column order
+        if let Some((i, why)) = level.columns.iter().enumerate().find_map(|(i, c)| c.1.filter(|_| items.iter().any(|x| x.column == i)).map(|w| (i, w))) {
+            let what = if cmd == Command::Insert { "insert into" } else { "update" };
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("cannot {what} column \"{}\" of view \"{}\"", v.columns[i].0, v.name)).with_detail(why));
+        }
+        let map: Vec<BExpr> = level.columns.into_iter().map(|c| c.0).collect();
+        for x in items.iter_mut() {
+            if let BExpr::Column(c) = &map[x.column] {
+                x.column = *c;
+            }
+        }
+        let below = |e: BExpr| substitute(&e, &map);
+        columns = columns.into_iter().map(below).collect();
+        quals = quals.into_iter().map(below).collect();
+        checks = checks.into_iter().map(|(n, q)| (n, q.map(below))).collect();
+        // a cascaded check option covers the views below
+        let own = v.check_option.as_deref();
+        if own.is_some() || cascaded {
+            cascaded |= own.is_some_and(|c| !c.eq_ignore_ascii_case("local"));
+            checks.insert(0, (v.name.clone(), level.qual.clone()));
+        }
+        if let Some(q) = level.qual {
+            quals.push(q);
+        }
+        match TargetRel::open(cat, &level.base)? {
+            TargetRel::View(next) => v = next,
+            TargetRel::Table(table) => {
+                // two columns of the view may be the same one of the table
+                for (i, x) in items.iter().enumerate() {
+                    if x.has_value() && items[..i].iter().any(|y| y.has_value() && y.column == x.column) {
+                        return Err(PgError::new(code::SYNTAX_ERROR, format!("multiple assignments to same column \"{}\"", table.columns[x.column].name)));
+                    }
+                }
+                let checks = if cmd == Command::Delete { vec![] } else { checks.into_iter().filter_map(|(n, q)| q.map(|q| (n, q))).collect() };
+                let quals = if cmd == Command::Insert { vec![] } else { quals };
+                return Ok(Target { table, alias: level.alias, columns: Some(columns), quals, checks });
+            }
+        }
+    }
+}
+
+pub const EVENT_UPDATE: i32 = 1 << 2;
+pub const EVENT_INSERT: i32 = 1 << 3;
+pub const EVENT_DELETE: i32 = 1 << 4;
+const ALL_EVENTS: i32 = EVENT_UPDATE | EVENT_INSERT | EVENT_DELETE;
+
+/// relation_is_updatable(): the events a relation supports, with only
+/// these of its columns if given
+pub fn updatable_events(cat: &Catalog, info: &SessionInfo, oid: u32, only: Option<&[usize]>) -> i32 {
+    if cat.tables.values().any(|t| t.oid == oid) {
+        return ALL_EVENTS;
+    }
+    let Some(v) = cat.views.values().find(|v| v.oid == oid) else { return 0 };
+    let Ok(Ok(level)) = analyze(cat, info, v) else { return 0 };
+    let base: Vec<usize> = level
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| only.is_none_or(|o| o.contains(i)))
+        .filter_map(|(_, (e, why))| match e {
+            BExpr::Column(c) if why.is_none() => Some(*c),
+            _ => None,
+        })
+        .collect();
+    let events = if base.is_empty() { EVENT_DELETE } else { ALL_EVENTS };
+    match cat.views.get(&level.base) {
+        Some(b) => events & updatable_events(cat, info, b.oid, Some(&base)),
+        None => events,
+    }
+}
+
+/// pg_column_is_updatable()
+pub fn column_is_updatable(cat: &Catalog, info: &SessionInfo, oid: u32, attnum: i64) -> bool {
+    let need = EVENT_UPDATE | EVENT_DELETE;
+    attnum > 0 && updatable_events(cat, info, oid, Some(&[attnum as usize - 1])) & need == need
+}
+
+// ----------------------------------------------------------------------
+// Substitution (ReplaceVarsFromTargetList)
+// ----------------------------------------------------------------------
+
+/// What takes the place of a column reference or other leaf, given the
+/// number of query levels between it and the expression's own row
+type Leaf<'f> = dyn Fn(&BExpr, usize) -> Option<BExpr> + 'f;
+
+/// Replace the columns of the row `e` is evaluated on by `map`, also in
+/// the subqueries inside it
+pub fn substitute(e: &BExpr, map: &[BExpr]) -> BExpr {
+    rewrite(e, 0, &|x, depth| match x {
+        BExpr::Column(i) if depth == 0 => Some(map[*i].clone()),
+        BExpr::OuterColumn { levels_up, index } if depth > 0 && *levels_up == depth => Some(sink(&map[*index], depth)),
+        _ => None,
+    })
+}
+
+/// An expression moved `by` query levels down
+fn sink(e: &BExpr, by: usize) -> BExpr {
+    rewrite(e, 0, &|x, depth| match x {
+        BExpr::Column(i) if depth == 0 => Some(BExpr::OuterColumn { levels_up: by, index: *i }),
+        BExpr::OuterColumn { levels_up, index } if *levels_up >= depth.max(1) => Some(BExpr::OuterColumn { levels_up: levels_up + by, index: *index }),
+        _ => None,
+    })
+}
+
+fn rewrite(e: &BExpr, depth: usize, leaf: &Leaf) -> BExpr {
+    e.transform(&mut |x| match x {
+        BExpr::SubLink { kind, plan, test, negated } => Some(BExpr::SubLink {
+            kind: *kind,
+            plan: Arc::new(Query { plan: rewrite_plan(&plan.plan, depth + 1, leaf), columns: plan.columns.clone() }),
+            test: test.as_ref().map(|t| Box::new(rewrite(t, depth, leaf))),
+            negated: *negated,
+        }),
+        x => leaf(x, depth),
+    })
+}
+
+/// The plan of an analyzed (not yet optimized) subquery
+fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
+    let e = |x: &BExpr| rewrite(x, depth, leaf);
+    let es = |v: &[BExpr]| v.iter().map(e).collect::<Vec<BExpr>>();
+    let b = |p: &Plan| Box::new(rewrite_plan(p, depth, leaf));
+    let keys = |k: &[SortKey]| k.iter().map(|k| SortKey { expr: e(&k.expr), ..k.clone() }).collect::<Vec<_>>();
+    match p {
+        Plan::Result | Plan::SeqScan { .. } | Plan::Values { .. } | Plan::WorkTableScan { .. } => p.clone(),
+        Plan::SubqueryScan { query, rel } => {
+            Plan::SubqueryScan { query: Box::new(Query { plan: rewrite_plan(&query.plan, depth + 1, leaf), columns: query.columns.clone() }), rel: rel.clone() }
+        }
+        Plan::NestLoop { join, left, right, qual, left_width, right_width } => {
+            Plan::NestLoop { join: *join, left: b(left), right: b(right), qual: qual.as_ref().map(e), left_width: *left_width, right_width: *right_width }
+        }
+        Plan::Filter { input, qual } => Plan::Filter { input: b(input), qual: e(qual) },
+        Plan::OneTimeFilter { input, qual } => Plan::OneTimeFilter { input: b(input), qual: e(qual) },
+        Plan::Agg { input, group_keys, aggs } => Plan::Agg {
+            input: b(input),
+            group_keys: es(group_keys),
+            aggs: aggs.iter().map(|a| AggSpec { args: es(&a.args), filter: a.filter.as_ref().map(e), order: keys(&a.order), ..a.clone() }).collect(),
+        },
+        Plan::WindowAgg { input, windows, funcs } => {
+            let bound = |f: &FrameBoundSpec| match f {
+                FrameBoundSpec::Preceding(x) => FrameBoundSpec::Preceding(e(x)),
+                FrameBoundSpec::Following(x) => FrameBoundSpec::Following(e(x)),
+                f => f.clone(),
+            };
+            Plan::WindowAgg {
+                input: b(input),
+                windows: windows
+                    .iter()
+                    .map(|w| WindowClause {
+                        name: w.name.clone(),
+                        partition: es(&w.partition),
+                        order: keys(&w.order),
+                        frame: WindowFrame { start: bound(&w.frame.start), end: bound(&w.frame.end), ..w.frame.clone() },
+                    })
+                    .collect(),
+                funcs: funcs.iter().map(|f| WinFunc { args: es(&f.args), filter: f.filter.as_ref().map(e), ..f.clone() }).collect(),
+            }
+        }
+        Plan::Project { input, exprs } => Plan::Project { input: b(input), exprs: es(exprs) },
+        Plan::Unique { input, width } => Plan::Unique { input: b(input), width: *width },
+        Plan::DistinctOn { input, keys } => Plan::DistinctOn { input: b(input), keys: keys.clone() },
+        Plan::Sort { input, keys: k } => Plan::Sort { input: b(input), keys: keys(k) },
+        Plan::Limit { input, limit, offset } => Plan::Limit { input: b(input), limit: limit.as_ref().map(e), offset: offset.as_ref().map(e) },
+        Plan::SetOp { op, all, left, right } => Plan::SetOp { op: *op, all: *all, left: b(left), right: b(right) },
+        Plan::ValuesScan { rows } => Plan::ValuesScan { rows: rows.iter().map(|r| es(r)).collect() },
+        Plan::FunctionScan { func, args, ordinality, rel } => Plan::FunctionScan { func: *func, args: es(args), ordinality: *ordinality, rel: rel.clone() },
+        Plan::LateralFunction { left, func, args, ordinality, qual, outer, width, rel } => Plan::LateralFunction {
+            left: b(left),
+            func: *func,
+            args: es(args),
+            ordinality: *ordinality,
+            qual: qual.as_ref().map(e),
+            outer: *outer,
+            width: *width,
+            rel: rel.clone(),
+        },
+        Plan::Trim { input, width } => Plan::Trim { input: b(input), width: *width },
+        Plan::RecursiveUnion { id, all, nonrec, rec } => Plan::RecursiveUnion { id: *id, all: *all, nonrec: b(nonrec), rec: b(rec) },
+        Plan::IndexScan { .. } | Plan::IndexNestLoop { .. } => unreachable!("only the optimizer makes index plans"),
+    }
+}

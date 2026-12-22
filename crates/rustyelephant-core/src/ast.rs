@@ -306,6 +306,7 @@ pub struct InsertStmt {
     /// location of the target relation
     pub table_loc: Loc,
     pub columns: Vec<String>,
+    pub column_locs: Vec<Loc>,
     pub source: InsertSource,
     pub returning: Vec<SelectItem>,
     /// OVERRIDING SYSTEM VALUE (Some(true)) / USER VALUE (Some(false))
@@ -325,6 +326,8 @@ pub struct UpdateStmt {
     pub table_loc: Loc,
     pub alias: Option<String>,
     pub assignments: Vec<(String, Expr)>,
+    /// location of each assignment's target
+    pub target_locs: Vec<Loc>,
     /// the subscripts of each assignment's column: SET j['a'][0] = ...
     pub subscripts: Vec<Vec<Expr>>,
     pub where_clause: Option<Expr>,
@@ -415,6 +418,8 @@ pub struct CreateViewStmt {
     pub query_sql: String,
     /// WITH [CASCADED | LOCAL] CHECK OPTION: "cascaded" or "local"
     pub check_option: Option<String>,
+    /// stored definitions: DEFAULTS (column expression, ...)
+    pub defaults: Vec<(String, Expr)>,
     /// stored definitions: COMMENTS (TABLE 'x', COLUMN "c" 'y')
     pub comments: Vec<(crate::catalog::CommentTarget, String)>,
 }
@@ -593,6 +598,8 @@ pub enum AlterAction {
     ValidateConstraint { name: String },
     AlterType { column: String, type_name: TypeName, using: Option<Expr> },
     SetDefault { column: String, default: Option<Expr> },
+    /// ALTER VIEW ... SET (check_option = ...) and RESET (None)
+    SetCheckOption { option: Option<String> },
     SetNotNull { column: String, not_null: bool },
     RenameColumn { from: String, to: String },
     RenameTable { to: String },

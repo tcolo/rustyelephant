@@ -378,7 +378,7 @@ fn process(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
                 let sql = format!("DELETE FROM ONLY \"public\".{} WHERE {}", qname(&c.name), where_clause(c, &fk.columns, 1));
                 // errors of the statement itself carry its text; the RI
                 // triggers it queues fire afterwards
-                let deleted = crate::engine::write_delete(ctx.storage, ctx.txn, c, targets).map_err(|e| sql_context(e, &sql))?;
+                let deleted = crate::engine::write_delete(ctx.storage, ctx.txn, c, targets, &mut Vec::new()).map_err(|e| sql_context(e, &sql))?;
                 let evs: Vec<Event> = deleted.into_iter().map(Event::Delete).collect();
                 process(ctx, c, &evs)?;
             }
@@ -482,7 +482,7 @@ fn apply_update(ctx: &mut RiCtx, t: &Table, changes: Vec<(Vec<Datum>, Row, Row)>
             check_row(t, &checks, new, &ectx)?;
         }
     }
-    crate::engine::write_update(ctx.storage, ctx.txn, t, &changes)
+    crate::engine::write_update(ctx.storage, ctx.txn, t, &changes, &mut Vec::new())
 }
 
 /// Key sets of tables, built once per evaluation

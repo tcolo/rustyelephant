@@ -200,6 +200,22 @@ impl<'a> Binder<'a> {
         self.scopes.push(s);
     }
 
+    /// The columns of a view that is the target of a statement
+    pub fn push_view_scope(&mut self, v: &crate::catalog::View, alias: Option<&str>) {
+        let mut s = Scope::new();
+        s.mode = Mode::NoAgg("DML statements");
+        s.entries.push(RangeEntry {
+            alias: alias.unwrap_or(&v.name).to_string(),
+            table_oid: Some(v.oid),
+            cols: v.columns.iter().enumerate().map(|(i, (n, ty))| ScopeCol { name: n.clone(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) }).collect(),
+            offset: 0,
+            scalar: false,
+            nullable: false,
+        });
+        s.width = v.columns.len();
+        self.scopes.push(s);
+    }
+
     /// the ParseExprKind of the expressions bound next in the innermost
     /// scope: aggregates there are an error naming `what`
     pub fn set_expr_kind(&mut self, what: &'static str) {
@@ -3281,7 +3297,7 @@ impl Binder<'_> {
                 let f = if op == MinMaxOp::Greatest { ScalarFunc::Greatest } else { ScalarFunc::Least };
                 self.exec_func_args(f, args, ty)
             }
-            Node::SqlValueFunction { op, .. } => {
+            Node::SqlValueFunction { op, typmod, .. } => {
                 use DataType as T;
                 let (f, ty) = match op {
                     SvfOp::CurrentTimestamp => (ScalarFunc::Dt(DtOp::Now), T::TimestampTz(None)),
@@ -3293,7 +3309,15 @@ impl Binder<'_> {
                     SvfOp::CurrentCatalog => (ScalarFunc::CurrentDatabase, T::Name),
                     SvfOp::CurrentSchema => (ScalarFunc::CurrentSchema, T::Name),
                 };
-                Ok((BExpr::Func { func: f, args: vec![], ty: ty.clone() }, ty))
+                let e = BExpr::Func { func: f, args: vec![], ty: ty.clone() };
+                let prec = u32::try_from(typmod).ok();
+                let to = match ty {
+                    T::Time(_) if prec.is_some() => T::Time(prec.map(|p| p as _)),
+                    T::Timestamp(_) if prec.is_some() => T::Timestamp(prec.map(|p| p as _)),
+                    T::TimestampTz(_) if prec.is_some() => T::TimestampTz(prec.map(|p| p as _)),
+                    _ => return Ok((e, ty)),
+                };
+                Ok((BExpr::Cast { expr: Box::new(e), from: ty, to: to.clone(), explicit: false }, to))
             }
             Node::FuncExpr { funcid, ret, variadic, args, format } => self.exec_func(funcid, ret, variadic, format, args, ty),
         }

@@ -65,3 +65,8 @@ INSERT INTO docs VALUES (1, DEFAULT, '{"b" : 1,  "a":[1, 2]}', ARRAY['{"x": "a,b
 CREATE INDEX docs_body ON docs (body);
 CREATE VIEW doc_tags AS SELECT d.id, d.body ->> 'v' AS v, t.value AS tag FROM docs d, jsonb_array_elements(d.body -> 'tags') t WHERE d.body ? 'tags';
 CREATE VIEW doc_json AS SELECT to_jsonb(d) AS j, d.body['v'] AS v FROM docs d;
+CREATE VIEW inbox WITH (check_option = cascaded) AS SELECT t AS id, ref AS about FROM tickets;
+ALTER VIEW inbox ALTER COLUMN about SET DEFAULT 2;
+COMMENT ON VIEW inbox IS 'ends in a table''s name';
+COMMENT ON COLUMN inbox.about IS 'a default of its own';
+INSERT INTO inbox DEFAULT VALUES;

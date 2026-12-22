@@ -190,6 +190,8 @@ pub struct View {
     /// the query as stored (and as written, unless rewritten by a rename)
     pub query_sql: String,
     pub check_option: Option<String>,
+    /// ALTER VIEW ... ALTER COLUMN ... SET DEFAULT
+    pub defaults: BTreeMap<String, ast::Expr>,
     /// COMMENT ON the view and its columns
     pub comments: BTreeMap<CommentTarget, String>,
 }
@@ -259,6 +261,7 @@ pub struct Catalog {
 
 #[derive(Debug, Clone, Default)]
 pub struct BrokenRel {
+    pub view: bool,
     pub oid: u32,
     /// why the definition could not be read
     pub why: String,
@@ -290,11 +293,11 @@ impl Catalog {
     /// definition is unreadable
     pub fn missing(&self, name: &str) -> crate::error::PgError {
         if self.views.contains_key(name) {
-            return crate::error::PgError::new(crate::error::code::FEATURE_NOT_SUPPORTED, format!("\"{name}\" is a view; this statement does not work on views yet"));
+            return crate::error::PgError::new(crate::error::code::WRONG_OBJECT_TYPE, format!("\"{name}\" is not a table"));
         }
         match self.broken.get(name) {
             Some(b) => crate::error::PgError::new("XX001", format!("the stored definition of relation \"{name}\" cannot be read: {}", b.why))
-                .with_hint(format!("DROP TABLE \"{name}\" removes it.")),
+                .with_hint(format!("DROP {} \"{name}\" removes it.", if b.view { "VIEW" } else { "TABLE" })),
             None => crate::error::PgError::new(crate::error::code::UNDEFINED_TABLE, format!("relation \"{name}\" does not exist")),
         }
     }
