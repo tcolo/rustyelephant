@@ -290,6 +290,12 @@ impl Inner {
         Ok(())
     }
 
+    fn commit_conflicts(&self, txn: &Txn) -> bool {
+        let changed = |t: &TreeId| self.ddl_change.get(t).is_some_and(|c| *c > txn.snapshot);
+        txn.ops.iter().any(|op| matches!(op, WalOp::Put { tree, .. } | WalOp::Delete { tree, .. } if changed(tree)))
+            || txn.ddl.iter().any(|t| self.last_write.get(t).is_some_and(|c| *c > txn.snapshot))
+    }
+
     /// Release the KEY SHARE locks taken after the first `keep`.
     fn release_key_locks(&mut self, txn: &mut Txn, keep: usize) {
         for tag in txn.key_locks.split_off(keep) {
@@ -477,6 +483,16 @@ impl Storage {
     }
 
     /// Commit: assign a CSN, write the WAL group and make it durable.
+    /// The transaction has done nothing that others could see or wait for
+    pub fn untouched(&self, txn: &Txn) -> bool {
+        txn.ops.is_empty() && txn.undo.is_empty() && txn.created.is_empty() && txn.dropped.is_empty() && txn.ddl.is_empty() && txn.key_locks.is_empty()
+    }
+
+    /// Would commit() fail because of concurrent DDL?
+    pub fn commit_conflicts(&self, txn: &Txn) -> bool {
+        self.lock().commit_conflicts(txn)
+    }
+
     pub fn commit(&self, mut txn: Txn) -> PgResult<()> {
         let mut g = self.lock();
         if txn.ops.is_empty() {
@@ -500,9 +516,7 @@ impl Storage {
                 _ => None,
             })
             .collect();
-        let conflict = written.iter().any(|t| g.ddl_change.get(t).is_some_and(|c| *c > txn.snapshot))
-            || txn.ddl.iter().any(|t| g.last_write.get(t).is_some_and(|c| *c > txn.snapshot));
-        if conflict {
+        if g.commit_conflicts(&txn) {
             let _ = g.finish_abort(&mut txn);
             self.cv.notify_all();
             return Err(serialization_failure().with_detail("A concurrent transaction changed the indexes of a table this transaction wrote, or wrote a table whose indexes this transaction changed."));

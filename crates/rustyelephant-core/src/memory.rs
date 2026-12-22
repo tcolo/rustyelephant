@@ -38,11 +38,16 @@ pub fn check_alloc_size(bytes: usize) -> PgResult<()> {
 
 /// enlargeStringInfo()'s check: `buf` is about to grow by `more` bytes
 pub fn check_enlarge(buf: &str, more: usize) -> PgResult<()> {
-    if more < MAX_ALLOC_SIZE - buf.len().min(MAX_ALLOC_SIZE) {
+    check_enlarge_len(buf.len(), more)
+}
+
+/// The same, given the buffer's length
+pub fn check_enlarge_len(len: usize, more: usize) -> PgResult<()> {
+    if more < MAX_ALLOC_SIZE - len.min(MAX_ALLOC_SIZE) {
         return Ok(());
     }
     Err(PgError::new(code::PROGRAM_LIMIT_EXCEEDED, format!("string buffer exceeds maximum allowed length ({MAX_ALLOC_SIZE} bytes)"))
-        .with_detail(format!("Cannot enlarge string buffer containing {} bytes by {more} more bytes.", buf.len())))
+        .with_detail(format!("Cannot enlarge string buffer containing {len} bytes by {more} more bytes.")))
 }
 
 /// appendStringInfoString()
@@ -50,6 +55,14 @@ pub fn append(buf: &mut String, s: &str) -> PgResult<()> {
     check_enlarge(buf, s.len())?;
     buf.push_str(s);
     Ok(())
+}
+
+/// binary_encode()'s check of the length it estimates
+pub fn check_encoded_length(bytes: usize) -> PgResult<()> {
+    if bytes <= MAX_ALLOC_SIZE - VARHDRSZ {
+        return Ok(());
+    }
+    Err(PgError::new(code::PROGRAM_LIMIT_EXCEEDED, "result of encoding conversion is too large"))
 }
 
 /// Bytes one statement may use, and the process; no limit until set

@@ -436,11 +436,13 @@ fn transfn(def: &AggDef, state: TransValue, args: &[Datum], arg_type: &DataType)
                 }
                 if let Some(Internal::ByteaAgg { buf, cursor }) = internal_mut(&mut state) {
                     if let Some(Datum::Bytea(delim)) = args.get(1) {
+                        crate::memory::check_enlarge_len(buf.len(), delim.len())?;
                         buf.extend_from_slice(delim);
                         if first {
                             *cursor = delim.len();
                         }
                     }
+                    crate::memory::check_enlarge_len(buf.len(), v.len())?;
                     buf.extend_from_slice(v);
                 }
             }

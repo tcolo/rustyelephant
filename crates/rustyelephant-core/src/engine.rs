@@ -540,6 +540,8 @@ impl Session {
     /// The client's Sync: end the pipeline's implicit block.
     pub fn sync(&mut self) -> PgResult<()> {
         crate::stack::set_stack_base();
+        self.interrupt.enter();
+        let _memory = crate::memory::begin_statement();
         self.finish_implicit()
     }
 
@@ -880,12 +882,21 @@ impl Session {
             None => TxnState::new(storage.begin_for(self.info.pid), false),
         };
         crate::datetime::set_ctx(crate::datetime::Ctx { tz: self.tz.clone(), txn_start: state.start, stmt_start: crate::datetime::now_usecs() });
+        // An implicit block (a pipeline up to its Sync, which is how drivers
+        // send even single statements) that has done nothing yet can start
+        // over like a single statement
+        let restartable = autocommit || (state.implicit && state.savepoints.is_empty() && storage.untouched(&state.txn));
         let mut attempts = 0;
         loop {
             let result = loop {
                 let mark = storage.mark(&state.txn);
                 let queued = self.ri.deferred.len();
-                let r = self.execute_inner(stmt, &mut state.txn, params, param_types);
+                let mut r = self.execute_inner(stmt, &mut state.txn, params, param_types);
+                // the client gets the result before the commit at Sync, so
+                // what would fail there has to show now
+                if r.is_ok() && restartable && !autocommit && storage.commit_conflicts(&state.txn) {
+                    r = Err(PgError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"));
+                }
                 if r.is_err() {
                     // the checks of the undone statement go with it
                     self.ri.deferred.truncate(queued);
@@ -897,7 +908,7 @@ impl Session {
                             break Err(e);
                         }
                     }
-                    Err(e) if autocommit && e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 100 => {
+                    Err(e) if restartable && e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 100 => {
                         // single statement: retry with a new snapshot (read committed behavior)
                         attempts += 1;
                         storage.abort(std::mem::replace(&mut state.txn, storage.begin_for(self.info.pid)))?;

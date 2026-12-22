@@ -15,3 +15,7 @@ select concat('a', null, 1, true), concat_ws(',', 'a', null, 'b'), concat_ws(nul
 select '1'::bit(83886081);
 select '1'::varbit(83886081);
 select length('1'::bit(8));
+select length(encode(repeat('x', 600000000)::bytea, 'hex'));
+select length(a || a) from (select repeat('x', 600000000)::bytea a) s;
+select length(overlay(a placing a from 1 for 0)) from (select repeat('x', 600000000)::bytea a) s;
+select encode('\x00ff5c41'::bytea, 'escape'), encode('\x00ff5c41'::bytea, 'base64'), encode('\x00ff5c41'::bytea, 'hex');

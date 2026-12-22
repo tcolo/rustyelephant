@@ -370,7 +370,18 @@ fn unknown_encoding(name: &str) -> PgError {
 
 /// encode(bytea, text) -> text (binary_encode)
 pub fn encode(data: &[u8], name: &str) -> PgResult<String> {
-    Ok(match name.to_lowercase().as_str() {
+    let name_lc = name.to_lowercase();
+    let n = data.len();
+    // the encodings' encode_len functions
+    crate::memory::check_encoded_length(match name_lc.as_str() {
+        "hex" => n * 2,
+        "base64" => n.div_ceil(3) * 4 + n / 57,
+        "base64url" => n.div_ceil(3) * 4,
+        "base32hex" => n.div_ceil(5) * 8,
+        "escape" => data.iter().map(|&b| if b == 0 || b >= 0x80 { 4 } else if b == b'\\' { 2 } else { 1 }).sum(),
+        _ => 0,
+    })?;
+    Ok(match name_lc.as_str() {
         "hex" => hex_encode(data),
         "base64" => base64_encode(data, false),
         "base64url" => base64_encode(data, true),
@@ -568,7 +579,9 @@ pub fn overlay(t1: &[u8], t2: &[u8], sp: i32, sl: i32) -> PgResult<Vec<u8>> {
     };
     let mut r = substring(t1, 1, Some(sp - 1))?;
     r.extend_from_slice(t2);
-    r.extend(substring(t1, sp_pl_sl, None)?);
+    let rest = substring(t1, sp_pl_sl, None)?;
+    crate::memory::check_alloc_size(r.len() + rest.len())?;
+    r.extend(rest);
     Ok(r)
 }
 
@@ -860,6 +873,7 @@ pub fn call(op: ByteaOp, a: &[Datum]) -> PgResult<Datum> {
     use ByteaOp as B;
     Ok(match op {
         B::Cat => {
+            crate::memory::check_alloc_size(bytes(&a[0]).len() + bytes(&a[1]).len())?;
             let mut v = bytes(&a[0]).to_vec();
             v.extend_from_slice(bytes(&a[1]));
             datum(v)
