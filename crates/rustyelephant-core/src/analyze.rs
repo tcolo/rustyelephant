@@ -1903,6 +1903,8 @@ pub fn is_input_error(e: &PgError) -> bool {
     // 42P01: regclassin() of a missing relation
     (matches!(e.sqlstate, "22P02" | "22007" | "22008" | "22003" | "22015" | "22009") && !e.message.starts_with("numeric field overflow"))
         || (e.sqlstate == "42P01" && e.message.starts_with("relation \""))
+        // byteain()'s hex_decode_safe() reports 22023
+        || (e.sqlstate == "22023" && e.message.starts_with("invalid hexadecimal"))
 }
 
 pub fn own_location(e: &Expr) -> Option<usize> {
@@ -2302,7 +2304,7 @@ enum OpImpl {
 }
 
 fn op_impl(r: &ResolvedOp) -> Option<OpImpl> {
-    if let Some(crate::fmgr::Builtin { func: crate::fmgr::Impl::Scalar(f @ (ScalarFunc::Int(_) | ScalarFunc::Text(_) | ScalarFunc::Regexp(_) | ScalarFunc::Bit(_))), .. }) =
+    if let Some(crate::fmgr::Builtin { func: crate::fmgr::Impl::Scalar(f @ (ScalarFunc::Int(_) | ScalarFunc::Text(_) | ScalarFunc::Regexp(_) | ScalarFunc::Bit(_) | ScalarFunc::Bytea(_))), .. }) =
         crate::fmgr::lookup(r.src)
     {
         return Some(OpImpl::Builtin(f));

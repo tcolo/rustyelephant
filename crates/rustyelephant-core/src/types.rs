@@ -57,6 +57,8 @@ pub enum DataType {
     Bit(u32),
     /// bit varying(n)
     Varbit(Option<u32>),
+    /// bytea: a byte string
+    Bytea,
     Unknown,
 }
 
@@ -142,6 +144,7 @@ impl DataType {
             DataType::Record => 2249,
             DataType::Bit(_) => 1560,
             DataType::Varbit(_) => 1562,
+            DataType::Bytea => 17,
             DataType::Unknown => 705,
             DataType::Void => 2278,
         }
@@ -183,6 +186,7 @@ impl DataType {
             1033 => DataType::Text,
             1560 => DataType::Bit(0),
             1562 => DataType::Varbit(None),
+            17 => DataType::Bytea,
             705 => DataType::Unknown,
             2278 => DataType::Void,
             _ => {
@@ -233,6 +237,7 @@ impl DataType {
             DataType::Record => 2287,
             DataType::Bit(_) => 1561,
             DataType::Varbit(_) => 1563,
+            DataType::Bytea => 1001,
             DataType::NodeTree | DataType::Array(_) | DataType::Unknown | DataType::Void => 0,
         }
     }
@@ -295,6 +300,7 @@ impl DataType {
             DataType::Bit(n) => format!("bit({n})"),
             DataType::Varbit(None) => "bit varying".into(),
             DataType::Varbit(Some(n)) => format!("bit varying({n})"),
+            DataType::Bytea => "bytea".into(),
             DataType::Unknown => "unknown".into(),
             DataType::Void => "void".into(),
         }
@@ -330,6 +336,7 @@ impl DataType {
             DataType::Record => "record",
             DataType::Bit(_) => "bit",
             DataType::Varbit(_) => "varbit",
+            DataType::Bytea => "bytea",
             DataType::Unknown => "unknown",
             DataType::Void => "void",
         }
@@ -390,6 +397,7 @@ impl DataType {
                 }
             },
             "text" => DataType::Text,
+            "bytea" => DataType::Bytea,
             "varchar" | "character varying" => DataType::Varchar(typmod),
             // "character" defaults to character(1); the bare type name
             // bpchar has no length limit
@@ -511,6 +519,7 @@ fn array_typname(e: &DataType) -> &'static str {
         DataType::Json => "_json",
         DataType::Bit(_) => "_bit",
         DataType::Varbit(_) => "_varbit",
+        DataType::Bytea => "_bytea",
         DataType::OidVector => "_oidvector",
         _ => "anyarray",
     }
@@ -551,6 +560,8 @@ pub enum Datum {
     Record(std::sync::Arc<Vec<Datum>>),
     /// bit / bit varying
     Bit(std::sync::Arc<crate::adt::varbit::VarBit>),
+    /// bytea
+    Bytea(std::sync::Arc<Vec<u8>>),
 }
 
 impl Datum {
@@ -631,6 +642,7 @@ impl Datum {
             Datum::Array(a) => array_out(a),
             Datum::Record(r) => record_out(r),
             Datum::Bit(v) => crate::adt::varbit::varbit_out(v),
+            Datum::Bytea(v) => crate::adt::bytea::byteaout(v),
         })
     }
 }
@@ -950,6 +962,7 @@ pub fn datum_from_text(s: &str, ty: &DataType) -> PgResult<Datum> {
         DataType::Record => return pg_err!(code::FEATURE_NOT_SUPPORTED, "input of anonymous composite types is not implemented"),
         DataType::Bit(n) => crate::adt::varbit::datum(crate::adt::varbit::bit_in(s, if *n == 0 { -1 } else { *n as i32 })?),
         DataType::Varbit(n) => crate::adt::varbit::datum(crate::adt::varbit::varbit_in(s, n.map_or(-1, |n| n as i32))?),
+        DataType::Bytea => crate::adt::bytea::datum(crate::adt::bytea::byteain(s)?),
         DataType::Json => {
             json_check(s).map_err(|_| PgError::new(code::INVALID_TEXT_REPRESENTATION, "invalid input syntax for type json"))?;
             Datum::Text(s.to_string())
@@ -1047,6 +1060,19 @@ pub fn cast_datum(d: Datum, from: &DataType, to: &DataType, explicit: bool) -> P
             (Datum::Bit(v), DataType::Int8) => return Ok(Datum::Int8(vb::to_int8(v)?)),
             (Datum::Int4(a), DataType::Bit(n)) => return Ok(vb::datum(vb::from_int4(*a, tm(*n)))),
             (Datum::Int8(a), DataType::Bit(n)) => return Ok(vb::datum(vb::from_int8(*a, tm(*n)))),
+            _ => {}
+        }
+    }
+    // bytea and the integers (bytea_int2/4/8, int2/4/8_bytea): big-endian
+    {
+        use crate::adt::bytea as by;
+        match (&d, to) {
+            (Datum::Bytea(v), DataType::Int2) => return Ok(Datum::Int2(by::to_int(v, 2)? as i16)),
+            (Datum::Bytea(v), DataType::Int4) => return Ok(Datum::Int4(by::to_int(v, 4)? as i32)),
+            (Datum::Bytea(v), DataType::Int8) => return Ok(Datum::Int8(by::to_int(v, 8)?)),
+            (Datum::Int2(a), DataType::Bytea) => return Ok(by::datum(a.to_be_bytes().to_vec())),
+            (Datum::Int4(a), DataType::Bytea) => return Ok(by::datum(a.to_be_bytes().to_vec())),
+            (Datum::Int8(a), DataType::Bytea) => return Ok(by::datum(a.to_be_bytes().to_vec())),
             _ => {}
         }
     }
@@ -1231,6 +1257,8 @@ pub fn compare_datums(a: &Datum, b: &Datum) -> Ordering {
         (_, Datum::Null) => Ordering::Less,
         (Datum::Bool(x), Datum::Bool(y)) => x.cmp(y),
         (Datum::Bit(x), Datum::Bit(y)) => crate::adt::varbit::bit_cmp(x, y),
+        // byteacmp: memcmp, then the shorter first
+        (Datum::Bytea(x), Datum::Bytea(y)) => x.as_slice().cmp(y.as_slice()),
         (Datum::Text(x), Datum::Text(y)) => x.cmp(y),
         (Datum::Numeric(x), Datum::Numeric(y)) => x.cmp(y),
         (Datum::Date(x), Datum::Date(y)) => x.cmp(y),

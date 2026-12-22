@@ -78,6 +78,7 @@ const T_OID: u8 = 14;
 const T_REG: u8 = 15;
 const T_ARRAY: u8 = 16;
 const T_BIT: u8 = 17;
+const T_BYTEA: u8 = 18;
 
 pub fn encode_datum(out: &mut Vec<u8>, d: &Datum) {
     match d {
@@ -137,6 +138,10 @@ pub fn encode_datum(out: &mut Vec<u8>, d: &Datum) {
             out.push(if matches!(d, Datum::Oid(_)) { T_OID } else { T_REG });
             out.extend_from_slice(&o.to_le_bytes());
         }
+        Datum::Bytea(v) => {
+            out.push(T_BYTEA);
+            put_bytes(out, v);
+        }
         Datum::Bit(v) => {
             out.push(T_BIT);
             out.extend_from_slice(&(v.len as u32).to_le_bytes());
@@ -195,6 +200,7 @@ pub fn decode_datum(r: &mut Reader) -> Option<Datum> {
             let bytes = r.take(len.div_ceil(8))?.to_vec();
             Datum::Bit(std::sync::Arc::new(crate::adt::varbit::VarBit { len, bytes }))
         }
+        T_BYTEA => Datum::Bytea(std::sync::Arc::new(r.bytes()?.to_vec())),
         _ => return None,
     })
 }
@@ -230,6 +236,7 @@ pub fn encoded_len(row: &[Datum]) -> usize {
             Datum::Bool(_) => 2,
             Datum::Record(_) => 5 + d.to_text().map_or(0, |t| t.len()),
             Datum::Bit(v) => 5 + v.bytes.len(),
+            Datum::Bytea(v) => 5 + v.len(),
             Datum::Int2(_) => 3,
             Datum::Int4(_) | Datum::Float4(_) => 5,
             Datum::Int8(_) | Datum::Float8(_) => 9,

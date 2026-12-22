@@ -96,7 +96,7 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
   - Clients: psql's `\copy`, psycopg's `cursor.copy()` and `pg_dump`'s data sections work.
 - **Window functions:** `OVER (...)`, `OVER name` and the `WINDOW` clause (with PARTITION BY, ORDER BY, and windows built on other windows), ROWS, RANGE and GROUPS frames with offset PRECEDING/FOLLOWING and EXCLUDE CURRENT ROW / GROUP / TIES, row_number, rank, dense_rank, percent_rank, cume_dist, ntile, lag, lead, first_value, last_value and nth_value (with PostgreSQL 19's RESPECT/IGNORE NULLS), and every supported aggregate as a window aggregate (with FILTER). RANGE offsets use the btree `in_range` rules for integers, floats, numeric, date, time, timestamp, timestamptz and interval. Window functions work in grouped queries (`rank() over (order by sum(x))`), and give PostgreSQL's errors in every clause that forbids them.
 - **Functions:** about 45 built-ins, covering string, math and session functions plus `pg_typeof`.
-- **Types:** bool, int2/4/8, float4/8, **numeric** (arbitrary precision with PostgreSQL's scale rules, `select_div_scale`, NaN/±Infinity and `numeric(p,s)`), text, `varchar(n)` and `char(n)`, `bit(n)` and `bit varying(n)` (with `B''`/`X''` constants, the bitwise operators and functions), plus date/time types (below). Unknown-literal and parameter type resolution work as in PostgreSQL.
+- **Types:** bool, int2/4/8, float4/8, **numeric** (arbitrary precision with PostgreSQL's scale rules, `select_div_scale`, NaN/±Infinity and `numeric(p,s)`), text, `varchar(n)` and `char(n)`, `bit(n)` and `bit varying(n)` (with `B''`/`X''` constants, the bitwise operators and functions), **bytea** (below), plus date/time types (below). Unknown-literal and parameter type resolution work as in PostgreSQL.
 - **DDL/DML:** CREATE TABLE (PRIMARY KEY, UNIQUE, NOT NULL, CHECK, FOREIGN KEY / REFERENCES, DEFAULT, serial and identity columns, named constraints), CREATE / ALTER / DROP SEQUENCE, CREATE TABLE AS and SELECT INTO, ALTER TABLE (see below), DROP and TRUNCATE, `CREATE [UNIQUE] INDEX` / `DROP INDEX` / `ALTER INDEX ... RENAME`. INSERT supports VALUES, SELECT, DEFAULT VALUES and OVERRIDING SYSTEM / USER VALUE, and INSERT, UPDATE and DELETE all support RETURNING. Constraint errors carry PostgreSQL's messages and DETAIL lines.
 - **Transactions:** BEGIN, COMMIT and ROLLBACK (with AND CHAIN) at repeatable read, `SAVEPOINT` / `RELEASE` / `ROLLBACK TO` (which also leaves the aborted state), the aborted-transaction state (25P02), and implicit transactions for multi-statement queries. Statements outside a block retry with a fresh snapshot after a conflict, which gives them read committed behavior. Also CHECKPOINT, DISCARD, `LOCK TABLE`, `SET TRANSACTION` (and `SET TRANSACTION SNAPSHOT` with `pg_export_snapshot()`), `PREPARE` / `EXECUTE` / `DEALLOCATE`, and SQL cursors (`DECLARE [SCROLL] CURSOR [WITH HOLD]`, `FETCH` and `MOVE` in every direction, `CLOSE`), whose results are computed at DECLARE.
 - **Protocol:** simple and extended query, text and binary formats (including binary numeric), typed or inferred parameters, NOTICE/WARNING messages, SQLSTATE plus detail, hint and the error position PostgreSQL reports, SET/SHOW and `set_config()`, and empty queries.
@@ -120,6 +120,16 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **Catalogs:** `pg_class` relkind `S`, `pg_sequence`, `pg_sequences` (with `last_value`), `pg_depend` (deptype `a`, or `i` for identity), `pg_attribute.attidentity`, `information_schema.sequences` and the identity columns of `information_schema.columns`, `pg_get_serial_sequence`, and psql's `\ds`, `\d seq` ("Owned by", "Sequence for identity column") and `\d t` ("generated always as identity").
 - **pg_dump:** the sequence statements of a plain dump restore as they do in PostgreSQL: `CREATE SEQUENCE`, `ALTER SEQUENCE ... OWNED BY`, `ALTER TABLE ONLY ... SET DEFAULT nextval(...)`, `ADD GENERATED ... AS IDENTITY (SEQUENCE NAME ...)` and `setval`. The rest of a dump's preamble (`set_config`, `OWNER TO`) is the next step.
 - **Storage:** a sequence's state is set outside transactions and WAL-logged at once, kept in the control file at checkpoints, and survives `kill -9`. A sequence owned by a column is part of its table's stored definition, so it follows table and column renames and is dropped with its column or table. Data directories from earlier versions keep their serial counters.
+
+## bytea
+
+- **Input and output:** the hex format (`'\x0102ff'`, white space between digit pairs allowed) and the traditional escape format (`\\`, `\nnn`), with PostgreSQL's errors; output follows `bytea_output` (`hex` or `escape`), including in COPY, casts to text and psql.
+- **Operators and functions:** comparison (byte-wise, then shorter first), `||`, `LIKE` / `NOT LIKE` (byte-wise, with `ESCAPE`), `length` / `octet_length` / `bit_length`, `substring` / `substr`, `overlay`, `position`, `btrim` / `ltrim` / `rtrim` and `trim(... FROM ...)`, `get_byte` / `set_byte`, `get_bit` / `set_bit`, `bit_count`, `reverse`, `min` / `max`, `string_agg(bytea, bytea)`.
+- **Encodings:** `encode` / `decode` with `hex`, `base64` (76-character lines), `base64url`, `base32hex` and `escape`; `convert_from`, `convert_to`, `convert` and `length(bytea, encoding)` for UTF8, LATIN1 and SQL_ASCII, with PostgreSQL's invalid-byte-sequence and untranslatable-character errors.
+- **Hashes:** `md5`, `sha224`, `sha256`, `sha384`, `sha512`, `crc32`, `crc32c`.
+- **Casts:** to and from text (through the type's input and output), and to and from `int2` / `int4` / `int8` (big-endian bytes).
+- **Wire and storage:** binary parameters and results are the raw bytes (bytearecv / byteasend); text parameters go through byteain. Values are stored as their bytes, in tables, indexes (bytea primary keys) and arrays, and round-trip through COPY and pg_dump in every format.
+- **Not yet:** values larger than a row can hold (TOAST, see Known gaps), and the `uuid` casts (no uuid type yet).
 
 ## Views
 
@@ -328,6 +338,13 @@ reading rows, a failed COPY, COPY inside a rolled-back transaction).
 The constraint check compares SQLAlchemy's reflection of foreign keys and
 CHECK constraints. The window check runs window queries with bound
 frame offsets and lag defaults over the extended protocol, in text and binary.
+The bytea check sends Python bytes as binary parameters and reads bytea back in
+text, binary and escape formats, in arrays and through COPY. The pipeline check
+covers the extended protocol's pipelines: an error discards the messages up to
+the next Sync, the statements before a Sync run in one implicit transaction
+(a failure rolls them all back, a deferred constraint fails at the Sync), and
+BEGIN inside a pipeline makes the block explicit; part of it compares the raw
+wire messages.
 
 ## Statement depth
 
@@ -354,7 +371,7 @@ The server's allocator does the counting (`memory.rs`), and `check_for_interrupt
 - **Planner:** no cost model; plans are chosen by rule. There are no merge joins, statistics, bitmap or index-only scans, or ORDER BY through an index. Hash joins run in the executor and don't appear in EXPLAIN. EXPLAIN shows plan shapes without costs.
 - **Indexes:** btree on plain columns only. Not yet: expression, partial, INCLUDE or concurrent builds.
 - **Not implemented yet:**
-  - types: timetz, multidimensional arrays and array slices, jsonb, bytea (`json` exists only as the result of `json_build_object` / `json_build_array`)
+  - types: timetz, multidimensional arrays and array slices, jsonb, uuid (`json` exists only as the result of `json_build_object` / `json_build_array`)
   - DEFERRABLE UNIQUE and PRIMARY KEY constraints, EXCLUDE constraints, temporal (PERIOD) foreign keys and `ALTER CONSTRAINT`
   - session-local temporary tables (`CREATE TEMP TABLE` creates an ordinary table that outlives the session)
   - set-returning functions nested inside select-list expressions, LATERAL

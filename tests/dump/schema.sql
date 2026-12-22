@@ -58,3 +58,5 @@ CREATE VIEW spender_names (who) AS SELECT email FROM big_spenders WHERE spent > 
 CREATE VIEW scored AS SELECT name, score FROM customers WHERE score > 1 WITH LOCAL CHECK OPTION;
 COMMENT ON VIEW scored IS 'scored customers';
 COMMENT ON COLUMN scored.score IS 'the score';
+CREATE TABLE blobs (id int PRIMARY KEY, data bytea, tag bytea DEFAULT '\x00ff'::bytea);
+INSERT INTO blobs VALUES (1, '\x0001ff5c0a0d09', DEFAULT), (2, '', '\x'), (3, NULL, 'a\\b'), (4, decode('aGVsbG8gd29ybGQ=', 'base64'), DEFAULT);

@@ -76,6 +76,7 @@ pub enum ScalarFunc {
     Regexp(crate::adt::regexp::RegexpOp),
     /// varbit.c functions (adt::varbit)
     Bit(crate::adt::varbit::BitOp),
+    Bytea(crate::adt::bytea::ByteaOp),
     Substr,
     Btrim,
     Ltrim,
