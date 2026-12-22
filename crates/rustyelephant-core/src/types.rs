@@ -380,6 +380,8 @@ impl DataType {
             "oid" => DataType::Oid,
             "regclass" => DataType::Reg(RegKind::Class),
             "regtype" => DataType::Reg(RegKind::Type),
+            // a cursor's name
+            "refcursor" => DataType::Text,
             "regproc" => DataType::Reg(RegKind::Proc),
             "regprocedure" => DataType::Reg(RegKind::Procedure),
             "regnamespace" => DataType::Reg(RegKind::Namespace),
@@ -749,86 +751,177 @@ pub fn array_out(a: &ArrayVal) -> String {
     out
 }
 
-/// array_in() for one-dimensional arrays.
+/// array_in(): ReadArrayDimensions(), ReadArrayStr() and
+/// ReadArrayToken() of arrayfuncs.c, for arrays of one dimension
 pub fn array_in(s: &str, elem: &DataType, elem_in: &mut dyn FnMut(&str) -> PgResult<Datum>) -> PgResult<Datum> {
-    let bad = || PgError::new(code::INVALID_TEXT_REPRESENTATION, format!("malformed array literal: \"{s}\""));
-    let mut t = s.trim();
-    let mut lower = 1;
-    if t.starts_with('[') {
-        let (dims, rest) = t.split_once('=').ok_or_else(bad)?;
-        let inner = dims.trim().strip_prefix('[').and_then(|d| d.strip_suffix(']')).ok_or_else(bad)?;
-        let (lo, _) = inner.split_once(':').ok_or_else(bad)?;
-        lower = lo.trim().parse().map_err(|_| bad())?;
-        t = rest.trim();
-    }
-    let body = t.strip_prefix('{').and_then(|b| b.strip_suffix('}')).ok_or_else(bad)?;
-    let mut items = Vec::new();
-    let chars: Vec<char> = body.chars().collect();
-    let mut i = 0;
-    if chars.iter().all(|c| c.is_whitespace()) {
-        return Ok(Datum::Array(std::sync::Arc::new(ArrayVal { lower, items, elem_oid: elem.oid(), vector: false })));
-    }
+    let bad = |detail: &str| PgError::new(code::INVALID_TEXT_REPRESENTATION, format!("malformed array literal: \"{s}\"")).with_detail(detail);
+    let eof = || bad("Unexpected end of input.");
+    let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}');
+    let mut p = s;
+    // ReadDimensionInt()
+    let int = |p: &mut &str| -> PgResult<Option<i32>> {
+        let sign = p.starts_with(['+', '-']) as usize;
+        let digits = p[sign..].bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return Ok(None);
+        }
+        let (n, rest) = p.split_at(sign + digits);
+        *p = rest;
+        n.parse().map(Some).map_err(|_| PgError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, "array bound is out of integer range"))
+    };
+    let mut dims: Vec<(i32, i32)> = vec![];
     loop {
-        while i < chars.len() && chars[i].is_whitespace() {
-            i += 1;
+        p = p.trim_start_matches(space);
+        let Some(rest) = p.strip_prefix('[') else { break };
+        p = rest;
+        if dims.len() >= 6 {
+            return pg_err!(code::PROGRAM_LIMIT_EXCEEDED, "number of array dimensions exceeds the maximum allowed (6)");
         }
-        if chars.get(i) == Some(&'{') {
-            return pg_err!(code::FEATURE_NOT_SUPPORTED, "multidimensional arrays are not implemented yet");
+        let Some(first) = int(&mut p)? else { return Err(bad("\"[\" must introduce explicitly-specified array dimensions.")) };
+        let (lower, upper) = match p.strip_prefix(':') {
+            Some(rest) => {
+                p = rest;
+                (first, int(&mut p)?.ok_or_else(|| bad("Missing array dimension value."))?)
+            }
+            None => (1, first),
+        };
+        p = p.strip_prefix(']').ok_or_else(|| bad("Missing \"]\" after array dimensions."))?;
+        if upper == i32::MAX {
+            return pg_err!(code::PROGRAM_LIMIT_EXCEEDED, "array upper bound is too large: {upper}");
         }
-        let mut val = String::new();
-        let mut quoted = false;
-        if chars.get(i) == Some(&'"') {
-            quoted = true;
-            i += 1;
-            loop {
-                match chars.get(i) {
-                    None => return Err(bad()),
-                    Some('"') => {
-                        i += 1;
-                        break;
-                    }
-                    Some('\\') => {
-                        val.push(*chars.get(i + 1).ok_or_else(bad)?);
-                        i += 2;
-                    }
-                    Some(c) => {
-                        val.push(*c);
-                        i += 1;
-                    }
-                }
-            }
-            while i < chars.len() && chars[i].is_whitespace() {
-                i += 1;
-            }
-        } else {
-            while i < chars.len() && chars[i] != ',' {
-                if chars[i] == '"' || chars[i] == '{' || chars[i] == '}' {
-                    return Err(bad());
-                }
-                if chars[i] == '\\' {
-                    i += 1;
-                }
-                if let Some(c) = chars.get(i) {
-                    val.push(*c);
-                }
-                i += 1;
-            }
-            val = val.trim_end().to_string();
-            if val.is_empty() {
-                return Err(bad());
-            }
+        if upper < lower {
+            return pg_err!("2202E", "upper bound cannot be less than lower bound");
         }
-        if !quoted && val.eq_ignore_ascii_case("null") {
-            items.push(Datum::Null);
-        } else {
-            items.push(elem_in(&val)?);
+        dims.push((lower, upper));
+    }
+    if dims.is_empty() {
+        if !p.starts_with('{') {
+            return Err(bad("Array value must start with \"{\" or dimension information."));
         }
-        match chars.get(i) {
-            None => break,
-            Some(',') => i += 1,
-            _ => return Err(bad()),
+    } else {
+        p = p.strip_prefix('=').ok_or_else(|| bad("Missing \"=\" after array dimensions."))?.trim_start_matches(space);
+        if !p.starts_with('{') {
+            return Err(bad("Array contents must start with \"{\"."));
         }
     }
+    let mismatch = || bad(if dims.is_empty() { "Multidimensional arrays must have sub-arrays with matching dimensions." } else { "Specified array dimensions do not match array contents." });
+    let mut items = Vec::new();
+    // per level: the length, once known, and the elements so far
+    let mut lens: Vec<Option<i64>> = dims.iter().map(|(l, u)| Some(*u as i64 - *l as i64 + 1)).collect();
+    let mut counts: Vec<i64> = vec![];
+    let mut frozen = !dims.is_empty();
+    let mut expect_delim = false;
+    loop {
+        p = p.trim_start_matches(space);
+        let c = p.chars().next().ok_or_else(eof)?;
+        match c {
+            '{' => {
+                p = &p[1..];
+                if expect_delim {
+                    return Err(bad("Unexpected \"{\" character."));
+                }
+                if counts.len() >= 6 {
+                    return pg_err!(code::PROGRAM_LIMIT_EXCEEDED, "number of array dimensions exceeds the maximum allowed (6)");
+                }
+                counts.push(0);
+                if counts.len() > lens.len() {
+                    if frozen {
+                        return Err(mismatch());
+                    }
+                    lens.push(None);
+                }
+            }
+            '}' => {
+                p = &p[1..];
+                let n = counts.pop().expect("a level");
+                if n > 0 && !expect_delim {
+                    return Err(bad("Unexpected \"}\" character."));
+                }
+                if let Some(outer) = counts.last_mut() {
+                    *outer += 1;
+                }
+                match &mut lens[counts.len()] {
+                    Some(l) if *l != n => return Err(mismatch()),
+                    l => *l = Some(n),
+                }
+                expect_delim = true;
+                if counts.is_empty() {
+                    break;
+                }
+            }
+            ',' => {
+                p = &p[1..];
+                if !expect_delim {
+                    return Err(bad("Unexpected \",\" character."));
+                }
+                expect_delim = false;
+            }
+            _ => {
+                let mut val = String::new();
+                let mut null = false;
+                let mut it = p.char_indices().peekable();
+                if c == '"' {
+                    it.next();
+                    loop {
+                        match it.next().ok_or_else(eof)?.1 {
+                            '\\' => val.push(it.next().ok_or_else(eof)?.1),
+                            '"' => break,
+                            c => val.push(c),
+                        }
+                    }
+                    while it.next_if(|(_, c)| space(*c)).is_some() {}
+                    match it.peek().ok_or_else(eof)?.1 {
+                        ',' | '{' | '}' => {}
+                        _ => return Err(bad("Incorrectly quoted array element.")),
+                    }
+                } else {
+                    // without the white space at the end
+                    let (mut len, mut escapes) = (0, false);
+                    loop {
+                        match it.peek().ok_or_else(eof)?.1 {
+                            '{' => return Err(bad("Unexpected \"{\" character.")),
+                            '"' => return Err(bad("Incorrectly quoted array element.")),
+                            '\\' => {
+                                it.next();
+                                val.push(it.next().ok_or_else(eof)?.1);
+                                len = val.len();
+                                escapes = true;
+                            }
+                            ',' | '}' => break,
+                            c => {
+                                it.next();
+                                val.push(c);
+                                if !space(c) {
+                                    len = val.len();
+                                }
+                            }
+                        }
+                    }
+                    val.truncate(len);
+                    null = !escapes && val.eq_ignore_ascii_case("null");
+                }
+                p = &p[it.peek().ok_or_else(eof)?.0..];
+                if expect_delim {
+                    return Err(bad("Unexpected array element."));
+                }
+                items.push(if null { Datum::Null } else { elem_in(&val)? });
+                // elements make this the innermost level
+                frozen = true;
+                if counts.len() != lens.len() {
+                    return Err(mismatch());
+                }
+                *counts.last_mut().expect("a level") += 1;
+                expect_delim = true;
+            }
+        }
+    }
+    if !p.trim_start_matches(space).is_empty() {
+        return Err(bad("Junk after closing right brace."));
+    }
+    if !items.is_empty() && lens.len() > 1 {
+        return pg_err!(code::FEATURE_NOT_SUPPORTED, "multidimensional arrays are not implemented yet");
+    }
+    let lower = if items.is_empty() { 1 } else { dims.first().map_or(1, |d| d.0) };
     Ok(Datum::Array(std::sync::Arc::new(ArrayVal { lower, items, elem_oid: elem.oid(), vector: false })))
 }
 

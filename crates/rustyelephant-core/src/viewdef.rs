@@ -625,7 +625,7 @@ pub fn argument_default(_cat: &Catalog, sess: &SessionInfo, d: &Expr, ty: u32) -
 fn body_analyzer<'c>(cat: &'c Catalog, sess: &'c SessionInfo, func: &str, args: &[(String, DataType)]) -> Analyzer<'c> {
     let mut a = Analyzer::new(cat, sess);
     let names = args.iter().map(|x| x.0.clone()).collect();
-    a.args = Some((crate::functions::FnArgs { function: func.to_string(), names }, args.iter().map(|x| x.1.clone()).collect()));
+    a.args = Some((crate::functions::FnArgs { function: func.to_string(), names, scope: None }, args.iter().map(|x| x.1.clone()).collect()));
     a
 }
 

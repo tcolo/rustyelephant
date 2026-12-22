@@ -48,6 +48,10 @@ pub trait RowSource {
         None
     }
     fn leave(&self, _c: crate::storage::Caller) {}
+    /// the storage and transaction the rows come from
+    fn transaction(&self) -> Option<(&crate::storage::Storage, &crate::storage::Txn)> {
+        None
+    }
     /// run INSERT, UPDATE, DELETE or MERGE for a function
     fn execute(&self, _stmt: &crate::ast::Statement, _params: &[Datum], _types: &[Option<DataType>], _info: &SessionInfo) -> PgResult<crate::engine::ExecResult> {
         pg_err!(code::FEATURE_NOT_SUPPORTED, "a function that changes data cannot be called here")

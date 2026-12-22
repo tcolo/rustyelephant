@@ -185,6 +185,7 @@ static TABLE: &[(&str, ScalarFunc, ArgMode)] = &[
     ("now", F::Dt(DtOp::Now), Declared),
     ("statement_timestamp", F::Dt(DtOp::StatementTimestamp), Declared),
     ("clock_timestamp", F::Dt(DtOp::ClockTimestamp), Declared),
+    ("pg_sleep", F::Dt(DtOp::Sleep), Declared),
     ("extract_date", F::Dt(DtOp::Extract(0)), Declared),
     ("extract_time", F::Dt(DtOp::Extract(1)), Declared),
     ("extract_timestamp", F::Dt(DtOp::Extract(2)), Declared),

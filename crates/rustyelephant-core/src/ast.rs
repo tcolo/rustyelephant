@@ -16,6 +16,8 @@ pub enum Statement {
     CreateFunction(Box<CreateFunctionStmt>),
     AlterFunction { kind: RoutineKind, name: FunctionRef, action: AlterFunctionAction },
     DropFunction { kind: RoutineKind, names: Vec<FunctionRef>, if_exists: bool, cascade: bool },
+    /// DO [LANGUAGE name] 'body'; where the text starts, as body_at
+    Do { language: String, body: String, at: Option<(usize, bool)> },
     /// CALL name(args): an Expr::Func
     Call(Box<Expr>),
     CreateTable(CreateTableStmt),

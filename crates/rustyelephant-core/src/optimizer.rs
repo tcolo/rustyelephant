@@ -521,8 +521,8 @@ fn push_down(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
     Plan::NestLoop { join: JoinType::Inner, left, right, qual: and_all(keep), left_width, right_width }
 }
 
-fn volatile(f: ScalarFunc) -> bool {
-    matches!(f, ScalarFunc::Random(_) | ScalarFunc::Dt(crate::datetime_ops::DtOp::ClockTimestamp))
+pub(crate) fn volatile(f: ScalarFunc) -> bool {
+    matches!(f, ScalarFunc::Random(_) | ScalarFunc::Dt(crate::datetime_ops::DtOp::ClockTimestamp | crate::datetime_ops::DtOp::Sleep))
 }
 
 pub fn pk_name(t: &Table) -> String {

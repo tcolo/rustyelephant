@@ -2011,7 +2011,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("proname", t(&f.name)),
                     ("pronamespace", o(NS_PUBLIC)),
                     ("proowner", o(ROLE_OID)),
-                    ("prolang", o(14)),
+                    ("prolang", o(f.lang.oid())),
                     ("procost", Datum::Float4(f.cost as f32)),
                     ("prorows", Datum::Float4(f.rows as f32)),
                     ("provariadic", o(f.params.iter().find(|p| p.mode == 'v').map_or(0, |p| match p.ty.oid {
@@ -2048,6 +2048,16 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             for (oid, name, trusted, validator) in [(12, "internal", false, 2246), (13, "c", false, 2247), (14, "sql", true, 2248)] {
                 push(vec![("oid", o(oid)), ("lanname", t(name)), ("lanowner", o(ROLE_OID)), ("lanpltrusted", b(trusted)), ("lanvalidator", o(validator))]);
             }
+            push(vec![
+                ("oid", o(13672)),
+                ("lanname", t("plpgsql")),
+                ("lanowner", o(ROLE_OID)),
+                ("lanispl", b(true)),
+                ("lanpltrusted", b(true)),
+                ("lanplcallfoid", o(13669)),
+                ("laninline", o(13670)),
+                ("lanvalidator", o(13671)),
+            ]);
         }
         // empty in this server: no comments, policies, publications,
         // inheritance, triggers, rules, functions, extensions, ...

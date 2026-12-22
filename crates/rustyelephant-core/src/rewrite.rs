@@ -234,7 +234,7 @@ fn analyze(cat: &Catalog, info: &SessionInfo, v: &View) -> PgResult<Result<Level
     if !reason.is_empty() {
         return Ok(Err(reason));
     }
-    let mut b = Binder::new(cat, info, &[]);
+    let mut b = Binder::plain(cat, info);
     let bound = b.bind_select(q).map_err(|mut e| {
         e.position = None;
         e
@@ -305,7 +305,7 @@ fn not_updatable_error(v: &View, cmd: Command, why: &str) -> PgError {
 pub fn view_default(cat: &Catalog, info: &SessionInfo, v: &View, i: usize) -> PgResult<Option<BExpr>> {
     let (name, ty) = &v.columns[i];
     let Some(d) = v.defaults.get(name) else { return Ok(None) };
-    let mut b = Binder::new(cat, info, &[]);
+    let mut b = Binder::plain(cat, info);
     b.push_empty_scope("DEFAULT expressions");
     let r = b.bind_scalar(d).and_then(|(e, t)| b.coerce_assign(e, &t, name, ty));
     r.map(Some).map_err(|mut e| {

@@ -15,13 +15,48 @@ pub struct PgError {
     pub position: Option<usize>,
     /// errcontext() lines, innermost first
     pub context: Option<String>,
+    /// what few errors have
+    pub extra: Option<Box<ErrorExtra>>,
+}
+
+/// The rarer fields of an ErrorData
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ErrorExtra {
+    /// internalerrquery(): `position` is one in this text, not in the
+    /// client's query
+    pub query: Option<String>,
+    /// raised by the user's code: never a reason to run a statement again
+    pub raised: bool,
+    /// the context has all callers already
+    pub complete: bool,
+    /// errtable() and the like: schema, table, column, data type, constraint
+    pub names: [Option<String>; 5],
+    /// the messages sent before the error
+    pub notices: Vec<(&'static str, String)>,
+}
+
+/// The code of a condition that is not one of the engine's own
+pub fn intern_sqlstate(s: &str) -> &'static str {
+    static CODES: std::sync::Mutex<std::collections::BTreeSet<&'static str>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut codes = CODES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = codes.get(s) {
+        return c;
+    }
+    let c: &'static str = Box::leak(s.to_string().into_boxed_str());
+    codes.insert(c);
+    c
+}
+
+/// A notice with all its parts, as ExecResult::notices has it
+pub fn notice_text(message: &str, detail: Option<&str>, hint: Option<&str>, sqlstate: &str, context: Option<&str>) -> String {
+    format!("{message}\u{1}{}\u{1}{}\u{1}{sqlstate}\u{1}{}", detail.unwrap_or(""), hint.unwrap_or(""), context.unwrap_or(""))
 }
 
 pub type PgResult<T> = Result<T, PgError>;
 
 impl PgError {
     pub fn new(sqlstate: &'static str, message: impl Into<String>) -> Self {
-        PgError { sqlstate, message: message.into(), detail: None, hint: None, position: None, context: None }
+        PgError { sqlstate, message: message.into(), detail: None, hint: None, position: None, context: None, extra: None }
     }
 
     pub fn with_detail(mut self, d: impl Into<String>) -> Self {
@@ -36,12 +71,44 @@ impl PgError {
 
     /// add an outer errcontext() line
     pub fn with_context(mut self, c: impl Into<String>) -> Self {
+        if self.extra.as_ref().is_some_and(|x| x.complete) {
+            return self;
+        }
         let c = c.into();
         self.context = Some(match self.context.take() {
             Some(inner) => format!("{inner}\n{c}"),
             None => c,
         });
         self
+    }
+
+    pub fn with_state(mut self, sqlstate: &'static str) -> Self {
+        self.sqlstate = sqlstate;
+        self
+    }
+
+    /// errtableconstraint()
+    pub fn with_constraint(mut self, table: &str, constraint: &str) -> Self {
+        self.extra().names = [Some("public".into()), Some(table.into()), None, None, Some(constraint.into())];
+        self
+    }
+
+    pub fn extra(&mut self) -> &mut ErrorExtra {
+        self.extra.get_or_insert_with(Default::default)
+    }
+
+    /// internalerrquery(): the position is one in this query
+    pub fn with_query(mut self, q: impl Into<String>) -> Self {
+        self.extra().query = Some(q.into());
+        self
+    }
+
+    pub fn internal_query(&self) -> Option<&str> {
+        self.extra.as_ref()?.query.as_deref()
+    }
+
+    pub fn is_raised(&self) -> bool {
+        self.extra.as_ref().is_some_and(|x| x.raised)
     }
 
     pub fn with_hint(mut self, h: impl Into<String>) -> Self {

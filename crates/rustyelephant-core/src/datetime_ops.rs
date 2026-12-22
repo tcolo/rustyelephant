@@ -32,6 +32,8 @@ pub enum DtOp {
     Now,
     StatementTimestamp,
     ClockTimestamp,
+    /// pg_sleep()
+    Sleep,
     CurrentDate,
     LocalTime,
     LocalTimestamp,
@@ -212,6 +214,19 @@ pub fn call(op: DtOp, a: &[Datum]) -> PgResult<Datum> {
         Now => Datum::TimestampTz(ctx().txn_start),
         StatementTimestamp => Datum::TimestampTz(ctx().stmt_start),
         ClockTimestamp => Datum::TimestampTz(now_usecs()),
+        Sleep => {
+            // in short steps, so that it can be cancelled
+            let end = now_usecs() as f64 + f8(&a[0]) * 1e6;
+            loop {
+                crate::interrupt::check_for_interrupts()?;
+                let left = end - now_usecs() as f64;
+                if left.is_nan() || left <= 0.0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(left.min(10_000.0) as u64));
+            }
+            Datum::Text(String::new())
+        }
         CurrentDate => Datum::Date(tz_to_local(ctx().txn_start, &tz).0.div_euclid(USECS_PER_DAY) as i32),
         LocalTime => Datum::Time(tz_to_local(ctx().txn_start, &tz).0.rem_euclid(USECS_PER_DAY)),
         LocalTimestamp => Datum::Timestamp(tz_to_local(ctx().txn_start, &tz).0),

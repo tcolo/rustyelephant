@@ -199,7 +199,17 @@ fn to_wire_error(e: PgError) -> ErrorInfo {
     let mut info = ErrorInfo::new("ERROR".to_string(), e.sqlstate.to_string(), e.message);
     info.detail = e.detail;
     info.hint = e.hint;
-    info.position = e.position.map(|p| p.to_string());
+    let position = e.position.map(|p| p.to_string());
+    match e.extra {
+        Some(x) => {
+            match x.query {
+                Some(q) => (info.internal_position, info.internal_query) = (position, Some(q)),
+                None => info.position = position,
+            }
+            [info.schema, info.table, info.column, info.datatype, info.constraint] = x.names;
+        }
+        None => info.position = position,
+    }
     info.where_context = e.context;
     info
 }
@@ -508,6 +518,18 @@ fn to_response(r: ExecResult, format: &Format) -> PgWireResult<Response> {
     })
 }
 
+/// Send the notices that came before an error
+async fn reported<C>(client: &mut C, mut e: PgError) -> PgWireResult<PgWireError>
+where
+    C: Sink<PgWireBackendMessage> + Unpin + Send,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    if let Some(x) = &mut e.extra {
+        send_notices(client, &std::mem::take(&mut x.notices)).await?;
+    }
+    Ok(user_error(e))
+}
+
 async fn send_notices<C>(client: &mut C, notices: &[(&'static str, String)]) -> PgWireResult<()>
 where
     C: Sink<PgWireBackendMessage> + Unpin + Send,
@@ -519,13 +541,16 @@ where
             ("WARNING", false) => "25001",
             _ => "00000",
         };
-        // "message\u{1}detail": a notice with a DETAIL line
-        let (msg, detail) = match n.split_once('\u{1}') {
-            Some((m, d)) => (m.to_string(), Some(d.to_string())),
-            None => (n.clone(), None),
-        };
-        let mut info = ErrorInfo::new(severity.to_string(), code.to_string(), msg);
-        info.detail = detail;
+        // message, and maybe its detail, hint, SQLSTATE and context
+        let mut parts = n.split('\u{1}').map(str::to_string);
+        let mut part = || parts.next().filter(|p| !p.is_empty());
+        let mut info = ErrorInfo::new(severity.to_string(), code.to_string(), part().unwrap_or_default());
+        info.detail = part();
+        info.hint = part();
+        if let Some(c) = part() {
+            info.code = c;
+        }
+        info.where_context = part();
         client.feed(PgWireBackendMessage::NoticeResponse(NoticeResponse::from(info))).await?;
     }
     Ok(())
@@ -561,7 +586,12 @@ impl SimpleQueryHandler for Backend {
                     sess.set_output_ctx();
                     out.push(to_response(res, &Format::UnifiedText)?);
                 }
-                Err(e) => out.push(Response::Error(Box::new(to_wire_error(e)))),
+                Err(mut e) => {
+                    if let Some(x) = &mut e.extra {
+                        send_notices(client, &std::mem::take(&mut x.notices)).await?;
+                    }
+                    out.push(Response::Error(Box::new(to_wire_error(e))))
+                }
             }
         }
         // a query string with no statements (only comments or semicolons)
@@ -689,7 +719,7 @@ impl ExtendedQueryHandler for Backend {
                 Ok((t, _)) => t,
                 // an Err (not Response::Error) makes pgwire discard the
                 // messages up to the next Sync, as PostgreSQL does
-                Err(e) => return Err(PgWireError::UserError(Box::new(to_wire_error(e)))),
+                Err(e) => return Err(reported(client, e).await?),
             }
         };
         rustyelephant_core::datetime::set_ctx(sess.session.lock().unwrap_or_else(|e| e.into_inner()).datetime_ctx());
@@ -711,7 +741,7 @@ impl ExtendedQueryHandler for Backend {
                 s3.set_output_ctx();
                 to_response(r, &portal.result_column_format)
             }
-            Err(e) => Err(PgWireError::UserError(Box::new(to_wire_error(e)))),
+            Err(e) => Err(reported(client, e).await?),
         }
     }
 
@@ -804,7 +834,7 @@ impl CopyHandler for Backend {
                 client.send(PgWireBackendMessage::CommandComplete(tag.into())).await?;
                 Ok(())
             }
-            Err(e) => Err(PgWireError::UserError(Box::new(to_wire_error(e)))),
+            Err(e) => Err(reported(client, e).await?),
         }
     }
 

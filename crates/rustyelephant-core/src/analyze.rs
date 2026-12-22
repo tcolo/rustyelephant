@@ -136,6 +136,10 @@ pub struct SessionInfo {
     pub fn_args: Option<std::sync::Arc<crate::functions::FnArgs>>,
     /// what the functions called by the running statement share
     pub calls: std::sync::Arc<crate::functions::Calls>,
+    /// how many cursors got a name ("<unnamed portal 1>")
+    pub portals: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// the open cursors
+    pub(crate) cursors: std::sync::Arc<std::sync::Mutex<crate::engine::Cursors>>,
 }
 
 pub struct Binder<'a> {
@@ -149,6 +153,9 @@ pub struct Binder<'a> {
     inline_args: Vec<InlineArgs>,
     /// the user's functions being inlined (active_fns)
     inlining: Vec<u32>,
+    /// what is analyzed is no part of a function's text: its variables
+    /// mean nothing here
+    no_vars: bool,
     /// EXPLAIN: what the call just inlined became
     inlined: Option<Node>,
     /// the user's functions called
@@ -198,7 +205,12 @@ type InlineArgs = (Vec<Typed>, usize, Option<std::sync::Arc<crate::functions::Fn
 
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, session: &'a SessionInfo, param_hints: &[Option<DataType>]) -> Self {
-        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), inlining: Vec::new(), inlined: None, called: Default::default(), set_at: None, no_inline: false, call_at: None, case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), modifying_with: false, lateral_from: false, view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None }
+        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), inlining: Vec::new(), inlined: None, no_vars: false, called: Default::default(), set_at: None, no_inline: false, call_at: None, case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), modifying_with: false, lateral_from: false, view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None }
+    }
+
+    /// For the expressions and queries of the catalog
+    pub fn plain(catalog: &'a Catalog, session: &'a SessionInfo) -> Self {
+        Binder { no_vars: true, ..Binder::new(catalog, session, &[]) }
     }
 
     /// Final parameter types; unresolved ones default to text (as PG does
@@ -1104,6 +1116,19 @@ impl<'a> Binder<'a> {
                 }
                 if !found
                     && let Some(q) = qual
+                    && let Some(vars) = self.variables()
+                    && let Some(fields) = vars.fields(std::slice::from_ref(q))?
+                {
+                    return Ok(fields
+                        .into_iter()
+                        .map(|(name, i, ty)| {
+                            self.variable_node(i, ty.clone());
+                            (BExpr::Param(i), OutputColumn { name, ty, table_oid: None, attnum: None })
+                        })
+                        .collect());
+                }
+                if !found
+                    && let Some(q) = qual
                     && let Some(e) = self.scopes.iter().rev().skip(1).find_map(|s| s.entries.iter().find(|e| &e.alias == q)).cloned()
                 {
                     // a relation of an outer query
@@ -1794,12 +1819,145 @@ impl<'a> Binder<'a> {
         self.params = types.iter().cloned().map(Some).collect();
     }
 
+    /// The variables of the PL/pgSQL function whose SQL this is
+    fn variables(&self) -> Option<std::sync::Arc<dyn crate::functions::Names>> {
+        if self.no_vars || self.view_depth > 0 || !self.inline_args.is_empty() {
+            return None;
+        }
+        self.session.fn_args.as_ref()?.scope.clone()
+    }
+
+    /// plpgsql_pre_column_ref() and plpgsql_post_column_ref()
+    fn variable_ref(&mut self, vars: &dyn crate::functions::Names, parts: &[String]) -> PgResult<Node> {
+        use crate::plpgsql::gram::Conflict;
+        let var = vars.resolve(parts);
+        let known = match &var {
+            Ok(None) => return self.table_ref(parts),
+            Ok(Some(_)) => true,
+            Err(_) => false,
+        };
+        if !(known && vars.conflict() == Conflict::Variable) {
+            match self.table_ref(parts) {
+                Ok(_) if known && vars.conflict() == Conflict::Error => {
+                    return Err(PgError::new(code::AMBIGUOUS_COLUMN, format!("column reference \"{}\" is ambiguous", parts.join("."))).with_detail("It could refer to either a PL/pgSQL variable or a table column."));
+                }
+                Ok(n) => return Ok(n),
+                Err(e) if !matches!(e.sqlstate, code::UNDEFINED_COLUMN | code::UNDEFINED_TABLE) => return Err(e),
+                Err(_) => {}
+            }
+        }
+        let a = var?.expect("found");
+        Ok(self.variable_node(a.index, a.ty))
+    }
+
+    fn variable_node(&mut self, index: usize, ty: DataType) -> Node {
+        if self.params.len() <= index {
+            self.params.resize(index + 1, None);
+        }
+        self.params[index] = Some(ty.clone());
+        Node::Param { index, ty }
+    }
+
     /// sql_fn_post_column_ref(): the function's argument of this name
     fn fn_arg(&self, parts: &[String]) -> Option<usize> {
+        if self.no_vars {
+            return None;
+        }
         match self.inline_args.last() {
             Some((_, _, names)) => names.as_ref()?.find(parts),
             None => self.session.fn_args.as_ref()?.find(parts),
         }
+    }
+
+    /// transformColumnRef(), without a function's variables
+    fn table_ref(&mut self, parts: &[String]) -> PgResult<Node> {
+        // name.*: the whole row, like the bare name
+        let (parts, star) = match parts {
+            [rel @ .., star] if star == "*" && !rel.is_empty() => (&rel[rel.len() - 1..], true),
+            p => (p, false),
+        };
+        let resolved = if star {
+            Err(PgError { sqlstate: code::UNDEFINED_COLUMN.into(), ..self.missing_rte(&parts[0]) })
+        } else {
+            self.resolve_column(parts)
+        };
+        let (b, ty) = match resolved {
+            Ok(r) => r,
+            // a bare relation name: the whole-row reference (a record of
+            // its columns)
+            Err(e) if parts.len() == 1 && e.sqlstate == code::UNDEFINED_COLUMN => {
+                let depth = self.scopes.len();
+                let hit = (0..depth).find_map(|l| self.scopes[depth - 1 - l].entries.iter().find(|en| en.alias == parts[0]).map(|en| (l, en.clone())));
+                let Some((level, ent)) = hit else {
+                    if let Some(i) = self.fn_arg(parts).filter(|_| !star) {
+                        return self.argument_ref(i + 1);
+                    }
+                    return Err(if star { PgError { sqlstate: code::UNDEFINED_TABLE.into(), ..e } } else { e });
+                };
+                let grouped = self.scopes[depth - 1 - level].mode == Mode::PostAgg;
+                let (mut args, mut names) = (Vec::new(), Vec::new());
+                for (i, c) in ent.cols.iter().enumerate() {
+                    args.push(if grouped {
+                        // each column goes through the GROUP BY checks
+                        self.table_ref(&[ent.alias.clone(), c.name.clone()]).map_err(|mut err| {
+                            err.message = err.message.replace(&format!("\"{}.{}\"", ent.alias, c.name), &format!("\"{}.*\"", ent.alias));
+                            err
+                        })?
+                    } else {
+                        Node::Var { index: ent.offset + i, levels_up: level, ty: c.ty.clone() }
+                    });
+                    names.push(c.name.clone());
+                }
+                if ent.scalar && args.len() == 1 {
+                    return Ok(args.pop().unwrap());
+                }
+                return Ok(Node::RowExpr { args, explicit: false, names, nullable: ent.nullable });
+            }
+            Err(e) => {
+                if matches!(e.sqlstate, code::UNDEFINED_COLUMN | code::UNDEFINED_TABLE)
+                    && let Some(i) = self.fn_arg(parts).filter(|_| !star)
+                {
+                    return self.argument_ref(i + 1);
+                }
+                return Err(e);
+            }
+        };
+        Ok(match b {
+            BExpr::Column(index) => Node::Var { index, levels_up: 0, ty },
+            BExpr::OuterColumn { levels_up, index } => Node::Var { index, levels_up, ty },
+            expr => Node::Bound { expr, ty },
+        })
+    }
+
+    fn argument_ref(&mut self, n: usize) -> PgResult<Node> {
+        if n == 0 {
+            return pg_err!(code::UNDEFINED_PARAMETER, "there is no parameter $0");
+        }
+        let i = n - 1;
+        // inline_function(): $n of a SQL function body is the argument
+        if let Some((args, depth, _)) = self.inline_args.last() {
+            let (expr, ty) = args.get(i).cloned().ok_or_else(|| PgError::new(code::UNDEFINED_PARAMETER, format!("there is no parameter ${n}")))?;
+            // inside a sublink of the body, the caller's columns are outer
+            let diff = self.scopes.len() - depth;
+            let expr = if diff == 0 {
+                expr
+            } else {
+                expr.transform(&mut |x| match x {
+                    BExpr::Column(c) => Some(BExpr::OuterColumn { levels_up: diff, index: *c }),
+                    BExpr::OuterColumn { levels_up, index } => Some(BExpr::OuterColumn { levels_up: levels_up + diff, index: *index }),
+                    _ => None,
+                })
+            };
+            return Ok(Node::Bound { expr, ty });
+        }
+        if self.params.len() <= i {
+            if self.session.fn_args.is_some() {
+                return pg_err!(code::UNDEFINED_PARAMETER, "there is no parameter ${n}");
+            }
+            self.params.resize(i + 1, None);
+        }
+        let ty = self.params[i].clone().unwrap_or(DataType::Unknown);
+        Ok(Node::Param { index: i, ty })
     }
 
     /// A call of a user's function: the body's expression, if that is all
@@ -1824,7 +1982,7 @@ impl<'a> Binder<'a> {
             // the body sees nothing of the calling query
             let scopes = std::mem::replace(&mut self.scopes, vec![Scope::new()]);
             let ctes = std::mem::take(&mut self.ctes);
-            self.inline_args.push((args.clone(), 1, Some(std::sync::Arc::new(crate::functions::FnArgs { function: func.name.clone(), names }))));
+            self.inline_args.push((args.clone(), 1, Some(std::sync::Arc::new(crate::functions::FnArgs { function: func.name.clone(), names, scope: None }))));
             self.inlining.push(funcid);
             let node = crate::parse_expr::Transformer { ps: self }.transform_expr(&body);
             let shown = self.explain.is_some().then(|| node.as_ref().ok().cloned()).flatten();
@@ -2637,7 +2795,7 @@ pub fn sole_literal_child(e: &Expr) -> Option<usize> {
 /// applied afterwards, which reports no position).
 pub fn is_input_error(e: &PgError) -> bool {
     // 42P01: regclassin() of a missing relation
-    (matches!(e.sqlstate, "22P02" | "22P05" | "22007" | "22008" | "22003" | "22015" | "22009") && !e.message.starts_with("numeric field overflow"))
+    (matches!(e.sqlstate, "22P02" | "22P05" | "2202E" | "22007" | "22008" | "22003" | "22015" | "22009") && !e.message.starts_with("numeric field overflow"))
         || (e.sqlstate == "42P01" && e.message.starts_with("relation \""))
         // regprocin() and regprocedurein()
         || (e.sqlstate == "42883" && e.message.starts_with("function \""))
@@ -3327,93 +3485,21 @@ impl crate::parse_expr::ParseState for Binder<'_> {
         self.call_at == Some(e as *const Expr as usize)
     }
     fn column_ref(&mut self, parts: &[String]) -> PgResult<Node> {
-        // name.*: the whole row, like the bare name
-        let (parts, star) = match parts {
-            [rel @ .., star] if star == "*" && !rel.is_empty() => (&rel[rel.len() - 1..], true),
-            p => (p, false),
-        };
-        let resolved = if star {
-            Err(PgError { sqlstate: code::UNDEFINED_COLUMN.into(), ..self.missing_rte(&parts[0]) })
-        } else {
-            self.resolve_column(parts)
-        };
-        let (b, ty) = match resolved {
-            Ok(r) => r,
-            // a bare relation name: the whole-row reference (a record of
-            // its columns)
-            Err(e) if parts.len() == 1 && e.sqlstate == code::UNDEFINED_COLUMN => {
-                let depth = self.scopes.len();
-                let hit = (0..depth).find_map(|l| self.scopes[depth - 1 - l].entries.iter().find(|en| en.alias == parts[0]).map(|en| (l, en.clone())));
-                let Some((level, ent)) = hit else {
-                    if let Some(i) = self.fn_arg(parts).filter(|_| !star) {
-                        return self.param_ref(i + 1);
-                    }
-                    return Err(if star { PgError { sqlstate: code::UNDEFINED_TABLE.into(), ..e } } else { e });
-                };
-                let grouped = self.scopes[depth - 1 - level].mode == Mode::PostAgg;
-                let (mut args, mut names) = (Vec::new(), Vec::new());
-                for (i, c) in ent.cols.iter().enumerate() {
-                    args.push(if grouped {
-                        // each column goes through the GROUP BY checks
-                        self.column_ref(&[ent.alias.clone(), c.name.clone()]).map_err(|mut err| {
-                            err.message = err.message.replace(&format!("\"{}.{}\"", ent.alias, c.name), &format!("\"{}.*\"", ent.alias));
-                            err
-                        })?
-                    } else {
-                        Node::Var { index: ent.offset + i, levels_up: level, ty: c.ty.clone() }
-                    });
-                    names.push(c.name.clone());
-                }
-                if ent.scalar && args.len() == 1 {
-                    return Ok(args.pop().unwrap());
-                }
-                return Ok(Node::RowExpr { args, explicit: false, names, nullable: ent.nullable });
-            }
-            Err(e) => {
-                if matches!(e.sqlstate, code::UNDEFINED_COLUMN | code::UNDEFINED_TABLE)
-                    && let Some(i) = self.fn_arg(parts).filter(|_| !star)
-                {
-                    return self.param_ref(i + 1);
-                }
-                return Err(e);
-            }
-        };
-        Ok(match b {
-            BExpr::Column(index) => Node::Var { index, levels_up: 0, ty },
-            BExpr::OuterColumn { levels_up, index } => Node::Var { index, levels_up, ty },
-            expr => Node::Bound { expr, ty },
-        })
+        match self.variables() {
+            Some(v) => self.variable_ref(&*v, parts),
+            None => self.table_ref(parts),
+        }
     }
 
     fn param_ref(&mut self, n: usize) -> PgResult<Node> {
-        if n == 0 {
-            return pg_err!(code::UNDEFINED_PARAMETER, "there is no parameter $0");
-        }
-        let i = n - 1;
-        // inline_function(): $n of a SQL function body is the argument
-        if let Some((args, depth, _)) = self.inline_args.last() {
-            let (expr, ty) = args.get(i).cloned().ok_or_else(|| PgError::new(code::UNDEFINED_PARAMETER, format!("there is no parameter ${n}")))?;
-            // inside a sublink of the body, the caller's columns are outer
-            let diff = self.scopes.len() - depth;
-            let expr = if diff == 0 {
-                expr
-            } else {
-                expr.transform(&mut |x| match x {
-                    BExpr::Column(c) => Some(BExpr::OuterColumn { levels_up: diff, index: *c }),
-                    BExpr::OuterColumn { levels_up, index } => Some(BExpr::OuterColumn { levels_up: levels_up + diff, index: *index }),
-                    _ => None,
-                })
+        // plpgsql_param_ref()
+        if let Some(v) = self.variables() {
+            return match v.resolve(&[format!("${n}")])? {
+                Some(a) => Ok(self.variable_node(a.index, a.ty)),
+                None => pg_err!(code::UNDEFINED_PARAMETER, "there is no parameter ${n}"),
             };
-            return Ok(Node::Bound { expr, ty });
         }
-        if self.params.len() <= i {
-            if self.session.fn_args.is_some() {
-                return pg_err!(code::UNDEFINED_PARAMETER, "there is no parameter ${n}");
-            }
-            self.params.resize(i + 1, None);
-        }
-        let ty = self.params[i].clone().unwrap_or(DataType::Unknown);
-        Ok(Node::Param { index: i, ty })
+        self.argument_ref(n)
     }
 
     fn coerce_param(&mut self, index: usize, target: &DataType) -> PgResult<Node> {
@@ -3625,6 +3711,8 @@ impl Binder<'_> {
         let mut top = true;
         e.transform(&mut |x| {
             constant &= std::mem::take(&mut top) || matches!(x, BExpr::Const(_) | BExpr::Cast { .. });
+            // (it may raise notices)
+            constant &= !matches!(x, BExpr::UserFn { call, .. } if call.func.lang != crate::functions::Lang::Sql);
             None
         });
         if !constant || matches!(e, BExpr::Column(_) | BExpr::OuterColumn { .. } | BExpr::Param(_) | BExpr::WindowRef(_) | BExpr::SubLink { .. } | BExpr::SrfCall { .. }) {

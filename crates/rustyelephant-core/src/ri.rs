@@ -38,7 +38,7 @@ pub fn compile_checks(cat: &Catalog, info: &crate::analyze::SessionInfo, t: &Tab
     if t.checks.is_empty() {
         return Ok(out);
     }
-    let mut b = Binder::new(cat, info, &[]);
+    let mut b = Binder::plain(cat, info);
     b.push_table_scope(t, None);
     b.set_expr_kind("check constraints");
     for c in t.checks.iter().filter(|c| c.enforced) {
@@ -57,6 +57,7 @@ pub fn check_row(t: &Table, checks: &[(String, BExpr)], row: &Row, ctx: &ExecCtx
     for (name, e) in checks {
         if eval(e, row, ctx, None)? == Datum::Bool(false) {
             return Err(PgError::new(code::CHECK_VIOLATION, format!("new row for relation \"{}\" violates check constraint \"{name}\"", t.name))
+                .with_constraint(&t.name, name)
                 .with_detail(format!("Failing row contains ({}).", format_row(row))));
         }
     }
@@ -69,7 +70,7 @@ pub fn validate_check(cat: &Catalog, info: &crate::analyze::SessionInfo, t: &Tab
     if let Some(loc) = first_sublink(e) {
         return Err(crate::analyze::errpos(PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot use subquery in check constraint"), loc));
     }
-    let mut b = Binder::new(cat, info, &[]);
+    let mut b = Binder::plain(cat, info);
     b.push_table_scope(t, None);
     b.set_expr_kind("check constraints");
     b.bind_bool(e, "CHECK")?;
@@ -453,6 +454,7 @@ fn process(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
             if nulls > 0 {
                 if fk.match_full && nulls < k.len() {
                     return Err(PgError::new(code::FOREIGN_KEY_VIOLATION, format!("insert or update on table \"{}\" violates foreign key constraint \"{}\"", t.name, fk.name))
+                        .with_constraint(&t.name, &fk.name)
                         .with_detail("MATCH FULL does not allow mixing of null and nonnull key values."));
                 }
                 continue;
@@ -588,6 +590,7 @@ pub fn evaluate(storage: &Storage, txn: &Txn, cat: &Catalog, pend: &[Pending]) -
                 };
                 let Some(row_key) = present else {
                     return Err(PgError::new(code::FOREIGN_KEY_VIOLATION, format!("insert or update on table \"{}\" violates foreign key constraint \"{}\"", c.name, fk.name))
+                        .with_constraint(&c.name, &fk.name)
                         .with_detail(format!("Key ({})=({}) is not present in table \"{}\".", names(c, &fk.columns), format_row(key), pt.name)));
                 };
                 if locked.insert((pt.oid, pcols.clone(), KeyVec(row_key.clone()))) {
@@ -610,6 +613,7 @@ pub fn evaluate(storage: &Storage, txn: &Txn, cat: &Catalog, pend: &[Pending]) -
                         code::FOREIGN_KEY_VIOLATION,
                         format!("update or delete on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\"", pt.name, fk.name, c.name),
                     )
+                    .with_constraint(&c.name, &fk.name)
                     .with_detail(format!("Key ({})=({}) is still referenced from table \"{}\".", names(pt, &pcols), format_row(key), c.name)));
                 }
             }
@@ -631,6 +635,7 @@ pub fn initial_check(storage: &Storage, txn: &Txn, cat: &Catalog, c: &Table, fk:
         if nulls > 0 {
             if fk.match_full && nulls < k.len() {
                 return Err(PgError::new(code::FOREIGN_KEY_VIOLATION, format!("insert or update on table \"{}\" violates foreign key constraint \"{}\"", c.name, fk.name))
+                        .with_constraint(&c.name, &fk.name)
                     .with_detail("MATCH FULL does not allow mixing of null and nonnull key values."));
             }
             continue;
@@ -641,6 +646,7 @@ pub fn initial_check(storage: &Storage, txn: &Txn, cat: &Catalog, c: &Table, fk:
         };
         if !present {
             return Err(PgError::new(code::FOREIGN_KEY_VIOLATION, format!("insert or update on table \"{}\" violates foreign key constraint \"{}\"", c.name, fk.name))
+                        .with_constraint(&c.name, &fk.name)
                 .with_detail(format!("Key ({})=({}) is not present in table \"{}\".", names(c, &fk.columns), format_row(&k), pt.name)));
         }
     }

@@ -289,6 +289,25 @@ impl<'a> Parser<'a> {
                     Ok(s)
                 }
                 "insert" => self.insert(),
+                "do" => {
+                    self.next();
+                    let (mut language, mut body, mut at) = (None, None, None);
+                    loop {
+                        if self.eat_kw("language") {
+                            match self.next() {
+                                Token::Word(s) | Token::QuotedIdent(s) | Token::String(s) if language.is_none() => language = Some(s),
+                                _ => return Err(PgError::new(code::SYNTAX_ERROR, "conflicting or redundant options")),
+                            }
+                        } else if matches!(self.peek(), Token::String(_)) && body.is_none() {
+                            at = self.body_start(self.i);
+                            body = Some(self.sconst()?);
+                        } else {
+                            break;
+                        }
+                    }
+                    let Some(body) = body else { return Err(PgError::new(code::SYNTAX_ERROR, "no inline code specified")) };
+                    Ok(Statement::Do { language: language.unwrap_or_else(|| "plpgsql".into()), body, at })
+                }
                 "call" => {
                     self.next();
                     let at = self.loc();
@@ -1952,6 +1971,15 @@ impl<'a> Parser<'a> {
         Ok(Some((o, loc)))
     }
 
+    /// Where the text of a string token starts, and whether quotes in it
+    /// are doubled; None if it is written in another way
+    fn body_start(&self, tok: usize) -> Option<(usize, bool)> {
+        let t = &self.toks[tok];
+        let raw = &self.sql[t.pos..t.end];
+        let start = if let Some(rest) = raw.strip_prefix('$') { rest.find('$').map(|n| (n + 2, false)) } else { raw.starts_with('\'').then_some((1, true)) };
+        start.map(|(n, escaped)| (self.sql[..t.pos + n].chars().count(), escaped))
+    }
+
     /// CreateFunctionStmt
     fn create_function(&mut self, or_replace: bool) -> PgResult<Statement> {
         let procedure = self.routine_kind() == Some(RoutineKind::Procedure);
@@ -2011,10 +2039,7 @@ impl<'a> Parser<'a> {
         let (mut body_at, mut comment) = (None, None);
         loop {
             if self.is_kw("as") && matches!(self.peek_at(1), Token::String(_)) {
-                let t = &self.toks[self.i + 1];
-                let raw = &self.sql[t.pos..t.end];
-                let start = if let Some(rest) = raw.strip_prefix('$') { rest.find('$').map(|n| (n + 2, false)) } else { raw.starts_with('\'').then_some((1, true)) };
-                body_at = start.map(|(n, escaped)| (self.sql[..t.pos + n].chars().count(), escaped));
+                body_at = self.body_start(self.i + 1);
             }
             // rustyelephant extension, in stored definitions
             if self.is_kw("comment") && matches!(self.peek_at(1), Token::String(_)) {

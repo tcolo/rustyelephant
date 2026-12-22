@@ -37,6 +37,7 @@ pub mod storage;
 pub mod syscat;
 pub mod pgcat;
 pub mod plan;
+pub mod plpgsql;
 pub mod reloptions;
 pub mod rewrite;
 pub mod ri;

@@ -678,6 +678,17 @@ impl Storage {
         d.ops.is_empty() && d.undo.is_empty() && d.created.is_empty() && d.dropped.is_empty() && d.ddl.is_empty() && d.key_locks.is_empty()
     }
 
+    /// Which committed state of `tree` the transaction sees, if it has not
+    /// changed the tree itself: two transactions with the same answer read
+    /// the same rows. None: ask the tree
+    pub fn version(&self, txn: &Txn, tree: TreeId) -> Option<Csn> {
+        if txn.done.borrow().wrote.contains(&tree) {
+            return None;
+        }
+        let last = self.lock().last_write.get(&tree).copied().unwrap_or(0);
+        (last <= txn.snapshot.get()).then_some(last)
+    }
+
     /// Would commit() fail because of concurrent DDL, with what the
     /// transaction has written since `m`? Once a table is written, DDL on
     /// it waits, so the answer stays true for these writes

@@ -988,3 +988,13 @@ mod tests {
         assert_eq!(select_common_type_from_oids(&[23, 25]), Err((23, 25)));
     }
 }
+
+/// A type for a polymorphic argument when there is no call: integer, or
+/// what is made of integers (cfunc_resolve_polymorphic_argtypes)
+pub fn sample_type(oid: u32) -> crate::types::DataType {
+    use crate::types::DataType;
+    match oid {
+        super::ANYARRAYOID | super::ANYCOMPATIBLEARRAYOID => DataType::Array(Box::new(DataType::Int4)),
+        _ => DataType::Int4,
+    }
+}

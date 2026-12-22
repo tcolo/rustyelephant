@@ -77,6 +77,16 @@ CREATE FUNCTION spenders(min_score numeric) RETURNS TABLE(id integer, email text
 CREATE FUNCTION all_customers() RETURNS SETOF customers LANGUAGE sql BEGIN ATOMIC SELECT * FROM customers; END;
 CREATE FUNCTION "Odd ""name"""(VARIADIC "a b" integer[], OUT total bigint, OUT n integer) LANGUAGE sql SECURITY DEFINER COST 5 AS $$ SELECT sum(x), count(*)::int FROM unnest("a b") x $$;
 CREATE PROCEDURE note_it(IN who text, INOUT what text DEFAULT NULL::text) LANGUAGE sql AS $$ INSERT INTO audit (who, what) VALUES (who, what) RETURNING what $$;
+CREATE FUNCTION tripled(n integer) RETURNS integer LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+  r integer := n;  -- it's a "comment"
+BEGIN
+  FOR i IN 1..2 LOOP
+    r := r + n;
+  END LOOP;
+  RETURN r;
+END $$;
+CREATE PROCEDURE log_twice(who text) LANGUAGE plpgsql AS $_$ BEGIN CALL note_it(who, $$a$$); CALL note_it(who, 'b'); END $_$;
 CREATE TABLE uses_functions (id int PRIMARY KEY DEFAULT doubled(21), name text DEFAULT full_name('Ann'), CONSTRAINT even CHECK (doubled(id) > 0));
 INSERT INTO uses_functions DEFAULT VALUES;
 CREATE VIEW named AS SELECT full_name(c.email, c.name) AS who, doubled(c.id) AS twice, s.email AS spender FROM customers c JOIN spenders(1) s ON c.id = s.id;

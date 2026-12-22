@@ -192,7 +192,7 @@ A whole row (`RETURNING old`) in which every column is NULL is shown as NULL, no
 
 ## Functions and procedures
 
-`CREATE [OR REPLACE] FUNCTION` and `PROCEDURE` in `LANGUAGE sql`, with `CALL`, `ALTER`, `DROP` and `COMMENT ON` for both.
+`CREATE [OR REPLACE] FUNCTION` and `PROCEDURE` in `LANGUAGE sql` and `LANGUAGE plpgsql` (the next section), with `CALL`, `ALTER`, `DROP` and `COMMENT ON` for both.
 
 - **Arguments:** names, `DEFAULT`, `OUT`, `INOUT` and `VARIADIC`, overloading, and the polymorphic types (`anyelement`, `anyarray`, `anycompatible`, ...). Calls can name arguments (`f(a => 1)`), also those of built-in functions.
 - **Results:** one value, `SETOF`, `RETURNS TABLE (...)`, `OUT` columns, `record` with a column definition list, and the rows of a table (`SETOF customers`). Functions work in expressions, in the select list, in FROM (also LATERAL and `WITH ORDINALITY`), in views, defaults and CHECK constraints.
@@ -203,15 +203,39 @@ A whole row (`RETURNING old`) in which every column is NULL is shown as NULL, no
 
 Differences and limits:
 
-- **Languages:** only `sql`. PL/pgSQL, C, triggers, aggregates and window functions of your own are not implemented yet.
+- **Languages:** `sql` and `plpgsql`. Functions in C, triggers, and aggregates and window functions of your own are not implemented yet.
 - **Rows of tables** can be returned, but are not argument types yet, and the result column is described as `record`. `(f(x)).column` is not parsed yet.
-- **In a body:** no CREATE, DROP, COPY or other utility statements yet.
+- **In a `LANGUAGE sql` body:** no CREATE, DROP, COPY or other utility statements yet.
 - **`SETOF` functions** in the select list must be the whole expression. In FROM they are always run as functions; PostgreSQL inlines simple ones, which shows in EXPLAIN.
 - **`BEGIN ATOMIC`** bodies are shown and dumped as written where they change data, not deparsed. Such a dump needs `search_path` to contain `public`.
 - **`SET name TO value`** of a function changes what `current_setting()` gives in it, and the planner's settings, but not the time zone or the date and number formats.
 - **`SECURITY DEFINER`** is stored, and has no effect: there is one role.
 - **READ COMMITTED:** all statements of a function use the snapshot of the statement that calls it.
 - `pg_proc` lists your functions, not the built-in ones.
+
+## PL/pgSQL
+
+Functions, procedures and `DO` blocks, by a port of PL/pgSQL's scanner, grammar and executor.
+
+- **Variables:** scalars with defaults, `CONSTANT` and `NOT NULL`, `%TYPE` and `%ROWTYPE` (also of system tables), `record`, arrays (`a[i] := x`), `refcursor`, labels, and `#variable_conflict`. A name that could be a variable or a column is an error, as in PostgreSQL.
+- **Control:** `IF`, `CASE`, `LOOP`, `WHILE`, `FOR` over integers, queries, `EXECUTE` and cursors, `FOREACH`, `EXIT`, `CONTINUE`, `RETURN`, `RETURN NEXT`, `RETURN QUERY` and `ASSERT`.
+- **SQL:** every statement the server runs outside a function, CREATE, ALTER, DROP and TRUNCATE included; `INTO [STRICT]`, `PERFORM`, `CALL` with output variables, `EXECUTE ... USING`, `GET DIAGNOSTICS`, and `SET`, `RESET` and `SHOW`.
+- **Cursors:** bound and unbound, with arguments, `SCROLL`, `FETCH` and `MOVE` in every direction. A function can return an open cursor to the client.
+- **Errors:** `RAISE` at every level with all its options; `EXCEPTION` blocks by condition name, `SQLSTATE` or `OTHERS`, which undo what their block did; `GET STACKED DIAGNOSTICS`. Messages have PostgreSQL's context lines, positions and fields (schema, table, column, constraint).
+- **Notices** reach the client in order, before an error too, filtered by `client_min_messages`.
+
+Speed, against PostgreSQL 19 on the same machine: loops and arithmetic take 4 to 7 times as long, recursive calls 1.5 times, and loops around queries and updates 1.5 to 4 times. `EXECUTE` takes about the same time.
+
+Not yet, or different:
+
+- **`COMMIT` and `ROLLBACK`** in procedures and `DO` blocks, and `SET CONSTRAINTS` in functions.
+- **Trigger functions** can be created, but there is no `CREATE TRIGGER`.
+- **Assignment** to a slice (`a[1:2]`) or to a part of a field (`r.f[1]`), and `(expression).field`.
+- **`FOR` over a query** and cursors read all rows before the first one is used, so a loop over a very large result needs memory for it.
+- **`WHERE CURRENT OF`** and COPY to or from files.
+- **Immutable functions** in PL/pgSQL are not evaluated in planning.
+- **A function that waits for a locked row** in READ COMMITTED runs again from the start of the client's statement, with what it did undone; its notices are sent once.
+- `refcursor` values are described as `text`. `plpgsql.extra_warnings` and `extra_errors` have no effect. PL/pgSQL's reserved words are accepted as field names.
 
 ## INSERT ... ON CONFLICT
 
@@ -387,6 +411,7 @@ python3 tests/driver/reflection_check.py 5433 5440 # catalog introspection throu
 python3 tests/driver/scan_check.py 5433 5440      # scanner errors psql cannot send as written
 python3 tests/driver/merge_check.py 5433 5440   # MERGE: extended protocol, and sessions merging into the same rows
 python3 tests/driver/function_check.py 5433 5440   # functions: extended protocol, and sessions moving money with them
+python3 tests/driver/plpgsql_check.py 5433 5440   # PL/pgSQL: notices and error fields, sessions with exception blocks, cancelling loops
 python3 tests/driver/modifying_with_check.py 5433 5440   # INSERT, UPDATE and DELETE in WITH: extended protocol, and a queue emptied by six sessions
 python3 tests/driver/read_committed_check.py 5433 5440   # READ COMMITTED blocks under concurrency, stress runs included
 python3 tests/driver/upsert_check.py 5433 5440    # ON CONFLICT under concurrency, and a stress run
@@ -430,7 +455,7 @@ order ordered aggregates impose; `ruleutils.sql` covers how pg_get_expr, informa
 queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their
-errors; `functions.sql`, `function_catalog.sql` and `function_effects.sql` cover functions and procedures: calls and errors, the catalogs and dependencies, what they change and see; `returning_old_new.sql` covers old and new in RETURNING: every statement, their names, whole rows, subqueries, views and the errors; `merge.sql` covers MERGE: its actions, sources, RETURNING and merge_action(), conditions that hold without a source row, rows met twice, constraints, identity columns, views, WITH, the errors, and hashed right and full joins; `table_options.sql` covers the storage parameters of CREATE TABLE; `modifying_with.sql` covers INSERT, UPDATE and DELETE inside WITH: what each part sees, rows and keys that two parts change, order, constraints, failures, savepoints, CREATE TABLE AS, COPY, prepared statements, EXPLAIN and the errors; `update_from.sql` covers UPDATE ... FROM, DELETE ... USING, WITH in front of INSERT, UPDATE and DELETE, and multiple-column SET; `transaction_modes.sql` covers isolation levels, read-only transactions and their settings; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
+errors; `functions.sql`, `function_catalog.sql` and `function_effects.sql` cover functions and procedures: calls and errors, the catalogs and dependencies, what they change and see; `plpgsql.sql` and `plpgsql_control.sql` (PostgreSQL's own file) cover PL/pgSQL; `array_input.sql` covers array literals and their errors; `returning_old_new.sql` covers old and new in RETURNING: every statement, their names, whole rows, subqueries, views and the errors; `merge.sql` covers MERGE: its actions, sources, RETURNING and merge_action(), conditions that hold without a source row, rows met twice, constraints, identity columns, views, WITH, the errors, and hashed right and full joins; `table_options.sql` covers the storage parameters of CREATE TABLE; `modifying_with.sql` covers INSERT, UPDATE and DELETE inside WITH: what each part sees, rows and keys that two parts change, order, constraints, failures, savepoints, CREATE TABLE AS, COPY, prepared statements, EXPLAIN and the errors; `update_from.sql` covers UPDATE ... FROM, DELETE ... USING, WITH in front of INSERT, UPDATE and DELETE, and multiple-column SET; `transaction_modes.sql` covers isolation levels, read-only transactions and their settings; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
 columns, views on views, check options, view defaults, RETURNING, the catalogs and EXPLAIN; `catalog.sql` covers psql's describe commands,
 catalog and information_schema queries, arrays, reg* types and
 set-returning functions; `alter_savepoint.sql` covers ALTER TABLE (including

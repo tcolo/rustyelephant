@@ -200,6 +200,10 @@ pub fn proc_row(oid: u32) -> Option<&'static PgProc> {
     index().procs.get(&oid).copied()
 }
 
+pub const REFCURSOROID: u32 = 1790;
+pub const TRIGGEROID: u32 = 2279;
+pub const EVENT_TRIGGEROID: u32 = 3838;
+
 thread_local! {
     static PUBLIC_VISIBLE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }

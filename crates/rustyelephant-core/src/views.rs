@@ -283,7 +283,7 @@ pub fn dependent_views_deep(cat: &Catalog, rel: &str) -> Vec<String> {
 
 /// The output columns of a view's query (unknown literals become text)
 fn query_columns(cat: &Catalog, info: &SessionInfo, q: &SelectStmt) -> PgResult<Vec<(String, DataType)>> {
-    let mut b = Binder::new(cat, info, &[]);
+    let mut b = Binder::plain(cat, info);
     b.modifying_with = crate::ast::modifying(&q.with).is_some();
     let bq = b.bind_select(q)?;
     Ok(bq.columns.into_iter().map(|c| (c.name, if c.ty == DataType::Unknown { DataType::Text } else { c.ty })).collect())
@@ -313,7 +313,7 @@ fn expand_stars(cat: &Catalog, info: &SessionInfo, c: &CreateViewStmt) -> PgResu
         _ => None,
     };
     let Some(q) = parse(&c.query_sql) else { return Ok(c) };
-    let mut b = Binder::new(cat, info, &[]);
+    let mut b = Binder::plain(cat, info);
     b.stars = Some(Vec::new());
     b.bind_select(&q)?;
     let mut stars = b.stars.take().unwrap_or_default();

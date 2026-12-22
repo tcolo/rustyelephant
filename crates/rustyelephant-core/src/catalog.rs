@@ -272,6 +272,15 @@ pub struct BrokenRel {
 }
 
 impl Catalog {
+    /// The columns of a table or view
+    pub fn relation_columns(&self, rel: &str) -> crate::error::PgResult<Vec<(String, DataType)>> {
+        match (self.tables.get(rel), self.views.get(rel)) {
+            (Some(t), _) => Ok(t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect()),
+            (_, Some(v)) => Ok(v.columns.clone()),
+            _ => Err(self.missing(rel)),
+        }
+    }
+
     pub fn new() -> Self {
         Catalog { tables: BTreeMap::new(), broken: BTreeMap::new(), sequences: BTreeMap::new(), schema_comment: None, views: BTreeMap::new(), functions: BTreeMap::new() }
     }

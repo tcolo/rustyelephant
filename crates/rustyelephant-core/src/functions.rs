@@ -77,11 +77,34 @@ pub enum Body {
     Atomic(Vec<(Statement, String)>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Lang {
+    Sql,
+    PlPgSql,
+}
+
+impl Lang {
+    pub fn name(self) -> &'static str {
+        match self {
+            Lang::Sql => "sql",
+            Lang::PlPgSql => "plpgsql",
+        }
+    }
+    /// pg_language.oid
+    pub fn oid(self) -> u32 {
+        match self {
+            Lang::Sql => 14,
+            Lang::PlPgSql => 13672,
+        }
+    }
+}
+
 /// A pg_proc row made by CREATE FUNCTION or CREATE PROCEDURE
 #[derive(Debug, Clone)]
 pub struct Function {
     pub name: String,
     pub oid: u32,
+    pub lang: Lang,
     pub procedure: bool,
     pub params: Vec<Param>,
     pub ret: FnType,
@@ -124,6 +147,16 @@ impl Function {
     fn long_signature(&self) -> String {
         self.signature().replace(',', ", ")
     }
+    /// the body, of a PL/pgSQL function
+    pub fn source(&self) -> &str {
+        match &self.body {
+            Body::Text(t) => t,
+            _ => "",
+        }
+    }
+    pub fn is_trigger(&self) -> bool {
+        matches!(self.ret.oid, pgcat::TRIGGEROID | pgcat::EVENT_TRIGGEROID)
+    }
     pub fn polymorphic(&self) -> bool {
         self.inputs().any(|p| p.ty.polymorphic())
     }
@@ -156,8 +189,8 @@ fn proc_row(f: &Function, def: &str) -> &'static PgProc {
     let p: &'static PgProc = Box::leak(Box::new(PgProc {
         oid: f.oid,
         name: Box::leak(f.name.clone().into_boxed_str()),
-        args: Box::leak(f.call_params().map(|p| p.ty.oid).collect::<Vec<_>>().into_boxed_slice()),
-        ret: f.ret.oid,
+        args: Box::leak(f.call_params().map(|p| arg_oid(p.ty.oid)).collect::<Vec<_>>().into_boxed_slice()),
+        ret: arg_oid(f.ret.oid),
         retset: f.retset,
         strict: f.strict,
         volatile: f.volatile,
@@ -179,6 +212,15 @@ fn proc_row(f: &Function, def: &str) -> &'static PgProc {
     }));
     rows.insert((f.oid, def.to_string()), p);
     p
+}
+
+/// The type for calls: a refcursor is its name, a text
+fn arg_oid(oid: u32) -> u32 {
+    if oid == pgcat::REFCURSOROID { DataType::Text.oid() } else { oid }
+}
+
+fn data_type(oid: u32) -> Option<DataType> {
+    DataType::from_oid(arg_oid(oid))
 }
 
 fn invalid(m: impl Into<String>) -> PgError {
@@ -204,6 +246,9 @@ fn resolve_type(cat: Option<&Catalog>, t: &TypeName, notices: &mut Vec<(&'static
     }
     // the pseudo-types, which are no types of columns
     let base = t.name.strip_suffix("[]").unwrap_or(&t.name);
+    if t.name == "refcursor" {
+        return Ok(FnType { oid: pgcat::REFCURSOROID, rel: None });
+    }
     if let Some(p) = pgcat::type_named(&t.name)
         && p.typtype == 'p'
     {
@@ -231,6 +276,7 @@ fn from_statement(cat: Option<&Catalog>, info: &SessionInfo, c: &CreateFunctionS
     let mut f = Function {
         name: c.name.clone(),
         oid,
+        lang: Lang::Sql,
         procedure: c.procedure,
         params: vec![],
         ret: FnType { oid: VOIDOID, rel: None },
@@ -283,7 +329,8 @@ fn from_statement(cat: Option<&Catalog>, info: &SessionInfo, c: &CreateFunctionS
     };
     match language.as_str() {
         "sql" => {}
-        "plpgsql" | "c" | "internal" => return pg_err!(code::FEATURE_NOT_SUPPORTED, "LANGUAGE {language} is not implemented yet"),
+        "plpgsql" => f.lang = Lang::PlPgSql,
+        "c" | "internal" => return pg_err!(code::FEATURE_NOT_SUPPORTED, "LANGUAGE {language} is not implemented yet"),
         l => {
             let e = PgError::new(code::UNDEFINED_OBJECT, format!("language \"{l}\" does not exist"));
             return Err(if ["plpython3u", "plperl", "plperlu", "pltcl", "pltclu"].contains(&l) { e.with_hint("Use CREATE EXTENSION to load the language into the database.") } else { e });
@@ -364,6 +411,7 @@ fn from_statement(cat: Option<&Catalog>, info: &SessionInfo, c: &CreateFunctionS
     // interpret_AS_clause()
     f.body = match (&c.body, text) {
         (Some(_), Some(_)) => return Err(invalid("duplicate function body specified")),
+        (Some(_), None) if f.lang != Lang::Sql => return Err(invalid("inline SQL function body only valid for language SQL")),
         (Some(b), None) => {
             if f.polymorphic() {
                 return Err(invalid("SQL function with unquoted function body cannot have polymorphic arguments"));
@@ -387,14 +435,18 @@ fn from_statement(cat: Option<&Catalog>, info: &SessionInfo, c: &CreateFunctionS
             return Err(PgError::new("42P13", "cannot determine result data type").with_detail(d));
         }
     }
-    // fmgr_sql_validator()
-    if f.ret.oid != RECORDOID && f.ret.oid != VOIDOID && !f.ret.polymorphic() && f.ret.oid != pgcat::RECORDARRAYOID && pgcat::type_row(f.ret.oid).is_some_and(|t| t.typtype == 'p') {
-        return Err(invalid(format!("SQL functions cannot return type {}", f.ret.format())));
+    // fmgr_sql_validator(), plpgsql_validator()
+    let pseudo = |t: &FnType| t.rel.is_none() && t.oid != RECORDOID && !t.polymorphic() && pgcat::type_row(t.oid).is_some_and(|t| t.typtype == 'p');
+    let pl = f.lang == Lang::PlPgSql;
+    if pseudo(&f.ret) && f.ret.oid != VOIDOID && f.ret.oid != pgcat::RECORDARRAYOID && !(pl && f.is_trigger()) {
+        return Err(invalid(format!("{} functions cannot return type {}", if pl { "PL/pgSQL" } else { "SQL" }, f.ret.format())).with_state(if pl { code::FEATURE_NOT_SUPPORTED } else { "42P13" }));
     }
     for p in &f.params {
-        let pseudo = pgcat::type_row(p.ty.oid).is_some_and(|t| t.typtype == 'p') && p.ty.rel.is_none();
-        let allowed = p.ty.polymorphic() || (!p.is_input() && (p.ty.oid == RECORDOID || p.ty.oid == pgcat::RECORDARRAYOID));
-        if pseudo && !allowed {
+        if pl && pseudo(&p.ty) {
+            return pg_err!(code::FEATURE_NOT_SUPPORTED, "PL/pgSQL functions cannot accept type {}", p.ty.format());
+        }
+        let refused = !pl && ((pseudo(&p.ty) && (p.is_input() || p.ty.oid != pgcat::RECORDARRAYOID)) || (p.is_input() && p.ty.oid == RECORDOID && p.ty.rel.is_none()));
+        if refused {
             return Err(invalid(format!("SQL functions cannot have arguments of type {}", p.ty.format())));
         }
     }
@@ -507,7 +559,7 @@ fn definition(f: &Function) -> String {
     if !f.procedure {
         s.push_str(&format!(" RETURNS {}{}", if f.retset { "SETOF " } else { "" }, ty(&f.ret)));
     }
-    s.push_str(" LANGUAGE sql");
+    s.push_str(&format!(" LANGUAGE {}", f.lang.name()));
     if !f.procedure {
         s.push_str(match f.volatile {
             'i' => " IMMUTABLE",
@@ -640,28 +692,60 @@ fn check_replacement(o: &Function, f: &Function) -> PgResult<()> {
     Ok(())
 }
 
+/// The position in a statement of one in a string in it
+fn transpose(mut e: PgError, src: &str, start: usize, escaped: bool) -> PgError {
+    if let Some(p) = e.position {
+        // a quote in the text is written twice
+        let quotes = if escaped { src.chars().take(p - 1).filter(|c| *c == '\'').count() } else { 0 };
+        e.position = Some(start + p + quotes);
+    }
+    e
+}
+
+/// ExecuteDoStmt(), called by a function or directly
+pub fn run_do(language: &str, body: &str, ctx: &ExecCtx) -> PgResult<()> {
+    match language.to_lowercase().as_str() {
+        "plpgsql" => crate::plpgsql::run_inline(body, ctx),
+        l @ ("sql" | "c" | "internal") => pg_err!(code::FEATURE_NOT_SUPPORTED, "language \"{l}\" does not support inline code execution"),
+        l => pg_err!(code::UNDEFINED_OBJECT, "language \"{l}\" does not exist"),
+    }
+}
+
+/// DO, as a statement of the client
+pub fn execute_do(language: &str, body: &str, at: Option<(usize, bool)>, ctx: &ExecCtx) -> PgResult<ExecResult> {
+    ctx.rows.enter();
+    run_do(language, body, ctx).map_err(|e| match at {
+        Some((start, escaped)) if e.internal_query().is_none() => transpose(e, body, start, escaped),
+        _ => e,
+    })?;
+    Ok(ExecResult::command("DO"))
+}
+
 /// fmgr_sql_validator(): analyze the body, if the types are known
 fn validate(cat: &Catalog, info: &SessionInfo, f: &Function, c: &CreateFunctionStmt) -> PgResult<()> {
-    let r = if f.polymorphic() {
+    let r = if f.lang == Lang::PlPgSql {
+        // polymorphic arguments as if they were integers
+        let types = f.inputs().map(|p| if p.ty.polymorphic() { pgcat::parse_coerce::sample_type(p.ty.oid) } else { data_type(p.ty.oid).unwrap_or(DataType::Unknown) }).collect();
+        Call::new(cat, Arc::new(f.clone()), types).and_then(|call| crate::plpgsql::validate(cat, info, &call))
+    } else if f.polymorphic() {
         statements(f).map(|_| ())
     } else {
-        let types: Vec<DataType> = f.inputs().map(|p| DataType::from_oid(p.ty.oid).unwrap_or(DataType::Unknown)).collect();
-        if let Some(p) = f.inputs().find(|p| DataType::from_oid(p.ty.oid).is_none()) {
+        let types: Vec<DataType> = f.inputs().map(|p| data_type(p.ty.oid).unwrap_or(DataType::Unknown)).collect();
+        if let Some(p) = f.inputs().find(|p| data_type(p.ty.oid).is_none()) {
             return pg_err!(code::FEATURE_NOT_SUPPORTED, "arguments of type {} are not implemented yet", p.ty.format());
         }
         let call = Call::new(cat, Arc::new(f.clone()), types)?;
         bind_body(cat, info, &call, true).map(|_| ())
     };
     // function_parse_error_transpose(): the position in the statement
-    r.map_err(|mut e| match (e.position, &c.body_at) {
-        (Some(p), Some((start, escaped))) if matches!(f.body, Body::Text(_)) => {
+    r.map_err(|e| match (e.position, &c.body_at) {
+        (Some(_), Some((start, escaped))) if matches!(f.body, Body::Text(_)) => {
             let Body::Text(src) = &f.body else { unreachable!() };
             // a quote in the text is written twice
-            let quotes = if *escaped { src.chars().take(p - 1).filter(|c| *c == '\'').count() } else { 0 };
-            e.position = Some(start + p + quotes);
-            e
+            transpose(e, src, *start, *escaped)
         }
         (Some(_), _) => e,
+        (None, _) if f.lang == Lang::PlPgSql => e,
         (None, _) if matches!(f.body, Body::Text(_)) => e.with_context(format!("SQL function \"{}\"", f.name)),
         _ => e,
     })
@@ -962,7 +1046,7 @@ pub fn body_calls(cat: &Catalog, info: &SessionInfo, f: &Arc<Function>) -> BTree
     if matches!(f.body, Body::Text(_)) {
         return BTreeSet::new();
     }
-    let types: Vec<DataType> = f.inputs().map(|p| DataType::from_oid(p.ty.oid).unwrap_or(DataType::Unknown)).collect();
+    let types: Vec<DataType> = f.inputs().map(|p| data_type(p.ty.oid).unwrap_or(DataType::Unknown)).collect();
     let Ok(call) = Call::new(cat, f.clone(), types) else { return BTreeSet::new() };
     let info = call.info(info);
     let mut out = BTreeSet::new();
@@ -1053,8 +1137,11 @@ impl PartialEq for Call {
 /// resolve_polymorphic_argtypes(), for one type
 fn actual_type(t: &FnType, f: &Function, args: &[DataType]) -> PgResult<DataType> {
     use pgcat::*;
+    if matches!(t.oid, pgcat::TRIGGEROID | pgcat::EVENT_TRIGGEROID) {
+        return Ok(DataType::Void);
+    }
     if !t.polymorphic() {
-        return DataType::from_oid(t.oid).or((t.oid == VOIDOID).then_some(DataType::Void)).ok_or_else(|| PgError::new(code::FEATURE_NOT_SUPPORTED, format!("type {} is not implemented yet", t.format())));
+        return data_type(t.oid).or((t.oid == VOIDOID).then_some(DataType::Void)).ok_or_else(|| PgError::new(code::FEATURE_NOT_SUPPORTED, format!("type {} is not implemented yet", t.format())));
     }
     let family = |o: u32| matches!(o, ANYCOMPATIBLEOID | ANYCOMPATIBLEARRAYOID | ANYCOMPATIBLENONARRAYOID);
     let array = |o: u32| matches!(o, ANYARRAYOID | ANYCOMPATIBLEARRAYOID);
@@ -1104,12 +1191,17 @@ impl Call {
         }
     }
 
+    /// The type of an output parameter
+    pub fn output_type(&self, p: &Param) -> Option<DataType> {
+        actual_type(&p.ty, &self.func, &self.arg_types).ok()
+    }
+
     /// The session as the body's statements see it: with the names of the
     /// arguments, and the function's settings
-    fn info(&self, info: &SessionInfo) -> SessionInfo {
+    pub fn info(&self, info: &SessionInfo) -> SessionInfo {
         let mut info = info.clone();
         let names = self.func.params.iter().filter(|p| p.is_input()).map(|p| p.name.clone()).collect();
-        info.fn_args = Some(Arc::new(FnArgs { function: self.func.name.clone(), names }));
+        info.fn_args = Some(Arc::new(FnArgs { function: self.func.name.clone(), names, scope: None }));
         if !self.func.config.is_empty() {
             let mut s = (*info.settings).clone();
             s.extend(self.func.config.iter().map(|(n, v)| (n.to_lowercase(), v.clone())));
@@ -1119,11 +1211,35 @@ impl Call {
     }
 }
 
+/// What a name in the SQL of a PL/pgSQL function stands for
+#[derive(Debug, Clone)]
+pub struct NamedArg {
+    pub index: usize,
+    pub ty: DataType,
+    /// of a record
+    pub columns: Option<crate::types::RowDesc>,
+}
+
+impl From<(usize, DataType)> for NamedArg {
+    fn from((index, ty): (usize, DataType)) -> NamedArg {
+        NamedArg { index, ty, columns: None }
+    }
+}
+
+/// The variables of a PL/pgSQL function, for the SQL in it
+pub trait Names: std::fmt::Debug + Send + Sync {
+    fn resolve(&self, parts: &[String]) -> PgResult<Option<NamedArg>>;
+    /// the fields of a record: name, parameter and type
+    fn fields(&self, parts: &[String]) -> PgResult<Option<Vec<(String, usize, DataType)>>>;
+    fn conflict(&self) -> crate::plpgsql::gram::Conflict;
+}
+
 /// The names of a function's arguments, for its body (sql_fn_make_param)
 #[derive(Debug)]
 pub struct FnArgs {
     pub function: String,
     pub names: Vec<String>,
+    pub scope: Option<Arc<dyn Names>>,
 }
 
 impl FnArgs {
@@ -1147,6 +1263,15 @@ pub struct Calls {
     pub read_only: bool,
     pub(crate) bodies: Mutex<Vec<(Call, Arc<Vec<Step>>)>>,
     pub ri: Mutex<crate::ri::RiState>,
+    /// PL/pgSQL functions, compiled for their arguments' types
+    pub(crate) programs: Mutex<Vec<(Call, Arc<crate::plpgsql::exec::Program>)>>,
+    /// the catalog, once a function has changed it, and how often that was
+    pub(crate) catalog: Mutex<Option<Arc<Catalog>>>,
+    pub(crate) generation: std::sync::atomic::AtomicU64,
+    /// RAISE NOTICE and the like
+    pub(crate) notices: Mutex<Vec<(&'static str, String)>>,
+    /// called by CALL or DO outside a transaction block
+    pub(crate) non_atomic: bool,
 }
 
 /// A statement of a body, analyzed
@@ -1289,8 +1414,19 @@ fn run(call: &Call, args: &[Datum], ctx: &ExecCtx, first_only: bool) -> PgResult
     if f.strict && args.iter().any(Datum::is_null) {
         return Ok(vec![]);
     }
+    if f.lang == Lang::PlPgSql {
+        return crate::plpgsql::call(call, args, ctx);
+    }
     crate::stack::check_stack_depth()?;
     let shared = ctx.session.calls.clone();
+    // a function called before may have changed the catalog
+    let changed = shared.catalog.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let (Some(c), Some((storage, txn))) = (&changed, ctx.rows.transaction())
+        && !std::ptr::eq(&**c, ctx.catalog)
+    {
+        let rows = crate::engine::TxnRows::new(storage, txn, c);
+        return run(call, args, &ExecCtx::new(c, &rows, ctx.params, ctx.session), first_only);
+    }
     let known = shared.bodies.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|b| b.0 == *call).map(|b| b.1.clone());
     let steps = match known {
         Some(s) => s,
@@ -1432,7 +1568,7 @@ pub fn call_procedure(call: &Call, args: &[Datum], ctx: &ExecCtx) -> PgResult<Ex
 /// May the call be replaced by the body's expression (inline_function)?
 /// With it, the expression
 pub fn inline_body(f: &Function, args: &[(BExpr, DataType)]) -> Option<Expr> {
-    if f.procedure || f.retset || f.strict || f.secdef || !f.config.is_empty() || f.ret.oid == RECORDOID || f.ret.oid == VOIDOID {
+    if f.lang != Lang::Sql || f.procedure || f.retset || f.strict || f.secdef || !f.config.is_empty() || f.ret.oid == RECORDOID || f.ret.oid == VOIDOID {
         return None;
     }
     let mut stmts = statements(f).ok()?;
@@ -1443,7 +1579,7 @@ pub fn inline_body(f: &Function, args: &[(BExpr, DataType)]) -> Option<Expr> {
     }
     // a function that says it is less volatile than its body is not
     // inlined, nor are costly or volatile arguments used more than once
-    let names = FnArgs { function: f.name.clone(), names: f.inputs().map(|p| p.name.clone()).collect() };
+    let names = FnArgs { function: f.name.clone(), names: f.inputs().map(|p| p.name.clone()).collect(), scope: None };
     let mut uses = vec![0usize; args.len()];
     let mut worst = 'i';
     crate::analyze::walk_expr(expr, &mut |e| match e {
@@ -1530,7 +1666,7 @@ fn result(cat: &Catalog, sess: &SessionInfo, f: &Function) -> String {
 
 /// print_function_sqlbody()
 pub fn sqlbody(cat: &Catalog, sess: &SessionInfo, f: &Function) -> Option<String> {
-    let args: Vec<(String, DataType)> = f.inputs().map(|p| (p.name.clone(), DataType::from_oid(p.ty.oid).unwrap_or(DataType::Unknown))).collect();
+    let args: Vec<(String, DataType)> = f.inputs().map(|p| (p.name.clone(), data_type(p.ty.oid).unwrap_or(DataType::Unknown))).collect();
     match &f.body {
         Body::Text(_) => None,
         Body::Return(e, sql) => Some(format!("RETURN {}", crate::viewdef::body_expression(cat, sess, &f.name, &args, e).unwrap_or_else(|| sql.clone()))),
@@ -1582,7 +1718,7 @@ pub fn describe(cat: &Catalog, sess: &SessionInfo, what: &str, oid: u32, n: i64)
             if !f.procedure {
                 s.push_str(&format!(" RETURNS {}\n", result(cat, sess, f)));
             }
-            s.push_str(" LANGUAGE sql\n");
+            s.push_str(&format!(" LANGUAGE {}\n", f.lang.name()));
             let mut o = String::new();
             o.push_str(match f.volatile {
                 'i' => " IMMUTABLE",
