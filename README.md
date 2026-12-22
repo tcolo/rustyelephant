@@ -41,7 +41,7 @@ WAL is replayed on startup.
 | Index-organized tables | Each table is a B+-tree keyed by its primary key, or by a hidden ctid when it has none. Leaf tuples are the rows (`btree.rs`). |
 | Dual pointers | A downlink points to an in-memory page or to a storage block. Pages load on demand, and clean, fully frozen pages are evicted back to storage pointers. There is no buffer mapping table. |
 | Undo-log MVCC | The newest version stays in the page. Older versions form a chain of undo records that readers follow to the version their snapshot sees. Transaction ids (oxid) are 64-bit, and snapshots use commit sequence numbers (CSN). Undo is trimmed once no snapshot needs it, and page compaction removes dead rows, so there is no VACUUM. |
-| Row locks | The writer of the newest version holds the row. A conflicting writer rolls its statement back, waits for that transaction, then retries or fails with 40001. A waits-for graph detects deadlocks (40P01). |
+| Row locks | The writer of the newest version holds the row. A conflicting writer rolls its statement back, waits for that transaction, then runs it again with a new snapshot (read committed) or fails with 40001 (repeatable read). A waits-for graph detects deadlocks (40P01). |
 | Row-level WAL | Each commit writes its row changes as one group with a checksum and syncs before acknowledging. A torn tail is detected and ignored (`wal.rs`). |
 | Copy-on-write checkpoints | Changed pages, and the parents that point to them, go to blocks that the current image doesn't use. Per-tree map files hold the root and used blocks, and an atomically replaced `control` file makes the new image current. A crash at any point leaves a consistent image plus WAL. Files of tables whose drop recovery redoes stay until the next checkpoint, since the current image still names them, so a second crash during recovery's aftermath loads the same image again. |
 | Secondary indexes | Each index is its own tree. An entry is the indexed values followed by the primary key, with no payload, and entries are versioned like rows. A lookup finds entries, then fetches rows by primary key. Every UNIQUE constraint gets an index, and uniqueness is checked against the newest entries: a live one is a violation, and one written by a running transaction means waiting for it. |
@@ -99,7 +99,7 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **Functions:** about 45 built-ins, covering string, math and session functions plus `pg_typeof`.
 - **Types:** bool, int2/4/8, float4/8, **numeric** (arbitrary precision with PostgreSQL's scale rules, `select_div_scale`, NaN/±Infinity and `numeric(p,s)`), text, `varchar(n)` and `char(n)`, `bit(n)` and `bit varying(n)` (with `B''`/`X''` constants, the bitwise operators and functions), **bytea** (below), plus date/time types (below). Unknown-literal and parameter type resolution work as in PostgreSQL.
 - **DDL/DML:** CREATE TABLE (PRIMARY KEY, UNIQUE, NOT NULL, CHECK, FOREIGN KEY / REFERENCES, DEFAULT, serial and identity columns, named constraints), CREATE / ALTER / DROP SEQUENCE, CREATE TABLE AS and SELECT INTO, ALTER TABLE (see below), DROP and TRUNCATE, `CREATE [UNIQUE] INDEX` / `DROP INDEX` / `ALTER INDEX ... RENAME`. INSERT supports VALUES, SELECT, DEFAULT VALUES and OVERRIDING SYSTEM / USER VALUE, and INSERT, UPDATE and DELETE all support RETURNING. Constraint errors carry PostgreSQL's messages and DETAIL lines.
-- **Transactions:** BEGIN, COMMIT and ROLLBACK (with AND CHAIN) at repeatable read, `SAVEPOINT` / `RELEASE` / `ROLLBACK TO` (which also leaves the aborted state), the aborted-transaction state (25P02), and implicit transactions for multi-statement queries. Statements outside a block retry with a fresh snapshot after a conflict, which gives them read committed behavior. Also CHECKPOINT, DISCARD, `LOCK TABLE`, `SET TRANSACTION` (and `SET TRANSACTION SNAPSHOT` with `pg_export_snapshot()`), `PREPARE` / `EXECUTE` / `DEALLOCATE`, and SQL cursors (`DECLARE [SCROLL] CURSOR [WITH HOLD]`, `FETCH` and `MOVE` in every direction, `CLOSE`), whose results are computed at DECLARE.
+- **Transactions:** BEGIN, COMMIT and ROLLBACK (with AND CHAIN), isolation levels (see below), read-only transactions, `SAVEPOINT` / `RELEASE` / `ROLLBACK TO` (which also leaves the aborted state), the aborted-transaction state (25P02), and implicit transactions for multi-statement queries.  Also CHECKPOINT, DISCARD, `LOCK TABLE`, `SET TRANSACTION` (and `SET TRANSACTION SNAPSHOT` with `pg_export_snapshot()`), `PREPARE` / `EXECUTE` / `DEALLOCATE`, and SQL cursors (`DECLARE [SCROLL] CURSOR [WITH HOLD]`, `FETCH` and `MOVE` in every direction, `CLOSE`), whose results are computed at DECLARE.
 - **Protocol:** simple and extended query, text and binary formats (including binary numeric), typed or inferred parameters, NOTICE/WARNING messages, SQLSTATE plus detail, hint and the error position PostgreSQL reports, SET/SHOW and `set_config()`, and empty queries.
 
 ## CHECK and FOREIGN KEY constraints
@@ -161,10 +161,19 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **Actions:** `DO NOTHING`, `DO UPDATE SET ... [WHERE ...]` and PostgreSQL 19's `DO SELECT [WHERE ...]`, all with RETURNING. `excluded` is the row proposed for insertion; `INSERT INTO t AS alias` names the target.
 - **Which index:** `ON CONFLICT (columns)` finds the unique indexes on exactly these columns, `ON CONSTRAINT name` a primary key or unique constraint, and DO NOTHING without a target takes any unique index. Other unique indexes still raise their errors.
 - **Semantics:** NOT NULL and CHECK constraints come before the conflict, defaults (sequences too) are drawn for every row, a second hit on the same row is error 21000, and foreign keys follow what was done to each row. Subqueries see the table as it was before the statement.
-- **Concurrency:** a statement waits for a running transaction that holds its key, then acts on the outcome. Concurrent upserts of the same row lose no update. In a transaction block, a conflict with a row that its snapshot does not see is error 40001, as in PostgreSQL at repeatable read.
+- **Concurrency:** a statement waits for a running transaction that holds its key, then acts on the outcome. Concurrent upserts of the same row lose no update. At repeatable read, a conflict with a row that the snapshot does not see is error 40001.
 - **Views:** through updatable views, with `excluded` in the view's columns. An existing row has to be visible through the view.
 - **EXPLAIN:** Conflict Resolution, Conflict Arbiter Indexes and Conflict Filter.
 - **Not yet:** `DO SELECT FOR UPDATE / SHARE`, `row(excluded.*)` in a multiple-column SET, and anything that needs expression or partial indexes.
+
+## Transaction isolation
+
+- **READ COMMITTED**, the default: every statement sees what is committed when it starts, table definitions included. A statement that meets a row changed or locked by another transaction waits for it, then runs again from its start with a new snapshot; what the transaction did before stays. Deferred constraints are checked against the latest state at COMMIT. READ UNCOMMITTED is the same, as in PostgreSQL.
+- **REPEATABLE READ:** one snapshot, taken by the first query. Writing a row that changed since is error 40001.
+- **SERIALIZABLE** is accepted and shown, but works like REPEATABLE READ: there is no predicate locking yet, so write skew is **not** detected.
+- **READ ONLY / READ WRITE** and `[NOT] DEFERRABLE`, in BEGIN, START TRANSACTION, `SET TRANSACTION`, `SET SESSION CHARACTERISTICS` and as parameters (`transaction_isolation`, `default_transaction_read_only`, ...), with PostgreSQL's rules on when they can change. DEFERRABLE has no effect.
+- **Difference from PostgreSQL:** at READ COMMITTED, PostgreSQL continues an UPDATE or DELETE that waited with the latest version of just the rows it had found (EvalPlanQual). Here the whole statement runs again, so it can also find rows that only match since the other transaction committed, and its subqueries see the new state too.
+- **Read-only transactions** also refuse writes to temporary tables, which are ordinary tables here.
 
 ## ALTER TABLE and savepoints
 
@@ -319,6 +328,7 @@ tests/compat/run.sh                         # psql output vs. a real PostgreSQL
 python3 tests/driver/psycopg_check.py 5433 5440   # driver-level comparison
 python3 tests/driver/reflection_check.py 5433 5440 # catalog introspection through psycopg and SQLAlchemy
 python3 tests/driver/scan_check.py 5433 5440      # scanner errors psql cannot send as written
+python3 tests/driver/read_committed_check.py 5433 5440   # READ COMMITTED blocks under concurrency, stress runs included
 python3 tests/driver/upsert_check.py 5433 5440    # ON CONFLICT under concurrency, and a stress run
 python3 tests/driver/fk_race_check.py 5433 5440   # foreign keys under concurrency, and a stress run
 python3 tests/driver/cancel_check.py 5440         # cancel requests and clients that go away
@@ -360,7 +370,7 @@ order ordered aggregates impose; `ruleutils.sql` covers how pg_get_expr, informa
 queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their
-errors; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
+errors; `transaction_modes.sql` covers isolation levels, read-only transactions and their settings; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
 columns, views on views, check options, view defaults, RETURNING, the catalogs and EXPLAIN; `catalog.sql` covers psql's describe commands,
 catalog and information_schema queries, arrays, reg* types and
 set-returning functions; `alter_savepoint.sql` covers ALTER TABLE (including
@@ -415,6 +425,7 @@ The server's allocator does the counting (`memory.rs`), and `check_for_interrupt
 - **Storage:** see the OrioleDB gaps above. Data files use rustyelephant's own format, not PostgreSQL's heap.
 - **Planner:** no cost model; plans are chosen by rule. There are no merge joins, statistics, index-only scans, or ORDER BY through an index. EXPLAIN shows no cost estimates, and EXPLAIN ANALYZE does not run INSERT, UPDATE or DELETE.
 - **Indexes:** btree on plain columns only. Not yet: expression, partial, INCLUDE or concurrent builds.
+- **Isolation:** SERIALIZABLE behaves like REPEATABLE READ (no SSI).
 - **Not implemented yet:**
   - types: timetz, multidimensional arrays and array slices, uuid, jsonpath
   - DEFERRABLE UNIQUE and PRIMARY KEY constraints, EXCLUDE constraints, temporal (PERIOD) foreign keys and `ALTER CONSTRAINT`

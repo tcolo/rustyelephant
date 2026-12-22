@@ -90,11 +90,15 @@ pub struct Txn {
     key_locks: Vec<LockTag>,
     /// set when a write hit a row locked by another transaction
     pub wait_on: Option<Oxid>,
+    /// it is only waited for as a writer of this table
+    wait_writes: Option<TreeId>,
 }
 
 /// Savepoint inside a transaction (used for statement-level retry).
 #[derive(Debug, Clone, Copy)]
 pub struct Mark {
+    /// trees written
+    wrote: usize,
     undo: usize,
     ops: usize,
     created: usize,
@@ -152,7 +156,7 @@ struct Inner {
     last_csn: Csn,
     undo: Undo,
     /// waits-for graph for deadlock detection
-    waits: HashMap<Oxid, Oxid>,
+    waits: HashMap<Oxid, (Oxid, Option<TreeId>)>,
     /// the backend (session pid) running each transaction, when known
     owners: HashMap<Oxid, i32>,
     wal: Option<WalWriter>,
@@ -290,9 +294,9 @@ impl Inner {
         Ok(())
     }
 
-    fn commit_conflicts(&self, txn: &Txn) -> bool {
+    fn commit_conflicts(&self, txn: &Txn, since: usize) -> bool {
         let changed = |t: &TreeId| self.ddl_change.get(t).is_some_and(|c| *c > txn.snapshot);
-        txn.ops.iter().any(|op| matches!(op, WalOp::Put { tree, .. } | WalOp::Delete { tree, .. } if changed(tree)))
+        txn.ops[since..].iter().any(|op| matches!(op, WalOp::Put { tree, .. } | WalOp::Delete { tree, .. } if changed(tree)))
             || txn.ddl.iter().any(|t| self.last_write.get(t).is_some_and(|c| *c > txn.snapshot))
     }
 
@@ -310,16 +314,26 @@ impl Inner {
         }
     }
 
+    /// Is a transaction still in the way: running, or (given a table)
+    /// running with writes to it
+    fn blocks(&self, holder: Oxid, writes: Option<TreeId>) -> bool {
+        self.xstate(holder) == XState::InProgress && writes.is_none_or(|t| self.tree_writers.get(&t).is_some_and(|w| w.contains(&holder)))
+    }
+
+    fn forget_writer(&mut self, t: TreeId, oxid: Oxid) {
+        if let Some(w) = self.tree_writers.get_mut(&t) {
+            w.remove(&oxid);
+            if w.is_empty() {
+                self.tree_writers.remove(&t);
+            }
+        }
+    }
+
     /// Drop the transaction's locks and writer registrations.
     fn release(&mut self, txn: &mut Txn) {
         self.release_key_locks(txn, 0);
         for t in std::mem::take(&mut txn.wrote) {
-            if let Some(w) = self.tree_writers.get_mut(&t) {
-                w.remove(&txn.oxid);
-                if w.is_empty() {
-                    self.tree_writers.remove(&t);
-                }
-            }
+            self.forget_writer(t, txn.oxid);
         }
         for t in &txn.ddl {
             if self.ddl_locks.get(t) == Some(&txn.oxid) {
@@ -423,7 +437,7 @@ impl Storage {
         let snapshot = g.last_csn;
         g.xacts.insert(oxid, XState::InProgress);
         g.active.insert(oxid, snapshot);
-        Txn { oxid, snapshot, undo: vec![], ops: vec![], created: vec![], dropped: vec![], ddl: vec![], wrote: BTreeSet::new(), key_locks: vec![], wait_on: None }
+        Txn { oxid, snapshot, undo: vec![], ops: vec![], created: vec![], dropped: vec![], ddl: vec![], wrote: BTreeSet::new(), key_locks: vec![], wait_on: None, wait_writes: None }
     }
 
     /// Begin a transaction on behalf of a session, so that blocking_pid()
@@ -437,8 +451,16 @@ impl Storage {
     /// The session that the given session is waiting for, if it is blocked.
     pub fn blocking_pid(&self, pid: i32) -> Option<i32> {
         let g = self.lock();
-        let holder = g.waits.iter().find(|(w, _)| g.owners.get(w) == Some(&pid)).map(|(_, h)| *h)?;
+        let holder = g.waits.iter().find(|(w, _)| g.owners.get(w) == Some(&pid)).map(|(_, h)| h.0)?;
         g.owners.get(&holder).copied()
+    }
+
+    /// Take a new snapshot: at read committed, for the next statement or
+    /// to run one again
+    pub fn refresh(&self, txn: &mut Txn) {
+        let mut g = self.lock();
+        txn.snapshot = g.last_csn;
+        g.active.insert(txn.oxid, txn.snapshot);
     }
 
     /// SET TRANSACTION SNAPSHOT: take the snapshot of transaction
@@ -455,7 +477,7 @@ impl Storage {
     }
 
     pub fn mark(&self, txn: &Txn) -> Mark {
-        Mark { undo: txn.undo.len(), ops: txn.ops.len(), created: txn.created.len(), dropped: txn.dropped.len(), key_locks: txn.key_locks.len() }
+        Mark { wrote: txn.wrote.len(), undo: txn.undo.len(), ops: txn.ops.len(), created: txn.created.len(), dropped: txn.dropped.len(), key_locks: txn.key_locks.len() }
     }
 
     /// Undo everything done after `m` (statement-level rollback).
@@ -471,6 +493,23 @@ impl Storage {
         txn.ops.truncate(m.ops);
         txn.dropped.truncate(m.dropped);
         g.release_key_locks(txn, m.key_locks);
+        // DDL need not wait for a writer whose writes are undone: that writer
+        // may itself wait for the DDL, or for somebody who does
+        if txn.wrote.len() != m.wrote {
+            let still: BTreeSet<TreeId> = txn
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    WalOp::Put { tree, .. } | WalOp::Delete { tree, .. } => Some(*tree),
+                    _ => None,
+                })
+                .collect();
+            let undone: Vec<TreeId> = txn.wrote.difference(&still).copied().collect();
+            for t in undone {
+                txn.wrote.remove(&t);
+                g.forget_writer(t, txn.oxid);
+            }
+        }
         self.cv.notify_all();
         Ok(())
     }
@@ -488,9 +527,11 @@ impl Storage {
         txn.ops.is_empty() && txn.undo.is_empty() && txn.created.is_empty() && txn.dropped.is_empty() && txn.ddl.is_empty() && txn.key_locks.is_empty()
     }
 
-    /// Would commit() fail because of concurrent DDL?
-    pub fn commit_conflicts(&self, txn: &Txn) -> bool {
-        self.lock().commit_conflicts(txn)
+    /// Would commit() fail because of concurrent DDL, with what the
+    /// transaction has written since `m`? Once a table is written, DDL on
+    /// it waits, so the answer stays true for these writes
+    pub fn commit_conflicts(&self, txn: &Txn, m: &Mark) -> bool {
+        self.lock().commit_conflicts(txn, m.ops)
     }
 
     pub fn commit(&self, mut txn: Txn) -> PgResult<()> {
@@ -516,7 +557,7 @@ impl Storage {
                 _ => None,
             })
             .collect();
-        if g.commit_conflicts(&txn) {
+        if g.commit_conflicts(&txn, 0) {
             let _ = g.finish_abort(&mut txn);
             self.cv.notify_all();
             return Err(serialization_failure().with_detail("A concurrent transaction changed the indexes of a table this transaction wrote, or wrote a table whose indexes this transaction changed."));
@@ -556,11 +597,15 @@ impl Storage {
 
     /// Block until the transaction we conflicted with finishes.
     pub fn wait(&self, txn: &mut Txn) -> PgResult<()> {
+        let writes = txn.wait_writes.take();
         let Some(holder) = txn.wait_on.take() else { return Ok(()) };
         let mut g = self.lock();
         // deadlock detection on the waits-for graph
         let mut h = holder;
-        while let Some(&next) = g.waits.get(&h) {
+        while let Some(&(next, tree)) = g.waits.get(&h) {
+            if !g.blocks(next, tree) {
+                break;
+            }
             if next == txn.oxid {
                 return Err(PgError::new("40P01", "deadlock detected").with_detail(format!(
                     "Transaction {} waits for transaction {}, which waits for transaction {}.",
@@ -569,8 +614,8 @@ impl Storage {
             }
             h = next;
         }
-        g.waits.insert(txn.oxid, holder);
-        while g.xstate(holder) == XState::InProgress {
+        g.waits.insert(txn.oxid, (holder, writes));
+        while g.blocks(holder, writes) {
             // wake up now and then to see a cancellation
             g = self.cv.wait_timeout(g, std::time::Duration::from_millis(50)).unwrap_or_else(|p| p.into_inner()).0;
             if let Err(e) = crate::interrupt::check_for_interrupts() {
@@ -703,6 +748,7 @@ impl Storage {
         let other = g.tree_writers.get(&table).and_then(|w| w.iter().copied().find(|&x| x != own && g.xstate(x) == XState::InProgress));
         if let Some(w) = other {
             txn.wait_on = Some(w);
+            txn.wait_writes = Some(table);
             return Err(PgError::new(WAIT_SQLSTATE, "waiting for running writers of the table"));
         }
         // Lock held, no writers running: a fresh snapshot sees every row the
@@ -801,7 +847,8 @@ impl Storage {
         let mut g = self.lock();
         let own = txn.oxid;
         if let Some(&h) = g.ddl_locks.get(&tree) {
-            if h != own && g.xstate(h) == XState::InProgress {
+            // (it waits for those who were writing before)
+            if h != own && !txn.wrote.contains(&tree) && g.xstate(h) == XState::InProgress {
                 txn.wait_on = Some(h);
                 return Err(PgError::new(WAIT_SQLSTATE, "table is locked by a concurrent index build"));
             }

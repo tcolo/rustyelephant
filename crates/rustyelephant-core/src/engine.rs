@@ -2,13 +2,13 @@
 //! Roughly tcop/postgres.c + tcop/utility.c + executor/nodeModifyTable.c +
 //! access/transam/xact.c, running on the OrioleDB-style storage engine.
 //!
-//! Transactions are repeatable read: one snapshot per transaction. A write
-//! that hits a row locked by a running transaction rolls the statement back
-//! to its start, waits for that transaction, and retries; if the other
-//! transaction committed a change we cannot see, the statement fails with
-//! a serialization error (40001). Single statements outside a transaction
-//! block retry with a fresh snapshot instead, which gives them read
-//! committed behavior.
+//! At READ COMMITTED every statement has a snapshot of its own; from
+//! REPEATABLE READ on, the transaction's first query takes the only one. A
+//! write that hits a row locked by a running transaction rolls the
+//! statement back to its start, waits for that transaction, and runs it
+//! again. If a committed change is newer than the snapshot, a READ
+//! COMMITTED statement (or a single statement outside a block) runs again
+//! with a new one, and others fail with a serialization error (40001).
 
 use crate::analyze::{Binder, SessionInfo};
 use crate::ast::*;
@@ -236,17 +236,134 @@ impl ExecResult {
 struct TxnState {
     txn: Txn,
     /// SAVEPOINT stack: name and the storage mark it rolls back to
-    savepoints: Vec<(String, crate::storage::Mark)>,
+    savepoints: Vec<Savepoint>,
     failed: bool,
     implicit: bool,
+    /// XactIsoLevel, XactReadOnly, XactDeferrable
+    modes: Modes,
+    /// FirstSnapshotSet: a query has run
+    snapshot_set: bool,
     /// transaction_timestamp()
     start: i64,
 }
 
+struct Savepoint {
+    name: String,
+    /// what the storage rolls back to
+    mark: crate::storage::Mark,
+    /// prevXactReadOnly: restored when the subtransaction ends
+    read_only: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Modes {
+    isolation: IsoLevel,
+    read_only: bool,
+    deferrable: bool,
+}
+
 impl TxnState {
-    fn new(txn: Txn, implicit: bool) -> Self {
-        TxnState { txn, savepoints: Vec::new(), failed: false, implicit, start: crate::datetime::now_usecs() }
+    fn new(txn: Txn, implicit: bool, modes: Modes) -> Self {
+        TxnState { txn, savepoints: Vec::new(), failed: false, implicit, modes, snapshot_set: false, start: crate::datetime::now_usecs() }
     }
+
+    /// The check hooks of transaction_isolation, _read_only and _deferrable
+    /// (variable.c)
+    fn set_mode(&mut self, m: TxnMode) -> PgResult<()> {
+        let sub = !self.savepoints.is_empty();
+        let active = |m: &str| Err(PgError::new(code::ACTIVE_SQL_TRANSACTION, m));
+        match m {
+            TxnMode::Isolation(l) => {
+                if l != self.modes.isolation {
+                    if self.snapshot_set {
+                        return active("SET TRANSACTION ISOLATION LEVEL must be called before any query");
+                    }
+                    if sub {
+                        return active("SET TRANSACTION ISOLATION LEVEL must not be called in a subtransaction");
+                    }
+                }
+                self.modes.isolation = l;
+            }
+            TxnMode::ReadOnly(on) => {
+                if !on && self.modes.read_only {
+                    if sub {
+                        return active("cannot set transaction read-write mode inside a read-only transaction");
+                    }
+                    if self.snapshot_set {
+                        return active("transaction read-write mode must be set before any query");
+                    }
+                }
+                self.modes.read_only = on;
+            }
+            TxnMode::Deferrable(on) => {
+                if sub {
+                    return active("SET TRANSACTION [NOT] DEFERRABLE cannot be called within a subtransaction");
+                }
+                if self.snapshot_set {
+                    return active("SET TRANSACTION [NOT] DEFERRABLE must be called before any query");
+                }
+                self.modes.deferrable = on;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// parse_bool() for a setting
+fn bool_setting(name: &str, v: &str) -> PgResult<bool> {
+    let l = v.to_lowercase();
+    let is = |w: &str, min: usize| l.len() >= min && w.starts_with(l.as_str());
+    if is("true", 1) || is("yes", 1) || l == "on" || l == "1" {
+        Ok(true)
+    } else if is("false", 1) || is("no", 1) || is("off", 2) || l == "0" {
+        Ok(false)
+    } else {
+        pg_err!(code::INVALID_PARAMETER_VALUE, "parameter \"{name}\" requires a Boolean value")
+    }
+}
+
+/// A transaction mode set as a parameter: SET [default_]transaction_... = value
+fn mode_setting(name: &str, v: &str) -> PgResult<TxnMode> {
+    match name.strip_prefix("default_").unwrap_or(name) {
+        "transaction_isolation" => match IsoLevel::ALL.iter().find(|l| l.name().eq_ignore_ascii_case(v)) {
+            Some(l) => Ok(TxnMode::Isolation(*l)),
+            None => Err(PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"{name}\": \"{v}\""))
+                .with_hint("Available values: serializable, repeatable read, read committed, read uncommitted.")),
+        },
+        "transaction_read_only" => Ok(TxnMode::ReadOnly(bool_setting(name, v)?)),
+        _ => Ok(TxnMode::Deferrable(bool_setting(name, v)?)),
+    }
+}
+
+const TXN_SETTINGS: [&str; 3] = ["transaction_isolation", "transaction_read_only", "transaction_deferrable"];
+
+/// ClassifyUtilityCommandAsReadOnly() and ExecCheckXactReadOnly(): the
+/// command's name, if a read-only transaction cannot run it
+fn writes(s: &Statement) -> Option<&'static str> {
+    Some(match s {
+        Statement::Insert(_) => "INSERT",
+        Statement::Update(_) => "UPDATE",
+        Statement::Delete(_) => "DELETE",
+        Statement::Copy(c) if c.is_from => "COPY FROM",
+        Statement::CopyFromData { .. } => "COPY FROM",
+        Statement::CreateTable(_) => "CREATE TABLE",
+        Statement::CreateTableAs { select_into: true, .. } => "SELECT INTO",
+        Statement::CreateTableAs { .. } => "CREATE TABLE AS",
+        Statement::DropTable { .. } => "DROP TABLE",
+        Statement::CreateIndex(_) => "CREATE INDEX",
+        Statement::DropIndex { .. } => "DROP INDEX",
+        Statement::AlterTable(a) if a.view => "ALTER VIEW",
+        Statement::AlterTable(_) => "ALTER TABLE",
+        Statement::AlterIndexRename { .. } => "ALTER INDEX",
+        Statement::Truncate { .. } => "TRUNCATE TABLE",
+        Statement::CreateSequence { .. } => "CREATE SEQUENCE",
+        Statement::AlterSequence { .. } => "ALTER SEQUENCE",
+        Statement::DropSequence { .. } => "DROP SEQUENCE",
+        Statement::Comment { .. } => "COMMENT",
+        Statement::CreateView(_) => "CREATE VIEW",
+        Statement::DropView { .. } => "DROP VIEW",
+        _ => return None,
+    })
 }
 
 pub struct Session {
@@ -359,8 +476,12 @@ fn default_settings() -> BTreeMap<String, String> {
         ("standard_conforming_strings", "on"),
         ("integer_datetimes", "on"),
         ("search_path", "\"$user\", public"),
-        ("transaction_isolation", "repeatable read"),
-        ("default_transaction_isolation", "repeatable read"),
+        ("transaction_isolation", "read committed"),
+        ("transaction_read_only", "off"),
+        ("transaction_deferrable", "off"),
+        ("default_transaction_isolation", "read committed"),
+        ("default_transaction_read_only", "off"),
+        ("default_transaction_deferrable", "off"),
         ("application_name", ""),
         ("extra_float_digits", "1"),
         ("max_identifier_length", "63"),
@@ -514,7 +635,7 @@ impl Session {
         let mut scan_notices: Vec<(&'static str, String)> = crate::scan::take_notices().into_iter().map(|n| ("NOTICE", n)).collect();
         let implicit = stmts.len() > 1 && self.txn.is_none();
         if implicit {
-            self.txn = Some(TxnState::new(self.db.storage.begin_for(self.info.pid), true));
+            self.txn = Some(self.new_txn(true));
         }
         let mut out = Vec::new();
         for s in &stmts {
@@ -550,7 +671,7 @@ impl Session {
             self.ri.reset();
             let _ = self.db.storage.abort(t.txn);
             Ok(())
-        } else if let Err(e) = self.run_deferred(&mut t.txn) {
+        } else if let Err(e) = self.run_deferred(&mut t) {
             self.ri.reset();
             let _ = self.db.storage.abort(t.txn);
             Err(e)
@@ -565,7 +686,7 @@ impl Session {
     /// PostgreSQL (exec_execute_message / finish_xact_command at Sync).
     pub fn begin_pipeline(&mut self) {
         if self.txn.is_none() {
-            self.txn = Some(TxnState::new(self.db.storage.begin_for(self.info.pid), true));
+            self.txn = Some(self.new_txn(true));
         }
     }
 
@@ -596,6 +717,48 @@ impl Session {
         }
     }
 
+    /// StartTransaction(), with the session's default modes
+    fn new_txn(&self, implicit: bool) -> TxnState {
+        let set = |n: &str| self.settings.get(n).map_or("", String::as_str);
+        let modes = Modes {
+            isolation: IsoLevel::ALL.into_iter().find(|l| l.name() == set("default_transaction_isolation")).unwrap_or(IsoLevel::ReadCommitted),
+            read_only: set("default_transaction_read_only") == "on",
+            deferrable: set("default_transaction_deferrable") == "on",
+        };
+        TxnState::new(self.db.storage.begin_for(self.info.pid), implicit, modes)
+    }
+
+    /// Show a transaction's modes in transaction_isolation and so on
+    fn show_modes(&mut self, m: Modes) {
+        let on = |b: bool| if b { "on" } else { "off" };
+        let vals = [m.isolation.name(), on(m.read_only), on(m.deferrable)];
+        if TXN_SETTINGS.iter().zip(vals).all(|(n, v)| self.settings.get(*n).is_some_and(|x| x == v)) {
+            return;
+        }
+        for (n, v) in TXN_SETTINGS.iter().zip(vals) {
+            self.settings.insert(n.to_string(), v.to_string());
+        }
+        self.info.settings = Arc::new(self.settings.clone());
+    }
+
+    /// Set modes of the running transaction; an error fails it
+    fn set_modes(&mut self, modes: &[TxnMode]) -> PgResult<()> {
+        let Some(mut t) = self.txn.take() else { return Ok(()) };
+        let r = modes.iter().try_for_each(|m| t.set_mode(*m));
+        if r.is_err() {
+            self.fail_txn(&mut t);
+        }
+        self.txn = Some(t);
+        r
+    }
+
+    /// A snapshot for what comes next, unless the transaction keeps its own
+    fn fresh_snapshot(storage: &Storage, t: &mut TxnState) {
+        if !t.failed && (!t.snapshot_set || !t.modes.isolation.one_snapshot()) {
+            storage.refresh(&mut t.txn);
+        }
+    }
+
     /// Parse a single statement for the extended protocol.
     pub fn parse_one(sql: &str) -> PgResult<Option<Statement>> {
         crate::stack::set_stack_base();
@@ -610,6 +773,9 @@ impl Session {
     /// Run `f` with the session's transaction, or a short read-only one.
     fn with_read_txn<T>(&mut self, f: impl FnOnce(&Database, &Txn, &SessionInfo) -> PgResult<T>) -> PgResult<T> {
         let info = self.info.clone();
+        if let Some(t) = &mut self.txn {
+            Self::fresh_snapshot(&self.db.storage, t);
+        }
         match &self.txn {
             Some(t) => f(&self.db, &t.txn, &info),
             None => {
@@ -801,20 +967,52 @@ impl Session {
                 let (inner, vals, types) = self.evaluate_params(name, args)?;
                 return self.execute_stmt(&Statement::Explain { options: options.clone(), stmt: Box::new(inner) }, &vals, &types);
             }
-            Statement::Begin => {
+            Statement::Begin { modes } => {
                 if let Some(t) = &mut self.txn {
                     if t.implicit {
                         t.implicit = false;
+                        self.set_modes(modes)?;
                         let mut r = ExecResult::command("BEGIN");
                         r.txn_event = Some(TxnEvent::Begin);
                         return Ok(r);
                     }
+                    self.set_modes(modes)?;
                     return Ok(ExecResult::command("BEGIN").with_warning("there is already a transaction in progress"));
                 }
-                self.txn = Some(TxnState::new(storage.begin_for(self.info.pid), false));
+                self.txn = Some(self.new_txn(false));
+                self.set_modes(modes)?;
                 let mut r = ExecResult::command("BEGIN");
                 r.txn_event = Some(TxnEvent::Begin);
                 return Ok(r);
+            }
+            Statement::SetTransaction { session: false, modes } => {
+                if self.txn.as_ref().is_some_and(|t| t.failed) {
+                    return pg_err!(code::IN_FAILED_SQL_TRANSACTION, "current transaction is aborted, commands ignored until end of transaction block");
+                }
+                let r = ExecResult::command("SET");
+                if self.txn.is_none() {
+                    // the modes are of the statement's own transaction
+                    return Ok(r.with_warning("SET TRANSACTION can only be used in transaction blocks"));
+                }
+                self.set_modes(modes)?;
+                return Ok(r);
+            }
+            Statement::Set { name, value } if TXN_SETTINGS.contains(&name.to_lowercase().as_str()) => {
+                let name = name.to_lowercase();
+                let mode = if value.eq_ignore_ascii_case("default") { Err(cannot_reset(&name)) } else { mode_setting(&name, value) };
+                let r = match mode {
+                    Ok(m) => self.execute_stmt(&Statement::SetTransaction { session: false, modes: vec![m] }, &[], &[]),
+                    Err(e) => {
+                        self.mark_failed();
+                        Err(e)
+                    }
+                };
+                // the parameter alone needs no block
+                return r.map(|r| ExecResult { notices: vec![], ..r });
+            }
+            Statement::Reset { name: Some(name) } if TXN_SETTINGS.contains(&name.to_lowercase().as_str()) => {
+                self.mark_failed();
+                return Err(cannot_reset(&name.to_lowercase()));
             }
             Statement::Commit { chain } | Statement::Rollback { chain } => {
                 let commit = matches!(stmt, Statement::Commit { .. });
@@ -826,6 +1024,8 @@ impl Session {
                 let Some(mut t) = self.txn.take() else {
                     return Ok(ExecResult::command(word).with_warning("there is no transaction in progress"));
                 };
+                // what an open subtransaction set ends with it
+                let modes = Modes { read_only: t.savepoints.first().map_or(t.modes.read_only, |s| s.read_only), ..t.modes };
                 let committed = !(t.failed || !commit);
                 // portals end with the transaction, except held ones it committed
                 self.cursors.retain(|_, c| c.hold && (committed || !c.in_txn));
@@ -836,7 +1036,7 @@ impl Session {
                     ExecResult::command("ROLLBACK")
                 } else {
                     // deferred RI checks fire at COMMIT
-                    if let Err(e) = self.run_deferred(&mut t.txn) {
+                    if let Err(e) = self.run_deferred(&mut t) {
                         self.ri.reset();
                         storage.abort(t.txn)?;
                         return Err(e);
@@ -846,7 +1046,8 @@ impl Session {
                 };
                 if *chain {
                     // a new transaction starts at once, still in a block
-                    self.txn = Some(TxnState::new(storage.begin_for(self.info.pid), false));
+                    // with the same modes (RestoreTransactionCharacteristics)
+                    self.txn = Some(TxnState { modes, ..self.new_txn(false) });
                     return Ok(r);
                 }
                 r.txn_event = Some(TxnEvent::End);
@@ -860,7 +1061,7 @@ impl Session {
                     return pg_err!(code::IN_FAILED_SQL_TRANSACTION, "current transaction is aborted, commands ignored until end of transaction block");
                 }
                 let m = storage.mark(&t.txn);
-                t.savepoints.push((name.clone(), m));
+                t.savepoints.push(Savepoint { name: name.clone(), mark: m, read_only: t.modes.read_only });
                 self.ri.marks.push(self.ri.deferred.len());
                 return Ok(ExecResult::command("SAVEPOINT"));
             }
@@ -871,11 +1072,12 @@ impl Session {
                 if t.failed {
                     return pg_err!(code::IN_FAILED_SQL_TRANSACTION, "current transaction is aborted, commands ignored until end of transaction block");
                 }
-                let Some(i) = t.savepoints.iter().rposition(|(n, _)| n == name) else {
+                let Some(i) = t.savepoints.iter().rposition(|s| &s.name == name) else {
                     t.failed = true;
                     return pg_err!(code::INVALID_SAVEPOINT_SPECIFICATION, "savepoint \"{name}\" does not exist");
                 };
                 // releasing a savepoint also releases every one defined after it
+                t.modes.read_only = t.savepoints[i].read_only;
                 t.savepoints.truncate(i);
                 self.ri.marks.truncate(i);
                 return Ok(ExecResult::command("RELEASE"));
@@ -884,11 +1086,12 @@ impl Session {
                 let Some(t) = self.txn.as_mut().filter(|t| !t.implicit) else {
                     return pg_err!(code::NO_ACTIVE_SQL_TRANSACTION, "ROLLBACK TO SAVEPOINT can only be used in transaction blocks");
                 };
-                let Some(i) = t.savepoints.iter().rposition(|(n, _)| n == name) else {
+                let Some(i) = t.savepoints.iter().rposition(|s| &s.name == name) else {
                     t.failed = true;
                     return pg_err!(code::INVALID_SAVEPOINT_SPECIFICATION, "savepoint \"{name}\" does not exist");
                 };
-                let m = t.savepoints[i].1;
+                let m = t.savepoints[i].mark;
+                t.modes.read_only = t.savepoints[i].read_only;
                 // the savepoint itself stays; later ones are gone
                 t.savepoints.truncate(i + 1);
                 if let Some(&len) = self.ri.marks.get(i) {
@@ -925,9 +1128,46 @@ impl Session {
         self.autocommit_stmt = autocommit;
         let mut state = match self.txn.take() {
             Some(t) => t,
-            None => TxnState::new(storage.begin_for(self.info.pid), false),
+            None => self.new_txn(false),
         };
         crate::datetime::set_ctx(crate::datetime::Ctx { tz: self.tz.clone(), txn_start: state.start, stmt_start: crate::datetime::now_usecs() });
+        self.show_modes(state.modes);
+        if state.modes.read_only
+            && let Some(what) = writes(stmt)
+        {
+            let e = PgError::new("25006", format!("cannot execute {what} in a read-only transaction"));
+            if autocommit {
+                storage.abort(state.txn)?;
+            } else {
+                self.fail_txn(&mut state);
+                self.txn = Some(state);
+            }
+            return Err(e);
+        }
+        if matches!(stmt, Statement::SetTransactionSnapshot { .. }) {
+            // ImportSnapshot()
+            let e = if !autocommit && state.snapshot_set {
+                Some(PgError::new(code::ACTIVE_SQL_TRANSACTION, "SET TRANSACTION SNAPSHOT must be called before any query"))
+            } else if !autocommit && !state.modes.isolation.one_snapshot() {
+                Some(PgError::new(code::FEATURE_NOT_SUPPORTED, "a snapshot-importing transaction must have isolation level SERIALIZABLE or REPEATABLE READ"))
+            } else {
+                None
+            };
+            if let Some(e) = e {
+                self.fail_txn(&mut state);
+                self.txn = Some(state);
+                return Err(e);
+            }
+        }
+        if !autocommit {
+            Self::fresh_snapshot(storage, &mut state);
+        }
+        state.snapshot_set |= takes_snapshot(stmt);
+        // READ COMMITTED: a statement that meets a row changed since its
+        // snapshot runs again with a new one. (PostgreSQL goes on with the
+        // row's latest version, EvalPlanQual; here the whole statement sees
+        // the same, newer state.)
+        let each_statement = !state.modes.isolation.one_snapshot();
         // An implicit block (a pipeline up to its Sync, which is how drivers
         // send even single statements) that has done nothing yet can start
         // over like a single statement
@@ -940,7 +1180,7 @@ impl Session {
                 let mut r = self.execute_inner(stmt, &mut state.txn, params, param_types);
                 // the client gets the result before the commit at Sync, so
                 // what would fail there has to show now
-                if r.is_ok() && restartable && !autocommit && storage.commit_conflicts(&state.txn) {
+                if r.is_ok() && (restartable || each_statement) && !autocommit && storage.commit_conflicts(&state.txn, &mark) {
                     r = Err(PgError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"));
                 }
                 if r.is_err() {
@@ -953,8 +1193,16 @@ impl Session {
                         if let Err(e) = storage.wait(&mut state.txn) {
                             break Err(e);
                         }
+                        if autocommit || each_statement {
+                            storage.refresh(&mut state.txn);
+                        }
                     }
-                    Err(e) if restartable && e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 100 => {
+                    Err(e) if each_statement && !autocommit && e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 1000 => {
+                        attempts += 1;
+                        storage.rollback_to(&mut state.txn, mark)?;
+                        storage.refresh(&mut state.txn);
+                    }
+                    Err(e) if restartable && e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 1000 => {
                         // single statement: retry with a new snapshot (read committed behavior)
                         attempts += 1;
                         storage.abort(std::mem::replace(&mut state.txn, storage.begin_for(self.info.pid)))?;
@@ -974,7 +1222,7 @@ impl Session {
                 return result;
             }
             let result = match result {
-                Ok(v) => match self.run_deferred(&mut state.txn) {
+                Ok(v) => match self.run_deferred(&mut state) {
                     Ok(()) => Ok(v),
                     Err(e) => Err(e),
                 },
@@ -985,17 +1233,17 @@ impl Session {
                 Ok(v) => match storage.commit(state.txn) {
                     Ok(()) => return Ok(v),
                     // commit-time conflict (e.g. a concurrent CREATE INDEX): run it again
-                    Err(e) if e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 100 => {
+                    Err(e) if e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 1000 => {
                         attempts += 1;
-                        state = TxnState::new(storage.begin_for(self.info.pid), false);
+                        state = self.new_txn(false);
                     }
                     Err(e) => return Err(e),
                 },
                 // a deferred check met a key changed since the snapshot
-                Err(e) if e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 100 => {
+                Err(e) if e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 1000 => {
                     attempts += 1;
                     storage.abort(state.txn)?;
-                    state = TxnState::new(storage.begin_for(self.info.pid), false);
+                    state = self.new_txn(false);
                 }
                 Err(e) => {
                     storage.abort(state.txn)?;
@@ -1042,15 +1290,21 @@ impl Session {
     }
 
     /// The deferred RI checks, at the end of the transaction
-    fn run_deferred(&mut self, txn: &mut Txn) -> PgResult<()> {
+    fn run_deferred(&mut self, t: &mut TxnState) -> PgResult<()> {
         if self.ri.deferred.is_empty() {
             return Ok(());
         }
-        let cat = self.db.catalog(txn, &self.info)?;
+        let storage = &self.db.storage;
+        let each_statement = !t.modes.isolation.one_snapshot();
         let pend = std::mem::take(&mut self.ri.deferred);
+        let mut attempts = 0;
         loop {
-            match crate::ri::evaluate(&self.db.storage, txn, &cat, &pend) {
-                Err(e) if e.sqlstate == WAIT_SQLSTATE => self.db.storage.wait(txn)?,
+            // the triggers' queries see the latest state
+            Self::fresh_snapshot(storage, t);
+            let cat = self.db.catalog(&t.txn, &self.info)?;
+            match crate::ri::evaluate(storage, &mut t.txn, &cat, &pend) {
+                Err(e) if e.sqlstate == WAIT_SQLSTATE => storage.wait(&mut t.txn)?,
+                Err(e) if each_statement && e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 1000 => attempts += 1,
                 r => return r,
             }
         }
@@ -1443,7 +1697,7 @@ impl Session {
             Statement::Reset { name } => {
                 let names: Vec<String> = match name {
                     Some(n) => vec![n.to_lowercase()],
-                    None => default_settings().keys().cloned().chain(["timezone".to_string()]).collect(),
+                    None => default_settings().keys().filter(|k| !TXN_SETTINGS.contains(&k.as_str())).cloned().chain(["timezone".to_string()]).collect(),
                 };
                 for n in names {
                     if !self.settings.contains_key(&n) {
@@ -1454,6 +1708,19 @@ impl Session {
                 }
                 Ok(ExecResult::command("RESET"))
             }
+            Statement::SetTransaction { modes, .. } => {
+                // SET SESSION CHARACTERISTICS
+                for m in modes {
+                    let (name, value) = match m {
+                        TxnMode::Isolation(l) => ("default_transaction_isolation", l.name()),
+                        TxnMode::ReadOnly(b) => ("default_transaction_read_only", if *b { "on" } else { "off" }),
+                        TxnMode::Deferrable(b) => ("default_transaction_deferrable", if *b { "on" } else { "off" }),
+                    };
+                    self.settings.insert(name.into(), value.into());
+                }
+                self.info.settings = Arc::new(self.settings.clone());
+                Ok(ExecResult::command("SET"))
+            }
             Statement::Set { name, value } if value.eq_ignore_ascii_case("default") => {
                 let v = self.default_setting(&name.to_lowercase());
                 self.execute_stmt(&Statement::Set { name: name.clone(), value: v }, &[], &[])
@@ -1461,7 +1728,10 @@ impl Session {
             Statement::Set { name, value } => {
                 let name = name.to_lowercase();
                 let value = match name.as_str() {
-                    "transaction_isolation" | "default_transaction_isolation" => "repeatable read".to_string(),
+                    "default_transaction_isolation" | "default_transaction_read_only" | "default_transaction_deferrable" => match mode_setting(&name, value)? {
+                        TxnMode::Isolation(l) => l.name().to_string(),
+                        TxnMode::ReadOnly(b) | TxnMode::Deferrable(b) => if b { "on" } else { "off" }.to_string(),
+                    },
                     // an empty path shows as ""
                     "search_path" if value.trim().is_empty() => "\"\"".to_string(),
                     "timezone" => {
@@ -1508,7 +1778,7 @@ impl Session {
                     copy: None,
                 })
             }
-            Statement::Begin
+            Statement::Begin { .. }
             | Statement::Commit { .. }
             | Statement::Rollback { .. }
             | Statement::Savepoint { .. }
@@ -1518,6 +1788,19 @@ impl Session {
             | Statement::Utility { .. } => unreachable!(),
         }
     }
+}
+
+fn cannot_reset(name: &str) -> PgError {
+    PgError::new(code::FEATURE_NOT_SUPPORTED, format!("parameter \"{name}\" cannot be reset"))
+}
+
+/// PlannedStmtRequiresSnapshot(): after such a statement, the isolation
+/// level cannot change any more
+fn takes_snapshot(s: &Statement) -> bool {
+    !matches!(
+        s,
+        Statement::Set { .. } | Statement::Reset { .. } | Statement::Show { .. } | Statement::SetTransaction { .. } | Statement::SetConstraints { .. } | Statement::Lock { .. } | Statement::Fetch { .. } | Statement::CloseCursor { .. } | Statement::Prepare { .. } | Statement::Deallocate { .. }
+    )
 }
 
 pub(crate) fn no_column(c: &str, t: &str) -> PgError {

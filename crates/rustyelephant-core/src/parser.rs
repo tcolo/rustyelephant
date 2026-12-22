@@ -299,8 +299,7 @@ impl<'a> Parser<'a> {
                     if !self.eat_kw("transaction") {
                         self.eat_kw("work");
                     }
-                    self.skip_transaction_modes();
-                    Ok(Statement::Begin)
+                    Ok(Statement::Begin { modes: self.transaction_modes()? })
                 }
                 "commit" | "end" => {
                     self.next();
@@ -663,11 +662,45 @@ impl<'a> Parser<'a> {
         Ok(!no)
     }
 
-    fn skip_transaction_modes(&mut self) {
-        // ISOLATION LEVEL ..., READ ONLY/WRITE, [NOT] DEFERRABLE — accepted, ignored
-        while matches!(self.peek(), Token::Word(_)) || self.peek() == &Token::Comma {
-            self.next();
+    /// transaction_mode_list_or_empty
+    fn transaction_modes(&mut self) -> PgResult<Vec<TxnMode>> {
+        let mut modes = Vec::new();
+        while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
+            if !modes.is_empty() {
+                self.eat(&Token::Comma);
+            }
+            modes.push(if self.eat_kw("isolation") {
+                self.expect_kw("level")?;
+                TxnMode::Isolation(if self.eat_kw("serializable") {
+                    IsoLevel::Serializable
+                } else if self.eat_kw("repeatable") {
+                    self.expect_kw("read")?;
+                    IsoLevel::RepeatableRead
+                } else {
+                    self.expect_kw("read")?;
+                    if self.eat_kw("uncommitted") {
+                        IsoLevel::ReadUncommitted
+                    } else {
+                        self.expect_kw("committed")?;
+                        IsoLevel::ReadCommitted
+                    }
+                })
+            } else if self.eat_kw("read") {
+                TxnMode::ReadOnly(if self.eat_kw("write") {
+                    false
+                } else {
+                    self.expect_kw("only")?;
+                    true
+                })
+            } else if self.eat_kw("not") {
+                self.expect_kw("deferrable")?;
+                TxnMode::Deferrable(false)
+            } else {
+                self.expect_kw("deferrable")?;
+                TxnMode::Deferrable(true)
+            });
         }
+        Ok(modes)
     }
 
     fn set(&mut self) -> PgResult<Statement> {
@@ -698,10 +731,17 @@ impl<'a> Parser<'a> {
             return Ok(Statement::SetTransactionSnapshot { id: self.sconst()? });
         }
         if self.is_kw("transaction") || (self.is_kw("session") && self.is_kw_at(1, "characteristics")) {
-            while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
+            let session = self.eat_kw("session");
+            if session {
                 self.next();
+                self.expect_kw("as")?;
             }
-            return Ok(Statement::Utility { tag: "SET".into() });
+            self.expect_kw("transaction")?;
+            let modes = self.transaction_modes()?;
+            if modes.is_empty() {
+                return Err(self.syntax_error());
+            }
+            return Ok(Statement::SetTransaction { session, modes });
         }
         let _ = self.eat_kw("session") || self.eat_kw("local");
         if self.is_kw("time") && self.is_kw_at(1, "zone") {

@@ -55,7 +55,10 @@ pub enum Statement {
     DropView { names: Vec<String>, if_exists: bool, cascade: bool },
     /// DROP SEQUENCE [IF EXISTS] names [CASCADE | RESTRICT]
     DropSequence { names: Vec<String>, if_exists: bool, cascade: bool },
-    Begin,
+    Begin { modes: Vec<TxnMode> },
+    /// SET TRANSACTION, or (session) SET SESSION CHARACTERISTICS AS
+    /// TRANSACTION
+    SetTransaction { session: bool, modes: Vec<TxnMode> },
     /// COMMIT / END [AND [NO] CHAIN]
     Commit { chain: bool },
     /// ROLLBACK / ABORT [AND [NO] CHAIN]
@@ -313,6 +316,38 @@ pub struct InsertStmt {
     pub returning: Vec<SelectItem>,
     /// OVERRIDING SYSTEM VALUE (Some(true)) / USER VALUE (Some(false))
     pub overriding: Option<bool>,
+}
+
+/// transaction_mode_item
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TxnMode {
+    Isolation(IsoLevel),
+    ReadOnly(bool),
+    Deferrable(bool),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum IsoLevel {
+    ReadUncommitted,
+    ReadCommitted,
+    RepeatableRead,
+    Serializable,
+}
+
+impl IsoLevel {
+    pub const ALL: [IsoLevel; 4] = [IsoLevel::Serializable, IsoLevel::RepeatableRead, IsoLevel::ReadCommitted, IsoLevel::ReadUncommitted];
+    pub fn name(self) -> &'static str {
+        match self {
+            IsoLevel::ReadUncommitted => "read uncommitted",
+            IsoLevel::ReadCommitted => "read committed",
+            IsoLevel::RepeatableRead => "repeatable read",
+            IsoLevel::Serializable => "serializable",
+        }
+    }
+    /// IsolationUsesXactSnapshot(): one snapshot for the whole transaction
+    pub fn one_snapshot(self) -> bool {
+        matches!(self, IsoLevel::RepeatableRead | IsoLevel::Serializable)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -125,22 +125,26 @@ t0 = time.time()
 check("concurrency: 240 transfers keep the total", q("SELECT sum(bal) FROM acct") == [(19050,)], q("SELECT sum(bal) FROM acct"))
 print(f"      ({time.time() - t0:.1f}s for 6 concurrent clients)")
 
-# row-lock wait, then serialization failure for the loser
-a, b = conn(), conn()
-a.execute("UPDATE acct SET bal = 1 WHERE id = 1")
-res = {}
-def loser():
-    try:
-        b.execute("UPDATE acct SET bal = 2 WHERE id = 1")
-        res["b"] = "updated"
-    except psycopg.Error as e:
-        res["b"] = e.sqlstate
-th = threading.Thread(target=loser); th.start()
-time.sleep(0.3)
-check("row lock: second writer waits", th.is_alive())
-a.commit(); th.join(5)
-check("row lock: loser gets 40001 after winner commits", res.get("b") == "40001", res)
-b.rollback()
+# row-lock wait: then the loser goes on with the new row, or fails if it has
+# to keep its snapshot
+for level, want in ((psycopg.IsolationLevel.READ_COMMITTED, "11.00"), (psycopg.IsolationLevel.REPEATABLE_READ, "40001")):
+    q("UPDATE acct SET bal = 0 WHERE id = 1")
+    a, b = conn(), conn()
+    b.set_isolation_level(level)
+    a.execute("UPDATE acct SET bal = 1 WHERE id = 1")
+    res = {}
+    def loser():
+        try:
+            res["b"] = str(b.execute("UPDATE acct SET bal = bal + 10 WHERE id = 1 RETURNING bal").fetchone()[0])
+        except psycopg.Error as e:
+            res["b"] = e.sqlstate
+    th = threading.Thread(target=loser); th.start()
+    time.sleep(0.3)
+    check("row lock: second writer waits", th.is_alive())
+    a.commit(); th.join(5)
+    check(f"row lock: after the winner commits, {level.name}: {want}", res.get("b") == want, res)
+    b.rollback()
+b.set_isolation_level(None)
 # but different rows commit concurrently
 a.execute("UPDATE acct SET bal = 10 WHERE id = 2")
 b.execute("UPDATE acct SET bal = 20 WHERE id = 3")
@@ -166,6 +170,7 @@ check("deadlock: one side gets 40P01, the other proceeds", sorted(out.values()) 
 
 # isolation: a snapshot does not see later commits
 r = conn()
+r.set_isolation_level(psycopg.IsolationLevel.REPEATABLE_READ)
 r.execute("SELECT 1")
 q("INSERT INTO acct VALUES (500, 'late', 5)")
 check("snapshot: repeatable read", r.execute("SELECT count(*) FROM acct WHERE id = 500").fetchone() == (0,))
