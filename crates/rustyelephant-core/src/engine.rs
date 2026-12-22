@@ -16,7 +16,7 @@ use crate::catalog::{Catalog, Column, Index, Row, Table, UniqueConstraint};
 use crate::error::{PgError, PgResult, code};
 use crate::exec::{ExecCtx, NoRows, RowSource, eval, exec_query};
 use crate::pg_err;
-use crate::plan::{BExpr, OutputColumn, Plan};
+use crate::plan::{BExpr, OutputColumn};
 use crate::optimizer::{self, Settings};
 use crate::storage::{self, CATALOG_TREE, CTID_SEQ, KeyRange, Options, Storage, Txn, WAIT_SQLSTATE, Write, WriteMode};
 use crate::types::{DataType, Datum, compare_datums};
@@ -394,6 +394,16 @@ impl RowSource for TxnRows<'_> {
         Ok(self.storage.scan(self.txn, t.oid)?.into_iter().map(|(_, r)| r).collect())
     }
 
+    fn scan_first(&self, table: &str, n: usize) -> PgResult<(Vec<Row>, Option<Vec<Datum>>)> {
+        let t = lookup(self.catalog, table)?;
+        self.storage.scan_first(self.txn, t.oid, n)
+    }
+
+    fn scan_after(&self, table: &str, key: Vec<Datum>) -> PgResult<Vec<Row>> {
+        let t = lookup(self.catalog, table)?;
+        self.storage.scan_after(self.txn, t.oid, key)
+    }
+
     fn index_scan(&self, table: &str, index: &str, range: &KeyRange) -> PgResult<Vec<Row>> {
         let t = lookup(self.catalog, table)?;
         Ok(rows_by_index(self.storage, self.txn, t, index, range)?.into_iter().map(|(_, r)| r).collect())
@@ -411,8 +421,10 @@ fn rows_by_index(storage: &Storage, txn: &Txn, t: &Table, index: &str, range: &K
         return storage.scan_range(txn, t.oid, range);
     };
     let mut out = Vec::new();
-    for (entry, _) in storage.scan_range(txn, idx.oid, range)? {
-        let pk = entry[idx.columns.len()..].to_vec();
+    // fetched in table order, as a bitmap heap scan does
+    let mut keys: Vec<KeyVec> = storage.scan_range(txn, idx.oid, range)?.into_iter().map(|(mut e, _)| KeyVec(e.split_off(idx.columns.len()))).collect();
+    keys.sort();
+    for KeyVec(pk) in keys {
         if let Some(row) = storage.get(txn, t.oid, &pk)? {
             out.push((pk, row));
         }
@@ -2170,6 +2182,11 @@ fn create_index(storage: &Storage, txn: &mut Txn, cat: &Catalog, ci: &CreateInde
         let at = ci.column_locs.get(k).and_then(|l| l.get());
         columns.push(t.column_index(c).ok_or_else(|| crate::analyze::errpos(PgError::new(code::UNDEFINED_COLUMN, format!("column \"{c}\" does not exist")), at))?);
     }
+    for (c, o) in columns.iter().zip(&ci.opclasses) {
+        if let Some(o) = o {
+            crate::syscat::check_opclass(o, &t.columns[*c].ty)?;
+        }
+    }
     let name = match &ci.name {
         Some(n) => {
             if cat.relation_exists(n) {
@@ -2395,10 +2412,7 @@ fn matching_rows(
     b.push_table_scope(t, alias);
     b.set_expr_kind("WHERE");
     let q = b.bind_bool(w, "WHERE")?;
-    let q = match optimizer::optimize(Plan::Filter { input: Box::new(Plan::Result), qual: q }, cat, ps) {
-        Plan::Filter { qual, .. } => qual,
-        _ => unreachable!(),
-    };
+    let q = optimizer::expr(q, cat, ps);
     let src = TxnRows { storage, txn, catalog: cat };
     let ctx = ExecCtx::new(cat, &src, params, info);
     // UPDATE/DELETE ... WHERE <indexed columns>: visit only the matching key ranges

@@ -25,6 +25,7 @@ pub mod node_window;
 pub mod nodes;
 pub mod numeric;
 pub mod optimizer;
+pub mod parse_cte;
 pub mod parse_expr;
 pub mod parser;
 pub mod stack;

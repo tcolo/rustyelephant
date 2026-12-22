@@ -199,6 +199,9 @@ pub enum SubLinkKind {
     /// expr op ANY/ALL (subquery): `test` is the ScalarArrayOpExpr of the
     /// left operand over ARRAY(subquery), which is what runs
     Quantified,
+    /// EXISTS as a hashed subplan: `test` is a Row of the outer query's
+    /// keys, looked up among the rows of the (uncorrelated) subquery
+    HashExists,
 }
 
 /// An analyzed, typed expression.
@@ -227,7 +230,7 @@ pub enum BExpr {
     Case { whens: Vec<(BExpr, BExpr)>, else_expr: Option<Box<BExpr>> },
     Cast { expr: Box<BExpr>, from: DataType, to: DataType, explicit: bool },
     Func { func: ScalarFunc, args: Vec<BExpr>, ty: DataType },
-    SubLink { kind: SubLinkKind, plan: Box<Query>, test: Option<Box<BExpr>>, negated: bool },
+    SubLink { kind: SubLinkKind, plan: std::sync::Arc<Query>, test: Option<Box<BExpr>>, negated: bool },
     /// ARRAY[a, b, ...]
     ArrayCons { items: Vec<BExpr>, elem: DataType },
     /// array[index]
@@ -290,6 +293,9 @@ pub enum Plan {
     SubqueryScan { query: Box<Query> },
     NestLoop { join: JoinType, left: Box<Plan>, right: Box<Plan>, qual: Option<BExpr>, left_width: usize, right_width: usize },
     Filter { input: Box<Plan>, qual: BExpr },
+    /// a qual that does not depend on the input's rows: checked once,
+    /// before the input runs (Result with a One-Time Filter)
+    OneTimeFilter { input: Box<Plan>, qual: BExpr },
     /// Output row = group keys followed by aggregate results.
     /// With no group keys, always yields exactly one row (plain aggregation).
     Agg { input: Box<Plan>, group_keys: Vec<BExpr>, aggs: Vec<AggSpec> },
@@ -334,8 +340,9 @@ pub enum Plan {
         left: Box<Plan>,
         table: String,
         index: String,
-        /// one expression per primary-key column, over the left row
-        keys: Vec<BExpr>,
+        /// one expression per key column, over the left row; several
+        /// alternatives for conditions joined by OR
+        keys: Vec<Vec<BExpr>>,
         qual: Option<BExpr>,
         left_width: usize,
         right_width: usize,
@@ -430,14 +437,14 @@ impl BExpr {
     }
 
     /// Current-row columns the expression reads; None if it contains a
-    /// subquery (whose correlation is not tracked here).
+    /// correlated subquery (which may read any of them).
     pub fn columns_used(&self) -> Option<Vec<usize>> {
         let mut cols = Vec::new();
         let mut sub = false;
         self.transform(&mut |e| {
             match e {
                 BExpr::Column(i) => cols.push(*i),
-                BExpr::SubLink { .. } => sub = true,
+                BExpr::SubLink { plan, .. } => sub |= crate::analyze::is_correlated(plan),
                 _ => {}
             }
             None

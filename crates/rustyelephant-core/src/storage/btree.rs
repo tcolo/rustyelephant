@@ -345,11 +345,19 @@ impl Btrees {
     /// Visit the leaf tuples whose keys fall in `range`, pruning subtrees
     /// by their separator keys (only pages that can match are loaded).
     pub fn for_each_range(&mut self, tree: TreeId, range: &codec::KeyRange, f: &mut dyn FnMut(&LeafTuple)) -> PgResult<()> {
-        let root = self.root_page(tree)?;
-        self.visit_range(tree, root, range, f)
+        self.for_each_range_while(tree, range, &mut |t| {
+            f(t);
+            true
+        })
     }
 
-    fn visit_range(&mut self, tree: TreeId, pid: PageId, range: &codec::KeyRange, f: &mut dyn FnMut(&LeafTuple)) -> PgResult<()> {
+    /// The same, until `f` returns false.
+    pub fn for_each_range_while(&mut self, tree: TreeId, range: &codec::KeyRange, f: &mut dyn FnMut(&LeafTuple) -> bool) -> PgResult<()> {
+        let root = self.root_page(tree)?;
+        self.visit_range(tree, root, range, f).map(|_| ())
+    }
+
+    fn visit_range(&mut self, tree: TreeId, pid: PageId, range: &codec::KeyRange, f: &mut dyn FnMut(&LeafTuple) -> bool) -> PgResult<bool> {
         crate::interrupt::check_for_interrupts()?;
         let wanted: Vec<usize> = match &self.page(pid).body {
             Body::Leaf(items) => {
@@ -364,11 +372,11 @@ impl Btrees {
                             break;
                         }
                     }
-                    if range.contains(&t.key) {
-                        f(t);
+                    if range.contains(&t.key) && !f(t) {
+                        return Ok(false);
                     }
                 }
-                return Ok(());
+                return Ok(true);
             }
             Body::Inner { keys, children, .. } => (0..children.len())
                 .filter(|&i| range.may_overlap(if i == 0 { None } else { Some(&keys[i - 1]) }, keys.get(i)))
@@ -376,9 +384,11 @@ impl Btrees {
         };
         for i in wanted {
             let c = self.child(tree, pid, i)?;
-            self.visit_range(tree, c, range, f)?;
+            if !self.visit_range(tree, c, range, f)? {
+                return Ok(false);
+            }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn visit(&mut self, tree: TreeId, pid: PageId, f: &mut dyn FnMut(&LeafTuple)) -> PgResult<()> {

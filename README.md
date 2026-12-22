@@ -177,10 +177,14 @@ Savepoints use the storage engine's undo marks (the same ones statement-level ro
 
 ## Query planning
 
-The optimizer pass uses the primary-key tree and secondary indexes in three ways:
+Rows stream through the plan: each node passes its rows on one at a time, and the node above says when it has enough. `LIMIT`, `EXISTS` and scalar subqueries therefore read only what they need, `WITH RECURSIVE` may be endless under a `LIMIT`, and only sorts, windows, the inner side of joins and the like hold rows in memory. A secondary index's rows are fetched in the table's order, as by PostgreSQL's bitmap scan.
+
+The optimizer pass:
 - **WHERE on indexed columns:** equality on a leading prefix of an index's columns, then a range (`<`, `<=`, `>`, `>=`, `BETWEEN`) or an `IN` list on the next column, becomes an **Index Scan**. When several indexes fit, the planner prefers a unique index fully matched by equalities, then the most matched columns, then the primary key, because it needs no second lookup.
 - **Joins on an index's leading columns** become a **Nested Loop** whose inner side is an index lookup per outer row. This works for inner and left joins, whether the condition is in ON or in WHERE, and lookups through non-unique indexes return every match.
-- **Correlated subqueries** keyed on the outer row get the same lookups.
+- **Conditions joined by OR** on one indexed column (`t.a = o.x OR t.a = o.y`) become one lookup for each alternative.
+- **Correlated subqueries** keyed on the outer row get the same lookups. Without a usable index, `EXISTS` and `NOT EXISTS` on an equality with the outer row run once as a **hash table**, as do `IN` and `NOT IN` over a subquery that does not depend on the outer row.
+- **Conditions that do not depend on a row** (`WHERE (SELECT ...)`) are checked once, before the scan starts.
 - **Other joins:** conditions in WHERE that read only one side of an inner join are pushed down to that side, and an equality between the two sides makes the join a **hash join** (inner and left joins). Catalog queries such as psql's `\d` rely on this: they list several relations in FROM and put every condition in WHERE.
 
 UPDATE and DELETE use the same key ranges. The full WHERE condition is always rechecked, so an index plan can only narrow a scan, never change its result. `SET enable_indexscan = off` turns this off, and the test suite runs over 400 generated queries both ways to confirm the results match.
@@ -325,7 +329,7 @@ the float aggregates and seeded `random()`; `numerics.sql` covers numeric
 input, typmods, the numeric functions, the integer and numeric statistics
 aggregates and the hash functions; `aggregates.sql` covers the aggregates, their NULL, NaN and infinity rules and the input
 order ordered aggregates impose; `ruleutils.sql` covers how pg_get_expr, information_schema and psql show column defaults;
-`constraints.sql` covers CHECK and FOREIGN KEY constraints: naming, enforcement, every referential action, MATCH FULL, deferral and SET CONSTRAINTS, ALTER TABLE, DROP/TRUNCATE dependencies, psql's \d and the catalogs; `comments.sql` covers COMMENT ON and pg_description; `json.sql` covers json and jsonb: input errors, operators, functions, aggregates, set-returning functions, whole rows, subscripts, tables and views; `views.sql` covers views: creation and its errors, queries through views, dependencies and CASCADE, pg_get_viewdef in both forms over a wide range of query shapes, the catalogs, psql's \d and \dv, and `op ANY/ALL (subquery)`; `prepare_cursor.sql` covers PREPARE / EXECUTE and SQL cursors; `sequences.sql` covers sequences and their options and errors, serial and identity columns through CREATE and ALTER TABLE, OWNED BY, the catalogs and psql's \d, and a pg_dump-style restore; `copy.sql` covers COPY in both directions: formats, every option and its errors, headers, ON_ERROR, files, programs, `\copy`, transactions and the error contexts; `windows.sql` covers the window functions, every frame mode and bound, RANGE offsets over each in_range type, IGNORE NULLS, window clauses and their errors; `formatting.sql` runs the to_char/to_number
+`constraints.sql` covers CHECK and FOREIGN KEY constraints: naming, enforcement, every referential action, MATCH FULL, deferral and SET CONSTRAINTS, ALTER TABLE, DROP/TRUNCATE dependencies, psql's \d and the catalogs; `comments.sql` covers COMMENT ON and pg_description; `streaming.sql` covers reading only as many rows as needed, hashed subqueries, divisions of long numerics and the checks of WITH RECURSIVE; `json.sql` covers json and jsonb: input errors, operators, functions, aggregates, set-returning functions, whole rows, subscripts, tables and views; `views.sql` covers views: creation and its errors, queries through views, dependencies and CASCADE, pg_get_viewdef in both forms over a wide range of query shapes, the catalogs, psql's \d and \dv, and `op ANY/ALL (subquery)`; `prepare_cursor.sql` covers PREPARE / EXECUTE and SQL cursors; `sequences.sql` covers sequences and their options and errors, serial and identity columns through CREATE and ALTER TABLE, OWNED BY, the catalogs and psql's \d, and a pg_dump-style restore; `copy.sql` covers COPY in both directions: formats, every option and its errors, headers, ON_ERROR, files, programs, `\copy`, transactions and the error contexts; `windows.sql` covers the window functions, every frame mode and bound, RANGE offsets over each in_range type, IGNORE NULLS, window clauses and their errors; `formatting.sql` runs the to_char/to_number
 queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their
@@ -370,7 +374,7 @@ Not yet: `statement_timeout`, `lock_timeout` and `pg_cancel_backend()`.
 
 ## Memory limits
 
-Rows are kept in memory (there is no `work_mem` and no spilling to disk yet), so a statement that needs too much fails with `53200 out of memory` rather than having the kernel kill the server:
+Sorts, hash tables, windows, aggregates and results are kept in memory (there is no `work_mem` and no spilling to disk yet), so a statement that needs too much fails with `53200 out of memory` rather than having the kernel kill the server:
 
 - `--statement-memory MB`: what one statement may use; half of `--max-memory` by default.
 - `--max-memory MB`: what the server may use; 60% of the machine's or container's memory by default. Past it, one large statement at a time is stopped, and small ones go on. The process can grow about a third larger than this, since malloc needs more than what is counted.
@@ -389,7 +393,6 @@ The server's allocator does the counting (`memory.rs`), and `check_for_interrupt
   - set-returning functions nested inside select-list expressions, LATERAL subqueries
   - DML through views, COPY's BINARY and JSON formats; data-modifying statements in WITH, SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference)
   - record input, named composite types, and rows compared with subqueries
-  - hash joins on expressions: a join whose equality compares an expression (not a plain column) runs as a nested loop, so the 10,000 × 10,000 join of the memoize regression test times out
   - password authentication
 - **Sequences:** CACHE is stored and shown but values are handed out one at a time (as with CACHE 1), and a column can own only one sequence. `log_cnt` does not restart after a checkpoint as PostgreSQL's does.
 - **UPDATE and unique keys:** an UPDATE that changes several primary or unique keys succeeds whenever the result is unique (as the SQL standard says), while PostgreSQL checks each row as it goes and fails `UPDATE t SET id = id + 1` when the next key still exists.

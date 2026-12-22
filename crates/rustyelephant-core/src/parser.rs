@@ -1545,12 +1545,19 @@ impl<'a> Parser<'a> {
         self.expect(&Token::LParen)?;
         let mut columns = Vec::new();
         let mut column_locs = Vec::new();
+        let mut opclasses = Vec::new();
         loop {
             if self.peek() == &Token::LParen {
                 return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "expression indexes are not implemented yet"));
             }
             column_locs.push(self.loc());
             columns.push(self.ident()?);
+            // opt_qualified_name: the operator class
+            opclasses.push(if matches!(self.peek(), Token::Comma | Token::RParen) || ["asc", "desc", "nulls", "collate"].iter().any(|k| self.is_kw(k)) {
+                None
+            } else {
+                Some(self.qualified_name()?)
+            });
             let _ = self.eat_kw("asc") || self.eat_kw("desc");
             if self.eat_kw("nulls") {
                 let _ = self.eat_kw("first") || self.eat_kw("last");
@@ -1563,7 +1570,7 @@ impl<'a> Parser<'a> {
         if self.is_kw("include") || self.is_kw("where") || self.is_kw("with") {
             return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "INCLUDE, WITH and partial indexes are not implemented yet"));
         }
-        Ok(Statement::CreateIndex(CreateIndexStmt { name, table, columns, column_locs, unique, if_not_exists }))
+        Ok(Statement::CreateIndex(CreateIndexStmt { name, table, columns, column_locs, opclasses, unique, if_not_exists }))
     }
 
     /// interval field qualifier: YEAR | MONTH | DAY | HOUR | MINUTE | SECOND [TO ...]
@@ -3656,7 +3663,7 @@ fn chain_set_op(left: SelectStmt, op: SetOp, all: bool, right: SelectStmt) -> Se
     // Wrap: the new node is an empty SELECT whose set_op combines left and right.
     // We represent "left op right" by storing left as-is with set_op pointing to right,
     // but if left already has a chain, nest it to preserve associativity.
-    if left.set_op.is_none() && left.order_by.is_empty() && left.limit.is_none() && left.offset.is_none() {
+    if left.set_op.is_none() && left.with.is_none() && left.order_by.is_empty() && left.limit.is_none() && left.offset.is_none() {
         let mut l = left;
         l.set_op = Some((op, all, Box::new(right)));
         l

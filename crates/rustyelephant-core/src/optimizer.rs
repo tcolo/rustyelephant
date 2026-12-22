@@ -50,7 +50,23 @@ pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
             left_width,
             right_width,
         },
-        Plan::Filter { input, qual } => Plan::Filter { input: bx(*input, cat, s), qual: expr(qual, cat, s) },
+        Plan::Filter { input, qual } => {
+            let input = bx(*input, cat, s);
+            let qual = expr(qual, cat, s);
+            // gating quals: those that do not depend on the input's rows
+            let once = |c: &BExpr| s.index_scans && !matches!(c, BExpr::Const(_)) && !crate::analyze::reads_row(c) && !has_volatile(c);
+            let (gate, rest): (Vec<&BExpr>, Vec<&BExpr>) = conjuncts(&qual).into_iter().partition(|c| once(c));
+            let and_all = |v: Vec<&BExpr>| v.into_iter().cloned().reduce(|a, b| BExpr::And(Box::new(a), Box::new(b)));
+            match (and_all(gate), and_all(rest)) {
+                (None, _) => Plan::Filter { input, qual },
+                (Some(g), None) => return Plan::OneTimeFilter { input, qual: g },
+                (Some(g), Some(q)) => {
+                    let p = optimize(Plan::Filter { input, qual: q }, cat, s);
+                    return Plan::OneTimeFilter { input: Box::new(p), qual: g };
+                }
+            }
+        }
+        Plan::OneTimeFilter { input, qual } => Plan::OneTimeFilter { input: bx(*input, cat, s), qual: expr(qual, cat, s) },
         Plan::Agg { input, group_keys, aggs } => Plan::Agg {
             input: bx(*input, cat, s),
             group_keys: group_keys.into_iter().map(|e| expr(e, cat, s)).collect(),
@@ -111,11 +127,19 @@ pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
 }
 
 /// Optimize the plans of subqueries inside an expression.
-fn expr(e: BExpr, cat: &Catalog, s: &Settings) -> BExpr {
+pub fn expr(e: BExpr, cat: &Catalog, s: &Settings) -> BExpr {
     let r = |x: Box<BExpr>| Box::new(expr(*x, cat, s));
     match e {
         BExpr::SubLink { kind, plan, test, negated } => {
-            BExpr::SubLink { kind, plan: Box::new(optimize_query(*plan, cat, s)), test: test.map(r), negated }
+            let q = optimize_query(std::sync::Arc::unwrap_or_clone(plan), cat, s);
+            if kind == SubLinkKind::Exists
+                && s.index_scans
+                && let Some((q, keys)) = hashed_exists(&q)
+            {
+                let info = RowInfo { desc: Default::default(), nullable: false };
+                return BExpr::SubLink { kind: SubLinkKind::HashExists, plan: q.into(), test: Some(Box::new(BExpr::Row(keys, info))), negated };
+            }
+            BExpr::SubLink { kind, plan: q.into(), test: test.map(r), negated }
         }
         BExpr::Arith { op, ty, left, right } => BExpr::Arith { op, ty, left: r(left), right: r(right) },
         BExpr::Neg { ty, expr: x } => BExpr::Neg { ty, expr: r(x) },
@@ -154,6 +178,77 @@ fn expr(e: BExpr, cat: &Catalog, s: &Settings) -> BExpr {
         BExpr::Regex { expr: x, pattern, case_insensitive, negated } => BExpr::Regex { expr: r(x), pattern: r(pattern), case_insensitive, negated },
         other => other,
     }
+}
+
+/// convert_EXISTS_to_ANY(): EXISTS (SELECT ... FROM t WHERE t.a = outer.x
+/// AND ...) whose only references to the outer query are such equalities
+/// runs once, as a hash table of t.a. Returns the subquery producing the
+/// keys and the outer expressions to look up. An index lookup per outer
+/// row, if the subquery already has one, is kept.
+fn hashed_exists(q: &Query) -> Option<(Query, Vec<BExpr>)> {
+    use crate::analyze::{expr_refs_outer, plan_refs_outer};
+    let mut p = &q.plan;
+    // the select list and the order do not matter to EXISTS
+    loop {
+        p = match p {
+            Plan::Project { input, exprs } if !exprs.iter().any(|e| matches!(e, BExpr::SrfCall { .. })) => input,
+            Plan::Trim { input, .. } | Plan::Sort { input, .. } => input,
+            _ => break,
+        }
+    }
+    let Plan::Filter { input, qual } = p else { return None };
+    if plan_refs_outer(input, 0) || has_volatile(qual) {
+        return None;
+    }
+    let (mut inner, mut outer, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+    for c in conjuncts(qual) {
+        if !expr_refs_outer(c, 0) {
+            rest.push(c.clone());
+            continue;
+        }
+        let BExpr::Cmp { op: CmpOp::Eq, left, right } = c else { return None };
+        let is_inner = |e: &BExpr| !expr_refs_outer(e, 0) && e.columns_used().is_some_and(|c| !c.is_empty());
+        let is_outer = |e: &BExpr| e.columns_used().is_some_and(|c| c.is_empty()) && !has_sublink(e);
+        let (i, o) = if is_inner(left) && is_outer(right) {
+            (left, right)
+        } else if is_inner(right) && is_outer(left) {
+            (right, left)
+        } else {
+            return None;
+        };
+        inner.push((**i).clone());
+        outer.push(o.transform(&mut |e| match e {
+            BExpr::OuterColumn { levels_up: 1, index } => Some(BExpr::Column(*index)),
+            BExpr::OuterColumn { levels_up, index } => Some(BExpr::OuterColumn { levels_up: levels_up - 1, index: *index }),
+            _ => None,
+        }));
+    }
+    if inner.is_empty() {
+        return None;
+    }
+    let input = match rest.into_iter().reduce(|a, b| BExpr::And(Box::new(a), Box::new(b))) {
+        Some(qual) => Box::new(Plan::Filter { input: input.clone(), qual }),
+        None => input.clone(),
+    };
+    Some((Query { plan: Plan::Project { input, exprs: inner }, columns: vec![] }, outer))
+}
+
+fn has_sublink(e: &BExpr) -> bool {
+    let mut found = false;
+    e.transform(&mut |x| {
+        found |= matches!(x, BExpr::SubLink { .. });
+        None
+    });
+    found
+}
+
+fn has_volatile(e: &BExpr) -> bool {
+    let mut found = false;
+    e.transform(&mut |x| {
+        found |= matches!(x, BExpr::Func { func, .. } if volatile(*func)) || matches!(x, BExpr::Cat { .. });
+        None
+    });
+    found
 }
 
 /// Push conjuncts of an inner join's qual that read only one side down to
@@ -199,6 +294,17 @@ fn conjuncts(e: &BExpr) -> Vec<&BExpr> {
         BExpr::And(a, b) => {
             let mut v = conjuncts(a);
             v.extend(conjuncts(b));
+            v
+        }
+        other => vec![other],
+    }
+}
+
+fn disjuncts(e: &BExpr) -> Vec<&BExpr> {
+    match e {
+        BExpr::Or(a, b) => {
+            let mut v = disjuncts(a);
+            v.extend(disjuncts(b));
             v
         }
         other => vec![other],
@@ -398,7 +504,34 @@ fn index_join(p: Plan, cat: &Catalog) -> Plan {
                 }
             }
             if let Some((_, index, keys)) = best {
-                return Plan::IndexNestLoop { join, left, table: table.clone(), index, keys, qual, left_width, right_width };
+                return Plan::IndexNestLoop { join, left, table: table.clone(), index, keys: vec![keys], qual, left_width, right_width };
+            }
+            // a = outer.x OR a = outer.y OR ...: a lookup for each
+            for (index, cols, _) in candidate_indexes(t) {
+                let target = left_width + cols[0];
+                let keys = conds.iter().find_map(|c| {
+                    let arms = disjuncts(c);
+                    if arms.len() < 2 {
+                        return None;
+                    }
+                    arms.into_iter()
+                        .map(|arm| {
+                            conjuncts(arm).into_iter().find_map(|c| {
+                                let BExpr::Cmp { op: CmpOp::Eq, left: a, right: b } = c else { return None };
+                                if key_column(b) == Some(target) && refs_only_left(a, left_width) {
+                                    Some(vec![(**a).clone()])
+                                } else if key_column(a) == Some(target) && refs_only_left(b, left_width) {
+                                    Some(vec![(**b).clone()])
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                        .collect::<Option<Vec<_>>>()
+                });
+                if let Some(keys) = keys {
+                    return Plan::IndexNestLoop { join, left, table: table.clone(), index, keys, qual, left_width, right_width };
+                }
             }
         }
     }
@@ -471,6 +604,11 @@ fn walk(p: &Plan, d: usize, out: &mut Vec<String>) {
             // PostgreSQL shows a filter as part of the node below it
             walk(input, d, out);
             detail(out, d, "Filter: (qual)");
+        }
+        Plan::OneTimeFilter { input, .. } => {
+            line(out, d, "Result".into());
+            detail(out, d, "One-Time Filter: (qual)");
+            walk(input, d + 1, out);
         }
         Plan::Project { input, .. } | Plan::Trim { input, .. } => walk(input, d, out),
         Plan::SubqueryScan { query } => {

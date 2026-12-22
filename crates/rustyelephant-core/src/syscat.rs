@@ -625,6 +625,21 @@ fn opclass_of(ty: &DataType) -> u32 {
     BTREE_OPCLASSES.iter().find(|c| c.3 == oid).map(|c| c.0).unwrap_or(0)
 }
 
+/// ResolveOpClass(), for btree: only the default class of a type exists
+/// here, so naming it changes nothing.
+pub fn check_opclass(name: &str, ty: &DataType) -> PgResult<()> {
+    let ops = opclass_of(ty);
+    match (BTREE_OPCLASSES.iter().find(|c| c.1 == name), name) {
+        (Some(c), _) if c.0 == ops => Ok(()),
+        (None, "varchar_ops") if ops == 3126 => Ok(()),
+        (Some(_), _) | (None, "varchar_ops") => Err(PgError::new(code::DATATYPE_MISMATCH, format!("operator class \"{name}\" does not accept data type {}", ty.name()))),
+        (None, "text_pattern_ops" | "varchar_pattern_ops" | "bpchar_pattern_ops") => {
+            Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("operator class \"{name}\" is not implemented yet")))
+        }
+        _ => Err(PgError::new(code::UNDEFINED_OBJECT, format!("operator class \"{name}\" does not exist for access method \"btree\""))),
+    }
+}
+
 fn collation_of(ty: &DataType) -> u32 {
     if matches!(ty, DataType::Text | DataType::Varchar(_) | DataType::Char(_)) { COLL_DEFAULT } else { 0 }
 }

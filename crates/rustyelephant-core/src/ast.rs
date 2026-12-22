@@ -356,6 +356,8 @@ pub struct CreateIndexStmt {
     pub columns: Vec<String>,
     /// location of each key column, for error cursors
     pub column_locs: Vec<Loc>,
+    /// operator classes, where given
+    pub opclasses: Vec<Option<String>>,
     pub unique: bool,
     pub if_not_exists: bool,
 }

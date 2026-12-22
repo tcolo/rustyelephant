@@ -1231,7 +1231,7 @@ impl Ctx {
         }
         let need_paren = match kind {
             K::Quantified => true,
-            K::Exists => {
+            K::Exists | K::HashExists => {
                 self.buf.push_str("EXISTS ");
                 true
             }

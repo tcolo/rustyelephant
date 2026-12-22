@@ -603,6 +603,28 @@ impl Storage {
             .collect())
     }
 
+    /// The first `n` tuples of a tree: their visible rows, and the last
+    /// key if there may be more (see [`Storage::scan_after`]).
+    pub fn scan_first(&self, txn: &Txn, tree: TreeId, n: usize) -> PgResult<(Vec<Row>, Option<Key>)> {
+        let mut g = self.lock();
+        if !g.bt.has_tree(tree) {
+            return Err(PgError::new("XX000", format!("storage tree {tree} does not exist")));
+        }
+        let mut tuples = Vec::new();
+        g.bt.for_each_range_while(tree, &KeyRange::default(), &mut |t| {
+            tuples.push(t.clone());
+            tuples.len() < n
+        })?;
+        let more = if tuples.len() == n { tuples.last().map(|t| t.key.clone()) } else { None };
+        Ok((tuples.into_iter().filter_map(|t| g.read_version(&t, txn.oxid, txn.snapshot)).collect(), more))
+    }
+
+    /// Visible rows whose keys follow `key`.
+    pub fn scan_after(&self, txn: &Txn, tree: TreeId, key: Key) -> PgResult<Vec<Row>> {
+        let range = KeyRange { lo: Some((key, false)), hi: None };
+        Ok(self.scan_range(txn, tree, &range)?.into_iter().map(|(_, r)| r).collect())
+    }
+
     /// Rows in a key range visible to the transaction, in key order.
     pub fn scan_range(&self, txn: &Txn, tree: TreeId, range: &codec::KeyRange) -> PgResult<Vec<(Key, Row)>> {
         let mut g = self.lock();

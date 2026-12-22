@@ -257,9 +257,10 @@ impl<'a> Binder<'a> {
                 }
                 self.ctes.push(CteDef { name: c.name.clone(), columns: c.columns.clone(), query: (*c.query).clone(), recursive: w.recursive, loc: c.loc, worktable: None });
             }
+            let r = if w.recursive { crate::parse_cte::check_recursion(w) } else { Ok(()) };
             let mut inner = s.clone();
             inner.with = None;
-            let r = self.bind_select(&inner);
+            let r = r.and_then(|()| self.bind_select(&inner));
             self.ctes.truncate(base);
             return r;
         }
@@ -1768,7 +1769,7 @@ impl<'a> Binder<'a> {
     /// self-referencing CTE)
     fn bind_cte(&mut self, k: usize) -> PgResult<Query> {
         let cte = self.ctes[k].clone();
-        let self_ref = cte.recursive && stmt_references(&cte.query, &cte.name);
+        let self_ref = cte.recursive && crate::parse_cte::is_self_reference(&cte.query, &cte.name);
         let saved = if cte.recursive { Vec::new() } else { self.ctes.split_off(k) };
         let nhidden = self.hidden_ctes.len();
         self.hidden_ctes.extend(saved.iter().map(|c| c.name.clone()));
@@ -1780,18 +1781,11 @@ impl<'a> Binder<'a> {
 
     fn bind_recursive_cte(&mut self, k: usize, cte: &CteDef) -> PgResult<Query> {
         let name = &cte.name;
-        let bad_form = || {
-            PgError::new(code::INVALID_RECURSION, format!("recursive query \"{name}\" does not have the form non-recursive-term UNION [ALL] recursive-term"))
-        };
         let q = &cte.query;
-        let Some((SetOp::Union, all, rec)) = &q.set_op else { return Err(errpos(bad_form(), cte.loc.get())) };
-        if let Some(o) = q.order_by.first() {
-            return Err(errpos(PgError::new(code::FEATURE_NOT_SUPPORTED, "ORDER BY in a recursive query is not implemented"), o.expr.location()));
-        }
-        if let Some(l) = q.offset.as_ref().or(q.limit.as_ref()) {
-            let what = if q.offset.is_some() { "OFFSET" } else { "LIMIT" };
-            return Err(errpos(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("{what} in a recursive query is not implemented")), l.location()));
-        }
+        // parse_cte.rs has checked its form
+        let Some((SetOp::Union, all, rec)) = &q.set_op else {
+            return pg_err!(code::INVALID_RECURSION, "recursive query \"{name}\" does not have the form non-recursive-term UNION [ALL] recursive-term");
+        };
         let mut nonrec = q.clone();
         nonrec.set_op = None;
         self.ctes[k].worktable = Some((usize::MAX, vec![]));
@@ -1933,36 +1927,6 @@ fn find_in_entries(entries: &[RangeEntry], name: &str) -> PgResult<Option<(usize
         }
     }
     Ok(found)
-}
-
-/// Does a statement read the relation `name` (an unqualified FROM item,
-/// at any depth: subqueries, joins, sublinks, set operations)?
-fn stmt_references(s: &SelectStmt, name: &str) -> bool {
-    fn from(f: &FromItem, name: &str) -> bool {
-        match f {
-            FromItem::Table { name: n, .. } => n == name,
-            FromItem::Subquery { query, .. } => stmt_references(query, name),
-            FromItem::Join { left, right, on, .. } => from(left, name) || from(right, name) || on.as_ref().is_some_and(|e| expr(e, name)),
-            FromItem::Function { args, .. } => args.iter().any(|e| expr(e, name)),
-        }
-    }
-    fn expr(e: &Expr, name: &str) -> bool {
-        let mut found = false;
-        walk_expr(e, &mut |x| match x {
-            Expr::Exists { query, .. } | Expr::ScalarSubquery(query, _) | Expr::ArraySubquery(query, _) | Expr::InSubquery { query, .. } | Expr::AnyAllSubquery { query, .. } => {
-                found |= stmt_references(query, name)
-            }
-            _ => {}
-        });
-        found
-    }
-    s.from.iter().any(|f| from(f, name))
-        || s.targets.iter().any(|t| matches!(t, SelectItem::Expr { expr: e, .. } if expr(e, name)))
-        || s.values.iter().flatten().any(|e| expr(e, name))
-        || s.where_clause.as_ref().is_some_and(|e| expr(e, name))
-        || s.having.as_ref().is_some_and(|e| expr(e, name))
-        || s.set_op.as_ref().is_some_and(|(_, _, r)| stmt_references(r, name))
-        || s.with.as_ref().is_some_and(|w| w.ctes.iter().any(|c| stmt_references(&c.query, name)))
 }
 
 /// parser_errposition(): attach a 0-based character location as the
@@ -2623,29 +2587,56 @@ pub fn is_correlated(q: &Query) -> bool {
     plan_refs_outer(&q.plan, 0)
 }
 
-fn plan_refs_outer(p: &Plan, depth: usize) -> bool {
-    let e = |x: &BExpr| expr_refs_outer(x, depth);
+pub fn plan_refs_outer(p: &Plan, depth: usize) -> bool {
+    plan_refs(p, depth, &|up, depth| up > depth)
+}
+
+pub fn expr_refs_outer(e: &BExpr, depth: usize) -> bool {
+    expr_refs(e, depth, &|up, depth| up > depth)
+}
+
+/// Does the expression read the row it is evaluated on, itself or from a
+/// subquery inside it?
+pub fn reads_row(e: &BExpr) -> bool {
+    e.columns_used().is_none_or(|c| !c.is_empty()) && {
+        let mut found = false;
+        e.transform(&mut |x| {
+            found |= match x {
+                BExpr::Column(_) | BExpr::WindowRef(_) => true,
+                BExpr::SubLink { plan, .. } => plan_refs(&plan.plan, 1, &|up, depth| up == depth),
+                _ => false,
+            };
+            None
+        });
+        found
+    }
+}
+
+/// Does a plan have an outer reference that `hit` accepts, given its
+/// levels up and the depth of the query it is in?
+fn plan_refs(p: &Plan, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> bool {
+    let e = |x: &BExpr| expr_refs(x, depth, hit);
     match p {
         Plan::Result | Plan::SeqScan { .. } | Plan::Values { .. } => false,
         Plan::ValuesScan { rows } => rows.iter().flatten().any(e),
         // a work table changes every round: never an InitPlan
         Plan::WorkTableScan { .. } => true,
-        Plan::RecursiveUnion { nonrec, rec, .. } => plan_refs_outer(nonrec, depth) || plan_refs_outer(rec, depth),
+        Plan::RecursiveUnion { nonrec, rec, .. } => plan_refs(nonrec, depth, hit) || plan_refs(rec, depth, hit),
         Plan::FunctionScan { args, .. } => args.iter().any(e),
-        Plan::LateralFunction { left, args, qual, .. } => plan_refs_outer(left, depth) || args.iter().chain(qual).any(e),
-        Plan::SubqueryScan { query } => plan_refs_outer(&query.plan, depth + 1),
+        Plan::LateralFunction { left, args, qual, .. } => plan_refs(left, depth, hit) || args.iter().chain(qual).any(e),
+        Plan::SubqueryScan { query } => plan_refs(&query.plan, depth + 1, hit),
         Plan::NestLoop { left, right, qual, .. } => {
-            plan_refs_outer(left, depth) || plan_refs_outer(right, depth) || qual.as_ref().is_some_and(e)
+            plan_refs(left, depth, hit) || plan_refs(right, depth, hit) || qual.as_ref().is_some_and(e)
         }
-        Plan::Filter { input, qual } => plan_refs_outer(input, depth) || e(qual),
+        Plan::Filter { input, qual } | Plan::OneTimeFilter { input, qual } => plan_refs(input, depth, hit) || e(qual),
         Plan::Agg { input, group_keys, aggs } => {
-            plan_refs_outer(input, depth)
+            plan_refs(input, depth, hit)
                 || group_keys.iter().any(e)
                 || aggs.iter().any(|a| a.args.iter().any(e) || a.filter.as_ref().is_some_and(e) || a.order.iter().any(|k| e(&k.expr)))
         }
-        Plan::Project { input, exprs } => plan_refs_outer(input, depth) || exprs.iter().any(e),
+        Plan::Project { input, exprs } => plan_refs(input, depth, hit) || exprs.iter().any(e),
         Plan::WindowAgg { input, windows, funcs } => {
-            plan_refs_outer(input, depth)
+            plan_refs(input, depth, hit)
                 || windows.iter().any(|w| {
                     w.partition.iter().any(e)
                         || w.order.iter().any(|k| e(&k.expr))
@@ -2653,27 +2644,27 @@ fn plan_refs_outer(p: &Plan, depth: usize) -> bool {
                 })
                 || funcs.iter().any(|f| f.args.iter().any(e) || f.filter.as_ref().is_some_and(e))
         }
-        Plan::Unique { input, .. } | Plan::Trim { input, .. } | Plan::DistinctOn { input, .. } => plan_refs_outer(input, depth),
-        Plan::Sort { input, keys } => plan_refs_outer(input, depth) || keys.iter().any(|k| e(&k.expr)),
+        Plan::Unique { input, .. } | Plan::Trim { input, .. } | Plan::DistinctOn { input, .. } => plan_refs(input, depth, hit),
+        Plan::Sort { input, keys } => plan_refs(input, depth, hit) || keys.iter().any(|k| e(&k.expr)),
         Plan::Limit { input, limit, offset } => {
-            plan_refs_outer(input, depth) || limit.as_ref().is_some_and(e) || offset.as_ref().is_some_and(e)
+            plan_refs(input, depth, hit) || limit.as_ref().is_some_and(e) || offset.as_ref().is_some_and(e)
         }
-        Plan::SetOp { left, right, .. } => plan_refs_outer(left, depth) || plan_refs_outer(right, depth),
+        Plan::SetOp { left, right, .. } => plan_refs(left, depth, hit) || plan_refs(right, depth, hit),
         Plan::IndexScan { ranges, .. } => ranges.iter().any(|r| {
             r.prefix.iter().any(e)
                 || r.lower.as_ref().is_some_and(|(x, _)| e(x))
                 || r.upper.as_ref().is_some_and(|(x, _)| e(x))
         }),
         Plan::IndexNestLoop { left, keys, qual, .. } => {
-            plan_refs_outer(left, depth) || keys.iter().any(e) || qual.as_ref().is_some_and(e)
+            plan_refs(left, depth, hit) || keys.iter().flatten().any(e) || qual.as_ref().is_some_and(e)
         }
     }
 }
 
-fn expr_refs_outer(e: &BExpr, depth: usize) -> bool {
-    let r = |x: &BExpr| expr_refs_outer(x, depth);
+fn expr_refs(e: &BExpr, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> bool {
+    let r = |x: &BExpr| expr_refs(x, depth, hit);
     match e {
-        BExpr::OuterColumn { levels_up, .. } => *levels_up > depth,
+        BExpr::OuterColumn { levels_up, .. } => hit(*levels_up, depth),
         BExpr::Const(_) | BExpr::Param(_) | BExpr::Column(_) | BExpr::WindowRef(_) => false,
         BExpr::Context { expr, .. } => r(expr),
         BExpr::Arith { left, right, .. }
@@ -2691,7 +2682,7 @@ fn expr_refs_outer(e: &BExpr, depth: usize) -> bool {
         BExpr::Subscript { expr: left, index: right }
         | BExpr::ScalarArrayOp { left, right, .. }
         | BExpr::Regex { expr: left, pattern: right, .. } => r(left) || r(right),
-        BExpr::SubLink { plan, test, .. } => test.as_ref().is_some_and(|t| r(t)) || plan_refs_outer(&plan.plan, depth + 1),
+        BExpr::SubLink { plan, test, .. } => test.as_ref().is_some_and(|t| r(t)) || plan_refs(&plan.plan, depth + 1, hit),
     }
 }
 
@@ -2994,7 +2985,7 @@ impl Binder<'_> {
                     Some(t) => Some(Box::new(self.exec_node(*t)?.0)),
                     None => None,
                 };
-                Ok((BExpr::SubLink { kind, plan: query, test, negated: false }, ty))
+                Ok((BExpr::SubLink { kind, plan: std::sync::Arc::new(*query), test, negated: false }, ty))
             }
             Node::BoolExpr { op, args } => {
                 let mut args = args.into_iter().map(|a| Ok(self.exec_node(a)?.0)).collect::<PgResult<Vec<BExpr>>>()?;

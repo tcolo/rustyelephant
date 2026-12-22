@@ -137,7 +137,7 @@ impl BigUint {
         }
         (BigUint(r).trim(), rem as u32)
     }
-    /// Long division (schoolbook, base 1e9, quotient digit by binary search).
+    /// Long division: Knuth's algorithm D (TAOCP volume 2, 4.3.1) in base 1e9.
     fn divmod(&self, d: &Self) -> (Self, Self) {
         assert!(!d.is_zero());
         if self.cmp_mag(d) == Ordering::Less {
@@ -147,37 +147,60 @@ impl BigUint {
             let (q, r) = self.divmod_small(d.0[0]);
             return (q, BigUint::from_u128(r as u128));
         }
-        let mut q = vec![0u32; self.0.len()];
-        let mut rem = BigUint::zero();
-        for i in (0..self.0.len()).rev() {
-            // rem = rem * BASE + limb
-            let mut limbs = vec![self.0[i]];
-            limbs.extend_from_slice(&rem.0);
-            rem = BigUint(limbs).trim();
-            let (mut lo, mut hi) = (0u64, BASE - 1);
-            while lo < hi {
-                let mid = (lo + hi).div_ceil(2);
-                if d.mul_small(mid as u32).cmp_mag(&rem) != Ordering::Greater {
-                    lo = mid;
-                } else {
-                    hi = mid - 1;
+        // scale both so that the divisor's first limb is at least BASE/2;
+        // the quotient is unchanged and the remainder scales along
+        let scale = (BASE / (*d.0.last().unwrap() as u64 + 1)) as u32;
+        let v = d.mul_small(scale).0;
+        let mut u = self.mul_small(scale).0;
+        let n = v.len();
+        u.resize(self.0.len() + 1, 0);
+        let (v1, v2) = (v[n - 1] as u64, v[n - 2] as u64);
+        let m = u.len() - n;
+        let mut q = vec![0u32; m];
+        for j in (0..m).rev() {
+            // estimate the digit from the leading limbs: at most 2 too large
+            let top = u[j + n] as u64 * BASE + u[j + n - 1] as u64;
+            let (mut qh, mut rh) = (top / v1, top % v1);
+            while qh >= BASE || qh * v2 > rh * BASE + u[j + n - 2] as u64 {
+                qh -= 1;
+                rh += v1;
+                if rh >= BASE {
+                    break;
                 }
             }
-            q[i] = lo as u32;
-            if lo > 0 {
-                rem = rem.sub(&d.mul_small(lo as u32));
+            if qh == 0 {
+                continue;
             }
+            let (mut carry, mut borrow) = (0u64, 0i64);
+            for i in 0..n {
+                let p = qh * v[i] as u64 + carry;
+                carry = p / BASE;
+                let t = u[i + j] as i64 - (p % BASE) as i64 - borrow;
+                borrow = (t < 0) as i64;
+                u[i + j] = (t + borrow * BASE as i64) as u32;
+            }
+            let t = u[j + n] as i64 - carry as i64 - borrow;
+            if t < 0 {
+                // still one too large: add the divisor back
+                qh -= 1;
+                let mut c = 0u64;
+                for i in 0..n {
+                    let s = u[i + j] as u64 + v[i] as u64 + c;
+                    u[i + j] = (s % BASE) as u32;
+                    c = s / BASE;
+                }
+                u[j + n] = (t + c as i64) as u32;
+            } else {
+                u[j + n] = t as u32;
+            }
+            q[j] = qh as u32;
         }
-        (BigUint(q).trim(), rem)
+        (BigUint(q).trim(), BigUint(u).trim().divmod_small(scale).0)
     }
     pub fn pow10(n: u32) -> Self {
-        let mut r = BigUint::from_u128(1);
-        let mut n = n;
-        while n >= 9 {
-            r = r.mul_small(1_000_000_000 - 1).add(&r); // * 1e9
-            n -= 9;
-        }
-        r.mul_small(10u32.pow(n))
+        let mut l = vec![0u32; (n / 9) as usize];
+        l.push(10u32.pow(n % 9));
+        BigUint(l)
     }
     fn mul_pow10(&self, n: u32) -> Self {
         if n == 0 || self.is_zero() {
@@ -204,21 +227,8 @@ impl BigUint {
         s
     }
     fn from_decimal(s: &str) -> Self {
-        let mut r = BigUint::zero();
-        let b = s.as_bytes();
-        let mut i = 0;
-        // consume in chunks of 9 digits
-        let first = b.len() % 9;
-        if first > 0 {
-            r = BigUint::from_u128(s[..first].parse::<u128>().unwrap());
-            i = first;
-        }
-        while i < b.len() {
-            let chunk: u32 = s[i..i + 9].parse().unwrap();
-            r = r.mul_small(1_000_000_000 - 1).add(&r).add_small(chunk);
-            i += 9;
-        }
-        r
+        // 9 digits a limb, from the end
+        BigUint(s.as_bytes().rchunks(9).map(|c| c.iter().fold(0, |v, d| v * 10 + (d - b'0') as u32)).collect()).trim()
     }
 }
 
@@ -755,6 +765,33 @@ mod tests {
             let x = n(s);
             let (w, sign, ds, d) = x.to_nbase();
             assert_eq!(Numeric::from_nbase(w, sign, ds, &d).unwrap().to_string(), x.to_string(), "{s}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod div_tests {
+    use super::BigUint;
+
+    /// q * d + r == n and r < d, over limbs chosen to hit the corrections
+    /// of algorithm D (digits 0, 1, BASE/2 and BASE-1)
+    #[test]
+    fn divmod_is_exact() {
+        let limbs = [0u32, 1, 499_999_999, 500_000_000, 999_999_998, 999_999_999, 123_456_789];
+        let mut seed = 42u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..200_000 {
+            let mut big = |len: usize| BigUint((0..len).map(|_| limbs[next(limbs.len())]).collect()).trim();
+            let (n, d) = (big(8), big(4));
+            if d.is_zero() {
+                continue;
+            }
+            let (q, r) = n.divmod(&d);
+            assert!(r.cmp_mag(&d).is_lt());
+            assert_eq!(q.mul(&d).add(&r), n);
         }
     }
 }

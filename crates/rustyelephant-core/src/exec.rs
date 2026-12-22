@@ -1,6 +1,9 @@
 //! Executor: evaluates plans (src/backend/executor/node*.c) and expressions
-//! (execExprInterp.c). Plans are fully materialized for now; a pull-based
-//! iterator model can replace this without changing the plan shape.
+//! (execExprInterp.c). Rows are pushed: a node calls its consumer's sink for
+//! each row it produces, and the sink's answer says whether it wants more.
+//! So LIMIT, EXISTS and scalar subqueries read only as much as they need,
+//! and only nodes that must (Sort, WindowAgg, the inner side of a join, ...)
+//! hold their input in memory.
 
 use crate::analyze::{SessionInfo, is_correlated};
 use crate::ast::SetOp;
@@ -14,10 +17,18 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Where scans get their rows: the storage engine under a transaction snapshot.
 pub trait RowSource {
     fn scan(&self, table: &str) -> PgResult<Vec<Row>>;
+    /// the first rows of a table, and where to go on with `scan_after`
+    fn scan_first(&self, table: &str, _n: usize) -> PgResult<(Vec<Row>, Option<Vec<Datum>>)> {
+        Ok((self.scan(table)?, None))
+    }
+    fn scan_after(&self, _table: &str, _key: Vec<Datum>) -> PgResult<Vec<Row>> {
+        Ok(vec![])
+    }
     /// rows found through an index (primary key or secondary) whose key
     /// falls in the range, in index order
     fn index_scan(&self, table: &str, index: &str, range: &KeyRange) -> PgResult<Vec<Row>>;
@@ -68,20 +79,27 @@ pub fn eval_range(r: &KeyRangeExpr, ctx: &ExecCtx, outer: Option<&Outer>) -> PgR
     Ok(Some(KeyRange { lo, hi }))
 }
 
+/// Subquery results by the address of the plan. An entry holds on to its
+/// plan: an expression may be freed while the context lives (the rows of
+/// INSERT ... VALUES are bound one by one), and its address used again.
+type SubplanCache<T> = HashMap<usize, (Arc<Query>, Rc<T>)>;
+
 pub struct ExecCtx<'a> {
     pub catalog: &'a Catalog,
     pub rows: &'a dyn RowSource,
     pub params: &'a [Datum],
     pub session: &'a SessionInfo,
-    /// results of uncorrelated subqueries (InitPlans), keyed by plan address
-    cache: RefCell<HashMap<usize, Rc<Vec<Row>>>>,
+    /// results of uncorrelated subqueries (InitPlans)
+    cache: RefCell<SubplanCache<Vec<Row>>>,
+    /// hashed subplans: the rows without NULLs, and whether any had one
+    hashed: RefCell<SubplanCache<(BTreeSet<Key>, bool)>>,
     /// the work tables of running recursive unions
     worktables: RefCell<HashMap<usize, Rc<Vec<Row>>>>,
 }
 
 impl<'a> ExecCtx<'a> {
     pub fn new(catalog: &'a Catalog, rows: &'a dyn RowSource, params: &'a [Datum], session: &'a SessionInfo) -> Self {
-        ExecCtx { catalog, rows, params, session, cache: RefCell::new(HashMap::new()), worktables: RefCell::new(HashMap::new()) }
+        ExecCtx { catalog, rows, params, session, cache: RefCell::new(HashMap::new()), hashed: RefCell::new(HashMap::new()), worktables: RefCell::new(HashMap::new()) }
     }
 }
 
@@ -123,37 +141,113 @@ pub fn exec_query(q: &Query, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<V
 }
 
 pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec<Row>> {
+    match p {
+        // no row by row copy for the rows of a whole table
+        Plan::SeqScan { table } => return ctx.rows.scan(table),
+        Plan::Values { rows } => return Ok(rows.clone()),
+        _ => {}
+    }
+    let mut out = Vec::new();
+    run(p, ctx, outer, &mut |r| {
+        out.push(r);
+        Ok(true)
+    })?;
+    Ok(out)
+}
+
+/// Where a node's rows go. The answer is whether more rows are wanted.
+type Sink<'s> = dyn FnMut(Row) -> PgResult<bool> + 's;
+
+fn push_all(rows: impl IntoIterator<Item = Row>, sink: &mut Sink) -> PgResult<bool> {
+    for r in rows {
+        if !sink(r)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn is_true(qual: Option<&BExpr>, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<bool> {
+    match qual {
+        None => Ok(true),
+        Some(q) => Ok(eval(q, row, ctx, outer)? == Datum::Bool(true)),
+    }
+}
+
+/// `row` with `n` NULLs after it (an outer join's row without a match)
+fn null_extend(mut row: Row, n: usize) -> Row {
+    row.extend(std::iter::repeat_n(Datum::Null, n));
+    row
+}
+
+/// ExecRecursiveUnion(). The rows go out as they are found.
+fn recursive_union(id: usize, all: bool, nonrec: &Plan, rec: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> PgResult<bool> {
+    let mut seen = BTreeSet::new();
+    let mut work = Vec::new();
+    let mut term = nonrec;
+    loop {
+        let more = run(term, ctx, outer, &mut |r| {
+            crate::interrupt::check_for_interrupts()?;
+            if all || seen.insert(Key(r.clone())) {
+                work.push(r.clone());
+                return sink(r);
+            }
+            Ok(true)
+        })?;
+        if !more {
+            return Ok(false);
+        }
+        if work.is_empty() {
+            return Ok(true);
+        }
+        ctx.worktables.borrow_mut().insert(id, Rc::new(std::mem::take(&mut work)));
+        term = rec;
+    }
+}
+
+/// A LIMIT or OFFSET value (recompute_limits); None for NULL
+fn limit_value(e: &Option<BExpr>, state: &'static str, what: &str, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Option<usize>> {
+    let Some(e) = e else { return Ok(None) };
+    match eval(e, &vec![], ctx, outer)? {
+        Datum::Null => Ok(None),
+        d => match d.as_i64().unwrap_or(0) {
+            v if v < 0 => Err(PgError::new(state, format!("{what} must not be negative"))),
+            v => Ok(Some(v as usize)),
+        },
+    }
+}
+
+/// Run a plan, sending its rows to `sink`. False if the sink wanted no more.
+fn run(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> PgResult<bool> {
     crate::stack::check_stack_depth()?;
     match p {
-        Plan::Result => Ok(vec![vec![]]),
-        Plan::Values { rows } => Ok(rows.clone()),
+        Plan::Result => sink(vec![]),
+        Plan::Values { rows } => push_all(rows.iter().cloned(), sink),
         Plan::ValuesScan { rows } => {
             let none: Row = vec![];
-            rows.iter().map(|r| r.iter().map(|e| eval(e, &none, ctx, outer)).collect()).collect()
+            for r in rows {
+                let row = r.iter().map(|e| eval(e, &none, ctx, outer)).collect::<PgResult<Row>>()?;
+                if !sink(row)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         }
-        Plan::WorkTableScan { id } => Ok(ctx.worktables.borrow().get(id).map(|r| (**r).clone()).unwrap_or_default()),
+        Plan::WorkTableScan { id } => {
+            let rows = ctx.worktables.borrow().get(id).cloned();
+            push_all(rows.iter().flat_map(|r| r.iter().cloned()), sink)
+        }
         Plan::RecursiveUnion { id, all, nonrec, rec } => {
-            // ExecRecursiveUnion()
-            let mut seen = BTreeSet::new();
-            let mut out = Vec::new();
-            let mut work = Vec::new();
-            for r in exec_plan(nonrec, ctx, outer)? {
-                if *all || seen.insert(Key(r.clone())) {
-                    out.push(r.clone());
-                    work.push(r);
-                }
-            }
-            while !work.is_empty() {
-                ctx.worktables.borrow_mut().insert(*id, Rc::new(std::mem::take(&mut work)));
-                for r in exec_plan(rec, ctx, outer)? {
-                    if *all || seen.insert(Key(r.clone())) {
-                        out.push(r.clone());
-                        work.push(r);
-                    }
-                }
-            }
-            ctx.worktables.borrow_mut().remove(id);
-            Ok(out)
+            // the same WITH query may be running further up, waiting for
+            // the consumer of its row: leave its work table as it was
+            let saved = ctx.worktables.borrow_mut().remove(id);
+            let r = recursive_union(*id, *all, nonrec, rec, ctx, outer, sink);
+            let mut w = ctx.worktables.borrow_mut();
+            match saved {
+                Some(s) => w.insert(*id, s),
+                None => w.remove(id),
+            };
+            r
         }
         Plan::FunctionScan { func, args, ordinality } => {
             let empty: Row = vec![];
@@ -162,49 +256,50 @@ pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec
                 vals.push(eval(a, &empty, ctx, outer)?);
             }
             let out = srf_eval(*func, &vals, ctx)?;
-            Ok(out
-                .into_iter()
-                .enumerate()
-                .map(|(i, d)| {
+            push_all(
+                out.into_iter().enumerate().map(|(i, d)| {
                     let mut row = srf_row(*func, d);
                     if *ordinality {
                         row.push(Datum::Int8(i as i64 + 1));
                     }
                     row
-                })
-                .collect())
+                }),
+                sink,
+            )
         }
-        Plan::LateralFunction { left, func, args, ordinality, qual, outer: left_join, width } => {
-            let mut out = Vec::new();
-            for lr in exec_plan(left, ctx, outer)? {
-                let mut vals = Vec::with_capacity(args.len());
-                for a in args {
-                    vals.push(eval(a, &lr, ctx, outer)?);
+        Plan::LateralFunction { left, func, args, ordinality, qual, outer: left_join, width } => run(left, ctx, outer, &mut |lr| {
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(eval(a, &lr, ctx, outer)?);
+            }
+            let mut matched = false;
+            for (i, d) in srf_eval(*func, &vals, ctx)?.into_iter().enumerate() {
+                crate::interrupt::check_for_interrupts()?;
+                let mut row = lr.clone();
+                row.extend(srf_row(*func, d));
+                if *ordinality {
+                    row.push(Datum::Int8(i as i64 + 1));
                 }
-                let before = out.len();
-                for (i, d) in srf_eval(*func, &vals, ctx)?.into_iter().enumerate() {
-                    crate::interrupt::check_for_interrupts()?;
-                    let mut row = lr.clone();
-                    row.extend(srf_row(*func, d));
-                    if *ordinality {
-                        row.push(Datum::Int8(i as i64 + 1));
+                if is_true(qual.as_ref(), &row, ctx, outer)? {
+                    matched = true;
+                    if !sink(row)? {
+                        return Ok(false);
                     }
-                    if let Some(q) = qual
-                        && eval(q, &row, ctx, outer)? != Datum::Bool(true)
-                    {
-                        continue;
-                    }
-                    out.push(row);
-                }
-                if *left_join && out.len() == before {
-                    let mut row = lr;
-                    row.extend(std::iter::repeat_n(Datum::Null, *width));
-                    out.push(row);
                 }
             }
-            Ok(out)
+            if *left_join && !matched { sink(null_extend(lr, *width)) } else { Ok(true) }
+        }),
+        Plan::SeqScan { table } => {
+            // a few rows first: often enough for LIMIT or EXISTS
+            let (rows, next) = ctx.rows.scan_first(table, 100)?;
+            if !push_all(rows, sink)? {
+                return Ok(false);
+            }
+            match next {
+                Some(k) => push_all(ctx.rows.scan_after(table, k)?, sink),
+                None => Ok(true),
+            }
         }
-        Plan::SeqScan { table } => ctx.rows.scan(table),
         Plan::IndexScan { table, index, ranges } => {
             let mut evaluated = Vec::new();
             for r in ranges {
@@ -220,181 +315,167 @@ pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec
                 });
                 evaluated.dedup();
             }
-            let mut out = Vec::new();
             for kr in &evaluated {
-                out.extend(ctx.rows.index_scan(table, index, kr)?);
+                if !push_all(ctx.rows.index_scan(table, index, kr)?, sink)? {
+                    return Ok(false);
+                }
             }
-            Ok(out)
+            Ok(true)
         }
-        Plan::IndexNestLoop { join, left, table, index, keys, qual, right_width, .. } => {
-            let l = exec_plan(left, ctx, outer)?;
-            let mut out = Vec::new();
-            for lr in &l {
-                let mut key = Vec::with_capacity(keys.len());
-                let mut null = false;
-                for k in keys {
-                    let d = eval(k, lr, ctx, outer)?;
-                    null |= d.is_null();
+        Plan::IndexNestLoop { join, left, table, index, keys, qual, right_width, .. } => run(left, ctx, outer, &mut |lr| {
+            let mut matched = false;
+            let mut lookups: Vec<Key> = Vec::with_capacity(keys.len());
+            'alternatives: for alt in keys {
+                let mut key = Vec::with_capacity(alt.len());
+                for k in alt {
+                    let d = eval(k, &lr, ctx, outer)?;
+                    if d.is_null() {
+                        continue 'alternatives;
+                    }
                     key.push(d);
                 }
-                let mut matched = false;
-                if !null {
-                    let range = KeyRange { lo: Some((key.clone(), true)), hi: Some((key, true)) };
-                    for rr in ctx.rows.index_scan(table, index, &range)? {
-                        let mut row = lr.clone();
-                        row.extend(rr);
-                        let ok = match qual {
-                            None => true,
-                            Some(q) => eval(q, &row, ctx, outer)? == Datum::Bool(true),
-                        };
-                        if ok {
-                            matched = true;
-                            out.push(row);
+                let key = Key(key);
+                if !lookups.contains(&key) {
+                    lookups.push(key);
+                }
+            }
+            for Key(key) in lookups {
+                let range = KeyRange { lo: Some((key.clone(), true)), hi: Some((key, true)) };
+                for rr in ctx.rows.index_scan(table, index, &range)? {
+                    let mut row = lr.clone();
+                    row.extend(rr);
+                    if is_true(qual.as_ref(), &row, ctx, outer)? {
+                        matched = true;
+                        if !sink(row)? {
+                            return Ok(false);
                         }
                     }
                 }
-                if !matched && *join == JoinType::Left {
-                    let mut row = lr.clone();
-                    row.extend(std::iter::repeat_n(Datum::Null, *right_width));
-                    out.push(row);
-                }
             }
-            Ok(out)
-        }
+            if !matched && *join == JoinType::Left { sink(null_extend(lr, *right_width)) } else { Ok(true) }
+        }),
         Plan::SubqueryScan { query } => {
             // the enclosing query is a level of its own for references
             // further out; its columns are not visible (there is no LATERAL)
             let none: Row = vec![];
-            exec_query(query, ctx, Some(&Outer { row: &none, parent: outer }))
+            run(&query.plan, ctx, Some(&Outer { row: &none, parent: outer }), sink)
         }
-        Plan::Filter { input, qual } => {
-            let rows = exec_plan(input, ctx, outer)?;
-            let mut out = Vec::with_capacity(rows.len());
-            for r in rows {
-                if eval(qual, &r, ctx, outer)? == Datum::Bool(true) {
-                    out.push(r);
-                }
-            }
-            Ok(out)
+        Plan::Filter { input, qual } => run(input, ctx, outer, &mut |r| if is_true(Some(qual), &r, ctx, outer)? { sink(r) } else { Ok(true) }),
+        Plan::OneTimeFilter { input, qual } => {
+            if is_true(Some(qual), &vec![], ctx, outer)? { run(input, ctx, outer, sink) } else { Ok(true) }
         }
         Plan::NestLoop { join, left, right, qual, left_width, right_width } => {
-            let l = exec_plan(left, ctx, outer)?;
-            let r = exec_plan(right, ctx, outer)?;
-            if matches!(join, JoinType::Inner | JoinType::Left) {
-                if let Some(q) = qual {
-                    if let Some(keys) = hash_keys(q, *left_width) {
-                        return hash_join(*join, &l, &r, q, &keys, *right_width, ctx, outer);
-                    }
-                }
+            if matches!(join, JoinType::Inner | JoinType::Left)
+                && let Some(q) = qual
+                && let Some(keys) = hash_keys(q, *left_width)
+            {
+                return hash_join(*join, left, right, q, &keys, *right_width, ctx, outer, sink);
             }
-            let mut out = Vec::new();
-            let mut right_matched = vec![false; r.len()];
-            for lr in &l {
+            // the right side runs when the left one has a row
+            let mut inner: Option<(Vec<Row>, Vec<bool>)> = None;
+            let load = || -> PgResult<(Vec<Row>, Vec<bool>)> {
+                let r = exec_plan(right, ctx, outer)?;
+                let n = r.len();
+                Ok((r, vec![false; n]))
+            };
+            let more = run(left, ctx, outer, &mut |lr| {
+                if inner.is_none() {
+                    inner = Some(load()?);
+                }
+                let (r, right_matched) = inner.as_mut().expect("just loaded");
                 let mut matched = false;
                 for (ri, rr) in r.iter().enumerate() {
                     crate::interrupt::check_for_interrupts()?;
-                    let mut row = lr.clone();
-                    row.extend(rr.iter().cloned());
-                    let ok = match qual {
-                        None => true,
-                        Some(q) => eval(q, &row, ctx, outer)? == Datum::Bool(true),
-                    };
-                    if ok {
+                    let mut row = Vec::with_capacity(lr.len() + rr.len());
+                    row.extend_from_slice(&lr);
+                    row.extend_from_slice(rr);
+                    if is_true(qual.as_ref(), &row, ctx, outer)? {
                         matched = true;
                         right_matched[ri] = true;
-                        out.push(row);
+                        if !sink(row)? {
+                            return Ok(false);
+                        }
                     }
                 }
-                if !matched && matches!(join, JoinType::Left | JoinType::Full) {
-                    let mut row = lr.clone();
-                    row.extend(std::iter::repeat_n(Datum::Null, *right_width));
-                    out.push(row);
-                }
+                if !matched && matches!(join, JoinType::Left | JoinType::Full) { sink(null_extend(lr, *right_width)) } else { Ok(true) }
+            })?;
+            if !more {
+                return Ok(false);
             }
             if matches!(join, JoinType::Right | JoinType::Full) {
-                for (ri, rr) in r.iter().enumerate() {
-                    if !right_matched[ri] {
-                        let mut row = vec![Datum::Null; *left_width];
-                        row.extend(rr.iter().cloned());
-                        out.push(row);
+                let (r, right_matched) = match inner {
+                    Some(i) => i,
+                    None => load()?,
+                };
+                for (rr, _) in r.into_iter().zip(right_matched).filter(|(_, m)| !m) {
+                    let mut row = vec![Datum::Null; *left_width];
+                    row.extend(rr);
+                    if !sink(row)? {
+                        return Ok(false);
                     }
                 }
             }
-            Ok(out)
+            Ok(true)
         }
-        Plan::Agg { input, group_keys, aggs } => {
-            let rows = exec_plan(input, ctx, outer)?;
-            exec_agg(rows, group_keys, aggs, ctx, outer)
-        }
+        Plan::Agg { input, group_keys, aggs } => push_all(exec_agg(input, group_keys, aggs, ctx, outer)?, sink),
         Plan::WindowAgg { input, windows, funcs } => {
             let rows = exec_plan(input, ctx, outer)?;
-            crate::node_window::exec_window_agg(rows, windows, funcs, ctx, outer)
+            push_all(crate::node_window::exec_window_agg(rows, windows, funcs, ctx, outer)?, sink)
         }
-        Plan::Project { input, exprs } if exprs.iter().any(|e| matches!(e, BExpr::SrfCall { .. })) => {
+        Plan::Project { input, exprs } if exprs.iter().any(|e| matches!(e, BExpr::SrfCall { .. })) => run(input, ctx, outer, &mut |r| {
             // ProjectSet: set-returning functions run in lockstep; shorter
             // results are padded with NULLs
-            let rows = exec_plan(input, ctx, outer)?;
-            let mut out = Vec::new();
-            for r in rows {
-                let mut cols: Vec<Result<Datum, Vec<Datum>>> = Vec::with_capacity(exprs.len());
-                for e in exprs {
-                    cols.push(match e {
-                        BExpr::SrfCall { func, args } => {
-                            let mut vals = Vec::with_capacity(args.len());
-                            for a in args {
-                                vals.push(eval(a, &r, ctx, outer)?);
-                            }
-                            Err(srf_eval(*func, &vals, ctx)?)
+            let mut cols: Vec<Result<Datum, Vec<Datum>>> = Vec::with_capacity(exprs.len());
+            for e in exprs {
+                cols.push(match e {
+                    BExpr::SrfCall { func, args } => {
+                        let mut vals = Vec::with_capacity(args.len());
+                        for a in args {
+                            vals.push(eval(a, &r, ctx, outer)?);
                         }
-                        other => Ok(eval(other, &r, ctx, outer)?),
-                    });
-                }
-                let n = cols.iter().filter_map(|c| c.as_ref().err().map(|v| v.len())).max().unwrap_or(0);
-                for i in 0..n {
-                    out.push(
-                        cols.iter()
-                            .map(|c| match c {
-                                Ok(d) => d.clone(),
-                                Err(v) => v.get(i).cloned().unwrap_or(Datum::Null),
-                            })
-                            .collect(),
-                    );
-                }
+                        Err(srf_eval(*func, &vals, ctx)?)
+                    }
+                    other => Ok(eval(other, &r, ctx, outer)?),
+                });
             }
-            Ok(out)
-        }
-        Plan::Project { input, exprs } => {
-            let rows = exec_plan(input, ctx, outer)?;
-            let mut out = Vec::with_capacity(rows.len());
-            for r in rows {
-                let mut o = Vec::with_capacity(exprs.len());
-                for e in exprs {
-                    o.push(eval(e, &r, ctx, outer)?);
-                }
-                out.push(o);
+            let n = cols.iter().filter_map(|c| c.as_ref().err().map(|v| v.len())).max().unwrap_or(0);
+            push_all(
+                (0..n).map(|i| {
+                    cols.iter()
+                        .map(|c| match c {
+                            Ok(d) => d.clone(),
+                            Err(v) => v.get(i).cloned().unwrap_or(Datum::Null),
+                        })
+                        .collect()
+                }),
+                sink,
+            )
+        }),
+        Plan::Project { input, exprs } => run(input, ctx, outer, &mut |r| {
+            let mut o = Vec::with_capacity(exprs.len());
+            for e in exprs {
+                o.push(eval(e, &r, ctx, outer)?);
             }
-            Ok(out)
-        }
+            sink(o)
+        }),
         Plan::DistinctOn { input, keys } => {
-            let rows = exec_plan(input, ctx, outer)?;
             let mut seen = BTreeSet::new();
-            Ok(rows.into_iter().filter(|r| seen.insert(Key(keys.iter().map(|&k| r[k].clone()).collect()))).collect())
+            run(input, ctx, outer, &mut |r| if seen.insert(Key(keys.iter().map(|&k| r[k].clone()).collect())) { sink(r) } else { Ok(true) })
         }
         Plan::Unique { input, width } => {
-            let rows = exec_plan(input, ctx, outer)?;
             let mut seen = BTreeSet::new();
-            Ok(rows.into_iter().filter(|r| seen.insert(Key(r[..*width].to_vec()))).collect())
+            run(input, ctx, outer, &mut |r| if seen.insert(Key(r[..*width].to_vec())) { sink(r) } else { Ok(true) })
         }
         Plan::Sort { input, keys } => {
-            let rows = exec_plan(input, ctx, outer)?;
-            let mut keyed = Vec::with_capacity(rows.len());
-            for r in rows {
+            let mut keyed = Vec::new();
+            run(input, ctx, outer, &mut |r| {
                 let mut k = Vec::with_capacity(keys.len());
                 for key in keys {
                     k.push(eval(&key.expr, &r, ctx, outer)?);
                 }
                 keyed.push((k, r));
-            }
+                Ok(true)
+            })?;
             keyed.sort_by(|(a, _), (b, _)| {
                 for (i, key) in keys.iter().enumerate() {
                     let c = sort_cmp(&a[i], &b[i], key.desc, key.nulls_first);
@@ -404,106 +485,74 @@ pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec
                 }
                 Ordering::Equal
             });
-            Ok(keyed.into_iter().map(|(_, r)| r).collect())
+            push_all(keyed.into_iter().map(|(_, r)| r), sink)
         }
         Plan::Limit { input, limit, offset } => {
-            let empty = vec![];
-            let lim = match limit {
-                Some(e) => match eval(e, &empty, ctx, outer)? {
-                    Datum::Null => None,
-                    d => {
-                        let v = d.as_i64().unwrap_or(0);
-                        if v < 0 {
-                            return pg_err!(code::INVALID_ROW_COUNT, "LIMIT must not be negative");
-                        }
-                        Some(v as usize)
-                    }
-                },
-                None => None,
-            };
-            let off = match offset {
-                Some(e) => match eval(e, &empty, ctx, outer)? {
-                    Datum::Null => 0,
-                    d => {
-                        let v = d.as_i64().unwrap_or(0);
-                        if v < 0 {
-                            return pg_err!("2201X", "OFFSET must not be negative");
-                        }
-                        v as usize
-                    }
-                },
-                None => 0,
-            };
-            let rows = exec_plan(input, ctx, outer)?;
-            let it = rows.into_iter().skip(off);
-            Ok(match lim {
-                Some(n) => it.take(n).collect(),
-                None => it.collect(),
-            })
+            let mut skip = limit_value(offset, "2201X", "OFFSET", ctx, outer)?.unwrap_or(0);
+            let mut left = limit_value(limit, code::INVALID_ROW_COUNT, "LIMIT", ctx, outer)?;
+            if left == Some(0) {
+                return Ok(true);
+            }
+            let mut stopped = false;
+            run(input, ctx, outer, &mut |r| {
+                if skip > 0 {
+                    skip -= 1;
+                    return Ok(true);
+                }
+                stopped = !sink(r)?;
+                if let Some(n) = &mut left {
+                    *n -= 1;
+                }
+                Ok(!stopped && left != Some(0))
+            })?;
+            Ok(!stopped)
         }
-        Plan::Trim { input, width } => {
-            let rows = exec_plan(input, ctx, outer)?;
-            Ok(rows.into_iter().map(|mut r| {
-                r.truncate(*width);
-                r
-            }).collect())
+        Plan::Trim { input, width } => run(input, ctx, outer, &mut |mut r| {
+            r.truncate(*width);
+            sink(r)
+        }),
+        Plan::SetOp { op: SetOp::Union, all, left, right } => {
+            let mut seen = BTreeSet::new();
+            for side in [left, right] {
+                if !run(side, ctx, outer, &mut |r| if *all || seen.insert(Key(r.clone())) { sink(r) } else { Ok(true) })? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         }
         Plan::SetOp { op, all, left, right } => {
             let l = exec_plan(left, ctx, outer)?;
             let r = exec_plan(right, ctx, outer)?;
-            Ok(set_op(*op, *all, l, r))
+            push_all(set_op(*op, *all, l, r), sink)
         }
     }
 }
 
+/// INTERSECT and EXCEPT
 fn set_op(op: SetOp, all: bool, l: Vec<Row>, r: Vec<Row>) -> Vec<Row> {
-    match (op, all) {
-        (SetOp::Union, true) => {
-            let mut l = l;
-            l.extend(r);
-            l
-        }
-        (SetOp::Union, false) => {
-            let mut seen = BTreeSet::new();
-            l.into_iter().chain(r).filter(|x| seen.insert(Key(x.clone()))).collect()
-        }
-        (SetOp::Intersect | SetOp::Except, _) => {
-            let mut counts: BTreeMap<Key, usize> = BTreeMap::new();
-            for x in r {
-                *counts.entry(Key(x)).or_default() += 1;
+    let mut counts: BTreeMap<Key, usize> = BTreeMap::new();
+    for x in r {
+        *counts.entry(Key(x)).or_default() += 1;
+    }
+    let intersect = op == SetOp::Intersect;
+    let mut emitted = BTreeSet::new();
+    let mut out = Vec::new();
+    for x in l {
+        let k = Key(x.clone());
+        let c = counts.get(&k).copied().unwrap_or(0);
+        let keep = if all {
+            if c > 0 {
+                *counts.get_mut(&k).unwrap() -= 1;
             }
-            let mut out = Vec::new();
-            let mut emitted = BTreeSet::new();
-            for x in l {
-                let k = Key(x.clone());
-                let c = counts.get(&k).copied().unwrap_or(0);
-                match op {
-                    SetOp::Intersect => {
-                        if c > 0 {
-                            if all {
-                                *counts.get_mut(&k).unwrap() -= 1;
-                                out.push(x);
-                            } else if emitted.insert(k) {
-                                out.push(x);
-                            }
-                        }
-                    }
-                    _ => {
-                        if all {
-                            if c > 0 {
-                                *counts.get_mut(&k).unwrap() -= 1;
-                            } else {
-                                out.push(x);
-                            }
-                        } else if c == 0 && emitted.insert(k) {
-                            out.push(x);
-                        }
-                    }
-                }
-            }
-            out
+            (c > 0) == intersect
+        } else {
+            (c > 0) == intersect && emitted.insert(k)
+        };
+        if keep {
+            out.push(x);
         }
     }
+    out
 }
 
 pub fn sort_cmp(a: &Datum, b: &Datum, desc: bool, nulls_first: bool) -> Ordering {
@@ -625,7 +674,7 @@ fn presorted_aggregates<'a>(keys: &'a [BExpr], aggs: &'a [AggSpec]) -> (Vec<Path
     (best, presorted)
 }
 
-fn exec_agg(mut rows: Vec<Row>, keys: &[BExpr], aggs: &[AggSpec], ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec<Row>> {
+fn exec_agg(input: &Plan, keys: &[BExpr], aggs: &[AggSpec], ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec<Row>> {
     use crate::node_agg as na;
     struct Group {
         states: Vec<na::PerGroup>,
@@ -636,16 +685,18 @@ fn exec_agg(mut rows: Vec<Row>, keys: &[BExpr], aggs: &[AggSpec], ctx: &ExecCtx,
         pending: Vec<Vec<(Vec<Datum>, Vec<Datum>)>>,
     }
     let (sort, presorted) = presorted_aggregates(keys, aggs);
+    let mut sorted = Vec::new();
     if !sort.is_empty() {
         // the Sort below the Agg node
-        let mut keyed = Vec::with_capacity(rows.len());
-        for r in rows {
+        let mut keyed = Vec::new();
+        run(input, ctx, outer, &mut |r| {
             let mut k = Vec::with_capacity(sort.len());
             for p in &sort {
                 k.push(eval(p.expr, &r, ctx, outer)?);
             }
             keyed.push((k, r));
-        }
+            Ok(true)
+        })?;
         keyed.sort_by(|x, y| {
             for (n, p) in sort.iter().enumerate() {
                 let c = sort_cmp(&x.0[n], &y.0[n], p.desc, p.nulls_first);
@@ -655,7 +706,7 @@ fn exec_agg(mut rows: Vec<Row>, keys: &[BExpr], aggs: &[AggSpec], ctx: &ExecCtx,
             }
             Ordering::Equal
         });
-        rows = keyed.into_iter().map(|(_, r)| r).collect();
+        sorted = keyed.into_iter().map(|(_, r)| r).collect();
     }
     let new_group = || Group {
         states: aggs.iter().map(|a| na::initialize(&a.def)).collect(),
@@ -664,7 +715,8 @@ fn exec_agg(mut rows: Vec<Row>, keys: &[BExpr], aggs: &[AggSpec], ctx: &ExecCtx,
     };
     let same = |a: &[Datum], b: &[Datum]| a.iter().zip(b).all(|(x, y)| (x.is_null() && y.is_null()) || (!x.is_null() && !y.is_null() && compare_datums(x, y) == Ordering::Equal));
     let mut groups: BTreeMap<Key, Group> = BTreeMap::new();
-    for r in &rows {
+    let mut advance = |r: Row| -> PgResult<bool> {
+        let r = &r;
         let mut k = Vec::with_capacity(keys.len());
         for e in keys {
             k.push(eval(e, r, ctx, outer)?);
@@ -703,6 +755,12 @@ fn exec_agg(mut rows: Vec<Row>, keys: &[BExpr], aggs: &[AggSpec], ctx: &ExecCtx,
             };
             g.pending[i].push((sort_vals, args));
         }
+        Ok(true)
+    };
+    if sort.is_empty() {
+        run(input, ctx, outer, &mut advance)?;
+    } else {
+        push_all(sorted, &mut advance)?;
     }
     // plain aggregation over an empty input still yields one row
     if keys.is_empty() && groups.is_empty() {
@@ -1014,11 +1072,42 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
             }
             crate::funcs::call(*func, vals, ty, ctx.session)
         }
+        BExpr::SubLink { kind: SubLinkKind::HashExists, plan, test, negated } => {
+            let Some(BExpr::Row(keys, _)) = test.as_deref() else { unreachable!("hashed EXISTS without keys") };
+            let mut k = Vec::with_capacity(keys.len());
+            for e in keys {
+                k.push(eval(e, row, ctx, outer)?);
+            }
+            let found = !k.iter().any(|d| d.is_null()) && hashed_sublink(plan, row, ctx, outer)?.0.contains(&Key(k));
+            Ok(Datum::Bool(found != *negated))
+        }
+        BExpr::SubLink { kind: SubLinkKind::Any, plan, test, negated } if !is_correlated(plan) => {
+            let v = eval(test.as_ref().unwrap(), row, ctx, outer)?;
+            let h = hashed_sublink(plan, row, ctx, outer)?;
+            Ok(if h.0.is_empty() && !h.1 {
+                Datum::Bool(*negated)
+            } else if v.is_null() {
+                Datum::Null
+            } else if h.0.contains(&Key(vec![v])) {
+                Datum::Bool(!*negated)
+            } else if h.1 {
+                Datum::Null
+            } else {
+                Datum::Bool(*negated)
+            })
+        }
         BExpr::SubLink { kind, plan, test, negated } => {
-            let rows = run_sublink(plan, row, ctx, outer)?;
+            // EXISTS needs one row, a scalar subquery two to know it is wrong
+            let need = match kind {
+                SubLinkKind::Exists => 1,
+                SubLinkKind::Scalar => 2,
+                _ => usize::MAX,
+            };
+            let rows = run_sublink(plan, need, row, ctx, outer)?;
             match kind {
                 SubLinkKind::Exists => Ok(Datum::Bool(!rows.is_empty() != *negated)),
                 SubLinkKind::Quantified => unreachable!("a quantified sublink runs as its ScalarArrayOp"),
+                SubLinkKind::HashExists => unreachable!("handled above"),
                 SubLinkKind::Array => {
                     let elem = plan.columns[0].ty.clone();
                     Ok(crate::types::ArrayVal::new(rows.iter().map(|r| r[0].clone()).collect(), &elem))
@@ -1052,15 +1141,40 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
     }
 }
 
-fn run_sublink(q: &Query, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Rc<Vec<Row>>> {
-    let key = q as *const Query as usize;
-    if let Some(r) = ctx.cache.borrow().get(&key) {
+/// buildSubPlanHash(): the rows of an uncorrelated subquery as a set
+fn hashed_sublink(q: &Arc<Query>, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Rc<(BTreeSet<Key>, bool)>> {
+    let key = Arc::as_ptr(q) as usize;
+    if let Some((_, h)) = ctx.hashed.borrow().get(&key) {
+        return Ok(h.clone());
+    }
+    let (mut set, mut null) = (BTreeSet::new(), false);
+    run(&q.plan, ctx, Some(&Outer { row, parent: outer }), &mut |r| {
+        if r.iter().any(|d| d.is_null()) {
+            null = true;
+        } else {
+            set.insert(Key(r));
+        }
+        Ok(true)
+    })?;
+    let h = Rc::new((set, null));
+    ctx.hashed.borrow_mut().insert(key, (q.clone(), h.clone()));
+    Ok(h)
+}
+
+fn run_sublink(q: &Arc<Query>, need: usize, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Rc<Vec<Row>>> {
+    let key = Arc::as_ptr(q) as usize;
+    if let Some((_, r)) = ctx.cache.borrow().get(&key) {
         return Ok(r.clone());
     }
     let o = Outer { row, parent: outer };
-    let rows = Rc::new(exec_query(q, ctx, Some(&o))?);
+    let mut rows = Vec::new();
+    run(&q.plan, ctx, Some(&o), &mut |r| {
+        rows.push(r);
+        Ok(rows.len() < need)
+    })?;
+    let rows = Rc::new(rows);
     if !is_correlated(q) {
-        ctx.cache.borrow_mut().insert(key, rows.clone());
+        ctx.cache.borrow_mut().insert(key, (q.clone(), rows.clone()));
     }
     Ok(rows)
 }
@@ -1150,55 +1264,58 @@ fn hash_keys(q: &BExpr, lw: usize) -> Option<Vec<(BExpr, BExpr)>> {
 #[allow(clippy::too_many_arguments)]
 fn hash_join(
     join: JoinType,
-    l: &[Row],
-    r: &[Row],
+    left: &Plan,
+    right: &Plan,
     qual: &BExpr,
     keys: &[(BExpr, BExpr)],
     right_width: usize,
     ctx: &ExecCtx,
     outer: Option<&Outer>,
-) -> PgResult<Vec<Row>> {
-    let mut table: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
-    'rows: for (i, rr) in r.iter().enumerate() {
-        let mut k = Vec::with_capacity(keys.len());
-        for (_, re) in keys {
-            let v = eval(re, rr, ctx, outer)?;
-            if v.is_null() {
-                continue 'rows;
+    sink: &mut Sink,
+) -> PgResult<bool> {
+    let load = || -> PgResult<BTreeMap<Key, Vec<Row>>> {
+        let mut table: BTreeMap<Key, Vec<Row>> = BTreeMap::new();
+        run(right, ctx, outer, &mut |rr| {
+            let mut k = Vec::with_capacity(keys.len());
+            for (_, re) in keys {
+                let v = eval(re, &rr, ctx, outer)?;
+                if v.is_null() {
+                    return Ok(true);
+                }
+                k.push(v);
             }
-            k.push(v);
+            table.entry(Key(k)).or_default().push(rr);
+            Ok(true)
+        })?;
+        Ok(table)
+    };
+    let mut table = None;
+    run(left, ctx, outer, &mut |lr| {
+        if table.is_none() {
+            table = Some(load()?);
         }
-        table.entry(Key(k)).or_default().push(i);
-    }
-    let mut out = Vec::new();
-    for lr in l {
         let mut k = Vec::with_capacity(keys.len());
         let mut null = false;
         for (le, _) in keys {
-            let v = eval(le, lr, ctx, outer)?;
+            let v = eval(le, &lr, ctx, outer)?;
             null |= v.is_null();
             k.push(v);
         }
         let mut matched = false;
-        if !null {
-            if let Some(ix) = table.get(&Key(k)) {
-                for &i in ix {
-                    let mut row = lr.clone();
-                    row.extend(r[i].iter().cloned());
-                    if eval(qual, &row, ctx, outer)? == Datum::Bool(true) {
-                        matched = true;
-                        out.push(row);
+        if !null && let Some(rows) = table.as_ref().and_then(|t| t.get(&Key(k))) {
+            for rr in rows {
+                let mut row = lr.clone();
+                row.extend_from_slice(rr);
+                if is_true(Some(qual), &row, ctx, outer)? {
+                    matched = true;
+                    if !sink(row)? {
+                        return Ok(false);
                     }
                 }
             }
         }
-        if !matched && join == JoinType::Left {
-            let mut row = lr.clone();
-            row.extend(std::iter::repeat_n(Datum::Null, right_width));
-            out.push(row);
-        }
-    }
-    Ok(out)
+        if !matched && join == JoinType::Left { sink(null_extend(lr, right_width)) } else { Ok(true) }
+    })
 }
 
 /// textregexeq / texticregexeq (adt::regexp)

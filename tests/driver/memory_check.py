@@ -62,10 +62,10 @@ BIG = [
     ("series", "select count(*) from generate_series(1, 1000000000)"),
     ("numeric series", "select count(*) from generate_series(1::numeric, 1000000000)"),
     ("timestamp series", "select count(*) from generate_series(timestamp '2000-01-01', timestamp '2900-01-01', interval '1 second')"),
-    ("infinite recursion", "with recursive t(n) as (select 1 union all select n + 1 from t) select count(*) from t"),
+    ("infinite recursion", "with recursive t(n) as (select 1 union all select n + 1 from t) select n from t order by n desc"),
     ("doubling recursion", "with recursive t(n, s) as (select 1, 'x' union all select n + 1, s || s from t) select count(*) from t"),
-    ("cross join", "select count(*) from big a, big b"),
-    ("join with a condition", "select count(*) from big a join big b on a.id <> b.id"),
+    ("cross join", "select a.id from big a, big b order by b.id"),
+    ("join with a condition", "select a.v from big a join big b on a.id <> b.id"),
     ("sort", "select * from (select a.v from big a, generate_series(1, 100) order by a.v || a.id) s limit 1"),
     ("group by", "select count(*) from (select g, count(*) from generate_series(1, 100000000) g group by g) s"),
     ("string_agg", "select length(string_agg(repeat('x', 1000), '')) from generate_series(1, 1000000)"),
@@ -80,6 +80,15 @@ for name, q in BIG:
     peak = 0
     r = run(k, q)
     check(f"{name}", r == "53200" and peak < LIMIT, (r, f"peak {peak} MB"))
+# rows that nobody keeps take no memory
+for name, q, want in (("a cross join, counted", "select count(*) from big a, generate_series(1, 100)", 10000000),
+                      ("a long recursion, counted", "with recursive t(n) as (select 1 union all select n + 1 from t where n < 3000000) select count(*) from t", 3000000),
+                      ("endless recursion under LIMIT", "with recursive t(n) as (select 1 union all select n + 1 from t) select n from t offset 1000000 limit 1", 1000001)):
+    time.sleep(0.3)
+    peak = 0
+    base = rss()
+    r = run(k, q)
+    check(name, r == want and peak < base + 60, (r, f"{base} MB, peak {peak} MB"))
 check("the session goes on", run(k, "select count(*) from big") == 100000)
 check("nothing was inserted", run(k, "select count(*) from sink") == 0)
 check("a statement below the limit works", run(k, "select count(*) from generate_series(1, 1500000)") == 1500000)
