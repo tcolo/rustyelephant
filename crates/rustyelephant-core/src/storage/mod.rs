@@ -672,9 +672,18 @@ impl Storage {
         // Lock held, no writers running: a fresh snapshot sees every row the
         // table will have until we commit (if we haven't written anything yet).
         if txn.ops.is_empty() && txn.undo.is_empty() {
+            let stale = g.last_write.get(&CATALOG_TREE).is_some_and(|c| *c > txn.snapshot);
             let snap = g.last_csn;
             txn.snapshot = snap;
             g.active.insert(own, snap);
+            // The statement read the catalog under the old snapshot. Writing
+            // that back would undo what was committed since, and no conflict
+            // would show under the new snapshot: run it again from the start,
+            // with the lock held. There is nobody to wait for.
+            if stale {
+                txn.wait_on = None;
+                return Err(PgError::new(WAIT_SQLSTATE, "the catalog changed before the table was locked"));
+            }
         }
         Ok(())
     }
