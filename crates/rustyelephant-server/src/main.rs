@@ -746,6 +746,22 @@ struct Args {
     checkpoint_secs: u64,
     max_pages: usize,
     timezone: String,
+    /// bytes the whole process and one statement may use
+    max_memory: usize,
+    statement_memory: Option<usize>,
+}
+
+#[global_allocator]
+static ALLOC: rustyelephant_core::memory::CountingAlloc = rustyelephant_core::memory::CountingAlloc;
+
+/// 60% of the memory of the machine or the container: malloc needs up to a
+/// third more than what is counted, and the kernel wants some too
+fn default_max_memory() -> usize {
+    let read = |f: &str| std::fs::read_to_string(f).unwrap_or_default();
+    let machine = read("/proc/meminfo").lines().find_map(|l| l.strip_prefix("MemTotal:")?.trim().strip_suffix(" kB")?.trim().parse::<usize>().ok()).map(|kb| kb << 10);
+    // cgroup v2, v1; "max" or a huge number without a limit
+    let container = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"].iter().find_map(|f| read(f).trim().parse::<usize>().ok());
+    machine.into_iter().chain(container).min().unwrap_or(4 << 30) / 10 * 6
 }
 
 /// Default TimeZone: TZ, /etc/timezone, or UTC (initdb picks the system zone).
@@ -771,7 +787,7 @@ fn system_timezone() -> String {
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { host: "127.0.0.1".into(), port: 5432, data: Some("data".into()), checkpoint_secs: 60, max_pages: 65536, timezone: system_timezone() };
+    let mut a = Args { host: "127.0.0.1".into(), port: 5432, data: Some("data".into()), checkpoint_secs: 60, max_pages: 65536, timezone: system_timezone(), max_memory: default_max_memory(), statement_memory: None };
     let mut args = std::env::args().skip(1);
     while let Some(x) = args.next() {
         let mut val = |name: &str| args.next().unwrap_or_else(|| {
@@ -786,10 +802,13 @@ fn parse_args() -> Args {
             "--checkpoint-timeout" => a.checkpoint_secs = val("--checkpoint-timeout").parse().expect("seconds"),
             "--max-pages" => a.max_pages = val("--max-pages").parse().expect("page count"),
             "--timezone" => a.timezone = val("--timezone"),
+            "--max-memory" => a.max_memory = val("--max-memory").parse::<usize>().expect("megabytes") << 20,
+            "--statement-memory" => a.statement_memory = Some(val("--statement-memory").parse::<usize>().expect("megabytes") << 20),
             "--help" => {
                 println!(
                     "usage: rustyelephant-server [-h HOST] [-p PORT] [-D DATADIR | --in-memory]\n\
-                     \x20                           [--checkpoint-timeout SECS] [--max-pages N] [--timezone ZONE]"
+                     \x20                           [--checkpoint-timeout SECS] [--max-pages N] [--timezone ZONE]\n\
+                     \x20                           [--max-memory MB] [--statement-memory MB]"
                 );
                 std::process::exit(0);
             }
@@ -816,6 +835,8 @@ fn main() {
 
 async fn serve() {
     let args = parse_args();
+    let statement_memory = args.statement_memory.unwrap_or(args.max_memory / 2).min(args.max_memory);
+    rustyelephant_core::memory::set_limits(statement_memory, args.max_memory);
     let opts = rustyelephant_core::storage::Options { max_pages: args.max_pages, ..Default::default() };
     let db = match Database::open("postgres", args.data.as_deref(), opts) {
         Ok(db) => db,
@@ -870,6 +891,7 @@ async fn serve() {
         std::process::exit(1);
     });
     eprintln!("rustyelephant listening on {addr} (trust authentication)");
+    eprintln!("memory limits: {} MB, {} MB per statement", args.max_memory >> 20, statement_memory >> 20);
     loop {
         let Ok((socket, _)) = listener.accept().await else { continue };
         let f = factory.clone();

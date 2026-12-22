@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Memory limits: statements that need too much fail with 53200, and the
+server stays up, usable and near its limit. Starts its own server.
+
+  python3 tests/driver/memory_check.py target/release/rustyelephant-server
+"""
+import os, subprocess, sys, tempfile, threading, time
+import psycopg
+
+BIN, PORT = sys.argv[1], int(os.environ.get("PORT", 5447))
+SERVER, STATEMENT = 800, 300
+bad, peak = 0, 0
+proc = subprocess.Popen([BIN, "-p", str(PORT), "-D", tempfile.mkdtemp(), "--max-memory", str(SERVER), "--statement-memory", str(STATEMENT)],
+                        stderr=subprocess.DEVNULL)
+
+
+def rss():
+    try:
+        return int(open(f"/proc/{proc.pid}/statm").read().split()[1]) * os.sysconf("SC_PAGE_SIZE") >> 20
+    except (OSError, IndexError):
+        return 0
+
+
+def watch():
+    global peak
+    while proc.poll() is None:
+        peak = max(peak, rss())
+        time.sleep(0.005)
+
+
+threading.Thread(target=watch, daemon=True).start()
+
+
+def check(name, ok, got=""):
+    global bad
+    bad += not ok
+    print("ok   " if ok else "FAIL ", name, "" if ok else f"- got {got}", flush=True)
+
+
+def connect():
+    return psycopg.connect(host="127.0.0.1", port=PORT, user="postgres", dbname="postgres", autocommit=True)
+
+
+def run(k, q):
+    try:
+        c = k.execute(q)
+        return c.fetchone()[0] if c.description else c.statusmessage
+    except psycopg.Error as e:
+        return e.sqlstate or type(e).__name__
+
+
+for _ in range(100):
+    try:
+        k = connect()
+        break
+    except psycopg.OperationalError:
+        time.sleep(0.05)
+run(k, "create table big(id int primary key, v text)")
+run(k, "insert into big select g, repeat('x', 100) from generate_series(1, 100000) g")
+run(k, "create table sink(a int, b text)")
+BIG = [
+    ("series", "select count(*) from generate_series(1, 1000000000)"),
+    ("numeric series", "select count(*) from generate_series(1::numeric, 1000000000)"),
+    ("timestamp series", "select count(*) from generate_series(timestamp '2000-01-01', timestamp '2900-01-01', interval '1 second')"),
+    ("infinite recursion", "with recursive t(n) as (select 1 union all select n + 1 from t) select count(*) from t"),
+    ("doubling recursion", "with recursive t(n, s) as (select 1, 'x' union all select n + 1, s || s from t) select count(*) from t"),
+    ("cross join", "select count(*) from big a, big b"),
+    ("join with a condition", "select count(*) from big a join big b on a.id <> b.id"),
+    ("sort", "select * from (select a.v from big a, generate_series(1, 100) order by a.v || a.id) s limit 1"),
+    ("group by", "select count(*) from (select g, count(*) from generate_series(1, 100000000) g group by g) s"),
+    ("string_agg", "select length(string_agg(repeat('x', 1000), '')) from generate_series(1, 1000000)"),
+    ("array_agg", "select cardinality(array_agg(a.v)) from big a, generate_series(1, 100)"),
+    ("insert", "insert into sink select a.id, b.v from big a, big b"),
+    ("window", "select sum(r) from (select row_number() over (order by a.id) r from big a, generate_series(1, 200)) s"),
+    ("large values", "select count(distinct s) from (select repeat('x', 1000000) || g as s from generate_series(1, 100000) g) t"),
+]
+# malloc keeps more than what is counted
+LIMIT = SERVER * 1.4
+for name, q in BIG:
+    peak = 0
+    r = run(k, q)
+    check(f"{name}", r == "53200" and peak < LIMIT, (r, f"peak {peak} MB"))
+check("the session goes on", run(k, "select count(*) from big") == 100000)
+check("nothing was inserted", run(k, "select count(*) from sink") == 0)
+check("a statement below the limit works", run(k, "select count(*) from generate_series(1, 1500000)") == 1500000)
+time.sleep(0.3)
+check("the memory is returned", rss() < STATEMENT, f"{rss()} MB")
+for name, q, code in (("one huge value", "select length(repeat(repeat('x', 100000000), 1000000))", "54000"),
+                      ("a huge replacement", "select length(replace(repeat('a', 100000), 'a', repeat('b', 100000)))", ("54000", "53200"))):
+    r = run(k, q)
+    check(name, r in code if isinstance(code, tuple) else r == code, r)
+
+run(k, "begin")
+run(k, "insert into sink values (1, 'x')")
+r = run(k, BIG[0][1])
+check("in a transaction block", (r, run(k, "select 1"), run(k, "rollback")) == ("53200", "25P02", "ROLLBACK"), r)
+check("extended protocol", run(k, "select count(*) from generate_series(1, 1000000000) g") == "53200")
+
+# COPY FROM STDIN: the server buffers the data
+peak = 0
+try:
+    with k.cursor().copy("copy sink from stdin") as c:
+        line = b"1\t" + b"y" * 1000 + b"\n"
+        for _ in range(600):
+            c.write(line * 1000)
+    r = "finished"
+except psycopg.Error as e:
+    r = e.sqlstate
+check("copy from stdin", r == "53200" and peak < LIMIT, (r, f"peak {peak} MB"))
+check("copy leaves nothing", run(k, "select count(*) from sink") == 0)
+with k.cursor().copy("copy sink from stdin") as c:
+    c.write(b"1\tok\n")
+check("the next copy works", run(k, "select b from sink") == "ok")
+
+# many sessions together pass the server's limit before their own
+peak = 0
+out = []
+
+
+def session(q):
+    with connect() as s:
+        out.append(run(s, q))
+
+
+ts = [threading.Thread(target=session, args=(f"select count(*) from (select g, g::text || 'x' from generate_series(1, 800000) g order by 2 offset {i}) s",)) for i in range(8)]
+[t.start() for t in ts]
+small = []
+while any(t.is_alive() for t in ts):
+    small.append(run(k, "select count(*) from sink"))
+    time.sleep(0.02)
+[t.join() for t in ts]
+check("concurrent large statements", peak < LIMIT and all(r == "53200" or isinstance(r, int) for r in out), (out, f"peak {peak} MB"))
+check("some of them finish", any(isinstance(r, int) for r in out), out)
+print("      results:", *out, f"- peak {peak} MB")
+check("small ones go on meanwhile", set(small) == {1}, set(small))
+check("server is up", proc.poll() is None and run(connect(), "select 1") == 1)
+proc.terminate()
+sys.exit(bool(bad))

@@ -398,8 +398,13 @@ impl DataType {
             // BIT defaults to bit(1); the type name "bit" has no length
             "bit" | "\"bit\"" | "varbit" | "bit varying" => {
                 if typmod == Some(0) {
-                    let t = if name.starts_with('v') || name.contains("varying") { "bit varying" } else { "bit" };
+                    let t = if name.starts_with('v') || name.contains("varying") { "varbit" } else { "bit" };
                     return pg_err!(code::INVALID_PARAMETER_VALUE, "length for type {t} must be at least 1");
+                }
+                // MaxAttrSize * BITS_PER_BYTE
+                if typmod.is_some_and(|n| n as i64 > 83_886_080) {
+                    let t = if name.starts_with('v') || name.contains("varying") { "varbit" } else { "bit" };
+                    return pg_err!(code::INVALID_PARAMETER_VALUE, "length for type {t} cannot exceed 83886080");
                 }
                 match name {
                     "bit" => DataType::Bit(typmod.unwrap_or(1)),

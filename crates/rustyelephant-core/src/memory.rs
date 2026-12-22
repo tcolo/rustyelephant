@@ -1,0 +1,268 @@
+//! Memory limits. PostgreSQL bounds single values with MaxAllocSize
+//! (memutils.h) and sorts and hashes with work_mem, spilling to disk.
+//! Here rows are kept in memory, so instead a statement that needs too much
+//! fails with 53200, rather than have the kernel kill the server.
+//!
+//! `CountingAlloc`, the server's global allocator, counts what each thread
+//! allocates. A statement runs on one thread, so the thread's count since
+//! the statement began is what the statement uses. When that passes the
+//! statement limit, or a large statement runs while the whole process is
+//! past the server limit, the next check_for_interrupts() raises the error.
+
+use crate::error::{PgError, PgResult, code};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+
+/// MaxAllocSize: no value may be longer (1 GB - 1)
+pub const MAX_ALLOC_SIZE: usize = 0x3fff_ffff;
+
+/// Header of a varlena, which counts in PostgreSQL's length checks
+const VARHDRSZ: usize = 4;
+
+/// The check of repeat(), with the result's length in bytes
+pub fn check_result_length(bytes: Option<usize>) -> PgResult<()> {
+    match bytes {
+        Some(n) if n <= MAX_ALLOC_SIZE - VARHDRSZ => Ok(()),
+        _ => Err(PgError::new(code::PROGRAM_LIMIT_EXCEEDED, "requested length too large")),
+    }
+}
+
+/// palloc()'s check, for a text value of so many bytes
+pub fn check_alloc_size(bytes: usize) -> PgResult<()> {
+    if bytes <= MAX_ALLOC_SIZE - VARHDRSZ {
+        return Ok(());
+    }
+    Err(PgError::new("XX000", format!("invalid memory alloc request size {}", bytes + VARHDRSZ)))
+}
+
+/// enlargeStringInfo()'s check: `buf` is about to grow by `more` bytes
+pub fn check_enlarge(buf: &str, more: usize) -> PgResult<()> {
+    if more < MAX_ALLOC_SIZE - buf.len().min(MAX_ALLOC_SIZE) {
+        return Ok(());
+    }
+    Err(PgError::new(code::PROGRAM_LIMIT_EXCEEDED, format!("string buffer exceeds maximum allowed length ({MAX_ALLOC_SIZE} bytes)"))
+        .with_detail(format!("Cannot enlarge string buffer containing {} bytes by {more} more bytes.", buf.len())))
+}
+
+/// appendStringInfoString()
+pub fn append(buf: &mut String, s: &str) -> PgResult<()> {
+    check_enlarge(buf, s.len())?;
+    buf.push_str(s);
+    Ok(())
+}
+
+/// Bytes one statement may use, and the process; no limit until set
+static STATEMENT_LIMIT: AtomicIsize = AtomicIsize::new(isize::MAX);
+static SERVER_LIMIT: AtomicIsize = AtomicIsize::new(isize::MAX);
+/// Bytes allocated by the process, give or take a batch per thread
+static TOTAL: AtomicIsize = AtomicIsize::new(0);
+
+/// A statement was picked to give up its memory because the server is past
+/// its limit. While it unwinds the others go on, up to a margin.
+static VICTIM: AtomicBool = AtomicBool::new(false);
+
+/// Threads add to the totals in batches of this size
+const BATCH: isize = 1 << 20;
+/// Below this, a statement never makes malloc return free memory
+const TRIM_MIN: isize = 16 << 20;
+
+pub fn set_limits(statement: usize, server: usize) {
+    STATEMENT_LIMIT.store(statement.min(isize::MAX as usize) as isize, Ordering::Relaxed);
+    SERVER_LIMIT.store(server.min(isize::MAX as usize) as isize, Ordering::Relaxed);
+}
+
+pub fn statement_limit() -> usize {
+    STATEMENT_LIMIT.load(Ordering::Relaxed) as usize
+}
+
+/// Nothing here may allocate or need a destructor: the allocator uses it
+struct Thread {
+    /// not yet added to `used` and TOTAL
+    pending: Cell<isize>,
+    /// since the statement began
+    used: Cell<isize>,
+    peak: Cell<isize>,
+    /// a statement runs on this thread
+    active: Cell<bool>,
+    /// which limit it exceeded, until check_for_interrupts() reports it
+    over: Cell<Option<Limit>>,
+    /// this statement holds VICTIM
+    victim: Cell<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Limit {
+    Statement,
+    Server,
+}
+
+thread_local! {
+    static THREAD: Thread = const {
+        Thread { pending: Cell::new(0), used: Cell::new(0), peak: Cell::new(0), active: Cell::new(false), over: Cell::new(None), victim: Cell::new(false) }
+    };
+}
+
+impl Thread {
+    #[cold]
+    #[inline(never)]
+    fn flush(&self) {
+        let n = self.pending.replace(0);
+        let total = TOTAL.fetch_add(n, Ordering::Relaxed) + n;
+        let used = self.used.get() + n;
+        self.used.set(used);
+        self.peak.set(self.peak.get().max(used));
+        if n <= 0 || !self.active.get() || self.over.get().is_some() {
+            return;
+        }
+        let server = SERVER_LIMIT.load(Ordering::Relaxed);
+        let over = if used > STATEMENT_LIMIT.load(Ordering::Relaxed) {
+            Limit::Statement
+        } else if total > server && used > server / 16 && (self.pick_victim() || total - server > server / 8) {
+            // small statements go on: stopping them would not help
+            Limit::Server
+        } else {
+            return;
+        };
+        self.over.set(Some(over));
+        crate::interrupt::pend();
+    }
+
+    fn pick_victim(&self) -> bool {
+        if VICTIM.swap(true, Ordering::Relaxed) {
+            return false;
+        }
+        self.victim.set(true);
+        true
+    }
+
+    fn clear(&self) -> Option<Limit> {
+        let over = self.over.take();
+        if over.is_some() {
+            crate::interrupt::unpend();
+        }
+        over
+    }
+}
+
+#[inline(always)]
+fn count(bytes: isize) {
+    let _ = THREAD.try_with(|t| {
+        let n = t.pending.get() + bytes;
+        t.pending.set(n);
+        // outside -BATCH..=BATCH, in one comparison
+        if (n + BATCH) as usize > 2 * BATCH as usize {
+            t.flush();
+        }
+    });
+}
+
+/// What malloc() really takes for a request
+#[inline(always)]
+fn chunk(size: usize) -> isize {
+    ((size + 8 + 15) & !15).max(32) as isize
+}
+
+pub struct CountingAlloc;
+
+// SAFETY: every call goes to System unchanged; count() doesn't allocate.
+// (inline: the server crate has the allocator's entry points)
+unsafe impl GlobalAlloc for CountingAlloc {
+    #[inline]
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        count(chunk(l.size()));
+        unsafe { System.alloc(l) }
+    }
+    #[inline]
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        count(chunk(l.size()));
+        unsafe { System.alloc_zeroed(l) }
+    }
+    #[inline]
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        count(-chunk(l.size()));
+        unsafe { System.dealloc(p, l) }
+    }
+    #[inline]
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+        count(chunk(new) - chunk(l.size()));
+        unsafe { System.realloc(p, l, new) }
+    }
+}
+
+/// While it lives, the current thread's allocations count as a statement's.
+pub struct StatementMemory {
+    outermost: bool,
+}
+
+pub fn begin_statement() -> StatementMemory {
+    THREAD.with(|t| {
+        let outermost = !t.active.get();
+        if outermost {
+            t.flush();
+            t.used.set(0);
+            t.peak.set(0);
+            t.active.set(true);
+        }
+        StatementMemory { outermost }
+    })
+}
+
+impl Drop for StatementMemory {
+    fn drop(&mut self) {
+        if !self.outermost {
+            return;
+        }
+        let peak = THREAD.with(|t| {
+            t.active.set(false);
+            t.clear();
+            t.flush();
+            t.peak.get()
+        });
+        // glibc keeps free memory in the thread's arena. Returning it takes
+        // time, so only do it after a statement that is large for the server,
+        // or when memory is short.
+        let server = SERVER_LIMIT.load(Ordering::Relaxed);
+        if peak > TRIM_MIN && (peak > server / 8 || TOTAL.load(Ordering::Relaxed) + peak > server / 2) {
+            trim();
+        }
+        // its memory is free now
+        if THREAD.with(|t| t.victim.take()) {
+            VICTIM.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    // SAFETY: a glibc function that may be called at any time
+    unsafe { malloc_trim(0) };
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim() {}
+
+fn error(limit: Limit) -> PgError {
+    let mb = |v: &AtomicIsize| v.load(Ordering::Relaxed) >> 20;
+    let detail = match limit {
+        Limit::Statement => format!("The statement needs more than the {} MB that one statement may use.", mb(&STATEMENT_LIMIT)),
+        Limit::Server => format!("The server uses more than its {} MB, and this statement is one of the large ones.", mb(&SERVER_LIMIT)),
+    };
+    PgError::new("53200", "out of memory").with_detail(detail)
+}
+
+/// The error for a statement whose input alone is past its limit
+pub fn statement_too_large() -> PgError {
+    error(Limit::Statement)
+}
+
+/// Called by check_for_interrupts() when something is pending
+pub fn check_limits() -> PgResult<()> {
+    match THREAD.with(|t| t.clear()) {
+        Some(l) => Err(error(l)),
+        None => Ok(()),
+    }
+}

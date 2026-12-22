@@ -414,12 +414,12 @@ fn transfn(def: &AggDef, state: TransValue, args: &[Datum], arg_type: &DataType)
                 }
                 if let Some(Internal::StringAgg { buf, cursor }) = internal_mut(&mut state) {
                     if let Some(delim) = args.get(1).and_then(|x| x.to_text()) {
-                        buf.push_str(&delim);
+                        crate::memory::append(buf, &delim)?;
                         if first {
                             *cursor = delim.len();
                         }
                     }
-                    buf.push_str(&v);
+                    crate::memory::append(buf, &v)?;
                 }
             }
             Ok(state)

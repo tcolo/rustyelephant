@@ -1,6 +1,7 @@
 //! Built-in scalar functions (src/backend/utils/adt/varlena.c, float.c,
 //! oracle_compat.c, misc.c ...). Arguments arrive already coerced.
 
+use crate::memory::append;
 use crate::analyze::SessionInfo;
 use crate::error::{PgError, PgResult, code};
 use crate::pg_err;
@@ -67,11 +68,16 @@ pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) 
     // Non-strict functions first
     match f {
         F::Coalesce => return Ok(a.into_iter().find(|d| !d.is_null()).unwrap_or(Datum::Null)),
-        F::Concat => return Ok(Datum::Text(a.iter().filter_map(|d| d.to_text()).collect())),
+        F::Concat => {
+            let mut out = String::new();
+            for s in a.iter().filter_map(|d| d.to_text()) {
+                append(&mut out, &s)?;
+            }
+            return Ok(Datum::Text(out));
+        }
         F::ConcatWs => {
             let Some(sep) = a[0].to_text() else { return Ok(Datum::Null) };
-            let parts: Vec<String> = a[1..].iter().filter_map(|d| d.to_text()).collect();
-            return Ok(Datum::Text(parts.join(&sep)));
+            return Ok(Datum::Text(crate::adt::varlena::concat_ws(&sep, &a[1..])?));
         }
         F::NullIf => {
             if !a[0].is_null() && !a[1].is_null() && compare_datums(&a[0], &a[1]) == Ordering::Equal {
@@ -149,7 +155,21 @@ pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) 
         }
         F::Replace => {
             let from = text(&a[1]);
-            if from.is_empty() { t(text(&a[0])) } else { t(text(&a[0]).replace(&from, &text(&a[2]))) }
+            let src = text(&a[0]);
+            if from.is_empty() {
+                return t(src);
+            }
+            let to = text(&a[2]);
+            let mut out = String::new();
+            let mut start = 0;
+            for (i, _) in src.match_indices(&from) {
+                crate::interrupt::check_for_interrupts()?;
+                append(&mut out, &src[start..i])?;
+                append(&mut out, &to)?;
+                start = i + from.len();
+            }
+            append(&mut out, &src[start..])?;
+            t(out)
         }
         F::Strpos => {
             let s = text(&a[0]);
@@ -168,11 +188,15 @@ pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) 
         }
         F::Repeat => {
             let n = int(&a[1]).max(0) as usize;
-            t(text(&a[0]).repeat(n))
+            let s = text(&a[0]);
+            crate::memory::check_result_length(s.len().checked_mul(n))?;
+            t(s.repeat(n))
         }
         F::Lpad | F::Rpad => {
-            let s: Vec<char> = text(&a[0]).chars().collect();
             let n = int(&a[1]).max(0) as usize;
+            // n characters of up to pg_database_encoding_max_length() bytes
+            crate::memory::check_result_length(n.checked_mul(4))?;
+            let s: Vec<char> = text(&a[0]).chars().collect();
             let fill: Vec<char> = if a.len() > 2 { text(&a[2]).chars().collect() } else { vec![' '] };
             if s.len() >= n || fill.is_empty() {
                 return t(s[..n.min(s.len())].iter().collect());

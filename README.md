@@ -271,6 +271,7 @@ python3 tests/driver/reflection_check.py 5433 5440 # catalog introspection throu
 python3 tests/driver/scan_check.py 5433 5440      # scanner errors psql cannot send as written
 python3 tests/driver/fk_race_check.py 5433 5440   # foreign keys under concurrency, and a stress run
 python3 tests/driver/cancel_check.py 5440         # cancel requests and clients that go away
+python3 tests/driver/memory_check.py target/release/rustyelephant-server  # memory limits; starts its own server
 python3 tests/driver/deep_query_check.py 5440     # very deep and very long statements
 python3 tests/driver/sequence_check.py 5433 5440  # currval/lastval per session, concurrent nextval
 python3 tests/storage/crash_and_concurrency.py target/release/rustyelephant-server
@@ -335,7 +336,16 @@ Sessions run on 256 MB stacks (only deep statements touch the memory). The parse
 
 A cancel request (Ctrl-C in psql, `PQcancel`, a driver's `cancel()`) stops the running statement with `57014 canceling statement due to user request`, also while it waits for a row lock. When a client goes away in the middle of a statement, the statement stops the same way and its transaction is rolled back. `check_for_interrupts()` (`interrupt.rs`) runs in every row loop.
 
-Not yet: `statement_timeout`, `lock_timeout`, `pg_cancel_backend()`, and a limit on the memory one statement may use.
+Not yet: `statement_timeout`, `lock_timeout` and `pg_cancel_backend()`.
+
+## Memory limits
+
+Rows are kept in memory (there is no `work_mem` and no spilling to disk yet), so a statement that needs too much fails with `53200 out of memory` rather than having the kernel kill the server:
+
+- `--statement-memory MB`: what one statement may use; half of `--max-memory` by default.
+- `--max-memory MB`: what the server may use; 60% of the machine's or container's memory by default. Past it, one large statement at a time is stopped, and small ones go on. The process can grow about a third larger than this, since malloc needs more than what is counted.
+
+The server's allocator does the counting (`memory.rs`), and `check_for_interrupts()` raises the error. Single values are limited to 1 GB as in PostgreSQL (`MaxAllocSize`). With `--in-memory`, stored data counts toward `--max-memory` too, but small statements are never stopped, so the data itself can still outgrow the machine.
 
 ## Known gaps (next milestones)
 

@@ -8,7 +8,8 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// How many sessions' flags are set (InterruptPending, but for the whole
+/// How many sessions' flags are set and threads are over their memory limit
+/// (InterruptPending, but for the whole
 /// process): checks run for every expression, and this keeps them to one load.
 static PENDING: AtomicUsize = AtomicUsize::new(0);
 
@@ -19,7 +20,7 @@ impl Interrupt {
     /// Cancel the statement the session is running.
     pub fn cancel(&self) {
         if !self.0.swap(true, Ordering::SeqCst) {
-            PENDING.fetch_add(1, Ordering::SeqCst);
+            pend();
         }
     }
 
@@ -27,7 +28,7 @@ impl Interrupt {
     /// new one arrives, before it starts.
     pub fn clear(&self) {
         if self.0.swap(false, Ordering::SeqCst) {
-            PENDING.fetch_sub(1, Ordering::SeqCst);
+            unpend();
         }
     }
 
@@ -41,8 +42,18 @@ thread_local! {
     static CURRENT: RefCell<Interrupt> = RefCell::new(Interrupt::default());
 }
 
+/// Something waits for the next check on some thread
+pub(crate) fn pend() {
+    PENDING.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(crate) fn unpend() {
+    PENDING.fetch_sub(1, Ordering::SeqCst);
+}
+
 /// Fail if the running statement was cancelled. The flag is reset, so that
-/// cleaning up after the error is not interrupted again.
+/// cleaning up after the error is not interrupted again. Memory limits are
+/// reported here too.
 #[inline(always)]
 pub fn check_for_interrupts() -> PgResult<()> {
     if PENDING.load(Ordering::Relaxed) == 0 { Ok(()) } else { process_interrupts() }
@@ -51,6 +62,7 @@ pub fn check_for_interrupts() -> PgResult<()> {
 #[cold]
 #[inline(never)]
 fn process_interrupts() -> PgResult<()> {
+    crate::memory::check_limits()?;
     CURRENT.with(|c| {
         let c = c.borrow();
         if c.0.load(Ordering::Relaxed) {

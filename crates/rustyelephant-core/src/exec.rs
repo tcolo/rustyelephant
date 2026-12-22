@@ -800,7 +800,10 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
             let l = eval(l, row, ctx, outer)?;
             let r = eval(r, row, ctx, outer)?;
             match (l.to_text(), r.to_text()) {
-                (Some(a), Some(b)) => Ok(Datum::Text(a + &b)),
+                (Some(a), Some(b)) => {
+                    crate::memory::check_alloc_size(a.len() + b.len())?;
+                    Ok(Datum::Text(a + &b))
+                }
                 _ => Ok(Datum::Null),
             }
         }

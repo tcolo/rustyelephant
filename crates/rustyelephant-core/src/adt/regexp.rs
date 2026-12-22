@@ -15,6 +15,7 @@
 //!   not implemented;
 //! - basic regular expressions (the 'b' flag) are not implemented.
 
+use crate::memory::append;
 use crate::error::{PgError, PgResult, code};
 use crate::pg_err;
 use crate::types::{ArrayVal, DataType, Datum};
@@ -1445,11 +1446,12 @@ pub fn replace_text_regexp(src: &str, pattern: &str, replace: &str, cflags: u32,
             }
             continue;
         }
-        out.push_str(cs.slice(data_pos, so));
+        crate::interrupt::check_for_interrupts()?;
+        append(&mut out, cs.slice(data_pos, so))?;
         if escapes {
-            append_regexp_substr(&mut out, replace, &m, &cs);
+            append_regexp_substr(&mut out, replace, &m, &cs)?;
         } else {
-            out.push_str(replace);
+            append(&mut out, replace)?;
         }
         data_pos = eo;
         if n > 0 {
@@ -1460,40 +1462,41 @@ pub fn replace_text_regexp(src: &str, pattern: &str, replace: &str, cflags: u32,
             search_start += 1;
         }
     }
-    out.push_str(cs.slice(data_pos, data_len));
+    append(&mut out, cs.slice(data_pos, data_len))?;
     Ok(out)
 }
 
 /// appendStringInfoRegexpSubstr(): \1..\9, \& and \\ in the replacement
-fn append_regexp_substr(out: &mut String, replace: &str, m: &[Option<(usize, usize)>], cs: &Chars) {
+fn append_regexp_substr(out: &mut String, replace: &str, m: &[Option<(usize, usize)>], cs: &Chars) -> PgResult<()> {
     let mut it = replace.chars().peekable();
     while let Some(c) = it.next() {
         if c != '\\' {
-            out.push(c);
+            append(out, c.encode_utf8(&mut [0; 4]))?;
             continue;
         }
         let idx = match it.peek() {
             None => {
-                out.push('\\');
+                append(out, "\\")?;
                 break;
             }
             Some(d @ '1'..='9') => Some(*d as usize - '0' as usize),
             Some('&') => Some(0),
             Some('\\') => {
-                out.push('\\');
+                append(out, "\\")?;
                 it.next();
                 continue;
             }
             Some(_) => {
-                out.push('\\');
+                append(out, "\\")?;
                 continue;
             }
         };
         it.next();
         if let Some(Some((so, eo))) = idx.and_then(|i| m.get(i)) {
-            out.push_str(cs.slice(*so, *eo));
+            append(out, cs.slice(*so, *eo))?;
         }
     }
+    Ok(())
 }
 
 /// similar_escape_internal(): convert a SQL SIMILAR TO pattern to an ARE.

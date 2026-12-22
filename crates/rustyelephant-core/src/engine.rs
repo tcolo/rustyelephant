@@ -262,6 +262,8 @@ pub struct Session {
     /// a COPY FROM STDIN waiting for its data
     pending_copy: Option<Box<CopyStmt>>,
     copy_buf: Vec<u8>,
+    /// it sent more than a statement may use
+    copy_too_large: bool,
     /// PREPARE'd statements: the statement and its parameter types
     prepared: HashMap<String, (Statement, Vec<DataType>)>,
     /// open cursors (DECLARE), with their rows materialized
@@ -429,7 +431,7 @@ impl Session {
         let mut settings = default_settings();
         settings.insert("timezone".into(), tz.name().to_string());
         let info = SessionInfo { user: user.to_string(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default(), seq: Some(Arc::new(crate::sequence::SeqSession::new(db.clone()))), pid: 0, set_config: Default::default(), txn_snapshot: None };
-        Session { db, interrupt: Default::default(), txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, pending_copy: None, copy_buf: Vec::new(), prepared: HashMap::new(), cursors: HashMap::new() }
+        Session { db, interrupt: Default::default(), txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, pending_copy: None, copy_buf: Vec::new(), copy_too_large: false, prepared: HashMap::new(), cursors: HashMap::new() }
     }
 
     /// Date/time context for this session (time zone, transaction start).
@@ -466,6 +468,7 @@ impl Session {
     pub fn execute_sql(&mut self, sql: &str) -> Vec<PgResult<ExecResult>> {
         crate::stack::set_stack_base();
         self.interrupt.enter();
+        let _memory = crate::memory::begin_statement();
         crate::scan::take_notices();
         let stmts = match crate::parser::parse(sql) {
             Ok(s) => s,
@@ -561,6 +564,7 @@ impl Session {
     pub fn describe(&mut self, stmt: &Statement, hints: &[Option<DataType>]) -> PgResult<(Vec<DataType>, Option<Vec<OutputColumn>>)> {
         crate::stack::set_stack_base();
         self.interrupt.enter();
+        let _memory = crate::memory::begin_statement();
         crate::datetime::set_ctx(self.datetime_ctx());
         // FETCH returns its cursor's columns; EXECUTE its statement's
         match stmt {
@@ -642,6 +646,7 @@ impl Session {
     pub fn execute_stmt(&mut self, stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
         crate::stack::set_stack_base();
         self.interrupt.enter();
+        let _memory = crate::memory::begin_statement();
         let r = self.execute_stmt_guts(stmt, params, param_types);
         let set = std::mem::take(&mut *self.info.set_config.lock().unwrap_or_else(|e| e.into_inner()));
         if r.is_ok() {
@@ -912,9 +917,16 @@ impl Session {
 
     /// CopyGetData(): data of the COPY FROM STDIN in progress
     pub fn copy_in_data(&mut self, bytes: &[u8]) {
-        if self.pending_copy.is_some() {
-            self.copy_buf.extend_from_slice(bytes);
+        if self.pending_copy.is_none() || self.copy_too_large {
+            return;
         }
+        if self.copy_buf.len() + bytes.len() > crate::memory::statement_limit() {
+            // skip the rest; copy_in_done() reports it
+            self.copy_buf = Vec::new();
+            self.copy_too_large = true;
+            return;
+        }
+        self.copy_buf.extend_from_slice(bytes);
     }
 
     /// The client's CopyDone: load the data, as the COPY statement
@@ -923,13 +935,18 @@ impl Session {
             return pg_err!("08P01", "unexpected message type 0x63 during COPY from stdin");
         };
         let data = std::mem::take(&mut self.copy_buf);
+        if std::mem::take(&mut self.copy_too_large) {
+            self.mark_failed();
+            return Err(crate::memory::statement_too_large());
+        }
         self.execute_stmt(&Statement::CopyFromData { stmt, data }, &[], &[])
     }
 
     /// The client's CopyFail
     pub fn copy_in_fail(&mut self, msg: &str) -> PgError {
         self.pending_copy = None;
-        self.copy_buf.clear();
+        self.copy_buf = Vec::new();
+        self.copy_too_large = false;
         self.mark_failed();
         PgError::new("57014", format!("COPY from stdin failed: {msg}"))
     }

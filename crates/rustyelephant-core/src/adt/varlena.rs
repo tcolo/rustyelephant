@@ -4,6 +4,7 @@
 //! The older text functions that predate the module-by-module port (lower,
 //! upper, substr, lpad, ...) are still in funcs.rs.
 
+use crate::memory::append;
 use crate::error::{PgError, PgResult, code};
 use crate::pg_err;
 use crate::numeric::Numeric;
@@ -55,6 +56,18 @@ pub fn text_array(items: Vec<Datum>) -> Datum {
     ArrayVal::new(items, &DataType::Text)
 }
 
+/// concat_internal() with a separator
+pub fn concat_ws(sep: &str, args: &[Datum]) -> PgResult<String> {
+    let mut out = String::new();
+    for (i, s) in args.iter().filter_map(|d| d.to_text()).enumerate() {
+        if i > 0 {
+            append(&mut out, sep)?;
+        }
+        append(&mut out, &s)?;
+    }
+    Ok(out)
+}
+
 pub fn call(op: TextOp, a: &[Datum]) -> PgResult<Datum> {
     // non-strict functions
     match op {
@@ -67,13 +80,16 @@ pub fn call(op: TextOp, a: &[Datum]) -> PgResult<Datum> {
         TextOp::Format { variadic } => return text_format(a, variadic),
         TextOp::ConcatVariadic => {
             let Some(arr) = variadic_items(&a[0]) else { return Ok(Datum::Null) };
-            return Ok(Datum::Text(arr.iter().filter_map(|d| d.to_text()).collect()));
+            let mut out = String::new();
+            for s in arr.iter().filter_map(|d| d.to_text()) {
+                append(&mut out, &s)?;
+            }
+            return Ok(Datum::Text(out));
         }
         TextOp::ConcatWsVariadic => {
             let Some(sep) = a[0].to_text() else { return Ok(Datum::Null) };
             let Some(arr) = variadic_items(&a[1]) else { return Ok(Datum::Null) };
-            let parts: Vec<String> = arr.iter().filter_map(|d| d.to_text()).collect();
-            return Ok(Datum::Text(parts.join(&sep)));
+            return Ok(Datum::Text(concat_ws(&sep, &arr)?));
         }
         _ => {}
     }
@@ -87,7 +103,9 @@ pub fn call(op: TextOp, a: &[Datum]) -> PgResult<Datum> {
             let t2 = text(&a[1]);
             let sp = a[2].as_i64().unwrap_or(0) as i32;
             let sl = if a.len() > 3 { a[3].as_i64().unwrap_or(0) as i32 } else { t2.chars().count() as i32 };
-            t(text_overlay(&t1, &t2, sp, sl)?)
+            let r = text_overlay(&t1, &t2, sp, sl)?;
+            crate::memory::check_alloc_size(r.len())?;
+            t(r)
         }
         TextOp::Translate => {
             let from = chars(&text(&a[1]));
@@ -412,13 +430,13 @@ fn text_format(a: &[Datum], variadic: bool) -> PgResult<Datum> {
     let mut cp = 0usize;
     while cp < end {
         if f[cp] != '%' {
-            out.push(f[cp]);
+            append(&mut out, f[cp].encode_utf8(&mut [0; 4]))?;
             cp += 1;
             continue;
         }
         advance(&mut cp)?;
         if f[cp] == '%' {
-            out.push('%');
+            append(&mut out, "%")?;
             cp += 1;
             continue;
         }
@@ -497,7 +515,7 @@ fn text_format(a: &[Datum], variadic: bool) -> PgResult<Datum> {
         };
         // text_format_append_string()
         if width == 0 {
-            out.push_str(&s);
+            append(&mut out, &s)?;
         } else {
             let mut left = minus;
             if width < 0 {
@@ -509,11 +527,13 @@ fn text_format(a: &[Datum], variadic: bool) -> PgResult<Datum> {
             }
             let pad = (width as usize).saturating_sub(s.chars().count());
             if left {
-                out.push_str(&s);
+                append(&mut out, &s)?;
+                crate::memory::check_enlarge(&out, pad)?;
                 out.extend(std::iter::repeat_n(' ', pad));
             } else {
+                crate::memory::check_enlarge(&out, pad)?;
                 out.extend(std::iter::repeat_n(' ', pad));
-                out.push_str(&s);
+                append(&mut out, &s)?;
             }
         }
         cp += 1;
