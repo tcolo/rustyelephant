@@ -1442,6 +1442,11 @@ fn run(call: &Call, args: &[Datum], ctx: &ExecCtx, first_only: bool) -> PgResult
     for (i, step) in steps.iter().enumerate() {
         let r = (|| {
             crate::interrupt::check_for_interrupts()?;
+            if f.volatile == 'v' && i > 0
+                && let Some((storage, txn)) = ctx.rows.transaction()
+            {
+                storage.next_statement(txn);
+            }
             let inner = ExecCtx::new(ctx.catalog, ctx.rows, args, &info);
             let (rows, result) = match step {
                 Step::Query { query, result } => {

@@ -793,6 +793,10 @@ impl<'a> Exec<'a> {
     }
 
     fn params(&self, p: &Plan) -> PgResult<Vec<Datum>> {
+        if self.volatile && !self.storage.sees_all(self.txn) {
+            // a function that was called has changed something
+            self.storage.next_statement(self.txn);
+        }
         p.used.iter().map(|(r, _)| self.value(r)).collect()
     }
 
@@ -927,6 +931,9 @@ impl<'a> Exec<'a> {
         }
         if writes && self.shared.read_only {
             return pg_err!("25006", "cannot execute {what} in a read-only transaction");
+        }
+        if self.volatile {
+            self.storage.next_statement(self.txn);
         }
         let nothing = Output { command: "", columns: None, rows: vec![], processed: None, select: false, changes: false };
         let rows = TxnRows::new(self.storage, self.txn, &self.cat);

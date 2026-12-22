@@ -142,6 +142,8 @@ pub struct Mark {
 /// The statement that calls a function, while that runs one of its own
 #[derive(Debug, Clone, Copy)]
 pub struct Caller {
+    /// where the changes of the function start
+    from: UndoLoc,
     hide: UndoLoc,
     started: UndoLoc,
     changes: usize,
@@ -586,10 +588,24 @@ impl Storage {
     pub fn enter_statement(&self, txn: &Txn) -> Caller {
         let g = self.lock();
         let head = g.undo.base + g.undo.recs.len() as u64;
-        let caller = Caller { hide: txn.hide.get(), started: txn.started.get(), changes: txn.done.borrow().undo.len() };
+        let caller = Caller { from: head, hide: txn.hide.get(), started: txn.started.get(), changes: txn.done.borrow().undo.len() };
         txn.started.set(head);
         txn.hide.set(UndoLoc::MAX);
         caller
+    }
+
+    /// The next statement of a volatile function: it sees what those before
+    /// it did, the functions they called included
+    /// (CommandCounterIncrement)
+    pub fn next_statement(&self, txn: &Txn) {
+        let g = self.lock();
+        txn.started.set(g.undo.base + g.undo.recs.len() as u64);
+        txn.hide.set(UndoLoc::MAX);
+    }
+
+    /// Does the transaction see everything it has changed?
+    pub fn sees_all(&self, txn: &Txn) -> bool {
+        txn.hide.get() == UndoLoc::MAX
     }
 
     /// The statement of a function has ended. The one that calls the
@@ -598,7 +614,7 @@ impl Storage {
         let wrote = txn.done.borrow().undo.len() != c.changes;
         if wrote {
             let g = self.lock();
-            txn.called.borrow_mut().push((txn.started.get(), g.undo.base + g.undo.recs.len() as u64));
+            txn.called.borrow_mut().push((c.from, g.undo.base + g.undo.recs.len() as u64));
         }
         txn.started.set(c.started);
         txn.hide.set(if wrote { c.hide.min(c.started) } else { c.hide });
