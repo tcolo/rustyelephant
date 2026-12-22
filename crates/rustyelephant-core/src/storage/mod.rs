@@ -765,6 +765,13 @@ impl Storage {
         if t.hdr.xact != txn.oxid {
             let seen = g.read_version(&t, txn.oxid, txn.snapshot);
             let changed = t.hdr.deleted || seen.is_none_or(|r| columns_differ(&r, &t.row, cols));
+            // a running transaction has put the row back after a delete that
+            // the snapshot does not see: if it aborts, there is no row
+            let last = g.last_csn;
+            let in_doubt = g.xstate(t.hdr.xact) == XState::InProgress;
+            if in_doubt && !changed && g.read_version(&t, txn.oxid, last).is_none_or(|r| columns_differ(&r, &t.row, cols)) {
+                return Err(serialization_failure());
+            }
             if changed {
                 return Err(match g.xstate(t.hdr.xact) {
                     XState::InProgress => Self::wait_error(txn, t.hdr.xact),

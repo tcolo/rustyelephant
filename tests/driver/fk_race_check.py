@@ -38,6 +38,8 @@ S = [
     ("set constraints immediate waits", C.format(act="deferrable initially deferred"), ["a insert into c values(1,1)", "b delete from p where id=1", "a set constraints all immediate", "b commit", "a commit"]),
     ("savepoint rollback frees the key", C.format(act=""), ["a savepoint s", "a insert into c values(1,1)", "a rollback to s", "b delete from p where id=1", "b commit", "a commit"]),
     ("create table with a foreign key", T, ["a delete from p where id=1", "b create table c(id int primary key, pid int references p)", "a commit", "b insert into c values(1,1)", "b commit"]),
+    # the re-inserted parent row is only there if its transaction commits
+    ("parent put back, then not", C.format(act="on delete cascade"), ["a select count(*) from p", "b delete from p where id=1", "b commit", "d insert into p values(1,10,'z')", "a insert into c values(1,1)", "d rollback", "a commit"]),
     ("add foreign key", T + "create table c(id int primary key, pid int); insert into c values(1,1);", ["a delete from p where id=1", "b alter table c add foreign key(pid) references p", "a commit", "b commit"]),
 ]
 
@@ -93,7 +95,7 @@ class Sess:
 def scenario(port, setup, steps):
     reset(port, setup)
     ss, log, waiting = {}, [], []
-    for name in "ab":
+    for name in "abd":
         ss[name] = Sess(port)
     try:
         for st in steps:
@@ -120,6 +122,15 @@ def scenario(port, setup, steps):
 def stress(port, act, secs=4, threads=8):
     reset(port, f"create table p(id int primary key); create table c(id serial primary key, pid int references p {act})")
     stop, errs, n = time.time() + secs, set(), [0] * threads
+    find = "select count(*) from c left join p on p.id=c.pid where c.pid is not null and p.id is null"
+    seen = [0]
+
+    # most orphans do not last until the end
+    def watch():
+        with connect(port, autocommit=True) as k:
+            while time.time() < stop:
+                seen[0] = max(seen[0], k.execute(find).fetchone()[0])
+                time.sleep(0.005)
 
     def work(i):
         r = random.Random(i)
@@ -139,14 +150,14 @@ def stress(port, act, secs=4, threads=8):
                 except psycopg.Error as e:
                     errs.add(e.sqlstate)
                     k.execute("rollback")
-    ts = [threading.Thread(target=work, args=(i,), daemon=True) for i in range(threads)]
+    ts = [threading.Thread(target=work, args=(i,), daemon=True) for i in range(threads)] + [threading.Thread(target=watch, daemon=True)]
     [t.start() for t in ts]
     [t.join(secs + 20) for t in ts]
     stuck = sum(t.is_alive() for t in ts)
     if stuck:
         return f"{stuck} sessions stuck", 1
     with connect(port, autocommit=True) as k:
-        orphans = k.execute("select count(*) from c left join p on p.id=c.pid where c.pid is not null and p.id is null").fetchone()[0]
+        orphans = max(seen[0], k.execute(find).fetchone()[0])
     odd = errs - {"23503", "23505", "40001", "40P01", "23001", "25P02"}
     return f"{sum(n)} statements, orphans {orphans}, unexpected errors {sorted(map(str, odd))}", orphans or bool(odd)
 
