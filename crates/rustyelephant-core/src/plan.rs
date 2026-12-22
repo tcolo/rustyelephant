@@ -77,6 +77,7 @@ pub enum ScalarFunc {
     /// varbit.c functions (adt::varbit)
     Bit(crate::adt::varbit::BitOp),
     Bytea(crate::adt::bytea::ByteaOp),
+    Json(crate::adt::json::JsonOp),
     Substr,
     Btrim,
     Ltrim,
@@ -242,7 +243,10 @@ pub enum BExpr {
     /// target expression; Project expands it)
     SrfCall { func: crate::syscat::Srf, args: Vec<BExpr> },
     /// ROW(a, b, ...): a record value
-    Row(Vec<BExpr>),
+    Row(Vec<BExpr>, RowInfo),
+    /// a value of type `ty` turned into json, jsonb or an object key
+    /// (to_json, json_build_object, ...)
+    JsonConv { conv: crate::adt::json::Conv, args: Vec<BExpr>, ty: DataType },
     /// the k-th window function result, which the WindowAgg node appends
     /// to its input row (from the end of the row)
     WindowRef(usize),
@@ -253,6 +257,14 @@ pub enum BExpr {
     /// an expression whose errors carry an error context line (the body of
     /// a SQL function that PostgreSQL would run as a function, not inline)
     Context { expr: Box<BExpr>, context: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowInfo {
+    pub desc: crate::types::RowDesc,
+    /// the whole row of a relation on the nullable side of an outer join:
+    /// NULL when the join found no row (every column is NULL)
+    pub nullable: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -301,7 +313,9 @@ pub enum Plan {
     /// a function in FROM whose arguments use the FROM items before it
     /// (implicitly LATERAL): its arguments are evaluated against each row
     /// of `left`, whose columns come first
-    LateralFunction { left: Box<Plan>, func: crate::syscat::Srf, args: Vec<BExpr>, ordinality: bool },
+    /// `outer`: LEFT JOIN LATERAL, whose rows without a match (of `qual`)
+    /// get `width` NULLs
+    LateralFunction { left: Box<Plan>, func: crate::syscat::Srf, args: Vec<BExpr>, ordinality: bool, qual: Option<BExpr>, outer: bool, width: usize },
     /// Keep only the first `width` columns (drop resjunk sort columns)
     Trim { input: Box<Plan>, width: usize },
     /// RecursiveUnion: the non-recursive term, then the recursive term run
@@ -394,7 +408,8 @@ impl BExpr {
             BExpr::Cat { func, args, ty } => BExpr::Cat { func: *func, args: args.iter().map(|x| x.transform(f)).collect(), ty: ty.clone() },
             BExpr::SrfCall { func, args } => BExpr::SrfCall { func: *func, args: args.iter().map(|x| x.transform(f)).collect() },
             BExpr::ArrayCons { items, elem } => BExpr::ArrayCons { items: items.iter().map(|x| x.transform(f)).collect(), elem: elem.clone() },
-            BExpr::Row(items) => BExpr::Row(items.iter().map(|x| x.transform(f)).collect()),
+            BExpr::Row(items, info) => BExpr::Row(items.iter().map(|x| x.transform(f)).collect(), info.clone()),
+            BExpr::JsonConv { conv, args, ty } => BExpr::JsonConv { conv: *conv, args: args.iter().map(|x| x.transform(f)).collect(), ty: ty.clone() },
             BExpr::RowCompare { eqs, ops, or_equal } => BExpr::RowCompare {
                 eqs: eqs.iter().map(|x| x.transform(f)).collect(),
                 ops: ops.iter().map(|x| x.transform(f)).collect(),

@@ -117,7 +117,8 @@ pub enum Node {
         ret: u32,
     },
     /// RowExpr: ROW(...) or (a, b, ...), of type record
-    RowExpr { args: Vec<Node>, explicit: bool },
+    /// `names`: the field names; `nullable`: see plan::RowInfo
+    RowExpr { args: Vec<Node>, explicit: bool, names: Vec<String>, nullable: bool },
     /// RowCompareExpr: (a, b) < (c, d) and the other ordering operators;
     /// `eqs` are the pairwise = comparisons, `ops` the pairwise operator ones
     RowCompare { op: String, eqs: Vec<Node>, ops: Vec<Node> },

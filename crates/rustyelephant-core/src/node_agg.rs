@@ -18,7 +18,7 @@
 //! Not ported: moving-aggregate (inverse transition), combine and
 //! serialization functions (no parallel aggregation), ordered-set and
 //! hypothetical-set aggregates, and the aggregates over types rustyelephant
-//! lacks (money, inet, json/jsonb, xml, ranges, ...).
+//! lacks (money, inet, xml, ranges, ...).
 
 use crate::adt::float::{Accum, AccumFinal, RegrAccum, RegrFinal};
 use crate::datetime::Interval;
@@ -72,6 +72,8 @@ pub enum Internal {
     StringAgg { buf: String, cursor: usize },
     /// bytea.c bytea_string_agg's StringInfo of bytes
     ByteaAgg { buf: Vec<u8>, cursor: usize },
+    /// JsonAggState and JsonbAggState
+    Json(crate::adt::json::JsonAgg),
 }
 
 /// A transition value: a datum (possibly NULL) or an internal state
@@ -113,6 +115,8 @@ pub struct AggDef {
     pub finalfn_strict: bool,
     pub trans_type: u32,
     pub init: Option<Datum>,
+    /// the json aggregates: which one, and its argument types
+    pub json: Option<(crate::adt::json::AggKind, Vec<DataType>)>,
 }
 
 const INTERNALOID: u32 = 2281;
@@ -154,6 +158,7 @@ pub fn agg_def(aggfnoid: u32, input: &[DataType]) -> PgResult<Option<AggDef>> {
         finalfn_strict: ff.is_some_and(|f| f.strict),
         trans_type,
         init,
+        json: crate::adt::json::AggKind::from_src(tf.src).map(|k| (k, input.to_vec())),
     }))
 }
 
@@ -208,7 +213,7 @@ fn has_transfn(src: &str, input: &[DataType]) -> bool {
         "int2and" | "int4and" | "int8and" | "int2or" | "int4or" | "int8or" | "int2xor" | "int4xor" | "int8xor" => true,
         // bit_and/bit_or/bit_xor over bit: bitand, bitor, bitxor
         "bit_and" | "bit_or" | "bitxor" => true,
-        _ => larger_smaller(src).is_some(),
+        _ => larger_smaller(src).is_some() || crate::adt::json::AggKind::from_src(src).is_some(),
     }
 }
 
@@ -268,6 +273,21 @@ fn transfn(def: &AggDef, state: TransValue, args: &[Datum], arg_type: &DataType)
         let o = compare_datums(&s, &args[0]);
         let keep = if larger { o == Ordering::Greater } else { o == Ordering::Less };
         return d(if keep { s } else { args[0].clone() });
+    }
+    if let Some((kind, types)) = &def.json {
+        // the arguments become json as the transition functions read them
+        let mut conv = Vec::with_capacity(args.len());
+        for (i, (a, t)) in args.iter().zip(types).enumerate() {
+            conv.push(crate::adt::json::convert(kind.conv(i), std::slice::from_ref(a), t)?);
+        }
+        let mut state = state;
+        if state.is_null() {
+            state = TransValue::Internal(Box::new(Internal::Json(crate::adt::json::JsonAgg::new(*kind))));
+        }
+        if let Some(Internal::Json(s)) = internal_mut(&mut state) {
+            s.add(*kind, &conv, types.last().unwrap_or(arg_type))?;
+        }
+        return Ok(state);
     }
     match src {
         // int8.c: count(*) and count(x)
@@ -514,6 +534,10 @@ fn has_finalfn(src: &str) -> bool {
             | "array_agg_finalfn"
             | "string_agg_finalfn"
             | "bytea_string_agg_finalfn"
+            | "json_agg_finalfn"
+            | "jsonb_agg_finalfn"
+            | "json_object_agg_finalfn"
+            | "jsonb_object_agg_finalfn"
     )
 }
 
@@ -640,6 +664,10 @@ fn finalfn(src: &str, state: &TransValue, arg_type: &DataType) -> PgResult<Datum
         },
         "string_agg_finalfn" => match internal {
             Some(Internal::StringAgg { buf, cursor }) => Datum::Text(buf[*cursor..].to_string()),
+            _ => Datum::Null,
+        },
+        "json_agg_finalfn" | "jsonb_agg_finalfn" | "json_object_agg_finalfn" | "jsonb_object_agg_finalfn" => match internal {
+            Some(Internal::Json(s)) => s.finish(src),
             _ => Datum::Null,
         },
         "bytea_string_agg_finalfn" => match internal {

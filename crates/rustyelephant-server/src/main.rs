@@ -271,6 +271,12 @@ fn datum_send(d: &Datum) -> Option<Vec<u8>> {
         Datum::Float4(v) => v.to_be_bytes().to_vec(),
         Datum::Float8(v) => v.to_be_bytes().to_vec(),
         Datum::Text(v) => v.as_bytes().to_vec(),
+        // jsonb_send: a version byte, then the text
+        Datum::Jsonb(j) => {
+            let mut b = vec![1u8];
+            b.extend_from_slice(j.to_text().as_bytes());
+            b
+        }
         // byteasend: the bytes themselves
         Datum::Bytea(v) => v.to_vec(),
         Datum::Numeric(n) => {
@@ -311,6 +317,20 @@ fn datum_send(d: &Datum) -> Option<Vec<u8>> {
     })
 }
 
+/// json_recv / jsonb_recv (whose binary format has a version byte), or a
+/// text parameter
+fn json_recv(b: &[u8], ty: &DataType, binary: bool) -> Result<Datum, PgError> {
+    let b = match (ty, binary) {
+        (DataType::Jsonb, true) => match b.split_first() {
+            Some((1, rest)) => rest,
+            v => return Err(PgError::new("XX000", format!("unsupported jsonb version number {}", v.map_or(0, |x| *x.0)))),
+        },
+        _ => b,
+    };
+    let s = std::str::from_utf8(b).map_err(|_| PgError::new("22021", "invalid byte sequence for encoding \"UTF8\""))?;
+    rustyelephant_core::types::datum_from_text(s, ty)
+}
+
 /// array_recv for one-dimensional arrays of simple element types.
 fn array_recv(elem: &DataType, b: &[u8]) -> Option<Datum> {
     let i32at = |i: usize| b.get(i..i + 4).map(|x| i32::from_be_bytes(x.try_into().unwrap()));
@@ -345,6 +365,7 @@ fn array_recv(elem: &DataType, b: &[u8]) -> Option<Datum> {
             DataType::Oid => Datum::Oid(u32::from_be_bytes(v.try_into().ok()?)),
             DataType::Numeric(_) => Datum::Numeric(numeric_recv(v)?),
             t if t.is_string() => Datum::Text(String::from_utf8(v.to_vec()).ok()?),
+            DataType::Json | DataType::Jsonb => json_recv(v, elem, true).ok()?,
             t => datetime_recv(t, v)?,
         });
     }
@@ -584,6 +605,13 @@ fn decode_params(portal: &Portal<Statement>, types: &[DataType]) -> PgWireResult
                 }
             }
             DataType::Oid if portal.parameter_format.format_for(i) == FieldFormat::Binary => portal.parameter::<u32>(i, &ty)?.map(Datum::Oid),
+            DataType::Json | DataType::Jsonb => {
+                let binary = portal.parameter_format.format_for(i) == FieldFormat::Binary;
+                match portal.parameters.get(i).cloned().flatten() {
+                    None => None,
+                    Some(b) => Some(json_recv(&b, &dt, binary).map_err(user_error)?),
+                }
+            }
             // bytearecv: the bytes themselves
             DataType::Bytea if portal.parameter_format.format_for(i) == FieldFormat::Binary => {
                 portal.parameters.get(i).cloned().flatten().map(|b| rustyelephant_core::adt::bytea::datum(b.to_vec()))

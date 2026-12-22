@@ -8,6 +8,7 @@ pub mod hashfn;
 pub mod int;
 pub mod numutils;
 pub mod pg_prng;
+pub mod json;
 pub mod like;
 pub mod regexp;
 pub mod varlena;

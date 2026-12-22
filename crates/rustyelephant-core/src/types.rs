@@ -49,8 +49,9 @@ pub enum DataType {
     /// int2vector / oidvector: zero-based vectors used in pg_index
     Int2Vector,
     OidVector,
-    /// json: validated text (only built by json_build_object/array so far)
+    /// json: validated text
     Json,
+    Jsonb,
     /// record: an anonymous row (ROW(...))
     Record,
     /// bit(n); 0: no length modifier
@@ -141,6 +142,7 @@ impl DataType {
             DataType::OidVector => 30,
             DataType::Array(e) => e.array_oid(),
             DataType::Json => 114,
+            DataType::Jsonb => 3802,
             DataType::Record => 2249,
             DataType::Bit(_) => 1560,
             DataType::Varbit(_) => 1562,
@@ -181,6 +183,7 @@ impl DataType {
             22 => DataType::Int2Vector,
             30 => DataType::OidVector,
             114 => DataType::Json,
+            3802 => DataType::Jsonb,
             2249 => DataType::Record,
             // aclitem: handled as its text form
             1033 => DataType::Text,
@@ -234,6 +237,7 @@ impl DataType {
             DataType::Int2Vector => 1006,
             DataType::OidVector => 1013,
             DataType::Json => 199,
+            DataType::Jsonb => 3807,
             DataType::Record => 2287,
             DataType::Bit(_) => 1561,
             DataType::Varbit(_) => 1563,
@@ -295,6 +299,7 @@ impl DataType {
             DataType::OidVector => "oidvector".into(),
             DataType::Array(e) => format!("{}[]", e.name()),
             DataType::Json => "json".into(),
+            DataType::Jsonb => "jsonb".into(),
             DataType::Record => "record".into(),
             DataType::Bit(0) => "bit".into(),
             DataType::Bit(n) => format!("bit({n})"),
@@ -333,6 +338,7 @@ impl DataType {
             DataType::OidVector => "oidvector",
             DataType::Array(e) => array_typname(e),
             DataType::Json => "json",
+            DataType::Jsonb => "jsonb",
             DataType::Record => "record",
             DataType::Bit(_) => "bit",
             DataType::Varbit(_) => "varbit",
@@ -377,6 +383,7 @@ impl DataType {
             "int2vector" => DataType::Int2Vector,
             "oidvector" => DataType::OidVector,
             "json" => DataType::Json,
+            "jsonb" => DataType::Jsonb,
             "bool" | "boolean" => DataType::Bool,
             "int2" | "smallint" => DataType::Int2,
             "int" | "int4" | "integer" => DataType::Int4,
@@ -517,6 +524,7 @@ fn array_typname(e: &DataType) -> &'static str {
         DataType::QChar => "_char",
         DataType::Int2Vector => "_int2vector",
         DataType::Json => "_json",
+        DataType::Jsonb => "_jsonb",
         DataType::Bit(_) => "_bit",
         DataType::Varbit(_) => "_varbit",
         DataType::Bytea => "_bytea",
@@ -556,12 +564,31 @@ pub enum Datum {
     /// reg* value: the oid plus the name it prints as (None: no such object)
     Reg(u32, Option<std::sync::Arc<str>>),
     Array(std::sync::Arc<ArrayVal>),
-    /// an anonymous record's field values
-    Record(std::sync::Arc<Vec<Datum>>),
+    /// a record: its field values, with their names and types
+    Record(std::sync::Arc<RecordVal>),
     /// bit / bit varying
     Bit(std::sync::Arc<crate::adt::varbit::VarBit>),
     /// bytea
     Bytea(std::sync::Arc<Vec<u8>>),
+    /// jsonb (json is Text)
+    Jsonb(std::sync::Arc<crate::adt::json::Jb>),
+}
+
+/// The names and types of a record's fields
+pub type RowDesc = std::sync::Arc<Vec<(String, DataType)>>;
+
+/// A record value describes itself, as PostgreSQL's composite datums do
+/// (through their row type and typmod)
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordVal {
+    pub vals: Vec<Datum>,
+    pub desc: RowDesc,
+}
+
+impl RecordVal {
+    pub fn datum(vals: Vec<Datum>, desc: RowDesc) -> Datum {
+        Datum::Record(std::sync::Arc::new(RecordVal { vals, desc }))
+    }
 }
 
 impl Datum {
@@ -640,9 +667,10 @@ impl Datum {
                 None => o.to_string(),
             },
             Datum::Array(a) => array_out(a),
-            Datum::Record(r) => record_out(r),
+            Datum::Record(r) => record_out(&r.vals),
             Datum::Bit(v) => crate::adt::varbit::varbit_out(v),
             Datum::Bytea(v) => crate::adt::bytea::byteaout(v),
+            Datum::Jsonb(j) => j.to_text(),
         })
     }
 }
@@ -797,87 +825,6 @@ pub fn array_in(s: &str, elem: &DataType, elem_in: &mut dyn FnMut(&str) -> PgRes
     Ok(Datum::Array(std::sync::Arc::new(ArrayVal { lower, items, elem_oid: elem.oid(), vector: false })))
 }
 
-/// Check that text is one JSON value (json_in's validation).
-fn json_check(s: &str) -> Result<(), ()> {
-    fn ws(b: &[u8], i: &mut usize) {
-        while *i < b.len() && (b[*i] as char).is_ascii_whitespace() {
-            *i += 1;
-        }
-    }
-    fn val(b: &[u8], i: &mut usize, depth: usize) -> Result<(), ()> {
-        if depth > 1000 {
-            return Err(());
-        }
-        ws(b, i);
-        match b.get(*i) {
-            Some(b'{') | Some(b'[') => {
-                let close = if b[*i] == b'{' { b'}' } else { b']' };
-                let obj = close == b'}';
-                *i += 1;
-                ws(b, i);
-                if b.get(*i) == Some(&close) {
-                    *i += 1;
-                    return Ok(());
-                }
-                loop {
-                    if obj {
-                        ws(b, i);
-                        if b.get(*i) != Some(&b'"') {
-                            return Err(());
-                        }
-                        val(b, i, depth + 1)?;
-                        ws(b, i);
-                        if b.get(*i) != Some(&b':') {
-                            return Err(());
-                        }
-                        *i += 1;
-                    }
-                    val(b, i, depth + 1)?;
-                    ws(b, i);
-                    match b.get(*i) {
-                        Some(b',') => *i += 1,
-                        Some(c) if *c == close => {
-                            *i += 1;
-                            return Ok(());
-                        }
-                        _ => return Err(()),
-                    }
-                }
-            }
-            Some(b'"') => {
-                *i += 1;
-                while let Some(&c) = b.get(*i) {
-                    *i += 1;
-                    match c {
-                        b'"' => return Ok(()),
-                        b'\\' => *i += 1,
-                        _ => {}
-                    }
-                }
-                Err(())
-            }
-            Some(_) => {
-                let start = *i;
-                while *i < b.len() && !matches!(b[*i], b',' | b'}' | b']' | b':') && !(b[*i] as char).is_ascii_whitespace() {
-                    *i += 1;
-                }
-                let w = &b[start..*i];
-                if w == b"true" || w == b"false" || w == b"null" || std::str::from_utf8(w).ok().and_then(|x| x.parse::<f64>().ok()).is_some() {
-                    Ok(())
-                } else {
-                    Err(())
-                }
-            }
-            None => Err(()),
-        }
-    }
-    let b = s.as_bytes();
-    let mut i = 0;
-    val(b, &mut i, 0)?;
-    ws(b, &mut i);
-    if i == b.len() { Ok(()) } else { Err(()) }
-}
-
 /// int2vector / oidvector input: space-separated, zero-based.
 pub fn vector_in(s: &str, ty: &DataType) -> PgResult<Datum> {
     let elem = ty.elem_type().unwrap();
@@ -963,10 +910,8 @@ pub fn datum_from_text(s: &str, ty: &DataType) -> PgResult<Datum> {
         DataType::Bit(n) => crate::adt::varbit::datum(crate::adt::varbit::bit_in(s, if *n == 0 { -1 } else { *n as i32 })?),
         DataType::Varbit(n) => crate::adt::varbit::datum(crate::adt::varbit::varbit_in(s, n.map_or(-1, |n| n as i32))?),
         DataType::Bytea => crate::adt::bytea::datum(crate::adt::bytea::byteain(s)?),
-        DataType::Json => {
-            json_check(s).map_err(|_| PgError::new(code::INVALID_TEXT_REPRESENTATION, "invalid input syntax for type json"))?;
-            Datum::Text(s.to_string())
-        }
+        DataType::Json => crate::adt::json::json_in(s)?,
+        DataType::Jsonb => crate::adt::json::datum(crate::adt::json::jsonb_in(s)?),
         DataType::Array(e) => array_in(s, e, &mut |v| datum_from_text(v, e))?,
         DataType::Varchar(n) => Datum::Text(check_length(s, *n, false)?),
         DataType::Char(n) => Datum::Text(check_length(s, Some(*n).filter(|n| *n > 0), true)?),
@@ -1044,6 +989,13 @@ pub fn cast_datum(d: Datum, from: &DataType, to: &DataType, explicit: bool) -> P
     if from.is_string() || matches!(from, DataType::Unknown) {
         let s = d.to_text().unwrap_or_default();
         return datum_from_text(&s, to);
+    }
+    // json to jsonb and back (I/O conversions), and the jsonb casts
+    match (&d, to) {
+        (Datum::Jsonb(j), DataType::Json) => return Ok(Datum::Text(j.to_text())),
+        (Datum::Jsonb(j), _) if *to != DataType::Jsonb => return crate::adt::json::cast_jsonb(j, to),
+        (Datum::Text(s), DataType::Jsonb) => return datum_from_text(s, to),
+        _ => {}
     }
     if from.is_datetime() || to.is_datetime() {
         return cast_datetime(d, from, to);
@@ -1275,7 +1227,9 @@ pub fn compare_datums(a: &Datum, b: &Datum) -> Ordering {
             x.items.len().cmp(&y.items.len())
         }
         // record_cmp(): field by field, NULLs equal and last
+        (Datum::Jsonb(x), Datum::Jsonb(y)) => crate::adt::json::cmp(x, y),
         (Datum::Record(x), Datum::Record(y)) => {
+            let (x, y) = (&x.vals, &y.vals);
             x.iter().zip(y.iter()).map(|(p, q)| compare_datums(p, q)).find(|c| *c != Ordering::Equal).unwrap_or_else(|| x.len().cmp(&y.len()))
         }
         _ => {

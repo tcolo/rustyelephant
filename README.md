@@ -121,6 +121,16 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **pg_dump:** the sequence statements of a plain dump restore as they do in PostgreSQL: `CREATE SEQUENCE`, `ALTER SEQUENCE ... OWNED BY`, `ALTER TABLE ONLY ... SET DEFAULT nextval(...)`, `ADD GENERATED ... AS IDENTITY (SEQUENCE NAME ...)` and `setval`. The rest of a dump's preamble (`set_config`, `OWNER TO`) is the next step.
 - **Storage:** a sequence's state is set outside transactions and WAL-logged at once, kept in the control file at checkpoints, and survives `kill -9`. A sequence owned by a column is part of its table's stored definition, so it follows table and column renames and is dropped with its column or table. Data directories from earlier versions keep their serial counters.
 
+## json and jsonb
+
+- **json** is the input text, validated by a port of jsonapi.c, with PostgreSQL's DETAIL and "JSON data, line N: ..." CONTEXT lines. **jsonb** is a tree with its keys sorted by length then bytes and without duplicates, stored in tables, indexes (jsonb primary keys and unique indexes) and arrays.
+- **Operators:** `->`, `->>`, `#>`, `#>>` on both types; `@>`, `<@`, `?`, `?|`, `?&`, `||`, `-`, `#-` and the comparison operators on jsonb, in PostgreSQL's sort order. json has no equality or ordering, so DISTINCT, GROUP BY, ORDER BY and UNION on it fail as in PostgreSQL.
+- **Subscripts:** `j['a'][0]` in expressions, and `UPDATE ... SET j['a'][2] = ...`, which creates missing objects and arrays.
+- **Building:** `to_json` / `to_jsonb`, `row_to_json`, `array_to_json`, `json[b]_build_object` / `_array` (with VARIADIC), `json[b]_object`; the aggregates `json[b]_agg`, `json[b]_object_agg` and their `_strict` and `_unique` forms, also as window functions. Records describe themselves (field names and types), so whole rows (`to_json(t)`, `json_agg(t)`, `t.*`) keep their column names, and a row an outer join did not find is null.
+- **Functions:** `json[b]_typeof`, `_array_length`, `_extract_path[_text]`, `_strip_nulls`; `jsonb_set`, `jsonb_set_lax`, `jsonb_insert`, `jsonb_pretty`; casts from jsonb to bool and the number types, and between json, jsonb and text.
+- **In FROM and the select list:** `json[b]_array_elements[_text]`, `_each[_text]`, `_object_keys`, `_to_record[set]` with a column definition list, and `_populate_record[set]`, whose base can be a row or `NULL::table`. `JOIN LATERAL function(...)`, inner or left, works for every set-returning function.
+- **Not yet:** jsonpath (`@?`, `@@`, `jsonb_path_*`), the SQL/JSON constructors and query functions (`JSON_OBJECT`, `JSON_VALUE`, `JSON_TABLE`, ...), GIN indexes (so `@>` and `?` scan the table), nested arrays (`int[][]`), and to_tsvector.
+
 ## bytea
 
 - **Input and output:** the hex format (`'\x0102ff'`, white space between digit pairs allowed) and the traditional escape format (`\\`, `\nnn`), with PostgreSQL's errors; output follows `bytea_output` (`hex` or `escape`), including in COPY, casts to text and psql.
@@ -285,6 +295,7 @@ python3 tests/driver/memory_check.py target/release/rustyelephant-server  # memo
 python3 tests/driver/ddl_race_check.py 5440       # concurrent DDL on the same tables
 python3 tests/driver/concurrent_dml_check.py 5440 # concurrent single statements, simple and extended protocol
 python3 tests/driver/deep_query_check.py 5440     # very deep and very long statements
+python3 tests/driver/json_check.py 5433 5440      # json and jsonb parameters and results, text and binary
 python3 tests/driver/sequence_check.py 5433 5440  # currval/lastval per session, concurrent nextval
 python3 tests/storage/crash_and_concurrency.py target/release/rustyelephant-server
 tests/pg_regress/run.py --psql /path/to/pg19/bin/psql  # PostgreSQL's own regression suite
@@ -314,7 +325,7 @@ the float aggregates and seeded `random()`; `numerics.sql` covers numeric
 input, typmods, the numeric functions, the integer and numeric statistics
 aggregates and the hash functions; `aggregates.sql` covers the aggregates, their NULL, NaN and infinity rules and the input
 order ordered aggregates impose; `ruleutils.sql` covers how pg_get_expr, information_schema and psql show column defaults;
-`constraints.sql` covers CHECK and FOREIGN KEY constraints: naming, enforcement, every referential action, MATCH FULL, deferral and SET CONSTRAINTS, ALTER TABLE, DROP/TRUNCATE dependencies, psql's \d and the catalogs; `comments.sql` covers COMMENT ON and pg_description; `views.sql` covers views: creation and its errors, queries through views, dependencies and CASCADE, pg_get_viewdef in both forms over a wide range of query shapes, the catalogs, psql's \d and \dv, and `op ANY/ALL (subquery)`; `prepare_cursor.sql` covers PREPARE / EXECUTE and SQL cursors; `sequences.sql` covers sequences and their options and errors, serial and identity columns through CREATE and ALTER TABLE, OWNED BY, the catalogs and psql's \d, and a pg_dump-style restore; `copy.sql` covers COPY in both directions: formats, every option and its errors, headers, ON_ERROR, files, programs, `\copy`, transactions and the error contexts; `windows.sql` covers the window functions, every frame mode and bound, RANGE offsets over each in_range type, IGNORE NULLS, window clauses and their errors; `formatting.sql` runs the to_char/to_number
+`constraints.sql` covers CHECK and FOREIGN KEY constraints: naming, enforcement, every referential action, MATCH FULL, deferral and SET CONSTRAINTS, ALTER TABLE, DROP/TRUNCATE dependencies, psql's \d and the catalogs; `comments.sql` covers COMMENT ON and pg_description; `json.sql` covers json and jsonb: input errors, operators, functions, aggregates, set-returning functions, whole rows, subscripts, tables and views; `views.sql` covers views: creation and its errors, queries through views, dependencies and CASCADE, pg_get_viewdef in both forms over a wide range of query shapes, the catalogs, psql's \d and \dv, and `op ANY/ALL (subquery)`; `prepare_cursor.sql` covers PREPARE / EXECUTE and SQL cursors; `sequences.sql` covers sequences and their options and errors, serial and identity columns through CREATE and ALTER TABLE, OWNED BY, the catalogs and psql's \d, and a pg_dump-style restore; `copy.sql` covers COPY in both directions: formats, every option and its errors, headers, ON_ERROR, files, programs, `\copy`, transactions and the error contexts; `windows.sql` covers the window functions, every frame mode and bound, RANGE offsets over each in_range type, IGNORE NULLS, window clauses and their errors; `formatting.sql` runs the to_char/to_number
 queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their
@@ -372,10 +383,10 @@ The server's allocator does the counting (`memory.rs`), and `check_for_interrupt
 - **Planner:** no cost model; plans are chosen by rule. There are no merge joins, statistics, bitmap or index-only scans, or ORDER BY through an index. Hash joins run in the executor and don't appear in EXPLAIN. EXPLAIN shows plan shapes without costs.
 - **Indexes:** btree on plain columns only. Not yet: expression, partial, INCLUDE or concurrent builds.
 - **Not implemented yet:**
-  - types: timetz, multidimensional arrays and array slices, jsonb, uuid (`json` exists only as the result of `json_build_object` / `json_build_array`)
+  - types: timetz, multidimensional arrays and array slices, uuid, jsonpath
   - DEFERRABLE UNIQUE and PRIMARY KEY constraints, EXCLUDE constraints, temporal (PERIOD) foreign keys and `ALTER CONSTRAINT`
   - session-local temporary tables (`CREATE TEMP TABLE` creates an ordinary table that outlives the session)
-  - set-returning functions nested inside select-list expressions, LATERAL
+  - set-returning functions nested inside select-list expressions, LATERAL subqueries
   - DML through views, COPY's BINARY and JSON formats; data-modifying statements in WITH, SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference)
   - record input, named composite types, and rows compared with subqueries
   - hash joins on expressions: a join whose equality compares an expression (not a plain column) runs as a nested loop, so the 10,000 × 10,000 join of the memoize regression test times out

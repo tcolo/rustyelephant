@@ -1915,8 +1915,16 @@ impl<'a> Parser<'a> {
         let alias = self.opt_alias()?;
         self.expect_kw("set")?;
         let mut assignments = Vec::new();
+        let mut subscripts = Vec::new();
         loop {
             let col = self.ident()?;
+            let mut subs = Vec::new();
+            while self.peek() == &Token::LBracket {
+                self.next();
+                subs.push(self.expr()?);
+                self.expect(&Token::RBracket)?;
+            }
+            subscripts.push(subs);
             if !self.eat_op("=") {
                 return Err(self.syntax_error());
             }
@@ -1931,7 +1939,7 @@ impl<'a> Parser<'a> {
         }
         let where_clause = if self.eat_kw("where") { Some(self.expr()?) } else { None };
         let returning = self.returning()?;
-        Ok(Statement::Update(UpdateStmt { table, table_loc, alias, assignments, where_clause, returning }))
+        Ok(Statement::Update(UpdateStmt { table, table_loc, alias, assignments, subscripts, where_clause, returning }))
     }
 
     fn delete(&mut self) -> PgResult<Statement> {
@@ -2718,9 +2726,19 @@ impl<'a> Parser<'a> {
             self.expect(&Token::RParen)?;
             return Ok(j);
         }
-        self.eat_kw("only");
+        // a function in FROM sees the items before it with or without LATERAL
+        let lateral = self.is_kw("lateral") && self.eat_kw("lateral");
+        if lateral && self.peek() == &Token::LParen {
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "LATERAL subqueries are not implemented yet"));
+        }
+        if !lateral {
+            self.eat_kw("only");
+        }
         let at = self.loc();
         let name = self.qualified_name()?;
+        if lateral && self.peek() != &Token::LParen {
+            return Err(self.syntax_error());
+        }
         if self.peek() == &Token::LParen {
             self.next();
             let mut args = Vec::new();
@@ -2738,10 +2756,33 @@ impl<'a> Parser<'a> {
             } else {
                 false
             };
-            let alias = self.opt_alias()?;
-            let col_aliases = if alias.is_some() { self.opt_col_aliases()? } else { vec![] };
+            // func_alias_clause: AS (coldefs), [AS] alias (coldefs) or a
+            // plain alias clause
+            let alias = if self.is_kw("as") && self.peek_at(1) == &Token::LParen {
+                self.next();
+                None
+            } else {
+                self.opt_alias()?
+            };
+            let (mut col_aliases, mut col_defs) = (vec![], vec![]);
+            if self.peek() == &Token::LParen {
+                if alias.is_some() && matches!(self.peek_at(2), Token::Comma | Token::RParen) {
+                    col_aliases = self.opt_col_aliases()?;
+                } else {
+                    self.next();
+                    loop {
+                        let at = self.loc();
+                        let n = self.ident()?;
+                        col_defs.push((n, self.type_name()?, at));
+                        if !self.eat(&Token::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&Token::RParen)?;
+                }
+            }
             let name = name.strip_prefix("pg_catalog.").unwrap_or(&name).to_string();
-            return Ok(FromItem::Function { name, args, alias, col_aliases, ordinality, loc: at });
+            return Ok(FromItem::Function { name, args, alias, col_aliases, col_defs, ordinality, loc: at });
         }
         let alias = self.opt_alias()?;
         let col_aliases = if alias.is_some() { self.opt_col_aliases()? } else { vec![] };
@@ -3220,7 +3261,7 @@ impl<'a> Parser<'a> {
             }
             // typed literal: int4 '42', text 'x', boolean 't' ...
             "int" | "int2" | "int4" | "int8" | "integer" | "smallint" | "bigint" | "text" | "boolean" | "bool"
-            | "real" | "float4" | "float8" | "varchar" | "numeric" | "double" | "varbit"
+            | "real" | "float4" | "float8" | "varchar" | "numeric" | "double" | "varbit" | "json" | "jsonb" | "bytea"
                 if matches!(self.peek_at(1), Token::String(_))
                     || (w == "double" && self.is_kw_at(1, "precision") && matches!(self.peek_at(2), Token::String(_))) =>
             {
@@ -3351,7 +3392,10 @@ impl<'a> Parser<'a> {
         let mut parts = vec![first];
         while self.eat(&Token::Dot) {
             if self.is_op("*") {
-                return Err(self.syntax_error());
+                // name.*: a whole-row reference
+                self.next();
+                parts.push("*".into());
+                return Ok(Expr::ColumnRef(parts, at));
             }
             parts.push(self.label()?);
         }

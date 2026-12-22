@@ -174,13 +174,14 @@ pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec
                 })
                 .collect())
         }
-        Plan::LateralFunction { left, func, args, ordinality } => {
+        Plan::LateralFunction { left, func, args, ordinality, qual, outer: left_join, width } => {
             let mut out = Vec::new();
             for lr in exec_plan(left, ctx, outer)? {
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
                     vals.push(eval(a, &lr, ctx, outer)?);
                 }
+                let before = out.len();
                 for (i, d) in srf_eval(*func, &vals, ctx)?.into_iter().enumerate() {
                     crate::interrupt::check_for_interrupts()?;
                     let mut row = lr.clone();
@@ -188,6 +189,16 @@ pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec
                     if *ordinality {
                         row.push(Datum::Int8(i as i64 + 1));
                     }
+                    if let Some(q) = qual
+                        && eval(q, &row, ctx, outer)? != Datum::Bool(true)
+                    {
+                        continue;
+                    }
+                    out.push(row);
+                }
+                if *left_join && out.len() == before {
+                    let mut row = lr;
+                    row.extend(std::iter::repeat_n(Datum::Null, *width));
                     out.push(row);
                 }
             }
@@ -961,12 +972,22 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
             Ok(Datum::Bool(m != *negated))
         }
         BExpr::Context { expr, context } => eval(expr, row, ctx, outer).map_err(|e| e.with_context(context.clone())),
-        BExpr::Row(items) => {
+        BExpr::Row(items, info) => {
             let mut vals = Vec::with_capacity(items.len());
             for i in items {
                 vals.push(eval(i, row, ctx, outer)?);
             }
-            Ok(Datum::Record(std::sync::Arc::new(vals)))
+            if info.nullable && vals.iter().all(|v| v.is_null()) {
+                return Ok(Datum::Null);
+            }
+            Ok(crate::types::RecordVal::datum(vals, info.desc.clone()))
+        }
+        BExpr::JsonConv { conv, args, ty } => {
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(eval(a, row, ctx, outer)?);
+            }
+            crate::adt::json::convert(*conv, &vals, ty)
         }
         BExpr::RowCompare { eqs, ops, or_equal } => {
             for (eq, op) in eqs.iter().zip(ops) {
@@ -1048,7 +1069,8 @@ fn run_sublink(q: &Query, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> Pg
 /// A function result as FROM columns: a record's fields, or the value
 fn srf_row(func: crate::syscat::Srf, d: Datum) -> Row {
     match (crate::syscat::srf_columns(func), d) {
-        (Some(_), Datum::Record(r)) => (*r).clone(),
+        (Some(_), Datum::Record(r)) => r.vals.clone(),
+        (None, Datum::Record(r)) if func.returns_record() => r.vals.clone(),
         (Some(cs), _) => vec![Datum::Null; cs.len()],
         (None, d) => vec![d],
     }
@@ -1065,7 +1087,8 @@ fn srf_eval(func: crate::syscat::Srf, vals: &[Datum], ctx: &ExecCtx) -> PgResult
             }
             _ => vec![Datum::Null, Datum::Null],
         };
-        return Ok(vec![Datum::Record(std::sync::Arc::new(data))]);
+        let desc = crate::syscat::srf_desc(func);
+        return Ok(vec![crate::types::RecordVal::datum(data, desc)]);
     }
     let ty = match func {
         crate::syscat::Srf::GenerateSeries => match vals.first() {

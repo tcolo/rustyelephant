@@ -273,7 +273,7 @@ pub enum FromItem {
     /// `natural`: NATURAL join, whose USING list is the common column names
     Join { kind: JoinKind, left: Box<FromItem>, right: Box<FromItem>, on: Option<Expr>, using: Vec<String>, natural: bool },
     /// set-returning function in FROM: generate_series(1, 3) AS g(x)
-    Function { name: String, args: Vec<Expr>, alias: Option<String>, col_aliases: Vec<String>, ordinality: bool, loc: Loc },
+    Function { name: String, args: Vec<Expr>, alias: Option<String>, col_aliases: Vec<String>, col_defs: Vec<(String, TypeName, Loc)>, ordinality: bool, loc: Loc },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -320,6 +320,8 @@ pub struct UpdateStmt {
     pub table_loc: Loc,
     pub alias: Option<String>,
     pub assignments: Vec<(String, Expr)>,
+    /// the subscripts of each assignment's column: SET j['a'][0] = ...
+    pub subscripts: Vec<Vec<Expr>>,
     pub where_clause: Option<Expr>,
     pub returning: Vec<SelectItem>,
 }

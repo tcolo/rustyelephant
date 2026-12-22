@@ -277,7 +277,8 @@ impl Transformer<'_> {
                 for i in items {
                     args.push(self.transform_expr(i)?);
                 }
-                Ok(Node::RowExpr { args, explicit: *explicit })
+                let names = (1..=args.len()).map(|i| format!("f{i}")).collect();
+                Ok(Node::RowExpr { args, explicit: *explicit, names, nullable: false })
             }
             // row comparisons: make_row_comparison_op()
             Expr::BinaryOp { op, left, right, .. } if matches!((&**left, &**right), (Expr::Row { .. }, Expr::Row { .. })) && op != "and" && op != "or" => {
@@ -291,7 +292,7 @@ impl Transformer<'_> {
                 for i in items {
                     args.push(self.transform_expr(i)?);
                 }
-                Ok(Node::NullTest { arg: Box::new(Node::RowExpr { args, explicit: true }), is_null: !negated })
+                Ok(Node::NullTest { arg: Box::new(Node::RowExpr { args, explicit: true, names: vec![], nullable: false }), is_null: !negated })
             }
             Expr::IsDistinctFrom { left, right, negated, .. } if matches!((&**left, &**right), (Expr::Row { .. }, Expr::Row { .. })) => {
                 // make_row_distinct_op(): OR of the fields' IS DISTINCT FROM
@@ -499,6 +500,22 @@ impl Transformer<'_> {
         // arrays, the int2vector/oidvector types, and name (a fixed-length
         // array of "char", typsubscript raw_array_subscript_handler)
         let elem_ty = if ct == 19 { Some(DataType::QChar) } else { DataType::from_oid(ct).and_then(|t| t.elem_type()) };
+        // jsonb_subscript_transform(): int4 or text subscripts
+        if ct == 3802 {
+            let i = self.transform_expr(index)?;
+            let it = expr_type(&i);
+            let int = matches!(it, 21 | 23);
+            let (want, ctx) = if int { (INT4OID, CoercionContext::Assignment) } else { (pgcat::TEXTOID, CoercionContext::Implicit) };
+            let i = if it == want { Some(i) } else { self.coerce_to_target_type(i, it, want, -1, ctx, CoercionForm::ImplicitCast)? };
+            let Some(i) = i else {
+                return Err(crate::analyze::errpos(
+                    PgError::new(code::DATATYPE_MISMATCH, format!("subscript type {} is not supported", pgcat::format_type_be(it)))
+                        .with_hint("jsonb subscript must be coercible to either integer or text."),
+                    index.location(),
+                ));
+            };
+            return Ok(Node::SubscriptingRef { container: Box::new(c), index: Box::new(i), ty: DataType::Jsonb });
+        }
         let Some(elem_ty) = elem_ty else {
             return Err(crate::analyze::errpos(
                 PgError::new(code::DATATYPE_MISMATCH, format!("cannot subscript type {} because it does not support subscripting", pgcat::format_type_be(ct))),
@@ -638,6 +655,18 @@ impl Transformer<'_> {
             d @ (FuncDetail::NotFound { .. } | FuncDetail::Multiple) => return Err(func_lookup_error(name, &oids, &d)),
             d => return Err(func_lookup_error(name, &oids, &d)),
         };
+        let sortable = |n: &Node, ordering, loc| match DataType::from_oid(expr_type(n)) {
+            Some(t) => crate::analyze::check_sortable(&t, ordering, loc),
+            None => Ok(()),
+        };
+        for ((n, ..), o) in order.iter().zip(order_by) {
+            sortable(n, true, o.expr.location())?;
+        }
+        if distinct {
+            for (n, a) in nodes.iter().zip(args) {
+                sortable(n, false, a.location())?;
+            }
+        }
         let mut declared = m.true_typeids.clone();
         let ret = pgcat::parse_coerce::enforce_generic_type_consistency(&oids, &mut declared, m.proc.ret, false)?;
         // make_fn_arguments(): unknown literals become the declared type
@@ -1211,6 +1240,14 @@ impl Transformer<'_> {
         }
         let mut declared = m.true_typeids.clone();
         let ret = pgcat::parse_coerce::enforce_generic_type_consistency(&actual, &mut declared, m.proc.ret, true)?;
+        // only unknown literals for anyelement (to_json('x')): no type to use
+        const ANYELEMENTOID: u32 = 2283;
+        if m.true_typeids.contains(&ANYELEMENTOID)
+            && !pgcat::parse_coerce::is_polymorphic_type(m.proc.ret)
+            && m.true_typeids.iter().zip(&actual).all(|(d, a)| *d != ANYELEMENTOID || *a == UNKNOWNOID)
+        {
+            return pg_err!(code::DATATYPE_MISMATCH, "could not determine polymorphic type because input has type unknown");
+        }
         for (d, a) in declared.iter_mut().zip(actual.iter()) {
             if pgcat::parse_coerce::is_polymorphic_type(*d) {
                 *d = *a;

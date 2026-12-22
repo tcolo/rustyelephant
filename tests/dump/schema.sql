@@ -60,3 +60,8 @@ COMMENT ON VIEW scored IS 'scored customers';
 COMMENT ON COLUMN scored.score IS 'the score';
 CREATE TABLE blobs (id int PRIMARY KEY, data bytea, tag bytea DEFAULT '\x00ff'::bytea);
 INSERT INTO blobs VALUES (1, '\x0001ff5c0a0d09', DEFAULT), (2, '', '\x'), (3, NULL, 'a\\b'), (4, decode('aGVsbG8gd29ybGQ=', 'base64'), DEFAULT);
+CREATE TABLE docs (id int PRIMARY KEY, body jsonb NOT NULL DEFAULT '{"v": 1, "tags": []}'::jsonb, raw json, many jsonb[], CHECK (jsonb_typeof(body) = 'object'));
+INSERT INTO docs VALUES (1, DEFAULT, '{"b" : 1,  "a":[1, 2]}', ARRAY['{"x": "a,b \"q\""}'::jsonb, 'null', NULL]), (2, '{"é": "x\ny\\z", "n": 1.50}', NULL, '{}');
+CREATE INDEX docs_body ON docs (body);
+CREATE VIEW doc_tags AS SELECT d.id, d.body ->> 'v' AS v, t.value AS tag FROM docs d, jsonb_array_elements(d.body -> 'tags') t WHERE d.body ? 'tags';
+CREATE VIEW doc_json AS SELECT to_jsonb(d) AS j, d.body['v'] AS v FROM docs d;

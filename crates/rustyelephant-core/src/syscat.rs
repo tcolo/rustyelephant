@@ -508,6 +508,7 @@ fn base_types() -> &'static [TypeRow] {
             r(D::Reg(RegKind::Namespace), 4, true, 'N', false, 'i'),
             r(D::Reg(RegKind::Role), 4, true, 'N', false, 'i'),
             r(D::Json, -1, false, 'U', false, 'i'),
+            r(D::Jsonb, -1, false, 'U', false, 'i'),
             r(D::Bit(0), -1, false, 'V', false, 'i'),
             r(D::Varbit(None), -1, false, 'V', true, 'i'),
             r(D::Bytea, -1, false, 'U', false, 'i'),
@@ -2064,8 +2065,6 @@ pub enum CatFunc {
     QuoteIdent,
     QuoteLiteral,
     QuoteNullable,
-    JsonBuildObject,
-    JsonBuildArray,
     CurrentSetting,
     /// sequence.c
     NextVal,
@@ -2088,7 +2087,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
     let cat = ctx.catalog;
     let sess = ctx.session;
     // strict functions
-    let strict = !matches!(f, F::JsonBuildObject | F::JsonBuildArray | F::QuoteNullable | F::FormatType | F::ArrayCat | F::ArrayAppend | F::ArrayPrepend | F::ArrayToString | F::PgBackendPid | F::SetConfig | F::ArrayRemove);
+    let strict = !matches!(f, F::QuoteNullable | F::FormatType | F::ArrayCat | F::ArrayAppend | F::ArrayPrepend | F::ArrayToString | F::PgBackendPid | F::SetConfig | F::ArrayRemove);
     if strict && args.iter().any(|a| a.is_null()) {
         return Ok(Datum::Null);
     }
@@ -2389,24 +2388,6 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                 None => return pg_err!(code::UNDEFINED_OBJECT, "unrecognized configuration parameter \"{name}\""),
             }
         }
-        F::JsonBuildObject => {
-            if args.len() % 2 != 0 {
-                return pg_err!(code::INVALID_PARAMETER_VALUE, "argument list must have even number of elements")
-                    .map_err(|e: PgError| e.with_hint("The arguments of json_build_object() must consist of alternating keys and values."));
-            }
-            let mut parts = Vec::new();
-            for kv in args.chunks(2) {
-                let Some(k) = kv[0].to_text() else {
-                    return pg_err!(code::INVALID_PARAMETER_VALUE, "null value not allowed for object key");
-                };
-                parts.push(format!("{} : {}", json_string(&k), json_value(&kv[1])));
-            }
-            t(format!("{{{}}}", parts.join(", ")))
-        }
-        F::JsonBuildArray => {
-            let parts: Vec<String> = args.iter().map(json_value).collect();
-            t(format!("[{}]", parts.join(", ")))
-        }
         F::QuoteIdent => t(quote_ident(&args[0].to_text().unwrap_or_default())),
         F::QuoteLiteral => t(quote_literal_e(&args[0].to_text().unwrap_or_default())),
         F::QuoteNullable => match args[0].to_text() {
@@ -2450,6 +2431,29 @@ pub enum Srf {
     PgGetSequenceData,
     /// pg_options_to_table(text[]): (option_name, option_value)
     PgOptionsToTable,
+    /// json_array_elements(), jsonb_each(), json_to_record(), ...
+    Json(crate::adt::json::JsonSrf),
+}
+
+impl Srf {
+    /// The name EXPLAIN shows
+    pub fn name(self) -> String {
+        match self {
+            Srf::Json(j) => j.name(),
+            other => format!("{other:?}").to_lowercase(),
+        }
+    }
+
+    /// Does each result row spread into columns?
+    pub fn returns_record(self) -> bool {
+        use crate::adt::json::JsonSrf as J;
+        matches!(self, Srf::PgGetSequenceData | Srf::PgOptionsToTable | Srf::Json(J::Each { .. } | J::Record { .. }))
+    }
+}
+
+/// srf_columns() as a record description
+pub fn srf_desc(f: Srf) -> crate::types::RowDesc {
+    Arc::new(srf_columns(f).unwrap_or_default().into_iter().map(|(n, t)| (n.to_string(), t)).collect())
 }
 
 /// The output columns of a function returning a record (its OUT
@@ -2464,6 +2468,9 @@ pub fn srf_columns(f: Srf) -> Option<Vec<(&'static str, DataType)>> {
 
 /// Rows of a set-returning function (one column, plus ordinality).
 pub fn srf_rows(f: Srf, args: &[Datum], ty: &DataType) -> PgResult<Vec<Datum>> {
+    if let Srf::Json(j) = f {
+        return crate::adt::json::srf_rows(j, args);
+    }
     if f == Srf::TextToTable {
         return Ok(crate::adt::varlena::text_to_array(args).unwrap_or_default());
     }
@@ -2472,7 +2479,7 @@ pub fn srf_rows(f: Srf, args: &[Datum], ty: &DataType) -> PgResult<Vec<Datum>> {
     }
     let mut out = Vec::new();
     match f {
-        Srf::PgGetSequenceData => unreachable!("evaluated by the executor"),
+        Srf::PgGetSequenceData | Srf::Json(_) => unreachable!("evaluated by the executor"),
         Srf::PgOptionsToTable => {
             if let Datum::Array(a) = &args[0] {
                 for d in &a.items {
@@ -2481,7 +2488,7 @@ pub fn srf_rows(f: Srf, args: &[Datum], ty: &DataType) -> PgResult<Vec<Datum>> {
                         Some((k, v)) => (Datum::Text(k.into()), Datum::Text(v.into())),
                         None => (Datum::Text(s.as_str().into()), Datum::Null),
                     };
-                    out.push(Datum::Record(Arc::new(vec![k, v])));
+                    out.push(crate::types::RecordVal::datum(vec![k, v], srf_desc(f)));
                 }
             }
         }
@@ -2658,41 +2665,5 @@ mod tests {
         assert_eq!(reg_name(&cat, &sess, RegKind::Type, 1043).unwrap(), "character varying");
         let tables = lookup("information_schema.tables").unwrap().oid;
         assert_eq!(reg_name(&cat, &sess, RegKind::Class, tables).unwrap(), "information_schema.tables");
-    }
-}
-
-
-fn json_string(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// How a value is written inside json (datum_to_json): numbers and
-/// booleans bare, arrays as JSON arrays, everything else as a string.
-fn json_value(d: &Datum) -> String {
-    match d {
-        Datum::Null => "null".into(),
-        Datum::Bool(b) => b.to_string(),
-        Datum::Int2(_) | Datum::Int4(_) | Datum::Int8(_) | Datum::Oid(_) => d.to_text().unwrap(),
-        Datum::Float4(_) | Datum::Float8(_) | Datum::Numeric(_) => {
-            let s = d.to_text().unwrap();
-            if s.parse::<f64>().is_ok_and(|v| v.is_finite()) { s } else { json_string(&s) }
-        }
-        Datum::Array(a) => format!("[{}]", a.items.iter().map(json_value).collect::<Vec<_>>().join(",")),
-        other => json_string(&other.to_text().unwrap_or_default()),
     }
 }

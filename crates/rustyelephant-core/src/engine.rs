@@ -645,11 +645,15 @@ impl Session {
                 })?,
                 Statement::Update(u) => describe_dml(&mut b, &u.table, u.alias.as_deref(), &u.returning, |b| {
                     let t = b.lookup_table(&u.table)?;
-                    for (c, e) in &u.assignments {
+                    for ((c, e), subs) in u.assignments.iter().zip(&u.subscripts) {
                         if matches!(e, Expr::Default) {
                             continue;
                         }
                         let ci = t.column_index(c).ok_or_else(|| no_column(c, &t.name))?;
+                        if !subs.is_empty() {
+                            b.bind_subscript_assign(ci, c, &t.columns[ci].ty, subs, e, None)?;
+                            continue;
+                        }
                         let (x, ty) = b.bind_scalar(e)?;
                         b.coerce_assign(x, &ty, c, &t.columns[ci].ty).map_err(|er| crate::analyze::assign_errpos(er, e))?;
                     }
@@ -2434,8 +2438,21 @@ fn update(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, u
     b.push_table_scope(t, u.alias.as_deref());
     b.set_expr_kind("UPDATE");
     let mut assigns: Vec<(usize, Option<BExpr>)> = Vec::new();
-    for (c, e) in &u.assignments {
+    let mut subscripted = Vec::new();
+    for ((c, e), subs) in u.assignments.iter().zip(&u.subscripts) {
         let ci = t.column_index(c).ok_or_else(|| no_column(c, &t.name))?;
+        if !subs.is_empty() {
+            // several elements of one column may be assigned: each
+            // assignment applies to the result of the one before
+            let at = assigns.iter().position(|(x, _)| *x == ci);
+            if at.is_none() || subscripted.contains(&ci) {
+                let prev = at.and_then(|i| assigns.remove(i).1);
+                let x = b.bind_subscript_assign(ci, c, &t.columns[ci].ty, subs, e, prev)?;
+                assigns.push((ci, Some(x)));
+                subscripted.push(ci);
+                continue;
+            }
+        }
         if assigns.iter().any(|(x, _)| *x == ci) {
             return pg_err!(code::SYNTAX_ERROR, "multiple assignments to same column \"{c}\"");
         }

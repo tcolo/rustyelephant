@@ -62,6 +62,9 @@ pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) 
     if let F::Bit(op) = f {
         return crate::adt::varbit::call(op, &a);
     }
+    if let F::Json(op) = f {
+        return crate::adt::json::call(op, &a);
+    }
     if let F::Bytea(op) = f {
         return crate::adt::bytea::call(op, &a);
     }

@@ -79,6 +79,7 @@ const T_REG: u8 = 15;
 const T_ARRAY: u8 = 16;
 const T_BIT: u8 = 17;
 const T_BYTEA: u8 = 18;
+const T_JSONB: u8 = 19;
 
 pub fn encode_datum(out: &mut Vec<u8>, d: &Datum) {
     match d {
@@ -142,6 +143,12 @@ pub fn encode_datum(out: &mut Vec<u8>, d: &Datum) {
             out.push(T_BYTEA);
             put_bytes(out, v);
         }
+        Datum::Jsonb(j) => {
+            out.push(T_JSONB);
+            let mut b = Vec::new();
+            j.encode(&mut b);
+            put_bytes(out, &b);
+        }
         Datum::Bit(v) => {
             out.push(T_BIT);
             out.extend_from_slice(&(v.len as u32).to_le_bytes());
@@ -201,6 +208,7 @@ pub fn decode_datum(r: &mut Reader) -> Option<Datum> {
             Datum::Bit(std::sync::Arc::new(crate::adt::varbit::VarBit { len, bytes }))
         }
         T_BYTEA => Datum::Bytea(std::sync::Arc::new(r.bytes()?.to_vec())),
+        T_JSONB => Datum::Jsonb(std::sync::Arc::new(crate::adt::json::Jb::decode(&mut r.bytes()?)?)),
         _ => return None,
     })
 }
@@ -237,6 +245,7 @@ pub fn encoded_len(row: &[Datum]) -> usize {
             Datum::Record(_) => 5 + d.to_text().map_or(0, |t| t.len()),
             Datum::Bit(v) => 5 + v.bytes.len(),
             Datum::Bytea(v) => 5 + v.len(),
+            Datum::Jsonb(j) => j.size(),
             Datum::Int2(_) => 3,
             Datum::Int4(_) | Datum::Float4(_) => 5,
             Datum::Int8(_) | Datum::Float8(_) => 9,

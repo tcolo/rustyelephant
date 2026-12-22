@@ -63,7 +63,7 @@ pub enum DFrom {
     /// a relation; `alias` when the reference name differs from it
     Rel { name: String, alias: Option<String>, col_aliases: Vec<String> },
     Sub { query: Box<DQuery>, alias: String, col_aliases: Vec<String> },
-    Func { expr: Node, alias: Option<String>, col_aliases: Vec<String>, ordinality: bool },
+    Func { expr: Node, alias: Option<String>, col_aliases: Vec<String>, ordinality: bool, lateral: bool },
     Join { kind: JoinKind, left: Box<DFrom>, right: Box<DFrom>, quals: Option<Node>, using: Vec<String> },
 }
 
@@ -83,6 +83,10 @@ pub struct Analyzer<'c> {
     depth: usize,
     /// sublink queries, referenced by index from Node::SubLink
     pub subs: Vec<DQuery>,
+    /// functions in FROM whose whole row is their one value
+    scalars: Vec<String>,
+    /// column references resolved at the innermost level so far
+    local_refs: usize,
 }
 
 fn unsupported(what: &str) -> PgError {
@@ -91,7 +95,7 @@ fn unsupported(what: &str) -> PgError {
 
 impl<'c> Analyzer<'c> {
     pub fn new(cat: &'c Catalog, sess: &'c SessionInfo) -> Self {
-        Analyzer { cat, sess, levels: Vec::new(), depth: 0, subs: Vec::new() }
+        Analyzer { cat, sess, levels: Vec::new(), depth: 0, subs: Vec::new(), scalars: Vec::new(), local_refs: 0 }
     }
 
     fn transform(&mut self, e: &Expr) -> PgResult<Node> {
@@ -155,23 +159,39 @@ impl<'c> Analyzer<'c> {
                 }
                 Ok(DFrom::Sub { query: Box::new(q), alias: refname, col_aliases: print })
             }
-            FromItem::Function { name, args, alias, col_aliases, ordinality, loc } => {
+            FromItem::Function { name, args, alias, col_aliases, col_defs, ordinality, loc } => {
+                use crate::adt::json::JsonSrf;
+                if !col_defs.is_empty() {
+                    return Err(unsupported("a column definition list"));
+                }
                 *rtes += 1;
                 let call = Expr::Func { name: name.clone(), args: args.clone(), star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc: *loc };
+                // it sees the FROM items before it, inside a join too
+                if let Some(l) = self.levels.last_mut() {
+                    l.cols = cols.clone();
+                }
+                let refs = self.local_refs;
                 let node = self.transform(&call)?;
+                let lateral = self.local_refs > refs;
                 let refname = alias.clone().unwrap_or_else(|| name.rsplit('.').next().unwrap_or(name).to_string());
                 let ty = DataType::from_oid(expr_type(&node)).unwrap_or(DataType::Unknown);
-                let mut fcols: Vec<(String, DataType)> = match ty {
-                    DataType::Record => return Err(unsupported("a record-returning function in FROM")),
-                    t => vec![(col_aliases.first().cloned().unwrap_or_else(|| refname.clone()), t)],
+                let named = |i: usize, n: &str| col_aliases.get(i).cloned().unwrap_or_else(|| n.to_string());
+                let mut fcols: Vec<(String, DataType)> = match (JsonSrf::from_src(name), ty) {
+                    (Some(JsonSrf::Each { jsonb, text }), _) => JsonSrf::each_desc(jsonb, text).into_iter().enumerate().map(|(i, (n, t))| (named(i, &n), t)).collect(),
+                    (_, DataType::Record) => return Err(unsupported("a record-returning function in FROM")),
+                    (Some(JsonSrf::ArrayElements { .. }), t) => vec![(named(0, "value"), t)],
+                    (_, t) => vec![(named(0, &refname), t)],
                 };
+                if fcols.len() == 1 && !*ordinality {
+                    self.scalars.push(refname.clone());
+                }
                 if *ordinality {
-                    fcols.push((col_aliases.get(1).cloned().unwrap_or_else(|| "ordinality".into()), DataType::Int8));
+                    fcols.push((named(fcols.len(), "ordinality"), DataType::Int8));
                 }
                 // a function's column names are always printed
                 let print: Vec<String> = fcols.iter().map(|c| c.0.clone()).collect();
                 cols.extend(fcols.into_iter().map(|(n, t)| (refname.clone(), n, t)));
-                Ok(DFrom::Func { expr: node, alias: Some(refname), col_aliases: print, ordinality: *ordinality })
+                Ok(DFrom::Func { expr: node, alias: Some(refname), col_aliases: print, ordinality: *ordinality, lateral })
             }
             FromItem::Join { kind, left, right, on, using, natural } => {
                 *rtes += 1;
@@ -480,6 +500,22 @@ impl ParseState for Analyzer<'_> {
                 None => lvl.cols.iter().position(|c| c.0.starts_with('\0') && c.1 == name).or_else(|| lvl.cols.iter().position(|c| c.1 == name)),
                 Some(q) => lvl.cols.iter().position(|c| c.0 == q && c.1 == name),
             };
+            // a relation's name (or name.*) is its whole row
+            let rel = if name == "*" { qual } else if qual.is_none() { Some(name) } else { None };
+            let whole = match rel {
+                Some(r) if found.is_none() => lvl.cols.iter().position(|c| c.0 == r).map(|i| (r, i)),
+                _ => None,
+            };
+            if up == 0 && (found.is_some() || whole.is_some()) {
+                self.local_refs += 1;
+            }
+            if let Some((r, i)) = whole {
+                if self.scalars.iter().any(|s| s == r) {
+                    return Ok(Node::Var { index: i, levels_up: up, ty: lvl.cols[i].2.clone() });
+                }
+                // no fields: ruleutils.rs prints it as name.*
+                return Ok(Node::RowExpr { args: vec![], explicit: false, names: vec![r.to_string()], nullable: false });
+            }
             if let Some(i) = found {
                 return Ok(Node::Var { index: i, levels_up: up, ty: lvl.cols[i].2.clone() });
             }

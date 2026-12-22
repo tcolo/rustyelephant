@@ -342,7 +342,11 @@ impl Ctx {
                     self.buf.push(')');
                 }
             }
-            Node::RowExpr { args, explicit } => {
+            // a whole-row Var (viewdef.rs)
+            Node::RowExpr { args, explicit: false, names, .. } if args.is_empty() && names.len() == 1 => {
+                self.buf.push_str(&format!("{}.*", quote_identifier(&names[0])));
+            }
+            Node::RowExpr { args, explicit, .. } => {
                 self.buf.push_str(if *explicit { "ROW(" } else { "(" });
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
@@ -354,7 +358,7 @@ impl Ctx {
             }
             Node::SubscriptingRef { container, index, .. } => {
                 // the container is parenthesized unless it is a Var
-                let parens = !matches!(**container, Node::Var { .. });
+                let parens = !matches!(**container, Node::Var { .. } | Node::SubscriptingRef { .. });
                 if parens {
                     self.buf.push('(');
                 }
@@ -1089,7 +1093,10 @@ impl Ctx {
                 self.buf.push_str(&format!(" {}", quote_identifier(alias)));
                 self.column_alias_list(col_aliases);
             }
-            DFrom::Func { expr, alias, col_aliases, ordinality } => {
+            DFrom::Func { expr, alias, col_aliases, ordinality, lateral } => {
+                if *lateral {
+                    self.buf.push_str("LATERAL ");
+                }
                 self.rule_expr(expr, true);
                 if *ordinality {
                     self.buf.push_str(" WITH ORDINALITY");

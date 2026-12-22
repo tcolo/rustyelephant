@@ -10,6 +10,7 @@
 use crate::adt::float::FloatOp;
 use crate::adt::varbit::BitOp;
 use crate::adt::bytea::ByteaOp;
+use crate::adt::json::JsonOp;
 use crate::adt::hashfn::HashOp;
 use crate::numeric::NumOp;
 use crate::adt::int::IntOp;
@@ -93,6 +94,44 @@ static TABLE: &[(&str, ScalarFunc, ArgMode)] = &[
     ("bytea_larger", F::Bytea(ByteaOp::Larger), Declared),
     ("bytea_smaller", F::Bytea(ByteaOp::Smaller), Declared),
     ("byteacmp", F::Bytea(ByteaOp::Cmp), Declared),
+    // jsonfuncs.c, json.c, jsonb.c, jsonb_op.c
+    ("json_object_field", F::Json(JsonOp::ObjectField { jsonb: false, text: false }), Declared),
+    ("json_object_field_text", F::Json(JsonOp::ObjectField { jsonb: false, text: true }), Declared),
+    ("json_array_element", F::Json(JsonOp::ArrayElement { jsonb: false, text: false }), Declared),
+    ("json_array_element_text", F::Json(JsonOp::ArrayElement { jsonb: false, text: true }), Declared),
+    ("json_extract_path", F::Json(JsonOp::ExtractPath { jsonb: false, text: false }), Declared),
+    ("json_extract_path_text", F::Json(JsonOp::ExtractPath { jsonb: false, text: true }), Declared),
+    ("json_array_length", F::Json(JsonOp::ArrayLength { jsonb: false }), Declared),
+    ("json_typeof", F::Json(JsonOp::Typeof { jsonb: false }), Declared),
+    ("json_strip_nulls", F::Json(JsonOp::StripNulls { jsonb: false }), Declared),
+    ("json_object", F::Json(JsonOp::Object { jsonb: false }), Declared),
+    ("json_object_two_arg", F::Json(JsonOp::Object { jsonb: false }), Declared),
+    ("jsonb_object_field", F::Json(JsonOp::ObjectField { jsonb: true, text: false }), Declared),
+    ("jsonb_object_field_text", F::Json(JsonOp::ObjectField { jsonb: true, text: true }), Declared),
+    ("jsonb_array_element", F::Json(JsonOp::ArrayElement { jsonb: true, text: false }), Declared),
+    ("jsonb_array_element_text", F::Json(JsonOp::ArrayElement { jsonb: true, text: true }), Declared),
+    ("jsonb_extract_path", F::Json(JsonOp::ExtractPath { jsonb: true, text: false }), Declared),
+    ("jsonb_extract_path_text", F::Json(JsonOp::ExtractPath { jsonb: true, text: true }), Declared),
+    ("jsonb_array_length", F::Json(JsonOp::ArrayLength { jsonb: true }), Declared),
+    ("jsonb_typeof", F::Json(JsonOp::Typeof { jsonb: true }), Declared),
+    ("jsonb_strip_nulls", F::Json(JsonOp::StripNulls { jsonb: true }), Declared),
+    ("jsonb_object", F::Json(JsonOp::Object { jsonb: true }), Declared),
+    ("jsonb_object_two_arg", F::Json(JsonOp::Object { jsonb: true }), Declared),
+    ("jsonb_contains", F::Json(JsonOp::Contains), Declared),
+    ("jsonb_contained", F::Json(JsonOp::Contained), Declared),
+    ("jsonb_exists", F::Json(JsonOp::Exists), Declared),
+    ("jsonb_exists_any", F::Json(JsonOp::ExistsAny), Declared),
+    ("jsonb_exists_all", F::Json(JsonOp::ExistsAll), Declared),
+    ("jsonb_concat", F::Json(JsonOp::Concat), Declared),
+    ("jsonb_delete", F::Json(JsonOp::DeleteKey), Declared),
+    ("jsonb_delete_idx", F::Json(JsonOp::DeleteIdx), Declared),
+    ("jsonb_delete_array", F::Json(JsonOp::DeleteKeys), Declared),
+    ("jsonb_delete_path", F::Json(JsonOp::DeletePath), Declared),
+    ("jsonb_set", F::Json(JsonOp::Set), Declared),
+    ("jsonb_set_lax", F::Json(JsonOp::SetLax), Declared),
+    ("jsonb_insert", F::Json(JsonOp::Insert), Declared),
+    ("jsonb_pretty", F::Json(JsonOp::Pretty), Declared),
+    ("jsonb_cmp", F::Json(JsonOp::Cmp), Declared),
     // varbit.c
     ("bitcat", F::Bit(BitOp::Cat), Declared),
     ("bit_and", F::Bit(BitOp::And), Declared),
@@ -431,10 +470,6 @@ static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
     ("pg_relation_size", C::RelationSize, Declared),
     ("pg_total_relation_size", C::RelationSize, Declared),
     ("pg_indexes_size", C::RelationSize, Declared),
-    ("json_build_object", C::JsonBuildObject, Declared),
-    ("json_build_object_noargs", C::JsonBuildObject, Declared),
-    ("json_build_array", C::JsonBuildArray, Declared),
-    ("json_build_array_noargs", C::JsonBuildArray, Declared),
     ("set_config_by_name", C::SetConfig, Declared),
     ("pg_isolation_test_session_is_blocked", C::IsolationTestSessionIsBlocked, Declared),
     ("show_config_by_name", C::CurrentSetting, Declared),

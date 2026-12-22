@@ -142,7 +142,8 @@ fn expr(e: BExpr, cat: &Catalog, s: &Settings) -> BExpr {
         BExpr::Cat { func, args, ty } => BExpr::Cat { func, args: args.into_iter().map(|y| expr(y, cat, s)).collect(), ty },
         BExpr::SrfCall { func, args } => BExpr::SrfCall { func, args: args.into_iter().map(|y| expr(y, cat, s)).collect() },
         BExpr::ArrayCons { items, elem } => BExpr::ArrayCons { items: items.into_iter().map(|y| expr(y, cat, s)).collect(), elem },
-        BExpr::Row(items) => BExpr::Row(items.into_iter().map(|y| expr(y, cat, s)).collect()),
+        BExpr::Row(items, info) => BExpr::Row(items.into_iter().map(|y| expr(y, cat, s)).collect(), info),
+        BExpr::JsonConv { conv, args, ty } => BExpr::JsonConv { conv, args: args.into_iter().map(|y| expr(y, cat, s)).collect(), ty },
         BExpr::RowCompare { eqs, ops, or_equal } => BExpr::RowCompare {
             eqs: eqs.into_iter().map(|y| expr(y, cat, s)).collect(),
             ops: ops.into_iter().map(|y| expr(y, cat, s)).collect(),
@@ -450,11 +451,11 @@ fn walk(p: &Plan, d: usize, out: &mut Vec<String>) {
             walk(nonrec, d + 1, out);
             walk(rec, d + 1, out);
         }
-        Plan::FunctionScan { func, .. } => line(out, d, format!("Function Scan on {}", format!("{func:?}").to_lowercase())),
+        Plan::FunctionScan { func, .. } => line(out, d, format!("Function Scan on {}", func.name())),
         Plan::LateralFunction { left, func, .. } => {
             line(out, d, "Nested Loop".into());
             walk(left, d + 1, out);
-            line(out, d + 1, format!("Function Scan on {}", format!("{func:?}").to_lowercase()));
+            line(out, d + 1, format!("Function Scan on {}", func.name()));
         }
         Plan::SeqScan { table } => line(out, d, format!("Seq Scan on {table}")),
         Plan::IndexScan { table, index, ranges } => {
