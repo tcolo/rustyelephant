@@ -260,7 +260,28 @@ impl<'a> Parser<'a> {
                     }
                     Ok(Statement::Select(Box::new(s)))
                 }
-                "with" => Ok(Statement::Select(Box::new(self.select_stmt()?))),
+                "with" => {
+                    let start = self.i;
+                    let with = self.with_clause()?;
+                    // INSERT, UPDATE or DELETE with WITH queries
+                    let mut s = if self.is_kw("insert") {
+                        self.insert()?
+                    } else if self.is_kw("update") {
+                        self.update()?
+                    } else if self.is_kw("delete") {
+                        self.delete()?
+                    } else {
+                        self.i = start;
+                        return Ok(Statement::Select(Box::new(self.select_stmt()?)));
+                    };
+                    match &mut s {
+                        Statement::Insert(i) => i.with = Some(with),
+                        Statement::Update(u) => u.with = Some(with),
+                        Statement::Delete(d) => d.with = Some(with),
+                        _ => unreachable!(),
+                    }
+                    Ok(s)
+                }
                 "insert" => self.insert(),
                 "update" => self.update(),
                 "delete" => self.delete(),
@@ -2089,7 +2110,7 @@ impl<'a> Parser<'a> {
         };
         let on_conflict = if self.is_kw("on") { Some(Box::new(self.on_conflict(&table)?)) } else { None };
         let returning = self.returning()?;
-        Ok(Statement::Insert(InsertStmt { table, table_loc, alias, columns, column_locs, source, on_conflict, returning, overriding }))
+        Ok(Statement::Insert(InsertStmt { with: None, table, table_loc, alias, columns, column_locs, source, on_conflict, returning, overriding }))
     }
 
     /// opt_on_conflict
@@ -2119,7 +2140,7 @@ impl<'a> Parser<'a> {
             None
         };
         self.expect_kw("do")?;
-        let mut update = UpdateStmt { table: table.to_string(), table_loc: Loc::NONE, alias: None, assignments: vec![], target_locs: vec![], subscripts: vec![], where_clause: None, returning: vec![] };
+        let mut update = UpdateStmt { with: None, multi: vec![], from: vec![], table: table.to_string(), table_loc: Loc::NONE, alias: None, assignments: vec![], target_locs: vec![], subscripts: vec![], where_clause: None, returning: vec![] };
         let action = if self.eat_kw("nothing") {
             return Ok(OnConflict { action: ConflictAction::Nothing, infer, update, loc });
         } else if self.eat_kw("select") {
@@ -2130,7 +2151,7 @@ impl<'a> Parser<'a> {
         } else {
             self.expect_kw("update")?;
             self.expect_kw("set")?;
-            (update.assignments, update.target_locs, update.subscripts) = self.set_clause_list()?;
+            (update.assignments, update.target_locs, update.subscripts, update.multi) = self.set_clause_list()?;
             ConflictAction::Update
         };
         if self.eat_kw("where") {
@@ -2168,10 +2189,11 @@ impl<'a> Parser<'a> {
     /// set_clause_list: the assignments, the locations of their columns,
     /// and their subscripts
     #[allow(clippy::type_complexity)]
-    fn set_clause_list(&mut self) -> PgResult<(Vec<(String, Expr)>, Vec<Loc>, Vec<Vec<Expr>>)> {
+    fn set_clause_list(&mut self) -> PgResult<(Vec<(String, Expr)>, Vec<Loc>, Vec<Vec<Expr>>, Vec<(usize, Expr)>)> {
         let mut assignments = Vec::new();
         let mut target_locs = Vec::new();
         let mut subscripts = Vec::new();
+        let mut multi = Vec::new();
         loop {
             if self.eat(&Token::LParen) {
                 // (a, b) = ROW(x, y) or (x, y)
@@ -2188,7 +2210,26 @@ impl<'a> Parser<'a> {
                     return Err(self.syntax_error());
                 }
                 let at = self.loc();
-                let vals = self.multi_values()?;
+                let vals = if self.peek() == &Token::LParen && (self.is_kw_at(1, "select") || self.is_kw_at(1, "with") || self.is_kw_at(1, "values")) {
+                    self.next();
+                    let q = self.select_stmt()?;
+                    self.expect(&Token::RParen)?;
+                    self.multi_subquery(q, cols.len(), at, &mut multi)
+                } else {
+                    let vals = self.multi_values()?;
+                    let star = |e: &Expr| matches!(e, Expr::ColumnRef(p, _) if p.len() > 1 && p.last().is_some_and(|x| x == "*"));
+                    if vals.iter().any(star) && !vals.contains(&Expr::Default) {
+                        // ROW(t.*, ...): as many values as t has columns
+                        let item = |e: Expr| match e {
+                            Expr::ColumnRef(p, l) if p.len() > 1 && p.last().is_some_and(|x| x == "*") => SelectItem::Star(Some(p[p.len() - 2].clone()), (l, l)),
+                            expr => SelectItem::Expr { expr, alias: None },
+                        };
+                        let q = SelectStmt { targets: vals.into_iter().map(item).collect(), ..Default::default() };
+                        self.multi_subquery(q, cols.len(), at, &mut multi)
+                    } else {
+                        vals
+                    }
+                };
                 let cerr = |m: &str| errpos_loc(PgError::new(code::SYNTAX_ERROR, m), at);
                 if vals.len() != cols.len() {
                     return Err(cerr("number of columns does not match number of values"));
@@ -2220,7 +2261,32 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        Ok((assignments, target_locs, subscripts))
+        Ok((assignments, target_locs, subscripts, multi))
+    }
+
+    /// SET (a, b) = (SELECT ...)
+    fn multi_subquery(&self, q: SelectStmt, n: usize, at: Loc, multi: &mut Vec<(usize, Expr)>) -> Vec<Expr> {
+        // one subquery for each column
+        let names: Vec<String> = (1..=n).map(|i| format!("column{i}")).collect();
+        let vals = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                // errors of the assignment are the output column's
+                let at = match q.targets.get(i) {
+                    Some(SelectItem::Expr { expr, .. }) => expr.location().map_or(at, |l| Loc(l as i32)),
+                    _ => at,
+                };
+                let one = SelectStmt {
+                    targets: vec![SelectItem::Expr { expr: Expr::ColumnRef(vec![n.clone()], Loc::NONE), alias: None }],
+                    from: vec![FromItem::Subquery { query: Box::new(q.clone()), alias: "multi".into(), col_aliases: names.clone() }],
+                    ..Default::default()
+                };
+                Expr::ScalarSubquery(Box::new(one), at)
+            })
+            .collect();
+        multi.push((n, Expr::Exists { query: Box::new(q), negated: false, loc: at }));
+        vals
     }
 
     /// The right side of (a, b) = ...: a row's fields, each an expression
@@ -2228,9 +2294,6 @@ impl<'a> Parser<'a> {
     fn multi_values(&mut self) -> PgResult<Vec<Expr>> {
         let at = self.loc();
         let row = self.is_kw("row") && self.peek_at(1) == &Token::LParen;
-        if !row && self.peek() == &Token::LParen && (self.is_kw_at(1, "select") || self.is_kw_at(1, "with") || self.is_kw_at(1, "values")) {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "UPDATE ... SET (columns) = (SELECT ...) is not implemented yet"));
-        }
         let not_row = |at: Loc| errpos_loc(PgError::new(code::FEATURE_NOT_SUPPORTED, "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression"), at);
         if row {
             self.next();
@@ -2274,13 +2337,11 @@ impl<'a> Parser<'a> {
         let table = self.qualified_name()?;
         let alias = self.opt_alias()?;
         self.expect_kw("set")?;
-        let (assignments, target_locs, subscripts) = self.set_clause_list()?;
-        if self.is_kw("from") {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "UPDATE ... FROM is not implemented yet"));
-        }
+        let (assignments, target_locs, subscripts, multi) = self.set_clause_list()?;
+        let from = if self.eat_kw("from") { self.from_list()? } else { vec![] };
         let where_clause = if self.eat_kw("where") { Some(self.expr()?) } else { None };
         let returning = self.returning()?;
-        Ok(Statement::Update(UpdateStmt { table, table_loc, alias, assignments, target_locs, subscripts, where_clause, returning }))
+        Ok(Statement::Update(UpdateStmt { with: None, table, table_loc, alias, assignments, target_locs, subscripts, multi, from, where_clause, returning }))
     }
 
     fn delete(&mut self) -> PgResult<Statement> {
@@ -2289,9 +2350,10 @@ impl<'a> Parser<'a> {
         let table_loc = self.loc();
         let table = self.qualified_name()?;
         let alias = self.opt_alias()?;
+        let using = if self.eat_kw("using") { self.from_list()? } else { vec![] };
         let where_clause = if self.eat_kw("where") { Some(self.expr()?) } else { None };
         let returning = self.returning()?;
-        Ok(Statement::Delete(DeleteStmt { table, table_loc, alias, where_clause, returning }))
+        Ok(Statement::Delete(DeleteStmt { with: None, table, table_loc, alias, using, where_clause, returning }))
     }
 
     // ------------------------------------------------------------------
@@ -2358,8 +2420,8 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        if self.is_kw("insert") || self.is_kw("update") || self.is_kw("delete") || self.is_kw("merge") {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "WITH in front of INSERT, UPDATE, DELETE or MERGE is not implemented yet"));
+        if self.is_kw("merge") {
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "WITH in front of MERGE is not implemented yet"));
         }
         Ok(WithClause { recursive, ctes })
     }
@@ -2484,11 +2546,7 @@ impl<'a> Parser<'a> {
             s.into = Some((self.qualified_name()?, at));
         }
         if self.eat_kw("from") {
-            s.from.push(self.from_item()?);
-            while self.eat(&Token::Comma) {
-                s.from.push(self.from_item()?);
-                self.deeper(JOIN_LEVELS)?;
-            }
+            s.from = self.from_list()?;
         }
         if self.eat_kw("where") {
             s.where_clause = Some(self.expr()?);
@@ -2983,6 +3041,15 @@ impl<'a> Parser<'a> {
     fn is_join_keyword(&self) -> bool {
         // these are non-reserved in PG only in some contexts; treat as join syntax
         false
+    }
+
+    fn from_list(&mut self) -> PgResult<Vec<FromItem>> {
+        let mut items = vec![self.from_item()?];
+        while self.eat(&Token::Comma) {
+            items.push(self.from_item()?);
+            self.deeper(JOIN_LEVELS)?;
+        }
+        Ok(items)
     }
 
     fn from_item(&mut self) -> PgResult<FromItem> {

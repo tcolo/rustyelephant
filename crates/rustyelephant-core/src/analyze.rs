@@ -321,13 +321,7 @@ impl<'a> Binder<'a> {
         // statement (and, in WITH RECURSIVE, to each other)
         if let Some(w) = &s.with {
             let base = self.ctes.len();
-            for (i, c) in w.ctes.iter().enumerate() {
-                if w.ctes[..i].iter().any(|d| d.name == c.name) {
-                    return Err(errpos(PgError::new("42712", format!("WITH query name \"{}\" specified more than once", c.name)), c.loc.get()));
-                }
-                self.ctes.push(CteDef { name: c.name.clone(), columns: c.columns.clone(), query: (*c.query).clone(), recursive: w.recursive, loc: c.loc, worktable: None });
-            }
-            let r = if w.recursive { crate::parse_cte::check_recursion(w) } else { Ok(()) };
+            let r = self.push_with(w);
             let mut inner = s.clone();
             inner.with = None;
             let r = r.and_then(|()| self.bind_query(&inner, resolve));
@@ -375,11 +369,11 @@ impl<'a> Binder<'a> {
         r
     }
 
-    fn bind_select_core(&mut self, s: &SelectStmt, tail: bool) -> PgResult<Query> {
-        let order_by: &[ast::OrderItem] = if tail { &s.order_by } else { &[] };
-        // FROM
+    /// transformFromClause(): the join of a FROM list, whose columns become
+    /// those of the scope
+    fn bind_from_list(&mut self, from: &[FromItem]) -> PgResult<Plan> {
         let mut plan = Plan::Result;
-        for (i, item) in s.from.iter().enumerate() {
+        for (i, item) in from.iter().enumerate() {
             let bound = self.bind_from_item(item);
             // a function whose arguments name earlier FROM items is LATERAL
             let lateral_retry = i > 0
@@ -421,6 +415,45 @@ impl<'a> Binder<'a> {
             }
         }
 
+        Ok(plan)
+    }
+
+    /// The FROM list of UPDATE or the USING list of DELETE. The scope has
+    /// the target; the columns of the list come after its own. Returns the
+    /// list's plan and width
+    pub fn bind_dml_from(&mut self, from: &[FromItem]) -> PgResult<(Plan, usize)> {
+        // subqueries and functions there cannot reference the target
+        let s = self.scope();
+        let target = std::mem::take(&mut s.entries);
+        let width = std::mem::take(&mut s.width);
+        s.unseen.extend(target.iter().cloned());
+        let plan = self.bind_from_list(from);
+        let s = self.scope();
+        s.unseen.truncate(s.unseen.len() - target.len());
+        let list = std::mem::replace(&mut s.entries, target);
+        let list_width = std::mem::replace(&mut s.width, width);
+        s.width += list_width;
+        let plan = plan?;
+        let list = shift_entries(list, width);
+        check_duplicate_aliases(&self.scope().entries, &list)?;
+        self.scope().entries.extend(list);
+        Ok((plan, list_width))
+    }
+
+    /// The WITH clause of INSERT, UPDATE or DELETE, for the whole statement
+    pub fn push_with(&mut self, w: &ast::WithClause) -> PgResult<()> {
+        for (i, c) in w.ctes.iter().enumerate() {
+            if w.ctes[..i].iter().any(|d| d.name == c.name) {
+                return Err(errpos(PgError::new("42712", format!("WITH query name \"{}\" specified more than once", c.name)), c.loc.get()));
+            }
+            self.ctes.push(CteDef { name: c.name.clone(), columns: c.columns.clone(), query: (*c.query).clone(), recursive: w.recursive, loc: c.loc, worktable: None });
+        }
+        if w.recursive { crate::parse_cte::check_recursion(w) } else { Ok(()) }
+    }
+
+    fn bind_select_core(&mut self, s: &SelectStmt, tail: bool) -> PgResult<Query> {
+        let order_by: &[ast::OrderItem] = if tail { &s.order_by } else { &[] };
+        let mut plan = self.bind_from_list(&s.from)?;
         // WHERE
         if let Some(w) = &s.where_clause {
             self.scope().mode = Mode::NoAgg("WHERE");
@@ -865,7 +898,7 @@ impl<'a> Binder<'a> {
         match t {
             SelectItem::Star(qual, at) => {
                 let entries = self.scopes.last().unwrap().entries.clone();
-                if entries.is_empty() {
+                if entries.is_empty() && qual.is_none() {
                     return pg_err!(code::SYNTAX_ERROR, "SELECT * with no tables specified is not valid");
                 }
                 let mut out = Vec::new();
@@ -898,9 +931,20 @@ impl<'a> Binder<'a> {
                         out.push((e, OutputColumn { name: c.name.clone(), ty, table_oid: ent.table_oid, attnum: c.attnum }));
                     }
                 }
+                if !found
+                    && let Some(q) = qual
+                    && let Some(e) = self.scopes.iter().rev().skip(1).find_map(|s| s.entries.iter().find(|e| &e.alias == q)).cloned()
+                {
+                    // a relation of an outer query
+                    for c in &e.cols {
+                        let (x, ty) = self.bind_expr(&Expr::ColumnRef(vec![q.clone(), c.name.clone()], Loc::NONE))?;
+                        out.push((x, OutputColumn { name: c.name.clone(), ty, table_oid: e.table_oid, attnum: c.attnum }));
+                    }
+                    return Ok(out);
+                }
                 if !found {
                     let q = qual.clone().unwrap_or_default();
-                    return Err(self.missing_rte(&q));
+                    return Err(errpos(self.missing_rte(&q), at.0.get()));
                 }
                 if self.stars.is_some() {
                     self.note_star(&entries, qual.as_deref(), *at);

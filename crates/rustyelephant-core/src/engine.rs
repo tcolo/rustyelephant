@@ -508,6 +508,19 @@ impl<'a> TxnRows<'a> {
     }
 }
 
+/// The name under which a statement's own catalog has its target, if that
+/// has no primary key: the rows then come with their key (the ctid) as one
+/// more column
+const KEYED: char = '\0';
+
+/// A row with its key, if the table was asked for that way
+fn keyed(table: &str, (mut key, mut row): (Vec<Datum>, Row)) -> Row {
+    if table.starts_with(KEYED) {
+        row.append(&mut key);
+    }
+    row
+}
+
 impl RowSource for TxnRows<'_> {
     fn scan(&self, table: &str) -> PgResult<Vec<Row>> {
         let t = self
@@ -515,10 +528,13 @@ impl RowSource for TxnRows<'_> {
             .tables
             .get(table)
             .ok_or_else(|| PgError::new(code::UNDEFINED_TABLE, format!("relation \"{table}\" does not exist")))?;
-        Ok(self.storage.scan(self.txn, t.oid)?.into_iter().map(|(_, r)| r).collect())
+        Ok(self.storage.scan(self.txn, t.oid)?.into_iter().map(|r| keyed(table, r)).collect())
     }
 
     fn scan_first(&self, table: &str, n: usize) -> PgResult<(Vec<Row>, Option<Vec<Datum>>)> {
+        if table.starts_with(KEYED) {
+            return Ok((self.scan(table)?, None));
+        }
         let t = lookup(self.catalog, table)?;
         self.storage.scan_first(self.txn, t.oid, n)
     }
@@ -530,12 +546,12 @@ impl RowSource for TxnRows<'_> {
 
     fn index_scan(&self, table: &str, index: &str, range: &KeyRange) -> PgResult<Vec<Row>> {
         let t = lookup(self.catalog, table)?;
-        Ok(rows_by_index(self.storage, self.txn, t, index, range)?.into_iter().map(|(_, r)| r).collect())
+        Ok(rows_by_index(self.storage, self.txn, t, index, range)?.into_iter().map(|r| keyed(table, r)).collect())
     }
 
     fn index_scan_all(&self, table: &str, index: &str, ranges: &[KeyRange]) -> PgResult<Vec<Row>> {
         let t = lookup(self.catalog, table)?;
-        Ok(rows_by_index_ranges(self.storage, self.txn, t, index, ranges)?.into_iter().map(|(_, r)| r).collect())
+        Ok(rows_by_index_ranges(self.storage, self.txn, t, index, ranges)?.into_iter().map(|r| keyed(table, r)).collect())
     }
 
     fn blocking_pid(&self, pid: i32) -> Option<i32> {
@@ -815,6 +831,9 @@ impl Session {
         self.with_read_txn(move |db, txn, info| {
             let cat = db.catalog(txn, info)?;
             let mut b = Binder::new(&cat, info, &hints);
+            if let Statement::Insert(InsertStmt { with: Some(w), .. }) | Statement::Update(UpdateStmt { with: Some(w), .. }) | Statement::Delete(DeleteStmt { with: Some(w), .. }) = &stmt {
+                b.push_with(w)?;
+            }
             let cols = match &stmt {
                 Statement::DeclareCursor { .. } | Statement::CloseCursor { .. } => None,
                 Statement::Execute { name, .. } => {
@@ -847,6 +866,9 @@ impl Session {
                 })?,
                 Statement::Update(u) => describe_dml(&mut b, &u.table, u.alias.as_deref(), &u.returning, |b| {
                     let t = TargetRel::open(b.catalog, &u.table)?;
+                    if !u.from.is_empty() {
+                        b.bind_dml_from(&u.from)?;
+                    }
                     crate::conflict::bind_set(b, &t, u)?;
                     b.set_expr_kind("WHERE");
                     if let Some(w) = &u.where_clause {
@@ -855,6 +877,9 @@ impl Session {
                     Ok(())
                 })?,
                 Statement::Delete(d) => describe_dml(&mut b, &d.table, d.alias.as_deref(), &d.returning, |b| {
+                    if !d.using.is_empty() {
+                        b.bind_dml_from(&d.using)?;
+                    }
                     if let Some(w) = &d.where_clause {
                         b.bind_bool(w, "WHERE")?;
                     }
@@ -1446,7 +1471,7 @@ impl Session {
                     return Ok(ExecResult::command("CREATE TABLE AS"));
                 }
                 let cat2 = db.catalog(txn, &info)?;
-                let ins = InsertStmt { table: name.clone(), table_loc: crate::ast::Loc::NONE, alias: None, on_conflict: None, columns: vec![], column_locs: vec![], source: InsertSource::Select(query.clone()), returning: vec![], overriding: None };
+                let ins = InsertStmt { table: name.clone(), with: None, table_loc: crate::ast::Loc::NONE, alias: None, on_conflict: None, columns: vec![], column_locs: vec![], source: InsertSource::Select(query.clone()), returning: vec![], overriding: None };
                 let r = insert(storage, txn, &cat2, &info, &ins, params, param_types, &mut self.ri)?;
                 let n = r.tag.rsplit(' ').next().unwrap_or("0").to_string();
                 Ok(ExecResult::command(&format!("SELECT {n}")))
@@ -2318,6 +2343,10 @@ fn explain_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
     let start = std::time::Instant::now();
     let mut b = Binder::new(cat, info, param_types);
     b.explain = Some(Registry::default());
+    if let Statement::Insert(InsertStmt { with: Some(w), .. }) | Statement::Update(UpdateStmt { with: Some(w), .. }) | Statement::Delete(DeleteStmt { with: Some(w), .. }) = stmt {
+        b.push_with(w)?;
+    }
+    let mut own_catalog = None;
     // UPDATE and DELETE: the scan that finds the rows (matching_rows)
     let target_scan = |b: &mut Binder, rel: &TargetRel, target: &Target, alias: Option<&str>, w: &Option<Expr>| -> PgResult<Query> {
         let t = target.table;
@@ -2406,13 +2435,27 @@ fn explain_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
             let rel = open(&u.table, u.table_loc)?;
             let target = crate::rewrite::resolve(cat, info, rel, Command::Update, &mut update_items(&rel, u)?)?;
             modify = Some(Modify { operation: "Update", table: &target.table.name, alias: shown(&rel, &target, u.alias.as_deref()), conflict: None });
-            target_scan(&mut b, &rel, &target, u.alias.as_deref(), &u.where_clause)?
+            if u.from.is_empty() {
+                target_scan(&mut b, &rel, &target, u.alias.as_deref(), &u.where_clause)?
+            } else {
+                rel.push_scope(&mut b, u.alias.as_deref());
+                let (q, _, own) = join_plan(&mut b, cat, &target, shown(&rel, &target, u.alias.as_deref()), &u.from, &u.where_clause, ps)?;
+                own_catalog = own;
+                q
+            }
         }
         Statement::Delete(d) => {
             let rel = open(&d.table, d.table_loc)?;
             let target = crate::rewrite::resolve(cat, info, rel, Command::Delete, &mut vec![])?;
             modify = Some(Modify { operation: "Delete", table: &target.table.name, alias: shown(&rel, &target, d.alias.as_deref()), conflict: None });
-            target_scan(&mut b, &rel, &target, d.alias.as_deref(), &d.where_clause)?
+            if d.using.is_empty() {
+                target_scan(&mut b, &rel, &target, d.alias.as_deref(), &d.where_clause)?
+            } else {
+                rel.push_scope(&mut b, d.alias.as_deref());
+                let (q, _, own) = join_plan(&mut b, cat, &target, shown(&rel, &target, d.alias.as_deref()), &d.using, &d.where_clause, ps)?;
+                own_catalog = own;
+                q
+            }
         }
         _ => return pg_err!(code::FEATURE_NOT_SUPPORTED, "EXPLAIN of this statement is not implemented yet"),
     };
@@ -2439,7 +2482,7 @@ fn explain_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
         crate::exec::run_discard(&q, &ctx)?;
         run = Some((&instr, start.elapsed()));
     }
-    let lines = crate::explain::explain(cat, &reg, o, &crate::explain::Statement { query: &q, modify, params, param_types, planning, run });
+    let lines = crate::explain::explain(own_catalog.as_ref().unwrap_or(cat), &reg, o, &crate::explain::Statement { query: &q, modify, params, param_types, planning, run });
     Ok(explain_result(lines, o.format))
 }
 
@@ -2764,18 +2807,24 @@ fn returning_result(
     params: &[Datum],
     param_types: &[Option<DataType>],
     excluded: bool,
+    with: &Option<WithClause>,
+    from: &[FromItem],
 ) -> PgResult<ExecResult> {
     if items.is_empty() {
         return Ok(ExecResult::command(""));
     }
-    let mut b = Binder::new(cat, info, param_types);
+    let mut b = dml_binder(cat, info, param_types, with)?;
     rel.push_scope(&mut b, alias);
+    let list_width = if from.is_empty() { None } else { Some(b.bind_dml_from(from)?.1) };
     if excluded {
         b.mention_excluded();
     }
     b.set_expr_kind("RETURNING");
     let (exprs, cols) = b.bind_target_list(items)?;
-    let exprs: Vec<BExpr> = exprs.into_iter().map(|e| target.on_table(e)).collect();
+    let exprs: Vec<BExpr> = exprs.into_iter().map(|e| match list_width {
+        Some(w) => target.on_join(e, 0, w),
+        None => target.on_table(e),
+    }).collect();
     let src = TxnRows { storage, txn, catalog: cat };
     let ctx = ExecCtx::new(cat, &src, params, info);
     let mut out = Vec::new();
@@ -2808,7 +2857,7 @@ fn insert(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, i
     let targets = insert_targets(&rel, i)?;
     let query = match &i.source {
         InsertSource::Select(s) => {
-            let mut b = Binder::new(cat, info, param_types);
+            let mut b = dml_binder(cat, info, param_types, &i.with)?;
             let q = b.bind_insert_select(s)?;
             if q.columns.len() > targets.len() {
                 return pg_err!(code::SYNTAX_ERROR, "INSERT has more expressions than target columns");
@@ -2840,7 +2889,7 @@ fn insert(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, i
     let source: Vec<Vec<Option<Datum>>> = match &i.source {
         InsertSource::DefaultValues => vec![vec![]],
         InsertSource::Values(rows) => {
-            let mut b = Binder::new(cat, info, param_types);
+            let mut b = dml_binder(cat, info, param_types, &i.with)?;
             b.push_empty_scope("VALUES");
             let src = TxnRows { storage, txn, catalog: cat };
             let ctx = ExecCtx::new(cat, &src, params, info);
@@ -2891,7 +2940,7 @@ fn insert(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, i
 
     let conflict = match &i.on_conflict {
         Some(c) => {
-            let mut b = Binder::new(cat, info, param_types);
+            let mut b = dml_binder(cat, info, param_types, &i.with)?;
             rel.push_scope(&mut b, i.alias.as_deref());
             let a = crate::conflict::analyze(&mut b, &rel, c, !i.returning.is_empty())?;
             Some(crate::conflict::plan(&rel, &target, c, a, |ci| set_column[update_set.iter().position(|&x| x == ci).expect("listed above")])?)
@@ -2937,12 +2986,12 @@ fn insert(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, i
     let actions = decider.map(|d| d.actions).unwrap_or_default();
     if let Some(c) = &conflict {
         new_rows = actions.iter().map(|a| a.row().clone()).collect();
-        let returned = returning_result(storage, txn, cat, info, &rel, &target, i.alias.as_deref(), &i.returning, &new_rows, params, param_types, c.action != crate::ast::ConflictAction::Nothing);
+        let returned = returning_result(storage, txn, cat, info, &rel, &target, i.alias.as_deref(), &i.returning, &new_rows, params, param_types, c.action != crate::ast::ConflictAction::Nothing, &i.with, &[]);
         let events = write_actions(storage, txn, t, c, actions)?;
         crate::ri::after_statement(&mut crate::ri::RiCtx::new(storage, txn, cat, info, ri), t, events)?;
         return Ok(ExecResult { tag: format!("INSERT 0 {}", new_rows.len()), ..returned? });
     }
-    let returned = returning_result(storage, txn, cat, info, &rel, &target, i.alias.as_deref(), &i.returning, &new_rows, params, param_types, false);
+    let returned = returning_result(storage, txn, cat, info, &rel, &target, i.alias.as_deref(), &i.returning, &new_rows, params, param_types, false, &i.with, &[]);
     check_secondary_unique(storage, txn, t, &BTreeSet::new(), &new_rows)?;
     for row in &new_rows {
         let key = tree_key(storage, t, row);
@@ -3007,6 +3056,103 @@ fn update_items(rel: &TargetRel, u: &UpdateStmt) -> PgResult<Vec<InsertItem>> {
     Ok(items)
 }
 
+/// A binder for a part of a statement that may have WITH queries
+fn dml_binder<'a>(cat: &'a Catalog, info: &'a SessionInfo, param_types: &[Option<DataType>], with: &Option<WithClause>) -> PgResult<Binder<'a>> {
+    let mut b = Binder::new(cat, info, param_types);
+    if let Some(w) = with {
+        b.push_with(w)?;
+    }
+    Ok(b)
+}
+
+/// The join that finds the rows of UPDATE ... FROM and DELETE ... USING:
+/// the target's row, its key if that is not in the row, and the rows of the
+/// list. With it, the list's width and the catalog to run it with, if not
+/// the usual one. The scope of `b` has the target
+#[allow(clippy::too_many_arguments)]
+fn join_plan(b: &mut Binder, cat: &Catalog, target: &Target, name: String, from: &[FromItem], w: &Option<Expr>, ps: &Settings) -> PgResult<(crate::plan::Query, usize, Option<Catalog>)> {
+    use crate::plan::{Plan, Query};
+    let t = target.table;
+    let (from_plan, width) = b.bind_dml_from(from)?;
+    let key = t.pk_columns().is_none() as usize;
+    let mut quals = target.quals.clone();
+    if let Some(w) = w {
+        b.set_expr_kind("WHERE");
+        quals.push(target.on_join(b.bind_bool(w, "WHERE")?, key, width));
+    }
+    let mut cols: Vec<(String, DataType)> = crate::conflict::columns(t);
+    let mut own = None;
+    let mut table = t.name.clone();
+    if key > 0 {
+        table.insert(0, KEYED);
+        cols.push(("ctid".into(), DataType::Int8));
+        let mut c = cat.clone();
+        c.tables.insert(table.clone(), t.clone());
+        own = Some(c);
+    }
+    let rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cols });
+    let mut plan = Plan::NestLoop {
+        join: crate::plan::JoinType::Inner,
+        left: Box::new(Plan::SeqScan { table, rel }),
+        right: Box::new(from_plan),
+        qual: None,
+        left_width: t.columns.len() + key,
+        right_width: width,
+    };
+    if let Some(qual) = quals.into_iter().reduce(|a, b| BExpr::And(Box::new(a), Box::new(b))) {
+        plan = Plan::Filter { input: Box::new(plan), qual };
+    }
+    let q = optimizer::optimize_query(Query { plan, columns: vec![] }, own.as_ref().unwrap_or(cat), ps);
+    Ok((q, width, own))
+}
+
+/// The rows UPDATE or DELETE is about: their keys and what they are, and
+/// the columns of the FROM or USING list that go with each
+struct Found {
+    rows: Vec<(Vec<Datum>, Row)>,
+    list: Vec<Row>,
+    list_width: usize,
+}
+
+impl Found {
+    /// a row of the table, followed by what it was joined with
+    fn joined(&self, i: usize, mut row: Row) -> Row {
+        if let Some(l) = self.list.get(i) {
+            row.extend(l.iter().cloned());
+        }
+        row
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_rows(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, rel: &TargetRel, target: &Target, alias: Option<&str>, with: &Option<WithClause>, from: &[FromItem], w: &Option<Expr>, params: &[Datum], param_types: &[Option<DataType>], ps: &Settings) -> PgResult<Found> {
+    let mut b = dml_binder(cat, info, param_types, with)?;
+    if from.is_empty() {
+        return Ok(Found { rows: matching_rows(storage, txn, cat, info, rel, target, alias, w, params, &mut b, ps)?, list: vec![], list_width: 0 });
+    }
+    rel.push_scope(&mut b, alias);
+    let t = target.table;
+    let (q, list_width, own) = join_plan(&mut b, cat, target, t.name.clone(), from, w, ps)?;
+    let cat = own.as_ref().unwrap_or(cat);
+    let src = TxnRows { storage, txn, catalog: cat };
+    let ctx = ExecCtx::new(cat, &src, params, info);
+    let mut found = Found { rows: vec![], list: vec![], list_width };
+    // a row that joins several times is changed once, with the first match
+    let mut seen = BTreeSet::new();
+    for mut row in exec_query(&q, &ctx, None)? {
+        let list = row.split_off(row.len() - list_width);
+        let key = match t.pk_columns() {
+            Some(cols) => cols.iter().map(|&i| row[i].clone()).collect(),
+            None => vec![row.pop().expect("the key")],
+        };
+        if seen.insert(KeyVec(key.clone())) {
+            found.rows.push((key, row));
+            found.list.push(list);
+        }
+    }
+    Ok(found)
+}
+
 /// The condition on a target's rows: that of its views and the
 /// statement's, over the table's row
 fn target_qual(b: &mut Binder, rel: &TargetRel, target: &Target, alias: Option<&str>, w: &Option<Expr>) -> PgResult<Option<BExpr>> {
@@ -3031,12 +3177,11 @@ fn matching_rows(
     alias: Option<&str>,
     w: &Option<Expr>,
     params: &[Datum],
-    param_types: &[Option<DataType>],
+    b: &mut Binder,
     ps: &Settings,
 ) -> PgResult<Vec<(Vec<Datum>, Row)>> {
     let t = target.table;
-    let mut b = Binder::new(cat, info, param_types);
-    let Some(q) = target_qual(&mut b, rel, target, alias, w)? else { return storage.scan(txn, t.oid) };
+    let Some(q) = target_qual(b, rel, target, alias, w)? else { return storage.scan(txn, t.oid) };
     let q = optimizer::scan_qual(q, cat, ps);
     let src = TxnRows { storage, txn, catalog: cat };
     let ctx = ExecCtx::new(cat, &src, params, info);
@@ -3077,14 +3222,19 @@ fn update(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, u
     let target = crate::rewrite::resolve(cat, info, rel, Command::Update, &mut items)?;
     let table_column = |ci: usize| items[set.iter().position(|&x| x == ci).expect("listed above")].column;
     let t = target.table;
-    let targets = matching_rows(storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.where_clause, params, param_types, ps)?;
-    let mut b = Binder::new(cat, info, param_types);
+    let found = find_rows(storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.with, &u.from, &u.where_clause, params, param_types, ps)?;
+    let targets = &found.rows;
+    let mut b = dml_binder(cat, info, param_types, &u.with)?;
     rel.push_scope(&mut b, u.alias.as_deref());
+    if !u.from.is_empty() {
+        b.bind_dml_from(&u.from)?;
+    }
     let assigns: Vec<(usize, SetTo)> = crate::conflict::bind_set(&mut b, &rel, u)?
         .into_iter()
         .map(|(ci, to)| {
             (table_column(ci), match to {
-                SetTo::Expr(e) => SetTo::Expr(target.on_table(e)),
+                SetTo::Expr(e) if u.from.is_empty() => SetTo::Expr(target.on_table(e)),
+                SetTo::Expr(e) => SetTo::Expr(target.on_join(e, 0, found.list_width)),
                 d => d,
             })
         })
@@ -3093,11 +3243,18 @@ fn update(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, u
     let src = TxnRows { storage, txn, catalog: cat };
     let ctx = ExecCtx::new(cat, &src, params, info);
     let mut changes: Vec<(Vec<Datum>, Row)> = Vec::new();
-    for (key, old) in &targets {
+    for (n, (key, old)) in targets.iter().enumerate() {
         let mut row = old.clone();
+        let joined;
+        let from = if u.from.is_empty() {
+            old
+        } else {
+            joined = found.joined(n, old.clone());
+            &joined
+        };
         for (ci, e) in &assigns {
             row[*ci] = match e {
-                SetTo::Expr(e) => eval(e, old, &ctx, None)?,
+                SetTo::Expr(e) => eval(e, from, &ctx, None)?,
                 SetTo::Default => eval_default(cat, t, *ci, info)?,
             };
         }
@@ -3109,9 +3266,9 @@ fn update(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, u
         crate::ri::check_row(t, &checks, row, &ctx)?;
         target.check_new_row(row, &ctx)?;
     }
-    let new_rows: Vec<Row> = changes.iter().map(|(_, r)| r.clone()).collect();
-    let returned = returning_result(storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.returning, &new_rows, params, param_types, false);
-    let triples: Vec<(Vec<Datum>, Row, Row)> = changes.into_iter().zip(&targets).map(|((k, new), (_, old))| (k, old.clone(), new)).collect();
+    let new_rows: Vec<Row> = if u.returning.is_empty() { vec![] } else { changes.iter().enumerate().map(|(i, (_, r))| found.joined(i, r.clone())).collect() };
+    let returned = returning_result(storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.returning, &new_rows, params, param_types, false, &u.with, &u.from);
+    let triples: Vec<(Vec<Datum>, Row, Row)> = changes.into_iter().zip(targets).map(|((k, new), (_, old))| (k, old.clone(), new)).collect();
     let mut written = Vec::new();
     let pairs = write_update(storage, txn, t, &triples, &mut written)?;
     let n = pairs.len();
@@ -3385,11 +3542,11 @@ fn delete(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, d
     let rel = TargetRel::open(cat, &d.table).map_err(|e| crate::analyze::errpos(e, d.table_loc.get()))?;
     let target = crate::rewrite::resolve(cat, info, rel, Command::Delete, &mut vec![])?;
     let t = target.table;
-    let targets = matching_rows(storage, txn, cat, info, &rel, &target, d.alias.as_deref(), &d.where_clause, params, param_types, ps)?;
-    let old_rows: Vec<Row> = if d.returning.is_empty() { vec![] } else { targets.iter().map(|(_, r)| r.clone()).collect() };
-    let returned = returning_result(storage, txn, cat, info, &rel, &target, d.alias.as_deref(), &d.returning, &old_rows, params, param_types, false);
+    let found = find_rows(storage, txn, cat, info, &rel, &target, d.alias.as_deref(), &d.with, &d.using, &d.where_clause, params, param_types, ps)?;
+    let old_rows: Vec<Row> = if d.returning.is_empty() { vec![] } else { found.rows.iter().enumerate().map(|(i, (_, r))| found.joined(i, r.clone())).collect() };
+    let returned = returning_result(storage, txn, cat, info, &rel, &target, d.alias.as_deref(), &d.returning, &old_rows, params, param_types, false, &d.with, &d.using);
     let mut written = Vec::new();
-    let deleted = write_delete(storage, txn, t, targets, &mut written)?;
+    let deleted = write_delete(storage, txn, t, found.rows, &mut written)?;
     let n = deleted.len();
     crate::ri::after_statement(&mut crate::ri::RiCtx::new(storage, txn, cat, info, ri), t, deleted.iter().map(|r| crate::ri::Event::Delete(r.clone())).collect())?;
     returned_rows(returned?, &written, format!("DELETE {n}"))

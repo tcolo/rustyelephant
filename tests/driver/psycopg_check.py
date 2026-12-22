@@ -64,6 +64,11 @@ def workload(port):
             for args in ((1, "x", 5, 2, Decimal("9.5"), "none"), (1, "x", 5, 2, None, "apple"), (77, "new", 1, 1, None, "")):
                 c2.execute(up, args)
                 log(("upsert", c2.fetchall(), [d.type_code for d in c2.description], c2.statusmessage))
+        for c2 in (cur, bcur):
+            c2.execute("UPDATE items i SET qty = v.q + %s FROM (VALUES (%s::int, %s::int)) AS v (id, q) WHERE i.id = v.id AND i.name <> %s RETURNING i.qty, v.*", (1, 1, 5, "zz"))
+            log(("update from", c2.fetchall(), [d.type_code for d in c2.description], c2.statusmessage))
+        cur.execute("WITH d AS (SELECT %s::int AS id) DELETE FROM items USING d WHERE items.id = d.id RETURNING name", (77,))
+        log(("delete using", cur.fetchall(), cur.statusmessage))
         cur.executemany("INSERT INTO items (id, name) VALUES (%s, %s) ON CONFLICT DO NOTHING", [(1, "a"), (78, "b"), (78, "c")])
         log(("upsert many", cur.rowcount))
         cur.execute("DELETE FROM items WHERE id > 70 OR name = 'apple'")

@@ -98,7 +98,7 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **Window functions:** `OVER (...)`, `OVER name` and the `WINDOW` clause (with PARTITION BY, ORDER BY, and windows built on other windows), ROWS, RANGE and GROUPS frames with offset PRECEDING/FOLLOWING and EXCLUDE CURRENT ROW / GROUP / TIES, row_number, rank, dense_rank, percent_rank, cume_dist, ntile, lag, lead, first_value, last_value and nth_value (with PostgreSQL 19's RESPECT/IGNORE NULLS), and every supported aggregate as a window aggregate (with FILTER). RANGE offsets use the btree `in_range` rules for integers, floats, numeric, date, time, timestamp, timestamptz and interval. Window functions work in grouped queries (`rank() over (order by sum(x))`), and give PostgreSQL's errors in every clause that forbids them.
 - **Functions:** about 45 built-ins, covering string, math and session functions plus `pg_typeof`.
 - **Types:** bool, int2/4/8, float4/8, **numeric** (arbitrary precision with PostgreSQL's scale rules, `select_div_scale`, NaN/±Infinity and `numeric(p,s)`), text, `varchar(n)` and `char(n)`, `bit(n)` and `bit varying(n)` (with `B''`/`X''` constants, the bitwise operators and functions), **bytea** (below), plus date/time types (below). Unknown-literal and parameter type resolution work as in PostgreSQL.
-- **DDL/DML:** CREATE TABLE (PRIMARY KEY, UNIQUE, NOT NULL, CHECK, FOREIGN KEY / REFERENCES, DEFAULT, serial and identity columns, named constraints), CREATE / ALTER / DROP SEQUENCE, CREATE TABLE AS and SELECT INTO, ALTER TABLE (see below), DROP and TRUNCATE, `CREATE [UNIQUE] INDEX` / `DROP INDEX` / `ALTER INDEX ... RENAME`. INSERT supports VALUES, SELECT, DEFAULT VALUES and OVERRIDING SYSTEM / USER VALUE, and INSERT, UPDATE and DELETE all support RETURNING. Constraint errors carry PostgreSQL's messages and DETAIL lines.
+- **DDL/DML:** CREATE TABLE (PRIMARY KEY, UNIQUE, NOT NULL, CHECK, FOREIGN KEY / REFERENCES, DEFAULT, serial and identity columns, named constraints), CREATE / ALTER / DROP SEQUENCE, CREATE TABLE AS and SELECT INTO, ALTER TABLE (see below), DROP and TRUNCATE, `CREATE [UNIQUE] INDEX` / `DROP INDEX` / `ALTER INDEX ... RENAME`. INSERT supports VALUES, SELECT, DEFAULT VALUES and OVERRIDING SYSTEM / USER VALUE, and INSERT, UPDATE and DELETE all support RETURNING and WITH queries (of SELECTs) in front. Constraint errors carry PostgreSQL's messages and DETAIL lines.
 - **Transactions:** BEGIN, COMMIT and ROLLBACK (with AND CHAIN), isolation levels (see below), read-only transactions, `SAVEPOINT` / `RELEASE` / `ROLLBACK TO` (which also leaves the aborted state), the aborted-transaction state (25P02), and implicit transactions for multi-statement queries.  Also CHECKPOINT, DISCARD, `LOCK TABLE`, `SET TRANSACTION` (and `SET TRANSACTION SNAPSHOT` with `pg_export_snapshot()`), `PREPARE` / `EXECUTE` / `DEALLOCATE`, and SQL cursors (`DECLARE [SCROLL] CURSOR [WITH HOLD]`, `FETCH` and `MOVE` in every direction, `CLOSE`), whose results are computed at DECLARE.
 - **Protocol:** simple and extended query, text and binary formats (including binary numeric), typed or inferred parameters, NOTICE/WARNING messages, SQLSTATE plus detail, hint and the error position PostgreSQL reports, SET/SHOW and `set_config()`, and empty queries.
 
@@ -156,6 +156,14 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **What is updatable:** `pg_relation_is_updatable`, `pg_column_is_updatable`, and `is_updatable` / `is_insertable_into` in information_schema.
 - **Not yet:** INSTEAD OF triggers and rules, the `security_barrier` and `security_invoker` options; restoring a dump of a view with a whole-row column (`x.*::tab`); `CREATE RECURSIVE VIEW`, `WITH` in a view's query, materialized views, and renaming a table or column that a view uses.
 
+## UPDATE ... FROM and DELETE ... USING
+
+- **The list** takes what FROM takes in a SELECT: tables, views, subqueries, joins, VALUES, functions and WITH queries. Its columns can be used in SET, WHERE and RETURNING (where `*` gives the target's columns, then the list's). It cannot reference the target.
+- **Planning:** the target is joined with the list like tables in a SELECT, with conditions pushed down, hash joins and index lookups in the list's tables. The target itself is read in full unless WHERE has a condition on an index of its own, also when the list is small.
+- **Several matches:** a target row that joins more than once is changed once, with one of the matches. Which one is undefined, as in PostgreSQL, and can be another than PostgreSQL's.
+- **`SET (a, b) = (SELECT ...)`** and `= ROW(...)`. The subquery runs once for each column, which only shows if it has volatile functions.
+- Both work on updatable views, on tables without a primary key, and in EXPLAIN.
+
 ## INSERT ... ON CONFLICT
 
 - **Actions:** `DO NOTHING`, `DO UPDATE SET ... [WHERE ...]` and PostgreSQL 19's `DO SELECT [WHERE ...]`, all with RETURNING. `excluded` is the row proposed for insertion; `INSERT INTO t AS alias` names the target.
@@ -164,7 +172,7 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **Concurrency:** a statement waits for a running transaction that holds its key, then acts on the outcome. Concurrent upserts of the same row lose no update. At repeatable read, a conflict with a row that the snapshot does not see is error 40001.
 - **Views:** through updatable views, with `excluded` in the view's columns. An existing row has to be visible through the view.
 - **EXPLAIN:** Conflict Resolution, Conflict Arbiter Indexes and Conflict Filter.
-- **Not yet:** `DO SELECT FOR UPDATE / SHARE`, `row(excluded.*)` in a multiple-column SET, and anything that needs expression or partial indexes.
+- **Not yet:** `DO SELECT FOR UPDATE / SHARE`, and anything that needs expression or partial indexes.
 
 ## Transaction isolation
 
@@ -370,7 +378,7 @@ order ordered aggregates impose; `ruleutils.sql` covers how pg_get_expr, informa
 queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their
-errors; `transaction_modes.sql` covers isolation levels, read-only transactions and their settings; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
+errors; `update_from.sql` covers UPDATE ... FROM, DELETE ... USING, WITH in front of INSERT, UPDATE and DELETE, and multiple-column SET; `transaction_modes.sql` covers isolation levels, read-only transactions and their settings; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
 columns, views on views, check options, view defaults, RETURNING, the catalogs and EXPLAIN; `catalog.sql` covers psql's describe commands,
 catalog and information_schema queries, arrays, reg* types and
 set-returning functions; `alter_savepoint.sql` covers ALTER TABLE (including
@@ -431,7 +439,7 @@ The server's allocator does the counting (`memory.rs`), and `check_for_interrupt
   - DEFERRABLE UNIQUE and PRIMARY KEY constraints, EXCLUDE constraints, temporal (PERIOD) foreign keys and `ALTER CONSTRAINT`
   - session-local temporary tables (`CREATE TEMP TABLE` creates an ordinary table that outlives the session)
   - set-returning functions nested inside select-list expressions, LATERAL subqueries
-  - MERGE, `UPDATE ... FROM`, `UPDATE ... SET (a, b) = (SELECT ...)` and `DELETE ... USING`, `old` / `new` in RETURNING, COPY's BINARY and JSON formats; data-modifying statements in WITH, SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference)
+  - MERGE, `WHERE CURRENT OF`, `old` / `new` in RETURNING, COPY's BINARY and JSON formats; data-modifying statements in WITH, SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference)
   - record input, named composite types, and rows compared with subqueries
   - password authentication
 - **Sequences:** CACHE is stored and shown but values are handed out one at a time (as with CACHE 1), and a column can own only one sequence. `log_cnt` does not restart after a checkpoint as PostgreSQL's does.

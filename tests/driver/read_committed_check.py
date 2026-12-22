@@ -39,6 +39,8 @@ S = [
     ("columns added meanwhile", ["b select 1", "z alter table t add extra int default 3", "b update t set extra = extra + 1 where id=1 returning extra", "b commit"]),
     ("a unique index made meanwhile", ["b insert into p values (50)", "z create unique index on t (n)", "b insert into t values (6, 'six', 10)", "b rollback"]),
     ("a cursor keeps its snapshot", ["b declare q cursor for select n from t order by id", "z update t set n=0", "b fetch all from q", "b select sum(n) from t", "b commit"]),
+    ("update from waits", ["a update t set n=100 where id=1", "b update t set n=t.n+p.id from p where t.id=p.id returning t.n", "a commit", "b commit"]),
+    ("delete using waits", ["a update p set id=2 where id=1", "b delete from t using p where t.id=p.id returning t.id", "a rollback", "b commit"]),
     ("deadlock", ["a update t set n=1 where id=1", "b update t set n=2 where id=2", "a update t set n=1 where id=2", "b update t set n=2 where id=1", "a rollback", "b rollback"]),
     ("repeatable read keeps its snapshot", ["r select n from t where id=1", "z update t set n=11 where id=1", "r select n from t where id=1", "r update t set n=n+1 where id=1", "r rollback"]),
     ("repeatable read takes it at the first query", ["z update t set n=11 where id=1", "r select n from t where id=1", "r update t set n=n+1 where id=1 returning n", "r commit"]),

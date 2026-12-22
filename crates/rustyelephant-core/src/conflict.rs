@@ -32,6 +32,13 @@ pub(crate) enum SetTo {
 /// current scope
 pub(crate) fn bind_set(b: &mut Binder, rel: &TargetRel, u: &UpdateStmt) -> PgResult<Vec<(usize, SetTo)>> {
     b.set_expr_kind("UPDATE");
+    for (n, exists) in &u.multi {
+        if let (BExpr::SubLink { plan, .. }, _) = b.bind_scalar(exists)?
+            && plan.columns.len() != *n
+        {
+            return Err(errpos(PgError::new(code::SYNTAX_ERROR, "number of columns does not match number of values"), exists.location()));
+        }
+    }
     let mut assigns: Vec<(usize, SetTo)> = Vec::new();
     let mut subscripted = Vec::new();
     for (k, (c, e)) in u.assignments.iter().enumerate() {

@@ -100,6 +100,18 @@ impl Target<'_> {
         }
     }
 
+    /// An expression over the view's row and those of UPDATE's FROM or
+    /// DELETE's USING, over the table's row, `key` columns, and theirs
+    pub fn on_join(&self, e: BExpr, key: usize, from: usize) -> BExpr {
+        let n = self.table.columns.len();
+        let own: Vec<BExpr> = match &self.columns {
+            Some(c) => c.clone(),
+            None => (0..n).map(BExpr::Column).collect(),
+        };
+        let map: Vec<BExpr> = own.into_iter().chain((0..from).map(|i| BExpr::Column(n + key + i))).collect();
+        substitute(&e, &map)
+    }
+
     /// An expression over the view's row and the one of `excluded`, over
     /// both rows of the table
     pub fn on_conflict(&self, e: BExpr) -> BExpr {

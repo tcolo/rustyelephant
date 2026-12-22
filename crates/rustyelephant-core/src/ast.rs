@@ -85,7 +85,7 @@ pub enum Statement {
 /// an option of EXPLAIN: name, value, location
 pub type ExplainOption = (String, Option<String>, Loc);
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Default, Debug, Clone, PartialEq)]
 pub struct SelectStmt {
     pub distinct: bool,
     /// DISTINCT ON (expressions); empty for none
@@ -305,6 +305,7 @@ pub struct OrderItem {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct InsertStmt {
+    pub with: Option<WithClause>,
     pub table: String,
     /// location of the target relation
     pub table_loc: Loc,
@@ -397,6 +398,7 @@ pub enum InsertSource {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpdateStmt {
+    pub with: Option<WithClause>,
     pub table: String,
     pub table_loc: Loc,
     pub alias: Option<String>,
@@ -405,15 +407,23 @@ pub struct UpdateStmt {
     pub target_locs: Vec<Loc>,
     /// the subscripts of each assignment's column: SET j['a'][0] = ...
     pub subscripts: Vec<Vec<Expr>>,
+    /// SET (a, b) = (SELECT ...): the subquery and how many columns it is
+    /// for, to check; the assignments have one subquery each
+    pub multi: Vec<(usize, Expr)>,
+    /// FROM
+    pub from: Vec<FromItem>,
     pub where_clause: Option<Expr>,
     pub returning: Vec<SelectItem>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeleteStmt {
+    pub with: Option<WithClause>,
     pub table: String,
     pub table_loc: Loc,
     pub alias: Option<String>,
+    /// USING
+    pub using: Vec<FromItem>,
     pub where_clause: Option<Expr>,
     pub returning: Vec<SelectItem>,
 }
