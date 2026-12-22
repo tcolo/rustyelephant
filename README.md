@@ -177,12 +177,18 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 ## MERGE
 
 - **Clauses:** `WHEN MATCHED`, `WHEN NOT MATCHED [BY TARGET]` and `WHEN NOT MATCHED BY SOURCE`, each with an optional `AND` condition, and the actions UPDATE, DELETE, INSERT and DO NOTHING. The first clause that applies to a row decides, as in PostgreSQL.
-- **RETURNING** with `merge_action()`. `old` and `new` are not supported yet.
+- **RETURNING** with `merge_action()`, `old` and `new`.
 - **Also:** WITH in front of it, and MERGE inside WITH; updatable views; tables without a primary key; EXPLAIN.
 - **Planning:** target rows are looked up in the primary key or an index if the ON condition allows it. With `NOT MATCHED BY SOURCE`, or without such an index, the target is read once and joined.
 - **Order of the changes:** all deletes come first, then the updates, then the inserts, so only the final state has to be unique. PostgreSQL works row by row and may report a duplicate key that would be gone by the end.
 - **Concurrency:** if another session changes a matched row, or inserts the key first while MERGE waits for it, the statement runs again on the new state. PostgreSQL reports a duplicate key in the latter case.
 - **ON must be boolean.** PostgreSQL 19 accepts other types there and takes any value but 0 as true.
+
+## old and new in RETURNING
+
+`UPDATE t SET price = price * 1.1 RETURNING id, old.price, new.price` shows a row before and after the change, for INSERT, UPDATE, DELETE and MERGE. `old` is NULL for an inserted row, `new` for a deleted one. With ON CONFLICT DO UPDATE, `old.id IS NULL` tells inserted rows from updated ones, if `id` is never NULL. `RETURNING WITH (OLD AS o, NEW AS n) ...` gives them other names.
+
+A whole row (`RETURNING old`) in which every column is NULL is shown as NULL, not as `(,)`.
 
 ## INSERT ... ON CONFLICT
 
@@ -400,7 +406,7 @@ order ordered aggregates impose; `ruleutils.sql` covers how pg_get_expr, informa
 queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their
-errors; `merge.sql` covers MERGE: its actions, sources, RETURNING and merge_action(), conditions that hold without a source row, rows met twice, constraints, identity columns, views, WITH, the errors, and hashed right and full joins; `table_options.sql` covers the storage parameters of CREATE TABLE; `modifying_with.sql` covers INSERT, UPDATE and DELETE inside WITH: what each part sees, rows and keys that two parts change, order, constraints, failures, savepoints, CREATE TABLE AS, COPY, prepared statements, EXPLAIN and the errors; `update_from.sql` covers UPDATE ... FROM, DELETE ... USING, WITH in front of INSERT, UPDATE and DELETE, and multiple-column SET; `transaction_modes.sql` covers isolation levels, read-only transactions and their settings; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
+errors; `returning_old_new.sql` covers old and new in RETURNING: every statement, their names, whole rows, subqueries, views and the errors; `merge.sql` covers MERGE: its actions, sources, RETURNING and merge_action(), conditions that hold without a source row, rows met twice, constraints, identity columns, views, WITH, the errors, and hashed right and full joins; `table_options.sql` covers the storage parameters of CREATE TABLE; `modifying_with.sql` covers INSERT, UPDATE and DELETE inside WITH: what each part sees, rows and keys that two parts change, order, constraints, failures, savepoints, CREATE TABLE AS, COPY, prepared statements, EXPLAIN and the errors; `update_from.sql` covers UPDATE ... FROM, DELETE ... USING, WITH in front of INSERT, UPDATE and DELETE, and multiple-column SET; `transaction_modes.sql` covers isolation levels, read-only transactions and their settings; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
 columns, views on views, check options, view defaults, RETURNING, the catalogs and EXPLAIN; `catalog.sql` covers psql's describe commands,
 catalog and information_schema queries, arrays, reg* types and
 set-returning functions; `alter_savepoint.sql` covers ALTER TABLE (including
@@ -461,7 +467,7 @@ The server's allocator does the counting (`memory.rs`), and `check_for_interrupt
   - DEFERRABLE UNIQUE and PRIMARY KEY constraints, EXCLUDE constraints, temporal (PERIOD) foreign keys and `ALTER CONSTRAINT`
   - session-local temporary tables (`CREATE TEMP TABLE` creates an ordinary table that outlives the session)
   - set-returning functions nested inside select-list expressions, LATERAL subqueries
-  - `WHERE CURRENT OF`, COPY of INSERT, UPDATE, DELETE or MERGE with RETURNING, `old` / `new` in RETURNING, COPY's BINARY and JSON formats; SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference, except those that change data, which run once)
+  - `WHERE CURRENT OF`, COPY of INSERT, UPDATE, DELETE or MERGE with RETURNING, system columns other than `tableoid`, COPY's BINARY and JSON formats; SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference, except those that change data, which run once)
   - record input, named composite types, and rows compared with subqueries
   - password authentication
 - **Sequences:** CACHE is stored and shown but values are handed out one at a time (as with CACHE 1), and a column can own only one sequence. `log_cnt` does not restart after a checkpoint as PostgreSQL's does.

@@ -91,6 +91,9 @@ struct Scope {
     /// relations of the statement that cannot be referenced here, for the
     /// hints of errors
     unseen: Vec<RangeEntry>,
+    /// how many of the entries are relations of FROM: old, new and
+    /// merge_action() of a RETURNING list come after them
+    plain: usize,
     width: usize,
     agg: Option<AggCtx>,
     mode: Mode,
@@ -106,7 +109,7 @@ struct Scope {
 
 impl Scope {
     fn new() -> Self {
-        Scope { entries: vec![], unseen: vec![], width: 0, agg: None, mode: Mode::NoAgg("this context"), force_agg: false, windows: vec![], win_funcs: vec![], win_forbid: None }
+        Scope { entries: vec![], unseen: vec![], plain: usize::MAX, width: 0, agg: None, mode: Mode::NoAgg("this context"), force_agg: false, windows: vec![], win_funcs: vec![], win_forbid: None }
     }
 }
 
@@ -256,18 +259,57 @@ impl<'a> Binder<'a> {
         s.width /= 2;
     }
 
-    /// MERGE's RETURNING list, over the target, the source and the action.
-    /// The source's columns come first in a *
-    pub fn bind_merge_returning(&mut self, items: &[SelectItem]) -> PgResult<(Vec<BExpr>, Vec<OutputColumn>)> {
+    /// transformReturningClause(). The list is evaluated on the scope's
+    /// row (for MERGE followed by the action), the target's old row and
+    /// whether there is one, and its new row and whether there is one.
+    /// Target::on_returning() makes that the table's rows
+    pub fn bind_returning(&mut self, r: &ast::Returning, merge: bool) -> PgResult<(Vec<BExpr>, Vec<OutputColumn>)> {
         let s = self.scope();
-        let saved = s.entries.clone();
-        s.entries.rotate_left(1);
-        let col = ScopeCol { name: "merge_action".into(), ty: DataType::Text, hidden: true, attnum: None };
-        s.entries.push(RangeEntry { alias: MERGE.into(), table_oid: None, cols: vec![col], offset: s.width, scalar: false, nullable: false });
-        self.set_expr_kind("RETURNING");
-        let r = self.bind_target_list(items);
-        self.scope().entries = saved;
-        r
+        let (saved, width) = (s.entries.clone(), s.width);
+        s.plain = saved.len();
+        let target = saved[0].clone();
+        let result = (|| {
+            let s = self.scope();
+            let mut offset = width;
+            if merge {
+                // the source's columns come first in a *
+                s.entries.rotate_left(1);
+                let col = ScopeCol { name: "merge_action".into(), ty: DataType::Text, hidden: true, attnum: None };
+                s.entries.push(RangeEntry { alias: MERGE.into(), table_oid: None, cols: vec![col], offset, scalar: false, nullable: false });
+                offset += 1;
+            }
+            // addNSItemForReturning(): only for qualified names
+            let mut add = |alias: &str, new: bool| {
+                let mut e = RangeEntry { alias: alias.into(), nullable: true, ..target.clone() };
+                e.cols.iter_mut().for_each(|c| c.hidden = true);
+                e.offset = offset + if new { target.cols.len() + 1 } else { 0 };
+                s.entries.push(e);
+            };
+            let mut taken: Vec<&str> = saved.iter().map(|e| e.alias.as_str()).collect();
+            let mut given = [false, false];
+            for o in &r.options {
+                let what = if o.new { "NEW" } else { "OLD" };
+                if std::mem::replace(&mut given[o.new as usize], true) {
+                    return Err(errpos(PgError::new(code::SYNTAX_ERROR, format!("{what} cannot be specified multiple times")), o.loc.get()));
+                }
+                if taken.contains(&o.alias.as_str()) {
+                    return Err(errpos(PgError::new("42712", format!("table name \"{}\" specified more than once", o.alias)), o.loc.get()));
+                }
+                taken.push(&o.alias);
+                add(&o.alias, o.new);
+            }
+            for (name, new) in [("old", false), ("new", true)] {
+                if !given[new as usize] && !taken.contains(&name) {
+                    add(name, new);
+                }
+            }
+            self.set_expr_kind("RETURNING");
+            self.bind_target_list(&r.items)
+        })();
+        let s = self.scope();
+        s.entries = saved;
+        s.plain = usize::MAX;
+        result
     }
 
     /// setNamespaceForMergeWhen(): with only the target, which is the first
@@ -1498,6 +1540,12 @@ impl<'a> Binder<'a> {
                     }
                     match ent.cols.iter().position(|c| c.name == name) {
                         Some(i) => Some((ent.offset + i, ent.cols[i].ty.clone())),
+                        // of old or new: NULL if there is no such row
+                        None if name == "tableoid" && ent.table_oid.is_some() && scope.entries.iter().skip(scope.plain).any(|e| e.alias == q) => {
+                            let index = ent.offset + ent.cols.len();
+                            let there = if level == 0 { BExpr::Column(index) } else { BExpr::OuterColumn { levels_up: level, index } };
+                            return Ok((BExpr::Case { whens: vec![(there, BExpr::Const(Datum::Oid(ent.table_oid.unwrap())))], else_expr: None }, DataType::Oid));
+                        }
                         None if name == "tableoid" && ent.table_oid.is_some() => {
                             return Ok((BExpr::Const(Datum::Oid(ent.table_oid.unwrap())), DataType::Oid));
                         }
@@ -1540,7 +1588,7 @@ impl<'a> Binder<'a> {
         // the system column tableoid: the relation's oid
         if name == "tableoid" {
             for scope in self.scopes.iter().rev() {
-                let hits: Vec<u32> = scope.entries.iter().filter(|e| qual.is_none_or(|q| e.alias == q)).filter_map(|e| e.table_oid).collect();
+                let hits: Vec<u32> = scope.entries.iter().take(scope.plain).filter(|e| qual.is_none_or(|q| e.alias == q)).filter_map(|e| e.table_oid).collect();
                 match hits.as_slice() {
                     [] => continue,
                     [o] => return Ok((BExpr::Const(Datum::Oid(*o)), DataType::Oid)),
@@ -1581,9 +1629,9 @@ impl<'a> Binder<'a> {
         let mut distance = MAX_FUZZY_DISTANCE + 1;
         let mut exact: Vec<&str> = Vec::new();
         let (mut first, mut second): (Option<(&str, &str)>, Option<(&str, &str)>) = (None, None);
-        for e in self.scopes.iter().rev().flat_map(|s| s.entries.iter().chain(&s.unseen)) {
+        for e in self.scopes.iter().rev().flat_map(|s| s.entries.iter().take(s.plain).chain(&s.unseen)) {
             // joins duplicate the columns of other relations
-            if e.alias.is_empty() || e.alias == MERGE {
+            if e.alias.is_empty() {
                 continue;
             }
             let penalty = rel.map_or(0, |q| levenshtein(q, &e.alias));

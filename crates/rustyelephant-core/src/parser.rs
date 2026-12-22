@@ -2203,7 +2203,7 @@ impl<'a> Parser<'a> {
             None
         };
         self.expect_kw("do")?;
-        let mut update = UpdateStmt { with: None, multi: vec![], from: vec![], table: table.to_string(), table_loc: Loc::NONE, alias: None, assignments: vec![], target_locs: vec![], subscripts: vec![], where_clause: None, returning: vec![] };
+        let mut update = UpdateStmt { with: None, multi: vec![], from: vec![], table: table.to_string(), table_loc: Loc::NONE, alias: None, assignments: vec![], target_locs: vec![], subscripts: vec![], where_clause: None, returning: Returning::default() };
         let action = if self.eat_kw("nothing") {
             return Ok(OnConflict { action: ConflictAction::Nothing, infer, update, loc });
         } else if self.eat_kw("select") {
@@ -2390,8 +2390,30 @@ impl<'a> Parser<'a> {
         if self.eat_kw("default") { Ok(Expr::Default) } else { self.expr() }
     }
 
-    fn returning(&mut self) -> PgResult<Vec<SelectItem>> {
-        if self.eat_kw("returning") { self.target_list() } else { Ok(vec![]) }
+    /// returning_clause
+    fn returning(&mut self) -> PgResult<Returning> {
+        let mut r = Returning::default();
+        if !self.eat_kw("returning") {
+            return Ok(r);
+        }
+        if self.eat_kw("with") {
+            self.expect(&Token::LParen)?;
+            loop {
+                let loc = self.loc();
+                let new = self.eat_kw("new");
+                if !new {
+                    self.expect_kw("old")?;
+                }
+                self.expect_kw("as")?;
+                r.options.push(ReturningOption { new, alias: self.ident()?, loc });
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+        }
+        r.items = self.target_list()?;
+        Ok(r)
     }
 
     fn update(&mut self) -> PgResult<Statement> {
@@ -2457,7 +2479,7 @@ impl<'a> Parser<'a> {
         } else if on_target && self.eat_kw("update") {
             self.expect_kw("set")?;
             let (assignments, target_locs, subscripts, multi) = self.set_clause_list()?;
-            MergeAction::Update(UpdateStmt { with: None, table, table_loc, alias: None, assignments, target_locs, subscripts, multi, from: vec![], where_clause: None, returning: vec![] })
+            MergeAction::Update(UpdateStmt { with: None, table, table_loc, alias: None, assignments, target_locs, subscripts, multi, from: vec![], where_clause: None, returning: Returning::default() })
         } else if !on_target && self.eat_kw("insert") {
             // merge_insert
             let (columns, column_locs) = if self.peek() == &Token::LParen { self.insert_column_list()? } else { (vec![], vec![]) };
@@ -2469,7 +2491,7 @@ impl<'a> Parser<'a> {
                 self.expect_kw("values")?;
                 InsertSource::Values(vec![self.insert_row()?])
             };
-            MergeAction::Insert(InsertStmt { with: None, table, table_loc, alias: None, columns, column_locs, source, on_conflict: None, returning: vec![], overriding })
+            MergeAction::Insert(InsertStmt { with: None, table, table_loc, alias: None, columns, column_locs, source, on_conflict: None, returning: Returning::default(), overriding })
         } else {
             return Err(self.syntax_error());
         };
@@ -3139,8 +3161,14 @@ impl<'a> Parser<'a> {
         if self.eat_op("*") {
             return Ok(SelectItem::Star(None, (start, Loc(start.0 + 1))));
         }
-        // t.*
-        if self.at_ident() && self.peek_at(1) == &Token::Dot && matches!(self.peek_at(2), Token::Op(o) if o == "*") {
+        // t.*, unless it is an operand: then it is the whole row
+        let operand = |t: &Token| match t {
+            Token::Comma | Token::RParen | Token::QuotedIdent(_) => false,
+            Token::Word(w) => ["is", "isnull", "notnull", "in", "not", "between", "like", "ilike", "similar", "and", "or", "operator", "collate"].contains(&w.as_str()),
+            Token::Semicolon | Token::Eof => false,
+            _ => true,
+        };
+        if self.at_ident() && self.peek_at(1) == &Token::Dot && matches!(self.peek_at(2), Token::Op(o) if o == "*") && !operand(self.peek_at(3)) {
             let t = self.ident()?;
             self.next();
             let end = Loc(self.loc().0 + 1);

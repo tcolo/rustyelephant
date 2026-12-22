@@ -1422,7 +1422,7 @@ impl Session {
                 let cat2 = db.catalog(txn, &info)?;
                 let mut query = query.clone();
                 let with = query.with.take();
-                let ins = InsertStmt { table: name.clone(), with, table_loc: crate::ast::Loc::NONE, alias: None, on_conflict: None, columns: vec![], column_locs: vec![], source: InsertSource::Select(query), returning: vec![], overriding: None };
+                let ins = InsertStmt { table: name.clone(), with, table_loc: crate::ast::Loc::NONE, alias: None, on_conflict: None, columns: vec![], column_locs: vec![], source: InsertSource::Select(query), returning: Default::default(), overriding: None };
                 let r = Part { cat: &cat2, ..part }.run_statement(txn, &Statement::Insert(ins), &mut self.ri)?;
                 let n = r.tag.rsplit(' ').next().unwrap_or("0").to_string();
                 Ok(ExecResult::command(&format!("SELECT {n}")))
@@ -1794,14 +1794,13 @@ fn describe_dml(
     table: &str,
     loc: crate::ast::Loc,
     alias: Option<&str>,
-    returning: &[SelectItem],
+    returning: &crate::ast::Returning,
     check: impl FnOnce(&mut Binder) -> PgResult<()>,
 ) -> PgResult<Option<Vec<OutputColumn>>> {
     let rel = TargetRel::open(b.catalog, table).map_err(|e| crate::analyze::errpos(e, loc.get()))?;
     rel.push_scope(b, alias);
     let r = check(b);
-    b.set_expr_kind("RETURNING");
-    let cols = if r.is_ok() && !returning.is_empty() { Some(b.bind_target_list(returning).map(|(_, c)| c)) } else { None };
+    let cols = if r.is_ok() && !returning.is_empty() { Some(b.bind_returning(returning, false).map(|(_, c)| c)) } else { None };
     b.pop_scope();
     r?;
     match cols {
@@ -2800,7 +2799,7 @@ fn create_index(storage: &Storage, txn: &mut Txn, cat: &Catalog, ci: &CreateInde
 /// itself changes, so this comes before the rows are written; an error is
 /// for after that, where PostgreSQL would come to it.
 #[allow(clippy::too_many_arguments)]
-fn returning_result(
+fn returning_result<'r>(
     storage: &Storage,
     txn: &Txn,
     cat: &Catalog,
@@ -2808,8 +2807,9 @@ fn returning_result(
     rel: &TargetRel,
     target: &Target,
     alias: Option<&str>,
-    items: &[SelectItem],
+    items: &crate::ast::Returning,
     rows: &[Row],
+    old_new: &dyn Fn(usize) -> OldNew<'r>,
     params: &[Datum],
     param_types: &[Option<DataType>],
     excluded: bool,
@@ -2821,20 +2821,24 @@ fn returning_result(
     }
     let mut b = dml_binder(cat, info, param_types, with)?;
     rel.push_scope(&mut b, alias);
-    let list_width = if from.is_empty() { None } else { Some(b.bind_dml_from(from)?.1) };
+    let list_width = if from.is_empty() { 0 } else { b.bind_dml_from(from)?.1 };
     if excluded {
         b.mention_excluded();
     }
-    b.set_expr_kind("RETURNING");
-    let (exprs, cols) = b.bind_target_list(items)?;
-    let exprs: Vec<BExpr> = exprs.into_iter().map(|e| match list_width {
-        Some(w) => target.on_join(e, 0, w),
-        None => target.on_table(e),
-    }).collect();
+    let (exprs, cols) = b.bind_returning(items, false)?;
+    let exprs: Vec<BExpr> = exprs.into_iter().map(|e| target.on_returning(e, list_width)).collect();
+    let both = uses_old_new(items);
     let src = TxnRows { storage, txn, catalog: cat };
     let ctx = ExecCtx::new(cat, &src, params, info);
     let mut out = Vec::new();
-    for r in rows {
+    for (i, r) in rows.iter().enumerate() {
+        let extended;
+        let r = if both {
+            extended = with_old_new(r.clone(), old_new(i), target.table.columns.len());
+            &extended
+        } else {
+            r
+        };
         let mut o = Vec::new();
         for e in &exprs {
             o.push(eval(e, r, &ctx, None)?);
@@ -2842,6 +2846,26 @@ fn returning_result(
         out.push(o);
     }
     Ok(ExecResult { columns: Some(cols), rows: out, tag: String::new(), notices: vec![], txn_event: None, copy: None })
+}
+
+/// The row before and after the change, if there is one
+pub(crate) type OldNew<'a> = (Option<&'a Row>, Option<&'a Row>);
+
+/// Can the list refer to the old or the new row? It then has the name
+pub(crate) fn uses_old_new(r: &crate::ast::Returning) -> bool {
+    let list = format!("{:?}", r.items);
+    !r.options.is_empty() || ["\"old\"", "\"new\""].iter().any(|n| list.contains(n))
+}
+
+/// The row that RETURNING is evaluated on (see Target::on_returning)
+pub(crate) fn with_old_new(mut row: Row, (old, new): OldNew, width: usize) -> Row {
+    for side in [old, new] {
+        match side {
+            Some(r) => row.extend(r.iter().cloned().chain([Datum::Bool(true)])),
+            None => row.extend(std::iter::repeat_n(Datum::Null, width + 1)),
+        }
+    }
+    row
 }
 
 /// RETURNING's rows, without those of rows that another transaction had
@@ -2945,7 +2969,7 @@ fn insert(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, i
     let checks = crate::ri::compile_checks(cat, info, t)?;
     let mut decider = conflict.as_ref().map(|c| crate::conflict::Decider::new(storage, cat, info, params, &target, c, &checks));
     if let (Some(d), Some(w)) = (&mut decider, &i.with) {
-        let source = Statement::Insert(InsertStmt { on_conflict: None, returning: vec![], ..i.clone() });
+        let source = Statement::Insert(InsertStmt { on_conflict: None, returning: Default::default(), ..i.clone() });
         let read = crate::parse_cte::body_references(&source);
         d.with_later = !w.ctes.iter().any(|c| read.contains(&c.name));
     }
@@ -2964,12 +2988,12 @@ fn insert(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, i
     let actions = decider.map(|d| d.actions).unwrap_or_default();
     if let Some(c) = &conflict {
         new_rows = actions.iter().map(|a| a.row().clone()).collect();
-        let returned = returning_result(storage, txn, cat, info, &rel, &target, i.alias.as_deref(), &i.returning, &new_rows, params, param_types, c.action != crate::ast::ConflictAction::Nothing, &i.with, &[]);
+        let returned = returning_result(storage, txn, cat, info, &rel, &target, i.alias.as_deref(), &i.returning, &new_rows, &|k| actions[k].old_new(), params, param_types, c.action != crate::ast::ConflictAction::Nothing, &i.with, &[]);
         let events = write_actions(storage, txn, t, c, actions)?;
         crate::ri::after_statement(&mut crate::ri::RiCtx::new(storage, txn, cat, info, ri), t, events)?;
         return Ok(ExecResult { tag: format!("INSERT 0 {}", new_rows.len()), ..returned? });
     }
-    let returned = returning_result(storage, txn, cat, info, &rel, &target, i.alias.as_deref(), &i.returning, &new_rows, params, param_types, false, &i.with, &[]);
+    let returned = returning_result(storage, txn, cat, info, &rel, &target, i.alias.as_deref(), &i.returning, &new_rows, &|k| (None, Some(&new_rows[k])), params, param_types, false, &i.with, &[]);
     write_insert(storage, txn, t, &new_rows)?;
     let n = new_rows.len();
     crate::ri::after_statement(&mut crate::ri::RiCtx::new(storage, txn, cat, info, ri), t, new_rows.iter().map(|r| crate::ri::Event::Insert(r.clone())).collect())?;
@@ -3315,7 +3339,7 @@ fn update(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, u
         target.check_new_row(row, &ctx)?;
     }
     let new_rows: Vec<Row> = if u.returning.is_empty() { vec![] } else { changes.iter().enumerate().map(|(i, (_, r))| found.joined(i, r.clone())).collect() };
-    let returned = returning_result(storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.returning, &new_rows, params, param_types, false, &u.with, &u.from);
+    let returned = returning_result(storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.returning, &new_rows, &|k| (Some(&targets[k].1), Some(&changes[k].1)), params, param_types, false, &u.with, &u.from);
     let triples: Vec<(Vec<Datum>, Row, Row)> = changes.into_iter().zip(targets).map(|((k, new), (_, old))| (k, old.clone(), new)).collect();
     let mut written = Vec::new();
     let pairs = write_update(storage, txn, t, &triples, &mut written)?;
@@ -3592,7 +3616,7 @@ fn delete(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, d
     let t = target.table;
     let found = find_rows(storage, txn, cat, info, &rel, &target, d.alias.as_deref(), &d.with, &d.using, &d.where_clause, params, param_types, ps)?;
     let old_rows: Vec<Row> = if d.returning.is_empty() { vec![] } else { found.rows.iter().enumerate().map(|(i, (_, r))| found.joined(i, r.clone())).collect() };
-    let returned = returning_result(storage, txn, cat, info, &rel, &target, d.alias.as_deref(), &d.returning, &old_rows, params, param_types, false, &d.with, &d.using);
+    let returned = returning_result(storage, txn, cat, info, &rel, &target, d.alias.as_deref(), &d.returning, &old_rows, &|k| (Some(&found.rows[k].1), None), params, param_types, false, &d.with, &d.using);
     let mut written = Vec::new();
     let deleted = write_delete(storage, txn, t, found.rows, &mut written)?;
     let n = deleted.len();

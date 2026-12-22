@@ -30,7 +30,6 @@ pub(crate) struct Analyzed<'c> {
     /// how many columns that has
     width: usize,
     on: BExpr,
-    /// over one more column, the action
     returning: Option<(Vec<BExpr>, Vec<OutputColumn>)>,
     when: Vec<(Option<BExpr>, Bound)>,
 }
@@ -85,7 +84,7 @@ fn analyze_parts<'c>(b: &mut Binder, rel: TargetRel<'c>, m: &MergeStmt) -> PgRes
     })?;
     b.set_expr_kind("JOIN conditions");
     let on = b.bind_bool(&m.on, "JOIN/ON")?;
-    let returning = if m.returning.is_empty() { None } else { Some(b.bind_merge_returning(&m.returning)?) };
+    let returning = if m.returning.is_empty() { None } else { Some(b.bind_returning(&m.returning, true)?) };
     let mut when = Vec::new();
     for w in &m.when {
         let (target, source) = match w.kind {
@@ -248,7 +247,7 @@ pub(crate) fn plan<'c>(cat: &'c Catalog, info: &SessionInfo, m: &MergeStmt, a: A
             })
         })
         .collect();
-    let returning = returning.map(|(exprs, cols)| (exprs.into_iter().map(|e| target.on_join(e, 0, width + 1)).collect(), cols));
+    let returning = returning.map(|(exprs, cols)| (exprs.into_iter().map(|e| target.on_returning(e, width + 1)).collect(), cols));
     Ok(Planned { query, own, key, marked, width, when, returning, target })
 }
 
@@ -281,6 +280,7 @@ pub(crate) fn merge(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &Sess
     let n = t.columns.len();
     let checks = crate::ri::compile_checks(cat, info, t)?;
     let mut todo = Todo::default();
+    let both = engine::uses_old_new(&m.returning);
     {
         let own = p.own.as_ref().unwrap_or(cat);
         let src = TxnRows::new(storage, txn, own);
@@ -319,7 +319,7 @@ pub(crate) fn merge(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &Sess
                     once(&mut todo)?;
                     let old = row[..n].to_vec();
                     todo.deletes.push((key, old.clone()));
-                    (Do::Delete(todo.deletes.len() - 1), old, "DELETE")
+                    (Do::Delete(todo.deletes.len() - 1), old.clone(), Some(old), None, "DELETE")
                 }
                 Some(Act::Update(target, sets)) => {
                     let old = row[..n].to_vec();
@@ -334,21 +334,24 @@ pub(crate) fn merge(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &Sess
                     crate::ri::check_row(t, &checks, &new, &ctx)?;
                     target.check_new_row(&new, &ctx)?;
                     once(&mut todo)?;
-                    todo.updates.push((key, old, new.clone()));
-                    (Do::Update(todo.updates.len() - 1), new, "UPDATE")
+                    todo.updates.push((key, old.clone(), new.clone()));
+                    (Do::Update(todo.updates.len() - 1), new.clone(), Some(old), Some(new), "UPDATE")
                 }
                 Some(Act::Insert(target, items, vals)) => {
                     let vals = vals.iter().map(|v| v.as_ref().map(|e| eval(e, &row, &ctx, None)).transpose()).collect::<PgResult<Vec<_>>>()?;
                     let new = engine::new_row(cat, info, t, items, vals, &checks, &ctx)?;
                     target.check_new_row(&new, &ctx)?;
                     todo.inserts.push(new.clone());
-                    (Do::Insert, new, "INSERT")
+                    (Do::Insert, new.clone(), None, Some(new), "INSERT")
                 }
             };
-            let (what, mut out, action) = returned;
+            let (what, mut out, old, new, action) = returned;
             if p.returning.is_some() {
                 out.extend(source.iter().cloned());
                 out.push(Datum::Text(action.into()));
+                if both {
+                    out = engine::with_old_new(out, (old.as_ref(), new.as_ref()), n);
+                }
                 todo.returned.push((what, out));
             }
         }

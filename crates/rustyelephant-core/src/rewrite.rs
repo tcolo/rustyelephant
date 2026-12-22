@@ -112,6 +112,27 @@ impl Target<'_> {
         substitute(&e, &map)
     }
 
+    /// An expression of a RETURNING list (see Binder::bind_returning) with
+    /// `from` columns between the target's row and the old one
+    pub fn on_returning(&self, e: BExpr, from: usize) -> BExpr {
+        let n = self.table.columns.len();
+        let own: Vec<BExpr> = match &self.columns {
+            Some(c) => c.clone(),
+            None => (0..n).map(BExpr::Column).collect(),
+        };
+        let mut map: Vec<BExpr> = own.iter().cloned().chain((0..from).map(|i| BExpr::Column(n + i))).collect();
+        for at in [n + from, n + from + n + 1] {
+            let shift: Vec<BExpr> = (0..n).map(|i| BExpr::Column(at + i)).collect();
+            map.extend(own.iter().map(|x| match substitute(x, &shift) {
+                c @ BExpr::Column(_) => c,
+                // ReturningExpr: NULL without a row, whatever the view says
+                x => BExpr::Case { whens: vec![(BExpr::Column(at + n), x)], else_expr: None },
+            }));
+            map.push(BExpr::Column(at + n));
+        }
+        substitute(&e, &map)
+    }
+
     /// An expression over the view's row and the one of `excluded`, over
     /// both rows of the table
     pub fn on_conflict(&self, e: BExpr) -> BExpr {

@@ -24,6 +24,8 @@ Q = [
     ("merge into stock t using (select unnest(%s::int[]) as id) v on t.id = v.id when matched then delete when not matched then do nothing", ([1, 2, 3, 99],)),
     ("with m as (merge into stock t using (select unnest(%s::int[]) as id) v on t.id = v.id when matched then update set note = %s returning t.id, note) select * from m order by id", ([4, 5], "é")),
     ("merge into stock t using (values (%s::int)) v(id) on t.id = v.id when not matched by source and t.id > 10 then delete", (12,)),
+    ("update stock set n = n + %s where id < 7 returning id, old.n as was, new.n, new.n - old.n", (3,)),
+    (UPSERT + " returning old.n, new.n, old.id is null", (70, 5)),
     ("merge into stock t using (values (4), (4)) v(id) on t.id = v.id when matched then update set n = %s", (1,)),
 ]
 

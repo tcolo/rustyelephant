@@ -368,7 +368,7 @@ pub struct InsertStmt {
     pub column_locs: Vec<Loc>,
     pub source: InsertSource,
     pub on_conflict: Option<Box<OnConflict>>,
-    pub returning: Vec<SelectItem>,
+    pub returning: Returning,
     /// OVERRIDING SYSTEM VALUE (Some(true)) / USER VALUE (Some(false))
     pub overriding: Option<bool>,
 }
@@ -467,7 +467,30 @@ pub struct UpdateStmt {
     /// FROM
     pub from: Vec<FromItem>,
     pub where_clause: Option<Expr>,
-    pub returning: Vec<SelectItem>,
+    pub returning: Returning,
+}
+
+/// ReturningClause: RETURNING [WITH (OLD AS name, NEW AS name)] list. It
+/// is used as that list, which is empty without the clause
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Returning {
+    pub options: Vec<ReturningOption>,
+    pub items: Vec<SelectItem>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReturningOption {
+    /// NEW, not OLD
+    pub new: bool,
+    pub alias: String,
+    pub loc: Loc,
+}
+
+impl std::ops::Deref for Returning {
+    type Target = [SelectItem];
+    fn deref(&self) -> &[SelectItem] {
+        &self.items
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -480,7 +503,7 @@ pub struct MergeStmt {
     pub source: FromItem,
     pub on: Expr,
     pub when: Vec<MergeWhen>,
-    pub returning: Vec<SelectItem>,
+    pub returning: Returning,
 }
 
 /// MergeMatchKind
@@ -517,7 +540,7 @@ pub struct DeleteStmt {
     /// USING
     pub using: Vec<FromItem>,
     pub where_clause: Option<Expr>,
-    pub returning: Vec<SelectItem>,
+    pub returning: Returning,
 }
 
 #[derive(Debug, Clone, PartialEq)]

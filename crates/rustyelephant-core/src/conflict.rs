@@ -286,6 +286,15 @@ pub(crate) enum Action {
 }
 
 impl Action {
+    /// the rows before and after it
+    pub(crate) fn old_new(&self) -> crate::engine::OldNew<'_> {
+        match self {
+            Action::Insert(r) => (None, Some(r)),
+            Action::Update { old, new, .. } => (Some(old), Some(new)),
+            Action::Select(r) => (Some(r), Some(r)),
+        }
+    }
+
     /// the row RETURNING shows
     pub(crate) fn row(&self) -> &Row {
         match self {
