@@ -87,6 +87,8 @@ pub struct Analyzer<'c> {
     scalars: Vec<String>,
     /// column references resolved at the innermost level so far
     local_refs: usize,
+    /// the function whose body this is
+    args: Option<(crate::functions::FnArgs, Vec<DataType>)>,
 }
 
 fn unsupported(what: &str) -> PgError {
@@ -95,7 +97,7 @@ fn unsupported(what: &str) -> PgError {
 
 impl<'c> Analyzer<'c> {
     pub fn new(cat: &'c Catalog, sess: &'c SessionInfo) -> Self {
-        Analyzer { cat, sess, levels: Vec::new(), depth: 0, subs: Vec::new(), scalars: Vec::new(), local_refs: 0 }
+        Analyzer { cat, sess, levels: Vec::new(), depth: 0, subs: Vec::new(), scalars: Vec::new(), local_refs: 0, args: None }
     }
 
     fn transform(&mut self, e: &Expr) -> PgResult<Node> {
@@ -176,7 +178,17 @@ impl<'c> Analyzer<'c> {
                 let refname = alias.clone().unwrap_or_else(|| name.rsplit('.').next().unwrap_or(name).to_string());
                 let ty = DataType::from_oid(expr_type(&node)).unwrap_or(DataType::Unknown);
                 let named = |i: usize, n: &str| col_aliases.get(i).cloned().unwrap_or_else(|| n.to_string());
+                let user = match &node {
+                    Node::FuncExpr { funcid, args, .. } => self.cat.functions.get(funcid).map(|f| (f.clone(), args.iter().map(|a| DataType::from_oid(expr_type(a)).unwrap_or(DataType::Unknown)).collect::<Vec<_>>())),
+                    _ => None,
+                };
+                let user = match user {
+                    Some((f, types)) => Some(crate::functions::Call::new(self.cat, f, types)?),
+                    None => None,
+                };
                 let mut fcols: Vec<(String, DataType)> = match (JsonSrf::from_src(name), ty) {
+                    _ if user.as_ref().is_some_and(|c| c.columns.is_some()) => user.iter().flat_map(|c| c.columns.clone().unwrap_or_default()).enumerate().map(|(i, (n, t))| (named(i, &n), t)).collect(),
+                    (_, t) if user.as_ref().is_some_and(|c| c.value_name().is_some()) => vec![(named(0, user.as_ref().and_then(|c| c.value_name()).unwrap_or_default()), t)],
                     (Some(JsonSrf::Each { jsonb, text }), _) => JsonSrf::each_desc(jsonb, text).into_iter().enumerate().map(|(i, (n, t))| (named(i, &n), t)).collect(),
                     (_, DataType::Record) => return Err(unsupported("a record-returning function in FROM")),
                     (Some(JsonSrf::ArrayElements { .. }), t) => vec![(named(0, "value"), t)],
@@ -520,10 +532,18 @@ impl ParseState for Analyzer<'_> {
                 return Ok(Node::Var { index: i, levels_up: up, ty: lvl.cols[i].2.clone() });
             }
         }
+        if let Some((f, types)) = &self.args
+            && let Some(i) = f.find(parts)
+        {
+            return Ok(Node::Param { index: i, ty: types[i].clone() });
+        }
         pg_err!(code::UNDEFINED_COLUMN, "column \"{name}\" does not exist")
     }
-    fn param_ref(&mut self, _n: usize) -> PgResult<Node> {
-        Err(unsupported("a parameter"))
+    fn param_ref(&mut self, n: usize) -> PgResult<Node> {
+        match self.args.as_ref().and_then(|a| a.1.get(n.wrapping_sub(1))) {
+            Some(ty) => Ok(Node::Param { index: n - 1, ty: ty.clone() }),
+            None => Err(unsupported("a parameter")),
+        }
     }
     fn coerce_param(&mut self, _index: usize, _target: &DataType) -> PgResult<Node> {
         Err(unsupported("a parameter"))
@@ -595,4 +615,36 @@ pub fn viewdef(cat: &Catalog, sess: &SessionInfo, v: &crate::catalog::View, pret
             format!(" {};", v.query_sql)
         }
     }
+}
+
+/// The default of a function's argument, deparsed
+pub fn argument_default(_cat: &Catalog, sess: &SessionInfo, d: &Expr, ty: u32) -> Option<String> {
+    Some(crate::syscat::deparse_default(d, &DataType::from_oid(ty)?, false, crate::syscat::public_visible(sess)))
+}
+
+fn body_analyzer<'c>(cat: &'c Catalog, sess: &'c SessionInfo, func: &str, args: &[(String, DataType)]) -> Analyzer<'c> {
+    let mut a = Analyzer::new(cat, sess);
+    let names = args.iter().map(|x| x.0.clone()).collect();
+    a.args = Some((crate::functions::FnArgs { function: func.to_string(), names }, args.iter().map(|x| x.1.clone()).collect()));
+    a
+}
+
+/// RETURN's expression, deparsed; None if that is not possible yet
+pub fn body_expression(cat: &Catalog, sess: &SessionInfo, func: &str, args: &[(String, DataType)], e: &Expr) -> Option<String> {
+    let mut a = body_analyzer(cat, sess, func, args);
+    let n = a.transform(e).ok()?;
+    if !a.subs.is_empty() {
+        return None;
+    }
+    let names = args.iter().map(|x| x.0.clone()).collect();
+    Some(crate::ruleutils::with_param_names(func, names, || crate::ruleutils::deparse_expression(&n, crate::ruleutils::pretty_flags(false), false)))
+}
+
+/// A query of BEGIN ATOMIC, deparsed
+pub fn body_query(cat: &Catalog, sess: &SessionInfo, func: &str, args: &[(String, DataType)], q: &SelectStmt) -> Option<String> {
+    let mut a = body_analyzer(cat, sess, func, args);
+    let mut d = a.query(q, None).ok()?;
+    let subs = std::mem::take(&mut a.subs);
+    let names = args.iter().map(|x| x.0.clone()).collect();
+    Some(crate::ruleutils::with_param_names(func, names, || crate::ruleutils::deparse_body_query(&mut d, subs, !crate::syscat::public_visible(sess))))
 }

@@ -18,7 +18,7 @@ fn mem() -> Storage {
 }
 fn setup(s: &Storage, tree: TreeId) {
     let mut t = s.begin();
-    s.create_tree(&mut t, tree).unwrap();
+    s.create_tree(&t, tree).unwrap();
     s.commit(t).unwrap();
 }
 fn values(s: &Storage, txn: &Txn, tree: TreeId) -> Vec<(i64, String)> {
@@ -34,13 +34,13 @@ fn snapshot_isolation_and_undo_chain() {
     let s = mem();
     setup(&s, 100);
     let mut w = s.begin();
-    s.write(&mut w, 100, k(1), WriteMode::Insert, Some(row(1, "v1"))).unwrap();
+    s.write(&w, 100, k(1), WriteMode::Insert, Some(row(1, "v1"))).unwrap();
     s.commit(w).unwrap();
 
     let reader = s.begin(); // sees v1
     let mut w = s.begin();
-    s.write(&mut w, 100, k(1), WriteMode::Update, Some(row(1, "v2"))).unwrap();
-    s.write(&mut w, 100, k(2), WriteMode::Insert, Some(row(2, "new"))).unwrap();
+    s.write(&w, 100, k(1), WriteMode::Update, Some(row(1, "v2"))).unwrap();
+    s.write(&w, 100, k(2), WriteMode::Insert, Some(row(2, "new"))).unwrap();
     // uncommitted changes are invisible to others, visible to the writer
     assert_eq!(values(&s, &reader, 100), vec![(1, "v1".into())]);
     assert_eq!(values(&s, &w, 100), vec![(1, "v2".into()), (2, "new".into())]);
@@ -60,14 +60,14 @@ fn rollback_and_savepoint() {
     let s = mem();
     setup(&s, 100);
     let mut w = s.begin();
-    s.write(&mut w, 100, k(1), WriteMode::Insert, Some(row(1, "a"))).unwrap();
+    s.write(&w, 100, k(1), WriteMode::Insert, Some(row(1, "a"))).unwrap();
     s.commit(w).unwrap();
     let mut w = s.begin();
-    s.write(&mut w, 100, k(1), WriteMode::Update, Some(row(1, "b"))).unwrap();
+    s.write(&w, 100, k(1), WriteMode::Update, Some(row(1, "b"))).unwrap();
     let m = s.mark(&w);
-    s.write(&mut w, 100, k(1), WriteMode::Delete, None).unwrap();
-    s.write(&mut w, 100, k(5), WriteMode::Insert, Some(row(5, "x"))).unwrap();
-    s.rollback_to(&mut w, m).unwrap();
+    s.write(&w, 100, k(1), WriteMode::Delete, None).unwrap();
+    s.write(&w, 100, k(5), WriteMode::Insert, Some(row(5, "x"))).unwrap();
+    s.rollback_to(&w, m).unwrap();
     assert_eq!(values(&s, &w, 100), vec![(1, "b".into())]);
     s.abort(w).unwrap();
     let r = s.begin();
@@ -79,12 +79,12 @@ fn duplicate_and_not_found() {
     let s = mem();
     setup(&s, 100);
     let mut w = s.begin();
-    assert_eq!(s.write(&mut w, 100, k(1), WriteMode::Insert, Some(row(1, "a"))).unwrap(), Write::Done);
-    assert_eq!(s.write(&mut w, 100, k(1), WriteMode::Insert, Some(row(1, "a"))).unwrap(), Write::Duplicate);
-    assert_eq!(s.write(&mut w, 100, k(9), WriteMode::Update, Some(row(9, "a"))).unwrap(), Write::NotFound);
-    s.write(&mut w, 100, k(1), WriteMode::Delete, None).unwrap();
+    assert_eq!(s.write(&w, 100, k(1), WriteMode::Insert, Some(row(1, "a"))).unwrap(), Write::Done);
+    assert_eq!(s.write(&w, 100, k(1), WriteMode::Insert, Some(row(1, "a"))).unwrap(), Write::Duplicate);
+    assert_eq!(s.write(&w, 100, k(9), WriteMode::Update, Some(row(9, "a"))).unwrap(), Write::NotFound);
+    s.write(&w, 100, k(1), WriteMode::Delete, None).unwrap();
     // re-insert after own delete
-    assert_eq!(s.write(&mut w, 100, k(1), WriteMode::Insert, Some(row(1, "again"))).unwrap(), Write::Done);
+    assert_eq!(s.write(&w, 100, k(1), WriteMode::Insert, Some(row(1, "again"))).unwrap(), Write::Done);
     s.commit(w).unwrap();
 }
 
@@ -93,7 +93,7 @@ fn row_lock_wait_then_serialization_failure() {
     let s = Arc::new(mem());
     setup(&s, 100);
     let mut w = s.begin();
-    s.write(&mut w, 100, k(1), WriteMode::Insert, Some(row(1, "a"))).unwrap();
+    s.write(&w, 100, k(1), WriteMode::Insert, Some(row(1, "a"))).unwrap();
     s.commit(w).unwrap();
 
     let mut a = s.begin();
@@ -137,8 +137,8 @@ fn deadlock_detected() {
     let s = Arc::new(mem());
     setup(&s, 100);
     let mut w = s.begin();
-    s.write(&mut w, 100, k(1), WriteMode::Insert, Some(row(1, "a"))).unwrap();
-    s.write(&mut w, 100, k(2), WriteMode::Insert, Some(row(2, "b"))).unwrap();
+    s.write(&w, 100, k(1), WriteMode::Insert, Some(row(1, "a"))).unwrap();
+    s.write(&w, 100, k(2), WriteMode::Insert, Some(row(2, "b"))).unwrap();
     s.commit(w).unwrap();
     let mut a = s.begin();
     let mut b = s.begin();
@@ -168,16 +168,16 @@ fn recovery_from_wal_without_checkpoint() {
         setup(&s, 200);
         let mut w = s.begin();
         for i in 0..500 {
-            s.write(&mut w, 200, k(i), WriteMode::Insert, Some(row(i, &format!("row{i}")))).unwrap();
+            s.write(&w, 200, k(i), WriteMode::Insert, Some(row(i, &format!("row{i}")))).unwrap();
         }
         s.commit(w).unwrap();
         let mut w = s.begin();
-        s.write(&mut w, 200, k(3), WriteMode::Delete, None).unwrap();
-        s.write(&mut w, 200, k(4), WriteMode::Update, Some(row(4, "changed"))).unwrap();
+        s.write(&w, 200, k(3), WriteMode::Delete, None).unwrap();
+        s.write(&w, 200, k(4), WriteMode::Update, Some(row(4, "changed"))).unwrap();
         s.commit(w).unwrap();
         // uncommitted work must not survive
         let mut w = s.begin();
-        s.write(&mut w, 200, k(1000), WriteMode::Insert, Some(row(1000, "lost"))).unwrap();
+        s.write(&w, 200, k(1000), WriteMode::Insert, Some(row(1000, "lost"))).unwrap();
         std::mem::forget(w);
         assert_eq!(s.nextval(200, 0), 1);
         assert_eq!(s.nextval(200, 0), 2);
@@ -209,7 +209,7 @@ fn checkpoint_copy_on_write_and_reload() {
     setup(&s, 300);
     let mut w = s.begin();
     for i in 0..3000 {
-        s.write(&mut w, 300, k(i), WriteMode::Insert, Some(row(i, &"p".repeat(40)))).unwrap();
+        s.write(&w, 300, k(i), WriteMode::Insert, Some(row(i, &"p".repeat(40)))).unwrap();
     }
     s.commit(w).unwrap();
     s.checkpoint().unwrap();
@@ -219,12 +219,12 @@ fn checkpoint_copy_on_write_and_reload() {
     // modify a few rows; the next image must not overwrite blocks of the current one
     let mut w = s.begin();
     for i in [5, 1500, 2999] {
-        s.write(&mut w, 300, k(i), WriteMode::Update, Some(row(i, "updated"))).unwrap();
+        s.write(&w, 300, k(i), WriteMode::Update, Some(row(i, "updated"))).unwrap();
     }
     s.commit(w).unwrap();
     let in_progress = {
         let mut t = s.begin();
-        s.write(&mut t, 300, k(10), WriteMode::Update, Some(row(10, "uncommitted"))).unwrap();
+        s.write(&t, 300, k(10), WriteMode::Update, Some(row(10, "uncommitted"))).unwrap();
         t
     };
     s.checkpoint().unwrap();
@@ -260,7 +260,7 @@ fn eviction_keeps_memory_bounded() {
         let mut w = s.begin();
         for i in 0..1000 {
             let key = batch * 1000 + i;
-            s.write(&mut w, 400, k(key), WriteMode::Insert, Some(row(key, &"e".repeat(60)))).unwrap();
+            s.write(&w, 400, k(key), WriteMode::Insert, Some(row(key, &"e".repeat(60)))).unwrap();
         }
         s.commit(w).unwrap();
     }
@@ -280,11 +280,11 @@ fn drop_tree_is_transactional() {
     let s = Storage::open(Some(&dir), Options::default()).unwrap();
     setup(&s, 500);
     let mut t = s.begin();
-    s.drop_tree(&mut t, 500);
+    s.drop_tree(&t, 500);
     s.abort(t).unwrap();
     assert!(s.lock().bt.has_tree(500));
     let mut t = s.begin();
-    s.drop_tree(&mut t, 500);
+    s.drop_tree(&t, 500);
     s.commit(t).unwrap();
     s.checkpoint().unwrap();
     assert!(!s.lock().bt.has_tree(500));
@@ -320,17 +320,17 @@ fn randomized_against_model_with_restarts() {
                 let v = format!("{round}-{}", rnd() % 1000);
                 match rnd() % 3 {
                     0 => {
-                        if s.write(&mut t, 600, k(key), WriteMode::Insert, Some(row(key, &v))).unwrap() == Write::Done {
+                        if s.write(&t, 600, k(key), WriteMode::Insert, Some(row(key, &v))).unwrap() == Write::Done {
                             local.insert(key, v);
                         }
                     }
                     1 => {
-                        if s.write(&mut t, 600, k(key), WriteMode::Update, Some(row(key, &v))).unwrap() == Write::Done {
+                        if s.write(&t, 600, k(key), WriteMode::Update, Some(row(key, &v))).unwrap() == Write::Done {
                             local.insert(key, v);
                         }
                     }
                     _ => {
-                        if s.write(&mut t, 600, k(key), WriteMode::Delete, None).unwrap() == Write::Done {
+                        if s.write(&t, 600, k(key), WriteMode::Delete, None).unwrap() == Write::Done {
                             local.remove(&key);
                         }
                     }
@@ -366,7 +366,7 @@ fn range_scan_prunes_and_respects_mvcc() {
     setup(&s, 700);
     let mut w = s.begin();
     for i in 0..20000 {
-        s.write(&mut w, 700, k(i), WriteMode::Insert, Some(row(i, &"r".repeat(50)))).unwrap();
+        s.write(&w, 700, k(i), WriteMode::Insert, Some(row(i, &"r".repeat(50)))).unwrap();
     }
     s.commit(w).unwrap();
     s.checkpoint().unwrap();
@@ -378,7 +378,7 @@ fn range_scan_prunes_and_respects_mvcc() {
     assert_eq!(got, (100..110).collect::<Vec<_>>());
     assert!(s.stats().pages_loaded < 10, "only the path to the range is loaded, got {}", s.stats().pages_loaded);
     let mut w = s.begin();
-    s.write(&mut w, 700, k(105), WriteMode::Delete, None).unwrap();
+    s.write(&w, 700, k(105), WriteMode::Delete, None).unwrap();
     assert_eq!(s.scan_range(&w, 700, &range).unwrap().len(), 9);
     assert_eq!(s.scan_range(&r, 700, &range).unwrap().len(), 10, "old snapshot still sees the row");
     s.commit(w).unwrap();
@@ -391,7 +391,7 @@ fn blocking_pid_names_the_holder() {
     let s = Arc::new(mem());
     setup(&s, 100);
     let mut w = s.begin();
-    s.write(&mut w, 100, k(1), WriteMode::Insert, Some(row(1, "a"))).unwrap();
+    s.write(&w, 100, k(1), WriteMode::Insert, Some(row(1, "a"))).unwrap();
     s.commit(w).unwrap();
     let mut a = s.begin_for(11);
     let mut b = s.begin_for(22);
@@ -423,16 +423,16 @@ fn drop_redone_by_recovery_survives_a_second_crash() {
     setup(&s, 600);
     let mut w = s.begin();
     for i in 0..500 {
-        s.write(&mut w, 600, k(i), WriteMode::Insert, Some(row(i, "x"))).unwrap();
+        s.write(&w, 600, k(i), WriteMode::Insert, Some(row(i, "x"))).unwrap();
     }
     s.commit(w).unwrap();
     s.checkpoint().unwrap();
     // replaying this write reads the tree's checkpointed blocks
     let mut w = s.begin();
-    s.write(&mut w, 600, k(1000), WriteMode::Insert, Some(row(1000, "y"))).unwrap();
+    s.write(&w, 600, k(1000), WriteMode::Insert, Some(row(1000, "y"))).unwrap();
     s.commit(w).unwrap();
     let mut t = s.begin();
-    s.drop_tree(&mut t, 600);
+    s.drop_tree(&t, 600);
     s.commit(t).unwrap();
     drop(s);
     // recovery redoes the drop; crash again before any checkpoint
@@ -454,23 +454,23 @@ fn hidden_changes_are_written_but_not_seen() {
     setup(&s, 700);
     let mut w = s.begin();
     for i in 0..3 {
-        s.write(&mut w, 700, k(i), WriteMode::Insert, Some(row(i, "old"))).unwrap();
+        s.write(&w, 700, k(i), WriteMode::Insert, Some(row(i, "old"))).unwrap();
     }
     s.commit(w).unwrap();
     let mut t = s.begin();
     // a change of an earlier statement stays visible
-    s.write(&mut t, 700, k(0), WriteMode::Update, Some(row(0, "mine"))).unwrap();
-    s.hide_changes(&mut t);
-    s.write(&mut t, 700, k(0), WriteMode::Update, Some(row(0, "new"))).unwrap();
-    s.write(&mut t, 700, k(1), WriteMode::Delete, None).unwrap();
-    s.write(&mut t, 700, k(9), WriteMode::Insert, Some(row(9, "new"))).unwrap();
+    s.write(&t, 700, k(0), WriteMode::Update, Some(row(0, "mine"))).unwrap();
+    s.hide_changes(&t);
+    s.write(&t, 700, k(0), WriteMode::Update, Some(row(0, "new"))).unwrap();
+    s.write(&t, 700, k(1), WriteMode::Delete, None).unwrap();
+    s.write(&t, 700, k(9), WriteMode::Insert, Some(row(9, "new"))).unwrap();
     let rows = |t: &Txn| s.scan(t, 700).unwrap().into_iter().map(|(_, r)| r).collect::<Vec<_>>();
     assert_eq!(rows(&t), vec![row(0, "mine"), row(1, "old"), row(2, "old")]);
     assert_eq!(s.hidden_change(&t, 700, &k(0)).unwrap(), Some(Some(row(0, "new"))));
     assert_eq!(s.hidden_change(&t, 700, &k(1)).unwrap(), Some(None));
     assert_eq!(s.hidden_change(&t, 700, &k(2)).unwrap(), None);
-    assert!(matches!(s.write(&mut t, 700, k(9), WriteMode::Insert, Some(row(9, "again"))), Ok(Write::Duplicate)));
-    s.show_changes(&mut t);
+    assert!(matches!(s.write(&t, 700, k(9), WriteMode::Insert, Some(row(9, "again"))), Ok(Write::Duplicate)));
+    s.show_changes(&t);
     assert_eq!(rows(&t), vec![row(0, "new"), row(2, "old"), row(9, "new")]);
     assert_eq!(s.hidden_change(&t, 700, &k(0)).unwrap(), None);
 }

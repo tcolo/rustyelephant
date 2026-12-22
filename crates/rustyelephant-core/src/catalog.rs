@@ -257,6 +257,8 @@ pub struct Catalog {
     /// COMMENT ON SCHEMA public (None: the default comment)
     pub schema_comment: Option<Option<String>>,
     pub views: BTreeMap<String, View>,
+    /// by oid
+    pub functions: BTreeMap<u32, std::sync::Arc<crate::functions::Function>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -271,7 +273,7 @@ pub struct BrokenRel {
 
 impl Catalog {
     pub fn new() -> Self {
-        Catalog { tables: BTreeMap::new(), broken: BTreeMap::new(), sequences: BTreeMap::new(), schema_comment: None, views: BTreeMap::new() }
+        Catalog { tables: BTreeMap::new(), broken: BTreeMap::new(), sequences: BTreeMap::new(), schema_comment: None, views: BTreeMap::new(), functions: BTreeMap::new() }
     }
 
     /// Add the sequences that columns own (after the tables are loaded)

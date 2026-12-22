@@ -5,6 +5,7 @@
 //! Ported code that consults these catalogs lives in submodules named after
 //! the PostgreSQL source file they come from (`parse_coerce`, ...).
 
+pub mod argnames;
 pub mod data;
 pub mod kwlist;
 pub mod namespace;
@@ -168,9 +169,63 @@ pub fn cast_row(source: u32, target: u32) -> Option<&'static PgCast> {
     index().casts.get(&(source, target)).copied()
 }
 
+/// The first oid of objects that are not built in (FirstNormalObjectId)
+pub const FIRST_NORMAL_OID: u32 = 16384;
+
+thread_local! {
+    /// The functions made with CREATE FUNCTION that the running statement
+    /// can see (functions.rs sets it with each catalog it loads)
+    static USER_PROCS: std::cell::RefCell<std::sync::Arc<Vec<UserProc>>> = Default::default();
+}
+
+/// The pg_proc row of a user's function
+#[derive(Debug, Clone)]
+pub struct UserProc {
+    pub row: &'static PgProc,
+    /// names of the input arguments ("" without one), if any has one
+    pub argnames: Option<Vec<String>>,
+    /// the defaults of the last arguments
+    pub defaults: Vec<crate::ast::Expr>,
+}
+
+pub fn set_user_procs(p: std::sync::Arc<Vec<UserProc>>) {
+    USER_PROCS.with(|u| *u.borrow_mut() = p);
+}
+
 /// SearchSysCache(PROCOID)
 pub fn proc_row(oid: u32) -> Option<&'static PgProc> {
+    if oid >= FIRST_NORMAL_OID {
+        return USER_PROCS.with(|u| u.borrow().iter().find(|p| p.row.oid == oid).map(|p| p.row));
+    }
     index().procs.get(&oid).copied()
+}
+
+thread_local! {
+    static PUBLIC_VISIBLE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Is schema public in the search path? Deparsed calls of the user's
+/// functions need the schema if it is not
+pub fn set_public_visible(v: bool) {
+    PUBLIC_VISIBLE.set(v);
+}
+
+pub fn public_visible() -> bool {
+    PUBLIC_VISIBLE.get()
+}
+
+/// The default expressions of the last arguments of a user's function
+pub fn proc_defaults(oid: u32) -> Vec<crate::ast::Expr> {
+    USER_PROCS.with(|u| u.borrow().iter().find(|p| p.row.oid == oid).map(|p| p.defaults.clone()).unwrap_or_default())
+}
+
+/// The names of a function's input arguments (proargnames)
+pub fn proc_argnames(oid: u32) -> Option<Vec<String>> {
+    if oid >= FIRST_NORMAL_OID {
+        return USER_PROCS.with(|u| u.borrow().iter().find(|p| p.row.oid == oid).and_then(|p| p.argnames.clone()));
+    }
+    let i = argnames::ARGNAMES.binary_search_by_key(&oid, |a| a.0).ok()?;
+    Some(argnames::ARGNAMES[i].1.iter().map(|s| s.to_string()).collect())
 }
 
 /// TypenameGetTypid() in pg_catalog
@@ -179,8 +234,10 @@ pub fn type_named(name: &str) -> Option<&'static PgType> {
 }
 
 /// Functions with a name (SearchSysCacheList(PROCNAMEARGSNSP) by name)
-pub fn procs_named(name: &str) -> &'static [&'static PgProc] {
-    index().procs_by_name.get(name).map(|v| v.as_slice()).unwrap_or(&[])
+pub fn procs_named(name: &str) -> Vec<&'static PgProc> {
+    let mut v: Vec<&'static PgProc> = index().procs_by_name.get(name).cloned().unwrap_or_default();
+    USER_PROCS.with(|u| v.extend(u.borrow().iter().map(|p| p.row).filter(|p| p.name == name)));
+    v
 }
 
 /// Operators with a name

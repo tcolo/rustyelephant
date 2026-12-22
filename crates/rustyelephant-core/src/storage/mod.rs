@@ -23,6 +23,7 @@ use codec::{Key, Reader};
 use crate::catalog::Row;
 use crate::error::{PgError, PgResult};
 use std::cmp::Ordering;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -72,14 +73,31 @@ impl Undo {
 }
 
 /// A transaction. Owned by the session; passed to every storage call.
+///
+/// A statement can run functions that write, while it reads: the calls
+/// share the handle, so what changes is in cells.
 #[derive(Debug)]
 pub struct Txn {
     pub oxid: Oxid,
     /// repeatable-read snapshot: sees commits with csn <= snapshot
-    pub snapshot: Csn,
+    snapshot: Cell<Csn>,
     /// its own changes from here on are not visible to it: those of the
     /// running statement, if that has several parts
-    hide: UndoLoc,
+    hide: Cell<UndoLoc>,
+    /// where the changes of the running statement start
+    started: Cell<UndoLoc>,
+    /// the undo records of functions that the running statement called
+    called: RefCell<Vec<(UndoLoc, UndoLoc)>>,
+    /// set when a write hit a row locked by another transaction
+    wait_on: Cell<Option<Oxid>>,
+    /// it is only waited for as a writer of this table
+    wait_writes: Cell<Option<TreeId>>,
+    done: RefCell<Done>,
+}
+
+/// What a transaction has done so far
+#[derive(Debug, Default)]
+struct Done {
     undo: Vec<(TreeId, Key, UndoLoc)>,
     ops: Vec<WalOp>,
     created: Vec<TreeId>,
@@ -91,16 +109,21 @@ pub struct Txn {
     wrote: BTreeSet<TreeId>,
     /// KEY SHARE locks taken, oldest first
     key_locks: Vec<LockTag>,
-    /// set when a write hit a row locked by another transaction
-    pub wait_on: Option<Oxid>,
-    /// it is only waited for as a writer of this table
-    wait_writes: Option<TreeId>,
 }
 
 impl Txn {
     /// what read_version() needs to know its versions
     fn own(&self) -> (Oxid, UndoLoc) {
-        (self.oxid, self.hide)
+        (self.oxid, self.hide.get())
+    }
+
+    pub fn snapshot(&self) -> Csn {
+        self.snapshot.get()
+    }
+
+    /// The write that failed has to wait for this transaction
+    pub fn set_wait_on(&self, holder: Oxid) {
+        self.wait_on.set(Some(holder));
     }
 }
 
@@ -114,6 +137,14 @@ pub struct Mark {
     created: usize,
     dropped: usize,
     key_locks: usize,
+}
+
+/// The statement that calls a function, while that runs one of its own
+#[derive(Debug, Clone, Copy)]
+pub struct Caller {
+    hide: UndoLoc,
+    started: UndoLoc,
+    changes: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -337,14 +368,15 @@ impl Inner {
     }
 
     fn commit_conflicts(&self, txn: &Txn, since: usize) -> bool {
-        let changed = |t: &TreeId| self.ddl_change.get(t).is_some_and(|c| *c > txn.snapshot);
-        txn.ops[since..].iter().any(|op| matches!(op, WalOp::Put { tree, .. } | WalOp::Delete { tree, .. } if changed(tree)))
-            || txn.ddl.iter().any(|t| self.last_write.get(t).is_some_and(|c| *c > txn.snapshot))
+        let changed = |t: &TreeId| self.ddl_change.get(t).is_some_and(|c| *c > txn.snapshot.get());
+        txn.done.borrow().ops[since..].iter().any(|op| matches!(op, WalOp::Put { tree, .. } | WalOp::Delete { tree, .. } if changed(tree)))
+            || txn.done.borrow().ddl.iter().any(|t| self.last_write.get(t).is_some_and(|c| *c > txn.snapshot.get()))
     }
 
     /// Release the KEY SHARE locks taken after the first `keep`.
-    fn release_key_locks(&mut self, txn: &mut Txn, keep: usize) {
-        for tag in txn.key_locks.split_off(keep) {
+    fn release_key_locks(&mut self, txn: &Txn, keep: usize) {
+        let list = txn.done.borrow_mut().key_locks.split_off(keep);
+        for tag in list {
             if let Some(l) = self.key_locks.get_mut(&tag) {
                 if let Some(i) = l.iter().rposition(|(x, _)| *x == txn.oxid) {
                     l.remove(i);
@@ -372,29 +404,31 @@ impl Inner {
     }
 
     /// Drop the transaction's locks and writer registrations.
-    fn release(&mut self, txn: &mut Txn) {
+    fn release(&mut self, txn: &Txn) {
         self.release_key_locks(txn, 0);
-        for t in std::mem::take(&mut txn.wrote) {
+        let wrote = std::mem::take(&mut txn.done.borrow_mut().wrote);
+        for t in wrote {
             self.forget_writer(t, txn.oxid);
         }
-        for t in &txn.ddl {
+        for t in &txn.done.borrow().ddl {
             if self.ddl_locks.get(t) == Some(&txn.oxid) {
                 self.ddl_locks.remove(t);
             }
         }
     }
 
-    fn finish_abort(&mut self, txn: &mut Txn) -> PgResult<()> {
+    fn finish_abort(&mut self, txn: &Txn) -> PgResult<()> {
         self.release(txn);
-        let entries = std::mem::take(&mut txn.undo);
+        let entries = std::mem::take(&mut txn.done.borrow_mut().undo);
         self.rollback_entries(entries)?;
-        for t in txn.created.drain(..) {
+        let list = std::mem::take(&mut txn.done.borrow_mut().created);
+        for t in list {
             if let Some(p) = self.bt.drop_tree(t) {
                 let _ = fs::remove_file(p);
             }
         }
-        txn.ops.clear();
-        txn.dropped.clear();
+        txn.done.borrow_mut().ops.clear();
+        txn.done.borrow_mut().dropped.clear();
         self.xacts.insert(txn.oxid, XState::Aborted);
         self.active.remove(&txn.oxid);
         self.owners.remove(&txn.oxid);
@@ -479,7 +513,7 @@ impl Storage {
         let snapshot = g.last_csn;
         g.xacts.insert(oxid, XState::InProgress);
         g.active.insert(oxid, snapshot);
-        Txn { oxid, snapshot, hide: UndoLoc::MAX, undo: vec![], ops: vec![], created: vec![], dropped: vec![], ddl: vec![], wrote: BTreeSet::new(), key_locks: vec![], wait_on: None, wait_writes: None }
+        Txn { oxid, snapshot: Cell::new(snapshot), hide: Cell::new(UndoLoc::MAX), started: Cell::new(UndoLoc::MAX), called: RefCell::default(), wait_on: Cell::new(None), wait_writes: Cell::new(None), done: RefCell::default() }
     }
 
     /// Begin a transaction on behalf of a session, so that blocking_pid()
@@ -499,21 +533,21 @@ impl Storage {
 
     /// Take a new snapshot: at read committed, for the next statement or
     /// to run one again
-    pub fn refresh(&self, txn: &mut Txn) {
+    pub fn refresh(&self, txn: &Txn) {
         let mut g = self.lock();
-        txn.snapshot = g.last_csn;
-        g.active.insert(txn.oxid, txn.snapshot);
+        txn.snapshot.set(g.last_csn);
+        g.active.insert(txn.oxid, txn.snapshot.get());
     }
 
     /// SET TRANSACTION SNAPSHOT: take the snapshot of transaction
     /// `exporter`, which must still be running (so the undo it needs is
     /// kept); false if it is not
-    pub fn import_snapshot(&self, txn: &mut Txn, exporter: Oxid, csn: Csn) -> bool {
+    pub fn import_snapshot(&self, txn: &Txn, exporter: Oxid, csn: Csn) -> bool {
         let mut g = self.lock();
         if g.active.get(&exporter) != Some(&csn) {
             return false;
         }
-        txn.snapshot = csn;
+        txn.snapshot.set(csn);
         g.active.insert(txn.oxid, csn);
         true
     }
@@ -521,46 +555,98 @@ impl Storage {
     /// Until [`Storage::show_changes`], the transaction does not see what
     /// it changes: a statement with several parts, all of which see the
     /// state before it (CommandCounterIncrement() comes after it)
-    pub fn hide_changes(&self, txn: &mut Txn) {
+    pub fn hide_changes(&self, txn: &Txn) {
         let undo = &self.lock().undo;
-        txn.hide = undo.base + undo.recs.len() as u64;
+        txn.hide.set(undo.base + undo.recs.len() as u64);
     }
 
-    pub fn show_changes(&self, txn: &mut Txn) {
-        txn.hide = UndoLoc::MAX;
+    pub fn show_changes(&self, txn: &Txn) {
+        txn.hide.set(UndoLoc::MAX);
+    }
+
+    /// A statement of the client starts
+    pub fn begin_statement(&self, txn: &Txn) {
+        self.enter_statement(txn);
+        txn.called.borrow_mut().clear();
+    }
+
+    /// Was the row changed by a function that the running statement called?
+    pub fn called_change(&self, txn: &Txn, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<bool> {
+        let called = txn.called.borrow();
+        if called.is_empty() {
+            return Ok(false);
+        }
+        let t = self.lock().bt.get(tree, key)?;
+        Ok(t.is_some_and(|t| t.hdr.xact == txn.oxid && t.hdr.undo >= txn.started.get() && called.iter().any(|(a, b)| (*a..*b).contains(&t.hdr.undo))))
+    }
+
+    /// A statement starts: it sees all the transaction has done so far. It
+    /// may be one of a function that another statement calls; what this
+    /// returns is for [`Storage::leave_statement`]
+    pub fn enter_statement(&self, txn: &Txn) -> Caller {
+        let g = self.lock();
+        let head = g.undo.base + g.undo.recs.len() as u64;
+        let caller = Caller { hide: txn.hide.get(), started: txn.started.get(), changes: txn.done.borrow().undo.len() };
+        txn.started.set(head);
+        txn.hide.set(UndoLoc::MAX);
+        caller
+    }
+
+    /// The statement of a function has ended. The one that calls the
+    /// function does not see what it changed
+    pub fn leave_statement(&self, txn: &Txn, c: Caller) {
+        let wrote = txn.done.borrow().undo.len() != c.changes;
+        if wrote {
+            let g = self.lock();
+            txn.called.borrow_mut().push((txn.started.get(), g.undo.base + g.undo.recs.len() as u64));
+        }
+        txn.started.set(c.started);
+        txn.hide.set(if wrote { c.hide.min(c.started) } else { c.hide });
+    }
+
+    /// Run with everything visible that the transaction has changed
+    pub fn with_changes<T>(&self, txn: &Txn, f: impl FnOnce() -> T) -> T {
+        let hide = txn.hide.replace(UndoLoc::MAX);
+        let r = f();
+        txn.hide.set(hide);
+        r
     }
 
     /// Was this tuple changed since hide_changes()? With its latest row,
     /// unless it was deleted
     pub fn hidden_change(&self, txn: &Txn, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<Option<Option<Row>>> {
-        if txn.hide == UndoLoc::MAX {
+        if txn.hide.get() == UndoLoc::MAX {
             return Ok(None);
         }
         let t = self.lock().bt.get(tree, key)?;
-        Ok(t.filter(|t| t.hdr.xact == txn.oxid && t.hdr.undo >= txn.hide).map(|t| (!t.hdr.deleted).then_some(t.row)))
+        Ok(t.filter(|t| t.hdr.xact == txn.oxid && t.hdr.undo >= txn.hide.get()).map(|t| (!t.hdr.deleted).then_some(t.row)))
     }
 
     pub fn mark(&self, txn: &Txn) -> Mark {
-        Mark { wrote: txn.wrote.len(), undo: txn.undo.len(), ops: txn.ops.len(), created: txn.created.len(), dropped: txn.dropped.len(), key_locks: txn.key_locks.len() }
+        let d = txn.done.borrow();
+        Mark { wrote: d.wrote.len(), undo: d.undo.len(), ops: d.ops.len(), created: d.created.len(), dropped: d.dropped.len(), key_locks: d.key_locks.len() }
     }
 
     /// Undo everything done after `m` (statement-level rollback).
-    pub fn rollback_to(&self, txn: &mut Txn, m: Mark) -> PgResult<()> {
+    pub fn rollback_to(&self, txn: &Txn, m: Mark) -> PgResult<()> {
         let mut g = self.lock();
-        let entries = txn.undo.split_off(m.undo);
+        let entries = txn.done.borrow_mut().undo.split_off(m.undo);
         g.rollback_entries(entries)?;
-        for t in txn.created.split_off(m.created) {
+        let list = txn.done.borrow_mut().created.split_off(m.created);
+        for t in list {
             if let Some(p) = g.bt.drop_tree(t) {
                 let _ = fs::remove_file(p);
             }
         }
-        txn.ops.truncate(m.ops);
-        txn.dropped.truncate(m.dropped);
+        txn.done.borrow_mut().ops.truncate(m.ops);
+        txn.done.borrow_mut().dropped.truncate(m.dropped);
         g.release_key_locks(txn, m.key_locks);
         // DDL need not wait for a writer whose writes are undone: that writer
         // may itself wait for the DDL, or for somebody who does
-        if txn.wrote.len() != m.wrote {
+        if txn.done.borrow().wrote.len() != m.wrote {
             let still: BTreeSet<TreeId> = txn
+                .done
+                .borrow()
                 .ops
                 .iter()
                 .filter_map(|op| match op {
@@ -568,9 +654,9 @@ impl Storage {
                     _ => None,
                 })
                 .collect();
-            let undone: Vec<TreeId> = txn.wrote.difference(&still).copied().collect();
+            let undone: Vec<TreeId> = txn.done.borrow().wrote.difference(&still).copied().collect();
             for t in undone {
-                txn.wrote.remove(&t);
+                txn.done.borrow_mut().wrote.remove(&t);
                 g.forget_writer(t, txn.oxid);
             }
         }
@@ -578,9 +664,9 @@ impl Storage {
         Ok(())
     }
 
-    pub fn abort(&self, mut txn: Txn) -> PgResult<()> {
+    pub fn abort(&self, txn: Txn) -> PgResult<()> {
         let mut g = self.lock();
-        let r = g.finish_abort(&mut txn);
+        let r = g.finish_abort(&txn);
         self.cv.notify_all();
         r
     }
@@ -588,7 +674,8 @@ impl Storage {
     /// Commit: assign a CSN, write the WAL group and make it durable.
     /// The transaction has done nothing that others could see or wait for
     pub fn untouched(&self, txn: &Txn) -> bool {
-        txn.ops.is_empty() && txn.undo.is_empty() && txn.created.is_empty() && txn.dropped.is_empty() && txn.ddl.is_empty() && txn.key_locks.is_empty()
+        let d = txn.done.borrow();
+        d.ops.is_empty() && d.undo.is_empty() && d.created.is_empty() && d.dropped.is_empty() && d.ddl.is_empty() && d.key_locks.is_empty()
     }
 
     /// Would commit() fail because of concurrent DDL, with what the
@@ -598,11 +685,11 @@ impl Storage {
         self.lock().commit_conflicts(txn, m.ops)
     }
 
-    pub fn commit(&self, mut txn: Txn) -> PgResult<()> {
+    pub fn commit(&self, txn: Txn) -> PgResult<()> {
         let mut g = self.lock();
-        if txn.ops.is_empty() {
+        if txn.done.borrow().ops.is_empty() {
             // read-only: nothing to log
-            g.release(&mut txn);
+            g.release(&txn);
             g.xacts.remove(&txn.oxid);
             g.active.remove(&txn.oxid);
             g.owners.remove(&txn.oxid);
@@ -614,6 +701,8 @@ impl Storage {
         // builder would miss the writer's rows, or the writer would skip the
         // new index. Whoever commits second retries (optimistic DDL locking).
         let written: BTreeSet<TreeId> = txn
+            .done
+            .borrow()
             .ops
             .iter()
             .filter_map(|op| match op {
@@ -622,15 +711,15 @@ impl Storage {
             })
             .collect();
         if g.commit_conflicts(&txn, 0) {
-            let _ = g.finish_abort(&mut txn);
+            let _ = g.finish_abort(&txn);
             self.cv.notify_all();
             return Err(serialization_failure().with_detail("A concurrent transaction changed the indexes of a table this transaction wrote, or wrote a table whose indexes this transaction changed."));
         }
         let csn = g.last_csn + 1;
         if let Some(w) = g.wal.as_mut() {
-            w.append(&WalRecord::Commit { oxid: txn.oxid, csn, ops: std::mem::take(&mut txn.ops) });
+            w.append(&WalRecord::Commit { oxid: txn.oxid, csn, ops: std::mem::take(&mut txn.done.borrow_mut().ops) });
             if let Err(e) = w.flush(true) {
-                let _ = g.finish_abort(&mut txn);
+                let _ = g.finish_abort(&txn);
                 self.cv.notify_all();
                 return Err(e);
             }
@@ -639,14 +728,16 @@ impl Storage {
         for t in written {
             g.last_write.insert(t, csn);
         }
-        g.release(&mut txn);
-        for t in txn.ddl.drain(..) {
+        g.release(&txn);
+        let list = std::mem::take(&mut txn.done.borrow_mut().ddl);
+        for t in list {
             g.ddl_change.insert(t, csn);
         }
         g.xacts.insert(txn.oxid, XState::Committed(csn));
         g.active.remove(&txn.oxid);
         g.owners.remove(&txn.oxid);
-        for d in txn.dropped.drain(..) {
+        let list = std::mem::take(&mut txn.done.borrow_mut().dropped);
+        for d in list {
             g.pending_drops.push((d, csn));
         }
         g.trim();
@@ -660,7 +751,7 @@ impl Storage {
     }
 
     /// Block until the transaction we conflicted with finishes.
-    pub fn wait(&self, txn: &mut Txn) -> PgResult<()> {
+    pub fn wait(&self, txn: &Txn) -> PgResult<()> {
         let writes = txn.wait_writes.take();
         let Some(holder) = txn.wait_on.take() else { return Ok(()) };
         let mut g = self.lock();
@@ -703,7 +794,7 @@ impl Storage {
         }
         let (bt, v) = g.split();
         let mut out = Vec::new();
-        bt.for_each(tree, &mut |t| out.extend(v.read_version(t, txn.own(), txn.snapshot).map(|r| (t.key.clone(), r))))?;
+        bt.for_each(tree, &mut |t| out.extend(v.read_version(t, txn.own(), txn.snapshot.get()).map(|r| (t.key.clone(), r))))?;
         Ok(out)
     }
 
@@ -718,7 +809,7 @@ impl Storage {
         let (mut seen, mut out, mut last) = (0, Vec::new(), None);
         bt.for_each_range_while(tree, &KeyRange::default(), &mut |t| {
             seen += 1;
-            out.extend(v.read_version(t, txn.own(), txn.snapshot));
+            out.extend(v.read_version(t, txn.own(), txn.snapshot.get()));
             if seen == n {
                 last = Some(t.key.clone());
             }
@@ -741,14 +832,14 @@ impl Storage {
         }
         let (bt, v) = g.split();
         let mut out = Vec::new();
-        bt.for_each_range(tree, range, &mut |t| out.extend(v.read_version(t, txn.own(), txn.snapshot).map(|r| (t.key.clone(), r))))?;
+        bt.for_each_range(tree, range, &mut |t| out.extend(v.read_version(t, txn.own(), txn.snapshot.get()).map(|r| (t.key.clone(), r))))?;
         Ok(out)
     }
 
     pub fn get(&self, txn: &Txn, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<Option<Row>> {
         let mut g = self.lock();
         let t = g.bt.get(tree, key)?;
-        Ok(t.and_then(|t| g.read_version(&t, txn.own(), txn.snapshot)))
+        Ok(t.and_then(|t| g.read_version(&t, txn.own(), txn.snapshot.get())))
     }
 
     /// Latest versions regardless of snapshot, for uniqueness checks:
@@ -790,38 +881,38 @@ impl Storage {
     /// Take the DDL lock on `table` before changing its index set. New
     /// writers then wait; running writers are waited for (the caller
     /// retries after [`Storage::wait`]).
-    pub fn mark_ddl(&self, txn: &mut Txn, table: TreeId) -> PgResult<()> {
+    pub fn mark_ddl(&self, txn: &Txn, table: TreeId) -> PgResult<()> {
         let mut g = self.lock();
         let own = txn.oxid;
         if let Some(&h) = g.ddl_locks.get(&table) {
             if h != own && g.xstate(h) == XState::InProgress {
-                txn.wait_on = Some(h);
+                txn.wait_on.set(Some(h));
                 return Err(PgError::new(WAIT_SQLSTATE, "table is locked by a concurrent index build"));
             }
         }
         g.ddl_locks.insert(table, own);
-        if !txn.ddl.contains(&table) {
-            txn.ddl.push(table);
+        if !txn.done.borrow().ddl.contains(&table) {
+            txn.done.borrow_mut().ddl.push(table);
         }
         let other = g.tree_writers.get(&table).and_then(|w| w.iter().copied().find(|&x| x != own && g.xstate(x) == XState::InProgress));
         if let Some(w) = other {
-            txn.wait_on = Some(w);
-            txn.wait_writes = Some(table);
+            txn.wait_on.set(Some(w));
+            txn.wait_writes.set(Some(table));
             return Err(PgError::new(WAIT_SQLSTATE, "waiting for running writers of the table"));
         }
         // Lock held, no writers running: a fresh snapshot sees every row the
         // table will have until we commit (if we haven't written anything yet).
-        if txn.ops.is_empty() && txn.undo.is_empty() {
-            let stale = g.last_write.get(&CATALOG_TREE).is_some_and(|c| *c > txn.snapshot);
+        if txn.done.borrow().ops.is_empty() && txn.done.borrow().undo.is_empty() {
+            let stale = g.last_write.get(&CATALOG_TREE).is_some_and(|c| *c > txn.snapshot.get());
             let snap = g.last_csn;
-            txn.snapshot = snap;
+            txn.snapshot.set(snap);
             g.active.insert(own, snap);
             // The statement read the catalog under the old snapshot. Writing
             // that back would undo what was committed since, and no conflict
             // would show under the new snapshot: run it again from the start,
             // with the lock held. There is nobody to wait for.
             if stale {
-                txn.wait_on = None;
+                txn.wait_on.set(None);
                 return Err(PgError::new(WAIT_SQLSTATE, "the catalog changed before the table was locked"));
             }
         }
@@ -850,8 +941,8 @@ impl Storage {
     }
 
     /// Ask the caller to wait for `holder`, as a conflicting write does.
-    pub fn wait_error(txn: &mut Txn, holder: Oxid) -> PgError {
-        txn.wait_on = Some(holder);
+    pub fn wait_error(txn: &Txn, holder: Oxid) -> PgError {
+        txn.wait_on.set(Some(holder));
         PgError::new(WAIT_SQLSTATE, "row is locked by another transaction")
     }
 
@@ -860,13 +951,13 @@ impl Storage {
     /// Other updates go on. Waits (WAIT_SQLSTATE) for a running transaction
     /// that has done either, and fails with 40001 when one has committed
     /// since the snapshot.
-    pub fn lock_key_share(&self, txn: &mut Txn, tree: TreeId, key: &Key, cols: &[usize]) -> PgResult<()> {
+    pub fn lock_key_share(&self, txn: &Txn, tree: TreeId, key: &Key, cols: &[usize]) -> PgResult<()> {
         let mut g = self.lock();
         let l = g.bt.locate(tree, key)?;
         let Ok(i) = l.pos else { return Err(serialization_failure()) };
         let t = g.bt.tuple(l.leaf, i).clone();
         if t.hdr.xact != txn.oxid {
-            let seen = g.read_version(&t, txn.own(), txn.snapshot);
+            let seen = g.read_version(&t, txn.own(), txn.snapshot.get());
             let changed = t.hdr.deleted || seen.is_none_or(|r| columns_differ(&r, &t.row, cols));
             // a running transaction has put the row back after a delete that
             // the snapshot does not see: if it aborts, there is no row
@@ -886,7 +977,7 @@ impl Storage {
         let holders = g.key_locks.entry(tag.clone()).or_default();
         if !holders.iter().any(|(x, c)| *x == txn.oxid && c == cols) {
             holders.push((txn.oxid, cols.to_vec()));
-            txn.key_locks.push(tag);
+            txn.done.borrow_mut().key_locks.push(tag);
         }
         Ok(())
     }
@@ -899,18 +990,18 @@ impl Storage {
     /// On a conflict with a running transaction this returns an error with
     /// WAIT_SQLSTATE and sets `txn.wait_on`; the caller rolls back to its
     /// statement mark, calls [`Storage::wait`] and retries.
-    pub fn write(&self, txn: &mut Txn, tree: TreeId, key: Key, mode: WriteMode, row: Option<Row>) -> PgResult<Write> {
+    pub fn write(&self, txn: &Txn, tree: TreeId, key: Key, mode: WriteMode, row: Option<Row>) -> PgResult<Write> {
         crate::interrupt::check_for_interrupts()?;
         let mut g = self.lock();
         let own = txn.oxid;
         if let Some(&h) = g.ddl_locks.get(&tree) {
             // (it waits for those who were writing before)
-            if h != own && !txn.wrote.contains(&tree) && g.xstate(h) == XState::InProgress {
-                txn.wait_on = Some(h);
+            if h != own && !txn.done.borrow().wrote.contains(&tree) && g.xstate(h) == XState::InProgress {
+                txn.wait_on.set(Some(h));
                 return Err(PgError::new(WAIT_SQLSTATE, "table is locked by a concurrent index build"));
             }
         }
-        if txn.wrote.insert(tree) {
+        if txn.done.borrow_mut().wrote.insert(tree) {
             g.tree_writers.entry(tree).or_default().insert(own);
         }
         let horizon = g.horizon();
@@ -921,10 +1012,10 @@ impl Storage {
                 if t.hdr.xact != own {
                     match g.xstate(t.hdr.xact) {
                         XState::InProgress => {
-                            txn.wait_on = Some(t.hdr.xact);
+                            txn.wait_on.set(Some(t.hdr.xact));
                             return Err(PgError::new(WAIT_SQLSTATE, "row is locked by another transaction"));
                         }
-                        XState::Committed(c) if c > txn.snapshot && mode != WriteMode::Insert => {
+                        XState::Committed(c) if c > txn.snapshot.get() && mode != WriteMode::Insert => {
                             return Err(serialization_failure());
                         }
                         _ => {}
@@ -987,8 +1078,8 @@ impl Storage {
                 loc
             }
         };
-        txn.undo.push((tree, key.clone(), loc));
-        txn.ops.push(match mode {
+        txn.done.borrow_mut().undo.push((tree, key.clone(), loc));
+        txn.done.borrow_mut().ops.push(match mode {
             WriteMode::Delete => WalOp::Delete { tree, key },
             _ => WalOp::Put { tree, key, row: row.unwrap() },
         });
@@ -999,19 +1090,19 @@ impl Storage {
     // DDL and non-transactional counters
     // ------------------------------------------------------------------
 
-    pub fn create_tree(&self, txn: &mut Txn, tree: TreeId) -> PgResult<()> {
+    pub fn create_tree(&self, txn: &Txn, tree: TreeId) -> PgResult<()> {
         let mut g = self.lock();
         g.bt.create_tree(tree)?;
-        txn.created.push(tree);
-        txn.ops.push(WalOp::CreateTree { tree });
+        txn.done.borrow_mut().created.push(tree);
+        txn.done.borrow_mut().ops.push(WalOp::CreateTree { tree });
         Ok(())
     }
 
     /// Drop takes effect at commit; storage is reclaimed once no snapshot
     /// can see the table any more.
-    pub fn drop_tree(&self, txn: &mut Txn, tree: TreeId) {
-        txn.dropped.push(tree);
-        txn.ops.push(WalOp::DropTree { tree });
+    pub fn drop_tree(&self, txn: &Txn, tree: TreeId) {
+        txn.done.borrow_mut().dropped.push(tree);
+        txn.done.borrow_mut().ops.push(WalOp::DropTree { tree });
     }
 
     pub fn alloc_oid(&self) -> u32 {

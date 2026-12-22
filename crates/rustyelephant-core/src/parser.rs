@@ -289,6 +289,15 @@ impl<'a> Parser<'a> {
                     Ok(s)
                 }
                 "insert" => self.insert(),
+                "call" => {
+                    self.next();
+                    let at = self.loc();
+                    let name = self.function_name()?;
+                    match self.func_call(name, at)? {
+                        f @ Expr::Func { .. } => Ok(Statement::Call(Box::new(f))),
+                        _ => Err(self.syntax_error()),
+                    }
+                }
                 "update" => self.update(),
                 "delete" => self.delete(),
                 "merge" => self.merge(),
@@ -442,6 +451,8 @@ impl<'a> Parser<'a> {
                         CommentOn::Constraint(name, self.qualified_name()?)
                     } else if self.eat_kw("schema") {
                         CommentOn::Schema(self.ident()?)
+                    } else if let Some(kind) = self.routine_kind() {
+                        CommentOn::Function(kind, self.function_with_argtypes()?)
                     } else {
                         let what = match self.peek() {
                             Token::Word(w) => w.to_uppercase(),
@@ -837,6 +848,9 @@ impl<'a> Parser<'a> {
         if self.eat_kw("view") {
             return self.create_view(or_replace);
         }
+        if self.is_kw("function") || self.is_kw("procedure") {
+            return self.create_function(or_replace);
+        }
         if or_replace {
             return Err(self.statement_not_implemented("CREATE OR REPLACE"));
         }
@@ -1173,6 +1187,31 @@ impl<'a> Parser<'a> {
     /// ALTER TABLE / ALTER INDEX (gram.y AlterTableStmt, RenameStmt)
     fn alter(&mut self) -> PgResult<Statement> {
         self.expect_kw("alter")?;
+        if let Some(kind) = self.routine_kind() {
+            let name = self.function_with_argtypes()?;
+            let action = if self.eat_kw("rename") {
+                self.expect_kw("to")?;
+                AlterFunctionAction::Rename(self.ident()?)
+            } else if self.eat_kw("owner") {
+                self.expect_kw("to")?;
+                AlterFunctionAction::Owner(self.ident()?)
+            } else if self.is_kw("set") && self.is_kw_at(1, "schema") {
+                self.next();
+                self.next();
+                AlterFunctionAction::Schema(self.ident()?)
+            } else {
+                let mut options = Vec::new();
+                while let Some(o) = self.function_option(true)? {
+                    options.push(o);
+                }
+                if options.is_empty() {
+                    return Err(self.syntax_error());
+                }
+                self.eat_kw("restrict");
+                AlterFunctionAction::Options(options)
+            };
+            return Ok(Statement::AlterFunction { kind, name, action });
+        }
         if self.eat_kw("sequence") {
             let mut if_exists = false;
             if self.is_kw("if") && self.is_kw_at(1, "exists") {
@@ -1713,6 +1752,314 @@ impl<'a> Parser<'a> {
         Ok(TypeName { name, typmod, scale, loc: at })
     }
 
+    fn routine_kind(&mut self) -> Option<RoutineKind> {
+        if self.eat_kw("function") {
+            Some(RoutineKind::Function)
+        } else if self.eat_kw("procedure") {
+            Some(RoutineKind::Procedure)
+        } else if self.eat_kw("routine") {
+            Some(RoutineKind::Routine)
+        } else {
+            None
+        }
+    }
+
+    /// func_name, in the schemas there are
+    fn function_name(&mut self) -> PgResult<String> {
+        let parts = self.any_name()?;
+        match parts.as_slice() {
+            [n] => Ok(n.clone()),
+            [s, n] if s == "public" => Ok(n.clone()),
+            [s, n] if s == "pg_catalog" => Ok(format!("{s}.{n}")),
+            [s, _] => Err(PgError::new(code::UNDEFINED_SCHEMA, format!("schema \"{s}\" does not exist"))),
+            _ => Err(PgError::new(code::SYNTAX_ERROR, format!("improper qualified name (too many dotted names): {}", parts.join(".")))),
+        }
+    }
+
+    /// function_with_argtypes
+    fn function_with_argtypes(&mut self) -> PgResult<FunctionRef> {
+        let name = self.function_name()?;
+        if self.peek() != &Token::LParen {
+            return Ok(FunctionRef { name, args: None });
+        }
+        self.next();
+        let mut args = Vec::new();
+        while self.peek() != &Token::RParen {
+            let p = self.func_arg()?;
+            args.push((p.mode, p.ty));
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect(&Token::RParen)?;
+        Ok(FunctionRef { name, args: Some(args) })
+    }
+
+    /// arg_class, if there is one
+    fn arg_class(&mut self) -> Option<char> {
+        // a mode is followed by more than the end of the argument
+        if matches!(self.peek_at(1), Token::Comma | Token::RParen) {
+            return None;
+        }
+        if self.eat_kw("in") {
+            return Some(if self.eat_kw("out") { 'b' } else { 'i' });
+        }
+        for (kw, m) in [("out", 'o'), ("inout", 'b'), ("variadic", 'v')] {
+            if self.eat_kw(kw) {
+                return Some(m);
+            }
+        }
+        None
+    }
+
+    /// func_type without SETOF: a type, or column%TYPE
+    fn func_type(&mut self) -> PgResult<TypeName> {
+        let loc = self.loc();
+        if self.at_name() && self.peek_at(1) == &Token::Dot && !self.is_kw("pg_catalog") {
+            let mut parts = vec![self.label()?];
+            while self.eat(&Token::Dot) {
+                parts.push(self.label()?);
+            }
+            if self.eat_op("%") {
+                self.expect_kw("type")?;
+                let n = parts.len();
+                return Ok(TypeName { name: format!("{}.{}%TYPE", parts[n - 2], parts[n - 1]), typmod: None, scale: None, loc });
+            }
+            if parts.len() == 2 && parts[0] == "public" {
+                return Ok(TypeName { name: parts.pop().expect("two parts"), typmod: None, scale: None, loc });
+            }
+            return Err(crate::analyze::errpos(PgError::new(code::UNDEFINED_OBJECT, format!("type \"{}\" does not exist", parts.join("."))), loc.get()));
+        }
+        self.type_name()
+    }
+
+    /// func_arg: [mode] [name] [mode] type
+    fn func_arg(&mut self) -> PgResult<FunctionParam> {
+        let loc = self.loc();
+        let mut mode = self.arg_class();
+        let start = self.i;
+        // without a name the type ends the argument
+        if !self.is_kw("setof") {
+            let ty = self.func_type();
+            let ends = matches!(self.peek(), Token::Comma | Token::RParen) || self.is_kw("default") || self.is_op("=") || self.is_op(":=");
+            if let Ok(ty) = ty
+                && ends
+            {
+                return Ok(FunctionParam { name: String::new(), mode: mode.unwrap_or('i'), ty, setof: false, default: None, loc });
+            }
+            self.i = start;
+        }
+        let name = if self.is_kw("setof") { String::new() } else { self.label()? };
+        if mode.is_none() {
+            mode = self.arg_class();
+        }
+        let setof = self.eat_kw("setof");
+        let ty = self.func_type()?;
+        Ok(FunctionParam { name, mode: mode.unwrap_or('i'), ty, setof, default: None, loc })
+    }
+
+    fn numeric_value(&mut self) -> PgResult<f64> {
+        self.numeric_only()?.parse::<f64>().map_err(|_| self.syntax_error())
+    }
+
+    /// common_func_opt_item (ALTER), createfunc_opt_item
+    fn function_option(&mut self, alter: bool) -> PgResult<Option<(FnOption, Loc)>> {
+        let loc = self.loc();
+        let o = if self.eat_kw("called") {
+            for kw in ["on", "null", "input"] {
+                self.expect_kw(kw)?;
+            }
+            FnOption::Strict(false)
+        } else if self.is_kw("returns") && self.is_kw_at(1, "null") {
+            for kw in ["returns", "null", "on", "null", "input"] {
+                self.expect_kw(kw)?;
+            }
+            FnOption::Strict(true)
+        } else if self.eat_kw("strict") {
+            FnOption::Strict(true)
+        } else if self.eat_kw("immutable") {
+            FnOption::Volatility('i')
+        } else if self.eat_kw("stable") {
+            FnOption::Volatility('s')
+        } else if self.eat_kw("volatile") {
+            FnOption::Volatility('v')
+        } else if self.is_kw("external") || self.is_kw("security") {
+            self.eat_kw("external");
+            self.expect_kw("security")?;
+            let definer = self.eat_kw("definer");
+            if !definer {
+                self.expect_kw("invoker")?;
+            }
+            FnOption::Security(definer)
+        } else if self.eat_kw("leakproof") {
+            FnOption::Leakproof(true)
+        } else if self.is_kw("not") {
+            self.next();
+            self.expect_kw("leakproof")?;
+            FnOption::Leakproof(false)
+        } else if self.eat_kw("cost") {
+            FnOption::Cost(self.numeric_value()?)
+        } else if self.eat_kw("rows") {
+            FnOption::Rows(self.numeric_value()?)
+        } else if self.eat_kw("support") {
+            self.any_name()?;
+            FnOption::Support
+        } else if self.eat_kw("parallel") {
+            FnOption::Parallel(self.label()?)
+        } else if self.eat_kw("reset") {
+            if self.eat_kw("all") { FnOption::Reset(None) } else { FnOption::Reset(Some(self.any_name()?.join("."))) }
+        } else if self.eat_kw("set") {
+            let name = self.any_name()?.join(".").to_lowercase();
+            if self.eat_kw("from") {
+                self.expect_kw("current")?;
+                FnOption::Set(name, None)
+            } else {
+                if !self.eat_op("=") {
+                    self.expect_kw("to")?;
+                }
+                if self.eat_kw("default") {
+                    FnOption::Reset(Some(name))
+                } else {
+                    let mut items = Vec::new();
+                    loop {
+                        items.push(match self.next() {
+                            Token::Word(s) | Token::QuotedIdent(s) | Token::String(s) | Token::Integer(s) | Token::Float(s) => s,
+                            _ => return Err(self.syntax_error()),
+                        });
+                        if !self.eat(&Token::Comma) {
+                            break;
+                        }
+                    }
+                    FnOption::Set(name, Some(items.join(", ")))
+                }
+            }
+        } else if alter {
+            return Ok(None);
+        } else if self.eat_kw("language") {
+            match self.next() {
+                Token::Word(s) | Token::QuotedIdent(s) | Token::String(s) => FnOption::Language(s),
+                _ => return Err(self.syntax_error()),
+            }
+        } else if self.eat_kw("window") {
+            FnOption::Window
+        } else if self.eat_kw("as") {
+            let body = self.sconst()?;
+            let second = if self.eat(&Token::Comma) { Some(self.sconst()?) } else { None };
+            FnOption::As(body, second)
+        } else {
+            return Ok(None);
+        };
+        Ok(Some((o, loc)))
+    }
+
+    /// CreateFunctionStmt
+    fn create_function(&mut self, or_replace: bool) -> PgResult<Statement> {
+        let procedure = self.routine_kind() == Some(RoutineKind::Procedure);
+        let name = self.function_name()?;
+        if name.contains('.') && name.starts_with("pg_catalog.") {
+            return Err(PgError::new("42501", "permission denied for schema pg_catalog"));
+        }
+        let mut params = Vec::new();
+        self.expect(&Token::LParen)?;
+        while self.peek() != &Token::RParen {
+            // rustyelephant extension, in stored definitions: a column of
+            // RETURNS TABLE
+            let table = self.is_kw("table") && self.at_name() && !matches!(self.peek_at(1), Token::Comma | Token::RParen);
+            if table {
+                self.next();
+            }
+            let mut p = self.func_arg()?;
+            if table {
+                p.mode = 't';
+            }
+            if self.eat_kw("default") || self.eat_op("=") || self.eat_op(":=") {
+                p.default = Some(self.expr()?);
+            }
+            params.push(p);
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect(&Token::RParen)?;
+        let (mut returns, mut table) = (None, false);
+        if !procedure && self.is_kw("returns") && !self.is_kw_at(1, "null") {
+            self.next();
+            if self.is_kw("table") && self.peek_at(1) == &Token::LParen {
+                self.next();
+                self.next();
+                table = true;
+                loop {
+                    let loc = self.loc();
+                    let name = self.label()?;
+                    let ty = self.func_type()?;
+                    params.push(FunctionParam { name, mode: 't', ty, setof: false, default: None, loc });
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RParen)?;
+                // mergeTableFuncParameters()
+                if let Some(p) = params.iter().find(|p| matches!(p.mode, 'o' | 'b')) {
+                    return Err(crate::analyze::errpos(PgError::new(code::SYNTAX_ERROR, "OUT and INOUT arguments aren't allowed in TABLE functions"), p.loc.get()));
+                }
+            } else {
+                let setof = self.eat_kw("setof");
+                returns = Some((self.func_type()?, setof));
+            }
+        }
+        let mut options = Vec::new();
+        let (mut body_at, mut comment) = (None, None);
+        loop {
+            if self.is_kw("as") && matches!(self.peek_at(1), Token::String(_)) {
+                let t = &self.toks[self.i + 1];
+                let raw = &self.sql[t.pos..t.end];
+                let start = if let Some(rest) = raw.strip_prefix('$') { rest.find('$').map(|n| (n + 2, false)) } else { raw.starts_with('\'').then_some((1, true)) };
+                body_at = start.map(|(n, escaped)| (self.sql[..t.pos + n].chars().count(), escaped));
+            }
+            // rustyelephant extension, in stored definitions
+            if self.is_kw("comment") && matches!(self.peek_at(1), Token::String(_)) {
+                self.next();
+                comment = Some(self.sconst()?);
+                continue;
+            }
+            match self.function_option(false)? {
+                Some(o) => options.push(o),
+                None => break,
+            }
+        }
+        // opt_routine_body
+        let text = |p: &Self, from: usize, to: usize| p.sql[p.toks[from].pos..p.toks[to - 1].end].to_string();
+        let body = if self.eat_kw("return") {
+            let from = self.i;
+            let e = self.expr()?;
+            Some(crate::functions::Body::Return(Box::new(e), text(self, from, self.i)))
+        } else if self.is_kw("begin") && self.is_kw_at(1, "atomic") {
+            self.next();
+            self.next();
+            let mut stmts = Vec::new();
+            loop {
+                while self.eat(&Token::Semicolon) {}
+                if self.eat_kw("end") {
+                    break;
+                }
+                let from = self.i;
+                let stmt = if self.eat_kw("return") {
+                    let expr = self.expr()?;
+                    Statement::Select(Box::new(SelectStmt { targets: vec![SelectItem::Expr { expr, alias: None }], ..Default::default() }))
+                } else {
+                    self.statement()?
+                };
+                let sql = text(self, from, self.i);
+                self.expect(&Token::Semicolon)?;
+                stmts.push((stmt, sql));
+            }
+            Some(crate::functions::Body::Atomic(stmts))
+        } else {
+            None
+        };
+        Ok(Statement::CreateFunction(Box::new(CreateFunctionStmt { procedure, or_replace, name, params, returns, table, options, body, body_at, comment })))
+    }
+
     /// CREATE [UNIQUE] INDEX [CONCURRENTLY] [IF NOT EXISTS] [name] ON table [USING btree] (col [ASC|DESC] [NULLS ...], ...)
     fn create_index(&mut self, unique: bool) -> PgResult<Statement> {
         if self.eat_kw("concurrently") {
@@ -1933,6 +2280,21 @@ impl<'a> Parser<'a> {
 
     fn drop(&mut self) -> PgResult<Statement> {
         self.expect_kw("drop")?;
+        if let Some(kind) = self.routine_kind() {
+            let if_exists = self.eat_kw("if");
+            if if_exists {
+                self.expect_kw("exists")?;
+            }
+            let mut names = vec![self.function_with_argtypes()?];
+            while self.eat(&Token::Comma) {
+                names.push(self.function_with_argtypes()?);
+            }
+            let cascade = self.eat_kw("cascade");
+            if !cascade {
+                self.eat_kw("restrict");
+            }
+            return Ok(Statement::DropFunction { kind, names, if_exists, cascade });
+        }
         if self.eat_kw("view") {
             let mut if_exists = false;
             if self.eat_kw("if") {
@@ -4073,12 +4435,26 @@ impl<'a> Parser<'a> {
             loop {
                 // VARIADIC marks the last argument as the variadic array
                 if self.eat_kw("variadic") {
-                    args.push(Expr::Variadic(Box::new(self.expr()?)));
+                    args.push(Expr::Variadic(Box::new(self.func_arg_expr()?)));
                     break;
                 }
-                args.push(self.expr()?);
+                args.push(self.func_arg_expr()?);
                 if !self.eat(&Token::Comma) {
                     break;
+                }
+            }
+        }
+        // ParseFuncOrColumn(): positional arguments come first
+        if let Some(i) = args.iter().position(|a| matches!(a, Expr::NamedArg { .. })) {
+            for (k, a) in args.iter().enumerate().skip(i) {
+                match a {
+                    Expr::NamedArg { name, loc, .. } => {
+                        if args[i..k].iter().any(|b| matches!(b, Expr::NamedArg { name: n, .. } if n == name)) {
+                            return Err(crate::analyze::errpos(PgError::new(code::SYNTAX_ERROR, format!("argument name \"{name}\" used more than once")), loc.get()));
+                        }
+                    }
+                    Expr::Variadic(_) => {}
+                    a => return Err(crate::analyze::errpos(PgError::new(code::SYNTAX_ERROR, "positional argument cannot follow named argument"), a.location())),
                 }
             }
         }
@@ -4096,6 +4472,22 @@ impl<'a> Parser<'a> {
         }
         let f = Expr::Func { name, args, star: false, distinct, filter, order_by, sql_syntax: false, loc: at };
         self.func_over(f)
+    }
+
+    /// func_arg_expr
+    fn func_arg_expr(&mut self) -> PgResult<Expr> {
+        if self.at_name() && matches!(self.peek_at(1), Token::Op(o) if o == "=>" || o == ":=") {
+            let loc = self.loc();
+            let name = self.label()?;
+            self.next();
+            return Ok(Expr::NamedArg { name, arg: Box::new(self.expr()?), loc });
+        }
+        self.expr()
+    }
+
+    /// a name of any kind (param_name is a type_function_name)
+    fn at_name(&self) -> bool {
+        matches!(self.peek(), Token::Word(_) | Token::QuotedIdent(_))
     }
 
     /// null_treatment over_clause after a func_application
@@ -4402,4 +4794,20 @@ mod depth_tests {
         }
         assert!(super::parse(&format!("values (1){}", ", (1)".repeat(n))).is_ok());
     }
+}
+
+/// parseNameAndArgTypes(): the types of a regprocedure
+pub fn split_type_list(s: &str) -> PgResult<Vec<TypeName>> {
+    if s.trim().is_empty() {
+        return Ok(vec![]);
+    }
+    let mut p = Parser::new(tokenize(s), s);
+    let mut out = vec![p.func_type()?];
+    while p.eat(&Token::Comma) {
+        out.push(p.func_type()?);
+    }
+    if p.peek() != &Token::Eof {
+        return Err(p.syntax_error());
+    }
+    Ok(out)
 }

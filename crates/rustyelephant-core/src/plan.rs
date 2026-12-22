@@ -258,6 +258,8 @@ pub enum BExpr {
     /// decides, by its `ops` comparison (NULL if the = was NULL); all equal:
     /// `or_equal`
     RowCompare { eqs: Vec<BExpr>, ops: Vec<BExpr>, or_equal: bool },
+    /// a call of a user's function
+    UserFn { call: std::sync::Arc<crate::functions::Call>, args: Vec<BExpr> },
     /// an expression whose errors carry an error context line (the body of
     /// a SQL function that PostgreSQL would run as a function, not inline)
     Context { expr: Box<BExpr>, context: String },
@@ -426,6 +428,7 @@ impl BExpr {
             BExpr::Cast { expr, from, to, explicit } => BExpr::Cast { expr: t(expr), from: from.clone(), to: to.clone(), explicit: *explicit },
             BExpr::Context { expr, context } => BExpr::Context { expr: t(expr), context: context.clone() },
             BExpr::Func { func, args, ty } => BExpr::Func { func: *func, args: args.iter().map(|x| x.transform(f)).collect(), ty: ty.clone() },
+            BExpr::UserFn { call, args } => BExpr::UserFn { call: call.clone(), args: args.iter().map(|x| x.transform(f)).collect() },
             BExpr::Cat { func, args, ty } => BExpr::Cat { func: *func, args: args.iter().map(|x| x.transform(f)).collect(), ty: ty.clone() },
             BExpr::SrfCall { func, args } => BExpr::SrfCall { func: *func, args: args.iter().map(|x| x.transform(f)).collect() },
             BExpr::ArrayCons { items, elem } => BExpr::ArrayCons { items: items.iter().map(|x| x.transform(f)).collect(), elem: elem.clone() },

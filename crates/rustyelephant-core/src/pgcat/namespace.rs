@@ -6,10 +6,8 @@
 //! Portions Copyright (c) 1994, Regents of the University of California
 //!
 //! All built-in functions and operators live in pg_catalog, which is always
-//! first in the search path, and rustyelephant has no user-defined functions
-//! or operators yet, so every candidate has search-path position 0. Named
-//! arguments (`f(a => 1)`) are not ported yet: the parser does not accept
-//! them.
+//! first in the search path; user-defined functions live in public, the
+//! second schema of the path.
 
 use super::*;
 use crate::error::{PgError, code};
@@ -22,6 +20,13 @@ pub const FGC_SCHEMA_EXISTS: u32 = 0x0002;
 pub const FGC_NAME_EXISTS: u32 = 0x0004;
 pub const FGC_NAME_VISIBLE: u32 = 0x0008;
 pub const FGC_ARGCOUNT_MATCH: u32 = 0x0010;
+pub const FGC_ARGNAMES_MATCH: u32 = 0x0020;
+pub const FGC_ARGNAMES_NONDUP: u32 = 0x0040;
+pub const FGC_ARGNAMES_ALL: u32 = 0x0080;
+pub const FGC_ARGNAMES_VALID: u32 = 0x0100;
+pub const FGC_VARIADIC_FAIL: u32 = 0x0200;
+
+pub const PUBLIC_NAMESPACE: u32 = 2200;
 
 /// One entry of a FuncCandidateList (namespace.h).
 #[derive(Debug, Clone)]
@@ -36,6 +41,9 @@ pub struct FuncCandidate {
     pub nvargs: usize,
     /// number of defaulted arguments
     pub ndargs: usize,
+    /// named notation: the function's parameter that each argument of the
+    /// call is for, then those that take their default
+    pub argnumbers: Option<Vec<usize>>,
     pub args: Vec<u32>,
 }
 
@@ -69,6 +77,7 @@ fn lookup_explicit_namespace(schema: &str) -> Result<u32, PgError> {
 pub fn funcname_get_candidates(
     name: &str,
     nargs: usize,
+    argnames: &[String],
     expand_variadic: bool,
     expand_defaults: bool,
 ) -> Result<(Vec<FuncCandidate>, u32), PgError> {
@@ -92,11 +101,37 @@ pub fn funcname_get_candidates(
         fgc_flags |= FGC_NAME_EXISTS; // the name is present in pg_proc
 
         // consider only procs in specified namespace, or in the search path
-        if namespace_id.is_some_and(|ns| ns != PG_CATALOG_NAMESPACE) {
+        let namespace = if proc.oid >= FIRST_NORMAL_OID { PUBLIC_NAMESPACE } else { PG_CATALOG_NAMESPACE };
+        if namespace_id.is_some_and(|ns| ns != namespace) {
             continue;
         }
-        let pathpos = 0;
+        let pathpos = (namespace == PUBLIC_NAMESPACE) as i32;
         fgc_flags |= FGC_NAME_VISIBLE; // routine is in the right schema
+
+        if !argnames.is_empty() {
+            // call uses named or mixed notation: a variadic function can
+            // match only if expand_variadic is off (the VARIADIC keyword)
+            if proc.variadic != 0 && expand_variadic {
+                fgc_flags |= FGC_VARIADIC_FAIL;
+                continue;
+            }
+            // check argument count
+            if nargs > pronargs {
+                continue; // too many
+            }
+            fgc_flags |= FGC_ARGCOUNT_MATCH;
+            // check for name matches; if ok, the actual type matches come later
+            let Some(argnumbers) = match_named_call(proc, nargs, argnames, &mut fgc_flags) else { continue };
+            if proc.variadic != 0 && argnumbers[nargs - 1] != pronargs - 1 {
+                continue; // the VARIADIC argument has to be the last parameter
+            }
+            fgc_flags |= FGC_ARGNAMES_VALID;
+            any_special = true;
+            let args = argnumbers.iter().map(|&k| proc.args[k]).collect();
+            let new = FuncCandidate { pathpos, oid: proc.oid, nominalnargs: pronargs, nargs: pronargs, nvargs: 0, ndargs: pronargs - nargs, argnumbers: Some(argnumbers), args };
+            add_candidate(&mut result, new, false, any_special || namespace_id.is_none());
+            continue;
+        }
 
         // check if function is variadic, and get variadic element type if so;
         // if expand_variadic is false, we should just ignore variadic-ness
@@ -146,54 +181,11 @@ pub fn funcname_get_candidates(
             nargs: effective_nargs,
             nvargs,
             ndargs: if use_defaults { pronargs - nargs } else { 0 },
+            argnumbers: None,
             args,
         };
 
-        // Does it have the same arguments as something we already accepted?
-        // If so, decide what to do (the variadic and defaults cases are the
-        // only ones that can collide among built-ins).
-        if !result.is_empty() && (any_special || namespace_id.is_none()) {
-            let cmp_nargs = new.nargs - new.ndargs;
-            let prev = result
-                .iter()
-                .position(|p| cmp_nargs == p.nargs - p.ndargs && new.args[..cmp_nargs] == p.args[..cmp_nargs]);
-            if let Some(pi) = prev {
-                let p = &result[pi];
-                // We have a match with a previous result. Decide which one to
-                // keep, or mark it ambiguous if we can't decide. The logic
-                // here is preference > 0 means prefer the old result,
-                // preference < 0 means prefer the new, preference = 0 means
-                // ambiguous.
-                let preference = if pathpos != p.pathpos {
-                    pathpos - p.pathpos
-                } else if variadic && p.nvargs == 0 {
-                    // with variadic functions we could have, eg, foo(numeric)
-                    // and foo(variadic numeric[]) in the same namespace; if
-                    // so we prefer the non-variadic match on efficiency
-                    // grounds
-                    1
-                } else if !variadic && p.nvargs > 0 {
-                    -1
-                } else {
-                    // we can't decide; this can happen with default
-                    // arguments, eg foo(int, int default 0) and foo(int)
-                    0
-                };
-                if preference > 0 {
-                    // keep previous result
-                    continue;
-                } else if preference < 0 {
-                    // remove previous result from the list
-                    result.remove(pi);
-                } else {
-                    // mark old result as ambiguous, discard new
-                    result[pi].oid = 0;
-                    continue;
-                }
-            }
-        }
-        // okay to add it to result list
-        result.insert(0, new);
+        add_candidate(&mut result, new, variadic, any_special || namespace_id.is_none());
     }
     Ok((result, fgc_flags))
 }
@@ -237,8 +229,98 @@ pub fn opername_get_candidates(name: &str, oprkind: char) -> Result<(Vec<FuncCan
         fgc_flags |= FGC_NAME_VISIBLE; // operator is in the right schema
         result.insert(
             0,
-            FuncCandidate { pathpos: 0, oid: o.oid, nominalnargs: 2, nargs: 2, nvargs: 0, ndargs: 0, args: vec![o.left, o.right] },
+            FuncCandidate { pathpos: 0, oid: o.oid, nominalnargs: 2, nargs: 2, nvargs: 0, ndargs: 0, argnumbers: None, args: vec![o.left, o.right] },
         );
     }
     Ok((result, fgc_flags))
+}
+
+/// The part of FuncnameGetCandidates() that keeps one candidate for each
+/// list of argument types
+fn add_candidate(result: &mut Vec<FuncCandidate>, new: FuncCandidate, variadic: bool, collisions: bool) {
+    // Does it have the same arguments as something we already accepted?
+    // If so, decide what to do (the variadic and defaults cases are the
+    // only ones that can collide among built-ins).
+    if !result.is_empty() && (collisions) {
+        let cmp_nargs = new.nargs - new.ndargs;
+        let prev = result
+            .iter()
+            .position(|p| cmp_nargs == p.nargs - p.ndargs && new.args[..cmp_nargs] == p.args[..cmp_nargs]);
+        if let Some(pi) = prev {
+            let p = &result[pi];
+            // We have a match with a previous result. Decide which one to
+            // keep, or mark it ambiguous if we can't decide. The logic
+            // here is preference > 0 means prefer the old result,
+            // preference < 0 means prefer the new, preference = 0 means
+            // ambiguous.
+            let preference = if new.pathpos != p.pathpos {
+                new.pathpos - p.pathpos
+            } else if variadic && p.nvargs == 0 {
+                // with variadic functions we could have, eg, foo(numeric)
+                // and foo(variadic numeric[]) in the same namespace; if
+                // so we prefer the non-variadic match on efficiency
+                // grounds
+                1
+            } else if !variadic && p.nvargs > 0 {
+                -1
+            } else {
+                // we can't decide; this can happen with default
+                // arguments, eg foo(int, int default 0) and foo(int)
+                0
+            };
+            if preference > 0 {
+                // keep previous result
+                return;
+            } else if preference < 0 {
+                // remove previous result from the list
+                result.remove(pi);
+            } else {
+                // mark old result as ambiguous, discard new
+                result[pi].oid = 0;
+                return;
+            }
+        }
+    }
+    // okay to add it to result list
+    result.insert(0, new);
+}
+
+/// MatchNamedCall(): given that the call has the argument names, the
+/// parameter each argument is for, followed by the parameters that take
+/// their default
+fn match_named_call(proc: &PgProc, nargs: usize, argnames: &[String], fgc_flags: &mut u32) -> Option<Vec<usize>> {
+    let names = proc_argnames(proc.oid)?;
+    let pronargs = proc.args.len();
+    let numposargs = nargs - argnames.len();
+    let mut argnumbers: Vec<usize> = (0..numposargs).collect();
+    let mut given = vec![false; pronargs];
+    given[..numposargs].fill(true);
+    let mut filled_twice = false;
+    for a in argnames {
+        // if name isn't in proargnames, fail
+        let pp = names.iter().position(|n| n == a)?;
+        // note if argname matches a positional argument
+        filled_twice |= std::mem::replace(&mut given[pp], true);
+        argnumbers.push(pp);
+    }
+    // the function did match all the supplied argnames
+    *fgc_flags |= FGC_ARGNAMES_MATCH;
+    // ... however, some of them might have been placed wrong
+    if filled_twice {
+        return None;
+    }
+    *fgc_flags |= FGC_ARGNAMES_NONDUP;
+    // check for default arguments
+    let first_with_default = pronargs - proc.nargdefaults as usize;
+    for (pp, given) in given.iter().enumerate().skip(numposargs) {
+        if *given {
+            continue;
+        }
+        if pp < first_with_default {
+            return None;
+        }
+        argnumbers.push(pp);
+    }
+    *fgc_flags |= FGC_ARGNAMES_ALL;
+    Some(argnumbers)
 }

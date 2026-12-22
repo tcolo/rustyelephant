@@ -693,7 +693,7 @@ impl<'c> Changed<'c> {
             t
         })
     }
-    fn write(self, storage: &Storage, txn: &mut Txn) -> PgResult<()> {
+    fn write(self, storage: &Storage, txn: &Txn) -> PgResult<()> {
         for t in self.tables.values() {
             storage.mark_ddl(txn, t.oid)?;
             crate::engine::write_table_def(storage, txn, t)?;
@@ -702,13 +702,13 @@ impl<'c> Changed<'c> {
     }
 }
 
-fn delete_row(storage: &Storage, txn: &mut Txn, name: &str) -> PgResult<()> {
+fn delete_row(storage: &Storage, txn: &Txn, name: &str) -> PgResult<()> {
     storage.write(txn, CATALOG_TREE, vec![Datum::Text(name.to_string())], WriteMode::Delete, None)?;
     Ok(())
 }
 
 /// DefineSequence()
-pub fn create_sequence(storage: &Storage, txn: &mut Txn, cat: &Catalog, name: &str, if_not_exists: bool, opts: &[SeqOption]) -> PgResult<ExecResult> {
+pub fn create_sequence(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str, if_not_exists: bool, opts: &[SeqOption]) -> PgResult<ExecResult> {
     if if_not_exists && relation_taken(cat, name) {
         return Ok(ExecResult::command("CREATE SEQUENCE").with_notice(format!("relation \"{name}\" already exists, skipping")));
     }
@@ -750,7 +750,7 @@ fn lookup<'c>(cat: &'c Catalog, name: &str) -> PgResult<Option<&'c Sequence>> {
 }
 
 /// AlterSequence() and ALTER SEQUENCE ... RENAME / OWNER TO
-pub fn alter_sequence(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, name: &str, if_exists: bool, action: &AlterSeqAction) -> PgResult<ExecResult> {
+pub fn alter_sequence(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, name: &str, if_exists: bool, action: &AlterSeqAction) -> PgResult<ExecResult> {
     let Some(seq) = lookup(cat, name)? else {
         if if_exists {
             return Ok(ExecResult::command("ALTER SEQUENCE").with_notice(format!("relation \"{name}\" does not exist, skipping")));
@@ -775,7 +775,7 @@ pub fn alter_sequence(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &Se
 
 /// The options part of AlterSequence(); also ALTER TABLE ... ALTER COLUMN
 /// SET / RESTART on an identity column (`for_identity`)
-fn alter_options(storage: &Storage, txn: &mut Txn, cat: &Catalog, seq: &Sequence, opts: &[SeqOption], for_identity: bool) -> PgResult<()> {
+fn alter_options(storage: &Storage, txn: &Txn, cat: &Catalog, seq: &Sequence, opts: &[SeqOption], for_identity: bool) -> PgResult<()> {
     let state = read_state(storage, seq);
     let mut p = seq.params.clone();
     let (mut lv, mut called) = (state.last, state.called);
@@ -884,7 +884,7 @@ pub fn nextval_expr(seq: &str) -> Expr {
 }
 
 /// COMMENT ON SEQUENCE
-pub fn set_comment(storage: &Storage, txn: &mut Txn, cat: &Catalog, seq: &Sequence, text: Option<String>) -> PgResult<()> {
+pub fn set_comment(storage: &Storage, txn: &Txn, cat: &Catalog, seq: &Sequence, text: Option<String>) -> PgResult<()> {
     let mut ch = Changed::new(cat);
     match &seq.owner {
         Some(o) => ch.table(storage, &o.table).columns[o.column].seq.as_mut().unwrap().comment = text,
@@ -897,7 +897,7 @@ pub fn set_comment(storage: &Storage, txn: &mut Txn, cat: &Catalog, seq: &Sequen
 }
 
 /// RenameRelation() of a sequence; defaults that name it follow
-pub fn rename(storage: &Storage, txn: &mut Txn, cat: &Catalog, seq: &Sequence, to: &str) -> PgResult<()> {
+pub fn rename(storage: &Storage, txn: &Txn, cat: &Catalog, seq: &Sequence, to: &str) -> PgResult<()> {
     if relation_taken(cat, to) {
         return pg_err!(code::DUPLICATE_TABLE, "relation \"{to}\" already exists");
     }
@@ -921,7 +921,7 @@ pub fn rename(storage: &Storage, txn: &mut Txn, cat: &Catalog, seq: &Sequence, t
 }
 
 /// RemoveRelations() for DROP SEQUENCE
-pub fn drop_sequences(storage: &Storage, txn: &mut Txn, cat: &Catalog, names: &[String], if_exists: bool, cascade: bool) -> PgResult<ExecResult> {
+pub fn drop_sequences(storage: &Storage, txn: &Txn, cat: &Catalog, names: &[String], if_exists: bool, cascade: bool) -> PgResult<ExecResult> {
     let mut notices = Vec::new();
     let mut found: Vec<&Sequence> = Vec::new();
     for n in names {
@@ -1055,7 +1055,7 @@ pub fn drop_identity(t: &mut Table, ci: usize, if_exists: bool) -> PgResult<bool
 }
 
 /// ALTER TABLE on a sequence: RENAME TO
-pub fn alter_table_on_sequence(storage: &Storage, txn: &mut Txn, cat: &Catalog, seq: &Sequence, actions: &[crate::ast::AlterAction]) -> PgResult<ExecResult> {
+pub fn alter_table_on_sequence(storage: &Storage, txn: &Txn, cat: &Catalog, seq: &Sequence, actions: &[crate::ast::AlterAction]) -> PgResult<ExecResult> {
     match actions {
         [crate::ast::AlterAction::RenameTable { to }] => {
             rename(storage, txn, cat, seq, to)?;

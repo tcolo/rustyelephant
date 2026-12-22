@@ -1,0 +1,1695 @@
+//! Functions and procedures in LANGUAGE sql: commands/functioncmds.c
+//! (CreateFunction, interpret_function_parameter_list, AlterFunction,
+//! ExecuteCallStmt), catalog/pg_proc.c (ProcedureCreate and the SQL
+//! validator), executor/functions.c (running a body, check_sql_fn_retval)
+//! and the function parts of utils/adt/ruleutils.c.
+//!
+//! A function is stored as its CREATE statement. Its body is analyzed once
+//! for each statement that calls it, with the types of the arguments. The
+//! statements of a volatile function see what the transaction has done so
+//! far, those of other functions what the calling query sees; the calling
+//! query never sees what its functions change.
+
+use crate::analyze::{Binder, SessionInfo, errpos};
+use crate::ast::*;
+use crate::catalog::{Catalog, Row};
+use crate::engine::{ExecResult, catalog_insert};
+use crate::error::{PgError, PgResult, code};
+use crate::exec::{ExecCtx, eval};
+use crate::pg_err;
+use crate::pgcat::{self, PgProc, quote_identifier};
+use crate::plan::{BExpr, OutputColumn, Query};
+use crate::storage::{CATALOG_TREE, Storage, Txn, WriteMode};
+use crate::types::{DataType, Datum, RecordVal};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// A type in a function's signature
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnType {
+    pub oid: u32,
+    /// the row type of this table or view (the oid is that of record)
+    pub rel: Option<String>,
+}
+
+const VOIDOID: u32 = 2278;
+const RECORDOID: u32 = pgcat::RECORDOID;
+
+impl FnType {
+    pub fn format(&self) -> String {
+        match &self.rel {
+            Some(r) if pgcat::public_visible() => quote_identifier(r),
+            Some(r) => format!("public.{}", quote_identifier(r)),
+            None if self.oid == pgcat::ANYOID => "\"any\"".into(),
+            None => pgcat::format_type_be(self.oid),
+        }
+    }
+    fn polymorphic(&self) -> bool {
+        pgcat::parse_coerce::is_polymorphic_type(self.oid)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Param {
+    pub name: String,
+    /// proargmodes: 'i', 'o', 'b' (INOUT), 'v' (VARIADIC) or 't' (TABLE)
+    pub mode: char,
+    pub ty: FnType,
+    pub default: Option<Expr>,
+}
+
+impl Param {
+    pub fn is_input(&self) -> bool {
+        matches!(self.mode, 'i' | 'b' | 'v')
+    }
+    pub fn is_output(&self) -> bool {
+        matches!(self.mode, 'o' | 'b' | 't')
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Body {
+    /// AS 'text'
+    Text(String),
+    /// RETURN expression
+    Return(Box<Expr>, String),
+    /// BEGIN ATOMIC ... END: the statements, and each as written
+    Atomic(Vec<(Statement, String)>),
+}
+
+/// A pg_proc row made by CREATE FUNCTION or CREATE PROCEDURE
+#[derive(Debug, Clone)]
+pub struct Function {
+    pub name: String,
+    pub oid: u32,
+    pub procedure: bool,
+    pub params: Vec<Param>,
+    pub ret: FnType,
+    pub retset: bool,
+    pub body: Body,
+    pub volatile: char,
+    pub strict: bool,
+    pub secdef: bool,
+    pub leakproof: bool,
+    pub parallel: char,
+    pub cost: f64,
+    pub rows: f64,
+    /// SET name TO value
+    pub config: Vec<(String, String)>,
+    pub comment: Option<String>,
+    /// the row of the catalog's system view
+    pub row: &'static PgProc,
+}
+
+impl Function {
+    pub fn inputs(&self) -> impl Iterator<Item = &Param> {
+        self.params.iter().filter(|p| p.is_input())
+    }
+    /// the arguments a call has: for CALL, those for OUT parameters too
+    pub fn call_params(&self) -> impl Iterator<Item = &Param> {
+        self.params.iter().filter(|p| p.is_input() || self.procedure)
+    }
+    pub fn input_types(&self) -> Vec<u32> {
+        self.inputs().map(|p| p.ty.oid).collect()
+    }
+    pub fn kind(&self) -> &'static str {
+        if self.procedure { "procedure" } else { "function" }
+    }
+    /// format_procedure(): name(argument types)
+    pub fn signature(&self) -> String {
+        let args: Vec<String> = self.params.iter().filter(|p| p.is_input() || self.procedure).map(|p| p.ty.format()).collect();
+        format!("{}({})", quote_identifier(&self.name), args.join(","))
+    }
+    /// funcname_signature_string()
+    fn long_signature(&self) -> String {
+        self.signature().replace(',', ", ")
+    }
+    pub fn polymorphic(&self) -> bool {
+        self.inputs().any(|p| p.ty.polymorphic())
+    }
+    pub fn names(&self) -> Option<Vec<String>> {
+        self.params.iter().any(|p| !p.name.is_empty()).then(|| self.call_params().map(|p| p.name.clone()).collect())
+    }
+}
+
+/// CatalogTupleInsert's key: apart from the names of relations, and
+/// different for functions with different arguments
+fn catalog_key(f: &Function) -> String {
+    let types: Vec<String> = f.input_types().iter().map(u32::to_string).collect();
+    format!("\u{1}{}({})", f.name, types.join(","))
+}
+
+// ----------------------------------------------------------------------
+// The definition: from the statement, and back
+// ----------------------------------------------------------------------
+
+/// A pg_proc row for the resolution of calls. These live as long as the
+/// process, like the built-in ones; there is one for each definition
+fn proc_row(f: &Function, def: &str) -> &'static PgProc {
+    type Rows = HashMap<(u32, String), &'static PgProc>;
+    static ROWS: OnceLock<Mutex<Rows>> = OnceLock::new();
+    let mut rows = ROWS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = rows.get(&(f.oid, def.to_string())) {
+        return p;
+    }
+    let last = f.inputs().last();
+    let p: &'static PgProc = Box::leak(Box::new(PgProc {
+        oid: f.oid,
+        name: Box::leak(f.name.clone().into_boxed_str()),
+        args: Box::leak(f.call_params().map(|p| p.ty.oid).collect::<Vec<_>>().into_boxed_slice()),
+        ret: f.ret.oid,
+        retset: f.retset,
+        strict: f.strict,
+        volatile: f.volatile,
+        kind: if f.procedure { 'p' } else { 'f' },
+        variadic: match last {
+            Some(p) if p.mode == 'v' => match p.ty.oid {
+                pgcat::ANYARRAYOID => pgcat::ANYELEMENTOID,
+                pgcat::ANYCOMPATIBLEARRAYOID => pgcat::ANYCOMPATIBLEOID,
+                pgcat::ANYOID => pgcat::ANYOID,
+                t => pgcat::get_element_type(t),
+            },
+            _ => 0,
+        },
+        nargdefaults: f.inputs().filter(|p| p.default.is_some()).count() as u16,
+        defaults: &[],
+        src: "",
+        lang: 'u',
+        sql_body: None,
+    }));
+    rows.insert((f.oid, def.to_string()), p);
+    p
+}
+
+fn invalid(m: impl Into<String>) -> PgError {
+    PgError::new("42P13", m)
+}
+
+/// A type name of a signature. `cat`: None when reading a stored
+/// definition, whose tables may not have been read yet
+fn resolve_type(cat: Option<&Catalog>, t: &TypeName, notices: &mut Vec<(&'static str, String)>) -> PgResult<FnType> {
+    if let Some((rel, col)) = t.name.strip_suffix("%TYPE").and_then(|n| n.rsplit_once('.')) {
+        let cat = cat.expect("not stored");
+        let cols: Vec<(String, DataType)> = match (cat.tables.get(rel), cat.views.get(rel)) {
+            (Some(t), _) => t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(),
+            (_, Some(v)) => v.columns.clone(),
+            _ => return Err(errpos(cat.missing(rel), t.loc.get())),
+        };
+        let Some((_, ty)) = cols.into_iter().find(|c| c.0 == col) else {
+            return Err(errpos(PgError::new(code::UNDEFINED_COLUMN, format!("column \"{col}\" of relation \"{rel}\" does not exist")), t.loc.get()));
+        };
+        let ty = FnType { oid: ty.oid(), rel: None };
+        notices.push(("NOTICE", format!("type reference {rel}.{col}%TYPE converted to {}", ty.format())));
+        return Ok(ty);
+    }
+    // the pseudo-types, which are no types of columns
+    let base = t.name.strip_suffix("[]").unwrap_or(&t.name);
+    if let Some(p) = pgcat::type_named(&t.name)
+        && p.typtype == 'p'
+    {
+        return Ok(FnType { oid: p.oid, rel: None });
+    }
+    if t.name == "record[]" {
+        return Ok(FnType { oid: pgcat::RECORDARRAYOID, rel: None });
+    }
+    let known = cat.is_none_or(|c| c.tables.contains_key(&t.name) || c.views.contains_key(&t.name));
+    match t.resolve() {
+        Ok(ty) => Ok(FnType { oid: ty.oid(), rel: None }),
+        Err(_) if known && base == t.name && pgcat::type_named(&t.name).is_none() => Ok(FnType { oid: RECORDOID, rel: Some(t.name.clone()) }),
+        Err(e) if cat.is_some_and(|c| c.relation_exists(base)) => Err(errpos(
+            PgError::new(code::FEATURE_NOT_SUPPORTED, format!("arrays of the row type of \"{base}\" are not implemented yet")).with_detail(e.message),
+            t.loc.get(),
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+/// CreateFunction() up to ProcedureCreate(): the function a statement
+/// defines
+fn from_statement(cat: Option<&Catalog>, info: &SessionInfo, c: &CreateFunctionStmt, oid: u32, notices: &mut Vec<(&'static str, String)>) -> PgResult<Function> {
+    let at = |e: PgError, l: Loc| errpos(e, l.get());
+    let mut f = Function {
+        name: c.name.clone(),
+        oid,
+        procedure: c.procedure,
+        params: vec![],
+        ret: FnType { oid: VOIDOID, rel: None },
+        retset: false,
+        body: Body::Text(String::new()),
+        volatile: 'v',
+        strict: false,
+        secdef: false,
+        leakproof: false,
+        parallel: 'u',
+        cost: 100.0,
+        rows: 0.0,
+        config: vec![],
+        comment: c.comment.clone(),
+        row: &pgcat::data::PROCS[0],
+    };
+    let mut language = None;
+    let mut text = None;
+    let mut rows = None;
+    // compute_function_attributes()
+    let mut seen: Vec<&str> = Vec::new();
+    for (o, loc) in &c.options {
+        let what = o.name();
+        if what != "set" {
+            if seen.contains(&what) {
+                return Err(at(PgError::new(code::SYNTAX_ERROR, "conflicting or redundant options"), *loc));
+            }
+            seen.push(what);
+        }
+        if c.procedure && !matches!(o, FnOption::Language(_) | FnOption::As(..) | FnOption::Security(_) | FnOption::Set(..) | FnOption::Reset(_)) {
+            return Err(at(invalid("invalid attribute in procedure definition"), *loc));
+        }
+        match o {
+            FnOption::Language(l) => language = Some(l.clone()),
+            FnOption::As(s, second) => {
+                if second.is_some() {
+                    return Err(invalid(format!("only one AS item needed for language \"{}\"", language.as_deref().unwrap_or("sql"))));
+                }
+                text = Some(s.clone());
+            }
+            FnOption::Rows(r) => rows = Some(*r),
+            FnOption::Window => return Err(invalid("cannot specify WINDOW for a function in language sql")),
+            o => apply_option(&mut f, o, info)?,
+        }
+    }
+    let language = match language {
+        Some(l) => l.to_lowercase(),
+        None if c.body.is_some() => "sql".into(),
+        None => return Err(invalid("no language specified")),
+    };
+    match language.as_str() {
+        "sql" => {}
+        "plpgsql" | "c" | "internal" => return pg_err!(code::FEATURE_NOT_SUPPORTED, "LANGUAGE {language} is not implemented yet"),
+        l => {
+            let e = PgError::new(code::UNDEFINED_OBJECT, format!("language \"{l}\" does not exist"));
+            return Err(if ["plpython3u", "plperl", "plperlu", "pltcl", "pltclu"].contains(&l) { e.with_hint("Use CREATE EXTENSION to load the language into the database.") } else { e });
+        }
+    }
+    // interpret_function_parameter_list()
+    let (mut variadic, mut defaults, mut outputs) = (false, false, Vec::new());
+    for (i, p) in c.params.iter().enumerate() {
+        let ty = resolve_type(cat, &p.ty, notices).map_err(|e| if e.message.ends_with("does not exist") && e.sqlstate == code::UNDEFINED_OBJECT { PgError { message: e.message.replace('"', ""), ..e } } else { e }).map_err(|e| at(e, p.ty.loc))?;
+        if p.setof {
+            return Err(at(invalid(format!("{}s cannot accept set arguments", if c.procedure { "procedure" } else { "function" })), p.loc));
+        }
+        let new = Param { name: p.name.clone(), mode: p.mode, ty, default: p.default.clone() };
+        if new.is_input() {
+            if variadic {
+                return Err(at(invalid("VARIADIC parameter must be the last input parameter"), p.loc));
+            }
+            if new.ty.rel.is_some() {
+                return Err(at(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("arguments of the row type of \"{}\" are not implemented yet", new.ty.format())), p.ty.loc));
+            }
+        }
+        if new.is_output() {
+            if c.procedure && variadic {
+                return Err(at(invalid("VARIADIC parameter must be the last parameter"), p.loc));
+            }
+            outputs.push(new.ty.clone());
+        }
+        if p.mode == 'v' {
+            variadic = true;
+            if ![pgcat::ANYARRAYOID, pgcat::ANYCOMPATIBLEARRAYOID, pgcat::ANYOID].contains(&new.ty.oid) && pgcat::get_element_type(new.ty.oid) == 0 {
+                return Err(at(invalid("VARIADIC parameter must be an array"), p.loc));
+            }
+        }
+        let pure = |m: char| (matches!(m, 'i' | 'v'), matches!(m, 'o' | 't'));
+        if !p.name.is_empty()
+            && c.params[..i].iter().any(|q| q.name == p.name && !((pure(q.mode).0 && pure(p.mode).1) || (pure(q.mode).1 && pure(p.mode).0)))
+        {
+            return Err(at(invalid(format!("parameter name \"{}\" used more than once", p.name)), p.loc));
+        }
+        if let Some(d) = &p.default {
+            if !new.is_input() {
+                return Err(at(invalid("only input parameters can have default values"), p.loc));
+            }
+            if let Some(cat) = cat {
+                let mut b = Binder::new(cat, info, &[]);
+                b.bind_argument_default(d, new.ty.oid)?;
+            }
+            defaults = true;
+        } else if defaults && new.is_input() {
+            return Err(at(invalid("input parameters after one with a default value must also have defaults"), p.loc));
+        } else if defaults && c.procedure {
+            return Err(at(invalid("procedure OUT parameters cannot appear after one with a default value"), p.loc));
+        }
+        f.params.push(new);
+    }
+    let required = match outputs.as_slice() {
+        [] => None,
+        [t] if !c.procedure => Some(t.clone()),
+        _ => Some(FnType { oid: RECORDOID, rel: None }),
+    };
+    match (&c.returns, required) {
+        (Some((t, setof)), required) if !c.table => {
+            f.ret = resolve_type(cat, t, notices)?;
+            f.retset = *setof;
+            if let Some(r) = required
+                && r != f.ret
+            {
+                return Err(invalid(format!("function result type must be {} because of OUT parameters", r.format())));
+            }
+        }
+        (_, Some(r)) => {
+            f.ret = r;
+            f.retset = c.table;
+        }
+        (_, None) if c.procedure => {}
+        _ => return Err(invalid("function result type must be specified")),
+    }
+    // interpret_AS_clause()
+    f.body = match (&c.body, text) {
+        (Some(_), Some(_)) => return Err(invalid("duplicate function body specified")),
+        (Some(b), None) => {
+            if f.polymorphic() {
+                return Err(invalid("SQL function with unquoted function body cannot have polymorphic arguments"));
+            }
+            b.clone()
+        }
+        (None, Some(s)) => Body::Text(s),
+        (None, None) => return Err(invalid("no function body specified")),
+    };
+    f.rows = match rows {
+        Some(_) if !f.retset => return pg_err!(code::INVALID_PARAMETER_VALUE, "ROWS is not applicable when function does not return a set"),
+        Some(r) if r <= 0.0 => return pg_err!(code::INVALID_PARAMETER_VALUE, "ROWS must be positive"),
+        Some(r) => r,
+        None if f.retset => 1000.0,
+        None => 0.0,
+    };
+    // ProcedureCreate(): polymorphic results need polymorphic arguments
+    let inputs: Vec<u32> = f.input_types();
+    for t in std::iter::once(&f.ret).chain(f.params.iter().filter(|p| p.is_output()).map(|p| &p.ty)) {
+        if let Some(d) = undetermined_result(t.oid, &inputs) {
+            return Err(PgError::new("42P13", "cannot determine result data type").with_detail(d));
+        }
+    }
+    // fmgr_sql_validator()
+    if f.ret.oid != RECORDOID && f.ret.oid != VOIDOID && !f.ret.polymorphic() && f.ret.oid != pgcat::RECORDARRAYOID && pgcat::type_row(f.ret.oid).is_some_and(|t| t.typtype == 'p') {
+        return Err(invalid(format!("SQL functions cannot return type {}", f.ret.format())));
+    }
+    for p in &f.params {
+        let pseudo = pgcat::type_row(p.ty.oid).is_some_and(|t| t.typtype == 'p') && p.ty.rel.is_none();
+        let allowed = p.ty.polymorphic() || (!p.is_input() && (p.ty.oid == RECORDOID || p.ty.oid == pgcat::RECORDARRAYOID));
+        if pseudo && !allowed {
+            return Err(invalid(format!("SQL functions cannot have arguments of type {}", p.ty.format())));
+        }
+    }
+    let def = definition(&f);
+    f.row = proc_row(&f, &def);
+    Ok(f)
+}
+
+/// check_valid_polymorphic_signature(): why the result type cannot be
+/// derived from the arguments
+fn undetermined_result(ret: u32, args: &[u32]) -> Option<String> {
+    use pgcat::*;
+    let (family, name): (&[u32], &str) = match ret {
+        ANYELEMENTOID | ANYARRAYOID | ANYNONARRAYOID | ANYENUMOID => {
+            (&[ANYELEMENTOID, ANYARRAYOID, ANYNONARRAYOID, ANYENUMOID, ANYRANGEOID, ANYMULTIRANGEOID], "anyelement, anyarray, anynonarray, anyenum, anyrange, or anymultirange")
+        }
+        ANYRANGEOID | ANYMULTIRANGEOID => (&[ANYRANGEOID, ANYMULTIRANGEOID], "anyrange or anymultirange"),
+        ANYCOMPATIBLEOID | ANYCOMPATIBLEARRAYOID | ANYCOMPATIBLENONARRAYOID => (
+            &[ANYCOMPATIBLEOID, ANYCOMPATIBLEARRAYOID, ANYCOMPATIBLENONARRAYOID, ANYCOMPATIBLERANGEOID, ANYCOMPATIBLEMULTIRANGEOID],
+            "anycompatible, anycompatiblearray, anycompatiblenonarray, anycompatiblerange, or anycompatiblemultirange",
+        ),
+        ANYCOMPATIBLERANGEOID | ANYCOMPATIBLEMULTIRANGEOID => (&[ANYCOMPATIBLERANGEOID, ANYCOMPATIBLEMULTIRANGEOID], "anycompatiblerange or anycompatiblemultirange"),
+        _ => return None,
+    };
+    if args.iter().any(|a| family.contains(a)) { None } else { Some(format!("A result of type {} requires at least one input of type {name}.", format_type_be(ret))) }
+}
+
+/// The options that CREATE and ALTER share
+fn apply_option(f: &mut Function, o: &FnOption, info: &SessionInfo) -> PgResult<()> {
+    match o {
+        FnOption::Volatility(v) => f.volatile = *v,
+        FnOption::Strict(s) => f.strict = *s,
+        FnOption::Security(s) => f.secdef = *s,
+        FnOption::Leakproof(l) => f.leakproof = *l,
+        FnOption::Parallel(p) => {
+            f.parallel = match p.as_str() {
+                "safe" => 's',
+                "unsafe" => 'u',
+                "restricted" => 'r',
+                _ => return Err(PgError::new(code::SYNTAX_ERROR, "parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE")),
+            }
+        }
+        FnOption::Cost(c) => {
+            if *c <= 0.0 {
+                return pg_err!(code::INVALID_PARAMETER_VALUE, "COST must be positive");
+            }
+            f.cost = *c;
+        }
+        FnOption::Rows(r) => {
+            if *r <= 0.0 {
+                return pg_err!(code::INVALID_PARAMETER_VALUE, "ROWS must be positive");
+            }
+            if !f.retset {
+                return pg_err!(code::INVALID_PARAMETER_VALUE, "ROWS is not applicable when function does not return a set");
+            }
+            f.rows = *r;
+        }
+        FnOption::Set(name, value) => {
+            // the names of settings are kept as guc_tables.c has them
+            let shown = match name.as_str() {
+                "datestyle" => "DateStyle",
+                "timezone" => "TimeZone",
+                "intervalstyle" => "IntervalStyle",
+                n => n,
+            };
+            f.config.retain(|c| c.0 != shown);
+            let value = match value {
+                Some(v) => v.clone(),
+                // SET ... FROM CURRENT
+                None => info.settings.get(name).cloned().unwrap_or_default(),
+            };
+            f.config.push((shown.to_string(), value));
+        }
+        FnOption::Reset(None) => f.config.clear(),
+        FnOption::Reset(Some(name)) => f.config.retain(|c| !c.0.eq_ignore_ascii_case(name)),
+        FnOption::Support => return pg_err!(code::FEATURE_NOT_SUPPORTED, "SUPPORT functions are not implemented yet"),
+        FnOption::Language(_) | FnOption::As(..) | FnOption::Window => {}
+    }
+    Ok(())
+}
+
+fn quote_name(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+/// The statement a function is stored as
+fn definition(f: &Function) -> String {
+    let ty = |t: &FnType| match &t.rel {
+        Some(r) => quote_name(r),
+        None => pgcat::format_type_be(t.oid),
+    };
+    let params: Vec<String> = f
+        .params
+        .iter()
+        .map(|p| {
+            let mode = match p.mode {
+                'o' => "OUT ",
+                'b' => "INOUT ",
+                'v' => "VARIADIC ",
+                // RETURNS TABLE: read back as such
+                't' => "TABLE ",
+                _ => "IN ",
+            };
+            let name = if p.name.is_empty() { String::new() } else { format!("{} ", quote_name(&p.name)) };
+            let default = p.default.as_ref().map(|d| format!(" DEFAULT {}", d.to_sql())).unwrap_or_default();
+            format!("{mode}{name}{}{default}", ty(&p.ty))
+        })
+        .collect();
+    let mut s = format!("CREATE {} {}({})", if f.procedure { "PROCEDURE" } else { "FUNCTION" }, quote_name(&f.name), params.join(", "));
+    if !f.procedure {
+        s.push_str(&format!(" RETURNS {}{}", if f.retset { "SETOF " } else { "" }, ty(&f.ret)));
+    }
+    s.push_str(" LANGUAGE sql");
+    if !f.procedure {
+        s.push_str(match f.volatile {
+            'i' => " IMMUTABLE",
+            's' => " STABLE",
+            _ => " VOLATILE",
+        });
+        s.push_str(if f.strict { " STRICT" } else { "" });
+        s.push_str(if f.leakproof { " LEAKPROOF" } else { "" });
+        s.push_str(match f.parallel {
+            's' => " PARALLEL safe",
+            'r' => " PARALLEL restricted",
+            _ => "",
+        });
+        s.push_str(&format!(" COST {}", f.cost));
+        if f.retset {
+            s.push_str(&format!(" ROWS {}", f.rows));
+        }
+    }
+    s.push_str(if f.secdef { " SECURITY DEFINER" } else { "" });
+    for (n, v) in &f.config {
+        s.push_str(&format!(" SET {} TO {}", quote_name(n), crate::sequence::quote_literal(v)));
+    }
+    // rustyelephant extension, in stored definitions
+    if let Some(c) = &f.comment {
+        s.push_str(&format!(" COMMENT {}", crate::sequence::quote_literal(c)));
+    }
+    match &f.body {
+        Body::Text(t) => s.push_str(&format!(" AS {}", crate::sequence::quote_literal(t))),
+        Body::Return(_, sql) => s.push_str(&format!(" RETURN {sql}")),
+        Body::Atomic(stmts) => {
+            s.push_str(" BEGIN ATOMIC ");
+            stmts.iter().for_each(|(_, sql)| s.push_str(&format!("{sql}; ")));
+            s.push_str("END");
+        }
+    }
+    s
+}
+
+/// A function from its catalog row
+pub fn load(oid: u32, sql: &str) -> PgResult<Function> {
+    let Some(Statement::CreateFunction(c)) = crate::parser::parse(sql)?.into_iter().next() else {
+        return pg_err!("XX001", "not a CREATE FUNCTION statement");
+    };
+    from_statement(None, &SessionInfo::default(), &c, oid, &mut vec![])
+}
+
+/// The functions of a catalog, for the resolution of calls
+pub fn visible_procs(cat: &Catalog) -> Vec<pgcat::UserProc> {
+    cat.functions.values().map(|f| pgcat::UserProc { row: f.row, argnames: f.names(), defaults: f.inputs().filter_map(|p| p.default.clone()).collect() }).collect()
+}
+
+fn store(storage: &Storage, txn: &Txn, f: &Function) -> PgResult<()> {
+    let sql = definition(f);
+    // a row that does not read back as it is would lose the function
+    match load(f.oid, &sql) {
+        Ok(back) if definition(&back) == sql => {}
+        r => {
+            let why = r.err().map(|e| format!(": {}", e.message)).unwrap_or_default();
+            return pg_err!(code::FEATURE_NOT_SUPPORTED, "the definition of function \"{}\" cannot be stored{why}", f.name);
+        }
+    }
+    catalog_insert(storage, txn, &catalog_key(f), f.oid, &sql, "function")
+}
+
+fn remove(storage: &Storage, txn: &Txn, f: &Function) -> PgResult<()> {
+    storage.write(txn, CATALOG_TREE, vec![Datum::Text(catalog_key(f))], WriteMode::Delete, None)?;
+    Ok(())
+}
+
+// ----------------------------------------------------------------------
+// Commands
+// ----------------------------------------------------------------------
+
+/// CreateFunction() and ProcedureCreate()
+pub fn create(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, c: &CreateFunctionStmt) -> PgResult<ExecResult> {
+    let mut notices = Vec::new();
+    let mut f = from_statement(Some(cat), info, c, 0, &mut notices)?;
+    let old = cat.functions.values().find(|o| o.name == f.name && o.input_types() == f.input_types());
+    match old {
+        Some(_) if !c.or_replace => return pg_err!("42723", "function \"{}\" already exists with same argument types", f.name),
+        Some(o) => {
+            check_replacement(o, &f)?;
+            f.oid = o.oid;
+            f.comment = o.comment.clone();
+            remove(storage, txn, o)?;
+        }
+        None => f.oid = storage.alloc_oid(),
+    }
+    f.row = proc_row(&f, &definition(&f));
+    let checked = info.settings.get("check_function_bodies").is_none_or(|v| !matches!(v.as_str(), "off" | "false" | "no" | "0"));
+    if checked || !matches!(f.body, Body::Text(_)) {
+        // the body may call the function itself
+        let mut with_self = cat.clone();
+        with_self.functions.insert(f.oid, Arc::new(f.clone()));
+        pgcat::set_user_procs(Arc::new(visible_procs(&with_self)));
+        let r = validate(&with_self, info, &f, c);
+        pgcat::set_user_procs(Arc::new(visible_procs(cat)));
+        r?;
+    }
+    store(storage, txn, &f)?;
+    let mut r = ExecResult::command(if c.procedure { "CREATE PROCEDURE" } else { "CREATE FUNCTION" });
+    r.notices = notices;
+    Ok(r)
+}
+
+/// What CREATE OR REPLACE cannot change
+fn check_replacement(o: &Function, f: &Function) -> PgResult<()> {
+    let drop = format!("Use DROP {} {} first.", o.kind().to_uppercase(), o.signature());
+    if o.procedure != f.procedure {
+        return Err(PgError::new(code::WRONG_OBJECT_TYPE, "cannot change routine kind").with_detail(format!("\"{}\" is a {}.", o.name, o.kind())));
+    }
+    if o.ret != f.ret || o.retset != f.retset {
+        let what = if o.procedure { "cannot change whether a procedure has output parameters" } else { "cannot change return type of existing function" };
+        return Err(invalid(what).with_hint(drop));
+    }
+    let out = |f: &Function| f.params.iter().filter(|p| p.is_output()).map(|p| (p.name.clone(), p.ty.clone())).collect::<Vec<_>>();
+    if f.ret.oid == RECORDOID && out(o) != out(f) {
+        return Err(invalid("cannot change return type of existing function").with_detail("Row type defined by OUT parameters is different.").with_hint(drop));
+    }
+    if o.names().is_some() {
+        for (a, b) in o.inputs().zip(f.inputs()) {
+            if !a.name.is_empty() && a.name != b.name {
+                return Err(invalid(format!("cannot change name of input parameter \"{}\"", a.name)).with_hint(drop));
+            }
+        }
+    }
+    if o.inputs().filter(|p| p.default.is_some()).count() > f.inputs().filter(|p| p.default.is_some()).count() {
+        return Err(invalid("cannot remove parameter defaults from existing function").with_hint(drop));
+    }
+    Ok(())
+}
+
+/// fmgr_sql_validator(): analyze the body, if the types are known
+fn validate(cat: &Catalog, info: &SessionInfo, f: &Function, c: &CreateFunctionStmt) -> PgResult<()> {
+    let r = if f.polymorphic() {
+        statements(f).map(|_| ())
+    } else {
+        let types: Vec<DataType> = f.inputs().map(|p| DataType::from_oid(p.ty.oid).unwrap_or(DataType::Unknown)).collect();
+        if let Some(p) = f.inputs().find(|p| DataType::from_oid(p.ty.oid).is_none()) {
+            return pg_err!(code::FEATURE_NOT_SUPPORTED, "arguments of type {} are not implemented yet", p.ty.format());
+        }
+        let call = Call::new(cat, Arc::new(f.clone()), types)?;
+        bind_body(cat, info, &call, true).map(|_| ())
+    };
+    // function_parse_error_transpose(): the position in the statement
+    r.map_err(|mut e| match (e.position, &c.body_at) {
+        (Some(p), Some((start, escaped))) if matches!(f.body, Body::Text(_)) => {
+            let Body::Text(src) = &f.body else { unreachable!() };
+            // a quote in the text is written twice
+            let quotes = if *escaped { src.chars().take(p - 1).filter(|c| *c == '\'').count() } else { 0 };
+            e.position = Some(start + p + quotes);
+            e
+        }
+        (Some(_), _) => e,
+        (None, _) if matches!(f.body, Body::Text(_)) => e.with_context(format!("SQL function \"{}\"", f.name)),
+        _ => e,
+    })
+}
+
+/// LookupFuncWithArgs(): the function a command names
+pub fn lookup<'c>(cat: &'c Catalog, kind: RoutineKind, o: &FunctionRef, missing_ok: bool) -> PgResult<Option<&'c Arc<Function>>> {
+    let what = kind.name();
+    let named: Vec<&Arc<Function>> = cat.functions.values().filter(|f| f.name == o.name).collect();
+    let builtins: Vec<&'static PgProc> = pgcat::procs_named(&o.name).into_iter().filter(|p| p.oid < pgcat::FIRST_NORMAL_OID).collect();
+    let required = |p: &PgProc| {
+        let types: Vec<String> = p.args.iter().map(|t| pgcat::format_type_be(*t)).collect();
+        PgError::new("2BP01", format!("cannot drop function {}({}) because it is required by the database system", p.name, types.join(",")))
+    };
+    let found = match &o.args {
+        None => match named.as_slice() {
+            [] if builtins.len() == 1 => return Err(required(builtins[0])),
+            _ if named.len() + builtins.len() > 1 => {
+                return Err(PgError::new(code::AMBIGUOUS_FUNCTION, format!("{what} name \"{}\" is not unique", o.name))
+                    .with_hint(format!("Specify the argument list to select the {what} unambiguously.")));
+            }
+            [] if missing_ok => return Ok(None),
+            [] => return pg_err!(code::UNDEFINED_FUNCTION, "could not find a {what} named \"{}\"", o.name),
+            [f] => *f,
+            _ => unreachable!(),
+        },
+        Some(args) => {
+            let mut types = Vec::new();
+            for (_, t) in args {
+                types.push(resolve_type(Some(cat), t, &mut vec![])?);
+            }
+            let inputs: Vec<u32> = args.iter().zip(&types).filter(|((m, _), _)| *m != 'o').map(|(_, t)| t.oid).collect();
+            let all: Vec<u32> = types.iter().map(|t| t.oid).collect();
+            let mut hit = named.iter().find(|f| f.input_types() == inputs && (kind != RoutineKind::Procedure || f.procedure));
+            // of a procedure, all parameters may be listed, or only the
+            // input ones; if no modes are given that can be ambiguous
+            if kind != RoutineKind::Function && args.iter().all(|(m, _)| *m == 'i') {
+                let other = named.iter().find(|f| f.procedure && f.params.iter().map(|p| p.ty.oid).collect::<Vec<_>>() == all);
+                match (hit, other) {
+                    (Some(a), Some(b)) if a.oid != b.oid => return pg_err!(code::AMBIGUOUS_FUNCTION, "{what} name \"{}\" is not unique", o.name),
+                    (None, b) => hit = b,
+                    _ => {}
+                }
+            }
+            let list = types.iter().map(FnType::format).collect::<Vec<_>>().join(", ");
+            match hit {
+                Some(f) => *f,
+                None if let Some(p) = builtins.iter().find(|p| p.args == inputs) => return Err(required(p)),
+                None if missing_ok => return Ok(None),
+                None => return pg_err!(code::UNDEFINED_FUNCTION, "{what} {}({list}) does not exist", o.name),
+            }
+        }
+    };
+    if (kind == RoutineKind::Function && found.procedure) || (kind == RoutineKind::Procedure && !found.procedure) {
+        return pg_err!(code::WRONG_OBJECT_TYPE, "{} is not a {what}", found.long_signature());
+    }
+    Ok(Some(found))
+}
+
+/// TypeNameToString(): the types with a syntax of their own are those of
+/// pg_catalog
+fn type_name_text(t: &TypeName) -> String {
+    let (base, array) = match t.name.strip_suffix("[]") {
+        Some(b) => (b, "[]"),
+        None => (t.name.as_str(), ""),
+    };
+    let own = match base {
+        "int" | "integer" => "int4",
+        "smallint" => "int2",
+        "bigint" => "int8",
+        "real" => "float4",
+        "double precision" | "float" => "float8",
+        "decimal" | "numeric" | "dec" => "numeric",
+        "boolean" => "bool",
+        "varchar" => "varchar",
+        "char" | "character" => "bpchar",
+        "bit" | "varbit" | "interval" => base,
+        "timestamp" | "timestamp without time zone" => "timestamp",
+        "timestamp with time zone" => "timestamptz",
+        "time" | "time without time zone" => "time",
+        "time with time zone" => "timetz",
+        _ => return t.name.clone(),
+    };
+    format!("pg_catalog.{own}{array}")
+}
+
+/// The functions that return rows of dropped tables or views, or whose
+/// SQL-standard bodies use them
+pub fn drop_dependents(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, rels: &[String], cascade: bool, notices: &mut Vec<(&'static str, String)>) -> PgResult<()> {
+    let mut found: Vec<Arc<Function>> = Vec::new();
+    for r in rels {
+        let using = functions_using(cat, r);
+        if !using.is_empty() && !cascade {
+            let kind = if cat.views.contains_key(r) { "view" } else { "table" };
+            let by_type = |f: &&Arc<Function>| f.ret.rel.as_deref() == Some(r);
+            let line = |f: &Arc<Function>, what: &str| format!("{} {} depends on {what} {}", f.kind(), f.signature(), quote_identifier(r));
+            let mut lines: Vec<String> = using.iter().filter(by_type).map(|f| line(f, "type")).collect();
+            lines.extend(using.iter().filter(|f| !by_type(f)).map(|f| line(f, kind)));
+            lines.extend(crate::views::dependency_tree(cat, r).into_iter().map(|(v, on)| format!("view {v} depends on {on}")));
+            return Err(PgError::new("2BP01", format!("cannot drop {kind} {} because other objects depend on it", quote_identifier(r)))
+                .with_detail(lines.join("\n"))
+                .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
+        }
+        for f in using {
+            if !found.iter().any(|g| g.oid == f.oid) {
+                found.push(f);
+            }
+        }
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    if let Some(d) = found.iter().flat_map(|f| dependents(cat, info, f.oid)).find(|d| !matches!(d, Dependent::Function(g) if found.iter().any(|f| f.oid == g.oid))) {
+        return pg_err!(code::FEATURE_NOT_SUPPORTED, "DROP ... CASCADE to a function that {} uses is not implemented yet", d.describe());
+    }
+    notices.push(("NOTICE", crate::engine::cascade_notice(&found.iter().map(|f| format!("{} {}", f.kind(), f.signature())).collect::<Vec<_>>())));
+    for f in &found {
+        remove(storage, txn, f)?;
+    }
+    Ok(())
+}
+
+/// DROP FUNCTION, PROCEDURE and ROUTINE
+pub fn drop(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, kind: RoutineKind, names: &[FunctionRef], if_exists: bool, cascade: bool) -> PgResult<ExecResult> {
+    let mut r = ExecResult::command(format!("DROP {}", kind.name().to_uppercase()));
+    let mut found: Vec<&Arc<Function>> = Vec::new();
+    for n in names {
+        match lookup(cat, kind, n, if_exists)? {
+            Some(f) => found.push(f),
+            None => {
+                let args = match &n.args {
+                    Some(a) => {
+                        let types = a.iter().map(|(_, t)| resolve_type(Some(cat), t, &mut vec![]).map(|_| type_name_text(t))).collect::<PgResult<Vec<_>>>()?;
+                        types.join(",")
+                    }
+                    None => String::new(),
+                };
+                r.notices.push(("NOTICE", format!("{} {}({args}) does not exist, skipping", kind.name(), n.name)));
+            }
+        }
+    }
+    let gone: Vec<u32> = found.iter().map(|f| f.oid).collect();
+    let mut views: Vec<String> = Vec::new();
+    let mut functions: Vec<Arc<Function>> = Vec::new();
+    for f in &found {
+        let deps = dependents(cat, info, f.oid);
+        let mut lines: Vec<(String, String)> = Vec::new();
+        for d in deps {
+            match d {
+                Dependent::View(v) => {
+                    lines.push((format!("view {v}"), String::new()));
+                    lines.extend(crate::views::dependency_tree(cat, &v).into_iter().map(|(n, on)| (format!("view {n}"), on)));
+                    let mut all = vec![v.clone()];
+                    all.extend(crate::views::dependent_views_deep(cat, &v));
+                    all.into_iter().for_each(|v| if !views.contains(&v) { views.push(v) });
+                }
+                Dependent::Function(g) if !gone.contains(&g.oid) => {
+                    lines.push((format!("{} {}", g.kind(), g.signature()), String::new()));
+                    if !functions.iter().any(|x| x.oid == g.oid) {
+                        functions.push(g);
+                    }
+                }
+                Dependent::Function(_) => {}
+                Dependent::Table(what) => {
+                    if cascade {
+                        return pg_err!(code::FEATURE_NOT_SUPPORTED, "DROP {} ... CASCADE is not implemented yet for {what}", kind.name().to_uppercase());
+                    }
+                    lines.push((what, String::new()));
+                }
+            }
+        }
+        if !lines.is_empty() && !cascade {
+            let me = format!("{} {}", f.kind(), f.signature());
+            let detail: Vec<String> = lines.iter().map(|(n, on)| format!("{n} depends on {}", if on.is_empty() { &me } else { on })).collect();
+            return Err(PgError::new("2BP01", format!("cannot drop {me} because other objects depend on it"))
+                .with_detail(detail.join("\n"))
+                .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
+        }
+    }
+    let extra: Vec<String> = functions.iter().map(|g| format!("{} {}", g.kind(), g.signature())).chain(views.iter().map(|v| format!("view {v}"))).collect();
+    if !extra.is_empty() {
+        r.notices.push(("NOTICE", crate::engine::cascade_notice(&extra)));
+    }
+    for v in &views {
+        storage.mark_ddl(txn, cat.views[v].oid)?;
+        crate::views::delete_row(storage, txn, v)?;
+    }
+    for f in found.into_iter().chain(&functions) {
+        remove(storage, txn, f)?;
+    }
+    Ok(r)
+}
+
+/// AlterFunction(), RenameFunction and the like
+pub fn alter(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, kind: RoutineKind, name: &FunctionRef, action: &AlterFunctionAction) -> PgResult<ExecResult> {
+    if let AlterFunctionAction::Owner(role) = action {
+        crate::engine::check_role(info, role)?;
+    }
+    let Some(old) = lookup(cat, kind, name, false)? else { unreachable!() };
+    let mut f = (**old).clone();
+    match action {
+        AlterFunctionAction::Options(list) => {
+            let mut seen: Vec<&str> = Vec::new();
+            for (o, loc) in list {
+                let what = o.name();
+                if what != "set" && seen.contains(&what) {
+                    return Err(errpos(PgError::new(code::SYNTAX_ERROR, "conflicting or redundant options"), loc.get()));
+                }
+                seen.push(what);
+                if f.procedure && !matches!(o, FnOption::Security(_) | FnOption::Set(..) | FnOption::Reset(_)) {
+                    return Err(errpos(invalid("invalid attribute in procedure definition"), loc.get()));
+                }
+                apply_option(&mut f, o, info)?;
+            }
+        }
+        AlterFunctionAction::Rename(to) => {
+            f.name = to.clone();
+            if cat.functions.values().any(|o| o.name == f.name && o.input_types() == f.input_types()) {
+                return pg_err!("42723", "function {} already exists in schema \"public\"", f.long_signature());
+            }
+            // stored queries and expressions call it by name
+            if let Some(d) = dependents(cat, info, old.oid).first() {
+                return pg_err!(code::FEATURE_NOT_SUPPORTED, "renaming a function that {} uses is not implemented yet", d.describe());
+            }
+        }
+        AlterFunctionAction::Owner(_) => {}
+        AlterFunctionAction::Schema(s) if s == "public" => {}
+        AlterFunctionAction::Schema(_) => return pg_err!(code::FEATURE_NOT_SUPPORTED, "ALTER {} ... SET SCHEMA is not implemented yet", kind.name().to_uppercase()),
+    }
+    remove(storage, txn, old)?;
+    f.row = proc_row(&f, &definition(&f));
+    store(storage, txn, &f)?;
+    Ok(ExecResult::command(format!("ALTER {}", kind.name().to_uppercase())))
+}
+
+pub fn comment(storage: &Storage, txn: &Txn, cat: &Catalog, kind: RoutineKind, name: &FunctionRef, text: Option<String>) -> PgResult<ExecResult> {
+    let Some(old) = lookup(cat, kind, name, false)? else { unreachable!() };
+    let mut f = (**old).clone();
+    f.comment = text;
+    remove(storage, txn, old)?;
+    store(storage, txn, &f)?;
+    Ok(ExecResult::command("COMMENT"))
+}
+
+/// What uses a function
+pub enum Dependent {
+    View(String),
+    Function(Arc<Function>),
+    /// a default or a constraint of a table
+    Table(String),
+}
+
+impl Dependent {
+    fn describe(&self) -> String {
+        match self {
+            Dependent::View(v) => format!("view {v}"),
+            Dependent::Function(f) => format!("{} {}", f.kind(), f.signature()),
+            Dependent::Table(t) => t.clone(),
+        }
+    }
+}
+
+/// The user's functions that a query, an expression or a statement calls
+/// (what recordDependencyOnExpr() finds)
+fn calls(cat: &Catalog, info: &SessionInfo, bind: impl FnOnce(&mut Binder) -> PgResult<()>) -> BTreeSet<u32> {
+    let mut b = Binder::new(cat, info, &[]);
+    // what cannot be analyzed any more depends on nothing
+    let _ = bind(&mut b);
+    b.called
+}
+
+pub fn view_calls(cat: &Catalog, info: &SessionInfo, v: &crate::catalog::View) -> BTreeSet<u32> {
+    if cat.functions.is_empty() {
+        return BTreeSet::new();
+    }
+    calls(cat, info, |b| b.bind_select(&v.query).map(|_| ()))
+}
+
+pub fn default_calls(cat: &Catalog, info: &SessionInfo, d: &Expr, ty: &DataType) -> BTreeSet<u32> {
+    if cat.functions.is_empty() {
+        return BTreeSet::new();
+    }
+    calls(cat, info, |b| b.bind_argument_default(d, ty.oid()).map(|_| ()))
+}
+
+pub fn check_calls(cat: &Catalog, info: &SessionInfo, t: &crate::catalog::Table, e: &Expr) -> BTreeSet<u32> {
+    if cat.functions.is_empty() {
+        return BTreeSet::new();
+    }
+    calls(cat, info, |b| {
+        b.push_table_scope(t, None);
+        b.bind_scalar(e).map(|_| ())
+    })
+}
+
+/// The functions that a body in SQL-standard form calls
+pub fn body_calls(cat: &Catalog, info: &SessionInfo, f: &Arc<Function>) -> BTreeSet<u32> {
+    if matches!(f.body, Body::Text(_)) {
+        return BTreeSet::new();
+    }
+    let types: Vec<DataType> = f.inputs().map(|p| DataType::from_oid(p.ty.oid).unwrap_or(DataType::Unknown)).collect();
+    let Ok(call) = Call::new(cat, f.clone(), types) else { return BTreeSet::new() };
+    let info = call.info(info);
+    let mut out = BTreeSet::new();
+    for s in statements(f).unwrap_or_default() {
+        out.extend(calls(cat, &info, |b| {
+            b.params_from(&call.arg_types);
+            b.modifying_with = s.with().is_some_and(|w| w.modifying().is_some());
+            crate::engine::describe_statement(b, &s).map(|_| ())
+        }));
+    }
+    out
+}
+
+/// The tables and views a body in SQL-standard form names
+pub fn body_relations(f: &Function) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if let Some(r) = &f.ret.rel {
+        out.insert(r.clone());
+    }
+    if !matches!(f.body, Body::Text(_)) {
+        for s in statements(f).unwrap_or_default() {
+            out.extend(crate::parse_cte::body_references(&s));
+            match &s {
+                Statement::Insert(i) => out.insert(i.table.clone()),
+                Statement::Update(u) => out.insert(u.table.clone()),
+                Statement::Delete(d) => out.insert(d.table.clone()),
+                Statement::Merge(m) => out.insert(m.table.clone()),
+                _ => false,
+            };
+        }
+    }
+    out
+}
+
+/// The functions that keep a table or view from being dropped
+pub fn functions_using(cat: &Catalog, rel: &str) -> Vec<Arc<Function>> {
+    // those that return its rows come first
+    let mut v: Vec<Arc<Function>> = cat.functions.values().filter(|f| body_relations(f).contains(rel)).cloned().collect();
+    v.sort_by_key(|f| f.ret.rel.as_deref() != Some(rel));
+    v
+}
+
+pub fn dependents(cat: &Catalog, info: &SessionInfo, oid: u32) -> Vec<Dependent> {
+    // reportDependentObjects(): by age
+    let mut out: Vec<(u32, Dependent)> = Vec::new();
+    for t in cat.tables.values() {
+        for c in &t.columns {
+            if let Some(d) = &c.default
+                && default_calls(cat, info, d, &c.ty).contains(&oid)
+            {
+                out.push((t.oid, Dependent::Table(format!("default value for column {} of table {}", quote_identifier(&c.name), quote_identifier(&t.name)))));
+            }
+        }
+        for c in &t.checks {
+            if check_calls(cat, info, t, &c.expr).contains(&oid) {
+                out.push((t.oid, Dependent::Table(format!("constraint {} on table {}", quote_identifier(&c.name), quote_identifier(&t.name)))));
+            }
+        }
+    }
+    out.extend(cat.views.values().filter(|v| view_calls(cat, info, v).contains(&oid)).map(|v| (v.oid, Dependent::View(v.name.clone()))));
+    out.extend(cat.functions.values().filter(|f| f.oid != oid && body_calls(cat, info, f).contains(&oid)).map(|f| (f.oid, Dependent::Function(f.clone()))));
+    out.sort_by_key(|x| x.0);
+    out.into_iter().map(|x| x.1).collect()
+}
+
+// ----------------------------------------------------------------------
+// Calls
+// ----------------------------------------------------------------------
+
+/// A call of a function: what depends on the types of its arguments
+#[derive(Debug, Clone)]
+pub struct Call {
+    pub func: Arc<Function>,
+    /// of the input arguments (for a procedure called: of all)
+    pub arg_types: Vec<DataType>,
+    pub ret: DataType,
+    /// the columns of a composite result; None if it is one value, or a
+    /// record whose columns are not known
+    pub columns: Option<Vec<(String, DataType)>>,
+}
+
+impl PartialEq for Call {
+    fn eq(&self, o: &Call) -> bool {
+        self.func.oid == o.func.oid && self.arg_types == o.arg_types && self.ret == o.ret && self.columns == o.columns
+    }
+}
+
+/// resolve_polymorphic_argtypes(), for one type
+fn actual_type(t: &FnType, f: &Function, args: &[DataType]) -> PgResult<DataType> {
+    use pgcat::*;
+    if !t.polymorphic() {
+        return DataType::from_oid(t.oid).or((t.oid == VOIDOID).then_some(DataType::Void)).ok_or_else(|| PgError::new(code::FEATURE_NOT_SUPPORTED, format!("type {} is not implemented yet", t.format())));
+    }
+    let family = |o: u32| matches!(o, ANYCOMPATIBLEOID | ANYCOMPATIBLEARRAYOID | ANYCOMPATIBLENONARRAYOID);
+    let array = |o: u32| matches!(o, ANYARRAYOID | ANYCOMPATIBLEARRAYOID);
+    let elem = f.inputs().zip(args).filter(|(p, _)| p.ty.polymorphic() && family(p.ty.oid) == family(t.oid)).find_map(|(p, a)| match a {
+        DataType::Unknown => None,
+        DataType::Array(e) if array(p.ty.oid) => Some((**e).clone()),
+        a if !array(p.ty.oid) => Some(a.clone()),
+        _ => None,
+    });
+    match elem {
+        Some(e) if array(t.oid) => Ok(DataType::Array(Box::new(e))),
+        Some(e) => Ok(e),
+        None => pg_err!(code::DATATYPE_MISMATCH, "could not determine actual type of argument declared {}", t.format()),
+    }
+}
+
+impl Call {
+    pub fn new(cat: &Catalog, func: Arc<Function>, arg_types: Vec<DataType>) -> PgResult<Call> {
+        let outputs: Vec<&Param> = func.params.iter().filter(|p| p.is_output()).collect();
+        let ret = actual_type(&func.ret, &func, &arg_types)?;
+        let columns = if let Some(r) = &func.ret.rel {
+            Some(match (cat.tables.get(r), cat.views.get(r)) {
+                (Some(t), _) => t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(),
+                (_, Some(v)) => v.columns.clone(),
+                _ => return Err(cat.missing(r)),
+            })
+        } else if ret == DataType::Record && !outputs.is_empty() {
+            let mut cols = Vec::new();
+            for (i, p) in outputs.iter().enumerate() {
+                let name = if p.name.is_empty() { format!("column{}", i + 1) } else { p.name.clone() };
+                cols.push((name, actual_type(&p.ty, &func, &arg_types)?));
+            }
+            Some(cols)
+        } else {
+            None
+        };
+        Ok(Call { func, arg_types, ret, columns })
+    }
+
+    /// The name of the single result column: that of the only output
+    /// argument, if it has one
+    pub fn value_name(&self) -> Option<&str> {
+        let mut out = self.func.params.iter().filter(|p| p.is_output());
+        match (out.next(), out.next()) {
+            (Some(p), None) if !p.name.is_empty() => Some(&p.name),
+            _ => None,
+        }
+    }
+
+    /// The session as the body's statements see it: with the names of the
+    /// arguments, and the function's settings
+    fn info(&self, info: &SessionInfo) -> SessionInfo {
+        let mut info = info.clone();
+        let names = self.func.params.iter().filter(|p| p.is_input()).map(|p| p.name.clone()).collect();
+        info.fn_args = Some(Arc::new(FnArgs { function: self.func.name.clone(), names }));
+        if !self.func.config.is_empty() {
+            let mut s = (*info.settings).clone();
+            s.extend(self.func.config.iter().map(|(n, v)| (n.to_lowercase(), v.clone())));
+            info.settings = Arc::new(s);
+        }
+        info
+    }
+}
+
+/// The names of a function's arguments, for its body (sql_fn_make_param)
+#[derive(Debug)]
+pub struct FnArgs {
+    pub function: String,
+    pub names: Vec<String>,
+}
+
+impl FnArgs {
+    /// sql_fn_post_column_ref(): the argument that a name stands for which
+    /// is no column's
+    pub fn find(&self, parts: &[String]) -> Option<usize> {
+        let name = match parts {
+            [n] => n,
+            [f, n] if *f == self.function => n,
+            _ => return None,
+        };
+        self.names.iter().position(|n| n == name && !n.is_empty())
+    }
+}
+
+/// What the functions called by one statement share: their analyzed
+/// bodies, and the constraint checks they leave for the end of the
+/// transaction
+#[derive(Debug, Default)]
+pub struct Calls {
+    pub read_only: bool,
+    pub(crate) bodies: Mutex<Vec<(Call, Arc<Vec<Step>>)>>,
+    pub ri: Mutex<crate::ri::RiState>,
+}
+
+/// A statement of a body, analyzed
+#[derive(Debug)]
+pub(crate) enum Step {
+    Query { query: Query, result: Option<Shape> },
+    Statement { stmt: Statement, what: &'static str, result: Option<Shape> },
+    Call { call: Arc<Call>, args: Vec<BExpr> },
+    /// a statement that is an error when it runs
+    Refused(&'static str),
+}
+
+/// How the last statement's rows become the result
+#[derive(Debug)]
+pub(crate) enum Shape {
+    /// one column that is the value (or the whole row)
+    Value(BExpr),
+    /// a row of these columns
+    Row(Vec<BExpr>, Arc<Vec<(String, DataType)>>),
+}
+
+/// The statements of a body
+fn statements(f: &Function) -> PgResult<Vec<Statement>> {
+    match &f.body {
+        Body::Text(t) => crate::parser::parse(t),
+        Body::Return(e, _) => Ok(vec![Statement::Select(Box::new(SelectStmt { targets: vec![SelectItem::Expr { expr: (**e).clone(), alias: None }], ..Default::default() }))]),
+        Body::Atomic(s) => Ok(s.iter().map(|x| x.0.clone()).collect()),
+    }
+}
+
+/// The analysis of a body, with check_sql_fn_retval() at the end
+fn bind_body(cat: &Catalog, info: &SessionInfo, call: &Call, validating: bool) -> PgResult<Vec<Step>> {
+    let f = &call.func;
+    let info = call.info(info);
+    let ps = crate::engine::planner_settings(&info.settings);
+    let stmts = statements(f)?;
+    let n = stmts.len();
+    let mut steps = Vec::new();
+    let context = |e: PgError, i: usize| {
+        if validating || e.sqlstate == crate::storage::WAIT_SQLSTATE { e } else { PgError { position: None, ..e }.with_context(format!("SQL function \"{}\" statement {}", f.name, i + 1)) }
+    };
+    for (i, stmt) in stmts.into_iter().enumerate() {
+        let mut b = Binder::new(cat, &info, &[]);
+        b.params_from(&call.arg_types);
+        let modifying = stmt.with().is_some_and(|w| w.modifying().is_some());
+        let what = crate::engine::command_name(&stmt);
+        let mut step = match &stmt {
+            Statement::Select(s) if !modifying => {
+                let q = b.bind_select(s).map_err(|e| context(e, i))?;
+                Step::Query { query: crate::optimizer::optimize_query(q, cat, &ps), result: None }
+            }
+            Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => {
+                b.modifying_with = modifying;
+                let columns = crate::engine::describe_statement(&mut b, &stmt).map_err(|e| context(e, i))?;
+                if i + 1 == n && f.ret.oid != VOIDOID {
+                    let shape = shape(cat, &info, call, columns.as_deref()).map_err(|e| context(e, i))?;
+                    steps.push(Step::Statement { stmt, what, result: Some(shape) });
+                    break;
+                }
+                Step::Statement { stmt, what, result: None }
+            }
+            Statement::Begin { .. } | Statement::Commit { .. } | Statement::Rollback { .. } | Statement::Savepoint { .. } | Statement::Release { .. } | Statement::RollbackTo { .. } => {
+                Step::Refused(what)
+            }
+            Statement::Call(e) => {
+                let (call, args) = b.bind_call(e).map_err(|e| context(e, i))?;
+                if call.columns.is_some() {
+                    return Err(context(PgError::new(code::FEATURE_NOT_SUPPORTED, "calling procedures with output arguments is not supported in SQL functions"), i));
+                }
+                Step::Call { call, args }
+            }
+            _ if matches!(f.body, Body::Atomic(_)) => {
+                return Err(context(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("{what} is not yet supported in unquoted SQL function body")), i));
+            }
+            _ => return Err(context(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("{what} in an SQL function is not implemented yet")), i)),
+        };
+        if i + 1 == n && f.ret.oid != VOIDOID && matches!(step, Step::Call { .. } | Step::Refused(_)) {
+            shape(cat, &info, call, None).map_err(|e| context(e, i))?;
+        }
+        if i + 1 == n
+            && f.ret.oid != VOIDOID
+            && let Step::Query { query, result } = &mut step
+        {
+            *result = Some(shape(cat, &info, call, Some(&query.columns)).map_err(|e| context(e, i))?);
+        }
+        steps.push(step);
+    }
+    if steps.is_empty() && f.ret.oid != VOIDOID {
+        shape(cat, &info, call, None)?;
+    }
+    Ok(steps)
+}
+
+/// check_sql_stmt_retval()
+fn shape(cat: &Catalog, info: &SessionInfo, call: &Call, columns: Option<&[OutputColumn]>) -> PgResult<Shape> {
+    let f = &call.func;
+    let declared = if f.ret.polymorphic() { pgcat::format_type_be(call.ret.oid()) } else { f.ret.format() };
+    let mismatch = |d: String| invalid(format!("return type mismatch in function declared to return {declared}")).with_detail(d);
+    let Some(columns) = columns else {
+        return Err(mismatch("Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.".into()));
+    };
+    let mut b = Binder::new(cat, info, &[]);
+    let name = |t: &DataType| pgcat::format_type_be(t.oid());
+    let mut cast = |k: usize, to: &DataType| {
+        let from = &columns[k].ty;
+        if from.oid() == to.oid() && !matches!(to, DataType::Char(1..) | DataType::Varchar(Some(_)) | DataType::Numeric(Some(_)) | DataType::Bit(1..)) {
+            return Some(BExpr::Column(k));
+        }
+        b.coerce_assign(BExpr::Column(k), from, "", to).ok()
+    };
+    if call.ret != DataType::Record {
+        if columns.len() != 1 {
+            return Err(mismatch("Final statement must return exactly one column.".into()));
+        }
+        return cast(0, &call.ret).map(Shape::Value).ok_or_else(|| mismatch(format!("Actual return type is {}.", name(&columns[0].ty))));
+    }
+    // a single column may be the whole row
+    if columns.len() == 1 && !f.procedure && columns[0].ty == DataType::Record {
+        return Ok(Shape::Value(BExpr::Column(0)));
+    }
+    let Some(want) = &call.columns else {
+        // a record of whatever columns there are
+        let desc: Vec<(String, DataType)> = columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect();
+        return Ok(Shape::Row((0..columns.len()).map(BExpr::Column).collect(), Arc::new(desc)));
+    };
+    let mut casts = Vec::new();
+    for (k, c) in columns.iter().enumerate() {
+        let Some((_, t)) = want.get(k) else { return Err(mismatch("Final statement returns too many columns.".into())) };
+        casts.push(cast(k, t).ok_or_else(|| mismatch(format!("Final statement returns {} instead of {} at column {}.", name(&c.ty), name(t), k + 1)))?);
+    }
+    if columns.len() < want.len() {
+        return Err(mismatch("Final statement returns too few columns.".into()));
+    }
+    Ok(Shape::Row(casts, Arc::new(want.clone())))
+}
+
+/// fmgr_sql(): run the body; its result as values, or as records
+fn run(call: &Call, args: &[Datum], ctx: &ExecCtx, first_only: bool) -> PgResult<Vec<Datum>> {
+    let f = &call.func;
+    if f.strict && args.iter().any(Datum::is_null) {
+        return Ok(vec![]);
+    }
+    crate::stack::check_stack_depth()?;
+    let shared = ctx.session.calls.clone();
+    let known = shared.bodies.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|b| b.0 == *call).map(|b| b.1.clone());
+    let steps = match known {
+        Some(s) => s,
+        None => {
+            let s = Arc::new(bind_body(ctx.catalog, ctx.session, call, false)?);
+            shared.bodies.lock().unwrap_or_else(|e| e.into_inner()).push((call.clone(), s.clone()));
+            s
+        }
+    };
+    let info = call.info(ctx.session);
+    let types: Vec<Option<DataType>> = call.arg_types.iter().cloned().map(Some).collect();
+    let mut out = Vec::new();
+    for (i, step) in steps.iter().enumerate() {
+        let r = (|| {
+            crate::interrupt::check_for_interrupts()?;
+            let inner = ExecCtx::new(ctx.catalog, ctx.rows, args, &info);
+            let (rows, result) = match step {
+                Step::Query { query, result } => {
+                    let first = first_only && !f.retset && result.is_some();
+                    (if first { crate::exec::first_row(query, &inner)?.into_iter().collect() } else { crate::exec::exec_query(query, &inner, None)? }, result)
+                }
+                Step::Refused(what) => return pg_err!(code::FEATURE_NOT_SUPPORTED, "{what} is not allowed in an SQL function"),
+                Step::Call { call, args } => {
+                    if f.volatile != 'v' {
+                        return pg_err!(code::FEATURE_NOT_SUPPORTED, "CALL is not allowed in a non-volatile function");
+                    }
+                    let vals = args.iter().map(|a| eval(a, &vec![], &inner, None)).collect::<PgResult<Vec<_>>>()?;
+                    run_visible(call, &vals, &inner, false)?;
+                    (vec![], &None)
+                }
+                Step::Statement { stmt, what, result } => {
+                    if f.volatile != 'v' {
+                        return pg_err!(code::FEATURE_NOT_SUPPORTED, "{what} is not allowed in a non-volatile function");
+                    }
+                    if shared.read_only {
+                        return pg_err!("25006", "cannot execute {what} in a read-only transaction");
+                    }
+                    (ctx.rows.execute(stmt, args, &types, &info)?.rows, result)
+                }
+            };
+            let Some(shape) = result else { return Ok(vec![]) };
+            let mut vals = Vec::with_capacity(rows.len());
+            for row in &rows {
+                vals.push(match shape {
+                    Shape::Value(BExpr::Column(0)) => row[0].clone(),
+                    Shape::Value(e) => eval(e, row, &inner, None)?,
+                    Shape::Row(casts, desc) => {
+                        let v = casts.iter().map(|e| eval(e, row, &inner, None)).collect::<PgResult<Vec<_>>>()?;
+                        RecordVal::datum(v, desc.clone())
+                    }
+                });
+            }
+            Ok(vals)
+        })();
+        // each statement of a volatile function sees what those before it did
+        out = r.map_err(|e: PgError| if e.sqlstate == crate::storage::WAIT_SQLSTATE { e } else { e.with_context(format!("SQL function \"{}\" statement {}", f.name, i + 1)) })?;
+    }
+    Ok(out)
+}
+
+/// A step of a volatile function starts with a new command id
+fn run_visible(call: &Call, args: &[Datum], ctx: &ExecCtx, first_only: bool) -> PgResult<Vec<Datum>> {
+    if call.func.volatile != 'v' {
+        return run(call, args, ctx, first_only);
+    }
+    let caller = ctx.rows.enter();
+    let r = run(call, args, ctx, first_only);
+    if let Some(c) = caller {
+        ctx.rows.leave(c);
+    }
+    r
+}
+
+/// The value of a call in an expression
+pub fn call_scalar(call: &Call, args: &[Datum], ctx: &ExecCtx) -> PgResult<Datum> {
+    Ok(run_visible(call, args, ctx, true)?.into_iter().next().unwrap_or(Datum::Null))
+}
+
+/// The results of a call as a set: its values or records. A function that
+/// does not return a set gives one
+pub fn call_set(call: &Call, args: &[Datum], ctx: &ExecCtx) -> PgResult<Vec<Datum>> {
+    let mut v = run_visible(call, args, ctx, true)?;
+    if !call.func.retset {
+        v.truncate(1);
+        if v.is_empty() {
+            v.push(Datum::Null);
+        }
+    }
+    Ok(v)
+}
+
+/// The rows of a call in FROM
+pub fn call_rows(call: &Call, args: &[Datum], ctx: &ExecCtx) -> PgResult<Vec<Row>> {
+    let mut out = Vec::new();
+    for d in call_set(call, args, ctx)? {
+        out.push(match (&call.columns, d) {
+            (Some(want), Datum::Record(r)) => {
+                if r.vals.len() != want.len() {
+                    return Err(PgError::new(code::DATATYPE_MISMATCH, "function return row and query-specified return row do not match").with_detail(format!(
+                        "Returned row contains {} attribute{}, but query expects {}.",
+                        r.vals.len(),
+                        if r.vals.len() == 1 { "" } else { "s" },
+                        want.len()
+                    )));
+                }
+                if let Some(i) = (0..want.len()).find(|&i| r.desc[i].1.oid() != want[i].1.oid()) {
+                    return Err(PgError::new(code::DATATYPE_MISMATCH, "function return row and query-specified return row do not match").with_detail(format!(
+                        "Returned type {} at ordinal position {}, but query expects {}.",
+                        pgcat::format_type_be(r.desc[i].1.oid()),
+                        i + 1,
+                        pgcat::format_type_be(want[i].1.oid())
+                    )));
+                }
+                r.vals.clone()
+            }
+            (Some(want), _) => vec![Datum::Null; want.len()],
+            (None, d) => vec![d],
+        });
+    }
+    Ok(out)
+}
+
+/// ExecuteCallStmt(). The arguments include those for OUT parameters,
+/// which are not looked at
+pub fn call_procedure(call: &Call, args: &[Datum], ctx: &ExecCtx) -> PgResult<ExecResult> {
+    let mut rows = run_visible(call, args, ctx, true)?;
+    let mut r = ExecResult::command("CALL");
+    if let Some(cols) = &call.columns {
+        r.columns = Some(cols.iter().map(|(n, t)| OutputColumn { name: n.clone(), ty: t.clone(), table_oid: None, attnum: None }).collect());
+        rows.truncate(1);
+        r.rows = vec![match rows.pop() {
+            Some(Datum::Record(v)) => v.vals.clone(),
+            _ => vec![Datum::Null; cols.len()],
+        }];
+    }
+    Ok(r)
+}
+
+/// May the call be replaced by the body's expression (inline_function)?
+/// With it, the expression
+pub fn inline_body(f: &Function, args: &[(BExpr, DataType)]) -> Option<Expr> {
+    if f.procedure || f.retset || f.strict || f.secdef || !f.config.is_empty() || f.ret.oid == RECORDOID || f.ret.oid == VOIDOID {
+        return None;
+    }
+    let mut stmts = statements(f).ok()?;
+    let Some(Statement::Select(s)) = stmts.pop().filter(|_| stmts.is_empty()) else { return None };
+    let [SelectItem::Expr { expr, .. }] = s.targets.as_slice() else { return None };
+    if *s != (SelectStmt { targets: s.targets.clone(), ..Default::default() }) || crate::analyze::contains_agg(expr) || crate::analyze::contains_window(expr) || crate::analyze::contains_sublink(expr) {
+        return None;
+    }
+    // a function that says it is less volatile than its body is not
+    // inlined, nor are costly or volatile arguments used more than once
+    let names = FnArgs { function: f.name.clone(), names: f.inputs().map(|p| p.name.clone()).collect() };
+    let mut uses = vec![0usize; args.len()];
+    let mut worst = 'i';
+    crate::analyze::walk_expr(expr, &mut |e| match e {
+        Expr::Param(n, _) => {
+            if let Some(u) = uses.get_mut(n.wrapping_sub(1)) {
+                *u += 1;
+            }
+        }
+        Expr::ColumnRef(parts, _) => {
+            if let Some(i) = names.find(parts) {
+                uses[i] += 1;
+            }
+        }
+        Expr::Func { name, .. } => {
+            for p in pgcat::procs_named(name) {
+                worst = match (worst, p.volatile) {
+                    ('v', _) | (_, 'v') => 'v',
+                    ('s', _) | (_, 's') => 's',
+                    _ => 'i',
+                };
+            }
+        }
+        _ => {}
+    });
+    if (f.volatile == 'i' && worst != 'i') || (f.volatile == 's' && worst == 'v') {
+        return None;
+    }
+    let cheap = |e: &BExpr| {
+        let mut ok = true;
+        e.transform(&mut |x| {
+            ok &= !matches!(x, BExpr::UserFn { .. } | BExpr::SubLink { .. } | BExpr::Func { .. } | BExpr::Cat { .. } | BExpr::JsonConv { .. });
+            None
+        });
+        ok
+    };
+    if args.iter().zip(&uses).any(|((e, _), n)| *n > 1 && !cheap(e)) {
+        return None;
+    }
+    Some(expr.clone())
+}
+
+// ----------------------------------------------------------------------
+// How functions are shown (ruleutils.c)
+// ----------------------------------------------------------------------
+
+/// print_function_arguments(); with it, how many there are
+fn arguments(cat: &Catalog, sess: &SessionInfo, f: &Function, table: bool, defaults: bool) -> (String, usize) {
+    let mut out = Vec::new();
+    for p in &f.params {
+        if table != (p.mode == 't') {
+            continue;
+        }
+        let mode = match p.mode {
+            'i' if f.procedure => "IN ",
+            'b' => "INOUT ",
+            'o' => "OUT ",
+            'v' => "VARIADIC ",
+            _ => "",
+        };
+        let name = if p.name.is_empty() { String::new() } else { format!("{} ", quote_identifier(&p.name)) };
+        let default = match &p.default {
+            Some(d) if defaults => format!(" DEFAULT {}", default_text(cat, sess, d, p.ty.oid)),
+            _ => String::new(),
+        };
+        out.push(format!("{mode}{name}{}{default}", p.ty.format()));
+    }
+    (out.join(", "), out.len())
+}
+
+fn default_text(cat: &Catalog, sess: &SessionInfo, d: &Expr, ty: u32) -> String {
+    crate::viewdef::argument_default(cat, sess, d, ty).unwrap_or_else(|| d.to_sql())
+}
+
+/// print_function_rettype()
+fn result(cat: &Catalog, sess: &SessionInfo, f: &Function) -> String {
+    if f.retset {
+        let (args, n) = arguments(cat, sess, f, true, false);
+        if n > 0 {
+            return format!("TABLE({args})");
+        }
+    }
+    format!("{}{}", if f.retset { "SETOF " } else { "" }, f.ret.format())
+}
+
+/// print_function_sqlbody()
+pub fn sqlbody(cat: &Catalog, sess: &SessionInfo, f: &Function) -> Option<String> {
+    let args: Vec<(String, DataType)> = f.inputs().map(|p| (p.name.clone(), DataType::from_oid(p.ty.oid).unwrap_or(DataType::Unknown))).collect();
+    match &f.body {
+        Body::Text(_) => None,
+        Body::Return(e, sql) => Some(format!("RETURN {}", crate::viewdef::body_expression(cat, sess, &f.name, &args, e).unwrap_or_else(|| sql.clone()))),
+        Body::Atomic(stmts) => {
+            let mut s = String::from("BEGIN ATOMIC\n");
+            for (stmt, sql) in stmts {
+                let text = match stmt {
+                    Statement::Select(q) => crate::viewdef::body_query(cat, sess, &f.name, &args, q),
+                    _ => None,
+                };
+                match text {
+                    Some(t) => t.lines().for_each(|l| s.push_str(&format!("{l}\n"))),
+                    None => s.push_str(&format!(" {sql}\n")),
+                }
+                s.pop();
+                s.push_str(";\n");
+            }
+            s.push_str("END");
+            Some(s)
+        }
+    }
+}
+
+/// pg_get_functiondef() and its relatives, by their C names
+pub fn describe(cat: &Catalog, sess: &SessionInfo, what: &str, oid: u32, n: i64) -> PgResult<Option<String>> {
+    let Some(f) = cat.functions.get(&oid) else {
+        return match pgcat::proc_row(oid) {
+            None => Ok(None),
+            Some(p) if what == "pg_get_functiondef" && p.kind == 'a' => pg_err!(code::WRONG_OBJECT_TYPE, "\"{}\" is an aggregate function", p.name),
+            Some(p) => builtin(p, what),
+        };
+    };
+    Ok(Some(match what {
+        "pg_get_function_arguments" => arguments(cat, sess, f, false, true).0,
+        "pg_get_function_identity_arguments" => arguments(cat, sess, f, false, false).0,
+        "pg_get_function_result" => {
+            if f.procedure {
+                return Ok(None);
+            }
+            result(cat, sess, f)
+        }
+        "pg_get_function_arg_default" => {
+            let d = usize::try_from(n - 1).ok().and_then(|i| f.params.get(i));
+            return Ok(d.and_then(|p| p.default.as_ref().map(|d| default_text(cat, sess, d, p.ty.oid))));
+        }
+        "pg_get_function_sqlbody" => return Ok(sqlbody(cat, sess, f)),
+        _ => {
+            let mut s = format!("CREATE OR REPLACE {} public.{}({})\n", f.kind().to_uppercase(), quote_identifier(&f.name), arguments(cat, sess, f, false, true).0);
+            if !f.procedure {
+                s.push_str(&format!(" RETURNS {}\n", result(cat, sess, f)));
+            }
+            s.push_str(" LANGUAGE sql\n");
+            let mut o = String::new();
+            o.push_str(match f.volatile {
+                'i' => " IMMUTABLE",
+                's' => " STABLE",
+                _ => "",
+            });
+            o.push_str(match f.parallel {
+                's' => " PARALLEL SAFE",
+                'r' => " PARALLEL RESTRICTED",
+                _ => "",
+            });
+            o.push_str(if f.strict { " STRICT" } else { "" });
+            o.push_str(if f.secdef { " SECURITY DEFINER" } else { "" });
+            o.push_str(if f.leakproof { " LEAKPROOF" } else { "" });
+            if f.cost != 100.0 {
+                o.push_str(&format!(" COST {}", f.cost));
+            }
+            if f.rows > 0.0 && f.rows != 1000.0 {
+                o.push_str(&format!(" ROWS {}", f.rows));
+            }
+            if !o.is_empty() {
+                s.push_str(&format!("{o}\n"));
+            }
+            for (name, v) in &f.config {
+                s.push_str(&format!(" SET {} TO {}\n", quote_identifier(name), config_value(name, v)));
+            }
+            match (&f.body, sqlbody(cat, sess, f)) {
+                (Body::Text(t), _) => {
+                    let mut tag = f.kind().to_string();
+                    while t.contains(&format!("${tag}")) {
+                        tag.push('x');
+                    }
+                    s.push_str(&format!("AS ${tag}${t}${tag}$\n"));
+                }
+                (_, b) => s.push_str(&format!("{}\n", b.unwrap_or_default())),
+            }
+            s
+        }
+    }))
+}
+
+/// The value of SET in a definition: lists of names are quoted one by one
+fn config_value(name: &str, v: &str) -> String {
+    let list = ["search_path", "datestyle_list", "temp_tablespaces", "session_preload_libraries", "shared_preload_libraries", "local_preload_libraries", "unix_socket_directories"].contains(&name);
+    let items: Vec<String> = if list { v.split(',').map(|x| x.trim().trim_matches('"').to_string()).collect() } else { vec![v.to_string()] };
+    items.iter().map(|x| crate::sequence::quote_literal(x)).collect::<Vec<_>>().join(", ")
+}
+
+/// The same of a built-in function, as far as the catalog here knows it
+fn builtin(p: &PgProc, what: &str) -> PgResult<Option<String>> {
+    let types: Vec<String> = p.args.iter().map(|t| pgcat::format_type_be(*t)).collect();
+    Ok(match what {
+        "pg_get_function_identity_arguments" | "pg_get_function_arguments" if p.variadic == 0 && p.nargdefaults == 0 && pgcat::proc_argnames(p.oid).is_none() => Some(types.join(", ")),
+        "pg_get_function_result" if !(p.retset && p.ret == RECORDOID) => Some(format!("{}{}", if p.retset { "SETOF " } else { "" }, pgcat::format_type_be(p.ret))),
+        "pg_get_function_arg_default" | "pg_get_function_sqlbody" => None,
+        _ => return pg_err!(code::FEATURE_NOT_SUPPORTED, "{what} of the built-in function {} is not implemented yet", p.name),
+    })
+}
+
+/// format_procedure(), of any function
+pub fn regprocedure_name(cat: &Catalog, oid: u32) -> Option<String> {
+    match cat.functions.get(&oid) {
+        Some(f) => {
+            let types: Vec<String> = f.inputs().map(|p| p.ty.format()).collect();
+            Some(format!("{}({})", quote_identifier(&f.name), types.join(",")))
+        }
+        None => pgcat::proc_row(oid).map(|p| format!("{}({})", quote_identifier(p.name), p.args.iter().map(|t| pgcat::format_type_be(*t)).collect::<Vec<_>>().join(","))),
+    }
+}
+
+/// regprocout(): the schema is given if the name alone is not enough
+pub fn regproc_name(cat: &Catalog, oid: u32) -> Option<String> {
+    let p = pgcat::proc_row(oid)?;
+    let name = cat.functions.get(&oid).map_or(p.name, |f| f.name.as_str());
+    let schema = if oid >= pgcat::FIRST_NORMAL_OID { "public" } else { "pg_catalog" };
+    Some(if pgcat::procs_named(name).len() == 1 { quote_identifier(name) } else { format!("{schema}.{}", quote_identifier(name)) })
+}
+
+/// regprocin() and regprocedurein()
+pub fn regproc_in(cat: &Catalog, s: &str, with_args: bool) -> PgResult<u32> {
+    let (name, args) = match s.split_once('(') {
+        Some((n, a)) if with_args => (n, a.trim_end().strip_suffix(')').ok_or_else(|| PgError::new(code::INVALID_TEXT_REPRESENTATION, "expected a right parenthesis"))?),
+        None if with_args => return pg_err!(code::INVALID_TEXT_REPRESENTATION, "expected a left parenthesis"),
+        _ => (s, ""),
+    };
+    let (schema, name) = match name.split_once('.') {
+        Some((s, n)) => (Some(crate::syscat::ident_from_text(s)), crate::syscat::ident_from_text(n)),
+        None => (None, crate::syscat::ident_from_text(name)),
+    };
+    let user = |p: &&'static PgProc| match schema.as_deref() {
+        Some("public") => p.oid >= pgcat::FIRST_NORMAL_OID,
+        Some("pg_catalog") => p.oid < pgcat::FIRST_NORMAL_OID,
+        _ => true,
+    };
+    let found: Vec<&'static PgProc> = pgcat::procs_named(&name).into_iter().filter(user).collect();
+    let missing = || PgError::new(code::UNDEFINED_FUNCTION, format!("function \"{s}\" does not exist"));
+    if !with_args {
+        return match found.as_slice() {
+            [] => Err(missing()),
+            [p] => Ok(p.oid),
+            _ => Err(PgError::new(code::AMBIGUOUS_FUNCTION, format!("more than one function named \"{s}\""))),
+        };
+    }
+    let mut types = Vec::new();
+    for a in crate::parser::split_type_list(args)? {
+        types.push(resolve_type(Some(cat), &a, &mut vec![])?.oid);
+    }
+    let inputs = |p: &PgProc| cat.functions.get(&p.oid).map_or_else(|| p.args.to_vec(), |f| f.input_types());
+    found.into_iter().find(|p| inputs(p) == types).map(|p| p.oid).ok_or_else(missing)
+}

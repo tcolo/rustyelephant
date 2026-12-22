@@ -313,6 +313,21 @@ fn datum_send(d: &Datum) -> Option<Vec<u8>> {
             }
             b
         }
+        Datum::Record(r) => {
+            // record_send: the number of columns; type, length and value of each
+            let mut b = (r.vals.len() as i32).to_be_bytes().to_vec();
+            for (v, (_, ty)) in r.vals.iter().zip(r.desc.iter()) {
+                b.extend_from_slice(&ty.oid().to_be_bytes());
+                match datum_send(v) {
+                    None => b.extend_from_slice(&(-1i32).to_be_bytes()),
+                    Some(v) => {
+                        b.extend_from_slice(&(v.len() as i32).to_be_bytes());
+                        b.extend_from_slice(&v);
+                    }
+                }
+            }
+            b
+        }
         other => datetime_send(other)?,
     })
 }

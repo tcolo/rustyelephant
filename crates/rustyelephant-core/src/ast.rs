@@ -13,6 +13,11 @@ pub enum Statement {
     Update(UpdateStmt),
     Delete(DeleteStmt),
     Merge(Box<MergeStmt>),
+    CreateFunction(Box<CreateFunctionStmt>),
+    AlterFunction { kind: RoutineKind, name: FunctionRef, action: AlterFunctionAction },
+    DropFunction { kind: RoutineKind, names: Vec<FunctionRef>, if_exists: bool, cascade: bool },
+    /// CALL name(args): an Expr::Func
+    Call(Box<Expr>),
     CreateTable(CreateTableStmt),
     /// CREATE TABLE name [(columns)] AS query [WITH [NO] DATA], and
     /// SELECT ... INTO name
@@ -646,6 +651,7 @@ pub enum CommentOn {
     /// CONSTRAINT name ON table
     Constraint(String, String),
     Schema(String),
+    Function(RoutineKind, FunctionRef),
 }
 
 /// GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY [ ( options ) ]
@@ -777,6 +783,109 @@ pub struct TypeName {
     pub scale: Option<i32>,
     /// location of the type name (typenameType() reports there)
     pub loc: Loc,
+}
+
+/// CreateFunctionStmt
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateFunctionStmt {
+    pub procedure: bool,
+    pub or_replace: bool,
+    pub name: String,
+    pub params: Vec<FunctionParam>,
+    /// RETURNS [SETOF] type
+    pub returns: Option<(TypeName, bool)>,
+    /// RETURNS TABLE (...): its columns are the last parameters
+    pub table: bool,
+    pub options: Vec<(FnOption, Loc)>,
+    /// RETURN ... or BEGIN ATOMIC ... END
+    pub body: Option<crate::functions::Body>,
+    /// where the text of AS starts, and whether quotes in it are doubled;
+    /// None if it is written in another way
+    pub body_at: Option<(usize, bool)>,
+    /// in stored definitions
+    pub comment: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionParam {
+    pub name: String,
+    /// as proargmodes
+    pub mode: char,
+    pub ty: TypeName,
+    pub setof: bool,
+    pub default: Option<Expr>,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FnOption {
+    Language(String),
+    As(String, Option<String>),
+    Window,
+    Volatility(char),
+    Strict(bool),
+    Security(bool),
+    Leakproof(bool),
+    Parallel(String),
+    Cost(f64),
+    Rows(f64),
+    Support,
+    /// SET name TO value; None: FROM CURRENT
+    Set(String, Option<String>),
+    /// RESET name, or RESET ALL
+    Reset(Option<String>),
+}
+
+impl FnOption {
+    /// DefElem.defname
+    pub fn name(&self) -> &'static str {
+        match self {
+            FnOption::Language(_) => "language",
+            FnOption::As(..) => "as",
+            FnOption::Window => "window",
+            FnOption::Volatility(_) => "volatility",
+            FnOption::Strict(_) => "strict",
+            FnOption::Security(_) => "security",
+            FnOption::Leakproof(_) => "leakproof",
+            FnOption::Parallel(_) => "parallel",
+            FnOption::Cost(_) => "cost",
+            FnOption::Rows(_) => "rows",
+            FnOption::Support => "support",
+            FnOption::Set(..) | FnOption::Reset(_) => "set",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RoutineKind {
+    Function,
+    Procedure,
+    Routine,
+}
+
+impl RoutineKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            RoutineKind::Function => "function",
+            RoutineKind::Procedure => "procedure",
+            RoutineKind::Routine => "routine",
+        }
+    }
+}
+
+/// ObjectWithArgs: name[(argtypes)], with the mode of each argument
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionRef {
+    pub name: String,
+    pub args: Option<Vec<(char, TypeName)>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterFunctionAction {
+    Options(Vec<(FnOption, Loc)>),
+    Rename(String),
+    Owner(String),
+    Schema(String),
 }
 
 /// ALTER TABLE name action, ...
@@ -979,6 +1088,7 @@ impl Expr {
             }
             Expr::Default => "DEFAULT".into(),
             Expr::Variadic(e) => format!("VARIADIC {}", e.to_sql()),
+            Expr::NamedArg { name, arg, .. } => format!("{} => {}", crate::pgcat::quote_identifier(name), arg.to_sql()),
             Expr::Over { func, window, ignore_nulls } => {
                 let mut s = func.to_sql();
                 match ignore_nulls {
@@ -1076,6 +1186,8 @@ pub enum Expr {
     /// a function call; `sql_syntax`: written by the grammar for SQL
     /// syntax such as SUBSTRING(... FROM ...) (COERCE_SQL_SYNTAX);
     /// `loc`: the function name
+/// name => value, in the arguments of a call (NamedArgExpr)
+    NamedArg { name: String, arg: Box<Expr>, loc: Loc },
     Func { name: String, args: Vec<Expr>, star: bool, distinct: bool, filter: Option<Box<Expr>>, order_by: Vec<OrderItem>, sql_syntax: bool, loc: Loc },
     /// VARIADIC arg: the last argument of a call, passed as the variadic
     /// array itself
@@ -1116,6 +1228,7 @@ impl Expr {
             | Expr::Cast { expr, .. }
             | Expr::Collate { expr, .. }
             | Expr::InSubquery { expr, .. }
+            | Expr::NamedArg { arg: expr, .. }
             | Expr::Variadic(expr) => f(expr),
             Expr::AnyAllSubquery { left, .. } => f(left),
             Expr::Between { expr, low, high, .. } => {
@@ -1196,6 +1309,7 @@ impl Expr {
             | Expr::Cast { expr, loc, .. }
             | Expr::Collate { expr, loc, .. } => leftmost(loc.get(), expr.location()),
             Expr::Func { args, loc, .. } => args.iter().fold(loc.get(), |acc, a| leftmost(acc, a.location())),
+            Expr::NamedArg { loc, .. } => loc.get(),
             Expr::Variadic(e) | Expr::Subscript { expr: e, .. } => e.location(),
             Expr::Over { func, .. } => func.location(),
             Expr::ScalarSubquery(_, l) | Expr::ArraySubquery(_, l) | Expr::Exists { loc: l, .. } => l.get(),

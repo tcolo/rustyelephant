@@ -48,6 +48,18 @@ pub trait ParseState {
     fn srf_as_funcexpr(&self) -> bool {
         false
     }
+    /// may the call at hand return a set?
+    fn set_allowed(&mut self, _e: &Expr) -> bool {
+        self.srf_as_funcexpr()
+    }
+    /// only for deparsing: calls stay without their default arguments
+    fn deparsing(&self) -> bool {
+        true
+    }
+    /// is this the call that CALL runs?
+    fn is_call(&self, _e: &Expr) -> bool {
+        false
+    }
     /// parse analysis of a sublink's subquery, one query level down
     fn subquery(&mut self, s: &ast::SelectStmt) -> PgResult<crate::plan::Query>;
     /// transformAggregateCall(): may an aggregate appear here? (the error
@@ -245,6 +257,25 @@ fn apply_relabel_type(mut n: Node, ty: u32, typmod: i32, format: CoercionForm) -
         other if expr_type(&other) == ty && expr_typmod(&other) == typmod => other,
         other => Node::RelabelType { arg: Box::new(other), ty, typmod, format },
     }
+}
+
+/// The arguments of a call, and the names of the last ones
+pub fn split_named(args: &[Expr]) -> (Vec<&Expr>, Vec<String>) {
+    let mut names = Vec::new();
+    let args = args
+        .iter()
+        .map(|a| {
+            let a = if let Expr::Variadic(x) = a { &**x } else { a };
+            match a {
+                Expr::NamedArg { name, arg, .. } => {
+                    names.push(name.clone());
+                    &**arg
+                }
+                a => a,
+            }
+        })
+        .collect();
+    (args, names)
 }
 
 impl Transformer<'_> {
@@ -1228,44 +1259,94 @@ impl Transformer<'_> {
         self.parse_func_or_column(e, qualified, args, sql_syntax)
     }
 
+    /// reorder_function_arguments() and add_function_defaults(): the
+    /// arguments in the function's order, with the defaults of a user's
+    /// function, and with those of a built-in one if arguments have names
+    fn default_arguments(&mut self, mut fargs: Vec<Node>, mut m: pgcat::parse_func::FuncMatch) -> PgResult<(Vec<Node>, pgcat::parse_func::FuncMatch)> {
+        let user = m.proc.oid >= pgcat::FIRST_NORMAL_OID;
+        let (n, total) = (fargs.len(), m.proc.args.len());
+        if m.argnumbers.is_none() && !(user && n < total) {
+            return Ok((fargs, m));
+        }
+        if m.argnumbers.is_none() && self.ps.deparsing() {
+            m.true_typeids.truncate(n);
+            return Ok((fargs, m));
+        }
+        let numbers = m.argnumbers.take().unwrap_or_else(|| (0..total).collect());
+        for &k in &numbers[n..] {
+            // counted from the end: the last arguments have the defaults
+            let back = total - k;
+            fargs.push(if user {
+                let d = pgcat::proc_defaults(m.proc.oid);
+                let e = d.len().checked_sub(back).map(|i| d[i].clone()).ok_or_else(|| PgError::new(code::INTERNAL_ERROR, "not enough default arguments"))?;
+                let node = self.transform_expr(&e)?;
+                let from = expr_type(&node);
+                // coerced when the function was created
+                self.coerce_to_target_type(node, from, m.proc.args[k], -1, CoercionContext::Assignment, CoercionForm::ImplicitCast)?
+                    .ok_or_else(|| PgError::new(code::INTERNAL_ERROR, "a default argument has the wrong type"))?
+            } else {
+                let value = m.proc.defaults.len().checked_sub(back).and_then(|i| m.proc.defaults[i]);
+                Node::Const { ty: UNKNOWNOID, typmod: -1, value: value.map_or(Datum::Null, |s| Datum::Text(s.into())) }
+            });
+        }
+        let mut order: Vec<(usize, Node)> = numbers.into_iter().zip(fargs).collect();
+        order.sort_by_key(|x| x.0);
+        m.true_typeids = m.proc.args.to_vec();
+        Ok((order.into_iter().map(|x| x.1).collect(), m))
+    }
+
     /// ParseFuncOrColumn() for plain function calls
     fn parse_func_or_column(&mut self, e: &Expr, qualified: &str, args: &[Expr], sql_syntax: bool) -> PgResult<Node> {
-        use pgcat::parse_func::{FuncDetail, func_get_detail, func_lookup_error};
+        use pgcat::parse_func::{FuncDetail, func_get_detail_named, routine_lookup_error};
         let func_variadic = matches!(args.last(), Some(Expr::Variadic(_)));
+        let (args, argnames) = split_named(args);
+        let args = &args[..];
         let mut fargs = Vec::new();
         for a in args {
-            let a = if let Expr::Variadic(x) = a { &**x } else { a };
             fargs.push(self.transform_expr(a)?);
         }
         let actual: Vec<u32> = fargs.iter().map(expr_type).collect();
         let unknown_const = fargs.len() == 1 && matches!(fargs[0], Node::Const { ty: UNKNOWNOID, .. });
-        let m = match func_get_detail(qualified, &actual, unknown_const, !func_variadic, true)? {
+        let m = match func_get_detail_named(qualified, &actual, &argnames, unknown_const, !func_variadic, true)? {
             FuncDetail::Coercion { target } => {
                 let a = fargs.pop().unwrap();
                 return self.coerce_type(a, actual[0], target, -1, CoercionContext::Explicit, CoercionForm::ExplicitCall);
             }
             FuncDetail::Found(m) => m,
-            d => return Err(func_lookup_error(qualified, &actual, &d)),
+            d => return Err(routine_lookup_error(if self.ps.is_call(e) { "procedure" } else { "function" }, qualified, &actual, &argnames, &d)),
         };
+        if self.ps.is_call(e) && m.proc.kind != 'p' {
+            return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("{} is not a procedure", pgcat::parse_func::func_signature_string(qualified, &actual)))
+                .with_hint("To call a function, use SELECT."));
+        }
+        if m.proc.kind == 'p' && !self.ps.is_call(e) {
+            return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("{} is a procedure", pgcat::parse_func::func_signature_string(qualified, &actual)))
+                .with_hint("To call a procedure, use CALL."));
+        }
+        if !matches!(m.proc.kind, 'f' | 'p') && !argnames.is_empty() {
+            return pg_err!(code::FEATURE_NOT_SUPPORTED, "named arguments of {qualified} are not implemented yet");
+        }
+        if m.proc.retset && m.proc.oid >= pgcat::FIRST_NORMAL_OID && !self.ps.set_allowed(e) {
+            return pg_err!(code::FEATURE_NOT_SUPPORTED, "set-returning functions inside other expressions are not implemented yet");
+        }
+        let (fargs, m) = self.default_arguments(fargs, m)?;
+        let actual: Vec<u32> = fargs.iter().map(expr_type).collect();
         // aggregates, window functions and set-returning functions are
         // still the binder's
-        if m.proc.kind != 'f' || (m.proc.retset && !self.ps.srf_as_funcexpr()) {
+        if !matches!(m.proc.kind, 'f' | 'p') || (m.proc.retset && !self.ps.srf_as_funcexpr() && m.proc.oid < pgcat::FIRST_NORMAL_OID) {
             return self.ps.fallback(e);
         }
         // a VARIADIC "any" argument must be an array
         if func_variadic && m.proc.variadic == pgcat::ANYOID && pgcat::get_element_type(*actual.last().unwrap()) == 0 {
-            let loc = match args.last() {
-                Some(Expr::Variadic(x)) => x.location(),
-                _ => None,
-            };
+            let loc = args.last().and_then(|a| a.location());
             return Err(crate::analyze::errpos(PgError::new(code::DATATYPE_MISMATCH, "VARIADIC argument must be an array"), loc));
         }
         let mut declared = m.true_typeids.clone();
-        let ret = pgcat::parse_coerce::enforce_generic_type_consistency(&actual, &mut declared, m.proc.ret, true)?;
+        let ret = pgcat::parse_coerce::enforce_generic_type_consistency(&actual, &mut declared, m.proc.ret, m.proc.oid < pgcat::FIRST_NORMAL_OID)?;
         // only unknown literals for anyelement (to_json('x')): no type to use
         const ANYELEMENTOID: u32 = 2283;
         if m.true_typeids.contains(&ANYELEMENTOID)
-            && !pgcat::parse_coerce::is_polymorphic_type(m.proc.ret)
+            && (m.proc.oid >= pgcat::FIRST_NORMAL_OID || !pgcat::parse_coerce::is_polymorphic_type(m.proc.ret))
             && m.true_typeids.iter().zip(&actual).all(|(d, a)| *d != ANYELEMENTOID || *a == UNKNOWNOID)
         {
             return pg_err!(code::DATATYPE_MISMATCH, "could not determine polymorphic type because input has type unknown");
@@ -1277,10 +1358,7 @@ impl Transformer<'_> {
         }
         let lits: Vec<Option<usize>> = args
             .iter()
-            .map(|a| {
-                let a = if let Expr::Variadic(x) = a { &**x } else { a };
-                if matches!(a, Expr::Literal(Literal::String(_), _)) { a.location() } else { None }
-            })
+            .map(|a| if matches!(a, Expr::Literal(Literal::String(_), _)) { a.location() } else { None })
             .collect();
         let mut fargs = self.make_fn_arguments(fargs, &actual, &declared, &lits)?;
         let mut variadic = func_variadic;

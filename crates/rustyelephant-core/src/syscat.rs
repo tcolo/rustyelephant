@@ -507,6 +507,7 @@ fn base_types() -> &'static [TypeRow] {
             r(D::TimestampTz(None), 8, true, 'D', true, 'd'),
             r(D::Interval, 16, false, 'T', true, 'd'),
             r(D::Numeric(None), -1, false, 'N', false, 'i'),
+            r(D::Reg(RegKind::Procedure), 4, true, 'N', false, 'i'),
             r(D::Reg(RegKind::Class), 4, true, 'N', false, 'i'),
             r(D::Reg(RegKind::Type), 4, true, 'N', false, 'i'),
             r(D::Reg(RegKind::Namespace), 4, true, 'N', false, 'i'),
@@ -705,14 +706,15 @@ pub fn reg_name(cat: &Catalog, sess: &SessionInfo, kind: RegKind, oid: u32) -> O
                 format!("information_schema.{}", quote_ident(&n))
             }
         }),
-        RegKind::Type => type_by_oid(oid).map(|_| format_type(oid, None)),
+        RegKind::Type => (type_by_oid(oid).is_some() || crate::pgcat::type_row(oid).is_some()).then(|| format_type(oid, None)),
         RegKind::Namespace => namespaces().iter().find(|n| n.0 == oid).map(|n| n.1.to_string()),
         RegKind::Role => match oid {
             ROLE_OID => Some(quote_ident(&sess.user)),
             ROLE_DATABASE_OWNER => Some("pg_database_owner".into()),
             _ => None,
         },
-        RegKind::Proc => None,
+        RegKind::Proc => crate::functions::regproc_name(cat, oid),
+        RegKind::Procedure => crate::functions::regprocedure_name(cat, oid),
     }
 }
 
@@ -779,7 +781,8 @@ pub fn reg_in(cat: &Catalog, sess: &SessionInfo, kind: RegKind, s: &str) -> PgRe
             let n = ident_from_text(st);
             if n == sess.user { Ok(ROLE_OID) } else { pg_err!(code::UNDEFINED_OBJECT, "role \"{n}\" does not exist") }
         }
-        RegKind::Proc => pg_err!(code::UNDEFINED_FUNCTION, "function \"{st}\" does not exist"),
+        RegKind::Proc => crate::functions::regproc_in(cat, st, false),
+        RegKind::Procedure => crate::functions::regproc_in(cat, st, true),
     }
 }
 
@@ -901,7 +904,7 @@ fn view_default_expr(v: &crate::catalog::View, attnum: usize, pretty: bool, visi
     v.defaults.get(name).map(|e| deparse_default(e, ty, pretty, visible))
 }
 
-fn deparse_default(e: &ast::Expr, ty: &DataType, pretty: bool, visible: bool) -> String {
+pub(crate) fn deparse_default(e: &ast::Expr, ty: &DataType, pretty: bool, visible: bool) -> String {
     // cookDefault() and pg_get_expr(): the analyzed tree, deparsed
     if let Ok(node) = crate::parse_expr::cook_default_in(e, ty, visible) {
         return crate::ruleutils::deparse_expression(&node, crate::ruleutils::pretty_flags(pretty), false);
@@ -1327,6 +1330,11 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     }
                 }
             }
+            for f in cat.functions.values() {
+                if let Some(c) = &f.comment {
+                    d(f.oid, 1255, 0, c);
+                }
+            }
             for v in cat.views.values() {
                 use crate::catalog::CommentTarget as T;
                 for (k, text) in &v.comments {
@@ -1402,6 +1410,45 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         if crate::views::query_uses_column(&v.query, c) {
                             dep(2618, r, 1259, oid, i as i64 + 1, "n");
                         }
+                    }
+                }
+            }
+            // functions: in their schema, with the row type they return and
+            // what a SQL-standard body uses
+            for f in cat.functions.values() {
+                dep(1255, f.oid, 2615, NS_PUBLIC, 0, "n");
+                if let Some(oid) = f.ret.rel.as_ref().and_then(|r| cat.tables.get(r).map(|t| t.oid).or_else(|| cat.views.get(r).map(|v| v.oid))) {
+                    dep(1255, f.oid, 1259, oid, 0, "n");
+                }
+                for r in crate::functions::body_relations(f) {
+                    if let Some(oid) = cat.tables.get(&r).map(|t| t.oid).or_else(|| cat.views.get(&r).map(|v| v.oid))
+                        && f.ret.rel.as_ref() != Some(&r)
+                    {
+                        dep(1255, f.oid, 1259, oid, 0, "n");
+                    }
+                }
+                for g in crate::functions::body_calls(cat, sess, f) {
+                    if g != f.oid {
+                        dep(1255, f.oid, 1255, g, 0, "n");
+                    }
+                }
+            }
+            for v in cat.views.values() {
+                for g in crate::functions::view_calls(cat, sess, v) {
+                    dep(2618, rule_oid(v.oid), 1255, g, 0, "n");
+                }
+            }
+            for tb in cat.tables.values() {
+                for (i, c) in tb.columns.iter().enumerate() {
+                    if let Some(d) = &c.default {
+                        for g in crate::functions::default_calls(cat, sess, d, &c.ty) {
+                            dep(2604, attrdef_oid(tb, i + 1), 1255, g, 0, "n");
+                        }
+                    }
+                }
+                for (k, c) in tb.checks.iter().enumerate() {
+                    for g in crate::functions::check_calls(cat, sess, tb, &c.expr) {
+                        dep(2606, check_oid(tb, k), 1255, g, 0, "n");
                     }
                 }
             }
@@ -1952,6 +1999,56 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 ]);
             }
         }
+        // the user's functions only: the built-in ones are not listed
+        (PC, "pg_proc") => {
+            for f in cat.functions.values() {
+                let all_in = f.params.iter().all(|p| p.mode == 'i');
+                let oids = |v: Vec<u32>| ArrayVal::new(v.into_iter().map(o).collect(), &DataType::Oid);
+                let texts = |v: Vec<String>| ArrayVal::new(v.into_iter().map(t).collect(), &DataType::Text);
+                let defaults: Vec<String> = f.params.iter().filter_map(|p| p.default.as_ref().map(|d| d.to_sql())).collect();
+                push(vec![
+                    ("oid", o(f.oid)),
+                    ("proname", t(&f.name)),
+                    ("pronamespace", o(NS_PUBLIC)),
+                    ("proowner", o(ROLE_OID)),
+                    ("prolang", o(14)),
+                    ("procost", Datum::Float4(f.cost as f32)),
+                    ("prorows", Datum::Float4(f.rows as f32)),
+                    ("provariadic", o(f.params.iter().find(|p| p.mode == 'v').map_or(0, |p| match p.ty.oid {
+                        crate::pgcat::ANYARRAYOID => crate::pgcat::ANYELEMENTOID,
+                        crate::pgcat::ANYCOMPATIBLEARRAYOID => crate::pgcat::ANYCOMPATIBLEOID,
+                        crate::pgcat::ANYOID => crate::pgcat::ANYOID,
+                        x => crate::pgcat::get_element_type(x),
+                    }))),
+                    ("prokind", t(if f.procedure { "p" } else { "f" })),
+                    ("prosecdef", b(f.secdef)),
+                    ("proleakproof", b(f.leakproof)),
+                    ("proisstrict", b(f.strict)),
+                    ("proretset", b(f.retset)),
+                    ("provolatile", t(f.volatile.to_string())),
+                    ("proparallel", t(f.parallel.to_string())),
+                    ("pronargs", i2(f.inputs().count() as i64)),
+                    ("pronargdefaults", i2(defaults.len() as i64)),
+                    ("prorettype", o(f.ret.oid)),
+                    ("proargtypes", oidvec(f.input_types())),
+                    ("proallargtypes", if all_in { Datum::Null } else { oids(f.params.iter().map(|p| p.ty.oid).collect()) }),
+                    ("proargmodes", if all_in { Datum::Null } else { ArrayVal::new(f.params.iter().map(|p| t(p.mode.to_string())).collect(), &DataType::QChar) }),
+                    ("proargnames", if f.params.iter().all(|p| p.name.is_empty()) { Datum::Null } else { texts(f.params.iter().map(|p| p.name.clone()).collect()) }),
+                    ("proargdefaults", if defaults.is_empty() { Datum::Null } else { t(defaults.join(", ")) }),
+                    ("prosrc", t(match &f.body {
+                        crate::functions::Body::Text(s) => s.clone(),
+                        _ => String::new(),
+                    })),
+                    ("prosqlbody", crate::functions::sqlbody(cat, sess, f).map_or(Datum::Null, t)),
+                    ("proconfig", if f.config.is_empty() { Datum::Null } else { texts(f.config.iter().map(|(n, v)| format!("{n}={v}")).collect()) }),
+                ]);
+            }
+        }
+        (PC, "pg_language") => {
+            for (oid, name, trusted, validator) in [(12, "internal", false, 2246), (13, "c", false, 2247), (14, "sql", true, 2248)] {
+                push(vec![("oid", o(oid)), ("lanname", t(name)), ("lanowner", o(ROLE_OID)), ("lanpltrusted", b(trusted)), ("lanvalidator", o(validator))]);
+            }
+        }
         // empty in this server: no comments, policies, publications,
         // inheritance, triggers, rules, functions, extensions, ...
         _ => {}
@@ -2070,6 +2167,8 @@ pub enum CatFunc {
     GetViewDef { by_name: bool },
     /// pg_get_ruledef(oid [, pretty]): a view's _RETURN rule (make_ruledef)
     GetRuleDef,
+    /// pg_get_functiondef() and its relatives, by prosrc
+    FunctionInfo(&'static str),
     GetSerialSequence,
     EncodingToChar,
     /// col_description, obj_description, shobj_description: no comments here
@@ -2182,6 +2281,13 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                     None => t(""),
                 },
             }
+        }
+        F::FunctionInfo(what) => {
+            if args.iter().any(Datum::is_null) {
+                return Ok(Datum::Null);
+            }
+            let n = args.get(1).and_then(|d| d.as_i64()).unwrap_or(0);
+            crate::functions::describe(cat, sess, what, oid_arg(0), n)?.map_or(Datum::Null, t)
         }
         F::GetViewDef { by_name } => {
             let v = if by_name {
@@ -2456,6 +2562,8 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Srf {
+    /// a user's function: the only argument is the call
+    User,
     GenerateSeries,
     GenerateSeriesTs,
     Unnest,
@@ -2534,7 +2642,7 @@ pub fn srf_rows(f: Srf, args: &[Datum], ty: &DataType) -> PgResult<Vec<Datum>> {
     }
     let mut out = Vec::new();
     match f {
-        Srf::PgGetSequenceData | Srf::Json(_) => unreachable!("evaluated by the executor"),
+        Srf::PgGetSequenceData | Srf::Json(_) | Srf::User => unreachable!("evaluated by the executor"),
         Srf::PgOptionsToTable => {
             if let Datum::Array(a) = &args[0] {
                 for d in &a.items {

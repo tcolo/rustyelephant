@@ -155,6 +155,12 @@ impl RiState {
         *self = RiState::default();
     }
 
+    /// The state for a statement of a function, with the same modes; what
+    /// it defers is added to this one afterwards
+    pub fn nested(&self) -> RiState {
+        RiState { all: self.all, named: self.named.clone(), ..Default::default() }
+    }
+
     fn is_deferred(&self, fk: &ForeignKey) -> bool {
         if !fk.deferrable {
             return false;
@@ -203,7 +209,7 @@ pub enum Event {
 
 pub struct RiCtx<'a> {
     storage: &'a Storage,
-    txn: &'a mut Txn,
+    txn: &'a Txn,
     cat: &'a Catalog,
     info: &'a crate::analyze::SessionInfo,
     state: &'a mut RiState,
@@ -211,7 +217,7 @@ pub struct RiCtx<'a> {
 }
 
 impl<'a> RiCtx<'a> {
-    pub fn new(storage: &'a Storage, txn: &'a mut Txn, cat: &'a Catalog, info: &'a crate::analyze::SessionInfo, state: &'a mut RiState) -> Self {
+    pub fn new(storage: &'a Storage, txn: &'a Txn, cat: &'a Catalog, info: &'a crate::analyze::SessionInfo, state: &'a mut RiState) -> Self {
         RiCtx { storage, txn, cat, info, state, immediate: Vec::new() }
     }
 }
@@ -225,9 +231,12 @@ pub fn after_statement(ctx: &mut RiCtx, t: &Table, events: Vec<Event>) -> PgResu
         c.push((t.name.clone(), events));
         return Ok(());
     }
-    process(ctx, t, &events)?;
-    let pend = std::mem::take(&mut ctx.immediate);
-    evaluate(ctx.storage, ctx.txn, ctx.cat, &pend)
+    let (storage, txn) = (ctx.storage, ctx.txn);
+    storage.with_changes(txn, || {
+        process(ctx, t, &events)?;
+        let pend = std::mem::take(&mut ctx.immediate);
+        evaluate(storage, txn, ctx.cat, &pend)
+    })
 }
 
 /// The referenced columns of a foreign key, in the referenced table
@@ -413,7 +422,7 @@ fn process(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
                         }
                         _ => {
                             for &cc in &set_cols {
-                                new[cc] = crate::engine::eval_default(ctx.cat, c, cc, ctx.info)?;
+                                new[cc] = crate::engine::eval_default(&crate::engine::TxnRows::new(ctx.storage, ctx.txn, ctx.cat), ctx.cat, c, cc, ctx.info)?;
                             }
                         }
                     }
@@ -483,7 +492,7 @@ fn sql_context(mut e: PgError, sql: &str) -> PgError {
 fn apply_update(ctx: &mut RiCtx, t: &Table, changes: Vec<(Vec<Datum>, Row, Row)>) -> PgResult<Vec<(Row, Row)>> {
     let checks = compile_checks(ctx.cat, ctx.info, t)?;
     {
-        let rows = crate::exec::NoRows;
+        let rows = crate::engine::TxnRows::new(ctx.storage, ctx.txn, ctx.cat);
         let ectx = ExecCtx::new(ctx.cat, &rows, &[], ctx.info);
         for (_, _, new) in &changes {
             crate::engine::check_not_null(t, new)?;
@@ -553,7 +562,7 @@ impl KeySets<'_> {
 /// Run queued checks; the first violation is the error. A referenced key
 /// that is found is locked until the transaction ends. The error can ask
 /// the caller to wait (WAIT_SQLSTATE) and run the checks again.
-pub fn evaluate(storage: &Storage, txn: &mut Txn, cat: &Catalog, pend: &[Pending]) -> PgResult<()> {
+pub fn evaluate(storage: &Storage, txn: &Txn, cat: &Catalog, pend: &[Pending]) -> PgResult<()> {
     if pend.is_empty() {
         return Ok(());
     }

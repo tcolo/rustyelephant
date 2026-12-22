@@ -18,6 +18,7 @@ pub mod exec;
 pub mod explain;
 pub mod fmgr;
 pub mod funcs;
+pub mod functions;
 pub mod scan;
 pub mod sequence;
 pub mod interrupt;

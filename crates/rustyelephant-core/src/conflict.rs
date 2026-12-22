@@ -336,7 +336,7 @@ impl<'a> Decider<'a> {
     }
 
     /// ExecCheckIndexConstraints(): the first row in the way
-    fn find(&self, txn: &mut Txn, row: &Row) -> PgResult<Option<Hit>> {
+    fn find(&self, txn: &Txn, row: &Row) -> PgResult<Option<Hit>> {
         for (n, a) in self.conflict.arbiters.iter().enumerate() {
             let Some(key) = a.key(row) else { continue };
             match self.keys.get(&(n, KeyVec(key.clone()))) {
@@ -364,7 +364,7 @@ impl<'a> Decider<'a> {
     }
 
     /// A row that passed its table's constraints
-    pub(crate) fn row(&mut self, txn: &mut Txn, row: Row) -> PgResult<()> {
+    pub(crate) fn row(&mut self, txn: &Txn, row: Row) -> PgResult<()> {
         let hit = self.find(txn, &row)?;
         let c = self.conflict;
         let t = self.target.table;
@@ -404,7 +404,7 @@ impl<'a> Decider<'a> {
         for (ci, to) in &c.sets {
             new[*ci] = match to {
                 SetTo::Expr(e) => eval(e, &both, &ctx, None)?,
-                SetTo::Default => eval_default(self.cat, t, *ci, self.info)?,
+                SetTo::Default => eval_default(ctx.rows, self.cat, t, *ci, self.info)?,
             };
         }
         check_not_null(t, &new)?;
@@ -419,7 +419,7 @@ impl<'a> Decider<'a> {
 /// The stored row with a key, as of the latest commit. It has to be the
 /// one the snapshot shows (ExecCheckTupleVisible); a running transaction
 /// that holds the key is waited for
-fn stored(storage: &Storage, txn: &mut Txn, t: &Table, a: &Arbiter, key: Vec<Datum>) -> PgResult<Option<Hit>> {
+fn stored(storage: &Storage, txn: &Txn, t: &Table, a: &Arbiter, key: Vec<Datum>) -> PgResult<Option<Hit>> {
     let same = |r: &Row| a.key(r).is_some_and(|k| KeyVec(k) == KeyVec(key.clone()));
     let (tree, n) = match a {
         Arbiter::Primary(_) => (t.oid, 0),

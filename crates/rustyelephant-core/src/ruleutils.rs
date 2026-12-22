@@ -53,6 +53,28 @@ pub fn deparse_query(q: &DQuery, subs: Vec<DQuery>, pretty_flags: u32, result_na
     c.buf
 }
 
+thread_local! {
+    /// the function whose body is being deparsed, and its arguments' names
+    static PARAM_NAMES: std::cell::RefCell<Option<(String, Vec<String>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Deparse with the names of a function's arguments for its parameters
+pub fn with_param_names<T>(func: &str, names: Vec<String>, f: impl FnOnce() -> T) -> T {
+    PARAM_NAMES.with(|p| *p.borrow_mut() = Some((func.to_string(), names)));
+    let r = f();
+    PARAM_NAMES.with(|p| *p.borrow_mut() = None);
+    r
+}
+
+/// A query in the body of a function: columns are always qualified
+/// (print_function_sqlbody)
+pub fn deparse_body_query(q: &mut DQuery, subs: Vec<DQuery>, qualify: bool) -> String {
+    q.varprefix = true;
+    let mut c = Ctx { flags: pretty_flags(false), indent: 1, subs: std::rc::Rc::new(subs), qualify, ..Default::default() };
+    c.query_def(q, false, None);
+    c.buf
+}
+
 #[derive(Default)]
 struct Ctx {
     buf: String,
@@ -206,7 +228,9 @@ fn generate_function_name(funcid: u32, argtypes: &[u32], has_variadic: bool) -> 
     let use_variadic = has_variadic;
     let found = pgcat::parse_func::func_get_detail(p.name, argtypes, false, !use_variadic, true).ok();
     let same = matches!(found, Some(pgcat::parse_func::FuncDetail::Found(ref m)) if m.proc.oid == funcid);
-    let name = if same { quote_identifier(p.name) } else { format!("pg_catalog.{}", quote_identifier(p.name)) };
+    let user = funcid >= pgcat::FIRST_NORMAL_OID;
+    let schema = if user { "public" } else { "pg_catalog" };
+    let name = if same && (!user || pgcat::public_visible()) { quote_identifier(p.name) } else { format!("{schema}.{}", quote_identifier(p.name)) };
     (name, use_variadic)
 }
 
@@ -282,7 +306,19 @@ impl Ctx {
             Node::Const { .. } => self.const_expr(node, 0),
             // get_parameter(); Vars need the range table, which deparsing a
             // column default never has
-            Node::Param { index, .. } => self.buf.push_str(&format!("${}", index + 1)),
+            Node::Param { index, .. } => {
+                let name = PARAM_NAMES.with(|p| {
+                    let p = p.borrow();
+                    let (func, names) = p.as_ref()?;
+                    let n = names.get(*index).filter(|n| !n.is_empty())?;
+                    let tables = self.levels.iter().any(|l| !l.is_empty());
+                    Some(if tables { format!("{}.{}", crate::pgcat::quote_identifier(func), crate::pgcat::quote_identifier(n)) } else { crate::pgcat::quote_identifier(n) })
+                });
+                match name {
+                    Some(n) => self.buf.push_str(&n),
+                    None => self.buf.push_str(&format!("${}", index + 1)),
+                }
+            }
             Node::Var { index, levels_up, .. } if self.explain => {
                 let saved = self.varprefix;
                 self.varprefix |= *levels_up > 0;

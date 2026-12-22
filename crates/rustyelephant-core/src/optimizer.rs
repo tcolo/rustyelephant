@@ -190,6 +190,7 @@ pub fn expr(e: BExpr, cat: &Catalog, s: &Settings) -> BExpr {
         BExpr::Cast { expr: x, from, to, explicit } => BExpr::Cast { expr: r(x), from, to, explicit },
         BExpr::Func { func, args, ty } => BExpr::Func { func, args: args.into_iter().map(|y| expr(y, cat, s)).collect(), ty },
         BExpr::Cat { func, args, ty } => BExpr::Cat { func, args: args.into_iter().map(|y| expr(y, cat, s)).collect(), ty },
+        BExpr::UserFn { call, args } => BExpr::UserFn { call, args: args.into_iter().map(|y| expr(y, cat, s)).collect() },
         BExpr::SrfCall { func, args } => BExpr::SrfCall { func, args: args.into_iter().map(|y| expr(y, cat, s)).collect() },
         BExpr::ArrayCons { items, elem } => BExpr::ArrayCons { items: items.into_iter().map(|y| expr(y, cat, s)).collect(), elem },
         BExpr::Row(items, info) => BExpr::Row(items.into_iter().map(|y| expr(y, cat, s)).collect(), info),
@@ -389,6 +390,7 @@ fn eval_cost(e: &BExpr) -> u32 {
             BExpr::Arith { .. } | BExpr::Neg { .. } | BExpr::Cmp { .. } | BExpr::Concat(..) | BExpr::Like { .. } | BExpr::Regex { .. } | BExpr::IsDistinct { .. } => 2,
             BExpr::Func { func: ScalarFunc::Coalesce, .. } => 0,
             BExpr::Func { .. } | BExpr::Cat { .. } | BExpr::JsonConv { .. } => 2,
+            BExpr::UserFn { call, .. } => (call.func.cost * 2.0) as u32,
             BExpr::Cast { from, to, .. } if (textual(from) && textual(to)) || from.oid() == to.oid() => 0,
             BExpr::Cast { expr, .. } if matches!(**expr, BExpr::Const(_)) => 0,
             BExpr::Cast { from, to, .. } if textual(from) || textual(to) => 4,
@@ -484,7 +486,7 @@ fn has_sublink(e: &BExpr) -> bool {
 fn has_volatile(e: &BExpr) -> bool {
     let mut found = false;
     e.transform(&mut |x| {
-        found |= matches!(x, BExpr::Func { func, .. } if volatile(*func)) || matches!(x, BExpr::Cat { .. });
+        found |= matches!(x, BExpr::Func { func, .. } if volatile(*func)) || matches!(x, BExpr::Cat { .. }) || matches!(x, BExpr::UserFn { call, .. } if call.func.volatile == 'v');
         None
     });
     found
@@ -558,6 +560,7 @@ fn is_const(e: &BExpr) -> bool {
         BExpr::Arith { left, right, .. } | BExpr::Concat(left, right) => is_const(left) && is_const(right),
         BExpr::Neg { expr, .. } | BExpr::Cast { expr, .. } => is_const(expr),
         BExpr::Func { func, args, .. } => !volatile(*func) && args.iter().all(is_const),
+        BExpr::UserFn { call, args } => call.func.volatile != 'v' && !call.func.retset && args.iter().all(is_const),
         BExpr::Case { whens, else_expr } => {
             whens.iter().all(|(a, b)| is_const(a) && is_const(b)) && else_expr.as_ref().is_none_or(|x| is_const(x))
         }

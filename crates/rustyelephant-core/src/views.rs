@@ -53,7 +53,7 @@ fn view_sql(v: &View) -> String {
 
 /// Write a view's catalog row, which must read back as the same view: a
 /// row that does not would lose it
-fn store(storage: &Storage, txn: &mut Txn, v: &View) -> PgResult<()> {
+fn store(storage: &Storage, txn: &Txn, v: &View) -> PgResult<()> {
     let sql = view_sql(v);
     let back = load(&v.name, v.oid, &sql).map_err(|e| PgError::new(code::FEATURE_NOT_SUPPORTED, format!("the definition of view \"{}\" cannot be stored: {}", v.name, e.message)))?;
     if back.columns != v.columns || back.query_sql != v.query_sql || back.check_option != v.check_option || back.defaults.len() != v.defaults.len() {
@@ -289,7 +289,7 @@ fn query_columns(cat: &Catalog, info: &SessionInfo, q: &SelectStmt) -> PgResult<
     Ok(bq.columns.into_iter().map(|c| (c.name, if c.ty == DataType::Unknown { DataType::Text } else { c.ty })).collect())
 }
 
-fn delete_row(storage: &Storage, txn: &mut Txn, name: &str) -> PgResult<()> {
+pub(crate) fn delete_row(storage: &Storage, txn: &Txn, name: &str) -> PgResult<()> {
     storage.write(txn, CATALOG_TREE, vec![Datum::Text(name.to_string())], WriteMode::Delete, None)?;
     Ok(())
 }
@@ -334,7 +334,7 @@ fn expand_stars(cat: &Catalog, info: &SessionInfo, c: &CreateViewStmt) -> PgResu
 }
 
 /// DefineView()
-pub fn create_view(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, c: &CreateViewStmt) -> PgResult<ExecResult> {
+pub fn create_view(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, c: &CreateViewStmt) -> PgResult<ExecResult> {
     if c.query.into.is_some() {
         return pg_err!(code::FEATURE_NOT_SUPPORTED, "views must not contain SELECT INTO");
     }
@@ -396,7 +396,7 @@ pub fn create_view(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &Sessi
 }
 
 /// Replace a view's stored definition
-pub fn write_view(storage: &Storage, txn: &mut Txn, v: &View) -> PgResult<()> {
+pub fn write_view(storage: &Storage, txn: &Txn, v: &View) -> PgResult<()> {
     delete_row(storage, txn, &v.name)?;
     store(storage, txn, v)
 }
@@ -410,7 +410,7 @@ fn dependency_error(what: &str, verb: &str, deps: &[(String, String)]) -> PgErro
 }
 
 /// DROP VIEW
-pub fn drop_views(storage: &Storage, txn: &mut Txn, cat: &Catalog, names: &[String], if_exists: bool, cascade: bool) -> PgResult<ExecResult> {
+pub fn drop_views(storage: &Storage, txn: &Txn, cat: &Catalog, names: &[String], if_exists: bool, cascade: bool) -> PgResult<ExecResult> {
     let mut notices = Vec::new();
     let mut found = Vec::new();
     for n in names {
@@ -457,7 +457,7 @@ pub fn drop_views(storage: &Storage, txn: &mut Txn, cat: &Catalog, names: &[Stri
 
 /// Views that block dropping `rel` (DROP TABLE); with CASCADE they are
 /// dropped and named in a notice
-pub fn drop_dependents(storage: &Storage, txn: &mut Txn, cat: &Catalog, rels: &[String], cascade: bool, notices: &mut Vec<(&'static str, String)>) -> PgResult<()> {
+pub fn drop_dependents(storage: &Storage, txn: &Txn, cat: &Catalog, rels: &[String], cascade: bool, notices: &mut Vec<(&'static str, String)>) -> PgResult<()> {
     let mut all: Vec<String> = Vec::new();
     for r in rels {
         let deep: Vec<String> = dependent_views_deep(cat, r);
@@ -485,7 +485,7 @@ pub fn drop_dependents(storage: &Storage, txn: &mut Txn, cat: &Catalog, rels: &[
 }
 
 /// ALTER TABLE on a view: RENAME TO, RENAME COLUMN, OWNER TO
-pub fn alter_view(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, v: &View, actions: &[crate::ast::AlterAction], as_view: bool) -> PgResult<ExecResult> {
+pub fn alter_view(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, v: &View, actions: &[crate::ast::AlterAction], as_view: bool) -> PgResult<ExecResult> {
     use crate::ast::AlterAction as A;
     let mut nv = v.clone();
     for a in actions {

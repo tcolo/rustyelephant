@@ -190,6 +190,29 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 
 A whole row (`RETURNING old`) in which every column is NULL is shown as NULL, not as `(,)`.
 
+## Functions and procedures
+
+`CREATE [OR REPLACE] FUNCTION` and `PROCEDURE` in `LANGUAGE sql`, with `CALL`, `ALTER`, `DROP` and `COMMENT ON` for both.
+
+- **Arguments:** names, `DEFAULT`, `OUT`, `INOUT` and `VARIADIC`, overloading, and the polymorphic types (`anyelement`, `anyarray`, `anycompatible`, ...). Calls can name arguments (`f(a => 1)`), also those of built-in functions.
+- **Results:** one value, `SETOF`, `RETURNS TABLE (...)`, `OUT` columns, `record` with a column definition list, and the rows of a table (`SETOF customers`). Functions work in expressions, in the select list, in FROM (also LATERAL and `WITH ORDINALITY`), in views, defaults and CHECK constraints.
+- **Bodies:** `AS '...'` with any number of SELECT, INSERT, UPDATE, DELETE, MERGE and CALL statements, `RETURN expression`, and `BEGIN ATOMIC ... END`. They are checked when the function is created (unless `check_function_bodies` is off), with the error's position in the CREATE statement.
+- **What a body sees:** the statements of a `VOLATILE` function see everything the transaction has done so far, those of `STABLE` and `IMMUTABLE` functions what the calling query sees; those cannot change data. The calling query does not see what its functions change, and fails if it would change a row that one of them has changed.
+- **Speed:** a function that is one simple expression is inlined into the query, so it can use indexes. An immutable function of constants is evaluated once, in planning. Others analyze their body once per statement.
+- **Catalogs:** `pg_proc`, `pg_language`, `regproc` and `regprocedure`, `pg_get_functiondef` and its relatives, `\df` and `\sf`. `pg_dump` dumps functions and orders them by what they need. DROP reports what depends on a function, and CASCADE drops the views and functions among it.
+
+Differences and limits:
+
+- **Languages:** only `sql`. PL/pgSQL, C, triggers, aggregates and window functions of your own are not implemented yet.
+- **Rows of tables** can be returned, but are not argument types yet, and the result column is described as `record`. `(f(x)).column` is not parsed yet.
+- **In a body:** no CREATE, DROP, COPY or other utility statements yet.
+- **`SETOF` functions** in the select list must be the whole expression. In FROM they are always run as functions; PostgreSQL inlines simple ones, which shows in EXPLAIN.
+- **`BEGIN ATOMIC`** bodies are shown and dumped as written where they change data, not deparsed. Such a dump needs `search_path` to contain `public`.
+- **`SET name TO value`** of a function changes what `current_setting()` gives in it, and the planner's settings, but not the time zone or the date and number formats.
+- **`SECURITY DEFINER`** is stored, and has no effect: there is one role.
+- **READ COMMITTED:** all statements of a function use the snapshot of the statement that calls it.
+- `pg_proc` lists your functions, not the built-in ones.
+
 ## INSERT ... ON CONFLICT
 
 - **Actions:** `DO NOTHING`, `DO UPDATE SET ... [WHERE ...]` and PostgreSQL 19's `DO SELECT [WHERE ...]`, all with RETURNING. `excluded` is the row proposed for insertion; `INSERT INTO t AS alias` names the target.
@@ -322,7 +345,7 @@ psql's describe commands (`\d`, `\d table`, `\d index`, `\d sequence`, `\dt`,
 PostgreSQL 19. Drivers and ORMs can introspect the database the same way.
 
 - **Catalog relations:** about 45 relations and views under `pg_catalog`, with PostgreSQL 19's column names, types and oids (the column lists were taken from a PostgreSQL 19 server's `pg_attribute`; `xid`, `aclitem[]`, `anyarray` and information_schema's domains map to the nearest types rustyelephant has). They include pg_class, pg_attribute, pg_type, pg_namespace, pg_index, pg_constraint, pg_attrdef, pg_am, pg_collation, pg_database, pg_roles, pg_depend, pg_sequence, pg_tables, pg_indexes and pg_sequences. `information_schema` has `tables`, `columns`, `schemata`, `table_constraints`, `key_column_usage`, `sequences` and `views`.
-- **How they're built:** rustyelephant stores only the CREATE statements, in catalog tree 1. These relations are computed from that catalog under the statement's snapshot. Objects the engine keeps implicitly get derived oids: the primary-key index (the table tree itself), constraints and column defaults. Sequences have oids of their own. Relations with nothing to show (policies, publications, inheritance, triggers, functions, comments) are present and empty.
+- **How they're built:** rustyelephant stores only the CREATE statements, in catalog tree 1. These relations are computed from that catalog under the statement's snapshot. Objects the engine keeps implicitly get derived oids: the primary-key index (the table tree itself), constraints and column defaults. Sequences have oids of their own. Relations with nothing to show (policies, publications, inheritance, triggers) are present and empty.
 - **Name resolution:** `pg_catalog` is searched before `public`, as in PostgreSQL.
 - **Types:**
   - `oid` and `regclass` / `regtype` / `regnamespace` / `regrole`, with name input and output
@@ -352,7 +375,7 @@ What it takes:
 - **search_path:** with `public` off the path (pg_dump sets it empty), `pg_get_expr` and `pg_get_constraintdef` qualify relation names as PostgreSQL does (`nextval('public.s'::regclass)`, `REFERENCES public.t(id)`). Name lookup itself still finds `public` objects either way.
 - **COMMENT ON** `TABLE`, `COLUMN`, `INDEX`, `SEQUENCE`, `CONSTRAINT ... ON` and `SCHEMA public`, with PostgreSQL's errors; NULL or `''` removes a comment. Comments are kept with the objects' definitions, so they follow renames and go with drops, and they show in `pg_description`, `obj_description()`, `col_description()` and psql's `\d+` and `\dn+`. The public schema keeps its default comment ("standard public schema") until it is changed.
 
-Not yet: restoring `pg_dumpall` output (`CREATE ROLE`, `CREATE DATABASE`), and other object kinds a dump can contain (views, functions, types, extensions, ...).
+Not yet: restoring `pg_dumpall` output (`CREATE ROLE`, `CREATE DATABASE`), and other object kinds a dump can contain (types, triggers, extensions, ...).
 
 ## Testing
 
@@ -363,6 +386,7 @@ python3 tests/driver/psycopg_check.py 5433 5440   # driver-level comparison
 python3 tests/driver/reflection_check.py 5433 5440 # catalog introspection through psycopg and SQLAlchemy
 python3 tests/driver/scan_check.py 5433 5440      # scanner errors psql cannot send as written
 python3 tests/driver/merge_check.py 5433 5440   # MERGE: extended protocol, and sessions merging into the same rows
+python3 tests/driver/function_check.py 5433 5440   # functions: extended protocol, and sessions moving money with them
 python3 tests/driver/modifying_with_check.py 5433 5440   # INSERT, UPDATE and DELETE in WITH: extended protocol, and a queue emptied by six sessions
 python3 tests/driver/read_committed_check.py 5433 5440   # READ COMMITTED blocks under concurrency, stress runs included
 python3 tests/driver/upsert_check.py 5433 5440    # ON CONFLICT under concurrency, and a stress run
@@ -406,7 +430,7 @@ order ordered aggregates impose; `ruleutils.sql` covers how pg_get_expr, informa
 queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their
-errors; `returning_old_new.sql` covers old and new in RETURNING: every statement, their names, whole rows, subqueries, views and the errors; `merge.sql` covers MERGE: its actions, sources, RETURNING and merge_action(), conditions that hold without a source row, rows met twice, constraints, identity columns, views, WITH, the errors, and hashed right and full joins; `table_options.sql` covers the storage parameters of CREATE TABLE; `modifying_with.sql` covers INSERT, UPDATE and DELETE inside WITH: what each part sees, rows and keys that two parts change, order, constraints, failures, savepoints, CREATE TABLE AS, COPY, prepared statements, EXPLAIN and the errors; `update_from.sql` covers UPDATE ... FROM, DELETE ... USING, WITH in front of INSERT, UPDATE and DELETE, and multiple-column SET; `transaction_modes.sql` covers isolation levels, read-only transactions and their settings; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
+errors; `functions.sql`, `function_catalog.sql` and `function_effects.sql` cover functions and procedures: calls and errors, the catalogs and dependencies, what they change and see; `returning_old_new.sql` covers old and new in RETURNING: every statement, their names, whole rows, subqueries, views and the errors; `merge.sql` covers MERGE: its actions, sources, RETURNING and merge_action(), conditions that hold without a source row, rows met twice, constraints, identity columns, views, WITH, the errors, and hashed right and full joins; `table_options.sql` covers the storage parameters of CREATE TABLE; `modifying_with.sql` covers INSERT, UPDATE and DELETE inside WITH: what each part sees, rows and keys that two parts change, order, constraints, failures, savepoints, CREATE TABLE AS, COPY, prepared statements, EXPLAIN and the errors; `update_from.sql` covers UPDATE ... FROM, DELETE ... USING, WITH in front of INSERT, UPDATE and DELETE, and multiple-column SET; `transaction_modes.sql` covers isolation levels, read-only transactions and their settings; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
 columns, views on views, check options, view defaults, RETURNING, the catalogs and EXPLAIN; `catalog.sql` covers psql's describe commands,
 catalog and information_schema queries, arrays, reg* types and
 set-returning functions; `alter_savepoint.sql` covers ALTER TABLE (including

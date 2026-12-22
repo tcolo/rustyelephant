@@ -42,6 +42,16 @@ pub trait RowSource {
         }
         Ok(out)
     }
+    /// a statement of a volatile function starts and ends (see
+    /// Storage::enter_statement)
+    fn enter(&self) -> Option<crate::storage::Caller> {
+        None
+    }
+    fn leave(&self, _c: crate::storage::Caller) {}
+    /// run INSERT, UPDATE, DELETE or MERGE for a function
+    fn execute(&self, _stmt: &crate::ast::Statement, _params: &[Datum], _types: &[Option<DataType>], _info: &SessionInfo) -> PgResult<crate::engine::ExecResult> {
+        pg_err!(code::FEATURE_NOT_SUPPORTED, "a function that changes data cannot be called here")
+    }
     /// the session that the given session waits for
     fn blocking_pid(&self, _pid: i32) -> Option<i32> {
         None
@@ -146,6 +156,16 @@ impl Ord for Key {
         }
         self.0.len().cmp(&o.0.len())
     }
+}
+
+/// The first row of a query, which then stops
+pub fn first_row(q: &Query, ctx: &ExecCtx) -> PgResult<Option<Row>> {
+    let mut first = None;
+    run(&q.plan, ctx, None, &mut |r| {
+        first = Some(r);
+        Ok(false)
+    })?;
+    Ok(first)
 }
 
 pub fn exec_query(q: &Query, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec<Row>> {
@@ -292,6 +312,10 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
         }
         Plan::FunctionScan { func, args, ordinality, .. } => {
             let empty: Row = vec![];
+            if let [BExpr::UserFn { call, args }] = args.as_slice() {
+                let rows = user_rows(call, args, &empty, ctx, outer)?;
+                return push_all(rows.into_iter().enumerate().map(|(i, r)| with_ordinality(r, *ordinality, i)), sink);
+            }
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
                 vals.push(eval(a, &empty, ctx, outer)?);
@@ -309,12 +333,16 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             )
         }
         Plan::LateralFunction { left, func, args, ordinality, qual, outer: left_join, width, .. } => run(left, ctx, outer, &mut |lr| {
-            let mut vals = Vec::with_capacity(args.len());
-            for a in args {
-                vals.push(eval(a, &lr, ctx, outer)?);
-            }
             let mut matched = false;
-            let found = srf_eval(*func, &vals, ctx)?;
+            let found: Vec<Row> = if let [BExpr::UserFn { call, args }] = args.as_slice() {
+                user_rows(call, args, &lr, ctx, outer)?
+            } else {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(eval(a, &lr, ctx, outer)?);
+                }
+                srf_eval(*func, &vals, ctx)?.into_iter().map(|d| srf_row(*func, d)).collect()
+            };
             if let Some(instr) = ctx.instr {
                 let n = found.len() as u64;
                 instr.add(node_key(p) + 1, Instr { loops: 1, rows: n, fetched: n, ..Default::default() });
@@ -322,10 +350,7 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             for (i, d) in found.into_iter().enumerate() {
                 crate::interrupt::check_for_interrupts()?;
                 let mut row = lr.clone();
-                row.extend(srf_row(*func, d));
-                if *ordinality {
-                    row.push(Datum::Int8(i as i64 + 1));
-                }
+                row.extend(with_ordinality(d, *ordinality, i));
                 if is_true(qual.as_ref(), &row, ctx, outer)? {
                     matched = true;
                     if !sink(row)? {
@@ -486,6 +511,10 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             let mut cols: Vec<Result<Datum, Vec<Datum>>> = Vec::with_capacity(exprs.len());
             for e in exprs {
                 cols.push(match e {
+                    BExpr::SrfCall { args, .. } if let [BExpr::UserFn { call, args }] = args.as_slice() => {
+                        let vals = args.iter().map(|a| eval(a, &r, ctx, outer)).collect::<PgResult<Vec<_>>>()?;
+                        Err(crate::functions::call_set(call, &vals, ctx)?)
+                    }
                     BExpr::SrfCall { func, args } => {
                         let mut vals = Vec::with_capacity(args.len());
                         for a in args {
@@ -1087,6 +1116,10 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
             let m = regex_match(&v, &p, *case_insensitive)?;
             Ok(Datum::Bool(m != *negated))
         }
+        BExpr::UserFn { call, args } => {
+            let vals = args.iter().map(|a| eval(a, row, ctx, outer)).collect::<PgResult<Vec<_>>>()?;
+            crate::functions::call_scalar(call, &vals, ctx)
+        }
         BExpr::Context { expr, context } => eval(expr, row, ctx, outer).map_err(|e| e.with_context(context.clone())),
         BExpr::Row(items, info) => {
             let mut vals = Vec::with_capacity(items.len());
@@ -1246,6 +1279,19 @@ fn srf_row(func: crate::syscat::Srf, d: Datum) -> Row {
         (Some(cs), _) => vec![Datum::Null; cs.len()],
         (None, d) => vec![d],
     }
+}
+
+fn with_ordinality(mut r: Row, ordinality: bool, i: usize) -> Row {
+    if ordinality {
+        r.push(Datum::Int8(i as i64 + 1));
+    }
+    r
+}
+
+/// The rows of a user's function in FROM
+fn user_rows(call: &crate::functions::Call, args: &[BExpr], row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec<Row>> {
+    let vals = args.iter().map(|a| eval(a, row, ctx, outer)).collect::<PgResult<Vec<_>>>()?;
+    crate::functions::call_rows(call, &vals, ctx)
 }
 
 fn srf_eval(func: crate::syscat::Srf, vals: &[Datum], ctx: &ExecCtx) -> PgResult<Vec<Datum>> {

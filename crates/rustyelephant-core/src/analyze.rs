@@ -132,6 +132,10 @@ pub struct SessionInfo {
     pub set_config: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
     /// the running transaction's (oxid, snapshot), for pg_export_snapshot()
     pub txn_snapshot: Option<(u64, u64)>,
+    /// in the body of a function: the names of its arguments
+    pub fn_args: Option<std::sync::Arc<crate::functions::FnArgs>>,
+    /// what the functions called by the running statement share
+    pub calls: std::sync::Arc<crate::functions::Calls>,
 }
 
 pub struct Binder<'a> {
@@ -142,7 +146,18 @@ pub struct Binder<'a> {
     scopes: Vec<Scope>,
     /// arguments of the SQL-language functions being inlined ($n inside
     /// their bodies), innermost last
-    inline_args: Vec<(Vec<Typed>, usize)>,
+    inline_args: Vec<InlineArgs>,
+    /// the user's functions being inlined (active_fns)
+    inlining: Vec<u32>,
+    /// EXPLAIN: what the call just inlined became
+    inlined: Option<Node>,
+    /// the user's functions called
+    pub called: std::collections::BTreeSet<u32>,
+    /// the address of the call that may return a set, or that CALL runs
+    set_at: Option<usize>,
+    /// a function in FROM is called
+    no_inline: bool,
+    call_at: Option<usize>,
     /// the operand of the CASE being built (CaseTestExpr)
     case_test: Vec<Option<BExpr>>,
     /// the WITH queries in scope, innermost last
@@ -177,9 +192,13 @@ pub struct Binder<'a> {
 
 type Typed = (BExpr, DataType);
 
+/// The arguments of a function being inlined, the number of scopes at its
+/// call, and its arguments' names
+type InlineArgs = (Vec<Typed>, usize, Option<std::sync::Arc<crate::functions::FnArgs>>);
+
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, session: &'a SessionInfo, param_hints: &[Option<DataType>]) -> Self {
-        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), modifying_with: false, lateral_from: false, view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None }
+        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), inlining: Vec::new(), inlined: None, called: Default::default(), set_at: None, no_inline: false, call_at: None, case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), modifying_with: false, lateral_from: false, view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None }
     }
 
     /// Final parameter types; unresolved ones default to text (as PG does
@@ -1120,7 +1139,11 @@ impl<'a> Binder<'a> {
                         return Ok(vec![(BExpr::SrfCall { func, args: bargs }, OutputColumn { name, ty, table_oid: None, attnum: None })]);
                     }
                 }
-                let (e, ty) = self.bind_expr(expr)?;
+                let (e, ty) = self.bind_set_expr(expr)?;
+                let e = match e {
+                    BExpr::UserFn { ref call, .. } if call.func.retset => BExpr::SrfCall { func: crate::syscat::Srf::User, args: vec![e] },
+                    e => e,
+                };
                 let name = alias.clone().unwrap_or_else(|| figure_colname(expr));
                 let (table_oid, attnum) = self.column_origin(expr);
                 Ok(vec![(e, OutputColumn { name, ty, table_oid, attnum })])
@@ -1329,8 +1352,15 @@ impl<'a> Binder<'a> {
                     for (n, t, _) in col_defs {
                         defs.push((n.clone(), t.resolve()?));
                     }
-                    let b = self.bind_srf_args(name, args)?;
-                    self.bind_srf(name, b, &defs).map_err(|e| {
+                    let bound = match self.bind_user_srf(name, args, *loc, &defs) {
+                        Ok(Some(b)) => return Ok(b),
+                        Ok(None) => {
+                            let b = self.bind_srf_args(name, args)?;
+                            self.bind_srf(name, b, &defs)
+                        }
+                        Err(e) => Err(e),
+                    };
+                    bound.map_err(|e| {
                         let lits: Vec<&Expr> = args.iter().filter(|a| matches!(a, Expr::Literal(Literal::String(_), _))).collect();
                         let e = if is_input_error(&e) && lits.len() == 1 { errpos(e, lits[0].location()) } else { e };
                         let e = match col_defs.first() {
@@ -1359,7 +1389,7 @@ impl<'a> Binder<'a> {
                 let mut cols: Vec<ScopeCol> = match cols {
                     Some(cs) => cs.into_iter().map(|(name, ty)| ScopeCol { name, ty, hidden: false, attnum: None }).collect(),
                     None => {
-                        let name = value_name.map(String::from).unwrap_or_else(|| alias_name.clone());
+                        let name = value_name.unwrap_or_else(|| alias_name.clone());
                         vec![ScopeCol { name, ty, hidden: false, attnum: None }]
                     }
                 };
@@ -1369,7 +1399,11 @@ impl<'a> Binder<'a> {
                 let width = cols.len();
                 let mut ent = RangeEntry { alias: alias_name, table_oid: None, cols, offset: 0, scalar, nullable: false };
                 apply_col_aliases(&mut ent, col_aliases)?;
-                Ok((Plan::FunctionScan { func, args: bargs, ordinality: *ordinality, rel: ent.rel(&func.name()) }, vec![ent], width))
+                let shown = match bargs.as_slice() {
+                    [BExpr::UserFn { call, .. }] => call.func.name.clone(),
+                    _ => func.name(),
+                };
+                Ok((Plan::FunctionScan { func, args: bargs, ordinality: *ordinality, rel: ent.rel(&shown) }, vec![ent], width))
             }
             FromItem::Subquery { query, alias, col_aliases } => {
                 let q = self.without_siblings(|b| b.bind_select(query))?;
@@ -1707,6 +1741,165 @@ impl<'a> Binder<'a> {
         self.exec_node(node).map_err(|err| errpos(err, own_location(e)))
     }
 
+    /// The same, where a set-returning function may be called
+    fn bind_set_expr(&mut self, e: &Expr) -> PgResult<Typed> {
+        let saved = self.set_at.replace(e as *const Expr as usize);
+        let r = self.bind_expr(e);
+        self.set_at = saved;
+        r
+    }
+
+    /// The call of CALL: a procedure and its arguments
+    pub fn bind_call(&mut self, e: &Expr) -> PgResult<(std::sync::Arc<crate::functions::Call>, Vec<BExpr>)> {
+        if let Expr::Func { name, args, loc, .. } = e
+            && is_aggregate(name)
+            && !pgcat::procs_named(name).iter().any(|p| p.kind == 'p')
+        {
+            let mut types = Vec::new();
+            for a in args {
+                let node = crate::parse_expr::Transformer { ps: self }.transform_expr(a)?;
+                types.push(expr_type(&node));
+            }
+            return Err(errpos(PgError::new(code::WRONG_OBJECT_TYPE, format!("{} is not a procedure", pgcat::parse_func::func_signature_string(name, &types))).with_hint("To call a function, use SELECT."), loc.get()));
+        }
+        self.push_empty_scope("CALL arguments");
+        self.call_at = Some(e as *const Expr as usize);
+        let r = self.bind_expr(e);
+        self.call_at = None;
+        self.pop_scope();
+        match r?.0 {
+            BExpr::UserFn { call, args } => Ok((call, args)),
+            _ => pg_err!(code::INTERNAL_ERROR, "CALL of something that is no procedure"),
+        }
+    }
+
+    /// The default of an argument, of the argument's type
+    pub fn bind_argument_default(&mut self, e: &Expr, oid: u32) -> PgResult<Typed> {
+        self.push_empty_scope("DEFAULT expressions");
+        let r = self.bind_scalar(e);
+        self.pop_scope();
+        let (b, from) = r.map_err(|e| if matches!(e.sqlstate, code::UNDEFINED_COLUMN | code::UNDEFINED_TABLE) && e.message.starts_with("missing FROM") { PgError::new("42P10", "cannot use table references in parameter default value") } else { e })?;
+        let Some(to) = DataType::from_oid(oid).filter(|_| !pgcat::parse_coerce::is_polymorphic_type(oid)) else { return Ok((b, from)) };
+        let b = self.coerce_assign(b, &from, "", &to).map_err(|x| {
+            if is_input_error(&x) {
+                return errpos(x, e.location());
+            }
+            errpos(PgError::new(code::DATATYPE_MISMATCH, format!("argument of DEFAULT must be type {}, not type {}", pgcat::format_type_be(oid), pgcat::format_type_be(from.oid()))), e.location())
+        })?;
+        Ok((b, to))
+    }
+
+    /// The types of a function's arguments
+    pub fn params_from(&mut self, types: &[DataType]) {
+        self.params = types.iter().cloned().map(Some).collect();
+    }
+
+    /// sql_fn_post_column_ref(): the function's argument of this name
+    fn fn_arg(&self, parts: &[String]) -> Option<usize> {
+        match self.inline_args.last() {
+            Some((_, _, names)) => names.as_ref()?.find(parts),
+            None => self.session.fn_args.as_ref()?.find(parts),
+        }
+    }
+
+    /// A call of a user's function: the body's expression, if that is all
+    /// it is (inline_function), or a FuncExpr
+    fn user_call(&mut self, funcid: u32, mut args: Vec<Typed>, kept: Vec<Node>, ty: DataType) -> PgResult<Typed> {
+        let Some(func) = self.catalog.functions.get(&funcid).cloned() else {
+            return pg_err!(code::INTERNAL_ERROR, "cache lookup failed for function {funcid}");
+        };
+        self.called.insert(funcid);
+        if func.procedure {
+            // the arguments for OUT parameters are not evaluated
+            let mut params = func.params.iter();
+            args.retain(|_| params.next().is_some_and(|p| p.is_input()));
+        }
+        let args_const = args.iter().all(|(b, _)| matches!(b, BExpr::Const(_)));
+        if !self.no_inline
+            && !(func.volatile == 'i' && args_const)
+            && !self.inlining.contains(&funcid)
+            && let Some(body) = crate::functions::inline_body(&func, &args)
+        {
+            let names = func.inputs().map(|p| p.name.clone()).collect();
+            // the body sees nothing of the calling query
+            let scopes = std::mem::replace(&mut self.scopes, vec![Scope::new()]);
+            let ctes = std::mem::take(&mut self.ctes);
+            self.inline_args.push((args.clone(), 1, Some(std::sync::Arc::new(crate::functions::FnArgs { function: func.name.clone(), names }))));
+            self.inlining.push(funcid);
+            let node = crate::parse_expr::Transformer { ps: self }.transform_expr(&body);
+            let shown = self.explain.is_some().then(|| node.as_ref().ok().cloned()).flatten();
+            let r = node.and_then(|n| self.exec_node(n));
+            self.inlining.pop();
+            self.inline_args.pop();
+            self.scopes = scopes;
+            self.ctes = ctes;
+            // what does not work this way is found when the function runs
+            if let Ok((e, t)) = r {
+                if t.oid() == ty.oid() {
+                    // the arguments' own nodes for the parameters
+                    self.inlined = shown.map(|n| {
+                        n.map(&mut |x| match x {
+                            Node::Bound { expr, .. } => args.iter().position(|a| a.0 == *expr).and_then(|i| kept.get(i).cloned()),
+                            _ => None,
+                        })
+                    });
+                    return Ok((e, ty));
+                }
+                if let Ok(e) = self.coerce_assign(e, &t, "", &ty) {
+                    return Ok((e, ty));
+                }
+            }
+        }
+        let (exprs, types): (Vec<BExpr>, Vec<DataType>) = args.into_iter().unzip();
+        let types = types.into_iter().map(|t| DataType::from_oid(t.oid()).unwrap_or(t)).collect();
+        let call = crate::functions::Call::new(self.catalog, func, types)?;
+        Ok((BExpr::UserFn { call: std::sync::Arc::new(call), args: exprs }, ty))
+    }
+
+    /// A user's function in FROM, if the call is one
+    fn bind_user_srf(&mut self, name: &str, args: &[Expr], loc: Loc, col_defs: &[(String, DataType)]) -> PgResult<Option<BoundSrf>> {
+        if !pgcat::procs_named(name).iter().any(|p| p.oid >= pgcat::FIRST_NORMAL_OID) {
+            return Ok(None);
+        }
+        let e = Expr::Func { name: name.to_string(), args: args.to_vec(), star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc };
+        let saved = self.set_at.replace(&e as *const Expr as usize);
+        let node = crate::parse_expr::Transformer { ps: self }.transform_expr(&e);
+        self.set_at = saved;
+        let node = node?;
+        let Node::FuncExpr { funcid, args, .. } = &node else { return Ok(None) };
+        if *funcid < pgcat::FIRST_NORMAL_OID {
+            return Ok(None);
+        }
+        // the call itself is neither inlined nor evaluated in advance
+        let ty = Self::node_type(&node)?;
+        let bound = args.iter().map(|a| self.exec_node(a.clone())).collect::<PgResult<Vec<_>>>()?;
+        self.no_inline = true;
+        let r = self.user_call(*funcid, bound, vec![], ty);
+        self.no_inline = false;
+        let (e, ty) = r?;
+        if let Some(reg) = self.explain.as_mut() {
+            reg.record(&e, node, &self.became);
+        }
+        let BExpr::UserFn { call, args } = e else { return Ok(None) };
+        let f = &call.func;
+        let no_defs = |what: &str| if col_defs.is_empty() { Ok(()) } else { pg_err!(code::SYNTAX_ERROR, "a column definition list is {what}") };
+        let mut call = (*call).clone();
+        let mut value_name = None;
+        if f.ret.rel.is_some() {
+            no_defs("redundant for a function returning a named composite type")?;
+        } else if ty == DataType::Record && call.columns.is_some() {
+            no_defs("redundant for a function with OUT parameters")?;
+        } else if ty == DataType::Record {
+            call.columns = Some(col_defs.to_vec());
+        } else {
+            no_defs("only allowed for functions returning \"record\"")?;
+            value_name = call.value_name().map(str::to_string);
+        }
+        let cols = call.columns.clone();
+        let args = vec![BExpr::UserFn { call: std::sync::Arc::new(call), args }];
+        Ok(Some(BoundSrf { func: crate::syscat::Srf::User, args, ty, cols, value_name }))
+    }
+
     /// The forms parse_expr.rs does not transform yet (ParseState::fallback)
     fn bind_expr_node(&mut self, e: &Expr) -> PgResult<Typed> {
         match e {
@@ -1811,7 +2004,7 @@ impl<'a> Binder<'a> {
                 cs.map(|c| c.into_iter().map(|(n, t)| (n.to_string(), t)).collect())
             }
         };
-        Ok(BoundSrf { func, args, ty, cols, value_name })
+        Ok(BoundSrf { func, args, ty, cols, value_name: value_name.map(str::to_string) })
     }
 
     /// Set-returning functions allowed in FROM.
@@ -2446,6 +2639,9 @@ pub fn is_input_error(e: &PgError) -> bool {
     // 42P01: regclassin() of a missing relation
     (matches!(e.sqlstate, "22P02" | "22P05" | "22007" | "22008" | "22003" | "22015" | "22009") && !e.message.starts_with("numeric field overflow"))
         || (e.sqlstate == "42P01" && e.message.starts_with("relation \""))
+        // regprocin() and regprocedurein()
+        || (e.sqlstate == "42883" && e.message.starts_with("function \""))
+        || (e.sqlstate == "42725" && e.message.starts_with("more than one function"))
         // byteain()'s hex_decode_safe() reports 22023
         || (e.sqlstate == "22023" && e.message.starts_with("invalid hexadecimal"))
 }
@@ -2756,7 +2952,7 @@ fn refs_current_row(e: &BExpr) -> bool {
         BExpr::Case { whens, else_expr } => {
             whens.iter().any(|(a, b)| refs_current_row(a) || refs_current_row(b)) || else_expr.as_ref().is_some_and(|x| refs_current_row(x))
         }
-        BExpr::Func { args, .. } | BExpr::Cat { args, .. } | BExpr::ArrayCons { items: args, .. } | BExpr::SrfCall { args, .. } | BExpr::JsonConv { args, .. } | BExpr::Row(args, _) => args.iter().any(refs_current_row),
+        BExpr::Func { args, .. } | BExpr::UserFn { args, .. } | BExpr::Cat { args, .. } | BExpr::ArrayCons { items: args, .. } | BExpr::SrfCall { args, .. } | BExpr::JsonConv { args, .. } | BExpr::Row(args, _) => args.iter().any(refs_current_row),
         BExpr::RowCompare { eqs, ops, .. } => eqs.iter().chain(ops).any(refs_current_row),
         BExpr::Subscript { expr: left, index: right }
         | BExpr::ScalarArrayOp { left, right, .. }
@@ -2837,7 +3033,7 @@ struct BoundSrf {
     /// the columns of a function returning records
     cols: Option<Vec<(String, DataType)>>,
     /// the name of a single OUT parameter
-    value_name: Option<&'static str>,
+    value_name: Option<String>,
 }
 
 /// An operator chosen by oper()/left_oper(), with its argument and
@@ -3087,7 +3283,7 @@ fn expr_refs(e: &BExpr, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> boo
         BExpr::Neg { expr, .. } | BExpr::Not(expr) | BExpr::IsNull { expr, .. } | BExpr::IsBool { expr, .. } | BExpr::Cast { expr, .. } => r(expr),
         BExpr::InList { expr, list, .. } => r(expr) || list.iter().any(r),
         BExpr::Case { whens, else_expr } => whens.iter().any(|(a, b)| r(a) || r(b)) || else_expr.as_ref().is_some_and(|x| r(x)),
-        BExpr::Func { args, .. } | BExpr::Cat { args, .. } | BExpr::ArrayCons { items: args, .. } | BExpr::SrfCall { args, .. } | BExpr::JsonConv { args, .. } | BExpr::Row(args, _) => args.iter().any(r),
+        BExpr::Func { args, .. } | BExpr::UserFn { args, .. } | BExpr::Cat { args, .. } | BExpr::ArrayCons { items: args, .. } | BExpr::SrfCall { args, .. } | BExpr::JsonConv { args, .. } | BExpr::Row(args, _) => args.iter().any(r),
         BExpr::RowCompare { eqs, ops, .. } => eqs.iter().chain(ops).any(r),
         BExpr::Subscript { expr: left, index: right }
         | BExpr::ScalarArrayOp { left, right, .. }
@@ -3121,6 +3317,15 @@ fn is_immutable(n: &Node) -> bool {
 use crate::nodes::{BoolOp, BoolTestType, CoercionForm, MinMaxOp, Node, SvfOp, expr_type, expr_typmod};
 
 impl crate::parse_expr::ParseState for Binder<'_> {
+    fn set_allowed(&mut self, e: &Expr) -> bool {
+        self.set_at == Some(e as *const Expr as usize)
+    }
+    fn deparsing(&self) -> bool {
+        false
+    }
+    fn is_call(&self, e: &Expr) -> bool {
+        self.call_at == Some(e as *const Expr as usize)
+    }
     fn column_ref(&mut self, parts: &[String]) -> PgResult<Node> {
         // name.*: the whole row, like the bare name
         let (parts, star) = match parts {
@@ -3140,6 +3345,9 @@ impl crate::parse_expr::ParseState for Binder<'_> {
                 let depth = self.scopes.len();
                 let hit = (0..depth).find_map(|l| self.scopes[depth - 1 - l].entries.iter().find(|en| en.alias == parts[0]).map(|en| (l, en.clone())));
                 let Some((level, ent)) = hit else {
+                    if let Some(i) = self.fn_arg(parts).filter(|_| !star) {
+                        return self.param_ref(i + 1);
+                    }
                     return Err(if star { PgError { sqlstate: code::UNDEFINED_TABLE.into(), ..e } } else { e });
                 };
                 let grouped = self.scopes[depth - 1 - level].mode == Mode::PostAgg;
@@ -3161,7 +3369,14 @@ impl crate::parse_expr::ParseState for Binder<'_> {
                 }
                 return Ok(Node::RowExpr { args, explicit: false, names, nullable: ent.nullable });
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                if matches!(e.sqlstate, code::UNDEFINED_COLUMN | code::UNDEFINED_TABLE)
+                    && let Some(i) = self.fn_arg(parts).filter(|_| !star)
+                {
+                    return self.param_ref(i + 1);
+                }
+                return Err(e);
+            }
         };
         Ok(match b {
             BExpr::Column(index) => Node::Var { index, levels_up: 0, ty },
@@ -3176,7 +3391,7 @@ impl crate::parse_expr::ParseState for Binder<'_> {
         }
         let i = n - 1;
         // inline_function(): $n of a SQL function body is the argument
-        if let Some((args, depth)) = self.inline_args.last() {
+        if let Some((args, depth, _)) = self.inline_args.last() {
             let (expr, ty) = args.get(i).cloned().ok_or_else(|| PgError::new(code::UNDEFINED_PARAMETER, format!("there is no parameter ${n}")))?;
             // inside a sublink of the body, the caller's columns are outer
             let diff = self.scopes.len() - depth;
@@ -3192,6 +3407,9 @@ impl crate::parse_expr::ParseState for Binder<'_> {
             return Ok(Node::Bound { expr, ty });
         }
         if self.params.len() <= i {
+            if self.session.fn_args.is_some() {
+                return pg_err!(code::UNDEFINED_PARAMETER, "there is no parameter ${n}");
+            }
             self.params.resize(i + 1, None);
         }
         let ty = self.params[i].clone().unwrap_or(DataType::Unknown);
@@ -3386,6 +3604,13 @@ impl Binder<'_> {
                 let c = Node::Const { ty: crate::nodes::expr_type(&n), typmod: crate::nodes::expr_typmod(&n), value: d.clone() };
                 reg.record(&e, c.clone(), &[]);
                 self.became.push((n, c));
+            } else if let Some(body) = self.inlined.take() {
+                let body = match &e {
+                    BExpr::Const(d) => Node::Const { ty: crate::nodes::expr_type(&n), typmod: -1, value: d.clone() },
+                    _ => body,
+                };
+                reg.record(&e, body.clone(), &self.became[base..]);
+                self.became.push((n, body));
             } else {
                 reg.record(&e, n, &self.became[base..]);
             }
@@ -4238,8 +4463,12 @@ impl Binder<'_> {
         }
         let mut bound = Vec::new();
         let nargs = args.len();
+        let kept = if self.explain.is_some() && funcid >= pgcat::FIRST_NORMAL_OID { args.clone() } else { vec![] };
         for a in args {
             bound.push(self.exec_node(a)?);
+        }
+        if funcid >= pgcat::FIRST_NORMAL_OID {
+            return self.user_call(funcid, bound, kept, ty);
         }
         // expand_function_arguments(): the default arguments, typed as
         // their parameters
@@ -4263,7 +4492,7 @@ impl Binder<'_> {
             let body = crate::parser::parse_expr(body)?;
             // inline_function(): substitute the arguments into the body;
             // locations in the body refer to the function's text
-            self.inline_args.push((bound, self.scopes.len()));
+            self.inline_args.push((bound, self.scopes.len(), None));
             let r = self.bind_expr(&body).map_err(|mut e| {
                 e.position = None;
                 e

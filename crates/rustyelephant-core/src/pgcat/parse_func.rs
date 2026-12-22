@@ -6,7 +6,7 @@
 //! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 //! Portions Copyright (c) 1994, Regents of the University of California
 //!
-//! Not ported yet: named arguments (MatchNamedCall), ParseComplexProjection
+//! Not ported yet: ParseComplexProjection
 //! (rustyelephant has no composite values), and the expression building of
 //! ParseFuncOrColumn; the binder builds its own nodes from the result.
 
@@ -38,6 +38,8 @@ pub struct FuncMatch {
     pub vatype: u32,
     /// the default-argument literals to append, in order
     pub argdefaults: Vec<Option<&'static str>>,
+    /// named notation: see FuncCandidate
+    pub argnumbers: Option<Vec<usize>>,
 }
 
 /// func_match_argtypes(): the candidates whose arguments the inputs can be
@@ -263,9 +265,21 @@ pub fn func_get_detail(
     expand_variadic: bool,
     expand_defaults: bool,
 ) -> Result<FuncDetail, PgError> {
+    func_get_detail_named(funcname, argtypes, &[], is_unknown_const, expand_variadic, expand_defaults)
+}
+
+/// The same for a call whose last arguments have these names
+pub fn func_get_detail_named(
+    funcname: &str,
+    argtypes: &[u32],
+    argnames: &[String],
+    is_unknown_const: bool,
+    expand_variadic: bool,
+    expand_defaults: bool,
+) -> Result<FuncDetail, PgError> {
     let nargs = argtypes.len();
     // get list of possible candidates from namespace search
-    let (raw_candidates, fgc_flags) = funcname_get_candidates(funcname, nargs, expand_variadic, expand_defaults)?;
+    let (raw_candidates, fgc_flags) = funcname_get_candidates(funcname, nargs, argnames, expand_variadic, expand_defaults)?;
 
     // quickly check if there is an exact match to the input datatypes (there
     // can be only one)
@@ -291,7 +305,7 @@ pub fn func_get_detail(
         // The reason we reject COERCION_PATH_FUNC here is that we expect the
         // cast implementation function to be named after the target type.
         // Thus the function will be found by normal lookup if appropriate.
-        if nargs == 1 {
+        if nargs == 1 && argnames.is_empty() {
             let target = func_name_as_type(funcname);
             if target != 0 {
                 let source = argtypes[0];
@@ -347,11 +361,12 @@ pub fn func_get_detail(
     let proc = proc_row(best.oid).expect("candidate from pg_proc");
     // If there are default arguments, we have to include their types in
     // the true_typeids array, and return the last ndargs of the defaults.
-    let argdefaults = if best.ndargs > 0 {
+    let argdefaults = if best.ndargs > 0 && best.argnumbers.is_none() {
         if best.ndargs > proc.nargdefaults as usize {
             return Err(PgError::new(code::INTERNAL_ERROR, "not enough default arguments"));
         }
-        proc.defaults[proc.defaults.len() - best.ndargs..].to_vec()
+        // (those of a user's function are expressions: functions.rs)
+        proc.defaults.len().checked_sub(best.ndargs).map(|n| proc.defaults[n..].to_vec()).unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -361,33 +376,48 @@ pub fn func_get_detail(
         nvargs: best.nvargs,
         vatype: if best.nvargs > 0 { proc.variadic } else { 0 },
         argdefaults,
+        argnumbers: best.argnumbers.clone(),
     }))
 }
 
 /// func_signature_string(): "name(type, type)" for error messages.
 pub fn func_signature_string(funcname: &str, argtypes: &[u32]) -> String {
-    let args: Vec<String> = argtypes.iter().map(|t| format_type_be(*t)).collect();
+    func_signature_string_named(funcname, argtypes, &[])
+}
+
+fn func_signature_string_named(funcname: &str, argtypes: &[u32], argnames: &[String]) -> String {
+    let numposargs = argtypes.len() - argnames.len();
+    let args: Vec<String> = argtypes
+        .iter()
+        .enumerate()
+        .map(|(i, t)| if i >= numposargs { format!("{} => {}", argnames[i - numposargs], format_type_be(*t)) } else { format_type_be(*t) })
+        .collect();
     format!("{funcname}({})", args.join(", "))
 }
 
 /// The ereport() calls of ParseFuncOrColumn for a function that could not
 /// be resolved, with func_lookup_failure_details().
 pub fn func_lookup_error(funcname: &str, argtypes: &[u32], detail: &FuncDetail) -> PgError {
-    let sig = func_signature_string(funcname, argtypes);
+    routine_lookup_error("function", funcname, argtypes, &[], detail)
+}
+
+/// The same for a function or a procedure, called with these names
+pub fn routine_lookup_error(what: &str, funcname: &str, argtypes: &[u32], argnames: &[String], detail: &FuncDetail) -> PgError {
+    let sig = func_signature_string_named(funcname, argtypes, argnames);
     match detail {
-        FuncDetail::Multiple => PgError::new(code::AMBIGUOUS_FUNCTION, format!("function {sig} is not unique"))
-            .with_detail("Could not choose a best candidate function.")
+        FuncDetail::Multiple => PgError::new(code::AMBIGUOUS_FUNCTION, format!("{what} {sig} is not unique"))
+            .with_detail(format!("Could not choose a best candidate {what}."))
             .with_hint("You might need to add explicit type casts."),
         FuncDetail::NotFound { fgc_flags } => {
-            let e = PgError::new(code::UNDEFINED_FUNCTION, format!("function {sig} does not exist"));
-            func_lookup_failure_details(e, *fgc_flags)
+            let e = PgError::new(code::UNDEFINED_FUNCTION, format!("{what} {sig} does not exist"));
+            func_lookup_failure_details(e, *fgc_flags, what, !argnames.is_empty())
         }
         _ => PgError::new(code::INTERNAL_ERROR, "function lookup did not fail"),
     }
 }
 
-/// func_lookup_failure_details() (no named arguments)
-fn func_lookup_failure_details(e: PgError, fgc_flags: u32) -> PgError {
+/// func_lookup_failure_details()
+fn func_lookup_failure_details(e: PgError, fgc_flags: u32, what: &str, named: bool) -> PgError {
     // If not FGC_NAME_VISIBLE, we shouldn't raise the question of whether
     // the arguments are wrong. If the function name was not
     // schema-qualified, it's helpful to distinguish between
@@ -397,17 +427,34 @@ fn func_lookup_failure_details(e: PgError, fgc_flags: u32) -> PgError {
         if fgc_flags & FGC_SCHEMA_GIVEN != 0 {
             return e; // schema-qualified name
         } else if fgc_flags & FGC_NAME_EXISTS == 0 {
-            return e.with_detail("There is no function of that name.");
+            return e.with_detail(format!("There is no {what} of that name."));
         } else {
-            return e.with_detail("A function of that name exists, but it is not in the search_path.");
+            return e.with_detail(format!("A {what} of that name exists, but it is not in the search_path."));
         }
     }
     // Next, complain if nothing had the right number of arguments.
     if fgc_flags & FGC_ARGCOUNT_MATCH == 0 {
-        return e.with_detail("No function of that name accepts the given number of arguments.");
+        return e.with_detail(format!("No {what} of that name accepts the given number of arguments."));
+    }
+    // If there are argnames, and we failed to match them, again we should
+    // mention that and not bring up argument types.
+    if named && fgc_flags & FGC_ARGNAMES_MATCH == 0 {
+        return e.with_detail(format!("No {what} of that name accepts the given argument names."));
+    }
+    if named && fgc_flags & FGC_ARGNAMES_NONDUP == 0 {
+        return e.with_detail("In the closest available match, an argument was specified both positionally and by name.");
+    }
+    if named && fgc_flags & FGC_ARGNAMES_ALL == 0 {
+        return e.with_detail("In the closest available match, not all required arguments were supplied.");
+    }
+    if named && fgc_flags & FGC_ARGNAMES_VALID == 0 {
+        return e.with_hint("This call would be correct if the variadic array were labeled VARIADIC and placed last.");
+    }
+    if fgc_flags & FGC_VARIADIC_FAIL != 0 {
+        return e.with_hint("The VARIADIC parameter must be placed last, even when using argument names.");
     }
     // Otherwise, the problem must be incorrect argument types.
-    e.with_detail("No function of that name accepts the given argument types.").with_hint("You might need to add explicit type casts.")
+    e.with_detail(format!("No {what} of that name accepts the given argument types.")).with_hint("You might need to add explicit type casts.")
 }
 
 #[cfg(test)]

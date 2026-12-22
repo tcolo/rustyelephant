@@ -268,7 +268,7 @@ fn view_error(mut e: PgError) -> PgError {
 
 /// ExecMerge()
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn merge(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, m: &MergeStmt, params: &[Datum], param_types: &[Option<DataType>], ps: &Settings, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
+pub(crate) fn merge(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, m: &MergeStmt, params: &[Datum], param_types: &[Option<DataType>], ps: &Settings, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
     let mut b = engine::dml_binder(cat, info, param_types, &m.with)?;
     let a = analyze(&mut b, cat, m)?;
     // only DO NOTHING: that works on any view
@@ -327,7 +327,7 @@ pub(crate) fn merge(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &Sess
                     for (ci, to) in sets {
                         new[*ci] = match to {
                             SetTo::Expr(e) => eval(e, &row, &ctx, None)?,
-                            SetTo::Default => eval_default(cat, t, *ci, info)?,
+                            SetTo::Default => eval_default(ctx.rows, cat, t, *ci, info)?,
                         };
                     }
                     check_not_null(t, &new)?;
@@ -409,7 +409,7 @@ fn returning_rows(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInf
 /// Which deletes and updates were done, and the number of all changes
 type Done = ((Vec<bool>, Vec<bool>), usize);
 
-fn write(storage: &Storage, txn: &mut Txn, t: &Table, todo: &mut Todo, cat: &Catalog, info: &SessionInfo, ri: &mut crate::ri::RiState) -> PgResult<Done> {
+fn write(storage: &Storage, txn: &Txn, t: &Table, todo: &mut Todo, cat: &Catalog, info: &SessionInfo, ri: &mut crate::ri::RiState) -> PgResult<Done> {
     let (mut deleted, mut updated) = (Vec::new(), Vec::new());
     let mut events: Vec<Event> = Vec::new();
     events.extend(engine::write_delete(storage, txn, t, std::mem::take(&mut todo.deletes), &mut deleted)?.into_iter().map(Event::Delete));
