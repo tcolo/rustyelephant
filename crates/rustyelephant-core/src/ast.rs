@@ -12,6 +12,7 @@ pub enum Statement {
     Insert(InsertStmt),
     Update(UpdateStmt),
     Delete(DeleteStmt),
+    Merge(Box<MergeStmt>),
     CreateTable(CreateTableStmt),
     /// CREATE TABLE name [(columns)] AS query [WITH [NO] DATA], and
     /// SELECT ... INTO name
@@ -259,7 +260,7 @@ pub struct Cte {
     pub name: String,
     pub columns: Vec<String>,
     pub query: Box<SelectStmt>,
-    /// INSERT, UPDATE or DELETE instead of the query
+    /// INSERT, UPDATE, DELETE or MERGE instead of the query
     pub dml: Option<Box<Statement>>,
     /// what that returns, while the statement runs
     pub result: Option<CteResult>,
@@ -295,6 +296,7 @@ impl Statement {
             Statement::Insert(i) => i.with.as_ref(),
             Statement::Update(u) => u.with.as_ref(),
             Statement::Delete(d) => d.with.as_ref(),
+            Statement::Merge(m) => m.with.as_ref(),
             _ => None,
         }
     }
@@ -305,6 +307,7 @@ impl Statement {
             Statement::Insert(i) => Some(&mut i.with),
             Statement::Update(u) => Some(&mut u.with),
             Statement::Delete(d) => Some(&mut d.with),
+            Statement::Merge(m) => Some(&mut m.with),
             _ => None,
         }
     }
@@ -465,6 +468,44 @@ pub struct UpdateStmt {
     pub from: Vec<FromItem>,
     pub where_clause: Option<Expr>,
     pub returning: Vec<SelectItem>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergeStmt {
+    pub with: Option<WithClause>,
+    pub table: String,
+    pub table_loc: Loc,
+    pub alias: Option<String>,
+    /// USING
+    pub source: FromItem,
+    pub on: Expr,
+    pub when: Vec<MergeWhen>,
+    pub returning: Vec<SelectItem>,
+}
+
+/// MergeMatchKind
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MatchKind {
+    Matched,
+    NotMatchedBySource,
+    NotMatchedByTarget,
+}
+
+/// MergeWhenClause: WHEN ... [AND condition] THEN action
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergeWhen {
+    pub kind: MatchKind,
+    pub condition: Option<Expr>,
+    pub action: MergeAction,
+}
+
+/// The statements are of the target, without anything MERGE does not have
+#[derive(Debug, Clone, PartialEq)]
+pub enum MergeAction {
+    Insert(InsertStmt),
+    Update(UpdateStmt),
+    Delete,
+    Nothing,
 }
 
 #[derive(Debug, Clone, PartialEq)]

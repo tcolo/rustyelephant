@@ -85,7 +85,7 @@ impl Walker<'_> {
         }
     }
 
-    /// A query, or INSERT, UPDATE or DELETE
+    /// A query, or INSERT, UPDATE, DELETE or MERGE
     fn statement(&mut self, s: &Statement) -> PgResult<()> {
         if let Statement::Select(s) = s {
             return self.select(s);
@@ -106,6 +106,19 @@ impl Walker<'_> {
                 self.targets(&i.returning)
             }
             Statement::Update(u) => self.update(u),
+            Statement::Merge(m) => {
+                self.from(&m.source)?;
+                self.expr(&m.on)?;
+                for w in &m.when {
+                    w.condition.iter().try_for_each(|e| self.expr(e))?;
+                    match &w.action {
+                        MergeAction::Insert(InsertStmt { source: InsertSource::Values(rows), .. }) => rows.iter().flatten().try_for_each(|e| self.expr(e))?,
+                        MergeAction::Update(u) => self.update(u)?,
+                        _ => {}
+                    }
+                }
+                self.targets(&m.returning)
+            }
             Statement::Delete(d) => {
                 d.using.iter().try_for_each(|f| self.from(f))?;
                 d.where_clause.iter().try_for_each(|e| self.expr(e))?;

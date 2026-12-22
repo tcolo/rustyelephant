@@ -1153,7 +1153,7 @@ impl Explainer<'_> {
                 let lw = lout.len();
                 let mut out = lout;
                 out.extend(rout);
-                let hashes = |c: &BExpr| matches!(join, JoinType::Inner | JoinType::Left) && crate::exec::hash_keys(c, lw).is_some();
+                let hashes = |c: &BExpr| crate::exec::hash_keys(c, lw).is_some();
                 let (hash, rest): (Vec<&BExpr>, Vec<&BExpr>) = qual.iter().flat_map(conjuncts).partition(|c| hashes(c));
                 let mut ex = Ex::new("Nested Loop", p);
                 let rkey = node_key(right);

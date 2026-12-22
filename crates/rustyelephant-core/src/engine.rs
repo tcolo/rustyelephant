@@ -344,6 +344,7 @@ fn writes(s: &Statement) -> Option<&'static str> {
         Statement::Insert(_) => "INSERT",
         Statement::Update(_) => "UPDATE",
         Statement::Delete(_) => "DELETE",
+        Statement::Merge(_) => "MERGE",
         Statement::Select(s) if crate::ast::modifying(&s.with).is_some() => "SELECT",
         Statement::Copy(c) if c.query.as_ref().is_some_and(|q| crate::ast::modifying(&q.with).is_some()) => "SELECT",
         Statement::Copy(c) if c.is_from => "COPY FROM",
@@ -835,7 +836,7 @@ impl Session {
             let mut b = Binder::new(&cat, info, &hints);
             b.modifying_with = stmt.with().is_some_and(|w| w.modifying().is_some());
             let cols = match &stmt {
-                Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => describe_statement(&mut b, &stmt)?,
+                Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => describe_statement(&mut b, &stmt)?,
                 Statement::Explain { options, .. } => Some(explain_columns(crate::explain::options(options)?.format)),
                 Statement::Show { name } => Some(vec![OutputColumn { name: name.clone(), ty: DataType::Text, table_oid: None, attnum: None }]),
                 _ => None,
@@ -1297,7 +1298,7 @@ impl Session {
         match stmt {
             Statement::Vacuum { vacuum, rels } => vacuum_stmt(&cat, *vacuum, rels),
             Statement::Explain { options, stmt } => explain_stmt(storage, txn, &cat, &info, options, stmt, params, param_types, &ps),
-            Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => part.run_statement(txn, stmt, &mut self.ri),
+            Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => part.run_statement(txn, stmt, &mut self.ri),
             Statement::Copy(st) => {
                 let o = crate::copy::process_options(&st.options, st.is_from)?;
                 if !st.is_from {
@@ -2470,6 +2471,14 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
                 q
             }
         }
+        Statement::Merge(m) => {
+            let a = crate::merge::analyze(b, cat, m)?;
+            let p = crate::merge::plan(cat, info, m, a, ps)?;
+            let rel = open(&m.table, m.table_loc)?;
+            modify = Some(Modify { operation: "Merge", table: p.target.table.name.clone(), alias: shown(&rel, &p.target, m.alias.as_deref()), conflict: None });
+            own_catalog = p.own;
+            p.query
+        }
         _ => return pg_err!(code::FEATURE_NOT_SUPPORTED, "EXPLAIN of this statement is not implemented yet"),
     };
     if let (Some(m), Some(c)) = (&mut modify, &planned_conflict) {
@@ -2507,7 +2516,7 @@ fn copy_to_view(name: &str) -> PgError {
 
 /// The columns INSERT names: those of its list, or the first ones, as many
 /// as its source has (`width`, if that is a query)
-fn insert_items(targets: &[usize], source: &InsertSource, width: usize) -> Vec<InsertItem> {
+pub(crate) fn insert_items(targets: &[usize], source: &InsertSource, width: usize) -> Vec<InsertItem> {
     let width = match source {
         InsertSource::Values(rows) => rows.iter().map(Vec::len).max().unwrap_or(0),
         InsertSource::DefaultValues => 0,
@@ -2522,11 +2531,11 @@ fn insert_items(targets: &[usize], source: &InsertSource, width: usize) -> Vec<I
     targets.iter().take(width).enumerate().map(|(k, &column)| InsertItem { given: given(k), source: Some(k), default: None, column }).collect()
 }
 
-fn too_many_expressions(first: &Expr) -> PgError {
+pub(crate) fn too_many_expressions(first: &Expr) -> PgError {
     crate::analyze::errpos(PgError::new(code::SYNTAX_ERROR, "INSERT has more expressions than target columns"), first.location())
 }
 
-fn insert_targets(t: &TargetRel, stmt: &InsertStmt) -> PgResult<Vec<usize>> {
+pub(crate) fn insert_targets(t: &TargetRel, stmt: &InsertStmt) -> PgResult<Vec<usize>> {
     let cols = &stmt.columns;
     if cols.is_empty() {
         return Ok((0..t.width()).collect());
@@ -2869,18 +2878,7 @@ fn insert(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, i
     let target = crate::rewrite::resolve(cat, info, rel, Command::Insert, &mut items)?;
     let t = target.table;
     let set_column: Vec<usize> = update_set.iter().enumerate().map(|(k, _)| items[given + k].column).collect();
-    // rewriteTargetListIU(): GENERATED ALWAYS columns take only DEFAULT
-    // unless OVERRIDING SYSTEM VALUE; OVERRIDING USER VALUE ignores what
-    // is given for identity columns
-    items.retain(|x| x.overrides_default() && (t.columns[x.column].identity.is_none() || i.overriding != Some(false)));
-    if i.overriding != Some(true)
-        && let Some(x) = items.iter().find(|x| t.columns[x.column].identity == Some('a'))
-    {
-        let col = &t.columns[x.column];
-        return Err(PgError::new(code::GENERATED_ALWAYS, format!("cannot insert a non-DEFAULT value into column \"{}\"", col.name))
-            .with_detail(format!("Column \"{}\" is an identity column defined as GENERATED ALWAYS.", col.name))
-            .with_hint("Use OVERRIDING SYSTEM VALUE to override."));
-    }
+    check_overriding(t, &mut items, i.overriding)?;
 
     // Build the source rows as (target index -> value or DEFAULT)
     let source: Vec<Vec<Option<Datum>>> = match &i.source {
@@ -2952,32 +2950,10 @@ fn insert(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, i
         d.with_later = !w.ctes.iter().any(|c| read.contains(&c.name));
     }
     let mut new_rows: Vec<Row> = Vec::new();
-    for mut vals in source {
+    for vals in source {
         let check_src = TxnRows { storage, txn, catalog: cat };
         let check_ctx = ExecCtx::new(cat, &check_src, params, info);
-        let mut row: Row = vec![Datum::Null; t.columns.len()];
-        let mut provided = vec![false; t.columns.len()];
-        for x in &items {
-            let value = match x.source.and_then(|k| vals.get_mut(k)).and_then(Option::take) {
-                Some(d) => Some(d),
-                None => x.default.as_ref().map(|d| eval(d, &vec![], &check_ctx, None)).transpose()?,
-            };
-            if let Some(d) = value {
-                row[x.column] = d;
-                provided[x.column] = true;
-            }
-        }
-        // plain defaults first: PostgreSQL folds constant defaults while
-        // planning, so an error there happens before any nextval()
-        for serial_pass in [false, true] {
-            for ci in 0..t.columns.len() {
-                if !provided[ci] && seq_default(&t.columns[ci]) == serial_pass {
-                    row[ci] = eval_default(cat, t, ci, info)?;
-                }
-            }
-        }
-        check_not_null(t, &row)?;
-        crate::ri::check_row(t, &checks, &row, &check_ctx)?;
+        let row = new_row(cat, info, t, &items, vals, &checks, &check_ctx)?;
         if let Some(d) = &mut decider {
             d.row(txn, row)?;
             continue;
@@ -2994,8 +2970,62 @@ fn insert(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, i
         return Ok(ExecResult { tag: format!("INSERT 0 {}", new_rows.len()), ..returned? });
     }
     let returned = returning_result(storage, txn, cat, info, &rel, &target, i.alias.as_deref(), &i.returning, &new_rows, params, param_types, false, &i.with, &[]);
-    check_secondary_unique(storage, txn, t, &BTreeSet::new(), &new_rows)?;
-    for row in &new_rows {
+    write_insert(storage, txn, t, &new_rows)?;
+    let n = new_rows.len();
+    crate::ri::after_statement(&mut crate::ri::RiCtx::new(storage, txn, cat, info, ri), t, new_rows.iter().map(|r| crate::ri::Event::Insert(r.clone())).collect())?;
+    Ok(ExecResult { tag: format!("INSERT 0 {n}"), ..returned? })
+}
+
+/// rewriteTargetListIU(): GENERATED ALWAYS columns
+pub(crate) fn check_overriding(t: &Table, items: &mut Vec<InsertItem>, overriding: Option<bool>) -> PgResult<()> {
+    // rewriteTargetListIU(): GENERATED ALWAYS columns take only DEFAULT
+    // unless OVERRIDING SYSTEM VALUE; OVERRIDING USER VALUE ignores what
+    // is given for identity columns
+    items.retain(|x| x.overrides_default() && (t.columns[x.column].identity.is_none() || overriding != Some(false)));
+    if overriding != Some(true)
+        && let Some(x) = items.iter().find(|x| t.columns[x.column].identity == Some('a'))
+    {
+        let col = &t.columns[x.column];
+        return Err(PgError::new(code::GENERATED_ALWAYS, format!("cannot insert a non-DEFAULT value into column \"{}\"", col.name))
+            .with_detail(format!("Column \"{}\" is an identity column defined as GENERATED ALWAYS.", col.name))
+            .with_hint("Use OVERRIDING SYSTEM VALUE to override."));
+    }
+    Ok(())
+}
+
+/// A row to insert: what is given for its columns, and the defaults of the
+/// others. It has passed the table's NOT NULL and CHECK constraints
+pub(crate) fn new_row(cat: &Catalog, info: &SessionInfo, t: &Table, items: &[InsertItem], mut vals: Vec<Option<Datum>>, checks: &[(String, BExpr)], ctx: &ExecCtx) -> PgResult<Row> {
+    let mut row: Row = vec![Datum::Null; t.columns.len()];
+    let mut provided = vec![false; t.columns.len()];
+    for x in items {
+        let value = match x.source.and_then(|k| vals.get_mut(k)).and_then(Option::take) {
+            Some(d) => Some(d),
+            None => x.default.as_ref().map(|d| eval(d, &vec![], ctx, None)).transpose()?,
+        };
+        if let Some(d) = value {
+            row[x.column] = d;
+            provided[x.column] = true;
+        }
+    }
+    // plain defaults first: PostgreSQL folds constant defaults while
+    // planning, so an error there happens before any nextval()
+    for serial_pass in [false, true] {
+        for ci in 0..t.columns.len() {
+            if !provided[ci] && seq_default(&t.columns[ci]) == serial_pass {
+                row[ci] = eval_default(cat, t, ci, info)?;
+            }
+        }
+    }
+    check_not_null(t, &row)?;
+    crate::ri::check_row(t, checks, &row, ctx)?;
+    Ok(row)
+}
+
+/// ExecInsert()'s writes
+pub(crate) fn write_insert(storage: &Storage, txn: &mut Txn, t: &Table, new_rows: &[Row]) -> PgResult<()> {
+    check_secondary_unique(storage, txn, t, &BTreeSet::new(), new_rows)?;
+    for row in new_rows {
         let key = tree_key(storage, t, row);
         if storage.write(txn, t.oid, key.clone(), WriteMode::Insert, Some(row.clone()))? == Write::Duplicate {
             let pk = t.unique.iter().find(|u| u.primary).unwrap();
@@ -3003,9 +3033,7 @@ fn insert(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionInfo, i
         }
         add_index_entries(storage, txn, t, &key, row, None)?;
     }
-    let n = new_rows.len();
-    crate::ri::after_statement(&mut crate::ri::RiCtx::new(storage, txn, cat, info, ri), t, new_rows.iter().map(|r| crate::ri::Event::Insert(r.clone())).collect())?;
-    Ok(ExecResult { tag: format!("INSERT 0 {n}"), ..returned? })
+    Ok(())
 }
 
 /// The columns that DO UPDATE sets, added to those of the INSERT: a view
@@ -3047,7 +3075,7 @@ fn write_actions(storage: &Storage, txn: &mut Txn, t: &Table, c: &crate::conflic
 }
 
 /// The columns UPDATE sets, each once
-fn update_items(rel: &TargetRel, u: &UpdateStmt) -> PgResult<Vec<InsertItem>> {
+pub(crate) fn update_items(rel: &TargetRel, u: &UpdateStmt) -> PgResult<Vec<InsertItem>> {
     let mut items: Vec<InsertItem> = Vec::new();
     for ((c, _), loc) in u.assignments.iter().zip(&u.target_locs) {
         let column = rel.column_index(c).ok_or_else(|| crate::analyze::errpos(no_column(c, rel.name()), loc.get()))?;
@@ -3059,7 +3087,7 @@ fn update_items(rel: &TargetRel, u: &UpdateStmt) -> PgResult<Vec<InsertItem>> {
 }
 
 /// A binder for a part of a statement that may have WITH queries
-fn dml_binder<'a>(cat: &'a Catalog, info: &'a SessionInfo, param_types: &[Option<DataType>], with: &Option<WithClause>) -> PgResult<Binder<'a>> {
+pub(crate) fn dml_binder<'a>(cat: &'a Catalog, info: &'a SessionInfo, param_types: &[Option<DataType>], with: &Option<WithClause>) -> PgResult<Binder<'a>> {
     let mut b = Binder::new(cat, info, param_types);
     if let Some(w) = with {
         b.push_with(w)?;
@@ -3076,12 +3104,33 @@ fn join_plan(b: &mut Binder, cat: &Catalog, target: &Target, name: String, from:
     use crate::plan::{Plan, Query};
     let t = target.table;
     let (from_plan, width) = b.bind_dml_from(from)?;
-    let key = t.pk_columns().is_none() as usize;
+    let (scan, key, own) = keyed_scan(cat, target, name);
     let mut quals = target.quals.clone();
     if let Some(w) = w {
         b.set_expr_kind("WHERE");
         quals.push(target.on_join(b.bind_bool(w, "WHERE")?, key, width));
     }
+    let mut plan = Plan::NestLoop {
+        join: crate::plan::JoinType::Inner,
+        left: Box::new(scan),
+        right: Box::new(from_plan),
+        qual: None,
+        left_width: t.columns.len() + key,
+        right_width: width,
+    };
+    if let Some(qual) = quals.into_iter().reduce(|a, b| BExpr::And(Box::new(a), Box::new(b))) {
+        plan = Plan::Filter { input: Box::new(plan), qual };
+    }
+    let q = optimizer::optimize_query(Query { plan, columns: vec![] }, own.as_ref().unwrap_or(cat), ps);
+    Ok((q, width, own))
+}
+
+/// A scan of the target, for a join: its rows with their key, if that is
+/// not among the columns. With it, the number of such columns and the
+/// catalog to run it with, if not the usual one
+pub(crate) fn keyed_scan(cat: &Catalog, target: &Target, name: String) -> (crate::plan::Plan, usize, Option<Catalog>) {
+    let t = target.table;
+    let key = t.pk_columns().is_none() as usize;
     let mut cols: Vec<(String, DataType)> = crate::conflict::columns(t);
     let mut own = None;
     let mut table = t.name.clone();
@@ -3093,19 +3142,7 @@ fn join_plan(b: &mut Binder, cat: &Catalog, target: &Target, name: String, from:
         own = Some(c);
     }
     let rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols });
-    let mut plan = Plan::NestLoop {
-        join: crate::plan::JoinType::Inner,
-        left: Box::new(Plan::SeqScan { table, rel }),
-        right: Box::new(from_plan),
-        qual: None,
-        left_width: t.columns.len() + key,
-        right_width: width,
-    };
-    if let Some(qual) = quals.into_iter().reduce(|a, b| BExpr::And(Box::new(a), Box::new(b))) {
-        plan = Plan::Filter { input: Box::new(plan), qual };
-    }
-    let q = optimizer::optimize_query(Query { plan, columns: vec![] }, own.as_ref().unwrap_or(cat), ps);
-    Ok((q, width, own))
+    (crate::plan::Plan::SeqScan { table, rel }, key, own)
 }
 
 /// The rows UPDATE or DELETE is about: their keys and what they are, and
@@ -4630,6 +4667,10 @@ pub(crate) fn describe_statement(b: &mut Binder, stmt: &Statement) -> PgResult<O
             }
             Ok(())
         })?,
+        Statement::Merge(m) => {
+            let cat = b.catalog;
+            crate::merge::analyze(b, cat, m)?.columns()
+        }
         _ => None,
     })
 }
@@ -4651,6 +4692,7 @@ impl Part<'_> {
             Statement::Insert(i) => insert(storage, txn, cat, info, i, params, param_types, ri),
             Statement::Update(u) => update(storage, txn, cat, info, u, params, param_types, ps, ri),
             Statement::Delete(d) => delete(storage, txn, cat, info, d, params, param_types, ps, ri),
+            Statement::Merge(m) => crate::merge::merge(storage, txn, cat, info, m, params, param_types, ps, ri),
             Statement::Select(s) => {
                 let mut b = Binder::new(cat, info, param_types);
                 let q = optimizer::optimize_query(b.bind_select(s)?, cat, ps);

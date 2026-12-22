@@ -270,6 +270,11 @@ impl<'a> Parser<'a> {
                         self.update()?
                     } else if self.is_kw("delete") {
                         self.delete()?
+                    } else if self.is_kw("merge") {
+                        if with.recursive {
+                            return Err(PgError::new(code::SYNTAX_ERROR, "WITH RECURSIVE is not supported for MERGE statement"));
+                        }
+                        self.merge()?
                     } else {
                         self.i = start;
                         return Ok(Statement::Select(Box::new(self.select_stmt()?)));
@@ -278,6 +283,7 @@ impl<'a> Parser<'a> {
                         Statement::Insert(i) => i.with = Some(with),
                         Statement::Update(u) => u.with = Some(with),
                         Statement::Delete(d) => d.with = Some(with),
+                        Statement::Merge(m) => m.with = Some(with),
                         _ => unreachable!(),
                     }
                     Ok(s)
@@ -285,6 +291,7 @@ impl<'a> Parser<'a> {
                 "insert" => self.insert(),
                 "update" => self.update(),
                 "delete" => self.delete(),
+                "merge" => self.merge(),
                 "create" => self.create(),
                 "alter" => self.alter(),
                 "drop" => self.drop(),
@@ -865,6 +872,11 @@ impl<'a> Parser<'a> {
             if_not_exists = true;
         }
         let name = self.qualified_name()?;
+        if self.is_kw("with") || self.is_kw("without") {
+            // (of CREATE TABLE AS: a table without columns has parentheses)
+            self.table_options()?;
+            return self.create_table_as(name, if_not_exists, vec![]);
+        }
         if self.is_kw("as") {
             return self.create_table_as(name, if_not_exists, vec![]);
         }
@@ -877,6 +889,7 @@ impl<'a> Parser<'a> {
                 if self.peek_at(k - 1) == &Token::RParen {
                     if self.peek() == &Token::LParen {
                         let columns = self.paren_ident_list()?;
+                        self.table_options()?;
                         if self.is_kw("as") {
                             return self.create_table_as(name, if_not_exists, columns);
                         }
@@ -930,7 +943,45 @@ impl<'a> Parser<'a> {
             }
             self.expect(&Token::RParen)?;
         }
+        self.table_options()?;
         Ok(Statement::CreateTable(CreateTableStmt { name, if_not_exists, columns, constraints, source, comments }))
+    }
+
+    /// OptWith: WITH reloptions, or WITHOUT OIDS
+    fn table_options(&mut self) -> PgResult<()> {
+        if self.is_kw("without") && self.is_kw_at(1, "oids") {
+            self.next();
+            self.next();
+            return Ok(());
+        }
+        if !self.is_kw("with") || self.peek_at(1) != &Token::LParen {
+            return Ok(());
+        }
+        self.next();
+        self.next();
+        let mut options = Vec::new();
+        loop {
+            let (mut namespace, mut name) = (None, self.label()?);
+            if self.eat(&Token::Dot) {
+                namespace = Some(std::mem::replace(&mut name, self.label()?));
+            }
+            let value = if self.eat_op("=") {
+                let sign = if self.eat_op("-") { "-" } else { "" };
+                match self.next() {
+                    Token::Word(s) | Token::QuotedIdent(s) | Token::String(s) if sign.is_empty() => Some(s),
+                    Token::Integer(s) | Token::Float(s) => Some(format!("{sign}{s}")),
+                    _ => return Err(self.syntax_error()),
+                }
+            } else {
+                None
+            };
+            options.push(crate::reloptions::RelOption { namespace, name, value });
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect(&Token::RParen)?;
+        crate::reloptions::check_table_options(&options)
     }
 
     /// [CONSTRAINT name] PRIMARY KEY (cols) | UNIQUE (cols)
@@ -2053,30 +2104,8 @@ impl<'a> Parser<'a> {
         let table_loc = self.loc();
         let table = self.qualified_name()?;
         let alias = if self.eat_kw("as") { Some(self.ident()?) } else { None };
-        let mut columns = Vec::new();
-        let mut column_locs = Vec::new();
-        if self.peek() == &Token::LParen && !self.is_kw_at(1, "select") && !self.is_kw_at(1, "values") {
-            self.next();
-            loop {
-                column_locs.push(self.loc());
-                columns.push(self.ident()?);
-                if !self.eat(&Token::Comma) {
-                    break;
-                }
-            }
-            self.expect(&Token::RParen)?;
-        }
-        // OVERRIDING override_kind VALUE
-        let mut overriding = None;
-        if self.eat_kw("overriding") {
-            overriding = Some(if self.eat_kw("system") {
-                true
-            } else {
-                self.expect_kw("user")?;
-                false
-            });
-            self.expect_kw("value")?;
-        }
+        let (columns, column_locs) = if self.peek() == &Token::LParen && !self.is_kw_at(1, "select") && !self.is_kw_at(1, "values") { self.insert_column_list()? } else { (vec![], vec![]) };
+        let overriding = self.overriding()?;
         let source = if self.eat_kw("default") {
             self.expect_kw("values")?;
             InsertSource::DefaultValues
@@ -2084,12 +2113,7 @@ impl<'a> Parser<'a> {
             self.next();
             let mut rows: Vec<Vec<Expr>> = Vec::new();
             loop {
-                self.expect(&Token::LParen)?;
-                let mut row = vec![self.insert_value()?];
-                while self.eat(&Token::Comma) {
-                    row.push(self.insert_value()?);
-                }
-                self.expect(&Token::RParen)?;
+                let row = self.insert_row()?;
                 // transformValuesClause(): at exprLocation() of the sublist
                 if let Some(first) = rows.first()
                     && row.len() != first.len()
@@ -2111,6 +2135,45 @@ impl<'a> Parser<'a> {
         let on_conflict = if self.is_kw("on") { Some(Box::new(self.on_conflict(&table)?)) } else { None };
         let returning = self.returning()?;
         Ok(Statement::Insert(InsertStmt { with: None, table, table_loc, alias, columns, column_locs, source, on_conflict, returning, overriding }))
+    }
+
+    /// '(' insert_column_list ')'
+    fn insert_column_list(&mut self) -> PgResult<(Vec<String>, Vec<Loc>)> {
+        let (mut columns, mut locs) = (Vec::new(), Vec::new());
+        self.expect(&Token::LParen)?;
+        loop {
+            locs.push(self.loc());
+            columns.push(self.ident()?);
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect(&Token::RParen)?;
+        Ok((columns, locs))
+    }
+
+    /// [OVERRIDING override_kind VALUE]: SYSTEM (true) or USER
+    fn overriding(&mut self) -> PgResult<Option<bool>> {
+        if !self.eat_kw("overriding") {
+            return Ok(None);
+        }
+        let system = self.eat_kw("system");
+        if !system {
+            self.expect_kw("user")?;
+        }
+        self.expect_kw("value")?;
+        Ok(Some(system))
+    }
+
+    /// One row of VALUES
+    fn insert_row(&mut self) -> PgResult<Vec<Expr>> {
+        self.expect(&Token::LParen)?;
+        let mut row = vec![self.insert_value()?];
+        while self.eat(&Token::Comma) {
+            row.push(self.insert_value()?);
+        }
+        self.expect(&Token::RParen)?;
+        Ok(row)
     }
 
     /// opt_on_conflict
@@ -2344,6 +2407,75 @@ impl<'a> Parser<'a> {
         Ok(Statement::Update(UpdateStmt { with: None, table, table_loc, alias, assignments, target_locs, subscripts, multi, from, where_clause, returning }))
     }
 
+    /// MergeStmt
+    fn merge(&mut self) -> PgResult<Statement> {
+        self.expect_kw("merge")?;
+        self.expect_kw("into")?;
+        self.eat_kw("only");
+        let table_loc = self.loc();
+        let table = self.qualified_name()?;
+        self.eat_op("*");
+        let alias = self.opt_alias()?;
+        self.expect_kw("using")?;
+        let source = self.from_item()?;
+        self.expect_kw("on")?;
+        let on = self.expr()?;
+        let mut when = vec![self.merge_when(&table, table_loc)?];
+        while self.is_kw("when") {
+            when.push(self.merge_when(&table, table_loc)?);
+        }
+        let returning = self.returning()?;
+        Ok(Statement::Merge(Box::new(MergeStmt { with: None, table, table_loc, alias, source, on, when, returning })))
+    }
+
+    /// merge_when_clause
+    fn merge_when(&mut self, table: &str, table_loc: Loc) -> PgResult<MergeWhen> {
+        self.expect_kw("when")?;
+        let mut kind = MatchKind::Matched;
+        if self.eat_kw("not") {
+            self.expect_kw("matched")?;
+            kind = MatchKind::NotMatchedByTarget;
+            if self.eat_kw("by") {
+                if self.eat_kw("source") {
+                    kind = MatchKind::NotMatchedBySource;
+                } else {
+                    self.expect_kw("target")?;
+                }
+            }
+        } else {
+            self.expect_kw("matched")?;
+        }
+        let condition = if self.eat_kw("and") { Some(self.expr()?) } else { None };
+        self.expect_kw("then")?;
+        let table = table.to_string();
+        let on_target = kind != MatchKind::NotMatchedByTarget;
+        let action = if self.eat_kw("do") {
+            self.expect_kw("nothing")?;
+            MergeAction::Nothing
+        } else if on_target && self.eat_kw("delete") {
+            MergeAction::Delete
+        } else if on_target && self.eat_kw("update") {
+            self.expect_kw("set")?;
+            let (assignments, target_locs, subscripts, multi) = self.set_clause_list()?;
+            MergeAction::Update(UpdateStmt { with: None, table, table_loc, alias: None, assignments, target_locs, subscripts, multi, from: vec![], where_clause: None, returning: vec![] })
+        } else if !on_target && self.eat_kw("insert") {
+            // merge_insert
+            let (columns, column_locs) = if self.peek() == &Token::LParen { self.insert_column_list()? } else { (vec![], vec![]) };
+            let overriding = self.overriding()?;
+            let source = if columns.is_empty() && overriding.is_none() && self.eat_kw("default") {
+                self.expect_kw("values")?;
+                InsertSource::DefaultValues
+            } else {
+                self.expect_kw("values")?;
+                InsertSource::Values(vec![self.insert_row()?])
+            };
+            MergeAction::Insert(InsertStmt { with: None, table, table_loc, alias: None, columns, column_locs, source, on_conflict: None, returning: vec![], overriding })
+        } else {
+            return Err(self.syntax_error());
+        };
+        Ok(MergeWhen { kind, condition, action })
+    }
+
     fn delete(&mut self) -> PgResult<Statement> {
         self.expect_kw("delete")?;
         self.expect_kw("from")?;
@@ -2429,9 +2561,6 @@ impl<'a> Parser<'a> {
             if !self.eat(&Token::Comma) {
                 break;
             }
-        }
-        if self.is_kw("merge") {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "WITH in front of MERGE is not implemented yet"));
         }
         Ok(WithClause { recursive, ctes, outer: None })
     }

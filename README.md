@@ -98,7 +98,7 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **Window functions:** `OVER (...)`, `OVER name` and the `WINDOW` clause (with PARTITION BY, ORDER BY, and windows built on other windows), ROWS, RANGE and GROUPS frames with offset PRECEDING/FOLLOWING and EXCLUDE CURRENT ROW / GROUP / TIES, row_number, rank, dense_rank, percent_rank, cume_dist, ntile, lag, lead, first_value, last_value and nth_value (with PostgreSQL 19's RESPECT/IGNORE NULLS), and every supported aggregate as a window aggregate (with FILTER). RANGE offsets use the btree `in_range` rules for integers, floats, numeric, date, time, timestamp, timestamptz and interval. Window functions work in grouped queries (`rank() over (order by sum(x))`), and give PostgreSQL's errors in every clause that forbids them.
 - **Functions:** about 45 built-ins, covering string, math and session functions plus `pg_typeof`.
 - **Types:** bool, int2/4/8, float4/8, **numeric** (arbitrary precision with PostgreSQL's scale rules, `select_div_scale`, NaN/±Infinity and `numeric(p,s)`), text, `varchar(n)` and `char(n)`, `bit(n)` and `bit varying(n)` (with `B''`/`X''` constants, the bitwise operators and functions), **bytea** (below), plus date/time types (below). Unknown-literal and parameter type resolution work as in PostgreSQL.
-- **DDL/DML:** CREATE TABLE (PRIMARY KEY, UNIQUE, NOT NULL, CHECK, FOREIGN KEY / REFERENCES, DEFAULT, serial and identity columns, named constraints), CREATE / ALTER / DROP SEQUENCE, CREATE TABLE AS and SELECT INTO, ALTER TABLE (see below), DROP and TRUNCATE, `CREATE [UNIQUE] INDEX` / `DROP INDEX` / `ALTER INDEX ... RENAME`. INSERT supports VALUES, SELECT, DEFAULT VALUES and OVERRIDING SYSTEM / USER VALUE, and INSERT, UPDATE and DELETE all support RETURNING and WITH queries (of SELECTs) in front. Constraint errors carry PostgreSQL's messages and DETAIL lines.
+- **DDL/DML:** CREATE TABLE (PRIMARY KEY, UNIQUE, NOT NULL, CHECK, FOREIGN KEY / REFERENCES, DEFAULT, serial and identity columns, named constraints), CREATE / ALTER / DROP SEQUENCE, CREATE TABLE AS and SELECT INTO, ALTER TABLE (see below), DROP and TRUNCATE, `CREATE [UNIQUE] INDEX` / `DROP INDEX` / `ALTER INDEX ... RENAME`. INSERT supports VALUES, SELECT, DEFAULT VALUES and OVERRIDING SYSTEM / USER VALUE, and INSERT, UPDATE and DELETE all support RETURNING and WITH queries (of SELECTs) in front. Constraint errors carry PostgreSQL's messages and DETAIL lines. The storage parameters of CREATE TABLE (`WITH (fillfactor = 70, ...)`) are checked and otherwise ignored: they tune PostgreSQL's heap and vacuum, and are not shown by `\d+` or dumped.
 - **Transactions:** BEGIN, COMMIT and ROLLBACK (with AND CHAIN), isolation levels (see below), read-only transactions, `SAVEPOINT` / `RELEASE` / `ROLLBACK TO` (which also leaves the aborted state), the aborted-transaction state (25P02), and implicit transactions for multi-statement queries.  Also CHECKPOINT, DISCARD, `LOCK TABLE`, `SET TRANSACTION` (and `SET TRANSACTION SNAPSHOT` with `pg_export_snapshot()`), `PREPARE` / `EXECUTE` / `DEALLOCATE`, and SQL cursors (`DECLARE [SCROLL] CURSOR [WITH HOLD]`, `FETCH` and `MOVE` in every direction, `CLOSE`), whose results are computed at DECLARE.
 - **Protocol:** simple and extended query, text and binary formats (including binary numeric), typed or inferred parameters, NOTICE/WARNING messages, SQLSTATE plus detail, hint and the error position PostgreSQL reports, SET/SHOW and `set_config()`, and empty queries.
 
@@ -166,13 +166,23 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 
 ## WITH queries that change data
 
-`WITH d AS (DELETE FROM a WHERE ... RETURNING *) INSERT INTO b SELECT * FROM d` moves rows in one statement. INSERT, UPDATE and DELETE can be WITH queries of any SELECT, INSERT, UPDATE or DELETE, and of CREATE TABLE AS and COPY.
+`WITH d AS (DELETE FROM a WHERE ... RETURNING *) INSERT INTO b SELECT * FROM d` moves rows in one statement. INSERT, UPDATE, DELETE and MERGE can be WITH queries of any SELECT, INSERT, UPDATE, DELETE or MERGE, and of CREATE TABLE AS and COPY.
 
 - **What the parts see:** all of them see the tables as they were before the statement. Only RETURNING passes changes from one part to another.
 - **How often they run:** exactly once and to the end, even if nothing reads them or a LIMIT stops early.
 - **The same row in two parts:** the first change stays, and the other part skips the row. A query that something reads runs before its reader; one that nothing reads runs at the end. PostgreSQL mixes the parts row by row, so it can choose differently where the outcome depends on that.
 - **Constraints:** foreign keys are checked, and their actions run, after all parts.
-- **Not supported:** MERGE in WITH, and EXPLAIN ANALYZE of such statements.
+- **Not supported:** EXPLAIN ANALYZE of such statements.
+
+## MERGE
+
+- **Clauses:** `WHEN MATCHED`, `WHEN NOT MATCHED [BY TARGET]` and `WHEN NOT MATCHED BY SOURCE`, each with an optional `AND` condition, and the actions UPDATE, DELETE, INSERT and DO NOTHING. The first clause that applies to a row decides, as in PostgreSQL.
+- **RETURNING** with `merge_action()`. `old` and `new` are not supported yet.
+- **Also:** WITH in front of it, and MERGE inside WITH; updatable views; tables without a primary key; EXPLAIN.
+- **Planning:** target rows are looked up in the primary key or an index if the ON condition allows it. With `NOT MATCHED BY SOURCE`, or without such an index, the target is read once and joined.
+- **Order of the changes:** all deletes come first, then the updates, then the inserts, so only the final state has to be unique. PostgreSQL works row by row and may report a duplicate key that would be gone by the end.
+- **Concurrency:** if another session changes a matched row, or inserts the key first while MERGE waits for it, the statement runs again on the new state. PostgreSQL reports a duplicate key in the latter case.
+- **ON must be boolean.** PostgreSQL 19 accepts other types there and takes any value but 0 as true.
 
 ## INSERT ... ON CONFLICT
 
@@ -229,7 +239,7 @@ The optimizer pass:
 - **Conditions that do not depend on a row** (`WHERE (SELECT ...)`) are checked once, before the scan starts.
 - **Subqueries and views:** conditions on their columns move into them, below DISTINCT, GROUP BY (for the grouping columns) and set operations, so a filter on a view can use an index of its table.
 - **Conditions** are simplified (`NOT (a = 1)` is `a <> 1`, constant expressions are computed once) and cheap ones run first. A condition that is never true skips its scan.
-- **Other joins:** conditions in WHERE that read only one side of an inner join are pushed down to that side, and an equality between the two sides makes the join a **hash join** (inner and left joins). Catalog queries such as psql's `\d` rely on this: they list several relations in FROM and put every condition in WHERE.
+- **Other joins:** conditions in WHERE that read only one side of an inner join are pushed down to that side, and an equality between the two sides makes the join a **hash join**. Catalog queries such as psql's `\d` rely on this: they list several relations in FROM and put every condition in WHERE.
 
 UPDATE and DELETE use the same key ranges. The full WHERE condition is always rechecked, so an index plan can only narrow a scan, never change its result. `SET enable_indexscan = off` turns this off, and the test suite runs over 400 generated queries both ways to confirm the results match.
 
@@ -346,6 +356,7 @@ tests/compat/run.sh                         # psql output vs. a real PostgreSQL
 python3 tests/driver/psycopg_check.py 5433 5440   # driver-level comparison
 python3 tests/driver/reflection_check.py 5433 5440 # catalog introspection through psycopg and SQLAlchemy
 python3 tests/driver/scan_check.py 5433 5440      # scanner errors psql cannot send as written
+python3 tests/driver/merge_check.py 5433 5440   # MERGE: extended protocol, and sessions merging into the same rows
 python3 tests/driver/modifying_with_check.py 5433 5440   # INSERT, UPDATE and DELETE in WITH: extended protocol, and a queue emptied by six sessions
 python3 tests/driver/read_committed_check.py 5433 5440   # READ COMMITTED blocks under concurrency, stress runs included
 python3 tests/driver/upsert_check.py 5433 5440    # ON CONFLICT under concurrency, and a stress run
@@ -389,7 +400,7 @@ order ordered aggregates impose; `ruleutils.sql` covers how pg_get_expr, informa
 queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their
-errors; `modifying_with.sql` covers INSERT, UPDATE and DELETE inside WITH: what each part sees, rows and keys that two parts change, order, constraints, failures, savepoints, CREATE TABLE AS, COPY, prepared statements, EXPLAIN and the errors; `update_from.sql` covers UPDATE ... FROM, DELETE ... USING, WITH in front of INSERT, UPDATE and DELETE, and multiple-column SET; `transaction_modes.sql` covers isolation levels, read-only transactions and their settings; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
+errors; `merge.sql` covers MERGE: its actions, sources, RETURNING and merge_action(), conditions that hold without a source row, rows met twice, constraints, identity columns, views, WITH, the errors, and hashed right and full joins; `table_options.sql` covers the storage parameters of CREATE TABLE; `modifying_with.sql` covers INSERT, UPDATE and DELETE inside WITH: what each part sees, rows and keys that two parts change, order, constraints, failures, savepoints, CREATE TABLE AS, COPY, prepared statements, EXPLAIN and the errors; `update_from.sql` covers UPDATE ... FROM, DELETE ... USING, WITH in front of INSERT, UPDATE and DELETE, and multiple-column SET; `transaction_modes.sql` covers isolation levels, read-only transactions and their settings; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
 columns, views on views, check options, view defaults, RETURNING, the catalogs and EXPLAIN; `catalog.sql` covers psql's describe commands,
 catalog and information_schema queries, arrays, reg* types and
 set-returning functions; `alter_savepoint.sql` covers ALTER TABLE (including
@@ -450,7 +461,7 @@ The server's allocator does the counting (`memory.rs`), and `check_for_interrupt
   - DEFERRABLE UNIQUE and PRIMARY KEY constraints, EXCLUDE constraints, temporal (PERIOD) foreign keys and `ALTER CONSTRAINT`
   - session-local temporary tables (`CREATE TEMP TABLE` creates an ordinary table that outlives the session)
   - set-returning functions nested inside select-list expressions, LATERAL subqueries
-  - MERGE, `WHERE CURRENT OF`, `old` / `new` in RETURNING, COPY's BINARY and JSON formats; SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference, except those that change data, which run once)
+  - `WHERE CURRENT OF`, COPY of INSERT, UPDATE, DELETE or MERGE with RETURNING, `old` / `new` in RETURNING, COPY's BINARY and JSON formats; SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference, except those that change data, which run once)
   - record input, named composite types, and rows compared with subqueries
   - password authentication
 - **Sequences:** CACHE is stored and shown but values are handed out one at a time (as with CACHE 1), and a column can own only one sequence. `log_cnt` does not restart after a checkpoint as PostgreSQL's does.

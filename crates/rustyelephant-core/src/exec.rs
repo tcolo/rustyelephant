@@ -424,11 +424,10 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             if is_true(Some(qual), &vec![], ctx, outer)? { run(input, ctx, outer, sink) } else { Ok(true) }
         }
         Plan::NestLoop { join, left, right, qual, left_width, right_width } => {
-            if matches!(join, JoinType::Inner | JoinType::Left)
-                && let Some(q) = qual
+            if let Some(q) = qual
                 && let Some(keys) = hash_keys(q, *left_width)
             {
-                return hash_join(*join, left, right, q, &keys, *right_width, ctx, outer, sink);
+                return hash_join(*join, left, right, q, &keys, *left_width, *right_width, ctx, outer, sink);
             }
             // the right side runs when the left one has a row
             let mut inner: Option<(Vec<Row>, Vec<bool>)> = None;
@@ -1318,8 +1317,18 @@ pub fn hash_keys(q: &BExpr, lw: usize) -> Option<Vec<(BExpr, BExpr)>> {
     if keys.is_empty() { None } else { Some(keys) }
 }
 
-/// Hash join for inner and left joins: right rows are grouped by their key
-/// values; the full qual is still checked on every candidate pair.
+/// The right side of a hash join
+#[derive(Default)]
+struct Hashed {
+    rows: Vec<Row>,
+    /// the rows by the values of their keys
+    by_key: BTreeMap<Key, Vec<usize>>,
+    /// right and full joins: which rows have been joined
+    matched: Vec<bool>,
+}
+
+/// Hash join: right rows are grouped by their key values; the full qual is
+/// still checked on every candidate pair.
 #[allow(clippy::too_many_arguments)]
 fn hash_join(
     join: JoinType,
@@ -1327,32 +1336,41 @@ fn hash_join(
     right: &Plan,
     qual: &BExpr,
     keys: &[(BExpr, BExpr)],
+    left_width: usize,
     right_width: usize,
     ctx: &ExecCtx,
     outer: Option<&Outer>,
     sink: &mut Sink,
 ) -> PgResult<bool> {
-    let load = || -> PgResult<BTreeMap<Key, Vec<Row>>> {
-        let mut table: BTreeMap<Key, Vec<Row>> = BTreeMap::new();
+    let keep_right = matches!(join, JoinType::Right | JoinType::Full);
+    let load = || -> PgResult<Hashed> {
+        let mut table = Hashed::default();
         run(right, ctx, outer, &mut |rr| {
             let mut k = Vec::with_capacity(keys.len());
             for (_, re) in keys {
-                let v = eval(re, &rr, ctx, outer)?;
-                if v.is_null() {
-                    return Ok(true);
-                }
-                k.push(v);
+                k.push(eval(re, &rr, ctx, outer)?);
             }
-            table.entry(Key(k)).or_default().push(rr);
+            // a NULL key joins with nothing
+            let joins = !k.iter().any(Datum::is_null);
+            if joins {
+                table.by_key.entry(Key(k)).or_default().push(table.rows.len());
+            }
+            if joins || keep_right {
+                table.rows.push(rr);
+            }
             Ok(true)
         })?;
+        if keep_right {
+            table.matched = vec![false; table.rows.len()];
+        }
         Ok(table)
     };
     let mut table = None;
-    run(left, ctx, outer, &mut |lr| {
+    let more = run(left, ctx, outer, &mut |lr| {
         if table.is_none() {
             table = Some(load()?);
         }
+        let table = table.as_mut().expect("just loaded");
         let mut k = Vec::with_capacity(keys.len());
         let mut null = false;
         for (le, _) in keys {
@@ -1361,20 +1379,38 @@ fn hash_join(
             k.push(v);
         }
         let mut matched = false;
-        if !null && let Some(rows) = table.as_ref().and_then(|t| t.get(&Key(k))) {
-            for rr in rows {
+        if !null && let Some(found) = table.by_key.get(&Key(k)) {
+            for &i in found {
                 let mut row = lr.clone();
-                row.extend_from_slice(rr);
+                row.extend_from_slice(&table.rows[i]);
                 if is_true(Some(qual), &row, ctx, outer)? {
                     matched = true;
+                    if keep_right {
+                        table.matched[i] = true;
+                    }
                     if !sink(row)? {
                         return Ok(false);
                     }
                 }
             }
         }
-        if !matched && join == JoinType::Left { sink(null_extend(lr, right_width)) } else { Ok(true) }
-    })
+        if !matched && matches!(join, JoinType::Left | JoinType::Full) { sink(null_extend(lr, right_width)) } else { Ok(true) }
+    })?;
+    if !more || !keep_right {
+        return Ok(more);
+    }
+    let table = match table {
+        Some(t) => t,
+        None => load()?,
+    };
+    for (rr, _) in table.rows.into_iter().zip(table.matched).filter(|(_, m)| !m) {
+        let mut row = vec![Datum::Null; left_width];
+        row.extend(rr);
+        if !sink(row)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// textregexeq / texticregexeq (adt::regexp)

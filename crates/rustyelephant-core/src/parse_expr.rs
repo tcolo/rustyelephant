@@ -457,7 +457,13 @@ impl Transformer<'_> {
             self.make_op(op, Some(l), r)
             }
             Expr::Case { operand, whens, else_expr, .. } => self.transform_case(operand.as_deref(), whens, else_expr.as_deref()),
-            Expr::Func { name, args, star, distinct, filter, order_by, sql_syntax, .. } => {
+            Expr::Func { name, args, star, distinct, filter, order_by, sql_syntax, loc } => {
+                if name == "merge_action" && args.is_empty() {
+                    // transformMergeSupportFunc(): a column that only the
+                    // RETURNING list of MERGE has
+                    let col = Expr::ColumnRef(vec![crate::analyze::MERGE.into(), name.clone()], *loc);
+                    return self.transform_expr(&col).map_err(|_| crate::analyze::errpos(PgError::new(code::SYNTAX_ERROR, "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command"), loc.get()));
+                }
                 let base = name.strip_prefix("pg_catalog.").unwrap_or(name);
                 if crate::analyze::is_aggregate(base) {
                     let mut parts: Vec<&Expr> = args.iter().collect();

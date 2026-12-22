@@ -76,6 +76,9 @@ enum Mode {
 /// it belongs to bound again as an aggregated query
 const FORCE_AGG: &str = "XXAGG";
 
+/// the relation in the scope of MERGE's RETURNING that has merge_action()
+pub const MERGE: &str = "\0merge";
+
 #[derive(Debug, Clone)]
 struct AggCtx {
     group_exprs: Vec<BExpr>,
@@ -251,6 +254,40 @@ impl<'a> Binder<'a> {
         let e = s.entries.pop();
         s.unseen.extend(e);
         s.width /= 2;
+    }
+
+    /// MERGE's RETURNING list, over the target, the source and the action.
+    /// The source's columns come first in a *
+    pub fn bind_merge_returning(&mut self, items: &[SelectItem]) -> PgResult<(Vec<BExpr>, Vec<OutputColumn>)> {
+        let s = self.scope();
+        let saved = s.entries.clone();
+        s.entries.rotate_left(1);
+        let col = ScopeCol { name: "merge_action".into(), ty: DataType::Text, hidden: true, attnum: None };
+        s.entries.push(RangeEntry { alias: MERGE.into(), table_oid: None, cols: vec![col], offset: s.width, scalar: false, nullable: false });
+        self.set_expr_kind("RETURNING");
+        let r = self.bind_target_list(items);
+        self.scope().entries = saved;
+        r
+    }
+
+    /// setNamespaceForMergeWhen(): with only the target, which is the first
+    /// relation of the scope, or only the source to refer to, or both
+    pub fn with_visible<T>(&mut self, target: bool, source: bool, f: impl FnOnce(&mut Self) -> PgResult<T>) -> PgResult<T> {
+        let s = self.scope();
+        let (saved, unseen) = (s.entries.clone(), s.unseen.len());
+        if !source {
+            let hidden = s.entries.split_off(1);
+            s.unseen.extend(hidden);
+        }
+        if !target {
+            let hidden = s.entries.remove(0);
+            s.unseen.push(hidden);
+        }
+        let r = f(self);
+        let s = self.scope();
+        s.unseen.truncate(unseen);
+        s.entries = saved;
+        r
     }
 
     /// the ParseExprKind of the expressions bound next in the innermost
@@ -1546,7 +1583,7 @@ impl<'a> Binder<'a> {
         let (mut first, mut second): (Option<(&str, &str)>, Option<(&str, &str)>) = (None, None);
         for e in self.scopes.iter().rev().flat_map(|s| s.entries.iter().chain(&s.unseen)) {
             // joins duplicate the columns of other relations
-            if e.alias.is_empty() {
+            if e.alias.is_empty() || e.alias == MERGE {
                 continue;
             }
             let penalty = rel.map_or(0, |q| levenshtein(q, &e.alias));

@@ -1,0 +1,24 @@
+-- the storage parameters of CREATE TABLE
+create table o1(a int) with (nope=1);
+create table o1(a int) with (fillfactor=1);
+create table o1(a int) with (fillfactor=abc);
+create table o1(a int) with (fillfactor='70', parallel_workers=5000);
+create table o1(a int) with (autovacuum_enabled=maybe);
+create table o1(a int) with (autovacuum_vacuum_scale_factor=200);
+create table o1(a int) with (autovacuum_vacuum_scale_factor=x);
+create table o1(a int) with (vacuum_index_cleanup=perhaps);
+create table o1(a int) with (fillfactor=50, fillfactor=60);
+create table o1(a int) with (foo.bar=1);
+create table o1(a int) with (toast.fillfactor=50);
+create table o1(a int) with (toast.autovacuum_enabled=off, autovacuum_enabled, "Fillfactor"=3);
+create table o1(a int) with (oids);
+create table o1(a int) with ();
+create table o1(a int primary key, b text) with (oids=false, fillfactor=70, autovacuum_enabled=off, toast.autovacuum_enabled, autovacuum_vacuum_scale_factor=0.5, log_autovacuum_min_duration=-1);
+insert into o1 values (1, 'x');
+create table o2(a int) without oids;
+create table o3 with (fillfactor=70) as select * from o1;
+create table o4 (c, d) with (fillfactor=70) as select * from o1;
+select * from o4;
+create table o5 without oids as values (1);
+create table o6 with (fillfactor=70);
+drop table o1, o2, o3, o4, o5;
