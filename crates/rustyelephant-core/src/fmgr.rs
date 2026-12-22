@@ -9,6 +9,7 @@
 
 use crate::adt::float::FloatOp;
 use crate::adt::varbit::BitOp;
+use crate::adt::bytea::ByteaOp;
 use crate::adt::hashfn::HashOp;
 use crate::numeric::NumOp;
 use crate::adt::int::IntOp;
@@ -49,6 +50,49 @@ use ScalarFunc as F;
 
 /// (prosrc, implementation, argument handling)
 static TABLE: &[(&str, ScalarFunc, ArgMode)] = &[
+    // bytea.c, encode.c (and the bytea functions of oracle_compat.c,
+    // like.c, mbutils.c and cryptohashfuncs.c)
+    ("byteacat", F::Bytea(ByteaOp::Cat), Declared),
+    ("byteaoctetlen", F::Bytea(ByteaOp::OctetLength), Declared),
+    ("bytea_substr", F::Bytea(ByteaOp::Substr), Declared),
+    ("bytea_substr_no_len", F::Bytea(ByteaOp::SubstrNoLen), Declared),
+    ("byteaoverlay", F::Bytea(ByteaOp::Overlay), Declared),
+    ("byteaoverlay_no_len", F::Bytea(ByteaOp::OverlayNoLen), Declared),
+    ("byteapos", F::Bytea(ByteaOp::Position), Declared),
+    ("byteaGetByte", F::Bytea(ByteaOp::GetByte), Declared),
+    ("byteaSetByte", F::Bytea(ByteaOp::SetByte), Declared),
+    ("byteaGetBit", F::Bytea(ByteaOp::GetBit), Declared),
+    ("byteaSetBit", F::Bytea(ByteaOp::SetBit), Declared),
+    ("bytea_bit_count", F::Bytea(ByteaOp::BitCount), Declared),
+    ("bytea_reverse", F::Bytea(ByteaOp::Reverse), Declared),
+    ("byteatrim", F::Bytea(ByteaOp::Btrim), Declared),
+    ("bytealtrim", F::Bytea(ByteaOp::Ltrim), Declared),
+    ("byteartrim", F::Bytea(ByteaOp::Rtrim), Declared),
+    ("bytealike", F::Bytea(ByteaOp::Like), Declared),
+    ("byteanlike", F::Bytea(ByteaOp::NotLike), Declared),
+    ("like_escape_bytea", F::Bytea(ByteaOp::LikeEscape), Declared),
+    ("binary_encode", F::Bytea(ByteaOp::Encode), Declared),
+    ("binary_decode", F::Bytea(ByteaOp::Decode), Declared),
+    ("pg_convert_from", F::Bytea(ByteaOp::ConvertFrom), Declared),
+    ("pg_convert_to", F::Bytea(ByteaOp::ConvertTo), Declared),
+    ("pg_convert", F::Bytea(ByteaOp::Convert), Declared),
+    ("length_in_encoding", F::Bytea(ByteaOp::LengthInEncoding), Declared),
+    ("md5_bytea", F::Bytea(ByteaOp::Md5), Declared),
+    ("sha224_bytea", F::Bytea(ByteaOp::Sha224), Declared),
+    ("sha256_bytea", F::Bytea(ByteaOp::Sha256), Declared),
+    ("sha384_bytea", F::Bytea(ByteaOp::Sha384), Declared),
+    ("sha512_bytea", F::Bytea(ByteaOp::Sha512), Declared),
+    ("crc32_bytea", F::Bytea(ByteaOp::Crc32), Declared),
+    ("crc32c_bytea", F::Bytea(ByteaOp::Crc32c), Declared),
+    ("bytea_int2", F::Bytea(ByteaOp::ToInt2), Declared),
+    ("bytea_int4", F::Bytea(ByteaOp::ToInt4), Declared),
+    ("bytea_int8", F::Bytea(ByteaOp::ToInt8), Declared),
+    ("int2_bytea", F::Bytea(ByteaOp::FromInt2), Declared),
+    ("int4_bytea", F::Bytea(ByteaOp::FromInt4), Declared),
+    ("int8_bytea", F::Bytea(ByteaOp::FromInt8), Declared),
+    ("bytea_larger", F::Bytea(ByteaOp::Larger), Declared),
+    ("bytea_smaller", F::Bytea(ByteaOp::Smaller), Declared),
+    ("byteacmp", F::Bytea(ByteaOp::Cmp), Declared),
     // varbit.c
     ("bitcat", F::Bit(BitOp::Cat), Declared),
     ("bit_and", F::Bit(BitOp::And), Declared),

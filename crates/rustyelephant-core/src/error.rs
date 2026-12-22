@@ -105,6 +105,7 @@ pub mod code {
     pub const SUBSTRING_ERROR: &str = "22011";
     pub const INVALID_NAME: &str = "42602";
     pub const CHARACTER_NOT_IN_REPERTOIRE: &str = "22021";
+    pub const UNTRANSLATABLE_CHARACTER: &str = "22P05";
     pub const INDETERMINATE_DATATYPE: &str = "42P18";
     pub const WRONG_OBJECT_TYPE: &str = "42809";
     pub const INSUFFICIENT_PRIVILEGE: &str = "42501";

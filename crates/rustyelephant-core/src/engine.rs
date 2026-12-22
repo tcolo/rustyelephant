@@ -362,6 +362,7 @@ fn default_settings() -> BTreeMap<String, String> {
         ("is_superuser", "on"),
         ("default_table_access_method", "orioledb"),
         ("enable_indexscan", "on"),
+        ("bytea_output", "hex"),
     ] {
         m.insert(k.to_string(), v.to_string());
     }
@@ -497,20 +498,46 @@ impl Session {
                 break;
             }
         }
-        if implicit && self.txn.as_ref().is_some_and(|t| t.implicit) {
-            let mut t = self.txn.take().unwrap();
-            if t.failed {
-                self.ri.reset();
-                let _ = self.db.storage.abort(t.txn);
-            } else if let Err(e) = self.run_deferred(&mut t.txn) {
-                self.ri.reset();
-                let _ = self.db.storage.abort(t.txn);
-                out.push(Err(e));
-            } else if let Err(e) = self.db.storage.commit(t.txn) {
-                out.push(Err(e));
-            }
+        if implicit && let Err(e) = self.finish_implicit() {
+            out.push(Err(e));
         }
         out
+    }
+
+    /// End an implicit transaction block: commit it, or roll it back if a
+    /// statement in it failed (deferred constraints are checked first).
+    fn finish_implicit(&mut self) -> PgResult<()> {
+        if !self.txn.as_ref().is_some_and(|t| t.implicit) {
+            return Ok(());
+        }
+        let mut t = self.txn.take().unwrap();
+        if t.failed {
+            self.ri.reset();
+            let _ = self.db.storage.abort(t.txn);
+            Ok(())
+        } else if let Err(e) = self.run_deferred(&mut t.txn) {
+            self.ri.reset();
+            let _ = self.db.storage.abort(t.txn);
+            Err(e)
+        } else {
+            self.db.storage.commit(t.txn)
+        }
+    }
+
+    /// The extended protocol: an Execute outside a transaction block runs
+    /// in an implicit block that lasts until the next Sync, so the
+    /// statements of a pipeline commit or roll back together, as in
+    /// PostgreSQL (exec_execute_message / finish_xact_command at Sync).
+    pub fn begin_pipeline(&mut self) {
+        if self.txn.is_none() {
+            self.txn = Some(TxnState::new(self.db.storage.begin_for(self.info.pid), true));
+        }
+    }
+
+    /// The client's Sync: end the pipeline's implicit block.
+    pub fn sync(&mut self) -> PgResult<()> {
+        crate::stack::set_stack_base();
+        self.finish_implicit()
     }
 
     fn mark_failed(&mut self) {
@@ -652,8 +679,14 @@ impl Session {
         r
     }
 
+    /// bytea_output = escape?
+    pub fn bytea_escape(&self) -> bool {
+        self.settings.get("bytea_output").is_some_and(|v| v == "escape")
+    }
+
     fn execute_stmt_guts(&mut self, stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
         crate::datetime::set_ctx(self.datetime_ctx());
+        crate::adt::bytea::set_output_escape(self.bytea_escape());
         let db = self.db.clone();
         let storage = &db.storage;
         // Transaction control works in any state.
@@ -1370,6 +1403,7 @@ impl Session {
                         }
                         "ISO, MDY".to_string()
                     }
+                    "bytea_output" => crate::adt::bytea::parse_output_setting(value)?.to_string(),
                     "intervalstyle" if !value.eq_ignore_ascii_case("postgres") => {
                         return pg_err!(code::FEATURE_NOT_SUPPORTED, "only IntervalStyle postgres is implemented yet");
                     }

@@ -63,6 +63,18 @@ impl Drop for ConnSession {
     }
 }
 
+impl ConnSession {
+    /// Text output depends on the session (TimeZone, bytea_output): set
+    /// this thread's output context from it. Call it right before encoding
+    /// results, after the last await, since a task can resume on another
+    /// worker thread.
+    fn set_output_ctx(&self) {
+        let s = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        rustyelephant_core::datetime::set_ctx(s.datetime_ctx());
+        rustyelephant_core::adt::bytea::set_output_escape(s.bytea_escape());
+    }
+}
+
 struct Backend {
     db: Arc<Database>,
     parser: Arc<OxideQueryParser>,
@@ -159,6 +171,7 @@ fn hint_from_type(t: &Option<Type>) -> Option<DataType> {
         Type::FLOAT8 => DataType::Float8,
         Type::NUMERIC => DataType::Numeric(None),
         Type::TEXT => DataType::Text,
+        Type::BYTEA => DataType::Bytea,
         Type::VARCHAR => DataType::Varchar(None),
         Type::BPCHAR => DataType::Char(1),
         Type::DATE => DataType::Date,
@@ -258,6 +271,8 @@ fn datum_send(d: &Datum) -> Option<Vec<u8>> {
         Datum::Float4(v) => v.to_be_bytes().to_vec(),
         Datum::Float8(v) => v.to_be_bytes().to_vec(),
         Datum::Text(v) => v.as_bytes().to_vec(),
+        // byteasend: the bytes themselves
+        Datum::Bytea(v) => v.to_vec(),
         Datum::Numeric(n) => {
             let mut b = BytesMut::new();
             NumericWire(n.clone()).to_sql(&Type::NUMERIC, &mut b).ok()?;
@@ -507,6 +522,7 @@ impl SimpleQueryHandler for Backend {
             match r {
                 Ok(res) => {
                     send_notices(client, &res.notices).await?;
+                    sess.set_output_ctx();
                     out.push(to_response(res, &Format::UnifiedText)?);
                 }
                 Err(e) => out.push(Response::Error(Box::new(to_wire_error(e)))),
@@ -568,6 +584,17 @@ fn decode_params(portal: &Portal<Statement>, types: &[DataType]) -> PgWireResult
                 }
             }
             DataType::Oid if portal.parameter_format.format_for(i) == FieldFormat::Binary => portal.parameter::<u32>(i, &ty)?.map(Datum::Oid),
+            // bytearecv: the bytes themselves
+            DataType::Bytea if portal.parameter_format.format_for(i) == FieldFormat::Binary => {
+                portal.parameters.get(i).cloned().flatten().map(|b| rustyelephant_core::adt::bytea::datum(b.to_vec()))
+            }
+            DataType::Bytea => match portal.parameters.get(i).cloned().flatten() {
+                None => None,
+                Some(b) => {
+                    let s = String::from_utf8(b.to_vec()).map_err(|_| user_error(PgError::new("22021", "invalid byte sequence for encoding \"UTF8\"")))?;
+                    Some(rustyelephant_core::adt::bytea::datum(rustyelephant_core::adt::bytea::byteain(&s).map_err(user_error)?))
+                }
+            },
             DataType::Array(ref e) if portal.parameter_format.format_for(i) == FieldFormat::Binary => {
                 match portal.parameters.get(i).cloned().flatten() {
                     None => None,
@@ -617,24 +644,57 @@ impl ExtendedQueryHandler for Backend {
                 .map_err(|e| PgWireError::ApiError(Box::new(e)))?
             {
                 Ok((t, _)) => t,
-                Err(e) => return Ok(Response::Error(Box::new(to_wire_error(e)))),
+                // an Err (not Response::Error) makes pgwire discard the
+                // messages up to the next Sync, as PostgreSQL does
+                Err(e) => return Err(PgWireError::UserError(Box::new(to_wire_error(e)))),
             }
         };
         rustyelephant_core::datetime::set_ctx(sess.session.lock().unwrap_or_else(|e| e.into_inner()).datetime_ctx());
         let params = decode_params(portal, &types)?;
         let hints: Vec<Option<DataType>> = types.into_iter().map(Some).collect();
         let s3 = sess.clone();
-        let result = tokio::task::spawn_blocking(move || sess.session.lock().unwrap_or_else(|e| e.into_inner()).execute_stmt(&stmt, &params, &hints))
+        let result = tokio::task::spawn_blocking(move || {
+            let mut s = sess.session.lock().unwrap_or_else(|e| e.into_inner());
+            // the statements up to the next Sync share an implicit block
+            s.begin_pipeline();
+            s.execute_stmt(&stmt, &params, &hints)
+        })
             .await
             .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
         rustyelephant_core::datetime::set_ctx(s3.session.lock().unwrap_or_else(|e| e.into_inner()).datetime_ctx());
         match result {
             Ok(r) => {
                 send_notices(client, &r.notices).await?;
+                s3.set_output_ctx();
                 to_response(r, &portal.result_column_format)
             }
-            Err(e) => Ok(Response::Error(Box::new(to_wire_error(e)))),
+            Err(e) => Err(PgWireError::UserError(Box::new(to_wire_error(e)))),
         }
+    }
+
+    /// Sync ends the pipeline's implicit transaction block: commit it (or
+    /// roll it back after an error), report a failure at commit (deferred
+    /// constraints), then ReadyForQuery.
+    async fn on_sync<C>(&self, client: &mut C, _message: pgwire::messages::extendedquery::Sync) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let sess = self.session(client);
+        let r = tokio::task::spawn_blocking(move || sess.session.lock().unwrap_or_else(|e| e.into_inner()).sync())
+            .await
+            .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
+        if let Err(e) = r {
+            client.send(PgWireBackendMessage::ErrorResponse(to_wire_error(e).into())).await?;
+        }
+        client.portal_store().rm_portal(pgwire::api::DEFAULT_NAME);
+        client
+            .send(PgWireBackendMessage::ReadyForQuery(pgwire::messages::response::ReadyForQuery::new(client.transaction_status())))
+            .await?;
+        client.flush().await?;
+        Ok(())
     }
 
     async fn do_describe_statement<C>(&self, client: &mut C, stmt: &StoredStatement<Statement>) -> PgWireResult<DescribeStatementResponse>

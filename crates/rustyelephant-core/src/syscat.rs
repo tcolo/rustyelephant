@@ -510,6 +510,7 @@ fn base_types() -> &'static [TypeRow] {
             r(D::Json, -1, false, 'U', false, 'i'),
             r(D::Bit(0), -1, false, 'V', false, 'i'),
             r(D::Varbit(None), -1, false, 'V', true, 'i'),
+            r(D::Bytea, -1, false, 'U', false, 'i'),
         ]
     })
 }

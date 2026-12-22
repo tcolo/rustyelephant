@@ -18,7 +18,7 @@
 //! Not ported: moving-aggregate (inverse transition), combine and
 //! serialization functions (no parallel aggregation), ordered-set and
 //! hypothetical-set aggregates, and the aggregates over types rustyelephant
-//! lacks (money, bit, inet, json/jsonb, xml, ranges, bytea, ...).
+//! lacks (money, inet, json/jsonb, xml, ranges, ...).
 
 use crate::adt::float::{Accum, AccumFinal, RegrAccum, RegrFinal};
 use crate::datetime::Interval;
@@ -70,6 +70,8 @@ pub enum Internal {
     /// varlena.c string_agg's StringInfo, with the length of the leading
     /// delimiter to skip
     StringAgg { buf: String, cursor: usize },
+    /// bytea.c bytea_string_agg's StringInfo of bytes
+    ByteaAgg { buf: Vec<u8>, cursor: usize },
 }
 
 /// A transition value: a datum (possibly NULL) or an internal state
@@ -200,7 +202,7 @@ fn has_transfn(src: &str, input: &[DataType]) -> bool {
         "int8inc" | "int8inc_any" | "int8inc_float8_float8" | "int2_sum" | "int4_sum" | "float4pl" | "float8pl" | "booland_statefunc"
         | "boolor_statefunc" | "float4_accum" | "float8_accum" | "float8_regr_accum" | "int2_avg_accum" | "int4_avg_accum"
         | "numeric_avg_accum" | "numeric_accum" | "int8_accum" | "int2_accum" | "int4_accum" | "int8_avg_accum" | "interval_avg_accum"
-        | "string_agg_transfn" | "any_value_transfn" => true,
+        | "string_agg_transfn" | "bytea_string_agg_transfn" | "any_value_transfn" => true,
         // array_agg over a type rustyelephant has arrays of
         "array_agg_transfn" => input.first().is_some_and(|t| !t.is_array() && DataType::from_oid(t.array_oid()).is_some()),
         "int2and" | "int4and" | "int8and" | "int2or" | "int4or" | "int8or" | "int2xor" | "int4xor" | "int8xor" => true,
@@ -220,7 +222,7 @@ fn larger_smaller(src: &str) -> Option<bool> {
         return None;
     };
     let base = base.strip_suffix('_').unwrap_or(base);
-    matches!(base, "int2" | "int4" | "int8" | "float4" | "float8" | "numeric" | "text" | "bpchar" | "date" | "time" | "timestamp" | "timestamptz" | "interval" | "oid" | "array")
+    matches!(base, "int2" | "int4" | "int8" | "float4" | "float8" | "numeric" | "text" | "bpchar" | "date" | "time" | "timestamp" | "timestamptz" | "interval" | "oid" | "array" | "bytea")
         .then_some(larger)
 }
 
@@ -424,6 +426,26 @@ fn transfn(def: &AggDef, state: TransValue, args: &[Datum], arg_type: &DataType)
             }
             Ok(state)
         }
+        // bytea.c bytea_string_agg_transfn(state, value, delimiter)
+        "bytea_string_agg_transfn" => {
+            let mut state = state;
+            if let Datum::Bytea(v) = &args[0] {
+                let first = state.is_null();
+                if first {
+                    state = TransValue::Internal(Box::new(Internal::ByteaAgg { buf: Vec::new(), cursor: 0 }));
+                }
+                if let Some(Internal::ByteaAgg { buf, cursor }) = internal_mut(&mut state) {
+                    if let Some(Datum::Bytea(delim)) = args.get(1) {
+                        buf.extend_from_slice(delim);
+                        if first {
+                            *cursor = delim.len();
+                        }
+                    }
+                    buf.extend_from_slice(v);
+                }
+            }
+            Ok(state)
+        }
         // any_value_transfn(state, value): keep the first value
         "any_value_transfn" => Ok(state),
         other => pg_err!(code::FEATURE_NOT_SUPPORTED, "transition function {other} is not implemented yet"),
@@ -489,6 +511,7 @@ fn has_finalfn(src: &str) -> bool {
             | "interval_sum"
             | "array_agg_finalfn"
             | "string_agg_finalfn"
+            | "bytea_string_agg_finalfn"
     )
 }
 
@@ -615,6 +638,10 @@ fn finalfn(src: &str, state: &TransValue, arg_type: &DataType) -> PgResult<Datum
         },
         "string_agg_finalfn" => match internal {
             Some(Internal::StringAgg { buf, cursor }) => Datum::Text(buf[*cursor..].to_string()),
+            _ => Datum::Null,
+        },
+        "bytea_string_agg_finalfn" => match internal {
+            Some(Internal::ByteaAgg { buf, cursor }) => crate::adt::bytea::datum(buf[*cursor..].to_vec()),
             _ => Datum::Null,
         },
         other => return pg_err!(code::FEATURE_NOT_SUPPORTED, "final function {other} is not implemented yet"),
