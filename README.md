@@ -272,6 +272,7 @@ python3 tests/driver/scan_check.py 5433 5440      # scanner errors psql cannot s
 python3 tests/driver/fk_race_check.py 5433 5440   # foreign keys under concurrency, and a stress run
 python3 tests/driver/cancel_check.py 5440         # cancel requests and clients that go away
 python3 tests/driver/memory_check.py target/release/rustyelephant-server  # memory limits; starts its own server
+python3 tests/driver/ddl_race_check.py 5440       # concurrent DDL on the same tables
 python3 tests/driver/deep_query_check.py 5440     # very deep and very long statements
 python3 tests/driver/sequence_check.py 5433 5440  # currval/lastval per session, concurrent nextval
 python3 tests/storage/crash_and_concurrency.py target/release/rustyelephant-server
