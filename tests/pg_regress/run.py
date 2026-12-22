@@ -222,7 +222,11 @@ class Server:
             stdout=log, stderr=log, cwd=self.work)
         for _ in range(600):
             if self.proc.poll() is not None:
-                sys.exit("server did not start, see " + log.name)
+                # keep the data directory that would not open
+                keep = os.path.join(self.a.out, "failed-data")
+                shutil.rmtree(keep, ignore_errors=True)
+                shutil.copytree(os.path.join(self.work, "data"), keep, dirs_exist_ok=True)
+                sys.exit("server did not start, see " + log.name + "; its data directory is in " + keep)
             if self.up():
                 return
             time.sleep(0.05)

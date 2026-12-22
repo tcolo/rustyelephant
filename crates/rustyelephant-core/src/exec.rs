@@ -994,6 +994,7 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
             let rows = run_sublink(plan, row, ctx, outer)?;
             match kind {
                 SubLinkKind::Exists => Ok(Datum::Bool(!rows.is_empty() != *negated)),
+                SubLinkKind::Quantified => unreachable!("a quantified sublink runs as its ScalarArrayOp"),
                 SubLinkKind::Array => {
                     let elem = plan.columns[0].ty.clone();
                     Ok(crate::types::ArrayVal::new(rows.iter().map(|r| r[0].clone()).collect(), &elem))

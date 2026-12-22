@@ -67,6 +67,19 @@ impl Database {
                 _ => "table".to_string(),
             };
             let oid = *oid as u32;
+            if kind == "view" {
+                match crate::views::load(name, oid, sql) {
+                    Ok(v) => {
+                        cat.views.insert(name.clone(), v);
+                    }
+                    Err(e) => {
+                        if self.reported_broken.lock().unwrap_or_else(|e| e.into_inner()).insert(oid) {
+                            eprintln!("catalog: the definition of view \"{name}\" (oid {oid}) cannot be read: {}; stored as: {sql}", e.message);
+                        }
+                    }
+                }
+                continue;
+            }
             if kind == "schema" {
                 cat.schema_comment = Some(if sql == "\u{0}" { None } else { Some(sql.clone()) });
                 continue;
@@ -154,7 +167,7 @@ fn quote_ident(s: &str) -> String {
 
 impl Catalog {
     fn relation_exists(&self, name: &str) -> bool {
-        self.tables.contains_key(name) || self.sequences.contains_key(name) || self.tables.values().any(|t| t.indexes.iter().any(|i| i.name == name))
+        self.tables.contains_key(name) || self.sequences.contains_key(name) || self.views.contains_key(name) || self.tables.values().any(|t| t.indexes.iter().any(|i| i.name == name))
     }
 }
 
@@ -1078,6 +1091,8 @@ impl Session {
                 Ok(ExecResult::command(&format!("SELECT {n}")))
             }
             Statement::CreateIndex(ci) => create_index(storage, txn, &cat, ci),
+            Statement::CreateView(c) => crate::views::create_view(storage, txn, &cat, &info, c),
+            Statement::DropView { names, if_exists, cascade } => crate::views::drop_views(storage, txn, &cat, names, *if_exists, *cascade),
             Statement::DeclareCursor { name, hold, query } => {
                 if self.autocommit_stmt && !*hold {
                     return pg_err!(code::NO_ACTIVE_SQL_TRANSACTION, "DECLARE CURSOR can only be used in transaction blocks");
@@ -1176,6 +1191,9 @@ impl Session {
                     if cat.sequences.contains_key(n) {
                         return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("\"{n}\" is not a table")).with_hint("Use DROP SEQUENCE to remove a sequence."));
                     }
+                    if cat.views.contains_key(n) {
+                        return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("\"{n}\" is not a table")).with_hint("Use DROP VIEW to remove a view."));
+                    }
                     if !cat.tables.contains_key(n) && !cat.broken.contains_key(n) {
                         if *if_exists {
                             notices.push(("NOTICE", format!("table \"{n}\" does not exist, skipping")));
@@ -1197,6 +1215,8 @@ impl Session {
                         storage.mark_ddl(txn, b.oid)?;
                     }
                 }
+                // views read the dropped tables
+                crate::views::drop_dependents(storage, txn, &cat, names, *cascade, &mut notices)?;
                 // foreign keys of other tables depend on the dropped tables
                 let mut deps: Vec<(String, String, String)> = Vec::new();
                 for n in names {
@@ -2845,6 +2865,9 @@ fn alter_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionIn
         if let Some(s) = cat.sequences.get(&a.table) {
             return crate::sequence::alter_table_on_sequence(storage, txn, cat, s, &a.actions);
         }
+        if let Some(v) = cat.views.get(&a.table) {
+            return crate::views::alter_view(storage, txn, cat, info, v, &a.actions, a.view);
+        }
         if a.if_exists {
             return Ok(ExecResult::command("ALTER TABLE").with_notice(format!("relation \"{}\" does not exist, skipping", a.table)));
         }
@@ -2964,6 +2987,34 @@ fn alter_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionIn
                     }
                     return Err(no_column(name, &t.name));
                 };
+                // views that read the column
+                let vdeps = crate::views::views_using_column(cat, &old.name, name);
+                if !vdeps.is_empty() {
+                    if !*cascade {
+                        let mut lines: Vec<String> = Vec::new();
+                        for v in &vdeps {
+                            lines.push(format!("view {v} depends on column {name} of table {}", t.name));
+                            for (d, on) in crate::views::dependency_tree(cat, v) {
+                                lines.push(format!("view {d} depends on {on}"));
+                            }
+                        }
+                        return Err(PgError::new("2BP01", format!("cannot drop column {name} of table {} because other objects depend on it", t.name))
+                            .with_detail(lines.join("\n"))
+                            .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
+                    }
+                    let mut all: Vec<String> = Vec::new();
+                    for v in &vdeps {
+                        for d in std::iter::once(v.clone()).chain(crate::views::dependent_views_deep(cat, v)) {
+                            if !all.contains(&d) {
+                                all.push(d);
+                            }
+                        }
+                    }
+                    notices.push(("NOTICE", cascade_notice(&all.iter().map(|v| format!("view {v}")).collect::<Vec<_>>())));
+                    for v in &all {
+                        storage.write(txn, CATALOG_TREE, vec![Datum::Text(v.clone())], WriteMode::Delete, None)?;
+                    }
+                }
                 // foreign keys that reference the column depend on it
                 let deps: Vec<(String, String)> = cat
                     .referencing(&old.name)
@@ -3057,6 +3108,10 @@ fn alter_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionIn
             }
             AlterAction::AlterType { column, type_name, using } => {
                 let i = col_of(&t, column)?;
+                if let Some(v) = crate::views::views_using_column(cat, &old.name, column).first() {
+                    return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot alter type of a column used by a view or rule")
+                        .with_detail(format!("rule _RETURN on view {v} depends on column \"{column}\".")));
+                }
                 let to = type_name.resolve()?;
                 let from = t.columns[i].ty.clone();
                 let e = match (&src[i], using) {
@@ -3145,6 +3200,9 @@ fn alter_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionIn
                 if t.column_index(to).is_some() {
                     return pg_err!(code::DUPLICATE_COLUMN, "column \"{to}\" of relation \"{}\" already exists", t.name);
                 }
+                if !crate::views::views_using_column(cat, &old.name, from).is_empty() {
+                    return pg_err!(code::FEATURE_NOT_SUPPORTED, "renaming a column that a view uses is not implemented yet");
+                }
                 freeze_seq_names(&mut t);
                 t.columns[i].name = to.clone();
                 t.rename_comment(crate::catalog::CommentTarget::Column(from.clone()), crate::catalog::CommentTarget::Column(to.clone()));
@@ -3161,6 +3219,9 @@ fn alter_table(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &SessionIn
             AlterAction::RenameTable { to } => {
                 if to != &t.name && cat.relation_exists(to) {
                     return pg_err!(code::DUPLICATE_TABLE, "relation \"{to}\" already exists");
+                }
+                if !crate::views::dependent_views(cat, &old.name).is_empty() {
+                    return pg_err!(code::FEATURE_NOT_SUPPORTED, "renaming a table that a view uses is not implemented yet");
                 }
                 freeze_seq_names(&mut t);
                 let from = t.name.clone();
@@ -3381,7 +3442,37 @@ fn comment_on(storage: &Storage, txn: &mut Txn, cat: &Catalog, on: &crate::ast::
             None => Err(cat.missing(n)),
         }
     };
+    // a view's comments
+    let view_target = match on {
+        O::View(n) => match cat.views.get(n) {
+            Some(v) => Some((v, T::Table)),
+            None if cat.relation_exists(n) => return pg_err!(code::WRONG_OBJECT_TYPE, "\"{n}\" is not a view"),
+            None => return Err(cat.missing(n)),
+        },
+        O::Column(n, c) if let Some(v) = cat.views.get(n) => {
+            if !v.columns.iter().any(|x| &x.0 == c) {
+                return pg_err!(code::UNDEFINED_COLUMN, "column \"{c}\" of relation \"{n}\" does not exist");
+            }
+            Some((v, T::Column(c.clone())))
+        }
+        _ => None,
+    };
+    if let Some((v, target)) = view_target {
+        let mut v = v.clone();
+        match text {
+            Some(s) => {
+                v.comments.insert(target, s);
+            }
+            None => {
+                v.comments.remove(&target);
+            }
+        }
+        storage.mark_ddl(txn, v.oid)?;
+        crate::views::write_view(storage, txn, &v)?;
+        return Ok(ExecResult::command("COMMENT"));
+    }
     let (t, target) = match on {
+        O::View(_) => unreachable!(),
         O::Table(n) => (table(n)?, T::Table),
         O::Column(n, c) => {
             let t = table(n)?;
@@ -3477,7 +3568,7 @@ fn alter_index_rename(storage: &Storage, txn: &mut Txn, cat: &Catalog, info: &Se
     let constraint = t.unique.iter().any(|u| u.name == name);
     if constraint {
         // renaming a constraint's index renames the constraint too
-        let a = AlterTableStmt { table: t.name.clone(), if_exists: false, actions: vec![AlterAction::RenameConstraint { from: name.into(), to: to.into() }] };
+        let a = AlterTableStmt { view: false, table: t.name.clone(), if_exists: false, actions: vec![AlterAction::RenameConstraint { from: name.into(), to: to.into() }] };
         alter_table(storage, txn, cat, info, &a)?;
         return Ok(ExecResult::command("ALTER INDEX"));
     }

@@ -161,6 +161,10 @@ struct Inner {
     seq_state: BTreeMap<(TreeId, u16), SeqVal>,
     next_oid: u32,
     pending_drops: Vec<(TreeId, Csn)>,
+    /// files of trees whose drop was redone by recovery: the current
+    /// checkpoint's image still names them, so they go only once the next
+    /// checkpoint is current
+    dead_files: Vec<PathBuf>,
     chkp: u64,
     dir: Option<PathBuf>,
     opts: Options,
@@ -356,6 +360,7 @@ impl Storage {
             seq_state: BTreeMap::new(),
             next_oid: FIRST_NORMAL_OID,
             pending_drops: vec![],
+            dead_files: vec![],
             chkp: 0,
             dir: dir.map(|d| d.to_path_buf()),
             opts,
@@ -1190,7 +1195,7 @@ fn checkpoint_locked(g: &mut Inner) -> PgResult<()> {
         let _ = fs::remove_file(map_path(&dir, id, g.chkp));
     }
     let _ = fs::remove_file(wal_path(&dir, g.chkp));
-    for p in dropped_files {
+    for p in dropped_files.into_iter().chain(std::mem::take(&mut g.dead_files)) {
         let _ = fs::remove_file(p);
     }
     g.chkp = new;
@@ -1277,8 +1282,12 @@ fn recover(g: &mut Inner, dir: &Path) -> PgResult<()> {
                             }
                         }
                         WalOp::DropTree { tree } => {
+                            // the checkpoint image may still list the tree:
+                            // a crash before the next checkpoint must find
+                            // its file and map again
                             if let Some(p) = g.bt.drop_tree(tree) {
-                                let _ = fs::remove_file(p);
+                                g.dead_files.push(p);
+                                g.dead_files.push(map_path(dir, tree, chkp));
                             }
                         }
                         WalOp::Put { tree, key, row } => {

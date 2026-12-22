@@ -112,6 +112,7 @@ pub mod code {
     pub const OBJECT_NOT_IN_PREREQUISITE_STATE: &str = "55000";
     pub const DEPENDENT_OBJECTS_STILL_EXIST: &str = "2BP01";
     pub const GENERATED_ALWAYS: &str = "428C9";
+    pub const INVALID_TABLE_DEFINITION: &str = "42P16";
 }
 
 #[macro_export]

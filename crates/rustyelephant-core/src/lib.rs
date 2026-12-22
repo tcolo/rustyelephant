@@ -34,6 +34,8 @@ pub mod plan;
 pub mod ri;
 pub mod ruleutils;
 pub mod types;
+pub mod viewdef;
+pub mod views;
 
 pub use engine::{CopyIo, Database, ExecResult, Session, TxnEvent, TxnStatus};
 pub use error::{PgError, PgResult};

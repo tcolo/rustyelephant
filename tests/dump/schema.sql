@@ -53,3 +53,8 @@ INSERT INTO audit (who, what, n) VALUES ('ann', E'line1\nline2', 1.5), ('bob', '
 INSERT INTO tickets (ref) VALUES (1), (NULL), (3);
 INSERT INTO gone (a, c) VALUES (1, 2), (3, 4);
 SELECT setval('customers_id_seq', 10);
+CREATE VIEW big_spenders AS SELECT c.id, c.email, sum(o.price * o."Qty") AS spent FROM customers c JOIN "Order Items" o ON o.customer_id = c.id GROUP BY c.id, c.email HAVING sum(o.price) > 1;
+CREATE VIEW spender_names (who) AS SELECT email FROM big_spenders WHERE spent > 0 ORDER BY email;
+CREATE VIEW scored AS SELECT name, score FROM customers WHERE score > 1 WITH LOCAL CHECK OPTION;
+COMMENT ON VIEW scored IS 'scored customers';
+COMMENT ON COLUMN scored.score IS 'the score';

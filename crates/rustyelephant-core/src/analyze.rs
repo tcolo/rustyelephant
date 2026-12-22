@@ -135,13 +135,15 @@ pub struct Binder<'a> {
     hidden_ctes: Vec<String>,
     /// binding a function in FROM that may see the FROM items before it
     lateral_from: bool,
+    /// views being expanded (rewriter recursion)
+    view_depth: usize,
 }
 
 type Typed = (BExpr, DataType);
 
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, session: &'a SessionInfo, param_hints: &[Option<DataType>]) -> Self {
-        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), lateral_from: false }
+        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), lateral_from: false, view_depth: 0 }
     }
 
     /// Final parameter types; unresolved ones default to text (as PG does
@@ -896,6 +898,51 @@ impl<'a> Binder<'a> {
                 if name.contains('.') {
                     return Err(errpos(PgError::new(code::UNDEFINED_TABLE, format!("relation \"{name}\" does not exist")), loc.get()));
                 }
+                // a view: its query, bound on its own (ApplyRetrieveRule)
+                if let Some(v) = self.catalog.views.get(name) {
+                    if self.view_depth > 32 {
+                        return pg_err!("42P17", "infinite recursion detected in rules for relation \"{name}\"");
+                    }
+                    let saved_scopes = std::mem::replace(&mut self.scopes, vec![Scope::new()]);
+                    let saved_ctes = std::mem::take(&mut self.ctes);
+                    let saved_hidden = std::mem::take(&mut self.hidden_ctes);
+                    self.view_depth += 1;
+                    let r = self.bind_select(&v.query);
+                    self.view_depth -= 1;
+                    self.scopes = saved_scopes;
+                    self.ctes = saved_ctes;
+                    self.hidden_ctes = saved_hidden;
+                    let mut q = r.map_err(|mut e| {
+                        e.position = None;
+                        e
+                    })?;
+                    // the columns the view was created with, as it was created
+                    let n = v.columns.len();
+                    let exact = q.columns.len() == n && q.columns.iter().zip(&v.columns).all(|(c, (_, t))| c.ty == *t);
+                    if !exact {
+                        let exprs: Vec<BExpr> = (0..n)
+                            .map(|i| {
+                                let from = q.columns.get(i).map(|c| c.ty.clone()).unwrap_or(DataType::Unknown);
+                                if from == v.columns[i].1 { BExpr::Column(i) } else { BExpr::Cast { expr: Box::new(BExpr::Column(i)), from, to: v.columns[i].1.clone(), explicit: false } }
+                            })
+                            .collect();
+                        let plan = std::mem::replace(&mut q.plan, Plan::Result);
+                        q.plan = Plan::Project { input: Box::new(plan), exprs };
+                        q.columns.truncate(n);
+                    }
+                    for (c, (vn, vt)) in q.columns.iter_mut().zip(&v.columns) {
+                        c.name = vn.clone();
+                        c.ty = vt.clone();
+                    }
+                    let mut ent = RangeEntry {
+                        alias: alias.clone().unwrap_or_else(|| name.clone()),
+                        table_oid: Some(v.oid),
+                        cols: v.columns.iter().enumerate().map(|(i, (cn, ty))| ScopeCol { name: cn.clone(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) }).collect(),
+                        offset: 0,
+                    };
+                    apply_col_aliases(&mut ent, col_aliases)?;
+                    return Ok((Plan::SubqueryScan { query: Box::new(q) }, vec![ent], n));
+                }
                 // a sequence reads as its one data row
                 if let Some(s) = self.catalog.sequences.get(name) {
                     let cols = [("last_value", DataType::Int8), ("log_cnt", DataType::Int8), ("is_called", DataType::Bool)];
@@ -1608,6 +1655,11 @@ impl<'a> Binder<'a> {
             need |= b.ty != a.ty;
             casts.push(self.coerce(BExpr::Column(i), &b.ty, &a.ty, false)?);
         }
+        // generate_recursion_path(): UNION without ALL de-duplicates with a
+        // hash table, so every column type needs a hash opclass
+        if !*all && q1.columns.iter().any(|c| !type_is_hashable(&c.ty)) {
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "could not implement recursive UNION").with_detail("All column datatypes must be hashable."));
+        }
         let rec_plan = if need { Plan::Project { input: Box::new(q2.plan), exprs: casts } } else { q2.plan };
         Ok(Query { plan: Plan::RecursiveUnion { id, all: *all, nonrec: Box::new(q1.plan), rec: Box::new(rec_plan) }, columns: q1.columns })
     }
@@ -2169,7 +2221,7 @@ fn refs_current_row(e: &BExpr) -> bool {
 }
 
 /// FigureColname(): the output column name for an unnamed target.
-fn figure_colname(e: &Expr) -> String {
+pub(crate) fn figure_colname(e: &Expr) -> String {
     let (name, _) = figure_colname_internal(e);
     name.unwrap_or_else(|| "?column?".into())
 }
@@ -2707,6 +2759,7 @@ impl Binder<'_> {
                 let i = self.coerce(i, &it, &DataType::Int8, false)?;
                 Ok((BExpr::Subscript { expr: Box::new(c), index: Box::new(i) }, ty))
             }
+            Node::SubLink { kind: crate::plan::SubLinkKind::Quantified, test, .. } => self.exec_node(*test.expect("quantified sublink test")),
             Node::SubLink { kind, test, query, .. } => {
                 let test = match test {
                     Some(t) => Some(Box::new(self.exec_node(*t)?.0)),
@@ -2738,6 +2791,17 @@ impl Binder<'_> {
                     args = next;
                 }
                 Ok((args.pop().unwrap(), DataType::Bool))
+            }
+            // a row IS NULL when every field is; IS NOT NULL when none is
+            Node::NullTest { arg, is_null } if matches!(&*arg, Node::RowExpr { .. }) => {
+                let Node::RowExpr { args, .. } = *arg else { unreachable!() };
+                let mut tests: Vec<Node> = args.into_iter().map(|a| Node::NullTest { arg: Box::new(a), is_null }).collect();
+                // ROW() IS NULL and ROW() IS NOT NULL are both true
+                if tests.is_empty() {
+                    return Ok((BExpr::Const(Datum::Bool(true)), DataType::Bool));
+                }
+                let n = if tests.len() == 1 { tests.pop().unwrap() } else { Node::BoolExpr { op: BoolOp::And, args: tests } };
+                self.exec_node(n)
             }
             Node::NullTest { arg, is_null } => {
                 let (b, _) = self.exec_node(*arg)?;
@@ -3441,5 +3505,14 @@ impl Binder<'_> {
             crate::fmgr::Impl::Cat(func) => BExpr::Cat { func, args: out, ty: ty.clone() },
         };
         Ok((e, ty))
+    }
+}
+
+/// Does the type have a hash opclass? (bit, varbit and json have none)
+fn type_is_hashable(t: &DataType) -> bool {
+    match t {
+        DataType::Bit(_) | DataType::Varbit(_) | DataType::Json => false,
+        DataType::Array(e) => type_is_hashable(e),
+        _ => true,
     }
 }

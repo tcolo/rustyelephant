@@ -186,7 +186,7 @@ pub struct AggSpec {
     pub result_type: DataType,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SubLinkKind {
     Exists,
     /// expr IN (subquery), with comparison already resolved
@@ -194,6 +194,9 @@ pub enum SubLinkKind {
     Scalar,
     /// ARRAY(subquery)
     Array,
+    /// expr op ANY/ALL (subquery): `test` is the ScalarArrayOpExpr of the
+    /// left operand over ARRAY(subquery), which is what runs
+    Quantified,
 }
 
 /// An analyzed, typed expression.

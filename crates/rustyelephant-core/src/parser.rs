@@ -404,6 +404,8 @@ impl<'a> Parser<'a> {
                         CommentOn::Index(self.qualified_name()?)
                     } else if self.eat_kw("sequence") {
                         CommentOn::Sequence(self.qualified_name()?)
+                    } else if self.eat_kw("view") {
+                        CommentOn::View(self.qualified_name()?)
                     } else if self.eat_kw("constraint") {
                         let name = self.ident()?;
                         self.expect_kw("on")?;
@@ -678,7 +680,23 @@ impl<'a> Parser<'a> {
     fn create(&mut self) -> PgResult<Statement> {
         let start = self.toks[self.i].pos;
         self.expect_kw("create")?;
+        let or_replace = if self.is_kw("or") && self.is_kw_at(1, "replace") {
+            self.next();
+            self.next();
+            true
+        } else {
+            false
+        };
         let _ = self.eat_kw("temp") || self.eat_kw("temporary") || self.eat_kw("unlogged");
+        if self.is_kw("recursive") && self.is_kw_at(1, "view") {
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "CREATE RECURSIVE VIEW is not implemented yet"));
+        }
+        if self.eat_kw("view") {
+            return self.create_view(or_replace);
+        }
+        if or_replace {
+            return Err(self.statement_not_implemented("CREATE OR REPLACE"));
+        }
         let unique = self.eat_kw("unique");
         if self.eat_kw("index") {
             return self.create_index(unique);
@@ -701,7 +719,7 @@ impl<'a> Parser<'a> {
             return Ok(Statement::CreateSequence { name, if_not_exists, options, comment });
         }
         if unique || !self.eat_kw("table") {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "only CREATE TABLE and CREATE INDEX are implemented yet"));
+            return Err(self.statement_not_implemented(if unique { "CREATE UNIQUE" } else { "CREATE" }));
         }
         let mut if_not_exists = false;
         if self.is_kw("if") {
@@ -995,8 +1013,9 @@ impl<'a> Parser<'a> {
             return Ok(Statement::AlterSequence { name, if_exists, action });
         }
         let is_index = self.eat_kw("index");
-        if !is_index && !self.eat_kw("table") {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "only ALTER TABLE and ALTER INDEX are implemented yet"));
+        let view = !is_index && self.eat_kw("view");
+        if !is_index && !view && !self.eat_kw("table") {
+            return Err(self.statement_not_implemented("ALTER"));
         }
         let mut if_exists = false;
         if self.is_kw("if") && self.is_kw_at(1, "exists") {
@@ -1026,7 +1045,7 @@ impl<'a> Parser<'a> {
                 self.expect_kw("to")?;
                 AlterAction::RenameColumn { from, to: self.ident()? }
             };
-            return Ok(Statement::AlterTable(AlterTableStmt { table, if_exists, actions: vec![action] }));
+            return Ok(Statement::AlterTable(AlterTableStmt { view, table, if_exists, actions: vec![action] }));
         }
         let mut actions = Vec::new();
         loop {
@@ -1035,7 +1054,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        Ok(Statement::AlterTable(AlterTableStmt { table, if_exists, actions }))
+        Ok(Statement::AlterTable(AlterTableStmt { view, table, if_exists, actions }))
     }
 
     fn alter_action(&mut self, table: &str) -> PgResult<AlterAction> {
@@ -1583,8 +1602,93 @@ impl<'a> Parser<'a> {
         Ok(crate::datetime::interval_out(&t))
     }
 
+    /// ViewStmt, after CREATE [OR REPLACE] [TEMP] VIEW
+    /// "CREATE FUNCTION is not implemented yet": the statement's next
+    /// word names what is missing
+    fn statement_not_implemented(&self, verb: &str) -> PgError {
+        match self.peek() {
+            Token::Word(w) => PgError::new(code::FEATURE_NOT_SUPPORTED, format!("{verb} {} is not implemented yet", w.to_uppercase())),
+            _ => self.syntax_error(),
+        }
+    }
+
+    fn create_view(&mut self, or_replace: bool) -> PgResult<Statement> {
+        let name = self.qualified_name()?;
+        let mut columns = Vec::new();
+        let mut col_types = Vec::new();
+        if self.eat(&Token::LParen) {
+            loop {
+                columns.push(self.ident()?);
+                // rustyelephant extension, in stored definitions: the type
+                if !matches!(self.peek(), Token::Comma | Token::RParen) {
+                    col_types.push(self.type_name()?);
+                }
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+        }
+        if self.is_kw("with") && self.peek_at(1) == &Token::LParen {
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "view options (WITH (...)) are not implemented yet"));
+        }
+        self.expect_kw("as")?;
+        let start = self.toks[self.i].pos;
+        let query = self.select_stmt()?;
+        let end = self.toks[self.i].pos;
+        let query_sql = self.sql[start..end].trim().to_string();
+        let mut check_option = None;
+        if self.is_kw("with") && (self.is_kw_at(1, "check") || self.is_kw_at(1, "cascaded") || self.is_kw_at(1, "local")) {
+            self.next();
+            let kind = if self.eat_kw("local") {
+                "local"
+            } else {
+                self.eat_kw("cascaded");
+                "cascaded"
+            };
+            self.expect_kw("check")?;
+            self.expect_kw("option")?;
+            check_option = Some(kind.to_string());
+        }
+        let mut comments = Vec::new();
+        if self.eat_kw("comments") {
+            use crate::catalog::CommentTarget as T;
+            self.expect(&Token::LParen)?;
+            loop {
+                let target = if self.eat_kw("table") {
+                    T::Table
+                } else {
+                    self.expect_kw("column")?;
+                    T::Column(self.ident()?)
+                };
+                comments.push((target, self.sconst()?));
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+        }
+        Ok(Statement::CreateView(Box::new(CreateViewStmt { name, or_replace, columns, col_types, query, query_sql, check_option, comments })))
+    }
+
     fn drop(&mut self) -> PgResult<Statement> {
         self.expect_kw("drop")?;
+        if self.eat_kw("view") {
+            let mut if_exists = false;
+            if self.eat_kw("if") {
+                self.expect_kw("exists")?;
+                if_exists = true;
+            }
+            let mut names = vec![self.qualified_name()?];
+            while self.eat(&Token::Comma) {
+                names.push(self.qualified_name()?);
+            }
+            let cascade = self.eat_kw("cascade");
+            if !cascade {
+                self.eat_kw("restrict");
+            }
+            return Ok(Statement::DropView { names, if_exists, cascade });
+        }
         if self.eat_kw("index") {
             self.eat_kw("concurrently");
             let mut if_exists = false;
@@ -1601,7 +1705,7 @@ impl<'a> Parser<'a> {
         }
         let sequence = self.eat_kw("sequence");
         if !sequence && !self.eat_kw("table") {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "only DROP TABLE, DROP SEQUENCE and DROP INDEX are implemented yet"));
+            return Err(self.statement_not_implemented("DROP"));
         }
         let mut if_exists = false;
         if self.eat_kw("if") {

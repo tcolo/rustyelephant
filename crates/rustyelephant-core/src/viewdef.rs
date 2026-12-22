@@ -1,0 +1,562 @@
+//! pg_get_viewdef(): a view's query analyzed into the shape of
+//! PostgreSQL's Query tree (range table entries with their reference names,
+//! the join tree, target list, sort and group clauses), with every
+//! expression transformed by parse_expr.rs, then printed by
+//! ruleutils.rs's port of get_query_def().
+//!
+//! The analysis covers SELECT with joins, subqueries in FROM and in
+//! expressions, set-returning functions, grouping, aggregates, window
+//! functions, set operations, ORDER BY, LIMIT and OFFSET. Anything else
+//! (WITH, VALUES, ...) fails, and the caller falls back to the query text.
+
+use crate::analyze::SessionInfo;
+use crate::ast::{self, Expr, FromItem, JoinKind, SelectItem, SelectStmt};
+use crate::catalog::Catalog;
+use crate::error::{code, PgError, PgResult};
+use crate::nodes::{expr_type, Node};
+use crate::parse_expr::{ParseState, Transformer};
+use crate::pg_err;
+use crate::types::{DataType, Datum};
+
+/// A query level, as get_query_def() sees it
+#[derive(Debug, Clone, Default)]
+pub struct DQuery {
+    /// output columns: expression and result name
+    pub targets: Vec<(Node, String)>,
+    /// None: no DISTINCT; Some(empty): DISTINCT; else DISTINCT ON
+    pub distinct: Option<Vec<Node>>,
+    pub from: Vec<DFrom>,
+    pub quals: Option<Node>,
+    pub group: Vec<Node>,
+    pub having: Option<Node>,
+    /// expression, DESC, NULLS FIRST
+    pub order: Vec<(Node, bool, bool)>,
+    pub limit: Option<Node>,
+    pub offset: Option<Node>,
+    pub setop: Option<DSetOp>,
+    /// the windows of the query's window functions
+    pub windows: Vec<DWindow>,
+    /// the reference name and column name of each Var index
+    pub names: Vec<(String, String)>,
+    /// context.varprefix: Vars are qualified
+    pub varprefix: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DWindow {
+    /// OVER name: a window of the WINDOW clause
+    pub name: Option<String>,
+    pub partition: Vec<Node>,
+    pub order: Vec<(Node, bool, bool)>,
+    pub frame: Option<ast::WindowFrame>,
+    pub frame_nodes: Vec<Node>,
+}
+
+#[derive(Debug, Clone)]
+pub enum DSetOp {
+    Leaf(Box<DQuery>),
+    Op { op: ast::SetOp, all: bool, left: Box<DSetOp>, right: Box<DSetOp> },
+}
+
+#[derive(Debug, Clone)]
+pub enum DFrom {
+    /// a relation; `alias` when the reference name differs from it
+    Rel { name: String, alias: Option<String>, col_aliases: Vec<String> },
+    Sub { query: Box<DQuery>, alias: String, col_aliases: Vec<String> },
+    Func { expr: Node, alias: Option<String>, col_aliases: Vec<String>, ordinality: bool },
+    Join { kind: JoinKind, left: Box<DFrom>, right: Box<DFrom>, quals: Option<Node>, using: Vec<String> },
+}
+
+/// One query level of the analysis: its columns, as Var indexes
+struct Level {
+    /// (reference name, column name, type); "" for a join's merged columns
+    cols: Vec<(String, String, DataType)>,
+    windows: Vec<DWindow>,
+    named_windows: Vec<ast::WindowSpec>,
+}
+
+pub struct Analyzer<'c> {
+    cat: &'c Catalog,
+    sess: &'c SessionInfo,
+    levels: Vec<Level>,
+    /// how deeply the query being analyzed is nested (any kind of subquery)
+    depth: usize,
+    /// sublink queries, referenced by index from Node::SubLink
+    pub subs: Vec<DQuery>,
+}
+
+fn unsupported(what: &str) -> PgError {
+    PgError::new(code::FEATURE_NOT_SUPPORTED, format!("deparsing {what} is not implemented yet"))
+}
+
+impl<'c> Analyzer<'c> {
+    pub fn new(cat: &'c Catalog, sess: &'c SessionInfo) -> Self {
+        Analyzer { cat, sess, levels: Vec::new(), depth: 0, subs: Vec::new() }
+    }
+
+    fn transform(&mut self, e: &Expr) -> PgResult<Node> {
+        let mut t = Transformer { ps: self };
+        t.transform_expr(e)
+    }
+
+    /// The columns of a relation named in FROM
+    fn relation_columns(&self, name: &str) -> PgResult<Vec<(String, DataType)>> {
+        if let Some(t) = self.cat.tables.get(name) {
+            return Ok(t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect());
+        }
+        if let Some(v) = self.cat.views.get(name) {
+            return Ok(v.columns.clone());
+        }
+        if self.cat.sequences.contains_key(name) {
+            return Ok(vec![("last_value".into(), DataType::Int8), ("log_cnt".into(), DataType::Int8), ("is_called".into(), DataType::Bool)]);
+        }
+        if let Some(d) = crate::syscat::lookup(name) {
+            return Ok(crate::syscat::columns(d).to_vec());
+        }
+        pg_err!(code::UNDEFINED_TABLE, "relation \"{name}\" does not exist")
+    }
+
+    /// One FROM item: its deparse form, its reference names' columns, and
+    /// how many range table entries it makes
+    fn from_item(&mut self, f: &FromItem, cols: &mut Vec<(String, String, DataType)>, rtes: &mut usize) -> PgResult<DFrom> {
+        match f {
+            FromItem::Table { name, alias, col_aliases, .. } => {
+                *rtes += 1;
+                let mut rc = self.relation_columns(name)?;
+                for (c, a) in rc.iter_mut().zip(col_aliases) {
+                    c.0 = a.clone();
+                }
+                let refname = alias.clone().unwrap_or_else(|| name.clone());
+                // set_relation_column_names(): print every column's name
+                // when an alias renames any
+                let real = self.relation_columns(name)?;
+                let changed = rc.iter().zip(&real).any(|(a, r)| a.0 != r.0);
+                let print: Vec<String> = if changed { rc.iter().map(|c| c.0.clone()).collect() } else { vec![] };
+                let alias = if alias.is_some() || changed { Some(refname.clone()) } else { None };
+                cols.extend(rc.into_iter().map(|(n, t)| (refname.clone(), n, t)));
+                Ok(DFrom::Rel { name: name.clone(), alias, col_aliases: print })
+            }
+            FromItem::Subquery { query, alias, col_aliases } => {
+                *rtes += 1;
+                // not LATERAL: the subquery sees only enclosing queries' levels
+                let saved = std::mem::take(&mut self.levels);
+                let r = self.query(query, None);
+                self.levels = saved;
+                let q = r?;
+                let refname = if alias.is_empty() { "unnamed_subquery".to_string() } else { alias.clone() };
+                let mut print = Vec::new();
+                for (i, (_, n)) in q.targets.iter().enumerate() {
+                    let name = col_aliases.get(i).cloned().unwrap_or_else(|| n.clone());
+                    print.push(name.clone());
+                    cols.push((refname.clone(), name, DataType::from_oid(expr_type(&q.targets[i].0)).unwrap_or(DataType::Unknown)));
+                }
+                if col_aliases.is_empty() {
+                    print.clear();
+                }
+                Ok(DFrom::Sub { query: Box::new(q), alias: refname, col_aliases: print })
+            }
+            FromItem::Function { name, args, alias, col_aliases, ordinality, loc } => {
+                *rtes += 1;
+                let call = Expr::Func { name: name.clone(), args: args.clone(), star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc: *loc };
+                let node = self.transform(&call)?;
+                let refname = alias.clone().unwrap_or_else(|| name.rsplit('.').next().unwrap_or(name).to_string());
+                let ty = DataType::from_oid(expr_type(&node)).unwrap_or(DataType::Unknown);
+                let mut fcols: Vec<(String, DataType)> = match ty {
+                    DataType::Record => return Err(unsupported("a record-returning function in FROM")),
+                    t => vec![(col_aliases.first().cloned().unwrap_or_else(|| refname.clone()), t)],
+                };
+                if *ordinality {
+                    fcols.push((col_aliases.get(1).cloned().unwrap_or_else(|| "ordinality".into()), DataType::Int8));
+                }
+                // a function's column names are always printed
+                let print: Vec<String> = fcols.iter().map(|c| c.0.clone()).collect();
+                cols.extend(fcols.into_iter().map(|(n, t)| (refname.clone(), n, t)));
+                Ok(DFrom::Func { expr: node, alias: Some(refname), col_aliases: print, ordinality: *ordinality })
+            }
+            FromItem::Join { kind, left, right, on, using, natural } => {
+                *rtes += 1;
+                let start = cols.len();
+                let l = self.from_item(left, cols, rtes)?;
+                let mid = cols.len();
+                let r = self.from_item(right, cols, rtes)?;
+                let using: Vec<String> = if *natural {
+                    let rn: Vec<String> = cols[mid..].iter().map(|c| c.1.clone()).collect();
+                    cols[start..mid].iter().map(|c| c.1.clone()).filter(|n| rn.contains(n)).collect()
+                } else {
+                    using.clone()
+                };
+                // the merged columns of USING come first, marked "\0"; they
+                // print as the left input's column (the right's for RIGHT
+                // JOIN), and unqualified for FULL JOIN
+                let sides = cols.split_off(start);
+                for u in &using {
+                    let lc = sides[..mid - start].iter().find(|c| &c.1 == u);
+                    let rc = sides[mid - start..].iter().find(|c| &c.1 == u);
+                    let t = lc.map(|c| c.2.clone()).unwrap_or(DataType::Unknown);
+                    let from = match kind {
+                        JoinKind::Full => String::new(),
+                        JoinKind::Right => rc.map(|c| c.0.trim_start_matches('\0').to_string()).unwrap_or_default(),
+                        _ => lc.map(|c| c.0.trim_start_matches('\0').to_string()).unwrap_or_default(),
+                    };
+                    cols.push((format!("\0{from}"), u.clone(), t));
+                }
+                cols.extend(sides);
+                let quals = match on {
+                    Some(e) => {
+                        self.levels.last_mut().unwrap().cols = cols.clone();
+                        Some(self.transform(e)?)
+                    }
+                    None => None,
+                };
+                let kind = if *natural && using.is_empty() && *kind == JoinKind::Inner { JoinKind::Cross } else { *kind };
+                Ok(DFrom::Join { kind, left: Box::new(l), right: Box::new(r), quals, using })
+            }
+        }
+    }
+
+    /// Analyze one SELECT. `names`: the result column names (the view's)
+    pub fn query(&mut self, s: &SelectStmt, names: Option<&[String]>) -> PgResult<DQuery> {
+        if s.with.is_some() {
+            return Err(unsupported("WITH"));
+        }
+        if let Some((op, all, right)) = &s.set_op {
+            let _ = (op, all, right);
+            let mut body = s.clone();
+            body.order_by = vec![];
+            body.limit = None;
+            body.offset = None;
+            let tree = self.setop_leaf(&body, names)?;
+            let lq = leftmost(&tree).clone();
+            let mut q = DQuery { targets: lq.targets.clone(), names: lq.names.clone(), varprefix: lq.varprefix, ..Default::default() };
+            q.setop = Some(tree);
+            // ORDER BY of a set operation: by output column
+            for o in &s.order_by {
+                let idx = match &o.expr {
+                    Expr::Literal(ast::Literal::Integer(n), _) => n.parse::<usize>().ok().filter(|n| *n >= 1).map(|n| n - 1),
+                    Expr::ColumnRef(p, _) if p.len() == 1 => q.targets.iter().position(|t| t.1 == p[0]),
+                    _ => None,
+                };
+                let Some(i) = idx.filter(|i| *i < q.targets.len()) else { return Err(unsupported("this ORDER BY of a set operation")) };
+                q.order.push((q.targets[i].0.clone(), o.desc, o.nulls_first.unwrap_or(o.desc)));
+            }
+            self.levels.push(Level { cols: vec![], windows: vec![], named_windows: vec![] });
+            let lim = s.limit.as_ref().map(|e| self.transform(e)).transpose();
+            let off = s.offset.as_ref().map(|e| self.transform(e)).transpose();
+            self.levels.pop();
+            q.limit = lim?;
+            q.offset = off?;
+            return Ok(q);
+        }
+        let mut cols = Vec::new();
+        let mut rtes = 0;
+        let nested = self.depth > 0;
+        self.levels.push(Level { cols: vec![], windows: vec![], named_windows: s.window.clone() });
+        self.depth += 1;
+        let r = self.query_body(s, names, &mut cols, &mut rtes);
+        self.depth -= 1;
+        let lvl = self.levels.pop().unwrap();
+        let mut q = r?;
+        q.windows = lvl.windows;
+        q.names = cols.iter().map(|c| (c.0.trim_start_matches('\0').to_string(), c.1.clone())).collect();
+        q.varprefix = nested || rtes != 1;
+        Ok(q)
+    }
+
+    fn setop_leaf(&mut self, s: &SelectStmt, names: Option<&[String]>) -> PgResult<DSetOp> {
+        if let Some((op, all, right)) = &s.set_op
+            && s.order_by.is_empty()
+            && s.limit.is_none()
+            && s.offset.is_none()
+        {
+            // the parser's wrapper for a left side that is itself a set
+            // operation: SELECT * FROM (left) "*SELECT*" op right
+            let wrapped = match s.from.as_slice() {
+                [FromItem::Subquery { query, alias, col_aliases }]
+                    if alias == "*SELECT*" && col_aliases.is_empty() && matches!(s.targets.as_slice(), [SelectItem::Star(None)]) && s.where_clause.is_none() && s.group_by.is_empty() && s.having.is_none() && s.distinct_on.is_empty() && !s.distinct =>
+                {
+                    Some(query.clone())
+                }
+                _ => None,
+            };
+            let l = match wrapped {
+                Some(inner) => self.setop_leaf(&inner, names)?,
+                None => {
+                    let mut left = s.clone();
+                    left.set_op = None;
+                    self.setop_leaf(&left, names)?
+                }
+            };
+            let r = self.setop_leaf(right, names)?;
+            return Ok(DSetOp::Op { op: *op, all: *all, left: Box::new(l), right: Box::new(r) });
+        }
+        // a leaf: a query nested in the set operation's
+        self.depth += 1;
+        let q = self.query(s, names);
+        self.depth -= 1;
+        Ok(DSetOp::Leaf(Box::new(q?)))
+    }
+
+    fn query_body(&mut self, s: &SelectStmt, names: Option<&[String]>, cols: &mut Vec<(String, String, DataType)>, rtes: &mut usize) -> PgResult<DQuery> {
+        let mut q = DQuery::default();
+        for f in &s.from {
+            let d = self.from_item(f, cols, rtes)?;
+            self.levels.last_mut().unwrap().cols = cols.clone();
+            q.from.push(d);
+        }
+        self.levels.last_mut().unwrap().cols = cols.clone();
+        // the target list, with * expanded
+        let mut k = 0;
+        for t in &s.targets {
+            match t {
+                SelectItem::Star(qual) => {
+                    // with USING joins, * shows each merged column once
+                    let mut seen_merged: Vec<String> = Vec::new();
+                    for (i, (rn, cn, ty)) in cols.iter().enumerate() {
+                        if let Some(qn) = qual {
+                            if rn != qn {
+                                continue;
+                            }
+                        } else if rn.starts_with('\0') {
+                            seen_merged.push(cn.clone());
+                        } else if seen_merged.contains(cn) && self.is_using_side(cols, i) {
+                            continue;
+                        }
+                        let name = names.and_then(|n| n.get(k).cloned()).unwrap_or_else(|| cn.clone());
+                        q.targets.push((Node::Var { index: i, levels_up: 0, ty: ty.clone() }, name));
+                        k += 1;
+                    }
+                }
+                SelectItem::Expr { expr, alias } => {
+                    let mut n = self.transform(expr)?;
+                    // resolveTargetListUnknowns(): unknown literals are text
+                    if expr_type(&n) == crate::pgcat::UNKNOWNOID {
+                        let mut t = Transformer { ps: self };
+                        n = t.coerce_type(n, crate::pgcat::UNKNOWNOID, crate::pgcat::TEXTOID, -1, crate::pgcat::parse_coerce::CoercionContext::Implicit, crate::nodes::CoercionForm::ImplicitCast)?;
+                    }
+                    let name = names.and_then(|n| n.get(k).cloned()).or_else(|| alias.clone()).unwrap_or_else(|| crate::analyze::figure_colname(expr));
+                    q.targets.push((n, name));
+                    k += 1;
+                }
+            }
+        }
+        if !s.distinct_on.is_empty() {
+            let mut v = Vec::new();
+            for e in &s.distinct_on {
+                v.push(self.sort_expr(e, &q.targets)?);
+            }
+            q.distinct = Some(v);
+        } else if s.distinct {
+            q.distinct = Some(vec![]);
+        }
+        if let Some(w) = &s.where_clause {
+            q.quals = Some(self.transform(w)?);
+        }
+        for g in &s.group_by {
+            q.group.push(self.group_expr(g, &q.targets)?);
+        }
+        if let Some(h) = &s.having {
+            q.having = Some(self.transform(h)?);
+        }
+        for o in &s.order_by {
+            if o.using.is_some() {
+                return Err(unsupported("ORDER BY ... USING"));
+            }
+            let n = self.sort_expr(&o.expr, &q.targets)?;
+            q.order.push((n, o.desc, o.nulls_first.unwrap_or(o.desc)));
+        }
+        if let Some(l) = &s.limit {
+            q.limit = Some(self.transform(l)?);
+        }
+        if let Some(o) = &s.offset {
+            q.offset = Some(self.transform(o)?);
+        }
+        Ok(q)
+    }
+
+    /// is column i a non-merged copy of a USING column (the side columns
+    /// that * leaves out)?
+    fn is_using_side(&self, cols: &[(String, String, DataType)], i: usize) -> bool {
+        !cols[i].0.starts_with('\0') && cols.iter().any(|c| c.0.starts_with('\0') && c.1 == cols[i].1)
+    }
+
+    /// ORDER BY / DISTINCT ON item: an output column name or number, or
+    /// an expression (findTargetlistEntrySQL92)
+    fn sort_expr(&mut self, e: &Expr, targets: &[(Node, String)]) -> PgResult<Node> {
+        match e {
+            Expr::Literal(ast::Literal::Integer(n), _) => {
+                let i: usize = n.parse().unwrap_or(0);
+                if i >= 1 && i <= targets.len() {
+                    return Ok(targets[i - 1].0.clone());
+                }
+                self.transform(e)
+            }
+            Expr::ColumnRef(p, _) if p.len() == 1 && targets.iter().filter(|t| t.1 == p[0]).count() == 1 => {
+                Ok(targets.iter().find(|t| t.1 == p[0]).unwrap().0.clone())
+            }
+            _ => self.transform(e),
+        }
+    }
+
+    /// GROUP BY item: an input column first, then an output column name,
+    /// or a number
+    fn group_expr(&mut self, e: &Expr, targets: &[(Node, String)]) -> PgResult<Node> {
+        match e {
+            Expr::Literal(ast::Literal::Integer(n), _) => {
+                let i: usize = n.parse().unwrap_or(0);
+                if i >= 1 && i <= targets.len() {
+                    return Ok(targets[i - 1].0.clone());
+                }
+                self.transform(e)
+            }
+            Expr::ColumnRef(p, _) if p.len() == 1 => {
+                let lvl = self.levels.last().unwrap();
+                if lvl.cols.iter().any(|c| c.1 == p[0]) {
+                    return self.transform(e);
+                }
+                match targets.iter().find(|t| t.1 == p[0]) {
+                    Some(t) => Ok(t.0.clone()),
+                    None => self.transform(e),
+                }
+            }
+            _ => self.transform(e),
+        }
+    }
+
+    fn window_def(&mut self, w: &ast::WindowSpec) -> PgResult<DWindow> {
+        let mut partition = Vec::new();
+        for e in &w.partition_by {
+            partition.push(self.transform(e)?);
+        }
+        let mut order = Vec::new();
+        for o in &w.order_by {
+            order.push((self.transform(&o.expr)?, o.desc, o.nulls_first.unwrap_or(o.desc)));
+        }
+        let mut frame_nodes = Vec::new();
+        if let Some(f) = &w.frame {
+            for b in [&f.start, &f.end] {
+                if let ast::FrameBound::Preceding(e) | ast::FrameBound::Following(e) = b {
+                    frame_nodes.push(self.transform(e)?);
+                }
+            }
+        }
+        Ok(DWindow { name: None, partition, order, frame: w.frame.clone(), frame_nodes })
+    }
+}
+
+/// The leftmost leaf of a set operation (its column names)
+pub fn leftmost(s: &DSetOp) -> &DQuery {
+    match s {
+        DSetOp::Leaf(q) => q,
+        DSetOp::Op { left, .. } => leftmost(left),
+    }
+}
+
+/// The marker of a sublink's query: its index in `Analyzer::subs`
+pub fn sublink_marker(id: usize, columns: Vec<crate::plan::OutputColumn>) -> crate::plan::Query {
+    crate::plan::Query { plan: crate::plan::Plan::Values { rows: vec![vec![Datum::Int8(id as i64)]] }, columns }
+}
+
+pub fn sublink_id(q: &crate::plan::Query) -> Option<usize> {
+    match &q.plan {
+        crate::plan::Plan::Values { rows } => match rows.first().and_then(|r| r.first()) {
+            Some(Datum::Int8(i)) => Some(*i as usize),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+impl ParseState for Analyzer<'_> {
+    fn column_ref(&mut self, parts: &[String]) -> PgResult<Node> {
+        let (qual, name) = match parts {
+            [n] => (None, n.as_str()),
+            [q, n] => (Some(q.as_str()), n.as_str()),
+            [_, q, n] => (Some(q.as_str()), n.as_str()),
+            _ => return Err(unsupported("this column reference")),
+        };
+        for (up, lvl) in self.levels.iter().rev().enumerate() {
+            let found = match qual {
+                // a merged USING column wins over the sides' copies
+                None => lvl.cols.iter().position(|c| c.0.starts_with('\0') && c.1 == name).or_else(|| lvl.cols.iter().position(|c| c.1 == name)),
+                Some(q) => lvl.cols.iter().position(|c| c.0 == q && c.1 == name),
+            };
+            if let Some(i) = found {
+                return Ok(Node::Var { index: i, levels_up: up, ty: lvl.cols[i].2.clone() });
+            }
+        }
+        pg_err!(code::UNDEFINED_COLUMN, "column \"{name}\" does not exist")
+    }
+    fn param_ref(&mut self, _n: usize) -> PgResult<Node> {
+        Err(unsupported("a parameter"))
+    }
+    fn coerce_param(&mut self, _index: usize, _target: &DataType) -> PgResult<Node> {
+        Err(unsupported("a parameter"))
+    }
+    fn input_literal(&mut self, s: &str, ty: &DataType) -> PgResult<Datum> {
+        crate::syscat::datum_in(self.cat, self.sess, s, ty)
+    }
+    fn fallback(&mut self, _e: &Expr) -> PgResult<Node> {
+        Err(unsupported("this expression"))
+    }
+    fn srf_as_funcexpr(&self) -> bool {
+        true
+    }
+    fn subquery(&mut self, s: &SelectStmt) -> PgResult<crate::plan::Query> {
+        let q = self.query(s, None)?;
+        let columns = q
+            .targets
+            .iter()
+            .map(|(n, name)| crate::plan::OutputColumn { name: name.clone(), ty: DataType::from_oid(expr_type(n)).unwrap_or(DataType::Unknown), table_oid: None, attnum: None })
+            .collect();
+        self.subs.push(q);
+        Ok(sublink_marker(self.subs.len() - 1, columns))
+    }
+    fn begin_aggregate(&mut self) -> PgResult<()> {
+        Ok(())
+    }
+    fn end_aggregate(&mut self) {}
+    fn begin_window(&mut self) -> PgResult<()> {
+        Ok(())
+    }
+    fn window_ref(&mut self, w: &ast::WindowSpec) -> PgResult<usize> {
+        // OVER name: a window of the WINDOW clause, printed by name
+        if w.partition_by.is_empty() && w.order_by.is_empty() && w.frame.is_none() && w.refname.is_none() && w.name.is_some() {
+            let name = w.name.clone().unwrap();
+            let def = self.levels.last().unwrap().named_windows.iter().find(|x| x.name.as_deref() == Some(name.as_str())).cloned();
+            let Some(def) = def else { return Err(unsupported("this window reference")) };
+            let mut d = self.window_def(&def)?;
+            d.name = Some(name);
+            let lvl = self.levels.last_mut().unwrap();
+            lvl.windows.push(d);
+            return Ok(lvl.windows.len() - 1);
+        }
+        if w.refname.is_some() {
+            return Err(unsupported("a window based on another window"));
+        }
+        let d = self.window_def(w)?;
+        let lvl = self.levels.last_mut().unwrap();
+        lvl.windows.push(d);
+        Ok(lvl.windows.len() - 1)
+    }
+}
+
+/// pg_get_viewdef() of a view: the deparsed query, or (if the deparser
+/// cannot handle it) the query as written, both ending with ';'
+pub fn viewdef(cat: &Catalog, sess: &SessionInfo, v: &crate::catalog::View, pretty: bool) -> String {
+    let names: Vec<String> = v.columns.iter().map(|c| c.0.clone()).collect();
+    let mut a = Analyzer::new(cat, sess);
+    match a.query(&v.query, Some(&names)) {
+        Ok(q) => {
+            let subs = std::mem::take(&mut a.subs);
+            let mut s = crate::ruleutils::deparse_query(&q, subs, crate::ruleutils::pretty_flags(pretty), Some(&names), !crate::syscat::public_visible(sess));
+            s.push(';');
+            s
+        }
+        Err(e) => {
+            if std::env::var_os("RE_DEBUG_VIEWDEF").is_some() {
+                eprintln!("viewdef {}: {:?}", v.name, e);
+            }
+            format!(" {};", v.query_sql)
+        }
+    }
+}

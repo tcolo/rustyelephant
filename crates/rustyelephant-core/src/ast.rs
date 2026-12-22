@@ -48,6 +48,11 @@ pub enum Statement {
     SetTransactionSnapshot { id: String },
     /// LOCK [TABLE] names [IN mode MODE] [NOWAIT]
     Lock { names: Vec<String> },
+    /// CREATE [OR REPLACE] [TEMP] VIEW name [(columns)] AS query
+    /// [WITH [CASCADED | LOCAL] CHECK OPTION]
+    CreateView(Box<CreateViewStmt>),
+    /// DROP VIEW [IF EXISTS] names [CASCADE | RESTRICT]
+    DropView { names: Vec<String>, if_exists: bool, cascade: bool },
     /// DROP SEQUENCE [IF EXISTS] names [CASCADE | RESTRICT]
     DropSequence { names: Vec<String>, if_exists: bool, cascade: bool },
     Begin,
@@ -387,6 +392,24 @@ pub enum AlterSeqAction {
     OwnerTo(String),
 }
 
+/// ViewStmt
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateViewStmt {
+    pub name: String,
+    pub or_replace: bool,
+    /// the column name list, if given
+    pub columns: Vec<String>,
+    /// stored definitions: each column's type
+    pub col_types: Vec<TypeName>,
+    pub query: SelectStmt,
+    /// the query as written
+    pub query_sql: String,
+    /// WITH [CASCADED | LOCAL] CHECK OPTION: "cascaded" or "local"
+    pub check_option: Option<String>,
+    /// stored definitions: COMMENTS (TABLE 'x', COLUMN "c" 'y')
+    pub comments: Vec<(crate::catalog::CommentTarget, String)>,
+}
+
 /// fetch_args: how far FETCH / MOVE goes
 #[derive(Debug, Clone, PartialEq)]
 pub enum FetchDir {
@@ -405,6 +428,7 @@ pub enum CommentOn {
     Column(String, String),
     Index(String),
     Sequence(String),
+    View(String),
     /// CONSTRAINT name ON table
     Constraint(String, String),
     Schema(String),
@@ -544,6 +568,8 @@ pub struct TypeName {
 /// ALTER TABLE name action, ...
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlterTableStmt {
+    /// written as ALTER VIEW
+    pub view: bool,
     pub table: String,
     pub if_exists: bool,
     pub actions: Vec<AlterAction>,

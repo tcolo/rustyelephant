@@ -43,6 +43,11 @@ pub trait ParseState {
     fn input_literal(&mut self, s: &str, ty: &DataType) -> PgResult<Datum>;
     /// a form transformExpr() does not handle here yet
     fn fallback(&mut self, e: &Expr) -> PgResult<Node>;
+    /// set-returning functions become FuncExprs here (only for
+    /// deparsing; the binder plans them itself)
+    fn srf_as_funcexpr(&self) -> bool {
+        false
+    }
     /// parse analysis of a sublink's subquery, one query level down
     fn subquery(&mut self, s: &ast::SelectStmt) -> PgResult<crate::plan::Query>;
     /// transformAggregateCall(): may an aggregate appear here? (the error
@@ -284,9 +289,9 @@ impl Transformer<'_> {
                 let Expr::Row { items, .. } = &**expr else { unreachable!() };
                 let mut args = Vec::new();
                 for i in items {
-                    args.push(Node::NullTest { arg: Box::new(self.transform_expr(i)?), is_null: !negated });
+                    args.push(self.transform_expr(i)?);
                 }
-                Ok(if args.len() == 1 { args.pop().unwrap() } else { Node::BoolExpr { op: BoolOp::And, args } })
+                Ok(Node::NullTest { arg: Box::new(Node::RowExpr { args, explicit: true }), is_null: !negated })
             }
             Expr::IsDistinctFrom { left, right, negated, .. } if matches!((&**left, &**right), (Expr::Row { .. }, Expr::Row { .. })) => {
                 // make_row_distinct_op(): OR of the fields' IS DISTINCT FROM
@@ -327,12 +332,21 @@ impl Transformer<'_> {
             }
             Expr::InSubquery { expr, query, negated, .. } => self.transform_in_sublink(expr, query, *negated),
             Expr::AnyAllSubquery { op, left, query, all, .. } => {
-                // = ANY is IN; <> ALL is NOT IN; other operators are not yet
-                match (op.as_str(), all) {
-                    ("=", false) => self.transform_in_sublink(left, query, false),
-                    ("<>", true) => self.transform_in_sublink(left, query, true),
-                    _ => pg_err!(code::FEATURE_NOT_SUPPORTED, "{op} {} (subquery) is not implemented yet", if *all { "ALL" } else { "ANY" }),
+                // = ANY is IN; any other operator compares the left operand
+                // with each row: op ANY/ALL over ARRAY(subquery)
+                if op == "=" && !*all {
+                    return self.transform_in_sublink(left, query, false);
                 }
+                let l = self.transform_expr(left)?;
+                let q = self.ps.subquery(query)?;
+                if q.columns.len() != 1 {
+                    return pg_err!(code::SYNTAX_ERROR, "subquery has too many columns");
+                }
+                let col = q.columns[0].ty.clone();
+                let elem = if col == DataType::Unknown { DataType::Text } else { col };
+                let arr = Node::SubLink { kind: crate::plan::SubLinkKind::Array, test: None, query: Box::new(q.clone()), ty: DataType::Array(Box::new(elem)) };
+                let saop = self.make_scalar_array_op(op, !*all, l, arr)?;
+                Ok(Node::SubLink { kind: crate::plan::SubLinkKind::Quantified, test: Some(Box::new(saop)), query: Box::new(q), ty: DataType::Bool })
             }
             Expr::Param(n, _) => self.ps.param_ref(*n),
             Expr::Literal(l, _) => Ok(self.make_const(l)),
@@ -626,6 +640,14 @@ impl Transformer<'_> {
         };
         let mut declared = m.true_typeids.clone();
         let ret = pgcat::parse_coerce::enforce_generic_type_consistency(&oids, &mut declared, m.proc.ret, false)?;
+        // make_fn_arguments(): unknown literals become the declared type
+        let mut nodes = nodes;
+        for (i, n) in nodes.iter_mut().enumerate() {
+            if oids[i] == UNKNOWNOID && declared.get(i).is_some_and(|d| *d != UNKNOWNOID && *d != pgcat::ANYOID) {
+                let taken = std::mem::replace(n, Node::Const { ty: UNKNOWNOID, typmod: -1, value: Datum::Null });
+                *n = self.coerce_type(taken, UNKNOWNOID, declared[i], -1, CoercionContext::Implicit, CoercionForm::ImplicitCast)?;
+            }
+        }
         Ok(Node::Aggref { aggfnoid: m.proc.oid, name: name.to_string(), args: nodes, order, distinct, filter, declared, ret })
     }
 
@@ -1176,7 +1198,7 @@ impl Transformer<'_> {
         };
         // aggregates, window functions and set-returning functions are
         // still the binder's
-        if m.proc.kind != 'f' || m.proc.retset {
+        if m.proc.kind != 'f' || (m.proc.retset && !self.ps.srf_as_funcexpr()) {
             return self.ps.fallback(e);
         }
         // a VARIADIC "any" argument must be an array

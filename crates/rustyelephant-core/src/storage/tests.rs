@@ -412,3 +412,37 @@ fn blocking_pid_names_the_holder() {
     assert_eq!(s.blocking_pid(22), None);
     s.abort(b).unwrap();
 }
+
+/// A drop redone by recovery keeps the tree's file until the next
+/// checkpoint: the current image still names it, and a second crash
+/// before that checkpoint must be able to load the image again.
+#[test]
+fn drop_redone_by_recovery_survives_a_second_crash() {
+    let dir = tmpdir("drop-twice");
+    let s = Storage::open(Some(&dir), Options::default()).unwrap();
+    setup(&s, 600);
+    let mut w = s.begin();
+    for i in 0..500 {
+        s.write(&mut w, 600, k(i), WriteMode::Insert, Some(row(i, "x"))).unwrap();
+    }
+    s.commit(w).unwrap();
+    s.checkpoint().unwrap();
+    // replaying this write reads the tree's checkpointed blocks
+    let mut w = s.begin();
+    s.write(&mut w, 600, k(1000), WriteMode::Insert, Some(row(1000, "y"))).unwrap();
+    s.commit(w).unwrap();
+    let mut t = s.begin();
+    s.drop_tree(&mut t, 600);
+    s.commit(t).unwrap();
+    drop(s);
+    // recovery redoes the drop; crash again before any checkpoint
+    let s = Storage::open(Some(&dir), Options::default()).unwrap();
+    assert!(!s.lock().bt.has_tree(600));
+    drop(s);
+    let s = Storage::open(Some(&dir), Options::default()).unwrap();
+    assert!(!s.lock().bt.has_tree(600));
+    s.checkpoint().unwrap();
+    assert!(!dir.join("trees").join("600.data").exists());
+    drop(s);
+    fs::remove_dir_all(&dir).unwrap();
+}
