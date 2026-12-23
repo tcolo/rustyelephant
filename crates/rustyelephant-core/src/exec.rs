@@ -121,11 +121,13 @@ pub struct ExecCtx<'a> {
     worktables: RefCell<HashMap<usize, Rc<Vec<Row>>>>,
     /// EXPLAIN ANALYZE counts what each node does
     pub instr: Option<&'a Instrumentation>,
+    /// the table of the row that a statement changes (BExpr::TableOid)
+    pub tableoid: std::cell::Cell<u32>,
 }
 
 impl<'a> ExecCtx<'a> {
     pub fn new(catalog: &'a Catalog, rows: &'a dyn RowSource, params: &'a [Datum], session: &'a SessionInfo) -> Self {
-        ExecCtx { catalog, rows, params, session, cache: RefCell::new(HashMap::new()), hashed: RefCell::new(HashMap::new()), worktables: RefCell::new(HashMap::new()), instr: None }
+        ExecCtx { catalog, rows, params, session, cache: RefCell::new(HashMap::new()), hashed: RefCell::new(HashMap::new()), worktables: RefCell::new(HashMap::new()), instr: None, tableoid: Default::default() }
     }
 }
 
@@ -364,6 +366,27 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             }
             if *left_join && !matched { sink(null_extend(lr, *width)) } else { Ok(true) }
         }),
+        Plan::Append(a) => {
+            // ExecInitAppend(): the parts that the values known by now leave
+            let gone = crate::optimizer::prune_now(a, &|e| eval(e, &vec![], ctx, outer).ok());
+            let width = a.rel.cols.len();
+            for part in a.parts.iter().filter(|p| !gone.contains(&p.oid)) {
+                let more = run(&part.plan, ctx, outer, &mut |mut r| {
+                    let key = (a.tag == Tag::Key).then(|| crate::types::RecordVal::of_type(part.key.iter().map(|&k| r[k].clone()).collect(), 0));
+                    match &part.map {
+                        None => r.truncate(width),
+                        Some(m) => r = m.iter().map(|&i| r[i].clone()).collect(),
+                    }
+                    r.push(Datum::Oid(part.oid));
+                    r.extend(key);
+                    sink(r)
+                })?;
+                if !more {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
         Plan::SeqScan { table, .. } => {
             // a few rows first: often enough for LIMIT or EXISTS
             let (rows, next) = ctx.rows.scan_first(table, 100)?;
@@ -638,13 +661,19 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
 fn lock_rows(input: &Plan, marks: &[RowMark], row: Row, storage: &Storage, txn: &Txn, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Option<Row>> {
     let mut row = row;
     for m in marks {
-        let key: Vec<Datum> = m.key.iter().map(|&k| row[k].clone()).collect();
+        let mut key: Vec<Datum> = m.key.iter().map(|&k| row[k].clone()).collect();
+        let (mut oid, mut unique) = (m.oid, None);
+        if let (0, [Datum::Oid(o), Datum::Record(k)]) = (m.oid, key.as_slice()) {
+            oid = *o;
+            unique = ctx.catalog.table_by_oid(oid).map(|t| t.key_columns());
+            key = k.vals.clone();
+        }
         // no row of this table
         if key.iter().any(|d| d.is_null()) {
             continue;
         }
         loop {
-            match storage.lock_row(txn, m.oid, &key, m.strength, &m.unique)? {
+            match storage.lock_row(txn, oid, &key, m.strength, unique.as_ref().unwrap_or(&m.unique))? {
                 RowLock::Done => break,
                 RowLock::Gone | RowLock::Own => return Ok(None),
                 RowLock::Busy => match m.wait {
@@ -1008,6 +1037,7 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
     crate::interrupt::check_for_interrupts()?;
     match e {
         BExpr::Const(d) => Ok(d.clone()),
+        BExpr::TableOid => Ok(Datum::Oid(ctx.tableoid.get())),
         BExpr::Column(i) => Ok(row[*i].clone()),
         BExpr::WindowRef(k) => Ok(crate::node_window::window_ref(row, *k)),
         BExpr::OuterColumn { levels_up, index } => {

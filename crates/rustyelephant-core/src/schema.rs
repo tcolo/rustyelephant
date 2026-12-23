@@ -155,7 +155,7 @@ fn schema_elements(elements: &[(Statement, Loc)], name: &str) -> PgResult<Vec<St
                 list.retain(|t| t.fk.is_none());
             }
             for k in keys {
-                out.push((5, Statement::AlterTable(AlterTableStmt { view: false, table: c.name.clone(), if_exists: false, actions: vec![AlterAction::AddConstraint(k)] })));
+                out.push((5, Statement::AlterTable(AlterTableStmt { view: false, only: false, table: c.name.clone(), if_exists: false, actions: vec![AlterAction::AddConstraint(k)] })));
             }
             // it is not what the text says any more
             c.source.clear();
@@ -272,7 +272,9 @@ impl Found<'_> {
         let mut v = Vec::new();
         for t in cat.tables.values() {
             for c in &t.columns {
-                if uses(&c.ty) {
+                if uses(&c.ty) && crate::inherit::in_key(t, &c.name).is_some() {
+                    v.push((t.oid, Object::Table(t.name.clone())));
+                } else if uses(&c.ty) {
                     v.push((t.oid, Object::Column(t.name.clone(), c.name.clone())));
                 } else if c.default.as_ref().is_some_and(in_expr) {
                     v.push((t.oid, Object::Default(t.name.clone(), c.name.clone())));
@@ -322,9 +324,12 @@ impl Found<'_> {
             Object::Type(o) => v.extend(self.users_of_type(*o)),
             Object::Column(t, c) => v.extend(crate::views::views_using_column(cat, t, c).into_iter().map(|n| (cat.views[&n].oid, Object::View(n)))),
             Object::Table(k) => {
+                v.extend(cat.tables.get(k).into_iter().flat_map(|t| cat.children_of(t.oid)).map(|c| (c.oid, Object::Table(c.name.clone()))));
                 v.extend(views(k));
                 v.extend(functions(k));
-                for (c, fk) in cat.referencing(k).into_iter().filter(|(c, _)| c.name != *k) {
+                // (a foreign key depends on the partitions of the table it references)
+                let up: Vec<&str> = cat.tables.get(k).map_or(vec![k.as_str()], |t| std::iter::once(t).chain(cat.ancestors(t)).map(|t| t.name.as_str()).collect());
+                for (c, fk) in up.into_iter().flat_map(|n| cat.referencing(n)).filter(|(c, f)| c.name != *k && f.from == 0) {
                     v.push((c.oid, Object::Part(format!("constraint {} on table {}", crate::pgcat::quote_identifier(&fk.name), names::shown(&c.name)), Some(c.name.clone()))));
                 }
                 let own = cat.tables.get(k).into_iter().flat_map(|t| &t.columns).filter_map(|c| c.seq.as_ref());
@@ -343,6 +348,7 @@ impl Found<'_> {
                     v.push(match d {
                         Dependent::View(n) => (cat.views[&n].oid, Object::View(n)),
                         Dependent::Function(f) => (f.oid, Object::Function(f.oid)),
+                        Dependent::Relation(t) => (cat.tables.get(&t).map_or(0, |t| t.oid), Object::Table(t)),
                         Dependent::Table(d, t) => (cat.tables.get(&t).map_or(0, |t| t.oid), Object::Part(d, Some(t))),
                         Dependent::Trigger(d, oid) => {
                             let rel = cat.triggers.iter().find(|(_, l)| l.iter().any(|t| t.oid == oid)).and_then(|(r, _)| crate::trigger::relation(cat, *r));
@@ -416,6 +422,8 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
         found.visit(o.clone(), String::new());
     }
     let goes = |o: &Object| match o {
+        // a partition goes with its table
+        Object::Table(t) => cat.tables.get(t).filter(|t| t.bound.is_some()).and_then(|t| cat.table_by_oid(*t.parents.first()?)).is_some_and(|p| found.seen.contains(&Object::Table(p.name.clone()))),
         Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Part(_, Some(t)) => found.seen.contains(&Object::Table(t.clone())),
         Object::Attribute(t, _) => found.seen.contains(&Object::Type(*t)),
         _ => false,
@@ -434,12 +442,12 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
     }
     use crate::ast::{AlterAction, AlterTableStmt};
     for (o, _) in &found.out {
-        if goes(o) {
+        if goes(o) && !matches!(o, Object::Table(_)) {
             continue;
         }
         let cat = db.catalog(txn, info)?;
         let (if_exists, cascade) = (true, true);
-        let table = |t: &String, a: AlterAction| Statement::AlterTable(AlterTableStmt { view: false, table: t.clone(), if_exists, actions: vec![a] });
+        let table = |t: &String, a: AlterAction| Statement::AlterTable(AlterTableStmt { view: false, only: false, table: t.clone(), if_exists, actions: vec![a] });
         let s = match o {
             Object::View(k) if cat.views.contains_key(k) => Statement::DropView { names: vec![k.clone()], if_exists, cascade },
             Object::Table(k) if cat.tables.contains_key(k) => Statement::DropTable { names: vec![k.clone()], if_exists, cascade },
@@ -509,6 +517,8 @@ pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, list: &
     // reportDependentObjects(): not those that go with their table anyway
     let table_goes = |t: &String| found.seen.contains(&Object::Table(t.clone())) || found.seen.contains(&Object::View(t.clone()));
     let goes = |o: &Object| match o {
+        // a partition goes with its table
+        Object::Table(t) => cat.tables.get(t).filter(|t| t.bound.is_some()).and_then(|t| cat.table_by_oid(*t.parents.first()?)).is_some_and(|p| found.seen.contains(&Object::Table(p.name.clone()))),
         Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Part(_, Some(t)) => table_goes(t),
         Object::Attribute(t, _) => found.seen.contains(&Object::Type(*t)),
         _ => false,

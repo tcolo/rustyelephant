@@ -25,6 +25,20 @@ pub struct Column {
     /// the NOT NULL constraint's name, when given or fixed by a rename
     /// (otherwise <table>_<column>_not_null)
     pub not_null_name: Option<String>,
+    pub inh: ColInherit,
+}
+
+/// What a column has to do with those of the table's parents
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ColInherit {
+    pub column: ast::Inherited,
+    /// of its NOT NULL constraint
+    pub not_null: ast::Inherited,
+    /// NOT NULL NO INHERIT
+    pub no_inherit: bool,
+    /// a partition's: the identity is that of the partitioned table, and is
+    /// not stored here
+    pub identity: bool,
 }
 
 /// The parameters of a sequence (pg_sequence)
@@ -119,6 +133,9 @@ pub struct UniqueConstraint {
     pub name: String,
     pub columns: Vec<usize>,
     pub primary: bool,
+    /// a partition's: the oid of the index of the partitioned table that its
+    /// index belongs to, or 0
+    pub parent: u32,
 }
 
 /// A CHECK constraint (pg_constraint contype 'c'); the expression is kept
@@ -130,6 +147,7 @@ pub struct CheckConstraint {
     pub no_inherit: bool,
     pub not_valid: bool,
     pub enforced: bool,
+    pub inherited: ast::Inherited,
 }
 
 /// A FOREIGN KEY constraint (pg_constraint contype 'f')
@@ -150,6 +168,12 @@ pub struct ForeignKey {
     pub deferred: bool,
     pub not_valid: bool,
     pub enforced: bool,
+    /// a partition's: the oid of the partitioned table above it whose
+    /// constraint this is, or 0
+    pub from: u32,
+    /// is it stored with this table? A partition can have one that was its
+    /// own before it was attached
+    pub own: bool,
 }
 
 /// A secondary index: its own tree, keyed by the indexed columns followed
@@ -162,6 +186,10 @@ pub struct Index {
     pub unique: bool,
     /// created for a UNIQUE constraint (dropped with the table only)
     pub constraint: bool,
+    /// as UniqueConstraint::parent
+    pub parent: u32,
+    /// a partitioned table's: all partitions have one
+    pub valid: bool,
 }
 
 /// Table metadata (pg_class + pg_attribute + pg_constraint + pg_index).
@@ -178,6 +206,14 @@ pub struct Table {
     pub fkeys: Vec<ForeignKey>,
     /// COMMENT ON the table, its columns, constraints and indexes
     pub comments: BTreeMap<CommentTarget, String>,
+    /// the tables it inherits from, or the one it is a partition of
+    pub parents: Vec<u32>,
+    /// PARTITION BY: it has no rows itself
+    pub partition_by: Option<std::sync::Arc<ast::PartitionSpec>>,
+    /// a partition: FOR VALUES ...
+    pub bound: Option<std::sync::Arc<ast::BoundSpec>>,
+    /// a partitioned table's primary key: not all partitions have it
+    pub pk_invalid: bool,
 }
 
 /// A view (relkind 'v'): its query, rebound wherever the view is used
@@ -219,6 +255,23 @@ impl View {
 }
 
 impl Table {
+    pub fn pk_valid(&self) -> bool {
+        !self.pk_invalid
+    }
+
+    /// RELKIND_PARTITIONED_TABLE
+    pub fn partitioned(&self) -> bool {
+        self.partition_by.is_some()
+    }
+
+    /// Where this table's columns are in one that inherits from it. None: in
+    /// the same places, and it has no others
+    pub fn map_to(&self, child: &Table) -> Option<Vec<usize>> {
+        let map: Vec<usize> = self.columns.iter().map(|c| child.column_index(&c.name).unwrap_or(usize::MAX)).collect();
+        let same = child.columns.len() == self.columns.len() && map.iter().enumerate().all(|(i, m)| i == *m);
+        (!same).then_some(map)
+    }
+
     /// The columns of the unique keys: changing them is what FOR KEY SHARE
     /// stops (HeapDetermineColumnsInfo's key_attrs)
     pub fn key_columns(&self) -> Vec<usize> {
@@ -270,7 +323,7 @@ impl Table {
 /// The catalog as seen by one statement's snapshot.
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
-    pub tables: BTreeMap<String, Table>,
+    pub tables: Shared<Table>,
     /// relations whose stored definition could not be read; they can
     /// only be dropped
     pub broken: BTreeMap<String, BrokenRel>,
@@ -281,7 +334,7 @@ pub struct Catalog {
     pub sec: std::sync::Arc<crate::acl::Security>,
     /// the names that several schemas have, and which (see names.rs)
     pub twins: std::sync::Arc<BTreeMap<String, Vec<String>>>,
-    pub views: BTreeMap<String, View>,
+    pub views: Shared<View>,
     /// the types users made, and the row types of the tables and views
     pub types: std::sync::Arc<crate::pgtype::Types>,
     /// by oid
@@ -291,6 +344,81 @@ pub struct Catalog {
     /// by the oid of a table: the foreign keys (oid of the referencing table,
     /// name) whose triggers on it ALTER TABLE ... DISABLE TRIGGER ALL disabled
     pub keys_off: BTreeMap<u32, Vec<(u32, String)>>,
+    /// the triggers that partitions have from above and say something about
+    pub trigger_rows: std::collections::HashSet<(u32, String)>,
+    /// the names of the tables, by oid
+    pub oids: std::collections::HashMap<u32, String>,
+    /// the tables that inherit from a table, and its partitions
+    pub children: BTreeMap<u32, Vec<u32>>,
+    /// the bounds of partitioned tables, as they are asked for
+    pub bounds: crate::partition::Bounds,
+}
+
+/// Definitions by name. The catalog is read again after each DDL statement:
+/// what did not change is shared with the one before
+#[derive(Debug, Clone)]
+pub struct Shared<T>(BTreeMap<String, std::sync::Arc<T>>);
+
+impl<T> Default for Shared<T> {
+    fn default() -> Self {
+        Shared(BTreeMap::new())
+    }
+}
+
+impl<T: Clone> Shared<T> {
+    pub fn get(&self, name: &str) -> Option<&T> {
+        self.0.get(name).map(|t| &**t)
+    }
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut T> {
+        self.0.get_mut(name).map(std::sync::Arc::make_mut)
+    }
+    pub fn insert(&mut self, name: String, t: T) {
+        self.0.insert(name, std::sync::Arc::new(t));
+    }
+    pub fn share(&mut self, name: String, t: std::sync::Arc<T>) {
+        self.0.insert(name, t);
+    }
+    pub fn remove(&mut self, name: &str) {
+        self.0.remove(name);
+    }
+    pub fn contains_key(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+    pub fn keys(&self) -> std::collections::btree_map::Keys<'_, String, std::sync::Arc<T>> {
+        self.0.keys()
+    }
+    pub fn values(&self) -> impl DoubleEndedIterator<Item = &T> + ExactSizeIterator + Clone {
+        self.0.values().map(|t| &**t)
+    }
+    pub fn arc(&self, name: &str) -> Option<&std::sync::Arc<T>> {
+        self.0.get(name)
+    }
+    pub fn arcs(&self) -> impl Iterator<Item = &std::sync::Arc<T>> {
+        self.0.values()
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &T)> {
+        self.0.iter().map(|(n, t)| (n, &**t))
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl<T> std::ops::Index<&str> for Shared<T> {
+    type Output = T;
+    fn index(&self, name: &str) -> &T {
+        &self.0[name]
+    }
+}
+
+impl<T> std::ops::Index<&String> for Shared<T> {
+    type Output = T;
+    fn index(&self, name: &String) -> &T {
+        &self.0[name.as_str()]
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -331,7 +459,110 @@ impl Catalog {
     }
 
     pub fn new() -> Self {
-        Catalog { tables: BTreeMap::new(), broken: BTreeMap::new(), sequences: BTreeMap::new(), schemas: public_only(), twins: Default::default(), views: BTreeMap::new(), sec: Default::default(), types: Default::default(), functions: BTreeMap::new(), triggers: BTreeMap::new(), keys_off: BTreeMap::new() }
+        Catalog { tables: Default::default(), broken: BTreeMap::new(), sequences: BTreeMap::new(), schemas: public_only(), twins: Default::default(), views: Default::default(), sec: Default::default(), types: Default::default(), functions: BTreeMap::new(), triggers: BTreeMap::new(), keys_off: BTreeMap::new(), ..Default::default() }
+    }
+
+    pub fn table_by_oid(&self, oid: u32) -> Option<&Table> {
+        self.tables.get(self.oids.get(&oid)?)
+    }
+
+    /// find_inheritance_children()
+    pub fn children_of(&self, oid: u32) -> impl Iterator<Item = &Table> {
+        self.children.get(&oid).into_iter().flatten().filter_map(|c| self.table_by_oid(*c))
+    }
+
+    /// find_all_inheritors(): the table, then those below it, level by level
+    pub fn inheritors<'c>(&'c self, t: &'c Table) -> Vec<&'c Table> {
+        let mut out = vec![t];
+        let mut k = 0;
+        while k < out.len() {
+            for c in self.children_of(out[k].oid) {
+                if !out.iter().any(|o| o.oid == c.oid) {
+                    out.push(c);
+                }
+            }
+            k += 1;
+        }
+        out
+    }
+
+    /// The partitioned tables a partition belongs to, the nearest first
+    pub fn ancestors(&self, t: &Table) -> Vec<&Table> {
+        let mut out: Vec<&Table> = Vec::new();
+        let mut at = t;
+        while at.bound.is_some()
+            && let Some(p) = at.parents.first().and_then(|o| self.table_by_oid(*o))
+        {
+            out.push(p);
+            at = p;
+        }
+        out
+    }
+
+    /// After the tables are read: who inherits from whom, and what
+    /// partitions have from the tables they belong to
+    pub fn link_tables(&mut self) {
+        self.oids = self.tables.values().map(|t| (t.oid, t.name.clone())).collect();
+        for t in self.tables.values() {
+            for p in &t.parents {
+                self.children.entry(*p).or_default().push(t.oid);
+            }
+        }
+        if self.children.is_empty() {
+            return;
+        }
+        self.children.values_mut().for_each(|c| c.sort());
+        // CloneForeignKeyConstraints()
+        let mut add: Vec<(String, Vec<ForeignKey>)> = Vec::new();
+        for t in self.tables.values().filter(|t| t.bound.is_some()) {
+            let mut own = t.fkeys.clone();
+            let n = own.len();
+            for a in self.ancestors(t) {
+                for fk in a.fkeys.iter().filter(|f| f.from == 0) {
+                    let place = |c: &usize| t.column_index(&a.columns[*c].name);
+                    let Some(columns) = fk.columns.iter().map(place).collect::<Option<Vec<_>>>() else { continue };
+                    let new = ForeignKey { columns, del_set_cols: fk.del_set_cols.as_ref().map(|d| d.iter().filter_map(place).collect()), from: a.oid, own: false, ..fk.clone() };
+                    // tryAttachPartitionForeignKey()
+                    let same = |f: &ForeignKey| {
+                        f.columns == new.columns && f.ref_table == new.ref_table && f.ref_columns == new.ref_columns && f.enforced == new.enforced && f.deferrable == new.deferrable && f.deferred == new.deferred && f.on_delete == new.on_delete && f.on_update == new.on_update && f.match_full == new.match_full
+                    };
+                    if let Some(f) = own.iter_mut().find(|f| same(f)) {
+                        f.from = a.oid;
+                        continue;
+                    }
+                    let mut name = new.name.clone();
+                    let taken = |n: &str| own.iter().any(|f| f.name == n) || t.checks.iter().any(|c| c.name == n) || t.unique.iter().any(|u| u.name == n);
+                    let mut k = 0;
+                    while taken(&name) {
+                        k += 1;
+                        name = format!("{}{k}", new.name);
+                    }
+                    own.push(ForeignKey { name, ..new });
+                }
+            }
+            if own.len() > n || own.iter().any(|f| f.from != 0) {
+                add.push((t.name.clone(), own));
+            }
+        }
+        // the identity columns of partitioned tables
+        let mut identities: Vec<(String, usize, Column)> = Vec::new();
+        for t in self.tables.values().filter(|t| t.bound.is_some()) {
+            if let Some(root) = self.ancestors(t).last() {
+                for rc in root.columns.iter().filter(|c| c.identity.is_some()) {
+                    if let Some(i) = t.column_index(&rc.name) {
+                        identities.push((t.name.clone(), i, rc.clone()));
+                    }
+                }
+            }
+        }
+        for (n, i, rc) in identities {
+            let x = &mut self.tables.get_mut(&n).expect("listed above").columns[i];
+            (x.identity, x.seq, x.default) = (rc.identity, rc.seq, None);
+            x.inh.identity = true;
+        }
+        for (n, fkeys) in add {
+            self.tables.get_mut(&n).expect("listed above").fkeys = fkeys;
+        }
     }
 
     /// The table a scan of the plan reads (see [`KEYED`])
@@ -347,7 +578,7 @@ impl Catalog {
     /// Add the sequences that columns own (after the tables are loaded)
     pub fn add_owned_sequences(&mut self) {
         for t in self.tables.values() {
-            for ci in 0..t.columns.len() {
+            for ci in (0..t.columns.len()).filter(|&i| !t.columns[i].inh.identity) {
                 if let Some(s) = Sequence::owned(t, ci) {
                     self.sequences.insert(s.name.clone(), s);
                 }
@@ -370,6 +601,21 @@ impl Catalog {
                 .with_hint(format!("DROP {} \"{name}\" removes it.", if b.view { "VIEW" } else { "TABLE" })),
             None => crate::error::PgError::new(crate::error::code::UNDEFINED_TABLE, format!("relation \"{}\" does not exist", crate::names::dotted(name))),
         }
+    }
+
+    /// The foreign keys that the rows of a table count for: those that
+    /// reference it, or a partitioned table that it belongs to, with the
+    /// referenced columns here
+    pub fn referencing_rows(&self, t: &Table) -> Vec<(&Table, &ForeignKey, Vec<usize>)> {
+        let mut out = Vec::new();
+        for name in std::iter::once(t.name.as_str()).chain(self.ancestors(t).iter().map(|a| a.name.as_str())) {
+            for (c, fk) in self.referencing(name) {
+                if let Some(cols) = fk.ref_columns.iter().map(|n| t.column_index(n)).collect::<Option<Vec<_>>>() {
+                    out.push((c, fk, cols));
+                }
+            }
+        }
+        out
     }
 
     /// The foreign keys that reference a table: (referencing table, key)

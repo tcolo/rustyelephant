@@ -186,6 +186,12 @@ pub fn cook_check(e: &Expr, table: &str, cols: &[(String, DataType)]) -> PgResul
     tx.coerce_to_boolean(n, "CHECK", None)
 }
 
+/// An expression over a table's columns
+pub fn cook_value(e: &Expr, table: &str, cols: &[(String, DataType)]) -> PgResult<Node> {
+    let mut st = CheckState { table, cols };
+    Transformer { ps: &mut st }.transform_expr(e)
+}
+
 /// transformExpr() and the coercion builders, over a ParseState
 pub struct Transformer<'a> {
     pub ps: &'a mut dyn ParseState,

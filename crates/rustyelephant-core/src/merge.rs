@@ -199,7 +199,8 @@ pub(crate) fn plan<'c>(cat: &'c Catalog, info: &SessionInfo, m: &MergeStmt, a: A
         };
         acts.push((w.kind, cond, act));
     }
-    let target = resolve(cat, info, rel, Command::Delete, &mut vec![]).map_err(view_error)?;
+    let mut target = resolve(cat, info, rel, Command::Delete, &mut vec![]).map_err(view_error)?;
+    target.with_family(cat, info, m.only)?;
     if target.instead || acts.iter().any(|a| matches!(&a.2, Act::Insert(t, ..) | Act::Update(t, _) if t.instead)) {
         return pg_err!(code::FEATURE_NOT_SUPPORTED, "MERGE into a view with INSTEAD OF triggers is not implemented yet");
     }
@@ -217,7 +218,10 @@ pub(crate) fn plan<'c>(cat: &'c Catalog, info: &SessionInfo, m: &MergeStmt, a: A
         (false, true) => JoinType::Right,
         (false, false) => JoinType::Inner,
     };
-    let row = |e: BExpr| target.on_join(e, key, width);
+    let row = |e: BExpr| {
+        let e = target.on_join(e, key, width);
+        if target.family.is_some() { crate::family::table_oid_column(&e, target.table.columns.len()) } else { e }
+    };
     let optimize = |plan: Plan| optimizer::optimize_query(Query { plan, columns: vec![] }, cat, ps);
     let target_width = target.table.columns.len() + key;
     // the target's rows are looked up in an index if there is one, unless
@@ -312,6 +316,9 @@ pub(crate) fn merge(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionI
         Some(f) => f.row(TriggerTiming::Before, op, old, new),
         None => Ok(new.or(old).cloned()),
     };
+    if p.target.family.is_some() {
+        return merge_family(storage, txn, cat, info, m, params, p, ops, updated, hidden, ri);
+    }
     let n = t.columns.len();
     let checks = crate::ri::compile_checks(cat, info, t)?;
     let mut todo = Todo::default();
@@ -435,6 +442,130 @@ pub(crate) fn merge(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionI
     Ok(out)
 }
 
+/// ExecMerge() on a table with partitions, or that others inherit from
+#[allow(clippy::too_many_arguments)]
+fn merge_family(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, m: &MergeStmt, params: &[Datum], p: Planned, ops: Vec<Op>, updated: Vec<usize>, hidden: u64, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
+    use crate::family::{Change, Done, Family};
+    let t = p.target.table;
+    let n = t.columns.len();
+    let fam = Family::new(storage, txn, cat, info, t, updated);
+    let src = TxnRows::new(storage, txn, cat);
+    let ctx = ExecCtx::new(cat, &src, params, info);
+    let both = engine::uses_old_new(&m.returning);
+    let mut done = Done::default();
+    let mut changed: BTreeSet<(u32, KeyVec)> = BTreeSet::new();
+    let mut returned: Vec<(u32, Row)> = Vec::new();
+    // written at the end, but for tables with BEFORE ROW triggers
+    let mut deletes = Vec::new();
+    let mut updates: Vec<Change> = Vec::new();
+    let mut inserts = Vec::new();
+    let mut count = 0;
+    for row in exec_query(&p.query, &ctx, None)? {
+        crate::interrupt::check_for_interrupts()?;
+        let place = crate::family::place(&row[n], &row[n + 1]);
+        let kind = if place.is_none() {
+            MatchKind::NotMatchedByTarget
+        } else if p.marked && row[n + p.key + p.width].is_null() {
+            MatchKind::NotMatchedBySource
+        } else {
+            MatchKind::Matched
+        };
+        let mut act = None;
+        for (k, cond, a) in &p.when {
+            if *k == kind && cond.as_ref().map_or(Ok(true), |c| Ok::<_, PgError>(eval(c, &row, &ctx, None)? == Datum::Bool(true)))? {
+                act = Some(a);
+                break;
+            }
+        }
+        let source = &row[n + p.key..n + p.key + p.width];
+        let seen = row[..n].to_vec();
+        if let (Some(at), Some(Act::Delete | Act::Update(..))) = (&place, act)
+            && (storage.hidden_change(txn, at.oid, &at.key)?.is_some() || !changed.insert((at.oid, KeyVec(at.key.clone()))))
+        {
+            return Err(PgError::new("21000", "MERGE command cannot affect row a second time").with_hint("Ensure that not more than one source row matches any one target row."));
+        }
+        let (oid, shown, old, new, action) = match act {
+            None | Some(Act::Nothing) => continue,
+            Some(Act::Delete) => {
+                let at = place.expect("matched");
+                let leaf = fam.leaf(at.oid)?;
+                let old = fam.stored(&leaf, &at.key, &seen)?;
+                if let Some(f) = &leaf.fire
+                    && f.row(TriggerTiming::Before, Op::Delete, Some(&old), None)?.is_none()
+                {
+                    continue;
+                }
+                deletes.push((leaf, at.key, old));
+                (at.oid, seen.clone(), Some(seen), None, "DELETE")
+            }
+            Some(Act::Update(target, sets)) => {
+                let at = place.expect("matched");
+                let leaf = fam.leaf(at.oid)?;
+                let old = fam.stored(&leaf, &at.key, &seen)?;
+                let mut new = old.clone();
+                for (ci, to) in sets {
+                    new[leaf.map.as_ref().map_or(*ci, |m| m[*ci])] = match to {
+                        SetTo::Expr(e) => eval(e, &row, &ctx, None)?,
+                        SetTo::Default => eval_default(ctx.rows, cat, t, *ci, info)?,
+                    };
+                }
+                let c = fam.before_update(leaf, at.key, old, new, Some(target), &ctx)?;
+                let Some((oid, _, new)) = c.as_root() else { continue };
+                updates.push(c);
+                (oid, new.clone(), Some(seen), Some(new), "UPDATE")
+            }
+            Some(Act::Insert(target, items, vals)) => {
+                let vals = vals.iter().map(|v| v.as_ref().map(|e| eval(e, &row, &ctx, None)).transpose()).collect::<PgResult<Vec<_>>>()?;
+                let new = engine::fill_row(cat, info, t, items, vals, &ctx)?;
+                let (leaf, new) = if t.partitioned() { fam.route(&new, &ctx)? } else { (fam.leaf(t.oid)?, new) };
+                let Some(new) = fam.before_insert(&leaf, new, Some(target), &ctx)? else { continue };
+                let shown = leaf.to_root(&new);
+                let oid = leaf.t.oid;
+                inserts.push((leaf, new));
+                (oid, shown.clone(), None, Some(shown), "INSERT")
+            }
+        };
+        count += 1;
+        if p.returning.is_some() {
+            let mut out = shown;
+            out.extend(source.iter().cloned());
+            out.push(Datum::Text(action.into()));
+            if both {
+                out = engine::with_old_new(out, (old.as_ref(), new.as_ref()), n);
+            }
+            returned.push((oid, out));
+        }
+    }
+    let rows = match &p.returning {
+        None => Ok(vec![]),
+        Some((exprs, _)) => returned
+            .iter()
+            .map(|(oid, r)| {
+                ctx.tableoid.set(*oid);
+                exprs.iter().map(|e| eval(e, r, &ctx, None)).collect::<PgResult<Row>>()
+            })
+            .collect::<PgResult<Vec<Row>>>(),
+    };
+    for (leaf, key, old) in deletes {
+        for gone in engine::write_delete(storage, txn, leaf.t, vec![(key, old)], &mut vec![])? {
+            done.add(leaf.t.oid, Event::Delete(gone));
+        }
+    }
+    fam.write_updates(&updates, &mut done)?;
+    for (leaf, new) in inserts {
+        engine::write_insert(storage, txn, leaf.t, std::slice::from_ref(&new))?;
+        done.add(leaf.t.oid, Event::Insert(new));
+    }
+    fam.after(ri, done, ops.into_iter().rev().collect())?;
+    storage.hide_as_before(txn, hidden);
+    let mut out = ExecResult::command(format!("MERGE {count}"));
+    if let Some((_, cols)) = p.returning {
+        out.columns = Some(cols);
+        out.rows = rows?;
+    }
+    Ok(out)
+}
+
 /// An entry of `Todo`
 enum Do {
     Delete(usize),
@@ -474,6 +605,6 @@ fn write(storage: &Storage, txn: &Txn, t: &Table, todo: &mut Todo, cat: &Catalog
     engine::write_insert(storage, txn, t, &todo.inserts)?;
     events.extend(std::mem::take(&mut todo.inserts).into_iter().map(Event::Insert));
     let n = events.len();
-    crate::ri::after_statement(&mut crate::ri::RiCtx::new(storage, txn, cat, info, ri), t, crate::ri::Batch { table: t.name.clone(), events, ops, updated: columns })?;
+    crate::ri::after_statement(&mut crate::ri::RiCtx::new(storage, txn, cat, info, ri), t, crate::ri::Batch { table: t.name.clone(), events, ops, updated: columns, statement: false })?;
     Ok(((deleted, updated), n))
 }

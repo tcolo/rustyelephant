@@ -230,30 +230,31 @@ def counter(port, how, secs=2, threads=8):
     return total == sum(done) and total > 0 and not errs and not left, f"counter, {how} lock: {sum(done)} steps, {total} counted, errors {sorted(errs)}, locks left {left}"
 
 
-REF, NEW = int(sys.argv[1]), int(sys.argv[2])
-only = sys.argv[3] if len(sys.argv) > 3 else ""
-bad = n = 0
-with connect(REF) as kr, connect(NEW) as kn:
-    for k in (kr, kn):
-        k.execute("set client_min_messages = error")
-    for name, steps in S:
-        if only not in name:
-            continue
-        n += 1
-        res = [None, None]
-        ts = [threading.Thread(target=lambda i=i, k=k: res.__setitem__(i, scenario(k, steps))) for i, k in enumerate((kr, kn))]
-        [t.start() for t in ts]
-        [t.join() for t in ts]
-        if res[0] != res[1] or res[0] is None:
-            bad += 1
-            print("DIFF ", name)
-            for side, r in zip(("ref", "new"), res):
-                print(f"   {side}: {r}")
-    print(f"{n - bad} of {n} scenarios identical")
-if not only:
-    for p in (REF, NEW):
-        for f in [lambda p, h=h: deadlock(p, h) for h in ("tables", "advisory", "upgrade", "both")] + [soft_deadlock] + [lambda p, h=h: counter(p, h) for h in ("table", "advisory", "session")]:
-            ok, what = f(p)
-            bad += not ok
-            print("ok   " if ok else "FAIL ", p, what)
-sys.exit(bad > 0)
+if __name__ == "__main__":
+    REF, NEW = int(sys.argv[1]), int(sys.argv[2])
+    only = sys.argv[3] if len(sys.argv) > 3 else ""
+    bad = n = 0
+    with connect(REF) as kr, connect(NEW) as kn:
+        for k in (kr, kn):
+            k.execute("set client_min_messages = error")
+        for name, steps in S:
+            if only not in name:
+                continue
+            n += 1
+            res = [None, None]
+            ts = [threading.Thread(target=lambda i=i, k=k: res.__setitem__(i, scenario(k, steps))) for i, k in enumerate((kr, kn))]
+            [t.start() for t in ts]
+            [t.join() for t in ts]
+            if res[0] != res[1] or res[0] is None:
+                bad += 1
+                print("DIFF ", name)
+                for side, r in zip(("ref", "new"), res):
+                    print(f"   {side}: {r}")
+        print(f"{n - bad} of {n} scenarios identical")
+    if not only:
+        for p in (REF, NEW):
+            for f in [lambda p, h=h: deadlock(p, h) for h in ("tables", "advisory", "upgrade", "both")] + [soft_deadlock] + [lambda p, h=h: counter(p, h) for h in ("table", "advisory", "session")]:
+                ok, what = f(p)
+                bad += not ok
+                print("ok   " if ok else "FAIL ", p, what)
+    sys.exit(bad > 0)

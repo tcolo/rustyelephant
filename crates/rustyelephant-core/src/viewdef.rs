@@ -63,7 +63,7 @@ pub enum DSetOp {
 #[derive(Debug, Clone)]
 pub enum DFrom {
     /// a relation; `alias` when the reference name differs from it
-    Rel { name: String, alias: Option<String>, col_aliases: Vec<String> },
+    Rel { name: String, only: bool, alias: Option<String>, col_aliases: Vec<String> },
     Sub { query: Box<DQuery>, alias: String, col_aliases: Vec<String> },
     Func { expr: Node, alias: Option<String>, col_aliases: Vec<String>, ordinality: bool, lateral: bool },
     Join { kind: JoinKind, left: Box<DFrom>, right: Box<DFrom>, quals: Option<Node>, using: Vec<String> },
@@ -130,7 +130,7 @@ impl<'c> Analyzer<'c> {
     /// how many range table entries it makes
     fn from_item(&mut self, f: &FromItem, cols: &mut Vec<(String, String, DataType)>, rtes: &mut usize) -> PgResult<DFrom> {
         match f {
-            FromItem::Table { name, alias, col_aliases, .. } => {
+            FromItem::Table { name, alias, col_aliases, only, .. } => {
                 *rtes += 1;
                 let mut rc = self.relation_columns(name)?;
                 for (c, a) in rc.iter_mut().zip(col_aliases) {
@@ -148,7 +148,7 @@ impl<'c> Analyzer<'c> {
                 let print: Vec<String> = if changed { rc.iter().map(|c| c.0.clone()).collect() } else { vec![] };
                 let alias = if alias.is_some() || changed { Some(refname.clone()) } else { None };
                 cols.extend(rc.into_iter().map(|(n, t)| (refname.clone(), n, t)));
-                Ok(DFrom::Rel { name: name.clone(), alias, col_aliases: print })
+                Ok(DFrom::Rel { name: name.clone(), only: *only, alias, col_aliases: print })
             }
             FromItem::Subquery { query, alias, col_aliases } => {
                 *rtes += 1;

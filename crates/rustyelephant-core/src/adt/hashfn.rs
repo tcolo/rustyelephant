@@ -95,6 +95,117 @@ pub fn hash_uint32(k: u32) -> u32 {
     c
 }
 
+/// hash_bytes_extended()
+pub fn hash_bytes_extended(k: &[u8], seed: u64) -> u64 {
+    let init = 0x9e3779b9u32.wrapping_add(k.len() as u32).wrapping_add(3923095);
+    let (mut a, mut b, mut c) = (init, init, init);
+    if seed != 0 {
+        a = a.wrapping_add((seed >> 32) as u32);
+        b = b.wrapping_add(seed as u32);
+        mix(&mut a, &mut b, &mut c);
+    }
+    let word = |s: &[u8]| -> u32 {
+        let mut w = [0u8; 4];
+        w[..s.len()].copy_from_slice(s);
+        u32::from_le_bytes(w)
+    };
+    let mut rest = k;
+    while rest.len() >= 12 {
+        a = a.wrapping_add(word(&rest[0..4]));
+        b = b.wrapping_add(word(&rest[4..8]));
+        c = c.wrapping_add(word(&rest[8..12]));
+        mix(&mut a, &mut b, &mut c);
+        rest = &rest[12..];
+    }
+    let n = rest.len();
+    if n > 8 {
+        c = c.wrapping_add(word(&rest[8..]) << 8);
+    }
+    if n > 4 {
+        b = b.wrapping_add(word(&rest[4..n.min(8)]));
+    }
+    if n > 0 {
+        a = a.wrapping_add(word(&rest[..n.min(4)]));
+    }
+    finalize(&mut a, &mut b, &mut c);
+    ((b as u64) << 32) | c as u64
+}
+
+/// hash_bytes_uint32_extended()
+pub fn hash_uint32_extended(k: u32, seed: u64) -> u64 {
+    let init = 0x9e3779b9u32.wrapping_add(4).wrapping_add(3923095);
+    let (mut a, mut b, mut c) = (init, init, init);
+    if seed != 0 {
+        a = a.wrapping_add((seed >> 32) as u32);
+        b = b.wrapping_add(seed as u32);
+        mix(&mut a, &mut b, &mut c);
+    }
+    a = a.wrapping_add(k);
+    finalize(&mut a, &mut b, &mut c);
+    ((b as u64) << 32) | c as u64
+}
+
+fn hash_int8_extended(val: i64, seed: u64) -> u64 {
+    let hihalf = (val >> 32) as u32;
+    hash_uint32_extended(val as u32 ^ if val >= 0 { hihalf } else { !hihalf }, seed)
+}
+
+/// The extended hash function of a type's default operator class, for a
+/// value that is not NULL
+pub fn hash_extended(d: &Datum, ty: &crate::types::DataType, seed: u64) -> u64 {
+    use crate::types::DataType;
+    match d {
+        Datum::Bool(v) => hash_uint32_extended(*v as u32, seed),
+        Datum::Int2(v) => hash_uint32_extended(*v as i32 as u32, seed),
+        Datum::Int4(v) | Datum::Date(v) => hash_uint32_extended(*v as u32, seed),
+        Datum::Oid(v) | Datum::Reg(v, _) | Datum::Enum(v, _) => hash_uint32_extended(*v, seed),
+        Datum::Int8(v) | Datum::Time(v) | Datum::Timestamp(v) | Datum::TimestampTz(v) => hash_int8_extended(*v, seed),
+        Datum::Float4(_) | Datum::Float8(_) => {
+            let key = d.as_f64().unwrap_or(0.0);
+            if key == 0.0 {
+                return seed;
+            }
+            let key = if key.is_nan() { f64::NAN } else { key };
+            hash_bytes_extended(&key.to_ne_bytes(), seed)
+        }
+        Datum::Numeric(n) => {
+            if !n.is_finite() {
+                seed
+            } else if n.is_zero() {
+                seed.wrapping_sub(1)
+            } else {
+                let (weight, _, _, digits) = n.to_nbase();
+                let bytes: Vec<u8> = digits.iter().flat_map(|d| d.to_ne_bytes()).collect();
+                hash_bytes_extended(&bytes, seed) ^ (weight as i64 as u64)
+            }
+        }
+        Datum::Bytea(b) => hash_bytes_extended(b, seed),
+        // hash_array_extended()
+        Datum::Array(a) => {
+            let mut result: u64 = 1;
+            for i in &a.items {
+                let h = if i.is_null() { 0 } else { hash_extended(i, ty, seed) };
+                result = (result << 5).wrapping_sub(result).wrapping_add(h);
+            }
+            result
+        }
+        // hash_record_extended()
+        Datum::Record(r) => {
+            let mut result: u64 = 0;
+            for i in &r.vals {
+                let h = if i.is_null() { 0 } else { hash_extended(i, ty, seed) };
+                result = (result << 5).wrapping_sub(result).wrapping_add(h);
+            }
+            result
+        }
+        d => {
+            let s = d.to_text().unwrap_or_default();
+            let s = if matches!(ty, DataType::Char(_)) { s.trim_end_matches(' ') } else { &s };
+            hash_bytes_extended(s.as_bytes(), seed)
+        }
+    }
+}
+
 /// The hash support functions, by C name
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum HashOp {

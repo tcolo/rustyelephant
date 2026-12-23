@@ -25,6 +25,18 @@ pub enum CmpOp {
 }
 
 impl CmpOp {
+    /// Is the comparison true, if this is how its operands compare?
+    pub fn holds(self, o: std::cmp::Ordering) -> bool {
+        match self {
+            CmpOp::Eq => o.is_eq(),
+            CmpOp::Ne => o.is_ne(),
+            CmpOp::Lt => o.is_lt(),
+            CmpOp::Le => o.is_le(),
+            CmpOp::Gt => o.is_gt(),
+            CmpOp::Ge => o.is_ge(),
+        }
+    }
+
     pub fn from_sql(op: &str) -> Option<CmpOp> {
         Some(match op {
             "=" => CmpOp::Eq,
@@ -209,6 +221,9 @@ pub enum SubLinkKind {
 /// An analyzed, typed expression.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BExpr {
+    /// tableoid of the row that a statement changes, if that can be one of
+    /// several tables
+    TableOid,
     Const(Datum),
     /// column of the current input row
     Column(usize),
@@ -315,6 +330,9 @@ pub struct Rel {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Plan {
+    /// The rows of the tables that inherit from one, or of its partitions,
+    /// as rows of that table
+    Append(Box<Append>),
     /// One row with no columns (SELECT without FROM)
     Result,
     SeqScan { table: String, rel: std::sync::Arc<Rel> },
@@ -383,9 +401,56 @@ pub enum Plan {
     },
 }
 
+/// What an Append adds to each row
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tag {
+    /// the oid of the table it comes from
+    Oid,
+    /// this, and its key there, as a record
+    Key,
+}
+
+/// Append, and what expand_inherited_rtentry() and partprune.c know of it
+#[derive(Debug, Clone, PartialEq)]
+pub struct Append {
+    pub parts: Vec<AppendPart>,
+    /// the table that the query names
+    pub rel: std::sync::Arc<Rel>,
+    pub tag: Tag,
+    /// the partitioned tables above the parts
+    pub steps: Vec<PruneStep>,
+    /// parts that were left out when the values of the conditions were known
+    pub removed: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppendPart {
+    /// its rows in its own columns, and the ctid if it is needed
+    pub plan: Plan,
+    pub oid: u32,
+    /// where the columns are (None: in the same places)
+    pub map: Option<Vec<usize>>,
+    /// Tag::Key: the columns of its primary key, or those of the ctid
+    pub key: Vec<usize>,
+}
+
+/// PartitionPruneInfo: one partitioned table
+#[derive(Debug, Clone, PartialEq)]
+pub struct PruneStep {
+    pub desc: std::sync::Arc<crate::partition::PartDesc>,
+    /// conditions on its rows
+    pub quals: Vec<BExpr>,
+    /// where the columns of the table the query names are in it
+    pub map: Option<Vec<usize>>,
+    /// the parts of the Append below each partition, by their oids
+    pub below: Vec<Vec<u32>>,
+}
+
 /// PlanRowMark: a table whose rows are locked
 #[derive(Debug, Clone, PartialEq)]
 pub struct RowMark {
+    /// `oid` 0: one of an Append, whose rows have the oid and the key as the
+    /// columns `key`
     /// the table, as the plan's scan names it
     pub table: String,
     pub oid: u32,
@@ -435,7 +500,7 @@ impl BExpr {
         }
         let mut t = |x: &BExpr| Box::new(x.transform(f));
         match self {
-            BExpr::Const(_) | BExpr::Column(_) | BExpr::OuterColumn { .. } | BExpr::Param(_) | BExpr::WindowRef(_) => self.clone(),
+            BExpr::TableOid | BExpr::Const(_) | BExpr::Column(_) | BExpr::OuterColumn { .. } | BExpr::Param(_) | BExpr::WindowRef(_) => self.clone(),
             BExpr::Arith { op, ty, left, right } => BExpr::Arith { op: *op, ty: ty.clone(), left: t(left), right: t(right) },
             BExpr::Neg { ty, expr } => BExpr::Neg { ty: ty.clone(), expr: t(expr) },
             BExpr::Cmp { op, left, right } => BExpr::Cmp { op: *op, left: t(left), right: t(right) },

@@ -13,7 +13,8 @@
 //! any margin before it is, with more threads than processors, and all fail.
 
 use crate::error::{PgError, PgResult, code};
-use std::alloc::{GlobalAlloc, Layout, System};
+use mimalloc::MiMalloc;
+use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
@@ -185,28 +186,28 @@ fn chunk(size: usize) -> isize {
 
 pub struct CountingAlloc;
 
-// SAFETY: every call goes to System unchanged; count() doesn't allocate.
+// SAFETY: every call goes to mimalloc unchanged; count() doesn't allocate.
 // (inline: the server crate has the allocator's entry points)
 unsafe impl GlobalAlloc for CountingAlloc {
     #[inline]
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         count(chunk(l.size()));
-        unsafe { System.alloc(l) }
+        unsafe { MiMalloc.alloc(l) }
     }
     #[inline]
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         count(chunk(l.size()));
-        unsafe { System.alloc_zeroed(l) }
+        unsafe { MiMalloc.alloc_zeroed(l) }
     }
     #[inline]
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         count(-chunk(l.size()));
-        unsafe { System.dealloc(p, l) }
+        unsafe { MiMalloc.dealloc(p, l) }
     }
     #[inline]
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
         count(chunk(new) - chunk(l.size()));
-        unsafe { System.realloc(p, l, new) }
+        unsafe { MiMalloc.realloc(p, l, new) }
     }
 }
 
@@ -240,7 +241,7 @@ impl Drop for StatementMemory {
             // what it held, or what it freed of others': a ROLLBACK
             t.peak.get().max(-t.used.get())
         });
-        // glibc keeps free memory in the thread's arena. Returning it takes
+        // the allocator keeps free memory. Returning it takes
         // time, so only do it after a statement that is large for the server,
         // or when a good part of what the process holds is free.
         let server = SERVER_LIMIT.load(Ordering::Relaxed);
@@ -254,17 +255,10 @@ impl Drop for StatementMemory {
     }
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn trim() {
-    unsafe extern "C" {
-        fn malloc_trim(pad: usize) -> std::ffi::c_int;
-    }
-    // SAFETY: a glibc function that may be called at any time
-    unsafe { malloc_trim(0) };
+    // SAFETY: it may be called at any time
+    unsafe { mimalloc::sys::mi_collect(true) };
 }
-
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-fn trim() {}
 
 /// Does the process hold much more than what is in use?
 fn much_free() -> bool {

@@ -75,6 +75,7 @@ Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
 | `rustyelephant-core::types`, `numeric`, `funcs` | `utils/adt/*` (int, float, varlena, bool, numeric.c) |
 | `rustyelephant-core::pgtype`, `typecmds`, `domains`, `adt::rowtypes` | `utils/cache/typcache.c`, `commands/typecmds.c`, `catalog/pg_enum.c`, `utils/adt/enum.c`, `domains.c`, `rowtypes.c` |
 | `rustyelephant-core::acl`, `roles`, `aclcat`, `scram` | `catalog/aclchk.c`, `utils/adt/acl.c`, `commands/user.c`, `catalog/pg_shdepend.c`, `common/scram-common.c`, `libpq/auth-scram.c`, `libpq/crypt.c` |
+| `rustyelephant-core::inherit`, `partition`, `partprune`, `family`, `like` | the inheritance and partition parts of `commands/tablecmds.c` and `indexcmds.c`, `partitioning/partbounds.c`, `utils/cache/partcache.c`, `partitioning/partprune.c`, `executor/execPartition.c`, LIKE in `parser/parse_utilcmd.c` |
 | `rustyelephant-core::pgcat` | built-in catalog contents generated from PostgreSQL 19.0's `src/include/catalog/*.dat` (`tools/gen_catalog.py`), and ports of the code that consults them: `pgcat::parse_coerce` ← `parser/parse_coerce.c`, `pgcat::parse_oper` ← `parser/parse_oper.c`, `pgcat::parse_func` ← `parser/parse_func.c`, `pgcat::namespace` ← `catalog/namespace.c` |
 | `rustyelephant-core::catalog` | system catalog metadata (stored in the catalog tree) |
 | `rustyelephant-core::syscat` | `pg_catalog` / `information_schema` relations, `utils/adt/regproc.c`, `format_type.c`, `arrayfuncs.c` |
@@ -276,6 +277,30 @@ Not yet, or different:
 - **`pg_trigger`** does not list the internal triggers of foreign keys.
 - **Event triggers** and `CREATE RULE` do not exist.
 
+## Inheritance and partitions
+
+- **Inheritance:** `CREATE TABLE ... INHERITS (a, b)`, with PostgreSQL's merging of columns, defaults, CHECK and NOT NULL constraints and its notices, and `ALTER TABLE ... [NO] INHERIT`. A query on a table reads those below it too, unless it says `ONLY`.
+- **Partitions:** `PARTITION BY RANGE | LIST | HASH`, on columns and expressions, with several key columns and levels. `CREATE TABLE ... PARTITION OF` with `FOR VALUES FROM ... TO` (MINVALUE, MAXVALUE), `IN`, `WITH (MODULUS, REMAINDER)` and `DEFAULT`, `ATTACH PARTITION` (which checks the rows, also those of the default partition) and `DETACH PARTITION [CONCURRENTLY]`. Hash partitions use PostgreSQL's hash functions, so rows are in the same partitions as there.
+- **Rows** go to their partition with INSERT, COPY, MERGE and ON CONFLICT, and an UPDATE of the key moves them. The columns of a partition may be in another order than those of its parent.
+- **ALTER TABLE** goes down to the tables below, and refuses with PostgreSQL's errors what would put them out of step: added, dropped, renamed and retyped columns, defaults, NOT NULL and CHECK constraints (`NO INHERIT`, `NOT ENFORCED`), keys.
+- **Indexes, PRIMARY KEY and UNIQUE** of a partitioned table are made on every partition; an index that fits is attached instead. `CREATE INDEX ... ON ONLY` and `ALTER INDEX ... ATTACH PARTITION` work as pg_dump uses them.
+- **Foreign keys** work from and to partitioned tables, with every action, also when rows move. **Row triggers** of a partitioned table fire for its partitions, statement triggers for the table that the statement names. **Identity columns** share the parent's sequence.
+- **Pruning** is a port of partprune.c: partitions that cannot have matching rows are left out when the statement is planned, or when it starts for values known only then (`Subplans Removed`). EXPLAIN prints the plans as PostgreSQL does.
+- **Catalogs:** `pg_inherits`, `pg_partitioned_table`, the columns of pg_class, pg_attribute, pg_constraint, pg_index and pg_trigger, `pg_partition_tree()`, `pg_partition_ancestors()`, `pg_partition_root()`, `pg_get_partkeydef()`, `pg_get_partition_constraintdef()`, `satisfies_hash_partition()`, and psql's `\d`, `\d+` and `\dt`.
+
+Different from PostgreSQL:
+
+- **Locks:** ATTACH PARTITION and CREATE TABLE ... INHERITS lock the parent out until they commit (PostgreSQL lets others go on reading and writing). `DETACH ... CONCURRENTLY` takes the same lock as DETACH.
+- **A row that another transaction moved to another partition:** a waiting UPDATE, DELETE or SELECT FOR UPDATE runs again and finds the row where it is now, instead of failing with `tuple to be locked was already moved to another partition`.
+- **Plans:** no Merge Append, no index nested loop into a partitioned table (a hash join takes its place), no partitionwise joins or aggregates, no pruning while a nested loop runs, and no exclusion by CHECK constraints.
+- **Foreign keys to a partitioned table** show in pg_constraint once; PostgreSQL has further rows for each partition (`..._fkey_1`), and names those in some errors.
+
+Not yet: typed tables (`OF type`), casts from a child's row type to its parent's, `REINDEX`, collations in partition keys other than the default (they are accepted; text is compared by bytes), and `\dP+`, which needs LATERAL subqueries.
+
+## CREATE TABLE ... LIKE
+
+`LIKE source [INCLUDING | EXCLUDING DEFAULTS | CONSTRAINTS | INDEXES | IDENTITY | COMMENTS | GENERATED | STATISTICS | STORAGE | COMPRESSION | ALL]`, between other columns and together with INHERITS, from a table, a view or a composite type.
+
 ## Row locks
 
 `SELECT ... FOR UPDATE | NO KEY UPDATE | SHARE | KEY SHARE [OF table, ...] [NOWAIT | SKIP LOCKED]`, several of them in one query too.
@@ -396,6 +421,8 @@ ALTER TABLE supports several subcommands per statement:
 - `ALTER [COLUMN] ... [SET DATA] TYPE ... [USING expr]`
 - `SET` / `DROP DEFAULT`, `SET` / `DROP NOT NULL`, and the identity subcommands (see above)
 - `ADD [CONSTRAINT name] PRIMARY KEY | UNIQUE (...) | CHECK (...) | FOREIGN KEY (...) REFERENCES ...` (NOT VALID), `VALIDATE CONSTRAINT`, `DROP CONSTRAINT [IF EXISTS] [CASCADE]`
+- `ALTER CONSTRAINT name [NOT] ENFORCED | [NOT] DEFERRABLE | INITIALLY DEFERRED | [NO] INHERIT`
+- `INHERIT`, `NO INHERIT`, `ATTACH PARTITION`, `DETACH PARTITION` (see above)
 - `RENAME [COLUMN]`, `RENAME TO`, `RENAME CONSTRAINT`, `SET SCHEMA`, and `ALTER TABLE IF EXISTS`
 
 Errors, notices and constraint names follow PostgreSQL 19, including named NOT NULL constraints (PostgreSQL 18+: `t_col_not_null` rows in `pg_constraint`, kept across renames, droppable and addable with `ADD CONSTRAINT name NOT NULL col`). For example, `column "x" of relation "t" contains null values`, `could not create unique index ...` with a `Key (...)=(...) is duplicated.` detail, and the `USING x::integer` hint.
@@ -410,7 +437,7 @@ How it works:
 
 Savepoints use the storage engine's undo marks (the same ones statement-level rollback uses). `ROLLBACK TO` undoes row changes and DDL: created tables, dropped indexes, ALTERs. SQLAlchemy needs savepoints to connect with psycopg, and its inspector and ORM now work.
 
-Not yet: `SET (...)` / `ATTACH`.
+Not yet: `SET (...)`, `SET STORAGE`, `SET STATISTICS`.
 
 ## Query planning
 
@@ -501,7 +528,7 @@ psql's describe commands (`\d`, `\d table`, `\d index`, `\d sequence`, `\dt`,
 PostgreSQL 19. Drivers and ORMs can introspect the database the same way.
 
 - **Catalog relations:** about 45 relations and views under `pg_catalog`, with PostgreSQL 19's column names, types and oids (the column lists were taken from a PostgreSQL 19 server's `pg_attribute`; `xid`, `anyarray` and information_schema's domains map to the nearest types rustyelephant has). They include pg_class, pg_attribute, pg_type, pg_namespace, pg_index, pg_constraint, pg_attrdef, pg_am, pg_collation, pg_database, pg_roles, pg_depend, pg_sequence, pg_tables, pg_indexes and pg_sequences. `information_schema` has `tables`, `columns`, `schemata`, `table_constraints`, `key_column_usage`, `sequences` and `views`.
-- **How they're built:** rustyelephant stores only the CREATE statements, in catalog tree 1. These relations are computed from that catalog under the statement's snapshot. Objects the engine keeps implicitly get derived oids: the primary-key index (the table tree itself), constraints and column defaults. Sequences have oids of their own. Relations with nothing to show (policies, publications, inheritance, triggers) are present and empty.
+- **How they're built:** rustyelephant stores only the CREATE statements, in catalog tree 1. These relations are computed from that catalog under the statement's snapshot. Objects the engine keeps implicitly get derived oids: the primary-key index (the table tree itself), constraints and column defaults. Sequences have oids of their own. Relations with nothing to show (policies, publications) are present and empty.
 - **Name resolution:** `pg_catalog` is searched first unless `search_path` puts it elsewhere, as in PostgreSQL.
 - **Types:**
   - `oid` and `regclass` / `regtype` / `regnamespace` / `regrole`, with name input and output
@@ -563,6 +590,7 @@ python3 tests/driver/temp_check.py 5433 5440 target/release/rustyelephant-server
 python3 tests/driver/table_lock_check.py 5433 5440  # table and advisory locks between sessions, timeouts
 python3 tests/driver/row_lock_check.py 5433 5440  # row locks between sessions, a job queue, a counter
 python3 tests/driver/trigger_check.py 5433 5440   # notices, deferred triggers, concurrent totals
+python3 tests/driver/partition_check.py 5433 5440 # partitions between sessions: attach, detach, moving rows, a stress run
 python3 tests/driver/sequence_check.py 5433 5440  # currval/lastval per session, concurrent nextval
 python3 tests/storage/crash_and_concurrency.py target/release/rustyelephant-server
 tests/pg_regress/run.py --psql /path/to/pg19/bin/psql  # PostgreSQL's own regression suite
@@ -615,6 +643,11 @@ exceptions and transaction status. The reflection check (29 cases) covers psycop
 catalog queries, and SQLAlchemy 2's inspector (tables, columns with
 defaults, primary keys, indexes, unique constraints) plus an ORM round trip. The copy check runs psycopg's COPY API (write_row, raw writes,
 reading rows, a failed COPY, COPY inside a rolled-back transaction).
+The inheritance and partition suites (`inherit_basic.sql`, `partition_basic.sql`,
+`partition_dml.sql`, `partition_ddl.sql`, `create_table_like.sql`) cover the
+sections above; the partition check runs scenarios between sessions on both
+servers, then moves rows between partitions while others are attached,
+detached and indexed, and attaches indexes from several sessions at once.
 The psycopg check also writes through a view with a check option.
 The constraint check compares SQLAlchemy's reflection of foreign keys and
 CHECK constraints. The window check runs window queries with bound
@@ -642,9 +675,9 @@ A cancel request (Ctrl-C in psql, `PQcancel`, a driver's `cancel()`) stops the r
 Sorts, hash tables, windows, aggregates and results are kept in memory (there is no `work_mem` and no spilling to disk yet), so a statement that needs too much fails with `53200 out of memory` rather than having the kernel kill the server:
 
 - `--statement-memory MB`: what one statement may use; half of `--max-memory` by default.
-- `--max-memory MB`: what the server may use; 60% of the machine's or container's memory by default. Past it, one large statement at a time is stopped; the other large ones pause until its memory is back, and small ones go on. What is counted stays within a few percent of the limit, but malloc needs more: the process can grow about a third larger, and up to 60% larger while many sessions load and sort large amounts at once.
+- `--max-memory MB`: what the server may use; 60% of the machine's or container's memory by default. Past it, one large statement at a time is stopped; the other large ones pause until its memory is back, and small ones go on. What is counted stays within a few percent of the limit, but the allocator needs more: the process can grow about a third larger, and up to 60% larger while many sessions load and sort large amounts at once.
 
-The server's allocator does the counting (`memory.rs`), and `check_for_interrupts()` raises the error. Single values are limited to 1 GB as in PostgreSQL (`MaxAllocSize`). With `--in-memory`, stored data counts toward `--max-memory` too, but small statements are never stopped, so the data itself can still outgrow the machine.
+The server's allocator does the counting (`memory.rs`, over [mimalloc](https://github.com/microsoft/mimalloc), MIT), and `check_for_interrupts()` raises the error. Single values are limited to 1 GB as in PostgreSQL (`MaxAllocSize`). With `--in-memory`, stored data counts toward `--max-memory` too, but small statements are never stopped, so the data itself can still outgrow the machine.
 
 ## Known gaps (next milestones)
 
@@ -654,7 +687,8 @@ The server's allocator does the counting (`memory.rs`), and `check_for_interrupt
 - **Isolation:** SERIALIZABLE behaves like REPEATABLE READ (no SSI).
 - **Not implemented yet:**
   - types: range types, timetz, multidimensional arrays and array slices, uuid, jsonpath
-  - DEFERRABLE UNIQUE and PRIMARY KEY constraints, EXCLUDE constraints, temporal (PERIOD) foreign keys and `ALTER CONSTRAINT`
+  - DEFERRABLE UNIQUE and PRIMARY KEY constraints, EXCLUDE constraints, temporal (PERIOD) foreign keys
+  - generated columns (`GENERATED ALWAYS AS (...) STORED | VIRTUAL`)
   - `UNLOGGED` tables (the word is accepted, the table is an ordinary one)
   - set-returning functions nested inside select-list expressions, LATERAL subqueries
   - `WHERE CURRENT OF`, COPY of INSERT, UPDATE, DELETE or MERGE with RETURNING, system columns other than `tableoid`, COPY's BINARY and JSON formats; SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference, except those that change data, which run once)

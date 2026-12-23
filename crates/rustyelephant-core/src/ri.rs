@@ -65,7 +65,7 @@ pub fn check_row(t: &Table, checks: &[(String, BExpr)], row: &Row, ctx: &ExecCtx
                 .with_row(t.oid, row));
         }
     }
-    Ok(())
+    crate::partition::check_fits(ctx.catalog, ctx.session, t, row, ctx)
 }
 
 /// AddRelationNewConstraints()'s cooking of a new CHECK constraint: no
@@ -128,7 +128,8 @@ pub enum Pending {
     /// ri_restrict() for NO ACTION: the referenced key `key` (in the
     /// referenced columns' types) must not be referenced from `table`
     /// unless another row has it now
-    Unreferenced { table: String, fk: String, key: Vec<Datum> },
+    /// `on`: the table that had it, a partition perhaps
+    Unreferenced { table: String, fk: String, key: Vec<Datum>, on: String },
     /// a constraint trigger: its oid and name, its table and what happened
     Trigger { trigger: u32, name: String, rel: u32, event: Event },
 }
@@ -231,6 +232,9 @@ pub enum Event {
     Insert(Row),
     Update(Row, Row),
     Delete(Row),
+    /// the row has gone to another partition: a DELETE for the triggers, but
+    /// not for foreign keys that reference it
+    Moved(Row),
 }
 
 impl Event {
@@ -239,7 +243,7 @@ impl Event {
         match self {
             Event::Insert(n) => (Op::Insert, None, Some(n)),
             Event::Update(o, n) => (Op::Update, Some(o), Some(n)),
-            Event::Delete(o) => (Op::Delete, Some(o), None),
+            Event::Delete(o) | Event::Moved(o) => (Op::Delete, Some(o), None),
         }
     }
 }
@@ -253,6 +257,9 @@ pub struct Batch {
     pub ops: Vec<Op>,
     /// the columns that UPDATE set
     pub updated: Vec<usize>,
+    /// only the triggers of the statement: the rows are those of partitions,
+    /// which had theirs
+    pub statement: bool,
 }
 
 pub struct RiCtx<'a> {
@@ -279,7 +286,7 @@ impl<'a> RiCtx<'a> {
 /// its AFTER triggers
 pub fn after_statement(ctx: &mut RiCtx, t: &Table, batch: Batch) -> PgResult<()> {
     let triggers = !crate::trigger::of(ctx.cat, t.oid).is_empty();
-    if batch.events.is_empty() && !triggers {
+    if (batch.events.is_empty() || batch.statement) && !triggers {
         return Ok(());
     }
     if let Some(c) = &mut ctx.state.collect {
@@ -304,6 +311,16 @@ pub fn after_statement(ctx: &mut RiCtx, t: &Table, batch: Batch) -> PgResult<()>
     })
 }
 
+/// Rows that have gone from one partition of `t` to another count as
+/// updated for the foreign keys that reference it
+pub fn moved_rows(ctx: &mut RiCtx, t: &Table, events: Vec<Event>) -> PgResult<()> {
+    let (storage, txn) = (ctx.storage, ctx.txn);
+    storage.with_changes(txn, || {
+        referenced(ctx, t, &events)?;
+        checks(ctx)
+    })
+}
+
 /// The checks that are not deferred
 fn checks(ctx: &mut RiCtx) -> PgResult<()> {
     let pend = std::mem::take(&mut ctx.immediate);
@@ -315,10 +332,17 @@ fn checks(ctx: &mut RiCtx) -> PgResult<()> {
 /// names: RI_ConstraintTrigger_...
 fn fire(ctx: &mut RiCtx, t: &Table, b: Batch) -> PgResult<()> {
     let f = Firing::new(ctx.storage, ctx.txn, ctx.cat, ctx.info, t, &b.updated).expect("the table has triggers").after();
+    if b.statement {
+        for op in &b.ops {
+            let c = f.changed(*op, &b.events);
+            f.statement(TriggerTiming::After, *op, &c)?;
+        }
+        return Ok(());
+    }
     let row_triggers = f.triggers().iter().any(|g| g.def.row && g.def.timing == TriggerTiming::After);
     let acts = |(_, fk): &(&Table, &ForeignKey)| fk.enforced && (fk.on_delete != FkAction::NoAction || fk.on_update != FkAction::NoAction);
     // the actions of a row come between the triggers of the rows
-    let by_row = row_triggers && ctx.cat.referencing(&t.name).iter().any(acts);
+    let by_row = row_triggers && ctx.cat.referencing_rows(t).iter().any(|(c, f, _)| acts(&(*c, *f)));
     ctx.open = Some((t.name.clone(), b.ops.clone()));
     let mut fired = Fired { f, t, queue: vec![], events: vec![], changed: vec![] };
     fired.add(b.events)?;
@@ -487,30 +511,82 @@ fn types<'t>(t: &'t Table, cols: &[usize]) -> Vec<&'t DataType> {
 }
 
 fn process(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
+    referenced(ctx, t, events)?;
     let cat = ctx.cat;
-    // the referenced side: actions for keys that went away or changed
-    for (c, fk) in cat.referencing(&t.name) {
-        if !fk.enforced || cat.key_off(t.oid, c.oid, &fk.name) {
+    // the referencing side: new keys must be present
+    for fk in t.fkeys.iter().filter(|f| f.enforced && !cat.key_off(t.oid, t.oid, &f.name)) {
+        for ev in events {
+            let new = match ev {
+                Event::Insert(new) => new,
+                Event::Update(old, new) if !same(&key_of(old, &fk.columns), &key_of(new, &fk.columns)) => new,
+                _ => continue,
+            };
+            let k = key_of(new, &fk.columns);
+            let nulls = k.iter().filter(|d| d.is_null()).count();
+            if nulls > 0 {
+                if fk.match_full && nulls < k.len() {
+                    return Err(PgError::new(code::FOREIGN_KEY_VIOLATION, format!("insert or update on table \"{}\" violates foreign key constraint \"{}\"", t.name, fk.name))
+                        .with_constraint(&t.name, &fk.name)
+                        .with_detail("MATCH FULL does not allow mixing of null and nonnull key values."));
+                }
+                continue;
+            }
+            let p = Pending::Present { table: t.name.clone(), fk: fk.name.clone(), key: k };
+            if ctx.state.is_deferred(fk) {
+                ctx.state.deferred.push(p);
+            } else {
+                ctx.immediate.push(p);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn referenced(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
+    let cat = ctx.cat;
+    // the referenced side: actions for keys that went away or changed.
+    // (The partitions of a partitioned table have its rows, and its
+    // constraint too)
+    let all: Vec<(&Table, &ForeignKey, Vec<usize>)> = cat.referencing_rows(t).into_iter().filter(|(c, fk, _)| !c.partitioned() && fk.enforced && !cat.key_off(t.oid, c.oid, &fk.name)).collect();
+    let mut done: Vec<bool> = vec![false; all.len()];
+    for at in 0..all.len() {
+        if done[at] {
             continue;
         }
-        let Some((_, pcols)) = ref_columns(cat, fk) else { continue };
+        let (c, fk, pcols) = &all[at];
+        let (c, fk) = (*c, *fk);
+        // SET NULL, SET DEFAULT and CASCADE can move a row to another
+        // partition: all of them at once, as the table their constraint is of
+        let names_of = |c: &Table, fk: &ForeignKey| fk.columns.iter().map(|&k| c.columns[k].name.clone()).collect::<Vec<_>>();
+        let root = cat.table_by_oid(fk.from).filter(|_| fk.from != 0);
+        let members: Vec<usize> = match root {
+            Some(_) => (at..all.len()).filter(|&k| all[k].1.from == fk.from && all[k].1.ref_table == fk.ref_table && all[k].1.ref_columns == fk.ref_columns && names_of(all[k].0, all[k].1) == names_of(c, fk)).collect(),
+            None => vec![at],
+        };
         // (old key, new key for an update)
         let mut affected: Vec<(Vec<Datum>, Option<Vec<Datum>>)> = Vec::new();
         for ev in events {
             match ev {
                 Event::Delete(old) => {
-                    let k = key_of(old, &pcols);
+                    let k = key_of(old, pcols);
                     if !k.iter().any(|d| d.is_null()) {
                         affected.push((k, None));
                     }
                 }
                 Event::Update(old, new) => {
-                    let (ok, nk) = (key_of(old, &pcols), key_of(new, &pcols));
+                    let (ok, nk) = (key_of(old, pcols), key_of(new, pcols));
                     if !same(&ok, &nk) && !ok.iter().any(|d| d.is_null()) {
                         affected.push((ok, Some(nk)));
                     }
                 }
-                Event::Insert(_) => {}
+                // (a constraint on the partitioned table sees it move)
+                Event::Moved(old) if fk.ref_table == t.name => {
+                    let k = key_of(old, pcols);
+                    if !k.iter().any(|d| d.is_null()) {
+                        affected.push((k, None));
+                    }
+                }
+                Event::Insert(_) | Event::Moved(_) => {}
             }
         }
         if affected.is_empty() {
@@ -520,7 +596,7 @@ fn process(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
         let action = if is_update { fk.on_update } else { fk.on_delete };
         if action == FkAction::NoAction {
             for (k, _) in affected {
-                let p = Pending::Unreferenced { table: c.name.clone(), fk: fk.name.clone(), key: k };
+                let p = Pending::Unreferenced { table: c.name.clone(), fk: fk.name.clone(), key: k, on: t.name.clone() };
                 if ctx.state.is_deferred(fk) {
                     ctx.state.deferred.push(p);
                 } else {
@@ -530,25 +606,34 @@ fn process(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
             continue;
         }
         // the referencing rows, by affected key
-        let ptypes = types(t, &pcols);
+        let ptypes = types(t, pcols);
         let ctypes = types(c, &fk.columns);
         let index: BTreeMap<KeyVec, usize> = affected.iter().enumerate().map(|(i, (k, _))| (KeyVec(cmp_key(k, &ptypes, &ptypes).unwrap_or_default()), i)).collect();
         // rows committed since our snapshot count too: writing them below
         // fails with a serialization error, as the crosscheck snapshot does
+        let together = root.is_some() && !matches!(action, FkAction::Restrict) && (is_update || action != FkAction::Cascade);
         let mut hits: Vec<(usize, Vec<Datum>, Row)> = Vec::new();
+        // of which table each of them is
+        let mut of: Vec<usize> = Vec::new();
         let mut doubtful = None;
-        for (key, row, deleter) in ctx.storage.scan_committed(ctx.txn, c.oid)? {
-            let ck = key_of(&row, &fk.columns);
-            if ck.iter().any(|d| d.is_null()) {
-                continue;
-            }
-            let Some(cmp) = cmp_key(&ck, &ctypes, &ptypes) else { continue };
-            if let Some(&i) = index.get(&KeyVec(cmp)) {
-                if deleter.is_some() && action == FkAction::Restrict {
-                    doubtful = deleter;
+        let these = if together { members } else { vec![at] };
+        for &m in &these {
+            done[m] = true;
+            let (c, fk, _) = &all[m];
+            for (key, row, deleter) in ctx.storage.scan_committed(ctx.txn, c.oid)? {
+                let ck = key_of(&row, &fk.columns);
+                if ck.iter().any(|d| d.is_null()) {
                     continue;
                 }
-                hits.push((i, key, row));
+                let Some(cmp) = cmp_key(&ck, &ctypes, &ptypes) else { continue };
+                if let Some(&i) = index.get(&KeyVec(cmp)) {
+                    if deleter.is_some() && action == FkAction::Restrict {
+                        doubtful = deleter;
+                        continue;
+                    }
+                    hits.push((i, key, row));
+                    of.push(m);
+                }
             }
         }
         if hits.is_empty() {
@@ -566,11 +651,12 @@ fn process(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
             FkAction::Restrict => {
                 let first = hits.iter().map(|(i, _, _)| *i).min().unwrap();
                 let k = &affected[first].0;
+                let (cn, fkn) = as_declared(cat, c, fk);
                 return Err(PgError::new(
                     "23001",
-                    format!("update or delete on table \"{}\" violates RESTRICT setting of foreign key constraint \"{}\" on table \"{}\"", t.name, fk.name, c.name),
+                    format!("update or delete on table \"{}\" violates RESTRICT setting of foreign key constraint \"{}\" on table \"{}\"", t.name, fkn, cn),
                 )
-                .with_detail(format!("Key{} is referenced from table \"{}\".", shown_key(cat, ctx.info, t, &pcols, k), c.name)));
+                .with_detail(format!("Key{} is referenced from table \"{}\".", shown_key(cat, ctx.info, t, pcols, k), cn)));
             }
             FkAction::Cascade if !is_update => {
                 // RI_FKey_cascade_del
@@ -587,6 +673,10 @@ fn process(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
                 .map_err(|e| sql_context(e, &sql))?;
                 let evs: Vec<Event> = deleted.into_iter().map(Event::Delete).collect();
                 after_action(ctx, c, evs, Op::Delete, &[])?;
+            }
+            _ if together => {
+                let root = root.expect("a partitioned table");
+                set_in_partitions(ctx, root, &all, fk, action, is_update, &affected, &ptypes, hits, &of)?;
             }
             _ => {
                 // RI_FKey_cascade_upd, ri_set()
@@ -630,31 +720,81 @@ fn process(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
             }
         }
     }
-    // the referencing side: new keys must be present
-    for fk in t.fkeys.iter().filter(|f| f.enforced && !cat.key_off(t.oid, t.oid, &f.name)) {
-        for ev in events {
-            let new = match ev {
-                Event::Insert(new) => new,
-                Event::Update(old, new) if !same(&key_of(old, &fk.columns), &key_of(new, &fk.columns)) => new,
-                _ => continue,
-            };
-            let k = key_of(new, &fk.columns);
-            let nulls = k.iter().filter(|d| d.is_null()).count();
-            if nulls > 0 {
-                if fk.match_full && nulls < k.len() {
-                    return Err(PgError::new(code::FOREIGN_KEY_VIOLATION, format!("insert or update on table \"{}\" violates foreign key constraint \"{}\"", t.name, fk.name))
-                        .with_constraint(&t.name, &fk.name)
-                        .with_detail("MATCH FULL does not allow mixing of null and nonnull key values."));
+    Ok(())
+}
+
+/// The same for the partitions of a table that has the constraint: a row can
+/// go to another partition
+#[allow(clippy::too_many_arguments)]
+fn set_in_partitions(
+    ctx: &mut RiCtx,
+    root: &Table,
+    all: &[(&Table, &ForeignKey, Vec<usize>)],
+    fk: &ForeignKey,
+    action: FkAction,
+    is_update: bool,
+    affected: &[(Vec<Datum>, Option<Vec<Datum>>)],
+    ptypes: &[&DataType],
+    hits: Vec<(usize, Vec<Datum>, Row)>,
+    of: &[usize],
+) -> PgResult<()> {
+    use crate::family::{Done, Family};
+    let cat = ctx.cat;
+    let first = all[*of.first().unwrap_or(&0)].0;
+    let there = |c: &Table, cols: &[usize]| -> Vec<usize> { cols.iter().filter_map(|&k| root.column_index(&c.columns[k].name)).collect() };
+    // (all of them have the constraint of the root)
+    let (cols, set_cols) = match root.fkeys.iter().find(|f| f.from == 0 && f.ref_table == fk.ref_table && f.ref_columns == fk.ref_columns && of.first().is_none_or(|&m| f.columns == there(first, &all[m].1.columns))) {
+        Some(f) => (f.columns.clone(), if is_update { None } else { f.del_set_cols.clone() }.unwrap_or_else(|| f.columns.clone())),
+        None => return Ok(()),
+    };
+    let name = |c: usize| qname(&root.columns[c].name);
+    let (sets, from): (Vec<String>, usize) = match action {
+        FkAction::Cascade => (cols.iter().enumerate().map(|(j, &c)| format!("{} = ${}", name(c), j + 1)).collect(), cols.len() + 1),
+        FkAction::SetNull => (set_cols.iter().map(|&c| format!("{} = NULL", name(c))).collect(), 1),
+        _ => (set_cols.iter().map(|&c| format!("{} = DEFAULT", name(c))).collect(), 1),
+    };
+    let sql = format!("UPDATE {} SET {} WHERE {}", relation(root), sets.join(", "), where_clause(root, &cols, from));
+    owner_may(cat, ctx.info, root, &cols, crate::acl::UPDATE, &set_cols).map_err(|e| sql_context(e, &sql))?;
+    let f = Firing::new(ctx.storage, ctx.txn, cat, ctx.info, root, &set_cols).map(Firing::after);
+    before_action(ctx, &f, Op::Update).map_err(|e| sql_context(e, &sql))?;
+    let fam = Family::new(ctx.storage, ctx.txn, cat, ctx.info, root, set_cols.clone());
+    let rows = crate::engine::TxnRows::new(ctx.storage, ctx.txn, cat);
+    let ectx = ExecCtx::new(cat, &rows, &[], ctx.info);
+    let mut done = Done::default();
+    let run = |done: &mut Done| -> PgResult<()> {
+        let mut changes = Vec::new();
+        for ((i, key, old), &m) in hits.into_iter().zip(of) {
+            let leaf = fam.leaf(all[m].0.oid)?;
+            let mut new = leaf.to_root(&old);
+            match action {
+                FkAction::Cascade => {
+                    let nk = affected[i].1.as_ref().expect("an update");
+                    for (j, &c) in cols.iter().enumerate() {
+                        new[c] = cast_datum(nk[j].clone(), ptypes[j], &root.columns[c].ty, false)?;
+                    }
                 }
-                continue;
+                FkAction::SetNull => set_cols.iter().for_each(|&c| new[c] = Datum::Null),
+                _ => {
+                    for &c in &set_cols {
+                        new[c] = crate::engine::eval_default(&rows, cat, root, c, ctx.info)?;
+                    }
+                }
             }
-            let p = Pending::Present { table: t.name.clone(), fk: fk.name.clone(), key: k };
-            if ctx.state.is_deferred(fk) {
-                ctx.state.deferred.push(p);
-            } else {
-                ctx.immediate.push(p);
-            }
+            let new = leaf.from_root(&new);
+            changes.push(fam.before_update(leaf, key, old, new, None, &ectx)?);
         }
+        fam.write_updates(&changes, done)?;
+        Ok(())
+    };
+    run(&mut done).map_err(|e| sql_context(e, &sql))?;
+    for (oid, events) in done.events {
+        let l = fam.leaf(oid)?;
+        let updated: Vec<usize> = set_cols.iter().map(|&c| l.map.as_ref().map_or(c, |m| m[c])).collect();
+        after_action(ctx, l.t, events, Op::Update, &updated)?;
+    }
+    if !done.moved.is_empty() {
+        let moved: Vec<Event> = done.moved.into_iter().map(|(o, n)| Event::Update(o, n)).collect();
+        referenced(ctx, root, &moved)?;
     }
     Ok(())
 }
@@ -741,7 +881,7 @@ fn after_action(ctx: &mut RiCtx, t: &Table, events: Vec<Event>, op: Op, updated:
             b.events.extend(events);
             b.updated.extend(updated);
         }
-        None => ctx.actions.push(Batch { table: t.name.clone(), events, ops: vec![op], updated: updated.to_vec() }),
+        None => ctx.actions.push(Batch { table: t.name.clone(), events, ops: vec![op], updated: updated.to_vec(), statement: false }),
     }
     Ok(())
 }
@@ -750,7 +890,8 @@ fn after_action(ctx: &mut RiCtx, t: &Table, events: Vec<Event>, op: Op, updated:
 struct KeySets<'s> {
     storage: &'s Storage,
     /// key values -> the row's storage key, under the snapshot
-    sets: HashMap<(u32, Vec<usize>, String), BTreeMap<KeyVec, Vec<Datum>>>,
+    /// with the table that has it, a partition perhaps
+    sets: HashMap<(u32, Vec<usize>, String), BTreeMap<KeyVec, (u32, Vec<Datum>)>>,
     /// key values as of the latest commit -> the running transaction that
     /// has deleted every row with them, if any
     latest: HashMap<(u32, Vec<usize>, String), BTreeMap<KeyVec, Option<u64>>>,
@@ -761,18 +902,21 @@ impl KeySets<'_> {
         KeySets { storage, sets: HashMap::new(), latest: HashMap::new() }
     }
 
-    fn get(&mut self, txn: &Txn, t: &Table, cols: &[usize], pk: &[&DataType]) -> PgResult<&BTreeMap<KeyVec, Vec<Datum>>> {
+    fn get(&mut self, txn: &Txn, cat: &Catalog, t: &Table, cols: &[usize], pk: &[&DataType]) -> PgResult<&BTreeMap<KeyVec, (u32, Vec<Datum>)>> {
         let id = (t.oid, cols.to_vec(), format!("{pk:?}"));
         if !self.sets.contains_key(&id) {
             let from = types(t, cols);
             let mut set = BTreeMap::new();
-            for (key, row) in self.storage.scan(txn, t.oid)? {
-                let k = key_of(&row, cols);
-                if k.iter().any(|d| d.is_null()) {
-                    continue;
-                }
-                if let Some(c) = cmp_key(&k, &from, pk) {
-                    set.insert(KeyVec(c), key);
+            for leaf in crate::inherit::leaves(cat, t) {
+                let Some(cols) = cols.iter().map(|&c| leaf.column_index(&t.columns[c].name)).collect::<Option<Vec<_>>>() else { continue };
+                for (key, row) in self.storage.scan(txn, leaf.oid)? {
+                    let k = key_of(&row, &cols);
+                    if k.iter().any(|d| d.is_null()) {
+                        continue;
+                    }
+                    if let Some(c) = cmp_key(&k, &from, pk) {
+                        set.insert(KeyVec(c), (leaf.oid, key));
+                    }
                 }
             }
             self.sets.insert(id.clone(), set);
@@ -839,12 +983,12 @@ pub fn evaluate(storage: &Storage, txn: &Txn, cat: &Catalog, info: &crate::analy
                 // the referencing row is still there (RI_FKey_check skips
                 // rows deleted since)
                 let own = cmp_key(key, &ctypes, &ctypes).unwrap_or_default();
-                if !ks.get(txn, c, &fk.columns, &ctypes)?.contains_key(&KeyVec(own)) {
+                if !ks.get(txn, cat, c, &fk.columns, &ctypes)?.contains_key(&KeyVec(own)) {
                     continue;
                 }
                 owner_may(cat, info, pt, &pcols, crate::acl::UPDATE, &[])?;
                 let present = match cmp_key(key, &ctypes, &ptypes) {
-                    Some(k) => ks.get(txn, pt, &pcols, &ptypes)?.get(&KeyVec(k)).cloned(),
+                    Some(k) => ks.get(txn, cat, pt, &pcols, &ptypes)?.get(&KeyVec(k)).cloned(),
                     None => None,
                 };
                 let Some(row_key) = present else {
@@ -852,16 +996,22 @@ pub fn evaluate(storage: &Storage, txn: &Txn, cat: &Catalog, info: &crate::analy
                         .with_constraint(&c.name, &fk.name)
                         .with_detail(format!("Key{} is not present in table \"{}\".", shown(c, &fk.columns, key), pt.name)));
                 };
-                if locked.insert((pt.oid, pcols.clone(), KeyVec(row_key.clone()))) {
-                    storage.lock_key_share(txn, pt.oid, &row_key, &pcols)?;
+                let (home, row_key) = row_key;
+                if locked.insert((home, pcols.clone(), KeyVec(row_key.clone()))) {
+                    let cols: Vec<usize> = match cat.table_by_oid(home) {
+                        Some(h) if h.oid != pt.oid => pcols.iter().filter_map(|&c| h.column_index(&pt.columns[c].name)).collect(),
+                        _ => pcols.clone(),
+                    };
+                    storage.lock_key_share(txn, home, &row_key, &cols)?;
                 }
             }
             Pending::Trigger { .. } => {}
-            Pending::Unreferenced { table, key, .. } => {
+            Pending::Unreferenced { table, key, on, .. } => {
                 let c = &cat.tables[table];
+                let (cn, fkn) = as_declared(cat, c, fk);
                 let k = KeyVec(cmp_key(key, &ptypes, &ptypes).unwrap_or_default());
                 // ri_Check_Pk_Match(): another row has the key now
-                if ks.get(txn, pt, &pcols, &ptypes)?.contains_key(&k) {
+                if ks.get(txn, cat, pt, &pcols, &ptypes)?.contains_key(&k) {
                     continue;
                 }
                 let sql = format!("SELECT 1 FROM ONLY {} x WHERE {} FOR KEY SHARE OF x", relation(c), where_clause(c, &fk.columns, 1));
@@ -873,10 +1023,10 @@ pub fn evaluate(storage: &Storage, txn: &Txn, cat: &Catalog, info: &crate::analy
                 if referenced.is_some() {
                     return Err(PgError::new(
                         code::FOREIGN_KEY_VIOLATION,
-                        format!("update or delete on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\"", pt.name, fk.name, c.name),
+                        format!("update or delete on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\"", on, fkn, cn),
                     )
-                    .with_constraint(&c.name, &fk.name)
-                    .with_detail(format!("Key{} is still referenced from table \"{}\".", shown(pt, &pcols, key), c.name)));
+                    .with_constraint(&cn, &fkn)
+                    .with_detail(format!("Key{} is still referenced from table \"{}\".", shown(pt, &pcols, key), cn)));
                 }
             }
         }
@@ -909,13 +1059,45 @@ pub fn initial_check(storage: &Storage, txn: &Txn, cat: &Catalog, info: &crate::
             owner_may(cat, info, pt, &pcols, crate::acl::UPDATE, &[])?;
         }
         let present = match cmp_key(&k, &ctypes, &ptypes) {
-            Some(x) => ks.get(txn, pt, &pcols, &ptypes)?.contains_key(&KeyVec(x)),
+            Some(x) => ks.get(txn, cat, pt, &pcols, &ptypes)?.contains_key(&KeyVec(x)),
             None => false,
         };
         if !present {
             return Err(PgError::new(code::FOREIGN_KEY_VIOLATION, format!("insert or update on table \"{}\" violates foreign key constraint \"{}\"", c.name, fk.name))
                         .with_constraint(&c.name, &fk.name)
                 .with_detail(format!("Key{} is not present in table \"{}\".", shown_key(cat, info, c, &fk.columns, &k), pt.name)));
+        }
+    }
+    Ok(())
+}
+
+/// A partition's foreign key that is that of the partitioned table: the
+/// names there, as ri_ReportViolation() has them for the referenced side
+pub fn as_declared(cat: &Catalog, c: &Table, fk: &ForeignKey) -> (String, String) {
+    let bare = |t: &Table| t.name.clone();
+    let Some(up) = cat.table_by_oid(fk.from) else { return (bare(c), fk.name.clone()) };
+    let cols: Vec<&String> = fk.columns.iter().map(|&k| &c.columns[k].name).collect();
+    let own = up.fkeys.iter().find(|f| f.from == 0 && f.ref_table == fk.ref_table && f.columns.iter().map(|&k| &up.columns[k].name).eq(cols.iter().copied()));
+    (bare(up), own.map_or_else(|| fk.name.clone(), |f| f.name.clone()))
+}
+
+/// RI_PartitionRemove_Check(): no row refers to one of the partition `part`
+/// of `t`, which `fk` of `r` references
+#[allow(clippy::too_many_arguments)]
+pub fn check_detach(storage: &Storage, txn: &Txn, cat: &Catalog, info: &crate::analyze::SessionInfo, t: &Table, part: &Table, r: &Table, fk: &ForeignKey) -> PgResult<()> {
+    let _ = info;
+    let Some((_, pcols)) = ref_columns(cat, fk) else { return Ok(()) };
+    let ptypes = types(t, &pcols);
+    let Some(cols) = pcols.iter().map(|&c| part.column_index(&t.columns[c].name)).collect::<Option<Vec<_>>>() else { return Ok(()) };
+    let mut ks = KeySets::new(storage);
+    let there = ks.get(txn, cat, part, &cols, &ptypes)?.clone();
+    let mut mine = KeySets::new(storage);
+    for k in mine.get(txn, cat, r, &fk.columns, &ptypes)?.keys() {
+        if there.contains_key(k) {
+            let names: Vec<&str> = fk.ref_columns.iter().map(String::as_str).collect();
+            return Err(PgError::new(code::FOREIGN_KEY_VIOLATION, format!("removing partition \"{}\" violates foreign key constraint \"{}\"", names::bare(&part.name), fk.name))
+                .with_constraint(&r.name, &fk.name)
+                .with_detail(format!("Key ({})=({}) is still referenced from table \"{}\".", names.join(", "), format_row(&k.0), names::bare(&r.name))));
         }
     }
     Ok(())

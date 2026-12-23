@@ -236,6 +236,8 @@ enum Prop {
     Window { name: String, partition: Vec<(Node, String)>, order: Vec<(Node, String)>, frame: Vec<Frag> },
     Text(String),
     List(Vec<String>),
+    /// the partitions that a statement changes
+    Targets(&'static str, Vec<Target>),
 }
 
 /// a frame clause's text and offset expressions
@@ -302,8 +304,14 @@ struct Explainer<'a> {
     /// all columns: (reference name, column name)
     vars: Vec<(String, String)>,
     names: HashSet<String>,
+    /// the relations of Append nodes' parts, to be named after the others
+    parts: Vec<Arc<Rel>>,
     /// the names of relations given in advance, by address
     named: HashMap<usize, String>,
+    /// the Append of what the statement changes, and its name
+    family: Option<(usize, String)>,
+    /// the names of the parts of Append nodes
+    part_names: HashSet<String>,
     /// subqueries of expressions and recursive WITH queries, in the order
     /// they are planned
     planned: Vec<Arc<Query>>,
@@ -377,6 +385,7 @@ fn is_simple(p: &Plan) -> bool {
             Plan::Result
             | Plan::ValuesScan { .. }
             | Plan::SeqScan { .. }
+            | Plan::Append(_)
             | Plan::IndexScan { .. }
             | Plan::Values { .. }
             | Plan::FunctionScan { .. }
@@ -389,6 +398,34 @@ fn is_simple(p: &Plan) -> bool {
         }
     }
     flat(p)
+}
+
+/// The relation that a part of an Append scans
+/// The Append that finds the rows an UPDATE, DELETE or MERGE changes
+fn target_append<'p>(p: &'p Plan, alias: &str) -> Option<&'p crate::plan::Append> {
+    match p {
+        Plan::Append(a) => (a.tag == crate::plan::Tag::Key && a.rel.alias == alias).then_some(a),
+        Plan::NestLoop { left, right, .. } => target_append(left, alias).or_else(|| target_append(right, alias)),
+        Plan::IndexNestLoop { left, .. } | Plan::LateralFunction { left, .. } => target_append(left, alias),
+        Plan::OneTimeFilter { qual: BExpr::Const(_), .. } => None,
+        Plan::Filter { input, .. } | Plan::OneTimeFilter { input, .. } | Plan::Project { input, .. } | Plan::Sort { input, .. } | Plan::Trim { input, .. } | Plan::LockRows { input, .. } => target_append(input, alias),
+        _ => None,
+    }
+}
+
+/// Does an Append of partitions (not of tables that inherit) make the rows?
+/// Those compute the expressions of the target list themselves
+/// (apply_scanjoin_target_to_paths()).
+fn partitions(p: &Plan) -> bool {
+    matches!(p, Plan::Append(a) if !a.steps.is_empty())
+}
+
+fn part_rel(p: &Plan) -> Option<&Arc<Rel>> {
+    match p {
+        Plan::SeqScan { rel, .. } | Plan::IndexScan { rel, .. } => Some(rel),
+        Plan::Filter { input, .. } | Plan::OneTimeFilter { input, .. } => part_rel(input),
+        _ => None,
+    }
 }
 
 impl Explainer<'_> {
@@ -674,11 +711,27 @@ impl Explainer<'_> {
         (name, rel.cols.iter().enumerate().map(|(i, (_, ty))| Node::Var { index: base + i, levels_up: 0, ty: ty.clone() }).collect())
     }
 
+    /// Is it the only part of an Append, which takes its place?
+    fn names_one_part(&self, p: &Plan, name: &str) -> bool {
+        match p {
+            Plan::Append(a) if a.parts.len() == 1 => part_rel(&a.parts[0].plan).and_then(|r| self.named.get(&(Arc::as_ptr(r) as usize))).is_some_and(|n| n == name),
+            Plan::NestLoop { left, right, .. } => self.names_one_part(left, name) || self.names_one_part(right, name),
+            Plan::Filter { input, .. } | Plan::Project { input, .. } | Plan::Trim { input, .. } => self.names_one_part(input, name),
+            _ => false,
+        }
+    }
+
     /// Name the relations in the order of PostgreSQL's range table: those
     /// of a query, then those of the subqueries in FROM that it keeps
     fn name_relations(&mut self, p: &Plan) {
         let mut kept = Vec::new();
         self.name_level(p, &mut kept);
+        // the parts of Append nodes are at the end of the range table
+        for rel in std::mem::take(&mut self.parts) {
+            let n = self.unique_name(&rel.alias);
+            self.part_names.insert(n.clone());
+            self.named.insert(Arc::as_ptr(&rel) as usize, n);
+        }
         for q in kept {
             self.name_relations(q);
         }
@@ -691,6 +744,21 @@ impl Explainer<'_> {
         };
         match p {
             Plan::SeqScan { rel, .. } | Plan::IndexScan { rel, .. } | Plan::Values { rel, .. } | Plan::FunctionScan { rel, .. } | Plan::WorkTableScan { rel, .. } => name(self, rel),
+            Plan::Append(a) => {
+                match &self.family {
+                    Some((r, alias)) if *r == Arc::as_ptr(&a.rel) as usize => {
+                        let alias = alias.clone();
+                        self.named.insert(Arc::as_ptr(&a.rel) as usize, alias);
+                    }
+                    _ if a.parts.len() != 1 => name(self, &a.rel),
+                    _ => {}
+                }
+                for p in &a.parts {
+                    if let Some(r) = part_rel(&p.plan) {
+                        self.parts.push(r.clone());
+                    }
+                }
+            }
             Plan::SubqueryScan { query, rel } => match &query.plan {
                 p @ Plan::RecursiveUnion { .. } => {
                     name(self, rel);
@@ -755,6 +823,7 @@ impl Explainer<'_> {
             Plan::SubqueryScan { query, .. } => below.push(&query.plan),
             Plan::WindowAgg { input, .. } | Plan::Unique { input, .. } | Plan::DistinctOn { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::LockRows { input, .. } | Plan::Trim { input, .. } => below.push(input),
             Plan::SetOp { left, right, .. } => below.extend([&**left, &**right]),
+            Plan::Append(a) => below.extend(a.parts.iter().map(|p| &p.plan)),
             Plan::RecursiveUnion { nonrec, rec, .. } => below.extend([&**nonrec, &**rec]),
             _ => {}
         }
@@ -806,24 +875,42 @@ impl Explainer<'_> {
     }
 
     /// What INSERT, UPDATE or DELETE changes
-    fn target(&mut self, m: &Modify) -> Target {
+    fn target(&mut self, m: &Modify, q: &Query) -> Target {
         // an INSERT's target is a relation of its own; the others' is the
         // first one scanned
         let alias = if m.operation == "Insert" {
             self.rtable += 1;
             self.unique_name(&m.alias)
         } else {
+            let family = if m.family { target_append(&q.plan, &m.alias) } else { None };
             let names = self.names.clone();
             let alias = self.unique_name(&m.alias);
-            self.names = names;
+            match family {
+                Some(a) => self.family = Some((Arc::as_ptr(&a.rel) as usize, alias.clone())),
+                None => self.names = names,
+            }
             alias
         };
         Target { tag: Some("Relation Name"), name: Some(crate::names::bare(&m.table).into()), schema: self.verbose.then(|| crate::names::or_temp(crate::names::schema_of(&m.table)).into()), alias }
     }
 
     /// ModifyTable over the plan that finds its rows
-    fn modify(&mut self, m: &Modify, target: Target, child: Ex) -> Ex {
+    fn modify(&mut self, m: &Modify, target: Target, mut child: Ex, q: &Query) -> Ex {
         let mut props = Vec::new();
+        if m.computed && matches!(&q.plan, Plan::Append(a) if a.parts.len() > 1) && !partitions(&q.plan) {
+            child = Ex { children: vec![child], ..Ex::new("Result", &q.plan) };
+        }
+        if let Some(a) = Some(m).filter(|m| m.family).and_then(|m| target_append(&q.plan, &m.alias)) {
+            let mut list = vec![];
+            for p in &a.parts {
+                let Some(r) = part_rel(&p.plan) else { continue };
+                let alias = self.relation(r).0;
+                list.push(Target { tag: Some("Relation Name"), name: Some(crate::names::bare(&r.name).into()), schema: self.verbose.then(|| crate::names::or_temp(crate::names::schema_of(&r.name)).into()), alias });
+            }
+            if !list.is_empty() {
+                props.push(("Target Tables", Prop::Targets(m.operation, list)));
+            }
+        }
         if let Some(c) = &m.conflict {
             props.push(("Conflict Resolution", Prop::Text(c.resolution.into())));
             if !c.arbiters.is_empty() {
@@ -1031,6 +1118,31 @@ impl Explainer<'_> {
             Plan::Result => shown(Ex::new("Result", p), vec![]),
             Plan::Values { rel, .. } if rel.cte => self.scan(p, "CTE Scan", "CTE Name", rel),
             Plan::Values { rel, .. } => self.scan(p, "Seq Scan", "Relation Name", rel),
+            // an Append of one table is just that table (setrefs.c)
+            Plan::Append(a) if a.parts.len() == 1 && a.removed == 0 => {
+                let c = &a.parts[0];
+                let mut s = self.plan(&c.plan, env);
+                let own = std::mem::take(&mut s.out);
+                s.out = (0..a.rel.cols.len()).map(|i| own[c.map.as_ref().map_or(i, |m| m[i])].clone()).collect();
+                s.out.push(self.const_node(&Datum::Oid(c.oid), None));
+                s
+            }
+            Plan::Append(a) => {
+                let mut parts = Vec::new();
+                for c in &a.parts {
+                    let (ex, _) = self.child(&c.plan, env);
+                    parts.push(ex);
+                }
+                let (_, mut out) = self.relation(&a.rel);
+                let base = self.vars.len();
+                self.vars.push((String::new(), "tableoid".into()));
+                out.push(Node::Var { index: base, levels_up: 0, ty: DataType::Oid });
+                let mut ex = Ex { children: parts, projects: false, ..Ex::new("Append", p) };
+                if a.removed > 0 {
+                    ex.props.push(("Subplans Removed", Prop::Text(a.removed.to_string())));
+                }
+                shown(ex, out)
+            }
             Plan::SeqScan { rel, .. } => self.scan(p, "Seq Scan", "Relation Name", rel),
             Plan::IndexScan { rel, .. } => self.scan(p, "Index Scan", "Relation Name", rel),
             Plan::ValuesScan { rows } if rows.len() == 1 => {
@@ -1123,7 +1235,7 @@ impl Explainer<'_> {
                     let s = self.plan(input, env);
                     let mut rels: Vec<String> = Vec::new();
                     for (r, _) in &self.vars[first..] {
-                        if !rels.contains(r) {
+                        if !r.is_empty() && !rels.contains(r) && (!self.part_names.contains(r) || self.names_one_part(input, r)) {
                             rels.push(r.clone());
                         }
                     }
@@ -1299,7 +1411,7 @@ impl Explainer<'_> {
                     return s;
                 }
                 let mut s = self.subquery_scan(s);
-                if !s.ex.projects && !exprs.iter().all(|e| matches!(e, BExpr::Column(_))) {
+                if !s.ex.projects && !exprs.iter().all(|e| matches!(e, BExpr::Column(_))) && !partitions(input) {
                     let mut c = s.ex;
                     let out = s.out.iter().cloned().map(below).collect();
                     c.output = s.out;
@@ -1701,6 +1813,28 @@ struct Printer<'a> {
 }
 
 impl Printer<'_> {
+    /// ExplainTargetRel()
+    fn target(&mut self, t: &Target) {
+        if self.o.format == Format::Text {
+            self.w.buf.push_str(" on");
+            if let Some(n) = &t.name {
+                let schema = t.schema.as_ref().map(|s| format!("{}.", quote_identifier(s))).unwrap_or_default();
+                self.w.buf.push_str(&format!(" {schema}{}", quote_identifier(n)));
+            }
+            if t.name.as_ref() != Some(&t.alias) {
+                self.w.buf.push_str(&format!(" {}", quote_identifier(&t.alias)));
+            }
+            return;
+        }
+        if let (Some(tag), Some(n)) = (t.tag, &t.name) {
+            self.w.text(tag, n);
+        }
+        if let Some(s) = &t.schema {
+            self.w.text("Schema", s);
+        }
+        self.w.text("Alias", &t.alias);
+    }
+
     fn expr(&self, n: &Node, qualify: bool) -> String {
         crate::ruleutils::deparse_for_explain(n, self.vars, qualify)
     }
@@ -1795,24 +1929,7 @@ impl Printer<'_> {
             }
         }
         if let Some(t) = &ex.target {
-            if text {
-                self.w.buf.push_str(" on");
-                if let Some(n) = &t.name {
-                    let schema = t.schema.as_ref().map(|s| format!("{}.", quote_identifier(s))).unwrap_or_default();
-                    self.w.buf.push_str(&format!(" {schema}{}", quote_identifier(n)));
-                }
-                if t.name.as_ref() != Some(&t.alias) {
-                    self.w.buf.push_str(&format!(" {}", quote_identifier(&t.alias)));
-                }
-            } else {
-                if let (Some(tag), Some(n)) = (t.tag, &t.name) {
-                    self.w.text(tag, n);
-                }
-                if let Some(s) = &t.schema {
-                    self.w.text("Schema", s);
-                }
-                self.w.text("Alias", &t.alias);
-            }
+            self.target(t);
         }
         if let (Some(j), false) = (ex.join, text) {
             self.w.text("Join Type", j);
@@ -1869,6 +1986,23 @@ impl Printer<'_> {
                 }
                 Prop::Text(s) => self.w.text(label, s),
                 Prop::List(l) => self.w.list(label, l),
+                Prop::Targets(what, l) => {
+                    let text = self.o.format == Format::Text;
+                    self.w.open("Target Tables", Some("Target Tables"), false);
+                    for t in l {
+                        self.w.open("Target Table", None, true);
+                        if text {
+                            let pad = "  ".repeat(self.w.indent);
+                            self.w.buf.push_str(&format!("{pad}{what}"));
+                        }
+                        self.target(t);
+                        if text {
+                            self.w.buf.push('\n');
+                        }
+                        self.w.close("Target Table", true);
+                    }
+                    self.w.close("Target Tables", false);
+                }
                 Prop::Window { name, partition, order, frame } => {
                     let mut parts = Vec::new();
                     if !partition.is_empty() {
@@ -1928,6 +2062,10 @@ pub struct Modify {
     pub operation: &'static str,
     pub table: String,
     pub alias: String,
+    /// has it partitions or tables that inherit from it?
+    pub family: bool,
+    /// does it set anything to more than another column?
+    pub computed: bool,
     pub conflict: Option<Conflict>,
 }
 
@@ -1963,7 +2101,10 @@ pub fn explain(cat: &Catalog, reg: &Registry, o: Options, st: &Statement) -> Vec
         verbose: o.verbose,
         vars: vec![],
         names: HashSet::new(),
+        parts: vec![],
         named: HashMap::new(),
+        family: None,
+        part_names: HashSet::new(),
         planned: vec![],
         rtable: 0,
         subnames: HashMap::new(),
@@ -1979,14 +2120,14 @@ pub fn explain(cat: &Catalog, reg: &Registry, o: Options, st: &Statement) -> Vec
         e.number(&q.plan);
         subqueries.push(std::mem::take(&mut e.planned));
     }
-    let target = st.modify.as_ref().map(|m| e.target(m));
+    let target = st.modify.as_ref().map(|m| e.target(m, st.query));
     e.number(&st.query.plan);
     e.name_relations(&st.query.plan);
     let own = std::mem::take(&mut e.planned);
     let mut targets = Vec::new();
     for ((_, q, m), sub) in st.ctes.iter().zip(&subqueries) {
         sub.iter().for_each(|q| e.name_relations(&q.plan));
-        targets.push(e.target(m));
+        targets.push(e.target(m, q));
         e.name_relations(&q.plan);
     }
     for q in own {
@@ -1996,13 +2137,13 @@ pub fn explain(cat: &Catalog, reg: &Registry, o: Options, st: &Statement) -> Vec
     top.ex.output = top.out;
     let mut ex = top.ex;
     if let (Some(m), Some(target)) = (&st.modify, target) {
-        ex = e.modify(m, target, ex);
+        ex = e.modify(m, target, ex, st.query);
     }
     let mut before = Vec::new();
     for ((name, q, m), target) in st.ctes.iter().zip(targets) {
         let mut s = e.query(q, &vec![]);
         s.ex.output = s.out;
-        before.push(("InitPlan", format!("CTE {name}"), e.modify(m, target, s.ex)));
+        before.push(("InitPlan", format!("CTE {name}"), e.modify(m, target, s.ex, q)));
     }
     ex.before.splice(0..0, before);
     let several = e.rtable > 1;

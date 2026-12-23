@@ -42,9 +42,12 @@ pub enum Statement {
     DropIndex { names: Vec<String>, if_exists: bool },
     AlterTable(AlterTableStmt),
     /// ALTER INDEX name RENAME TO new
+    /// ALTER INDEX name ATTACH PARTITION index
+    AttachIndex { index: String, partition: String, loc: Loc },
     AlterIndexRename { name: String, to: String, if_exists: bool },
     /// TRUNCATE [TABLE] names [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE]
-    Truncate { names: Vec<String>, cascade: bool, restart_identity: bool },
+    /// `only`: the names after ONLY
+    Truncate { names: Vec<String>, only: Vec<String>, cascade: bool, restart_identity: bool },
     /// CREATE SEQUENCE [IF NOT EXISTS] name [options]
     CreateSequence { name: String, if_not_exists: bool, options: Vec<SeqOption>, comment: Option<String> },
     /// COMMENT ON object IS 'text' | NULL
@@ -66,7 +69,7 @@ pub enum Statement {
     /// SET TRANSACTION SNAPSHOT 'id'
     SetTransactionSnapshot { id: String },
     /// LOCK [TABLE] names [IN mode MODE] [NOWAIT]
-    Lock { names: Vec<(String, Loc)>, mode: crate::storage::LockMode, nowait: bool },
+    Lock { names: Vec<(String, Loc)>, only: Vec<String>, mode: crate::storage::LockMode, nowait: bool },
     /// CREATE [OR REPLACE] [TEMP] VIEW name [(columns)] AS query
     /// [WITH [CASCADED | LOCAL] CHECK OPTION]
     CreateView(Box<CreateViewStmt>),
@@ -468,7 +471,7 @@ pub enum SelectItem {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FromItem {
-    Table { name: String, alias: Option<String>, col_aliases: Vec<String>, loc: Loc },
+    Table { name: String, alias: Option<String>, col_aliases: Vec<String>, loc: Loc, only: bool },
     /// alias is empty for an unaliased subquery (allowed since PostgreSQL 16)
     Subquery { query: Box<SelectStmt>, alias: String, col_aliases: Vec<String> },
     /// `natural`: NATURAL join, whose USING list is the common column names
@@ -593,10 +596,19 @@ pub enum InsertSource {
     DefaultValues,
 }
 
+impl UpdateStmt {
+    /// Is any column set to more than another column?
+    pub fn computes(&self) -> bool {
+        self.assignments.iter().any(|(_, e)| !matches!(e, Expr::ColumnRef(..)))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpdateStmt {
     pub with: Option<WithClause>,
     pub table: String,
+    /// ONLY: without the tables that inherit from it
+    pub only: bool,
     pub table_loc: Loc,
     pub alias: Option<String>,
     pub assignments: Vec<(String, Expr)>,
@@ -640,6 +652,8 @@ impl std::ops::Deref for Returning {
 pub struct MergeStmt {
     pub with: Option<WithClause>,
     pub table: String,
+    /// ONLY: without the tables that inherit from it
+    pub only: bool,
     pub table_loc: Loc,
     pub alias: Option<String>,
     /// USING
@@ -678,6 +692,8 @@ pub enum MergeAction {
 pub struct DeleteStmt {
     pub with: Option<WithClause>,
     pub table: String,
+    /// ONLY: without the tables that inherit from it
+    pub only: bool,
     pub table_loc: Loc,
     pub alias: Option<String>,
     /// USING
@@ -699,6 +715,62 @@ pub struct CreateTableStmt {
     pub source: String,
     /// stored definitions: COMMENTS (...), the comments of the table
     pub comments: Vec<(crate::catalog::CommentTarget, String)>,
+    pub likes: Vec<LikeClause>,
+    /// INHERITS (parent, ...)
+    pub inherits: Vec<(String, Loc)>,
+    /// PARTITION OF parent
+    pub of: Option<(String, Loc)>,
+    /// FOR VALUES ... or DEFAULT
+    pub bound: Option<BoundSpec>,
+    /// PARTITION BY
+    pub partition_by: Option<PartitionSpec>,
+    /// stored definitions: PARENTS (oid, ...)
+    pub parents: Vec<u32>,
+}
+
+/// TableLikeClause: LIKE table INCLUDING ...
+#[derive(Debug, Clone, PartialEq)]
+pub struct LikeClause {
+    /// how many columns are before it
+    pub at: usize,
+    pub table: String,
+    pub loc: Loc,
+    /// see like.rs
+    pub options: u32,
+}
+
+/// PartitionSpec: PARTITION BY strategy (key, ...)
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartitionSpec {
+    /// 'r', 'l' or 'h'
+    pub strategy: char,
+    pub keys: Vec<PartElem>,
+    pub loc: Loc,
+}
+
+/// PartitionElem: a column or an expression
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartElem {
+    pub name: Option<String>,
+    pub expr: Option<Expr>,
+    pub collation: Option<String>,
+    pub opclass: Option<String>,
+    pub loc: Loc,
+}
+
+/// PartitionBoundSpec
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundSpec {
+    pub kind: BoundKind,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundKind {
+    Default,
+    List(Vec<Expr>),
+    Range(Vec<Expr>, Vec<Expr>),
+    Hash { modulus: i32, remainder: i32 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -713,6 +785,12 @@ pub struct CreateIndexStmt {
     pub opclasses: Vec<Option<String>>,
     pub unique: bool,
     pub if_not_exists: bool,
+    /// ON ONLY
+    pub only: bool,
+    /// stored definitions: see TableConstraint::parent
+    pub parent: u32,
+    /// stored definitions: not all partitions have one (not indisvalid)
+    pub invalid: bool,
 }
 
 /// SeqOptElem: an option of CREATE/ALTER SEQUENCE or of an identity
@@ -893,6 +971,28 @@ pub struct ColumnDef {
     /// column CHECK and REFERENCES constraints (their `columns` hold this
     /// column for REFERENCES)
     pub constraints: Vec<TableConstraint>,
+    /// columnOptions of PARTITION OF: the type is the parent's
+    pub typeless: bool,
+    pub loc: Loc,
+    pub inherited: Inherited,
+    /// the same of its NOT NULL constraint
+    pub not_null_inherited: Inherited,
+    pub not_null_no_inherit: bool,
+}
+
+/// Where a column or constraint comes from: how many parents have it
+/// (attinhcount, coninhcount), and whether the table defines it itself
+/// (attislocal, conislocal)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Inherited {
+    pub count: u16,
+    pub local: bool,
+}
+
+impl Default for Inherited {
+    fn default() -> Self {
+        Inherited { count: 0, local: true }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -915,6 +1015,12 @@ pub struct TableConstraint {
     pub enforced: bool,
     /// the constraint's first token
     pub loc: Loc,
+    pub inherited: Inherited,
+    /// stored definitions: the oid of the partitioned table's index that the
+    /// index of this one belongs to
+    pub parent: u32,
+    /// stored definitions: see Table::pk_invalid
+    pub invalid: bool,
 }
 
 impl Default for TableConstraint {
@@ -932,6 +1038,9 @@ impl Default for TableConstraint {
             no_inherit: false,
             enforced: true,
             loc: Loc::NONE,
+            inherited: Inherited::default(),
+            parent: 0,
+            invalid: false,
         }
     }
 }
@@ -1159,6 +1268,7 @@ pub enum AlterFunctionAction {
 pub struct AlterTableStmt {
     /// written as ALTER VIEW
     pub view: bool,
+    pub only: bool,
     pub table: String,
     pub if_exists: bool,
     pub actions: Vec<AlterAction>,
@@ -1171,7 +1281,7 @@ pub enum AlterAction {
     DropColumn { name: String, if_exists: bool, cascade: bool },
     DropConstraint { name: String, if_exists: bool, cascade: bool },
     ValidateConstraint { name: String },
-    AlterType { column: String, type_name: TypeName, using: Option<Expr> },
+    AlterType { column: String, type_name: TypeName, using: Option<Expr>, loc: Loc },
     SetDefault { column: String, default: Option<Expr> },
     /// ALTER VIEW ... SET (option = ...) and RESET (None)
     SetViewOptions { options: Vec<(String, Option<String>)> },
@@ -1191,6 +1301,13 @@ pub enum AlterAction {
     OwnerTo { role: RoleSpec },
     /// ENABLE [REPLICA | ALWAYS] / DISABLE TRIGGER; the state, as tgenabled
     EnableTrigger { which: TriggerSet, state: char },
+    /// INHERIT parent (true), NO INHERIT parent
+    Inherit { parent: String, loc: Loc, on: bool },
+    AttachPartition { table: String, loc: Loc, bound: BoundSpec },
+    DetachPartition { table: String, loc: Loc, concurrently: bool, finalize: bool },
+    /// ALTER CONSTRAINT name [NOT] ENFORCED, [NOT] DEFERRABLE [INITIALLY
+    /// DEFERRED | IMMEDIATE], [NO] INHERIT
+    AlterConstraint { name: String, enforced: Option<bool>, deferrable: Option<(bool, bool)>, no_inherit: Option<bool> },
 }
 
 impl TypeName {

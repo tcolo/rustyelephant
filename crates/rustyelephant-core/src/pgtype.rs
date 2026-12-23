@@ -178,6 +178,9 @@ pub struct Types {
 
 impl Types {
     pub fn add(&mut self, t: UserType) {
+        self.share(Arc::new(t));
+    }
+    pub fn share(&mut self, t: Arc<UserType>) {
         if t.array_oid != 0 {
             self.arrays.insert(t.array_oid, t.oid);
             self.by_name.insert(names::beside(&t.key, &t.array_name), t.array_oid);
@@ -186,7 +189,7 @@ impl Types {
         for l in t.enum_labels() {
             self.labels.insert(l.oid, t.oid);
         }
-        self.all.insert(t.oid, Arc::new(t));
+        self.all.insert(t.oid, t);
     }
     pub fn has_enums(&self) -> bool {
         !self.labels.is_empty()

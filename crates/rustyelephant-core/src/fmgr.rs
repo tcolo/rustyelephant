@@ -434,7 +434,7 @@ static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
     ("pg_get_serial_sequence", C::GetSerialSequence, Declared),
     ("PG_encoding_to_char", C::EncodingToChar, Declared),
     ("pg_relation_is_publishable", C::RelationIsPublishable, Declared),
-    // no triggers, statistics objects or partitioning
+    // no statistics objects
     ("pg_get_statisticsobjdef_columns", C::AlwaysNull, Declared),
     ("pg_get_ruledef", C::GetRuleDef, Declared),
     ("pg_get_ruledef_ext", C::GetRuleDef, Declared),
@@ -453,8 +453,10 @@ static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
     ("pg_get_function_sqlbody", C::FunctionInfo("pg_get_function_sqlbody"), Declared),
     ("to_regproc", C::ToReg(crate::types::RegKind::Proc), Declared),
     ("to_regprocedure", C::ToReg(crate::types::RegKind::Procedure), Declared),
-    ("pg_get_partkeydef", C::AlwaysNull, Declared),
-    ("pg_partition_root", C::AlwaysNull, Declared),
+    ("pg_get_partkeydef", C::PartKeyDef, Declared),
+    ("pg_get_partition_constraintdef", C::PartConstraintDef, Declared),
+    ("pg_partition_root", C::PartitionRoot, Declared),
+    ("satisfies_hash_partition", C::SatisfiesHash, Declared),
     ("to_regclass", C::ToReg(crate::types::RegKind::Class), Declared),
     ("to_regtype", C::ToReg(crate::types::RegKind::Type), Declared),
     ("to_regnamespace", C::ToReg(crate::types::RegKind::Namespace), Declared),

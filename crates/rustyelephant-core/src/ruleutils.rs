@@ -118,6 +118,15 @@ fn simple_quote_literal(buf: &mut String, val: &str) {
     buf.push('\'');
 }
 
+/// looks_like_function()
+pub fn looks_like_function(n: &Node) -> bool {
+    match n {
+        Node::FuncExpr { format, .. } => matches!(format, CoercionForm::ExplicitCall | CoercionForm::SqlSyntax),
+        Node::CoalesceExpr { .. } | Node::MinMaxExpr { .. } | Node::NullIfExpr { .. } | Node::SqlValueFunction { .. } => true,
+        _ => false,
+    }
+}
+
 /// get_simple_binary_op_name(): a one-character binary operator's name
 fn simple_binary_op_name(n: &Node) -> Option<&'static str> {
     let Node::OpExpr { opno, args, .. } = n else { return None };
@@ -1274,7 +1283,10 @@ impl Ctx {
     /// get_from_clause_item()
     fn from_item(&mut self, f: &DFrom) {
         match f {
-            DFrom::Rel { name, alias, col_aliases } => {
+            DFrom::Rel { name, only, alias, col_aliases } => {
+                if *only {
+                    self.buf.push_str("ONLY ");
+                }
                 // generate_relation_name()
                 self.buf.push_str(&crate::names::deparsed(name, true));
                 // get_rte_alias()

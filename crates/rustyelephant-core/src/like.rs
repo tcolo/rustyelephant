@@ -1,0 +1,151 @@
+//! CREATE TABLE (LIKE table ...): transformTableLikeClause() and
+//! expandTableLikeClause() of parser/parse_utilcmd.c.
+
+use crate::acl::{Kind, Need, SELECT};
+use crate::analyze::{SessionInfo, errpos};
+use crate::ast::*;
+use crate::catalog::{Catalog, CommentTarget, Table};
+use crate::error::{PgError, PgResult, code};
+use crate::names;
+use crate::syscat::not_null_name;
+use crate::types::DataType;
+
+// TableLikeOption
+pub const COMMENTS: u32 = 1;
+pub const COMPRESSION: u32 = 2;
+pub const CONSTRAINTS: u32 = 4;
+pub const DEFAULTS: u32 = 8;
+pub const GENERATED: u32 = 16;
+pub const IDENTITY: u32 = 32;
+pub const INDEXES: u32 = 64;
+pub const STATISTICS: u32 = 128;
+pub const STORAGE: u32 = 256;
+pub const ALL: u32 = 0x7fff_ffff;
+
+/// The statement with the columns and constraints of its LIKE clauses, and
+/// the indexes to make for them
+pub fn expand(cat: &Catalog, info: &SessionInfo, c: &CreateTableStmt) -> PgResult<(CreateTableStmt, Vec<CreateIndexStmt>)> {
+    let mut out = CreateTableStmt { likes: vec![], source: String::new(), ..c.clone() };
+    let mut indexes = Vec::new();
+    let mut before = 0;
+    for l in &c.likes {
+        let has = |o: u32| l.options & o != 0;
+        let columns: Vec<(String, DataType)>;
+        let (oid, kind);
+        let composite = cat.types.named(&l.table).and_then(|o| cat.types.get(o)).filter(|_| !cat.relation_exists(&l.table));
+        if let Some(t) = composite
+            && let Some(d) = t.composite().filter(|c| c.alone)
+        {
+            crate::acl::check_type(cat, info, &DataType::Composite(t.oid))?;
+            let new = d.desc.iter().map(|c| column(&c.0, &c.1)).collect::<PgResult<Vec<_>>>()?;
+            let count = new.len();
+            out.columns.splice(l.at + before..l.at + before, new);
+            before += count;
+            continue;
+        }
+        let src = if let Some(t) = cat.tables.get(&l.table) {
+            (oid, kind) = (t.oid, Kind::Table);
+            columns = crate::conflict::columns(t);
+            Some(t)
+        } else if let Some(v) = cat.views.get(&l.table) {
+            (oid, kind) = (v.oid, Kind::View);
+            columns = v.columns.clone();
+            None
+        } else {
+            let what = if cat.sequences.contains_key(&l.table) {
+                "sequences"
+            } else if cat.relation_exists(&l.table) {
+                "indexes"
+            } else {
+                return Err(errpos(cat.missing(&l.table), l.loc.get()));
+            };
+            let e = PgError::new(code::WRONG_OBJECT_TYPE, format!("relation \"{}\" is invalid in LIKE clause", names::bare(&l.table))).with_detail(format!("This operation is not supported for {what}."));
+            return Err(errpos(e, l.loc.get()));
+        };
+        let mut n = Need::new(oid, &l.table, kind, SELECT, columns.iter().map(|c| c.0.clone()).collect());
+        n.whole = true;
+        crate::acl::check(cat, info, &[n], &Default::default())?;
+        let new = match src {
+            Some(t) => table_columns(t, l.options)?,
+            None => columns.iter().map(|(n, t)| column(n, t)).collect::<PgResult<_>>()?,
+        };
+        let count = new.len();
+        out.columns.splice(l.at + before..l.at + before, new);
+        before += count;
+        let Some(t) = src else { continue };
+        if has(COMMENTS) {
+            out.comments.extend(t.comments.iter().filter(|(k, _)| match k {
+                CommentTarget::Column(_) => true,
+                CommentTarget::Constraint(n) => has(CONSTRAINTS) && t.checks.iter().any(|c| c.name == *n) || t.columns.iter().any(|c| c.not_null && not_null_name(t, c) == *n),
+                _ => false,
+            }).map(|(k, v)| (k.clone(), v.clone())));
+        }
+        if has(CONSTRAINTS) {
+            for k in &t.checks {
+                out.constraints.push(TableConstraint { name: Some(k.name.clone()), check: Some(k.expr.clone()), no_inherit: k.no_inherit, enforced: k.enforced, not_valid: !k.enforced, loc: l.loc, ..Default::default() });
+            }
+        }
+        if has(INDEXES) {
+            for i in crate::inherit::indexes(t) {
+                let cols: Vec<String> = i.columns.iter().map(|&k| t.columns[k].name.clone()).collect();
+                match i.constraint {
+                    Some(primary) => {
+                        // transformIndexConstraints(): the same one twice is one
+                        if !out.constraints.iter().any(|x| x.check.is_none() && x.fk.is_none() && !x.not_null && x.columns == cols && x.primary == primary) {
+                            out.constraints.push(TableConstraint { primary, columns: cols, loc: l.loc, ..Default::default() });
+                        }
+                    }
+                    None => indexes.push(CreateIndexStmt {
+                        name: None,
+                        table: c.name.clone(),
+                        column_locs: vec![],
+                        opclasses: vec![None; cols.len()],
+                        columns: cols,
+                        unique: i.unique,
+                        if_not_exists: false,
+                        only: false,
+                        parent: 0,
+                        invalid: false,
+                    }),
+                }
+            }
+        }
+    }
+    Ok((out, indexes))
+}
+
+fn parsed(sql: &str) -> PgResult<CreateTableStmt> {
+    match crate::parser::parse(sql)?.into_iter().next() {
+        Some(Statement::CreateTable(c)) => Ok(c),
+        _ => Err(PgError::new(code::INTERNAL_ERROR, "a definition of columns cannot be read")),
+    }
+}
+
+fn column(name: &str, ty: &DataType) -> PgResult<ColumnDef> {
+    let c = parsed(&format!("CREATE TABLE t ({} {})", names::stored(name), ty.stored()))?;
+    Ok(c.columns.into_iter().next().expect("one column"))
+}
+
+fn table_columns(t: &Table, options: u32) -> PgResult<Vec<ColumnDef>> {
+    let has = |o: u32| options & o != 0;
+    t.columns
+        .iter()
+        .map(|c| {
+            let mut d = column(&c.name, &c.ty)?;
+            // the NOT NULL constraints come with their names
+            d.not_null = c.not_null;
+            d.not_null_name = c.not_null.then(|| not_null_name(t, c));
+            d.not_null_no_inherit = c.not_null && c.inh.no_inherit;
+            if has(DEFAULTS) {
+                d.default = if c.serial { c.seq.as_ref().map(|s| crate::sequence::nextval_expr(&s.name)) } else { c.default.clone() };
+            }
+            if let (Some(kind), Some(s), true) = (c.identity, &c.seq, has(IDENTITY)) {
+                // with a sequence of its own, like the other
+                let x = parsed(&format!("CREATE TABLE t (a {} OWNED SEQUENCE x ({}))", c.ty.stored(), crate::sequence::params_sql(&s.params)))?;
+                let options = x.columns.into_iter().next().and_then(|c| c.owned_seq).map_or(vec![], |s| s.2.into_iter().filter(|o| !matches!(o.kind, SeqOpt::As(_))).collect());
+                d.identity = Some(IdentitySpec { always: kind == 'a', options, loc: Loc::NONE });
+            }
+            Ok(d)
+        })
+        .collect()
+}

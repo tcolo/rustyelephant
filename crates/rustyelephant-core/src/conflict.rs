@@ -23,6 +23,7 @@ use crate::types::{DataType, Datum};
 use std::collections::BTreeMap;
 
 /// What a SET item assigns
+#[derive(Clone)]
 pub(crate) enum SetTo {
     Default,
     Expr(BExpr),
@@ -336,6 +337,9 @@ pub(crate) struct Decider<'a> {
     /// list or later: a row that one has changed stays as it is
     /// (TM_SelfModified)
     pub with_later: bool,
+    /// a partition instead of the target's table: it, and where the columns
+    /// of the latter are there
+    part: Option<(&'a Table, Option<&'a Vec<usize>>)>,
     /// the keys the statement takes (by the action), or frees, by arbiter
     keys: BTreeMap<(usize, KeyVec), Option<usize>>,
 }
@@ -343,7 +347,24 @@ pub(crate) struct Decider<'a> {
 impl<'a> Decider<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(storage: &'a Storage, cat: &'a Catalog, info: &'a SessionInfo, params: &'a [Datum], target: &'a Target<'a>, conflict: &'a Conflict<'a>, checks: &'a [(String, BExpr)], fire: Option<&'a crate::trigger::Firing<'a>>) -> Self {
-        Decider { fire, storage, cat, info, params, target, conflict, checks, actions: vec![], with_later: false, keys: BTreeMap::new() }
+        Decider { fire, storage, cat, info, params, target, conflict, checks, actions: vec![], with_later: false, part: None, keys: BTreeMap::new() }
+    }
+
+    /// For the rows of a partition
+    pub(crate) fn on(self, t: &'a Table, map: Option<&'a Vec<usize>>) -> Self {
+        Decider { part: Some((t, map)), ..self }
+    }
+
+    fn table(&self) -> &'a Table {
+        self.part.map_or(self.target.table, |p| p.0)
+    }
+
+    /// The row as one of the target's table
+    fn seen(&self, r: &Row) -> Row {
+        match self.part {
+            Some((_, Some(m))) => m.iter().map(|&i| r[i].clone()).collect(),
+            _ => r.clone(),
+        }
     }
 
     /// ExecCheckIndexConstraints(): the first row in the way
@@ -355,7 +376,7 @@ impl<'a> Decider<'a> {
                 Some(None) => continue,
                 None => {}
             }
-            if let Some(hit) = stored(self.storage, txn, self.target.table, a, key)? {
+            if let Some(hit) = stored(self.storage, txn, self.table(), a, key)? {
                 return Ok(Some(hit));
             }
         }
@@ -378,12 +399,12 @@ impl<'a> Decider<'a> {
     pub(crate) fn row(&mut self, txn: &Txn, row: Row) -> PgResult<()> {
         let hit = self.find(txn, &row)?;
         let c = self.conflict;
-        let t = self.target.table;
+        let t = self.table();
         let src = TxnRows::new(self.storage, txn, self.cat);
         let ctx = ExecCtx::new(self.cat, &src, self.params, self.info);
         let (key, old) = match hit {
             None => {
-                self.target.check_new_row(&row, &ctx)?;
+                self.target.check_new_row(&self.seen(&row), &ctx)?;
                 self.take_keys(None, &row);
                 self.actions.push(Action::Insert(row));
                 return Ok(());
@@ -410,10 +431,11 @@ impl<'a> Decider<'a> {
                 RowLock::Gone | RowLock::Changed(_) => return Err(serialization_failure()),
             }
         }
-        self.target.check_visible(&old, &ctx)?;
+        ctx.tableoid.set(t.oid);
+        self.target.check_visible(&self.seen(&old), &ctx)?;
         // the existing row, then excluded's
-        let mut both = old.clone();
-        both.extend(row);
+        let mut both = self.seen(&old);
+        both.extend(self.seen(&row));
         if let Some(q) = &c.qual
             && eval(q, &both, &ctx, None)? != Datum::Bool(true)
         {
@@ -425,9 +447,10 @@ impl<'a> Decider<'a> {
         }
         let mut new = old.clone();
         for (ci, to) in &c.sets {
-            new[*ci] = match to {
+            let at = self.part.and_then(|p| p.1).map_or(*ci, |m| m[*ci]);
+            new[at] = match to {
                 SetTo::Expr(e) => eval(e, &both, &ctx, None)?,
-                SetTo::Default => eval_default(ctx.rows, self.cat, t, *ci, self.info)?,
+                SetTo::Default => eval_default(ctx.rows, self.cat, self.target.table, *ci, self.info)?,
             };
         }
         if let Some(f) = self.fire {
@@ -436,9 +459,12 @@ impl<'a> Decider<'a> {
                 None => return Ok(()),
             }
         }
+        if self.part.is_some() && !crate::partition::fits(self.cat, self.info, t, &new, &ctx)? {
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "invalid ON UPDATE specification").with_detail("The result tuple would appear in a different partition than the original tuple."));
+        }
         check_not_null(t, &new)?;
         crate::ri::check_row(t, self.checks, &new, &ctx)?;
-        self.target.check_new_row(&new, &ctx)?;
+        self.target.check_new_row(&self.seen(&new), &ctx)?;
         self.take_keys(Some(&old), &new);
         self.actions.push(Action::Update { key, old, new });
         Ok(())
@@ -471,6 +497,26 @@ fn stored(storage: &Storage, txn: &Txn, t: &Table, a: &Arbiter, key: Vec<Datum>)
 }
 
 impl Conflict<'_> {
+    /// The clause for a partition: its indexes that belong to the arbiters
+    pub(crate) fn for_partition<'t>(&self, root: &Table, t: &'t Table) -> PgResult<Conflict<'t>> {
+        let mut arbiters = Vec::new();
+        for a in unique_indexes(t) {
+            // (a partition's own ones too, without a target)
+            let there = |c: &usize| t.column_index(&root.columns[*c].name);
+            let same = self.arbiters.iter().any(|r| {
+                let mut x: Vec<Option<usize>> = r.columns().iter().map(there).collect();
+                let mut y: Vec<Option<usize>> = a.columns().iter().map(|c| Some(*c)).collect();
+                x.sort();
+                y.sort();
+                x == y
+            });
+            if same || !self.named {
+                arbiters.push(a);
+            }
+        }
+        Ok(Conflict { action: self.action, lock: self.lock, named: self.named, arbiters, sets: self.sets.clone(), qual: self.qual.clone() })
+    }
+
     /// Is the index with this name one of the arbiters? A row that shows up
     /// there between the decision and the write is not a duplicate key, but
     /// a reason to decide again

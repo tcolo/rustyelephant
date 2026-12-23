@@ -42,6 +42,9 @@ struct RangeEntry {
     row_type: u32,
     /// its place in Binder::needs
     perm: Option<usize>,
+    /// a table that others inherit from: the place of the tableoid, counted
+    /// from `offset`. usize::MAX: of the target of a statement
+    oid_col: Option<usize>,
 }
 
 /// The row locks a query level is asked for from above, for all its tables
@@ -442,7 +445,11 @@ impl<'a> Binder<'a> {
     pub fn push_table_scope(&mut self, table: &Table, alias: Option<&str>) {
         let mut s = Scope::new();
         s.mode = Mode::NoAgg("DML statements");
-        s.entries.push(table_entry(table, alias, 0));
+        let mut e = table_entry(table, alias, 0);
+        if has_children(self.catalog, table) {
+            e.oid_col = Some(usize::MAX);
+        }
+        s.entries.push(e);
         s.width = table.columns.len();
         self.scopes.push(s);
     }
@@ -458,7 +465,7 @@ impl<'a> Binder<'a> {
             offset: 0,
             scalar: false,
             nullable: false,
-            marks: vec![], row_type: 0, perm: None,
+            marks: vec![], row_type: 0, perm: None, oid_col: None,
         });
         s.width = v.columns.len();
         self.scopes.push(s);
@@ -519,7 +526,7 @@ impl<'a> Binder<'a> {
                 // the source's columns come first in a *
                 s.entries.rotate_left(1);
                 let col = ScopeCol { name: "merge_action".into(), ty: DataType::Text, hidden: true, attnum: None };
-                s.entries.push(RangeEntry { alias: MERGE.into(), table_oid: None, cols: vec![col], offset, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None });
+                s.entries.push(RangeEntry { alias: MERGE.into(), table_oid: None, cols: vec![col], offset, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None });
                 offset += 1;
             }
             // addNSItemForReturning(): only for qualified names
@@ -1411,7 +1418,7 @@ impl<'a> Binder<'a> {
                     .iter()
                     .map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: None })
                     .collect(),
-                offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None,
+                offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None,
             });
             scope.width = columns.len();
             scope.mode = Mode::NoAgg("ORDER BY");
@@ -1571,7 +1578,7 @@ impl<'a> Binder<'a> {
                     let n = name.strip_prefix("pg_catalog.").unwrap_or(name);
                     if order_by.is_empty() && (matches!(
                             n,
-                            "generate_series" | "unnest" | "generate_subscripts" | "pg_partition_ancestors" | "string_to_table" | "regexp_matches" | "regexp_split_to_table"
+                            "generate_series" | "unnest" | "generate_subscripts" | "pg_partition_ancestors" | "pg_partition_tree" | "string_to_table" | "regexp_matches" | "regexp_split_to_table"
                         ) || crate::adt::json::JsonSrf::from_src(n).is_some()) {
                         let b = self.bind_srf_args(n, args)?;
                         let BoundSrf { func, args: bargs, ty, cols, .. } = self.bind_srf(n, b, &[])?;
@@ -1631,7 +1638,7 @@ impl<'a> Binder<'a> {
     fn bind_from_item(&mut self, item: &FromItem) -> PgResult<(Plan, Vec<RangeEntry>, usize)> {
         crate::stack::check_stack_depth()?;
         match item {
-            FromItem::Table { name, alias, col_aliases, loc } if self.ctes.iter().any(|c| &c.name == name) => {
+            FromItem::Table { name, alias, col_aliases, loc, .. } if self.ctes.iter().any(|c| &c.name == name) => {
                 let k = self.ctes.iter().rposition(|c| &c.name == name).unwrap();
                 let cte = self.ctes[k].clone();
                 let (plan, mut cols) = match &cte.worktable {
@@ -1681,7 +1688,7 @@ impl<'a> Binder<'a> {
                 }
                 let scols: Vec<ScopeCol> = cols.iter().map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: None }).collect();
                 let width = scols.len();
-                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols: scols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None };
+                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols: scols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 let mut plan = plan;
                 if let Plan::WorkTableScan { rel, .. } | Plan::SubqueryScan { rel, .. } = &mut plan {
@@ -1696,11 +1703,11 @@ impl<'a> Binder<'a> {
                 let t = self.session.transitions.iter().find(|t| t.name == *name).expect("found").clone();
                 let cols: Vec<ScopeCol> = t.columns.iter().map(|(n, ty)| ScopeCol { name: n.clone(), ty: ty.clone(), hidden: false, attnum: None }).collect();
                 let width = cols.len();
-                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None };
+                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 Ok((Plan::Values { rows: (*t.rows).clone(), rel: ent.rel(name) }, vec![ent], width))
             }
-            FromItem::Table { name, alias, col_aliases, loc } => {
+            FromItem::Table { name, alias, col_aliases, loc, only } => {
                 let name = names::settle(name);
                 if names::elsewhere(name) {
                     return Err(errpos(names::of_another(name), loc.get()));
@@ -1716,7 +1723,7 @@ impl<'a> Binder<'a> {
                             .enumerate()
                             .map(|(i, (n, ty))| ScopeCol { name: n.clone(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) })
                             .collect(),
-                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None,
+                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None,
                     };
                     apply_col_aliases(&mut ent, col_aliases)?;
                     ent.perm = self.need(def.oid, def.name, if def.kind == 'v' { crate::acl::Kind::View } else { crate::acl::Kind::Table }, cols.iter().map(|c| c.0.clone()).collect(), false);
@@ -1780,7 +1787,7 @@ impl<'a> Binder<'a> {
                         alias: alias.clone().unwrap_or_else(|| names::bare(name).to_string()),
                         table_oid: Some(v.oid),
                         cols: v.columns.iter().enumerate().map(|(i, (cn, ty))| ScopeCol { name: cn.clone(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) }).collect(),
-                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None,
+                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None,
                     };
                     apply_col_aliases(&mut ent, col_aliases)?;
                     let width = n + marks.iter().map(|m| m.key.len()).sum::<usize>();
@@ -1798,7 +1805,7 @@ impl<'a> Binder<'a> {
                         alias: alias.clone().unwrap_or_else(|| names::bare(name).to_string()),
                         table_oid: Some(s.oid),
                         cols: cols.iter().enumerate().map(|(i, (n, ty))| ScopeCol { name: n.to_string(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) }).collect(),
-                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None,
+                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None,
                     };
                     apply_col_aliases(&mut ent, col_aliases)?;
                     ent.perm = self.need(s.oid, name, crate::acl::Kind::Sequence, cols.iter().map(|c| c.0.to_string()).collect(), false);
@@ -1826,6 +1833,17 @@ impl<'a> Binder<'a> {
                 ent.perm = self.need(t.oid, name, crate::acl::Kind::Table, t.columns.iter().map(|c| c.name.clone()).collect(), locked);
                 let rel = ent.rel(name);
                 let mut table = name.to_string();
+                if !*only && has_children(self.catalog, t) {
+                    let lock = self.lock_of(&ent.alias);
+                    let tag = if lock.is_some() { Tag::Key } else { Tag::Oid };
+                    let plan = expand(self.catalog, self.session, t, &rel, tag)?;
+                    ent.oid_col = Some(width);
+                    if let Some(l) = lock {
+                        ent.marks.push(RowMark { table, oid: 0, key: vec![width, width + 1], unique: vec![], strength: l.strength, wait: l.wait });
+                        width += 1;
+                    }
+                    return Ok((plan, vec![ent], width + 1));
+                }
                 if let Some(l) = self.lock_of(&ent.alias) {
                     let key = t.pk_columns().map(|c| c.to_vec()).unwrap_or_else(|| {
                         // the key comes with the row
@@ -1906,7 +1924,7 @@ impl<'a> Binder<'a> {
                     cols.push(ScopeCol { name: "ordinality".into(), ty: DataType::Int8, hidden: false, attnum: None });
                 }
                 let width = cols.len();
-                let mut ent = RangeEntry { alias: alias_name, table_oid: None, cols, offset: 0, scalar, nullable: false, marks: vec![], row_type: if *ordinality { 0 } else { composite }, perm: None };
+                let mut ent = RangeEntry { alias: alias_name, table_oid: None, cols, offset: 0, scalar, nullable: false, marks: vec![], row_type: if *ordinality { 0 } else { composite }, perm: None, oid_col: None };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 let shown = match bargs.as_slice() {
                     [BExpr::UserFn { call, .. }] => names::bare(&call.func.name).to_string(),
@@ -1927,7 +1945,7 @@ impl<'a> Binder<'a> {
                     .map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: None })
                     .collect::<Vec<_>>();
                 let width = cols.len() + marks.iter().map(|m| m.key.len()).sum::<usize>();
-                let mut ent = RangeEntry { alias: alias.clone(), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks, row_type: 0, perm: None };
+                let mut ent = RangeEntry { alias: alias.clone(), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks, row_type: 0, perm: None, oid_col: None };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 self.lock_node |= locks_itself;
                 Ok((Plan::SubqueryScan { query: Box::new(q), rel: ent.rel("") }, vec![ent], width))
@@ -2055,7 +2073,7 @@ impl<'a> Binder<'a> {
                     exprs.push(e);
                     cols.push(ScopeCol { name, ty, hidden: false, attnum: None });
                 }
-                let mut ents = vec![RangeEntry { alias: String::new(), table_oid: None, cols, offset: lw + rw, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None }];
+                let mut ents = vec![RangeEntry { alias: String::new(), table_oid: None, cols, offset: lw + rw, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None }];
                 ents.extend(lents);
                 ents.extend(rents);
                 Ok((Plan::Project { input: Box::new(plan), exprs }, ents, lw + rw + n))
@@ -2116,6 +2134,10 @@ impl<'a> Binder<'a> {
                             self.mark_system(perm, name);
                             return Ok((e, DataType::Oid));
                         }
+                        None if name == "tableoid" && ent.oid_col.is_some() => match ent.oid_col {
+                            Some(usize::MAX) => return Ok((BExpr::TableOid, DataType::Oid)),
+                            c => Some((ent.offset + c.expect("just seen"), DataType::Oid)),
+                        },
                         None if name == "tableoid" && ent.table_oid.is_some() => {
                             let (perm, oid) = (ent.perm, ent.table_oid.unwrap());
                             self.mark_system(perm, name);
@@ -2164,6 +2186,13 @@ impl<'a> Binder<'a> {
         if name == "tableoid" {
             for scope in self.scopes.iter().rev() {
                 let hits: Vec<(u32, Option<usize>)> = scope.entries.iter().take(scope.plain).filter(|e| qual.is_none_or(|q| self.is_entry(e, schema, q))).filter_map(|e| Some((e.table_oid?, e.perm))).collect();
+                if hits.len() == 1
+                    && let Some(e) = scope.entries.iter().take(scope.plain).find(|e| e.oid_col.is_some())
+                {
+                    // by its qualified name
+                    let q = e.alias.clone();
+                    return self.resolve_column(&[q, name.to_string()]);
+                }
                 match hits.as_slice() {
                     [] => continue,
                     [(o, perm)] => {
@@ -2702,6 +2731,9 @@ impl<'a> Binder<'a> {
                 }
             }
             f => {
+                if f == Srf::PgPartitionAncestors {
+                    value_name = Some("relid");
+                }
                 let cs = crate::syscat::srf_columns(f);
                 no_defs(if cs.is_some() { OUT_PARAMS } else { NOT_RECORD })?;
                 cs.map(|c| c.into_iter().map(|(n, t)| (n.to_string(), t)).collect())
@@ -2730,7 +2762,8 @@ impl<'a> Binder<'a> {
             "generate_series_timestamp" | "generate_series_timestamptz" => Srf::GenerateSeriesTs,
             "array_unnest" => Srf::Unnest,
             "generate_subscripts" | "generate_subscripts_nodir" => Srf::GenerateSubscripts,
-            "pg_partition_ancestors" => Srf::PartitionAncestors,
+            "pg_partition_ancestors" => Srf::PgPartitionAncestors,
+            "pg_partition_tree" => Srf::PgPartitionTree,
             "text_to_table" | "text_to_table_null" => Srf::TextToTable,
             "regexp_matches" | "regexp_matches_no_flags" => Srf::RegexpMatches,
             "regexp_split_to_table" | "regexp_split_to_table_no_flags" => Srf::RegexpSplitToTable,
@@ -3179,6 +3212,62 @@ impl<'a> Binder<'a> {
 // helpers
 // ----------------------------------------------------------------------
 
+/// Is there more to read than the table itself?
+pub fn has_children(cat: &Catalog, t: &Table) -> bool {
+    t.partitioned() || cat.children.contains_key(&t.oid)
+}
+
+/// expand_inherited_rtentry(): a table with those that inherit from it, or
+/// its partitions
+pub fn expand(cat: &Catalog, info: &SessionInfo, t: &Table, rel: &std::sync::Arc<Rel>, tag: Tag) -> PgResult<Plan> {
+    let mut out = Append { parts: vec![], rel: rel.clone(), tag, steps: vec![], removed: 0 };
+    if t.partitioned() {
+        expand_partitions(cat, info, t, t, &mut out)?;
+    } else {
+        for c in cat.inheritors(t) {
+            out.parts.push(append_part(t, c, &rel.alias, tag));
+        }
+    }
+    Ok(Plan::Append(Box::new(out)))
+}
+
+/// expand_partitioned_rtentry(). The parts it added
+fn expand_partitions(cat: &Catalog, info: &SessionInfo, root: &Table, t: &Table, out: &mut Append) -> PgResult<Vec<u32>> {
+    let desc = crate::partition::desc(cat, info, t)?;
+    let at = out.steps.len();
+    out.steps.push(PruneStep { desc: desc.clone(), quals: vec![], map: root.map_to(t), below: vec![] });
+    let mut all = Vec::new();
+    for (oid, _) in &desc.parts {
+        let mut mine = Vec::new();
+        if let Some(c) = cat.table_by_oid(*oid) {
+            if c.partitioned() {
+                mine = expand_partitions(cat, info, root, c, out)?;
+            } else {
+                out.parts.push(append_part(root, c, &out.rel.alias.clone(), out.tag));
+                mine.push(c.oid);
+            }
+        }
+        all.extend(mine.iter().copied());
+        out.steps[at].below.push(mine);
+    }
+    Ok(all)
+}
+
+fn append_part(root: &Table, c: &Table, alias: &str, tag: Tag) -> AppendPart {
+    let mut cols: Vec<(String, DataType)> = crate::conflict::columns(c);
+    let mut table = c.name.clone();
+    let mut key = vec![];
+    if tag == Tag::Key {
+        key = c.pk_columns().map(<[usize]>::to_vec).unwrap_or_else(|| {
+            table.insert(0, crate::catalog::KEYED);
+            cols.push(("ctid".into(), DataType::Int8));
+            vec![c.columns.len()]
+        });
+    }
+    let rel = std::sync::Arc::new(Rel { alias: alias.to_string(), name: c.name.clone(), system: false, cte: false, cols });
+    AppendPart { plan: Plan::SeqScan { table, rel }, oid: c.oid, map: root.map_to(c), key }
+}
+
 fn table_entry(t: &Table, alias: Option<&str>, offset: usize) -> RangeEntry {
     RangeEntry {
         alias: alias.unwrap_or(names::bare(&t.name)).to_string(),
@@ -3189,7 +3278,7 @@ fn table_entry(t: &Table, alias: Option<&str>, offset: usize) -> RangeEntry {
             .enumerate()
             .map(|(i, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: Some(i as i16 + 1) })
             .collect(),
-        offset, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None,
+        offset, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None,
     }
 }
 
@@ -3726,7 +3815,7 @@ fn window_agg_plan(input: Plan, windows: Vec<WindowClause>, mut funcs: Vec<WinFu
 fn refs_current_row(e: &BExpr) -> bool {
     match e {
         BExpr::Column(_) | BExpr::WindowRef(_) => true,
-        BExpr::Const(_) | BExpr::Param(_) | BExpr::OuterColumn { .. } => false,
+        BExpr::TableOid | BExpr::Const(_) | BExpr::Param(_) | BExpr::OuterColumn { .. } => false,
         BExpr::Context { expr, .. } => refs_current_row(expr),
         BExpr::Arith { left, right, .. }
         | BExpr::Cmp { left, right, .. }
@@ -4021,6 +4110,7 @@ fn plan_refs(p: &Plan, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> bool
     let e = |x: &BExpr| expr_refs(x, depth, hit);
     match p {
         Plan::Result | Plan::SeqScan { .. } | Plan::Values { .. } => false,
+        Plan::Append(a) => a.parts.iter().any(|p| plan_refs(&p.plan, depth, hit)) || a.steps.iter().flat_map(|s| &s.quals).any(e),
         Plan::ValuesScan { rows } => rows.iter().flatten().any(e),
         // a work table changes every round: never an InitPlan
         Plan::WorkTableScan { .. } => true,
@@ -4068,7 +4158,7 @@ fn expr_refs(e: &BExpr, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> boo
     let r = |x: &BExpr| expr_refs(x, depth, hit);
     match e {
         BExpr::OuterColumn { levels_up, .. } => hit(*levels_up, depth),
-        BExpr::Const(_) | BExpr::Param(_) | BExpr::Column(_) | BExpr::WindowRef(_) => false,
+        BExpr::TableOid | BExpr::Const(_) | BExpr::Param(_) | BExpr::Column(_) | BExpr::WindowRef(_) => false,
         BExpr::Context { expr, .. } => r(expr),
         BExpr::Arith { left, right, .. }
         | BExpr::Cmp { left, right, .. }
@@ -4100,6 +4190,17 @@ pub fn is_star(e: &Expr) -> bool {
         Expr::Field { name, .. } => name == "*",
         _ => false,
     }
+}
+
+/// contain_mutable_functions()
+pub fn contains_mutable(n: &Node) -> bool {
+    let mut found = false;
+    n.clone().map(&mut |x| {
+        found |= matches!(x, Node::FuncExpr { .. } | Node::OpExpr { .. } | Node::DistinctExpr { .. } | Node::CoerceViaIO { .. }) && !is_immutable(x);
+        found |= matches!(x, Node::SqlValueFunction { .. });
+        None
+    });
+    found
 }
 
 fn is_immutable(n: &Node) -> bool {

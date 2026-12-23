@@ -87,6 +87,11 @@ pub struct Target<'c> {
     pub instead: bool,
     /// its rows then, with numbers as their keys
     pub rows: Option<Vec<(Vec<Datum>, crate::catalog::Row)>>,
+    /// the view reads ONLY the table
+    pub only: bool,
+    /// the scan of the table with its partitions, or those that inherit from
+    /// it
+    pub family: Option<Append>,
 }
 
 impl Target<'_> {
@@ -209,6 +214,8 @@ const NOT_SIMPLE: &str = "Views that do not select from a single table or view a
 /// One view, as something to update
 pub(crate) struct Level {
     pub base: String,
+    /// FROM ONLY
+    only: bool,
     alias: String,
     /// its columns over the base relation's row, and why one is not updatable
     pub columns: Vec<(BExpr, Option<&'static str>)>,
@@ -261,7 +268,7 @@ fn analyze(cat: &Catalog, info: &SessionInfo, v: &View) -> PgResult<Result<Level
     if columns.iter().any(|e| matches!(e, BExpr::SrfCall { .. })) {
         return Ok(Err("Views that return set-returning functions are not automatically updatable."));
     }
-    let [FromItem::Table { name, alias, .. }] = q.from.as_slice() else { return Ok(Err(NOT_SIMPLE)) };
+    let [FromItem::Table { name, alias, only, .. }] = q.from.as_slice() else { return Ok(Err(NOT_SIMPLE)) };
     // tables come after system catalogs on the search path
     if crate::syscat::lookup(name).is_some() || !(cat.tables.contains_key(name) || cat.views.contains_key(name)) {
         return Ok(Err(NOT_SIMPLE));
@@ -287,7 +294,7 @@ fn analyze(cat: &Catalog, info: &SessionInfo, v: &View) -> PgResult<Result<Level
             (e, why)
         })
         .collect();
-    Ok(Ok(Level { base: name.clone(), alias: alias.clone().unwrap_or_else(|| crate::names::bare(name).to_string()), columns, qual, needs }))
+    Ok(Ok(Level { base: name.clone(), only: *only, alias: alias.clone().unwrap_or_else(|| crate::names::bare(name).to_string()), columns, qual, needs }))
 }
 
 /// Why WITH CHECK OPTION cannot be used for a view, if so
@@ -342,12 +349,33 @@ pub fn view_default(cat: &Catalog, info: &SessionInfo, v: &View, i: usize) -> Pg
     })
 }
 
+impl Target<'_> {
+    /// The statement is not about the table alone (without ONLY)
+    pub fn with_family(&mut self, cat: &Catalog, info: &SessionInfo, only: bool) -> PgResult<()> {
+        let only = if self.columns.is_some() { self.only } else { only };
+        if only && !self.table.partitioned() || self.instead || !crate::analyze::has_children(cat, self.table) {
+            return Ok(());
+        }
+        let t = self.table;
+        let rel = Arc::new(Rel { alias: self.alias.clone(), name: t.name.clone(), system: false, cte: false, cols: crate::conflict::columns(t) });
+        if only {
+            // a partitioned table alone has no rows
+            self.family = Some(Append { parts: vec![], rel, tag: Tag::Key, steps: vec![], removed: 0 });
+            return Ok(());
+        }
+        if let Plan::Append(a) = crate::analyze::expand(cat, info, t, &rel, Tag::Key)? {
+            self.family = Some(*a);
+        }
+        Ok(())
+    }
+}
+
 /// rewriteTargetView(), down to the base table. `items` are the columns
 /// the statement sets, as columns of `rel`; they come back as columns of
 /// the table
 pub fn resolve<'c>(cat: &'c Catalog, info: &SessionInfo, rel: TargetRel<'c>, cmd: Command, items: &mut Vec<InsertItem>) -> PgResult<Target<'c>> {
     let mut v = match rel {
-        TargetRel::Table(table) => return Ok(Target { table, alias: crate::names::bare(&table.name).to_string(), columns: None, quals: vec![], checks: vec![], visible: vec![], instead: false, rows: None }),
+        TargetRel::Table(table) => return Ok(Target { table, alias: crate::names::bare(&table.name).to_string(), columns: None, quals: vec![], checks: vec![], visible: vec![], instead: false, rows: None, only: false, family: None }),
         TargetRel::View(v) => v,
     };
     // the named view's columns, and conditions, over the row reached so far
@@ -363,7 +391,7 @@ pub fn resolve<'c>(cat: &'c Catalog, info: &SessionInfo, rel: TargetRel<'c>, cmd
         {
             let checks = if cmd == Command::Delete { vec![] } else { checks.into_iter().filter_map(|(n, q)| q.map(|q| (n, q))).collect() };
             let quals = if cmd == Command::Insert { vec![] } else { quals };
-            return Ok(Target { table, alias: crate::names::bare(&v.name).to_string(), columns: Some(columns), quals, checks, visible, instead: true, rows: None });
+            return Ok(Target { table, alias: crate::names::bare(&v.name).to_string(), columns: Some(columns), quals, checks, visible, instead: true, rows: None, only: false, family: None });
         }
         let level = analyze(cat, info, v)?.map_err(|why| not_updatable_error(v, cmd, why))?;
         if cmd != Command::Delete && level.columns.iter().all(|c| c.1.is_some()) {
@@ -419,7 +447,7 @@ pub fn resolve<'c>(cat: &'c Catalog, info: &SessionInfo, rel: TargetRel<'c>, cmd
                 }
                 let checks = if cmd == Command::Delete { vec![] } else { checks.into_iter().filter_map(|(n, q)| q.map(|q| (n, q))).collect() };
                 let quals = if cmd == Command::Insert { vec![] } else { quals };
-                return Ok(Target { table, alias: level.alias, columns: Some(columns), quals, checks, visible, instead: false, rows: None });
+                return Ok(Target { table, alias: level.alias, columns: Some(columns), quals, checks, visible, instead: false, rows: None, only: level.only, family: None });
             }
         }
     }
@@ -517,7 +545,7 @@ fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
     let b = |p: &Plan| Box::new(rewrite_plan(p, depth, leaf));
     let keys = |k: &[SortKey]| k.iter().map(|k| SortKey { expr: e(&k.expr), ..k.clone() }).collect::<Vec<_>>();
     match p {
-        Plan::Result | Plan::SeqScan { .. } | Plan::Values { .. } | Plan::WorkTableScan { .. } => p.clone(),
+        Plan::Result | Plan::SeqScan { .. } | Plan::Values { .. } | Plan::WorkTableScan { .. } | Plan::Append(_) => p.clone(),
         Plan::SubqueryScan { query, rel } => {
             Plan::SubqueryScan { query: Box::new(Query { plan: rewrite_plan(&query.plan, depth + 1, leaf), columns: query.columns.clone() }), rel: rel.clone() }
         }

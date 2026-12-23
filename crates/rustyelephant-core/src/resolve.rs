@@ -691,6 +691,26 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
                     sequence_options(cat, path, &mut i.options);
                 }
             }
+            for (n, _) in c.inherits.iter_mut().chain(&mut c.of) {
+                existing(n, false)?;
+            }
+            for l in &mut c.likes {
+                let written = l.table.clone();
+                existing(&mut l.table, false)?;
+                // a composite type is a relation too
+                if !cat.relation_exists(&l.table) {
+                    let oid = match names::explicit(&written) {
+                        Some(_) => cat.types.named(&written),
+                        None => crate::pgtype::find(&cat.types, path, &written),
+                    };
+                    if let Some(t) = oid.and_then(|o| cat.types.get(o)).filter(|t| t.composite().is_some_and(|c| c.alone)) {
+                        l.table = t.key.clone();
+                    }
+                }
+            }
+            if let Some(p) = &mut c.partition_by {
+                p.keys.iter_mut().filter_map(|k| k.expr.as_mut()).for_each(|e| Walk::new(&mut kept).expr(e));
+            }
             // the text would be read as if public was the path
             let made = |t: &TypeName| t.name.contains(pgtype::MARK);
             let used = c.columns.iter().any(|c| made(&c.type_name) || c.default.as_ref().is_some_and(|d| d.to_sql().contains(pgtype::MARK)))
@@ -772,15 +792,21 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
                 existing(n, *if_exists)?;
             }
         }
-        Statement::Truncate { names, .. } => {
+        Statement::Truncate { names, only, .. } => {
             for n in names {
                 existing(n, false)?;
             }
+            only.iter_mut().for_each(find);
         }
-        Statement::Lock { names, .. } => {
+        Statement::Lock { names, only, .. } => {
             for (n, _) in names {
                 existing(n, false)?;
             }
+            only.iter_mut().for_each(find);
+        }
+        Statement::AttachIndex { index, partition, .. } => {
+            existing(index, false)?;
+            existing(partition, false)?;
         }
         Statement::Grant(g) => match &mut g.target {
             crate::ast::GrantTarget::Relations(l) => {
@@ -813,7 +839,13 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
                 if let Some(s) = names::explicit(n).and_then(|_| names::missing_schema(cat, n)) {
                     return Err(names::no_schema(s));
                 }
-                *n = names::bare(n).to_string();
+                // of the first schema of the path that has it
+                let has = |s: &str| crate::engine::schema_constraint_names(cat, s).contains(names::bare(n)) || crate::trigger::constraint_there(cat, s, names::bare(n));
+                if names::explicit(n).is_none()
+                    && let Some(s) = path.schemas.iter().find(|s| has(s))
+                {
+                    *n = names::key(s, n);
+                }
             }
         }
         Statement::CreateSequence { name, options, .. } => {
@@ -853,6 +885,7 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
                         type_name(cat, path, t);
                         using.iter_mut().for_each(|e| Walk::new(&mut live()).expr(e));
                     }
+                    AlterAction::Inherit { parent: n, .. } | AlterAction::AttachPartition { table: n, .. } | AlterAction::DetachPartition { table: n, .. } => existing(n, false)?,
                     AlterAction::AddIdentity { options, .. } | AlterAction::SetIdentity { options, .. } => sequence_options(cat, path, options),
                     _ => {}
                 }

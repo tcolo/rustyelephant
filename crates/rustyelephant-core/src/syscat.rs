@@ -235,8 +235,22 @@ pub struct IndexInfo {
     pub columns: Vec<usize>,
     pub unique: bool,
     pub primary: bool,
+    /// see UniqueConstraint::parent
+    pub parent: u32,
     /// backing a constraint: (constraint oid, contype)
     pub constraint: Option<(u32, char)>,
+}
+
+/// The partitioned table's constraint that a partition's foreign key is
+fn parent_fkey(cat: &Catalog, t: &Table, f: &crate::catalog::ForeignKey) -> u32 {
+    if f.from == 0 {
+        return 0;
+    }
+    // that of the table right above
+    let Some(p) = t.parents.first().and_then(|o| cat.table_by_oid(*o)) else { return 0 };
+    let cols: Vec<&String> = f.columns.iter().map(|&i| &t.columns[i].name).collect();
+    let hit = p.fkeys.iter().position(|x| x.ref_table == f.ref_table && x.columns.iter().map(|&i| &p.columns[i].name).eq(cols.iter().copied()) && (x.from == f.from || p.oid == f.from));
+    hit.map_or(0, |k| fkey_oid(p, k))
 }
 
 pub fn table_indexes(t: &Table) -> Vec<IndexInfo> {
@@ -249,6 +263,7 @@ pub fn table_indexes(t: &Table) -> Vec<IndexInfo> {
             columns: pk.columns.clone(),
             unique: true,
             primary: true,
+            parent: pk.parent,
             constraint: Some((constraint_oid(oid), 'p')),
         });
     }
@@ -259,6 +274,7 @@ pub fn table_indexes(t: &Table) -> Vec<IndexInfo> {
             columns: i.columns.clone(),
             unique: i.unique,
             primary: false,
+            parent: i.parent,
             constraint: if i.constraint { Some((constraint_oid(i.oid), 'u')) } else { None },
         });
     }
@@ -677,6 +693,19 @@ fn opclass_of(ty: &DataType) -> u32 {
     BTREE_OPCLASSES.iter().find(|c| c.3 == oid).map(|c| c.0).unwrap_or(0)
 }
 
+/// The default hash operator class of a type
+fn hash_opclass_of(ty: &DataType) -> u32 {
+    let find = |o: u32| HASH_OPCLASSES.iter().find(|c| c.0 == o).map(|c| c.1);
+    match ty {
+        DataType::Array(_) => 10001,
+        // varchar uses that of text; an enum has the one of anyenum
+        _ => find(ty.oid()).unwrap_or(if ty.oid() == 1043 { 10037 } else { 10072 }),
+    }
+}
+
+/// (type, operator class), of those that have a fixed oid
+const HASH_OPCLASSES: &[(u32, u32)] = &[(16, 10048), (17, 10049), (18, 10008), (19, 10029), (20, 10021), (21, 10019), (23, 10020), (25, 10037), (26, 10031), (27, 10057), (28, 10051), (29, 10056), (30, 10033), (700, 10013), (701, 10014), (774, 10027), (829, 10025), (869, 10016), (1033, 10061), (1042, 10005), (1082, 10011), (1083, 10039), (1114, 10046), (1184, 10040), (1186, 10023), (1266, 10042), (1700, 10030), (2249, 10035), (2950, 10068), (3220, 10070), (3802, 10091), (5069, 10052)];
+
 /// ResolveOpClass(), for btree: only the default class of a type exists
 /// here, so naming it changes nothing.
 pub fn check_opclass(name: &str, ty: &DataType) -> PgResult<()> {
@@ -934,9 +963,10 @@ fn col_list(tb: &Table, cols: &[usize]) -> String {
 
 pub fn index_def(tb: &Table, ix: &IndexInfo) -> String {
     format!(
-        "CREATE {}INDEX {} ON {} USING btree ({})",
+        "CREATE {}INDEX {} ON {}{} USING btree ({})",
         if ix.unique { "UNIQUE " } else { "" },
         quote_ident(&ix.name),
+        if tb.partitioned() { "ONLY " } else { "" },
         names::full(&tb.name),
         col_list(tb, &ix.columns)
     )
@@ -1059,28 +1089,34 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("relchecks", i2(tb.checks.len() as i64)),
                     ("relnamespace", o(ns_oid(cat, &tb.name))),
                     ("relowner", o(ROLE_OID)),
-                    ("relam", o(AM_HEAP)),
-                    ("relfilenode", o(tb.oid)),
+                    ("relam", o(if tb.partitioned() { 0 } else { AM_HEAP })),
+                    ("relfilenode", o(if tb.partitioned() { 0 } else { tb.oid })),
+                    ("relispartition", b(tb.bound.is_some())),
+                    ("relhassubclass", b(cat.children.contains_key(&tb.oid))),
+                    ("relpartbound", if tb.bound.is_some() { t(format!("{{PARTITIONBOUND :relid {}}}", tb.oid)) } else { Datum::Null }),
                     ("reltuples", Datum::Float4(-1.0)),
                     ("relhasindex", b(!idx.is_empty())),
                     ("relhastriggers", b(has_triggers(cat, tb.oid, Some(tb)))),
                     ("relpersistence", persistence(&tb.name)),
                     ("reltype", o(crate::pgtype::row_type(tb.oid))),
-                    ("relkind", t("r")),
+                    ("relkind", t(if tb.partitioned() { "p" } else { "r" })),
                     ("relnatts", i2(tb.columns.len() as i64)),
                     ("relispopulated", b(true)),
                     ("relreplident", t("d")),
                 ]);
                 for ix in idx {
+                    let mine = crate::inherit::indexes(tb).into_iter().find(|i| i.oid == ix.oid);
                     push(vec![
+                        ("relispartition", b(mine.is_some_and(|i| i.parent != 0))),
+                        ("relhassubclass", b(tb.partitioned() && !partitions_of(cat, ix.oid).is_empty())),
                         ("oid", o(ix.oid)),
                         ("relname", t(&ix.name)),
                         ("relnamespace", o(ns_oid(cat, &tb.name))),
                         ("relowner", o(ROLE_OID)),
                         ("relam", o(AM_BTREE)),
-                        ("relfilenode", o(ix.oid)),
+                        ("relfilenode", o(if tb.partitioned() { 0 } else { ix.oid })),
                         ("relpersistence", persistence(&tb.name)),
-                        ("relkind", t("i")),
+                        ("relkind", t(if tb.partitioned() { "I" } else { "i" })),
                         ("relnatts", i2(ix.columns.len() as i64)),
                         ("relispopulated", b(true)),
                         ("relreplident", t("n")),
@@ -1152,7 +1188,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
         }
         (PC, "pg_attribute") => {
-            let mut attr = |relid: u32, num: usize, name: &str, ty: &DataType, notnull: bool, hasdef: bool, identity: Option<char>| {
+            let mut attr = |relid: u32, num: usize, name: &str, ty: &DataType, notnull: bool, hasdef: bool, identity: Option<char>, inh: crate::ast::Inherited| {
                 let (len, byval, align) = type_len(ty);
                 let ty_oid = match ty {
                     DataType::Array(e) => e.array_oid(),
@@ -1173,7 +1209,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("atthasdef", b(hasdef)),
                     ("attidentity", t(identity.map(String::from).unwrap_or_default())),
                     ("attgenerated", t("")),
-                    ("attislocal", b(true)),
+                    ("attislocal", b(inh.local)),
+                    ("attinhcount", i2(inh.count as i64)),
                     ("attstattarget", i2(-1)),
                     ("attcollation", o(collation_of(ty))),
                 ]);
@@ -1181,33 +1218,33 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             for tb in cat.tables.values() {
                 for (i, c) in tb.columns.iter().enumerate() {
                     let hasdef = has_default(c);
-                    attr(tb.oid, i + 1, &c.name, &c.ty, c.not_null, hasdef, c.identity);
+                    attr(tb.oid, i + 1, &c.name, &c.ty, c.not_null, hasdef, c.identity, c.inh.column);
                 }
                 for ix in table_indexes(tb) {
                     for (k, c) in ix.columns.iter().enumerate() {
                         let col = &tb.columns[*c];
-                        attr(ix.oid, k + 1, &col.name, &col.ty, false, false, None);
+                        attr(ix.oid, k + 1, &col.name, &col.ty, false, false, None, Default::default());
                     }
                 }
             }
             for (_, k) in composites(cat) {
                 for (i, (n, ty)) in k.desc.iter().enumerate() {
-                    attr(k.relid, i + 1, n, ty, false, false, None);
+                    attr(k.relid, i + 1, n, ty, false, false, None, Default::default());
                 }
             }
             for s in cat.sequences.values() {
-                attr(s.oid, 1, "last_value", &DataType::Int8, true, false, None);
-                attr(s.oid, 2, "log_cnt", &DataType::Int8, true, false, None);
-                attr(s.oid, 3, "is_called", &DataType::Bool, true, false, None);
+                attr(s.oid, 1, "last_value", &DataType::Int8, true, false, None, Default::default());
+                attr(s.oid, 2, "log_cnt", &DataType::Int8, true, false, None, Default::default());
+                attr(s.oid, 3, "is_called", &DataType::Bool, true, false, None, Default::default());
             }
             for v in cat.views.values() {
                 for (i, (n, ty)) in v.columns.iter().enumerate() {
-                    attr(v.oid, i + 1, n, ty, false, v.defaults.contains_key(n), None);
+                    attr(v.oid, i + 1, n, ty, false, v.defaults.contains_key(n), None, Default::default());
                 }
             }
             for d in RELS {
                 for (i, (n, ty)) in columns(d).iter().enumerate() {
-                    attr(d.oid, i + 1, n, ty, d.kind == 'r', false, None);
+                    attr(d.oid, i + 1, n, ty, d.kind == 'r', false, None, Default::default());
                 }
             }
         }
@@ -1326,6 +1363,34 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 ]);
             }
         }
+        (PC, "pg_inherits") => {
+            for tb in cat.tables.values() {
+                for (i, p) in tb.parents.iter().enumerate() {
+                    push(vec![("inhrelid", o(tb.oid)), ("inhparent", o(*p)), ("inhseqno", i4(i as i64 + 1)), ("inhdetachpending", b(false))]);
+                }
+                for ix in table_indexes(tb).iter().filter(|i| i.parent != 0) {
+                    push(vec![("inhrelid", o(ix.oid)), ("inhparent", o(ix.parent)), ("inhseqno", i4(1)), ("inhdetachpending", b(false))]);
+                }
+            }
+        }
+        (PC, "pg_partitioned_table") => {
+            for tb in cat.tables.values() {
+                let Some(p) = &tb.partition_by else { continue };
+                let key = crate::partition::key_parts(cat, sess, tb).unwrap_or_default();
+                let exprs = key.iter().any(|k| k.column.is_none());
+                let default = cat.children_of(tb.oid).find(|c| c.bound.as_ref().is_some_and(|x| x.kind == crate::ast::BoundKind::Default)).map_or(0, |c| c.oid);
+                push(vec![
+                    ("partrelid", o(tb.oid)),
+                    ("partstrat", t(p.strategy.to_string())),
+                    ("partnatts", i2(key.len() as i64)),
+                    ("partdefid", o(default)),
+                    ("partattrs", int2vec(key.iter().map(|k| k.column.map_or(0, |c| c as i64 + 1)).collect())),
+                    ("partclass", oidvec(key.iter().map(|k| if p.strategy == 'h' { hash_opclass_of(&k.ty) } else { opclass_of(&k.ty) }).collect())),
+                    ("partcollation", oidvec(key.iter().map(|k| collation_of(&k.ty)).collect())),
+                    ("partexprs", if exprs { t(format!("{{PARTITIONKEY :relid {}}}", tb.oid)) } else { Datum::Null }),
+                ]);
+            }
+        }
         (PC, "pg_enum") => {
             for ty in cat.types.list() {
                 for l in ty.enum_labels() {
@@ -1345,7 +1410,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         ("indisunique", b(ix.unique)),
                         ("indisprimary", b(ix.primary)),
                         ("indimmediate", b(true)),
-                        ("indisvalid", b(true)),
+                        ("indisvalid", b(!tb.partitioned() || crate::inherit::indexes(tb).iter().any(|i| i.oid == ix.oid && i.valid))),
                         ("indisready", b(true)),
                         ("indislive", b(true)),
                         ("indkey", int2vec(ix.columns.iter().map(|c| *c as i64 + 1).collect())),
@@ -1372,8 +1437,10 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                             ("confupdtype", t(" ")),
                             ("confdeltype", t(" ")),
                             ("confmatchtype", t(" ")),
-                            ("conislocal", b(true)),
-                            ("connoinherit", b(true)),
+                            ("conislocal", b(ix.parent == 0)),
+                            ("coninhcount", i2((ix.parent != 0) as i64)),
+                            ("conparentid", o(if ix.parent == 0 { 0 } else { constraint_oid(ix.parent) })),
+                            ("connoinherit", b(ix.parent == 0)),
                             ("conkey", int2arr(ix.columns.iter().map(|c| *c as i64 + 1).collect())),
                         ]);
                     }
@@ -1390,7 +1457,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         ("confupdtype", t(" ")),
                         ("confdeltype", t(" ")),
                         ("confmatchtype", t(" ")),
-                        ("conislocal", b(true)),
+                        ("conislocal", b(c.inherited.local)),
+                        ("coninhcount", i2(c.inherited.count as i64)),
                         ("connoinherit", b(c.no_inherit)),
                         ("conkey", int2arr(check_conkey(tb, &c.expr))),
                         ("conbin", t(format!("{{CHECK :relid {} :name {}}}", tb.oid, c.name))),
@@ -1413,8 +1481,10 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         ("confupdtype", t(f.on_update.code().to_string())),
                         ("confdeltype", t(f.on_delete.code().to_string())),
                         ("confmatchtype", t(if f.match_full { "f" } else { "s" })),
-                        ("conislocal", b(true)),
-                        ("connoinherit", b(true)),
+                        ("conislocal", b(f.from == 0)),
+                        ("coninhcount", i2((f.from != 0) as i64)),
+                        ("conparentid", o(parent_fkey(cat, tb, f))),
+                        ("connoinherit", b(f.from == 0 && !tb.partitioned())),
                         ("conkey", int2arr(f.columns.iter().map(|c| *c as i64 + 1).collect())),
                         ("confkey", int2arr(fkey)),
                         (
@@ -1438,7 +1508,9 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         ("confupdtype", t(" ")),
                         ("confdeltype", t(" ")),
                         ("confmatchtype", t(" ")),
-                        ("conislocal", b(true)),
+                        ("conislocal", b(c.inh.not_null.local)),
+                        ("coninhcount", i2(c.inh.not_null.count as i64)),
+                        ("connoinherit", b(c.inh.no_inherit)),
                         ("conkey", int2arr(vec![k as i64 + 1])),
                     ]);
                 }
@@ -1661,6 +1733,10 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     dep(2620, g.oid, 1255, g.func, 0, "n");
                 }
                 dep(2620, g.oid, 1259, g.rel, 0, "a");
+                if g.inherited != 0 {
+                    dep(2620, g.oid, 2620, g.inherited, 0, "P");
+                    dep(2620, g.oid, 1259, g.rel, 0, "S");
+                }
                 if g.from != 0 {
                     dep(2620, g.oid, 1259, g.from, 0, "a");
                 }
@@ -1668,6 +1744,31 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             // relations are in their schema
             for tb in cat.tables.values() {
                 dep(1259, tb.oid, 2615, ns_oid(cat, &tb.name), 0, "n");
+                // StoreCatalogInheritance1()
+                for p in &tb.parents {
+                    dep(1259, tb.oid, 1259, *p, 0, if tb.bound.is_some() { "a" } else { "n" });
+                }
+                // StorePartitionKey(): the functions in its expressions
+                for e in tb.partition_by.iter().flat_map(|p| &p.keys).filter_map(|k| k.expr.as_ref()) {
+                    for g in crate::functions::check_calls(cat, sess, tb, e) {
+                        dep(1259, tb.oid, 1255, g, 0, "n");
+                    }
+                }
+                for ix in table_indexes(tb).iter().filter(|ix| ix.parent != 0) {
+                    dep(1259, ix.oid, 1259, ix.parent, 0, "P");
+                    dep(1259, ix.oid, 1259, tb.oid, 0, "S");
+                    if let Some((coid, _)) = ix.constraint {
+                        dep(2606, coid, 2606, constraint_oid(ix.parent), 0, "P");
+                        dep(2606, coid, 1259, tb.oid, 0, "S");
+                    }
+                }
+                for (k, f) in tb.fkeys.iter().enumerate() {
+                    let up = parent_fkey(cat, tb, f);
+                    if up != 0 {
+                        dep(2606, fkey_oid(tb, k), 2606, up, 0, "P");
+                        dep(2606, fkey_oid(tb, k), 1259, tb.oid, 0, "S");
+                    }
+                }
             }
             for s in cat.sequences.values() {
                 dep(1259, s.oid, 2615, ns_oid(cat, &s.name), 0, "n");
@@ -2341,6 +2442,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("tgtype", i2(g.tgtype() as i64)),
                     ("tgenabled", t(g.enabled.to_string())),
                     ("tgconstrrelid", o(g.from)),
+                    ("tgparentid", o(g.inherited)),
                     ("tgconstraint", o(if g.def.constraint { g.oid } else { 0 })),
                     ("tgdeferrable", b(g.def.deferrable)),
                     ("tginitdeferred", b(g.def.deferred)),
@@ -2534,6 +2636,10 @@ pub enum CatFunc {
     GetExpr,
     GetIndexDef,
     GetConstraintDef,
+    PartKeyDef,
+    PartConstraintDef,
+    PartitionRoot,
+    SatisfiesHash,
     /// pg_get_viewdef(oid | name [, pretty | wrap])
     GetViewDef { by_name: bool },
     /// pg_get_ruledef(oid [, pretty]): a view's _RETURN rule (make_ruledef)
@@ -2682,6 +2788,24 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
         }
         F::GetExpr => {
             let txt = args[0].to_text().unwrap_or_default();
+            if let Some(rel) = txt.strip_prefix("{PARTITIONBOUND :relid ").and_then(|r| r.strip_suffix('}')).and_then(|r| r.parse::<u32>().ok()) {
+                let bound = cat.table_by_oid(rel).and_then(|t| Some((t.oid, cat.table_by_oid(*t.parents.first()?)?))).and_then(|(oid, p)| crate::partition::desc(cat, sess, p).ok()?.parts.iter().find(|x| x.0 == oid).map(|x| x.1.sql()));
+                return Ok(bound.map_or(Datum::Null, Datum::Text));
+            }
+            if let Some((rel, con)) = txt.strip_prefix("{CHECK :relid ").and_then(|r| r.strip_suffix('}')).and_then(|r| r.split_once(" :name "))
+                && let Ok(rel) = rel.parse::<u32>()
+            {
+                let pretty = args.get(2).and_then(|d| d.as_bool()).unwrap_or(false);
+                let sql = cat.table_by_oid(rel).and_then(|t| Some(check_expr_sql(t, &t.checks.iter().find(|c| c.name == con)?.expr, pretty)));
+                return Ok(sql.map_or(Datum::Null, Datum::Text));
+            }
+            if let Some(rel) = txt.strip_prefix("{PARTITIONKEY :relid ").and_then(|r| r.strip_suffix('}')).and_then(|r| r.parse::<u32>().ok()) {
+                let exprs = cat.table_by_oid(rel).and_then(|t| {
+                    let keys = t.partition_by.as_ref()?.keys.iter().filter_map(|k| k.expr.as_ref());
+                    Some(keys.map(|e| crate::partition::key_expr_sql(t, e, false).0).collect::<Vec<_>>().join(", "))
+                });
+                return Ok(exprs.map_or(Datum::Null, Datum::Text));
+            }
             match parse_adbin_ref(&txt) {
                 Some((rel, att)) => match cat.tables.values().find(|tb| tb.oid == rel).filter(|tb| att >= 1 && att <= tb.columns.len()) {
                     Some(tb) => default_expr_in(tb, att, flag(2), true).map(t).unwrap_or(Datum::Null),
@@ -2691,6 +2815,13 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                 None => t(txt),
             }
         }
+        F::PartKeyDef => cat.table_by_oid(oid_arg(0)).and_then(|t| crate::partition::key_def(t, false, false)).map_or(Datum::Null, Datum::Text),
+        F::PartConstraintDef => cat.table_by_oid(oid_arg(0)).and_then(|t| crate::partition::constraint_def(cat, sess, t)).map_or(Datum::Null, Datum::Text),
+        F::PartitionRoot => match above(cat, oid_arg(0)) {
+            Some(v) => reg_fill(cat, sess, RegKind::Class, Datum::Reg(*v.last().expect("itself at least"), None)),
+            None => Datum::Null,
+        },
+        F::SatisfiesHash => crate::partition::satisfies_hash(cat, sess, &args)?,
         F::GetIndexDef => {
             let col = args.get(1).and_then(|d| d.as_i64()).unwrap_or(0);
             match find_index(cat, oid_arg(0)) {
@@ -3059,8 +3190,9 @@ pub enum Srf {
     /// of an array of rows with that many columns, spread out (FROM)
     UnnestRows(usize),
     GenerateSubscripts,
-    /// pg_partition_ancestors(regclass): no partitioning here, so the relation itself
-    PartitionAncestors,
+    /// pg_partition_ancestors(regclass), pg_partition_tree(regclass)
+    PgPartitionAncestors,
+    PgPartitionTree,
     /// string_to_table() (varlena.c text_to_table): not strict
     TextToTable,
     /// regexp_matches()
@@ -3105,7 +3237,7 @@ impl Srf {
     /// Does each result row spread into columns?
     pub fn returns_record(self) -> bool {
         use crate::adt::json::JsonSrf as J;
-        matches!(self, Srf::PgGetSequenceData | Srf::PgOptionsToTable | Srf::AclExplode | Srf::InputErrorInfo | Srf::Json(J::Each { .. } | J::Record { .. }))
+        matches!(self, Srf::PgGetSequenceData | Srf::PgOptionsToTable | Srf::PgPartitionTree | Srf::AclExplode | Srf::InputErrorInfo | Srf::Json(J::Each { .. } | J::Record { .. }))
     }
 }
 
@@ -3121,9 +3253,51 @@ pub fn srf_columns(f: Srf) -> Option<Vec<(&'static str, DataType)>> {
         Srf::PgGetSequenceData => Some(vec![("last_value", DataType::Int8), ("is_called", DataType::Bool)]),
         Srf::InputErrorInfo => Some(["message", "detail", "hint", "sql_error_code"].map(|n| (n, DataType::Text)).to_vec()),
         Srf::AclExplode => Some(vec![("grantor", DataType::Oid), ("grantee", DataType::Oid), ("privilege_type", DataType::Text), ("is_grantable", DataType::Bool)]),
+        Srf::PgPartitionTree => Some(vec![("relid", DataType::Reg(RegKind::Class)), ("parentrelid", DataType::Reg(RegKind::Class)), ("isleaf", DataType::Bool), ("level", DataType::Int4)]),
         Srf::PgOptionsToTable => Some(vec![("option_name", DataType::Text), ("option_value", DataType::Text)]),
         _ => None,
     }
+}
+
+/// An index of a table, by its oid
+fn index_by_oid(cat: &Catalog, oid: u32) -> Option<(&Table, crate::inherit::AnIndex)> {
+    cat.tables.values().find_map(|t| Some((t, crate::inherit::indexes(t).into_iter().find(|i| i.oid == oid)?)))
+}
+
+fn is_partitioned(cat: &Catalog, oid: u32) -> bool {
+    cat.table_by_oid(oid).or_else(|| index_by_oid(cat, oid).map(|i| i.0)).is_some_and(Table::partitioned)
+}
+
+/// The partitions of a partitioned table or index
+fn partitions_of(cat: &Catalog, oid: u32) -> Vec<u32> {
+    if let Some(t) = cat.table_by_oid(oid) {
+        return cat.children_of(t.oid).filter(|c| c.bound.is_some()).map(|c| c.oid).collect();
+    }
+    let mut v: Vec<u32> = match index_by_oid(cat, oid) {
+        Some((t, _)) => cat.children_of(t.oid).flat_map(crate::inherit::indexes).filter(|i| i.parent == oid).map(|i| i.oid).collect(),
+        None => vec![],
+    };
+    v.sort();
+    v
+}
+
+/// A partitioned table or index, or a partition, and those above it. None:
+/// something else
+fn above(cat: &Catalog, oid: u32) -> Option<Vec<u32>> {
+    if let Some(t) = cat.table_by_oid(oid) {
+        return (t.partitioned() || t.bound.is_some()).then(|| std::iter::once(oid).chain(cat.ancestors(t).iter().map(|a| a.oid)).collect());
+    }
+    let (t, i) = index_by_oid(cat, oid)?;
+    if !t.partitioned() && i.parent == 0 {
+        return None;
+    }
+    let mut v = vec![oid];
+    let mut parent = i.parent;
+    while parent != 0 {
+        v.push(parent);
+        parent = index_by_oid(cat, parent).map_or(0, |x| x.1.parent);
+    }
+    Some(v)
 }
 
 /// Rows of a set-returning function (one column, plus ordinality).
@@ -3250,7 +3424,25 @@ pub fn srf_rows(f: Srf, args: &[Datum], ty: &DataType, ctx: &ExecCtx) -> PgResul
             out = crate::adt::regexp::regexp_split(&t(0).unwrap_or_default(), &t(1).unwrap_or_default(), t(2).as_deref(), "regexp_split_to_table()")?;
         }
         Srf::Unnest | Srf::UnnestRows(_) => out = arr(&args[0]).map(|a| a.items.clone()).unwrap_or_default(),
-        Srf::PartitionAncestors => out = vec![args[0].clone()],
+        Srf::PgPartitionAncestors | Srf::PgPartitionTree => {
+            let cat = ctx.catalog;
+            let oid = args[0].as_oid().unwrap_or(0);
+            let reg = |o: u32| reg_fill(cat, ctx.session, RegKind::Class, Datum::Reg(o, None));
+            let Some(up) = above(cat, oid) else { return Ok(out) };
+            if f == Srf::PgPartitionAncestors {
+                return Ok(up.into_iter().map(reg).collect());
+            }
+            let mut todo = vec![(oid, up.get(1).copied(), 0)];
+            let mut k = 0;
+            while k < todo.len() {
+                let (o, parent, level) = todo[k];
+                let below = partitions_of(cat, o);
+                let leaf = !is_partitioned(cat, o);
+                todo.extend(below.into_iter().map(|c| (c, Some(o), level + 1)));
+                out.push(crate::types::RecordVal::datum(vec![reg(o), parent.map_or(Datum::Null, reg), b(leaf), i4(level)], srf_desc(f)));
+                k += 1;
+            }
+        }
         Srf::GenerateSubscripts => {
             let a = arr(&args[0]).unwrap();
             let rev = args.get(2).and_then(|d| d.as_bool()).unwrap_or(false);
@@ -3277,18 +3469,22 @@ mod tests {
             name: "customers".into(),
             oid: 16390,
             columns: vec![
-                Column { name: "id".into(), ty: DataType::Int4, not_null: true, default: None, serial: true, identity: None, seq: Some(crate::catalog::OwnedSeq { name: "customers_id_seq".into(), oid: None, params: crate::catalog::SeqParams::ascending(DataType::Int4), comment: None }), not_null_name: None },
-                Column { name: "email".into(), ty: DataType::Varchar(Some(100)), not_null: true, default: None, serial: false, identity: None, seq: None, not_null_name: None },
-                Column { name: "score".into(), ty: DataType::Numeric(Some((8, 2))), not_null: false, default: Some(ast::Expr::Literal(ast::Literal::Integer("0".into()), ast::Loc::NONE)), serial: false, identity: None, seq: None, not_null_name: None },
+                Column { name: "id".into(), ty: DataType::Int4, not_null: true, default: None, serial: true, identity: None, seq: Some(crate::catalog::OwnedSeq { name: "customers_id_seq".into(), oid: None, params: crate::catalog::SeqParams::ascending(DataType::Int4), comment: None }), not_null_name: None, inh: Default::default() },
+                Column { name: "email".into(), ty: DataType::Varchar(Some(100)), not_null: true, default: None, serial: false, identity: None, seq: None, not_null_name: None, inh: Default::default() },
+                Column { name: "score".into(), ty: DataType::Numeric(Some((8, 2))), not_null: false, default: Some(ast::Expr::Literal(ast::Literal::Integer("0".into()), ast::Loc::NONE)), serial: false, identity: None, seq: None, not_null_name: None, inh: Default::default() },
             ],
             unique: vec![
-                UniqueConstraint { name: "customers_pkey".into(), columns: vec![0], primary: true },
-                UniqueConstraint { name: "customers_email_key".into(), columns: vec![1], primary: false },
+                UniqueConstraint { name: "customers_pkey".into(), columns: vec![0], primary: true, parent: 0 },
+                UniqueConstraint { name: "customers_email_key".into(), columns: vec![1], primary: false, parent: 0 },
             ],
-            indexes: vec![Index { name: "customers_email_key".into(), oid: 16391, columns: vec![1], unique: true, constraint: true }],
+            indexes: vec![Index { name: "customers_email_key".into(), oid: 16391, columns: vec![1], unique: true, constraint: true, parent: 0, valid: true }],
             checks: vec![],
             fkeys: vec![],
             comments: Default::default(),
+            parents: vec![],
+            partition_by: None,
+            bound: None,
+            pk_invalid: false,
         };
         cat.tables.insert(tb.name.clone(), tb);
         cat.add_owned_sequences();

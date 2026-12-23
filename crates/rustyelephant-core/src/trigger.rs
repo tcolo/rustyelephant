@@ -38,6 +38,9 @@ pub struct Trigger {
     pub comment: Option<String>,
     /// as created; the names of the table and the function are not used
     pub def: CreateTriggerStmt,
+    /// a partition's: the oid of the partitioned table's trigger that this
+    /// is the copy of (tgparentid)
+    pub inherited: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -160,7 +163,10 @@ impl Trigger {
 
     pub(crate) fn store(&self, storage: &Storage, txn: &Txn) -> PgResult<()> {
         let sql = self.text("t", None, "f", self.def.when.as_ref().map(Expr::to_sql));
-        let refs = format!("{} {} {} {}", self.rel, self.func, self.enabled, self.from);
+        let mut refs = format!("{} {} {} {}", self.rel, self.func, self.enabled, self.from);
+        if self.inherited != 0 {
+            refs.push_str(&format!(" {}", self.inherited));
+        }
         let mut row = vec![Datum::Text(key(self.rel, &self.def.name)), Datum::Int8(self.oid as i64), Datum::Text(sql), Datum::Text("trigger".into()), Datum::Text(refs)];
         row.extend(self.comment.clone().map(Datum::Text));
         storage.write(txn, CATALOG_TREE, vec![row[0].clone()], WriteMode::Insert, Some(row))?;
@@ -181,13 +187,42 @@ impl Trigger {
         let Some(Datum::Int8(oid)) = row.get(1) else { return None };
         let Some(Statement::CreateTrigger(def)) = crate::parser::parse(text(2)?).ok()?.into_iter().next() else { return None };
         let refs: Vec<&str> = text(4)?.split(' ').collect();
-        let [rel, func, enabled, from] = refs.as_slice() else { return None };
-        Some(Trigger { oid: *oid as u32, rel: rel.parse().ok()?, func: func.parse().ok()?, enabled: enabled.chars().next()?, from: from.parse().ok()?, comment: text(5).map(String::from), def: *def })
+        let ([rel, func, enabled, from], rest) = refs.split_first_chunk()?;
+        let inherited = rest.first().map_or(Some(0), |p| p.parse().ok())?;
+        Some(Trigger { oid: *oid as u32, rel: rel.parse().ok()?, func: func.parse().ok()?, enabled: enabled.chars().next()?, from: from.parse().ok()?, comment: text(5).map(String::from), def: *def, inherited })
     }
+}
+
+/// CloneRowTriggersToPartition(): the row triggers that a partition has from
+/// the partitioned tables above it. `own`: its own, among them those that say
+/// that one of the others is enabled in another way here
+pub fn from_ancestors(cat: &Catalog, t: &Table, own: &[Trigger], all: &HashMap<u32, Vec<Trigger>>) -> Vec<Trigger> {
+    let mut out: Vec<Trigger> = Vec::new();
+    let mut above: Vec<&Trigger> = Vec::new();
+    for a in cat.ancestors(t) {
+        above.extend(all.get(&a.oid).into_iter().flatten().filter(|g| g.def.row && g.inherited == 0));
+    }
+    for g in above {
+        let mine = own.iter().find(|o| o.inherited == g.oid);
+        out.push(Trigger { oid: 0x6800_0000 | (g.oid.wrapping_mul(8191) ^ t.oid) & 0x07FF_FFFF, rel: t.oid, enabled: mine.map_or(g.enabled, |m| m.enabled), comment: None, inherited: g.oid, ..g.clone() });
+    }
+    out
 }
 
 fn key(rel: u32, name: &str) -> String {
     format!("\u{1}trigger {rel} {name}")
+}
+
+/// Remove what is stored about the triggers that a partition has from tables
+/// it does not belong to any more
+pub fn forget_inherited(storage: &Storage, txn: &Txn, cat: &Catalog, rel: u32, gone: &dyn Fn(u32) -> bool) -> PgResult<()> {
+    for g in of(cat, rel).iter().filter(|g| g.inherited != 0 && cat.trigger_rows.contains(&(rel, g.def.name.clone()))) {
+        let from = cat.triggers.values().flat_map(|l| l.iter()).find(|o| o.oid == g.inherited).map_or(0, |o| o.rel);
+        if gone(from) {
+            storage.write(txn, CATALOG_TREE, vec![Datum::Text(key(rel, &g.def.name))], WriteMode::Delete, None)?;
+        }
+    }
+    Ok(())
 }
 
 /// The name and columns of a table or view
@@ -199,6 +234,11 @@ pub fn relation(cat: &Catalog, oid: u32) -> Option<(&str, Vec<(String, DataType)
         return Some((&t.name, crate::conflict::columns(t)));
     }
     cat.views.values().find(|v| v.oid == oid).map(|v| (v.name.as_str(), v.columns.clone()))
+}
+
+/// Is there a constraint trigger of that name in the schema?
+pub fn constraint_there(cat: &Catalog, schema: &str, name: &str) -> bool {
+    cat.triggers.values().flat_map(|l| l.iter()).any(|t| t.def.constraint && t.def.name == name && relation(cat, t.rel).is_some_and(|r| crate::names::schema_of(r.0) == schema))
 }
 
 fn rel_oid(cat: &Catalog, name: &str) -> Option<u32> {
@@ -221,8 +261,9 @@ pub fn view_table(v: &View) -> Table {
         identity: None,
         seq: None,
         not_null_name: None,
+        inh: Default::default(),
     };
-    Table { name: v.name.clone(), oid: v.oid, columns: v.columns.iter().map(column).collect(), unique: vec![], indexes: vec![], checks: vec![], fkeys: vec![], comments: Default::default() }
+    Table { name: v.name.clone(), oid: v.oid, columns: v.columns.iter().map(column).collect(), unique: vec![], indexes: vec![], checks: vec![], fkeys: vec![], comments: Default::default(), parents: vec![], partition_by: None, bound: None, pk_invalid: false }
 }
 
 /// The columns a condition refers to: is it NEW, the column's name (None:
@@ -374,9 +415,36 @@ pub fn create(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, s
         }
     };
     let old = of(cat, oid).iter().find(|t| t.def.name == s.name);
+    if let TargetRel::Table(t) = rel {
+        let bare = crate::names::bare(&t.name);
+        let refuse = |detail: &str| Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("\"{bare}\" is a partitioned table")).with_detail(detail));
+        if s.row && !s.referencing.is_empty() {
+            if t.partitioned() {
+                return refuse("ROW triggers with transition tables are not supported on partitioned tables.");
+            }
+            if t.bound.is_some() {
+                return Err(not_yet("ROW triggers with transition tables are not supported on partitions"));
+            }
+            if !t.parents.is_empty() {
+                return Err(not_yet("ROW triggers with transition tables are not supported on inheritance children"));
+            }
+        }
+        if s.row && t.partitioned() {
+            // (it goes to the partitions, which must not have one)
+            for c in cat.inheritors(t).into_iter().skip(1) {
+                if of(cat, c.oid).iter().any(|o| o.def.name == s.name && o.inherited == 0) && !s.or_replace {
+                    return pg_err!("42710", "trigger \"{}\" for relation \"{}\" already exists", s.name, crate::names::bare(&c.name));
+                }
+                storage.mark_ddl_shared(txn, c.oid)?;
+            }
+        }
+    }
     if let Some(o) = old {
         if !s.or_replace {
             return pg_err!("42710", "trigger \"{}\" for relation \"{}\" already exists", s.name, s.table);
+        }
+        if o.inherited != 0 {
+            return pg_err!("42710", "trigger \"{}\" for relation \"{}\" is an internal or a child trigger", s.name, s.table);
         }
         if o.def.constraint {
             return pg_err!("42710", "trigger \"{}\" for relation \"{}\" is a constraint trigger", s.name, s.table);
@@ -394,7 +462,7 @@ pub fn create(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, s
     if let Some(o) = old {
         o.remove(storage, txn)?;
     }
-    let t = Trigger { oid: old.map_or_else(|| storage.alloc_oid(), |o| o.oid), rel: oid, func, enabled: 'O', from, comment: old.and_then(|o| o.comment.clone()), def: s.clone() };
+    let t = Trigger { oid: old.map_or_else(|| storage.alloc_oid(), |o| o.oid), rel: oid, func, enabled: 'O', from, comment: old.and_then(|o| o.comment.clone()), def: s.clone(), inherited: 0 };
     t.store(storage, txn)?;
     Ok(ExecResult::command("CREATE TRIGGER"))
 }
@@ -413,7 +481,9 @@ fn find<'c>(cat: &'c Catalog, table: &str, name: &str) -> PgResult<&'c Trigger> 
 
 fn change(storage: &Storage, txn: &Txn, old: &Trigger, new: Trigger) -> PgResult<()> {
     storage.mark_ddl_shared(txn, old.rel)?;
-    old.remove(storage, txn)?;
+    if old.inherited == 0 || storage.get(txn, CATALOG_TREE, &[Datum::Text(key(old.rel, &old.def.name))])?.is_some() {
+        old.remove(storage, txn)?;
+    }
     new.store(storage, txn)
 }
 
@@ -424,8 +494,19 @@ pub fn drop(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str, table: &str
     }
     match find(cat, table, name) {
         Ok(t) => {
+            if t.inherited != 0 {
+                let above = cat.triggers.values().flat_map(|l| l.iter()).find(|g| g.oid == t.inherited);
+                let what = |g: &Trigger| format!("trigger {} on table {}", quote_ident(&g.def.name), relation(cat, g.rel).map_or(String::new(), |r| crate::names::shown(r.0)));
+                let up = above.map(what).unwrap_or_default();
+                return Err(PgError::new("2BP01", format!("cannot drop {} because {up} requires it", what(t))).with_hint(format!("You can drop {up} instead.")));
+            }
             storage.mark_ddl(txn, t.rel)?;
             t.remove(storage, txn)?;
+            // what partitions say about it
+            for g in cat.triggers.values().flat_map(|l| l.iter()).filter(|g| g.inherited == t.oid) {
+                storage.mark_ddl(txn, g.rel)?;
+                storage.write(txn, CATALOG_TREE, vec![Datum::Text(key(g.rel, &g.def.name))], WriteMode::Delete, None)?;
+            }
             Ok(r)
         }
         Err(_) if if_exists => Ok(r.with_notice(format!("trigger \"{name}\" for relation \"{table}\" does not exist, skipping"))),
@@ -435,8 +516,19 @@ pub fn drop(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str, table: &str
 
 pub fn rename(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str, table: &str, to: &str) -> PgResult<ExecResult> {
     let t = find(cat, table, name)?;
+    if t.inherited != 0 {
+        let above = cat.triggers.values().flat_map(|l| l.iter()).find(|g| g.oid == t.inherited).and_then(|g| relation(cat, g.rel)).map_or(String::new(), |r| crate::names::bare(r.0).to_string());
+        return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("cannot rename trigger \"{name}\" on table \"{table}\"")).with_hint(format!("Rename the trigger on the partitioned table \"{above}\" instead.")));
+    }
     if of(cat, t.rel).iter().any(|o| o.def.name == to) {
         return pg_err!("42710", "trigger \"{to}\" for relation \"{table}\" already exists");
+    }
+    // renametrig_partition(): the partitions have it too
+    for g in cat.triggers.values().flat_map(|l| l.iter()).filter(|g| g.inherited == t.oid) {
+        if of(cat, g.rel).iter().any(|o| o.def.name == to) {
+            let rel = relation(cat, g.rel).map_or("", |r| crate::names::bare(r.0));
+            return pg_err!("42710", "trigger \"{to}\" for relation \"{rel}\" already exists");
+        }
     }
     let mut new = t.clone();
     new.def.name = to.to_string();
@@ -452,13 +544,19 @@ pub fn comment(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str, table: &
 }
 
 /// EnableDisableTrigger()
-pub fn enable(storage: &Storage, txn: &Txn, cat: &Catalog, rel: u32, table: &str, which: &TriggerSet, state: char) -> PgResult<()> {
+pub fn enable(storage: &Storage, txn: &Txn, cat: &Catalog, rel: u32, table: &str, which: &TriggerSet, state: char, only: bool) -> PgResult<()> {
     if let TriggerSet::Named(n) = which {
         find(cat, table, n)?;
     }
     for t in of(cat, rel) {
         if matches!(which, TriggerSet::Named(n) if *n != t.def.name) || t.enabled == state {
             continue;
+        }
+        if only {
+            // those of the partitions stay as they are, which is written there
+            for g in cat.triggers.values().flat_map(|l| l.iter()).filter(|g| g.inherited == t.oid && !cat.trigger_rows.contains(&(g.rel, g.def.name.clone()))) {
+                g.store(storage, txn)?;
+            }
         }
         change(storage, txn, t, Trigger { enabled: state, ..t.clone() })?;
     }
@@ -502,7 +600,7 @@ pub fn key_added(storage: &Storage, txn: &Txn, cat: &Catalog, child: u32, name: 
 /// The triggers of a relation that is dropped go with it
 pub fn relation_dropped(storage: &Storage, txn: &Txn, cat: &Catalog, rel: u32) -> PgResult<()> {
     store_keys(storage, txn, cat, rel, &[])?;
-    of(cat, rel).iter().try_for_each(|t| t.remove(storage, txn))
+    of(cat, rel).iter().filter(|t| t.inherited == 0 || cat.trigger_rows.contains(&(rel, t.def.name.clone()))).try_for_each(|t| t.remove(storage, txn))
 }
 
 pub fn drop_all(storage: &Storage, txn: &Txn, list: &[&Trigger]) -> PgResult<()> {

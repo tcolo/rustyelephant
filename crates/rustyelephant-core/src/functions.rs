@@ -947,7 +947,8 @@ fn drop_found(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, k
                     lines.push((what.clone(), String::new()));
                     triggers.push((what, oid));
                 }
-                Dependent::Table(what, _) => {
+                Dependent::Relation(_) | Dependent::Table(..) => {
+                    let what = d.describe();
                     if cascade {
                         return pg_err!(code::FEATURE_NOT_SUPPORTED, "DROP {} ... CASCADE is not implemented yet for {what}", kind.name().to_uppercase());
                     }
@@ -1031,6 +1032,8 @@ pub enum Dependent {
     Function(Arc<Function>),
     /// a default or a constraint of a table, and which
     Table(String, String),
+    /// a table whose partition key it is in
+    Relation(String),
     /// its description and its oid
     Trigger(String, u32),
 }
@@ -1040,6 +1043,7 @@ impl Dependent {
         match self {
             Dependent::View(v) => format!("view {}", names::shown(v)),
             Dependent::Function(f) => format!("function {}", f.signature()),
+            Dependent::Relation(t) => format!("table {}", names::shown(t)),
             Dependent::Table(t, _) | Dependent::Trigger(t, _) => t.clone(),
         }
     }
@@ -1148,6 +1152,9 @@ pub fn dependents(cat: &Catalog, info: &SessionInfo, oid: u32) -> Vec<Dependent>
             {
                 out.push((t.oid, Dependent::Table(format!("default value for column {} of table {}", quote_identifier(&c.name), names::shown(&t.name)), t.name.clone())));
             }
+        }
+        if t.partition_by.as_ref().is_some_and(|p| p.keys.iter().filter_map(|k| k.expr.as_ref()).any(|e| check_calls(cat, info, t, e).contains(&oid))) {
+            out.push((t.oid, Dependent::Relation(t.name.clone())));
         }
         for c in &t.checks {
             if check_calls(cat, info, t, &c.expr).contains(&oid) {

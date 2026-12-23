@@ -31,7 +31,29 @@ impl Default for Settings {
 }
 
 pub fn optimize_query(q: Query, cat: &Catalog, s: &Settings) -> Query {
-    Query { plan: optimize(q.plan, cat, s), columns: q.columns }
+    SHARED.with(|m| m.borrow_mut().depth += 1);
+    let q = Query { plan: optimize(q.plan, cat, s), columns: q.columns };
+    SHARED.with(|m| {
+        let mut m = m.borrow_mut();
+        m.depth -= 1;
+        if m.depth == 0 {
+            m.done.clear();
+        }
+    });
+    q
+}
+
+/// The subqueries optimized so far, by the address of what they were. Each
+/// partition gets the conditions of the query: their subqueries stay the
+/// same ones, and so run once.
+#[derive(Default)]
+struct Shared {
+    depth: usize,
+    done: std::collections::HashMap<usize, (std::sync::Arc<Query>, std::sync::Arc<Query>)>,
+}
+
+thread_local! {
+    static SHARED: std::cell::RefCell<Shared> = Default::default();
 }
 
 fn bx(p: Plan, cat: &Catalog, s: &Settings) -> Box<Plan> {
@@ -54,6 +76,7 @@ pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
         Plan::Filter { input, qual } => {
             let input = bx(*input, cat, s);
             let qual = expr(if s.index_scans { simplify_qual(qual) } else { qual }, cat, s);
+            let qual = if s.index_scans { null_tests(qual, &input, cat) } else { qual };
             // gating quals: those that do not depend on the input's rows
             let once = |c: &BExpr| s.index_scans && !matches!(c, BExpr::Const(_)) && !crate::analyze::reads_row(c) && !has_volatile(c);
             // a condition that is never true: no rows, whatever the others say
@@ -121,6 +144,12 @@ pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
         Plan::LockRows { input, marks, alone } => Plan::LockRows { input: bx(*input, cat, s), marks, alone },
         Plan::RecursiveUnion { id, all, nonrec, rec } => Plan::RecursiveUnion { id, all, nonrec: bx(*nonrec, cat, s), rec: bx(*rec, cat, s) },
         Plan::ValuesScan { rows } => Plan::ValuesScan { rows: rows.into_iter().map(|r| r.into_iter().map(|e| expr(e, cat, s)).collect()).collect() },
+        Plan::Append(mut a) => {
+            for p in &mut a.parts {
+                p.plan = optimize(std::mem::replace(&mut p.plan, Plan::Result), cat, s);
+            }
+            Plan::Append(a)
+        }
         other => other,
     };
     if !s.index_scans {
@@ -138,6 +167,9 @@ pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
             index_join(p, cat)
         }
         Plan::Filter { input, qual } => {
+            if let Plan::Append(a) = *input {
+                return filter_append(*a, qual, cat, s);
+            }
             let qual = order_quals(qual, !matches!(*input, Plan::Agg { .. }));
             if let Plan::SeqScan { table, rel } = &*input {
                 if let Some(t) = cat.scanned(table) {
@@ -148,9 +180,180 @@ pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
             }
             Plan::Filter { input, qual }
         }
+        // (one without a partition reads nothing)
+        Plan::Append(a) if a.parts.is_empty() => Plan::OneTimeFilter { input: Box::new(Plan::Append(a)), qual: BExpr::Const(Datum::Bool(false)) },
         p @ Plan::NestLoop { .. } => index_join(push_down(p, cat, s), cat),
         other => other,
     }
+}
+
+/// Conditions on the rows of an Append: they go to its parts, and leave
+/// some of the partitions out. What cannot go there comes back
+fn filter_append(a: Append, qual: BExpr, cat: &Catalog, s: &Settings) -> Plan {
+    let width = a.rel.cols.len();
+    let own = |c: &BExpr| match c.columns_used() {
+        Some(v) => v.iter().all(|&i| i <= width),
+        // a subquery that reads the row
+        None => false,
+    };
+    let (down, stay): (Vec<BExpr>, Vec<BExpr>) = conjuncts(&qual).into_iter().cloned().partition(|c| !has_volatile(c) && own(c));
+    let mut a = a;
+    // (before the parts get them, so that their subqueries are the same)
+    let down: Vec<BExpr> = down.into_iter().map(|c| expr(c, cat, s)).collect();
+    if !down.is_empty() {
+        for step in &mut a.steps {
+            let there = |i: usize| step.map.as_ref().map_or(i, |m| m[i]);
+            // (not those about tableoid)
+            step.quals.extend(down.iter().filter(|c| c.columns_used().is_some_and(|v| v.iter().all(|&i| i < width))).map(|c| c.map_columns(&there)));
+        }
+        let known = |e: &BExpr| match constant(e) {
+            BExpr::Const(d) => Some(d),
+            _ => None,
+        };
+        let gone = prune_now(&a, &known);
+        a.parts.retain(|p| !gone.contains(&p.oid));
+        // what is left to find out when it runs
+        for step in &mut a.steps {
+            step.quals.retain(|q| !matches!(q, BExpr::Const(_)) && later(q));
+        }
+        a.parts = a
+            .parts
+            .into_iter()
+            .map(|p| {
+                let quals: Vec<BExpr> = down
+                    .iter()
+                    .map(|c| {
+                        c.transform(&mut |e| match e {
+                            BExpr::Column(i) if *i == width => Some(BExpr::Const(Datum::Oid(p.oid))),
+                            BExpr::Column(i) => Some(BExpr::Column(p.map.as_ref().map_or(*i, |m| m[*i]))),
+                            _ => None,
+                        })
+                    })
+                    .collect();
+                AppendPart { plan: optimize(filter(p.plan, quals), cat, s), ..p }
+            })
+            // relation_excluded_by_constraints()
+            .filter(|p| !matches!(&p.plan, Plan::OneTimeFilter { qual: BExpr::Const(Datum::Bool(false)), .. }))
+            .collect();
+    }
+    if a.parts.is_empty() {
+        return Plan::OneTimeFilter { input: Box::new(Plan::Append(Box::new(a))), qual: BExpr::Const(Datum::Bool(false)) };
+    }
+    filter(Plan::Append(Box::new(a)), stay)
+}
+
+/// eval_const_expressions(), as far as pruning needs it: a cast of a
+/// constant
+fn constant(e: &BExpr) -> BExpr {
+    // casts whose result does not depend on settings
+    fn plain(t: &DataType) -> bool {
+        match t {
+            DataType::Array(e) => plain(e),
+            DataType::Text | DataType::Varchar(_) | DataType::Char(_) | DataType::Numeric(_) | DataType::Bool => true,
+            t => t.is_integer(),
+        }
+    }
+    if let BExpr::Cast { expr, from, to, explicit } = e
+        && let BExpr::Const(d) = constant(expr)
+        && plain(from)
+        && plain(to)
+        && let Ok(d) = crate::types::cast_datum(d, from, to, *explicit)
+    {
+        return BExpr::Const(d);
+    }
+    e.clone()
+}
+
+/// The Append nodes of a plan, but not those of the subqueries in its
+/// expressions
+fn appends(p: &mut Plan, f: &mut dyn FnMut(&mut Plan)) {
+    match p {
+        Plan::Append(a) => {
+            a.parts.iter_mut().for_each(|x| appends(&mut x.plan, f));
+            f(p);
+        }
+        Plan::SubqueryScan { query, .. } => appends(&mut query.plan, f),
+        Plan::NestLoop { left, right, .. } | Plan::SetOp { left, right, .. } => {
+            appends(left, f);
+            appends(right, f);
+        }
+        Plan::RecursiveUnion { nonrec, rec, .. } => {
+            appends(nonrec, f);
+            appends(rec, f);
+        }
+        Plan::IndexNestLoop { left, .. } | Plan::LateralFunction { left, .. } => appends(left, f),
+        Plan::Filter { input, .. }
+        | Plan::OneTimeFilter { input, .. }
+        | Plan::Agg { input, .. }
+        | Plan::Project { input, .. }
+        | Plan::WindowAgg { input, .. }
+        | Plan::Unique { input, .. }
+        | Plan::DistinctOn { input, .. }
+        | Plan::Sort { input, .. }
+        | Plan::Limit { input, .. }
+        | Plan::LockRows { input, .. }
+        | Plan::Trim { input, .. } => appends(input, f),
+        _ => {}
+    }
+}
+
+/// What the executor's start does to a plan that EXPLAIN shows
+/// (ExecInitPartitionExecPruning()): partitions that the values of
+/// parameters and stable functions leave out are not there
+pub fn prune_at_start(p: &mut Plan, value: &dyn Fn(&BExpr) -> Option<Datum>) {
+    let only = |e: &BExpr, ok: &dyn Fn(&BExpr) -> bool| {
+        let mut all = true;
+        e.transform(&mut |x| {
+            all &= ok(x);
+            None
+        });
+        all
+    };
+    appends(p, &mut |p| {
+        let Plan::Append(a) = p else { return };
+        // a plan made for the parameters knows them when it is made
+        let gone = prune_now(a, &|e| if only(e, &|x| matches!(x, BExpr::Param(_) | BExpr::Const(_) | BExpr::Cast { .. } | BExpr::ArrayCons { .. })) { value(e) } else { None });
+        a.parts.retain(|x| !gone.contains(&x.oid));
+        if a.parts.is_empty() {
+            *p = Plan::OneTimeFilter { input: Box::new(p.clone()), qual: BExpr::Const(Datum::Bool(false)) };
+            return;
+        }
+        let gone = prune_now(a, &|e| if only(e, &|x| !matches!(x, BExpr::SubLink { .. } | BExpr::OuterColumn { .. })) { value(e) } else { None });
+        let before = a.parts.len();
+        a.parts.retain(|x| !gone.contains(&x.oid));
+        a.removed = before - a.parts.len();
+    });
+}
+
+/// Does it have a part that is only known when the query runs?
+fn later(e: &BExpr) -> bool {
+    let mut found = false;
+    e.transform(&mut |x| {
+        found |= !matches!(x, BExpr::Column(_) | BExpr::Const(_)) && is_const(x);
+        None
+    });
+    found
+}
+
+/// The parts of an Append that no row can come from, given what is known
+/// of its conditions
+pub fn prune_now(a: &Append, value: &dyn Fn(&BExpr) -> Option<Datum>) -> Vec<u32> {
+    let mut gone = Vec::new();
+    let known = |e: &BExpr| match e {
+        BExpr::Const(d) => Some(d.clone()),
+        e if is_const(e) => value(e),
+        BExpr::ArrayCons { items, .. } if items.iter().all(is_const) => value(e),
+        _ => None,
+    };
+    for step in a.steps.iter().filter(|s| !s.quals.is_empty()) {
+        let set = step.desc.prune(&step.quals.iter().collect::<Vec<_>>(), &known);
+        for (stays, below) in set.iter().zip(&step.below) {
+            if !stays {
+                gone.extend(below);
+            }
+        }
+    }
+    gone
 }
 
 /// Optimize the plans of subqueries inside an expression.
@@ -158,7 +361,21 @@ pub fn expr(e: BExpr, cat: &Catalog, s: &Settings) -> BExpr {
     let r = |x: Box<BExpr>| Box::new(expr(*x, cat, s));
     match e {
         BExpr::SubLink { kind, plan, test, negated } => {
-            let q = optimize_query(std::sync::Arc::unwrap_or_clone(plan), cat, s);
+            let key = std::sync::Arc::as_ptr(&plan) as usize;
+            let known = SHARED.with(|m| m.borrow().done.get(&key).map(|x| x.1.clone()));
+            let q = match known {
+                Some(q) => q,
+                None => {
+                    let q = std::sync::Arc::new(optimize_query((*plan).clone(), cat, s));
+                    SHARED.with(|m| {
+                        let done = &mut m.borrow_mut().done;
+                        // what is optimized already stays as it is
+                        done.insert(std::sync::Arc::as_ptr(&q) as usize, (q.clone(), q.clone()));
+                        done.insert(key, (plan, q.clone()));
+                    });
+                    q
+                }
+            };
             if kind == SubLinkKind::Exists
                 && s.index_scans
                 && let Some((q, keys)) = hashed_exists(&q)
@@ -166,10 +383,15 @@ pub fn expr(e: BExpr, cat: &Catalog, s: &Settings) -> BExpr {
                 let info = RowInfo { desc: Default::default(), nullable: false, typ: 0 };
                 return BExpr::SubLink { kind: SubLinkKind::HashExists, plan: q.into(), test: Some(Box::new(BExpr::Row(keys, info))), negated };
             }
-            BExpr::SubLink { kind, plan: q.into(), test: test.map(r), negated }
+            BExpr::SubLink { kind, plan: q, test: test.map(r), negated }
         }
         BExpr::Arith { op, ty, left, right } => BExpr::Arith { op, ty, left: r(left), right: r(right) },
         BExpr::Neg { ty, expr: x } => BExpr::Neg { ty, expr: r(x) },
+        // simplify_boolean_equality()
+        BExpr::Cmp { op: op @ (CmpOp::Eq | CmpOp::Ne), left, right } if matches!(*right, BExpr::Const(Datum::Bool(_))) => {
+            let x = r(left);
+            if *right == BExpr::Const(Datum::Bool(op == CmpOp::Eq)) { *x } else { BExpr::Not(x) }
+        }
         BExpr::Cmp { op, left, right } => BExpr::Cmp { op, left: r(left), right: r(right) },
         BExpr::Concat(a, b) => BExpr::Concat(r(a), r(b)),
         BExpr::And(a, b) => BExpr::And(r(a), r(b)),
@@ -346,6 +568,34 @@ fn simplify_qual(e: BExpr) -> BExpr {
         BExpr::Not(x) => negate(*x),
         e => e,
     }
+}
+
+/// restriction_is_always_true() and ..._false(): IS NULL and IS NOT NULL of
+/// a NOT NULL column of the table that is scanned
+fn null_tests(q: BExpr, input: &Plan, cat: &Catalog) -> BExpr {
+    let rel = match input {
+        Plan::SeqScan { rel, .. } | Plan::IndexScan { rel, .. } => rel,
+        Plan::Append(a) => &a.rel,
+        _ => return q,
+    };
+    let Some(t) = (if rel.system || rel.cte { None } else { cat.tables.get(&rel.name) }) else { return q };
+    // (the tables below have it only if they inherit it)
+    let below = matches!(input, Plan::Append(_));
+    let known = |c: usize| t.columns.get(c).is_some_and(|c| c.not_null && !(below && c.inh.no_inherit));
+    fn walk(q: BExpr, known: &dyn Fn(usize) -> bool) -> BExpr {
+        let is = |x: &BExpr, v: bool| *x == BExpr::Const(Datum::Bool(v));
+        match q {
+            BExpr::IsNull { expr, negated } if matches!(*expr, BExpr::Column(c) if known(c)) => BExpr::Const(Datum::Bool(negated)),
+            BExpr::And(a, b) => BExpr::And(Box::new(walk(*a, known)), Box::new(walk(*b, known))),
+            BExpr::Or(a, b) => match (walk(*a, known), walk(*b, known)) {
+                (a, b) if is(&a, true) || is(&b, true) => BExpr::Const(Datum::Bool(true)),
+                (a, b) if is(&a, false) && is(&b, false) => BExpr::Const(Datum::Bool(false)),
+                (a, b) => BExpr::Or(Box::new(a), Box::new(b)),
+            },
+            q => q,
+        }
+    }
+    walk(q, &known)
 }
 
 /// negate_clause()
