@@ -4155,6 +4155,7 @@ fn plan_refs(p: &Plan, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> bool
         Plan::NestLoop { left, right, qual, .. } => {
             plan_refs(left, depth, hit) || plan_refs(right, depth, hit) || qual.as_ref().is_some_and(e)
         }
+        Plan::DiamondJoin { tree, .. } => plan_refs(tree, depth, hit),
         Plan::Filter { input, qual } | Plan::OneTimeFilter { input, qual } => plan_refs(input, depth, hit) || e(qual),
         Plan::Agg { input, group_keys, aggs } => {
             plan_refs(input, depth, hit)

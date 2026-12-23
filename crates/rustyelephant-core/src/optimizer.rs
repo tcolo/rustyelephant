@@ -22,17 +22,20 @@ use crate::types::{DataType, Datum};
 pub struct Settings {
     /// enable_indexscan
     pub index_scans: bool,
+    /// rustyelephant.diamond_join
+    pub diamond_join: crate::diamond::Mode,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { index_scans: true }
+        Settings { index_scans: true, diamond_join: Default::default() }
     }
 }
 
 pub fn optimize_query(q: Query, cat: &Catalog, s: &Settings) -> Query {
     SHARED.with(|m| m.borrow_mut().depth += 1);
-    let q = Query { plan: optimize(q.plan, cat, s), columns: q.columns };
+    let mut q = Query { plan: optimize(q.plan, cat, s), columns: q.columns };
+    crate::diamond::choose(&mut q.plan, s.diamond_join);
     SHARED.with(|m| {
         let mut m = m.borrow_mut();
         m.depth -= 1;
@@ -62,6 +65,8 @@ fn bx(p: Plan, cat: &Catalog, s: &Settings) -> Box<Plan> {
 
 pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
     let p = if s.index_scans { move_quals(p) } else { p };
+    // (planned already: conditions from above may change how it is joined)
+    let p = if let Plan::DiamondJoin { tree, .. } = p { *tree } else { p };
     // children (and subqueries inside expressions) first
     let p = match p {
         Plan::SubqueryScan { query, rel } => Plan::SubqueryScan { query: Box::new(optimize_query(*query, cat, s)), rel },
@@ -283,6 +288,7 @@ fn appends(p: &mut Plan, f: &mut dyn FnMut(&mut Plan)) {
         }
         Plan::IndexNestLoop { left, .. } | Plan::LateralFunction { left, .. } => appends(left, f),
         Plan::Filter { input, .. }
+        | Plan::DiamondJoin { tree: input, .. }
         | Plan::OneTimeFilter { input, .. }
         | Plan::Agg { input, .. }
         | Plan::Project { input, .. }

@@ -140,7 +140,7 @@ pub struct Outer<'o> {
 /// Row wrapper with SQL ordering (NULLs equal to each other), used for
 /// grouping, DISTINCT and set operations.
 #[derive(Clone, Debug)]
-struct Key(Vec<Datum>);
+pub(crate) struct Key(pub(crate) Vec<Datum>);
 impl PartialEq for Key {
     fn eq(&self, o: &Self) -> bool {
         self.cmp(o) == Ordering::Equal
@@ -199,7 +199,7 @@ pub fn run_discard(q: &Query, ctx: &ExecCtx) -> PgResult<()> {
 }
 
 /// Where a node's rows go. The answer is whether more rows are wanted.
-type Sink<'s> = dyn FnMut(Row) -> PgResult<bool> + 's;
+pub(crate) type Sink<'s> = dyn FnMut(Row) -> PgResult<bool> + 's;
 
 fn push_all(rows: impl IntoIterator<Item = Row>, sink: &mut Sink) -> PgResult<bool> {
     for r in rows {
@@ -261,7 +261,7 @@ fn limit_value(e: &Option<BExpr>, state: &'static str, what: &str, ctx: &ExecCtx
 }
 
 /// Run a plan, sending its rows to `sink`. False if the sink wanted no more.
-fn run(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> PgResult<bool> {
+pub(crate) fn run(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> PgResult<bool> {
     let Some(instr) = ctx.instr else { return run_node(p, ctx, outer, sink) };
     let mut seen = Instr { loops: 1, ..Default::default() };
     // the time the consumers take is not the node's
@@ -527,6 +527,7 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             }
             Ok(true)
         }
+        Plan::DiamondJoin { tree, spec } => crate::diamond::exec(tree, spec, ctx, outer, sink),
         Plan::Agg { input, group_keys, aggs } => push_all(exec_agg(input, group_keys, aggs, ctx, outer)?, sink),
         Plan::WindowAgg { input, windows, funcs } => {
             let rows = exec_plan(input, ctx, outer)?;
@@ -907,6 +908,11 @@ fn exec_agg(input: &Plan, keys: &[BExpr], aggs: &[AggSpec], ctx: &ExecCtx, outer
         /// inputs of aggregates that sort for themselves: (sort values,
         /// arguments)
         pending: Vec<Vec<(Vec<Datum>, Vec<Datum>)>>,
+    }
+    if keys.is_empty()
+        && let Some(row) = crate::diamond::exec_count(input, aggs, ctx, outer)
+    {
+        return Ok(vec![row?]);
     }
     let (sort, presorted) = presorted_aggregates(keys, aggs);
     let mut sorted = Vec::new();

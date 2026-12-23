@@ -69,6 +69,7 @@ Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
 | `rustyelephant-core::parser`, `ast` | `gram.y`, `nodes/parsenodes.h` |
 | `rustyelephant-core::analyze` | `parser/analyze.c`, `parse_expr.c`, `parse_coerce.c`, `parse_agg.c`, `parse_target.c` (plus a minimal planner) |
 | `rustyelephant-core::optimizer` | `optimizer/path/indxpath.c`, `joinpath.c` (index paths, parameterized joins; no costs yet) |
+| `rustyelephant-core::lookup_expand`, `diamond` | none: diamond-hardened joins (see [Joins of three or more relations](#joins-of-three-or-more-relations)) |
 | `rustyelephant-core::explain` | `commands/explain.c`, `explain_state.c`, `explain_format.c` |
 | `rustyelephant-core::plan` | `nodes/primnodes.h`, `nodes/plannodes.h` |
 | `rustyelephant-core::exec` | `executor/nodeAgg.c`, `nodeNestloop.c`, `nodeSort.c`, `execExprInterp.c` … |
@@ -109,6 +110,19 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **DDL/DML:** CREATE TABLE (PRIMARY KEY, UNIQUE, NOT NULL, CHECK, FOREIGN KEY / REFERENCES, DEFAULT, serial, identity and generated columns, named constraints), CREATE / ALTER / DROP SEQUENCE, CREATE TABLE AS and SELECT INTO, ALTER TABLE (see below), DROP and TRUNCATE, `CREATE [UNIQUE] INDEX` / `DROP INDEX` / `ALTER INDEX ... RENAME`. INSERT supports VALUES, SELECT, DEFAULT VALUES and OVERRIDING SYSTEM / USER VALUE, and INSERT, UPDATE and DELETE all support RETURNING and WITH queries (of SELECTs) in front. Constraint errors carry PostgreSQL's messages and DETAIL lines. The storage parameters of CREATE TABLE (`WITH (fillfactor = 70, ...)`) are checked and otherwise ignored: they tune PostgreSQL's heap and vacuum, and are not shown by `\d+` or dumped.
 - **Transactions:** BEGIN, COMMIT and ROLLBACK (with AND CHAIN), isolation levels (see below), read-only transactions, `SAVEPOINT` / `RELEASE` / `ROLLBACK TO` (which also leaves the aborted state), the aborted-transaction state (25P02), and implicit transactions for multi-statement queries.  Also CHECKPOINT, DISCARD, `LOCK TABLE`, `SET TRANSACTION` (and `SET TRANSACTION SNAPSHOT` with `pg_export_snapshot()`), `PREPARE` / `EXECUTE` / `DEALLOCATE`, and SQL cursors (`DECLARE [SCROLL] CURSOR [WITH HOLD]`, `FETCH` and `MOVE` in every direction, `CLOSE`), whose results are computed at DECLARE.
 - **Protocol:** simple and extended query, text and binary formats (including binary numeric), typed or inferred parameters, NOTICE/WARNING messages, SQLSTATE plus detail, hint and the error position PostgreSQL reports, SET/SHOW and `set_config()`, and empty queries.
+
+## Joins of three or more relations
+
+Inner hash joins of three or more relations run as one **Diamond Join** node, after Birler, Kemper and Neumann, [Robust Join Processing with Diamond Hardened Joins](https://db.in.tum.de/~birler/papers/diamond.pdf) (PVLDB 17, 2024). It is written from the paper and uses none of Umbra's code.
+
+- **Lookup, then Expand:** a row is kept only if every relation below it in the join tree has a match, and matches are enumerated after that. An acyclic join's equalities never make a row that is dropped later.
+- **Cycles** (triangles and the like) use the ternary Expand3, which starts from the shorter of two lists of matches.
+- **`count(*)`** of an acyclic join is computed without making its rows.
+- **Setting:** `rustyelephant.diamond_join` is `on` (the default), `off`, or `force`, which also replaces nested loops over index lookups. There are no costs yet, so `on` leaves those as they are.
+- **EXPLAIN** shows a `Diamond Join`, which PostgreSQL does not have. With `off`, plans have PostgreSQL's shape.
+- **Not yet:** outer joins inside the node, other aggregates without the rows, cost-based early expansion, and spilling to disk.
+
+`lookup_expand.rs` knows only ids and row numbers, not rows or types, so that it can be used under other executors.
 
 ## CHECK and FOREIGN KEY constraints
 

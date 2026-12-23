@@ -340,6 +340,9 @@ pub enum Plan {
     SeqScan { table: String, rel: std::sync::Arc<Rel> },
     SubqueryScan { query: Box<Query>, rel: std::sync::Arc<Rel> },
     NestLoop { join: JoinType, left: Box<Plan>, right: Box<Plan>, qual: Option<BExpr>, left_width: usize, right_width: usize },
+    /// three or more relations joined at once, by Lookup & Expand; `tree` is
+    /// the tree of inner joins that it stands for
+    DiamondJoin { tree: Box<Plan>, spec: std::sync::Arc<crate::diamond::Spec> },
     Filter { input: Box<Plan>, qual: BExpr },
     /// a qual that does not depend on the input's rows: checked once,
     /// before the input runs (Result with a One-Time Filter)

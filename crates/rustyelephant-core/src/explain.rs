@@ -401,6 +401,7 @@ fn is_simple(p: &Plan) -> bool {
             | Plan::FunctionScan { .. }
             | Plan::LateralFunction { .. }
             | Plan::NestLoop { .. }
+            | Plan::DiamondJoin { .. }
             | Plan::IndexNestLoop { .. }
             | Plan::WorkTableScan { .. }
             | Plan::SubqueryScan { .. } => true,
@@ -416,6 +417,7 @@ fn target_append<'p>(p: &'p Plan, alias: &str) -> Option<&'p crate::plan::Append
     match p {
         Plan::Append(a) => (a.tag == crate::plan::Tag::Key && a.rel.alias == alias).then_some(a),
         Plan::NestLoop { left, right, .. } => target_append(left, alias).or_else(|| target_append(right, alias)),
+        Plan::DiamondJoin { tree, .. } => target_append(tree, alias),
         Plan::IndexNestLoop { left, .. } | Plan::LateralFunction { left, .. } => target_append(left, alias),
         Plan::OneTimeFilter { qual: BExpr::Const(_), .. } => None,
         Plan::Filter { input, .. } | Plan::OneTimeFilter { input, .. } | Plan::Project { input, .. } | Plan::Sort { input, .. } | Plan::Trim { input, .. } | Plan::LockRows { input, .. } => target_append(input, alias),
@@ -744,7 +746,7 @@ impl Explainer<'_> {
         match p {
             Plan::Append(a) if a.parts.len() == 1 => part_rel(&a.parts[0].plan).and_then(|r| self.named.get(&(Arc::as_ptr(r) as usize))).is_some_and(|n| n == name),
             Plan::NestLoop { left, right, .. } => self.names_one_part(left, name) || self.names_one_part(right, name),
-            Plan::Filter { input, .. } | Plan::Project { input, .. } | Plan::Trim { input, .. } => self.names_one_part(input, name),
+            Plan::Filter { input, .. } | Plan::DiamondJoin { tree: input, .. } | Plan::Project { input, .. } | Plan::Trim { input, .. } => self.names_one_part(input, name),
             _ => false,
         }
     }
@@ -817,6 +819,7 @@ impl Explainer<'_> {
             | Plan::Sort { input, .. }
             | Plan::Limit { input, .. }
             | Plan::LockRows { input, .. }
+            | Plan::DiamondJoin { tree: input, .. }
             | Plan::Trim { input, .. } => self.name_level(input, kept),
             Plan::Result | Plan::ValuesScan { .. } => {}
         }
@@ -848,6 +851,7 @@ impl Explainer<'_> {
                 exprs.extend(qual);
                 below.push(left);
             }
+            Plan::DiamondJoin { tree, .. } => below.push(tree),
             Plan::SubqueryScan { query, .. } => below.push(&query.plan),
             Plan::WindowAgg { input, .. } | Plan::Unique { input, .. } | Plan::DistinctOn { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::LockRows { input, .. } | Plan::Trim { input, .. } => below.push(input),
             Plan::SetOp { left, right, .. } => below.extend([&**left, &**right]),
@@ -1141,6 +1145,25 @@ impl Explainer<'_> {
         ex.join = Some(name);
     }
 
+    /// The relations of a diamond join, numbered as its tree of joins
+    fn joined(&mut self, p: &Plan, env: &Env, kids: &mut Vec<Ex>, out: &mut Vec<Node>) {
+        if let Plan::NestLoop { join: JoinType::Inner, left, right, .. } = p {
+            self.joined(left, env, kids, out);
+            self.joined(right, env, kids, out);
+            self.rtable += 1;
+            return;
+        }
+        let (c, cols) = self.child(p, env);
+        out.extend(cols);
+        if kids.is_empty() {
+            kids.push(c);
+            return;
+        }
+        let output = c.output.iter().cloned().map(below).collect();
+        let key = node_key(p);
+        kids.push(Ex { children: vec![c], output, derived: Some((key, key)), ..Ex::new("Hash", p) });
+    }
+
     /// The arms of a chain of UNION ALL
     fn append(&mut self, p: &Plan, env: &Env, out: &mut Vec<(Ex, Vec<Node>)>) {
         match p {
@@ -1344,6 +1367,21 @@ impl Explainer<'_> {
                 }
                 self.take_subs(&mut ex);
                 ex.children = vec![l, inner];
+                shown(ex, out)
+            }
+            Plan::DiamondJoin { tree, spec } => {
+                // the driver, and a hash table for each of the others
+                let (mut kids, mut out) = (Vec::new(), Vec::new());
+                self.joined(tree, env, &mut kids, &mut out);
+                let (hash, rest) = crate::diamond::conditions(tree, spec);
+                let mut ex = Ex::new("Diamond Join", p);
+                ex.join = Some("Inner");
+                ex.props.push(("Hash Cond", Prop::Upper(hash.iter().map(|c| self.expr(c, &out, env)).collect())));
+                if !rest.is_empty() {
+                    ex.props.push(("Join Filter", Prop::Upper(rest.iter().map(|c| self.expr(c, &out, env)).collect())));
+                }
+                self.take_subs(&mut ex);
+                ex.children = kids;
                 shown(ex, out)
             }
             Plan::IndexNestLoop { join, left, table, index, keys, qual, rel, .. } => {

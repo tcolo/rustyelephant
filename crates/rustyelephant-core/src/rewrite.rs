@@ -600,6 +600,6 @@ fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
         Plan::Trim { input, width } => Plan::Trim { input: b(input), width: *width },
         Plan::LockRows { input, marks, alone } => Plan::LockRows { input: b(input), marks: marks.clone(), alone: *alone },
         Plan::RecursiveUnion { id, all, nonrec, rec } => Plan::RecursiveUnion { id: *id, all: *all, nonrec: b(nonrec), rec: b(rec) },
-        Plan::IndexScan { .. } | Plan::IndexNestLoop { .. } => unreachable!("only the optimizer makes index plans"),
+        Plan::IndexScan { .. } | Plan::IndexNestLoop { .. } | Plan::DiamondJoin { .. } => unreachable!("only the optimizer makes index plans"),
     }
 }

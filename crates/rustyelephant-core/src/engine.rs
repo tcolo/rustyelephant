@@ -620,7 +620,8 @@ const TXN_SETTINGS: [&str; 3] = ["transaction_isolation", "transaction_read_only
 
 pub(crate) fn planner_settings(settings: &std::collections::BTreeMap<String, String>) -> Settings {
     let on = |k: &str| !matches!(settings.get(k).map(|v| v.to_lowercase()).as_deref(), Some("off" | "false" | "0" | "no"));
-    Settings { index_scans: on("enable_indexscan") }
+    let diamond_join = settings.get("rustyelephant.diamond_join").and_then(|v| crate::diamond::Mode::from_setting(v)).unwrap_or_default();
+    Settings { index_scans: on("enable_indexscan"), diamond_join }
 }
 
 /// CreateCommandName(), for the statements a function may have
@@ -1238,6 +1239,10 @@ pub(crate) fn check_setting(name: &str, value: &str) -> PgResult<String> {
             Some(w) => return Err(PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"{name}\": \"{value}\"")).with_detail(format!("Unrecognized key word: \"{w}\"."))),
             None => value.to_string(),
         },
+        "rustyelephant.diamond_join" => match crate::diamond::Mode::from_setting(value) {
+            Some(m) => m.name().to_string(),
+            None => return Err(PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"{name}\": \"{value}\"")).with_hint("Available values: off, on, force.")),
+        },
         "scram_iterations" => match value.parse::<i64>() {
             Ok(n) if (1..=2147483647).contains(&n) => n.to_string(),
             Ok(n) => return pg_err!(code::INVALID_PARAMETER_VALUE, "{n} is outside the valid range for parameter \"{name}\" (1 .. 2147483647)"),
@@ -1523,6 +1528,7 @@ pub(crate) fn default_settings() -> BTreeMap<String, String> {
         ("is_superuser", "on"),
         ("default_table_access_method", "orioledb"),
         ("enable_indexscan", "on"),
+        ("rustyelephant.diamond_join", "on"),
         ("bytea_output", "hex"),
         ("statement_timeout", "0"),
         ("lock_timeout", "0"),
