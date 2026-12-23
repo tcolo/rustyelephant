@@ -788,7 +788,7 @@ pub fn censor(cat: &Catalog, sess: &SessionInfo, mut e: PgError, given: &[String
         && let Some(t) = cat.tables.get(&names::key(s, n))
     {
         let columns = t.unique.iter().find(|u| u.name == *c).map(|u| &u.columns).or_else(|| t.indexes.iter().find(|i| i.name == *c).map(|i| &i.columns));
-        let names: Vec<String> = columns.into_iter().flatten().map(|&i| t.columns[i].name.clone()).collect();
+        let names: Vec<String> = columns.into_iter().flatten().map(|&i| t.columns.get(i).map_or(String::new(), |c| c.name.clone())).collect();
         if names.is_empty() || !may_see(cat, sess, t.oid, &names) {
             e.detail = None;
         }

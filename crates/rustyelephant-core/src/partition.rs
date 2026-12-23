@@ -313,7 +313,9 @@ pub fn check_key(cat: &Catalog, info: &SessionInfo, t: &Table) -> PgResult<()> {
                         .with_hint(format!("You must specify a {am} operator class or define a default {am} operator class for the data type.")));
                 }
             }
-            Some(o) if p.strategy != 'h' => crate::syscat::check_opclass(names::bare(o), &ty)?,
+            Some(o) if p.strategy != 'h' => {
+                crate::syscat::check_opclass(o, &ty)?;
+            }
             Some(o) => {
                 if !crate::pgcat::opclass_exists(names::bare(o), "hash") {
                     return pg_err!(code::UNDEFINED_OBJECT, "operator class \"{}\" does not exist for access method \"hash\"", names::bare(o));
@@ -330,7 +332,7 @@ pub(crate) fn mutable(t: &Table, e: &Expr) -> bool {
     crate::parse_expr::cook_value(e, &t.name, &cols).is_ok_and(|n| crate::analyze::contains_mutable(&n))
 }
 
-fn sortable(ty: &DataType) -> bool {
+pub(crate) fn sortable(ty: &DataType) -> bool {
     !matches!(ty.oid(), 114 | 600 | 601 | 602 | 603 | 604 | 628 | 718 | 142 | 28 | 29)
 }
 

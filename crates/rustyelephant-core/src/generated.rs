@@ -263,7 +263,7 @@ pub fn check(cat: &Catalog, info: &SessionInfo, t: &Table, i: usize) -> PgResult
 
 /// The restrictions on keys and indexes of virtual columns (DefineIndex)
 pub fn check_index(t: &Table, columns: &[usize], what: &str) -> PgResult<()> {
-    if columns.iter().any(|&c| t.columns[c].generated == Some(VIRTUAL)) {
+    if columns.iter().any(|&c| t.columns.get(c).is_some_and(|c| c.generated == Some(VIRTUAL))) {
         return pg_err!(code::FEATURE_NOT_SUPPORTED, "{what} on virtual generated columns are not supported");
     }
     Ok(())

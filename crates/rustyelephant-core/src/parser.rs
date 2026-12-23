@@ -3174,7 +3174,7 @@ impl<'a> Parser<'a> {
             self.expect_kw("exists")?;
             if_not_exists = true;
         }
-        let name = if self.is_kw("on") { None } else { Some(self.ident()?) };
+        let name = if self.is_kw("on") && !if_not_exists { None } else { Some(self.ident()?) };
         self.expect_kw("on")?;
         let (table, only, _) = self.relation_expr()?;
         if self.eat_kw("using") {
@@ -3184,37 +3184,51 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(&Token::LParen)?;
-        let mut columns = Vec::new();
-        let mut column_locs = Vec::new();
-        let mut opclasses = Vec::new();
+        let mut elems = Vec::new();
         loop {
-            if self.peek() == &Token::LParen {
-                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "expression indexes are not implemented yet"));
-            }
-            column_locs.push(self.loc());
-            columns.push(self.ident()?);
-            // opt_qualified_name: the operator class
-            opclasses.push(if matches!(self.peek(), Token::Comma | Token::RParen) || ["asc", "desc", "nulls", "collate"].iter().any(|k| self.is_kw(k)) {
-                None
+            // index_elem
+            let loc = self.loc();
+            let (mut name, mut expr) = (None, None);
+            if self.eat(&Token::LParen) {
+                expr = Some(self.expr()?);
+                self.expect(&Token::RParen)?;
+            } else if matches!(self.peek_at(1), Token::LParen | Token::Dot) {
+                // func_expr_windowless
+                let at = self.i;
+                let e = self.column_or_func()?;
+                if matches!(e, Expr::ColumnRef(..)) {
+                    self.i = at + 1;
+                    return Err(self.syntax_error());
+                }
+                expr = Some(e);
             } else {
-                Some(self.qualified_name()?)
-            });
-            let _ = self.eat_kw("asc") || self.eat_kw("desc");
-            if self.eat_kw("nulls") {
-                let _ = self.eat_kw("first") || self.eat_kw("last");
+                name = Some(self.ident()?);
             }
+            let collation = if self.eat_kw("collate") { Some(self.any_name()?.join(".")) } else { None };
+            // opt_qualified_name: the operator class
+            let opclass = if matches!(self.peek(), Token::Comma | Token::RParen) || ["asc", "desc", "nulls"].iter().any(|k| self.is_kw(k)) { None } else { Some(self.qualified_name()?) };
+            let desc = !self.eat_kw("asc") && self.eat_kw("desc");
+            let mut nulls_first = None;
+            if self.eat_kw("nulls") {
+                nulls_first = Some(self.eat_kw("first"));
+                if nulls_first == Some(false) {
+                    self.expect_kw("last")?;
+                }
+            }
+            elems.push(IndexElem { name, expr, collation, opclass, desc, nulls_first, loc });
             if !self.eat(&Token::Comma) {
                 break;
             }
         }
         self.expect(&Token::RParen)?;
-        if self.is_kw("include") || self.is_kw("where") || self.is_kw("with") {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "INCLUDE, WITH and partial indexes are not implemented yet"));
+        if self.is_kw("include") || self.is_kw("with") {
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "INCLUDE and WITH of an index are not implemented yet"));
         }
+        let pred = if self.eat_kw("where") { Some(self.expr()?) } else { None };
         let parent = self.parent_index()?;
         // rustyelephant extension, in stored definitions
         let invalid = self.eat_kw("invalid");
-        Ok(Statement::CreateIndex(CreateIndexStmt { name, table, columns, column_locs, opclasses, unique, if_not_exists, only, parent, invalid }))
+        Ok(Statement::CreateIndex(CreateIndexStmt { name, table, elems, pred, unique, if_not_exists, only, parent, invalid }))
     }
 
     /// interval field qualifier: YEAR | MONTH | DAY | HOUR | MINUTE | SECOND [TO ...]

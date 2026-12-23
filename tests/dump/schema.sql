@@ -272,3 +272,22 @@ CREATE TABLE gen.part_2 (v int GENERATED ALWAYS AS (a * 30) VIRTUAL, s int GENER
 ALTER TABLE gen.part ATTACH PARTITION gen.part_2 FOR VALUES IN (2);
 INSERT INTO gen.part VALUES (1), (2);
 CREATE VIEW gen.seen AS SELECT a, "B b", v FROM gen.aa WHERE v > 1;
+-- indexes on expressions, partial ones, and options of their columns
+CREATE SCHEMA idx;
+CREATE TYPE idx.state AS ENUM ('open', 'done');
+CREATE FUNCTION idx.zz_key(text) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT lower($1) $$;
+CREATE TABLE idx.aa (id int PRIMARY KEY, "K k" text, s idx.state, at timestamptz, n int);
+INSERT INTO idx.aa SELECT i, 'Row' || i, CASE WHEN i % 2 = 0 THEN 'open' ELSE 'done' END::idx.state, '2024-01-01 00:00:00+00'::timestamptz + i * interval '1 day', i % 5 FROM generate_series(1, 40) i;
+CREATE UNIQUE INDEX aa_lower ON idx.aa (idx.zz_key("K k"));
+CREATE INDEX ON idx.aa ((n + id) DESC, lower("K k") text_pattern_ops, "K k" COLLATE "C" NULLS FIRST);
+CREATE UNIQUE INDEX aa_open ON idx.aa (id) WHERE s = 'open' AND n > 0;
+CREATE INDEX aa_new ON idx.aa (at DESC NULLS LAST) WHERE at > '2024-01-10 12:00:00+03';
+COMMENT ON INDEX idx.aa_open IS 'a partial one';
+CREATE TABLE idx.part (id int, k text) PARTITION BY RANGE (id);
+CREATE TABLE idx.part_1 PARTITION OF idx.part FOR VALUES FROM (0) TO (10);
+CREATE TABLE idx.part_2 (k text, id int);
+CREATE INDEX part_2_mine ON idx.part_2 (upper(k)) WHERE id > 3;
+CREATE INDEX part_upper ON idx.part (upper(k)) WHERE id > 3;
+ALTER TABLE idx.part ATTACH PARTITION idx.part_2 FOR VALUES FROM (10) TO (20);
+CREATE UNIQUE INDEX part_uniq ON idx.part (id, (k || '!'));
+INSERT INTO idx.part SELECT i, 'p' || i FROM generate_series(0, 19) i;

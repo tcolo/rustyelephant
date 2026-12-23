@@ -266,6 +266,14 @@ impl<'a> Binder<'a> {
         let mut b = Binder::plain(self.catalog, self.session);
         b.explain = Some(Default::default());
         let mut exprs = Vec::new();
+        // the expressions of its indexes, which plans show
+        for i in t.indexes.iter().filter(|i| !i.plain()) {
+            b.push_table_scope(t, None);
+            for e in i.exprs() {
+                b.bind_scalar(e)?;
+            }
+            b.pop_scope();
+        }
         for (i, c) in t.columns.iter().enumerate() {
             if c.generated == Some(crate::generated::VIRTUAL) {
                 exprs.push(crate::generated::bind_with(&mut b, t, i)?);
@@ -1853,8 +1861,8 @@ impl<'a> Binder<'a> {
                 let mut rel = ent.rel(name);
                 if !self.keep_virtual {
                     let virt = crate::generated::of_scan(self.catalog, self.session, t, !*only && has_children(self.catalog, t))?;
+                    self.record_virtual(t)?;
                     if virt.is_some() {
-                        self.record_virtual(t)?;
                         rel = Rel { virt, ..(*rel).clone() }.into();
                     }
                 }

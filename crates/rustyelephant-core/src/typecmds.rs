@@ -386,6 +386,7 @@ pub fn alter(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, domain
                         return pg_err!(code::DUPLICATE_OBJECT, "enum label \"{to}\" already exists");
                     }
                     labels[i].label = to.clone();
+                    follow_label(storage, txn, cat, info, &t, from, to)?;
                 }
                 _ => unreachable!(),
             }
@@ -588,7 +589,7 @@ impl User {
 
 /// The expressions and views that work now and would not with the type
 /// changed to `new`
-fn broken_by(cat: &Catalog, info: &SessionInfo, new: &UserType) -> Vec<User> {
+fn broken_by(cat: &Catalog, info: &SessionInfo, new: &UserType, was: &Catalog) -> Vec<User> {
     let mut changed = cat.clone();
     let mut types = (*cat.types).clone();
     types.add(new.clone());
@@ -618,8 +619,81 @@ fn broken_by(cat: &Catalog, info: &SessionInfo, new: &UserType) -> Vec<User> {
         v
     };
     let after = run(&changed);
-    let before = run(cat);
+    let before = run(was);
     after.into_iter().filter(|a| !before.iter().any(|b| a.same(b))).collect()
+}
+
+/// RENAME VALUE: stored expressions have labels as they were written, where
+/// PostgreSQL has their oids
+fn follow_label(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, new: &UserType, from: &str, to: &str) -> PgResult<()> {
+    fn walk(e: &mut Expr, token: &str, from: &str, to: &str) -> bool {
+        if let Expr::Cast { expr, type_name, .. } = e
+            && type_name.name == token
+            && let Expr::Literal(crate::ast::Literal::String(s), _) = &mut **expr
+            && s == from
+        {
+            *s = to.to_string();
+            return true;
+        }
+        let mut hit = false;
+        e.for_each_child_mut(&mut |c| hit |= walk(c, token, from, to));
+        hit
+    }
+    let token = crate::pgtype::token(new.oid);
+    names::enter(cat, info);
+    // as it is shown, with the types of its constants
+    let follow = |t: &crate::catalog::Table, e: &mut Expr, sql: String| {
+        let Some(mut x) = crate::indexing::again(cat, info, t, &sql) else { return false };
+        let hit = walk(&mut x, &token, from, to);
+        if hit {
+            *e = x;
+        }
+        hit
+    };
+    let mut done = cat.clone();
+    for old in cat.tables.values() {
+        let mut t = old.clone();
+        let mut changed = false;
+        for c in &mut t.checks {
+            let sql = crate::syscat::check_expr_sql(old, &c.expr, false);
+            changed |= follow(old, &mut c.expr, sql);
+        }
+        for (i, c) in t.columns.iter_mut().enumerate().filter(|(_, c)| !c.serial) {
+            if let (Some(e), Some(sql)) = (&mut c.default, crate::syscat::default_expr(old, i + 1, false)) {
+                changed |= follow(old, e, sql);
+            }
+        }
+        for m in t.indexes.iter_mut().filter_map(|i| i.more.as_mut()) {
+            let m = Arc::make_mut(m);
+            for e in &mut m.exprs {
+                let sql = crate::partition::key_expr_sql(old, e, false).0;
+                changed |= follow(old, e, sql);
+            }
+            if let Some(p) = &mut m.pred {
+                let sql = crate::syscat::check_expr_sql(old, p, false);
+                changed |= follow(old, p, sql);
+            }
+        }
+        let bound = |t: &crate::catalog::Table| t.bound.as_ref().is_some_and(|b| format!("{b:?}").contains(&format!("String({from:?})")));
+        if bound(old) && cat.ancestors(old).iter().any(|p| p.columns.iter().any(|c| pgtype::mentions(&c.ty, new.oid))) {
+            return pg_err!(code::FEATURE_NOT_SUPPORTED, "renaming a label that the bound of partition \"{}\" uses is not implemented yet", names::bare(&old.name));
+        }
+        if changed {
+            storage.mark_ddl(txn, t.oid)?;
+            crate::schema::rewrite_table(storage, txn, old, &t)?;
+            done.tables.insert(t.name.clone(), t);
+        }
+    }
+    // what else has it
+    if let Some(u) = broken_by(&done, info, new, cat).into_iter().next() {
+        let what = match u {
+            User::View(n) => format!("view {}", names::shown(&n)),
+            User::DomainCheck(o, n, _) => format!("constraint {n} on domain {}", format_type_be(o)),
+            User::Check(t, n, _) => format!("constraint {n} on table {}", names::shown(&t)),
+        };
+        return pg_err!(code::FEATURE_NOT_SUPPORTED, "renaming a label that {what} uses is not implemented yet");
+    }
+    Ok(())
 }
 
 /// RENAME ATTRIBUTE: the constraints of domains name it
@@ -633,7 +707,7 @@ fn follow_rename(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo
         e.for_each_child_mut(&mut |c| walk(c, from, to));
     }
     let mut domains: Vec<UserType> = Vec::new();
-    for u in broken_by(cat, info, new) {
+    for u in broken_by(cat, info, new, cat) {
         let User::DomainCheck(oid, name, _) = u else {
             return pg_err!(code::FEATURE_NOT_SUPPORTED, "renaming an attribute that a view or a table's constraint uses is not implemented yet");
         };
@@ -697,13 +771,13 @@ fn alter_attributes(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
         {
             let rest = c.desc.iter().filter(|d| d.0 != *name).cloned().collect();
             let without = UserType { kind: Kind::Composite(Composite { relid: c.relid, desc: Arc::new(rest), alone: true, comments: vec![] }), ..t.clone() };
-            let mut users = broken_by(cat, info, &without);
+            let mut users = broken_by(cat, info, &without, cat);
             users.retain(|u| !gone.iter().any(|g| g.1.iter().any(|x| u.same(x))));
             gone.push((Some((name, *cascade)), users));
         }
     }
     if cmds.iter().any(|c| matches!(c, AttrCmd::Alter { .. })) {
-        let mut users = broken_by(cat, info, &new);
+        let mut users = broken_by(cat, info, &new, cat);
         users.retain(|u| !gone.iter().any(|g| g.1.iter().any(|x| u.same(x))));
         gone.push((None, users));
     }

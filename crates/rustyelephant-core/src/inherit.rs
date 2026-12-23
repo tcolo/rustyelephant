@@ -6,7 +6,7 @@
 
 use crate::analyze::{SessionInfo, errpos};
 use crate::ast::*;
-use crate::catalog::{Catalog, CheckConstraint, Column, ForeignKey, Row, Table};
+use crate::catalog::{Catalog, CheckConstraint, Column, ForeignKey, Row, Table, EXPR};
 use crate::engine::{Database, ExecResult, TxnRows};
 use crate::error::{PgError, PgResult, code};
 use crate::exec::ExecCtx;
@@ -332,6 +332,7 @@ pub struct AnIndex {
     pub name: String,
     pub parent: u32,
     pub valid: bool,
+    pub more: Option<std::sync::Arc<crate::catalog::IndexMore>>,
 }
 
 pub fn indexes(t: &Table) -> Vec<AnIndex> {
@@ -339,9 +340,9 @@ pub fn indexes(t: &Table) -> Vec<AnIndex> {
         .unique
         .iter()
         .filter(|u| u.primary)
-        .map(|u| AnIndex { oid: pk_index_oid(t), columns: u.columns.clone(), unique: true, constraint: Some(true), name: u.name.clone(), parent: u.parent, valid: !t.partitioned() || t.pk_valid() })
+        .map(|u| AnIndex { oid: pk_index_oid(t), columns: u.columns.clone(), unique: true, constraint: Some(true), name: u.name.clone(), parent: u.parent, valid: !t.partitioned() || t.pk_valid(), more: None })
         .collect();
-    v.extend(t.indexes.iter().map(|i| AnIndex { oid: i.oid, columns: i.columns.clone(), unique: i.unique, constraint: i.constraint.then_some(false), name: i.name.clone(), parent: i.parent, valid: i.valid }));
+    v.extend(t.indexes.iter().map(|i| AnIndex { oid: i.oid, columns: i.columns.clone(), unique: i.unique, constraint: i.constraint.then_some(false), name: i.name.clone(), parent: i.parent, valid: i.valid, more: i.more.clone() }));
     v
 }
 
@@ -380,18 +381,25 @@ fn ensure_indexes(db: &Database, txn: &Txn, info: &SessionInfo, parent: u32, chi
     Ok(())
 }
 
+/// The expressions and the predicate, by CompareIndexInfo() (the order of the
+/// entries does not matter)
+fn same_more(a: &Option<std::sync::Arc<crate::catalog::IndexMore>>, b: &Option<std::sync::Arc<crate::catalog::IndexMore>>) -> bool {
+    let parts = |m: &Option<std::sync::Arc<crate::catalog::IndexMore>>| m.as_ref().map_or((vec![], None), |m| (m.exprs.clone(), m.pred.clone()));
+    parts(a) == parts(b)
+}
+
 /// The index of a partition for one of the partitioned table: one that is
 /// there already, or a new one; and so for the partitions below
 #[allow(clippy::too_many_arguments)]
 fn index_for_partition(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, p: &Table, i: &AnIndex, c: &Table, _name: Option<&str>) -> PgResult<()> {
     let storage = &db.storage;
-    let columns: Vec<usize> = i.columns.iter().map(|&k| c.column_index(&p.columns[k].name).expect("a partition has the columns")).collect();
+    let columns: Vec<usize> = i.columns.iter().map(|&k| if k == EXPR { EXPR } else { c.column_index(&p.columns[k].name).expect("a partition has the columns") }).collect();
     let mine = indexes(c);
     if mine.iter().any(|x| x.parent == i.oid) {
         return Ok(());
     }
     // CompareIndexInfo()
-    let fits = |x: &&AnIndex| x.parent == 0 && x.unique == i.unique && x.columns == columns && (i.constraint.is_none() || x.constraint == i.constraint) && (i.constraint.is_some() || x.constraint.is_none() || i.unique);
+    let fits = |x: &&AnIndex| x.parent == 0 && x.unique == i.unique && x.columns == columns && same_more(&x.more, &i.more) && (i.constraint.is_none() || x.constraint == i.constraint) && (i.constraint.is_some() || x.constraint.is_none() || i.unique);
     if let Some(x) = mine.iter().find(fits) {
         storage.mark_ddl(txn, c.oid)?;
         let oid = x.oid;
@@ -409,9 +417,9 @@ fn index_for_partition(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionIn
             add_unique(db, txn, info, c.oid, &tc, false, &mut vec![])
         }
         None => {
-            let names: Vec<String> = columns.iter().map(|&k| c.columns[k].name.clone()).collect();
+            let names = crate::indexing::column_names(c, &columns, i.more.as_deref());
             let name = crate::engine::choose_index_name(cat, &c.name, &names);
-            create_index_on(db, txn, info, c.oid, &name, columns, i.unique, i.oid, false).map(|_| ())
+            create_index_on(db, txn, info, c.oid, &name, columns, i.more.clone(), i.unique, i.oid, false).map(|_| ())
         }
     }
 }
@@ -482,14 +490,14 @@ fn set_valid(storage: &Storage, txn: &Txn, t: &mut Table, index: u32, valid: boo
 
 /// DefineIndex() for a table and its partitions
 #[allow(clippy::too_many_arguments)]
-pub fn create_index_on(db: &Database, txn: &Txn, info: &SessionInfo, oid: u32, name: &str, columns: Vec<usize>, unique: bool, parent: u32, only: bool) -> PgResult<u32> {
+pub fn create_index_on(db: &Database, txn: &Txn, info: &SessionInfo, oid: u32, name: &str, columns: Vec<usize>, more: Option<std::sync::Arc<crate::catalog::IndexMore>>, unique: bool, parent: u32, only: bool) -> PgResult<u32> {
     let cat = db.catalog(txn, info)?;
     let t = cat.table_by_oid(oid).expect("the table is there");
     if unique {
         check_unique_covers_key(&cat, info, t, &columns, "UNIQUE")?;
     }
     let invalid = only && t.partitioned() && cat.children.contains_key(&oid);
-    let new = crate::engine::build_index(&db.storage, txn, t, name, columns, unique, parent, !invalid)?;
+    let new = crate::engine::build_index(&db.storage, txn, (&cat, info), t, crate::catalog::Index { name: name.to_string(), oid: 0, columns, unique, constraint: false, parent, valid: !invalid, more })?;
     if t.partitioned() && !only {
         for c in cat.children.get(&oid).cloned().unwrap_or_default() {
             let cat = db.catalog(txn, info)?;
@@ -534,8 +542,8 @@ pub fn attach_index(db: &Database, txn: &Txn, cat: &Catalog, index: &str, partit
     if ct.bound.is_none() || ct.parents.first() != Some(&pt.oid) {
         return refuse(format!("Index \"{}\" is not an index on any partition of table \"{}\".", ci.name, names::bare(&pt.name)));
     }
-    let columns: Vec<Option<usize>> = pi.columns.iter().map(|&k| ct.column_index(&pt.columns[k].name)).collect();
-    if ci.unique != pi.unique || columns != ci.columns.iter().map(|c| Some(*c)).collect::<Vec<_>>() {
+    let columns: Vec<Option<usize>> = pi.columns.iter().map(|&k| if k == EXPR { Some(EXPR) } else { ct.column_index(&pt.columns[k].name) }).collect();
+    if ci.unique != pi.unique || !same_more(&ci.more, &pi.more) || columns != ci.columns.iter().map(|c| Some(*c)).collect::<Vec<_>>() {
         return Err(PgError::new("42P17", format!("cannot attach index \"{}\" as a partition of index \"{}\"", ci.name, pi.name)).with_detail("The index definitions do not match."));
     }
     if pi.constraint.is_some() && ci.constraint.is_none() {

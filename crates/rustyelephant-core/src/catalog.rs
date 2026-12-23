@@ -192,6 +192,67 @@ pub struct Index {
     pub parent: u32,
     /// a partitioned table's: all partitions have one
     pub valid: bool,
+    /// what a plain index on columns does not have
+    pub more: Option<std::sync::Arc<IndexMore>>,
+}
+
+/// In Index::columns: the next one of its expressions (indkey 0)
+pub const EXPR: usize = usize::MAX;
+
+/// The expressions, predicate and column options of an index (indexprs,
+/// indpred, indoption)
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct IndexMore {
+    pub exprs: Vec<ast::Expr>,
+    /// WHERE
+    pub pred: Option<ast::Expr>,
+    /// of each column
+    pub options: Vec<IndexOption>,
+}
+
+/// What is not the default of an index's column. The entries are ordered
+/// ascending, by the bytes of a text, all the same: nothing relies on their
+/// order
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct IndexOption {
+    pub desc: bool,
+    pub nulls_first: bool,
+    /// "C" or "POSIX"
+    pub collation: Option<String>,
+    /// one of the ..._pattern_ops
+    pub opclass: Option<String>,
+}
+
+impl IndexMore {
+    /// None if there is nothing in it
+    pub fn settled(self) -> Option<std::sync::Arc<IndexMore>> {
+        let some = !self.exprs.is_empty() || self.pred.is_some() || self.options.iter().any(|o| *o != IndexOption::default());
+        some.then(|| std::sync::Arc::new(self))
+    }
+
+    pub fn each_expr(&self) -> impl Iterator<Item = &ast::Expr> {
+        self.exprs.iter().chain(&self.pred)
+    }
+
+    pub fn each_expr_mut(&mut self) -> impl Iterator<Item = &mut ast::Expr> {
+        self.exprs.iter_mut().chain(&mut self.pred)
+    }
+}
+
+impl Index {
+    /// Neither expressions nor a predicate
+    pub fn plain(&self) -> bool {
+        self.more.as_ref().is_none_or(|m| m.exprs.is_empty() && m.pred.is_none() && m.options.iter().all(|o| o.collation.is_none()))
+    }
+
+    pub fn exprs(&self) -> impl Iterator<Item = &ast::Expr> {
+        self.more.iter().flat_map(|m| m.each_expr())
+    }
+
+    /// Does it have a column, also in an expression?
+    pub fn uses(&self, t: &Table, column: usize) -> bool {
+        self.columns.contains(&column) || self.exprs().any(|e| crate::ri::check_columns(t, e).contains(&t.columns[column].name))
+    }
 }
 
 /// Table metadata (pg_class + pg_attribute + pg_constraint + pg_index).
@@ -277,7 +338,7 @@ impl Table {
     /// The columns of the unique keys: changing them is what FOR KEY SHARE
     /// stops (HeapDetermineColumnsInfo's key_attrs)
     pub fn key_columns(&self) -> Vec<usize> {
-        let mut v: Vec<usize> = self.unique.iter().flat_map(|u| u.columns.clone()).chain(self.indexes.iter().filter(|i| i.unique).flat_map(|i| i.columns.clone())).collect();
+        let mut v: Vec<usize> = self.unique.iter().flat_map(|u| u.columns.clone()).chain(self.indexes.iter().filter(|i| i.unique && i.plain()).flat_map(|i| i.columns.clone())).collect();
         v.sort();
         v.dedup();
         v
@@ -354,6 +415,8 @@ pub struct Catalog {
     pub children: BTreeMap<u32, Vec<u32>>,
     /// the bounds of partitioned tables, as they are asked for
     pub bounds: crate::partition::Bounds,
+    /// the expressions of indexes, as they are asked for
+    pub index_rules: crate::indexing::Rules,
 }
 
 /// Definitions by name. The catalog is read again after each DDL statement:

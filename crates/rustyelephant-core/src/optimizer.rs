@@ -173,7 +173,7 @@ pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
             let qual = order_quals(qual, !matches!(*input, Plan::Agg { .. }));
             if let Plan::SeqScan { table, rel } = &*input {
                 if let Some(t) = cat.scanned(table) {
-                    if let Some(ch) = best_index(t, &qual, 0) {
+                    if let Some(ch) = best_index(cat, t, &qual, 0) {
                         return Plan::Filter { input: Box::new(Plan::IndexScan { table: table.clone(), index: ch.index, ranges: ch.ranges, rel: rel.clone() }), qual };
                     }
                 }
@@ -244,7 +244,7 @@ fn filter_append(a: Append, qual: BExpr, cat: &Catalog, s: &Settings) -> Plan {
 
 /// eval_const_expressions(), as far as pruning needs it: a cast of a
 /// constant
-fn constant(e: &BExpr) -> BExpr {
+pub(crate) fn constant(e: &BExpr) -> BExpr {
     // casts whose result does not depend on settings
     fn plain(t: &DataType) -> bool {
         match t {
@@ -789,7 +789,7 @@ pub fn pk_name(t: &Table) -> String {
     t.unique.iter().find(|u| u.primary).map(|u| u.name.clone()).unwrap_or_default()
 }
 
-fn conjuncts(e: &BExpr) -> Vec<&BExpr> {
+pub(crate) fn conjuncts(e: &BExpr) -> Vec<&BExpr> {
     match e {
         BExpr::And(a, b) => {
             let mut v = conjuncts(a);
@@ -828,30 +828,43 @@ fn is_const(e: &BExpr) -> bool {
     }
 }
 
-/// A column reference usable as an index key: the column itself, or a cast
-/// that preserves btree ordering (integer widening, varchar -> text).
-pub fn key_column(e: &BExpr) -> Option<usize> {
+/// Is it a cast that preserves btree ordering (integer widening, varchar ->
+/// text)?
+pub(crate) fn keeps_order(from: &DataType, to: &DataType) -> bool {
+    (from.is_integer() && to.is_integer()) || (matches!(from, DataType::Text | DataType::Varchar(_)) && matches!(to, DataType::Text | DataType::Varchar(_)))
+}
+
+/// An operand usable as an index key, without the casts around it that keep
+/// the order
+pub fn key_core(e: &BExpr) -> &BExpr {
     match e {
+        BExpr::Cast { expr, from, to, .. } if keeps_order(from, to) => key_core(expr),
+        e => e,
+    }
+}
+
+/// match_index_to_operand()
+pub fn is_key(e: &BExpr, key: &BExpr) -> bool {
+    key_core(e) == key_core(key)
+}
+
+/// The column that it is, but for such casts
+pub fn key_column(e: &BExpr) -> Option<usize> {
+    match key_core(e) {
         BExpr::Column(i) => Some(*i),
-        BExpr::Cast { expr, from, to, .. } => {
-            let ok = (from.is_integer() && to.is_integer())
-                || (matches!(from, DataType::Text | DataType::Varchar(_)) && matches!(to, DataType::Text | DataType::Varchar(_)));
-            if ok { key_column(expr) } else { None }
-        }
         _ => None,
     }
 }
 
-/// (column, op, constant), with the operator flipped when the column is on the right.
-pub fn column_condition(c: &BExpr) -> Option<(usize, CmpOp, &BExpr)> {
-    let BExpr::Cmp { op, left, right } = c else { return None };
-    if let Some(col) = key_column(left) {
-        if is_const(right) {
-            return Some((col, *op, right));
-        }
-    }
-    if let Some(col) = key_column(right) {
-        if is_const(left) {
+const TRUE: BExpr = BExpr::Const(Datum::Bool(true));
+const FALSE: BExpr = BExpr::Const(Datum::Bool(false));
+
+/// match_clause_to_indexcol(): "key op constant" as (op, constant, is the
+/// key on the left), with the operator flipped if it is on the right
+pub fn key_condition<'a>(c: &'a BExpr, key: &BExpr) -> Option<(CmpOp, &'a BExpr, bool)> {
+    match c {
+        BExpr::Cmp { op, left, right } if is_key(left, key) && is_const(right) => Some((*op, right, true)),
+        BExpr::Cmp { op, left, right } if is_key(right, key) && is_const(left) => {
             let flipped = match op {
                 CmpOp::Lt => CmpOp::Gt,
                 CmpOp::Le => CmpOp::Ge,
@@ -859,10 +872,13 @@ pub fn column_condition(c: &BExpr) -> Option<(usize, CmpOp, &BExpr)> {
                 CmpOp::Ge => CmpOp::Le,
                 o => *o,
             };
-            return Some((col, flipped, left));
+            Some((flipped, left, false))
         }
+        // match_boolean_index_clause()
+        c if is_key(c, key) => Some((CmpOp::Eq, &TRUE, true)),
+        BExpr::Not(x) if is_key(x, key) => Some((CmpOp::Eq, &FALSE, true)),
+        _ => None,
     }
-    None
 }
 
 /// An index the planner chose, with the key ranges to visit.
@@ -872,14 +888,44 @@ pub struct IndexChoice {
     pub ranges: Vec<KeyRangeExpr>,
 }
 
-/// Indexes of a table as (name, key columns, unique); the primary key first.
-fn candidate_indexes(t: &Table) -> Vec<(String, Vec<usize>, bool)> {
-    let mut v = Vec::new();
-    if let Some(pk) = t.pk_columns() {
-        v.push((pk_name(t), pk.to_vec(), true));
+/// An index that a query could use
+struct Candidate {
+    name: String,
+    /// over the row of the table
+    keys: Vec<BExpr>,
+    unique: bool,
+    partial: bool,
+}
+
+/// The keys of an index of a table, and the parts of its predicate
+pub fn index_keys(cat: &Catalog, t: &Table, index: &str) -> (Vec<BExpr>, Vec<BExpr>) {
+    match t.indexes.iter().find(|i| i.name == index) {
+        Some(i) if i.plain() => (i.columns.iter().map(|&c| BExpr::Column(c)).collect(), vec![]),
+        Some(i) => cat.index_rules.get(cat, t, i).map(|r| (r.planned.clone(), r.implied.clone())).unwrap_or_default(),
+        None => (t.pk_columns().unwrap_or(&[]).iter().map(|&c| BExpr::Column(c)).collect(), vec![]),
     }
+}
+
+/// The indexes of a table whose columns start at `offset`: the primary key
+/// first, and partial ones only if the conditions imply their predicates
+/// (check_index_predicates())
+fn candidate_indexes(cat: &Catalog, t: &Table, conds: &[&BExpr], offset: usize) -> Vec<Candidate> {
+    let mut v = Vec::new();
+    let columns = |c: &[usize]| c.iter().map(|&c| BExpr::Column(offset + c)).collect();
+    if let Some(pk) = t.pk_columns() {
+        v.push(Candidate { name: pk_name(t), keys: columns(pk), unique: true, partial: false });
+    }
+    let shift = |e: &BExpr| if offset == 0 { e.clone() } else { e.map_columns(&|i| i + offset) };
     for i in &t.indexes {
-        v.push((i.name.clone(), i.columns.clone(), i.unique));
+        if i.plain() {
+            v.push(Candidate { name: i.name.clone(), keys: columns(&i.columns), unique: i.unique, partial: false });
+            continue;
+        }
+        let Ok(r) = cat.index_rules.get(cat, t, i) else { continue };
+        if !crate::predtest::implied_by(&r.implied.iter().map(&shift).collect::<Vec<_>>(), conds) {
+            continue;
+        }
+        v.push(Candidate { name: i.name.clone(), keys: r.planned.iter().map(&shift).collect(), unique: i.unique, partial: !r.implied.is_empty() });
     }
     v
 }
@@ -887,33 +933,31 @@ fn candidate_indexes(t: &Table) -> Vec<(String, Vec<usize>, bool)> {
 /// The best index for `qual` on table `t` (columns at `offset` in the row):
 /// most leading equalities, then a range or IN list; a unique index fully
 /// matched by equalities wins; the primary key wins ties (no extra lookup).
-pub fn best_index(t: &Table, qual: &BExpr, offset: usize) -> Option<IndexChoice> {
+/// A partial index can be read as a whole.
+pub fn best_index(cat: &Catalog, t: &Table, qual: &BExpr, offset: usize) -> Option<IndexChoice> {
     let conds = conjuncts(qual);
-    let mut best: Option<((usize, usize, bool, bool), IndexChoice)> = None;
-    for (pos, (name, cols, unique)) in candidate_indexes(t).into_iter().enumerate() {
-        let Some((ranges, eq, bounded)) = ranges_for_columns(&cols, &conds, offset) else { continue };
-        let full_unique = unique && eq == cols.len();
-        let score = (full_unique as usize, eq, bounded, pos == 0 && t.pk_columns().is_some());
+    let mut best: Option<((usize, usize, bool, bool, bool), IndexChoice)> = None;
+    for (pos, c) in candidate_indexes(cat, t, &conds, offset).into_iter().enumerate() {
+        let (ranges, eq, bounded) = match ranges_for_keys(&c.keys, &conds) {
+            Some(r) => r,
+            None if c.partial => (vec![KeyRangeExpr { prefix: vec![], lower: None, upper: None }], 0, false),
+            None => continue,
+        };
+        let full_unique = c.unique && eq == c.keys.len();
+        let score = (full_unique as usize, eq, bounded, c.partial, pos == 0 && t.pk_columns().is_some());
         if best.as_ref().is_none_or(|(b, _)| score > *b) {
-            best = Some((score, IndexChoice { index: name, ranges }));
+            best = Some((score, IndexChoice { index: c.name, ranges }));
         }
     }
     best.map(|(_, c)| c)
 }
 
-/// Kept for callers that only care about the primary key.
-pub fn index_ranges(t: &Table, qual: &BExpr, offset: usize) -> Option<Vec<KeyRangeExpr>> {
-    let pk = t.pk_columns()?;
-    ranges_for_columns(pk, &conjuncts(qual), offset).map(|(r, _, _)| r)
-}
-
-/// Ranges on an index over `cols`: (ranges, leading equalities, has range/IN).
-fn ranges_for_columns(cols: &[usize], conds: &[&BExpr], offset: usize) -> Option<(Vec<KeyRangeExpr>, usize, bool)> {
-    let at = |k: usize| offset + cols[k];
+/// Ranges on an index over `keys`: (ranges, leading equalities, has range/IN).
+fn ranges_for_keys(cols: &[BExpr], conds: &[&BExpr]) -> Option<(Vec<KeyRangeExpr>, usize, bool)> {
     let mut prefix = Vec::new();
-    for k in 0..cols.len() {
-        let eq = conds.iter().find_map(|c| match column_condition(c) {
-            Some((col, CmpOp::Eq, v)) if col == at(k) => Some(v.clone()),
+    for key in cols {
+        let eq = conds.iter().find_map(|c| match key_condition(c, key) {
+            Some((CmpOp::Eq, v, _)) => Some(v.clone()),
             _ => None,
         });
         match eq {
@@ -923,10 +967,10 @@ fn ranges_for_columns(cols: &[usize], conds: &[&BExpr], offset: usize) -> Option
     }
     let eqs = prefix.len();
     if eqs < cols.len() {
-        let next = at(eqs);
+        let next = &cols[eqs];
         // IN (constants) on the next key column: one range per value
         if let Some(list) = conds.iter().find_map(|c| match c {
-            BExpr::InList { expr, list, negated: false } if key_column(expr) == Some(next) && list.iter().all(is_const) => Some(list),
+            BExpr::InList { expr, list, negated: false } if is_key(expr, next) && list.iter().all(is_const) => Some(list),
             _ => None,
         }) {
             if list.len() <= 1000 {
@@ -944,10 +988,7 @@ fn ranges_for_columns(cols: &[usize], conds: &[&BExpr], offset: usize) -> Option
         let mut lower = None;
         let mut upper = None;
         for c in conds {
-            if let Some((col, op, v)) = column_condition(c) {
-                if col != next {
-                    continue;
-                }
+            if let Some((op, v, _)) = key_condition(c, next) {
                 match op {
                     CmpOp::Gt if lower.is_none() => lower = Some((v.clone(), false)),
                     CmpOp::Ge if lower.is_none() => lower = Some((v.clone(), true)),
@@ -976,16 +1017,15 @@ fn index_join(p: Plan, cat: &Catalog) -> Plan {
         if let Some(t) = cat.scanned(table) {
             let conds = conjuncts(q);
             let mut best: Option<((bool, usize, bool), String, Vec<BExpr>)> = None;
-            for (pos, (name, cols, unique)) in candidate_indexes(t).into_iter().enumerate() {
+            for (pos, Candidate { name, keys: cols, unique, .. }) in candidate_indexes(cat, t, &conds, left_width).into_iter().enumerate() {
                 let mut keys = Vec::new();
-                for &c in &cols {
-                    let target = left_width + c;
+                for target in &cols {
                     let found = conds.iter().find_map(|cond| {
                         let BExpr::Cmp { op: CmpOp::Eq, left: a, right: b } = cond else { return None };
                         let outer_side = |x: &BExpr| refs_only_left(x, left_width);
-                        if key_column(b) == Some(target) && outer_side(a) {
+                        if is_key(b, target) && outer_side(a) {
                             Some((**a).clone())
-                        } else if key_column(a) == Some(target) && outer_side(b) {
+                        } else if is_key(a, target) && outer_side(b) {
                             Some((**b).clone())
                         } else {
                             None
@@ -1008,8 +1048,8 @@ fn index_join(p: Plan, cat: &Catalog) -> Plan {
                 return Plan::IndexNestLoop { join, left, table: table.clone(), index, keys: vec![keys], qual, left_width, right_width, rel: rel.clone() };
             }
             // a = outer.x OR a = outer.y OR ...: a lookup for each
-            for (index, cols, _) in candidate_indexes(t) {
-                let target = left_width + cols[0];
+            for Candidate { name: index, keys: cols, .. } in candidate_indexes(cat, t, &conds, left_width) {
+                let target = &cols[0];
                 let keys = conds.iter().find_map(|c| {
                     let arms = disjuncts(c);
                     if arms.len() < 2 {
@@ -1019,9 +1059,9 @@ fn index_join(p: Plan, cat: &Catalog) -> Plan {
                         .map(|arm| {
                             conjuncts(arm).into_iter().find_map(|c| {
                                 let BExpr::Cmp { op: CmpOp::Eq, left: a, right: b } = c else { return None };
-                                if key_column(b) == Some(target) && refs_only_left(a, left_width) {
+                                if is_key(b, target) && refs_only_left(a, left_width) {
                                     Some(vec![(**a).clone()])
-                                } else if key_column(a) == Some(target) && refs_only_left(b, left_width) {
+                                } else if is_key(a, target) && refs_only_left(b, left_width) {
                                     Some(vec![(**b).clone()])
                                 } else {
                                     None

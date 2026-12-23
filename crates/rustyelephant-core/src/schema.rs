@@ -229,6 +229,8 @@ pub enum Object {
     /// a table's default or constraint that depends on a type
     Default(String, String),
     Constraint(String, String),
+    /// a table's index with an expression that uses a type or function
+    Index(String, String),
     /// a constraint, default or trigger: its description and its table
     Part(String, Option<String>),
 }
@@ -259,6 +261,7 @@ impl Found<'_> {
             Object::Attribute(o, c) => format!("column {} of composite type {}", crate::pgcat::quote_identifier(c), crate::pgcat::format_type_be(*o)),
             Object::Default(t, c) => format!("default value for column {} of table {}", crate::pgcat::quote_identifier(c), names::shown(t)),
             Object::Constraint(t, c) => format!("constraint {} on table {}", crate::pgcat::quote_identifier(c), names::shown(t)),
+            Object::Index(t, i) => format!("index {}", names::shown(&names::beside(t, i))),
             Object::Part(d, _) => d.clone(),
         }
     }
@@ -280,7 +283,11 @@ impl Found<'_> {
                     v.push((t.oid, Object::Default(t.name.clone(), c.name.clone())));
                 }
             }
-            v.extend(t.checks.iter().filter(|c| in_expr(&c.expr)).map(|c| (t.oid, Object::Constraint(t.name.clone(), c.name.clone()))));
+            // (what goes with a column that is in the list is not)
+            let own = |e: &Expr| in_expr(e) && !crate::ri::check_columns(t, e).iter().any(|n| t.columns.iter().any(|c| c.name == *n && uses(&c.ty)));
+            let goes = |i: &crate::catalog::Index| (0..t.columns.len()).any(|c| uses(&t.columns[c].ty) && i.uses(t, c));
+            v.extend(t.checks.iter().filter(|c| own(&c.expr)).map(|c| (t.oid, Object::Constraint(t.name.clone(), c.name.clone()))));
+            v.extend(t.indexes.iter().filter(|i| i.exprs().any(in_expr) && !goes(i)).map(|i| (i.oid, Object::Index(t.name.clone(), i.name.clone()))));
         }
         for w in cat.views.values() {
             if w.query_sql.contains(&token) || w.columns.iter().any(|c| uses(&c.1)) && w.oid != crate::pgtype::relation_of(oid).unwrap_or(0) {
@@ -349,6 +356,7 @@ impl Found<'_> {
                         Dependent::View(n) => (cat.views[&n].oid, Object::View(n)),
                         Dependent::Function(f) => (f.oid, Object::Function(f.oid)),
                         Dependent::Relation(t) => (cat.tables.get(&t).map_or(0, |t| t.oid), Object::Table(t)),
+                        Dependent::Index(t, i) => (cat.tables.get(&t).and_then(|t| t.indexes.iter().find(|x| x.name == i)).map_or(0, |i| i.oid), Object::Index(t, i)),
                         Dependent::Table(d, t) => (cat.tables.get(&t).map_or(0, |t| t.oid), Object::Part(d, Some(t))),
                         Dependent::Trigger(d, oid) => {
                             let rel = cat.triggers.iter().find(|(_, l)| l.iter().any(|t| t.oid == oid)).and_then(|(r, _)| crate::trigger::relation(cat, *r));
@@ -357,7 +365,7 @@ impl Found<'_> {
                     });
                 }
             }
-            Object::Part(..) | Object::Attribute(..) | Object::Default(..) | Object::Constraint(..) => {}
+            Object::Index(..) | Object::Part(..) | Object::Attribute(..) | Object::Default(..) | Object::Constraint(..) => {}
         }
         if let Object::Table(k) | Object::View(k) = o
             && let Some(rel) = cat.tables.get(k).map(|t| t.oid).or_else(|| cat.views.get(k).map(|v| v.oid))
@@ -424,7 +432,7 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
     let goes = |o: &Object| match o {
         // a partition goes with its table
         Object::Table(t) => cat.tables.get(t).filter(|t| t.bound.is_some()).and_then(|t| cat.table_by_oid(*t.parents.first()?)).is_some_and(|p| found.seen.contains(&Object::Table(p.name.clone()))),
-        Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Part(_, Some(t)) => found.seen.contains(&Object::Table(t.clone())),
+        Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Index(t, _) | Object::Part(_, Some(t)) => found.seen.contains(&Object::Table(t.clone())),
         Object::Attribute(t, _) => found.seen.contains(&Object::Type(*t)),
         _ => false,
     };
@@ -461,6 +469,7 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
             Object::Column(t, c) if cat.tables.contains_key(t) => table(t, AlterAction::DropColumn { name: c.clone(), if_exists, cascade }),
             Object::Default(t, c) if cat.tables.contains_key(t) => table(t, AlterAction::SetDefault { column: c.clone(), default: None }),
             Object::Constraint(t, c) if cat.tables.contains_key(t) => table(t, AlterAction::DropConstraint { name: c.clone(), if_exists, cascade }),
+            Object::Index(t, i) if cat.tables.get(t).is_some_and(|t| t.indexes.iter().any(|x| x.name == *i)) => Statement::DropIndex { names: vec![names::beside(t, i)], if_exists },
             Object::Attribute(t, c) => {
                 if let Some(ty) = cat.types.get(*t) {
                     let name = crate::ast::TypeName { name: crate::pgtype::token(ty.oid), typmod: None, scale: None, loc: crate::ast::Loc::NONE };
@@ -519,7 +528,7 @@ pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, list: &
     let goes = |o: &Object| match o {
         // a partition goes with its table
         Object::Table(t) => cat.tables.get(t).filter(|t| t.bound.is_some()).and_then(|t| cat.table_by_oid(*t.parents.first()?)).is_some_and(|p| found.seen.contains(&Object::Table(p.name.clone()))),
-        Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Part(_, Some(t)) => table_goes(t),
+        Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Index(t, _) | Object::Part(_, Some(t)) => table_goes(t),
         Object::Attribute(t, _) => found.seen.contains(&Object::Type(*t)),
         _ => false,
     };
@@ -647,6 +656,9 @@ impl Renames {
             for c in &mut t.checks {
                 changed |= self.expr(&mut c.expr);
             }
+            for m in t.indexes.iter_mut().filter_map(|i| i.more.as_mut()) {
+                changed |= std::sync::Arc::make_mut(m).each_expr_mut().map(|e| self.expr(e)).fold(false, |a, b| a | b);
+            }
             if changed {
                 storage.mark_ddl(txn, t.oid)?;
                 crate::sequence::migrate_legacy(storage, &mut t);
@@ -724,7 +736,7 @@ impl Renames {
 }
 
 /// Write the rows of a table and its indexes in place of the old ones
-fn rewrite_table(storage: &Storage, txn: &Txn, old: &Table, t: &Table) -> PgResult<()> {
+pub(crate) fn rewrite_table(storage: &Storage, txn: &Txn, old: &Table, t: &Table) -> PgResult<()> {
     let delete = |k: String| storage.write(txn, CATALOG_TREE, vec![Datum::Text(k)], WriteMode::Delete, None);
     delete(old.name.clone())?;
     for i in &old.indexes {

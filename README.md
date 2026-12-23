@@ -77,6 +77,7 @@ Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
 | `rustyelephant-core::acl`, `roles`, `aclcat`, `scram` | `catalog/aclchk.c`, `utils/adt/acl.c`, `commands/user.c`, `catalog/pg_shdepend.c`, `common/scram-common.c`, `libpq/auth-scram.c`, `libpq/crypt.c` |
 | `rustyelephant-core::inherit`, `partition`, `partprune`, `family`, `like` | the inheritance and partition parts of `commands/tablecmds.c` and `indexcmds.c`, `partitioning/partbounds.c`, `utils/cache/partcache.c`, `partitioning/partprune.c`, `executor/execPartition.c`, LIKE in `parser/parse_utilcmd.c` |
 | `rustyelephant-core::generated` | generated columns: `catalog/heap.c` cookDefault, `nodeModifyTable.c` ExecComputeStoredGenerated, `prepjointree.c` expand_virtual_generated_columns |
+| `rustyelephant-core::indexing`, `predtest` | expression and partial indexes: `commands/indexcmds.c` ComputeIndexAttrs and CheckPredicate, `catalog/index.c` FormIndexDatum; `optimizer/util/predtest.c` |
 | `rustyelephant-core::pgcat` | built-in catalog contents generated from PostgreSQL 19.0's `src/include/catalog/*.dat` (`tools/gen_catalog.py`), and ports of the code that consults them: `pgcat::parse_coerce` ← `parser/parse_coerce.c`, `pgcat::parse_oper` ← `parser/parse_oper.c`, `pgcat::parse_func` ← `parser/parse_func.c`, `pgcat::namespace` ← `catalog/namespace.c` |
 | `rustyelephant-core::catalog` | system catalog metadata (stored in the catalog tree) |
 | `rustyelephant-core::syscat` | `pg_catalog` / `information_schema` relations, `utils/adt/regproc.c`, `format_type.c`, `arrayfuncs.c` |
@@ -140,6 +141,24 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **Catalogs:** `attgenerated`, `pg_attrdef`, `information_schema.columns` and `column_column_usage`, psql's `\d`, pg_dump.
 
 Different from PostgreSQL: when several generated columns depend on one that is dropped, messages list them in the order of the table, not by age.
+
+## Indexes on expressions and partial indexes
+
+`CREATE [UNIQUE] INDEX ... ON t (lower(name), (a + b) DESC) WHERE active`
+
+- **What is checked:** expressions and predicates have to be immutable, and cannot have subqueries, aggregates, window or set-returning functions, system columns or virtual generated columns. The errors are PostgreSQL's.
+- **Unique ones** apply to the values of the expressions, and only to the rows that the predicate is true for. A row can come into a partial index or leave it by an UPDATE, and concurrent writers wait for each other as with other unique keys.
+- **Queries** use an index when a condition is on its expression as written in the index (`lower(name) = 'x'`), and a partial one when the conditions imply its predicate. The proof is a port of predtest.c: `a > 10` implies `a > 5`, `a = 3` implies `a IN (1, 2, 3)` and `a IS NOT NULL`. A partial index can also be read as a whole.
+- **ON CONFLICT** finds them by `(lower(name))` and by `(id) WHERE active`.
+- **Options of the columns:** ASC, DESC, NULLS FIRST and LAST, `COLLATE "C"` and the `..._pattern_ops` classes are kept, shown and dumped. The entries are always in ascending order by bytes, which no plan relies on; `LIKE 'x%'` does not use an index.
+- **Changes around them:** a renamed column, function or type is followed; dropping a column drops the indexes that use it; `ALTER COLUMN ... TYPE` builds them again; a function they call can only be dropped with CASCADE.
+- **Partitioned tables**, `LIKE ... INCLUDING INDEXES`, `pg_get_indexdef()`, `pg_index`, psql's `\d` and pg_dump know them.
+
+Constants are fixed when the index is made: `at > '2024-01-01'` means the moment that it was in the session's time zone then.
+
+A function in an index can be called more often for a row than PostgreSQL calls it, which only shows if it has side effects (it has to be immutable).
+
+Not yet: INCLUDE, `WITH (...)`, NULLS NOT DISTINCT, REINDEX, other access methods than btree, and the choice between a partial index and a sequential scan by cost. A partial index is not used for a condition with a parameter (`a > $1`).
 
 ## json and jsonb
 
@@ -211,7 +230,7 @@ A whole row (`RETURNING old`) in which every column is NULL is shown as NULL, no
 
 ## Types: enums, domains and rows
 
-- **Enums:** `CREATE TYPE ... AS ENUM`, `ALTER TYPE ... ADD VALUE [IF NOT EXISTS] [BEFORE | AFTER]` and `RENAME VALUE`. They sort and compare in the order of their labels, in indexes too, and work with min, max, `enum_first`, `enum_last` and `enum_range`. A label added in a transaction cannot be used before it is committed, as in PostgreSQL.
+- **Enums:** `CREATE TYPE ... AS ENUM`, `ALTER TYPE ... ADD VALUE [IF NOT EXISTS] [BEFORE | AFTER]` and `RENAME VALUE`. They sort and compare in the order of their labels, in indexes too, and work with min, max, `enum_first`, `enum_last` and `enum_range`. A label added in a transaction cannot be used before it is committed, as in PostgreSQL. A renamed label is followed in defaults, constraints, generated columns and indexes; `RENAME VALUE` refuses if a view, a domain or the bound of a partition uses the label.
 - **Domains:** `CREATE DOMAIN` with `DEFAULT`, `NOT NULL` and any number of `CHECK` constraints, over built-in types, arrays, enums, composite types and other domains. `ALTER DOMAIN` adds (also `NOT VALID`), validates, renames and drops constraints and checks the rows that exist. The constraints hold wherever a value gets the type: columns, casts, parameters, function arguments and results, PL/pgSQL variables, elements of arrays, fields of rows, COPY.
 - **Composite types:** `CREATE TYPE ... AS (...)`, and the row type of every table and view. They can be columns, array elements, arguments, results and variables. `(c).field`, `(c).*`, `a[1].field`, `UPDATE t SET c.field = 1, a[2].field = 2`, `INSERT INTO t (c.field)`, `INSERT ... VALUES (row.*)`, `f(t)` and `t.f` for a function of a table's rows. Comparison, sorting, grouping and unique indexes on rows.
 - **`ALTER TYPE ... ADD / DROP / ALTER / RENAME ATTRIBUTE`:** stored values follow, wherever they are inside other values. The same goes for adding and dropping columns of a table whose rows are stored in another one.
@@ -409,13 +428,12 @@ Different from PostgreSQL:
 ## INSERT ... ON CONFLICT
 
 - **Actions:** `DO NOTHING`, `DO UPDATE SET ... [WHERE ...]` and PostgreSQL 19's `DO SELECT [WHERE ...]`, all with RETURNING. `excluded` is the row proposed for insertion; `INSERT INTO t AS alias` names the target.
-- **Which index:** `ON CONFLICT (columns)` finds the unique indexes on exactly these columns, `ON CONSTRAINT name` a primary key or unique constraint, and DO NOTHING without a target takes any unique index. Other unique indexes still raise their errors.
+- **Which index:** `ON CONFLICT (columns or expressions) [WHERE predicate]` finds the unique indexes on exactly these, `ON CONSTRAINT name` a primary key or unique constraint, and DO NOTHING without a target takes any unique index. Other unique indexes still raise their errors.
 - **Semantics:** NOT NULL and CHECK constraints come before the conflict, defaults (sequences too) are drawn for every row, a second hit on the same row is error 21000, and foreign keys follow what was done to each row. Subqueries see the table as it was before the statement.
 - **Concurrency:** a statement waits for a running transaction that holds its key, then acts on the outcome. Concurrent upserts of the same row lose no update. At repeatable read, a conflict with a row that the snapshot does not see is error 40001.
 - **Views:** through updatable views, with `excluded` in the view's columns. An existing row has to be visible through the view.
 - **EXPLAIN:** Conflict Resolution, Conflict Arbiter Indexes and Conflict Filter.
 - **`DO SELECT FOR UPDATE / NO KEY UPDATE / SHARE / KEY SHARE`** locks the existing row.
-- **Not yet:** anything that needs expression or partial indexes.
 
 ## Transaction isolation
 
@@ -588,6 +606,7 @@ python3 tests/driver/function_check.py 5433 5440   # functions: extended protoco
 python3 tests/driver/plpgsql_check.py 5433 5440   # PL/pgSQL: notices and error fields, sessions with exception blocks, cancelling loops
 python3 tests/driver/modifying_with_check.py 5433 5440   # INSERT, UPDATE and DELETE in WITH: extended protocol, and a queue emptied by six sessions
 python3 tests/driver/read_committed_check.py 5433 5440   # READ COMMITTED blocks under concurrency, stress runs included
+python3 tests/driver/index_check.py 5433 5440     # expression and partial indexes under concurrency
 python3 tests/driver/upsert_check.py 5433 5440    # ON CONFLICT under concurrency, and a stress run
 python3 tests/driver/fk_race_check.py 5433 5440   # foreign keys under concurrency, and a stress run
 python3 tests/driver/role_check.py target/release/rustyelephant-server   # logging in with passwords, pg_hba.conf, GRANTs at the same time, kill -9
@@ -656,7 +675,9 @@ exceptions and transaction status. The reflection check (29 cases) covers psycop
 catalog queries, and SQLAlchemy 2's inspector (tables, columns with
 defaults, primary keys, indexes, unique constraints) plus an ORM round trip. The copy check runs psycopg's COPY API (write_row, raw writes,
 reading rows, a failed COPY, COPY inside a rolled-back transaction).
-`generated_columns.sql` covers generated columns in every statement that reads
+`index_expressions.sql` covers expression and partial indexes: definitions,
+errors, unique keys, ON CONFLICT, ALTER TABLE, dependencies, partitions and
+plans. `generated_columns.sql` covers generated columns in every statement that reads
 or writes them. The inheritance and partition suites (`inherit_basic.sql`, `partition_basic.sql`,
 `partition_dml.sql`, `partition_ddl.sql`, `create_table_like.sql`) cover the
 sections above; the partition check runs scenarios between sessions on both

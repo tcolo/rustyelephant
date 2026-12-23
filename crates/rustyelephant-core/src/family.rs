@@ -234,7 +234,7 @@ impl<'c> Family<'c> {
         // rows leave their old places first
         for (i, c) in changes.iter().enumerate() {
             if let Change::Moved { leaf, key, old, .. } = c {
-                let gone = engine::write_removal(self.storage, self.txn, leaf.t, vec![(key.clone(), old.clone())], WriteMode::Move, &mut vec![])?;
+                let gone = engine::write_removal(self.storage, self.txn, (self.cat, self.info), leaf.t, vec![(key.clone(), old.clone())], WriteMode::Move, &mut vec![])?;
                 written[i] = !gone.is_empty();
             }
         }
@@ -256,7 +256,7 @@ impl<'c> Family<'c> {
                 })
                 .collect();
             let mut w = Vec::new();
-            engine::write_update(self.storage, self.txn, leaf.t, &triples, &mut w)?;
+            engine::write_update(self.storage, self.txn, (self.cat, self.info), leaf.t, &triples, &mut w)?;
             for (&i, w) in list.iter().zip(w) {
                 written[i] = w;
             }
@@ -266,7 +266,7 @@ impl<'c> Family<'c> {
                 Change::None => {}
                 Change::Here { leaf, old, new, .. } => done.add(leaf.t.oid, Event::Update(old.clone(), new.clone())),
                 Change::Moved { leaf, old, to, new, .. } => {
-                    engine::write_insert(self.storage, self.txn, to.t, std::slice::from_ref(new))?;
+                    engine::write_insert(self.storage, self.txn, (self.cat, self.info), to.t, std::slice::from_ref(new))?;
                     done.add(leaf.t.oid, Event::Moved(old.clone()));
                     done.add(to.t.oid, Event::Insert(new.clone()));
                     done.moved.push((leaf.to_root(old), to.to_root(new)));

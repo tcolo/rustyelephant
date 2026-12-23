@@ -169,7 +169,7 @@ fn fkey_target(cat: &Catalog, f: &crate::catalog::ForeignKey) -> Option<(u32, Ve
     let p = cat.tables.get(&f.ref_table)?;
     let cols: Vec<usize> = f.ref_columns.iter().map(|n| p.column_index(n)).collect::<Option<Vec<_>>>()?;
     let set: std::collections::BTreeSet<usize> = cols.iter().copied().collect();
-    let index = table_indexes(p).into_iter().find(|ix| ix.unique && ix.columns.iter().copied().collect::<std::collections::BTreeSet<_>>() == set).map(|ix| ix.oid).unwrap_or(0);
+    let index = table_indexes(p).into_iter().find(|ix| ix.unique && ix.more.as_ref().is_none_or(|m| m.pred.is_none()) && ix.columns.iter().copied().collect::<std::collections::BTreeSet<_>>() == set).map(|ix| ix.oid).unwrap_or(0);
     Some((p.oid, cols.iter().map(|&c| c as i64 + 1).collect(), index))
 }
 
@@ -251,6 +251,7 @@ pub struct IndexInfo {
     pub primary: bool,
     /// see UniqueConstraint::parent
     pub parent: u32,
+    pub more: Option<std::sync::Arc<crate::catalog::IndexMore>>,
     /// backing a constraint: (constraint oid, contype)
     pub constraint: Option<(u32, char)>,
 }
@@ -278,6 +279,7 @@ pub fn table_indexes(t: &Table) -> Vec<IndexInfo> {
             unique: true,
             primary: true,
             parent: pk.parent,
+            more: None,
             constraint: Some((constraint_oid(oid), 'p')),
         });
     }
@@ -289,6 +291,7 @@ pub fn table_indexes(t: &Table) -> Vec<IndexInfo> {
             unique: i.unique,
             primary: false,
             parent: i.parent,
+            more: i.more.clone(),
             constraint: if i.constraint { Some((constraint_oid(i.oid), 'u')) } else { None },
         });
     }
@@ -691,6 +694,9 @@ const BTREE_OPCLASSES: &[(u32, &str, u32, u32)] = &[
     (3128, "timestamp_ops", 434, 1114),
 ];
 
+/// Those that compare texts by their bytes: (oid, name, family, type)
+const PATTERN_OPCLASSES: &[(u32, &str, u32, u32)] = &[(4217, "text_pattern_ops", 2095, 25), (4218, "varchar_pattern_ops", 2095, 25), (4219, "bpchar_pattern_ops", 2097, 1042)];
+
 /// The default btree operator class for a column type (varchar uses text_ops).
 fn opclass_of(ty: &DataType) -> u32 {
     let ty = &crate::pgtype::base_type(ty);
@@ -721,17 +727,23 @@ fn hash_opclass_of(ty: &DataType) -> u32 {
 /// (type, operator class), of those that have a fixed oid
 const HASH_OPCLASSES: &[(u32, u32)] = &[(16, 10048), (17, 10049), (18, 10008), (19, 10029), (20, 10021), (21, 10019), (23, 10020), (25, 10037), (26, 10031), (27, 10057), (28, 10051), (29, 10056), (30, 10033), (700, 10013), (701, 10014), (774, 10027), (829, 10025), (869, 10016), (1033, 10061), (1042, 10005), (1082, 10011), (1083, 10039), (1114, 10046), (1184, 10040), (1186, 10023), (1266, 10042), (1700, 10030), (2249, 10035), (2950, 10068), (3220, 10070), (3802, 10091), (5069, 10052)];
 
-/// ResolveOpClass(), for btree: only the default class of a type exists
-/// here, so naming it changes nothing.
-pub fn check_opclass(name: &str, ty: &DataType) -> PgResult<()> {
+/// ResolveOpClass(), for btree: naming the default class of a type changes
+/// nothing.
+/// The others that it knows: the name is returned
+pub fn check_opclass(name: &str, ty: &DataType) -> PgResult<Option<&'static str>> {
     let ops = opclass_of(ty);
-    match (BTREE_OPCLASSES.iter().find(|c| c.1 == name), name) {
-        (Some(c), _) if c.0 == ops => Ok(()),
-        (None, "varchar_ops") if ops == 3126 => Ok(()),
-        (Some(_), _) | (None, "varchar_ops") => Err(PgError::new(code::DATATYPE_MISMATCH, format!("operator class \"{name}\" does not accept data type {}", ty.name()))),
-        (None, "text_pattern_ops" | "varchar_pattern_ops" | "bpchar_pattern_ops") => {
-            Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("operator class \"{name}\" is not implemented yet")))
+    let name = names::bare(name);
+    if let Some(p) = PATTERN_OPCLASSES.iter().find(|p| p.1 == name) {
+        // (a text is taken as a character, but not the other way round)
+        if ops == 3126 || p.3 == 1042 && ops == 426 {
+            return Ok(Some(p.1));
         }
+        return Err(PgError::new(code::DATATYPE_MISMATCH, format!("operator class \"{name}\" does not accept data type {}", crate::pgcat::format_type_be(ty.oid()))));
+    }
+    match (BTREE_OPCLASSES.iter().find(|c| c.1 == name), name) {
+        (Some(c), _) if c.0 == ops => Ok(None),
+        (None, "varchar_ops") if ops == 3126 => Ok(None),
+        (Some(_), _) | (None, "varchar_ops") => Err(PgError::new(code::DATATYPE_MISMATCH, format!("operator class \"{name}\" does not accept data type {}", ty.name()))),
         _ => Err(PgError::new(code::UNDEFINED_OBJECT, format!("operator class \"{name}\" does not exist for access method \"btree\""))),
     }
 }
@@ -976,15 +988,28 @@ fn col_list(tb: &Table, cols: &[usize]) -> String {
     cols.iter().map(|c| quote_ident(&tb.columns[*c].name)).collect::<Vec<_>>().join(", ")
 }
 
-pub fn index_def(tb: &Table, ix: &IndexInfo) -> String {
+pub fn index_def(tb: &Table, ix: &IndexInfo, pretty: bool) -> String {
+    let more = ix.more.as_deref();
+    let option = |k: usize| more.and_then(|m| m.options.get(k)).map_or(String::new(), crate::indexing::option_sql);
+    let columns: Vec<String> = crate::indexing::column_defs(tb, &ix.columns, more, pretty).into_iter().enumerate().map(|(k, s)| s + &option(k)).collect();
     format!(
-        "CREATE {}INDEX {} ON {}{} USING btree ({})",
+        "CREATE {}INDEX {} ON {}{} USING btree ({}){}",
         if ix.unique { "UNIQUE " } else { "" },
         quote_ident(&ix.name),
         if tb.partitioned() { "ONLY " } else { "" },
         names::full(&tb.name),
-        col_list(tb, &ix.columns)
+        columns.join(", "),
+        crate::indexing::pred_sql(tb, more, pretty).map_or(String::new(), |p| format!(" WHERE {p}"))
     )
+}
+
+/// The types of an index's columns
+fn index_types(cat: &Catalog, tb: &Table, ix: &IndexInfo) -> Vec<DataType> {
+    let rule = tb.indexes.iter().find(|i| i.oid == ix.oid && !i.plain()).and_then(|i| cat.index_rules.get(cat, tb, i).ok());
+    match rule {
+        Some(r) => r.types.clone(),
+        None => ix.columns.iter().map(|&c| tb.columns.get(c).map_or(DataType::Text, |c| c.ty.clone())).collect(),
+    }
 }
 
 fn find_constraint(cat: &Catalog, oid: u32) -> Option<(&Table, IndexInfo)> {
@@ -1240,9 +1265,9 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     attr(tb.oid, i + 1, &c.name, &c.ty, c.not_null, hasdef, c.identity.or(c.generated), c.inh.column);
                 }
                 for ix in table_indexes(tb) {
-                    for (k, c) in ix.columns.iter().enumerate() {
-                        let col = &tb.columns[*c];
-                        attr(ix.oid, k + 1, &col.name, &col.ty, false, false, None, Default::default());
+                    let names = crate::indexing::column_names(tb, &ix.columns, ix.more.as_deref());
+                    for (k, (n, ty)) in names.iter().zip(index_types(cat, tb, &ix)).enumerate() {
+                        attr(ix.oid, k + 1, n, &ty, false, false, None, Default::default());
                     }
                 }
             }
@@ -1421,6 +1446,9 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             for tb in cat.tables.values() {
                 for ix in table_indexes(tb) {
                     let n = ix.columns.len();
+                    let types = index_types(cat, tb, &ix);
+                    let option = |k: usize| ix.more.as_ref().and_then(|m| m.options.get(k));
+                    let has = |f: fn(&crate::catalog::IndexMore) -> bool| ix.more.as_ref().is_some_and(|m| f(m));
                     push(vec![
                         ("indexrelid", o(ix.oid)),
                         ("indrelid", o(tb.oid)),
@@ -1432,10 +1460,19 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         ("indisvalid", b(!tb.partitioned() || crate::inherit::indexes(tb).iter().any(|i| i.oid == ix.oid && i.valid))),
                         ("indisready", b(true)),
                         ("indislive", b(true)),
-                        ("indkey", int2vec(ix.columns.iter().map(|c| *c as i64 + 1).collect())),
-                        ("indcollation", oidvec(ix.columns.iter().map(|c| collation_of(&tb.columns[*c].ty)).collect())),
-                        ("indclass", oidvec(ix.columns.iter().map(|c| opclass_of(&tb.columns[*c].ty)).collect())),
-                        ("indoption", int2vec(vec![0; n])),
+                        ("indkey", int2vec(ix.columns.iter().map(|c| if *c == crate::catalog::EXPR { 0 } else { *c as i64 + 1 }).collect())),
+                        ("indcollation", oidvec(types.iter().enumerate().map(|(k, t)| match option(k).and_then(|o| o.collation.as_deref()) {
+                            Some("C") => 950,
+                            Some(_) => 951,
+                            None => collation_of(t),
+                        }).collect())),
+                        ("indclass", oidvec(types.iter().enumerate().map(|(k, t)| {
+                            let named = option(k).and_then(|o| o.opclass.as_deref()).and_then(|n| PATTERN_OPCLASSES.iter().find(|p| p.1 == n));
+                            named.map_or_else(|| opclass_of(t), |p| p.0)
+                        }).collect())),
+                        ("indoption", int2vec((0..n).map(|k| option(k).map_or(0, |o| o.desc as i64 | (o.nulls_first as i64) << 1)).collect())),
+                        ("indexprs", if has(|m| !m.exprs.is_empty()) { t(format!("{{INDEXEXPRS :indexrelid {}}}", ix.oid)) } else { Datum::Null }),
+                        ("indpred", if has(|m| m.pred.is_some()) { t(format!("{{INDEXPRED :indexrelid {}}}", ix.oid)) } else { Datum::Null }),
                     ]);
                 }
             }
@@ -1868,7 +1905,17 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         }
                         None => (1259, ix.oid),
                     };
-                    let cols: std::collections::BTreeSet<usize> = ix.columns.iter().copied().collect();
+                    let mut cols: std::collections::BTreeSet<usize> = ix.columns.iter().copied().filter(|c| *c != crate::catalog::EXPR).collect();
+                    for e in ix.more.iter().flat_map(|m| m.each_expr()) {
+                        cols.extend(crate::ri::check_columns(tb, e).iter().filter_map(|n| tb.column_index(n)));
+                        for g in crate::functions::check_calls(cat, sess, tb, e) {
+                            dep(1259, ix.oid, 1255, g, 0, "n");
+                        }
+                    }
+                    // (one without columns belongs to the table)
+                    if cols.is_empty() {
+                        dep(class, id, 1259, tb.oid, 0, "a");
+                    }
                     for c in cols {
                         dep(class, id, 1259, tb.oid, c as i64 + 1, "a");
                     }
@@ -1948,7 +1995,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
         }
         (PC, "pg_opclass") => {
-            for (oid, name, family, intype) in BTREE_OPCLASSES {
+            for (oid, name, family, intype) in BTREE_OPCLASSES.iter().chain(PATTERN_OPCLASSES) {
                 push(vec![
                     ("oid", o(*oid)),
                     ("opcmethod", o(AM_BTREE)),
@@ -1957,7 +2004,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("opcowner", o(ROLE_OID)),
                     ("opcfamily", o(*family)),
                     ("opcintype", o(*intype)),
-                    ("opcdefault", b(true)),
+                    ("opcdefault", b(!name.ends_with("_pattern_ops"))),
                 ]);
             }
         }
@@ -2061,7 +2108,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         (PC, "pg_indexes") => {
             for tb in cat.tables.values() {
                 for ix in table_indexes(tb) {
-                    push(vec![("schemaname", t(names::schema_of(&tb.name))), ("tablename", t(names::bare(&tb.name))), ("indexname", t(&ix.name)), ("tablespace", Datum::Null), ("indexdef", t(index_def(tb, &ix)))]);
+                    push(vec![("schemaname", t(names::schema_of(&tb.name))), ("tablename", t(names::bare(&tb.name))), ("indexname", t(&ix.name)), ("tablespace", Datum::Null), ("indexdef", t(index_def(tb, &ix, false)))]);
                 }
             }
         }
@@ -2849,6 +2896,14 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                 });
                 return Ok(exprs.map_or(Datum::Null, Datum::Text));
             }
+            let index = |prefix: &str| txt.strip_prefix(prefix).and_then(|r| r.strip_suffix('}')).and_then(|r| r.parse::<u32>().ok()).map(|o| find_index(cat, o));
+            if let Some(ix) = index("{INDEXEXPRS :indexrelid ") {
+                let exprs = ix.map(|(t, ix)| ix.more.iter().flat_map(|m| &m.exprs).map(|e| crate::partition::key_expr_sql(t, e, flag(2)).0).collect::<Vec<_>>().join(", "));
+                return Ok(exprs.map_or(Datum::Null, Datum::Text));
+            }
+            if let Some(ix) = index("{INDEXPRED :indexrelid ") {
+                return Ok(ix.and_then(|(t, ix)| crate::indexing::pred_sql(t, ix.more.as_deref(), flag(2))).map_or(Datum::Null, Datum::Text));
+            }
             match parse_adbin_ref(&txt) {
                 Some((rel, att)) => match cat.tables.values().find(|tb| tb.oid == rel).filter(|tb| att >= 1 && att <= tb.columns.len()) {
                     Some(tb) => default_expr_in(tb, att, flag(2), true).map(t).unwrap_or(Datum::Null),
@@ -2869,11 +2924,8 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             let col = args.get(1).and_then(|d| d.as_i64()).unwrap_or(0);
             match find_index(cat, oid_arg(0)) {
                 None => Datum::Null,
-                Some((tb, ix)) if col == 0 => t(index_def(tb, &ix)),
-                Some((tb, ix)) => match ix.columns.get(col as usize - 1) {
-                    Some(c) => t(quote_ident(&tb.columns[*c].name)),
-                    None => t(""),
-                },
+                Some((tb, ix)) if col == 0 => t(index_def(tb, &ix, flag(2))),
+                Some((tb, ix)) => t(crate::indexing::column_defs(tb, &ix.columns, ix.more.as_deref(), flag(2)).into_iter().nth(col as usize - 1).unwrap_or_default()),
             }
         }
         F::FunctionInfo(what) => {
@@ -3520,7 +3572,7 @@ mod tests {
                 UniqueConstraint { name: "customers_pkey".into(), columns: vec![0], primary: true, parent: 0 },
                 UniqueConstraint { name: "customers_email_key".into(), columns: vec![1], primary: false, parent: 0 },
             ],
-            indexes: vec![Index { name: "customers_email_key".into(), oid: 16391, columns: vec![1], unique: true, constraint: true, parent: 0, valid: true }],
+            indexes: vec![Index { name: "customers_email_key".into(), oid: 16391, columns: vec![1], unique: true, constraint: true, parent: 0, valid: true, more: None }],
             checks: vec![],
             fkeys: vec![],
             comments: Default::default(),
@@ -3553,7 +3605,7 @@ mod tests {
         assert_eq!(default_expr(tb, 1, true).unwrap(), "nextval('customers_id_seq'::regclass)");
         assert_eq!(default_expr(tb, 3, true).unwrap(), "0");
         let idx = table_indexes(tb);
-        assert_eq!(index_def(tb, &idx[1]), "CREATE UNIQUE INDEX customers_email_key ON public.customers USING btree (email)");
+        assert_eq!(index_def(tb, &idx[1], false), "CREATE UNIQUE INDEX customers_email_key ON public.customers USING btree (email)");
         assert_eq!(constraint_def(tb, &idx[0]), "PRIMARY KEY (id)");
         assert_eq!(format_type(1043, Some(104)), "character varying(100)");
         assert_eq!(format_type(1700, Some(typmod_of(&DataType::Numeric(Some((8, 2)))))), "numeric(8,2)");

@@ -1053,7 +1053,7 @@ impl Explainer<'_> {
     /// An index scan: `conds` found the rows, `rest` is checked on them.
     /// Rows of a full key come out in table order; the others are sorted
     /// by table position first, which is a bitmap scan
-    fn index_scan(&mut self, p: &Plan, index: &str, table: &str, s: Shown, conds: Vec<Node>, rest: Vec<Node>, full_key: bool) -> Shown {
+    fn index_scan(&mut self, p: &Plan, index: &str, table: &str, s: Shown, conds: Vec<Node>, pred: Vec<Node>, rest: Vec<Node>, full_key: bool) -> Shown {
         let primary = self.cat.scanned(table).is_some_and(|t| !t.indexes.iter().any(|i| i.name == index));
         let mut ex = s.ex;
         if primary || full_key {
@@ -1064,7 +1064,7 @@ impl Explainer<'_> {
         } else {
             ex.pname = "Bitmap Heap Scan".into();
             ex.sname = "Bitmap Heap Scan";
-            ex.props.push(("Recheck Cond", Prop::Scan(conds.clone())));
+            ex.props.push(("Recheck Cond", Prop::Scan(conds.iter().cloned().chain(pred).collect())));
             let inner = Ex { index: Some(index.to_string()), props: vec![("Index Cond", Prop::Scan(conds))], is_scan: true, no_output: true, ..Ex::new("Bitmap Index Scan", p) };
             ex.children.push(inner);
         }
@@ -1077,37 +1077,53 @@ impl Explainer<'_> {
         let Plan::IndexScan { table, index, ranges, rel } = input else { unreachable!() };
         let s = self.scan(input, "Index Scan", "Relation Name", rel);
         let t = self.cat.scanned(table).expect("a table");
-        let cols: Vec<usize> = match t.indexes.iter().find(|i| i.name == *index) {
-            Some(i) => i.columns.clone(),
-            None => t.pk_columns().map(<[usize]>::to_vec).unwrap_or_default(),
-        };
+        let (cols, pred) = crate::optimizer::index_keys(self.cat, t, index);
         let r0 = &ranges[0];
         let list = ranges.len() > 1 || (r0.prefix.len() == 1 && ranges.len() == 1);
         // (position in the key, is the column on the left)
         let served = |c: &BExpr| -> Option<(usize, bool)> {
             if let BExpr::InList { expr, list: l, negated: false } = c {
-                let k = cols.iter().position(|&i| Some(i) == crate::optimizer::key_column(expr))?;
+                let k = cols.iter().position(|k| crate::optimizer::is_key(expr, k))?;
                 let hit = list && l.len() == ranges.len() && ranges.iter().zip(l).all(|(r, v)| r.prefix.get(k) == Some(v));
                 return hit.then_some((k, true));
             }
-            let (col, _, v) = crate::optimizer::column_condition(c)?;
-            let k = cols.iter().position(|&i| i == col)?;
+            let (k, (_, v, left)) = cols.iter().enumerate().find_map(|(k, key)| Some((k, crate::optimizer::key_condition(c, key)?)))?;
             let hit = r0.prefix.get(k) == Some(v) || (k == r0.prefix.len() && [&r0.lower, &r0.upper].into_iter().flatten().any(|(b, _)| b == v));
-            let BExpr::Cmp { left, .. } = c else { return None };
-            hit.then_some((k, crate::optimizer::key_column(left) == Some(col)))
+            hit.then_some((k, left))
         };
         let (mut conds, mut rest) = (Vec::new(), Vec::new());
         for c in conjuncts(qual) {
+            let hit = served(c);
+            // a boolean key: "key = true"
+            let equal = match c {
+                BExpr::Not(x) => Some((&**x, false)),
+                BExpr::Cmp { .. } if !cols.iter().any(|k| crate::optimizer::is_key(c, k)) => None,
+                BExpr::InList { .. } => None,
+                c => Some((c, true)),
+            };
+            if let (Some((k, _)), Some((x, v))) = (hit, equal) {
+                let args = vec![self.expr(x, &s.out, env), Node::Const { ty: crate::pgcat::BOOLOID, typmod: -1, value: Datum::Bool(v) }];
+                let o = pgcat::parse_oper::oper("=", crate::pgcat::BOOLOID, crate::pgcat::BOOLOID);
+                conds.push((k, Node::OpExpr { opno: o.map_or(0, |o| o.oid), ret: crate::pgcat::BOOLOID, args }));
+                continue;
+            }
+            // (what the predicate says needs no check)
+            if hit.is_none() && !pred.is_empty() && crate::predtest::implied_by(std::slice::from_ref(c), &pred.iter().collect::<Vec<_>>()) {
+                continue;
+            }
             let n = self.expr(c, &s.out, env);
-            match served(c) {
+            match hit {
                 Some((k, left)) => conds.push((k, Self::commute(n, left))),
                 None => rest.push(n),
             }
         }
         conds.sort_by_key(|c| c.0);
         let conds = conds.into_iter().map(|c| c.1).collect();
+        // (what the conditions say already is not checked twice)
+        let found: Vec<&BExpr> = conjuncts(qual).into_iter().filter(|c| served(c).is_some()).collect();
+        let pred = pred.iter().filter(|p| !crate::predtest::implied_by(std::slice::from_ref(p), &found)).map(|p| self.expr(p, &s.out, env)).collect();
         let full = ranges.len() == 1 && r0.prefix.len() == cols.len();
-        let mut s = self.index_scan(input, index, table, s, conds, rest, full);
+        let mut s = self.index_scan(input, index, table, s, conds, pred, rest, full);
         s.ex.key = node_key(p);
         s.ex.removed.push((node_key(input), node_key(p)));
         self.take_subs(&mut s.ex);
@@ -1341,13 +1357,13 @@ impl Explainer<'_> {
                 let mut seen: Vec<Node> = lout.iter().map(param).collect();
                 seen.extend(s.out.iter().cloned());
                 let t = self.cat.scanned(table).expect("a table");
-                let cols: Vec<usize> = match t.indexes.iter().find(|i| i.name == *index) {
-                    Some(i) => i.columns.clone(),
-                    None => t.pk_columns().map(<[usize]>::to_vec).unwrap_or_default(),
-                };
+                let (cols, pred) = crate::optimizer::index_keys(self.cat, t, index);
+                let shift = |e: &BExpr| e.map_columns(&|i| i + lw);
+                let cols: Vec<BExpr> = cols.iter().map(shift).collect();
+                let pred: Vec<BExpr> = pred.iter().map(shift).collect();
                 let (mut conds, mut rest) = (Vec::new(), Vec::new());
                 for c in qual.iter().flat_map(conjuncts) {
-                    let side = |x: &BExpr| crate::optimizer::key_column(x).and_then(|i| cols.iter().position(|&k| lw + k == i));
+                    let side = |x: &BExpr| cols.iter().position(|k| crate::optimizer::is_key(x, k));
                     let hit = match c {
                         BExpr::Cmp { op: CmpOp::Eq, left: a, right: b } if keys.len() == 1 => match (side(a), side(b)) {
                             (_, Some(k)) if keys[0].get(k) == Some(&**a) => Some((k, false)),
@@ -1366,7 +1382,7 @@ impl Explainer<'_> {
                 let mut conds: Vec<Node> = conds.into_iter().map(|c| c.1).collect();
                 if keys.len() > 1 {
                     // one lookup for each alternative of an OR
-                    let col = s.out[cols[0]].clone();
+                    let col = self.expr(&cols[0], &seen, env);
                     let elements: Vec<Node> = keys.iter().map(|k| self.expr(&k[0], &seen, env)).collect();
                     let (ct, et) = (expr_type(&col), expr_type(&elements[0]));
                     if let Ok(o) = pgcat::parse_oper::oper("=", ct, et) {
@@ -1376,7 +1392,8 @@ impl Explainer<'_> {
                 }
                 let full = keys[0].len() == cols.len();
                 let inner_key = node_key(p) + 1;
-                let mut inner = self.index_scan(p, index, table, s, conds, rest, full);
+                let pred = pred.iter().map(|p| self.expr(p, &seen, env)).collect();
+                let mut inner = self.index_scan(p, index, table, s, conds, pred, rest, full);
                 inner.ex.key = inner_key;
                 inner.ex.children.iter_mut().for_each(|c| c.key = inner_key);
                 self.take_subs(&mut inner.ex);

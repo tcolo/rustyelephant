@@ -773,16 +773,27 @@ pub enum BoundKind {
     Hash { modulus: i32, remainder: i32 },
 }
 
+/// IndexElem: a column or an expression
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct IndexElem {
+    pub name: Option<String>,
+    pub expr: Option<Expr>,
+    pub collation: Option<String>,
+    pub opclass: Option<String>,
+    pub desc: bool,
+    /// NULLS FIRST or LAST, if given
+    pub nulls_first: Option<bool>,
+    pub loc: Loc,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateIndexStmt {
     /// None: derive "<table>_<cols>_idx" like ChooseRelationName()
     pub name: Option<String>,
     pub table: String,
-    pub columns: Vec<String>,
-    /// location of each key column, for error cursors
-    pub column_locs: Vec<Loc>,
-    /// operator classes, where given
-    pub opclasses: Vec<Option<String>>,
+    pub elems: Vec<IndexElem>,
+    /// WHERE: the rows of a partial index
+    pub pred: Option<Expr>,
     pub unique: bool,
     pub if_not_exists: bool,
     /// ON ONLY

@@ -545,13 +545,13 @@ fn merge_family(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
             .collect::<PgResult<Vec<Row>>>(),
     };
     for (leaf, key, old) in deletes {
-        for gone in engine::write_delete(storage, txn, leaf.t, vec![(key, old)], &mut vec![])? {
+        for gone in engine::write_delete(storage, txn, (cat, info), leaf.t, vec![(key, old)], &mut vec![])? {
             done.add(leaf.t.oid, Event::Delete(gone));
         }
     }
     fam.write_updates(&updates, &mut done)?;
     for (leaf, new) in inserts {
-        engine::write_insert(storage, txn, leaf.t, std::slice::from_ref(&new))?;
+        engine::write_insert(storage, txn, (cat, info), leaf.t, std::slice::from_ref(&new))?;
         done.add(leaf.t.oid, Event::Insert(new));
     }
     fam.after(ri, done, ops.into_iter().rev().collect())?;
@@ -596,11 +596,11 @@ type Done = ((Vec<bool>, Vec<bool>), usize);
 fn write(storage: &Storage, txn: &Txn, t: &Table, todo: &mut Todo, cat: &Catalog, info: &SessionInfo, ri: &mut crate::ri::RiState, ops: Vec<Op>, columns: Vec<usize>) -> PgResult<Done> {
     let (mut deleted, mut updated) = (Vec::new(), Vec::new());
     let mut events: Vec<Event> = Vec::new();
-    events.extend(engine::write_delete(storage, txn, t, std::mem::take(&mut todo.deletes), &mut deleted)?.into_iter().map(Event::Delete));
+    events.extend(engine::write_delete(storage, txn, (cat, info), t, std::mem::take(&mut todo.deletes), &mut deleted)?.into_iter().map(Event::Delete));
     if !todo.updates.is_empty() {
-        events.extend(engine::write_update(storage, txn, t, &todo.updates, &mut updated)?.into_iter().map(|(o, n)| Event::Update(o, n)));
+        events.extend(engine::write_update(storage, txn, (cat, info), t, &todo.updates, &mut updated)?.into_iter().map(|(o, n)| Event::Update(o, n)));
     }
-    engine::write_insert(storage, txn, t, &todo.inserts)?;
+    engine::write_insert(storage, txn, (cat, info), t, &todo.inserts)?;
     events.extend(std::mem::take(&mut todo.inserts).into_iter().map(Event::Insert));
     let n = events.len();
     crate::ri::after_statement(&mut crate::ri::RiCtx::new(storage, txn, cat, info, ri), t, crate::ri::Batch { table: t.name.clone(), events, ops, updated: columns, statement: false })?;

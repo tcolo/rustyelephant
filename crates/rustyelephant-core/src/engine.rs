@@ -13,7 +13,8 @@
 use crate::names;
 use crate::analyze::{Binder, SessionInfo};
 use crate::ast::*;
-use crate::catalog::{Catalog, Column, Index, Row, Table, UniqueConstraint};
+use crate::indexing::{self, By};
+use crate::catalog::{Catalog, Column, Index, Row, Table, UniqueConstraint, EXPR};
 use crate::error::{PgError, PgResult, code};
 use crate::conflict::SetTo;
 use crate::rewrite::{Command, Given, InsertItem, Target, TargetRel};
@@ -345,11 +346,11 @@ impl Database {
             let mut t = (*bare).clone();
             for i in &list {
                 let Statement::CreateIndex(ci) = &*i.stmt else { continue };
-                let Some(columns) = ci.columns.iter().map(|c| t.column_index(c)).collect::<Option<Vec<_>>>() else {
+                let Some((columns, more)) = crate::indexing::stored(&t, ci) else {
                     eprintln!("catalog: index \"{}\" (oid {}) refers to a missing column of \"{table}\"", i.name, i.oid);
                     continue;
                 };
-                t.indexes.push(Index { name: names::bare(&i.name).to_string(), oid: i.oid, columns, unique: ci.unique, constraint: i.constraint, parent: ci.parent, valid: !ci.invalid });
+                t.indexes.push(Index { name: names::bare(&i.name).to_string(), oid: i.oid, columns, unique: ci.unique, constraint: i.constraint, parent: ci.parent, valid: !ci.invalid, more });
             }
             let t = Arc::new(t);
             full.insert(bare.oid, (bare, list, t.clone()));
@@ -1117,7 +1118,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                     if *restart_identity {
                         crate::sequence::restart_owned(storage, t);
                     }
-                    delete_all(storage, txn, t)?;
+                    delete_all(storage, txn, (cat, info), t)?;
                 }
                 for f in &firing {
                     f.statement(TriggerTiming::After, Op::Truncate, &Changed::default())?;
@@ -1132,10 +1133,10 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
 }
 
 /// Every row of a table goes
-fn delete_all(storage: &Storage, txn: &Txn, t: &Table) -> PgResult<()> {
+fn delete_all(storage: &Storage, txn: &Txn, by: By, t: &Table) -> PgResult<()> {
     for (key, row) in storage.scan(txn, t.oid)? {
         storage.write(txn, t.oid, key.clone(), WriteMode::Delete, None)?;
-        remove_index_entries(storage, txn, t, &key, &row, None)?;
+        remove_index_entries(storage, txn, by, t, &key, &row)?;
     }
     Ok(())
 }
@@ -1740,7 +1741,7 @@ impl Session {
                     }
                 }
                 for x in emptied {
-                    delete_all(storage, &t.txn, x)?;
+                    delete_all(storage, &t.txn, (&cat, &self.info), x)?;
                 }
                 let names: Vec<String> = there.iter().filter(|t| t.1 == OnCommit::Drop).map(|t| t.0.name.clone()).collect();
                 if !names.is_empty() {
@@ -3819,7 +3820,7 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
         }
         let Some(qual) = target_qual(b, rel, target, alias, w)? else { return Ok(Query { plan: scan, columns: vec![] }) };
         let qual = optimizer::scan_qual(qual, cat, ps);
-        let choice = if ps.index_scans { optimizer::best_index(t, &qual, 0) } else { None };
+        let choice = if ps.index_scans { optimizer::best_index(cat, t, &qual, 0) } else { None };
         let input = match choice {
             Some(ch) => Plan::IndexScan { table: t.name.clone(), index: ch.index, ranges: ch.ranges, rel: r },
             None => scan,
@@ -3851,7 +3852,7 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
                 rel.push_scope(b, i.alias.as_deref());
                 let a = crate::conflict::analyze(b, &rel, c, !i.returning.is_empty())?;
                 b.pop_scope();
-                planned_conflict = Some(crate::conflict::plan(&rel, &target, c, a, |ci| items[given + update_set.iter().position(|&x| x == ci).expect("listed above")].column)?);
+                planned_conflict = Some(crate::conflict::plan(cat, &rel, &target, c, a, |ci| items[given + update_set.iter().position(|&x| x == ci).expect("listed above")].column)?);
             }
             modify = Some(Modify { operation: "Insert", table: target.table.name.clone(), alias: shown(&rel, &target, i.alias.as_deref()), family: false, computed: false, conflict: None });
             conflict_columns = crate::conflict::columns(target.table);
@@ -4223,87 +4224,97 @@ fn check_secondary_unique(storage: &Storage, txn: &Txn, t: &Table, removed: &BTr
 // Secondary indexes
 // ----------------------------------------------------------------------
 
-fn index_values(i: &Index, row: &Row) -> Vec<Datum> {
-    i.columns.iter().map(|&c| row[c].clone()).collect()
-}
+/// The entries of the rows before and after an update
+type Entries = (Option<Vec<Datum>>, Option<Vec<Datum>>);
 
-fn index_values_differ(i: &Index, a: &Row, b: &Row) -> bool {
-    i.columns.iter().any(|&c| a[c].is_null() != b[c].is_null() || compare_datums(&a[c], &b[c]) != Ordering::Equal)
+/// The indexes whose entries of a row are not the same after an update
+fn changed_indexes(storage: &Storage, txn: &Txn, by: By, t: &Table, a: &Row, b: &Row) -> PgResult<Vec<(usize, Entries)>> {
+    let mut out = Vec::new();
+    for (k, i) in t.indexes.iter().enumerate() {
+        if i.more.is_none() && i.columns.iter().all(|&c| a[c].is_null() == b[c].is_null() && compare_datums(&a[c], &b[c]) == Ordering::Equal) {
+            continue;
+        }
+        let e = (indexing::values(storage, txn, by, t, i, a)?, indexing::values(storage, txn, by, t, i, b)?);
+        let same = match &e {
+            (Some(x), Some(y)) => x.iter().zip(y).all(|(x, y)| x.is_null() == y.is_null() && compare_datums(x, y) == Ordering::Equal),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            out.push((k, e));
+        }
+    }
+    Ok(out)
 }
 
 /// Entry key in a secondary tree: indexed values, then the primary key.
-fn index_entry(i: &Index, key: &[Datum], row: &Row) -> Vec<Datum> {
-    let mut e = index_values(i, row);
-    e.extend(key.iter().cloned());
-    e
+fn index_entry(mut values: Vec<Datum>, key: &[Datum]) -> Vec<Datum> {
+    values.extend(key.iter().cloned());
+    values
 }
 
-fn index_unique_violation(t: &Table, i: &Index, row: &Row) -> PgError {
-    let cols: Vec<&str> = i.columns.iter().map(|&c| t.columns[c].name.as_str()).collect();
+fn index_unique_violation(t: &Table, i: &Index, vals: &[Datum]) -> PgError {
     PgError::new(code::UNIQUE_VIOLATION, format!("duplicate key value violates unique constraint \"{}\"", i.name))
         .with_constraint(&t.name, &i.name)
-        .with_detail(format!("Key ({})=({}) already exists.", cols.join(", "), format_row(&index_values(i, row))))
+        .with_detail(format!("Key ({})=({}) already exists.", indexing::key_names(t, i), format_row(vals)))
 }
 
-/// Add the row's entries to (some of) the table's indexes, enforcing
-/// uniqueness against the latest entries: a live one is a violation; one
-/// written by a running transaction means "wait for it".
-fn add_index_entries(storage: &Storage, txn: &Txn, t: &Table, key: &[Datum], row: &Row, only: Option<&[&Index]>) -> PgResult<()> {
-    for i in &t.indexes {
-        if only.is_some_and(|o| !o.iter().any(|x| x.name == i.name)) {
-            continue;
-        }
-        let vals = index_values(i, row);
-        if i.unique && !vals.iter().any(|d| d.is_null()) {
-            let range = KeyRange { lo: Some((vals.clone(), true)), hi: Some((vals.clone(), true)) };
-            if let Some((_, holder)) = storage.scan_latest_range(txn, i.oid, &range)?.into_iter().next() {
-                if let Some(h) = holder {
-                    storage.wait_error(txn, h);
-                    return Err(PgError::new(WAIT_SQLSTATE, "unique key held by another transaction"));
-                }
-                return Err(index_unique_violation(t, i, row));
+/// Add an entry to an index, enforcing uniqueness against the latest
+/// entries: a live one is a violation; one written by a running transaction
+/// means "wait for it".
+fn add_entry(storage: &Storage, txn: &Txn, t: &Table, i: &Index, key: &[Datum], vals: Vec<Datum>) -> PgResult<()> {
+    if i.unique && !vals.iter().any(|d| d.is_null()) {
+        let range = KeyRange { lo: Some((vals.clone(), true)), hi: Some((vals.clone(), true)) };
+        if let Some((_, holder)) = storage.scan_latest_range(txn, i.oid, &range)?.into_iter().next() {
+            if let Some(h) = holder {
+                storage.wait_error(txn, h);
+                return Err(PgError::new(WAIT_SQLSTATE, "unique key held by another transaction"));
             }
+            return Err(index_unique_violation(t, i, &vals));
         }
-        storage.write(txn, i.oid, index_entry(i, key, row), WriteMode::Insert, Some(vec![]))?;
+    }
+    storage.write(txn, i.oid, index_entry(vals, key), WriteMode::Insert, Some(vec![]))?;
+    Ok(())
+}
+
+/// Add the row's entries to the table's indexes
+fn add_index_entries(storage: &Storage, txn: &Txn, by: By, t: &Table, key: &[Datum], row: &Row) -> PgResult<()> {
+    for i in &t.indexes {
+        if let Some(vals) = indexing::values(storage, txn, by, t, i, row)? {
+            add_entry(storage, txn, t, i, key, vals)?;
+        }
     }
     Ok(())
 }
 
-fn remove_index_entries(storage: &Storage, txn: &Txn, t: &Table, key: &[Datum], row: &Row, only: Option<&[&Index]>) -> PgResult<()> {
+fn remove_index_entries(storage: &Storage, txn: &Txn, by: By, t: &Table, key: &[Datum], row: &Row) -> PgResult<()> {
     for i in &t.indexes {
-        if only.is_some_and(|o| !o.iter().any(|x| x.name == i.name)) {
-            continue;
+        if let Some(vals) = indexing::values(storage, txn, by, t, i, row)? {
+            storage.write(txn, i.oid, index_entry(vals, key), WriteMode::Delete, None)?;
         }
-        storage.write(txn, i.oid, index_entry(i, key, row), WriteMode::Delete, None)?;
     }
     Ok(())
 }
 
 /// Every row of a table, changed; its keys and indexes follow
-pub(crate) fn change_rows(storage: &Storage, txn: &Txn, _cat: &Catalog, _info: &SessionInfo, t: &Table, f: &dyn Fn(&mut Row)) -> PgResult<()> {
+pub(crate) fn change_rows(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, t: &Table, f: &dyn Fn(&mut Row)) -> PgResult<()> {
     let rows = storage.scan(txn, t.oid)?;
     for (key, row) in &rows {
-        remove_index_entries(storage, txn, t, key, row, None)?;
+        remove_index_entries(storage, txn, (cat, info), t, key, row)?;
         storage.write(txn, t.oid, key.clone(), WriteMode::Move, None)?;
     }
     for (_, mut row) in rows {
         f(&mut row);
         let key = tree_key(storage, t, &row);
         storage.write(txn, t.oid, key.clone(), WriteMode::Insert, Some(row.clone()))?;
-        add_index_entries(storage, txn, t, &key, &row, None)?;
+        add_index_entries(storage, txn, (cat, info), t, &key, &row)?;
     }
     Ok(())
 }
 
 /// ChooseRelationName(): "<table>_<col>_..._idx", numbered if taken.
 pub(crate) fn choose_index_name(cat: &Catalog, table: &str, cols: &[String]) -> String {
-    // ChooseIndexColumnNames(): each one once
-    let mut parts: Vec<String> = Vec::new();
-    for c in cols {
-        let n = if parts.contains(c) { (1..).map(|k| format!("{c}{k}")).find(|n| !parts.contains(n)).unwrap() } else { c.clone() };
-        parts.push(n);
-    }
-    let base = format!("{}_{}_idx", names::bare(table), parts.join("_"));
+    let base = format!("{}_{}_idx", names::bare(table), cols.join("_"));
     let base: String = base.chars().take(63).collect();
     let taken = |n: &str| cat.relation_exists(&names::beside(table, n));
     if !taken(&base) {
@@ -4317,18 +4328,7 @@ fn create_index(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, ci:
         return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("cannot create index on relation \"{}\"", ci.table)).with_detail("This operation is not supported for views."));
     }
     let t = lookup(cat, &ci.table)?;
-    let mut columns = Vec::new();
-    for (k, c) in ci.columns.iter().enumerate() {
-        // ComputeIndexAttrs(): at the IndexElem
-        let at = ci.column_locs.get(k).and_then(|l| l.get());
-        columns.push(t.column_index(c).ok_or_else(|| crate::analyze::errpos(PgError::new(code::UNDEFINED_COLUMN, format!("column \"{c}\" does not exist")), at))?);
-    }
-    crate::generated::check_index(t, &columns, "indexes")?;
-    for (c, o) in columns.iter().zip(&ci.opclasses) {
-        if let Some(o) = o {
-            crate::syscat::check_opclass(o, &t.columns[*c].ty)?;
-        }
-    }
+    let (columns, more) = indexing::define(cat, info, t, ci)?;
     let name = match &ci.name {
         Some(n) => {
             if cat.relation_exists(&names::beside(&t.name, n)) {
@@ -4339,34 +4339,37 @@ fn create_index(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, ci:
             }
             n.clone()
         }
-        None => choose_index_name(cat, &t.name, &ci.columns),
+        None => choose_index_name(cat, &t.name, &indexing::column_names(t, &columns, more.as_deref())),
     };
-    crate::inherit::create_index_on(db, txn, info, t.oid, &name, columns, ci.unique, 0, ci.only)?;
+    crate::inherit::create_index_on(db, txn, info, t.oid, &name, columns, more, ci.unique, 0, ci.only)?;
     Ok(ExecResult::command("CREATE INDEX"))
 }
 
 /// index_create() and index_build()
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_index(storage: &Storage, txn: &Txn, t: &Table, name: &str, columns: Vec<usize>, unique: bool, parent: u32, valid: bool) -> PgResult<u32> {
+pub(crate) fn build_index(storage: &Storage, txn: &Txn, by: By, t: &Table, mut idx: Index) -> PgResult<u32> {
     // like CREATE INDEX's ShareLock: block writers, wait for running ones
     storage.mark_ddl_index(txn, t.oid)?;
-    let oid = storage.alloc_oid();
-    storage.create_tree(txn, oid)?;
-    let idx = Index { name: name.to_string(), oid, columns, unique, constraint: false, parent, valid };
-    catalog_insert(storage, txn, &names::beside(&t.name, name), oid, &index_sql(t, &idx), "index")?;
+    idx.oid = storage.alloc_oid();
+    storage.create_tree(txn, idx.oid)?;
+    catalog_insert(storage, txn, &names::beside(&t.name, &idx.name), idx.oid, &index_sql(t, &idx), "index")?;
     // build from the rows this transaction sees; concurrent writers are
     // caught at commit (see Storage::commit)
+    fill_index(storage, txn, by, t, &idx, &storage.scan(txn, t.oid)?)?;
+    Ok(idx.oid)
+}
+
+/// The entries of a new index
+fn fill_index(storage: &Storage, txn: &Txn, by: By, t: &Table, idx: &Index, rows: &[(Vec<Datum>, Row)]) -> PgResult<()> {
     let mut seen: BTreeSet<KeyVec> = BTreeSet::new();
-    for (key, row) in storage.scan(txn, t.oid)? {
-        let vals = index_values(&idx, &row);
+    for (key, row) in rows {
+        let Some(vals) = indexing::values(storage, txn, by, t, idx, row)? else { continue };
         if idx.unique && !vals.iter().any(|d| d.is_null()) && !seen.insert(KeyVec(vals.clone())) {
-            let names: Vec<&str> = idx.columns.iter().map(|&c| t.columns[c].name.as_str()).collect();
-            return Err(PgError::new(code::UNIQUE_VIOLATION, format!("could not create unique index \"{name}\""))
-                .with_detail(format!("Key ({})=({}) is duplicated.", names.join(", "), format_row(&vals))));
+            return Err(PgError::new(code::UNIQUE_VIOLATION, format!("could not create unique index \"{}\"", idx.name))
+                .with_detail(format!("Key ({})=({}) is duplicated.", indexing::key_names(t, idx), format_row(&vals))));
         }
-        storage.write(txn, oid, index_entry(&idx, &key, &row), WriteMode::Insert, Some(vec![]))?;
+        storage.write(txn, idx.oid, index_entry(vals, key), WriteMode::Insert, Some(vec![]))?;
     }
-    Ok(oid)
+    Ok(())
 }
 
 /// Replace an index's stored definition
@@ -4563,7 +4566,7 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
             let mut b = dml_binder(cat, info, param_types, &i.with)?;
             rel.push_scope(&mut b, i.alias.as_deref());
             let a = crate::conflict::analyze(&mut b, &rel, c, !i.returning.is_empty())?;
-            Some(crate::conflict::plan(&rel, &target, c, a, |ci| set_column[update_set.iter().position(|&x| x == ci).expect("listed above")])?)
+            Some(crate::conflict::plan(cat, &rel, &target, c, a, |ci| set_column[update_set.iter().position(|&x| x == ci).expect("listed above")])?)
         }
         None => None,
     };
@@ -4596,7 +4599,7 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
                 shown.push((leaf.t.oid, leaf.to_root(&row)));
             }
             if leaf.by_row(Op::Insert) {
-                write_insert(storage, txn, leaf.t, std::slice::from_ref(&row))?;
+                write_insert(storage, txn, (cat, info), leaf.t, std::slice::from_ref(&row))?;
                 done.add(leaf.t.oid, Event::Insert(row));
             } else {
                 pending.push((leaf, row));
@@ -4605,7 +4608,7 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
         let new_rows: Vec<Row> = shown.iter().map(|s| s.1.clone()).collect();
         let returned = returning_result(storage, txn, cat, info, &rel, &target, i.alias.as_deref(), &i.returning, &new_rows, &|k| (None, Some(&new_rows[k])), &|k| shown[k].0, params, param_types, false, &i.with, &[]);
         for (leaf, row) in pending {
-            write_insert(storage, txn, leaf.t, std::slice::from_ref(&row))?;
+            write_insert(storage, txn, (cat, info), leaf.t, std::slice::from_ref(&row))?;
             done.add(leaf.t.oid, Event::Insert(row));
         }
         fam.after(ri, done, vec![Op::Insert])?;
@@ -4634,7 +4637,7 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
         }
         target.check_new_row(&row, &check_ctx)?;
         if by_row.is_some() {
-            write_insert(storage, txn, t, std::slice::from_ref(&row))?;
+            write_insert(storage, txn, (cat, info), t, std::slice::from_ref(&row))?;
         }
         new_rows.push(row);
     }
@@ -4642,7 +4645,7 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
     if let Some(c) = &conflict {
         new_rows = actions.iter().map(|a| a.row().clone()).collect();
         let returned = returning_result(storage, txn, cat, info, &rel, &target, i.alias.as_deref(), &i.returning, &new_rows, &|k| actions[k].old_new(), &|_| t.oid, params, param_types, c.action != crate::ast::ConflictAction::Nothing, &i.with, &[]);
-        let events = write_actions(storage, txn, t, c, actions)?;
+        let events = write_actions(storage, txn, (cat, info), t, c, actions)?;
         let ops = if updates { vec![Op::Update, Op::Insert] } else { vec![Op::Insert] };
         after_statement(&mut RiCtx::new(storage, txn, cat, info, ri), t, Batch { table: t.name.clone(), events, ops, updated: set_column, statement: false })?;
         storage.hide_as_before(txn, hidden);
@@ -4650,7 +4653,7 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
     }
     let returned = returning_result(storage, txn, cat, info, &rel, &target, i.alias.as_deref(), &i.returning, &new_rows, &|k| (None, Some(&new_rows[k])), &|_| t.oid, params, param_types, false, &i.with, &[]);
     if by_row.is_none() && !target.instead {
-        write_insert(storage, txn, t, &new_rows)?;
+        write_insert(storage, txn, (cat, info), t, &new_rows)?;
     }
     let n = new_rows.len();
     let events = if target.instead { vec![] } else { new_rows.into_iter().map(Event::Insert).collect() };
@@ -4678,7 +4681,7 @@ fn insert_or<'c>(fam: &crate::family::Family<'c>, i: &InsertStmt, rel: &TargetRe
         });
         rows.push((k, row));
     }
-    let clauses = leaves.iter().map(|l| c.for_partition(t, l.t)).collect::<PgResult<Vec<_>>>()?;
+    let clauses = leaves.iter().map(|l| c.for_partition(cat, t, l.t)).collect::<PgResult<Vec<_>>>()?;
     let mut deciders: Vec<crate::conflict::Decider> = leaves.iter().zip(&clauses).map(|(l, c)| crate::conflict::Decider::new(storage, cat, info, params, target, c, &l.checks, l.fire.as_ref()).on(l.t, l.map.as_ref())).collect();
     if let Some(w) = &i.with {
         let source = Statement::Insert(InsertStmt { on_conflict: None, returning: Default::default(), ..i.clone() });
@@ -4708,7 +4711,7 @@ fn insert_or<'c>(fam: &crate::family::Family<'c>, i: &InsertStmt, rel: &TargetRe
     let returned = returning_result(storage, txn, cat, info, rel, target, i.alias.as_deref(), &i.returning, &new_rows, &|k| (shown[k].2.as_ref(), shown[k].3.as_ref()), &|k| shown[k].0, params, param_types, c.action != crate::ast::ConflictAction::Nothing, &i.with, &[]);
     let mut done = crate::family::Done::default();
     for ((l, c), a) in leaves.iter().zip(&clauses).zip(actions) {
-        for e in write_actions(storage, txn, l.t, c, a)? {
+        for e in write_actions(storage, txn, (cat, info), l.t, c, a)? {
             done.add(l.t.oid, e);
         }
     }
@@ -4735,10 +4738,10 @@ pub(crate) fn before_statement(storage: &Storage, txn: &Txn, cat: &Catalog, info
 
 /// Write updates (tree key, old row, new row) that pass `check`, after
 /// their BEFORE ROW triggers
-pub(crate) fn update_rows(storage: &Storage, txn: &Txn, t: &Table, fire: Option<&Firing>, mut changes: Vec<(Vec<Datum>, Row, Row)>, check: &dyn Fn(&mut Row) -> PgResult<()>, written: &mut Vec<bool>) -> PgResult<Vec<(Row, Row)>> {
+pub(crate) fn update_rows(storage: &Storage, txn: &Txn, by: By, t: &Table, fire: Option<&Firing>, mut changes: Vec<(Vec<Datum>, Row, Row)>, check: &dyn Fn(&mut Row) -> PgResult<()>, written: &mut Vec<bool>) -> PgResult<Vec<(Row, Row)>> {
     let Some(f) = fire.filter(|f| f.by_row(Op::Update)) else {
         changes.iter_mut().try_for_each(|c| check(&mut c.2))?;
-        return write_update(storage, txn, t, &changes, written);
+        return write_update(storage, txn, by, t, &changes, written);
     };
     let mut done = vec![];
     for (key, old, new) in changes {
@@ -4748,7 +4751,7 @@ pub(crate) fn update_rows(storage: &Storage, txn: &Txn, t: &Table, fire: Option<
             Some(new) => {
                 let mut new = new;
                 check(&mut new)?;
-                done.extend(write_update(storage, txn, t, &[(key, old, new)], written)?);
+                done.extend(write_update(storage, txn, by, t, &[(key, old, new)], written)?);
             }
             None => written.push(false),
         }
@@ -4757,13 +4760,13 @@ pub(crate) fn update_rows(storage: &Storage, txn: &Txn, t: &Table, fire: Option<
 }
 
 /// Delete rows, after their BEFORE ROW triggers
-pub(crate) fn delete_rows(storage: &Storage, txn: &Txn, t: &Table, fire: Option<&Firing>, targets: Vec<(Vec<Datum>, Row)>, written: &mut Vec<bool>) -> PgResult<Vec<Row>> {
-    let Some(f) = fire.filter(|f| f.by_row(Op::Delete)) else { return write_delete(storage, txn, t, targets, written) };
+pub(crate) fn delete_rows(storage: &Storage, txn: &Txn, by: By, t: &Table, fire: Option<&Firing>, targets: Vec<(Vec<Datum>, Row)>, written: &mut Vec<bool>) -> PgResult<Vec<Row>> {
+    let Some(f) = fire.filter(|f| f.by_row(Op::Delete)) else { return write_delete(storage, txn, by, t, targets, written) };
     let mut done = vec![];
     for (key, old) in targets {
         not_modified_by_call(storage, txn, t, &key, "updated")?;
         match f.row(TriggerTiming::Before, Op::Delete, Some(&old), None)? {
-            Some(_) => done.extend(write_delete(storage, txn, t, vec![(key, old)], written)?),
+            Some(_) => done.extend(write_delete(storage, txn, by, t, vec![(key, old)], written)?),
             None => written.push(false),
         }
     }
@@ -4836,7 +4839,7 @@ pub(crate) fn fill_row(cat: &Catalog, info: &SessionInfo, t: &Table, items: &[In
 }
 
 /// ExecInsert()'s writes
-pub(crate) fn write_insert(storage: &Storage, txn: &Txn, t: &Table, new_rows: &[Row]) -> PgResult<()> {
+pub(crate) fn write_insert(storage: &Storage, txn: &Txn, by: By, t: &Table, new_rows: &[Row]) -> PgResult<()> {
     check_secondary_unique(storage, txn, t, &BTreeSet::new(), new_rows)?;
     for row in new_rows {
         let key = tree_key(storage, t, row);
@@ -4844,7 +4847,7 @@ pub(crate) fn write_insert(storage: &Storage, txn: &Txn, t: &Table, new_rows: &[
             let pk = t.unique.iter().find(|u| u.primary).unwrap();
             return Err(unique_violation(t, pk, row));
         }
-        add_index_entries(storage, txn, t, &key, row, None)?;
+        add_index_entries(storage, txn, by, t, &key, row)?;
     }
     Ok(())
 }
@@ -4860,14 +4863,14 @@ fn conflict_items(rel: &TargetRel, i: &InsertStmt, items: &mut Vec<InsertItem>) 
 }
 
 /// What ON CONFLICT decided, in order
-pub(crate) fn write_actions(storage: &Storage, txn: &Txn, t: &Table, c: &crate::conflict::Conflict, actions: Vec<crate::conflict::Action>) -> PgResult<Vec<Event>> {
+pub(crate) fn write_actions(storage: &Storage, txn: &Txn, by: By, t: &Table, c: &crate::conflict::Conflict, actions: Vec<crate::conflict::Action>) -> PgResult<Vec<Event>> {
     use crate::conflict::Action;
     let mut events = Vec::new();
     for a in actions {
         match a {
             Action::Select(_) => {}
             Action::Update { key, old, new } => {
-                let done = write_update(storage, txn, t, &[(key, old, new)], &mut Vec::new())?;
+                let done = write_update(storage, txn, by, t, &[(key, old, new)], &mut Vec::new())?;
                 events.extend(done.into_iter().map(|(o, n)| Event::Update(o, n)));
             }
             Action::Insert(row) => {
@@ -4878,7 +4881,9 @@ pub(crate) fn write_actions(storage: &Storage, txn: &Txn, t: &Table, c: &crate::
                     return Err(c.late(unique_violation(t, pk, &row), &pk.name));
                 }
                 for i in &t.indexes {
-                    add_index_entries(storage, txn, t, &key, &row, Some(&[i])).map_err(|e| c.late(e, &i.name))?;
+                    if let Some(vals) = indexing::values(storage, txn, by, t, i, &row)? {
+                        add_entry(storage, txn, t, i, &key, vals).map_err(|e| c.late(e, &i.name))?;
+                    }
                 }
                 events.push(Event::Insert(row));
             }
@@ -5104,7 +5109,7 @@ fn matching_rows(
     let src = TxnRows { storage, txn, catalog: cat };
     let ctx = ExecCtx::new(cat, &src, params, info);
     // UPDATE/DELETE ... WHERE <indexed columns>: visit only the matching key ranges
-    let choice = if ps.index_scans { optimizer::best_index(t, &q, 0) } else { None };
+    let choice = if ps.index_scans { optimizer::best_index(cat, t, &q, 0) } else { None };
     let rows = match choice {
         None => all()?,
         Some(ch) => {
@@ -5255,7 +5260,7 @@ fn update(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, u: &U
             if target.instead {
                 done.extend(f.row(TriggerTiming::InsteadOf, Op::Update, Some(old), Some(&new))?.map(|r| (n, old.clone(), r)));
             } else {
-                done.extend(update_rows(storage, txn, t, Some(f), vec![(key, old.clone(), new)], &check, &mut vec![])?.into_iter().map(|(o, r)| (n, o, r)));
+                done.extend(update_rows(storage, txn, (cat, info), t, Some(f), vec![(key, old.clone(), new)], &check, &mut vec![])?.into_iter().map(|(o, r)| (n, o, r)));
             }
         }
         let new_rows: Vec<Row> = if u.returning.is_empty() { vec![] } else { done.iter().map(|(n, _, r)| found.joined(*n, r.clone())).collect() };
@@ -5274,7 +5279,7 @@ fn update(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, u: &U
     let returned = returning_result(storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.returning, &new_rows, &|k| (Some(&targets[k].1), Some(&changes[k].1)), &|_| t.oid, params, param_types, false, &u.with, &u.from);
     let triples: Vec<(Vec<Datum>, Row, Row)> = changes.into_iter().zip(targets).map(|((k, new), (_, old))| (k, old.clone(), new)).collect();
     let mut written = Vec::new();
-    let pairs = write_update(storage, txn, t, &triples, &mut written)?;
+    let pairs = write_update(storage, txn, (cat, info), t, &triples, &mut written)?;
     let n = pairs.len();
     after_statement(&mut RiCtx::new(storage, txn, cat, info, ri), t, Batch { table: t.name.clone(), events: pairs.into_iter().map(|(o, n)| Event::Update(o, n)).collect(), ops: vec![Op::Update], updated, statement: false })?;
     storage.hide_as_before(txn, hidden);
@@ -5292,7 +5297,7 @@ pub(crate) fn not_modified_by_call(storage: &Storage, txn: &Txn, t: &Table, key:
     Ok(())
 }
 
-pub(crate) fn write_update(storage: &Storage, txn: &Txn, t: &Table, changes: &[(Vec<Datum>, Row, Row)], written: &mut Vec<bool>) -> PgResult<Vec<(Row, Row)>> {
+pub(crate) fn write_update(storage: &Storage, txn: &Txn, by: By, t: &Table, changes: &[(Vec<Datum>, Row, Row)], written: &mut Vec<bool>) -> PgResult<Vec<(Row, Row)>> {
     for (k, ..) in changes {
         not_modified_by_call(storage, txn, t, k, "updated")?;
     }
@@ -5316,26 +5321,30 @@ pub(crate) fn write_update(storage: &Storage, txn: &Txn, t: &Table, changes: &[(
         if KeyVec(new_key.clone()) == KeyVec(key.clone()) {
             if storage.write(txn, t.oid, key.clone(), WriteMode::Update, Some(row.clone()))? == Write::Done {
                 done.push((old.clone(), row.clone()));
-                let changed: Vec<&Index> = t.indexes.iter().filter(|i| index_values_differ(i, old, row)).collect();
-                remove_index_entries(storage, txn, t, key, old, Some(&changed))?;
-                in_place.push((key.clone(), row.clone(), changed));
+                for (k, (before, after)) in changed_indexes(storage, txn, by, t, old, row)? {
+                    if let Some(vals) = before {
+                        storage.write(txn, t.indexes[k].oid, index_entry(vals, key), WriteMode::Delete, None)?;
+                    }
+                    in_place.extend(after.map(|vals| (key, k, vals)));
+                }
             }
         } else if storage.write(txn, t.oid, key.clone(), WriteMode::Move, None)? == Write::Done {
-            remove_index_entries(storage, txn, t, key, old, None)?;
+            remove_index_entries(storage, txn, by, t, key, old)?;
             moved.push((new_key, row.clone()));
             done.push((old.clone(), row.clone()));
         }
         written.push(done.len() > before);
     }
-    for (key, row, changed) in &in_place {
-        add_index_entries(storage, txn, t, key, row, Some(changed))?;
+    // (row by row, or index by index within one)
+    for (key, k, vals) in in_place {
+        add_entry(storage, txn, t, &t.indexes[k], key, vals)?;
     }
     for (key, row) in moved {
         if storage.write(txn, t.oid, key.clone(), WriteMode::Insert, Some(row.clone()))? == Write::Duplicate {
             let pk = t.unique.iter().find(|u| u.primary).unwrap();
             return Err(unique_violation(t, pk, &row));
         }
-        add_index_entries(storage, txn, t, &key, &row, None)?;
+        add_index_entries(storage, txn, by, t, &key, &row)?;
     }
     Ok(done)
 }
@@ -5476,7 +5485,7 @@ fn copy_from(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, st
                     let pk = t.unique.iter().find(|u| u.primary).unwrap();
                     return Err(unique_violation(t, pk, &row));
                 }
-                add_index_entries(storage, txn, t, &key, &row, None)
+                add_index_entries(storage, txn, (cat, info), t, &key, &row)
             })();
             match r {
                 Ok(()) => inserted.push(row),
@@ -5524,7 +5533,7 @@ fn copy_from(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, st
                 if let Some(fam) = &fam {
                     let (leaf, row) = fam.route(&row, &ctx)?;
                     let Some(row) = fam.before_insert(&leaf, row, None, &ctx)? else { return Ok(None) };
-                    write_insert(storage, txn, leaf.t, std::slice::from_ref(&row)).map_err(|e| {
+                    write_insert(storage, txn, (cat, info), leaf.t, std::slice::from_ref(&row)).map_err(|e| {
                         // (the line only, for a row that would be buffered)
                         if leaf.by_row(Op::Insert) || volatile_defaults || e.sqlstate == WAIT_SQLSTATE { e } else { crate::copy::add_context(e, format!("COPY {}, line {}", names::bare(&t.name), pr.lineno)) }
                     })?;
@@ -5543,7 +5552,7 @@ fn copy_from(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, st
                 let pk = t.unique.iter().find(|u| u.primary).unwrap();
                 return Err(unique_violation(t, pk, &row));
             }
-            add_index_entries(storage, txn, t, &key, &row, None)?;
+            add_index_entries(storage, txn, (cat, info), t, &key, &row)?;
             Ok(Some(row))
         })();
         match r {
@@ -5580,13 +5589,13 @@ fn copy_from(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, st
 }
 
 /// ExecDelete()'s writes: the rows actually deleted; `written` says which
-pub(crate) fn write_delete(storage: &Storage, txn: &Txn, t: &Table, targets: Vec<(Vec<Datum>, Row)>, written: &mut Vec<bool>) -> PgResult<Vec<Row>> {
-    write_removal(storage, txn, t, targets, WriteMode::Delete, written)
+pub(crate) fn write_delete(storage: &Storage, txn: &Txn, by: By, t: &Table, targets: Vec<(Vec<Datum>, Row)>, written: &mut Vec<bool>) -> PgResult<Vec<Row>> {
+    write_removal(storage, txn, by, t, targets, WriteMode::Delete, written)
 }
 
 /// The same; WriteMode::Move for rows that go on in another partition: a
 /// statement that was waiting for one of them runs again and finds it there
-pub(crate) fn write_removal(storage: &Storage, txn: &Txn, t: &Table, targets: Vec<(Vec<Datum>, Row)>, mode: WriteMode, written: &mut Vec<bool>) -> PgResult<Vec<Row>> {
+pub(crate) fn write_removal(storage: &Storage, txn: &Txn, by: By, t: &Table, targets: Vec<(Vec<Datum>, Row)>, mode: WriteMode, written: &mut Vec<bool>) -> PgResult<Vec<Row>> {
     let mut deleted = Vec::new();
     for (k, _) in &targets {
         not_modified_by_call(storage, txn, t, k, "deleted")?;
@@ -5595,7 +5604,7 @@ pub(crate) fn write_removal(storage: &Storage, txn: &Txn, t: &Table, targets: Ve
         let done = storage.write(txn, t.oid, key.clone(), mode, None)? == Write::Done;
         written.push(done);
         if done {
-            remove_index_entries(storage, txn, t, &key, &row, None)?;
+            remove_index_entries(storage, txn, by, t, &key, &row)?;
             deleted.push(row);
         }
     }
@@ -5622,7 +5631,7 @@ fn delete(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, d: &D
         for (p, old, _) in places {
             let leaf = fam.leaf(p.oid)?;
             let old = fam.stored(&leaf, &p.key, &old)?;
-            for gone in delete_rows(storage, txn, leaf.t, leaf.fire.as_ref(), vec![(p.key, old)], &mut written)? {
+            for gone in delete_rows(storage, txn, (cat, info), leaf.t, leaf.fire.as_ref(), vec![(p.key, old)], &mut written)? {
                 done.add(leaf.t.oid, Event::Delete(gone));
             }
         }
@@ -5645,7 +5654,7 @@ fn delete(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, d: &D
             }
             done
         }
-        f => delete_rows(storage, txn, t, f.as_ref(), found.rows, &mut written)?,
+        f => delete_rows(storage, txn, (cat, info), t, f.as_ref(), found.rows, &mut written)?,
     };
     let n = deleted.len();
     let events = if target.instead { vec![] } else { deleted.into_iter().map(Event::Delete).collect() };
@@ -5827,8 +5836,16 @@ fn fkey_sql(t: &Table, f: &crate::catalog::ForeignKey) -> String {
 }
 
 pub(crate) fn index_sql(t: &Table, i: &Index) -> String {
-    let cols: Vec<String> = i.columns.iter().map(|&c| quote_ident(&t.columns[c].name)).collect();
-    format!("CREATE {}INDEX {} ON {} ({})", if i.unique { "UNIQUE " } else { "" }, quote_ident(&i.name), quote_ident(&t.name), cols.join(", ")) + &parent_sql(i.parent) + if i.valid { "" } else { " INVALID" }
+    let mut exprs = i.more.iter().flat_map(|m| &m.exprs);
+    let option = |k: usize| i.more.as_ref().and_then(|m| m.options.get(k)).map_or(String::new(), indexing::option_sql);
+    let cols: Vec<String> = i
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(k, &c)| if c == EXPR { format!("({})", exprs.next().expect("an expression for each").to_sql()) } else { quote_ident(&t.columns[c].name) } + &option(k))
+        .collect();
+    let pred = i.more.as_ref().and_then(|m| m.pred.as_ref()).map_or(String::new(), |p| format!(" WHERE ({})", p.to_sql()));
+    format!("CREATE {}INDEX {} ON {} ({}){pred}", if i.unique { "UNIQUE " } else { "" }, quote_ident(&i.name), quote_ident(&t.name), cols.join(", ")) + &parent_sql(i.parent) + if i.valid { "" } else { " INVALID" }
 }
 
 /// Is a relation or constraint name taken (in the catalog or in the table
@@ -5874,7 +5891,7 @@ fn add_unique(cat: &Catalog, t: &mut Table, cols: Vec<usize>, primary: bool, giv
             t.columns[c].not_null = true;
         }
     } else {
-        t.indexes.push(Index { name: name.clone(), oid: 0, columns: cols.clone(), unique: true, constraint: true, parent: 0, valid: true });
+        t.indexes.push(Index { name: name.clone(), oid: 0, columns: cols.clone(), unique: true, constraint: true, parent: 0, valid: true, more: None });
     }
     t.unique.push(UniqueConstraint { name, columns: cols, primary, parent: 0 });
     Ok(())
@@ -6134,11 +6151,11 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 t.fkeys.retain(|f| !f.columns.contains(&i) && !(f.ref_table == tc.name && f.ref_columns.contains(name)));
                 // constraints and indexes on the column go with it
                 t.unique.retain(|u| !u.columns.contains(&i));
-                t.indexes.retain(|x| !x.columns.contains(&i));
+                t.indexes.retain(|x| !x.uses(&tc, i));
                 t.columns.remove(i);
                 src.remove(i);
                 let shift = |c: &mut usize| {
-                    if *c > i {
+                    if *c > i && *c != EXPR {
                         *c -= 1;
                     }
                 };
@@ -6379,6 +6396,9 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 for c in t.columns.iter_mut().filter(|c| c.generated.is_some()) {
                     c.default.iter_mut().for_each(|e| rename_column_refs(e, from, to));
                 }
+                for x in t.indexes.iter_mut().filter_map(|x| x.more.as_mut()) {
+                    Arc::make_mut(x).each_expr_mut().for_each(|e| rename_column_refs(e, from, to));
+                }
                 // CHECK expressions and foreign keys name the column
                 for c in t.checks.iter_mut() {
                     rename_column_refs(&mut c.expr, from, to);
@@ -6459,6 +6479,9 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
             if c.enforced && !verify_checks.contains(&c.name) {
                 verify_checks.push(c.name.clone());
             }
+        }
+        for x in &mut t.indexes {
+            indexing::retype(cat, info, old, x);
         }
         for k in 0..t.fkeys.len() {
             resolve_fkey(cat, &t, k)?;
@@ -6570,16 +6593,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
         storage.create_tree(txn, oid)?;
         t.indexes[k].oid = oid;
         let idx = t.indexes[k].clone();
-        let mut seen: BTreeSet<KeyVec> = BTreeSet::new();
-        for (key, row) in &rows {
-            let vals = index_values(&idx, row);
-            if idx.unique && !vals.iter().any(|d| d.is_null()) && !seen.insert(KeyVec(vals.clone())) {
-                let names: Vec<&str> = idx.columns.iter().map(|&c| t.columns[c].name.as_str()).collect();
-                return Err(PgError::new(code::UNIQUE_VIOLATION, format!("could not create unique index \"{}\"", idx.name))
-                    .with_detail(format!("Key ({})=({}) is duplicated.", names.join(", "), format_row(&vals))));
-            }
-            storage.write(txn, oid, index_entry(&idx, key, row), WriteMode::Insert, Some(vec![]))?;
-        }
+        fill_index(storage, txn, (cat, info), &t, &idx, &rows).map_err(|e| if retype { PgError { position: None, ..e } } else { e })?;
     }
 
     // catalog: replace the table's and its indexes' definitions

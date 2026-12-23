@@ -786,7 +786,10 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
         }
         Statement::DropTrigger { table, if_exists, .. } => existing(table, *if_exists)?,
         Statement::RenameTrigger { table, .. } => existing(table, false)?,
-        Statement::CreateIndex(c) => existing(&mut c.table, false)?,
+        Statement::CreateIndex(c) => {
+            existing(&mut c.table, false)?;
+            c.elems.iter_mut().filter_map(|e| e.expr.as_mut()).chain(&mut c.pred).for_each(|e| Walk::new(&mut kept).expr(e));
+        }
         Statement::DropTable { names, if_exists, .. } | Statement::DropView { names, if_exists, .. } | Statement::DropSequence { names, if_exists, .. } | Statement::DropIndex { names, if_exists } => {
             for n in names {
                 existing(n, *if_exists)?;

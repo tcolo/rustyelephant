@@ -4,7 +4,7 @@
 use crate::acl::{Kind, Need, SELECT};
 use crate::analyze::{SessionInfo, errpos};
 use crate::ast::*;
-use crate::catalog::{Catalog, CommentTarget, Table};
+use crate::catalog::{Catalog, CommentTarget, Table, EXPR};
 use crate::error::{PgError, PgResult, code};
 use crate::names;
 use crate::syscat::not_null_name;
@@ -87,7 +87,7 @@ pub fn expand(cat: &Catalog, info: &SessionInfo, c: &CreateTableStmt) -> PgResul
         }
         if has(INDEXES) {
             for i in crate::inherit::indexes(t) {
-                let cols: Vec<String> = i.columns.iter().map(|&k| t.columns[k].name.clone()).collect();
+                let cols: Vec<String> = i.columns.iter().filter_map(|&k| t.columns.get(k)).map(|c| c.name.clone()).collect();
                 match i.constraint {
                     Some(primary) => {
                         // transformIndexConstraints(): the same one twice is one
@@ -98,9 +98,19 @@ pub fn expand(cat: &Catalog, info: &SessionInfo, c: &CreateTableStmt) -> PgResul
                     None => indexes.push(CreateIndexStmt {
                         name: None,
                         table: c.name.clone(),
-                        column_locs: vec![],
-                        opclasses: vec![None; cols.len()],
-                        columns: cols,
+                        elems: {
+                            let mut exprs = i.more.iter().flat_map(|m| m.exprs.iter().cloned());
+                            let option = |k: usize| i.more.as_ref().and_then(|m| m.options.get(k).cloned()).unwrap_or_default();
+                            i.columns
+                                .iter()
+                                .enumerate()
+                                .map(|(k, &c)| {
+                                    let expr = if c == EXPR { exprs.next() } else { None };
+                                    IndexElem { name: expr.is_none().then(|| t.columns[c].name.clone()), expr, desc: option(k).desc, nulls_first: Some(option(k).nulls_first), collation: option(k).collation, opclass: option(k).opclass, ..Default::default() }
+                                })
+                                .collect()
+                        },
+                        pred: i.more.as_ref().and_then(|m| m.pred.clone()),
                         unique: i.unique,
                         if_not_exists: false,
                         only: false,
