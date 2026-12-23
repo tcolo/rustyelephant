@@ -262,6 +262,11 @@ pub fn body_references(s: &Statement) -> Vec<String> {
     references(|w| w.statement(&s))
 }
 
+/// The same with its WITH queries, whose names are not
+pub fn statement_references(s: &Statement) -> Vec<String> {
+    references(|w| w.statement(s))
+}
+
 /// Does the query read `name`, unless captured by a WITH inside it?
 pub fn is_self_reference(s: &SelectStmt, name: &str) -> bool {
     references(|w| w.select(s)).iter().any(|n| n == name)

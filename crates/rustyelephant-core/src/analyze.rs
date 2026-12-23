@@ -143,7 +143,7 @@ pub struct SessionInfo {
     pub pid: i32,
     /// settings changed by set_config() in the running statement; the
     /// session applies them when the statement ends
-    pub set_config: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    pub set_config: std::sync::Arc<std::sync::Mutex<Vec<(String, String, bool)>>>,
     /// the running transaction's (oxid, snapshot), for pg_export_snapshot()
     pub txn_snapshot: Option<(u64, u64)>,
     /// in the body of a function: the names of its arguments

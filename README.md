@@ -271,8 +271,22 @@ Different from PostgreSQL:
 
 - **A cursor** locks all its rows when it is opened, not as they are fetched.
 - **Memory:** each locked row takes some memory until the transaction ends.
-- **`LOCK TABLE`** is accepted but locks nothing, and there are no advisory locks yet.
 - **`WHERE CURRENT OF`** does not exist yet.
+
+## Table and advisory locks
+
+- **`LOCK [TABLE] name, ... [IN mode MODE] [NOWAIT]`** in all eight modes; locking a view locks what it reads. Every statement takes the locks PostgreSQL's does (`ACCESS SHARE` to read, `ROW EXCLUSIVE` to write, `ACCESS EXCLUSIVE` for most of ALTER TABLE, DROP and TRUNCATE), so these also wait for transactions that have only read the table.
+- **Queues:** a lock that has to wait stops those that come later and conflict with it, as in PostgreSQL. If only the order of a queue makes a deadlock, the order changes; otherwise one session gets error 40P01, at once and not after `deadlock_timeout`.
+- **Advisory locks:** all of `pg_advisory_lock`, `pg_try_advisory_lock`, `pg_advisory_xact_lock`, `pg_advisory_unlock` and `pg_advisory_unlock_all`, shared and exclusive, with one or two keys.
+- **Timeouts:** `lock_timeout` and `statement_timeout`, with units (`'2s'`, `'5min'`).
+- **`SET LOCAL`** lasts until the transaction ends, and a transaction or savepoint that is rolled back takes back what it SET.
+- **To look at them:** `pg_locks` (table and advisory locks; not rows and transactions) and `pg_blocking_pids()`.
+
+Different from PostgreSQL:
+
+- **While a statement waits,** the table and row locks it has already taken itself are released, and it starts over afterwards; those of earlier statements stay. LOCK TABLE and advisory locks wait in place.
+- **`deadlock_timeout`** can be set but changes nothing. The same goes for the timeouts of idle sessions and of whole transactions.
+- **Relations of the system catalog** are not locked by the statements that read them.
 
 ## INSERT ... ON CONFLICT
 
@@ -460,6 +474,7 @@ python3 tests/driver/ddl_race_check.py 5440       # concurrent DDL on the same t
 python3 tests/driver/concurrent_dml_check.py 5440 # concurrent single statements, simple and extended protocol
 python3 tests/driver/deep_query_check.py 5440     # very deep and very long statements
 python3 tests/driver/json_check.py 5433 5440      # json and jsonb parameters and results, text and binary
+python3 tests/driver/table_lock_check.py 5433 5440  # table and advisory locks between sessions, timeouts
 python3 tests/driver/row_lock_check.py 5433 5440  # row locks between sessions, a job queue, a counter
 python3 tests/driver/trigger_check.py 5433 5440   # notices, deferred triggers, concurrent totals
 python3 tests/driver/sequence_check.py 5433 5440  # currval/lastval per session, concurrent nextval

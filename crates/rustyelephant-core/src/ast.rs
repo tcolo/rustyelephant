@@ -60,7 +60,7 @@ pub enum Statement {
     /// SET TRANSACTION SNAPSHOT 'id'
     SetTransactionSnapshot { id: String },
     /// LOCK [TABLE] names [IN mode MODE] [NOWAIT]
-    Lock { names: Vec<String> },
+    Lock { names: Vec<(String, Loc)>, mode: crate::storage::LockMode, nowait: bool },
     /// CREATE [OR REPLACE] [TEMP] VIEW name [(columns)] AS query
     /// [WITH [CASCADED | LOCAL] CHECK OPTION]
     CreateView(Box<CreateViewStmt>),
@@ -81,6 +81,8 @@ pub enum Statement {
     RollbackTo { name: String },
     /// SET name = value / SET name TO value (accepted, mostly ignored)
     Set { name: String, value: String },
+    /// SET LOCAL
+    SetLocal { name: String, value: String },
     /// RESET name / RESET ALL (None)
     Reset { name: Option<String> },
     /// SHOW name

@@ -1039,14 +1039,14 @@ impl<'a> Exec<'a> {
                 self.refresh();
                 Ok(nothing)
             }
-            Statement::Set { name, value } => {
+            Statement::Set { name, value } | Statement::SetLocal { name, value } => {
                 let name = name.to_lowercase();
                 let default = || crate::engine::default_settings().get(&name).cloned();
                 let value = match value.eq_ignore_ascii_case("default").then(default).flatten() {
                     Some(v) => v,
                     None => crate::engine::check_setting(&name, value)?,
                 };
-                self.set(name, value);
+                self.set(name, value, matches!(stmt, Statement::SetLocal { .. }));
                 Ok(nothing)
             }
             Statement::Reset { name: Some(name) } if !name.eq_ignore_ascii_case("timezone") => {
@@ -1055,7 +1055,7 @@ impl<'a> Exec<'a> {
                     return pg_err!(code::UNDEFINED_OBJECT, "unrecognized configuration parameter \"{name}\"");
                 }
                 let value = crate::engine::default_settings().remove(&name).unwrap_or_default();
-                self.set(name, value);
+                self.set(name, value, matches!(stmt, Statement::SetLocal { .. }));
                 Ok(nothing)
             }
             Statement::Show { name } => {
@@ -1072,7 +1072,7 @@ impl<'a> Exec<'a> {
             Statement::Copy(c) if c.filename.is_some() => pg_err!(code::FEATURE_NOT_SUPPORTED, "COPY with a file in a PL/pgSQL function is not implemented yet"),
             Statement::Copy(_) => pg_err!(code::FEATURE_NOT_SUPPORTED, "{COPY_ERROR}"),
             Statement::Utility { .. } => Ok(nothing),
-            s if crate::engine::defines(s) => {
+            s if crate::engine::defines(s) || matches!(s, Statement::Lock { .. }) => {
                 let mut ri = lock(&self.shared.ri).nested();
                 let r = crate::engine::utility(&self.db, self.txn, &self.cat, info, s, params, types, &mut ri).expect("a command that defines something")?;
                 lock(&self.shared.ri).deferred.append(&mut ri.deferred);
@@ -1094,14 +1094,14 @@ impl<'a> Exec<'a> {
 
     /// The rest of the statement sees the setting; the session gets it when
     /// the statement ends
-    fn set(&mut self, name: String, value: String) {
+    fn set(&mut self, name: String, value: String, local: bool) {
         if let ("timezone", Ok(tz)) = (name.as_str(), crate::datetime::zone_from_setting(&value)) {
             crate::datetime::set_ctx(crate::datetime::Ctx { tz, ..crate::datetime::ctx() });
         }
         let mut s = (*self.info.settings).clone();
         s.insert(name.clone(), value.clone());
         self.info.settings = Arc::new(s);
-        lock(&self.info.set_config).push((name, value));
+        lock(&self.info.set_config).push((name, value, local));
     }
 
     /// A function that was called may have defined something

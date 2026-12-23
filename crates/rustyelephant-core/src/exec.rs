@@ -56,9 +56,9 @@ pub trait RowSource {
     fn execute(&self, _stmt: &crate::ast::Statement, _params: &[Datum], _types: &[Option<DataType>], _info: &SessionInfo) -> PgResult<crate::engine::ExecResult> {
         pg_err!(code::FEATURE_NOT_SUPPORTED, "a function that changes data cannot be called here")
     }
-    /// the session that the given session waits for
-    fn blocking_pid(&self, _pid: i32) -> Option<i32> {
-        None
+    /// the sessions that the given session waits for
+    fn blocking_pids(&self, _pid: i32) -> Vec<i32> {
+        vec![]
     }
 }
 

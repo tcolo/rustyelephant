@@ -23,7 +23,7 @@ use crate::optimizer::{self, Settings};
 use crate::ast::TriggerTiming;
 use crate::ri::{Batch, Event, RiCtx, after_statement};
 use crate::trigger::{Changed, Firing, Op};
-use crate::storage::{self, LockStrength, CATALOG_TREE, CTID_SEQ, KeyRange, Options, Storage, Txn, WAIT_SQLSTATE, Write, WriteMode};
+use crate::storage::{self, LockMode, LockStrength, CATALOG_TREE, CTID_SEQ, KeyRange, Options, Storage, Txn, WAIT_SQLSTATE, Write, WriteMode};
 use crate::types::{DataType, Datum, compare_datums};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -326,7 +326,17 @@ struct TxnState {
     start: i64,
 }
 
+/// The settings when a transaction block began, and those to have when it
+/// commits: without what SET LOCAL did
+#[derive(Clone)]
+struct Guc {
+    before: BTreeMap<String, String>,
+    after: BTreeMap<String, String>,
+}
+
 struct Savepoint {
+    settings: BTreeMap<String, String>,
+    guc: Option<Guc>,
     name: String,
     /// what the storage rolls back to
     mark: crate::storage::Mark,
@@ -434,19 +444,152 @@ pub(crate) fn command_name(s: &Statement) -> &'static str {
         Statement::Copy(_) => "COPY",
         Statement::Call(_) => "CALL",
         Statement::Do { .. } => "DO",
-        Statement::Set { .. } => "SET",
+        Statement::Set { .. } | Statement::SetLocal { .. } => "SET",
         Statement::Explain { .. } => "EXPLAIN",
         s => writes(s).unwrap_or("a utility command"),
     }
 }
 
+/// The locks a statement takes on the tables it names, before it runs: on
+/// those it reads and those it changes
+fn statement_locks(cat: &Catalog, stmt: &Statement) -> Vec<(u32, LockMode)> {
+    fn relation(cat: &Catalog, name: &str, mode: LockMode, depth: usize, out: &mut Vec<(u32, LockMode)>) {
+        if let Some(t) = cat.tables.get(name) {
+            out.push((t.oid, mode));
+        } else if let Some(v) = cat.views.get(name)
+            && depth < 32
+        {
+            out.push((v.oid, mode));
+            let q = Statement::Select(Box::new(v.query.clone()));
+            for n in crate::parse_cte::statement_references(&q) {
+                relation(cat, &n, LockMode::AccessShare, depth + 1, out);
+            }
+        }
+    }
+    fn targets(cat: &Catalog, s: &Statement, out: &mut Vec<(u32, LockMode)>) {
+        let name = match s {
+            Statement::Insert(i) => Some(&i.table),
+            Statement::Update(u) => Some(&u.table),
+            Statement::Delete(d) => Some(&d.table),
+            Statement::Merge(m) => Some(&m.table),
+            _ => None,
+        };
+        if let Some(n) = name {
+            relation(cat, n, LockMode::RowExclusive, 0, out);
+        }
+        for c in s.with().into_iter().flat_map(|w| &w.ctes) {
+            c.dml.iter().for_each(|d| targets(cat, d, out));
+        }
+    }
+    let mut out = Vec::new();
+    let of_query = |q: &SelectStmt, out: &mut Vec<(u32, LockMode)>| {
+        // isLockedRefname(): those of FOR UPDATE and so on
+        for l in &q.locking {
+            for f in &q.from {
+                if let FromItem::Table { name, alias, .. } = f
+                    && (l.rels.is_empty() || l.rels.iter().any(|r| r.0 == *alias.as_ref().unwrap_or(name)))
+                    && !q.with.iter().flat_map(|w| &w.ctes).any(|c| c.name == *name)
+                {
+                    relation(cat, name, LockMode::RowShare, 0, out);
+                }
+            }
+        }
+        let s = Statement::Select(Box::new(q.clone()));
+        targets(cat, &s, out);
+        let locked = out.clone();
+        crate::parse_cte::statement_references(&s).iter().for_each(|n| relation(cat, n, LockMode::AccessShare, 0, out));
+        // (one that is read elsewhere too gets the weaker lock with it)
+        out.retain(|l| l.1 != LockMode::AccessShare || !locked.iter().any(|o| o.0 == l.0));
+    };
+    match stmt {
+        Statement::Select(q) | Statement::DeclareCursor { query: q, .. } | Statement::CreateTableAs { query: q, .. } => of_query(q, &mut out),
+        Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => {
+            targets(cat, stmt, &mut out);
+            crate::parse_cte::statement_references(stmt).iter().for_each(|n| relation(cat, n, LockMode::AccessShare, 0, &mut out));
+        }
+        Statement::Explain { stmt, .. } => return statement_locks(cat, stmt),
+        Statement::Copy(c) => {
+            if let Some(t) = &c.table {
+                relation(cat, t, if c.is_from { LockMode::RowExclusive } else { LockMode::AccessShare }, 0, &mut out);
+            }
+            if let Some(q) = &c.query {
+                of_query(q, &mut out);
+            }
+        }
+        Statement::CopyFromData { stmt: c, .. } => c.table.iter().for_each(|t| relation(cat, t, LockMode::RowExclusive, 0, &mut out)),
+        Statement::Truncate { names, .. } => names.iter().for_each(|t| relation(cat, t, LockMode::AccessExclusive, 0, &mut out)),
+        _ => {}
+    }
+    out
+}
+
+/// LockTableCommand()
+fn lock_tables(db: &Database, txn: &Txn, info: &SessionInfo, names: &[(String, crate::ast::Loc)], mode: LockMode, nowait: bool) -> PgResult<ExecResult> {
+    let storage = &db.storage;
+    let mut cat = db.catalog(txn, info)?;
+    for (name, _) in names {
+        // the relation, then those that a view reads
+        let mut todo = vec![name.clone()];
+        let mut done = Vec::new();
+        while let Some(n) = todo.pop() {
+            loop {
+                let oid = match (cat.tables.get(&n), cat.views.get(&n)) {
+                    (Some(t), _) => t.oid,
+                    (_, Some(v)) => {
+                        let q = Statement::Select(Box::new(v.query.clone()));
+                        let below: Vec<String> = crate::parse_cte::statement_references(&q).into_iter().filter(|r| !done.contains(r) && !todo.contains(r)).collect();
+                        todo.extend(below.into_iter().rev());
+                        v.oid
+                    }
+                    _ if crate::syscat::lookup(&n).is_some() => crate::syscat::lookup(&n).expect("just seen").oid,
+                    // something else that a view reads
+                    _ if !done.is_empty() => break,
+                    _ => {
+                        let kind = if cat.sequences.contains_key(&n) {
+                            "sequences"
+                        } else if cat.relation_exists(&n) {
+                            "indexes"
+                        } else {
+                            return pg_err!(code::UNDEFINED_TABLE, "relation \"{n}\" does not exist");
+                        };
+                        return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("cannot lock relation \"{n}\"")).with_detail(format!("This operation is not supported for {kind}.")));
+                    }
+                };
+                match storage.lock_table_now(txn, oid, mode, nowait)? {
+                    None => return pg_err!("55P03", "could not obtain lock on relation \"{n}\""),
+                    Some(false) => break,
+                    // it may be another one by now, or none
+                    Some(true) => {
+                        if txn.read_committed() {
+                            storage.refresh(txn);
+                        }
+                        cat = db.catalog(txn, info)?;
+                    }
+                }
+                if [cat.tables.get(&n).map(|t| t.oid), cat.views.get(&n).map(|v| v.oid)].contains(&Some(oid)) {
+                    break;
+                }
+            }
+            done.push(n);
+        }
+    }
+    // what comes next sees all that was done before the lock, in a function too
+    if txn.read_committed() {
+        storage.refresh(txn);
+    }
+    Ok(ExecResult::command("LOCK TABLE"))
+}
+
 /// The commands that define things, and TRUNCATE. None: another statement
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>], ri: &mut crate::ri::RiState) -> Option<PgResult<ExecResult>> {
+    let storage = &db.storage;
+    if let Statement::Lock { names, mode, nowait } = stmt {
+        return Some(lock_tables(db, txn, info, names, *mode, *nowait));
+    }
     if !defines(stmt) {
         return None;
     }
-    let storage = &db.storage;
     let ps = planner_settings(&info.settings);
     let part = Part { storage, cat, info, params, param_types, ps: &ps };
     Some((|| {
@@ -754,12 +897,44 @@ pub(crate) fn check_setting(name: &str, value: &str) -> PgResult<String> {
             "off" | "false" | "no" | "0" | "f" | "n" | "" => "off".to_string(),
             _ => return pg_err!(code::INVALID_PARAMETER_VALUE, "parameter \"plpgsql.print_strict_params\" requires a Boolean value"),
         },
+        "statement_timeout" | "lock_timeout" | "deadlock_timeout" | "transaction_timeout" | "idle_in_transaction_session_timeout" | "idle_session_timeout" => {
+            let ms = parse_millis(name, value)?;
+            // convert_int_from_base_unit(): the largest unit that fits
+            let units = [("d", 86_400_000), ("h", 3_600_000), ("min", 60_000), ("s", 1000), ("ms", 1)];
+            match units.iter().find(|u| ms > 0 && ms % u.1 == 0) {
+                Some((u, n)) => format!("{}{u}", ms / n),
+                None => "0".into(),
+            }
+        }
         "bytea_output" => crate::adt::bytea::parse_output_setting(value)?.to_string(),
         "intervalstyle" if !value.eq_ignore_ascii_case("postgres") => {
             return pg_err!(code::FEATURE_NOT_SUPPORTED, "only IntervalStyle postgres is implemented yet");
         }
         _ => value.to_string(),
     })
+}
+
+/// parse_int() of a setting in milliseconds
+fn parse_millis(name: &str, value: &str) -> PgResult<i64> {
+    let v = value.trim();
+    let digits = v.find(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | '-' | '+')).unwrap_or(v.len());
+    let bad = || PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"{name}\": \"{value}\""));
+    let n: f64 = v[..digits].parse().map_err(|_| bad())?;
+    let factor = match v[digits..].trim() {
+        "" | "ms" => 1.0,
+        "us" => 0.001,
+        "s" => 1000.0,
+        "min" => 60_000.0,
+        "h" => 3_600_000.0,
+        "d" => 86_400_000.0,
+        _ => return Err(bad().with_hint("Valid units for this parameter are \"us\", \"ms\", \"s\", \"min\", \"h\", and \"d\".")),
+    };
+    let ms = (n * factor).round();
+    let min = if name == "deadlock_timeout" { 1 } else { 0 };
+    if ms < min as f64 || ms > i32::MAX as f64 {
+        return pg_err!(code::INVALID_PARAMETER_VALUE, "{ms} ms is outside the valid range for parameter \"{name}\" ({min} ms .. 2147483647 ms)");
+    }
+    Ok(ms as i64)
 }
 
 /// ClassifyUtilityCommandAsReadOnly() and ExecCheckXactReadOnly(): the
@@ -839,6 +1014,8 @@ pub struct Session {
     cursors: Arc<Mutex<Cursors>>,
     /// what deferred triggers had to say at the end of the transaction
     late_notices: Vec<(&'static str, String)>,
+    /// what the transaction block has set
+    guc: Option<Guc>,
 }
 
 /// A cursor: its query's result, read with FETCH / MOVE
@@ -914,6 +1091,7 @@ impl Drop for Session {
         if let Some(t) = self.txn.take() {
             let _ = self.db.storage.abort(t.txn);
         }
+        self.db.storage.unlock_session(self.info.pid);
     }
 }
 
@@ -944,6 +1122,12 @@ pub(crate) fn default_settings() -> BTreeMap<String, String> {
         ("default_table_access_method", "orioledb"),
         ("enable_indexscan", "on"),
         ("bytea_output", "hex"),
+        ("statement_timeout", "0"),
+        ("lock_timeout", "0"),
+        ("deadlock_timeout", "1s"),
+        ("transaction_timeout", "0"),
+        ("idle_in_transaction_session_timeout", "0"),
+        ("idle_session_timeout", "0"),
     ] {
         m.insert(k.to_string(), v.to_string());
     }
@@ -971,12 +1155,20 @@ fn keyed(table: &str, (mut key, mut row): (Vec<Datum>, Row)) -> Row {
     row
 }
 
+impl TxnRows<'_> {
+    /// Those who read a table wait only for who has it for himself alone
+    fn read_lock(&self, t: &Table) -> PgResult<()> {
+        self.storage.lock_for_read(self.txn, t.oid)
+    }
+}
+
 impl RowSource for TxnRows<'_> {
     fn scan(&self, table: &str) -> PgResult<Vec<Row>> {
         let t = self
             .catalog
             .scanned(table)
             .ok_or_else(|| PgError::new(code::UNDEFINED_TABLE, format!("relation \"{table}\" does not exist")))?;
+        self.read_lock(t)?;
         Ok(self.storage.scan(self.txn, t.oid)?.into_iter().map(|r| keyed(table, r)).collect())
     }
 
@@ -985,6 +1177,7 @@ impl RowSource for TxnRows<'_> {
             return Ok((self.scan(table)?, None));
         }
         let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
+        self.read_lock(t)?;
         self.storage.scan_first(self.txn, t.oid, n)
     }
 
@@ -995,11 +1188,13 @@ impl RowSource for TxnRows<'_> {
 
     fn index_scan(&self, table: &str, index: &str, range: &KeyRange) -> PgResult<Vec<Row>> {
         let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
+        self.read_lock(t)?;
         Ok(rows_by_index(self.storage, self.txn, t, index, range)?.into_iter().map(|r| keyed(table, r)).collect())
     }
 
     fn index_scan_all(&self, table: &str, index: &str, ranges: &[KeyRange]) -> PgResult<Vec<Row>> {
         let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
+        self.read_lock(t)?;
         Ok(rows_by_index_ranges(self.storage, self.txn, t, index, ranges)?.into_iter().map(|r| keyed(table, r)).collect())
     }
 
@@ -1024,8 +1219,8 @@ impl RowSource for TxnRows<'_> {
         Ok(r)
     }
 
-    fn blocking_pid(&self, pid: i32) -> Option<i32> {
-        self.storage.blocking_pid(pid)
+    fn blocking_pids(&self, pid: i32) -> Vec<i32> {
+        self.storage.blocking_pids(pid)
     }
 }
 
@@ -1075,7 +1270,7 @@ impl Session {
         settings.insert("timezone".into(), tz.name().to_string());
         let cursors: Arc<Mutex<Cursors>> = Default::default();
         let info = SessionInfo { user: user.to_string(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default(), seq: Some(Arc::new(crate::sequence::SeqSession::new(db.clone()))), pid: 0, set_config: Default::default(), txn_snapshot: None, fn_args: None, calls: Default::default(), cursors: cursors.clone(), portals: Default::default(), transitions: Default::default() };
-        Session { db, late_notices: vec![], interrupt: Default::default(), txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, pending_copy: None, copy_buf: Vec::new(), copy_too_large: false, prepared: HashMap::new(), cursors }
+        Session { db, late_notices: vec![], interrupt: Default::default(), txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, pending_copy: None, copy_buf: Vec::new(), copy_too_large: false, prepared: HashMap::new(), cursors, guc: None }
     }
 
     /// Date/time context for this session (time zone, transaction start).
@@ -1157,17 +1352,20 @@ impl Session {
             return Ok(());
         }
         let mut t = self.txn.take().unwrap();
-        if t.failed {
+        let r = if t.failed {
             self.ri.reset();
             let _ = self.db.storage.abort(t.txn);
-            Ok(())
+            self.end_settings(false);
+            return Ok(());
         } else if let Err(e) = self.run_deferred(&mut t) {
             self.ri.reset();
             let _ = self.db.storage.abort(t.txn);
             Err(e)
         } else {
             self.db.storage.commit(t.txn)
-        }
+        };
+        self.end_settings(r.is_ok());
+        r
     }
 
     /// The extended protocol: an Execute outside a transaction block runs
@@ -1367,14 +1565,66 @@ impl Session {
         crate::stack::set_stack_base();
         self.interrupt.enter();
         let _memory = crate::memory::begin_statement();
+        let _timer = self.interrupt.time_out_after(self.millis("statement_timeout"));
         let r = self.execute_stmt_guts(stmt, params, param_types);
         let set = std::mem::take(&mut *self.info.set_config.lock().unwrap_or_else(|e| e.into_inner()));
         if r.is_ok() {
-            for (name, value) in set {
-                self.execute_stmt_guts(&Statement::Set { name, value }, &[], &[])?;
+            let outside = self.txn.is_none();
+            for (name, value, local) in set {
+                self.autocommit_stmt = outside;
+                if TXN_SETTINGS.contains(&name.to_lowercase().as_str()) {
+                    self.execute_stmt_guts(&Statement::Set { name, value }, &[], &[])?;
+                } else if !(outside && local) {
+                    let name = name.to_lowercase();
+                    let value = if value.eq_ignore_ascii_case("default") { self.default_setting(&name) } else { value };
+                    self.apply_setting(&name, &value, local)?;
+                }
             }
         }
         r
+    }
+
+    /// A setting in milliseconds
+    fn millis(&self, name: &str) -> u64 {
+        self.settings.get(name).and_then(|v| parse_millis(name, v).ok()).unwrap_or(0) as u64
+    }
+
+    /// SET and SET LOCAL. What a transaction block sets is undone if it
+    /// fails, and SET LOCAL when it ends
+    fn apply_setting(&mut self, name: &str, value: &str, local: bool) -> PgResult<()> {
+        let value = check_setting(name, value)?;
+        if name == "timezone" {
+            self.tz = crate::datetime::zone_from_setting(&value)?;
+        }
+        if !self.autocommit_stmt {
+            let g = self.guc.get_or_insert_with(|| Guc { before: self.settings.clone(), after: self.settings.clone() });
+            if !local {
+                g.after.insert(name.to_string(), value.clone());
+            }
+        }
+        self.settings.insert(name.to_string(), value);
+        self.info.settings = Arc::new(self.settings.clone());
+        Ok(())
+    }
+
+    fn restore_settings(&mut self, mut s: BTreeMap<String, String>) {
+        for n in TXN_SETTINGS {
+            if let Some(v) = self.settings.get(n) {
+                s.insert(n.to_string(), v.clone());
+            }
+        }
+        if let Some(Ok(tz)) = s.get("timezone").map(|z| crate::datetime::zone_from_setting(z)) {
+            self.tz = tz;
+        }
+        self.settings = s;
+        self.info.settings = Arc::new(self.settings.clone());
+    }
+
+    /// AtEOXact_GUC()
+    fn end_settings(&mut self, committed: bool) {
+        if let Some(g) = self.guc.take() {
+            self.restore_settings(if committed { g.after } else { g.before });
+        }
     }
 
     /// bytea_output = escape?
@@ -1455,7 +1705,7 @@ impl Session {
                 self.set_modes(modes)?;
                 return Ok(r);
             }
-            Statement::Set { name, value } if TXN_SETTINGS.contains(&name.to_lowercase().as_str()) => {
+            Statement::Set { name, value } | Statement::SetLocal { name, value } if TXN_SETTINGS.contains(&name.to_lowercase().as_str()) => {
                 let name = name.to_lowercase();
                 let mode = if value.eq_ignore_ascii_case("default") { Err(cannot_reset(&name)) } else { mode_setting(&name, value) };
                 let r = match mode {
@@ -1488,6 +1738,10 @@ impl Session {
                 // portals end with the transaction, except held ones it committed
                 self.open_cursors().retain(|_, c| c.hold && (committed || !c.in_txn));
                 self.open_cursors().values_mut().for_each(|c| c.in_txn = false);
+                let settings_stay = !t.failed && commit;
+                if !settings_stay {
+                    self.end_settings(false);
+                }
                 let mut r = if t.failed || !commit {
                     self.ri.reset();
                     storage.abort(t.txn)?;
@@ -1497,9 +1751,12 @@ impl Session {
                     if let Err(e) = self.run_deferred(&mut t) {
                         self.ri.reset();
                         storage.abort(t.txn)?;
+                        self.end_settings(false);
                         return Err(e);
                     }
-                    storage.commit(t.txn)?;
+                    let done = storage.commit(t.txn);
+                    self.end_settings(done.is_ok());
+                    done?;
                     ExecResult { notices: self.take_notices(), ..ExecResult::command("COMMIT") }
                 };
                 if *chain {
@@ -1519,7 +1776,7 @@ impl Session {
                     return pg_err!(code::IN_FAILED_SQL_TRANSACTION, "current transaction is aborted, commands ignored until end of transaction block");
                 }
                 let m = storage.mark(&t.txn);
-                t.savepoints.push(Savepoint { name: name.clone(), mark: m, read_only: t.modes.read_only });
+                t.savepoints.push(Savepoint { name: name.clone(), mark: m, read_only: t.modes.read_only, settings: self.settings.clone(), guc: self.guc.clone() });
                 self.ri.marks.push(self.ri.deferred.len());
                 return Ok(ExecResult::command("SAVEPOINT"));
             }
@@ -1558,6 +1815,11 @@ impl Session {
                 self.ri.marks.truncate(i + 1);
                 storage.rollback_to(&t.txn, m)?;
                 t.failed = false;
+                let (settings, guc) = (t.savepoints[i].settings.clone(), t.savepoints[i].guc.clone());
+                if self.guc.is_some() {
+                    self.restore_settings(settings);
+                    self.guc = guc;
+                }
                 return Ok(ExecResult::command("ROLLBACK"));
             }
             Statement::Vacuum { vacuum: true, .. } if self.txn.as_ref().is_some_and(|t| !t.implicit) => {
@@ -1566,6 +1828,15 @@ impl Session {
             Statement::Utility { tag } => {
                 if tag == "DISCARD ALL" && self.txn.as_ref().is_some_and(|t| !t.implicit) {
                     return pg_err!(code::ACTIVE_SQL_TRANSACTION, "DISCARD ALL cannot run inside a transaction block");
+                }
+                if tag == "DISCARD ALL" {
+                    // DiscardAll()
+                    self.open_cursors().clear();
+                    for n in self.settings.keys().filter(|k| !TXN_SETTINGS.contains(&k.as_str())).cloned().collect::<Vec<_>>() {
+                        self.apply_setting(&n, &self.default_setting(&n), false)?;
+                    }
+                    self.prepared.clear();
+                    storage.unlock_session(self.info.pid);
                 }
                 return Ok(ExecResult::command(tag.clone()));
             }
@@ -1648,6 +1919,7 @@ impl Session {
                 match r {
                     Err(e) if e.sqlstate == WAIT_SQLSTATE => {
                         storage.rollback_to(&state.txn, mark)?;
+                        storage.undo_session_locks(&state.txn);
                         if let Err(e) = storage.wait(&state.txn) {
                             break Err(e);
                         }
@@ -1658,11 +1930,13 @@ impl Session {
                     Err(e) if each_statement && !autocommit && e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 1000 => {
                         attempts += 1;
                         storage.rollback_to(&state.txn, mark)?;
+                        storage.undo_session_locks(&state.txn);
                         storage.refresh(&state.txn);
                     }
                     Err(e) if restartable && e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 1000 => {
                         // single statement: retry with a new snapshot (read committed behavior)
                         attempts += 1;
+                        storage.undo_session_locks(&state.txn);
                         storage.abort(std::mem::replace(&mut state.txn, storage.begin_for(self.info.pid)))?;
                     }
                     Err(e) => {
@@ -1820,6 +2094,7 @@ impl Session {
         let calls = Arc::new(crate::functions::Calls { read_only: self.info.settings.get("transaction_read_only").is_some_and(|v| v == "on"), ri: Mutex::new(self.ri.nested()), non_atomic: self.autocommit_stmt && matches!(stmt, Statement::Call(_) | Statement::Do { .. }), ..Default::default() });
         let db = self.db.clone();
         db.storage.begin_statement(txn);
+        db.storage.set_lock_timeout(txn, self.millis("lock_timeout"));
         txn.set_read_committed(self.info.settings.get("transaction_isolation").is_none_or(|v| v.starts_with("read")));
         let open: Vec<String> = self.open_cursors().keys().cloned().collect();
         let mut r = self.execute_with(stmt, txn, params, param_types, calls.clone());
@@ -1853,6 +2128,12 @@ impl Session {
         let storage = &db.storage;
         let cat = db.catalog(txn, &info)?;
         let ps = self.planner_settings();
+        for (table, mode) in statement_locks(&cat, stmt) {
+            storage.lock_table(txn, table, mode)?;
+        }
+        if matches!(stmt, Statement::Lock { .. }) && self.autocommit_stmt {
+            return pg_err!(code::NO_ACTIVE_SQL_TRANSACTION, "LOCK TABLE can only be used in transaction blocks");
+        }
         if let Some(r) = utility(&db, txn, &cat, &info, stmt, params, param_types, &mut self.ri) {
             return r;
         }
@@ -2026,17 +2307,7 @@ impl Session {
                 }
                 Ok(ExecResult::command("SET"))
             }
-            Statement::Lock { names } => {
-                if self.autocommit_stmt {
-                    return pg_err!(code::NO_ACTIVE_SQL_TRANSACTION, "LOCK TABLE can only be used in transaction blocks");
-                }
-                for n in names {
-                    if !cat.tables.contains_key(n) && !cat.sequences.contains_key(n) {
-                        return Err(cat.missing(n));
-                    }
-                }
-                Ok(ExecResult::command("LOCK TABLE"))
-            }
+            Statement::Lock { .. } => unreachable!(),
             Statement::Prepare { .. } | Statement::Execute { .. } | Statement::Deallocate { .. } => unreachable!(),
             Statement::SetConstraints { names, deferred } => {
                 // WarnNoTransactionBlock()
@@ -2096,7 +2367,7 @@ impl Session {
                         return pg_err!(code::UNDEFINED_OBJECT, "unrecognized configuration parameter \"{n}\"");
                     }
                     let v = self.default_setting(&n);
-                    self.execute_stmt(&Statement::Set { name: n, value: v }, &[], &[])?;
+                    self.apply_setting(&n, &v, false)?;
                 }
                 Ok(ExecResult::command("RESET"))
             }
@@ -2120,18 +2391,24 @@ impl Session {
                 }
                 Ok(ExecResult::command("SET"))
             }
-            Statement::Set { name, value } if value.eq_ignore_ascii_case("default") => {
-                let v = self.default_setting(&name.to_lowercase());
-                self.execute_stmt(&Statement::Set { name: name.clone(), value: v }, &[], &[])
-            }
             Statement::Set { name, value } => {
                 let name = name.to_lowercase();
-                let value = check_setting(&name, value)?;
-                if name == "timezone" {
-                    self.tz = crate::datetime::zone_from_setting(&value)?;
+                let value = if value.eq_ignore_ascii_case("default") { self.default_setting(&name) } else { value.clone() };
+                self.apply_setting(&name, &value, false)?;
+                Ok(ExecResult::command("SET"))
+            }
+            Statement::SetLocal { name, value } => {
+                if ["session_authorization", "role"].contains(&name.to_lowercase().as_str()) {
+                    let r = self.execute_with(&Statement::Set { name: name.clone(), value: value.clone() }, txn, params, param_types, info.calls.clone())?;
+                    return Ok(if self.autocommit_stmt { r.with_warning("SET LOCAL can only be used in transaction blocks") } else { r });
                 }
-                self.settings.insert(name, value);
-                self.info.settings = Arc::new(self.settings.clone());
+                let name = name.to_lowercase();
+                let value = if value.eq_ignore_ascii_case("default") { self.default_setting(&name) } else { value.clone() };
+                if self.autocommit_stmt {
+                    check_setting(&name, &value)?;
+                    return Ok(ExecResult::command("SET").with_warning("SET LOCAL can only be used in transaction blocks"));
+                }
+                self.apply_setting(&name, &value, true)?;
                 Ok(ExecResult::command("SET"))
             }
             Statement::Show { name } => {
@@ -2170,7 +2447,7 @@ fn cannot_reset(name: &str) -> PgError {
 fn takes_snapshot(s: &Statement) -> bool {
     !matches!(
         s,
-        Statement::Set { .. } | Statement::Reset { .. } | Statement::Show { .. } | Statement::SetTransaction { .. } | Statement::SetConstraints { .. } | Statement::Lock { .. } | Statement::Fetch { .. } | Statement::CloseCursor { .. } | Statement::Prepare { .. } | Statement::Deallocate { .. }
+        Statement::Set { .. } | Statement::SetLocal { .. } | Statement::Reset { .. } | Statement::Show { .. } | Statement::SetTransaction { .. } | Statement::SetConstraints { .. } | Statement::Lock { .. } | Statement::Fetch { .. } | Statement::CloseCursor { .. } | Statement::Prepare { .. } | Statement::Deallocate { .. }
     )
 }
 
@@ -3151,7 +3428,7 @@ fn create_index(storage: &Storage, txn: &Txn, cat: &Catalog, ci: &CreateIndexStm
         None => choose_index_name(cat, &t.name, &ci.columns),
     };
     // like CREATE INDEX's ShareLock: block writers, wait for running ones
-    storage.mark_ddl_shared(txn, t.oid)?;
+    storage.mark_ddl_index(txn, t.oid)?;
     let oid = storage.alloc_oid();
     storage.create_tree(txn, oid)?;
     let cols: Vec<String> = ci.columns.iter().map(|c| quote_ident(c)).collect();

@@ -4,6 +4,7 @@
 
 use crate::ast::*;
 use crate::error::{PgError, PgResult, code};
+use crate::storage::LockMode;
 use crate::scan::{Scanned, Spanned, Token, tokenize};
 
 /// Reserved keywords (gram.y "reserved_keyword" plus a few col_name ones
@@ -584,22 +585,25 @@ impl<'a> Parser<'a> {
                 "lock" => {
                     self.next();
                     self.eat_kw("table");
-                    self.eat_kw("only");
-                    let mut names = vec![self.qualified_name()?];
-                    while self.eat(&Token::Comma) {
-                        names.push(self.qualified_name()?);
-                    }
-                    // IN lock_type MODE
-                    if self.eat_kw("in") {
-                        while !self.eat_kw("mode") {
-                            if !matches!(self.peek(), Token::Word(_)) {
-                                return Err(self.syntax_error());
-                            }
-                            self.next();
+                    let mut names = vec![];
+                    loop {
+                        // relation_expr
+                        let only = self.eat_kw("only");
+                        let paren = only && self.eat(&Token::LParen);
+                        let loc = self.loc();
+                        names.push((self.qualified_name()?, loc));
+                        if paren {
+                            self.expect(&Token::RParen)?;
+                        } else if !only {
+                            self.eat_op("*");
+                        }
+                        if !self.eat(&Token::Comma) {
+                            break;
                         }
                     }
-                    self.eat_kw("nowait");
-                    Ok(Statement::Lock { names })
+                    let mode = if self.eat_kw("in") { self.lock_mode()? } else { LockMode::AccessExclusive };
+                    let nowait = self.eat_kw("nowait");
+                    Ok(Statement::Lock { names, mode, nowait })
                 }
                 "discard" => {
                     self.next();
@@ -820,9 +824,18 @@ impl<'a> Parser<'a> {
             return Ok(Statement::SetTransaction { session, modes });
         }
         let authorization = |p: &Self, i| p.is_kw_at(i, "session") && p.is_kw_at(i + 1, "authorization");
-        if !authorization(self, 0) {
-            let _ = self.eat_kw("session") || self.eat_kw("local");
+        if !authorization(self, 0) && !self.eat_kw("session") && self.eat_kw("local") {
+            return Ok(match self.set_rest()? {
+                Statement::Set { name, value } => Statement::SetLocal { name, value },
+                s => s,
+            });
         }
+        self.set_rest()
+    }
+
+    /// set_rest, generic and special
+    fn set_rest(&mut self) -> PgResult<Statement> {
+        let authorization = |p: &Self, i| p.is_kw_at(i, "session") && p.is_kw_at(i + 1, "authorization");
         let role = self.is_kw("role") && matches!(self.toks[self.i + 1].tok, Token::Word(_) | Token::QuotedIdent(_) | Token::String(_)) && !self.is_kw_at(1, "to");
         if authorization(self, 0) || role {
             self.next();
@@ -877,6 +890,14 @@ impl<'a> Parser<'a> {
                 Token::Word(w) => parts.push(w),
                 Token::QuotedIdent(s) | Token::String(s) => parts.push(s),
                 Token::Integer(s) | Token::Float(s) => parts.push(s),
+                // NumericOnly
+                _ if (self.is_op("-") || self.is_op("+")) && matches!(self.peek_at(1), Token::Integer(_) | Token::Float(_)) => {
+                    let minus = self.is_op("-");
+                    self.next();
+                    if let Token::Integer(s) | Token::Float(s) = self.peek().clone() {
+                        parts.push(if minus { format!("-{s}") } else { s });
+                    }
+                }
                 _ => return Err(self.syntax_error()),
             }
             self.next();
@@ -3770,6 +3791,40 @@ impl<'a> Parser<'a> {
             self.for_locking_clause(&mut s.locking)?;
         }
         Ok(())
+    }
+
+    /// lock_type MODE
+    fn lock_mode(&mut self) -> PgResult<LockMode> {
+        let m = if self.eat_kw("access") {
+            if self.eat_kw("share") {
+                LockMode::AccessShare
+            } else {
+                self.expect_kw("exclusive")?;
+                LockMode::AccessExclusive
+            }
+        } else if self.eat_kw("row") {
+            if self.eat_kw("share") {
+                LockMode::RowShare
+            } else {
+                self.expect_kw("exclusive")?;
+                LockMode::RowExclusive
+            }
+        } else if self.eat_kw("exclusive") {
+            LockMode::Exclusive
+        } else {
+            self.expect_kw("share")?;
+            if self.eat_kw("update") {
+                self.expect_kw("exclusive")?;
+                LockMode::ShareUpdateExclusive
+            } else if self.eat_kw("row") {
+                self.expect_kw("exclusive")?;
+                LockMode::ShareRowExclusive
+            } else {
+                LockMode::Share
+            }
+        };
+        self.expect_kw("mode")?;
+        Ok(m)
     }
 
     /// for_locking_clause; false if there is none

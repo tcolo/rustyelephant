@@ -351,6 +351,7 @@ static RELS: &[RelDef] = &[
     rel!(PC, "pg_event_trigger", 3466, 'r', "oid oid, evtname name, evtevent name, evtowner oid, evtfoid oid, evtenabled \"char\", evttags text[]"),
     rel!(PC, "pg_tables", 12033, 'v', "schemaname name, tablename name, tableowner name, tablespace name, hasindexes boolean, hasrules boolean, hastriggers boolean, rowsecurity boolean"),
     rel!(PC, "pg_indexes", 12043, 'v', "schemaname name, tablename name, indexname name, tablespace name, indexdef text"),
+    rel!(PC, "pg_locks", 12073, 'v', "locktype text, database oid, relation oid, page integer, tuple smallint, virtualxid text, transactionid oid, classid oid, objid oid, objsubid smallint, virtualtransaction text, pid integer, mode text, granted boolean, fastpath boolean, waitstart timestamp with time zone"),
     rel!(PC, "pg_views", 12028, 'v', "schemaname name, viewname name, viewowner name, definition text"),
     rel!(PC, "pg_matviews", 12038, 'v', "schemaname name, matviewname name, matviewowner name, tablespace name, hasindexes boolean, ispopulated boolean, definition text"),
     rel!(PC, "pg_sequences", 12048, 'v', "schemaname name, sequencename name, sequenceowner name, data_type regtype, start_value bigint, min_value bigint, max_value bigint, increment_by bigint, cycle boolean, cache_size bigint, last_value bigint"),
@@ -1647,6 +1648,20 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 push(vec![("schemaname", t(d.schema)), ("tablename", t(d.name)), ("tableowner", t(&user)), ("tablespace", Datum::Null)]);
             }
         }
+        (PC, "pg_locks") => {
+            use crate::storage::LockTarget;
+            let locks = sess.seq.as_ref().map(|s| s.db.storage.list_locks()).unwrap_or_default();
+            for l in locks {
+                let mut r = vec![("database", o(DATABASE_OID)), ("pid", i4(l.pid as i64)), ("mode", t(l.mode.name())), ("granted", b(l.granted)), ("fastpath", b(false))];
+                r.extend(["page", "tuple", "virtualxid", "transactionid", "virtualtransaction", "waitstart"].map(|c| (c, Datum::Null)));
+                match l.target {
+                    LockTarget::Table(rel) => r.extend([("locktype", t("relation")), ("relation", o(rel)), ("classid", Datum::Null), ("objid", Datum::Null), ("objsubid", Datum::Null)]),
+                    LockTarget::NewIndex(_) => continue,
+                    LockTarget::Advisory(class, id, sub) => r.extend([("relation", Datum::Null), ("locktype", t("advisory")), ("classid", o(class)), ("objid", o(id)), ("objsubid", i2(sub as i64))]),
+                }
+                push(r);
+            }
+        }
         (PC, "pg_views") => {
             for v in cat.views.values() {
                 push(vec![("schemaname", t("public")), ("viewname", t(&v.name)), ("viewowner", t(&user)), ("definition", t(crate::viewdef::viewdef(cat, sess, v, false)))]);
@@ -2326,6 +2341,11 @@ pub enum CatFunc {
     LastVal,
     SetConfig,
     IsolationTestSessionIsBlocked,
+    BlockingPids,
+    /// pg_advisory_lock() and its relatives
+    AdvisoryLock { shared: bool, session: bool, wait: bool },
+    AdvisoryUnlock { shared: bool },
+    AdvisoryUnlockAll,
 }
 
 fn arr(d: &Datum) -> Option<&ArrayVal> {
@@ -2639,13 +2659,44 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                 return pg_err!("22004", "SET requires parameter name");
             };
             let value = args[1].to_text().unwrap_or_else(|| "default".into());
-            sess.set_config.lock().unwrap_or_else(|e| e.into_inner()).push((name, value.clone()));
+            sess.set_config.lock().unwrap_or_else(|e| e.into_inner()).push((name, value.clone(), args.get(2) == Some(&Datum::Bool(true))));
             t(value)
         }
         // waitfuncs.c: is the first session waiting for one of the others?
         F::IsolationTestSessionIsBlocked => {
-            let blocker = ctx.rows.blocking_pid(args[0].as_i64().unwrap_or(0) as i32);
-            b(blocker.is_some_and(|p| arr(&args[1]).is_some_and(|a| a.items.iter().any(|d| d.as_i64() == Some(p as i64)))))
+            let blockers = ctx.rows.blocking_pids(args[0].as_i64().unwrap_or(0) as i32);
+            b(arr(&args[1]).is_some_and(|a| a.items.iter().any(|d| blockers.iter().any(|p| d.as_i64() == Some(*p as i64)))))
+        }
+        F::BlockingPids => ArrayVal::new(ctx.rows.blocking_pids(args[0].as_i64().unwrap_or(0) as i32).into_iter().map(|p| i4(p as i64)).collect(), &DataType::Int4),
+        // lockfuncs.c
+        F::AdvisoryLock { .. } | F::AdvisoryUnlock { .. } | F::AdvisoryUnlockAll => {
+            let Some((storage, txn)) = ctx.rows.transaction() else {
+                return pg_err!(code::FEATURE_NOT_SUPPORTED, "advisory locks cannot be used here");
+            };
+            let int = |i: usize| args.get(i).and_then(|a| a.as_i64()).unwrap_or(0);
+            let target = match args.len() {
+                // SET_LOCKTAG_INT64, SET_LOCKTAG_INT32
+                1 => crate::storage::LockTarget::Advisory((int(0) as u64 >> 32) as u32, int(0) as u32, 1),
+                _ => crate::storage::LockTarget::Advisory(int(0) as u32, int(1) as u32, 2),
+            };
+            match f {
+                F::AdvisoryLock { shared, session, wait } => {
+                    let got = storage.lock_advisory(txn, target, shared, session, wait)?;
+                    if wait { t("") } else { b(got) }
+                }
+                F::AdvisoryUnlock { shared } => {
+                    let done = storage.unlock_advisory(txn, target, shared);
+                    if !done {
+                        let mode = if shared { "ShareLock" } else { "ExclusiveLock" };
+                        sess.calls.notices.lock().unwrap_or_else(|e| e.into_inner()).push(("WARNING", format!("you don't own a lock of type {mode}")));
+                    }
+                    b(done)
+                }
+                _ => {
+                    storage.unlock_all(txn);
+                    t("")
+                }
+            }
         }
         F::RelationSize => Datum::Null,
         F::CurrentSetting => {
