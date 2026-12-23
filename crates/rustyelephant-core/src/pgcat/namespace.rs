@@ -5,14 +5,13 @@
 //! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 //! Portions Copyright (c) 1994, Regents of the University of California
 //!
-//! All built-in functions and operators live in pg_catalog, which is always
-//! first in the search path; user-defined functions live in public, the
-//! second schema of the path.
+//! All built-in functions and operators live in pg_catalog. A name without
+//! a schema stands for a function there or, as in stored definitions, in
+//! public; one that names.rs marks with no schema is looked for along the
+//! search path.
 
 use super::*;
-use crate::error::{PgError, code};
-
-pub const PG_CATALOG_NAMESPACE: u32 = 11;
+use crate::error::PgError;
 
 // fgc_flags bits (namespace.h)
 pub const FGC_SCHEMA_GIVEN: u32 = 0x0001;
@@ -25,8 +24,6 @@ pub const FGC_ARGNAMES_NONDUP: u32 = 0x0040;
 pub const FGC_ARGNAMES_ALL: u32 = 0x0080;
 pub const FGC_ARGNAMES_VALID: u32 = 0x0100;
 pub const FGC_VARIADIC_FAIL: u32 = 0x0200;
-
-pub const PUBLIC_NAMESPACE: u32 = 2200;
 
 /// One entry of a FuncCandidateList (namespace.h).
 #[derive(Debug, Clone)]
@@ -48,27 +45,17 @@ pub struct FuncCandidate {
 }
 
 /// A possibly schema-qualified name, split (DeconstructQualifiedName).
+/// The schema is "" for a name to be found along the search path.
 pub fn deconstruct_qualified_name(name: &str) -> (Option<&str>, &str) {
-    match name.rsplit_once('.') {
-        Some((schema, n)) => (Some(schema), n),
-        None => (None, name),
+    if name.chars().all(|c| !c.is_alphanumeric()) {
+        return (None, name); // an operator
     }
-}
-
-/// The schemas rustyelephant has (LookupExplicitNamespace's catalog).
-fn namespace_oid(schema: &str) -> Option<u32> {
-    match schema {
-        "pg_catalog" => Some(PG_CATALOG_NAMESPACE),
-        "public" => Some(2200),
-        "information_schema" => Some(13314),
-        "pg_toast" => Some(99),
-        _ => None,
-    }
+    crate::names::of_call(name)
 }
 
 /// LookupExplicitNamespace(missing_ok = false)
-fn lookup_explicit_namespace(schema: &str) -> Result<u32, PgError> {
-    namespace_oid(schema).ok_or_else(|| PgError::new(code::UNDEFINED_SCHEMA, format!("schema \"{schema}\" does not exist")))
+fn lookup_explicit_namespace(schema: &str) -> Result<(), PgError> {
+    if crate::names::schema_exists(schema) { Ok(()) } else { Err(crate::names::no_schema(schema)) }
 }
 
 /// FuncnameGetCandidates(): the functions of a given name that could take
@@ -83,12 +70,13 @@ pub fn funcname_get_candidates(
 ) -> Result<(Vec<FuncCandidate>, u32), PgError> {
     let mut fgc_flags = 0;
     let (schemaname, funcname) = deconstruct_qualified_name(name);
-    let namespace_id = match schemaname {
+    let path = if schemaname == Some(crate::names::NOWHERE) { Some(crate::names::path()) } else { None };
+    let namespace_id = match schemaname.filter(|_| path.is_none()) {
         Some(s) => {
             fgc_flags |= FGC_SCHEMA_GIVEN; // report that a schema is given
-            let id = lookup_explicit_namespace(s)?;
+            lookup_explicit_namespace(s)?;
             fgc_flags |= FGC_SCHEMA_EXISTS; // report that the schema exists
-            Some(id)
+            Some(s)
         }
         None => None,
     };
@@ -101,11 +89,21 @@ pub fn funcname_get_candidates(
         fgc_flags |= FGC_NAME_EXISTS; // the name is present in pg_proc
 
         // consider only procs in specified namespace, or in the search path
-        let namespace = if proc.oid >= FIRST_NORMAL_OID { PUBLIC_NAMESPACE } else { PG_CATALOG_NAMESPACE };
+        let user = proc.oid >= FIRST_NORMAL_OID;
+        let namespace = if user { proc_schema(proc.oid) } else { "pg_catalog".to_string() };
         if namespace_id.is_some_and(|ns| ns != namespace) {
             continue;
         }
-        let pathpos = (namespace == PUBLIC_NAMESPACE) as i32;
+        let pathpos = match &path {
+            // pg_catalog comes before the schema at its place
+            Some(p) if !user => 2 * p.system as i32,
+            Some(p) => match p.schemas.iter().position(|s| *s == namespace) {
+                Some(i) => 2 * i as i32 + 1,
+                None => continue,
+            },
+            None if namespace_id.is_none() && user && namespace != "public" => continue,
+            None => user as i32,
+        };
         fgc_flags |= FGC_NAME_VISIBLE; // routine is in the right schema
 
         if !argnames.is_empty() {
@@ -196,7 +194,7 @@ pub fn opername_get_oprid(name: &str, oprleft: u32, oprright: u32) -> u32 {
     let (schemaname, opername) = deconstruct_qualified_name(name);
     if let Some(s) = schemaname {
         // search only in exact schema given
-        if namespace_oid(s) != Some(PG_CATALOG_NAMESPACE) {
+        if s != "pg_catalog" {
             return 0;
         }
     }
@@ -211,9 +209,9 @@ pub fn opername_get_candidates(name: &str, oprkind: char) -> Result<(Vec<FuncCan
     let namespace_id = match schemaname {
         Some(s) => {
             fgc_flags |= FGC_SCHEMA_GIVEN;
-            let id = lookup_explicit_namespace(s)?;
+            lookup_explicit_namespace(s)?;
             fgc_flags |= FGC_SCHEMA_EXISTS;
-            Some(id)
+            Some(s)
         }
         None => None,
     };
@@ -223,7 +221,7 @@ pub fn opername_get_candidates(name: &str, oprkind: char) -> Result<(Vec<FuncCan
             continue;
         }
         fgc_flags |= FGC_NAME_EXISTS; // the name is present in pg_operator
-        if namespace_id.is_some_and(|ns| ns != PG_CATALOG_NAMESPACE) {
+        if namespace_id.is_some_and(|ns| ns != "pg_catalog") {
             continue;
         }
         fgc_flags |= FGC_NAME_VISIBLE; // operator is in the right schema

@@ -19,8 +19,20 @@ const RESERVED: &[&str] = &[
     "using", "when", "where", "window", "with", "values", "set",
 ];
 
+/// A stored definition, in which names without a schema are public's
 pub fn parse(sql: &str) -> PgResult<Vec<Statement>> {
+    statements(Parser::new(tokenize(sql), sql))
+}
+
+/// What the user wrote: names keep the schema public (see names.rs), until
+/// resolve.rs looks for the others along the search path
+pub fn parse_written(sql: &str) -> PgResult<Vec<Statement>> {
     let mut p = Parser::new(tokenize(sql), sql);
+    p.written = true;
+    statements(p)
+}
+
+fn statements(mut p: Parser) -> PgResult<Vec<Statement>> {
     let mut stmts = Vec::new();
     loop {
         while p.eat(&Token::Semicolon) {}
@@ -77,6 +89,10 @@ struct Parser<'a> {
     lex_err: Option<PgError>,
     /// depth of the deepest tree built so far within the current rule
     nesting: usize,
+    /// names keep the schema public (parse_written())
+    written: bool,
+    /// the first qualified name since this was reset
+    first_name: Option<Loc>,
 }
 
 impl<'a> Parser<'a> {
@@ -110,7 +126,7 @@ impl<'a> Parser<'a> {
             }
             cpos.push(chars);
         }
-        Parser { toks, i: 0, sql, cpos, lex_err, nesting: 0 }
+        Parser { toks, i: 0, sql, cpos, lex_err, nesting: 0, written: false, first_name: None }
     }
 
     /// the location of the current token
@@ -231,19 +247,33 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// qualified_name: [schema.]name; schema is accepted and ignored if public.
+    /// A name with its schema, as names.rs has it
+    fn marked(&self, schema: &str, name: &str) -> String {
+        if self.written { crate::names::qualified(schema, name) } else { crate::names::key(schema, name) }
+    }
+
+    /// qualified_name: [schema.]name
     fn qualified_name(&mut self) -> PgResult<String> {
+        self.first_name = self.first_name.or(Some(self.loc()));
         let first = self.ident()?;
-        if self.eat(&Token::Dot) {
-            let second = self.label()?;
-            return match first.as_str() {
-                "public" => Ok(second),
-                // system schemas keep their prefix; the binder resolves them
-                "pg_catalog" | "information_schema" => Ok(format!("{first}.{second}")),
-                _ => Err(PgError::new(code::UNDEFINED_TABLE, format!("schema \"{first}\" does not exist"))),
-            };
+        if !self.eat(&Token::Dot) {
+            return Ok(first);
         }
-        Ok(first)
+        let second = self.label()?;
+        if self.peek() == &Token::Dot && self.is_name_at(1) {
+            // makeRangeVarFromQualifiedName(): with the database
+            self.next();
+            let third = self.label()?;
+            if self.peek() == &Token::Dot {
+                return Err(PgError::new(code::SYNTAX_ERROR, format!("improper qualified name (too many dotted names): {first}.{second}.{third}")));
+            }
+            return Ok(self.marked(&second, &third));
+        }
+        Ok(self.marked(&first, &second))
+    }
+
+    fn is_name_at(&self, n: usize) -> bool {
+        matches!(self.peek_at(n), Token::Word(_) | Token::QuotedIdent(_))
     }
 
     // ------------------------------------------------------------------
@@ -312,7 +342,7 @@ impl<'a> Parser<'a> {
                 "call" => {
                     self.next();
                     let at = self.loc();
-                    let name = self.function_name()?;
+                    let name = crate::names::call_name(&self.function_name()?);
                     match self.func_call(name, at)? {
                         f @ Expr::Func { .. } => Ok(Statement::Call(Box::new(f))),
                         _ => Err(self.syntax_error()),
@@ -456,8 +486,7 @@ impl<'a> Parser<'a> {
                         let col = parts.pop().unwrap();
                         let rel = match parts.as_slice() {
                             [t] => t.clone(),
-                            [s, t] if s == "public" => t.clone(),
-                            [s, _] => return Err(PgError::new(code::UNDEFINED_SCHEMA, format!("schema \"{s}\" does not exist"))),
+                            [s, t] => self.marked(s, t),
                             _ => return Err(PgError::new(code::SYNTAX_ERROR, format!("improper relation name (too many dotted names): {}", parts.join(".")))),
                         };
                         CommentOn::Column(rel, col)
@@ -876,6 +905,11 @@ impl<'a> Parser<'a> {
             };
             return Ok(Statement::Set { name: "timezone".into(), value });
         }
+        // SET SCHEMA 'name'
+        if self.is_kw("schema") && matches!(self.peek_at(1), Token::String(_)) {
+            self.next();
+            return Ok(Statement::Set { name: "search_path".into(), value: crate::pgcat::quote_identifier(&self.sconst()?) });
+        }
         let mut name = self.label()?;
         while self.eat(&Token::Dot) {
             name.push('.');
@@ -888,6 +922,8 @@ impl<'a> Parser<'a> {
         loop {
             match self.peek().clone() {
                 Token::Word(w) => parts.push(w),
+                // flatten_set_variable_args(): a list of names
+                Token::QuotedIdent(s) | Token::String(s) if name.eq_ignore_ascii_case("search_path") => parts.push(crate::pgcat::quote_identifier(&s)),
                 Token::QuotedIdent(s) | Token::String(s) => parts.push(s),
                 Token::Integer(s) | Token::Float(s) => parts.push(s),
                 // NumericOnly
@@ -906,6 +942,39 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(Statement::Set { name, value: parts.join(", ") })
+    }
+
+    /// CreateSchemaStmt
+    fn create_schema(&mut self) -> PgResult<Statement> {
+        let mut if_not_exists = false;
+        if self.is_kw("if") && self.is_kw_at(1, "not") {
+            self.next();
+            self.next();
+            self.expect_kw("exists")?;
+            if_not_exists = true;
+        }
+        let name = if self.is_kw("authorization") { None } else { Some(self.ident()?) };
+        let owner = if self.eat_kw("authorization") { Some(self.ident()?) } else { None };
+        let mut elements = Vec::new();
+        while self.is_kw("create") || self.is_kw("grant") {
+            let loc = self.loc();
+            if self.is_kw("grant") {
+                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "GRANT is not implemented yet"));
+            }
+            if if_not_exists {
+                return Err(crate::analyze::errpos(PgError::new(code::FEATURE_NOT_SUPPORTED, "CREATE SCHEMA IF NOT EXISTS cannot include schema elements"), loc.get()));
+            }
+            let start = self.toks[self.i].pos;
+            self.first_name = None;
+            let s = self.create()?;
+            // schema_stmt
+            if !matches!(s, Statement::CreateTable(_) | Statement::CreateView(_) | Statement::CreateIndex(_) | Statement::CreateSequence { .. } | Statement::CreateTrigger(_)) {
+                self.i = self.toks.iter().position(|t| t.pos == start).map_or(self.i, |i| i + 1);
+                return Err(self.syntax_error());
+            }
+            elements.push((s, self.first_name.unwrap_or(Loc::NONE)));
+        }
+        Ok(Statement::CreateSchema { name, owner, if_not_exists, elements })
     }
 
     fn create(&mut self) -> PgResult<Statement> {
@@ -934,6 +1003,9 @@ impl<'a> Parser<'a> {
         }
         if or_replace {
             return Err(self.statement_not_implemented("CREATE OR REPLACE"));
+        }
+        if self.eat_kw("schema") {
+            return self.create_schema();
         }
         let unique = self.eat_kw("unique");
         if self.eat_kw("index") {
@@ -966,6 +1038,7 @@ impl<'a> Parser<'a> {
             self.expect_kw("exists")?;
             if_not_exists = true;
         }
+        let name_loc = self.loc();
         let name = self.qualified_name()?;
         if self.is_kw("with") || self.is_kw("without") {
             // (of CREATE TABLE AS: a table without columns has parentheses)
@@ -1039,7 +1112,7 @@ impl<'a> Parser<'a> {
             self.expect(&Token::RParen)?;
         }
         self.table_options()?;
-        Ok(Statement::CreateTable(CreateTableStmt { name, if_not_exists, columns, constraints, source, comments }))
+        Ok(Statement::CreateTable(CreateTableStmt { name, loc: name_loc, if_not_exists, columns, constraints, source, comments }))
     }
 
     /// OptWith: WITH reloptions, or WITHOUT OIDS
@@ -1462,6 +1535,10 @@ impl<'a> Parser<'a> {
             } else if self.eat_kw("owner") {
                 self.expect_kw("to")?;
                 AlterSeqAction::OwnerTo(self.ident()?)
+            } else if self.is_kw("set") && self.is_kw_at(1, "schema") {
+                self.next();
+                self.next();
+                AlterSeqAction::Schema(self.ident()?)
             } else {
                 let mut options = Vec::new();
                 while let Some(o) = self.seq_opt_elem()? {
@@ -1473,6 +1550,19 @@ impl<'a> Parser<'a> {
                 AlterSeqAction::Options(options)
             };
             return Ok(Statement::AlterSequence { name, if_exists, action });
+        }
+        if self.eat_kw("schema") {
+            let name = self.ident()?;
+            let (mut rename, mut owner) = (None, None);
+            if self.eat_kw("rename") {
+                self.expect_kw("to")?;
+                rename = Some(self.ident()?);
+            } else {
+                self.expect_kw("owner")?;
+                self.expect_kw("to")?;
+                owner = Some(self.ident()?);
+            }
+            return Ok(Statement::AlterSchema { name, rename, owner });
         }
         let is_index = self.eat_kw("index");
         let view = !is_index && self.eat_kw("view");
@@ -1563,6 +1653,11 @@ impl<'a> Parser<'a> {
             self.next();
             self.next();
             return Ok(AlterAction::OwnerTo { role: self.ident()? });
+        }
+        if self.is_kw("set") && self.is_kw_at(1, "schema") {
+            self.next();
+            self.next();
+            return Ok(AlterAction::SetSchema { schema: self.ident()? });
         }
         for (verb, state) in [("enable", 'O'), ("disable", 'D')] {
             let mut state = state;
@@ -1722,7 +1817,7 @@ impl<'a> Parser<'a> {
         if self.is_kw("owned") && self.is_kw_at(1, "sequence") {
             self.next();
             self.next();
-            let sname = self.ident()?;
+            let sname = self.qualified_name()?;
             let oid = if self.eat_kw("oid") {
                 match self.next() {
                     Token::Integer(s) | Token::Float(s) => Some(s.parse::<u32>().map_err(|_| self.syntax_error())?),
@@ -2034,9 +2129,7 @@ impl<'a> Parser<'a> {
         let parts = self.any_name()?;
         match parts.as_slice() {
             [n] => Ok(n.clone()),
-            [s, n] if s == "public" => Ok(n.clone()),
-            [s, n] if s == "pg_catalog" => Ok(format!("{s}.{n}")),
-            [s, _] => Err(PgError::new(code::UNDEFINED_SCHEMA, format!("schema \"{s}\" does not exist"))),
+            [s, n] => Ok(self.marked(s, n)),
             _ => Err(PgError::new(code::SYNTAX_ERROR, format!("improper qualified name (too many dotted names): {}", parts.join(".")))),
         }
     }
@@ -2088,10 +2181,11 @@ impl<'a> Parser<'a> {
             if self.eat_op("%") {
                 self.expect_kw("type")?;
                 let n = parts.len();
-                return Ok(TypeName { name: format!("{}.{}%TYPE", parts[n - 2], parts[n - 1]), typmod: None, scale: None, loc });
+                let rel = if n > 2 { self.marked(&parts[n - 3], &parts[n - 2]) } else { parts[n - 2].clone() };
+                return Ok(TypeName { name: format!("{rel}.{}%TYPE", parts[n - 1]), typmod: None, scale: None, loc });
             }
-            if parts.len() == 2 && parts[0] == "public" {
-                return Ok(TypeName { name: parts.pop().expect("two parts"), typmod: None, scale: None, loc });
+            if let [s, n] = parts.as_slice() {
+                return Ok(TypeName { name: self.marked(s, n), typmod: None, scale: None, loc });
             }
             return Err(crate::analyze::errpos(PgError::new(code::UNDEFINED_OBJECT, format!("type \"{}\" does not exist", parts.join("."))), loc.get()));
         }
@@ -2230,9 +2324,6 @@ impl<'a> Parser<'a> {
     fn create_function(&mut self, or_replace: bool) -> PgResult<Statement> {
         let procedure = self.routine_kind() == Some(RoutineKind::Procedure);
         let name = self.function_name()?;
-        if name.contains('.') && name.starts_with("pg_catalog.") {
-            return Err(PgError::new("42501", "permission denied for schema pg_catalog"));
-        }
         let mut params = Vec::new();
         self.expect(&Token::LParen)?;
         while self.peek() != &Token::RParen {
@@ -2608,7 +2699,8 @@ impl<'a> Parser<'a> {
             return Ok(Statement::DropIndex { names, if_exists });
         }
         let sequence = self.eat_kw("sequence");
-        if !sequence && !self.eat_kw("table") {
+        let schema = !sequence && self.eat_kw("schema");
+        if !sequence && !schema && !self.eat_kw("table") {
             return Err(self.statement_not_implemented("DROP"));
         }
         let mut if_exists = false;
@@ -2616,13 +2708,17 @@ impl<'a> Parser<'a> {
             self.expect_kw("exists")?;
             if_exists = true;
         }
-        let mut names = vec![self.qualified_name()?];
+        let one = |p: &mut Self| if schema { p.ident() } else { p.qualified_name() };
+        let mut names = vec![one(self)?];
         while self.eat(&Token::Comma) {
-            names.push(self.qualified_name()?);
+            names.push(one(self)?);
         }
         let cascade = self.eat_kw("cascade");
         if !cascade {
             self.eat_kw("restrict");
+        }
+        if schema {
+            return Ok(Statement::DropSchema { names, if_exists, cascade });
         }
         if sequence {
             return Ok(Statement::DropSequence { names, if_exists, cascade });
@@ -3914,6 +4010,15 @@ impl<'a> Parser<'a> {
             self.next();
             return Ok(SelectItem::Star(Some(t), (start, end)));
         }
+        if self.at_ident() && self.peek_at(1) == &Token::Dot && self.is_name_at(2) && self.peek_at(3) == &Token::Dot && matches!(self.peek_at(4), Token::Op(o) if o == "*") && !operand(self.peek_at(5)) {
+            let s = self.ident()?;
+            self.next();
+            let t = self.label()?;
+            self.next();
+            let end = Loc(self.loc().0 + 1);
+            self.next();
+            return Ok(SelectItem::Star(Some(crate::names::qualified(&s, &t)), (start, end)));
+        }
         let expr = self.expr()?;
         // target_el: a_expr AS ColLabel | a_expr BareColLabel | a_expr
         let alias = if self.eat_kw("as") {
@@ -4098,7 +4203,10 @@ impl<'a> Parser<'a> {
                     self.expect(&Token::RParen)?;
                 }
             }
-            let name = name.strip_prefix("pg_catalog.").unwrap_or(&name).to_string();
+            let name = match crate::names::explicit(&name) {
+                Some("pg_catalog") => crate::names::bare(&name).to_string(),
+                _ => crate::names::call_name(&name),
+            };
             return Ok(FromItem::Function { name, args, alias, col_aliases, col_defs, ordinality, loc: at });
         }
         let alias = self.opt_alias()?;

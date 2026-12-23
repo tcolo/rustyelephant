@@ -10,6 +10,7 @@
 //! COMMITTED statement (or a single statement outside a block) runs again
 //! with a new one, and others fail with a serialization error (40001).
 
+use crate::names;
 use crate::analyze::{Binder, SessionInfo};
 use crate::ast::*;
 use crate::catalog::{Catalog, Column, Index, Row, Table, UniqueConstraint};
@@ -66,15 +67,17 @@ impl Database {
     pub(crate) fn catalog(&self, txn: &Txn, info: &SessionInfo) -> PgResult<Arc<Catalog>> {
         // most statements see the same catalog as the one before
         let version = self.storage.version(txn, CATALOG_TREE);
-        crate::pgcat::set_public_visible(crate::syscat::public_visible(info));
         let shared = self.shared_catalog.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((v, cat, procs)) = shared {
             if version == Some(v) {
+                names::enter(&cat, info);
                 crate::pgcat::set_user_procs(procs);
                 return Ok(cat);
             }
         }
-        let (cat, procs) = self.read_catalog(txn, info)?;
+        let (mut cat, procs) = self.read_catalog(txn, info)?;
+        cat.twins = Arc::new(names::find_twins(&cat));
+        names::enter(&cat, info);
         let cat = Arc::new(cat);
         if let Some(v) = version {
             *self.shared_catalog.lock().unwrap_or_else(|e| e.into_inner()) = Some((v, cat.clone(), procs));
@@ -116,6 +119,16 @@ impl Database {
         }
         let procs = Arc::new(crate::functions::visible_procs(&cat));
         crate::pgcat::set_user_procs(procs.clone());
+        let schemas: Vec<(String, u32, String)> = rows
+            .iter()
+            .filter_map(|(_, r)| match r.as_slice() {
+                [Datum::Text(name), Datum::Int8(oid), Datum::Text(text), Datum::Text(kind), ..] if kind == "schema" => Some((name.clone(), *oid as u32, text.clone())),
+                _ => None,
+            })
+            .collect();
+        if !schemas.is_empty() {
+            cat.schemas = crate::schema::load(&schemas);
+        }
         for (_, r) in rows {
             let (Some(Datum::Text(name)), Some(Datum::Int8(oid)), Some(Datum::Text(sql))) = (r.first(), r.get(1), r.get(2)) else {
                 return pg_err!("XX001", "corrupt catalog row");
@@ -154,7 +167,6 @@ impl Database {
                 continue;
             }
             if kind == "schema" {
-                cat.schema_comment = Some(if sql == "\u{0}" { None } else { Some(sql.clone()) });
                 continue;
             }
             if kind == "sequence" {
@@ -226,7 +238,7 @@ impl Database {
                 eprintln!("catalog: index \"{name}\" (oid {oid}) refers to a missing column of \"{}\"", ci.table);
                 continue;
             };
-            t.indexes.push(Index { name, oid, columns, unique: ci.unique, constraint: kind == "constraint" });
+            t.indexes.push(Index { name: names::bare(&name).to_string(), oid, columns, unique: ci.unique, constraint: kind == "constraint" });
         }
         cat.add_owned_sequences();
         triggers.sort_by(|a, b| (a.rel, &a.def.name).cmp(&(b.rel, &b.def.name)));
@@ -244,12 +256,15 @@ impl Database {
 
 /// Quote an identifier for SQL stored in the catalog.
 fn quote_ident(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
+    names::stored(s)
 }
 
 impl Catalog {
     pub(crate) fn relation_exists(&self, name: &str) -> bool {
-        self.tables.contains_key(name) || self.sequences.contains_key(name) || self.views.contains_key(name) || self.tables.values().any(|t| t.indexes.iter().any(|i| i.name == name))
+        self.tables.contains_key(name)
+            || self.sequences.contains_key(name)
+            || self.views.contains_key(name)
+            || self.tables.values().any(|t| names::schema_of(&t.name) == names::schema_of(name) && t.indexes.iter().any(|i| i.name == names::bare(name)))
     }
 }
 
@@ -487,7 +502,7 @@ fn statement_locks(cat: &Catalog, stmt: &Statement) -> Vec<(u32, LockMode)> {
         for l in &q.locking {
             for f in &q.from {
                 if let FromItem::Table { name, alias, .. } = f
-                    && (l.rels.is_empty() || l.rels.iter().any(|r| r.0 == *alias.as_ref().unwrap_or(name)))
+                    && (l.rels.is_empty() || l.rels.iter().any(|r| r.0 == alias.as_deref().unwrap_or(names::bare(name))))
                     && !q.with.iter().flat_map(|w| &w.ctes).any(|c| c.name == *name)
                 {
                     relation(cat, name, LockMode::RowShare, 0, out);
@@ -550,7 +565,7 @@ fn lock_tables(db: &Database, txn: &Txn, info: &SessionInfo, names: &[(String, c
                         } else if cat.relation_exists(&n) {
                             "indexes"
                         } else {
-                            return pg_err!(code::UNDEFINED_TABLE, "relation \"{n}\" does not exist");
+                            return Err(cat.missing(&n));
                         };
                         return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("cannot lock relation \"{n}\"")).with_detail(format!("This operation is not supported for {kind}.")));
                     }
@@ -603,7 +618,20 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
         for t in names.iter().filter_map(|n| cat.tables.get(n)) {
             crate::trigger::check_not_in_use(t.oid, &t.name, what, ri, cat)?;
         }
+        // LockDatabaseObject(): the schema must not go meanwhile
+        let new = match stmt {
+            Statement::CreateTable(CreateTableStmt { name, .. }) | Statement::CreateTableAs { name, .. } | Statement::CreateSequence { name, .. } => Some(name),
+            Statement::CreateView(c) => Some(&c.name),
+            Statement::CreateFunction(c) => Some(&c.name),
+            _ => None,
+        };
+        if let Some(s) = new.and_then(|n| cat.schemas.get(names::explicit(n)?)) {
+            storage.mark_ddl_use(txn, s.oid)?;
+        }
         match stmt {
+            Statement::CreateSchema { .. } => crate::schema::create(db, txn, cat, info, stmt, ri),
+            Statement::DropSchema { names, if_exists, cascade } => crate::schema::drop(db, txn, cat, info, names, *if_exists, *cascade, ri),
+            Statement::AlterSchema { name, rename, owner } => crate::schema::alter(storage, txn, cat, info, name, rename.as_deref(), owner.as_deref()),
             Statement::CreateTable(c) => create_table(storage, txn, cat, info, c),
             Statement::CreateTableAs { name, if_not_exists, columns, query, with_data, select_into } => {
                 // ExecCreateTableAs(): the table takes the query's output
@@ -680,19 +708,20 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
                 let mut notices = vec![];
                 let mut found = Vec::new();
                 for n in names {
-                    let hit = cat.tables.values().find_map(|t| t.indexes.iter().find(|i| &i.name == n).map(|i| (t, i)));
+                    let (schema, bare) = (names::schema_of(n), names::bare(n));
+                    let hit = cat.tables.values().filter(|t| names::schema_of(&t.name) == schema).find_map(|t| t.indexes.iter().find(|i| i.name == bare).map(|i| (t, i)));
                     match hit {
                         Some((t, i)) if i.constraint => {
-                            return Err(PgError::new("2BP01", format!("cannot drop index {n} because constraint {n} on table {} requires it", t.name))
-                                .with_hint(format!("You can drop constraint {n} on table {} instead.", t.name)));
+                            return Err(PgError::new("2BP01", format!("cannot drop index {} because constraint {} on table {} requires it", names::shown(n), quote_ident_min(bare), names::shown(&t.name)))
+                                .with_hint(format!("You can drop constraint {} on table {} instead.", quote_ident_min(bare), names::shown(&t.name))));
                         }
                         Some(x) => found.push(x),
-                        None if *if_exists => notices.push(("NOTICE", format!("index \"{n}\" does not exist, skipping"))),
+                        None if *if_exists => notices.push(("NOTICE", skipping(cat, "index", n))),
                         None => return pg_err!(code::UNDEFINED_OBJECT, "index \"{n}\" does not exist"),
                     }
                 }
                 for (t, i) in found {
-                    storage.write(txn, CATALOG_TREE, vec![Datum::Text(i.name.clone())], WriteMode::Delete, None)?;
+                    storage.write(txn, CATALOG_TREE, vec![Datum::Text(names::beside(&t.name, &i.name))], WriteMode::Delete, None)?;
                     storage.drop_tree(txn, i.oid);
                     storage.mark_ddl(txn, t.oid)?;
                 }
@@ -711,7 +740,7 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
                     }
                     if !cat.tables.contains_key(n) && !cat.broken.contains_key(n) {
                         if *if_exists {
-                            notices.push(("NOTICE", format!("table \"{n}\" does not exist, skipping")));
+                            notices.push(("NOTICE", skipping(cat, "table", n)));
                             continue;
                         }
                         return pg_err!(code::UNDEFINED_TABLE, "table \"{n}\" does not exist");
@@ -743,17 +772,17 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
                     }
                 }
                 if !deps.is_empty() {
-                    let lines: Vec<String> = deps.iter().map(|(c, f, n)| format!("constraint {f} on table {c} depends on table {n}")).collect();
+                    let lines: Vec<String> = deps.iter().map(|(c, f, n)| format!("constraint {f} on table {} depends on table {}", names::shown(c), names::shown(n))).collect();
                     if !*cascade {
                         let tables: BTreeSet<&String> = deps.iter().map(|d| &d.2).collect();
                         let msg = if tables.len() == 1 {
-                            format!("cannot drop table {} because other objects depend on it", deps[0].2)
+                            format!("cannot drop table {} because other objects depend on it", names::shown(&deps[0].2))
                         } else {
                             "cannot drop desired object(s) because other objects depend on them".to_string()
                         };
                         return Err(PgError::new("2BP01", msg).with_detail(lines.join("\n")).with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
                     }
-                    notices.push(("NOTICE", cascade_notice(&deps.iter().map(|(c, f, _)| format!("constraint {f} on table {c}")).collect::<Vec<_>>())));
+                    notices.push(("NOTICE", cascade_notice(&deps.iter().map(|(c, f, _)| format!("constraint {f} on table {}", names::shown(c))).collect::<Vec<_>>())));
                     drop_fkeys(storage, txn, cat, &deps.iter().map(|(c, f, _)| (c.clone(), f.clone())).collect::<Vec<_>>())?;
                 }
                 for n in names {
@@ -762,7 +791,7 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
                         storage.drop_tree(txn, t.oid);
                         crate::trigger::relation_dropped(storage, txn, cat, t.oid)?;
                         for i in &t.indexes {
-                            storage.write(txn, CATALOG_TREE, vec![Datum::Text(i.name.clone())], WriteMode::Delete, None)?;
+                            storage.write(txn, CATALOG_TREE, vec![Datum::Text(names::beside(&t.name, &i.name))], WriteMode::Delete, None)?;
                             storage.drop_tree(txn, i.oid);
                         }
                         storage.mark_ddl(txn, t.oid)?;
@@ -825,11 +854,22 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
     })())
 }
 
+/// does_not_exist_skipping()
+pub(crate) fn skipping(cat: &Catalog, kind: &str, n: &str) -> String {
+    match names::missing_schema(cat, n) {
+        Some(s) => format!("schema \"{s}\" does not exist, skipping"),
+        None => format!("{kind} \"{n}\" does not exist, skipping"),
+    }
+}
+
 /// Is it a command of utility()?
 pub(crate) fn defines(stmt: &Statement) -> bool {
     matches!(
         stmt,
         Statement::CreateTable(_)
+            | Statement::CreateSchema { .. }
+            | Statement::DropSchema { .. }
+            | Statement::AlterSchema { .. }
             | Statement::CreateTableAs { .. }
             | Statement::CreateIndex(_)
             | Statement::CreateFunction(_)
@@ -956,6 +996,9 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
         Statement::Copy(c) if c.is_from => "COPY FROM",
         Statement::CopyFromData { .. } => "COPY FROM",
         Statement::CreateTable(_) => "CREATE TABLE",
+        Statement::CreateSchema { .. } => "CREATE SCHEMA",
+        Statement::DropSchema { .. } => "DROP SCHEMA",
+        Statement::AlterSchema { .. } => "ALTER SCHEMA",
         Statement::CreateTableAs { select_into: true, .. } => "SELECT INTO",
         Statement::CreateTableAs { .. } => "CREATE TABLE AS",
         Statement::DropTable { .. } => "DROP TABLE",
@@ -1309,7 +1352,7 @@ impl Session {
         self.interrupt.enter();
         let _memory = crate::memory::begin_statement();
         crate::scan::take_notices();
-        let stmts = match crate::parser::parse(sql) {
+        let stmts = match crate::parser::parse_written(sql) {
             Ok(s) => s,
             Err(e) => {
                 self.mark_failed();
@@ -1455,7 +1498,7 @@ impl Session {
     /// Parse a single statement for the extended protocol.
     pub fn parse_one(sql: &str) -> PgResult<Option<Statement>> {
         crate::stack::set_stack_base();
-        let mut v = crate::parser::parse(sql)?;
+        let mut v = crate::parser::parse_written(sql)?;
         match v.len() {
             0 => Ok(None),
             1 => Ok(Some(v.remove(0))),
@@ -1508,6 +1551,8 @@ impl Session {
         let hints = hints.to_vec();
         self.with_read_txn(move |db, txn, info| {
             let cat = db.catalog(txn, info)?;
+            // a command finds its names when it runs
+            let stmt = if defines(&stmt) { stmt } else { crate::resolve::ready(&cat, info, &stmt)? };
             let mut b = Binder::new(&cat, info, &hints);
             b.modifying_with = stmt.with().is_some_and(|w| w.modifying().is_some());
             let cols = match &stmt {
@@ -1543,6 +1588,8 @@ impl Session {
             let src = TxnRows { storage: &db.storage, txn, catalog: &cat };
             let ctx = ExecCtx::new(&cat, &src, &[], info);
             let mut vals = Vec::new();
+            let mut args = args;
+            crate::resolve::written(&cat, info, |w| args.iter_mut().for_each(|a| w.expr(a)));
             for (k, (a, ty)) in args.iter().zip(&want).enumerate() {
                 let (x, t) = b.bind_scalar(a)?;
                 let x = b.coerce_assign(x, &t, &format!("${}", k + 1), ty).map_err(|e| {
@@ -2100,18 +2147,22 @@ impl Session {
         let mut r = self.execute_with(stmt, txn, params, param_types, calls.clone());
         db.storage.show_changes(txn);
         // what functions had to say comes first
+        let cleaned = |mut v: Vec<(&'static str, String)>| {
+            v.iter_mut().for_each(|n| n.1 = names::clean(std::mem::take(&mut n.1)));
+            v
+        };
         let mut notices = std::mem::take(&mut *calls.notices.lock().unwrap_or_else(|e| e.into_inner()));
         match &mut r {
             Ok(r) => {
                 notices.append(&mut r.notices);
                 notices.retain(|n| client_wants(&self.info.settings, n.0));
-                r.notices = notices;
+                r.notices = cleaned(notices);
             }
             Err(e) => {
                 self.info.set_config.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 self.open_cursors().retain(|n, _| open.contains(n));
                 if !notices.is_empty() {
-                    e.extra().notices = notices;
+                    e.extra().notices = cleaned(notices);
                 }
             }
         }
@@ -2128,6 +2179,9 @@ impl Session {
         let storage = &db.storage;
         let cat = db.catalog(txn, &info)?;
         let ps = self.planner_settings();
+        // (the data of a COPY comes with a statement that was made ready)
+        let ready = if matches!(stmt, Statement::CopyFromData { .. }) { None } else { Some(crate::resolve::ready(&cat, &info, stmt)?) };
+        let stmt = ready.as_ref().unwrap_or(stmt);
         for (table, mode) in statement_locks(&cat, stmt) {
             storage.lock_table(txn, table, mode)?;
         }
@@ -2328,7 +2382,7 @@ impl Session {
                                         self.ri.named.insert(n.clone(), *deferred);
                                     }
                                     Some(false) => return pg_err!(code::WRONG_OBJECT_TYPE, "constraint \"{n}\" is not deferrable"),
-                                    None if schema_constraint_names(&cat).contains(n) => {
+                                    None if cat.schemas.keys().any(|s| schema_constraint_names(&cat, s).contains(n)) => {
                                         return pg_err!(code::WRONG_OBJECT_TYPE, "constraint \"{n}\" is not deferrable");
                                     }
                                     None => return pg_err!(code::UNDEFINED_OBJECT, "constraint \"{n}\" does not exist"),
@@ -2511,7 +2565,7 @@ pub(crate) fn check_default(cat: &Catalog, info: &SessionInfo, d: &Expr, col: &s
 }
 
 fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool, taken: &dyn Fn(&str) -> bool, cat: &Catalog) -> PgResult<Table> {
-    if validate && c.name.len() > 63 {
+    if validate && names::bare(&c.name).len() > 63 {
         return pg_err!(code::SYNTAX_ERROR, "identifier too long");
     }
     let mut columns: Vec<Column> = Vec::new();
@@ -2537,10 +2591,10 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
         }
         let name = match given {
             Some(n) => n.clone(),
-            None if primary => format!("{}_pkey", c.name),
+            None if primary => format!("{}_pkey", names::bare(&c.name)),
             None => {
                 let names: Vec<&str> = cols.iter().map(|&i| columns[i].name.as_str()).collect();
-                format!("{}_{}_key", c.name, names.join("_"))
+                format!("{}_{}_key", names::bare(&c.name), names.join("_"))
             }
         };
         let name = if unique.iter().any(|u| u.name == name) {
@@ -2694,8 +2748,18 @@ pub(crate) fn cascade_notice(objs: &[String]) -> String {
         format!("drop cascades to {}", objs[0])
     } else {
         let lines: Vec<String> = objs.iter().map(|o| format!("drop cascades to {o}")).collect();
-        format!("drop cascades to {} other objects\u{1}{}", objs.len(), lines.join("\n"))
+        format!("drop cascades to {} other objects\u{1}{}", objs.len(), first_hundred(lines))
     }
+}
+
+/// MAX_REPORTED_DEPS: the client gets no more lines than that
+pub(crate) fn first_hundred(mut lines: Vec<String>) -> String {
+    let more = lines.len().saturating_sub(100);
+    lines.truncate(100);
+    if more > 0 {
+        lines.push(format!("and {more} other object{} (see server log for list)", if more == 1 { "" } else { "s" }));
+    }
+    lines.join("\n")
 }
 
 /// Drop foreign keys (table, constraint name) of other tables and store
@@ -2761,9 +2825,9 @@ pub(crate) fn choose_constraint_name(name1: &str, name2: Option<&str>, label: &s
 }
 
 /// Every constraint name of the schema (ConstraintNameExists())
-pub(crate) fn schema_constraint_names(cat: &Catalog) -> BTreeSet<String> {
+pub(crate) fn schema_constraint_names(cat: &Catalog, schema: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    for t in cat.tables.values() {
+    for t in cat.tables.values().filter(|t| names::schema_of(&t.name) == schema) {
         out.extend(own_constraint_names(t));
     }
     out
@@ -2795,7 +2859,7 @@ fn add_check(t: &mut Table, tc: &TableConstraint, taken: &dyn Fn(&str) -> bool) 
             let cols = crate::ri::check_columns(t, &e);
             let col = if cols.len() == 1 { Some(cols[0].as_str()) } else { None };
             let mine: Vec<String> = own_constraint_names(t);
-            choose_constraint_name(&t.name, col, "check", taken, &mine)
+            choose_constraint_name(names::bare(&t.name), col, "check", taken, &mine)
         }
     };
     t.checks.push(crate::catalog::CheckConstraint { name, expr: e, no_inherit: tc.no_inherit, not_valid: tc.not_valid, enforced: tc.enforced });
@@ -2823,7 +2887,7 @@ fn add_fkey(t: &mut Table, tc: &TableConstraint, taken: &dyn Fn(&str) -> bool) -
         None => {
             let addition = tc.columns.join("_");
             let mine: Vec<String> = own_constraint_names(t);
-            choose_constraint_name(&t.name, Some(&addition), "fkey", taken, &mine)
+            choose_constraint_name(names::bare(&t.name), Some(&addition), "fkey", taken, &mine)
         }
     };
     let del_set_cols = match &d.del_set_cols {
@@ -2870,7 +2934,7 @@ pub(crate) fn resolve_fkey(cat: &Catalog, t: &Table, k: usize) -> PgResult<Vec<S
     let p: &Table = if fk.ref_table == t.name {
         t
     } else {
-        cat.tables.get(&fk.ref_table).ok_or_else(|| PgError::new(code::UNDEFINED_TABLE, format!("relation \"{}\" does not exist", fk.ref_table)))?
+        cat.tables.get(&fk.ref_table).ok_or_else(|| PgError::new(code::UNDEFINED_TABLE, format!("relation \"{}\" does not exist", names::dotted(&fk.ref_table))))?
     };
     let pcols: Vec<usize> = if fk.ref_columns.is_empty() {
         match p.unique.iter().find(|u| u.primary) {
@@ -2951,7 +3015,7 @@ fn vacuum_stmt(cat: &Catalog, vacuum: bool, rels: &[(String, Vec<String>, crate:
             let what = if vacuum { "vacuum" } else { "analyze" };
             r.notices.push(("WARNING", format!("skipping \"{name}\" --- cannot {what} non-tables or special system tables")));
         } else if crate::syscat::lookup(name).is_none() {
-            return pg_err!(code::UNDEFINED_TABLE, "relation \"{name}\" does not exist");
+            return Err(cat.missing(name));
         }
     }
     Ok(r)
@@ -3030,7 +3094,7 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
     let target_scan = |b: &mut Binder, rel: &TargetRel, target: &Target, alias: Option<&str>, w: &Option<Expr>| -> PgResult<Query> {
         let t = target.table;
         let name = match rel {
-            TargetRel::Table(_) => alias.unwrap_or(&t.name).to_string(),
+            TargetRel::Table(_) => alias.unwrap_or(names::bare(&t.name)).to_string(),
             TargetRel::View(_) => target.alias.clone(),
         };
         let r = std::sync::Arc::new(crate::plan::Rel {
@@ -3052,7 +3116,7 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
     };
     let open = |name: &str, loc: crate::ast::Loc| TargetRel::open(cat, name).map_err(|e| crate::analyze::errpos(e, loc.get()));
     let shown = |rel: &TargetRel, target: &Target, alias: Option<&str>| match rel {
-        TargetRel::Table(t) => alias.unwrap_or(&t.name).to_string(),
+        TargetRel::Table(t) => alias.unwrap_or(names::bare(&t.name)).to_string(),
         TargetRel::View(_) => target.alias.clone(),
     };
     let plan_select = |b: &mut Binder, s: &SelectStmt| -> PgResult<Query> { Ok(optimizer::optimize_query(b.bind_select(s)?, cat, ps)) };
@@ -3236,7 +3300,7 @@ pub(crate) fn check_not_null(t: &Table, row: &Row) -> PgResult<()> {
                 format!("null value in column \"{}\" of relation \"{}\" violates not-null constraint", c.name, t.name),
             )
             .with_detail(format!("Failing row contains ({}).", format_row(row)));
-            e.extra().names = [Some("public".into()), Some(t.name.clone()), Some(c.name.clone()), None, None];
+            e.extra().names = [Some(names::schema_of(&t.name).into()), Some(names::bare(&t.name).into()), Some(c.name.clone()), None, None];
             return Err(e);
         }
     }
@@ -3391,12 +3455,13 @@ fn remove_index_entries(storage: &Storage, txn: &Txn, t: &Table, key: &[Datum], 
 
 /// ChooseRelationName(): "<table>_<col>_..._idx", numbered if taken.
 fn choose_index_name(cat: &Catalog, table: &str, cols: &[String]) -> String {
-    let base = format!("{}_{}_idx", table, cols.join("_"));
+    let base = format!("{}_{}_idx", names::bare(table), cols.join("_"));
     let base: String = base.chars().take(63).collect();
-    if !cat.relation_exists(&base) {
+    let taken = |n: &str| cat.relation_exists(&names::beside(table, n));
+    if !taken(&base) {
         return base;
     }
-    (1..).map(|n| format!("{base}{n}")).find(|n| !cat.relation_exists(n)).unwrap()
+    (1..).map(|n| format!("{base}{n}")).find(|n| !taken(n)).unwrap()
 }
 
 fn create_index(storage: &Storage, txn: &Txn, cat: &Catalog, ci: &CreateIndexStmt) -> PgResult<ExecResult> {
@@ -3417,7 +3482,7 @@ fn create_index(storage: &Storage, txn: &Txn, cat: &Catalog, ci: &CreateIndexStm
     }
     let name = match &ci.name {
         Some(n) => {
-            if cat.relation_exists(n) {
+            if cat.relation_exists(&names::beside(&t.name, n)) {
                 if ci.if_not_exists {
                     return Ok(ExecResult::command("CREATE INDEX").with_notice(format!("relation \"{n}\" already exists, skipping")));
                 }
@@ -3439,7 +3504,7 @@ fn create_index(storage: &Storage, txn: &Txn, cat: &Catalog, ci: &CreateIndexStm
         quote_ident(&t.name),
         cols.join(", ")
     );
-    catalog_insert(storage, txn, &name, oid, &sql, "index")?;
+    catalog_insert(storage, txn, &names::beside(&t.name, &name), oid, &sql, "index")?;
     // build from the rows this transaction sees; concurrent writers are
     // caught at commit (see Storage::commit)
     let idx = Index { name: name.clone(), oid, columns, unique: ci.unique, constraint: false };
@@ -4486,7 +4551,7 @@ enum ColSrc {
 /// The CREATE TABLE statement stored for a table definition changed by
 /// ALTER TABLE. Constraint names are always written out, so they survive
 /// later renames.
-fn table_sql(t: &Table) -> String {
+pub(crate) fn table_sql(t: &Table) -> String {
     let mut parts = Vec::new();
     for c in &t.columns {
         let ty = if c.serial {
@@ -4594,7 +4659,7 @@ fn fkey_sql(t: &Table, f: &crate::catalog::ForeignKey) -> String {
     s
 }
 
-fn index_sql(t: &Table, i: &Index) -> String {
+pub(crate) fn index_sql(t: &Table, i: &Index) -> String {
     let cols: Vec<String> = i.columns.iter().map(|&c| quote_ident(&t.columns[c].name)).collect();
     format!("CREATE {}INDEX {} ON {} ({})", if i.unique { "UNIQUE " } else { "" }, quote_ident(&i.name), quote_ident(&t.name), cols.join(", "))
 }
@@ -4602,8 +4667,8 @@ fn index_sql(t: &Table, i: &Index) -> String {
 /// Is a relation or constraint name taken (in the catalog or in the table
 /// being altered)?
 fn name_taken(cat: &Catalog, t: &Table, name: &str) -> bool {
-    cat.relation_exists(name)
-        || cat.tables.values().any(|x| x.oid != t.oid && x.unique.iter().any(|u| u.name == name))
+    cat.relation_exists(&names::beside(&t.name, name))
+        || cat.tables.values().any(|x| x.oid != t.oid && names::schema_of(&x.name) == names::schema_of(&t.name) && x.unique.iter().any(|u| u.name == name))
         || t.unique.iter().any(|u| u.name == name)
         || t.indexes.iter().any(|i| i.name == name)
 }
@@ -4613,10 +4678,10 @@ fn add_unique(cat: &Catalog, t: &mut Table, cols: Vec<usize>, primary: bool, giv
         return pg_err!("42P16", "multiple primary keys for table \"{}\" are not allowed", t.name);
     }
     let base = if primary {
-        format!("{}_pkey", t.name)
+        format!("{}_pkey", names::bare(&t.name))
     } else {
         let names: Vec<&str> = cols.iter().map(|&i| t.columns[i].name.as_str()).collect();
-        format!("{}_{}_key", t.name, names.join("_"))
+        format!("{}_{}_key", names::bare(&t.name), names.join("_"))
     };
     let name = match given {
         Some(n) => {
@@ -4671,7 +4736,7 @@ fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
         if a.if_exists {
             return Ok(ExecResult::command("ALTER TABLE").with_notice(format!("relation \"{}\" does not exist, skipping", a.table)));
         }
-        return pg_err!(code::UNDEFINED_TABLE, "relation \"{}\" does not exist", a.table);
+        return Err(cat.missing(&a.table));
     };
     // ALTER TABLE takes an exclusive lock: wait for running writers, block new ones
     // (AlterTableGetLockLevel(): foreign keys and triggers leave rows alone)
@@ -4681,6 +4746,17 @@ fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
     } else {
         storage.mark_ddl(txn, old.oid)?;
     }
+    match a.actions.as_slice() {
+        [AlterAction::RenameTable { to }] => {
+            crate::schema::rename_relation(storage, txn, cat, &old.name, to)?;
+            return Ok(ExecResult::command("ALTER TABLE"));
+        }
+        [AlterAction::SetSchema { schema }] => {
+            crate::schema::move_relation(storage, txn, cat, &old.name, schema)?;
+            return Ok(ExecResult::command("ALTER TABLE"));
+        }
+        _ => {}
+    }
     let mut t = old.clone();
     // sequences of older versions get oids before columns can move
     crate::sequence::migrate_legacy(storage, &mut t);
@@ -4689,7 +4765,7 @@ fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
     let mut check_nulls = false;
     let mut notices = Vec::new();
     let col_of = |t: &Table, name: &str| t.column_index(name).ok_or_else(|| no_column(name, &t.name));
-    let schema_names = schema_constraint_names(cat);
+    let schema_names = schema_constraint_names(cat, names::schema_of(&t.name));
     let taken = |n: &str| schema_names.contains(n);
     // CHECK constraints to verify against every row, foreign keys to check
     // after the rows are written (RI_Initial_Check)
@@ -4698,7 +4774,6 @@ fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
     let mut retype = false;
     // other tables whose foreign keys follow a rename
     let mut renamed_cols: Vec<(String, String)> = Vec::new();
-    let mut renamed_to: Option<String> = None;
     // other tables' foreign keys dropped by CASCADE
     let mut cascade_drops: Vec<(String, String)> = Vec::new();
 
@@ -4800,12 +4875,12 @@ fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
                     if !*cascade {
                         let mut lines: Vec<String> = Vec::new();
                         for v in &vdeps {
-                            lines.push(format!("view {v} depends on column {name} of table {}", t.name));
+                            lines.push(format!("view {} depends on column {name} of table {}", names::shown(v), names::shown(&t.name)));
                             for (d, on) in crate::views::dependency_tree(cat, v) {
                                 lines.push(format!("view {d} depends on {on}"));
                             }
                         }
-                        return Err(PgError::new("2BP01", format!("cannot drop column {name} of table {} because other objects depend on it", t.name))
+                        return Err(PgError::new("2BP01", format!("cannot drop column {name} of table {} because other objects depend on it", names::shown(&t.name)))
                             .with_detail(lines.join("\n"))
                             .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
                     }
@@ -4826,8 +4901,8 @@ fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
                 if !triggers.is_empty() {
                     let names: Vec<String> = triggers.iter().map(|t| crate::trigger::describe(cat, t)).collect();
                     if !*cascade {
-                        return Err(PgError::new("2BP01", format!("cannot drop column {name} of table {} because other objects depend on it", t.name))
-                            .with_detail(names.iter().map(|n| format!("{n} depends on column {name} of table {}", t.name)).collect::<Vec<_>>().join("\n"))
+                        return Err(PgError::new("2BP01", format!("cannot drop column {name} of table {} because other objects depend on it", names::shown(&t.name)))
+                            .with_detail(names.iter().map(|n| format!("{n} depends on column {name} of table {}", names::shown(&t.name))).collect::<Vec<_>>().join("\n"))
                             .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
                     }
                     notices.push(("NOTICE", cascade_notice(&names)));
@@ -4842,12 +4917,12 @@ fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
                     .collect();
                 if !deps.is_empty() {
                     if !*cascade {
-                        let lines: Vec<String> = deps.iter().map(|(c, f)| format!("constraint {f} on table {c} depends on column {name} of table {}", t.name)).collect();
-                        return Err(PgError::new("2BP01", format!("cannot drop column {name} of table {} because other objects depend on it", t.name))
+                        let lines: Vec<String> = deps.iter().map(|(c, f)| format!("constraint {f} on table {} depends on column {name} of table {}", names::shown(c), names::shown(&t.name))).collect();
+                        return Err(PgError::new("2BP01", format!("cannot drop column {name} of table {} because other objects depend on it", names::shown(&t.name)))
                             .with_detail(lines.join("\n"))
                             .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
                     }
-                    notices.push(("NOTICE", cascade_notice(&deps.iter().map(|(c, f)| format!("constraint {f} on table {c}")).collect::<Vec<_>>())));
+                    notices.push(("NOTICE", cascade_notice(&deps.iter().map(|(c, f)| format!("constraint {f} on table {}", names::shown(c))).collect::<Vec<_>>())));
                     cascade_drops.extend(deps);
                 }
                 // the table's own CHECK and FOREIGN KEY constraints on it go too
@@ -4908,12 +4983,12 @@ fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
                     .collect();
                 if !deps.is_empty() {
                     if !*cascade {
-                        let lines: Vec<String> = deps.iter().map(|(c, f)| format!("constraint {f} on table {c} depends on index {name}")).collect();
-                        return Err(PgError::new("2BP01", format!("cannot drop constraint {name} on table {} because other objects depend on it", t.name))
+                        let lines: Vec<String> = deps.iter().map(|(c, f)| format!("constraint {f} on table {} depends on index {}", names::shown(c), names::shown(&names::beside(&t.name, name)))).collect();
+                        return Err(PgError::new("2BP01", format!("cannot drop constraint {name} on table {} because other objects depend on it", names::shown(&t.name)))
                             .with_detail(lines.join("\n"))
                             .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
                     }
-                    notices.push(("NOTICE", cascade_notice(&deps.iter().map(|(c, f)| format!("constraint {f} on table {c}")).collect::<Vec<_>>())));
+                    notices.push(("NOTICE", cascade_notice(&deps.iter().map(|(c, f)| format!("constraint {f} on table {}", names::shown(c))).collect::<Vec<_>>())));
                     cascade_drops.extend(deps);
                 }
                 let u = t.unique.remove(k);
@@ -5039,21 +5114,8 @@ fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
                 }
                 renamed_cols.push((from.clone(), to.clone()));
             }
-            AlterAction::RenameTable { to } => {
-                if to != &t.name && cat.relation_exists(to) {
-                    return pg_err!(code::DUPLICATE_TABLE, "relation \"{to}\" already exists");
-                }
-                if !crate::views::dependent_views(cat, &old.name).is_empty() {
-                    return pg_err!(code::FEATURE_NOT_SUPPORTED, "renaming a table that a view uses is not implemented yet");
-                }
-                freeze_seq_names(&mut t);
-                let from = t.name.clone();
-                for f in t.fkeys.iter_mut().filter(|f| f.ref_table == from) {
-                    f.ref_table = to.clone();
-                }
-                t.name = to.clone();
-                renamed_to = Some(to.clone());
-            }
+            AlterAction::RenameTable { .. } => return pg_err!(code::INTERNAL_ERROR, "RENAME stands alone"),
+            AlterAction::SetSchema { .. } => return pg_err!(code::FEATURE_NOT_SUPPORTED, "ALTER TABLE ... SET SCHEMA with other actions is not implemented"),
             AlterAction::RenameConstraint { from, to } if t.checks.iter().any(|c| &c.name == from) || t.fkeys.iter().any(|f| &f.name == from) => {
                 if own_constraint_names(&t).contains(to) {
                     return pg_err!("42710", "constraint \"{to}\" for relation \"{}\" already exists", t.name);
@@ -5208,18 +5270,18 @@ fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
     // catalog: replace the table's and its indexes' definitions
     storage.write(txn, CATALOG_TREE, vec![Datum::Text(old.name.clone())], WriteMode::Delete, None)?;
     for oi in &old.indexes {
-        storage.write(txn, CATALOG_TREE, vec![Datum::Text(oi.name.clone())], WriteMode::Delete, None)?;
+        storage.write(txn, CATALOG_TREE, vec![Datum::Text(names::beside(&old.name, &oi.name))], WriteMode::Delete, None)?;
     }
     catalog_insert(storage, txn, &t.name, t.oid, &table_sql(&t), "table")?;
     for x in &t.indexes {
-        catalog_insert(storage, txn, &x.name, x.oid, &index_sql(&t, x), if x.constraint { "constraint" } else { "index" })?;
+        catalog_insert(storage, txn, &names::beside(&t.name, &x.name), x.oid, &index_sql(&t, x), if x.constraint { "constraint" } else { "index" })?;
     }
     // other tables: their foreign keys follow renames, or go with CASCADE
     let mut cat2 = cat.clone();
     cat2.tables.remove(&old.name);
     cat2.tables.insert(t.name.clone(), t.clone());
     for (c, fk) in cat.referencing(&old.name) {
-        if c.oid == t.oid || (renamed_cols.is_empty() && renamed_to.is_none() && !cascade_drops.iter().any(|(x, _)| *x == c.name)) {
+        if c.oid == t.oid || (renamed_cols.is_empty() && !cascade_drops.iter().any(|(x, _)| *x == c.name)) {
             continue;
         }
         let _ = fk;
@@ -5228,9 +5290,6 @@ fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
         for f in ct.fkeys.iter_mut().filter(|f| f.ref_table == old.name) {
             for (from, to) in &renamed_cols {
                 f.ref_columns.iter_mut().filter(|x| *x == from).for_each(|x| *x = to.clone());
-            }
-            if let Some(to) = &renamed_to {
-                f.ref_table = to.clone();
             }
         }
         storage.mark_ddl(txn, ct.oid)?;
@@ -5279,7 +5338,7 @@ fn comment_on(storage: &Storage, txn: &Txn, cat: &Catalog, on: &crate::ast::Comm
         },
         O::Column(n, c) if let Some(v) = cat.views.get(n) => {
             if !v.columns.iter().any(|x| &x.0 == c) {
-                return pg_err!(code::UNDEFINED_COLUMN, "column \"{c}\" of relation \"{n}\" does not exist");
+                return pg_err!(code::UNDEFINED_COLUMN, "column \"{c}\" of relation \"{}\" does not exist", names::dotted(n));
             }
             Some((v, T::Column(c.clone())))
         }
@@ -5305,7 +5364,7 @@ fn comment_on(storage: &Storage, txn: &Txn, cat: &Catalog, on: &crate::ast::Comm
         O::Column(n, c) => {
             let t = table(n)?;
             if t.column_index(c).is_none() {
-                return pg_err!(code::UNDEFINED_COLUMN, "column \"{c}\" of relation \"{n}\" does not exist");
+                return pg_err!(code::UNDEFINED_COLUMN, "column \"{c}\" of relation \"{}\" does not exist", names::dotted(n));
             }
             (t, T::Column(c.clone()))
         }
@@ -5319,9 +5378,8 @@ fn comment_on(storage: &Storage, txn: &Txn, cat: &Catalog, on: &crate::ast::Comm
             (t, T::Constraint(c.clone()))
         }
         O::Index(n) => {
-            let owner = cat.tables.values().find(|t| t.indexes.iter().any(|i| &i.name == n) || t.unique.iter().any(|u| u.primary && &u.name == n));
-            match owner {
-                Some(t) => (t, T::Index(n.clone())),
+            match cat.index_owner(n) {
+                Some(t) => (t, T::Index(names::bare(n).to_string())),
                 None if cat.relation_exists(n) => return pg_err!(code::WRONG_OBJECT_TYPE, "\"{n}\" is not an index"),
                 None => return Err(cat.missing(n)),
             }
@@ -5337,13 +5395,7 @@ fn comment_on(storage: &Storage, txn: &Txn, cat: &Catalog, on: &crate::ast::Comm
             return Ok(ExecResult::command("COMMENT"));
         }
         O::Schema(s) => {
-            if s != "public" {
-                return pg_err!(code::UNDEFINED_SCHEMA, "schema \"{s}\" does not exist");
-            }
-            let key = vec![Datum::Text("\u{0}schema public".into())];
-            storage.write(txn, CATALOG_TREE, key, WriteMode::Delete, None)?;
-            catalog_insert(storage, txn, "\u{0}schema public", 2200, text.as_deref().unwrap_or("\u{0}"), "schema")?;
-            return Ok(ExecResult::command("COMMENT"));
+            return crate::schema::comment(storage, txn, cat, s, text.as_deref());
         }
     };
     let mut t = t.clone();
@@ -5370,7 +5422,7 @@ pub(crate) fn check_role(info: &SessionInfo, role: &str) -> PgResult<()> {
 
 /// NOT NULL constraints keep their names when the table or column is
 /// renamed (sequence names are always stored).
-fn freeze_seq_names(t: &mut Table) {
+pub(crate) fn freeze_seq_names(t: &mut Table) {
     let nn: Vec<String> = t.columns.iter().map(|c| crate::syscat::not_null_name(t, c)).collect();
     for (c, nn) in t.columns.iter_mut().zip(nn) {
         // NOT NULL constraints keep their names too
@@ -5386,13 +5438,14 @@ fn quote_ident_min(s: &str) -> String {
 }
 
 fn alter_index_rename(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, name: &str, to: &str, if_exists: bool) -> PgResult<ExecResult> {
-    let owner = cat.tables.values().find(|t| t.indexes.iter().any(|i| i.name == name) || t.unique.iter().any(|u| u.primary && u.name == name));
-    let Some(t) = owner else {
+    let Some(t) = cat.index_owner(name) else {
         if if_exists {
             return Ok(ExecResult::command("ALTER INDEX").with_notice(format!("relation \"{name}\" does not exist, skipping")));
         }
-        return pg_err!(code::UNDEFINED_TABLE, "relation \"{name}\" does not exist");
+        return Err(cat.missing(name));
     };
+    let taken = cat.relation_exists(to);
+    let (name, to) = (names::bare(name), names::bare(to));
     let constraint = t.unique.iter().any(|u| u.name == name);
     if constraint {
         // renaming a constraint's index renames the constraint too
@@ -5400,14 +5453,14 @@ fn alter_index_rename(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Sessio
         alter_table(storage, txn, cat, info, &a)?;
         return Ok(ExecResult::command("ALTER INDEX"));
     }
-    if cat.relation_exists(to) || cat.tables.values().any(|x| x.unique.iter().any(|u| u.name == to)) {
+    if taken || cat.tables.values().any(|x| names::schema_of(&x.name) == names::schema_of(&t.name) && x.unique.iter().any(|u| u.name == to)) {
         return pg_err!(code::DUPLICATE_TABLE, "relation \"{to}\" already exists");
     }
     storage.mark_ddl(txn, t.oid)?;
     let mut idx = t.indexes.iter().find(|i| i.name == name).unwrap().clone();
-    storage.write(txn, CATALOG_TREE, vec![Datum::Text(idx.name.clone())], WriteMode::Delete, None)?;
+    storage.write(txn, CATALOG_TREE, vec![Datum::Text(names::beside(&t.name, &idx.name))], WriteMode::Delete, None)?;
     idx.name = to.to_string();
-    catalog_insert(storage, txn, &idx.name, idx.oid, &index_sql(t, &idx), "index")?;
+    catalog_insert(storage, txn, &names::beside(&t.name, &idx.name), idx.oid, &index_sql(t, &idx), "index")?;
     if t.comments.contains_key(&crate::catalog::CommentTarget::Index(name.to_string())) {
         let mut t2 = t.clone();
         t2.rename_comment(crate::catalog::CommentTarget::Index(name.to_string()), crate::catalog::CommentTarget::Index(to.to_string()));
@@ -5440,7 +5493,7 @@ fn create_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
             return pg_err!(code::DUPLICATE_TABLE, "relation \"{}\" already exists", c.name);
         }
         // validate before allocating anything
-        let names = schema_constraint_names(cat);
+        let names = schema_constraint_names(cat, names::schema_of(&c.name));
         let mut t = build_table(c, 0, info, true, &|n| names.contains(n), cat)?;
         // NOT VALID means nothing in CREATE TABLE (transformCheckConstraints,
         // transformFKConstraints): only NOT ENFORCED leaves them unvalidated
@@ -5462,18 +5515,18 @@ fn create_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
         crate::sequence::create_column_sequences(storage, &mut t);
         // constraint names and sequences chosen here are stored with the definition
         let has_seq = t.columns.iter().any(|c| c.seq.is_some());
-        let sql = if t.checks.is_empty() && t.fkeys.is_empty() && !has_seq { c.source.clone() } else { table_sql(&t) };
+        let sql = if t.checks.is_empty() && t.fkeys.is_empty() && !has_seq && !c.source.is_empty() { c.source.clone() } else { table_sql(&t) };
         catalog_insert(storage, txn, &c.name, oid, &sql, "table")?;
         // every UNIQUE constraint other than the primary key gets an index tree
         for u in t.unique.iter().filter(|u| !u.primary) {
-            if cat.relation_exists(&u.name) {
+            if cat.relation_exists(&names::beside(&t.name, &u.name)) {
                 return pg_err!(code::DUPLICATE_TABLE, "relation \"{}\" already exists", u.name);
             }
             let cols: Vec<String> = u.columns.iter().map(|&i| quote_ident(&t.columns[i].name)).collect();
             let sql = format!("CREATE UNIQUE INDEX {} ON {} ({})", quote_ident(&u.name), quote_ident(&c.name), cols.join(", "));
             let ioid = storage.alloc_oid();
             storage.create_tree(txn, ioid)?;
-            catalog_insert(storage, txn, &u.name, ioid, &sql, "constraint")?;
+            catalog_insert(storage, txn, &names::beside(&t.name, &u.name), ioid, &sql, "constraint")?;
         }
         Ok(ExecResult::command("CREATE TABLE"))
 }

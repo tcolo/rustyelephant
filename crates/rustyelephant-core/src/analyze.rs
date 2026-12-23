@@ -4,6 +4,7 @@
 //! deliberately simple planner folded in (seq scans, nested loops, sort/hash-free
 //! aggregation) until the real optimizer is ported.
 
+use crate::names;
 use crate::ast::{self, Expr, FromItem, JoinKind, Literal, Loc, SelectItem, SelectStmt, SetOp, WaitPolicy};
 use crate::catalog::{Catalog, Table};
 use crate::error::{PgError, PgResult, code};
@@ -279,7 +280,7 @@ impl<'a> Binder<'a> {
         let mut s = Scope::new();
         s.mode = Mode::NoAgg("DML statements");
         s.entries.push(RangeEntry {
-            alias: alias.unwrap_or(&v.name).to_string(),
+            alias: alias.unwrap_or(names::bare(&v.name)).to_string(),
             table_oid: Some(v.oid),
             cols: v.columns.iter().enumerate().map(|(i, (n, ty))| ScopeCol { name: n.clone(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) }).collect(),
             offset: 0,
@@ -562,7 +563,7 @@ impl<'a> Binder<'a> {
                 let Plan::FunctionScan { func, args, ordinality, rel } = p else { unreachable!() };
                 let left_width = self.scope().width;
                 let shifted = shift_entries(entries, left_width);
-                check_duplicate_aliases(&self.scope().entries, &shifted)?;
+                check_duplicate_aliases(self.catalog, &self.scope().entries, &shifted)?;
                 self.scope().entries.extend(shifted);
                 self.scope().width += width;
                 plan = Plan::LateralFunction { left: Box::new(plan), func, args, ordinality, qual: None, outer: false, width, rel };
@@ -576,7 +577,7 @@ impl<'a> Binder<'a> {
             } else {
                 let left_width = self.scope().width;
                 let shifted = shift_entries(entries, left_width);
-                check_duplicate_aliases(&self.scope().entries, &shifted)?;
+                check_duplicate_aliases(self.catalog, &self.scope().entries, &shifted)?;
                 self.scope().entries.extend(shifted);
                 self.scope().width += width;
                 plan = Plan::NestLoop {
@@ -610,7 +611,7 @@ impl<'a> Binder<'a> {
         s.width += list_width;
         let plan = plan?;
         let list = shift_entries(list, width);
-        check_duplicate_aliases(&self.scope().entries, &list)?;
+        check_duplicate_aliases(self.catalog, &self.scope().entries, &list)?;
         self.scope().entries.extend(list);
         Ok((plan, list_width))
     }
@@ -941,14 +942,14 @@ impl<'a> Binder<'a> {
                     } else {
                         None
                     };
-                    out.push((alias.clone().unwrap_or_else(|| name.rsplit('.').next().unwrap_or(name).to_string()), kind));
+                    out.push((alias.clone().unwrap_or_else(|| names::bare(name).to_string()), kind));
                 }
                 FromItem::Subquery { alias, .. } => {
                     if !alias.is_empty() {
                         out.push((alias.clone(), None));
                     }
                 }
-                FromItem::Function { name, alias, .. } => out.push((alias.clone().unwrap_or_else(|| name.clone()), Some("a function"))),
+                FromItem::Function { name, alias, .. } => out.push((alias.clone().unwrap_or_else(|| names::of_call(name).1.to_string()), Some("a function"))),
                 FromItem::Join { left, right, .. } => {
                     walk(b, left, out);
                     walk(b, right, out);
@@ -1227,7 +1228,7 @@ impl<'a> Binder<'a> {
     fn note_star(&mut self, entries: &[RangeEntry], qual: Option<&str>, at: (Loc, Loc)) {
         let (Some(start), Some(end)) = (at.0.get(), at.1.get()) else { return };
         let mut names: Vec<(String, String)> = Vec::new();
-        for ent in entries.iter().filter(|e| qual.is_none_or(|q| e.alias == q)) {
+        for ent in entries.iter().filter(|e| qual.is_none_or(|q| self.is_entry(e, names::explicit(q), names::bare(q)))) {
             for c in ent.cols.iter().filter(|c| !c.hidden || qual.is_some()) {
                 let alias = if ent.alias.starts_with('*') { String::new() } else { ent.alias.clone() };
                 names.push((alias, c.name.clone()));
@@ -1256,7 +1257,7 @@ impl<'a> Binder<'a> {
                 let mut found = false;
                 for ent in &entries {
                     if let Some(q) = qual
-                        && &ent.alias != q {
+                        && !self.is_entry(ent, names::explicit(q), names::bare(q)) {
                             continue;
                         }
                     found = true;
@@ -1297,11 +1298,11 @@ impl<'a> Binder<'a> {
                 }
                 if !found
                     && let Some(q) = qual
-                    && let Some(e) = self.scopes.iter().rev().skip(1).find_map(|s| s.entries.iter().find(|e| &e.alias == q)).cloned()
+                    && let Some(e) = self.scopes.iter().rev().skip(1).find_map(|s| s.entries.iter().find(|e| self.is_entry(e, names::explicit(q), names::bare(q)))).cloned()
                 {
                     // a relation of an outer query
                     for c in &e.cols {
-                        let (x, ty) = self.bind_expr(&Expr::ColumnRef(vec![q.clone(), c.name.clone()], Loc::NONE))?;
+                        let (x, ty) = self.bind_expr(&Expr::ColumnRef(vec![names::bare(q).to_string(), c.name.clone()], Loc::NONE))?;
                         out.push((x, OutputColumn { name: c.name.clone(), ty, table_oid: e.table_oid, attnum: c.attnum }));
                     }
                     return Ok(out);
@@ -1380,7 +1381,7 @@ impl<'a> Binder<'a> {
     fn bind_from_item(&mut self, item: &FromItem) -> PgResult<(Plan, Vec<RangeEntry>, usize)> {
         crate::stack::check_stack_depth()?;
         match item {
-            FromItem::Table { name, alias, col_aliases, loc } if !name.contains('.') && self.ctes.iter().any(|c| &c.name == name) => {
+            FromItem::Table { name, alias, col_aliases, loc } if self.ctes.iter().any(|c| &c.name == name) => {
                 let k = self.ctes.iter().rposition(|c| &c.name == name).unwrap();
                 let cte = self.ctes[k].clone();
                 let (plan, mut cols) = match &cte.worktable {
@@ -1450,6 +1451,7 @@ impl<'a> Binder<'a> {
                 Ok((Plan::Values { rows: (*t.rows).clone(), rel: ent.rel(name) }, vec![ent], width))
             }
             FromItem::Table { name, alias, col_aliases, loc } => {
+                let name = names::settle(name);
                 // pg_catalog comes first on the search path, then public
                 if let Some(def) = crate::syscat::lookup(name) {
                     let cols = crate::syscat::columns(def);
@@ -1469,9 +1471,6 @@ impl<'a> Binder<'a> {
                     return Ok((Plan::Values { rows, rel: rel.into() }, vec![ent], cols.len()));
                 }
                 // parserOpenTable(): at the RangeVar
-                if name.contains('.') {
-                    return Err(errpos(PgError::new(code::UNDEFINED_TABLE, format!("relation \"{name}\" does not exist")), loc.get()));
-                }
                 // a view: its query, bound on its own (ApplyRetrieveRule)
                 if let Some(v) = self.catalog.views.get(name) {
                     if self.view_depth > 32 {
@@ -1481,11 +1480,11 @@ impl<'a> Binder<'a> {
                     let saved_ctes = std::mem::take(&mut self.ctes);
                     let saved_hidden = std::mem::take(&mut self.hidden_ctes);
                     self.view_depth += 1;
-                    self.pushed_lock = self.lock_of(alias.as_deref().unwrap_or(name));
+                    self.pushed_lock = self.lock_of(alias.as_deref().unwrap_or(names::bare(name)));
                     let r = self.bind_select(&v.query);
                     self.pushed_lock = None;
                     let mut marks = std::mem::take(&mut self.marks_up);
-                    self.lock_node |= marks.is_empty() && self.lock_of(alias.as_deref().unwrap_or(name)).is_some() && matches!(&r, Ok(q) if locks_rows(&q.plan));
+                    self.lock_node |= marks.is_empty() && self.lock_of(alias.as_deref().unwrap_or(names::bare(name))).is_some() && matches!(&r, Ok(q) if locks_rows(&q.plan));
                     self.view_depth -= 1;
                     self.scopes = saved_scopes;
                     self.ctes = saved_ctes;
@@ -1517,7 +1516,7 @@ impl<'a> Binder<'a> {
                         c.ty = vt.clone();
                     }
                     let mut ent = RangeEntry {
-                        alias: alias.clone().unwrap_or_else(|| name.clone()),
+                        alias: alias.clone().unwrap_or_else(|| names::bare(name).to_string()),
                         table_oid: Some(v.oid),
                         cols: v.columns.iter().enumerate().map(|(i, (cn, ty))| ScopeCol { name: cn.clone(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) }).collect(),
                         offset: 0, scalar: false, nullable: false, marks: vec![],
@@ -1529,12 +1528,12 @@ impl<'a> Binder<'a> {
                 }
                 // a sequence reads as its one data row
                 if let Some(s) = self.catalog.sequences.get(name) {
-                    if self.lock_of(alias.as_deref().unwrap_or(name)).is_some() {
+                    if self.lock_of(alias.as_deref().unwrap_or(names::bare(name))).is_some() {
                         return pg_err!(code::WRONG_OBJECT_TYPE, "cannot lock rows in sequence \"{name}\"");
                     }
                     let cols = [("last_value", DataType::Int8), ("log_cnt", DataType::Int8), ("is_called", DataType::Bool)];
                     let mut ent = RangeEntry {
-                        alias: alias.clone().unwrap_or_else(|| name.clone()),
+                        alias: alias.clone().unwrap_or_else(|| names::bare(name).to_string()),
                         table_oid: Some(s.oid),
                         cols: cols.iter().enumerate().map(|(i, (n, ty))| ScopeCol { name: n.to_string(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) }).collect(),
                         offset: 0, scalar: false, nullable: false, marks: vec![],
@@ -1546,7 +1545,7 @@ impl<'a> Binder<'a> {
                     };
                     return Ok((Plan::Values { rows: vec![row], rel: ent.rel(name) }, vec![ent], 3));
                 }
-                let hidden = self.hidden_ctes.contains(name);
+                let hidden = self.hidden_ctes.iter().any(|h| names::explicit(name).is_none_or(|s| s == names::NOWHERE) && h == names::bare(name));
                 let t = self.lookup_table(name).map_err(|e| {
                     let e = errpos(e, loc.get());
                     // a WITH query of the same list that is not visible yet
@@ -1561,7 +1560,7 @@ impl<'a> Binder<'a> {
                 let mut ent = table_entry(t, alias.as_deref(), 0);
                 apply_col_aliases(&mut ent, col_aliases)?;
                 let rel = ent.rel(name);
-                let mut table = name.clone();
+                let mut table = name.to_string();
                 if let Some(l) = self.lock_of(&ent.alias) {
                     let key = t.pk_columns().map(|c| c.to_vec()).unwrap_or_else(|| {
                         // the key comes with the row
@@ -1608,7 +1607,7 @@ impl<'a> Binder<'a> {
                 self.scope().width = saved_w;
                 self.scope().mode = saved_mode;
                 let BoundSrf { func, args: bargs, ty, cols, value_name } = bound?;
-                let alias_name = alias.clone().unwrap_or_else(|| name.clone());
+                let alias_name = alias.clone().unwrap_or_else(|| names::of_call(name).1.to_string());
                 // ROW(...) says nothing about the columns' names here
                 let anonymous = matches!(func, crate::syscat::Srf::Json(crate::adt::json::JsonSrf::Record { populate: true, .. }))
                     && col_defs.is_empty()
@@ -1634,7 +1633,7 @@ impl<'a> Binder<'a> {
                 let mut ent = RangeEntry { alias: alias_name, table_oid: None, cols, offset: 0, scalar, nullable: false, marks: vec![] };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 let shown = match bargs.as_slice() {
-                    [BExpr::UserFn { call, .. }] => call.func.name.clone(),
+                    [BExpr::UserFn { call, .. }] => names::bare(&call.func.name).to_string(),
                     _ => func.name(),
                 };
                 Ok((Plan::FunctionScan { func, args: bargs, ordinality: *ordinality, rel: ent.rel(&shown) }, vec![ent], width))
@@ -1675,7 +1674,7 @@ impl<'a> Binder<'a> {
                 }
                 let (rp, rents, rw) = bound?;
                 let mut rents = shift_entries(rents, lw);
-                check_duplicate_aliases(&lents, &rents)?;
+                check_duplicate_aliases(self.catalog, &lents, &rents)?;
                 if matches!(kind, JoinKind::Left | JoinKind::Full) {
                     rents.iter_mut().for_each(|e| e.nullable = true);
                 }
@@ -1795,11 +1794,26 @@ impl<'a> Binder<'a> {
         find_in_entries(&scope.entries, name).ok().flatten()
     }
 
+    /// Is this what `name`, or schema.name, refers to?
+    /// (refnameNamespaceItem())
+    fn is_entry(&self, e: &RangeEntry, schema: Option<&str>, name: &str) -> bool {
+        e.alias == name && schema.is_none_or(|s| self.entry_relation(e).is_some_and(|k| k == names::key(s, name) || crate::syscat::lookup(&k).is_some_and(|d| d.schema == s)))
+    }
+
+    /// The relation an entry of the range table is, by its key
+    fn entry_relation(&self, e: &RangeEntry) -> Option<String> {
+        relation_of(self.catalog, e.table_oid?)
+    }
+
     fn resolve_column(&mut self, parts: &[String]) -> PgResult<Typed> {
+        let mut schema = None;
         let (qual, name) = match parts {
             [n] => (None, n.as_str()),
             [q, n] => (Some(q.as_str()), n.as_str()),
-            [_, q, n] => (Some(q.as_str()), n.as_str()),
+            [s, q, n] => {
+                schema = Some(s.as_str());
+                (Some(q.as_str()), n.as_str())
+            }
             _ => return pg_err!(code::SYNTAX_ERROR, "improper qualified name (too many dotted names): {}", parts.join(".")),
         };
         let depth = self.scopes.len();
@@ -1808,8 +1822,8 @@ impl<'a> Binder<'a> {
             let found = match qual {
                 None => find_in_entries(&scope.entries, name)?,
                 Some(q) => {
-                    let Some(ent) = scope.entries.iter().find(|e| e.alias == q) else { continue };
-                    if scope.entries.iter().filter(|e| e.alias == q).count() > 1 {
+                    let Some(ent) = scope.entries.iter().find(|e| self.is_entry(e, schema, q)) else { continue };
+                    if scope.entries.iter().filter(|e| self.is_entry(e, schema, q)).count() > 1 {
                         return pg_err!("42P09", "table reference \"{q}\" is ambiguous");
                     }
                     match ent.cols.iter().position(|c| c.name == name) {
@@ -1862,7 +1876,7 @@ impl<'a> Binder<'a> {
         // the system column tableoid: the relation's oid
         if name == "tableoid" {
             for scope in self.scopes.iter().rev() {
-                let hits: Vec<u32> = scope.entries.iter().take(scope.plain).filter(|e| qual.is_none_or(|q| e.alias == q)).filter_map(|e| e.table_oid).collect();
+                let hits: Vec<u32> = scope.entries.iter().take(scope.plain).filter(|e| qual.is_none_or(|q| self.is_entry(e, schema, q))).filter_map(|e| e.table_oid).collect();
                 match hits.as_slice() {
                     [] => continue,
                     [o] => return Ok((BExpr::Const(Datum::Oid(*o)), DataType::Oid)),
@@ -1993,7 +2007,7 @@ impl<'a> Binder<'a> {
     pub fn bind_call(&mut self, e: &Expr) -> PgResult<(std::sync::Arc<crate::functions::Call>, Vec<BExpr>)> {
         if let Expr::Func { name, args, loc, .. } = e
             && is_aggregate(name)
-            && !pgcat::procs_named(name).iter().any(|p| p.kind == 'p')
+            && !pgcat::procs_called(name).iter().any(|p| p.kind == 'p')
         {
             let mut types = Vec::new();
             for a in args {
@@ -2197,7 +2211,7 @@ impl<'a> Binder<'a> {
             // the body sees nothing of the calling query
             let scopes = std::mem::replace(&mut self.scopes, vec![Scope::new()]);
             let ctes = std::mem::take(&mut self.ctes);
-            self.inline_args.push((args.clone(), 1, Some(std::sync::Arc::new(crate::functions::FnArgs { function: func.name.clone(), names, scope: None }))));
+            self.inline_args.push((args.clone(), 1, Some(std::sync::Arc::new(crate::functions::FnArgs { function: names::bare(&func.name).to_string(), names, scope: None }))));
             self.inlining.push(funcid);
             let node = crate::parse_expr::Transformer { ps: self }.transform_expr(&body);
             let shown = self.explain.is_some().then(|| node.as_ref().ok().cloned()).flatten();
@@ -2231,7 +2245,7 @@ impl<'a> Binder<'a> {
 
     /// A user's function in FROM, if the call is one
     fn bind_user_srf(&mut self, name: &str, args: &[Expr], loc: Loc, col_defs: &[(String, DataType)]) -> PgResult<Option<BoundSrf>> {
-        if !pgcat::procs_named(name).iter().any(|p| p.oid >= pgcat::FIRST_NORMAL_OID) {
+        if !pgcat::procs_called(name).iter().any(|p| p.oid >= pgcat::FIRST_NORMAL_OID) {
             return Ok(None);
         }
         let e = Expr::Func { name: name.to_string(), args: args.to_vec(), star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc };
@@ -2305,7 +2319,7 @@ impl<'a> Binder<'a> {
     }
 
     fn table_row_desc(&self, name: &str) -> Option<Vec<(String, DataType)>> {
-        let n = name.strip_prefix("public.").unwrap_or(name);
+        let n = names::settle(name);
         if let Some(t) = self.catalog.tables.get(n) {
             return Some(t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect());
         }
@@ -2831,7 +2845,7 @@ impl<'a> Binder<'a> {
 
 fn table_entry(t: &Table, alias: Option<&str>, offset: usize) -> RangeEntry {
     RangeEntry {
-        alias: alias.unwrap_or(&t.name).to_string(),
+        alias: alias.unwrap_or(names::bare(&t.name)).to_string(),
         table_oid: Some(t.oid),
         cols: t
             .columns
@@ -2914,13 +2928,23 @@ fn shift_entries(mut ents: Vec<RangeEntry>, by: usize) -> Vec<RangeEntry> {
     ents
 }
 
-fn check_duplicate_aliases(a: &[RangeEntry], b: &[RangeEntry]) -> PgResult<()> {
+fn check_duplicate_aliases(cat: &Catalog, a: &[RangeEntry], b: &[RangeEntry]) -> PgResult<()> {
+    // two tables of one name are fine if neither has an alias
+    let own = |e: &RangeEntry| e.table_oid.and_then(|o| relation_of(cat, o)).is_some_and(|k| names::bare(&k) == e.alias);
     for x in a {
-        if !x.alias.is_empty() && b.iter().any(|y| y.alias == x.alias) {
+        if !x.alias.is_empty() && b.iter().any(|y| y.alias == x.alias && !(x.table_oid != y.table_oid && own(x) && own(y))) {
             return pg_err!("42712", "table name \"{}\" specified more than once", x.alias);
         }
     }
     Ok(())
+}
+
+/// The key of a relation; that of a system relation has its schema
+fn relation_of(cat: &Catalog, oid: u32) -> Option<String> {
+    let tables = cat.tables.values().find(|t| t.oid == oid).map(|t| t.name.clone());
+    let views = || cat.views.values().find(|v| v.oid == oid).map(|v| v.name.clone());
+    let sequences = || cat.sequence_by_oid(oid).map(|s| s.name.clone());
+    tables.or_else(views).or_else(sequences).or_else(|| crate::syscat::all_relations().iter().find(|d| d.oid == oid).map(|d| names::qualified(d.schema, d.name)))
 }
 
 /// The edit distance of two names, in characters
@@ -3179,7 +3203,7 @@ pub fn select_common_type(types: &[DataType], context: &str) -> PgResult<DataTyp
 /// hypothetical-set aggregates need WITHIN GROUP, which is not parsed.
 pub fn is_aggregate(name: &str) -> bool {
     let name = name.strip_prefix("pg_catalog.").unwrap_or(name);
-    let procs = pgcat::procs_named(name);
+    let procs = pgcat::procs_called(name);
     !procs.is_empty() && procs.iter().all(|p| p.kind == 'a')
 }
 
@@ -3394,7 +3418,7 @@ fn figure_colname_internal(e: &Expr) -> (Option<String>, u8) {
     match e {
         Expr::ColumnRef(parts, _) => (parts.iter().rfind(|p| *p != "*").cloned(), 2),
         Expr::Row { .. } => (Some("row".into()), 2),
-        Expr::Func { name, .. } => (Some(name.strip_prefix("pg_catalog.").unwrap_or(name).to_string()), 2),
+        Expr::Func { name, .. } => (Some(names::of_call(name).1.to_string()), 2),
         Expr::Over { func, .. } => figure_colname_internal(func),
         Expr::Cast { expr, type_name, .. } => {
             let (n, strength) = figure_colname_internal(expr);

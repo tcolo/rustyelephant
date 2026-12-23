@@ -52,10 +52,9 @@ pub fn deparse_condition(n: &Node, vars: Vec<(String, String)>, flags: u32) -> S
 }
 
 /// get_query_def() of an analyzed view query (viewdef.rs), with
-/// wrapColumn WRAP_COLUMN_DEFAULT (0); `qualify`: relations of schema
-/// public are not on the search path
-pub fn deparse_query(q: &DQuery, subs: Vec<DQuery>, pretty_flags: u32, result_names: Option<&[String]>, qualify: bool) -> String {
-    let mut c = Ctx { flags: pretty_flags, subs: std::rc::Rc::new(subs), qualify, ..Default::default() };
+/// wrapColumn WRAP_COLUMN_DEFAULT (0)
+pub fn deparse_query(q: &DQuery, subs: Vec<DQuery>, pretty_flags: u32, result_names: Option<&[String]>) -> String {
+    let mut c = Ctx { flags: pretty_flags, subs: std::rc::Rc::new(subs), ..Default::default() };
     c.query_def(q, true, result_names);
     c.buf
 }
@@ -75,9 +74,9 @@ pub fn with_param_names<T>(func: &str, names: Vec<String>, f: impl FnOnce() -> T
 
 /// A query in the body of a function: columns are always qualified
 /// (print_function_sqlbody)
-pub fn deparse_body_query(q: &mut DQuery, subs: Vec<DQuery>, qualify: bool) -> String {
+pub fn deparse_body_query(q: &mut DQuery, subs: Vec<DQuery>) -> String {
     q.varprefix = true;
-    let mut c = Ctx { flags: pretty_flags(false), indent: 1, subs: std::rc::Rc::new(subs), qualify, ..Default::default() };
+    let mut c = Ctx { flags: pretty_flags(false), indent: 1, subs: std::rc::Rc::new(subs), ..Default::default() };
     c.query_def(q, false, None);
     c.buf
 }
@@ -90,11 +89,12 @@ struct Ctx {
     cols: Vec<String>,
     /// the (reference name, column name) of Vars, per query level
     levels: Vec<Vec<(String, String)>>,
+    /// the reference names of the query levels
+    used: Vec<Vec<String>>,
     /// the window definitions of the query levels
     windows: Vec<Vec<DWindow>>,
     varprefix: bool,
     subs: std::rc::Rc<Vec<DQuery>>,
-    qualify: bool,
     explain: bool,
 }
 
@@ -233,11 +233,10 @@ fn generate_operator_name(opno: u32, arg1: u32, arg2: u32) -> String {
 fn generate_function_name(funcid: u32, argtypes: &[u32], has_variadic: bool) -> (String, bool) {
     let Some(p) = pgcat::proc_row(funcid) else { return (format!("{funcid}"), false) };
     let use_variadic = has_variadic;
-    let found = pgcat::parse_func::func_get_detail(p.name, argtypes, false, !use_variadic, true).ok();
+    let live = crate::names::qualified(crate::names::NOWHERE, p.name);
+    let found = pgcat::parse_func::func_get_detail(&live, argtypes, false, !use_variadic, true).ok();
     let same = matches!(found, Some(pgcat::parse_func::FuncDetail::Found(ref m)) if m.proc.oid == funcid);
-    let user = funcid >= pgcat::FIRST_NORMAL_OID;
-    let schema = if user { "public" } else { "pg_catalog" };
-    let name = if same && (!user || pgcat::public_visible()) { quote_identifier(p.name) } else { format!("{schema}.{}", quote_identifier(p.name)) };
+    let name = if same { quote_identifier(p.name) } else { format!("{}.{}", quote_identifier(&pgcat::proc_schema(funcid)), quote_identifier(p.name)) };
     (name, use_variadic)
 }
 
@@ -872,14 +871,68 @@ impl Ctx {
     fn query_def(&mut self, q: &DQuery, col_names_visible: bool, result_names: Option<&[String]>) {
         let saved_indent = self.indent;
         let saved_prefix = self.varprefix;
+        let renamed = self.unique_names(q);
+        let q = renamed.as_ref().unwrap_or(q);
         self.levels.push(q.names.clone());
         self.windows.push(q.windows.clone());
         self.varprefix = q.varprefix;
         self.select_query_def(q, col_names_visible, result_names);
         self.levels.pop();
+        self.used.pop();
         self.windows.pop();
         self.varprefix = saved_prefix;
         self.indent = saved_indent;
+    }
+
+    /// set_rtable_names(): a name that an outer query level has too gets a
+    /// number. The query with its new names, if there are any
+    fn unique_names(&mut self, q: &DQuery) -> Option<DQuery> {
+        fn walk(f: &mut DFrom, each: &mut dyn FnMut(&mut Option<String>, Option<&str>)) {
+            match f {
+                DFrom::Rel { name, alias, .. } => {
+                    let real = crate::names::bare(name).to_string();
+                    each(alias, Some(&real));
+                }
+                DFrom::Sub { alias, .. } => {
+                    let mut a = Some(std::mem::take(alias));
+                    each(&mut a, None);
+                    *alias = a.unwrap_or_default();
+                }
+                DFrom::Func { alias, .. } => each(alias, None),
+                DFrom::Join { left, right, .. } => {
+                    walk(left, each);
+                    walk(right, each);
+                }
+            }
+        }
+        let mut new = q.clone();
+        let mut mine: Vec<String> = Vec::new();
+        let mut changed: Vec<(String, String)> = Vec::new();
+        let outer = &self.used;
+        new.from.iter_mut().for_each(|f| {
+            walk(f, &mut |alias, real| {
+                let Some(name) = alias.clone().or_else(|| real.map(String::from)) else { return };
+                let taken = |n: &String| outer.iter().flatten().any(|u| u == n);
+                if !taken(&name) {
+                    mine.push(name);
+                    return;
+                }
+                let to = (1..).map(|i| format!("{name}_{i}")).find(|n| !taken(n) && !mine.contains(n)).expect("a free number");
+                mine.push(to.clone());
+                *alias = Some(to.clone());
+                changed.push((name, to));
+            })
+        });
+        self.used.push(mine);
+        if changed.is_empty() {
+            return None;
+        }
+        for n in new.names.iter_mut().map(|n| &mut n.0).chain(new.locking.iter_mut().map(|l| &mut l.0)) {
+            if let Some((_, to)) = changed.iter().find(|c| c.0 == *n) {
+                *n = to.clone();
+            }
+        }
+        Some(new)
     }
 
     /// get_select_query_def()
@@ -1185,8 +1238,7 @@ impl Ctx {
         match f {
             DFrom::Rel { name, alias, col_aliases } => {
                 // generate_relation_name()
-                let visible = !self.qualify || crate::syscat::lookup(name).is_some();
-                self.buf.push_str(&if visible { quote_identifier(name) } else { format!("public.{}", quote_identifier(name)) });
+                self.buf.push_str(&crate::names::shown(name));
                 // get_rte_alias()
                 if let Some(a) = alias {
                     self.buf.push_str(&format!(" {}", quote_identifier(a)));

@@ -157,6 +157,8 @@ struct Plan {
     generation: u64,
     kind: PlanKind,
     used: Vec<(Ref, DataType)>,
+    /// the search path it was made with
+    path: Arc<crate::names::Path>,
 }
 
 #[derive(Debug)]
@@ -302,7 +304,7 @@ fn program(cat: &Catalog, call: &Call, info: &SessionInfo) -> PgResult<Program> 
     }
     let void = call.ret == DataType::Void;
     let sig = Signature {
-        name: f.name.clone(),
+        name: crate::names::bare(&f.name).to_string(),
         params,
         ret: if void { None } else { Some(pl_type(cat, &f.ret, Some(call.ret.clone()))?) },
         polymorphic_ret: pgcat::parse_coerce::is_polymorphic_type(f.ret.oid),
@@ -402,6 +404,7 @@ fn compiled(call: &Call, cat: &Catalog, ctx: &ExecCtx) -> PgResult<Arc<Program>>
 
 /// plpgsql_exec_trigger(): the row that a row trigger returns
 pub fn call_trigger(func: &Arc<crate::functions::Function>, data: &crate::trigger::TriggerData, ctx: &ExecCtx) -> PgResult<Option<Row>> {
+    let _path = crate::names::keep();
     let call = Call::new(ctx.catalog, func.clone(), vec![])?;
     let cat = current_catalog(ctx);
     let mut p = compiled(&call, &cat, ctx)?;
@@ -430,9 +433,9 @@ pub fn call_trigger(func: &Arc<crate::functions::Function>, data: &crate::trigge
         ("tg_level", text(if d.row { "ROW" } else { "STATEMENT" })),
         ("tg_op", text(data.op.name())),
         ("tg_relid", Val::Datum(Datum::Oid(data.trigger.rel))),
-        ("tg_relname", text(data.table)),
-        ("tg_table_name", text(data.table)),
-        ("tg_table_schema", text("public")),
+        ("tg_relname", text(crate::names::bare(data.table))),
+        ("tg_table_name", text(crate::names::bare(data.table))),
+        ("tg_table_schema", text(crate::names::schema_of(data.table))),
         ("tg_nargs", Val::Datum(Datum::Int4(d.args.len() as i32))),
         ("tg_argv", Val::Datum(if d.args.is_empty() { Datum::Null } else { Datum::Array(Arc::new(argv)) })),
     ];
@@ -455,6 +458,7 @@ pub fn call_trigger(func: &Arc<crate::functions::Function>, data: &crate::trigge
 
 /// plpgsql_inline_handler(): DO
 pub fn run_inline(src: &str, ctx: &ExecCtx) -> PgResult<()> {
+    let _path = crate::names::keep();
     let cat = match &*lock(&ctx.session.calls.catalog) {
         Some(c) => CatRef::Owned(c.clone()),
         None => CatRef::Borrowed(ctx.catalog),
@@ -795,6 +799,7 @@ impl<'a> Exec<'a> {
     /// Is a plan still right for the types of the variables?
     fn usable(&self, p: &Plan) -> bool {
         p.generation == self.shared.generation.load(Ordering::Relaxed)
+            && *p.path == *crate::names::enter(&self.cat, &self.info)
             && p.used.iter().all(|(r, t)| match r {
                 Ref::Var(i) => match self.type_of(*i) {
                     VarType::Scalar(x) => x == *t,
@@ -828,9 +833,15 @@ impl<'a> Exec<'a> {
         }
         let scope = self.scope(x.ns);
         let info = self.scoped(scope.clone());
+        let path = crate::names::enter(&self.cat, &info);
+        let mut parsed = x.parsed.clone();
+        crate::resolve::written(&self.cat, &info, |w| match &mut parsed {
+            Parsed::Scalar(e) => w.expr(e),
+            Parsed::Sql(s) => w.statement(s),
+        });
         let mut b = Binder::new(&self.cat, &info, &[]);
         let kind = (|| {
-            Ok(match &x.parsed {
+            Ok(match &parsed {
                 Parsed::Scalar(e) => {
                     let (mut expr, mut ty) = b.bind_scalar(e)?;
                     if let Some(to) = to
@@ -863,7 +874,7 @@ impl<'a> Exec<'a> {
         })()
         .map_err(|e| self.sql_error(e, x))?;
         let used = std::mem::take(&mut *lock(&scope.used));
-        let p = Arc::new(Plan { generation: self.shared.generation.load(Ordering::Relaxed), kind, used });
+        let p = Arc::new(Plan { generation: self.shared.generation.load(Ordering::Relaxed), kind, used, path });
         *lock(&self.p.plans[x.id]) = Some(p.clone());
         Ok(p)
     }
@@ -1012,6 +1023,7 @@ impl<'a> Exec<'a> {
             self.storage.next_statement(self.txn);
         }
         let nothing = Output { command: "", columns: None, rows: vec![], processed: None, select: false, changes: false };
+        let stmt = &crate::resolve::ready(&self.cat, info, stmt)?;
         let rows = TxnRows::new(self.storage, self.txn, &self.cat);
         match stmt {
             Statement::Select(s) if crate::ast::modifying(&s.with).is_none() => {
@@ -1127,7 +1139,7 @@ impl<'a> Exec<'a> {
         *self.frame.sql.borrow_mut() = Some(shown.clone());
         let r = (|| {
             let mut out = Output { command: "empty", columns: None, rows: vec![], processed: None, select: false, changes: false };
-            for s in crate::parser::parse(&text)? {
+            for s in crate::parser::parse_written(&text)? {
                 if explain_into && matches!(&s, Statement::CreateTableAs { select_into: true, .. }) {
                     return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "EXECUTE of SELECT ... INTO is not implemented").with_hint("You might want to use EXECUTE ... INTO or EXECUTE CREATE TABLE ... AS instead."));
                 }
@@ -1302,6 +1314,13 @@ impl<'a> Exec<'a> {
         };
         if restarts(&e, &self.info) {
             return Err(e);
+        }
+        // PostgreSQL gives each statement of a volatile function a snapshot
+        // of its own. Here they share the client's statement's: what comes
+        // next would not see the row in the way, so all of it runs again
+        // with a newer one ("update, else insert" in a loop would not end)
+        if e.sqlstate == code::UNIQUE_VIOLATION && !e.is_raised() && self.txn.read_committed() && self.storage.met_newer(self.txn) {
+            return Err(PgError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"));
         }
         self.storage.rollback_to(self.txn, mark)?;
         lock(&self.shared.ri).deferred.truncate(deferred);

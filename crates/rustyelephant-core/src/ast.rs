@@ -33,6 +33,12 @@ pub enum Statement {
     /// SET CONSTRAINTS { ALL | name, ... } { DEFERRED | IMMEDIATE }
     SetConstraints { names: Option<Vec<String>>, deferred: bool },
     CreateIndex(CreateIndexStmt),
+    /// CREATE SCHEMA [IF NOT EXISTS] [name] [AUTHORIZATION role] [elements];
+    /// each with the location of the name it makes, or is made on
+    CreateSchema { name: Option<String>, owner: Option<String>, if_not_exists: bool, elements: Vec<(Statement, Loc)> },
+    DropSchema { names: Vec<String>, if_exists: bool, cascade: bool },
+    /// ALTER SCHEMA name RENAME TO new, or OWNER TO role
+    AlterSchema { name: String, rename: Option<String>, owner: Option<String> },
     DropIndex { names: Vec<String>, if_exists: bool },
     AlterTable(AlterTableStmt),
     /// ALTER INDEX name RENAME TO new
@@ -583,6 +589,7 @@ pub struct DeleteStmt {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateTableStmt {
     pub name: String,
+    pub loc: Loc,
     pub if_not_exists: bool,
     pub columns: Vec<ColumnDef>,
     /// table-level PRIMARY KEY (cols) / UNIQUE (cols)
@@ -639,6 +646,8 @@ pub enum AlterSeqAction {
     Options(Vec<SeqOption>),
     Rename(String),
     OwnerTo(String),
+    /// SET SCHEMA
+    Schema(String),
 }
 
 /// ViewStmt
@@ -995,6 +1004,8 @@ pub enum AlterAction {
     SetIdentity { column: String, always: Option<bool>, options: Vec<SeqOption> },
     /// ALTER COLUMN DROP IDENTITY [IF EXISTS]
     DropIdentity { column: String, if_exists: bool },
+    /// SET SCHEMA
+    SetSchema { schema: String },
     /// OWNER TO role
     OwnerTo { role: String },
     /// ENABLE [REPLICA | ALWAYS] / DISABLE TRIGGER; the state, as tgenabled
@@ -1157,8 +1168,8 @@ impl Expr {
                         .collect();
                     inner.push_str(&format!(" ORDER BY {}", keys.join(", ")));
                 }
-                let schema = if name.starts_with("pg_catalog.") { "pg_catalog." } else { "" };
-                let mut s = format!("{schema}{}({inner})", quote_id(bare));
+                let schema = if name.starts_with("pg_catalog.") { "pg_catalog.".to_string() } else { crate::names::of_call(name).0.map(|s| format!("{}.", quote_id(s))).unwrap_or_default() };
+                let mut s = format!("{schema}{}({inner})", quote_id(crate::names::of_call(name).1));
                 if let Some(f) = filter {
                     s.push_str(&format!(" FILTER (WHERE {})", f.to_sql()));
                 }

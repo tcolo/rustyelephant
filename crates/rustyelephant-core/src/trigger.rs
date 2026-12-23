@@ -148,7 +148,7 @@ impl Trigger {
     /// pg_get_triggerdef()
     pub fn definition(&self, cat: &Catalog, sess: &SessionInfo, pretty: bool) -> Option<String> {
         let (table, columns) = relation(cat, self.rel)?;
-        let visible = crate::syscat::public_visible(sess);
+        let visible = true;
         let func = match cat.functions.get(&self.func) {
             Some(f) => crate::syscat::rel_name(&f.name, visible),
             None => crate::pgcat::proc_row(self.func)?.name.to_string(),
@@ -158,7 +158,7 @@ impl Trigger {
         Some(self.text(&crate::syscat::rel_name(table, pretty && visible), from.as_deref(), &func, when))
     }
 
-    fn store(&self, storage: &Storage, txn: &Txn) -> PgResult<()> {
+    pub(crate) fn store(&self, storage: &Storage, txn: &Txn) -> PgResult<()> {
         let sql = self.text("t", None, "f", self.def.when.as_ref().map(Expr::to_sql));
         let refs = format!("{} {} {} {}", self.rel, self.func, self.enabled, self.from);
         let mut row = vec![Datum::Text(key(self.rel, &self.def.name)), Datum::Int8(self.oid as i64), Datum::Text(sql), Datum::Text("trigger".into()), Datum::Text(refs)];
@@ -167,7 +167,7 @@ impl Trigger {
         Ok(())
     }
 
-    fn remove(&self, storage: &Storage, txn: &Txn) -> PgResult<()> {
+    pub(crate) fn remove(&self, storage: &Storage, txn: &Txn) -> PgResult<()> {
         storage.write(txn, CATALOG_TREE, vec![Datum::Text(key(self.rel, &self.def.name))], WriteMode::Delete, None)?;
         Ok(())
     }
@@ -259,7 +259,7 @@ pub fn create(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, s
     use crate::rewrite::TargetRel;
     let wrong = |detail: &str| PgError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is a {}", s.table, if cat.views.contains_key(&s.table) { "view" } else { "table" })).with_detail(detail);
     let not_yet = |m: &str| PgError::new(code::FEATURE_NOT_SUPPORTED, m);
-    let system = s.table.strip_prefix("pg_catalog.").unwrap_or(&s.table);
+    let system = crate::names::bare(&s.table);
     if crate::syscat::lookup(&s.table).is_some() {
         return pg_err!("42501", "permission denied: \"{system}\" is a system catalog");
     }
@@ -362,9 +362,9 @@ pub fn create(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, s
         Some(f) if !f.is_trigger() || f.ret.oid != crate::pgcat::TRIGGEROID => return Err(invalid(&format!("function {} must return type trigger", s.func))),
         Some(f) => f.oid,
         None => {
-            let name = s.func.strip_prefix("pg_catalog.").unwrap_or(&s.func);
+            let name = if matches!(crate::names::explicit(&s.func), None | Some("pg_catalog" | crate::names::NOWHERE)) { crate::names::bare(&s.func) } else { "" };
             match crate::pgcat::procs_named(name).into_iter().find(|p| p.args.is_empty()) {
-                None => return pg_err!("42883", "function {}() does not exist", s.func),
+                None => return pg_err!("42883", "function {}() does not exist", crate::names::dotted(&s.func)),
                 Some(p) if p.ret != crate::pgcat::TRIGGEROID => return Err(invalid(&format!("function {} must return type trigger", s.func))),
                 Some(p) if p.oid == SUPPRESS_REDUNDANT_UPDATES => p.oid,
                 Some(_) => return Err(not_yet(&format!("trigger function {name} is not implemented yet"))),
@@ -418,7 +418,7 @@ fn change(storage: &Storage, txn: &Txn, old: &Trigger, new: Trigger) -> PgResult
 pub fn drop(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str, table: &str, if_exists: bool) -> PgResult<ExecResult> {
     let r = ExecResult::command("DROP TRIGGER");
     if if_exists && rel_oid(cat, table).is_none() {
-        return Ok(r.with_notice(format!("relation \"{table}\" does not exist, skipping")));
+        return Ok(r.with_notice(crate::engine::skipping(cat, "relation", table)));
     }
     match find(cat, table, name) {
         Ok(t) => {
@@ -522,7 +522,7 @@ pub fn using_column<'c>(cat: &'c Catalog, rel: u32, column: &str) -> Vec<&'c Tri
 /// "trigger x on table y"
 pub fn describe(cat: &Catalog, t: &Trigger) -> String {
     let table = relation(cat, t.rel).map_or("", |r| r.0);
-    format!("trigger {} on {} {}", quote_ident(&t.def.name), if cat.views.contains_key(table) { "view" } else { "table" }, quote_ident(table))
+    format!("trigger {} on {} {}", quote_ident(&t.def.name), if cat.views.contains_key(table) { "view" } else { "table" }, crate::names::shown(table))
 }
 
 /// A column of the table has a new name

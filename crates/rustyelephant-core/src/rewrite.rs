@@ -39,8 +39,8 @@ impl<'c> TargetRel<'c> {
     }
     pub fn name(&self) -> &'c str {
         match self {
-            TargetRel::Table(t) => &t.name,
-            TargetRel::View(v) => &v.name,
+            TargetRel::Table(t) => crate::names::bare(&t.name),
+            TargetRel::View(v) => crate::names::bare(&v.name),
         }
     }
     pub fn width(&self) -> usize {
@@ -281,7 +281,7 @@ fn analyze(cat: &Catalog, info: &SessionInfo, v: &View) -> PgResult<Result<Level
             (e, why)
         })
         .collect();
-    Ok(Ok(Level { base: name.clone(), alias: alias.clone().unwrap_or_else(|| name.clone()), columns, qual }))
+    Ok(Ok(Level { base: name.clone(), alias: alias.clone().unwrap_or_else(|| crate::names::bare(name).to_string()), columns, qual }))
 }
 
 /// Why WITH CHECK OPTION cannot be used for a view, if so
@@ -332,7 +332,7 @@ pub fn view_default(cat: &Catalog, info: &SessionInfo, v: &View, i: usize) -> Pg
 /// the table
 pub fn resolve<'c>(cat: &'c Catalog, info: &SessionInfo, rel: TargetRel<'c>, cmd: Command, items: &mut Vec<InsertItem>) -> PgResult<Target<'c>> {
     let mut v = match rel {
-        TargetRel::Table(table) => return Ok(Target { table, alias: table.name.clone(), columns: None, quals: vec![], checks: vec![], visible: vec![], instead: false, rows: None }),
+        TargetRel::Table(table) => return Ok(Target { table, alias: crate::names::bare(&table.name).to_string(), columns: None, quals: vec![], checks: vec![], visible: vec![], instead: false, rows: None }),
         TargetRel::View(v) => v,
     };
     // the named view's columns, and conditions, over the row reached so far
@@ -348,7 +348,7 @@ pub fn resolve<'c>(cat: &'c Catalog, info: &SessionInfo, rel: TargetRel<'c>, cmd
         {
             let checks = if cmd == Command::Delete { vec![] } else { checks.into_iter().filter_map(|(n, q)| q.map(|q| (n, q))).collect() };
             let quals = if cmd == Command::Insert { vec![] } else { quals };
-            return Ok(Target { table, alias: v.name.clone(), columns: Some(columns), quals, checks, visible, instead: true, rows: None });
+            return Ok(Target { table, alias: crate::names::bare(&v.name).to_string(), columns: Some(columns), quals, checks, visible, instead: true, rows: None });
         }
         let level = analyze(cat, info, v)?.map_err(|why| not_updatable_error(v, cmd, why))?;
         if cmd != Command::Delete && level.columns.iter().all(|c| c.1.is_some()) {

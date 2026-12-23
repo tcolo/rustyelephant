@@ -154,7 +154,7 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **Check options:** `LOCAL` and `CASCADED`, given as `WITH ... CHECK OPTION`, as `CREATE VIEW ... WITH (check_option = ...)` or with `ALTER VIEW ... SET / RESET (check_option)`. They are checked for each new row, innermost view first.
 - **View column defaults:** `ALTER VIEW ... ALTER COLUMN ... SET / DROP DEFAULT`; they win over the table's defaults for rows inserted through the view.
 - **What is updatable:** `pg_relation_is_updatable`, `pg_column_is_updatable`, and `is_updatable` / `is_insertable_into` in information_schema.
-- **Not yet:** rules, the `security_barrier` and `security_invoker` options; restoring a dump of a view with a whole-row column (`x.*::tab`); `CREATE RECURSIVE VIEW`, `WITH` in a view's query, materialized views, and renaming a table or column that a view uses.
+- **Not yet:** rules, the `security_barrier` and `security_invoker` options; restoring a dump of a view with a whole-row column (`x.*::tab`); `CREATE RECURSIVE VIEW`, `WITH` in a view's query, materialized views, and renaming a column that a view uses.
 
 ## UPDATE ... FROM and DELETE ... USING
 
@@ -210,7 +210,7 @@ Differences and limits:
 - **`BEGIN ATOMIC`** bodies are shown and dumped as written where they change data, not deparsed. Such a dump needs `search_path` to contain `public`.
 - **`SET name TO value`** of a function changes what `current_setting()` gives in it, and the planner's settings, but not the time zone or the date and number formats.
 - **`SECURITY DEFINER`** is stored, and has no effect: there is one role.
-- **READ COMMITTED:** all statements of a function use the snapshot of the statement that calls it.
+- **READ COMMITTED:** all statements of a function use the snapshot of the statement that calls it. When a row in the way turns out to be newer than that, an `EXCEPTION` block does not catch the unique violation: the calling statement runs again with a new snapshot.
 - `pg_proc` lists your functions, not the built-in ones.
 
 ## PL/pgSQL
@@ -273,6 +273,19 @@ Different from PostgreSQL:
 - **Memory:** each locked row takes some memory until the transaction ends.
 - **`WHERE CURRENT OF`** does not exist yet.
 
+## Schemas
+
+- **`CREATE SCHEMA [IF NOT EXISTS] name [AUTHORIZATION role] [elements]`**, with tables, views, indexes, sequences and triggers in one statement; foreign keys among them may point forwards. `ALTER SCHEMA ... RENAME TO / OWNER TO`, `COMMENT ON SCHEMA`, and `DROP SCHEMA ... [CASCADE]`, which names what depends on it as PostgreSQL does. `public` is a schema like others and can be dropped.
+- **Qualified names** wherever PostgreSQL takes them: `schema.table`, `schema.table.column`, `schema.table.*`, functions, sequences in `nextval('s.q')`, `regclass` and `regproc` values, `%TYPE` and `%ROWTYPE`. Tables of the same name in two schemas can be joined without aliases.
+- **`search_path`:** the effective path has the schemas that exist, with `"$user"` and `pg_catalog` at any place. It decides what a bare name means and where something new goes. Prepared statements, cached function plans, `SET LOCAL` and functions with `SET search_path` follow it. Names that are not on the path are printed with their schema.
+- **Moving and renaming:** `ALTER TABLE / VIEW / SEQUENCE / FUNCTION ... SET SCHEMA`; owned sequences and indexes go along. Views, defaults, CHECK constraints, foreign keys and `BEGIN ATOMIC` bodies follow new names of tables, views, functions and schemas.
+- **Catalogs:** `pg_namespace`, the namespace columns, `pg_table_is_visible` and `pg_function_is_visible`, `information_schema`, psql's `\dn` and `\d s.t`, and pg_dump of several schemas.
+
+Different from PostgreSQL:
+
+- **How it is stored:** definitions are SQL text, not trees with object ids. When something is created, the names in it are written with their schemas, and a rename rewrites the texts that mention it.
+- **Not yet:** `GRANT` as a schema element, `pg_temp`, and renaming one of several functions of one name while a view or default uses one of them.
+
 ## Table and advisory locks
 
 - **`LOCK [TABLE] name, ... [IN mode MODE] [NOWAIT]`** in all eight modes; locking a view locks what it reads. Every statement takes the locks PostgreSQL's does (`ACCESS SHARE` to read, `ROW EXCLUSIVE` to write, `ACCESS EXCLUSIVE` for most of ALTER TABLE, DROP and TRUNCATE), so these also wait for transactions that have only read the table.
@@ -316,7 +329,7 @@ ALTER TABLE supports several subcommands per statement:
 - `ALTER [COLUMN] ... [SET DATA] TYPE ... [USING expr]`
 - `SET` / `DROP DEFAULT`, `SET` / `DROP NOT NULL`, and the identity subcommands (see above)
 - `ADD [CONSTRAINT name] PRIMARY KEY | UNIQUE (...) | CHECK (...) | FOREIGN KEY (...) REFERENCES ...` (NOT VALID), `VALIDATE CONSTRAINT`, `DROP CONSTRAINT [IF EXISTS] [CASCADE]`
-- `RENAME [COLUMN]`, `RENAME TO`, `RENAME CONSTRAINT`, and `ALTER TABLE IF EXISTS`
+- `RENAME [COLUMN]`, `RENAME TO`, `RENAME CONSTRAINT`, `SET SCHEMA`, and `ALTER TABLE IF EXISTS`
 
 Errors, notices and constraint names follow PostgreSQL 19, including named NOT NULL constraints (PostgreSQL 18+: `t_col_not_null` rows in `pg_constraint`, kept across renames, droppable and addable with `ADD CONSTRAINT name NOT NULL col`). For example, `column "x" of relation "t" contains null values`, `could not create unique index ...` with a `Key (...)=(...) is duplicated.` detail, and the `USING x::integer` hint.
 
@@ -422,7 +435,7 @@ PostgreSQL 19. Drivers and ORMs can introspect the database the same way.
 
 - **Catalog relations:** about 45 relations and views under `pg_catalog`, with PostgreSQL 19's column names, types and oids (the column lists were taken from a PostgreSQL 19 server's `pg_attribute`; `xid`, `aclitem[]`, `anyarray` and information_schema's domains map to the nearest types rustyelephant has). They include pg_class, pg_attribute, pg_type, pg_namespace, pg_index, pg_constraint, pg_attrdef, pg_am, pg_collation, pg_database, pg_roles, pg_depend, pg_sequence, pg_tables, pg_indexes and pg_sequences. `information_schema` has `tables`, `columns`, `schemata`, `table_constraints`, `key_column_usage`, `sequences` and `views`.
 - **How they're built:** rustyelephant stores only the CREATE statements, in catalog tree 1. These relations are computed from that catalog under the statement's snapshot. Objects the engine keeps implicitly get derived oids: the primary-key index (the table tree itself), constraints and column defaults. Sequences have oids of their own. Relations with nothing to show (policies, publications, inheritance, triggers) are present and empty.
-- **Name resolution:** `pg_catalog` is searched before `public`, as in PostgreSQL.
+- **Name resolution:** `pg_catalog` is searched first unless `search_path` puts it elsewhere, as in PostgreSQL.
 - **Types:**
   - `oid` and `regclass` / `regtype` / `regnamespace` / `regrole`, with name input and output
   - `name`, `"char"`, `pg_node_tree`, `int2vector`, `oidvector`
@@ -448,8 +461,8 @@ PostgreSQL 19. Drivers and ORMs can introspect the database the same way.
 What it takes:
 - **Statements of a dump:** the `SET` preamble, `set_config()`, `ALTER TABLE [ONLY] ... OWNER TO` and `ALTER SEQUENCE ... OWNER TO`, `COMMENT ON` (below), the sequence statements, `TRUNCATE ONLY` (parallel pg_restore), and empty queries (pg_restore sends comment blocks).
 - **What pg_dump asks:** the `tableoid` system column, implicitly LATERAL functions in FROM (`FROM pg_sequence, pg_get_sequence_data(seqrelid)`), record-returning functions (`pg_get_sequence_data`, `pg_options_to_table`), `PREPARE` / `EXECUTE`, cursors for `--inserts`, `LOCK TABLE`, `pg_export_snapshot()` and `SET TRANSACTION SNAPSHOT` (parallel workers see the leader's snapshot), `acldefault()`, `array_remove()`, `name[i]`, `pg_is_in_recovery()`, about 30 more catalog relations (empty where nothing of the kind exists), `pg_init_privs` and the schemas' ACLs, `pg_depend` rows for schemas and for defaults that use sequences, and `current_schemas()` following `search_path`.
-- **search_path:** with `public` off the path (pg_dump sets it empty), `pg_get_expr` and `pg_get_constraintdef` qualify relation names as PostgreSQL does (`nextval('public.s'::regclass)`, `REFERENCES public.t(id)`). Name lookup itself still finds `public` objects either way.
-- **COMMENT ON** `TABLE`, `COLUMN`, `INDEX`, `SEQUENCE`, `CONSTRAINT ... ON` and `SCHEMA public`, with PostgreSQL's errors; NULL or `''` removes a comment. Comments are kept with the objects' definitions, so they follow renames and go with drops, and they show in `pg_description`, `obj_description()`, `col_description()` and psql's `\d+` and `\dn+`. The public schema keeps its default comment ("standard public schema") until it is changed.
+- **search_path:** with a schema off the path (pg_dump sets it empty), `pg_get_expr` and `pg_get_constraintdef` qualify relation names as PostgreSQL does (`nextval('public.s'::regclass)`, `REFERENCES public.t(id)`). Name lookup itself still finds `public` objects either way.
+- **COMMENT ON** `TABLE`, `COLUMN`, `INDEX`, `SEQUENCE`, `CONSTRAINT ... ON` and `SCHEMA`, with PostgreSQL's errors; NULL or `''` removes a comment. Comments are kept with the objects' definitions, so they follow renames and go with drops, and they show in `pg_description`, `obj_description()`, `col_description()` and psql's `\d+` and `\dn+`. The public schema keeps its default comment ("standard public schema") until it is changed.
 
 Not yet: restoring `pg_dumpall` output (`CREATE ROLE`, `CREATE DATABASE`), and other object kinds a dump can contain (types, extensions, ...).
 
@@ -474,6 +487,7 @@ python3 tests/driver/ddl_race_check.py 5440       # concurrent DDL on the same t
 python3 tests/driver/concurrent_dml_check.py 5440 # concurrent single statements, simple and extended protocol
 python3 tests/driver/deep_query_check.py 5440     # very deep and very long statements
 python3 tests/driver/json_check.py 5433 5440      # json and jsonb parameters and results, text and binary
+python3 tests/driver/schema_check.py 5433 5440    # search paths, and commands that meet in one schema
 python3 tests/driver/table_lock_check.py 5433 5440  # table and advisory locks between sessions, timeouts
 python3 tests/driver/row_lock_check.py 5433 5440  # row locks between sessions, a job queue, a counter
 python3 tests/driver/trigger_check.py 5433 5440   # notices, deferred triggers, concurrent totals
@@ -510,7 +524,7 @@ order ordered aggregates impose; `ruleutils.sql` covers how pg_get_expr, informa
 queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their
-errors; `functions.sql`, `function_catalog.sql` and `function_effects.sql` cover functions and procedures: calls and errors, the catalogs and dependencies, what they change and see; `plpgsql.sql` and `plpgsql_control.sql` (PostgreSQL's own file) cover PL/pgSQL; `function_visibility.sql` covers what a function sees of the functions it calls; `array_input.sql` covers array literals and their errors; `returning_old_new.sql` covers old and new in RETURNING: every statement, their names, whole rows, subqueries, views and the errors; `merge.sql` covers MERGE: its actions, sources, RETURNING and merge_action(), conditions that hold without a source row, rows met twice, constraints, identity columns, views, WITH, the errors, and hashed right and full joins; `table_options.sql` covers the storage parameters of CREATE TABLE; `modifying_with.sql` covers INSERT, UPDATE and DELETE inside WITH: what each part sees, rows and keys that two parts change, order, constraints, failures, savepoints, CREATE TABLE AS, COPY, prepared statements, EXPLAIN and the errors; `update_from.sql` covers UPDATE ... FROM, DELETE ... USING, WITH in front of INSERT, UPDATE and DELETE, and multiple-column SET; `transaction_modes.sql` covers isolation levels, read-only transactions and their settings; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
+errors; `functions.sql`, `function_catalog.sql` and `function_effects.sql` cover functions and procedures: calls and errors, the catalogs and dependencies, what they change and see; `schemas.sql` and `schema_objects.sql` cover schemas, the search path, and renaming and moving what is in them; `plpgsql.sql` and `plpgsql_control.sql` (PostgreSQL's own file) cover PL/pgSQL; `function_visibility.sql` covers what a function sees of the functions it calls; `array_input.sql` covers array literals and their errors; `returning_old_new.sql` covers old and new in RETURNING: every statement, their names, whole rows, subqueries, views and the errors; `merge.sql` covers MERGE: its actions, sources, RETURNING and merge_action(), conditions that hold without a source row, rows met twice, constraints, identity columns, views, WITH, the errors, and hashed right and full joins; `table_options.sql` covers the storage parameters of CREATE TABLE; `modifying_with.sql` covers INSERT, UPDATE and DELETE inside WITH: what each part sees, rows and keys that two parts change, order, constraints, failures, savepoints, CREATE TABLE AS, COPY, prepared statements, EXPLAIN and the errors; `update_from.sql` covers UPDATE ... FROM, DELETE ... USING, WITH in front of INSERT, UPDATE and DELETE, and multiple-column SET; `transaction_modes.sql` covers isolation levels, read-only transactions and their settings; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
 columns, views on views, check options, view defaults, RETURNING, the catalogs and EXPLAIN; `catalog.sql` covers psql's describe commands,
 catalog and information_schema queries, arrays, reg* types and
 set-returning functions; `alter_savepoint.sql` covers ALTER TABLE (including

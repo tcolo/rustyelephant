@@ -1,0 +1,746 @@
+//! What the names in a statement mean along the search path
+//! (RangeVarGetRelid() and its callers, src/backend/catalog/namespace.c),
+//! and the same in the texts that definitions are stored as.
+//!
+//! The client's statements name relations as they like. `statement()` puts
+//! the catalog's keys in their place, so that everything after it needs no
+//! search path. In a stored definition a name without a schema is one of
+//! public, always: it does not depend on who reads it.
+
+use crate::analyze::SessionInfo;
+use crate::ast::*;
+use crate::catalog::Catalog;
+use crate::error::{PgError, PgResult, code};
+use crate::names::{self, Path};
+use crate::pgcat;
+
+/// What is done to the names in a statement
+pub trait Names {
+    /// a relation in FROM or as the target; `shadowed`: a WITH query has
+    /// this name
+    fn relation(&mut self, name: &mut String, shadowed: bool);
+    fn function(&mut self, name: &mut String);
+    /// a literal that names a relation: 'name'::regclass
+    fn regclass(&mut self, _text: &mut String) {}
+}
+
+/// Goes through the names of a statement
+pub struct Walk<'n> {
+    names: &'n mut dyn Names,
+    ctes: Vec<String>,
+    /// what to change in the text, by character
+    edits: Option<Vec<(usize, Edit)>>,
+    /// what the FROM items of each query level are called, and what those
+    /// become that get another name
+    scopes: Vec<Vec<(String, Option<Renamed>)>>,
+    /// the names of column references without a relation: one of them may be
+    /// the row of a relation
+    singles: Vec<String>,
+}
+
+/// A relation without an alias that gets another name
+#[derive(Debug, Clone)]
+struct Renamed {
+    schema: String,
+    to: String,
+}
+
+#[derive(Debug)]
+enum Edit {
+    /// a name at that place, another alias behind it
+    Name(String, Option<String>),
+    Literal(String),
+}
+
+impl<'n> Walk<'n> {
+    pub fn new(names: &'n mut dyn Names) -> Self {
+        Walk { names, ctes: vec![], edits: None, scopes: vec![], singles: vec![] }
+    }
+
+    /// `alias`: the relation's, and the word before one that has to be added
+    fn relation(&mut self, name: &mut String, loc: Loc, alias: Option<(&mut Option<String>, &str)>) {
+        let old = name.clone();
+        let shadowed = self.ctes.contains(name) || names::explicit(name) == Some(names::PUBLIC) && self.ctes.iter().any(|c| c == names::bare(name));
+        self.names.relation(name, shadowed);
+        let (was, is) = (names::bare(&old), names::bare(name));
+        let called = alias.as_ref().and_then(|a| a.0.clone());
+        let renamed = Renamed { schema: names::schema_of(&old).to_string(), to: is.to_string() };
+        let mut behind = None;
+        if was != is && called.is_none() && self.singles.iter().any(|s| s == was) {
+            // it stays known as what it was
+            if let Some((a, word)) = alias {
+                behind = Some(format!(" {word}{}", pgcat::quote_identifier(was)));
+                *a = Some(was.to_string());
+            }
+        }
+        if let Some(s) = self.scopes.last_mut() {
+            let same = *name == old || called.is_some() || behind.is_some();
+            s.push((called.unwrap_or_else(|| was.to_string()), (!same).then_some(renamed)));
+        }
+        if *name == old {
+            return;
+        }
+        if let (Some(e), Some(at)) = (&mut self.edits, loc.get()) {
+            e.push((at, Edit::Name(names::quoted(name), behind)));
+        }
+    }
+
+    /// A column reference: its relation may have another name now
+    fn column(&mut self, parts: &mut Vec<String>, loc: Loc) {
+        let n = parts.len();
+        if n < 2 {
+            self.singles.extend(parts.first().cloned());
+            return;
+        }
+        let Some(r) = self.renamed(&parts[n - 2], (n > 2).then(|| parts[n - 3].as_str())) else { return };
+        let column = parts[n - 1].clone();
+        let q = pgcat::quote_identifier;
+        *parts = vec![r.to.clone(), column.clone()];
+        if let (Some(e), Some(at)) = (&mut self.edits, loc.get()) {
+            e.push((at, Edit::Name(format!("{}.{}", q(&r.to), if column == "*" { String::new() } else { q(&column) }), None)));
+        }
+    }
+
+    fn renamed(&self, name: &str, schema: Option<&str>) -> Option<Renamed> {
+        let (_, r) = self.scopes.iter().rev().flat_map(|s| s.iter()).find(|(n, r)| n == name && schema.is_none_or(|s| r.as_ref().is_none_or(|r| r.schema == s)))?;
+        r.clone().filter(|r| r.to != name || schema.is_some())
+    }
+
+    fn function(&mut self, name: &mut String, loc: Loc) {
+        let old = name.clone();
+        self.names.function(name);
+        if *name != old
+            && let (Some(e), Some(at)) = (&mut self.edits, loc.get())
+        {
+            let (schema, n) = names::of_call(name);
+            let text = match schema {
+                Some(s) if s != names::NOWHERE => format!("{}.{}", pgcat::quote_identifier(s), pgcat::quote_identifier(n)),
+                _ => pgcat::quote_identifier(n),
+            };
+            e.push((at, Edit::Name(text, None)));
+        }
+    }
+
+    fn regclass(&mut self, e: &mut Expr) {
+        if let Expr::Literal(Literal::String(s), loc) = e {
+            let old = s.clone();
+            self.names.regclass(s);
+            if *s != old
+                && let (Some(e), Some(at)) = (&mut self.edits, loc.get())
+            {
+                e.push((at, Edit::Literal(crate::sequence::quote_literal(s))));
+            }
+        }
+    }
+
+    fn with_clause(&mut self, w: &mut Option<WithClause>) {
+        let Some(w) = w else { return };
+        if w.recursive {
+            self.ctes.extend(w.ctes.iter().map(|c| c.name.clone()));
+        }
+        for c in &mut w.ctes {
+            self.select(&mut c.query);
+            if let Some(d) = &mut c.dml {
+                self.statement(d);
+            }
+            if !w.recursive {
+                self.ctes.push(c.name.clone());
+            }
+        }
+    }
+
+    pub fn select(&mut self, q: &mut SelectStmt) {
+        let n = self.ctes.len();
+        self.with_clause(&mut q.with);
+        self.scopes.push(vec![]);
+        q.from.iter_mut().for_each(|f| self.from(f));
+        self.items(&mut q.targets);
+        q.distinct_on.iter_mut().for_each(|e| self.expr(e));
+        q.values.iter_mut().flatten().for_each(|e| self.expr(e));
+        q.where_clause.iter_mut().chain(&mut q.group_by).chain(&mut q.having).for_each(|e| self.expr(e));
+        q.limit.iter_mut().chain(&mut q.offset).for_each(|e| self.expr(e));
+        self.order(&mut q.order_by);
+        q.window.iter_mut().for_each(|w| self.window(w));
+        self.scopes.pop();
+        if let Some((_, _, r)) = &mut q.set_op {
+            self.select(r);
+        }
+        self.ctes.truncate(n);
+    }
+
+    fn window(&mut self, w: &mut WindowSpec) {
+        w.partition_by.iter_mut().for_each(|e| self.expr(e));
+        self.order(&mut w.order_by);
+    }
+
+    fn order(&mut self, o: &mut [OrderItem]) {
+        o.iter_mut().for_each(|o| self.expr(&mut o.expr));
+    }
+
+    fn items(&mut self, items: &mut [SelectItem]) {
+        for t in items {
+            match t {
+                SelectItem::Expr { expr, .. } => self.expr(expr),
+                SelectItem::Star(Some(t), (loc, _)) => {
+                    let mut parts: Vec<String> = names::explicit(t).map(String::from).into_iter().chain([names::bare(t).to_string(), "*".into()]).collect();
+                    let old = parts.clone();
+                    self.column(&mut parts, *loc);
+                    if parts != old {
+                        *t = parts[0].clone();
+                    }
+                }
+                SelectItem::Star(None, _) => {}
+            }
+        }
+    }
+
+    fn from(&mut self, f: &mut FromItem) {
+        match f {
+            FromItem::Table { name, alias, loc, .. } => self.relation(name, *loc, Some((alias, ""))),
+            FromItem::Subquery { query, alias, .. } => {
+                self.select(query);
+                if let Some(s) = self.scopes.last_mut() {
+                    s.push((alias.clone(), None));
+                }
+            }
+            FromItem::Join { left, right, on, .. } => {
+                self.from(left);
+                self.from(right);
+                on.iter_mut().for_each(|e| self.expr(e));
+            }
+            FromItem::Function { name, args, alias, loc, .. } => {
+                let old = name.clone();
+                args.iter_mut().for_each(|e| self.expr(e));
+                self.function(name, *loc);
+                let (was, is) = (names::of_call(&old).1, names::of_call(name).1);
+                if was != is && alias.is_none() {
+                    *alias = Some(was.to_string());
+                }
+                if let Some(s) = self.scopes.last_mut() {
+                    s.push((alias.clone().unwrap_or_else(|| was.to_string()), None));
+                }
+            }
+        }
+    }
+
+    pub fn expr(&mut self, e: &mut Expr) {
+        match e {
+            Expr::ColumnRef(parts, loc) => self.column(parts, *loc),
+            Expr::Exists { query, .. } | Expr::ScalarSubquery(query, _) | Expr::ArraySubquery(query, _) | Expr::InSubquery { query, .. } | Expr::AnyAllSubquery { query, .. } => self.select(query),
+            Expr::Func { name, args, loc, sql_syntax: false, .. } => {
+                let bare = names::of_call(name).1;
+                if matches!(bare, "nextval" | "currval" | "setval") {
+                    if let Some(a) = args.first_mut() {
+                        self.regclass(a);
+                    }
+                } else {
+                    self.function(name, *loc);
+                }
+            }
+            Expr::Cast { expr, type_name, .. } if matches!(type_name.name.as_str(), "regclass" | "pg_catalog.regclass") => self.regclass(expr),
+            _ => {}
+        }
+        e.for_each_child_mut(&mut |c| self.expr(c));
+    }
+
+    fn insert(&mut self, i: &mut InsertStmt) {
+        match &mut i.source {
+            InsertSource::Values(rows) => rows.iter_mut().flatten().for_each(|e| self.expr(e)),
+            InsertSource::Select(q) => self.select(q),
+            InsertSource::DefaultValues => {}
+        }
+        if let Some(c) = &mut i.on_conflict {
+            self.set_list(&mut c.update);
+        }
+        self.items(&mut i.returning.items);
+    }
+
+    /// An UPDATE but for its target
+    fn set_list(&mut self, u: &mut UpdateStmt) {
+        u.from.iter_mut().for_each(|f| self.from(f));
+        u.assignments.iter_mut().for_each(|a| self.expr(&mut a.1));
+        u.subscripts.iter_mut().flatten().for_each(|e| self.expr(e));
+        u.multi.iter_mut().for_each(|m| self.expr(&mut m.1));
+        u.where_clause.iter_mut().for_each(|e| self.expr(e));
+        self.items(&mut u.returning.items);
+    }
+
+    /// SELECT, INSERT, UPDATE, DELETE and MERGE
+    pub fn statement(&mut self, s: &mut Statement) {
+        let n = self.ctes.len();
+        self.scopes.push(vec![]);
+        match s {
+            Statement::Select(q) => self.select(q),
+            Statement::Insert(i) => {
+                // (the target is never a WITH query)
+                let ctes = std::mem::take(&mut self.ctes);
+                self.relation(&mut i.table, i.table_loc, Some((&mut i.alias, "AS ")));
+                self.ctes = ctes;
+                self.with_clause(&mut i.with);
+                self.insert(i);
+                if let Some(c) = &mut i.on_conflict
+                    && !c.update.table.is_empty()
+                {
+                    c.update.table = i.table.clone();
+                }
+            }
+            Statement::Update(u) => {
+                self.target(&mut u.table, u.table_loc, &mut u.alias);
+                self.with_clause(&mut u.with);
+                self.set_list(u);
+            }
+            Statement::Delete(d) => {
+                self.target(&mut d.table, d.table_loc, &mut d.alias);
+                self.with_clause(&mut d.with);
+                d.using.iter_mut().for_each(|f| self.from(f));
+                d.where_clause.iter_mut().for_each(|e| self.expr(e));
+                self.items(&mut d.returning.items);
+            }
+            Statement::Merge(m) => {
+                self.target(&mut m.table, m.table_loc, &mut m.alias);
+                self.with_clause(&mut m.with);
+                self.from(&mut m.source);
+                self.expr(&mut m.on);
+                for w in &mut m.when {
+                    w.condition.iter_mut().for_each(|e| self.expr(e));
+                    match &mut w.action {
+                        MergeAction::Insert(i) => {
+                            self.insert(i);
+                            if !i.table.is_empty() {
+                                i.table = m.table.clone();
+                            }
+                        }
+                        MergeAction::Update(u) => {
+                            self.set_list(u);
+                            if !u.table.is_empty() {
+                                u.table = m.table.clone();
+                            }
+                        }
+                        MergeAction::Delete | MergeAction::Nothing => {}
+                    }
+                }
+                self.items(&mut m.returning.items);
+            }
+            Statement::Call(e) => self.expr(e),
+            _ => {}
+        }
+        self.scopes.pop();
+        self.ctes.truncate(n);
+    }
+
+    fn target(&mut self, name: &mut String, loc: Loc, alias: &mut Option<String>) {
+        let ctes = std::mem::take(&mut self.ctes);
+        self.relation(name, loc, Some((alias, "")));
+        self.ctes = ctes;
+    }
+}
+
+/// Where the name that starts at `at` ends: its parts and the dots
+fn end_of_name(t: &[char], at: usize) -> usize {
+    let part = |mut i: usize| {
+        if t.get(i) == Some(&'"') {
+            i += 1;
+            while i < t.len() && (t[i] != '"' || t.get(i + 1) == Some(&'"')) {
+                i += if t[i] == '"' { 2 } else { 1 };
+            }
+            i + 1
+        } else {
+            while t.get(i).is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '$')) {
+                i += 1;
+            }
+            i
+        }
+    };
+    let blank = |mut i: usize| {
+        while t.get(i).is_some_and(|c| c.is_whitespace()) {
+            i += 1;
+        }
+        i
+    };
+    let mut end = part(at);
+    while t.get(blank(end)) == Some(&'.') {
+        end = part(blank(blank(end) + 1));
+    }
+    end.min(t.len())
+}
+
+/// The text of a query or statement with its names changed; None if none
+/// is. `written`: by the user, not in a stored definition
+pub fn rewrite(sql: &str, written: bool, n: &mut dyn Names) -> PgResult<Option<String>> {
+    let mut stmts = if written { crate::parser::parse_written(sql)? } else { crate::parser::parse(sql)? };
+    struct Nothing;
+    impl Names for Nothing {
+        fn relation(&mut self, _: &mut String, _: bool) {}
+        fn function(&mut self, _: &mut String) {}
+    }
+    let mut nothing = Nothing;
+    let mut look = Walk::new(&mut nothing);
+    stmts.iter_mut().for_each(|s| look.statement(s));
+    let singles = look.singles;
+    let mut w = Walk { edits: Some(vec![]), singles, ..Walk::new(n) };
+    stmts.iter_mut().for_each(|s| w.statement(s));
+    let mut edits = w.edits.take().unwrap_or_default();
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    edits.sort_by_key(|e| std::cmp::Reverse(e.0));
+    edits.dedup_by_key(|e| e.0);
+    let mut text: Vec<char> = sql.chars().collect();
+    for (at, e) in edits {
+        match e {
+            Edit::Name(new, behind) => {
+                let end = end_of_name(&text, at);
+                text.splice(at..end, new.chars().chain(behind.unwrap_or_default().chars()));
+            }
+            Edit::Literal(new) if text.get(at) == Some(&'\'') => {
+                let mut end = at + 1;
+                while end < text.len() && (text[end] != '\'' || text.get(end + 1) == Some(&'\'')) {
+                    end += if text[end] == '\'' { 2 } else { 1 };
+                }
+                text.splice(at..(end + 1).min(text.len()), new.chars());
+            }
+            Edit::Literal(_) => {}
+        }
+    }
+    Ok(Some(text.into_iter().collect()))
+}
+
+/// Finds the names along the search path
+struct Finder<'a> {
+    cat: &'a Catalog,
+    path: &'a Path,
+    transitions: &'a [crate::trigger::Transition],
+    /// the text will be stored: what it means must not depend on the path
+    stored: bool,
+}
+
+impl Names for Finder<'_> {
+    fn relation(&mut self, name: &mut String, shadowed: bool) {
+        let transition = |n: &str| self.transitions.iter().any(|t| t.name == n);
+        match names::explicit(name) {
+            // the binder tells it from the WITH query
+            Some(names::PUBLIC) if shadowed || transition(names::bare(name)) => {}
+            Some(_) => *name = names::settle(name).to_string(),
+            None if shadowed || self.path.plain() || transition(name) => {}
+            None => *name = names::find(self.cat, self.path, name),
+        }
+    }
+
+    fn function(&mut self, name: &mut String) {
+        if self.path.plain() || self.cat.functions.is_empty() || names::explicit(name).is_some() {
+            return;
+        }
+        let (None, n) = names::of_call(name) else { return };
+        let homes: Vec<&str> = self.cat.functions.values().filter(|f| names::bare(&f.name) == n).map(|f| names::schema_of(&f.name)).collect();
+        if homes.is_empty() || (homes.iter().all(|h| *h == names::PUBLIC) && self.path.schemas.iter().any(|s| s == names::PUBLIC)) {
+            return;
+        }
+        let built_in = !pgcat::builtins_named(n).is_empty();
+        if self.stored {
+            if let Some(s) = self.path.schemas.iter().find(|s| homes.contains(&s.as_str())).filter(|_| !built_in) {
+                *name = names::call_name(&names::key(s, n));
+            }
+        } else if !built_in || self.path.schemas.iter().any(|s| s != names::PUBLIC && homes.contains(&s.as_str())) {
+            *name = names::qualified(names::NOWHERE, n);
+        }
+    }
+
+    fn regclass(&mut self, text: &mut String) {
+        if !self.stored || text.trim().bytes().all(|b| b.is_ascii_digit()) {
+            return;
+        }
+        if let Ok(n) = names::from_text(text) {
+            let k = names::find(self.cat, self.path, &n);
+            // one that is not there is an error later; the value is looked
+            // up along the path that is in effect then
+            if names::explicit(&n).is_none() && names::relation_there(self.cat, &k) {
+                *text = names::full(&k);
+            }
+        }
+    }
+}
+
+/// The names of a query, an expression or a statement of the user's, to
+/// be run now
+pub fn written(cat: &Catalog, info: &SessionInfo, walk: impl FnOnce(&mut Walk)) {
+    let path = names::enter(cat, info);
+    walk(&mut Walk::new(&mut Finder { cat, path: &path, transitions: &info.transitions, stored: false }));
+}
+
+fn type_name(cat: &Catalog, path: &Path, t: &mut TypeName) {
+    if let Some((rel, col)) = t.name.strip_suffix("%TYPE").and_then(|n| n.rsplit_once('.')) {
+        t.name = format!("{}.{col}%TYPE", names::find(cat, path, rel));
+    } else if names::explicit(&t.name).is_some() {
+        t.name = names::settle(&t.name).to_string();
+    } else if !path.plain() && t.resolve().is_err() && pgcat::type_named(&t.name).is_none() {
+        t.name = names::find(cat, path, &t.name);
+    }
+}
+
+fn sequence_options(cat: &Catalog, path: &Path, opts: &mut [SeqOption]) {
+    let whole = |parts: &[String]| match parts {
+        [n] => Some(n.clone()),
+        [s, n] => Some(names::qualified(s, n)),
+        _ => None,
+    };
+    for o in opts {
+        match &mut o.kind {
+            // OWNED BY table.column
+            SeqOpt::OwnedBy(p) if p.len() > 1 => {
+                if let Some(t) = whole(&p[..p.len() - 1]) {
+                    *p = vec![names::find(cat, path, &t), p[p.len() - 1].clone()];
+                }
+            }
+            SeqOpt::SequenceName(p) => {
+                if let Some(n) = whole(p) {
+                    *p = vec![if names::explicit(&n).is_some() { names::settle(&n).to_string() } else { n }];
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The names in a statement that is about to run, as the catalog has them
+pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResult<()> {
+    let path = &*names::enter(cat, info);
+    let find = |n: &mut String| *n = names::find(cat, path, n);
+    // of a command: the schema has to be there
+    let existing = |n: &mut String, missing_ok: bool| {
+        if !missing_ok
+            && let Some(s) = names::explicit(n).and_then(|_| names::missing_schema(cat, n))
+        {
+            return Err(names::no_schema(s));
+        }
+        *n = names::find(cat, path, n);
+        Ok(())
+    };
+    let live = || Finder { cat, path, transitions: &info.transitions, stored: false };
+    let mut kept = Finder { cat, path, transitions: &[], stored: true };
+    match s {
+        Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) | Statement::Call(_) => Walk::new(&mut live()).statement(s),
+        Statement::Explain { stmt, .. } => return statement(cat, info, stmt),
+        Statement::DeclareCursor { query, .. } => Walk::new(&mut live()).select(query),
+        Statement::Copy(c) => {
+            c.table.iter_mut().for_each(find);
+            let mut n = live();
+            let mut w = Walk::new(&mut n);
+            c.query.iter_mut().for_each(|q| w.select(q));
+            c.where_clause.iter_mut().for_each(|e| w.expr(e));
+        }
+        Statement::CreateTableAs { name, query, .. } => {
+            Walk::new(&mut live()).select(query);
+            *name = names::to_create(cat, path, name)?;
+        }
+        Statement::CreateTable(c) => {
+            let written = c.name.clone();
+            c.name = names::to_create(cat, path, &c.name).map_err(|e| crate::analyze::errpos(e, c.loc.get()))?;
+            let new = c.name.clone();
+            let itself = |n: &str| if names::explicit(n).is_some() { names::settle(n) == new } else { n == names::bare(&new) };
+            let mut reference = |tc: &mut TableConstraint| {
+                if let Some(e) = &mut tc.check {
+                    Walk::new(&mut kept).expr(e);
+                }
+                if let Some(f) = &mut tc.fk {
+                    f.ref_table = if itself(&f.ref_table) { new.clone() } else { names::find(cat, path, &f.ref_table) };
+                }
+            };
+            c.columns.iter_mut().flat_map(|c| &mut c.constraints).chain(&mut c.constraints).for_each(&mut reference);
+            for col in &mut c.columns {
+                col.default.iter_mut().for_each(|d| Walk::new(&mut kept).expr(d));
+                if let Some(i) = &mut col.identity {
+                    sequence_options(cat, path, &mut i.options);
+                }
+            }
+            // the text would be read as if public was the path
+            if !path.plain() || names::explicit(&written).is_some() {
+                c.source.clear();
+            }
+        }
+        Statement::CreateView(c) => {
+            c.name = names::to_create(cat, path, &c.name)?;
+            if let Some(sql) = rewrite(&c.query_sql, true, &mut kept)? {
+                c.query_sql = sql;
+            }
+            Walk::new(&mut kept).select(&mut c.query);
+        }
+        Statement::CreateFunction(c) => {
+            c.name = names::to_create(cat, path, &c.name)?;
+            for p in &mut c.params {
+                type_name(cat, path, &mut p.ty);
+                p.default.iter_mut().for_each(|d| Walk::new(&mut kept).expr(d));
+            }
+            if let Some((t, _)) = &mut c.returns {
+                type_name(cat, path, t);
+            }
+            match &mut c.body {
+                Some(crate::functions::Body::Return(e, sql)) => {
+                    Walk::new(&mut kept).expr(e);
+                    if let Some(new) = rewrite(&format!("SELECT {sql}"), true, &mut kept)? {
+                        *sql = new["SELECT ".len()..].to_string();
+                    }
+                }
+                Some(crate::functions::Body::Atomic(list)) => {
+                    for (s, sql) in list {
+                        if let Some(new) = rewrite(sql, true, &mut kept)? {
+                            *sql = new;
+                        }
+                        Walk::new(&mut kept).statement(s);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Statement::AlterFunction { name, action, .. } => {
+            routine(cat, path, name, false)?;
+            if let AlterFunctionAction::Rename(to) = action {
+                *to = names::beside(&name.name, to);
+            }
+        }
+        Statement::DropFunction { names, if_exists, .. } => {
+            for n in names {
+                routine(cat, path, n, *if_exists)?;
+            }
+        }
+        Statement::CreateTrigger(c) => {
+            existing(&mut c.table, false)?;
+            c.from.iter_mut().for_each(find);
+            c.when.iter_mut().for_each(|e| Walk::new(&mut kept).expr(e));
+            c.func = function(cat, path, &c.func);
+        }
+        Statement::DropTrigger { table, if_exists, .. } => existing(table, *if_exists)?,
+        Statement::RenameTrigger { table, .. } => existing(table, false)?,
+        Statement::CreateIndex(c) => existing(&mut c.table, false)?,
+        Statement::DropTable { names, if_exists, .. } | Statement::DropView { names, if_exists, .. } | Statement::DropSequence { names, if_exists, .. } | Statement::DropIndex { names, if_exists } => {
+            for n in names {
+                existing(n, *if_exists)?;
+            }
+        }
+        Statement::Truncate { names, .. } => {
+            for n in names {
+                existing(n, false)?;
+            }
+        }
+        Statement::Lock { names, .. } => {
+            for (n, _) in names {
+                existing(n, false)?;
+            }
+        }
+        Statement::Vacuum { rels, .. } => {
+            for (n, _, _) in rels {
+                existing(n, false)?;
+            }
+        }
+        Statement::SetConstraints { names: Some(list), .. } => {
+            for n in list {
+                if let Some(s) = names::explicit(n).and_then(|_| names::missing_schema(cat, n)) {
+                    return Err(names::no_schema(s));
+                }
+                *n = names::bare(n).to_string();
+            }
+        }
+        Statement::CreateSequence { name, options, .. } => {
+            *name = names::to_create(cat, path, name)?;
+            sequence_options(cat, path, options);
+        }
+        Statement::AlterSequence { name, if_exists, action } => {
+            existing(name, *if_exists)?;
+            match action {
+                AlterSeqAction::Rename(to) => *to = names::beside(name, to),
+                AlterSeqAction::Options(o) => sequence_options(cat, path, o),
+                _ => {}
+            }
+        }
+        Statement::AlterIndexRename { name, to, if_exists } => {
+            existing(name, *if_exists)?;
+            *to = names::beside(name, to);
+        }
+        Statement::AlterTable(a) => {
+            existing(&mut a.table, a.if_exists)?;
+            for act in &mut a.actions {
+                match act {
+                    AlterAction::RenameTable { to } => *to = names::beside(&a.table, to),
+                    AlterAction::AddColumn { col, .. } => {
+                        col.default.iter_mut().for_each(|d| Walk::new(&mut kept).expr(d));
+                        for tc in &mut col.constraints {
+                            constraint(cat, path, tc);
+                        }
+                        if let Some(i) = &mut col.identity {
+                            sequence_options(cat, path, &mut i.options);
+                        }
+                    }
+                    AlterAction::AddConstraint(tc) => constraint(cat, path, tc),
+                    AlterAction::SetDefault { default: Some(d), .. } => Walk::new(&mut kept).expr(d),
+                    AlterAction::AlterType { using: Some(e), .. } => Walk::new(&mut live()).expr(e),
+                    AlterAction::AddIdentity { options, .. } | AlterAction::SetIdentity { options, .. } => sequence_options(cat, path, options),
+                    _ => {}
+                }
+            }
+        }
+        Statement::Comment { on, .. } => match on {
+            CommentOn::Table(n) | CommentOn::Column(n, _) | CommentOn::Index(n) | CommentOn::Sequence(n) | CommentOn::View(n) | CommentOn::Constraint(_, n) | CommentOn::Trigger(_, n) => existing(n, false)?,
+            CommentOn::Function(_, f) => routine(cat, path, f, false)?,
+            CommentOn::Schema(_) => {}
+        },
+        _ => {}
+    }
+    Ok(())
+}
+
+fn constraint(cat: &Catalog, path: &Path, tc: &mut TableConstraint) {
+    if let Some(e) = &mut tc.check {
+        Walk::new(&mut Finder { cat, path, transitions: &[], stored: true }).expr(e);
+    }
+    if let Some(f) = &mut tc.fk {
+        f.ref_table = names::find(cat, path, &f.ref_table);
+    }
+}
+
+/// The key of a function named without its arguments
+fn function(cat: &Catalog, path: &Path, name: &str) -> String {
+    match names::explicit(name) {
+        Some(_) => names::settle(name).to_string(),
+        None if path.plain() => name.to_string(),
+        None => {
+            let home = path.schemas.iter().find(|s| cat.functions.values().any(|f| names::bare(&f.name) == name && names::schema_of(&f.name) == *s));
+            home.map_or_else(|| names::qualified(names::NOWHERE, name), |s| names::key(s, name))
+        }
+    }
+}
+
+/// A function of a command, with the types of its arguments
+fn routine(cat: &Catalog, path: &Path, f: &mut FunctionRef, missing_ok: bool) -> PgResult<()> {
+    if !missing_ok
+        && let Some(s) = names::explicit(&f.name).and_then(|_| names::missing_schema(cat, &f.name))
+    {
+        return Err(names::no_schema(s));
+    }
+    f.args.iter_mut().flatten().for_each(|a| type_name(cat, path, &mut a.1));
+    if f.args.is_some() && names::explicit(&f.name).is_none() && !path.plain() {
+        // the first along the path that has these arguments
+        let there = |s: &String| {
+            let k = names::key(s, &f.name);
+            let it = FunctionRef { name: k.clone(), args: f.args.clone() };
+            crate::functions::lookup(cat, RoutineKind::Routine, &it, true).is_ok_and(|x| x.is_some()).then_some(k)
+        };
+        f.name = path.schemas.iter().find_map(there).unwrap_or_else(|| names::qualified(names::NOWHERE, &f.name));
+        return Ok(());
+    }
+    f.name = function(cat, path, &f.name);
+    Ok(())
+}
+
+/// A statement of the client, ready to run
+pub fn ready(cat: &Catalog, info: &SessionInfo, s: &Statement) -> PgResult<Statement> {
+    let mut s = s.clone();
+    statement(cat, info, &mut s)?;
+    Ok(s)
+}
+
+/// The types that were to be found
+pub fn missing_type(name: &str) -> PgError {
+    match names::explicit(name) {
+        Some(s) if !names::schema_exists(s) && s != names::NOWHERE => names::no_schema(s),
+        _ => PgError::new(code::UNDEFINED_OBJECT, format!("type \"{}\" does not exist", names::dotted(name))),
+    }
+}

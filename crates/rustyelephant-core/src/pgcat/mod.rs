@@ -182,6 +182,7 @@ thread_local! {
 #[derive(Debug, Clone)]
 pub struct UserProc {
     pub row: &'static PgProc,
+    pub schema: String,
     /// names of the input arguments ("" without one), if any has one
     pub argnames: Option<Vec<String>>,
     /// the defaults of the last arguments
@@ -204,18 +205,12 @@ pub const REFCURSOROID: u32 = 1790;
 pub const TRIGGEROID: u32 = 2279;
 pub const EVENT_TRIGGEROID: u32 = 3838;
 
-thread_local! {
-    static PUBLIC_VISIBLE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
-}
-
-/// Is schema public in the search path? Deparsed calls of the user's
-/// functions need the schema if it is not
-pub fn set_public_visible(v: bool) {
-    PUBLIC_VISIBLE.set(v);
-}
-
-pub fn public_visible() -> bool {
-    PUBLIC_VISIBLE.get()
+/// The schema of a function
+pub fn proc_schema(oid: u32) -> String {
+    if oid < FIRST_NORMAL_OID {
+        return "pg_catalog".into();
+    }
+    USER_PROCS.with(|u| u.borrow().iter().find(|p| p.row.oid == oid).map_or_else(String::new, |p| p.schema.clone()))
 }
 
 /// The default expressions of the last arguments of a user's function
@@ -237,10 +232,33 @@ pub fn type_named(name: &str) -> Option<&'static PgType> {
     index().types_by_name.get(name).copied()
 }
 
-/// Functions with a name (SearchSysCacheList(PROCNAMEARGSNSP) by name)
+/// The built-in functions with a name
+pub fn builtins_named(name: &str) -> &'static [&'static PgProc] {
+    index().procs_by_name.get(name).map_or(&[], |v| v.as_slice())
+}
+
+/// Functions with a name (SearchSysCacheList(PROCNAMEARGSNSP) by name), in
+/// all schemas
 pub fn procs_named(name: &str) -> Vec<&'static PgProc> {
-    let mut v: Vec<&'static PgProc> = index().procs_by_name.get(name).cloned().unwrap_or_default();
+    let name = crate::names::of_call(name).1;
+    let mut v: Vec<&'static PgProc> = builtins_named(name).to_vec();
     USER_PROCS.with(|u| v.extend(u.borrow().iter().map(|p| p.row).filter(|p| p.name == name)));
+    v
+}
+
+/// The functions that a call may mean by a name
+pub fn procs_called(name: &str) -> Vec<&'static PgProc> {
+    let (schema, n) = crate::names::of_call(name);
+    let mut v = procs_named(n);
+    let path = crate::names::path();
+    v.retain(|p| {
+        let user = p.oid >= FIRST_NORMAL_OID;
+        match schema {
+            None => !user || proc_schema(p.oid) == "public",
+            Some(crate::names::NOWHERE) => !user || path.schemas.contains(&proc_schema(p.oid)),
+            Some(s) => if user { proc_schema(p.oid) == s } else { s == "pg_catalog" },
+        }
+    });
     v
 }
 

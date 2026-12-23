@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
+use crate::names;
 use crate::analyze::SessionInfo;
 use crate::ast::{AlterSeqAction, Expr, Literal, Loc, SeqOpt, SeqOption, TypeName};
 use crate::catalog::{Catalog, OwnedSeq, SeqParams, Sequence, Table};
@@ -312,7 +313,7 @@ pub fn params_from(opts: &[SeqOption]) -> PgResult<SeqParams> {
 }
 
 fn quote_ident(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
+    names::stored(s)
 }
 
 /// The catalog row of a sequence that no column owns
@@ -535,17 +536,21 @@ pub fn by_oid<'c>(cat: &'c Catalog, oid: u32) -> PgResult<&'c Sequence> {
 /// ChooseRelationName(): name1_name2_label, then label1, label2, ...
 pub fn choose_relation_name(cat: &Catalog, name1: &str, name2: &str, label: &str, more: &[String]) -> String {
     let mut pass = 0;
-    let mut name = crate::engine::make_object_name(name1, Some(name2), label);
+    let make = |label: &str| names::beside(name1, &crate::engine::make_object_name(names::bare(name1), Some(name2), label));
+    let mut name = make(label);
     while relation_taken(cat, &name) || more.contains(&name) {
         pass += 1;
-        name = crate::engine::make_object_name(name1, Some(name2), &format!("{label}{pass}"));
+        name = make(&format!("{label}{pass}"));
     }
     name
 }
 
 /// A relation (table, index, sequence) of this name exists
 pub fn relation_taken(cat: &Catalog, name: &str) -> bool {
-    cat.tables.contains_key(name) || cat.sequences.contains_key(name) || cat.views.contains_key(name) || cat.tables.values().any(|t| t.indexes.iter().any(|i| i.name == name) || t.unique.iter().any(|u| !u.primary && u.name == name))
+    cat.tables.contains_key(name) || cat.sequences.contains_key(name) || cat.views.contains_key(name)
+        || cat.tables.values().any(|t| {
+            names::schema_of(&t.name) == names::schema_of(name) && (t.indexes.iter().any(|i| i.name == names::bare(name)) || t.unique.iter().any(|u| !u.primary && u.name == names::bare(name)))
+        })
 }
 
 /// generateSerialSequence(): the sequence of a new serial or identity
@@ -560,6 +565,11 @@ pub fn column_sequence(cat: &Catalog, table: &str, col: &str, ty: &DataType, ide
     let name = match init.seq_name {
         Some(parts) => {
             let n = unqualify(&parts)?;
+            // (a name alone is one beside the table)
+            let n = if parts.len() == 1 && names::explicit(&n).is_none() { names::beside(table, &n) } else { n };
+            if names::schema_of(&n) != names::schema_of(table) {
+                return pg_err!("0A000", "sequence must be in same schema as table it is linked to");
+            }
             if relation_taken(cat, &n) || taken.contains(&n) {
                 return pg_err!(code::DUPLICATE_TABLE, "relation \"{n}\" already exists");
             }
@@ -570,12 +580,11 @@ pub fn column_sequence(cat: &Catalog, table: &str, col: &str, ty: &DataType, ide
     Ok(OwnedSeq { name, oid: None, params: p, comment: None })
 }
 
-/// A name list (schema.name) in the public schema
+/// makeRangeVarFromNameList(), to a key
 fn unqualify(parts: &[String]) -> PgResult<String> {
     match parts {
         [n] => Ok(n.clone()),
-        [s, n] if s == "public" => Ok(n.clone()),
-        [s, _] => pg_err!(code::UNDEFINED_SCHEMA, "schema \"{s}\" does not exist"),
+        [s, n] => Ok(names::key(s, n)),
         _ => pg_err!(code::SYNTAX_ERROR, "improper relation name (too many dotted names): {}", parts.join(".")),
     }
 }
@@ -626,9 +635,7 @@ pub fn nextval_target(e: &Expr) -> Option<String> {
         },
         _ => return None,
     };
-    let lit = lit.trim();
-    let rel = lit.strip_prefix("public.").unwrap_or(lit);
-    Some(crate::syscat::ident_from_text(rel))
+    Some(names::settle(&names::from_text(lit).ok()?).to_string())
 }
 
 /// The sequences a default expression calls nextval() of
@@ -641,20 +648,8 @@ pub fn default_sequences(e: &Expr, out: &mut Vec<String>) {
     e.for_each_child_mut(&mut |c| default_sequences(c, out));
 }
 
-/// Rename the sequence in nextval() defaults
-fn rename_in_default(e: &mut Expr, from: &str, to: &str) {
-    if nextval_target(e).is_some_and(|n| n == from)
-        && let Expr::Func { args, .. } = e
-    {
-        let lit = Expr::Literal(Literal::String(to.to_string()), Loc::NONE);
-        args[0] = Expr::Cast { expr: Box::new(lit), type_name: TypeName { name: "regclass".into(), typmod: None, scale: None, loc: Loc::NONE }, loc: Loc::NONE };
-        return;
-    }
-    e.for_each_child_mut(&mut |c| rename_in_default(c, from, to));
-}
-
 /// The columns whose defaults depend on sequence `name` (for DROP)
-fn dependent_defaults(cat: &Catalog, name: &str) -> Vec<(String, usize)> {
+pub(crate) fn dependent_defaults(cat: &Catalog, name: &str) -> Vec<(String, usize)> {
     let mut out = Vec::new();
     for t in cat.tables.values() {
         for (ci, c) in t.columns.iter().enumerate() {
@@ -718,7 +713,7 @@ pub fn create_sequence(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str, 
     if relation_taken(cat, name) {
         return pg_err!(code::DUPLICATE_TABLE, "relation \"{name}\" already exists");
     }
-    if name.len() > 63 {
+    if names::bare(name).len() > 63 {
         return pg_err!(code::SYNTAX_ERROR, "identifier too long");
     }
     let oid = storage.alloc_oid();
@@ -755,11 +750,12 @@ pub fn alter_sequence(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Sessio
         if if_exists {
             return Ok(ExecResult::command("ALTER SEQUENCE").with_notice(format!("relation \"{name}\" does not exist, skipping")));
         }
-        return pg_err!(code::UNDEFINED_TABLE, "relation \"{name}\" does not exist");
+        return Err(cat.missing(name));
     };
     match action {
+        AlterSeqAction::Schema(s) => crate::schema::move_relation(storage, txn, cat, &seq.name, s).map(|()| ExecResult::command("ALTER SEQUENCE")),
         AlterSeqAction::Rename(to) => {
-            rename(storage, txn, cat, seq, to)?;
+            crate::schema::rename_relation(storage, txn, cat, &seq.name, to)?;
             Ok(ExecResult::command("ALTER SEQUENCE"))
         }
         AlterSeqAction::OwnerTo(role) => {
@@ -835,6 +831,9 @@ fn process_owned_by(storage: &Storage, ch: &mut Changed, seq: &Sequence, owned_b
             }
             return Err(cat.missing(&rel));
         }
+        if names::schema_of(&rel) != names::schema_of(&seq.name) {
+            return pg_err!("55000", "sequence must be in same schema as table it is linked to");
+        }
         let ci = ch.table(storage, &rel).column_index(att).ok_or_else(|| PgError::new(code::UNDEFINED_COLUMN, format!("column \"{att}\" of relation \"{rel}\" does not exist")))?;
         Some((rel, ci))
     };
@@ -878,7 +877,7 @@ fn process_owned_by(storage: &Storage, ch: &mut Changed, seq: &Sequence, owned_b
 
 /// nextval('name'::regclass)
 pub fn nextval_expr(seq: &str) -> Expr {
-    let lit = Expr::Literal(Literal::String(seq.to_string()), Loc::NONE);
+    let lit = Expr::Literal(Literal::String(names::full(seq)), Loc::NONE);
     let arg = Expr::Cast { expr: Box::new(lit), type_name: TypeName { name: "regclass".into(), typmod: None, scale: None, loc: Loc::NONE }, loc: Loc::NONE };
     Expr::Func { name: "nextval".into(), args: vec![arg], star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc: Loc::NONE }
 }
@@ -896,28 +895,10 @@ pub fn set_comment(storage: &Storage, txn: &Txn, cat: &Catalog, seq: &Sequence, 
     ch.write(storage, txn)
 }
 
-/// RenameRelation() of a sequence; defaults that name it follow
-pub fn rename(storage: &Storage, txn: &Txn, cat: &Catalog, seq: &Sequence, to: &str) -> PgResult<()> {
-    if relation_taken(cat, to) {
-        return pg_err!(code::DUPLICATE_TABLE, "relation \"{to}\" already exists");
-    }
-    let mut ch = Changed::new(cat);
-    match &seq.owner {
-        Some(o) => {
-            ch.table(storage, &o.table).columns[o.column].seq.as_mut().unwrap().name = to.to_string();
-        }
-        None => {
-            delete_row(storage, txn, &seq.name)?;
-            crate::engine::catalog_insert(storage, txn, to, seq.oid, &create_sql(to, &seq.params, seq.comment.as_deref()), "sequence")?;
-        }
-    }
-    for (tn, ci) in dependent_defaults(cat, &seq.name) {
-        let t = ch.table(storage, &tn);
-        if let Some(d) = t.columns[ci].default.as_mut() {
-            rename_in_default(d, &seq.name, to);
-        }
-    }
-    ch.write(storage, txn)
+/// The row of a sequence that no column owns, under another name
+pub fn move_row(storage: &Storage, txn: &Txn, seq: &Sequence, to: &str) -> PgResult<()> {
+    delete_row(storage, txn, &seq.name)?;
+    crate::engine::catalog_insert(storage, txn, to, seq.oid, &create_sql(to, &seq.params, seq.comment.as_deref()), "sequence")
 }
 
 /// RemoveRelations() for DROP SEQUENCE
@@ -930,7 +911,7 @@ pub fn drop_sequences(storage: &Storage, txn: &Txn, cat: &Catalog, names: &[Stri
             None if cat.tables.contains_key(n) => {
                 return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("\"{n}\" is not a sequence")).with_hint("Use DROP TABLE to remove a table."));
             }
-            None if if_exists => notices.push(("NOTICE", format!("sequence \"{n}\" does not exist, skipping"))),
+            None if if_exists => notices.push(("NOTICE", crate::engine::skipping(cat, "sequence", n))),
             None => return pg_err!(code::UNDEFINED_TABLE, "sequence \"{n}\" does not exist"),
         }
     }
@@ -938,8 +919,8 @@ pub fn drop_sequences(storage: &Storage, txn: &Txn, cat: &Catalog, names: &[Stri
     for s in &found {
         if let Some(o) = s.owner.as_ref().filter(|o| o.identity) {
             let col = &cat.tables[&o.table].columns[o.column].name;
-            return Err(PgError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot drop sequence {} because column {col} of table {} requires it", s.name, o.table))
-                .with_hint(format!("You can drop column {col} of table {} instead.", o.table)));
+            return Err(PgError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot drop sequence {} because column {col} of table {} requires it", names::shown(&s.name), names::shown(&o.table)))
+                .with_hint(format!("You can drop column {col} of table {} instead.", names::shown(&o.table))));
         }
     }
     let mut deps: Vec<(String, usize, String)> = Vec::new();
@@ -948,15 +929,15 @@ pub fn drop_sequences(storage: &Storage, txn: &Txn, cat: &Catalog, names: &[Stri
             deps.push((t, ci, s.name.clone()));
         }
     }
-    let describe = |(t, ci, _): &(String, usize, String)| format!("default value for column {} of table {t}", cat.tables[t].columns[*ci].name);
+    let describe = |(t, ci, _): &(String, usize, String)| format!("default value for column {} of table {}", cat.tables[t].columns[*ci].name, names::shown(t));
     if !deps.is_empty() {
         if !cascade {
             let msg = if found.len() == 1 {
-                format!("cannot drop sequence {} because other objects depend on it", found[0].name)
+                format!("cannot drop sequence {} because other objects depend on it", names::shown(&found[0].name))
             } else {
                 "cannot drop desired object(s) because other objects depend on them".to_string()
             };
-            let lines: Vec<String> = deps.iter().map(|d| format!("{} depends on sequence {}", describe(d), d.2)).collect();
+            let lines: Vec<String> = deps.iter().map(|d| format!("{} depends on sequence {}", describe(d), names::shown(&d.2))).collect();
             return Err(PgError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, msg).with_detail(lines.join("\n")).with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
         }
         notices.push(("NOTICE", crate::engine::cascade_notice(&deps.iter().map(describe).collect::<Vec<_>>())));
@@ -1058,7 +1039,7 @@ pub fn drop_identity(t: &mut Table, ci: usize, if_exists: bool) -> PgResult<bool
 pub fn alter_table_on_sequence(storage: &Storage, txn: &Txn, cat: &Catalog, seq: &Sequence, actions: &[crate::ast::AlterAction]) -> PgResult<ExecResult> {
     match actions {
         [crate::ast::AlterAction::RenameTable { to }] => {
-            rename(storage, txn, cat, seq, to)?;
+            crate::schema::rename_relation(storage, txn, cat, &seq.name, to)?;
             Ok(ExecResult::command("ALTER TABLE"))
         }
         [crate::ast::AlterAction::OwnerTo { .. }] => Ok(ExecResult::command("ALTER TABLE")),

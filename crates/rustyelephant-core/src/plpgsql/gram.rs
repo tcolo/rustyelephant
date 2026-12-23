@@ -623,7 +623,7 @@ impl<'a> Gram<'a> {
             Mode::Statement => (0, text.clone()),
             _ => (7, format!("SELECT {text}")),
         };
-        let stmts = crate::parser::parse(&sql).map_err(|mut e| {
+        let stmts = crate::parser::parse_written(&sql).map_err(|mut e| {
             let p = e.position.map_or(0, |p| (p - 1).saturating_sub(prefix));
             e.position = Some(base + p + 1);
             e
@@ -1114,22 +1114,20 @@ impl<'a> Gram<'a> {
     /// plpgsql_parse_wordrowtype() and _cwordrowtype()
     fn rowtype(&self, names: &[String]) -> R<PlType> {
         let shown = names.join(".");
-        let rel = names.last().expect("a name").as_str();
         let missing = || pg_err!(code::UNDEFINED_TABLE, "relation \"{shown}\" does not exist");
-        let system = |name: &str| crate::syscat::lookup(name).map(|d| Ok(PlType::Rel(rel.to_string(), Arc::new(crate::syscat::columns(d).to_vec()))));
-        match names {
-            [_] => {
-                if let Some(r) = system(rel) {
-                    return r;
-                }
-            }
-            [schema, _] => match schema.as_str() {
-                "public" => {}
-                "pg_catalog" | "information_schema" => return system(&shown).unwrap_or_else(missing),
-                s => return pg_err!("3F000", "schema \"{s}\" does not exist"),
-            },
+        let name = match names {
+            [n] => n.clone(),
+            [s, n] => crate::names::qualified(s, n),
             _ => return pg_err!(code::FEATURE_NOT_SUPPORTED, "cross-database references are not implemented: \"{shown}\""),
+        };
+        let key = crate::names::find(self.cat, &crate::names::path(), &name);
+        if let Some(d) = crate::syscat::lookup(&key) {
+            return Ok(PlType::Rel(d.name.to_string(), Arc::new(crate::syscat::columns(d).to_vec())));
         }
+        if let Some(s) = crate::names::missing_schema(self.cat, &key) {
+            return Err(crate::names::no_schema(s));
+        }
+        let rel = key.as_str();
         let cols = match (self.cat.tables.get(rel), self.cat.views.get(rel)) {
             (Some(t), _) => t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(),
             (_, Some(v)) => v.columns.clone(),
@@ -1420,7 +1418,7 @@ impl<'a> Gram<'a> {
                 // positions are those in the function, one less for the
                 // shorter word
                 let base = self.chars(self.byte(start)) + 1;
-                let stmts = crate::parser::parse(&sql).map_err(|mut e| {
+                let stmts = crate::parser::parse_written(&sql).map_err(|mut e| {
                     e.position = Some(base + e.position.unwrap_or(1));
                     e
                 })?;
@@ -1543,7 +1541,7 @@ impl<'a> Gram<'a> {
                     // its own syntax errors first
                     let probe = format!("SELECT {text}");
                     let base = self.chars(self.byte(from));
-                    crate::parser::parse(&probe).map_err(|mut e| {
+                    crate::parser::parse_written(&probe).map_err(|mut e| {
                         e.position = Some(base + e.position.map_or(0, |p| (p - 1).saturating_sub(7)) + 1);
                         e
                     })?;

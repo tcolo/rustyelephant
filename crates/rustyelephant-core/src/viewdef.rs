@@ -121,7 +121,7 @@ impl<'c> Analyzer<'c> {
         if let Some(d) = crate::syscat::lookup(name) {
             return Ok(crate::syscat::columns(d).to_vec());
         }
-        pg_err!(code::UNDEFINED_TABLE, "relation \"{name}\" does not exist")
+        pg_err!(code::UNDEFINED_TABLE, "relation \"{}\" does not exist", crate::names::dotted(name))
     }
 
     /// One FROM item: its deparse form, its reference names' columns, and
@@ -134,7 +134,7 @@ impl<'c> Analyzer<'c> {
                 for (c, a) in rc.iter_mut().zip(col_aliases) {
                     c.0 = a.clone();
                 }
-                let refname = alias.clone().unwrap_or_else(|| name.clone());
+                let refname = alias.clone().unwrap_or_else(|| crate::names::bare(name).to_string());
                 // set_relation_column_names(): print every column's name
                 // when an alias renames any
                 let real = self.relation_columns(name)?;
@@ -177,7 +177,7 @@ impl<'c> Analyzer<'c> {
                 let refs = self.local_refs;
                 let node = self.transform(&call)?;
                 let lateral = self.local_refs > refs;
-                let refname = alias.clone().unwrap_or_else(|| name.rsplit('.').next().unwrap_or(name).to_string());
+                let refname = alias.clone().unwrap_or_else(|| crate::names::bare(name).to_string());
                 let ty = DataType::from_oid(expr_type(&node)).unwrap_or(DataType::Unknown);
                 let named = |i: usize, n: &str| col_aliases.get(i).cloned().unwrap_or_else(|| n.to_string());
                 let user = match &node {
@@ -402,7 +402,7 @@ impl<'c> Analyzer<'c> {
         for l in &s.locking {
             fn names(f: &FromItem, out: &mut Vec<String>) {
                 match f {
-                    FromItem::Table { name, alias, .. } => out.push(alias.clone().unwrap_or_else(|| name.clone())),
+                    FromItem::Table { name, alias, .. } => out.push(alias.clone().unwrap_or_else(|| crate::names::bare(name).to_string())),
                     FromItem::Subquery { alias, .. } => out.push(if alias.is_empty() { "unnamed_subquery".into() } else { alias.clone() }),
                     FromItem::Function { .. } => {}
                     FromItem::Join { left, right, .. } => {
@@ -628,7 +628,7 @@ pub fn viewdef(cat: &Catalog, sess: &SessionInfo, v: &crate::catalog::View, pret
     match a.query(&v.query, Some(&names)) {
         Ok(q) => {
             let subs = std::mem::take(&mut a.subs);
-            let mut s = crate::ruleutils::deparse_query(&q, subs, crate::ruleutils::pretty_flags(pretty), Some(&names), !crate::syscat::public_visible(sess));
+            let mut s = crate::ruleutils::deparse_query(&q, subs, crate::ruleutils::pretty_flags(pretty), Some(&names));
             s.push(';');
             s
         }
@@ -642,8 +642,8 @@ pub fn viewdef(cat: &Catalog, sess: &SessionInfo, v: &crate::catalog::View, pret
 }
 
 /// The default of a function's argument, deparsed
-pub fn argument_default(_cat: &Catalog, sess: &SessionInfo, d: &Expr, ty: u32) -> Option<String> {
-    Some(crate::syscat::deparse_default(d, &DataType::from_oid(ty)?, false, crate::syscat::public_visible(sess)))
+pub fn argument_default(_cat: &Catalog, _sess: &SessionInfo, d: &Expr, ty: u32) -> Option<String> {
+    Some(crate::syscat::deparse_default(d, &DataType::from_oid(ty)?, false, true))
 }
 
 /// The WHEN condition of a trigger on a relation with these columns
@@ -682,5 +682,5 @@ pub fn body_query(cat: &Catalog, sess: &SessionInfo, func: &str, args: &[(String
     let mut d = a.query(q, None).ok()?;
     let subs = std::mem::take(&mut a.subs);
     let names = args.iter().map(|x| x.0.clone()).collect();
-    Some(crate::ruleutils::with_param_names(func, names, || crate::ruleutils::deparse_body_query(&mut d, subs, !crate::syscat::public_visible(sess))))
+    Some(crate::ruleutils::with_param_names(func, names, || crate::ruleutils::deparse_body_query(&mut d, subs)))
 }

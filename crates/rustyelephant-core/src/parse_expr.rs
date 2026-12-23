@@ -116,7 +116,7 @@ impl ParseState for DefaultState {
         // a stored default names relations as regclassout() prints them
         // (the default was checked against the catalog when it was set)
         if *ty == DataType::Reg(crate::types::RegKind::Class) && !s.trim().bytes().all(|b| b.is_ascii_digit()) {
-            let name = crate::syscat::rel_name(&crate::syscat::ident_from_text(s.trim()), self.visible);
+            let name = crate::syscat::rel_name(crate::names::settle(&crate::names::from_text(s)?), self.visible);
             return Ok(Datum::Reg(0, Some(std::sync::Arc::from(name.as_str()))));
         }
         crate::types::datum_from_text(s, ty)
@@ -746,7 +746,7 @@ impl Transformer<'_> {
         };
         let at = loc.get();
         let fname = name.strip_prefix("pg_catalog.").unwrap_or(name);
-        let procs = pgcat::procs_named(fname);
+        let procs = pgcat::procs_called(name);
         if !procs.is_empty() && !procs.iter().any(|p| p.kind == 'w' || p.kind == 'a') {
             // a plain function: its own errors first, then the OVER one
             if *star || *distinct || filter.is_some() || !order_by.is_empty() {

@@ -110,6 +110,8 @@ pub struct Txn {
     queued: RefCell<Option<LockTag>>,
     /// READ COMMITTED: a row changed since the snapshot is no error
     read_committed: Cell<bool>,
+    /// a check for duplicates met a row committed since the snapshot
+    met_newer: Cell<bool>,
     done: RefCell<Done>,
 }
 
@@ -781,7 +783,7 @@ impl Storage {
         g.owners.insert(oxid, session);
         g.xacts.insert(oxid, XState::InProgress);
         g.active.insert(oxid, snapshot);
-        Txn { oxid, snapshot: Cell::new(snapshot), hide: Cell::new(UndoLoc::MAX), started: Cell::new(UndoLoc::MAX), called: RefCell::default(), wait_on: RefCell::default(), pid: session, lock_timeout: Cell::new(0), session_locks: RefCell::default(), queued_lock: Cell::new(None), tables: RefCell::default(), read_committed: Cell::new(false), queued: RefCell::default(), done: RefCell::default() }
+        Txn { oxid, snapshot: Cell::new(snapshot), hide: Cell::new(UndoLoc::MAX), started: Cell::new(UndoLoc::MAX), called: RefCell::default(), wait_on: RefCell::default(), pid: session, lock_timeout: Cell::new(0), session_locks: RefCell::default(), queued_lock: Cell::new(None), tables: RefCell::default(), read_committed: Cell::new(false), met_newer: Cell::new(false), queued: RefCell::default(), done: RefCell::default() }
     }
 
     /// The sessions that the given session is waiting for, if it is blocked
@@ -798,7 +800,13 @@ impl Storage {
     pub fn refresh(&self, txn: &Txn) {
         let mut g = self.lock();
         txn.snapshot.set(g.last_csn);
+        txn.met_newer.set(false);
         g.active.insert(txn.oxid, txn.snapshot.get());
+    }
+
+    /// Did a duplicate key come from a row that the statement cannot see?
+    pub fn met_newer(&self, txn: &Txn) -> bool {
+        txn.met_newer.get()
     }
 
     /// SET TRANSACTION SNAPSHOT: take the snapshot of transaction
@@ -1287,7 +1295,12 @@ impl Storage {
             match v.xstate(t.hdr.xact) {
                 // a running transaction's insert or delete: the value is in doubt
                 XState::InProgress => out.push((t.key.clone(), t.row.clone(), Some(t.hdr.xact))),
-                XState::Committed(_) if !t.hdr.deleted => out.push((t.key.clone(), t.row.clone(), None)),
+                XState::Committed(c) if !t.hdr.deleted => {
+                    if c > txn.snapshot.get() {
+                        txn.met_newer.set(true);
+                    }
+                    out.push((t.key.clone(), t.row.clone(), None))
+                }
                 _ => {}
             }
         };
@@ -1314,6 +1327,12 @@ impl Storage {
     /// CREATE INDEX: a ShareLock, but only one at a time
     pub fn mark_ddl_index(&self, txn: &Txn, table: TreeId) -> PgResult<()> {
         self.ddl_lock(txn, table, LockMode::Share)
+    }
+
+    /// LockDatabaseObject() of a schema that gets something new: it must not
+    /// go meanwhile
+    pub fn mark_ddl_use(&self, txn: &Txn, schema: TreeId) -> PgResult<()> {
+        self.ddl_lock(txn, schema, LockMode::AccessShare)
     }
 
     fn ddl_lock(&self, txn: &Txn, table: TreeId, mode: LockMode) -> PgResult<()> {
@@ -1516,6 +1535,7 @@ impl Storage {
                         XState::Committed(c) if c > txn.snapshot.get() && mode != WriteMode::Insert => {
                             return Err(if t.hdr.deleted && !g.went_elsewhere(&t) { concurrent_delete() } else { serialization_failure() });
                         }
+                        XState::Committed(c) if c > txn.snapshot.get() && !t.hdr.deleted => txn.met_newer.set(true),
                         _ => {}
                     }
                 }

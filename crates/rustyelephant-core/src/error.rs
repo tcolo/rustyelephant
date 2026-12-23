@@ -56,11 +56,11 @@ pub type PgResult<T> = Result<T, PgError>;
 
 impl PgError {
     pub fn new(sqlstate: &'static str, message: impl Into<String>) -> Self {
-        PgError { sqlstate, message: message.into(), detail: None, hint: None, position: None, context: None, extra: None }
+        PgError { sqlstate, message: crate::names::clean(message.into()), detail: None, hint: None, position: None, context: None, extra: None }
     }
 
     pub fn with_detail(mut self, d: impl Into<String>) -> Self {
-        self.detail = Some(d.into());
+        self.detail = Some(crate::names::clean(d.into()));
         self
     }
 
@@ -74,7 +74,7 @@ impl PgError {
         if self.extra.as_ref().is_some_and(|x| x.complete) {
             return self;
         }
-        let c = c.into();
+        let c = crate::names::clean(c.into());
         self.context = Some(match self.context.take() {
             Some(inner) => format!("{inner}\n{c}"),
             None => c,
@@ -89,7 +89,7 @@ impl PgError {
 
     /// errtableconstraint()
     pub fn with_constraint(mut self, table: &str, constraint: &str) -> Self {
-        self.extra().names = [Some("public".into()), Some(table.into()), None, None, Some(constraint.into())];
+        self.extra().names = [Some(crate::names::schema_of(table).into()), Some(crate::names::bare(table).into()), None, None, Some(constraint.into())];
         self
     }
 
@@ -112,7 +112,7 @@ impl PgError {
     }
 
     pub fn with_hint(mut self, h: impl Into<String>) -> Self {
-        self.hint = Some(h.into());
+        self.hint = Some(crate::names::clean(h.into()));
         self
     }
 }

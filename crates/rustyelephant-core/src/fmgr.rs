@@ -415,7 +415,7 @@ static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
     ("pg_get_userbyid", C::GetUserById, Declared),
     ("pg_table_is_visible", C::TableIsVisible, Declared),
     ("pg_type_is_visible", C::TypeIsVisible, Declared),
-    ("pg_function_is_visible", C::TypeIsVisible, Declared),
+    ("pg_function_is_visible", C::FunctionIsVisible, Declared),
     ("pg_collation_is_visible", C::TypeIsVisible, Declared),
     ("format_type", C::FormatType, Declared),
     ("pg_get_expr", C::GetExpr, Declared),

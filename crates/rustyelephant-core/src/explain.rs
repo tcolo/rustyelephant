@@ -222,7 +222,7 @@ impl Registry {
 struct Target {
     tag: Option<&'static str>,
     name: Option<String>,
-    schema: Option<&'static str>,
+    schema: Option<String>,
     alias: String,
 }
 
@@ -818,7 +818,7 @@ impl Explainer<'_> {
             self.names = names;
             alias
         };
-        Target { tag: Some("Relation Name"), name: Some(m.table.clone()), schema: self.verbose.then_some("public"), alias }
+        Target { tag: Some("Relation Name"), name: Some(crate::names::bare(&m.table).into()), schema: self.verbose.then(|| crate::names::schema_of(&m.table).into()), alias }
     }
 
     /// ModifyTable over the plan that finds its rows
@@ -914,9 +914,9 @@ impl Explainer<'_> {
             "CTE Name" => None,
             "Function Name" => Some("pg_catalog"),
             _ if rel.system => Some("pg_catalog"),
-            _ => Some("public"),
+            _ => Some(crate::names::schema_of(&rel.name)),
         };
-        let target = Target { tag: Some(tag), name: Some(rel.name.clone()), schema: schema.filter(|_| self.verbose), alias };
+        let target = Target { tag: Some(tag), name: Some(crate::names::bare(&rel.name).into()), schema: schema.filter(|_| self.verbose).map(String::from), alias };
         let ex = Ex { target: Some(target), is_scan: true, ..Ex::new(name, p) };
         Shown { ex, out, pending: None, trimmed: false }
     }
@@ -1798,7 +1798,7 @@ impl Printer<'_> {
             if text {
                 self.w.buf.push_str(" on");
                 if let Some(n) = &t.name {
-                    let schema = t.schema.map(|s| format!("{s}.")).unwrap_or_default();
+                    let schema = t.schema.as_ref().map(|s| format!("{}.", quote_identifier(s))).unwrap_or_default();
                     self.w.buf.push_str(&format!(" {schema}{}", quote_identifier(n)));
                 }
                 if t.name.as_ref() != Some(&t.alias) {
@@ -1808,7 +1808,7 @@ impl Printer<'_> {
                 if let (Some(tag), Some(n)) = (t.tag, &t.name) {
                     self.w.text(tag, n);
                 }
-                if let Some(s) = t.schema {
+                if let Some(s) = &t.schema {
                     self.w.text("Schema", s);
                 }
                 self.w.text("Alias", &t.alias);

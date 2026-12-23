@@ -106,7 +106,11 @@ pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) 
         F::Version => return Ok(Datum::Text(VERSION.into())),
         F::CurrentUser => return Ok(Datum::Text(session.user.clone())),
         F::CurrentDatabase => return Ok(Datum::Text(session.database.clone())),
-        F::CurrentSchema => return Ok(Datum::Text("public".into())),
+        F::CurrentSchema => {
+            let p = crate::names::path();
+            let first = if p.explicit_system && p.system == 0 { Some("pg_catalog") } else { p.schemas.first().map(String::as_str) };
+            return Ok(first.map_or(Datum::Null, |s| Datum::Text(s.into())));
+        }
         _ => {}
     }
     // Strict functions: NULL in, NULL out

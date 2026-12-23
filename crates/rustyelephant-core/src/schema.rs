@@ -1,0 +1,607 @@
+//! Port of src/backend/commands/schemacmds.c (PostgreSQL 19.0): CREATE,
+//! ALTER and DROP SCHEMA; with it SET SCHEMA of the objects in them
+//! (alter.c, tablecmds.c) and what follows when something gets another name
+//! or schema: here definitions are kept as text, which has to be rewritten.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
+
+use crate::analyze::SessionInfo;
+use crate::ast::*;
+use crate::catalog::{Catalog, Table};
+use crate::engine::{Database, ExecResult, cascade_notice, catalog_insert, index_sql, table_sql, utility};
+use crate::error::{PgError, PgResult, code};
+use crate::functions::{Body, Dependent, Function};
+use crate::names::{self, Schema};
+use crate::pg_err;
+use crate::resolve::{Names, Walk, rewrite};
+use crate::storage::{CATALOG_TREE, Storage, Txn, WriteMode};
+use crate::types::Datum;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+const DUPLICATE_SCHEMA: &str = "42P06";
+/// In place of the comment in a schema's row: it has none; it (public) is
+/// not there
+const NO_COMMENT: &str = "\u{0}";
+const DROPPED: &str = "\u{2}";
+
+fn row_key(name: &str) -> String {
+    format!("\u{0}schema {name}")
+}
+
+/// The schemas, from their rows (key, oid, text)
+pub fn load(rows: &[(String, u32, String)]) -> Arc<BTreeMap<String, Schema>> {
+    let mut all = (*Catalog::new().schemas).clone();
+    for (key, oid, text) in rows {
+        let Some(name) = key.strip_prefix(&row_key("")) else { continue };
+        if text == DROPPED {
+            all.remove(name);
+            continue;
+        }
+        let comment = Some(if text == NO_COMMENT { None } else { Some(text.clone()) });
+        all.insert(name.to_string(), Schema { oid: *oid, comment });
+    }
+    Arc::new(all)
+}
+
+fn write_row(storage: &Storage, txn: &Txn, name: &str, oid: u32, text: &str) -> PgResult<()> {
+    let key = row_key(name);
+    storage.write(txn, CATALOG_TREE, vec![Datum::Text(key.clone())], WriteMode::Delete, None)?;
+    catalog_insert(storage, txn, &key, oid, text, "schema")
+}
+
+fn remove_row(storage: &Storage, txn: &Txn, name: &str) -> PgResult<()> {
+    if name == names::PUBLIC {
+        return write_row(storage, txn, name, 0, DROPPED);
+    }
+    storage.write(txn, CATALOG_TREE, vec![Datum::Text(row_key(name))], WriteMode::Delete, None)?;
+    Ok(())
+}
+
+fn existing<'c>(cat: &'c Catalog, name: &str) -> PgResult<&'c Schema> {
+    cat.schemas.get(name).ok_or_else(|| match name {
+        "pg_catalog" | "information_schema" | "pg_toast" => PgError::new(code::FEATURE_NOT_SUPPORTED, format!("changing the schema {name} is not implemented")),
+        _ => names::no_schema(name),
+    })
+}
+
+fn check_new_name(cat: &Catalog, name: &str) -> PgResult<()> {
+    if name.starts_with("pg_") {
+        return Err(PgError::new("42939", format!("unacceptable schema name \"{name}\"")).with_detail("The prefix \"pg_\" is reserved for system schemas."));
+    }
+    if cat.schemas.contains_key(name) || name == "information_schema" {
+        return Err(PgError::new(DUPLICATE_SCHEMA, format!("schema \"{name}\" already exists")));
+    }
+    Ok(())
+}
+
+/// CreateSchemaCommand()
+pub fn create(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, stmt: &Statement, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
+    let Statement::CreateSchema { name, owner, if_not_exists, elements } = stmt else { unreachable!() };
+    if let Some(o) = owner {
+        crate::engine::check_role(info, o)?;
+    }
+    let name = match (name, owner) {
+        (Some(n), _) => n.clone(),
+        (None, Some(o)) if !matches!(o.as_str(), "current_user" | "current_role" | "session_user") => o.clone(),
+        _ => info.user.clone(),
+    };
+    let r = ExecResult::command("CREATE SCHEMA");
+    if name.starts_with("pg_") {
+        check_new_name(cat, &name)?;
+    }
+    if *if_not_exists && cat.schemas.contains_key(&name) {
+        return Ok(r.with_notice(format!("schema \"{name}\" already exists, skipping")));
+    }
+    check_new_name(cat, &name)?;
+    write_row(&db.storage, txn, &name, db.storage.alloc_oid(), NO_COMMENT)?;
+    if elements.is_empty() {
+        return Ok(r);
+    }
+    // the elements see the schema at the front of the search path
+    let mut inside = info.clone();
+    let mut settings = (*info.settings).clone();
+    let path = settings.get("search_path").cloned().unwrap_or_default();
+    let quoted = crate::pgcat::quote_identifier(&name);
+    settings.insert("search_path".into(), if path.trim().is_empty() { quoted } else { format!("{quoted}, {path}") });
+    inside.settings = Arc::new(settings);
+    let mut r = r;
+    for e in schema_elements(elements, &name)? {
+        let cat = db.catalog(txn, &inside)?;
+        let e = crate::resolve::ready(&cat, &inside, &e)?;
+        let done = utility(db, txn, &cat, &inside, &e, &[], &[], ri).expect("a command that defines something")?;
+        r.notices.extend(done.notices);
+    }
+    Ok(r)
+}
+
+/// transformCreateSchemaStmtElements(): one kind after the other, and
+/// foreign keys once all tables are there
+fn schema_elements(elements: &[(Statement, Loc)], name: &str) -> PgResult<Vec<Statement>> {
+    let mut out: Vec<(u8, Statement)> = Vec::new();
+    for (e, loc) in elements {
+        let (kind, target) = match e {
+            Statement::CreateSequence { name, .. } => (0, name),
+            Statement::CreateTable(c) => (1, &c.name),
+            Statement::CreateView(c) => (2, &c.name),
+            Statement::CreateIndex(c) => (3, &c.table),
+            Statement::CreateTrigger(c) => (4, &c.table),
+            _ => return pg_err!(code::INTERNAL_ERROR, "unrecognized schema element"),
+        };
+        // setSchemaName()
+        if let Some(s) = names::explicit(target).filter(|s| *s != name) {
+            let e = PgError::new("42P15", format!("CREATE specifies a schema ({s}) different from the one being created ({name})"));
+            return Err(crate::analyze::errpos(e, loc.get()));
+        }
+        let mut e = e.clone();
+        if let Statement::CreateTable(c) = &mut e {
+            let mut keys: Vec<TableConstraint> = Vec::new();
+            for list in c.columns.iter_mut().map(|c| &mut c.constraints).chain([&mut c.constraints]) {
+                keys.extend(list.iter().filter(|t| t.fk.is_some()).cloned());
+                list.retain(|t| t.fk.is_none());
+            }
+            for k in keys {
+                out.push((5, Statement::AlterTable(AlterTableStmt { view: false, table: c.name.clone(), if_exists: false, actions: vec![AlterAction::AddConstraint(k)] })));
+            }
+            // it is not what the text says any more
+            c.source.clear();
+        }
+        out.push((kind, e));
+    }
+    out.sort_by_key(|e| e.0);
+    Ok(out.into_iter().map(|e| e.1).collect())
+}
+
+/// COMMENT ON SCHEMA
+pub fn comment(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str, text: Option<&str>) -> PgResult<ExecResult> {
+    let s = existing(cat, name)?;
+    write_row(storage, txn, name, s.oid, text.unwrap_or(NO_COMMENT))?;
+    Ok(ExecResult::command("COMMENT"))
+}
+
+/// RenameSchema() and AlterSchemaOwner()
+pub fn alter(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, name: &str, rename: Option<&str>, owner: Option<&str>) -> PgResult<ExecResult> {
+    let s = existing(cat, name)?;
+    if let Some(o) = owner {
+        crate::engine::check_role(info, o)?;
+    }
+    if let Some(to) = rename {
+        if cat.schemas.contains_key(to) {
+            return Err(PgError::new(DUPLICATE_SCHEMA, format!("schema \"{to}\" already exists")));
+        }
+        check_new_name(cat, to)?;
+        storage.mark_ddl(txn, s.oid)?;
+        remove_row(storage, txn, name)?;
+        let text = match &s.comment {
+            Some(Some(c)) => c.as_str(),
+            None if s.oid == crate::syscat::NS_PUBLIC => "standard public schema",
+            _ => NO_COMMENT,
+        };
+        write_row(storage, txn, to, s.oid, text)?;
+        let mut new = Renames::default();
+        let inside = |k: &&String| names::schema_of(k) == name;
+        for k in cat.tables.keys().chain(cat.views.keys()).chain(cat.sequences.keys()).filter(inside) {
+            new.relations.insert(k.clone(), names::key(to, names::bare(k)));
+        }
+        for f in cat.functions.values().filter(|f| inside(&&f.name)) {
+            new.function(f, names::key(to, names::bare(&f.name)));
+        }
+        new.apply(storage, txn, cat)?;
+    }
+    Ok(ExecResult::command("ALTER SCHEMA"))
+}
+
+// ----------------------------------------------------------------------
+// DROP SCHEMA
+// ----------------------------------------------------------------------
+
+/// Something that a schema's end may take with it
+#[derive(Clone, PartialEq)]
+enum Object {
+    Schema(String),
+    Table(String),
+    View(String),
+    Sequence(String),
+    Function(u32),
+    /// a constraint, default or trigger: its description and its table
+    Part(String, Option<String>),
+}
+
+struct Found<'a> {
+    cat: &'a Catalog,
+    info: &'a SessionInfo,
+    seen: Vec<Object>,
+    /// each with what it depends on, its own dependents before it
+    out: Vec<(Object, String)>,
+}
+
+impl Found<'_> {
+    fn describe(&self, o: &Object) -> String {
+        match o {
+            Object::Schema(s) => format!("schema {}", crate::pgcat::quote_identifier(s)),
+            Object::Table(k) => format!("table {}", names::shown(k)),
+            Object::View(k) => format!("view {}", names::shown(k)),
+            Object::Sequence(k) => format!("sequence {}", names::shown(k)),
+            Object::Function(o) => self.cat.functions.get(o).map_or(String::new(), |f| format!("function {}", f.signature())),
+            Object::Part(d, _) => d.clone(),
+        }
+    }
+
+    /// What depends on it, with their oids
+    fn dependents(&self, o: &Object) -> Vec<(u32, Object)> {
+        let cat = self.cat;
+        let mut v: Vec<(u32, Object)> = Vec::new();
+        let functions = |rel: &str| crate::functions::functions_using(cat, rel).into_iter().map(|f| (f.oid, Object::Function(f.oid))).collect::<Vec<_>>();
+        let views = |rel: &str| crate::views::dependent_views(cat, rel).into_iter().map(|n| (cat.views[&n].oid, Object::View(n))).collect::<Vec<_>>();
+        let defaults = |seq: &str| {
+            let of = |(t, ci): (String, usize)| {
+                let tb = &cat.tables[&t];
+                (tb.oid, Object::Part(format!("default value for column {} of table {}", crate::pgcat::quote_identifier(&tb.columns[ci].name), names::shown(&t)), Some(t)))
+            };
+            crate::sequence::dependent_defaults(cat, seq).into_iter().map(of).collect::<Vec<_>>()
+        };
+        match o {
+            Object::Schema(s) => {
+                let here = |k: &str| names::schema_of(k) == s;
+                v.extend(cat.tables.values().filter(|t| here(&t.name)).map(|t| (t.oid, Object::Table(t.name.clone()))));
+                v.extend(cat.broken.iter().filter(|b| here(b.0)).map(|(k, b)| (b.oid, if b.view { Object::View(k.clone()) } else { Object::Table(k.clone()) })));
+                v.extend(cat.views.values().filter(|t| here(&t.name)).map(|t| (t.oid, Object::View(t.name.clone()))));
+                v.extend(cat.sequences.values().filter(|t| here(&t.name) && t.owner.is_none()).map(|t| (t.oid, Object::Sequence(t.name.clone()))));
+                v.extend(cat.functions.values().filter(|f| here(&f.name)).map(|f| (f.oid, Object::Function(f.oid))));
+            }
+            Object::Table(k) => {
+                v.extend(views(k));
+                v.extend(functions(k));
+                for (c, fk) in cat.referencing(k).into_iter().filter(|(c, _)| c.name != *k) {
+                    v.push((c.oid, Object::Part(format!("constraint {} on table {}", crate::pgcat::quote_identifier(&fk.name), names::shown(&c.name)), Some(c.name.clone()))));
+                }
+                let own = cat.tables.get(k).into_iter().flat_map(|t| &t.columns).filter_map(|c| c.seq.as_ref());
+                own.for_each(|s| v.extend(defaults(&s.name)));
+            }
+            Object::View(k) => {
+                v.extend(views(k));
+                v.extend(functions(k));
+            }
+            Object::Sequence(k) => {
+                v.extend(views(k));
+                v.extend(defaults(k));
+            }
+            Object::Function(o) => {
+                for d in crate::functions::dependents(cat, self.info, *o) {
+                    v.push(match d {
+                        Dependent::View(n) => (cat.views[&n].oid, Object::View(n)),
+                        Dependent::Function(f) => (f.oid, Object::Function(f.oid)),
+                        Dependent::Table(d, t) => (cat.tables.get(&t).map_or(0, |t| t.oid), Object::Part(d, Some(t))),
+                        Dependent::Trigger(d, oid) => {
+                            let rel = cat.triggers.iter().find(|(_, l)| l.iter().any(|t| t.oid == oid)).and_then(|(r, _)| crate::trigger::relation(cat, *r));
+                            (oid, Object::Part(d, rel.map(|r| r.0.to_string())))
+                        }
+                    });
+                }
+            }
+            Object::Part(..) => {}
+        }
+        // the newest first (object_address_comparator())
+        v.sort_by_key(|x| std::cmp::Reverse(x.0));
+        v
+    }
+
+    /// findDependentObjects()
+    fn visit(&mut self, o: Object, on: String) {
+        if self.seen.contains(&o) {
+            return;
+        }
+        self.seen.push(o.clone());
+        let me = self.describe(&o);
+        for (_, d) in self.dependents(&o) {
+            self.visit(d, me.clone());
+        }
+        self.out.push((o, on));
+    }
+}
+
+/// RemoveObjects() for DROP SCHEMA
+pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, list: &[String], if_exists: bool, cascade: bool, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
+    let mut r = ExecResult::command("DROP SCHEMA");
+    let mut gone: Vec<&String> = Vec::new();
+    for n in list {
+        if matches!(n.as_str(), "pg_catalog" | "pg_toast") {
+            return pg_err!(code::DEPENDENT_OBJECTS_STILL_EXIST, "cannot drop schema {n} because it is required by the database system");
+        }
+        if !cat.schemas.contains_key(n) && n != "information_schema" {
+            if !if_exists {
+                return Err(names::no_schema(n));
+            }
+            r.notices.push(("NOTICE", format!("schema \"{n}\" does not exist, skipping")));
+            continue;
+        }
+        existing(cat, n)?;
+        if !gone.contains(&n) {
+            gone.push(n);
+        }
+    }
+    let mut found = Found { cat, info, seen: vec![], out: vec![] };
+    for n in &gone {
+        found.visit(Object::Schema((*n).clone()), String::new());
+    }
+    // reportDependentObjects(): not those that go with their table anyway
+    let table_goes = |t: &String| found.seen.contains(&Object::Table(t.clone())) || found.seen.contains(&Object::View(t.clone()));
+    let extra: Vec<&(Object, String)> = found.out.iter().rev().filter(|(o, _)| !matches!(o, Object::Schema(_)) && !matches!(o, Object::Part(_, Some(t)) if table_goes(t))).collect();
+    if !extra.is_empty() && !cascade {
+        let what = match gone.as_slice() {
+            [n] => format!("cannot drop schema {} because other objects depend on it", crate::pgcat::quote_identifier(n)),
+            _ => "cannot drop desired object(s) because other objects depend on them".to_string(),
+        };
+        let lines: Vec<String> = extra.iter().map(|(o, on)| format!("{} depends on {on}", found.describe(o))).collect();
+        return Err(PgError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, what).with_detail(crate::engine::first_hundred(lines)).with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
+    }
+    if !extra.is_empty() {
+        r.notices.push(("NOTICE", cascade_notice(&extra.iter().map(|(o, _)| found.describe(o)).collect::<Vec<_>>())));
+    }
+    for n in &gone {
+        db.storage.mark_ddl(txn, cat.schemas[*n].oid)?;
+    }
+    // each kind takes what depends on it along
+    let here = |k: &String| gone.iter().any(|g| names::schema_of(k) == *g);
+    for step in 0..4 {
+        let cat = db.catalog(txn, info)?;
+        let (if_exists, cascade) = (false, true);
+        let views = cat.views.keys().chain(cat.broken.iter().filter(|b| b.1.view).map(|b| b.0));
+        let s = match step {
+            0 => Statement::DropView { names: views.filter(|k| here(k)).cloned().collect(), if_exists, cascade },
+            1 => Statement::DropTable { names: cat.tables.keys().chain(cat.broken.iter().filter(|b| !b.1.view).map(|b| b.0)).filter(|k| here(k)).cloned().collect(), if_exists, cascade },
+            2 => Statement::DropSequence { names: cat.sequences.keys().filter(|k| here(k)).cloned().collect(), if_exists, cascade },
+            _ => {
+                let oids: Vec<u32> = cat.functions.values().filter(|f| here(&f.name)).map(|f| f.oid).collect();
+                crate::functions::drop_oids(&db.storage, txn, &cat, info, &oids)?;
+                continue;
+            }
+        };
+        if matches!(&s, Statement::DropView { names, .. } | Statement::DropTable { names, .. } | Statement::DropSequence { names, .. } if names.is_empty()) {
+            continue;
+        }
+        utility(db, txn, &cat, info, &s, &[], &[], ri).expect("a command that defines something")?;
+    }
+    for n in gone {
+        remove_row(&db.storage, txn, n)?;
+    }
+    Ok(r)
+}
+
+// ----------------------------------------------------------------------
+// SET SCHEMA, and what follows a new name
+// ----------------------------------------------------------------------
+
+/// Relations and functions that get other names
+#[derive(Default)]
+pub struct Renames {
+    pub relations: BTreeMap<String, String>,
+    functions: BTreeMap<u32, String>,
+    /// the functions, as calls name them
+    calls: BTreeMap<String, String>,
+}
+
+impl Names for &Renames {
+    fn relation(&mut self, name: &mut String, shadowed: bool) {
+        if let Some(n) = self.relations.get(name).filter(|_| !shadowed) {
+            *name = n.clone();
+        }
+    }
+    fn function(&mut self, name: &mut String) {
+        let k = match names::of_call(name) {
+            (Some(s), n) => names::key(s, n),
+            (None, n) => n.to_string(),
+        };
+        if let Some(n) = self.calls.get(&k) {
+            *name = n.clone();
+        }
+    }
+    fn regclass(&mut self, text: &mut String) {
+        if let Ok(n) = names::from_text(text)
+            && let Some(to) = self.relations.get(names::settle(&n))
+        {
+            *text = names::full(to);
+        }
+    }
+}
+
+impl Renames {
+    pub fn function(&mut self, f: &Function, to: String) {
+        // (a bare name that is also a built-in function's is that)
+        let call = match names::explicit(&to) {
+            None if !crate::pgcat::builtins_named(&to).is_empty() => format!("public.{to}"),
+            _ => names::call_name(&to),
+        };
+        self.calls.insert(f.name.clone(), call);
+        self.functions.insert(f.oid, to);
+    }
+
+    fn expr(&self, e: &mut Expr) -> bool {
+        let old = e.clone();
+        Walk::new(&mut { self }).expr(e);
+        *e != old
+    }
+
+    /// Write every definition that has one of the names
+    pub fn apply(&self, storage: &Storage, txn: &Txn, cat: &Catalog) -> PgResult<()> {
+        let rename = |n: &mut String| self.relations.get(n).map(|to| *n = to.clone()).is_some();
+        for old in cat.tables.values() {
+            let mut t = old.clone();
+            let mut changed = false;
+            if let Some(to) = self.relations.get(&old.name) {
+                if names::bare(to) != names::bare(&old.name) {
+                    crate::engine::freeze_seq_names(&mut t);
+                }
+                t.name = to.clone();
+                changed = true;
+            }
+            for f in &mut t.fkeys {
+                changed |= rename(&mut f.ref_table);
+            }
+            for c in &mut t.columns {
+                changed |= c.default.as_mut().is_some_and(|d| self.expr(d));
+                changed |= c.seq.as_mut().is_some_and(|s| rename(&mut s.name));
+            }
+            for c in &mut t.checks {
+                changed |= self.expr(&mut c.expr);
+            }
+            if changed {
+                storage.mark_ddl(txn, t.oid)?;
+                crate::sequence::migrate_legacy(storage, &mut t);
+                rewrite_table(storage, txn, old, &t)?;
+            }
+        }
+        for old in cat.views.values() {
+            let mut v = old.clone();
+            let mut changed = rename(&mut v.name);
+            if let Some(sql) = rewrite(&v.query_sql, false, &mut { self })? {
+                if let Some(Statement::Select(q)) = crate::parser::parse(&sql)?.into_iter().next() {
+                    v.query = *q;
+                }
+                v.query_sql = sql;
+                changed = true;
+            }
+            for d in v.defaults.values_mut() {
+                changed |= self.expr(d);
+            }
+            if changed {
+                storage.mark_ddl(txn, v.oid)?;
+                crate::views::delete_row(storage, txn, &old.name)?;
+                crate::views::store(storage, txn, &v)?;
+            }
+        }
+        for s in cat.sequences.values().filter(|s| s.owner.is_none()) {
+            if let Some(to) = self.relations.get(&s.name) {
+                crate::sequence::move_row(storage, txn, s, to)?;
+            }
+        }
+        for old in cat.functions.values() {
+            let mut f = (**old).clone();
+            let mut changed = false;
+            if let Some(to) = self.functions.get(&f.oid) {
+                f.name = to.clone();
+                changed = true;
+            }
+            changed |= f.ret.rel.as_mut().is_some_and(&rename);
+            for p in &mut f.params {
+                changed |= p.ty.rel.as_mut().is_some_and(&rename);
+                changed |= p.default.as_mut().is_some_and(|d| self.expr(d));
+            }
+            match &mut f.body {
+                Body::Text(_) => {}
+                Body::Return(e, sql) => {
+                    if let Some(new) = rewrite(&format!("SELECT {sql}"), false, &mut { self })? {
+                        *sql = new["SELECT ".len()..].to_string();
+                        self.expr(e);
+                        changed = true;
+                    }
+                }
+                Body::Atomic(list) => {
+                    for (s, sql) in list {
+                        if let Some(new) = rewrite(sql, false, &mut { self })? {
+                            if let Some(n) = crate::parser::parse(&new)?.into_iter().next() {
+                                *s = n;
+                            }
+                            *sql = new;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed {
+                crate::functions::replace(storage, txn, old, f)?;
+            }
+        }
+        for t in cat.triggers.values().flat_map(|l| l.iter()) {
+            let mut new = t.clone();
+            if new.def.when.as_mut().is_some_and(|w| self.expr(w)) {
+                t.remove(storage, txn)?;
+                new.store(storage, txn)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Write the rows of a table and its indexes in place of the old ones
+fn rewrite_table(storage: &Storage, txn: &Txn, old: &Table, t: &Table) -> PgResult<()> {
+    let delete = |k: String| storage.write(txn, CATALOG_TREE, vec![Datum::Text(k)], WriteMode::Delete, None);
+    delete(old.name.clone())?;
+    for i in &old.indexes {
+        delete(names::beside(&old.name, &i.name))?;
+    }
+    catalog_insert(storage, txn, &t.name, t.oid, &table_sql(t), "table")?;
+    for i in &t.indexes {
+        catalog_insert(storage, txn, &names::beside(&t.name, &i.name), i.oid, &index_sql(t, i), if i.constraint { "constraint" } else { "index" })?;
+    }
+    Ok(())
+}
+
+/// ALTER ... RENAME TO of a table, view or sequence. `to` is a key
+pub fn rename_relation(storage: &Storage, txn: &Txn, cat: &Catalog, from: &str, to: &str) -> PgResult<()> {
+    if from == to || names::relation_there(cat, to) {
+        return pg_err!(code::DUPLICATE_TABLE, "relation \"{to}\" already exists");
+    }
+    Renames { relations: BTreeMap::from([(from.to_string(), to.to_string())]), ..Default::default() }.apply(storage, txn, cat)
+}
+
+/// The oid of a schema that something moves to
+fn target<'c>(cat: &'c Catalog, schema: &str) -> PgResult<&'c Schema> {
+    match schema {
+        "pg_catalog" | "information_schema" => pg_err!("42501", "permission denied for schema {schema}"),
+        "pg_toast" => pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot move objects into or out of TOAST schema"),
+        s => cat.schemas.get(s).ok_or_else(|| names::no_schema(s)),
+    }
+}
+
+/// AlterTableNamespace()
+pub fn move_relation(storage: &Storage, txn: &Txn, cat: &Catalog, from: &str, schema: &str) -> PgResult<()> {
+    if let Some(s) = cat.sequences.get(from)
+        && let Some(o) = &s.owner
+    {
+        return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot move an owned sequence into another schema").with_detail(format!("Sequence \"{}\" is linked to table \"{}\".", s.name, o.table)));
+    }
+    let new = target(cat, schema)?;
+    if names::schema_of(from) == schema {
+        return Ok(());
+    }
+    storage.mark_ddl_use(txn, new.oid)?;
+    let mut moving = BTreeMap::from([(from.to_string(), names::key(schema, names::bare(from)))]);
+    let mut indexes: BTreeSet<String> = BTreeSet::new();
+    if let Some(t) = cat.tables.get(from) {
+        for s in t.columns.iter().filter_map(|c| c.seq.as_ref()) {
+            moving.insert(s.name.clone(), names::key(schema, names::bare(&s.name)));
+        }
+        indexes.extend(crate::syscat::table_indexes(t).into_iter().map(|i| names::key(schema, &i.name)));
+    }
+    for k in moving.values().chain(&indexes) {
+        if names::relation_there(cat, k) {
+            return pg_err!(code::DUPLICATE_TABLE, "relation \"{k}\" already exists in schema \"{schema}\"");
+        }
+    }
+    Renames { relations: moving, ..Default::default() }.apply(storage, txn, cat)
+}
+
+/// AlterObjectNamespace_oid() and AlterObjectRename_internal() for a
+/// function; `to`: its key
+pub fn rename_function(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, f: &Function, to: String) -> PgResult<()> {
+    let schema = names::schema_of(&to).to_string();
+    let new = target(cat, &schema)?;
+    if cat.functions.values().any(|o| o.name == to && o.input_types() == f.input_types()) {
+        let types = f.inputs().map(|p| p.ty.format()).collect::<Vec<_>>().join(", ");
+        return pg_err!("42723", "function {}({types}) already exists in schema \"{schema}\"", names::bare(&to));
+    }
+    storage.mark_ddl_use(txn, new.oid)?;
+    // the stored calls of functions with its name cannot be told apart
+    let twins = cat.functions.values().any(|o| o.oid != f.oid && o.name == f.name);
+    if twins && let Some(d) = crate::functions::dependents(cat, info, f.oid).iter().find(|d| !matches!(d, Dependent::Trigger(..))) {
+        return pg_err!(code::FEATURE_NOT_SUPPORTED, "renaming one of several functions named \"{}\" that {} uses is not implemented yet", f.name, d.describe());
+    }
+    let mut r = Renames::default();
+    r.function(f, to);
+    if twins {
+        r.calls.clear();
+    }
+    r.apply(storage, txn, cat)
+}

@@ -1,0 +1,483 @@
+//! Names of relations and functions in schemas, and the search path
+//! (src/backend/catalog/namespace.c, PostgreSQL 19.0).
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
+//!
+//! The catalog keys its relations and functions by one string: the bare
+//! name for those of schema public, and a name marked with its schema for
+//! the others. A marked name with an empty schema is one that was looked
+//! for along the search path and not found (or, of a function, is still to
+//! be looked for when the types of its arguments are known).
+
+use crate::catalog::Catalog;
+use crate::error::{PgError, PgResult, code};
+use crate::pgcat::quote_identifier;
+use crate::analyze::SessionInfo;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::Arc;
+
+const OPEN: char = '\u{1d}';
+const CLOSE: char = '\u{1e}';
+
+pub const PUBLIC: &str = "public";
+pub const NOWHERE: &str = "";
+
+/// `name` marked with its schema, public too: a name as it was written
+pub fn qualified(schema: &str, name: &str) -> String {
+    format!("{OPEN}{schema}{CLOSE}{name}")
+}
+
+/// The catalog's key of `name` in a schema
+pub fn key(schema: &str, name: &str) -> String {
+    if schema == PUBLIC { name.to_string() } else { qualified(schema, name) }
+}
+
+fn split(k: &str) -> (Option<&str>, &str) {
+    match k.strip_prefix(OPEN).and_then(|r| r.split_once(CLOSE)) {
+        Some((s, n)) => (Some(s), n),
+        None => (None, k),
+    }
+}
+
+/// The name without its schema
+pub fn bare(k: &str) -> &str {
+    split(k).1
+}
+
+/// The schema of a key
+pub fn schema_of(k: &str) -> &str {
+    split(k).0.unwrap_or(PUBLIC)
+}
+
+/// The schema a name is marked with
+pub fn explicit(k: &str) -> Option<&str> {
+    split(k).0
+}
+
+/// A name as written, to a key: one in public is not marked
+pub fn settle(k: &str) -> &str {
+    match split(k) {
+        (Some(PUBLIC), n) => n,
+        _ => k,
+    }
+}
+
+/// The key of another name in the schema of `k`
+pub fn beside(k: &str, name: &str) -> String {
+    key(schema_of(k), name)
+}
+
+/// NameListToString(): schema.name, as errors have it
+pub fn dotted(k: &str) -> String {
+    match split(k) {
+        (None | Some(NOWHERE), n) => n.to_string(),
+        (Some(s), n) => format!("{s}.{n}"),
+    }
+}
+
+/// quote_qualified_identifier() of a key
+pub fn quoted(k: &str) -> String {
+    match split(k) {
+        (None | Some(NOWHERE), n) => quote_identifier(n),
+        (Some(s), n) => format!("{}.{}", quote_identifier(s), quote_identifier(n)),
+    }
+}
+
+/// The same with the schema public too
+pub fn full(k: &str) -> String {
+    format!("{}.{}", quote_identifier(schema_of(k)), quote_identifier(bare(k)))
+}
+
+/// SQL text of a key, all of it quoted, as definitions are stored
+pub fn stored(k: &str) -> String {
+    let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    match split(k) {
+        (None | Some(NOWHERE), n) => q(n),
+        (Some(s), n) => format!("{}.{}", q(s), q(n)),
+    }
+}
+
+/// The names in a text, without the marks of their schemas: errors name
+/// relations that way
+pub fn clean(s: String) -> String {
+    if !s.contains(OPEN) {
+        return s;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some(i) = rest.find(OPEN) {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i + 1..];
+        rest = match tail.find([CLOSE, OPEN]) {
+            Some(j) if tail[j..].starts_with(CLOSE) => &tail[j + 1..],
+            _ => {
+                out.push(OPEN);
+                tail
+            }
+        };
+    }
+    out + rest
+}
+
+// ----------------------------------------------------------------------
+// The search path
+// ----------------------------------------------------------------------
+
+/// The effective search path: its schemas that exist
+#[derive(Debug, Clone, PartialEq)]
+pub struct Path {
+    pub schemas: Vec<String>,
+    /// where pg_catalog comes among them
+    pub system: usize,
+    /// pg_catalog was named
+    pub explicit_system: bool,
+}
+
+impl Path {
+    /// Only public: names need no lookup
+    pub fn plain(&self) -> bool {
+        self.schemas.len() == 1 && self.schemas[0] == PUBLIC && self.system == 0
+    }
+}
+
+pub struct Current {
+    setting: String,
+    user: String,
+    schemas: Arc<BTreeMap<String, Schema>>,
+    twins: Arc<BTreeMap<String, Vec<String>>>,
+    path: Arc<Path>,
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<Rc<Current>>> = const { RefCell::new(None) };
+}
+
+/// A schema of the catalog
+#[derive(Debug, Clone, PartialEq)]
+pub struct Schema {
+    pub oid: u32,
+    /// None: none was set (public has a standard one)
+    pub comment: Option<Option<String>>,
+}
+
+pub fn public_schema() -> Schema {
+    Schema { oid: crate::syscat::NS_PUBLIC, comment: None }
+}
+
+/// SplitIdentifierString()
+pub fn split_identifiers(s: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut it = s.trim().chars().peekable();
+    if it.peek().is_none() {
+        return Some(out);
+    }
+    loop {
+        while it.peek().is_some_and(|c| c.is_whitespace()) {
+            it.next();
+        }
+        let mut n = String::new();
+        if it.peek() == Some(&'"') {
+            it.next();
+            loop {
+                match it.next()? {
+                    '"' if it.peek() == Some(&'"') => {
+                        it.next();
+                        n.push('"');
+                    }
+                    '"' => break,
+                    c => n.push(c),
+                }
+            }
+        } else {
+            while let Some(c) = it.next_if(|c| *c != ',' && !c.is_whitespace()) {
+                n.extend(c.to_lowercase());
+            }
+            if n.is_empty() {
+                return None;
+            }
+        }
+        out.push(n);
+        while it.peek().is_some_and(|c| c.is_whitespace()) {
+            it.next();
+        }
+        match it.next() {
+            None => return Some(out),
+            Some(',') => {}
+            Some(_) => return None,
+        }
+    }
+}
+
+fn compute(setting: &str, user: &str, schemas: &BTreeMap<String, Schema>) -> Path {
+    let mut p = Path { schemas: vec![], system: 0, explicit_system: false };
+    for n in split_identifiers(setting).unwrap_or_default() {
+        let n = if n == "$user" { user.to_string() } else { n };
+        if n == "pg_catalog" {
+            if !p.explicit_system {
+                p.system = p.schemas.len();
+                p.explicit_system = true;
+            }
+        } else if (schemas.contains_key(&n) || n == "information_schema" || n == "pg_toast") && !p.schemas.contains(&n) {
+            p.schemas.push(n);
+        }
+    }
+    p
+}
+
+/// The session's search path in this catalog; names are looked up along it
+/// from now on
+pub fn enter(cat: &Catalog, sess: &SessionInfo) -> Arc<Path> {
+    let setting = sess.settings.get("search_path").map_or("\"$user\", public", String::as_str);
+    CURRENT.with_borrow_mut(|c| {
+        if let Some(c) = c
+            && c.setting == setting
+            && c.user == sess.user
+            && Arc::ptr_eq(&c.schemas, &cat.schemas)
+        {
+            let path = c.path.clone();
+            if !Arc::ptr_eq(&c.twins, &cat.twins) {
+                *c = Rc::new(Current { setting: setting.into(), user: sess.user.clone(), schemas: cat.schemas.clone(), twins: cat.twins.clone(), path: path.clone() });
+            }
+            return path;
+        }
+        let path = Arc::new(compute(setting, &sess.user, &cat.schemas));
+        *c = Some(Rc::new(Current { setting: setting.into(), user: sess.user.clone(), schemas: cat.schemas.clone(), twins: cat.twins.clone(), path: path.clone() }));
+        path
+    })
+}
+
+/// Puts the path back that is in effect now, when a function that may have
+/// its own ends
+pub struct Kept(Option<Rc<Current>>);
+
+pub fn keep() -> Kept {
+    Kept(CURRENT.with_borrow(|c| c.clone()))
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        CURRENT.set(self.0.take());
+    }
+}
+
+fn with<T>(f: impl FnOnce(Option<&Current>) -> T) -> T {
+    CURRENT.with_borrow(|c| f(c.as_deref()))
+}
+
+/// The path that is in effect
+pub fn path() -> Arc<Path> {
+    with(|c| c.map(|c| c.path.clone())).unwrap_or_else(|| Arc::new(Path { schemas: vec![PUBLIC.into()], system: 0, explicit_system: false }))
+}
+
+/// Does the schema exist?
+pub fn schema_exists(s: &str) -> bool {
+    matches!(s, "pg_catalog" | "information_schema" | "pg_toast") || with(|c| c.map_or(s == PUBLIC, |c| c.schemas.contains_key(s)))
+}
+
+/// Is the relation or function found by its name alone? `twin`: the name
+/// under which the catalog lists others like it
+fn visible_as(k: &str, twin: &str) -> bool {
+    let schema = schema_of(k);
+    with(|c| {
+        let Some(c) = c else { return schema == PUBLIC };
+        let Some(at) = c.path.schemas.iter().position(|s| s == schema) else { return schema == "pg_catalog" };
+        match c.twins.get(twin) {
+            Some(v) => !c.path.schemas[..at].iter().any(|s| v.contains(s)),
+            None => true,
+        }
+    })
+}
+
+/// RelationIsVisible()
+pub fn visible(k: &str) -> bool {
+    // (a bare name that a system relation has is that one's)
+    match explicit(k) {
+        Some("pg_catalog") => true,
+        None if crate::syscat::lookup(k).is_some() => true,
+        Some(_) if path().system == 0 && crate::syscat::lookup(bare(k)).is_some() => false,
+        _ => visible_as(k, bare(k)),
+    }
+}
+
+/// How two functions of a name and types are listed as twins
+pub fn function_twin(name: &str, args: &[u32]) -> String {
+    format!("{}({args:?}", bare(name))
+}
+
+/// FunctionIsVisible()
+pub fn function_visible(k: &str, args: &[u32]) -> bool {
+    visible_as(k, &function_twin(k, args))
+}
+
+/// A relation's name as generate_relation_name(), regclassout() and
+/// getObjectDescription() print it
+pub fn shown(k: &str) -> String {
+    if explicit(k) == Some(NOWHERE) || visible(k) { quote_identifier(bare(k)) } else { full(k) }
+}
+
+/// The catalog's names that more than one schema has
+pub fn find_twins(cat: &Catalog) -> BTreeMap<String, Vec<String>> {
+    let mut all: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if cat.schemas.len() < 2 {
+        return all;
+    }
+    let mut add = |k: &str, twin: &str| all.entry(twin.to_string()).or_default().push(schema_of(k).to_string());
+    let rels = cat.tables.keys().chain(cat.views.keys()).chain(cat.sequences.keys());
+    rels.for_each(|k| add(k, bare(k)));
+    for t in cat.tables.values() {
+        crate::syscat::table_indexes(t).iter().for_each(|i| add(&t.name, &i.name));
+    }
+    for f in cat.functions.values() {
+        add(&f.name, &function_twin(&f.name, &f.input_types()));
+    }
+    all.retain(|_, v| v.len() > 1);
+    all
+}
+
+/// Is there a relation of any kind with this key?
+pub fn relation_there(cat: &Catalog, k: &str) -> bool {
+    cat.broken.contains_key(k) || crate::sequence::relation_taken(cat, k) || cat.index_owner(k).is_some()
+}
+
+/// RelnameGetRelid(): the key of the relation that a bare name means along
+/// the path (that of a system relation is its bare name)
+pub fn find_relation(cat: &Catalog, path: &Path, name: &str) -> Option<String> {
+    let system = crate::syscat::lookup(name).is_some();
+    for i in 0..=path.schemas.len() {
+        if i == path.system && system {
+            return Some(name.to_string());
+        }
+        if let Some(s) = path.schemas.get(i) {
+            let k = key(s, name);
+            if relation_there(cat, &k) || (s == "information_schema" && crate::syscat::lookup(&k).is_some()) {
+                return Some(k);
+            }
+        }
+    }
+    None
+}
+
+/// The key of a relation as it is named, qualified or not
+pub fn find(cat: &Catalog, path: &Path, name: &str) -> String {
+    match explicit(name) {
+        Some(_) => settle(name).to_string(),
+        None if path.plain() => name.to_string(),
+        None => find_relation(cat, path, name).unwrap_or_else(|| qualified(NOWHERE, name)),
+    }
+}
+
+pub fn no_schema(s: &str) -> PgError {
+    PgError::new(code::UNDEFINED_SCHEMA, format!("schema \"{s}\" does not exist"))
+}
+
+/// The schema that a name is marked with, if that does not exist
+pub fn missing_schema<'k>(cat: &Catalog, k: &'k str) -> Option<&'k str> {
+    explicit(k).filter(|s| !matches!(*s, NOWHERE | "pg_catalog" | "information_schema" | "pg_toast") && !cat.schemas.contains_key(*s))
+}
+
+/// RangeVarGetCreationNamespace(): the key of something to be made
+pub fn to_create(cat: &Catalog, path: &Path, name: &str) -> PgResult<String> {
+    match explicit(name) {
+        Some(s @ ("pg_catalog" | "information_schema" | "pg_toast")) => {
+            Err(PgError::new("42501", format!("permission denied to create \"{s}.{}\"", bare(name))).with_detail("System catalog modifications are currently disallowed."))
+        }
+        Some(s) if !cat.schemas.contains_key(s) => Err(no_schema(s)),
+        Some(_) => Ok(settle(name).to_string()),
+        None if path.plain() => Ok(name.to_string()),
+        None => match path.schemas.first() {
+            _ if path.explicit_system && path.system == 0 => to_create(cat, path, &qualified("pg_catalog", name)),
+            Some(s) => to_create(cat, path, &qualified(s, name)),
+            None => Err(PgError::new(code::UNDEFINED_SCHEMA, "no schema has been selected to create in")),
+        },
+    }
+}
+
+/// A name written as text (stringToQualifiedNameList() and
+/// makeRangeVarFromNameList()): marked if it has a schema
+pub fn from_text(s: &str) -> PgResult<String> {
+    let invalid = || PgError::new(code::INVALID_NAME, "invalid name syntax");
+    let mut parts = Vec::new();
+    let mut it = s.trim().chars().peekable();
+    loop {
+        while it.next_if(|c| c.is_whitespace()).is_some() {}
+        let mut n = String::new();
+        if it.next_if_eq(&'"').is_some() {
+            loop {
+                match it.next().ok_or_else(invalid)? {
+                    '"' if it.next_if_eq(&'"').is_some() => n.push('"'),
+                    '"' => break,
+                    c => n.push(c),
+                }
+            }
+        } else {
+            while let Some(c) = it.next_if(|c| *c != '.' && !c.is_whitespace()) {
+                n.extend(c.to_lowercase());
+            }
+        }
+        if n.is_empty() {
+            return Err(invalid());
+        }
+        parts.push(n);
+        while it.next_if(|c| c.is_whitespace()).is_some() {}
+        match it.next() {
+            None => break,
+            Some('.') => {}
+            Some(_) => return Err(invalid()),
+        }
+    }
+    match parts.as_slice() {
+        [n] => Ok(n.clone()),
+        [s, n] => Ok(qualified(s, n)),
+        [_, s, n] => Ok(qualified(s, n)),
+        _ => Err(PgError::new(code::SYNTAX_ERROR, format!("improper relation name (too many dotted names): {}", parts.join(".")))),
+    }
+}
+
+/// The name of a function in a call: "f", "schema.f", or a marked one
+pub fn of_call(name: &str) -> (Option<&str>, &str) {
+    match split(name) {
+        (None, n) => match n.rsplit_once('.') {
+            Some((s, f)) if !s.is_empty() => (Some(s), f),
+            _ => (None, n),
+        },
+        k => k,
+    }
+}
+
+/// A key as the name in a call
+pub fn call_name(k: &str) -> String {
+    match split(k) {
+        (Some(s), n) if s != NOWHERE => format!("{s}.{n}"),
+        _ => k.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys() {
+        assert_eq!(key("public", "t"), "t");
+        let k = key("s", "t");
+        assert_eq!((schema_of(&k), bare(&k), dotted(&k)), ("s", "t", "s.t".to_string()));
+        assert_eq!(beside(&k, "u"), key("s", "u"));
+        assert_eq!(clean(format!("relation \"{k}\" is not {}", qualified("", "x"))), "relation \"t\" is not x");
+        assert_eq!(clean("a\u{1d}b".into()), "a\u{1d}b");
+        assert_eq!(settle(&qualified("public", "t")), "t");
+        assert_eq!(stored(&k), "\"s\".\"t\"");
+        assert_eq!(from_text(" \"S\" . T").unwrap(), qualified("S", "t"));
+    }
+
+    #[test]
+    fn lists() {
+        assert_eq!(split_identifiers("\"$user\", Public").unwrap(), ["$user", "public"]);
+        assert_eq!(split_identifiers("").unwrap().len(), 0);
+        assert_eq!(split_identifiers("\"\"").unwrap(), [""]);
+        assert!(split_identifiers("a b").is_none());
+        assert!(split_identifiers("a,").is_none());
+    }
+}

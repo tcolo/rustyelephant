@@ -18,7 +18,7 @@ use crate::storage::{Storage, Txn, WriteMode, CATALOG_TREE};
 use crate::types::{DataType, Datum};
 
 fn quote_ident(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
+    crate::names::stored(s)
 }
 
 /// The catalog row of a view
@@ -53,7 +53,7 @@ fn view_sql(v: &View) -> String {
 
 /// Write a view's catalog row, which must read back as the same view: a
 /// row that does not would lose it
-fn store(storage: &Storage, txn: &Txn, v: &View) -> PgResult<()> {
+pub(crate) fn store(storage: &Storage, txn: &Txn, v: &View) -> PgResult<()> {
     let sql = view_sql(v);
     let back = load(&v.name, v.oid, &sql).map_err(|e| PgError::new(code::FEATURE_NOT_SUPPORTED, format!("the definition of view \"{}\" cannot be stored: {}", v.name, e.message)))?;
     if back.columns != v.columns || back.query_sql != v.query_sql || back.check_option != v.check_option || back.defaults.len() != v.defaults.len() {
@@ -254,15 +254,15 @@ pub fn dependency_tree(cat: &Catalog, rel: &str) -> Vec<(String, String)> {
                 continue;
             }
             out.push((v.clone(), what.to_string()));
-            walk(cat, &v, &format!("view {v}"), direct, false, out);
+            walk(cat, &v, &format!("view {}", crate::names::shown(&v)), direct, false, out);
         }
     }
     let what = if cat.views.contains_key(rel) {
-        format!("view {rel}")
+        format!("view {}", crate::names::shown(rel))
     } else if cat.sequences.contains_key(rel) {
-        format!("sequence {rel}")
+        format!("sequence {}", crate::names::shown(rel))
     } else {
-        format!("table {rel}")
+        format!("table {}", crate::names::shown(rel))
     };
     let mut out = Vec::new();
     let direct = dependent_views(cat, rel);
@@ -395,7 +395,7 @@ pub fn create_view(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionIn
             }
         }
     }
-    if c.name.len() > 63 {
+    if crate::names::bare(&c.name).len() > 63 {
         return pg_err!(code::SYNTAX_ERROR, "identifier too long");
     }
     let oid = existing.map(|v| v.oid).unwrap_or_else(|| storage.alloc_oid());
@@ -419,7 +419,7 @@ pub fn write_view(storage: &Storage, txn: &Txn, v: &View) -> PgResult<()> {
 
 /// The DETAIL lines and notices of views depending on `what`
 fn dependency_error(what: &str, verb: &str, deps: &[(String, String)]) -> PgError {
-    let lines: Vec<String> = deps.iter().map(|(v, on)| format!("view {v} depends on {on}")).collect();
+    let lines: Vec<String> = deps.iter().map(|(v, on)| format!("view {} depends on {on}", crate::names::shown(v))).collect();
     PgError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot {verb} {what} because other objects depend on it"))
         .with_detail(lines.join("\n"))
         .with_hint("Use DROP ... CASCADE to drop the dependent objects too.")
@@ -439,7 +439,7 @@ pub fn drop_views(storage: &Storage, txn: &Txn, cat: &Catalog, names: &[String],
             let hint = if cat.tables.contains_key(n) { "Use DROP TABLE to remove a table." } else { "Use DROP SEQUENCE to remove a sequence." };
             return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("\"{n}\" is not a view")).with_hint(hint));
         } else if if_exists {
-            notices.push(("NOTICE", format!("view \"{n}\" does not exist, skipping")));
+            notices.push(("NOTICE", crate::engine::skipping(cat, "view", n)));
         } else {
             return pg_err!(code::UNDEFINED_TABLE, "view \"{n}\" does not exist");
         }
@@ -451,7 +451,7 @@ pub fn drop_views(storage: &Storage, txn: &Txn, cat: &Catalog, names: &[String],
             continue;
         }
         if !cascade {
-            return Err(dependency_error(&format!("view {n}"), "drop", &tree));
+            return Err(dependency_error(&format!("view {}", crate::names::shown(n)), "drop", &tree));
         }
         for (d, _) in tree {
             if !extra.contains(&d) {
@@ -460,7 +460,7 @@ pub fn drop_views(storage: &Storage, txn: &Txn, cat: &Catalog, names: &[String],
         }
     }
     if !extra.is_empty() {
-        notices.push(("NOTICE", crate::engine::cascade_notice(&extra.iter().map(|v| format!("view {v}")).collect::<Vec<_>>())));
+        notices.push(("NOTICE", crate::engine::cascade_notice(&extra.iter().map(|v| format!("view {}", crate::names::shown(v))).collect::<Vec<_>>())));
     }
     for n in found.iter().chain(&extra) {
         storage.mark_ddl(txn, cat.views[n].oid)?;
@@ -482,7 +482,7 @@ pub fn drop_dependents(storage: &Storage, txn: &Txn, cat: &Catalog, rels: &[Stri
         }
         if !cascade {
             let kind = if cat.sequences.contains_key(r) { "sequence" } else { "table" };
-            return Err(dependency_error(&format!("{kind} {r}"), "drop", &dependency_tree(cat, r)));
+            return Err(dependency_error(&format!("{kind} {}", crate::names::shown(r)), "drop", &dependency_tree(cat, r)));
         }
         for v in deep {
             if !all.contains(&v) {
@@ -493,7 +493,7 @@ pub fn drop_dependents(storage: &Storage, txn: &Txn, cat: &Catalog, rels: &[Stri
     if all.is_empty() {
         return Ok(());
     }
-    notices.push(("NOTICE", crate::engine::cascade_notice(&all.iter().map(|v| format!("view {v}")).collect::<Vec<_>>())));
+    notices.push(("NOTICE", crate::engine::cascade_notice(&all.iter().map(|v| format!("view {}", crate::names::shown(v))).collect::<Vec<_>>())));
     for v in &all {
         drop_row(storage, txn, cat, v)?;
     }
@@ -508,13 +508,12 @@ pub fn alter_view(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInf
         match a {
             A::OwnerTo { role } => crate::engine::check_role(info, role)?,
             A::RenameTable { to } => {
-                if crate::sequence::relation_taken(cat, to) {
-                    return pg_err!(code::DUPLICATE_TABLE, "relation \"{to}\" already exists");
-                }
-                if !dependent_views(cat, &v.name).is_empty() {
-                    return pg_err!(code::FEATURE_NOT_SUPPORTED, "renaming a view that other views use is not implemented yet");
-                }
-                nv.name = to.clone();
+                crate::schema::rename_relation(storage, txn, cat, &v.name, to)?;
+                return Ok(ExecResult::command(if as_view { "ALTER VIEW" } else { "ALTER TABLE" }));
+            }
+            A::SetSchema { schema } => {
+                crate::schema::move_relation(storage, txn, cat, &v.name, schema)?;
+                return Ok(ExecResult::command(if as_view { "ALTER VIEW" } else { "ALTER TABLE" }));
             }
             A::RenameColumn { from, to } => {
                 let Some(i) = nv.columns.iter().position(|c| &c.0 == from) else {

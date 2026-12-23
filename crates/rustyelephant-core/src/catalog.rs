@@ -265,8 +265,9 @@ pub struct Catalog {
     pub broken: BTreeMap<String, BrokenRel>,
     /// sequences, standalone and owned by columns
     pub sequences: BTreeMap<String, Sequence>,
-    /// COMMENT ON SCHEMA public (None: the default comment)
-    pub schema_comment: Option<Option<String>>,
+    pub schemas: std::sync::Arc<BTreeMap<String, crate::names::Schema>>,
+    /// the names that several schemas have, and which (see names.rs)
+    pub twins: std::sync::Arc<BTreeMap<String, Vec<String>>>,
     pub views: BTreeMap<String, View>,
     /// by oid
     pub functions: BTreeMap<u32, std::sync::Arc<crate::functions::Function>>,
@@ -291,7 +292,20 @@ pub struct BrokenRel {
 /// ctid) as one more column, for a table without a primary key
 pub const KEYED: char = '\0';
 
+/// The schemas of a new database
+fn public_only() -> std::sync::Arc<BTreeMap<String, crate::names::Schema>> {
+    static ONLY: std::sync::LazyLock<std::sync::Arc<BTreeMap<String, crate::names::Schema>>> =
+        std::sync::LazyLock::new(|| std::sync::Arc::new(BTreeMap::from([("public".to_string(), crate::names::public_schema())])));
+    ONLY.clone()
+}
+
 impl Catalog {
+    /// The table that has an index, that of its primary key too
+    pub fn index_owner(&self, key: &str) -> Option<&Table> {
+        let (schema, name) = (crate::names::schema_of(key), crate::names::bare(key));
+        self.tables.values().find(|t| crate::names::schema_of(&t.name) == schema && (t.indexes.iter().any(|i| i.name == name) || t.unique.iter().any(|u| u.primary && u.name == name)))
+    }
+
     /// The columns of a table or view
     pub fn relation_columns(&self, rel: &str) -> crate::error::PgResult<Vec<(String, DataType)>> {
         match (self.tables.get(rel), self.views.get(rel)) {
@@ -302,7 +316,7 @@ impl Catalog {
     }
 
     pub fn new() -> Self {
-        Catalog { tables: BTreeMap::new(), broken: BTreeMap::new(), sequences: BTreeMap::new(), schema_comment: None, views: BTreeMap::new(), functions: BTreeMap::new(), triggers: BTreeMap::new(), keys_off: BTreeMap::new() }
+        Catalog { tables: BTreeMap::new(), broken: BTreeMap::new(), sequences: BTreeMap::new(), schemas: public_only(), twins: Default::default(), views: BTreeMap::new(), functions: BTreeMap::new(), triggers: BTreeMap::new(), keys_off: BTreeMap::new() }
     }
 
     /// The table a scan of the plan reads (see [`KEYED`])
@@ -339,7 +353,7 @@ impl Catalog {
         match self.broken.get(name) {
             Some(b) => crate::error::PgError::new("XX001", format!("the stored definition of relation \"{name}\" cannot be read: {}", b.why))
                 .with_hint(format!("DROP {} \"{name}\" removes it.", if b.view { "VIEW" } else { "TABLE" })),
-            None => crate::error::PgError::new(crate::error::code::UNDEFINED_TABLE, format!("relation \"{name}\" does not exist")),
+            None => crate::error::PgError::new(crate::error::code::UNDEFINED_TABLE, format!("relation \"{}\" does not exist", crate::names::dotted(name))),
         }
     }
 

@@ -71,8 +71,9 @@ pub(crate) fn analyze<'c>(b: &mut Binder, cat: &'c Catalog, m: &MergeStmt) -> Pg
 fn analyze_parts<'c>(b: &mut Binder, rel: TargetRel<'c>, m: &MergeStmt) -> PgResult<Analyzed<'c>> {
     let name = m.alias.as_deref().unwrap_or(rel.name());
     let source_name = match &m.source {
-        FromItem::Table { name, alias, .. } | FromItem::Function { name, alias, .. } => alias.as_ref().or(Some(name)),
-        FromItem::Subquery { alias, .. } => Some(alias),
+        FromItem::Table { name, alias, .. } => Some(alias.as_deref().unwrap_or(crate::names::bare(name))),
+        FromItem::Function { name, alias, .. } => Some(alias.as_deref().unwrap_or(crate::names::of_call(name).1)),
+        FromItem::Subquery { alias, .. } => Some(alias.as_str()),
         FromItem::Join { .. } => None,
     };
     let same_name = source_name.is_some_and(|n| n == name);

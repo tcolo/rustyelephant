@@ -162,6 +162,24 @@ def stress(port, block):
     return good, (total, ups, log, done, errs[:3])
 
 
+def late_key(port):
+    """the key is committed by another session while the function runs"""
+    with connect(port) as k, connect(port) as other:
+        k.execute("set client_min_messages = error; " + SETUP + """;
+create function pl_late() returns void language plpgsql as $$ begin perform pg_sleep(0.5); perform pl_upsert(500); end $$""")
+        k.execute("set statement_timeout = 10000")
+        t = threading.Timer(0.2, lambda: other.execute("insert into pla values (500, 10)"))
+        t.start()
+        try:
+            k.execute("select pl_late()")
+            out = k.execute("select bal::int from pla where id = 500").fetchone()
+        except psycopg.Error as e:
+            out = e.sqlstate
+        t.join()
+        k.execute("drop function pl_late")
+    return out == (11,), out
+
+
 def cancel(port):
     out = []
     for q in ("do $$ begin loop null; end loop; end $$", "do $$ begin loop begin perform 1; exception when others then null; end; end loop; end $$", "select pg_sleep(30)"):
@@ -179,6 +197,10 @@ def cancel(port):
 
 
 bad = 0
+for p in sys.argv[1:3]:
+    ok, what = late_key(int(p))
+    bad += not ok
+    print("ok   " if ok else "FAIL ", f"a key that comes late, {p}: {what}")
 ref, new = (protocol(int(p)) for p in sys.argv[1:3])
 for i, (a, b) in enumerate(zip(ref, new)):
     bad += a != b

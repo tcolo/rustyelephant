@@ -13,6 +13,7 @@
 //! the primary key index (the table tree itself is index-organized), the
 //! sequence behind a serial column, constraints and column defaults.
 
+use crate::names;
 use crate::analyze::SessionInfo;
 use crate::ast;
 use crate::catalog::{Catalog, Row, Table};
@@ -80,31 +81,10 @@ pub fn check_def(t: &Table, c: &crate::catalog::CheckConstraint, pretty: bool) -
     s
 }
 
-/// The schemas of the session's search_path that exist ("$user" names
-/// none here)
-pub fn search_path(sess: &SessionInfo) -> Vec<String> {
-    let sp = sess.settings.get("search_path").cloned().unwrap_or_else(|| "\"$user\", public".into());
-    sp.split(',')
-        .map(|p| {
-            let p = p.trim();
-            match p.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
-                Some(q) => q.replace("\"\"", "\""),
-                None => p.to_lowercase(),
-            }
-        })
-        .filter(|p| namespaces().iter().any(|(_, n)| n == p))
-        .collect()
-}
-
-/// Are the relations of schema public visible (RelationIsVisible)? If
-/// not, ruleutils.c qualifies their names.
-pub fn public_visible(sess: &SessionInfo) -> bool {
-    search_path(sess).iter().any(|s| s == "public")
-}
-
-/// A relation name as generate_relation_name() prints it
+/// A relation name as generate_relation_name() prints it; always with its
+/// schema unless `visible`
 pub fn rel_name(name: &str, visible: bool) -> String {
-    if visible { quote_ident(name) } else { format!("public.{}", quote_ident(name)) }
+    if visible { names::shown(name) } else { names::full(name) }
 }
 
 /// pg_get_constraintdef() of a FOREIGN KEY constraint
@@ -172,7 +152,7 @@ fn rel_attrdef_oid(rel: u32, attnum: usize) -> u32 {
 /// pg_constraint): given, fixed by a rename, or <table>_<column>_not_null.
 pub fn not_null_name(t: &Table, col: &crate::catalog::Column) -> String {
     col.not_null_name.clone().unwrap_or_else(|| {
-        let mut n = format!("{}_{}_not_null", t.name, col.name);
+        let mut n = format!("{}_{}_not_null", names::bare(&t.name), col.name);
         while n.len() > 63 {
             n.pop();
         }
@@ -392,14 +372,11 @@ pub fn columns(def: &RelDef) -> &'static [(String, DataType)] {
     &m[&def.oid]
 }
 
-/// Resolve a relation name from a FROM clause: "pg_catalog.x",
-/// "information_schema.x", or an unqualified name (pg_catalog is searched
+/// Resolve a relation name from a FROM clause: one marked with pg_catalog
+/// or information_schema, or an unqualified name (pg_catalog is searched
 /// before public, as in PostgreSQL's search path).
 pub fn lookup(name: &str) -> Option<&'static RelDef> {
-    let (schema, rel) = match name.split_once('.') {
-        Some((s, r)) => (s, r),
-        None => (PC, name),
-    };
+    let (schema, rel) = (names::explicit(name).unwrap_or(PC), names::bare(name));
     RELS.iter().find(|d| d.schema == schema && d.name == rel)
 }
 
@@ -678,16 +655,17 @@ fn type_len(ty: &DataType) -> (i16, bool, char) {
 fn relation_names(cat: &Catalog) -> Vec<(u32, String, u32)> {
     let mut v = Vec::new();
     for tb in cat.tables.values() {
-        v.push((tb.oid, tb.name.clone(), NS_PUBLIC));
+        let ns = ns_oid(cat, &tb.name);
+        v.push((tb.oid, names::bare(&tb.name).to_string(), ns));
         for ix in table_indexes(tb) {
-            v.push((ix.oid, ix.name, NS_PUBLIC));
+            v.push((ix.oid, ix.name, ns));
         }
     }
     for s in cat.sequences.values() {
-        v.push((s.oid, s.name.clone(), NS_PUBLIC));
+        v.push((s.oid, names::bare(&s.name).to_string(), ns_oid(cat, &s.name)));
     }
     for vw in cat.views.values() {
-        v.push((vw.oid, vw.name.clone(), NS_PUBLIC));
+        v.push((vw.oid, names::bare(&vw.name).to_string(), ns_oid(cat, &vw.name)));
     }
     for d in RELS {
         v.push((d.oid, d.name.to_string(), nsp_oid(d.schema)));
@@ -695,22 +673,38 @@ fn relation_names(cat: &Catalog) -> Vec<(u32, String, u32)> {
     v
 }
 
-fn namespaces() -> [(u32, &'static str); 4] {
-    [(NS_PG_CATALOG, "pg_catalog"), (NS_PG_TOAST, "pg_toast"), (NS_PUBLIC, "public"), (NS_INFORMATION_SCHEMA, "information_schema")]
+fn namespaces(cat: &Catalog) -> Vec<(u32, &str)> {
+    let mut v = vec![(NS_PG_CATALOG, "pg_catalog"), (NS_PG_TOAST, "pg_toast"), (NS_INFORMATION_SCHEMA, "information_schema")];
+    v.extend(cat.schemas.iter().map(|(n, s)| (s.oid, n.as_str())));
+    v.sort();
+    v
+}
+
+/// The oid of the schema something is in
+fn ns_oid(cat: &Catalog, key: &str) -> u32 {
+    match names::schema_of(key) {
+        "pg_catalog" => NS_PG_CATALOG,
+        "information_schema" => NS_INFORMATION_SCHEMA,
+        s => cat.schemas.get(s).map_or(0, |s| s.oid),
+    }
+}
+
+/// A relation, by its oid: its key
+fn relation_key(cat: &Catalog, oid: u32) -> Option<String> {
+    let (_, n, ns) = relation_names(cat).into_iter().find(|r| r.0 == oid)?;
+    let schema = namespaces(cat).into_iter().find(|s| s.0 == ns)?.1.to_string();
+    Some(if ns == NS_PG_CATALOG { n } else { names::key(&schema, &n) })
 }
 
 /// The text a reg* value prints as (None: no such object; prints the oid).
 pub fn reg_name(cat: &Catalog, sess: &SessionInfo, kind: RegKind, oid: u32) -> Option<String> {
     match kind {
-        RegKind::Class => relation_names(cat).into_iter().find(|r| r.0 == oid).map(|(_, n, ns)| {
-            if ns == NS_PUBLIC || ns == NS_PG_CATALOG {
-                quote_ident(&n)
-            } else {
-                format!("information_schema.{}", quote_ident(&n))
-            }
-        }),
+        RegKind::Class => {
+            names::enter(cat, sess);
+            relation_key(cat, oid).map(|k| names::shown(&k))
+        }
         RegKind::Type => (type_by_oid(oid).is_some() || crate::pgcat::type_row(oid).is_some()).then(|| format_type(oid, None)),
-        RegKind::Namespace => namespaces().iter().find(|n| n.0 == oid).map(|n| n.1.to_string()),
+        RegKind::Namespace => namespaces(cat).iter().find(|n| n.0 == oid).map(|n| quote_ident(n.1)),
         RegKind::Role => match oid {
             ROLE_OID => Some(quote_ident(&sess.user)),
             ROLE_DATABASE_OWNER => Some("pg_database_owner".into()),
@@ -750,24 +744,17 @@ pub fn reg_in(cat: &Catalog, sess: &SessionInfo, kind: RegKind, s: &str) -> PgRe
     }
     match kind {
         RegKind::Class => {
-            let (schema, rel) = match st.split_once('.') {
-                Some((a, r)) => (Some(ident_from_text(a)), ident_from_text(r)),
-                None => (None, ident_from_text(st)),
-            };
-            let want_ns = match schema.as_deref() {
-                None => None,
-                Some("public") => Some(NS_PUBLIC),
-                Some("pg_catalog") => Some(NS_PG_CATALOG),
-                Some("information_schema") => Some(NS_INFORMATION_SCHEMA),
-                Some(other) => return pg_err!(code::UNDEFINED_SCHEMA, "schema \"{other}\" does not exist"),
-            };
-            let names = relation_names(cat);
-            // search path: pg_catalog, then public
-            let found = match want_ns {
-                Some(ns) => names.iter().find(|r| r.1 == rel && r.2 == ns),
-                None => names.iter().find(|r| r.1 == rel && r.2 == NS_PG_CATALOG).or_else(|| names.iter().find(|r| r.1 == rel && r.2 == NS_PUBLIC)),
-            };
-            found.map(|r| r.0).ok_or_else(|| PgError::new(code::UNDEFINED_TABLE, format!("relation \"{st}\" does not exist")))
+            let name = names::from_text(st)?;
+            let key = names::find(cat, &names::enter(cat, sess), &name);
+            // as RangeVarGetRelid() reports it
+            if names::missing_schema(cat, &key).is_some() {
+                return Err(names::no_schema(names::schema_of(&key)));
+            }
+            let (schema, rel) = (names::schema_of(&key), names::bare(&key));
+            let system = lookup(&key).map(|d| nsp_oid(d.schema));
+            let ns = system.unwrap_or_else(|| ns_oid(cat, &key));
+            let found = if schema == names::NOWHERE { None } else { relation_names(cat).into_iter().find(|r| r.1 == rel && r.2 == ns) };
+            found.map(|r| r.0).ok_or_else(|| PgError::new(code::UNDEFINED_TABLE, format!("relation \"{}\" does not exist", names::dotted(&key))))
         }
         RegKind::Type => {
             let ty = parse_type_text(st).ok_or_else(|| PgError::new(code::UNDEFINED_OBJECT, format!("type \"{st}\" does not exist")))?;
@@ -778,14 +765,14 @@ pub fn reg_in(cat: &Catalog, sess: &SessionInfo, kind: RegKind, s: &str) -> PgRe
         }
         RegKind::Namespace => {
             let n = ident_from_text(st);
-            namespaces().iter().find(|x| x.1 == n).map(|x| x.0).ok_or_else(|| PgError::new(code::UNDEFINED_SCHEMA, format!("schema \"{n}\" does not exist")))
+            namespaces(cat).iter().find(|x| x.1 == n).map(|x| x.0).ok_or_else(|| PgError::new(code::UNDEFINED_SCHEMA, format!("schema \"{n}\" does not exist")))
         }
         RegKind::Role => {
             let n = ident_from_text(st);
             if n == sess.user { Ok(ROLE_OID) } else { pg_err!(code::UNDEFINED_OBJECT, "role \"{n}\" does not exist") }
         }
-        RegKind::Proc => crate::functions::regproc_in(cat, st, false),
-        RegKind::Procedure => crate::functions::regproc_in(cat, st, true),
+        RegKind::Proc => crate::functions::regproc_in(cat, sess, st, false),
+        RegKind::Procedure => crate::functions::regproc_in(cat, sess, st, true),
     }
 }
 
@@ -843,10 +830,10 @@ fn col_list(tb: &Table, cols: &[usize]) -> String {
 
 pub fn index_def(tb: &Table, ix: &IndexInfo) -> String {
     format!(
-        "CREATE {}INDEX {} ON public.{} USING btree ({})",
+        "CREATE {}INDEX {} ON {} USING btree ({})",
         if ix.unique { "UNIQUE " } else { "" },
         quote_ident(&ix.name),
-        quote_ident(&tb.name),
+        names::full(&tb.name),
         col_list(tb, &ix.columns)
     )
 }
@@ -952,11 +939,11 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
     let db = sess.database.clone();
     match (def.schema, def.name) {
         (PC, "pg_namespace") => {
-            for (oid, n) in namespaces() {
+            for (oid, n) in namespaces(cat) {
                 let owner = if oid == NS_PUBLIC { ROLE_DATABASE_OWNER } else { ROLE_OID };
                 // the ACLs initdb gives the schemas
                 let acl = match n {
-                    "public" => ArrayVal::new(vec![t("pg_database_owner=UC/pg_database_owner"), t("=U/pg_database_owner")], &DataType::Text),
+                    "public" if oid == NS_PUBLIC => ArrayVal::new(vec![t("pg_database_owner=UC/pg_database_owner"), t("=U/pg_database_owner")], &DataType::Text),
                     "pg_catalog" | "information_schema" => ArrayVal::new(vec![t(format!("{user}=UC/{user}")), t(format!("=U/{user}"))], &DataType::Text),
                     _ => Datum::Null,
                 };
@@ -968,9 +955,9 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 let idx = table_indexes(tb);
                 push(vec![
                     ("oid", o(tb.oid)),
-                    ("relname", t(&tb.name)),
+                    ("relname", t(names::bare(&tb.name))),
                     ("relchecks", i2(tb.checks.len() as i64)),
-                    ("relnamespace", o(NS_PUBLIC)),
+                    ("relnamespace", o(ns_oid(cat, &tb.name))),
                     ("relowner", o(ROLE_OID)),
                     ("relam", o(AM_HEAP)),
                     ("relfilenode", o(tb.oid)),
@@ -987,7 +974,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     push(vec![
                         ("oid", o(ix.oid)),
                         ("relname", t(&ix.name)),
-                        ("relnamespace", o(NS_PUBLIC)),
+                        ("relnamespace", o(ns_oid(cat, &tb.name))),
                         ("relowner", o(ROLE_OID)),
                         ("relam", o(AM_BTREE)),
                         ("relfilenode", o(ix.oid)),
@@ -1002,8 +989,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             for s in cat.sequences.values() {
                 push(vec![
                     ("oid", o(s.oid)),
-                    ("relname", t(&s.name)),
-                    ("relnamespace", o(NS_PUBLIC)),
+                    ("relname", t(names::bare(&s.name))),
+                    ("relnamespace", o(ns_oid(cat, &s.name))),
                     ("relowner", o(ROLE_OID)),
                     ("relpersistence", t("p")),
                     ("relkind", t("S")),
@@ -1015,8 +1002,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             for v in cat.views.values() {
                 push(vec![
                     ("oid", o(v.oid)),
-                    ("relname", t(&v.name)),
-                    ("relnamespace", o(NS_PUBLIC)),
+                    ("relname", t(names::bare(&v.name))),
+                    ("relnamespace", o(ns_oid(cat, &v.name))),
                     ("relowner", o(ROLE_OID)),
                     ("relam", o(0)),
                     ("reltuples", Datum::Float4(-1.0)),
@@ -1186,7 +1173,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         push(vec![
                             ("oid", o(coid)),
                             ("conname", t(&ix.name)),
-                            ("connamespace", o(NS_PUBLIC)),
+                            ("connamespace", o(ns_oid(cat, &tb.name))),
                             ("contype", t(kind.to_string())),
                             ("conenforced", b(true)),
                             ("convalidated", b(true)),
@@ -1205,7 +1192,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     push(vec![
                         ("oid", o(check_oid(tb, k))),
                         ("conname", t(&c.name)),
-                        ("connamespace", o(NS_PUBLIC)),
+                        ("connamespace", o(ns_oid(cat, &tb.name))),
                         ("contype", t("c")),
                         ("conenforced", b(c.enforced)),
                         ("convalidated", b(!c.not_valid)),
@@ -1224,7 +1211,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     push(vec![
                         ("oid", o(fkey_oid(tb, k))),
                         ("conname", t(&f.name)),
-                        ("connamespace", o(NS_PUBLIC)),
+                        ("connamespace", o(ns_oid(cat, &tb.name))),
                         ("contype", t("f")),
                         ("condeferrable", b(f.deferrable)),
                         ("condeferred", b(f.deferred)),
@@ -1253,7 +1240,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     push(vec![
                         ("oid", o(not_null_oid(tb, k + 1))),
                         ("conname", t(not_null_name(tb, c))),
-                        ("connamespace", o(NS_PUBLIC)),
+                        ("connamespace", o(ns_oid(cat, &tb.name))),
                         ("contype", t("n")),
                         ("conenforced", b(true)),
                         ("convalidated", b(true)),
@@ -1299,10 +1286,12 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             let mut d = |objoid: u32, classoid: u32, sub: i64, text: &str| {
                 push(vec![("objoid", o(objoid)), ("classoid", o(classoid)), ("objsubid", i4(sub)), ("description", t(text))]);
             };
-            match &cat.schema_comment {
-                None => d(NS_PUBLIC, 2615, 0, "standard public schema"),
-                Some(Some(c)) => d(NS_PUBLIC, 2615, 0, c),
-                Some(None) => {}
+            for s in cat.schemas.values() {
+                match &s.comment {
+                    None if s.oid == NS_PUBLIC => d(NS_PUBLIC, 2615, 0, "standard public schema"),
+                    Some(Some(c)) => d(s.oid, 2615, 0, c),
+                    _ => {}
+                }
             }
             for tb in cat.tables.values() {
                 use crate::catalog::CommentTarget as T;
@@ -1403,15 +1392,15 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
             // relations are in their schema
             for tb in cat.tables.values() {
-                dep(1259, tb.oid, 2615, NS_PUBLIC, 0, "n");
+                dep(1259, tb.oid, 2615, ns_oid(cat, &tb.name), 0, "n");
             }
             for s in cat.sequences.values() {
-                dep(1259, s.oid, 2615, NS_PUBLIC, 0, "n");
+                dep(1259, s.oid, 2615, ns_oid(cat, &s.name), 0, "n");
             }
             // a view: in its schema; its _RETURN rule belongs to it and
             // depends on the columns (or whole relations) its query uses
             for v in cat.views.values() {
-                dep(1259, v.oid, 2615, NS_PUBLIC, 0, "n");
+                dep(1259, v.oid, 2615, ns_oid(cat, &v.name), 0, "n");
                 let r = rule_oid(v.oid);
                 dep(2618, r, 1259, v.oid, 0, "i");
                 let mut rels = std::collections::BTreeSet::new();
@@ -1435,7 +1424,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             // functions: in their schema, with the row type they return and
             // what a SQL-standard body uses
             for f in cat.functions.values() {
-                dep(1255, f.oid, 2615, NS_PUBLIC, 0, "n");
+                dep(1255, f.oid, 2615, ns_oid(cat, &f.name), 0, "n");
                 if let Some(oid) = f.ret.rel.as_ref().and_then(|r| cat.tables.get(r).map(|t| t.oid).or_else(|| cat.views.get(r).map(|v| v.oid))) {
                     dep(1255, f.oid, 1259, oid, 0, "n");
                 }
@@ -1642,7 +1631,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         }
         (PC, "pg_tables") => {
             for tb in cat.tables.values() {
-                push(vec![("schemaname", t("public")), ("tablename", t(&tb.name)), ("tableowner", t(&user)), ("tablespace", Datum::Null), ("hasindexes", b(!table_indexes(tb).is_empty())), ("hastriggers", b(has_triggers(cat, tb.oid, Some(tb))))]);
+                push(vec![("schemaname", t(names::schema_of(&tb.name))), ("tablename", t(names::bare(&tb.name))), ("tableowner", t(&user)), ("tablespace", Datum::Null), ("hasindexes", b(!table_indexes(tb).is_empty())), ("hastriggers", b(has_triggers(cat, tb.oid, Some(tb))))]);
             }
             for d in RELS.iter().filter(|d| d.kind == 'r') {
                 push(vec![("schemaname", t(d.schema)), ("tablename", t(d.name)), ("tableowner", t(&user)), ("tablespace", Datum::Null)]);
@@ -1655,6 +1644,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 let mut r = vec![("database", o(DATABASE_OID)), ("pid", i4(l.pid as i64)), ("mode", t(l.mode.name())), ("granted", b(l.granted)), ("fastpath", b(false))];
                 r.extend(["page", "tuple", "virtualxid", "transactionid", "virtualtransaction", "waitstart"].map(|c| (c, Datum::Null)));
                 match l.target {
+                    LockTarget::Table(s) if cat.schemas.values().any(|x| x.oid == s) => r.extend([("locktype", t("object")), ("relation", Datum::Null), ("classid", o(2615)), ("objid", o(s)), ("objsubid", i2(0))]),
                     LockTarget::Table(rel) => r.extend([("locktype", t("relation")), ("relation", o(rel)), ("classid", Datum::Null), ("objid", Datum::Null), ("objsubid", Datum::Null)]),
                     LockTarget::NewIndex(_) => continue,
                     LockTarget::Advisory(class, id, sub) => r.extend([("relation", Datum::Null), ("locktype", t("advisory")), ("classid", o(class)), ("objid", o(id)), ("objsubid", i2(sub as i64))]),
@@ -1664,7 +1654,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         }
         (PC, "pg_views") => {
             for v in cat.views.values() {
-                push(vec![("schemaname", t("public")), ("viewname", t(&v.name)), ("viewowner", t(&user)), ("definition", t(crate::viewdef::viewdef(cat, sess, v, false)))]);
+                push(vec![("schemaname", t(names::schema_of(&v.name))), ("viewname", t(names::bare(&v.name))), ("viewowner", t(&user)), ("definition", t(crate::viewdef::viewdef(cat, sess, v, false)))]);
             }
         }
         (PC, "pg_rewrite") => {
@@ -1686,8 +1676,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 let instead = |op| crate::trigger::of(cat, v.oid).iter().any(|g| g.tgtype() & 64 != 0 && g.on(op));
                 push(vec![
                     ("table_catalog", t(&db)),
-                    ("table_schema", t("public")),
-                    ("table_name", t(&v.name)),
+                    ("table_schema", t(names::schema_of(&v.name))),
+                    ("table_name", t(names::bare(&v.name))),
                     ("view_definition", t(crate::viewdef::viewdef(cat, sess, v, false))),
                     ("check_option", t(v.check_option.as_ref().map(|c| c.to_uppercase()).unwrap_or_else(|| "NONE".into()))),
                     ("is_updatable", yn(crate::rewrite::updatable_events(cat, sess, v.oid, false, None) & 20 == 20)),
@@ -1701,7 +1691,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         (PC, "pg_indexes") => {
             for tb in cat.tables.values() {
                 for ix in table_indexes(tb) {
-                    push(vec![("schemaname", t("public")), ("tablename", t(&tb.name)), ("indexname", t(&ix.name)), ("tablespace", Datum::Null), ("indexdef", t(index_def(tb, &ix)))]);
+                    push(vec![("schemaname", t(names::schema_of(&tb.name))), ("tablename", t(names::bare(&tb.name))), ("indexname", t(&ix.name)), ("tablespace", Datum::Null), ("indexdef", t(index_def(tb, &ix)))]);
                 }
             }
         }
@@ -1715,8 +1705,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     _ => Datum::Null,
                 };
                 push(vec![
-                    ("schemaname", t("public")),
-                    ("sequencename", t(&s.name)),
+                    ("schemaname", t(names::schema_of(&s.name))),
+                    ("sequencename", t(names::bare(&s.name))),
                     ("sequenceowner", t(&user)),
                     ("data_type", Datum::Reg(ty, Some(Arc::from(format_type(ty, None))))),
                     ("start_value", Datum::Int8(p.start)),
@@ -1730,7 +1720,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
         }
         (IS, "schemata") => {
-            for (_, n) in namespaces() {
+            for (_, n) in namespaces(cat) {
                 push(vec![("catalog_name", t(&db)), ("schema_name", t(n)), ("schema_owner", t(&user))]);
             }
         }
@@ -1738,8 +1728,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             for tb in cat.tables.values() {
                 push(vec![
                     ("table_catalog", t(&db)),
-                    ("table_schema", t("public")),
-                    ("table_name", t(&tb.name)),
+                    ("table_schema", t(names::schema_of(&tb.name))),
+                    ("table_name", t(names::bare(&tb.name))),
                     ("table_type", t("BASE TABLE")),
                     ("self_referencing_column_name", Datum::Null),
                     ("user_defined_type_catalog", Datum::Null),
@@ -1752,8 +1742,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             for v in cat.views.values() {
                 push(vec![
                     ("table_catalog", t(&db)),
-                    ("table_schema", t("public")),
-                    ("table_name", t(&v.name)),
+                    ("table_schema", t(names::schema_of(&v.name))),
+                    ("table_name", t(names::bare(&v.name))),
                     ("table_type", t("VIEW")),
                     ("self_referencing_column_name", Datum::Null),
                     ("user_defined_type_catalog", Datum::Null),
@@ -1781,7 +1771,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         (IS, "columns") => {
             for tb in cat.tables.values() {
                 for (i, c) in tb.columns.iter().enumerate() {
-                    let mut r = info_column(&db, "public", &tb.name, i + 1, &c.name, &c.ty, !c.not_null, default_expr_in(tb, i + 1, false, public_visible(sess)));
+                    let mut r = info_column(&db, names::schema_of(&tb.name), names::bare(&tb.name), i + 1, &c.name, &c.ty, !c.not_null, default_expr_in(tb, i + 1, false, true));
                     if let (Some(kind), Some(sq)) = (c.identity, &c.seq) {
                         let p = &sq.params;
                         for (k, v) in r.iter_mut() {
@@ -1802,7 +1792,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
             for v in cat.views.values() {
                 for (i, (n, ty)) in v.columns.iter().enumerate() {
-                    let mut r = info_column(&db, "public", &v.name, i + 1, n, ty, true, view_default_expr(v, i + 1, false, public_visible(sess)));
+                    let mut r = info_column(&db, names::schema_of(&v.name), names::bare(&v.name), i + 1, n, ty, true, view_default_expr(v, i + 1, false, true));
                     for (k, val) in r.iter_mut() {
                         if *k == "is_updatable" {
                             *val = yn(crate::rewrite::column_is_updatable(cat, sess, v.oid, i as i64 + 1, false));
@@ -1823,11 +1813,11 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     if ix.constraint.is_some() {
                         push(vec![
                             ("constraint_catalog", t(&db)),
-                            ("constraint_schema", t("public")),
+                            ("constraint_schema", t(names::schema_of(&tb.name))),
                             ("constraint_name", t(&ix.name)),
                             ("table_catalog", t(&db)),
-                            ("table_schema", t("public")),
-                            ("table_name", t(&tb.name)),
+                            ("table_schema", t(names::schema_of(&tb.name))),
+                            ("table_name", t(names::bare(&tb.name))),
                             ("constraint_type", t(if ix.primary { "PRIMARY KEY" } else { "UNIQUE" })),
                             ("is_deferrable", yn(false)),
                             ("initially_deferred", yn(false)),
@@ -1839,11 +1829,11 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 for c in &tb.checks {
                     push(vec![
                         ("constraint_catalog", t(&db)),
-                        ("constraint_schema", t("public")),
+                        ("constraint_schema", t(names::schema_of(&tb.name))),
                         ("constraint_name", t(&c.name)),
                         ("table_catalog", t(&db)),
-                        ("table_schema", t("public")),
-                        ("table_name", t(&tb.name)),
+                        ("table_schema", t(names::schema_of(&tb.name))),
+                        ("table_name", t(names::bare(&tb.name))),
                         ("constraint_type", t("CHECK")),
                         ("is_deferrable", yn(false)),
                         ("initially_deferred", yn(false)),
@@ -1854,11 +1844,11 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 for f in &tb.fkeys {
                     push(vec![
                         ("constraint_catalog", t(&db)),
-                        ("constraint_schema", t("public")),
+                        ("constraint_schema", t(names::schema_of(&tb.name))),
                         ("constraint_name", t(&f.name)),
                         ("table_catalog", t(&db)),
-                        ("table_schema", t("public")),
-                        ("table_name", t(&tb.name)),
+                        ("table_schema", t(names::schema_of(&tb.name))),
+                        ("table_name", t(names::bare(&tb.name))),
                         ("constraint_type", t("FOREIGN KEY")),
                         ("is_deferrable", yn(f.deferrable)),
                         ("initially_deferred", yn(f.deferred)),
@@ -1871,11 +1861,11 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     if c.not_null {
                         push(vec![
                             ("constraint_catalog", t(&db)),
-                            ("constraint_schema", t("public")),
+                            ("constraint_schema", t(names::schema_of(&tb.name))),
                             ("constraint_name", t(not_null_name(tb, c))),
                             ("table_catalog", t(&db)),
-                            ("table_schema", t("public")),
-                            ("table_name", t(&tb.name)),
+                            ("table_schema", t(names::schema_of(&tb.name))),
+                            ("table_name", t(names::bare(&tb.name))),
                             ("constraint_type", t("CHECK")),
                             ("is_deferrable", yn(false)),
                             ("initially_deferred", yn(false)),
@@ -1891,7 +1881,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 for c in &tb.checks {
                     push(vec![
                         ("constraint_catalog", t(&db)),
-                        ("constraint_schema", t("public")),
+                        ("constraint_schema", t(names::schema_of(&tb.name))),
                         ("constraint_name", t(&c.name)),
                         ("check_clause", t(check_expr_sql(tb, &c.expr, false))),
                     ]);
@@ -1899,7 +1889,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 for c in tb.columns.iter().filter(|c| c.not_null) {
                     push(vec![
                         ("constraint_catalog", t(&db)),
-                        ("constraint_schema", t("public")),
+                        ("constraint_schema", t(names::schema_of(&tb.name))),
                         ("constraint_name", t(not_null_name(tb, c))),
                         ("check_clause", t(format!("{} IS NOT NULL", c.name))),
                     ]);
@@ -1916,10 +1906,10 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     let rule = |a: ast::FkAction| t(a.sql());
                     push(vec![
                         ("constraint_catalog", t(&db)),
-                        ("constraint_schema", t("public")),
+                        ("constraint_schema", t(names::schema_of(&tb.name))),
                         ("constraint_name", t(&f.name)),
                         ("unique_constraint_catalog", t(&db)),
-                        ("unique_constraint_schema", t("public")),
+                        ("unique_constraint_schema", t(names::schema_of(&f.ref_table))),
                         ("unique_constraint_name", uname.map(t).unwrap_or(Datum::Null)),
                         ("match_option", t(if f.match_full { "FULL" } else { "NONE" })),
                         ("update_rule", rule(f.on_update)),
@@ -1933,11 +1923,11 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 let mut add = |table: &str, col: &str, con: &str| {
                     push(vec![
                         ("table_catalog", t(&db)),
-                        ("table_schema", t("public")),
-                        ("table_name", t(table)),
+                        ("table_schema", t(names::schema_of(table))),
+                        ("table_name", t(names::bare(table))),
                         ("column_name", t(col)),
                         ("constraint_catalog", t(&db)),
-                        ("constraint_schema", t("public")),
+                        ("constraint_schema", t(names::schema_of(&tb.name))),
                         ("constraint_name", t(con)),
                     ]);
                 };
@@ -1979,11 +1969,11 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     for (k, c) in f.columns.iter().enumerate() {
                         push(vec![
                             ("constraint_catalog", t(&db)),
-                            ("constraint_schema", t("public")),
+                            ("constraint_schema", t(names::schema_of(&tb.name))),
                             ("constraint_name", t(&f.name)),
                             ("table_catalog", t(&db)),
-                            ("table_schema", t("public")),
-                            ("table_name", t(&tb.name)),
+                            ("table_schema", t(names::schema_of(&tb.name))),
+                            ("table_name", t(names::bare(&tb.name))),
                             ("column_name", t(&tb.columns[*c].name)),
                             ("ordinal_position", i4(k as i64 + 1)),
                             ("position_in_unique_constraint", upos.get(k).copied().flatten().map(i4).unwrap_or(Datum::Null)),
@@ -1995,11 +1985,11 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         for (k, c) in ix.columns.iter().enumerate() {
                             push(vec![
                                 ("constraint_catalog", t(&db)),
-                                ("constraint_schema", t("public")),
+                                ("constraint_schema", t(names::schema_of(&tb.name))),
                                 ("constraint_name", t(&ix.name)),
                                 ("table_catalog", t(&db)),
-                                ("table_schema", t("public")),
-                                ("table_name", t(&tb.name)),
+                                ("table_schema", t(names::schema_of(&tb.name))),
+                                ("table_name", t(names::bare(&tb.name))),
                                 ("column_name", t(&tb.columns[*c].name)),
                                 ("ordinal_position", i4(k as i64 + 1)),
                                 ("position_in_unique_constraint", Datum::Null),
@@ -2019,8 +2009,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 };
                 push(vec![
                     ("sequence_catalog", t(&db)),
-                    ("sequence_schema", t("public")),
-                    ("sequence_name", t(&s.name)),
+                    ("sequence_schema", t(names::schema_of(&s.name))),
+                    ("sequence_name", t(names::bare(&s.name))),
                     ("data_type", t(crate::sequence::type_name(&p.ty))),
                     ("numeric_precision", i4(bits)),
                     ("numeric_precision_radix", i4(2)),
@@ -2042,8 +2032,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 let defaults: Vec<String> = f.params.iter().filter_map(|p| p.default.as_ref().map(|d| d.to_sql())).collect();
                 push(vec![
                     ("oid", o(f.oid)),
-                    ("proname", t(&f.name)),
-                    ("pronamespace", o(NS_PUBLIC)),
+                    ("proname", t(names::bare(&f.name))),
+                    ("pronamespace", o(ns_oid(cat, &f.name))),
                     ("proowner", o(ROLE_OID)),
                     ("prolang", o(f.lang.oid())),
                     ("procost", Datum::Float4(f.cost as f32)),
@@ -2130,12 +2120,12 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         let name = |n: Option<&str>| n.map_or(Datum::Null, |n| t(n));
                         push(vec![
                             ("trigger_catalog", t(&db)),
-                            ("trigger_schema", t("public")),
+                            ("trigger_schema", t(names::schema_of(table))),
                             ("trigger_name", t(&g.def.name)),
                             ("event_manipulation", t(op.name())),
                             ("event_object_catalog", t(&db)),
-                            ("event_object_schema", t("public")),
-                            ("event_object_table", t(table)),
+                            ("event_object_schema", t(names::schema_of(table))),
+                            ("event_object_table", t(names::bare(table))),
                             ("action_order", i4(order)),
                             ("action_condition", def.find(" WHEN (").filter(|_| g.def.when.is_some()).map_or(Datum::Null, |w| t(&def[w + 7..run - 2]))),
                             ("action_statement", t(&def[run..])),
@@ -2161,11 +2151,11 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 for c in &g.def.columns {
                     push(vec![
                         ("trigger_catalog", t(&db)),
-                        ("trigger_schema", t("public")),
+                        ("trigger_schema", t(names::schema_of(table))),
                         ("trigger_name", t(&g.def.name)),
                         ("event_object_catalog", t(&db)),
-                        ("event_object_schema", t("public")),
-                        ("event_object_table", t(table)),
+                        ("event_object_schema", t(names::schema_of(table))),
+                        ("event_object_table", t(names::bare(table))),
                         ("event_object_column", t(c)),
                     ]);
                 }
@@ -2269,7 +2259,7 @@ fn info_column(db: &str, schema: &str, table: &str, pos: usize, name: &str, ty: 
         ("identity_cycle", yn(false)),
         ("is_generated", t("NEVER")),
         ("generation_expression", null.clone()),
-        ("is_updatable", yn(schema == "public")),
+        ("is_updatable", yn(schema != PC && schema != IS)),
     ]
 }
 
@@ -2286,6 +2276,7 @@ pub enum CatFunc {
     GetUserById,
     TableIsVisible,
     TypeIsVisible,
+    FunctionIsVisible,
     FormatType,
     GetExpr,
     GetIndexDef,
@@ -2379,12 +2370,17 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
         F::ColumnIsUpdatable => b(crate::rewrite::column_is_updatable(cat, sess, oid_arg(0), args[1].as_i64().unwrap_or(0), args.get(2) == Some(&Datum::Bool(true)))),
         F::TableIsVisible => {
             let o = oid_arg(0);
-            match relation_names(cat).into_iter().find(|r| r.0 == o) {
-                Some((_, _, ns)) => b(ns == NS_PUBLIC || ns == NS_PG_CATALOG),
-                None => Datum::Null,
-            }
+            names::enter(cat, sess);
+            relation_key(cat, o).map_or(Datum::Null, |k| b(names::visible(&k)))
         }
         F::TypeIsVisible => b(true),
+        F::FunctionIsVisible => {
+            names::enter(cat, sess);
+            match cat.functions.get(&oid_arg(0)) {
+                Some(f) => b(names::function_visible(&f.name, &f.input_types())),
+                None => crate::pgcat::proc_row(oid_arg(0)).map_or(Datum::Null, |_| b(true)),
+            }
+        }
         F::FormatType => {
             if args[0].is_null() {
                 return Ok(Datum::Null);
@@ -2399,8 +2395,8 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             let txt = args[0].to_text().unwrap_or_default();
             match parse_adbin_ref(&txt) {
                 Some((rel, att)) => match cat.tables.values().find(|tb| tb.oid == rel).filter(|tb| att >= 1 && att <= tb.columns.len()) {
-                    Some(tb) => default_expr_in(tb, att, flag(2), public_visible(sess)).map(t).unwrap_or(Datum::Null),
-                    None => cat.views.values().find(|v| v.oid == rel).and_then(|v| view_default_expr(v, att, flag(2), public_visible(sess))).map(t).unwrap_or(Datum::Null),
+                    Some(tb) => default_expr_in(tb, att, flag(2), true).map(t).unwrap_or(Datum::Null),
+                    None => cat.views.values().find(|v| v.oid == rel).and_then(|v| view_default_expr(v, att, flag(2), true)).map(t).unwrap_or(Datum::Null),
                 },
                 None if flag(2) => t(strip_outer_parens(&txt)),
                 None => t(txt),
@@ -2427,11 +2423,11 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
         F::GetViewDef { by_name } => {
             let v = if by_name {
                 let n = args[0].to_text().unwrap_or_default();
-                let n = n.strip_prefix("public.").unwrap_or(&n).to_string();
-                let n = if n.starts_with('"') && n.ends_with('"') && n.len() > 1 { n[1..n.len() - 1].replace("\"\"", "\"") } else { n.to_lowercase() };
+                let n = names::find(cat, &names::enter(cat, sess), &names::from_text(&n)?);
                 match cat.views.get(&n) {
                     Some(v) => Some(v),
-                    None => return pg_err!(code::UNDEFINED_TABLE, "relation \"{n}\" does not exist"),
+                    None if names::relation_there(cat, &n) => None,
+                    None => return Err(cat.missing(&n)),
                 }
             } else {
                 cat.views.values().find(|v| v.oid == oid_arg(0))
@@ -2451,7 +2447,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             let pretty = args.get(1).is_some_and(|d| *d == Datum::Bool(true));
             match cat.views.values().find(|v| rule_oid(v.oid) == oid_arg(0)) {
                 Some(v) => {
-                    let rel = if pretty && public_visible(sess) { quote_ident(&v.name) } else { format!("public.{}", quote_ident(&v.name)) };
+                    let rel = rel_name(&v.name, pretty);
                     let body = crate::viewdef::viewdef(cat, sess, v, pretty);
                     t(format!("CREATE RULE \"_RETURN\" AS\n    ON SELECT TO {rel} DO INSTEAD {body}"))
                 }
@@ -2465,7 +2461,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                 t(check_def(tb, &tb.checks[k], pretty))
             }
             None if let Some((tb, k)) = cat.tables.values().find_map(|tb| (0..tb.fkeys.len()).find(|k| fkey_oid(tb, *k) == oid_arg(0)).map(|k| (tb, k))) => {
-                t(fkey_def(tb, &tb.fkeys[k], public_visible(sess)))
+                t(fkey_def(tb, &tb.fkeys[k], true))
             }
             None if let Some((tb, k)) = cat.tables.values().find_map(|tb| {
                 tb.columns.iter().enumerate().find(|(k, c)| c.not_null && not_null_oid(tb, k + 1) == oid_arg(0)).map(|(k, _)| (tb, k))
@@ -2477,17 +2473,16 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
         },
         F::GetSerialSequence => {
             let tname = args[0].to_text().unwrap_or_default();
-            let tname = tname.strip_prefix("public.").unwrap_or(&tname);
-            let tname = ident_from_text(tname);
+            let tname = names::find(cat, &names::enter(cat, sess), &names::from_text(&tname)?);
             let cname = args[1].to_text().unwrap_or_default();
-            let tb = cat.tables.get(&tname).ok_or_else(|| PgError::new(code::UNDEFINED_TABLE, format!("relation \"{tname}\" does not exist")))?;
+            let tb = cat.tables.get(&tname).ok_or_else(|| cat.missing(&tname))?;
             let c = tb
                 .columns
                 .iter()
                 .find(|c| c.name == cname)
                 .ok_or_else(|| PgError::new(code::UNDEFINED_COLUMN, format!("column \"{cname}\" of relation \"{tname}\" does not exist")))?;
             match &c.seq {
-                Some(s) => t(format!("public.{}", quote_ident(&s.name))),
+                Some(s) => t(names::full(&s.name)),
                 None => Datum::Null,
             }
         }
@@ -2554,12 +2549,11 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
         }
         F::CurrentSchemas => {
             // fetch_search_path(): pg_catalog first when implicit
-            let path = search_path(sess);
-            let mut v = vec![];
-            if flag(0) && !path.iter().any(|p| p == "pg_catalog") {
-                v.push(t("pg_catalog"));
+            let path = names::enter(cat, sess);
+            let mut v: Vec<Datum> = path.schemas.iter().map(t).collect();
+            if flag(0) || path.explicit_system {
+                v.insert(path.system, t("pg_catalog"));
             }
-            v.extend(path.iter().map(t));
             ArrayVal::new(v, &DataType::Name)
         }
         F::ArrayToString => {
@@ -2998,7 +2992,7 @@ mod tests {
         assert_eq!(reg_in(&cat, &sess, RegKind::Type, "\"char\"").unwrap(), 18);
         assert!(reg_in(&cat, &sess, RegKind::Class, "nosuch").is_err());
         assert_eq!(reg_name(&cat, &sess, RegKind::Type, 1043).unwrap(), "character varying");
-        let tables = lookup("information_schema.tables").unwrap().oid;
+        let tables = lookup(&names::key("information_schema", "tables")).unwrap().oid;
         assert_eq!(reg_name(&cat, &sess, RegKind::Class, tables).unwrap(), "information_schema.tables");
     }
 }
