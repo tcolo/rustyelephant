@@ -20,6 +20,9 @@ use crate::exec::{ExecCtx, RowSource, eval, exec_query};
 use crate::pg_err;
 use crate::plan::{BExpr, OutputColumn};
 use crate::optimizer::{self, Settings};
+use crate::ast::TriggerTiming;
+use crate::ri::{Batch, Event, RiCtx, after_statement};
+use crate::trigger::{Changed, Firing, Op};
 use crate::storage::{self, CATALOG_TREE, CTID_SEQ, KeyRange, Options, Storage, Txn, WAIT_SQLSTATE, Write, WriteMode};
 use crate::types::{DataType, Datum, compare_datums};
 use std::cmp::Ordering;
@@ -84,6 +87,7 @@ impl Database {
         let mut cat = Catalog::new();
         let mut cache = self.table_cache.lock().unwrap_or_else(|e| e.into_inner());
         let mut index_rows = Vec::new();
+        let mut triggers: Vec<crate::trigger::Trigger> = Vec::new();
         // functions first: other definitions call them
         for (_, r) in &rows {
             let (Some(Datum::Int8(oid)), Some(Datum::Text(sql)), Some(Datum::Text(kind))) = (r.get(1), r.get(2), r.get(3)) else { continue };
@@ -136,6 +140,17 @@ impl Database {
                         cat.broken.insert(name.clone(), crate::catalog::BrokenRel { view: true, oid, why: e.message, indexes: vec![] });
                     }
                 }
+                continue;
+            }
+            if kind == "trigger" {
+                match crate::trigger::Trigger::load(&r) {
+                    Some(t) => triggers.push(t),
+                    None => eprintln!("catalog: the definition of a trigger (oid {oid}) cannot be read; stored as: {sql}"),
+                }
+                continue;
+            }
+            if kind == "keys" {
+                cat.keys_off.insert(oid, crate::trigger::load_keys(sql));
                 continue;
             }
             if kind == "schema" {
@@ -214,6 +229,15 @@ impl Database {
             t.indexes.push(Index { name, oid, columns, unique: ci.unique, constraint: kind == "constraint" });
         }
         cat.add_owned_sequences();
+        triggers.sort_by(|a, b| (a.rel, &a.def.name).cmp(&(b.rel, &b.def.name)));
+        for list in triggers.chunk_by(|a, b| a.rel == b.rel) {
+            if list.iter().any(|t| t.def.timing == crate::ast::TriggerTiming::InsteadOf)
+                && let Some(v) = cat.views.values_mut().find(|v| v.oid == list[0].rel)
+            {
+                v.target = Some(Arc::new(crate::trigger::view_table(v)));
+            }
+            cat.triggers.insert(list[0].rel, Arc::new(list.to_vec()));
+        }
         Ok((cat, procs))
     }
 }
@@ -426,6 +450,16 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
     let ps = planner_settings(&info.settings);
     let part = Part { storage, cat, info, params, param_types, ps: &ps };
     Some((|| {
+        let (what, names): (&str, &[String]) = match stmt {
+            Statement::AlterTable(a) => ("ALTER TABLE", std::slice::from_ref(&a.table)),
+            Statement::CreateIndex(c) => ("CREATE INDEX", std::slice::from_ref(&c.table)),
+            Statement::DropTable { names, .. } => ("DROP TABLE", names),
+            Statement::Truncate { names, .. } => ("TRUNCATE", names),
+            _ => ("", &[]),
+        };
+        for t in names.iter().filter_map(|n| cat.tables.get(n)) {
+            crate::trigger::check_not_in_use(t.oid, &t.name, what, ri, cat)?;
+        }
         match stmt {
             Statement::CreateTable(c) => create_table(storage, txn, cat, info, c),
             Statement::CreateTableAs { name, if_not_exists, columns, query, with_data, select_into } => {
@@ -452,7 +486,7 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
                     }
                     let ty = match &c.ty {
                         DataType::Unknown => "text".to_string(),
-                        DataType::Void => return pg_err!("42P16", "column \"{cname}\" has pseudo-type void"),
+                        t @ (DataType::Void | DataType::Record) => return pg_err!("42P16", "column \"{cname}\" has pseudo-type {}", t.name()),
                         DataType::Char(0) => "bpchar".to_string(),
                         t => t.name(),
                     };
@@ -479,6 +513,10 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
             Statement::CreateFunction(c) => crate::functions::create(storage, txn, cat, info, c),
             Statement::AlterFunction { kind, name, action } => crate::functions::alter(storage, txn, cat, info, *kind, name, action),
             Statement::DropFunction { kind, names, if_exists, cascade } => crate::functions::drop(storage, txn, cat, info, *kind, names, *if_exists, *cascade),
+            Statement::CreateTrigger(s) => crate::trigger::create(storage, txn, cat, info, s),
+            Statement::DropTrigger { name, table, if_exists } => crate::trigger::drop(storage, txn, cat, name, table, *if_exists),
+            Statement::RenameTrigger { name, table, to } => crate::trigger::rename(storage, txn, cat, name, table, to),
+            Statement::Comment { on: crate::ast::CommentOn::Trigger(name, table), text } => crate::trigger::comment(storage, txn, cat, name, table, text.as_deref().filter(|t| !t.is_empty())),
             Statement::Comment { on: crate::ast::CommentOn::Function(kind, name), text } => crate::functions::comment(storage, txn, cat, *kind, name, text.clone().filter(|t| !t.is_empty())),
             Statement::CreateView(c) => crate::views::create_view(storage, txn, cat, info, c),
             Statement::DropView { names, if_exists, cascade } => {
@@ -579,6 +617,7 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
                     let Some(t) = cat.tables.get(n) else { continue };
                     if storage.write(txn, CATALOG_TREE, vec![Datum::Text(n.clone())], WriteMode::Delete, None)? == Write::Done {
                         storage.drop_tree(txn, t.oid);
+                        crate::trigger::relation_dropped(storage, txn, cat, t.oid)?;
                         for i in &t.indexes {
                             storage.write(txn, CATALOG_TREE, vec![Datum::Text(i.name.clone())], WriteMode::Delete, None)?;
                             storage.drop_tree(txn, i.oid);
@@ -617,6 +656,10 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
                     }
                     k += 1;
                 }
+                let firing: Vec<Firing> = names.iter().filter_map(|n| Firing::new(storage, txn, cat, info, &cat.tables[n], &[])).map(Firing::after).collect();
+                for f in &firing {
+                    f.statement(TriggerTiming::Before, Op::Truncate, &Changed::default())?;
+                }
                 for n in &names {
                     let t = &cat.tables[n];
                     if *restart_identity {
@@ -626,6 +669,9 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
                         storage.write(txn, t.oid, key.clone(), WriteMode::Delete, None)?;
                         remove_index_entries(storage, txn, t, &key, &row, None)?;
                     }
+                }
+                for f in &firing {
+                    f.statement(TriggerTiming::After, Op::Truncate, &Changed::default())?;
                 }
                 let mut r = ExecResult::command("TRUNCATE TABLE");
                 r.notices = notices;
@@ -646,6 +692,9 @@ pub(crate) fn defines(stmt: &Statement) -> bool {
             | Statement::CreateFunction(_)
             | Statement::AlterFunction { .. }
             | Statement::DropFunction { .. }
+            | Statement::CreateTrigger(_)
+            | Statement::DropTrigger { .. }
+            | Statement::RenameTrigger { .. }
             | Statement::Comment { .. }
             | Statement::CreateView(_)
             | Statement::DropView { .. }
@@ -741,6 +790,9 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
         Statement::Comment { .. } => "COMMENT",
         Statement::CreateView(_) => "CREATE VIEW",
         Statement::DropView { .. } => "DROP VIEW",
+        Statement::CreateTrigger(_) => "CREATE TRIGGER",
+        Statement::DropTrigger { .. } => "DROP TRIGGER",
+        Statement::RenameTrigger { .. } => "ALTER TRIGGER",
         Statement::CreateFunction(c) if c.procedure => "CREATE PROCEDURE",
         Statement::CreateFunction(_) => "CREATE FUNCTION",
         Statement::AlterFunction { kind, .. } => match kind {
@@ -779,6 +831,8 @@ pub struct Session {
     prepared: HashMap<String, (Statement, Vec<DataType>)>,
     /// open cursors (DECLARE), with their rows materialized
     cursors: Arc<Mutex<Cursors>>,
+    /// what deferred triggers had to say at the end of the transaction
+    late_notices: Vec<(&'static str, String)>,
 }
 
 /// A cursor: its query's result, read with FETCH / MOVE
@@ -1020,8 +1074,8 @@ impl Session {
         let mut settings = default_settings();
         settings.insert("timezone".into(), tz.name().to_string());
         let cursors: Arc<Mutex<Cursors>> = Default::default();
-        let info = SessionInfo { user: user.to_string(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default(), seq: Some(Arc::new(crate::sequence::SeqSession::new(db.clone()))), pid: 0, set_config: Default::default(), txn_snapshot: None, fn_args: None, calls: Default::default(), cursors: cursors.clone(), portals: Default::default() };
-        Session { db, interrupt: Default::default(), txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, pending_copy: None, copy_buf: Vec::new(), copy_too_large: false, prepared: HashMap::new(), cursors }
+        let info = SessionInfo { user: user.to_string(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default(), seq: Some(Arc::new(crate::sequence::SeqSession::new(db.clone()))), pid: 0, set_config: Default::default(), txn_snapshot: None, fn_args: None, calls: Default::default(), cursors: cursors.clone(), portals: Default::default(), transitions: Default::default() };
+        Session { db, late_notices: vec![], interrupt: Default::default(), txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, pending_copy: None, copy_buf: Vec::new(), copy_too_large: false, prepared: HashMap::new(), cursors }
     }
 
     /// Date/time context for this session (time zone, transaction start).
@@ -1124,6 +1178,11 @@ impl Session {
         if self.txn.is_none() {
             self.txn = Some(self.new_txn(true));
         }
+    }
+
+    /// The messages of deferred triggers, for the client
+    pub fn take_notices(&mut self) -> Vec<(&'static str, String)> {
+        std::mem::take(&mut self.late_notices)
     }
 
     /// The client's Sync: end the pipeline's implicit block.
@@ -1441,7 +1500,7 @@ impl Session {
                         return Err(e);
                     }
                     storage.commit(t.txn)?;
-                    ExecResult::command("COMMIT")
+                    ExecResult { notices: self.take_notices(), ..ExecResult::command("COMMIT") }
                 };
                 if *chain {
                     // a new transaction starts at once, still in a block
@@ -1621,9 +1680,17 @@ impl Session {
                 return result;
             }
             let result = match result {
-                Ok(v) => match self.run_deferred(&mut state) {
-                    Ok(()) => Ok(v),
-                    Err(e) => Err(e),
+                Ok(mut v) => match self.run_deferred(&mut state) {
+                    Ok(()) => {
+                        v.notices.append(&mut self.take_notices());
+                        Ok(v)
+                    }
+                    Err(mut e) => {
+                        if !v.notices.is_empty() {
+                            e.extra().notices.splice(0..0, v.notices);
+                        }
+                        Err(e)
+                    }
                 },
                 e => e,
             };
@@ -1695,16 +1762,54 @@ impl Session {
         }
         let storage = &self.db.storage;
         let each_statement = !t.modes.isolation.one_snapshot();
-        let pend = std::mem::take(&mut self.ri.deferred);
         let mut attempts = 0;
+        let mark = storage.mark(&t.txn);
+        let queue = self.ri.deferred.clone();
         loop {
             // the triggers' queries see the latest state
             Self::fresh_snapshot(storage, t);
-            let cat = self.db.catalog(&t.txn, &self.info)?;
-            match crate::ri::evaluate(storage, &t.txn, &cat, &pend) {
-                Err(e) if e.sqlstate == WAIT_SQLSTATE => storage.wait(&t.txn)?,
-                Err(e) if each_statement && e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 1000 => attempts += 1,
-                r => return r,
+            let mut pend = queue.clone();
+            let mut notices = vec![];
+            let mut run = || -> PgResult<()> {
+                // triggers may defer more
+                while !pend.is_empty() {
+                    let calls = Arc::new(crate::functions::Calls { read_only: t.modes.read_only, ri: Mutex::new(self.ri.nested()), ..Default::default() });
+                    let info = SessionInfo { calls: calls.clone(), ..self.info.clone() };
+                    let cat = self.db.catalog(&t.txn, &info)?;
+                    storage.begin_statement(&t.txn);
+                    let r = crate::ri::evaluate(storage, &t.txn, &cat, &info, &pend);
+                    storage.show_changes(&t.txn);
+                    notices.append(&mut calls.notices.lock().unwrap_or_else(|e| e.into_inner()));
+                    r?;
+                    pend = std::mem::take(&mut calls.ri.lock().unwrap_or_else(|e| e.into_inner()).deferred);
+                }
+                Ok(())
+            };
+            match run() {
+                Err(e) if e.sqlstate == WAIT_SQLSTATE => {
+                    storage.rollback_to(&t.txn, mark)?;
+                    storage.wait(&t.txn)?;
+                }
+                Err(e) if each_statement && e.sqlstate == code::SERIALIZATION_FAILURE && !e.is_raised() && attempts < 1000 => {
+                    storage.rollback_to(&t.txn, mark)?;
+                    attempts += 1;
+                }
+                r => {
+                    notices.retain(|n| client_wants(&self.info.settings, n.0));
+                    self.ri.deferred.clear();
+                    return match r {
+                        Err(mut e) => {
+                            if !notices.is_empty() {
+                                e.extra().notices = notices;
+                            }
+                            Err(e)
+                        }
+                        Ok(()) => {
+                            self.late_notices.append(&mut notices);
+                            Ok(())
+                        }
+                    };
+                }
             }
         }
     }
@@ -1919,39 +2024,50 @@ impl Session {
                 // WarnNoTransactionBlock()
                 let warn = self.autocommit_stmt;
                 // AfterTriggerSetState()
-                match names {
-                    None => {
-                        self.ri.all = Some(*deferred);
-                        self.ri.named.clear();
-                    }
-                    Some(ns) => {
-                        for n in ns {
-                            let fk = cat.tables.values().flat_map(|t| t.fkeys.iter()).find(|f| &f.name == n);
-                            match fk {
-                                Some(f) if f.deferrable => {
-                                    self.ri.named.insert(n.clone(), *deferred);
+                let done = (|| {
+                    match names {
+                        None => {
+                            self.ri.all = Some(*deferred);
+                            self.ri.named.clear();
+                        }
+                        Some(ns) => {
+                            for n in ns {
+                                let fk = cat.tables.values().flat_map(|t| t.fkeys.iter()).find(|f| &f.name == n);
+                                let trigger = cat.triggers.values().flat_map(|l| l.iter()).find(|t| t.def.constraint && t.def.name == *n);
+                                match fk.map(|f| f.deferrable).or(trigger.map(|t| t.def.deferrable)) {
+                                    Some(true) => {
+                                        self.ri.named.insert(n.clone(), *deferred);
+                                    }
+                                    Some(false) => return pg_err!(code::WRONG_OBJECT_TYPE, "constraint \"{n}\" is not deferrable"),
+                                    None if schema_constraint_names(&cat).contains(n) => {
+                                        return pg_err!(code::WRONG_OBJECT_TYPE, "constraint \"{n}\" is not deferrable");
+                                    }
+                                    None => return pg_err!(code::UNDEFINED_OBJECT, "constraint \"{n}\" does not exist"),
                                 }
-                                Some(_) => return pg_err!(code::WRONG_OBJECT_TYPE, "constraint \"{n}\" is not deferrable"),
-                                None if schema_constraint_names(&cat).contains(n) => {
-                                    return pg_err!(code::WRONG_OBJECT_TYPE, "constraint \"{n}\" is not deferrable");
-                                }
-                                None => return pg_err!(code::UNDEFINED_OBJECT, "constraint \"{n}\" does not exist"),
                             }
                         }
                     }
-                }
-                if !*deferred {
-                    let queue = self.ri.deferred.clone();
-                    let now = self.ri.take_immediate(&cat);
-                    if let Err(e) = crate::ri::evaluate(storage, txn, &cat, &now) {
-                        // still queued if this has to wait and run again
-                        self.ri.deferred = queue;
-                        return Err(e);
+                    if !*deferred {
+                        let queue = self.ri.deferred.clone();
+                        let now = self.ri.take_immediate(&cat);
+                        if let Err(e) = crate::ri::evaluate(storage, txn, &cat, &info, &now) {
+                            // still queued if this has to wait and run again
+                            self.ri.deferred = queue;
+                            return Err(e);
+                        }
                     }
+                    Ok(())
+                })();
+                if let Err(mut e) = done {
+                    if warn && client_wants(&self.info.settings, "WARNING") && e.sqlstate != WAIT_SQLSTATE {
+                        e.extra().notices.insert(0, ("WARNING", "SET CONSTRAINTS can only be used in transaction blocks".into()));
+                    }
+                    return Err(e);
                 }
                 let r = ExecResult::command("SET CONSTRAINTS");
                 Ok(if warn { r.with_warning("SET CONSTRAINTS can only be used in transaction blocks") } else { r })
             }
+            Statement::Reset { name: Some(name) } if ["session_authorization", "role"].contains(&name.to_lowercase().as_str()) => Ok(ExecResult::command("RESET")),
             Statement::Reset { name } => {
                 let names: Vec<String> = match name {
                     Some(n) => vec![n.to_lowercase()],
@@ -1977,6 +2093,13 @@ impl Session {
                     self.settings.insert(name.into(), value.into());
                 }
                 self.info.settings = Arc::new(self.settings.clone());
+                Ok(ExecResult::command("SET"))
+            }
+            // there is one user, who can only become who they are
+            Statement::Set { name, value } if ["session_authorization", "role"].contains(&name.to_lowercase().as_str()) => {
+                if *value != info.user && value != "default" && !(value == "none" && name.eq_ignore_ascii_case("role")) {
+                    return pg_err!(code::INVALID_PARAMETER_VALUE, "role \"{value}\" does not exist");
+                }
                 Ok(ExecResult::command("SET"))
             }
             Statement::Set { name, value } if value.eq_ignore_ascii_case("default") => {
@@ -2255,7 +2378,7 @@ fn add_table_constraint(
 }
 
 /// A column rename inside a stored CHECK expression
-fn rename_column_refs(e: &mut Expr, from: &str, to: &str) {
+pub(crate) fn rename_column_refs(e: &mut Expr, from: &str, to: &str) {
     fn walk(e: &mut Expr, from: &str, to: &str) {
         if let Expr::ColumnRef(parts, _) = e {
             if let Some(last) = parts.last_mut()
@@ -2728,6 +2851,9 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
         }
         _ => return pg_err!(code::FEATURE_NOT_SUPPORTED, "EXPLAIN of this statement is not implemented yet"),
     };
+    if modify.as_ref().is_some_and(|m| cat.views.contains_key(&m.table)) {
+        return pg_err!(code::FEATURE_NOT_SUPPORTED, "EXPLAIN of a statement that INSTEAD OF triggers run is not implemented yet");
+    }
     if let (Some(m), Some(c)) = (&mut modify, &planned_conflict) {
         m.conflict = Some(crate::explain::Conflict {
             resolution: c.resolution(),
@@ -3153,8 +3279,15 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
     let update_set = conflict_items(&rel, i, &mut items)?;
     let target = crate::rewrite::resolve(cat, info, rel, Command::Insert, &mut items)?;
     let t = target.table;
+    if target.instead && i.on_conflict.as_ref().is_some_and(|c| c.action != crate::ast::ConflictAction::Nothing || c.infer.is_some()) {
+        return pg_err!(code::FEATURE_NOT_SUPPORTED, "this form of ON CONFLICT is not implemented yet for a view with INSTEAD OF triggers");
+    }
     let set_column: Vec<usize> = update_set.iter().enumerate().map(|(k, _)| items[given + k].column).collect();
     check_overriding(t, &mut items, i.overriding)?;
+    let fire = Firing::new(storage, txn, cat, info, t, &set_column);
+    let updates = i.on_conflict.as_ref().is_some_and(|c| c.action == crate::ast::ConflictAction::Update);
+    let hidden = before_statement(storage, txn, cat, info, &fire, if updates { &[Op::Insert, Op::Update] } else { &[Op::Insert] }, param_types, &i.with, || Statement::Insert(i.clone()))?;
+    let by_row = fire.as_ref().filter(|f| f.by_row(Op::Insert));
 
     // Build the source rows as (target index -> value or DEFAULT)
     let source: Vec<Vec<Option<Datum>>> = match &i.source {
@@ -3219,7 +3352,7 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
         None => None,
     };
     let checks = crate::ri::compile_checks(cat, info, t)?;
-    let mut decider = conflict.as_ref().map(|c| crate::conflict::Decider::new(storage, cat, info, params, &target, c, &checks));
+    let mut decider = conflict.as_ref().map(|c| crate::conflict::Decider::new(storage, cat, info, params, &target, c, &checks, fire.as_ref()));
     if let (Some(d), Some(w)) = (&mut decider, &i.with) {
         let source = Statement::Insert(InsertStmt { on_conflict: None, returning: Default::default(), ..i.clone() });
         let read = crate::parse_cte::body_references(&source);
@@ -3229,12 +3362,27 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
     for vals in source {
         let check_src = TxnRows { storage, txn, catalog: cat };
         let check_ctx = ExecCtx::new(cat, &check_src, params, info);
-        let row = new_row(cat, info, t, &items, vals, &checks, &check_ctx)?;
+        let mut row = fill_row(cat, info, t, &items, vals, &check_ctx)?;
+        if let Some(f) = fire.as_ref().filter(|_| target.instead) {
+            new_rows.extend(f.row(TriggerTiming::InsteadOf, Op::Insert, None, Some(&row))?);
+            continue;
+        }
+        if let Some(f) = by_row {
+            match f.row(TriggerTiming::Before, Op::Insert, None, Some(&row))? {
+                Some(r) => row = r,
+                None => continue,
+            }
+        }
+        check_not_null(t, &row)?;
+        crate::ri::check_row(t, &checks, &row, &check_ctx)?;
         if let Some(d) = &mut decider {
             d.row(txn, row)?;
             continue;
         }
         target.check_new_row(&row, &check_ctx)?;
+        if by_row.is_some() {
+            write_insert(storage, txn, t, std::slice::from_ref(&row))?;
+        }
         new_rows.push(row);
     }
     let actions = decider.map(|d| d.actions).unwrap_or_default();
@@ -3242,14 +3390,87 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
         new_rows = actions.iter().map(|a| a.row().clone()).collect();
         let returned = returning_result(storage, txn, cat, info, &rel, &target, i.alias.as_deref(), &i.returning, &new_rows, &|k| actions[k].old_new(), params, param_types, c.action != crate::ast::ConflictAction::Nothing, &i.with, &[]);
         let events = write_actions(storage, txn, t, c, actions)?;
-        crate::ri::after_statement(&mut crate::ri::RiCtx::new(storage, txn, cat, info, ri), t, events)?;
+        let ops = if updates { vec![Op::Update, Op::Insert] } else { vec![Op::Insert] };
+        after_statement(&mut RiCtx::new(storage, txn, cat, info, ri), t, Batch { table: t.name.clone(), events, ops, updated: set_column })?;
+        storage.hide_as_before(txn, hidden);
         return Ok(ExecResult { tag: format!("INSERT 0 {}", new_rows.len()), ..returned? });
     }
     let returned = returning_result(storage, txn, cat, info, &rel, &target, i.alias.as_deref(), &i.returning, &new_rows, &|k| (None, Some(&new_rows[k])), params, param_types, false, &i.with, &[]);
-    write_insert(storage, txn, t, &new_rows)?;
+    if by_row.is_none() && !target.instead {
+        write_insert(storage, txn, t, &new_rows)?;
+    }
     let n = new_rows.len();
-    crate::ri::after_statement(&mut crate::ri::RiCtx::new(storage, txn, cat, info, ri), t, new_rows.iter().map(|r| crate::ri::Event::Insert(r.clone())).collect())?;
+    let events = if target.instead { vec![] } else { new_rows.into_iter().map(Event::Insert).collect() };
+    after_statement(&mut RiCtx::new(storage, txn, cat, info, ri), t, Batch { table: t.name.clone(), events, ops: vec![Op::Insert], updated: vec![] })?;
+    storage.hide_as_before(txn, hidden);
     Ok(ExecResult { tag: format!("INSERT 0 {n}"), ..returned? })
+}
+
+/// fireBSTriggers(), if the table has triggers: before anything of the
+/// statement runs, so its errors in analysis come first. What it writes from
+/// here on it does not see; the result is for Storage::hide_as_before()
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn before_statement(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, fire: &Option<Firing>, ops: &[Op], param_types: &[Option<DataType>], with: &Option<WithClause>, stmt: impl FnOnce() -> Statement) -> PgResult<u64> {
+    let Some(f) = fire else { return Ok(storage.hidden(txn)) };
+    if with.is_none() {
+        describe_statement(&mut Binder::new(cat, info, param_types), &stmt())?;
+    }
+    let hidden = storage.hide_from_here(txn);
+    for op in ops {
+        f.statement(TriggerTiming::Before, *op, &Changed::default())?;
+    }
+    Ok(hidden)
+}
+
+/// Write updates (tree key, old row, new row) that pass `check`, after
+/// their BEFORE ROW triggers
+pub(crate) fn update_rows(storage: &Storage, txn: &Txn, t: &Table, fire: Option<&Firing>, changes: Vec<(Vec<Datum>, Row, Row)>, check: &dyn Fn(&Row) -> PgResult<()>, written: &mut Vec<bool>) -> PgResult<Vec<(Row, Row)>> {
+    let Some(f) = fire.filter(|f| f.by_row(Op::Update)) else {
+        changes.iter().try_for_each(|c| check(&c.2))?;
+        return write_update(storage, txn, t, &changes, written);
+    };
+    let mut done = vec![];
+    for (key, old, new) in changes {
+        // GetTupleForTrigger()
+        not_modified_by_call(storage, txn, t, &key, "updated")?;
+        match f.row(TriggerTiming::Before, Op::Update, Some(&old), Some(&new))? {
+            Some(new) => {
+                check(&new)?;
+                done.extend(write_update(storage, txn, t, &[(key, old, new)], written)?);
+            }
+            None => written.push(false),
+        }
+    }
+    Ok(done)
+}
+
+/// Delete rows, after their BEFORE ROW triggers
+pub(crate) fn delete_rows(storage: &Storage, txn: &Txn, t: &Table, fire: Option<&Firing>, targets: Vec<(Vec<Datum>, Row)>, written: &mut Vec<bool>) -> PgResult<Vec<Row>> {
+    let Some(f) = fire.filter(|f| f.by_row(Op::Delete)) else { return write_delete(storage, txn, t, targets, written) };
+    let mut done = vec![];
+    for (key, old) in targets {
+        not_modified_by_call(storage, txn, t, &key, "updated")?;
+        match f.row(TriggerTiming::Before, Op::Delete, Some(&old), None)? {
+            Some(_) => done.extend(write_delete(storage, txn, t, vec![(key, old)], written)?),
+            None => written.push(false),
+        }
+    }
+    Ok(done)
+}
+
+/// The rows of a view, for its INSTEAD OF triggers
+fn view_rows(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, target: &mut Target) -> PgResult<()> {
+    if !target.instead {
+        return Ok(());
+    }
+    let from = FromItem::Table { name: target.table.name.clone(), alias: None, col_aliases: vec![], loc: crate::ast::Loc::NONE };
+    let s = SelectStmt { targets: vec![SelectItem::Star(None, (crate::ast::Loc::NONE, crate::ast::Loc::NONE))], from: vec![from], ..Default::default() };
+    let mut b = Binder::plain(cat, info);
+    let q = optimizer::optimize_query(b.bind_select(&s)?, cat, &planner_settings(&info.settings));
+    let src = TxnRows { storage, txn, catalog: cat };
+    let rows = exec_query(&q, &ExecCtx::new(cat, &src, &[], info), None)?;
+    target.rows = Some(rows.into_iter().enumerate().map(|(i, r)| (vec![Datum::Int8(i as i64)], r)).collect());
+    Ok(())
 }
 
 /// rewriteTargetListIU(): GENERATED ALWAYS columns
@@ -3270,8 +3491,8 @@ pub(crate) fn check_overriding(t: &Table, items: &mut Vec<InsertItem>, overridin
 }
 
 /// A row to insert: what is given for its columns, and the defaults of the
-/// others. It has passed the table's NOT NULL and CHECK constraints
-pub(crate) fn new_row(cat: &Catalog, info: &SessionInfo, t: &Table, items: &[InsertItem], mut vals: Vec<Option<Datum>>, checks: &[(String, BExpr)], ctx: &ExecCtx) -> PgResult<Row> {
+/// others
+pub(crate) fn fill_row(cat: &Catalog, info: &SessionInfo, t: &Table, items: &[InsertItem], mut vals: Vec<Option<Datum>>, ctx: &ExecCtx) -> PgResult<Row> {
     let mut row: Row = vec![Datum::Null; t.columns.len()];
     let mut provided = vec![false; t.columns.len()];
     for x in items {
@@ -3293,8 +3514,6 @@ pub(crate) fn new_row(cat: &Catalog, info: &SessionInfo, t: &Table, items: &[Ins
             }
         }
     }
-    check_not_null(t, &row)?;
-    crate::ri::check_row(t, checks, &row, ctx)?;
     Ok(row)
 }
 
@@ -3323,7 +3542,7 @@ fn conflict_items(rel: &TargetRel, i: &InsertStmt, items: &mut Vec<InsertItem>) 
 }
 
 /// What ON CONFLICT decided, in order
-fn write_actions(storage: &Storage, txn: &Txn, t: &Table, c: &crate::conflict::Conflict, actions: Vec<crate::conflict::Action>) -> PgResult<Vec<crate::ri::Event>> {
+fn write_actions(storage: &Storage, txn: &Txn, t: &Table, c: &crate::conflict::Conflict, actions: Vec<crate::conflict::Action>) -> PgResult<Vec<Event>> {
     use crate::conflict::Action;
     let mut events = Vec::new();
     for a in actions {
@@ -3331,7 +3550,7 @@ fn write_actions(storage: &Storage, txn: &Txn, t: &Table, c: &crate::conflict::C
             Action::Select(_) => {}
             Action::Update { key, old, new } => {
                 let done = write_update(storage, txn, t, &[(key, old, new)], &mut Vec::new())?;
-                events.extend(done.into_iter().map(|(o, n)| crate::ri::Event::Update(o, n)));
+                events.extend(done.into_iter().map(|(o, n)| Event::Update(o, n)));
             }
             Action::Insert(row) => {
                 check_secondary_unique(storage, txn, t, &BTreeSet::new(), std::slice::from_ref(&row))?;
@@ -3343,7 +3562,7 @@ fn write_actions(storage: &Storage, txn: &Txn, t: &Table, c: &crate::conflict::C
                 for i in &t.indexes {
                     add_index_entries(storage, txn, t, &key, &row, Some(&[i])).map_err(|e| c.late(e, &i.name))?;
                 }
-                events.push(crate::ri::Event::Insert(row));
+                events.push(Event::Insert(row));
             }
         }
     }
@@ -3410,6 +3629,12 @@ pub(crate) fn keyed_scan(cat: &Catalog, target: &Target, name: String) -> (crate
     let mut cols: Vec<(String, DataType)> = crate::conflict::columns(t);
     let mut own = None;
     let mut table = t.name.clone();
+    if let Some(rows) = &target.rows {
+        cols.push(("ctid".into(), DataType::Int8));
+        let rel = crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols };
+        let rows = rows.iter().map(|(k, r)| r.iter().chain(k).cloned().collect()).collect();
+        return (crate::plan::Plan::Values { rows, rel: rel.into() }, 1, None);
+    }
     if key > 0 {
         table.insert(0, KEYED);
         cols.push(("ctid".into(), DataType::Int8));
@@ -3445,7 +3670,7 @@ fn find_rows(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, re
     // a row that another part of the statement (a WITH query) has changed
     // stays as that left it (TM_SelfModified)
     // (one that a function has changed is an error when it is written)
-    let changed = |key: &[Datum]| Ok::<_, PgError>(storage.hidden_change(txn, target.table.oid, key)?.is_some() && !storage.called_change(txn, target.table.oid, key)?);
+    let changed = |key: &[Datum]| Ok::<_, PgError>(!target.instead && storage.hidden_change(txn, target.table.oid, key)?.is_some() && !storage.called_change(txn, target.table.oid, key)?);
     if from.is_empty() {
         let mut rows = Vec::new();
         for (k, r) in matching_rows(storage, txn, cat, info, rel, target, alias, w, params, &mut b, ps)? {
@@ -3506,14 +3731,18 @@ fn matching_rows(
     ps: &Settings,
 ) -> PgResult<Vec<(Vec<Datum>, Row)>> {
     let t = target.table;
-    let Some(q) = target_qual(b, rel, target, alias, w)? else { return storage.scan(txn, t.oid) };
+    let all = || match &target.rows {
+        Some(r) => Ok(r.clone()),
+        None => storage.scan(txn, t.oid),
+    };
+    let Some(q) = target_qual(b, rel, target, alias, w)? else { return all() };
     let q = optimizer::scan_qual(q, cat, ps);
     let src = TxnRows { storage, txn, catalog: cat };
     let ctx = ExecCtx::new(cat, &src, params, info);
     // UPDATE/DELETE ... WHERE <indexed columns>: visit only the matching key ranges
     let choice = if ps.index_scans { optimizer::best_index(t, &q, 0) } else { None };
     let rows = match choice {
-        None => storage.scan(txn, t.oid)?,
+        None => all()?,
         Some(ch) => {
             let mut seen = BTreeSet::new();
             let mut out = Vec::new();
@@ -3544,9 +3773,14 @@ fn update(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, u: &U
     let rel = TargetRel::open(cat, &u.table).map_err(|e| crate::analyze::errpos(e, u.table_loc.get()))?;
     let mut items = update_items(&rel, u)?;
     let set: Vec<usize> = items.iter().map(|x| x.column).collect();
-    let target = crate::rewrite::resolve(cat, info, rel, Command::Update, &mut items)?;
+    let mut target = crate::rewrite::resolve(cat, info, rel, Command::Update, &mut items)?;
     let table_column = |ci: usize| items[set.iter().position(|&x| x == ci).expect("listed above")].column;
     let t = target.table;
+    let updated: Vec<usize> = items.iter().map(|x| x.column).collect();
+    let fire = Firing::new(storage, txn, cat, info, t, &updated);
+    let hidden = before_statement(storage, txn, cat, info, &fire, &[Op::Update], param_types, &u.with, || Statement::Update(u.clone()))?;
+    view_rows(storage, txn, cat, info, &mut target)?;
+    let by_row = fire.as_ref().filter(|f| target.instead || f.by_row(Op::Update));
     let found = find_rows(storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.with, &u.from, &u.where_clause, params, param_types, ps)?;
     let targets = &found.rows;
     let mut b = dml_binder(cat, info, param_types, &u.with)?;
@@ -3583,10 +3817,36 @@ fn update(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, u: &U
                 SetTo::Default => eval_default(&src, cat, t, *ci, info)?,
             };
         }
-        check_not_null(t, &row)?;
+        if by_row.is_none() {
+            check_not_null(t, &row)?;
+        }
         changes.push((key.clone(), row));
     }
     let checks = crate::ri::compile_checks(cat, info, t)?;
+    if let Some(f) = by_row {
+        // each row is written before the triggers of the next one
+        let check = |row: &Row| {
+            check_not_null(t, row)?;
+            crate::ri::check_row(t, &checks, row, &ctx)?;
+            target.check_new_row(row, &ctx)
+        };
+        let mut done: Vec<(usize, Row, Row)> = vec![];
+        for (n, (key, new)) in changes.into_iter().enumerate() {
+            let old = &targets[n].1;
+            if target.instead {
+                done.extend(f.row(TriggerTiming::InsteadOf, Op::Update, Some(old), Some(&new))?.map(|r| (n, old.clone(), r)));
+            } else {
+                done.extend(update_rows(storage, txn, t, Some(f), vec![(key, old.clone(), new)], &check, &mut vec![])?.into_iter().map(|(o, r)| (n, o, r)));
+            }
+        }
+        let new_rows: Vec<Row> = if u.returning.is_empty() { vec![] } else { done.iter().map(|(n, _, r)| found.joined(*n, r.clone())).collect() };
+        let returned = returning_result(storage, txn, cat, info, &rel, &target, u.alias.as_deref(), &u.returning, &new_rows, &|k| (Some(&done[k].1), Some(&done[k].2)), params, param_types, false, &u.with, &u.from);
+        let n = done.len();
+        let events = if target.instead { vec![] } else { done.into_iter().map(|(_, o, r)| Event::Update(o, r)).collect() };
+        after_statement(&mut RiCtx::new(storage, txn, cat, info, ri), t, Batch { table: t.name.clone(), events, ops: vec![Op::Update], updated })?;
+        storage.hide_as_before(txn, hidden);
+        return Ok(ExecResult { tag: format!("UPDATE {n}"), ..returned? });
+    }
     for (_, row) in &changes {
         crate::ri::check_row(t, &checks, row, &ctx)?;
         target.check_new_row(row, &ctx)?;
@@ -3597,7 +3857,8 @@ fn update(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, u: &U
     let mut written = Vec::new();
     let pairs = write_update(storage, txn, t, &triples, &mut written)?;
     let n = pairs.len();
-    crate::ri::after_statement(&mut crate::ri::RiCtx::new(storage, txn, cat, info, ri), t, pairs.into_iter().map(|(o, n)| crate::ri::Event::Update(o, n)).collect())?;
+    after_statement(&mut RiCtx::new(storage, txn, cat, info, ri), t, Batch { table: t.name.clone(), events: pairs.into_iter().map(|(o, n)| Event::Update(o, n)).collect(), ops: vec![Op::Update], updated })?;
+    storage.hide_as_before(txn, hidden);
     returned_rows(returned?, &written, format!("UPDATE {n}"))
 }
 
@@ -3755,10 +4016,11 @@ fn io_message(e: &std::io::Error) -> String {
 /// errors name the line (CopyFromErrorCallback)
 fn copy_from(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, st: &CopyStmt, data: &[u8], ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
     let name = st.table.as_ref().unwrap();
-    if cat.views.contains_key(name) {
-        return Err(copy_to_view(name));
-    }
-    let t = cat.tables.get(name).ok_or_else(|| cat.missing(name))?;
+    let view = cat.views.get(name).map(|v| v.target.clone().filter(|_| crate::trigger::of(cat, v.oid).iter().any(|t| t.def.timing == TriggerTiming::InsteadOf && t.def.insert)).ok_or_else(|| copy_to_view(name))).transpose()?;
+    let t = match &view {
+        Some(t) => t,
+        None => cat.tables.get(name).ok_or_else(|| cat.missing(name))?,
+    };
     let o = crate::copy::process_options(&st.options, true)?;
     let cols = crate::copy::attnums(t, &st.columns)?;
     let mut notices = Vec::new();
@@ -3772,7 +4034,13 @@ fn copy_from(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, st
     // fills in is volatile; index (unique) errors of buffered rows come
     // when the buffer is flushed, and name only the line number
     let volatile_defaults = (0..t.columns.len()).any(|c| !cols.contains(&c) && default_is_volatile(&t.columns[c]));
-    let multi = !volatile_defaults;
+    let fire = Firing::new(storage, txn, cat, info, t, &[]);
+    let by_row = fire.as_ref().filter(|f| view.is_some() || f.by_row(Op::Insert));
+    let multi = !volatile_defaults && by_row.is_none();
+    let hidden = storage.hide_from_here(txn);
+    if let Some(f) = &fire {
+        f.statement(TriggerTiming::Before, Op::Insert, &Changed::default())?;
+    }
     let mut inserted: Vec<Row> = Vec::new();
     let mut buffer: Vec<(u64, Row)> = Vec::new();
     let mut buffered_bytes = 0usize;
@@ -3820,6 +4088,16 @@ fn copy_from(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, st
                     && !crate::copy::where_passes(w, &row, &ctx)? {
                         return Ok(None);
                     }
+                if let Some(f) = by_row {
+                    let timing = if view.is_some() { TriggerTiming::InsteadOf } else { TriggerTiming::Before };
+                    match f.row(timing, Op::Insert, None, Some(&row))? {
+                        Some(r) => row = r,
+                        None => return Ok(None),
+                    }
+                    if view.is_some() {
+                        return Ok(Some(row));
+                    }
+                }
                 check_not_null(t, &row)?;
                 crate::ri::check_row(t, &checks, &row, &ctx)?;
             }
@@ -3853,7 +4131,9 @@ fn copy_from(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, st
     }
     flush(storage, txn, &mut buffer, &mut inserted)?;
     let n = inserted.len();
-    crate::ri::after_statement(&mut crate::ri::RiCtx::new(storage, txn, cat, info, ri), t, inserted.into_iter().map(crate::ri::Event::Insert).collect())?;
+    let events = if view.is_some() { vec![] } else { inserted.into_iter().map(Event::Insert).collect() };
+    after_statement(&mut RiCtx::new(storage, txn, cat, info, ri), t, Batch { table: t.name.clone(), events, ops: vec![Op::Insert], updated: vec![] })?;
+    storage.hide_as_before(txn, hidden);
     let mut r = ExecResult::command(format!("COPY {n}"));
     r.notices = notices;
     Ok(r)
@@ -3880,15 +4160,31 @@ pub(crate) fn write_delete(storage: &Storage, txn: &Txn, t: &Table, targets: Vec
 fn delete(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, d: &DeleteStmt, params: &[Datum], param_types: &[Option<DataType>], ps: &Settings, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
     // setTargetTable(): at the relation
     let rel = TargetRel::open(cat, &d.table).map_err(|e| crate::analyze::errpos(e, d.table_loc.get()))?;
-    let target = crate::rewrite::resolve(cat, info, rel, Command::Delete, &mut vec![])?;
+    let mut target = crate::rewrite::resolve(cat, info, rel, Command::Delete, &mut vec![])?;
     let t = target.table;
+    let fire = Firing::new(storage, txn, cat, info, t, &[]);
+    let hidden = before_statement(storage, txn, cat, info, &fire, &[Op::Delete], param_types, &d.with, || Statement::Delete(d.clone()))?;
+    view_rows(storage, txn, cat, info, &mut target)?;
     let found = find_rows(storage, txn, cat, info, &rel, &target, d.alias.as_deref(), &d.with, &d.using, &d.where_clause, params, param_types, ps)?;
     let old_rows: Vec<Row> = if d.returning.is_empty() { vec![] } else { found.rows.iter().enumerate().map(|(i, (_, r))| found.joined(i, r.clone())).collect() };
     let returned = returning_result(storage, txn, cat, info, &rel, &target, d.alias.as_deref(), &d.returning, &old_rows, &|k| (Some(&found.rows[k].1), None), params, param_types, false, &d.with, &d.using);
     let mut written = Vec::new();
-    let deleted = write_delete(storage, txn, t, found.rows, &mut written)?;
+    let deleted = match &fire {
+        Some(f) if target.instead => {
+            let mut done = vec![];
+            for (_, old) in found.rows {
+                let kept = f.row(TriggerTiming::InsteadOf, Op::Delete, Some(&old), None)?;
+                written.push(kept.is_some());
+                done.extend(kept);
+            }
+            done
+        }
+        f => delete_rows(storage, txn, t, f.as_ref(), found.rows, &mut written)?,
+    };
     let n = deleted.len();
-    crate::ri::after_statement(&mut crate::ri::RiCtx::new(storage, txn, cat, info, ri), t, deleted.iter().map(|r| crate::ri::Event::Delete(r.clone())).collect())?;
+    let events = if target.instead { vec![] } else { deleted.into_iter().map(Event::Delete).collect() };
+    after_statement(&mut RiCtx::new(storage, txn, cat, info, ri), t, Batch { table: t.name.clone(), events, ops: vec![Op::Delete], updated: vec![] })?;
+    storage.hide_as_before(txn, hidden);
     returned_rows(returned?, &written, format!("DELETE {n}"))
 }
 
@@ -4080,6 +4376,20 @@ fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
             return crate::sequence::alter_table_on_sequence(storage, txn, cat, s, &a.actions);
         }
         if let Some(v) = cat.views.get(&a.table) {
+            if let Some(AlterAction::EnableTrigger { which, state }) = a.actions.first() {
+                let state = match state {
+                    'D' => "DISABLE",
+                    'R' => "ENABLE REPLICA",
+                    'A' => "ENABLE ALWAYS",
+                    _ => "ENABLE",
+                };
+                let which = match which {
+                    crate::ast::TriggerSet::All => " ALL",
+                    crate::ast::TriggerSet::User => " USER",
+                    crate::ast::TriggerSet::Named(_) => "",
+                };
+                return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("ALTER action {state} TRIGGER{which} cannot be performed on relation \"{}\"", a.table)).with_detail("This operation is not supported for views."));
+            }
             return crate::views::alter_view(storage, txn, cat, info, v, &a.actions, a.view);
         }
         if a.if_exists {
@@ -4227,8 +4537,19 @@ fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
                     }
                     notices.push(("NOTICE", cascade_notice(&all.iter().map(|v| format!("view {v}")).collect::<Vec<_>>())));
                     for v in &all {
-                        storage.write(txn, CATALOG_TREE, vec![Datum::Text(v.clone())], WriteMode::Delete, None)?;
+                        crate::views::drop_row(storage, txn, cat, v)?;
                     }
+                }
+                let triggers = crate::trigger::using_column(cat, old.oid, name);
+                if !triggers.is_empty() {
+                    let names: Vec<String> = triggers.iter().map(|t| crate::trigger::describe(cat, t)).collect();
+                    if !*cascade {
+                        return Err(PgError::new("2BP01", format!("cannot drop column {name} of table {} because other objects depend on it", t.name))
+                            .with_detail(names.iter().map(|n| format!("{n} depends on column {name} of table {}", t.name)).collect::<Vec<_>>().join("\n"))
+                            .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
+                    }
+                    notices.push(("NOTICE", cascade_notice(&names)));
+                    crate::trigger::drop_all(storage, txn, &triggers)?;
                 }
                 // foreign keys that reference the column depend on it
                 let deps: Vec<(String, String)> = cat
@@ -4327,6 +4648,10 @@ fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
                     return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot alter type of a column used by a view or rule")
                         .with_detail(format!("rule _RETURN on view {v} depends on column \"{column}\".")));
                 }
+                if let Some(g) = crate::trigger::using_column(cat, old.oid, column).first() {
+                    return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot alter type of a column used in a trigger definition")
+                        .with_detail(format!("{} depends on column \"{column}\".", crate::trigger::describe(cat, g))));
+                }
                 let to = type_name.resolve()?;
                 let from = t.columns[i].ty.clone();
                 let e = match (&src[i], using) {
@@ -4419,6 +4744,7 @@ fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
                     return pg_err!(code::FEATURE_NOT_SUPPORTED, "renaming a column that a view uses is not implemented yet");
                 }
                 freeze_seq_names(&mut t);
+                crate::trigger::rename_column(storage, txn, cat, old.oid, from, to)?;
                 t.columns[i].name = to.clone();
                 t.rename_comment(crate::catalog::CommentTarget::Column(from.clone()), crate::catalog::CommentTarget::Column(to.clone()));
                 // CHECK expressions and foreign keys name the column
@@ -4459,6 +4785,7 @@ fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
                 }
             }
             AlterAction::OwnerTo { role } => check_role(info, role)?,
+            AlterAction::EnableTrigger { which, state } => crate::trigger::enable(storage, txn, cat, old.oid, &t.name, which, *state)?,
             AlterAction::AddIdentity { column, always, options } => {
                 let i = col_of(&t, column)?;
                 crate::sequence::add_identity(cat, &mut t, i, *always, options)?;
@@ -4491,6 +4818,9 @@ fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
     }
     let new_fkeys: Vec<_> = t.fkeys.iter().filter(|f| !old.fkeys.iter().any(|o| o.name == f.name)).cloned().collect();
     lock_referenced(storage, txn, cat, &old.name, &new_fkeys)?;
+    for f in &new_fkeys {
+        crate::trigger::key_added(storage, txn, cat, old.oid, &f.name)?;
+    }
 
     if retype {
         for c in &t.checks {
@@ -4688,7 +5018,7 @@ fn comment_on(storage: &Storage, txn: &Txn, cat: &Catalog, on: &crate::ast::Comm
         return Ok(ExecResult::command("COMMENT"));
     }
     let (t, target) = match on {
-        O::View(_) | O::Function(..) => unreachable!(),
+        O::View(_) | O::Function(..) | O::Trigger(..) => unreachable!(),
         O::Table(n) => (table(n)?, T::Table),
         O::Column(n, c) => {
             let t = table(n)?;
@@ -5024,9 +5354,13 @@ impl Part<'_> {
         let events = ri.collect.take().unwrap_or_default();
         self.storage.show_changes(txn);
         let r = r?;
-        for (name, events) in events {
-            let t = lookup(self.cat, &name)?;
-            crate::ri::after_statement(&mut crate::ri::RiCtx::new(self.storage, txn, self.cat, self.info, ri), t, events)?;
+        for b in events {
+            let view = self.cat.views.get(&b.table).and_then(|v| v.target.clone());
+            let t = match &view {
+                Some(t) => t,
+                None => lookup(self.cat, &b.table)?,
+            };
+            after_statement(&mut RiCtx::new(self.storage, txn, self.cat, self.info, ri), t, b)?;
         }
         Ok(r)
     }

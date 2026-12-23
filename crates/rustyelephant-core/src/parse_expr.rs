@@ -33,6 +33,10 @@ const INT4OID: u32 = 23;
 pub trait ParseState {
     /// transformColumnRef(): a Var (or the error PostgreSQL reports)
     fn column_ref(&mut self, parts: &[String]) -> PgResult<Node>;
+    /// name.* where the name is a variable: its fields
+    fn star(&mut self, _parts: &[String]) -> PgResult<Option<Vec<Node>>> {
+        Ok(None)
+    }
     /// transformParamRef(): $n (1-based)
     fn param_ref(&mut self, n: usize) -> PgResult<Node>;
     /// variable_coerce_param_hook(): an unknown parameter takes the type it
@@ -304,10 +308,7 @@ impl Transformer<'_> {
             }
             Expr::Subscript { expr, index } => self.transform_subscript(expr, index),
             Expr::Row { items, explicit, .. } => {
-                let mut args = Vec::new();
-                for i in items {
-                    args.push(self.transform_expr(i)?);
-                }
+                let args: Vec<Node> = self.row_items(items)?.into_iter().map(|a| a.0).collect();
                 let names = (1..=args.len()).map(|i| format!("f{i}")).collect();
                 Ok(Node::RowExpr { args, explicit: *explicit, names, nullable: false })
             }
@@ -319,21 +320,18 @@ impl Transformer<'_> {
             Expr::IsNull { expr, negated, .. } if matches!(&**expr, Expr::Row { .. }) => {
                 // a row IS NULL when every field is; IS NOT NULL when none is
                 let Expr::Row { items, .. } = &**expr else { unreachable!() };
-                let mut args = Vec::new();
-                for i in items {
-                    args.push(self.transform_expr(i)?);
-                }
+                let args = self.row_items(items)?.into_iter().map(|a| a.0).collect();
                 Ok(Node::NullTest { arg: Box::new(Node::RowExpr { args, explicit: true, names: vec![], nullable: false }), is_null: !negated })
             }
             Expr::IsDistinctFrom { left, right, negated, .. } if matches!((&**left, &**right), (Expr::Row { .. }, Expr::Row { .. })) => {
                 // make_row_distinct_op(): OR of the fields' IS DISTINCT FROM
                 let (Expr::Row { items: l, .. }, Expr::Row { items: r, .. }) = (&**left, &**right) else { unreachable!() };
+                let (l, r) = (self.row_items(l)?, self.row_items(r)?);
                 if l.len() != r.len() {
                     return pg_err!(code::SYNTAX_ERROR, "unequal number of entries in row expressions");
                 }
                 let mut args = Vec::new();
-                for (a, b) in l.iter().zip(r) {
-                    let (a, b) = (self.transform_expr(a)?, self.transform_expr(b)?);
+                for ((a, _), (b, _)) in l.into_iter().zip(r) {
                     let Node::OpExpr { opno, ret, args: oa } = self.make_op("=", Some(a), b)? else { return Err(unsupported("IS DISTINCT FROM")) };
                     if ret != BOOLOID {
                         return pg_err!(code::DATATYPE_MISMATCH, "IS DISTINCT FROM requires = operator to yield boolean");
@@ -595,7 +593,29 @@ impl Transformer<'_> {
 
     /// make_row_comparison_op(): = is the AND of the fields' =, <> the OR of
     /// their <>, and the ordering operators a RowCompareExpr
+    /// The fields of a row constructor (transformExpressionList: name.*
+    /// stands for its columns), and where a literal among them is
+    fn row_items(&mut self, items: &[Expr]) -> PgResult<Vec<(Node, Option<usize>)>> {
+        let mut out = Vec::new();
+        for i in items {
+            let star = matches!(i, Expr::ColumnRef(p, _) if p.len() > 1 && p.last().is_some_and(|l| l == "*"));
+            if let Expr::ColumnRef(p, _) = i
+                && star
+                && let Some(fields) = self.ps.star(p)?
+            {
+                out.extend(fields.into_iter().map(|n| (n, None)));
+                continue;
+            }
+            match self.transform_expr(i)? {
+                Node::RowExpr { args, explicit: false, .. } if star => out.extend(args.into_iter().map(|n| (n, None))),
+                n => out.push((n, if matches!(i, Expr::Literal(Literal::String(_), _)) { i.location() } else { None })),
+            }
+        }
+        Ok(out)
+    }
+
     fn row_comparison(&mut self, op: &str, l: &[Expr], r: &[Expr]) -> PgResult<Node> {
+        let (l, r) = (self.row_items(l)?, self.row_items(r)?);
         if l.len() != r.len() {
             return pg_err!(code::SYNTAX_ERROR, "unequal number of entries in row expressions");
         }
@@ -604,10 +624,9 @@ impl Transformer<'_> {
         }
         let mut ops = Vec::new();
         let mut eqs = Vec::new();
-        for (a, b) in l.iter().zip(r) {
-            let (x, y) = (self.transform_expr(a)?, self.transform_expr(b)?);
+        for ((x, a), (y, b)) in l.into_iter().zip(r) {
             // a literal field fails its input at its own location
-            let lit = [a, b].into_iter().find(|e| matches!(e, Expr::Literal(Literal::String(_), _))).and_then(|e| e.location());
+            let lit = a.or(b);
             let c = self
                 .make_op(op, Some(x.clone()), y.clone())
                 .map_err(|e| if crate::analyze::is_input_error(&e) { crate::analyze::errpos(e, lit) } else { e })?;

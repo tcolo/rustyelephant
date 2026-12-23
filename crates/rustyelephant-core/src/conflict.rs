@@ -313,6 +313,7 @@ enum Hit {
 
 /// Decides, row by row; the writes come after
 pub(crate) struct Decider<'a> {
+    fire: Option<&'a crate::trigger::Firing<'a>>,
     pub storage: &'a Storage,
     pub cat: &'a Catalog,
     pub info: &'a SessionInfo,
@@ -331,8 +332,8 @@ pub(crate) struct Decider<'a> {
 
 impl<'a> Decider<'a> {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(storage: &'a Storage, cat: &'a Catalog, info: &'a SessionInfo, params: &'a [Datum], target: &'a Target<'a>, conflict: &'a Conflict<'a>, checks: &'a [(String, BExpr)]) -> Self {
-        Decider { storage, cat, info, params, target, conflict, checks, actions: vec![], with_later: false, keys: BTreeMap::new() }
+    pub(crate) fn new(storage: &'a Storage, cat: &'a Catalog, info: &'a SessionInfo, params: &'a [Datum], target: &'a Target<'a>, conflict: &'a Conflict<'a>, checks: &'a [(String, BExpr)], fire: Option<&'a crate::trigger::Firing<'a>>) -> Self {
+        Decider { fire, storage, cat, info, params, target, conflict, checks, actions: vec![], with_later: false, keys: BTreeMap::new() }
     }
 
     /// ExecCheckIndexConstraints(): the first row in the way
@@ -406,6 +407,12 @@ impl<'a> Decider<'a> {
                 SetTo::Expr(e) => eval(e, &both, &ctx, None)?,
                 SetTo::Default => eval_default(ctx.rows, self.cat, t, *ci, self.info)?,
             };
+        }
+        if let Some(f) = self.fire {
+            match f.row(TriggerTiming::Before, crate::trigger::Op::Update, Some(&old), Some(&new))? {
+                Some(r) => new = r,
+                None => return Ok(()),
+            }
         }
         check_not_null(t, &new)?;
         crate::ri::check_row(t, self.checks, &new, &ctx)?;

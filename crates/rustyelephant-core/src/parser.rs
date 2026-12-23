@@ -397,6 +397,11 @@ impl<'a> Parser<'a> {
                         self.next();
                         return Ok(Statement::Reset { name: Some("timezone".into()) });
                     }
+                    if self.is_kw("session") && self.is_kw_at(1, "authorization") {
+                        self.next();
+                        self.next();
+                        return Ok(Statement::Reset { name: Some("session_authorization".into()) });
+                    }
                     let mut name = self.label()?;
                     while self.eat(&Token::Dot) {
                         name.push('.');
@@ -468,6 +473,10 @@ impl<'a> Parser<'a> {
                             return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "COMMENT ON CONSTRAINT ... ON DOMAIN is not implemented yet"));
                         }
                         CommentOn::Constraint(name, self.qualified_name()?)
+                    } else if self.eat_kw("trigger") {
+                        let name = self.ident()?;
+                        self.expect_kw("on")?;
+                        CommentOn::Trigger(name, self.qualified_name()?)
                     } else if self.eat_kw("schema") {
                         CommentOn::Schema(self.ident()?)
                     } else if let Some(kind) = self.routine_kind() {
@@ -801,7 +810,26 @@ impl<'a> Parser<'a> {
             }
             return Ok(Statement::SetTransaction { session, modes });
         }
-        let _ = self.eat_kw("session") || self.eat_kw("local");
+        let authorization = |p: &Self, i| p.is_kw_at(i, "session") && p.is_kw_at(i + 1, "authorization");
+        if !authorization(self, 0) {
+            let _ = self.eat_kw("session") || self.eat_kw("local");
+        }
+        let role = self.is_kw("role") && matches!(self.toks[self.i + 1].tok, Token::Word(_) | Token::QuotedIdent(_) | Token::String(_)) && !self.is_kw_at(1, "to");
+        if authorization(self, 0) || role {
+            self.next();
+            if !role {
+                self.next();
+            }
+            let value = match self.next() {
+                Token::Word(w) => w,
+                Token::QuotedIdent(s) | Token::String(s) => s,
+                _ => {
+                    self.i -= 1;
+                    return Err(self.syntax_error());
+                }
+            };
+            return Ok(Statement::Set { name: if role { "role" } else { "session_authorization" }.into(), value });
+        }
         if self.is_kw("time") && self.is_kw_at(1, "zone") {
             self.next();
             self.next();
@@ -852,6 +880,7 @@ impl<'a> Parser<'a> {
 
     fn create(&mut self) -> PgResult<Statement> {
         let start = self.toks[self.i].pos;
+        let at = self.loc();
         self.expect_kw("create")?;
         let or_replace = if self.is_kw("or") && self.is_kw_at(1, "replace") {
             self.next();
@@ -869,6 +898,9 @@ impl<'a> Parser<'a> {
         }
         if self.is_kw("function") || self.is_kw("procedure") {
             return self.create_function(or_replace);
+        }
+        if self.is_kw("trigger") || (self.is_kw("constraint") && self.is_kw_at(1, "trigger")) {
+            return self.create_trigger(or_replace, at);
         }
         if or_replace {
             return Err(self.statement_not_implemented("CREATE OR REPLACE"));
@@ -1036,7 +1068,8 @@ impl<'a> Parser<'a> {
             let loc = self.loc();
             self.next();
             let mut tc = TableConstraint { name, loc, check: Some(self.paren_expr()?), ..Default::default() };
-            self.constraint_attrs(&mut tc)?;
+            let (what, fk) = if tc.fk.is_some() { ("FOREIGN KEY constraints", true) } else { ("CHECK constraints", false) };
+            self.constraint_attrs(&mut tc, what, fk)?;
             return Ok(tc);
         }
         if self.is_kw("foreign") {
@@ -1047,7 +1080,8 @@ impl<'a> Parser<'a> {
             self.expect_kw("references")?;
             let fk = self.references_tail()?;
             let mut tc = TableConstraint { name, loc, columns, fk: Some(fk), ..Default::default() };
-            self.constraint_attrs(&mut tc)?;
+            let (what, fk) = if tc.fk.is_some() { ("FOREIGN KEY constraints", true) } else { ("CHECK constraints", false) };
+            self.constraint_attrs(&mut tc, what, fk)?;
             return Ok(tc);
         }
         if self.is_kw("exclude") {
@@ -1130,7 +1164,8 @@ impl<'a> Parser<'a> {
 
     /// ConstraintAttributeSpec and processCASbits(): [NOT] DEFERRABLE,
     /// INITIALLY DEFERRED | IMMEDIATE, NOT VALID, NO INHERIT, [NOT] ENFORCED
-    fn constraint_attrs(&mut self, tc: &mut TableConstraint) -> PgResult<()> {
+    /// `what` has them; can it be deferrable?
+    fn constraint_attrs(&mut self, tc: &mut TableConstraint, what: &str, can_defer: bool) -> PgResult<()> {
         const NOT_DEF: u32 = 1;
         const DEF: u32 = 2;
         const INIT_IMM: u32 = 4;
@@ -1175,11 +1210,10 @@ impl<'a> Parser<'a> {
             }
             bits = n;
         }
-        let fk = tc.fk.is_some();
-        let kind = if fk { "FOREIGN KEY" } else { "CHECK" };
-        let bad = |what: &str| Err(errpos_loc(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("{kind} constraints cannot be marked {what}")), start));
+        let trigger = what == "constraint triggers";
+        let bad = |how: &str| Err(errpos_loc(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("{what} cannot be marked {how}")), start));
         if bits & (DEF | INIT_DEF) != 0 {
-            if !fk {
+            if !can_defer {
                 return bad("DEFERRABLE");
             }
             tc.deferrable = true;
@@ -1188,19 +1222,162 @@ impl<'a> Parser<'a> {
             tc.initially_deferred = true;
         }
         if bits & NOT_VALID != 0 {
+            if trigger {
+                return bad("NOT VALID");
+            }
             tc.not_valid = true;
         }
         if bits & NO_INH != 0 {
-            if fk {
+            if can_defer {
                 return bad("NO INHERIT");
             }
             tc.no_inherit = true;
+        }
+        if bits & NOT_ENF != 0 && trigger {
+            return bad("NOT ENFORCED");
         }
         if bits & NOT_ENF != 0 {
             tc.enforced = false;
             tc.not_valid = true;
         }
         Ok(())
+    }
+
+    /// CreateTrigStmt, after CREATE [OR REPLACE]
+    fn create_trigger(&mut self, or_replace: bool, start: Loc) -> PgResult<Statement> {
+        let constraint = self.eat_kw("constraint");
+        self.expect_kw("trigger")?;
+        let name = self.ident()?;
+        let timing = if !constraint && self.eat_kw("before") {
+            TriggerTiming::Before
+        } else if !constraint && self.eat_kw("instead") {
+            self.expect_kw("of")?;
+            TriggerTiming::InsteadOf
+        } else {
+            self.expect_kw("after")?;
+            TriggerTiming::After
+        };
+        let mut s = CreateTriggerStmt {
+            or_replace,
+            constraint,
+            name,
+            timing,
+            insert: false,
+            update: false,
+            delete: false,
+            truncate: false,
+            columns: vec![],
+            table: String::new(),
+            from: None,
+            deferrable: false,
+            deferred: false,
+            referencing: vec![],
+            row: false,
+            when: None,
+            func: String::new(),
+            args: vec![],
+        };
+        loop {
+            let at = self.i;
+            let event = if self.eat_kw("insert") {
+                &mut s.insert
+            } else if self.eat_kw("delete") {
+                &mut s.delete
+            } else if self.eat_kw("truncate") {
+                &mut s.truncate
+            } else {
+                self.expect_kw("update")?;
+                if self.eat_kw("of") {
+                    s.columns.push(self.ident()?);
+                    while self.eat(&Token::Comma) {
+                        s.columns.push(self.ident()?);
+                    }
+                }
+                &mut s.update
+            };
+            if std::mem::replace(event, true) {
+                // UPDATE needs a look at the next token: OF may follow
+                if self.toks[at].tok != Token::Word("update".into()) {
+                    self.i = at;
+                }
+                let e = self.syntax_error();
+                return Err(PgError { message: e.message.replacen("syntax error", "duplicate trigger events specified", 1), ..e });
+            }
+            if !self.eat_kw("or") {
+                break;
+            }
+        }
+        self.expect_kw("on")?;
+        s.table = self.qualified_name()?;
+        if constraint {
+            if self.eat_kw("from") {
+                s.from = Some(self.qualified_name()?);
+            }
+            (s.deferrable, s.deferred) = {
+                let mut tc = TableConstraint::default();
+                self.constraint_attrs(&mut tc, "constraint triggers", true)?;
+                (tc.deferrable, tc.initially_deferred)
+            };
+            self.expect_kw("for")?;
+            self.expect_kw("each")?;
+            self.expect_kw("row")?;
+            s.row = true;
+        } else {
+            if self.eat_kw("referencing") {
+                loop {
+                    let new = self.eat_kw("new");
+                    if !new {
+                        self.expect_kw("old")?;
+                    }
+                    let table = self.eat_kw("table");
+                    if !table {
+                        self.expect_kw("row")?;
+                    }
+                    self.eat_kw("as");
+                    s.referencing.push((new, table, self.ident()?));
+                    if !self.is_kw("new") && !self.is_kw("old") {
+                        break;
+                    }
+                }
+            }
+            if self.eat_kw("for") {
+                self.eat_kw("each");
+                s.row = self.eat_kw("row");
+                if !s.row {
+                    self.expect_kw("statement")?;
+                }
+            }
+        }
+        if self.eat_kw("when") {
+            self.expect(&Token::LParen)?;
+            s.when = Some(self.expr()?);
+            self.expect(&Token::RParen)?;
+        }
+        self.expect_kw("execute")?;
+        if !self.eat_kw("function") {
+            self.expect_kw("procedure")?;
+        }
+        s.func = self.qualified_name()?;
+        self.expect(&Token::LParen)?;
+        if self.peek() != &Token::RParen {
+            loop {
+                match self.next() {
+                    Token::Integer(v) | Token::Float(v) | Token::String(v) | Token::Word(v) | Token::QuotedIdent(v) => s.args.push(v),
+                    _ => {
+                        self.i -= 1;
+                        return Err(self.syntax_error());
+                    }
+                }
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(&Token::RParen)?;
+        if constraint && or_replace {
+            return Err(errpos_loc(PgError::new(code::FEATURE_NOT_SUPPORTED, "CREATE OR REPLACE CONSTRAINT TRIGGER is not supported"), start));
+        }
+        Ok(Statement::CreateTrigger(Box::new(s)))
     }
 
     /// ALTER TABLE / ALTER INDEX (gram.y AlterTableStmt, RenameStmt)
@@ -1230,6 +1407,16 @@ impl<'a> Parser<'a> {
                 AlterFunctionAction::Options(options)
             };
             return Ok(Statement::AlterFunction { kind, name, action });
+        }
+        if self.eat_kw("trigger") {
+            let name = self.ident()?;
+            self.expect_kw("on")?;
+            let table = self.qualified_name()?;
+            if self.eat_kw("rename") {
+                self.expect_kw("to")?;
+                return Ok(Statement::RenameTrigger { name, table, to: self.ident()? });
+            }
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "ALTER TRIGGER ... DEPENDS ON EXTENSION is not implemented yet"));
         }
         if self.eat_kw("sequence") {
             let mut if_exists = false;
@@ -1346,6 +1533,35 @@ impl<'a> Parser<'a> {
             self.next();
             self.next();
             return Ok(AlterAction::OwnerTo { role: self.ident()? });
+        }
+        for (verb, state) in [("enable", 'O'), ("disable", 'D')] {
+            let mut state = state;
+            if !self.is_kw(verb) {
+                continue;
+            }
+            let k = if verb == "enable" && self.is_kw_at(1, "replica") {
+                state = 'R';
+                2
+            } else if verb == "enable" && self.is_kw_at(1, "always") {
+                state = 'A';
+                2
+            } else {
+                1
+            };
+            if !self.is_kw_at(k, "trigger") {
+                continue;
+            }
+            (0..=k).for_each(|_| drop(self.next()));
+            let which = if self.is_kw("all") {
+                self.next();
+                TriggerSet::All
+            } else if self.is_kw("user") {
+                self.next();
+                TriggerSet::User
+            } else {
+                TriggerSet::Named(self.ident()?)
+            };
+            return Ok(AlterAction::EnableTrigger { which, state });
         }
         if self.eat_kw("validate") {
             self.expect_kw("constraint")?;
@@ -2319,6 +2535,17 @@ impl<'a> Parser<'a> {
                 self.eat_kw("restrict");
             }
             return Ok(Statement::DropFunction { kind, names, if_exists, cascade });
+        }
+        if self.eat_kw("trigger") {
+            let if_exists = self.eat_kw("if");
+            if if_exists {
+                self.expect_kw("exists")?;
+            }
+            let name = self.ident()?;
+            self.expect_kw("on")?;
+            let table = self.qualified_name()?;
+            let _ = self.eat_kw("cascade") || self.eat_kw("restrict");
+            return Ok(Statement::DropTrigger { name, table, if_exists });
         }
         if self.eat_kw("view") {
             let mut if_exists = false;

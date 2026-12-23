@@ -138,6 +138,8 @@ pub struct SessionInfo {
     pub calls: std::sync::Arc<crate::functions::Calls>,
     /// how many cursors got a name ("<unnamed portal 1>")
     pub portals: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// the transition tables of a trigger function
+    pub transitions: std::sync::Arc<Vec<crate::trigger::Transition>>,
     /// the open cursors
     pub(crate) cursors: std::sync::Arc<std::sync::Mutex<crate::engine::Cursors>>,
 }
@@ -262,6 +264,18 @@ impl<'a> Binder<'a> {
         });
         s.width = v.columns.len();
         self.scopes.push(s);
+    }
+
+    /// OLD and NEW of a trigger's condition: two relations with the columns
+    /// of the trigger's
+    pub fn push_old_new(&mut self, rel: &crate::rewrite::TargetRel) {
+        rel.push_scope(self, Some("old"));
+        let s = self.scope();
+        let mut e = s.entries[0].clone();
+        e.alias = "new".into();
+        e.offset = s.width;
+        s.width *= 2;
+        s.entries.push(e);
     }
 
     /// ON CONFLICT: the row proposed for insertion, as a second relation
@@ -1264,6 +1278,14 @@ impl<'a> Binder<'a> {
                     *rel = Rel { cte: true, ..(*ent.rel(name)).clone() }.into();
                 }
                 Ok((plan, vec![ent], width))
+            }
+            FromItem::Table { name, alias, col_aliases, .. } if self.session.transitions.iter().any(|t| t.name == *name) && !self.no_vars => {
+                let t = self.session.transitions.iter().find(|t| t.name == *name).expect("found").clone();
+                let cols: Vec<ScopeCol> = t.columns.iter().map(|(n, ty)| ScopeCol { name: n.clone(), ty: ty.clone(), hidden: false, attnum: None }).collect();
+                let width = cols.len();
+                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols, offset: 0, scalar: false, nullable: false };
+                apply_col_aliases(&mut ent, col_aliases)?;
+                Ok((Plan::Values { rows: (*t.rows).clone(), rel: ent.rel(name) }, vec![ent], width))
             }
             FromItem::Table { name, alias, col_aliases, loc } => {
                 // pg_catalog comes first on the search path, then public
@@ -2909,7 +2931,7 @@ pub fn select_common_type(types: &[DataType], context: &str) -> PgResult<DataTyp
     }
     crate::syscat::type_by_oid(oid)
         .map(|t| base_type(&t))
-        .ok_or_else(|| PgError::new(code::FEATURE_NOT_SUPPORTED, format!("type {} is not implemented yet", crate::syscat::format_type(oid, None))))
+        .ok_or_else(|| PgError::new(code::FEATURE_NOT_SUPPORTED, if oid == pgcat::TRIGGEROID { "trigger functions can only be called as triggers".to_string() } else { format!("type {} is not implemented yet", crate::syscat::format_type(oid, None)) }))
 }
 
 /// Is the name an aggregate (FUNCDETAIL_AGGREGATE)? Ordered-set and
@@ -3129,7 +3151,7 @@ pub(crate) fn figure_colname(e: &Expr) -> String {
 /// type or keyword, 0 = nothing useful (FigureColnameInternal()).
 fn figure_colname_internal(e: &Expr) -> (Option<String>, u8) {
     match e {
-        Expr::ColumnRef(parts, _) => (parts.last().cloned(), 2),
+        Expr::ColumnRef(parts, _) => (parts.iter().rfind(|p| *p != "*").cloned(), 2),
         Expr::Row { .. } => (Some("row".into()), 2),
         Expr::Func { name, .. } => (Some(name.strip_prefix("pg_catalog.").unwrap_or(name).to_string()), 2),
         Expr::Over { func, .. } => figure_colname_internal(func),
@@ -3475,6 +3497,16 @@ fn is_immutable(n: &Node) -> bool {
 use crate::nodes::{BoolOp, BoolTestType, CoercionForm, MinMaxOp, Node, SvfOp, expr_type, expr_typmod};
 
 impl crate::parse_expr::ParseState for Binder<'_> {
+    fn star(&mut self, parts: &[String]) -> PgResult<Option<Vec<Node>>> {
+        let name = &parts[..parts.len() - 1];
+        if self.scopes.iter().any(|s| s.entries.iter().any(|e| Some(&e.alias) == name.last())) {
+            return Ok(None);
+        }
+        let Some(vars) = self.variables() else { return Ok(None) };
+        let fields = vars.fields(name)?;
+        Ok(fields.map(|f| f.into_iter().map(|(_, i, ty)| self.variable_node(i, ty)).collect()))
+    }
+
     fn set_allowed(&mut self, e: &Expr) -> bool {
         self.set_at == Some(e as *const Expr as usize)
     }

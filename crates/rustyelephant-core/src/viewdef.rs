@@ -622,6 +622,18 @@ pub fn argument_default(_cat: &Catalog, sess: &SessionInfo, d: &Expr, ty: u32) -
     Some(crate::syscat::deparse_default(d, &DataType::from_oid(ty)?, false, crate::syscat::public_visible(sess)))
 }
 
+/// The WHEN condition of a trigger on a relation with these columns
+pub fn trigger_condition(cat: &Catalog, sess: &SessionInfo, columns: &[(String, DataType)], e: &Expr, pretty: bool) -> String {
+    let mut a = Analyzer::new(cat, sess);
+    let cols: Vec<(String, String, DataType)> = ["old", "new"].iter().flat_map(|r| columns.iter().map(|(n, t)| (r.to_string(), n.clone(), t.clone()))).collect();
+    let vars = cols.iter().map(|c| (c.0.clone(), c.1.clone())).collect();
+    a.levels.push(Level { cols, windows: vec![], named_windows: vec![] });
+    match a.transform(e) {
+        Ok(n) => crate::ruleutils::deparse_condition(&n, vars, crate::ruleutils::pretty_flags(pretty)),
+        Err(_) => e.to_sql(),
+    }
+}
+
 fn body_analyzer<'c>(cat: &'c Catalog, sess: &'c SessionInfo, func: &str, args: &[(String, DataType)]) -> Analyzer<'c> {
     let mut a = Analyzer::new(cat, sess);
     let names = args.iter().map(|x| x.0.clone()).collect();

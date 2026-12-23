@@ -192,6 +192,8 @@ pub struct View {
     pub check_option: Option<String>,
     /// ALTER VIEW ... ALTER COLUMN ... SET DEFAULT
     pub defaults: BTreeMap<String, ast::Expr>,
+    /// the view as a table, if it has INSTEAD OF triggers
+    pub target: Option<std::sync::Arc<Table>>,
     /// COMMENT ON the view and its columns
     pub comments: BTreeMap<CommentTarget, String>,
 }
@@ -259,6 +261,11 @@ pub struct Catalog {
     pub views: BTreeMap<String, View>,
     /// by oid
     pub functions: BTreeMap<u32, std::sync::Arc<crate::functions::Function>>,
+    /// by the oid of their table or view, in the order of their names
+    pub triggers: BTreeMap<u32, std::sync::Arc<Vec<crate::trigger::Trigger>>>,
+    /// by the oid of a table: the foreign keys (oid of the referencing table,
+    /// name) whose triggers on it ALTER TABLE ... DISABLE TRIGGER ALL disabled
+    pub keys_off: BTreeMap<u32, Vec<(u32, String)>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -282,7 +289,12 @@ impl Catalog {
     }
 
     pub fn new() -> Self {
-        Catalog { tables: BTreeMap::new(), broken: BTreeMap::new(), sequences: BTreeMap::new(), schema_comment: None, views: BTreeMap::new(), functions: BTreeMap::new() }
+        Catalog { tables: BTreeMap::new(), broken: BTreeMap::new(), sequences: BTreeMap::new(), schema_comment: None, views: BTreeMap::new(), functions: BTreeMap::new(), triggers: BTreeMap::new(), keys_off: BTreeMap::new() }
+    }
+
+    /// Are the triggers of a foreign key on this table disabled?
+    pub fn key_off(&self, rel: u32, child: u32, fk: &str) -> bool {
+        self.keys_off.get(&rel).is_some_and(|v| v.iter().any(|(c, n)| *c == child && n == fk))
     }
 
     /// Add the sequences that columns own (after the tables are loaded)

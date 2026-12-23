@@ -35,6 +35,7 @@ pub mod parser;
 pub mod stack;
 pub mod storage;
 pub mod syscat;
+pub mod trigger;
 pub mod pgcat;
 pub mod plan;
 pub mod plpgsql;

@@ -562,6 +562,23 @@ impl Storage {
         txn.hide.set(undo.base + undo.recs.len() as u64);
     }
 
+    /// The running statement does not see what it writes from here on.
+    /// Returns what [`Storage::hide_as_before`] needs
+    pub fn hide_from_here(&self, txn: &Txn) -> u64 {
+        let undo = &self.lock().undo;
+        let before = txn.hide.get();
+        txn.hide.set(before.min(undo.base + undo.recs.len() as u64));
+        before
+    }
+
+    pub fn hidden(&self, txn: &Txn) -> u64 {
+        txn.hide.get()
+    }
+
+    pub fn hide_as_before(&self, txn: &Txn, hide: u64) {
+        txn.hide.set(hide);
+    }
+
     pub fn show_changes(&self, txn: &Txn) {
         txn.hide.set(UndoLoc::MAX);
     }

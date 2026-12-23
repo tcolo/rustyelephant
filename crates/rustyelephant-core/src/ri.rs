@@ -23,6 +23,8 @@ use crate::error::{PgError, PgResult, code};
 use crate::exec::{ExecCtx, eval};
 use crate::plan::BExpr;
 use crate::storage::{Storage, Txn};
+use crate::ast::TriggerTiming;
+use crate::trigger::{Changed, Firing, Op};
 use crate::types::{DataType, Datum, cast_datum, compare_datums};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -125,12 +127,24 @@ pub enum Pending {
     /// referenced columns' types) must not be referenced from `table`
     /// unless another row has it now
     Unreferenced { table: String, fk: String, key: Vec<Datum> },
+    /// a constraint trigger: its oid and name, its table and what happened
+    Trigger { trigger: u32, name: String, rel: u32, event: Event },
 }
 
 impl Pending {
+    /// the table with the event
+    pub fn table<'a>(&'a self, cat: &'a Catalog) -> Option<&'a str> {
+        match self {
+            Pending::Present { table, .. } => Some(table),
+            Pending::Unreferenced { .. } => find_fk(cat, self).map(|f| f.ref_table.as_str()),
+            Pending::Trigger { rel, .. } => crate::trigger::relation(cat, *rel).map(|r| r.0),
+        }
+    }
+
     fn fk_name(&self) -> &str {
         match self {
             Pending::Present { fk, .. } | Pending::Unreferenced { fk, .. } => fk,
+            Pending::Trigger { name, .. } => name,
         }
     }
 }
@@ -148,7 +162,7 @@ pub struct RiState {
     pub named: BTreeMap<String, bool>,
     /// the events so far, by table, of a statement with several parts:
     /// their triggers fire after all of them
-    pub collect: Option<Vec<(String, Vec<Event>)>>,
+    pub collect: Option<Vec<Batch>>,
 }
 
 impl RiState {
@@ -163,13 +177,18 @@ impl RiState {
     }
 
     fn is_deferred(&self, fk: &ForeignKey) -> bool {
-        if !fk.deferrable {
+        self.defers(&fk.name, fk.deferrable, fk.deferred)
+    }
+
+    /// afterTriggerCheckState()
+    fn defers(&self, name: &str, deferrable: bool, deferred: bool) -> bool {
+        if !deferrable {
             return false;
         }
-        if let Some(v) = self.named.get(&fk.name) {
+        if let Some(v) = self.named.get(name) {
             return *v;
         }
-        self.all.unwrap_or(fk.deferred)
+        self.all.unwrap_or(deferred)
     }
 
     /// SET CONSTRAINTS ... IMMEDIATE: the queued checks that are no longer
@@ -178,8 +197,11 @@ impl RiState {
         let mut now = Vec::new();
         let mut keep = Vec::new();
         for p in std::mem::take(&mut self.deferred) {
-            let fk = find_fk(cat, &p);
-            if fk.is_some_and(|fk| !self.is_deferred(fk)) {
+            let immediate = match &p {
+                Pending::Trigger { trigger, rel, .. } => crate::trigger::of(cat, *rel).iter().find(|t| t.oid == *trigger).is_some_and(|t| !self.defers(&t.def.name, t.def.deferrable, t.def.deferred)),
+                _ => find_fk(cat, &p).is_some_and(|fk| !self.is_deferred(fk)),
+            };
+            if immediate {
                 now.push(p);
             } else {
                 keep.push(p);
@@ -193,6 +215,7 @@ impl RiState {
 fn find_fk<'c>(cat: &'c Catalog, p: &Pending) -> Option<&'c ForeignKey> {
     let table = match p {
         Pending::Present { table, .. } | Pending::Unreferenced { table, .. } => table,
+        Pending::Trigger { .. } => return None,
     };
     cat.tables.get(table)?.fkeys.iter().find(|f| f.name == p.fk_name())
 }
@@ -201,11 +224,33 @@ fn find_fk<'c>(cat: &'c Catalog, p: &Pending) -> Option<&'c ForeignKey> {
 // Row events
 // ----------------------------------------------------------------------
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Event {
     Insert(Row),
     Update(Row, Row),
     Delete(Row),
+}
+
+impl Event {
+    /// what it is, the old row and the new one
+    pub fn parts(&self) -> (Op, Option<&Row>, Option<&Row>) {
+        match self {
+            Event::Insert(n) => (Op::Insert, None, Some(n)),
+            Event::Update(o, n) => (Op::Update, Some(o), Some(n)),
+            Event::Delete(o) => (Op::Delete, Some(o), None),
+        }
+    }
+}
+
+/// What a statement did to a table
+#[derive(Debug, Default)]
+pub struct Batch {
+    pub table: String,
+    pub events: Vec<Event>,
+    /// the operations whose AFTER STATEMENT triggers fire, in this order
+    pub ops: Vec<Op>,
+    /// the columns that UPDATE set
+    pub updated: Vec<usize>,
 }
 
 pub struct RiCtx<'a> {
@@ -215,29 +260,165 @@ pub struct RiCtx<'a> {
     info: &'a crate::analyze::SessionInfo,
     state: &'a mut RiState,
     immediate: Vec<Pending>,
+    /// what foreign key actions did to tables with triggers
+    actions: Vec<Batch>,
+    /// the table and operations whose triggers fire now, as long as their
+    /// transition tables have not been read: actions on it are part of them
+    open: Option<(String, Vec<Op>)>,
 }
 
 impl<'a> RiCtx<'a> {
     pub fn new(storage: &'a Storage, txn: &'a Txn, cat: &'a Catalog, info: &'a crate::analyze::SessionInfo, state: &'a mut RiState) -> Self {
-        RiCtx { storage, txn, cat, info, state, immediate: Vec::new() }
+        RiCtx { storage, txn, cat, info, state, immediate: Vec::new(), actions: Vec::new(), open: None }
     }
 }
 
-/// The end of a DML statement on `t`: run its RI actions and checks
-pub fn after_statement(ctx: &mut RiCtx, t: &Table, events: Vec<Event>) -> PgResult<()> {
-    if events.is_empty() {
+/// The end of a DML statement on `t`: run its RI actions and checks, then
+/// its AFTER triggers
+pub fn after_statement(ctx: &mut RiCtx, t: &Table, batch: Batch) -> PgResult<()> {
+    let triggers = !crate::trigger::of(ctx.cat, t.oid).is_empty();
+    if batch.events.is_empty() && !triggers {
         return Ok(());
     }
     if let Some(c) = &mut ctx.state.collect {
-        c.push((t.name.clone(), events));
+        c.push(batch);
         return Ok(());
     }
     let (storage, txn) = (ctx.storage, ctx.txn);
     storage.with_changes(txn, || {
-        process(ctx, t, &events)?;
-        let pend = std::mem::take(&mut ctx.immediate);
-        evaluate(storage, txn, ctx.cat, &pend)
+        if triggers {
+            fire(ctx, t, batch)?;
+        } else {
+            process(ctx, t, &batch.events)?;
+            checks(ctx)?;
+        }
+        // these may cascade further
+        while !ctx.actions.is_empty() {
+            for b in std::mem::take(&mut ctx.actions) {
+                fire(ctx, &ctx.cat.tables[&b.table], b)?;
+            }
+        }
+        Ok(())
     })
+}
+
+/// The checks that are not deferred
+fn checks(ctx: &mut RiCtx) -> PgResult<()> {
+    let pend = std::mem::take(&mut ctx.immediate);
+    evaluate(ctx.storage, ctx.txn, ctx.cat, ctx.info, &pend)
+}
+
+/// The AFTER triggers of a table: those of each row, then those of the
+/// statement. The ones of its foreign keys are among the first, by their
+/// names: RI_ConstraintTrigger_...
+fn fire(ctx: &mut RiCtx, t: &Table, b: Batch) -> PgResult<()> {
+    let f = Firing::new(ctx.storage, ctx.txn, ctx.cat, ctx.info, t, &b.updated).expect("the table has triggers").after();
+    let row_triggers = f.triggers().iter().any(|g| g.def.row && g.def.timing == TriggerTiming::After);
+    let acts = |(_, fk): &(&Table, &ForeignKey)| fk.enforced && (fk.on_delete != FkAction::NoAction || fk.on_update != FkAction::NoAction);
+    // the actions of a row come between the triggers of the rows
+    let by_row = row_triggers && ctx.cat.referencing(&t.name).iter().any(acts);
+    ctx.open = Some((t.name.clone(), b.ops.clone()));
+    let mut fired = Fired { f, t, queue: vec![], events: vec![], changed: vec![] };
+    fired.add(b.events)?;
+    if by_row {
+        let mut i = 0;
+        while i < fired.events.len() {
+            fired.run(ctx, i, true)?;
+            process(ctx, t, std::slice::from_ref(&fired.events[i]))?;
+            fired.absorb(ctx)?;
+            fired.run(ctx, i, false)?;
+            i += 1;
+        }
+        checks(ctx)?;
+    } else {
+        for i in 0..fired.events.len() {
+            fired.run(ctx, i, true)?;
+        }
+        let mut done = 0;
+        while done < fired.events.len() {
+            let n = fired.events.len();
+            process(ctx, t, &fired.events[done..])?;
+            done = n;
+            fired.absorb(ctx)?;
+        }
+        checks(ctx)?;
+        for i in 0..fired.events.len() {
+            fired.run(ctx, i, false)?;
+        }
+    }
+    ctx.open = None;
+    for op in &b.ops {
+        let c = fired.changed(*op);
+        fired.f.statement(TriggerTiming::After, *op, &c)?;
+    }
+    Ok(())
+}
+
+/// The events of a table while its AFTER triggers fire
+struct Fired<'a, 't> {
+    f: Firing<'a>,
+    t: &'t Table,
+    events: Vec<Event>,
+    /// the row triggers of each event
+    queue: Vec<Vec<&'a crate::trigger::Trigger>>,
+    /// transition tables, and how many events they have
+    changed: Vec<(Op, usize, Changed)>,
+}
+
+impl Fired<'_, '_> {
+    fn add(&mut self, events: Vec<Event>) -> PgResult<()> {
+        for ev in events {
+            self.queue.push(self.f.after_row(&ev)?);
+            self.events.push(ev);
+        }
+        Ok(())
+    }
+
+    /// What foreign key actions did to the same table
+    fn absorb(&mut self, ctx: &mut RiCtx) -> PgResult<()> {
+        let Some((table, ops)) = &ctx.open else { return Ok(()) };
+        while let Some(i) = ctx.actions.iter().position(|a| a.table == *table && a.ops.iter().all(|o| ops.contains(o))) {
+            let a = ctx.actions.remove(i);
+            self.add(a.events)?;
+        }
+        Ok(())
+    }
+
+    fn changed(&mut self, op: Op) -> Changed {
+        if let Some(c) = self.changed.iter().find(|c| c.0 == op && c.1 == self.events.len()) {
+            return c.2.clone();
+        }
+        let c = self.f.changed(op, &self.events);
+        self.changed.retain(|x| x.0 != op);
+        self.changed.push((op, self.events.len(), c.clone()));
+        c
+    }
+
+    /// The triggers of an event, before (`early`) or after those of the
+    /// foreign keys
+    fn run(&mut self, ctx: &mut RiCtx, i: usize, early: bool) -> PgResult<()> {
+        for k in 0..self.queue[i].len() {
+            let g = self.queue[i][k];
+            if (g.def.name.as_str() < "RI_") != early {
+                continue;
+            }
+            if g.def.constraint && ctx.state.defers(&g.def.name, g.def.deferrable, g.def.deferred) {
+                ctx.state.deferred.push(Pending::Trigger { trigger: g.oid, name: g.def.name.clone(), rel: self.t.oid, event: self.events[i].clone() });
+                continue;
+            }
+            let op = self.events[i].parts().0;
+            let c = if g.def.referencing.is_empty() {
+                Changed::default()
+            } else {
+                // once read they do not change
+                ctx.open = None;
+                self.changed(op)
+            };
+            let (op, old, new) = self.events[i].parts();
+            self.f.call(g, op, old, new, &c)?;
+        }
+        Ok(())
+    }
 }
 
 /// The referenced columns of a foreign key, in the referenced table
@@ -311,7 +492,7 @@ fn process(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
     let cat = ctx.cat;
     // the referenced side: actions for keys that went away or changed
     for (c, fk) in cat.referencing(&t.name) {
-        if !fk.enforced {
+        if !fk.enforced || cat.key_off(t.oid, c.oid, &fk.name) {
             continue;
         }
         let Some((_, pcols)) = ref_columns(cat, fk) else { continue };
@@ -377,7 +558,10 @@ fn process(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
             if let Some(x) = doubtful {
                 return Err(Storage::wait_error(ctx.txn, x));
             }
-            continue;
+            // the action's statement runs anyway, for its triggers
+            if action == FkAction::Restrict || crate::trigger::of(cat, c.oid).is_empty() {
+                continue;
+            }
         }
         match action {
             FkAction::NoAction => unreachable!(),
@@ -396,9 +580,14 @@ fn process(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
                 let sql = format!("DELETE FROM ONLY \"public\".{} WHERE {}", qname(&c.name), where_clause(c, &fk.columns, 1));
                 // errors of the statement itself carry its text; the RI
                 // triggers it queues fire afterwards
-                let deleted = crate::engine::write_delete(ctx.storage, ctx.txn, c, targets, &mut Vec::new()).map_err(|e| sql_context(e, &sql))?;
+                let f = Firing::new(ctx.storage, ctx.txn, cat, ctx.info, c, &[]).map(Firing::after);
+                let deleted = (|| {
+                    before_action(ctx, &f, Op::Delete)?;
+                    crate::engine::delete_rows(ctx.storage, ctx.txn, c, f.as_ref(), targets, &mut Vec::new())
+                })()
+                .map_err(|e| sql_context(e, &sql))?;
                 let evs: Vec<Event> = deleted.into_iter().map(Event::Delete).collect();
-                process(ctx, c, &evs)?;
+                after_action(ctx, c, evs, Op::Delete, &[])?;
             }
             _ => {
                 // RI_FKey_cascade_upd, ri_set()
@@ -435,14 +624,14 @@ fn process(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
                     _ => (set_cols.iter().map(|&cc| format!("{} = DEFAULT", qname(&c.columns[cc].name))).collect(), 1),
                 };
                 let sql = format!("UPDATE ONLY \"public\".{} SET {} WHERE {}", qname(&c.name), sets.join(", "), where_clause(c, &fk.columns, first));
-                let pairs = apply_update(ctx, c, changes).map_err(|e| sql_context(e, &sql))?;
+                let pairs = apply_update(ctx, c, changes, &set_cols).map_err(|e| sql_context(e, &sql))?;
                 let evs: Vec<Event> = pairs.into_iter().map(|(o, n)| Event::Update(o, n)).collect();
-                process(ctx, c, &evs)?;
+                after_action(ctx, c, evs, Op::Update, &set_cols)?;
             }
         }
     }
     // the referencing side: new keys must be present
-    for fk in t.fkeys.iter().filter(|f| f.enforced) {
+    for fk in t.fkeys.iter().filter(|f| f.enforced && !cat.key_off(t.oid, t.oid, &f.name)) {
         for ev in events {
             let new = match ev {
                 Event::Insert(new) => new,
@@ -491,17 +680,46 @@ fn sql_context(mut e: PgError, sql: &str) -> PgError {
 
 /// An RI action's UPDATE of referencing rows: their NOT NULL and CHECK
 /// constraints, then the write
-fn apply_update(ctx: &mut RiCtx, t: &Table, changes: Vec<(Vec<Datum>, Row, Row)>) -> PgResult<Vec<(Row, Row)>> {
+fn apply_update(ctx: &mut RiCtx, t: &Table, changes: Vec<(Vec<Datum>, Row, Row)>, updated: &[usize]) -> PgResult<Vec<(Row, Row)>> {
     let checks = compile_checks(ctx.cat, ctx.info, t)?;
-    {
-        let rows = crate::engine::TxnRows::new(ctx.storage, ctx.txn, ctx.cat);
-        let ectx = ExecCtx::new(ctx.cat, &rows, &[], ctx.info);
-        for (_, _, new) in &changes {
-            crate::engine::check_not_null(t, new)?;
-            check_row(t, &checks, new, &ectx)?;
-        }
+    let f = Firing::new(ctx.storage, ctx.txn, ctx.cat, ctx.info, t, updated).map(Firing::after);
+    before_action(ctx, &f, Op::Update)?;
+    let rows = crate::engine::TxnRows::new(ctx.storage, ctx.txn, ctx.cat);
+    let ectx = ExecCtx::new(ctx.cat, &rows, &[], ctx.info);
+    let check = |new: &Row| {
+        crate::engine::check_not_null(t, new)?;
+        check_row(t, &checks, new, &ectx)
+    };
+    crate::engine::update_rows(ctx.storage, ctx.txn, t, f.as_ref(), changes, &check, &mut Vec::new())
+}
+
+/// The BEFORE STATEMENT triggers of a foreign key action's statement: once
+/// for all actions on the table
+fn before_action(ctx: &mut RiCtx, f: &Option<Firing>, op: Op) -> PgResult<()> {
+    let Some(f) = f else { return Ok(()) };
+    if ctx.open.as_ref().is_some_and(|(n, ops)| ops.contains(&op) && ctx.cat.tables.get(n).is_some_and(|t| t.oid == f.rel)) {
+        return Ok(());
     }
-    crate::engine::write_update(ctx.storage, ctx.txn, t, &changes, &mut Vec::new())
+    if ctx.actions.iter().any(|b| b.ops.contains(&op) && ctx.cat.tables.get(&b.table).is_some_and(|t| t.oid == f.rel)) {
+        return Ok(());
+    }
+    f.statement(TriggerTiming::Before, op, &Changed::default())
+}
+
+/// What the change causes in turn: at once, or if the table has triggers
+/// after the triggers of the statement so far
+fn after_action(ctx: &mut RiCtx, t: &Table, events: Vec<Event>, op: Op, updated: &[usize]) -> PgResult<()> {
+    if crate::trigger::of(ctx.cat, t.oid).is_empty() {
+        return process(ctx, t, &events);
+    }
+    match ctx.actions.iter_mut().find(|b| b.table == t.name && b.ops == [op]) {
+        Some(b) => {
+            b.events.extend(events);
+            b.updated.extend(updated);
+        }
+        None => ctx.actions.push(Batch { table: t.name.clone(), events, ops: vec![op], updated: updated.to_vec() }),
+    }
+    Ok(())
 }
 
 /// Key sets of tables, built once per evaluation
@@ -564,13 +782,22 @@ impl KeySets<'_> {
 /// Run queued checks; the first violation is the error. A referenced key
 /// that is found is locked until the transaction ends. The error can ask
 /// the caller to wait (WAIT_SQLSTATE) and run the checks again.
-pub fn evaluate(storage: &Storage, txn: &Txn, cat: &Catalog, pend: &[Pending]) -> PgResult<()> {
+pub fn evaluate(storage: &Storage, txn: &Txn, cat: &Catalog, info: &crate::analyze::SessionInfo, pend: &[Pending]) -> PgResult<()> {
     if pend.is_empty() {
         return Ok(());
     }
     let mut ks = KeySets::new(storage);
     let mut locked: BTreeSet<(u32, Vec<usize>, KeyVec)> = BTreeSet::new();
     for p in pend {
+        if let Pending::Trigger { trigger, rel, event, .. } = p {
+            let Some(g) = crate::trigger::of(cat, *rel).iter().find(|t| t.oid == *trigger) else { continue };
+            let Some(f) = cat.tables.values().find(|t| t.oid == *rel).and_then(|t| Firing::new(storage, txn, cat, info, t, &[])) else { continue };
+            let (op, old, new) = event.parts();
+            f.after().call(g, op, old, new, &Changed::default())?;
+            // it may have changed any table
+            ks = KeySets::new(storage);
+            continue;
+        }
         let Some(fk) = find_fk(cat, p) else { continue };
         let Some((pt, pcols)) = ref_columns(cat, fk) else { continue };
         let ptypes = types(pt, &pcols);
@@ -597,6 +824,7 @@ pub fn evaluate(storage: &Storage, txn: &Txn, cat: &Catalog, pend: &[Pending]) -
                     storage.lock_key_share(txn, pt.oid, &row_key, &pcols)?;
                 }
             }
+            Pending::Trigger { .. } => {}
             Pending::Unreferenced { table, key, .. } => {
                 let c = &cat.tables[table];
                 let k = KeyVec(cmp_key(key, &ptypes, &ptypes).unwrap_or_default());

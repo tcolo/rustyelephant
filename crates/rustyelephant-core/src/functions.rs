@@ -890,6 +890,7 @@ pub fn drop(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, kin
     let gone: Vec<u32> = found.iter().map(|f| f.oid).collect();
     let mut views: Vec<String> = Vec::new();
     let mut functions: Vec<Arc<Function>> = Vec::new();
+    let mut triggers: Vec<(String, u32)> = Vec::new();
     for f in &found {
         let deps = dependents(cat, info, f.oid);
         let mut lines: Vec<(String, String)> = Vec::new();
@@ -909,6 +910,10 @@ pub fn drop(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, kin
                     }
                 }
                 Dependent::Function(_) => {}
+                Dependent::Trigger(what, oid) => {
+                    lines.push((what.clone(), String::new()));
+                    triggers.push((what, oid));
+                }
                 Dependent::Table(what) => {
                     if cascade {
                         return pg_err!(code::FEATURE_NOT_SUPPORTED, "DROP {} ... CASCADE is not implemented yet for {what}", kind.name().to_uppercase());
@@ -925,14 +930,16 @@ pub fn drop(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, kin
                 .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
         }
     }
-    let extra: Vec<String> = functions.iter().map(|g| format!("{} {}", g.kind(), g.signature())).chain(views.iter().map(|v| format!("view {v}"))).collect();
+    let extra: Vec<String> = functions.iter().map(|g| format!("{} {}", g.kind(), g.signature())).chain(views.iter().map(|v| format!("view {v}"))).chain(triggers.iter().map(|t| t.0.clone())).collect();
     if !extra.is_empty() {
         r.notices.push(("NOTICE", crate::engine::cascade_notice(&extra)));
     }
     for v in &views {
         storage.mark_ddl(txn, cat.views[v].oid)?;
-        crate::views::delete_row(storage, txn, v)?;
+        crate::views::drop_row(storage, txn, cat, v)?;
     }
+    let gone: Vec<&crate::trigger::Trigger> = cat.triggers.values().flat_map(|l| l.iter()).filter(|t| triggers.iter().any(|x| x.1 == t.oid)).collect();
+    crate::trigger::drop_all(storage, txn, &gone)?;
     for f in found.into_iter().chain(&functions) {
         remove(storage, txn, f)?;
     }
@@ -967,7 +974,7 @@ pub fn alter(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, ki
                 return pg_err!("42723", "function {} already exists in schema \"public\"", f.long_signature());
             }
             // stored queries and expressions call it by name
-            if let Some(d) = dependents(cat, info, old.oid).first() {
+            if let Some(d) = dependents(cat, info, old.oid).iter().find(|d| !matches!(d, Dependent::Trigger(..))) {
                 return pg_err!(code::FEATURE_NOT_SUPPORTED, "renaming a function that {} uses is not implemented yet", d.describe());
             }
         }
@@ -996,6 +1003,8 @@ pub enum Dependent {
     Function(Arc<Function>),
     /// a default or a constraint of a table
     Table(String),
+    /// its description and its oid
+    Trigger(String, u32),
 }
 
 impl Dependent {
@@ -1003,7 +1012,7 @@ impl Dependent {
         match self {
             Dependent::View(v) => format!("view {v}"),
             Dependent::Function(f) => format!("{} {}", f.kind(), f.signature()),
-            Dependent::Table(t) => t.clone(),
+            Dependent::Table(t) | Dependent::Trigger(t, _) => t.clone(),
         }
     }
 }
@@ -1108,6 +1117,7 @@ pub fn dependents(cat: &Catalog, info: &SessionInfo, oid: u32) -> Vec<Dependent>
     }
     out.extend(cat.views.values().filter(|v| view_calls(cat, info, v).contains(&oid)).map(|v| (v.oid, Dependent::View(v.name.clone()))));
     out.extend(cat.functions.values().filter(|f| f.oid != oid && body_calls(cat, info, f).contains(&oid)).map(|f| (f.oid, Dependent::Function(f.clone()))));
+    out.extend(cat.triggers.values().flat_map(|l| l.iter()).filter(|t| t.func == oid).map(|t| (t.oid, Dependent::Trigger(crate::trigger::describe(cat, t), t.oid))));
     out.sort_by_key(|x| x.0);
     out.into_iter().map(|x| x.1).collect()
 }
@@ -1202,6 +1212,7 @@ impl Call {
         let mut info = info.clone();
         let names = self.func.params.iter().filter(|p| p.is_input()).map(|p| p.name.clone()).collect();
         info.fn_args = Some(Arc::new(FnArgs { function: self.func.name.clone(), names, scope: None }));
+        info.transitions = Default::default();
         if !self.func.config.is_empty() {
             let mut s = (*info.settings).clone();
             s.extend(self.func.config.iter().map(|(n, v)| (n.to_lowercase(), v.clone())));

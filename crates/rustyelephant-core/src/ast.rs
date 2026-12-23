@@ -18,6 +18,11 @@ pub enum Statement {
     DropFunction { kind: RoutineKind, names: Vec<FunctionRef>, if_exists: bool, cascade: bool },
     /// DO [LANGUAGE name] 'body'; where the text starts, as body_at
     Do { language: String, body: String, at: Option<(usize, bool)> },
+    CreateTrigger(Box<CreateTriggerStmt>),
+    /// DROP TRIGGER [IF EXISTS] name ON table [CASCADE | RESTRICT]
+    DropTrigger { name: String, table: String, if_exists: bool },
+    /// ALTER TRIGGER name ON table RENAME TO new
+    RenameTrigger { name: String, table: String, to: String },
     /// CALL name(args): an Expr::Func
     Call(Box<Expr>),
     CreateTable(CreateTableStmt),
@@ -654,6 +659,50 @@ pub enum CommentOn {
     Constraint(String, String),
     Schema(String),
     Function(RoutineKind, FunctionRef),
+    /// TRIGGER name ON table
+    Trigger(String, String),
+}
+
+/// CreateTrigStmt
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateTriggerStmt {
+    pub or_replace: bool,
+    pub constraint: bool,
+    pub name: String,
+    pub timing: TriggerTiming,
+    pub insert: bool,
+    pub update: bool,
+    pub delete: bool,
+    pub truncate: bool,
+    /// UPDATE OF these
+    pub columns: Vec<String>,
+    pub table: String,
+    /// FROM table, of a constraint trigger
+    pub from: Option<String>,
+    pub deferrable: bool,
+    pub deferred: bool,
+    /// REFERENCING: is it NEW, is it a TABLE, the name
+    pub referencing: Vec<(bool, bool, String)>,
+    /// FOR EACH ROW
+    pub row: bool,
+    pub when: Option<Expr>,
+    pub func: String,
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TriggerTiming {
+    Before,
+    After,
+    InsteadOf,
+}
+
+/// ENABLE and DISABLE TRIGGER
+#[derive(Debug, Clone, PartialEq)]
+pub enum TriggerSet {
+    Named(String),
+    All,
+    User,
 }
 
 /// GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY [ ( options ) ]
@@ -923,6 +972,8 @@ pub enum AlterAction {
     DropIdentity { column: String, if_exists: bool },
     /// OWNER TO role
     OwnerTo { role: String },
+    /// ENABLE [REPLICA | ALWAYS] / DISABLE TRIGGER; the state, as tgenabled
+    EnableTrigger { which: TriggerSet, state: char },
 }
 
 impl TypeName {

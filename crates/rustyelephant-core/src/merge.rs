@@ -18,6 +18,7 @@ use crate::pg_err;
 use crate::plan::{BExpr, JoinType, OutputColumn, Plan, Query};
 use crate::rewrite::{Command, InsertItem, Target, TargetRel, resolve, substitute};
 use crate::ri::Event;
+use crate::trigger::{Firing, Op};
 use crate::storage::{Storage, Txn};
 use crate::types::{DataType, Datum};
 use std::collections::BTreeSet;
@@ -183,6 +184,9 @@ pub(crate) fn plan<'c>(cat: &'c Catalog, info: &SessionInfo, m: &MergeStmt, a: A
         acts.push((w.kind, cond, act));
     }
     let target = resolve(cat, info, rel, Command::Delete, &mut vec![]).map_err(view_error)?;
+    if target.instead || acts.iter().any(|a| matches!(&a.2, Act::Insert(t, ..) | Act::Update(t, _) if t.instead)) {
+        return pg_err!(code::FEATURE_NOT_SUPPORTED, "MERGE into a view with INSTEAD OF triggers is not implemented yet");
+    }
     let alias = match rel {
         TargetRel::Table(t) => m.alias.clone().unwrap_or(t.name.clone()),
         TargetRel::View(_) => target.alias.clone(),
@@ -277,6 +281,21 @@ pub(crate) fn merge(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionI
     }
     let p = plan(cat, info, m, a, ps)?;
     let t = p.target.table;
+    let mut updated: Vec<usize> = vec![];
+    let has = |f: &dyn Fn(&Act) -> bool| p.when.iter().any(|w| f(&w.2));
+    let (ins, upd, del) = (has(&|a| matches!(a, Act::Insert(..))), has(&|a| matches!(a, Act::Update(..))), has(&|a| matches!(a, Act::Delete)));
+    for (_, _, a) in &p.when {
+        if let Act::Update(_, sets) = a {
+            updated.extend(sets.iter().map(|s| s.0));
+        }
+    }
+    let ops: Vec<Op> = [(ins, Op::Insert), (upd, Op::Update), (del, Op::Delete)].into_iter().filter(|o| o.0).map(|o| o.1).collect();
+    let fire = Firing::new(storage, txn, cat, info, t, &updated);
+    let hidden = engine::before_statement(storage, txn, cat, info, &fire, &ops, param_types, &m.with, || Statement::Merge(Box::new(m.clone())))?;
+    let before = |op: Op, old: Option<&Row>, new: Option<&Row>| match &fire {
+        Some(f) => f.row(TriggerTiming::Before, op, old, new),
+        None => Ok(new.or(old).cloned()),
+    };
     let n = t.columns.len();
     let checks = crate::ri::compile_checks(cat, info, t)?;
     let mut todo = Todo::default();
@@ -318,6 +337,9 @@ pub(crate) fn merge(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionI
                 Some(Act::Delete) => {
                     once(&mut todo)?;
                     let old = row[..n].to_vec();
+                    if before(Op::Delete, Some(&old), None)?.is_none() {
+                        continue;
+                    }
                     todo.deletes.push((key, old.clone()));
                     (Do::Delete(todo.deletes.len() - 1), old.clone(), Some(old), None, "DELETE")
                 }
@@ -330,16 +352,28 @@ pub(crate) fn merge(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionI
                             SetTo::Default => eval_default(ctx.rows, cat, t, *ci, info)?,
                         };
                     }
+                    if fire.is_some() {
+                        once(&mut todo)?;
+                        match before(Op::Update, Some(&old), Some(&new))? {
+                            Some(r) => new = r,
+                            None => continue,
+                        }
+                    }
                     check_not_null(t, &new)?;
                     crate::ri::check_row(t, &checks, &new, &ctx)?;
                     target.check_new_row(&new, &ctx)?;
-                    once(&mut todo)?;
+                    if fire.is_none() {
+                        once(&mut todo)?;
+                    }
                     todo.updates.push((key, old.clone(), new.clone()));
                     (Do::Update(todo.updates.len() - 1), new.clone(), Some(old), Some(new), "UPDATE")
                 }
                 Some(Act::Insert(target, items, vals)) => {
                     let vals = vals.iter().map(|v| v.as_ref().map(|e| eval(e, &row, &ctx, None)).transpose()).collect::<PgResult<Vec<_>>>()?;
-                    let new = engine::new_row(cat, info, t, items, vals, &checks, &ctx)?;
+                    let new = engine::fill_row(cat, info, t, items, vals, &ctx)?;
+                    let Some(new) = before(Op::Insert, None, Some(&new))? else { continue };
+                    check_not_null(t, &new)?;
+                    crate::ri::check_row(t, &checks, &new, &ctx)?;
                     target.check_new_row(&new, &ctx)?;
                     todo.inserts.push(new.clone());
                     (Do::Insert, new.clone(), None, Some(new), "INSERT")
@@ -358,7 +392,12 @@ pub(crate) fn merge(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionI
     }
     // an error here is for after the writes, as with INSERT
     let returned = returning_rows(storage, txn, cat, info, &p, &todo, params);
-    let (done, count) = write(storage, txn, t, &mut todo, cat, info, ri)?;
+    let ops = ops.into_iter().rev().collect();
+    let (done, count) = write(storage, txn, t, &mut todo, cat, info, ri, ops, updated).map_err(|e| match e.sqlstate {
+        "27000" => PgError { message: e.message.replace("to be updated was", "to be updated or deleted was").replace("to be deleted was", "to be updated or deleted was"), ..e },
+        _ => e,
+    })?;
+    storage.hide_as_before(txn, hidden);
     let mut rows = returned?.into_iter();
     let mut out = ExecResult::command(format!("MERGE {count}"));
     if let Some((_, cols)) = p.returning {
@@ -409,7 +448,8 @@ fn returning_rows(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInf
 /// Which deletes and updates were done, and the number of all changes
 type Done = ((Vec<bool>, Vec<bool>), usize);
 
-fn write(storage: &Storage, txn: &Txn, t: &Table, todo: &mut Todo, cat: &Catalog, info: &SessionInfo, ri: &mut crate::ri::RiState) -> PgResult<Done> {
+#[allow(clippy::too_many_arguments)]
+fn write(storage: &Storage, txn: &Txn, t: &Table, todo: &mut Todo, cat: &Catalog, info: &SessionInfo, ri: &mut crate::ri::RiState, ops: Vec<Op>, columns: Vec<usize>) -> PgResult<Done> {
     let (mut deleted, mut updated) = (Vec::new(), Vec::new());
     let mut events: Vec<Event> = Vec::new();
     events.extend(engine::write_delete(storage, txn, t, std::mem::take(&mut todo.deletes), &mut deleted)?.into_iter().map(Event::Delete));
@@ -419,6 +459,6 @@ fn write(storage: &Storage, txn: &Txn, t: &Table, todo: &mut Todo, cat: &Catalog
     engine::write_insert(storage, txn, t, &todo.inserts)?;
     events.extend(std::mem::take(&mut todo.inserts).into_iter().map(Event::Insert));
     let n = events.len();
-    crate::ri::after_statement(&mut crate::ri::RiCtx::new(storage, txn, cat, info, ri), t, events)?;
+    crate::ri::after_statement(&mut crate::ri::RiCtx::new(storage, txn, cat, info, ri), t, crate::ri::Batch { table: t.name.clone(), events, ops, updated: columns })?;
     Ok(((deleted, updated), n))
 }

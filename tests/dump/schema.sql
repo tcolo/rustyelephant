@@ -90,3 +90,31 @@ CREATE PROCEDURE log_twice(who text) LANGUAGE plpgsql AS $_$ BEGIN CALL note_it(
 CREATE TABLE uses_functions (id int PRIMARY KEY DEFAULT doubled(21), name text DEFAULT full_name('Ann'), CONSTRAINT even CHECK (doubled(id) > 0));
 INSERT INTO uses_functions DEFAULT VALUES;
 CREATE VIEW named AS SELECT full_name(c.email, c.name) AS who, doubled(c.id) AS twice, s.email AS spender FROM customers c JOIN spenders(1) s ON c.id = s.id;
+CREATE TABLE changes (n int PRIMARY KEY GENERATED ALWAYS AS IDENTITY, what text, who text);
+CREATE FUNCTION note_change() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO changes (what, who) VALUES (TG_NAME || ' ' || TG_OP, coalesce(TG_ARGV[0], '-'));
+  RETURN coalesce(NEW, OLD);
+END $$;
+CREATE FUNCTION count_changes() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO changes (what) SELECT 'rows ' || count(*) FROM fresh; RETURN NULL; END $$;
+CREATE TABLE watched (id int PRIMARY KEY, name text, "Odd Column" int);
+CREATE TRIGGER a_row BEFORE INSERT OR DELETE OR UPDATE OF name, "Odd Column" ON watched FOR EACH ROW EXECUTE FUNCTION note_change('it''s', '\back', '');
+CREATE TRIGGER "B when" AFTER UPDATE ON watched FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.* AND NEW."Odd Column" > 1 AND OLD.name || 'x' <> 'yx') EXECUTE FUNCTION note_change();
+CREATE TRIGGER c_tables AFTER INSERT ON watched REFERENCING NEW TABLE AS fresh FOR EACH STATEMENT EXECUTE FUNCTION count_changes();
+CREATE TRIGGER d_truncate BEFORE TRUNCATE ON watched EXECUTE FUNCTION note_change();
+CREATE CONSTRAINT TRIGGER e_later AFTER INSERT ON watched DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION note_change('later');
+CREATE CONSTRAINT TRIGGER f_from AFTER INSERT OR UPDATE ON watched FROM changes NOT DEFERRABLE FOR EACH ROW WHEN (NEW.id > 0) EXECUTE FUNCTION note_change();
+CREATE TRIGGER g_off BEFORE UPDATE ON watched FOR EACH ROW EXECUTE FUNCTION note_change();
+CREATE TRIGGER h_replica BEFORE UPDATE ON watched FOR EACH ROW EXECUTE FUNCTION note_change();
+CREATE TRIGGER i_always BEFORE UPDATE ON watched FOR EACH ROW EXECUTE FUNCTION note_change();
+CREATE TRIGGER z_same BEFORE UPDATE ON watched FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger();
+ALTER TABLE watched DISABLE TRIGGER g_off;
+ALTER TABLE watched ENABLE REPLICA TRIGGER h_replica;
+ALTER TABLE watched ENABLE ALWAYS TRIGGER i_always;
+COMMENT ON TRIGGER a_row ON watched IS 'the first one''s comment';
+INSERT INTO watched VALUES (1, 'x', 1), (2, 'y', 2);
+UPDATE watched SET "Odd Column" = 5;
+CREATE VIEW watched_names AS SELECT id, upper(name) AS name FROM watched;
+CREATE FUNCTION rename_watched() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE watched SET name = lower(NEW.name) WHERE id = OLD.id; RETURN NEW; END $$;
+CREATE TRIGGER instead INSTEAD OF UPDATE ON watched_names FOR EACH ROW EXECUTE FUNCTION rename_watched();
+UPDATE watched_names SET name = 'ZED' WHERE id = 2;

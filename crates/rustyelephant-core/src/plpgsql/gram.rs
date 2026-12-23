@@ -736,6 +736,9 @@ impl<'a> Gram<'a> {
             self.variable("$0", t.clone(), true);
         }
         if sig.trigger {
+            if !sig.params.is_empty() {
+                return Err(PgError::new("42P13", "trigger functions cannot have declared arguments").with_hint("The arguments of the trigger can be accessed through TG_NARGS and TG_ARGV instead."));
+            }
             for n in ["new", "old"] {
                 self.variable(n, PlType::Record, true);
             }
@@ -1428,6 +1431,17 @@ impl<'a> Gram<'a> {
             Tk::Kw(w @ ("call" | "do")) => {
                 self.unlex();
                 let e = self.read_stmt()?;
+                if let Parsed::Sql(Statement::Call(c)) = &e.parsed
+                    && let crate::ast::Expr::Func { args, .. } = &**c
+                {
+                    // fields that take the values of output parameters
+                    for a in args {
+                        let a = if let crate::ast::Expr::NamedArg { arg, .. } = a { arg } else { a };
+                        if let crate::ast::Expr::ColumnRef(parts, _) = a {
+                            self.find_datum(parts);
+                        }
+                    }
+                }
                 some(Kind::Call(e, w == "call"))
             }
             Tk::Kw("get") => {

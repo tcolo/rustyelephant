@@ -44,6 +44,13 @@ pub fn deparse_for_explain(n: &Node, vars: &[(String, String)], qualify: bool) -
     c.buf
 }
 
+/// A condition on the columns of several relations, always qualified
+pub fn deparse_condition(n: &Node, vars: Vec<(String, String)>, flags: u32) -> String {
+    let mut c = Ctx { levels: vec![vars], varprefix: true, flags, ..Default::default() };
+    c.rule_expr(n, false);
+    c.buf
+}
+
 /// get_query_def() of an analyzed view query (viewdef.rs), with
 /// wrapColumn WRAP_COLUMN_DEFAULT (0); `qualify`: relations of schema
 /// public are not on the search path
@@ -131,7 +138,7 @@ fn parent_is_cast_or_sql_syntax(parent: &Node) -> Option<bool> {
 /// isSimpleNode()
 fn is_simple_node(node: &Node, parent: &Node, flags: u32) -> bool {
     match node {
-        Node::Const { .. } | Node::Var { .. } | Node::Param { .. } | Node::SubscriptingRef { .. } => true,
+        Node::Const { .. } | Node::Var { .. } | Node::Param { .. } | Node::SubscriptingRef { .. } | Node::RowExpr { explicit: false, .. } => true,
         Node::ArrayExpr { .. }
         | Node::CoalesceExpr { .. }
         | Node::MinMaxExpr { .. }

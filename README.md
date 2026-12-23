@@ -154,7 +154,7 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **Check options:** `LOCAL` and `CASCADED`, given as `WITH ... CHECK OPTION`, as `CREATE VIEW ... WITH (check_option = ...)` or with `ALTER VIEW ... SET / RESET (check_option)`. They are checked for each new row, innermost view first.
 - **View column defaults:** `ALTER VIEW ... ALTER COLUMN ... SET / DROP DEFAULT`; they win over the table's defaults for rows inserted through the view.
 - **What is updatable:** `pg_relation_is_updatable`, `pg_column_is_updatable`, and `is_updatable` / `is_insertable_into` in information_schema.
-- **Not yet:** INSTEAD OF triggers and rules, the `security_barrier` and `security_invoker` options; restoring a dump of a view with a whole-row column (`x.*::tab`); `CREATE RECURSIVE VIEW`, `WITH` in a view's query, materialized views, and renaming a table or column that a view uses.
+- **Not yet:** rules, the `security_barrier` and `security_invoker` options; restoring a dump of a view with a whole-row column (`x.*::tab`); `CREATE RECURSIVE VIEW`, `WITH` in a view's query, materialized views, and renaming a table or column that a view uses.
 
 ## UPDATE ... FROM and DELETE ... USING
 
@@ -203,7 +203,7 @@ A whole row (`RETURNING old`) in which every column is NULL is shown as NULL, no
 
 Differences and limits:
 
-- **Languages:** `sql` and `plpgsql`. Functions in C, triggers, and aggregates and window functions of your own are not implemented yet.
+- **Languages:** `sql` and `plpgsql`. Functions in C, and aggregates and window functions of your own are not implemented yet.
 - **Rows of tables** can be returned, but are not argument types yet, and the result column is described as `record`. `(f(x)).column` is not parsed yet.
 - **In a `LANGUAGE sql` body:** no CREATE, DROP, COPY or other utility statements yet.
 - **`SETOF` functions** in the select list must be the whole expression. In FROM they are always run as functions; PostgreSQL inlines simple ones, which shows in EXPLAIN.
@@ -229,13 +229,32 @@ Speed, against PostgreSQL 19 on the same machine: loops and arithmetic take 4 to
 Not yet, or different:
 
 - **`COMMIT` and `ROLLBACK`** in procedures and `DO` blocks, and `SET CONSTRAINTS` in functions.
-- **Trigger functions** can be created, but there is no `CREATE TRIGGER`.
 - **Assignment** to a slice (`a[1:2]`) or to a part of a field (`r.f[1]`), and `(expression).field`.
 - **`FOR` over a query** and cursors read all rows before the first one is used, so a loop over a very large result needs memory for it.
 - **`WHERE CURRENT OF`** and COPY to or from files.
 - **Immutable functions** in PL/pgSQL are not evaluated in planning.
 - **A function that waits for a locked row** in READ COMMITTED runs again from the start of the client's statement, with what it did undone; its notices are sent once.
 - `refcursor` values are described as `text`. `plpgsql.extra_warnings` and `extra_errors` have no effect. PL/pgSQL's reserved words are accepted as field names.
+
+## Triggers
+
+`CREATE [OR REPLACE] [CONSTRAINT] TRIGGER` on tables and views, with trigger functions in PL/pgSQL.
+
+- **When:** `BEFORE`, `AFTER` and `INSTEAD OF` (on views); `INSERT`, `UPDATE [OF columns]`, `DELETE` and `TRUNCATE`; `FOR EACH ROW` or `STATEMENT`; `WHEN (condition)`. They fire in the order of their names, for INSERT, UPDATE, DELETE, MERGE, ON CONFLICT, COPY, TRUNCATE and the actions of foreign keys.
+- **What a function gets:** `NEW`, `OLD`, `TG_OP` and the other `TG_` variables, arguments, and transition tables (`REFERENCING OLD TABLE AS ... NEW TABLE AS ...`). A `BEFORE` trigger can change the row or skip it.
+- **Constraint triggers** can be `DEFERRABLE`; the deferred ones run at COMMIT, or when `SET CONSTRAINTS` asks for them.
+- **Views** with `INSTEAD OF` triggers take INSERT, UPDATE and DELETE, whatever their query is.
+- **Changing them:** `ALTER TRIGGER ... RENAME`, `COMMENT ON TRIGGER`, `DROP TRIGGER`, and `ALTER TABLE ... ENABLE [REPLICA | ALWAYS] / DISABLE TRIGGER name | ALL | USER`. `DISABLE TRIGGER ALL` also turns off the table's foreign key checks, as `pg_dump --disable-triggers` expects.
+- **Catalogs:** `pg_trigger`, `pg_get_triggerdef`, `pg_trigger_depth()`, `information_schema.triggers`, psql's `\d`, and pg_dump.
+- **Speed**, against PostgreSQL 19 on the same machine: updating 50,000 rows with a BEFORE and an AFTER row trigger takes 3.6 times as long, a statement trigger that copies a transition table of 100,000 rows 4 times.
+
+Not yet, or different:
+
+- **`ON CONFLICT` and `MERGE`** decide about all rows before they write, so their `BEFORE` row triggers do not see the statement's earlier rows.
+- **On views with `INSTEAD OF` triggers:** MERGE, some forms of ON CONFLICT, and EXPLAIN.
+- **Trigger functions in C:** only `suppress_redundant_updates_trigger()`.
+- **`pg_trigger`** does not list the internal triggers of foreign keys.
+- **Event triggers** and `CREATE RULE` do not exist.
 
 ## INSERT ... ON CONFLICT
 
@@ -399,7 +418,7 @@ What it takes:
 - **search_path:** with `public` off the path (pg_dump sets it empty), `pg_get_expr` and `pg_get_constraintdef` qualify relation names as PostgreSQL does (`nextval('public.s'::regclass)`, `REFERENCES public.t(id)`). Name lookup itself still finds `public` objects either way.
 - **COMMENT ON** `TABLE`, `COLUMN`, `INDEX`, `SEQUENCE`, `CONSTRAINT ... ON` and `SCHEMA public`, with PostgreSQL's errors; NULL or `''` removes a comment. Comments are kept with the objects' definitions, so they follow renames and go with drops, and they show in `pg_description`, `obj_description()`, `col_description()` and psql's `\d+` and `\dn+`. The public schema keeps its default comment ("standard public schema") until it is changed.
 
-Not yet: restoring `pg_dumpall` output (`CREATE ROLE`, `CREATE DATABASE`), and other object kinds a dump can contain (types, triggers, extensions, ...).
+Not yet: restoring `pg_dumpall` output (`CREATE ROLE`, `CREATE DATABASE`), and other object kinds a dump can contain (types, extensions, ...).
 
 ## Testing
 
@@ -422,6 +441,7 @@ python3 tests/driver/ddl_race_check.py 5440       # concurrent DDL on the same t
 python3 tests/driver/concurrent_dml_check.py 5440 # concurrent single statements, simple and extended protocol
 python3 tests/driver/deep_query_check.py 5440     # very deep and very long statements
 python3 tests/driver/json_check.py 5433 5440      # json and jsonb parameters and results, text and binary
+python3 tests/driver/trigger_check.py 5433 5440   # notices, deferred triggers, concurrent totals
 python3 tests/driver/sequence_check.py 5433 5440  # currval/lastval per session, concurrent nextval
 python3 tests/storage/crash_and_concurrency.py target/release/rustyelephant-server
 tests/pg_regress/run.py --psql /path/to/pg19/bin/psql  # PostgreSQL's own regression suite

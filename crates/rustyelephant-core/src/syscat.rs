@@ -221,7 +221,7 @@ pub fn quote_literal_e(s: &str) -> String {
     }
 }
 
-fn quote_literal(s: &str) -> String {
+pub fn quote_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
@@ -313,7 +313,7 @@ static RELS: &[RelDef] = &[
     rel!(PC, "pg_publication_rel", 6106, 'r', "oid oid, prpubid oid, prrelid oid, prexcept boolean, prqual pg_node_tree, prattrs int2vector"),
     rel!(PC, "pg_inherits", 2611, 'r', "inhrelid oid, inhparent oid, inhseqno integer, inhdetachpending boolean"),
     rel!(PC, "pg_partitioned_table", 3350, 'r', "partrelid oid, partstrat \"char\", partnatts smallint, partdefid oid, partattrs int2vector, partclass oidvector, partcollation oidvector, partexprs pg_node_tree"),
-    rel!(PC, "pg_trigger", 2620, 'r', "oid oid, tgrelid oid, tgparentid oid, tgname name, tgfoid oid, tgtype smallint, tgenabled \"char\", tgisinternal boolean, tgconstrrelid oid, tgconstrindid oid, tgconstraint oid, tgdeferrable boolean, tginitdeferred boolean, tgnargs smallint, tgattr int2vector, tgargs text, tgqual pg_node_tree, tgoldtable name, tgnewtable name"),
+    rel!(PC, "pg_trigger", 2620, 'r', "oid oid, tgrelid oid, tgparentid oid, tgname name, tgfoid oid, tgtype smallint, tgenabled \"char\", tgisinternal boolean, tgconstrrelid oid, tgconstrindid oid, tgconstraint oid, tgdeferrable boolean, tginitdeferred boolean, tgnargs smallint, tgattr int2vector, tgargs bytea, tgqual pg_node_tree, tgoldtable name, tgnewtable name"),
     rel!(PC, "pg_rewrite", 2618, 'r', "oid oid, rulename name, ev_class oid, ev_type \"char\", ev_enabled \"char\", is_instead boolean, ev_qual pg_node_tree, ev_action pg_node_tree"),
     rel!(PC, "pg_sequence", 2224, 'r', "seqrelid oid, seqtypid oid, seqstart bigint, seqincrement bigint, seqmax bigint, seqmin bigint, seqcache bigint, seqcycle boolean"),
     rel!(PC, "pg_proc", 1255, 'r', "oid oid, proname name, pronamespace oid, proowner oid, prolang oid, procost real, prorows real, provariadic oid, prosupport regproc, prokind \"char\", prosecdef boolean, proleakproof boolean, proisstrict boolean, proretset boolean, provolatile \"char\", proparallel \"char\", pronargs smallint, pronargdefaults smallint, prorettype oid, proargtypes oidvector, proallargtypes oid[], proargmodes \"char\"[], proargnames text[], proargdefaults pg_node_tree, protrftypes oid[], prosrc text, probin text, prosqlbody pg_node_tree, proconfig text[], proacl text[]"),
@@ -364,6 +364,8 @@ static RELS: &[RelDef] = &[
     rel!(IS, "referential_constraints", 13446, 'v', "constraint_catalog name, constraint_schema name, constraint_name name, unique_constraint_catalog name, unique_constraint_schema name, unique_constraint_name name, match_option text, update_rule text, delete_rule text"),
     rel!(IS, "key_column_usage", 13436, 'v', "constraint_catalog name, constraint_schema name, constraint_name name, table_catalog name, table_schema name, table_name name, column_name name, ordinal_position int4, position_in_unique_constraint int4"),
     rel!(IS, "views", 13591, 'v', "table_catalog name, table_schema name, table_name name, view_definition text, check_option text, is_updatable text, is_insertable_into text, is_trigger_updatable text, is_trigger_deletable text, is_trigger_insertable_into text"),
+    rel!(IS, "triggers", 13548, 'v', "trigger_catalog name, trigger_schema name, trigger_name name, event_manipulation text, event_object_catalog name, event_object_schema name, event_object_table name, action_order int4, action_condition text, action_statement text, action_orientation text, action_timing text, action_reference_old_table name, action_reference_new_table name, action_reference_old_row name, action_reference_new_row name, created timestamptz"),
+    rel!(IS, "triggered_update_columns", 13543, 'v', "trigger_catalog name, trigger_schema name, trigger_name name, event_object_catalog name, event_object_schema name, event_object_table name, event_object_column name"),
     rel!(IS, "sequences", 13494, 'v', "sequence_catalog name, sequence_schema name, sequence_name name, data_type text, numeric_precision int4, numeric_precision_radix int4, numeric_scale int4, start_value text, minimum_value text, maximum_value text, increment text, cycle_option text"),
 ];
 
@@ -973,6 +975,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("relfilenode", o(tb.oid)),
                     ("reltuples", Datum::Float4(-1.0)),
                     ("relhasindex", b(!idx.is_empty())),
+                    ("relhastriggers", b(has_triggers(cat, tb.oid, Some(tb)))),
                     ("relpersistence", t("p")),
                     ("relkind", t("r")),
                     ("relnatts", i2(tb.columns.len() as i64)),
@@ -1018,6 +1021,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("reltuples", Datum::Float4(-1.0)),
                     ("relpersistence", t("p")),
                     ("relkind", t("v")),
+                    ("relhastriggers", b(has_triggers(cat, v.oid, None))),
                     ("relnatts", i2(v.columns.len() as i64)),
                     ("relhasrules", b(true)),
                     ("relispopulated", b(true)),
@@ -1335,6 +1339,11 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     d(f.oid, 1255, 0, c);
                 }
             }
+            for g in cat.triggers.values().flat_map(|l| l.iter()) {
+                if let Some(c) = &g.comment {
+                    d(g.oid, 2620, 0, c);
+                }
+            }
             for v in cat.views.values() {
                 use crate::catalog::CommentTarget as T;
                 for (k, text) in &v.comments {
@@ -1382,6 +1391,15 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("deptype", t(deptype)),
                 ]);
             };
+            for g in cat.triggers.values().flat_map(|l| l.iter()) {
+                if g.func >= 16384 {
+                    dep(2620, g.oid, 1255, g.func, 0, "n");
+                }
+                dep(2620, g.oid, 1259, g.rel, 0, "a");
+                if g.from != 0 {
+                    dep(2620, g.oid, 1259, g.from, 0, "a");
+                }
+            }
             // relations are in their schema
             for tb in cat.tables.values() {
                 dep(1259, tb.oid, 2615, NS_PUBLIC, 0, "n");
@@ -1623,7 +1641,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         }
         (PC, "pg_tables") => {
             for tb in cat.tables.values() {
-                push(vec![("schemaname", t("public")), ("tablename", t(&tb.name)), ("tableowner", t(&user)), ("tablespace", Datum::Null), ("hasindexes", b(!table_indexes(tb).is_empty()))]);
+                push(vec![("schemaname", t("public")), ("tablename", t(&tb.name)), ("tableowner", t(&user)), ("tablespace", Datum::Null), ("hasindexes", b(!table_indexes(tb).is_empty())), ("hastriggers", b(has_triggers(cat, tb.oid, Some(tb))))]);
             }
             for d in RELS.iter().filter(|d| d.kind == 'r') {
                 push(vec![("schemaname", t(d.schema)), ("tablename", t(d.name)), ("tableowner", t(&user)), ("tablespace", Datum::Null)]);
@@ -1650,17 +1668,18 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         }
         (IS, "views") => {
             for v in cat.views.values() {
+                let instead = |op| crate::trigger::of(cat, v.oid).iter().any(|g| g.tgtype() & 64 != 0 && g.on(op));
                 push(vec![
                     ("table_catalog", t(&db)),
                     ("table_schema", t("public")),
                     ("table_name", t(&v.name)),
                     ("view_definition", t(crate::viewdef::viewdef(cat, sess, v, false))),
                     ("check_option", t(v.check_option.as_ref().map(|c| c.to_uppercase()).unwrap_or_else(|| "NONE".into()))),
-                    ("is_updatable", yn(crate::rewrite::updatable_events(cat, sess, v.oid, None) & 20 == 20)),
-                    ("is_insertable_into", yn(crate::rewrite::updatable_events(cat, sess, v.oid, None) & crate::rewrite::EVENT_INSERT != 0)),
-                    ("is_trigger_updatable", yn(false)),
-                    ("is_trigger_deletable", yn(false)),
-                    ("is_trigger_insertable_into", yn(false)),
+                    ("is_updatable", yn(crate::rewrite::updatable_events(cat, sess, v.oid, false, None) & 20 == 20)),
+                    ("is_insertable_into", yn(crate::rewrite::updatable_events(cat, sess, v.oid, false, None) & crate::rewrite::EVENT_INSERT != 0)),
+                    ("is_trigger_updatable", yn(instead(crate::trigger::Op::Update))),
+                    ("is_trigger_deletable", yn(instead(crate::trigger::Op::Delete))),
+                    ("is_trigger_insertable_into", yn(instead(crate::trigger::Op::Insert))),
                 ]);
             }
         }
@@ -1725,7 +1744,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("user_defined_type_catalog", Datum::Null),
                     ("user_defined_type_schema", Datum::Null),
                     ("user_defined_type_name", Datum::Null),
-                    ("is_insertable_into", yn(crate::rewrite::updatable_events(cat, sess, v.oid, None) & crate::rewrite::EVENT_INSERT != 0)),
+                    ("is_insertable_into", yn(crate::rewrite::updatable_events(cat, sess, v.oid, false, None) & crate::rewrite::EVENT_INSERT != 0)),
                     ("is_typed", yn(false)),
                 ]);
             }
@@ -1771,7 +1790,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     let mut r = info_column(&db, "public", &v.name, i + 1, n, ty, true, view_default_expr(v, i + 1, false, public_visible(sess)));
                     for (k, val) in r.iter_mut() {
                         if *k == "is_updatable" {
-                            *val = yn(crate::rewrite::column_is_updatable(cat, sess, v.oid, i as i64 + 1));
+                            *val = yn(crate::rewrite::column_is_updatable(cat, sess, v.oid, i as i64 + 1, false));
                         }
                     }
                     push(r);
@@ -2059,11 +2078,94 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 ("lanvalidator", o(13671)),
             ]);
         }
-        // empty in this server: no comments, policies, publications,
-        // inheritance, triggers, rules, functions, extensions, ...
+        (PC, "pg_trigger") => {
+            for g in cat.triggers.values().flat_map(|l| l.iter()) {
+                let Some((_, columns)) = crate::trigger::relation(cat, g.rel) else { continue };
+                let attrs = g.def.columns.iter().filter_map(|c| columns.iter().position(|x| x.0 == *c)).map(|i| i2(i as i64 + 1)).collect();
+                let args = g.def.args.iter().flat_map(|a| a.bytes().chain([0])).collect::<Vec<u8>>();
+                push(vec![
+                    ("oid", o(g.oid)),
+                    ("tgrelid", o(g.rel)),
+                    ("tgname", t(&g.def.name)),
+                    ("tgfoid", o(g.func)),
+                    ("tgtype", i2(g.tgtype() as i64)),
+                    ("tgenabled", t(g.enabled.to_string())),
+                    ("tgconstrrelid", o(g.from)),
+                    ("tgconstraint", o(if g.def.constraint { g.oid } else { 0 })),
+                    ("tgdeferrable", b(g.def.deferrable)),
+                    ("tginitdeferred", b(g.def.deferred)),
+                    ("tgnargs", i2(g.def.args.len() as i64)),
+                    ("tgattr", Datum::Array(std::sync::Arc::new(ArrayVal { lower: 0, items: attrs, elem_oid: 21, vector: true }))),
+                    ("tgargs", Datum::Bytea(args.into())),
+                    ("tgqual", g.def.when.as_ref().map_or(Datum::Null, |w| t(format!("{{{}}}", w.to_sql())))),
+                    ("tgoldtable", g.old_table().map_or(Datum::Null, |n| t(n))),
+                    ("tgnewtable", g.new_table().map_or(Datum::Null, |n| t(n))),
+                ]);
+            }
+        }
+        (IS, "triggers") => {
+            use crate::trigger::Op;
+            for list in cat.triggers.values() {
+                for op in [Op::Insert, Op::Delete, Op::Update] {
+                    for (i, g) in list.iter().enumerate().filter(|(_, g)| g.on(op)) {
+                        let Some((table, _)) = crate::trigger::relation(cat, g.rel) else { continue };
+                        let order = list[..i].iter().filter(|x| x.on(op) && x.tgtype() & 67 == g.tgtype() & 67).count() as i64 + 1;
+                        let def = g.definition(cat, sess, false).unwrap_or_default();
+                        let run = def.rfind("EXECUTE FUNCTION").unwrap_or(0);
+                        let name = |n: Option<&str>| n.map_or(Datum::Null, |n| t(n));
+                        push(vec![
+                            ("trigger_catalog", t(&db)),
+                            ("trigger_schema", t("public")),
+                            ("trigger_name", t(&g.def.name)),
+                            ("event_manipulation", t(op.name())),
+                            ("event_object_catalog", t(&db)),
+                            ("event_object_schema", t("public")),
+                            ("event_object_table", t(table)),
+                            ("action_order", i4(order)),
+                            ("action_condition", def.find(" WHEN (").filter(|_| g.def.when.is_some()).map_or(Datum::Null, |w| t(&def[w + 7..run - 2]))),
+                            ("action_statement", t(&def[run..])),
+                            ("action_orientation", t(if g.def.row { "ROW" } else { "STATEMENT" })),
+                            ("action_timing", t(["AFTER", "BEFORE", "INSTEAD OF"][match g.tgtype() & 66 {
+                                2 => 1,
+                                64 => 2,
+                                _ => 0,
+                            }])),
+                            ("action_reference_old_table", name(g.old_table())),
+                            ("action_reference_new_table", name(g.new_table())),
+                            ("action_reference_old_row", Datum::Null),
+                            ("action_reference_new_row", Datum::Null),
+                            ("created", Datum::Null),
+                        ]);
+                    }
+                }
+            }
+        }
+        (IS, "triggered_update_columns") => {
+            for g in cat.triggers.values().flat_map(|l| l.iter()) {
+                let Some((table, _)) = crate::trigger::relation(cat, g.rel) else { continue };
+                for c in &g.def.columns {
+                    push(vec![
+                        ("trigger_catalog", t(&db)),
+                        ("trigger_schema", t("public")),
+                        ("trigger_name", t(&g.def.name)),
+                        ("event_object_catalog", t(&db)),
+                        ("event_object_schema", t("public")),
+                        ("event_object_table", t(table)),
+                        ("event_object_column", t(c)),
+                    ]);
+                }
+            }
+        }
+        // empty in this server: no policies, publications, inheritance,
+        // rules, extensions, ...
         _ => {}
     }
     out
+}
+
+/// relhastriggers: foreign keys are triggers too
+fn has_triggers(cat: &Catalog, oid: u32, t: Option<&Table>) -> bool {
+    cat.triggers.contains_key(&oid) || t.is_some_and(|t| !t.fkeys.is_empty() || !cat.referencing(&t.name).is_empty())
 }
 
 fn info_column(db: &str, schema: &str, table: &str, pos: usize, name: &str, ty: &DataType, nullable: bool, default: Option<String>) -> Vec<(&'static str, Datum)> {
@@ -2207,6 +2309,9 @@ pub enum CatFunc {
     ArrayPosition,
     ArrayRemove,
     PgBackendPid,
+    TriggerDepth,
+    /// pg_get_triggerdef(oid[, pretty])
+    GetTriggerDef,
     /// pg_table_size and friends: page counts are not visible here
     RelationSize,
     SizePretty,
@@ -2250,8 +2355,8 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                 _ => format!("unknown (OID={o})"),
             })
         }
-        F::RelationIsUpdatable => i4(crate::rewrite::updatable_events(cat, sess, oid_arg(0), None) as i64),
-        F::ColumnIsUpdatable => b(crate::rewrite::column_is_updatable(cat, sess, oid_arg(0), args[1].as_i64().unwrap_or(0))),
+        F::RelationIsUpdatable => i4(crate::rewrite::updatable_events(cat, sess, oid_arg(0), args.get(1) == Some(&Datum::Bool(true)), None) as i64),
+        F::ColumnIsUpdatable => b(crate::rewrite::column_is_updatable(cat, sess, oid_arg(0), args[1].as_i64().unwrap_or(0), args.get(2) == Some(&Datum::Bool(true)))),
         F::TableIsVisible => {
             let o = oid_arg(0);
             match relation_names(cat).into_iter().find(|r| r.0 == o) {
@@ -2519,6 +2624,12 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                 other => other.clone(),
             };
             ArrayVal::new(items, &elem)
+        }
+        F::TriggerDepth => i4(crate::trigger::depth() as i64),
+        F::GetTriggerDef => {
+            let oid = oid_arg(0);
+            let pretty = args.get(1) == Some(&Datum::Bool(true));
+            cat.triggers.values().flat_map(|l| l.iter()).find(|g| g.oid == oid).and_then(|g| g.definition(cat, sess, pretty)).map_or(Datum::Null, Datum::Text)
         }
         F::PgBackendPid => i4(if sess.pid != 0 { sess.pid as i64 } else { std::process::id() as i64 }),
         // guc.c: set_config_by_name(). The new value is visible from the next

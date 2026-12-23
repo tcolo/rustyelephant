@@ -80,6 +80,10 @@ pub struct Target<'c> {
     pub checks: Vec<(String, BExpr)>,
     /// ON CONFLICT: what the existing row must satisfy to be in each view
     pub visible: Vec<(String, BExpr)>,
+    /// `table` is a view with INSTEAD OF triggers for the command
+    pub instead: bool,
+    /// its rows then, with numbers as their keys
+    pub rows: Option<Vec<(Vec<Datum>, crate::catalog::Row)>>,
 }
 
 impl Target<'_> {
@@ -301,6 +305,15 @@ fn not_updatable_error(v: &View, cmd: Command, why: &str) -> PgError {
     ))
 }
 
+fn instead_trigger(cat: &Catalog, v: &View, cmd: Command) -> bool {
+    let op = match cmd {
+        Command::Insert => crate::trigger::Op::Insert,
+        Command::Update => crate::trigger::Op::Update,
+        Command::Delete => crate::trigger::Op::Delete,
+    };
+    crate::trigger::of(cat, v.oid).iter().any(|t| t.def.timing == crate::ast::TriggerTiming::InsteadOf && t.on(op))
+}
+
 /// The default of a view's column (ALTER VIEW ... SET DEFAULT)
 pub fn view_default(cat: &Catalog, info: &SessionInfo, v: &View, i: usize) -> PgResult<Option<BExpr>> {
     let (name, ty) = &v.columns[i];
@@ -319,7 +332,7 @@ pub fn view_default(cat: &Catalog, info: &SessionInfo, v: &View, i: usize) -> Pg
 /// the table
 pub fn resolve<'c>(cat: &'c Catalog, info: &SessionInfo, rel: TargetRel<'c>, cmd: Command, items: &mut Vec<InsertItem>) -> PgResult<Target<'c>> {
     let mut v = match rel {
-        TargetRel::Table(table) => return Ok(Target { table, alias: table.name.clone(), columns: None, quals: vec![], checks: vec![], visible: vec![] }),
+        TargetRel::Table(table) => return Ok(Target { table, alias: table.name.clone(), columns: None, quals: vec![], checks: vec![], visible: vec![], instead: false, rows: None }),
         TargetRel::View(v) => v,
     };
     // the named view's columns, and conditions, over the row reached so far
@@ -329,6 +342,14 @@ pub fn resolve<'c>(cat: &'c Catalog, info: &SessionInfo, rel: TargetRel<'c>, cmd
     let mut visible: Vec<(String, BExpr)> = Vec::new();
     let mut cascaded = false;
     loop {
+        // view_has_instead_trigger()
+        if let Some(table) = &v.target
+            && instead_trigger(cat, v, cmd)
+        {
+            let checks = if cmd == Command::Delete { vec![] } else { checks.into_iter().filter_map(|(n, q)| q.map(|q| (n, q))).collect() };
+            let quals = if cmd == Command::Insert { vec![] } else { quals };
+            return Ok(Target { table, alias: v.name.clone(), columns: Some(columns), quals, checks, visible, instead: true, rows: None });
+        }
         let level = analyze(cat, info, v)?.map_err(|why| not_updatable_error(v, cmd, why))?;
         if cmd != Command::Delete && level.columns.iter().all(|c| c.1.is_some()) {
             return Err(not_updatable_error(v, cmd, "Views that have no updatable columns are not automatically updatable."));
@@ -383,7 +404,7 @@ pub fn resolve<'c>(cat: &'c Catalog, info: &SessionInfo, rel: TargetRel<'c>, cmd
                 }
                 let checks = if cmd == Command::Delete { vec![] } else { checks.into_iter().filter_map(|(n, q)| q.map(|q| (n, q))).collect() };
                 let quals = if cmd == Command::Insert { vec![] } else { quals };
-                return Ok(Target { table, alias: level.alias, columns: Some(columns), quals, checks, visible });
+                return Ok(Target { table, alias: level.alias, columns: Some(columns), quals, checks, visible, instead: false, rows: None });
             }
         }
     }
@@ -396,12 +417,22 @@ const ALL_EVENTS: i32 = EVENT_UPDATE | EVENT_INSERT | EVENT_DELETE;
 
 /// relation_is_updatable(): the events a relation supports, with only
 /// these of its columns if given
-pub fn updatable_events(cat: &Catalog, info: &SessionInfo, oid: u32, only: Option<&[usize]>) -> i32 {
+pub fn updatable_events(cat: &Catalog, info: &SessionInfo, oid: u32, triggers: bool, only: Option<&[usize]>) -> i32 {
     if cat.tables.values().any(|t| t.oid == oid) {
         return ALL_EVENTS;
     }
     let Some(v) = cat.views.values().find(|v| v.oid == oid) else { return 0 };
-    let Ok(Ok(level)) = analyze(cat, info, v) else { return 0 };
+    // INSTEAD OF triggers for all of them, or none of this
+    let mut own = 0;
+    for (cmd, bit) in [(Command::Insert, EVENT_INSERT), (Command::Update, EVENT_UPDATE), (Command::Delete, EVENT_DELETE)] {
+        if triggers && instead_trigger(cat, v, cmd) {
+            own |= bit;
+        }
+    }
+    if own == ALL_EVENTS {
+        return own;
+    }
+    let Ok(Ok(level)) = analyze(cat, info, v) else { return own };
     let base: Vec<usize> = level
         .columns
         .iter()
@@ -414,15 +445,15 @@ pub fn updatable_events(cat: &Catalog, info: &SessionInfo, oid: u32, only: Optio
         .collect();
     let events = if base.is_empty() { EVENT_DELETE } else { ALL_EVENTS };
     match cat.views.get(&level.base) {
-        Some(b) => events & updatable_events(cat, info, b.oid, Some(&base)),
-        None => events,
+        Some(b) => own | (events & updatable_events(cat, info, b.oid, triggers, Some(&base))),
+        None => own | events,
     }
 }
 
 /// pg_column_is_updatable()
-pub fn column_is_updatable(cat: &Catalog, info: &SessionInfo, oid: u32, attnum: i64) -> bool {
+pub fn column_is_updatable(cat: &Catalog, info: &SessionInfo, oid: u32, attnum: i64, triggers: bool) -> bool {
     let need = EVENT_UPDATE | EVENT_DELETE;
-    attnum > 0 && updatable_events(cat, info, oid, Some(&[attnum as usize - 1])) & need == need
+    attnum > 0 && updatable_events(cat, info, oid, triggers, Some(&[attnum as usize - 1])) & need == need
 }
 
 // ----------------------------------------------------------------------

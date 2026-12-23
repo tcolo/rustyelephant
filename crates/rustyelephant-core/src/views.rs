@@ -81,7 +81,7 @@ pub fn load(name: &str, oid: u32, sql: &str) -> PgResult<View> {
         };
         columns.push((n.clone(), ty));
     }
-    Ok(View { name: name.to_string(), oid, columns, query: c.query, query_sql: c.query_sql, check_option: c.check_option, defaults: c.defaults.into_iter().collect(), comments: c.comments.into_iter().collect() })
+    Ok(View { name: name.to_string(), oid, columns, query: c.query, query_sql: c.query_sql, check_option: c.check_option, defaults: c.defaults.into_iter().collect(), target: None, comments: c.comments.into_iter().collect() })
 }
 
 /// Definitions used to end in COMMENTS (...), which does not parse where
@@ -294,6 +294,14 @@ pub(crate) fn delete_row(storage: &Storage, txn: &Txn, name: &str) -> PgResult<(
     Ok(())
 }
 
+/// A view goes, with its triggers
+pub(crate) fn drop_row(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str) -> PgResult<()> {
+    if let Some(v) = cat.views.get(name) {
+        crate::trigger::relation_dropped(storage, txn, cat, v.oid)?;
+    }
+    delete_row(storage, txn, name)
+}
+
 /// WITH CHECK OPTION needs a view that can be updated
 fn check_check_option(cat: &Catalog, info: &SessionInfo, v: &View) -> PgResult<()> {
     if v.check_option.is_some()
@@ -339,6 +347,11 @@ pub fn create_view(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionIn
         return pg_err!(code::FEATURE_NOT_SUPPORTED, "views must not contain SELECT INTO");
     }
     let mut columns = query_columns(cat, info, &c.query)?;
+    // row constructors; a table's whole row has a type
+    let row = |name: &str| {
+        c.query.targets.iter().any(|t| matches!(t, crate::ast::SelectItem::Expr { expr: Expr::Row { .. }, alias } if alias.as_deref().unwrap_or("row") == name))
+    };
+    let rows: Vec<usize> = (0..columns.len()).filter(|i| columns[*i].1 == DataType::Record && row(&columns[*i].0)).collect();
     if crate::ast::modifying(&c.query.with).is_some() {
         return pg_err!(code::FEATURE_NOT_SUPPORTED, "views must not contain data-modifying statements in WITH");
     }
@@ -353,6 +366,9 @@ pub fn create_view(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionIn
         if columns[..i].iter().any(|x| &x.0 == n) {
             return pg_err!(code::DUPLICATE_COLUMN, "column \"{n}\" specified more than once");
         }
+    }
+    if let Some((_, (n, t))) = columns.iter().enumerate().find(|(i, c)| c.1 == DataType::Void || rows.contains(i)) {
+        return pg_err!(code::INVALID_TABLE_DEFINITION, "column \"{n}\" has pseudo-type {}", t.name());
     }
     let existing = cat.views.get(&c.name);
     if existing.is_none() && crate::sequence::relation_taken(cat, &c.name) {
@@ -385,7 +401,7 @@ pub fn create_view(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionIn
     let oid = existing.map(|v| v.oid).unwrap_or_else(|| storage.alloc_oid());
     let comments = existing.map(|v| v.comments.clone()).unwrap_or_default();
     let defaults = existing.map(|v| v.defaults.clone()).unwrap_or_default();
-    let v = View { name: c.name.clone(), oid, columns, query: c.query.clone(), query_sql: c.query_sql.clone(), check_option: c.check_option.clone(), defaults, comments };
+    let v = View { name: c.name.clone(), oid, columns, query: c.query.clone(), query_sql: c.query_sql.clone(), check_option: c.check_option.clone(), defaults, target: None, comments };
     check_check_option(cat, info, &v)?;
     if existing.is_some() {
         storage.mark_ddl(txn, oid)?;
@@ -448,7 +464,7 @@ pub fn drop_views(storage: &Storage, txn: &Txn, cat: &Catalog, names: &[String],
     }
     for n in found.iter().chain(&extra) {
         storage.mark_ddl(txn, cat.views[n].oid)?;
-        delete_row(storage, txn, n)?;
+        drop_row(storage, txn, cat, n)?;
     }
     let mut r = ExecResult::command("DROP VIEW");
     r.notices = notices;
@@ -479,7 +495,7 @@ pub fn drop_dependents(storage: &Storage, txn: &Txn, cat: &Catalog, rels: &[Stri
     }
     notices.push(("NOTICE", crate::engine::cascade_notice(&all.iter().map(|v| format!("view {v}")).collect::<Vec<_>>())));
     for v in &all {
-        delete_row(storage, txn, v)?;
+        drop_row(storage, txn, cat, v)?;
     }
     Ok(())
 }

@@ -251,6 +251,8 @@ struct Exec<'a> {
     vals: Vec<Val>,
     /// types that differ from the declared ones (CASE's variables)
     retyped: HashMap<usize, DataType>,
+    /// the columns of NEW and OLD where there is no such row
+    empty: HashMap<usize, RowDesc>,
     storage: &'a Storage,
     txn: &'a Txn,
     db: Arc<Database>,
@@ -264,6 +266,7 @@ struct Exec<'a> {
     procedure: bool,
     volatile: bool,
     oid: u32,
+    trigger: bool,
     retval: Option<Datum>,
     set: Vec<Datum>,
     rows: u64,
@@ -357,11 +360,28 @@ pub fn call(call: &Call, args: &[Datum], ctx: &ExecCtx) -> PgResult<Vec<Datum>> 
     if f.is_trigger() {
         return pg_err!(code::FEATURE_NOT_SUPPORTED, "trigger functions can only be called as triggers");
     }
-    let shared = ctx.session.calls.clone();
-    let cat = match &*lock(&shared.catalog) {
+    let cat = current_catalog(ctx);
+    let p = compiled(call, &cat, ctx)?;
+    let ret = (call.ret != DataType::Void).then(|| (call.ret.clone(), call.columns.clone().map(Arc::new)));
+    let mut x = Exec::new(p, ctx, cat, ret)?;
+    (x.retset, x.procedure, x.volatile, x.oid) = (f.retset, f.procedure, f.volatile == 'v', f.oid);
+    let info = call.info(ctx.session);
+    x.info.settings = info.settings;
+    x.run(args)
+}
+
+/// The catalog, as functions called before have left it
+fn current_catalog<'a>(ctx: &ExecCtx<'a>) -> CatRef<'a> {
+    match &*lock(&ctx.session.calls.catalog) {
         Some(c) => CatRef::Owned(c.clone()),
         None => CatRef::Borrowed(ctx.catalog),
-    };
+    }
+}
+
+/// plpgsql_compile(), once for each statement of the client
+fn compiled(call: &Call, cat: &Catalog, ctx: &ExecCtx) -> PgResult<Arc<Program>> {
+    let f = &call.func;
+    let shared = &ctx.session.calls;
     let known = lock(&shared.programs).iter().find(|p| p.0 == *call).map(|p| p.1.clone());
     let p = match known {
         Some(p) => p,
@@ -377,12 +397,60 @@ pub fn call(call: &Call, args: &[Datum], ctx: &ExecCtx) -> PgResult<Vec<Datum>> 
             p
         }
     };
-    let ret = (call.ret != DataType::Void).then(|| (call.ret.clone(), call.columns.clone().map(Arc::new)));
-    let mut x = Exec::new(p, ctx, cat, ret)?;
-    (x.retset, x.procedure, x.volatile, x.oid) = (f.retset, f.procedure, f.volatile == 'v', f.oid);
-    let info = call.info(ctx.session);
-    x.info.settings = info.settings;
-    x.run(args)
+    Ok(p)
+}
+
+/// plpgsql_exec_trigger(): the row that a row trigger returns
+pub fn call_trigger(func: &Arc<crate::functions::Function>, data: &crate::trigger::TriggerData, ctx: &ExecCtx) -> PgResult<Option<Row>> {
+    let call = Call::new(ctx.catalog, func.clone(), vec![])?;
+    let cat = current_catalog(ctx);
+    let mut p = compiled(&call, &cat, ctx)?;
+    if !data.transitions.is_empty() {
+        // plans have the rows of their transition tables
+        let n = p.plans.len();
+        p = Arc::new(Program { plans: (0..n).map(|_| Mutex::new(None)).collect(), prog: p.prog.clone(), signature: p.signature.clone(), casts: Mutex::new(vec![]) });
+    }
+    let mut x = Exec::new(p, ctx, cat, Some((DataType::Record, None)))?;
+    (x.volatile, x.oid, x.trigger) = (func.volatile == 'v', func.oid, true);
+    x.info.settings = call.info(ctx.session).settings;
+    x.info.transitions = Arc::new(data.transitions.clone());
+    let d = &data.trigger.def;
+    let text = |s: &str| Val::Datum(Datum::Text(s.to_string()));
+    let record = |r: Option<&Row>| Val::Rec(r.map(|r| Arc::new(RecordVal { vals: r.clone(), desc: data.desc.clone() })));
+    let argv = ArrayVal { lower: 0, items: d.args.iter().cloned().map(Datum::Text).collect(), elem_oid: DataType::Text.oid(), vector: false };
+    let values = [
+        ("new", record(data.new)),
+        ("old", record(data.old)),
+        ("tg_name", text(&d.name)),
+        ("tg_when", text(match d.timing {
+            crate::ast::TriggerTiming::Before => "BEFORE",
+            crate::ast::TriggerTiming::After => "AFTER",
+            crate::ast::TriggerTiming::InsteadOf => "INSTEAD OF",
+        })),
+        ("tg_level", text(if d.row { "ROW" } else { "STATEMENT" })),
+        ("tg_op", text(data.op.name())),
+        ("tg_relid", Val::Datum(Datum::Oid(data.trigger.rel))),
+        ("tg_relname", text(data.table)),
+        ("tg_table_name", text(data.table)),
+        ("tg_table_schema", text("public")),
+        ("tg_nargs", Val::Datum(Datum::Int4(d.args.len() as i32))),
+        ("tg_argv", Val::Datum(if d.args.is_empty() { Datum::Null } else { Datum::Array(Arc::new(argv)) })),
+    ];
+    for (name, v) in values {
+        let i = x.c.vars.iter().position(|v| var_name(v) == name).expect("a variable of trigger functions");
+        if matches!(v, Val::Rec(None)) {
+            x.empty.insert(i, data.desc.clone());
+        }
+        x.vals[i] = v;
+    }
+    let r = x.run(&[])?.into_iter().next();
+    Ok(match r {
+        Some(Datum::Record(r)) if d.row => match x.convert(&r, data.desc, "returned row structure does not match the structure of the triggering table").map_err(|e| e.with_context(format!("PL/pgSQL function {} during function exit", x.p.signature)))? {
+            Datum::Record(r) => Some(r.vals.clone()),
+            _ => None,
+        },
+        _ => None,
+    })
 }
 
 /// plpgsql_inline_handler(): DO
@@ -417,6 +485,7 @@ impl<'a> Exec<'a> {
         };
         let mut info = ctx.session.clone();
         info.fn_args = None;
+        info.transitions = Default::default();
         let frame = Rc::new(Frame { signature: p.signature.clone(), line: Cell::new(0), at: Cell::new(""), text: Cell::new(None), sql: RefCell::new(None) });
         let c = p.prog.clone();
         let vals = c
@@ -433,6 +502,7 @@ impl<'a> Exec<'a> {
             c,
             vals,
             retyped: HashMap::new(),
+            empty: HashMap::new(),
             storage,
             txn,
             db: seq.db.clone(),
@@ -445,6 +515,7 @@ impl<'a> Exec<'a> {
             procedure: false,
             volatile: true,
             oid: 0,
+            trigger: false,
             retval: None,
             set: vec![],
             rows: 0,
@@ -495,7 +566,7 @@ impl<'a> Exec<'a> {
         let implicit = self.retset || self.ret.is_none() || c.out.is_some();
         if rc != Rc_::Return {
             if !implicit {
-                return pg_err!("2F005", "control reached end of function without RETURN");
+                return pg_err!("2F005", "control reached end of {} without RETURN", if self.trigger { "trigger procedure" } else { "function" });
             }
             if !self.retset {
                 self.return_var(c.out)?;
@@ -526,7 +597,7 @@ impl<'a> Exec<'a> {
             }),
             (Var::Rec { .. }, Val::Rec(Some(r))) => VarType::Rec(Some(r.desc.clone())),
             (Var::Rec { ty: PlType::Rel(_, d), .. }, _) => VarType::Rec(Some(d.clone())),
-            (Var::Rec { .. }, _) => VarType::Rec(None),
+            (Var::Rec { .. }, _) => VarType::Rec(self.empty.get(&no).cloned()),
             (Var::Field { rec, name }, _) => match self.type_of(*rec) {
                 VarType::Rec(Some(d)) => d.iter().find(|c| c.0 == *name).map_or(VarType::None, |c| VarType::Scalar(c.1.clone())),
                 _ => VarType::None,

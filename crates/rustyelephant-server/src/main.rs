@@ -23,11 +23,12 @@ use pgwire::api::results::{
 use pgwire::api::stmt::{QueryParser, StoredStatement};
 use pgwire::api::store::PortalStore;
 use pgwire::api::{
-    ClientInfo, ClientPortalStore, METADATA_USER, PgWireServerHandlers, PidSecretKeyGenerator,
+    ClientInfo, ClientPortalStore, METADATA_USER, PgWireConnectionState, PgWireServerHandlers, PidSecretKeyGenerator,
     RandomPidSecretKeyGenerator, Type,
 };
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
-use pgwire::messages::response::NoticeResponse;
+use pgwire::messages::response::{NoticeResponse, TransactionStatus};
+use pgwire::messages::simplequery::Query;
 use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 use pgwire::tokio::process_socket;
 
@@ -41,6 +42,7 @@ use pgwire::types::ToSqlText;
 use pgwire::types::format::FormatOptions;
 use postgres_types::{IsNull, ToSql, to_sql_checked};
 use rustyelephant_core::plan::OutputColumn;
+use rustyelephant_core::engine::TxnStatus;
 use rustyelephant_core::{CopyIo, DataType, Database, Datum, ExecResult, PgError, Session, TxnEvent};
 use pgwire::api::copy::CopyHandler;
 use pgwire::api::results::CopyResponse;
@@ -54,6 +56,8 @@ struct ConnSession {
     /// where the interrupt is registered, and its key there
     registry: Interrupts,
     key: CancelKey,
+    /// what a simple query did, until it is sent
+    results: Mutex<Vec<Result<ExecResult, PgError>>>,
 }
 
 impl Drop for ConnSession {
@@ -111,7 +115,7 @@ impl Backend {
                 s.set_startup_param("timezone", &tz);
             }
             self.interrupts.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), s.interrupt.clone());
-            ConnSession { interrupt: s.interrupt.clone(), registry: self.interrupts.clone(), key, session: Mutex::new(s) }
+            ConnSession { interrupt: s.interrupt.clone(), registry: self.interrupts.clone(), key, results: Mutex::default(), session: Mutex::new(s) }
         })
     }
 
@@ -560,22 +564,53 @@ where
 // Simple Query protocol
 // ----------------------------------------------------------------------
 
+fn wire_status(s: TxnStatus) -> TransactionStatus {
+    match s {
+        TxnStatus::Idle => TransactionStatus::Idle,
+        TxnStatus::InBlock => TransactionStatus::Transaction,
+        TxnStatus::Failed => TransactionStatus::Error,
+    }
+}
+
 #[async_trait]
 impl SimpleQueryHandler for Backend {
-    async fn do_query<C>(&self, client: &mut C, query: &str) -> PgWireResult<Vec<Response>>
+    /// The statements run before pgwire looks at the state of the
+    /// transaction, which is then known: a COMMIT that fails ends the
+    /// transaction, other errors in a block leave it failed.
+    async fn on_query<C>(&self, client: &mut C, query: Query) -> PgWireResult<()>
     where
         C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
         C::PortalStore: PortalStore,
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let sess = self.session_for_statement(client);
-        let q = query.to_string();
-        // statements may block on row locks: run them off the async workers
-        let s2 = sess.clone();
-        let results = tokio::task::spawn_blocking(move || s2.session.lock().unwrap_or_else(|e| e.into_inner()).execute_sql(&q))
+        if matches!(client.state(), PgWireConnectionState::ReadyForQuery) {
+            let sess = self.session_for_statement(client);
+            let q = query.query.clone();
+            // statements may block on row locks: run them off the async workers
+            let s2 = sess.clone();
+            let status = tokio::task::spawn_blocking(move || {
+                let mut s = s2.session.lock().unwrap_or_else(|e| e.into_inner());
+                let r = s.execute_sql(&q);
+                *s2.results.lock().unwrap_or_else(|e| e.into_inner()) = r;
+                s.transaction_status()
+            })
             .await
             .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
+            client.set_transaction_status(wire_status(status));
+        }
+        self._on_query(client, query).await
+    }
+
+    async fn do_query<C>(&self, client: &mut C, _query: &str) -> PgWireResult<Vec<Response>>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let sess = self.session(client);
+        let results = std::mem::take(&mut *sess.results.lock().unwrap_or_else(|e| e.into_inner()));
         // text output of timestamptz depends on the session's TimeZone
         rustyelephant_core::datetime::set_ctx(sess.session.lock().unwrap_or_else(|e| e.into_inner()).datetime_ctx());
         let mut out = Vec::new();
@@ -584,7 +619,10 @@ impl SimpleQueryHandler for Backend {
                 Ok(res) => {
                     send_notices(client, &res.notices).await?;
                     sess.set_output_ctx();
-                    out.push(to_response(res, &Format::UnifiedText)?);
+                    out.push(match to_response(res, &Format::UnifiedText)? {
+                        Response::TransactionStart(tag) | Response::TransactionEnd(tag) => Response::Execution(tag),
+                        r => r,
+                    });
                 }
                 Err(mut e) => {
                     if let Some(x) = &mut e.extra {
@@ -756,13 +794,21 @@ impl ExtendedQueryHandler for Backend {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let sess = self.session(client);
-        let r = tokio::task::spawn_blocking(move || sess.session.lock().unwrap_or_else(|e| e.into_inner()).sync())
-            .await
-            .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
-        if let Err(e) = r {
+        let (r, notices, status) = tokio::task::spawn_blocking(move || {
+            let mut s = sess.session.lock().unwrap_or_else(|e| e.into_inner());
+            (s.sync(), s.take_notices(), s.transaction_status())
+        })
+        .await
+        .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
+        send_notices(client, &notices).await?;
+        if let Err(mut e) = r {
+            if let Some(x) = &mut e.extra {
+                send_notices(client, &std::mem::take(&mut x.notices)).await?;
+            }
             client.send(PgWireBackendMessage::ErrorResponse(to_wire_error(e).into())).await?;
         }
         client.portal_store().rm_portal(pgwire::api::DEFAULT_NAME);
+        client.set_transaction_status(wire_status(status));
         client
             .send(PgWireBackendMessage::ReadyForQuery(pgwire::messages::response::ReadyForQuery::new(client.transaction_status())))
             .await?;
