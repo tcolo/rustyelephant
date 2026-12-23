@@ -556,7 +556,7 @@ fn process(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
         if hits.is_empty() {
             // someone is deleting the last references: wait for the outcome
             if let Some(x) = doubtful {
-                return Err(Storage::wait_error(ctx.txn, x));
+                return Err(ctx.storage.wait_error(ctx.txn, x));
             }
             // the action's statement runs anyway, for its triggers
             if action == FkAction::Restrict || crate::trigger::of(cat, c.oid).is_empty() {
@@ -834,7 +834,7 @@ pub fn evaluate(storage: &Storage, txn: &Txn, cat: &Catalog, info: &crate::analy
                 }
                 let referenced = ks.get_latest(txn, c, &fk.columns, &ptypes)?.get(&k).copied();
                 if let Some(Some(deleter)) = referenced {
-                    return Err(Storage::wait_error(txn, deleter));
+                    return Err(storage.wait_error(txn, deleter));
                 }
                 if referenced.is_some() {
                     return Err(PgError::new(

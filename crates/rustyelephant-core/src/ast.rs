@@ -52,7 +52,7 @@ pub enum Statement {
     /// DEALLOCATE [PREPARE] name | ALL (None)
     Deallocate { name: Option<String> },
     /// DECLARE name ... CURSOR [WITH HOLD] FOR query
-    DeclareCursor { name: String, hold: bool, query: Box<SelectStmt> },
+    DeclareCursor { name: String, hold: bool, scroll: bool, insensitive: bool, query: Box<SelectStmt> },
     /// FETCH / MOVE [direction] [FROM | IN] name
     Fetch { name: String, dir: FetchDir, move_only: bool },
     /// CLOSE name | ALL (None)
@@ -122,6 +122,27 @@ pub struct SelectStmt {
     pub into: Option<(String, Loc)>,
     /// WINDOW name AS (...), ...
     pub window: Vec<WindowSpec>,
+    /// FOR UPDATE and its relatives
+    pub locking: Vec<LockingClause>,
+}
+
+pub use crate::storage::LockStrength;
+
+/// LockingClause
+#[derive(Debug, Clone, PartialEq)]
+pub struct LockingClause {
+    pub strength: LockStrength,
+    /// OF these: the name, whether it was qualified, where; empty: all
+    pub rels: Vec<(String, bool, Loc)>,
+    pub wait: WaitPolicy,
+}
+
+/// LockWaitPolicy; of two clauses for one table the higher one counts
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WaitPolicy {
+    Block,
+    Skip,
+    Error,
 }
 
 /// CopyStmt
@@ -427,6 +448,8 @@ pub enum ConflictAction {
 /// OnConflictClause
 #[derive(Debug, Clone, PartialEq)]
 pub struct OnConflict {
+    /// DO SELECT FOR ...
+    pub lock: Option<LockStrength>,
     pub action: ConflictAction,
     pub infer: Option<InferClause>,
     /// SET and WHERE (DO SELECT has only the latter), as an UPDATE of the

@@ -720,6 +720,7 @@ impl Explainer<'_> {
             | Plan::DistinctOn { input, .. }
             | Plan::Sort { input, .. }
             | Plan::Limit { input, .. }
+            | Plan::LockRows { input, .. }
             | Plan::Trim { input, .. } => self.name_level(input, kept),
             Plan::Result | Plan::ValuesScan { .. } => {}
         }
@@ -752,7 +753,7 @@ impl Explainer<'_> {
                 below.push(left);
             }
             Plan::SubqueryScan { query, .. } => below.push(&query.plan),
-            Plan::WindowAgg { input, .. } | Plan::Unique { input, .. } | Plan::DistinctOn { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Trim { input, .. } => below.push(input),
+            Plan::WindowAgg { input, .. } | Plan::Unique { input, .. } | Plan::DistinctOn { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::LockRows { input, .. } | Plan::Trim { input, .. } => below.push(input),
             Plan::SetOp { left, right, .. } => below.extend([&**left, &**right]),
             Plan::RecursiveUnion { nonrec, rec, .. } => below.extend([&**nonrec, &**rec]),
             _ => {}
@@ -938,7 +939,7 @@ impl Explainer<'_> {
     /// Rows of a full key come out in table order; the others are sorted
     /// by table position first, which is a bitmap scan
     fn index_scan(&mut self, p: &Plan, index: &str, table: &str, s: Shown, conds: Vec<Node>, rest: Vec<Node>, full_key: bool) -> Shown {
-        let primary = self.cat.tables.get(table).is_some_and(|t| !t.indexes.iter().any(|i| i.name == index));
+        let primary = self.cat.scanned(table).is_some_and(|t| !t.indexes.iter().any(|i| i.name == index));
         let mut ex = s.ex;
         if primary || full_key {
             ex.pname = "Index Scan".into();
@@ -960,7 +961,7 @@ impl Explainer<'_> {
     fn filtered_index_scan(&mut self, p: &Plan, input: &Plan, qual: &BExpr, env: &Env) -> Shown {
         let Plan::IndexScan { table, index, ranges, rel } = input else { unreachable!() };
         let s = self.scan(input, "Index Scan", "Relation Name", rel);
-        let t = &self.cat.tables[table];
+        let t = self.cat.scanned(table).expect("a table");
         let cols: Vec<usize> = match t.indexes.iter().find(|i| i.name == *index) {
             Some(i) => i.columns.clone(),
             None => t.pk_columns().map(<[usize]>::to_vec).unwrap_or_default(),
@@ -1199,7 +1200,7 @@ impl Explainer<'_> {
                 // the inner scan sees the outer row's values as parameters
                 let mut seen: Vec<Node> = lout.iter().map(param).collect();
                 seen.extend(s.out.iter().cloned());
-                let t = &self.cat.tables[table];
+                let t = self.cat.scanned(table).expect("a table");
                 let cols: Vec<usize> = match t.indexes.iter().find(|i| i.name == *index) {
                     Some(i) => i.columns.clone(),
                     None => t.pk_columns().map(<[usize]>::to_vec).unwrap_or_default(),
@@ -1333,6 +1334,10 @@ impl Explainer<'_> {
                 }
                 self.take_subs(&mut ex);
                 shown(ex, out)
+            }
+            Plan::LockRows { input, .. } => {
+                let (c, out) = self.child(input, env);
+                shown(Ex { children: vec![c], projects: false, ..Ex::new("LockRows", p) }, out)
             }
             Plan::Trim { input, width } => {
                 let s = self.plan(input, env);

@@ -849,7 +849,12 @@ impl<'a> Exec<'a> {
                     });
                     PlanKind::Scalar { expr, ty, constant }
                 }
-                Parsed::Sql(Statement::Select(s)) => {
+                Parsed::Sql(stmt @ Statement::Select(s)) => {
+                    if !self.volatile
+                        && let Some(what) = crate::engine::writes(stmt)
+                    {
+                        return pg_err!(code::FEATURE_NOT_SUPPORTED, "{what} is not allowed in a non-volatile function");
+                    }
                     let q = b.bind_select(s)?;
                     PlanKind::Query(crate::optimizer::optimize_query(q, &self.cat, &crate::engine::planner_settings(&self.info.settings)))
                 }

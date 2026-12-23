@@ -41,7 +41,7 @@ WAL is replayed on startup.
 | Index-organized tables | Each table is a B+-tree keyed by its primary key, or by a hidden ctid when it has none. Leaf tuples are the rows (`btree.rs`). |
 | Dual pointers | A downlink points to an in-memory page or to a storage block. Pages load on demand, and clean, fully frozen pages are evicted back to storage pointers. There is no buffer mapping table. |
 | Undo-log MVCC | The newest version stays in the page. Older versions form a chain of undo records that readers follow to the version their snapshot sees. Transaction ids (oxid) are 64-bit, and snapshots use commit sequence numbers (CSN). Undo is trimmed once no snapshot needs it, and page compaction removes dead rows, so there is no VACUUM. |
-| Row locks | The writer of the newest version holds the row. A conflicting writer rolls its statement back, waits for that transaction, then runs it again with a new snapshot (read committed) or fails with 40001 (repeatable read). A waits-for graph detects deadlocks (40P01). |
+| Row locks | The writer of the newest version holds the row. A conflicting writer rolls its statement back, waits for that transaction, then runs it again with a new snapshot (read committed) or fails with 40001 (repeatable read). `SELECT ... FOR UPDATE` and its relatives are kept in memory, by row, until the transaction ends. A waits-for graph detects deadlocks (40P01). |
 | Row-level WAL | Each commit writes its row changes as one group with a checksum and syncs before acknowledging. A torn tail is detected and ignored (`wal.rs`). |
 | Copy-on-write checkpoints | Changed pages, and the parents that point to them, go to blocks that the current image doesn't use. Per-tree map files hold the root and used blocks, and an atomically replaced `control` file makes the new image current. A crash at any point leaves a consistent image plus WAL. Files of tables whose drop recovery redoes stay until the next checkpoint, since the current image still names them, so a second crash during recovery's aftermath loads the same image again. |
 | Secondary indexes | Each index is its own tree. An entry is the indexed values followed by the primary key, with no payload, and entries are versioned like rows. A lookup finds entries, then fetches rows by primary key. Every UNIQUE constraint gets an index, and uniqueness is checked against the newest entries: a live one is a violation, and one written by a running transaction means waiting for it. |
@@ -256,6 +256,24 @@ Not yet, or different:
 - **`pg_trigger`** does not list the internal triggers of foreign keys.
 - **Event triggers** and `CREATE RULE` do not exist.
 
+## Row locks
+
+`SELECT ... FOR UPDATE | NO KEY UPDATE | SHARE | KEY SHARE [OF table, ...] [NOWAIT | SKIP LOCKED]`, several of them in one query too.
+
+- **Which locks conflict** is as in PostgreSQL, also with UPDATE and DELETE: an UPDATE that leaves the unique keys alone does not disturb `FOR KEY SHARE`, which is what foreign keys take.
+- **What is locked:** only the rows the query returns, after ORDER BY and before LIMIT counts them, so `ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED` takes the next free job of a queue. The locks reach through views and subqueries, and work in joins, WITH queries, functions, cursors and tables without a primary key.
+- **After waiting:** at read committed, the row's latest version is checked against the query again (EvalPlanQual) if the query reads one table; a query on several tables runs again as a whole. At repeatable read, a row changed since the snapshot is error 40001.
+- **Order:** sessions that wait for the same row get it in the order they came. A session that has a weaker lock on the row already goes first.
+- **Savepoints:** ROLLBACK TO gives up the locks taken since, and wakes those who wait for them.
+- **Table changes** wait for those who have locked rows, except CREATE INDEX, CREATE TRIGGER, ENABLE / DISABLE TRIGGER and new foreign keys.
+
+Different from PostgreSQL:
+
+- **A cursor** locks all its rows when it is opened, not as they are fetched.
+- **Memory:** each locked row takes some memory until the transaction ends.
+- **`LOCK TABLE`** is accepted but locks nothing, and there are no advisory locks yet.
+- **`WHERE CURRENT OF`** does not exist yet.
+
 ## INSERT ... ON CONFLICT
 
 - **Actions:** `DO NOTHING`, `DO UPDATE SET ... [WHERE ...]` and PostgreSQL 19's `DO SELECT [WHERE ...]`, all with RETURNING. `excluded` is the row proposed for insertion; `INSERT INTO t AS alias` names the target.
@@ -264,7 +282,8 @@ Not yet, or different:
 - **Concurrency:** a statement waits for a running transaction that holds its key, then acts on the outcome. Concurrent upserts of the same row lose no update. At repeatable read, a conflict with a row that the snapshot does not see is error 40001.
 - **Views:** through updatable views, with `excluded` in the view's columns. An existing row has to be visible through the view.
 - **EXPLAIN:** Conflict Resolution, Conflict Arbiter Indexes and Conflict Filter.
-- **Not yet:** `DO SELECT FOR UPDATE / SHARE`, and anything that needs expression or partial indexes.
+- **`DO SELECT FOR UPDATE / NO KEY UPDATE / SHARE / KEY SHARE`** locks the existing row.
+- **Not yet:** anything that needs expression or partial indexes.
 
 ## Transaction isolation
 
@@ -441,6 +460,7 @@ python3 tests/driver/ddl_race_check.py 5440       # concurrent DDL on the same t
 python3 tests/driver/concurrent_dml_check.py 5440 # concurrent single statements, simple and extended protocol
 python3 tests/driver/deep_query_check.py 5440     # very deep and very long statements
 python3 tests/driver/json_check.py 5433 5440      # json and jsonb parameters and results, text and binary
+python3 tests/driver/row_lock_check.py 5433 5440  # row locks between sessions, a job queue, a counter
 python3 tests/driver/trigger_check.py 5433 5440   # notices, deferred triggers, concurrent totals
 python3 tests/driver/sequence_check.py 5433 5440  # currval/lastval per session, concurrent nextval
 python3 tests/storage/crash_and_concurrency.py target/release/rustyelephant-server

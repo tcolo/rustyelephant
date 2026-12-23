@@ -4,7 +4,7 @@
 //! deliberately simple planner folded in (seq scans, nested loops, sort/hash-free
 //! aggregation) until the real optimizer is ported.
 
-use crate::ast::{self, Expr, FromItem, JoinKind, Literal, Loc, SelectItem, SelectStmt, SetOp};
+use crate::ast::{self, Expr, FromItem, JoinKind, Literal, Loc, SelectItem, SelectStmt, SetOp, WaitPolicy};
 use crate::catalog::{Catalog, Table};
 use crate::error::{PgError, PgResult, code};
 use crate::pg_err;
@@ -13,6 +13,7 @@ use crate::plan::*;
 use crate::numeric::Numeric;
 use crate::types::{DataType, Datum, can_coerce};
 use crate::pgcat;
+use crate::storage::LockStrength;
 
 #[derive(Debug, Clone)]
 struct ScopeCol {
@@ -33,6 +34,19 @@ struct RangeEntry {
     scalar: bool,
     /// on the nullable side of an outer join
     nullable: bool,
+    /// the tables of this item whose rows are locked, with the places of
+    /// their keys counted from `offset`
+    marks: Vec<RowMark>,
+}
+
+/// The row locks a query level is asked for from above, for all its tables
+#[derive(Debug, Clone, Copy)]
+struct PushedLock {
+    strength: LockStrength,
+    wait: WaitPolicy,
+    /// a query that PostgreSQL would pull up into the one that reads it: its
+    /// rows are locked there, as those columns that follow its own
+    up: bool,
 }
 
 impl RangeEntry {
@@ -197,6 +211,16 @@ pub struct Binder<'a> {
     lateral_from: bool,
     /// views being expanded (rewriter recursion)
     view_depth: usize,
+    /// the locking clauses of the query level whose FROM list is analyzed
+    locking: Vec<ast::LockingClause>,
+    /// row locks for the next query to be analyzed (transformLockingClause()
+    /// with pushedDown)
+    pushed_lock: Option<PushedLock>,
+    /// the tables whose keys follow the columns of the query just analyzed
+    marks_up: Vec<RowMark>,
+    /// a subquery of the FROM list locks its rows itself: PostgreSQL has a
+    /// LockRows for it nevertheless
+    lock_node: bool,
 }
 
 type Typed = (BExpr, DataType);
@@ -207,7 +231,7 @@ type InlineArgs = (Vec<Typed>, usize, Option<std::sync::Arc<crate::functions::Fn
 
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, session: &'a SessionInfo, param_hints: &[Option<DataType>]) -> Self {
-        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), inlining: Vec::new(), inlined: None, no_vars: false, called: Default::default(), set_at: None, no_inline: false, call_at: None, case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), modifying_with: false, lateral_from: false, view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None }
+        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), inlining: Vec::new(), inlined: None, no_vars: false, called: Default::default(), set_at: None, no_inline: false, call_at: None, case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), modifying_with: false, lateral_from: false, view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None, locking: Vec::new(), pushed_lock: None, marks_up: Vec::new(), lock_node: false }
     }
 
     /// For the expressions and queries of the catalog
@@ -261,6 +285,7 @@ impl<'a> Binder<'a> {
             offset: 0,
             scalar: false,
             nullable: false,
+            marks: vec![],
         });
         s.width = v.columns.len();
         self.scopes.push(s);
@@ -320,7 +345,7 @@ impl<'a> Binder<'a> {
                 // the source's columns come first in a *
                 s.entries.rotate_left(1);
                 let col = ScopeCol { name: "merge_action".into(), ty: DataType::Text, hidden: true, attnum: None };
-                s.entries.push(RangeEntry { alias: MERGE.into(), table_oid: None, cols: vec![col], offset, scalar: false, nullable: false });
+                s.entries.push(RangeEntry { alias: MERGE.into(), table_oid: None, cols: vec![col], offset, scalar: false, nullable: false, marks: vec![] });
                 offset += 1;
             }
             // addNSItemForReturning(): only for qualified names
@@ -453,7 +478,9 @@ impl<'a> Binder<'a> {
         // statement (and, in WITH RECURSIVE, to each other)
         if let Some(w) = &s.with {
             let base = self.ctes.len();
+            let lock = self.pushed_lock.take();
             let r = self.push_with(w);
+            self.pushed_lock = lock.map(|l| PushedLock { up: false, ..l });
             let mut inner = s.clone();
             inner.with = None;
             let r = r.and_then(|()| self.bind_query(&inner, resolve));
@@ -472,22 +499,38 @@ impl<'a> Binder<'a> {
     /// Bind without resolving unknown output columns (UNION arms).
     fn bind_select_raw(&mut self, s: &SelectStmt) -> PgResult<Query> {
         crate::stack::check_stack_depth()?;
+        let lock = self.pushed_lock.take();
+        self.marks_up.clear();
         if s.set_op.is_some() {
+            if let Some(strength) = lock.map(|l| l.strength).or_else(|| arm_locking(s)) {
+                return pg_err!(code::FEATURE_NOT_SUPPORTED, "{} is not allowed with UNION/INTERSECT/EXCEPT", strength.name());
+            }
             return self.bind_set_op(s);
         }
         if !s.values.is_empty() {
+            if let Some(l) = s.locking.first() {
+                return pg_err!(code::FEATURE_NOT_SUPPORTED, "{} cannot be applied to VALUES", l.strength.name());
+            }
             return self.bind_values(s, true);
         }
-        self.bind_select_arm(s, true)
+        // the parser turns VALUES with one row into a SELECT
+        if let Some(l) = s.locking.first()
+            && s.from.is_empty()
+            && s.targets.iter().enumerate().all(|(i, t)| matches!(t, SelectItem::Expr { alias: Some(a), .. } if *a == format!("column{}", i + 1)))
+            && !s.targets.is_empty()
+        {
+            return pg_err!(code::FEATURE_NOT_SUPPORTED, "{} cannot be applied to VALUES", l.strength.name());
+        }
+        self.bind_select_arm(s, true, lock)
     }
 
     /// A SELECT without its set operation. `tail`: with its ORDER BY and
     /// LIMIT, which belong to the whole when it is the left arm of a set
     /// operation (whose statement is not copied: chains can be long).
-    fn bind_select_arm(&mut self, s: &SelectStmt, tail: bool) -> PgResult<Query> {
+    fn bind_select_arm(&mut self, s: &SelectStmt, tail: bool, lock: Option<PushedLock>) -> PgResult<Query> {
         self.scopes.push(Scope::new());
         let me = self.scopes.len() - 1;
-        let mut r = self.bind_select_core(s, tail);
+        let mut r = self.bind_select_core(s, tail, lock);
         self.scopes.pop();
         if r.is_err() && self.force_agg == Some(me) {
             // parseCheckAggregates(): a subquery's aggregate belongs here
@@ -495,7 +538,7 @@ impl<'a> Binder<'a> {
             let mut scope = Scope::new();
             scope.force_agg = true;
             self.scopes.push(scope);
-            r = self.bind_select_core(s, tail);
+            r = self.bind_select_core(s, tail, lock);
             self.scopes.pop();
         }
         r
@@ -648,9 +691,16 @@ impl<'a> Binder<'a> {
         self.ctes.iter().map(|c| c.result.clone()).collect()
     }
 
-    fn bind_select_core(&mut self, s: &SelectStmt, tail: bool) -> PgResult<Query> {
+    fn bind_select_core(&mut self, s: &SelectStmt, tail: bool, lock: Option<PushedLock>) -> PgResult<Query> {
         let order_by: &[ast::OrderItem] = if tail { &s.order_by } else { &[] };
-        let mut plan = self.bind_from_list(&s.from)?;
+        let mut locking = s.locking.clone();
+        locking.extend(lock.map(|l| ast::LockingClause { strength: l.strength, rels: vec![], wait: l.wait }));
+        let saved = std::mem::replace(&mut self.locking, locking);
+        let outer_node = std::mem::replace(&mut self.lock_node, false);
+        let from = self.bind_from_list(&s.from);
+        let lock_node = std::mem::replace(&mut self.lock_node, outer_node);
+        let locking = std::mem::replace(&mut self.locking, saved);
+        let mut plan = from?;
         // WHERE
         if let Some(w) = &s.where_clause {
             self.scope().mode = Mode::NoAgg("WHERE");
@@ -778,6 +828,53 @@ impl<'a> Binder<'a> {
         // the window definitions, after the target list and ORDER BY
         let windows = if self.scope().windows.is_empty() { vec![] } else { self.transform_window_definitions()? };
 
+        // transformLockingClause()
+        for l in &locking {
+            let what = if s.distinct || !s.distinct_on.is_empty() {
+                "DISTINCT clause"
+            } else if !s.group_by.is_empty() {
+                "GROUP BY clause"
+            } else if s.having.is_some() {
+                "HAVING clause"
+            } else if has_agg {
+                "aggregate functions"
+            } else if !self.scope().win_funcs.is_empty() {
+                "window functions"
+            } else if exprs.iter().any(|e| matches!(e, BExpr::SrfCall { .. })) {
+                "set-returning functions in the target list"
+            } else {
+                self.check_locked_rels(l, &s.from)?;
+                continue;
+            };
+            return pg_err!(code::FEATURE_NOT_SUPPORTED, "{} is not allowed with {what}", l.strength.name());
+        }
+        let mut marks: Vec<RowMark> = Vec::new();
+        for e in &self.scopes.last().expect("the query's scope").entries {
+            if e.marks.is_empty() {
+                continue;
+            }
+            // make_outerjoininfo(), after reduce_outer_joins()
+            if e.nullable && !matches!(&plan, Plan::Filter { qual, .. } if rejects_nulls(qual, e.offset..e.offset + e.cols.len())) {
+                return pg_err!(code::FEATURE_NOT_SUPPORTED, "{} cannot be applied to the nullable side of an outer join", e.marks[0].strength.name());
+            }
+            marks.extend(e.marks.iter().map(|m| RowMark { key: m.key.iter().map(|k| k + e.offset).collect(), ..m.clone() }));
+        }
+        // the keys come after the columns
+        let ncolumns = exprs.len();
+        for m in marks.iter_mut() {
+            for k in m.key.iter_mut() {
+                exprs.push(BExpr::Column(*k));
+                *k = exprs.len() - 1;
+            }
+        }
+        // is_simple_subquery()
+        let up = lock.is_some_and(|l| l.up)
+            && s.locking.is_empty()
+            && order_by.is_empty()
+            && s.limit.is_none()
+            && s.offset.is_none()
+            && !exprs.iter().any(crate::optimizer::has_volatile);
+
         // Assemble the plan
         let group_count = self.scope().agg.as_ref().map(|a| a.group_exprs.len()).unwrap_or(0);
         if has_agg {
@@ -792,7 +889,8 @@ impl<'a> Binder<'a> {
             let sort_refs: Vec<BExpr> = order_idx.iter().map(|&i| exprs[i].clone()).chain((0..group_count).map(BExpr::Column)).collect();
             plan = window_agg_plan(plan, windows, funcs, sort_refs);
         }
-        let junk = exprs.len() > ntargets;
+        let junk = exprs.len() > ntargets && !up;
+        debug_assert!(!up || ncolumns == ntargets);
         plan = Plan::Project { input: Box::new(plan), exprs };
         if s.distinct {
             for (i, c) in cols.iter().enumerate() {
@@ -810,6 +908,11 @@ impl<'a> Binder<'a> {
         if !distinct_on.is_empty() {
             plan = Plan::DistinctOn { input: Box::new(plan), keys: distinct_on.iter().map(|(i, _)| *i).collect() };
         }
+        if up {
+            self.marks_up = marks;
+        } else if !marks.is_empty() || lock_node {
+            plan = Plan::LockRows { input: Box::new(plan), marks, alone: false };
+        }
         if tail {
             // LIMIT sees no columns of this query: its scope takes the place
             // of the query's own, as the executor evaluates it at that level
@@ -822,6 +925,57 @@ impl<'a> Binder<'a> {
             plan = Plan::Trim { input: Box::new(plan), width: ntargets };
         }
         Ok(Query { plan, columns: cols })
+    }
+
+    /// The tables a locking clause names must be there, and be tables
+    fn check_locked_rels(&mut self, l: &ast::LockingClause, from: &[FromItem]) -> PgResult<()> {
+        // the range table: the name of each item, and what it is if its rows
+        // cannot be locked
+        fn walk(b: &Binder, f: &FromItem, out: &mut Vec<(String, Option<&'static str>)>) {
+            match f {
+                FromItem::Table { name, alias, .. } => {
+                    let kind = if b.ctes.iter().any(|c| c.name == *name) {
+                        Some("a WITH query")
+                    } else if !b.no_vars && b.session.transitions.iter().any(|t| t.name == *name) {
+                        Some("a named tuplestore")
+                    } else {
+                        None
+                    };
+                    out.push((alias.clone().unwrap_or_else(|| name.rsplit('.').next().unwrap_or(name).to_string()), kind));
+                }
+                FromItem::Subquery { alias, .. } => {
+                    if !alias.is_empty() {
+                        out.push((alias.clone(), None));
+                    }
+                }
+                FromItem::Function { name, alias, .. } => out.push((alias.clone().unwrap_or_else(|| name.clone()), Some("a function"))),
+                FromItem::Join { left, right, .. } => {
+                    walk(b, left, out);
+                    walk(b, right, out);
+                }
+            }
+        }
+        let what = l.strength.name();
+        let mut table = Vec::new();
+        from.iter().for_each(|f| walk(self, f, &mut table));
+        for (name, qualified, loc) in &l.rels {
+            if *qualified {
+                return Err(errpos(PgError::new(code::SYNTAX_ERROR, format!("{what} must specify unqualified relation names")), loc.get()));
+            }
+            match table.iter().find(|t| t.0 == *name) {
+                None => return Err(errpos(PgError::new(code::UNDEFINED_TABLE, format!("relation \"{name}\" in {what} clause not found in FROM clause")), loc.get())),
+                Some((_, Some(kind))) => return Err(errpos(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("{what} cannot be applied to {kind}")), loc.get())),
+                Some(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The row lock an item of the FROM list gets, by the name it goes by
+    /// (applyLockingClause(): the strongest one)
+    fn lock_of(&self, name: &str) -> Option<PushedLock> {
+        let clauses = || self.locking.iter().filter(|l| l.rels.is_empty() || l.rels.iter().any(|r| r.0 == name && !r.1));
+        Some(PushedLock { strength: clauses().map(|l| l.strength).max()?, wait: clauses().map(|l| l.wait).max()?, up: true })
     }
 
     fn bind_limit(&mut self, mut plan: Plan, s: &SelectStmt) -> PgResult<Plan> {
@@ -916,7 +1070,7 @@ impl<'a> Binder<'a> {
     fn bind_set_op(&mut self, s: &SelectStmt) -> PgResult<Query> {
         let Some((op, all, right_stmt)) = &s.set_op else { unreachable!() };
         let (op, all) = (*op, *all);
-        let left = if s.values.is_empty() { self.bind_select_arm(s, false)? } else { self.bind_values(s, false)? };
+        let left = if s.values.is_empty() { self.bind_select_arm(s, false, None)? } else { self.bind_values(s, false)? };
         let right = self.bind_select_raw(right_stmt)?;
         let opname = match op {
             ast::SetOp::Union => "UNION",
@@ -1036,7 +1190,7 @@ impl<'a> Binder<'a> {
                     .iter()
                     .map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: None })
                     .collect(),
-                offset: 0, scalar: false, nullable: false,
+                offset: 0, scalar: false, nullable: false, marks: vec![],
             });
             scope.width = columns.len();
             scope.mode = Mode::NoAgg("ORDER BY");
@@ -1253,7 +1407,15 @@ impl<'a> Binder<'a> {
                         (Plan::Values { rows, rel: Default::default() }, columns)
                     }
                     None => {
-                        let q = self.without_siblings(|b| b.bind_cte(k))?;
+                        let mut q = self.without_siblings(|b| b.bind_cte(k))?;
+                        // it is not inlined
+                        let mut p = &mut q.plan;
+                        while let Plan::Trim { input, .. } | Plan::Limit { input, .. } = p {
+                            p = input;
+                        }
+                        if let Plan::LockRows { alone, .. } = p {
+                            *alone = true;
+                        }
                         (Plan::SubqueryScan { query: Box::new(Query { plan: q.plan, columns: q.columns.clone() }), rel: Default::default() }, q.columns)
                     }
                 };
@@ -1268,7 +1430,7 @@ impl<'a> Binder<'a> {
                 }
                 let scols: Vec<ScopeCol> = cols.iter().map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: None }).collect();
                 let width = scols.len();
-                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols: scols, offset: 0, scalar: false, nullable: false };
+                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols: scols, offset: 0, scalar: false, nullable: false, marks: vec![] };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 let mut plan = plan;
                 if let Plan::WorkTableScan { rel, .. } | Plan::SubqueryScan { rel, .. } = &mut plan {
@@ -1283,7 +1445,7 @@ impl<'a> Binder<'a> {
                 let t = self.session.transitions.iter().find(|t| t.name == *name).expect("found").clone();
                 let cols: Vec<ScopeCol> = t.columns.iter().map(|(n, ty)| ScopeCol { name: n.clone(), ty: ty.clone(), hidden: false, attnum: None }).collect();
                 let width = cols.len();
-                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols, offset: 0, scalar: false, nullable: false };
+                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks: vec![] };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 Ok((Plan::Values { rows: (*t.rows).clone(), rel: ent.rel(name) }, vec![ent], width))
             }
@@ -1299,7 +1461,7 @@ impl<'a> Binder<'a> {
                             .enumerate()
                             .map(|(i, (n, ty))| ScopeCol { name: n.clone(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) })
                             .collect(),
-                        offset: 0, scalar: false, nullable: false,
+                        offset: 0, scalar: false, nullable: false, marks: vec![],
                     };
                     apply_col_aliases(&mut ent, col_aliases)?;
                     let rows = crate::syscat::rows(def, self.catalog, self.session);
@@ -1319,7 +1481,11 @@ impl<'a> Binder<'a> {
                     let saved_ctes = std::mem::take(&mut self.ctes);
                     let saved_hidden = std::mem::take(&mut self.hidden_ctes);
                     self.view_depth += 1;
+                    self.pushed_lock = self.lock_of(alias.as_deref().unwrap_or(name));
                     let r = self.bind_select(&v.query);
+                    self.pushed_lock = None;
+                    let mut marks = std::mem::take(&mut self.marks_up);
+                    self.lock_node |= marks.is_empty() && self.lock_of(alias.as_deref().unwrap_or(name)).is_some() && matches!(&r, Ok(q) if locks_rows(&q.plan));
                     self.view_depth -= 1;
                     self.scopes = saved_scopes;
                     self.ctes = saved_ctes;
@@ -1332,12 +1498,16 @@ impl<'a> Binder<'a> {
                     let n = v.columns.len();
                     let exact = q.columns.len() == n && q.columns.iter().zip(&v.columns).all(|(c, (_, t))| c.ty == *t);
                     if !exact {
-                        let exprs: Vec<BExpr> = (0..n)
+                        let mut exprs: Vec<BExpr> = (0..n)
                             .map(|i| {
                                 let from = q.columns.get(i).map(|c| c.ty.clone()).unwrap_or(DataType::Unknown);
                                 if from == v.columns[i].1 { BExpr::Column(i) } else { BExpr::Cast { expr: Box::new(BExpr::Column(i)), from, to: v.columns[i].1.clone(), explicit: false } }
                             })
                             .collect();
+                        for k in marks.iter_mut().flat_map(|m| m.key.iter_mut()) {
+                            exprs.push(BExpr::Column(*k));
+                            *k = exprs.len() - 1;
+                        }
                         let plan = std::mem::replace(&mut q.plan, Plan::Result);
                         q.plan = Plan::Project { input: Box::new(plan), exprs };
                         q.columns.truncate(n);
@@ -1350,19 +1520,24 @@ impl<'a> Binder<'a> {
                         alias: alias.clone().unwrap_or_else(|| name.clone()),
                         table_oid: Some(v.oid),
                         cols: v.columns.iter().enumerate().map(|(i, (cn, ty))| ScopeCol { name: cn.clone(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) }).collect(),
-                        offset: 0, scalar: false, nullable: false,
+                        offset: 0, scalar: false, nullable: false, marks: vec![],
                     };
                     apply_col_aliases(&mut ent, col_aliases)?;
-                    return Ok((Plan::SubqueryScan { query: Box::new(q), rel: ent.rel(name) }, vec![ent], n));
+                    let width = n + marks.iter().map(|m| m.key.len()).sum::<usize>();
+                    ent.marks = marks;
+                    return Ok((Plan::SubqueryScan { query: Box::new(q), rel: ent.rel(name) }, vec![ent], width));
                 }
                 // a sequence reads as its one data row
                 if let Some(s) = self.catalog.sequences.get(name) {
+                    if self.lock_of(alias.as_deref().unwrap_or(name)).is_some() {
+                        return pg_err!(code::WRONG_OBJECT_TYPE, "cannot lock rows in sequence \"{name}\"");
+                    }
                     let cols = [("last_value", DataType::Int8), ("log_cnt", DataType::Int8), ("is_called", DataType::Bool)];
                     let mut ent = RangeEntry {
                         alias: alias.clone().unwrap_or_else(|| name.clone()),
                         table_oid: Some(s.oid),
                         cols: cols.iter().enumerate().map(|(i, (n, ty))| ScopeCol { name: n.to_string(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) }).collect(),
-                        offset: 0, scalar: false, nullable: false,
+                        offset: 0, scalar: false, nullable: false, marks: vec![],
                     };
                     apply_col_aliases(&mut ent, col_aliases)?;
                     let row = match &self.session.seq {
@@ -1382,10 +1557,22 @@ impl<'a> Binder<'a> {
                         e
                     }
                 })?;
-                let width = t.columns.len();
+                let mut width = t.columns.len();
                 let mut ent = table_entry(t, alias.as_deref(), 0);
                 apply_col_aliases(&mut ent, col_aliases)?;
-                Ok((Plan::SeqScan { table: name.clone(), rel: ent.rel(name) }, vec![ent], width))
+                let rel = ent.rel(name);
+                let mut table = name.clone();
+                if let Some(l) = self.lock_of(&ent.alias) {
+                    let key = t.pk_columns().map(|c| c.to_vec()).unwrap_or_else(|| {
+                        // the key comes with the row
+                        table.insert(0, crate::catalog::KEYED);
+                        width += 1;
+                        vec![width - 1]
+                    });
+                    let unique = t.key_columns();
+                    ent.marks.push(RowMark { table: table.clone(), oid: t.oid, key, unique, strength: l.strength, wait: l.wait });
+                }
+                Ok((Plan::SeqScan { table, rel }, vec![ent], width))
             }
             FromItem::Function { name, args, alias, col_aliases, col_defs, ordinality, loc } => {
                 // arguments see enclosing queries, and the FROM items before
@@ -1444,7 +1631,7 @@ impl<'a> Binder<'a> {
                     cols.push(ScopeCol { name: "ordinality".into(), ty: DataType::Int8, hidden: false, attnum: None });
                 }
                 let width = cols.len();
-                let mut ent = RangeEntry { alias: alias_name, table_oid: None, cols, offset: 0, scalar, nullable: false };
+                let mut ent = RangeEntry { alias: alias_name, table_oid: None, cols, offset: 0, scalar, nullable: false, marks: vec![] };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 let shown = match bargs.as_slice() {
                     [BExpr::UserFn { call, .. }] => call.func.name.clone(),
@@ -1453,15 +1640,21 @@ impl<'a> Binder<'a> {
                 Ok((Plan::FunctionScan { func, args: bargs, ordinality: *ordinality, rel: ent.rel(&shown) }, vec![ent], width))
             }
             FromItem::Subquery { query, alias, col_aliases } => {
-                let q = self.without_siblings(|b| b.bind_select(query))?;
+                self.pushed_lock = self.lock_of(alias);
+                let q = self.without_siblings(|b| b.bind_select(query));
+                self.pushed_lock = None;
+                let marks = std::mem::take(&mut self.marks_up);
+                let q = q?;
+                let locks_itself = marks.is_empty() && self.lock_of(alias).is_some() && locks_rows(&q.plan);
                 let cols = q
                     .columns
                     .iter()
                     .map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: None })
                     .collect::<Vec<_>>();
-                let width = cols.len();
-                let mut ent = RangeEntry { alias: alias.clone(), table_oid: None, cols, offset: 0, scalar: false, nullable: false };
+                let width = cols.len() + marks.iter().map(|m| m.key.len()).sum::<usize>();
+                let mut ent = RangeEntry { alias: alias.clone(), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks };
                 apply_col_aliases(&mut ent, col_aliases)?;
+                self.lock_node |= locks_itself;
                 Ok((Plan::SubqueryScan { query: Box::new(q), rel: ent.rel("") }, vec![ent], width))
             }
             FromItem::Join { kind, left, right, on, using, natural } => {
@@ -1585,7 +1778,7 @@ impl<'a> Binder<'a> {
                     exprs.push(e);
                     cols.push(ScopeCol { name, ty, hidden: false, attnum: None });
                 }
-                let mut ents = vec![RangeEntry { alias: String::new(), table_oid: None, cols, offset: lw + rw, scalar: false, nullable: false }];
+                let mut ents = vec![RangeEntry { alias: String::new(), table_oid: None, cols, offset: lw + rw, scalar: false, nullable: false, marks: vec![] }];
                 ents.extend(lents);
                 ents.extend(rents);
                 Ok((Plan::Project { input: Box::new(plan), exprs }, ents, lw + rw + n))
@@ -2646,7 +2839,7 @@ fn table_entry(t: &Table, alias: Option<&str>, offset: usize) -> RangeEntry {
             .enumerate()
             .map(|(i, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: Some(i as i16 + 1) })
             .collect(),
-        offset, scalar: false, nullable: false,
+        offset, scalar: false, nullable: false, marks: vec![],
     }
 }
 
@@ -2664,6 +2857,54 @@ fn apply_col_aliases(ent: &mut RangeEntry, aliases: &[String]) -> PgResult<()> {
         c.name = a.clone();
     }
     Ok(())
+}
+
+/// Is a condition not true if all these columns are NULL?
+/// (find_nonnullable_rels(), for the plain cases)
+fn rejects_nulls(e: &BExpr, cols: std::ops::Range<usize>) -> bool {
+    fn strict(e: &BExpr, cols: &std::ops::Range<usize>) -> bool {
+        match e {
+            BExpr::Column(i) => cols.contains(i),
+            BExpr::Cast { expr, .. } | BExpr::Neg { expr, .. } => strict(expr, cols),
+            BExpr::Arith { left, right, .. } | BExpr::Concat(left, right) => strict(left, cols) || strict(right, cols),
+            _ => false,
+        }
+    }
+    match e {
+        BExpr::And(a, b) => rejects_nulls(a, cols.clone()) || rejects_nulls(b, cols),
+        BExpr::Or(a, b) => rejects_nulls(a, cols.clone()) && rejects_nulls(b, cols),
+        BExpr::Cmp { left, right, .. } => strict(left, &cols) || strict(right, &cols),
+        BExpr::IsNull { expr, negated: true } | BExpr::InList { expr, .. } | BExpr::Like { expr, .. } | BExpr::ScalarArrayOp { left: expr, all: false, .. } => strict(expr, &cols),
+        _ => false,
+    }
+}
+
+/// Does the query lock rows (at its own level)?
+fn locks_rows(p: &Plan) -> bool {
+    match p {
+        Plan::LockRows { .. } => true,
+        Plan::Trim { input, .. } | Plan::Limit { input, .. } => locks_rows(input),
+        _ => false,
+    }
+}
+
+/// The strength of a locking clause in an arm of a set operation
+fn arm_locking(s: &SelectStmt) -> Option<LockStrength> {
+    let mut arm = Some(s);
+    while let Some(a) = arm {
+        if let Some(l) = a.locking.first() {
+            return Some(l.strength);
+        }
+        // the parser's wrapper of an arm that has its own ORDER BY or LIMIT
+        if let [FromItem::Subquery { query, alias, .. }] = a.from.as_slice()
+            && alias == "*SELECT*"
+            && let Some(l) = query.locking.first()
+        {
+            return Some(l.strength);
+        }
+        arm = a.set_op.as_ref().map(|o| &*o.2);
+    }
+    None
 }
 
 fn shift_entries(mut ents: Vec<RangeEntry>, by: usize) -> Vec<RangeEntry> {
@@ -3430,7 +3671,7 @@ fn plan_refs(p: &Plan, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> bool
                 })
                 || funcs.iter().any(|f| f.args.iter().any(e) || f.filter.as_ref().is_some_and(e))
         }
-        Plan::Unique { input, .. } | Plan::Trim { input, .. } | Plan::DistinctOn { input, .. } => plan_refs(input, depth, hit),
+        Plan::Unique { input, .. } | Plan::Trim { input, .. } | Plan::DistinctOn { input, .. } | Plan::LockRows { input, .. } => plan_refs(input, depth, hit),
         Plan::Sort { input, keys } => plan_refs(input, depth, hit) || keys.iter().any(|k| e(&k.expr)),
         Plan::Limit { input, limit, offset } => {
             plan_refs(input, depth, hit) || limit.as_ref().is_some_and(e) || offset.as_ref().is_some_and(e)

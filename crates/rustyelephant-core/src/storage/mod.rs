@@ -54,6 +54,8 @@ struct UndoRec {
     writer: Oxid,
     /// previous version; None = the key did not exist
     prev: Option<(TupleHdr, Row, u32)>,
+    /// the row was deleted here to go on under another key
+    moved: bool,
 }
 
 struct Undo {
@@ -88,8 +90,15 @@ pub struct Txn {
     started: Cell<UndoLoc>,
     /// the undo records of functions that the running statement called
     called: RefCell<Vec<(UndoLoc, UndoLoc)>>,
-    /// set when a write hit a row locked by another transaction
-    wait_on: Cell<Option<Oxid>>,
+    /// set when a write hit a row locked by another transaction: that, and
+    /// how much it had undone by then
+    wait_on: Cell<Option<(Oxid, u64)>>,
+    /// the row that is waited for, and whether for its queue only
+    wait_row: RefCell<Option<(LockTag, bool)>>,
+    /// the row in whose queue it is
+    queued: RefCell<Option<LockTag>>,
+    /// READ COMMITTED: a row changed since the snapshot is no error
+    read_committed: Cell<bool>,
     /// it is only waited for as a writer of this table
     wait_writes: Cell<Option<TreeId>>,
     done: RefCell<Done>,
@@ -107,8 +116,8 @@ struct Done {
     ddl: Vec<TreeId>,
     /// trees this transaction has written (for the DDL lock's writer set)
     wrote: BTreeSet<TreeId>,
-    /// KEY SHARE locks taken, oldest first
-    key_locks: Vec<LockTag>,
+    /// row locks taken, oldest first
+    row_locks: Vec<LockTag>,
 }
 
 impl Txn {
@@ -121,9 +130,12 @@ impl Txn {
         self.snapshot.get()
     }
 
-    /// The write that failed has to wait for this transaction
-    pub fn set_wait_on(&self, holder: Oxid) {
-        self.wait_on.set(Some(holder));
+    pub fn set_read_committed(&self, yes: bool) {
+        self.read_committed.set(yes);
+    }
+
+    pub fn read_committed(&self) -> bool {
+        self.read_committed.get()
     }
 }
 
@@ -136,7 +148,7 @@ pub struct Mark {
     ops: usize,
     created: usize,
     dropped: usize,
-    key_locks: usize,
+    row_locks: usize,
 }
 
 /// The statement that calls a function, while that runs one of its own
@@ -154,6 +166,64 @@ pub enum WriteMode {
     Insert,
     Update,
     Delete,
+    /// Delete, of a row whose key changes: it is inserted again
+    Move,
+}
+
+/// LockClauseStrength, weakest first
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LockStrength {
+    KeyShare,
+    Share,
+    NoKeyUpdate,
+    Update,
+}
+
+impl LockStrength {
+    /// LCS_asString()
+    pub fn name(self) -> &'static str {
+        match self {
+            LockStrength::KeyShare => "FOR KEY SHARE",
+            LockStrength::Share => "FOR SHARE",
+            LockStrength::NoKeyUpdate => "FOR NO KEY UPDATE",
+            LockStrength::Update => "FOR UPDATE",
+        }
+    }
+
+    /// The conflict table of row locks (tupleLockExtraInfo and the lock
+    /// modes behind it)
+    fn conflicts(self, o: LockStrength) -> bool {
+        match self.min(o) {
+            LockStrength::KeyShare => self.max(o) == LockStrength::Update,
+            LockStrength::Share => self.max(o) >= LockStrength::NoKeyUpdate,
+            _ => true,
+        }
+    }
+}
+
+/// What became of locking a row
+#[derive(Debug)]
+pub enum RowLock {
+    /// locked, and as the snapshot shows it
+    Done,
+    /// locked; another transaction has changed it since the snapshot: this
+    /// is its latest version
+    Changed(Row),
+    /// another transaction has deleted it since the snapshot
+    Gone,
+    /// this statement has changed it itself
+    Own,
+    /// a running transaction is in the way (`Txn::set_wait_on` is done)
+    Busy,
+}
+
+/// A row lock that a transaction holds: with KEY SHARE, the columns that
+/// nobody else may change
+#[derive(Debug, Clone)]
+struct RowLockHeld {
+    by: Oxid,
+    strength: LockStrength,
+    cols: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -190,6 +260,14 @@ pub struct Stats {
     pub last_csn: Csn,
 }
 
+/// The lock of a change to a table's definition: writers wait for it
+#[derive(Debug, Clone, Copy)]
+struct DdlLock {
+    by: Oxid,
+    /// AccessExclusiveLock: so do those who lock rows (RowShareLock)
+    exclusive: bool,
+}
+
 struct Inner {
     bt: Btrees,
     xacts: HashMap<Oxid, XState>,
@@ -221,15 +299,20 @@ struct Inner {
     /// csn of the latest committed index-set change per table
     ddl_change: HashMap<TreeId, Csn>,
     /// table -> transaction holding its DDL lock (like the ShareLock of CREATE INDEX)
-    ddl_locks: HashMap<TreeId, Oxid>,
+    ddl_locks: HashMap<TreeId, DdlLock>,
     /// running transactions that wrote each tree
     tree_writers: HashMap<TreeId, BTreeSet<Oxid>>,
-    /// KEY SHARE locks on referenced rows (see lock_key_share), with the
-    /// key columns each protects
-    key_locks: BTreeMap<LockTag, Vec<(Oxid, Vec<usize>)>>,
+    /// row locks: those of SELECT FOR ..., and KEY SHARE on referenced rows
+    row_locks: BTreeMap<LockTag, Vec<RowLockHeld>>,
+    /// how often a running transaction has undone something, which others
+    /// may have been waiting for
+    undone: HashMap<Oxid, u64>,
+    /// those who wait for a row, first come first served (the heavyweight
+    /// tuple lock)
+    queues: BTreeMap<LockTag, Vec<Oxid>>,
 }
 
-/// A row, as the tag of its KEY SHARE locks
+/// A row, as the tag of its locks
 #[derive(Debug, Clone)]
 struct LockTag(TreeId, Key);
 impl Ord for LockTag {
@@ -261,6 +344,10 @@ pub struct Storage {
 
 fn io_err(e: std::io::Error) -> PgError {
     PgError::new("58030", format!("could not access storage: {e}"))
+}
+
+fn concurrent_delete() -> PgError {
+    PgError { message: "could not serialize access due to concurrent delete".into(), ..serialization_failure() }
 }
 
 pub fn serialization_failure() -> PgError {
@@ -375,19 +462,100 @@ impl Inner {
             || txn.done.borrow().ddl.iter().any(|t| self.last_write.get(t).is_some_and(|c| *c > txn.snapshot.get()))
     }
 
-    /// Release the KEY SHARE locks taken after the first `keep`.
-    fn release_key_locks(&mut self, txn: &Txn, keep: usize) {
-        let list = txn.done.borrow_mut().key_locks.split_off(keep);
+    /// Was a deleted row deleted because its key changed? (Or is that no
+    /// longer known?)
+    fn went_elsewhere(&self, t: &LeafTuple) -> bool {
+        self.undo.get(t.hdr.undo).is_none_or(|u| u.moved)
+    }
+
+    /// Another transaction whose lock on the row is in the way of this one
+    fn lock_holder(&self, txn: &Txn, tag: &LockTag, strength: LockStrength) -> Option<Oxid> {
+        if self.row_locks.is_empty() {
+            return None;
+        }
+        self.row_locks.get(tag)?.iter().find(|h| h.by != txn.oxid && h.strength.conflicts(strength)).map(|h| h.by)
+    }
+
+    fn take_row_lock(&mut self, txn: &Txn, tree: TreeId, key: &Key, strength: LockStrength, cols: &[usize]) {
+        let cols = if strength == LockStrength::KeyShare { cols } else { &[] };
+        let tag = LockTag(tree, key.clone());
+        let held = self.row_locks.entry(tag.clone()).or_default();
+        let covers = |h: &RowLockHeld| h.by == txn.oxid && (h.strength > strength || (h.strength == strength && cols.iter().all(|c| h.cols.contains(c))));
+        if !held.iter().any(covers) {
+            held.push(RowLockHeld { by: txn.oxid, strength, cols: cols.to_vec() });
+            txn.done.borrow_mut().row_locks.push(tag);
+        }
+    }
+
+    /// Release the row locks taken after the first `keep`.
+    fn release_row_locks(&mut self, txn: &Txn, keep: usize) {
+        let list = txn.done.borrow_mut().row_locks.split_off(keep);
         for tag in list {
-            if let Some(l) = self.key_locks.get_mut(&tag) {
-                if let Some(i) = l.iter().rposition(|(x, _)| *x == txn.oxid) {
+            if let Some(l) = self.row_locks.get_mut(&tag) {
+                if let Some(i) = l.iter().rposition(|h| h.by == txn.oxid) {
                     l.remove(i);
                 }
                 if l.is_empty() {
-                    self.key_locks.remove(&tag);
+                    self.row_locks.remove(&tag);
                 }
             }
         }
+    }
+
+    /// The transaction has to wait for another one
+    fn wait_for(&self, txn: &Txn, holder: Oxid) {
+        *txn.wait_row.borrow_mut() = None;
+        txn.wait_on.set(Some((holder, self.undone.get(&holder).copied().unwrap_or(0))));
+    }
+
+    /// It waits for a row, behind those who came first
+    fn wait_for_row(&self, txn: &Txn, tree: TreeId, key: &Key, holder: Oxid) {
+        self.wait_for(txn, holder);
+        *txn.wait_row.borrow_mut() = Some((LockTag(tree, key.clone()), false));
+    }
+
+    fn wait_in_queue(&self, txn: &Txn, tree: TreeId, key: &Key, first: Oxid) {
+        self.wait_for(txn, first);
+        *txn.wait_row.borrow_mut() = Some((LockTag(tree, key.clone()), true));
+    }
+
+    /// Who has waited longer for this row, if the transaction has waited
+    /// too. One that has a lock on the row already goes first
+    fn ahead(&self, txn: &Txn, tree: TreeId, key: &Key) -> Option<Oxid> {
+        if self.queues.is_empty() || txn.queued.borrow().is_none() {
+            return None;
+        }
+        let tag = LockTag(tree, key.clone());
+        let q = self.queues.get(&tag)?;
+        let me = q.iter().position(|x| *x == txn.oxid)?;
+        if self.row_locks.get(&tag).is_some_and(|l| l.iter().any(|h| h.by == txn.oxid)) {
+            return None;
+        }
+        q[..me].iter().copied().find(|x| self.xstate(*x) == XState::InProgress)
+    }
+
+    fn enter_queue(&mut self, txn: &Txn, tag: &LockTag) {
+        if txn.queued.borrow().as_ref() != Some(tag) {
+            self.leave_queue(txn);
+            self.queues.entry(tag.clone()).or_default().push(txn.oxid);
+            *txn.queued.borrow_mut() = Some(tag.clone());
+        }
+    }
+
+    fn leave_queue(&mut self, txn: &Txn) {
+        if let Some(tag) = txn.queued.borrow_mut().take()
+            && let Some(q) = self.queues.get_mut(&tag)
+        {
+            q.retain(|x| *x != txn.oxid);
+            if q.is_empty() {
+                self.queues.remove(&tag);
+            }
+        }
+    }
+
+    fn busy(&self, txn: &Txn, holder: Oxid) -> PgError {
+        self.wait_for(txn, holder);
+        PgError::new(WAIT_SQLSTATE, "row is locked by another transaction")
     }
 
     /// Is a transaction still in the way: running, or (given a table)
@@ -407,13 +575,15 @@ impl Inner {
 
     /// Drop the transaction's locks and writer registrations.
     fn release(&mut self, txn: &Txn) {
-        self.release_key_locks(txn, 0);
+        self.undone.remove(&txn.oxid);
+        self.leave_queue(txn);
+        self.release_row_locks(txn, 0);
         let wrote = std::mem::take(&mut txn.done.borrow_mut().wrote);
         for t in wrote {
             self.forget_writer(t, txn.oxid);
         }
         for t in &txn.done.borrow().ddl {
-            if self.ddl_locks.get(t) == Some(&txn.oxid) {
+            if self.ddl_locks.get(t).is_some_and(|l| l.by == txn.oxid) {
                 self.ddl_locks.remove(t);
             }
         }
@@ -467,7 +637,9 @@ impl Storage {
             ddl_change: HashMap::new(),
             ddl_locks: HashMap::new(),
             tree_writers: HashMap::new(),
-            key_locks: BTreeMap::new(),
+            row_locks: BTreeMap::new(),
+            undone: HashMap::new(),
+            queues: BTreeMap::new(),
         };
         match dir {
             None => inner.bt.create_tree(CATALOG_TREE)?,
@@ -515,7 +687,7 @@ impl Storage {
         let snapshot = g.last_csn;
         g.xacts.insert(oxid, XState::InProgress);
         g.active.insert(oxid, snapshot);
-        Txn { oxid, snapshot: Cell::new(snapshot), hide: Cell::new(UndoLoc::MAX), started: Cell::new(UndoLoc::MAX), called: RefCell::default(), wait_on: Cell::new(None), wait_writes: Cell::new(None), done: RefCell::default() }
+        Txn { oxid, snapshot: Cell::new(snapshot), hide: Cell::new(UndoLoc::MAX), started: Cell::new(UndoLoc::MAX), called: RefCell::default(), wait_on: Cell::new(None), read_committed: Cell::new(false), wait_row: RefCell::default(), queued: RefCell::default(), wait_writes: Cell::new(None), done: RefCell::default() }
     }
 
     /// Begin a transaction on behalf of a session, so that blocking_pid()
@@ -657,13 +829,16 @@ impl Storage {
 
     pub fn mark(&self, txn: &Txn) -> Mark {
         let d = txn.done.borrow();
-        Mark { wrote: d.wrote.len(), undo: d.undo.len(), ops: d.ops.len(), created: d.created.len(), dropped: d.dropped.len(), key_locks: d.key_locks.len() }
+        Mark { wrote: d.wrote.len(), undo: d.undo.len(), ops: d.ops.len(), created: d.created.len(), dropped: d.dropped.len(), row_locks: d.row_locks.len() }
     }
 
     /// Undo everything done after `m` (statement-level rollback).
     pub fn rollback_to(&self, txn: &Txn, m: Mark) -> PgResult<()> {
         let mut g = self.lock();
         let entries = txn.done.borrow_mut().undo.split_off(m.undo);
+        if !entries.is_empty() || txn.done.borrow().row_locks.len() > m.row_locks {
+            *g.undone.entry(txn.oxid).or_default() += 1;
+        }
         g.rollback_entries(entries)?;
         let list = txn.done.borrow_mut().created.split_off(m.created);
         for t in list {
@@ -673,7 +848,7 @@ impl Storage {
         }
         txn.done.borrow_mut().ops.truncate(m.ops);
         txn.done.borrow_mut().dropped.truncate(m.dropped);
-        g.release_key_locks(txn, m.key_locks);
+        g.release_row_locks(txn, m.row_locks);
         // DDL need not wait for a writer whose writes are undone: that writer
         // may itself wait for the DDL, or for somebody who does
         if txn.done.borrow().wrote.len() != m.wrote {
@@ -708,7 +883,7 @@ impl Storage {
     /// The transaction has done nothing that others could see or wait for
     pub fn untouched(&self, txn: &Txn) -> bool {
         let d = txn.done.borrow();
-        d.ops.is_empty() && d.undo.is_empty() && d.created.is_empty() && d.dropped.is_empty() && d.ddl.is_empty() && d.key_locks.is_empty()
+        d.ops.is_empty() && d.undo.is_empty() && d.created.is_empty() && d.dropped.is_empty() && d.ddl.is_empty() && d.row_locks.is_empty()
     }
 
     /// Which committed state of `tree` the transaction sees, if it has not
@@ -794,11 +969,26 @@ impl Storage {
         Ok(())
     }
 
+    /// The statement has ended: it does not wait for a row any more
+    pub fn end_statement(&self, txn: &Txn) {
+        if txn.queued.borrow().is_some() {
+            self.lock().leave_queue(txn);
+            self.cv.notify_all();
+        }
+    }
+
     /// Block until the transaction we conflicted with finishes.
     pub fn wait(&self, txn: &Txn) -> PgResult<()> {
         let writes = txn.wait_writes.take();
-        let Some(holder) = txn.wait_on.take() else { return Ok(()) };
+        let Some((holder, undone)) = txn.wait_on.take() else { return Ok(()) };
+        let row = txn.wait_row.take();
         let mut g = self.lock();
+        match &row {
+            Some((tag, _)) => g.enter_queue(txn, tag),
+            None => g.leave_queue(txn),
+        }
+        // for those ahead in the queue only until they have left it
+        let queue = row.filter(|r| r.1).map(|r| r.0);
         // deadlock detection on the waits-for graph
         let mut h = holder;
         while let Some(&(next, tree)) = g.waits.get(&h) {
@@ -806,6 +996,8 @@ impl Storage {
                 break;
             }
             if next == txn.oxid {
+                g.leave_queue(txn);
+                self.cv.notify_all();
                 return Err(PgError::new("40P01", "deadlock detected").with_detail(format!(
                     "Transaction {} waits for transaction {}, which waits for transaction {}.",
                     txn.oxid, holder, txn.oxid
@@ -814,7 +1006,7 @@ impl Storage {
             h = next;
         }
         g.waits.insert(txn.oxid, (holder, writes));
-        while g.blocks(holder, writes) {
+        while g.blocks(holder, writes) && g.undone.get(&holder).copied().unwrap_or(0) == undone && queue.as_ref().is_none_or(|t| g.queues.get(t).is_some_and(|q| q.contains(&holder))) {
             // wake up now and then to see a cancellation
             g = self.cv.wait_timeout(g, std::time::Duration::from_millis(50)).unwrap_or_else(|p| p.into_inner()).0;
             if let Err(e) = crate::interrupt::check_for_interrupts_locked() {
@@ -926,23 +1118,42 @@ impl Storage {
     /// writers then wait; running writers are waited for (the caller
     /// retries after [`Storage::wait`]).
     pub fn mark_ddl(&self, txn: &Txn, table: TreeId) -> PgResult<()> {
+        self.ddl_lock(txn, table, true)
+    }
+
+    /// The same for changes that others may lock rows during: CREATE INDEX
+    /// (ShareLock), CREATE TRIGGER, foreign keys (ShareRowExclusiveLock)
+    pub fn mark_ddl_shared(&self, txn: &Txn, table: TreeId) -> PgResult<()> {
+        self.ddl_lock(txn, table, false)
+    }
+
+    fn ddl_lock(&self, txn: &Txn, table: TreeId, exclusive: bool) -> PgResult<()> {
         let mut g = self.lock();
         let own = txn.oxid;
-        if let Some(&h) = g.ddl_locks.get(&table) {
+        let mut exclusive = exclusive;
+        if let Some(&DdlLock { by: h, exclusive: x }) = g.ddl_locks.get(&table) {
+            exclusive |= h == own && x;
             if h != own && g.xstate(h) == XState::InProgress {
-                txn.wait_on.set(Some(h));
+                g.wait_for(txn, h);
                 return Err(PgError::new(WAIT_SQLSTATE, "table is locked by a concurrent index build"));
             }
         }
-        g.ddl_locks.insert(table, own);
+        g.ddl_locks.insert(table, DdlLock { by: own, exclusive });
         if !txn.done.borrow().ddl.contains(&table) {
             txn.done.borrow_mut().ddl.push(table);
         }
         let other = g.tree_writers.get(&table).and_then(|w| w.iter().copied().find(|&x| x != own && g.xstate(x) == XState::InProgress));
         if let Some(w) = other {
-            txn.wait_on.set(Some(w));
+            g.wait_for(txn, w);
             txn.wait_writes.set(Some(table));
             return Err(PgError::new(WAIT_SQLSTATE, "waiting for running writers of the table"));
+        }
+        if exclusive && !g.row_locks.is_empty() {
+            let rows = g.row_locks.range(LockTag(table, vec![])..).take_while(|(t, _)| t.0 == table);
+            let other = rows.flat_map(|(_, l)| l).map(|h| h.by).find(|&x| x != own);
+            if let Some(h) = other {
+                return Err(g.busy(txn, h));
+            }
         }
         // Lock held, no writers running: a fresh snapshot sees every row the
         // table will have until we commit (if we haven't written anything yet).
@@ -985,16 +1196,16 @@ impl Storage {
     }
 
     /// Ask the caller to wait for `holder`, as a conflicting write does.
-    pub fn wait_error(txn: &Txn, holder: Oxid) -> PgError {
-        txn.wait_on.set(Some(holder));
+    pub fn wait_error(&self, txn: &Txn, holder: Oxid) -> PgError {
+        self.lock().wait_for(txn, holder);
         PgError::new(WAIT_SQLSTATE, "row is locked by another transaction")
     }
 
-    /// SELECT ... FOR KEY SHARE of one visible row: until the transaction
-    /// ends, nobody else can delete the row or change the columns `cols`.
-    /// Other updates go on. Waits (WAIT_SQLSTATE) for a running transaction
-    /// that has done either, and fails with 40001 when one has committed
-    /// since the snapshot.
+    /// The KEY SHARE lock of a foreign key on a visible row: until the
+    /// transaction ends, nobody else can delete the row or change the
+    /// columns `cols`. Other updates go on. Waits (WAIT_SQLSTATE) for a
+    /// running transaction that has done either, and fails with 40001 when
+    /// one has committed since the snapshot.
     pub fn lock_key_share(&self, txn: &Txn, tree: TreeId, key: &Key, cols: &[usize]) -> PgResult<()> {
         let mut g = self.lock();
         let l = g.bt.locate(tree, key)?;
@@ -1012,18 +1223,95 @@ impl Storage {
             }
             if changed {
                 return Err(match g.xstate(t.hdr.xact) {
-                    XState::InProgress => Self::wait_error(txn, t.hdr.xact),
+                    XState::InProgress => g.busy(txn, t.hdr.xact),
+                    _ if t.hdr.deleted && !g.went_elsewhere(&t) => concurrent_delete(),
                     _ => serialization_failure(),
                 });
             }
         }
-        let tag = LockTag(tree, key.clone());
-        let holders = g.key_locks.entry(tag.clone()).or_default();
-        if !holders.iter().any(|(x, c)| *x == txn.oxid && c == cols) {
-            holders.push((txn.oxid, cols.to_vec()));
-            txn.done.borrow_mut().key_locks.push(tag);
+        if let Some(h) = g.lock_holder(txn, &LockTag(tree, key.clone()), LockStrength::KeyShare) {
+            return Err(g.busy(txn, h));
         }
+        g.take_row_lock(txn, tree, key, LockStrength::KeyShare, cols);
         Ok(())
+    }
+
+    /// heap_lock_tuple(): lock a row that the snapshot shows, until the
+    /// transaction ends. With KEY SHARE, `cols` are the columns of its
+    /// unique keys.
+    pub fn lock_row(&self, txn: &Txn, tree: TreeId, key: &Key, strength: LockStrength, cols: &[usize]) -> PgResult<RowLock> {
+        crate::interrupt::check_for_interrupts()?;
+        let mut g = self.lock();
+        let own = txn.oxid;
+        if let Some(&DdlLock { by: h, exclusive: true }) = g.ddl_locks.get(&tree) {
+            // what is known of the table may be out of date after that: the
+            // statement has to start over. (It waits for those who hold a
+            // lock already.)
+            let before = || txn.done.borrow().wrote.contains(&tree) || txn.done.borrow().row_locks.iter().any(|l| l.0 == tree);
+            if h != own && g.xstate(h) == XState::InProgress && !before() {
+                return Err(g.busy(txn, h));
+            }
+        }
+        let l = g.bt.locate(tree, key)?;
+        let Ok(i) = l.pos else { return Ok(RowLock::Gone) };
+        let t = g.bt.tuple(l.leaf, i).clone();
+        let mut newer = false;
+        if t.hdr.xact == own {
+            if t.hdr.undo >= txn.hide.get() {
+                return Ok(RowLock::Own);
+            }
+        } else {
+            match g.xstate(t.hdr.xact) {
+                XState::InProgress => {
+                    // an update of other columns than the keys is FOR NO KEY
+                    // UPDATE, and does not mind KEY SHARE
+                    let last = g.last_csn;
+                    let same = |r: Option<Row>| r.is_some_and(|r| !columns_differ(&r, &t.row, cols));
+                    if strength != LockStrength::KeyShare || t.hdr.deleted || !same(g.read_version(&t, txn.own(), last)) {
+                        g.wait_for_row(txn, tree, key, t.hdr.xact);
+                        return Ok(RowLock::Busy);
+                    }
+                    if !same(g.read_version(&t, txn.own(), txn.snapshot.get())) {
+                        return Err(serialization_failure());
+                    }
+                }
+                XState::Committed(c) if c > txn.snapshot.get() => {
+                    if t.hdr.deleted {
+                        // it may go on under another key
+                        return if g.went_elsewhere(&t) {
+                            Err(serialization_failure())
+                        } else if txn.read_committed.get() {
+                            Ok(RowLock::Gone)
+                        } else {
+                            Err(concurrent_delete())
+                        };
+                    }
+                    let keys_stay = || g.read_version(&t, txn.own(), txn.snapshot.get()).is_some_and(|r| !columns_differ(&r, &t.row, cols));
+                    if strength != LockStrength::KeyShare || !keys_stay() {
+                        if !txn.read_committed.get() {
+                            return Err(serialization_failure());
+                        }
+                        newer = true;
+                    }
+                }
+                _ if t.hdr.deleted => return Ok(RowLock::Gone),
+                _ => {}
+            }
+        }
+        if let Some(h) = g.lock_holder(txn, &LockTag(tree, key.clone()), strength) {
+            g.wait_for_row(txn, tree, key, h);
+            return Ok(RowLock::Busy);
+        }
+        if let Some(h) = g.ahead(txn, tree, key) {
+            g.wait_in_queue(txn, tree, key, h);
+            return Ok(RowLock::Busy);
+        }
+        if txn.queued.borrow().is_some() {
+            g.leave_queue(txn);
+            self.cv.notify_all();
+        }
+        g.take_row_lock(txn, tree, key, strength, cols);
+        Ok(if newer { RowLock::Changed(t.row) } else { RowLock::Done })
     }
 
     // ------------------------------------------------------------------
@@ -1036,12 +1324,14 @@ impl Storage {
     /// statement mark, calls [`Storage::wait`] and retries.
     pub fn write(&self, txn: &Txn, tree: TreeId, key: Key, mode: WriteMode, row: Option<Row>) -> PgResult<Write> {
         crate::interrupt::check_for_interrupts()?;
+        let moved = mode == WriteMode::Move;
+        let mode = if moved { WriteMode::Delete } else { mode };
         let mut g = self.lock();
         let own = txn.oxid;
-        if let Some(&h) = g.ddl_locks.get(&tree) {
+        if let Some(&DdlLock { by: h, .. }) = g.ddl_locks.get(&tree) {
             // (it waits for those who were writing before)
             if h != own && !txn.done.borrow().wrote.contains(&tree) && g.xstate(h) == XState::InProgress {
-                txn.wait_on.set(Some(h));
+                g.wait_for(txn, h);
                 return Err(PgError::new(WAIT_SQLSTATE, "table is locked by a concurrent index build"));
             }
         }
@@ -1056,11 +1346,14 @@ impl Storage {
                 if t.hdr.xact != own {
                     match g.xstate(t.hdr.xact) {
                         XState::InProgress => {
-                            txn.wait_on.set(Some(t.hdr.xact));
+                            g.wait_for(txn, t.hdr.xact);
+                            if mode != WriteMode::Insert {
+                                g.wait_for_row(txn, tree, &key, t.hdr.xact);
+                            }
                             return Err(PgError::new(WAIT_SQLSTATE, "row is locked by another transaction"));
                         }
                         XState::Committed(c) if c > txn.snapshot.get() && mode != WriteMode::Insert => {
-                            return Err(serialization_failure());
+                            return Err(if t.hdr.deleted && !g.went_elsewhere(&t) { concurrent_delete() } else { serialization_failure() });
                         }
                         _ => {}
                     }
@@ -1071,16 +1364,32 @@ impl Storage {
                     WriteMode::Update | WriteMode::Delete if !exists => return Ok(Write::NotFound),
                     _ => {}
                 }
-                // KEY SHARE locks of other transactions stop deletes and
-                // changes of the columns they protect
-                if !g.key_locks.is_empty() && mode != WriteMode::Insert {
-                    let holder = g.key_locks.get(&LockTag(tree, key.clone())).and_then(|l| {
+                // row locks of other transactions; KEY SHARE only stops
+                // deletes and changes of the columns it protects
+                if !g.row_locks.is_empty() && mode != WriteMode::Insert {
+                    let holder = g.row_locks.get(&LockTag(tree, key.clone())).and_then(|l| {
                         l.iter()
-                            .find(|(x, cols)| *x != own && (mode == WriteMode::Delete || row.as_ref().is_some_and(|r| columns_differ(&t.row, r, cols))))
-                            .map(|(x, _)| *x)
+                            .find(|h| {
+                                h.by != own
+                                    && (h.strength != LockStrength::KeyShare || mode == WriteMode::Delete || row.as_ref().is_some_and(|r| columns_differ(&t.row, r, &h.cols)))
+                            })
+                            .map(|h| h.by)
                     });
                     if let Some(h) = holder {
-                        return Err(Self::wait_error(txn, h));
+                        let e = g.busy(txn, h);
+                        g.wait_for_row(txn, tree, &key, h);
+                        return Err(e);
+                    }
+                }
+                if mode != WriteMode::Insert && !g.queues.is_empty() {
+                    if let Some(h) = g.ahead(txn, tree, &key) {
+                        let e = g.busy(txn, h);
+                        g.wait_in_queue(txn, tree, &key, h);
+                        return Err(e);
+                    }
+                    if txn.queued.borrow().is_some() {
+                        g.leave_queue(txn);
+                        self.cv.notify_all();
                     }
                 }
                 let reserve = t.reserve.max(t.data_size() as u32);
@@ -1090,7 +1399,7 @@ impl Storage {
                 };
                 let probe = LeafTuple { key: key.clone(), hdr: TupleHdr::frozen(), row: new_row.clone(), reserve };
                 Btrees::check_tuple_size(&probe)?;
-                let loc = g.undo.push(UndoRec { writer: own, prev: Some((t.hdr.clone(), t.row.clone(), t.reserve)) });
+                let loc = g.undo.push(UndoRec { writer: own, prev: Some((t.hdr.clone(), t.row.clone(), t.reserve)), moved });
                 let hdr = TupleHdr { xact: own, deleted: mode == WriteMode::Delete, undo: loc };
                 *g.bt.tuple_mut(l.leaf, i) = LeafTuple { key: key.clone(), hdr, row: new_row, reserve };
                 let Inner { bt, xacts, .. } = &mut *g;
@@ -1107,7 +1416,7 @@ impl Storage {
                 let row = row.clone().expect("row for insert");
                 let t = LeafTuple::new(key.clone(), TupleHdr { xact: own, deleted: false, undo: 0 }, row);
                 Btrees::check_tuple_size(&t)?;
-                let loc = g.undo.push(UndoRec { writer: own, prev: None });
+                let loc = g.undo.push(UndoRec { writer: own, prev: None, moved: false });
                 let mut t = t;
                 t.hdr.undo = loc;
                 let Inner { bt, xacts, .. } = &mut *g;

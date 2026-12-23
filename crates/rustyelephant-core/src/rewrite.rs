@@ -246,7 +246,7 @@ fn analyze(cat: &Catalog, info: &SessionInfo, v: &View) -> PgResult<Result<Level
     let mut p = bound.plan;
     let (input, mut columns) = loop {
         match p {
-            Plan::Trim { input, .. } | Plan::Sort { input, .. } => p = *input,
+            Plan::Trim { input, .. } | Plan::Sort { input, .. } | Plan::LockRows { input, .. } => p = *input,
             Plan::Project { input, exprs } => break (*input, exprs),
             _ => return Ok(Err(NOT_SIMPLE)),
         }
@@ -555,6 +555,7 @@ fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
             rel: rel.clone(),
         },
         Plan::Trim { input, width } => Plan::Trim { input: b(input), width: *width },
+        Plan::LockRows { input, marks, alone } => Plan::LockRows { input: b(input), marks: marks.clone(), alone: *alone },
         Plan::RecursiveUnion { id, all, nonrec, rec } => Plan::RecursiveUnion { id: *id, all: *all, nonrec: b(nonrec), rec: b(rec) },
         Plan::IndexScan { .. } | Plan::IndexNestLoop { .. } => unreachable!("only the optimizer makes index plans"),
     }

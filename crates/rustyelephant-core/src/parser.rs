@@ -495,9 +495,18 @@ impl<'a> Parser<'a> {
                 "declare" => {
                     self.next();
                     let name = self.ident()?;
+                    let (mut scroll, mut insensitive) = (false, false);
                     // cursor_options
                     loop {
-                        if self.eat_kw("binary") || self.eat_kw("insensitive") || self.eat_kw("asensitive") || self.eat_kw("scroll") {
+                        if self.eat_kw("binary") || self.eat_kw("asensitive") {
+                            continue;
+                        }
+                        if self.eat_kw("scroll") {
+                            scroll = true;
+                            continue;
+                        }
+                        if self.eat_kw("insensitive") {
+                            insensitive = true;
                             continue;
                         }
                         if self.is_kw("no") && self.is_kw_at(1, "scroll") {
@@ -520,7 +529,7 @@ impl<'a> Parser<'a> {
                     }
                     self.expect_kw("for")?;
                     let query = self.select_stmt()?;
-                    Ok(Statement::DeclareCursor { name, hold, query: Box::new(query) })
+                    Ok(Statement::DeclareCursor { name, hold, scroll, insensitive, query: Box::new(query) })
                 }
                 "fetch" | "move" => {
                     let move_only = self.is_kw("move");
@@ -2818,12 +2827,11 @@ impl<'a> Parser<'a> {
         };
         self.expect_kw("do")?;
         let mut update = UpdateStmt { with: None, multi: vec![], from: vec![], table: table.to_string(), table_loc: Loc::NONE, alias: None, assignments: vec![], target_locs: vec![], subscripts: vec![], where_clause: None, returning: Returning::default() };
+        let mut lock = None;
         let action = if self.eat_kw("nothing") {
-            return Ok(OnConflict { action: ConflictAction::Nothing, infer, update, loc });
+            return Ok(OnConflict { action: ConflictAction::Nothing, infer, update, loc, lock });
         } else if self.eat_kw("select") {
-            if self.is_kw("for") {
-                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "row locking clauses are not implemented yet"));
-            }
+            lock = if self.is_kw("for") { Some(self.for_locking_strength()?) } else { None };
             ConflictAction::Select
         } else {
             self.expect_kw("update")?;
@@ -2834,7 +2842,7 @@ impl<'a> Parser<'a> {
         if self.eat_kw("where") {
             update.where_clause = Some(self.expr()?);
         }
-        Ok(OnConflict { action, infer, update, loc })
+        Ok(OnConflict { action, infer, update, loc, lock })
     }
 
     /// index_elem of an inference clause
@@ -3739,6 +3747,8 @@ impl<'a> Parser<'a> {
             self.expect_kw("by")?;
             s.order_by = self.order_list()?;
         }
+        // FOR ... comes before or after LIMIT and OFFSET
+        let first = self.for_locking_clause(&mut s.locking)?;
         for _ in 0..2 {
             if self.eat_kw("limit") {
                 s.limit = if self.eat_kw("all") { None } else { Some(self.expr()?) };
@@ -3756,10 +3766,70 @@ impl<'a> Parser<'a> {
                 self.expect_kw("only")?;
             }
         }
-        if self.is_kw("for") {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "row locking clauses are not implemented yet"));
+        if !first {
+            self.for_locking_clause(&mut s.locking)?;
         }
         Ok(())
+    }
+
+    /// for_locking_clause; false if there is none
+    fn for_locking_clause(&mut self, out: &mut Vec<LockingClause>) -> PgResult<bool> {
+        if !self.is_kw("for") {
+            return Ok(false);
+        }
+        if self.is_kw_at(1, "read") {
+            self.next();
+            self.next();
+            self.expect_kw("only")?;
+            return Ok(true);
+        }
+        while self.is_kw("for") {
+            let strength = self.for_locking_strength()?;
+            let mut rels = Vec::new();
+            if self.eat_kw("of") {
+                loop {
+                    let loc = self.loc();
+                    let name = self.ident()?;
+                    let mut last = name;
+                    let mut qualified = false;
+                    while self.eat(&Token::Dot) {
+                        qualified = true;
+                        last = self.ident()?;
+                    }
+                    rels.push((last, qualified, loc));
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+            }
+            let wait = if self.eat_kw("nowait") {
+                WaitPolicy::Error
+            } else if self.eat_kw("skip") {
+                self.expect_kw("locked")?;
+                WaitPolicy::Skip
+            } else {
+                WaitPolicy::Block
+            };
+            out.push(LockingClause { strength, rels, wait });
+        }
+        Ok(true)
+    }
+
+    fn for_locking_strength(&mut self) -> PgResult<LockStrength> {
+        self.expect_kw("for")?;
+        Ok(if self.eat_kw("update") {
+            LockStrength::Update
+        } else if self.eat_kw("share") {
+            LockStrength::Share
+        } else if self.eat_kw("no") {
+            self.expect_kw("key")?;
+            self.expect_kw("update")?;
+            LockStrength::NoKeyUpdate
+        } else {
+            self.expect_kw("key")?;
+            self.expect_kw("share")?;
+            LockStrength::KeyShare
+        })
     }
 
     fn target_list(&mut self) -> PgResult<Vec<SelectItem>> {
@@ -4871,6 +4941,7 @@ fn empty_select() -> SelectStmt {
         with: None,
         into: None,
         window: vec![],
+        locking: vec![],
     }
 }
 

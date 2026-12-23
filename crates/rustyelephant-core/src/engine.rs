@@ -23,7 +23,7 @@ use crate::optimizer::{self, Settings};
 use crate::ast::TriggerTiming;
 use crate::ri::{Batch, Event, RiCtx, after_statement};
 use crate::trigger::{Changed, Firing, Op};
-use crate::storage::{self, CATALOG_TREE, CTID_SEQ, KeyRange, Options, Storage, Txn, WAIT_SQLSTATE, Write, WriteMode};
+use crate::storage::{self, LockStrength, CATALOG_TREE, CTID_SEQ, KeyRange, Options, Storage, Txn, WAIT_SQLSTATE, Write, WriteMode};
 use crate::types::{DataType, Datum, compare_datums};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -424,7 +424,7 @@ pub(crate) fn planner_settings(settings: &std::collections::BTreeMap<String, Str
 /// CreateCommandName(), for the statements a function may have
 pub(crate) fn command_name(s: &Statement) -> &'static str {
     match s {
-        Statement::Select(_) => "SELECT",
+        Statement::Select(_) => writes(s).unwrap_or("SELECT"),
         Statement::Begin { .. } => "BEGIN",
         Statement::Commit { .. } => "COMMIT",
         Statement::Rollback { .. } => "ROLLBACK",
@@ -771,6 +771,12 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
         Statement::Delete(_) => "DELETE",
         Statement::Merge(_) => "MERGE",
         Statement::Select(s) if crate::ast::modifying(&s.with).is_some() => "SELECT",
+        Statement::Select(s) if s.set_op.is_none() && !s.locking.is_empty() => match s.locking[0].strength {
+            LockStrength::Update => "SELECT FOR UPDATE",
+            LockStrength::NoKeyUpdate => "SELECT FOR NO KEY UPDATE",
+            LockStrength::Share => "SELECT FOR SHARE",
+            LockStrength::KeyShare => "SELECT FOR KEY SHARE",
+        },
         Statement::Copy(c) if c.query.as_ref().is_some_and(|q| crate::ast::modifying(&q.with).is_some()) => "SELECT",
         Statement::Copy(c) if c.is_from => "COPY FROM",
         Statement::CopyFromData { .. } => "COPY FROM",
@@ -957,14 +963,9 @@ impl<'a> TxnRows<'a> {
     }
 }
 
-/// The name under which a statement's own catalog has its target, if that
-/// has no primary key: the rows then come with their key (the ctid) as one
-/// more column
-const KEYED: char = '\0';
-
 /// A row with its key, if the table was asked for that way
 fn keyed(table: &str, (mut key, mut row): (Vec<Datum>, Row)) -> Row {
-    if table.starts_with(KEYED) {
+    if table.starts_with(crate::catalog::KEYED) {
         row.append(&mut key);
     }
     row
@@ -974,32 +975,31 @@ impl RowSource for TxnRows<'_> {
     fn scan(&self, table: &str) -> PgResult<Vec<Row>> {
         let t = self
             .catalog
-            .tables
-            .get(table)
+            .scanned(table)
             .ok_or_else(|| PgError::new(code::UNDEFINED_TABLE, format!("relation \"{table}\" does not exist")))?;
         Ok(self.storage.scan(self.txn, t.oid)?.into_iter().map(|r| keyed(table, r)).collect())
     }
 
     fn scan_first(&self, table: &str, n: usize) -> PgResult<(Vec<Row>, Option<Vec<Datum>>)> {
-        if table.starts_with(KEYED) {
+        if table.starts_with(crate::catalog::KEYED) {
             return Ok((self.scan(table)?, None));
         }
-        let t = lookup(self.catalog, table)?;
+        let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
         self.storage.scan_first(self.txn, t.oid, n)
     }
 
     fn scan_after(&self, table: &str, key: Vec<Datum>) -> PgResult<Vec<Row>> {
-        let t = lookup(self.catalog, table)?;
+        let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
         self.storage.scan_after(self.txn, t.oid, key)
     }
 
     fn index_scan(&self, table: &str, index: &str, range: &KeyRange) -> PgResult<Vec<Row>> {
-        let t = lookup(self.catalog, table)?;
+        let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
         Ok(rows_by_index(self.storage, self.txn, t, index, range)?.into_iter().map(|r| keyed(table, r)).collect())
     }
 
     fn index_scan_all(&self, table: &str, index: &str, ranges: &[KeyRange]) -> PgResult<Vec<Row>> {
-        let t = lookup(self.catalog, table)?;
+        let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
         Ok(rows_by_index_ranges(self.storage, self.txn, t, index, ranges)?.into_iter().map(|r| keyed(table, r)).collect())
     }
 
@@ -1672,6 +1672,7 @@ impl Session {
                     Ok(v) => break Ok(v),
                 }
             };
+            storage.end_statement(&state.txn);
             if !autocommit {
                 if result.is_err() {
                     self.fail_txn(&mut state);
@@ -1819,6 +1820,7 @@ impl Session {
         let calls = Arc::new(crate::functions::Calls { read_only: self.info.settings.get("transaction_read_only").is_some_and(|v| v == "on"), ri: Mutex::new(self.ri.nested()), non_atomic: self.autocommit_stmt && matches!(stmt, Statement::Call(_) | Statement::Do { .. }), ..Default::default() });
         let db = self.db.clone();
         db.storage.begin_statement(txn);
+        txn.set_read_committed(self.info.settings.get("transaction_isolation").is_none_or(|v| v.starts_with("read")));
         let open: Vec<String> = self.open_cursors().keys().cloned().collect();
         let mut r = self.execute_with(stmt, txn, params, param_types, calls.clone());
         db.storage.show_changes(txn);
@@ -1951,7 +1953,23 @@ impl Session {
                 let vals = args.iter().map(|a| eval(a, &vec![], &ctx, None)).collect::<PgResult<Vec<_>>>()?;
                 crate::functions::call_procedure(&call, &vals, &ctx)
             }
-            Statement::DeclareCursor { name, hold, query } => {
+            Statement::DeclareCursor { name, hold, scroll, insensitive, query } => {
+                if let Some(l) = query.locking.first() {
+                    let bad = if *hold {
+                        Some((code::FEATURE_NOT_SUPPORTED, "WITH HOLD ...", "is not supported", "Holdable"))
+                    } else if *scroll {
+                        Some((code::FEATURE_NOT_SUPPORTED, "SCROLL CURSOR ...", "is not supported", "Scrollable"))
+                    } else if *insensitive {
+                        Some(("42P11", "INSENSITIVE CURSOR ...", "is not valid", "Insensitive"))
+                    } else {
+                        None
+                    };
+                    if let Some((state, what, why, kind)) = bad {
+                        let what = if *hold { "CURSOR WITH HOLD ..." } else { what };
+                        Binder::new(&cat, &info, param_types).bind_select(query)?;
+                        return Err(PgError::new(state, format!("DECLARE {what} {} {why}", l.strength.name())).with_detail(format!("{kind} cursors must be READ ONLY.")));
+                    }
+                }
                 if crate::ast::modifying(&query.with).is_some() {
                     let mut b = Binder::new(&cat, &info, param_types);
                     b.modifying_with = true;
@@ -2687,11 +2705,6 @@ pub(crate) fn explain_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &S
     };
     let with = main.with().filter(|w| !matches!(main, Statement::Select(_)) || w.modifying().is_some()).cloned();
     let mut ctes = Vec::new();
-    let mut own_catalog: Option<Catalog> = None;
-    let mut keep = |own: Option<Catalog>| match (&mut own_catalog, own) {
-        (Some(a), Some(b)) => a.tables.extend(b.tables),
-        (a, b) => *a = b.or(a.take()),
-    };
     if let Some(w) = with {
         b.modifying_with = true;
         b.push_with(&w)?;
@@ -2699,21 +2712,19 @@ pub(crate) fn explain_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &S
             return pg_err!(code::FEATURE_NOT_SUPPORTED, "DECLARE CURSOR must not contain data-modifying statements in WITH");
         }
         for (k, c) in w.ctes.iter().enumerate().filter(|(_, c)| c.dml.is_some()) {
-            let (q, m, own) = b.within_cte(k, &[], |b, s| {
+            let (q, m) = b.within_cte(k, &[], |b, s| {
                 if let Some(w) = s.with() {
                     b.push_with(w)?;
                 }
                 plan_statement(b, cat, info, s, ps)
             })?;
-            keep(own);
             ctes.push((c.name.clone(), q, m.expect("INSERT, UPDATE or DELETE")));
         }
         if let Some(w) = main.with_mut() {
             *w = None;
         }
     }
-    let (q, modify, own) = plan_statement(&mut b, cat, info, &main, ps)?;
-    keep(own);
+    let (q, modify) = plan_statement(&mut b, cat, info, &main, ps)?;
     let planning = start.elapsed();
     let reg = b.explain.take().expect("set above");
     let instr = Instrumentation { timing: o.timing, nodes: Default::default() };
@@ -2729,17 +2740,15 @@ pub(crate) fn explain_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &S
         crate::exec::run_discard(&q, &ctx)?;
         run = Some((&instr, start.elapsed()));
     }
-    let lines = crate::explain::explain(own_catalog.as_ref().unwrap_or(cat), &reg, o, &crate::explain::Statement { query: &q, modify, ctes: &ctes, params, param_types, planning, run });
+    let lines = crate::explain::explain(cat, &reg, o, &crate::explain::Statement { query: &q, modify, ctes: &ctes, params, param_types, planning, run });
     Ok(explain_result(lines, o.format))
 }
 
 /// The plan of a query, or the one that finds the rows of INSERT, UPDATE
-/// or DELETE, for EXPLAIN; the binder has its WITH queries. With it, the
-/// catalog that has its tables, if not the usual one
-fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Statement, ps: &Settings) -> PgResult<(crate::plan::Query, Option<crate::explain::Modify>, Option<Catalog>)> {
+/// or DELETE, for EXPLAIN; the binder has its WITH queries
+fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Statement, ps: &Settings) -> PgResult<(crate::plan::Query, Option<crate::explain::Modify>)> {
     use crate::explain::Modify;
     use crate::plan::{Plan, Query};
-    let mut own_catalog = None;
     // UPDATE and DELETE: the scan that finds the rows (matching_rows)
     let target_scan = |b: &mut Binder, rel: &TargetRel, target: &Target, alias: Option<&str>, w: &Option<Expr>| -> PgResult<Query> {
         let t = target.table;
@@ -2823,8 +2832,7 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
                 target_scan(b, &rel, &target, u.alias.as_deref(), &u.where_clause)?
             } else {
                 rel.push_scope(b, u.alias.as_deref());
-                let (q, _, own) = join_plan(b, cat, &target, shown(&rel, &target, u.alias.as_deref()), &u.from, &u.where_clause, ps)?;
-                own_catalog = own;
+                let (q, _) = join_plan(b, cat, &target, shown(&rel, &target, u.alias.as_deref()), &u.from, &u.where_clause, ps)?;
                 q
             }
         }
@@ -2836,8 +2844,7 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
                 target_scan(b, &rel, &target, d.alias.as_deref(), &d.where_clause)?
             } else {
                 rel.push_scope(b, d.alias.as_deref());
-                let (q, _, own) = join_plan(b, cat, &target, shown(&rel, &target, d.alias.as_deref()), &d.using, &d.where_clause, ps)?;
-                own_catalog = own;
+                let (q, _) = join_plan(b, cat, &target, shown(&rel, &target, d.alias.as_deref()), &d.using, &d.where_clause, ps)?;
                 q
             }
         }
@@ -2846,7 +2853,6 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
             let p = crate::merge::plan(cat, info, m, a, ps)?;
             let rel = open(&m.table, m.table_loc)?;
             modify = Some(Modify { operation: "Merge", table: p.target.table.name.clone(), alias: shown(&rel, &p.target, m.alias.as_deref()), conflict: None });
-            own_catalog = p.own;
             p.query
         }
         _ => return pg_err!(code::FEATURE_NOT_SUPPORTED, "EXPLAIN of this statement is not implemented yet"),
@@ -2862,7 +2868,7 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
             filter: c.qual.clone(),
         });
     }
-    Ok((q, modify, own_catalog))
+    Ok((q, modify))
 }
 
 /// ExplainResultDesc()
@@ -3032,7 +3038,7 @@ fn check_secondary_unique(storage: &Storage, txn: &Txn, t: &Table, removed: &BTr
             if let Some(k) = key(r) {
                 match seen.get(&k) {
                     Some(Some(holder)) => {
-                        txn.set_wait_on(*holder);
+                        storage.wait_error(txn, *holder);
                         return Err(PgError::new(WAIT_SQLSTATE, "unique key held by another transaction"));
                     }
                     Some(None) => return Err(unique_violation(t, u, r)),
@@ -3085,7 +3091,7 @@ fn add_index_entries(storage: &Storage, txn: &Txn, t: &Table, key: &[Datum], row
             let range = KeyRange { lo: Some((vals.clone(), true)), hi: Some((vals.clone(), true)) };
             if let Some((_, holder)) = storage.scan_latest_range(txn, i.oid, &range)?.into_iter().next() {
                 if let Some(h) = holder {
-                    txn.set_wait_on(h);
+                    storage.wait_error(txn, h);
                     return Err(PgError::new(WAIT_SQLSTATE, "unique key held by another transaction"));
                 }
                 return Err(index_unique_violation(t, i, row));
@@ -3145,7 +3151,7 @@ fn create_index(storage: &Storage, txn: &Txn, cat: &Catalog, ci: &CreateIndexStm
         None => choose_index_name(cat, &t.name, &ci.columns),
     };
     // like CREATE INDEX's ShareLock: block writers, wait for running ones
-    storage.mark_ddl(txn, t.oid)?;
+    storage.mark_ddl_shared(txn, t.oid)?;
     let oid = storage.alloc_oid();
     storage.create_tree(txn, oid)?;
     let cols: Vec<String> = ci.columns.iter().map(|c| quote_ident(c)).collect();
@@ -3592,14 +3598,13 @@ pub(crate) fn dml_binder<'a>(cat: &'a Catalog, info: &'a SessionInfo, param_type
 
 /// The join that finds the rows of UPDATE ... FROM and DELETE ... USING:
 /// the target's row, its key if that is not in the row, and the rows of the
-/// list. With it, the list's width and the catalog to run it with, if not
-/// the usual one. The scope of `b` has the target
+/// list. With it, the list's width. The scope of `b` has the target
 #[allow(clippy::too_many_arguments)]
-fn join_plan(b: &mut Binder, cat: &Catalog, target: &Target, name: String, from: &[FromItem], w: &Option<Expr>, ps: &Settings) -> PgResult<(crate::plan::Query, usize, Option<Catalog>)> {
+fn join_plan(b: &mut Binder, cat: &Catalog, target: &Target, name: String, from: &[FromItem], w: &Option<Expr>, ps: &Settings) -> PgResult<(crate::plan::Query, usize)> {
     use crate::plan::{Plan, Query};
     let t = target.table;
     let (from_plan, width) = b.bind_dml_from(from)?;
-    let (scan, key, own) = keyed_scan(cat, target, name);
+    let (scan, key) = keyed_scan(target, name);
     let mut quals = target.quals.clone();
     if let Some(w) = w {
         b.set_expr_kind("WHERE");
@@ -3616,34 +3621,29 @@ fn join_plan(b: &mut Binder, cat: &Catalog, target: &Target, name: String, from:
     if let Some(qual) = quals.into_iter().reduce(|a, b| BExpr::And(Box::new(a), Box::new(b))) {
         plan = Plan::Filter { input: Box::new(plan), qual };
     }
-    let q = optimizer::optimize_query(Query { plan, columns: vec![] }, own.as_ref().unwrap_or(cat), ps);
-    Ok((q, width, own))
+    let q = optimizer::optimize_query(Query { plan, columns: vec![] }, cat, ps);
+    Ok((q, width))
 }
 
 /// A scan of the target, for a join: its rows with their key, if that is
-/// not among the columns. With it, the number of such columns and the
-/// catalog to run it with, if not the usual one
-pub(crate) fn keyed_scan(cat: &Catalog, target: &Target, name: String) -> (crate::plan::Plan, usize, Option<Catalog>) {
+/// not among the columns. With it, the number of such columns
+pub(crate) fn keyed_scan(target: &Target, name: String) -> (crate::plan::Plan, usize) {
     let t = target.table;
     let key = t.pk_columns().is_none() as usize;
     let mut cols: Vec<(String, DataType)> = crate::conflict::columns(t);
-    let mut own = None;
     let mut table = t.name.clone();
     if let Some(rows) = &target.rows {
         cols.push(("ctid".into(), DataType::Int8));
         let rel = crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols };
         let rows = rows.iter().map(|(k, r)| r.iter().chain(k).cloned().collect()).collect();
-        return (crate::plan::Plan::Values { rows, rel: rel.into() }, 1, None);
+        return (crate::plan::Plan::Values { rows, rel: rel.into() }, 1);
     }
     if key > 0 {
-        table.insert(0, KEYED);
+        table.insert(0, crate::catalog::KEYED);
         cols.push(("ctid".into(), DataType::Int8));
-        let mut c = cat.clone();
-        c.tables.insert(table.clone(), t.clone());
-        own = Some(c);
     }
     let rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols });
-    (crate::plan::Plan::SeqScan { table, rel }, key, own)
+    (crate::plan::Plan::SeqScan { table, rel }, key)
 }
 
 /// The rows UPDATE or DELETE is about: their keys and what they are, and
@@ -3682,8 +3682,7 @@ fn find_rows(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, re
     }
     rel.push_scope(&mut b, alias);
     let t = target.table;
-    let (q, list_width, own) = join_plan(&mut b, cat, target, t.name.clone(), from, w, ps)?;
-    let cat = own.as_ref().unwrap_or(cat);
+    let (q, list_width) = join_plan(&mut b, cat, target, t.name.clone(), from, w, ps)?;
     let src = TxnRows { storage, txn, catalog: cat };
     let ctx = ExecCtx::new(cat, &src, params, info);
     let mut found = Found { rows: vec![], list: vec![], list_width };
@@ -3901,7 +3900,7 @@ pub(crate) fn write_update(storage: &Storage, txn: &Txn, t: &Table, changes: &[(
                 remove_index_entries(storage, txn, t, key, old, Some(&changed))?;
                 in_place.push((key.clone(), row.clone(), changed));
             }
-        } else if storage.write(txn, t.oid, key.clone(), WriteMode::Delete, None)? == Write::Done {
+        } else if storage.write(txn, t.oid, key.clone(), WriteMode::Move, None)? == Write::Done {
             remove_index_entries(storage, txn, t, key, old, None)?;
             moved.push((new_key, row.clone()));
             done.push((old.clone(), row.clone()));
@@ -4398,7 +4397,13 @@ fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
         return pg_err!(code::UNDEFINED_TABLE, "relation \"{}\" does not exist", a.table);
     };
     // ALTER TABLE takes an exclusive lock: wait for running writers, block new ones
-    storage.mark_ddl(txn, old.oid)?;
+    // (AlterTableGetLockLevel(): foreign keys and triggers leave rows alone)
+    let shared = |a: &AlterAction| matches!(a, AlterAction::EnableTrigger { .. } | AlterAction::AddConstraint(TableConstraint { fk: Some(_), .. }));
+    if a.actions.iter().all(shared) {
+        storage.mark_ddl_shared(txn, old.oid)?;
+    } else {
+        storage.mark_ddl(txn, old.oid)?;
+    }
     let mut t = old.clone();
     // sequences of older versions get oids before columns can move
     crate::sequence::migrate_legacy(storage, &mut t);
@@ -4880,7 +4885,7 @@ fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
         }
         if rewrite {
             for (key, _) in &old_rows {
-                storage.write(txn, old.oid, key.clone(), WriteMode::Delete, None)?;
+                storage.write(txn, old.oid, key.clone(), WriteMode::Move, None)?;
             }
             let pk = t.unique.iter().find(|u| u.primary).cloned();
             for (key, row) in rows.iter_mut() {
@@ -5013,7 +5018,7 @@ fn comment_on(storage: &Storage, txn: &Txn, cat: &Catalog, on: &crate::ast::Comm
                 v.comments.remove(&target);
             }
         }
-        storage.mark_ddl(txn, v.oid)?;
+        storage.mark_ddl_shared(txn, v.oid)?;
         crate::views::write_view(storage, txn, &v)?;
         return Ok(ExecResult::command("COMMENT"));
     }
@@ -5073,7 +5078,7 @@ fn comment_on(storage: &Storage, txn: &Txn, cat: &Catalog, on: &crate::ast::Comm
             t.comments.remove(&target);
         }
     }
-    storage.mark_ddl(txn, t.oid)?;
+    storage.mark_ddl_shared(txn, t.oid)?;
     write_table_def(storage, txn, &t)?;
     Ok(ExecResult::command("COMMENT"))
 }
@@ -5141,7 +5146,7 @@ fn alter_index_rename(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Sessio
 fn lock_referenced(storage: &Storage, txn: &Txn, cat: &Catalog, table: &str, fkeys: &[crate::catalog::ForeignKey]) -> PgResult<()> {
     for fk in fkeys.iter().filter(|f| f.enforced && f.ref_table != table) {
         if let Some(p) = cat.tables.get(&fk.ref_table) {
-            storage.mark_ddl(txn, p.oid)?;
+            storage.mark_ddl_shared(txn, p.oid)?;
         }
     }
     Ok(())

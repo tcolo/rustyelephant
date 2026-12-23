@@ -118,3 +118,4 @@ CREATE VIEW watched_names AS SELECT id, upper(name) AS name FROM watched;
 CREATE FUNCTION rename_watched() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE watched SET name = lower(NEW.name) WHERE id = OLD.id; RETURN NEW; END $$;
 CREATE TRIGGER instead INSTEAD OF UPDATE ON watched_names FOR EACH ROW EXECUTE FUNCTION rename_watched();
 UPDATE watched_names SET name = 'ZED' WHERE id = 2;
+CREATE VIEW locked_customers AS SELECT c.id, c.email FROM customers c JOIN tickets t ON t.ref = c.id WHERE c.id > 0 ORDER BY c.id FOR UPDATE OF c SKIP LOCKED FOR KEY SHARE OF t;

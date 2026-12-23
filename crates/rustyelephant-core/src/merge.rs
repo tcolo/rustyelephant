@@ -146,8 +146,6 @@ enum Act<'c> {
 pub(crate) struct Planned<'c> {
     pub target: Target<'c>,
     pub query: Query,
-    /// the catalog that has the query's tables, if not the usual one
-    pub own: Option<Catalog>,
     key: usize,
     marked: bool,
     width: usize,
@@ -191,7 +189,7 @@ pub(crate) fn plan<'c>(cat: &'c Catalog, info: &SessionInfo, m: &MergeStmt, a: A
         TargetRel::Table(t) => m.alias.clone().unwrap_or(t.name.clone()),
         TargetRel::View(_) => target.alias.clone(),
     };
-    let (scan, key, own) = engine::keyed_scan(cat, &target, alias);
+    let (scan, key) = engine::keyed_scan(&target, alias);
     let quals = target.quals.iter().cloned().reduce(|a, b| BExpr::And(Box::new(a), Box::new(b)));
     let acts_on = |k: MatchKind| m.when.iter().any(|w| w.kind == k && w.action != MergeAction::Nothing);
     let marked = acts_on(MatchKind::NotMatchedBySource);
@@ -202,7 +200,7 @@ pub(crate) fn plan<'c>(cat: &'c Catalog, info: &SessionInfo, m: &MergeStmt, a: A
         (false, false) => JoinType::Inner,
     };
     let row = |e: BExpr| target.on_join(e, key, width);
-    let optimize = |plan: Plan| optimizer::optimize_query(Query { plan, columns: vec![] }, own.as_ref().unwrap_or(cat), ps);
+    let optimize = |plan: Plan| optimizer::optimize_query(Query { plan, columns: vec![] }, cat, ps);
     let target_width = target.table.columns.len() + key;
     // the target's rows are looked up in an index if there is one, unless
     // all of them are needed
@@ -252,7 +250,7 @@ pub(crate) fn plan<'c>(cat: &'c Catalog, info: &SessionInfo, m: &MergeStmt, a: A
         })
         .collect();
     let returning = returning.map(|(exprs, cols)| (exprs.into_iter().map(|e| target.on_returning(e, width + 1)).collect(), cols));
-    Ok(Planned { query, own, key, marked, width, when, returning, target })
+    Ok(Planned { query, key, marked, width, when, returning, target })
 }
 
 /// error_view_not_updatable() and rewriteTargetView() word their errors
@@ -301,9 +299,8 @@ pub(crate) fn merge(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionI
     let mut todo = Todo::default();
     let both = engine::uses_old_new(&m.returning);
     {
-        let own = p.own.as_ref().unwrap_or(cat);
-        let src = TxnRows::new(storage, txn, own);
-        let ctx = ExecCtx::new(own, &src, params, info);
+        let src = TxnRows::new(storage, txn, cat);
+        let ctx = ExecCtx::new(cat, &src, params, info);
         for row in exec_query(&p.query, &ctx, None)? {
             crate::interrupt::check_for_interrupts()?;
             let key: Vec<Datum> = match t.pk_columns() {

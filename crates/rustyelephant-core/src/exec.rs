@@ -6,13 +6,13 @@
 //! hold their input in memory.
 
 use crate::analyze::{SessionInfo, is_correlated};
-use crate::ast::SetOp;
+use crate::ast::{SetOp, WaitPolicy};
 use crate::catalog::{Catalog, Row};
 use crate::error::{PgError, PgResult, code};
 use crate::explain::{Instr, Instrumentation, node_key};
 use crate::pg_err;
 use crate::plan::*;
-use crate::storage::KeyRange;
+use crate::storage::{KeyRange, RowLock, Storage, Txn};
 use crate::types::{DataType, Datum, cast_datum, compare_datums};
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -598,6 +598,20 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             })?;
             Ok(!stopped)
         }
+        Plan::LockRows { input, marks, .. } => {
+            let Some((storage, txn)) = ctx.rows.transaction() else {
+                return pg_err!(code::FEATURE_NOT_SUPPORTED, "rows cannot be locked here");
+            };
+            if ctx.session.calls.read_only
+                && let Some(m) = marks.first()
+            {
+                return pg_err!("25006", "cannot execute SELECT {} in a read-only transaction", m.strength.name());
+            }
+            run(input, ctx, outer, &mut |r| match lock_rows(input, marks, r, storage, txn, ctx, outer)? {
+                Some(r) => sink(r),
+                None => Ok(true),
+            })
+        }
         Plan::Trim { input, width } => run(input, ctx, outer, &mut |mut r| {
             r.truncate(*width);
             sink(r)
@@ -620,6 +634,96 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
 }
 
 /// INTERSECT and EXCEPT
+/// ExecLockRows() for one row: None if it is left out
+fn lock_rows(input: &Plan, marks: &[RowMark], row: Row, storage: &Storage, txn: &Txn, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Option<Row>> {
+    let mut row = row;
+    for m in marks {
+        let key: Vec<Datum> = m.key.iter().map(|&k| row[k].clone()).collect();
+        // no row of this table
+        if key.iter().any(|d| d.is_null()) {
+            continue;
+        }
+        loop {
+            match storage.lock_row(txn, m.oid, &key, m.strength, &m.unique)? {
+                RowLock::Done => break,
+                RowLock::Gone | RowLock::Own => return Ok(None),
+                RowLock::Busy => match m.wait {
+                    WaitPolicy::Block => storage.wait(txn)?,
+                    WaitPolicy::Skip => return Ok(None),
+                    WaitPolicy::Error => {
+                        let name = m.table.trim_start_matches(crate::catalog::KEYED);
+                        return pg_err!("55P03", "could not obtain lock on row in relation \"{name}\"");
+                    }
+                },
+                RowLock::Changed(latest) => {
+                    // EvalPlanQual(): does the latest version still belong
+                    // to the result? With several tables, the statement
+                    // runs again
+                    if !reads_only(input, &m.table) {
+                        return Err(crate::storage::serialization_failure());
+                    }
+                    let mut latest = latest;
+                    if m.table.starts_with(crate::catalog::KEYED) {
+                        latest.extend(key);
+                    }
+                    let rows = OneRow { table: &m.table, row: latest, others: ctx.rows };
+                    let again = ExecCtx::new(ctx.catalog, &rows, ctx.params, ctx.session);
+                    match exec_plan(input, &again, outer)?.pop() {
+                        Some(r) => row = r,
+                        None => return Ok(None),
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    Ok(Some(row))
+}
+
+/// Does a query read only this table, once, but for subqueries in its
+/// expressions that do not read it?
+fn reads_only(p: &Plan, table: &str) -> bool {
+    let plain = |e: &BExpr| {
+        let mut ok = true;
+        e.transform(&mut |x| {
+            ok &= !matches!(x, BExpr::SubLink { .. } | BExpr::UserFn { .. });
+            None
+        });
+        ok
+    };
+    match p {
+        Plan::SeqScan { table: t, .. } | Plan::IndexScan { table: t, .. } => t == table,
+        Plan::SubqueryScan { query, .. } => reads_only(&query.plan, table),
+        Plan::Filter { input, qual } | Plan::OneTimeFilter { input, qual } => plain(qual) && reads_only(input, table),
+        Plan::Project { input, exprs } => exprs.iter().all(plain) && reads_only(input, table),
+        Plan::Sort { input, .. } | Plan::Trim { input, .. } => reads_only(input, table),
+        _ => false,
+    }
+}
+
+/// A table of which only one row, in its latest version, is there
+struct OneRow<'a> {
+    table: &'a str,
+    row: Row,
+    others: &'a dyn RowSource,
+}
+
+impl RowSource for OneRow<'_> {
+    fn scan(&self, table: &str) -> PgResult<Vec<Row>> {
+        if table == self.table { Ok(vec![self.row.clone()]) } else { self.others.scan(table) }
+    }
+    // the plan checks the index's conditions once more
+    fn index_scan(&self, table: &str, index: &str, range: &KeyRange) -> PgResult<Vec<Row>> {
+        if table == self.table { Ok(vec![self.row.clone()]) } else { self.others.index_scan(table, index, range) }
+    }
+    fn index_scan_all(&self, table: &str, index: &str, ranges: &[KeyRange]) -> PgResult<Vec<Row>> {
+        if table == self.table { Ok(vec![self.row.clone()]) } else { self.others.index_scan_all(table, index, ranges) }
+    }
+    fn transaction(&self) -> Option<(&Storage, &Txn)> {
+        self.others.transaction()
+    }
+}
+
 fn set_op(op: SetOp, all: bool, l: Vec<Row>, r: Vec<Row>) -> Vec<Row> {
     let mut counts: BTreeMap<Key, usize> = BTreeMap::new();
     for x in r {

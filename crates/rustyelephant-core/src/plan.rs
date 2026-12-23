@@ -337,6 +337,11 @@ pub enum Plan {
     /// `outer`: LEFT JOIN LATERAL, whose rows without a match (of `qual`)
     /// get `width` NULLs
     LateralFunction { left: Box<Plan>, func: crate::syscat::Srf, args: Vec<BExpr>, ordinality: bool, qual: Option<BExpr>, outer: bool, width: usize, rel: std::sync::Arc<Rel> },
+    /// LockRows: lock the rows each row of the input comes from, or leave it
+    /// out
+    /// `alone`: a WITH query, of which no other rows may be locked than those
+    /// it gives
+    LockRows { input: Box<Plan>, marks: Vec<RowMark>, alone: bool },
     /// Keep only the first `width` columns (drop resjunk sort columns)
     Trim { input: Box<Plan>, width: usize },
     /// RecursiveUnion: the non-recursive term, then the recursive term run
@@ -363,6 +368,20 @@ pub enum Plan {
         right_width: usize,
         rel: std::sync::Arc<Rel>,
     },
+}
+
+/// PlanRowMark: a table whose rows are locked
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowMark {
+    /// the table, as the plan's scan names it
+    pub table: String,
+    pub oid: u32,
+    /// where the row's key is, in the input's rows
+    pub key: Vec<usize>,
+    /// the columns of the table's unique keys
+    pub unique: Vec<usize>,
+    pub strength: crate::storage::LockStrength,
+    pub wait: crate::ast::WaitPolicy,
 }
 
 /// Range on a primary key: equal values for a leading prefix of the key

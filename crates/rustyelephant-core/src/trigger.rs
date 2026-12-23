@@ -388,7 +388,7 @@ pub fn create(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, s
             return pg_err!(code::DUPLICATE_COLUMN, "column \"{c}\" specified more than once");
         }
     }
-    storage.mark_ddl(txn, oid)?;
+    storage.mark_ddl_shared(txn, oid)?;
     if let Some(o) = old {
         o.remove(storage, txn)?;
     }
@@ -410,7 +410,7 @@ fn find<'c>(cat: &'c Catalog, table: &str, name: &str) -> PgResult<&'c Trigger> 
 }
 
 fn change(storage: &Storage, txn: &Txn, old: &Trigger, new: Trigger) -> PgResult<()> {
-    storage.mark_ddl(txn, old.rel)?;
+    storage.mark_ddl_shared(txn, old.rel)?;
     old.remove(storage, txn)?;
     new.store(storage, txn)
 }
@@ -438,6 +438,7 @@ pub fn rename(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str, table: &s
     }
     let mut new = t.clone();
     new.def.name = to.to_string();
+    storage.mark_ddl(txn, t.rel)?;
     change(storage, txn, t, new)?;
     Ok(ExecResult::command("ALTER TRIGGER"))
 }

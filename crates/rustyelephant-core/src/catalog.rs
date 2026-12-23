@@ -208,6 +208,15 @@ pub enum CommentTarget {
 }
 
 impl Table {
+    /// The columns of the unique keys: changing them is what FOR KEY SHARE
+    /// stops (HeapDetermineColumnsInfo's key_attrs)
+    pub fn key_columns(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = self.unique.iter().flat_map(|u| u.columns.clone()).chain(self.indexes.iter().filter(|i| i.unique).flat_map(|i| i.columns.clone())).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
     /// Drop the comments whose objects are gone
     pub fn prune_comments(&mut self) {
         let cols: Vec<String> = self.columns.iter().map(|c| c.name.clone()).collect();
@@ -278,6 +287,10 @@ pub struct BrokenRel {
     pub indexes: Vec<(String, u32)>,
 }
 
+/// In front of a table's name in a scan: the rows come with their key (the
+/// ctid) as one more column, for a table without a primary key
+pub const KEYED: char = '\0';
+
 impl Catalog {
     /// The columns of a table or view
     pub fn relation_columns(&self, rel: &str) -> crate::error::PgResult<Vec<(String, DataType)>> {
@@ -290,6 +303,11 @@ impl Catalog {
 
     pub fn new() -> Self {
         Catalog { tables: BTreeMap::new(), broken: BTreeMap::new(), sequences: BTreeMap::new(), schema_comment: None, views: BTreeMap::new(), functions: BTreeMap::new(), triggers: BTreeMap::new(), keys_off: BTreeMap::new() }
+    }
+
+    /// The table a scan of the plan reads (see [`KEYED`])
+    pub fn scanned(&self, name: &str) -> Option<&Table> {
+        self.tables.get(name.strip_prefix(KEYED).unwrap_or(name))
     }
 
     /// Are the triggers of a foreign key on this table disabled?

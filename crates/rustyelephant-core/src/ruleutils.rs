@@ -910,6 +910,15 @@ impl Ctx {
                 self.rule_expr(l, false);
             }
         }
+        for (name, strength, wait) in &q.locking {
+            self.context_keyword(&format!(" {}", strength.name()), -PRETTYINDENT_STD, PRETTYINDENT_STD, 0);
+            self.buf.push_str(&format!(" OF {}", crate::pgcat::quote_identifier(name)));
+            self.buf.push_str(match wait {
+                crate::ast::WaitPolicy::Block => "",
+                crate::ast::WaitPolicy::Skip => " SKIP LOCKED",
+                crate::ast::WaitPolicy::Error => " NOWAIT",
+            });
+        }
     }
 
     /// get_basic_select_query()

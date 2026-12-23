@@ -32,6 +32,8 @@ pub struct DQuery {
     /// expression, DESC, NULLS FIRST
     pub order: Vec<(Node, bool, bool)>,
     pub limit: Option<Node>,
+    /// row locks: each table with the clause that applies
+    pub locking: Vec<(String, ast::LockStrength, ast::WaitPolicy)>,
     pub offset: Option<Node>,
     pub setop: Option<DSetOp>,
     /// the windows of the query's window functions
@@ -395,6 +397,28 @@ impl<'c> Analyzer<'c> {
             }
             let n = self.sort_expr(&o.expr, &q.targets)?;
             q.order.push((n, o.desc, o.nulls_first.unwrap_or(o.desc)));
+        }
+        // applyLockingClause(): one for each table
+        for l in &s.locking {
+            fn names(f: &FromItem, out: &mut Vec<String>) {
+                match f {
+                    FromItem::Table { name, alias, .. } => out.push(alias.clone().unwrap_or_else(|| name.clone())),
+                    FromItem::Subquery { alias, .. } => out.push(if alias.is_empty() { "unnamed_subquery".into() } else { alias.clone() }),
+                    FromItem::Function { .. } => {}
+                    FromItem::Join { left, right, .. } => {
+                        names(left, out);
+                        names(right, out);
+                    }
+                }
+            }
+            let mut all = Vec::new();
+            s.from.iter().for_each(|f| names(f, &mut all));
+            for n in l.rels.iter().map(|r| r.0.clone()).chain(if l.rels.is_empty() { all } else { vec![] }) {
+                match q.locking.iter_mut().find(|x| x.0 == n) {
+                    Some(x) => (x.1, x.2) = (x.1.max(l.strength), x.2.max(l.wait)),
+                    None => q.locking.push((n, l.strength, l.wait)),
+                }
+            }
         }
         if let Some(l) = &s.limit {
             q.limit = Some(self.transform(l)?);

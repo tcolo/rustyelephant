@@ -118,6 +118,7 @@ pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
         Plan::Limit { input, limit, offset } => Plan::Limit { input: bx(*input, cat, s), limit, offset },
         Plan::SetOp { op, all, left, right } => Plan::SetOp { op, all, left: bx(*left, cat, s), right: bx(*right, cat, s) },
         Plan::Trim { input, width } => Plan::Trim { input: bx(*input, cat, s), width },
+        Plan::LockRows { input, marks, alone } => Plan::LockRows { input: bx(*input, cat, s), marks, alone },
         Plan::RecursiveUnion { id, all, nonrec, rec } => Plan::RecursiveUnion { id, all, nonrec: bx(*nonrec, cat, s), rec: bx(*rec, cat, s) },
         Plan::ValuesScan { rows } => Plan::ValuesScan { rows: rows.into_iter().map(|r| r.into_iter().map(|e| expr(e, cat, s)).collect()).collect() },
         other => other,
@@ -139,7 +140,7 @@ pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
         Plan::Filter { input, qual } => {
             let qual = order_quals(qual, !matches!(*input, Plan::Agg { .. }));
             if let Plan::SeqScan { table, rel } = &*input {
-                if let Some(t) = cat.tables.get(table) {
+                if let Some(t) = cat.scanned(table) {
                     if let Some(ch) = best_index(t, &qual, 0) {
                         return Plan::Filter { input: Box::new(Plan::IndexScan { table: table.clone(), index: ch.index, ranges: ch.ranges, rel: rel.clone() }), qual };
                     }
@@ -265,6 +266,10 @@ fn push_into(p: Plan, quals: Vec<BExpr>) -> (Plan, Vec<BExpr>) {
         Plan::Trim { input, width } => {
             let (input, left) = push_into(*input, quals);
             (Plan::Trim { input: Box::new(input), width }, left)
+        }
+        Plan::LockRows { input, marks, alone: false } => {
+            let (input, left) = push_into(*input, quals);
+            (Plan::LockRows { input: Box::new(input), marks, alone: false }, left)
         }
         // DISTINCT: any of the equal rows will do
         Plan::Unique { input, width } => {
@@ -483,7 +488,7 @@ fn has_sublink(e: &BExpr) -> bool {
     found
 }
 
-fn has_volatile(e: &BExpr) -> bool {
+pub(crate) fn has_volatile(e: &BExpr) -> bool {
     let mut found = false;
     e.transform(&mut |x| {
         found |= matches!(x, BExpr::Func { func, .. } if volatile(*func)) || matches!(x, BExpr::Cat { .. }) || matches!(x, BExpr::UserFn { call, .. } if call.func.volatile == 'v');
@@ -713,7 +718,7 @@ fn index_join(p: Plan, cat: &Catalog) -> Plan {
     let Plan::NestLoop { join, left, right, qual, left_width, right_width } = p else { return p };
     let usable = matches!(join, JoinType::Inner | JoinType::Left);
     if let (true, Plan::SeqScan { table, rel }, Some(q)) = (usable, &*right, &qual) {
-        if let Some(t) = cat.tables.get(table) {
+        if let Some(t) = cat.scanned(table) {
             let conds = conjuncts(q);
             let mut best: Option<((bool, usize, bool), String, Vec<BExpr>)> = None;
             for (pos, (name, cols, unique)) in candidate_indexes(t).into_iter().enumerate() {

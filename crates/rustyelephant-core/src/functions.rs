@@ -1288,7 +1288,8 @@ pub struct Calls {
 /// A statement of a body, analyzed
 #[derive(Debug)]
 pub(crate) enum Step {
-    Query { query: Query, result: Option<Shape> },
+    /// `locks`: the command, if it locks rows
+    Query { query: Query, locks: Option<&'static str>, result: Option<Shape> },
     Statement { stmt: Statement, what: &'static str, result: Option<Shape> },
     Call { call: Arc<Call>, args: Vec<BExpr> },
     /// a statement that is an error when it runs
@@ -1332,7 +1333,7 @@ fn bind_body(cat: &Catalog, info: &SessionInfo, call: &Call, validating: bool) -
         let mut step = match &stmt {
             Statement::Select(s) if !modifying => {
                 let q = b.bind_select(s).map_err(|e| context(e, i))?;
-                Step::Query { query: crate::optimizer::optimize_query(q, cat, &ps), result: None }
+                Step::Query { query: crate::optimizer::optimize_query(q, cat, &ps), locks: crate::engine::writes(&stmt), result: None }
             }
             Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => {
                 b.modifying_with = modifying;
@@ -1364,7 +1365,7 @@ fn bind_body(cat: &Catalog, info: &SessionInfo, call: &Call, validating: bool) -
         }
         if i + 1 == n
             && f.ret.oid != VOIDOID
-            && let Step::Query { query, result } = &mut step
+            && let Step::Query { query, result, .. } = &mut step
         {
             *result = Some(shape(cat, &info, call, Some(&query.columns)).map_err(|e| context(e, i))?);
         }
@@ -1460,7 +1461,12 @@ fn run(call: &Call, args: &[Datum], ctx: &ExecCtx, first_only: bool) -> PgResult
             }
             let inner = ExecCtx::new(ctx.catalog, ctx.rows, args, &info);
             let (rows, result) = match step {
-                Step::Query { query, result } => {
+                Step::Query { query, locks, result } => {
+                    if let Some(what) = locks
+                        && f.volatile != 'v'
+                    {
+                        return pg_err!(code::FEATURE_NOT_SUPPORTED, "{what} is not allowed in a non-volatile function");
+                    }
                     let first = first_only && !f.retset && result.is_some();
                     (if first { crate::exec::first_row(query, &inner)?.into_iter().collect() } else { crate::exec::exec_query(query, &inner, None)? }, result)
                 }

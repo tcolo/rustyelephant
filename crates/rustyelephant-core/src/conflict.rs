@@ -18,7 +18,7 @@ use crate::pg_err;
 use crate::plan::BExpr;
 use crate::rewrite::{Target, TargetRel};
 use crate::storage::codec::KeyRange;
-use crate::storage::{Storage, Txn, serialization_failure};
+use crate::storage::{RowLock, Storage, Txn, serialization_failure};
 use crate::types::{DataType, Datum};
 use std::collections::BTreeMap;
 
@@ -221,6 +221,8 @@ fn unique_indexes(t: &Table) -> Vec<Arbiter<'_>> {
 /// The clause over the rows of the table
 pub(crate) struct Conflict<'t> {
     pub action: ConflictAction,
+    /// DO SELECT FOR ...
+    lock: Option<LockStrength>,
     /// has the clause a target; without one, every unique index arbitrates
     pub named: bool,
     pub arbiters: Vec<Arbiter<'t>>,
@@ -275,7 +277,7 @@ pub(crate) fn plan<'t>(rel: &TargetRel, target: &Target<'t>, c: &OnConflict, a: 
         }
     }
     check_identity(t, &sets)?;
-    Ok(Conflict { action: c.action, named: infer.is_some(), arbiters, sets, qual: a.qual.map(|q| target.on_conflict(q)) })
+    Ok(Conflict { action: c.action, lock: c.lock, named: infer.is_some(), arbiters, sets, qual: a.qual.map(|q| target.on_conflict(q)) })
 }
 
 /// What becomes of a row proposed for insertion
@@ -384,10 +386,22 @@ impl<'a> Decider<'a> {
                 return Err(PgError::new("21000", "ON CONFLICT DO UPDATE command cannot affect row a second time")
                     .with_hint("Ensure that no rows proposed for insertion within the same command have duplicate constrained values."));
             }
+            Some(Hit::Own(_) | Hit::New(_)) if c.lock.is_some() => {
+                return Err(PgError::new("21000", "ON CONFLICT DO SELECT command cannot affect row a second time")
+                    .with_hint("Ensure that no rows proposed for insertion within the same command have duplicate constrained values."));
+            }
             Some(Hit::Own(i)) => (vec![], self.actions[i].row().clone()),
             Some(Hit::New(r)) => (vec![], r),
             Some(Hit::Stored(k, r)) => (k, r),
         };
+        // ExecOnConflictLockRow(), for DO SELECT
+        if let Some(strength) = c.lock {
+            match self.storage.lock_row(txn, t.oid, &key, strength, &t.key_columns())? {
+                RowLock::Done | RowLock::Own => {}
+                RowLock::Busy => return Err(PgError::new(crate::storage::WAIT_SQLSTATE, "row is locked by another transaction")),
+                RowLock::Gone | RowLock::Changed(_) => return Err(serialization_failure()),
+            }
+        }
         self.target.check_visible(&old, &ctx)?;
         // the existing row, then excluded's
         let mut both = old.clone();
@@ -436,7 +450,7 @@ fn stored(storage: &Storage, txn: &Txn, t: &Table, a: &Arbiter, key: Vec<Datum>)
     let range = KeyRange { lo: Some((key.clone(), true)), hi: Some((key.clone(), true)) };
     let Some((mut entry, holder)) = storage.scan_latest_range(txn, tree, &range)?.into_iter().next() else { return Ok(None) };
     if let Some(h) = holder {
-        return Err(Storage::wait_error(txn, h));
+        return Err(storage.wait_error(txn, h));
     }
     let row_key = entry.split_off(n);
     if let Some(Some(r)) = storage.hidden_change(txn, t.oid, &row_key)? {
@@ -471,7 +485,13 @@ impl Conflict<'_> {
         match self.action {
             ConflictAction::Nothing => "NOTHING",
             ConflictAction::Update => "UPDATE",
-            ConflictAction::Select => "SELECT",
+            ConflictAction::Select => match self.lock {
+                None => "SELECT",
+                Some(LockStrength::KeyShare) => "SELECT FOR KEY SHARE",
+                Some(LockStrength::Share) => "SELECT FOR SHARE",
+                Some(LockStrength::NoKeyUpdate) => "SELECT FOR NO KEY UPDATE",
+                Some(LockStrength::Update) => "SELECT FOR UPDATE",
+            },
         }
     }
 }
