@@ -218,7 +218,8 @@ class Server:
             sys.exit(f"port {self.a.port} is already in use; pick another with --port")
         log = open(os.path.join(self.work, "server.log"), "ab")
         self.proc = subprocess.Popen(
-            [self.a.server, "-p", str(self.a.port), "-D", os.path.join(self.work, "data")],
+            [self.a.server, "-p", str(self.a.port), "-D", os.path.join(self.work, "data"),
+             "-d", "isolation_regression" if self.a.isolation else "regression"],
             stdout=log, stderr=log, cwd=self.work)
         for _ in range(600):
             if self.proc.poll() is not None:

@@ -22,6 +22,8 @@ pub struct PgError {
 /// The rarer fields of an ErrorData
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ErrorExtra {
+    /// the row that the detail shows, and its table
+    pub row: Option<(u32, Vec<crate::types::Datum>)>,
     /// internalerrquery(): `position` is one in this text, not in the
     /// client's query
     pub query: Option<String>,
@@ -93,6 +95,11 @@ impl PgError {
         self
     }
 
+    /// ExecBuildSlotValueDescription(), for those who may see all of it
+    pub fn with_row(mut self, table: u32, row: &[crate::types::Datum]) -> PgError {
+        self.extra().row = Some((table, row.to_vec()));
+        self.with_detail(format!("Failing row contains ({}).", crate::engine::format_row(row)))
+    }
     pub fn extra(&mut self) -> &mut ErrorExtra {
         self.extra.get_or_insert_with(Default::default)
     }
@@ -182,6 +189,9 @@ pub mod code {
     pub const DEPENDENT_OBJECTS_STILL_EXIST: &str = "2BP01";
     pub const GENERATED_ALWAYS: &str = "428C9";
     pub const INVALID_TABLE_DEFINITION: &str = "42P16";
+    pub const RESERVED_NAME: &str = "42939";
+    pub const INVALID_GRANT_OPERATION: &str = "0LP01";
+    pub const OBJECT_IN_USE: &str = "55006";
 }
 
 #[macro_export]

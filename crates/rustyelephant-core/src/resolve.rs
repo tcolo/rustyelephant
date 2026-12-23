@@ -24,6 +24,8 @@ pub trait Names {
     /// a literal that names a relation: 'name'::regclass
     fn regclass(&mut self, _text: &mut String) {}
     fn type_name(&mut self, _name: &mut TypeName) {}
+    /// where the next name is
+    fn at(&mut self, _loc: Loc) {}
 }
 
 /// Goes through the names of a statement
@@ -61,6 +63,7 @@ impl<'n> Walk<'n> {
 
     /// `alias`: the relation's, and the word before one that has to be added
     fn relation(&mut self, name: &mut String, loc: Loc, alias: Option<(&mut Option<String>, &str)>) {
+        self.names.at(loc);
         let old = name.clone();
         let shadowed = self.ctes.contains(name) || names::explicit(name) == Some(names::PUBLIC) && self.ctes.iter().any(|c| c == names::bare(name));
         self.names.relation(name, shadowed);
@@ -109,6 +112,7 @@ impl<'n> Walk<'n> {
     }
 
     fn function(&mut self, name: &mut String, loc: Loc) {
+        self.names.at(loc);
         let old = name.clone();
         self.names.function(name);
         if *name != old
@@ -575,9 +579,68 @@ fn sequence_options(cat: &Catalog, path: &Path, opts: &mut [SeqOption]) {
     }
 }
 
+/// LookupExplicitNamespace(): the schema a name has may be used
+pub fn usage(cat: &Catalog, info: &SessionInfo, name: &str) -> PgResult<()> {
+    let Some(s) = names::explicit(name).or_else(|| names::of_call(name).0) else { return Ok(()) };
+    match cat.schemas.get(s) {
+        Some(x) if !cat.sec.schema_allows(s, x.oid, info.me.role, crate::acl::USAGE) => Err(crate::acl::denied(crate::acl::Kind::Schema, s)),
+        _ => Ok(()),
+    }
+}
+
+/// Checks the schemas of the names in a query
+struct Usage<'a> {
+    cat: &'a Catalog,
+    info: &'a SessionInfo,
+    loc: Loc,
+    found: Option<crate::error::PgError>,
+}
+
+impl Usage<'_> {
+    fn check(&mut self, name: &str) {
+        if self.found.is_none()
+            && let Err(e) = usage(self.cat, self.info, name)
+        {
+            self.found = Some(crate::analyze::errpos(e, self.loc.get()));
+        }
+    }
+}
+
+impl Names for Usage<'_> {
+    fn relation(&mut self, name: &mut String, shadowed: bool) {
+        if !shadowed {
+            self.check(name);
+        }
+    }
+    fn function(&mut self, name: &mut String) {
+        self.check(name);
+    }
+    fn type_name(&mut self, t: &mut TypeName) {
+        self.loc = t.loc;
+        self.check(&t.name);
+    }
+    fn at(&mut self, loc: Loc) {
+        self.loc = loc;
+    }
+}
+
 /// The names in a statement that is about to run, as the catalog has them
 pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResult<()> {
     let path = &*names::enter(cat, info);
+    if !cat.sec.is_superuser(info.me.role) {
+        let mut u = Usage { cat, info, loc: Loc::NONE, found: None };
+        let mut w = Walk::new(&mut u);
+        match s.clone() {
+            Statement::DeclareCursor { mut query, .. } | Statement::CreateTableAs { mut query, .. } => w.select(&mut query),
+            Statement::CreateView(mut c) => w.select(&mut c.query),
+            Statement::Copy(mut c) => c.query.iter_mut().for_each(|q| w.select(q)),
+            mut s @ (Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) | Statement::Call(_)) => w.statement(&mut s),
+            _ => {}
+        }
+        if let Some(e) = u.found {
+            return Err(e);
+        }
+    }
     let find = |n: &mut String| *n = names::find(cat, path, n);
     // of a command: the schema has to be there
     let existing = |n: &mut String, missing_ok: bool| {
@@ -586,6 +649,7 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
         {
             return Err(names::no_schema(s));
         }
+        usage(cat, info, n)?;
         *n = names::find(cat, path, n);
         Ok(())
     };
@@ -608,7 +672,7 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
         }
         Statement::CreateTable(c) => {
             let written = c.name.clone();
-            c.name = names::to_create(cat, path, &c.name).map_err(|e| crate::analyze::errpos(e, c.loc.get()))?;
+            c.name = names::to_create(cat, path, &c.name).map_err(|e| if e.message.starts_with("permission denied") { e } else { crate::analyze::errpos(e, c.loc.get()) })?;
             let new = c.name.clone();
             let itself = |n: &str| if names::explicit(n).is_some() { names::own(path, n) == new } else { n == names::bare(&new) };
             let mut reference = |tc: &mut TableConstraint| {
@@ -718,6 +782,27 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
                 existing(n, false)?;
             }
         }
+        Statement::Grant(g) => match &mut g.target {
+            crate::ast::GrantTarget::Relations(l) => {
+                for (n, _) in l {
+                    existing(n, false)?;
+                }
+            }
+            crate::ast::GrantTarget::Functions(l) => {
+                for f in l {
+                    routine(cat, path, f, false)?;
+                }
+            }
+            crate::ast::GrantTarget::Types(l) => {
+                for t in l {
+                    if let Some(s) = names::missing_schema(cat, &t.name) {
+                        return Err(names::no_schema(s));
+                    }
+                    type_name(cat, path, t);
+                }
+            }
+            _ => {}
+        },
         Statement::Vacuum { rels, .. } => {
             for (n, _, _) in rels {
                 existing(n, false)?;
@@ -818,7 +903,7 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
             CommentOn::Table(n) | CommentOn::Column(n, _) | CommentOn::Index(n) | CommentOn::Sequence(n) | CommentOn::View(n) | CommentOn::Constraint(_, n) | CommentOn::Trigger(_, n) => existing(n, false)?,
             CommentOn::Function(_, f) => routine(cat, path, f, false)?,
             CommentOn::Type(t) | CommentOn::Domain(t) | CommentOn::DomainConstraint(_, t) => type_name(cat, path, t),
-            CommentOn::Schema(_) => {}
+            CommentOn::Schema(_) | CommentOn::Role(_) => {}
         },
         _ => {}
     }

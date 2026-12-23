@@ -63,9 +63,20 @@ pub(crate) fn analyze<'c>(b: &mut Binder, cat: &'c Catalog, m: &MergeStmt) -> Pg
     }
     let rel = TargetRel::open(cat, &m.table).map_err(|e| errpos(e, m.table_loc.get()))?;
     rel.push_scope(b, m.alias.as_deref());
+    let mode = m.when.iter().fold(0, |p, w| {
+        p | match w.action {
+            MergeAction::Insert(_) => crate::acl::INSERT,
+            MergeAction::Update(_) => crate::acl::UPDATE,
+            MergeAction::Delete => crate::acl::DELETE,
+            MergeAction::Nothing => crate::acl::SELECT,
+        }
+    });
+    b.need_target(&rel, mode);
     let r = analyze_parts(b, rel, m);
     b.pop_scope();
-    r
+    let r = r?;
+    b.need_below(&rel)?;
+    Ok(r)
 }
 
 fn analyze_parts<'c>(b: &mut Binder, rel: TargetRel<'c>, m: &MergeStmt) -> PgResult<Analyzed<'c>> {
@@ -113,6 +124,7 @@ fn insert_action(b: &mut Binder, rel: &TargetRel, i: &InsertStmt) -> PgResult<Bo
     let i = &*engine::assemble_targets(rel, i)?;
     let targets = engine::insert_targets(rel, i)?;
     let InsertSource::Values(rows) = &i.source else { return Ok(Bound::Insert(targets, vec![])) };
+    b.modifies(crate::acl::INSERT, targets.iter().take(rows[0].len()).map(|&c| rel.column(c).0));
     b.set_expr_kind("VALUES");
     let row = &rows[0];
     // transformInsertRow(), after the values themselves

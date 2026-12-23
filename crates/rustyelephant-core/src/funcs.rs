@@ -105,6 +105,7 @@ pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) 
         F::Pi => return Ok(Datum::Float8(std::f64::consts::PI)),
         F::Version => return Ok(Datum::Text(VERSION.into())),
         F::CurrentUser => return Ok(Datum::Text(session.user.clone())),
+        F::SessionUser => return Ok(Datum::Text(session.settings.get("session_authorization").cloned().unwrap_or_else(|| session.user.clone()))),
         F::CurrentDatabase => return Ok(Datum::Text(session.database.clone())),
         F::CurrentSchema => {
             let p = crate::names::path();

@@ -165,7 +165,7 @@ impl Target<'_> {
         for (view, qual) in &self.checks {
             if crate::exec::eval(qual, row, ctx, None)? != Datum::Bool(true) {
                 return Err(PgError::new("44000", format!("new row violates check option for view \"{view}\""))
-                    .with_detail(format!("Failing row contains ({}).", crate::engine::format_row(row))));
+                    .with_row(self.table.oid, row));
             }
         }
         Ok(())
@@ -207,12 +207,14 @@ impl InsertItem {
 const NOT_SIMPLE: &str = "Views that do not select from a single table or view are not automatically updatable.";
 
 /// One view, as something to update
-struct Level {
-    base: String,
+pub(crate) struct Level {
+    pub base: String,
     alias: String,
     /// its columns over the base relation's row, and why one is not updatable
-    columns: Vec<(BExpr, Option<&'static str>)>,
+    pub columns: Vec<(BExpr, Option<&'static str>)>,
     qual: Option<BExpr>,
+    /// what its query needs, the base relation first
+    pub needs: Vec<crate::acl::Need>,
 }
 
 /// view_query_is_auto_updatable(): the view's parts, or why it is not
@@ -246,6 +248,7 @@ fn analyze(cat: &Catalog, info: &SessionInfo, v: &View) -> PgResult<Result<Level
         e.position = None;
         e
     })?;
+    let needs = std::mem::take(&mut b.needs);
     let mut p = bound.plan;
     let (input, mut columns) = loop {
         match p {
@@ -284,7 +287,7 @@ fn analyze(cat: &Catalog, info: &SessionInfo, v: &View) -> PgResult<Result<Level
             (e, why)
         })
         .collect();
-    Ok(Ok(Level { base: name.clone(), alias: alias.clone().unwrap_or_else(|| crate::names::bare(name).to_string()), columns, qual }))
+    Ok(Ok(Level { base: name.clone(), alias: alias.clone().unwrap_or_else(|| crate::names::bare(name).to_string()), columns, qual, needs }))
 }
 
 /// Why WITH CHECK OPTION cannot be used for a view, if so
@@ -306,6 +309,15 @@ fn not_updatable_error(v: &View, cmd: Command, why: &str) -> PgError {
     PgError::new("55000", format!("cannot {what} view \"{}\"", v.name)).with_detail(why).with_hint(format!(
         "To enable {doing} the view, provide an INSTEAD OF {event} trigger or an unconditional ON {event} DO INSTEAD rule."
     ))
+}
+
+/// One view as the target of a command, for its privileges. None: its
+/// triggers do what the command says
+pub(crate) fn level(cat: &Catalog, info: &SessionInfo, v: &View, cmd: Command) -> PgResult<Option<Level>> {
+    if instead_trigger(cat, v, cmd) {
+        return Ok(None);
+    }
+    analyze(cat, info, v)?.map(Some).map_err(|why| not_updatable_error(v, cmd, why))
 }
 
 fn instead_trigger(cat: &Catalog, v: &View, cmd: Command) -> bool {

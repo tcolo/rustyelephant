@@ -35,10 +35,10 @@ pub enum Statement {
     CreateIndex(CreateIndexStmt),
     /// CREATE SCHEMA [IF NOT EXISTS] [name] [AUTHORIZATION role] [elements];
     /// each with the location of the name it makes, or is made on
-    CreateSchema { name: Option<String>, owner: Option<String>, if_not_exists: bool, elements: Vec<(Statement, Loc)> },
+    CreateSchema { name: Option<String>, owner: Option<RoleSpec>, if_not_exists: bool, elements: Vec<(Statement, Loc)> },
     DropSchema { names: Vec<String>, if_exists: bool, cascade: bool },
     /// ALTER SCHEMA name RENAME TO new, or OWNER TO role
-    AlterSchema { name: String, rename: Option<String>, owner: Option<String> },
+    AlterSchema { name: String, rename: Option<String>, owner: Option<RoleSpec> },
     DropIndex { names: Vec<String>, if_exists: bool },
     AlterTable(AlterTableStmt),
     /// ALTER INDEX name RENAME TO new
@@ -97,6 +97,22 @@ pub enum Statement {
     Reset { name: Option<String> },
     /// SHOW name
     Show { name: String },
+    /// CREATE ROLE, USER (`user`) and GROUP
+    CreateRole { user: bool, name: String, options: Vec<(RoleOption, Loc)> },
+    /// `add`: ALTER GROUP ... ADD USER, or DROP USER
+    AlterRole { role: RoleSpec, options: Vec<(RoleOption, Loc)>, add: Option<bool> },
+    /// ALTER ROLE ... SET, and ALTER DATABASE ... SET
+    AlterRoleSet { role: Option<RoleSpec>, database: Option<String>, setting: RoleSetting },
+    RenameRole { from: String, to: String },
+    DropRole { roles: Vec<RoleSpec>, if_exists: bool },
+    /// GRANT and REVOKE of roles: options with their values and locations
+    GrantRole { grant: bool, roles: Vec<AccessPriv>, grantees: Vec<RoleSpec>, options: Vec<(String, String, Loc)>, grantor: Option<RoleSpec>, cascade: bool },
+    Grant(GrantStmt),
+    /// ALTER DEFAULT PRIVILEGES
+    DefaultPrivileges { roles: Vec<RoleSpec>, schemas: Vec<String>, action: GrantStmt },
+    ReassignOwned { roles: Vec<RoleSpec>, to: RoleSpec },
+    DropOwned { roles: Vec<RoleSpec>, cascade: bool },
+    AlterDatabaseOwner { database: String, owner: RoleSpec },
     /// CHECKPOINT
     Checkpoint,
     /// VACUUM and ANALYZE: (table, columns, location)
@@ -105,6 +121,84 @@ pub enum Statement {
     Explain { options: Vec<ExplainOption>, stmt: Box<Statement> },
     /// DEALLOCATE [PREPARE] name|ALL, DISCARD ALL|PLANS|...: accepted (tag only)
     Utility { tag: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RoleRef {
+    Name(String),
+    /// CURRENT_ROLE, CURRENT_USER
+    Current,
+    Session,
+    Public,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoleSpec {
+    pub role: RoleRef,
+    /// a special one as in messages
+    pub shown: &'static str,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RoleFlag {
+    Superuser,
+    Inherit,
+    CreateRole,
+    CreateDb,
+    Login,
+    Replication,
+    BypassRls,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RoleOption {
+    Flag(RoleFlag, bool),
+    Password(Option<String>),
+    Limit(i64),
+    ValidUntil(String),
+    Members(Vec<RoleSpec>),
+    Admins(Vec<RoleSpec>),
+    InRoles(Vec<RoleSpec>),
+    Sysid,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RoleSetting {
+    Set(String, String),
+    Reset(String),
+    ResetAll,
+}
+
+/// One privilege of a GRANT, with columns; None: ALL
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccessPriv {
+    pub name: Option<String>,
+    pub columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum GrantTarget {
+    Relations(Vec<(String, Loc)>),
+    Functions(Vec<FunctionRef>),
+    Types(Vec<TypeName>),
+    /// databases, schemas, languages, ...
+    Names(Vec<String>),
+    /// ALL ... IN SCHEMA
+    AllIn(Vec<String>),
+}
+
+/// GrantStmt; `privileges` None: ALL
+#[derive(Debug, Clone, PartialEq)]
+pub struct GrantStmt {
+    pub grant: bool,
+    pub privileges: Option<Vec<AccessPriv>>,
+    pub kind: crate::acl::Kind,
+    pub target: GrantTarget,
+    pub grantees: Vec<RoleSpec>,
+    pub grant_option: bool,
+    pub grantor: Option<RoleSpec>,
+    pub cascade: bool,
 }
 
 /// an option of EXPLAIN: name, value, location
@@ -663,7 +757,7 @@ pub enum SeqOpt {
 pub enum AlterSeqAction {
     Options(Vec<SeqOption>),
     Rename(String),
-    OwnerTo(String),
+    OwnerTo(RoleSpec),
     /// SET SCHEMA
     Schema(String),
 }
@@ -684,6 +778,8 @@ pub struct CreateViewStmt {
     pub query_sql: String,
     /// WITH [CASCADED | LOCAL] CHECK OPTION: "cascaded" or "local"
     pub check_option: Option<String>,
+    /// security_invoker, as written
+    pub invoker: Option<String>,
     /// stored definitions: DEFAULTS (column expression, ...)
     pub defaults: Vec<(String, Expr)>,
     /// stored definitions: COMMENTS (TABLE 'x', COLUMN "c" 'y')
@@ -704,6 +800,7 @@ pub enum FetchDir {
 /// The object of COMMENT ON
 #[derive(Debug, Clone, PartialEq)]
 pub enum CommentOn {
+    Role(String),
     Table(String),
     Column(String, String),
     Index(String),
@@ -930,7 +1027,7 @@ pub enum DomainConstraintKind {
 #[derive(Debug, Clone, PartialEq)]
 pub enum AlterTypeAction {
     Rename(String),
-    Owner(String),
+    Owner(RoleSpec),
     Schema(String),
     // enums
     AddValue { label: String, if_not_exists: bool, neighbor: Option<String>, after: bool },
@@ -1053,7 +1150,7 @@ pub struct FunctionRef {
 pub enum AlterFunctionAction {
     Options(Vec<(FnOption, Loc)>),
     Rename(String),
-    Owner(String),
+    Owner(RoleSpec),
     Schema(String),
 }
 
@@ -1076,8 +1173,8 @@ pub enum AlterAction {
     ValidateConstraint { name: String },
     AlterType { column: String, type_name: TypeName, using: Option<Expr> },
     SetDefault { column: String, default: Option<Expr> },
-    /// ALTER VIEW ... SET (check_option = ...) and RESET (None)
-    SetCheckOption { option: Option<String> },
+    /// ALTER VIEW ... SET (option = ...) and RESET (None)
+    SetViewOptions { options: Vec<(String, Option<String>)> },
     SetNotNull { column: String, not_null: bool },
     RenameColumn { from: String, to: String },
     RenameTable { to: String },
@@ -1091,7 +1188,7 @@ pub enum AlterAction {
     /// SET SCHEMA
     SetSchema { schema: String },
     /// OWNER TO role
-    OwnerTo { role: String },
+    OwnerTo { role: RoleSpec },
     /// ENABLE [REPLICA | ALWAYS] / DISABLE TRIGGER; the state, as tgenabled
     EnableTrigger { which: TriggerSet, state: char },
 }

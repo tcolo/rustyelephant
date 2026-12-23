@@ -290,22 +290,24 @@ const PC: &str = "pg_catalog";
 const IS: &str = "information_schema";
 
 static RELS: &[RelDef] = &[
-    rel!(PC, "pg_namespace", 2615, 'r', "oid oid, nspname name, nspowner oid, nspacl text[]"),
-    rel!(PC, "pg_class", 1259, 'r', "oid oid, relname name, relnamespace oid, reltype oid, reloftype oid, relowner oid, relam oid, relfilenode oid, reltablespace oid, relpages integer, reltuples real, relallvisible integer, relallfrozen integer, reltoastrelid oid, relhasindex boolean, relisshared boolean, relpersistence \"char\", relkind \"char\", relnatts smallint, relchecks smallint, relhasrules boolean, relhastriggers boolean, relhassubclass boolean, relrowsecurity boolean, relforcerowsecurity boolean, relispopulated boolean, relreplident \"char\", relispartition boolean, relrewrite oid, relfrozenxid oid, relminmxid oid, relacl text[], reloptions text[], relpartbound pg_node_tree"),
-    rel!(PC, "pg_attribute", 1249, 'r', "attrelid oid, attname name, atttypid oid, attlen smallint, attnum smallint, atttypmod integer, attndims smallint, attbyval boolean, attalign \"char\", attstorage \"char\", attcompression \"char\", attnotnull boolean, atthasdef boolean, atthasmissing boolean, attidentity \"char\", attgenerated \"char\", attisdropped boolean, attislocal boolean, attinhcount smallint, attcollation oid, attstattarget smallint, attacl text[], attoptions text[], attfdwoptions text[], attmissingval text[]"),
-    rel!(PC, "pg_type", 1247, 'r', "oid oid, typname name, typnamespace oid, typowner oid, typlen smallint, typbyval boolean, typtype \"char\", typcategory \"char\", typispreferred boolean, typisdefined boolean, typdelim \"char\", typrelid oid, typsubscript regproc, typelem oid, typarray oid, typinput regproc, typoutput regproc, typreceive regproc, typsend regproc, typmodin regproc, typmodout regproc, typanalyze regproc, typalign \"char\", typstorage \"char\", typnotnull boolean, typbasetype oid, typtypmod integer, typndims integer, typcollation oid, typdefaultbin pg_node_tree, typdefault text, typacl text[]"),
+    rel!(PC, "pg_namespace", 2615, 'r', "oid oid, nspname name, nspowner oid, nspacl aclitem[]"),
+    rel!(PC, "pg_class", 1259, 'r', "oid oid, relname name, relnamespace oid, reltype oid, reloftype oid, relowner oid, relam oid, relfilenode oid, reltablespace oid, relpages integer, reltuples real, relallvisible integer, relallfrozen integer, reltoastrelid oid, relhasindex boolean, relisshared boolean, relpersistence \"char\", relkind \"char\", relnatts smallint, relchecks smallint, relhasrules boolean, relhastriggers boolean, relhassubclass boolean, relrowsecurity boolean, relforcerowsecurity boolean, relispopulated boolean, relreplident \"char\", relispartition boolean, relrewrite oid, relfrozenxid oid, relminmxid oid, relacl aclitem[], reloptions text[], relpartbound pg_node_tree"),
+    rel!(PC, "pg_attribute", 1249, 'r', "attrelid oid, attname name, atttypid oid, attlen smallint, attnum smallint, atttypmod integer, attndims smallint, attbyval boolean, attalign \"char\", attstorage \"char\", attcompression \"char\", attnotnull boolean, atthasdef boolean, atthasmissing boolean, attidentity \"char\", attgenerated \"char\", attisdropped boolean, attislocal boolean, attinhcount smallint, attcollation oid, attstattarget smallint, attacl aclitem[], attoptions text[], attfdwoptions text[], attmissingval text[]"),
+    rel!(PC, "pg_type", 1247, 'r', "oid oid, typname name, typnamespace oid, typowner oid, typlen smallint, typbyval boolean, typtype \"char\", typcategory \"char\", typispreferred boolean, typisdefined boolean, typdelim \"char\", typrelid oid, typsubscript regproc, typelem oid, typarray oid, typinput regproc, typoutput regproc, typreceive regproc, typsend regproc, typmodin regproc, typmodout regproc, typanalyze regproc, typalign \"char\", typstorage \"char\", typnotnull boolean, typbasetype oid, typtypmod integer, typndims integer, typcollation oid, typdefaultbin pg_node_tree, typdefault text, typacl aclitem[]"),
     rel!(PC, "pg_index", 2610, 'r', "indexrelid oid, indrelid oid, indnatts smallint, indnkeyatts smallint, indisunique boolean, indnullsnotdistinct boolean, indisprimary boolean, indisexclusion boolean, indimmediate boolean, indisclustered boolean, indisvalid boolean, indcheckxmin boolean, indisready boolean, indislive boolean, indisreplident boolean, indkey int2vector, indcollation oidvector, indclass oidvector, indoption int2vector, indexprs pg_node_tree, indpred pg_node_tree"),
     rel!(PC, "pg_constraint", 2606, 'r', "oid oid, conname name, connamespace oid, contype \"char\", condeferrable boolean, condeferred boolean, conenforced boolean, convalidated boolean, conrelid oid, contypid oid, conindid oid, conparentid oid, confrelid oid, confupdtype \"char\", confdeltype \"char\", confmatchtype \"char\", conislocal boolean, coninhcount smallint, connoinherit boolean, conperiod boolean, conkey smallint[], confkey smallint[], conpfeqop oid[], conppeqop oid[], conffeqop oid[], confdelsetcols smallint[], conexclop oid[], conbin pg_node_tree"),
     rel!(PC, "pg_opclass", 2616, 'r', "oid oid, opcmethod oid, opcname name, opcnamespace oid, opcowner oid, opcfamily oid, opcintype oid, opcdefault boolean, opckeytype oid"),
     rel!(PC, "pg_attrdef", 2604, 'r', "oid oid, adrelid oid, adnum smallint, adbin pg_node_tree"),
     rel!(PC, "pg_am", 2601, 'r', "oid oid, amname name, amhandler regproc, amtype \"char\""),
     rel!(PC, "pg_collation", 3456, 'r', "oid oid, collname name, collnamespace oid, collowner oid, collprovider \"char\", collisdeterministic boolean, collencoding integer, collcollate text, collctype text, colllocale text, collicurules text, collversion text"),
-    rel!(PC, "pg_database", 1262, 'r', "oid oid, datname name, datdba oid, encoding integer, datlocprovider \"char\", datistemplate boolean, datallowconn boolean, dathasloginevt boolean, datconnlimit integer, datfrozenxid oid, datminmxid oid, dattablespace oid, datcollate text, datctype text, datlocale text, daticurules text, datcollversion text, datacl text[]"),
+    rel!(PC, "pg_database", 1262, 'r', "oid oid, datname name, datdba oid, encoding integer, datlocprovider \"char\", datistemplate boolean, datallowconn boolean, dathasloginevt boolean, datconnlimit integer, datfrozenxid oid, datminmxid oid, dattablespace oid, datcollate text, datctype text, datlocale text, daticurules text, datcollversion text, datacl aclitem[]"),
     rel!(PC, "pg_authid", 1260, 'r', "oid oid, rolname name, rolsuper boolean, rolinherit boolean, rolcreaterole boolean, rolcreatedb boolean, rolcanlogin boolean, rolreplication boolean, rolbypassrls boolean, rolconnlimit integer, rolpassword text, rolvaliduntil timestamp with time zone"),
     rel!(PC, "pg_auth_members", 1261, 'r', "oid oid, roleid oid, member oid, grantor oid, admin_option boolean, inherit_option boolean, set_option boolean"),
     rel!(PC, "pg_roles", 12000, 'v', "rolname name, rolsuper boolean, rolinherit boolean, rolcreaterole boolean, rolcreatedb boolean, rolcanlogin boolean, rolreplication boolean, rolconnlimit integer, rolpassword text, rolvaliduntil timestamp with time zone, rolbypassrls boolean, rolconfig text[], oid oid"),
+    rel!(PC, "pg_shadow", 12005, 'v', "usename name, usesysid oid, usecreatedb boolean, usesuper boolean, userepl boolean, usebypassrls boolean, passwd text, valuntil timestamp with time zone, useconfig text[]"),
+    rel!(PC, "pg_group", 12010, 'v', "groname name, grosysid oid, grolist oid[]"),
     rel!(PC, "pg_user", 12014, 'v', "usename name, usesysid oid, usecreatedb boolean, usesuper boolean, userepl boolean, usebypassrls boolean, passwd text, valuntil timestamp with time zone, useconfig text[]"),
-    rel!(PC, "pg_tablespace", 1213, 'r', "oid oid, spcname name, spcowner oid, spcacl text[], spcoptions text[]"),
+    rel!(PC, "pg_tablespace", 1213, 'r', "oid oid, spcname name, spcowner oid, spcacl aclitem[], spcoptions text[]"),
     rel!(PC, "pg_description", 2609, 'r', "objoid oid, classoid oid, objsubid integer, description text"),
     rel!(PC, "pg_shdescription", 2396, 'r', "objoid oid, classoid oid, description text"),
     rel!(PC, "pg_policy", 3256, 'r', "oid oid, polname name, polrelid oid, polcmd \"char\", polpermissive boolean, polroles oid[], polqual pg_node_tree, polwithcheck pg_node_tree"),
@@ -318,8 +320,8 @@ static RELS: &[RelDef] = &[
     rel!(PC, "pg_trigger", 2620, 'r', "oid oid, tgrelid oid, tgparentid oid, tgname name, tgfoid oid, tgtype smallint, tgenabled \"char\", tgisinternal boolean, tgconstrrelid oid, tgconstrindid oid, tgconstraint oid, tgdeferrable boolean, tginitdeferred boolean, tgnargs smallint, tgattr int2vector, tgargs bytea, tgqual pg_node_tree, tgoldtable name, tgnewtable name"),
     rel!(PC, "pg_rewrite", 2618, 'r', "oid oid, rulename name, ev_class oid, ev_type \"char\", ev_enabled \"char\", is_instead boolean, ev_qual pg_node_tree, ev_action pg_node_tree"),
     rel!(PC, "pg_sequence", 2224, 'r', "seqrelid oid, seqtypid oid, seqstart bigint, seqincrement bigint, seqmax bigint, seqmin bigint, seqcache bigint, seqcycle boolean"),
-    rel!(PC, "pg_proc", 1255, 'r', "oid oid, proname name, pronamespace oid, proowner oid, prolang oid, procost real, prorows real, provariadic oid, prosupport regproc, prokind \"char\", prosecdef boolean, proleakproof boolean, proisstrict boolean, proretset boolean, provolatile \"char\", proparallel \"char\", pronargs smallint, pronargdefaults smallint, prorettype oid, proargtypes oidvector, proallargtypes oid[], proargmodes \"char\"[], proargnames text[], proargdefaults pg_node_tree, protrftypes oid[], prosrc text, probin text, prosqlbody pg_node_tree, proconfig text[], proacl text[]"),
-    rel!(PC, "pg_init_privs", 3394, 'r', "objoid oid, classoid oid, objsubid integer, privtype \"char\", initprivs text[]"),
+    rel!(PC, "pg_proc", 1255, 'r', "oid oid, proname name, pronamespace oid, proowner oid, prolang oid, procost real, prorows real, provariadic oid, prosupport regproc, prokind \"char\", prosecdef boolean, proleakproof boolean, proisstrict boolean, proretset boolean, provolatile \"char\", proparallel \"char\", pronargs smallint, pronargdefaults smallint, prorettype oid, proargtypes oidvector, proallargtypes oid[], proargmodes \"char\"[], proargnames text[], proargdefaults pg_node_tree, protrftypes oid[], prosrc text, probin text, prosqlbody pg_node_tree, proconfig text[], proacl aclitem[]"),
+    rel!(PC, "pg_init_privs", 3394, 'r', "objoid oid, classoid oid, objsubid integer, privtype \"char\", initprivs aclitem[]"),
     rel!(PC, "pg_ts_template", 3764, 'r', "oid oid, tmplname name, tmplnamespace oid, tmplinit regproc, tmpllexize regproc"),
     rel!(PC, "pg_ts_parser", 3601, 'r', "oid oid, prsname name, prsnamespace oid, prsstart regproc, prstoken regproc, prsend regproc, prsheadline regproc, prslextype regproc"),
     rel!(PC, "pg_ts_dict", 3600, 'r', "oid oid, dictname name, dictnamespace oid, dictowner oid, dicttemplate oid, dictinitoption text"),
@@ -328,11 +330,11 @@ static RELS: &[RelDef] = &[
     rel!(PC, "pg_subscription", 6100, 'r', "oid oid, subdbid oid, subskiplsn text, subname name, subowner oid, subenabled boolean, subbinary boolean, substream \"char\", subtwophasestate \"char\", subdisableonerr boolean, subpasswordrequired boolean, subrunasowner boolean, subfailover boolean, subretaindeadtuples boolean, submaxretention integer, subretentionactive boolean, subserver oid, subconninfo text, subslotname name, subsynccommit text, subwalrcvtimeout text, subpublications text[], suborigin text"),
     rel!(PC, "pg_opfamily", 2753, 'r', "oid oid, opfmethod oid, opfname name, opfnamespace oid, opfowner oid"),
     rel!(PC, "pg_operator", 2617, 'r', "oid oid, oprname name, oprnamespace oid, oprowner oid, oprkind \"char\", oprcanmerge boolean, oprcanhash boolean, oprleft oid, oprright oid, oprresult oid, oprcom oid, oprnegate oid, oprcode regproc, oprrest regproc, oprjoin regproc"),
-    rel!(PC, "pg_largeobject_metadata", 2995, 'r', "oid oid, lomowner oid, lomacl text[]"),
-    rel!(PC, "pg_language", 2612, 'r', "oid oid, lanname name, lanowner oid, lanispl boolean, lanpltrusted boolean, lanplcallfoid oid, laninline oid, lanvalidator oid, lanacl text[]"),
-    rel!(PC, "pg_foreign_server", 1417, 'r', "oid oid, srvname name, srvowner oid, srvfdw oid, srvtype text, srvversion text, srvacl text[], srvoptions text[]"),
-    rel!(PC, "pg_foreign_data_wrapper", 2328, 'r', "oid oid, fdwname name, fdwowner oid, fdwhandler oid, fdwvalidator oid, fdwconnection oid, fdwacl text[], fdwoptions text[]"),
-    rel!(PC, "pg_default_acl", 826, 'r', "oid oid, defaclrole oid, defaclnamespace oid, defaclobjtype \"char\", defaclacl text[]"),
+    rel!(PC, "pg_largeobject_metadata", 2995, 'r', "oid oid, lomowner oid, lomacl aclitem[]"),
+    rel!(PC, "pg_language", 2612, 'r', "oid oid, lanname name, lanowner oid, lanispl boolean, lanpltrusted boolean, lanplcallfoid oid, laninline oid, lanvalidator oid, lanacl aclitem[]"),
+    rel!(PC, "pg_foreign_server", 1417, 'r', "oid oid, srvname name, srvowner oid, srvfdw oid, srvtype text, srvversion text, srvacl aclitem[], srvoptions text[]"),
+    rel!(PC, "pg_foreign_data_wrapper", 2328, 'r', "oid oid, fdwname name, fdwowner oid, fdwhandler oid, fdwvalidator oid, fdwconnection oid, fdwacl aclitem[], fdwoptions text[]"),
+    rel!(PC, "pg_default_acl", 826, 'r', "oid oid, defaclrole oid, defaclnamespace oid, defaclobjtype \"char\", defaclacl aclitem[]"),
     rel!(PC, "pg_conversion", 2607, 'r', "oid oid, conname name, connamespace oid, conowner oid, conforencoding integer, contoencoding integer, conproc regproc, condefault boolean"),
     rel!(PC, "pg_seclabels", 12105, 'v', "objoid oid, classoid oid, objsubid integer, objtype text, objnamespace oid, objname text, provider text, label text"),
     rel!(PC, "pg_cast", 2605, 'r', "oid oid, castsource oid, casttarget oid, castfunc oid, castcontext \"char\", castmethod \"char\""),
@@ -342,9 +344,10 @@ static RELS: &[RelDef] = &[
     rel!(PC, "pg_ts_config_map", 3603, 'r', "mapcfg oid, maptokentype integer, mapseqno integer, mapdict oid"),
     rel!(PC, "pg_aggregate", 2600, 'r', "aggfnoid regproc, aggkind \"char\", aggnumdirectargs smallint, aggtransfn regproc, aggfinalfn regproc, aggcombinefn regproc, aggserialfn regproc, aggdeserialfn regproc, aggmtransfn regproc, aggminvtransfn regproc, aggmfinalfn regproc, aggfinalextra boolean, aggmfinalextra boolean, aggfinalmodify \"char\", aggmfinalmodify \"char\", aggsortop oid, aggtranstype oid, aggtransspace integer, aggmtranstype oid, aggmtransspace integer, agginitval text, aggminitval text"),
     rel!(PC, "pg_shseclabel", 3592, 'r', "objoid oid, classoid oid, provider text, label text"),
+    rel!(PC, "pg_shdepend", 1214, 'r', "dbid oid, classid oid, objid oid, objsubid integer, refclassid oid, refobjid oid, deptype \"char\""),
     rel!(PC, "pg_db_role_setting", 2964, 'r', "setdatabase oid, setrole oid, setconfig text[]"),
     rel!(PC, "pg_seclabel", 3596, 'r', "objoid oid, classoid oid, objsubid integer, provider text, label text"),
-    rel!(PC, "pg_parameter_acl", 6243, 'r', "oid oid, parname text, paracl text[]"),
+    rel!(PC, "pg_parameter_acl", 6243, 'r', "oid oid, parname text, paracl aclitem[]"),
     rel!(PC, "pg_extension", 3079, 'r', "oid oid, extname name, extowner oid, extnamespace oid, extrelocatable boolean, extversion text, extconfig oid[], extcondition text[]"),
     rel!(PC, "pg_enum", 3501, 'r', "oid oid, enumtypid oid, enumsortorder real, enumlabel name"),
     rel!(PC, "pg_range", 3541, 'r', "rngtypid oid, rngsubtype oid, rngmultitypid oid, rngcollation oid, rngsubopc oid, rngconstruct2 regproc, rngconstruct3 regproc, rngmltconstruct0 regproc, rngmltconstruct1 regproc, rngmltconstruct2 regproc, rngcanonical regproc, rngsubdiff regproc"),
@@ -358,6 +361,19 @@ static RELS: &[RelDef] = &[
     rel!(PC, "pg_matviews", 12038, 'v', "schemaname name, matviewname name, matviewowner name, tablespace name, hasindexes boolean, ispopulated boolean, definition text"),
     rel!(PC, "pg_sequences", 12048, 'v', "schemaname name, sequencename name, sequenceowner name, data_type regtype, start_value bigint, min_value bigint, max_value bigint, increment_by bigint, cycle boolean, cache_size bigint, last_value bigint"),
     rel!(PC, "pg_settings", 12110, 'v', "name text, setting text, unit text, category text, short_desc text, extra_desc text, context text, vartype text, source text, min_val text, max_val text, enumvals text[], boot_val text, reset_val text, sourcefile text, sourceline integer, pending_restart boolean"),
+    rel!(IS, "applicable_roles", 13343, 'v', "grantee name, role_name name, is_grantable text"),
+    rel!(IS, "administrable_role_authorizations", 13348, 'v', "grantee name, role_name name, is_grantable text"),
+    rel!(IS, "enabled_roles", 13432, 'v', "role_name name"),
+    rel!(IS, "column_privileges", 13392, 'v', "grantor name, grantee name, table_catalog name, table_schema name, table_name name, column_name name, privilege_type text, is_grantable text"),
+    rel!(IS, "role_column_grants", 13451, 'v', "grantor name, grantee name, table_catalog name, table_schema name, table_name name, column_name name, privilege_type text, is_grantable text"),
+    rel!(IS, "routine_privileges", 13460, 'v', "grantor name, grantee name, specific_catalog name, specific_schema name, specific_name name, routine_catalog name, routine_schema name, routine_name name, privilege_type text, is_grantable text"),
+    rel!(IS, "role_routine_grants", 13465, 'v', "grantor name, grantee name, specific_catalog name, specific_schema name, specific_name name, routine_catalog name, routine_schema name, routine_name name, privilege_type text, is_grantable text"),
+    rel!(IS, "table_privileges", 13524, 'v', "grantor name, grantee name, table_catalog name, table_schema name, table_name name, privilege_type text, is_grantable text, with_hierarchy text"),
+    rel!(IS, "role_table_grants", 13529, 'v', "grantor name, grantee name, table_catalog name, table_schema name, table_name name, privilege_type text, is_grantable text, with_hierarchy text"),
+    rel!(IS, "udt_privileges", 13553, 'v', "grantor name, grantee name, udt_catalog name, udt_schema name, udt_name name, privilege_type text, is_grantable text"),
+    rel!(IS, "role_udt_grants", 13558, 'v', "grantor name, grantee name, udt_catalog name, udt_schema name, udt_name name, privilege_type text, is_grantable text"),
+    rel!(IS, "usage_privileges", 13562, 'v', "grantor name, grantee name, object_catalog name, object_schema name, object_name name, object_type text, privilege_type text, is_grantable text"),
+    rel!(IS, "role_usage_grants", 13567, 'v', "grantor name, grantee name, object_catalog name, object_schema name, object_name name, object_type text, privilege_type text, is_grantable text"),
     rel!(IS, "schemata", 13489, 'v', "catalog_name name, schema_name name, schema_owner name, default_character_set_catalog name, default_character_set_schema name, default_character_set_name name, sql_path text"),
     rel!(IS, "tables", 13533, 'v', "table_catalog name, table_schema name, table_name name, table_type text, self_referencing_column_name name, reference_generation text, user_defined_type_catalog name, user_defined_type_schema name, user_defined_type_name name, is_insertable_into text, is_typed text, commit_action text"),
     rel!(IS, "columns", 13402, 'v', "table_catalog name, table_schema name, table_name name, column_name name, ordinal_position int4, column_default text, is_nullable text, data_type text, character_maximum_length int4, character_octet_length int4, numeric_precision int4, numeric_precision_radix int4, numeric_scale int4, datetime_precision int4, interval_type text, interval_precision int4, character_set_catalog name, character_set_schema name, character_set_name name, collation_catalog name, collation_schema name, collation_name name, domain_catalog name, domain_schema name, domain_name name, udt_catalog name, udt_schema name, udt_name name, scope_catalog name, scope_schema name, scope_name name, maximum_cardinality int4, dtd_identifier name, is_self_referencing text, is_identity text, identity_generation text, identity_start text, identity_increment text, identity_maximum text, identity_minimum text, identity_cycle text, is_generated text, generation_expression text, is_updatable text"),
@@ -397,6 +413,20 @@ pub fn columns(def: &RelDef) -> &'static [(String, DataType)] {
 /// Resolve a relation name from a FROM clause: one marked with pg_catalog
 /// or information_schema, or an unqualified name (pg_catalog is searched
 /// before public, as in PostgreSQL's search path).
+const LANGUAGES: [(u32, &str); 4] = [(12, "internal"), (13, "c"), (14, "sql"), (13672, "plpgsql")];
+
+pub fn language(oid: u32) -> Option<&'static str> {
+    LANGUAGES.iter().find(|l| l.0 == oid).map(|l| l.1)
+}
+
+pub fn language_oid(name: &str) -> Option<u32> {
+    LANGUAGES.iter().find(|l| l.1 == name).map(|l| l.0)
+}
+
+pub fn by_oid(oid: u32) -> Option<&'static RelDef> {
+    RELS.iter().find(|d| d.oid == oid)
+}
+
 pub fn lookup(name: &str) -> Option<&'static RelDef> {
     let (schema, rel) = (names::explicit(name).unwrap_or(PC), names::bare(name));
     RELS.iter().find(|d| d.schema == schema && d.name == rel)
@@ -444,7 +474,7 @@ fn int2arr(v: Vec<i64>) -> Datum {
 
 /// Build a row in the relation's column order. Columns not given get
 /// PostgreSQL's usual values for a plain object: false, 0, '' or NULL.
-fn row(cols: &[(String, DataType)], vals: Vec<(&str, Datum)>) -> Row {
+pub(crate) fn row(cols: &[(String, DataType)], vals: Vec<(&str, Datum)>) -> Row {
     let mut out: Row = cols
         .iter()
         .map(|(_, ty)| match ty {
@@ -498,6 +528,7 @@ fn base_types() -> &'static [TypeRow] {
             r(D::Oid, 4, true, 'N', true, 'i'),
             r(D::OidVector, -1, false, 'A', false, 'i'),
             r(D::NodeTree, -1, false, 'Z', false, 'i'),
+            r(D::AclItem, 16, false, 'U', false, 'd'),
             r(D::Float4, 4, true, 'N', false, 'i'),
             r(D::Float8, 8, true, 'N', true, 'd'),
             r(D::Unknown, -2, false, 'X', false, 'c'),
@@ -757,11 +788,7 @@ pub fn reg_name(cat: &Catalog, sess: &SessionInfo, kind: RegKind, oid: u32) -> O
         }
         RegKind::Type => (type_by_oid(oid).is_some() || crate::pgcat::type_row(oid).is_some()).then(|| format_type(oid, None)),
         RegKind::Namespace => namespaces(cat).iter().find(|n| n.0 == oid).map(|n| quote_ident(n.1)),
-        RegKind::Role => match oid {
-            ROLE_OID => Some(quote_ident(&sess.user)),
-            ROLE_DATABASE_OWNER => Some("pg_database_owner".into()),
-            _ => None,
-        },
+        RegKind::Role => cat.sec.role(oid).map(|r| quote_ident(&r.name)),
         RegKind::Proc => crate::functions::regproc_name(cat, oid),
         RegKind::Procedure => crate::functions::regprocedure_name(cat, oid),
     }
@@ -822,7 +849,7 @@ pub fn reg_in(cat: &Catalog, sess: &SessionInfo, kind: RegKind, s: &str) -> PgRe
         }
         RegKind::Role => {
             let n = ident_from_text(st);
-            if n == sess.user { Ok(ROLE_OID) } else { pg_err!(code::UNDEFINED_OBJECT, "role \"{n}\" does not exist") }
+            cat.sec.role_named(&n).map(|r| r.oid).ok_or_else(|| crate::roles::missing_role(&n))
         }
         RegKind::Proc => crate::functions::regproc_in(cat, sess, st, false),
         RegKind::Procedure => crate::functions::regproc_in(cat, sess, st, true),
@@ -870,7 +897,15 @@ pub fn datum_in(cat: &Catalog, sess: &SessionInfo, s: &str, ty: &DataType) -> Pg
             let oid = reg_in(cat, sess, *k, s)?;
             Ok(reg_fill(cat, sess, *k, Datum::Reg(oid, None)))
         }
-        DataType::Array(e) if matches!(**e, DataType::Reg(_)) => {
+        // aclitemin()
+        DataType::AclItem => {
+            let (i, note) = cat.sec.item_from_text(s)?;
+            if let Some(n) = note {
+                sess.calls.notices.lock().unwrap_or_else(|e| e.into_inner()).push(("WARNING", n));
+            }
+            Ok(t(cat.sec.item_text(&i)))
+        }
+        DataType::Array(e) if matches!(**e, DataType::Reg(_) | DataType::AclItem) => {
             let e2 = (**e).clone();
             crate::types::array_in(s, e, &mut |v| datum_in(cat, sess, v, &e2))
         }
@@ -1001,22 +1036,18 @@ fn strip_outer_parens(s: &str) -> &str {
 
 /// Rows of one catalog relation, as of the statement's snapshot.
 pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
+    if let Some(r) = crate::aclcat::rows(def, cat, sess) {
+        return r;
+    }
     let cols = columns(def);
     let mut out = Vec::new();
     let mut push = |vals: Vec<(&str, Datum)>| out.push(row(cols, vals));
-    let user = sess.user.clone();
+    let user = cat.sec.role_name(ROLE_OID);
     let db = sess.database.clone();
     match (def.schema, def.name) {
         (PC, "pg_namespace") => {
             for (oid, n) in namespaces(cat) {
-                let owner = if oid == NS_PUBLIC { ROLE_DATABASE_OWNER } else { ROLE_OID };
-                // the ACLs initdb gives the schemas
-                let acl = match n {
-                    "public" if oid == NS_PUBLIC => ArrayVal::new(vec![t("pg_database_owner=UC/pg_database_owner"), t("=U/pg_database_owner")], &DataType::Text),
-                    "pg_catalog" | "information_schema" => ArrayVal::new(vec![t(format!("{user}=UC/{user}")), t(format!("=U/{user}"))], &DataType::Text),
-                    _ => Datum::Null,
-                };
-                push(vec![("oid", o(oid)), ("nspname", t(n)), ("nspowner", o(owner)), ("nspacl", acl)]);
+                push(vec![("oid", o(oid)), ("nspname", t(n))]);
             }
         }
         (PC, "pg_class") => {
@@ -1085,9 +1116,9 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("relhasrules", b(true)),
                     ("relispopulated", b(true)),
                     ("relreplident", t("n")),
-                    ("reloptions", match &v.check_option {
-                        Some(c) => ArrayVal::new(vec![t(format!("check_option={}", c.to_lowercase()))], &DataType::Text),
-                        None => Datum::Null,
+                    ("reloptions", {
+                        let l: Vec<Datum> = v.invoker.iter().map(|i| t(format!("security_invoker={i}"))).chain(v.check_option.iter().map(|c| t(format!("check_option={}", c.to_lowercase())))).collect();
+                        if l.is_empty() { Datum::Null } else { ArrayVal::new(l, &DataType::Text) }
                     }),
                 ]);
             }
@@ -1448,18 +1479,6 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     }
                 }
             }
-        }
-        (PC, "pg_init_privs") => {
-            // initdb's privileges on the schemas (pg_dump leaves them out)
-            let acl = |a: &str, b: &str| ArrayVal::new(vec![t(a), t(b)], &DataType::Text);
-            push(vec![("objoid", o(NS_PG_CATALOG)), ("classoid", o(2615)), ("objsubid", i4(0)), ("privtype", t("i")), ("initprivs", acl(&format!("{user}=UC/{user}"), &format!("=U/{user}")))]);
-            push(vec![
-                ("objoid", o(NS_PUBLIC)),
-                ("classoid", o(2615)),
-                ("objsubid", i4(0)),
-                ("privtype", t("i")),
-                ("initprivs", acl("pg_database_owner=UC/pg_database_owner", "=U/pg_database_owner")),
-            ]);
         }
         (PC, "pg_description") => {
             let mut d = |objoid: u32, classoid: u32, sub: i64, text: &str| {
@@ -1849,36 +1868,6 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 ("dattablespace", o(1663)),
                 ("datcollate", t("C")),
                 ("datctype", t("C")),
-            ]);
-        }
-        (PC, "pg_authid") | (PC, "pg_roles") => {
-            push(vec![
-                ("oid", o(ROLE_OID)),
-                ("rolname", t(&user)),
-                ("rolsuper", b(true)),
-                ("rolinherit", b(true)),
-                ("rolcreaterole", b(true)),
-                ("rolcreatedb", b(true)),
-                ("rolcanlogin", b(true)),
-                ("rolreplication", b(true)),
-                ("rolbypassrls", b(true)),
-                ("rolconnlimit", i4(-1)),
-            ]);
-            push(vec![("oid", o(ROLE_DATABASE_OWNER)), ("rolname", t("pg_database_owner")), ("rolinherit", b(true)), ("rolconnlimit", i4(-1))]);
-            if def.name == "pg_roles" {
-                let n = out.len();
-                out[n - 2][8] = t("********");
-            }
-        }
-        (PC, "pg_user") => {
-            push(vec![
-                ("usename", t(&user)),
-                ("usesysid", o(ROLE_OID)),
-                ("usecreatedb", b(true)),
-                ("usesuper", b(true)),
-                ("userepl", b(true)),
-                ("usebypassrls", b(true)),
-                ("passwd", t("********")),
             ]);
         }
         (PC, "pg_tablespace") => {
@@ -2421,6 +2410,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         // rules, extensions, ...
         _ => {}
     }
+    crate::aclcat::finish(def, cat, sess, &mut out);
     out
 }
 
@@ -2436,7 +2426,7 @@ fn info_column(db: &str, schema: &str, table: &str, pos: usize, name: &str, ty: 
         DataType::Char(_) => ("character".to_string(), "bpchar".to_string()),
         DataType::Name => ("name".to_string(), "name".to_string()),
         DataType::QChar => ("\"char\"".to_string(), "char".to_string()),
-        DataType::Reg(_) | DataType::Oid | DataType::Int2Vector | DataType::OidVector | DataType::NodeTree => (ty.typname().to_string(), ty.typname().to_string()),
+        DataType::Reg(_) | DataType::Oid | DataType::Int2Vector | DataType::OidVector | DataType::NodeTree | DataType::AclItem => (ty.typname().to_string(), ty.typname().to_string()),
         other => {
             let n = other.name();
             let n = n.split('(').next().unwrap().to_string();
@@ -2557,8 +2547,12 @@ pub enum CatFunc {
     RelationIsPublishable,
     /// functions that return NULL for every object this server has
     AlwaysNull,
-    /// has_*_privilege: the only role is a superuser
-    AlwaysTrue,
+    /// has_*_privilege()
+    HasPrivilege(crate::aclcat::Asks),
+    /// pg_has_role(): is the user (if given) and the role a name?
+    HasRole(Option<bool>, bool),
+    MakeAclItem,
+    AclContains,
     /// pg_is_in_recovery(): never a standby
     AlwaysFalse,
     /// acldefault(objtype, owner)
@@ -2625,11 +2619,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
     Ok(match f {
         F::GetUserById => {
             let o = oid_arg(0);
-            t(match o {
-                ROLE_OID => sess.user.clone(),
-                ROLE_DATABASE_OWNER => "pg_database_owner".into(),
-                _ => format!("unknown (OID={o})"),
-            })
+            t(cat.sec.role(o).map_or_else(|| format!("unknown (OID={o})"), |r| r.name.clone()))
         }
         F::RelationIsUpdatable => i4(crate::rewrite::updatable_events(cat, sess, oid_arg(0), args.get(1) == Some(&Datum::Bool(true)), None) as i64),
         F::ColumnIsUpdatable => b(crate::rewrite::column_is_updatable(cat, sess, oid_arg(0), args[1].as_i64().unwrap_or(0), args.get(2) == Some(&Datum::Bool(true)))),
@@ -2794,12 +2784,22 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                 None => Datum::Null,
             }
         }
-        F::NextVal => Datum::Int8(crate::sequence::nextval(sess, crate::sequence::by_oid(cat, oid_arg(0))?)?),
-        F::CurrVal => Datum::Int8(crate::sequence::currval(sess, crate::sequence::by_oid(cat, oid_arg(0))?)?),
+        F::NextVal => {
+            let s = crate::sequence::by_oid(cat, oid_arg(0))?;
+            crate::sequence::allowed(cat, sess, s, crate::acl::USAGE | crate::acl::UPDATE)?;
+            Datum::Int8(crate::sequence::nextval(sess, s)?)
+        }
+        F::CurrVal => {
+            let s = crate::sequence::by_oid(cat, oid_arg(0))?;
+            crate::sequence::allowed(cat, sess, s, crate::acl::USAGE | crate::acl::SELECT)?;
+            Datum::Int8(crate::sequence::currval(sess, s)?)
+        }
         F::SetVal => {
             let v = args[1].as_i64().unwrap_or(0);
             let called = args.get(2).map_or(true, |d| *d == Datum::Bool(true));
-            Datum::Int8(crate::sequence::setval(sess, crate::sequence::by_oid(cat, oid_arg(0))?, v, called)?)
+            let s = crate::sequence::by_oid(cat, oid_arg(0))?;
+            crate::sequence::allowed(cat, sess, s, crate::acl::UPDATE)?;
+            Datum::Int8(crate::sequence::setval(sess, s, v, called)?)
         }
         F::LastVal => Datum::Int8(crate::sequence::lastval(sess, cat)?),
         F::EncodingToChar => t(match args[0].as_i64() {
@@ -2812,45 +2812,22 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             let o = oid_arg(0);
             b(cat.tables.values().any(|tb| tb.oid == o))
         }
-        F::AlwaysTrue => b(true),
+        F::HasPrivilege(a) => crate::aclcat::has_privilege(cat, sess, a, &args)?,
+        F::HasRole(u, r) => crate::aclcat::has_role(cat, sess, (u, r), &args)?,
+        F::MakeAclItem => crate::aclcat::make_item(&cat.sec, &args)?,
+        F::AclContains => crate::aclcat::contains(&cat.sec, &args)?,
         F::AlwaysFalse => b(false),
         F::ExportSnapshot => match sess.txn_snapshot {
             Some((oxid, csn)) => t(format!("{csn:016X}-{oxid:X}")),
             None => return pg_err!(code::OBJECT_NOT_IN_PREREQUISITE_STATE, "cannot export a snapshot here"),
         },
         F::AclDefault => {
-            let owner = match oid_arg(1) {
-                ROLE_OID => sess.user.clone(),
-                ROLE_DATABASE_OWNER => "pg_database_owner".into(),
-                o => o.to_string(),
-            };
-            let kind = args[0].to_text().unwrap_or_default();
-            // acldefault() (acl.c): PUBLIC's and the owner's privileges
-            let (public, own) = match kind.as_str() {
-                "r" => ("", "arwdDxtm"),
-                "s" => ("", "rwU"),
-                "f" => ("X", "X"),
-                "l" => ("U", "U"),
-                "L" => ("", "rw"),
-                "n" => ("", "UC"),
-                "T" => ("U", "U"),
-                "F" | "S" => ("", "U"),
-                "d" => ("Tc", "CTc"),
-                "p" => ("", "sA"),
-                _ => ("", ""),
-            };
-            let mut items = Vec::new();
-            if !public.is_empty() {
-                items.push(t(format!("={public}/{owner}")));
-            }
-            if !own.is_empty() {
-                items.push(t(format!("{owner}={own}/{owner}")));
-            }
-            ArrayVal::new(items, &DataType::Text)
+            crate::aclcat::default_list(&cat.sec, &args[0].to_text().unwrap_or_default(), oid_arg(1))?
         }
         F::ToReg(k) => {
             let s = args[0].to_text().unwrap_or_default();
             match reg_in(cat, sess, k, &s) {
+                Ok(0) if s.trim() == "-" => Datum::Reg(0, None),
                 Ok(o) if reg_name(cat, sess, k, o).is_some() => reg_fill(cat, sess, k, Datum::Reg(o, None)),
                 _ => Datum::Null,
             }
@@ -2963,7 +2940,10 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             let Some(name) = args[0].to_text() else {
                 return pg_err!("22004", "SET requires parameter name");
             };
-            let value = args[1].to_text().unwrap_or_else(|| "default".into());
+            let mut value = args[1].to_text().unwrap_or_else(|| "default".into());
+            if crate::roles::is_identity(&name) {
+                value = crate::roles::check_identity(cat, sess, &name, &value)?;
+            }
             sess.set_config.lock().unwrap_or_else(|e| e.into_inner()).push((name, value.clone(), args.get(2) == Some(&Datum::Bool(true))));
             t(value)
         }
@@ -3011,10 +2991,11 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             if timeout < 0 {
                 return pg_err!("22003", "\"timeout\" must not be negative");
             }
-            let Some(i) = crate::interrupt::backend(pid) else {
+            let Some((i, role)) = crate::interrupt::backend(pid) else {
                 warn(format!("PID {pid} is not a PostgreSQL backend process"));
                 return Ok(b(false));
             };
+            crate::aclcat::may_signal(cat, sess, role, terminate)?;
             if !terminate {
                 i.cancel();
             } else {
@@ -3090,6 +3071,8 @@ pub enum Srf {
     PgGetSequenceData,
     /// pg_options_to_table(text[]): (option_name, option_value)
     PgOptionsToTable,
+    /// aclexplode(aclitem[])
+    AclExplode,
     /// pg_input_error_info(text, type)
     InputErrorInfo,
     /// json_array_elements(), jsonb_each(), json_to_record(), ...
@@ -3122,7 +3105,7 @@ impl Srf {
     /// Does each result row spread into columns?
     pub fn returns_record(self) -> bool {
         use crate::adt::json::JsonSrf as J;
-        matches!(self, Srf::PgGetSequenceData | Srf::PgOptionsToTable | Srf::InputErrorInfo | Srf::Json(J::Each { .. } | J::Record { .. }))
+        matches!(self, Srf::PgGetSequenceData | Srf::PgOptionsToTable | Srf::AclExplode | Srf::InputErrorInfo | Srf::Json(J::Each { .. } | J::Record { .. }))
     }
 }
 
@@ -3137,6 +3120,7 @@ pub fn srf_columns(f: Srf) -> Option<Vec<(&'static str, DataType)>> {
     match f {
         Srf::PgGetSequenceData => Some(vec![("last_value", DataType::Int8), ("is_called", DataType::Bool)]),
         Srf::InputErrorInfo => Some(["message", "detail", "hint", "sql_error_code"].map(|n| (n, DataType::Text)).to_vec()),
+        Srf::AclExplode => Some(vec![("grantor", DataType::Oid), ("grantee", DataType::Oid), ("privilege_type", DataType::Text), ("is_grantable", DataType::Bool)]),
         Srf::PgOptionsToTable => Some(vec![("option_name", DataType::Text), ("option_value", DataType::Text)]),
         _ => None,
     }
@@ -3164,6 +3148,11 @@ pub fn srf_rows(f: Srf, args: &[Datum], ty: &DataType, ctx: &ExecCtx) -> PgResul
                 None => vec![Datum::Null; 4],
             };
             out.push(crate::types::RecordVal::datum(vals, srf_desc(f)));
+        }
+        Srf::AclExplode => {
+            for v in crate::aclcat::explode(&ctx.catalog.sec, &args[0])? {
+                out.push(crate::types::RecordVal::datum(v, srf_desc(f)));
+            }
         }
         Srf::PgOptionsToTable => {
             if let Datum::Array(a) = &args[0] {

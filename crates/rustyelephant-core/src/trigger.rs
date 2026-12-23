@@ -247,7 +247,9 @@ fn bind_condition(cat: &Catalog, info: &SessionInfo, rel: &crate::rewrite::Targe
     let mut b = Binder::plain(cat, info);
     b.push_old_new(rel);
     b.set_expr_kind("trigger WHEN conditions");
-    b.bind_bool(e, "WHEN")
+    let e = b.bind_bool(e, "WHEN")?;
+    b.check_calls()?;
+    Ok(e)
 }
 
 fn invalid(m: &str) -> PgError {

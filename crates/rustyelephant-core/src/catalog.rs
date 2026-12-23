@@ -190,6 +190,8 @@ pub struct View {
     /// the query as stored (and as written, unless rewritten by a rename)
     pub query_sql: String,
     pub check_option: Option<String>,
+    /// security_invoker, as written
+    pub invoker: Option<String>,
     /// ALTER VIEW ... ALTER COLUMN ... SET DEFAULT
     pub defaults: BTreeMap<String, ast::Expr>,
     /// the view as a table, if it has INSTEAD OF triggers
@@ -205,6 +207,15 @@ pub enum CommentTarget {
     Column(String),
     Constraint(String),
     Index(String),
+}
+
+impl View {
+    /// The role whose privileges count for what its query reads. None: that
+    /// of who reads it
+    pub fn reads_as(&self, sec: &crate::acl::Security) -> Option<u32> {
+        let invoker = self.invoker.as_ref().and_then(|v| crate::roles::parse_bool(v)) == Some(true);
+        (!invoker).then(|| sec.owner(crate::acl::CLASS_REL, self.oid))
+    }
 }
 
 impl Table {
@@ -266,6 +277,8 @@ pub struct Catalog {
     /// sequences, standalone and owned by columns
     pub sequences: BTreeMap<String, Sequence>,
     pub schemas: std::sync::Arc<BTreeMap<String, crate::names::Schema>>,
+    /// roles, owners and privileges
+    pub sec: std::sync::Arc<crate::acl::Security>,
     /// the names that several schemas have, and which (see names.rs)
     pub twins: std::sync::Arc<BTreeMap<String, Vec<String>>>,
     pub views: BTreeMap<String, View>,
@@ -318,7 +331,7 @@ impl Catalog {
     }
 
     pub fn new() -> Self {
-        Catalog { tables: BTreeMap::new(), broken: BTreeMap::new(), sequences: BTreeMap::new(), schemas: public_only(), twins: Default::default(), views: BTreeMap::new(), types: Default::default(), functions: BTreeMap::new(), triggers: BTreeMap::new(), keys_off: BTreeMap::new() }
+        Catalog { tables: BTreeMap::new(), broken: BTreeMap::new(), sequences: BTreeMap::new(), schemas: public_only(), twins: Default::default(), views: BTreeMap::new(), sec: Default::default(), types: Default::default(), functions: BTreeMap::new(), triggers: BTreeMap::new(), keys_off: BTreeMap::new() }
     }
 
     /// The table a scan of the plan reads (see [`KEYED`])

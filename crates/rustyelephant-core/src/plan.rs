@@ -108,6 +108,7 @@ pub enum ScalarFunc {
     Pi,
     Version,
     CurrentUser,
+    SessionUser,
     CurrentDatabase,
     CurrentSchema,
     PgTypeof,

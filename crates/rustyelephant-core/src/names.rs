@@ -200,6 +200,8 @@ impl Path {
 pub struct Current {
     setting: String,
     user: String,
+    role: u32,
+    sec: Arc<crate::acl::Security>,
     schemas: Arc<BTreeMap<String, Schema>>,
     twins: Arc<BTreeMap<String, Vec<String>>>,
     path: Arc<Path>,
@@ -265,7 +267,10 @@ pub fn split_identifiers(s: &str) -> Option<Vec<String>> {
     }
 }
 
-fn compute(setting: &str, user: &str, schemas: &BTreeMap<String, Schema>, temp: &str) -> Path {
+fn compute(setting: &str, sess: &SessionInfo, cat: &Catalog, temp: &str) -> Path {
+    let (user, schemas) = (&sess.user, &cat.schemas);
+    // (one that the role cannot use is not searched)
+    let usable = |n: &str| schemas.get(n).is_none_or(|s| cat.sec.schema_allows(n, s.oid, sess.me.role, crate::acl::USAGE));
     let mut p = Path { schemas: vec![], system: 0, explicit_system: false, temp: temp.to_string(), temp_there: schemas.contains_key(temp), temp_listed: false };
     for n in split_identifiers(setting).unwrap_or_default() {
         let n = if n == "$user" { user.to_string() } else { n };
@@ -279,7 +284,7 @@ fn compute(setting: &str, user: &str, schemas: &BTreeMap<String, Schema>, temp: 
                 p.schemas.push(temp.to_string());
                 p.temp_listed = true;
             }
-        } else if (schemas.contains_key(&n) || n == "information_schema" || n == "pg_toast") && !p.schemas.contains(&n) {
+        } else if (schemas.contains_key(&n) || n == "information_schema" || n == "pg_toast") && !p.schemas.contains(&n) && usable(&n) {
             p.schemas.push(n);
         }
     }
@@ -294,17 +299,19 @@ pub fn enter(cat: &Catalog, sess: &SessionInfo) -> Arc<Path> {
         if let Some(c) = c
             && c.setting == setting
             && c.user == sess.user
+            && c.role == sess.me.role
+            && Arc::ptr_eq(&c.sec, &cat.sec)
             && c.path.temp == sess.temp.schema
             && Arc::ptr_eq(&c.schemas, &cat.schemas)
         {
             let path = c.path.clone();
             if !Arc::ptr_eq(&c.twins, &cat.twins) {
-                *c = Rc::new(Current { setting: setting.into(), user: sess.user.clone(), schemas: cat.schemas.clone(), twins: cat.twins.clone(), path: path.clone() });
+                *c = Rc::new(Current { setting: setting.into(), user: sess.user.clone(), role: sess.me.role, sec: cat.sec.clone(), schemas: cat.schemas.clone(), twins: cat.twins.clone(), path: path.clone() });
             }
             return path;
         }
-        let path = Arc::new(compute(setting, &sess.user, &cat.schemas, &sess.temp.schema));
-        *c = Some(Rc::new(Current { setting: setting.into(), user: sess.user.clone(), schemas: cat.schemas.clone(), twins: cat.twins.clone(), path: path.clone() }));
+        let path = Arc::new(compute(setting, sess, cat, &sess.temp.schema));
+        *c = Some(Rc::new(Current { setting: setting.into(), user: sess.user.clone(), role: sess.me.role, sec: cat.sec.clone(), schemas: cat.schemas.clone(), twins: cat.twins.clone(), path: path.clone() }));
         path
     })
 }

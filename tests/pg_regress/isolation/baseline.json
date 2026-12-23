@@ -49,7 +49,7 @@
  "eval-plan-qual-trigger": {"file": "fail", "pass": 0, "order": 0, "fail": 39, "lost": 0, "total": 39},
  "eval-plan-qual-partition-prune": {"file": "fail", "pass": 0, "order": 0, "fail": 2, "lost": 0, "total": 2},
  "inplace-inval": {"file": "pass", "pass": 2, "order": 0, "fail": 0, "lost": 0, "total": 2},
- "intra-grant-inplace": {"file": "fail", "pass": 3, "order": 0, "fail": 7, "lost": 0, "total": 10},
+ "intra-grant-inplace": {"file": "fail", "died": "timeout", "pass": 4, "order": 0, "fail": 6, "lost": 0, "total": 10},
  "intra-grant-inplace-db": {"file": "fail", "pass": 0, "order": 0, "fail": 1, "lost": 0, "total": 1},
  "lock-update-delete": {"file": "pass", "pass": 12, "order": 0, "fail": 0, "lost": 0, "total": 12},
  "lock-update-traversal": {"file": "fail", "pass": 0, "order": 0, "fail": 3, "lost": 0, "total": 3},
@@ -110,7 +110,7 @@
  "vacuum-no-cleanup-lock": {"file": "fail", "pass": 0, "order": 0, "fail": 5, "lost": 0, "total": 5},
  "timeouts": {"file": "pass", "pass": 8, "order": 0, "fail": 0, "lost": 0, "total": 8},
  "vacuum-concurrent-drop": {"file": "fail", "pass": 0, "order": 0, "fail": 6, "lost": 0, "total": 6},
- "vacuum-conflict": {"file": "fail", "pass": 0, "order": 0, "fail": 16, "lost": 0, "total": 16},
+ "vacuum-conflict": {"file": "fail", "pass": 12, "order": 0, "fail": 4, "lost": 0, "total": 16},
  "vacuum-skip-locked": {"file": "fail", "pass": 0, "order": 0, "fail": 16, "lost": 0, "total": 16},
  "stats": {"file": "fail", "pass": 0, "order": 0, "fail": 56, "lost": 0, "total": 56},
  "horizons": {"file": "fail", "pass": 0, "order": 0, "fail": 5, "lost": 0, "total": 5},
@@ -127,7 +127,7 @@
  "cluster-conflict": {"file": "fail", "pass": 0, "order": 0, "fail": 2, "lost": 0, "total": 2},
  "cluster-conflict-partition": {"file": "fail", "pass": 0, "order": 0, "fail": 4, "lost": 0, "total": 4},
  "cluster-toast-value-reuse": {"file": "fail", "pass": 0, "order": 0, "fail": 1, "lost": 0, "total": 1},
- "truncate-conflict": {"file": "fail", "pass": 0, "order": 0, "fail": 8, "lost": 0, "total": 8},
+ "truncate-conflict": {"file": "fail", "pass": 6, "order": 0, "fail": 2, "lost": 0, "total": 8},
  "serializable-parallel": {"file": "fail", "died": "timeout", "pass": 1, "order": 0, "fail": 1, "lost": 0, "total": 2},
  "serializable-parallel-2": {"file": "fail", "pass": 0, "order": 0, "fail": 1, "lost": 0, "total": 1},
  "serializable-parallel-3": {"file": "fail", "pass": 0, "order": 0, "fail": 1, "lost": 0, "total": 1},
@@ -137,5 +137,5 @@
  "tablespace-dependency-locking": {"file": "fail", "pass": 0, "order": 0, "fail": 6, "lost": 0, "total": 6},
  "pub-concurrent-drop": {"file": "fail", "pass": 0, "order": 0, "fail": 1, "lost": 0, "total": 1},
  "type-ddl-locking": {"file": "fail", "pass": 0, "order": 0, "fail": 11, "lost": 0, "total": 11},
- "drop-owned-grant": {"file": "fail", "pass": 0, "order": 0, "fail": 1, "lost": 0, "total": 1}
+ "drop-owned-grant": {"file": "pass", "pass": 1, "order": 0, "fail": 0, "lost": 0, "total": 1}
 }

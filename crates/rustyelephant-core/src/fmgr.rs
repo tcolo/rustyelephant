@@ -399,7 +399,7 @@ static TABLE: &[(&str, ScalarFunc, ArgMode)] = &[
     // misc.c, name.c, version.c
     ("pgsql_version", F::Version, Declared),
     ("current_user", F::CurrentUser, Declared),
-    ("session_user", F::CurrentUser, Declared),
+    ("session_user", F::SessionUser, Declared),
     ("current_database", F::CurrentDatabase, Declared),
     ("current_schema", F::CurrentSchema, Declared),
 ];
@@ -462,6 +462,8 @@ static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
     ("current_schemas", C::CurrentSchemas, Declared),
     ("pg_is_in_recovery", C::AlwaysFalse, Declared),
     ("acldefault_sql", C::AclDefault, Declared),
+    ("makeaclitem", C::MakeAclItem, Declared),
+    ("aclcontains", C::AclContains, Declared),
     ("pg_export_snapshot", C::ExportSnapshot, Declared),
     // no tablespaces besides the built-in ones
     ("pg_tablespace_location", C::AlwaysNull, Declared),
@@ -530,10 +532,12 @@ pub fn lookup(prosrc: &str) -> Option<Builtin> {
     if let Some((_, func, args)) = CAT_TABLE.iter().find(|(s, _, _)| *s == prosrc) {
         return Some(Builtin { func: Impl::Cat(*func), args: *args });
     }
-    // acl.c: has_*_privilege_* and pg_has_role_*; there are no privileges
-    // to check (every session is a superuser)
-    if (prosrc.starts_with("has_") && prosrc.contains("_privilege")) || prosrc.starts_with("pg_has_role_") {
-        return Some(Builtin { func: Impl::Cat(C::AlwaysTrue), args: ArgMode::Declared });
+    // acl.c: has_*_privilege_* and pg_has_role_*
+    if let Some(a) = crate::aclcat::asks(prosrc) {
+        return Some(Builtin { func: Impl::Cat(C::HasPrivilege(a)), args: ArgMode::Declared });
+    }
+    if let Some((u, r)) = crate::aclcat::has_role_args(prosrc) {
+        return Some(Builtin { func: Impl::Cat(C::HasRole(u, r)), args: ArgMode::Declared });
     }
     None
 }

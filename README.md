@@ -30,8 +30,11 @@ psql -h 127.0.0.1 -p 5432 -U postgres
 ```
 
 Options: `-D DATADIR` (default `./data`), `--in-memory`, `--checkpoint-timeout SECS`
-(default 60) and `--max-pages N` (the in-memory page budget). Authentication is
-`trust`. Ctrl-C writes a checkpoint before exiting. A `kill -9` is safe too: the
+(default 60), `--max-pages N` (the in-memory page budget), `-U NAME` (the name of
+the first superuser, `postgres` unless given) and `-d NAME` (the name of the
+database). Until there is a `pg_hba.conf` in the data directory, clients are
+trusted to be the role they say they are (see [Logging in](#logging-in)).
+Ctrl-C writes a checkpoint before exiting. A `kill -9` is safe too: the
 WAL is replayed on startup.
 
 ## Storage engine (OrioleDB design)
@@ -71,13 +74,14 @@ Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
 | `rustyelephant-core::exec` | `executor/nodeAgg.c`, `nodeNestloop.c`, `nodeSort.c`, `execExprInterp.c` … |
 | `rustyelephant-core::types`, `numeric`, `funcs` | `utils/adt/*` (int, float, varlena, bool, numeric.c) |
 | `rustyelephant-core::pgtype`, `typecmds`, `domains`, `adt::rowtypes` | `utils/cache/typcache.c`, `commands/typecmds.c`, `catalog/pg_enum.c`, `utils/adt/enum.c`, `domains.c`, `rowtypes.c` |
+| `rustyelephant-core::acl`, `roles`, `aclcat`, `scram` | `catalog/aclchk.c`, `utils/adt/acl.c`, `commands/user.c`, `catalog/pg_shdepend.c`, `common/scram-common.c`, `libpq/auth-scram.c`, `libpq/crypt.c` |
 | `rustyelephant-core::pgcat` | built-in catalog contents generated from PostgreSQL 19.0's `src/include/catalog/*.dat` (`tools/gen_catalog.py`), and ports of the code that consults them: `pgcat::parse_coerce` ← `parser/parse_coerce.c`, `pgcat::parse_oper` ← `parser/parse_oper.c`, `pgcat::parse_func` ← `parser/parse_func.c`, `pgcat::namespace` ← `catalog/namespace.c` |
 | `rustyelephant-core::catalog` | system catalog metadata (stored in the catalog tree) |
 | `rustyelephant-core::syscat` | `pg_catalog` / `information_schema` relations, `utils/adt/regproc.c`, `format_type.c`, `arrayfuncs.c` |
 | `rustyelephant-core::nodes`, `parse_expr`, `ruleutils` | `nodes/primnodes.h`, `parser/parse_expr.c` and the node builders of `parse_coerce.c`, `utils/adt/ruleutils.c` |
 | `rustyelephant-core::storage` | OrioleDB `src/btree`, `src/transam` (undo, CSN), `src/recovery` (WAL), `src/checkpoint` |
 | `rustyelephant-core::engine` | `tcop/postgres.c`, `tcop/utility.c`, `nodeModifyTable.c`, `access/transam/xact.c` |
-| `rustyelephant-server` | `libpq` backend protocol, via [pgwire](https://github.com/sunng87/pgwire) (MIT/Apache-2.0) |
+| `rustyelephant-server` | `libpq` backend protocol (`hba.rs`: `libpq/hba.c` and `auth.c`), via [pgwire](https://github.com/sunng87/pgwire) (MIT/Apache-2.0) |
 
 The design is idiomatic Rust rather than a line-by-line translation.
 `Result` takes the place of `ereport`/`longjmp`, and owned values take the
@@ -226,7 +230,6 @@ Differences and limits:
 - **`SETOF` functions** in the select list must be the whole expression. In FROM they are always run as functions; PostgreSQL inlines simple ones, which shows in EXPLAIN.
 - **`BEGIN ATOMIC`** bodies are shown and dumped as written where they change data, not deparsed. Such a dump needs `search_path` to contain `public`.
 - **`SET name TO value`** of a function changes what `current_setting()` gives in it, and the planner's settings, but not the time zone or the date and number formats.
-- **`SECURITY DEFINER`** is stored, and has no effect: there is one role.
 - **READ COMMITTED:** all statements of a function use the snapshot of the statement that calls it. When a row in the way turns out to be newer than that, an `EXCEPTION` block does not catch the unique violation: the calling statement runs again with a new snapshot.
 - `pg_proc` lists your functions, not the built-in ones.
 
@@ -290,9 +293,41 @@ Different from PostgreSQL:
 - **Memory:** each locked row takes some memory until the transaction ends.
 - **`WHERE CURRENT OF`** does not exist yet.
 
+## Roles and permissions
+
+- **Roles:** `CREATE / ALTER / DROP ROLE` (`USER`, `GROUP`) with every attribute, `RENAME`, `COMMENT ON ROLE`, and the settings of `ALTER ROLE ... [IN DATABASE ...] SET` and `ALTER DATABASE ... SET`, which a session gets when it starts. PostgreSQL's predefined roles (`pg_read_all_data`, `pg_monitor`, `pg_signal_backend`, ...) are there and work.
+- **Membership:** `GRANT role TO role` with `ADMIN`, `INHERIT` and `SET` options and `GRANTED BY`, and `REVOKE` with `CASCADE`. `SET ROLE` and `SET SESSION AUTHORIZATION`, also `LOCAL`, follow transactions and savepoints.
+- **`GRANT` and `REVOKE`** on tables, columns, views, sequences, functions, procedures, schemas, types, domains, languages and the database, `ON ALL ... IN SCHEMA`, `WITH GRANT OPTION`, and `ALTER DEFAULT PRIVILEGES`.
+- **Owners:** what a role creates belongs to it; `OWNER TO`, `REASSIGN OWNED`, `DROP OWNED`. `DROP ROLE` names what still depends on the role.
+- **Checks** are PostgreSQL's: every query, also inside functions, cursors, `COPY`, `EXPLAIN` and `MERGE`, down to single columns. Views read with their owner's privileges, or with `security_invoker` those of who asks. `SECURITY DEFINER` functions run as their owner, foreign keys' actions as the owner of the table. Schemas that a role may not use are not searched, and constraint errors do not show values that the role may not read.
+- **To look at them:** psql's `\du`, `\dp`, `\ddp`, `\drg` and `\drds`, `pg_roles`, `pg_auth_members`, `pg_shdepend`, `pg_default_acl` and the `...acl` columns, the `has_..._privilege()` functions, `pg_has_role()`, `aclexplode()`, and the information schema's privilege views, which show each role what PostgreSQL would.
+- **Dumps:** owners and privileges are in `pg_dump`'s output, and `pg_dumpall --roles-only` dumps and restores the roles with their passwords.
+
+### Logging in
+
+Without a `pg_hba.conf`, any existing role with `LOGIN` can connect without a password. To ask for passwords, put a file with that name into the data directory; it is read for every connection, so changes take effect at once:
+
+```
+# TYPE  DATABASE  USER      ADDRESS       METHOD
+host    all       postgres  127.0.0.1/32  trust
+host    all       +staff    10.0.0.0/8    scram-sha-256
+host    all       all       all           reject
+```
+
+The first line that fits decides. The methods are `trust`, `reject`, `scram-sha-256`, `md5` and `password`. A connection that no line fits is refused, and so are all of them while the file has an error. Passwords (`CREATE ROLE ... PASSWORD '...'`) are stored as SCRAM-SHA-256 secrets, or as MD5 hashes with `password_encryption = 'md5'`; hashed ones from another server are taken as they are.
+
+Different from PostgreSQL, or not yet:
+
+- **There is no TLS.** Passwords are safe on the wire with `scram-sha-256`, but queries and results are readable, and so is everything with the method `password`. Use a tunnel or a private network.
+- **`pg_hba.conf`:** no host names, regular expressions, included files, `samenet`, or other methods (`peer`, `cert`, `ldap`, ...).
+- **Row level security** is not there; `BYPASSRLS` is only stored.
+- **Before this version** any user name could connect. Now the role has to exist: create it, or start a new data directory with `-U NAME`.
+- **`security_barrier` views**, privileges on large objects and parameters, and `GRANT` on foreign servers are not there. Everybody can change any setting: the few that need a superuser in PostgreSQL do nothing here.
+- **Triggers that a foreign key's action fires** run as the current role, not as the table's owner.
+
 ## Schemas
 
-- **`CREATE SCHEMA [IF NOT EXISTS] name [AUTHORIZATION role] [elements]`**, with tables, views, indexes, sequences and triggers in one statement; foreign keys among them may point forwards. `ALTER SCHEMA ... RENAME TO / OWNER TO`, `COMMENT ON SCHEMA`, and `DROP SCHEMA ... [CASCADE]`, which names what depends on it as PostgreSQL does. `public` is a schema like others and can be dropped.
+- **`CREATE SCHEMA [IF NOT EXISTS] name [AUTHORIZATION role] [elements]`**, with tables, views, indexes, sequences, triggers and `GRANT`s in one statement; foreign keys among them may point forwards. `ALTER SCHEMA ... RENAME TO / OWNER TO`, `COMMENT ON SCHEMA`, and `DROP SCHEMA ... [CASCADE]`, which names what depends on it as PostgreSQL does. `public` is a schema like others and can be dropped.
 - **Qualified names** wherever PostgreSQL takes them: `schema.table`, `schema.table.column`, `schema.table.*`, functions, sequences in `nextval('s.q')`, `regclass` and `regproc` values, `%TYPE` and `%ROWTYPE`. Tables of the same name in two schemas can be joined without aliases.
 - **`search_path`:** the effective path has the schemas that exist, with `"$user"` and `pg_catalog` at any place. It decides what a bare name means and where something new goes. Prepared statements, cached function plans, `SET LOCAL` and functions with `SET search_path` follow it. Names that are not on the path are printed with their schema.
 - **Moving and renaming:** `ALTER TABLE / VIEW / SEQUENCE / FUNCTION ... SET SCHEMA`; owned sequences and indexes go along. Views, defaults, CHECK constraints, foreign keys and `BEGIN ATOMIC` bodies follow new names of tables, views, functions and schemas.
@@ -301,7 +336,7 @@ Different from PostgreSQL:
 Different from PostgreSQL:
 
 - **How it is stored:** definitions are SQL text, not trees with object ids. When something is created, the names in it are written with their schemas, and a rename rewrites the texts that mention it.
-- **Not yet:** `GRANT` as a schema element, and renaming one of several functions of one name while a view or default uses one of them.
+- **Not yet:** renaming one of several functions of one name while a view or default uses one of them.
 
 ## Temporary tables
 
@@ -375,7 +410,7 @@ How it works:
 
 Savepoints use the storage engine's undo marks (the same ones statement-level rollback uses). `ROLLBACK TO` undoes row changes and DDL: created tables, dropped indexes, ALTERs. SQLAlchemy needs savepoints to connect with psycopg, and its inspector and ORM now work.
 
-`ALTER TABLE ... OWNER TO` accepts the session's user (the only role). Not yet: `SET (...)` / `ATTACH`, and undoing `SET` on rollback.
+Not yet: `SET (...)` / `ATTACH`.
 
 ## Query planning
 
@@ -465,7 +500,7 @@ psql's describe commands (`\d`, `\d table`, `\d index`, `\d sequence`, `\dt`,
 `\di`, `\ds`, `\dn`, `\du`, with patterns) print the same output as
 PostgreSQL 19. Drivers and ORMs can introspect the database the same way.
 
-- **Catalog relations:** about 45 relations and views under `pg_catalog`, with PostgreSQL 19's column names, types and oids (the column lists were taken from a PostgreSQL 19 server's `pg_attribute`; `xid`, `aclitem[]`, `anyarray` and information_schema's domains map to the nearest types rustyelephant has). They include pg_class, pg_attribute, pg_type, pg_namespace, pg_index, pg_constraint, pg_attrdef, pg_am, pg_collation, pg_database, pg_roles, pg_depend, pg_sequence, pg_tables, pg_indexes and pg_sequences. `information_schema` has `tables`, `columns`, `schemata`, `table_constraints`, `key_column_usage`, `sequences` and `views`.
+- **Catalog relations:** about 45 relations and views under `pg_catalog`, with PostgreSQL 19's column names, types and oids (the column lists were taken from a PostgreSQL 19 server's `pg_attribute`; `xid`, `anyarray` and information_schema's domains map to the nearest types rustyelephant has). They include pg_class, pg_attribute, pg_type, pg_namespace, pg_index, pg_constraint, pg_attrdef, pg_am, pg_collation, pg_database, pg_roles, pg_depend, pg_sequence, pg_tables, pg_indexes and pg_sequences. `information_schema` has `tables`, `columns`, `schemata`, `table_constraints`, `key_column_usage`, `sequences` and `views`.
 - **How they're built:** rustyelephant stores only the CREATE statements, in catalog tree 1. These relations are computed from that catalog under the statement's snapshot. Objects the engine keeps implicitly get derived oids: the primary-key index (the table tree itself), constraints and column defaults. Sequences have oids of their own. Relations with nothing to show (policies, publications, inheritance, triggers) are present and empty.
 - **Name resolution:** `pg_catalog` is searched first unless `search_path` puts it elsewhere, as in PostgreSQL.
 - **Types:**
@@ -496,7 +531,9 @@ What it takes:
 - **search_path:** with a schema off the path (pg_dump sets it empty), `pg_get_expr` and `pg_get_constraintdef` qualify relation names as PostgreSQL does (`nextval('public.s'::regclass)`, `REFERENCES public.t(id)`). Name lookup itself still finds `public` objects either way.
 - **COMMENT ON** `TABLE`, `COLUMN`, `INDEX`, `SEQUENCE`, `CONSTRAINT ... ON` and `SCHEMA`, with PostgreSQL's errors; NULL or `''` removes a comment. Comments are kept with the objects' definitions, so they follow renames and go with drops, and they show in `pg_description`, `obj_description()`, `col_description()` and psql's `\d+` and `\dn+`. The public schema keeps its default comment ("standard public schema") until it is changed.
 
-Not yet: restoring `pg_dumpall` output (`CREATE ROLE`, `CREATE DATABASE`), and other object kinds a dump can contain (extensions, range types, ...).
+Roles restore from `pg_dumpall --roles-only`; the same script checks that they dump as PostgreSQL's do.
+
+Not yet: `CREATE DATABASE`, which a full `pg_dumpall` has, and other object kinds a dump can contain (extensions, range types, ...).
 
 ## Testing
 
@@ -513,6 +550,7 @@ python3 tests/driver/modifying_with_check.py 5433 5440   # INSERT, UPDATE and DE
 python3 tests/driver/read_committed_check.py 5433 5440   # READ COMMITTED blocks under concurrency, stress runs included
 python3 tests/driver/upsert_check.py 5433 5440    # ON CONFLICT under concurrency, and a stress run
 python3 tests/driver/fk_race_check.py 5433 5440   # foreign keys under concurrency, and a stress run
+python3 tests/driver/role_check.py target/release/rustyelephant-server   # logging in with passwords, pg_hba.conf, GRANTs at the same time, kill -9
 python3 tests/driver/cancel_check.py 5440         # cancel requests and clients that go away
 python3 tests/driver/memory_check.py target/release/rustyelephant-server  # memory limits; starts its own server
 python3 tests/driver/ddl_race_check.py 5440       # concurrent DDL on the same tables
@@ -558,7 +596,7 @@ order ordered aggregates impose; `ruleutils.sql` covers how pg_get_expr, informa
 queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their
-errors; `functions.sql`, `function_catalog.sql` and `function_effects.sql` cover functions and procedures: calls and errors, the catalogs and dependencies, what they change and see; `schemas.sql` and `schema_objects.sql` cover schemas, the search path, and renaming and moving what is in them; `types_basic.sql`, `types_domain.sql` and `types_row.sql` cover enums, domains and composite types: their errors, dependencies and changes, rows of tables as values, and all of them in functions, views, json and COPY; `plpgsql.sql` and `plpgsql_control.sql` (PostgreSQL's own file) cover PL/pgSQL; `function_visibility.sql` covers what a function sees of the functions it calls; `array_input.sql` covers array literals and their errors; `returning_old_new.sql` covers old and new in RETURNING: every statement, their names, whole rows, subqueries, views and the errors; `merge.sql` covers MERGE: its actions, sources, RETURNING and merge_action(), conditions that hold without a source row, rows met twice, constraints, identity columns, views, WITH, the errors, and hashed right and full joins; `table_options.sql` covers the storage parameters of CREATE TABLE; `modifying_with.sql` covers INSERT, UPDATE and DELETE inside WITH: what each part sees, rows and keys that two parts change, order, constraints, failures, savepoints, CREATE TABLE AS, COPY, prepared statements, EXPLAIN and the errors; `update_from.sql` covers UPDATE ... FROM, DELETE ... USING, WITH in front of INSERT, UPDATE and DELETE, and multiple-column SET; `transaction_modes.sql` covers isolation levels, read-only transactions and their settings; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
+errors; `functions.sql`, `function_catalog.sql` and `function_effects.sql` cover functions and procedures: calls and errors, the catalogs and dependencies, what they change and see; `schemas.sql` and `schema_objects.sql` cover schemas, the search path, and renaming and moving what is in them; `types_basic.sql`, `types_domain.sql` and `types_row.sql` cover enums, domains and composite types: their errors, dependencies and changes, rows of tables as values, and all of them in functions, views, json and COPY; `roles_basic.sql`, `roles_privileges.sql`, `roles_catalog.sql` and `roles_checks.sql` cover roles: their commands and memberships, privileges and owners, the catalogs and information schema as different roles see them, and what each statement needs; `plpgsql.sql` and `plpgsql_control.sql` (PostgreSQL's own file) cover PL/pgSQL; `function_visibility.sql` covers what a function sees of the functions it calls; `array_input.sql` covers array literals and their errors; `returning_old_new.sql` covers old and new in RETURNING: every statement, their names, whole rows, subqueries, views and the errors; `merge.sql` covers MERGE: its actions, sources, RETURNING and merge_action(), conditions that hold without a source row, rows met twice, constraints, identity columns, views, WITH, the errors, and hashed right and full joins; `table_options.sql` covers the storage parameters of CREATE TABLE; `modifying_with.sql` covers INSERT, UPDATE and DELETE inside WITH: what each part sees, rows and keys that two parts change, order, constraints, failures, savepoints, CREATE TABLE AS, COPY, prepared statements, EXPLAIN and the errors; `update_from.sql` covers UPDATE ... FROM, DELETE ... USING, WITH in front of INSERT, UPDATE and DELETE, and multiple-column SET; `transaction_modes.sql` covers isolation levels, read-only transactions and their settings; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
 columns, views on views, check options, view defaults, RETURNING, the catalogs and EXPLAIN; `catalog.sql` covers psql's describe commands,
 catalog and information_schema queries, arrays, reg* types and
 set-returning functions; `alter_savepoint.sql` covers ALTER TABLE (including
@@ -621,7 +659,6 @@ The server's allocator does the counting (`memory.rs`), and `check_for_interrupt
   - set-returning functions nested inside select-list expressions, LATERAL subqueries
   - `WHERE CURRENT OF`, COPY of INSERT, UPDATE, DELETE or MERGE with RETURNING, system columns other than `tableoid`, COPY's BINARY and JSON formats; SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference, except those that change data, which run once)
   - rows compared with subqueries
-  - password authentication
 - **Sequences:** CACHE is stored and shown but values are handed out one at a time (as with CACHE 1), and a column can own only one sequence. `log_cnt` does not restart after a checkpoint as PostgreSQL's does.
 - **UPDATE and unique keys:** an UPDATE that changes several primary or unique keys succeeds whenever the result is unique (as the SQL standard says), while PostgreSQL checks each row as it goes and fails `UPDATE t SET id = id + 1` when the next key still exists.
 - **Sort order of ties:** rows that compare equal under ORDER BY or a window's sort come out in a stable order, while PostgreSQL's sort (quicksort, and radix sort for 40 or more integer keys in PostgreSQL 19) does not preserve their input order. Results agree whenever the sort keys decide the order; `row_number()` over tied rows can number them differently.

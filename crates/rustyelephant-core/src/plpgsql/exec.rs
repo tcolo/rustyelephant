@@ -156,6 +156,11 @@ impl Names for Scope {
 struct Plan {
     generation: u64,
     kind: PlanKind,
+    /// the privileges it needs, and the functions it calls
+    needs: Vec<crate::acl::Need>,
+    called: std::collections::BTreeSet<u32>,
+    /// who made it
+    me: crate::acl::Me,
     used: Vec<(Ref, DataType)>,
     /// the search path it was made with
     path: Arc<crate::names::Path>,
@@ -393,8 +398,8 @@ pub fn call(call: &Call, args: &[Datum], ctx: &ExecCtx) -> PgResult<Vec<Datum>> 
     let ret = (call.ret != DataType::Void).then(|| (call.ret.clone(), call.columns.clone().map(Arc::new)));
     let mut x = Exec::new(p, ctx, cat, ret)?;
     (x.retset, x.procedure, x.volatile, x.oid) = (f.retset, f.procedure, f.volatile == 'v', f.oid);
-    let info = call.info(ctx.session);
-    x.info.settings = info.settings;
+    let info = call.info(ctx.catalog, ctx.session);
+    (x.info.settings, x.info.me, x.info.user) = (info.settings, info.me, info.user);
     x.run(args)
 }
 
@@ -441,7 +446,8 @@ pub fn call_trigger(func: &Arc<crate::functions::Function>, data: &crate::trigge
     }
     let mut x = Exec::new(p, ctx, cat, Some((DataType::Record, None)))?;
     (x.volatile, x.oid, x.trigger) = (func.volatile == 'v', func.oid, true);
-    x.info.settings = call.info(ctx.session).settings;
+    let info = call.info(ctx.catalog, ctx.session);
+    (x.info.settings, x.info.me, x.info.user) = (info.settings, info.me, info.user);
     x.info.transitions = Arc::new(data.transitions.clone());
     let d = &data.trigger.def;
     let text = |s: &str| Val::Datum(Datum::Text(s.to_string()));
@@ -845,6 +851,7 @@ impl<'a> Exec<'a> {
     /// Is a plan still right for the types of the variables?
     fn usable(&self, p: &Plan) -> bool {
         p.generation == self.shared.generation.load(Ordering::Relaxed)
+            && p.me == self.info.me
             && *p.path == *crate::names::enter(&self.cat, &self.info)
             && p.used.iter().all(|(r, t)| match r {
                 Ref::Var(i) => match self.type_of(*i) {
@@ -869,12 +876,18 @@ impl<'a> Exec<'a> {
         PgError { position: if about_record(&e) { None } else { e.position }, ..e }.with_context(sql_context(x))
     }
 
+    fn check_rights(&self, needs: &[crate::acl::Need], called: &std::collections::BTreeSet<u32>, kind: &PlanKind, x: &PExpr) -> PgResult<()> {
+        // (a simple expression is not run by SPI, whose context an error of a query has)
+        crate::acl::check(&self.cat, &self.info, needs, called).map_err(|e| if matches!(kind, PlanKind::Query(_)) { self.sql_error(e, x) } else { e })
+    }
+
     /// exec_prepare_plan(), for an expression or a query without side
     /// effects. `to`: the type an expression is assigned to
     fn plan(&self, x: &PExpr, to: Option<&DataType>) -> PgResult<Arc<Plan>> {
         if let Some(p) = &*lock(&self.p.plans[x.id])
             && self.usable(p)
         {
+            self.check_rights(&p.needs, &p.called, &p.kind, x)?;
             return Ok(p.clone());
         }
         let scope = self.scope(x.ns);
@@ -919,8 +932,9 @@ impl<'a> Exec<'a> {
             })
         })()
         .map_err(|e| self.sql_error(e, x))?;
+        self.check_rights(&b.needs, &b.called, &kind, x)?;
         let used = std::mem::take(&mut *lock(&scope.used));
-        let p = Arc::new(Plan { generation: self.shared.generation.load(Ordering::Relaxed), kind, used, path });
+        let p = Arc::new(Plan { needs: std::mem::take(&mut b.needs), called: std::mem::take(&mut b.called), me: self.info.me, generation: self.shared.generation.load(Ordering::Relaxed), kind, used, path });
         *lock(&self.p.plans[x.id]) = Some(p.clone());
         Ok(p)
     }
@@ -1074,7 +1088,9 @@ impl<'a> Exec<'a> {
         match stmt {
             Statement::Select(s) if crate::ast::modifying(&s.with).is_none() => {
                 let mut b = Binder::new(&self.cat, info, types);
-                let q = crate::optimizer::optimize_query(b.bind_select(s)?, &self.cat, &crate::engine::planner_settings(&info.settings));
+                let q = b.bind_select(s)?;
+                b.check_rights()?;
+                let q = crate::optimizer::optimize_query(q, &self.cat, &crate::engine::planner_settings(&info.settings));
                 let r = crate::exec::exec_query(&q, &ExecCtx::new(&self.cat, &rows, params, info), None)?;
                 Ok(Output { command: "", columns: Some(q.columns), processed: Some(r.len() as u64), rows: r, select: true, changes: false })
             }
@@ -1086,6 +1102,7 @@ impl<'a> Exec<'a> {
             Statement::Call(e) => {
                 let mut b = Binder::new(&self.cat, info, types);
                 let (call, args) = b.bind_call(e)?;
+                b.check_rights()?;
                 let ctx = ExecCtx::new(&self.cat, &rows, params, info);
                 let vals = args.iter().map(|a| eval(a, &vec![], &ctx, None)).collect::<PgResult<Vec<_>>>()?;
                 let r = crate::functions::call_procedure(&call, &vals, &ctx)?;
@@ -1093,8 +1110,19 @@ impl<'a> Exec<'a> {
                 Ok(Output { columns: r.columns, rows: r.rows, ..nothing })
             }
             Statement::Do { language, body, .. } => {
+                crate::roles::check_language(&self.cat, info, language)?;
                 crate::functions::run_do(language, body, &ExecCtx::new(&self.cat, &rows, &[], info))?;
                 self.refresh();
+                Ok(nothing)
+            }
+            Statement::Set { name, value } | Statement::SetLocal { name, value } if crate::roles::is_identity(name) => {
+                let v = crate::roles::check_identity(&self.cat, &self.info, name, value)?;
+                self.become_role(name.to_lowercase(), v, matches!(stmt, Statement::SetLocal { .. }));
+                Ok(nothing)
+            }
+            Statement::Reset { name: Some(name) } if crate::roles::is_identity(name) => {
+                let v = crate::roles::check_identity(&self.cat, &self.info, name, "default")?;
+                self.become_role(name.to_lowercase(), v, false);
                 Ok(nothing)
             }
             Statement::Set { name, value } | Statement::SetLocal { name, value } => {
@@ -1148,6 +1176,16 @@ impl<'a> Exec<'a> {
             }
             _ => pg_err!(code::FEATURE_NOT_SUPPORTED, "{what} in a PL/pgSQL function is not implemented yet"),
         }
+    }
+
+    fn become_role(&mut self, name: String, value: String, local: bool) {
+        if name == "session_authorization" {
+            self.set("role".into(), "none".into(), local);
+        }
+        self.set(name, value, local);
+        let of = |n: &str| self.info.settings.get(n).cloned().unwrap_or_default();
+        self.info.me = crate::roles::identity(&self.cat, self.info.me, &of("session_authorization"), &of("role"));
+        self.info.user = self.cat.sec.role_name(self.info.me.role);
     }
 
     /// The rest of the statement sees the setting; the session gets it when

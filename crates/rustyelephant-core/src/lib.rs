@@ -5,7 +5,12 @@
 //!   minimal planner) -> exec (executor/) over catalog (in-memory heap).
 
 pub mod adt;
+pub mod acl;
+pub mod aclcat;
 pub mod analyze;
+pub mod roles;
+pub mod scram;
+pub mod guc_names;
 pub mod datetime;
 pub mod domains;
 pub mod datetime_ops;

@@ -44,6 +44,9 @@ fn view_sql(v: &View) -> String {
     if !comments.is_empty() {
         s.push_str(&format!(" COMMENTS ({})", comments.join(", ")));
     }
+    if let Some(k) = &v.invoker {
+        s.push_str(&format!(" WITH (security_invoker = {})", crate::sequence::quote_literal(k)));
+    }
     s.push_str(&format!(" AS {}", v.query_sql));
     if let Some(k) = &v.check_option {
         s.push_str(&format!(" WITH {} CHECK OPTION", k.to_uppercase()));
@@ -56,7 +59,7 @@ fn view_sql(v: &View) -> String {
 pub(crate) fn store(storage: &Storage, txn: &Txn, v: &View) -> PgResult<()> {
     let sql = view_sql(v);
     let back = load(&v.name, v.oid, &sql).map_err(|e| PgError::new(code::FEATURE_NOT_SUPPORTED, format!("the definition of view \"{}\" cannot be stored: {}", v.name, e.message)))?;
-    if back.columns != v.columns || back.query_sql != v.query_sql || back.check_option != v.check_option || back.defaults.len() != v.defaults.len() {
+    if back.columns != v.columns || back.query_sql != v.query_sql || back.check_option != v.check_option || back.invoker != v.invoker || back.defaults.len() != v.defaults.len() {
         return pg_err!(code::FEATURE_NOT_SUPPORTED, "the definition of view \"{}\" cannot be stored", v.name);
     }
     crate::engine::catalog_insert(storage, txn, &v.name, v.oid, &sql, "view")
@@ -81,7 +84,7 @@ pub fn load(name: &str, oid: u32, sql: &str) -> PgResult<View> {
         };
         columns.push((n.clone(), ty));
     }
-    Ok(View { name: name.to_string(), oid, columns, query: c.query, query_sql: c.query_sql, check_option: c.check_option, defaults: c.defaults.into_iter().collect(), target: None, comments: c.comments.into_iter().collect() })
+    Ok(View { name: name.to_string(), oid, columns, query: c.query, query_sql: c.query_sql, check_option: c.check_option, invoker: c.invoker, defaults: c.defaults.into_iter().collect(), target: None, comments: c.comments.into_iter().collect() })
 }
 
 /// Definitions used to end in COMMENTS (...), which does not parse where
@@ -401,7 +404,7 @@ pub fn create_view(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionIn
     let oid = existing.map(|v| v.oid).unwrap_or_else(|| storage.alloc_oid());
     let comments = existing.map(|v| v.comments.clone()).unwrap_or_default();
     let defaults = existing.map(|v| v.defaults.clone()).unwrap_or_default();
-    let v = View { name: c.name.clone(), oid, columns, query: c.query.clone(), query_sql: c.query_sql.clone(), check_option: c.check_option.clone(), defaults, target: None, comments };
+    let v = View { name: c.name.clone(), oid, columns, query: c.query.clone(), query_sql: c.query_sql.clone(), check_option: c.check_option.clone(), invoker: c.invoker.clone(), defaults, target: None, comments };
     check_check_option(cat, info, &v)?;
     if existing.is_some() {
         storage.mark_ddl(txn, oid)?;
@@ -514,7 +517,7 @@ pub fn alter_view(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInf
     let mut nv = v.clone();
     for a in actions {
         match a {
-            A::OwnerTo { role } => crate::engine::check_role(info, role)?,
+            A::OwnerTo { .. } => {}
             A::RenameTable { to } => {
                 crate::schema::rename_relation(storage, txn, cat, &v.name, to)?;
                 return Ok(ExecResult::command(if as_view { "ALTER VIEW" } else { "ALTER TABLE" }));
@@ -541,8 +544,10 @@ pub fn alter_view(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInf
                     nv.comments.insert(CommentTarget::Column(to.clone()), c);
                 }
             }
-            A::SetCheckOption { option } => {
-                nv.check_option = option.clone();
+            A::SetViewOptions { options } => {
+                for (n, o) in options {
+                    *(if n == "check_option" { &mut nv.check_option } else { &mut nv.invoker }) = o.clone();
+                }
                 check_check_option(cat, info, &nv)?;
             }
             A::SetDefault { column, default } => {

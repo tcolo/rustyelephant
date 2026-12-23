@@ -981,9 +981,6 @@ fn drop_found(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, k
 
 /// AlterFunction(), RenameFunction and the like
 pub fn alter(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, kind: RoutineKind, name: &FunctionRef, action: &AlterFunctionAction) -> PgResult<ExecResult> {
-    if let AlterFunctionAction::Owner(role) = action {
-        crate::engine::check_role(info, role)?;
-    }
     let Some(old) = lookup(cat, kind, name, false)? else { unreachable!() };
     let mut f = (**old).clone();
     match action {
@@ -1088,7 +1085,7 @@ pub fn body_calls(cat: &Catalog, info: &SessionInfo, f: &Arc<Function>) -> BTree
     }
     let types: Vec<DataType> = f.inputs().map(|p| data_type(p.ty.oid).unwrap_or(DataType::Unknown)).collect();
     let Ok(call) = Call::new(cat, f.clone(), types) else { return BTreeSet::new() };
-    let info = call.info(info);
+    let info = call.info(cat, info);
     let mut out = BTreeSet::new();
     for s in statements(f).unwrap_or_default() {
         out.extend(calls(cat, &info, |b| {
@@ -1247,8 +1244,13 @@ impl Call {
 
     /// The session as the body's statements see it: with the names of the
     /// arguments, and the function's settings
-    pub fn info(&self, info: &SessionInfo) -> SessionInfo {
+    pub fn info(&self, cat: &Catalog, info: &SessionInfo) -> SessionInfo {
         let mut info = info.clone();
+        if self.func.secdef {
+            // fmgr_security_definer()
+            info.me = crate::acl::Me { role: cat.sec.owner(crate::acl::CLASS_PROC, self.func.oid), definer: true, ..info.me };
+            info.user = cat.sec.role_name(info.me.role);
+        }
         let names = self.func.params.iter().filter(|p| p.is_input()).map(|p| p.name.clone()).collect();
         info.fn_args = Some(Arc::new(FnArgs { function: names::bare(&self.func.name).to_string(), names, scope: None }));
         info.transitions = Default::default();
@@ -1311,7 +1313,7 @@ impl FnArgs {
 #[derive(Debug, Default)]
 pub struct Calls {
     pub read_only: bool,
-    pub(crate) bodies: Mutex<Vec<(Call, Arc<Vec<Step>>)>>,
+    pub(crate) bodies: Mutex<Vec<(Call, Arc<Vec<Step>>, crate::acl::Me)>>,
     pub ri: Mutex<crate::ri::RiState>,
     /// PL/pgSQL functions, compiled for their arguments' types
     pub(crate) programs: Mutex<Vec<(Call, Arc<crate::plpgsql::exec::Program>)>>,
@@ -1328,7 +1330,7 @@ pub struct Calls {
 #[derive(Debug)]
 pub(crate) enum Step {
     /// `locks`: the command, if it locks rows
-    Query { query: Query, locks: Option<&'static str>, result: Option<Shape> },
+    Query { query: Query, rights: (Vec<crate::acl::Need>, std::collections::BTreeSet<u32>), locks: Option<&'static str>, result: Option<Shape> },
     Statement { stmt: Statement, what: &'static str, result: Option<Shape> },
     Call { call: Arc<Call>, args: Vec<BExpr> },
     /// a statement that is an error when it runs
@@ -1356,7 +1358,7 @@ fn statements(f: &Function) -> PgResult<Vec<Statement>> {
 /// The analysis of a body, with check_sql_fn_retval() at the end
 fn bind_body(cat: &Catalog, info: &SessionInfo, call: &Call, validating: bool) -> PgResult<Vec<Step>> {
     let f = &call.func;
-    let info = call.info(info);
+    let info = call.info(cat, info);
     let ps = crate::engine::planner_settings(&info.settings);
     let stmts = statements(f)?;
     let n = stmts.len();
@@ -1375,7 +1377,7 @@ fn bind_body(cat: &Catalog, info: &SessionInfo, call: &Call, validating: bool) -
         let mut step = match &stmt {
             Statement::Select(s) if !modifying => {
                 let q = b.bind_select(s).map_err(|e| context(e, i))?;
-                Step::Query { query: crate::optimizer::optimize_query(q, cat, &ps), locks: crate::engine::writes(&stmt), result: None }
+                Step::Query { query: crate::optimizer::optimize_query(q, cat, &ps), rights: (std::mem::take(&mut b.needs), std::mem::take(&mut b.called)), locks: crate::engine::writes(&stmt), result: None }
             }
             Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => {
                 b.modifying_with = modifying;
@@ -1482,16 +1484,16 @@ fn run(call: &Call, args: &[Datum], ctx: &ExecCtx, first_only: bool) -> PgResult
         let rows = crate::engine::TxnRows::new(storage, txn, c);
         return run(call, args, &ExecCtx::new(c, &rows, ctx.params, ctx.session), first_only);
     }
-    let known = shared.bodies.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|b| b.0 == *call).map(|b| b.1.clone());
+    let known = shared.bodies.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|b| b.0 == *call && b.2 == ctx.session.me).map(|b| b.1.clone());
     let steps = match known {
         Some(s) => s,
         None => {
             let s = Arc::new(bind_body(ctx.catalog, ctx.session, call, false)?);
-            shared.bodies.lock().unwrap_or_else(|e| e.into_inner()).push((call.clone(), s.clone()));
+            shared.bodies.lock().unwrap_or_else(|e| e.into_inner()).push((call.clone(), s.clone(), ctx.session.me));
             s
         }
     };
-    let info = call.info(ctx.session);
+    let info = call.info(ctx.catalog, ctx.session);
     let types: Vec<Option<DataType>> = call.arg_types.iter().cloned().map(Some).collect();
     let mut out = Vec::new();
     for (i, step) in steps.iter().enumerate() {
@@ -1504,7 +1506,8 @@ fn run(call: &Call, args: &[Datum], ctx: &ExecCtx, first_only: bool) -> PgResult
             }
             let inner = ExecCtx::new(ctx.catalog, ctx.rows, args, &info);
             let (rows, result) = match step {
-                Step::Query { query, locks, result } => {
+                Step::Query { query, rights, locks, result } => {
+                    crate::acl::check(ctx.catalog, &info, &rights.0, &rights.1)?;
                     if let Some(what) = locks
                         && f.volatile != 'v'
                     {
@@ -1518,6 +1521,7 @@ fn run(call: &Call, args: &[Datum], ctx: &ExecCtx, first_only: bool) -> PgResult
                     if f.volatile != 'v' {
                         return pg_err!(code::FEATURE_NOT_SUPPORTED, "CALL is not allowed in a non-volatile function");
                     }
+                    crate::acl::check_function(ctx.catalog, &info, &call.func)?;
                     let vals = args.iter().map(|a| eval(a, &vec![], &inner, None)).collect::<PgResult<Vec<_>>>()?;
                     run_visible(call, &vals, &inner, false)?;
                     (vec![], &None)

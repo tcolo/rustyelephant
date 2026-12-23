@@ -39,6 +39,9 @@ pub struct Database {
     pub default_timezone: Mutex<String>,
     /// oid -> (definition SQL, parsed table)
     table_cache: Mutex<HashMap<u32, (String, Table)>>,
+    view_cache: Mutex<HashMap<u32, (String, crate::catalog::View)>>,
+    /// the definitions of indexes and sequences
+    parsed: Mutex<HashMap<u32, (String, Statement)>>,
     function_cache: Mutex<HashMap<u32, (String, Arc<crate::functions::Function>)>>,
     /// the committed catalog that was read last, with its version
     /// (Storage::version) and the functions the resolver looks up
@@ -59,7 +62,7 @@ impl Database {
     /// Open or initialize a data directory.
     pub fn open(name: &str, dir: Option<&Path>, opts: Options) -> PgResult<Arc<Database>> {
         let storage = Storage::open(dir, opts)?;
-        let db = Arc::new(Database { slots: Default::default(), storage, name: name.to_string(), default_timezone: Mutex::new("UTC".into()), table_cache: Mutex::new(HashMap::new()), function_cache: Mutex::new(HashMap::new()), shared_catalog: Mutex::new(None), reported_broken: Mutex::new(Default::default()) });
+        let db = Arc::new(Database { slots: Default::default(), storage, name: name.to_string(), default_timezone: Mutex::new("UTC".into()), table_cache: Mutex::new(HashMap::new()), view_cache: Default::default(), parsed: Default::default(), function_cache: Mutex::new(HashMap::new()), shared_catalog: Mutex::new(None), reported_broken: Mutex::new(Default::default()) });
         // RemoveTempRelations(): what sessions left that did not end well
         let mut s = Session::new(db.clone(), "postgres");
         let left: Vec<String> = s.with_read_txn(|db, txn, info| Ok(db.catalog(txn, info)?.schemas.keys().filter(|n| names::is_temp(n)).cloned().collect()))?;
@@ -106,13 +109,14 @@ impl Database {
 
     /// The labels that this transaction gave to enums that were there before
     /// it: they cannot be used until it commits (EnumUncommitted())
-    fn mark_new_labels(&self, txn: &Txn, types: &mut crate::pgtype::Types) -> PgResult<()> {
+    fn mark_new_labels(&self, txn: &Txn, own: &[(u32, &str)], types: &mut crate::pgtype::Types) -> PgResult<()> {
         if self.storage.version(txn, CATALOG_TREE).is_some() || !types.has_enums() {
             return Ok(());
         }
         for r in self.storage.scan_others(CATALOG_TREE)? {
             if let [_, Datum::Int8(oid), Datum::Text(text), Datum::Text(kind), ..] = r.as_slice()
                 && kind == "type"
+                && !own.iter().any(|o| o.0 == *oid as u32 && o.1 == text)
             {
                 types.mark_new(*oid as u32, text);
             }
@@ -124,6 +128,20 @@ impl Database {
         let rows = self.storage.scan(txn, CATALOG_TREE)?;
         let mut cat = Catalog::new();
         let mut cache = self.table_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut views = self.view_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut parsed = self.parsed.lock().unwrap_or_else(|e| e.into_inner());
+        let mut parse = |oid: u32, sql: &str| -> PgResult<Option<Statement>> {
+            if let Some((s, p)) = parsed.get(&oid)
+                && s == sql
+            {
+                return Ok(Some(p.clone()));
+            }
+            let p = crate::parser::parse(sql)?.into_iter().next();
+            if let Some(p) = &p {
+                parsed.insert(oid, (sql.to_string(), p.clone()));
+            }
+            Ok(p)
+        };
         let mut index_rows = Vec::new();
         let mut triggers: Vec<crate::trigger::Trigger> = Vec::new();
         // types before what is defined with them. (An older version's
@@ -140,8 +158,20 @@ impl Database {
                 eprintln!("catalog: the definition of a type (oid {oid}) cannot be read: {}", e.message);
             }
         };
+        let mut sec = crate::acl::Security::default();
+        for (_, r) in &rows {
+            if let [_, Datum::Int8(oid), Datum::Text(text), Datum::Text(kind), ..] = r.as_slice()
+                && crate::roles::is_ours(kind)
+                && !crate::roles::load(&mut sec, *oid as u32, kind, text)
+            {
+                eprintln!("catalog: a row about roles and privileges (kind {kind}, oid {oid}) cannot be read");
+            }
+        }
+        crate::roles::finish(&mut sec);
+        sec.database = self.name.clone();
+        cat.sec = Arc::new(sec);
         let mut types = crate::pgtype::load(&own, &mut report);
-        self.mark_new_labels(txn, &mut types)?;
+        self.mark_new_labels(txn, &own, &mut types)?;
         for (name, oid, _) in &relations {
             types.add(crate::pgtype::of_relation(*oid, name, vec![]));
         }
@@ -193,12 +223,16 @@ impl Database {
                 _ => "table".to_string(),
             };
             let oid = *oid as u32;
-            if kind == "function" || kind == "type" {
+            if kind == "function" || kind == "type" || crate::roles::is_ours(&kind) {
                 continue;
             }
             if kind == "view" {
-                match crate::views::load(name, oid, sql) {
+                let known = views.get(&oid).filter(|v| v.0 == *sql && v.1.name == *name).map(|v| v.1.clone());
+                match known.map_or_else(|| crate::views::load(name, oid, sql), Ok) {
                     Ok(v) => {
+                        if views.get(&oid).is_none_or(|x| x.0 != *sql || x.1.name != *name) {
+                            views.insert(oid, (sql.clone(), v.clone()));
+                        }
                         cat.views.insert(name.clone(), v);
                     }
                     Err(e) => {
@@ -225,8 +259,8 @@ impl Database {
                 continue;
             }
             if kind == "sequence" {
-                let parsed = match crate::parser::parse(sql) {
-                    Ok(stmts) => match stmts.into_iter().next() {
+                let parsed = match parse(oid, sql) {
+                    Ok(stmt) => match stmt {
                         Some(Statement::CreateSequence { options, comment, .. }) => crate::sequence::params_from(&options).map(|p| (p, comment)),
                         _ => Err(PgError::new("XX001", "not a CREATE SEQUENCE statement")),
                     },
@@ -279,7 +313,7 @@ impl Database {
             cat.tables.insert(name.clone(), table);
         }
         for (name, oid, sql, kind) in index_rows {
-            let Some(Statement::CreateIndex(ci)) = crate::parser::parse(&sql).ok().and_then(|v| v.into_iter().next()) else {
+            let Some(Statement::CreateIndex(ci)) = parse(oid, &sql).ok().flatten() else {
                 eprintln!("catalog: the definition of index \"{name}\" (oid {oid}) cannot be read; stored as: {sql}");
                 continue;
             };
@@ -607,16 +641,18 @@ fn lock_tables(db: &Database, txn: &Txn, info: &SessionInfo, names: &[(String, c
     let mut cat = db.catalog(txn, info)?;
     for (name, _) in names {
         // the relation, then those that a view reads
-        let mut todo = vec![name.clone()];
+        let mut todo: Vec<(String, Option<u32>)> = vec![(name.clone(), None)];
         let mut done = Vec::new();
-        while let Some(n) = todo.pop() {
+        // with the role whose privileges count
+        while let Some((n, role)) = todo.pop() {
             loop {
                 let oid = match (cat.tables.get(&n), cat.views.get(&n)) {
                     (Some(t), _) => t.oid,
                     (_, Some(v)) => {
                         let q = Statement::Select(Box::new(v.query.clone()));
-                        let below: Vec<String> = crate::parse_cte::statement_references(&q).into_iter().filter(|r| !done.contains(r) && !todo.contains(r)).collect();
-                        todo.extend(below.into_iter().rev());
+                        let below: Vec<String> = crate::parse_cte::statement_references(&q).into_iter().filter(|r| !done.contains(r) && !todo.iter().any(|t| t.0 == *r)).collect();
+                        let owner = v.reads_as(&cat.sec);
+                        todo.extend(below.into_iter().rev().map(|n| (n, owner)));
                         v.oid
                     }
                     _ if crate::syscat::lookup(&n).is_some() => crate::syscat::lookup(&n).expect("just seen").oid,
@@ -633,6 +669,7 @@ fn lock_tables(db: &Database, txn: &Txn, info: &SessionInfo, names: &[(String, c
                         return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("cannot lock relation \"{n}\"")).with_detail(format!("This operation is not supported for {kind}.")));
                     }
                 };
+                crate::roles::check_lock(&cat, role, info, &n, mode)?;
                 match storage.lock_table_now(txn, oid, mode, nowait)? {
                     None => return pg_err!("55P03", "could not obtain lock on relation \"{n}\""),
                     Some(false) => break,
@@ -661,6 +698,18 @@ fn lock_tables(db: &Database, txn: &Txn, info: &SessionInfo, names: &[(String, c
 /// The commands that define things, and TRUNCATE. None: another statement
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>], ri: &mut crate::ri::RiState) -> Option<PgResult<ExecResult>> {
+    if defines(stmt)
+        && let Err(e) = crate::roles::before(cat, info, stmt)
+    {
+        return Some(Err(e));
+    }
+    let r = utility_inside(db, txn, cat, info, stmt, params, param_types, ri)?;
+    Some(r.and_then(|r| crate::roles::after(db, txn, cat, info, stmt).map(|()| r)))
+}
+
+/// The same as a part of another command, which has checked the privileges
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>], ri: &mut crate::ri::RiState) -> Option<PgResult<ExecResult>> {
     let storage = &db.storage;
     if let Statement::Lock { names, mode, nowait } = stmt {
         return Some(lock_tables(db, txn, info, names, *mode, *nowait));
@@ -669,7 +718,7 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
         return None;
     }
     let ps = planner_settings(&info.settings);
-    let part = Part { storage, cat, info, params, param_types, ps: &ps };
+    let part = Part { storage, cat, info, params, param_types, ps: &ps, checked: false };
     Some((|| {
         let (what, names): (&str, &[String]) = match stmt {
             Statement::AlterTable(a) => ("ALTER TABLE", std::slice::from_ref(&a.table)),
@@ -717,6 +766,7 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
             return Ok(r);
         }
         match stmt {
+            s if crate::roles::is_command(s) => crate::roles::run(db, txn, cat, info, s, ri),
             Statement::CreateType { name, def } => crate::typecmds::create(db, txn, cat, info, name, def),
             Statement::AlterType { domain, name, action } => crate::typecmds::alter(db, txn, cat, info, *domain, name, action, ri),
             Statement::DropType { domain, names, if_exists, cascade } => crate::typecmds::drop(db, txn, cat, info, *domain, names, *if_exists, *cascade, ri),
@@ -725,7 +775,7 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
             Statement::Comment { on: crate::ast::CommentOn::DomainConstraint(n, t), text } => crate::typecmds::comment(storage, txn, cat, t, Some(n), true, text.clone().filter(|t| !t.is_empty())),
             Statement::CreateSchema { .. } => crate::schema::create(db, txn, cat, info, stmt, ri),
             Statement::DropSchema { names, if_exists, cascade } => crate::schema::drop(db, txn, cat, info, names, *if_exists, *cascade, ri),
-            Statement::AlterSchema { name, rename, owner } => crate::schema::alter(storage, txn, cat, info, name, rename.as_deref(), owner.as_deref()),
+            Statement::AlterSchema { name, rename, .. } => crate::schema::alter(storage, txn, cat, info, name, rename.as_deref()),
             Statement::CreateTable(c) => create_table(storage, txn, cat, info, c),
             Statement::CreateTableAs { name, if_not_exists, columns, query, with_data, select_into, on_commit } => {
                 // ExecCreateTableAs(): the table takes the query's output
@@ -740,6 +790,7 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
                 let mut b = Binder::new(cat, info, param_types);
                 b.modifying_with = crate::ast::modifying(&query.with).is_some();
                 let q = b.bind_select(query)?;
+                b.check_rights()?;
                 if columns.len() > q.columns.len() {
                     return pg_err!(code::SYNTAX_ERROR, "too many column names were specified");
                 }
@@ -749,6 +800,7 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
                     if defs.iter().any(|(n, _): &(String, String)| *n == cname) {
                         return pg_err!(code::DUPLICATE_COLUMN, "column \"{cname}\" specified more than once");
                     }
+                    crate::acl::check_type(cat, info, &c.ty)?;
                     let ty = match &c.ty {
                         DataType::Unknown => "text".to_string(),
                         t @ (DataType::Void | DataType::Record) => return pg_err!("42P16", "column \"{cname}\" has pseudo-type {}", t.name()),
@@ -771,7 +823,7 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
                 let mut query = query.clone();
                 let with = query.with.take();
                 let ins = InsertStmt { table: name.clone(), with, table_loc: crate::ast::Loc::NONE, alias: None, on_conflict: None, columns: vec![], column_locs: vec![], indirection: vec![], source: InsertSource::Select(query), returning: Default::default(), overriding: None };
-                let r = Part { cat: &cat2, ..part }.run_statement(txn, &Statement::Insert(ins), ri)?;
+                let r = Part { cat: &cat2, checked: true, ..part }.run_statement(txn, &Statement::Insert(ins), ri)?;
                 let n = r.tag.rsplit(' ').next().unwrap_or("0").to_string();
                 Ok(ExecResult::command(&format!("SELECT {n}")))
             }
@@ -991,7 +1043,7 @@ pub(crate) fn skipping(cat: &Catalog, kind: &str, n: &str) -> String {
 
 /// Is it a command of utility()?
 pub(crate) fn defines(stmt: &Statement) -> bool {
-    matches!(
+    crate::roles::is_command(stmt) || matches!(
         stmt,
         Statement::CreateTable(_)
             | Statement::CreateSchema { .. }
@@ -1043,6 +1095,23 @@ pub(crate) fn check_setting(name: &str, value: &str) -> PgResult<String> {
             TxnMode::Isolation(l) => l.name().to_string(),
             TxnMode::ReadOnly(b) | TxnMode::Deferrable(b) => if b { "on" } else { "off" }.to_string(),
         },
+        "password_encryption" => match value.to_lowercase().as_str() {
+            v @ ("md5" | "scram-sha-256") => v.to_string(),
+            _ => return Err(PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"{name}\": \"{value}\"")).with_hint("Available values: md5, scram-sha-256.")),
+        },
+        "createrole_self_grant" => match value.split(',').map(str::trim).find(|w| !w.is_empty() && !w.eq_ignore_ascii_case("set") && !w.eq_ignore_ascii_case("inherit")) {
+            Some(w) => return Err(PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"{name}\": \"{value}\"")).with_detail(format!("Unrecognized key word: \"{w}\"."))),
+            None => value.to_string(),
+        },
+        "scram_iterations" => match value.parse::<i64>() {
+            Ok(n) if (1..=2147483647).contains(&n) => n.to_string(),
+            Ok(n) => return pg_err!(code::INVALID_PARAMETER_VALUE, "{n} is outside the valid range for parameter \"{name}\" (1 .. 2147483647)"),
+            Err(_) => return pg_err!(code::INVALID_PARAMETER_VALUE, "invalid value for parameter \"{name}\": \"{value}\""),
+        },
+        "md5_password_warnings" => match crate::roles::parse_bool(value) {
+            Some(b) => if b { "on" } else { "off" }.to_string(),
+            None => return pg_err!(code::INVALID_PARAMETER_VALUE, "parameter \"{name}\" requires a Boolean value"),
+        },
         // an empty path shows as ""
         "search_path" if value.trim().is_empty() => "\"\"".to_string(),
         "timezone" => {
@@ -1080,6 +1149,7 @@ pub(crate) fn check_setting(name: &str, value: &str) -> PgResult<String> {
         "intervalstyle" if !value.eq_ignore_ascii_case("postgres") => {
             return pg_err!(code::FEATURE_NOT_SUPPORTED, "only IntervalStyle postgres is implemented yet");
         }
+        n if !crate::guc_names::known(n) => return pg_err!(code::UNDEFINED_OBJECT, "unrecognized configuration parameter \"{name}\""),
         _ => value.to_string(),
     })
 }
@@ -1193,6 +1263,11 @@ pub struct Session {
     late_notices: Vec<(&'static str, String)>,
     /// what the transaction block has set
     guc: Option<Guc>,
+    /// the values of session_authorization and role that info.me is from
+    identity: [String; 2],
+    /// the settings that ALTER ROLE and ALTER DATABASE gave the session
+    given: BTreeMap<String, String>,
+    superuser: bool,
 }
 
 /// A cursor: its query's result, read with FETCH / MOVE
@@ -1319,6 +1394,10 @@ pub(crate) fn default_settings() -> BTreeMap<String, String> {
         ("transaction_timeout", "0"),
         ("idle_in_transaction_session_timeout", "0"),
         ("idle_session_timeout", "0"),
+        ("password_encryption", "scram-sha-256"),
+        ("scram_iterations", "4096"),
+        ("createrole_self_grant", ""),
+        ("md5_password_warnings", "on"),
     ] {
         m.insert(k.to_string(), v.to_string());
     }
@@ -1405,7 +1484,7 @@ impl RowSource for TxnRows<'_> {
         let ps = planner_settings(&info.settings);
         let shared = || info.calls.ri.lock().unwrap_or_else(|e| e.into_inner());
         let mut ri = shared().nested();
-        let r = Part { storage: self.storage, cat: self.catalog, info, params, param_types: types, ps: &ps }.run_statement(self.txn, stmt, &mut ri)?;
+        let r = Part { storage: self.storage, cat: self.catalog, info, params, param_types: types, ps: &ps, checked: false }.run_statement(self.txn, stmt, &mut ri)?;
         shared().deferred.append(&mut ri.deferred);
         Ok(r)
     }
@@ -1459,9 +1538,37 @@ impl Session {
         let tz = crate::datetime::zone_from_setting(&zone).unwrap_or_else(|_| crate::datetime::Tz::utc());
         let mut settings = default_settings();
         settings.insert("timezone".into(), tz.name().to_string());
+        settings.insert("role".into(), "none".into());
+        settings.insert("session_authorization".into(), user.to_string());
         let cursors: Arc<Mutex<Cursors>> = Default::default();
-        let info = SessionInfo { user: user.to_string(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default(), seq: Some(Arc::new(crate::sequence::SeqSession::new(db.clone()))), pid: 0, set_config: Default::default(), txn_snapshot: None, fn_args: None, calls: Default::default(), cursors: cursors.clone(), portals: Default::default(), transitions: Default::default(), temp: Arc::new(names::Temporary { schema: format!("pg_temp_{}", db.free_slot()), ..Default::default() }) };
-        Session { db, late_notices: vec![], interrupt: Default::default(), txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, pending_copy: None, copy_buf: Vec::new(), copy_too_large: false, prepared: HashMap::new(), cursors, guc: None }
+        let info = SessionInfo { user: user.to_string(), me: Default::default(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default(), seq: Some(Arc::new(crate::sequence::SeqSession::new(db.clone()))), pid: 0, set_config: Default::default(), txn_snapshot: None, fn_args: None, calls: Default::default(), cursors: cursors.clone(), portals: Default::default(), transitions: Default::default(), temp: Arc::new(names::Temporary { schema: format!("pg_temp_{}", db.free_slot()), ..Default::default() }) };
+        Session { db, late_notices: vec![], interrupt: Default::default(), txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, pending_copy: None, copy_buf: Vec::new(), copy_too_large: false, prepared: HashMap::new(), cursors, guc: None, identity: Default::default(), given: Default::default(), superuser: false }
+    }
+
+    /// Is the role that logged in a superuser?
+    pub fn is_superuser(&self) -> bool {
+        self.superuser
+    }
+
+    /// The role that has logged in, and its settings
+    pub fn logged_in(&mut self, l: &crate::roles::Login) {
+        self.info.user = l.name.clone();
+        self.superuser = l.superuser;
+        self.given.insert("role".into(), "none".into());
+        self.given.insert("session_authorization".into(), l.name.clone());
+        self.info.me = crate::acl::Me { role: l.oid, outer: l.oid, session: l.oid, auth: l.oid, definer: false };
+        self.identity = [l.name.clone(), "none".into()];
+        self.settings.insert("session_authorization".into(), l.name.clone());
+        self.info.settings = Arc::new(self.settings.clone());
+        for (n, v) in &l.settings {
+            let n = n.to_lowercase();
+            if crate::roles::is_identity(&n) {
+                let _ = self.execute_stmt(&Statement::Set { name: n, value: v.clone() }, &[], &[]);
+            } else if self.apply_setting(&n, v, false).is_ok() {
+                self.given.insert(n, v.clone());
+            }
+        }
+        self.guc = None;
     }
 
     fn drop_schemas(&mut self, names: Vec<String>) -> PgResult<()> {
@@ -1503,7 +1610,7 @@ impl Session {
                 let names: Vec<String> = there.iter().filter(|t| t.1 == OnCommit::Drop).map(|t| t.0.name.clone()).collect();
                 if !names.is_empty() {
                     let s = Statement::DropTable { names, if_exists: true, cascade: true };
-                    utility(&db, &t.txn, &cat, &self.info, &s, &[], &[], &mut self.ri).expect("a command that defines something")?;
+                    utility_inside(&db, &t.txn, &cat, &self.info, &s, &[], &[], &mut self.ri).expect("a command that defines something")?;
                 }
                 Ok(())
             })();
@@ -1526,6 +1633,9 @@ impl Session {
 
     /// The value RESET and SET ... TO DEFAULT restore (the server default)
     fn default_setting(&self, name: &str) -> String {
+        if let Some(v) = self.given.get(name) {
+            return v.clone();
+        }
         if name == "timezone" {
             return self.db.default_timezone.lock().unwrap_or_else(|e| e.into_inner()).clone();
         }
@@ -1710,20 +1820,26 @@ impl Session {
 
     /// Run `f` with the session's transaction, or a short read-only one.
     fn with_read_txn<T>(&mut self, f: impl FnOnce(&Database, &Txn, &SessionInfo) -> PgResult<T>) -> PgResult<T> {
-        let mut info = self.info.clone();
-        info.calls = Default::default();
         if let Some(t) = &mut self.txn {
             Self::fresh_snapshot(&self.db.storage, t);
         }
-        match &self.txn {
-            Some(t) => f(&self.db, &t.txn, &info),
-            None => {
-                let txn = self.db.storage.begin_for(self.info.pid);
-                let r = f(&self.db, &txn, &info);
-                self.db.storage.commit(txn)?;
-                r
-            }
+        let own = if self.txn.is_none() { Some(self.db.storage.begin_for(self.info.pid)) } else { None };
+        let db = self.db.clone();
+        let r = (|| {
+            // (the settings may have been put back)
+            let cat = match (&self.txn, &own) {
+                (Some(t), _) => db.catalog(&t.txn, &self.info)?,
+                (_, own) => db.catalog(own.as_ref().expect("begun"), &self.info)?,
+            };
+            self.identify(&cat);
+            let mut info = self.info.clone();
+            info.calls = Default::default();
+            f(&db, self.txn.as_ref().map(|t| &t.txn).or(own.as_ref()).expect("one of them"), &info)
+        })();
+        if let Some(t) = own {
+            self.db.storage.commit(t)?;
         }
+        r
     }
 
     /// Describe a statement: parameter types and result columns.
@@ -1809,6 +1925,7 @@ impl Session {
                     PgError::new(code::DATATYPE_MISMATCH, format!("parameter ${} of type {} cannot be coerced to the expected type {}", k + 1, t.name(), ty.name()))
                         .with_hint("You will need to rewrite or cast the expression.")
                 })?;
+                b.check_calls()?;
                 vals.push(eval(&x, &vec![], &ctx, None)?);
             }
             Ok(vals)
@@ -1853,6 +1970,11 @@ impl Session {
                     self.execute_stmt_guts(&Statement::Set { name, value }, &[], &[])?;
                 } else if !(outside && local) {
                     let name = name.to_lowercase();
+                    if crate::roles::is_identity(&name) {
+                        // (it has been checked)
+                        self.set_identity(&name, &value, local)?;
+                        continue;
+                    }
                     let value = if value.eq_ignore_ascii_case("default") { self.default_setting(&name) } else { value };
                     self.apply_setting(&name, &value, local)?;
                 }
@@ -1878,6 +2000,31 @@ impl Session {
 
     /// SET and SET LOCAL. What a transaction block sets is undone if it
     /// fails, and SET LOCAL when it ends
+    /// The role or the session user. Another session user is no other role
+    fn set_identity(&mut self, name: &str, value: &str, local: bool) -> PgResult<()> {
+        if name == "session_authorization" {
+            self.apply_setting("role", "none", local)?;
+        }
+        self.apply_setting(name, value, local)
+    }
+
+    /// The roles that the settings name, in this catalog
+    fn identify(&mut self, cat: &Catalog) {
+        let now = ["session_authorization", "role"].map(|n| self.settings.get(n).cloned().unwrap_or_default());
+        if now != self.identity {
+            self.info.me = crate::roles::identity(cat, self.info.me, &now[0], &now[1]);
+            self.identity = now;
+        }
+        if cat.sec.role(self.info.me.role).is_none_or(|r| r.name != self.info.user) {
+            self.info.user = cat.sec.role_name(self.info.me.role);
+        }
+        let boss = if cat.sec.is_superuser(self.info.me.role) { "on" } else { "off" };
+        if self.settings.get("is_superuser").is_none_or(|v| v != boss) {
+            self.settings.insert("is_superuser".into(), boss.into());
+            self.info.settings = Arc::new(self.settings.clone());
+        }
+    }
+
     fn apply_setting(&mut self, name: &str, value: &str, local: bool) -> PgResult<()> {
         let value = check_setting(name, value)?;
         if name == "timezone" {
@@ -2137,6 +2284,7 @@ impl Session {
                 return Ok(ExecResult::command(tag.clone()));
             }
             Statement::Checkpoint => {
+                self.with_read_txn(|db, txn, info| crate::aclcat::may_checkpoint(&*db.catalog(txn, info)?, info))?;
                 if self.txn.as_ref().is_some_and(|t| t.failed) {
                     return pg_err!(code::IN_FAILED_SQL_TRANSACTION, "current transaction is aborted, commands ignored until end of transaction block");
                 }
@@ -2434,6 +2582,8 @@ impl Session {
         let db = self.db.clone();
         let storage = &db.storage;
         let cat = db.catalog(txn, &info)?;
+        self.identify(&cat);
+        (info.me, info.user, info.settings) = (self.info.me, self.info.user.clone(), self.info.settings.clone());
         let ps = self.planner_settings();
         // (the data of a COPY comes with a statement that was made ready)
         let ready = if matches!(stmt, Statement::CopyFromData { .. }) { None } else { Some(crate::resolve::ready(&cat, &info, stmt)?) };
@@ -2447,13 +2597,14 @@ impl Session {
         if let Some(r) = utility(&db, txn, &cat, &info, stmt, params, param_types, &mut self.ri) {
             return r;
         }
-        let part = Part { storage, cat: &cat, info: &info, params, param_types, ps: &ps };
+        let part = Part { storage, cat: &cat, info: &info, params, param_types, ps: &ps, checked: false };
         match stmt {
-            Statement::Vacuum { vacuum, rels } => vacuum_stmt(&cat, *vacuum, rels),
+            Statement::Vacuum { vacuum, rels } => vacuum_stmt(&cat, &info, *vacuum, rels),
             Statement::Explain { options, stmt } => explain_stmt(storage, txn, &cat, &info, options, stmt, params, param_types, &ps),
             Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => part.run_statement(txn, stmt, &mut self.ri),
             Statement::Copy(st) => {
                 let o = crate::copy::process_options(&st.options, st.is_from)?;
+                crate::roles::check_copy(&cat, &info, st)?;
                 if !st.is_from {
                     let (names, rows, cols) = match &st.query {
                         Some(q) if crate::ast::modifying(&q.with).is_some() => {
@@ -2523,22 +2674,24 @@ impl Session {
                     }
                     Some(f) if st.is_program => {
                         let data = program_read(f)?;
-                        copy_from(storage, txn, &cat, &info, st, &data, &mut self.ri)
+                        copy_from(storage, txn, &cat, &info, st, &data, &mut self.ri).map_err(|e| crate::aclcat::censor(&cat, &info, e, &st.columns))
                     }
                     Some(f) => {
                         let data = std::fs::read(f).map_err(|e| file_error(&e, format!("could not open file \"{f}\" for reading"), "COPY FROM instructs the PostgreSQL server process to read a file. You may want a client-side facility such as psql's \\copy."))?;
-                        copy_from(storage, txn, &cat, &info, st, &data, &mut self.ri)
+                        copy_from(storage, txn, &cat, &info, st, &data, &mut self.ri).map_err(|e| crate::aclcat::censor(&cat, &info, e, &st.columns))
                     }
                 }
             }
-            Statement::CopyFromData { stmt, data } => copy_from(storage, txn, &cat, &info, stmt, data, &mut self.ri),
+            Statement::CopyFromData { stmt, data } => copy_from(storage, txn, &cat, &info, stmt, data, &mut self.ri).map_err(|e| crate::aclcat::censor(&cat, &info, e, &stmt.columns)),
             Statement::Do { language, body, at } => {
+                crate::roles::check_language(&cat, &info, language)?;
                 let src = TxnRows { storage, txn, catalog: &cat };
                 crate::functions::execute_do(language, body, *at, &ExecCtx::new(&cat, &src, &[], &info))
             }
             Statement::Call(e) => {
                 let mut b = Binder::new(&cat, &info, param_types);
                 let (call, args) = b.bind_call(e)?;
+                b.check_rights()?;
                 let src = TxnRows { storage, txn, catalog: &cat };
                 let ctx = ExecCtx::new(&cat, &src, params, &info);
                 let vals = args.iter().map(|a| eval(a, &vec![], &ctx, None)).collect::<PgResult<Vec<_>>>()?;
@@ -2574,7 +2727,9 @@ impl Session {
                     return pg_err!("42P03", "cursor \"{name}\" already exists");
                 }
                 let mut b = Binder::new(&cat, &info, param_types);
-                let q = optimizer::optimize_query(b.bind_select(query)?, &cat, &ps);
+                let q = b.bind_select(query)?;
+                b.check_rights()?;
+                let q = optimizer::optimize_query(q, &cat, &ps);
                 let src = TxnRows { storage, txn, catalog: &cat };
                 let ctx = ExecCtx::new(&cat, &src, params, &info);
                 let rows = exec_query(&q, &ctx, None)?;
@@ -2666,7 +2821,11 @@ impl Session {
                 let r = ExecResult::command("SET CONSTRAINTS");
                 Ok(if warn { r.with_warning("SET CONSTRAINTS can only be used in transaction blocks") } else { r })
             }
-            Statement::Reset { name: Some(name) } if ["session_authorization", "role"].contains(&name.to_lowercase().as_str()) => Ok(ExecResult::command("RESET")),
+            Statement::Reset { name: Some(name) } if crate::roles::is_identity(name) => {
+                let v = crate::roles::check_identity(&cat, &info, name, "default")?;
+                self.set_identity(&name.to_lowercase(), &v, false)?;
+                Ok(ExecResult::command("RESET"))
+            }
             Statement::Reset { name } => {
                 let names: Vec<String> = match name {
                     Some(n) => vec![n.to_lowercase()],
@@ -2694,11 +2853,14 @@ impl Session {
                 self.info.settings = Arc::new(self.settings.clone());
                 Ok(ExecResult::command("SET"))
             }
-            // there is one user, who can only become who they are
-            Statement::Set { name, value } if ["session_authorization", "role"].contains(&name.to_lowercase().as_str()) => {
-                if *value != info.user && value != "default" && !(value == "none" && name.eq_ignore_ascii_case("role")) {
-                    return pg_err!(code::INVALID_PARAMETER_VALUE, "role \"{value}\" does not exist");
+            Statement::Set { name, value } | Statement::SetLocal { name, value } if crate::roles::is_identity(name) => {
+                let local = matches!(stmt, Statement::SetLocal { .. });
+                let v = crate::roles::check_identity(&cat, &info, name, value)?;
+                if local && self.autocommit_stmt {
+                    return Ok(ExecResult::command("SET").with_warning("SET LOCAL can only be used in transaction blocks"));
                 }
+                self.set_identity(&name.to_lowercase(), &v, local)?;
+                self.identify(&cat);
                 Ok(ExecResult::command("SET"))
             }
             Statement::Set { name, value } => {
@@ -2708,10 +2870,6 @@ impl Session {
                 Ok(ExecResult::command("SET"))
             }
             Statement::SetLocal { name, value } => {
-                if ["session_authorization", "role"].contains(&name.to_lowercase().as_str()) {
-                    let r = self.execute_with(&Statement::Set { name: name.clone(), value: value.clone() }, txn, params, param_types, info.calls.clone())?;
-                    return Ok(if self.autocommit_stmt { r.with_warning("SET LOCAL can only be used in transaction blocks") } else { r });
-                }
                 let name = name.to_lowercase();
                 let value = if value.eq_ignore_ascii_case("default") { self.default_setting(&name) } else { value.clone() };
                 if self.autocommit_stmt {
@@ -2771,14 +2929,23 @@ fn describe_dml(
     loc: crate::ast::Loc,
     alias: Option<&str>,
     returning: &crate::ast::Returning,
-    check: impl FnOnce(&mut Binder) -> PgResult<()>,
+    mode: crate::acl::AclMode,
+    check: impl FnOnce(&mut Binder, &TargetRel) -> PgResult<()>,
 ) -> PgResult<Option<Vec<OutputColumn>>> {
+    if let Some(d) = crate::syscat::lookup(table)
+        && !b.catalog.sec.is_superuser(b.session.me.role)
+    {
+        // (superusers cannot change them here either)
+        return Err(crate::acl::denied(crate::acl::Kind::Table, d.name));
+    }
     let rel = TargetRel::open(b.catalog, table).map_err(|e| crate::analyze::errpos(e, loc.get()))?;
     rel.push_scope(b, alias);
-    let r = check(b);
+    b.need_target(&rel, mode);
+    let r = check(b, &rel);
     let cols = if r.is_ok() && !returning.is_empty() { Some(b.bind_returning(returning, false).map(|(_, c)| c)) } else { None };
     b.pop_scope();
     r?;
+    b.need_below(&rel)?;
     match cols {
         Some(c) => Ok(Some(c?)),
         None => Ok(None),
@@ -3260,9 +3427,17 @@ pub(crate) fn resolve_fkey(cat: &Catalog, t: &Table, k: usize) -> PgResult<Vec<S
 /// VACUUM and ANALYZE. There is nothing to do: old row versions live in the
 /// undo log, which cleans up after itself, and the planner uses no
 /// statistics. The names are checked as PostgreSQL does.
-fn vacuum_stmt(cat: &Catalog, vacuum: bool, rels: &[(String, Vec<String>, crate::ast::Loc)]) -> PgResult<ExecResult> {
+fn vacuum_stmt(cat: &Catalog, info: &SessionInfo, vacuum: bool, rels: &[(String, Vec<String>, crate::ast::Loc)]) -> PgResult<ExecResult> {
     let mut r = ExecResult::command(if vacuum { "VACUUM" } else { "ANALYZE" });
     for (name, cols, _) in rels {
+        // vacuum_is_permitted_for_relation()
+        if let Some((_, oid)) = crate::acl::relation(cat, name)
+            && !cat.sec.owns(info.me.role, crate::acl::CLASS_DATABASE, crate::syscat::DATABASE_OID)
+            && !cat.sec.allows(crate::acl::Kind::Table, crate::acl::CLASS_REL, oid, info.me.role, crate::acl::MAINTAIN)
+        {
+            r.notices.push(("WARNING", format!("permission denied to {} \"{}\", skipping it", if vacuum { "vacuum" } else { "analyze" }, names::bare(name))));
+            continue;
+        }
         if let Some(t) = cat.tables.get(name) {
             for (i, c) in cols.iter().enumerate() {
                 if t.column_index(c).is_none() {
@@ -3305,6 +3480,7 @@ pub(crate) fn explain_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &S
         }
         s => s.clone(),
     };
+    check_rights(cat, info, &main, param_types)?;
     let with = main.with().filter(|w| !matches!(main, Statement::Select(_)) || w.modifying().is_some()).cloned();
     let mut ctes = Vec::new();
     if let Some(w) = with {
@@ -3626,6 +3802,12 @@ pub(crate) fn insert_targets(t: &TargetRel, stmt: &InsertStmt) -> PgResult<Vec<u
 pub(crate) fn eval_default(src: &dyn RowSource, cat: &Catalog, t: &Table, ci: usize, info: &SessionInfo) -> PgResult<Datum> {
     let col = &t.columns[ci];
     if col.serial || col.identity.is_some() {
+        // (an identity column needs no privileges on its sequence)
+        if col.identity.is_none()
+            && let Some(s) = crate::catalog::Sequence::owned(t, ci)
+        {
+            crate::sequence::allowed(cat, info, &s, crate::acl::USAGE | crate::acl::UPDATE)?;
+        }
         return crate::sequence::column_nextval(info, t, ci);
     }
     let of_type = if col.default.is_none() { crate::domains::type_default(&col.ty) } else { None };
@@ -3645,6 +3827,7 @@ pub(crate) fn eval_default(src: &dyn RowSource, cat: &Catalog, t: &Table, ci: us
     };
     let (e, ty) = b.bind_scalar(d).map_err(nopos)?;
     let e = b.coerce_assign(e, &ty, &col.name, &col.ty).map_err(nopos)?;
+    b.check_calls()?;
     let ctx = ExecCtx::new(cat, src, &[], info);
     eval(&e, &vec![], &ctx, None)
 }
@@ -3656,7 +3839,7 @@ pub(crate) fn check_not_null(t: &Table, row: &Row) -> PgResult<()> {
                 code::NOT_NULL_VIOLATION,
                 format!("null value in column \"{}\" of relation \"{}\" violates not-null constraint", c.name, t.name),
             )
-            .with_detail(format!("Failing row contains ({}).", format_row(row)));
+            .with_row(t.oid, row);
             e.extra().names = [Some(names::schema_of(&t.name).into()), Some(names::bare(&t.name).into()), Some(c.name.clone()), None, None];
             return Err(e);
         }
@@ -5155,7 +5338,7 @@ fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
 
     for act in &a.actions {
         match act {
-            AlterAction::SetCheckOption { .. } => return pg_err!(code::WRONG_OBJECT_TYPE, "\"{}\" is not a view", a.table),
+            AlterAction::SetViewOptions { .. } => return pg_err!(code::WRONG_OBJECT_TYPE, "\"{}\" is not a view", a.table),
             AlterAction::AddColumn { col, if_not_exists } => {
                 if t.column_index(&col.name).is_some() {
                     if *if_not_exists {
@@ -5506,7 +5689,7 @@ fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
                     f.name = to.clone();
                 }
             }
-            AlterAction::OwnerTo { role } => check_role(info, role)?,
+            AlterAction::OwnerTo { .. } => {}
             AlterAction::EnableTrigger { which, state } => crate::trigger::enable(storage, txn, cat, old.oid, &t.name, which, *state)?,
             AlterAction::AddIdentity { column, always, options } => {
                 let i = col_of(&t, column)?;
@@ -5701,7 +5884,7 @@ fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
     for n in &verify_fkeys {
         let t2 = &cat2.tables[&t.name];
         if let Some(fk) = t2.fkeys.iter().find(|f| &f.name == n) {
-            crate::ri::initial_check(storage, txn, &cat2, t2, fk)?;
+            crate::ri::initial_check(storage, txn, &cat2, info, t2, fk)?;
         }
     }
     if retype {
@@ -5766,6 +5949,7 @@ fn comment_on(storage: &Storage, txn: &Txn, cat: &Catalog, on: &crate::ast::Comm
         return Ok(ExecResult::command("COMMENT"));
     }
     let (t, target) = match on {
+        O::Role(_) => unreachable!("roles.rs does it"),
         O::Type(_) | O::Domain(_) | O::DomainConstraint(..) => unreachable!("typecmds.rs does these"),
         O::View(_) | O::Function(..) | O::Trigger(..) => unreachable!(),
         O::Table(n) => (table(n)?, T::Table),
@@ -5818,14 +6002,6 @@ fn comment_on(storage: &Storage, txn: &Txn, cat: &Catalog, on: &crate::ast::Comm
     storage.mark_ddl_shared(txn, t.oid)?;
     write_table_def(storage, txn, &t)?;
     Ok(ExecResult::command("COMMENT"))
-}
-
-/// OWNER TO: the only role is the session's user, who owns everything
-pub(crate) fn check_role(info: &SessionInfo, role: &str) -> PgResult<()> {
-    if role == info.user || matches!(role, "current_user" | "current_role" | "session_user") {
-        return Ok(());
-    }
-    pg_err!(code::UNDEFINED_OBJECT, "role \"{role}\" does not exist")
 }
 
 /// NOT NULL constraints keep their names when the table or column is
@@ -5995,7 +6171,7 @@ pub(crate) fn describe_statement(b: &mut Binder, stmt: &Statement) -> PgResult<O
     }
     Ok(match stmt {
         Statement::Select(s) => Some(b.bind_select(s)?.columns),
-        Statement::Insert(i) => describe_dml(b, &i.table, i.table_loc, i.alias.as_deref(), &i.returning, |b| {
+        Statement::Insert(i) => describe_dml(b, &i.table, i.table_loc, i.alias.as_deref(), &i.returning, crate::acl::INSERT, |b, rel| {
             if let InsertSource::Values(_) = &i.source {
                 let t = TargetRel::open(b.catalog, &i.table)?;
                 let i = &*expand_values(b, i)?;
@@ -6003,6 +6179,8 @@ pub(crate) fn describe_statement(b: &mut Binder, stmt: &Statement) -> PgResult<O
                 let i = &*assemble_targets(&t, i)?;
                 let targets = insert_targets(&t, i)?;
                 let InsertSource::Values(rows) = &i.source else { unreachable!() };
+                let n = rows.first().map_or(0, Vec::len);
+                b.modifies(crate::acl::INSERT, targets.iter().take(n).map(|&c| rel.column(c).0));
                 for row in rows {
                     for (e, &ci) in row.iter().zip(&targets) {
                         if !matches!(e, Expr::Default) {
@@ -6013,7 +6191,10 @@ pub(crate) fn describe_statement(b: &mut Binder, stmt: &Statement) -> PgResult<O
                 }
                 b.pop_scope();
             } else if let InsertSource::Select(s) = &i.source {
-                b.bind_select(s)?;
+                let n = b.bind_select(s)?.columns.len();
+                if let Ok(targets) = insert_targets(rel, i) {
+                    b.modifies(crate::acl::INSERT, targets.iter().take(n).map(|&c| rel.column(c).0));
+                }
             }
             if let Some(c) = &i.on_conflict {
                 let t = TargetRel::open(b.catalog, &i.table)?;
@@ -6021,7 +6202,7 @@ pub(crate) fn describe_statement(b: &mut Binder, stmt: &Statement) -> PgResult<O
             }
             Ok(())
         })?,
-        Statement::Update(u) => describe_dml(b, &u.table, u.table_loc, u.alias.as_deref(), &u.returning, |b| {
+        Statement::Update(u) => describe_dml(b, &u.table, u.table_loc, u.alias.as_deref(), &u.returning, crate::acl::UPDATE, |b, _| {
             let t = TargetRel::open(b.catalog, &u.table)?;
             if !u.from.is_empty() {
                 b.bind_dml_from(&u.from)?;
@@ -6033,7 +6214,7 @@ pub(crate) fn describe_statement(b: &mut Binder, stmt: &Statement) -> PgResult<O
             }
             Ok(())
         })?,
-        Statement::Delete(d) => describe_dml(b, &d.table, d.table_loc, d.alias.as_deref(), &d.returning, |b| {
+        Statement::Delete(d) => describe_dml(b, &d.table, d.table_loc, d.alias.as_deref(), &d.returning, crate::acl::DELETE, |b, _| {
             if !d.using.is_empty() {
                 b.bind_dml_from(&d.using)?;
             }
@@ -6050,6 +6231,18 @@ pub(crate) fn describe_statement(b: &mut Binder, stmt: &Statement) -> PgResult<O
     })
 }
 
+/// May the current role run the statement, with the relations and
+/// functions that it uses?
+pub(crate) fn check_rights(cat: &Catalog, info: &SessionInfo, stmt: &Statement, param_types: &[Option<DataType>]) -> PgResult<()> {
+    if cat.sec.allows_all(info.me.role) {
+        return Ok(());
+    }
+    let mut b = Binder::new(cat, info, param_types);
+    b.modifying_with = stmt.with().is_some_and(|w| w.modifying().is_some());
+    describe_statement(&mut b, stmt)?;
+    b.check_rights()
+}
+
 /// What a statement reads and writes with
 struct Part<'a> {
     storage: &'a Storage,
@@ -6058,19 +6251,29 @@ struct Part<'a> {
     params: &'a [Datum],
     param_types: &'a [Option<DataType>],
     ps: &'a Settings,
+    /// the privileges have been checked
+    checked: bool,
 }
 
 impl Part<'_> {
     fn run(&self, txn: &Txn, stmt: &Statement, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
-        let Part { storage, cat, info, params, param_types, ps } = *self;
+        let Part { storage, cat, info, params, param_types, ps, checked } = *self;
         match stmt {
-            Statement::Insert(i) => insert(storage, txn, cat, info, i, params, param_types, ri),
-            Statement::Update(u) => update(storage, txn, cat, info, u, params, param_types, ps, ri),
+            Statement::Insert(i) => insert(storage, txn, cat, info, i, params, param_types, ri).map_err(|e| crate::aclcat::censor(cat, info, e, &i.columns)),
+            Statement::Update(u) => {
+                let r = update(storage, txn, cat, info, u, params, param_types, ps, ri);
+                r.map_err(|e| crate::aclcat::censor(cat, info, e, &u.assignments.iter().map(|a| a.0.clone()).collect::<Vec<_>>()))
+            }
             Statement::Delete(d) => delete(storage, txn, cat, info, d, params, param_types, ps, ri),
-            Statement::Merge(m) => crate::merge::merge(storage, txn, cat, info, m, params, param_types, ps, ri),
+            Statement::Merge(m) => crate::merge::merge(storage, txn, cat, info, m, params, param_types, ps, ri).map_err(|e| crate::aclcat::censor(cat, info, e, &[])),
             Statement::Select(s) => {
                 let mut b = Binder::new(cat, info, param_types);
-                let q = optimizer::optimize_query(b.bind_select(s)?, cat, ps);
+                let q = b.bind_select(s)?;
+                // (with data-modifying WITH queries, that has been done)
+                if !checked && s.with.as_ref().is_none_or(|w| w.outer.is_none() && w.modifying().is_none()) {
+                    b.check_rights()?;
+                }
+                let q = optimizer::optimize_query(q, cat, ps);
                 let src = TxnRows { storage, txn, catalog: cat };
                 let ctx = ExecCtx::new(cat, &src, params, info);
                 let rows = exec_query(&q, &ctx, None)?;
@@ -6086,14 +6289,23 @@ impl Part<'_> {
     /// each runs once: when something reads what it returns, or at the end
     /// (ExecPostprocessPlan). The triggers fire after everything.
     fn run_statement(&self, txn: &Txn, stmt: &Statement, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
-        let Some(with) = stmt.with().filter(|w| w.modifying().is_some()) else { return self.run(txn, stmt, ri) };
+        let Some(with) = stmt.with().filter(|w| w.modifying().is_some()) else {
+            if !self.checked && !matches!(stmt, Statement::Select(_)) {
+                check_rights(self.cat, self.info, stmt, self.param_types)?;
+            }
+            return self.run(txn, stmt, ri);
+        };
         let binder = || {
             let mut b = Binder::new(self.cat, self.info, self.param_types);
             b.modifying_with = true;
             b
         };
         // errors of any part come before the first change
-        describe_statement(&mut binder(), stmt)?;
+        let mut all = binder();
+        describe_statement(&mut all, stmt)?;
+        if !self.checked {
+            all.check_rights()?;
+        }
         let mut b = binder();
         b.push_with(with)?;
         let mut parts = Parts { with: with.clone(), refs: with.ctes.iter().map(crate::parse_cte::cte_references).collect(), done: vec![false; with.ctes.len()] };

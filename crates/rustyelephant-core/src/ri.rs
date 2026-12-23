@@ -22,6 +22,7 @@ use crate::catalog::{Catalog, ForeignKey, Row, Table};
 use crate::error::{PgError, PgResult, code};
 use crate::exec::{ExecCtx, eval};
 use crate::plan::BExpr;
+use crate::names;
 use crate::storage::{Storage, Txn};
 use crate::ast::TriggerTiming;
 use crate::trigger::{Changed, Firing, Op};
@@ -50,6 +51,7 @@ pub fn compile_checks(cat: &Catalog, info: &crate::analyze::SessionInfo, t: &Tab
         })?;
         out.push((c.name.clone(), e));
     }
+    b.check_calls()?;
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
 }
@@ -60,7 +62,7 @@ pub fn check_row(t: &Table, checks: &[(String, BExpr)], row: &Row, ctx: &ExecCtx
         if eval(e, row, ctx, None)? == Datum::Bool(false) {
             return Err(PgError::new(code::CHECK_VIOLATION, format!("new row for relation \"{}\" violates check constraint \"{name}\"", t.name))
                 .with_constraint(&t.name, name)
-                .with_detail(format!("Failing row contains ({}).", format_row(row))));
+                .with_row(t.oid, row));
         }
     }
     Ok(())
@@ -484,10 +486,6 @@ fn types<'t>(t: &'t Table, cols: &[usize]) -> Vec<&'t DataType> {
     cols.iter().map(|&c| &t.columns[c].ty).collect()
 }
 
-fn names(t: &Table, cols: &[usize]) -> String {
-    cols.iter().map(|&c| t.columns[c].name.as_str()).collect::<Vec<_>>().join(", ")
-}
-
 fn process(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
     let cat = ctx.cat;
     // the referenced side: actions for keys that went away or changed
@@ -572,12 +570,13 @@ fn process(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
                     "23001",
                     format!("update or delete on table \"{}\" violates RESTRICT setting of foreign key constraint \"{}\" on table \"{}\"", t.name, fk.name, c.name),
                 )
-                .with_detail(format!("Key ({})=({}) is referenced from table \"{}\".", names(t, &pcols), format_row(k), c.name)));
+                .with_detail(format!("Key{} is referenced from table \"{}\".", shown_key(cat, ctx.info, t, &pcols, k), c.name)));
             }
             FkAction::Cascade if !is_update => {
                 // RI_FKey_cascade_del
                 let targets: Vec<(Vec<Datum>, Row)> = hits.into_iter().map(|(_, k, r)| (k, r)).collect();
-                let sql = format!("DELETE FROM ONLY \"public\".{} WHERE {}", qname(&c.name), where_clause(c, &fk.columns, 1));
+                let sql = format!("DELETE FROM ONLY {} WHERE {}", relation(c), where_clause(c, &fk.columns, 1));
+                owner_may(cat, ctx.info, c, &fk.columns, crate::acl::DELETE, &[]).map_err(|e| sql_context(e, &sql))?;
                 // errors of the statement itself carry its text; the RI
                 // triggers it queues fire afterwards
                 let f = Firing::new(ctx.storage, ctx.txn, cat, ctx.info, c, &[]).map(Firing::after);
@@ -623,7 +622,8 @@ fn process(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
                     FkAction::SetNull => (set_cols.iter().map(|&cc| format!("{} = NULL", qname(&c.columns[cc].name))).collect(), 1),
                     _ => (set_cols.iter().map(|&cc| format!("{} = DEFAULT", qname(&c.columns[cc].name))).collect(), 1),
                 };
-                let sql = format!("UPDATE ONLY \"public\".{} SET {} WHERE {}", qname(&c.name), sets.join(", "), where_clause(c, &fk.columns, first));
+                let sql = format!("UPDATE ONLY {} SET {} WHERE {}", relation(c), sets.join(", "), where_clause(c, &fk.columns, first));
+                owner_may(cat, ctx.info, c, &fk.columns, crate::acl::UPDATE, &set_cols).map_err(|e| sql_context(e, &sql))?;
                 let pairs = apply_update(ctx, c, changes, &set_cols).map_err(|e| sql_context(e, &sql))?;
                 let evs: Vec<Event> = pairs.into_iter().map(|(o, n)| Event::Update(o, n)).collect();
                 after_action(ctx, c, evs, Op::Update, &set_cols)?;
@@ -659,6 +659,10 @@ fn process(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
     Ok(())
 }
 
+fn relation(t: &Table) -> String {
+    format!("{}.{}", qname(names::schema_of(&t.name)), qname(names::bare(&t.name)))
+}
+
 fn qname(n: &str) -> String {
     format!("\"{}\"", n.replace('"', "\"\""))
 }
@@ -666,6 +670,26 @@ fn qname(n: &str) -> String {
 /// ri_GenerateQual(): $n OPERATOR(pg_catalog.=) "col" AND ...
 fn where_clause(t: &Table, cols: &[usize], first: usize) -> String {
     cols.iter().enumerate().map(|(j, &c)| format!("${} OPERATOR(pg_catalog.=) {}", first + j, qname(&t.columns[c].name))).collect::<Vec<_>>().join(" AND ")
+}
+
+/// ri_CheckPermissions(), and ExecCheckPermissions() for the RI queries:
+/// they run as the table's owner, who may have given privileges up
+fn owner_may(cat: &Catalog, info: &crate::analyze::SessionInfo, t: &Table, read: &[usize], mode: crate::acl::AclMode, updated: &[usize]) -> PgResult<()> {
+    use crate::acl::{CLASS_REL, Kind, Need, SELECT};
+    let owner = cat.sec.owner(CLASS_REL, t.oid);
+    if cat.sec.is_superuser(owner) {
+        return Ok(());
+    }
+    let schema = names::schema_of(&t.name);
+    if cat.schemas.get(schema).is_some_and(|s| !cat.sec.schema_allows(schema, s.oid, owner, crate::acl::USAGE)) {
+        return Err(crate::acl::denied(Kind::Schema, schema));
+    }
+    let name = |c: &usize| t.columns[*c].name.clone();
+    let mut n = Need::new(t.oid, &t.name, Kind::Table, SELECT | mode, t.columns.iter().map(|c| c.name.clone()).collect());
+    n.as_role = Some(owner);
+    n.selected = read.iter().map(name).collect();
+    n.updated = updated.iter().map(name).collect();
+    crate::acl::check(cat, info, &[n], &Default::default())
 }
 
 /// SPI's error context for an RI query
@@ -782,10 +806,17 @@ impl KeySets<'_> {
 /// Run queued checks; the first violation is the error. A referenced key
 /// that is found is locked until the transaction ends. The error can ask
 /// the caller to wait (WAIT_SQLSTATE) and run the checks again.
+/// ri_ReportViolation(): the key only for those who may read it
+fn shown_key(cat: &Catalog, info: &crate::analyze::SessionInfo, t: &Table, cols: &[usize], key: &[Datum]) -> String {
+    let names: Vec<String> = cols.iter().map(|&i| t.columns[i].name.clone()).collect();
+    if crate::aclcat::may_see(cat, info, t.oid, &names) { format!(" ({})=({})", names.join(", "), format_row(key)) } else { String::new() }
+}
+
 pub fn evaluate(storage: &Storage, txn: &Txn, cat: &Catalog, info: &crate::analyze::SessionInfo, pend: &[Pending]) -> PgResult<()> {
     if pend.is_empty() {
         return Ok(());
     }
+    let shown = |t: &Table, cols: &[usize], key: &[Datum]| shown_key(cat, info, t, cols, key);
     let mut ks = KeySets::new(storage);
     let mut locked: BTreeSet<(u32, Vec<usize>, KeyVec)> = BTreeSet::new();
     for p in pend {
@@ -811,6 +842,7 @@ pub fn evaluate(storage: &Storage, txn: &Txn, cat: &Catalog, info: &crate::analy
                 if !ks.get(txn, c, &fk.columns, &ctypes)?.contains_key(&KeyVec(own)) {
                     continue;
                 }
+                owner_may(cat, info, pt, &pcols, crate::acl::UPDATE, &[])?;
                 let present = match cmp_key(key, &ctypes, &ptypes) {
                     Some(k) => ks.get(txn, pt, &pcols, &ptypes)?.get(&KeyVec(k)).cloned(),
                     None => None,
@@ -818,7 +850,7 @@ pub fn evaluate(storage: &Storage, txn: &Txn, cat: &Catalog, info: &crate::analy
                 let Some(row_key) = present else {
                     return Err(PgError::new(code::FOREIGN_KEY_VIOLATION, format!("insert or update on table \"{}\" violates foreign key constraint \"{}\"", c.name, fk.name))
                         .with_constraint(&c.name, &fk.name)
-                        .with_detail(format!("Key ({})=({}) is not present in table \"{}\".", names(c, &fk.columns), format_row(key), pt.name)));
+                        .with_detail(format!("Key{} is not present in table \"{}\".", shown(c, &fk.columns, key), pt.name)));
                 };
                 if locked.insert((pt.oid, pcols.clone(), KeyVec(row_key.clone()))) {
                     storage.lock_key_share(txn, pt.oid, &row_key, &pcols)?;
@@ -832,6 +864,8 @@ pub fn evaluate(storage: &Storage, txn: &Txn, cat: &Catalog, info: &crate::analy
                 if ks.get(txn, pt, &pcols, &ptypes)?.contains_key(&k) {
                     continue;
                 }
+                let sql = format!("SELECT 1 FROM ONLY {} x WHERE {} FOR KEY SHARE OF x", relation(c), where_clause(c, &fk.columns, 1));
+                owner_may(cat, info, c, &fk.columns, crate::acl::UPDATE, &[]).map_err(|e| sql_context(e, &sql))?;
                 let referenced = ks.get_latest(txn, c, &fk.columns, &ptypes)?.get(&k).copied();
                 if let Some(Some(deleter)) = referenced {
                     return Err(storage.wait_error(txn, deleter));
@@ -842,7 +876,7 @@ pub fn evaluate(storage: &Storage, txn: &Txn, cat: &Catalog, info: &crate::analy
                         format!("update or delete on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\"", pt.name, fk.name, c.name),
                     )
                     .with_constraint(&c.name, &fk.name)
-                    .with_detail(format!("Key ({})=({}) is still referenced from table \"{}\".", names(pt, &pcols), format_row(key), c.name)));
+                    .with_detail(format!("Key{} is still referenced from table \"{}\".", shown(pt, &pcols, key), c.name)));
                 }
             }
         }
@@ -852,8 +886,11 @@ pub fn evaluate(storage: &Storage, txn: &Txn, cat: &Catalog, info: &crate::analy
 
 /// RI_Initial_Check(): ALTER TABLE ... ADD FOREIGN KEY / VALIDATE
 /// CONSTRAINT over the existing rows
-pub fn initial_check(storage: &Storage, txn: &Txn, cat: &Catalog, c: &Table, fk: &ForeignKey) -> PgResult<()> {
+pub fn initial_check(storage: &Storage, txn: &Txn, cat: &Catalog, info: &crate::analyze::SessionInfo, c: &Table, fk: &ForeignKey) -> PgResult<()> {
     let Some((pt, pcols)) = ref_columns(cat, fk) else { return Ok(()) };
+    // one query as the current role, or else a check of each row
+    let of = |t: &Table, cols: &[usize]| cols.iter().map(|&i| t.columns[i].name.clone()).collect::<Vec<_>>();
+    let one = crate::aclcat::may_see(cat, info, pt.oid, &of(pt, &pcols)) && crate::aclcat::may_see(cat, info, c.oid, &of(c, &fk.columns));
     let ptypes = types(pt, &pcols);
     let ctypes = types(c, &fk.columns);
     let mut ks = KeySets::new(storage);
@@ -868,6 +905,9 @@ pub fn initial_check(storage: &Storage, txn: &Txn, cat: &Catalog, c: &Table, fk:
             }
             continue;
         }
+        if !one {
+            owner_may(cat, info, pt, &pcols, crate::acl::UPDATE, &[])?;
+        }
         let present = match cmp_key(&k, &ctypes, &ptypes) {
             Some(x) => ks.get(txn, pt, &pcols, &ptypes)?.contains_key(&KeyVec(x)),
             None => false,
@@ -875,7 +915,7 @@ pub fn initial_check(storage: &Storage, txn: &Txn, cat: &Catalog, c: &Table, fk:
         if !present {
             return Err(PgError::new(code::FOREIGN_KEY_VIOLATION, format!("insert or update on table \"{}\" violates foreign key constraint \"{}\"", c.name, fk.name))
                         .with_constraint(&c.name, &fk.name)
-                .with_detail(format!("Key ({})=({}) is not present in table \"{}\".", names(c, &fk.columns), format_row(&k), pt.name)));
+                .with_detail(format!("Key{} is not present in table \"{}\".", shown_key(cat, info, c, &fk.columns, &k), pt.name)));
         }
     }
     Ok(())

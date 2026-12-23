@@ -627,7 +627,9 @@ pub fn copy_to_rows(
 ) -> PgResult<(Vec<String>, Vec<Row>, Option<Vec<usize>>)> {
     if let Some(q) = &st.query {
         let mut b = Binder::new(cat, info, &[]);
-        let q = crate::optimizer::optimize_query(b.bind_select(q)?, cat, ps);
+        let q = b.bind_select(q)?;
+        b.check_rights()?;
+        let q = crate::optimizer::optimize_query(q, cat, ps);
         let src = crate::engine::TxnRows::new(storage, txn, cat);
         let ctx = ExecCtx::new(cat, &src, params, info);
         let rows = crate::exec::exec_query(&q, &ctx, None)?;

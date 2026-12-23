@@ -40,6 +40,8 @@ struct RangeEntry {
     marks: Vec<RowMark>,
     /// the composite type of a function's rows (0: none)
     row_type: u32,
+    /// its place in Binder::needs
+    perm: Option<usize>,
 }
 
 /// The row locks a query level is asked for from above, for all its tables
@@ -133,7 +135,9 @@ impl Scope {
 /// Session information visible to SQL functions.
 #[derive(Debug, Clone, Default)]
 pub struct SessionInfo {
+    /// the name of the current role
     pub user: String,
+    pub me: crate::acl::Me,
     pub database: String,
     /// run-time settings (GUCs) as of the statement, for current_setting()
     pub settings: std::sync::Arc<std::collections::BTreeMap<String, String>>,
@@ -179,6 +183,13 @@ pub struct Binder<'a> {
     no_vars: bool,
     /// EXPLAIN: what the call just inlined became
     inlined: Option<Node>,
+    /// the privileges needed on the relations, where that matters
+    pub needs: Vec<crate::acl::Need>,
+    recording: bool,
+    /// whose privileges count: the owner of the view being expanded
+    as_role: Option<u32>,
+    /// how many query levels the views being expanded are below
+    below: usize,
     /// the user's functions called
     pub called: std::collections::BTreeSet<u32>,
     /// the address of the call that may return a set, or that CALL runs
@@ -236,7 +247,7 @@ type InlineArgs = (Vec<Typed>, usize, Option<std::sync::Arc<crate::functions::Fn
 
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, session: &'a SessionInfo, param_hints: &[Option<DataType>]) -> Self {
-        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), inlining: Vec::new(), inlined: None, no_vars: false, called: Default::default(), set_at: None, no_inline: false, call_at: None, case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), modifying_with: false, lateral_from: false, view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None, locking: Vec::new(), pushed_lock: None, marks_up: Vec::new(), lock_node: false }
+        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), inlining: Vec::new(), inlined: None, no_vars: false, needs: Vec::new(), recording: !catalog.sec.allows_all(session.me.role), as_role: None, below: 0, called: Default::default(), set_at: None, no_inline: false, call_at: None, case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), modifying_with: false, lateral_from: false, view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None, locking: Vec::new(), pushed_lock: None, marks_up: Vec::new(), lock_node: false }
     }
 
     /// For the expressions and queries of the catalog
@@ -254,6 +265,163 @@ impl<'a> Binder<'a> {
                 Some(t) => t.clone(),
             })
             .collect()
+    }
+
+    // ------------------------------------------------------------------
+    // Privileges (RTEPermissionInfo)
+    // ------------------------------------------------------------------
+
+    /// ExecCheckPermissions() for the statement that has been analyzed
+    pub fn check_rights(&self) -> PgResult<()> {
+        if !self.recording {
+            return Ok(());
+        }
+        crate::acl::check(self.catalog, self.session, &self.needs, &self.called)
+    }
+
+    /// ExecInitFunc()'s check, for the expressions of the catalog
+    pub fn check_calls(&self) -> PgResult<()> {
+        if self.called.is_empty() || !self.recording {
+            return Ok(());
+        }
+        crate::acl::check(self.catalog, self.session, &[], &self.called)
+    }
+
+    /// The relation is read
+    fn need(&mut self, oid: u32, key: &str, kind: crate::acl::Kind, columns: Vec<String>, locked: bool) -> Option<usize> {
+        if !self.recording {
+            return None;
+        }
+        let mode = crate::acl::SELECT | if locked { crate::acl::UPDATE } else { 0 };
+        let mut n = crate::acl::Need::new(oid, key, kind, mode, columns);
+        n.as_role = self.as_role;
+        n.depth = self.below + self.scopes.len();
+        n.inside = self.view_depth;
+        self.needs.push(n);
+        Some(self.needs.len() - 1)
+    }
+
+    /// The target of a statement, the only relation in the scope
+    pub fn need_target(&mut self, rel: &crate::rewrite::TargetRel, mode: crate::acl::AclMode) {
+        use crate::rewrite::TargetRel as T;
+        let (oid, key, kind) = match rel {
+            T::Table(t) => (t.oid, &t.name, crate::acl::Kind::Table),
+            T::View(v) => (v.oid, &v.name, crate::acl::Kind::View),
+        };
+        let columns = (0..rel.width()).map(|i| rel.column(i).0.to_string()).collect();
+        let k = self.need(oid, key, kind, columns, false);
+        if let Some(k) = k {
+            self.needs[k].mode = mode;
+            self.needs[k].target = true;
+        }
+        self.scope().entries[0].perm = k;
+    }
+
+    fn target_need(&mut self) -> Option<&mut crate::acl::Need> {
+        // (an action of MERGE may not see it, and VALUES has a scope of its own)
+        let hidden = |s: &Scope| s.entries.iter().chain(&s.unseen).find_map(|e| e.perm.filter(|k| self.needs[*k].target));
+        let k = self.scopes.iter().rev().find_map(hidden)?;
+        Some(&mut self.needs[k])
+    }
+
+    /// The columns of the target that get a value
+    pub fn modifies<'n>(&mut self, mode: crate::acl::AclMode, columns: impl Iterator<Item = &'n str>) {
+        if let Some(n) = self.target_need() {
+            n.mode |= mode;
+            let set = if mode == crate::acl::INSERT { &mut n.inserted } else { &mut n.updated };
+            set.extend(columns.map(str::to_string));
+        }
+    }
+
+    /// Columns of the target that are read
+    pub fn reads<'n>(&mut self, columns: impl Iterator<Item = &'n str>) {
+        if let Some(n) = self.target_need() {
+            n.mode |= crate::acl::SELECT;
+            n.selected.extend(columns.map(str::to_string));
+        }
+    }
+
+    /// rewriteTargetView(): what a change of a view needs of the relations
+    /// below it. The need of the view is the last one of its oid
+    pub fn need_below(&mut self, rel: &crate::rewrite::TargetRel) -> PgResult<()> {
+        use crate::acl::{DELETE, INSERT, UPDATE};
+        use crate::rewrite::{Command, TargetRel, level};
+        let TargetRel::View(mut v) = *rel else { return Ok(()) };
+        let Some(mut need) = self.needs.iter().rev().find(|n| n.oid == v.oid && n.mode & (INSERT | UPDATE | DELETE) != 0).cloned() else { return Ok(()) };
+        let cmd = if need.mode & UPDATE != 0 { Command::Update } else if need.mode & DELETE != 0 { Command::Delete } else { Command::Insert };
+        let cat = self.catalog;
+        loop {
+            let role = v.reads_as(&cat.sec);
+            let Some(l) = level(cat, self.session, v, cmd)? else {
+                // the triggers get the view's rows
+                if need.mode & (UPDATE | DELETE) != 0 {
+                    let mut b = Binder::plain(cat, self.session);
+                    b.bind_select(&v.query)?;
+                    let deeper = |mut n: crate::acl::Need| {
+                        n.as_role = if n.inside == 0 { role } else { n.as_role };
+                        n.depth += need.depth;
+                        n
+                    };
+                    self.needs.extend(b.needs.into_iter().map(deeper));
+                }
+                return Ok(());
+            };
+            let mut own = l.needs.into_iter().filter(|n| n.inside == 0);
+            let Some(mut base) = own.next() else { return Ok(()) };
+            self.needs.extend(own.map(|mut n| {
+                n.as_role = role;
+                n.depth += need.depth + 1;
+                n
+            }));
+            let map = |set: &std::collections::BTreeSet<String>| {
+                let at = |c: &String| need.columns.iter().position(|x| x == c).and_then(|i| l.columns.get(i));
+                set.iter().filter_map(at).filter_map(|e| if let BExpr::Column(i) = e.0 { base.columns.get(i).cloned() } else { None }).collect()
+            };
+            (base.inserted, base.updated) = (map(&need.inserted), map(&need.updated));
+            base.mode = need.mode;
+            base.as_role = role;
+            base.depth = need.depth + 1;
+            self.needs.push(base.clone());
+            need = base;
+            match cat.views.get(&l.base) {
+                Some(next) => v = next,
+                None => return Ok(()),
+            }
+        }
+    }
+
+    /// markVarForSelectPriv(): a column of the scope `level` levels up, by
+    /// its place in the row
+    fn mark(&mut self, level: usize, index: usize) {
+        if !self.recording {
+            return;
+        }
+        let s = &self.scopes[self.scopes.len() - 1 - level];
+        let Some(e) = s.entries.iter().rev().find(|e| index >= e.offset && index < e.offset + e.cols.len()) else { return };
+        let (Some(k), Some(n)) = (e.perm, e.cols[index - e.offset].attnum) else { return };
+        self.mark_column(k, n as usize - 1);
+    }
+
+    fn mark_column(&mut self, k: usize, column: usize) {
+        let n = &mut self.needs[k];
+        n.mode |= crate::acl::SELECT;
+        if let Some(c) = n.columns.get(column).cloned() {
+            n.selected.insert(c);
+        }
+    }
+
+    fn mark_system(&mut self, perm: Option<usize>, name: &str) {
+        if let Some(k) = perm {
+            self.needs[k].mode |= crate::acl::SELECT;
+            self.needs[k].selected.insert(name.to_string());
+        }
+    }
+
+    fn mark_whole(&mut self, e: &RangeEntry) {
+        if let Some(k) = e.perm {
+            self.needs[k].mode |= crate::acl::SELECT;
+            self.needs[k].whole = true;
+        }
     }
 
     fn scope(&mut self) -> &mut Scope {
@@ -290,7 +458,7 @@ impl<'a> Binder<'a> {
             offset: 0,
             scalar: false,
             nullable: false,
-            marks: vec![], row_type: 0,
+            marks: vec![], row_type: 0, perm: None,
         });
         s.width = v.columns.len();
         self.scopes.push(s);
@@ -323,6 +491,7 @@ impl<'a> Binder<'a> {
         let s = self.scope();
         let mut e = s.entries[0].clone();
         e.alias = "excluded".into();
+        e.perm = None;
         e.table_oid = None;
         s.unseen.push(e);
     }
@@ -350,7 +519,7 @@ impl<'a> Binder<'a> {
                 // the source's columns come first in a *
                 s.entries.rotate_left(1);
                 let col = ScopeCol { name: "merge_action".into(), ty: DataType::Text, hidden: true, attnum: None };
-                s.entries.push(RangeEntry { alias: MERGE.into(), table_oid: None, cols: vec![col], offset, scalar: false, nullable: false, marks: vec![], row_type: 0 });
+                s.entries.push(RangeEntry { alias: MERGE.into(), table_oid: None, cols: vec![col], offset, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None });
                 offset += 1;
             }
             // addNSItemForReturning(): only for qualified names
@@ -1242,7 +1411,7 @@ impl<'a> Binder<'a> {
                     .iter()
                     .map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: None })
                     .collect(),
-                offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0,
+                offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None,
             });
             scope.width = columns.len();
             scope.mode = Mode::NoAgg("ORDER BY");
@@ -1312,9 +1481,15 @@ impl<'a> Binder<'a> {
                             continue;
                         }
                     found = true;
+                    if let Some(k) = ent.perm {
+                        self.needs[k].mode |= crate::acl::SELECT;
+                    }
                     for (ci, c) in ent.cols.iter().enumerate() {
                         if c.hidden && qual.is_none() {
                             continue;
+                        }
+                        if let (Some(k), Some(n)) = (ent.perm, c.attnum) {
+                            self.mark_column(k, n as usize - 1);
                         }
                         if self.scope().mode != Mode::PostAgg {
                             // by position: names may repeat (?column?, joined tables)
@@ -1506,7 +1681,7 @@ impl<'a> Binder<'a> {
                 }
                 let scols: Vec<ScopeCol> = cols.iter().map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: None }).collect();
                 let width = scols.len();
-                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols: scols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0 };
+                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols: scols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 let mut plan = plan;
                 if let Plan::WorkTableScan { rel, .. } | Plan::SubqueryScan { rel, .. } = &mut plan {
@@ -1521,7 +1696,7 @@ impl<'a> Binder<'a> {
                 let t = self.session.transitions.iter().find(|t| t.name == *name).expect("found").clone();
                 let cols: Vec<ScopeCol> = t.columns.iter().map(|(n, ty)| ScopeCol { name: n.clone(), ty: ty.clone(), hidden: false, attnum: None }).collect();
                 let width = cols.len();
-                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0 };
+                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 Ok((Plan::Values { rows: (*t.rows).clone(), rel: ent.rel(name) }, vec![ent], width))
             }
@@ -1541,9 +1716,10 @@ impl<'a> Binder<'a> {
                             .enumerate()
                             .map(|(i, (n, ty))| ScopeCol { name: n.clone(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) })
                             .collect(),
-                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0,
+                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None,
                     };
                     apply_col_aliases(&mut ent, col_aliases)?;
+                    ent.perm = self.need(def.oid, def.name, if def.kind == 'v' { crate::acl::Kind::View } else { crate::acl::Kind::Table }, cols.iter().map(|c| c.0.clone()).collect(), false);
                     let rows = crate::syscat::rows(def, self.catalog, self.session);
                     let rel = Rel { system: true, ..(*ent.rel(def.name)).clone() };
                     return Ok((Plan::Values { rows, rel: rel.into() }, vec![ent], cols.len()));
@@ -1554,6 +1730,11 @@ impl<'a> Binder<'a> {
                     if self.view_depth > 32 {
                         return pg_err!("42P17", "infinite recursion detected in rules for relation \"{name}\"");
                     }
+                    let locked = self.lock_of(alias.as_deref().unwrap_or(names::bare(name))).is_some();
+                    let perm = self.need(v.oid, name, crate::acl::Kind::View, v.columns.iter().map(|c| c.0.clone()).collect(), locked);
+                    let reader = std::mem::replace(&mut self.as_role, v.reads_as(&self.catalog.sec));
+                    let below = self.below;
+                    self.below += self.scopes.len();
                     let saved_scopes = std::mem::replace(&mut self.scopes, vec![Scope::new()]);
                     let saved_ctes = std::mem::take(&mut self.ctes);
                     let saved_hidden = std::mem::take(&mut self.hidden_ctes);
@@ -1564,6 +1745,8 @@ impl<'a> Binder<'a> {
                     let mut marks = std::mem::take(&mut self.marks_up);
                     self.lock_node |= marks.is_empty() && self.lock_of(alias.as_deref().unwrap_or(names::bare(name))).is_some() && matches!(&r, Ok(q) if locks_rows(&q.plan));
                     self.view_depth -= 1;
+                    self.as_role = reader;
+                    self.below = below;
                     self.scopes = saved_scopes;
                     self.ctes = saved_ctes;
                     self.hidden_ctes = saved_hidden;
@@ -1597,11 +1780,12 @@ impl<'a> Binder<'a> {
                         alias: alias.clone().unwrap_or_else(|| names::bare(name).to_string()),
                         table_oid: Some(v.oid),
                         cols: v.columns.iter().enumerate().map(|(i, (cn, ty))| ScopeCol { name: cn.clone(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) }).collect(),
-                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0,
+                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None,
                     };
                     apply_col_aliases(&mut ent, col_aliases)?;
                     let width = n + marks.iter().map(|m| m.key.len()).sum::<usize>();
                     ent.marks = marks;
+                    ent.perm = perm;
                     return Ok((Plan::SubqueryScan { query: Box::new(q), rel: ent.rel(name) }, vec![ent], width));
                 }
                 // a sequence reads as its one data row
@@ -1614,9 +1798,10 @@ impl<'a> Binder<'a> {
                         alias: alias.clone().unwrap_or_else(|| names::bare(name).to_string()),
                         table_oid: Some(s.oid),
                         cols: cols.iter().enumerate().map(|(i, (n, ty))| ScopeCol { name: n.to_string(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) }).collect(),
-                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0,
+                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None,
                     };
                     apply_col_aliases(&mut ent, col_aliases)?;
+                    ent.perm = self.need(s.oid, name, crate::acl::Kind::Sequence, cols.iter().map(|c| c.0.to_string()).collect(), false);
                     let row = match &self.session.seq {
                         Some(ss) => crate::sequence::data_row(&ss.db.storage, s),
                         None => vec![Datum::Int8(s.params.start), Datum::Int8(0), Datum::Bool(false)],
@@ -1637,6 +1822,8 @@ impl<'a> Binder<'a> {
                 let mut width = t.columns.len();
                 let mut ent = table_entry(t, alias.as_deref(), 0);
                 apply_col_aliases(&mut ent, col_aliases)?;
+                let locked = self.lock_of(&ent.alias).is_some();
+                ent.perm = self.need(t.oid, name, crate::acl::Kind::Table, t.columns.iter().map(|c| c.name.clone()).collect(), locked);
                 let rel = ent.rel(name);
                 let mut table = name.to_string();
                 if let Some(l) = self.lock_of(&ent.alias) {
@@ -1719,7 +1906,7 @@ impl<'a> Binder<'a> {
                     cols.push(ScopeCol { name: "ordinality".into(), ty: DataType::Int8, hidden: false, attnum: None });
                 }
                 let width = cols.len();
-                let mut ent = RangeEntry { alias: alias_name, table_oid: None, cols, offset: 0, scalar, nullable: false, marks: vec![], row_type: if *ordinality { 0 } else { composite } };
+                let mut ent = RangeEntry { alias: alias_name, table_oid: None, cols, offset: 0, scalar, nullable: false, marks: vec![], row_type: if *ordinality { 0 } else { composite }, perm: None };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 let shown = match bargs.as_slice() {
                     [BExpr::UserFn { call, .. }] => names::bare(&call.func.name).to_string(),
@@ -1740,7 +1927,7 @@ impl<'a> Binder<'a> {
                     .map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: None })
                     .collect::<Vec<_>>();
                 let width = cols.len() + marks.iter().map(|m| m.key.len()).sum::<usize>();
-                let mut ent = RangeEntry { alias: alias.clone(), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks, row_type: 0 };
+                let mut ent = RangeEntry { alias: alias.clone(), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks, row_type: 0, perm: None };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 self.lock_node |= locks_itself;
                 Ok((Plan::SubqueryScan { query: Box::new(q), rel: ent.rel("") }, vec![ent], width))
@@ -1808,6 +1995,8 @@ impl<'a> Binder<'a> {
                         let r = find_in_entries(&rents, col)?.ok_or_else(|| {
                             PgError::new(code::UNDEFINED_COLUMN, format!("column \"{col}\" specified in USING clause does not exist in right table"))
                         })?;
+                        self.mark(0, l.0);
+                        self.mark(0, r.0);
                         let (le, re) = self.resolve_cmp(BExpr::Column(l.0), &l.1, BExpr::Column(r.0), &r.1, "=")?;
                         let c = BExpr::Cmp { op: CmpOp::Eq, left: Box::new(le), right: Box::new(re) };
                         let common = select_common_type(&[l.1.clone(), r.1.clone()], "JOIN/USING")?;
@@ -1866,7 +2055,7 @@ impl<'a> Binder<'a> {
                     exprs.push(e);
                     cols.push(ScopeCol { name, ty, hidden: false, attnum: None });
                 }
-                let mut ents = vec![RangeEntry { alias: String::new(), table_oid: None, cols, offset: lw + rw, scalar: false, nullable: false, marks: vec![], row_type: 0 }];
+                let mut ents = vec![RangeEntry { alias: String::new(), table_oid: None, cols, offset: lw + rw, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None }];
                 ents.extend(lents);
                 ents.extend(rents);
                 Ok((Plan::Project { input: Box::new(plan), exprs }, ents, lw + rw + n))
@@ -1922,10 +2111,15 @@ impl<'a> Binder<'a> {
                         None if name == "tableoid" && ent.table_oid.is_some() && scope.entries.iter().skip(scope.plain).any(|e| e.alias == q) => {
                             let index = ent.offset + ent.cols.len();
                             let there = if level == 0 { BExpr::Column(index) } else { BExpr::OuterColumn { levels_up: level, index } };
-                            return Ok((BExpr::Case { whens: vec![(there, BExpr::Const(Datum::Oid(ent.table_oid.unwrap())))], else_expr: None }, DataType::Oid));
+                            let e = BExpr::Case { whens: vec![(there, BExpr::Const(Datum::Oid(ent.table_oid.unwrap())))], else_expr: None };
+                            let perm = ent.perm;
+                            self.mark_system(perm, name);
+                            return Ok((e, DataType::Oid));
                         }
                         None if name == "tableoid" && ent.table_oid.is_some() => {
-                            return Ok((BExpr::Const(Datum::Oid(ent.table_oid.unwrap())), DataType::Oid));
+                            let (perm, oid) = (ent.perm, ent.table_oid.unwrap());
+                            self.mark_system(perm, name);
+                            return Ok((BExpr::Const(Datum::Oid(oid)), DataType::Oid));
                         }
                         None => return Err(self.missing_column(Some(q), name)),
                     }
@@ -1944,6 +2138,7 @@ impl<'a> Binder<'a> {
                             format!("column \"{colname}\" must appear in the GROUP BY clause or be used in an aggregate function"),
                         ));
                     }
+                    self.mark(0, idx);
                     return Ok((BExpr::Column(idx), ty));
                 }
                 if scope.mode == Mode::PostAgg {
@@ -1951,6 +2146,7 @@ impl<'a> Binder<'a> {
                     // aggregated query sees its grouped row
                     let keys = &scope.agg.as_ref().expect("aggregated scope").group_exprs;
                     if let Some(k) = keys.iter().position(|k| *k == BExpr::Column(idx)) {
+                        self.mark(level, idx);
                         return Ok((BExpr::OuterColumn { levels_up: level, index: k }, ty));
                     }
                     let alias = scope.entries.iter().find(|e| idx >= e.offset && idx < e.offset + e.cols.len()).map(|e| e.alias.clone());
@@ -1960,16 +2156,20 @@ impl<'a> Binder<'a> {
                     };
                     return pg_err!(code::GROUPING_ERROR, "subquery uses ungrouped column \"{colname}\" from outer query");
                 }
+                self.mark(level, idx);
                 return Ok((BExpr::OuterColumn { levels_up: level, index: idx }, ty));
             }
         }
         // the system column tableoid: the relation's oid
         if name == "tableoid" {
             for scope in self.scopes.iter().rev() {
-                let hits: Vec<u32> = scope.entries.iter().take(scope.plain).filter(|e| qual.is_none_or(|q| self.is_entry(e, schema, q))).filter_map(|e| e.table_oid).collect();
+                let hits: Vec<(u32, Option<usize>)> = scope.entries.iter().take(scope.plain).filter(|e| qual.is_none_or(|q| self.is_entry(e, schema, q))).filter_map(|e| Some((e.table_oid?, e.perm))).collect();
                 match hits.as_slice() {
                     [] => continue,
-                    [o] => return Ok((BExpr::Const(Datum::Oid(*o)), DataType::Oid)),
+                    [(o, perm)] => {
+                        self.mark_system(*perm, name);
+                        return Ok((BExpr::Const(Datum::Oid(*o)), DataType::Oid));
+                    }
                     _ => return pg_err!(code::AMBIGUOUS_COLUMN, "column reference \"tableoid\" is ambiguous"),
                 }
             }
@@ -2218,6 +2418,7 @@ impl<'a> Binder<'a> {
                     return Err(if star { PgError { sqlstate: code::UNDEFINED_TABLE.into(), ..e } } else { e });
                 };
                 let grouped = self.scopes[depth - 1 - level].mode == Mode::PostAgg;
+                self.mark_whole(&ent);
                 let (mut args, mut names) = (Vec::new(), Vec::new());
                 for (i, c) in ent.cols.iter().enumerate() {
                     args.push(if grouped {
@@ -2535,6 +2736,7 @@ impl<'a> Binder<'a> {
             "regexp_split_to_table" | "regexp_split_to_table_no_flags" => Srf::RegexpSplitToTable,
             "pg_get_sequence_data" => Srf::PgGetSequenceData,
             "pg_options_to_table" => Srf::PgOptionsToTable,
+            "aclexplode" => Srf::AclExplode,
             "pg_input_error_info" => Srf::InputErrorInfo,
             src if let Some(j) = crate::adt::json::JsonSrf::from_src(src) => Srf::Json(j),
             _ if !m.proc.retset => {
@@ -2987,7 +3189,7 @@ fn table_entry(t: &Table, alias: Option<&str>, offset: usize) -> RangeEntry {
             .enumerate()
             .map(|(i, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: Some(i as i16 + 1) })
             .collect(),
-        offset, scalar: false, nullable: false, marks: vec![], row_type: 0,
+        offset, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None,
     }
 }
 
@@ -3115,7 +3317,7 @@ fn find_in_entries(entries: &[RangeEntry], name: &str) -> PgResult<Option<(usize
 /// error cursor, unless the error already has one
 pub fn errpos(mut e: PgError, loc: Option<usize>) -> PgError {
     // enforce_generic_type_consistency() reports no position
-    if e.position.is_none() && !e.message.starts_with("could not determine polymorphic type") {
+    if e.position.is_none() && !e.message.starts_with("could not determine polymorphic type") && !e.message.starts_with("permission denied for function") {
         if let Some(l) = loc {
             e.position = Some(l + 1);
         }
@@ -3221,6 +3423,8 @@ pub fn is_input_error(e: &PgError) -> bool {
         // regprocin() and regprocedurein()
         || (e.sqlstate == "42883" && e.message.starts_with("function \""))
         || (e.sqlstate == "42725" && e.message.starts_with("more than one function"))
+        // regrolein(), aclitemin()
+        || (e.sqlstate == "42704" && e.message.starts_with("role \""))
         // byteain()'s hex_decode_safe() reports 22023
         || (e.sqlstate == "22023" && e.message.starts_with("invalid hexadecimal"))
 }
@@ -3681,6 +3885,7 @@ fn op_impl(r: &ResolvedOp) -> Option<OpImpl> {
     }
     match r.proname {
         "textcat" | "anytextcat" | "textanycat" => return Some(OpImpl::TextCat),
+        "aclcontains" => return Some(OpImpl::Array(crate::syscat::CatFunc::AclContains)),
         "array_cat" => return Some(OpImpl::Array(crate::syscat::CatFunc::ArrayCat)),
         "array_append" => return Some(OpImpl::Array(crate::syscat::CatFunc::ArrayAppend)),
         "array_prepend" => return Some(OpImpl::Array(crate::syscat::CatFunc::ArrayPrepend)),
@@ -4449,7 +4654,8 @@ impl Binder<'_> {
                     // current_time is time with time zone in PostgreSQL; plain time here
                     SvfOp::CurrentTime | SvfOp::Localtime => (ScalarFunc::Dt(DtOp::LocalTime), T::Time(None)),
                     SvfOp::Localtimestamp => (ScalarFunc::Dt(DtOp::LocalTimestamp), T::Timestamp(None)),
-                    SvfOp::CurrentRole | SvfOp::CurrentUser | SvfOp::User | SvfOp::SessionUser => (ScalarFunc::CurrentUser, T::Name),
+                    SvfOp::CurrentRole | SvfOp::CurrentUser | SvfOp::User => (ScalarFunc::CurrentUser, T::Name),
+                    SvfOp::SessionUser => (ScalarFunc::SessionUser, T::Name),
                     SvfOp::CurrentCatalog => (ScalarFunc::CurrentDatabase, T::Name),
                     SvfOp::CurrentSchema => (ScalarFunc::CurrentSchema, T::Name),
                 };

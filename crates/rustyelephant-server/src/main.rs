@@ -2,6 +2,8 @@
 //! runs queries on the rustyelephant-core engine. One `Session` per connection,
 //! like one backend process per connection in PostgreSQL.
 
+mod hba;
+
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
@@ -23,7 +25,7 @@ use pgwire::api::results::{
 use pgwire::api::stmt::{QueryParser, StoredStatement};
 use pgwire::api::store::PortalStore;
 use pgwire::api::{
-    ClientInfo, ClientPortalStore, METADATA_USER, PgWireConnectionState, PgWireServerHandlers, PidSecretKeyGenerator,
+    ClientInfo, ClientPortalStore, METADATA_DATABASE, METADATA_USER, PgWireConnectionState, PgWireServerHandlers, PidSecretKeyGenerator,
     RandomPidSecretKeyGenerator, Type,
 };
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
@@ -61,6 +63,8 @@ struct ConnSession {
     /// after the session, whose end includes giving up its locks and
     /// temporary tables: pg_terminate_backend() can wait for that
     _backend: rustyelephant_core::interrupt::Backend,
+    /// counts the sessions of the role
+    _counted: Arc<()>,
 }
 
 impl Drop for ConnSession {
@@ -98,11 +102,18 @@ struct Backend {
     interrupts: Interrupts,
     /// by the client's address: what the task of the connection waits for
     connections: Connections,
+    /// where pg_hba.conf is
+    dir: Option<std::path::PathBuf>,
+    /// a secret of this server's, for the exchanges with unknown roles
+    secret: [u8; 32],
+    /// by role: one reference for each of its sessions
+    sessions: Mutex<HashMap<String, Arc<()>>>,
 }
 
 type CancelKey = (i32, bytes::Bytes);
-/// Set when the session is terminated, with the session itself
-type Ending = Arc<(tokio::sync::Notify, Mutex<Option<std::sync::Weak<ConnSession>>>)>;
+/// Set when the session is terminated, with the session itself; true: the
+/// client was refused, and knows it
+type Ending = Arc<(tokio::sync::Notify, Mutex<Option<std::sync::Weak<ConnSession>>>, std::sync::atomic::AtomicBool)>;
 type Connections = Arc<Mutex<HashMap<std::net::SocketAddr, Ending>>>;
 type Interrupts = Arc<Mutex<HashMap<CancelKey, Interrupt>>>;
 
@@ -118,31 +129,41 @@ impl CancelHandler for Backend {
 }
 
 impl Backend {
+    /// The session of a client that has logged in
     fn session<C: ClientInfo>(&self, client: &C) -> Arc<ConnSession> {
-        let user = client.metadata().get(METADATA_USER).cloned().unwrap_or_else(|| "postgres".into());
+        client.session_extensions().get::<ConnSession>().expect("the client has logged in")
+    }
+
+    /// The client is who it says: start its session, if it may have one
+    fn log_in<C: ClientInfo>(&self, client: &C, user: &str) -> Result<Arc<ConnSession>, PgWireError> {
+        let counted = self.sessions.lock().unwrap_or_else(|e| e.into_inner()).entry(user.to_string()).or_default().clone();
+        let login = rustyelephant_core::roles::admit(&self.db, user, Arc::strong_count(&counted) - 1).map_err(fatal_error)?;
         let tz = client.metadata().iter().find(|(k, _)| k.eq_ignore_ascii_case("timezone")).map(|(_, v)| v.clone());
-        let db = self.db.clone();
         let (pid, secret) = client.pid_and_secret_key();
         let key = (pid, secret.to_bytes());
-        let ending = self.connections.lock().unwrap_or_else(|e| e.into_inner()).get(&client.socket_addr()).cloned();
-        let told = ending.clone();
-        let sess = client.session_extensions().get_or_insert_with(move || {
-            let mut s = Session::new(db, &user);
-            s.info.pid = pid;
-            if let Some(tz) = tz {
-                s.set_startup_param("timezone", &tz);
-            }
-            self.interrupts.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), s.interrupt.clone());
-            if let Some(n) = told {
-                s.interrupt.on_termination(move || n.0.notify_one());
-            }
-            let _backend = rustyelephant_core::interrupt::Backend::register(pid, &s.interrupt);
-            ConnSession { _backend, interrupt: s.interrupt.clone(), registry: self.interrupts.clone(), key, results: Mutex::default(), session: Mutex::new(s) }
-        });
-        if let Some(e) = ending {
-            e.1.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| Arc::downgrade(&sess));
+        let mut s = Session::new(self.db.clone(), user);
+        s.info.pid = pid;
+        s.logged_in(&login);
+        if let Some(tz) = tz {
+            s.set_startup_param("timezone", &tz);
         }
-        sess
+        self.interrupts.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), s.interrupt.clone());
+        let ending = self.ending(client);
+        if let Some(n) = ending.clone() {
+            s.interrupt.on_termination(move || n.0.notify_one());
+        }
+        let _backend = rustyelephant_core::interrupt::Backend::register(pid, &s.interrupt, login.oid);
+        let sess = ConnSession { _backend, _counted: counted, interrupt: s.interrupt.clone(), registry: self.interrupts.clone(), key, results: Mutex::default(), session: Mutex::new(s) };
+        client.session_extensions().insert(sess);
+        let sess = self.session(client);
+        if let Some(e) = ending {
+            *e.1.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&sess));
+        }
+        Ok(sess)
+    }
+
+    fn ending<C: ClientInfo>(&self, client: &C) -> Option<Ending> {
+        self.connections.lock().unwrap_or_else(|e| e.into_inner()).get(&client.socket_addr()).cloned()
     }
 
     /// The session, about to run a statement that can be cancelled
@@ -155,8 +176,111 @@ impl Backend {
 }
 
 // ----------------------------------------------------------------------
-// Startup: trust authentication (like `trust` in pg_hba.conf)
+// Startup and authentication (libpq/auth.c; the methods are in hba.rs)
 // ----------------------------------------------------------------------
+
+fn fatal_error(e: PgError) -> PgWireError {
+    let mut i = to_wire_error(e);
+    i.severity = "FATAL".into();
+    PgWireError::UserError(Box::new(i))
+}
+
+/// The exchange with a client that has to prove who it is
+struct Proving(Mutex<hba::Exchanging>);
+
+impl Backend {
+    /// ClientAuthentication(): what to ask of the client. None: nothing
+    fn challenge<C: ClientInfo>(&self, client: &C) -> Result<Option<pgwire::messages::startup::Authentication>, PgWireError> {
+        use hba::Method;
+        let user = client.metadata().get(METADATA_USER).cloned().unwrap_or_default();
+        if user.is_empty() {
+            return Err(hba::fatal("28000", "no PostgreSQL user name specified in startup packet".into()));
+        }
+        let database = client.metadata().get(METADATA_DATABASE).filter(|d| !d.is_empty()).cloned().unwrap_or_else(|| user.clone());
+        let login = rustyelephant_core::roles::login(&self.db, &user).map_err(fatal_error)?;
+        let rules = hba::Rules::read(self.dir.as_deref()).map_err(|e| {
+            eprintln!("could not load {e}");
+            hba::fatal("F0000", "could not load pg_hba.conf".into())
+        })?;
+        let ip = client.socket_addr().ip();
+        let who = || format!("host \"{}\", user \"{user}\", database \"{database}\", no encryption", ip.to_canonical());
+        let stored = login.as_ref().and_then(|l| l.password.clone());
+        match rules.method(ip, &database, &user, login.as_ref()) {
+            None => Err(hba::fatal("28000", format!("no pg_hba.conf entry for {}", who()))),
+            Some(Method::Reject) => Err(hba::fatal("28000", format!("pg_hba.conf rejects connection for {}", who()))),
+            Some(Method::Trust) => Ok(None),
+            Some(m) => {
+                let (x, ask) = hba::Exchanging::start(m, &user, stored);
+                client.session_extensions().insert(Proving(Mutex::new(x)));
+                Ok(Some(ask))
+            }
+        }
+    }
+
+    async fn enter<C>(&self, client: &mut C) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let user = client.metadata().get(METADATA_USER).cloned().unwrap_or_default();
+        let sess = self.log_in(client, &user)?;
+        let mut params = DefaultServerParameterProvider::default();
+        params.server_version = "19.0 (rustyelephant 0.1.0)".to_string();
+        {
+            let s = sess.session.lock().unwrap_or_else(|e| e.into_inner());
+            let get = |n: &str| s.info.settings.get(n).cloned().unwrap_or_default();
+            params.time_zone = get("timezone");
+            params.date_style = get("datestyle");
+            params.interval_style = get("intervalstyle");
+            params.search_path = get("search_path");
+            params.is_superuser = s.is_superuser();
+        }
+        params.session_authorization = Some(user);
+        finish_authentication(client, &params).await
+    }
+
+    async fn authenticate<C>(&self, client: &mut C, message: PgWireFrontendMessage) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        match message {
+            PgWireFrontendMessage::Startup(ref startup) => {
+                protocol_negotiation(client, startup).await?;
+                save_startup_parameters_to_metadata(client, startup);
+                let (pid, key) = self.pid_gen.generate(client);
+                client.set_pid_and_secret_key(pid, key);
+                match self.challenge(client)? {
+                    None => self.enter(client).await,
+                    Some(ask) => {
+                        client.set_state(PgWireConnectionState::AuthenticationInProgress);
+                        Ok(client.send(PgWireBackendMessage::Authentication(ask)).await?)
+                    }
+                }
+            }
+            PgWireFrontendMessage::PasswordMessageFamily(m) => {
+                let Some(p) = client.session_extensions().get::<Proving>() else { return Err(hba::fatal("08P01", "unexpected password message".into())) };
+                // (a password is hashed thousands of times)
+                let key = self.secret;
+                let reply = tokio::task::spawn_blocking(move || p.0.lock().unwrap_or_else(|e| e.into_inner()).answer(m, &key))
+                    .await
+                    .map_err(|e| PgWireError::ApiError(Box::new(e)))??;
+                match reply {
+                    hba::Reply::Ask(a) => Ok(client.send(PgWireBackendMessage::Authentication(a)).await?),
+                    hba::Reply::In(last) => {
+                        if let Some(a) = last {
+                            client.feed(PgWireBackendMessage::Authentication(a)).await?;
+                        }
+                        self.enter(client).await
+                    }
+                }
+            }
+            _ => Err(hba::fatal("08P01", "expected a password response".into())),
+        }
+    }
+}
 
 #[async_trait]
 impl StartupHandler for Backend {
@@ -166,19 +290,16 @@ impl StartupHandler for Backend {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        if let PgWireFrontendMessage::Startup(ref startup) = message {
-            protocol_negotiation(client, startup).await?;
-            save_startup_parameters_to_metadata(client, startup);
-            let (pid, key) = self.pid_gen.generate(client);
-            client.set_pid_and_secret_key(pid, key);
-            let mut params = DefaultServerParameterProvider::default();
-            params.server_version = "19.0 (rustyelephant 0.1.0)".to_string();
-            params.time_zone = self.db.default_timezone.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            params.date_style = "ISO, MDY".into();
-            params.interval_style = "postgres".into();
-            finish_authentication(client, &params).await?;
-        }
-        Ok(())
+        let Err(e) = self.authenticate(client, message).await else { return Ok(()) };
+        let Some(ending) = self.ending(client) else { return Err(e) };
+        // Nothing more is read from a client that was refused: the task
+        // that has the connection drops it (returned, the error would leave
+        // the connection ready for queries)
+        client.send(PgWireBackendMessage::ErrorResponse(ErrorInfo::from(e).into())).await?;
+        client.flush().await?;
+        ending.2.store(true, std::sync::atomic::Ordering::Relaxed);
+        ending.0.notify_one();
+        std::future::pending().await
     }
 }
 
@@ -964,6 +1085,10 @@ struct Args {
     checkpoint_secs: u64,
     max_pages: usize,
     timezone: String,
+    /// the name of the first superuser, when the data directory is made
+    superuser: Option<String>,
+    /// the name of the database: there is one
+    database: String,
     /// bytes the whole process and one statement may use
     max_memory: usize,
     statement_memory: Option<usize>,
@@ -1005,7 +1130,7 @@ fn system_timezone() -> String {
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { host: "127.0.0.1".into(), port: 5432, data: Some("data".into()), checkpoint_secs: 60, max_pages: 65536, timezone: system_timezone(), max_memory: default_max_memory(), statement_memory: None };
+    let mut a = Args { host: "127.0.0.1".into(), port: 5432, data: Some("data".into()), checkpoint_secs: 60, max_pages: 65536, timezone: system_timezone(), superuser: None, database: "postgres".into(), max_memory: default_max_memory(), statement_memory: None };
     let mut args = std::env::args().skip(1);
     while let Some(x) = args.next() {
         let mut val = |name: &str| args.next().unwrap_or_else(|| {
@@ -1020,13 +1145,15 @@ fn parse_args() -> Args {
             "--checkpoint-timeout" => a.checkpoint_secs = val("--checkpoint-timeout").parse().expect("seconds"),
             "--max-pages" => a.max_pages = val("--max-pages").parse().expect("page count"),
             "--timezone" => a.timezone = val("--timezone"),
+            "-d" | "--database" => a.database = val("--database"),
+            "-U" | "--superuser" => a.superuser = Some(val("--superuser")),
             "--max-memory" => a.max_memory = val("--max-memory").parse::<usize>().expect("megabytes") << 20,
             "--statement-memory" => a.statement_memory = Some(val("--statement-memory").parse::<usize>().expect("megabytes") << 20),
             "--help" => {
                 println!(
                     "usage: rustyelephant-server [-h HOST] [-p PORT] [-D DATADIR | --in-memory]\n\
                      \x20                           [--checkpoint-timeout SECS] [--max-pages N] [--timezone ZONE]\n\
-                     \x20                           [--max-memory MB] [--statement-memory MB]"
+                     \x20                           [--max-memory MB] [--statement-memory MB] [-U SUPERUSER] [-d DATABASE]"
                 );
                 std::process::exit(0);
             }
@@ -1087,13 +1214,23 @@ async fn serve() {
     let statement_memory = args.statement_memory.unwrap_or(args.max_memory / 2).min(args.max_memory);
     rustyelephant_core::memory::set_limits(statement_memory, args.max_memory);
     let opts = rustyelephant_core::storage::Options { max_pages: args.max_pages, ..Default::default() };
-    let db = match Database::open("postgres", args.data.as_deref(), opts) {
+    let db = match Database::open(&args.database, args.data.as_deref(), opts) {
         Ok(db) => db,
         Err(e) => {
             eprintln!("could not open data directory: {}", e.message);
             std::process::exit(1);
         }
     };
+    if let Some(name) = &args.superuser
+        && let Err(e) = rustyelephant_core::roles::name_superuser(&db, name)
+    {
+        eprintln!("could not name the superuser: {}", e.message);
+        std::process::exit(1);
+    }
+    let rules = hba::Rules::read(args.data.as_deref()).unwrap_or_else(|e| {
+        eprintln!("could not load {e}");
+        std::process::exit(1);
+    });
     match rustyelephant_core::datetime::zone_from_setting(&args.timezone) {
         Ok(tz) => *db.default_timezone.lock().unwrap_or_else(|e| e.into_inner()) = tz.name().to_string(),
         Err(_) => eprintln!("unknown time zone \"{}\", using UTC", args.timezone),
@@ -1103,7 +1240,7 @@ async fn serve() {
         Some(d) => eprintln!("data directory {} (checkpoint {}, csn {})", d.display(), st.checkpoint, st.last_csn),
         None => eprintln!("in-memory mode: nothing is written to disk"),
     }
-    let backend = Arc::new(Backend { db: db.clone(), parser: Arc::new(OxideQueryParser), pid_gen: RandomPidSecretKeyGenerator::default(), interrupts: Default::default(), connections: Default::default() });
+    let backend = Arc::new(Backend { db: db.clone(), parser: Arc::new(OxideQueryParser), pid_gen: RandomPidSecretKeyGenerator::default(), interrupts: Default::default(), connections: Default::default(), dir: args.data.clone(), secret: rustyelephant_core::scram::random(), sessions: Default::default() });
     let connections = backend.connections.clone();
     let factory = Arc::new(Factory { backend });
 
@@ -1140,7 +1277,10 @@ async fn serve() {
         eprintln!("could not bind {addr}: {e}");
         std::process::exit(1);
     });
-    eprintln!("rustyelephant listening on {addr} (trust authentication)");
+    eprintln!("rustyelephant listening on {addr}");
+    if rules.trusts_all() {
+        eprintln!("there is no pg_hba.conf: clients are trusted to be who they say they are");
+    }
     eprintln!("memory limits: {} MB, {} MB per statement", args.max_memory >> 20, statement_memory >> 20);
     loop {
         let Ok((socket, addr)) = listener.accept().await else { continue };
@@ -1158,7 +1298,11 @@ async fn serve() {
                         eprintln!("connection error: {e}");
                     }
                 }
-                _ = terminated(&ending) => farewell(&spare),
+                _ = terminated(&ending) => {
+                    if !ending.2.load(std::sync::atomic::Ordering::Relaxed) {
+                        farewell(&spare);
+                    }
+                }
             }
             connections.lock().unwrap_or_else(|e| e.into_inner()).remove(&addr);
         });

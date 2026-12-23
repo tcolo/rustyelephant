@@ -29,7 +29,7 @@ impl std::fmt::Debug for Interrupt {
 type Hook = Box<dyn Fn() + Send>;
 
 /// The sessions by pid
-static BACKENDS: LazyLock<Mutex<HashMap<i32, Interrupt>>> = LazyLock::new(Default::default);
+static BACKENDS: LazyLock<Mutex<HashMap<i32, (Interrupt, u32)>>> = LazyLock::new(Default::default);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -39,8 +39,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub struct Backend(i32);
 
 impl Backend {
-    pub fn register(pid: i32, i: &Interrupt) -> Backend {
-        lock(&BACKENDS).insert(pid, i.clone());
+    /// `role`: who logged in
+    pub fn register(pid: i32, i: &Interrupt, role: u32) -> Backend {
+        lock(&BACKENDS).insert(pid, (i.clone(), role));
         Backend(pid)
     }
 }
@@ -51,7 +52,7 @@ impl Drop for Backend {
     }
 }
 
-pub fn backend(pid: i32) -> Option<Interrupt> {
+pub fn backend(pid: i32) -> Option<(Interrupt, u32)> {
     lock(&BACKENDS).get(&pid).cloned()
 }
 

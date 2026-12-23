@@ -488,11 +488,11 @@ pub fn catalog_key(oid: u32) -> String {
 }
 
 /// Strings, each behind its length
-fn pack(items: &[String]) -> String {
+pub fn pack(items: &[String]) -> String {
     items.iter().map(|s| format!("{}:{s}", s.len())).collect()
 }
 
-fn unpack(mut s: &str) -> Option<Vec<String>> {
+pub fn unpack(mut s: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     while !s.is_empty() {
         let (n, rest) = s.split_once(':')?;

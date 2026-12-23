@@ -5,7 +5,8 @@
 # pg_restore, directory with parallel workers, INSERTs, schema and data
 # separately), each dump restored into another fresh rustyelephant and
 # dumped as plain SQL. The plain dump is also restored back into
-# PostgreSQL. Every resulting dump must equal PostgreSQL's own.
+# PostgreSQL. Every resulting dump must equal PostgreSQL's own. So does
+# pg_dumpall's of the roles.
 #   REF_PORT    reference PostgreSQL (default 5433)
 #   OXIDE_BIN   the server binary (default target/release/rustyelephant-server)
 #   OXIDE_PORT  port for the fresh servers (default 5443)
@@ -20,13 +21,21 @@ R="psql -X -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -p $REF_PORT -U postgres"
 O="-h 127.0.0.1 -p $OXIDE_PORT -U postgres"
 $R -d postgres -c "SET client_min_messages = warning" -c "DROP DATABASE IF EXISTS re_dump_src" -c "DROP DATABASE IF EXISTS re_dump_back" \
    -c "CREATE DATABASE re_dump_src" -c "CREATE DATABASE re_dump_back" >/dev/null
+NAMES='regress_dump_a, regress_dump_b, "regress Dump c"'
+$R -d postgres -c "SET client_min_messages = warning" -c "DROP ROLE IF EXISTS $NAMES" -f "$DIR/roles.sql" >/dev/null
 $R -d re_dump_src -f "$DIR/schema.sql" >/dev/null
+pg_dumpall --roles-only -h 127.0.0.1 -p $REF_PORT -U postgres > "$OUT/roles.sql"
 pg_dump -h 127.0.0.1 -p $REF_PORT -U postgres re_dump_src > "$OUT/ref.sql"
 
-start() { rm -rf "$OUT/$1"; (nohup "$BIN" -p $OXIDE_PORT -D "$OUT/$1" > "$OUT/$1.log" 2>&1 &); sleep 1; }
-stop() { pkill -f "rustyelephant-server -p $OXIDE_PORT"; sleep 0.5; }
 errs() { if [ -s "$2" ]; then echo "$1 printed:"; cat "$2"; fail=1; fi; }
 fail=0
+start() {
+  rm -rf "$OUT/$1"; (nohup "$BIN" -p $OXIDE_PORT -D "$OUT/$1" > "$OUT/$1.log" 2>&1 &); sleep 1
+  # (the one error that PostgreSQL gives too)
+  psql -X -q $O -d postgres -f "$OUT/roles.sql" 2>&1 >/dev/null | grep -v 'role "postgres" already exists' > "$OUT/$1.roles.err"
+  errs "restore of the roles" "$OUT/$1.roles.err"
+}
+stop() { pkill -f "rustyelephant-server -p $OXIDE_PORT"; sleep 0.5; }
 
 # PostgreSQL's dump into rustyelephant, and rustyelephant's dumps of it
 stop; start data
@@ -41,6 +50,7 @@ pg_dump -a --disable-triggers $O postgres > "$OUT/data-only.sql" 2>> "$OUT/dump.
 # the same after a restart
 stop; (nohup "$BIN" -p $OXIDE_PORT -D "$OUT/data" > "$OUT/data.log" 2>&1 &); sleep 1
 pg_dump $O postgres > "$OUT/restarted.sql" 2>> "$OUT/dump.err"
+pg_dumpall --roles-only $O > "$OUT/our-roles.sql" 2>> "$OUT/dump.err"
 stop
 errs "restore of PostgreSQL's dump" "$OUT/restore.err"
 errs "pg_dump" "$OUT/dump.err"
@@ -75,5 +85,6 @@ for f in plain restarted r-custom r-dir r-inserts r-colinserts r-split back; do
     echo "DIFF  $f (see $OUT/$f.diff)"; fail=1
   fi
 done
-$R -d postgres -c "DROP DATABASE re_dump_src" -c "DROP DATABASE re_dump_back" >/dev/null
+if diff -u <(norm "$OUT/roles.sql") <(norm "$OUT/our-roles.sql") > "$OUT/our-roles.diff"; then echo "ok    roles"; else echo "DIFF  roles (see $OUT/our-roles.diff)"; fail=1; fi
+$R -d postgres -c "DROP DATABASE re_dump_src" -c "DROP DATABASE re_dump_back" -c "DROP ROLE $NAMES" >/dev/null
 exit $fail

@@ -44,6 +44,8 @@ pub enum DataType {
     QChar,
     /// pg_node_tree: stored expressions (kept as SQL text here)
     NodeTree,
+    /// aclitem: a grant (kept as its text here)
+    AclItem,
     /// one-dimensional array of the element type
     Array(Box<DataType>),
     /// int2vector / oidvector: zero-based vectors used in pg_index
@@ -147,6 +149,7 @@ impl DataType {
             DataType::Name => 19,
             DataType::QChar => 18,
             DataType::NodeTree => 194,
+            DataType::AclItem => 1033,
             DataType::Int2Vector => 22,
             DataType::OidVector => 30,
             DataType::Array(e) => e.array_oid(),
@@ -191,13 +194,12 @@ impl DataType {
             19 => DataType::Name,
             18 => DataType::QChar,
             194 => DataType::NodeTree,
+            1033 => DataType::AclItem,
             22 => DataType::Int2Vector,
             30 => DataType::OidVector,
             114 => DataType::Json,
             3802 => DataType::Jsonb,
             2249 => DataType::Record,
-            // aclitem: handled as its text form
-            1033 => DataType::Text,
             1560 => DataType::Bit(0),
             1562 => DataType::Varbit(None),
             17 => DataType::Bytea,
@@ -255,6 +257,7 @@ impl DataType {
             DataType::Bit(_) => 1561,
             DataType::Varbit(_) => 1563,
             DataType::Bytea => 1001,
+            DataType::AclItem => 1034,
             DataType::NodeTree | DataType::Array(_) | DataType::Unknown | DataType::Void => 0,
             DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) => crate::pgtype::array_oid(*o),
         }
@@ -309,6 +312,7 @@ impl DataType {
             DataType::Name => "name".into(),
             DataType::QChar => "\"char\"".into(),
             DataType::NodeTree => "pg_node_tree".into(),
+            DataType::AclItem => "aclitem".into(),
             DataType::Int2Vector => "int2vector".into(),
             DataType::OidVector => "oidvector".into(),
             DataType::Array(e) => format!("{}[]", e.name()),
@@ -358,6 +362,7 @@ impl DataType {
             DataType::Name => "name",
             DataType::QChar => "char",
             DataType::NodeTree => "pg_node_tree",
+            DataType::AclItem => "aclitem",
             DataType::Int2Vector => "int2vector",
             DataType::OidVector => "oidvector",
             DataType::Array(e) => array_typname(e),
@@ -420,6 +425,7 @@ impl DataType {
             "name" => DataType::Name,
             "\"char\"" => DataType::QChar,
             "pg_node_tree" => DataType::NodeTree,
+            "aclitem" => DataType::AclItem,
             "int2vector" => DataType::Int2Vector,
             "oidvector" => DataType::OidVector,
             "json" => DataType::Json,
@@ -565,6 +571,7 @@ fn array_typname(e: &DataType) -> &'static str {
         DataType::Reg(RegKind::Role) => "_regrole",
         DataType::Name => "_name",
         DataType::QChar => "_char",
+        DataType::AclItem => "_aclitem",
         DataType::Int2Vector => "_int2vector",
         DataType::Json => "_json",
         DataType::Jsonb => "_jsonb",
@@ -1066,7 +1073,7 @@ pub fn datum_from_text(s: &str, ty: &DataType) -> PgResult<Datum> {
             Datum::Text(n)
         }
         DataType::QChar => Datum::Text(s.chars().next().map(|c| c.to_string()).unwrap_or_default()),
-        DataType::NodeTree => Datum::Text(s.to_string()),
+        DataType::NodeTree | DataType::AclItem => Datum::Text(s.to_string()),
         DataType::Int2Vector | DataType::OidVector => vector_in(s, ty)?,
         DataType::Record => return pg_err!(code::FEATURE_NOT_SUPPORTED, "input of anonymous composite types is not implemented"),
         DataType::Bit(n) => crate::adt::varbit::datum(crate::adt::varbit::bit_in(s, if *n == 0 { -1 } else { *n as i32 })?),

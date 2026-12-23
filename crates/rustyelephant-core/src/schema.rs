@@ -9,7 +9,7 @@
 use crate::analyze::SessionInfo;
 use crate::ast::*;
 use crate::catalog::{Catalog, Table};
-use crate::engine::{Database, ExecResult, cascade_notice, catalog_insert, index_sql, table_sql, utility};
+use crate::engine::{Database, ExecResult, cascade_notice, catalog_insert, index_sql, table_sql, utility_inside};
 use crate::error::{PgError, PgResult, code};
 use crate::functions::{Body, Dependent, Function};
 use crate::names::{self, Schema};
@@ -79,12 +79,9 @@ fn check_new_name(cat: &Catalog, name: &str) -> PgResult<()> {
 /// CreateSchemaCommand()
 pub fn create(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, stmt: &Statement, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
     let Statement::CreateSchema { name, owner, if_not_exists, elements } = stmt else { unreachable!() };
-    if let Some(o) = owner {
-        crate::engine::check_role(info, o)?;
-    }
     let name = match (name, owner) {
         (Some(n), _) => n.clone(),
-        (None, Some(o)) if !matches!(o.as_str(), "current_user" | "current_role" | "session_user") => o.clone(),
+        (None, Some(o)) => cat.sec.role_name(crate::roles::role_oid(cat, info, o)?),
         _ => info.user.clone(),
     };
     let r = ExecResult::command("CREATE SCHEMA");
@@ -95,12 +92,20 @@ pub fn create(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, stmt:
         return Ok(r.with_notice(format!("schema \"{name}\" already exists, skipping")));
     }
     check_new_name(cat, &name)?;
-    write_row(&db.storage, txn, &name, db.storage.alloc_oid(), NO_COMMENT)?;
+    let oid = db.storage.alloc_oid();
+    write_row(&db.storage, txn, &name, oid, NO_COMMENT)?;
+    let role = match owner {
+        Some(o) => crate::roles::role_oid(cat, info, o)?,
+        None => info.me.role,
+    };
+    crate::roles::own_schema(db, txn, info, oid, role)?;
     if elements.is_empty() {
         return Ok(r);
     }
     // the elements see the schema at the front of the search path
     let mut inside = info.clone();
+    // and belong to its owner
+    (inside.me.role, inside.user) = (role, cat.sec.role_name(role));
     let mut settings = (*info.settings).clone();
     let path = settings.get("search_path").cloned().unwrap_or_default();
     let quoted = crate::pgcat::quote_identifier(&name);
@@ -110,7 +115,7 @@ pub fn create(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, stmt:
     for e in schema_elements(elements, &name)? {
         let cat = db.catalog(txn, &inside)?;
         let e = crate::resolve::ready(&cat, &inside, &e)?;
-        let done = utility(db, txn, &cat, &inside, &e, &[], &[], ri).expect("a command that defines something")?;
+        let done = crate::engine::utility(db, txn, &cat, &inside, &e, &[], &[], ri).expect("a command that defines something")?;
         r.notices.extend(done.notices);
     }
     Ok(r)
@@ -127,6 +132,11 @@ fn schema_elements(elements: &[(Statement, Loc)], name: &str) -> PgResult<Vec<St
             Statement::CreateView(c) => (2, &c.name),
             Statement::CreateIndex(c) => (3, &c.table),
             Statement::CreateTrigger(c) => (4, &c.table),
+            // (whatever it names is found on the path)
+            Statement::Grant(_) => {
+                out.push((6, e.clone()));
+                continue;
+            }
             _ => return pg_err!(code::INTERNAL_ERROR, "unrecognized schema element"),
         };
         // setSchemaName()
@@ -170,11 +180,9 @@ pub fn comment(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str, text: Op
 }
 
 /// RenameSchema() and AlterSchemaOwner()
-pub fn alter(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, name: &str, rename: Option<&str>, owner: Option<&str>) -> PgResult<ExecResult> {
+pub fn alter(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, name: &str, rename: Option<&str>) -> PgResult<ExecResult> {
     let s = existing(cat, name)?;
-    if let Some(o) = owner {
-        crate::engine::check_role(info, o)?;
-    }
+    let _ = info;
     if let Some(to) = rename {
         if cat.schemas.contains_key(to) {
             return Err(PgError::new(DUPLICATE_SCHEMA, format!("schema \"{to}\" already exists")));
@@ -460,15 +468,11 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
             }
             _ => continue,
         };
-        utility(db, txn, &cat, info, &s, &[], &[], ri).expect("a command that defines something")?;
+        utility_inside(db, txn, &cat, info, &s, &[], &[], ri).expect("a command that defines something")?;
     }
     Ok(())
 }
 
-/// OWNER TO of a type
-pub fn check_owner(info: &SessionInfo, role: &str) -> PgResult<()> {
-    crate::engine::check_role(info, role)
-}
 
 /// CheckSetNamespace()
 pub fn check_move(from: &str, to: &str) -> PgResult<()> {
@@ -504,7 +508,12 @@ pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, list: &
     }
     // reportDependentObjects(): not those that go with their table anyway
     let table_goes = |t: &String| found.seen.contains(&Object::Table(t.clone())) || found.seen.contains(&Object::View(t.clone()));
-    let extra: Vec<&(Object, String)> = found.out.iter().rev().filter(|(o, _)| !matches!(o, Object::Schema(_)) && !matches!(o, Object::Part(_, Some(t)) if table_goes(t))).collect();
+    let goes = |o: &Object| match o {
+        Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Part(_, Some(t)) => table_goes(t),
+        Object::Attribute(t, _) => found.seen.contains(&Object::Type(*t)),
+        _ => false,
+    };
+    let extra: Vec<&(Object, String)> = found.out.iter().rev().filter(|(o, _)| !matches!(o, Object::Schema(_)) && !goes(o)).collect();
     if !extra.is_empty() && !cascade {
         let what = match gone.as_slice() {
             [n] => format!("cannot drop schema {} because other objects depend on it", crate::pgcat::quote_identifier(n)),
@@ -543,7 +552,7 @@ pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, list: &
         if matches!(&s, Statement::DropView { names, .. } | Statement::DropTable { names, .. } | Statement::DropSequence { names, .. } if names.is_empty()) {
             continue;
         }
-        utility(db, txn, &cat, info, &s, &[], &[], ri).expect("a command that defines something")?;
+        utility_inside(db, txn, &cat, info, &s, &[], &[], ri).expect("a command that defines something")?;
     }
     for n in gone {
         remove_row(&db.storage, txn, n)?;

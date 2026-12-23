@@ -361,8 +361,7 @@ pub fn alter(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, domain
             }
             set_schema(storage, txn, cat, &mut t, to)?;
         }
-        A::Owner(o) => {
-            schema::check_owner(info, o)?;
+        A::Owner(_) => {
             if !old.own() {
                 return Err(row_type(&old));
             }

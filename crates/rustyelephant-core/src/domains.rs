@@ -43,7 +43,9 @@ pub fn bind_check(cat: &Catalog, info: &SessionInfo, base: &DataType, e: &Expr) 
     let mut b = Binder::plain(cat, info);
     b.push_table_scope(&value_table(base), None);
     b.set_expr_kind("check constraints");
-    b.bind_bool(e, "CHECK").map_err(|e| PgError { position: None, ..e })
+    let e = b.bind_bool(e, "CHECK").map_err(|e| PgError { position: None, ..e })?;
+    b.check_calls()?;
+    Ok(e)
 }
 
 impl Checks {

@@ -465,6 +465,12 @@ fn not_read_only(info: &SessionInfo, s: &Sequence, what: &str) -> PgResult<()> {
     Ok(())
 }
 
+/// Has the role one of these privileges?
+pub fn allowed(cat: &Catalog, info: &SessionInfo, s: &Sequence, mode: crate::acl::AclMode) -> PgResult<()> {
+    use crate::acl::{CLASS_REL, Kind, denied};
+    if cat.sec.allows(Kind::Sequence, CLASS_REL, s.oid, info.me.role, mode) { Ok(()) } else { Err(denied(Kind::Sequence, names::bare(&s.name))) }
+}
+
 /// nextval()
 pub fn nextval(info: &SessionInfo, s: &Sequence) -> PgResult<i64> {
     not_read_only(info, s, "nextval()")?;
@@ -495,7 +501,9 @@ pub fn lastval(info: &SessionInfo, cat: &Catalog) -> PgResult<i64> {
     if cat.sequence_by_oid(oid).is_none() {
         return Err(undefined());
     }
-    st.last.get(&oid).copied().ok_or_else(undefined)
+    let v = st.last.get(&oid).copied().ok_or_else(undefined)?;
+    allowed(cat, info, cat.sequence_by_oid(oid).expect("just seen"), crate::acl::USAGE | crate::acl::SELECT)?;
+    Ok(v)
 }
 
 /// SetSequence(): setval(seq, value[, is_called])
@@ -745,7 +753,7 @@ fn lookup<'c>(cat: &'c Catalog, name: &str) -> PgResult<Option<&'c Sequence>> {
 }
 
 /// AlterSequence() and ALTER SEQUENCE ... RENAME / OWNER TO
-pub fn alter_sequence(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, name: &str, if_exists: bool, action: &AlterSeqAction) -> PgResult<ExecResult> {
+pub fn alter_sequence(storage: &Storage, txn: &Txn, cat: &Catalog, _info: &SessionInfo, name: &str, if_exists: bool, action: &AlterSeqAction) -> PgResult<ExecResult> {
     let Some(seq) = lookup(cat, name)? else {
         if if_exists {
             return Ok(ExecResult::command("ALTER SEQUENCE").with_notice(format!("relation \"{name}\" does not exist, skipping")));
@@ -758,8 +766,7 @@ pub fn alter_sequence(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Sessio
             crate::schema::rename_relation(storage, txn, cat, &seq.name, to)?;
             Ok(ExecResult::command("ALTER SEQUENCE"))
         }
-        AlterSeqAction::OwnerTo(role) => {
-            crate::engine::check_role(info, role)?;
+        AlterSeqAction::OwnerTo(_) => {
             Ok(ExecResult::command("ALTER SEQUENCE"))
         }
         AlterSeqAction::Options(opts) => {

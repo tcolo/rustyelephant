@@ -79,6 +79,9 @@ pub fn is_reserved_keyword(w: &str) -> bool {
 /// need more stack per level than those over expressions
 const JOIN_LEVELS: usize = 10;
 
+#[path = "parse_role.rs"]
+mod parse_role;
+
 struct Parser<'a> {
     toks: Vec<Spanned>,
     i: usize,
@@ -354,6 +357,8 @@ impl<'a> Parser<'a> {
                 "create" => self.create(),
                 "alter" => self.alter(),
                 "drop" => self.drop(),
+                "grant" | "revoke" => self.grant(),
+                "reassign" => self.reassign_owned(),
                 "copy" => self.copy(),
                 "truncate" => {
                     self.next();
@@ -512,6 +517,8 @@ impl<'a> Parser<'a> {
                         let name = self.ident()?;
                         self.expect_kw("on")?;
                         CommentOn::Trigger(name, self.qualified_name()?)
+                    } else if self.eat_kw("role") {
+                        CommentOn::Role(self.role_id()?)
                     } else if self.eat_kw("schema") {
                         CommentOn::Schema(self.ident()?)
                     } else if let Some(kind) = self.routine_kind() {
@@ -959,21 +966,18 @@ impl<'a> Parser<'a> {
             if_not_exists = true;
         }
         let name = if self.is_kw("authorization") { None } else { Some(self.ident()?) };
-        let owner = if self.eat_kw("authorization") { Some(self.ident()?) } else { None };
+        let owner = if self.eat_kw("authorization") { Some(self.role_spec()?) } else { None };
         let mut elements = Vec::new();
         while self.is_kw("create") || self.is_kw("grant") {
             let loc = self.loc();
-            if self.is_kw("grant") {
-                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "GRANT is not implemented yet"));
-            }
             if if_not_exists {
                 return Err(crate::analyze::errpos(PgError::new(code::FEATURE_NOT_SUPPORTED, "CREATE SCHEMA IF NOT EXISTS cannot include schema elements"), loc.get()));
             }
             let start = self.toks[self.i].pos;
             self.first_name = None;
-            let s = self.create()?;
+            let s = if self.is_kw("grant") { self.grant()? } else { self.create()? };
             // schema_stmt
-            if !matches!(s, Statement::CreateTable(_) | Statement::CreateView(_) | Statement::CreateIndex(_) | Statement::CreateSequence { .. } | Statement::CreateTrigger(_)) {
+            if !matches!(s, Statement::Grant(_) | Statement::CreateTable(_) | Statement::CreateView(_) | Statement::CreateIndex(_) | Statement::CreateSequence { .. } | Statement::CreateTrigger(_)) {
                 self.i = self.toks.iter().position(|t| t.pos == start).map_or(self.i, |i| i + 1);
                 return Err(self.syntax_error());
             }
@@ -1071,6 +1075,9 @@ impl<'a> Parser<'a> {
         }
         if or_replace {
             return Err(self.statement_not_implemented("CREATE OR REPLACE"));
+        }
+        if let Some(s) = self.create_role()? {
+            return Ok(s);
         }
         if self.eat_kw("schema") {
             return self.create_schema();
@@ -1561,6 +1568,9 @@ impl<'a> Parser<'a> {
     /// ALTER TABLE / ALTER INDEX (gram.y AlterTableStmt, RenameStmt)
     fn alter(&mut self) -> PgResult<Statement> {
         self.expect_kw("alter")?;
+        if let Some(s) = self.alter_role()? {
+            return Ok(s);
+        }
         if let Some(kind) = self.routine_kind() {
             let name = self.function_with_argtypes()?;
             let action = if self.eat_kw("rename") {
@@ -1568,7 +1578,7 @@ impl<'a> Parser<'a> {
                 AlterFunctionAction::Rename(self.ident()?)
             } else if self.eat_kw("owner") {
                 self.expect_kw("to")?;
-                AlterFunctionAction::Owner(self.ident()?)
+                AlterFunctionAction::Owner(self.role_spec()?)
             } else if self.is_kw("set") && self.is_kw_at(1, "schema") {
                 self.next();
                 self.next();
@@ -1614,7 +1624,7 @@ impl<'a> Parser<'a> {
                 AlterSeqAction::Rename(self.ident()?)
             } else if self.eat_kw("owner") {
                 self.expect_kw("to")?;
-                AlterSeqAction::OwnerTo(self.ident()?)
+                AlterSeqAction::OwnerTo(self.role_spec()?)
             } else if self.is_kw("set") && self.is_kw_at(1, "schema") {
                 self.next();
                 self.next();
@@ -1640,7 +1650,7 @@ impl<'a> Parser<'a> {
             } else {
                 self.expect_kw("owner")?;
                 self.expect_kw("to")?;
-                owner = Some(self.ident()?);
+                owner = Some(self.role_spec()?);
             }
             return Ok(Statement::AlterSchema { name, rename, owner });
         }
@@ -1682,8 +1692,8 @@ impl<'a> Parser<'a> {
         if view && (self.is_kw("set") || self.is_kw("reset")) && self.peek_at(1) == &Token::LParen {
             let set = self.is_kw("set");
             self.next();
-            let option = self.view_options(set)?;
-            return Ok(Statement::AlterTable(AlterTableStmt { view, table, if_exists, actions: vec![AlterAction::SetCheckOption { option }] }));
+            let options = self.view_options(set)?;
+            return Ok(Statement::AlterTable(AlterTableStmt { view, table, if_exists, actions: vec![AlterAction::SetViewOptions { options }] }));
         }
         let mut actions = Vec::new();
         loop {
@@ -1732,7 +1742,7 @@ impl<'a> Parser<'a> {
         if self.is_kw("owner") && self.is_kw_at(1, "to") {
             self.next();
             self.next();
-            return Ok(AlterAction::OwnerTo { role: self.ident()? });
+            return Ok(AlterAction::OwnerTo { role: self.role_spec()? });
         }
         if self.is_kw("set") && self.is_kw_at(1, "schema") {
             self.next();
@@ -2384,7 +2394,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("owner") {
             self.expect_kw("to")?;
-            return done(A::Owner(self.ident()?));
+            return done(A::Owner(self.role_spec()?));
         }
         if self.is_kw("set") && self.is_kw_at(1, "schema") {
             self.next();
@@ -2937,7 +2947,12 @@ impl<'a> Parser<'a> {
             self.expect(&Token::RParen)?;
         }
         let mut comments = if self.eat_kw("comments") { self.view_comments()? } else { vec![] };
-        let mut check_option = if self.eat_kw("with") { self.view_options(true)? } else { None };
+        let (mut check_option, mut invoker) = (None, None);
+        if self.eat_kw("with") {
+            for (n, v) in self.view_options(true)? {
+                *(if n == "check_option" { &mut check_option } else { &mut invoker }) = v;
+            }
+        }
         self.expect_kw("as")?;
         let start = self.toks[self.i].pos;
         let query = self.select_stmt()?;
@@ -2962,14 +2977,14 @@ impl<'a> Parser<'a> {
         if self.eat_kw("comments") {
             comments = self.view_comments()?;
         }
-        Ok(Statement::CreateView(Box::new(CreateViewStmt { name, temp_on: None, or_replace, columns, col_types, query, query_sql, check_option, defaults, comments })))
+        Ok(Statement::CreateView(Box::new(CreateViewStmt { name, temp_on: None, or_replace, columns, col_types, query, query_sql, check_option, invoker, defaults, comments })))
     }
 
     /// reloptions of a view: (check_option = local | cascaded), or just
     /// their names for RESET
-    fn view_options(&mut self, values: bool) -> PgResult<Option<String>> {
+    fn view_options(&mut self, values: bool) -> PgResult<Vec<(String, Option<String>)>> {
         self.expect(&Token::LParen)?;
-        let mut found = None;
+        let mut found: Vec<(String, Option<String>)> = Vec::new();
         loop {
             let name = self.label()?;
             let value = if self.eat_op("=") {
@@ -2987,10 +3002,17 @@ impl<'a> Parser<'a> {
                         return Err(PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for enum option \"check_option\": {v}"))
                             .with_detail("Valid values are \"local\" and \"cascaded\"."));
                     }
-                    found = Some(v);
+                    found.push((name, Some(v)));
                 }
-                "check_option" => {}
-                "security_barrier" | "security_invoker" => {
+                "security_invoker" if values => {
+                    let v = value.unwrap_or_else(|| "true".into());
+                    if crate::roles::parse_bool(&v).is_none() {
+                        return Err(PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for boolean option \"security_invoker\": {v}")));
+                    }
+                    found.push((name, Some(v)));
+                }
+                "check_option" | "security_invoker" => found.push((name, None)),
+                "security_barrier" => {
                     return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("the view option {name} is not implemented yet")));
                 }
                 _ => return Err(PgError::new(code::INVALID_PARAMETER_VALUE, format!("unrecognized parameter \"{name}\""))),
@@ -3005,6 +3027,9 @@ impl<'a> Parser<'a> {
 
     fn drop(&mut self) -> PgResult<Statement> {
         self.expect_kw("drop")?;
+        if let Some(s) = self.drop_role()? {
+            return Ok(s);
+        }
         if let Some(kind) = self.routine_kind() {
             let if_exists = self.eat_kw("if");
             if if_exists {
@@ -5194,7 +5219,7 @@ impl<'a> Parser<'a> {
                 }
                 Ok(Expr::Func { name: w.to_string(), args, star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc: at })
             }
-            "current_user" | "session_user" | "user" | "current_catalog" | "current_schema" => {
+            "current_user" | "current_role" | "session_user" | "user" | "current_catalog" | "current_schema" => {
                 self.next();
                 // current_schema / current_catalog may also be written with ()
                 if (w == "current_schema" || w == "current_catalog") && self.peek() == &Token::LParen && self.peek_at(1) == &Token::RParen {

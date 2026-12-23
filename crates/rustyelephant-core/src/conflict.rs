@@ -31,6 +31,7 @@ pub(crate) enum SetTo {
 /// The assignments of a set_clause_list, by column of `rel`, bound in the
 /// current scope
 pub(crate) fn bind_set(b: &mut Binder, rel: &TargetRel, u: &UpdateStmt) -> PgResult<Vec<(usize, SetTo)>> {
+    b.modifies(crate::acl::UPDATE, u.assignments.iter().filter_map(|a| rel.column_index(&a.0)).map(|c| rel.column(c).0));
     b.set_expr_kind("UPDATE");
     for (n, exists) in &u.multi {
         if let (BExpr::SubLink { plan, .. }, _) = b.bind_scalar(exists)?
@@ -115,6 +116,13 @@ pub(crate) fn analyze(b: &mut Binder, rel: &TargetRel, c: &OnConflict, returning
         b.mention_excluded();
     }
     let mut elems = None;
+    if let Some(n) = c.infer.as_ref().and_then(|i| i.constraint.as_ref())
+        && let TargetRel::Table(t) = rel
+    {
+        // the columns of the constraint are read
+        let cols = t.unique.iter().find(|u| u.name == *n).map(|u| u.columns.clone()).unwrap_or_default();
+        b.reads(cols.iter().map(|&c| rel.column(c).0));
+    }
     if let Some(infer) = &c.infer {
         if infer.constraint.is_none() {
             // resolve_unique_index_expr()
