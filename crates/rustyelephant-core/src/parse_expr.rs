@@ -56,10 +56,17 @@ pub trait ParseState {
     fn srf_as_funcexpr(&self) -> bool {
         false
     }
-    /// may the call at hand return a set?
-    fn set_allowed(&mut self, _e: &Expr) -> bool {
-        self.srf_as_funcexpr()
+    /// check_srf_call_placement(): may this call return a set?
+    fn place_srf(&mut self, _e: &Expr, _loc: Option<usize>) -> PgResult<()> {
+        if self.srf_as_funcexpr() { Ok(()) } else { pg_err!(code::FEATURE_NOT_SUPPORTED, "set-returning functions are not allowed in DEFAULT expressions") }
     }
+    /// p_last_srf: how many of them there were, and where the last one is
+    fn last_srf(&self) -> (usize, Option<usize>) {
+        (0, None)
+    }
+    /// The same call in FILTER: nothing there may return a set
+    fn begin_filter(&mut self) {}
+    fn end_filter(&mut self) {}
     /// only for deparsing: calls stay without their default arguments
     fn deparsing(&self) -> bool {
         true
@@ -144,6 +151,9 @@ struct CheckState<'c> {
 }
 
 impl ParseState for CheckState<'_> {
+    fn place_srf(&mut self, _e: &Expr, _loc: Option<usize>) -> PgResult<()> {
+        pg_err!(code::FEATURE_NOT_SUPPORTED, "set-returning functions are not allowed in check constraints")
+    }
     fn column_ref(&mut self, parts: &[String]) -> PgResult<Node> {
         let name = match parts {
             // replace_domain_constraint_value()
@@ -195,6 +205,20 @@ pub fn cook_value(e: &Expr, table: &str, cols: &[(String, DataType)]) -> PgResul
 /// transformExpr() and the coercion builders, over a ParseState
 pub struct Transformer<'a> {
     pub ps: &'a mut dyn ParseState,
+}
+
+/// expression_returns_set()
+pub fn returns_set(n: &Node) -> bool {
+    let mut found = false;
+    n.clone().map(&mut |x| {
+        found |= match x {
+            Node::FuncExpr { funcid, .. } => pgcat::proc_row(*funcid).is_some_and(|p| p.retset),
+            Node::Bound { expr, .. } => crate::optimizer::has_set(expr),
+            _ => false,
+        };
+        None
+    });
+    found
 }
 
 fn unsupported(what: &str) -> PgError {
@@ -350,7 +374,13 @@ impl Transformer<'_> {
             // row comparisons: make_row_comparison_op()
             Expr::BinaryOp { op, left, right, .. } if matches!((&**left, &**right), (Expr::Row { .. }, Expr::Row { .. })) && op != "and" && op != "or" => {
                 let (Expr::Row { items: l, .. }, Expr::Row { items: r, .. }) = (&**left, &**right) else { unreachable!() };
+                let (l, r) = (self.row_items(l)?, self.row_items(r)?);
                 self.row_comparison(op, l, r)
+            }
+            // (a, b) op (SELECT ...)
+            Expr::BinaryOp { op, left, right, loc } if matches!((&**left, &**right), (Expr::Row { .. }, Expr::ScalarSubquery(..))) && op != "and" && op != "or" => {
+                let Expr::ScalarSubquery(query, _) = &**right else { unreachable!() };
+                self.transform_sublink_test(crate::plan::SubLinkKind::RowCompare, op, left, query, loc.get())
             }
             Expr::IsNull { expr, negated, .. } if matches!(&**expr, Expr::Row { .. }) => {
                 // a row IS NULL when every field is; IS NOT NULL when none is
@@ -395,23 +425,13 @@ impl Transformer<'_> {
                 };
                 Ok(Node::SubLink { kind, test: None, query: Box::new(q), ty })
             }
-            Expr::InSubquery { expr, query, negated, .. } => self.transform_in_sublink(expr, query, *negated),
-            Expr::AnyAllSubquery { op, left, query, all, .. } => {
-                // = ANY is IN; any other operator compares the left operand
-                // with each row: op ANY/ALL over ARRAY(subquery)
-                if op == "=" && !*all {
-                    return self.transform_in_sublink(left, query, false);
-                }
-                let l = self.transform_expr(left)?;
-                let q = self.ps.subquery(query)?;
-                if q.columns.len() != 1 {
-                    return pg_err!(code::SYNTAX_ERROR, "subquery has too many columns");
-                }
-                let col = q.columns[0].ty.clone();
-                let elem = if col == DataType::Unknown { DataType::Text } else { col };
-                let arr = Node::SubLink { kind: crate::plan::SubLinkKind::Array, test: None, query: Box::new(q.clone()), ty: DataType::Array(Box::new(elem)) };
-                let saop = self.make_scalar_array_op(op, !*all, l, arr)?;
-                Ok(Node::SubLink { kind: crate::plan::SubLinkKind::Quantified, test: Some(Box::new(saop)), query: Box::new(q), ty: DataType::Bool })
+            Expr::InSubquery { expr, query, negated, loc } => {
+                let s = self.transform_sublink_test(crate::plan::SubLinkKind::AnyTest, "=", expr, query, loc.get())?;
+                Ok(if *negated { Node::BoolExpr { op: BoolOp::Not, args: vec![s] } } else { s })
+            }
+            Expr::AnyAllSubquery { op, left, query, all, loc } => {
+                let kind = if *all { crate::plan::SubLinkKind::AllTest } else { crate::plan::SubLinkKind::AnyTest };
+                self.transform_sublink_test(kind, op, left, query, loc.get())
             }
             Expr::Param(n, _) => self.ps.param_ref(*n),
             Expr::Literal(l, _) => Ok(self.make_const(l)),
@@ -674,30 +694,63 @@ impl Transformer<'_> {
         Ok(Node::SubscriptingRef { container: Box::new(c), index: Box::new(i), ty: elem_ty })
     }
 
-    /// transformSubLink() for ANY_SUBLINK from IN: the left operand and the
-    /// subquery's column are brought to their common type
-    fn transform_in_sublink(&mut self, expr: &Expr, query: &ast::SelectStmt, negated: bool) -> PgResult<Node> {
-        let l = self.transform_expr(expr)?;
+    /// transformSubLink() for ANY, ALL and a row compared with a subquery:
+    /// the test on a row of the subquery, whose columns are PARAM_SUBLINKs
+    fn transform_sublink_test(&mut self, kind: crate::plan::SubLinkKind, op: &str, left: &Expr, query: &ast::SelectStmt, loc: Option<usize>) -> PgResult<Node> {
+        use crate::analyze::errpos;
+        use crate::plan::{BExpr, Plan, SubLinkKind};
         let mut q = self.ps.subquery(query)?;
-        if q.columns.len() != 1 {
-            return pg_err!(code::SYNTAX_ERROR, "subquery has too many columns");
+        let l = match left {
+            Expr::Row { items, .. } => self.row_items(items)?,
+            e => vec![(self.transform_expr(e)?, if matches!(e, Expr::Literal(Literal::String(_), _)) { e.location() } else { None })],
+        };
+        let (have, want) = (q.columns.len(), l.len());
+        if have != want {
+            return Err(errpos(PgError::new(code::SYNTAX_ERROR, format!("subquery has too {} columns", if have > want { "many" } else { "few" })), loc));
         }
-        let lt = expr_type(&l);
-        let st = q.columns[0].ty.clone();
-        let common = self.select_common_type(&[l.clone(), Node::Const { ty: st.oid(), typmod: -1, value: Datum::Null }], "IN", &[])?;
-        let l = self.coerce_to_common_type(l, common, "IN")?;
-        let _ = lt;
-        if st.oid() != common {
-            let to = DataType::from_oid(common).ok_or_else(|| unsupported("this IN subquery"))?;
-            let plan = std::mem::replace(&mut q.plan, crate::plan::Plan::Result);
-            q.plan = crate::plan::Plan::Project {
-                input: Box::new(plan),
-                exprs: vec![crate::plan::BExpr::Cast { expr: Box::new(crate::plan::BExpr::Column(0)), from: st, to: to.clone(), explicit: false }],
+        let right = q.columns.iter().enumerate().map(|(index, c)| (Node::SubValue { index, ty: c.ty.clone() }, None)).collect();
+        let test = self.row_comparison(op, l, right).map_err(|e| errpos(e, loc))?;
+        // subplan_is_hashable(), testexpr_is_hashable(): columns that are
+        // equal to values of their own type can be looked up
+        if kind == SubLinkKind::AnyTest && op == "=" && !self.ps.deparsing() {
+            let ops = match &test {
+                Node::BoolExpr { args, .. } => args.clone(),
+                n => vec![n.clone()],
             };
-            q.columns[0].ty = to;
+            let mut keys = Vec::new();
+            let mut types = Vec::new();
+            for (o, c) in ops.iter().zip(&q.columns) {
+                let Node::OpExpr { args, .. } = o else { break };
+                let (a, b) = (expr_type(&args[0]), expr_type(&args[1]));
+                // int4 = int8 and the like: as the type that has both
+                let common = if a == b { Some(a) } else { self.select_common_type(&args[..], "IN", &[]).ok() };
+                let Some(ty) = common.and_then(DataType::from_oid) else { break };
+                keys.push(if a == ty.oid() { args[0].clone() } else { self.coerce_to_common_type(args[0].clone(), ty.oid(), "IN")? });
+                types.push(if c.ty.oid() == ty.oid() { c.ty.clone() } else { ty });
+            }
+            if keys.len() == have {
+                if q.columns.iter().zip(&types).any(|(c, t)| c.ty != *t) {
+                    let plan = std::mem::replace(&mut q.plan, Plan::Result);
+                    let exprs = q
+                        .columns
+                        .iter()
+                        .zip(&types)
+                        .enumerate()
+                        .map(|(i, (c, t))| if c.ty == *t { BExpr::Column(i) } else { BExpr::Cast { expr: Box::new(BExpr::Column(i)), from: c.ty.clone(), to: t.clone(), explicit: false } })
+                        .collect();
+                    q.plan = Plan::Project { input: Box::new(plan), exprs };
+                    q.columns.iter_mut().zip(types).for_each(|(c, t)| c.ty = t);
+                }
+                let test = if have == 1 {
+                    keys.pop().expect("one column")
+                } else {
+                    let names = (1..=have).map(|i| format!("f{i}")).collect();
+                    Node::RowExpr { args: keys, explicit: true, names, nullable: false, ty: pgcat::RECORDOID, whole: None }
+                };
+                return Ok(Node::SubLink { kind: SubLinkKind::Any, test: Some(Box::new(test)), query: Box::new(q), ty: DataType::Bool });
+            }
         }
-        let s = Node::SubLink { kind: crate::plan::SubLinkKind::Any, test: Some(Box::new(l)), query: Box::new(q), ty: DataType::Bool };
-        Ok(if negated { Node::BoolExpr { op: BoolOp::Not, args: vec![s] } } else { s })
+        Ok(Node::SubLink { kind, test: Some(Box::new(test)), query: Box::new(q), ty: DataType::Bool })
     }
 
     /// make_row_comparison_op(): = is the AND of the fields' =, <> the OR of
@@ -740,14 +793,14 @@ impl Transformer<'_> {
         Ok(out)
     }
 
-    fn row_comparison(&mut self, op: &str, l: &[Expr], r: &[Expr]) -> PgResult<Node> {
-        let (l, r) = (self.row_items(l)?, self.row_items(r)?);
+    fn row_comparison(&mut self, op: &str, l: Vec<(Node, Option<usize>)>, r: Vec<(Node, Option<usize>)>) -> PgResult<Node> {
         if l.len() != r.len() {
             return pg_err!(code::SYNTAX_ERROR, "unequal number of entries in row expressions");
         }
         if l.is_empty() {
             return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot compare rows of zero length");
         }
+        let single = l.len() == 1;
         let mut ops = Vec::new();
         let mut eqs = Vec::new();
         for ((x, a), (y, b)) in l.into_iter().zip(r) {
@@ -759,20 +812,21 @@ impl Transformer<'_> {
             if expr_type(&c) != BOOLOID {
                 return pg_err!(code::DATATYPE_MISMATCH, "row comparison operator must yield type boolean, not type {}", pgcat::format_type_be(expr_type(&c)));
             }
+            if returns_set(&c) {
+                return pg_err!(code::DATATYPE_MISMATCH, "row comparison operator must not return a set");
+            }
             ops.push(c);
-            if !matches!(op, "=" | "<>") {
+            if matches!(op, "<" | "<=" | ">" | ">=") && !single {
                 eqs.push(self.make_op("=", Some(x), y)?);
             }
         }
         match op {
-            "=" | "<>" if ops.len() == 1 => Ok(ops.pop().unwrap()),
+            _ if single => Ok(ops.pop().unwrap()),
             "=" => Ok(Node::BoolExpr { op: BoolOp::And, args: ops }),
             "<>" => Ok(Node::BoolExpr { op: BoolOp::Or, args: ops }),
             "<" | "<=" | ">" | ">=" => Ok(Node::RowCompare { op: op.to_string(), eqs, ops }),
-            _ => pg_err!(
-                code::FEATURE_NOT_SUPPORTED,
-                "could not determine interpretation of row comparison operator {op}"
-            ),
+            _ => Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("could not determine interpretation of row comparison operator {op}"))
+                .with_hint("Row comparison operators must be associated with btree operator families.")),
         }
     }
 
@@ -783,6 +837,7 @@ impl Transformer<'_> {
         use pgcat::parse_func::{FuncDetail, func_get_detail, func_lookup_error};
         let name = qualified.strip_prefix("pg_catalog.").unwrap_or(qualified);
         self.ps.begin_aggregate()?;
+        let srfs = self.ps.last_srf().0;
         let r = (|| -> PgResult<(Vec<Node>, Vec<(Node, bool, bool)>, Option<Box<Node>>)> {
             // check_agg_arguments(): no aggregate inside an aggregate
             let nested = |e: &Expr| errpos(PgError::new(code::GROUPING_ERROR, "aggregate function calls cannot be nested"), first_agg_location(e));
@@ -819,11 +874,14 @@ impl Transformer<'_> {
             let f = match filter {
                 Some(f) if contains_agg(f) => return Err(errpos(PgError::new(code::GROUPING_ERROR, "aggregate functions are not allowed in FILTER"), first_agg_location(f))),
                 Some(f) => {
-                    let n = self.transform_expr(f)?;
-                    Some(Box::new(self.coerce_to_boolean(n, "FILTER", f.location())?))
+                    self.ps.begin_filter();
+                    let n = self.transform_expr(f);
+                    self.ps.end_filter();
+                    Some(Box::new(self.coerce_to_boolean(n?, "FILTER", f.location())?))
                 }
                 None => None,
             };
+            self.no_srf(srfs, "aggregate function calls cannot contain set-returning function calls".into())?;
             Ok((nodes, order, f))
         })();
         self.ps.end_aggregate();
@@ -887,6 +945,7 @@ impl Transformer<'_> {
             return Err(errpos(PgError::new(code::WRONG_OBJECT_TYPE, msg), at));
         }
         let mut nodes = Vec::new();
+        let srfs = self.ps.last_srf().0;
         for a in args {
             if matches!(a, Expr::Variadic(_)) {
                 return pg_err!(code::FEATURE_NOT_SUPPORTED, "VARIADIC in window function calls is not implemented yet");
@@ -898,8 +957,10 @@ impl Transformer<'_> {
             Some(f) if contains_agg(f) => return Err(errpos(PgError::new(code::GROUPING_ERROR, "aggregate functions are not allowed in FILTER"), first_agg_location(f))),
             Some(f) if contains_window(f) => return Err(errpos(PgError::new("42P20", "window functions are not allowed in FILTER"), first_window_location(f))),
             Some(f) => {
-                let n = self.transform_expr(f)?;
-                Some(Box::new(self.coerce_to_boolean(n, "FILTER", f.location())?))
+                self.ps.begin_filter();
+                let n = self.transform_expr(f);
+                self.ps.end_filter();
+                Some(Box::new(self.coerce_to_boolean(n?, "FILTER", f.location())?))
             }
             None => None,
         };
@@ -928,6 +989,7 @@ impl Transformer<'_> {
         if !winagg && filter.is_some() {
             return werr(code::FEATURE_NOT_SUPPORTED, "FILTER is not implemented for non-aggregate window functions".into());
         }
+        self.no_srf(srfs, "window function calls cannot contain set-returning function calls".into())?;
         // transformWindowFuncCall()
         if let Some(inner) = args.iter().find(|a| contains_window(a)) {
             return Err(errpos(PgError::new("42P20", "window function calls cannot be nested"), first_window_location(inner)));
@@ -1053,6 +1115,9 @@ impl Transformer<'_> {
     fn coerce_to_boolean(&mut self, n: Node, context: &str, loc: Option<usize>) -> PgResult<Node> {
         let input = expr_type(&n);
         if input == BOOLOID {
+            if returns_set(&n) {
+                return Err(crate::analyze::errpos(PgError::new(code::DATATYPE_MISMATCH, format!("argument of {context} must not return a set")), loc));
+            }
             return Ok(n);
         }
         let r = match self.coerce_to_target_type(n, input, BOOLOID, -1, CoercionContext::Assignment, CoercionForm::ImplicitCast) {
@@ -1293,7 +1358,8 @@ impl Transformer<'_> {
                 let Expr::Row { items: r, .. } = x else {
                     return pg_err!(code::FEATURE_NOT_SUPPORTED, "IN with a row and a non-row element is not implemented yet");
                 };
-                args.push(self.row_comparison(op, items, r)?);
+                let (l, r) = (self.row_items(items)?, self.row_items(r)?);
+                args.push(self.row_comparison(op, l, r)?);
             }
             return Ok(if args.len() == 1 { args.pop().unwrap() } else { Node::BoolExpr { op: if negated { BoolOp::And } else { BoolOp::Or }, args } });
         }
@@ -1333,7 +1399,18 @@ impl Transformer<'_> {
     }
 
     /// transformCaseExpr()
+    /// A set-returning function would have to run conditionally here, or
+    /// where no more than one row can come from
+    fn no_srf(&self, before: usize, msg: String) -> PgResult<()> {
+        let (n, loc) = self.ps.last_srf();
+        if n == before {
+            return Ok(());
+        }
+        Err(crate::analyze::errpos(PgError::new(code::FEATURE_NOT_SUPPORTED, msg).with_hint("You might be able to move the set-returning function into a LATERAL FROM item."), loc))
+    }
+
     fn transform_case(&mut self, operand: Option<&Expr>, whens: &[(Expr, Expr)], else_expr: Option<&Expr>) -> PgResult<Node> {
+        let srfs = self.ps.last_srf().0;
         let arg = match operand {
             Some(o) => {
                 let a = self.transform_expr(o)?;
@@ -1372,6 +1449,7 @@ impl Transformer<'_> {
         for (c, r) in conds.into_iter().zip(results) {
             out.push((c, self.coerce_to_common_type(r, ptype, "CASE/WHEN")?));
         }
+        self.no_srf(srfs, "set-returning functions are not allowed in CASE".into())?;
         Ok(Node::CaseExpr { ty: ptype, arg: arg.map(Box::new), whens: out, defresult: Box::new(defresult) })
     }
 
@@ -1416,6 +1494,7 @@ impl Transformer<'_> {
             match name {
                 "coalesce" | "greatest" | "least" => {
                     let mut nodes = Vec::new();
+                    let srfs = self.ps.last_srf().0;
                     for a in args {
                         nodes.push(self.transform_expr(a)?);
                     }
@@ -1424,6 +1503,9 @@ impl Transformer<'_> {
                     let mut out = Vec::new();
                     for n in nodes {
                         out.push(self.coerce_to_common_type(n, ty, &ctx)?);
+                    }
+                    if name == "coalesce" {
+                        self.no_srf(srfs, "set-returning functions are not allowed in COALESCE".into())?;
                     }
                     return Ok(match name {
                         "coalesce" => Node::CoalesceExpr { ty, args: out },
@@ -1520,14 +1602,14 @@ impl Transformer<'_> {
         if !matches!(m.proc.kind, 'f' | 'p') && !argnames.is_empty() {
             return pg_err!(code::FEATURE_NOT_SUPPORTED, "named arguments of {qualified} are not implemented yet");
         }
-        if m.proc.retset && m.proc.oid >= pgcat::FIRST_NORMAL_OID && !self.ps.set_allowed(e) {
-            return pg_err!(code::FEATURE_NOT_SUPPORTED, "set-returning functions inside other expressions are not implemented yet");
+        if m.proc.retset {
+            let loc = if let Expr::Func { loc, .. } = e { loc.get() } else { None };
+            self.ps.place_srf(e, loc).map_err(|x| crate::analyze::errpos(x, loc))?;
         }
         let (fargs, m) = self.default_arguments(fargs, m)?;
         let actual: Vec<u32> = fargs.iter().map(expr_type).collect();
-        // aggregates, window functions and set-returning functions are
-        // still the binder's
-        if !matches!(m.proc.kind, 'f' | 'p') || (m.proc.retset && !self.ps.srf_as_funcexpr() && m.proc.oid < pgcat::FIRST_NORMAL_OID) {
+        // aggregates and window functions are still the binder's
+        if !matches!(m.proc.kind, 'f' | 'p') {
             return self.ps.fallback(e);
         }
         // a VARIADIC "any" argument must be an array

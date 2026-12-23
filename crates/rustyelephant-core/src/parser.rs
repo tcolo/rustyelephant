@@ -3905,7 +3905,7 @@ impl<'a> Parser<'a> {
                 };
                 let one = SelectStmt {
                     targets: vec![SelectItem::Expr { expr: Expr::ColumnRef(vec![n.clone()], Loc::NONE), alias: None }],
-                    from: vec![FromItem::Subquery { query: Box::new(q.clone()), alias: "multi".into(), col_aliases: names.clone() }],
+                    from: vec![FromItem::Subquery { query: Box::new(q.clone()), alias: "multi".into(), col_aliases: names.clone(), lateral: false }],
                     ..Default::default()
                 };
                 Expr::ScalarSubquery(Box::new(one), at)
@@ -4231,6 +4231,7 @@ impl<'a> Parser<'a> {
                     .enumerate()
                     .map(|(i, e)| SelectItem::Expr { expr: e, alias: Some(format!("column{}", i + 1)) })
                     .collect(),
+                one_row: rows.len() == 1,
                 values: if rows.len() > 1 { rows } else { vec![] },
                 ..empty_select()
             });
@@ -4956,25 +4957,58 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    fn from_primary(&mut self) -> PgResult<FromItem> {
-        if self.peek() == &Token::LParen {
-            if self.is_kw_at(1, "select") || self.is_kw_at(1, "values") || self.is_kw_at(1, "with") || self.peek_at(1) == &Token::LParen {
-                self.next();
-                let q = self.select_stmt()?;
-                self.expect(&Token::RParen)?;
-                let alias = self.opt_alias()?.unwrap_or_default();
-                let col_aliases = if !alias.is_empty() { self.opt_col_aliases()? } else { vec![] };
-                return Ok(FromItem::Subquery { query: Box::new(q), alias, col_aliases });
-            }
-            self.next();
-            let j = self.from_item()?;
-            self.expect(&Token::RParen)?;
-            return Ok(j);
+    /// joined_table ')'
+    fn joined_table(&mut self) -> PgResult<FromItem> {
+        let j = self.from_item()?;
+        if !matches!(j, FromItem::Join { .. }) {
+            return Err(self.syntax_error());
         }
+        self.expect(&Token::RParen)?;
+        Ok(j)
+    }
+
+    fn from_primary(&mut self) -> PgResult<FromItem> {
         // a function in FROM sees the items before it with or without LATERAL
         let lateral = self.is_kw("lateral") && self.eat_kw("lateral");
-        if lateral && self.peek() == &Token::LParen {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "LATERAL subqueries are not implemented yet"));
+        if self.peek() == &Token::LParen {
+            let mut n = 1;
+            while self.peek_at(n) == &Token::LParen {
+                n += 1;
+            }
+            // "((" SELECT is a query, or a join whose first item is one
+            let query = |p: &mut Self| {
+                p.next();
+                let q = p.select_stmt()?;
+                p.expect(&Token::RParen)?;
+                Ok(q)
+            };
+            let start = self.i;
+            let found = match ["select", "values", "with", "table"].iter().any(|k| self.is_kw_at(n, k)) {
+                false => None,
+                true if n == 1 || lateral => Some(query(self)?),
+                true => match query(self) {
+                    Ok(q) => Some(q),
+                    Err(e) => {
+                        self.i = start + 1;
+                        return match self.joined_table() {
+                            // the one that came further says what is wrong
+                            Err(other) => Err(if other.position > e.position { other } else { e }),
+                            j => j,
+                        };
+                    }
+                },
+            };
+            if let Some(q) = found {
+                let alias = self.opt_alias()?.unwrap_or_default();
+                let col_aliases = if !alias.is_empty() { self.opt_col_aliases()? } else { vec![] };
+                return Ok(FromItem::Subquery { query: Box::new(q), alias, col_aliases, lateral });
+            }
+            if lateral {
+                self.next();
+                return Err(self.syntax_error());
+            }
+            self.next();
+            return self.joined_table();
         }
         let (name, only, at) = if lateral {
             let at = self.loc();
@@ -5274,6 +5308,11 @@ impl<'a> Parser<'a> {
                         self.expect_kw("like")?;
                         false
                     };
+                    // subquery_Op
+                    if self.is_kw("any") || self.is_kw("some") || self.is_kw("all") {
+                        let op = format!("{}~~{}", if negated { "!" } else { "" }, if ci { "*" } else { "" });
+                        return self.binary_rhs(left, op, Prec::Like, at);
+                    }
                     let mut pattern = self.expr_prec(Prec::Like.next())?;
                     // a LIKE b ESCAPE c: a ~~ like_escape(b, c)
                     if self.eat_kw("escape") {
@@ -5923,6 +5962,7 @@ enum Infix {
 
 fn empty_select() -> SelectStmt {
     SelectStmt {
+        one_row: false,
         distinct: false,
         distinct_on: vec![],
         targets: vec![],
@@ -5956,7 +5996,7 @@ fn chain_set_op(left: SelectStmt, op: SetOp, all: bool, right: SelectStmt) -> Se
         // left is itself a set-op result: treat it as a subquery
         let mut wrapper = empty_select();
         wrapper.targets = vec![SelectItem::Star(None, (Loc::NONE, Loc::NONE))];
-        wrapper.from = vec![FromItem::Subquery { query: Box::new(left), alias: "*SELECT*".into(), col_aliases: vec![] }];
+        wrapper.from = vec![FromItem::Subquery { query: Box::new(left), alias: "*SELECT*".into(), col_aliases: vec![], lateral: false }];
         wrapper.set_op = Some((op, all, Box::new(right)));
         wrapper
     }

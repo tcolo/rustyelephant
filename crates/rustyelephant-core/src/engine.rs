@@ -3980,6 +3980,22 @@ pub(crate) fn too_many_expressions(first: &Expr) -> PgError {
 pub(crate) fn expand_values<'s>(b: &mut Binder, i: &'s InsertStmt) -> PgResult<std::borrow::Cow<'s, InsertStmt>> {
     use std::borrow::Cow;
     let InsertSource::Values(rows) = &i.source else { return Ok(Cow::Borrowed(i)) };
+    // EXPR_KIND_VALUES_SINGLE: one row with sets in it is a SELECT
+    if let [row] = &rows[..] && row.iter().any(crate::analyze::calls_set) {
+        let mut row = row.clone();
+        let mut new = i.clone();
+        if !i.columns.is_empty() {
+            for k in (0..row.len().min(i.columns.len())).rev().filter(|&k| row[k] == Expr::Default).collect::<Vec<_>>() {
+                row.remove(k);
+                new.columns.remove(k);
+                new.column_locs.remove(k);
+                new.indirection.remove(k);
+            }
+        }
+        let targets = row.into_iter().map(|expr| crate::ast::SelectItem::Expr { expr, alias: None }).collect();
+        new.source = InsertSource::Select(Box::new(SelectStmt { targets, ..Default::default() }));
+        return Ok(Cow::Owned(new));
+    }
     if !rows.iter().flatten().any(crate::analyze::is_star) {
         return Ok(Cow::Borrowed(i));
     }
@@ -4055,7 +4071,7 @@ pub(crate) fn assemble_targets<'s>(t: &TargetRel, i: &'s InsertStmt) -> PgResult
             let vals = names.iter().map(|n| Expr::ColumnRef(vec![n.clone()], crate::ast::Loc::NONE)).collect();
             InsertSource::Select(Box::new(SelectStmt {
                 targets: assemble(vals)?.into_iter().map(|expr| crate::ast::SelectItem::Expr { expr, alias: None }).collect(),
-                from: vec![FromItem::Subquery { query: q.clone(), alias: "source".into(), col_aliases: names }],
+                from: vec![FromItem::Subquery { query: q.clone(), alias: "source".into(), col_aliases: names, lateral: false }],
                 ..Default::default()
             }))
         }
@@ -4478,7 +4494,7 @@ fn lookup<'c>(cat: &'c Catalog, name: &str) -> PgResult<&'c Table> {
 fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &InsertStmt, params: &[Datum], param_types: &[Option<DataType>], ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
     // setTargetTable(): at the relation
     let rel = TargetRel::open(cat, &i.table).map_err(|e| crate::analyze::errpos(e, i.table_loc.get()))?;
-    let stars = matches!(&i.source, InsertSource::Values(rows) if rows.iter().flatten().any(crate::analyze::is_star));
+    let stars = matches!(&i.source, InsertSource::Values(rows) if rows.iter().flatten().any(|e| crate::analyze::is_star(e) || crate::analyze::calls_set(e)));
     let i = &*if stars { expand_values(&mut dml_binder(cat, info, param_types, &i.with)?, i)? } else { std::borrow::Cow::Borrowed(i) };
     let i = &*assemble_targets(&rel, i)?;
     let targets = insert_targets(&rel, i)?;
@@ -4487,7 +4503,11 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
             let mut b = dml_binder(cat, info, param_types, &i.with)?;
             let q = b.bind_insert_select(s)?;
             if q.columns.len() > targets.len() {
-                return pg_err!(code::SYNTAX_ERROR, "INSERT has more expressions than target columns");
+                let at = crate::analyze::arm_target_expr(s, targets.len()).and_then(|e| e.location());
+                return Err(crate::analyze::errpos(PgError::new(code::SYNTAX_ERROR, "INSERT has more expressions than target columns"), at));
+            }
+            if !i.columns.is_empty() && q.columns.len() < targets.len() {
+                return Err(crate::analyze::errpos(PgError::new(code::SYNTAX_ERROR, "INSERT has more target columns than expressions"), i.column_locs[q.columns.len()].get()));
             }
             Some((b, q))
         }
@@ -4539,12 +4559,16 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
             }
             out
         }
-        InsertSource::Select(_) => {
+        InsertSource::Select(s) => {
             let (mut b, q) = query.expect("bound above");
             let mut casts: Vec<BExpr> = Vec::new();
             for (k, oc) in q.columns.iter().enumerate() {
                 let (name, want) = rel.column(targets[k]);
-                casts.push(b.coerce_assign(BExpr::Column(k), &oc.ty, name, want)?);
+                let cast = b.coerce_assign(BExpr::Column(k), &oc.ty, name, want);
+                casts.push(cast.map_err(|er| match crate::analyze::arm_target_expr(s, k) {
+                    Some(e) => crate::analyze::assign_errpos(er, e),
+                    None => er,
+                })?);
             }
             let src = TxnRows { storage, txn, catalog: cat };
             let ctx = ExecCtx::new(cat, &src, params, info);
@@ -5933,7 +5957,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
     };
     // ALTER TABLE takes an exclusive lock: wait for running writers, block new ones
     // (AlterTableGetLockLevel(): foreign keys and triggers leave rows alone)
-    let shared = |a: &AlterAction| matches!(a, AlterAction::EnableTrigger { .. } | AlterAction::AddConstraint(TableConstraint { fk: Some(_), .. }));
+    let shared = |a: &AlterAction| matches!(a, AlterAction::EnableTrigger { .. } | AlterAction::ValidateConstraint { .. } | AlterAction::AddConstraint(TableConstraint { fk: Some(_), .. }));
     if a.actions.iter().all(shared) {
         storage.mark_ddl_shared(txn, old.oid)?;
     } else {
@@ -6945,9 +6969,9 @@ pub(crate) fn describe_statement(b: &mut Binder, stmt: &Statement) -> PgResult<O
     Ok(match stmt {
         Statement::Select(s) => Some(b.bind_select(s)?.columns),
         Statement::Insert(i) => describe_dml(b, &i.table, i.table_loc, i.alias.as_deref(), &i.returning, crate::acl::INSERT, |b, rel| {
+            let i = &*expand_values(b, i)?;
             if let InsertSource::Values(_) = &i.source {
                 let t = TargetRel::open(b.catalog, &i.table)?;
-                let i = &*expand_values(b, i)?;
                 b.push_empty_scope("VALUES");
                 let i = &*assemble_targets(&t, i)?;
                 let targets = insert_targets(&t, i)?;

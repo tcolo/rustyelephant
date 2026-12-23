@@ -225,9 +225,6 @@ pub fn check(cat: &Catalog, info: &SessionInfo, t: &Table, i: usize) -> PgResult
     b.push_table_scope(t, None);
     b.set_expr_kind(KIND);
     let (x, ty) = b.bind_scalar(e)?;
-    if matches!(&x, BExpr::UserFn { call, .. } if call.func.retset) || matches!(x, BExpr::SrfCall { .. }) {
-        return Err(errpos(not_yet(format!("set-returning functions are not allowed in {KIND}")), e.location()));
-    }
     let bad = |m: String| PgError::new("42P17", m);
     match reference(t, e, "sv", true) {
         Some((Some(n), loc)) => return Err(errpos(bad(format!("cannot use generated column \"{n}\" in column generation expression")).with_detail("A generated column cannot reference another generated column."), loc)),
@@ -344,7 +341,7 @@ fn any(p: &Plan) -> bool {
     match p {
         Plan::SeqScan { rel, .. } | Plan::IndexScan { rel, .. } => rel.virt.is_some(),
         Plan::Append(a) => a.rel.virt.is_some(),
-        Plan::NestLoop { left, right, .. } | Plan::SetOp { left, right, .. } => any(left) || any(right),
+        Plan::NestLoop { left, right, .. } | Plan::Lateral { left, right, .. } | Plan::SetOp { left, right, .. } => any(left) || any(right),
         Plan::RecursiveUnion { nonrec, rec, .. } => any(nonrec) || any(rec),
         Plan::Filter { input, .. }
         | Plan::OneTimeFilter { input, .. }
@@ -411,7 +408,12 @@ fn walk(p: Plan) -> (Plan, Map) {
             let m = scan_map(&mut a.rel, n);
             (Plan::Append(a), m)
         }
-        Plan::NestLoop { join, left, right, qual, left_width, right_width } => {
+        p @ (Plan::NestLoop { .. } | Plan::Lateral { .. }) => {
+            let (join, left, right, qual, left_width, right_width, base) = match p {
+                Plan::NestLoop { join, left, right, qual, left_width, right_width } => (join, left, right, qual, left_width, right_width, None),
+                Plan::Lateral { join, left, right, qual, base, left_width, right_width } => (join, left, right, qual, left_width, right_width, Some(base)),
+                _ => unreachable!(),
+            };
             // on the side that may have no row, an expression that is not
             // NULL then is computed below the join (a PlaceHolderVar)
             let side = |p: Plan, nullable: bool| match walk(p) {
@@ -424,6 +426,15 @@ fn walk(p: Plan) -> (Plan, Map) {
                 r => r,
             };
             let (left, l) = side(*left, matches!(join, JoinType::Right | JoinType::Full));
+            // what the right side reads of the left one
+            let right = match (&l, base) {
+                (Some(l), Some(b)) => {
+                    let row: Vec<BExpr> = (0..l.len()).map(|i| BExpr::Column(b + i)).collect();
+                    let l: Vec<BExpr> = l.iter().map(|e| substitute(e, &row)).collect();
+                    Box::new(crate::rewrite::map_lateral(&right, usize::MAX, &|i| if i < b { BExpr::Column(i) } else { l[i - b].clone() }))
+                }
+                _ => right,
+            };
             let (right, r) = side(*right, matches!(join, JoinType::Left | JoinType::Full));
             let m = if l.is_none() && r.is_none() {
                 None
@@ -437,7 +448,11 @@ fn walk(p: Plan) -> (Plan, Map) {
                 Some(m)
             };
             let qual = qual.map(|q| on(&m, q));
-            (Plan::NestLoop { join, left: Box::new(left), right: Box::new(right), qual, left_width, right_width }, m)
+            let (left, right) = (Box::new(left), Box::new(right));
+            match base {
+                None => (Plan::NestLoop { join, left, right, qual, left_width, right_width }, m),
+                Some(base) => (Plan::Lateral { join, left, right, qual, base, left_width, right_width }, m),
+            }
         }
         Plan::LateralFunction { left, func, args, ordinality, qual, outer, width, rel } => {
             let (left, m) = walk(*left);

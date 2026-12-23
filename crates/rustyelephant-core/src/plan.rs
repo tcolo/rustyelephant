@@ -205,14 +205,18 @@ pub struct AggSpec {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SubLinkKind {
     Exists,
-    /// expr IN (subquery), with comparison already resolved
+    /// expr IN (subquery), of values that are compared as they are; a Row
+    /// of them if the subquery has several columns
     Any,
     Scalar,
     /// ARRAY(subquery)
     Array,
-    /// expr op ANY/ALL (subquery): `test` is the ScalarArrayOpExpr of the
-    /// left operand over ARRAY(subquery), which is what runs
-    Quantified,
+    /// ... op ANY (subquery), ... op ALL (subquery): `test` is the condition
+    /// on each of its rows, whose columns are SubValues
+    AnyTest,
+    AllTest,
+    /// (a, b) op (subquery): ROWCOMPARE_SUBLINK, a test on its only row
+    RowCompare,
     /// EXISTS as a hashed subplan: `test` is a Row of the outer query's
     /// keys, looked up among the rows of the (uncorrelated) subquery
     HashExists,
@@ -280,6 +284,8 @@ pub enum BExpr {
     /// the k-th window function result, which the WindowAgg node appends
     /// to its input row (from the end of the row)
     WindowRef(usize),
+    /// PARAM_SUBLINK: a column of the row that a SubLink's test looks at
+    SubValue(usize),
     /// a row comparison: the first pair whose `eqs` comparison is not true
     /// decides, by its `ops` comparison (NULL if the = was NULL); all equal:
     /// `or_equal`
@@ -339,6 +345,12 @@ pub enum Plan {
     Result,
     SeqScan { table: String, rel: std::sync::Arc<Rel> },
     SubqueryScan { query: Box<Query>, rel: std::sync::Arc<Rel> },
+    /// A join whose right side reads the rows of the left one: LATERAL. The
+    /// row that references of it see (of the subqueries in it as their
+    /// enclosing query's row, of its functions as their own) is the row that
+    /// this join is itself given that way, or `base` NULLs, and then the row
+    /// of the left side
+    Lateral { join: JoinType, left: Box<Plan>, right: Box<Plan>, qual: Option<BExpr>, base: usize, left_width: usize, right_width: usize },
     NestLoop { join: JoinType, left: Box<Plan>, right: Box<Plan>, qual: Option<BExpr>, left_width: usize, right_width: usize },
     Filter { input: Box<Plan>, qual: BExpr },
     /// a qual that does not depend on the input's rows: checked once,
@@ -496,13 +508,19 @@ impl BExpr {
     /// Rebuild the expression bottom-up; `f` may replace a node (it sees each
     /// node before its children; returning Some stops the descent there).
     /// Subquery plans are not entered.
+    /// A call that gives a set of rows. (json_populate_record() and
+    /// json_to_record() are run the same way, and give one.)
+    pub fn returns_set(&self) -> bool {
+        matches!(self, BExpr::SrfCall { func, .. } if !matches!(func, crate::syscat::Srf::Json(crate::adt::json::JsonSrf::Record { set: false, .. })))
+    }
+
     pub fn transform(&self, f: &mut dyn FnMut(&BExpr) -> Option<BExpr>) -> BExpr {
         if let Some(r) = f(self) {
             return r;
         }
         let mut t = |x: &BExpr| Box::new(x.transform(f));
         match self {
-            BExpr::TableOid | BExpr::Const(_) | BExpr::Column(_) | BExpr::OuterColumn { .. } | BExpr::Param(_) | BExpr::WindowRef(_) => self.clone(),
+            BExpr::TableOid | BExpr::Const(_) | BExpr::Column(_) | BExpr::OuterColumn { .. } | BExpr::Param(_) | BExpr::WindowRef(_) | BExpr::SubValue(_) => self.clone(),
             BExpr::Arith { op, ty, left, right } => BExpr::Arith { op: *op, ty: ty.clone(), left: t(left), right: t(right) },
             BExpr::Neg { ty, expr } => BExpr::Neg { ty: ty.clone(), expr: t(expr) },
             BExpr::Cmp { op, left, right } => BExpr::Cmp { op: *op, left: t(left), right: t(right) },

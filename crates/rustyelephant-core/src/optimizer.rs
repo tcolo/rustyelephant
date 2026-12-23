@@ -61,10 +61,19 @@ fn bx(p: Plan, cat: &Catalog, s: &Settings) -> Box<Plan> {
 }
 
 pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
-    let p = if s.index_scans { move_quals(p) } else { p };
+    let p = if s.index_scans { pull_up(move_quals(p)) } else { p };
     // children (and subqueries inside expressions) first
     let p = match p {
         Plan::SubqueryScan { query, rel } => Plan::SubqueryScan { query: Box::new(optimize_query(*query, cat, s)), rel },
+        Plan::Lateral { join, left, right, qual, base, left_width, right_width } => Plan::Lateral {
+            join,
+            left: bx(*left, cat, s),
+            right: bx(*right, cat, s),
+            qual: qual.map(|q| expr(q, cat, s)),
+            base,
+            left_width,
+            right_width,
+        },
         Plan::NestLoop { join, left, right, qual, left_width, right_width } => Plan::NestLoop {
             join,
             left: bx(*left, cat, s),
@@ -165,6 +174,13 @@ pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
             };
             let p = push_down(Plan::NestLoop { join, left, right, qual: Some(qual), left_width, right_width }, cat, s);
             index_join(p, cat)
+        }
+        // conditions on the left side of a lateral join go there
+        Plan::Filter { input, qual } if matches!(&*input, Plan::Lateral { .. }) => {
+            let Plan::Lateral { join, left, right, qual: on, base, left_width, right_width } = *input else { unreachable!() };
+            let (down, stay): (Vec<BExpr>, Vec<BExpr>) = conjuncts(&qual).into_iter().cloned().partition(|c| !has_volatile(c) && c.columns_used().is_some_and(|v| !v.is_empty() && v.iter().all(|&i| i < left_width)));
+            let left = if down.is_empty() { left } else { Box::new(optimize(filter(*left, down), cat, s)) };
+            filter(Plan::Lateral { join, left, right, qual: on, base, left_width, right_width }, stay)
         }
         Plan::Filter { input, qual } => {
             if let Plan::Append(a) = *input {
@@ -273,7 +289,7 @@ fn appends(p: &mut Plan, f: &mut dyn FnMut(&mut Plan)) {
             f(p);
         }
         Plan::SubqueryScan { query, .. } => appends(&mut query.plan, f),
-        Plan::NestLoop { left, right, .. } | Plan::SetOp { left, right, .. } => {
+        Plan::NestLoop { left, right, .. } | Plan::Lateral { left, right, .. } | Plan::SetOp { left, right, .. } => {
             appends(left, f);
             appends(right, f);
         }
@@ -446,12 +462,128 @@ fn filter(input: Plan, quals: Vec<BExpr>) -> Plan {
     }
 }
 
+/// The number of columns of a FROM item's rows, if it is easily seen
+fn width_of(p: &Plan) -> Option<usize> {
+    Some(match p {
+        Plan::Result => 0,
+        Plan::SeqScan { table, rel } => rel.cols.len() + table.starts_with(crate::catalog::KEYED) as usize,
+        Plan::Append(a) => a.rel.cols.len() + if a.tag == Tag::Key { 2 } else { 1 },
+        Plan::SubqueryScan { query, .. } => query.columns.len(),
+        Plan::FunctionScan { rel, .. } | Plan::Values { rel, .. } => rel.cols.len(),
+        Plan::NestLoop { left_width, right_width, .. } => left_width + right_width,
+        Plan::Project { exprs, .. } => exprs.len(),
+        Plan::Filter { input, .. } => width_of(input)?,
+        _ => return None,
+    })
+}
+
+/// pull_up_simple_subquery() for LATERAL: a subquery that only selects from
+/// its FROM list becomes an ordinary join with it
+fn pull_up(p: Plan) -> Plan {
+    let Plan::Lateral { join, left, right, qual, base, left_width, right_width } = p else { return p };
+    // A, (B JOIN LATERAL C) where B does not read A: (A, B) JOIN LATERAL C
+    if join == JoinType::Inner {
+        // (where C reads A only, that is an ordinary join)
+        let parts = match &*right {
+            Plan::Lateral { join: j, left: b, right: c, qual: q, base: from, left_width: bw, right_width: cw } if *from == base + left_width => Some((j, b, c, q, bw, cw)),
+            Plan::NestLoop { join: j @ (JoinType::Inner | JoinType::Left), left: b, right: c, qual: q, left_width: bw, right_width: cw } => Some((j, b, c, q, bw, cw)),
+            _ => None,
+        };
+        if let Some((j, b, c, q, bw, cw)) = parts {
+            if crate::rewrite::lateral_columns(b).is_empty() {
+                let a = left.clone();
+                let left = Box::new(Plan::NestLoop { join, left, right: b.clone(), qual: None, left_width, right_width: *bw });
+                let q = q.as_ref().map(|q| q.map_columns(&|i| i + left_width));
+                let p = pull_up(Plan::Lateral { join: *j, left, right: c.clone(), qual: q, base, left_width: left_width + bw, right_width: *cw });
+                // (what stays lateral would run for each pair of rows)
+                if matches!(p, Plan::Project { .. }) {
+                    return filter(p, qual.into_iter().collect());
+                }
+                let Plan::Lateral { .. } = p else { unreachable!() };
+                return Plan::Lateral { join, left: a, right, qual, base, left_width, right_width };
+            }
+        }
+    }
+    let made = (|| {
+        let Plan::SubqueryScan { query, .. } = &*right else { return None };
+        let (from, inner, exprs) = match &query.plan {
+            Plan::Project { input, exprs } => match &**input {
+                Plan::Filter { input, qual } => (&**input, Some(qual), exprs),
+                p => (p, None, exprs),
+            },
+            // is_simple_values()
+            Plan::ValuesScan { rows } if rows.len() == 1 => (&Plan::Result, None, &rows[0]),
+            _ => return None,
+        };
+        let width = width_of(from)?;
+        let simple = |e: &BExpr| !has_volatile(e) && !has_sublink(e) && !has_set(e);
+        if exprs.len() != right_width || !exprs.iter().chain(inner).chain(&qual).all(simple) || crate::analyze::plan_refs_outer(from, 0) {
+            return None;
+        }
+        // an outer join has NULLs for them
+        if join != JoinType::Inner && !exprs.iter().all(|e| (0..width).any(|i| crate::predtest::strict_for(e, &BExpr::Column(i), false))) {
+            return None;
+        }
+        // (it reads the left side only)
+        if crate::rewrite::lateral_columns(&right).iter().any(|&i| i < base) {
+            return None;
+        }
+        let up = |e: &BExpr| {
+            e.transform(&mut |x| match x {
+                BExpr::Column(i) => Some(BExpr::Column(left_width + i)),
+                BExpr::OuterColumn { levels_up: 1, index } => Some(BExpr::Column(index - base)),
+                BExpr::OuterColumn { levels_up, index } => Some(BExpr::OuterColumn { levels_up: levels_up - 1, index: *index }),
+                _ => None,
+            })
+        };
+        let row: Vec<BExpr> = (0..left_width).map(BExpr::Column).chain(exprs.iter().map(up)).collect();
+        let on: Vec<BExpr> = inner.map(up).into_iter().chain(qual.iter().map(|q| crate::rewrite::substitute(q, &row))).collect();
+        let from = Box::new(from.clone());
+        let input = if *from == Plan::Result && join == JoinType::Inner {
+            filter((*left).clone(), on)
+        } else {
+            Plan::NestLoop { join, left: left.clone(), right: from, qual: and_all(on), left_width, right_width: width }
+        };
+        Some(Plan::Project { input: Box::new(input), exprs: row })
+    })();
+    made.unwrap_or(Plan::Lateral { join, left, right, qual, base, left_width, right_width })
+}
+
+/// Does it have a set-returning function?
+pub(crate) fn has_set(e: &BExpr) -> bool {
+    let mut found = false;
+    e.transform(&mut |x| {
+        found |= x.returns_set();
+        None
+    });
+    found
+}
+
 /// Merge a condition with the one below it, or move it into the subquery
 /// it reads
 fn move_quals(p: Plan) -> Plan {
-    let Plan::Filter { input, qual } = p else { return p };
+    let Plan::Filter { mut input, qual } = p else { return p };
+    // reduce_outer_joins(): the condition is not true for a row without a
+    // match
+    if let Plan::Lateral { join, left_width, right_width, .. } | Plan::NestLoop { join, left_width, right_width, .. } = &mut *input {
+        let mut right = *left_width..*left_width + *right_width;
+        if *join == JoinType::Left && right.any(|i| conjuncts(&qual).iter().any(|c| crate::predtest::strict_for(c, &BExpr::Column(i), true))) {
+            *join = JoinType::Inner;
+        }
+    }
     match *input {
         Plan::Filter { input, qual: first } => move_quals(Plan::Filter { input, qual: BExpr::And(Box::new(first), Box::new(qual)) }),
+        Plan::Lateral { .. } => {
+            // (what is pulled up is an ordinary join)
+            match pull_up(*input) {
+                p @ Plan::Project { .. } => move_quals(Plan::Filter { input: Box::new(p), qual }),
+                input => Plan::Filter { input: Box::new(input), qual },
+            }
+        }
+        // the columns of a join in FROM (those that USING merges)
+        Plan::Project { input, exprs } if matches!(*input, Plan::NestLoop { .. } | Plan::Filter { .. }) && !has_sublink(&qual) && !exprs.iter().any(|e| has_volatile(e) || has_sublink(e) || has_set(e)) => {
+            Plan::Project { input: Box::new(move_quals(Plan::Filter { input, qual: crate::rewrite::substitute(&qual, &exprs) })), exprs }
+        }
         Plan::SubqueryScan { query, rel } => {
             // subquery_is_pushdown_safe(), qual_is_pushdown_safe()
             let (safe, rest): (Vec<BExpr>, Vec<BExpr>) = conjuncts(&qual).into_iter().cloned().partition(|c| !has_sublink(c) && !has_volatile(c));
@@ -510,8 +642,10 @@ fn push_into(p: Plan, quals: Vec<BExpr>) -> (Plan, Vec<BExpr>) {
             };
             (Plan::SetOp { op, all, left: Box::new(arm(*left)), right: Box::new(arm(*right)) }, vec![])
         }
-        Plan::Project { input, exprs } if !matches!(*input, Plan::WindowAgg { .. }) && !exprs.iter().any(|e| matches!(e, BExpr::SrfCall { .. })) => {
-            let ok = |c: &BExpr| c.columns_used().is_some_and(|v| v.iter().all(|&i| exprs.get(i).is_some_and(|e| !has_volatile(e) && !has_sublink(e))));
+        // (check_output_expressions(): not a condition on a set)
+        Plan::Project { input, exprs } if !matches!(*input, Plan::WindowAgg { .. }) => {
+            let sets = exprs.iter().any(BExpr::returns_set);
+            let ok = |c: &BExpr| c.columns_used().is_some_and(|v| (!sets || !v.is_empty()) && v.iter().all(|&i| exprs.get(i).is_some_and(|e| !has_volatile(e) && !has_sublink(e) && !has_set(e))));
             let (down, left): (Vec<BExpr>, Vec<BExpr>) = quals.into_iter().partition(ok);
             let down = down
                 .into_iter()
@@ -553,6 +687,11 @@ fn push_rows(input: Plan, quals: Vec<BExpr>) -> Plan {
                 Plan::Filter { input, qual: more } => Plan::Filter { input, qual: BExpr::And(Box::new(qual), Box::new(more)) },
                 input => Plan::Filter { input: Box::new(input), qual },
             }
+        }
+        // below the sets that expressions are made of
+        input @ Plan::Project { .. } if matches!(&input, Plan::Project { exprs, .. } if exprs.iter().any(BExpr::returns_set)) => {
+            let (input, left) = push_into(input, quals);
+            filter(input, left)
         }
         input => filter(input, quals),
     }
@@ -692,7 +831,7 @@ fn hashed_exists(q: &Query) -> Option<(Query, Vec<BExpr>)> {
     // the select list and the order do not matter to EXISTS
     loop {
         p = match p {
-            Plan::Project { input, exprs } if !exprs.iter().any(|e| matches!(e, BExpr::SrfCall { .. })) => input,
+            Plan::Project { input, exprs } if !exprs.iter().any(BExpr::returns_set) => input,
             Plan::Trim { input, .. } | Plan::Sort { input, .. } => input,
             _ => break,
         }
@@ -1073,6 +1212,18 @@ fn index_join(p: Plan, cat: &Catalog) -> Plan {
                 if let Some(keys) = keys {
                     return Plan::IndexNestLoop { join, left, table: table.clone(), index, keys, qual, left_width, right_width, rel: rel.clone() };
                 }
+            }
+        }
+    }
+    // the few rows of a VALUES list that reads another item of FROM, and so
+    // is there for each of its rows: they are what to look up
+    if let (JoinType::Inner, Plan::SeqScan { .. }, Plan::SubqueryScan { query, .. }) = (join, &*left, &*right) {
+        if matches!(query.plan, Plan::ValuesScan { .. }) && crate::analyze::plan_refs_outer(&query.plan, 0) {
+            let there = |i: usize| if i < left_width { i + right_width } else { i - left_width };
+            let turned = Plan::NestLoop { join, left: right.clone(), right: left.clone(), qual: qual.as_ref().map(|q| q.map_columns(&there)), left_width: right_width, right_width: left_width };
+            let p = index_join(turned, cat);
+            if matches!(p, Plan::IndexNestLoop { .. }) {
+                return Plan::Project { input: Box::new(p), exprs: (0..left_width + right_width).map(|i| BExpr::Column(there(i))).collect() };
             }
         }
     }

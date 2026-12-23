@@ -206,10 +206,31 @@ impl Registry {
     /// `n` became `e`. Of the nodes inside `n`, aggregates and window
     /// functions became columns, and others constants: `became` has them.
     pub fn record(&mut self, e: &BExpr, n: Node, became: &[(Node, Node)]) {
-        if matches!(e, BExpr::Column(_) | BExpr::OuterColumn { .. } | BExpr::WindowRef(_) | BExpr::Param(_)) {
+        if matches!(e, BExpr::Column(_) | BExpr::OuterColumn { .. } | BExpr::WindowRef(_) | BExpr::SubValue(_) | BExpr::Param(_)) {
             return;
         }
         let n = if became.is_empty() { n } else { n.map(&mut |x| became.iter().find(|(c, _)| c == x).map(|(_, b)| b.clone())) };
+        // the sets inside are columns where the expression is computed
+        let mut top = true;
+        let mut sets: Vec<BExpr> = Vec::new();
+        let over = e.transform(&mut |x| {
+            if std::mem::take(&mut top) || !x.returns_set() {
+                return None;
+            }
+            let at = sets.iter().position(|s| s == x).unwrap_or(sets.len());
+            if at == sets.len() {
+                sets.push(x.clone());
+            }
+            Some(BExpr::OuterColumn { levels_up: usize::MAX, index: at })
+        });
+        if !sets.is_empty() {
+            let n = n.clone().map(&mut |x| match x {
+                Node::Bound { expr, ty } => sets.iter().position(|s| s == expr).map(|index| Node::Bound { expr: BExpr::OuterColumn { levels_up: usize::MAX, index }, ty: ty.clone() }),
+                _ => None,
+            });
+            let s = shape(&over);
+            self.exprs.entry(format!("{:?}", s.expr)).or_default().push((s, n));
+        }
         let s = shape(e);
         self.exprs.entry(format!("{:?}", s.expr)).or_default().push((s, n));
     }
@@ -322,6 +343,10 @@ struct Explainer<'a> {
     family: Option<(usize, String)>,
     /// the names of the parts of Append nodes
     part_names: HashSet<String>,
+    /// what the FROM items on the right side of a lateral join see
+    lateral: Vec<Node>,
+    /// the columns of the subqueries whose tests are being shown
+    subvalues: Vec<Vec<Node>>,
     /// subqueries of expressions and recursive WITH queries, in the order
     /// they are planned
     planned: Vec<Arc<Query>>,
@@ -391,7 +416,7 @@ fn is_simple(p: &Plan) -> bool {
     fn flat(p: &Plan) -> bool {
         match p {
             Plan::Filter { input, .. } | Plan::OneTimeFilter { input, .. } => flat(input),
-            Plan::Project { input, exprs } => !exprs.iter().any(|e| matches!(e, BExpr::SrfCall { .. })) && flat(input),
+            Plan::Project { input, exprs } => !exprs.iter().any(BExpr::returns_set) && flat(input),
             Plan::Result
             | Plan::ValuesScan { .. }
             | Plan::SeqScan { .. }
@@ -401,6 +426,7 @@ fn is_simple(p: &Plan) -> bool {
             | Plan::FunctionScan { .. }
             | Plan::LateralFunction { .. }
             | Plan::NestLoop { .. }
+            | Plan::Lateral { .. }
             | Plan::IndexNestLoop { .. }
             | Plan::WorkTableScan { .. }
             | Plan::SubqueryScan { .. } => true,
@@ -415,7 +441,7 @@ fn is_simple(p: &Plan) -> bool {
 fn target_append<'p>(p: &'p Plan, alias: &str) -> Option<&'p crate::plan::Append> {
     match p {
         Plan::Append(a) => (a.tag == crate::plan::Tag::Key && a.rel.alias == alias).then_some(a),
-        Plan::NestLoop { left, right, .. } => target_append(left, alias).or_else(|| target_append(right, alias)),
+        Plan::NestLoop { left, right, .. } | Plan::Lateral { left, right, .. } => target_append(left, alias).or_else(|| target_append(right, alias)),
         Plan::IndexNestLoop { left, .. } | Plan::LateralFunction { left, .. } => target_append(left, alias),
         Plan::OneTimeFilter { qual: BExpr::Const(_), .. } => None,
         Plan::Filter { input, .. } | Plan::OneTimeFilter { input, .. } | Plan::Project { input, .. } | Plan::Sort { input, .. } | Plan::Trim { input, .. } | Plan::LockRows { input, .. } => target_append(input, alias),
@@ -464,6 +490,7 @@ impl Explainer<'_> {
         match e {
             BExpr::Column(i) => return cols.get(*i).cloned().unwrap_or(Node::Raw(format!("?column{}?", i + 1), DataType::Text)),
             BExpr::WindowRef(k) => return cols[cols.len() - 1 - k].clone(),
+            BExpr::SubValue(k) => return self.subvalues.last().and_then(|v| v.get(*k)).cloned().unwrap_or(Node::Raw("?".into(), DataType::Text)),
             BExpr::OuterColumn { levels_up, index } => {
                 return env.get(levels_up - 1).and_then(|c| c.get(*index)).map(param).unwrap_or(Node::Raw("?".into(), DataType::Text));
             }
@@ -568,7 +595,7 @@ impl Explainer<'_> {
                     Some(self.expr(&b, cols, env))
                 }
                 Node::Param { index, .. } => Some(self.expr(&BExpr::Param(*index), cols, env)),
-                Node::SubLink { kind: SubLinkKind::Quantified, .. } => None,
+                Node::SubValue { index, .. } => Some(self.expr(&BExpr::SubValue(*index), cols, env)),
                 Node::SubLink { .. } => subs.next().map(|q| self.expr(q, cols, env)),
                 // eval_const_expressions(): an array of constants is one
                 Node::ArrayExpr { array_ty, elem_ty, elements, .. } if !elements.is_empty() && elements.iter().all(|a| matches!(a, Node::Const { .. })) => {
@@ -666,7 +693,7 @@ impl Explainer<'_> {
         let key = Arc::as_ptr(plan) as usize;
         let (order, name) = self.subnames.get(&key).cloned().unwrap_or_else(|| (0, "expr".into()));
         let correlated = crate::analyze::is_correlated(plan);
-        let init = !correlated && matches!(kind, SubLinkKind::Scalar | SubLinkKind::Exists | SubLinkKind::Array);
+        let init = !correlated && matches!(kind, SubLinkKind::Scalar | SubLinkKind::Exists | SubLinkKind::Array | SubLinkKind::RowCompare);
         let what = if init { "InitPlan" } else { "SubPlan" };
         if self.shown_subs.insert(key) {
             let mut inner: Env = vec![Rc::new(cols.to_vec())];
@@ -677,6 +704,10 @@ impl Explainer<'_> {
             // EXISTS wants no columns
             ex.output = if kind == SubLinkKind::Exists { vec![] } else { q.out };
             self.subs = saved;
+            if matches!(kind, SubLinkKind::AnyTest | SubLinkKind::AllTest) && !correlated && !matches!(ex.sname, "Sort" | "Function Scan" | "CTE Scan") {
+                let output = ex.output.iter().cloned().map(below).collect();
+                ex = Ex { children: vec![ex], output, projects: false, ..Ex::new("Materialize", &plan.plan) };
+            }
             let item = (what, format!("{what} {name}"), ex);
             if init { self.inits.push((order, item)) } else { self.subs.push(item) }
         }
@@ -689,7 +720,7 @@ impl Explainer<'_> {
         match kind {
             SubLinkKind::Any | SubLinkKind::HashExists => {
                 let keys: Vec<&BExpr> = match test {
-                    Some(BExpr::Row(keys, _)) if kind == SubLinkKind::HashExists => keys.iter().collect(),
+                    Some(BExpr::Row(keys, _)) if kind == SubLinkKind::HashExists || plan.columns.len() > 1 => keys.iter().collect(),
                     t => t.into_iter().collect(),
                 };
                 let mut args = Vec::new();
@@ -698,7 +729,19 @@ impl Explainer<'_> {
                     let lt = DataType::from_oid(expr_type(&l)).unwrap_or(DataType::Text);
                     args.push(equal(l, column(!correlated, k, lt)));
                 }
-                Node::Any(Box::new(if args.len() == 1 { args.pop().unwrap() } else { Node::BoolExpr { op: BoolOp::And, args } }))
+                Node::Any("ANY ", Box::new(if args.len() == 1 { args.pop().unwrap() } else { Node::BoolExpr { op: BoolOp::And, args } }))
+            }
+            SubLinkKind::AnyTest | SubLinkKind::AllTest | SubLinkKind::RowCompare => {
+                let values = plan.columns.iter().enumerate().map(|(k, c)| column(false, k, c.ty.clone())).collect();
+                self.subvalues.push(values);
+                let n = test.map(|t| self.expr(t, cols, env)).unwrap_or(Node::Raw("?".into(), DataType::Bool));
+                self.subvalues.pop();
+                match kind {
+                    _ if init => n,
+                    SubLinkKind::AnyTest => Node::Any("ANY ", Box::new(n)),
+                    SubLinkKind::AllTest => Node::Any("ALL ", Box::new(n)),
+                    _ => Node::Any("", Box::new(n)),
+                }
             }
             _ if init => column(false, 0, if kind == SubLinkKind::Array { DataType::Array(Box::new(ty)) } else { ty }),
             SubLinkKind::Exists => Node::Raw(format!("EXISTS(SubPlan {name})"), DataType::Bool),
@@ -743,7 +786,7 @@ impl Explainer<'_> {
     fn names_one_part(&self, p: &Plan, name: &str) -> bool {
         match p {
             Plan::Append(a) if a.parts.len() == 1 => part_rel(&a.parts[0].plan).and_then(|r| self.named.get(&(Arc::as_ptr(r) as usize))).is_some_and(|n| n == name),
-            Plan::NestLoop { left, right, .. } => self.names_one_part(left, name) || self.names_one_part(right, name),
+            Plan::NestLoop { left, right, .. } | Plan::Lateral { left, right, .. } => self.names_one_part(left, name) || self.names_one_part(right, name),
             Plan::Filter { input, .. } | Plan::Project { input, .. } | Plan::Trim { input, .. } => self.names_one_part(input, name),
             _ => false,
         }
@@ -795,7 +838,7 @@ impl Explainer<'_> {
                 p if is_simple(p) => self.name_level(p, kept),
                 p => kept.push(p),
             },
-            Plan::NestLoop { left, right, .. } | Plan::SetOp { left, right, .. } => {
+            Plan::NestLoop { left, right, .. } | Plan::Lateral { left, right, .. } | Plan::SetOp { left, right, .. } => {
                 self.name_level(left, kept);
                 self.name_level(right, kept);
             }
@@ -840,7 +883,7 @@ impl Explainer<'_> {
                 exprs.extend(aggs.iter().flat_map(|a| a.args.iter().chain(&a.filter)).chain(group_keys));
                 below.push(input);
             }
-            Plan::NestLoop { left, right, qual, .. } => {
+            Plan::NestLoop { left, right, qual, .. } | Plan::Lateral { left, right, qual, .. } => {
                 exprs.extend(qual);
                 below.extend([&**left, &**right]);
             }
@@ -870,7 +913,9 @@ impl Explainer<'_> {
                 }
                 let what = match kind {
                     SubLinkKind::Exists | SubLinkKind::HashExists => "exists",
-                    SubLinkKind::Any => "any",
+                    SubLinkKind::Any | SubLinkKind::AnyTest => "any",
+                    SubLinkKind::AllTest => "all",
+                    SubLinkKind::RowCompare => "rowcompare",
                     SubLinkKind::Array => "array",
                     _ => "expr",
                 };
@@ -1216,7 +1261,8 @@ impl Explainer<'_> {
             }
             Plan::FunctionScan { func, args, rel, .. } => {
                 let mut s = self.scan(p, "Function Scan", "Function Name", rel);
-                self.function_call(&mut s.ex, *func, args, &[], env);
+                let seen = self.lateral.clone();
+                self.function_call(&mut s.ex, *func, args, &seen, env);
                 s
             }
             Plan::LateralFunction { left, func, args, qual, outer, rel, .. } => {
@@ -1245,7 +1291,7 @@ impl Explainer<'_> {
                 shown(Ex { children: vec![a, b], no_output: true, projects: false, ..Ex::new("Recursive Union", p) }, out)
             }
             Plan::SubqueryScan { query, rel } => {
-                let mut inner: Env = vec![Rc::new(vec![])];
+                let mut inner: Env = vec![Rc::new(self.lateral.clone())];
                 inner.extend(env.iter().cloned());
                 if matches!(query.plan, Plan::RecursiveUnion { .. }) {
                     let mut s = self.scan(p, "CTE Scan", "CTE Name", rel);
@@ -1301,6 +1347,26 @@ impl Explainer<'_> {
                     ex.children.push(c);
                 }
                 self.take_subs(&mut ex);
+                shown(ex, out)
+            }
+            Plan::Lateral { join, left, right, qual, base, .. } => {
+                let (l, lout) = self.child(left, env);
+                let mut seen: Vec<Node> = self.lateral.iter().take(*base).cloned().collect();
+                seen.resize(*base, Node::Raw("?".into(), DataType::Text));
+                seen.extend(lout.iter().map(param));
+                let above = std::mem::replace(&mut self.lateral, seen);
+                let (r, rout) = self.child(right, env);
+                self.lateral = above;
+                self.rtable += 1;
+                let mut out = lout;
+                out.extend(rout);
+                let mut ex = Ex::new("Nested Loop", p);
+                Self::join_name(&mut ex, "Nested Loop", *join);
+                if let Some(q) = qual {
+                    ex.props.push(("Join Filter", Prop::Upper(self.quals(q, &out, env))));
+                    self.take_subs(&mut ex);
+                }
+                ex.children = vec![l, r];
                 shown(ex, out)
             }
             Plan::NestLoop { join, left, right, qual, .. } => {
@@ -1433,13 +1499,13 @@ impl Explainer<'_> {
                 shown(ex, out)
             }
             Plan::WindowAgg { input, windows, funcs } => self.window_agg(p, input, windows, funcs, env),
-            Plan::Project { input, exprs } if exprs.iter().any(|e| matches!(e, BExpr::SrfCall { .. })) => {
+            Plan::Project { input, exprs } if exprs.iter().any(BExpr::returns_set) => {
                 let (c, cols) = self.child(input, env);
                 let mut ex = Ex { projects: false, ..Ex::new("ProjectSet", p) };
                 let out = exprs
                     .iter()
                     .map(|e| match e {
-                        BExpr::SrfCall { func, args } => {
+                        BExpr::SrfCall { func, args } if self.reg.find(&shape(e).expr).is_empty() => {
                             let args = args.iter().map(|a| self.expr(a, &cols, env)).collect();
                             Node::call(func.name(), args)
                         }
@@ -2150,6 +2216,7 @@ pub fn explain(cat: &Catalog, reg: &Registry, o: Options, st: &Statement) -> Vec
         named: HashMap::new(),
         family: None,
         part_names: HashSet::new(),
+        lateral: vec![], subvalues: vec![],
         planned: vec![],
         rtable: 0,
         subnames: HashMap::new(),

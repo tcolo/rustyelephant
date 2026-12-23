@@ -117,7 +117,7 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **How checks run:** as in ri_triggers.c, they fire at the end of each statement. Cascades recurse through other foreign keys, NO ACTION re-checks that the old key has really gone, and the integer and float families compare across their types. Errors come from inside the cascaded statement, with PostgreSQL's `SQL statement "UPDATE ONLY ..."` context.
 - **Concurrency:** as RI_FKey_check does, a new reference takes a KEY SHARE lock on the referenced key, so a concurrent delete or key change waits (other updates of the row go on). Checks and actions on the referenced side look at the latest committed rows, not the transaction's snapshot. Adding a foreign key locks the referenced table.
 - **Deferral:** DEFERRABLE / INITIALLY DEFERRED foreign keys and `SET CONSTRAINTS ALL | names DEFERRED | IMMEDIATE`. Deferred checks run at COMMIT (or at statement end in autocommit), and savepoints roll back the checks queued after them.
-- **ALTER TABLE:** `ADD CHECK` / `ADD FOREIGN KEY` check the existing rows unless NOT VALID, and `VALIDATE CONSTRAINT` checks them later. `DROP` / `RENAME CONSTRAINT` work on these constraints. Renaming a table or column updates the CHECK expressions and the foreign keys of other tables. Dropping a column drops the constraints on it. DROP TABLE, DROP COLUMN and DROP CONSTRAINT refuse to break other tables' foreign keys without CASCADE, and with it drop them with PostgreSQL's notices. TRUNCATE requires the referencing tables too, or CASCADE.
+- **ALTER TABLE:** `ADD CHECK` / `ADD FOREIGN KEY` check the existing rows unless NOT VALID, and `VALIDATE CONSTRAINT` checks them later (others can read the table meanwhile, but writers wait, which PostgreSQL does not make them do). `DROP` / `RENAME CONSTRAINT` work on these constraints. Renaming a table or column updates the CHECK expressions and the foreign keys of other tables. Dropping a column drops the constraints on it. DROP TABLE, DROP COLUMN and DROP CONSTRAINT refuse to break other tables' foreign keys without CASCADE, and with it drop them with PostgreSQL's notices. TRUNCATE requires the referencing tables too, or CASCADE.
 - **Catalogs:** `pg_constraint` (`contype` c and f with conkey, confkey, confrelid, the action and match codes, deferrability, validation and enforcement), `pg_get_constraintdef()`, psql's "Check constraints", "Foreign-key constraints" and "Referenced by" sections, and `information_schema.table_constraints`, `check_constraints`, `referential_constraints`, `key_column_usage` and `constraint_column_usage`. SQLAlchemy reflects them as it does from PostgreSQL.
 
 ## Sequences and identity columns
@@ -141,6 +141,13 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **Catalogs:** `attgenerated`, `pg_attrdef`, `information_schema.columns` and `column_column_usage`, psql's `\d`, pg_dump.
 
 Different from PostgreSQL: when several generated columns depend on one that is dropped, messages list them in the order of the table, not by age.
+
+## LATERAL, sets in the select list, and rows compared with subqueries
+
+- **LATERAL:** a subquery or function in FROM can use the items before it, with `CROSS JOIN`, `JOIN ... ON`, `LEFT JOIN` and a comma, in any nesting, in views and in the FROM and USING of UPDATE, DELETE and MERGE. References that are not allowed (from a RIGHT or FULL JOIN, or without the word LATERAL) fail with PostgreSQL's errors and hints. A simple LATERAL subquery becomes an ordinary join, so it can use a hash join or an index; the others run once for each row of the left side.
+- **Set-returning functions** can be anywhere in a select list, ORDER BY, GROUP BY and DISTINCT ON: `generate_series(1, 3) * 10`, `(jsonb_each(j)).key`, `f(unnest(a))`, also in `INSERT ... VALUES` with one row. Calls at the same depth run in lockstep, and those in the arguments of another one run first, as in PostgreSQL's ProjectSet. Where a set makes no sense (WHERE, CASE, COALESCE, aggregates, ...) the errors are PostgreSQL's.
+- **Rows and subqueries:** `(a, b) IN (SELECT ...)`, `NOT IN`, `op ANY` and `op ALL` with any operator (`<`, `LIKE`, `~`, ...), and `(a, b) = (SELECT ...)`, with SQL's rules for NULLs. `IN` and `= ANY` look the rows up in a hash table when the subquery does not use the outer row.
+- **Not yet:** repeated runs of a LATERAL subquery with the same values are not remembered (PostgreSQL's Memoize), and `op ANY (array)` works with the comparison operators only.
 
 ## Indexes on expressions and partial indexes
 
@@ -243,7 +250,6 @@ Different from PostgreSQL, or not yet:
 - **One place in an enum** takes about 50 insertions with `BEFORE` or `AFTER` next to each other; then `ADD VALUE` there fails with an error. PostgreSQL renumbers the labels.
 - **Renaming an attribute** that a view or a table's CHECK constraint uses is refused. Domains' constraints follow it.
 - **Changing a type** that a table uses rewrites the values at once, so `ALTER TYPE ... ADD ATTRIBUTE` takes time on large tables. PostgreSQL leaves old values as they are.
-- **A set-returning function inside an expression** (`(unnest(a)).field`) is not implemented; `SELECT u.field FROM unnest(a) u` works.
 
 ## Functions and procedures
 
@@ -327,7 +333,7 @@ Different from PostgreSQL:
 - **Plans:** no Merge Append, no index nested loop into a partitioned table (a hash join takes its place), no partitionwise joins or aggregates, no pruning while a nested loop runs, and no exclusion by CHECK constraints.
 - **Foreign keys to a partitioned table** show in pg_constraint once; PostgreSQL has further rows for each partition (`..._fkey_1`), and names those in some errors.
 
-Not yet: typed tables (`OF type`), casts from a child's row type to its parent's, `REINDEX`, collations in partition keys other than the default (they are accepted; text is compared by bytes), and `\dP+`, which needs LATERAL subqueries.
+Not yet: typed tables (`OF type`), casts from a child's row type to its parent's, `REINDEX`, collations in partition keys other than the default (they are accepted; text is compared by bytes).
 
 ## CREATE TABLE ... LIKE
 
@@ -550,7 +556,7 @@ months, days and microseconds. Binary wire format matches, so drivers can use it
   (`min`, `max`, `sum` and `avg` of interval), and survive crash recovery.
 
 Not yet: `timetz` (so `current_time` returns `time`), DateStyle other than ISO,
-IntervalStyle other than postgres, and set-returning functions such as `generate_series`.
+and IntervalStyle other than postgres.
 
 ## System catalogs
 
@@ -675,6 +681,9 @@ exceptions and transaction status. The reflection check (29 cases) covers psycop
 catalog queries, and SQLAlchemy 2's inspector (tables, columns with
 defaults, primary keys, indexes, unique constraints) plus an ORM round trip. The copy check runs psycopg's COPY API (write_row, raw writes,
 reading rows, a failed COPY, COPY inside a rolled-back transaction).
+`lateral.sql` covers LATERAL subqueries and functions, `target_sets.sql`
+set-returning functions in expressions, and `row_subqueries.sql` rows compared
+with subqueries and `op ANY` / `op ALL`: results, errors, views and plans.
 `index_expressions.sql` covers expression and partial indexes: definitions,
 errors, unique keys, ON CONFLICT, ALTER TABLE, dependencies, partitions and
 plans. `generated_columns.sql` covers generated columns in every statement that reads
@@ -718,15 +727,14 @@ The server's allocator does the counting (`memory.rs`, over [mimalloc](https://g
 
 - **Storage:** see the OrioleDB gaps above. Data files use rustyelephant's own format, not PostgreSQL's heap.
 - **Planner:** no cost model; plans are chosen by rule. There are no merge joins, statistics, index-only scans, or ORDER BY through an index. EXPLAIN shows no cost estimates, and EXPLAIN ANALYZE does not run INSERT, UPDATE or DELETE.
-- **Indexes:** btree on plain columns only. Not yet: expression, partial, INCLUDE or concurrent builds.
+- **Indexes:** btree only. Not yet: INCLUDE, concurrent builds, REINDEX.
 - **Isolation:** SERIALIZABLE behaves like REPEATABLE READ (no SSI).
 - **Not implemented yet:**
   - types: range types, timetz, multidimensional arrays and array slices, uuid, jsonpath
   - DEFERRABLE UNIQUE and PRIMARY KEY constraints, EXCLUDE constraints, temporal (PERIOD) foreign keys
   - `UNLOGGED` tables (the word is accepted, the table is an ordinary one)
-  - set-returning functions nested inside select-list expressions, LATERAL subqueries
   - `WHERE CURRENT OF`, COPY of INSERT, UPDATE, DELETE or MERGE with RETURNING, system columns other than `tableoid`, COPY's BINARY and JSON formats; SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference, except those that change data, which run once)
-  - rows compared with subqueries
+  - an alias for a join in parentheses (`(a JOIN b ON ...) AS x`) and `JOIN ... USING (...) AS x`
 - **Sequences:** CACHE is stored and shown but values are handed out one at a time (as with CACHE 1), and a column can own only one sequence. `log_cnt` does not restart after a checkpoint as PostgreSQL's does.
 - **UPDATE and unique keys:** an UPDATE that changes several primary or unique keys succeeds whenever the result is unique (as the SQL standard says), while PostgreSQL checks each row as it goes and fails `UPDATE t SET id = id + 1` when the next key still exists.
 - **Sort order of ties:** rows that compare equal under ORDER BY or a window's sort come out in a stable order, while PostgreSQL's sort (quicksort, and radix sort for 40 or more integer keys in PostgreSQL 19) does not preserve their input order. Results agree whenever the sort keys decide the order; `row_number()` over tied rows can number them differently.
