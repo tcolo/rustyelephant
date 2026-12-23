@@ -408,7 +408,15 @@ pub fn create_view(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionIn
         delete_row(storage, txn, &c.name)?;
     }
     store(storage, txn, &v)?;
-    Ok(ExecResult::command("CREATE VIEW"))
+    let r = ExecResult::command("CREATE VIEW");
+    Ok(match &c.temp_on {
+        Some(what) => r.with_notice(temporary_notice(&c.name, what)),
+        None => r,
+    })
+}
+
+pub fn temporary_notice(view: &str, what: &str) -> String {
+    format!("view \"{view}\" will be a temporary view\u{1}It depends on temporary {what}.")
 }
 
 /// Replace a view's stored definition

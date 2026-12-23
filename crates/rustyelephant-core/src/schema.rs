@@ -131,6 +131,9 @@ fn schema_elements(elements: &[(Statement, Loc)], name: &str) -> PgResult<Vec<St
         };
         // setSchemaName()
         if let Some(s) = names::explicit(target).filter(|s| *s != name) {
+            if s == names::TEMP || names::is_temp(s) {
+                return Err(crate::analyze::errpos(PgError::new("42P16", "cannot create temporary relation in non-temporary schema"), loc.get()));
+            }
             let e = PgError::new("42P15", format!("CREATE specifies a schema ({s}) different from the one being created ({name})"));
             return Err(crate::analyze::errpos(e, loc.get()));
         }
@@ -151,6 +154,12 @@ fn schema_elements(elements: &[(Statement, Loc)], name: &str) -> PgResult<Vec<St
     }
     out.sort_by_key(|e| e.0);
     Ok(out.into_iter().map(|e| e.1).collect())
+}
+
+/// InitTempTableNamespace(): the session's schema for temporary relations
+pub fn create_temp(storage: &Storage, txn: &Txn, info: &SessionInfo) -> PgResult<()> {
+    info.temp.used.store(true, std::sync::atomic::Ordering::Relaxed);
+    write_row(storage, txn, &info.temp.schema, storage.alloc_oid(), NO_COMMENT)
 }
 
 /// COMMENT ON SCHEMA
@@ -551,6 +560,7 @@ fn target<'c>(cat: &'c Catalog, schema: &str) -> PgResult<&'c Schema> {
     match schema {
         "pg_catalog" | "information_schema" => pg_err!("42501", "permission denied for schema {schema}"),
         "pg_toast" => pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot move objects into or out of TOAST schema"),
+        s if s == names::TEMP || names::is_temp(s) => pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot move objects into or out of temporary schemas"),
         s => cat.schemas.get(s).ok_or_else(|| names::no_schema(s)),
     }
 }
@@ -563,6 +573,9 @@ pub fn move_relation(storage: &Storage, txn: &Txn, cat: &Catalog, from: &str, sc
         return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot move an owned sequence into another schema").with_detail(format!("Sequence \"{}\" is linked to table \"{}\".", s.name, o.table)));
     }
     let new = target(cat, schema)?;
+    if names::in_temp(from) {
+        return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot move objects into or out of temporary schemas");
+    }
     if names::schema_of(from) == schema {
         return Ok(());
     }
@@ -587,7 +600,13 @@ pub fn move_relation(storage: &Storage, txn: &Txn, cat: &Catalog, from: &str, sc
 /// function; `to`: its key
 pub fn rename_function(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, f: &Function, to: String) -> PgResult<()> {
     let schema = names::schema_of(&to).to_string();
-    let new = target(cat, &schema)?;
+    if names::in_temp(&f.name) != names::is_temp(&schema) {
+        return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot move objects into or out of temporary schemas");
+    }
+    let Some(new) = cat.schemas.get(&schema) else { target(cat, &schema)?; unreachable!() };
+    if !names::is_temp(&schema) {
+        target(cat, &schema)?;
+    }
     if cat.functions.values().any(|o| o.name == to && o.input_types() == f.input_types()) {
         let types = f.inputs().map(|p| p.ty.format()).collect::<Vec<_>>().join(", ");
         return pg_err!("42723", "function {}({types}) already exists in schema \"{schema}\"", names::bare(&to));

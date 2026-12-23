@@ -668,6 +668,13 @@ pub fn create(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, c
         r?;
     }
     store(storage, txn, &f)?;
+    if !names::in_temp(&f.name) {
+        // what it needs goes with the session
+        let temporary = |k: &String| cat.tables.get(k).map(|t| (t.oid, "table")).or_else(|| cat.views.get(k).map(|v| (v.oid, "view"))).map(|(o, what)| (o, format!("{what} {}", names::shown(k))));
+        if let Some((_, what)) = body_relations(&f).iter().filter(|k| names::in_temp(k)).filter_map(temporary).max() {
+            notices.push(("NOTICE", format!("function \"{}\" will be effectively temporary\u{1}It depends on temporary {what}.", f.name)));
+        }
+    }
     let mut r = ExecResult::command(if c.procedure { "CREATE PROCEDURE" } else { "CREATE FUNCTION" });
     r.notices = notices;
     Ok(r)
@@ -1845,7 +1852,7 @@ pub fn regproc_name(cat: &Catalog, oid: u32) -> Option<String> {
     let p = pgcat::proc_row(oid)?;
     let schema = cat.functions.get(&oid).map_or("pg_catalog", |f| names::schema_of(&f.name));
     let path = names::path();
-    let found = pgcat::procs_named(p.name).into_iter().filter(|p| p.oid < pgcat::FIRST_NORMAL_OID || path.schemas.contains(&pgcat::proc_schema(p.oid)));
+    let found = pgcat::procs_named(p.name).into_iter().filter(|p| p.oid < pgcat::FIRST_NORMAL_OID || path.for_functions().any(|s| *s == pgcat::proc_schema(p.oid)));
     let alone = found.map(|p| p.oid).eq([oid]);
     Some(if alone { quote_identifier(p.name) } else { format!("{}.{}", quote_identifier(schema), quote_identifier(p.name)) })
 }
@@ -1864,9 +1871,9 @@ pub fn regproc_in(cat: &Catalog, sess: &SessionInfo, s: &str, with_args: bool) -
     let place = |p: &PgProc| {
         let home = if p.oid < pgcat::FIRST_NORMAL_OID { "pg_catalog".into() } else { pgcat::proc_schema(p.oid) };
         match schema {
-            Some(s) => (s == home).then_some(0),
+            Some(s) => (s == home || (s == names::TEMP && home == path.temp)).then_some(0),
             None if home == "pg_catalog" => Some(2 * path.system),
-            None => path.schemas.iter().position(|s| *s == home).map(|i| 2 * i + 1),
+            None => path.schemas.iter().position(|s| *s == home && *s != path.temp).map(|i| 2 * i + 1),
         }
     };
     let mut found: Vec<(usize, &'static PgProc)> = pgcat::procs_named(names::bare(&name)).into_iter().filter_map(|p| Some((place(p)?, p))).collect();

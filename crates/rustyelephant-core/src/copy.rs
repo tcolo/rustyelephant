@@ -1016,8 +1016,8 @@ pub fn parse_rows(
     let mut rd = LineReader { data, pos: 0, eol: Eol::Unknown, csv, quote: o.quote, escape: o.escape, lineno: 0, done: false };
     let relname = t.name.clone();
     let line_ctx = |lineno: u64, line: Option<&str>| match line {
-        Some(l) => format!("COPY {relname}, line {lineno}: \"{}\"", limit_printout(l)),
-        None => format!("COPY {relname}, line {lineno}"),
+        Some(l) => format!("COPY {}, line {lineno}: \"{}\"", crate::names::bare(&relname), limit_printout(l)),
+        None => format!("COPY {}, line {lineno}", crate::names::bare(&relname)),
     };
     let split = |line: &[u8]| -> PgResult<Vec<Field>> { if csv { split_csv(line, o) } else { Ok(split_text(line, o)) } };
     // the header lines
@@ -1107,7 +1107,7 @@ pub fn parse_rows(
                 Some(s) => match crate::syscat::datum_in(cat, info, s, &col.ty) {
                     Ok(d) => d,
                     Err(e) => {
-                        let attctx = format!("COPY {relname}, line {lineno}, column {}: \"{}\"", col.name, limit_printout(s));
+                        let attctx = format!("COPY {}, line {lineno}, column {}: \"{}\"", crate::names::bare(&relname), col.name, limit_printout(s));
                         match o.on_error {
                             OnError::Stop => return Err(with_context(e, attctx)),
                             OnError::Ignore => {
@@ -1186,7 +1186,7 @@ pub fn where_passes(e: &BExpr, row: &Row, ctx: &ExecCtx) -> PgResult<bool> {
 
 /// "COPY t, line n: "...""
 pub fn row_context(t: &Table, r: &ParsedRow) -> String {
-    format!("COPY {}, line {}: \"{}\"", t.name, r.lineno, limit_printout(&r.line))
+    format!("COPY {}, line {}: \"{}\"", crate::names::bare(&t.name), r.lineno, limit_printout(&r.line))
 }
 
 pub fn add_context(e: PgError, ctx: String) -> PgError {

@@ -335,6 +335,34 @@ impl<'n> Walk<'n> {
     }
 }
 
+/// find_temp_object(): what a query uses that ends with the session,
+/// the newest first
+pub fn temp_object(cat: &Catalog, q: &SelectStmt) -> Option<String> {
+    struct Temporary<'a>(&'a Catalog, Vec<(u32, String)>);
+    impl Names for Temporary<'_> {
+        fn relation(&mut self, name: &mut String, shadowed: bool) {
+            if shadowed || !names::in_temp(name) {
+                return;
+            }
+            let (cat, k) = (self.0, name.as_str());
+            let found = (cat.tables.get(k).map(|t| (t.oid, "table")).or_else(|| cat.views.get(k).map(|v| (v.oid, "view")))).or_else(|| cat.sequences.get(k).map(|s| (s.oid, "sequence")));
+            if let Some((oid, what)) = found {
+                self.1.push((oid, format!("{what} {}", names::shown(k))));
+            }
+        }
+        fn function(&mut self, _: &mut String) {}
+        /// a regclass constant is a dependency too
+        fn regclass(&mut self, text: &mut String) {
+            if let Ok(n) = names::from_text(text) {
+                self.relation(&mut names::own(&names::path(), &n), false);
+            }
+        }
+    }
+    let mut t = Temporary(cat, vec![]);
+    Walk::new(&mut t).select(&mut q.clone());
+    t.1.into_iter().max().map(|x| x.1)
+}
+
 /// Where the name that starts at `at` ends: its parts and the dots
 fn end_of_name(t: &[char], at: usize) -> usize {
     let part = |mut i: usize| {
@@ -420,27 +448,31 @@ impl Names for Finder<'_> {
         match names::explicit(name) {
             // the binder tells it from the WITH query
             Some(names::PUBLIC) if shadowed || transition(names::bare(name)) => {}
-            Some(_) => *name = names::settle(name).to_string(),
+            Some(_) => *name = names::own(self.path, name),
             None if shadowed || self.path.plain() || transition(name) => {}
             None => *name = names::find(self.cat, self.path, name),
         }
     }
 
     fn function(&mut self, name: &mut String) {
+        if self.stored && let (Some(names::TEMP), n) = names::of_call(name) {
+            *name = format!("{}.{n}", self.path.temp);
+            return;
+        }
         if self.path.plain() || self.cat.functions.is_empty() || names::explicit(name).is_some() {
             return;
         }
         let (None, n) = names::of_call(name) else { return };
         let homes: Vec<&str> = self.cat.functions.values().filter(|f| names::bare(&f.name) == n).map(|f| names::schema_of(&f.name)).collect();
-        if homes.is_empty() || (homes.iter().all(|h| *h == names::PUBLIC) && self.path.schemas.iter().any(|s| s == names::PUBLIC)) {
+        if homes.is_empty() || (homes.iter().all(|h| *h == names::PUBLIC) && self.path.for_functions().any(|s| s == names::PUBLIC)) {
             return;
         }
         let built_in = !pgcat::builtins_named(n).is_empty();
         if self.stored {
-            if let Some(s) = self.path.schemas.iter().find(|s| homes.contains(&s.as_str())).filter(|_| !built_in) {
+            if let Some(s) = self.path.for_functions().find(|s| homes.contains(&s.as_str())).filter(|_| !built_in) {
                 *name = names::call_name(&names::key(s, n));
             }
-        } else if !built_in || self.path.schemas.iter().any(|s| s != names::PUBLIC && homes.contains(&s.as_str())) {
+        } else if !built_in || self.path.for_functions().any(|s| s != names::PUBLIC && homes.contains(&s.as_str())) {
             *name = names::qualified(names::NOWHERE, n);
         }
     }
@@ -471,7 +503,7 @@ fn type_name(cat: &Catalog, path: &Path, t: &mut TypeName) {
     if let Some((rel, col)) = t.name.strip_suffix("%TYPE").and_then(|n| n.rsplit_once('.')) {
         t.name = format!("{}.{col}%TYPE", names::find(cat, path, rel));
     } else if names::explicit(&t.name).is_some() {
-        t.name = names::settle(&t.name).to_string();
+        t.name = names::own(path, &t.name);
     } else if !path.plain() && t.resolve().is_err() && pgcat::type_named(&t.name).is_none() {
         t.name = names::find(cat, path, &t.name);
     }
@@ -493,7 +525,7 @@ fn sequence_options(cat: &Catalog, path: &Path, opts: &mut [SeqOption]) {
             }
             SeqOpt::SequenceName(p) => {
                 if let Some(n) = whole(p) {
-                    *p = vec![if names::explicit(&n).is_some() { names::settle(&n).to_string() } else { n }];
+                    *p = vec![if names::explicit(&n).is_some() { names::own(path, &n) } else { n }];
                 }
             }
             _ => {}
@@ -536,7 +568,7 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
             let written = c.name.clone();
             c.name = names::to_create(cat, path, &c.name).map_err(|e| crate::analyze::errpos(e, c.loc.get()))?;
             let new = c.name.clone();
-            let itself = |n: &str| if names::explicit(n).is_some() { names::settle(n) == new } else { n == names::bare(&new) };
+            let itself = |n: &str| if names::explicit(n).is_some() { names::own(path, n) == new } else { n == names::bare(&new) };
             let mut reference = |tc: &mut TableConstraint| {
                 if let Some(e) = &mut tc.check {
                     Walk::new(&mut kept).expr(e);
@@ -558,11 +590,25 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
             }
         }
         Statement::CreateView(c) => {
-            c.name = names::to_create(cat, path, &c.name)?;
+            let written = c.name.clone();
             if let Some(sql) = rewrite(&c.query_sql, true, &mut kept)? {
                 c.query_sql = sql;
             }
             Walk::new(&mut kept).select(&mut c.query);
+            // query_uses_temp_object()
+            let temporary = names::explicit(&written) == Some(names::TEMP);
+            c.temp_on = if temporary { None } else { temp_object(cat, &c.query) };
+            c.name = match (&c.temp_on, names::explicit(&written)) {
+                (Some(_), None) => names::to_create(cat, path, &names::qualified(names::TEMP, &written))?,
+                (Some(_), Some(s)) if s != path.temp => {
+                    names::to_create(cat, path, &written)?;
+                    let mut e = PgError::new("42P16", "cannot create temporary relation in non-temporary schema");
+                    let what = c.temp_on.take().unwrap_or_default();
+                    e.extra().notices.push(("NOTICE", names::clean(crate::views::temporary_notice(&written, &what))));
+                    return Err(e);
+                }
+                _ => names::to_create(cat, path, &written)?,
+            };
         }
         Statement::CreateFunction(c) => {
             c.name = names::to_create(cat, path, &c.name)?;
@@ -699,10 +745,10 @@ fn constraint(cat: &Catalog, path: &Path, tc: &mut TableConstraint) {
 /// The key of a function named without its arguments
 fn function(cat: &Catalog, path: &Path, name: &str) -> String {
     match names::explicit(name) {
-        Some(_) => names::settle(name).to_string(),
+        Some(_) => names::own(path, name),
         None if path.plain() => name.to_string(),
         None => {
-            let home = path.schemas.iter().find(|s| cat.functions.values().any(|f| names::bare(&f.name) == name && names::schema_of(&f.name) == *s));
+            let home = path.for_functions().find(|s| cat.functions.values().any(|f| names::bare(&f.name) == name && names::schema_of(&f.name) == *s));
             home.map_or_else(|| names::qualified(names::NOWHERE, name), |s| names::key(s, name))
         }
     }
@@ -723,7 +769,7 @@ fn routine(cat: &Catalog, path: &Path, f: &mut FunctionRef, missing_ok: bool) ->
             let it = FunctionRef { name: k.clone(), args: f.args.clone() };
             crate::functions::lookup(cat, RoutineKind::Routine, &it, true).is_ok_and(|x| x.is_some()).then_some(k)
         };
-        f.name = path.schemas.iter().find_map(there).unwrap_or_else(|| names::qualified(names::NOWHERE, &f.name));
+        f.name = path.for_functions().find_map(there).unwrap_or_else(|| names::qualified(names::NOWHERE, &f.name));
         return Ok(());
     }
     f.name = function(cat, path, &f.name);

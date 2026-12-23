@@ -24,6 +24,33 @@ const CLOSE: char = '\u{1e}';
 
 pub const PUBLIC: &str = "public";
 pub const NOWHERE: &str = "";
+/// The session's own temporary schema, however it is called
+pub const TEMP: &str = "pg_temp";
+
+/// Is it the temporary schema of a session? (isAnyTempNamespace())
+pub fn is_temp(schema: &str) -> bool {
+    schema.strip_prefix("pg_temp_").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Is it a relation or function in some temporary schema?
+pub fn in_temp(k: &str) -> bool {
+    explicit(k).is_some_and(is_temp)
+}
+
+/// Is it in the temporary schema of another session?
+pub fn elsewhere(k: &str) -> bool {
+    in_temp(k) && schema_of(k) != path().temp
+}
+
+/// The error for the use of one that is
+pub fn of_another(_: &str) -> PgError {
+    PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot access temporary tables of other sessions")
+}
+
+/// get_namespace_name_or_temp()
+pub fn or_temp(schema: &str) -> &str {
+    if is_temp(schema) && with(|c| c.is_some_and(|c| c.path.temp == schema)) { TEMP } else { schema }
+}
 
 /// `name` marked with its schema, public too: a name as it was written
 pub fn qualified(schema: &str, name: &str) -> String {
@@ -74,7 +101,7 @@ pub fn beside(k: &str, name: &str) -> String {
 pub fn dotted(k: &str) -> String {
     match split(k) {
         (None | Some(NOWHERE), n) => n.to_string(),
-        (Some(s), n) => format!("{s}.{n}"),
+        (Some(s), n) => format!("{}.{n}", or_temp(s)),
     }
 }
 
@@ -98,6 +125,18 @@ pub fn stored(k: &str) -> String {
         (None | Some(NOWHERE), n) => q(n),
         (Some(s), n) => format!("{}.{}", q(s), q(n)),
     }
+}
+
+/// What a session knows of its temporary relations
+#[derive(Debug, Default)]
+pub struct Temporary {
+    /// the name of its schema for them
+    pub schema: String,
+    /// the schema may exist
+    pub used: std::sync::atomic::AtomicBool,
+    /// tables with ON COMMIT DELETE ROWS or DROP, by oid (on_commits; some
+    /// may be gone)
+    pub on_commit: std::sync::Mutex<Vec<(u32, crate::ast::OnCommit)>>,
 }
 
 /// The names in a text, without the marks of their schemas: errors name
@@ -134,12 +173,22 @@ pub struct Path {
     pub system: usize,
     /// pg_catalog was named
     pub explicit_system: bool,
+    /// the session's temporary schema: its real name, if it exists, and if
+    /// the setting names it. If not, its relations come before all others
+    pub temp: String,
+    pub temp_there: bool,
+    pub temp_listed: bool,
 }
 
 impl Path {
+    /// The schemas to look for functions in: never the temporary one
+    pub fn for_functions(&self) -> impl Iterator<Item = &String> {
+        self.schemas.iter().filter(|s| **s != self.temp)
+    }
+
     /// Only public: names need no lookup
     pub fn plain(&self) -> bool {
-        self.schemas.len() == 1 && self.schemas[0] == PUBLIC && self.system == 0
+        self.schemas.len() == 1 && self.schemas[0] == PUBLIC && self.system == 0 && !self.temp_there
     }
 }
 
@@ -211,14 +260,19 @@ pub fn split_identifiers(s: &str) -> Option<Vec<String>> {
     }
 }
 
-fn compute(setting: &str, user: &str, schemas: &BTreeMap<String, Schema>) -> Path {
-    let mut p = Path { schemas: vec![], system: 0, explicit_system: false };
+fn compute(setting: &str, user: &str, schemas: &BTreeMap<String, Schema>, temp: &str) -> Path {
+    let mut p = Path { schemas: vec![], system: 0, explicit_system: false, temp: temp.to_string(), temp_there: schemas.contains_key(temp), temp_listed: false };
     for n in split_identifiers(setting).unwrap_or_default() {
         let n = if n == "$user" { user.to_string() } else { n };
         if n == "pg_catalog" {
             if !p.explicit_system {
                 p.system = p.schemas.len();
                 p.explicit_system = true;
+            }
+        } else if n == TEMP || (n == temp && !temp.is_empty()) {
+            if !p.temp_listed {
+                p.schemas.push(temp.to_string());
+                p.temp_listed = true;
             }
         } else if (schemas.contains_key(&n) || n == "information_schema" || n == "pg_toast") && !p.schemas.contains(&n) {
             p.schemas.push(n);
@@ -235,6 +289,7 @@ pub fn enter(cat: &Catalog, sess: &SessionInfo) -> Arc<Path> {
         if let Some(c) = c
             && c.setting == setting
             && c.user == sess.user
+            && c.path.temp == sess.temp.schema
             && Arc::ptr_eq(&c.schemas, &cat.schemas)
         {
             let path = c.path.clone();
@@ -243,7 +298,7 @@ pub fn enter(cat: &Catalog, sess: &SessionInfo) -> Arc<Path> {
             }
             return path;
         }
-        let path = Arc::new(compute(setting, &sess.user, &cat.schemas));
+        let path = Arc::new(compute(setting, &sess.user, &cat.schemas, &sess.temp.schema));
         *c = Some(Rc::new(Current { setting: setting.into(), user: sess.user.clone(), schemas: cat.schemas.clone(), twins: cat.twins.clone(), path: path.clone() }));
         path
     })
@@ -269,12 +324,12 @@ fn with<T>(f: impl FnOnce(Option<&Current>) -> T) -> T {
 
 /// The path that is in effect
 pub fn path() -> Arc<Path> {
-    with(|c| c.map(|c| c.path.clone())).unwrap_or_else(|| Arc::new(Path { schemas: vec![PUBLIC.into()], system: 0, explicit_system: false }))
+    with(|c| c.map(|c| c.path.clone())).unwrap_or_else(|| Arc::new(Path { schemas: vec![PUBLIC.into()], system: 0, explicit_system: false, temp: String::new(), temp_there: false, temp_listed: false }))
 }
 
 /// Does the schema exist?
 pub fn schema_exists(s: &str) -> bool {
-    matches!(s, "pg_catalog" | "information_schema" | "pg_toast") || with(|c| c.map_or(s == PUBLIC, |c| c.schemas.contains_key(s)))
+    matches!(s, "pg_catalog" | "information_schema" | "pg_toast") || with(|c| c.map_or(s == PUBLIC, |c| if s == TEMP { c.path.temp_there } else { c.schemas.contains_key(s) }))
 }
 
 /// Is the relation or function found by its name alone? `twin`: the name
@@ -283,8 +338,17 @@ fn visible_as(k: &str, twin: &str) -> bool {
     let schema = schema_of(k);
     with(|c| {
         let Some(c) = c else { return schema == PUBLIC };
+        let twins = c.twins.get(twin);
+        let function = twin.contains('(');
+        if schema == c.path.temp && (function || !c.path.temp_listed) {
+            return !function;
+        }
+        // hidden by a temporary relation
+        if !function && c.path.temp_there && !c.path.temp_listed && twins.is_some_and(|v| v.contains(&c.path.temp)) {
+            return false;
+        }
         let Some(at) = c.path.schemas.iter().position(|s| s == schema) else { return schema == "pg_catalog" };
-        match c.twins.get(twin) {
+        match twins {
             Some(v) => !c.path.schemas[..at].iter().any(|s| v.contains(s)),
             None => true,
         }
@@ -297,6 +361,7 @@ pub fn visible(k: &str) -> bool {
     match explicit(k) {
         Some("pg_catalog") => true,
         None if crate::syscat::lookup(k).is_some() => true,
+        Some(s) if s == path().temp && !path().temp_listed => true,
         Some(_) if path().system == 0 && crate::syscat::lookup(bare(k)).is_some() => false,
         _ => visible_as(k, bare(k)),
     }
@@ -312,10 +377,21 @@ pub fn function_visible(k: &str, args: &[u32]) -> bool {
     visible_as(k, &function_twin(k, args))
 }
 
-/// A relation's name as generate_relation_name(), regclassout() and
+/// A relation's name as regclassout() and
 /// getObjectDescription() print it
 pub fn shown(k: &str) -> String {
     if explicit(k) == Some(NOWHERE) || visible(k) { quote_identifier(bare(k)) } else { full(k) }
+}
+
+/// generate_relation_name() and, unless `visible`,
+/// generate_qualified_relation_name(): these call the session's temporary
+/// schema pg_temp
+pub fn deparsed(k: &str, visible: bool) -> String {
+    match explicit(k) {
+        Some(s) if s != or_temp(s) && !(visible && self::visible(k)) => format!("{TEMP}.{}", quote_identifier(bare(k))),
+        _ if visible => shown(k),
+        _ => full(k),
+    }
 }
 
 /// The catalog's names that more than one schema has
@@ -346,6 +422,12 @@ pub fn relation_there(cat: &Catalog, k: &str) -> bool {
 /// the path (that of a system relation is its bare name)
 pub fn find_relation(cat: &Catalog, path: &Path, name: &str) -> Option<String> {
     let system = crate::syscat::lookup(name).is_some();
+    if path.temp_there && !path.temp_listed {
+        let k = key(&path.temp, name);
+        if relation_there(cat, &k) {
+            return Some(k);
+        }
+    }
     for i in 0..=path.schemas.len() {
         if i == path.system && system {
             return Some(name.to_string());
@@ -360,17 +442,25 @@ pub fn find_relation(cat: &Catalog, path: &Path, name: &str) -> Option<String> {
     None
 }
 
+/// The key of a name with a schema: pg_temp is the session's
+pub fn own(path: &Path, name: &str) -> String {
+    match split(name) {
+        (Some(TEMP), n) => key(&path.temp, n),
+        _ => settle(name).to_string(),
+    }
+}
+
 /// The key of a relation as it is named, qualified or not
 pub fn find(cat: &Catalog, path: &Path, name: &str) -> String {
     match explicit(name) {
-        Some(_) => settle(name).to_string(),
+        Some(_) => own(path, name),
         None if path.plain() => name.to_string(),
         None => find_relation(cat, path, name).unwrap_or_else(|| qualified(NOWHERE, name)),
     }
 }
 
 pub fn no_schema(s: &str) -> PgError {
-    PgError::new(code::UNDEFINED_SCHEMA, format!("schema \"{s}\" does not exist"))
+    PgError::new(code::UNDEFINED_SCHEMA, format!("schema \"{}\" does not exist", or_temp(s)))
 }
 
 /// The schema that a name is marked with, if that does not exist
@@ -384,6 +474,9 @@ pub fn to_create(cat: &Catalog, path: &Path, name: &str) -> PgResult<String> {
         Some(s @ ("pg_catalog" | "information_schema" | "pg_toast")) => {
             Err(PgError::new("42501", format!("permission denied to create \"{s}.{}\"", bare(name))).with_detail("System catalog modifications are currently disallowed."))
         }
+        // it is made when something gets into it
+        Some(s) if s == TEMP || s == path.temp => Ok(own(path, name)),
+        Some(s) if is_temp(s) => Err(PgError::new("42P16", "cannot create relations in temporary schemas of other sessions")),
         Some(s) if !cat.schemas.contains_key(s) => Err(no_schema(s)),
         Some(_) => Ok(settle(name).to_string()),
         None if path.plain() => Ok(name.to_string()),

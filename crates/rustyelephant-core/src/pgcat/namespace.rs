@@ -70,13 +70,14 @@ pub fn funcname_get_candidates(
 ) -> Result<(Vec<FuncCandidate>, u32), PgError> {
     let mut fgc_flags = 0;
     let (schemaname, funcname) = deconstruct_qualified_name(name);
+    let own = crate::names::path();
     let path = if schemaname == Some(crate::names::NOWHERE) { Some(crate::names::path()) } else { None };
     let namespace_id = match schemaname.filter(|_| path.is_none()) {
         Some(s) => {
             fgc_flags |= FGC_SCHEMA_GIVEN; // report that a schema is given
             lookup_explicit_namespace(s)?;
             fgc_flags |= FGC_SCHEMA_EXISTS; // report that the schema exists
-            Some(s)
+            Some(if s == crate::names::TEMP { own.temp.as_str() } else { s })
         }
         None => None,
     };
@@ -97,7 +98,8 @@ pub fn funcname_get_candidates(
         let pathpos = match &path {
             // pg_catalog comes before the schema at its place
             Some(p) if !user => 2 * p.system as i32,
-            Some(p) => match p.schemas.iter().position(|s| *s == namespace) {
+            // (functions in the temporary schema need its name)
+            Some(p) => match p.schemas.iter().position(|s| *s == namespace && *s != p.temp) {
                 Some(i) => 2 * i as i32 + 1,
                 None => continue,
             },

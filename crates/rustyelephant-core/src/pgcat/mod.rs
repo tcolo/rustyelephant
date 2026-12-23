@@ -255,8 +255,8 @@ pub fn procs_called(name: &str) -> Vec<&'static PgProc> {
         let user = p.oid >= FIRST_NORMAL_OID;
         match schema {
             None => !user || proc_schema(p.oid) == "public",
-            Some(crate::names::NOWHERE) => !user || path.schemas.contains(&proc_schema(p.oid)),
-            Some(s) => if user { proc_schema(p.oid) == s } else { s == "pg_catalog" },
+            Some(crate::names::NOWHERE) => !user || path.for_functions().any(|s| *s == proc_schema(p.oid)),
+            Some(s) => if user { proc_schema(p.oid) == if s == crate::names::TEMP { path.temp.as_str() } else { s } } else { s == "pg_catalog" },
         }
     });
     v

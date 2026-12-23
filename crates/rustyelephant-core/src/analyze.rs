@@ -151,6 +151,8 @@ pub struct SessionInfo {
     pub fn_args: Option<std::sync::Arc<crate::functions::FnArgs>>,
     /// what the functions called by the running statement share
     pub calls: std::sync::Arc<crate::functions::Calls>,
+    /// its temporary relations
+    pub temp: std::sync::Arc<names::Temporary>,
     /// how many cursors got a name ("<unnamed portal 1>")
     pub portals: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// the transition tables of a trigger function
@@ -1452,6 +1454,9 @@ impl<'a> Binder<'a> {
             }
             FromItem::Table { name, alias, col_aliases, loc } => {
                 let name = names::settle(name);
+                if names::elsewhere(name) {
+                    return Err(errpos(names::of_another(name), loc.get()));
+                }
                 // pg_catalog comes first on the search path, then public
                 if let Some(def) = crate::syscat::lookup(name) {
                     let cols = crate::syscat::columns(def);
@@ -1797,6 +1802,7 @@ impl<'a> Binder<'a> {
     /// Is this what `name`, or schema.name, refers to?
     /// (refnameNamespaceItem())
     fn is_entry(&self, e: &RangeEntry, schema: Option<&str>, name: &str) -> bool {
+        let schema = schema.map(|s| if s == names::TEMP { self.session.temp.schema.as_str() } else { s });
         e.alias == name && schema.is_none_or(|s| self.entry_relation(e).is_some_and(|k| k == names::key(s, name) || crate::syscat::lookup(&k).is_some_and(|d| d.schema == s)))
     }
 

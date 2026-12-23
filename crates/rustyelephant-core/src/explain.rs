@@ -818,7 +818,7 @@ impl Explainer<'_> {
             self.names = names;
             alias
         };
-        Target { tag: Some("Relation Name"), name: Some(crate::names::bare(&m.table).into()), schema: self.verbose.then(|| crate::names::schema_of(&m.table).into()), alias }
+        Target { tag: Some("Relation Name"), name: Some(crate::names::bare(&m.table).into()), schema: self.verbose.then(|| crate::names::or_temp(crate::names::schema_of(&m.table)).into()), alias }
     }
 
     /// ModifyTable over the plan that finds its rows
@@ -914,7 +914,7 @@ impl Explainer<'_> {
             "CTE Name" => None,
             "Function Name" => Some("pg_catalog"),
             _ if rel.system => Some("pg_catalog"),
-            _ => Some(crate::names::schema_of(&rel.name)),
+            _ => Some(crate::names::or_temp(crate::names::schema_of(&rel.name))),
         };
         let target = Target { tag: Some(tag), name: Some(crate::names::bare(&rel.name).into()), schema: schema.filter(|_| self.verbose).map(String::from), alias };
         let ex = Ex { target: Some(target), is_scan: true, ..Ex::new(name, p) };

@@ -287,7 +287,7 @@ impl<'a> Parser<'a> {
                     let mut s = self.select_stmt()?;
                     // SELECT ... INTO name: CREATE TABLE AS
                     if let Some((name, _)) = s.into.take() {
-                        return Ok(Statement::CreateTableAs { name, if_not_exists: false, columns: vec![], query: Box::new(s), with_data: true, select_into: true });
+                        return Ok(Statement::CreateTableAs { name, if_not_exists: false, columns: vec![], query: Box::new(s), with_data: true, select_into: true, on_commit: OnCommit::None });
                     }
                     Ok(Statement::Select(Box::new(s)))
                 }
@@ -977,7 +977,70 @@ impl<'a> Parser<'a> {
         Ok(Statement::CreateSchema { name, owner, if_not_exists, elements })
     }
 
+    /// TEMPORARY | TEMP | LOCAL ... | GLOBAL ...: OptTemp
+    fn opt_temp(&mut self) -> bool {
+        let temp = |p: &Self, i| p.is_kw_at(i, "temp") || p.is_kw_at(i, "temporary");
+        if (self.is_kw("local") || self.is_kw("global")) && temp(self, 1) {
+            self.next();
+        }
+        temp(self, 0) && { self.next(); true }
+    }
+
+    /// The name of something temporary: in pg_temp
+    fn temp_name(name: &mut String, loc: Option<Loc>) -> PgResult<()> {
+        match crate::names::explicit(name) {
+            None => *name = crate::names::qualified(crate::names::TEMP, name),
+            Some(s) if s == crate::names::TEMP || crate::names::is_temp(s) => {}
+            Some(_) => return Err(crate::analyze::errpos(PgError::new("42P16", "cannot create temporary relation in non-temporary schema"), loc.and_then(|l| l.get()))),
+        }
+        Ok(())
+    }
+
     fn create(&mut self) -> PgResult<Statement> {
+        let k = self.i;
+        self.expect_kw("create")?;
+        let or_replace = self.is_kw("or") && self.is_kw_at(1, "replace");
+        if or_replace {
+            self.next();
+            self.next();
+        }
+        let temp = self.opt_temp();
+        self.eat_kw("unlogged");
+        if temp && !(["view", "table", "sequence", "recursive"].iter().any(|w| self.is_kw(w)) && (!or_replace || self.is_kw("view") || self.is_kw("recursive"))) {
+            return Err(self.syntax_error());
+        }
+        let after = self.i;
+        self.i = k;
+        self.first_name = None;
+        let mut s = self.create_what(after)?;
+        if temp {
+            match &mut s {
+                Statement::CreateTable(c) => Self::temp_name(&mut c.name, self.first_name)?,
+                Statement::CreateView(c) => Self::temp_name(&mut c.name, self.first_name)?,
+                Statement::CreateTableAs { name, .. } | Statement::CreateSequence { name, .. } => Self::temp_name(name, self.first_name)?,
+                _ => {}
+            }
+        }
+        Ok(s)
+    }
+
+    /// OnCommitOption
+    fn on_commit(&mut self) -> PgResult<OnCommit> {
+        if !(self.is_kw("on") && self.is_kw_at(1, "commit")) {
+            return Ok(OnCommit::None);
+        }
+        self.next();
+        self.next();
+        if self.eat_kw("drop") {
+            return Ok(OnCommit::Drop);
+        }
+        let o = if self.eat_kw("delete") { OnCommit::Delete } else { self.expect_kw("preserve")?; OnCommit::Preserve };
+        self.expect_kw("rows")?;
+        Ok(o)
+    }
+
+    /// The statement; what it makes starts at token `after`
+    fn create_what(&mut self, after: usize) -> PgResult<Statement> {
         let start = self.toks[self.i].pos;
         let at = self.loc();
         self.expect_kw("create")?;
@@ -988,7 +1051,7 @@ impl<'a> Parser<'a> {
         } else {
             false
         };
-        let _ = self.eat_kw("temp") || self.eat_kw("temporary") || self.eat_kw("unlogged");
+        self.i = after;
         if self.is_kw("recursive") && self.is_kw_at(1, "view") {
             return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "CREATE RECURSIVE VIEW is not implemented yet"));
         }
@@ -1045,7 +1108,7 @@ impl<'a> Parser<'a> {
             self.table_options()?;
             return self.create_table_as(name, if_not_exists, vec![]);
         }
-        if self.is_kw("as") {
+        if self.is_kw("as") || (self.is_kw("on") && self.is_kw_at(1, "commit")) {
             return self.create_table_as(name, if_not_exists, vec![]);
         }
         // create_as_target: name (col, ...) AS ... -- a list of bare names
@@ -1058,7 +1121,7 @@ impl<'a> Parser<'a> {
                     if self.peek() == &Token::LParen {
                         let columns = self.paren_ident_list()?;
                         self.table_options()?;
-                        if self.is_kw("as") {
+                        if self.is_kw("as") || self.is_kw("on") {
                             return self.create_table_as(name, if_not_exists, columns);
                         }
                         return Err(self.syntax_error());
@@ -1112,7 +1175,8 @@ impl<'a> Parser<'a> {
             self.expect(&Token::RParen)?;
         }
         self.table_options()?;
-        Ok(Statement::CreateTable(CreateTableStmt { name, loc: name_loc, if_not_exists, columns, constraints, source, comments }))
+        let on_commit = self.on_commit()?;
+        Ok(Statement::CreateTable(CreateTableStmt { name, loc: name_loc, on_commit, if_not_exists, columns, constraints, source, comments }))
     }
 
     /// OptWith: WITH reloptions, or WITHOUT OIDS
@@ -2599,7 +2663,7 @@ impl<'a> Parser<'a> {
         if self.eat_kw("comments") {
             comments = self.view_comments()?;
         }
-        Ok(Statement::CreateView(Box::new(CreateViewStmt { name, or_replace, columns, col_types, query, query_sql, check_option, defaults, comments })))
+        Ok(Statement::CreateView(Box::new(CreateViewStmt { name, temp_on: None, or_replace, columns, col_types, query, query_sql, check_option, defaults, comments })))
     }
 
     /// reloptions of a view: (check_option = local | cascaded), or just
@@ -3268,6 +3332,7 @@ impl<'a> Parser<'a> {
 
     /// CreateAsStmt: ... AS SelectStmt [WITH [NO] DATA]
     fn create_table_as(&mut self, name: String, if_not_exists: bool, columns: Vec<String>) -> PgResult<Statement> {
+        let on_commit = self.on_commit()?;
         self.expect_kw("as")?;
         if !(self.is_kw("select") || self.is_kw("values") || self.is_kw("with") || self.is_kw("table") || self.peek() == &Token::LParen) {
             return Err(self.syntax_error());
@@ -3279,7 +3344,7 @@ impl<'a> Parser<'a> {
             with_data = !self.eat_kw("no");
             self.expect_kw("data")?;
         }
-        Ok(Statement::CreateTableAs { name, if_not_exists, columns, query: Box::new(query), with_data, select_into: false })
+        Ok(Statement::CreateTableAs { name, if_not_exists, columns, query: Box::new(query), with_data, select_into: false, on_commit })
     }
 
     /// PreparableStmt, in a WITH clause
@@ -3440,10 +3505,15 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("into") {
             // into_clause: INTO OptTempTableName
-            let _ = self.eat_kw("temporary") || self.eat_kw("temp") || self.eat_kw("unlogged");
+            let temp = self.opt_temp();
+            let _ = !temp && self.eat_kw("unlogged");
             self.eat_kw("table");
             let at = self.loc();
-            s.into = Some((self.qualified_name()?, at));
+            let mut name = self.qualified_name()?;
+            if temp {
+                Self::temp_name(&mut name, None)?;
+            }
+            s.into = Some((name, at));
         }
         if self.eat_kw("from") {
             s.from = self.from_list()?;

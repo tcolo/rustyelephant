@@ -84,7 +84,7 @@ pub fn check_def(t: &Table, c: &crate::catalog::CheckConstraint, pretty: bool) -
 /// A relation name as generate_relation_name() prints it; always with its
 /// schema unless `visible`
 pub fn rel_name(name: &str, visible: bool) -> String {
-    if visible { names::shown(name) } else { names::full(name) }
+    names::deparsed(name, visible)
 }
 
 /// pg_get_constraintdef() of a FOREIGN KEY constraint
@@ -680,6 +680,16 @@ fn namespaces(cat: &Catalog) -> Vec<(u32, &str)> {
     v
 }
 
+/// information_schema leaves out what is temporary in other sessions
+fn own_or_shared(sess: &SessionInfo, key: &str) -> bool {
+    !names::in_temp(key) || names::schema_of(key) == sess.temp.schema
+}
+
+/// pg_class.relpersistence
+fn persistence(key: &str) -> Datum {
+    t(if names::in_temp(key) { "t" } else { "p" })
+}
+
 /// The oid of the schema something is in
 fn ns_oid(cat: &Catalog, key: &str) -> u32 {
     match names::schema_of(key) {
@@ -964,7 +974,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("reltuples", Datum::Float4(-1.0)),
                     ("relhasindex", b(!idx.is_empty())),
                     ("relhastriggers", b(has_triggers(cat, tb.oid, Some(tb)))),
-                    ("relpersistence", t("p")),
+                    ("relpersistence", persistence(&tb.name)),
                     ("relkind", t("r")),
                     ("relnatts", i2(tb.columns.len() as i64)),
                     ("relispopulated", b(true)),
@@ -978,7 +988,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         ("relowner", o(ROLE_OID)),
                         ("relam", o(AM_BTREE)),
                         ("relfilenode", o(ix.oid)),
-                        ("relpersistence", t("p")),
+                        ("relpersistence", persistence(&tb.name)),
                         ("relkind", t("i")),
                         ("relnatts", i2(ix.columns.len() as i64)),
                         ("relispopulated", b(true)),
@@ -992,7 +1002,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("relname", t(names::bare(&s.name))),
                     ("relnamespace", o(ns_oid(cat, &s.name))),
                     ("relowner", o(ROLE_OID)),
-                    ("relpersistence", t("p")),
+                    ("relpersistence", persistence(&s.name)),
                     ("relkind", t("S")),
                     ("relnatts", i2(3)),
                     ("relispopulated", b(true)),
@@ -1007,7 +1017,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("relowner", o(ROLE_OID)),
                     ("relam", o(0)),
                     ("reltuples", Datum::Float4(-1.0)),
-                    ("relpersistence", t("p")),
+                    ("relpersistence", persistence(&v.name)),
                     ("relkind", t("v")),
                     ("relhastriggers", b(has_triggers(cat, v.oid, None))),
                     ("relnatts", i2(v.columns.len() as i64)),
@@ -1672,7 +1682,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
         }
         (IS, "views") => {
-            for v in cat.views.values() {
+            for v in cat.views.values().filter(|x| own_or_shared(sess, &x.name)) {
                 let instead = |op| crate::trigger::of(cat, v.oid).iter().any(|g| g.tgtype() & 64 != 0 && g.on(op));
                 push(vec![
                     ("table_catalog", t(&db)),
@@ -1725,12 +1735,12 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
         }
         (IS, "tables") => {
-            for tb in cat.tables.values() {
+            for tb in cat.tables.values().filter(|x| own_or_shared(sess, &x.name)) {
                 push(vec![
                     ("table_catalog", t(&db)),
                     ("table_schema", t(names::schema_of(&tb.name))),
                     ("table_name", t(names::bare(&tb.name))),
-                    ("table_type", t("BASE TABLE")),
+                    ("table_type", t(if names::in_temp(&tb.name) { "LOCAL TEMPORARY" } else { "BASE TABLE" })),
                     ("self_referencing_column_name", Datum::Null),
                     ("user_defined_type_catalog", Datum::Null),
                     ("user_defined_type_schema", Datum::Null),
@@ -1739,7 +1749,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("is_typed", yn(false)),
                 ]);
             }
-            for v in cat.views.values() {
+            for v in cat.views.values().filter(|x| own_or_shared(sess, &x.name)) {
                 push(vec![
                     ("table_catalog", t(&db)),
                     ("table_schema", t(names::schema_of(&v.name))),
@@ -1769,7 +1779,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
         }
         (IS, "columns") => {
-            for tb in cat.tables.values() {
+            for tb in cat.tables.values().filter(|x| own_or_shared(sess, &x.name)) {
                 for (i, c) in tb.columns.iter().enumerate() {
                     let mut r = info_column(&db, names::schema_of(&tb.name), names::bare(&tb.name), i + 1, &c.name, &c.ty, !c.not_null, default_expr_in(tb, i + 1, false, true));
                     if let (Some(kind), Some(sq)) = (c.identity, &c.seq) {
@@ -1790,7 +1800,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     push(r);
                 }
             }
-            for v in cat.views.values() {
+            for v in cat.views.values().filter(|x| own_or_shared(sess, &x.name)) {
                 for (i, (n, ty)) in v.columns.iter().enumerate() {
                     let mut r = info_column(&db, names::schema_of(&v.name), names::bare(&v.name), i + 1, n, ty, true, view_default_expr(v, i + 1, false, true));
                     for (k, val) in r.iter_mut() {
@@ -1808,7 +1818,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
         }
         (IS, "table_constraints") => {
-            for tb in cat.tables.values() {
+            for tb in cat.tables.values().filter(|x| own_or_shared(sess, &x.name)) {
                 for ix in table_indexes(tb) {
                     if ix.constraint.is_some() {
                         push(vec![
@@ -1877,7 +1887,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
         }
         (IS, "check_constraints") => {
-            for tb in cat.tables.values() {
+            for tb in cat.tables.values().filter(|x| own_or_shared(sess, &x.name)) {
                 for c in &tb.checks {
                     push(vec![
                         ("constraint_catalog", t(&db)),
@@ -1897,7 +1907,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
         }
         (IS, "referential_constraints") => {
-            for tb in cat.tables.values() {
+            for tb in cat.tables.values().filter(|x| own_or_shared(sess, &x.name)) {
                 for f in &tb.fkeys {
                     let uname = cat.tables.get(&f.ref_table).and_then(|p| {
                         let set: std::collections::BTreeSet<String> = f.ref_columns.iter().cloned().collect();
@@ -1919,7 +1929,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
         }
         (IS, "constraint_column_usage") => {
-            for tb in cat.tables.values() {
+            for tb in cat.tables.values().filter(|x| own_or_shared(sess, &x.name)) {
                 let mut add = |table: &str, col: &str, con: &str| {
                     push(vec![
                         ("table_catalog", t(&db)),
@@ -1952,7 +1962,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
         }
         (IS, "key_column_usage") => {
-            for tb in cat.tables.values() {
+            for tb in cat.tables.values().filter(|x| own_or_shared(sess, &x.name)) {
                 for f in &tb.fkeys {
                     // the referenced column's position in its unique constraint
                     let upos: Vec<Option<i64>> = match cat.tables.get(&f.ref_table) {
@@ -2000,7 +2010,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
         }
         (IS, "sequences") => {
-            for s in cat.sequences.values() {
+            for s in cat.sequences.values().filter(|x| own_or_shared(sess, &x.name)) {
                 let p = &s.params;
                 let bits = match p.ty {
                     DataType::Int2 => 16,
@@ -2277,6 +2287,8 @@ pub enum CatFunc {
     TableIsVisible,
     TypeIsVisible,
     FunctionIsVisible,
+    MyTempSchema,
+    IsOtherTempSchema,
     FormatType,
     GetExpr,
     GetIndexDef,
@@ -2374,6 +2386,8 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             relation_key(cat, o).map_or(Datum::Null, |k| b(names::visible(&k)))
         }
         F::TypeIsVisible => b(true),
+        F::MyTempSchema => o(cat.schemas.get(&sess.temp.schema).map_or(0, |s| s.oid)),
+        F::IsOtherTempSchema => b(cat.schemas.iter().any(|(n, s)| s.oid == oid_arg(0) && names::is_temp(n) && *n != sess.temp.schema)),
         F::FunctionIsVisible => {
             names::enter(cat, sess);
             match cat.functions.get(&oid_arg(0)) {
@@ -2553,6 +2567,9 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             let mut v: Vec<Datum> = path.schemas.iter().map(t).collect();
             if flag(0) || path.explicit_system {
                 v.insert(path.system, t("pg_catalog"));
+            }
+            if flag(0) && path.temp_there && !path.temp_listed {
+                v.insert(0, t(&path.temp));
             }
             ArrayVal::new(v, &DataType::Name)
         }

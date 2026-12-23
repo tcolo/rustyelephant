@@ -44,6 +44,8 @@ pub struct Database {
     /// (Storage::version) and the functions the resolver looks up
     #[allow(clippy::type_complexity)]
     shared_catalog: Mutex<Option<(u64, Arc<Catalog>, Arc<Vec<crate::pgcat::UserProc>>)>>,
+    /// the numbers of the sessions' temporary schemas
+    slots: Mutex<BTreeSet<u32>>,
     /// unreadable catalog entries already logged
     reported_broken: Mutex<std::collections::HashSet<u32>>,
 }
@@ -57,7 +59,23 @@ impl Database {
     /// Open or initialize a data directory.
     pub fn open(name: &str, dir: Option<&Path>, opts: Options) -> PgResult<Arc<Database>> {
         let storage = Storage::open(dir, opts)?;
-        Ok(Arc::new(Database { storage, name: name.to_string(), default_timezone: Mutex::new("UTC".into()), table_cache: Mutex::new(HashMap::new()), function_cache: Mutex::new(HashMap::new()), shared_catalog: Mutex::new(None), reported_broken: Mutex::new(Default::default()) }))
+        let db = Arc::new(Database { slots: Default::default(), storage, name: name.to_string(), default_timezone: Mutex::new("UTC".into()), table_cache: Mutex::new(HashMap::new()), function_cache: Mutex::new(HashMap::new()), shared_catalog: Mutex::new(None), reported_broken: Mutex::new(Default::default()) });
+        // RemoveTempRelations(): what sessions left that did not end well
+        let mut s = Session::new(db.clone(), "postgres");
+        let left: Vec<String> = s.with_read_txn(|db, txn, info| Ok(db.catalog(txn, info)?.schemas.keys().filter(|n| names::is_temp(n)).cloned().collect()))?;
+        if !left.is_empty() {
+            s.drop_schemas(left)?;
+        }
+        drop(s);
+        Ok(db)
+    }
+
+    /// The number of a new session's temporary schema
+    fn free_slot(&self) -> u32 {
+        let mut s = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let n = (0..).find(|n| !s.contains(n)).expect("a free number");
+        s.insert(n);
+        n
     }
 
     /// The catalog as visible to `txn` (read from the catalog tree).
@@ -625,6 +643,9 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
             Statement::CreateFunction(c) => Some(&c.name),
             _ => None,
         };
+        if new.is_some_and(|n| names::in_temp(n) && !cat.schemas.contains_key(names::schema_of(n))) {
+            crate::schema::create_temp(storage, txn, info)?;
+        }
         if let Some(s) = new.and_then(|n| cat.schemas.get(names::explicit(n)?)) {
             storage.mark_ddl_use(txn, s.oid)?;
         }
@@ -633,7 +654,7 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
             Statement::DropSchema { names, if_exists, cascade } => crate::schema::drop(db, txn, cat, info, names, *if_exists, *cascade, ri),
             Statement::AlterSchema { name, rename, owner } => crate::schema::alter(storage, txn, cat, info, name, rename.as_deref(), owner.as_deref()),
             Statement::CreateTable(c) => create_table(storage, txn, cat, info, c),
-            Statement::CreateTableAs { name, if_not_exists, columns, query, with_data, select_into } => {
+            Statement::CreateTableAs { name, if_not_exists, columns, query, with_data, select_into, on_commit } => {
                 // ExecCreateTableAs(): the table takes the query's output
                 // columns, then INSERT INTO name query fills it
                 let tag = if *select_into { "SELECT" } else { "CREATE TABLE AS" };
@@ -665,9 +686,10 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
                 }
                 let cols: Vec<String> = defs.iter().map(|(n, t)| format!("{} {t}", quote_ident(n))).collect();
                 let sql = format!("CREATE TABLE {} ({})", quote_ident(name), cols.join(", "));
-                let Some(Statement::CreateTable(c)) = crate::parser::parse(&sql)?.into_iter().next() else {
+                let Some(Statement::CreateTable(mut c)) = crate::parser::parse(&sql)?.into_iter().next() else {
                     return pg_err!(code::INTERNAL_ERROR, "could not build the table for CREATE TABLE AS");
                 };
+                c.on_commit = *on_commit;
                 create_table(storage, txn, cat, info, &c)?;
                 if !*with_data {
                     return Ok(ExecResult::command("CREATE TABLE AS"));
@@ -837,10 +859,7 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
                     if *restart_identity {
                         crate::sequence::restart_owned(storage, t);
                     }
-                    for (key, row) in storage.scan(txn, t.oid)? {
-                        storage.write(txn, t.oid, key.clone(), WriteMode::Delete, None)?;
-                        remove_index_entries(storage, txn, t, &key, &row, None)?;
-                    }
+                    delete_all(storage, txn, t)?;
                 }
                 for f in &firing {
                     f.statement(TriggerTiming::After, Op::Truncate, &Changed::default())?;
@@ -852,6 +871,41 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
             _ => unreachable!(),
         }
     })())
+}
+
+/// Every row of a table goes
+fn delete_all(storage: &Storage, txn: &Txn, t: &Table) -> PgResult<()> {
+    for (key, row) in storage.scan(txn, t.oid)? {
+        storage.write(txn, t.oid, key.clone(), WriteMode::Delete, None)?;
+        remove_index_entries(storage, txn, t, &key, &row, None)?;
+    }
+    Ok(())
+}
+
+/// Does the statement change temporary tables of the session only? A
+/// read-only transaction may (ExecCheckXactReadOnly())
+pub(crate) fn only_temporary(cat: &Catalog, info: &SessionInfo, stmt: &Statement) -> bool {
+    fn targets(s: &Statement, out: &mut Vec<String>) {
+        out.extend(match s {
+            Statement::Insert(i) => Some(i.table.clone()),
+            Statement::Update(u) => Some(u.table.clone()),
+            Statement::Delete(d) => Some(d.table.clone()),
+            Statement::Merge(m) => Some(m.table.clone()),
+            Statement::Copy(c) if c.is_from => c.table.clone(),
+            Statement::CopyFromData { stmt, .. } => stmt.table.clone(),
+            _ => None,
+        });
+        s.with().into_iter().flat_map(|w| &w.ctes).filter_map(|c| c.dml.as_deref()).for_each(|d| targets(d, out));
+    }
+    if !info.temp.used.load(std::sync::atomic::Ordering::Relaxed) || defines(stmt) {
+        return false;
+    }
+    let mut v = Vec::new();
+    match crate::resolve::ready(cat, info, stmt) {
+        Ok(s) => targets(&s, &mut v),
+        Err(_) => return false,
+    }
+    !v.is_empty() && v.iter().all(|k| names::in_temp(k))
 }
 
 /// does_not_exist_skipping()
@@ -1134,6 +1188,20 @@ impl Drop for Session {
         if let Some(t) = self.txn.take() {
             let _ = self.db.storage.abort(t.txn);
         }
+        // its temporary relations go with it. If something keeps them,
+        // nobody else gets their schema
+        self.settings = default_settings();
+        self.info.settings = Arc::new(self.settings.clone());
+        let gone = match self.drop_temp() {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("the temporary relations of a session cannot be removed: {}", e.message);
+                false
+            }
+        };
+        if gone && let Some(n) = self.info.temp.schema.strip_prefix("pg_temp_").and_then(|n| n.parse().ok()) {
+            self.db.slots.lock().unwrap_or_else(|e| e.into_inner()).remove(&n);
+        }
         self.db.storage.unlock_session(self.info.pid);
     }
 }
@@ -1312,8 +1380,62 @@ impl Session {
         let mut settings = default_settings();
         settings.insert("timezone".into(), tz.name().to_string());
         let cursors: Arc<Mutex<Cursors>> = Default::default();
-        let info = SessionInfo { user: user.to_string(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default(), seq: Some(Arc::new(crate::sequence::SeqSession::new(db.clone()))), pid: 0, set_config: Default::default(), txn_snapshot: None, fn_args: None, calls: Default::default(), cursors: cursors.clone(), portals: Default::default(), transitions: Default::default() };
+        let info = SessionInfo { user: user.to_string(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default(), seq: Some(Arc::new(crate::sequence::SeqSession::new(db.clone()))), pid: 0, set_config: Default::default(), txn_snapshot: None, fn_args: None, calls: Default::default(), cursors: cursors.clone(), portals: Default::default(), transitions: Default::default(), temp: Arc::new(names::Temporary { schema: format!("pg_temp_{}", db.free_slot()), ..Default::default() }) };
         Session { db, late_notices: vec![], interrupt: Default::default(), txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, pending_copy: None, copy_buf: Vec::new(), copy_too_large: false, prepared: HashMap::new(), cursors, guc: None }
+    }
+
+    fn drop_schemas(&mut self, names: Vec<String>) -> PgResult<()> {
+        self.execute_stmt(&Statement::DropSchema { names, if_exists: true, cascade: true }, &[], &[]).map(|_| ())
+    }
+
+    /// ResetTempTableNamespace(): DISCARD TEMP, and the session's end
+    fn drop_temp(&mut self) -> PgResult<()> {
+        if self.info.temp.used.load(std::sync::atomic::Ordering::Relaxed) {
+            self.drop_schemas(vec![self.info.temp.schema.clone()])?;
+        }
+        Ok(())
+    }
+
+    /// PreCommit_on_commit_actions()
+    fn on_commit_actions(&mut self, t: &mut TxnState) -> PgResult<()> {
+        let listed = self.info.temp.on_commit.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if listed.is_empty() {
+            return Ok(());
+        }
+        let db = self.db.clone();
+        let storage = &db.storage;
+        loop {
+            let mark = storage.mark(&t.txn);
+            let r = (|| {
+                let cat = db.catalog(&t.txn, &self.info)?;
+                let there: Vec<(&Table, OnCommit)> = listed.iter().filter_map(|(oid, o)| Some((cat.tables.values().find(|t| t.oid == *oid)?, *o))).collect();
+                self.info.temp.on_commit.lock().unwrap_or_else(|e| e.into_inner()).retain(|l| there.iter().any(|t| t.0.oid == l.0));
+                let emptied: Vec<&Table> = there.iter().filter(|t| t.1 == OnCommit::Delete).map(|t| t.0).collect();
+                for t in &emptied {
+                    if let Some((c, _)) = cat.referencing(&t.name).into_iter().find(|(c, _)| !emptied.iter().any(|e| e.oid == c.oid)) {
+                        return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "unsupported ON COMMIT and foreign key combination")
+                            .with_detail(format!("Table \"{}\" references \"{}\", but they do not have the same ON COMMIT setting.", c.name, t.name)));
+                    }
+                }
+                for x in emptied {
+                    delete_all(storage, &t.txn, x)?;
+                }
+                let names: Vec<String> = there.iter().filter(|t| t.1 == OnCommit::Drop).map(|t| t.0.name.clone()).collect();
+                if !names.is_empty() {
+                    let s = Statement::DropTable { names, if_exists: true, cascade: true };
+                    utility(&db, &t.txn, &cat, &self.info, &s, &[], &[], &mut self.ri).expect("a command that defines something")?;
+                }
+                Ok(())
+            })();
+            match r {
+                Err(e) if e.sqlstate == WAIT_SQLSTATE => {
+                    storage.rollback_to(&t.txn, mark)?;
+                    storage.wait(&t.txn)?;
+                    storage.refresh(&t.txn);
+                }
+                r => return r,
+            }
+        }
     }
 
     /// Date/time context for this session (time zone, transaction start).
@@ -1885,6 +2007,9 @@ impl Session {
                     self.prepared.clear();
                     storage.unlock_session(self.info.pid);
                 }
+                if matches!(tag.as_str(), "DISCARD ALL" | "DISCARD TEMP" | "DISCARD TEMPORARY") {
+                    self.drop_temp()?;
+                }
                 return Ok(ExecResult::command(tag.clone()));
             }
             Statement::Checkpoint => {
@@ -1910,6 +2035,7 @@ impl Session {
         self.show_modes(state.modes);
         if state.modes.read_only
             && let Some(what) = writes(stmt)
+            && !(self.info.temp.used.load(std::sync::atomic::Ordering::Relaxed) && db.catalog(&state.txn, &self.info).is_ok_and(|c| only_temporary(&c, &self.info, stmt)))
         {
             let e = PgError::new("25006", format!("cannot execute {what} in a read-only transaction"));
             if autocommit {
@@ -2078,7 +2204,13 @@ impl Session {
     }
 
     /// The deferred RI checks, at the end of the transaction
+    /// What comes before a commit
     fn run_deferred(&mut self, t: &mut TxnState) -> PgResult<()> {
+        self.fire_deferred(t)?;
+        self.on_commit_actions(t)
+    }
+
+    fn fire_deferred(&mut self, t: &mut TxnState) -> PgResult<()> {
         if self.ri.deferred.is_empty() {
             return Ok(());
         }
@@ -2936,6 +3068,11 @@ pub(crate) fn resolve_fkey(cat: &Catalog, t: &Table, k: usize) -> PgResult<Vec<S
     } else {
         cat.tables.get(&fk.ref_table).ok_or_else(|| PgError::new(code::UNDEFINED_TABLE, format!("relation \"{}\" does not exist", names::dotted(&fk.ref_table))))?
     };
+    match (names::in_temp(&t.name), names::in_temp(&p.name)) {
+        (false, true) => return pg_err!(code::INVALID_TABLE_DEFINITION, "constraints on permanent tables may reference only permanent tables"),
+        (true, false) => return pg_err!(code::INVALID_TABLE_DEFINITION, "constraints on temporary tables may reference only temporary tables"),
+        _ => {}
+    }
     let pcols: Vec<usize> = if fk.ref_columns.is_empty() {
         match p.unique.iter().find(|u| u.primary) {
             Some(pk) => pk.columns.clone(),
@@ -4399,7 +4536,7 @@ fn copy_from(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, st
             match r {
                 Ok(()) => inserted.push(row),
                 Err(e) if e.sqlstate == WAIT_SQLSTATE => return Err(e),
-                Err(e) => return Err(crate::copy::add_context(e, format!("COPY {}, line {lineno}", t.name))),
+                Err(e) => return Err(crate::copy::add_context(e, format!("COPY {}, line {lineno}", names::bare(&t.name)))),
             }
         }
         Ok(())
@@ -5492,6 +5629,9 @@ fn create_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
         if cat.relation_exists(&c.name) {
             return pg_err!(code::DUPLICATE_TABLE, "relation \"{}\" already exists", c.name);
         }
+        if c.on_commit != OnCommit::None && !names::in_temp(&c.name) {
+            return pg_err!(code::INVALID_TABLE_DEFINITION, "ON COMMIT can only be used on temporary tables");
+        }
         // validate before allocating anything
         let names = schema_constraint_names(cat, names::schema_of(&c.name));
         let mut t = build_table(c, 0, info, true, &|n| names.contains(n), cat)?;
@@ -5527,6 +5667,9 @@ fn create_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
             let ioid = storage.alloc_oid();
             storage.create_tree(txn, ioid)?;
             catalog_insert(storage, txn, &names::beside(&t.name, &u.name), ioid, &sql, "constraint")?;
+        }
+        if matches!(c.on_commit, OnCommit::Delete | OnCommit::Drop) {
+            info.temp.on_commit.lock().unwrap_or_else(|e| e.into_inner()).push((oid, c.on_commit));
         }
         Ok(ExecResult::command("CREATE TABLE"))
 }

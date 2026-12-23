@@ -1238,7 +1238,7 @@ impl Ctx {
         match f {
             DFrom::Rel { name, alias, col_aliases } => {
                 // generate_relation_name()
-                self.buf.push_str(&crate::names::shown(name));
+                self.buf.push_str(&crate::names::deparsed(name, true));
                 // get_rte_alias()
                 if let Some(a) = alias {
                     self.buf.push_str(&format!(" {}", quote_identifier(a)));

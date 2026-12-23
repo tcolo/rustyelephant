@@ -31,6 +31,9 @@ pub enum TargetRel<'c> {
 
 impl<'c> TargetRel<'c> {
     pub fn open(cat: &'c Catalog, name: &str) -> PgResult<TargetRel<'c>> {
+        if crate::names::elsewhere(name) {
+            return Err(crate::names::of_another(name));
+        }
         match (cat.tables.get(name), cat.views.get(name)) {
             (Some(t), _) => Ok(TargetRel::Table(t)),
             (_, Some(v)) => Ok(TargetRel::View(v)),

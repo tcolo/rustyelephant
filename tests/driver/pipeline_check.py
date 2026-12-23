@@ -115,6 +115,8 @@ def run(port):
         # BEGIN inside a pipeline makes the block explicit: no commit at Sync
         step(lambda: wire(port, setup, ["begin", "insert into pw values (1)"]))
         c.execute("drop table pc")
+        # (the drop at the end of the last one was in the block that it left)
+        c.execute("drop table if exists pw_child, pw")
     return out
 
 

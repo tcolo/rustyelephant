@@ -457,9 +457,9 @@ fn session(info: &SessionInfo) -> PgResult<&SeqSession> {
     info.seq.as_deref().ok_or_else(|| PgError::new(code::FEATURE_NOT_SUPPORTED, "sequences are not available in this context"))
 }
 
-/// PreventCommandIfReadOnly()
-fn not_read_only(info: &SessionInfo, what: &str) -> PgResult<()> {
-    if info.settings.get("transaction_read_only").is_some_and(|v| v == "on") {
+/// PreventCommandIfReadOnly(), but for a temporary sequence
+fn not_read_only(info: &SessionInfo, s: &Sequence, what: &str) -> PgResult<()> {
+    if !names::in_temp(&s.name) && info.settings.get("transaction_read_only").is_some_and(|v| v == "on") {
         return pg_err!("25006", "cannot execute {what} in a read-only transaction");
     }
     Ok(())
@@ -467,7 +467,7 @@ fn not_read_only(info: &SessionInfo, what: &str) -> PgResult<()> {
 
 /// nextval()
 pub fn nextval(info: &SessionInfo, s: &Sequence) -> PgResult<i64> {
-    not_read_only(info, "nextval()")?;
+    not_read_only(info, s, "nextval()")?;
     let ss = session(info)?;
     let v = nextval_internal(&ss.db.storage, s)?;
     let mut st = ss.lock();
@@ -500,7 +500,7 @@ pub fn lastval(info: &SessionInfo, cat: &Catalog) -> PgResult<i64> {
 
 /// SetSequence(): setval(seq, value[, is_called])
 pub fn setval(info: &SessionInfo, s: &Sequence, next: i64, called: bool) -> PgResult<i64> {
-    not_read_only(info, "setval()")?;
+    not_read_only(info, s, "setval()")?;
     let ss = session(info)?;
     if next < s.params.min || next > s.params.max {
         return pg_err!(

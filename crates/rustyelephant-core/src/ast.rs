@@ -28,7 +28,7 @@ pub enum Statement {
     CreateTable(CreateTableStmt),
     /// CREATE TABLE name [(columns)] AS query [WITH [NO] DATA], and
     /// SELECT ... INTO name
-    CreateTableAs { name: String, if_not_exists: bool, columns: Vec<String>, query: Box<SelectStmt>, with_data: bool, select_into: bool },
+    CreateTableAs { name: String, if_not_exists: bool, columns: Vec<String>, query: Box<SelectStmt>, with_data: bool, select_into: bool, on_commit: OnCommit },
     DropTable { names: Vec<String>, if_exists: bool, cascade: bool },
     /// SET CONSTRAINTS { ALL | name, ... } { DEFERRED | IMMEDIATE }
     SetConstraints { names: Option<Vec<String>>, deferred: bool },
@@ -590,6 +590,7 @@ pub struct DeleteStmt {
 pub struct CreateTableStmt {
     pub name: String,
     pub loc: Loc,
+    pub on_commit: OnCommit,
     pub if_not_exists: bool,
     pub columns: Vec<ColumnDef>,
     /// table-level PRIMARY KEY (cols) / UNIQUE (cols)
@@ -620,6 +621,17 @@ pub struct CreateIndexStmt {
 pub struct SeqOption {
     pub kind: SeqOpt,
     pub loc: Loc,
+}
+
+/// ON COMMIT of a temporary table
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OnCommit {
+    /// not written
+    #[default]
+    None,
+    Preserve,
+    Delete,
+    Drop,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -654,6 +666,8 @@ pub enum AlterSeqAction {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateViewStmt {
     pub name: String,
+    /// it will be temporary because of this (set by resolve.rs)
+    pub temp_on: Option<String>,
     pub or_replace: bool,
     /// the column name list, if given
     pub columns: Vec<String>,

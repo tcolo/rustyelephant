@@ -1016,7 +1016,7 @@ impl<'a> Exec<'a> {
         if writes && !self.volatile {
             return pg_err!(code::FEATURE_NOT_SUPPORTED, "{what} is not allowed in a non-volatile function");
         }
-        if writes && self.shared.read_only {
+        if writes && self.shared.read_only && !crate::engine::only_temporary(&self.cat, info, stmt) {
             return pg_err!("25006", "cannot execute {what} in a read-only transaction");
         }
         if self.volatile {

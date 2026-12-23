@@ -284,7 +284,22 @@ Different from PostgreSQL:
 Different from PostgreSQL:
 
 - **How it is stored:** definitions are SQL text, not trees with object ids. When something is created, the names in it are written with their schemas, and a rename rewrites the texts that mention it.
-- **Not yet:** `GRANT` as a schema element, `pg_temp`, and renaming one of several functions of one name while a view or default uses one of them.
+- **Not yet:** `GRANT` as a schema element, and renaming one of several functions of one name while a view or default uses one of them.
+
+## Temporary tables
+
+- **`CREATE TEMP TABLE`** (`TEMPORARY`, `LOCAL TEMP`, or the schema `pg_temp`), `CREATE TEMP TABLE AS`, `SELECT INTO TEMP`, temporary views and sequences. Each session has its own; others neither see nor wait for them, and access by the real schema name is refused as in PostgreSQL. A temporary table hides a permanent one of the same name.
+- **`ON COMMIT PRESERVE ROWS / DELETE ROWS / DROP`**.
+- **The end:** they go when the session ends, however it ends, together with permanent views and functions that use them, and with `DISCARD TEMP` or `DISCARD ALL`. After a crash the server removes what was left when it starts.
+- **`pg_temp`** in `search_path`, and as the schema of functions, which are found only by their qualified name.
+- **A view on a temporary table** becomes temporary itself, with PostgreSQL's notice. Permanent and temporary tables cannot refer to each other with foreign keys.
+- **Catalogs:** `pg_my_temp_schema()`, `pg_is_other_temp_schema()`, `relpersistence`, and `LOCAL TEMPORARY` in `information_schema`.
+
+Different from PostgreSQL:
+
+- **Storage:** temporary tables are kept like others and written to the WAL, so they are no faster than ordinary ones. `temp_buffers` does not exist.
+- **Prepared statements** see a new temporary table that hides the table they were prepared on; PostgreSQL goes on with the old one until the plan is made again for another reason.
+- **Views that use a sequence** (`nextval('q')`) are not known as its dependents: DROP SEQUENCE neither stops nor drops them. This holds for permanent sequences too.
 
 ## Table and advisory locks
 
@@ -319,7 +334,7 @@ Different from PostgreSQL:
 - **SERIALIZABLE** is accepted and shown, but works like REPEATABLE READ: there is no predicate locking yet, so write skew is **not** detected.
 - **READ ONLY / READ WRITE** and `[NOT] DEFERRABLE`, in BEGIN, START TRANSACTION, `SET TRANSACTION`, `SET SESSION CHARACTERISTICS` and as parameters (`transaction_isolation`, `default_transaction_read_only`, ...), with PostgreSQL's rules on when they can change. DEFERRABLE has no effect.
 - **Difference from PostgreSQL:** at READ COMMITTED, PostgreSQL continues an UPDATE or DELETE that waited with the latest version of just the rows it had found (EvalPlanQual). Here the whole statement runs again, so it can also find rows that only match since the other transaction committed, and its subqueries see the new state too.
-- **Read-only transactions** also refuse writes to temporary tables, which are ordinary tables here.
+- **Read-only transactions** can change temporary tables and sequences, and nothing else.
 
 ## ALTER TABLE and savepoints
 
@@ -488,6 +503,7 @@ python3 tests/driver/concurrent_dml_check.py 5440 # concurrent single statements
 python3 tests/driver/deep_query_check.py 5440     # very deep and very long statements
 python3 tests/driver/json_check.py 5433 5440      # json and jsonb parameters and results, text and binary
 python3 tests/driver/schema_check.py 5433 5440    # search paths, and commands that meet in one schema
+python3 tests/driver/temp_check.py 5433 5440 target/release/rustyelephant-server  # temporary tables between sessions, at disconnect and after kill -9
 python3 tests/driver/table_lock_check.py 5433 5440  # table and advisory locks between sessions, timeouts
 python3 tests/driver/row_lock_check.py 5433 5440  # row locks between sessions, a job queue, a counter
 python3 tests/driver/trigger_check.py 5433 5440   # notices, deferred triggers, concurrent totals
@@ -583,7 +599,7 @@ The server's allocator does the counting (`memory.rs`), and `check_for_interrupt
 - **Not implemented yet:**
   - types: timetz, multidimensional arrays and array slices, uuid, jsonpath
   - DEFERRABLE UNIQUE and PRIMARY KEY constraints, EXCLUDE constraints, temporal (PERIOD) foreign keys and `ALTER CONSTRAINT`
-  - session-local temporary tables (`CREATE TEMP TABLE` creates an ordinary table that outlives the session)
+  - `UNLOGGED` tables (the word is accepted, the table is an ordinary one)
   - set-returning functions nested inside select-list expressions, LATERAL subqueries
   - `WHERE CURRENT OF`, COPY of INSERT, UPDATE, DELETE or MERGE with RETURNING, system columns other than `tableoid`, COPY's BINARY and JSON formats; SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference, except those that change data, which run once)
   - record input, named composite types, and rows compared with subqueries
