@@ -206,15 +206,28 @@ pub fn alter(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, na
 // ----------------------------------------------------------------------
 
 /// Something that a schema's end may take with it
-#[derive(Clone, PartialEq)]
-enum Object {
+#[derive(Clone, PartialEq, Debug)]
+pub enum Object {
     Schema(String),
     Table(String),
     View(String),
     Sequence(String),
     Function(u32),
+    Type(u32),
+    /// a table's column
+    Column(String, String),
+    /// an attribute of a composite type
+    Attribute(u32, String),
+    /// a table's default or constraint that depends on a type
+    Default(String, String),
+    Constraint(String, String),
     /// a constraint, default or trigger: its description and its table
     Part(String, Option<String>),
+}
+
+/// The description of a table or view
+pub fn relation_described(cat: &Catalog, key: &str) -> String {
+    format!("{} {}", if cat.views.contains_key(key) { "view" } else { "table" }, names::shown(key))
 }
 
 struct Found<'a> {
@@ -233,8 +246,46 @@ impl Found<'_> {
             Object::View(k) => format!("view {}", names::shown(k)),
             Object::Sequence(k) => format!("sequence {}", names::shown(k)),
             Object::Function(o) => self.cat.functions.get(o).map_or(String::new(), |f| format!("function {}", f.signature())),
+            Object::Type(o) => format!("type {}", crate::pgcat::format_type_be(*o)),
+            Object::Column(t, c) => format!("column {} of table {}", crate::pgcat::quote_identifier(c), names::shown(t)),
+            Object::Attribute(o, c) => format!("column {} of composite type {}", crate::pgcat::quote_identifier(c), crate::pgcat::format_type_be(*o)),
+            Object::Default(t, c) => format!("default value for column {} of table {}", crate::pgcat::quote_identifier(c), names::shown(t)),
+            Object::Constraint(t, c) => format!("constraint {} on table {}", crate::pgcat::quote_identifier(c), names::shown(t)),
             Object::Part(d, _) => d.clone(),
         }
+    }
+
+    /// What is defined with a type
+    fn users_of_type(&self, oid: u32) -> Vec<(u32, Object)> {
+        let cat = self.cat;
+        let token = format!("\"{}\"", crate::pgtype::token(oid));
+        let uses = |t: &crate::types::DataType| crate::pgtype::mentions(t, oid);
+        let in_expr = |e: &Expr| e.to_sql().contains(&token);
+        let mut v = Vec::new();
+        for t in cat.tables.values() {
+            for c in &t.columns {
+                if uses(&c.ty) {
+                    v.push((t.oid, Object::Column(t.name.clone(), c.name.clone())));
+                } else if c.default.as_ref().is_some_and(in_expr) {
+                    v.push((t.oid, Object::Default(t.name.clone(), c.name.clone())));
+                }
+            }
+            v.extend(t.checks.iter().filter(|c| in_expr(&c.expr)).map(|c| (t.oid, Object::Constraint(t.name.clone(), c.name.clone()))));
+        }
+        for w in cat.views.values() {
+            if w.query_sql.contains(&token) || w.columns.iter().any(|c| uses(&c.1)) && w.oid != crate::pgtype::relation_of(oid).unwrap_or(0) {
+                v.push((w.oid, Object::View(w.name.clone())));
+            }
+        }
+        v.extend(cat.functions.values().filter(|f| crate::functions::uses_type(f, oid)).map(|f| (f.oid, Object::Function(f.oid))));
+        for t in cat.types.list().into_iter().filter(|t| t.own() && t.oid != oid) {
+            match &t.kind {
+                crate::pgtype::Kind::Domain(d) if uses(&d.base) || d.checks.iter().any(|c| in_expr(&c.expr)) => v.push((t.oid, Object::Type(t.oid))),
+                crate::pgtype::Kind::Composite(c) => v.extend(c.desc.iter().filter(|c| uses(&c.1)).map(|c| (t.oid, Object::Attribute(t.oid, c.0.clone())))),
+                _ => {}
+            }
+        }
+        v
     }
 
     /// What depends on it, with their oids
@@ -258,7 +309,10 @@ impl Found<'_> {
                 v.extend(cat.views.values().filter(|t| here(&t.name)).map(|t| (t.oid, Object::View(t.name.clone()))));
                 v.extend(cat.sequences.values().filter(|t| here(&t.name) && t.owner.is_none()).map(|t| (t.oid, Object::Sequence(t.name.clone()))));
                 v.extend(cat.functions.values().filter(|f| here(&f.name)).map(|f| (f.oid, Object::Function(f.oid))));
+                v.extend(cat.types.list().into_iter().filter(|t| t.own() && here(&t.key)).map(|t| (t.oid, Object::Type(t.oid))));
             }
+            Object::Type(o) => v.extend(self.users_of_type(*o)),
+            Object::Column(t, c) => v.extend(crate::views::views_using_column(cat, t, c).into_iter().map(|n| (cat.views[&n].oid, Object::View(n)))),
             Object::Table(k) => {
                 v.extend(views(k));
                 v.extend(functions(k));
@@ -289,11 +343,36 @@ impl Found<'_> {
                     });
                 }
             }
-            Object::Part(..) => {}
+            Object::Part(..) | Object::Attribute(..) | Object::Default(..) | Object::Constraint(..) => {}
+        }
+        if let Object::Table(k) | Object::View(k) = o
+            && let Some(rel) = cat.tables.get(k).map(|t| t.oid).or_else(|| cat.views.get(k).map(|v| v.oid))
+        {
+            for (oid, d) in self.users_of_type(crate::pgtype::row_type(rel)) {
+                if !v.iter().any(|x| x.1 == d) && !matches!(&d, Object::Column(t, _) if t == k) {
+                    v.push((oid, d));
+                }
+            }
+        }
+        // what uses a type's arrays depends on the array type, which is
+        // about as old as the type itself
+        if let Object::Type(o) = o {
+            v.sort_by_key(|x| std::cmp::Reverse(x.0));
+            let array = crate::pgtype::array_oid(*o);
+            v.iter_mut().filter(|(_, d)| matches!(self.type_used(d), Some(crate::types::DataType::Array(_)))).for_each(|x| x.0 = array);
         }
         // the newest first (object_address_comparator())
         v.sort_by_key(|x| std::cmp::Reverse(x.0));
         v
+    }
+
+    /// The type of a column or attribute
+    fn type_used(&self, d: &Object) -> Option<crate::types::DataType> {
+        match d {
+            Object::Column(t, c) => self.cat.tables.get(t).and_then(|t| t.columns.iter().find(|x| x.name == *c)).map(|c| c.ty.clone()),
+            Object::Attribute(t, c) => crate::pgtype::row_desc(*t).and_then(|d| d.iter().find(|x| x.0 == *c).map(|c| c.1.clone())),
+            _ => None,
+        }
     }
 
     /// findDependentObjects()
@@ -304,10 +383,99 @@ impl Found<'_> {
         self.seen.push(o.clone());
         let me = self.describe(&o);
         for (_, d) in self.dependents(&o) {
-            self.visit(d, me.clone());
+            // through the array type, which goes with it
+            let on = if matches!((&o, self.type_used(&d)), (Object::Type(_), Some(crate::types::DataType::Array(_)))) { format!("{me}[]") } else { me.clone() };
+            self.visit(d, on);
         }
         self.out.push((o, on));
     }
+}
+
+/// Is there something that the row types of these relations are used for?
+pub fn row_types_used(cat: &Catalog, info: &SessionInfo, list: &[String]) -> bool {
+    let found = Found { cat, info, seen: vec![], out: vec![] };
+    list.iter().filter_map(|k| Some((k, cat.tables.get(k).map(|t| t.oid).or_else(|| cat.views.get(k).map(|v| v.oid))?))).any(|(k, rel)| {
+        found.users_of_type(crate::pgtype::row_type(rel)).iter().any(|(_, o)| !matches!(o, Object::Column(t, _) if t == k) && !matches!(o, Object::View(_) | Object::Function(_)))
+    })
+}
+
+/// performMultipleDeletions(): these objects, and with `cascade` what
+/// depends on them
+#[allow(clippy::too_many_arguments)]
+pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, roots: &[Object], cascade: bool, ri: &mut crate::ri::RiState, notices: &mut Vec<(&'static str, String)>) -> PgResult<()> {
+    let mut found = Found { cat, info, seen: vec![], out: vec![] };
+    for o in roots {
+        found.visit(o.clone(), String::new());
+    }
+    let goes = |o: &Object| match o {
+        Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Part(_, Some(t)) => found.seen.contains(&Object::Table(t.clone())),
+        Object::Attribute(t, _) => found.seen.contains(&Object::Type(*t)),
+        _ => false,
+    };
+    let extra: Vec<&(Object, String)> = found.out.iter().rev().filter(|(o, _)| !roots.contains(o) && !goes(o)).collect();
+    if !extra.is_empty() {
+        if !cascade {
+            let what = match roots {
+                [o] => format!("cannot drop {} because other objects depend on it", found.describe(o)),
+                _ => "cannot drop desired object(s) because other objects depend on them".to_string(),
+            };
+            let lines: Vec<String> = extra.iter().map(|(o, on)| format!("{} depends on {on}", found.describe(o))).collect();
+            return Err(PgError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, what).with_detail(crate::engine::first_hundred(lines)).with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
+        }
+        notices.push(("NOTICE", cascade_notice(&extra.iter().map(|(o, _)| found.describe(o)).collect::<Vec<_>>())));
+    }
+    use crate::ast::{AlterAction, AlterTableStmt};
+    for (o, _) in &found.out {
+        if goes(o) {
+            continue;
+        }
+        let cat = db.catalog(txn, info)?;
+        let (if_exists, cascade) = (true, true);
+        let table = |t: &String, a: AlterAction| Statement::AlterTable(AlterTableStmt { view: false, table: t.clone(), if_exists, actions: vec![a] });
+        let s = match o {
+            Object::View(k) if cat.views.contains_key(k) => Statement::DropView { names: vec![k.clone()], if_exists, cascade },
+            Object::Table(k) if cat.tables.contains_key(k) => Statement::DropTable { names: vec![k.clone()], if_exists, cascade },
+            Object::Sequence(k) if cat.sequences.contains_key(k) => Statement::DropSequence { names: vec![k.clone()], if_exists, cascade },
+            Object::Function(f) => {
+                if cat.functions.contains_key(f) {
+                    crate::functions::drop_oids(&db.storage, txn, &cat, info, &[*f])?;
+                }
+                continue;
+            }
+            Object::Column(t, c) if cat.tables.contains_key(t) => table(t, AlterAction::DropColumn { name: c.clone(), if_exists, cascade }),
+            Object::Default(t, c) if cat.tables.contains_key(t) => table(t, AlterAction::SetDefault { column: c.clone(), default: None }),
+            Object::Constraint(t, c) if cat.tables.contains_key(t) => table(t, AlterAction::DropConstraint { name: c.clone(), if_exists, cascade }),
+            Object::Attribute(t, c) => {
+                if let Some(ty) = cat.types.get(*t) {
+                    let name = crate::ast::TypeName { name: crate::pgtype::token(ty.oid), typmod: None, scale: None, loc: crate::ast::Loc::NONE };
+                    let cmd = crate::ast::AttrCmd::Drop { name: c.clone(), if_exists, cascade };
+                    crate::typecmds::alter(db, txn, &cat, info, false, &name, &crate::ast::AlterTypeAction::Attributes(vec![cmd]), ri)?;
+                }
+                continue;
+            }
+            Object::Type(t) => {
+                db.storage.mark_ddl(txn, *t)?;
+                crate::typecmds::delete(&db.storage, txn, *t)?;
+                continue;
+            }
+            _ => continue,
+        };
+        utility(db, txn, &cat, info, &s, &[], &[], ri).expect("a command that defines something")?;
+    }
+    Ok(())
+}
+
+/// OWNER TO of a type
+pub fn check_owner(info: &SessionInfo, role: &str) -> PgResult<()> {
+    crate::engine::check_role(info, role)
+}
+
+/// CheckSetNamespace()
+pub fn check_move(from: &str, to: &str) -> PgResult<()> {
+    if names::is_temp(from) || names::is_temp(to) || to == names::TEMP {
+        return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot move objects into or out of temporary schemas");
+    }
+    Ok(())
 }
 
 /// RemoveObjects() for DROP SCHEMA
@@ -353,7 +521,7 @@ pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, list: &
     }
     // each kind takes what depends on it along
     let here = |k: &String| gone.iter().any(|g| names::schema_of(k) == *g);
-    for step in 0..4 {
+    for step in 0..5 {
         let cat = db.catalog(txn, info)?;
         let (if_exists, cascade) = (false, true);
         let views = cat.views.keys().chain(cat.broken.iter().filter(|b| b.1.view).map(|b| b.0));
@@ -361,6 +529,11 @@ pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, list: &
             0 => Statement::DropView { names: views.filter(|k| here(k)).cloned().collect(), if_exists, cascade },
             1 => Statement::DropTable { names: cat.tables.keys().chain(cat.broken.iter().filter(|b| !b.1.view).map(|b| b.0)).filter(|k| here(k)).cloned().collect(), if_exists, cascade },
             2 => Statement::DropSequence { names: cat.sequences.keys().filter(|k| here(k)).cloned().collect(), if_exists, cascade },
+            4 => {
+                let own: Vec<Object> = cat.types.list().into_iter().filter(|t| t.own() && here(&t.key)).map(|t| Object::Type(t.oid)).collect();
+                drop_objects(db, txn, &cat, info, &own, true, ri, &mut vec![])?;
+                continue;
+            }
             _ => {
                 let oids: Vec<u32> = cat.functions.values().filter(|f| here(&f.name)).map(|f| f.oid).collect();
                 crate::functions::drop_oids(&db.storage, txn, &cat, info, &oids)?;
@@ -492,9 +665,7 @@ impl Renames {
                 f.name = to.clone();
                 changed = true;
             }
-            changed |= f.ret.rel.as_mut().is_some_and(&rename);
             for p in &mut f.params {
-                changed |= p.ty.rel.as_mut().is_some_and(&rename);
                 changed |= p.default.as_mut().is_some_and(|d| self.expr(d));
             }
             match &mut f.body {

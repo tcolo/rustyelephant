@@ -75,6 +75,8 @@ struct Level {
     cols: Vec<(String, String, DataType)>,
     windows: Vec<DWindow>,
     named_windows: Vec<ast::WindowSpec>,
+    /// the row types of the relations, by reference name
+    row_types: Vec<(String, u32)>,
 }
 
 pub struct Analyzer<'c> {
@@ -135,6 +137,10 @@ impl<'c> Analyzer<'c> {
                     c.0 = a.clone();
                 }
                 let refname = alias.clone().unwrap_or_else(|| crate::names::bare(name).to_string());
+                let oid = self.cat.tables.get(name).map(|t| t.oid).or_else(|| self.cat.views.get(name).map(|v| v.oid));
+                if let (Some(oid), Some(l)) = (oid, self.levels.last_mut()) {
+                    l.row_types.push((refname.clone(), crate::pgtype::row_type(oid)));
+                }
                 // set_relation_column_names(): print every column's name
                 // when an alias renames any
                 let real = self.relation_columns(name)?;
@@ -273,7 +279,7 @@ impl<'c> Analyzer<'c> {
                 let Some(i) = idx.filter(|i| *i < q.targets.len()) else { return Err(unsupported("this ORDER BY of a set operation")) };
                 q.order.push((q.targets[i].0.clone(), o.desc, o.nulls_first.unwrap_or(o.desc)));
             }
-            self.levels.push(Level { cols: vec![], windows: vec![], named_windows: vec![] });
+            self.levels.push(Level { cols: vec![], windows: vec![], named_windows: vec![], row_types: vec![] });
             let lim = s.limit.as_ref().map(|e| self.transform(e)).transpose();
             let off = s.offset.as_ref().map(|e| self.transform(e)).transpose();
             self.levels.pop();
@@ -284,7 +290,7 @@ impl<'c> Analyzer<'c> {
         let mut cols = Vec::new();
         let mut rtes = 0;
         let nested = self.depth > 0;
-        self.levels.push(Level { cols: vec![], windows: vec![], named_windows: s.window.clone() });
+        self.levels.push(Level { cols: vec![], windows: vec![], named_windows: s.window.clone(), row_types: vec![] });
         self.depth += 1;
         let r = self.query_body(s, names, &mut cols, &mut rtes);
         self.depth -= 1;
@@ -550,7 +556,7 @@ impl ParseState for Analyzer<'_> {
                     return Ok(Node::Var { index: i, levels_up: up, ty: lvl.cols[i].2.clone() });
                 }
                 // no fields: ruleutils.rs prints it as name.*
-                return Ok(Node::RowExpr { args: vec![], explicit: false, names: vec![r.to_string()], nullable: false });
+                return Ok(Node::RowExpr { args: vec![], explicit: false, names: vec![r.to_string()], nullable: false, ty: lvl.row_types.iter().find(|t| t.0 == r).map_or(crate::pgcat::RECORDOID, |t| t.1), whole: None });
             }
             if let Some(i) = found {
                 return Ok(Node::Var { index: i, levels_up: up, ty: lvl.cols[i].2.clone() });
@@ -651,7 +657,7 @@ pub fn trigger_condition(cat: &Catalog, sess: &SessionInfo, columns: &[(String, 
     let mut a = Analyzer::new(cat, sess);
     let cols: Vec<(String, String, DataType)> = ["old", "new"].iter().flat_map(|r| columns.iter().map(|(n, t)| (r.to_string(), n.clone(), t.clone()))).collect();
     let vars = cols.iter().map(|c| (c.0.clone(), c.1.clone())).collect();
-    a.levels.push(Level { cols, windows: vec![], named_windows: vec![] });
+    a.levels.push(Level { cols, windows: vec![], named_windows: vec![], row_types: vec![] });
     match a.transform(e) {
         Ok(n) => crate::ruleutils::deparse_condition(&n, vars, crate::ruleutils::pretty_flags(pretty)),
         Err(_) => e.to_sql(),

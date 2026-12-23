@@ -517,7 +517,7 @@ impl Explainer<'_> {
         let mut sub = |x: &BExpr| self.expr(x, cols, env);
         match e {
             BExpr::Not(a) => Node::BoolExpr { op: BoolOp::Not, args: vec![sub(a)] },
-            BExpr::IsNull { expr, negated } => Node::NullTest { arg: Box::new(sub(expr)), is_null: !negated },
+            BExpr::IsNull { expr, negated } => Node::NullTest { arg: Box::new(sub(expr)), is_null: !negated, flat: true },
             BExpr::IsBool { expr, value, negated } => {
                 let kind = match (value, negated) {
                     (Some(true), false) => BoolTestType::IsTrue,

@@ -980,7 +980,10 @@ fn with_context(mut e: PgError, ctx: String) -> PgError {
         Some(c) => format!("{c}\n{ctx}"),
         None => ctx,
     });
-    e.position = None;
+    // (that in a query of a trigger stays)
+    if e.internal_query().is_none() {
+        e.position = None;
+    }
     e
 }
 
@@ -1058,6 +1061,7 @@ pub fn parse_rows(
     let mut out = Vec::new();
     let mut skipped = 0u64;
     let mut set_null_rows = 0u64;
+    let domains = cols.iter().map(|c| crate::domains::Checks::new(cat, info, &t.columns[*c].ty)).collect::<PgResult<Vec<_>>>()?;
     loop {
         let Some(line) = rd.next_line().map_err(|e| with_context(e, line_ctx(rd.lineno, None)))? else { break };
         let lineno = rd.lineno;
@@ -1102,9 +1106,14 @@ pub fn parse_rows(
                 defaults.push(true);
                 continue;
             }
+            // domain_in() sees NULLs too
+            let checked = |d: Datum| match &domains[k] {
+                Some(c) => c.run_alone(&d, cat, info).map(|_| d),
+                None => Ok(d),
+            };
             let d = match &value {
-                None => Datum::Null,
-                Some(s) => match crate::syscat::datum_in(cat, info, s, &col.ty) {
+                None => checked(Datum::Null).map_err(|e| with_context(e, format!("COPY {}, line {lineno}, column {}: null input", crate::names::bare(&relname), col.name)))?,
+                Some(s) => match crate::syscat::datum_in(cat, info, s, &col.ty).and_then(checked) {
                     Ok(d) => d,
                     Err(e) => {
                         let attctx = format!("COPY {}, line {lineno}, column {}: \"{}\"", crate::names::bare(&relname), col.name, limit_printout(s));

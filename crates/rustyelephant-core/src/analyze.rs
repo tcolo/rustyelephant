@@ -38,6 +38,8 @@ struct RangeEntry {
     /// the tables of this item whose rows are locked, with the places of
     /// their keys counted from `offset`
     marks: Vec<RowMark>,
+    /// the composite type of a function's rows (0: none)
+    row_type: u32,
 }
 
 /// The row locks a query level is asked for from above, for all its tables
@@ -288,7 +290,7 @@ impl<'a> Binder<'a> {
             offset: 0,
             scalar: false,
             nullable: false,
-            marks: vec![],
+            marks: vec![], row_type: 0,
         });
         s.width = v.columns.len();
         self.scopes.push(s);
@@ -348,7 +350,7 @@ impl<'a> Binder<'a> {
                 // the source's columns come first in a *
                 s.entries.rotate_left(1);
                 let col = ScopeCol { name: "merge_action".into(), ty: DataType::Text, hidden: true, attnum: None };
-                s.entries.push(RangeEntry { alias: MERGE.into(), table_oid: None, cols: vec![col], offset, scalar: false, nullable: false, marks: vec![] });
+                s.entries.push(RangeEntry { alias: MERGE.into(), table_oid: None, cols: vec![col], offset, scalar: false, nullable: false, marks: vec![], row_type: 0 });
                 offset += 1;
             }
             // addNSItemForReturning(): only for qualified names
@@ -437,7 +439,7 @@ impl<'a> Binder<'a> {
         if !can_coerce(from, to, true) {
             return Err(PgError::new(
                 code::DATATYPE_MISMATCH,
-                format!("column \"{col}\" is of type {} but expression is of type {}", to.name(), from.name()),
+                format!("column \"{col}\" is of type {} but expression is of type {}", pgcat::format_type_be(to.oid()), pgcat::format_type_be(from.oid())),
             )
             .with_hint("You will need to rewrite or cast the expression."));
         }
@@ -1153,7 +1155,54 @@ impl<'a> Binder<'a> {
         if tail { self.bind_result_order(plan, columns, s) } else { Ok(Query { plan, columns }) }
     }
 
+    /// transformExpressionList(): name.* and (row).* in a list of VALUES
+    /// stand for the fields
+    pub fn expand_stars(&mut self, items: &[Expr]) -> PgResult<Vec<Expr>> {
+        let mut out = Vec::with_capacity(items.len());
+        for i in items {
+            let (row, vars) = match i {
+                Expr::ColumnRef(p, loc) if is_star(i) => (Expr::ColumnRef(p[..p.len() - 1].to_vec(), *loc), Some(&p[..p.len() - 1])),
+                Expr::Field { expr, .. } if is_star(i) => ((**expr).clone(), None),
+                _ => {
+                    out.push(i.clone());
+                    continue;
+                }
+            };
+            let of_variable = match (self.variables(), vars) {
+                (Some(v), Some(p)) => v.fields(p)?.map(|f| f.into_iter().map(|x| x.0).collect::<Vec<_>>()),
+                _ => None,
+            };
+            let names = match of_variable {
+                Some(n) => n,
+                None => match (crate::parse_expr::Transformer { ps: self }).expand_row(&row) {
+                    Ok(f) => f.into_iter().map(|x| x.1).collect(),
+                    // the reference itself has the better error
+                    Err(_) if vars.is_some() => {
+                        out.push(i.clone());
+                        continue;
+                    }
+                    Err(e) => return Err(errpos(e, i.location())),
+                },
+            };
+            out.extend(names.into_iter().map(|name| match &row {
+                Expr::ColumnRef(p, loc) if vars.is_some() => Expr::ColumnRef(p.iter().cloned().chain([name]).collect(), *loc),
+                r => Expr::Field { expr: Box::new(r.clone()), name, loc: Loc::NONE },
+            }));
+        }
+        Ok(out)
+    }
+
     fn bind_values_lists(&mut self, lists: &[Vec<Expr>]) -> PgResult<(Vec<Vec<BExpr>>, Vec<OutputColumn>)> {
+        let expanded: Vec<Vec<Expr>>;
+        let lists = if lists.iter().flatten().any(is_star) {
+            expanded = lists.iter().map(|l| self.expand_stars(l)).collect::<PgResult<_>>()?;
+            if expanded.iter().any(|l| l.len() != expanded[0].len()) {
+                return pg_err!(code::SYNTAX_ERROR, "VALUES lists must all be the same length");
+            }
+            &expanded
+        } else {
+            lists
+        };
         let mut rows = Vec::with_capacity(lists.len());
         for l in lists {
             rows.push(l.iter().map(|e| self.bind_expr(e)).collect::<PgResult<Vec<Typed>>>()?);
@@ -1193,7 +1242,7 @@ impl<'a> Binder<'a> {
                     .iter()
                     .map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: None })
                     .collect(),
-                offset: 0, scalar: false, nullable: false, marks: vec![],
+                offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0,
             });
             scope.width = columns.len();
             scope.mode = Mode::NoAgg("ORDER BY");
@@ -1309,12 +1358,36 @@ impl<'a> Binder<'a> {
                     }
                     return Ok(out);
                 }
+                // an argument whose type is composite
+                if !found
+                    && let Some(q) = qual
+                    && self.session.fn_args.is_some()
+                    && let row = Expr::ColumnRef(vec![names::bare(q).to_string()], at.0)
+                    && let Ok(nodes) = (crate::parse_expr::Transformer { ps: self }).expand_row(&row)
+                {
+                    let mut out = Vec::new();
+                    for (n, name) in nodes {
+                        let (e, ty) = self.exec_node(n)?;
+                        out.push((e, OutputColumn { name, ty, table_oid: None, attnum: None }));
+                    }
+                    return Ok(out);
+                }
                 if !found {
                     let q = qual.clone().unwrap_or_default();
                     return Err(errpos(self.missing_rte(&q), at.0.get()));
                 }
                 if self.stars.is_some() {
                     self.note_star(&entries, qual.as_deref(), *at);
+                }
+                Ok(out)
+            }
+            // ExpandRowReference()
+            SelectItem::Expr { expr: Expr::Field { expr, name, loc }, .. } if name == "*" => {
+                let nodes = crate::parse_expr::Transformer { ps: self }.expand_row(expr).map_err(|e| if e.position.is_none() { errpos(e, expr.location().or(loc.get())) } else { e })?;
+                let mut out = Vec::new();
+                for (n, name) in nodes {
+                    let (e, ty) = self.exec_node(n)?;
+                    out.push((e, OutputColumn { name, ty, table_oid: None, attnum: None }));
                 }
                 Ok(out)
             }
@@ -1433,7 +1506,7 @@ impl<'a> Binder<'a> {
                 }
                 let scols: Vec<ScopeCol> = cols.iter().map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: None }).collect();
                 let width = scols.len();
-                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols: scols, offset: 0, scalar: false, nullable: false, marks: vec![] };
+                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols: scols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0 };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 let mut plan = plan;
                 if let Plan::WorkTableScan { rel, .. } | Plan::SubqueryScan { rel, .. } = &mut plan {
@@ -1448,7 +1521,7 @@ impl<'a> Binder<'a> {
                 let t = self.session.transitions.iter().find(|t| t.name == *name).expect("found").clone();
                 let cols: Vec<ScopeCol> = t.columns.iter().map(|(n, ty)| ScopeCol { name: n.clone(), ty: ty.clone(), hidden: false, attnum: None }).collect();
                 let width = cols.len();
-                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks: vec![] };
+                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0 };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 Ok((Plan::Values { rows: (*t.rows).clone(), rel: ent.rel(name) }, vec![ent], width))
             }
@@ -1468,7 +1541,7 @@ impl<'a> Binder<'a> {
                             .enumerate()
                             .map(|(i, (n, ty))| ScopeCol { name: n.clone(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) })
                             .collect(),
-                        offset: 0, scalar: false, nullable: false, marks: vec![],
+                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0,
                     };
                     apply_col_aliases(&mut ent, col_aliases)?;
                     let rows = crate::syscat::rows(def, self.catalog, self.session);
@@ -1524,7 +1597,7 @@ impl<'a> Binder<'a> {
                         alias: alias.clone().unwrap_or_else(|| names::bare(name).to_string()),
                         table_oid: Some(v.oid),
                         cols: v.columns.iter().enumerate().map(|(i, (cn, ty))| ScopeCol { name: cn.clone(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) }).collect(),
-                        offset: 0, scalar: false, nullable: false, marks: vec![],
+                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0,
                     };
                     apply_col_aliases(&mut ent, col_aliases)?;
                     let width = n + marks.iter().map(|m| m.key.len()).sum::<usize>();
@@ -1541,7 +1614,7 @@ impl<'a> Binder<'a> {
                         alias: alias.clone().unwrap_or_else(|| names::bare(name).to_string()),
                         table_oid: Some(s.oid),
                         cols: cols.iter().enumerate().map(|(i, (n, ty))| ScopeCol { name: n.to_string(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) }).collect(),
-                        offset: 0, scalar: false, nullable: false, marks: vec![],
+                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0,
                     };
                     apply_col_aliases(&mut ent, col_aliases)?;
                     let row = match &self.session.seq {
@@ -1623,6 +1696,17 @@ impl<'a> Binder<'a> {
                         loc.get(),
                     ));
                 }
+                // the fields of a composite type are columns
+                let composite = match (&cols, &crate::pgtype::base_type(&ty)) {
+                    (None, DataType::Composite(o)) => *o,
+                    (Some(_), DataType::Composite(o)) if !*ordinality => *o,
+                    _ => 0,
+                };
+                let cols = if cols.is_none() && composite != 0 { Some(crate::pgtype::row_desc(composite).unwrap_or_default().to_vec()) } else { cols };
+                let func = match (func, &cols) {
+                    (crate::syscat::Srf::Unnest, Some(c)) => crate::syscat::Srf::UnnestRows(c.len()),
+                    _ => func,
+                };
                 let scalar = cols.is_none() && !*ordinality;
                 let mut cols: Vec<ScopeCol> = match cols {
                     Some(cs) => cs.into_iter().map(|(name, ty)| ScopeCol { name, ty, hidden: false, attnum: None }).collect(),
@@ -1635,7 +1719,7 @@ impl<'a> Binder<'a> {
                     cols.push(ScopeCol { name: "ordinality".into(), ty: DataType::Int8, hidden: false, attnum: None });
                 }
                 let width = cols.len();
-                let mut ent = RangeEntry { alias: alias_name, table_oid: None, cols, offset: 0, scalar, nullable: false, marks: vec![] };
+                let mut ent = RangeEntry { alias: alias_name, table_oid: None, cols, offset: 0, scalar, nullable: false, marks: vec![], row_type: if *ordinality { 0 } else { composite } };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 let shown = match bargs.as_slice() {
                     [BExpr::UserFn { call, .. }] => names::bare(&call.func.name).to_string(),
@@ -1656,7 +1740,7 @@ impl<'a> Binder<'a> {
                     .map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: None })
                     .collect::<Vec<_>>();
                 let width = cols.len() + marks.iter().map(|m| m.key.len()).sum::<usize>();
-                let mut ent = RangeEntry { alias: alias.clone(), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks };
+                let mut ent = RangeEntry { alias: alias.clone(), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks, row_type: 0 };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 self.lock_node |= locks_itself;
                 Ok((Plan::SubqueryScan { query: Box::new(q), rel: ent.rel("") }, vec![ent], width))
@@ -1782,7 +1866,7 @@ impl<'a> Binder<'a> {
                     exprs.push(e);
                     cols.push(ScopeCol { name, ty, hidden: false, attnum: None });
                 }
-                let mut ents = vec![RangeEntry { alias: String::new(), table_oid: None, cols, offset: lw + rw, scalar: false, nullable: false, marks: vec![] }];
+                let mut ents = vec![RangeEntry { alias: String::new(), table_oid: None, cols, offset: lw + rw, scalar: false, nullable: false, marks: vec![], row_type: 0 }];
                 ents.extend(lents);
                 ents.extend(rents);
                 Ok((Plan::Project { input: Box::new(plan), exprs }, ents, lw + rw + n))
@@ -2124,8 +2208,12 @@ impl<'a> Binder<'a> {
                 let depth = self.scopes.len();
                 let hit = (0..depth).find_map(|l| self.scopes[depth - 1 - l].entries.iter().find(|en| en.alias == parts[0]).map(|en| (l, en.clone())));
                 let Some((level, ent)) = hit else {
-                    if let Some(i) = self.fn_arg(parts).filter(|_| !star) {
-                        return self.argument_ref(i + 1);
+                    if let Some(i) = self.fn_arg(parts) {
+                        let n = self.argument_ref(i + 1)?;
+                        // (arg.*: a whole row, like that of a relation)
+                        if !star || crate::pgtype::row_desc(crate::pgtype::base_oid(expr_type(&n))).is_some() {
+                            return Ok(n);
+                        }
                     }
                     return Err(if star { PgError { sqlstate: code::UNDEFINED_TABLE.into(), ..e } } else { e });
                 };
@@ -2146,13 +2234,29 @@ impl<'a> Binder<'a> {
                 if ent.scalar && args.len() == 1 {
                     return Ok(args.pop().unwrap());
                 }
-                return Ok(Node::RowExpr { args, explicit: false, names, nullable: ent.nullable });
+                // the whole row of a table or view has its type
+                let ty = ent.table_oid.map(crate::pgtype::row_type).or((ent.row_type != 0).then_some(ent.row_type)).filter(|t| crate::pgtype::row_desc(*t).is_some_and(|d| d.len() == args.len() && d.iter().zip(&ent.cols).all(|(d, c)| d.1 == c.ty)));
+                return Ok(Node::RowExpr { args, explicit: false, names, nullable: ent.nullable, ty: ty.unwrap_or(pgcat::RECORDOID), whole: ent.table_oid.map(|_| ent.alias.clone()) });
             }
             Err(e) => {
                 if matches!(e.sqlstate, code::UNDEFINED_COLUMN | code::UNDEFINED_TABLE)
                     && let Some(i) = self.fn_arg(parts).filter(|_| !star)
                 {
                     return self.argument_ref(i + 1);
+                }
+                // argument.field, function.argument.field
+                if matches!(e.sqlstate, code::UNDEFINED_COLUMN | code::UNDEFINED_TABLE)
+                    && !star
+                    && parts.len() > 1
+                    && let Some(i) = self.fn_arg(&parts[..parts.len() - 1])
+                {
+                    let row = self.argument_ref(i + 1)?;
+                    let field = &parts[parts.len() - 1];
+                    if !crate::pgtype::row_desc(crate::pgtype::base_oid(expr_type(&row))).is_some_and(|d| d.iter().any(|c| c.0 == *field)) {
+                        return Err(e);
+                    }
+                    let whole = Expr::ColumnRef(parts[..parts.len() - 1].to_vec(), Loc::NONE);
+                    return crate::parse_expr::Transformer { ps: self }.select_field(row, field, &whole);
                 }
                 return Err(e);
             }
@@ -2278,7 +2382,7 @@ impl<'a> Binder<'a> {
         let no_defs = |what: &str| if col_defs.is_empty() { Ok(()) } else { pg_err!(code::SYNTAX_ERROR, "a column definition list is {what}") };
         let mut call = (*call).clone();
         let mut value_name = None;
-        if f.ret.rel.is_some() {
+        if matches!(DataType::from_oid(f.ret.oid), Some(DataType::Composite(_))) {
             no_defs("redundant for a function returning a named composite type")?;
         } else if ty == DataType::Record && call.columns.is_some() {
             no_defs("redundant for a function with OUT parameters")?;
@@ -2295,6 +2399,19 @@ impl<'a> Binder<'a> {
 
     /// The forms parse_expr.rs does not transform yet (ParseState::fallback)
     fn bind_expr_node(&mut self, e: &Expr) -> PgResult<Typed> {
+        if let Expr::Assembled { ty, column, parts } = e {
+            let ty = ty.resolve()?;
+            let mut whole = BExpr::Const(Datum::Null);
+            for (path, value) in parts {
+                whole = if path.is_empty() {
+                    let (v, vt) = self.bind_scalar(value)?;
+                    self.coerce_assign(v, &vt, column, &ty).map_err(|e| assign_errpos(e, value))?
+                } else {
+                    self.assign_part(whole, &ty, path, value, column, None)?
+                };
+            }
+            return Ok((whole, ty));
+        }
         match e {
             Expr::Default => pg_err!(code::SYNTAX_ERROR, "DEFAULT is not allowed in this context"),
             Expr::Variadic(_) => pg_err!(code::SYNTAX_ERROR, "VARIADIC is only allowed for the last argument of a function call"),
@@ -2307,29 +2424,12 @@ impl<'a> Binder<'a> {
     /// The arguments of a set-returning function. NULL::table as the base
     /// of json_populate_record() and its kin is a record of NULLs with the
     /// table's columns (table row types are not types here otherwise).
-    fn bind_srf_args(&mut self, name: &str, args: &[Expr]) -> PgResult<Vec<Typed>> {
+    fn bind_srf_args(&mut self, _name: &str, args: &[Expr]) -> PgResult<Vec<Typed>> {
         let mut b = Vec::new();
-        for (i, a) in args.iter().enumerate() {
-            if i == 0
-                && name.contains("_populate_record")
-                && let Expr::Cast { expr, type_name, .. } = a
-                && matches!(**expr, Expr::Literal(Literal::Null, _))
-                && let Some(d) = self.table_row_desc(&type_name.name)
-            {
-                b.push((BExpr::Const(crate::types::RecordVal::datum(vec![Datum::Null; d.len()], std::sync::Arc::new(d))), DataType::Record));
-                continue;
-            }
+        for a in args {
             b.push(self.bind_expr(a)?);
         }
         Ok(b)
-    }
-
-    fn table_row_desc(&self, name: &str) -> Option<Vec<(String, DataType)>> {
-        let n = names::settle(name);
-        if let Some(t) = self.catalog.tables.get(n) {
-            return Some(t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect());
-        }
-        self.catalog.views.get(n).map(|v| v.columns.clone())
     }
 
     /// The columns of a set-returning function: its OUT parameters, or
@@ -2357,6 +2457,15 @@ impl<'a> Binder<'a> {
                 Some(col_defs.to_vec())
             }
             Srf::Json(JsonSrf::Record { populate: true, .. }) => {
+                if let DataType::Composite(o) = crate::pgtype::base_type(&ty) {
+                    no_defs("a column definition list is redundant for a function returning a named composite type")?;
+                    // NULL stands for a row of NULLs
+                    let base = args[0].clone();
+                    let nulls = Datum::Record(std::sync::Arc::new(crate::types::RecordVal::nulls(o)));
+                    args[0] = BExpr::Case { whens: vec![(BExpr::IsNull { expr: Box::new(base.clone()), negated: false }, BExpr::Const(nulls))], else_expr: Some(Box::new(base)) };
+                    args.truncate(2);
+                    return Ok(BoundSrf { func, args, ty, cols: Some(crate::pgtype::row_desc(o).unwrap_or_default().to_vec()), value_name: None });
+                }
                 // the base record says what the columns are
                 let desc = match &args[0] {
                     // an anonymous record's columns come from the list
@@ -2374,7 +2483,7 @@ impl<'a> Binder<'a> {
                         return Ok(BoundSrf { func, args, ty, cols: Some(col_defs.to_vec()), value_name: None });
                     }
                     BExpr::Row(_, info) => Some(info.desc.to_vec()),
-                    BExpr::Const(Datum::Record(r)) => Some(r.desc.to_vec()),
+                    BExpr::Const(Datum::Record(r)) => Some(r.desc().to_vec()),
                     _ if ty != DataType::Record => return pg_err!(code::DATATYPE_MISMATCH, "first argument of {name} must be a row type"),
                     _ => None,
                 };
@@ -2426,6 +2535,7 @@ impl<'a> Binder<'a> {
             "regexp_split_to_table" | "regexp_split_to_table_no_flags" => Srf::RegexpSplitToTable,
             "pg_get_sequence_data" => Srf::PgGetSequenceData,
             "pg_options_to_table" => Srf::PgOptionsToTable,
+            "pg_input_error_info" => Srf::InputErrorInfo,
             src if let Some(j) = crate::adt::json::JsonSrf::from_src(src) => Srf::Json(j),
             _ if !m.proc.retset => {
                 return pg_err!(code::FEATURE_NOT_SUPPORTED, "function {name} in FROM is not implemented yet");
@@ -2720,6 +2830,24 @@ impl<'a> Binder<'a> {
         if from == to {
             return Ok(e);
         }
+        // coerce_to_domain(): the constraints come after the cast. (A value
+        // of the same composite type has passed them)
+        if let (DataType::Unknown, BExpr::Const(Datum::Text(s))) = (from, &e)
+            && !matches!(to, DataType::Domain(_))
+            && crate::pgtype::has_domain(to)
+        {
+            return Ok(BExpr::Const(crate::typecmds::input(self.catalog, self.session, s, to)?));
+        }
+        let checks = if crate::pgtype::has_domain(to) { crate::domains::Checks::new(self.catalog, self.session, to)? } else { None };
+        let base = crate::pgtype::base_type(to);
+        let e = if *from == base { e } else { self.coerce_plain(e, from, &base, explicit)? };
+        Ok(match checks {
+            Some(checks) => BExpr::Domain { expr: Box::new(e), checks },
+            None => e,
+        })
+    }
+
+    fn coerce_plain(&mut self, e: BExpr, from: &DataType, to: &DataType, explicit: bool) -> PgResult<BExpr> {
         if *from == DataType::Unknown {
             match &e {
                 BExpr::Const(Datum::Text(s)) => return Ok(BExpr::Const(crate::syscat::datum_in(self.catalog, self.session, s, to)?)),
@@ -2859,7 +2987,7 @@ fn table_entry(t: &Table, alias: Option<&str>, offset: usize) -> RangeEntry {
             .enumerate()
             .map(|(i, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: Some(i as i16 + 1) })
             .collect(),
-        offset, scalar: false, nullable: false, marks: vec![],
+        offset, scalar: false, nullable: false, marks: vec![], row_type: 0,
     }
 }
 
@@ -3088,7 +3216,7 @@ pub fn sole_literal_child(e: &Expr) -> Option<usize> {
 /// applied afterwards, which reports no position).
 pub fn is_input_error(e: &PgError) -> bool {
     // 42P01: regclassin() of a missing relation
-    (matches!(e.sqlstate, "22P02" | "22P05" | "2202E" | "22007" | "22008" | "22003" | "22015" | "22009") && !e.message.starts_with("numeric field overflow"))
+    (matches!(e.sqlstate, "22P02" | "22P05" | "2202E" | "22007" | "22008" | "22003" | "22015" | "22009" | "55P04") && !e.message.starts_with("numeric field overflow"))
         || (e.sqlstate == "42P01" && e.message.starts_with("relation \""))
         // regprocin() and regprocedurein()
         || (e.sqlstate == "42883" && e.message.starts_with("function \""))
@@ -3274,6 +3402,13 @@ pub fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             }
         }
         Expr::Func { args, .. } | Expr::Array(args, _) => args.iter().for_each(|x| walk_expr(x, f)),
+        Expr::Assembled { parts, .. } => {
+            for (p, v) in parts {
+                p.iter().for_each(|e| walk_expr(e, f));
+                walk_expr(v, f);
+            }
+        }
+        Expr::Field { expr, .. } => walk_expr(expr, f),
         Expr::Subscript { expr, index } => {
             walk_expr(expr, f);
             walk_expr(index, f);
@@ -3396,7 +3531,7 @@ fn refs_current_row(e: &BExpr) -> bool {
         | BExpr::And(left, right)
         | BExpr::Or(left, right)
         | BExpr::Like { expr: left, pattern: right, .. } => refs_current_row(left) || refs_current_row(right),
-        BExpr::Neg { expr, .. } | BExpr::Not(expr) | BExpr::IsNull { expr, .. } | BExpr::IsBool { expr, .. } | BExpr::Cast { expr, .. } => {
+        BExpr::Neg { expr, .. } | BExpr::Not(expr) | BExpr::IsNull { expr, .. } | BExpr::IsBool { expr, .. } | BExpr::Domain { expr, .. } | BExpr::Field { expr, .. } | BExpr::RowIsNull { expr, .. } | BExpr::Cast { expr, .. } => {
             refs_current_row(expr)
         }
         BExpr::InList { expr, list, .. } => refs_current_row(expr) || list.iter().any(refs_current_row),
@@ -3405,7 +3540,9 @@ fn refs_current_row(e: &BExpr) -> bool {
         }
         BExpr::Func { args, .. } | BExpr::UserFn { args, .. } | BExpr::Cat { args, .. } | BExpr::ArrayCons { items: args, .. } | BExpr::SrfCall { args, .. } | BExpr::JsonConv { args, .. } | BExpr::Row(args, _) => args.iter().any(refs_current_row),
         BExpr::RowCompare { eqs, ops, .. } => eqs.iter().chain(ops).any(refs_current_row),
+        BExpr::ElementStore { expr, index, value, .. } => refs_current_row(expr) || refs_current_row(index) || refs_current_row(value),
         BExpr::Subscript { expr: left, index: right }
+        | BExpr::FieldStore { expr: left, value: right, .. }
         | BExpr::ScalarArrayOp { left, right, .. }
         | BExpr::Regex { expr: left, pattern: right, .. } => refs_current_row(left) || refs_current_row(right),
         BExpr::SubLink { .. } => true,
@@ -3460,6 +3597,8 @@ fn figure_colname_internal(e: &Expr) -> (Option<String>, u8) {
         },
         Expr::Literal(Literal::Bool(_), _) => (Some("bool".into()), 1),
         Expr::Array(_, _) | Expr::ArraySubquery(..) => (Some("array".into()), 2),
+        // the field selection's name is the last one
+        Expr::Field { name, .. } if name != "*" => (Some(name.clone()), 2),
         Expr::Subscript { expr, .. } | Expr::Collate { expr, .. } => figure_colname_internal(expr),
         _ => (None, 0),
     }
@@ -3587,6 +3726,8 @@ fn cmp_operand_type(tl: &DataType, tr: &DataType) -> PgResult<DataType> {
         return Ok(tl.clone());
     }
     match (tl, tr) {
+        // record_eq() and the others take any rows
+        (DataType::Composite(_) | DataType::Record, DataType::Composite(_) | DataType::Record) => Ok(DataType::Record),
         // char(n) with char(m): compare as text without trailing blanks
         (DataType::Char(_), DataType::Char(_)) => Ok(DataType::Text),
         (DataType::Array(a), DataType::Array(b)) if a.oid() == b.oid() => Ok(base_type(tl)),
@@ -3731,12 +3872,14 @@ fn expr_refs(e: &BExpr, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> boo
         | BExpr::And(left, right)
         | BExpr::Or(left, right)
         | BExpr::Like { expr: left, pattern: right, .. } => r(left) || r(right),
-        BExpr::Neg { expr, .. } | BExpr::Not(expr) | BExpr::IsNull { expr, .. } | BExpr::IsBool { expr, .. } | BExpr::Cast { expr, .. } => r(expr),
+        BExpr::Neg { expr, .. } | BExpr::Not(expr) | BExpr::IsNull { expr, .. } | BExpr::IsBool { expr, .. } | BExpr::Domain { expr, .. } | BExpr::Field { expr, .. } | BExpr::RowIsNull { expr, .. } | BExpr::Cast { expr, .. } => r(expr),
         BExpr::InList { expr, list, .. } => r(expr) || list.iter().any(r),
         BExpr::Case { whens, else_expr } => whens.iter().any(|(a, b)| r(a) || r(b)) || else_expr.as_ref().is_some_and(|x| r(x)),
         BExpr::Func { args, .. } | BExpr::UserFn { args, .. } | BExpr::Cat { args, .. } | BExpr::ArrayCons { items: args, .. } | BExpr::SrfCall { args, .. } | BExpr::JsonConv { args, .. } | BExpr::Row(args, _) => args.iter().any(r),
         BExpr::RowCompare { eqs, ops, .. } => eqs.iter().chain(ops).any(r),
+        BExpr::ElementStore { expr, index, value, .. } => r(expr) || r(index) || r(value),
         BExpr::Subscript { expr: left, index: right }
+        | BExpr::FieldStore { expr: left, value: right, .. }
         | BExpr::ScalarArrayOp { left, right, .. }
         | BExpr::Regex { expr: left, pattern: right, .. } => r(left) || r(right),
         BExpr::SubLink { plan, test, .. } => test.as_ref().is_some_and(|t| r(t)) || plan_refs(&plan.plan, depth + 1, hit),
@@ -3745,12 +3888,22 @@ fn expr_refs(e: &BExpr, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> boo
 
 /// May the node be evaluated in advance (its function, operator or cast
 /// is immutable)? The operands are looked at when they are known
+/// name.* or (row).*
+pub fn is_star(e: &Expr) -> bool {
+    match e {
+        Expr::ColumnRef(p, _) => p.len() > 1 && p.last().is_some_and(|l| l == "*"),
+        Expr::Field { name, .. } => name == "*",
+        _ => false,
+    }
+}
+
 fn is_immutable(n: &Node) -> bool {
     let proc = |oid: u32| pgcat::proc_row(oid).is_some_and(|p| p.volatile == 'i' && !p.retset && p.kind == 'f');
     match n {
         Node::FuncExpr { funcid, .. } => proc(*funcid),
         Node::OpExpr { opno, .. } | Node::DistinctExpr { opno, .. } => pgcat::data::OPERATORS.iter().find(|o| o.oid == *opno).is_some_and(|o| proc(o.code)),
         Node::RelabelType { .. } => true,
+        Node::RowExpr { ty, .. } => *ty != pgcat::RECORDOID,
         // the I/O functions of the other types depend on settings
         Node::CoerceViaIO { arg, ty, .. } => {
             let plain = |t: u32| matches!(t, 16 | 18 | 19 | 20 | 21 | 23 | 25 | 700 | 701 | 1042 | 1043 | 1700);
@@ -3818,7 +3971,21 @@ impl crate::parse_expr::ParseState for Binder<'_> {
     }
 
     fn input_literal(&mut self, s: &str, ty: &DataType) -> PgResult<Datum> {
-        crate::syscat::datum_in(self.catalog, self.session, s, ty)
+        // (CoerceToDomain checks a domain itself; its input function the
+        // domains of an array or row)
+        if matches!(ty, DataType::Domain(_)) { crate::syscat::datum_in(self.catalog, self.session, s, ty) } else { crate::typecmds::input(self.catalog, self.session, s, ty) }
+    }
+
+    fn record_fields(&self, n: &Node) -> Option<Vec<(String, DataType)>> {
+        match n {
+            Node::FuncExpr { funcid, args, .. } => {
+                let f = self.catalog.functions.get(funcid)?;
+                let types = args.iter().map(|a| DataType::from_oid(expr_type(a)).unwrap_or(DataType::Unknown)).collect();
+                crate::functions::Call::new(self.catalog, f.clone(), types).ok()?.columns
+            }
+            Node::Bound { expr: BExpr::Row(_, info), .. } => Some(info.desc.to_vec()),
+            _ => None,
+        }
     }
 
     fn fallback(&mut self, e: &Expr) -> PgResult<Node> {
@@ -4076,7 +4243,18 @@ impl Binder<'_> {
                 }
                 Ok(r)
             }
-            Node::RowExpr { args, names, nullable, .. } => {
+            Node::DomainValue(ty) => Ok((BExpr::Column(0), ty)),
+            Node::FieldSelect { arg, field, ty, .. } => {
+                let (e, _) = self.exec_node(*arg)?;
+                Ok((
+                    match e {
+                        BExpr::Row(mut items, info) if !info.nullable && field < items.len() => items.swap_remove(field),
+                        e => BExpr::Field { expr: Box::new(e), index: field },
+                    },
+                    ty,
+                ))
+            }
+            Node::RowExpr { args, names, nullable, ty: row_ty, .. } => {
                 let mut items = Vec::new();
                 let mut desc = Vec::new();
                 for (a, n) in args.into_iter().zip(names) {
@@ -4084,9 +4262,10 @@ impl Binder<'_> {
                     // an unknown literal field is text
                     let unknown = t == DataType::Unknown;
                     items.push(if unknown { self.coerce(b, &t, &DataType::Text, false)? } else { b });
-                    desc.push((n, if unknown { DataType::Text } else { t }));
+                    desc.push((n, t));
                 }
-                Ok((BExpr::Row(items, crate::plan::RowInfo { desc: std::sync::Arc::new(desc), nullable }), DataType::Record))
+                let typ = if row_ty == pgcat::RECORDOID { 0 } else { row_ty };
+                Ok((BExpr::Row(items, crate::plan::RowInfo { desc: std::sync::Arc::new(desc), nullable, typ }), if typ == 0 { DataType::Record } else { DataType::Composite(typ) }))
             }
             Node::RowCompare { op, eqs, ops } => {
                 let mut e = Vec::new();
@@ -4143,9 +4322,10 @@ impl Binder<'_> {
                 Ok((args.pop().unwrap(), DataType::Bool))
             }
             // a row IS NULL when every field is; IS NOT NULL when none is
-            Node::NullTest { arg, is_null } if matches!(&*arg, Node::RowExpr { .. }) => {
+            Node::NullTest { arg, is_null, flat: false } if matches!(&*arg, Node::RowExpr { whole: None, .. }) => {
                 let Node::RowExpr { args, .. } = *arg else { unreachable!() };
-                let mut tests: Vec<Node> = args.into_iter().map(|a| Node::NullTest { arg: Box::new(a), is_null }).collect();
+                // (a field that is a row itself is tested as one value)
+                let mut tests: Vec<Node> = args.into_iter().map(|a| Node::NullTest { arg: Box::new(a), is_null, flat: true }).collect();
                 // ROW() IS NULL and ROW() IS NOT NULL are both true
                 if tests.is_empty() {
                     return Ok((BExpr::Const(Datum::Bool(true)), DataType::Bool));
@@ -4153,8 +4333,11 @@ impl Binder<'_> {
                 let n = if tests.len() == 1 { tests.pop().unwrap() } else { Node::BoolExpr { op: BoolOp::And, args: tests } };
                 self.exec_node(n)
             }
-            Node::NullTest { arg, is_null } => {
-                let (b, _) = self.exec_node(*arg)?;
+            Node::NullTest { arg, is_null, flat } => {
+                let (b, t) = self.exec_node(*arg)?;
+                if !flat && matches!(crate::pgtype::base_type(&t), DataType::Record | DataType::Composite(_)) {
+                    return Ok((BExpr::RowIsNull { expr: Box::new(b), not: !is_null }, DataType::Bool));
+                }
                 Ok((BExpr::IsNull { expr: Box::new(b), negated: !is_null }, DataType::Bool))
             }
             Node::BooleanTest { arg, kind } => {
@@ -4209,6 +4392,13 @@ impl Binder<'_> {
             Node::CoerceViaIO { arg, format, .. } | Node::ArrayCoerceExpr { arg, format, .. } => {
                 let (b, from) = self.exec_node(*arg)?;
                 self.exec_cast(b, from, ty, format == CoercionForm::ExplicitCast)
+            }
+            Node::CoerceToDomain { arg, ty: to, .. } => {
+                let (e, from) = self.exec_node(*arg)?;
+                let to = DataType::Domain(to);
+                let checks = crate::domains::Checks::new(self.catalog, self.session, &to)?;
+                let e = if crate::pgtype::base_type(&from) == crate::pgtype::base_type(&to) { e } else { self.coerce_plain(e, &from, &crate::pgtype::base_type(&to), false)? };
+                Ok((if let Some(checks) = checks { BExpr::Domain { expr: Box::new(e), checks } } else { e }, to))
             }
             Node::RelabelType { arg, format, .. } => {
                 let (b, from) = self.exec_node(*arg)?;
@@ -4753,14 +4943,10 @@ impl Binder<'_> {
     /// assignments before this one
     pub fn bind_subscript_assign(&mut self, ci: usize, col: &str, ty: &DataType, subs: &[Expr], value: &Expr, prev: Option<BExpr>) -> PgResult<BExpr> {
         if matches!(value, Expr::Default) {
-            return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot set an array element to DEFAULT");
+            return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot set {} to DEFAULT", if matches!(subs[0], Expr::Field { .. }) { "a subfield" } else { "an array element" });
         }
         if *ty != DataType::Jsonb {
-            return if ty.is_array() {
-                pg_err!(code::FEATURE_NOT_SUPPORTED, "assigning to array elements is not implemented yet")
-            } else {
-                pg_err!(code::DATATYPE_MISMATCH, "cannot subscript type {} because it does not support subscripting", ty.name())
-            };
+            return self.assign_part(prev.unwrap_or(BExpr::Column(ci)), ty, subs, value, col, None);
         }
         let (v, vt) = self.bind_scalar(value)?;
         let v = self.coerce_assign(v, &vt, col, ty).map_err(|e| {
@@ -4780,6 +4966,54 @@ impl Binder<'_> {
             args.push(self.coerce(b, &t, &DataType::Text, true)?);
         }
         Ok(BExpr::Func { func: ScalarFunc::Json(crate::adt::json::JsonOp::SetElement { array }), args, ty: DataType::Jsonb })
+    }
+
+    /// transformAssignmentIndirection(): `whole` with `value` at the end of
+    /// the path; `field`: the name of the field that is assigned to
+    fn assign_part(&mut self, whole: BExpr, ty: &DataType, path: &[Expr], value: &Expr, col: &str, field: Option<(&str, Option<usize>)>) -> PgResult<BExpr> {
+        let base = crate::pgtype::base_type(ty);
+        let mismatch = |m: String, at: Option<usize>| errpos(PgError::new(code::DATATYPE_MISMATCH, m), at);
+        let new = match path {
+            [] => {
+                let (v, vt) = self.bind_scalar(value)?;
+                if !crate::types::can_coerce(&vt, ty, true) {
+                    let (want, got) = (pgcat::format_type_be(ty.oid()), pgcat::format_type_be(vt.oid()));
+                    let m = match field {
+                        Some((f, _)) => format!("subfield \"{f}\" is of type {want} but expression is of type {got}"),
+                        None => format!("subscripted assignment to \"{col}\" requires type {want} but expression is of type {got}"),
+                    };
+                    return Err(mismatch(m, field.map_or(value.location(), |f| f.1)).with_hint("You will need to rewrite or cast the expression."));
+                }
+                return self.coerce(v, &vt, ty, false).map_err(|e| assign_errpos(e, value));
+            }
+            [Expr::Field { name, loc, .. }, rest @ ..] => {
+                let DataType::Composite(typ) = base else {
+                    return Err(mismatch(format!("cannot assign to field \"{name}\" of column \"{col}\" because its type {} is not a composite type", ty.name()), loc.get()));
+                };
+                let desc = crate::pgtype::row_desc(typ).unwrap_or_default();
+                let Some(index) = desc.iter().position(|c| c.0 == *name) else {
+                    return Err(errpos(PgError::new(code::UNDEFINED_COLUMN, format!("cannot assign to field \"{name}\" of column \"{col}\" because there is no such column in data type {}", ty.name())), loc.get()));
+                };
+                let old = BExpr::Field { expr: Box::new(whole.clone()), index };
+                let value = self.assign_part(old, &desc[index].1, rest, value, name, Some((name, loc.get())))?;
+                BExpr::FieldStore { expr: Box::new(whole), index, value: Box::new(value), typ }
+            }
+            [index, rest @ ..] => {
+                let DataType::Array(elem) = &base else {
+                    return Err(mismatch(format!("cannot subscript type {} because it does not support subscripting", ty.name()), None));
+                };
+                let (i, it) = self.bind_scalar(index)?;
+                if !crate::types::can_coerce(&it, &DataType::Int4, true) {
+                    return Err(mismatch("array subscript must have type integer".into(), index.location()));
+                }
+                let i = self.coerce(i, &it, &DataType::Int4, false)?;
+                let old = BExpr::Subscript { expr: Box::new(whole.clone()), index: Box::new(i.clone()) };
+                let value = self.assign_part(old, elem, rest, value, col, None)?;
+                BExpr::ElementStore { expr: Box::new(whole), index: Box::new(i), value: Box::new(value), elem_oid: elem.oid() }
+            }
+        };
+        // the whole passes the constraints of its domain again
+        if *ty == base { Ok(new) } else { self.coerce(new, &base, ty, false) }
     }
 
     /// The json functions whose "any" or polymorphic arguments become json:
@@ -4941,6 +5175,11 @@ impl Binder<'_> {
         }
         let e = match builtin.func {
             crate::fmgr::Impl::Scalar(func) => BExpr::Func { func, args: out, ty: ty.clone() },
+            // these go by the argument's type
+            crate::fmgr::Impl::Cat(func @ crate::syscat::CatFunc::EnumRange(_)) => {
+                out.insert(0, BExpr::Const(Datum::Oid(ty.elem_type().as_ref().unwrap_or(&ty).oid())));
+                BExpr::Cat { func, args: out, ty: ty.clone() }
+            }
             crate::fmgr::Impl::Cat(func) => BExpr::Cat { func, args: out, ty: ty.clone() },
         };
         Ok((e, ty))

@@ -269,6 +269,8 @@ pub struct Catalog {
     /// the names that several schemas have, and which (see names.rs)
     pub twins: std::sync::Arc<BTreeMap<String, Vec<String>>>,
     pub views: BTreeMap<String, View>,
+    /// the types users made, and the row types of the tables and views
+    pub types: std::sync::Arc<crate::pgtype::Types>,
     /// by oid
     pub functions: BTreeMap<u32, std::sync::Arc<crate::functions::Function>>,
     /// by the oid of their table or view, in the order of their names
@@ -316,7 +318,7 @@ impl Catalog {
     }
 
     pub fn new() -> Self {
-        Catalog { tables: BTreeMap::new(), broken: BTreeMap::new(), sequences: BTreeMap::new(), schemas: public_only(), twins: Default::default(), views: BTreeMap::new(), functions: BTreeMap::new(), triggers: BTreeMap::new(), keys_off: BTreeMap::new() }
+        Catalog { tables: BTreeMap::new(), broken: BTreeMap::new(), sequences: BTreeMap::new(), schemas: public_only(), twins: Default::default(), views: BTreeMap::new(), types: Default::default(), functions: BTreeMap::new(), triggers: BTreeMap::new(), keys_off: BTreeMap::new() }
     }
 
     /// The table a scan of the plan reads (see [`KEYED`])

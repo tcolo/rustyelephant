@@ -1385,6 +1385,16 @@ impl Storage {
         Ok(out)
     }
 
+    /// The rows of a tree as everybody but this transaction sees them
+    pub fn scan_others(&self, tree: TreeId) -> PgResult<Vec<Row>> {
+        let mut g = self.lock();
+        let last = g.last_csn;
+        let (bt, v) = g.split();
+        let mut out = Vec::new();
+        bt.for_each(tree, &mut |t| out.extend(v.read_version(t, (Oxid::MAX, UndoLoc::MAX), last)))?;
+        Ok(out)
+    }
+
     /// Ask the caller to wait for `holder`, as a conflicting write does.
     pub fn wait_error(&self, txn: &Txn, holder: Oxid) -> PgError {
         self.lock().wait_for(txn, holder);

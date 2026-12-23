@@ -11,4 +11,5 @@ pub mod pg_prng;
 pub mod json;
 pub mod like;
 pub mod regexp;
+pub mod rowtypes;
 pub mod varlena;

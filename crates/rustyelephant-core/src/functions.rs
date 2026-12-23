@@ -29,8 +29,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnType {
     pub oid: u32,
-    /// the row type of this table or view (the oid is that of record)
-    pub rel: Option<String>,
 }
 
 const VOIDOID: u32 = 2278;
@@ -38,10 +36,18 @@ const RECORDOID: u32 = pgcat::RECORDOID;
 
 impl FnType {
     pub fn format(&self) -> String {
-        match &self.rel {
-            Some(r) => names::shown(r),
-            None if self.oid == pgcat::ANYOID => "\"any\"".into(),
-            None => pgcat::format_type_be(self.oid),
+        if self.oid == pgcat::ANYOID { "\"any\"".into() } else { pgcat::format_type_be(self.oid) }
+    }
+    /// The table or view whose row type it is
+    pub fn rel(&self) -> Option<String> {
+        crate::pgtype::relation_of(self.oid)?;
+        crate::pgtype::get(self.oid).map(|t| t.key.clone())
+    }
+    /// SQL for definitions that are stored
+    fn stored(&self) -> String {
+        match DataType::from_oid(self.oid) {
+            Some(t) if self.oid >= pgcat::FIRST_NORMAL_OID => t.stored(),
+            _ => pgcat::format_type_be(self.oid),
         }
     }
     fn polymorphic(&self) -> bool {
@@ -240,31 +246,26 @@ fn resolve_type(cat: Option<&Catalog>, t: &TypeName, notices: &mut Vec<(&'static
         let Some((_, ty)) = cols.into_iter().find(|c| c.0 == col) else {
             return Err(errpos(PgError::new(code::UNDEFINED_COLUMN, format!("column \"{col}\" of relation \"{rel}\" does not exist")), t.loc.get()));
         };
-        let ty = FnType { oid: ty.oid(), rel: None };
+        let ty = FnType { oid: ty.oid() };
         notices.push(("NOTICE", format!("type reference {rel}.{col}%TYPE converted to {}", ty.format())));
         return Ok(ty);
     }
     // the pseudo-types, which are no types of columns
-    let base = t.name.strip_suffix("[]").unwrap_or(&t.name);
     if t.name == "refcursor" {
-        return Ok(FnType { oid: pgcat::REFCURSOROID, rel: None });
+        return Ok(FnType { oid: pgcat::REFCURSOROID });
     }
     if let Some(p) = pgcat::type_named(&t.name)
         && p.typtype == 'p'
     {
-        return Ok(FnType { oid: p.oid, rel: None });
+        return Ok(FnType { oid: p.oid });
     }
     if t.name == "record[]" {
-        return Ok(FnType { oid: pgcat::RECORDARRAYOID, rel: None });
+        return Ok(FnType { oid: pgcat::RECORDARRAYOID });
     }
-    let known = cat.is_none_or(|c| c.tables.contains_key(&t.name) || c.views.contains_key(&t.name));
     match t.resolve() {
-        Ok(ty) => Ok(FnType { oid: ty.oid(), rel: None }),
-        Err(_) if known && base == t.name && pgcat::type_named(&t.name).is_none() => Ok(FnType { oid: RECORDOID, rel: Some(t.name.clone()) }),
-        Err(e) if cat.is_some_and(|c| c.relation_exists(base)) => Err(errpos(
-            PgError::new(code::FEATURE_NOT_SUPPORTED, format!("arrays of the row type of \"{base}\" are not implemented yet")).with_detail(e.message),
-            t.loc.get(),
-        )),
+        Ok(ty) => Ok(FnType { oid: ty.oid() }),
+        // of a function that an older version stored
+        Err(_) if cat.is_none() && crate::pgtype::current().named(&t.name).is_some() => Ok(FnType { oid: crate::pgtype::current().named(&t.name).expect("just seen") }),
         Err(_) if names::explicit(&t.name).is_some() => Err(crate::resolve::missing_type(&t.name)),
         Err(e) => Err(e),
     }
@@ -280,7 +281,7 @@ fn from_statement(cat: Option<&Catalog>, info: &SessionInfo, c: &CreateFunctionS
         lang: Lang::Sql,
         procedure: c.procedure,
         params: vec![],
-        ret: FnType { oid: VOIDOID, rel: None },
+        ret: FnType { oid: VOIDOID },
         retset: false,
         body: Body::Text(String::new()),
         volatile: 'v',
@@ -349,9 +350,6 @@ fn from_statement(cat: Option<&Catalog>, info: &SessionInfo, c: &CreateFunctionS
             if variadic {
                 return Err(at(invalid("VARIADIC parameter must be the last input parameter"), p.loc));
             }
-            if new.ty.rel.is_some() {
-                return Err(at(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("arguments of the row type of \"{}\" are not implemented yet", new.ty.format())), p.ty.loc));
-            }
         }
         if new.is_output() {
             if c.procedure && variadic {
@@ -390,7 +388,7 @@ fn from_statement(cat: Option<&Catalog>, info: &SessionInfo, c: &CreateFunctionS
     let required = match outputs.as_slice() {
         [] => None,
         [t] if !c.procedure => Some(t.clone()),
-        _ => Some(FnType { oid: RECORDOID, rel: None }),
+        _ => Some(FnType { oid: RECORDOID }),
     };
     match (&c.returns, required) {
         (Some((t, setof)), required) if !c.table => {
@@ -437,7 +435,7 @@ fn from_statement(cat: Option<&Catalog>, info: &SessionInfo, c: &CreateFunctionS
         }
     }
     // fmgr_sql_validator(), plpgsql_validator()
-    let pseudo = |t: &FnType| t.rel.is_none() && t.oid != RECORDOID && !t.polymorphic() && pgcat::type_row(t.oid).is_some_and(|t| t.typtype == 'p');
+    let pseudo = |t: &FnType| t.oid != RECORDOID && !t.polymorphic() && pgcat::type_row(t.oid).is_some_and(|t| t.typtype == 'p');
     let pl = f.lang == Lang::PlPgSql;
     if pseudo(&f.ret) && f.ret.oid != VOIDOID && f.ret.oid != pgcat::RECORDARRAYOID && !(pl && f.is_trigger()) {
         return Err(invalid(format!("{} functions cannot return type {}", if pl { "PL/pgSQL" } else { "SQL" }, f.ret.format())).with_state(if pl { code::FEATURE_NOT_SUPPORTED } else { "42P13" }));
@@ -446,7 +444,7 @@ fn from_statement(cat: Option<&Catalog>, info: &SessionInfo, c: &CreateFunctionS
         if pl && pseudo(&p.ty) {
             return pg_err!(code::FEATURE_NOT_SUPPORTED, "PL/pgSQL functions cannot accept type {}", p.ty.format());
         }
-        let refused = !pl && ((pseudo(&p.ty) && (p.is_input() || p.ty.oid != pgcat::RECORDARRAYOID)) || (p.is_input() && p.ty.oid == RECORDOID && p.ty.rel.is_none()));
+        let refused = !pl && ((pseudo(&p.ty) && (p.is_input() || p.ty.oid != pgcat::RECORDARRAYOID)) || (p.is_input() && p.ty.oid == RECORDOID));
         if refused {
             return Err(invalid(format!("SQL functions cannot have arguments of type {}", p.ty.format())));
         }
@@ -535,10 +533,7 @@ fn quote_name(s: &str) -> String {
 
 /// The statement a function is stored as
 fn definition(f: &Function) -> String {
-    let ty = |t: &FnType| match &t.rel {
-        Some(r) => quote_name(r),
-        None => pgcat::format_type_be(t.oid),
-    };
+    let ty = |t: &FnType| t.stored();
     let params: Vec<String> = f
         .params
         .iter()
@@ -671,7 +666,12 @@ pub fn create(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, c
     if !names::in_temp(&f.name) {
         // what it needs goes with the session
         let temporary = |k: &String| cat.tables.get(k).map(|t| (t.oid, "table")).or_else(|| cat.views.get(k).map(|v| (v.oid, "view"))).map(|(o, what)| (o, format!("{what} {}", names::shown(k))));
-        if let Some((_, what)) = body_relations(&f).iter().filter(|k| names::in_temp(k)).filter_map(temporary).max() {
+        let types = [f.ret.oid].into_iter().chain(f.params.iter().map(|p| p.ty.oid));
+        let of_type = types.map(|t| crate::pgtype::base_oid(t)).find_map(|t| {
+            let e = pgcat::get_element_type(t);
+            crate::pgtype::get(if e == 0 { t } else { e }).filter(|t| names::in_temp(&t.key)).map(|t| (0, format!("type {}", t.shown())))
+        });
+        if let Some((_, what)) = of_type.or_else(|| body_relations(&f).iter().filter(|k| names::in_temp(k)).filter_map(temporary).max()) {
             notices.push(("NOTICE", format!("function \"{}\" will be effectively temporary\u{1}It depends on temporary {what}.", f.name)));
         }
     }
@@ -858,7 +858,7 @@ pub fn drop_dependents(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Sessi
         let using = functions_using(cat, r);
         if !using.is_empty() && !cascade {
             let kind = if cat.views.contains_key(r) { "view" } else { "table" };
-            let by_type = |f: &&Arc<Function>| f.ret.rel.as_deref() == Some(r);
+            let by_type = |f: &&Arc<Function>| f.ret.rel().as_ref() == Some(r);
             let line = |f: &Arc<Function>, what: &str| format!("function {} depends on {what} {}", f.signature(), names::shown(r));
             let mut lines: Vec<String> = using.iter().filter(by_type).map(|f| line(f, "type")).collect();
             lines.extend(using.iter().filter(|f| !by_type(f)).map(|f| line(f, kind)));
@@ -1103,9 +1103,7 @@ pub fn body_calls(cat: &Catalog, info: &SessionInfo, f: &Arc<Function>) -> BTree
 /// The tables and views a body in SQL-standard form names
 pub fn body_relations(f: &Function) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    if let Some(r) = &f.ret.rel {
-        out.insert(r.clone());
-    }
+    out.extend(f.params.iter().map(|p| &p.ty).chain([&f.ret]).filter_map(FnType::rel));
     if !matches!(f.body, Body::Text(_)) {
         for s in statements(f).unwrap_or_default() {
             out.extend(crate::parse_cte::body_references(&s));
@@ -1121,11 +1119,25 @@ pub fn body_relations(f: &Function) -> BTreeSet<String> {
     out
 }
 
+/// Is the type in the function's signature, or in a body in SQL-standard
+/// form?
+pub fn uses_type(f: &Function, oid: u32) -> bool {
+    let uses = |t: &FnType| data_type(t.oid).is_some_and(|t| crate::pgtype::mentions(&t, oid));
+    let token = format!("\"{}\"", crate::pgtype::token(oid));
+    uses(&f.ret)
+        || f.params.iter().any(|p| uses(&p.ty) || p.default.as_ref().is_some_and(|d| d.to_sql().contains(&token)))
+        || match &f.body {
+            Body::Text(_) => false,
+            Body::Return(_, sql) => sql.contains(&token),
+            Body::Atomic(list) => list.iter().any(|x| x.1.contains(&token)),
+        }
+}
+
 /// The functions that keep a table or view from being dropped
 pub fn functions_using(cat: &Catalog, rel: &str) -> Vec<Arc<Function>> {
     // those that return its rows come first
     let mut v: Vec<Arc<Function>> = cat.functions.values().filter(|f| body_relations(f).contains(rel)).cloned().collect();
-    v.sort_by_key(|f| f.ret.rel.as_deref() != Some(rel));
+    v.sort_by_key(|f| f.ret.rel().as_deref() != Some(rel));
     v
 }
 
@@ -1200,15 +1212,11 @@ fn actual_type(t: &FnType, f: &Function, args: &[DataType]) -> PgResult<DataType
 }
 
 impl Call {
-    pub fn new(cat: &Catalog, func: Arc<Function>, arg_types: Vec<DataType>) -> PgResult<Call> {
+    pub fn new(_cat: &Catalog, func: Arc<Function>, arg_types: Vec<DataType>) -> PgResult<Call> {
         let outputs: Vec<&Param> = func.params.iter().filter(|p| p.is_output()).collect();
         let ret = actual_type(&func.ret, &func, &arg_types)?;
-        let columns = if let Some(r) = &func.ret.rel {
-            Some(match (cat.tables.get(r), cat.views.get(r)) {
-                (Some(t), _) => t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(),
-                (_, Some(v)) => v.columns.clone(),
-                _ => return Err(cat.missing(r)),
-            })
+        let columns = if let DataType::Composite(o) = &crate::pgtype::base_type(&ret) {
+            Some(crate::pgtype::row_desc(*o).unwrap_or_default().to_vec())
         } else if ret == DataType::Record && !outputs.is_empty() {
             let mut cols = Vec::new();
             for (i, p) in outputs.iter().enumerate() {
@@ -1428,14 +1436,15 @@ fn shape(cat: &Catalog, info: &SessionInfo, call: &Call, columns: Option<&[Outpu
         }
         b.coerce_assign(BExpr::Column(k), from, "", to).ok()
     };
-    if call.ret != DataType::Record {
+    let whole = |t: &DataType| *t == DataType::Record || *t == call.ret;
+    if !matches!(call.ret, DataType::Record | DataType::Composite(_)) {
         if columns.len() != 1 {
             return Err(mismatch("Final statement must return exactly one column.".into()));
         }
         return cast(0, &call.ret).map(Shape::Value).ok_or_else(|| mismatch(format!("Actual return type is {}.", name(&columns[0].ty))));
     }
     // a single column may be the whole row
-    if columns.len() == 1 && !f.procedure && columns[0].ty == DataType::Record {
+    if columns.len() == 1 && !f.procedure && whole(&columns[0].ty) {
         return Ok(Shape::Value(BExpr::Column(0)));
     }
     let Some(want) = &call.columns else {
@@ -1534,6 +1543,13 @@ fn run(call: &Call, args: &[Datum], ctx: &ExecCtx, first_only: bool) -> PgResult
                         RecordVal::datum(v, desc.clone())
                     }
                 });
+                if let (DataType::Composite(o), Some(Datum::Record(r))) = (&call.ret, vals.last())
+                    && r.typ != *o
+                {
+                    let r = RecordVal::of_type(r.vals.clone(), *o);
+                    vals.pop();
+                    vals.push(r);
+                }
             }
             Ok(vals)
         })();
@@ -1589,10 +1605,10 @@ pub fn call_rows(call: &Call, args: &[Datum], ctx: &ExecCtx) -> PgResult<Vec<Row
                         want.len()
                     )));
                 }
-                if let Some(i) = (0..want.len()).find(|&i| r.desc[i].1.oid() != want[i].1.oid()) {
+                if let Some(i) = (0..want.len()).find(|&i| r.desc()[i].1.oid() != want[i].1.oid()) {
                     return Err(PgError::new(code::DATATYPE_MISMATCH, "function return row and query-specified return row do not match").with_detail(format!(
                         "Returned type {} at ordinal position {}, but query expects {}.",
-                        pgcat::format_type_be(r.desc[i].1.oid()),
+                        pgcat::format_type_be(r.desc()[i].1.oid()),
                         i + 1,
                         pgcat::format_type_be(want[i].1.oid())
                     )));

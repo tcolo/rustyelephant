@@ -23,7 +23,7 @@ fn quote_ident(s: &str) -> String {
 
 /// The catalog row of a view
 fn view_sql(v: &View) -> String {
-    let cols: Vec<String> = v.columns.iter().map(|(n, t)| format!("{} {}", quote_ident(n), t.name())).collect();
+    let cols: Vec<String> = v.columns.iter().map(|(n, t)| format!("{} {}", quote_ident(n), t.stored())).collect();
     let mut s = format!("CREATE VIEW {} ({})", quote_ident(&v.name), cols.join(", "));
     if !v.defaults.is_empty() {
         let items: Vec<String> = v.defaults.iter().map(|(c, e)| format!("{} {}", quote_ident(c), e.to_sql())).collect();
@@ -282,7 +282,7 @@ pub fn dependent_views_deep(cat: &Catalog, rel: &str) -> Vec<String> {
 }
 
 /// The output columns of a view's query (unknown literals become text)
-fn query_columns(cat: &Catalog, info: &SessionInfo, q: &SelectStmt) -> PgResult<Vec<(String, DataType)>> {
+pub fn query_columns(cat: &Catalog, info: &SessionInfo, q: &SelectStmt) -> PgResult<Vec<(String, DataType)>> {
     let mut b = Binder::plain(cat, info);
     b.modifying_with = crate::ast::modifying(&q.with).is_some();
     let bq = b.bind_select(q)?;

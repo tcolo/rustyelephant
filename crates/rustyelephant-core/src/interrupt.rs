@@ -5,9 +5,10 @@
 
 use crate::error::{PgError, PgResult};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How many sessions' flags are set and threads are over their memory limit
@@ -15,12 +16,58 @@ use std::time::{Duration, Instant};
 /// process): checks run for every expression, and this keeps them to one load.
 static PENDING: AtomicUsize = AtomicUsize::new(0);
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Interrupt(Arc<State>);
 
-#[derive(Debug, Default)]
+impl std::fmt::Debug for Interrupt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Interrupt({})", self.0.pending.load(Ordering::Relaxed))
+    }
+}
+
+/// What tells a connection that waits for its client that the session is over
+type Hook = Box<dyn Fn() + Send>;
+
+/// The sessions by pid
+static BACKENDS: LazyLock<Mutex<HashMap<i32, Interrupt>>> = LazyLock::new(Default::default);
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A session's entry among the backends, until it is dropped
+pub struct Backend(i32);
+
+impl Backend {
+    pub fn register(pid: i32, i: &Interrupt) -> Backend {
+        lock(&BACKENDS).insert(pid, i.clone());
+        Backend(pid)
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        lock(&BACKENDS).remove(&self.0);
+    }
+}
+
+pub fn backend(pid: i32) -> Option<Interrupt> {
+    lock(&BACKENDS).get(&pid).cloned()
+}
+
+/// ProcDiePending of the running statement's session?
+pub fn terminating() -> bool {
+    CURRENT.with(|c| c.borrow().0.terminated.load(Ordering::SeqCst))
+}
+
+pub const TERMINATED: &str = "terminating connection due to administrator command";
+
+#[derive(Default)]
 struct State {
     pending: AtomicBool,
+    /// pg_terminate_backend(): the session ends
+    terminated: AtomicBool,
+    hook: Mutex<Option<Hook>>,
     /// it is the statement's timeout that cancels it
     timeout: AtomicBool,
     /// which statement's timer counts, if one is set (odd)
@@ -28,6 +75,25 @@ struct State {
 }
 
 impl Interrupt {
+    /// Whom to tell when the session is terminated
+    pub fn on_termination(&self, f: impl Fn() + Send + 'static) {
+        *lock(&self.0.hook) = Some(Box::new(f));
+    }
+
+    /// pg_terminate_backend(): the running statement fails, and the
+    /// connection is closed
+    pub fn terminate(&self) {
+        self.0.terminated.store(true, Ordering::SeqCst);
+        self.cancel();
+        if let Some(f) = &*lock(&self.0.hook) {
+            f();
+        }
+    }
+
+    pub fn is_terminated(&self) -> bool {
+        self.0.terminated.load(Ordering::SeqCst)
+    }
+
     /// Cancel the statement the session is running.
     pub fn cancel(&self) {
         if !self.0.pending.swap(true, Ordering::SeqCst) {
@@ -38,6 +104,14 @@ impl Interrupt {
     /// Forget a cancellation that came while no statement ran. Called when a
     /// new one arrives, before it starts.
     pub fn clear(&self) {
+        if self.0.terminated.load(Ordering::SeqCst) {
+            return;
+        }
+        self.reset();
+    }
+
+    /// The session is over
+    pub fn reset(&self) {
         if self.0.pending.swap(false, Ordering::SeqCst) {
             unpend();
         }
@@ -143,7 +217,10 @@ fn process_interrupts(locked: bool) -> PgResult<()> {
     CURRENT.with(|c| {
         let c = c.borrow();
         if c.0.pending.load(Ordering::Relaxed) {
-            c.clear();
+            c.reset();
+            if c.0.terminated.load(Ordering::SeqCst) {
+                return Err(PgError::new("57P01", TERMINATED));
+            }
             if c.0.timeout.swap(false, Ordering::SeqCst) {
                 return Err(PgError::new("57014", "canceling statement due to statement timeout"));
             }

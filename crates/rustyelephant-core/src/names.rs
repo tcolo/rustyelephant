@@ -141,7 +141,12 @@ pub struct Temporary {
 
 /// The names in a text, without the marks of their schemas: errors name
 /// relations that way
-pub fn clean(s: String) -> String {
+pub fn clean(mut s: String) -> String {
+    while let Some(i) = s.find(crate::pgtype::MARK) {
+        let digits = s[i + 1..].bytes().take_while(u8::is_ascii_digit).count();
+        let name = s[i + 1..i + 1 + digits].parse().map(crate::pgcat::format_type_be).unwrap_or_default();
+        s.replace_range(i..i + 1 + digits, &name);
+    }
     if !s.contains(OPEN) {
         return s;
     }
@@ -320,6 +325,12 @@ impl Drop for Kept {
 
 fn with<T>(f: impl FnOnce(Option<&Current>) -> T) -> T {
     CURRENT.with_borrow(|c| f(c.as_deref()))
+}
+
+/// A function's name as resolve.rs leaves it in a call: looked for along
+/// the path
+pub fn along_path(name: &str) -> String {
+    if path().plain() { name.to_string() } else { qualified(NOWHERE, name) }
 }
 
 /// The path that is in effect

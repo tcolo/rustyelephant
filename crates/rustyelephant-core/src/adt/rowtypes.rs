@@ -1,0 +1,99 @@
+//! Values of composite types (src/backend/utils/adt/rowtypes.c).
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
+
+use crate::error::{PgError, PgResult, code};
+use crate::pgtype;
+use crate::types::{DataType, Datum, RecordVal};
+
+/// record_in(): `input` is the input function of the columns
+pub fn record_in(s: &str, typ: u32, input: &mut dyn FnMut(&str, &DataType) -> PgResult<Datum>) -> PgResult<Datum> {
+    crate::stack::check_stack_depth()?;
+    let bad = |d: &str| PgError::new(code::INVALID_TEXT_REPRESENTATION, format!("malformed record literal: \"{s}\"")).with_detail(d);
+    let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}');
+    let desc = pgtype::row_desc(typ).unwrap_or_default();
+    let mut p = s.trim_start_matches(space);
+    p = p.strip_prefix('(').ok_or_else(|| bad("Missing left parenthesis."))?;
+    let mut vals = Vec::with_capacity(desc.len());
+    for (i, (_, ty)) in desc.iter().enumerate() {
+        if i > 0 {
+            p = p.strip_prefix(',').ok_or_else(|| bad("Too few columns."))?;
+        }
+        // completely empty input means null
+        if p.starts_with([',', ')']) {
+            vals.push(Datum::Null);
+            continue;
+        }
+        let mut buf = String::new();
+        let mut quoted = false;
+        let mut it = p.char_indices().peekable();
+        loop {
+            let &(at, c) = it.peek().ok_or_else(|| bad("Unexpected end of input."))?;
+            if !quoted && matches!(c, ',' | ')') {
+                p = &p[at..];
+                break;
+            }
+            it.next();
+            match c {
+                '\\' => buf.push(it.next().ok_or_else(|| bad("Unexpected end of input."))?.1),
+                '"' if !quoted => quoted = true,
+                // doubled quote within quote sequence
+                '"' if it.next_if(|x| x.1 == '"').is_some() => buf.push('"'),
+                '"' => quoted = false,
+                c => buf.push(c),
+            }
+        }
+        vals.push(input(&buf, ty)?);
+    }
+    p = p.strip_prefix(')').ok_or_else(|| bad("Too many columns."))?;
+    if !p.trim_start_matches(space).is_empty() {
+        return Err(bad("Junk after right parenthesis."));
+    }
+    Ok(RecordVal::of_type(vals, typ))
+}
+
+/// A record as a value of a composite type: coerce_record_to_complex()
+pub fn convert(r: &RecordVal, typ: u32, explicit: bool) -> PgResult<Datum> {
+    if r.typ == typ {
+        return Ok(RecordVal::of_type(r.vals.clone(), typ));
+    }
+    let (have, want) = (r.desc(), pgtype::row_desc(typ).unwrap_or_default());
+    if r.vals.len() != want.len() {
+        return Err(PgError::new(code::CANNOT_COERCE, format!("cannot cast type record to {}", crate::pgcat::format_type_be(typ)))
+            .with_detail(if r.vals.len() > want.len() { "Input has too many columns." } else { "Input has too few columns." }));
+    }
+    let mut vals = Vec::with_capacity(want.len());
+    for (i, v) in r.vals.iter().enumerate() {
+        let from = have.get(i).map_or(DataType::Unknown, |c| c.1.clone());
+        vals.push(crate::types::cast_datum(v.clone(), &from, &want[i].1, explicit)?);
+    }
+    Ok(RecordVal::of_type(vals, typ))
+}
+
+/// record_eq() and record_cmp(): the columns have to have the same types
+pub fn compare(a: &RecordVal, b: &RecordVal) -> PgResult<std::cmp::Ordering> {
+    let (da, db) = (a.desc(), b.desc());
+    for (i, (x, y)) in a.vals.iter().zip(&b.vals).enumerate() {
+        if let (Some((_, s)), Some((_, t))) = (da.get(i), db.get(i))
+            && s.oid() != t.oid()
+        {
+            return Err(PgError::new(
+                code::DATATYPE_MISMATCH,
+                format!("cannot compare dissimilar column types {} and {} at record column {}", crate::pgcat::format_type_be(s.oid()), crate::pgcat::format_type_be(t.oid()), i + 1),
+            ));
+        }
+        // (two NULLs are equal; a NULL comes after everything else)
+        let c = match (x, y) {
+            (Datum::Record(x), Datum::Record(y)) => compare(x, y)?,
+            _ => crate::types::compare_datums(x, y),
+        };
+        if c != std::cmp::Ordering::Equal {
+            return Ok(c);
+        }
+    }
+    if a.vals.len() != b.vals.len() {
+        return Err(PgError::new(code::DATATYPE_MISMATCH, "cannot compare record types with different numbers of columns"));
+    }
+    Ok(std::cmp::Ordering::Equal)
+}

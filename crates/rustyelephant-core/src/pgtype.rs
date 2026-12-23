@@ -1,0 +1,628 @@
+//! The types that users make: enums, domains and composite types, and the
+//! row types of tables and views (src/backend/catalog/pg_type.c,
+//! pg_enum.c, utils/cache/typcache.c).
+//!
+//! A `DataType` has only the oid of such a type. What is known about it is
+//! in a registry that belongs to the catalog: a thread sees that of the
+//! statement it runs (`enter`). In statements, and in the texts that
+//! definitions are stored as, resolve.rs writes a type as `token()`: its
+//! oid. So a type can be renamed without touching what uses it.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
+
+use crate::ast::Expr;
+use crate::error::{PgError, PgResult, code};
+use crate::names;
+use crate::pgcat::{self, PgType, quote_identifier};
+use crate::types::{DataType, Datum, RowDesc};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// In front of the oid, in the place of a type's name
+pub const MARK: char = '\u{1c}';
+
+/// A type of this oid, in SQL that is not shown to anybody
+pub fn token(oid: u32) -> String {
+    format!("{MARK}{oid}")
+}
+
+/// The types that stored SQL text names
+pub fn named_in(sql: &str) -> Vec<u32> {
+    let mut v: Vec<u32> = sql.split('\u{1c}').skip(1).filter_map(|s| s[..s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len())].parse().ok()).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+pub fn token_oid(name: &str) -> Option<u32> {
+    name.strip_prefix(MARK)?.parse().ok()
+}
+
+// The row types of tables and views have oids made from the relation's.
+const ROW: u32 = 0x4000_0000;
+const ROW_ARRAY: u32 = 0x6000_0000;
+const KIND: u32 = 0xF000_0000;
+
+/// pg_class.reltype
+pub fn row_type(rel: u32) -> u32 {
+    ROW | rel
+}
+
+/// The relation whose row type this is
+pub fn relation_of(oid: u32) -> Option<u32> {
+    (oid & KIND == ROW).then_some(oid & !KIND)
+}
+
+/// A pg_enum row. Stored values have `order` in them, which never changes;
+/// `shown` is enumsortorder, which RenumberEnumType() may change
+#[derive(Debug, Clone, PartialEq)]
+pub struct Label {
+    pub oid: u32,
+    pub order: f64,
+    pub shown: f32,
+    pub label: String,
+}
+
+/// A CHECK constraint of a domain
+#[derive(Debug, Clone, PartialEq)]
+pub struct DomainCheck {
+    pub name: String,
+    pub oid: u32,
+    pub expr: Expr,
+    pub valid: bool,
+    pub comment: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NotNull {
+    pub name: String,
+    pub oid: u32,
+    pub comment: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Domain {
+    pub base: DataType,
+    pub default: Option<Expr>,
+    pub not_null: Option<NotNull>,
+    pub checks: Vec<DomainCheck>,
+}
+
+/// A composite type, or the row type of a table or view
+#[derive(Debug, Clone, PartialEq)]
+pub struct Composite {
+    /// pg_type.typrelid
+    pub relid: u32,
+    pub desc: RowDesc,
+    /// made by CREATE TYPE, not with a table or view
+    pub alone: bool,
+    /// comments on the attributes
+    pub comments: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Kind {
+    /// CREATE TYPE name
+    Shell,
+    Enum(Vec<Label>),
+    Domain(Domain),
+    Composite(Composite),
+}
+
+/// A pg_type row
+#[derive(Debug, Clone, PartialEq)]
+pub struct UserType {
+    pub oid: u32,
+    /// its key (see names.rs)
+    pub key: String,
+    pub array_oid: u32,
+    pub array_name: String,
+    pub comment: Option<String>,
+    pub kind: Kind,
+}
+
+impl UserType {
+    pub fn enum_labels(&self) -> &[Label] {
+        match &self.kind {
+            Kind::Enum(l) => l,
+            _ => &[],
+        }
+    }
+    pub fn domain(&self) -> Option<&Domain> {
+        match &self.kind {
+            Kind::Domain(d) => Some(d),
+            _ => None,
+        }
+    }
+    pub fn composite(&self) -> Option<&Composite> {
+        match &self.kind {
+            Kind::Composite(c) => Some(c),
+            _ => None,
+        }
+    }
+    /// made by CREATE TYPE or CREATE DOMAIN
+    pub fn own(&self) -> bool {
+        self.composite().is_none_or(|c| c.alone)
+    }
+    pub fn typtype(&self) -> char {
+        match self.kind {
+            Kind::Shell => 'p',
+            Kind::Enum(_) => 'e',
+            Kind::Domain(_) => 'd',
+            Kind::Composite(_) => 'c',
+        }
+    }
+    /// getObjectDescription()
+    pub fn described(&self) -> String {
+        format!("type {}", self.shown())
+    }
+    pub fn shown(&self) -> String {
+        if visible(&self.key) { quote_identifier(names::bare(&self.key)) } else { names::full(&self.key) }
+    }
+}
+
+/// The types of a catalog
+#[derive(Debug, Default, Clone)]
+pub struct Types {
+    all: HashMap<u32, Arc<UserType>>,
+    by_name: HashMap<String, u32>,
+    /// from the oid of the array type to that of its elements
+    arrays: HashMap<u32, u32>,
+    /// from a label's oid to its type
+    labels: HashMap<u32, u32>,
+    /// labels that cannot be used yet
+    new_labels: Vec<u32>,
+}
+
+impl Types {
+    pub fn add(&mut self, t: UserType) {
+        if t.array_oid != 0 {
+            self.arrays.insert(t.array_oid, t.oid);
+            self.by_name.insert(names::beside(&t.key, &t.array_name), t.array_oid);
+        }
+        self.by_name.insert(t.key.clone(), t.oid);
+        for l in t.enum_labels() {
+            self.labels.insert(l.oid, t.oid);
+        }
+        self.all.insert(t.oid, Arc::new(t));
+    }
+    pub fn has_enums(&self) -> bool {
+        !self.labels.is_empty()
+    }
+    /// The enum as others see it: this transaction added the other labels
+    pub fn mark_new(&mut self, oid: u32, committed: &str) {
+        let Some(old) = unpack(committed).and_then(|v| whole(sketch(oid, &v)?, &v).ok()) else { return };
+        let Some(t) = self.get(oid).cloned() else { return };
+        let new = t.enum_labels().iter().filter(|l| !old.enum_labels().iter().any(|o| o.oid == l.oid));
+        self.new_labels.extend(new.map(|l| l.oid));
+    }
+    pub fn get(&self, oid: u32) -> Option<&Arc<UserType>> {
+        self.all.get(&oid)
+    }
+    /// The oid of the type with this key: an array type's too
+    pub fn named(&self, key: &str) -> Option<u32> {
+        self.by_name.get(key).copied()
+    }
+    /// all, in the order of their oids
+    pub fn list(&self) -> Vec<&Arc<UserType>> {
+        let mut v: Vec<_> = self.all.values().collect();
+        v.sort_by_key(|t| t.oid);
+        v
+    }
+}
+
+thread_local! {
+    static CURRENT: RefCell<Arc<Types>> = Default::default();
+}
+
+/// The types that the running statement can see
+pub fn enter(t: Arc<Types>) {
+    CURRENT.set(t);
+}
+
+pub fn current() -> Arc<Types> {
+    CURRENT.with_borrow(|c| c.clone())
+}
+
+pub fn get(oid: u32) -> Option<Arc<UserType>> {
+    CURRENT.with_borrow(|c| c.get(oid).cloned())
+}
+
+/// The label of an enum value, with the oid of its type
+pub fn enum_label(oid: u32) -> Option<(u32, String)> {
+    CURRENT.with_borrow(|c| {
+        let ty = *c.labels.get(&oid)?;
+        let l = c.get(ty)?.enum_labels().iter().find(|l| l.oid == oid)?.label.clone();
+        Some((ty, l))
+    })
+}
+
+/// The type of an oid: one of a user's types, or an array of them
+pub fn data_type(oid: u32) -> Option<DataType> {
+    if let Some(e) = CURRENT.with_borrow(|c| c.arrays.get(&oid).copied()) {
+        return Some(DataType::Array(Box::new(data_type(e)?)));
+    }
+    let Some(t) = get(oid) else {
+        // a definition that is read before the tables are
+        return match oid & KIND {
+            ROW => Some(DataType::Composite(oid)),
+            ROW_ARRAY => Some(DataType::Array(Box::new(DataType::Composite(ROW | oid & !KIND)))),
+            _ => None,
+        };
+    };
+    Some(match t.kind {
+        Kind::Shell => return None,
+        Kind::Enum(_) => DataType::Enum(oid),
+        Kind::Domain(_) => DataType::Domain(oid),
+        Kind::Composite(_) => DataType::Composite(oid),
+    })
+}
+
+pub fn array_oid(oid: u32) -> u32 {
+    match (get(oid), oid & KIND) {
+        (Some(t), _) => t.array_oid,
+        (None, ROW) => ROW_ARRAY | oid & !KIND,
+        _ => 0,
+    }
+}
+
+/// The fields of a composite type
+pub fn row_desc(oid: u32) -> Option<RowDesc> {
+    get(oid)?.composite().map(|c| c.desc.clone())
+}
+
+/// getBaseTypeAndTypmod(): what a domain is over, in the end
+pub fn base_type(t: &DataType) -> DataType {
+    let mut t = t.clone();
+    while let DataType::Domain(oid) = t {
+        match get(oid).and_then(|d| d.domain().map(|d| d.base.clone())) {
+            Some(b) => t = b,
+            None => break,
+        }
+    }
+    t
+}
+
+/// getBaseType() by oid
+pub fn base_oid(oid: u32) -> u32 {
+    if oid < pgcat::FIRST_NORMAL_OID || !matches!(get(oid).map(|t| t.typtype()), Some('d')) { oid } else { base_type(&DataType::Domain(oid)).oid() }
+}
+
+/// Does a value of this type have to pass a domain's constraints, itself or
+/// a part of it?
+pub fn has_domain(t: &DataType) -> bool {
+    match t {
+        DataType::Domain(_) => true,
+        DataType::Array(e) => has_domain(e),
+        DataType::Composite(oid) => row_desc(*oid).is_some_and(|d| d.iter().any(|c| has_domain(&c.1))),
+        _ => false,
+    }
+}
+
+/// Does the type have to do with this one?
+pub fn mentions(t: &DataType, oid: u32) -> bool {
+    match t {
+        DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) => *o == oid,
+        DataType::Array(e) => mentions(e, oid),
+        _ => false,
+    }
+}
+
+// ----------------------------------------------------------------------
+// Names
+// ----------------------------------------------------------------------
+
+/// TypenameGetTypid(): the oid that a name without a schema means along the
+/// path; built-in types come where pg_catalog is
+pub fn find(types: &Types, path: &names::Path, name: &str) -> Option<u32> {
+    let system = pgcat::type_named(name).map(|t| t.oid);
+    if path.temp_there && !path.temp_listed && let Some(o) = types.named(&names::key(&path.temp, name)) {
+        return Some(o);
+    }
+    for i in 0..=path.schemas.len() {
+        if i == path.system && system.is_some() {
+            return system;
+        }
+        if let Some(o) = path.schemas.get(i).and_then(|s| types.named(&names::key(s, name))) {
+            return Some(o);
+        }
+    }
+    None
+}
+
+/// TypeIsVisible()
+pub fn visible(key: &str) -> bool {
+    CURRENT.with_borrow(|c| {
+        let me = c.named(key);
+        me.is_some() && find(c, &names::path(), names::bare(key)) == me
+    })
+}
+
+/// The key of a user's type, or of the array type over one
+pub fn key_of(oid: u32) -> Option<String> {
+    let elem = CURRENT.with_borrow(|c| c.arrays.get(&oid).copied());
+    let t = get(elem.unwrap_or(oid))?;
+    Some(if elem.is_some() { names::beside(&t.key, &t.array_name) } else { t.key.clone() })
+}
+
+/// format_type_be() of a user's type
+pub fn format(oid: u32) -> Option<String> {
+    if let Some(e) = CURRENT.with_borrow(|c| c.arrays.get(&oid).copied()) {
+        return Some(format!("{}[]", format(e)?));
+    }
+    get(oid).map(|t| t.shown())
+}
+
+/// makeArrayTypeName(): an underscore in front, and more until nothing has
+/// the name
+pub fn array_name(types: &Types, key: &str) -> String {
+    let base = names::bare(key);
+    for n in 1.. {
+        let mut s = "_".repeat(n) + base;
+        while s.len() > 63 {
+            s.pop();
+        }
+        if types.named(&names::beside(key, &s)).is_none() {
+            return s;
+        }
+    }
+    unreachable!()
+}
+
+// ----------------------------------------------------------------------
+// pg_type rows for the resolution of operators and functions
+// ----------------------------------------------------------------------
+
+/// SearchSysCache(TYPEOID) for a user's type. The rows live as long as the
+/// process, like the built-in ones; there is one for each that was asked for
+pub fn row(oid: u32) -> Option<&'static PgType> {
+    type Rows = HashMap<(u32, String, u32), &'static PgType>;
+    static ROWS: OnceLock<Mutex<Rows>> = OnceLock::new();
+    let elem = CURRENT.with_borrow(|c| c.arrays.get(&oid).copied());
+    let t = get(elem.unwrap_or(oid))?;
+    let key = if elem.is_some() { names::beside(&t.key, &t.array_name) } else { t.key.clone() };
+    let base = t.domain().map(|d| pgcat::type_row(base_type(&d.base).oid())).unwrap_or_default();
+    let mark = (oid, key, base.map_or(t.typtype() as u32, |b| b.oid));
+    let mut rows = ROWS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(r) = rows.get(&mark) {
+        return Some(r);
+    }
+    let name: &'static str = Box::leak(names::bare(&mark.1).to_string().into_boxed_str());
+    let plain = PgType { oid, name, len: -1, byval: false, typtype: 'b', category: 'A', preferred: false, delim: ',', elem: 0, array: 0, input: "array_in", output: "array_out", align: 'd', storage: 'x', collation: 0 };
+    let r = match (elem, &t.kind) {
+        (Some(e), _) => {
+            let c = match (base, &t.kind) {
+                (Some(b), _) => (b.align, b.collation, b.delim),
+                (None, Kind::Composite(_)) => ('d', 0, ','),
+                _ => ('i', 0, ','),
+            };
+            PgType { elem: e, align: if c.0 == 'd' { 'd' } else { 'i' }, collation: c.1, delim: c.2, ..plain }
+        }
+        (None, Kind::Shell) => PgType { len: 4, byval: true, typtype: 'p', category: 'P', input: "shell_in", output: "shell_out", align: 'i', storage: 'p', ..plain },
+        (None, Kind::Enum(_)) => PgType { len: 4, byval: true, typtype: 'e', category: 'E', array: t.array_oid, input: "enum_in", output: "enum_out", align: 'i', storage: 'p', ..plain },
+        (None, Kind::Composite(_)) => PgType { typtype: 'c', category: 'C', array: t.array_oid, input: "record_in", output: "record_out", ..plain },
+        (None, Kind::Domain(_)) => {
+            let b = base?;
+            PgType { len: b.len, byval: b.byval, typtype: 'd', category: b.category, delim: b.delim, array: t.array_oid, input: "domain_in", output: b.output, align: b.align, storage: b.storage, collation: b.collation, ..plain }
+        }
+    };
+    let r: &'static PgType = Box::leak(Box::new(r));
+    rows.insert(mark, r);
+    Some(r)
+}
+
+// ----------------------------------------------------------------------
+// Values
+// ----------------------------------------------------------------------
+
+/// check_safe_enum_use()
+pub fn usable(ty: u32, l: &Label) -> PgResult<Datum> {
+    if CURRENT.with_borrow(|c| c.new_labels.contains(&l.oid)) {
+        return Err(PgError::new("55P04", format!("unsafe use of new value \"{}\" of enum type {}", l.label, pgcat::format_type_be(ty)))
+            .with_hint("New enum values must be committed before they can be used."));
+    }
+    Ok(Datum::Enum(l.oid, l.order))
+}
+
+/// enum_in()
+pub fn enum_in(oid: u32, s: &str) -> PgResult<Datum> {
+    let t = get(oid);
+    match t.iter().flat_map(|t| t.enum_labels()).find(|l| l.label == s) {
+        Some(l) => usable(oid, l),
+        None => Err(PgError::new(code::INVALID_TEXT_REPRESENTATION, format!("invalid input value for enum {}: \"{s}\"", pgcat::format_type_be(oid)))),
+    }
+}
+
+/// Is it a user's type, or an array of one?
+pub fn is_users(t: &DataType) -> bool {
+    match t {
+        DataType::Enum(_) | DataType::Domain(_) | DataType::Composite(_) => true,
+        DataType::Array(e) => is_users(e),
+        _ => false,
+    }
+}
+
+/// May values of the type need settle()?
+pub fn unsettled_type(t: &DataType) -> bool {
+    is_users(t) || matches!(t, DataType::Record) || matches!(t, DataType::Array(e) if unsettled_type(e))
+}
+
+/// Before a value leaves the statement: enum values have their labels only
+/// while the catalog is known
+pub fn settle(d: &mut Datum) {
+    match d {
+        Datum::Enum(..) => *d = Datum::Text(d.to_text().unwrap_or_default()),
+        Datum::Array(a) if a.items.iter().any(unsettled) => {
+            let mut v = (**a).clone();
+            v.items.iter_mut().for_each(settle);
+            *a = Arc::new(v);
+        }
+        Datum::Record(r) if r.typ != 0 || r.vals.iter().any(unsettled) => {
+            let mut v = (**r).clone();
+            v = v.anonymous();
+            v.vals.iter_mut().for_each(settle);
+            *r = Arc::new(v);
+        }
+        _ => {}
+    }
+}
+
+fn unsettled(d: &Datum) -> bool {
+    match d {
+        Datum::Enum(..) => true,
+        Datum::Array(a) => a.items.iter().any(unsettled),
+        Datum::Record(r) => r.typ != 0 || r.vals.iter().any(unsettled),
+        _ => false,
+    }
+}
+
+// ----------------------------------------------------------------------
+// How types are stored
+// ----------------------------------------------------------------------
+
+/// The key of a type's row in the catalog, apart from those of relations
+pub fn catalog_key(oid: u32) -> String {
+    format!("\u{2}{oid}")
+}
+
+/// Strings, each behind its length
+fn pack(items: &[String]) -> String {
+    items.iter().map(|s| format!("{}:{s}", s.len())).collect()
+}
+
+fn unpack(mut s: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    while !s.is_empty() {
+        let (n, rest) = s.split_once(':')?;
+        let n: usize = n.parse().ok()?;
+        out.push(rest.get(..n)?.to_string());
+        s = &rest[n..];
+    }
+    Some(out)
+}
+
+fn opt(s: &Option<String>) -> String {
+    s.as_ref().map_or_else(String::new, |s| format!("={s}"))
+}
+
+pub fn save(t: &UserType) -> String {
+    let mut v = vec![t.typtype().to_string(), t.key.clone(), t.array_oid.to_string(), t.array_name.clone(), opt(&t.comment)];
+    match &t.kind {
+        Kind::Shell => {}
+        Kind::Enum(l) => {
+            for l in l {
+                v.extend([l.oid.to_string(), l.order.to_bits().to_string(), l.shown.to_bits().to_string(), l.label.clone()]);
+            }
+        }
+        Kind::Domain(d) => {
+            v.push(d.base.stored());
+            v.push(opt(&d.default.as_ref().map(|e| e.to_sql())));
+            match &d.not_null {
+                Some(n) => v.extend([n.name.clone(), n.oid.to_string(), opt(&n.comment)]),
+                None => v.extend([String::new(), "0".into(), String::new()]),
+            }
+            for c in &d.checks {
+                v.extend([c.name.clone(), c.oid.to_string(), c.expr.to_sql(), c.valid.to_string(), opt(&c.comment)]);
+            }
+        }
+        Kind::Composite(c) => {
+            v.push(c.relid.to_string());
+            for (n, ty) in c.desc.iter() {
+                let comment = c.comments.iter().find(|x| x.0 == *n).map(|x| x.1.clone());
+                v.extend([n.clone(), ty.stored(), opt(&comment)]);
+            }
+        }
+    }
+    pack(&v)
+}
+
+/// The kind alone: other types may refer to one before it is read whole
+fn sketch(oid: u32, v: &[String]) -> Option<UserType> {
+    let kind = match v.first()?.as_str() {
+        "p" => Kind::Shell,
+        "e" => Kind::Enum(vec![]),
+        "d" => Kind::Domain(Domain { base: DataType::Text, default: None, not_null: None, checks: vec![] }),
+        "c" => Kind::Composite(Composite { relid: 0, desc: Default::default(), alone: true, comments: vec![] }),
+        _ => return None,
+    };
+    let given = |s: &String| s.strip_prefix('=').map(str::to_string);
+    Some(UserType { oid, key: v.get(1)?.clone(), array_oid: v.get(2)?.parse().ok()?, array_name: v.get(3)?.clone(), comment: given(v.get(4)?), kind })
+}
+
+fn whole(mut t: UserType, v: &[String]) -> PgResult<UserType> {
+    let bad = || PgError::new("XX001", "corrupt definition of a type");
+    let given = |s: &String| s.strip_prefix('=').map(str::to_string);
+    let num = |s: &String| s.parse::<u32>().map_err(|_| bad());
+    let ty = |s: &String| crate::parser::parse_type_name(s)?.resolve();
+    let v = &v[5..];
+    match &mut t.kind {
+        Kind::Shell => {}
+        Kind::Enum(l) => {
+            for c in v.chunks(4) {
+                let [oid, order, shown, label] = c else { return Err(bad()) };
+                l.push(Label { oid: num(oid)?, order: f64::from_bits(order.parse().map_err(|_| bad())?), shown: f32::from_bits(num(shown)?), label: label.clone() });
+            }
+        }
+        Kind::Domain(d) => {
+            let [base, default, name, oid, comment, checks @ ..] = v else { return Err(bad()) };
+            d.base = ty(base)?;
+            d.default = given(default).map(|s| crate::parser::parse_expr(&s)).transpose()?;
+            d.not_null = (!name.is_empty()).then(|| num(oid)).transpose()?.map(|oid| NotNull { name: name.clone(), oid, comment: given(comment) });
+            for c in checks.chunks(5) {
+                let [name, oid, expr, valid, comment] = c else { return Err(bad()) };
+                d.checks.push(DomainCheck { name: name.clone(), oid: num(oid)?, expr: crate::parser::parse_expr(expr)?, valid: valid == "true", comment: given(comment) });
+            }
+        }
+        Kind::Composite(k) => {
+            let [relid, attrs @ ..] = v else { return Err(bad()) };
+            k.relid = num(relid)?;
+            let mut desc = Vec::new();
+            for c in attrs.chunks(3) {
+                let [name, t, comment] = c else { return Err(bad()) };
+                desc.push((name.clone(), ty(t)?));
+                k.comments.extend(given(comment).map(|c| (name.clone(), c)));
+            }
+            k.desc = Arc::new(desc);
+        }
+    }
+    Ok(t)
+}
+
+/// The types that the catalog has rows for; the thread sees them from now on
+pub fn load(rows: &[(u32, &str)], report: &mut dyn FnMut(u32, &PgError)) -> Types {
+    let mut first = Types::default();
+    let mut read = Vec::new();
+    for (oid, text) in rows {
+        match unpack(text).and_then(|v| Some((sketch(*oid, &v)?, v))) {
+            Some((t, v)) => {
+                first.add(t.clone());
+                read.push((t, v));
+            }
+            None => report(*oid, &PgError::new("XX001", "corrupt definition of a type")),
+        }
+    }
+    enter(Arc::new(first));
+    let mut types = Types::default();
+    for (t, v) in read {
+        let oid = t.oid;
+        match whole(t, &v) {
+            Ok(t) => types.add(t),
+            Err(e) => report(oid, &e),
+        }
+    }
+    types
+}
+
+/// The row type of a table or view
+pub fn of_relation(rel: u32, key: &str, columns: Vec<(String, DataType)>) -> UserType {
+    UserType {
+        oid: row_type(rel),
+        key: key.to_string(),
+        array_oid: ROW_ARRAY | rel,
+        array_name: format!("_{}", names::bare(key)),
+        comment: None,
+        kind: Kind::Composite(Composite { relid: rel, desc: Arc::new(columns), alone: false, comments: vec![] }),
+    }
+}

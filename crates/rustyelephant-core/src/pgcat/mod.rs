@@ -161,6 +161,9 @@ fn index() -> &'static Index {
 
 /// SearchSysCache(TYPEOID)
 pub fn type_row(oid: u32) -> Option<&'static PgType> {
+    if oid >= FIRST_NORMAL_OID {
+        return crate::pgtype::row(oid);
+    }
     index().types.get(&oid).copied()
 }
 
@@ -299,6 +302,9 @@ pub fn type_is_enum(oid: u32) -> bool {
 /// format_type_be() for built-in types: the SQL-standard spellings that
 /// format_type.c uses, otherwise the type name; arrays get "[]".
 pub fn format_type_be(oid: u32) -> String {
+    if oid >= FIRST_NORMAL_OID {
+        return crate::pgtype::format(oid).unwrap_or_else(|| "???".into());
+    }
     let Some(t) = type_row(oid) else { return "???".into() };
     let elem = get_element_type(oid);
     if elem != 0 && t.name.starts_with('_') {

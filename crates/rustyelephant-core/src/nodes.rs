@@ -68,6 +68,8 @@ pub enum Node {
     BoolExpr { op: BoolOp, args: Vec<Node> },
     RelabelType { arg: Box<Node>, ty: u32, typmod: i32, format: CoercionForm },
     CoerceViaIO { arg: Box<Node>, ty: u32, format: CoercionForm },
+    /// to a domain, from its base type
+    CoerceToDomain { arg: Box<Node>, ty: u32, format: CoercionForm },
     ArrayCoerceExpr { arg: Box<Node>, elem: Box<Node>, ty: u32, typmod: i32, format: CoercionForm },
     CollateExpr { arg: Box<Node>, collation: String },
     CaseExpr { ty: u32, arg: Option<Box<Node>>, whens: Vec<(Node, Node)>, defresult: Box<Node> },
@@ -76,7 +78,8 @@ pub enum Node {
     CoalesceExpr { ty: u32, args: Vec<Node> },
     MinMaxExpr { ty: u32, op: MinMaxOp, args: Vec<Node> },
     SqlValueFunction { op: SvfOp, ty: u32, typmod: i32 },
-    NullTest { arg: Box<Node>, is_null: bool },
+    /// `flat`: a row is tested as one value (not argisrow)
+    NullTest { arg: Box<Node>, is_null: bool, flat: bool },
     BooleanTest { arg: Box<Node>, kind: BoolTestType },
     /// Var: a column of the query's row (`levels_up` > 0: an enclosing
     /// query's row); the position is that of the binder's flat row
@@ -86,6 +89,8 @@ pub enum Node {
     /// SubscriptingRef: container[index] (one array subscript), of the
     /// element type
     SubscriptingRef { container: Box<Node>, index: Box<Node>, ty: DataType },
+    /// a field of a row
+    FieldSelect { arg: Box<Node>, field: usize, name: String, ty: DataType },
     /// SubLink: EXISTS, EXPR, ARRAY and ANY (IN) sublinks over an analyzed
     /// subquery; `test` is the left operand of IN, already coerced
     SubLink { kind: crate::plan::SubLinkKind, test: Option<Box<Node>>, query: Box<crate::plan::Query>, ty: DataType },
@@ -118,13 +123,16 @@ pub enum Node {
     },
     /// RowExpr: ROW(...) or (a, b, ...), of type record
     /// `names`: the field names; `nullable`: see plan::RowInfo
-    RowExpr { args: Vec<Node>, explicit: bool, names: Vec<String>, nullable: bool },
+    /// `ty`: record, or the composite type it is of
+    RowExpr { args: Vec<Node>, explicit: bool, names: Vec<String>, nullable: bool, ty: u32, whole: Option<String> },
     /// RowCompareExpr: (a, b) < (c, d) and the other ordering operators;
     /// `eqs` are the pairwise = comparisons, `ops` the pairwise operator ones
     RowCompare { op: String, eqs: Vec<Node>, ops: Vec<Node> },
     /// An expression the binder built itself (aggregates, sublinks, and the
     /// other forms parse_expr.rs does not transform yet)
     Bound { expr: crate::plan::BExpr, ty: DataType },
+    /// CoerceToDomainValue: VALUE in a domain's constraint
+    DomainValue(DataType),
     /// EXPLAIN only: text such as (InitPlan expr_1).col1
     Raw(String, DataType),
     /// EXPLAIN only: an expression the plan node below has computed
@@ -155,7 +163,7 @@ impl Node {
             v.into_iter().map(|n| n.map(f)).collect()
         }
         match self {
-            n @ (Node::Const { .. } | Node::CaseTestExpr { .. } | Node::SqlValueFunction { .. } | Node::Var { .. } | Node::Param { .. } | Node::Bound { .. } | Node::Raw(..)) => n,
+            n @ (Node::Const { .. } | Node::CaseTestExpr { .. } | Node::SqlValueFunction { .. } | Node::Var { .. } | Node::Param { .. } | Node::Bound { .. } | Node::DomainValue(_) | Node::Raw(..)) => n,
             Node::FuncExpr { funcid, ret, variadic, format, args } => Node::FuncExpr { funcid, ret, variadic, format, args: all(args, f) },
             Node::OpExpr { opno, ret, args } => Node::OpExpr { opno, ret, args: all(args, f) },
             Node::DistinctExpr { opno, args } => Node::DistinctExpr { opno, args: all(args, f) },
@@ -163,6 +171,7 @@ impl Node {
             Node::ScalarArrayOpExpr { opno, use_or, args } => Node::ScalarArrayOpExpr { opno, use_or, args: all(args, f) },
             Node::BoolExpr { op, args } => Node::BoolExpr { op, args: all(args, f) },
             Node::RelabelType { arg, ty, typmod, format } => Node::RelabelType { arg: one(arg, f), ty, typmod, format },
+            Node::CoerceToDomain { arg, ty, format } => Node::CoerceToDomain { arg: one(arg, f), ty, format },
             Node::CoerceViaIO { arg, ty, format } => Node::CoerceViaIO { arg: one(arg, f), ty, format },
             Node::ArrayCoerceExpr { arg, elem, ty, typmod, format } => Node::ArrayCoerceExpr { arg: one(arg, f), elem, ty, typmod, format },
             Node::CollateExpr { arg, collation } => Node::CollateExpr { arg: one(arg, f), collation },
@@ -175,8 +184,9 @@ impl Node {
             Node::ArrayExpr { array_ty, elem_ty, elements, multidims } => Node::ArrayExpr { array_ty, elem_ty, elements: all(elements, f), multidims },
             Node::CoalesceExpr { ty, args } => Node::CoalesceExpr { ty, args: all(args, f) },
             Node::MinMaxExpr { ty, op, args } => Node::MinMaxExpr { ty, op, args: all(args, f) },
-            Node::NullTest { arg, is_null } => Node::NullTest { arg: one(arg, f), is_null },
+            Node::NullTest { arg, is_null, flat } => Node::NullTest { arg: one(arg, f), is_null, flat },
             Node::BooleanTest { arg, kind } => Node::BooleanTest { arg: one(arg, f), kind },
+            Node::FieldSelect { arg, field, name, ty } => Node::FieldSelect { arg: one(arg, f), field, name, ty },
             Node::SubscriptingRef { container, index, ty } => Node::SubscriptingRef { container: one(container, f), index: one(index, f), ty },
             // an IN's operand belongs to the sublink; op ANY (subquery) is
             // its test over ARRAY(subquery)
@@ -195,7 +205,7 @@ impl Node {
             Node::WindowFunc { winfnoid, name, args, filter, winref, winagg, ignore_nulls, declared, ret } => {
                 Node::WindowFunc { winfnoid, name, args: all(args, f), filter: filter.map(|x| one(x, f)), winref, winagg, ignore_nulls, declared, ret }
             }
-            Node::RowExpr { args, explicit, names, nullable } => Node::RowExpr { args: all(args, f), explicit, names, nullable },
+            Node::RowExpr { args, explicit, names, nullable, ty, whole } => Node::RowExpr { args: all(args, f), explicit, names, nullable, ty, whole },
             Node::RowCompare { op, eqs, ops } => Node::RowCompare { op, eqs: all(eqs, f), ops: all(ops, f) },
             Node::Below(x) => Node::Below(one(x, f)),
             Node::Any(x) => Node::Any(one(x, f)),
@@ -211,6 +221,7 @@ pub fn expr_type(n: &Node) -> u32 {
         Node::Const { ty, .. }
         | Node::RelabelType { ty, .. }
         | Node::CoerceViaIO { ty, .. }
+        | Node::CoerceToDomain { ty, .. }
         | Node::ArrayCoerceExpr { ty, .. }
         | Node::CaseExpr { ty, .. }
         | Node::CaseTestExpr { ty, .. }
@@ -218,8 +229,8 @@ pub fn expr_type(n: &Node) -> u32 {
         | Node::MinMaxExpr { ty, .. }
         | Node::SqlValueFunction { ty, .. } => *ty,
         Node::FuncExpr { ret, .. } | Node::OpExpr { ret, .. } | Node::NullIfExpr { ret, .. } => *ret,
-        Node::RowExpr { .. } => 2249,
-        Node::Raw(_, ty) | Node::Over { ty, .. } => ty.oid(),
+        Node::RowExpr { ty, .. } => *ty,
+        Node::Raw(_, ty) | Node::Over { ty, .. } | Node::DomainValue(ty) => ty.oid(),
         Node::Below(x) => expr_type(x),
         Node::Any(_) => pgcat::BOOLOID,
         Node::Call { .. } => 0,
@@ -229,7 +240,7 @@ pub fn expr_type(n: &Node) -> u32 {
         }
         Node::CollateExpr { arg, .. } => expr_type(arg),
         Node::ArrayExpr { array_ty, .. } => *array_ty,
-        Node::Var { ty, .. } | Node::Param { ty, .. } | Node::Bound { ty, .. } | Node::SubscriptingRef { ty, .. } | Node::SubLink { ty, .. } => ty.oid(),
+        Node::Var { ty, .. } | Node::Param { ty, .. } | Node::Bound { ty, .. } | Node::SubscriptingRef { ty, .. } | Node::FieldSelect { ty, .. } | Node::SubLink { ty, .. } => ty.oid(),
     }
 }
 
@@ -270,7 +281,7 @@ pub fn expr_typmod(n: &Node) -> i32 {
             if t >= 0 && args.iter().all(|a| expr_type(a) == *ty && expr_typmod(a) == t) { t } else { -1 }
         }
         Node::NullIfExpr { args, .. } => args.first().map(expr_typmod).unwrap_or(-1),
-        Node::Var { ty, .. } | Node::Param { ty, .. } | Node::Bound { ty, .. } | Node::SubscriptingRef { ty, .. } | Node::SubLink { ty, .. } => {
+        Node::Var { ty, .. } | Node::Param { ty, .. } | Node::Bound { ty, .. } | Node::SubscriptingRef { ty, .. } | Node::FieldSelect { ty, .. } | Node::SubLink { ty, .. } => {
             crate::syscat::typmod_of(ty)
         }
         Node::ArrayExpr { elements, multidims, array_ty, elem_ty } => {

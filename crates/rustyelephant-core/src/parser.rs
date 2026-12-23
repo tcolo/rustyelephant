@@ -499,10 +499,15 @@ impl<'a> Parser<'a> {
                     } else if self.eat_kw("constraint") {
                         let name = self.ident()?;
                         self.expect_kw("on")?;
-                        if self.is_kw("domain") {
-                            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "COMMENT ON CONSTRAINT ... ON DOMAIN is not implemented yet"));
+                        if self.eat_kw("domain") {
+                            CommentOn::DomainConstraint(name, self.any_type_name()?)
+                        } else {
+                            CommentOn::Constraint(name, self.qualified_name()?)
                         }
-                        CommentOn::Constraint(name, self.qualified_name()?)
+                    } else if self.eat_kw("type") {
+                        CommentOn::Type(self.type_name()?)
+                    } else if self.eat_kw("domain") {
+                        CommentOn::Domain(self.type_name()?)
                     } else if self.eat_kw("trigger") {
                         let name = self.ident()?;
                         self.expect_kw("on")?;
@@ -1070,6 +1075,12 @@ impl<'a> Parser<'a> {
         if self.eat_kw("schema") {
             return self.create_schema();
         }
+        if self.eat_kw("type") {
+            return self.create_type();
+        }
+        if self.eat_kw("domain") {
+            return self.create_domain();
+        }
         let unique = self.eat_kw("unique");
         if self.eat_kw("index") {
             return self.create_index(unique);
@@ -1574,6 +1585,11 @@ impl<'a> Parser<'a> {
                 AlterFunctionAction::Options(options)
             };
             return Ok(Statement::AlterFunction { kind, name, action });
+        }
+        if self.is_kw("type") || self.is_kw("domain") {
+            let domain = self.is_kw("domain");
+            self.next();
+            return self.alter_type(domain);
         }
         if self.eat_kw("trigger") {
             let name = self.ident()?;
@@ -2105,6 +2121,10 @@ impl<'a> Parser<'a> {
             if quoted_char {
                 first = "\"char\"".into();
             }
+        } else if self.peek() == &Token::Dot && self.is_name_at(1) {
+            self.next();
+            let second = self.label()?;
+            first = self.marked(&first, &second);
         }
         let name: String = match first.as_str() {
             "double" => {
@@ -2167,13 +2187,292 @@ impl<'a> Parser<'a> {
         if self.eat_kw("array") {
             dims += 1;
         }
-        if dims > 1 {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "multidimensional arrays are not implemented yet"));
-        }
-        if dims == 1 {
+        // (the number of dimensions says nothing about the type)
+        if dims > 0 {
             name.push_str("[]");
         }
         Ok(TypeName { name, typmod, scale, loc: at })
+    }
+
+    /// opt_drop_behavior: is it CASCADE?
+    fn drop_behavior(&mut self) -> bool {
+        let cascade = self.eat_kw("cascade");
+        if !cascade {
+            self.eat_kw("restrict");
+        }
+        cascade
+    }
+
+    /// any_name, of a type
+    fn any_type_name(&mut self) -> PgResult<TypeName> {
+        let loc = self.loc();
+        Ok(TypeName { name: self.qualified_name()?, typmod: None, scale: None, loc })
+    }
+
+    /// CREATE TYPE any_name ...
+    fn create_type(&mut self) -> PgResult<Statement> {
+        let name = self.qualified_name()?;
+        if self.eat_kw("as") {
+            if self.eat_kw("enum") {
+                self.expect(&Token::LParen)?;
+                let mut labels = Vec::new();
+                while self.peek() != &Token::RParen {
+                    labels.push(self.sconst()?);
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RParen)?;
+                return Ok(Statement::CreateType { name, def: TypeDef::Enum(labels) });
+            }
+            if self.is_kw("range") {
+                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "CREATE TYPE ... AS RANGE is not implemented yet"));
+            }
+            self.expect(&Token::LParen)?;
+            let mut attrs = Vec::new();
+            while self.peek() != &Token::RParen {
+                attrs.push(self.type_attr()?);
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+            return Ok(Statement::CreateType { name, def: TypeDef::Composite(attrs) });
+        }
+        if self.peek() == &Token::LParen {
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "CREATE TYPE with input and output functions is not implemented yet"));
+        }
+        Ok(Statement::CreateType { name, def: TypeDef::Shell })
+    }
+
+    /// TableFuncElement
+    fn type_attr(&mut self) -> PgResult<TypeAttr> {
+        let loc = self.loc();
+        let name = self.ident()?;
+        let ty = self.type_name()?;
+        let collation = self.eat_kw("collate");
+        if collation {
+            self.any_name()?;
+        }
+        Ok(TypeAttr { name, ty, collation, loc })
+    }
+
+    fn create_domain(&mut self) -> PgResult<Statement> {
+        let name = self.qualified_name()?;
+        self.eat_kw("as");
+        let ty = self.type_name()?;
+        let mut collation = false;
+        let mut constraints = Vec::new();
+        loop {
+            if self.eat_kw("collate") {
+                self.any_name()?;
+                collation = true;
+                continue;
+            }
+            let Some(c) = self.domain_constraint(false)? else { break };
+            constraints.push(c);
+        }
+        Ok(Statement::CreateType { name, def: TypeDef::Domain { ty, collation, constraints } })
+    }
+
+    /// ColConstraint of a domain, or DomainConstraint (`added`: of ALTER
+    /// DOMAIN ... ADD)
+    fn domain_constraint(&mut self, added: bool) -> PgResult<Option<DomainConstraint>> {
+        use DomainConstraintKind as K;
+        let loc = self.loc();
+        let name = if self.eat_kw("constraint") { Some(self.ident()?) } else { None };
+        let refused = |state, m: &str| K::Refused(state, m.to_string());
+        let kind = if self.eat_kw("check") {
+            let mut tc = TableConstraint { check: Some(self.paren_expr()?), ..Default::default() };
+            if added {
+                self.constraint_attrs(&mut tc, "CHECK constraints", false)?;
+            } else if self.is_kw("no") && self.is_kw_at(1, "inherit") {
+                self.next();
+                self.next();
+                tc.no_inherit = true;
+            }
+            K::Check { expr: tc.check.expect("just parsed"), not_valid: tc.not_valid, no_inherit: tc.no_inherit }
+        } else if self.is_kw("not") && self.is_kw_at(1, "null") {
+            self.next();
+            self.next();
+            let mut tc = TableConstraint::default();
+            if added {
+                self.constraint_attrs(&mut tc, "NOT NULL constraints", false)?;
+            } else if self.is_kw("no") && self.is_kw_at(1, "inherit") {
+                self.next();
+                self.next();
+                tc.no_inherit = true;
+            }
+            K::NotNull { no_inherit: tc.no_inherit }
+        } else if added {
+            return Err(self.syntax_error());
+        } else if self.eat_kw("null") {
+            K::Null
+        } else if self.eat_kw("default") {
+            K::Default(self.b_expr()?)
+        } else if self.eat_kw("unique") {
+            refused("42601", "unique constraints not possible for domains")
+        } else if self.eat_kw("primary") {
+            self.expect_kw("key")?;
+            refused("42601", "primary key constraints not possible for domains")
+        } else if self.eat_kw("references") {
+            self.references_tail()?;
+            refused("42601", "foreign key constraints not possible for domains")
+        } else if self.is_kw("generated") {
+            self.next();
+            if !self.eat_kw("always") {
+                self.expect_kw("by")?;
+                self.expect_kw("default")?;
+            }
+            self.expect_kw("as")?;
+            if self.eat_kw("identity") {
+                if self.eat(&Token::LParen) {
+                    while self.seq_opt_elem()?.is_some() {}
+                    self.expect(&Token::RParen)?;
+                }
+            } else {
+                self.paren_expr()?;
+                let _ = self.eat_kw("stored") || self.eat_kw("virtual");
+            }
+            refused("0A000", "specifying GENERATED not supported for domains")
+        } else if self.is_kw("deferrable") || self.is_kw("initially") || (self.is_kw("not") && self.is_kw_at(1, "deferrable")) {
+            if !self.eat_kw("deferrable") {
+                self.next();
+                self.next();
+            }
+            refused("0A000", "specifying constraint deferrability not supported for domains")
+        } else if self.is_kw("enforced") || (self.is_kw("not") && self.is_kw_at(1, "enforced")) {
+            if !self.eat_kw("enforced") {
+                self.next();
+                self.next();
+            }
+            refused("42P16", "specifying constraint enforceability not supported for domains")
+        } else if name.is_some() {
+            return Err(self.syntax_error());
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(DomainConstraint { name, kind, loc }))
+    }
+
+    /// AlterTypeStmt, AlterEnumStmt, AlterDomainStmt and their like
+    fn alter_type(&mut self, domain: bool) -> PgResult<Statement> {
+        use AlterTypeAction as A;
+        let name = self.any_type_name()?;
+        let done = |action| Ok(Statement::AlterType { domain, name, action });
+        if self.eat_kw("rename") {
+            if self.eat_kw("to") {
+                return done(A::Rename(self.ident()?));
+            }
+            if domain {
+                self.expect_kw("constraint")?;
+                let from = self.ident()?;
+                self.expect_kw("to")?;
+                return done(A::RenameConstraint { from, to: self.ident()? });
+            }
+            if self.eat_kw("value") {
+                let from = self.sconst()?;
+                self.expect_kw("to")?;
+                return done(A::RenameValue { from, to: self.sconst()? });
+            }
+            self.expect_kw("attribute")?;
+            let from = self.ident()?;
+            self.expect_kw("to")?;
+            let to = self.ident()?;
+            let cascade = self.drop_behavior();
+            return done(A::RenameAttribute { from, to, cascade });
+        }
+        if self.eat_kw("owner") {
+            self.expect_kw("to")?;
+            return done(A::Owner(self.ident()?));
+        }
+        if self.is_kw("set") && self.is_kw_at(1, "schema") {
+            self.next();
+            self.next();
+            return done(A::Schema(self.ident()?));
+        }
+        if domain {
+            let action = if self.eat_kw("set") {
+                if self.eat_kw("default") {
+                    A::SetDefault(Some(self.expr()?))
+                } else {
+                    self.expect_kw("not")?;
+                    self.expect_kw("null")?;
+                    A::SetNotNull(true)
+                }
+            } else if self.eat_kw("add") {
+                A::AddConstraint(self.domain_constraint(true)?.expect("one is there"))
+            } else if self.eat_kw("validate") {
+                self.expect_kw("constraint")?;
+                A::ValidateConstraint(self.ident()?)
+            } else {
+                self.expect_kw("drop")?;
+                if self.eat_kw("default") {
+                    A::SetDefault(None)
+                } else if self.eat_kw("not") {
+                    self.expect_kw("null")?;
+                    A::SetNotNull(false)
+                } else {
+                    self.expect_kw("constraint")?;
+                    let if_exists = self.eat_kw("if");
+                    if if_exists {
+                        self.expect_kw("exists")?;
+                    }
+                    A::DropConstraint { name: self.ident()?, if_exists, cascade: self.drop_behavior() }
+                }
+            };
+            return done(action);
+        }
+        if self.is_kw("add") && self.is_kw_at(1, "value") {
+            self.next();
+            self.next();
+            let if_not_exists = self.eat_kw("if");
+            if if_not_exists {
+                self.expect_kw("not")?;
+                self.expect_kw("exists")?;
+            }
+            let label = self.sconst()?;
+            let after = self.eat_kw("after");
+            let neighbor = if after || self.eat_kw("before") { Some(self.sconst()?) } else { None };
+            return done(A::AddValue { label, if_not_exists, neighbor, after });
+        }
+        if self.is_kw("set") && self.peek_at(1) == &Token::LParen {
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "ALTER TYPE ... SET (...) is not implemented yet"));
+        }
+        let mut cmds = Vec::new();
+        loop {
+            let cmd = if self.eat_kw("add") {
+                self.expect_kw("attribute")?;
+                AttrCmd::Add { attr: self.type_attr()?, cascade: self.drop_behavior() }
+            } else if self.eat_kw("drop") {
+                self.expect_kw("attribute")?;
+                let if_exists = self.eat_kw("if");
+                if if_exists {
+                    self.expect_kw("exists")?;
+                }
+                AttrCmd::Drop { name: self.ident()?, if_exists, cascade: self.drop_behavior() }
+            } else {
+                self.expect_kw("alter")?;
+                self.expect_kw("attribute")?;
+                let loc = self.loc();
+                let name = self.ident()?;
+                if self.eat_kw("set") {
+                    self.expect_kw("data")?;
+                }
+                self.expect_kw("type")?;
+                let ty = self.type_name()?;
+                let collation = self.eat_kw("collate");
+                if collation {
+                    self.any_name()?;
+                }
+                AttrCmd::Alter { attr: TypeAttr { name, ty, collation, loc }, cascade: self.drop_behavior() }
+            };
+            cmds.push(cmd);
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        done(A::Attributes(cmds))
     }
 
     fn routine_kind(&mut self) -> Option<RoutineKind> {
@@ -2236,7 +2535,7 @@ impl<'a> Parser<'a> {
 
     /// func_type without SETOF: a type, or column%TYPE
     fn func_type(&mut self) -> PgResult<TypeName> {
-        let loc = self.loc();
+        let (loc, start) = (self.loc(), self.i);
         if self.at_name() && self.peek_at(1) == &Token::Dot && !self.is_kw("pg_catalog") {
             let mut parts = vec![self.label()?];
             while self.eat(&Token::Dot) {
@@ -2248,10 +2547,10 @@ impl<'a> Parser<'a> {
                 let rel = if n > 2 { self.marked(&parts[n - 3], &parts[n - 2]) } else { parts[n - 2].clone() };
                 return Ok(TypeName { name: format!("{rel}.{}%TYPE", parts[n - 1]), typmod: None, scale: None, loc });
             }
-            if let [s, n] = parts.as_slice() {
-                return Ok(TypeName { name: self.marked(s, n), typmod: None, scale: None, loc });
+            if parts.len() > 2 {
+                return Err(crate::analyze::errpos(PgError::new(code::UNDEFINED_OBJECT, format!("type \"{}\" does not exist", parts.join("."))), loc.get()));
             }
-            return Err(crate::analyze::errpos(PgError::new(code::UNDEFINED_OBJECT, format!("type \"{}\" does not exist", parts.join("."))), loc.get()));
+            self.i = start;
         }
         self.type_name()
     }
@@ -2721,6 +3020,20 @@ impl<'a> Parser<'a> {
             }
             return Ok(Statement::DropFunction { kind, names, if_exists, cascade });
         }
+        if self.is_kw("type") || self.is_kw("domain") {
+            let domain = self.is_kw("domain");
+            self.next();
+            let if_exists = self.eat_kw("if");
+            if if_exists {
+                self.expect_kw("exists")?;
+            }
+            let mut names = vec![self.type_name()?];
+            while self.eat(&Token::Comma) {
+                names.push(self.type_name()?);
+            }
+            let cascade = self.drop_behavior();
+            return Ok(Statement::DropType { domain, names, if_exists, cascade });
+        }
         if self.eat_kw("trigger") {
             let if_exists = self.eat_kw("if");
             if if_exists {
@@ -2908,7 +3221,7 @@ impl<'a> Parser<'a> {
         let table_loc = self.loc();
         let table = self.qualified_name()?;
         let alias = if self.eat_kw("as") { Some(self.ident()?) } else { None };
-        let (columns, column_locs) = if self.peek() == &Token::LParen && !self.is_kw_at(1, "select") && !self.is_kw_at(1, "values") { self.insert_column_list()? } else { (vec![], vec![]) };
+        let (columns, column_locs, indirection) = if self.peek() == &Token::LParen && !self.is_kw_at(1, "select") && !self.is_kw_at(1, "values") { self.insert_column_list()? } else { (vec![], vec![], vec![]) };
         let overriding = self.overriding()?;
         let source = if self.eat_kw("default") {
             self.expect_kw("values")?;
@@ -2938,22 +3251,44 @@ impl<'a> Parser<'a> {
         };
         let on_conflict = if self.is_kw("on") { Some(Box::new(self.on_conflict(&table)?)) } else { None };
         let returning = self.returning()?;
-        Ok(Statement::Insert(InsertStmt { with: None, table, table_loc, alias, columns, column_locs, source, on_conflict, returning, overriding }))
+        Ok(Statement::Insert(InsertStmt { with: None, table, table_loc, alias, columns, column_locs, indirection, source, on_conflict, returning, overriding }))
     }
 
     /// '(' insert_column_list ')'
-    fn insert_column_list(&mut self) -> PgResult<(Vec<String>, Vec<Loc>)> {
-        let (mut columns, mut locs) = (Vec::new(), Vec::new());
+    #[allow(clippy::type_complexity)]
+    fn insert_column_list(&mut self) -> PgResult<(Vec<String>, Vec<Loc>, Vec<Vec<Expr>>)> {
+        let (mut columns, mut locs, mut behind) = (Vec::new(), Vec::new(), Vec::new());
         self.expect(&Token::LParen)?;
         loop {
             locs.push(self.loc());
             columns.push(self.ident()?);
+            behind.push(self.target_indirection()?);
             if !self.eat(&Token::Comma) {
                 break;
             }
         }
         self.expect(&Token::RParen)?;
-        Ok((columns, locs))
+        Ok((columns, locs, behind))
+    }
+
+    /// opt_indirection of a column that is assigned to
+    fn target_indirection(&mut self) -> PgResult<Vec<Expr>> {
+        // errors point at the target, which is one token before
+        let loc = self.loc_back(1);
+        let mut subs = Vec::new();
+        loop {
+            if self.eat(&Token::LBracket) {
+                subs.push(self.expr()?);
+                if self.is_op(":") {
+                    return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "array slices are not implemented yet"));
+                }
+                self.expect(&Token::RBracket)?;
+            } else if self.eat(&Token::Dot) {
+                subs.push(Expr::Field { expr: Box::new(Expr::Default), name: self.label()?, loc });
+            } else {
+                return Ok(subs);
+            }
+        }
     }
 
     /// [OVERRIDING override_kind VALUE]: SYSTEM (true) or USER
@@ -3067,6 +3402,7 @@ impl<'a> Parser<'a> {
                 loop {
                     target_locs.push(self.loc());
                     cols.push(self.ident()?);
+                    subscripts.push(self.target_indirection()?);
                     if !self.eat(&Token::Comma) {
                         break;
                     }
@@ -3102,7 +3438,6 @@ impl<'a> Parser<'a> {
                 }
                 for (c, e) in cols.into_iter().zip(vals) {
                     assignments.push((c, e));
-                    subscripts.push(vec![]);
                 }
                 if !self.eat(&Token::Comma) {
                     break;
@@ -3111,13 +3446,7 @@ impl<'a> Parser<'a> {
             }
             target_locs.push(self.loc());
             let col = self.ident()?;
-            let mut subs = Vec::new();
-            while self.peek() == &Token::LBracket {
-                self.next();
-                subs.push(self.expr()?);
-                self.expect(&Token::RBracket)?;
-            }
-            subscripts.push(subs);
+            subscripts.push(self.target_indirection()?);
             if !self.eat_op("=") {
                 return Err(self.syntax_error());
             }
@@ -3285,7 +3614,7 @@ impl<'a> Parser<'a> {
             MergeAction::Update(UpdateStmt { with: None, table, table_loc, alias: None, assignments, target_locs, subscripts, multi, from: vec![], where_clause: None, returning: Returning::default() })
         } else if !on_target && self.eat_kw("insert") {
             // merge_insert
-            let (columns, column_locs) = if self.peek() == &Token::LParen { self.insert_column_list()? } else { (vec![], vec![]) };
+            let (columns, column_locs, indirection) = if self.peek() == &Token::LParen { self.insert_column_list()? } else { (vec![], vec![], vec![]) };
             let overriding = self.overriding()?;
             let source = if columns.is_empty() && overriding.is_none() && self.eat_kw("default") {
                 self.expect_kw("values")?;
@@ -3294,7 +3623,7 @@ impl<'a> Parser<'a> {
                 self.expect_kw("values")?;
                 InsertSource::Values(vec![self.insert_row()?])
             };
-            MergeAction::Insert(InsertStmt { with: None, table, table_loc, alias: None, columns, column_locs, source, on_conflict: None, returning: Returning::default(), overriding })
+            MergeAction::Insert(InsertStmt { with: None, table, table_loc, alias: None, columns, column_locs, indirection, source, on_conflict: None, returning: Returning::default(), overriding })
         } else {
             return Err(self.syntax_error());
         };
@@ -4560,19 +4889,29 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Subscripts after a primary expression: a[1], f(x)[2]
+    /// opt_indirection after a primary expression: a[1], (f(x))[2], (r).f
     fn subscripts(&mut self, mut e: Expr) -> PgResult<Expr> {
-        while self.peek() == &Token::LBracket {
-            self.next();
-            let index = self.expr()?;
-            if self.is_op(":") {
-                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "array slices are not implemented yet"));
+        loop {
+            if self.eat(&Token::LBracket) {
+                let index = self.expr()?;
+                if self.is_op(":") {
+                    return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "array slices are not implemented yet"));
+                }
+                self.expect(&Token::RBracket)?;
+                e = Expr::Subscript { expr: Box::new(e), index: Box::new(index) };
+            } else if self.eat(&Token::Dot) {
+                let loc = self.loc();
+                let name = if self.eat_op("*") { "*".into() } else { self.label()? };
+                let last = name == "*";
+                e = Expr::Field { expr: Box::new(e), name, loc };
+                if last {
+                    return Ok(e);
+                }
+            } else {
+                return Ok(e);
             }
-            self.expect(&Token::RBracket)?;
-            e = Expr::Subscript { expr: Box::new(e), index: Box::new(index) };
             self.deeper(1)?;
         }
-        Ok(e)
     }
 
     fn unary(&mut self) -> PgResult<Expr> {

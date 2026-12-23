@@ -163,7 +163,7 @@ pub fn expr(e: BExpr, cat: &Catalog, s: &Settings) -> BExpr {
                 && s.index_scans
                 && let Some((q, keys)) = hashed_exists(&q)
             {
-                let info = RowInfo { desc: Default::default(), nullable: false };
+                let info = RowInfo { desc: Default::default(), nullable: false, typ: 0 };
                 return BExpr::SubLink { kind: SubLinkKind::HashExists, plan: q.into(), test: Some(Box::new(BExpr::Row(keys, info))), negated };
             }
             BExpr::SubLink { kind, plan: q.into(), test: test.map(r), negated }
@@ -188,6 +188,7 @@ pub fn expr(e: BExpr, cat: &Catalog, s: &Settings) -> BExpr {
             whens: whens.into_iter().map(|(a, b)| (expr(a, cat, s), expr(b, cat, s))).collect(),
             else_expr: else_expr.map(r),
         },
+        BExpr::Domain { expr: x, checks } => BExpr::Domain { expr: r(x), checks },
         BExpr::Cast { expr: x, from, to, explicit } => BExpr::Cast { expr: r(x), from, to, explicit },
         BExpr::Func { func, args, ty } => BExpr::Func { func, args: args.into_iter().map(|y| expr(y, cat, s)).collect(), ty },
         BExpr::Cat { func, args, ty } => BExpr::Cat { func, args: args.into_iter().map(|y| expr(y, cat, s)).collect(), ty },
@@ -201,6 +202,10 @@ pub fn expr(e: BExpr, cat: &Catalog, s: &Settings) -> BExpr {
             ops: ops.into_iter().map(|y| expr(y, cat, s)).collect(),
             or_equal,
         },
+        BExpr::Field { expr: x, index } => BExpr::Field { expr: r(x), index },
+        BExpr::FieldStore { expr: x, index, value, typ } => BExpr::FieldStore { expr: r(x), index, value: r(value), typ },
+        BExpr::ElementStore { expr: x, index, value, elem_oid } => BExpr::ElementStore { expr: r(x), index: r(index), value: r(value), elem_oid },
+        BExpr::RowIsNull { expr: x, not } => BExpr::RowIsNull { expr: r(x), not },
         BExpr::Subscript { expr: x, index } => BExpr::Subscript { expr: r(x), index: r(index) },
         BExpr::ScalarArrayOp { op, left, right, all } => BExpr::ScalarArrayOp { op, left: r(left), right: r(right), all },
         BExpr::Regex { expr: x, pattern, case_insensitive, negated } => BExpr::Regex { expr: r(x), pattern: r(pattern), case_insensitive, negated },
@@ -563,7 +568,7 @@ fn is_const(e: &BExpr) -> bool {
         BExpr::Const(_) | BExpr::Param(_) | BExpr::OuterColumn { .. } => true,
         BExpr::Column(_) | BExpr::SubLink { .. } => false,
         BExpr::Arith { left, right, .. } | BExpr::Concat(left, right) => is_const(left) && is_const(right),
-        BExpr::Neg { expr, .. } | BExpr::Cast { expr, .. } => is_const(expr),
+        BExpr::Neg { expr, .. } | BExpr::Domain { expr, .. } | BExpr::Cast { expr, .. } => is_const(expr),
         BExpr::Func { func, args, .. } => !volatile(*func) && args.iter().all(is_const),
         BExpr::UserFn { call, args } => call.func.volatile != 'v' && !call.func.retset && args.iter().all(is_const),
         BExpr::Case { whens, else_expr } => {
@@ -790,7 +795,7 @@ fn refs_only_left(e: &BExpr, left_width: usize) -> bool {
         BExpr::Column(i) => *i < left_width,
         BExpr::Const(_) | BExpr::Param(_) | BExpr::OuterColumn { .. } => true,
         BExpr::SubLink { .. } => false,
-        BExpr::Cast { expr, .. } | BExpr::Neg { expr, .. } => refs_only_left(expr, left_width),
+        BExpr::Cast { expr, .. } | BExpr::Domain { expr, .. } | BExpr::Neg { expr, .. } => refs_only_left(expr, left_width),
         BExpr::Arith { left, right, .. } | BExpr::Concat(left, right) => refs_only_left(left, left_width) && refs_only_left(right, left_width),
         BExpr::Func { func, args, .. } => !volatile(*func) && args.iter().all(|a| refs_only_left(a, left_width)),
         _ => false,

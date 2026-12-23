@@ -89,6 +89,7 @@ impl Database {
         if let Some((v, cat, procs)) = shared {
             if version == Some(v) {
                 names::enter(&cat, info);
+                crate::pgtype::enter(cat.types.clone());
                 crate::pgcat::set_user_procs(procs);
                 return Ok(cat);
             }
@@ -103,12 +104,48 @@ impl Database {
         Ok(cat)
     }
 
+    /// The labels that this transaction gave to enums that were there before
+    /// it: they cannot be used until it commits (EnumUncommitted())
+    fn mark_new_labels(&self, txn: &Txn, types: &mut crate::pgtype::Types) -> PgResult<()> {
+        if self.storage.version(txn, CATALOG_TREE).is_some() || !types.has_enums() {
+            return Ok(());
+        }
+        for r in self.storage.scan_others(CATALOG_TREE)? {
+            if let [_, Datum::Int8(oid), Datum::Text(text), Datum::Text(kind), ..] = r.as_slice()
+                && kind == "type"
+            {
+                types.mark_new(*oid as u32, text);
+            }
+        }
+        Ok(())
+    }
+
     fn read_catalog(&self, txn: &Txn, info: &SessionInfo) -> PgResult<(Catalog, Arc<Vec<crate::pgcat::UserProc>>)> {
         let rows = self.storage.scan(txn, CATALOG_TREE)?;
         let mut cat = Catalog::new();
         let mut cache = self.table_cache.lock().unwrap_or_else(|e| e.into_inner());
         let mut index_rows = Vec::new();
         let mut triggers: Vec<crate::trigger::Trigger> = Vec::new();
+        // types before what is defined with them. (An older version's
+        // functions name the row types of relations by the relations' names)
+        let of_kind = |r: &Row, what: &[&str]| match r.as_slice() {
+            [Datum::Text(name), Datum::Int8(oid), Datum::Text(text), Datum::Text(kind), ..] if what.contains(&kind.as_str()) => Some((name.clone(), *oid as u32, text.clone())),
+            _ => None,
+        };
+        let own: Vec<_> = rows.iter().filter_map(|(_, r)| of_kind(r, &["type"])).collect();
+        let relations: Vec<_> = rows.iter().filter_map(|(_, r)| of_kind(r, &["table", "view"])).collect();
+        let own: Vec<(u32, &str)> = own.iter().map(|(_, oid, text)| (*oid, text.as_str())).collect();
+        let mut report = |oid: u32, e: &PgError| {
+            if self.reported_broken.lock().unwrap_or_else(|e| e.into_inner()).insert(oid) {
+                eprintln!("catalog: the definition of a type (oid {oid}) cannot be read: {}", e.message);
+            }
+        };
+        let mut types = crate::pgtype::load(&own, &mut report);
+        self.mark_new_labels(txn, &mut types)?;
+        for (name, oid, _) in &relations {
+            types.add(crate::pgtype::of_relation(*oid, name, vec![]));
+        }
+        crate::pgtype::enter(Arc::new(types.clone()));
         // functions first: other definitions call them
         for (_, r) in &rows {
             let (Some(Datum::Int8(oid)), Some(Datum::Text(sql)), Some(Datum::Text(kind))) = (r.get(1), r.get(2), r.get(3)) else { continue };
@@ -156,7 +193,7 @@ impl Database {
                 _ => "table".to_string(),
             };
             let oid = *oid as u32;
-            if kind == "function" {
+            if kind == "function" || kind == "type" {
                 continue;
             }
             if kind == "view" {
@@ -259,6 +296,14 @@ impl Database {
             t.indexes.push(Index { name: names::bare(&name).to_string(), oid, columns, unique: ci.unique, constraint: kind == "constraint" });
         }
         cat.add_owned_sequences();
+        for t in cat.tables.values() {
+            types.add(crate::pgtype::of_relation(t.oid, &t.name, t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect()));
+        }
+        for v in cat.views.values() {
+            types.add(crate::pgtype::of_relation(v.oid, &v.name, v.columns.clone()));
+        }
+        cat.types = Arc::new(types);
+        crate::pgtype::enter(cat.types.clone());
         triggers.sort_by(|a, b| (a.rel, &a.def.name).cmp(&(b.rel, &b.def.name)));
         for list in triggers.chunk_by(|a, b| a.rel == b.rel) {
             if list.iter().any(|t| t.def.timing == crate::ast::TriggerTiming::InsteadOf)
@@ -641,6 +686,7 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
             Statement::CreateTable(CreateTableStmt { name, .. }) | Statement::CreateTableAs { name, .. } | Statement::CreateSequence { name, .. } => Some(name),
             Statement::CreateView(c) => Some(&c.name),
             Statement::CreateFunction(c) => Some(&c.name),
+            Statement::CreateType { name, .. } => Some(name),
             _ => None,
         };
         if new.is_some_and(|n| names::in_temp(n) && !cat.schemas.contains_key(names::schema_of(n))) {
@@ -649,7 +695,34 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
         if let Some(s) = new.and_then(|n| cat.schemas.get(names::explicit(n)?)) {
             storage.mark_ddl_use(txn, s.oid)?;
         }
+        // the row type of a relation has its name
+        if let Statement::CreateTable(CreateTableStmt { name, .. }) | Statement::CreateTableAs { name, .. } = stmt
+            && !cat.relation_exists(name)
+        {
+            crate::typecmds::check_relation(storage, txn, cat, name)?;
+        }
+        if let Statement::CreateView(v) = stmt
+            && !cat.relation_exists(&v.name)
+        {
+            crate::typecmds::check_relation(storage, txn, cat, &v.name)?;
+        }
+        // so has anything that uses the row type to go with it
+        if let Statement::DropTable { names, cascade, .. } | Statement::DropView { names, cascade, .. } = stmt
+            && crate::schema::row_types_used(cat, info, names)
+        {
+            let view = matches!(stmt, Statement::DropView { .. });
+            let mut r = ExecResult::command(if view { "DROP VIEW" } else { "DROP TABLE" });
+            let roots = names.iter().map(|n| if view { crate::schema::Object::View(n.clone()) } else { crate::schema::Object::Table(n.clone()) }).collect::<Vec<_>>();
+            crate::schema::drop_objects(db, txn, cat, info, &roots, *cascade, ri, &mut r.notices)?;
+            return Ok(r);
+        }
         match stmt {
+            Statement::CreateType { name, def } => crate::typecmds::create(db, txn, cat, info, name, def),
+            Statement::AlterType { domain, name, action } => crate::typecmds::alter(db, txn, cat, info, *domain, name, action, ri),
+            Statement::DropType { domain, names, if_exists, cascade } => crate::typecmds::drop(db, txn, cat, info, *domain, names, *if_exists, *cascade, ri),
+            Statement::Comment { on: crate::ast::CommentOn::Type(t), text } => crate::typecmds::comment(storage, txn, cat, t, None, false, text.clone().filter(|t| !t.is_empty())),
+            Statement::Comment { on: crate::ast::CommentOn::Domain(t), text } => crate::typecmds::comment(storage, txn, cat, t, None, true, text.clone().filter(|t| !t.is_empty())),
+            Statement::Comment { on: crate::ast::CommentOn::DomainConstraint(n, t), text } => crate::typecmds::comment(storage, txn, cat, t, Some(n), true, text.clone().filter(|t| !t.is_empty())),
             Statement::CreateSchema { .. } => crate::schema::create(db, txn, cat, info, stmt, ri),
             Statement::DropSchema { names, if_exists, cascade } => crate::schema::drop(db, txn, cat, info, names, *if_exists, *cascade, ri),
             Statement::AlterSchema { name, rename, owner } => crate::schema::alter(storage, txn, cat, info, name, rename.as_deref(), owner.as_deref()),
@@ -680,7 +753,7 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
                         DataType::Unknown => "text".to_string(),
                         t @ (DataType::Void | DataType::Record) => return pg_err!("42P16", "column \"{cname}\" has pseudo-type {}", t.name()),
                         DataType::Char(0) => "bpchar".to_string(),
-                        t => t.name(),
+                        t => t.stored(),
                     };
                     defs.push((cname, ty));
                 }
@@ -697,7 +770,7 @@ pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInf
                 let cat2 = db.catalog(txn, info)?;
                 let mut query = query.clone();
                 let with = query.with.take();
-                let ins = InsertStmt { table: name.clone(), with, table_loc: crate::ast::Loc::NONE, alias: None, on_conflict: None, columns: vec![], column_locs: vec![], source: InsertSource::Select(query), returning: Default::default(), overriding: None };
+                let ins = InsertStmt { table: name.clone(), with, table_loc: crate::ast::Loc::NONE, alias: None, on_conflict: None, columns: vec![], column_locs: vec![], indirection: vec![], source: InsertSource::Select(query), returning: Default::default(), overriding: None };
                 let r = Part { cat: &cat2, ..part }.run_statement(txn, &Statement::Insert(ins), ri)?;
                 let n = r.tag.rsplit(' ').next().unwrap_or("0").to_string();
                 Ok(ExecResult::command(&format!("SELECT {n}")))
@@ -938,6 +1011,9 @@ pub(crate) fn defines(stmt: &Statement) -> bool {
             | Statement::CreateSequence { .. }
             | Statement::AlterSequence { .. }
             | Statement::DropSequence { .. }
+            | Statement::CreateType { .. }
+            | Statement::AlterType { .. }
+            | Statement::DropType { .. }
             | Statement::AlterTable(_)
             | Statement::AlterIndexRename { .. }
             | Statement::DropIndex { .. }
@@ -1065,6 +1141,10 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
         Statement::CreateSequence { .. } => "CREATE SEQUENCE",
         Statement::AlterSequence { .. } => "ALTER SEQUENCE",
         Statement::DropSequence { .. } => "DROP SEQUENCE",
+        Statement::CreateType { def: crate::ast::TypeDef::Domain { .. }, .. } => "CREATE DOMAIN",
+        Statement::CreateType { .. } => "CREATE TYPE",
+        Statement::AlterType { domain, .. } => if *domain { "ALTER DOMAIN" } else { "ALTER TYPE" },
+        Statement::DropType { domain, .. } => if *domain { "DROP DOMAIN" } else { "DROP TYPE" },
         Statement::Comment { .. } => "COMMENT",
         Statement::CreateView(_) => "CREATE VIEW",
         Statement::DropView { .. } => "DROP VIEW",
@@ -1648,6 +1728,9 @@ impl Session {
 
     /// Describe a statement: parameter types and result columns.
     pub fn describe(&mut self, stmt: &Statement, hints: &[Option<DataType>]) -> PgResult<(Vec<DataType>, Option<Vec<OutputColumn>>)> {
+        // the client gave the oid alone
+        let hints: Vec<Option<DataType>> = hints.iter().map(|h| if let Some(DataType::Enum(o)) = h { self.parameter_type(*o) } else { h.clone() }).collect();
+        let hints = &hints[..];
         crate::stack::set_stack_base();
         self.interrupt.enter();
         let _memory = crate::memory::begin_statement();
@@ -1687,6 +1770,11 @@ impl Session {
                 Statement::Show { name } => Some(vec![OutputColumn { name: name.clone(), ty: DataType::Text, table_oid: None, attnum: None }]),
                 _ => None,
             };
+            // SendRowDescriptionMessage(): a domain is its base type
+            let cols = cols.map(|mut c| {
+                c.iter_mut().filter(|c| matches!(c.ty, DataType::Domain(_))).for_each(|c| c.ty = crate::pgtype::base_type(&c.ty));
+                c
+            });
             Ok((b.param_types(), cols))
         })
     }
@@ -1735,7 +1823,27 @@ impl Session {
         self.interrupt.enter();
         let _memory = crate::memory::begin_statement();
         let _timer = self.interrupt.time_out_after(self.millis("statement_timeout"));
-        let r = self.execute_stmt_guts(stmt, params, param_types);
+        // values of users' types come as text: only the catalog knows them
+        let of_user = |(p, t): (&Datum, &Option<DataType>)| matches!((p, t), (Datum::Text(_), Some(t)) if crate::pgtype::is_users(t));
+        let mut r = if params.iter().zip(param_types).any(of_user) {
+            let (given, types) = (params.to_vec(), param_types.to_vec());
+            self.with_read_txn(move |db, txn, info| {
+                let cat = db.catalog(txn, info)?;
+                given.into_iter().zip(&types).map(|(p, t)| if of_user((&p, t)) { crate::typecmds::input(&cat, info, &p.to_text().unwrap_or_default(), t.as_ref().expect("just seen")) } else { Ok(p) }).collect::<PgResult<Vec<_>>>()
+            })
+            .and_then(|given| self.execute_stmt_guts(stmt, &given, param_types))
+        } else {
+            self.execute_stmt_guts(stmt, params, param_types)
+        };
+        if let Ok(ExecResult { columns: Some(cols), rows, .. }) = &mut r {
+            for (i, c) in cols.iter().enumerate() {
+                if crate::pgtype::unsettled_type(&c.ty) {
+                    rows.iter_mut().filter_map(|r| r.get_mut(i)).for_each(crate::pgtype::settle);
+                }
+            }
+            // SendRowDescriptionMessage(): a domain is its base type
+            cols.iter_mut().filter(|c| matches!(c.ty, DataType::Domain(_))).for_each(|c| c.ty = crate::pgtype::base_type(&c.ty));
+        }
         let set = std::mem::take(&mut *self.info.set_config.lock().unwrap_or_else(|e| e.into_inner()));
         if r.is_ok() {
             let outside = self.txn.is_none();
@@ -1751,6 +1859,16 @@ impl Session {
             }
         }
         r
+    }
+
+    /// The type of an oid that a client gives a parameter
+    pub fn parameter_type(&mut self, oid: u32) -> Option<DataType> {
+        self.with_read_txn(|db, txn, info| {
+            db.catalog(txn, info)?;
+            Ok(crate::pgtype::data_type(oid))
+        })
+        .ok()
+        .flatten()
     }
 
     /// A setting in milliseconds
@@ -1817,7 +1935,13 @@ impl Session {
                 }
                 let mut hints = Vec::new();
                 for t in types {
-                    hints.push(Some(t.resolve()?));
+                    let mut t = t.clone();
+                    self.with_read_txn(|db, txn, info| {
+                        let cat = db.catalog(txn, info)?;
+                        crate::resolve::type_name(&cat, &names::enter(&cat, info), &mut t);
+                        hints.push(Some(t.resolve()?));
+                        Ok(())
+                    })?;
                 }
                 let (ptypes, _) = self.describe(inner, &hints)?;
                 self.prepared.insert(name.clone(), ((**inner).clone(), ptypes));
@@ -3264,6 +3388,8 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
         Statement::Select(s) => plan_select(b, s)?,
         Statement::Insert(i) => {
             let rel = open(&i.table, i.table_loc)?;
+            let i = &*expand_values(b, i)?;
+            let i = &*assemble_targets(&rel, i)?;
             let targets = insert_targets(&rel, i)?;
             let mut items = insert_items(&targets, &i.source, targets.len());
             let given = items.len();
@@ -3392,6 +3518,93 @@ pub(crate) fn too_many_expressions(first: &Expr) -> PgError {
     crate::analyze::errpos(PgError::new(code::SYNTAX_ERROR, "INSERT has more expressions than target columns"), first.location())
 }
 
+/// INSERT ... VALUES (row.*)
+pub(crate) fn expand_values<'s>(b: &mut Binder, i: &'s InsertStmt) -> PgResult<std::borrow::Cow<'s, InsertStmt>> {
+    use std::borrow::Cow;
+    let InsertSource::Values(rows) = &i.source else { return Ok(Cow::Borrowed(i)) };
+    if !rows.iter().flatten().any(crate::analyze::is_star) {
+        return Ok(Cow::Borrowed(i));
+    }
+    b.push_empty_scope("VALUES");
+    let rows = rows.iter().map(|r| b.expand_stars(r)).collect::<PgResult<Vec<_>>>();
+    b.pop_scope();
+    Ok(Cow::Owned(InsertStmt { source: InsertSource::Values(rows?), ..i.clone() }))
+}
+
+/// An INSERT whose columns have fields or subscripts behind their names,
+/// with one value for each column (rewriteTargetListIU())
+pub(crate) fn assemble_targets<'s>(t: &TargetRel, i: &'s InsertStmt) -> PgResult<std::borrow::Cow<'s, InsertStmt>> {
+    use std::borrow::Cow;
+    if i.indirection.iter().all(Vec::is_empty) {
+        return Ok(Cow::Borrowed(i));
+    }
+    let mut new = i.clone();
+    (new.columns, new.column_locs, new.indirection) = (vec![], vec![], vec![]);
+    // of each column: which values it takes
+    let mut parts: Vec<Vec<usize>> = Vec::new();
+    for (k, c) in i.columns.iter().enumerate() {
+        match new.columns.iter().position(|x| x == c) {
+            Some(at) if !i.indirection[k].is_empty() && !i.indirection[parts[at][0]].is_empty() => parts[at].push(k),
+            _ => {
+                new.columns.push(c.clone());
+                new.column_locs.push(i.column_locs[k]);
+                parts.push(vec![k]);
+            }
+        }
+    }
+    let assemble = |vals: Vec<Expr>| -> PgResult<Vec<Expr>> {
+        let mut out = Vec::new();
+        for (c, ks) in new.columns.iter().zip(&parts) {
+            if i.indirection[ks[0]].is_empty() {
+                out.extend(vals.get(ks[0]).cloned());
+                continue;
+            }
+            let Some(ci) = t.column_index(c) else { continue };
+            let ty = crate::parser::parse_type_name(&t.column(ci).1.stored())?;
+            let mut list = Vec::new();
+            for k in ks {
+                let Some(v) = vals.get(*k) else { continue };
+                if *v == Expr::Default {
+                    return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot set {} to DEFAULT", if matches!(i.indirection[*k][0], Expr::Field { .. }) { "a subfield" } else { "an array element" });
+                }
+                list.push((i.indirection[*k].clone(), v.clone()));
+            }
+            out.push(Expr::Assembled { ty, column: c.clone(), parts: list });
+        }
+        Ok(out)
+    };
+    let count = |n: usize, first: Option<&Expr>| {
+        if n > i.columns.len() {
+            return Err(crate::analyze::errpos(PgError::new(code::SYNTAX_ERROR, "INSERT has more expressions than target columns"), first.and_then(Expr::location)));
+        }
+        if n < i.columns.len() {
+            return Err(crate::analyze::errpos(PgError::new(code::SYNTAX_ERROR, "INSERT has more target columns than expressions"), i.column_locs[n].get()));
+        }
+        Ok(())
+    };
+    new.source = match &i.source {
+        InsertSource::DefaultValues => InsertSource::DefaultValues,
+        InsertSource::Values(rows) => {
+            let mut out = Vec::new();
+            for r in rows {
+                count(r.len(), r.get(i.columns.len()))?;
+                out.push(assemble(r.clone())?);
+            }
+            InsertSource::Values(out)
+        }
+        InsertSource::Select(q) => {
+            let names: Vec<String> = (1..=i.columns.len()).map(|n| format!("column{n}")).collect();
+            let vals = names.iter().map(|n| Expr::ColumnRef(vec![n.clone()], crate::ast::Loc::NONE)).collect();
+            InsertSource::Select(Box::new(SelectStmt {
+                targets: assemble(vals)?.into_iter().map(|expr| crate::ast::SelectItem::Expr { expr, alias: None }).collect(),
+                from: vec![FromItem::Subquery { query: q.clone(), alias: "source".into(), col_aliases: names }],
+                ..Default::default()
+            }))
+        }
+    };
+    Ok(Cow::Owned(new))
+}
+
 pub(crate) fn insert_targets(t: &TargetRel, stmt: &InsertStmt) -> PgResult<Vec<usize>> {
     let cols = &stmt.columns;
     if cols.is_empty() {
@@ -3415,7 +3628,14 @@ pub(crate) fn eval_default(src: &dyn RowSource, cat: &Catalog, t: &Table, ci: us
     if col.serial || col.identity.is_some() {
         return crate::sequence::column_nextval(info, t, ci);
     }
-    let Some(d) = &col.default else { return Ok(Datum::Null) };
+    let of_type = if col.default.is_none() { crate::domains::type_default(&col.ty) } else { None };
+    let null = Expr::Literal(crate::ast::Literal::Null, crate::ast::Loc::NONE);
+    let d = match (&col.default, &of_type) {
+        (Some(d), _) | (None, Some(d)) => d,
+        // NULL has to pass the constraints of a domain
+        _ if matches!(col.ty, DataType::Domain(_)) => &null,
+        _ => return Ok(Datum::Null),
+    };
     let mut b = Binder::plain(cat, info);
     b.push_empty_scope("DEFAULT expressions");
     // the default's locations refer to the CREATE TABLE text
@@ -3590,6 +3810,22 @@ fn remove_index_entries(storage: &Storage, txn: &Txn, t: &Table, key: &[Datum], 
     Ok(())
 }
 
+/// Every row of a table, changed; its keys and indexes follow
+pub(crate) fn change_rows(storage: &Storage, txn: &Txn, _cat: &Catalog, _info: &SessionInfo, t: &Table, f: &dyn Fn(&mut Row)) -> PgResult<()> {
+    let rows = storage.scan(txn, t.oid)?;
+    for (key, row) in &rows {
+        remove_index_entries(storage, txn, t, key, row, None)?;
+        storage.write(txn, t.oid, key.clone(), WriteMode::Move, None)?;
+    }
+    for (_, mut row) in rows {
+        f(&mut row);
+        let key = tree_key(storage, t, &row);
+        storage.write(txn, t.oid, key.clone(), WriteMode::Insert, Some(row.clone()))?;
+        add_index_entries(storage, txn, t, &key, &row, None)?;
+    }
+    Ok(())
+}
+
 /// ChooseRelationName(): "<table>_<col>_..._idx", numbered if taken.
 fn choose_index_name(cat: &Catalog, table: &str, cols: &[String]) -> String {
     let base = format!("{}_{}_idx", names::bare(table), cols.join("_"));
@@ -3747,6 +3983,9 @@ fn lookup<'c>(cat: &'c Catalog, name: &str) -> PgResult<&'c Table> {
 fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &InsertStmt, params: &[Datum], param_types: &[Option<DataType>], ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
     // setTargetTable(): at the relation
     let rel = TargetRel::open(cat, &i.table).map_err(|e| crate::analyze::errpos(e, i.table_loc.get()))?;
+    let stars = matches!(&i.source, InsertSource::Values(rows) if rows.iter().flatten().any(crate::analyze::is_star));
+    let i = &*if stars { expand_values(&mut dml_binder(cat, info, param_types, &i.with)?, i)? } else { std::borrow::Cow::Borrowed(i) };
+    let i = &*assemble_targets(&rel, i)?;
     let targets = insert_targets(&rel, i)?;
     let query = match &i.source {
         InsertSource::Select(s) => {
@@ -4698,7 +4937,7 @@ pub(crate) fn table_sql(t: &Table) -> String {
                 _ => "serial".to_string(),
             }
         } else {
-            c.ty.name()
+            c.ty.stored()
         };
         let mut s = format!("{} {}", quote_ident(&c.name), ty);
         if let Some(sq) = &c.seq {
@@ -4926,6 +5165,7 @@ fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
                     return pg_err!(code::DUPLICATE_COLUMN, "column \"{}\" of relation \"{}\" already exists", col.name, t.name);
                 }
                 let ty = col.type_name.resolve()?;
+                crate::typecmds::check_member(&ty, crate::pgtype::row_type(old.oid))?;
                 if let Some(d) = &col.default {
                     check_default(cat, info, d, &col.name, &ty)?;
                 }
@@ -5147,6 +5387,7 @@ fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
                         .with_detail(format!("{} depends on column \"{column}\".", crate::trigger::describe(cat, g))));
                 }
                 let to = type_name.resolve()?;
+                crate::typecmds::check_member(&to, crate::pgtype::row_type(old.oid))?;
                 let from = t.columns[i].ty.clone();
                 let e = match (&src[i], using) {
                     (ColSrc::Old(j), Some(u)) => {
@@ -5304,8 +5545,19 @@ fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
     }
 
     if retype {
+        // the constraints as pg_get_constraintdef() has them, with the
+        // types that they had (ATPostAlterTypeParse())
+        names::enter(cat, info);
+        for c in t.checks.iter_mut() {
+            if old.checks.iter().any(|o| o.name == c.name)
+                && let Ok(mut e) = crate::parser::parse_expr(&crate::syscat::check_expr_sql(old, &c.expr, false))
+            {
+                crate::resolve::kept(cat, info, |w| w.expr(&mut e));
+                c.expr = e;
+            }
+        }
         for c in &t.checks {
-            crate::ri::validate_check(cat, info, &t, &c.expr)?;
+            crate::ri::validate_check(cat, info, &t, &c.expr).map_err(|e| PgError { position: None, ..e })?;
             if c.enforced && !verify_checks.contains(&c.name) {
                 verify_checks.push(c.name.clone());
             }
@@ -5313,6 +5565,18 @@ fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
         for k in 0..t.fkeys.len() {
             resolve_fkey(cat, &t, k)?;
         }
+    }
+
+    // rows of this table that are values elsewhere
+    let row_type = crate::pgtype::row_type(old.oid);
+    let filled = |c: &Column| c.default.as_ref().is_some_and(|d| !matches!(d, Expr::Literal(crate::ast::Literal::Null, _))) || c.serial || c.identity.is_some() || crate::domains::type_default(&c.ty).is_some();
+    if src.iter().zip(&t.columns).any(|(s, c)| matches!(s, ColSrc::Expr(_)) || (matches!(s, ColSrc::Default) && filled(c))) {
+        crate::typecmds::used_by_column(cat, row_type, &format!("cannot alter table \"{}\" because ", names::bare(&old.name)), "uses its row type")?;
+    }
+    let shape: Vec<Option<usize>> = src.iter().map(|s| if let ColSrc::Old(i) = s { Some(*i) } else { None }).collect();
+    let same = shape.len() == old.columns.len() && shape.iter().enumerate().all(|(i, f)| *f == Some(i));
+    if !same && !src.iter().any(|s| matches!(s, ColSrc::Expr(_))) {
+        crate::typecmds::reshape(storage, txn, cat, info, row_type, &shape)?;
     }
 
     // new serial and identity columns' sequences
@@ -5466,6 +5730,12 @@ fn comment_on(storage: &Storage, txn: &Txn, cat: &Catalog, on: &crate::ast::Comm
             None => Err(cat.missing(n)),
         }
     };
+    if let O::Column(n, c) = on
+        && !cat.relation_exists(n)
+        && let Some(ty) = cat.types.named(n).or_else(|| crate::pgtype::find(&cat.types, &names::path(), n)).and_then(|o| cat.types.get(o)).filter(|t| t.own())
+    {
+        return crate::typecmds::comment_attribute(storage, txn, ty, c, text);
+    }
     // a view's comments
     let view_target = match on {
         O::View(n) => match cat.views.get(n) {
@@ -5496,6 +5766,7 @@ fn comment_on(storage: &Storage, txn: &Txn, cat: &Catalog, on: &crate::ast::Comm
         return Ok(ExecResult::command("COMMENT"));
     }
     let (t, target) = match on {
+        O::Type(_) | O::Domain(_) | O::DomainConstraint(..) => unreachable!("typecmds.rs does these"),
         O::View(_) | O::Function(..) | O::Trigger(..) => unreachable!(),
         O::Table(n) => (table(n)?, T::Table),
         O::Column(n, c) => {
@@ -5725,10 +5996,13 @@ pub(crate) fn describe_statement(b: &mut Binder, stmt: &Statement) -> PgResult<O
     Ok(match stmt {
         Statement::Select(s) => Some(b.bind_select(s)?.columns),
         Statement::Insert(i) => describe_dml(b, &i.table, i.table_loc, i.alias.as_deref(), &i.returning, |b| {
-            if let InsertSource::Values(rows) = &i.source {
+            if let InsertSource::Values(_) = &i.source {
                 let t = TargetRel::open(b.catalog, &i.table)?;
+                let i = &*expand_values(b, i)?;
                 b.push_empty_scope("VALUES");
+                let i = &*assemble_targets(&t, i)?;
                 let targets = insert_targets(&t, i)?;
+                let InsertSource::Values(rows) = &i.source else { unreachable!() };
                 for row in rows {
                     for (e, &ci) in row.iter().zip(&targets) {
                         if !matches!(e, Expr::Default) {

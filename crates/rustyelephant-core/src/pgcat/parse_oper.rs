@@ -36,10 +36,9 @@ fn binary_oper_exact(opname: &str, mut arg1: u32, mut arg2: u32) -> u32 {
     if result != 0 {
         return result;
     }
-    // (with was_unknown, C retries with the other operand's base type; with
-    // no domains that is the same type)
-    let _ = was_unknown;
-    0
+    // arg1 and arg2 are the same here, need only look at arg1
+    let base = crate::pgtype::base_oid(arg1);
+    if was_unknown && base != arg1 { opername_get_oprid(opname, base, base) } else { 0 }
 }
 
 /// oper_select_candidate(): given the input argtypes and the candidates

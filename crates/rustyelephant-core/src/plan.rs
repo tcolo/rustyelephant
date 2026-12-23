@@ -230,12 +230,22 @@ pub enum BExpr {
     Like { expr: Box<BExpr>, pattern: Box<BExpr>, case_insensitive: bool, negated: bool },
     Case { whens: Vec<(BExpr, BExpr)>, else_expr: Option<Box<BExpr>> },
     Cast { expr: Box<BExpr>, from: DataType, to: DataType, explicit: bool },
+    /// CoerceToDomain: the value passes the constraints
+    Domain { expr: Box<BExpr>, checks: crate::domains::Checks },
     Func { func: ScalarFunc, args: Vec<BExpr>, ty: DataType },
     SubLink { kind: SubLinkKind, plan: std::sync::Arc<Query>, test: Option<Box<BExpr>>, negated: bool },
     /// ARRAY[a, b, ...]
     ArrayCons { items: Vec<BExpr>, elem: DataType },
     /// array[index]
     Subscript { expr: Box<BExpr>, index: Box<BExpr> },
+    /// a field of a row
+    Field { expr: Box<BExpr>, index: usize },
+    /// the row with other values in some fields
+    FieldStore { expr: Box<BExpr>, index: usize, value: Box<BExpr>, typ: u32 },
+    /// the array with another value at an index
+    ElementStore { expr: Box<BExpr>, index: Box<BExpr>, value: Box<BExpr>, elem_oid: u32 },
+    /// row IS NULL: every field is; row IS NOT NULL: no field is
+    RowIsNull { expr: Box<BExpr>, not: bool },
     /// left op ANY/ALL (array)
     ScalarArrayOp { op: CmpOp, left: Box<BExpr>, right: Box<BExpr>, all: bool },
     /// POSIX regular expression match: ~ ~* !~ !~*
@@ -271,6 +281,8 @@ pub struct RowInfo {
     /// the whole row of a relation on the nullable side of an outer join:
     /// NULL when the join found no row (every column is NULL)
     pub nullable: bool,
+    /// the composite type it is of (0: a record)
+    pub typ: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -444,6 +456,7 @@ impl BExpr {
                 whens: whens.iter().map(|(a, b)| (a.transform(f), b.transform(f))).collect(),
                 else_expr: else_expr.as_ref().map(|x| Box::new(x.transform(f))),
             },
+            BExpr::Domain { expr, checks } => BExpr::Domain { expr: t(expr), checks: checks.clone() },
             BExpr::Cast { expr, from, to, explicit } => BExpr::Cast { expr: t(expr), from: from.clone(), to: to.clone(), explicit: *explicit },
             BExpr::Context { expr, context } => BExpr::Context { expr: t(expr), context: context.clone() },
             BExpr::Func { func, args, ty } => BExpr::Func { func: *func, args: args.iter().map(|x| x.transform(f)).collect(), ty: ty.clone() },
@@ -458,6 +471,10 @@ impl BExpr {
                 ops: ops.iter().map(|x| x.transform(f)).collect(),
                 or_equal: *or_equal,
             },
+            BExpr::Field { expr, index } => BExpr::Field { expr: t(expr), index: *index },
+            BExpr::FieldStore { expr, index, value, typ } => BExpr::FieldStore { expr: t(expr), index: *index, value: t(value), typ: *typ },
+            BExpr::ElementStore { expr, index, value, elem_oid } => BExpr::ElementStore { expr: t(expr), index: t(index), value: t(value), elem_oid: *elem_oid },
+            BExpr::RowIsNull { expr, not } => BExpr::RowIsNull { expr: t(expr), not: *not },
             BExpr::Subscript { expr, index } => BExpr::Subscript { expr: t(expr), index: t(index) },
             BExpr::ScalarArrayOp { op, left, right, all } => BExpr::ScalarArrayOp { op: *op, left: t(left), right: t(right), all: *all },
             BExpr::Regex { expr, pattern, case_insensitive, negated } => {

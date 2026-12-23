@@ -7,6 +7,7 @@
 pub mod adt;
 pub mod analyze;
 pub mod datetime;
+pub mod domains;
 pub mod datetime_ops;
 pub mod ast;
 pub mod catalog;
@@ -40,6 +41,8 @@ pub mod storage;
 pub mod syscat;
 pub mod trigger;
 pub mod pgcat;
+pub mod pgtype;
+pub mod typecmds;
 pub mod plan;
 pub mod plpgsql;
 pub mod reloptions;

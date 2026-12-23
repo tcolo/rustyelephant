@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use crate::error::{PgError, PgResult, code};
 use crate::numeric::Numeric;
+use crate::exec::ExecCtx;
 use crate::types::{ArrayVal, DataType, Datum, RecordVal};
 
 // ----------------------------------------------------------------------
@@ -762,6 +763,7 @@ enum Cat<'a> {
 
 /// json_categorize_type(): arrays and records describe themselves
 fn categorize<'a>(d: &'a Datum, ty: &DataType) -> Cat<'a> {
+    let ty = &crate::pgtype::base_type(ty);
     match (d, ty) {
         (Datum::Array(a), _) => Cat::Array(a),
         (Datum::Record(r), _) => Cat::Composite(r),
@@ -777,7 +779,8 @@ fn categorize<'a>(d: &'a Datum, ty: &DataType) -> Cat<'a> {
 /// json is written as an array or an object (its category puts a line
 /// feed between json_agg()'s elements)
 pub fn is_container_type(ty: &DataType) -> bool {
-    ty.is_array() || matches!(ty, DataType::Record)
+    let ty = &crate::pgtype::base_type(ty);
+    ty.is_array() || matches!(ty, DataType::Record | DataType::Composite(_))
 }
 
 fn elem_type(a: &ArrayVal, ty: &DataType) -> DataType {
@@ -843,7 +846,7 @@ pub fn to_json(out: &mut String, d: &Datum, ty: &DataType, pretty: bool) -> PgRe
         }
         Cat::Composite(r) => {
             out.push('{');
-            for (i, (x, (name, t))) in r.vals.iter().zip(r.desc.iter()).enumerate() {
+            for (i, (x, (name, t))) in r.vals.iter().zip(r.desc().iter()).enumerate() {
                 if i > 0 {
                     out.push_str(sep);
                 }
@@ -883,7 +886,7 @@ pub fn to_jsonb(d: &Datum, ty: &DataType) -> PgResult<Jb> {
             let e = elem_type(a, ty);
             Jb::Arr(a.items.iter().map(|x| to_jsonb(x, &e)).collect::<PgResult<_>>()?)
         }
-        Cat::Composite(r) => object(r.vals.iter().zip(r.desc.iter()).map(|(x, (n, t))| Ok((n.clone(), to_jsonb(x, t)?))).collect::<PgResult<_>>()?),
+        Cat::Composite(r) => object(r.vals.iter().zip(r.desc().iter()).map(|(x, (n, t))| Ok((n.clone(), to_jsonb(x, t)?))).collect::<PgResult<_>>()?),
         Cat::Other => Jb::Str(d.to_text().unwrap_or_default()),
     })
 }
@@ -1664,7 +1667,11 @@ impl<'a> JsVal<'a> {
 }
 
 /// populate_record_field()
-fn populate_field(v: JsVal, ty: &DataType, col: Option<&str>) -> PgResult<Datum> {
+fn populate_field(v: JsVal, ty: &DataType, col: Option<&str>, ctx: &ExecCtx) -> PgResult<Datum> {
+    if let DataType::Domain(_) = ty {
+        let d = populate_field(v, &crate::pgtype::base_type(ty), col, ctx)?;
+        return in_domain(d, ty, ctx);
+    }
     if v.is_null() {
         return Ok(Datum::Null);
     }
@@ -1688,27 +1695,40 @@ fn populate_field(v: JsVal, ty: &DataType, col: Option<&str>) -> PgResult<Datum>
             if items.first().is_some_and(|x| x.elements().is_some()) && !matches!(**e, DataType::Json | DataType::Jsonb) {
                 return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "multidimensional arrays are not implemented yet"));
             }
-            let items = items.into_iter().map(|x| populate_field(x, e, None)).collect::<PgResult<Vec<_>>>()?;
+            let items = items.into_iter().map(|x| populate_field(x, e, None, ctx)).collect::<PgResult<Vec<_>>>()?;
             Ok(ArrayVal::new(items, e))
         }
+        // populate_composite()
+        DataType::Composite(o) if v.is_object() => populate_record(&RecordVal::nulls(*o), v, ctx),
+        DataType::Composite(_) if v.elements().is_some() => Err(invalid("cannot call populate_composite on an array")),
+        DataType::Composite(_) => Err(invalid("cannot call populate_composite on a scalar")),
         DataType::Record => Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "input of anonymous composite types is not implemented")),
         _ => crate::types::datum_from_text(&v.text(), ty),
     }
 }
 
+/// populate_domain()
+fn in_domain(d: Datum, ty: &DataType, ctx: &ExecCtx) -> PgResult<Datum> {
+    if let Some(c) = crate::domains::Checks::new(ctx.catalog, ctx.session, ty)? {
+        c.run(&d, ctx)?;
+    }
+    Ok(d)
+}
+
 /// populate_record(): fields missing in the object keep the base's value
-fn populate_record(base: &RecordVal, v: JsVal) -> PgResult<Datum> {
+fn populate_record(base: &RecordVal, v: JsVal, ctx: &ExecCtx) -> PgResult<Datum> {
     let mut vals = Vec::with_capacity(base.vals.len());
-    for (d, (name, ty)) in base.vals.iter().zip(base.desc.iter()) {
+    for (d, (name, ty)) in base.vals.iter().zip(base.desc().iter()) {
         vals.push(match v.field(name) {
-            Some(x) => populate_field(x, ty, Some(name))?,
+            Some(x) => populate_field(x, ty, Some(name), ctx)?,
+            None if d.is_null() && matches!(ty, DataType::Domain(_)) => in_domain(Datum::Null, ty, ctx)?,
             None => d.clone(),
         });
     }
-    Ok(Datum::Record(Arc::new(RecordVal { vals, desc: base.desc.clone() })))
+    Ok(base.with(vals))
 }
 
-pub fn srf_rows(f: JsonSrf, a: &[Datum]) -> PgResult<Vec<Datum>> {
+pub fn srf_rows(f: JsonSrf, a: &[Datum], ctx: &ExecCtx) -> PgResult<Vec<Datum>> {
     if let JsonSrf::Record { jsonb, set, .. } = f {
         let Datum::Record(base) = &a[0] else {
             return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("could not determine row type for result of {}", f.name()))
@@ -1729,7 +1749,7 @@ pub fn srf_rows(f: JsonSrf, a: &[Datum]) -> PgResult<Vec<Datum>> {
                 let what = if root.elements().is_some() { "an array" } else { "a scalar" };
                 return Err(invalid(format!("cannot call populate_composite on {what}")));
             }
-            return Ok(vec![populate_record(base, root)?]);
+            return Ok(vec![populate_record(base, root, ctx)?]);
         }
         let Some(items) = root.elements() else {
             let what = if jsonb {
@@ -1743,7 +1763,7 @@ pub fn srf_rows(f: JsonSrf, a: &[Datum]) -> PgResult<Vec<Datum>> {
         };
         return items
             .into_iter()
-            .map(|x| if x.is_object() { populate_record(base, x) } else { Err(invalid(format!("argument of {} must be an array of objects", f.name()))) })
+            .map(|x| if x.is_object() { populate_record(base, x, ctx) } else { Err(invalid(format!("argument of {} must be an array of objects", f.name()))) })
             .collect();
     }
     if a[0].is_null() {
@@ -1766,7 +1786,7 @@ pub fn srf_rows(f: JsonSrf, a: &[Datum]) -> PgResult<Vec<Datum>> {
         }
         JsonSrf::Each { jsonb, text } => {
             let desc = Arc::new(JsonSrf::each_desc(jsonb, text));
-            let row = |k: &str, v: Datum| Datum::Record(Arc::new(RecordVal { vals: vec![Datum::Text(k.to_string()), v], desc: desc.clone() }));
+            let row = |k: &str, v: Datum| Datum::Record(Arc::new(RecordVal::new(vec![Datum::Text(k.to_string()), v], desc.clone())));
             if jsonb {
                 return match jb(&a[0]) {
                     Jb::Obj(p) => Ok(p.iter().map(|(k, x)| row(k, jsonb_result(Some(x), text))).collect()),

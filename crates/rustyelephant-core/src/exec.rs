@@ -1050,7 +1050,10 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
             if l.is_null() || r.is_null() {
                 return Ok(Datum::Null);
             }
-            let c = compare_datums(&l, &r);
+            let c = match (&l, &r) {
+                (Datum::Record(a), Datum::Record(b)) => crate::adt::rowtypes::compare(a, b)?,
+                _ => compare_datums(&l, &r),
+            };
             Ok(Datum::Bool(match op {
                 CmpOp::Eq => c == Ordering::Equal,
                 CmpOp::Ne => c != Ordering::Equal,
@@ -1153,6 +1156,11 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
                 None => Ok(Datum::Null),
             }
         }
+        BExpr::Domain { expr, checks } => {
+            let v = eval(expr, row, ctx, outer)?;
+            checks.run(&v, ctx)?;
+            Ok(v)
+        }
         BExpr::Cast { expr, from, to, explicit } => {
             let v = eval(expr, row, ctx, outer)?;
             if let DataType::Reg(k) = to {
@@ -1237,8 +1245,45 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
             if info.nullable && vals.iter().all(|v| v.is_null()) {
                 return Ok(Datum::Null);
             }
-            Ok(crate::types::RecordVal::datum(vals, info.desc.clone()))
+            Ok(match info.typ {
+                0 => crate::types::RecordVal::datum(vals, info.desc.clone()),
+                t => crate::types::RecordVal::of_type(vals, t),
+            })
         }
+        BExpr::Field { expr, index } => Ok(match eval(expr, row, ctx, outer)? {
+            Datum::Record(r) => r.vals.get(*index).cloned().unwrap_or(Datum::Null),
+            _ => Datum::Null,
+        }),
+        BExpr::FieldStore { expr, index, value, typ } => {
+            let mut vals = match eval(expr, row, ctx, outer)? {
+                Datum::Record(r) => r.vals.clone(),
+                _ => vec![Datum::Null; crate::pgtype::row_desc(*typ).map_or(0, |d| d.len())],
+            };
+            let v = eval(value, row, ctx, outer)?;
+            if let Some(x) = vals.get_mut(*index) {
+                *x = v;
+            }
+            Ok(crate::types::RecordVal::of_type(vals, *typ))
+        }
+        BExpr::ElementStore { expr, index, value, elem_oid } => {
+            let old = eval(expr, row, ctx, outer)?;
+            let i = eval(index, row, ctx, outer)?.as_i64();
+            let v = eval(value, row, ctx, outer)?;
+            let Some(i) = i else {
+                return pg_err!(code::NULL_VALUE_NOT_ALLOWED, "array subscript in assignment must not be null");
+            };
+            let mut a = match old {
+                Datum::Array(a) => a,
+                _ => std::sync::Arc::new(crate::types::ArrayVal { lower: i as i32, items: vec![], elem_oid: *elem_oid, vector: false }),
+            };
+            crate::plpgsql::exec::set_element(&mut a, i as i32, v)?;
+            Ok(Datum::Array(a))
+        }
+        // ExecEvalRowNullInt()
+        BExpr::RowIsNull { expr, not } => Ok(Datum::Bool(match eval(expr, row, ctx, outer)? {
+            Datum::Record(r) => r.vals.iter().all(|v| v.is_null() != *not),
+            v => v.is_null() != *not,
+        })),
         BExpr::JsonConv { conv, args, ty } => {
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
@@ -1381,6 +1426,12 @@ fn run_sublink(q: &Arc<Query>, need: usize, row: &Row, ctx: &ExecCtx, outer: Opt
 /// Rows of a set-returning function; the result type follows the arguments.
 /// A function result as FROM columns: a record's fields, or the value
 fn srf_row(func: crate::syscat::Srf, d: Datum) -> Row {
+    if let crate::syscat::Srf::UnnestRows(n) = func {
+        return match d {
+            Datum::Record(r) => r.vals.clone(),
+            _ => vec![Datum::Null; n],
+        };
+    }
     match (crate::syscat::srf_columns(func), d) {
         (Some(_), Datum::Record(r)) => r.vals.clone(),
         (None, Datum::Record(r)) if func.returns_record() => r.vals.clone(),
@@ -1428,7 +1479,7 @@ fn srf_eval(func: crate::syscat::Srf, vals: &[Datum], ctx: &ExecCtx) -> PgResult
         },
         _ => DataType::Unknown,
     };
-    crate::syscat::srf_rows(func, vals, &ty)
+    crate::syscat::srf_rows(func, vals, &ty, ctx)
 }
 
 /// Equality conjuncts of a join qual with one side reading only the left

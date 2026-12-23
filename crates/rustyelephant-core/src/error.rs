@@ -162,6 +162,7 @@ pub mod code {
     pub const ARRAY_SUBSCRIPT_ERROR: &str = "2202E";
     pub const UNDEFINED_SCHEMA: &str = "3F000";
     pub const INTERNAL_ERROR: &str = "XX000";
+    pub const DUPLICATE_OBJECT: &str = "42710";
     pub const CANNOT_COERCE: &str = "42846";
     pub const INVALID_SAVEPOINT_SPECIFICATION: &str = "3B001";
     pub const INVALID_REGULAR_EXPRESSION: &str = "2201B";

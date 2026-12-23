@@ -109,6 +109,8 @@ fn analyze_parts<'c>(b: &mut Binder, rel: TargetRel<'c>, m: &MergeStmt) -> PgRes
 }
 
 fn insert_action(b: &mut Binder, rel: &TargetRel, i: &InsertStmt) -> PgResult<Bound> {
+    let i = &*engine::expand_values(b, i)?;
+    let i = &*engine::assemble_targets(rel, i)?;
     let targets = engine::insert_targets(rel, i)?;
     let InsertSource::Values(rows) = &i.source else { return Ok(Bound::Insert(targets, vec![])) };
     b.set_expr_kind("VALUES");
@@ -161,7 +163,10 @@ pub(crate) fn plan<'c>(cat: &'c Catalog, info: &SessionInfo, m: &MergeStmt, a: A
     for ((cond, act), w) in when.into_iter().zip(&m.when) {
         let act = match (act, &w.action) {
             (Bound::Insert(targets, vals), MergeAction::Insert(i)) => {
-                let mut items = engine::insert_items(&targets, &i.source, targets.len());
+                // (row.* is several values)
+                let given = vals.iter().map(|v| if v.is_some() { crate::ast::Expr::Literal(crate::ast::Literal::Null, crate::ast::Loc::NONE) } else { crate::ast::Expr::Default }).collect();
+                let given = if matches!(i.source, InsertSource::Values(_)) { &InsertSource::Values(vec![given]) } else { &i.source };
+                let mut items = engine::insert_items(&targets, given, targets.len());
                 let target = resolve(cat, info, rel, Command::Insert, &mut items).map_err(view_error)?;
                 engine::check_overriding(target.table, &mut items, i.overriding)?;
                 Act::Insert(target, items, vals)

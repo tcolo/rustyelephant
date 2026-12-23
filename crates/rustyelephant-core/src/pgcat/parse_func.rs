@@ -62,7 +62,8 @@ pub fn func_select_candidate(input_typeids: &[u32], candidates: Vec<FuncCandidat
 
     // If any input types are domains, reduce them to their base types (there
     // are no domains), and count the unknowns.
-    let mut input_base_typeids: Vec<u32> = input_typeids.to_vec();
+    // the base types of domains; no change for what is not a domain
+    let mut input_base_typeids: Vec<u32> = input_typeids.iter().map(|t| crate::pgtype::base_oid(*t)).collect();
     let nunknowns = input_typeids.iter().filter(|t| **t == UNKNOWNOID).count();
 
     // Run through all candidates and keep those with the most matches on

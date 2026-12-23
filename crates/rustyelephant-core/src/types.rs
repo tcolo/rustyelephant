@@ -61,6 +61,11 @@ pub enum DataType {
     /// bytea: a byte string
     Bytea,
     Unknown,
+    /// the types that users make, by oid (see pgtype.rs)
+    Enum(u32),
+    Domain(u32),
+    /// also the row type of a table or view
+    Composite(u32),
 }
 
 /// The reg* object identifier types.
@@ -153,6 +158,7 @@ impl DataType {
             DataType::Bytea => 17,
             DataType::Unknown => 705,
             DataType::Void => 2278,
+            DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) => *o,
         }
     }
 
@@ -197,6 +203,7 @@ impl DataType {
             17 => DataType::Bytea,
             705 => DataType::Unknown,
             2278 => DataType::Void,
+            _ if oid >= crate::pgcat::FIRST_NORMAL_OID => return crate::pgtype::data_type(oid),
             _ => {
                 let elem = crate::pgcat::get_element_type(oid);
                 if elem == 0 || elem == 22 || elem == 30 {
@@ -249,6 +256,7 @@ impl DataType {
             DataType::Varbit(_) => 1563,
             DataType::Bytea => 1001,
             DataType::NodeTree | DataType::Array(_) | DataType::Unknown | DataType::Void => 0,
+            DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) => crate::pgtype::array_oid(*o),
         }
     }
 
@@ -314,6 +322,16 @@ impl DataType {
             DataType::Bytea => "bytea".into(),
             DataType::Unknown => "unknown".into(),
             DataType::Void => "void".into(),
+            DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) => crate::pgtype::format(*o).unwrap_or_else(|| "???".into()),
+        }
+    }
+
+    /// The type in SQL that is stored: users' types by their oids
+    pub fn stored(&self) -> String {
+        match self {
+            DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) => format!("\"{}\"", crate::pgtype::token(*o)),
+            DataType::Array(e) => format!("{}[]", e.stored()),
+            t => t.name(),
         }
     }
 
@@ -351,6 +369,7 @@ impl DataType {
             DataType::Bytea => "bytea",
             DataType::Unknown => "unknown",
             DataType::Void => "void",
+            DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) => crate::pgtype::row(*o).map_or("???", |r| r.name),
         }
     }
 
@@ -367,6 +386,18 @@ impl DataType {
                 return pg_err!(code::FEATURE_NOT_SUPPORTED, "multidimensional arrays are not implemented yet");
             }
             return Ok(DataType::Array(Box::new(e)));
+        }
+        if let Some(oid) = crate::pgtype::token_oid(name) {
+            let Some(t) = crate::pgtype::data_type(oid) else {
+                return match crate::pgtype::get(oid) {
+                    Some(t) => pg_err!(code::UNDEFINED_OBJECT, "type \"{}\" is only a shell", crate::names::dotted(&t.key)),
+                    None => pg_err!(code::UNDEFINED_OBJECT, "type with OID {oid} does not exist"),
+                };
+            };
+            if typmod.is_some() {
+                return pg_err!(code::SYNTAX_ERROR, "type modifier is not allowed for type \"{}\"", t.typname());
+            }
+            return Ok(t);
         }
         if let Some(inner) = name.strip_prefix('_') {
             // internal array type names: _int4, _text, ...
@@ -475,7 +506,10 @@ impl DataType {
     }
     /// Same type ignoring typmods (precision, length).
     pub fn same_base(&self, o: &DataType) -> bool {
-        std::mem::discriminant(self) == std::mem::discriminant(o)
+        match (self, o) {
+            (DataType::Enum(_) | DataType::Domain(_) | DataType::Composite(_), _) => self == o,
+            _ => std::mem::discriminant(self) == std::mem::discriminant(o),
+        }
     }
 
     pub fn is_string(&self) -> bool {
@@ -538,6 +572,7 @@ fn array_typname(e: &DataType) -> &'static str {
         DataType::Varbit(_) => "_varbit",
         DataType::Bytea => "_bytea",
         DataType::OidVector => "_oidvector",
+        DataType::Enum(_) | DataType::Domain(_) | DataType::Composite(_) => crate::pgtype::row(e.array_oid()).map_or("???", |r| r.name),
         _ => "anyarray",
     }
 }
@@ -581,6 +616,8 @@ pub enum Datum {
     Bytea(std::sync::Arc<Vec<u8>>),
     /// jsonb (json is Text)
     Jsonb(std::sync::Arc<crate::adt::json::Jb>),
+    /// a value of an enum: its pg_enum oid, and where it is in the order
+    Enum(u32, f64),
 }
 
 /// The names and types of a record's fields
@@ -591,12 +628,36 @@ pub type RowDesc = std::sync::Arc<Vec<(String, DataType)>>;
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordVal {
     pub vals: Vec<Datum>,
-    pub desc: RowDesc,
+    /// the oid of its composite type; 0: an anonymous record
+    pub typ: u32,
+    /// that of an anonymous record
+    fields: RowDesc,
 }
 
 impl RecordVal {
+    pub fn new(vals: Vec<Datum>, desc: RowDesc) -> Self {
+        RecordVal { vals, typ: 0, fields: desc }
+    }
     pub fn datum(vals: Vec<Datum>, desc: RowDesc) -> Datum {
-        Datum::Record(std::sync::Arc::new(RecordVal { vals, desc }))
+        Datum::Record(std::sync::Arc::new(RecordVal::new(vals, desc)))
+    }
+    /// A value of a composite type; typ 0: of an unknown record type
+    pub fn of_type(vals: Vec<Datum>, typ: u32) -> Datum {
+        Datum::Record(std::sync::Arc::new(RecordVal { vals, typ, fields: Default::default() }))
+    }
+    pub fn desc(&self) -> RowDesc {
+        if self.typ == 0 { self.fields.clone() } else { crate::pgtype::row_desc(self.typ).unwrap_or_default() }
+    }
+    /// A row of NULLs of a composite type
+    pub fn nulls(typ: u32) -> RecordVal {
+        RecordVal { vals: vec![Datum::Null; crate::pgtype::row_desc(typ).map_or(0, |d| d.len())], typ, fields: Default::default() }
+    }
+    /// Other values of the same type
+    pub fn with(&self, vals: Vec<Datum>) -> Datum {
+        Datum::Record(std::sync::Arc::new(RecordVal { vals, typ: self.typ, fields: self.fields.clone() }))
+    }
+    pub fn anonymous(&self) -> RecordVal {
+        RecordVal::new(self.vals.clone(), self.desc())
     }
 }
 
@@ -680,6 +741,7 @@ impl Datum {
             Datum::Bit(v) => crate::adt::varbit::varbit_out(v),
             Datum::Bytea(v) => crate::adt::bytea::byteaout(v),
             Datum::Jsonb(j) => j.to_text(),
+            Datum::Enum(o, _) => crate::pgtype::enum_label(*o).map_or_else(|| o.to_string(), |l| l.1),
         })
     }
 }
@@ -1015,6 +1077,10 @@ pub fn datum_from_text(s: &str, ty: &DataType) -> PgResult<Datum> {
         DataType::Array(e) => array_in(s, e, &mut |v| datum_from_text(v, e))?,
         DataType::Varchar(n) => Datum::Text(check_length(s, *n, false)?),
         DataType::Char(n) => Datum::Text(check_length(s, Some(*n).filter(|n| *n > 0), true)?),
+        DataType::Enum(o) => crate::pgtype::enum_in(*o, s)?,
+        // (whoever makes the value checks the constraints)
+        DataType::Domain(_) => datum_from_text(s, &crate::pgtype::base_type(ty))?,
+        DataType::Composite(o) => crate::adt::rowtypes::record_in(s, *o, &mut datum_from_text)?,
     })
 }
 
@@ -1062,6 +1128,9 @@ fn check_length(s: &str, n: Option<u32>, pad: bool) -> PgResult<String> {
 pub fn cast_datum(d: Datum, from: &DataType, to: &DataType, explicit: bool) -> PgResult<Datum> {
     if d.is_null() {
         return Ok(Datum::Null);
+    }
+    if let (DataType::Domain(_), _) | (_, DataType::Domain(_)) = (from, to) {
+        return cast_datum(d, &crate::pgtype::base_type(from), &crate::pgtype::base_type(to), explicit);
     }
     if from == to && !matches!(to, DataType::Varchar(Some(_)) | DataType::Char(_) | DataType::Numeric(Some(_)) | DataType::Bit(_) | DataType::Varbit(Some(_))) {
         return Ok(d);
@@ -1127,6 +1196,11 @@ pub fn cast_datum(d: Datum, from: &DataType, to: &DataType, explicit: bool) -> P
             (Datum::Int8(a), DataType::Bytea) => return Ok(by::datum(a.to_be_bytes().to_vec())),
             _ => {}
         }
+    }
+    match (&d, to) {
+        (Datum::Record(r), DataType::Record) => return Ok(Datum::Record(r.clone())),
+        (Datum::Record(r), DataType::Composite(o)) => return crate::adt::rowtypes::convert(r, *o, explicit),
+        _ => {}
     }
     match to {
         DataType::Oid => return d.as_oid().map(Datum::Oid).ok_or_else(|| cannot_cast_err(from, to)),
@@ -1328,6 +1402,7 @@ pub fn compare_datums(a: &Datum, b: &Datum) -> Ordering {
         }
         // record_cmp(): field by field, NULLs equal and last
         (Datum::Jsonb(x), Datum::Jsonb(y)) => crate::adt::json::cmp(x, y),
+        (Datum::Enum(_, x), Datum::Enum(_, y)) => x.total_cmp(y),
         (Datum::Record(x), Datum::Record(y)) => {
             let (x, y) = (&x.vals, &y.vals);
             x.iter().zip(y.iter()).map(|(p, q)| compare_datums(p, q)).find(|c| *c != Ordering::Equal).unwrap_or_else(|| x.len().cmp(&y.len()))

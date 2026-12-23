@@ -227,7 +227,7 @@ fn larger_smaller(src: &str) -> Option<bool> {
         return None;
     };
     let base = base.strip_suffix('_').unwrap_or(base);
-    matches!(base, "int2" | "int4" | "int8" | "float4" | "float8" | "numeric" | "text" | "bpchar" | "date" | "time" | "timestamp" | "timestamptz" | "interval" | "oid" | "array" | "bytea")
+    matches!(base, "int2" | "int4" | "int8" | "float4" | "float8" | "numeric" | "text" | "bpchar" | "date" | "time" | "timestamp" | "timestamptz" | "interval" | "oid" | "array" | "bytea" | "enum" | "record")
         .then_some(larger)
 }
 

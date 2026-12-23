@@ -112,7 +112,7 @@ impl Names for Scope {
             (NsKind::Var, VarType::Scalar(t)) if used == parts.len() => Ok(Some(self.param(Ref::Var(item.no), t.clone()).into())),
             (NsKind::Rec, VarType::Rec(d)) => {
                 if used == parts.len() || (star && used + 1 == parts.len()) {
-                    let mut a: NamedArg = self.param(Ref::Var(item.no), DataType::Record).into();
+                    let mut a: NamedArg = self.param(Ref::Var(item.no), record_type(&self.prog.vars[item.no])).into();
                     a.columns = d.clone();
                     return Ok(Some(a));
                 }
@@ -320,6 +320,32 @@ fn new_program(prog: Compiled, signature: String) -> Program {
     Program { plans: (0..prog.exprs).map(|_| Mutex::new(None)).collect(), prog: Arc::new(prog), signature: signature.into(), casts: Mutex::new(vec![]) }
 }
 
+/// The type of a record variable: that of its rows, or record
+fn record_type(v: &Var) -> DataType {
+    match v {
+        Var::Rec { ty: PlType::Rel(o, _), .. } if *o != 0 => DataType::from_oid(*o).unwrap_or(DataType::Record),
+        _ => DataType::Record,
+    }
+}
+
+fn row_of(vals: Vec<Datum>, typ: u32, desc: &RowDesc) -> RecordVal {
+    if typ == 0 {
+        return RecordVal::new(vals, desc.clone());
+    }
+    match RecordVal::of_type(vals, crate::pgtype::base_oid(typ)) {
+        Datum::Record(r) => (*r).clone(),
+        _ => unreachable!(),
+    }
+}
+
+/// A row that a function returns, as a value of its type
+fn returned_row(d: Datum, ty: &DataType) -> Datum {
+    match (d, ty) {
+        (Datum::Record(r), DataType::Composite(o)) if r.typ != *o => RecordVal::of_type(r.vals.clone(), *o),
+        (d, _) => d,
+    }
+}
+
 fn default_conflict(info: &SessionInfo) -> Conflict {
     match info.settings.get("plpgsql.variable_conflict").map(String::as_str) {
         Some("use_variable") => Conflict::Variable,
@@ -330,9 +356,9 @@ fn default_conflict(info: &SessionInfo) -> Conflict {
 
 const COPY_ERROR: &str = "cannot COPY to/from client in PL/pgSQL";
 
-fn pl_type(cat: &Catalog, t: &crate::functions::FnType, actual: Option<DataType>) -> PgResult<PlType> {
-    if let Some(r) = &t.rel {
-        return Ok(PlType::Rel(r.clone(), Arc::new(cat.relation_columns(r)?)));
+fn pl_type(_cat: &Catalog, t: &crate::functions::FnType, actual: Option<DataType>) -> PgResult<PlType> {
+    if let Some(DataType::Composite(o)) = actual.as_ref().map(crate::pgtype::base_type) {
+        return Ok(PlType::Rel(actual.expect("just seen").oid(), crate::pgtype::row_desc(o).unwrap_or_default()));
     }
     if t.oid == pgcat::REFCURSOROID {
         return Ok(PlType::Cursor);
@@ -419,7 +445,7 @@ pub fn call_trigger(func: &Arc<crate::functions::Function>, data: &crate::trigge
     x.info.transitions = Arc::new(data.transitions.clone());
     let d = &data.trigger.def;
     let text = |s: &str| Val::Datum(Datum::Text(s.to_string()));
-    let record = |r: Option<&Row>| Val::Rec(r.map(|r| Arc::new(RecordVal { vals: r.clone(), desc: data.desc.clone() })));
+    let record = |r: Option<&Row>| Val::Rec(r.map(|r| Arc::new(RecordVal::new(r.clone(), data.desc.clone()))));
     let argv = ArrayVal { lower: 0, items: d.args.iter().cloned().map(Datum::Text).collect(), elem_oid: DataType::Text.oid(), vector: false };
     let values = [
         ("new", record(data.new)),
@@ -579,11 +605,8 @@ impl<'a> Exec<'a> {
         self.frame.text.set(Some("while casting return value to function's return type"));
         if let (Some(v), Some((ty, cols)), false) = (self.retval.take(), self.ret.clone(), self.retset) {
             self.retval = Some(match (&v, cols) {
-                (Datum::Record(r), Some(want)) => self.convert(r, &want, "returned record type does not match expected record type")?,
-                _ => {
-                    let _ = ty;
-                    v
-                }
+                (Datum::Record(r), Some(want)) => returned_row(self.convert(r, &want, "returned record type does not match expected record type")?, &ty),
+                _ => v,
             });
         }
         Ok(())
@@ -599,7 +622,7 @@ impl<'a> Exec<'a> {
                 (Some(t), _) | (None, PlType::Scalar(t)) => t.clone(),
                 _ => DataType::Text,
             }),
-            (Var::Rec { .. }, Val::Rec(Some(r))) => VarType::Rec(Some(r.desc.clone())),
+            (Var::Rec { .. }, Val::Rec(Some(r))) => VarType::Rec(Some(r.desc())),
             (Var::Rec { ty: PlType::Rel(_, d), .. }, _) => VarType::Rec(Some(d.clone())),
             (Var::Rec { .. }, _) => VarType::Rec(self.empty.get(&no).cloned()),
             (Var::Field { rec, name }, _) => match self.type_of(*rec) {
@@ -632,7 +655,7 @@ impl<'a> Exec<'a> {
     fn field(&self, rec: usize, name: &str) -> PgResult<Datum> {
         let rname = var_name(&self.c.vars[rec]);
         match &self.vals[rec] {
-            Val::Rec(Some(r)) => match r.desc.iter().position(|c| c.0 == name) {
+            Val::Rec(Some(r)) => match r.desc().iter().position(|c| c.0 == name) {
                 Some(i) => Ok(r.vals[i].clone()),
                 None => Err(no_field(rname, name)),
             },
@@ -646,7 +669,7 @@ impl<'a> Exec<'a> {
 
     /// exec_cast_value()
     fn cast(&self, v: Datum, from: &DataType, to: &DataType) -> PgResult<Datum> {
-        if v.is_null() || (from == to) {
+        if (v.is_null() && !matches!(to, DataType::Domain(_))) || (from == to) {
             return Ok(v);
         }
         if *from != DataType::Unknown {
@@ -669,9 +692,15 @@ impl<'a> Exec<'a> {
                 return eval(&e, &vec![], &ExecCtx::new(&self.cat, &rows, &params, &self.info), None);
             }
         }
+        if v.is_null() {
+            if let Some(c) = crate::domains::Checks::new(&self.cat, &self.info, to)? {
+                c.run_alone(&v, &self.cat, &self.info)?;
+            }
+            return Ok(v);
+        }
         // through the output and input functions
         let s = v.to_text().unwrap_or_default();
-        crate::syscat::datum_in(&self.cat, &self.info, &s, to).map_err(|e| PgError { position: None, ..e })
+        crate::typecmds::input(&self.cat, &self.info, &s, to).map_err(|e| PgError { position: None, ..e })
     }
 
     /// exec_assign_value()
@@ -693,8 +722,9 @@ impl<'a> Exec<'a> {
                         return Err(refuse_null(name));
                     }
                     self.vals[no] = Val::Rec(None);
+                    self.check_record(no)?;
                 }
-                Datum::Record(r) => self.move_row(no, Some(&r.vals), &r.desc)?,
+                Datum::Record(r) => self.move_row(no, Some(&r.vals), &r.desc())?,
                 _ => return pg_err!(code::DATATYPE_MISMATCH, "cannot assign non-composite value to a record variable"),
             },
             Var::Row(list) => match v {
@@ -703,22 +733,37 @@ impl<'a> Exec<'a> {
                         self.assign(*i, Datum::Null, &DataType::Unknown)?;
                     }
                 }
-                Datum::Record(r) => self.move_row(no, Some(&r.vals), &r.desc)?,
+                Datum::Record(r) => self.move_row(no, Some(&r.vals), &r.desc())?,
                 _ => return pg_err!(code::DATATYPE_MISMATCH, "cannot assign non-composite value to a row variable"),
             },
             Var::Field { rec, name } => {
                 let rname = var_name(&c.vars[*rec]);
                 let old = match (&self.vals[*rec], self.type_of(*rec)) {
                     (Val::Rec(Some(r)), _) => (**r).clone(),
-                    (_, VarType::Rec(Some(d))) => RecordVal { vals: vec![Datum::Null; d.len()], desc: d },
+                    (_, VarType::Rec(Some(d))) => match &c.vars[*rec] {
+                        Var::Rec { ty: PlType::Rel(typ, _), .. } => row_of(vec![Datum::Null; d.len()], *typ, &d),
+                        _ => RecordVal::new(vec![Datum::Null; d.len()], d),
+                    },
                     _ => return Err(not_assigned(rname)),
                 };
-                let Some(i) = old.desc.iter().position(|c| c.0 == *name) else { return Err(no_field(rname, name)) };
-                let v = self.cast(v, from, &old.desc[i].1)?;
+                let Some(i) = old.desc().iter().position(|c| c.0 == *name) else { return Err(no_field(rname, name)) };
+                let v = self.cast(v, from, &old.desc()[i].1)?;
                 let mut new = old;
                 new.vals[i] = v;
                 self.vals[*rec] = Val::Rec(Some(Arc::new(new)));
+                self.check_record(*rec)?;
             }
+        }
+        Ok(())
+    }
+
+    /// A record variable of a domain: the constraints of the domain
+    fn check_record(&self, no: usize) -> PgResult<()> {
+        let ty = record_type(&self.c.vars[no]);
+        if matches!(ty, DataType::Domain(_))
+            && let Some(c) = crate::domains::Checks::new(&self.cat, &self.info, &ty)?
+        {
+            c.run_alone(&self.fetch(no)?, &self.cat, &self.info)?;
         }
         Ok(())
     }
@@ -733,17 +778,18 @@ impl<'a> Exec<'a> {
             }
         };
         match &c.vars[no] {
-            Var::Rec { ty: PlType::Rel(_, want), .. } => {
+            Var::Rec { ty: PlType::Rel(typ, want), .. } => {
                 let mut vals = Vec::with_capacity(want.len());
                 for (i, (_, t)) in want.iter().enumerate() {
                     let (v, from) = get(i);
                     vals.push(self.cast(v, &from, t)?);
                 }
-                self.vals[no] = Val::Rec(Some(Arc::new(RecordVal { vals, desc: want.clone() })));
+                self.vals[no] = Val::Rec(Some(Arc::new(row_of(vals, *typ, want))));
+                self.check_record(no)?;
             }
             Var::Rec { .. } => {
                 let vals = row.cloned().unwrap_or_else(|| vec![Datum::Null; desc.len()]);
-                self.vals[no] = Val::Rec(Some(Arc::new(RecordVal { vals, desc: desc.clone() })));
+                self.vals[no] = Val::Rec(Some(Arc::new(RecordVal::new(vals, desc.clone()))));
             }
             Var::Row(list) => {
                 for (i, (_, var)) in list.iter().enumerate() {
@@ -761,16 +807,16 @@ impl<'a> Exec<'a> {
 
     /// convert_tuples_by_position()
     fn convert(&self, r: &Arc<RecordVal>, want: &RowDesc, what: &str) -> PgResult<Datum> {
-        if Arc::ptr_eq(&r.desc, want) {
+        if r.typ == 0 && Arc::ptr_eq(&r.desc(), want) {
             return Ok(Datum::Record(r.clone()));
         }
-        for (i, ((_, a), (n, b))) in r.desc.iter().zip(want.iter()).enumerate() {
+        for (i, ((_, a), (n, b))) in r.desc().iter().zip(want.iter()).enumerate() {
             if a.oid() != b.oid() {
                 return Err(PgError::new(code::DATATYPE_MISMATCH, what).with_detail(format!("Returned type {} does not match expected type {} in column \"{n}\" (position {}).", a.name(), b.name(), i + 1)));
             }
         }
-        if r.desc.len() != want.len() {
-            return Err(PgError::new(code::DATATYPE_MISMATCH, what).with_detail(format!("Number of returned columns ({}) does not match expected column count ({}).", r.desc.len(), want.len())));
+        if r.desc().len() != want.len() {
+            return Err(PgError::new(code::DATATYPE_MISMATCH, what).with_detail(format!("Number of returned columns ({}) does not match expected column count ({}).", r.desc().len(), want.len())));
         }
         Ok(RecordVal::datum(r.vals.clone(), want.clone()))
     }
@@ -988,7 +1034,7 @@ impl<'a> Exec<'a> {
             match (v, &scope.types[i]) {
                 (Var::Var { .. }, VarType::Scalar(t)) => drop(scope.param(Ref::Var(i), t.clone())),
                 (Var::Rec { .. }, VarType::Rec(Some(d))) => {
-                    scope.param(Ref::Var(i), DataType::Record);
+                    scope.param(Ref::Var(i), record_type(v));
                     params.push(self.fetch(i)?);
                     for (n, t) in d.iter() {
                         scope.param(Ref::Field(i, n.clone()), t.clone());
@@ -1251,7 +1297,8 @@ impl<'a> Exec<'a> {
         self.cast(v, from, to).map_err(|e| {
             let constant = lock(&self.p.plans[x.id]).as_ref().is_some_and(|p| matches!(p.kind, PlanKind::Scalar { constant: true, .. }));
             match &x.parsed {
-                Parsed::Scalar(s) if x.mode == Mode::Assign && constant => {
+                // (the constraints of a domain are checked at run time)
+                Parsed::Scalar(s) if x.mode == Mode::Assign && constant && !matches!(e.sqlstate, "23502" | "23514") => {
                     let e = if *from == DataType::Unknown && crate::analyze::is_input_error(&e) { crate::analyze::errpos(e, s.location()) } else { e };
                     self.sql_error(e, x)
                 }
@@ -1267,16 +1314,21 @@ impl<'a> Exec<'a> {
             self.frame.text.set(Some("during statement block local variable initialization"));
             self.frame.line.set(c.lines[i]);
             match &c.vars[i] {
-                Var::Var { default, .. } => {
+                Var::Var { default, ty, .. } => {
                     self.vals[i] = Val::Datum(Datum::Null);
                     if let Some(d) = default {
                         self.assign_expr(i, d)?;
+                    } else if matches!(ty, PlType::Scalar(DataType::Domain(_))) {
+                        // a domain may reject NULLs
+                        self.assign(i, Datum::Null, &DataType::Unknown)?;
                     }
                 }
                 Var::Rec { default, .. } => {
                     self.vals[i] = Val::Rec(None);
                     if let Some(d) = default {
                         self.assign_expr(i, d)?;
+                    } else {
+                        self.check_record(i)?;
                     }
                 }
                 _ => {}
@@ -1307,6 +1359,10 @@ impl<'a> Exec<'a> {
             Err(e) => e,
         };
         // OTHERS leaves out cancellation and failed assertions
+        // (what ends the session cannot be caught)
+        if crate::interrupt::terminating() {
+            return Err(e);
+        }
         let matches = |c: &Option<String>| match c {
             None => !matches!(e.sqlstate, "57014" | "P0004"),
             // a class: 'xx000'
@@ -1525,7 +1581,8 @@ impl<'a> Exec<'a> {
                 match expr {
                     None => self.return_var(*var)?,
                     Some(x) => {
-                        let to = self.ret.as_ref().filter(|r| r.1.is_none()).map(|r| r.0.clone());
+                        // (a domain's constraints are checked when the function ends)
+                        let to = self.ret.as_ref().filter(|r| r.1.is_none() && !crate::pgtype::has_domain(&r.0)).map(|r| r.0.clone());
                         let (v, t) = self.eval(x, to.as_ref())?;
                         self.returned(v, &t)?;
                     }
@@ -1554,8 +1611,8 @@ impl<'a> Exec<'a> {
                 };
                 let what = if var.is_some() && self.c.out.is_none() { "wrong record type supplied in RETURN NEXT" } else { "returned record type does not match expected record type" };
                 let d = match (cols, v) {
-                    (Some(want), Datum::Record(r)) => self.convert(&r, &want, what)?,
-                    (Some(want), Datum::Null) => RecordVal::datum(vec![Datum::Null; want.len()], want),
+                    (Some(want), Datum::Record(r)) => returned_row(self.convert(&r, &want, what)?, &ty),
+                    (Some(want), Datum::Null) => returned_row(RecordVal::datum(vec![Datum::Null; want.len()], want), &ty),
                     (Some(_), _) if var.is_some() => return pg_err!(code::DATATYPE_MISMATCH, "wrong result type supplied in RETURN NEXT"),
                     (Some(_), _) => return pg_err!(code::DATATYPE_MISMATCH, "cannot return non-composite value from function returning composite type"),
                     (None, v) => self.cast(v, &t, &ty)?,
@@ -1578,13 +1635,14 @@ impl<'a> Exec<'a> {
                 let have = row_desc(cols);
                 let (ty, want) = self.ret.clone().unwrap_or((DataType::Void, None));
                 let single = want.is_none();
+                let row_ty = ty.clone();
                 let want = want.unwrap_or_else(|| Arc::new(vec![(self.p.signature.split('(').next().unwrap_or("").to_string(), ty)]));
-                let probe = Arc::new(RecordVal { vals: vec![Datum::Null; have.len()], desc: have.clone() });
+                let probe = Arc::new(RecordVal::new(vec![Datum::Null; have.len()], have.clone()));
                 // unknown literals are text
                 self.convert(&probe, &want, "structure of query does not match function result type")?;
                 let n = out.rows.len();
                 for mut r in out.rows {
-                    self.set.push(if single { r.swap_remove(0) } else { RecordVal::datum(r, want.clone()) });
+                    self.set.push(if single { r.swap_remove(0) } else { returned_row(RecordVal::datum(r, want.clone()), &row_ty) });
                 }
                 self.rows = n as u64;
                 self.found(n > 0);
@@ -1691,7 +1749,7 @@ impl<'a> Exec<'a> {
             self.retval = Some(Datum::Text(String::new()));
             return Ok(());
         };
-        if ty == DataType::Record {
+        if matches!(ty, DataType::Record | DataType::Composite(_)) {
             if !matches!(v, Datum::Null | Datum::Record(_)) {
                 return pg_err!(code::DATATYPE_MISMATCH, "cannot return non-composite value from function returning composite type");
             }
@@ -1723,18 +1781,69 @@ impl<'a> Exec<'a> {
     }
 
     /// x[i] := ..., x.f[i] := ...
+    /// The value `old` with that of `expr` at the end of the path
+    fn store_part(&mut self, old: Datum, ty: &DataType, path: &[Step], expr: &PExpr, name: &str) -> PgResult<Datum> {
+        let base = crate::pgtype::base_type(ty);
+        let at = |e: PgError| to_query(PgError { position: Some(1), ..e }, &expr.text, 0);
+        let new = match path {
+            [] => {
+                let (v, t) = self.eval(expr, Some(ty))?;
+                return self.assigned(expr, v, &t, ty);
+            }
+            [Step::Field(f), rest @ ..] => {
+                let DataType::Composite(typ) = base else {
+                    return Err(at(PgError::new(code::DATATYPE_MISMATCH, format!("cannot assign to field \"{f}\" of column \"{name}\" because its type {} is not a composite type", ty.name()))));
+                };
+                let desc = crate::pgtype::row_desc(typ).unwrap_or_default();
+                let Some(i) = desc.iter().position(|c| c.0 == *f) else {
+                    return Err(at(PgError::new(code::UNDEFINED_COLUMN, format!("cannot assign to field \"{f}\" of column \"{name}\" because there is no such column in data type {}", ty.name()))));
+                };
+                let mut vals = match old {
+                    Datum::Record(r) => r.vals.clone(),
+                    _ => vec![Datum::Null; desc.len()],
+                };
+                let part = std::mem::replace(&mut vals[i], Datum::Null);
+                vals[i] = self.store_part(part, &desc[i].1, rest, expr, f)?;
+                RecordVal::of_type(vals, typ)
+            }
+            [Step::Index(ix), rest @ ..] => {
+                let DataType::Array(elem) = &base else {
+                    return Err(at(PgError::new(code::DATATYPE_MISMATCH, format!("cannot subscript type {} because it does not support subscripting", ty.name()))));
+                };
+                let Some(i) = self.eval_int(ix)? else {
+                    return pg_err!(code::NULL_VALUE_NOT_ALLOWED, "array subscript in assignment must not be null");
+                };
+                let mut a = match old {
+                    Datum::Array(a) => a,
+                    _ => Arc::new(ArrayVal { lower: i, items: vec![], elem_oid: elem.oid(), vector: false }),
+                };
+                let part = a.get(i as i64);
+                let v = self.store_part(part, elem, rest, expr, name)?;
+                set_element(&mut a, i, v)?;
+                Datum::Array(a)
+            }
+        };
+        if *ty == base { Ok(new) } else { self.cast(new, &base, ty) }
+    }
+
     fn assign_part(&mut self, var: usize, path: &[Step], expr: &PExpr) -> PgResult<()> {
-        let [Step::Index(ix)] = path else {
-            return pg_err!(code::FEATURE_NOT_SUPPORTED, "assignment to a part of an array element or field is not implemented yet");
+        let ty = match self.type_of(var) {
+            VarType::Scalar(t) => t,
+            _ => {
+                let e = PgError::new(code::DATATYPE_MISMATCH, "cannot subscript type record because it does not support subscripting");
+                return Err(self.sql_error(e, expr));
+            }
         };
-        let VarType::Scalar(DataType::Array(elem)) = self.type_of(var) else {
-            let at = |e: PgError| if matches!(self.type_of(var), VarType::Scalar(_)) { to_query(PgError { position: Some(1), ..e }, &expr.text, 0) } else { self.sql_error(e, expr) };
-            let t = match self.type_of(var) {
-                VarType::Scalar(t) => t.name(),
-                _ => "record".into(),
+        let ([Step::Index(ix)], Var::Var { .. }, DataType::Array(elem)) = (path, &self.c.vars[var], &ty) else {
+            let old = self.fetch(var)?;
+            let name = match &self.c.vars[var] {
+                Var::Field { rec, .. } => var_name(&self.c.vars[*rec]).to_string(),
+                v => var_name(v).to_string(),
             };
-            return Err(at(PgError::new(code::DATATYPE_MISMATCH, format!("cannot subscript type {t} because it does not support subscripting"))));
+            let new = self.store_part(old, &ty, path, expr, &name)?;
+            return self.assign(var, new, &ty);
         };
+        let elem = elem.clone();
         let i = self.eval_int(ix)?;
         let (v, t) = self.eval(expr, Some(&elem))?;
         let v = self.assigned(expr, v, &t, &elem)?;
@@ -2013,7 +2122,7 @@ fn shown(d: &Datum) -> String {
 }
 
 /// array_set_element(): the array grows, with NULLs between
-fn set_element(a: &mut Arc<ArrayVal>, i: i32, v: Datum) -> PgResult<()> {
+pub(crate) fn set_element(a: &mut Arc<ArrayVal>, i: i32, v: Datum) -> PgResult<()> {
     let start = if a.items.is_empty() { i } else { a.lower.min(i) } as i64;
     let end = if a.items.is_empty() { i as i64 + 1 } else { (a.lower as i64 + a.items.len() as i64).max(i as i64 + 1) };
     if end - start > 134_217_727 {

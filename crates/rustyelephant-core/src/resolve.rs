@@ -13,6 +13,7 @@ use crate::catalog::Catalog;
 use crate::error::{PgError, PgResult, code};
 use crate::names::{self, Path};
 use crate::pgcat;
+use crate::pgtype;
 
 /// What is done to the names in a statement
 pub trait Names {
@@ -22,6 +23,7 @@ pub trait Names {
     fn function(&mut self, name: &mut String);
     /// a literal that names a relation: 'name'::regclass
     fn regclass(&mut self, _text: &mut String) {}
+    fn type_name(&mut self, _name: &mut TypeName) {}
 }
 
 /// Goes through the names of a statement
@@ -208,8 +210,9 @@ impl<'n> Walk<'n> {
                 self.from(right);
                 on.iter_mut().for_each(|e| self.expr(e));
             }
-            FromItem::Function { name, args, alias, loc, .. } => {
+            FromItem::Function { name, args, alias, loc, col_defs, .. } => {
                 let old = name.clone();
+                col_defs.iter_mut().for_each(|c| self.type_name(&mut c.1));
                 args.iter_mut().for_each(|e| self.expr(e));
                 self.function(name, *loc);
                 let (was, is) = (names::of_call(&old).1, names::of_call(name).1);
@@ -220,6 +223,17 @@ impl<'n> Walk<'n> {
                     s.push((alias.clone().unwrap_or_else(|| was.to_string()), None));
                 }
             }
+        }
+    }
+
+    fn type_name(&mut self, t: &mut TypeName) {
+        let old = t.name.clone();
+        self.names.type_name(t);
+        if t.name != old
+            && let (Some(e), Some(at)) = (&mut self.edits, t.loc.get())
+        {
+            let name = t.name.strip_suffix("[]").unwrap_or(&t.name);
+            e.push((at, Edit::Name(format!("\"{name}\""), None)));
         }
     }
 
@@ -237,6 +251,7 @@ impl<'n> Walk<'n> {
                     self.function(name, *loc);
                 }
             }
+            Expr::Cast { type_name, .. } if !matches!(type_name.name.as_str(), "regclass" | "pg_catalog.regclass") => self.type_name(type_name),
             Expr::Cast { expr, type_name, .. } if matches!(type_name.name.as_str(), "regclass" | "pg_catalog.regclass") => self.regclass(expr),
             _ => {}
         }
@@ -477,6 +492,10 @@ impl Names for Finder<'_> {
         }
     }
 
+    fn type_name(&mut self, t: &mut TypeName) {
+        type_name(self.cat, self.path, t);
+    }
+
     fn regclass(&mut self, text: &mut String) {
         if !self.stored || text.trim().bytes().all(|b| b.is_ascii_digit()) {
             return;
@@ -499,13 +518,36 @@ pub fn written(cat: &Catalog, info: &SessionInfo, walk: impl FnOnce(&mut Walk)) 
     walk(&mut Walk::new(&mut Finder { cat, path: &path, transitions: &info.transitions, stored: false }));
 }
 
-fn type_name(cat: &Catalog, path: &Path, t: &mut TypeName) {
+/// The names of an expression that is to be stored
+pub fn kept(cat: &Catalog, info: &SessionInfo, walk: impl FnOnce(&mut Walk)) {
+    let path = names::enter(cat, info);
+    walk(&mut Walk::new(&mut Finder { cat, path: &path, transitions: &[], stored: true }));
+}
+
+/// LookupTypeName(): a type that somebody made gets the oid for a name
+pub fn type_name(cat: &Catalog, path: &Path, t: &mut TypeName) {
     if let Some((rel, col)) = t.name.strip_suffix("%TYPE").and_then(|n| n.rsplit_once('.')) {
         t.name = format!("{}.{col}%TYPE", names::find(cat, path, rel));
-    } else if names::explicit(&t.name).is_some() {
-        t.name = names::own(path, &t.name);
-    } else if !path.plain() && t.resolve().is_err() && pgcat::type_named(&t.name).is_none() {
-        t.name = names::find(cat, path, &t.name);
+        return;
+    }
+    let (base, suffix) = match t.name.strip_suffix("[]") {
+        Some(b) => (b, "[]"),
+        None => (t.name.as_str(), ""),
+    };
+    let found = match names::explicit(base) {
+        Some("pg_catalog") => {
+            t.name = format!("{}{suffix}", names::bare(base));
+            return;
+        }
+        Some(_) => cat.types.named(&names::own(path, base)),
+        // (SQL has names of its own for some)
+        None if t.resolve().is_ok() && pgcat::type_named(base).is_none() => None,
+        None => pgtype::find(&cat.types, path, base).filter(|o| *o >= pgcat::FIRST_NORMAL_OID),
+    };
+    if let Some(oid) = found {
+        t.name = format!("{}{suffix}", pgtype::token(oid));
+    } else if names::explicit(base).is_some() {
+        t.name = format!("{}{suffix}", names::own(path, base));
     }
 }
 
@@ -579,13 +621,17 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
             };
             c.columns.iter_mut().flat_map(|c| &mut c.constraints).chain(&mut c.constraints).for_each(&mut reference);
             for col in &mut c.columns {
+                type_name(cat, path, &mut col.type_name);
                 col.default.iter_mut().for_each(|d| Walk::new(&mut kept).expr(d));
                 if let Some(i) = &mut col.identity {
                     sequence_options(cat, path, &mut i.options);
                 }
             }
             // the text would be read as if public was the path
-            if !path.plain() || names::explicit(&written).is_some() {
+            let made = |t: &TypeName| t.name.contains(pgtype::MARK);
+            let used = c.columns.iter().any(|c| made(&c.type_name) || c.default.as_ref().is_some_and(|d| d.to_sql().contains(pgtype::MARK)))
+                || c.columns.iter().flat_map(|c| &c.constraints).chain(&c.constraints).any(|t| t.check.as_ref().is_some_and(|e| e.to_sql().contains(pgtype::MARK)));
+            if !path.plain() || names::explicit(&written).is_some() || used {
                 c.source.clear();
             }
         }
@@ -707,6 +753,7 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
                 match act {
                     AlterAction::RenameTable { to } => *to = names::beside(&a.table, to),
                     AlterAction::AddColumn { col, .. } => {
+                        type_name(cat, path, &mut col.type_name);
                         col.default.iter_mut().for_each(|d| Walk::new(&mut kept).expr(d));
                         for tc in &mut col.constraints {
                             constraint(cat, path, tc);
@@ -717,15 +764,60 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
                     }
                     AlterAction::AddConstraint(tc) => constraint(cat, path, tc),
                     AlterAction::SetDefault { default: Some(d), .. } => Walk::new(&mut kept).expr(d),
-                    AlterAction::AlterType { using: Some(e), .. } => Walk::new(&mut live()).expr(e),
+                    AlterAction::AlterType { type_name: t, using, .. } => {
+                        type_name(cat, path, t);
+                        using.iter_mut().for_each(|e| Walk::new(&mut live()).expr(e));
+                    }
                     AlterAction::AddIdentity { options, .. } | AlterAction::SetIdentity { options, .. } => sequence_options(cat, path, options),
                     _ => {}
                 }
             }
         }
+        Statement::CreateType { name, def } => {
+            *name = names::to_create(cat, path, name)?;
+            match def {
+                TypeDef::Composite(attrs) => attrs.iter_mut().for_each(|a| type_name(cat, path, &mut a.ty)),
+                TypeDef::Domain { ty, constraints, .. } => {
+                    type_name(cat, path, ty);
+                    for c in constraints {
+                        if let DomainConstraintKind::Default(e) | DomainConstraintKind::Check { expr: e, .. } = &mut c.kind {
+                            Walk::new(&mut kept).expr(e);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Statement::AlterType { name, action, .. } => {
+            if let Some(s) = names::missing_schema(cat, &name.name) {
+                return Err(names::no_schema(s));
+            }
+            type_name(cat, path, name);
+            match action {
+                AlterTypeAction::SetDefault(Some(e)) | AlterTypeAction::AddConstraint(DomainConstraint { kind: DomainConstraintKind::Check { expr: e, .. }, .. }) => Walk::new(&mut kept).expr(e),
+                AlterTypeAction::Attributes(cmds) => {
+                    for c in cmds {
+                        if let AttrCmd::Add { attr, .. } | AttrCmd::Alter { attr, .. } = c {
+                            type_name(cat, path, &mut attr.ty);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Statement::DropType { names, if_exists, .. } => {
+            for n in names {
+                if let Some(s) = names::missing_schema(cat, &n.name).filter(|_| !*if_exists) {
+                    return Err(names::no_schema(s));
+                }
+                type_name(cat, path, n);
+            }
+        }
+        Statement::Prepare { types, .. } => types.iter_mut().for_each(|t| type_name(cat, path, t)),
         Statement::Comment { on, .. } => match on {
             CommentOn::Table(n) | CommentOn::Column(n, _) | CommentOn::Index(n) | CommentOn::Sequence(n) | CommentOn::View(n) | CommentOn::Constraint(_, n) | CommentOn::Trigger(_, n) => existing(n, false)?,
             CommentOn::Function(_, f) => routine(cat, path, f, false)?,
+            CommentOn::Type(t) | CommentOn::Domain(t) | CommentOn::DomainConstraint(_, t) => type_name(cat, path, t),
             CommentOn::Schema(_) => {}
         },
         _ => {}

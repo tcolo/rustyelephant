@@ -47,6 +47,10 @@ pub trait ParseState {
     fn input_literal(&mut self, s: &str, ty: &DataType) -> PgResult<Datum>;
     /// a form transformExpr() does not handle here yet
     fn fallback(&mut self, e: &Expr) -> PgResult<Node>;
+    /// The fields of an expression of type record
+    fn record_fields(&self, _n: &Node) -> Option<Vec<(String, DataType)>> {
+        None
+    }
     /// set-returning functions become FuncExprs here (only for
     /// deparsing; the binder plans them itself)
     fn srf_as_funcexpr(&self) -> bool {
@@ -142,6 +146,8 @@ struct CheckState<'c> {
 impl ParseState for CheckState<'_> {
     fn column_ref(&mut self, parts: &[String]) -> PgResult<Node> {
         let name = match parts {
+            // replace_domain_constraint_value()
+            [n] if self.table.is_empty() && n == "value" => return Ok(Node::DomainValue(self.cols[0].1.clone())),
             [n] => n,
             [q, n] if q == self.table => n,
             _ => return Err(unsupported("a column reference")),
@@ -246,6 +252,7 @@ fn hide_coercion_node(n: Node) -> Node {
         Node::FuncExpr { funcid, ret, variadic, args, .. } => Node::FuncExpr { funcid, ret, variadic, format: CoercionForm::ImplicitCast, args },
         Node::RelabelType { arg, ty, typmod, .. } => Node::RelabelType { arg, ty, typmod, format: CoercionForm::ImplicitCast },
         Node::CoerceViaIO { arg, ty, .. } => Node::CoerceViaIO { arg, ty, format: CoercionForm::ImplicitCast },
+        Node::CoerceToDomain { arg, ty, .. } => Node::CoerceToDomain { arg, ty, format: CoercionForm::ImplicitCast },
         Node::ArrayCoerceExpr { arg, elem, ty, typmod, .. } => Node::ArrayCoerceExpr { arg, elem, ty, typmod, format: CoercionForm::ImplicitCast },
         other => other,
     }
@@ -300,17 +307,27 @@ impl Transformer<'_> {
 
     fn transform_expr_node(&mut self, e: &Expr) -> PgResult<Node> {
         match e {
-            Expr::ColumnRef(parts, _) => self.ps.column_ref(parts),
+            Expr::ColumnRef(parts, _) => match self.ps.column_ref(parts) {
+                Err(e) if e.sqlstate == code::UNDEFINED_COLUMN && parts.len() > 1 => self.function_of_row(parts).ok_or(e),
+                r => r,
+            },
             // make_const(): T_BitString through bit_in() with typmod -1
             Expr::Literal(Literal::BitString(s), _) => {
                 let v = crate::adt::varbit::bit_in(s, -1)?;
                 Ok(Node::Const { ty: 1560, typmod: -1, value: crate::adt::varbit::datum(v) })
             }
             Expr::Subscript { expr, index } => self.transform_subscript(expr, index),
+            Expr::Field { expr, name, loc } => {
+                if name == "*" {
+                    return Err(crate::analyze::errpos(PgError::new(code::FEATURE_NOT_SUPPORTED, "row expansion via \"*\" is not supported here"), loc.get()));
+                }
+                let row = self.transform_expr(expr)?;
+                self.select_field(row, name, expr)
+            }
             Expr::Row { items, explicit, .. } => {
                 let args: Vec<Node> = self.row_items(items)?.into_iter().map(|a| a.0).collect();
                 let names = (1..=args.len()).map(|i| format!("f{i}")).collect();
-                Ok(Node::RowExpr { args, explicit: *explicit, names, nullable: false })
+                Ok(Node::RowExpr { args, explicit: *explicit, names, nullable: false, ty: pgcat::RECORDOID, whole: None })
             }
             // row comparisons: make_row_comparison_op()
             Expr::BinaryOp { op, left, right, .. } if matches!((&**left, &**right), (Expr::Row { .. }, Expr::Row { .. })) && op != "and" && op != "or" => {
@@ -321,7 +338,7 @@ impl Transformer<'_> {
                 // a row IS NULL when every field is; IS NOT NULL when none is
                 let Expr::Row { items, .. } = &**expr else { unreachable!() };
                 let args = self.row_items(items)?.into_iter().map(|a| a.0).collect();
-                Ok(Node::NullTest { arg: Box::new(Node::RowExpr { args, explicit: true, names: vec![], nullable: false }), is_null: !negated })
+                Ok(Node::NullTest { arg: Box::new(Node::RowExpr { args, explicit: true, names: vec![], nullable: false, ty: pgcat::RECORDOID, whole: None }), is_null: !negated, flat: false })
             }
             Expr::IsDistinctFrom { left, right, negated, .. } if matches!((&**left, &**right), (Expr::Row { .. }, Expr::Row { .. })) => {
                 // make_row_distinct_op(): OR of the fields' IS DISTINCT FROM
@@ -419,7 +436,7 @@ impl Transformer<'_> {
                 let n = self.transform_expr(expr)?;
                 self.make_op(op, None, n)
             }
-            Expr::IsNull { expr, negated, .. } => Ok(Node::NullTest { arg: Box::new(self.transform_expr(expr)?), is_null: !negated }),
+            Expr::IsNull { expr, negated, .. } => Ok(Node::NullTest { arg: Box::new(self.transform_expr(expr)?), is_null: !negated, flat: false }),
             Expr::IsBool { expr, value, negated, .. } => {
                 let (kind, ctx) = match (value, negated) {
                     (Some(true), false) => (BoolTestType::IsTrue, "IS TRUE"),
@@ -528,10 +545,84 @@ impl Transformer<'_> {
         }
     }
 
+    /// The fields of a row, if they are known here
+    /// (get_expr_result_tupdesc(), expandRecordVariable())
+    fn fields_of(&self, n: &Node) -> Option<Vec<(String, DataType)>> {
+        match n {
+            Node::RowExpr { args, names, ty: pgcat::RECORDOID, .. } => names.iter().zip(args).map(|(n, a)| Some((n.clone(), DataType::from_oid(expr_type(a))?))).collect(),
+            _ => match crate::pgtype::base_oid(expr_type(n)) {
+                pgcat::RECORDOID => self.ps.record_fields(n),
+                t => crate::pgtype::row_desc(t).map(|d| d.to_vec()),
+            },
+        }
+    }
+
+    fn field_node(n: &Node, field: usize, name: &str, ty: &DataType) -> Node {
+        match n {
+            Node::RowExpr { args, nullable: false, .. } if field < args.len() => args[field].clone(),
+            n => Node::FieldSelect { arg: Box::new(n.clone()), field, name: name.to_string(), ty: ty.clone() },
+        }
+    }
+
+    /// ParseComplexProjection() and unknown_attribute(); `e`: the row
+    pub fn select_field(&mut self, n: Node, name: &str, e: &Expr) -> PgResult<Node> {
+        let fields = self.fields_of(&n);
+        if let Some(i) = fields.as_ref().and_then(|f| f.iter().position(|c| c.0 == name)) {
+            return Ok(Self::field_node(&n, i, name, &fields.expect("just seen")[i].1));
+        }
+        let t = expr_type(&n);
+        let called = crate::names::along_path(name);
+        let row = Expr::Func { name: called.clone(), args: vec![e.clone()], star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc: ast::Loc::NONE };
+        if !pgcat::procs_called(&called).is_empty()
+            && let Ok(f) = self.transform_expr(&row)
+        {
+            return Ok(f);
+        }
+        let b = crate::pgtype::base_oid(t);
+        Err(crate::analyze::errpos(
+            if b == pgcat::RECORDOID {
+                PgError::new(code::UNDEFINED_COLUMN, format!("could not identify column \"{name}\" in record data type"))
+            } else if crate::pgtype::row_desc(b).is_some() {
+                PgError::new(code::UNDEFINED_COLUMN, format!("column \"{name}\" not found in data type {}", pgcat::format_type_be(t)))
+            } else {
+                PgError::new(code::WRONG_OBJECT_TYPE, format!("column notation .{name} applied to type {}, which is not a composite type", pgcat::format_type_be(t)))
+            },
+            e.location(),
+        ))
+    }
+
+    /// ExpandRowReference(): (row).*
+    pub fn expand_row(&mut self, e: &Expr) -> PgResult<Vec<(Node, String)>> {
+        let n = self.transform_expr(e)?;
+        let Some(fields) = self.fields_of(&n) else {
+            let t = expr_type(&n);
+            if crate::pgtype::base_oid(t) == pgcat::RECORDOID {
+                return pg_err!(code::FEATURE_NOT_SUPPORTED, "record type has not been registered");
+            }
+            return pg_err!(code::WRONG_OBJECT_TYPE, "type {} is not composite", pgcat::format_type_be(t));
+        };
+        Ok(fields.iter().enumerate().map(|(i, (name, ty))| (Self::field_node(&n, i, name, ty), name.clone())).collect())
+    }
+
+    /// rel.f where rel has no column f: f(rel)
+    fn function_of_row(&mut self, parts: &[String]) -> Option<Node> {
+        let (name, rel) = parts.split_last()?;
+        let called = crate::names::along_path(name);
+        if name == "*" || pgcat::procs_called(&called).is_empty() {
+            return None;
+        }
+        let row = self.ps.column_ref(rel).ok()?;
+        if crate::pgtype::row_desc(crate::pgtype::base_oid(expr_type(&row))).is_none() && expr_type(&row) != pgcat::RECORDOID {
+            return None;
+        }
+        let call = Expr::Func { name: called, args: vec![Expr::ColumnRef(rel.to_vec(), ast::Loc::NONE)], star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc: ast::Loc::NONE };
+        self.transform_expr(&call).ok()
+    }
+
     /// transformContainerSubscripts(): an array subscript, coerced to int4
     fn transform_subscript(&mut self, expr: &Expr, index: &Expr) -> PgResult<Node> {
         let c = self.transform_expr(expr)?;
-        let ct = expr_type(&c);
+        let ct = crate::pgtype::base_oid(expr_type(&c));
         // arrays, the int2vector/oidvector types, and name (a fixed-length
         // array of "char", typsubscript raw_array_subscript_handler)
         let elem_ty = if ct == 19 { Some(DataType::QChar) } else { DataType::from_oid(ct).and_then(|t| t.elem_type()) };
@@ -599,11 +690,28 @@ impl Transformer<'_> {
         let mut out = Vec::new();
         for i in items {
             let star = matches!(i, Expr::ColumnRef(p, _) if p.len() > 1 && p.last().is_some_and(|l| l == "*"));
+            // an argument whose type is composite
+            if let Expr::ColumnRef(p, loc) = i
+                && star
+                && let row = Expr::ColumnRef(p[..p.len() - 1].to_vec(), *loc)
+                && let Ok(n) = self.transform_expr(&row)
+                && !matches!(n, Node::RowExpr { .. })
+                && self.fields_of(&n).is_some()
+            {
+                out.extend(self.expand_row(&row)?.into_iter().map(|(n, _)| (n, None)));
+                continue;
+            }
             if let Expr::ColumnRef(p, _) = i
                 && star
                 && let Some(fields) = self.ps.star(p)?
             {
                 out.extend(fields.into_iter().map(|n| (n, None)));
+                continue;
+            }
+            if let Expr::Field { expr, name, .. } = i
+                && name == "*"
+            {
+                out.extend(self.expand_row(expr)?.into_iter().map(|(n, _)| (n, None)));
                 continue;
             }
             match self.transform_expr(i)? {
@@ -834,11 +942,16 @@ impl Transformer<'_> {
     fn transform_type_cast(&mut self, arg: &Expr, tn: &ast::TypeName) -> PgResult<Node> {
         let target = tn.resolve().map_err(|e| crate::analyze::errpos(e, tn.loc.get()))?;
         let (toid, tmod) = (target.oid(), crate::syscat::typmod_of(&target));
-        let expr = match (arg, target.elem_type()) {
-            (Expr::Array(items, _), Some(elem)) => self.transform_array(items, toid, elem.oid(), tmod)?,
+        let base = crate::pgtype::base_type(&target);
+        let expr = match (arg, base.elem_type()) {
+            (Expr::Array(items, _), Some(elem)) => self.transform_array(items, base.oid(), elem.oid(), crate::syscat::typmod_of(&base))?,
             _ => self.transform_expr(arg)?,
         };
         let input = expr_type(&expr);
+        if let (Expr::Row { items, .. }, pgcat::RECORDOID, Some(want)) = (arg, input, crate::pgtype::row_desc(toid)) {
+            let locs: Vec<Option<usize>> = items.iter().map(|i| i.location()).collect();
+            return self.coerce_record_to_complex(expr, toid, &want, CoercionContext::Explicit, if locs.len() == want.len() { &locs } else { &[] });
+        }
         match self.coerce_to_target_type(expr, input, toid, tmod, CoercionContext::Explicit, CoercionForm::ExplicitCast)? {
             Some(n) => Ok(n),
             None => pg_err!(code::CANNOT_COERCE, "cannot cast type {} to {}", pgcat::format_type_be(input), pgcat::format_type_be(toid)),
@@ -962,6 +1075,14 @@ impl Transformer<'_> {
         {
             return Ok(n);
         }
+        // a domain: the base type, then the constraints
+        let base = crate::pgtype::base_oid(target);
+        if base != target && (input == UNKNOWNOID || (input == RECORDOID && crate::pgtype::row_desc(base).is_some()) || find_coercion_pathway(target, input, ccontext) != CoercionPath::None) {
+            let ty = crate::pgtype::base_type(&DataType::Domain(target));
+            let mut arg = if crate::pgtype::base_oid(input) == base { hide_coercion_node(n) } else { self.coerce_type(n, input, base, crate::syscat::typmod_of(&ty), ccontext, CoercionForm::ImplicitCast)? };
+            arg = self.coerce_type_typmod(arg, base, crate::syscat::typmod_of(&ty), ccontext, CoercionForm::ImplicitCast, true)?;
+            return Ok(Node::CoerceToDomain { arg: Box::new(arg), ty: target, format: cformat });
+        }
         if input == UNKNOWNOID {
             if let Node::Param { index, .. } = &n {
                 let Some(ty) = DataType::from_oid(target) else { return Err(unsupported("a parameter of this type")) };
@@ -990,6 +1111,10 @@ impl Transformer<'_> {
         }
         match find_coercion_pathway(target, input, ccontext) {
             CoercionPath::None => {
+                if input == RECORDOID && let Some(want) = crate::pgtype::row_desc(target) {
+                    return self.coerce_record_to_complex(n, target, &want, ccontext, &[]);
+                }
+                // coercing a specific complex type to RECORD or record[]
                 if target == RECORDOID || target == RECORDARRAYOID {
                     return Ok(n);
                 }
@@ -1000,8 +1125,35 @@ impl Transformer<'_> {
         }
     }
 
+    /// coerce_record_to_complex()
+    fn coerce_record_to_complex(&mut self, n: Node, target: u32, want: &[(String, DataType)], ccontext: CoercionContext, locs: &[Option<usize>]) -> PgResult<Node> {
+        let cannot = |d: String| PgError::new(code::CANNOT_COERCE, format!("cannot cast type record to {}", pgcat::format_type_be(target))).with_detail(d);
+        let Node::RowExpr { args, explicit, .. } = n else {
+            return Err(PgError::new(code::CANNOT_COERCE, format!("cannot cast type record to {}", pgcat::format_type_be(target))));
+        };
+        if args.len() < want.len() {
+            return Err(cannot("Input has too few columns.".into()));
+        }
+        if args.len() > want.len() {
+            return Err(cannot("Input has too many columns.".into()));
+        }
+        let mut out = Vec::new();
+        for (i, (a, (_, ty))) in args.into_iter().zip(want).enumerate() {
+            let from = expr_type(&a);
+            let at = locs.get(i).copied().flatten();
+            match self.coerce_to_target_type(a, from, ty.oid(), crate::syscat::typmod_of(ty), ccontext, CoercionForm::ImplicitCast).map_err(|e| if crate::analyze::is_input_error(&e) { crate::analyze::errpos(e, at) } else { e })? {
+                Some(x) => out.push(x),
+                None => return Err(cannot(format!("Cannot cast type {} to {} in column {}.", pgcat::format_type_be(from), pgcat::format_type_be(ty.oid()), i + 1))),
+            }
+        }
+        Ok(Node::RowExpr { args: out, explicit, names: want.iter().map(|c| c.0.clone()).collect(), nullable: false, ty: target, whole: None })
+    }
+
     /// coerce_type_typmod()
     fn coerce_type_typmod(&mut self, n: Node, target: u32, typmod: i32, ccontext: CoercionContext, cformat: CoercionForm, hide: bool) -> PgResult<Node> {
+        if expr_type(&n) == target && crate::pgtype::base_oid(target) != target {
+            return Ok(n);
+        }
         if typmod == expr_typmod(&n) {
             return Ok(n);
         }
@@ -1332,6 +1484,11 @@ impl Transformer<'_> {
                 return self.coerce_type(a, actual[0], target, -1, CoercionContext::Explicit, CoercionForm::ExplicitCall);
             }
             FuncDetail::Found(m) => m,
+            // f(row): a field of the row
+            _ if fargs.len() == 1 && argnames.is_empty() && !func_variadic && self.fields_of(&fargs[0]).is_some_and(|f| f.iter().any(|c| c.0 == qualified)) => {
+                let row = fargs.pop().unwrap();
+                return self.select_field(row, qualified, &args[0]);
+            }
             d => return Err(routine_lookup_error(if self.ps.is_call(e) { "procedure" } else { "function" }, qualified, &actual, &argnames, &d)),
         };
         if self.ps.is_call(e) && m.proc.kind != 'p' {

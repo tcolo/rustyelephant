@@ -70,6 +70,7 @@ Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
 | `rustyelephant-core::plan` | `nodes/primnodes.h`, `nodes/plannodes.h` |
 | `rustyelephant-core::exec` | `executor/nodeAgg.c`, `nodeNestloop.c`, `nodeSort.c`, `execExprInterp.c` … |
 | `rustyelephant-core::types`, `numeric`, `funcs` | `utils/adt/*` (int, float, varlena, bool, numeric.c) |
+| `rustyelephant-core::pgtype`, `typecmds`, `domains`, `adt::rowtypes` | `utils/cache/typcache.c`, `commands/typecmds.c`, `catalog/pg_enum.c`, `utils/adt/enum.c`, `domains.c`, `rowtypes.c` |
 | `rustyelephant-core::pgcat` | built-in catalog contents generated from PostgreSQL 19.0's `src/include/catalog/*.dat` (`tools/gen_catalog.py`), and ports of the code that consults them: `pgcat::parse_coerce` ← `parser/parse_coerce.c`, `pgcat::parse_oper` ← `parser/parse_oper.c`, `pgcat::parse_func` ← `parser/parse_func.c`, `pgcat::namespace` ← `catalog/namespace.c` |
 | `rustyelephant-core::catalog` | system catalog metadata (stored in the catalog tree) |
 | `rustyelephant-core::syscat` | `pg_catalog` / `information_schema` relations, `utils/adt/regproc.c`, `format_type.c`, `arrayfuncs.c` |
@@ -190,6 +191,23 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 
 A whole row (`RETURNING old`) in which every column is NULL is shown as NULL, not as `(,)`.
 
+## Types: enums, domains and rows
+
+- **Enums:** `CREATE TYPE ... AS ENUM`, `ALTER TYPE ... ADD VALUE [IF NOT EXISTS] [BEFORE | AFTER]` and `RENAME VALUE`. They sort and compare in the order of their labels, in indexes too, and work with min, max, `enum_first`, `enum_last` and `enum_range`. A label added in a transaction cannot be used before it is committed, as in PostgreSQL.
+- **Domains:** `CREATE DOMAIN` with `DEFAULT`, `NOT NULL` and any number of `CHECK` constraints, over built-in types, arrays, enums, composite types and other domains. `ALTER DOMAIN` adds (also `NOT VALID`), validates, renames and drops constraints and checks the rows that exist. The constraints hold wherever a value gets the type: columns, casts, parameters, function arguments and results, PL/pgSQL variables, elements of arrays, fields of rows, COPY.
+- **Composite types:** `CREATE TYPE ... AS (...)`, and the row type of every table and view. They can be columns, array elements, arguments, results and variables. `(c).field`, `(c).*`, `a[1].field`, `UPDATE t SET c.field = 1, a[2].field = 2`, `INSERT INTO t (c.field)`, `INSERT ... VALUES (row.*)`, `f(t)` and `t.f` for a function of a table's rows. Comparison, sorting, grouping and unique indexes on rows.
+- **`ALTER TYPE ... ADD / DROP / ALTER / RENAME ATTRIBUTE`:** stored values follow, wherever they are inside other values. The same goes for adding and dropping columns of a table whose rows are stored in another one.
+- **Dependencies:** `DROP TYPE` and `DROP DOMAIN` name what uses the type, down to single columns, attributes, defaults and constraints, and CASCADE drops just those.
+- **Around them:** schemas, temporary types, `RENAME`, `SET SCHEMA`, `COMMENT ON TYPE / DOMAIN / CONSTRAINT ... ON DOMAIN`, json functions (`json_populate_record`, `row_to_json`), text and binary format for drivers (psycopg's enum and composite adapters), psql's `\dT`, `\dD` and `\d type`, `pg_type`, `pg_enum`, `pg_depend`, and pg_dump.
+
+Different from PostgreSQL, or not yet:
+
+- **Not there:** range types, base types with functions in C, `ALTER TYPE ... SET (...)`, the operators `*=`, `*<` and so on, and the rows of system tables as a type (`pg_class` as a column's type).
+- **One place in an enum** takes about 50 insertions with `BEFORE` or `AFTER` next to each other; then `ADD VALUE` there fails with an error. PostgreSQL renumbers the labels.
+- **Renaming an attribute** that a view or a table's CHECK constraint uses is refused. Domains' constraints follow it.
+- **Changing a type** that a table uses rewrites the values at once, so `ALTER TYPE ... ADD ATTRIBUTE` takes time on large tables. PostgreSQL leaves old values as they are.
+- **A set-returning function inside an expression** (`(unnest(a)).field`) is not implemented; `SELECT u.field FROM unnest(a) u` works.
+
 ## Functions and procedures
 
 `CREATE [OR REPLACE] FUNCTION` and `PROCEDURE` in `LANGUAGE sql` and `LANGUAGE plpgsql` (the next section), with `CALL`, `ALTER`, `DROP` and `COMMENT ON` for both.
@@ -204,7 +222,6 @@ A whole row (`RETURNING old`) in which every column is NULL is shown as NULL, no
 Differences and limits:
 
 - **Languages:** `sql` and `plpgsql`. Functions in C, and aggregates and window functions of your own are not implemented yet.
-- **Rows of tables** can be returned, but are not argument types yet, and the result column is described as `record`. `(f(x)).column` is not parsed yet.
 - **In a `LANGUAGE sql` body:** no CREATE, DROP, COPY or other utility statements yet.
 - **`SETOF` functions** in the select list must be the whole expression. In FROM they are always run as functions; PostgreSQL inlines simple ones, which shows in EXPLAIN.
 - **`BEGIN ATOMIC`** bodies are shown and dumped as written where they change data, not deparsed. Such a dump needs `search_path` to contain `public`.
@@ -217,7 +234,7 @@ Differences and limits:
 
 Functions, procedures and `DO` blocks, by a port of PL/pgSQL's scanner, grammar and executor.
 
-- **Variables:** scalars with defaults, `CONSTANT` and `NOT NULL`, `%TYPE` and `%ROWTYPE` (also of system tables), `record`, arrays (`a[i] := x`), `refcursor`, labels, and `#variable_conflict`. A name that could be a variable or a column is an error, as in PostgreSQL.
+- **Variables:** scalars with defaults, `CONSTANT` and `NOT NULL`, `%TYPE` and `%ROWTYPE` (also of system tables), `record`, arrays (`a[i] := x`), variables of enum, domain and composite types, `refcursor`, labels, and `#variable_conflict`. A name that could be a variable or a column is an error, as in PostgreSQL.
 - **Control:** `IF`, `CASE`, `LOOP`, `WHILE`, `FOR` over integers, queries, `EXECUTE` and cursors, `FOREACH`, `EXIT`, `CONTINUE`, `RETURN`, `RETURN NEXT`, `RETURN QUERY` and `ASSERT`.
 - **SQL:** every statement the server runs outside a function, CREATE, ALTER, DROP and TRUNCATE included; `INTO [STRICT]`, `PERFORM`, `CALL` with output variables, `EXECUTE ... USING`, `GET DIAGNOSTICS`, and `SET`, `RESET` and `SHOW`.
 - **Cursors:** bound and unbound, with arguments, `SCROLL`, `FETCH` and `MOVE` in every direction. A function can return an open cursor to the client.
@@ -229,7 +246,7 @@ Speed, against PostgreSQL 19 on the same machine: loops and arithmetic take 4 to
 Not yet, or different:
 
 - **`COMMIT` and `ROLLBACK`** in procedures and `DO` blocks, and `SET CONSTRAINTS` in functions.
-- **Assignment** to a slice (`a[1:2]`) or to a part of a field (`r.f[1]`), and `(expression).field`.
+- **Assignment** to a slice (`a[1:2]`).
 - **`FOR` over a query** and cursors read all rows before the first one is used, so a loop over a very large result needs memory for it.
 - **`WHERE CURRENT OF`** and COPY to or from files.
 - **Immutable functions** in PL/pgSQL are not evaluated in planning.
@@ -479,7 +496,7 @@ What it takes:
 - **search_path:** with a schema off the path (pg_dump sets it empty), `pg_get_expr` and `pg_get_constraintdef` qualify relation names as PostgreSQL does (`nextval('public.s'::regclass)`, `REFERENCES public.t(id)`). Name lookup itself still finds `public` objects either way.
 - **COMMENT ON** `TABLE`, `COLUMN`, `INDEX`, `SEQUENCE`, `CONSTRAINT ... ON` and `SCHEMA`, with PostgreSQL's errors; NULL or `''` removes a comment. Comments are kept with the objects' definitions, so they follow renames and go with drops, and they show in `pg_description`, `obj_description()`, `col_description()` and psql's `\d+` and `\dn+`. The public schema keeps its default comment ("standard public schema") until it is changed.
 
-Not yet: restoring `pg_dumpall` output (`CREATE ROLE`, `CREATE DATABASE`), and other object kinds a dump can contain (types, extensions, ...).
+Not yet: restoring `pg_dumpall` output (`CREATE ROLE`, `CREATE DATABASE`), and other object kinds a dump can contain (extensions, range types, ...).
 
 ## Testing
 
@@ -503,6 +520,7 @@ python3 tests/driver/concurrent_dml_check.py 5440 # concurrent single statements
 python3 tests/driver/deep_query_check.py 5440     # very deep and very long statements
 python3 tests/driver/json_check.py 5433 5440      # json and jsonb parameters and results, text and binary
 python3 tests/driver/schema_check.py 5433 5440    # search paths, and commands that meet in one schema
+python3 tests/driver/types_check.py 5433 5440 target/release/rustyelephant-server  # enums, domains and rows through psycopg, between sessions, after kill -9; pg_terminate_backend
 python3 tests/driver/temp_check.py 5433 5440 target/release/rustyelephant-server  # temporary tables between sessions, at disconnect and after kill -9
 python3 tests/driver/table_lock_check.py 5433 5440  # table and advisory locks between sessions, timeouts
 python3 tests/driver/row_lock_check.py 5433 5440  # row locks between sessions, a job queue, a counter
@@ -540,7 +558,7 @@ order ordered aggregates impose; `ruleutils.sql` covers how pg_get_expr, informa
 queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their
-errors; `functions.sql`, `function_catalog.sql` and `function_effects.sql` cover functions and procedures: calls and errors, the catalogs and dependencies, what they change and see; `schemas.sql` and `schema_objects.sql` cover schemas, the search path, and renaming and moving what is in them; `plpgsql.sql` and `plpgsql_control.sql` (PostgreSQL's own file) cover PL/pgSQL; `function_visibility.sql` covers what a function sees of the functions it calls; `array_input.sql` covers array literals and their errors; `returning_old_new.sql` covers old and new in RETURNING: every statement, their names, whole rows, subqueries, views and the errors; `merge.sql` covers MERGE: its actions, sources, RETURNING and merge_action(), conditions that hold without a source row, rows met twice, constraints, identity columns, views, WITH, the errors, and hashed right and full joins; `table_options.sql` covers the storage parameters of CREATE TABLE; `modifying_with.sql` covers INSERT, UPDATE and DELETE inside WITH: what each part sees, rows and keys that two parts change, order, constraints, failures, savepoints, CREATE TABLE AS, COPY, prepared statements, EXPLAIN and the errors; `update_from.sql` covers UPDATE ... FROM, DELETE ... USING, WITH in front of INSERT, UPDATE and DELETE, and multiple-column SET; `transaction_modes.sql` covers isolation levels, read-only transactions and their settings; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
+errors; `functions.sql`, `function_catalog.sql` and `function_effects.sql` cover functions and procedures: calls and errors, the catalogs and dependencies, what they change and see; `schemas.sql` and `schema_objects.sql` cover schemas, the search path, and renaming and moving what is in them; `types_basic.sql`, `types_domain.sql` and `types_row.sql` cover enums, domains and composite types: their errors, dependencies and changes, rows of tables as values, and all of them in functions, views, json and COPY; `plpgsql.sql` and `plpgsql_control.sql` (PostgreSQL's own file) cover PL/pgSQL; `function_visibility.sql` covers what a function sees of the functions it calls; `array_input.sql` covers array literals and their errors; `returning_old_new.sql` covers old and new in RETURNING: every statement, their names, whole rows, subqueries, views and the errors; `merge.sql` covers MERGE: its actions, sources, RETURNING and merge_action(), conditions that hold without a source row, rows met twice, constraints, identity columns, views, WITH, the errors, and hashed right and full joins; `table_options.sql` covers the storage parameters of CREATE TABLE; `modifying_with.sql` covers INSERT, UPDATE and DELETE inside WITH: what each part sees, rows and keys that two parts change, order, constraints, failures, savepoints, CREATE TABLE AS, COPY, prepared statements, EXPLAIN and the errors; `update_from.sql` covers UPDATE ... FROM, DELETE ... USING, WITH in front of INSERT, UPDATE and DELETE, and multiple-column SET; `transaction_modes.sql` covers isolation levels, read-only transactions and their settings; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
 columns, views on views, check options, view defaults, RETURNING, the catalogs and EXPLAIN; `catalog.sql` covers psql's describe commands,
 catalog and information_schema queries, arrays, reg* types and
 set-returning functions; `alter_savepoint.sql` covers ALTER TABLE (including
@@ -579,7 +597,7 @@ Sessions run on 256 MB stacks (only deep statements touch the memory). The parse
 
 A cancel request (Ctrl-C in psql, `PQcancel`, a driver's `cancel()`) stops the running statement with `57014 canceling statement due to user request`, also while it waits for a row lock. When a client goes away in the middle of a statement, the statement stops the same way and its transaction is rolled back. `check_for_interrupts()` (`interrupt.rs`) runs in every row loop.
 
-Not yet: `statement_timeout`, `lock_timeout` and `pg_cancel_backend()`.
+`pg_cancel_backend(pid)` does the same from another session, and `pg_terminate_backend(pid [, timeout])` ends the session: its statement stops, no `EXCEPTION` block can catch that, its transaction is rolled back, its locks and temporary tables go, and the client gets PostgreSQL's FATAL error, also when it was idle. With a timeout the function waits until that is done. A session is known to these functions once it has run a statement. `statement_timeout` and `lock_timeout` work too.
 
 ## Memory limits
 
@@ -597,12 +615,12 @@ The server's allocator does the counting (`memory.rs`), and `check_for_interrupt
 - **Indexes:** btree on plain columns only. Not yet: expression, partial, INCLUDE or concurrent builds.
 - **Isolation:** SERIALIZABLE behaves like REPEATABLE READ (no SSI).
 - **Not implemented yet:**
-  - types: timetz, multidimensional arrays and array slices, uuid, jsonpath
+  - types: range types, timetz, multidimensional arrays and array slices, uuid, jsonpath
   - DEFERRABLE UNIQUE and PRIMARY KEY constraints, EXCLUDE constraints, temporal (PERIOD) foreign keys and `ALTER CONSTRAINT`
   - `UNLOGGED` tables (the word is accepted, the table is an ordinary one)
   - set-returning functions nested inside select-list expressions, LATERAL subqueries
   - `WHERE CURRENT OF`, COPY of INSERT, UPDATE, DELETE or MERGE with RETURNING, system columns other than `tableoid`, COPY's BINARY and JSON formats; SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference, except those that change data, which run once)
-  - record input, named composite types, and rows compared with subqueries
+  - rows compared with subqueries
   - password authentication
 - **Sequences:** CACHE is stored and shown but values are handed out one at a time (as with CACHE 1), and a column can own only one sequence. `log_cnt` does not restart after a checkpoint as PostgreSQL's does.
 - **UPDATE and unique keys:** an UPDATE that changes several primary or unique keys succeeds whenever the result is unique (as the SQL standard says), while PostgreSQL checks each row as it goes and fails `UPDATE t SET id = id + 1` when the next key still exists.

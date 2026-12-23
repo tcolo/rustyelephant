@@ -80,6 +80,8 @@ const T_ARRAY: u8 = 16;
 const T_BIT: u8 = 17;
 const T_BYTEA: u8 = 18;
 const T_JSONB: u8 = 19;
+const T_ENUM: u8 = 20;
+const T_RECORD: u8 = 21;
 
 pub fn encode_datum(out: &mut Vec<u8>, d: &Datum) {
     match d {
@@ -154,8 +156,17 @@ pub fn encode_datum(out: &mut Vec<u8>, d: &Datum) {
             out.extend_from_slice(&(v.len as u32).to_le_bytes());
             out.extend_from_slice(&v.bytes);
         }
-        // record values are never stored (no table column is a record)
-        Datum::Record(_) => encode_datum(out, &Datum::Text(d.to_text().unwrap_or_default())),
+        Datum::Enum(o, order) => {
+            out.push(T_ENUM);
+            out.extend_from_slice(&o.to_le_bytes());
+            out.extend_from_slice(&order.to_le_bytes());
+        }
+        // (what is stored is of a composite type, never anonymous)
+        Datum::Record(r) => {
+            out.push(T_RECORD);
+            out.extend_from_slice(&r.typ.to_le_bytes());
+            encode_row(out, &r.vals);
+        }
         Datum::Array(a) => {
             out.push(T_ARRAY);
             out.extend_from_slice(&a.lower.to_le_bytes());
@@ -208,6 +219,11 @@ pub fn decode_datum(r: &mut Reader) -> Option<Datum> {
             Datum::Bit(std::sync::Arc::new(crate::adt::varbit::VarBit { len, bytes }))
         }
         T_BYTEA => Datum::Bytea(std::sync::Arc::new(r.bytes()?.to_vec())),
+        T_ENUM => Datum::Enum(u32::from_le_bytes(r.take(4)?.try_into().ok()?), f64::from_le_bytes(r.take(8)?.try_into().ok()?)),
+        T_RECORD => {
+            let typ = u32::from_le_bytes(r.take(4)?.try_into().ok()?);
+            crate::types::RecordVal::of_type(decode_row(r)?, typ)
+        }
         T_JSONB => Datum::Jsonb(std::sync::Arc::new(crate::adt::json::Jb::decode(&mut r.bytes()?)?)),
         _ => return None,
     })
@@ -242,7 +258,8 @@ pub fn encoded_len(row: &[Datum]) -> usize {
         .map(|d| match d {
             Datum::Null => 1,
             Datum::Bool(_) => 2,
-            Datum::Record(_) => 5 + d.to_text().map_or(0, |t| t.len()),
+            Datum::Enum(..) => 13,
+            Datum::Record(r) => 5 + encoded_len(&r.vals),
             Datum::Bit(v) => 5 + v.bytes.len(),
             Datum::Bytea(v) => 5 + v.len(),
             Datum::Jsonb(j) => j.size(),

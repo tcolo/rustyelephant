@@ -5,8 +5,8 @@
 //! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 //! Portions Copyright (c) 1994, Regents of the University of California
 //!
-//! Domains, composite-type inheritance and typed tables are not ported;
-//! rustyelephant has none of those objects (getBaseType() is the identity).
+//! Composite-type inheritance and typed tables are not ported;
+//! rustyelephant has none of those objects.
 
 use super::*;
 use crate::error::{PgError, code};
@@ -64,7 +64,7 @@ pub fn can_coerce_type(input: u32, target: u32, ccontext: CoercionContext) -> bo
 
 /// ISCOMPLEX(): a composite (row) type
 fn is_complex(oid: u32) -> bool {
-    type_row(oid).is_some_and(|t| t.typtype == 'c')
+    type_row(crate::pgtype::base_oid(oid)).is_some_and(|t| t.typtype == 'c')
 }
 
 /// can_coerce_type(): can each input type be coerced to the matching
@@ -115,9 +115,14 @@ pub fn can_coerce_types(inputs: &[u32], targets: &[u32], ccontext: CoercionConte
     true
 }
 
-/// type_is_array_domain() with no domains: an array type
+/// type_is_array_domain(): an array type, or a domain over one
 fn type_is_array(oid: u32) -> bool {
-    get_element_type(oid) != 0
+    get_base_element_type(oid) != 0
+}
+
+/// get_base_element_type()
+pub fn get_base_element_type(oid: u32) -> u32 {
+    get_element_type(crate::pgtype::base_oid(oid))
 }
 
 /// verify_common_type_from_oids()
@@ -161,10 +166,11 @@ pub fn check_generic_type_consistency(actual: &[u32], declared: &[u32]) -> bool 
             if actual_type == UNKNOWNOID {
                 continue;
             }
+            let actual_type = crate::pgtype::base_oid(actual_type);
             if array_typeid != 0 && actual_type != array_typeid {
                 return false;
             }
-            array_typeid = actual_type;
+            array_typeid = crate::pgtype::base_oid(actual_type); // flatten domains
         } else if decl_type == ANYRANGEOID {
             if actual_type == UNKNOWNOID {
                 continue;
@@ -194,7 +200,7 @@ pub fn check_generic_type_consistency(actual: &[u32], declared: &[u32]) -> bool 
             if actual_type == UNKNOWNOID {
                 continue;
             }
-            let elem_type = get_element_type(actual_type);
+            let elem_type = get_base_element_type(actual_type);
             if elem_type == 0 {
                 return false; // not an array
             }
@@ -422,10 +428,11 @@ pub fn enforce_generic_type_consistency(actual: &[u32], declared: &mut [u32], re
             if allow_poly && decl_type == actual_type {
                 continue;
             }
+            let actual_type = crate::pgtype::base_oid(actual_type);
             if array_typeid != 0 && actual_type != array_typeid {
                 return Err(not_alike("anyarray", array_typeid, actual_type));
             }
-            array_typeid = actual_type;
+            array_typeid = crate::pgtype::base_oid(actual_type); // flatten domains
         } else if decl_type == ANYRANGEOID {
             n_poly_args += 1;
             if actual_type == UNKNOWNOID {
@@ -473,7 +480,7 @@ pub fn enforce_generic_type_consistency(actual: &[u32], declared: &mut [u32], re
             if allow_poly && decl_type == actual_type {
                 continue;
             }
-            let elem = get_element_type(actual_type);
+            let elem = get_base_element_type(actual_type);
             if elem == 0 {
                 return Err(mismatch(format!(
                     "argument declared anycompatiblearray is not an array but type {}",
@@ -843,7 +850,8 @@ pub fn is_polymorphic_type_family1(oid: u32) -> bool {
 
 /// find_coercion_pathway()
 pub fn find_coercion_pathway(target: u32, source: u32, ccontext: CoercionContext) -> CoercionPath {
-    // (no domains: base types are the types themselves)
+    // a domain is what it is over
+    let (target, source) = (crate::pgtype::base_oid(target), crate::pgtype::base_oid(source));
     if source == target {
         return CoercionPath::RelabelType;
     }
@@ -892,6 +900,7 @@ pub fn find_coercion_pathway(target: u32, source: u32, ccontext: CoercionContext
 
 /// IsBinaryCoercible()
 pub fn is_binary_coercible(source: u32, target: u32) -> bool {
+    let source = if source == target { source } else { crate::pgtype::base_oid(source) };
     if source == target || target == ANYOID || target == ANYELEMENTOID || target == ANYCOMPATIBLEOID {
         return true;
     }
@@ -899,6 +908,13 @@ pub fn is_binary_coercible(source: u32, target: u32) -> bool {
         return true;
     }
     if (target == ANYNONARRAYOID || target == ANYCOMPATIBLENONARRAYOID) && get_element_type(source) == 0 {
+        return true;
+    }
+    if target == ANYENUMOID && type_is_enum(source) {
+        return true;
+    }
+    // any composite type is OK for RECORD, and its arrays for record[]
+    if (target == RECORDOID && is_complex(source)) || (target == RECORDARRAYOID && is_complex(get_element_type(source))) {
         return true;
     }
     matches!(cast_row(source, target), Some(c) if c.method == 'b' && c.context == 'i')
@@ -914,8 +930,11 @@ pub fn select_common_type_from_oids(types: &[u32]) -> Result<u32, (u32, u32)> {
     if ptype != UNKNOWNOID && types.iter().all(|t| *t == ptype) {
         return Ok(ptype);
     }
+    // domains count as their base types
+    ptype = crate::pgtype::base_oid(ptype);
     let (mut pcategory, mut pispreferred) = type_category_preferred(ptype);
     for &ntype in &types[1..] {
+        let ntype = crate::pgtype::base_oid(ntype);
         // move on to next one if no new information...
         if ntype != UNKNOWNOID && ntype != ptype {
             let (ncategory, nispreferred) = type_category_preferred(ntype);

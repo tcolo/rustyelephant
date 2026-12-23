@@ -1,0 +1,909 @@
+//! CREATE, ALTER and DROP of types and domains
+//! (src/backend/commands/typecmds.c, and AddEnumLabel(), RenameEnumLabel()
+//! of catalog/pg_enum.c).
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
+
+use crate::analyze::{SessionInfo, errpos};
+use crate::ast::{AlterTypeAction, AttrCmd, DomainConstraint, DomainConstraintKind, Expr, TypeAttr, TypeDef, TypeName};
+use crate::catalog::{Catalog, Table};
+use crate::domains::{Checks, bind_check};
+use crate::engine::{Database, ExecResult};
+use crate::error::{PgError, PgResult, code};
+use crate::exec::{ExecCtx, NoRows, eval};
+use crate::names;
+use crate::pg_err;
+use crate::pgcat::{self, format_type_be, quote_identifier};
+use crate::pgtype::{self, Composite, Domain, DomainCheck, Kind, Label, NotNull, Types, UserType};
+use crate::schema::{self, Object};
+use crate::storage::{CATALOG_TREE, Storage, Txn, WriteMode};
+use crate::types::{DataType, Datum, RecordVal};
+use std::sync::Arc;
+
+fn write(storage: &Storage, txn: &Txn, t: &UserType, new: bool) -> PgResult<()> {
+    let key = pgtype::catalog_key(t.oid);
+    if !new {
+        storage.mark_ddl(txn, t.oid)?;
+        delete(storage, txn, t.oid)?;
+    }
+    crate::engine::catalog_insert(storage, txn, &key, t.oid, &pgtype::save(t), "type")
+}
+
+pub fn delete(storage: &Storage, txn: &Txn, oid: u32) -> PgResult<()> {
+    storage.write(txn, CATALOG_TREE, vec![Datum::Text(pgtype::catalog_key(oid))], WriteMode::Delete, None)?;
+    Ok(())
+}
+
+fn exists(key: &str) -> PgError {
+    PgError::new(code::DUPLICATE_OBJECT, format!("type \"{}\" already exists", names::bare(key)))
+}
+
+/// Is there a type where one of this name is to be made? An array type is
+/// renamed out of the way (moveArrayTypeName())
+pub fn make_room(storage: &Storage, txn: &Txn, types: &Types, key: &str) -> PgResult<bool> {
+    let Some(oid) = types.named(key) else { return Ok(true) };
+    let array_of = types.list().into_iter().find(|t| t.array_oid == oid).cloned();
+    match array_of {
+        Some(t) if t.own() => {
+            let mut t = (*t).clone();
+            t.array_name = pgtype::array_name(types, &names::beside(key, &t.array_name));
+            write(storage, txn, &t, false)?;
+            Ok(true)
+        }
+        Some(_) => Ok(true),
+        None => Ok(false),
+    }
+}
+
+/// heap_create_with_catalog(): a relation needs its name as a type's too
+pub fn check_relation(storage: &Storage, txn: &Txn, cat: &Catalog, key: &str) -> PgResult<()> {
+    if cat.types.named(key).and_then(|o| cat.types.get(o)).is_some_and(|t| !t.own()) || make_room(storage, txn, &cat.types, key)? {
+        return Ok(());
+    }
+    Err(exists(key).with_hint("A relation has an associated type of the same name, so you must use a name that doesn't conflict with any existing type."))
+}
+
+pub fn create(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, key: &str, def: &TypeDef) -> PgResult<ExecResult> {
+    let storage = &db.storage;
+    let shell = cat.types.named(key).and_then(|o| cat.types.get(o)).filter(|t| t.kind == Kind::Shell).cloned();
+    let domain = matches!(def, TypeDef::Domain { .. });
+    if (shell.is_none() || matches!(def, TypeDef::Shell) || domain) && !make_room(storage, txn, &cat.types, key)? {
+        return Err(exists(key));
+    }
+    let oid = match &shell {
+        Some(t) => t.oid,
+        None => storage.alloc_oid(),
+    };
+    let kind = match def {
+        TypeDef::Shell => Kind::Shell,
+        TypeDef::Enum(labels) => {
+            let mut out: Vec<Label> = Vec::new();
+            for l in labels {
+                check_label(l)?;
+                if out.iter().any(|o| o.label == *l) {
+                    return pg_err!(code::DUPLICATE_OBJECT, "enum label \"{l}\" used more than once");
+                }
+                let n = out.len() + 1;
+                out.push(Label { oid: storage.alloc_oid(), order: n as f64, shown: n as f32, label: l.clone() });
+            }
+            Kind::Enum(out)
+        }
+        TypeDef::Composite(attrs) => {
+            if cat.relation_exists(key) {
+                return pg_err!(code::DUPLICATE_TABLE, "relation \"{key}\" already exists");
+            }
+            let mut desc: Vec<(String, DataType)> = Vec::new();
+            for a in attrs {
+                let ty = attribute_type(a)?;
+                if desc.iter().any(|d| d.0 == a.name) {
+                    return pg_err!(code::DUPLICATE_COLUMN, "column \"{}\" specified more than once", a.name);
+                }
+                desc.push((a.name.clone(), ty));
+            }
+            Kind::Composite(Composite { relid: storage.alloc_oid(), desc: Arc::new(desc), alone: true, comments: vec![] })
+        }
+        TypeDef::Domain { ty, collation, constraints } => Kind::Domain(define_domain(storage, cat, info, key, ty, *collation, constraints)?),
+    };
+    let array = kind != Kind::Shell;
+    let t = UserType {
+        oid,
+        key: key.to_string(),
+        array_oid: if array { storage.alloc_oid() } else { 0 },
+        array_name: if array { pgtype::array_name(&cat.types, key) } else { String::new() },
+        comment: None,
+        kind,
+    };
+    write(storage, txn, &t, shell.is_none())?;
+    Ok(ExecResult::command(if domain { "CREATE DOMAIN" } else { "CREATE TYPE" }))
+}
+
+/// CheckAttributeType()
+fn attribute_type(a: &TypeAttr) -> PgResult<DataType> {
+    let ty = a.ty.resolve()?;
+    if matches!(ty, DataType::Void | DataType::Unknown | DataType::Record) {
+        return pg_err!("42P16", "column \"{}\" has pseudo-type {}", a.name, ty.name());
+    }
+    if a.collation && pgcat::type_row(ty.oid()).is_some_and(|r| r.collation == 0) {
+        return Err(errpos(PgError::new(code::DATATYPE_MISMATCH, format!("collations are not supported by type {}", ty.name())), a.ty.loc.get()));
+    }
+    Ok(ty)
+}
+
+fn check_label(l: &str) -> PgResult<()> {
+    if l.len() > 63 {
+        return Err(PgError::new(code::INVALID_NAME, format!("invalid enum label \"{l}\"")).with_detail("Labels must be 63 bytes or less."));
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------------------
+// Domains
+// ----------------------------------------------------------------------
+
+fn define_domain(storage: &Storage, cat: &Catalog, info: &SessionInfo, key: &str, tn: &TypeName, collation: bool, constraints: &[DomainConstraint]) -> PgResult<Domain> {
+    use DomainConstraintKind as K;
+    let pseudo = pgcat::type_named(&tn.name).is_some_and(|t| t.typtype == 'p');
+    if pseudo {
+        return Err(errpos(PgError::new(code::DATATYPE_MISMATCH, format!("\"{}\" is not a valid base type for a domain", tn.name)), tn.loc.get()));
+    }
+    let base = tn.resolve().map_err(|e| errpos(e, tn.loc.get()))?;
+    if collation && pgcat::type_row(base.oid()).is_some_and(|r| r.collation == 0) {
+        return Err(errpos(PgError::new(code::DATATYPE_MISMATCH, format!("collations are not supported by type {}", format_type_be(base.oid()))), tn.loc.get()));
+    }
+    let mut d = Domain { base: base.clone(), default: None, not_null: None, checks: vec![] };
+    let (mut saw_default, mut null) = (false, None);
+    let mut not_null_name = None;
+    for c in constraints {
+        let at = |state: &'static str, m: &str| Err(errpos(PgError::new(state, m), c.loc.get()));
+        match &c.kind {
+            K::Default(e) => {
+                if saw_default {
+                    return at("42601", "multiple default expressions");
+                }
+                saw_default = true;
+                d.default = cook_default(cat, info, key, &base, e)?;
+            }
+            K::NotNull { no_inherit } => {
+                match null {
+                    Some(true) => return at("42601", "conflicting NULL/NOT NULL constraints"),
+                    Some(false) => return at("42P17", "redundant NOT NULL constraint definition"),
+                    None => {}
+                }
+                if *no_inherit {
+                    return at("42P17", "not-null constraints for domains cannot be marked NO INHERIT");
+                }
+                null = Some(false);
+                not_null_name = Some(c.name.clone());
+            }
+            K::Null => {
+                if null == Some(false) {
+                    return at("42601", "conflicting NULL/NOT NULL constraints");
+                }
+                null = Some(true);
+            }
+            K::Check { no_inherit: true, .. } => return at("42P17", "check constraints for domains cannot be marked NO INHERIT"),
+            K::Check { .. } => {}
+            K::Refused(state, m) => return at(state, m),
+        }
+    }
+    // the constraints are made after the domain is
+    if let Some(name) = not_null_name {
+        d.not_null = Some(NotNull { name: constraint_name(cat, key, &d, name.as_deref(), "not_null")?, oid: storage.alloc_oid(), comment: None });
+    }
+    for c in constraints {
+        if let K::Check { expr, .. } = &c.kind {
+            add_check(storage, cat, info, key, &mut d, c.name.as_deref(), expr, true)?;
+        }
+    }
+    Ok(d)
+}
+
+/// cookDefault(): None if it is just NULL
+fn cook_default(cat: &Catalog, info: &SessionInfo, key: &str, base: &DataType, e: &Expr) -> PgResult<Option<Expr>> {
+    crate::engine::check_default(cat, info, e, names::bare(key), base).map_err(|x| crate::analyze::assign_errpos(x, e))?;
+    if !matches!(base, DataType::Domain(_)) && matches!(e, Expr::Literal(crate::ast::Literal::Null, _)) {
+        return Ok(None);
+    }
+    Ok(Some(e.clone()))
+}
+
+/// ChooseConstraintName(), or the name given if it is free
+fn constraint_name(cat: &Catalog, key: &str, d: &Domain, given: Option<&str>, label: &str) -> PgResult<String> {
+    let mine = |n: &str| d.checks.iter().any(|c| c.name == n) || d.not_null.as_ref().is_some_and(|c| c.name == n);
+    if let Some(n) = given {
+        if mine(n) {
+            return pg_err!(code::DUPLICATE_OBJECT, "constraint \"{n}\" for domain \"{}\" already exists", names::bare(key));
+        }
+        return Ok(n.to_string());
+    }
+    let schema = names::schema_of(key);
+    let taken = |n: &str| {
+        mine(n)
+            || cat.types.list().iter().filter(|t| names::schema_of(&t.key) == schema).filter_map(|t| t.domain()).any(|d| d.checks.iter().any(|c| c.name == n) || d.not_null.as_ref().is_some_and(|c| c.name == n))
+            || cat.tables.values().filter(|t| names::schema_of(&t.name) == schema).any(|t| t.checks.iter().any(|c| c.name == n) || t.fkeys.iter().any(|c| c.name == n) || t.unique.iter().any(|c| c.name == n))
+    };
+    let base = format!("{}_{label}", names::bare(key));
+    Ok(std::iter::once(base.clone()).chain((1..).map(|i| format!("{base}{i}"))).find(|n| !taken(n)).expect("a free name"))
+}
+
+/// domainAddCheckConstraint()
+#[allow(clippy::too_many_arguments)]
+fn add_check(storage: &Storage, cat: &Catalog, info: &SessionInfo, key: &str, d: &mut Domain, name: Option<&str>, expr: &Expr, valid: bool) -> PgResult<()> {
+    let name = constraint_name(cat, key, d, name, "check")?;
+    if crate::analyze::contains_sublink(expr) {
+        return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot use subquery in check constraint");
+    }
+    bind_check(cat, info, &d.base, expr)?;
+    d.checks.push(DomainCheck { name, oid: storage.alloc_oid(), expr: expr.clone(), valid, comment: None });
+    Ok(())
+}
+
+/// get_rels_with_domain(): the tables with columns of the domain (or of a
+/// domain over it), and which columns
+fn tables_with<'c>(cat: &'c Catalog, oid: u32) -> PgResult<Vec<(&'c Table, Vec<usize>)>> {
+    let over = |t: &DataType| {
+        let mut t = t.clone();
+        while let DataType::Domain(o) = t {
+            if o == oid {
+                return true;
+            }
+            t = pgtype::get(o).and_then(|d| d.domain().map(|d| d.base.clone())).unwrap_or(DataType::Void);
+        }
+        false
+    };
+    let mut out = Vec::new();
+    for t in cat.tables.values() {
+        let cols: Vec<usize> = (0..t.columns.len()).filter(|i| over(&t.columns[*i].ty)).collect();
+        if let Some(c) = t.columns.iter().find(|c| !over(&c.ty) && contains(&c.ty, &over)) {
+            return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot alter type \"{}\" because column \"{}.{}\" uses it", names::bare(&pgtype::get(oid).map_or(String::new(), |t| t.key.clone())), names::bare(&t.name), c.name);
+        }
+        if !cols.is_empty() {
+            out.push((t, cols));
+        }
+    }
+    out.sort_by_key(|x| x.0.oid);
+    Ok(out)
+}
+
+/// Is there a part of such a type in values of `ty`?
+fn contains(ty: &DataType, what: &dyn Fn(&DataType) -> bool) -> bool {
+    what(ty)
+        || match ty {
+            DataType::Array(e) => contains(e, what),
+            DataType::Composite(o) => pgtype::row_desc(*o).unwrap_or_default().iter().any(|c| contains(&c.1, what)),
+            DataType::Domain(_) => contains(&pgtype::base_type(ty), what),
+            _ => false,
+        }
+}
+
+fn validate_not_null(storage: &Storage, txn: &Txn, cat: &Catalog, oid: u32) -> PgResult<()> {
+    for (t, cols) in tables_with(cat, oid)? {
+        storage.mark_ddl_index(txn, t.oid)?;
+        for (_, row) in storage.scan(txn, t.oid)? {
+            if let Some(i) = cols.iter().find(|i| row.get(**i).is_none_or(Datum::is_null)) {
+                return pg_err!(code::NOT_NULL_VIOLATION, "column \"{}\" of table \"{}\" contains null values", t.columns[*i].name, t.name);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_check(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, oid: u32, d: &Domain, e: &Expr) -> PgResult<()> {
+    let e = bind_check(cat, info, &d.base, e)?;
+    let ctx = ExecCtx::new(cat, &NoRows, &[], info);
+    for (t, cols) in tables_with(cat, oid)? {
+        storage.mark_ddl_index(txn, t.oid)?;
+        for (_, row) in storage.scan(txn, t.oid)? {
+            for i in &cols {
+                let v = vec![row.get(*i).cloned().unwrap_or(Datum::Null)];
+                if eval(&e, &v, &ctx, None)? == Datum::Bool(false) {
+                    return pg_err!(code::CHECK_VIOLATION, "column \"{}\" of table \"{}\" contains values that violate the new constraint", t.columns[*i].name, t.name);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------------------
+// ALTER
+// ----------------------------------------------------------------------
+
+/// The type that a command names
+fn named(cat: &Catalog, tn: &TypeName) -> PgResult<Arc<UserType>> {
+    let shown = |oid| format_type_be(oid);
+    match pgtype::token_oid(&tn.name) {
+        Some(oid) => match cat.types.get(oid) {
+            Some(t) => Ok(t.clone()),
+            None => {
+                let elem = pgcat::get_element_type(oid);
+                Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("cannot alter array type {}", shown(oid))).with_hint(format!("You can alter type {}, which will alter the array type as well.", shown(elem))))
+            }
+        },
+        None => match pgcat::type_named(&tn.name).or_else(|| tn.resolve().ok().and_then(|t| pgcat::type_row(t.oid()))) {
+            Some(t) => Err(PgError::new("42501", format!("must be owner of type {}", format_type_be(t.oid)))),
+            None => Err(crate::resolve::missing_type(&tn.name)),
+        },
+    }
+}
+
+fn not_domain(t: &UserType) -> PgError {
+    PgError::new(code::WRONG_OBJECT_TYPE, format!("{} is not a domain", format_type_be(t.oid)))
+}
+
+fn row_type(t: &UserType) -> PgError {
+    PgError::new(code::WRONG_OBJECT_TYPE, format!("{} is a table's row type", format_type_be(t.oid))).with_hint("Use ALTER TABLE instead.")
+}
+
+pub fn alter(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, domain: bool, tn: &TypeName, action: &AlterTypeAction, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
+    use AlterTypeAction as A;
+    let storage = &db.storage;
+    let mut r = ExecResult::command(if domain { "ALTER DOMAIN" } else { "ALTER TYPE" });
+    if domain && pgtype::token_oid(&tn.name).is_none() && (pgcat::type_named(&tn.name).is_some() || tn.resolve().is_ok()) {
+        return pg_err!(code::WRONG_OBJECT_TYPE, "{} is not a domain", format_type_be(tn.resolve()?.oid()));
+    }
+    let old = named(cat, tn)?;
+    if domain && old.domain().is_none() {
+        return Err(not_domain(&old));
+    }
+    let mut t = (*old).clone();
+    match action {
+        A::Rename(to) => {
+            if !old.own() {
+                return Err(row_type(&old));
+            }
+            rename(storage, txn, cat, &mut t, names::beside(&old.key, to))?;
+        }
+        A::Schema(to) => {
+            if !old.own() {
+                return Err(row_type(&old));
+            }
+            set_schema(storage, txn, cat, &mut t, to)?;
+        }
+        A::Owner(o) => {
+            schema::check_owner(info, o)?;
+            if !old.own() {
+                return Err(row_type(&old));
+            }
+            return Ok(r);
+        }
+        A::AddValue { .. } | A::RenameValue { .. } => {
+            let Kind::Enum(labels) = &mut t.kind else {
+                return pg_err!(code::WRONG_OBJECT_TYPE, "{} is not an enum", format_type_be(old.oid));
+            };
+            match action {
+                A::AddValue { label, if_not_exists, neighbor, after } => {
+                    if !add_label(storage, labels, label, *if_not_exists, neighbor.as_deref(), *after)? {
+                        r.notices.push(("NOTICE", format!("enum label \"{label}\" already exists, skipping")));
+                        return Ok(r);
+                    }
+                }
+                A::RenameValue { from, to } => {
+                    check_label(to)?;
+                    let i = labels.iter().position(|l| l.label == *from);
+                    let Some(i) = i else { return pg_err!(code::INVALID_PARAMETER_VALUE, "\"{from}\" is not an existing enum label") };
+                    if labels.iter().any(|l| l.label == *to) {
+                        return pg_err!(code::DUPLICATE_OBJECT, "enum label \"{to}\" already exists");
+                    }
+                    labels[i].label = to.clone();
+                }
+                _ => unreachable!(),
+            }
+        }
+        A::Attributes(cmds) => return alter_attributes(db, txn, cat, info, &old, cmds, r, ri),
+        A::RenameAttribute { from, to, .. } => {
+            let Kind::Composite(c) = &mut t.kind else { return Err(not_composite(&old)) };
+            if !old.own() {
+                return Err(not_composite(&old));
+            }
+            let mut desc = (*c.desc).clone();
+            let Some(i) = desc.iter().position(|d| d.0 == *from) else { return pg_err!(code::UNDEFINED_COLUMN, "column \"{from}\" does not exist") };
+            if desc.iter().any(|d| d.0 == *to) {
+                return pg_err!(code::DUPLICATE_COLUMN, "column \"{to}\" of relation \"{}\" already exists", names::bare(&old.key));
+            }
+            desc[i].0 = to.clone();
+            c.desc = Arc::new(desc);
+            c.comments.iter_mut().filter(|x| x.0 == *from).for_each(|x| x.0 = to.clone());
+            follow_rename(storage, txn, cat, info, &t, from, to)?;
+        }
+        _ => {
+            let Kind::Domain(d) = &mut t.kind else { return Err(not_domain(&old)) };
+            alter_domain(storage, txn, cat, info, &old, d, action, &mut r)?;
+        }
+    }
+    write(storage, txn, &t, false)?;
+    Ok(r)
+}
+
+fn not_composite(t: &UserType) -> PgError {
+    match &t.kind {
+        Kind::Composite(_) => PgError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not a composite type", names::bare(&t.key))),
+        _ => PgError::new(code::UNDEFINED_TABLE, format!("relation \"{}\" does not exist", names::bare(&t.key))),
+    }
+}
+
+/// RenameTypeInternal()
+fn rename(storage: &Storage, txn: &Txn, cat: &Catalog, t: &mut UserType, to: String) -> PgResult<()> {
+    if !make_room(storage, txn, &cat.types, &to)? {
+        return Err(exists(&to));
+    }
+    if t.composite().is_some() && cat.relation_exists(&to) {
+        return pg_err!(code::DUPLICATE_TABLE, "relation \"{}\" already exists", names::bare(&to));
+    }
+    t.key = to;
+    t.array_name = pgtype::array_name(&cat.types, &t.key);
+    Ok(())
+}
+
+/// AlterTypeNamespace()
+fn set_schema(storage: &Storage, txn: &Txn, cat: &Catalog, t: &mut UserType, to: &str) -> PgResult<()> {
+    if !cat.schemas.contains_key(to) {
+        return Err(names::no_schema(to));
+    }
+    schema::check_move(names::schema_of(&t.key), to)?;
+    let key = names::key(to, names::bare(&t.key));
+    if key == t.key {
+        return Ok(());
+    }
+    if cat.types.named(&key).is_some() {
+        return pg_err!(code::DUPLICATE_OBJECT, "type \"{}\" already exists in schema \"{to}\"", names::bare(&key));
+    }
+    if let Some(s) = cat.schemas.get(to) {
+        storage.mark_ddl_use(txn, s.oid)?;
+    }
+    t.key = key;
+    t.array_name = pgtype::array_name(&cat.types, &t.key);
+    Ok(())
+}
+
+/// AddEnumLabel(). false: it is there already
+fn add_label(storage: &Storage, labels: &mut Vec<Label>, new: &str, skip: bool, neighbor: Option<&str>, after: bool) -> PgResult<bool> {
+    check_label(new)?;
+    if labels.iter().any(|l| l.label == new) {
+        return if skip { Ok(false) } else { pg_err!(code::DUPLICATE_OBJECT, "enum label \"{new}\" already exists") };
+    }
+    let mut at = labels.len();
+    if let Some(n) = neighbor {
+        let Some(i) = labels.iter().position(|l| l.label == n) else { return pg_err!(code::INVALID_PARAMETER_VALUE, "\"{n}\" is not an existing enum label") };
+        at = i + after as usize;
+    }
+    // (halfway between its neighbors, or next to the first or last one)
+    fn place<T: Copy>(v: &[T], at: usize, one: T, mid: impl Fn(T, T) -> T, step: impl Fn(T, T, bool) -> T) -> T {
+        match (at.checked_sub(1).map(|i| v[i]), v.get(at)) {
+            (None, None) => one,
+            (Some(a), None) => step(a, one, true),
+            (None, Some(b)) => step(*b, one, false),
+            (Some(a), Some(b)) => mid(a, *b),
+        }
+    }
+    let orders: Vec<f64> = labels.iter().map(|l| l.order).collect();
+    let order = place(&orders, at, 1.0, |a, b| (a + b) / 2.0, |a, o, up| if up { a + o } else { a - o });
+    if orders.contains(&order) {
+        return pg_err!(code::PROGRAM_LIMIT_EXCEEDED, "too many labels were added at this place of the enum");
+    }
+    loop {
+        let v: Vec<f32> = labels.iter().map(|l| l.shown).collect();
+        let shown = place(&v, at, 1.0, |a, b| (a + b) / 2.0, |a, o, up| if up { a + o } else { a - o });
+        if v.contains(&shown) {
+            // RenumberEnumType()
+            labels.iter_mut().enumerate().for_each(|(i, l)| l.shown = (i + 1) as f32);
+            continue;
+        }
+        labels.insert(at, Label { oid: storage.alloc_oid(), order, shown, label: new.to_string() });
+        return Ok(true);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn alter_domain(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, t: &UserType, d: &mut Domain, action: &AlterTypeAction, r: &mut ExecResult) -> PgResult<()> {
+    use AlterTypeAction as A;
+    let me = names::bare(&t.key);
+    let missing = |n: &str| format!("constraint \"{n}\" of domain \"{me}\" does not exist");
+    match action {
+        A::SetDefault(e) => d.default = e.as_ref().map(|e| cook_default(cat, info, &t.key, &d.base, e)).transpose()?.flatten(),
+        A::SetNotNull(false) => d.not_null = None,
+        A::SetNotNull(true) if d.not_null.is_some() => {}
+        A::SetNotNull(true) => {
+            validate_not_null(storage, txn, cat, t.oid)?;
+            d.not_null = Some(NotNull { name: constraint_name(cat, &t.key, d, None, "not_null")?, oid: storage.alloc_oid(), comment: None });
+        }
+        A::AddConstraint(c) => match &c.kind {
+            DomainConstraintKind::Check { no_inherit: true, .. } => return Err(errpos(PgError::new("42P17", "check constraints for domains cannot be marked NO INHERIT"), c.loc.get())),
+            DomainConstraintKind::Check { expr, not_valid, .. } => {
+                add_check(storage, cat, info, &t.key, d, c.name.as_deref(), expr, !not_valid)?;
+                if !not_valid {
+                    validate_check(storage, txn, cat, info, t.oid, d, expr)?;
+                }
+            }
+            DomainConstraintKind::NotNull { .. } => {
+                if d.not_null.is_none() {
+                    let name = constraint_name(cat, &t.key, d, c.name.as_deref(), "not_null")?;
+                    validate_not_null(storage, txn, cat, t.oid)?;
+                    d.not_null = Some(NotNull { name, oid: storage.alloc_oid(), comment: None });
+                }
+            }
+            _ => unreachable!("the parser lets no others through"),
+        },
+        A::DropConstraint { name, if_exists, .. } => {
+            let n = d.checks.len();
+            d.checks.retain(|c| c.name != *name);
+            if d.checks.len() == n {
+                if d.not_null.as_ref().is_some_and(|c| c.name == *name) {
+                    d.not_null = None;
+                } else if *if_exists {
+                    r.notices.push(("NOTICE", format!("{}, skipping", missing(name))));
+                } else {
+                    return pg_err!(code::UNDEFINED_OBJECT, "{}", missing(name));
+                }
+            }
+        }
+        A::ValidateConstraint(name) => {
+            let Some(i) = d.checks.iter().position(|c| c.name == *name) else {
+                if d.not_null.as_ref().is_some_and(|c| c.name == *name) {
+                    return pg_err!(code::WRONG_OBJECT_TYPE, "constraint \"{name}\" of domain \"{me}\" is not a check constraint");
+                }
+                return pg_err!(code::UNDEFINED_OBJECT, "{}", missing(name));
+            };
+            if !d.checks[i].valid {
+                validate_check(storage, txn, cat, info, t.oid, d, &d.checks[i].expr)?;
+                d.checks[i].valid = true;
+            }
+        }
+        A::RenameConstraint { from, to } => {
+            if !d.checks.iter().any(|c| c.name == *from) && d.not_null.as_ref().is_none_or(|c| c.name != *from) {
+                return pg_err!(code::UNDEFINED_OBJECT, "constraint \"{from}\" for domain {} does not exist", t.shown());
+            }
+            if d.checks.iter().any(|c| c.name == *to) || d.not_null.as_ref().is_some_and(|c| c.name == *to) {
+                return pg_err!(code::DUPLICATE_OBJECT, "constraint \"{to}\" for domain {} already exists", t.shown());
+            }
+            d.checks.iter_mut().filter(|c| c.name == *from).for_each(|c| c.name = to.clone());
+            d.not_null.iter_mut().filter(|c| c.name == *from).for_each(|c| c.name = to.clone());
+        }
+        _ => unreachable!("not an action on domains"),
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------------------
+// ALTER TYPE ... ADD, DROP, ALTER ATTRIBUTE
+// ----------------------------------------------------------------------
+
+/// What cannot do without a composite type's attributes as they are
+enum User {
+    DomainCheck(u32, String, PgError),
+    Check(String, String, PgError),
+    View(String),
+}
+
+impl User {
+    fn same(&self, other: &User) -> bool {
+        match (self, other) {
+            (User::DomainCheck(o, n, _), User::DomainCheck(p, m, _)) => o == p && n == m,
+            (User::Check(o, n, _), User::Check(p, m, _)) => o == p && n == m,
+            (User::View(n), User::View(m)) => n == m,
+            _ => false,
+        }
+    }
+}
+
+/// The expressions and views that work now and would not with the type
+/// changed to `new`
+fn broken_by(cat: &Catalog, info: &SessionInfo, new: &UserType) -> Vec<User> {
+    let mut changed = cat.clone();
+    let mut types = (*cat.types).clone();
+    types.add(new.clone());
+    changed.types = Arc::new(types);
+    let run = |cat: &Catalog| {
+        pgtype::enter(cat.types.clone());
+        let mut v = Vec::new();
+        for t in cat.types.list().into_iter().filter(|t| t.own()) {
+            if let Some(d) = t.domain() {
+                v.extend(d.checks.iter().filter_map(|c| Some(User::DomainCheck(t.oid, c.name.clone(), crate::domains::bind_check(cat, info, &d.base, &c.expr).err()?))));
+            }
+        }
+        for t in cat.tables.values() {
+            for c in &t.checks {
+                let mut b = crate::analyze::Binder::plain(cat, info);
+                b.push_table_scope(t, None);
+                if let Err(e) = b.bind_bool(&c.expr, "CHECK") {
+                    v.push(User::Check(t.name.clone(), c.name.clone(), PgError { position: None, ..e }));
+                }
+            }
+        }
+        for w in cat.views.values() {
+            if crate::views::query_columns(cat, info, &w.query).is_err() {
+                v.push(User::View(w.name.clone()));
+            }
+        }
+        v
+    };
+    let after = run(&changed);
+    let before = run(cat);
+    after.into_iter().filter(|a| !before.iter().any(|b| a.same(b))).collect()
+}
+
+/// RENAME ATTRIBUTE: the constraints of domains name it
+fn follow_rename(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, new: &UserType, from: &str, to: &str) -> PgResult<()> {
+    fn walk(e: &mut Expr, from: &str, to: &str) {
+        if let Expr::Field { name, .. } = e
+            && name == from
+        {
+            *name = to.to_string();
+        }
+        e.for_each_child_mut(&mut |c| walk(c, from, to));
+    }
+    let mut domains: Vec<UserType> = Vec::new();
+    for u in broken_by(cat, info, new) {
+        let User::DomainCheck(oid, name, _) = u else {
+            return pg_err!(code::FEATURE_NOT_SUPPORTED, "renaming an attribute that a view or a table's constraint uses is not implemented yet");
+        };
+        if !domains.iter().any(|d| d.oid == oid) {
+            domains.push((**cat.types.get(oid).expect("just seen")).clone());
+        }
+        let d = domains.iter_mut().find(|d| d.oid == oid).expect("just added");
+        let Kind::Domain(d) = &mut d.kind else { continue };
+        d.checks.iter_mut().filter(|c| c.name == name).for_each(|c| walk(&mut c.expr, from, to));
+    }
+    for d in &domains {
+        storage.mark_ddl(txn, d.oid)?;
+        write(storage, txn, d, false)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn alter_attributes(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, t: &UserType, cmds: &[AttrCmd], mut r: ExecResult, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
+    let Some(c) = t.composite().filter(|c| c.alone) else { return Err(not_composite(t)) };
+    let mut desc = (*c.desc).clone();
+    let mut comments = c.comments.clone();
+    // what each new attribute was
+    let mut from: Vec<Option<usize>> = (0..desc.len()).map(Some).collect();
+    let me = names::bare(&t.key);
+    let missing = |n: &str| pg_err!(code::UNDEFINED_COLUMN, "column \"{n}\" of relation \"{me}\" does not exist");
+    for cmd in cmds {
+        match cmd {
+            AttrCmd::Add { attr, .. } => {
+                let ty = attribute_type(attr)?;
+                check_member(&ty, t.oid)?;
+                if desc.iter().any(|d| d.0 == attr.name) {
+                    return pg_err!(code::DUPLICATE_COLUMN, "column \"{}\" of relation \"{me}\" already exists", attr.name);
+                }
+                desc.push((attr.name.clone(), ty));
+                from.push(None);
+            }
+            AttrCmd::Drop { name, if_exists, .. } => match desc.iter().position(|d| d.0 == *name) {
+                Some(i) => {
+                    desc.remove(i);
+                    from.remove(i);
+                    comments.retain(|x| x.0 != *name);
+                }
+                None if *if_exists => r.notices.push(("NOTICE", format!("column \"{name}\" of relation \"{me}\" does not exist, skipping"))),
+                None => return missing(name),
+            },
+            AttrCmd::Alter { attr, .. } => {
+                let ty = attribute_type(attr)?;
+                let Some(i) = desc.iter().position(|d| d.0 == attr.name) else { return missing(&attr.name) };
+                used_by_column(cat, t.oid, &format!("cannot alter type \"{me}\" because "), "uses it")?;
+                desc[i].1 = ty;
+            }
+        }
+    }
+    let new = UserType { kind: Kind::Composite(Composite { relid: c.relid, desc: Arc::new(desc), alone: true, comments }), ..t.clone() };
+    // what uses each attribute that goes, and then what the new types break
+    let mut gone: Vec<(Option<(&String, bool)>, Vec<User>)> = Vec::new();
+    for cmd in cmds {
+        if let AttrCmd::Drop { name, cascade, .. } = cmd
+            && c.desc.iter().any(|d| d.0 == *name)
+        {
+            let rest = c.desc.iter().filter(|d| d.0 != *name).cloned().collect();
+            let without = UserType { kind: Kind::Composite(Composite { relid: c.relid, desc: Arc::new(rest), alone: true, comments: vec![] }), ..t.clone() };
+            let mut users = broken_by(cat, info, &without);
+            users.retain(|u| !gone.iter().any(|g| g.1.iter().any(|x| u.same(x))));
+            gone.push((Some((name, *cascade)), users));
+        }
+    }
+    if cmds.iter().any(|c| matches!(c, AttrCmd::Alter { .. })) {
+        let mut users = broken_by(cat, info, &new);
+        users.retain(|u| !gone.iter().any(|g| g.1.iter().any(|x| u.same(x))));
+        gone.push((None, users));
+    }
+    for (dropped, users) in gone {
+        if users.is_empty() {
+            continue;
+        }
+        let Some((name, cascade)) = dropped else {
+            // the constraint is parsed again (ATPostAlterTypeParse())
+            return Err(users
+                .into_iter()
+                .find_map(|u| match u {
+                    User::DomainCheck(_, _, e) | User::Check(_, _, e) => Some(e),
+                    User::View(_) => None,
+                })
+                .unwrap_or_else(|| PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot alter type of a column used by a view or rule")));
+        };
+        let told: Vec<String> = users
+            .iter()
+            .map(|u| match u {
+                User::DomainCheck(_, c, _) => format!("constraint {}", pgcat::quote_identifier(c)),
+                User::Check(t, c, _) => format!("constraint {} on table {}", pgcat::quote_identifier(c), names::shown(t)),
+                User::View(v) => format!("view {}", names::shown(v)),
+            })
+            .collect();
+        let what = format!("column {} of composite type {}", pgcat::quote_identifier(name), t.shown());
+        if !cascade {
+            let lines = told.iter().map(|u| format!("{u} depends on {what}")).collect();
+            return Err(PgError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot drop {what} because other objects depend on it"))
+                .with_detail(crate::engine::first_hundred(lines))
+                .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
+        }
+        r.notices.push(("NOTICE", crate::engine::cascade_notice(&told)));
+        for u in users {
+            let cat = db.catalog(txn, info)?;
+            match u {
+                User::DomainCheck(oid, name, _) => {
+                    let tn = TypeName { name: pgtype::token(oid), typmod: None, scale: None, loc: crate::ast::Loc::NONE };
+                    alter(db, txn, &cat, info, true, &tn, &AlterTypeAction::DropConstraint { name, if_exists: true, cascade }, ri)?;
+                }
+                User::Check(t, c, _) => schema::drop_objects(db, txn, &cat, info, &[Object::Constraint(t, c)], true, ri, &mut vec![])?,
+                User::View(v) => schema::drop_objects(db, txn, &cat, info, &[Object::View(v)], true, ri, &mut vec![])?,
+            }
+        }
+    }
+    write(&db.storage, txn, &new, false)?;
+    let same = from.len() == c.desc.len() && from.iter().enumerate().all(|(i, f)| *f == Some(i));
+    if !same {
+        reshape(&db.storage, txn, cat, info, t.oid, &from)?;
+    }
+    Ok(r)
+}
+
+/// CheckAttributeType(): a row cannot have itself in it
+pub fn check_member(ty: &DataType, of: u32) -> PgResult<()> {
+    if contains(ty, &|x| *x == DataType::Composite(of)) {
+        return pg_err!("42P16", "composite type {} cannot be made a member of itself", format_type_be(of));
+    }
+    Ok(())
+}
+
+/// find_composite_type_dependencies()
+pub fn used_by_column(cat: &Catalog, oid: u32, what: &str, how: &str) -> PgResult<()> {
+    let is = |x: &DataType| *x == DataType::Composite(oid);
+    // (what uses the array type is found first)
+    for (array, t) in [true, false].into_iter().flat_map(|a| cat.tables.values().map(move |t| (a, t))) {
+        if let Some(c) = t.columns.iter().find(|c| matches!(c.ty, DataType::Array(_)) == array && contains(&c.ty, &is)) {
+            return pg_err!(code::FEATURE_NOT_SUPPORTED, "{what}column \"{}.{}\" {how}", names::bare(&t.name), c.name);
+        }
+    }
+    Ok(())
+}
+
+/// The stored values of a composite type get and lose fields: `from` has
+/// what each of the new fields was
+pub fn reshape(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, oid: u32, from: &[Option<usize>]) -> PgResult<()> {
+    fn change(d: &mut Datum, oid: u32, from: &[Option<usize>]) {
+        match d {
+            Datum::Array(a) => {
+                let mut v = (**a).clone();
+                v.items.iter_mut().for_each(|x| change(x, oid, from));
+                *a = Arc::new(v);
+            }
+            Datum::Record(r) => {
+                let mut vals = r.vals.clone();
+                vals.iter_mut().for_each(|x| change(x, oid, from));
+                if r.typ == oid {
+                    vals = from.iter().map(|f| f.and_then(|i| vals.get(i).cloned()).unwrap_or(Datum::Null)).collect();
+                }
+                *d = RecordVal::of_type(vals, r.typ);
+            }
+            _ => {}
+        }
+    }
+    let is = |x: &DataType| *x == DataType::Composite(oid);
+    for t in cat.tables.values() {
+        let cols: Vec<usize> = (0..t.columns.len()).filter(|i| contains(&t.columns[*i].ty, &is)).collect();
+        if cols.is_empty() {
+            continue;
+        }
+        storage.mark_ddl(txn, t.oid)?;
+        crate::engine::change_rows(storage, txn, cat, info, t, &|row| cols.iter().for_each(|i| change(&mut row[*i], oid, from)))?;
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------------------
+// DROP and COMMENT
+// ----------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, domain: bool, list: &[TypeName], if_exists: bool, cascade: bool, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
+    let mut r = ExecResult::command(if domain { "DROP DOMAIN" } else { "DROP TYPE" });
+    let mut roots = Vec::new();
+    for tn in list {
+        let known = pgtype::token_oid(&tn.name).or_else(|| tn.resolve().ok().map(|t| t.oid()));
+        let Some(oid) = known else {
+            if !if_exists {
+                return Err(crate::resolve::missing_type(&tn.name));
+            }
+            // schema_does_not_exist_skipping()
+            r.notices.push((
+                "NOTICE",
+                match names::missing_schema(cat, &tn.name) {
+                    Some(s) => format!("schema \"{s}\" does not exist, skipping"),
+                    None => format!("type \"{}\" does not exist, skipping", names::dotted(&tn.name)),
+                },
+            ));
+            continue;
+        };
+        if domain && pgcat::type_row(oid).is_none_or(|t| t.typtype != 'd') {
+            return pg_err!(code::WRONG_OBJECT_TYPE, "\"{}\" is not a domain", names::dotted(&tn.name));
+        }
+        let Some(t) = cat.types.get(oid) else {
+            let e = pgcat::get_element_type(oid);
+            if oid >= pgcat::FIRST_NORMAL_OID {
+                return Err(PgError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot drop type {} because type {} requires it", format_type_be(oid), format_type_be(e))).with_hint(format!("You can drop type {} instead.", format_type_be(e))));
+            }
+            return pg_err!(code::DEPENDENT_OBJECTS_STILL_EXIST, "cannot drop type {} because it is required by the database system", format_type_be(oid));
+        };
+        if !t.own() {
+            let rel = schema::relation_described(cat, &t.key);
+            return Err(PgError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot drop type {} because {rel} requires it", t.shown())).with_hint(format!("You can drop {rel} instead.")));
+        }
+        if !roots.contains(&Object::Type(oid)) {
+            roots.push(Object::Type(oid));
+        }
+    }
+    schema::drop_objects(db, txn, cat, info, &roots, cascade, ri, &mut r.notices)?;
+    Ok(r)
+}
+
+/// COMMENT ON TYPE, DOMAIN and the constraints of domains
+pub fn comment(storage: &Storage, txn: &Txn, cat: &Catalog, tn: &TypeName, constraint: Option<&str>, domain: bool, text: Option<String>) -> PgResult<ExecResult> {
+    let t = named(cat, tn)?;
+    if domain && t.domain().is_none() {
+        return Err(if constraint.is_some() { not_domain(&t) } else { PgError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is not a domain", names::dotted(names::bare(&t.key)))) });
+    }
+    if !t.own() {
+        return pg_err!(code::FEATURE_NOT_SUPPORTED, "COMMENT ON TYPE of a table's row type is not implemented yet");
+    }
+    let mut t = (*t).clone();
+    match (constraint, &mut t.kind) {
+        (Some(n), Kind::Domain(d)) => {
+            if let Some(c) = d.checks.iter_mut().find(|c| c.name == n) {
+                c.comment = text;
+            } else if let Some(c) = d.not_null.as_mut().filter(|c| c.name == n) {
+                c.comment = text;
+            } else {
+                return pg_err!(code::UNDEFINED_OBJECT, "constraint \"{n}\" for domain {} does not exist", quote_identifier(names::bare(&t.key)));
+            }
+        }
+        _ => t.comment = text,
+    }
+    write(storage, txn, &t, false)?;
+    Ok(ExecResult::command("COMMENT"))
+}
+
+/// COMMENT ON COLUMN of a composite type
+pub fn comment_attribute(storage: &Storage, txn: &Txn, t: &UserType, name: &str, text: Option<String>) -> PgResult<ExecResult> {
+    let mut t = t.clone();
+    let me = names::bare(&t.key).to_string();
+    let Kind::Composite(c) = &mut t.kind else { return Err(PgError::new(code::UNDEFINED_TABLE, format!("relation \"{me}\" does not exist"))) };
+    if !c.desc.iter().any(|d| d.0 == name) {
+        return pg_err!(code::UNDEFINED_COLUMN, "column \"{name}\" of relation \"{me}\" does not exist");
+    }
+    c.comments.retain(|x| x.0 != name);
+    c.comments.extend(text.map(|s| (name.to_string(), s)));
+    storage.mark_ddl_shared(txn, t.oid)?;
+    write(storage, txn, &t, false)?;
+    Ok(ExecResult::command("COMMENT"))
+}
+
+/// What a value given as text is, checked: domain_in(), array_in(),
+/// record_in()
+pub fn input(cat: &Catalog, info: &SessionInfo, s: &str, ty: &DataType) -> PgResult<Datum> {
+    let d = crate::syscat::datum_in(cat, info, s, ty)?;
+    if let Some(c) = Checks::new(cat, info, ty)? {
+        c.run_alone(&d, cat, info)?;
+    }
+    Ok(d)
+}

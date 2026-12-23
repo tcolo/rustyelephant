@@ -23,8 +23,9 @@ pub enum PlType {
     /// refcursor: the name of a cursor
     Cursor,
     Record,
-    /// the rows of a table or view
-    Rel(String, RowDesc),
+    /// a composite type, or a domain over one, or the rows of a table or
+    /// view (0: of the catalog's)
+    Rel(u32, RowDesc),
 }
 
 #[derive(Debug, Clone)]
@@ -489,6 +490,14 @@ impl<'a> Gram<'a> {
             let is_kw = !quoted && names.len() == 1;
             let assign = matches!(get(start + n), Token::LBracket) || matches!(get(start + n), Token::Op(o) if o == "=" || o == ":=");
             let found = if self.lookup == Lookup::Normal && (names.len() > 1 || !self.at_start || assign) { self.find_datum(&names) } else { None };
+            // record.field.more: what is behind the field is left
+            let found = found.or_else(|| {
+                let d = if self.lookup == Lookup::Normal && names.len() == 3 { self.find_datum(&names[..2]) } else { None };
+                d.filter(|d| matches!(self.vars[*d], Var::Field { .. })).inspect(|_| {
+                    names.pop();
+                    n -= 2;
+                })
+            });
             match found {
                 Some(d) => Tk::Datum(d, names, is_kw),
                 None if names.len() > 1 => Tk::CWord(names),
@@ -1055,6 +1064,7 @@ impl<'a> Gram<'a> {
                 if array {
                     ty = match ty {
                         PlType::Scalar(t @ DataType::Array(_)) => PlType::Scalar(t),
+                        PlType::Rel(o, _) if o != 0 => PlType::Scalar(DataType::Array(Box::new(DataType::from_oid(o).unwrap_or(DataType::Composite(o))))),
                         PlType::Scalar(t) => PlType::Scalar(DataType::Array(Box::new(t))),
                         _ => return pg_err!(code::FEATURE_NOT_SUPPORTED, "arrays of row types are not implemented yet"),
                     };
@@ -1099,11 +1109,14 @@ impl<'a> Gram<'a> {
             "refcursor" => return Ok(PlType::Cursor),
             _ => {}
         }
-        let list = crate::parser::split_type_list(text)?;
-        let [t] = list.as_slice() else { return Err(syntax("syntax error")) };
+        let mut list = crate::parser::split_type_list(text)?;
+        let [t] = list.as_mut_slice() else { return Err(syntax("syntax error")) };
+        let written = t.clone();
+        crate::resolve::type_name(self.cat, &crate::names::path(), t);
         match t.resolve() {
+            Ok(ty) if matches!(crate::pgtype::base_type(&ty), DataType::Composite(_)) => Ok(PlType::Rel(ty.oid(), crate::pgtype::row_desc(crate::pgtype::base_oid(ty.oid())).unwrap_or_default())),
             Ok(ty) => Ok(PlType::Scalar(ty)),
-            Err(e) => match self.rowtype(std::slice::from_ref(&t.name)) {
+            Err(e) => match self.rowtype(std::slice::from_ref(&written.name)) {
                 Ok(r) => Ok(r),
                 Err(_) if pgcat::type_named(&t.name).is_some_and(|p| p.typtype == 'p') => pg_err!(code::FEATURE_NOT_SUPPORTED, "variable has pseudo-type {}", t.name),
                 Err(_) => Err(errpos(e, t.loc.get())),
@@ -1122,18 +1135,22 @@ impl<'a> Gram<'a> {
         };
         let key = crate::names::find(self.cat, &crate::names::path(), &name);
         if let Some(d) = crate::syscat::lookup(&key) {
-            return Ok(PlType::Rel(d.name.to_string(), Arc::new(crate::syscat::columns(d).to_vec())));
+            return Ok(PlType::Rel(0, Arc::new(crate::syscat::columns(d).to_vec())));
         }
         if let Some(s) = crate::names::missing_schema(self.cat, &key) {
             return Err(crate::names::no_schema(s));
         }
         let rel = key.as_str();
-        let cols = match (self.cat.tables.get(rel), self.cat.views.get(rel)) {
-            (Some(t), _) => t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(),
-            (_, Some(v)) => v.columns.clone(),
-            _ => return missing(),
+        let oid = match (self.cat.tables.get(rel), self.cat.views.get(rel)) {
+            (Some(t), _) => t.oid,
+            (_, Some(v)) => v.oid,
+            _ => match crate::pgtype::current().named(rel).and_then(|o| Some((o, crate::pgtype::row_desc(o)?))) {
+                Some((o, d)) => return Ok(PlType::Rel(o, d)),
+                None => return missing(),
+            },
         };
-        Ok(PlType::Rel(rel.to_string(), Arc::new(cols)))
+        let typ = crate::pgtype::row_type(oid);
+        Ok(PlType::Rel(typ, crate::pgtype::row_desc(typ).unwrap_or_default()))
     }
 
     /// plpgsql_parse_wordtype() and _cwordtype()

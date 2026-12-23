@@ -74,6 +74,10 @@ pub enum Statement {
     DropView { names: Vec<String>, if_exists: bool, cascade: bool },
     /// DROP SEQUENCE [IF EXISTS] names [CASCADE | RESTRICT]
     DropSequence { names: Vec<String>, if_exists: bool, cascade: bool },
+    /// CREATE TYPE and CREATE DOMAIN
+    CreateType { name: String, def: TypeDef },
+    AlterType { domain: bool, name: TypeName, action: AlterTypeAction },
+    DropType { domain: bool, names: Vec<TypeName>, if_exists: bool, cascade: bool },
     Begin { modes: Vec<TxnMode> },
     /// SET TRANSACTION, or (session) SET SESSION CHARACTERISTICS AS
     /// TRANSACTION
@@ -407,6 +411,8 @@ pub struct InsertStmt {
     pub alias: Option<String>,
     pub columns: Vec<String>,
     pub column_locs: Vec<Loc>,
+    /// what is behind the columns' names, as UpdateStmt::subscripts
+    pub indirection: Vec<Vec<Expr>>,
     pub source: InsertSource,
     pub on_conflict: Option<Box<OnConflict>>,
     pub returning: Returning,
@@ -709,6 +715,9 @@ pub enum CommentOn {
     Function(RoutineKind, FunctionRef),
     /// TRIGGER name ON table
     Trigger(String, String),
+    Type(TypeName),
+    Domain(TypeName),
+    DomainConstraint(String, TypeName),
 }
 
 /// CreateTrigStmt
@@ -884,6 +893,67 @@ pub struct TypeName {
     pub loc: Loc,
 }
 
+/// What CREATE TYPE makes
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypeDef {
+    Shell,
+    Enum(Vec<String>),
+    Composite(Vec<TypeAttr>),
+    Domain { ty: TypeName, collation: bool, constraints: Vec<DomainConstraint> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeAttr {
+    pub name: String,
+    pub ty: TypeName,
+    pub collation: bool,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DomainConstraint {
+    pub name: Option<String>,
+    pub kind: DomainConstraintKind,
+    pub loc: Loc,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DomainConstraintKind {
+    Default(Expr),
+    NotNull { no_inherit: bool },
+    Null,
+    Check { expr: Expr, not_valid: bool, no_inherit: bool },
+    /// one that domains cannot have: the error's SQLSTATE and message
+    Refused(&'static str, String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterTypeAction {
+    Rename(String),
+    Owner(String),
+    Schema(String),
+    // enums
+    AddValue { label: String, if_not_exists: bool, neighbor: Option<String>, after: bool },
+    RenameValue { from: String, to: String },
+    // composite types
+    Attributes(Vec<AttrCmd>),
+    RenameAttribute { from: String, to: String, cascade: bool },
+    // domains
+    SetDefault(Option<Expr>),
+    SetNotNull(bool),
+    AddConstraint(DomainConstraint),
+    DropConstraint { name: String, if_exists: bool, cascade: bool },
+    ValidateConstraint(String),
+    RenameConstraint { from: String, to: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AttrCmd {
+    Add { attr: TypeAttr, cascade: bool },
+    Drop { name: String, if_exists: bool, cascade: bool },
+    Alter { attr: TypeAttr, cascade: bool },
+}
+
 /// CreateFunctionStmt
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateFunctionStmt {
@@ -1041,6 +1111,8 @@ impl TypeName {
         let base = match base {
             "timestamptz" => format!("timestamp{mods} with time zone"),
             "timetz" => format!("time{mods} with time zone"),
+            // a type that somebody made
+            b if crate::pgtype::token_oid(b).is_some() => quote_id(b),
             b => format!("{b}{mods}"),
         };
         format!("{base}{arr}")
@@ -1207,6 +1279,8 @@ impl Expr {
             }
             Expr::Array(items, _) => format!("ARRAY[{}]", list(items)),
             Expr::Subscript { expr, index } => format!("({})[{}]", expr.to_sql(), index.to_sql()),
+            Expr::Assembled { .. } => "NULL".into(),
+            Expr::Field { expr, name, .. } => format!("({}).{}", expr.to_sql(), if name == "*" { "*".into() } else { quote_id(name) }),
             Expr::AnyAll { op, left, right, all, .. } => format!("({} {op} {} ({}))", left.to_sql(), if *all { "ALL" } else { "ANY" }, right.to_sql()),
             Expr::Row { items, .. } => format!("ROW({})", list(items)),
             Expr::Collate { expr, collation, .. } => format!("({} COLLATE {})", expr.to_sql(), quote_id(collation)),
@@ -1306,6 +1380,12 @@ pub enum Expr {
     ArraySubquery(Box<SelectStmt>, Loc),
     /// expr[index]
     Subscript { expr: Box<Expr>, index: Box<Expr> },
+    /// a value for a column (of the type and name) that is put together
+    /// from the parts an INSERT gives: transformAssignmentIndirection()
+    Assembled { ty: TypeName, column: String, parts: Vec<(Vec<Expr>, Expr)> },
+    /// (row).field, (row).*; behind the name of a column that is assigned to
+    /// (in subscripts), `expr` is DEFAULT
+    Field { expr: Box<Expr>, name: String, loc: Loc },
     /// expr op ANY/ALL (array expression); `loc`: the operator
     AnyAll { op: String, left: Box<Expr>, right: Box<Expr>, all: bool, loc: Loc },
     /// ROW(a, b, ...) or (a, b, ...); `explicit`: written with ROW
@@ -1378,6 +1458,11 @@ impl Expr {
                 }
             }
             Expr::Array(items, _) | Expr::Row { items, .. } => items.iter_mut().for_each(f),
+            Expr::Field { expr, .. } => f(expr),
+            Expr::Assembled { parts, .. } => parts.iter_mut().for_each(|(p, v)| {
+                p.iter_mut().for_each(&mut *f);
+                f(v);
+            }),
             Expr::Subscript { expr, index } => {
                 f(expr);
                 f(index);
@@ -1413,7 +1498,8 @@ impl Expr {
             | Expr::Collate { expr, loc, .. } => leftmost(loc.get(), expr.location()),
             Expr::Func { args, loc, .. } => args.iter().fold(loc.get(), |acc, a| leftmost(acc, a.location())),
             Expr::NamedArg { loc, .. } => loc.get(),
-            Expr::Variadic(e) | Expr::Subscript { expr: e, .. } => e.location(),
+            Expr::Variadic(e) | Expr::Subscript { expr: e, .. } | Expr::Field { expr: e, .. } => e.location(),
+            Expr::Assembled { parts, .. } => parts.first().and_then(|p| p.1.location()),
             Expr::Over { func, .. } => func.location(),
             Expr::ScalarSubquery(_, l) | Expr::ArraySubquery(_, l) | Expr::Exists { loc: l, .. } => l.get(),
             _ => None,

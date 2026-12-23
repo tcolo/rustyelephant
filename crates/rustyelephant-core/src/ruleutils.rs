@@ -138,7 +138,9 @@ fn parent_is_cast_or_sql_syntax(parent: &Node) -> Option<bool> {
 /// isSimpleNode()
 fn is_simple_node(node: &Node, parent: &Node, flags: u32) -> bool {
     match node {
-        Node::Const { .. } | Node::Var { .. } | Node::Param { .. } | Node::SubscriptingRef { .. } | Node::RowExpr { explicit: false, .. } => true,
+        Node::Const { .. } | Node::Var { .. } | Node::Param { .. } | Node::DomainValue(_) | Node::SubscriptingRef { .. } | Node::RowExpr { explicit: false, .. } => true,
+        // (. has the highest precedence)
+        Node::FieldSelect { .. } => !matches!(parent, Node::FieldSelect { .. }),
         Node::ArrayExpr { .. }
         | Node::CoalesceExpr { .. }
         | Node::MinMaxExpr { .. }
@@ -146,7 +148,7 @@ fn is_simple_node(node: &Node, parent: &Node, flags: u32) -> bool {
         | Node::NullIfExpr { .. }
         | Node::FuncExpr { .. }
         | Node::CaseExpr { .. } => true,
-        Node::RelabelType { arg, .. } | Node::CoerceViaIO { arg, .. } | Node::ArrayCoerceExpr { arg, .. } => is_simple_node(arg, node, flags),
+        Node::RelabelType { arg, .. } | Node::CoerceViaIO { arg, .. } | Node::CoerceToDomain { arg, .. } | Node::ArrayCoerceExpr { arg, .. } => is_simple_node(arg, node, flags),
         Node::OpExpr { .. } | Node::NullTest { .. } | Node::BooleanTest { .. } | Node::DistinctExpr { .. } => {
             if let Node::OpExpr { .. } = node {
                 if flags & PRETTYFLAG_PAREN != 0 && matches!(parent, Node::OpExpr { .. }) {
@@ -213,6 +215,7 @@ fn strip_implicit_coercions(n: &Node) -> &Node {
         Node::FuncExpr { format: CoercionForm::ImplicitCast, args, .. } => strip_implicit_coercions(&args[0]),
         Node::RelabelType { format: CoercionForm::ImplicitCast, arg, .. }
         | Node::CoerceViaIO { format: CoercionForm::ImplicitCast, arg, .. }
+        | Node::CoerceToDomain { format: CoercionForm::ImplicitCast, arg, .. }
         | Node::ArrayCoerceExpr { format: CoercionForm::ImplicitCast, arg, .. } => strip_implicit_coercions(arg),
         other => other,
     }
@@ -443,8 +446,23 @@ impl Ctx {
             Node::RowExpr { args, explicit: false, names, .. } if args.is_empty() && names.len() == 1 => {
                 self.buf.push_str(&format!("{}.*", quote_identifier(&names[0])));
             }
-            Node::RowExpr { args, explicit, .. } => {
-                self.buf.push_str(if *explicit { "ROW(" } else { "(" });
+            Node::DomainValue(_) => self.buf.push_str("VALUE"),
+            Node::FieldSelect { arg, name, .. } => {
+                // needs parentheses unless it is another field or subscript
+                let parens = !matches!(**arg, Node::FieldSelect { .. });
+                if parens {
+                    self.buf.push('(');
+                }
+                self.rule_expr(arg, true);
+                if parens {
+                    self.buf.push(')');
+                }
+                self.buf.push_str(&format!(".{}", quote_identifier(name)));
+            }
+            // the whole row of a relation, in EXPLAIN
+            Node::RowExpr { whole: Some(rel), .. } => self.buf.push_str(&format!("{}.*", quote_identifier(rel))),
+            Node::RowExpr { args, ty, .. } => {
+                self.buf.push_str("ROW(");
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
                         self.buf.push_str(", ");
@@ -452,6 +470,9 @@ impl Ctx {
                     self.rule_expr(a, true);
                 }
                 self.buf.push(')');
+                if *ty != crate::pgcat::RECORDOID {
+                    self.buf.push_str(&format!("::{}", crate::pgcat::format_type_be(*ty)));
+                }
             }
             Node::SubscriptingRef { container, index, .. } => {
                 // the container is parenthesized unless it is a Var
@@ -530,7 +551,7 @@ impl Ctx {
                     self.coercion_expr(arg, *ty, *typmod, node);
                 }
             }
-            Node::CoerceViaIO { arg, ty, format } => {
+            Node::CoerceToDomain { arg, ty, format } | Node::CoerceViaIO { arg, ty, format } => {
                 if *format == CoercionForm::ImplicitCast && !showimplicit {
                     self.rule_expr_paren(arg, false, node);
                 } else {
@@ -622,10 +643,22 @@ impl Ctx {
                     self.buf.push_str(&format!("({typmod})"));
                 }
             }
-            Node::NullTest { arg, is_null } => {
+            Node::NullTest { arg, is_null, flat } => {
                 self.open();
                 self.rule_expr_paren(arg, true, node);
-                self.buf.push_str(if *is_null { " IS NULL" } else { " IS NOT NULL" });
+                let row = |n: &Node| match n {
+                    Node::RowExpr { .. } => true,
+                    n => {
+                        let t = expr_type(n);
+                        t == pgcat::RECORDOID || pgcat::type_row(t).is_some_and(|t| t.typtype == 'c')
+                    }
+                };
+                self.buf.push_str(match (*is_null, *flat && row(arg)) {
+                    (true, false) => " IS NULL",
+                    (false, false) => " IS NOT NULL",
+                    (true, true) => " IS NOT DISTINCT FROM NULL",
+                    (false, true) => " IS DISTINCT FROM NULL",
+                });
                 self.close();
             }
             Node::BooleanTest { arg, kind } => {
@@ -1058,6 +1091,11 @@ impl Ctx {
             let outer = std::mem::take(&mut self.buf);
             let attname = match e {
                 Node::Var { index, levels_up, .. } => Some(self.variable(*index, *levels_up)),
+                // a whole row at the top would be read as all its columns
+                Node::RowExpr { args, explicit: false, names, ty, .. } if args.is_empty() && names.len() == 1 && *ty != crate::pgcat::RECORDOID => {
+                    self.buf.push_str(&format!("{}.*::{}", quote_identifier(&names[0]), crate::pgcat::format_type_be(*ty)));
+                    None
+                }
                 _ => {
                     self.rule_expr(e, true);
                     if col_names_visible { None } else { Some("?column?".to_string()) }
