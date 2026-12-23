@@ -93,6 +93,7 @@ fn inherited_column(p: &Table, c: &Column) -> Column {
         ty: c.ty.clone(),
         not_null: nn,
         default: default_of(c),
+        generated: c.generated,
         serial: false,
         identity: None,
         seq: None,
@@ -146,6 +147,9 @@ pub fn base(cat: &Catalog, info: &SessionInfo, c: &CreateTableStmt, notices: &mu
             notices.push(("NOTICE", format!("merging multiple inherited definitions of column \"{}\"", new.name)));
             if old.ty != new.ty {
                 return Err(PgError::new(code::DATATYPE_MISMATCH, format!("inherited column \"{}\" has a type conflict", new.name)).with_detail(format!("{} versus {}", type_text(&old.ty), type_text(&new.ty))));
+            }
+            if old.generated != new.generated {
+                return Err(PgError::new(code::DATATYPE_MISMATCH, format!("inherited column \"{}\" has a generation conflict", new.name)));
             }
             old.inh.column.count += 1;
             if new.not_null {
@@ -222,6 +226,7 @@ impl Base {
                 old.inh.no_inherit = new.inh.no_inherit;
             }
         }
+        crate::generated::check_child(old.generated, new.generated, new.default.is_some() || new.serial, new.identity.is_some(), &new.name)?;
         if new.default.is_some() || new.serial || new.identity.is_some() {
             conflicts.retain(|c| *c != old.name);
             old.default = new.default;
@@ -245,6 +250,7 @@ impl Base {
 
     pub fn finish(&self) -> PgResult<()> {
         match self.conflicts.first() {
+            Some(c) if self.columns.iter().any(|x| x.name == *c && x.generated.is_some()) => Err(PgError::new("42611", format!("column \"{c}\" inherits conflicting generation expressions")).with_hint("To resolve the conflict, specify a generation expression explicitly.")),
             Some(c) => Err(PgError::new("42611", format!("column \"{c}\" inherits conflicting default values")).with_hint("To resolve the conflict, specify a default explicitly.")),
             None => Ok(()),
         }
@@ -718,6 +724,7 @@ pub fn apply(db: &Database, txn: &Txn, info: &SessionInfo, oid: u32, act: &Alter
             let new = &t.columns[t.column_index(&col.name).expect("just added")];
             let mut c = col.clone();
             c.default = default_of(new);
+            c.generated = new.generated;
             c.serial = false;
             // (the rows that are there get values of the sequence)
             let identity = new.identity.is_some() && t.partitioned();
@@ -1053,7 +1060,18 @@ pub fn apply(db: &Database, txn: &Txn, info: &SessionInfo, oid: u32, act: &Alter
             }
             drop_not_null(db, txn, info, oid, column, None, only, below, notices)
         }
-        AlterAction::SetDefault { column, .. } => {
+        AlterAction::DropExpression { column, .. } => {
+            // ATPrepDropExpression()
+            if only && !children.is_empty() && !below {
+                return pg_err!(code::FEATURE_NOT_SUPPORTED, "ALTER TABLE / DROP EXPRESSION must be applied to child tables too");
+            }
+            if !below && t.column_index(column).is_some_and(|k| t.columns[k].inh.column.count > 0) {
+                return Err(bad("cannot drop generation expression from inherited column".into()));
+            }
+            run_one(db, txn, &cat, info, oid, act, notices)?;
+            recurse(act, plain, notices)
+        }
+        AlterAction::SetDefault { column, .. } | AlterAction::SetExpression { column, .. } => {
             run_one(db, txn, &cat, info, oid, act, notices)?;
             if !only {
                 let _ = column;
@@ -1450,6 +1468,7 @@ fn merge_existing(p: &Table, c: &Table) -> PgResult<Table> {
             }
             add(&mut x.inh.not_null);
         }
+        crate::generated::check_existing(pc.generated, x.generated, &pc.name)?;
         add(&mut x.inh.column);
     }
     for k in p.checks.iter().filter(|k| !k.no_inherit) {

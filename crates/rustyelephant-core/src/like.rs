@@ -136,7 +136,12 @@ fn table_columns(t: &Table, options: u32) -> PgResult<Vec<ColumnDef>> {
             d.not_null = c.not_null;
             d.not_null_name = c.not_null.then(|| not_null_name(t, c));
             d.not_null_no_inherit = c.not_null && c.inh.no_inherit;
-            if has(DEFAULTS) {
+            if c.generated.is_some() {
+                if has(GENERATED) {
+                    d.generated = c.generated;
+                    d.default = c.default.clone();
+                }
+            } else if has(DEFAULTS) {
                 d.default = if c.serial { c.seq.as_ref().map(|s| crate::sequence::nextval_expr(&s.name)) } else { c.default.clone() };
             }
             if let (Some(kind), Some(s), true) = (c.identity, &c.seq, has(IDENTITY)) {

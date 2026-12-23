@@ -70,6 +70,20 @@ pub fn check_expr_sql(t: &Table, e: &ast::Expr, pretty: bool) -> String {
     }
 }
 
+/// The expression of a generated column, coerced to its type
+fn generated_expr_sql(t: &Table, i: usize, pretty: bool) -> String {
+    let c = &t.columns[i];
+    let e = c.default.as_ref().expect("a generated column has an expression");
+    let cols: Vec<(String, DataType)> = t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect();
+    match crate::parse_expr::cook_assigned(e, &t.name, &cols, &c.ty) {
+        Ok(n) => {
+            let names: Vec<String> = cols.into_iter().map(|(n, _)| n).collect();
+            crate::ruleutils::deparse_expression_cols(&n, crate::ruleutils::pretty_flags(pretty), false, &names)
+        }
+        Err(_) => e.to_sql(),
+    }
+}
+
 /// The types that CREATE TYPE ... AS (...) made
 fn composites(cat: &Catalog) -> Vec<(&crate::pgtype::UserType, &crate::pgtype::Composite)> {
     cat.types.list().into_iter().filter_map(|t| Some((&**t, t.composite().filter(|c| c.alone)?))).collect()
@@ -379,6 +393,7 @@ static RELS: &[RelDef] = &[
     rel!(PC, "pg_settings", 12110, 'v', "name text, setting text, unit text, category text, short_desc text, extra_desc text, context text, vartype text, source text, min_val text, max_val text, enumvals text[], boot_val text, reset_val text, sourcefile text, sourceline integer, pending_restart boolean"),
     rel!(IS, "applicable_roles", 13343, 'v', "grantee name, role_name name, is_grantable text"),
     rel!(IS, "administrable_role_authorizations", 13348, 'v', "grantee name, role_name name, is_grantable text"),
+    rel!(IS, "column_column_usage", 13382, 'v', "table_catalog name, table_schema name, table_name name, column_name name, dependent_column name"),
     rel!(IS, "enabled_roles", 13432, 'v', "role_name name"),
     rel!(IS, "column_privileges", 13392, 'v', "grantor name, grantee name, table_catalog name, table_schema name, table_name name, column_name name, privilege_type text, is_grantable text"),
     rel!(IS, "role_column_grants", 13451, 'v', "grantor name, grantee name, table_catalog name, table_schema name, table_name name, column_name name, privilege_type text, is_grantable text"),
@@ -1001,7 +1016,7 @@ fn parse_adbin_ref(s: &str) -> Option<(u32, usize)> {
 }
 
 pub fn has_default(c: &crate::catalog::Column) -> bool {
-    c.serial || c.default.as_ref().is_some_and(|e| !matches!(e, ast::Expr::Literal(ast::Literal::Null, _)))
+    c.generated.is_some() || c.serial || c.default.as_ref().is_some_and(|e| !matches!(e, ast::Expr::Literal(ast::Literal::Null, _)))
 }
 
 /// Column default as pg_get_expr(adbin, adrelid[, pretty]) prints it.
@@ -1018,6 +1033,9 @@ pub fn default_expr_in(tb: &Table, attnum: usize, pretty: bool, visible: bool) -
     }
     if !has_default(c) {
         return None;
+    }
+    if c.generated.is_some() {
+        return Some(generated_expr_sql(tb, attnum - 1, pretty));
     }
     Some(deparse_default(c.default.as_ref()?, &c.ty, pretty, visible))
 }
@@ -1207,8 +1225,9 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("attstorage", t(type_storage(ty))),
                     ("attnotnull", b(notnull)),
                     ("atthasdef", b(hasdef)),
-                    ("attidentity", t(identity.map(String::from).unwrap_or_default())),
-                    ("attgenerated", t("")),
+                    // (they exclude each other)
+                    ("attidentity", t(identity.filter(|k| matches!(k, 'a' | 'd')).map(String::from).unwrap_or_default())),
+                    ("attgenerated", t(identity.filter(|k| matches!(k, 's' | 'v')).map(String::from).unwrap_or_default())),
                     ("attislocal", b(inh.local)),
                     ("attinhcount", i2(inh.count as i64)),
                     ("attstattarget", i2(-1)),
@@ -1218,7 +1237,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             for tb in cat.tables.values() {
                 for (i, c) in tb.columns.iter().enumerate() {
                     let hasdef = has_default(c);
-                    attr(tb.oid, i + 1, &c.name, &c.ty, c.not_null, hasdef, c.identity, c.inh.column);
+                    attr(tb.oid, i + 1, &c.name, &c.ty, c.not_null, hasdef, c.identity.or(c.generated), c.inh.column);
                 }
                 for ix in table_indexes(tb) {
                     for (k, c) in ix.columns.iter().enumerate() {
@@ -1825,7 +1844,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             for tb in cat.tables.values() {
                 for (i, c) in tb.columns.iter().enumerate() {
                     if let Some(d) = &c.default {
-                        for g in crate::functions::default_calls(cat, sess, d, &c.ty) {
+                        for g in if c.generated.is_some() { crate::functions::check_calls(cat, sess, tb, d) } else { crate::functions::default_calls(cat, sess, d, &c.ty) } {
                             dep(2604, attrdef_oid(tb, i + 1), 1255, g, 0, "n");
                         }
                     }
@@ -1892,7 +1911,12 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         continue;
                     }
                     let ad = attrdef_oid(tb, i + 1);
-                    dep(2604, ad, 1259, tb.oid, i as i64 + 1, "a");
+                    dep(2604, ad, 1259, tb.oid, i as i64 + 1, if c.generated.is_some() { "i" } else { "a" });
+                    if let Some(e) = c.default.as_ref().filter(|_| c.generated.is_some()) {
+                        for k in check_conkey(tb, e) {
+                            dep(2604, ad, 1259, tb.oid, k, "n");
+                        }
+                    }
                     let mut seqs: Vec<String> = Vec::new();
                     if c.serial {
                         seqs.push(seq_name(c));
@@ -2118,6 +2142,16 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             for tb in cat.tables.values().filter(|x| own_or_shared(sess, &x.name)) {
                 for (i, c) in tb.columns.iter().enumerate() {
                     let mut r = info_column(&db, names::schema_of(&tb.name), names::bare(&tb.name), i + 1, &c.name, &c.ty, !c.not_null, default_expr_in(tb, i + 1, false, true));
+                    if c.generated.is_some() {
+                        for (k, v) in r.iter_mut() {
+                            match *k {
+                                "is_generated" => *v = t("ALWAYS"),
+                                "generation_expression" => *v = t(generated_expr_sql(tb, i, false)),
+                                "column_default" => *v = Datum::Null,
+                                _ => {}
+                            }
+                        }
+                    }
                     if let (Some(kind), Some(sq)) = (c.identity, &c.seq) {
                         let p = &sq.params;
                         for (k, v) in r.iter_mut() {
@@ -2150,6 +2184,15 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             for d in RELS {
                 for (i, (n, ty)) in columns(d).iter().enumerate() {
                     push(info_column(&db, d.schema, d.name, i + 1, n, ty, true, None));
+                }
+            }
+        }
+        (IS, "column_column_usage") => {
+            for tb in cat.tables.values().filter(|x| cat.sec.owns(sess.me.role, crate::acl::CLASS_REL, x.oid)) {
+                for c in tb.columns.iter().filter(|c| c.generated.is_some()) {
+                    for n in c.default.iter().flat_map(|e| crate::ri::check_columns(tb, e)) {
+                        push(vec![("table_catalog", t(&db)), ("table_schema", t(names::schema_of(&tb.name))), ("table_name", t(names::bare(&tb.name))), ("column_name", t(n)), ("dependent_column", t(&c.name))]);
+                    }
                 }
             }
         }
@@ -3469,9 +3512,9 @@ mod tests {
             name: "customers".into(),
             oid: 16390,
             columns: vec![
-                Column { name: "id".into(), ty: DataType::Int4, not_null: true, default: None, serial: true, identity: None, seq: Some(crate::catalog::OwnedSeq { name: "customers_id_seq".into(), oid: None, params: crate::catalog::SeqParams::ascending(DataType::Int4), comment: None }), not_null_name: None, inh: Default::default() },
-                Column { name: "email".into(), ty: DataType::Varchar(Some(100)), not_null: true, default: None, serial: false, identity: None, seq: None, not_null_name: None, inh: Default::default() },
-                Column { name: "score".into(), ty: DataType::Numeric(Some((8, 2))), not_null: false, default: Some(ast::Expr::Literal(ast::Literal::Integer("0".into()), ast::Loc::NONE)), serial: false, identity: None, seq: None, not_null_name: None, inh: Default::default() },
+                Column { name: "id".into(), ty: DataType::Int4, not_null: true, default: None, generated: None, serial: true, identity: None, seq: Some(crate::catalog::OwnedSeq { name: "customers_id_seq".into(), oid: None, params: crate::catalog::SeqParams::ascending(DataType::Int4), comment: None }), not_null_name: None, inh: Default::default() },
+                Column { name: "email".into(), ty: DataType::Varchar(Some(100)), not_null: true, default: None, generated: None, serial: false, identity: None, seq: None, not_null_name: None, inh: Default::default() },
+                Column { name: "score".into(), ty: DataType::Numeric(Some((8, 2))), not_null: false, default: Some(ast::Expr::Literal(ast::Literal::Integer("0".into()), ast::Loc::NONE)), generated: None, serial: false, identity: None, seq: None, not_null_name: None, inh: Default::default() },
             ],
             unique: vec![
                 UniqueConstraint { name: "customers_pkey".into(), columns: vec![0], primary: true, parent: 0 },

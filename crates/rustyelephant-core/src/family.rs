@@ -32,7 +32,7 @@ pub(crate) struct Leaf<'c> {
     /// where the root's columns are here
     pub map: Option<Vec<usize>>,
     pub fire: Option<Firing<'c>>,
-    pub checks: Vec<(String, BExpr)>,
+    pub checks: crate::generated::RowRules,
 }
 
 impl Leaf<'_> {
@@ -147,9 +147,9 @@ impl<'c> Family<'c> {
 
     /// ExecConstraints() and ExecPartitionCheck(): an error shows the row as
     /// one of the table that the statement names
-    fn check(&self, leaf: &Leaf, row: &Row, ctx: &ExecCtx) -> PgResult<()> {
-        engine::check_not_null(leaf.t, row).and_then(|()| crate::ri::check_row(leaf.t, &leaf.checks, row, ctx)).map_err(|e| {
-            if leaf.map.is_some() && e.extra.as_ref().is_some_and(|x| x.row.as_ref().is_some_and(|r| r.0 == leaf.t.oid)) { e.with_row(self.root.oid, &leaf.to_root(row)) } else { e }
+    fn check(&self, leaf: &Leaf, row: &mut Row, ctx: &ExecCtx) -> PgResult<()> {
+        leaf.checks.complete(leaf.t, row, ctx).map_err(|e| {
+            if leaf.map.is_some() && e.extra.as_ref().is_some_and(|x| x.row.as_ref().is_some_and(|r| r.0 == leaf.t.oid)) { e.with_row(self.root.oid, &crate::generated::shown(self.root, &leaf.to_root(row))) } else { e }
         })
     }
 
@@ -171,7 +171,7 @@ impl<'c> Family<'c> {
                     .with_detail(format!("Before executing trigger \"{name}\", the row was to be in partition \"{}.{}\".", names::schema_of(&leaf.t.name), names::bare(&leaf.t.name))));
             }
         }
-        self.check(leaf, &row, ctx)?;
+        self.check(leaf, &mut row, ctx)?;
         if let Some(t) = target {
             t.check_new_row(&leaf.to_root(&row), ctx)?;
         }
@@ -220,7 +220,7 @@ impl<'c> Family<'c> {
                 None => Change::None,
             });
         }
-        self.check(&leaf, &new, ctx)?;
+        self.check(&leaf, &mut new, ctx)?;
         if let Some(t) = target {
             t.check_new_row(&leaf.to_root(&new), ctx)?;
         }

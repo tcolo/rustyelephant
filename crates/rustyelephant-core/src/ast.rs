@@ -960,6 +960,8 @@ pub struct ColumnDef {
     pub unique_name: Option<String>,
     /// serial ... SEQUENCE NAME x (written by ALTER TABLE renames)
     pub seq_name: Option<String>,
+    /// GENERATED ALWAYS AS (default) STORED ('s') or VIRTUAL ('v')
+    pub generated: Option<char>,
     /// GENERATED ... AS IDENTITY
     pub identity: Option<IdentitySpec>,
     /// stored definitions: OWNED SEQUENCE name [OID n] (options), the
@@ -1289,6 +1291,10 @@ pub enum AlterAction {
     RenameColumn { from: String, to: String },
     RenameTable { to: String },
     RenameConstraint { from: String, to: String },
+    /// ALTER COLUMN SET EXPRESSION AS (expr)
+    SetExpression { column: String, expr: Expr },
+    /// ALTER COLUMN DROP EXPRESSION [IF EXISTS]
+    DropExpression { column: String, if_exists: bool },
     /// ALTER COLUMN ADD GENERATED ... AS IDENTITY [(options)]
     AddIdentity { column: String, always: bool, options: Vec<SeqOption> },
     /// ALTER COLUMN { SET GENERATED ... | SET option | RESTART [WITH n] } ...

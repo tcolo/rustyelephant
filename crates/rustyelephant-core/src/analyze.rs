@@ -60,7 +60,7 @@ struct PushedLock {
 impl RangeEntry {
     /// What EXPLAIN needs to know of a scan
     fn rel(&self, name: &str) -> std::sync::Arc<Rel> {
-        Rel { alias: self.alias.clone(), name: name.into(), system: false, cte: false, cols: self.cols.iter().map(|c| (c.name.clone(), c.ty.clone())).collect() }.into()
+        Rel { alias: self.alias.clone(), name: name.into(), system: false, cte: false, cols: self.cols.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(), virt: None }.into()
     }
 }
 
@@ -218,6 +218,8 @@ pub struct Binder<'a> {
     /// the next WITH clause is that of the whole statement, which may have
     /// data-modifying queries
     pub modifying_with: bool,
+    /// virtual generated columns stay columns (updatable views)
+    pub keep_virtual: bool,
     /// CREATE VIEW: the place of each `*` in the text, and its columns
     pub stars: Option<Vec<(usize, usize, String)>>,
     /// EXPLAIN: a record of the expressions
@@ -250,12 +252,29 @@ type InlineArgs = (Vec<Typed>, usize, Option<std::sync::Arc<crate::functions::Fn
 
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, session: &'a SessionInfo, param_hints: &[Option<DataType>]) -> Self {
-        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), inlining: Vec::new(), inlined: None, no_vars: false, needs: Vec::new(), recording: !catalog.sec.allows_all(session.me.role), as_role: None, below: 0, called: Default::default(), set_at: None, no_inline: false, call_at: None, case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), modifying_with: false, lateral_from: false, view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None, locking: Vec::new(), pushed_lock: None, marks_up: Vec::new(), lock_node: false }
+        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), inlining: Vec::new(), inlined: None, no_vars: false, needs: Vec::new(), recording: !catalog.sec.allows_all(session.me.role), as_role: None, below: 0, called: Default::default(), set_at: None, no_inline: false, call_at: None, case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), modifying_with: false, keep_virtual: false, lateral_from: false, view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None, locking: Vec::new(), pushed_lock: None, marks_up: Vec::new(), lock_node: false }
     }
 
     /// For the expressions and queries of the catalog
     pub fn plain(catalog: &'a Catalog, session: &'a SessionInfo) -> Self {
         Binder { no_vars: true, ..Binder::new(catalog, session, &[]) }
+    }
+
+    /// EXPLAIN: how to print the expressions of a table's virtual columns
+    pub fn record_virtual(&mut self, t: &Table) -> PgResult<()> {
+        let Some(reg) = self.explain.as_mut() else { return Ok(()) };
+        let mut b = Binder::plain(self.catalog, self.session);
+        b.explain = Some(Default::default());
+        let mut exprs = Vec::new();
+        for (i, c) in t.columns.iter().enumerate() {
+            if c.generated == Some(crate::generated::VIRTUAL) {
+                exprs.push(crate::generated::bind_with(&mut b, t, i)?);
+            }
+        }
+        if let Some(r) = b.explain.take() {
+            reg.add_virtual(r, &exprs);
+        }
+        Ok(())
     }
 
     /// Final parameter types; unresolved ones default to text (as PG does
@@ -722,7 +741,7 @@ impl<'a> Binder<'a> {
             r = self.bind_select_core(s, tail, lock);
             self.scopes.pop();
         }
-        r
+        r.map(|q| Query { plan: crate::generated::expand(q.plan), ..q })
     }
 
     /// transformFromClause(): the join of a FROM list, whose columns become
@@ -789,7 +808,7 @@ impl<'a> Binder<'a> {
         let list = std::mem::replace(&mut s.entries, target);
         let list_width = std::mem::replace(&mut s.width, width);
         s.width += list_width;
-        let plan = plan?;
+        let plan = crate::generated::materialize(plan?);
         let list = shift_entries(list, width);
         check_duplicate_aliases(self.catalog, &self.scope().entries, &list)?;
         self.scope().entries.extend(list);
@@ -1831,7 +1850,14 @@ impl<'a> Binder<'a> {
                 apply_col_aliases(&mut ent, col_aliases)?;
                 let locked = self.lock_of(&ent.alias).is_some();
                 ent.perm = self.need(t.oid, name, crate::acl::Kind::Table, t.columns.iter().map(|c| c.name.clone()).collect(), locked);
-                let rel = ent.rel(name);
+                let mut rel = ent.rel(name);
+                if !self.keep_virtual {
+                    let virt = crate::generated::of_scan(self.catalog, self.session, t, !*only && has_children(self.catalog, t))?;
+                    if virt.is_some() {
+                        self.record_virtual(t)?;
+                        rel = Rel { virt, ..(*rel).clone() }.into();
+                    }
+                }
                 let mut table = name.to_string();
                 if !*only && has_children(self.catalog, t) {
                     let lock = self.lock_of(&ent.alias);
@@ -3264,7 +3290,7 @@ fn append_part(root: &Table, c: &Table, alias: &str, tag: Tag) -> AppendPart {
             vec![c.columns.len()]
         });
     }
-    let rel = std::sync::Arc::new(Rel { alias: alias.to_string(), name: c.name.clone(), system: false, cte: false, cols });
+    let rel = std::sync::Arc::new(Rel { alias: alias.to_string(), name: c.name.clone(), system: false, cte: false, cols, virt: None });
     AppendPart { plan: Plan::SeqScan { table, rel }, oid: c.oid, map: root.map_to(c), key }
 }
 
@@ -4205,16 +4231,16 @@ pub fn contains_mutable(n: &Node) -> bool {
 
 fn is_immutable(n: &Node) -> bool {
     let proc = |oid: u32| pgcat::proc_row(oid).is_some_and(|p| p.volatile == 'i' && !p.retset && p.kind == 'f');
+    // the I/O functions of the other types depend on settings
+    let plain = |t: u32| matches!(t, 16 | 18 | 19 | 20 | 21 | 23 | 25 | 700 | 701 | 1042 | 1043 | 1700);
     match n {
+        // textanycat() and anytextcat(), whose bodies cast the other side
+        Node::OpExpr { opno, args, .. } if pgcat::data::OPERATORS.iter().any(|o| o.oid == *opno && matches!(o.code, 2003 | 2004)) => args.iter().all(|a| matches!(a, Node::Const { .. }) || plain(crate::nodes::expr_type(a))),
         Node::FuncExpr { funcid, .. } => proc(*funcid),
         Node::OpExpr { opno, .. } | Node::DistinctExpr { opno, .. } => pgcat::data::OPERATORS.iter().find(|o| o.oid == *opno).is_some_and(|o| proc(o.code)),
         Node::RelabelType { .. } => true,
         Node::RowExpr { ty, .. } => *ty != pgcat::RECORDOID,
-        // the I/O functions of the other types depend on settings
-        Node::CoerceViaIO { arg, ty, .. } => {
-            let plain = |t: u32| matches!(t, 16 | 18 | 19 | 20 | 21 | 23 | 25 | 700 | 701 | 1042 | 1043 | 1700);
-            plain(*ty) && plain(crate::nodes::expr_type(arg))
-        }
+        Node::CoerceViaIO { arg, ty, .. } => plain(*ty) && plain(crate::nodes::expr_type(arg)),
         _ => false,
     }
 }

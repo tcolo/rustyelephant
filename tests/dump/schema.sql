@@ -258,3 +258,17 @@ CREATE FUNCTION family.zz_key(int) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELE
 CREATE TABLE family.aa_by_function (a int) PARTITION BY LIST (family.zz_key(a));
 CREATE TABLE family.aa_part PARTITION OF family.aa_by_function FOR VALUES IN (1, 2, 3);
 INSERT INTO family.aa_by_function VALUES (1), (12), (23);
+-- generated columns
+CREATE SCHEMA gen;
+CREATE FUNCTION gen.zz_twice(int) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT $1 * 2 $$;
+CREATE TABLE gen.aa (a int NOT NULL, "B b" int GENERATED ALWAYS AS (gen.zz_twice(a)) STORED, v int GENERATED ALWAYS AS (a + 1) VIRTUAL CONSTRAINT v_small CHECK (v < 1000), t text GENERATED ALWAYS AS (CASE WHEN a > 1 THEN 'x' || a::text ELSE NULL::text END) STORED, n numeric(6,2) GENERATED ALWAYS AS (a / 3.0) NOT NULL, plain int DEFAULT 3);
+INSERT INTO gen.aa (a) VALUES (1), (2), (3);
+CREATE INDEX ON gen.aa ("B b");
+CREATE TABLE gen.kid (a int, "B b" int GENERATED ALWAYS AS (a * 7) STORED) INHERITS (gen.aa);
+INSERT INTO gen.kid (a) VALUES (9);
+CREATE TABLE gen.part (a int, s int GENERATED ALWAYS AS (a * 2) STORED, v int GENERATED ALWAYS AS (a * 3) VIRTUAL) PARTITION BY LIST (a);
+CREATE TABLE gen.part_1 PARTITION OF gen.part FOR VALUES IN (1);
+CREATE TABLE gen.part_2 (v int GENERATED ALWAYS AS (a * 30) VIRTUAL, s int GENERATED ALWAYS AS (a * 20) STORED, a int);
+ALTER TABLE gen.part ATTACH PARTITION gen.part_2 FOR VALUES IN (2);
+INSERT INTO gen.part VALUES (1), (2);
+CREATE VIEW gen.seen AS SELECT a, "B b", v FROM gen.aa WHERE v > 1;

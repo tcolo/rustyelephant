@@ -201,6 +201,18 @@ fn unsupported(what: &str) -> PgError {
     PgError::new(code::FEATURE_NOT_SUPPORTED, format!("{what} cannot be transformed yet"))
 }
 
+/// The expression of a generated column, coerced to its type
+pub fn cook_assigned(e: &Expr, table: &str, cols: &[(String, DataType)], to: &DataType) -> PgResult<Node> {
+    let mut st = CheckState { table, cols };
+    let mut tx = Transformer { ps: &mut st };
+    let n = tx.transform_expr(e)?;
+    let ty = expr_type(&n);
+    match tx.coerce_to_target_type(n, ty, to.oid(), crate::syscat::typmod_of(to), CoercionContext::Assignment, CoercionForm::ImplicitCast)? {
+        Some(n) => Ok(n),
+        None => pg_err!(code::DATATYPE_MISMATCH, "column is of type {} but generation expression is of type {}", pgcat::format_type_be(to.oid()), pgcat::format_type_be(ty)),
+    }
+}
+
 /// cookDefault(): transform a column default and coerce it to the
 /// column's type (assignment coercion, shown as an implicit cast)
 pub fn cook_default(e: &Expr, col: &DataType) -> PgResult<Node> {

@@ -880,7 +880,7 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
                         }
                     }
                     AlterAction::AddConstraint(tc) => constraint(cat, path, tc),
-                    AlterAction::SetDefault { default: Some(d), .. } => Walk::new(&mut kept).expr(d),
+                    AlterAction::SetDefault { default: Some(d), .. } | AlterAction::SetExpression { expr: d, .. } => Walk::new(&mut kept).expr(d),
                     AlterAction::AlterType { type_name: t, using, .. } => {
                         type_name(cat, path, t);
                         using.iter_mut().for_each(|e| Walk::new(&mut live()).expr(e));

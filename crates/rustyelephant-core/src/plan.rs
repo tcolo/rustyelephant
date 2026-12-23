@@ -326,6 +326,8 @@ pub struct Rel {
     /// the result of a data-modifying WITH query
     pub cte: bool,
     pub cols: Vec<(String, DataType)>,
+    /// its virtual generated columns, until they are expanded
+    pub virt: crate::generated::Virtual,
 }
 
 #[derive(Debug, Clone, PartialEq)]

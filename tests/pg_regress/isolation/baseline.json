@@ -42,7 +42,7 @@
  "fk-crosstype-recheck": {"file": "fail", "pass": 0, "order": 0, "fail": 3, "lost": 0, "total": 3},
  "fk-fastpath-null-key": {"file": "pass", "pass": 2, "order": 0, "fail": 0, "lost": 0, "total": 2},
  "subxid-overflow": {"file": "pass", "pass": 4, "order": 0, "fail": 0, "lost": 0, "total": 4},
- "eval-plan-qual": {"file": "fail", "pass": 0, "order": 0, "fail": 56, "lost": 0, "total": 56},
+ "eval-plan-qual": {"file": "fail", "pass": 34, "order": 0, "fail": 22, "lost": 0, "total": 56},
  "eval-plan-qual-dropped-column": {"file": "fail", "pass": 0, "order": 0, "fail": 2, "lost": 0, "total": 2},
  "eval-plan-qual-resjunk": {"file": "fail", "pass": 2, "order": 0, "fail": 1, "lost": 0, "total": 3},
  "eval-plan-qual-rowtype-alter": {"file": "fail", "pass": 1, "order": 0, "fail": 3, "lost": 0, "total": 4},

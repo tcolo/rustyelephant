@@ -3113,7 +3113,12 @@ pub(crate) fn check_default(cat: &Catalog, info: &SessionInfo, d: &Expr, col: &s
         }
     })?;
     // length and precision are checked when a row is inserted, not here
-    let base = match ty {
+    b.coerce_assign(e, &t, col, &without_typmod(ty))?;
+    Ok(())
+}
+
+pub(crate) fn without_typmod(ty: &DataType) -> DataType {
+    match ty {
         DataType::Varchar(_) => DataType::Varchar(None),
         DataType::Char(_) => DataType::Text,
         DataType::Numeric(_) => DataType::Numeric(None),
@@ -3121,9 +3126,7 @@ pub(crate) fn check_default(cat: &Catalog, info: &SessionInfo, d: &Expr, col: &s
         DataType::Timestamp(_) => DataType::Timestamp(None),
         DataType::TimestampTz(_) => DataType::TimestampTz(None),
         other => other.clone(),
-    };
-    b.coerce_assign(e, &t, col, &base)?;
-    Ok(())
+    }
 }
 
 fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool, taken: &dyn Fn(&str) -> bool, cat: &Catalog, base: Option<crate::inherit::Base>, notices: &mut Vec<(&'static str, String)>) -> PgResult<Table> {
@@ -3147,7 +3150,7 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
             _ => cd.type_name.resolve()?,
         };
         if validate {
-            if let Some(d) = &cd.default {
+            if let Some(d) = cd.default.as_ref().filter(|_| cd.generated.is_none()) {
                 check_default(cat, info, d, &cd.name, &ty)?;
             }
         }
@@ -3278,6 +3281,14 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
         }
     }
     let mut t = Table { name: c.name.clone(), oid, columns, unique, indexes: vec![], checks: inherited_checks, fkeys: vec![], comments: c.comments.iter().cloned().collect(), parents: c.parents.clone(), partition_by: c.partition_by.clone().map(Arc::new), bound: c.bound.clone().map(Arc::new), pk_invalid: c.constraints.iter().any(|t| t.invalid) };
+    if validate {
+        for i in 0..t.columns.len() {
+            crate::generated::check(cat, info, &t, i)?;
+        }
+        for u in &t.unique {
+            crate::generated::check_index(&t, &u.columns, if u.primary { "primary keys" } else { "unique constraints" })?;
+        }
+    }
     // CHECK and FOREIGN KEY constraints in the order they appear
     let mut cons: Vec<&TableConstraint> = c.columns.iter().flat_map(|cd| cd.constraints.iter()).chain(c.constraints.iter().filter(|tc| tc.check.is_some() || tc.fk.is_some())).collect();
     cons.sort_by_key(|tc| tc.loc.get().unwrap_or(usize::MAX));
@@ -3346,7 +3357,7 @@ fn column_from_def(cd: &crate::ast::ColumnDef, ty: DataType, table: &str, valida
         None
     };
     let default = cd.default.as_ref().map(canonical_default);
-    Ok(Column { name: cd.name.clone(), ty, not_null: cd.not_null, default, serial: cd.serial, identity, seq, not_null_name: cd.not_null_name.clone(), inh: crate::catalog::ColInherit { column: cd.inherited, not_null: cd.not_null_inherited, no_inherit: cd.not_null_no_inherit, identity: false } })
+    Ok(Column { name: cd.name.clone(), ty, not_null: cd.not_null, default, generated: cd.generated, serial: cd.serial, identity, seq, not_null_name: cd.not_null_name.clone(), inh: crate::catalog::ColInherit { column: cd.inherited, not_null: cd.not_null_inherited, no_inherit: cd.not_null_no_inherit, identity: false } })
 }
 
 /// A default as stored: nextval() names its sequence without a schema,
@@ -3608,6 +3619,7 @@ fn add_fkey(t: &mut Table, tc: &TableConstraint, taken: &dyn Fn(&str) -> bool) -
 /// referenced table is `t` itself for a self-reference.
 pub(crate) fn resolve_fkey(cat: &Catalog, t: &Table, k: usize) -> PgResult<Vec<String>> {
     let fk = &t.fkeys[k];
+    crate::generated::check_fkey(t, fk)?;
     let p: &Table = if fk.ref_table == t.name {
         t
     } else {
@@ -3799,6 +3811,7 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
             system: false,
             cte: false,
             cols: t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(),
+            virt: None,
         });
         let scan = Plan::SeqScan { table: t.name.clone(), rel: r.clone() };
         if target.family.is_some() {
@@ -3833,6 +3846,7 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
             let given = items.len();
             let update_set = conflict_items(&rel, i, &mut items)?;
             let target = crate::rewrite::resolve(cat, info, rel, Command::Insert, &mut items)?;
+            b.record_virtual(target.table)?;
             if let Some(c) = &i.on_conflict {
                 rel.push_scope(b, i.alias.as_deref());
                 let a = crate::conflict::analyze(b, &rel, c, !i.returning.is_empty())?;
@@ -3870,6 +3884,7 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
             let rel = open(&u.table, u.table_loc)?;
             let mut target = crate::rewrite::resolve(cat, info, rel, Command::Update, &mut update_items(&rel, u)?)?;
             target.with_family(cat, info, u.only)?;
+            b.record_virtual(target.table)?;
             modify = Some(Modify { operation: "Update", table: target.table.name.clone(), alias: shown(&rel, &target, u.alias.as_deref()), family: target.family.is_some(), computed: u.computes(), conflict: None });
             if u.from.is_empty() {
                 target_scan(b, &rel, &target, u.alias.as_deref(), &u.where_clause)?
@@ -3883,6 +3898,7 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
             let rel = open(&d.table, d.table_loc)?;
             let mut target = crate::rewrite::resolve(cat, info, rel, Command::Delete, &mut vec![])?;
             target.with_family(cat, info, d.only)?;
+            b.record_virtual(target.table)?;
             modify = Some(Modify { operation: "Delete", table: target.table.name.clone(), alias: shown(&rel, &target, d.alias.as_deref()), family: target.family.is_some(), computed: false, conflict: None });
             if d.using.is_empty() {
                 target_scan(b, &rel, &target, d.alias.as_deref(), &d.where_clause)?
@@ -3895,6 +3911,7 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
         Statement::Merge(m) => {
             let a = crate::merge::analyze(b, cat, m)?;
             let p = crate::merge::plan(cat, info, m, a, ps)?;
+            b.record_virtual(p.target.table)?;
             let rel = open(&m.table, m.table_loc)?;
             modify = Some(Modify { operation: "Merge", table: p.target.table.name.clone(), alias: shown(&rel, &p.target, m.alias.as_deref()), family: p.target.family.is_some(), computed: false, conflict: None });
             p.query
@@ -4074,6 +4091,10 @@ pub(crate) fn eval_default(src: &dyn RowSource, cat: &Catalog, t: &Table, ci: us
         }
         return crate::sequence::column_nextval(info, t, ci);
     }
+    if col.generated.is_some() {
+        // computed when the rest of the row is there
+        return Ok(Datum::Null);
+    }
     let of_type = if col.default.is_none() { crate::domains::type_default(&col.ty) } else { None };
     let null = Expr::Literal(crate::ast::Literal::Null, crate::ast::Loc::NONE);
     let d = match (&col.default, &of_type) {
@@ -4098,17 +4119,18 @@ pub(crate) fn eval_default(src: &dyn RowSource, cat: &Catalog, t: &Table, ci: us
 
 pub(crate) fn check_not_null(t: &Table, row: &Row) -> PgResult<()> {
     for (c, d) in t.columns.iter().zip(row) {
-        if c.not_null && d.is_null() {
-            let mut e = PgError::new(
-                code::NOT_NULL_VIOLATION,
-                format!("null value in column \"{}\" of relation \"{}\" violates not-null constraint", c.name, t.name),
-            )
-            .with_row(t.oid, row);
-            e.extra().names = [Some(names::schema_of(&t.name).into()), Some(names::bare(&t.name).into()), Some(c.name.clone()), None, None];
-            return Err(e);
+        if c.not_null && d.is_null() && c.generated != Some(crate::generated::VIRTUAL) {
+            return Err(null_value(t, t.column_index(&c.name).expect("its column"), row));
         }
     }
     Ok(())
+}
+
+pub(crate) fn null_value(t: &Table, i: usize, row: &Row) -> PgError {
+    let c = &t.columns[i];
+    let mut e = PgError::new(code::NOT_NULL_VIOLATION, format!("null value in column \"{}\" of relation \"{}\" violates not-null constraint", c.name, t.name)).with_row(t.oid, &crate::generated::shown(t, row));
+    e.extra().names = [Some(names::schema_of(&t.name).into()), Some(names::bare(&t.name).into()), Some(c.name.clone()), None, None];
+    e
 }
 
 pub(crate) fn format_row(row: &[Datum]) -> String {
@@ -4301,6 +4323,7 @@ fn create_index(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, ci:
         let at = ci.column_locs.get(k).and_then(|l| l.get());
         columns.push(t.column_index(c).ok_or_else(|| crate::analyze::errpos(PgError::new(code::UNDEFINED_COLUMN, format!("column \"{c}\" does not exist")), at))?);
     }
+    crate::generated::check_index(t, &columns, "indexes")?;
     for (c, o) in columns.iter().zip(&ci.opclasses) {
         if let Some(o) = o {
             crate::syscat::check_opclass(o, &t.columns[*c].ty)?;
@@ -4604,8 +4627,7 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
                 None => continue,
             }
         }
-        check_not_null(t, &row)?;
-        crate::ri::check_row(t, &checks, &row, &check_ctx)?;
+        checks.complete(t, &mut row, &check_ctx)?;
         if let Some(d) = &mut decider {
             d.row(txn, row)?;
             continue;
@@ -4713,9 +4735,9 @@ pub(crate) fn before_statement(storage: &Storage, txn: &Txn, cat: &Catalog, info
 
 /// Write updates (tree key, old row, new row) that pass `check`, after
 /// their BEFORE ROW triggers
-pub(crate) fn update_rows(storage: &Storage, txn: &Txn, t: &Table, fire: Option<&Firing>, changes: Vec<(Vec<Datum>, Row, Row)>, check: &dyn Fn(&Row) -> PgResult<()>, written: &mut Vec<bool>) -> PgResult<Vec<(Row, Row)>> {
+pub(crate) fn update_rows(storage: &Storage, txn: &Txn, t: &Table, fire: Option<&Firing>, mut changes: Vec<(Vec<Datum>, Row, Row)>, check: &dyn Fn(&mut Row) -> PgResult<()>, written: &mut Vec<bool>) -> PgResult<Vec<(Row, Row)>> {
     let Some(f) = fire.filter(|f| f.by_row(Op::Update)) else {
-        changes.iter().try_for_each(|c| check(&c.2))?;
+        changes.iter_mut().try_for_each(|c| check(&mut c.2))?;
         return write_update(storage, txn, t, &changes, written);
     };
     let mut done = vec![];
@@ -4724,7 +4746,8 @@ pub(crate) fn update_rows(storage: &Storage, txn: &Txn, t: &Table, fire: Option<
         not_modified_by_call(storage, txn, t, &key, "updated")?;
         match f.row(TriggerTiming::Before, Op::Update, Some(&old), Some(&new))? {
             Some(new) => {
-                check(&new)?;
+                let mut new = new;
+                check(&mut new)?;
                 done.extend(write_update(storage, txn, t, &[(key, old, new)], written)?);
             }
             None => written.push(false),
@@ -4768,6 +4791,12 @@ pub(crate) fn check_overriding(t: &Table, items: &mut Vec<InsertItem>, overridin
     // unless OVERRIDING SYSTEM VALUE; OVERRIDING USER VALUE ignores what
     // is given for identity columns
     items.retain(|x| x.overrides_default() && (t.columns[x.column].identity.is_none() || overriding != Some(false)));
+    // (in the order of the columns)
+    let wrong = |x: &&InsertItem| t.columns[x.column].generated.is_some() || overriding != Some(true) && t.columns[x.column].identity == Some('a');
+    if let Some(x) = items.iter().filter(wrong).min_by_key(|x| x.column).filter(|x| t.columns[x.column].generated.is_some()) {
+        let n = &t.columns[x.column].name;
+        return Err(PgError::new(code::GENERATED_ALWAYS, format!("cannot insert a non-DEFAULT value into column \"{n}\"")).with_detail(crate::generated::detail(n)));
+    }
     if overriding != Some(true)
         && let Some(x) = items.iter().find(|x| t.columns[x.column].identity == Some('a'))
     {
@@ -4917,7 +4946,7 @@ pub(crate) fn keyed_scan(target: &Target, name: String) -> (crate::plan::Plan, u
         // the oid and key of each row
         let mut a = scan.clone();
         let mut cols = crate::conflict::columns(t);
-        a.rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols: std::mem::take(&mut cols) });
+        a.rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols: std::mem::take(&mut cols), virt: None });
         for p in &mut a.parts {
             if let crate::plan::Plan::SeqScan { rel, .. } = &mut p.plan {
                 *rel = std::sync::Arc::new(crate::plan::Rel { alias: a.rel.alias.clone(), ..(**rel).clone() });
@@ -4930,7 +4959,7 @@ pub(crate) fn keyed_scan(target: &Target, name: String) -> (crate::plan::Plan, u
     let mut table = t.name.clone();
     if let Some(rows) = &target.rows {
         cols.push(("ctid".into(), DataType::Int8));
-        let rel = crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols };
+        let rel = crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols, virt: None };
         let rows = rows.iter().map(|(k, r)| r.iter().chain(k).cloned().collect()).collect();
         return (crate::plan::Plan::Values { rows, rel: rel.into() }, 1);
     }
@@ -4938,7 +4967,7 @@ pub(crate) fn keyed_scan(target: &Target, name: String) -> (crate::plan::Plan, u
         table.insert(0, crate::catalog::KEYED);
         cols.push(("ctid".into(), DataType::Int8));
     }
-    let rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols });
+    let rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols, virt: None });
     (crate::plan::Plan::SeqScan { table, rel }, key)
 }
 
@@ -5191,6 +5220,7 @@ fn update(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, u: &U
         storage.hide_as_before(txn, hidden);
         return returned_rows(returned?, &written, format!("UPDATE {n}"));
     }
+    let checks = crate::ri::compile_checks(cat, info, t)?;
     let mut changes: Vec<(Vec<Datum>, Row)> = Vec::new();
     for (n, (key, old)) in targets.iter().enumerate() {
         let mut row = old.clone();
@@ -5208,16 +5238,15 @@ fn update(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, u: &U
             };
         }
         if by_row.is_none() {
+            checks.compute(&mut row, &ctx)?;
             check_not_null(t, &row)?;
         }
         changes.push((key.clone(), row));
     }
-    let checks = crate::ri::compile_checks(cat, info, t)?;
     if let Some(f) = by_row {
         // each row is written before the triggers of the next one
-        let check = |row: &Row| {
-            check_not_null(t, row)?;
-            crate::ri::check_row(t, &checks, row, &ctx)?;
+        let check = |row: &mut Row| {
+            checks.complete(t, row, &ctx)?;
             target.check_new_row(row, &ctx)
         };
         let mut done: Vec<(usize, Row, Row)> = vec![];
@@ -5237,8 +5266,8 @@ fn update(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, u: &U
         storage.hide_as_before(txn, hidden);
         return Ok(ExecResult { tag: format!("UPDATE {n}"), ..returned? });
     }
-    for (_, row) in &changes {
-        crate::ri::check_row(t, &checks, row, &ctx)?;
+    for (_, row) in &mut changes {
+        checks.complete(t, row, &ctx)?;
         target.check_new_row(row, &ctx)?;
     }
     let new_rows: Vec<Row> = if u.returning.is_empty() { vec![] } else { changes.iter().enumerate().map(|(i, (_, r))| found.joined(i, r.clone())).collect() };
@@ -5322,7 +5351,7 @@ fn default_is_volatile(c: &crate::catalog::Column) -> bool {
     if seq_default(c) {
         return true;
     }
-    let Some(d) = &c.default else { return false };
+    let Some(d) = c.default.as_ref().filter(|_| c.generated.is_none()) else { return false };
     let mut v = false;
     crate::analyze::walk_expr(d, &mut |x| {
         if let Expr::Func { name, .. } = x {
@@ -5503,8 +5532,7 @@ fn copy_from(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, st
                     moved += 1;
                     return Ok(None);
                 }
-                check_not_null(t, &row)?;
-                crate::ri::check_row(t, &checks, &row, &ctx)?;
+                checks.complete(t, &mut row, &ctx)?;
             }
             if multi {
                 return Ok(Some(row));
@@ -5701,7 +5729,10 @@ pub(crate) fn table_sql(t: &Table) -> String {
             None => {}
         }
         if let Some(d) = &c.default {
-            s.push_str(&format!(" DEFAULT {}", d.to_sql()));
+            match c.generated {
+                Some(k) => s.push_str(&format!(" GENERATED ALWAYS AS ({}) {}", d.to_sql(), if k == crate::generated::STORED { "STORED" } else { "VIRTUAL" })),
+                None => s.push_str(&format!(" DEFAULT {}", d.to_sql())),
+            }
         }
         parts.push(s);
     }
@@ -5813,6 +5844,7 @@ fn add_unique(cat: &Catalog, t: &mut Table, cols: Vec<usize>, primary: bool, giv
     if primary && t.unique.iter().any(|u| u.primary) {
         return pg_err!("42P16", "multiple primary keys for table \"{}\" are not allowed", t.name);
     }
+    crate::generated::check_index(t, &cols, if primary { "primary keys" } else { "unique constraints" })?;
     let base = if primary {
         format!("{}_pkey", names::bare(&t.name))
     } else {
@@ -5921,8 +5953,12 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
     // other tables' foreign keys dropped by CASCADE
     let mut cascade_drops: Vec<(String, String)> = Vec::new();
 
-    for act in &a.actions {
-        match act {
+    // stored generated columns to compute again, and virtual ones whose
+    // values change
+    let mut computed: BTreeSet<String> = BTreeSet::new();
+    let mut queue: std::collections::VecDeque<AlterAction> = a.actions.iter().cloned().collect();
+    while let Some(act) = queue.pop_front() {
+        match &act {
             AlterAction::SetViewOptions { .. } => return pg_err!(code::WRONG_OBJECT_TYPE, "\"{}\" is not a view", a.table),
             AlterAction::AddColumn { col, if_not_exists } => {
                 check_attribute_name(&col.name)?;
@@ -5935,7 +5971,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 }
                 let ty = col.type_name.resolve()?;
                 crate::typecmds::check_member(&ty, crate::pgtype::row_type(old.oid))?;
-                if let Some(d) = &col.default {
+                if let Some(d) = col.default.as_ref().filter(|_| col.generated.is_none()) {
                     check_default(cat, info, d, &col.name, &ty)?;
                 }
                 let taken_seqs: Vec<String> = t.columns.iter().filter_map(|c| c.seq.as_ref().map(|s| s.name.clone())).collect();
@@ -5944,6 +5980,10 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 t.columns.push(newcol);
                 src.push(ColSrc::Default);
                 let i = t.columns.len() - 1;
+                if col.generated.is_some() {
+                    crate::generated::check(cat, info, &t, i).map_err(|e| if e.message.starts_with("cannot use generated column") { PgError { position: None, ..e } } else { e })?;
+                    computed.insert(col.name.clone());
+                }
                 if col.primary_key {
                     add_unique(cat, &mut t, vec![i], true, col.pk_name.as_ref())?;
                 }
@@ -6057,6 +6097,20 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                     notices.push(("NOTICE", cascade_notice(&names)));
                     crate::trigger::drop_all(storage, txn, &triggers)?;
                 }
+                // generated columns that are computed from it
+                let made: Vec<String> = (0..t.columns.len()).filter(|&k| k != i && crate::generated::uses_any(&t, k, &[name])).map(|k| t.columns[k].name.clone()).collect();
+                if !made.is_empty() {
+                    let table = names::shown(&t.name);
+                    if !*cascade {
+                        return Err(PgError::new("2BP01", format!("cannot drop column {name} of table {table} because other objects depend on it"))
+                            .with_detail(made.iter().map(|n| format!("column {n} of table {table} depends on column {name} of table {table}")).collect::<Vec<_>>().join("\n"))
+                            .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
+                    }
+                    notices.push(("NOTICE", cascade_notice(&made.iter().map(|n| format!("column {n} of table {table}")).collect::<Vec<_>>())));
+                    for n in made.into_iter().rev() {
+                        queue.push_front(AlterAction::DropColumn { name: n, if_exists: true, cascade: true });
+                    }
+                }
                 // foreign keys that reference the column depend on it
                 let deps: Vec<(String, String)> = cat
                     .referencing(&old.name)
@@ -6148,7 +6202,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                     t.indexes.retain(|x| !(x.constraint && x.name == u.name));
                 }
             }
-            AlterAction::AlterType { column, type_name, using, .. } => {
+            AlterAction::AlterType { column, type_name, using, loc } => {
                 let i = col_of(&t, column)?;
                 if let Some(v) = crate::views::views_using_column(cat, &old.name, column).first() {
                     return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot alter type of a column used by a view or rule")
@@ -6157,6 +6211,14 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 if let Some(g) = crate::trigger::using_column(cat, old.oid, column).first() {
                     return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot alter type of a column used in a trigger definition")
                         .with_detail(format!("{} depends on column \"{column}\".", crate::trigger::describe(cat, g))));
+                }
+                if let Some(k) = (0..t.columns.len()).find(|&k| crate::generated::uses_any(&t, k, &[column])) {
+                    return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot alter type of a column used by a generated column")
+                        .with_detail(format!("Column \"{column}\" is used by generated column \"{}\".", t.columns[k].name)));
+                }
+                let generated = t.columns[i].generated;
+                if generated.is_some() && using.is_some() {
+                    return Err(crate::analyze::errpos(PgError::new("42611", "cannot specify USING when altering type of generated column").with_detail(crate::generated::detail(column)), loc.get()));
                 }
                 let to = type_name.resolve()?;
                 crate::typecmds::check_member(&to, crate::pgtype::row_type(old.oid))?;
@@ -6194,7 +6256,13 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 if t.columns[i].serial && !to.is_integer() {
                     return pg_err!(code::FEATURE_NOT_SUPPORTED, "changing a serial column to a non-integer type is not implemented yet");
                 }
-                if let Some(d) = &t.columns[i].default {
+                if generated.is_some() {
+                    let mut x = t.clone();
+                    x.columns[i].ty = to.clone();
+                    crate::generated::check(cat, info, &x, i).map_err(|e| {
+                        if e.sqlstate == code::DATATYPE_MISMATCH { PgError::new(code::DATATYPE_MISMATCH, format!("generation expression for column \"{column}\" cannot be cast automatically to type {}", to.name())) } else { e }
+                    })?;
+                } else if let Some(d) = &t.columns[i].default {
                     check_default(cat, info, d, column, &to).map_err(|_| {
                         PgError::new(code::DATATYPE_MISMATCH, format!("default for column \"{column}\" cannot be cast automatically to type {}", to.name()))
                     })?;
@@ -6204,8 +6272,53 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 rewrite = true;
                 retype = true;
             }
+            AlterAction::SetExpression { column, expr } => {
+                // ATExecSetExpression()
+                let i = col_of(&t, column)?;
+                let Some(kind) = t.columns[i].generated else {
+                    return pg_err!("55000", "column \"{column}\" of relation \"{}\" is not a generated column", t.name);
+                };
+                t.columns[i].default = Some(expr.clone());
+                crate::generated::check(cat, info, &t, i)?;
+                if kind == crate::generated::STORED {
+                    crate::typecmds::used_by_column(cat, crate::pgtype::row_type(old.oid), &format!("cannot alter table \"{}\" because ", names::bare(&old.name)), "uses its row type")?;
+                }
+                computed.insert(column.clone());
+                rewrite |= kind == crate::generated::STORED;
+                check_nulls |= t.columns[i].not_null;
+                for c in t.checks.iter().filter(|c| c.enforced && !c.not_valid) {
+                    let whole = crate::generated::reference(&t, &c.expr, "", true).is_some();
+                    if (whole || crate::ri::check_columns(&t, &c.expr).contains(column)) && !verify_checks.contains(&c.name) {
+                        verify_checks.push(c.name.clone());
+                    }
+                }
+                for f in t.fkeys.iter().filter(|f| f.enforced && !f.not_valid && f.columns.contains(&i)) {
+                    verify_fkeys.push(f.name.clone());
+                }
+            }
+            AlterAction::DropExpression { column, if_exists } => {
+                // ATExecDropExpression()
+                let i = col_of(&t, column)?;
+                match t.columns[i].generated {
+                    Some(crate::generated::VIRTUAL) => {
+                        return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns")
+                            .with_detail(format!("Column \"{column}\" of relation \"{}\" is a virtual generated column.", t.name)));
+                    }
+                    Some(_) => (t.columns[i].generated, t.columns[i].default) = (None, None),
+                    None if *if_exists => notices.push(("NOTICE", format!("column \"{column}\" of relation \"{}\" is not a generated column, skipping", t.name))),
+                    None => return pg_err!("55000", "column \"{column}\" of relation \"{}\" is not a generated column", t.name),
+                }
+            }
             AlterAction::SetDefault { column, default } => {
                 let i = col_of(&t, column)?;
+                if let Some(k) = t.columns[i].generated {
+                    let e = PgError::new(code::SYNTAX_ERROR, format!("column \"{column}\" of relation \"{}\" is a generated column", t.name));
+                    return Err(match (default, k) {
+                        (Some(_), _) => e.with_hint("Use ALTER TABLE ... ALTER COLUMN ... SET EXPRESSION instead."),
+                        (None, crate::generated::STORED) => e.with_hint("Use ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION instead."),
+                        _ => e,
+                    });
+                }
                 if let Some(d) = default {
                     check_default(cat, info, d, column, &t.columns[i].ty)?;
                 }
@@ -6262,6 +6375,9 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                         }
                         k.expr.iter_mut().for_each(|e| rename_column_refs(e, from, to));
                     }
+                }
+                for c in t.columns.iter_mut().filter(|c| c.generated.is_some()) {
+                    c.default.iter_mut().for_each(|e| rename_column_refs(e, from, to));
                 }
                 // CHECK expressions and foreign keys name the column
                 for c in t.checks.iter_mut() {
@@ -6379,6 +6495,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
         let old_rows = storage.scan(txn, old.oid)?;
         let source = TxnRows { storage, txn, catalog: cat };
         let ectx = ExecCtx::new(cat, &source, &[], info);
+        let rules = crate::ri::compile_checks(cat, info, &t)?;
         for (key, row) in &old_rows {
             let new_row = if rewrite {
                 let mut r = Vec::with_capacity(src.len());
@@ -6389,22 +6506,29 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                         ColSrc::Expr(e) => eval(e, row, &ectx, None)?,
                     });
                 }
+                let values = rules.stored.iter().filter(|(i, _)| computed.contains(&t.columns[*i].name)).map(|(i, e)| Ok((*i, eval(e, &r, &ectx, None)?))).collect::<PgResult<Vec<_>>>()?;
+                for (i, d) in values {
+                    r[i] = d;
+                }
                 r
             } else {
                 row.clone()
             };
             if check_nulls {
                 for (c, d) in t.columns.iter().zip(&new_row) {
-                    if c.not_null && d.is_null() {
+                    if c.not_null && d.is_null() && c.generated != Some(crate::generated::VIRTUAL) {
                         return pg_err!(code::NOT_NULL_VIOLATION, "column \"{}\" of relation \"{}\" contains null values", c.name, t.name);
                     }
+                }
+                if let Some(i) = rules.null_virtual(&t, &new_row, &ectx)? {
+                    return pg_err!(code::NOT_NULL_VIOLATION, "column \"{}\" of relation \"{}\" contains null values", t.columns[i].name, t.name);
                 }
             }
             rows.push((key.clone(), new_row));
         }
         // ATRewriteTable(): new CHECK constraints hold for every row
         if !verify_checks.is_empty() {
-            let checks: Vec<(String, BExpr)> = crate::ri::compile_checks(cat, info, &t)?.into_iter().filter(|(n, _)| verify_checks.contains(n)).collect();
+            let checks: Vec<(String, BExpr)> = rules.checks.into_iter().filter(|(n, _)| verify_checks.contains(n)).collect();
             for (_, row) in &rows {
                 for (n, e) in &checks {
                     if eval(e, row, &ectx, None)? == Datum::Bool(false) {

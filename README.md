@@ -76,6 +76,7 @@ Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
 | `rustyelephant-core::pgtype`, `typecmds`, `domains`, `adt::rowtypes` | `utils/cache/typcache.c`, `commands/typecmds.c`, `catalog/pg_enum.c`, `utils/adt/enum.c`, `domains.c`, `rowtypes.c` |
 | `rustyelephant-core::acl`, `roles`, `aclcat`, `scram` | `catalog/aclchk.c`, `utils/adt/acl.c`, `commands/user.c`, `catalog/pg_shdepend.c`, `common/scram-common.c`, `libpq/auth-scram.c`, `libpq/crypt.c` |
 | `rustyelephant-core::inherit`, `partition`, `partprune`, `family`, `like` | the inheritance and partition parts of `commands/tablecmds.c` and `indexcmds.c`, `partitioning/partbounds.c`, `utils/cache/partcache.c`, `partitioning/partprune.c`, `executor/execPartition.c`, LIKE in `parser/parse_utilcmd.c` |
+| `rustyelephant-core::generated` | generated columns: `catalog/heap.c` cookDefault, `nodeModifyTable.c` ExecComputeStoredGenerated, `prepjointree.c` expand_virtual_generated_columns |
 | `rustyelephant-core::pgcat` | built-in catalog contents generated from PostgreSQL 19.0's `src/include/catalog/*.dat` (`tools/gen_catalog.py`), and ports of the code that consults them: `pgcat::parse_coerce` ← `parser/parse_coerce.c`, `pgcat::parse_oper` ← `parser/parse_oper.c`, `pgcat::parse_func` ← `parser/parse_func.c`, `pgcat::namespace` ← `catalog/namespace.c` |
 | `rustyelephant-core::catalog` | system catalog metadata (stored in the catalog tree) |
 | `rustyelephant-core::syscat` | `pg_catalog` / `information_schema` relations, `utils/adt/regproc.c`, `format_type.c`, `arrayfuncs.c` |
@@ -104,7 +105,7 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **Window functions:** `OVER (...)`, `OVER name` and the `WINDOW` clause (with PARTITION BY, ORDER BY, and windows built on other windows), ROWS, RANGE and GROUPS frames with offset PRECEDING/FOLLOWING and EXCLUDE CURRENT ROW / GROUP / TIES, row_number, rank, dense_rank, percent_rank, cume_dist, ntile, lag, lead, first_value, last_value and nth_value (with PostgreSQL 19's RESPECT/IGNORE NULLS), and every supported aggregate as a window aggregate (with FILTER). RANGE offsets use the btree `in_range` rules for integers, floats, numeric, date, time, timestamp, timestamptz and interval. Window functions work in grouped queries (`rank() over (order by sum(x))`), and give PostgreSQL's errors in every clause that forbids them.
 - **Functions:** about 45 built-ins, covering string, math and session functions plus `pg_typeof`.
 - **Types:** bool, int2/4/8, float4/8, **numeric** (arbitrary precision with PostgreSQL's scale rules, `select_div_scale`, NaN/±Infinity and `numeric(p,s)`), text, `varchar(n)` and `char(n)`, `bit(n)` and `bit varying(n)` (with `B''`/`X''` constants, the bitwise operators and functions), **bytea** (below), plus date/time types (below). Unknown-literal and parameter type resolution work as in PostgreSQL.
-- **DDL/DML:** CREATE TABLE (PRIMARY KEY, UNIQUE, NOT NULL, CHECK, FOREIGN KEY / REFERENCES, DEFAULT, serial and identity columns, named constraints), CREATE / ALTER / DROP SEQUENCE, CREATE TABLE AS and SELECT INTO, ALTER TABLE (see below), DROP and TRUNCATE, `CREATE [UNIQUE] INDEX` / `DROP INDEX` / `ALTER INDEX ... RENAME`. INSERT supports VALUES, SELECT, DEFAULT VALUES and OVERRIDING SYSTEM / USER VALUE, and INSERT, UPDATE and DELETE all support RETURNING and WITH queries (of SELECTs) in front. Constraint errors carry PostgreSQL's messages and DETAIL lines. The storage parameters of CREATE TABLE (`WITH (fillfactor = 70, ...)`) are checked and otherwise ignored: they tune PostgreSQL's heap and vacuum, and are not shown by `\d+` or dumped.
+- **DDL/DML:** CREATE TABLE (PRIMARY KEY, UNIQUE, NOT NULL, CHECK, FOREIGN KEY / REFERENCES, DEFAULT, serial, identity and generated columns, named constraints), CREATE / ALTER / DROP SEQUENCE, CREATE TABLE AS and SELECT INTO, ALTER TABLE (see below), DROP and TRUNCATE, `CREATE [UNIQUE] INDEX` / `DROP INDEX` / `ALTER INDEX ... RENAME`. INSERT supports VALUES, SELECT, DEFAULT VALUES and OVERRIDING SYSTEM / USER VALUE, and INSERT, UPDATE and DELETE all support RETURNING and WITH queries (of SELECTs) in front. Constraint errors carry PostgreSQL's messages and DETAIL lines. The storage parameters of CREATE TABLE (`WITH (fillfactor = 70, ...)`) are checked and otherwise ignored: they tune PostgreSQL's heap and vacuum, and are not shown by `\d+` or dumped.
 - **Transactions:** BEGIN, COMMIT and ROLLBACK (with AND CHAIN), isolation levels (see below), read-only transactions, `SAVEPOINT` / `RELEASE` / `ROLLBACK TO` (which also leaves the aborted state), the aborted-transaction state (25P02), and implicit transactions for multi-statement queries.  Also CHECKPOINT, DISCARD, `LOCK TABLE`, `SET TRANSACTION` (and `SET TRANSACTION SNAPSHOT` with `pg_export_snapshot()`), `PREPARE` / `EXECUTE` / `DEALLOCATE`, and SQL cursors (`DECLARE [SCROLL] CURSOR [WITH HOLD]`, `FETCH` and `MOVE` in every direction, `CLOSE`), whose results are computed at DECLARE.
 - **Protocol:** simple and extended query, text and binary formats (including binary numeric), typed or inferred parameters, NOTICE/WARNING messages, SQLSTATE plus detail, hint and the error position PostgreSQL reports, SET/SHOW and `set_config()`, and empty queries.
 
@@ -127,6 +128,18 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **Catalogs:** `pg_class` relkind `S`, `pg_sequence`, `pg_sequences` (with `last_value`), `pg_depend` (deptype `a`, or `i` for identity), `pg_attribute.attidentity`, `information_schema.sequences` and the identity columns of `information_schema.columns`, `pg_get_serial_sequence`, and psql's `\ds`, `\d seq` ("Owned by", "Sequence for identity column") and `\d t` ("generated always as identity").
 - **pg_dump:** the sequence statements of a plain dump restore as they do in PostgreSQL: `CREATE SEQUENCE`, `ALTER SEQUENCE ... OWNED BY`, `ALTER TABLE ONLY ... SET DEFAULT nextval(...)`, `ADD GENERATED ... AS IDENTITY (SEQUENCE NAME ...)` and `setval`. The rest of a dump's preamble (`set_config`, `OWNER TO`) is the next step.
 - **Storage:** a sequence's state is set outside transactions and WAL-logged at once, kept in the control file at checkpoints, and survives `kill -9`. A sequence owned by a column is part of its table's stored definition, so it follows table and column renames and is dropped with its column or table. Data directories from earlier versions keep their serial counters.
+
+## Generated columns
+
+`GENERATED ALWAYS AS (expression) STORED | VIRTUAL`, where VIRTUAL is the default as in PostgreSQL 18 and later.
+
+- **STORED** columns are computed whenever a row is written, after the BEFORE ROW triggers: by INSERT, UPDATE, COPY, MERGE, ON CONFLICT and the actions of foreign keys. They can have indexes, keys and foreign keys.
+- **VIRTUAL** columns are not stored. A query reads the expression in their place, as EXPLAIN shows, so an error in it comes when the column is read. They have the restrictions of PostgreSQL 19: no indexes or keys, no user-defined functions or types.
+- **Constraints** (NOT NULL, CHECK), updatable views, RETURNING with `old` and `new`, triggers (`UPDATE OF` and WHEN conditions included), inheritance and partitions with expressions of their own, `CREATE TABLE ... LIKE INCLUDING GENERATED`.
+- **ALTER TABLE:** `ADD COLUMN`, `ALTER COLUMN ... SET EXPRESSION AS (...)`, `DROP EXPRESSION`, and what depends on a column that an expression uses.
+- **Catalogs:** `attgenerated`, `pg_attrdef`, `information_schema.columns` and `column_column_usage`, psql's `\d`, pg_dump.
+
+Different from PostgreSQL: when several generated columns depend on one that is dropped, messages list them in the order of the table, not by age.
 
 ## json and jsonb
 
@@ -643,7 +656,8 @@ exceptions and transaction status. The reflection check (29 cases) covers psycop
 catalog queries, and SQLAlchemy 2's inspector (tables, columns with
 defaults, primary keys, indexes, unique constraints) plus an ORM round trip. The copy check runs psycopg's COPY API (write_row, raw writes,
 reading rows, a failed COPY, COPY inside a rolled-back transaction).
-The inheritance and partition suites (`inherit_basic.sql`, `partition_basic.sql`,
+`generated_columns.sql` covers generated columns in every statement that reads
+or writes them. The inheritance and partition suites (`inherit_basic.sql`, `partition_basic.sql`,
 `partition_dml.sql`, `partition_ddl.sql`, `create_table_like.sql`) cover the
 sections above; the partition check runs scenarios between sessions on both
 servers, then moves rows between partitions while others are attached,
@@ -688,7 +702,6 @@ The server's allocator does the counting (`memory.rs`, over [mimalloc](https://g
 - **Not implemented yet:**
   - types: range types, timetz, multidimensional arrays and array slices, uuid, jsonpath
   - DEFERRABLE UNIQUE and PRIMARY KEY constraints, EXCLUDE constraints, temporal (PERIOD) foreign keys
-  - generated columns (`GENERATED ALWAYS AS (...) STORED | VIRTUAL`)
   - `UNLOGGED` tables (the word is accepted, the table is an ordinary one)
   - set-returning functions nested inside select-list expressions, LATERAL subqueries
   - `WHERE CURRENT OF`, COPY of INSERT, UPDATE, DELETE or MERGE with RETURNING, system columns other than `tableoid`, COPY's BINARY and JSON formats; SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference, except those that change data, which run once)

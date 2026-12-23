@@ -1148,9 +1148,9 @@ pub fn dependents(cat: &Catalog, info: &SessionInfo, oid: u32) -> Vec<Dependent>
     for t in cat.tables.values() {
         for c in &t.columns {
             if let Some(d) = &c.default
-                && default_calls(cat, info, d, &c.ty).contains(&oid)
+                && (if c.generated.is_some() { check_calls(cat, info, t, d) } else { default_calls(cat, info, d, &c.ty) }).contains(&oid)
             {
-                out.push((t.oid, Dependent::Table(format!("default value for column {} of table {}", quote_identifier(&c.name), names::shown(&t.name)), t.name.clone())));
+                out.push((t.oid, Dependent::Table(format!("{}column {} of table {}", if c.generated.is_some() { "" } else { "default value for " }, quote_identifier(&c.name), names::shown(&t.name)), t.name.clone())));
             }
         }
         if t.partition_by.as_ref().is_some_and(|p| p.keys.iter().filter_map(|k| k.expr.as_ref()).any(|e| check_calls(cat, info, t, e).contains(&oid))) {

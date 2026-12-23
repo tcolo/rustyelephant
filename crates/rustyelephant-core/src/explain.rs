@@ -190,9 +190,19 @@ pub struct Registry {
     exprs: HashMap<String, Vec<(Shape, Node)>>,
     aggs: Vec<(AggSpec, Node)>,
     wins: Vec<(WinFunc, Node)>,
+    /// the shapes of virtual generated columns, which can be anywhere in an
+    /// expression where the statement has a column
+    virt: std::collections::HashSet<String>,
 }
 
 impl Registry {
+    /// What another binder saw: the expressions of virtual columns
+    pub fn add_virtual(&mut self, other: Registry, exprs: &[BExpr]) {
+        for (k, v) in other.exprs {
+            self.exprs.entry(k).or_default().extend(v);
+        }
+        self.virt.extend(exprs.iter().filter(|e| !matches!(e, BExpr::Column(_) | BExpr::Const(_))).map(|e| format!("{:?}", shape(e).expr)));
+    }
     /// `n` became `e`. Of the nodes inside `n`, aggregates and window
     /// functions became columns, and others constants: `became` has them.
     pub fn record(&mut self, e: &BExpr, n: Node, became: &[(Node, Node)]) {
@@ -493,6 +503,24 @@ impl Explainer<'_> {
                 return Node::BoolExpr { op: if and { BoolOp::And } else { BoolOp::Or }, args };
             }
             _ => {}
+        }
+        // the expressions of virtual columns become columns again, which the
+        // analyzer saw in their places
+        if !reg.virt.is_empty() && !reg.virt.contains(&format!("{:?}", shape(e).expr)) {
+            let mut nodes: Vec<Node> = Vec::new();
+            let mut parts = Vec::new();
+            let short = e.transform(&mut |x| {
+                if matches!(x, BExpr::Column(_) | BExpr::Const(_) | BExpr::OuterColumn { .. } | BExpr::Param(_)) || !reg.virt.contains(&format!("{:?}", shape(x).expr)) {
+                    return None;
+                }
+                parts.push(x.clone());
+                Some(BExpr::Column(cols.len() + parts.len() - 1))
+            });
+            if !parts.is_empty() {
+                nodes.extend(cols.iter().cloned());
+                nodes.extend(parts.iter().map(|p| self.expr(p, cols, env)));
+                return self.expr(&short, &nodes, env);
+            }
         }
         let s = shape(e);
         // columns of the types the analyzer saw, if there is a choice
@@ -1165,7 +1193,7 @@ impl Explainer<'_> {
                     r.iter().for_each(|e| drop(self.expr(e, &[], env)));
                 }
                 self.rtable += 1;
-                let (alias, out) = self.relation(&Rel { alias: "*VALUES*".into(), name: String::new(), system: false, cte: false, cols });
+                let (alias, out) = self.relation(&Rel { alias: "*VALUES*".into(), name: String::new(), system: false, cte: false, cols, virt: None });
                 let mut ex = Ex { target: Some(Target { tag: None, name: None, schema: None, alias }), is_scan: true, ..Ex::new("Values Scan", p) };
                 self.take_subs(&mut ex);
                 shown(ex, out)

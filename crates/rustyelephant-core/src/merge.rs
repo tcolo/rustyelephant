@@ -10,7 +10,7 @@ use crate::analyze::{Binder, SessionInfo, assign_errpos, errpos};
 use crate::ast::*;
 use crate::catalog::{Catalog, Row, Table};
 use crate::conflict::{SetTo, bind_set, check_identity};
-use crate::engine::{self, ExecResult, KeyVec, TxnRows, check_not_null, eval_default};
+use crate::engine::{self, ExecResult, KeyVec, TxnRows, eval_default};
 use crate::error::{PgError, PgResult, code};
 use crate::exec::{ExecCtx, eval, exec_query};
 use crate::optimizer::{self, Settings};
@@ -381,8 +381,7 @@ pub(crate) fn merge(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionI
                             None => continue,
                         }
                     }
-                    check_not_null(t, &new)?;
-                    crate::ri::check_row(t, &checks, &new, &ctx)?;
+                    checks.complete(t, &mut new, &ctx)?;
                     target.check_new_row(&new, &ctx)?;
                     if fire.is_none() {
                         once(&mut todo)?;
@@ -393,9 +392,8 @@ pub(crate) fn merge(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionI
                 Some(Act::Insert(target, items, vals)) => {
                     let vals = vals.iter().map(|v| v.as_ref().map(|e| eval(e, &row, &ctx, None)).transpose()).collect::<PgResult<Vec<_>>>()?;
                     let new = engine::fill_row(cat, info, t, items, vals, &ctx)?;
-                    let Some(new) = before(Op::Insert, None, Some(&new))? else { continue };
-                    check_not_null(t, &new)?;
-                    crate::ri::check_row(t, &checks, &new, &ctx)?;
+                    let Some(mut new) = before(Op::Insert, None, Some(&new))? else { continue };
+                    checks.complete(t, &mut new, &ctx)?;
                     target.check_new_row(&new, &ctx)?;
                     todo.inserts.push(new.clone());
                     (Do::Insert, new.clone(), None, Some(new), "INSERT")

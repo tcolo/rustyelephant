@@ -36,10 +36,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The table's enforced CHECK constraints, bound, in name order (the order
 /// RelationBuildTupleDesc() sorts them in)
-pub fn compile_checks(cat: &Catalog, info: &crate::analyze::SessionInfo, t: &Table) -> PgResult<Vec<(String, BExpr)>> {
+/// ... and its generated columns
+pub fn compile_checks(cat: &Catalog, info: &crate::analyze::SessionInfo, t: &Table) -> PgResult<crate::generated::RowRules> {
     let mut out = Vec::new();
     if t.checks.is_empty() {
-        return Ok(out);
+        return crate::generated::RowRules::new(cat, info, t, out);
     }
     let mut b = Binder::plain(cat, info);
     b.push_table_scope(t, None);
@@ -53,7 +54,7 @@ pub fn compile_checks(cat: &Catalog, info: &crate::analyze::SessionInfo, t: &Tab
     }
     b.check_calls()?;
     out.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(out)
+    crate::generated::RowRules::new(cat, info, t, out)
 }
 
 /// ExecConstraints(): a row's CHECK constraints (NULL passes)
@@ -62,7 +63,7 @@ pub fn check_row(t: &Table, checks: &[(String, BExpr)], row: &Row, ctx: &ExecCtx
         if eval(e, row, ctx, None)? == Datum::Bool(false) {
             return Err(PgError::new(code::CHECK_VIOLATION, format!("new row for relation \"{}\" violates check constraint \"{name}\"", t.name))
                 .with_constraint(&t.name, name)
-                .with_row(t.oid, row));
+                .with_row(t.oid, &crate::generated::shown(t, row)));
         }
     }
     crate::partition::check_fits(ctx.catalog, ctx.session, t, row, ctx)
@@ -850,10 +851,7 @@ fn apply_update(ctx: &mut RiCtx, t: &Table, changes: Vec<(Vec<Datum>, Row, Row)>
     before_action(ctx, &f, Op::Update)?;
     let rows = crate::engine::TxnRows::new(ctx.storage, ctx.txn, ctx.cat);
     let ectx = ExecCtx::new(ctx.cat, &rows, &[], ctx.info);
-    let check = |new: &Row| {
-        crate::engine::check_not_null(t, new)?;
-        check_row(t, &checks, new, &ectx)
-    };
+    let check = |new: &mut Row| checks.complete(t, new, &ectx);
     crate::engine::update_rows(ctx.storage, ctx.txn, t, f.as_ref(), changes, &check, &mut Vec::new())
 }
 

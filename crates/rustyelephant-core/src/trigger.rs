@@ -257,6 +257,7 @@ pub fn view_table(v: &View) -> Table {
         ty: ty.clone(),
         not_null: false,
         default: v.defaults.get(name).cloned(),
+        generated: None,
         serial: false,
         identity: None,
         seq: None,
@@ -290,6 +291,14 @@ fn bind_condition(cat: &Catalog, info: &SessionInfo, rel: &crate::rewrite::Targe
     b.set_expr_kind("trigger WHEN conditions");
     let e = b.bind_bool(e, "WHEN")?;
     b.check_calls()?;
+    // virtual columns are not in the rows
+    if let crate::rewrite::TargetRel::Table(t) = rel
+        && let Some(own) = crate::generated::target_map(cat, info, t)?
+    {
+        let shift: Vec<BExpr> = (0..own.len()).map(|i| BExpr::Column(own.len() + i)).collect();
+        let map: Vec<BExpr> = own.iter().cloned().chain(own.iter().map(|x| crate::rewrite::substitute(x, &shift))).collect();
+        return Ok(crate::rewrite::substitute(&e, &map));
+    }
     Ok(e)
 }
 
@@ -383,6 +392,22 @@ pub fn create(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, s
         }
         const SYSTEM: [&str; 6] = ["tableoid", "ctid", "xmin", "xmax", "cmin", "cmax"];
         for (new, column, loc) in condition_columns(w) {
+            if let crate::rewrite::TargetRel::Table(t) = &rel
+                && new
+                && s.row
+                && !s.delete
+                && s.timing == TriggerTiming::Before
+            {
+                let made = |c: &crate::catalog::Column| c.generated.is_some();
+                let detail = match &column {
+                    None if t.columns.iter().any(made) => "A whole-row reference is used and the table contains generated columns.".to_string(),
+                    Some(n) if t.columns.iter().any(|c| made(c) && c.name == *n) => crate::generated::detail(n),
+                    _ => String::new(),
+                };
+                if !detail.is_empty() {
+                    return Err(errpos(PgError::new("42P17", "BEFORE trigger's WHEN condition cannot reference NEW generated columns").with_detail(detail), loc.get()));
+                }
+            }
             if new && s.row && !s.delete && s.timing == TriggerTiming::Before && column.is_some_and(|c| SYSTEM.contains(&c.as_str())) {
                 return Err(errpos(not_yet("BEFORE trigger's WHEN condition cannot reference NEW system columns"), loc.get()));
             }
@@ -705,6 +730,9 @@ pub struct Firing<'a> {
     desc: RowDesc,
     /// the columns that UPDATE sets (ExecGetAllUpdatedCols)
     updated: Vec<String>,
+    /// the generated columns, not known yet before the row is written; is it
+    /// a virtual one?
+    computed: Vec<(usize, bool)>,
     conditions: RefCell<HashMap<u32, Arc<BExpr>>>,
     /// the statement is done: what comes next sees everything
     after: bool,
@@ -724,7 +752,8 @@ impl<'a> Firing<'a> {
             rel: t.oid,
             table: t.name.clone(),
             desc: Arc::new(crate::conflict::columns(t)),
-            updated: updated.iter().map(|&c| t.columns[c].name.clone()).collect(),
+            updated: updated.iter().copied().chain(crate::generated::dependents(t, updated)).map(|c| t.columns[c].name.clone()).collect(),
+            computed: t.columns.iter().enumerate().filter_map(|(i, c)| c.generated.map(|k| (i, k == crate::generated::VIRTUAL))).collect(),
             conditions: Default::default(),
             after: false,
         })
@@ -821,6 +850,10 @@ impl<'a> Firing<'a> {
     pub fn row(&self, timing: TriggerTiming, op: Op, old: Option<&Row>, new: Option<&Row>) -> PgResult<Option<Row>> {
         let mut row = if op == Op::Delete { old } else { new }.cloned().unwrap_or_default();
         for t in self.triggers() {
+            if timing == TriggerTiming::Before && op != Op::Delete {
+                // (in an INSERT, a stored one is what the trigger before said)
+                self.computed.iter().filter(|c| c.1 || op == Op::Update).for_each(|c| row[c.0] = Datum::Null);
+            }
             let new = if op == Op::Delete { None } else { Some(&row) };
             if !self.fires(t, timing, true, op, old, new)? {
                 continue;

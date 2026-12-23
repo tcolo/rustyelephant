@@ -87,6 +87,8 @@ pub struct Target<'c> {
     pub instead: bool,
     /// its rows then, with numbers as their keys
     pub rows: Option<Vec<(Vec<Datum>, crate::catalog::Row)>>,
+    /// the statement names a view
+    view: bool,
     /// the view reads ONLY the table
     pub only: bool,
     /// the scan of the table with its partitions, or those that inherit from
@@ -100,15 +102,6 @@ impl Target<'_> {
         match &self.columns {
             Some(c) => substitute(&e, c),
             None => e,
-        }
-    }
-
-    /// The table column of an updatable view column
-    pub fn table_column(&self, i: usize) -> usize {
-        match self.columns.as_ref().map(|c| &c[i]) {
-            None => i,
-            Some(BExpr::Column(c)) => *c,
-            Some(_) => unreachable!("the column was checked to be updatable"),
         }
     }
 
@@ -251,6 +244,7 @@ fn analyze(cat: &Catalog, info: &SessionInfo, v: &View) -> PgResult<Result<Level
         return Ok(Err(reason));
     }
     let mut b = Binder::plain(cat, info);
+    b.keep_virtual = true;
     let bound = b.bind_select(q).map_err(|mut e| {
         e.position = None;
         e
@@ -352,12 +346,12 @@ pub fn view_default(cat: &Catalog, info: &SessionInfo, v: &View, i: usize) -> Pg
 impl Target<'_> {
     /// The statement is not about the table alone (without ONLY)
     pub fn with_family(&mut self, cat: &Catalog, info: &SessionInfo, only: bool) -> PgResult<()> {
-        let only = if self.columns.is_some() { self.only } else { only };
+        let only = if self.view { self.only } else { only };
         if only && !self.table.partitioned() || self.instead || !crate::analyze::has_children(cat, self.table) {
             return Ok(());
         }
         let t = self.table;
-        let rel = Arc::new(Rel { alias: self.alias.clone(), name: t.name.clone(), system: false, cte: false, cols: crate::conflict::columns(t) });
+        let rel = Arc::new(Rel { alias: self.alias.clone(), name: t.name.clone(), system: false, cte: false, cols: crate::conflict::columns(t), virt: None });
         if only {
             // a partitioned table alone has no rows
             self.family = Some(Append { parts: vec![], rel, tag: Tag::Key, steps: vec![], removed: 0 });
@@ -375,7 +369,10 @@ impl Target<'_> {
 /// the table
 pub fn resolve<'c>(cat: &'c Catalog, info: &SessionInfo, rel: TargetRel<'c>, cmd: Command, items: &mut Vec<InsertItem>) -> PgResult<Target<'c>> {
     let mut v = match rel {
-        TargetRel::Table(table) => return Ok(Target { table, alias: crate::names::bare(&table.name).to_string(), columns: None, quals: vec![], checks: vec![], visible: vec![], instead: false, rows: None, only: false, family: None }),
+        TargetRel::Table(table) => {
+            let columns = crate::generated::target_map(cat, info, table)?;
+            return Ok(Target { table, alias: crate::names::bare(&table.name).to_string(), columns, quals: vec![], checks: vec![], visible: vec![], instead: false, rows: None, view: false, only: false, family: None });
+        }
         TargetRel::View(v) => v,
     };
     // the named view's columns, and conditions, over the row reached so far
@@ -391,7 +388,7 @@ pub fn resolve<'c>(cat: &'c Catalog, info: &SessionInfo, rel: TargetRel<'c>, cmd
         {
             let checks = if cmd == Command::Delete { vec![] } else { checks.into_iter().filter_map(|(n, q)| q.map(|q| (n, q))).collect() };
             let quals = if cmd == Command::Insert { vec![] } else { quals };
-            return Ok(Target { table, alias: crate::names::bare(&v.name).to_string(), columns: Some(columns), quals, checks, visible, instead: true, rows: None, only: false, family: None });
+            return Ok(Target { table, alias: crate::names::bare(&v.name).to_string(), columns: Some(columns), quals, checks, visible, instead: true, rows: None, view: true, only: false, family: None });
         }
         let level = analyze(cat, info, v)?.map_err(|why| not_updatable_error(v, cmd, why))?;
         if cmd != Command::Delete && level.columns.iter().all(|c| c.1.is_some()) {
@@ -445,9 +442,12 @@ pub fn resolve<'c>(cat: &'c Catalog, info: &SessionInfo, rel: TargetRel<'c>, cmd
                         return Err(PgError::new(code::SYNTAX_ERROR, format!("multiple assignments to same column \"{}\"", table.columns[x.column].name)));
                     }
                 }
-                let checks = if cmd == Command::Delete { vec![] } else { checks.into_iter().filter_map(|(n, q)| q.map(|q| (n, q))).collect() };
-                let quals = if cmd == Command::Insert { vec![] } else { quals };
-                return Ok(Target { table, alias: level.alias, columns: Some(columns), quals, checks, visible, instead: false, rows: None, only: level.only, family: None });
+                let mut checks: Vec<(String, BExpr)> = if cmd == Command::Delete { vec![] } else { checks.into_iter().filter_map(|(n, q)| q.map(|q| (n, q))).collect() };
+                let mut quals = if cmd == Command::Insert { vec![] } else { quals };
+                if let Some(map) = crate::generated::target_map(cat, info, table)? {
+                    columns.iter_mut().chain(&mut quals).chain(checks.iter_mut().map(|c| &mut c.1)).chain(visible.iter_mut().map(|c| &mut c.1)).for_each(|e| *e = substitute(e, &map));
+                }
+                return Ok(Target { table, alias: level.alias, columns: Some(columns), quals, checks, visible, instead: false, rows: None, view: true, only: level.only, family: None });
             }
         }
     }

@@ -11,7 +11,7 @@
 use crate::analyze::{Binder, SessionInfo, errpos};
 use crate::ast::*;
 use crate::catalog::{Catalog, Index, Row, Table, UniqueConstraint};
-use crate::engine::{KeyVec, TxnRows, check_not_null, eval_default, no_column};
+use crate::engine::{KeyVec, TxnRows, eval_default, no_column};
 use crate::error::{PgError, PgResult, code};
 use crate::exec::{ExecCtx, eval};
 use crate::pg_err;
@@ -86,6 +86,9 @@ pub(crate) fn check_identity(t: &Table, sets: &[(usize, SetTo)]) -> PgResult<()>
         if col.identity == Some('a') && !matches!(to, SetTo::Default) {
             return Err(PgError::new(code::GENERATED_ALWAYS, format!("column \"{}\" can only be updated to DEFAULT", col.name))
                 .with_detail(format!("Column \"{}\" is an identity column defined as GENERATED ALWAYS.", col.name)));
+        }
+        if col.generated.is_some() && !matches!(to, SetTo::Default) {
+            return Err(PgError::new(code::GENERATED_ALWAYS, format!("column \"{}\" can only be updated to DEFAULT", col.name)).with_detail(crate::generated::detail(&col.name)));
         }
     }
     Ok(())
@@ -331,7 +334,7 @@ pub(crate) struct Decider<'a> {
     pub params: &'a [Datum],
     pub target: &'a Target<'a>,
     pub conflict: &'a Conflict<'a>,
-    pub checks: &'a [(String, BExpr)],
+    pub checks: &'a crate::generated::RowRules,
     pub actions: Vec<Action>,
     /// no WITH query runs before the conflict is found, only for the SET
     /// list or later: a row that one has changed stays as it is
@@ -346,7 +349,7 @@ pub(crate) struct Decider<'a> {
 
 impl<'a> Decider<'a> {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(storage: &'a Storage, cat: &'a Catalog, info: &'a SessionInfo, params: &'a [Datum], target: &'a Target<'a>, conflict: &'a Conflict<'a>, checks: &'a [(String, BExpr)], fire: Option<&'a crate::trigger::Firing<'a>>) -> Self {
+    pub(crate) fn new(storage: &'a Storage, cat: &'a Catalog, info: &'a SessionInfo, params: &'a [Datum], target: &'a Target<'a>, conflict: &'a Conflict<'a>, checks: &'a crate::generated::RowRules, fire: Option<&'a crate::trigger::Firing<'a>>) -> Self {
         Decider { fire, storage, cat, info, params, target, conflict, checks, actions: vec![], with_later: false, part: None, keys: BTreeMap::new() }
     }
 
@@ -462,8 +465,7 @@ impl<'a> Decider<'a> {
         if self.part.is_some() && !crate::partition::fits(self.cat, self.info, t, &new, &ctx)? {
             return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "invalid ON UPDATE specification").with_detail("The result tuple would appear in a different partition than the original tuple."));
         }
-        check_not_null(t, &new)?;
-        crate::ri::check_row(t, self.checks, &new, &ctx)?;
+        self.checks.complete(t, &mut new, &ctx)?;
         self.target.check_new_row(&self.seen(&new), &ctx)?;
         self.take_keys(Some(&old), &new);
         self.actions.push(Action::Update { key, old, new });

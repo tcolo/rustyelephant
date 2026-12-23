@@ -253,6 +253,7 @@ pub fn check_key(cat: &Catalog, info: &SessionInfo, t: &Table) -> PgResult<()> {
         let mut ty = None;
         if let Some(n) = &k.name {
             match t.column_index(n) {
+                Some(c) if t.columns[c].generated.is_some() => return Err(at(bad("cannot use generated column in partition key").with_detail(crate::generated::detail(n)), k.loc.get())),
                 Some(c) => ty = Some(t.columns[c].ty.clone()),
                 None if SYSTEM.contains(&n.as_str()) => return Err(at(bad(&format!("cannot use system column \"{n}\" in partition key")), k.loc.get())),
                 None => return Err(at(PgError::new(code::UNDEFINED_COLUMN, format!("column \"{n}\" named in partition key does not exist")), k.loc.get())),
@@ -274,6 +275,14 @@ pub fn check_key(cat: &Catalog, info: &SessionInfo, t: &Table) -> PgResult<()> {
             crate::analyze::walk_expr(e, &mut |x| system |= matches!(x, Expr::ColumnRef(p, _) if p.last().is_some_and(|c| SYSTEM.contains(&c.as_str()) && t.column_index(c).is_none())));
             if system {
                 return Err(bad("partition key expressions cannot contain system column references"));
+            }
+            match crate::generated::reference(t, e, "sv", crate::generated::has(t, 's') || crate::generated::has(t, 'v')) {
+                Some((Some(n), _)) => return Err(at(bad("cannot use generated column in partition key").with_detail(crate::generated::detail(&n)), k.loc.get())),
+                Some((None, _)) => {
+                    let n = t.columns.iter().find(|c| c.generated.is_some()).map(|c| c.name.clone()).unwrap_or_default();
+                    return Err(at(bad("cannot use generated column in partition key").with_detail(crate::generated::detail(&n)), k.loc.get()));
+                }
+                None => {}
             }
             if matches!(et, DataType::Unknown) || matches!(et, DataType::Record) {
                 return pg_err!("42P16", "partition key column {} has pseudo-type {}", p.keys.iter().position(|o| std::ptr::eq(o, k)).unwrap_or(0) + 1, et.name());
@@ -316,7 +325,7 @@ pub fn check_key(cat: &Catalog, info: &SessionInfo, t: &Table) -> PgResult<()> {
 }
 
 /// contain_mutable_functions()
-fn mutable(t: &Table, e: &Expr) -> bool {
+pub(crate) fn mutable(t: &Table, e: &Expr) -> bool {
     let cols: Vec<(String, DataType)> = t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect();
     crate::parse_expr::cook_value(e, &t.name, &cols).is_ok_and(|n| crate::analyze::contains_mutable(&n))
 }

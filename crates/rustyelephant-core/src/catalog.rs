@@ -15,6 +15,8 @@ pub struct Column {
     pub not_null: bool,
     /// DEFAULT expression (raw, bound at use time like adbin/adsrc)
     pub default: Option<ast::Expr>,
+    /// generated column: 's' (STORED) or 'v' (VIRTUAL), by its `default`
+    pub generated: Option<char>,
     /// serial column: the default is nextval() of the column's own sequence
     pub serial: bool,
     /// identity column: 'a' (GENERATED ALWAYS) or 'd' (BY DEFAULT)

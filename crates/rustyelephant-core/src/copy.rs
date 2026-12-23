@@ -443,13 +443,16 @@ fn header_option(o: &CopyOption, is_from: bool) -> PgResult<Header> {
 /// CopyGetAttnums(): the column list, or every column
 pub fn attnums(t: &Table, cols: &[String]) -> PgResult<Vec<usize>> {
     if cols.is_empty() {
-        return Ok((0..t.columns.len()).collect());
+        return Ok((0..t.columns.len()).filter(|&i| t.columns[i].generated.is_none()).collect());
     }
     let mut out = Vec::new();
     for c in cols {
         let Some(i) = t.column_index(c) else {
             return pg_err!(code::UNDEFINED_COLUMN, "column \"{c}\" of relation \"{}\" does not exist", t.name);
         };
+        if t.columns[i].generated.is_some() {
+            return Err(PgError::new("42P10", format!("column \"{c}\" is a generated column")).with_detail("Generated columns cannot be used in COPY."));
+        }
         if out.contains(&i) {
             return pg_err!(code::DUPLICATE_COLUMN, "column \"{c}\" specified more than once");
         }
@@ -1187,7 +1190,13 @@ pub fn bind_where(cat: &Catalog, info: &SessionInfo, t: &Table, e: &crate::ast::
     let mut b = Binder::new(cat, info, &[]);
     b.push_table_scope(t, None);
     b.set_expr_kind("COPY FROM WHERE conditions");
-    b.bind_bool(e, "WHERE")
+    let w = b.bind_bool(e, "WHERE")?;
+    if let Some(first) = t.columns.iter().find(|c| c.generated.is_some())
+        && let Some((n, _)) = crate::generated::reference(t, e, "sv", true)
+    {
+        return Err(PgError::new("42P10", "generated columns are not supported in COPY FROM WHERE conditions").with_detail(crate::generated::detail(&n.unwrap_or(first.name.clone()))));
+    }
+    Ok(w)
 }
 
 /// The COPY FROM WHERE test of a built row

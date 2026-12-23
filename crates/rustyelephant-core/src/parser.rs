@@ -2078,6 +2078,26 @@ impl<'a> Parser<'a> {
                 let spec = self.identity_spec()?;
                 return Ok(AlterAction::AddIdentity { column, always: spec.always, options: spec.options });
             }
+            // alter_generic: SET EXPRESSION AS (expr), DROP EXPRESSION
+            if self.is_kw("set") && self.is_kw_at(1, "expression") {
+                self.next();
+                self.next();
+                self.expect_kw("as")?;
+                self.expect(&Token::LParen)?;
+                let expr = self.expr()?;
+                self.expect(&Token::RParen)?;
+                return Ok(AlterAction::SetExpression { column, expr });
+            }
+            if self.is_kw("drop") && self.is_kw_at(1, "expression") {
+                self.next();
+                self.next();
+                let if_exists = self.is_kw("if") && self.is_kw_at(1, "exists");
+                if if_exists {
+                    self.next();
+                    self.next();
+                }
+                return Ok(AlterAction::DropExpression { column, if_exists });
+            }
             // alter_identity_column_option_list
             if self.is_kw("restart") || (self.is_kw("set") && !self.is_kw_at(1, "default") && !self.is_kw_at(1, "not") && !self.is_kw_at(1, "data")) {
                 let mut always = None;
@@ -2194,7 +2214,7 @@ impl<'a> Parser<'a> {
             }
             _ => {}
         }
-        let mut col = ColumnDef { name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial, pk_name: None, unique_name: None, seq_name: None, identity: None, owned_seq: None, owned_seq_comment: None, not_null_name: None, constraints: vec![], typeless, loc, inherited: self.inherited()?, not_null_inherited: Default::default(), not_null_no_inherit: false };
+        let mut col = ColumnDef { name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial, pk_name: None, unique_name: None, seq_name: None, generated: None, identity: None, owned_seq: None, owned_seq_comment: None, not_null_name: None, constraints: vec![], typeless, loc, inherited: self.inherited()?, not_null_inherited: Default::default(), not_null_no_inherit: false };
         // rustyelephant extension, used in stored definitions: the name of a
         // serial column's sequence after a rename
         if serial && self.is_kw("sequence") && self.is_kw_at(1, "name") {
@@ -2256,7 +2276,29 @@ impl<'a> Parser<'a> {
                 col.unique_name = cname.clone();
             }
             if self.is_kw("generated") {
+                let at = self.loc();
+                if let Some((e, kind)) = self.generated_column()? {
+                    if conflict.is_none() {
+                        if col.generated.is_some() {
+                            conflict = Some(cerr("multiple generation clauses specified", Some(at)));
+                        } else if saw_default || serial {
+                            conflict = Some(cerr("both default and generation expression specified", Some(at)));
+                        } else if col.identity.is_some() {
+                            conflict = Some(cerr("both identity and generation expression specified", Some(at)));
+                        }
+                    }
+                    col.generated = Some(kind);
+                    col.default = Some(e);
+                    last_con = 3;
+                    saw_def = false;
+                    saw_init = false;
+                    saw_enf = false;
+                    continue;
+                }
                 let spec = self.identity_spec()?;
+                if conflict.is_none() && col.generated.is_some() {
+                    conflict = Some(cerr("both identity and generation expression specified", Some(spec.loc)));
+                }
                 if conflict.is_none() {
                     if col.identity.is_some() {
                         conflict = Some(cerr("multiple identity specifications", Some(spec.loc)));
@@ -2409,7 +2451,9 @@ impl<'a> Parser<'a> {
                 col.unique = true;
             } else if self.eat_kw("default") {
                 if conflict.is_none() {
-                    if saw_default {
+                    if col.generated.is_some() {
+                        conflict = Some(cerr("both default and generation expression specified", Some(at)));
+                    } else if saw_default {
                         conflict = Some(cerr("multiple default values specified", Some(at)));
                     } else if col.identity.is_some() {
                         conflict = Some(cerr("both default and identity specified", Some(at)));
@@ -3540,16 +3584,39 @@ impl<'a> Parser<'a> {
         Ok(false)
     }
 
+    /// GENERATED generated_when AS ( a_expr ) [STORED | VIRTUAL], if it is
+    /// that and not an identity column
+    fn generated_column(&mut self) -> PgResult<Option<(Expr, char)>> {
+        let n = if self.is_kw_at(1, "always") { 2 } else { 3 };
+        if !self.is_kw_at(n, "as") || self.is_kw_at(n + 1, "identity") {
+            return Ok(None);
+        }
+        self.next();
+        let at = self.loc();
+        let always = self.generated_when()?;
+        self.expect_kw("as")?;
+        self.expect(&Token::LParen)?;
+        let e = self.expr()?;
+        self.expect(&Token::RParen)?;
+        let kind = if self.eat_kw("stored") {
+            crate::generated::STORED
+        } else {
+            self.eat_kw("virtual");
+            crate::generated::VIRTUAL
+        };
+        if !always {
+            return Err(errpos_loc(PgError::new(code::SYNTAX_ERROR, "for a generated column, GENERATED ALWAYS must be specified"), at));
+        }
+        Ok(Some((e, kind)))
+    }
+
     /// GENERATED generated_when AS IDENTITY [ ( SeqOptList ) ]
     fn identity_spec(&mut self) -> PgResult<IdentitySpec> {
         let loc = self.loc();
         self.expect_kw("generated")?;
         let always = self.generated_when()?;
         self.expect_kw("as")?;
-        if !self.is_kw("identity") {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "generated columns are not implemented yet"));
-        }
-        self.next();
+        self.expect_kw("identity")?;
         let mut options = Vec::new();
         if self.eat(&Token::LParen) {
             loop {
