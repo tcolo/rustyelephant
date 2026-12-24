@@ -520,11 +520,13 @@ impl Names for Finder<'_> {
             *name = format!("{}.{n}", self.path.temp);
             return;
         }
-        if self.path.plain() || self.cat.functions.is_empty() || names::explicit(name).is_some() {
+        if self.path.plain() || (self.cat.functions.is_empty() && !self.cat.types.has_ranges()) || names::explicit(name).is_some() {
             return;
         }
         let (None, n) = names::of_call(name) else { return };
-        let homes: Vec<&str> = self.cat.functions.values().filter(|f| names::bare(&f.name) == n).map(|f| names::schema_of(&f.name)).collect();
+        let mut homes: Vec<&str> = self.cat.functions.values().filter(|f| names::bare(&f.name) == n).map(|f| names::schema_of(&f.name)).collect();
+        // the constructors of range types
+        homes.extend(self.cat.types.ranges().filter(|k| names::bare(k) == n).map(names::schema_of));
         if homes.is_empty() || (homes.iter().all(|h| *h == names::PUBLIC) && self.path.for_functions().any(|s| s == names::PUBLIC)) {
             return;
         }
@@ -960,6 +962,15 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
         Statement::CreateType { name, def } => {
             *name = names::to_create(cat, path, name)?;
             match def {
+                TypeDef::Range(attrs) => {
+                    for a in attrs {
+                        match (a.name.as_str(), &mut a.value) {
+                            ("subtype", Some(t)) => type_name(cat, path, t),
+                            ("multirange_type_name", Some(t)) => t.name = names::to_create(cat, path, &t.name)?,
+                            _ => {}
+                        }
+                    }
+                }
                 TypeDef::Composite(attrs) => attrs.iter_mut().for_each(|a| type_name(cat, path, &mut a.ty)),
                 TypeDef::Domain { ty, constraints, .. } => {
                     type_name(cat, path, ty);

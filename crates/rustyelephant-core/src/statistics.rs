@@ -17,6 +17,8 @@ use std::sync::{Arc, OnceLock};
 pub const KIND_MCV: i16 = 1;
 pub const KIND_HISTOGRAM: i16 = 2;
 pub const KIND_CORRELATION: i16 = 3;
+pub const KIND_RANGE_LENGTHS: i16 = 6;
+pub const KIND_RANGE_BOUNDS: i16 = 7;
 
 /// wider values are only counted
 const WIDTH_THRESHOLD: usize = 1024;
@@ -266,6 +268,15 @@ fn var_size(d: &Datum) -> usize {
             }
             n
         }
+        // the type, the bounds and a byte of flags
+        Datum::Range(r) => 8 + span_size(r.oid, r.span.iter(), 8) - 8 + 1,
+        // the type and the number of ranges, their offsets and flags, bounds
+        Datum::Multirange(m) => {
+            let n = m.ranges.len();
+            let head = 12 + 4 * n.saturating_sub(1) + n;
+            let oid = crate::pgcat::get_multirange_range(m.oid);
+            if n == 0 { align(12, 'd') } else { span_size(oid, m.ranges.iter(), align(head, range_align(oid))) }
+        }
         Datum::Record(r) => {
             let mut n = 24;
             for v in r.vals.iter().filter(|v| !v.is_null()) {
@@ -284,6 +295,26 @@ fn var_size(d: &Datum) -> usize {
         }
         d => 4 + d.to_text().map_or(0, |s| s.len()),
     }
+}
+
+fn range_align(oid: u32) -> char {
+    crate::pgcat::type_row(crate::pgcat::get_range_subtype(oid)).map_or('i', |r| r.align)
+}
+
+/// Where the bounds of ranges end that begin at an offset
+fn span_size<'r>(oid: u32, spans: impl Iterator<Item = &'r (crate::adt::rangetypes::Bound, crate::adt::rangetypes::Bound)>, at: usize) -> usize {
+    let row = crate::pgcat::type_row(crate::pgcat::get_range_subtype(oid));
+    let (len, al) = row.map_or((-1, 'i'), |r| (r.len, r.align));
+    spans.flat_map(|(l, u)| [&l.val, &u.val]).flatten().fold(at, |n, v| {
+        let (size, al) = match len {
+            -1 => match short(var_size(v)) {
+                (n, true) => (n, 'c'),
+                (n, false) => (n, al),
+            },
+            len => (len as usize, al),
+        };
+        align(n, al) + size
+    })
 }
 
 /// convertJsonbValue(): the bytes that a value takes at an offset
@@ -555,6 +586,9 @@ pub fn column<'v>(name: &str, ty: &DataType, values: impl Iterator<Item = &'v Da
         kept.push((v, kept.len()));
     }
     let present = sampled - nulls;
+    if matches!(base, DataType::Range(_) | DataType::Multirange(_)) {
+        return range_column(name, ty, &base, kept.into_iter().map(|k| k.0).collect(), wide, (nulls, sampled, width), target, inherited);
+    }
     let mut s = ColumnStats { name: name.to_string(), typ: ty.oid(), inherited, null_frac: 1.0, width: if varlena { 0 } else { row.len as i32 }, distinct: 0.0, slots: vec![] };
     if present == 0 {
         return (nulls > 0).then_some(s);
@@ -638,6 +672,51 @@ pub fn column<'v>(name: &str, ty: &DataType, values: impl Iterator<Item = &'v Da
         let c = (n * xy - x * x) / (n * x2 - x * x);
         s.slots.push(Slot { kind: KIND_CORRELATION, op: less, numbers: vec![c as f32], values: vec![] });
     }
+    Some(s)
+}
+
+/// What the values of a slot are of, for a column of this type
+pub fn slot_type(kind: i16, ty: &DataType) -> DataType {
+    match (kind, crate::pgtype::base_type(ty)) {
+        (KIND_RANGE_LENGTHS, _) => DataType::Float8,
+        (KIND_RANGE_BOUNDS, DataType::Multirange(o)) => DataType::Range(crate::pgcat::get_multirange_range(o)),
+        _ => ty.clone(),
+    }
+}
+
+/// compute_range_stats()
+#[allow(clippy::too_many_arguments)]
+fn range_column(name: &str, ty: &DataType, base: &DataType, values: Vec<&Datum>, wide: usize, (nulls, sampled, width): (usize, usize, usize), target: usize, inherited: bool) -> Option<ColumnStats> {
+    use crate::adt::rangetypes as rt;
+    let present = values.len() + wide;
+    let mut s = ColumnStats { name: name.to_string(), typ: ty.oid(), inherited, null_frac: 1.0, width: 0, distinct: 0.0, slots: vec![] };
+    if present == 0 {
+        return (nulls > 0).then_some(s);
+    }
+    s.null_frac = (nulls as f64 / sampled as f64) as f32;
+    s.width = (width as f64 / present as f64) as i32;
+    s.distinct = -(1.0 - s.null_frac);
+    let oid = if let DataType::Multirange(o) = base { crate::pgcat::get_multirange_range(*o) } else { base.oid() };
+    let mut spans: Vec<(rt::Bound, rt::Bound)> = values.iter().filter_map(|v| rt::whole(v)).collect();
+    let empty = values.len() - spans.len();
+    let mut lengths: Vec<f64> = spans.iter().map(|s| rt::length(oid, s)).collect();
+    // so many of them, evenly spread
+    fn spread<T: Clone>(v: &[T], target: usize) -> Vec<T> {
+        let n = if v.len() > target { target + 1 } else { v.len() };
+        if n < 2 { vec![] } else { (0..n).map(|i| v[i * (v.len() - 1) / (n - 1)].clone()).collect() }
+    }
+    if spans.len() >= 2 {
+        // the lower bounds and the upper ones, each in order
+        let mut uppers: Vec<rt::Bound> = spans.iter().map(|s| s.1.clone()).collect();
+        spans.sort_by(|a, b| rt::cmp_lower(&a.0, &b.0));
+        uppers.sort_by(rt::cmp_upper);
+        let both: Vec<_> = spans.into_iter().map(|s| s.0).zip(uppers).collect();
+        let bounds = spread(&both, target).into_iter().map(|b| rt::range(oid, Some(b))).collect();
+        s.slots.push(Slot { kind: KIND_RANGE_BOUNDS, op: 0, numbers: vec![], values: bounds });
+    }
+    lengths.sort_by(f64::total_cmp);
+    let histogram = spread(&lengths, target).into_iter().map(Datum::Float8).collect();
+    s.slots.push(Slot { kind: KIND_RANGE_LENGTHS, op: 672, numbers: vec![(empty as f64 / present as f64) as f32], values: histogram });
     Some(s)
 }
 

@@ -1148,6 +1148,16 @@ pub enum TypeDef {
     Enum(Vec<String>),
     Composite(Vec<TypeAttr>),
     Domain { ty: TypeName, collation: bool, constraints: Vec<DomainConstraint> },
+    /// AS RANGE: the attributes with their values, as written
+    Range(Vec<RangeAttr>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RangeAttr {
+    pub name: String,
+    /// a type, or a name of something else, which is written the same way
+    pub value: Option<TypeName>,
+    pub loc: Loc,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -49,3 +49,14 @@ update h1 set t = t || 'z' where n = 1 returning id, t, j;
 delete from h1 using h1 y where h1.id = y.id + 1 and y.t = 'xz' returning h1;
 select id, t from h1 where f = 100 for update;
 drop table h1; drop type hcolor;
+-- ranges
+create table h2 (id int, r int4range, n numrange, m nummultirange);
+insert into h2 values (1, '[1,5]', '[1.0,2.5)', '{[1,2),[3,4]}'), (2, '[1,6)', '[1.00,2.50)', '{[1.0,2.0),[3,4.0]}'), (3, 'empty', '[1,2.5]', '{}'),
+ (4, '(5,5)', '(,1)', '{(,1)}'), (5, '(,)', '(,1.0)', '{(,1.0)}'), (6, null, null, null);
+analyze h2;
+select min(id), count(*) from h2 group by r order by 1;
+select min(id), count(*) from h2 group by n order by 1;
+select min(id), count(*) from h2 group by m order by 1;
+select x.id, y.id from h2 x join h2 y on x.n = y.n order by 1, 2;
+select x.id, y.id from h2 x join h2 y on x.m = y.m and x.r = y.r order by 1, 2;
+drop table h2;

@@ -242,7 +242,8 @@ fn has_transfn(src: &str, input: &[DataType]) -> bool {
         "int8inc" | "int8inc_any" | "int8inc_float8_float8" | "int2_sum" | "int4_sum" | "float4pl" | "float8pl" | "booland_statefunc"
         | "boolor_statefunc" | "float4_accum" | "float8_accum" | "float8_regr_accum" | "int2_avg_accum" | "int4_avg_accum"
         | "numeric_avg_accum" | "numeric_accum" | "int8_accum" | "int2_accum" | "int4_accum" | "int8_avg_accum" | "interval_avg_accum"
-        | "string_agg_transfn" | "bytea_string_agg_transfn" | "any_value_transfn" => true,
+        | "string_agg_transfn" | "bytea_string_agg_transfn" | "any_value_transfn" | "range_agg_transfn" | "multirange_agg_transfn"
+        | "range_intersect_agg_transfn" | "multirange_intersect_agg_transfn" => true,
         // array_agg over a type rustyelephant has arrays of
         "array_agg_transfn" => input.first().is_some_and(|t| !t.is_array() && DataType::from_oid(t.array_oid()).is_some()),
         "int2and" | "int4and" | "int8and" | "int2or" | "int4or" | "int8or" | "int2xor" | "int4xor" | "int8xor" => true,
@@ -450,7 +451,11 @@ fn transfn(def: &AggDef, state: TransValue, args: &[Datum], arg_type: &DataType)
             Ok(state)
         }
         // array_userfuncs.c: NULL inputs are kept
-        "array_agg_transfn" => {
+        "range_intersect_agg_transfn" | "multirange_intersect_agg_transfn" => {
+            d(crate::adt::rangetypes::call(crate::adt::rangetypes::RangeOp::Intersect, &[state.datum().clone(), args[0].clone()], arg_type)?)
+        }
+        // (range_agg() keeps the values, too)
+        "array_agg_transfn" | "range_agg_transfn" | "multirange_agg_transfn" => {
             let mut state = state;
             if state.is_null() {
                 state = TransValue::Internal(Box::new(Internal::ArrayBuild(Vec::new())));
@@ -567,6 +572,7 @@ fn has_finalfn(src: &str) -> bool {
             | "interval_avg"
             | "interval_sum"
             | "array_agg_finalfn"
+            | "range_agg_finalfn"
             | "string_agg_finalfn"
             | "bytea_string_agg_finalfn"
             | "json_agg_finalfn"
@@ -693,6 +699,16 @@ fn finalfn(src: &str, state: &TransValue, arg_type: &DataType) -> PgResult<Datum
                 Datum::Interval(st.sum_x)
             }
         }
+        "range_agg_finalfn" => match internal {
+            Some(Internal::ArrayBuild(items)) => {
+                let oid = match arg_type {
+                    DataType::Range(o) => crate::pgcat::get_range_multirange(*o),
+                    t => t.oid(),
+                };
+                crate::adt::rangetypes::range_agg(items, oid)?
+            }
+            _ => Datum::Null,
+        },
         "array_agg_finalfn" => match internal {
             Some(Internal::ArrayBuild(items)) => ArrayVal::new(items.clone(), arg_type),
             _ => Datum::Null,

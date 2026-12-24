@@ -604,7 +604,58 @@ pub fn load(oid: u32, sql: &str) -> PgResult<Function> {
 
 /// The functions of a catalog, for the resolution of calls
 pub fn visible_procs(cat: &Catalog) -> Vec<pgcat::UserProc> {
-    cat.functions.values().map(|f| pgcat::UserProc { row: f.row, schema: names::schema_of(&f.name).to_string(), argnames: f.names(), defaults: f.inputs().filter_map(|p| p.default.clone()).collect() }).collect()
+    let mut v = range_constructors(cat);
+    v.extend(cat.functions.values().map(|f| pgcat::UserProc { row: f.row, schema: names::schema_of(&f.name).to_string(), argnames: f.names(), defaults: f.inputs().filter_map(|p| p.default.clone()).collect() }));
+    v
+}
+
+/// makeRangeConstructors() and makeMultirangeConstructors(): the functions
+/// named after the range types that users made. Their rows live as long as
+/// the process
+fn range_constructors(cat: &Catalog) -> Vec<pgcat::UserProc> {
+    type Rows = HashMap<(u32, String), &'static PgProc>;
+    static ROWS: OnceLock<Mutex<Rows>> = OnceLock::new();
+    let mut rows = ROWS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    let mut add = |t: &crate::pgtype::UserType, oid: u32, args: &[u32], strict: bool, variadic: u32, src: &'static str| {
+        let name = names::bare(&t.key).to_string();
+        let row = *rows.entry((oid, name.clone())).or_insert_with(|| {
+            Box::leak(Box::new(PgProc {
+                oid,
+                name: Box::leak(name.into_boxed_str()),
+                args: Box::leak(args.to_vec().into_boxed_slice()),
+                ret: t.oid,
+                retset: false,
+                strict,
+                volatile: 'i',
+                kind: 'f',
+                variadic,
+                nargdefaults: 0,
+                defaults: &[],
+                src,
+                lang: 'i',
+                sql_body: None,
+            }))
+        });
+        out.push(pgcat::UserProc { row, schema: names::schema_of(&t.key).to_string(), argnames: None, defaults: vec![] });
+    };
+    for t in cat.types.list() {
+        match &t.kind {
+            crate::pgtype::Kind::Range(r) => {
+                let s = r.subtype.oid();
+                add(t, r.make[0], &[s, s], false, 0, "range_constructor2");
+                add(t, r.make[1], &[s, s, 25], false, 0, "range_constructor3");
+            }
+            crate::pgtype::Kind::Multirange { range, make } => {
+                let Some(r) = cat.types.get(*range) else { continue };
+                add(t, make[0], &[], true, 0, "multirange_constructor0");
+                add(t, make[1], &[*range], true, 0, "multirange_constructor1");
+                add(t, make[2], &[r.array_oid], true, *range, "multirange_constructor2");
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn store(storage: &Storage, txn: &Txn, f: &Function) -> PgResult<()> {
@@ -1247,6 +1298,14 @@ fn actual_type(t: &FnType, f: &Function, args: &[DataType]) -> PgResult<DataType
     }
     if !t.polymorphic() {
         return data_type(t.oid).or((t.oid == VOIDOID).then_some(DataType::Void)).ok_or_else(|| PgError::new(code::FEATURE_NOT_SUPPORTED, format!("type {} is not implemented yet", t.format())));
+    }
+    // (ranges, their subtypes and multiranges follow from each other)
+    let ranges = |o: u32| matches!(o, ANYRANGEOID | ANYMULTIRANGEOID | ANYCOMPATIBLERANGEOID | ANYCOMPATIBLEMULTIRANGEOID);
+    if ranges(t.oid) || f.inputs().any(|p| ranges(p.ty.oid)) {
+        let actual: Vec<u32> = args.iter().map(DataType::oid).collect();
+        let mut declared: Vec<u32> = f.inputs().map(|p| p.ty.oid).take(actual.len()).collect();
+        let oid = parse_coerce::enforce_generic_type_consistency(&actual, &mut declared, t.oid, false)?;
+        return DataType::from_oid(oid).ok_or_else(|| PgError::new(code::FEATURE_NOT_SUPPORTED, format!("type {} is not implemented yet", pgcat::format_type_be(oid))));
     }
     let family = |o: u32| matches!(o, ANYCOMPATIBLEOID | ANYCOMPATIBLEARRAYOID | ANYCOMPATIBLENONARRAYOID);
     let array = |o: u32| matches!(o, ANYARRAYOID | ANYCOMPATIBLEARRAYOID);

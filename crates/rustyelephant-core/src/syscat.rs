@@ -552,7 +552,11 @@ fn base_types() -> &'static [TypeRow] {
     T.get_or_init(|| {
         use DataType as D;
         let r = |ty: D, len: i16, byval: bool, category: char, preferred: bool, align: char| TypeRow { oid: ty.oid(), ty, len, byval, category, preferred, align };
-        vec![
+        let ranges = crate::pgcat::data::RANGES.iter().flat_map(|x| [D::Range(x.typid), D::Multirange(x.multitypid)]).map(|t| {
+            let align = crate::pgcat::type_row(t.oid()).map_or('i', |r| r.align);
+            r(t, -1, false, 'R', false, align)
+        });
+        let mut all = vec![
             r(D::Bool, 1, true, 'B', true, 'c'),
             r(D::QChar, 1, true, 'Z', false, 'c'),
             r(D::Name, 64, false, 'S', false, 'c'),
@@ -588,7 +592,9 @@ fn base_types() -> &'static [TypeRow] {
             r(D::Bit(0), -1, false, 'V', false, 'i'),
             r(D::Varbit(None), -1, false, 'V', true, 'i'),
             r(D::Bytea, -1, false, 'U', false, 'i'),
-        ]
+        ];
+        all.extend(ranges);
+        all
     })
 }
 
@@ -705,13 +711,20 @@ const BTREE_OPCLASSES: &[(u32, &str, u32, u32)] = &[
 const PATTERN_OPCLASSES: &[(u32, &str, u32, u32)] = &[(4217, "text_pattern_ops", 2095, 25), (4218, "varchar_pattern_ops", 2095, 25), (4219, "bpchar_pattern_ops", 2097, 1042)];
 
 /// The default btree operator class for a column type (varchar uses text_ops).
-fn opclass_of(ty: &DataType) -> u32 {
+pub fn opclass_of(ty: &DataType) -> u32 {
     let ty = &crate::pgtype::base_type(ty);
     match ty {
         // enum_ops, record_ops, array_ops
         DataType::Enum(_) => return 3522,
         DataType::Composite(_) | DataType::Record => return 2996,
         DataType::Array(_) => return 397,
+        // range_ops, multirange_ops
+        DataType::Range(_) => return 10078,
+        DataType::Multirange(_) => return 10082,
+        DataType::Bit(_) => return 10002,
+        DataType::Varbit(_) => return 10043,
+        DataType::Bytea => return 10006,
+        DataType::Jsonb => return 10090,
         _ => {}
     }
     let oid = match ty {
@@ -737,6 +750,10 @@ const HASH_OPCLASSES: &[(u32, u32)] = &[(16, 10048), (17, 10049), (18, 10008), (
 /// ResolveOpClass(), for btree: naming the default class of a type changes
 /// nothing.
 /// The others that it knows: the name is returned
+pub fn opclass_named(name: &str) -> Option<u32> {
+    BTREE_OPCLASSES.iter().chain(PATTERN_OPCLASSES).find(|c| c.1 == name).map(|c| c.0)
+}
+
 pub fn check_opclass(name: &str, ty: &DataType) -> PgResult<Option<&'static str>> {
     let ops = opclass_of(ty);
     let name = names::bare(name);
@@ -1333,9 +1350,14 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
         }
         (PC, "pg_type") => {
-            let reg = |name: &str| Datum::Reg(0, Some(Arc::from(name)));
+            let reg = |name: &str| Datum::Reg(crate::pgcat::builtins_named(name).first().map_or(0, |p| p.oid), Some(Arc::from(name)));
             for r in base_types() {
                 let typname = r.ty.typname();
+                let io = match r.ty {
+                    DataType::Range(_) => "range_",
+                    DataType::Multirange(_) => "multirange_",
+                    _ => typname,
+                };
                 // name is subscriptable as a fixed-length array of "char"
                 let elem = if matches!(r.ty, DataType::Name) { 18 } else { r.ty.elem_type().map(|e| e.oid()).unwrap_or(0) };
                 push(vec![
@@ -1345,17 +1367,23 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("typowner", o(ROLE_OID)),
                     ("typlen", i2(r.len as i64)),
                     ("typbyval", b(r.byval)),
-                    ("typtype", t(if matches!(r.ty, DataType::Unknown) { "p" } else { "b" })),
+                    ("typtype", t(match r.ty {
+                        DataType::Unknown => "p",
+                        DataType::Range(_) => "r",
+                        DataType::Multirange(_) => "m",
+                        _ => "b",
+                    })),
                     ("typcategory", t(r.category.to_string())),
                     ("typispreferred", b(r.preferred)),
                     ("typisdefined", b(true)),
                     ("typdelim", t(",")),
                     ("typelem", o(elem)),
                     ("typarray", o(r.ty.array_oid())),
-                    ("typinput", reg(&format!("{typname}in"))),
-                    ("typoutput", reg(&format!("{typname}out"))),
-                    ("typreceive", reg(&format!("{typname}recv"))),
-                    ("typsend", reg(&format!("{typname}send"))),
+                    ("typinput", reg(&format!("{io}in"))),
+                    ("typoutput", reg(&format!("{io}out"))),
+                    ("typreceive", reg(&format!("{io}recv"))),
+                    ("typsend", reg(&format!("{io}send"))),
+                    ("typanalyze", reg(if io.ends_with('_') && io != typname { if io == "range_" { "range_typanalyze" } else { "multirange_typanalyze" } } else { "-" })),
                     ("typalign", t(r.align.to_string())),
                     ("typstorage", t(type_storage(&r.ty))),
                     ("typtypmod", i4(-1)),
@@ -1385,7 +1413,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ]);
                 }
             }
-            let reg = |name: &str| Datum::Reg(0, Some(Arc::from(name)));
+            let reg = |name: &str| Datum::Reg(crate::pgcat::builtins_named(name).first().map_or(0, |p| p.oid), Some(Arc::from(name)));
             for ty in cat.types.list() {
                 let ns = ns_oid(cat, &ty.key);
                 let Some(r) = crate::pgcat::type_row(ty.oid) else { continue };
@@ -1409,8 +1437,9 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("typarray", o(ty.array_oid)),
                     ("typinput", reg(r.input)),
                     ("typoutput", reg(r.output)),
-                    ("typreceive", reg(match r.typtype { 'e' => "enum_recv", 'd' => "domain_recv", 'c' => "record_recv", _ => "-" })),
-                    ("typsend", reg(&match r.typtype { 'e' => "enum_send".to_string(), 'c' => "record_send".into(), 'd' => r.output.replace("out", "send"), _ => "-".into() })),
+                    ("typreceive", reg(match r.typtype { 'e' => "enum_recv", 'd' => "domain_recv", 'c' => "record_recv", 'r' => "range_recv", 'm' => "multirange_recv", _ => "-" })),
+                    ("typsend", reg(&match r.typtype { 'e' => "enum_send".to_string(), 'c' => "record_send".into(), 'r' => "range_send".into(), 'm' => "multirange_send".into(), 'd' => r.output.replace("out", "send"), _ => "-".into() })),
+                    ("typanalyze", reg(match r.typtype { 'r' => "range_typanalyze", 'm' => "multirange_typanalyze", _ => "-" })),
                     ("typalign", t(r.align.to_string())),
                     ("typstorage", t(r.storage.to_string())),
                     ("typnotnull", b(domain.is_some_and(|d| d.not_null.is_some()))),
@@ -1444,6 +1473,50 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("typstorage", t("x")),
                     ("typtypmod", i4(-1)),
                     ("typcollation", o(a.collation)),
+                ]);
+            }
+        }
+        (PC, "pg_range") => {
+            use crate::pgcat;
+            let reg = |oid: u32| match pgcat::proc_row(oid) {
+                Some(p) => Datum::Reg(oid, Some(Arc::from(p.name))),
+                None => Datum::Reg(0, None),
+            };
+            // a function of the built-in ones, by its name and number of arguments
+            let named = |name: &str, n: usize, arg: u32| pgcat::builtins_named(name).iter().find(|p| p.args.len() == n && (arg == 0 || p.args[0] == arg)).map_or(0, |p| p.oid);
+            for r in pgcat::data::RANGES {
+                let (Some(t), Some(m)) = (pgcat::type_row(r.typid), pgcat::type_row(r.multitypid)) else { continue };
+                push(vec![
+                    ("rngtypid", o(r.typid)),
+                    ("rngsubtype", o(r.subtype)),
+                    ("rngmultitypid", o(r.multitypid)),
+                    ("rngcollation", o(0)),
+                    ("rngsubopc", o(DataType::from_oid(r.subtype).map_or(0, |t| opclass_of(&t)))),
+                    ("rngconstruct2", reg(named(t.name, 2, 0))),
+                    ("rngconstruct3", reg(named(t.name, 3, 0))),
+                    ("rngmltconstruct0", reg(named(m.name, 0, 0))),
+                    ("rngmltconstruct1", reg(named(m.name, 1, r.typid))),
+                    ("rngmltconstruct2", reg(named(m.name, 1, t.array))),
+                    ("rngcanonical", reg(named(&format!("{}_canonical", t.name), 1, 0))),
+                    ("rngsubdiff", reg(named(&format!("{}_subdiff", t.name), 2, 0))),
+                ]);
+            }
+            for ty in cat.types.list() {
+                let Some(r) = ty.range() else { continue };
+                let make = cat.types.get(r.multirange).map_or([0; 3], |m| if let crate::pgtype::Kind::Multirange { make, .. } = m.kind { make } else { [0; 3] });
+                push(vec![
+                    ("rngtypid", o(ty.oid)),
+                    ("rngsubtype", o(r.subtype.oid())),
+                    ("rngmultitypid", o(r.multirange)),
+                    ("rngcollation", o(r.collation)),
+                    ("rngsubopc", o(r.opclass)),
+                    ("rngconstruct2", reg(r.make[0])),
+                    ("rngconstruct3", reg(r.make[1])),
+                    ("rngmltconstruct0", reg(make[0])),
+                    ("rngmltconstruct1", reg(make[1])),
+                    ("rngmltconstruct2", reg(make[2])),
+                    ("rngcanonical", reg(0)),
+                    ("rngsubdiff", reg(r.diff)),
                 ]);
             }
         }
@@ -2602,13 +2675,13 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     r.push((n[1], o(slot.map_or(0, |x| x.op))));
                     r.push((n[2], o(slot.map_or(0, |_| coll))));
                     r.push((n[3], slot.map_or(Datum::Null, |x| reals(&x.numbers))));
-                    r.push((n[4], slot.filter(|x| !x.values.is_empty()).map_or(Datum::Null, |x| crate::statistics::array(&x.values, ty).to_text().map_or(Datum::Null, t))));
+                    r.push((n[4], slot.filter(|x| !x.values.is_empty()).map_or(Datum::Null, |x| crate::statistics::array(&x.values, &crate::statistics::slot_type(x.kind, ty)).to_text().map_or(Datum::Null, t))));
                 }
                 push(r);
             }
         }
         (PC, "pg_stats") => {
-            use crate::statistics::{KIND_HISTOGRAM, KIND_MCV};
+            use crate::statistics::{KIND_HISTOGRAM, KIND_MCV, KIND_RANGE_BOUNDS, KIND_RANGE_LENGTHS};
             let columns = all_stats(cat).map(|(tb, i, s)| (tb, names::bare(&tb.name).to_string(), tb.oid, tb.columns[i].name.clone(), i, tb.columns[i].ty.clone(), s));
             let indexes = index_stats(cat).into_iter().map(|(tb, x, name, k, ty, s)| (tb, x.name.clone(), x.oid, name, k, ty, s));
             for (tb, of, rel, name, i, ty, s) in columns.chain(indexes) {
@@ -2617,7 +2690,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 if !crate::aclcat::may_see(cat, sess, tb.oid, &read) || crate::policy::active(cat, sess, tb) {
                     continue;
                 }
-                let values = |k: i16| s.slot(k).and_then(|x| crate::statistics::array(&x.values, &ty).to_text()).map_or(Datum::Null, t);
+                let values = |k: i16| s.slot(k).and_then(|x| crate::statistics::array(&x.values, &crate::statistics::slot_type(k, &ty)).to_text()).map_or(Datum::Null, t);
                 push(vec![
                     ("schemaname", t(names::schema_of(&tb.name))),
                     ("tablename", t(&of)),
@@ -2632,6 +2705,9 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("most_common_freqs", s.slot(KIND_MCV).map_or(Datum::Null, |x| ArrayVal::new(x.numbers.iter().map(|f| Datum::Float4(*f)).collect(), &DataType::Float4))),
                     ("histogram_bounds", values(KIND_HISTOGRAM)),
                     ("correlation", s.correlation().map_or(Datum::Null, Datum::Float4)),
+                    ("range_length_histogram", values(KIND_RANGE_LENGTHS)),
+                    ("range_empty_frac", s.slot(KIND_RANGE_LENGTHS).and_then(|x| x.numbers.first()).map_or(Datum::Null, |f| Datum::Float4(*f))),
+                    ("range_bounds_histogram", values(KIND_RANGE_BOUNDS)),
                 ]);
             }
         }
@@ -3474,6 +3550,8 @@ pub enum Srf {
     AclExplode,
     /// pg_input_error_info(text, type)
     InputErrorInfo,
+    /// range_minus_multi(), multirange_minus_multi()
+    RangeMinusMulti,
     /// json_array_elements(), jsonb_each(), json_to_record(), ...
     Json(crate::adt::json::JsonSrf),
 }
@@ -3701,6 +3779,12 @@ pub fn srf_rows(f: Srf, args: &[Datum], ty: &DataType, ctx: &ExecCtx) -> PgResul
             Ok(true)
         })?,
         Srf::TextToTable => unreachable!(),
+        Srf::RangeMinusMulti => {
+            return match (&args[0], &args[1]) {
+                (Datum::Range(a), Datum::Range(b)) => crate::adt::rangetypes::minus_multi(a, b),
+                (a, b) => crate::adt::rangetypes::multirange_minus_multi(a, b),
+            };
+        }
         Srf::RegexpMatches => {
             let t = |i: usize| args.get(i).and_then(|d| d.to_text());
             out = crate::adt::regexp::regexp_matches(&t(0).unwrap_or_default(), &t(1).unwrap_or_default(), t(2).as_deref())?;
@@ -3708,6 +3792,11 @@ pub fn srf_rows(f: Srf, args: &[Datum], ty: &DataType, ctx: &ExecCtx) -> PgResul
         Srf::RegexpSplitToTable => {
             let t = |i: usize| args.get(i).and_then(|d| d.to_text());
             out = crate::adt::regexp::regexp_split(&t(0).unwrap_or_default(), &t(1).unwrap_or_default(), t(2).as_deref(), "regexp_split_to_table()")?;
+        }
+        Srf::Unnest if matches!(args[0], Datum::Multirange(_)) => {
+            if let Datum::Multirange(m) = &args[0] {
+                out = crate::adt::rangetypes::unnest(m);
+            }
         }
         Srf::Unnest | Srf::UnnestRows(_) => out = arr(&args[0]).map(|a| a.items.clone()).unwrap_or_default(),
         Srf::PgPartitionAncestors | Srf::PgPartitionTree => {

@@ -2893,7 +2893,7 @@ impl<'a> Binder<'a> {
         self.set_at = saved;
         let node = node?;
         let Node::FuncExpr { funcid, args, .. } = &node else { return Ok(None) };
-        if *funcid < pgcat::FIRST_NORMAL_OID {
+        if !pgcat::users_function(*funcid) {
             return Ok(None);
         }
         // the call itself is neither inlined nor evaluated in advance
@@ -3553,7 +3553,8 @@ fn srf_of(src: &str) -> Option<crate::syscat::Srf> {
         "generate_series_int4" | "generate_series_step_int4" | "generate_series_int8" | "generate_series_step_int8"
         | "generate_series_numeric" | "generate_series_step_numeric" => Srf::GenerateSeries,
         "generate_series_timestamp" | "generate_series_timestamptz" => Srf::GenerateSeriesTs,
-        "array_unnest" => Srf::Unnest,
+        "array_unnest" | "multirange_unnest" => Srf::Unnest,
+        "range_minus_multi" | "multirange_minus_multi" => Srf::RangeMinusMulti,
         "generate_subscripts" | "generate_subscripts_nodir" => Srf::GenerateSubscripts,
         "pg_partition_ancestors" => Srf::PgPartitionAncestors,
         "pg_partition_tree" => Srf::PgPartitionTree,
@@ -3966,6 +3967,10 @@ pub fn is_input_error(e: &PgError) -> bool {
         // regprocin() and regprocedurein()
         || (e.sqlstate == "42883" && e.message.starts_with("function \""))
         || (e.sqlstate == "42725" && e.message.starts_with("more than one function"))
+        // the domains of an array, row or range in a literal
+        || (matches!(e.sqlstate, "23514" | "23502") && (e.message.starts_with("value for domain ") || e.message.starts_with("domain ")))
+        // range_in()
+        || (e.sqlstate == "22000" && e.message.starts_with("range lower bound must be"))
         // regrolein(), aclitemin()
         || (e.sqlstate == "42704" && e.message.starts_with("role \""))
         // byteain()'s hex_decode_safe() reports 22023
@@ -4415,7 +4420,7 @@ enum OpImpl {
 }
 
 fn op_impl(r: &ResolvedOp) -> Option<OpImpl> {
-    if let Some(crate::fmgr::Builtin { func: crate::fmgr::Impl::Scalar(f @ (ScalarFunc::Int(_) | ScalarFunc::Text(_) | ScalarFunc::Regexp(_) | ScalarFunc::Bit(_) | ScalarFunc::Bytea(_) | ScalarFunc::Json(_) | ScalarFunc::JsonPath(_))), .. }) =
+    if let Some(crate::fmgr::Builtin { func: crate::fmgr::Impl::Scalar(f @ (ScalarFunc::Int(_) | ScalarFunc::Text(_) | ScalarFunc::Regexp(_) | ScalarFunc::Bit(_) | ScalarFunc::Bytea(_) | ScalarFunc::Json(_) | ScalarFunc::JsonPath(_) | ScalarFunc::Range(_))), .. }) =
         crate::fmgr::lookup(r.src)
     {
         return Some(OpImpl::Builtin(f));
@@ -4980,6 +4985,13 @@ impl Binder<'_> {
 
     /// ExecInitExpr(): the executor expression for a parse-analysis node
     fn exec_node(&mut self, n: Node) -> PgResult<Typed> {
+        if let Some(new) = self.within_range(&n)? {
+            let r = self.exec_node(new.clone())?;
+            if self.explain.is_some() {
+                self.became.push((n, new));
+            }
+            return Ok(r);
+        }
         let fold = is_immutable(&n);
         // for EXPLAIN: what the expression came from
         let kept = if self.explain.is_some() { Some((n.clone(), self.became.len())) } else { None };
@@ -5020,6 +5032,65 @@ impl Binder<'_> {
             }
         }
         Ok((e, ty))
+    }
+
+    /// find_simplified_clause(), of range_contains_elem_support() and
+    /// elem_contained_by_range_support(): being in a constant range, as
+    /// comparisons with its bounds
+    fn within_range(&mut self, n: &Node) -> PgResult<Option<Node>> {
+        let Node::OpExpr { opno, args, .. } = n else { return Ok(None) };
+        let (range, elem) = match (opno, args.as_slice()) {
+            // @> and <@
+            (3889, [r, e]) | (3891, [e, r]) => (r, e),
+            _ => return Ok(None),
+        };
+        if !is_immutable(range) && !matches!(range, Node::Const { .. }) {
+            return Ok(None);
+        }
+        // (its name, as EXPLAIN has it, is not needed)
+        let (explain, became) = (self.explain.take(), self.became.len());
+        let r = self.exec_node(range.clone());
+        self.explain = explain;
+        self.became.truncate(became);
+        let Ok((BExpr::Const(Datum::Range(r)), _)) = r else { return Ok(None) };
+        let constant = |b: bool| Node::Const { ty: pgcat::BOOLOID, typmod: -1, value: Datum::Bool(b) };
+        let Some((lower, upper)) = &r.span else { return Ok(Some(constant(false))) };
+        if lower.val.is_some() && upper.val.is_some() {
+            // it would be evaluated twice
+            let mut cost = 0;
+            let mut twice = true;
+            let _ = elem.clone().map(&mut |x| {
+                match x {
+                    Node::FuncExpr { funcid, .. } => {
+                        cost += 1;
+                        twice &= pgcat::proc_row(*funcid).is_some_and(|p| p.volatile != 'v' && p.lang == 'i');
+                    }
+                    Node::OpExpr { .. } | Node::CoerceViaIO { .. } => cost += 1,
+                    Node::SubLink { .. } | Node::SubValue { .. } => twice = false,
+                    _ => {}
+                }
+                None
+            });
+            if !twice || cost > 10 {
+                return Ok(None);
+            }
+        }
+        let sub = pgcat::get_range_subtype(r.oid);
+        // (the operators of the pattern classes have names of their own)
+        let pattern = crate::pgtype::get(r.oid).is_some_and(|t| t.range().is_some_and(|r| matches!(r.opclass, 4217..=4219)));
+        let mut tests = Vec::new();
+        for (b, ops) in [(lower, [">", ">="]), (upper, ["<", "<="])] {
+            let Some(v) = &b.val else { continue };
+            let name = ops[b.inc as usize];
+            let name = if pattern { format!("~{name}~") } else { name.to_string() };
+            let Ok(op) = pgcat::parse_oper::oper(&name, sub, sub) else { return Ok(None) };
+            tests.push(Node::OpExpr { opno: op.oid, ret: pgcat::BOOLOID, args: vec![elem.clone(), Node::Const { ty: sub, typmod: -1, value: v.clone() }] });
+        }
+        Ok(Some(match tests.len() {
+            0 => constant(true),
+            1 => tests.remove(0),
+            _ => Node::BoolExpr { op: BoolOp::And, args: tests },
+        }))
     }
 
     /// evaluate_expr(): the value of an expression of constants. One that
@@ -5943,11 +6014,11 @@ impl Binder<'_> {
         }
         let mut bound = Vec::new();
         let nargs = args.len();
-        let kept = if self.explain.is_some() && funcid >= pgcat::FIRST_NORMAL_OID { args.clone() } else { vec![] };
+        let kept = if self.explain.is_some() && pgcat::users_function(funcid) { args.clone() } else { vec![] };
         for a in args {
             bound.push(self.exec_node(a)?);
         }
-        if funcid >= pgcat::FIRST_NORMAL_OID {
+        if pgcat::users_function(funcid) {
             return Ok(match self.user_call(funcid, bound, kept, ty)? {
                 (e, ty) if matches!(&e, BExpr::UserFn { call, .. } if call.func.retset) => (BExpr::SrfCall { func: crate::syscat::Srf::User, args: vec![e] }, ty),
                 r => r,
@@ -6064,7 +6135,7 @@ impl Binder<'_> {
 /// Does the type have a hash opclass? (bit, varbit and json have none)
 fn type_is_hashable(t: &DataType) -> bool {
     match t {
-        DataType::Bit(_) | DataType::Varbit(_) | DataType::Json | DataType::JsonPath => false,
+        DataType::Bit(_) | DataType::Varbit(_) | DataType::Json | DataType::JsonPath | DataType::Range(_) | DataType::Multirange(_) => false,
         DataType::Array(e) => type_is_hashable(e),
         _ => true,
     }

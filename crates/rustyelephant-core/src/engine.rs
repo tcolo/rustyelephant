@@ -404,6 +404,14 @@ impl Database {
         drop(known);
         cat.types = Arc::new(types);
         crate::pgtype::enter(cat.types.clone());
+        let procs = if cat.types.has_ranges() {
+            // with the constructors of range types
+            let procs = Arc::new(crate::functions::visible_procs(&cat));
+            crate::pgcat::set_user_procs(procs.clone());
+            procs
+        } else {
+            procs
+        };
         if !cat.children.is_empty() && !triggers.is_empty() {
             let mut by_table: HashMap<u32, Vec<crate::trigger::Trigger>> = HashMap::new();
             for t in &triggers {

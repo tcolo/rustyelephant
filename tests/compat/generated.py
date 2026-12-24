@@ -8,6 +8,7 @@ KIND: dt   dates, times and timestamps as people (and typos) write them
       ops  arithmetic, extract(), date_trunc(), time zones, casts
       fmt  to_timestamp() and to_date() with random templates
       jp   jsonpath values and the jsonb_path_* functions
+      rg   ranges and multiranges: input, constructors and operators
 DateStyle, IntervalStyle and TimeZone change every 40 statements. The ports
 are REF_PORT (5433) and OXIDE_PORT (5440); PSQL is the psql to use. The exit
 status is 1 if an answer or an error message differs.
@@ -112,6 +113,37 @@ for i in range(N):
         out.append(f"select {q(p)}::jsonpath /*{i}*/;")
         fn=R(['jsonb_path_query','jsonb_path_query_tz','jsonb_path_query_array','jsonb_path_exists','jsonb_path_match','jsonb_path_query_first'])
         out.append(f"select {fn}({q(R(docs))},{q(p)},'{{\"x\":{R(['1','\"x\"','null','[1,2]'])}}}',{R(['true','false','false'])}) /*{i}*/;")
+    elif kind=='rg':
+        # few values, so that bounds meet
+        ty=R(['int4','int4','int8','num','date','ts'])
+        def bv():
+            n=ri(-2,8)
+            if ty in('date','ts'): return R(['infinity','-infinity']) if ri(0,12)==0 else f'2020-01-{n+5:02d}'+('' if ty=='date' or ri(0,2) else ' 12:00')
+            return str(n)+(R(['','.0','.50']) if ty=='num' else '')
+        def rg():
+            if ri(0,14)==0: return R(['empty','Empty',' empty '])
+            a=bv() if ri(0,6) else ''; b=bv() if ri(0,6) else ''
+            if a and b and ri(0,8) and (float(a)>float(b) if ty not in('date','ts') else a.strip('-')>b.strip('-')): a,b=b,a
+            w=lambda s:R([s,s,s,'"'+s+'"',' '+s if s and ty!='text' else s])
+            s=R('[[(')+w(a)+','+w(b)+R('))]')
+            return s if ri(0,30) else R([s[:-1],s+'x',s.replace(',',''),s[1:],s+',',s+' '])
+        def mr():
+            s='{'+R([',',', ']).join(rg() for _ in range(R([0,1,2,2,3,4])))+'}'
+            return s if ri(0,30) else R([s[:-1],s+'x',s[1:],s.replace('}',',}')])
+        L=lambda m:q(mr() if m else rg())+'::'+ty+('multirange' if m else 'range')
+        k=ri(0,9)
+        if k==0: e=L(ri(0,1))
+        elif k<7:
+            a,b=ri(0,1),ri(0,1); x,y=L(a),L(b)
+            e=R([f"{x} {op} {y}" for op in ['@>','<@','&&','<<','>>','&<','&>','-|-']]*(1 if a==b else 2)+([f"{x} {op} {y}" for op in ['+','-','*','+','-','*','=','<','>=','<>']] if a==b else []))
+            if a==b and ri(0,12)==0: e=(f"range_merge({x},{y})" if not a else f"multirange_minus_multi({x},{y})")
+            elif not a and not b and ri(0,8)==0: e=f"range_minus_multi({x},{y})"
+        elif k==7:
+            m=ri(0,1); x=L(m); e=f"{x} @> {q(bv())}::{dict(int4='int4',int8='int8',num='numeric',date='date',ts='timestamp')[ty]}"
+        elif k==8:
+            m=ri(0,1); x=L(m); e=R([f"lower({x})",f"upper({x})",f"isempty({x})",f"lower_inc({x})",f"upper_inc({x})",f"lower_inf({x})",f"upper_inf({x})",f"{'hash_multirange' if m else 'hash_range'}({x})",f"unnest({x})" if m else f"multirange({x})",f"range_merge({x})" if m else f"{x}::{ty}multirange"])
+        else: e=f"{ty}range({R(['null',q(bv())])},{R(['null',q(bv())])},{q(R(['[)','[]','(]','()','[','x']))})"
+        out.append(f"select {e} /*{i}*/;")
 script=tempfile.NamedTemporaryFile('w',suffix='.sql',delete=False); script.write('\n'.join(out)+'\n'); script.close()
 res=[]
 for port in (os.environ.get('REF_PORT','5433'),os.environ.get('OXIDE_PORT','5440')):

@@ -1329,6 +1329,9 @@ fn objects(cat: &Catalog, info: &SessionInfo, g: &GrantStmt) -> PgResult<Vec<Tar
                 if crate::pgcat::get_element_type(oid) != 0 && matches!(ty, DataType::Array(_)) {
                     return Err(PgError::new(code::INVALID_GRANT_OPERATION, "cannot set privileges of array types").with_hint("Set the privileges of the element type instead."));
                 }
+                if matches!(ty, DataType::Multirange(_)) {
+                    return Err(PgError::new(code::INVALID_GRANT_OPERATION, "cannot set privileges of multirange types").with_hint("Set the privileges of the range type instead."));
+                }
                 out.push(Target { kind: Kind::Type, shown: Kind::Type, class: CLASS_TYPE, oid, name, columns: vec![], system: false });
             }
         }
@@ -1889,6 +1892,10 @@ pub fn before(cat: &Catalog, info: &SessionInfo, stmt: &Statement) -> PgResult<(
             let Some(t) = type_of(name) else { return Ok(()) };
             match action {
                 AlterTypeAction::Schema(s) => check_create(cat, info, &names::key(s, names::bare(&t.key))),
+                AlterTypeAction::Owner(_) if t.range_of().is_some() => {
+                    let range = format_type_be(t.range_of().unwrap_or(0));
+                    Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("cannot alter multirange type {}", t.shown())).with_hint(format!("You can alter type {range}, which will alter the multirange type as well.")))
+                }
                 AlterTypeAction::Owner(r) => check_new_owner(cat, info, CLASS_TYPE, t.oid, &t.key, r),
                 AlterTypeAction::Attributes(l) => l.iter().try_for_each(|a| match a {
                     AttrCmd::Add { attr, .. } | AttrCmd::Alter { attr, .. } => uses_type(&attr.ty),

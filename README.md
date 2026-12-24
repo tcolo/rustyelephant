@@ -257,10 +257,21 @@ A whole row (`RETURNING old`) in which every column is NULL is shown as NULL, no
 
 Different from PostgreSQL, or not yet:
 
-- **Not there:** range types, base types with functions in C, `ALTER TYPE ... SET (...)`, the operators `*=`, `*<` and so on, and the rows of system tables as a type (`pg_class` as a column's type).
+- **Not there:** base types with functions in C, `ALTER TYPE ... SET (...)`, the operators `*=`, `*<` and so on, and the rows of system tables as a type (`pg_class` as a column's type).
 - **One place in an enum** takes about 50 insertions with `BEFORE` or `AFTER` next to each other; then `ADD VALUE` there fails with an error. PostgreSQL renumbers the labels.
 - **Renaming an attribute** that a view or a table's CHECK constraint uses is refused. Domains' constraints follow it.
 - **Changing a type** that a table uses rewrites the values at once, so `ALTER TYPE ... ADD ATTRIBUTE` takes time on large tables. PostgreSQL leaves old values as they are.
+
+## Range and multirange types
+
+The six built-in ones (`int4range`, `int8range`, `numrange`, `tsrange`,
+`tstzrange`, `daterange`), their multirange types, and `CREATE TYPE ... AS RANGE`:
+
+- **Functions and operators:** all of `rangetypes.c` and `multirangetypes.c`, with `range_agg`, `range_intersect_agg`, `unnest`, and functions with `anyrange` and `anymultirange` arguments.
+- **In tables:** as columns, primary keys, btree indexes and domains, in `ORDER BY` and `GROUP BY`, with the statistics that PostgreSQL's ANALYZE collects for them, and in the text and binary format for drivers.
+- **`x <@ '[5,8)'`** with a constant range becomes `x >= 5 AND x < 8`, so an index on `x` is used.
+
+Not yet: GiST and SP-GiST indexes (`&&` and `@>` on a range column read the whole table), and with them `EXCLUDE` constraints and `WITHOUT OVERLAPS`; canonical functions of users' types; estimates of how many rows `&&` and the like find.
 
 ## Functions and procedures
 
@@ -706,7 +717,7 @@ What it takes:
 
 Roles restore from `pg_dumpall --roles-only`; the same script checks that they dump as PostgreSQL's do.
 
-Not yet: `CREATE DATABASE`, which a full `pg_dumpall` has, and other object kinds a dump can contain (extensions, range types, ...).
+Not yet: `CREATE DATABASE`, which a full `pg_dumpall` has, and other object kinds a dump can contain (extensions, ...).
 
 ## Testing
 
@@ -855,7 +866,7 @@ The server's allocator does the counting (`memory.rs`, over [mimalloc](https://g
 - **Indexes:** btree only. Not yet: INCLUDE. `REINDEX` works; its CONCURRENTLY is accepted, but writers wait.
 - **Isolation:** SERIALIZABLE behaves like REPEATABLE READ (no SSI).
 - **Not implemented yet:**
-  - types: range types, multidimensional arrays and array slices, uuid
+  - types: multidimensional arrays and array slices, uuid
   - DEFERRABLE UNIQUE and PRIMARY KEY constraints, EXCLUDE constraints, temporal (PERIOD) foreign keys
   - `UNLOGGED` tables (the word is accepted, the table is an ordinary one)
   - `WHERE CURRENT OF`, COPY of INSERT, UPDATE, DELETE or MERGE with RETURNING, system columns other than `tableoid`, COPY's BINARY and JSON formats; SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference, except those that change data, which run once)

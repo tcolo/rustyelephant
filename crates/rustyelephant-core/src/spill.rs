@@ -9,6 +9,7 @@
 //! A temporary file loses its name as soon as it is open, where the system
 //! allows it: whatever happens to the server, nothing is left behind.
 
+use crate::adt::rangetypes::{Bound, MultirangeVal};
 use crate::catalog::Row;
 use crate::error::{PgError, PgResult};
 use crate::exec::sort_cmp;
@@ -144,6 +145,36 @@ impl Drop for TempFile {
 const T_REG: u8 = 200;
 const T_RECORD: u8 = 201;
 const T_ARRAY: u8 = 202;
+const T_RANGE: u8 = 203;
+const T_MULTIRANGE: u8 = 204;
+
+/// Is there something in it that codec.rs does not keep?
+fn special(d: &Datum) -> bool {
+    match d {
+        Datum::Reg(..) | Datum::Record(_) | Datum::Array(_) => true,
+        Datum::Range(_) | Datum::Multirange(_) => crate::adt::rangetypes::bound_values(d).into_iter().any(special),
+        _ => false,
+    }
+}
+
+type Pair = (Bound, Bound);
+
+fn encode_pair(out: &mut Vec<u8>, p: Option<&Pair>, descs: &mut Vec<RowDesc>) {
+    out.push(crate::adt::rangetypes::flags(p));
+    for b in p.iter().flat_map(|(l, u)| [&l.val, &u.val]).flatten() {
+        encode(out, b, descs);
+    }
+}
+
+fn decode_pair(r: &mut Reader, descs: &[RowDesc]) -> Option<Option<Pair>> {
+    let f = r.u8()?;
+    if f & 0x01 != 0 {
+        return Some(None);
+    }
+    let mut bound = |inc: u8, inf: u8| Some(Bound { val: if f & inf != 0 { None } else { Some(decode(r, descs)?) }, inc: f & inc != 0 });
+    let lower = bound(0x02, 0x08)?;
+    Some(Some((lower, bound(0x04, 0x10)?)))
+}
 
 fn encode(out: &mut Vec<u8>, d: &Datum, descs: &mut Vec<RowDesc>) {
     match d {
@@ -165,13 +196,24 @@ fn encode(out: &mut Vec<u8>, d: &Datum, descs: &mut Vec<RowDesc>) {
             codec::put_u32(out, r.vals.len() as u32);
             r.vals.iter().for_each(|v| encode(out, v, descs));
         }
-        Datum::Array(a) if a.items.iter().any(|x| matches!(x, Datum::Reg(..) | Datum::Record(_) | Datum::Array(_))) => {
+        Datum::Array(a) if a.items.iter().any(special) => {
             out.push(T_ARRAY);
             codec::put_u32(out, a.lower as u32);
             codec::put_u32(out, a.elem_oid);
             out.push(a.vector as u8);
             codec::put_u32(out, a.items.len() as u32);
             a.items.iter().for_each(|v| encode(out, v, descs));
+        }
+        Datum::Range(r) if special(d) => {
+            out.push(T_RANGE);
+            codec::put_u32(out, r.oid);
+            encode_pair(out, r.span.as_ref(), descs);
+        }
+        Datum::Multirange(m) if special(d) => {
+            out.push(T_MULTIRANGE);
+            codec::put_u32(out, m.oid);
+            codec::put_u32(out, m.ranges.len() as u32);
+            m.ranges.iter().for_each(|p| encode_pair(out, Some(p), descs));
         }
         d => codec::encode_datum(out, d),
     }
@@ -199,6 +241,17 @@ fn decode(r: &mut Reader, descs: &[RowDesc]) -> Option<Datum> {
             r.u8()?;
             let (lower, elem_oid, vector) = (r.u32()? as i32, r.u32()?, r.u8()? != 0);
             Datum::Array(Arc::new(ArrayVal { lower, elem_oid, vector, items: list(r)? }))
+        }
+        T_RANGE => {
+            r.u8()?;
+            let oid = r.u32()?;
+            crate::adt::rangetypes::range(oid, decode_pair(r, descs)?)
+        }
+        T_MULTIRANGE => {
+            r.u8()?;
+            let (oid, n) = (r.u32()?, r.u32()?);
+            let ranges = (0..n).map(|_| decode_pair(r, descs)?).collect::<Option<Vec<_>>>()?;
+            Datum::Multirange(Arc::new(MultirangeVal { oid, ranges }))
         }
         _ => codec::decode_datum(r)?,
     })
@@ -735,7 +788,12 @@ mod tests {
         let desc: RowDesc = Arc::new(vec![("f1".into(), crate::types::DataType::Int4)]);
         let record = RecordVal::datum(vec![Datum::Reg(1259, Some("pg_class".into()))], desc);
         let array = Datum::Array(Arc::new(ArrayVal { lower: 1, elem_oid: 2249, vector: false, items: vec![record.clone(), Datum::Null] }));
-        let row = vec![Datum::Reg(7, None), record, array, Datum::Float8(-0.0), Datum::Bytea(Arc::new(vec![0; 200000]))];
+        let bound = |v: Datum| Bound { val: Some(v), inc: true };
+        let ends = || (bound(Datum::Reg(7, Some("a".into()))), Bound { val: None, inc: false });
+        let range = crate::adt::rangetypes::range(20000, Some(ends()));
+        let plain = crate::adt::rangetypes::range(3904, None);
+        let multirange = Datum::Multirange(Arc::new(MultirangeVal { oid: 20001, ranges: vec![ends(), (bound(record.clone()), bound(record.clone()))] }));
+        let row = vec![range, plain, multirange, Datum::Reg(7, None), record, array, Datum::Float8(-0.0), Datum::Bytea(Arc::new(vec![0; 200000]))];
         let mut s = Store::new(100.0);
         for _ in 0..3 {
             s.push(row.clone()).unwrap();

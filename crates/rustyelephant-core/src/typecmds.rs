@@ -71,6 +71,9 @@ pub fn create(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, key: 
     if (shell.is_none() || matches!(def, TypeDef::Shell) || domain) && !make_room(storage, txn, &cat.types, key)? {
         return Err(exists(key));
     }
+    if let TypeDef::Range(attrs) = def {
+        return create_range(storage, txn, cat, info, key, shell.as_deref(), attrs);
+    }
     let oid = match &shell {
         Some(t) => t.oid,
         None => storage.alloc_oid(),
@@ -103,6 +106,7 @@ pub fn create(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, key: 
             }
             Kind::Composite(Composite { relid: storage.alloc_oid(), desc: Arc::new(desc), alone: true, comments: vec![] })
         }
+        TypeDef::Range(_) => unreachable!("made above"),
         TypeDef::Domain { ty, collation, constraints } => Kind::Domain(define_domain(storage, cat, info, key, ty, *collation, constraints)?),
     };
     let array = kind != Kind::Shell;
@@ -116,6 +120,128 @@ pub fn create(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, key: 
     };
     write(storage, txn, &t, shell.is_none())?;
     Ok(ExecResult::command(if domain { "CREATE DOMAIN" } else { "CREATE TYPE" }))
+}
+
+/// DefineRange()
+fn create_range(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, key: &str, shell: Option<&UserType>, attrs: &[crate::ast::RangeAttr]) -> PgResult<ExecResult> {
+    const KNOWN: [&str; 6] = ["subtype", "subtype_opclass", "collation", "canonical", "subtype_diff", "multirange_type_name"];
+    let mut given: [Option<&TypeName>; 6] = Default::default();
+    let mut subtype = None;
+    for a in attrs {
+        let Some(k) = KNOWN.iter().position(|k| *k == a.name) else {
+            return pg_err!(code::SYNTAX_ERROR, "type attribute \"{}\" not recognized", a.name);
+        };
+        if given[k].is_some() {
+            return Err(errpos(PgError::new(code::SYNTAX_ERROR, "conflicting or redundant options"), a.loc.get()));
+        }
+        let Some(v) = &a.value else { return pg_err!(code::SYNTAX_ERROR, "{} requires a parameter", a.name) };
+        given[k] = Some(v);
+        if k == 0 {
+            subtype = Some(match pgcat::type_named(&v.name).filter(|t| t.typtype == 'p') {
+                Some(t) => return pg_err!(code::DATATYPE_MISMATCH, "range subtype cannot be {}", format_type_be(t.oid)),
+                None => match v.resolve() {
+                    Ok(t) => t,
+                    Err(e) if e.sqlstate == code::UNDEFINED_OBJECT => return Err(crate::resolve::missing_type(&v.name)),
+                    Err(e) => return Err(e),
+                },
+            });
+        }
+    }
+    let [_, opclass, collation, canonical, diff, multi] = given;
+    let Some(subtype) = subtype else { return pg_err!(code::SYNTAX_ERROR, "type attribute \"subtype\" is required") };
+    let sub = pgcat::type_row(subtype.oid()).ok_or_else(|| PgError::new(code::INTERNAL_ERROR, "cache lookup failed for type"))?;
+    crate::acl::check_type(cat, info, &subtype)?;
+    // findRangeSubOpclass()
+    let opclass = match opclass {
+        Some(o) => {
+            crate::syscat::check_opclass(&o.name, &subtype)?;
+            crate::syscat::opclass_named(names::bare(&o.name)).unwrap_or_else(|| crate::syscat::opclass_of(&subtype))
+        }
+        None if !crate::partition::sortable(&subtype) => {
+            return Err(PgError::new(code::UNDEFINED_OBJECT, format!("data type {} has no default operator class for access method \"btree\"", format_type_be(sub.oid)))
+                .with_hint("You must specify an operator class for the range type or define a default operator class for the subtype."));
+        }
+        None => crate::syscat::opclass_of(&subtype),
+    };
+    let collation = match collation {
+        Some(_) if sub.collation == 0 => return pg_err!(code::WRONG_OBJECT_TYPE, "range collation specified but subtype does not support collation"),
+        Some(c) => match names::bare(&c.name) {
+            "default" => 100,
+            "C" => 950,
+            "POSIX" => 951,
+            n => return pg_err!(code::UNDEFINED_OBJECT, "collation \"{n}\" for encoding \"UTF8\" does not exist"),
+        },
+        None => sub.collation,
+    };
+    // findRangeCanonicalFunction() and findRangeSubtypeDiffFunction()
+    let function = |n: &TypeName, args: &[u32]| {
+        let sig = format!("{}({})", names::dotted(&n.name), args.iter().map(|a| format_type_be(*a)).collect::<Vec<_>>().join(", "));
+        match pgcat::procs_called(&n.name).into_iter().find(|p| p.args == args) {
+            Some(p) => Ok((p, sig)),
+            None => Err(PgError::new(code::UNDEFINED_FUNCTION, format!("function {sig} does not exist"))),
+        }
+    };
+    if let Some(n) = canonical {
+        let Some(s) = shell else {
+            return Err(PgError::new("42P17", "cannot specify a canonical function without a pre-created shell type")
+                .with_hint("Create the type as a shell type, then create its canonicalization function, then do a full CREATE TYPE."));
+        };
+        function(n, &[s.oid])?;
+        return pg_err!(code::FEATURE_NOT_SUPPORTED, "canonical functions of range types are not implemented yet");
+    }
+    let diff = match diff {
+        Some(n) => {
+            let (p, sig) = function(n, &[sub.oid, sub.oid])?;
+            if p.ret != 701 {
+                return pg_err!("42P17", "range subtype diff function {sig} must return type double precision");
+            }
+            if p.volatile != 'i' {
+                return pg_err!("42P17", "range subtype diff function {sig} must be immutable");
+            }
+            p.oid
+        }
+        None => 0,
+    };
+    let multi_key = match multi {
+        Some(n) => {
+            crate::acl::check_create(cat, info, &n.name)?;
+            // (int and the like are names of types in pg_catalog)
+            if let Ok(t) = DataType::from_sql_name(names::bare(&n.name), None)
+                && t.typname() != names::bare(&n.name)
+            {
+                return Err(exists(t.typname()));
+            }
+            if !make_room(storage, txn, &cat.types, &n.name)? || n.name == key {
+                return Err(exists(&n.name));
+            }
+            n.name.clone()
+        }
+        None => {
+            // makeMultirangeTypeName()
+            let me = names::bare(key);
+            let mut n = match me.find("range") {
+                Some(i) => format!("{}multi{}", &me[..i], &me[i..]),
+                None => format!("{}_multirange", crate::types::clip(me, 52)),
+            };
+            n.truncate(crate::types::clip(&n, 63).len());
+            let k = names::beside(key, &n);
+            if cat.types.named(&k).is_some() {
+                return Err(exists(&k)
+                    .with_detail(format!("Failed while creating a multirange type for type \"{me}\"."))
+                    .with_hint("You can manually specify a multirange type name using the \"multirange_type_name\" attribute."));
+            }
+            k
+        }
+    };
+    let oid = shell.map_or_else(|| storage.alloc_oid(), |t| t.oid);
+    let (array, multirange, multi_array) = (storage.alloc_oid(), storage.alloc_oid(), storage.alloc_oid());
+    let next = || storage.alloc_oid();
+    let kind = Kind::Range(pgtype::Range { subtype, multirange, collation, opclass, diff, make: [next(), next()] });
+    let multi_kind = Kind::Multirange { range: oid, make: [next(), next(), next()] };
+    let user = |oid, key: &str, array_oid, kind| UserType { oid, key: key.to_string(), array_oid, array_name: pgtype::array_name(&cat.types, key), comment: None, kind };
+    write(storage, txn, &user(oid, key, array, kind), shell.is_none())?;
+    write(storage, txn, &user(multirange, &multi_key, multi_array, multi_kind), true)?;
+    Ok(ExecResult::command("CREATE TYPE"))
 }
 
 /// CheckAttributeType()
@@ -273,6 +399,7 @@ fn contains(ty: &DataType, what: &dyn Fn(&DataType) -> bool) -> bool {
             DataType::Array(e) => contains(e, what),
             DataType::Composite(o) => pgtype::row_desc(*o).unwrap_or_default().iter().any(|c| contains(&c.1, what)),
             DataType::Domain(_) => contains(&pgtype::base_type(ty), what),
+            DataType::Range(_) | DataType::Multirange(_) => crate::adt::rangetypes::subtype(ty).is_some_and(|s| contains(&s, what)),
             _ => false,
         }
 }
@@ -921,6 +1048,10 @@ pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, domain:
         if !t.own() {
             let rel = schema::relation_described(cat, &t.key);
             return Err(PgError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot drop type {} because {rel} requires it", t.shown())).with_hint(format!("You can drop {rel} instead.")));
+        }
+        if let Some(r) = t.range_of() {
+            let r = format_type_be(r);
+            return Err(PgError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot drop type {} because type {r} requires it", t.shown())).with_hint(format!("You can drop type {r} instead.")));
         }
         if !roots.contains(&Object::Type(oid)) {
             roots.push(Object::Type(oid));

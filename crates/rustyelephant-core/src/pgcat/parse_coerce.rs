@@ -175,6 +175,7 @@ pub fn check_generic_type_consistency(actual: &[u32], declared: &[u32]) -> bool 
             if actual_type == UNKNOWNOID {
                 continue;
             }
+            let actual_type = crate::pgtype::base_oid(actual_type); // flatten domains
             if range_typeid != 0 && actual_type != range_typeid {
                 return false;
             }
@@ -183,6 +184,7 @@ pub fn check_generic_type_consistency(actual: &[u32], declared: &[u32]) -> bool 
             if actual_type == UNKNOWNOID {
                 continue;
             }
+            let actual_type = crate::pgtype::base_oid(actual_type); // flatten domains
             if multirange_typeid != 0 && actual_type != multirange_typeid {
                 return false;
             }
@@ -210,6 +212,7 @@ pub fn check_generic_type_consistency(actual: &[u32], declared: &[u32]) -> bool 
             if actual_type == UNKNOWNOID {
                 continue;
             }
+            let actual_type = crate::pgtype::base_oid(actual_type); // flatten domains
             if anycompatible_range_typeid != 0 {
                 // all ANYCOMPATIBLERANGE arguments must be the same type
                 if anycompatible_range_typeid != actual_type {
@@ -228,6 +231,7 @@ pub fn check_generic_type_consistency(actual: &[u32], declared: &[u32]) -> bool 
             if actual_type == UNKNOWNOID {
                 continue;
             }
+            let actual_type = crate::pgtype::base_oid(actual_type); // flatten domains
             if anycompatible_multirange_typeid != 0 {
                 // all ANYCOMPATIBLEMULTIRANGE arguments must be the same type
                 if anycompatible_multirange_typeid != actual_type {
@@ -366,11 +370,6 @@ fn no_array_type(elem: u32) -> PgError {
     PgError::new(code::UNDEFINED_OBJECT, format!("could not find array type for data type {}", format_type_be(elem)))
 }
 
-/// get_range_multirange(): the multirange type of a range type, or 0.
-fn get_range_multirange(oid: u32) -> u32 {
-    data::RANGES.iter().find(|r| r.typid == oid).map(|r| r.multitypid).unwrap_or(0)
-}
-
 /// enforce_generic_type_consistency(): resolve the actual result type of
 /// a function with polymorphic arguments or result, and replace the
 /// polymorphic entries of `declared` with the types the arguments must
@@ -442,6 +441,7 @@ pub fn enforce_generic_type_consistency(actual: &[u32], declared: &mut [u32], re
             if allow_poly && decl_type == actual_type {
                 continue;
             }
+            let actual_type = crate::pgtype::base_oid(actual_type); // flatten domains
             if range_typeid != 0 && actual_type != range_typeid {
                 return Err(not_alike("anyrange", range_typeid, actual_type));
             }
@@ -455,6 +455,7 @@ pub fn enforce_generic_type_consistency(actual: &[u32], declared: &mut [u32], re
             if allow_poly && decl_type == actual_type {
                 continue;
             }
+            let actual_type = crate::pgtype::base_oid(actual_type); // flatten domains
             if multirange_typeid != 0 && actual_type != multirange_typeid {
                 return Err(not_alike("anymultirange", multirange_typeid, actual_type));
             }
@@ -497,6 +498,7 @@ pub fn enforce_generic_type_consistency(actual: &[u32], declared: &mut [u32], re
             if allow_poly && decl_type == actual_type {
                 continue;
             }
+            let actual_type = crate::pgtype::base_oid(actual_type); // flatten domains
             if anycompatible_range_typeid != 0 {
                 if anycompatible_range_typeid != actual_type {
                     return Err(not_alike("anycompatiblerange", anycompatible_range_typeid, actual_type));
@@ -521,6 +523,7 @@ pub fn enforce_generic_type_consistency(actual: &[u32], declared: &mut [u32], re
             if allow_poly && decl_type == actual_type {
                 continue;
             }
+            let actual_type = crate::pgtype::base_oid(actual_type); // flatten domains
             if anycompatible_multirange_typeid != 0 {
                 if anycompatible_multirange_typeid != actual_type {
                     return Err(not_alike("anycompatiblemultirange", anycompatible_multirange_typeid, actual_type));
@@ -1014,6 +1017,8 @@ pub fn sample_type(oid: u32) -> crate::types::DataType {
     use crate::types::DataType;
     match oid {
         super::ANYARRAYOID | super::ANYCOMPATIBLEARRAYOID => DataType::Array(Box::new(DataType::Int4)),
+        super::ANYRANGEOID | super::ANYCOMPATIBLERANGEOID => DataType::Range(3904),
+        super::ANYMULTIRANGEOID | super::ANYCOMPATIBLEMULTIRANGEOID => DataType::Multirange(4451),
         _ => DataType::Int4,
     }
 }

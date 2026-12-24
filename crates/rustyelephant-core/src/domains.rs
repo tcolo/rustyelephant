@@ -93,6 +93,10 @@ impl Checks {
                 let desc = pgtype::row_desc(*o).unwrap_or_default();
                 desc.iter().zip(&r.vals).filter(|(c, _)| pgtype::has_domain(&c.1)).try_for_each(|(c, x)| self.value(&c.1, x, ctx))
             }
+            (DataType::Range(_) | DataType::Multirange(_), Datum::Range(_) | Datum::Multirange(_)) => {
+                let sub = crate::adt::rangetypes::subtype(ty).unwrap_or(DataType::Void);
+                crate::adt::rangetypes::bound_values(d).into_iter().try_for_each(|x| self.value(&sub, x, ctx))
+            }
             _ => Ok(()),
         }
     }
@@ -101,6 +105,7 @@ impl Checks {
 fn collect(cat: &Catalog, info: &SessionInfo, ty: &DataType, out: &mut Vec<Constraints>) -> PgResult<()> {
     match ty {
         DataType::Array(e) => collect(cat, info, e, out),
+        DataType::Range(_) | DataType::Multirange(_) => crate::adt::rangetypes::subtype(ty).map_or(Ok(()), |s| collect(cat, info, &s, out)),
         DataType::Composite(o) => pgtype::row_desc(*o).unwrap_or_default().iter().try_for_each(|c| collect(cat, info, &c.1, out)),
         DataType::Domain(oid) => {
             if out.iter().any(|c| c.oid == *oid) {

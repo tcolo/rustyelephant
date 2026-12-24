@@ -5,6 +5,7 @@
 //! where compare_datums() says that the values are.
 
 use crate::adt::json::Jb;
+use crate::adt::rangetypes::Bound;
 use crate::types::{Datum, compare_datums};
 use std::cmp::Ordering;
 
@@ -57,6 +58,11 @@ fn value(h: u64, d: &Datum) -> u64 {
     }
 }
 
+/// hash_range(): the values of the bounds, and which of them are in it
+fn pair(h: u64, (lower, upper): &(Bound, Bound)) -> u64 {
+    [lower, upper].into_iter().fold(h, |h, b| b.val.as_ref().map_or(mix(h, 10), |v| value(mix(h, u64::from(b.inc)), v)))
+}
+
 fn other(h: u64, d: &Datum) -> u64 {
     match d {
         Datum::TimeTz(t, zone) => mix(mix(h, (t - i64::from(*zone) * 1_000_000) as u64), *zone as u64),
@@ -69,6 +75,8 @@ fn other(h: u64, d: &Datum) -> u64 {
         Datum::Array(a) => mix(a.items.iter().fold(h, value), a.items.len() as u64),
         Datum::Record(r) => mix(r.vals.iter().fold(h, value), r.vals.len() as u64),
         Datum::Jsonb(j) => json(h, j),
+        Datum::Range(r) => r.span.iter().fold(mix(h, 8), pair),
+        Datum::Multirange(r) => r.ranges.iter().fold(mix(h, 9), pair),
         Datum::Bit(b) => mix(bytes(h, &b.bytes), b.len as u64),
         d => d.as_f64().map_or(h, |v| number(h, v)),
     }
