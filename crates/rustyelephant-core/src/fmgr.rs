@@ -488,6 +488,8 @@ static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
     ("array_remove", C::ArrayRemove, Declared),
     ("pg_backend_pid", C::PgBackendPid, Declared),
     ("pg_trigger_depth", C::TriggerDepth, Declared),
+    ("row_security_active", C::RowSecurityActive, Declared),
+    ("row_security_active_name", C::RowSecurityActive, Declared),
     ("pg_table_size", C::RelationSize, Declared),
     ("pg_relation_size", C::RelationSize, Declared),
     ("pg_total_relation_size", C::RelationSize, Declared),

@@ -229,6 +229,10 @@ pub enum BExpr {
     /// several tables
     TableOid,
     Const(Datum),
+    /// a condition of row-level security: those of a lower level are
+    /// evaluated first, and before the statement's own unless these cannot
+    /// tell anything about the row (RestrictInfo.security_level)
+    Secure { level: u32, expr: Box<BExpr> },
     /// column of the current input row
     Column(usize),
     /// column of an enclosing query's row (correlated subquery):
@@ -337,6 +341,8 @@ pub struct Rel {
     pub cols: Vec<(String, DataType)>,
     /// its virtual generated columns, until they are expanded
     pub virt: crate::generated::Virtual,
+    /// a view with security_barrier
+    pub barrier: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -551,6 +557,7 @@ impl BExpr {
                 whens: whens.iter().map(|(a, b)| (a.transform(f), b.transform(f))).collect(),
                 else_expr: else_expr.as_ref().map(|x| Box::new(x.transform(f))),
             },
+            BExpr::Secure { level, expr } => BExpr::Secure { level: *level, expr: t(expr) },
             BExpr::Domain { expr, checks } => BExpr::Domain { expr: t(expr), checks: checks.clone() },
             BExpr::Cast { expr, from, to, explicit } => BExpr::Cast { expr: t(expr), from: from.clone(), to: to.clone(), explicit: *explicit },
             BExpr::Context { expr, context } => BExpr::Context { expr: t(expr), context: context.clone() },
@@ -598,6 +605,14 @@ impl BExpr {
             None
         });
         if sub { None } else { Some(cols) }
+    }
+
+    /// The condition itself, whatever its security level
+    pub fn bare(&self) -> &BExpr {
+        match self {
+            BExpr::Secure { expr, .. } => expr,
+            e => e,
+        }
     }
 
     /// Renumber current-row columns.

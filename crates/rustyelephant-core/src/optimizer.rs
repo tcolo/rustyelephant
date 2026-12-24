@@ -24,16 +24,19 @@ pub struct Settings {
     pub index_scans: bool,
     /// rustyelephant.diamond_join
     pub diamond_join: crate::diamond::Mode,
+    /// a table of the query has conditions of row-level security
+    pub secured: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { index_scans: true, diamond_join: Default::default() }
+        Settings { index_scans: true, diamond_join: Default::default(), secured: false }
     }
 }
 
 pub fn optimize_query(q: Query, cat: &Catalog, s: &Settings) -> Query {
     SHARED.with(|m| m.borrow_mut().depth += 1);
+    let s = &Settings { secured: has_secured(&q.plan), ..*s };
     let mut q = Query { plan: optimize(q.plan, cat, s), columns: q.columns };
     crate::diamond::choose(&mut q.plan, s.diamond_join);
     SHARED.with(|m| {
@@ -44,6 +47,28 @@ pub fn optimize_query(q: Query, cat: &Catalog, s: &Settings) -> Query {
         }
     });
     q
+}
+
+/// Are there conditions of row-level security in this query (not in those
+/// inside it)?
+fn has_secured(p: &Plan) -> bool {
+    match p {
+        Plan::Filter { input, qual } => conjuncts(qual).iter().any(|c| matches!(c, BExpr::Secure { .. })) || has_secured(input),
+        Plan::NestLoop { left, right, .. } | Plan::Lateral { left, right, .. } => has_secured(left) || has_secured(right),
+        Plan::LateralFunction { left, .. } => has_secured(left),
+        Plan::Agg { input, .. }
+        | Plan::DiamondJoin { tree: input, .. }
+        | Plan::OneTimeFilter { input, .. }
+        | Plan::Project { input, .. }
+        | Plan::WindowAgg { input, .. }
+        | Plan::Unique { input, .. }
+        | Plan::DistinctOn { input, .. }
+        | Plan::Sort { input, .. }
+        | Plan::Limit { input, .. }
+        | Plan::LockRows { input, .. }
+        | Plan::Trim { input, .. } => has_secured(input),
+        _ => false,
+    }
 }
 
 /// The subqueries optimized so far, by the address of what they were. Each
@@ -95,7 +120,7 @@ pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
             // gating quals: those that do not depend on the input's rows
             let once = |c: &BExpr| s.index_scans && !matches!(c, BExpr::Const(_)) && !crate::analyze::reads_row(c) && !has_volatile(c);
             // a condition that is never true: no rows, whatever the others say
-            if s.index_scans && conjuncts(&qual).iter().any(|c| matches!(c, BExpr::Const(Datum::Null | Datum::Bool(false)))) {
+            if s.index_scans && conjuncts(&qual).iter().any(|c| matches!(c.bare(), BExpr::Const(Datum::Null | Datum::Bool(false)))) {
                 return Plan::OneTimeFilter { input, qual: BExpr::Const(Datum::Bool(false)) };
             }
             let (gate, rest): (Vec<&BExpr>, Vec<&BExpr>) = conjuncts(&qual).into_iter().filter(|c| **c != BExpr::Const(Datum::Bool(true))).partition(|c| once(c));
@@ -193,7 +218,7 @@ pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
             if let Plan::Append(a) = *input {
                 return filter_append(*a, qual, cat, s);
             }
-            let qual = order_quals(qual, !matches!(*input, Plan::Agg { .. }));
+            let qual = order_quals(qual, !matches!(*input, Plan::Agg { .. }), s.secured);
             if let Plan::SeqScan { table, rel } = &*input {
                 if let Some(t) = cat.scanned(table) {
                     if let Some(ch) = best_index(cat, t, &qual, 0) {
@@ -434,6 +459,8 @@ pub fn expr(e: BExpr, cat: &Catalog, s: &Settings) -> BExpr {
             whens: whens.into_iter().map(|(a, b)| (expr(a, cat, s), expr(b, cat, s))).collect(),
             else_expr: else_expr.map(r),
         },
+        // (each condition on its own)
+        BExpr::Secure { level, expr: x } => secured(level, *r(x)),
         BExpr::Domain { expr: x, checks } => BExpr::Domain { expr: r(x), checks },
         BExpr::Cast { expr: x, from, to, explicit } => BExpr::Cast { expr: r(x), from, to, explicit },
         BExpr::Func { func, args, ty } => BExpr::Func { func, args: args.into_iter().map(|y| expr(y, cat, s)).collect(), ty },
@@ -513,7 +540,10 @@ fn pull_up(p: Plan) -> Plan {
         }
     }
     let made = (|| {
-        let Plan::SubqueryScan { query, .. } = &*right else { return None };
+        let Plan::SubqueryScan { query, rel } = &*right else { return None };
+        if rel.barrier {
+            return None;
+        }
         let (from, inner, exprs) = match &query.plan {
             Plan::Project { input, exprs } => match &**input {
                 Plan::Filter { input, qual } => (&**input, Some(qual), exprs),
@@ -593,8 +623,10 @@ fn move_quals(p: Plan) -> Plan {
             Plan::Project { input: Box::new(move_quals(Plan::Filter { input, qual: crate::rewrite::substitute(&qual, &exprs) })), exprs }
         }
         Plan::SubqueryScan { query, rel } => {
-            // subquery_is_pushdown_safe(), qual_is_pushdown_safe()
-            let (safe, rest): (Vec<BExpr>, Vec<BExpr>) = conjuncts(&qual).into_iter().cloned().partition(|c| !has_sublink(c) && !has_volatile(c));
+            // subquery_is_pushdown_safe(), qual_is_pushdown_safe(). (One that
+            // only selects is part of the query)
+            let simple = !rel.barrier && crate::explain::is_simple(&query.plan);
+            let (safe, rest): (Vec<BExpr>, Vec<BExpr>) = conjuncts(&qual).into_iter().cloned().partition(|c| !has_sublink(c) && (simple || !has_volatile(c)) && !(rel.barrier && leaks(c)));
             // one query level down
             let safe = safe
                 .into_iter()
@@ -714,8 +746,49 @@ fn simplify_qual(e: BExpr) -> BExpr {
         BExpr::Or(a, b) => BExpr::Or(Box::new(simplify_qual(*a)), Box::new(simplify_qual(*b))),
         BExpr::IsBool { expr, value: Some(true), negated: false } => simplify_qual(*expr),
         BExpr::Not(x) => negate(*x),
+        BExpr::Secure { level, expr } => secured(level, simplify_qual(*expr)),
         e => e,
     }
+}
+
+/// Conditions of a security level
+fn secured(level: u32, e: BExpr) -> BExpr {
+    match e {
+        BExpr::And(a, b) => BExpr::And(Box::new(secured(level, *a)), Box::new(secured(level, *b))),
+        e @ (BExpr::Const(_) | BExpr::Secure { .. }) => e,
+        e => BExpr::Secure { level, expr: Box::new(e) },
+    }
+}
+
+/// contain_leaked_vars(): could evaluating it tell something about a row,
+/// by an error or a side effect?
+fn leaks(e: &BExpr) -> bool {
+    if e.columns_used().is_some_and(|c| c.is_empty()) {
+        return false;
+    }
+    let mut found = false;
+    e.transform(&mut |x| {
+        found |= match x {
+            BExpr::Column(_) | BExpr::Const(_) | BExpr::Param(_) | BExpr::OuterColumn { .. } | BExpr::TableOid | BExpr::SubValue(_) => false,
+            BExpr::And(..) | BExpr::Or(..) | BExpr::Not(_) | BExpr::IsNull { .. } | BExpr::IsBool { .. } | BExpr::Case { .. } | BExpr::Secure { .. } | BExpr::Func { func: ScalarFunc::Coalesce, .. } => false,
+            // (the comparisons of numeric, arrays and so on may fail)
+            BExpr::Cmp { left, right, .. } | BExpr::IsDistinct { left, right, .. } => [left, right].iter().any(|x| matches!(***x, BExpr::Const(Datum::Numeric(_) | Datum::Array(_) | Datum::Record(_)))),
+            BExpr::InList { .. } | BExpr::ScalarArrayOp { .. } | BExpr::ArrayCons { .. } => false,
+            BExpr::Cast { from, to, .. } => !(from == to || keeps_order(from, to)),
+            BExpr::UserFn { call, .. } => !call.func.leakproof,
+            _ => true,
+        };
+        None
+    });
+    found
+}
+
+/// The conditions that may choose rows before all others are evaluated
+/// (restriction_is_securely_promotable())
+fn promotable<'a>(conds: Vec<&'a BExpr>) -> Vec<&'a BExpr> {
+    let level = |c: &BExpr| if let BExpr::Secure { level, .. } = c { *level } else { u32::MAX };
+    let least = conds.iter().map(|c| level(c)).min().unwrap_or(0);
+    conds.into_iter().filter(|c| level(c) == least || !leaks(c)).map(BExpr::bare).collect()
 }
 
 /// restriction_is_always_true() and ..._false(): IS NULL and IS NOT NULL of
@@ -733,6 +806,7 @@ fn null_tests(q: BExpr, input: &Plan, cat: &Catalog) -> BExpr {
     fn walk(q: BExpr, known: &dyn Fn(usize) -> bool) -> BExpr {
         let is = |x: &BExpr, v: bool| *x == BExpr::Const(Datum::Bool(v));
         match q {
+            BExpr::Secure { level, expr } => secured(level, walk(*expr, known)),
             BExpr::IsNull { expr, negated } if matches!(*expr, BExpr::Column(c) if known(c)) => BExpr::Const(Datum::Bool(negated)),
             BExpr::And(a, b) => BExpr::And(Box::new(walk(*a, known)), Box::new(walk(*b, known))),
             BExpr::Or(a, b) => match (walk(*a, known), walk(*b, known)) {
@@ -774,17 +848,25 @@ fn negate(e: BExpr) -> BExpr {
 /// order_qual_clauses(): the cheap conditions first, otherwise as written.
 /// `equal_last`: comparisons of a column with a constant come after the
 /// others of the same cost, as those made from equivalence classes do
-pub fn order_quals(qual: BExpr, equal_last: bool) -> BExpr {
+pub fn order_quals(qual: BExpr, equal_last: bool, secured: bool) -> BExpr {
     let quals = conjuncts(&qual);
     if quals.len() < 2 {
         return qual;
     }
-    let late = |c: &BExpr| match c {
+    let late = |c: &BExpr| match c.bare() {
         BExpr::Cmp { op: CmpOp::Eq, left, right } if equal_last && !has_volatile(c) => (is_const(left) || is_const(right)) && !(is_const(left) && is_const(right)),
         _ => false,
     };
     let (last, first): (Vec<&BExpr>, Vec<&BExpr>) = quals.into_iter().partition(|c| late(c));
-    let mut all: Vec<(u32, BExpr)> = first.into_iter().chain(last).map(|c| (eval_cost(c), c.clone())).collect();
+    // (those that cannot tell anything about hidden rows come first if they
+    // are cheap)
+    let any = secured || first.iter().chain(&last).any(|c| matches!(c, BExpr::Secure { .. }));
+    let level = |c: &BExpr, cost: u32| match c {
+        _ if !any || cost < 20 && !leaks(c) => 0,
+        BExpr::Secure { level, .. } => *level,
+        _ => u32::MAX,
+    };
+    let mut all: Vec<((u32, u32), BExpr)> = first.into_iter().chain(last).map(|c| (eval_cost(c), c)).map(|(n, c)| ((level(c, n), n), c.clone())).collect();
     all.sort_by_key(|c| c.0);
     and_all(all.into_iter().map(|c| c.1).collect()).expect("there are several")
 }
@@ -826,7 +908,7 @@ fn eval_cost(e: &BExpr) -> u32 {
 
 /// The condition of an UPDATE's or DELETE's scan, as a query would have it
 pub fn scan_qual(e: BExpr, cat: &Catalog, s: &Settings) -> BExpr {
-    if s.index_scans { order_quals(expr(simplify_qual(e), cat, s), true) } else { expr(e, cat, s) }
+    if s.index_scans { order_quals(expr(simplify_qual(e), cat, s), true, s.secured) } else { expr(e, cat, s) }
 }
 
 /// convert_EXISTS_to_ANY(): EXISTS (SELECT ... FROM t WHERE t.a = outer.x
@@ -1083,7 +1165,7 @@ fn candidate_indexes(cat: &Catalog, t: &Table, conds: &[&BExpr], offset: usize) 
 /// matched by equalities wins; the primary key wins ties (no extra lookup).
 /// A partial index can be read as a whole.
 pub fn best_index(cat: &Catalog, t: &Table, qual: &BExpr, offset: usize) -> Option<IndexChoice> {
-    let conds = conjuncts(qual);
+    let conds = promotable(conjuncts(qual));
     let mut best: Option<((usize, usize, bool, bool, bool), IndexChoice)> = None;
     for (pos, c) in candidate_indexes(cat, t, &conds, offset).into_iter().enumerate() {
         let (ranges, eq, bounded) = match ranges_for_keys(&c.keys, &conds) {
@@ -1163,7 +1245,7 @@ fn index_join(p: Plan, cat: &Catalog) -> Plan {
     let usable = matches!(join, JoinType::Inner | JoinType::Left);
     if let (true, Plan::SeqScan { table, rel }, Some(q)) = (usable, &*right, &qual) {
         if let Some(t) = cat.scanned(table) {
-            let conds = conjuncts(q);
+            let conds = promotable(conjuncts(q));
             let mut best: Option<((bool, usize, bool), String, Vec<BExpr>)> = None;
             for (pos, Candidate { name, keys: cols, unique, .. }) in candidate_indexes(cat, t, &conds, left_width).into_iter().enumerate() {
                 let mut keys = Vec::new();
@@ -1199,7 +1281,7 @@ fn index_join(p: Plan, cat: &Catalog) -> Plan {
             for Candidate { name: index, keys: cols, .. } in candidate_indexes(cat, t, &conds, left_width) {
                 let target = &cols[0];
                 let keys = conds.iter().find_map(|c| {
-                    let arms = disjuncts(c);
+                    let arms = disjuncts(c.bare());
                     if arms.len() < 2 {
                         return None;
                     }

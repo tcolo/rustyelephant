@@ -147,14 +147,15 @@ impl<'c> Family<'c> {
 
     /// ExecConstraints() and ExecPartitionCheck(): an error shows the row as
     /// one of the table that the statement names
-    fn check(&self, leaf: &Leaf, row: &mut Row, ctx: &ExecCtx) -> PgResult<()> {
-        leaf.checks.complete(leaf.t, row, ctx).map_err(|e| {
+    fn check(&self, leaf: &Leaf, row: &mut Row, target: &Target, ctx: &ExecCtx) -> PgResult<()> {
+        target.complete(&target.policies, &leaf.checks, leaf.t, row, &|r| leaf.to_root(r), ctx).map_err(|e| {
             if leaf.map.is_some() && e.extra.as_ref().is_some_and(|x| x.row.as_ref().is_some_and(|r| r.0 == leaf.t.oid)) { e.with_row(self.root.oid, &crate::generated::shown(self.root, &leaf.to_root(row))) } else { e }
         })
     }
 
-    /// The BEFORE ROW INSERT triggers, and the constraints
-    pub fn before_insert(&self, leaf: &Leaf, row: Row, target: Option<&Target>, ctx: &ExecCtx) -> PgResult<Option<Row>> {
+    /// The BEFORE ROW INSERT triggers, and the constraints. `last`: nothing
+    /// else is decided about the row, so that the views check it
+    pub fn before_insert(&self, leaf: &Leaf, row: Row, target: &Target, last: bool, ctx: &ExecCtx) -> PgResult<Option<Row>> {
         let mut row = row;
         if let Some(f) = leaf.fire.as_ref().filter(|f| f.by_row(Op::Insert)) {
             match f.row(TriggerTiming::Before, Op::Insert, None, Some(&row))? {
@@ -171,9 +172,9 @@ impl<'c> Family<'c> {
                     .with_detail(format!("Before executing trigger \"{name}\", the row was to be in partition \"{}.{}\".", names::schema_of(&leaf.t.name), names::bare(&leaf.t.name))));
             }
         }
-        self.check(leaf, &mut row, ctx)?;
-        if let Some(t) = target {
-            t.check_new_row(&leaf.to_root(&row), ctx)?;
+        self.check(leaf, &mut row, target, ctx)?;
+        if last {
+            target.check_new_row(&leaf.to_root(&row), ctx)?;
         }
         Ok(Some(row))
     }
@@ -189,7 +190,7 @@ impl<'c> Family<'c> {
 
     /// ExecUpdatePrologue() and ExecUpdateAct(), up to the writes: `new` has
     /// the columns that the statement sets
-    pub fn before_update(&self, leaf: Rc<Leaf<'c>>, key: Vec<Datum>, old: Row, new: Row, target: Option<&Target>, ctx: &ExecCtx) -> PgResult<Change<'c>> {
+    pub fn before_update(&self, leaf: Rc<Leaf<'c>>, key: Vec<Datum>, old: Row, new: Row, target: &Target, ctx: &ExecCtx) -> PgResult<Change<'c>> {
         let mut new = new;
         if let Some(f) = leaf.fire.as_ref().filter(|f| f.by_row(Op::Update)) {
             engine::not_modified_by_call(self.storage, self.txn, leaf.t, &key, "updated")?;
@@ -215,15 +216,13 @@ impl<'c> Family<'c> {
                 return Ok(Change::None);
             }
             let (to, row) = self.route(&leaf.to_root(&new), ctx)?;
-            return Ok(match self.before_insert(&to, row, target, ctx)? {
+            return Ok(match self.before_insert(&to, row, target, true, ctx)? {
                 Some(new) => Change::Moved { leaf, key, old, to, new },
                 None => Change::None,
             });
         }
-        self.check(&leaf, &mut new, ctx)?;
-        if let Some(t) = target {
-            t.check_new_row(&leaf.to_root(&new), ctx)?;
-        }
+        self.check(&leaf, &mut new, target, ctx)?;
+        target.check_new_row(&leaf.to_root(&new), ctx)?;
         Ok(Change::Here { leaf, key, old, new })
     }
 
