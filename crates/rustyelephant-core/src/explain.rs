@@ -397,6 +397,7 @@ fn conjuncts(e: &BExpr) -> Vec<&BExpr> {
             v.extend(conjuncts(b));
             v
         }
+        BExpr::Secure { expr, .. } => conjuncts(expr),
         other => vec![other],
     }
 }
@@ -418,7 +419,7 @@ fn sort_options(desc: bool, nulls_first: bool) -> String {
 
 /// is_simple_subquery(): only scans, joins and conditions, which the
 /// planner merges into the query above. Here its rows pass straight through
-fn is_simple(p: &Plan) -> bool {
+pub(crate) fn is_simple(p: &Plan) -> bool {
     fn flat(p: &Plan) -> bool {
         match p {
             Plan::Filter { input, .. } | Plan::OneTimeFilter { input, .. } => flat(input),
@@ -844,7 +845,7 @@ impl Explainer<'_> {
                     name(self, rel);
                     kept.push(p);
                 }
-                p if is_simple(p) => self.name_level(p, kept),
+                p if is_simple(p) && !rel.barrier => self.name_level(p, kept),
                 p => kept.push(p),
             },
             Plan::NestLoop { left, right, .. } | Plan::Lateral { left, right, .. } | Plan::SetOp { left, right, .. } => {
@@ -1284,7 +1285,7 @@ impl Explainer<'_> {
                     r.iter().for_each(|e| drop(self.expr(e, &[], env)));
                 }
                 self.rtable += 1;
-                let (alias, out) = self.relation(&Rel { alias: "*VALUES*".into(), name: String::new(), system: false, cte: false, cols, virt: None });
+                let (alias, out) = self.relation(&Rel { alias: "*VALUES*".into(), name: String::new(), system: false, cte: false, cols, barrier: false, virt: None });
                 let mut ex = Ex { target: Some(Target { tag: None, name: None, schema: None, alias }), is_scan: true, ..Ex::new("Values Scan", p) };
                 self.take_subs(&mut ex);
                 shown(ex, out)
@@ -1332,7 +1333,7 @@ impl Explainer<'_> {
                     return s;
                 }
                 self.rtable += 1;
-                if is_simple(&query.plan) {
+                if is_simple(&query.plan) && !rel.barrier {
                     return self.plan(&query.plan, &inner);
                 }
                 let s = self.query(query, &inner);

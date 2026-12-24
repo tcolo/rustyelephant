@@ -772,6 +772,10 @@ pub fn censor(cat: &Catalog, sess: &SessionInfo, mut e: PgError, given: &[String
     let Some(x) = &e.extra else { return e };
     if let Some((oid, row)) = &x.row {
         let Some(t) = cat.tables.values().find(|t| t.oid == *oid) else { return e };
+        if crate::policy::active(cat, sess, t) {
+            e.detail = None;
+            return e;
+        }
         if cat.sec.allows(Kind::Table, CLASS_REL, *oid, sess.me.role, SELECT) {
             return e;
         }
@@ -789,7 +793,7 @@ pub fn censor(cat: &Catalog, sess: &SessionInfo, mut e: PgError, given: &[String
     {
         let columns = t.unique.iter().find(|u| u.name == *c).map(|u| &u.columns).or_else(|| t.indexes.iter().find(|i| i.name == *c).map(|i| &i.columns));
         let names: Vec<String> = columns.into_iter().flatten().map(|&i| t.columns.get(i).map_or(String::new(), |c| c.name.clone())).collect();
-        if names.is_empty() || !may_see(cat, sess, t.oid, &names) {
+        if names.is_empty() || crate::policy::active(cat, sess, t) || !may_see(cat, sess, t.oid, &names) {
             e.detail = None;
         }
     }
