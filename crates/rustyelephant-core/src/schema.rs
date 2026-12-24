@@ -206,6 +206,7 @@ pub fn alter(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, na
         }
         new.schema = Some((name.to_string(), to.to_string()));
         crate::operatorcmds::schema_renamed(storage, txn, cat, name, to)?;
+        crate::opclasscmds::schema_renamed(storage, txn, cat, name, to)?;
         new.apply(storage, txn, cat)?;
     }
     Ok(ExecResult::command("ALTER SCHEMA"))
@@ -225,6 +226,10 @@ pub enum Object {
     Function(u32),
     Type(u32),
     Operator(u32),
+    OpClass(u32),
+    OpFamily(u32),
+    /// an operator or function of a family
+    OpMember(u32),
     /// a table's column
     Column(String, String),
     /// an attribute of a composite type
@@ -262,6 +267,8 @@ impl Found<'_> {
             Object::Sequence(k) => format!("sequence {}", names::shown(k)),
             Object::Function(o) => self.cat.functions.get(o).map_or(String::new(), |f| format!("function {}", f.signature())),
             Object::Type(o) => format!("type {}", crate::pgcat::format_type_be(*o)),
+            Object::OpClass(o) | Object::OpFamily(o) => crate::opclasscmds::describe(self.cat, matches!(o, x if self.cat.opclasses.classes.iter().any(|c| c.oid == *x)), *o).unwrap_or_default(),
+            Object::OpMember(_) => String::new(),
             Object::Operator(o) => format!("operator {}", crate::operatorcmds::format(*o).unwrap_or_default()),
             Object::Column(t, c) => format!("column {} of table {}", crate::pgcat::quote_identifier(c), names::shown(t)),
             Object::Attribute(o, c) => format!("column {} of composite type {}", crate::pgcat::quote_identifier(c), crate::pgcat::format_type_be(*o)),
@@ -271,6 +278,12 @@ impl Found<'_> {
             Object::Policy(t, p) => format!("policy {} on table {}", crate::pgcat::quote_identifier(p), names::shown(t)),
             Object::Part(d, _) => d.clone(),
         }
+    }
+
+    /// What an operator, function or type takes along: a class whose member
+    /// belongs to it, or the member alone
+    fn member(m: &crate::opclasscmds::Member) -> (u32, Object) {
+        if m.class != 0 { (m.class, Object::OpClass(m.class)) } else { (m.oid, Object::OpMember(m.oid)) }
     }
 
     /// What is defined with a type
@@ -305,6 +318,9 @@ impl Found<'_> {
         let array = crate::pgtype::array_oid(oid);
         let takes = |t: u32| t != 0 && (t == oid || t == array);
         v.extend(cat.operators.iter().filter(|o| takes(o.row.left) || takes(o.row.right) || takes(o.row.result)).map(|o| (o.row.oid, Object::Operator(o.row.oid))));
+        v.extend(cat.opclasses.classes.iter().filter(|c| takes(c.input) || takes(c.stored)).map(|c| (c.oid, Object::OpClass(c.oid))));
+        let needs = |m: &&crate::opclasscmds::Member| [m.left, m.right].into_iter().any(|t| takes(t) && crate::opclasscmds::type_needed(m, t));
+        v.extend(cat.opclasses.members.iter().filter(needs).map(Self::member));
         v.extend(crate::policy::all(cat).filter(|p| p.mentions(&token)).filter_map(|p| Some((p.oid, Object::Policy(cat.table_by_oid(p.rel)?.name.clone(), p.name.clone())))));
         for t in cat.types.list().into_iter().filter(|t| t.own() && t.oid != oid) {
             match &t.kind {
@@ -340,6 +356,8 @@ impl Found<'_> {
                 v.extend(cat.functions.values().filter(|f| here(&f.name)).map(|f| (f.oid, Object::Function(f.oid))));
                 v.extend(cat.types.list().into_iter().filter(|t| t.own() && here(&t.key)).map(|t| (t.oid, Object::Type(t.oid))));
                 v.extend(cat.operators.iter().filter(|o| here(&o.key)).map(|o| (o.row.oid, Object::Operator(o.row.oid))));
+                v.extend(cat.opclasses.classes.iter().filter(|o| here(&o.key)).map(|o| (o.oid, Object::OpClass(o.oid))));
+                v.extend(cat.opclasses.families.iter().filter(|o| here(&o.key)).map(|o| (o.oid, Object::OpFamily(o.oid))));
             }
             Object::Type(o) => {
                 v.extend(self.users_of_type(*o));
@@ -370,7 +388,27 @@ impl Found<'_> {
                 v.extend(views(k));
                 v.extend(defaults(k));
             }
+            Object::OpFamily(o) => {
+                let of = &cat.opclasses;
+                v.extend(of.classes.iter().filter(|c| c.family == *o).map(|c| (c.oid, Object::OpClass(c.oid))));
+                v.extend(of.members.iter().filter(|m| m.family == *o && m.class == 0).map(|m| (m.oid, Object::OpMember(m.oid))));
+                v.extend(of.members.iter().filter(|m| m.sort == *o).map(Self::member));
+            }
+            Object::OpClass(o) => {
+                v.extend(cat.opclasses.members.iter().filter(|m| m.class == *o).map(|m| (m.oid, Object::OpMember(m.oid))));
+                let named = |c: &Option<String>| c.as_deref().and_then(crate::opclasscmds::referenced) == Some(*o);
+                for t in cat.tables.values() {
+                    if t.partition_by.as_ref().is_some_and(|p| p.keys.iter().any(|k| named(&k.opclass))) {
+                        v.push((t.oid, Object::Table(t.name.clone())));
+                    }
+                    let of = |i: &&crate::catalog::Index| i.more.as_ref().is_some_and(|m| m.options.iter().any(|o| named(&o.opclass)));
+                    v.extend(t.indexes.iter().filter(of).map(|i| (i.oid, Object::Index(t.name.clone(), i.name.clone()))));
+                }
+            }
+            Object::OpMember(_) => {}
             Object::Function(o) | Object::Operator(o) => {
+                let func = matches!(self.cat.functions.get(o), Some(_));
+                v.extend(cat.opclasses.members.iter().filter(|m| m.object == *o && m.func == func).map(Self::member));
                 let of = |a: &crate::aggregatecmds::Agg| a.functions().contains(o) || a.sortop == *o;
                 v.extend(cat.functions.values().filter(|f| f.agg.as_ref().is_some_and(|a| of(a))).map(|f| (f.oid, Object::Function(f.oid))));
                 v.extend(cat.operators.iter().filter(|x| [x.row.code, x.rest, x.join].contains(o)).map(|x| (x.row.oid, Object::Operator(x.row.oid))));
@@ -459,13 +497,13 @@ pub fn row_types_used(cat: &Catalog, info: &SessionInfo, list: &[String]) -> boo
 
 /// Are operators or aggregates among what depends on these objects?
 pub fn reaches_operators(cat: &Catalog, info: &SessionInfo, roots: &[Object]) -> bool {
-    if cat.operators.is_empty() && cat.functions.values().all(|f| f.agg.is_none()) {
+    if cat.operators.is_empty() && cat.opclasses.members.is_empty() && cat.functions.values().all(|f| f.agg.is_none()) {
         return false;
     }
     let mut found = Found { cat, info, seen: vec![], out: vec![] };
     roots.iter().for_each(|o| found.visit(o.clone(), String::new()));
     found.seen.iter().any(|o| match o {
-        Object::Operator(_) => true,
+        Object::Operator(_) | Object::OpClass(_) | Object::OpMember(_) => true,
         Object::Function(f) => !roots.contains(o) && cat.functions.get(f).is_some_and(|f| f.agg.is_some()),
         _ => false,
     })
@@ -486,6 +524,9 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
         Object::Table(t) => cat.tables.get(t).filter(|t| t.bound.is_some()).and_then(|t| cat.table_by_oid(*t.parents.first()?)).is_some_and(|p| found.seen.contains(&Object::Table(p.name.clone()))),
         Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Index(t, _) | Object::Policy(t, _) | Object::Part(_, Some(t)) => found.seen.contains(&Object::Table(t.clone())),
         Object::Attribute(t, _) => found.seen.contains(&Object::Type(*t)),
+        // a class goes with its family, and members without a word
+        Object::OpClass(c) => cat.opclasses.classes.iter().any(|x| x.oid == *c && found.seen.contains(&Object::OpFamily(x.family))),
+        Object::OpMember(_) => true,
         _ => false,
     };
     let extra: Vec<&(Object, String)> = found.out.iter().rev().filter(|(o, _)| !roots.contains(o) && !goes(o)).collect();
@@ -502,7 +543,7 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
     }
     use crate::ast::{AlterAction, AlterTableStmt};
     for (o, _) in &found.out {
-        if goes(o) && !matches!(o, Object::Table(_) | Object::Type(_)) {
+        if goes(o) && !matches!(o, Object::Table(_) | Object::Type(_) | Object::OpClass(_) | Object::OpMember(_)) {
             continue;
         }
         let cat = db.catalog(txn, info)?;
@@ -516,6 +557,10 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
                 if cat.functions.contains_key(f) {
                     crate::functions::drop_oids(&db.storage, txn, &cat, info, &[*f])?;
                 }
+                continue;
+            }
+            Object::OpClass(o) | Object::OpFamily(o) | Object::OpMember(o) => {
+                crate::opclasscmds::delete(&db.storage, txn, *o)?;
                 continue;
             }
             Object::Operator(o) => {
@@ -587,6 +632,8 @@ pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, list: &
         Object::Table(t) => cat.tables.get(t).filter(|t| t.bound.is_some()).and_then(|t| cat.table_by_oid(*t.parents.first()?)).is_some_and(|p| found.seen.contains(&Object::Table(p.name.clone()))),
         Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Index(t, _) | Object::Policy(t, _) | Object::Part(_, Some(t)) => table_goes(t),
         Object::Attribute(t, _) => found.seen.contains(&Object::Type(*t)),
+        Object::OpClass(c) => cat.opclasses.classes.iter().any(|x| x.oid == *c && found.seen.contains(&Object::OpFamily(x.family))),
+        Object::OpMember(_) => true,
         Object::Type(t) => cat.types.get(*t).and_then(|t| t.range_of()).is_some_and(|r| found.seen.contains(&Object::Type(r))),
         _ => false,
     };
@@ -616,7 +663,9 @@ pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, list: &
             1 => Statement::DropTable { names: cat.tables.keys().chain(cat.broken.iter().filter(|b| !b.1.view).map(|b| b.0)).filter(|k| here(k)).cloned().collect(), if_exists, cascade },
             2 => Statement::DropSequence { names: cat.sequences.keys().filter(|k| here(k)).cloned().collect(), if_exists, cascade },
             3 => {
-                let own: Vec<Object> = cat.operators.iter().filter(|o| here(&o.key)).map(|o| Object::Operator(o.row.oid)).collect();
+                let of = &cat.opclasses;
+                let classes = of.families.iter().filter(|o| here(&o.key)).map(|o| Object::OpFamily(o.oid)).chain(of.classes.iter().filter(|o| here(&o.key)).map(|o| Object::OpClass(o.oid)));
+                let own: Vec<Object> = classes.chain(cat.operators.iter().filter(|o| here(&o.key)).map(|o| Object::Operator(o.row.oid))).collect();
                 drop_objects(db, txn, &cat, info, &own, true, ri, &mut vec![])?;
                 continue;
             }

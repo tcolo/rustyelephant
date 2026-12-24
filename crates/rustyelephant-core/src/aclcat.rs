@@ -376,9 +376,14 @@ pub fn finish(def: &RelDef, cat: &Catalog, sess: &SessionInfo, out: &mut Vec<Row
             }
         }
         "pg_proc" => fill(out, CLASS_PROC, "proowner", "proacl"),
-        "pg_operator" => {
-            let (Some(i), Some(w)) = (at("oid"), at("oprowner")) else { return };
-            out.iter_mut().filter(|r| oid(r, i) >= crate::pgcat::FIRST_NORMAL_OID).for_each(|r| r[w] = o(sec.owner(CLASS_OPERATOR, oid(r, i))));
+        "pg_operator" | "pg_opclass" | "pg_opfamily" => {
+            let (class, col) = match def.name {
+                "pg_operator" => (CLASS_OPERATOR, "oprowner"),
+                "pg_opclass" => (CLASS_OPCLASS, "opcowner"),
+                _ => (CLASS_OPFAMILY, "opfowner"),
+            };
+            let (Some(i), Some(w)) = (at("oid"), at(col)) else { return };
+            out.iter_mut().filter(|r| oid(r, i) >= crate::pgcat::FIRST_NORMAL_OID).for_each(|r| r[w] = o(sec.owner(class, oid(r, i))));
         }
         "pg_namespace" => fill(out, CLASS_SCHEMA, "nspowner", "nspacl"),
         "pg_language" => fill(out, CLASS_LANGUAGE, "lanowner", "lanacl"),

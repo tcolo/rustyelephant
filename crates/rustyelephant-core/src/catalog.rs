@@ -223,6 +223,13 @@ pub struct IndexOption {
     pub opclass: Option<String>,
 }
 
+impl IndexOption {
+    /// Has it an operator class that a user made?
+    pub fn own(&self) -> bool {
+        self.opclass.as_deref().and_then(crate::opclasscmds::referenced).is_some()
+    }
+}
+
 impl IndexMore {
     /// None if there is nothing in it
     pub fn settled(self) -> Option<std::sync::Arc<IndexMore>> {
@@ -242,7 +249,7 @@ impl IndexMore {
 impl Index {
     /// Neither expressions nor a predicate
     pub fn plain(&self) -> bool {
-        self.more.as_ref().is_none_or(|m| m.exprs.is_empty() && m.pred.is_none() && m.options.iter().all(|o| o.collation.is_none()))
+        self.more.as_ref().is_none_or(|m| m.exprs.is_empty() && m.pred.is_none() && m.options.iter().all(|o| o.collation.is_none() && !o.own()))
     }
 
     pub fn exprs(&self) -> impl Iterator<Item = &ast::Expr> {
@@ -409,6 +416,7 @@ pub struct Catalog {
     /// by oid
     pub functions: BTreeMap<u32, std::sync::Arc<crate::functions::Function>>,
     pub operators: std::sync::Arc<Vec<crate::pgcat::UserOper>>,
+    pub opclasses: std::sync::Arc<crate::opclasscmds::Classes>,
     /// by the oid of their table or view, in the order of their names
     pub triggers: BTreeMap<u32, std::sync::Arc<Vec<crate::trigger::Trigger>>>,
     /// by the oid of a table: what ANALYZE found

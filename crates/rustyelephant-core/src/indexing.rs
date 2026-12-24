@@ -94,7 +94,9 @@ impl Rule {
         };
         let s = crate::optimizer::Settings::default();
         // (a key with a collation of its own is not that of a query's operators)
-        let own = |k: usize| m.options.get(k).is_some_and(|o| o.collation.is_some());
+        // nor are the operators of a user's class, unless it has the same
+        let class = |o: &IndexOption| o.opclass.as_deref().and_then(crate::opclasscmds::referenced).and_then(crate::opclasscmds::class);
+        let own = |k: usize| m.options.get(k).is_some_and(|o| o.collation.is_some() || o.own() && class(o).is_none_or(|c| !crate::opclasscmds::like_default(&c).2));
         let planned = keys.iter().enumerate().map(|(i, k)| if own(i) { BExpr::WindowRef(usize::MAX) } else { crate::optimizer::expr(k.clone(), cat, &s) }).collect();
         let implied = pred.iter().flat_map(|p| crate::optimizer::conjuncts(&crate::optimizer::scan_qual(p.clone(), cat, &s)).into_iter().cloned().collect::<Vec<_>>()).collect();
         Ok(Rule { more: more.cloned(), width: t.columns.len(), keys, types, pred, planned, implied })
@@ -257,14 +259,13 @@ pub fn define(cat: &Catalog, info: &SessionInfo, t: &Table, ci: &CreateIndexStmt
                 n => return Err(not_yet(&format!("collation \"{n}\" is not implemented yet"))),
             }
         }
-        let mut opclass = None;
-        match &e.opclass {
-            Some(o) => opclass = crate::syscat::check_opclass(o, &ty)?.map(str::to_string),
-            None if !crate::partition::sortable(&ty) => {
-                return Err(PgError::new(code::UNDEFINED_OBJECT, format!("data type {} has no default operator class for access method \"btree\"", ty.name()))
-                    .with_hint("You must specify an operator class for the index or define a default operator class for the data type."));
+        let class = crate::opclasscmds::resolve(crate::opclasscmds::BTREE, e.opclass.as_deref(), ty.oid())?;
+        let opclass = crate::opclasscmds::kept(&class);
+        if class.oid >= crate::pgcat::FIRST_NORMAL_OID {
+            crate::opclasscmds::sorts(&class, &ty)?;
+            if ci.unique && !crate::opclasscmds::like_default(&class).1 {
+                return Err(not_yet("unique indexes whose operator class has an equality operator of its own are not implemented yet"));
             }
-            None => {}
         }
         if columns.last() == Some(&EXPR) && matches!(ty, DataType::Unknown | DataType::Record | DataType::Void) {
             let name = column_names(t, &columns, Some(&more)).pop().unwrap_or_default();
@@ -379,11 +380,12 @@ pub fn pred_sql(t: &Table, more: Option<&IndexMore>, pretty: bool) -> Option<Str
 
 /// COLLATE, the operator class, ASC and DESC, NULLS FIRST and LAST, where
 /// they are not the default
-pub fn option_sql(o: &IndexOption) -> String {
+pub fn option_sql(o: &IndexOption, stored: bool) -> String {
     let mut s = o.collation.as_ref().map_or(String::new(), |c| format!(" COLLATE {}", crate::syscat::quote_ident(c)));
-    if let Some(c) = &o.opclass {
+    let class = o.opclass.as_deref();
+    if let Some(c) = if stored { class.map(crate::pgcat::quote_identifier) } else { class.and_then(crate::opclasscmds::shown) } {
         s.push(' ');
-        s.push_str(c);
+        s.push_str(&c);
     }
     s.push_str(match (o.desc, o.nulls_first) {
         (false, false) => "",

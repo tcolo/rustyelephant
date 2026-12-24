@@ -410,7 +410,14 @@ impl PartDesc {
         let mut it = vals.iter();
         // hashed as values of the key's types
         let row: Vec<Datum> = self.key.iter().enumerate().map(|(k, p)| if null(k) { Datum::Null } else { same_type(it.next().cloned().unwrap_or(Datum::Null), &p.ty) }).collect();
-        let h = hash_values(row.iter().zip(self.key.iter().map(|k| &k.ty)));
+        // (a hash function of a user needs the catalog)
+        let hash = |cat: Option<&crate::catalog::Catalog>| {
+            let info = crate::analyze::SessionInfo::default();
+            let ctx = cat.map(|c| crate::exec::ExecCtx::new(c, &crate::exec::NoRows, &[], &info));
+            hash_values(&self.key, &row, ctx.as_ref())
+        };
+        let cat = if self.key.iter().any(|k| k.call.is_some()) { crate::syscat::current_catalog() } else { None };
+        let Ok(h) = hash(cat.as_deref()) else { return self.everything() };
         let at = (h % self.remainders.len() as u64) as isize;
         self.between(at, at, false)
     }

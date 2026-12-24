@@ -50,6 +50,7 @@ pub mod nodes;
 pub mod numeric;
 pub mod aggregatecmds;
 pub mod objectaddress;
+pub mod opclasscmds;
 pub mod operatorcmds;
 pub mod optimizer;
 pub mod parse_cte;

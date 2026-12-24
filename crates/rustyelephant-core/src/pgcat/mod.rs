@@ -462,9 +462,3 @@ pub fn quote_identifier(ident: &str) -> String {
         && !matches!(keyword_category(ident), Some(k) if k != KeywordCategory::Unreserved);
     if safe { ident.to_string() } else { format!("\"{}\"", ident.replace('"', "\"\"")) }
 }
-
-/// The operator classes for hash indexes that partition keys can name
-pub fn opclass_exists(name: &str, am: &str) -> bool {
-    const HASH: &str = "array_ops bpchar_ops char_ops date_ops float4_ops float8_ops int2_ops int4_ops int8_ops interval_ops name_ops oid_ops text_ops time_ops timestamptz_ops timestamp_ops bool_ops bytea_ops numeric_ops jsonb_ops enum_ops record_ops varchar_ops text_pattern_ops varchar_pattern_ops bpchar_pattern_ops";
-    am == "hash" && HASH.split(' ').any(|o| o == name)
-}

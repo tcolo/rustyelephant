@@ -81,6 +81,12 @@ pub enum Statement {
     DropSequence { names: Vec<String>, if_exists: bool, cascade: bool },
     CreateAggregate(Box<CreateAggregateStmt>),
     CreateOperator { name: String, defs: Vec<DefElem> },
+    CreateOpFamily { name: String, method: String },
+    CreateOpClass(Box<CreateOpClassStmt>),
+    AlterOpFamily { name: String, method: String, drop: bool, items: Vec<OpItem> },
+    /// of a class, or a family
+    AlterOpObject { class: bool, name: String, method: String, action: AlterOpObject },
+    DropOpObject { class: bool, name: String, method: String, if_exists: bool, cascade: bool },
     AlterOperator { op: OperatorRef, action: AlterOperatorAction },
     DropOperator { list: Vec<OperatorRef>, if_exists: bool, cascade: bool },
     /// CREATE TYPE and CREATE DOMAIN
@@ -914,6 +920,8 @@ pub enum CommentOn {
     Schema(String),
     Function(RoutineKind, FunctionRef),
     Operator(OperatorRef),
+    /// OPERATOR CLASS, or FAMILY, name USING method
+    OpObject { class: bool, name: String, method: String },
     /// TRIGGER name ON table
     Trigger(String, String),
     /// POLICY name ON table
@@ -1345,6 +1353,32 @@ pub struct OperatorRef {
     pub name: String,
     pub left: Option<TypeName>,
     pub right: Option<TypeName>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateOpClassStmt {
+    pub name: String,
+    pub default: bool,
+    pub ty: TypeName,
+    pub method: String,
+    pub family: Option<String>,
+    pub items: Vec<OpItem>,
+}
+
+/// opclass_item and opclass_drop
+#[derive(Debug, Clone, PartialEq)]
+pub enum OpItem {
+    /// `typed`: with its argument types; `sort`: FOR ORDER BY family
+    Operator { number: i32, op: OperatorRef, typed: bool, sort: Option<String> },
+    Function { number: i32, func: Option<FunctionRef>, types: Vec<TypeName> },
+    Storage(TypeName),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterOpObject {
+    Rename(String),
+    Owner(RoleSpec),
+    Schema(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]

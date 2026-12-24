@@ -108,6 +108,8 @@ pub const CLASS_REL: u32 = 1259;
 pub const CLASS_PROC: u32 = 1255;
 pub const CLASS_TYPE: u32 = 1247;
 pub const CLASS_OPERATOR: u32 = 2617;
+pub const CLASS_OPCLASS: u32 = 2616;
+pub const CLASS_OPFAMILY: u32 = 2753;
 pub const CLASS_SCHEMA: u32 = 2615;
 pub const CLASS_DATABASE: u32 = 1262;
 pub const CLASS_LANGUAGE: u32 = 2612;
@@ -134,6 +136,8 @@ pub enum Kind {
     ForeignServer,
     Operator,
     Aggregate,
+    OpClass,
+    OpFamily,
     ForeignDataWrapper,
     Parameter,
     /// constraints, triggers: "relation"
@@ -161,6 +165,8 @@ impl Kind {
             Kind::ForeignServer => "foreign server",
             Kind::Operator => "operator",
             Kind::Aggregate => "aggregate",
+            Kind::OpClass => "operator class",
+            Kind::OpFamily => "operator family",
             Kind::ForeignDataWrapper => "foreign-data wrapper",
             Kind::Parameter => "parameter",
             Kind::Relation => "relation",
@@ -178,7 +184,7 @@ impl Kind {
             Kind::Tablespace => CREATE,
             Kind::LargeObject => SELECT | UPDATE,
             Kind::Parameter => SET | ALTER_SYSTEM,
-            Kind::Operator => 0,
+            Kind::Operator | Kind::OpClass | Kind::OpFamily => 0,
             Kind::Aggregate => EXECUTE,
             Kind::Language | Kind::Type | Kind::Domain | Kind::ForeignServer | Kind::ForeignDataWrapper => USAGE,
         }

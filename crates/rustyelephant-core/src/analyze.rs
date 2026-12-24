@@ -1121,13 +1121,13 @@ impl<'a> Binder<'a> {
                     // addTargetToSortList(): the operator must be the "<" or
                     // ">" of a btree operator family for the sort type
                     let ty = if idx < cols.len() { cols[idx].ty.clone() } else { self.bind_expr(&o.expr)?.1 };
-                    pgcat::parse_oper::oper(op, ty.oid(), ty.oid()).map_err(|e| errpos(e, loc.get()))?;
-                    match op.as_str() {
-                        "<" | "~<~" => false,
-                        ">" | "~>~" => true,
-                        _ => {
+                    let found = pgcat::parse_oper::oper(op, ty.oid(), ty.oid()).map_err(|e| errpos(e, loc.get()))?;
+                    match crate::opclasscmds::ordering(found.oid) {
+                        Some((desc, true)) => desc,
+                        Some(_) => return Err(errpos(PgError::new(code::FEATURE_NOT_SUPPORTED, "sorting by the comparison function of a user is not implemented yet"), loc.get())),
+                        None => {
                             return Err(errpos(
-                                PgError::new(code::WRONG_OBJECT_TYPE, format!("operator {op} is not a valid ordering operator"))
+                                PgError::new(code::WRONG_OBJECT_TYPE, format!("operator {} is not a valid ordering operator", names::bare(op)))
                                     .with_hint("Ordering operators must be \"<\" or \">\" members of btree operator families."),
                                 loc.get(),
                             ));
@@ -5477,6 +5477,17 @@ impl Binder<'_> {
 
     /// ExecInitAgg(): the parts of an aggregate, with calls of its functions
     /// if a user made it
+    /// A call of a support function of an operator class, on a row of its
+    /// arguments
+    pub fn support_call(&mut self, function: u32, types: &[DataType]) -> PgResult<BExpr> {
+        let args = types.iter().enumerate().map(|(i, t)| Node::Bound { expr: BExpr::Column(i), ty: t.clone() }).collect();
+        let ret = pgcat::proc_row(function).map_or(0, |p| p.ret);
+        let saved = (self.called.clone(), self.called_by_operator.clone(), self.explain.take());
+        let e = self.exec_node(Node::FuncExpr { funcid: function, ret, variadic: false, format: CoercionForm::ExplicitCall, args });
+        (self.called, self.called_by_operator, self.explain) = saved;
+        Ok(crate::optimizer::expr(e?.0, self.catalog, &crate::optimizer::Settings::default()))
+    }
+
     fn agg_def(&mut self, oid: u32, input: &[DataType]) -> PgResult<Option<crate::node_agg::AggDef>> {
         let Some((_, a)) = pgcat::user_aggregate(oid) else { return crate::node_agg::agg_def(oid, input) };
         self.called.insert(oid);
