@@ -206,7 +206,8 @@ Not yet: INCLUDE, `WITH (...)`, NULLS NOT DISTINCT, REINDEX, other access method
 - **Check options:** `LOCAL` and `CASCADED`, given as `WITH ... CHECK OPTION`, as `CREATE VIEW ... WITH (check_option = ...)` or with `ALTER VIEW ... SET / RESET (check_option)`. They are checked for each new row, innermost view first.
 - **View column defaults:** `ALTER VIEW ... ALTER COLUMN ... SET / DROP DEFAULT`; they win over the table's defaults for rows inserted through the view.
 - **What is updatable:** `pg_relation_is_updatable`, `pg_column_is_updatable`, and `is_updatable` / `is_insertable_into` in information_schema.
-- **Not yet:** rules, the `security_barrier` and `security_invoker` options; restoring a dump of a view with a whole-row column (`x.*::tab`); `CREATE RECURSIVE VIEW`, `WITH` in a view's query, materialized views, and renaming a column that a view uses.
+- **`security_barrier` and `security_invoker`:** see Row-level security, and Roles and permissions.
+- **Not yet:** rules; restoring a dump of a view with a whole-row column (`x.*::tab`); `CREATE RECURSIVE VIEW`, `WITH` in a view's query, materialized views, and renaming a column that a view uses.
 
 ## UPDATE ... FROM and DELETE ... USING
 
@@ -390,10 +391,31 @@ Different from PostgreSQL, or not yet:
 
 - **There is no TLS.** Passwords are safe on the wire with `scram-sha-256`, but queries and results are readable, and so is everything with the method `password`. Use a tunnel or a private network.
 - **`pg_hba.conf`:** no host names, regular expressions, included files, `samenet`, or other methods (`peer`, `cert`, `ldap`, ...).
-- **Row level security** is not there; `BYPASSRLS` is only stored.
 - **Before this version** any user name could connect. Now the role has to exist: create it, or start a new data directory with `-U NAME`.
-- **`security_barrier` views**, privileges on large objects and parameters, and `GRANT` on foreign servers are not there. Everybody can change any setting: the few that need a superuser in PostgreSQL do nothing here.
+- **Privileges** on large objects and parameters, and `GRANT` on foreign servers are not there. Everybody can change any setting: the few that need a superuser in PostgreSQL do nothing here.
 - **Triggers that a foreign key's action fires** run as the current role, not as the table's owner.
+
+## Row-level security
+
+Policies decide which rows of a table a role can see and change:
+
+```sql
+CREATE TABLE orders (id int PRIMARY KEY, tenant text, total numeric);
+CREATE POLICY own ON orders USING (tenant = current_setting('app.tenant', true));
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+
+SET app.tenant = 'acme';      -- in the application's session, as a role that does not own the table
+SELECT * FROM orders;         -- acme's orders only
+```
+
+- **Commands:** `CREATE POLICY` with `AS PERMISSIVE | RESTRICTIVE`, `FOR` a command, `TO` roles, `USING` and `WITH CHECK`; `ALTER POLICY`, also `RENAME TO`; `DROP POLICY [IF EXISTS]`; `COMMENT ON POLICY`; and `ALTER TABLE ... ENABLE | DISABLE | FORCE | NO FORCE ROW LEVEL SECURITY`.
+- **For whom:** everybody but superusers, roles with `BYPASSRLS`, and the owner of the table unless it is forced. In a view the policies are those for the view's owner, or for who asks with `security_invoker`. With `row_security = off` a query that a policy would change is an error, which is how `pg_dump` makes sure that it gets everything.
+- **What it covers:** `SELECT`, also with `FOR UPDATE` and the like, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `ON CONFLICT`, `RETURNING`, `COPY ... TO`, cursors, functions and prepared statements, each with the policies that PostgreSQL applies and its errors. `TRUNCATE` and foreign keys are not covered, as there. `COPY ... FROM` is refused for a role under policies.
+- **Nothing leaks:** conditions of the query that could tell something about a hidden row, by an error or by what a function does, are evaluated after those of the policies, and are not used to look rows up in an index. Error messages do not show the values of rows. The same holds for the condition of a view with `security_barrier`.
+- **Subqueries** in policies are subject to the policies of the tables they read. A circle is an error, not an endless loop.
+- **Custom settings** such as `app.tenant` work with `SET`, `SET LOCAL`, `set_config()` and `current_setting()`, and are empty after the transaction that `SET LOCAL` was in.
+- **To look at them:** psql's `\d` and `\dp`, `pg_policy`, `pg_policies`, `pg_tables.rowsecurity`, `row_security_active()`. `pg_dump` has them all.
+- **Not yet:** renaming a column that the subquery of a policy reads, as with views.
 
 ## Schemas
 

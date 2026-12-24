@@ -60,7 +60,7 @@ fn bind_all(cat: &Catalog, info: &SessionInfo, t: &Table, kind: char) -> PgResul
 }
 
 /// tableoid, for a row that is known to be in the table
-fn in_table(e: &BExpr, oid: u32) -> BExpr {
+pub fn in_table(e: &BExpr, oid: u32) -> BExpr {
     e.transform(&mut |x| matches!(x, BExpr::TableOid).then_some(BExpr::Const(Datum::Oid(oid))))
 }
 

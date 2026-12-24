@@ -40,6 +40,16 @@ pub struct Walk<'n> {
     /// the names of column references without a relation: one of them may be
     /// the row of a relation
     singles: Vec<String>,
+    /// a column of the table that a policy is on gets another name
+    own: Option<OwnColumn>,
+}
+
+struct OwnColumn {
+    table: String,
+    from: String,
+    to: String,
+    /// its name alone means it in subqueries, too
+    plain: bool,
 }
 
 /// A relation without an alias that gets another name
@@ -58,7 +68,7 @@ enum Edit {
 
 impl<'n> Walk<'n> {
     pub fn new(names: &'n mut dyn Names) -> Self {
-        Walk { names, ctes: vec![], edits: None, scopes: vec![], singles: vec![] }
+        Walk { names, ctes: vec![], edits: None, scopes: vec![], singles: vec![], own: None }
     }
 
     /// `alias`: the relation's, and the word before one that has to be added
@@ -93,6 +103,18 @@ impl<'n> Walk<'n> {
     /// A column reference: its relation may have another name now
     fn column(&mut self, parts: &mut Vec<String>, loc: Loc) {
         let n = parts.len();
+        if let Some(o) = &self.own {
+            let hidden = self.scopes.iter().skip(1).flatten().any(|s| s.0 == o.table);
+            let hit = parts[n - 1] == o.from && if n < 2 { o.plain || self.scopes.len() < 2 } else { parts[n - 2] == o.table && !hidden };
+            if hit {
+                parts[n - 1] = o.to.clone();
+                let text = parts.iter().map(|p| pgcat::quote_identifier(p)).collect::<Vec<_>>().join(".");
+                if let (Some(e), Some(at)) = (&mut self.edits, loc.get()) {
+                    e.push((at, Edit::Name(text, None)));
+                }
+            }
+            return;
+        }
         if n < 2 {
             self.singles.extend(parts.first().cloned());
             return;
@@ -429,9 +451,26 @@ pub fn rewrite(sql: &str, written: bool, n: &mut dyn Names) -> PgResult<Option<S
     let singles = look.singles;
     let mut w = Walk { edits: Some(vec![]), singles, ..Walk::new(n) };
     stmts.iter_mut().for_each(|s| w.statement(s));
-    let mut edits = w.edits.take().unwrap_or_default();
+    Ok(edited(sql, w.edits.take().unwrap_or_default()))
+}
+
+/// The query with another name for a column of the table that a policy is on
+pub fn rename_column(sql: &str, table: &str, from: &str, to: &str, plain: bool) -> PgResult<Option<String>> {
+    struct Same;
+    impl Names for Same {
+        fn relation(&mut self, _: &mut String, _: bool) {}
+        fn function(&mut self, _: &mut String) {}
+    }
+    let mut same = Same;
+    let own = OwnColumn { table: table.into(), from: from.into(), to: to.into(), plain };
+    let mut w = Walk { edits: Some(vec![]), own: Some(own), ..Walk::new(&mut same) };
+    crate::parser::parse(sql)?.iter_mut().for_each(|s| w.statement(s));
+    Ok(edited(sql, w.edits.take().unwrap_or_default()))
+}
+
+fn edited(sql: &str, mut edits: Vec<(usize, Edit)>) -> Option<String> {
     if edits.is_empty() {
-        return Ok(None);
+        return None;
     }
     edits.sort_by_key(|e| std::cmp::Reverse(e.0));
     edits.dedup_by_key(|e| e.0);
@@ -452,7 +491,7 @@ pub fn rewrite(sql: &str, written: bool, n: &mut dyn Names) -> PgResult<Option<S
             Edit::Literal(_) => {}
         }
     }
-    Ok(Some(text.into_iter().collect()))
+    Some(text.into_iter().collect())
 }
 
 /// Finds the names along the search path
@@ -789,6 +828,17 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
         }
         Statement::DropTrigger { table, if_exists, .. } => existing(table, *if_exists)?,
         Statement::RenameTrigger { table, .. } => existing(table, false)?,
+        Statement::Policy(p) => {
+            existing(&mut p.table, matches!(p.cmd, PolicyCmd::Drop { if_exists: true }))?;
+            if let PolicyCmd::Create { using, check, .. } | PolicyCmd::Alter { using, check, .. } = &mut p.cmd {
+                for c in using.iter_mut().chain(check) {
+                    if let Some(new) = rewrite(&format!("SELECT {}", c.sql), true, &mut kept)? {
+                        c.sql = new["SELECT ".len()..].to_string();
+                    }
+                    Walk::new(&mut kept).expr(&mut c.expr);
+                }
+            }
+        }
         Statement::CreateIndex(c) => {
             existing(&mut c.table, false)?;
             c.elems.iter_mut().filter_map(|e| e.expr.as_mut()).chain(&mut c.pred).for_each(|e| Walk::new(&mut kept).expr(e));
@@ -939,7 +989,7 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
         }
         Statement::Prepare { types, .. } => types.iter_mut().for_each(|t| type_name(cat, path, t)),
         Statement::Comment { on, .. } => match on {
-            CommentOn::Table(n) | CommentOn::Column(n, _) | CommentOn::Index(n) | CommentOn::Sequence(n) | CommentOn::View(n) | CommentOn::Constraint(_, n) | CommentOn::Trigger(_, n) => existing(n, false)?,
+            CommentOn::Table(n) | CommentOn::Column(n, _) | CommentOn::Index(n) | CommentOn::Sequence(n) | CommentOn::View(n) | CommentOn::Constraint(_, n) | CommentOn::Trigger(_, n) | CommentOn::Policy(_, n) => existing(n, false)?,
             CommentOn::Function(_, f) => routine(cat, path, f, false)?,
             CommentOn::Type(t) | CommentOn::Domain(t) | CommentOn::DomainConstraint(_, t) => type_name(cat, path, t),
             CommentOn::Schema(_) | CommentOn::Role(_) => {}

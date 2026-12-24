@@ -1267,6 +1267,7 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
                 None => Ok(Datum::Null),
             }
         }
+        BExpr::Secure { expr, .. } => eval(expr, row, ctx, outer),
         BExpr::Domain { expr, checks } => {
             let v = eval(expr, row, ctx, outer)?;
             checks.run(&v, ctx)?;
@@ -1283,6 +1284,14 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
                 }
                 let d = cast_datum(v, from, to, *explicit)?;
                 return Ok(crate::syscat::reg_fill(ctx.catalog, ctx.session, *k, d));
+            }
+            if let (DataType::Array(e), DataType::Array(o)) = (to, from)
+                && let DataType::Reg(k) = **e
+                && !matches!(**o, DataType::Reg(_))
+                && let Datum::Array(a) = cast_datum(v.clone(), from, to, *explicit)?
+            {
+                let items = a.items.iter().map(|d| crate::syscat::reg_fill(ctx.catalog, ctx.session, k, d.clone())).collect();
+                return Ok(Datum::Array(std::sync::Arc::new(crate::types::ArrayVal { items, ..(*a).clone() })));
             }
             cast_datum(v, from, to, *explicit)
         }

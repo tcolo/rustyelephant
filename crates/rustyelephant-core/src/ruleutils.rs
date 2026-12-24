@@ -51,6 +51,15 @@ pub fn deparse_condition(n: &Node, vars: Vec<(String, String)>, flags: u32) -> S
     c.buf
 }
 
+/// An expression over one relation that may have subqueries: columns are
+/// qualified only in these
+pub fn deparse_with_subqueries(n: &Node, vars: Vec<(String, String)>, subs: Vec<DQuery>, flags: u32) -> String {
+    let name = vars.first().map(|v| v.0.clone()).into_iter().collect();
+    let mut c = Ctx { levels: vec![vars], used: vec![name], windows: vec![vec![]], flags, subs: std::rc::Rc::new(subs), ..Default::default() };
+    c.rule_expr(n, false);
+    c.buf
+}
+
 /// get_query_def() of an analyzed view query (viewdef.rs), with
 /// wrapColumn WRAP_COLUMN_DEFAULT (0)
 pub fn deparse_query(q: &DQuery, subs: Vec<DQuery>, pretty_flags: u32, result_names: Option<&[String]>) -> String {

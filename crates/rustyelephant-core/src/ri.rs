@@ -762,6 +762,7 @@ fn set_in_partitions(
     let rows = crate::engine::TxnRows::new(ctx.storage, ctx.txn, cat);
     let ectx = ExecCtx::new(cat, &rows, &[], ctx.info);
     let mut done = Done::default();
+    let target = crate::rewrite::resolve(cat, ctx.info, crate::rewrite::TargetRel::Table(root), crate::rewrite::Command::Update, &mut vec![])?;
     let run = |done: &mut Done| -> PgResult<()> {
         let mut changes = Vec::new();
         for ((i, key, old), &m) in hits.into_iter().zip(of) {
@@ -782,7 +783,7 @@ fn set_in_partitions(
                 }
             }
             let new = leaf.from_root(&new);
-            changes.push(fam.before_update(leaf, key, old, new, None, &ectx)?);
+            changes.push(fam.before_update(leaf, key, old, new, &target, &ectx)?);
         }
         fam.write_updates(&changes, done)?;
         Ok(())
@@ -951,7 +952,7 @@ impl KeySets<'_> {
 /// ri_ReportViolation(): the key only for those who may read it
 fn shown_key(cat: &Catalog, info: &crate::analyze::SessionInfo, t: &Table, cols: &[usize], key: &[Datum]) -> String {
     let names: Vec<String> = cols.iter().map(|&i| t.columns[i].name.clone()).collect();
-    if crate::aclcat::may_see(cat, info, t.oid, &names) { format!(" ({})=({})", names.join(", "), format_row(key)) } else { String::new() }
+    if !crate::policy::active(cat, info, t) && crate::aclcat::may_see(cat, info, t.oid, &names) { format!(" ({})=({})", names.join(", "), format_row(key)) } else { String::new() }
 }
 
 pub fn evaluate(storage: &Storage, txn: &Txn, cat: &Catalog, info: &crate::analyze::SessionInfo, pend: &[Pending]) -> PgResult<()> {

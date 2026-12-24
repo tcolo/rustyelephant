@@ -23,6 +23,8 @@ pub enum Statement {
     DropTrigger { name: String, table: String, if_exists: bool },
     /// ALTER TRIGGER name ON table RENAME TO new
     RenameTrigger { name: String, table: String, to: String },
+    /// CREATE, ALTER or DROP POLICY
+    Policy(Box<PolicyStmt>),
     /// CALL name(args): an Expr::Func
     Call(Box<Expr>),
     CreateTable(CreateTableStmt),
@@ -874,6 +876,8 @@ pub struct CreateViewStmt {
     pub check_option: Option<String>,
     /// security_invoker, as written
     pub invoker: Option<String>,
+    /// security_barrier
+    pub barrier: Option<String>,
     /// stored definitions: DEFAULTS (column expression, ...)
     pub defaults: Vec<(String, Expr)>,
     /// stored definitions: COMMENTS (TABLE 'x', COLUMN "c" 'y')
@@ -906,9 +910,28 @@ pub enum CommentOn {
     Function(RoutineKind, FunctionRef),
     /// TRIGGER name ON table
     Trigger(String, String),
+    /// POLICY name ON table
+    Policy(String, String),
     Type(TypeName),
     Domain(TypeName),
     DomainConstraint(String, TypeName),
+}
+
+/// CreatePolicyStmt, AlterPolicyStmt, and RENAME and DROP
+#[derive(Debug, Clone, PartialEq)]
+pub struct PolicyStmt {
+    pub name: String,
+    pub table: String,
+    pub cmd: PolicyCmd,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PolicyCmd {
+    /// `command`: as polcmd
+    Create { permissive: bool, command: char, roles: Vec<RoleSpec>, using: Option<crate::policy::Clause>, check: Option<crate::policy::Clause> },
+    Alter { roles: Option<Vec<RoleSpec>>, using: Option<crate::policy::Clause>, check: Option<crate::policy::Clause> },
+    Rename { to: String },
+    Drop { if_exists: bool },
 }
 
 /// CreateTrigStmt
@@ -1323,6 +1346,8 @@ pub enum AlterAction {
     OwnerTo { role: RoleSpec },
     /// ENABLE [REPLICA | ALWAYS] / DISABLE TRIGGER; the state, as tgenabled
     EnableTrigger { which: TriggerSet, state: char },
+    /// ENABLE, DISABLE, FORCE and NO FORCE ROW LEVEL SECURITY
+    RowSecurity { what: &'static str, enabled: Option<bool>, forced: Option<bool> },
     /// INHERIT parent (true), NO INHERIT parent
     Inherit { parent: String, loc: Loc, on: bool },
     AttachPartition { table: String, loc: Loc, bound: BoundSpec },

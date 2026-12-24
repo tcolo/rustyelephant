@@ -645,6 +645,13 @@ pub fn copy_to_rows(
     }
     let t = cat.tables.get(name).ok_or_else(|| cat.missing(name))?;
     let cols = attnums(t, &st.columns)?;
+    if crate::policy::enabled(cat, info, None, t, false)? {
+        // (`*` has the generated columns too)
+        let cols: Vec<usize> = if st.columns.is_empty() { (0..t.columns.len()).collect() } else { cols };
+        let q = crate::policy::copy_query(t, &cols);
+        let (names, rows, _) = copy_to_rows(storage, txn, cat, info, &CopyStmt { table: None, query: Some(Box::new(q)), ..st.clone() }, params, ps)?;
+        return Ok((names, rows, Some(cols)));
+    }
     let rows: Vec<Row> = storage.scan(txn, t.oid)?.into_iter().map(|(_, r)| cols.iter().map(|&c| r[c].clone()).collect()).collect();
     let names = cols.iter().map(|&c| t.columns[c].name.clone()).collect();
     Ok((names, rows, Some(cols)))

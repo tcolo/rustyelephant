@@ -291,6 +291,8 @@ pub struct View {
     pub check_option: Option<String>,
     /// security_invoker, as written
     pub invoker: Option<String>,
+    /// security_barrier
+    pub barrier: Option<String>,
     /// ALTER VIEW ... ALTER COLUMN ... SET DEFAULT
     pub defaults: BTreeMap<String, ast::Expr>,
     /// the view as a table, if it has INSTEAD OF triggers
@@ -311,6 +313,10 @@ pub enum CommentTarget {
 impl View {
     /// The role whose privileges count for what its query reads. None: that
     /// of who reads it
+    pub fn is_barrier(&self) -> bool {
+        self.barrier.as_ref().and_then(|v| crate::roles::parse_bool(v)) == Some(true)
+    }
+
     pub fn reads_as(&self, sec: &crate::acl::Security) -> Option<u32> {
         let invoker = self.invoker.as_ref().and_then(|v| crate::roles::parse_bool(v)) == Some(true);
         (!invoker).then(|| sec.owner(crate::acl::CLASS_REL, self.oid))
@@ -404,6 +410,8 @@ pub struct Catalog {
     pub functions: BTreeMap<u32, std::sync::Arc<crate::functions::Function>>,
     /// by the oid of their table or view, in the order of their names
     pub triggers: BTreeMap<u32, std::sync::Arc<Vec<crate::trigger::Trigger>>>,
+    /// by the oid of a table: row-level security
+    pub policies: BTreeMap<u32, std::sync::Arc<crate::policy::RowSecurity>>,
     /// by the oid of a table: the foreign keys (oid of the referencing table,
     /// name) whose triggers on it ALTER TABLE ... DISABLE TRIGGER ALL disabled
     pub keys_off: BTreeMap<u32, Vec<(u32, String)>>,

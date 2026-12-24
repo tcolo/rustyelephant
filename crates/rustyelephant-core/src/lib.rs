@@ -58,6 +58,7 @@ pub mod pgtype;
 pub mod typecmds;
 pub mod plan;
 pub mod plpgsql;
+pub mod policy;
 pub mod predtest;
 pub mod reloptions;
 pub mod rewrite;

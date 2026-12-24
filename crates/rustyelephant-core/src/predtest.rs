@@ -47,7 +47,7 @@ fn implies(clause: &BExpr, pred: &BExpr) -> bool {
 fn classify(e: &BExpr) -> Class<'_> {
     use std::borrow::Cow::{Borrowed, Owned};
     let each = |x: &BExpr, items: Vec<BExpr>, op: CmpOp| items.into_iter().map(|v| Owned(BExpr::Cmp { op, left: Box::new(x.clone()), right: Box::new(v) })).collect::<Vec<_>>();
-    match e {
+    match e.bare() {
         BExpr::And(a, b) => Class::And(vec![Borrowed(a), Borrowed(b)]),
         BExpr::Or(a, b) => Class::Or(vec![Borrowed(a), Borrowed(b)]),
         BExpr::InList { expr, list, negated } if list.len() <= MAX_ARRAY => {
@@ -67,6 +67,7 @@ fn classify(e: &BExpr) -> Class<'_> {
 
 /// predicate_implied_by_simple_clause()
 fn simple(clause: &BExpr, pred: &BExpr) -> bool {
+    let (clause, pred) = (clause.bare(), pred.bare());
     if clause == pred {
         return true;
     }
@@ -90,7 +91,7 @@ fn core(e: &BExpr) -> &BExpr {
 /// clause_is_strict_for(): is the clause NULL (or, `allow_false`, not true)
 /// if the expression is NULL?
 pub(crate) fn strict_for(clause: &BExpr, sub: &BExpr, allow_false: bool) -> bool {
-    let (clause, sub) = (core(clause), core(sub));
+    let (clause, sub) = (core(clause.bare()), core(sub));
     if clause == sub {
         return true;
     }
