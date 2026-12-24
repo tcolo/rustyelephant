@@ -157,6 +157,9 @@ fn is_simple_node(node: &Node, parent: &Node, flags: u32) -> bool {
         | Node::NullIfExpr { .. }
         | Node::FuncExpr { .. }
         | Node::SubLink { .. }
+        | Node::Aggref { .. }
+        | Node::GroupingFunc { .. }
+        | Node::WindowFunc { .. }
         | Node::CaseExpr { .. } => true,
         Node::RelabelType { arg, .. } | Node::CoerceViaIO { arg, .. } | Node::CoerceToDomain { arg, .. } | Node::ArrayCoerceExpr { arg, .. } => is_simple_node(arg, node, flags),
         Node::OpExpr { .. } | Node::NullTest { .. } | Node::BooleanTest { .. } | Node::DistinctExpr { .. } => {
@@ -419,6 +422,11 @@ impl Ctx {
                 }
             }
             // get_agg_expr()
+            Node::GroupingFunc { args, .. } => {
+                self.buf.push_str("GROUPING(");
+                self.rule_list(args, true);
+                self.buf.push(')');
+            }
             Node::Aggref { name, args, distinct, order, filter, .. } => {
                 self.buf.push_str(name);
                 self.buf.push('(');
@@ -943,9 +951,14 @@ impl Ctx {
                     *alias = a.unwrap_or_default();
                 }
                 DFrom::Func { alias, .. } => each(alias, None),
-                DFrom::Join { left, right, .. } => {
+                DFrom::Join { left, right, alias, .. } => {
                     walk(left, each);
                     walk(right, each);
+                    if let Some((name, _)) = alias {
+                        let mut a = Some(name.clone());
+                        each(&mut a, None);
+                        *name = a.expect("a name");
+                    }
                 }
             }
         }
@@ -1045,8 +1058,17 @@ impl Ctx {
             self.context_keyword(" WHERE ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
             self.rule_expr(w, false);
         }
-        if !q.group.is_empty() {
+        if !q.group.is_empty() || !q.group_sets.is_empty() {
             self.context_keyword(" GROUP BY ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
+            if q.group_distinct {
+                self.buf.push_str("DISTINCT ");
+            }
+            for (i, g) in q.group_sets.iter().enumerate() {
+                if i > 0 {
+                    self.buf.push_str(", ");
+                }
+                self.groupingset(g, &q.targets, true);
+            }
             for (i, g) in q.group.iter().enumerate() {
                 if i > 0 {
                     self.buf.push_str(", ");
@@ -1136,6 +1158,41 @@ impl Ctx {
     }
 
     /// get_rule_sortgroupclause()
+    /// get_rule_groupingset()
+    fn groupingset(&mut self, g: &crate::grouping::Set<Node>, targets: &[(Node, String)], omit_parens: bool) {
+        use crate::grouping::Set;
+        let (list, omit) = match g {
+            Set::Empty => return self.buf.push_str("()"),
+            Set::Simple(v) => {
+                let parens = !omit_parens || v.len() != 1;
+                self.buf.push_str(if parens { "(" } else { "" });
+                for (i, e) in v.iter().enumerate() {
+                    self.buf.push_str(if i > 0 { ", " } else { "" });
+                    self.sortgroupclause(e, targets, false);
+                }
+                self.buf.push_str(if parens { ")" } else { "" });
+                return;
+            }
+            Set::Rollup(v) => {
+                self.buf.push_str("ROLLUP(");
+                (v, true)
+            }
+            Set::Cube(v) => {
+                self.buf.push_str("CUBE(");
+                (v, true)
+            }
+            Set::Sets(v) => {
+                self.buf.push_str("GROUPING SETS (");
+                (v, false)
+            }
+        };
+        for (i, s) in list.iter().enumerate() {
+            self.buf.push_str(if i > 0 { ", " } else { "" });
+            self.groupingset(s, targets, omit);
+        }
+        self.buf.push(')');
+    }
+
     fn sortgroupclause(&mut self, e: &Node, targets: &[(Node, String)], force_colno: bool) {
         if force_colno {
             let n = targets.iter().position(|t| &t.0 == e).map(|i| i + 1).unwrap_or(0);
@@ -1323,10 +1380,10 @@ impl Ctx {
                 }
                 self.column_alias_list(col_aliases);
             }
-            DFrom::Join { kind, left, right, quals, using } => {
+            DFrom::Join { kind, left, right, quals, using, alias, using_alias } => {
                 use crate::ast::JoinKind as J;
-                let need_paren_on_right = self.pretty_paren() && matches!(**right, DFrom::Join { .. });
-                if !self.pretty_paren() {
+                let need_paren_on_right = self.pretty_paren() && matches!(**right, DFrom::Join { alias: None, .. });
+                if !self.pretty_paren() || alias.is_some() {
                     self.buf.push('(');
                 }
                 self.from_item(left);
@@ -1348,6 +1405,9 @@ impl Ctx {
                 if !using.is_empty() {
                     let v: Vec<String> = using.iter().map(|u| quote_identifier(u)).collect();
                     self.buf.push_str(&format!(" USING ({})", v.join(", ")));
+                    if let Some(u) = using_alias {
+                        self.buf.push_str(&format!(" AS {}", quote_identifier(u)));
+                    }
                 } else if let Some(qu) = quals {
                     self.buf.push_str(" ON ");
                     if !self.pretty_paren() {
@@ -1360,8 +1420,15 @@ impl Ctx {
                 } else if !matches!(kind, J::Inner | J::Cross) {
                     self.buf.push_str(" ON TRUE");
                 }
-                if !self.pretty_paren() {
+                if !self.pretty_paren() || alias.is_some() {
                     self.buf.push(')');
+                }
+                if let Some((name, cols)) = alias {
+                    self.buf.push_str(&format!(" {}", quote_identifier(name)));
+                    if !cols.is_empty() {
+                        let v: Vec<String> = cols.iter().map(|c| quote_identifier(c)).collect();
+                        self.buf.push_str(&format!("({})", v.join(", ")));
+                    }
                 }
             }
         }

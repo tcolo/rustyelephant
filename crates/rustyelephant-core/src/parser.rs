@@ -4277,10 +4277,11 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("group") {
             self.expect_kw("by")?;
-            s.group_by.push(self.expr()?);
-            while self.eat(&Token::Comma) {
-                s.group_by.push(self.expr()?);
+            s.group_distinct = self.eat_kw("distinct");
+            if !s.group_distinct {
+                self.eat_kw("all");
             }
+            s.group_by = self.group_by_list()?;
         }
         if self.eat_kw("having") {
             s.having = Some(self.expr()?);
@@ -4917,7 +4918,7 @@ impl<'a> Parser<'a> {
                 if self.is_kw("on") || self.is_kw("using") {
                     return Err(self.syntax_error());
                 }
-                left = FromItem::Join { kind, left: Box::new(left), right: Box::new(right), on: None, using: vec![], natural: true };
+                left = FromItem::Join { kind, left: Box::new(left), right: Box::new(right), on: None, using: vec![], natural: true, alias: None, using_alias: None };
                 self.deeper(JOIN_LEVELS)?;
                 continue;
             } else if self.eat_kw("join") {
@@ -4941,29 +4942,74 @@ impl<'a> Parser<'a> {
                 break;
             };
             let right = self.from_primary()?;
-            let (mut on, mut using) = (None, Vec::new());
+            let (mut on, mut using, mut using_alias) = (None, Vec::new(), None);
             if kind != JoinKind::Cross {
                 if self.eat_kw("on") {
                     on = Some(self.expr()?);
                 } else if self.eat_kw("using") {
                     using = self.paren_ident_list()?;
+                    // opt_alias_clause_for_join_using
+                    if self.eat_kw("as") {
+                        using_alias = Some(self.ident()?);
+                    }
                 } else {
                     return Err(self.syntax_error());
                 }
             }
-            left = FromItem::Join { kind, left: Box::new(left), right: Box::new(right), on, using, natural: false };
+            left = FromItem::Join { kind, left: Box::new(left), right: Box::new(right), on, using, natural: false, alias: None, using_alias };
             self.deeper(JOIN_LEVELS)?;
         }
         Ok(left)
     }
 
+    /// group_by_list
+    fn group_by_list(&mut self) -> PgResult<Vec<Expr>> {
+        let mut items = Vec::new();
+        loop {
+            let at = self.loc();
+            let set = |name: &str, args| Expr::Func { name: name.into(), args, star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc: at };
+            if self.peek() == &Token::LParen && self.peek_at(1) == &Token::RParen {
+                self.next();
+                self.next();
+                items.push(set(crate::grouping::EMPTY, vec![]));
+            } else if (self.is_kw("rollup") || self.is_kw("cube")) && self.peek_at(1) == &Token::LParen {
+                let name = if self.is_kw("cube") { crate::grouping::CUBE } else { crate::grouping::ROLLUP };
+                self.next();
+                self.next();
+                let mut args = vec![self.expr()?];
+                while self.eat(&Token::Comma) {
+                    args.push(self.expr()?);
+                }
+                self.expect(&Token::RParen)?;
+                items.push(set(name, args));
+            } else if self.is_kw("grouping") && self.is_kw_at(1, "sets") {
+                self.next();
+                self.next();
+                self.expect(&Token::LParen)?;
+                let args = self.nested(Self::group_by_list)?;
+                self.expect(&Token::RParen)?;
+                items.push(set(crate::grouping::SETS, args));
+            } else {
+                items.push(self.expr()?);
+            }
+            if !self.eat(&Token::Comma) {
+                return Ok(items);
+            }
+        }
+    }
+
     /// joined_table ')'
     fn joined_table(&mut self) -> PgResult<FromItem> {
-        let j = self.from_item()?;
-        if !matches!(j, FromItem::Join { .. }) {
+        let mut j = self.from_item()?;
+        if !matches!(j, FromItem::Join { alias: None, .. }) {
             return Err(self.syntax_error());
         }
         self.expect(&Token::RParen)?;
+        if let FromItem::Join { alias, .. } = &mut j
+            && let Some(name) = self.opt_alias()?
+        {
+            *alias = Some((name, self.opt_col_aliases()?));
+        }
         Ok(j)
     }
 
@@ -5634,6 +5680,16 @@ impl<'a> Parser<'a> {
                 self.expect(&Token::RParen)?;
                 Ok(sys_func("normalize", args, at))
             }
+            "grouping" if self.peek_at(1) == &Token::LParen => {
+                self.next();
+                self.next();
+                let mut args = vec![self.expr()?];
+                while self.eat(&Token::Comma) {
+                    args.push(self.expr()?);
+                }
+                self.expect(&Token::RParen)?;
+                Ok(Expr::Func { name: crate::grouping::GROUPING.into(), args, star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc: at })
+            }
             "extract" if self.peek_at(1) == &Token::LParen => {
                 self.next();
                 self.next();
@@ -5970,6 +6026,7 @@ fn empty_select() -> SelectStmt {
         from: vec![],
         where_clause: None,
         group_by: vec![],
+        group_distinct: false,
         having: None,
         order_by: vec![],
         limit: None,

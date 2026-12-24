@@ -206,6 +206,10 @@ impl Registry {
     /// `n` became `e`. Of the nodes inside `n`, aggregates and window
     /// functions became columns, and others constants: `became` has them.
     pub fn record(&mut self, e: &BExpr, n: Node, became: &[(Node, Node)]) {
+        // (it says nothing about itself)
+        if matches!(&n, Node::Bound { expr, .. } if expr == e) {
+            return;
+        }
         if matches!(e, BExpr::Column(_) | BExpr::OuterColumn { .. } | BExpr::WindowRef(_) | BExpr::SubValue(_) | BExpr::Param(_)) {
             return;
         }
@@ -265,6 +269,8 @@ enum Prop {
     /// keys, each with its sort options
     Keys(Vec<(Node, String)>),
     Window { name: String, partition: Vec<(Node, String)>, order: Vec<(Node, String)>, frame: Vec<Frag> },
+    /// the keys of each grouping set
+    Sets(Vec<(&'static str, Vec<Node>)>),
     Text(String),
     List(Vec<String>),
     /// the partitions that a statement changes
@@ -610,6 +616,7 @@ impl Explainer<'_> {
         // built by the binder or the optimizer itself
         let mut sub = |x: &BExpr| self.expr(x, cols, env);
         match e {
+            BExpr::Grouping { args, .. } => Node::GroupingFunc { args: args.iter().map(&mut sub).collect(), set: None, masks: vec![] },
             BExpr::Not(a) => Node::BoolExpr { op: BoolOp::Not, args: vec![sub(a)] },
             BExpr::IsNull { expr, negated } => Node::NullTest { arg: Box::new(sub(expr)), is_null: !negated, flat: true },
             BExpr::IsBool { expr, value, negated } => {
@@ -882,7 +889,7 @@ impl Explainer<'_> {
                 exprs.push(qual);
                 below.push(input);
             }
-            Plan::Agg { input, group_keys, aggs } => {
+            Plan::Agg { input, group_keys, aggs, .. } => {
                 exprs.extend(aggs.iter().flat_map(|a| a.args.iter().chain(&a.filter)).chain(group_keys));
                 below.push(input);
             }
@@ -1507,9 +1514,10 @@ impl Explainer<'_> {
                 ex.children = vec![l, inner.ex];
                 shown(ex, out)
             }
-            Plan::Agg { input, group_keys, aggs } => {
+            Plan::Agg { input, group_keys, sets, aggs } => {
                 let (mut c, cols) = self.child(input, env);
-                let (sort, _) = crate::exec::presorted_aggregates(group_keys, aggs);
+                let group_keys = if sets.is_empty() { &group_keys[..] } else { &group_keys[..group_keys.len() - 1] };
+                let sort = if sets.is_empty() { crate::exec::presorted_aggregates(group_keys, aggs).0 } else { vec![] };
                 let own = c.output.clone();
                 let mut ex = Ex::new("Aggregate", p);
                 let keys: Vec<Node> = group_keys.iter().map(|k| self.expr(k, &own, env)).collect();
@@ -1524,11 +1532,27 @@ impl Explainer<'_> {
                     (false, true) => ("HashAggregate".into(), Some("Hashed")),
                     (false, false) => ("GroupAggregate".into(), Some("Sorted")),
                 };
-                if !keys.is_empty() {
+                // show_grouping_sets(): those that are hashed, and the empty ones
+                if !sets.is_empty() {
+                    let empty = sets.iter().filter(|s| s.is_empty()).count();
+                    (ex.pname, ex.strategy) = match empty {
+                        0 => ("HashAggregate".into(), Some("Hashed")),
+                        n if n == sets.len() => ("Aggregate".into(), Some("Plain")),
+                        _ => ("MixedAggregate".into(), Some("Mixed")),
+                    };
+                    let mut full: Vec<&Vec<usize>> = sets.iter().filter(|s| !s.is_empty()).collect();
+                    full.sort_by_key(|s| std::cmp::Reverse(s.len()));
+                    let mut list: Vec<(&'static str, Vec<Node>)> = full.into_iter().map(|s| ("Hash Key", s.iter().map(|&i| keys[i].clone()).collect())).collect();
+                    list.extend((0..empty).map(|_| ("Group Key", vec![])));
+                    ex.props.push(("Grouping Sets", Prop::Sets(list)));
+                } else if !keys.is_empty() {
                     let ks = keys.iter().cloned().map(|k| (if sort.is_empty() { k } else { below(k) }, String::new())).collect();
                     ex.props.push(("Group Key", Prop::Keys(ks)));
                 }
                 let mut out: Vec<Node> = keys.into_iter().map(below).collect();
+                if !sets.is_empty() {
+                    out.push(Node::Raw("?".into(), DataType::Int4));
+                }
                 for a in aggs {
                     out.push(self.aggregate(a, &cols, env));
                 }
@@ -1658,6 +1682,10 @@ impl Explainer<'_> {
         let found = reg.aggs.iter().find(|(x, _)| x == a).or_else(|| {
             reg.aggs.iter().find(|(x, _)| same(x) && x.args.iter().zip(&a.args).chain(x.filter.iter().zip(&a.filter)).all(|(p, q)| shape(p).expr == shape(q).expr))
         });
+        // (a column that depends on the GROUP BY keys)
+        if found.is_none() && let [x @ BExpr::Column(_)] = &a.args[..] {
+            return self.expr(x, cols, env);
+        }
         let Some((_, Node::Aggref { aggfnoid, name, order, distinct, declared, ret, args, .. })) = found else { return Node::Raw("?".into(), a.result_type.clone()) };
         // the arguments as the call has them, without the casts to the
         // transition function's types
@@ -1910,6 +1938,14 @@ impl Writer {
         self.property(label, value, "", true);
     }
 
+    /// ExplainPropertyListNested()
+    fn nested_list(&mut self, items: &[String]) {
+        self.item();
+        let v: Vec<String> = items.iter().map(|i| json_string(i)).collect();
+        let open = if self.format == Format::Yaml { "- [" } else { "[" };
+        self.buf.push_str(&format!("{open}{}]", v.join(", ")));
+    }
+
     fn list(&mut self, label: &str, items: &[String]) {
         match self.format {
             Format::Text => self.text(label, &items.join(", ")),
@@ -2132,6 +2168,26 @@ impl Printer<'_> {
                 Prop::Keys(ks) => {
                     let ks = self.keys(ks);
                     self.w.list(label, &ks);
+                }
+                // show_grouping_sets()
+                Prop::Sets(sets) => {
+                    self.w.open("Grouping Sets", Some("Grouping Sets"), false);
+                    for run in sets.chunk_by(|a, b| a.0 == b.0) {
+                        self.w.open("Grouping Set", None, true);
+                        let all = if run[0].0 == "Hash Key" { "Hash Keys" } else { "Group Keys" };
+                        self.w.open(all, Some(all), false);
+                        for (what, keys) in run {
+                            let keys: Vec<String> = keys.iter().map(|k| self.expr(k, upper)).collect();
+                            match self.o.format {
+                                Format::Text if keys.is_empty() => self.w.text(what, "()"),
+                                Format::Json | Format::Yaml => self.w.nested_list(&keys),
+                                _ => self.w.list(what, &keys),
+                            }
+                        }
+                        self.w.close(all, false);
+                        self.w.close("Grouping Set", true);
+                    }
+                    self.w.close("Grouping Sets", false);
                 }
                 Prop::Text(s) => self.w.text(label, s),
                 Prop::List(l) => self.w.list(label, l),

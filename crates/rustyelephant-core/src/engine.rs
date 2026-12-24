@@ -6241,6 +6241,19 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                     notices.push(("NOTICE", cascade_notice(&deps.iter().map(|(c, f)| format!("constraint {f} on table {}", names::shown(c))).collect::<Vec<_>>())));
                     cascade_drops.extend(deps);
                 }
+                if t.unique[k].primary {
+                    let what = format!("constraint {name} on table {}", names::shown(&t.name));
+                    let views = crate::views::keyed_views(cat, info, old.oid, &what);
+                    if !views.is_empty() {
+                        if !*cascade {
+                            return Err(crate::views::dependency_error(&what, "drop", &views));
+                        }
+                        notices.push(("NOTICE", cascade_notice(&views.iter().map(|v| format!("view {}", names::shown(&v.0))).collect::<Vec<_>>())));
+                        for v in &views {
+                            crate::views::drop_row(storage, txn, cat, &v.0)?;
+                        }
+                    }
+                }
                 let u = t.unique.remove(k);
                 if u.primary {
                     // rows move to a hidden row-id key

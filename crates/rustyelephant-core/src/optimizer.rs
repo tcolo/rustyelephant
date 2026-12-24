@@ -115,7 +115,8 @@ pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
             }
         }
         Plan::OneTimeFilter { input, qual } => Plan::OneTimeFilter { input: bx(*input, cat, s), qual: expr(qual, cat, s) },
-        Plan::Agg { input, group_keys, aggs } => Plan::Agg {
+        Plan::Agg { input, group_keys, sets, aggs } => Plan::Agg {
+            sets,
             input: bx(*input, cat, s),
             group_keys: group_keys.into_iter().map(|e| expr(e, cat, s)).collect(),
             aggs: aggs
@@ -674,8 +675,9 @@ fn push_into(p: Plan, quals: Vec<BExpr>) -> (Plan, Vec<BExpr>) {
 /// GROUP BY columns alone choose groups, and can choose their rows instead
 fn push_rows(input: Plan, quals: Vec<BExpr>) -> Plan {
     match input {
-        Plan::Agg { input, group_keys, aggs } => {
-            let on_keys = |c: &BExpr| c.columns_used().is_some_and(|v| !v.is_empty() && v.iter().all(|&i| i < group_keys.len() && !has_volatile(&group_keys[i]) && !has_sublink(&group_keys[i])));
+        Plan::Agg { input, group_keys, sets, aggs } => {
+            // (a grouping set has rows where a key is NULL)
+            let on_keys = |c: &BExpr| sets.is_empty() && c.columns_used().is_some_and(|v| !v.is_empty() && v.iter().all(|&i| i < group_keys.len() && !has_volatile(&group_keys[i]) && !has_sublink(&group_keys[i])));
             let (down, stay): (Vec<BExpr>, Vec<BExpr>) = quals.into_iter().partition(on_keys);
             let down = down
                 .into_iter()
@@ -686,7 +688,7 @@ fn push_rows(input: Plan, quals: Vec<BExpr>) -> Plan {
                     })
                 })
                 .collect();
-            filter(Plan::Agg { input: Box::new(filter(*input, down)), group_keys, aggs }, stay)
+            filter(Plan::Agg { input: Box::new(filter(*input, down)), group_keys, sets, aggs }, stay)
         }
         Plan::Filter { input, qual } if matches!(*input, Plan::Agg { .. }) => {
             let input = push_rows(*input, quals);

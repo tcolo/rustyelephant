@@ -82,6 +82,10 @@ pub trait ParseState {
     /// below the aggregation, where aggregates cannot nest
     fn begin_aggregate(&mut self) -> PgResult<()>;
     fn end_aggregate(&mut self);
+    /// GROUPING(): its arguments have to be expressions of GROUP BY
+    fn grouping(&mut self, _args: &[Expr], loc: Option<usize>) -> PgResult<Node> {
+        Err(crate::analyze::errpos(PgError::new(code::GROUPING_ERROR, "grouping operations are not allowed in DEFAULT expressions"), loc))
+    }
     /// transformWindowFuncCall()'s ParseExprKind check
     fn begin_window(&mut self) -> PgResult<()> {
         pg_err!("42P20", "window functions are not allowed in DEFAULT expressions")
@@ -151,6 +155,9 @@ struct CheckState<'c> {
 }
 
 impl ParseState for CheckState<'_> {
+    fn grouping(&mut self, _args: &[Expr], loc: Option<usize>) -> PgResult<Node> {
+        Err(crate::analyze::errpos(PgError::new(code::GROUPING_ERROR, "grouping operations are not allowed in check constraints"), loc))
+    }
     fn place_srf(&mut self, _e: &Expr, _loc: Option<usize>) -> PgResult<()> {
         pg_err!(code::FEATURE_NOT_SUPPORTED, "set-returning functions are not allowed in check constraints")
     }
@@ -547,6 +554,14 @@ impl Transformer<'_> {
                     // RETURNING list of MERGE has
                     let col = Expr::ColumnRef(vec![crate::analyze::MERGE.into(), name.clone()], *loc);
                     return self.transform_expr(&col).map_err(|_| crate::analyze::errpos(PgError::new(code::SYNTAX_ERROR, "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command"), loc.get()));
+                }
+                if name == crate::grouping::GROUPING {
+                    // transformGroupingFunc()
+                    if args.len() > 31 {
+                        return Err(crate::analyze::errpos(PgError::new("54023", "GROUPING must have fewer than 32 arguments"), loc.get()));
+                    }
+                    let level = self.ps.aggregate_level(&args.iter().collect::<Vec<_>>());
+                    return if level > 0 { self.ps.outer_aggregate(level, e) } else { self.ps.grouping(args, loc.get()) };
                 }
                 let base = name.strip_prefix("pg_catalog.").unwrap_or(name);
                 if crate::analyze::is_aggregate(base) {

@@ -156,6 +156,11 @@ fn views_subqueries_and_limits() {
         // NULLs in an array key are equal, as they are to =
         "SELECT count(*) FROM t0 x, t1 y, t2 z WHERE ARRAY[x.a] = ARRAY[y.a] AND ARRAY[y.a] = ARRAY[z.a]",
         "SELECT count(*) FROM t0 x, t1 y, t2 z WHERE x.a::float8 = y.d::float8 AND y.d = z.d",
+        // grouping sets: an empty one has a row even if the join has none
+        "SELECT count(*) FROM t0 x, t1 y, t2 z WHERE x.a = y.a AND y.b = z.b GROUP BY GROUPING SETS ((), ())",
+        "SELECT count(*) FROM t0 x, t1 y, t2 z WHERE x.a = y.a AND y.b = z.b AND x.a > 100 GROUP BY ROLLUP (x.a)",
+        "SELECT x.a, z.c, GROUPING(x.a, z.c), count(*), sum(y.b) FROM t0 x, t1 y, t2 z WHERE x.a = y.a AND y.b = z.b GROUP BY CUBE (x.a, z.c)",
+        "SELECT j.a, count(*) FROM (t0 x JOIN t1 y USING (a) JOIN t2 z USING (a)) AS j (a) GROUP BY ROLLUP (j.a) HAVING count(*) > 2",
         // rows compared with subqueries, whose joins they are
         "SELECT count(*) FROM t3 WHERE (a, b) IN (SELECT x.a, z.b FROM t0 x, t1 y, t2 z WHERE x.a = y.a AND y.b = z.b)",
         "SELECT count(*) FROM t3 WHERE a < ALL (SELECT x.a FROM t0 x, t1 y, t2 z WHERE x.a = y.a AND y.b = z.b AND x.a > 3)",
