@@ -513,6 +513,7 @@ Rows stream through the plan: each node passes its rows on one at a time, and th
 
 The planner compares what the possible plans would cost, with PostgreSQL's formulas and the statistics of the tables, and runs the cheapest one:
 - **Scans:** a table is read from start to end, through an index in the index's order, or by a bitmap scan (the rows an index finds, in the table's order). An index can serve equality on its leading columns, then a range or an `IN` list (or `a = 1 OR a = 2`) on the next one. A small table is simply read.
+- **Index-only scans:** if an index has every column that a query reads, the table is not looked at. PostgreSQL has to check the table for rows that may be too new to see, until VACUUM has marked its pages; here the entries of an index have versions of their own, so that is never needed. EXPLAIN's costs still follow PostgreSQL's, which count those pages, and `VACUUM` sets `relallvisible`. For types where equal values can look different (`numeric` 1.0 and 1.00, `float8` 0 and -0, `char(n)`, intervals and others) the rows are read in the table all the same, which `EXPLAIN ANALYZE` counts as Heap Fetches. The entries of an expression index only serve the plain columns in it.
 - **Join order:** all orders of up to 8 relations are tried, as with PostgreSQL's `join_collapse_limit`; larger FROM lists are joined in groups. Outer joins move only where that keeps the result the same.
 - **Join methods:** nested loops (reading the inner side again, from memory, or by an index lookup for each outer row), hash joins, and **merge joins** of two inputs that are sorted, or that an index gives in order. All work for inner, left, right and full joins, but for index lookups, which cannot do right and full joins.
 - **ORDER BY** needs no sort if an index gives the rows in that order, forwards or backwards. With `LIMIT`, only the first rows are read.
@@ -521,7 +522,7 @@ The planner compares what the possible plans would cost, with PostgreSQL's formu
 - **Correlated subqueries** can use indexes on the outer row's values. `EXISTS` and `NOT EXISTS` on an equality with the outer row run once as a **hash table**, as do `IN` and `NOT IN` over a subquery that does not depend on the outer row.
 - **Conditions** are simplified (`NOT (a = 1)` is `a <> 1`, constant expressions are computed once) and cheap ones run first. Those that do not depend on a row are checked once, before the scan starts, and one that is never true skips its scan.
 
-The settings `enable_seqscan`, `enable_indexscan`, `enable_bitmapscan`, `enable_nestloop`, `enable_hashjoin`, `enable_mergejoin`, `enable_material` and `enable_sort` work as in PostgreSQL: what is off is used only if there is no other way. EXPLAIN then says `Disabled: true`.
+The settings `enable_seqscan`, `enable_indexscan`, `enable_indexonlyscan`, `enable_bitmapscan`, `enable_nestloop`, `enable_hashjoin`, `enable_mergejoin`, `enable_material` and `enable_sort` work as in PostgreSQL: what is off is used only if there is no other way. EXPLAIN then says `Disabled: true`.
 
 UPDATE and DELETE choose between an index and the whole table in the same way. The full WHERE condition is always rechecked, so an index plan can only narrow a scan, never change its result.
 
@@ -538,6 +539,8 @@ Run times in milliseconds before and after plans were chosen by cost (`f` and `g
 | `ORDER BY v LIMIT 5`, with an index on `v` | 105 | 0.5 |
 | three quarters of `f`, by an indexed column | 196 | 92 |
 | one row by its primary key | 0.6 | 0.7 |
+
+With index-only scans, counting the rows of `f` for 100 rows of `d1`, by an index on the column that joins them, went from 132 ms to 5.9 ms, and counting all rows of `f` from 95 ms to 64 ms.
 
 A join of `d2`, `d1` and `f`, written so that the first two have no condition between them, was stopped after 30 seconds before, and takes about 0.2 seconds now.
 
@@ -556,7 +559,7 @@ EXPLAIN shows the plan that runs, in PostgreSQL's words, with conditions, sort a
 - **Options:** ANALYZE (actual times, rows and loops of each node, rows removed by filters), VERBOSE, TIMING, SUMMARY and FORMAT (text, JSON, XML, YAML). BUFFERS, WAL and SETTINGS are checked as in PostgreSQL but print nothing.
 - **Costs:** the estimated costs, rows and widths are computed with PostgreSQL's formulas from the statistics of the tables (`COSTS OFF` leaves them out). For a plan of the same shape over the same data they are PostgreSQL's numbers. The cost settings (`seq_page_cost`, `random_page_cost`, `cpu_tuple_cost`, `cpu_index_tuple_cost`, `cpu_operator_cost`, `effective_cache_size`, `work_mem`, `hash_mem_multiplier`) change them.
 - **Statements:** SELECT, INSERT, UPDATE, DELETE, EXECUTE, DECLARE CURSOR and CREATE TABLE AS; with ANALYZE only queries, since the scans of INSERT, UPDATE and DELETE are not measured yet.
-- **Differences from PostgreSQL's plans:** there are no index-only scans, incremental sorts, Memoize nodes, parallel plans, combinations of several indexes (BitmapAnd, BitmapOr) or semi-joins (`IN` and `EXISTS` are hashed subplans). GROUP BY always hashes or sorts, and does not use the order of an index. The rows of a table with a primary key are stored in its order, so the correlation of a column, and with it the cost of an index scan, can differ from PostgreSQL's, whose rows are in the order they were inserted.
+- **Differences from PostgreSQL's plans:** there are no incremental sorts, Memoize nodes, parallel plans, combinations of several indexes (BitmapAnd, BitmapOr) or semi-joins (`IN` and `EXISTS` are hashed subplans). GROUP BY always hashes or sorts, and does not use the order of an index. The rows of a table with a primary key are stored in its order, so the correlation of a column, and with it the cost of an index scan, can differ from PostgreSQL's, whose rows are in the order they were inserted.
 
 ## Statistics
 
@@ -669,6 +672,7 @@ python3 tests/driver/function_check.py 5433 5440   # functions: extended protoco
 python3 tests/driver/plpgsql_check.py 5433 5440   # PL/pgSQL: notices and error fields, sessions with exception blocks, cancelling loops
 python3 tests/driver/modifying_with_check.py 5433 5440   # INSERT, UPDATE and DELETE in WITH: extended protocol, and a queue emptied by six sessions
 python3 tests/driver/read_committed_check.py 5433 5440   # READ COMMITTED blocks under concurrency, stress runs included
+python3 tests/driver/index_only_check.py 5433 5440 # index-only scans under changes and old snapshots
 python3 tests/driver/join_check.py 5433 5440      # random joins under different planner settings
 python3 tests/driver/index_check.py 5433 5440     # expression and partial indexes under concurrency
 python3 tests/driver/upsert_check.py 5433 5440    # ON CONFLICT under concurrency, and a stress run
@@ -786,7 +790,7 @@ The server's allocator does the counting (`memory.rs`, over [mimalloc](https://g
 ## Known gaps (next milestones)
 
 - **Storage:** see the OrioleDB gaps above. Data files use rustyelephant's own format, not PostgreSQL's heap.
-- **Planner:** there are no index-only scans, incremental sorts, Memoize nodes, semi-joins or parallel plans, and GROUP BY does not use the order of an index. The lookups of a nested loop in an index are by equality only, not by `<` or `>`. Joins that change nothing are not removed. A subquery with its own ORDER BY, LIMIT or GROUP BY is planned on its own, and its order is not known outside. PostgreSQL's catalog relations have no statistics or indexes here. The size of an index is computed, not measured; the estimates do not know stable functions such as `now()`, extended statistics or the COST and ROWS of user functions. EXPLAIN ANALYZE does not run INSERT, UPDATE or DELETE.
+- **Planner:** there are no incremental sorts, Memoize nodes, semi-joins or parallel plans, and GROUP BY does not use the order of an index. The lookups of a nested loop in an index are by equality only, not by `<` or `>`. Joins that change nothing are not removed, and `min()` and `max()` read all rows instead of the first one of an index. The inner side of a merge join is read to its end. A subquery with its own ORDER BY, LIMIT or GROUP BY is planned on its own, and its order is not known outside. PostgreSQL's catalog relations have no statistics or indexes here. The size of an index is computed, not measured; the estimates do not know stable functions such as `now()`, extended statistics or the COST and ROWS of user functions. EXPLAIN ANALYZE does not run INSERT, UPDATE or DELETE.
 - **Indexes:** btree only. Not yet: INCLUDE, concurrent builds, REINDEX.
 - **Isolation:** SERIALIZABLE behaves like REPEATABLE READ (no SSI).
 - **Not implemented yet:**

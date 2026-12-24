@@ -60,6 +60,8 @@ pub struct TableStats {
     pub tuples: f32,
     /// relpages
     pub pages: i32,
+    /// relallvisible: how many of them VACUUM has seen
+    pub visible: i32,
     /// read when they are needed
     bytes: Arc<Vec<u8>>,
     columns: OnceLock<Vec<ColumnStats>>,
@@ -94,13 +96,14 @@ impl TableStats {
     /// From its rows of the catalog, in their order
     pub fn load(rows: &[Row]) -> Option<TableStats> {
         let Datum::Text(sizes) = rows.first()?.get(2)? else { return None };
-        let (tuples, pages) = sizes.split_once(' ')?;
+        let mut sizes = sizes.split(' ');
+        let (tuples, pages, visible) = (sizes.next()?, sizes.next()?, sizes.next().unwrap_or("0"));
         let mut bytes = Vec::new();
         for r in rows {
             let Datum::Bytea(b) = r.get(4)? else { return None };
             bytes.extend_from_slice(b);
         }
-        Some(TableStats { tuples: tuples.parse().ok()?, pages: pages.parse().ok()?, bytes: bytes.into(), columns: OnceLock::new() })
+        Some(TableStats { tuples: tuples.parse().ok()?, pages: pages.parse().ok()?, visible: visible.parse().ok()?, bytes: bytes.into(), columns: OnceLock::new() })
     }
 }
 
@@ -134,13 +137,13 @@ fn key(rel: u32, piece: usize) -> Vec<Datum> {
     vec![Datum::Text(format!("\u{1}stats {rel} {piece:05}"))]
 }
 
-fn store(storage: &Storage, txn: &Txn, rel: u32, tuples: f32, pages: i32, bytes: Arc<Vec<u8>>) -> PgResult<()> {
+fn store(storage: &Storage, txn: &Txn, rel: u32, tuples: f32, pages: i32, visible: i32, bytes: Arc<Vec<u8>>) -> PgResult<()> {
     remove(storage, txn, rel)?;
     let none: &[u8] = &[];
     let pieces = if bytes.is_empty() { vec![none] } else { bytes.chunks(PIECE).collect() };
     for (i, p) in pieces.into_iter().enumerate() {
         let k = key(rel, i);
-        let sizes = if i == 0 { format!("{tuples} {pages}") } else { String::new() };
+        let sizes = if i == 0 { format!("{tuples} {pages} {visible}") } else { String::new() };
         let row = vec![k[0].clone(), Datum::Int8(rel as i64), Datum::Text(sizes), Datum::Text("stats".into()), Datum::Bytea(p.to_vec().into())];
         storage.write(txn, CATALOG_TREE, k, WriteMode::Insert, Some(row))?;
     }
@@ -177,14 +180,14 @@ pub fn rename_column(storage: &Storage, txn: &Txn, rel: u32, from: &str, to: &st
         let name = if c.name == from { to.to_string() } else { c.name.clone() };
         write_column(&mut bytes, &ColumnStats { name, ..c.clone() });
     }
-    store(storage, txn, rel, s.tuples, s.pages, bytes.into())
+    store(storage, txn, rel, s.tuples, s.pages, s.visible, bytes.into())
 }
 
 /// TRUNCATE: the table is as if it was new, but the values that will be
 /// there are thought to be like those that were
 pub fn truncated(storage: &Storage, txn: &Txn, rel: u32) -> PgResult<()> {
     let s = of(storage, txn, rel)?;
-    if s.tuples == -1.0 && s.pages == 0 { Ok(()) } else { store(storage, txn, rel, -1.0, 0, s.bytes) }
+    if s.tuples == -1.0 && s.pages == 0 { Ok(()) } else { store(storage, txn, rel, -1.0, 0, 0, s.bytes) }
 }
 
 /// index_update_stats(), and VACUUM: the rows have been counted
@@ -195,7 +198,8 @@ pub fn counted(storage: &Storage, txn: &Txn, t: &Table, rows: &[(Vec<Datum>, Row
     let s = of(storage, txn, t.oid)?;
     let (n, pages) = heap_size(t, rows.iter().map(|r| &r.1));
     let tuples = if n == 0 && s.tuples < 0.0 && !vacuum { -1.0 } else { n as f32 };
-    if (tuples, pages) == (s.tuples, s.pages) { Ok(()) } else { store(storage, txn, t.oid, tuples, pages, s.bytes) }
+    let visible = if vacuum { pages } else { s.visible.min(pages) };
+    if (tuples, pages, visible) == (s.tuples, s.pages, s.visible) { Ok(()) } else { store(storage, txn, t.oid, tuples, pages, visible, s.bytes) }
 }
 
 // ----------------------------------------------------------------------
@@ -336,8 +340,9 @@ fn stored_size(d: &Datum, ty: &DataType) -> (usize, char) {
 }
 
 /// estimate_rel_size(): the rows that a table has now, the pages that they
-/// would fill, and how many rows the planner expects there
-pub fn estimate_size(cat: &Catalog, t: &Table, exact: bool) -> (f64, f64, f64) {
+/// would fill, how many rows the planner expects there, and the share of
+/// the pages that VACUUM has seen (allvisfrac)
+pub fn estimate_size(cat: &Catalog, t: &Table, exact: bool) -> (f64, f64, f64, f64) {
     let mut heap = Heap::default();
     let mut measure = |r: Option<&Row>| {
         if let Some(r) = r {
@@ -363,7 +368,8 @@ pub fn estimate_size(cat: &Catalog, t: &Table, exact: bool) -> (f64, f64, f64) {
         };
         (8168 / ((0..t.columns.len()).map(width).sum::<i32>() + 28)).max(1) as f64
     };
-    (rows, pages, if pages == 0.0 { 0.0 } else { (density * pages).round_ties_even() })
+    let seen = if pages == 0.0 { 0.0 } else { (stats.map_or(0.0, |s| s.visible as f64) / pages).min(1.0) };
+    (rows, pages, if pages == 0.0 { 0.0 } else { (density * pages).round_ties_even() }, seen)
 }
 
 /// How many rows there are, and the pages that they fill
@@ -505,7 +511,7 @@ pub fn analyze(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
     found.sort_by_key(|c| (t.column_index(&c.name).unwrap_or(usize::MAX), c.inherited));
     let mut bytes = Vec::new();
     found.iter().for_each(|c| write_column(&mut bytes, c));
-    store(storage, txn, t.oid, tuples as f32, pages, bytes.into())
+    store(storage, txn, t.oid, tuples as f32, pages, old.visible.min(pages.max(0)), bytes.into())
 }
 
 fn columns_of(t: &Table, only: &[String], rows: &[Row], total: f64, target: usize, inherited: bool) -> PgResult<Vec<ColumnStats>> {

@@ -35,12 +35,14 @@ pub struct Enable {
     pub mergejoin: bool,
     pub material: bool,
     pub sort: bool,
+    /// off: an index scan reads the table, too
+    pub indexonlyscan: bool,
     pub hashagg: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        let enable = Enable { seqscan: true, indexscan: true, bitmapscan: true, nestloop: true, hashjoin: true, mergejoin: true, material: true, sort: true, hashagg: true };
+        let enable = Enable { seqscan: true, indexscan: true, bitmapscan: true, nestloop: true, hashjoin: true, mergejoin: true, material: true, sort: true, indexonlyscan: true, hashagg: true };
         Settings { secured: false, exact: false, config: crate::costsize::Config::new(&|_| None), enable }
     }
 }
@@ -254,8 +256,10 @@ pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, b
         // (one without a partition reads nothing)
         Plan::Append(a) if a.parts.is_empty() => Plan::OneTimeFilter { input: Box::new(Plan::Append(a)), qual: BExpr::Const(Datum::Bool(false)) },
         Plan::Append(mut a) => {
+            let width = a.rel.cols.len();
             for p in &mut a.parts {
-                p.plan = optimize_with(std::mem::replace(&mut p.plan, Plan::Result), cat, s, &limit(w.limit)).0;
+                let want = Want { limit: w.limit, columns: part_columns(p, width, &w.columns), ..Want::default() };
+                p.plan = optimize_with(std::mem::replace(&mut p.plan, Plan::Result), cat, s, &want).0;
             }
             Plan::Append(a)
         }
@@ -271,25 +275,25 @@ fn optimize_filter(input: Plan, qual: BExpr, cat: &Catalog, s: &Settings, w: &Wa
         let (down, stay): (Vec<BExpr>, Vec<BExpr>) = conjuncts(&qual).into_iter().cloned().partition(|c| !has_volatile(c) && c.columns_used().is_some_and(|v| !v.is_empty() && v.iter().all(|&i| i < left_width)));
         let input = Plan::Lateral { join, left: Box::new(filter(*left, down)), right, qual: on, base, left_width, right_width };
         return match and_all(stay) {
-            Some(q) => filter_over(optimize(input, cat, s), q, cat, s),
+            Some(q) => filter_over(optimize(input, cat, s), q, cat, s, &None),
             None => (optimize(input, cat, s), false),
         };
     }
     // (an Append gives them to its parts first)
     if matches!(input, Plan::Append(_)) {
-        return filter_over(input, qual, cat, s);
+        return filter_over(input, qual, cat, s, &w.columns);
     }
     let (input, sorted) = optimize_with(input, cat, s, &Want { limit: 0.0, columns: None, order: w.order.clone() });
-    let (p, _) = filter_over(input, qual, cat, s);
+    let (p, _) = filter_over(input, qual, cat, s, &None);
     (p, sorted)
 }
 
-fn filter_over(input: Plan, qual: BExpr, cat: &Catalog, s: &Settings) -> (Plan, bool) {
+fn filter_over(input: Plan, qual: BExpr, cat: &Catalog, s: &Settings, columns: &Columns) -> (Plan, bool) {
     let input = Box::new(input);
     let qual = expr(simplify_qual(qual), cat, s);
     let qual = null_tests(qual, &input, cat);
     let whole = |p: Box<Plan>| match *p {
-        p @ Plan::Append(_) => optimize(p, cat, s),
+        p @ Plan::Append(_) => optimize_with(p, cat, s, &Want { columns: columns.clone(), ..Want::default() }).0,
         p => p,
     };
     // gating quals: those that do not depend on the input's rows
@@ -303,7 +307,7 @@ fn filter_over(input: Plan, qual: BExpr, cat: &Catalog, s: &Settings) -> (Plan, 
     let p = match all(rest) {
         None => whole(input),
         Some(q) => match *input {
-            Plan::Append(a) => filter_append(*a, q, cat, s),
+            Plan::Append(a) => filter_append(*a, q, cat, s, columns),
             input => {
                 let qual = order_quals(q, !matches!(input, Plan::Agg { .. }), s.secured);
                 Plan::Filter { input: Box::new(input), qual }
@@ -319,7 +323,14 @@ fn filter_over(input: Plan, qual: BExpr, cat: &Catalog, s: &Settings) -> (Plan, 
 
 /// Conditions on the rows of an Append: they go to its parts, and leave
 /// some of the partitions out. What cannot go there comes back
-fn filter_append(a: Append, qual: BExpr, cat: &Catalog, s: &Settings) -> Plan {
+/// What a part of an Append has to give, if `columns` of all are read
+fn part_columns(p: &AppendPart, width: usize, columns: &Columns) -> Columns {
+    columns.as_ref().map(|c| c.iter().filter(|c| **c < width).map(|c| p.map.as_ref().map_or(*c, |m| m[*c])).collect())
+}
+
+type Columns = Option<std::collections::BTreeSet<usize>>;
+
+fn filter_append(a: Append, qual: BExpr, cat: &Catalog, s: &Settings, columns: &Columns) -> Plan {
     let width = a.rel.cols.len();
     let own = |c: &BExpr| match c.columns_used() {
         Some(v) => v.iter().all(|&i| i <= width),
@@ -327,6 +338,7 @@ fn filter_append(a: Append, qual: BExpr, cat: &Catalog, s: &Settings) -> Plan {
         None => false,
     };
     let (down, stay): (Vec<BExpr>, Vec<BExpr>) = conjuncts(&qual).into_iter().cloned().partition(|c| !has_volatile(c) && own(c));
+    let columns: Columns = columns.as_ref().map(|c| c.iter().copied().chain(stay.iter().flat_map(crate::rewrite::row_columns)).collect());
     let mut a = a;
     // (before the parts get them, so that their subqueries are the same)
     let down: Vec<BExpr> = down.into_iter().map(|c| expr(c, cat, s)).collect();
@@ -360,7 +372,8 @@ fn filter_append(a: Append, qual: BExpr, cat: &Catalog, s: &Settings) -> Plan {
                         })
                     })
                     .collect();
-                AppendPart { plan: optimize(filter(p.plan, quals), cat, s), ..p }
+                let want = Want { columns: part_columns(&p, width, &columns), ..Want::default() };
+                AppendPart { plan: optimize_with(filter(p.plan, quals), cat, s, &want).0, ..p }
             })
             // relation_excluded_by_constraints()
             .filter(|p| !matches!(&p.plan, Plan::OneTimeFilter { qual: BExpr::Const(Datum::Bool(false)), .. }))
@@ -1277,7 +1290,9 @@ pub fn best_index(cat: &Catalog, t: &Table, qual: &BExpr, s: &Settings) -> Optio
     // (their subqueries are planned already, and find no rows by an index)
     let conds = conjuncts(qual).into_iter().filter(|c| !has_sublink(c)).cloned().collect();
     let scan = filter(Plan::SeqScan { table: t.name.clone(), rel: std::sync::Arc::new(rel) }, conds);
-    let mut p = &planner::plan(&scan, cat, s, &Want::default())?.0;
+    let mut s = s.clone();
+    s.enable.indexonlyscan = false;
+    let mut p = &planner::plan(&scan, cat, &s, &Want::default())?.0;
     loop {
         p = match p {
             Plan::Filter { input, .. } | Plan::Project { input, .. } => input,

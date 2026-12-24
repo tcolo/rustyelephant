@@ -1170,6 +1170,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("relpartbound", if tb.bound.is_some() { t(format!("{{PARTITIONBOUND :relid {}}}", tb.oid)) } else { Datum::Null }),
                     ("reltuples", Datum::Float4(cat.stats.get(&tb.oid).map_or(-1.0, |s| s.tuples))),
                     ("relpages", i4(cat.stats.get(&tb.oid).map_or(0, |s| s.pages) as i64)),
+                    ("relallvisible", i4(cat.stats.get(&tb.oid).map_or(0, |s| s.visible) as i64)),
                     ("relhasindex", b(!idx.is_empty())),
                     ("relhastriggers", b(has_triggers(cat, tb.oid, Some(tb)))),
                     ("relpersistence", persistence(&tb.name)),

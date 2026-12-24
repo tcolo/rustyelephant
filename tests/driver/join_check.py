@@ -21,7 +21,9 @@ insert into f2 select i%13, i, 'x'||(i%3) from generate_series(1,50) i;
 insert into f3 select nullif(i%9,1), case when i%8<>0 then i end, 'x'||(i%4) from generate_series(1,45) i;
 insert into f4 select nullif(i%6,0), nullif(i%10,5), null from generate_series(1,20) i;
 create index on f1(a); create index on f1(b,a); create index on f3(a); create index on f4(b);
-analyze f0;analyze f1;analyze f2;analyze f3;analyze f4;
+create index on f1(c, a) where b > 1; create index on f0(b, c);
+update f1 set b = b + 1 where a = 3; delete from f2 where b = 9; update f0 set c = 'y' || a where b = 2; insert into f3 values (3, 99, 'late');
+vacuum analyze f0;vacuum analyze f1;vacuum analyze f2;vacuum analyze f3;analyze f4;
 """
 
 

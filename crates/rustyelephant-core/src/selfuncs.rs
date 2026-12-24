@@ -43,6 +43,8 @@ pub fn clamp_row_est(n: f64) -> f64 {
 /// RelOptInfo: what is known of a relation in FROM
 #[derive(Debug, Clone, Default)]
 pub struct RelInfo {
+    /// allvisfrac
+    pub seen: f64,
     pub tuples: f64,
     /// those that pass its own conditions
     pub rows: f64,

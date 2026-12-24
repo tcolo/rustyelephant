@@ -411,7 +411,7 @@ pub enum Plan {
     WorkTableScan { id: usize, rel: std::sync::Arc<Rel> },
     /// Scan of the table's primary-key tree restricted to key ranges
     /// (one per IN-list value); the original WHERE stays as a Filter above.
-    IndexScan { table: String, index: String, ranges: Vec<KeyRangeExpr>, rel: std::sync::Arc<Rel>, order: ScanOrder },
+    IndexScan { table: String, index: String, ranges: Vec<KeyRangeExpr>, rel: std::sync::Arc<Rel>, order: ScanOrder, only: bool },
     /// Nested loop whose inner side is a primary-key lookup with keys
     /// computed from the outer row (a parameterized index scan).
     IndexNestLoop {
@@ -428,6 +428,8 @@ pub enum Plan {
         rel: std::sync::Arc<Rel>,
         /// shown as a bitmap scan
         bitmap: bool,
+        /// an index-only scan: see `Plan::IndexScan`
+        only: bool,
     },
 }
 

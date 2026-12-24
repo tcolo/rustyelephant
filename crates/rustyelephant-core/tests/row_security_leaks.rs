@@ -26,3 +26,42 @@ fn hidden_rows_do_not_reach_conditions() {
         }
     }
 }
+
+/// The same of scans that read an index only, whole or partial: one that has
+/// what the policy reads, and one whose predicate is the policy
+#[test]
+fn index_only_scans() {
+    let mut s = Session::new(Database::new("postgres"), "postgres");
+    let mut run = |sql: &str| s.execute_sql(sql).into_iter().map(|r| r.map(|x| x.rows).map_err(|e| e.message)).last().unwrap();
+    for sql in [
+        "CREATE TABLE t (id int PRIMARY KEY, tenant text, q int, wide text); CREATE TABLE dim (k int)",
+        "INSERT INTO t SELECT i, CASE i % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'b' END, CASE i % 3 WHEN 0 THEN i % 50 + 1 ELSE 0 END, repeat('x', 200) FROM generate_series(1, 6000) i",
+        "INSERT INTO dim SELECT generate_series(0, 60)",
+        "CREATE ROLE bob; GRANT SELECT ON t, dim TO bob; ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON t USING (tenant = 'a')",
+    ] {
+        run(sql).unwrap();
+    }
+    for index in ["(q, tenant)", "(tenant, q)", "(q) WHERE tenant = 'a'"] {
+        run("RESET ROLE; RESET enable_seqscan; RESET enable_hashjoin; RESET enable_mergejoin; DROP INDEX IF EXISTS i").unwrap();
+        run(&format!("CREATE INDEX i ON t {index}")).unwrap();
+        run("VACUUM ANALYZE t").unwrap();
+        run("SET ROLE bob; SET enable_seqscan = off; SET enable_hashjoin = off; SET enable_mergejoin = off; SET enable_bitmapscan = off").unwrap();
+        let mut only = 0;
+        for (sql, rows) in [
+            ("SELECT q FROM t WHERE 100 / q > 0", 2000),
+            ("SELECT q FROM t WHERE q >= 0 AND 100 / q > 0", 2000),
+            ("SELECT q FROM t WHERE q < 1 AND 100 / q > 0", 0),
+            ("SELECT q FROM t WHERE 100 / q > 0 ORDER BY q LIMIT 7", 7),
+            ("SELECT q FROM t WHERE 100 / q > 0 ORDER BY q DESC LIMIT 7", 7),
+            ("SELECT q FROM dim JOIN t ON q = k AND 100 / q >= k", 0),
+            ("SELECT q FROM dim JOIN t ON q = k WHERE 100 / q > 0", 2000),
+        ] {
+            let got = run(sql).unwrap_or_else(|e| panic!("{index}: {sql}: {e}"));
+            // (0 for the join: only that it does not fail)
+            assert!(got.len() == rows || rows == 0 && sql.contains("dim"), "{index}: {sql}: {}", got.len());
+            only += format!("{:?}", run(&format!("EXPLAIN (COSTS OFF) {sql}")).unwrap()).contains("Index Only Scan") as usize;
+        }
+        assert!(only >= 3, "{index}: {only} index-only scans");
+    }
+}
