@@ -509,7 +509,7 @@ Not yet: `SET (...)`, `SET STORAGE`, `SET STATISTICS`.
 
 ## Query planning
 
-Rows stream through the plan: each node passes its rows on one at a time, and the node above says when it has enough. `LIMIT`, `EXISTS` and scalar subqueries therefore read only what they need, `WITH RECURSIVE` may be endless under a `LIMIT`, and only sorts, windows, the inner side of joins and the like hold rows in memory. A secondary index's rows are fetched in the table's order, as by PostgreSQL's bitmap scan.
+Rows stream through the plan: each node passes its rows on one at a time, and the node above says when it has enough. `LIMIT`, `EXISTS` and scalar subqueries therefore read only what they need, `WITH RECURSIVE` may be endless under a `LIMIT`, and only sorts, windows, the inner side of joins and the like hold rows, in memory up to `work_mem` and then on disk (see [Memory limits](#memory-limits)). A secondary index's rows are fetched in the table's order, as by PostgreSQL's bitmap scan.
 
 The planner compares what the possible plans would cost, with PostgreSQL's formulas and the statistics of the tables, and runs the cheapest one:
 - **Scans:** a table is read from start to end, through an index in the index's order, or by a bitmap scan (the rows an index finds, in the table's order). An index can serve equality on its leading columns, then a range or an `IN` list (or `a = 1 OR a = 2`) on the next one. A small table is simply read.
@@ -711,6 +711,7 @@ python3 tests/driver/read_committed_check.py 5433 5440   # READ COMMITTED blocks
 python3 tests/driver/index_only_check.py 5433 5440 # index-only scans under changes and old snapshots
 python3 tests/driver/join_check.py 5433 5440      # random joins under different planner settings
 python3 tests/driver/group_check.py 5433 5440     # random GROUP BY, DISTINCT and window functions
+python3 tests/driver/spill_check.py 5433 5440     # random joins, groupings and sorts that need temporary files
 python3 tests/driver/index_check.py 5433 5440     # expression and partial indexes under concurrency
 python3 tests/driver/upsert_check.py 5433 5440    # ON CONFLICT under concurrency, and a stress run
 python3 tests/driver/fk_race_check.py 5433 5440   # foreign keys under concurrency, and a stress run
@@ -817,7 +818,17 @@ A cancel request (Ctrl-C in psql, `PQcancel`, a driver's `cancel()`) stops the r
 
 ## Memory limits
 
-Sorts, hash tables, windows, aggregates and results are kept in memory (there is no `work_mem` and no spilling to disk yet), so a statement that needs too much fails with `53200 out of memory` rather than having the kernel kill the server:
+What a sort, a hash table or a join keeps goes to **temporary files** once it is larger than `work_mem` (for hash tables, `work_mem` times `hash_mem_multiplier`), so these can work on more data than fits into memory:
+
+- **Sorts** write sorted runs and merge them (`Sort Method: external merge` in EXPLAIN ANALYZE).
+- **Hash joins** of all kinds split both sides into batches, and split them again when a batch turns out too large. Rows that all have the same key cannot be split; as in PostgreSQL, such a batch stays in memory.
+- **Hash aggregates**, grouping sets, `DISTINCT` and `UNION` finish the groups that fit and write the rows of the others to disk.
+- **Nested loops and merge joins** write down the rows of the inner side that they read again.
+- **Tables** are read in pieces, and `generate_series()` in FROM makes its rows one at a time.
+
+`temp_file_limit` limits the space of a session's files (`53400`); only a superuser can change it. The files are in `pgsql_tmp` in the data directory (with `--in-memory`, in the system's directory for temporary files). On Unix they have no name once they are open, so they are gone when a statement ends, however it ends; what is left over elsewhere is removed at the next start.
+
+**Still in memory** are the result of a query before it is sent, the rows that `INSERT ... SELECT` writes, the partitions of window functions, the rows of `WITH` queries, `INTERSECT` and `EXCEPT`, the sorts of `count(DISTINCT x)` and `agg(x ORDER BY y)`, the values that `array_agg` and `string_agg` collect, and set-returning functions other than `generate_series()` in FROM. A statement that needs too much for these fails with `53200 out of memory` rather than having the kernel kill the server:
 
 - `--statement-memory MB`: what one statement may use; half of `--max-memory` by default.
 - `--max-memory MB`: what the server may use; 60% of the machine's or container's memory by default. Past it, one large statement at a time is stopped; the other large ones pause until its memory is back, and small ones go on. What is counted stays within a few percent of the limit, but the allocator needs more: the process can grow about a third larger, and up to 60% larger while many sessions load and sort large amounts at once.
@@ -827,7 +838,7 @@ The server's allocator does the counting (`memory.rs`, over [mimalloc](https://g
 ## Known gaps (next milestones)
 
 - **Storage:** see the OrioleDB gaps above. Data files use rustyelephant's own format, not PostgreSQL's heap.
-- **Planner:** there are no parallel plans, and grouping sets do not use the order of an index. `min()` and `max()` of partitioned tables, or in correlated subqueries, read all rows. The inner side of a merge join is read to its end. A subquery with its own ORDER BY, LIMIT or GROUP BY is planned on its own. EXPLAIN ANALYZE says how PostgreSQL would have done a sort (Sort Method, memory, groups of an incremental sort); all sorts are done in memory here, also those larger than `work_mem`. It does not say so for the second and later sorts of window functions. PostgreSQL's catalog relations have no statistics or indexes here. The size of an index is computed, not measured; the estimates do not know stable functions such as `now()`, extended statistics or the COST and ROWS of user functions. EXPLAIN ANALYZE does not run INSERT, UPDATE or DELETE.
+- **Planner:** there are no parallel plans, and grouping sets do not use the order of an index. `min()` and `max()` of partitioned tables, or in correlated subqueries, read all rows. The inner side of a merge join is read to its end. A subquery with its own ORDER BY, LIMIT or GROUP BY is planned on its own. EXPLAIN ANALYZE counts the memory and disk space of sorts and hash tables as PostgreSQL does, but the figures can differ, most of all for hash aggregates on disk, which work in another way here. Sort details are missing for the second and later sorts of window functions. PostgreSQL's catalog relations have no statistics or indexes here. The size of an index is computed, not measured; the estimates do not know stable functions such as `now()`, extended statistics or the COST and ROWS of user functions. EXPLAIN ANALYZE does not run INSERT, UPDATE or DELETE.
 - **Indexes:** btree only. Not yet: INCLUDE, concurrent builds, REINDEX.
 - **Isolation:** SERIALIZABLE behaves like REPEATABLE READ (no SSI).
 - **Not implemented yet:**

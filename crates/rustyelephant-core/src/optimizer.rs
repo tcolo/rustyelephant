@@ -162,7 +162,7 @@ fn min_max(input: &Plan, aggs: &[AggSpec], cat: &Catalog, s: &Settings) -> Optio
             }
         }
         let rows = Plan::Project { input: Box::new(filter(own(input), vec![there])), exprs: vec![arg.clone()] };
-        let sorted = Plan::Sort { input: Box::new(rows), keys: vec![SortKey { expr: BExpr::Column(0), desc: max, nulls_first: max }], presorted: 0 };
+        let sorted = Plan::Sort { input: Box::new(rows), keys: vec![SortKey { expr: BExpr::Column(0), desc: max, nulls_first: max }], presorted: 0, keep: None };
         let p = Plan::Limit { input: Box::new(sorted), limit: Some(BExpr::Const(Datum::Int8(1))), offset: None };
         let columns = vec![OutputColumn { name: "agg_target".into(), ty: a.result_type.clone(), table_oid: None, attnum: None }];
         let q = optimize_query(Query { plan: p, columns }, cat, &s);
@@ -294,7 +294,9 @@ pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, S
             }
             let presorted = (0..there.keys).filter(|k| !there.same.contains(k)).count();
             let keys = keys.into_iter().enumerate().filter(|(i, _)| !there.same.contains(i)).map(|k| k.1);
-            return (Plan::Sort { input: Box::new(input), keys: keys.map(|k| SortKey { expr: expr(k.expr, cat, s), ..k }).collect(), presorted }, sorted);
+            let keys: Vec<SortKey> = keys.map(|k| SortKey { expr: expr(k.expr, cat, s), ..k }).collect();
+            let keep = kept(&w.columns, &keys);
+            return (Plan::Sort { input: Box::new(input), keys, presorted, keep }, sorted);
         }
         Plan::Limit { input, limit, offset } => {
             let (input, sorted) = optimize_with(*input, cat, s, &Want { limit: rows_wanted(&limit, &offset, w.limit), ..w.clone() });
@@ -333,6 +335,13 @@ pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, S
     (p, Sorted::default())
 }
 
+/// The columns that a sort by `keys` keeps
+fn kept(columns: &Columns, keys: &[SortKey]) -> Kept {
+    let mut c = columns.clone()?;
+    c.extend(keys.iter().flat_map(|k| crate::rewrite::row_columns(&k.expr)));
+    Some(std::sync::Arc::new(c.into_iter().collect()))
+}
+
 /// A plan whose rows are in the order `order`, of which the first `any` keys
 /// can be in any order (make_ordered_path()), and `exprs` over its rows
 struct Ordered {
@@ -344,6 +353,7 @@ struct Ordered {
 }
 
 fn in_order(input: Plan, exprs: Vec<BExpr>, order: &[SortKey], w: Want, cat: &Catalog, s: &Settings) -> Ordered {
+    let columns = w.columns.clone();
     let (p, there) = optimize_with(input, cat, s, &Want { order: order.to_vec(), whole: true, ..w });
     let new = |k: &usize| !there.same.contains(k) && !matches!(order[*k].expr, BExpr::Const(_)) && !order[..*k].iter().any(|o| o.expr == order[*k].expr);
     let presorted = match there.order {
@@ -360,8 +370,10 @@ fn in_order(input: Plan, exprs: Vec<BExpr>, order: &[SortKey], w: Want, cat: &Ca
     let mut plan = p;
     if presorted < keys.len() {
         disabled += u32::from(presorted == 0 && !s.enable.sort);
-        let by = keys.iter().zip(by).map(|(k, e)| SortKey { expr: expr(e, cat, s), ..order[*k].clone() }).collect();
-        plan = Plan::Sort { input: Box::new(plan), keys: by, presorted };
+        let by: Vec<SortKey> = keys.iter().zip(by).map(|(k, e)| SortKey { expr: expr(e, cat, s), ..order[*k].clone() }).collect();
+        // (what the plan above reads: by its expressions, if there are any)
+        let keep = if n > 0 { kept(&read(&all), &by) } else { kept(&columns, &by) };
+        plan = Plan::Sort { input: Box::new(plan), keys: by, presorted, keep };
     }
     Ordered { plan, exprs: all, keys, disabled }
 }
@@ -376,7 +388,7 @@ fn final_cost(p: &Plan, sorted: &Sorted, w: &Want, cat: &Catalog, s: &Settings) 
         let keys: Vec<SortKey> = w.order.iter().enumerate().filter(|(k, _)| !sorted.same.contains(k)).map(|k| k.1.clone()).collect();
         let presorted = (0..there).filter(|k| !sorted.same.contains(k)).count();
         disabled += u32::from(presorted == 0 && !s.enable.sort);
-        p = Plan::Sort { input: Box::new(p), keys, presorted };
+        p = Plan::Sort { input: Box::new(p), keys, presorted, keep: None };
     }
     let mut share = w.limit;
     if w.limit >= 1.0 {
@@ -597,7 +609,7 @@ fn distinct_on(input: Plan, keys: Vec<usize>, cat: &Catalog, s: &Settings, w: &W
     }
     let (mut p, sorted) = a;
     if sorted.keys < own.len() {
-        p = Plan::Sort { input: Box::new(p), keys: own.clone(), presorted: if s.enable.incsort { sorted.keys } else { 0 } };
+        p = Plan::Sort { input: Box::new(p), keys: own.clone(), presorted: if s.enable.incsort { sorted.keys } else { 0 }, keep: None };
     }
     (p, Sorted { keys: own.iter().zip(&w.order).take_while(|(a, b)| a == b).count(), ..Default::default() })
 }
@@ -635,12 +647,13 @@ fn window_agg(input: Plan, windows: Vec<WindowClause>, funcs: Vec<WinFunc>, cat:
     }
     let limit = if sorted.keys == w.order.len() { w.limit } else { 0.0 };
     // (no projection is taken away: the columns stay)
-    let (p, there) = optimize_with(input, cat, s, &Want { order: first.clone(), whole: true, limit, columns, ..Want::default() });
+    let (p, there) = optimize_with(input, cat, s, &Want { order: first.clone(), whole: true, limit, columns: columns.clone(), ..Want::default() });
     let mut p = p;
     if there.keys < first.len() {
         let presorted = (0..there.keys).filter(|k| !there.same.contains(k)).count();
-        let keys = first.into_iter().enumerate().filter(|(k, _)| !there.same.contains(k)).map(|k| SortKey { expr: expr(k.1.expr, cat, s), ..k.1 }).collect();
-        p = Plan::Sort { input: Box::new(p), keys, presorted };
+        let keys = first.into_iter().enumerate().filter(|(k, _)| !there.same.contains(k)).map(|k| SortKey { expr: expr(k.1.expr, cat, s), ..k.1 }).collect::<Vec<_>>();
+        let keep = kept(&columns, &keys);
+        p = Plan::Sort { input: Box::new(p), keys, presorted, keep };
     }
     (Plan::WindowAgg { input: Box::new(p), windows, funcs, sorted: true }, sorted)
 }
@@ -1150,9 +1163,9 @@ fn push_into(p: Plan, quals: Vec<BExpr>) -> (Plan, Vec<BExpr>) {
         return (p, quals);
     }
     match p {
-        Plan::Sort { input, keys, presorted } => {
+        Plan::Sort { input, keys, presorted, .. } => {
             let (input, left) = push_into(*input, quals);
-            (Plan::Sort { input: Box::new(input), keys, presorted }, left)
+            (Plan::Sort { input: Box::new(input), keys, presorted, keep: None }, left)
         }
         Plan::Trim { input, width } => {
             let (input, left) = push_into(*input, quals);

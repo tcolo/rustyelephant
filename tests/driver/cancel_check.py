@@ -43,6 +43,8 @@ LONG = [
     ("join with a condition", "select count(*) from big a join big b on a.id + b.id < 0 join big c on true"),
     ("correlated subquery", "select sum((select count(*) from big b where b.v + a.v < 0)) from big a, generate_series(1, 1000)"),
     ("window frames", "select sum(s) from (select sum(id) over (order by id rows between 9000 preceding and 9000 following exclude current row) s from big, generate_series(1, 5)) x"),
+    ("sort on disk", "select count(*) from (select a.id from big a, big b order by a.v + b.id, a.id offset 0) s"),
+    ("hash aggregate on disk", "select count(*) from (select a.id * 10000 + b.id, count(*) from big a, big b group by 1) s"),
     ("insert", "insert into sink select a.id from big a, big b where a.id + b.id > 0"),
 ]
 setup = connect()

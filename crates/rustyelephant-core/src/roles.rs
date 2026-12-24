@@ -627,6 +627,9 @@ impl Run<'_> {
         if role.is_none() && database.is_none() && !sec.is_superuser(me) {
             return Err(PgError::new(code::INSUFFICIENT_PRIVILEGE, "permission denied to alter setting").with_detail("Only roles with the SUPERUSER attribute may alter settings globally."));
         }
+        if let RoleSetting::Set(n, _) | RoleSetting::Reset(n) = set {
+            crate::guc_names::check_permission(n, sec, me)?;
+        }
         let change = |config: &mut Vec<(String, String)>| -> PgResult<()> {
             match set {
                 RoleSetting::ResetAll => config.clear(),

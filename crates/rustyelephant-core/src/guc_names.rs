@@ -79,6 +79,29 @@ pub const NAMES: &[&str] = &[
     "zero_damaged_pages",
 ];
 
+/// The ones that only a superuser can set (PGC_SUSET), sorted
+const SUPERUSER: &[&str] = &[
+    "allow_in_place_tablespaces", "allow_system_table_mods", "backtrace_functions", "commit_delay", "composite_type_mismatch", "compute_query_id",
+    "deadlock_timeout", "debug_copy_parse_plan_trees", "debug_deadlocks", "debug_discard_caches", "debug_raw_expression_coverage_test",
+    "debug_write_read_parse_plan_trees", "dynamic_library_path", "event_triggers", "extension_control_path", "ignore_checksum_failure",
+    "jit_dump_bitcode", "lc_messages", "lo_compat_privileges", "log_btree_build_stats", "log_duration", "log_error_verbosity", "log_executor_stats",
+    "log_lock_failures", "log_lock_waits", "log_min_duration_sample", "log_min_duration_statement", "log_min_error_statement", "log_min_messages",
+    "log_parameter_max_length", "log_parser_stats", "log_planner_stats", "log_replication_commands", "log_statement", "log_statement_sample_rate",
+    "log_statement_stats", "log_temp_files", "log_transaction_sample_rate", "max_stack_depth", "output_plugin_libraries", "session_preload_libraries",
+    "session_replication_role", "temp_file_limit", "timing_clock_source", "trace_lock_oidmin", "trace_lock_table", "trace_locks", "trace_lwlocks",
+    "trace_userlocks", "track_activities", "track_cost_delay_timing", "track_counts", "track_functions", "track_io_timing", "track_wal_io_timing",
+    "update_process_title", "wal_compression", "wal_consistency_checking", "wal_debug", "wal_init_zero", "wal_recycle", "zero_damaged_pages",
+];
+
+/// set_config_with_handle(): may this role set the parameter?
+pub fn check_permission(name: &str, sec: &crate::acl::Security, role: u32) -> crate::error::PgResult<()> {
+    let name = name.to_lowercase();
+    if SUPERUSER.binary_search(&name.as_str()).is_ok() && !sec.is_superuser(role) {
+        return Err(crate::error::PgError::new(crate::error::code::INSUFFICIENT_PRIVILEGE, format!("permission denied to set parameter \"{name}\"")));
+    }
+    Ok(())
+}
+
 /// Is there such a parameter? One of an extension has a dot in its name
 pub fn known(name: &str) -> bool {
     name.contains('.') || NAMES.binary_search(&name).is_ok()

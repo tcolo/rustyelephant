@@ -3333,6 +3333,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                 return pg_err!("22004", "SET requires parameter name");
             };
             let mut value = args[1].to_text().unwrap_or_else(|| "default".into());
+            crate::guc_names::check_permission(&name, &cat.sec, sess.me.role)?;
             if crate::roles::is_identity(&name) {
                 value = crate::roles::check_identity(cat, sess, &name, &value)?;
             } else if value != "default" && !name.eq_ignore_ascii_case("search_path") && !name.to_lowercase().starts_with("transaction_") {
@@ -3567,6 +3568,92 @@ fn above(cat: &Catalog, oid: u32) -> Option<Vec<u32>> {
 }
 
 /// Rows of a set-returning function (one column, plus ordinality).
+/// generate_series(): its values one by one, until `emit` wants no more
+pub fn series(f: Srf, args: &[Datum], ty: &DataType, emit: &mut dyn FnMut(Datum) -> PgResult<bool>) -> PgResult<()> {
+    if args.iter().any(|a| a.is_null()) {
+        return Ok(());
+    }
+    match f {
+        Srf::GenerateSeries => {
+            if let DataType::Numeric(_) = ty {
+                let start = args[0].as_numeric().unwrap();
+                let stop = args[1].as_numeric().unwrap();
+                // generate_series_step_numeric() rejects special values
+                let special = |what: &str, d: &crate::numeric::Numeric| -> PgResult<()> {
+                    if d.is_nan() {
+                        return pg_err!(code::INVALID_PARAMETER_VALUE, "{what} cannot be NaN");
+                    }
+                    if !d.is_finite() {
+                        return pg_err!(code::INVALID_PARAMETER_VALUE, "{what} cannot be infinity");
+                    }
+                    Ok(())
+                };
+                special("start value", &start)?;
+                special("stop value", &stop)?;
+                let step = args.get(2).and_then(|d| d.as_numeric()).unwrap_or_else(|| crate::numeric::Numeric::from_i64(1));
+                special("step size", &step)?;
+                if step.is_zero() {
+                    return pg_err!(code::INVALID_PARAMETER_VALUE, "step size cannot equal zero");
+                }
+                let up = step.cmp(&crate::numeric::Numeric::from_i64(0)) == std::cmp::Ordering::Greater;
+                let mut cur = start;
+                while if up { cur.cmp(&stop) != std::cmp::Ordering::Greater } else { cur.cmp(&stop) != std::cmp::Ordering::Less } {
+                    crate::interrupt::check_for_interrupts()?;
+                    if !emit(Datum::Numeric(cur.clone()))? {
+                        break;
+                    }
+                    cur = cur.add(&step)?;
+                }
+                return Ok(());
+            }
+            let start = args[0].as_i64().unwrap();
+            let stop = args[1].as_i64().unwrap();
+            let step = args.get(2).and_then(|d| d.as_i64()).unwrap_or(1);
+            if step == 0 {
+                return pg_err!(code::INVALID_PARAMETER_VALUE, "step size cannot equal zero");
+            }
+            let mut cur = start;
+            while if step > 0 { cur <= stop } else { cur >= stop } {
+                crate::interrupt::check_for_interrupts()?;
+                let more = emit(match ty {
+                    DataType::Int8 => Datum::Int8(cur),
+                    _ => Datum::Int4(cur as i32),
+                })?;
+                if !more {
+                    break;
+                }
+                match cur.checked_add(step) {
+                    Some(n) => cur = n,
+                    None => break,
+                }
+            }
+        }
+        Srf::GenerateSeriesTs => {
+            let Datum::Interval(step) = &args[2] else { return Ok(()) };
+            let zero = crate::datetime::Interval { months: 0, days: 0, micros: 0 };
+            let dir = step.cmp_span(&zero);
+            if dir == std::cmp::Ordering::Equal {
+                return pg_err!(code::INVALID_PARAMETER_VALUE, "step size cannot equal zero");
+            }
+            let get = |d: &Datum| match d {
+                Datum::Timestamp(v) | Datum::TimestampTz(v) => *v,
+                _ => 0,
+            };
+            let tz = matches!(ty, DataType::TimestampTz(_));
+            let (mut cur, stop) = (get(&args[0]), get(&args[1]));
+            while if dir == std::cmp::Ordering::Greater { cur <= stop } else { cur >= stop } {
+                crate::interrupt::check_for_interrupts()?;
+                if !emit(if tz { Datum::TimestampTz(cur) } else { Datum::Timestamp(cur) })? {
+                    break;
+                }
+                cur = if tz { crate::datetime::timestamptz_add(cur, step)? } else { crate::datetime::timestamp_add(cur, step)? };
+            }
+        }
+        _ => unreachable!("not a series"),
+    }
+    Ok(())
+}
+
 pub fn srf_rows(f: Srf, args: &[Datum], ty: &DataType, ctx: &ExecCtx) -> PgResult<Vec<Datum>> {
     if let Srf::Json(j) = f {
         return crate::adt::json::srf_rows(j, args, ctx);
@@ -3606,80 +3693,10 @@ pub fn srf_rows(f: Srf, args: &[Datum], ty: &DataType, ctx: &ExecCtx) -> PgResul
                 }
             }
         }
-        Srf::GenerateSeries => {
-            if let DataType::Numeric(_) = ty {
-                let start = args[0].as_numeric().unwrap();
-                let stop = args[1].as_numeric().unwrap();
-                // generate_series_step_numeric() rejects special values
-                let special = |what: &str, d: &crate::numeric::Numeric| -> PgResult<()> {
-                    if d.is_nan() {
-                        return pg_err!(code::INVALID_PARAMETER_VALUE, "{what} cannot be NaN");
-                    }
-                    if !d.is_finite() {
-                        return pg_err!(code::INVALID_PARAMETER_VALUE, "{what} cannot be infinity");
-                    }
-                    Ok(())
-                };
-                special("start value", &start)?;
-                special("stop value", &stop)?;
-                let step = args.get(2).and_then(|d| d.as_numeric()).unwrap_or_else(|| crate::numeric::Numeric::from_i64(1));
-                special("step size", &step)?;
-                if step.is_zero() {
-                    return pg_err!(code::INVALID_PARAMETER_VALUE, "step size cannot equal zero");
-                }
-                let up = step.cmp(&crate::numeric::Numeric::from_i64(0)) == std::cmp::Ordering::Greater;
-                let mut cur = start;
-                while if up { cur.cmp(&stop) != std::cmp::Ordering::Greater } else { cur.cmp(&stop) != std::cmp::Ordering::Less } {
-                    crate::interrupt::check_for_interrupts()?;
-                    out.push(Datum::Numeric(cur.clone()));
-                    cur = cur.add(&step)?;
-                    if out.len() > 100_000_000 {
-                        break;
-                    }
-                }
-                return Ok(out);
-            }
-            let start = args[0].as_i64().unwrap();
-            let stop = args[1].as_i64().unwrap();
-            let step = args.get(2).and_then(|d| d.as_i64()).unwrap_or(1);
-            if step == 0 {
-                return pg_err!(code::INVALID_PARAMETER_VALUE, "step size cannot equal zero");
-            }
-            let mut cur = start;
-            while if step > 0 { cur <= stop } else { cur >= stop } {
-                crate::interrupt::check_for_interrupts()?;
-                out.push(match ty {
-                    DataType::Int8 => Datum::Int8(cur),
-                    _ => Datum::Int4(cur as i32),
-                });
-                match cur.checked_add(step) {
-                    Some(n) => cur = n,
-                    None => break,
-                }
-            }
-        }
-        Srf::GenerateSeriesTs => {
-            let Datum::Interval(step) = &args[2] else { return Ok(out) };
-            let zero = crate::datetime::Interval { months: 0, days: 0, micros: 0 };
-            let dir = step.cmp_span(&zero);
-            if dir == std::cmp::Ordering::Equal {
-                return pg_err!(code::INVALID_PARAMETER_VALUE, "step size cannot equal zero");
-            }
-            let get = |d: &Datum| match d {
-                Datum::Timestamp(v) | Datum::TimestampTz(v) => *v,
-                _ => 0,
-            };
-            let tz = matches!(ty, DataType::TimestampTz(_));
-            let (mut cur, stop) = (get(&args[0]), get(&args[1]));
-            while if dir == std::cmp::Ordering::Greater { cur <= stop } else { cur >= stop } {
-                crate::interrupt::check_for_interrupts()?;
-                out.push(if tz { Datum::TimestampTz(cur) } else { Datum::Timestamp(cur) });
-                cur = if tz { crate::datetime::timestamptz_add(cur, step)? } else { crate::datetime::timestamp_add(cur, step)? };
-                if out.len() > 100_000_000 {
-                    break;
-                }
-            }
-        }
+        Srf::GenerateSeries | Srf::GenerateSeriesTs => series(f, args, ty, &mut |d| {
+            out.push(d);
+            Ok(true)
+        })?,
         Srf::TextToTable => unreachable!(),
         Srf::RegexpMatches => {
             let t = |i: usize| args.get(i).and_then(|d| d.to_text());

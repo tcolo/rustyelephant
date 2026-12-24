@@ -393,7 +393,9 @@ pub enum Plan {
     /// `sorted`: rows with equal keys come together
     DistinctOn { input: Box<Plan>, keys: Vec<usize>, sorted: bool },
     /// `presorted`: the input is in the order of so many of the keys
-    Sort { input: Box<Plan>, keys: Vec<SortKey>, presorted: usize },
+    /// `keep`: the columns that are read above, or by the keys; the others
+    /// are not kept (None: all)
+    Sort { input: Box<Plan>, keys: Vec<SortKey>, presorted: usize, keep: Kept },
     Limit { input: Box<Plan>, limit: Option<BExpr>, offset: Option<BExpr> },
     SetOp { op: crate::ast::SetOp, all: bool, left: Box<Plan>, right: Box<Plan> },
     /// precomputed rows (system catalog relations)
@@ -453,6 +455,17 @@ pub enum Plan {
     },
 }
 
+/// Columns of rows that wait in memory or on disk (None: all of them)
+pub type Kept = Option<std::sync::Arc<Vec<usize>>>;
+
+/// ExecChooseHashTableSize(), and the columns of the joined row that are read
+#[derive(Debug, Clone, PartialEq)]
+pub struct HashPlan {
+    pub buckets: u32,
+    pub batches: u32,
+    pub keep: Kept,
+}
+
 /// How the groups of an aggregation are found
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Grouping {
@@ -482,7 +495,7 @@ pub enum Method {
     Auto,
     /// `keep`: EXPLAIN shows that the inner rows are kept (Materialize)
     Loop { keep: bool },
-    Hash,
+    Hash(std::sync::Arc<HashPlan>),
     /// both sides are in the order of the keys
     Merge(std::sync::Arc<Merge>),
 }
