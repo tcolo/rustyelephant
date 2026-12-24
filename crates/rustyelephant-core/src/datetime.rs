@@ -250,6 +250,19 @@ impl Tz {
 }
 
 impl Tz {
+    /// pg_get_timezone_offset(): the offset (seconds east) of a zone that
+    /// has only one
+    pub fn fixed_offset(&self) -> Option<i32> {
+        match self {
+            Tz::Fixed(o, _) => Some(*o),
+            Tz::Zone(_, z) => {
+                let mut all = z.types.iter().map(|t| t.0).chain(z.rule.iter().flat_map(|r| [Some(r.std_off), r.dst.as_ref().map(|d| d.0)].into_iter().flatten()));
+                let first = all.next()?;
+                all.all(|o| o == first).then_some(first)
+            }
+        }
+    }
+
     /// TimeZoneAbbrevIsKnown(): does the zone use the abbreviation (in
     /// lower case), and always with the same offset? The offset is in
     /// seconds east.
@@ -378,11 +391,12 @@ fn parse_posix(s: &str) -> Option<PosixRule> {
             Some(n)
         } else {
             let start = *i;
-            while *i < b.len() && b[*i].is_ascii_alphabetic() {
+            // getzname()
+            while *i < b.len() && !b[*i].is_ascii_digit() && !matches!(b[*i], b',' | b'-' | b'+') {
                 *i += 1;
             }
-            // (as in tzparse(), a number alone is an offset without a name)
-            if *i - start < 3 && !(*i == 0 && !b.is_empty()) {
+            // (tzparse() takes short names, and an offset without a name)
+            if *i == start && (start > 0 || b.is_empty()) {
                 return None;
             }
             Some(s[start..*i].to_string())
@@ -415,6 +429,10 @@ fn parse_posix(s: &str) -> Option<PosixRule> {
             } else {
                 break;
             }
+        }
+        // getsecs(): up to a week less one hour
+        if parts[0] > 167 || parts[1] > 59 || parts[2] > 60 {
+            return None;
         }
         Some(sign * (parts[0] * 3600 + parts[1] * 60 + parts[2]))
     };
@@ -460,8 +478,8 @@ fn parse_posix(s: &str) -> Option<PosixRule> {
         };
         Some((d, t))
     };
-    let (sd, st) = date(&mut i)?;
-    let (ed, et) = date(&mut i)?;
+    // TZDEFRULESTRING: a daylight-saving zone without rules has these
+    let ((sd, st), (ed, et)) = if i == b.len() { ((RuleDate::M(3, 2, 0), 7200), (RuleDate::M(11, 1, 0), 7200)) } else { (date(&mut i)?, date(&mut i)?) };
     Some(PosixRule { std_off, std_abbr, dst: Some((dst_off, dst_abbr, sd, st, ed, et)) })
 }
 
@@ -981,23 +999,29 @@ pub fn interval_mul(a: &Interval, f: f64) -> PgResult<Interval> {
     if f.is_infinite() {
         return Ok(if f * (interval_sign(a) as f64) < 0.0 { Interval::NOBEGIN } else { Interval::NOEND });
     }
-    let months = (a.months as f64 * f).trunc();
-    let days = (a.days as f64 * f).trunc();
-    let mut month_rem_days = (a.months as f64 * f - months) * 30.0;
-    month_rem_days = tsround(month_rem_days);
-    let mut sec_rem = (a.days as f64 * f - days + month_rem_days - month_rem_days.trunc()) * 86400.0;
-    sec_rem = tsround(sec_rem);
-    let mut days = days;
-    if sec_rem.abs() >= 86400.0 {
-        days += (sec_rem / 86400.0).trunc();
-        sec_rem -= (sec_rem / 86400.0).trunc() * 86400.0;
+    interval_cascade(a, |x| x * f)
+}
+
+/// The end of interval_mul() and interval_div(): fractions of months are
+/// days, and those of days time
+fn interval_cascade(a: &Interval, by: impl Fn(f64) -> f64) -> PgResult<Interval> {
+    let out = || out_of_range("interval");
+    let int32 = |x: f64| (x >= i32::MIN as f64 && x < -(i32::MIN as f64)).then_some(x as i32).ok_or_else(out);
+    let months = int32(by(a.months as f64))?;
+    let mut days = int32(by(a.days as f64))?;
+    let month_days = tsround((by(a.months as f64) - months as f64) * 30.0);
+    let mut secs = tsround((by(a.days as f64) - days as f64 + month_days - month_days.trunc()) * 86400.0);
+    if secs.abs() >= 86400.0 {
+        let more = (secs / 86400.0) as i32;
+        days = days.checked_add(more).ok_or_else(out)?;
+        secs -= more as f64 * 86400.0;
     }
-    days += month_rem_days.trunc();
-    let micros = (a.micros as f64 * f + sec_rem * 1e6).round_ties_even();
-    if months.abs() > i32::MAX as f64 || days.abs() > i32::MAX as f64 || micros.abs() > 9.2e18 {
-        return Err(out_of_range("interval"));
+    days = days.checked_add(month_days as i32).ok_or_else(out)?;
+    let micros = (by(a.micros as f64) + secs * 1e6).round_ties_even();
+    if !(micros >= i64::MIN as f64 && micros < -(i64::MIN as f64)) {
+        return Err(out());
     }
-    Ok(Interval { months: months as i32, days: days as i32, micros: micros as i64 })
+    finite(Interval { months, days, micros: micros as i64 })
 }
 
 pub fn interval_div(a: &Interval, f: f64) -> PgResult<Interval> {
@@ -1010,20 +1034,7 @@ pub fn interval_div(a: &Interval, f: f64) -> PgResult<Interval> {
     if !a.is_finite() {
         return if f < 0.0 { interval_neg(a) } else { Ok(*a) };
     }
-    let months = (a.months as f64 / f).trunc();
-    let days = (a.days as f64 / f).trunc();
-    let mut month_rem_days = (a.months as f64 / f - months) * 30.0;
-    month_rem_days = tsround(month_rem_days);
-    let mut sec_rem = (a.days as f64 / f - days + month_rem_days - month_rem_days.trunc()) * 86400.0;
-    sec_rem = tsround(sec_rem);
-    let mut days = days;
-    if sec_rem.abs() >= 86400.0 {
-        days += (sec_rem / 86400.0).trunc();
-        sec_rem -= (sec_rem / 86400.0).trunc() * 86400.0;
-    }
-    days += month_rem_days.trunc();
-    let micros = (a.micros as f64 / f + sec_rem * 1e6).round_ties_even();
-    Ok(Interval { months: months as i32, days: days as i32, micros: micros as i64 })
+    interval_cascade(a, |x| x / f)
 }
 
 /// interval_justify_hours()
@@ -1099,7 +1110,7 @@ fn add_months_days(local: i64, months: i32, days: i32) -> PgResult<i64> {
         tm.mday = tm.mday.min(days_in_month(tm.year, tm.mon));
     }
     let t = tm.to_pg_usecs().ok_or_else(|| out_of_range("timestamp"))?;
-    t.checked_add(days as i64 * USECS_PER_DAY).ok_or_else(|| out_of_range("timestamp"))
+    (days as i64).checked_mul(USECS_PER_DAY).and_then(|d| t.checked_add(d)).ok_or_else(|| out_of_range("timestamp"))
 }
 
 /// A sum with an infinite timestamp or interval
@@ -1315,6 +1326,9 @@ pub fn trunc_local(field: &str, t: i64) -> PgResult<i64> {
 pub fn trunc_interval(field: &str, iv: &Interval) -> PgResult<Interval> {
     let f = field_name(field).ok_or_else(|| bad_unit(field, "interval"))?;
     let mut r = *iv;
+    if f == "week" {
+        return Err(bad_unit(field, "interval").with_detail("Months usually have fractional weeks."));
+    }
     if !iv.is_finite() {
         return Ok(r);
     }
@@ -1347,6 +1361,8 @@ pub enum Field {
     Int(i64),
     /// value * 10^-scale, exactly
     Scaled(i128, u32),
+    /// a Julian day and the microseconds after its midnight
+    Julian(i64, i64),
     /// non-finite (true = -infinity)
     Inf(bool),
     Null,
@@ -1388,12 +1404,8 @@ pub fn ts_field(f: &str, local: i64, utc: Option<i64>, zone: Option<i32>, ty: &s
             y => y - 1,
         }),
         "julian" => {
-            let frac = local.rem_euclid(USECS_PER_DAY);
-            if frac == 0 {
-                Field::Int(days + 2440588)
-            } else {
-                Field::Scaled((days + 2440588) as i128 * USECS_PER_DAY as i128 + frac as i128, 0).julian()
-            }
+            // (an exact day is an integer in the numeric result too)
+            Field::Julian(days + 2440588, local.rem_euclid(USECS_PER_DAY))
         }
         "epoch" => {
             let t = utc.unwrap_or(local) + UNIX_TO_PG_USECS;
@@ -1404,16 +1416,6 @@ pub fn ts_field(f: &str, local: i64, utc: Option<i64>, zone: Option<i32>, ty: &s
         "timezone_minute" => Field::Int((zone.ok_or_else(|| bad_unit(f, ty))? / 60 % 60) as i64),
         _ => return Err(bad_unit(f, ty)),
     })
-}
-
-impl Field {
-    fn julian(self) -> Field {
-        // julian day with fraction: value / USECS_PER_DAY, shown with many digits
-        match self {
-            Field::Scaled(v, _) => Field::Scaled(v * 1_000_000_000_000 / USECS_PER_DAY as i128, 12),
-            x => x,
-        }
-    }
 }
 
 pub fn interval_field(f: &str, iv: &Interval) -> PgResult<Field> {
@@ -1436,7 +1438,8 @@ pub fn interval_field(f: &str, iv: &Interval) -> PgResult<Field> {
         "hour" => Field::Int(t / USECS_PER_HOUR),
         "day" => Field::Int(iv.days as i64),
         "month" => Field::Int((iv.months % 12) as i64),
-        "quarter" => Field::Int(((iv.months % 12) / 3 + 1) as i64),
+        // (never 0: it has the sign of the month)
+        "quarter" => Field::Int((iv.months % 12 / 3 + if iv.months < 0 { -1 } else { 1 }) as i64),
         "year" => Field::Int((iv.months / 12) as i64),
         "decade" => Field::Int((iv.months / 120) as i64),
         "century" => Field::Int((iv.months / 1200) as i64),

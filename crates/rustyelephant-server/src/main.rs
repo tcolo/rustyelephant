@@ -480,6 +480,8 @@ fn datum_send(d: &Datum) -> Option<Vec<u8>> {
             b.extend_from_slice(j.to_text().as_bytes());
             b
         }
+        // jsonpath_send: likewise
+        Datum::JsonPath(p) => [&[1], p.to_string().as_bytes()].concat(),
         // byteasend: the bytes themselves
         Datum::Bytea(v) => v.to_vec(),
         Datum::Numeric(n) => {
@@ -667,8 +669,6 @@ fn encode_rows(fields: Arc<Vec<FieldInfo>>, rows: Vec<Vec<Datum>>) -> PgWireResu
                 Datum::Float4(v) => encoder.encode_field_with_type_and_format(v, &ty, FieldFormat::Binary, &opts)?,
                 Datum::Float8(v) => encoder.encode_field_with_type_and_format(v, &ty, FieldFormat::Binary, &opts)?,
                 Datum::Numeric(n) => encoder.encode_field_with_type_and_format(&NumericWire(n.clone()), &ty, FieldFormat::Binary, &opts)?,
-                // jsonpath_send: a version byte, then the text
-                Datum::Text(v) if ty == Type::JSONPATH => encoder.encode_field_with_type_and_format(&RawWire([&[1], v.as_bytes()].concat()), &ty, FieldFormat::Binary, &opts)?,
                 Datum::Text(v) => encoder.encode_field_with_type_and_format(v, &ty, FieldFormat::Binary, &opts)?,
                 other => encoder.encode_field_with_type_and_format(&RawWire(datum_send(other).unwrap_or_default()), &ty, FieldFormat::Binary, &opts)?,
             }

@@ -127,6 +127,14 @@ fn field_datum(f: Field, as_numeric: bool) -> PgResult<Datum> {
                 Datum::Float8(v as f64)
             }
         }
+        // the day and its fraction, which is a quotient
+        Field::Julian(days, usecs) => {
+            if as_numeric {
+                Datum::Numeric(Numeric::from_i64(days).add(&Numeric::from_i64(usecs).div(&Numeric::from_i64(USECS_PER_DAY))?)?)
+            } else {
+                Datum::Float8(days as f64 + usecs as f64 / USECS_PER_DAY as f64)
+            }
+        }
         Field::Scaled(v, scale) => {
             if as_numeric {
                 Datum::Numeric(Numeric::parse(&format!("{v}e-{scale}"))?)
@@ -154,6 +162,7 @@ fn extract(field: &str, x: &Datum, kind: u8, numeric: bool) -> PgResult<Datum> {
             match ts_field(field, t, None, None, "date")? {
                 // epoch of a date is a whole number of seconds
                 Field::Scaled(v, 6) if name == "epoch" => Field::Int((v / 1_000_000) as i64),
+                Field::Julian(d, _) => Field::Int(d),
                 f => f,
             }
         }
@@ -392,16 +401,19 @@ pub fn call(op: DtOp, a: &[Datum]) -> PgResult<Datum> {
             _ => true,
         }),
         AtTimeZone(k) => {
+            let t = i(&a[1]);
             let zone = match k {
-                0 | 1 => zone_arg(&a[0])?,
+                0 | 1 => zone_at(&a[0], t, k == 1)?,
                 _ => Tz::Fixed(interval_zone(&iv(&a[0]))?, "interval".into()),
             };
-            let t = i(&a[1]);
-            if k % 2 == 0 {
-                Datum::TimestampTz(local_to_tz(t, &zone))
-            } else {
-                Datum::Timestamp(tz_to_local(t, &zone).0)
+            if t == TS_NOBEGIN || t == TS_NOEND {
+                return Ok(if k % 2 == 0 { Datum::TimestampTz(t) } else { Datum::Timestamp(t) });
             }
+            let r = if k % 2 == 0 { local_to_tz(t, &zone) } else { tz_to_local(t, &zone).0 };
+            if !ts_in_range(r) {
+                return Err(PgError::new(code::DATETIME_VALUE_OUT_OF_RANGE, "timestamp out of range"));
+            }
+            if k % 2 == 0 { Datum::TimestampTz(r) } else { Datum::Timestamp(r) }
         }
         ToChar(k) => {
             let fmt = text(&a[1]);
@@ -444,6 +456,19 @@ fn interval_zone(v: &Interval) -> PgResult<i32> {
         return bad("not include months or days");
     }
     Ok((v.micros / USECS_PER_SEC) as i32)
+}
+
+/// The zone of AT TIME ZONE at a time (`utc`: a timestamptz). What an
+/// abbreviation like MSK means depends on it.
+fn zone_at(d: &Datum, t: i64, utc: bool) -> PgResult<Tz> {
+    use crate::adt::datetime::{decode_timezone_abbrev, ZoneAbbrev};
+    let word = text(d).to_ascii_lowercase();
+    if let Ok(Some(ZoneAbbrev::Dynamic(z))) = decode_timezone_abbrev(&word) {
+        let unix = |t: i64| (t.saturating_add(UNIX_TO_PG_USECS)).div_euclid(USECS_PER_SEC);
+        let (at, usual) = if utc { (unix(t), z.offset_at(unix(t)).0) } else { (unix(t) - z.local_offset(unix(t)) as i64, z.local_offset(unix(t))) };
+        return Ok(Tz::Fixed(z.interpret_abbrev(&word, at).unwrap_or(usual), word));
+    }
+    zone_arg(d)
 }
 
 fn zone_arg(d: &Datum) -> PgResult<Tz> {

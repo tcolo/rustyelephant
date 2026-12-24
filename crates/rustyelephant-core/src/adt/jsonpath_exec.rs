@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 
 use super::formatting_dch::{self as dch, DateTime, DateTimeType as T, USECS_PER_DAY, USECS_PER_SEC};
 use super::json::{datum, Jb};
-use super::jsonpath::{convert_regex_flags, detoast, Item, JsonPath, Kind, Method, Op, ANY_LAST};
+use super::jsonpath::{convert_regex_flags, Item, JsonPath, Kind, Method, Op, ANY_LAST};
 use super::numutils::{pg_strtoint32, pg_strtoint64};
 use crate::datetime::{local_to_tz, session_tz, tz_to_local};
 use crate::error::{code, PgError, PgResult};
@@ -1104,16 +1104,16 @@ fn execute<X>(
     finish(r, found)
 }
 
-fn args(a: &[Datum]) -> PgResult<(&Jb, std::rc::Rc<JsonPath>, Option<&Jb>, bool)> {
+fn args(a: &[Datum]) -> PgResult<(&Jb, &JsonPath, Option<&Jb>, bool)> {
     fn jb(d: &Datum) -> PgResult<&Jb> {
         match d {
             Datum::Jsonb(j) => Ok(j),
             _ => Err(PgError::new("XX000", "jsonb argument expected")),
         }
     }
-    let Datum::Text(path) = &a[1] else { return Err(PgError::new("XX000", "jsonpath argument expected")) };
+    let Datum::JsonPath(path) = &a[1] else { return Err(PgError::new("XX000", "jsonpath argument expected")) };
     let (vars, silent) = if a.len() == 4 { (Some(jb(&a[2])?), a[3].as_bool() == Some(true)) } else { (None, true) };
-    Ok((jb(&a[0])?, detoast(path)?, vars, silent))
+    Ok((jb(&a[0])?, path, vars, silent))
 }
 
 /// The functions jsonb_path_exists(), jsonb_path_match(),
@@ -1122,18 +1122,18 @@ fn args(a: &[Datum]) -> PgResult<(&Jb, std::rc::Rc<JsonPath>, Option<&Jb>, bool)
 pub fn call(op: PathOp, a: &[Datum], warnings: &mut Vec<String>) -> PgResult<Datum> {
     let (json, path, vars, silent) = args(a)?;
     match op {
-        PathOp::Exists { tz } => execute(&path, vars, json, !silent, tz, false, warnings, |r, _| Ok(r.map_or(Datum::Null, Datum::Bool))),
-        PathOp::Match { tz } => execute(&path, vars, json, !silent, tz, true, warnings, |_, found| match &found[..] {
+        PathOp::Exists { tz } => execute(path, vars, json, !silent, tz, false, warnings, |r, _| Ok(r.map_or(Datum::Null, Datum::Bool))),
+        PathOp::Match { tz } => execute(path, vars, json, !silent, tz, true, warnings, |_, found| match &found[..] {
             [Val::J(j)] if matches!(**j, Jb::Bool(_)) => Ok(Datum::Bool(matches!(**j, Jb::Bool(true)))),
             [Val::J(j)] if matches!(**j, Jb::Null) => Ok(Datum::Null),
             _ if silent => Ok(Datum::Null),
             _ => Err(PgError::new(SINGLETON_REQUIRED, "single boolean result is expected")),
         }),
         PathOp::QueryArray { tz } => {
-            execute(&path, vars, json, !silent, tz, true, warnings, |_, found| Ok(datum(Jb::Arr(found.into_iter().map(Val::into_jb).collect()))))
+            execute(path, vars, json, !silent, tz, true, warnings, |_, found| Ok(datum(Jb::Arr(found.into_iter().map(Val::into_jb).collect()))))
         }
         PathOp::QueryFirst { tz } => {
-            execute(&path, vars, json, !silent, tz, true, warnings, |_, found| Ok(found.into_iter().next().map_or(Datum::Null, |v| datum(v.into_jb()))))
+            execute(path, vars, json, !silent, tz, true, warnings, |_, found| Ok(found.into_iter().next().map_or(Datum::Null, |v| datum(v.into_jb()))))
         }
     }
 }
@@ -1141,5 +1141,5 @@ pub fn call(op: PathOp, a: &[Datum], warnings: &mut Vec<String>) -> PgResult<Dat
 /// jsonb_path_query()
 pub fn query(tz: bool, a: &[Datum], warnings: &mut Vec<String>) -> PgResult<Vec<Datum>> {
     let (json, path, vars, silent) = args(a)?;
-    execute(&path, vars, json, !silent, tz, true, warnings, |_, found| Ok(found.into_iter().map(|v| datum(v.into_jb())).collect()))
+    execute(path, vars, json, !silent, tz, true, warnings, |_, found| Ok(found.into_iter().map(|v| datum(v.into_jb())).collect()))
 }

@@ -55,7 +55,6 @@ pub enum DataType {
     /// json: validated text
     Json,
     Jsonb,
-    /// the text that jsonpath_out() gives (adt/jsonpath.rs)
     JsonPath,
     /// record: an anonymous row (ROW(...))
     Record,
@@ -640,6 +639,7 @@ pub enum Datum {
     Bytea(std::sync::Arc<Vec<u8>>),
     /// jsonb (json is Text)
     Jsonb(std::sync::Arc<crate::adt::json::Jb>),
+    JsonPath(std::sync::Arc<crate::adt::jsonpath::JsonPath>),
     /// a value of an enum: its pg_enum oid, and where it is in the order
     Enum(u32, f64),
 }
@@ -766,6 +766,7 @@ impl Datum {
             Datum::Bit(v) => crate::adt::varbit::varbit_out(v),
             Datum::Bytea(v) => crate::adt::bytea::byteaout(v),
             Datum::Jsonb(j) => j.to_text(),
+            Datum::JsonPath(p) => p.to_string(),
             Datum::Enum(o, _) => crate::pgtype::enum_label(*o).map_or_else(|| o.to_string(), |l| l.1),
         })
     }
@@ -1103,7 +1104,7 @@ pub fn datum_from_text(s: &str, ty: &DataType) -> PgResult<Datum> {
         DataType::Bytea => crate::adt::bytea::datum(crate::adt::bytea::byteain(s)?),
         DataType::Json => crate::adt::json::json_in(s)?,
         DataType::Jsonb => crate::adt::json::datum(crate::adt::json::jsonb_in(s)?),
-        DataType::JsonPath => Datum::Text(crate::adt::jsonpath::jsonpath_in(s)?),
+        DataType::JsonPath => crate::adt::jsonpath::jsonpath_in(s)?,
         DataType::Array(e) => array_in(s, e, &mut |v| datum_from_text(v, e))?,
         DataType::Varchar(n) => Datum::Text(check_length(s, *n, false)?),
         DataType::Char(n) => Datum::Text(check_length(s, Some(*n).filter(|n| *n > 0), true)?),

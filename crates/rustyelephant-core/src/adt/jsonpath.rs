@@ -2,12 +2,12 @@
 //! jsonpath_gram.y and jsonpath.c (PostgreSQL 19.0). The executor is in
 //! jsonpath_exec.rs.
 //!
-//! A jsonpath value is kept as the text that jsonpath_out() gives, which
-//! reads back as the same path; it is parsed again to be executed.
+//! A jsonpath value is the parsed path. What jsonpath_out() prints does not
+//! always read back as the same one: it leaves the parentheses out of
+//! ($.a + 1).string() inside of a comparison. to_stored() has them.
 
-use std::cell::RefCell;
 use std::fmt::Write;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::json::escape_json;
 use super::regexp::{self, REG_ADVANCED, REG_ICASE, REG_NLANCH, REG_NLSTOP, REG_QUOTE};
@@ -127,13 +127,13 @@ static METHODS: &[(&str, Method)] = &[
 pub const ANY_LAST: u32 = u32::MAX;
 
 /// JsonPathParseItem: an item and what follows it
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Item {
     pub kind: Kind,
     pub next: Option<Box<Item>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Kind {
     Null,
     String(String),
@@ -160,7 +160,7 @@ pub enum Kind {
 }
 
 /// JsonPath
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct JsonPath {
     pub lax: bool,
     pub expr: Item,
@@ -1079,20 +1079,9 @@ pub fn parse(src: &str) -> PgResult<JsonPath> {
     Ok(JsonPath { lax, expr })
 }
 
-/// jsonpath_in(): the text of the value
-pub fn jsonpath_in(src: &str) -> PgResult<String> {
-    Ok(parse(src)?.to_string())
-}
-
-/// The path of a value, parsed; the last one is kept
-pub fn detoast(text: &str) -> PgResult<Rc<JsonPath>> {
-    thread_local!(static LAST: RefCell<Option<(String, Rc<JsonPath>)>> = const { RefCell::new(None) });
-    if let Some(p) = LAST.with(|l| l.borrow().as_ref().filter(|(t, _)| t == text).map(|(_, p)| p.clone())) {
-        return Ok(p);
-    }
-    let p = Rc::new(parse(text)?);
-    LAST.with(|l| *l.borrow_mut() = Some((text.to_string(), p.clone())));
-    Ok(p)
+/// jsonpath_in()
+pub fn jsonpath_in(src: &str) -> PgResult<crate::types::Datum> {
+    Ok(crate::types::Datum::JsonPath(Arc::new(parse(src)?)))
 }
 
 // ----------------------------------------------------------------------
@@ -1116,19 +1105,36 @@ fn priority(k: &Kind) -> u32 {
 
 impl std::fmt::Display for JsonPath {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text(false))
+    }
+}
+
+impl JsonPath {
+    /// A text that reads back as the same path
+    pub fn to_stored(&self) -> String {
+        self.text(true)
+    }
+
+    fn text(&self, exact: bool) -> String {
         let mut out = String::new();
         if !self.lax {
             out.push_str("strict ");
         }
-        print(&mut out, &self.expr, false, true);
-        f.write_str(&out)
+        print(&mut out, &self.expr, false, true, exact);
+        out
     }
 }
 
 /// printJsonPathItem()
-fn print(out: &mut String, v: &Item, in_key: bool, brackets: bool) {
-    let arg = |out: &mut String, a: &Item| print(out, a, false, priority(&a.kind) <= priority(&v.kind));
-    let plain = |out: &mut String, a: &Item| print(out, a, false, false);
+/// `exact`: with all parentheses that are needed to read it back
+fn print(out: &mut String, v: &Item, in_key: bool, brackets: bool, exact: bool) {
+    let arg = |out: &mut String, a: &Item| print(out, a, false, priority(&a.kind) <= priority(&v.kind), exact);
+    let plain = |out: &mut String, a: &Item| print(out, a, false, false, exact);
+    let operator = matches!(v.kind, Kind::Binary(..) | Kind::Plus(_) | Kind::Minus(_) | Kind::LikeRegex { .. });
+    let group = exact && v.next.is_some() && !(operator && brackets) && (operator || matches!(v.kind, Kind::Not(_) | Kind::IsUnknown(_) | Kind::Exists(_)));
+    if group {
+        out.push('(');
+    }
     let open = |out: &mut String| if brackets { out.push('(') };
     let close = |out: &mut String| if brackets { out.push(')') };
     match &v.kind {
@@ -1237,7 +1243,47 @@ fn print(out: &mut String, v: &Item, in_key: bool, brackets: bool) {
             out.push(')');
         }
     }
+    if group {
+        out.push(')');
+    }
     if let Some(n) = &v.next {
-        print(out, n, true, true);
+        print(out, n, true, true, exact);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn printed_and_stored() {
+        // the input, jsonpath_out(), and what is stored if it differs
+        for (src, out, stored) in [
+            ("$.a[*] ? (@.b > 1).c", "$.\"a\"[*]?(@.\"b\" > 1).\"c\"", None),
+            ("1 == ($.a % 0x1F).string()", "(1 == $.\"a\" % 31.string())", Some("(1 == ($.\"a\" % 31).string())")),
+            ("strict (!($ == 1)).type()", "strict !($ == 1).type()", Some("strict (!($ == 1)).type()")),
+            ("(-1).type()", "(-1).type()", None),
+            ("-$.a", "(-$.\"a\")", None),
+            ("$.** {2 to last}", "$.**{2 to last}", None),
+        ] {
+            let p = parse(src).unwrap();
+            assert_eq!(p.to_string(), out);
+            assert_eq!(p.to_stored(), stored.unwrap_or(out));
+            assert_eq!(parse(&p.to_stored()).unwrap(), p, "{src}");
+        }
+    }
+
+    #[test]
+    fn errors() {
+        for (src, message) in [
+            ("", "invalid input syntax for type jsonpath: \"\""),
+            ("$ ? (@.a", "syntax error at end of jsonpath input"),
+            ("@ + 1", "@ is not allowed in root expressions"),
+            ("$[1].last + last", "LAST is allowed only in array subscripts"),
+            ("1a", "trailing junk after numeric literal at or near \"1a\" of jsonpath input"),
+            ("\"abc", "unterminated quoted string at end of jsonpath input"),
+        ] {
+            assert_eq!(parse(src).unwrap_err().message, message, "{src}");
+        }
     }
 }

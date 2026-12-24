@@ -1233,7 +1233,7 @@ pub fn decode_datetime(fields: &Fields, time_only: bool) -> Dt<Decoded> {
         if fmask & DTK_TIME_M != DTK_TIME_M {
             return Err(BadFormat);
         }
-        if let Some(Tz::Fixed(o, _)) = &named_tz {
+        if let Some(o) = named_tz.as_ref().and_then(|z| z.fixed_offset()) {
             if has_mod {
                 return Err(BadFormat);
             }
@@ -1350,8 +1350,9 @@ pub fn decode_interval(fields: &Fields, range: u32) -> Dt<(ItmIn, Special)> {
     // SQL's syntax: a leading minus is for all fields, unless another has
     // a sign too
     let force_negative = crate::datetime::ctx().interval_style == IntervalStyle::SqlStandard && nf > 0 && fields[0].1.starts_with('-') && !fields[1..].iter().any(|f| signed(&f.1));
-    // the unit of the next number; 0 is IGNORE_DTF: none seen yet
-    let mut unit = 0;
+    // the unit of the next number (IGNORE_DTF: none seen yet)
+    const NO_UNIT: i32 = -1;
+    let mut unit = NO_UNIT;
     // backwards, so that units come before their values
     for (i, (ft, f)) in fields.iter().enumerate().rev() {
         let f = f.as_str();
@@ -1388,7 +1389,7 @@ pub fn decode_interval(fields: &Fields, range: u32) -> Dt<(ItmIn, Special)> {
                     }
                     // otherwise, fall through to the number case
                 }
-                if unit == 0 {
+                if unit == NO_UNIT {
                     // the typmod says what a number without a unit is
                     unit = match range {
                         r if r == INTERVAL_YEAR => DTK_YEAR,
