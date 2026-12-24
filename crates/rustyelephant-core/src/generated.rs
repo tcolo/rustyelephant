@@ -473,9 +473,9 @@ fn walk(p: Plan) -> (Plan, Map) {
             let (p, m) = walk(*input);
             (Plan::OneTimeFilter { input: Box::new(p), qual: on(&m, qual) }, m)
         }
-        Plan::Sort { input, keys: k } => {
+        Plan::Sort { input, keys: k, presorted } => {
             let (p, m) = walk(*input);
-            (Plan::Sort { input: Box::new(p), keys: keys(&m, k) }, m)
+            (Plan::Sort { input: Box::new(p), keys: keys(&m, k), presorted }, m)
         }
         Plan::LockRows { input, marks, alone } => {
             let (p, m) = walk(*input);
@@ -489,22 +489,22 @@ fn walk(p: Plan) -> (Plan, Map) {
             let (p, m) = walk(*input);
             (Plan::Project { input: Box::new(p), exprs: all(&m, exprs) }, None)
         }
-        Plan::Agg { input, group_keys, sets, aggs } => {
+        Plan::Agg { input, group_keys, sets, aggs, how } => {
             let (p, m) = walk(*input);
             let aggs = aggs.into_iter().map(|a| AggSpec { args: all(&m, a.args.clone()), filter: a.filter.clone().map(|f| on(&m, f)), order: keys(&m, a.order.clone()), ..a }).collect();
-            (Plan::Agg { input: Box::new(p), group_keys: all(&m, group_keys), sets, aggs }, None)
+            (Plan::Agg { input: Box::new(p), group_keys: all(&m, group_keys), sets, aggs, how }, None)
         }
         // (the results of the window functions come after the input's columns)
-        Plan::WindowAgg { input, windows, funcs } => {
+        Plan::WindowAgg { input, windows, funcs, sorted } => {
             // (the results of the functions come after the input's columns,
             // and are counted from the end)
             let (p, m) = walk(*input);
             let windows = windows.into_iter().map(|w| WindowClause { partition: all(&m, w.partition.clone()), order: keys(&m, w.order.clone()), ..w }).collect();
             let funcs = funcs.into_iter().map(|f| WinFunc { args: all(&m, f.args.clone()), filter: f.filter.clone().map(|x| on(&m, x)), ..f }).collect();
-            (Plan::WindowAgg { input: Box::new(p), windows, funcs }, m)
+            (Plan::WindowAgg { input: Box::new(p), windows, funcs, sorted }, m)
         }
         Plan::Unique { input, width } => (Plan::Unique { input: Box::new(plain(*input)), width }, None),
-        Plan::DistinctOn { input, keys } => (Plan::DistinctOn { input: Box::new(plain(*input)), keys }, None),
+        Plan::DistinctOn { input, keys, sorted } => (Plan::DistinctOn { input: Box::new(plain(*input)), keys, sorted }, None),
         Plan::Trim { input, width } => (Plan::Trim { input: Box::new(plain(*input)), width }, None),
         Plan::SetOp { op, all, left, right } => (Plan::SetOp { op, all, left: Box::new(plain(*left)), right: Box::new(plain(*right)) }, None),
         Plan::RecursiveUnion { id, all, nonrec, rec } => (Plan::RecursiveUnion { id, all, nonrec: Box::new(plain(*nonrec)), rec: Box::new(plain(*rec)) }, None),

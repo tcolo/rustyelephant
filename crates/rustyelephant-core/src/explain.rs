@@ -120,6 +120,30 @@ pub fn options(list: &[crate::ast::ExplainOption]) -> PgResult<Options> {
 // Instrumentation (instrument.c)
 // ----------------------------------------------------------------------
 
+/// TuplesortInstrumentation, IncrementalSortGroupInfo
+#[derive(Clone, Copy, Default, Debug)]
+pub struct SortInfo {
+    pub groups: u64,
+    /// 1: top-N heapsort, 2: quicksort
+    pub methods: u8,
+    /// in kB, of all groups and of the largest one
+    pub total: u64,
+    pub peak: u64,
+}
+
+impl SortInfo {
+    pub fn add(&mut self, o: SortInfo) {
+        self.groups += o.groups;
+        self.methods |= o.methods;
+        self.total += o.total;
+        self.peak = self.peak.max(o.peak);
+    }
+
+    fn names(&self) -> Vec<String> {
+        [(1, "top-N heapsort"), (2, "quicksort")].iter().filter(|m| self.methods & m.0 != 0).map(|m| m.1.to_string()).collect()
+    }
+}
+
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Instr {
     pub loops: u64,
@@ -130,6 +154,10 @@ pub struct Instr {
     /// were read in the table
     pub searches: u64,
     pub heap: u64,
+    /// Memoize: hits, misses, evictions, overflows, and the most bytes
+    pub cache: [u64; 5],
+    /// Sort; or the full and the presorted groups of an incremental sort
+    pub sort: [SortInfo; 2],
     /// time until the first row, and in all (without the consumers' time)
     pub startup: Duration,
     pub total: Duration,
@@ -154,6 +182,9 @@ impl Instrumentation {
         e.fetched += i.fetched;
         e.searches += i.searches;
         e.heap += i.heap;
+        (0..4).for_each(|k| e.cache[k] += i.cache[k]);
+        e.cache[4] = e.cache[4].max(i.cache[4]);
+        (0..2).for_each(|k| e.sort[k].add(i.sort[k]));
         e.startup += i.startup;
         e.total += i.total;
     }
@@ -345,6 +376,12 @@ struct Ex {
     cte: Option<String>,
     /// an index scan for each row of the outer side
     looked_up: bool,
+    /// Memoize: the values it keeps rows for, and does it compare their
+    /// bytes?
+    cached: Vec<Node>,
+    binary: bool,
+    memo: crate::costsize::Memoized,
+    lookups: f64,
     /// of a hash join
     batches: f64,
     /// a system catalog: its oid column comes first, and is unique
@@ -440,6 +477,8 @@ struct Explainer<'a> {
     subs: Vec<(&'static str, String, Ex)>,
     inits: Vec<(usize, (&'static str, String, Ex))>,
     windows: usize,
+    /// enable_incremental_sort
+    incsort: bool,
 }
 
 /// A column of the node below, as an upper node prints it: an expression
@@ -580,6 +619,7 @@ impl<'a> Explainer<'a> {
             subnames: HashMap::new(),
             counts: HashMap::new(),
             shown_subs: HashSet::new(),
+            incsort: true,
             subs: vec![],
             inits: vec![],
             windows: 0,
@@ -1652,8 +1692,13 @@ impl Explainer<'_> {
                 ex.children = vec![l, inner];
                 shown(ex, out)
             }
-            Plan::IndexNestLoop { join, left, table, index, keys, qual, rel, bitmap, only, .. } => {
-                let (l, lout) = self.child(left, env);
+            Plan::IndexNestLoop { join, left, table, index, keys, lower, upper, own, memo, qual, rel, bitmap, only, .. } => {
+                let (mut l, lout) = self.child(left, env);
+                let (mut below_sort, mut lx) = (&**left, &mut l);
+                while let Plan::Sort { input, .. } = below_sort {
+                    (below_sort, lx) = (&**input, &mut lx.children[0]);
+                }
+                lx.unified = *join == JoinType::Inner && matches!(below_sort, Plan::Unique { .. } | Plan::DistinctOn { .. });
                 let lw = lout.len();
                 let s = self.scan(p, "Index Scan", "Relation Name", rel);
                 self.rtable += 1;
@@ -1668,7 +1713,8 @@ impl Explainer<'_> {
                 let cols: Vec<BExpr> = cols.iter().map(shift).collect();
                 let pred: Vec<BExpr> = pred.iter().map(shift).collect();
                 let (mut conds, mut rest) = (Vec::new(), Vec::new());
-                for c in qual.iter().flat_map(conjuncts) {
+                let next = keys[0].len();
+                for c in own.iter().flat_map(conjuncts) {
                     let side = |x: &BExpr| cols.iter().position(|k| crate::optimizer::is_key(x, k));
                     let hit = match c {
                         BExpr::Cmp { op: CmpOp::Eq, left: a, right: b } if keys.len() == 1 => match (side(a), side(b)) {
@@ -1676,6 +1722,23 @@ impl Explainer<'_> {
                             (Some(k), _) if keys[0].get(k) == Some(&**b) => Some((k, true)),
                             _ => None,
                         },
+                        BExpr::Cmp { op, left: a, right: b } => {
+                            let is = |op: CmpOp, k: &BExpr, v: &BExpr| {
+                                let (b, incl) = match op {
+                                    CmpOp::Gt => (lower, false),
+                                    CmpOp::Ge => (lower, true),
+                                    CmpOp::Lt => (upper, false),
+                                    CmpOp::Le => (upper, true),
+                                    _ => return false,
+                                };
+                                side(k) == Some(next) && b.as_ref().is_some_and(|b| b.0 == *v && b.1 == incl)
+                            };
+                            if is(*op, a, b) {
+                                Some((next, true))
+                            } else {
+                                is(crate::optimizer::flipped(*op), b, a).then_some((next, false))
+                            }
+                        }
                         _ => None,
                     };
                     let n = self.expr(c, &seen, env);
@@ -1708,15 +1771,35 @@ impl Explainer<'_> {
                 inner.ex.children.iter_mut().for_each(|c| c.key = inner_key);
                 self.take_subs(&mut inner.ex);
                 inner.ex.output = inner.out;
+                let mut inner = inner.ex;
+                if let Some(m) = memo {
+                    let output = inner.output.iter().cloned().map(below).collect();
+                    let cached = m.keys.iter().map(|k| self.expr(k, &seen, env)).collect();
+                    inner.looked_up = false;
+                    inner = Ex { children: vec![inner], output, projects: false, looked_up: true, cached, binary: m.binary, key: node_key(p) + 2, ..Ex::new("Memoize", p) };
+                }
                 let mut ex = Ex::new("Nested Loop", p);
                 Self::join_name(&mut ex, "Nested Loop", *join);
-                ex.children = vec![l, inner.ex];
+                if let Some(q) = qual {
+                    let quals = conjuncts(q).into_iter().map(|c| self.expr(c, &out, env)).collect();
+                    ex.props.push(("Join Filter", Prop::Upper(quals)));
+                    self.take_subs(&mut ex);
+                }
+                ex.children = vec![l, inner];
                 shown(ex, out)
             }
-            Plan::Agg { input, group_keys, sets, aggs } => {
+            Plan::Agg { input, group_keys, sets, aggs, how } => {
                 let (mut c, cols) = self.child(input, env);
                 let group_keys = if sets.is_empty() { &group_keys[..] } else { &group_keys[..group_keys.len() - 1] };
                 let sort = if sets.is_empty() { crate::exec::presorted_aggregates(group_keys, aggs).0 } else { vec![] };
+                // (planned: the sort is a node of its own)
+                let ordered = !sort.is_empty();
+                let sort = if how.sorted { vec![] } else { sort };
+                c.for_aggregates = ordered && matches!(c.sname, "Sort" | "Incremental Sort");
+                if how.sorted {
+                    // (make_group_input_target(): the scan computes the keys)
+                    Self::computed_below(&mut c);
+                }
                 let own = c.output.clone();
                 let mut ex = Ex::new("Aggregate", p);
                 let keys: Vec<Node> = group_keys.iter().map(|k| self.expr(k, &own, env)).collect();
@@ -1724,12 +1807,16 @@ impl Explainer<'_> {
                     let ks = sort.iter().map(|k| (below(self.expr(k.expr, &own, env)), sort_options(k.desc, k.nulls_first))).collect();
                     let output = c.output.iter().cloned().map(below).collect();
                     let rows = node_key(input);
-                    c = Ex { children: vec![c], output, projects: false, derived: Some((rows, rows)), props: vec![("Sort Key", Prop::Keys(ks))], ..Ex::new("Sort", p) };
+                    c = Ex { children: vec![c], output, projects: false, derived: Some((rows, rows)), props: vec![("Sort Key", Prop::Keys(ks))], for_aggregates: true, ..Ex::new("Sort", p) };
                 }
                 (ex.pname, ex.strategy) = match (group_keys.is_empty(), sort.is_empty()) {
                     (true, _) => ("Aggregate".into(), Some("Plain")),
-                    (false, true) => ("HashAggregate".into(), Some("Hashed")),
-                    (false, false) => ("GroupAggregate".into(), Some("Sorted")),
+                    (false, true) if how.sorted && aggs.is_empty() => {
+                        ex.sname = "Group";
+                        ("Group".into(), None)
+                    }
+                    (false, true) if !how.sorted => ("HashAggregate".into(), Some("Hashed")),
+                    (false, _) => ("GroupAggregate".into(), Some("Sorted")),
                 };
                 // show_grouping_sets(): those that are hashed, and the empty ones
                 if !sets.is_empty() {
@@ -1745,8 +1832,11 @@ impl Explainer<'_> {
                     list.extend((0..empty).map(|_| ("Group Key", vec![])));
                     ex.props.push(("Grouping Sets", Prop::Sets(list)));
                 } else if !keys.is_empty() {
-                    let ks = keys.iter().cloned().map(|k| (if sort.is_empty() { k } else { below(k) }, String::new())).collect();
-                    ex.props.push(("Group Key", Prop::Keys(ks)));
+                    let by = how.by.clone().unwrap_or_else(|| (0..keys.len()).collect());
+                    let ks: Vec<(Node, String)> = by.iter().map(|k| keys[*k].clone()).map(|k| (if sort.is_empty() && !matches!(c.sname, "Sort" | "Incremental Sort") { k } else { below(k) }, String::new())).collect();
+                    if !ks.is_empty() {
+                        ex.props.push(("Group Key", Prop::Keys(ks)));
+                    }
                 }
                 let mut out: Vec<Node> = keys.into_iter().map(below).collect();
                 if !sets.is_empty() {
@@ -1759,7 +1849,7 @@ impl Explainer<'_> {
                 ex.children.push(c);
                 shown(ex, out)
             }
-            Plan::WindowAgg { input, windows, funcs } => self.window_agg(p, input, windows, funcs, env),
+            Plan::WindowAgg { input, windows, funcs, sorted } => self.window_agg(p, input, windows, funcs, *sorted, env),
             Plan::Project { input, exprs } if exprs.iter().any(BExpr::returns_set) => {
                 let (c, cols) = self.child(input, env);
                 let mut ex = Ex { projects: false, ..Ex::new("ProjectSet", p) };
@@ -1799,15 +1889,20 @@ impl Explainer<'_> {
                 let ex = Ex { pname: "HashAggregate".into(), strategy: Some("Hashed"), props: vec![("Group Key", Prop::Keys(keys))], children: vec![c], ..Ex::new("Aggregate", p) };
                 shown(ex, out)
             }
-            Plan::DistinctOn { input, keys } => {
+            Plan::DistinctOn { input, keys, .. } => {
                 let (c, out) = self.child(input, env);
                 let call = keys.iter().filter_map(|k| out.get(*k).cloned()).collect();
                 shown(Ex { call, children: vec![c], projects: false, ..Ex::new("Unique", p) }, out)
             }
-            Plan::Sort { input, keys } => {
+            Plan::Sort { input, keys, presorted } => {
                 let (c, out) = self.child(input, env);
-                let ks = keys.iter().map(|k| (self.expr(&k.expr, &out, env), sort_options(k.desc, k.nulls_first))).collect();
-                let mut ex = Ex { children: vec![c], projects: false, props: vec![("Sort Key", Prop::Keys(ks))], ..Ex::new("Sort", p) };
+                let ks: Vec<(Node, String)> = keys.iter().map(|k| (self.expr(&k.expr, &out, env), sort_options(k.desc, k.nulls_first))).collect();
+                // (without their directions)
+                let first = ks[..*presorted].iter().map(|k| (k.0.clone(), String::new())).collect();
+                let mut ex = Ex { children: vec![c], projects: false, props: vec![("Sort Key", Prop::Keys(ks))], ..Ex::new(if *presorted > 0 { "Incremental Sort" } else { "Sort" }, p) };
+                if *presorted > 0 {
+                    ex.props.push(("Presorted Key", Prop::Keys(first)));
+                }
                 self.take_subs(&mut ex);
                 shown(ex, out)
             }
@@ -1908,13 +2003,18 @@ impl Explainer<'_> {
     }
 
     /// One WindowAgg for each window, over a Sort by its keys
-    fn window_agg(&mut self, p: &Plan, input: &Plan, windows: &[WindowClause], funcs: &[WinFunc], env: &Env) -> Shown {
+    fn window_agg(&mut self, p: &Plan, input: &Plan, windows: &[WindowClause], funcs: &[WinFunc], there: bool, env: &Env) -> Shown {
         let (mut c, mut cols) = self.child(input, env);
         let ncols = cols.len();
         let rows = node_key(input);
         let base = self.windows;
         self.windows += windows.len();
+        if there {
+            Self::computed_below(&mut c);
+        }
         let mut results: Vec<Node> = vec![Node::Raw("?".into(), DataType::Text); funcs.len()];
+        // what the rows are sorted by so far
+        let mut have: Vec<(Node, String)> = Vec::new();
         for (wi, w) in windows.iter().enumerate() {
             let own: Vec<Node> = c.output.clone();
             // name_active_windows()
@@ -1938,8 +2038,19 @@ impl Explainer<'_> {
                         ks.push(k.clone());
                     }
                 }
-                let output = c.output.iter().cloned().map(below).collect();
-                c = Ex { children: vec![c], output, projects: false, derived: Some((rows, rows)), props: vec![("Sort Key", Prop::Keys(ks))], ..Ex::new("Sort", p) };
+                let common = ks.iter().zip(&have).take_while(|(a, b)| a == b).count();
+                if (wi > 0 || !there) && common < ks.len() {
+                    let output = c.output.iter().cloned().map(below).collect();
+                    let common = if self.incsort { common } else { 0 };
+                    let mut props = vec![("Sort Key", Prop::Keys(ks.clone()))];
+                    if common > 0 {
+                        props.push(("Presorted Key", Prop::Keys(ks[..common].iter().map(|k| (k.0.clone(), String::new())).collect())));
+                    }
+                    c = Ex { children: vec![c], output, projects: false, derived: Some((rows, rows)), props, ..Ex::new(if common > 0 { "Incremental Sort" } else { "Sort" }, p) };
+                    have = ks;
+                } else if wi == 0 {
+                    have = ks;
+                }
             }
             for (i, f) in funcs.iter().enumerate().filter(|(_, f)| f.winref == wi) {
                 results[i] = self.window_func(f, &name, &cols, env);
@@ -1962,6 +2073,17 @@ impl Explainer<'_> {
             cols.push(if f.winref + 1 == windows.len() { r } else { below(r) });
         }
         Shown { ex: c, out: cols, pending: None, trimmed: false }
+    }
+
+    /// The keys of a sort, as the node below it has computed them
+    fn computed_below(c: &mut Ex) {
+        if matches!(c.sname, "Sort" | "Incremental Sort") {
+            for (_, p) in &mut c.props {
+                if let Prop::Keys(ks) = p {
+                    ks.iter_mut().for_each(|k| k.0 = below(k.0.clone()));
+                }
+            }
+        }
     }
 
     fn window_func(&mut self, f: &WinFunc, window: &str, cols: &[Node], env: &Env) -> Node {
@@ -2457,6 +2579,68 @@ impl Printer<'_> {
                 }
             }
         }
+        // show_sort_info(), show_incremental_sort_info()
+        if self.o.analyze && matches!(ex.sname, "Sort" | "Incremental Sort") {
+            let sort = self.instr.and_then(|i| i.nodes.borrow().get(&ex.key).map(|i| i.sort)).unwrap_or_default();
+            if ex.sname == "Sort" && sort[0].groups > 0 {
+                let method = sort[0].names().join(", ");
+                if text {
+                    self.w.spaces();
+                    self.w.buf.push_str(&format!("Sort Method: {method}  Memory: {}kB\n", sort[0].peak));
+                } else {
+                    self.w.text("Sort Method", &method);
+                    self.w.raw("Sort Space Used", &sort[0].peak.to_string());
+                    self.w.text("Sort Space Type", "Memory");
+                }
+            } else if ex.sname == "Incremental Sort" {
+                for (i, label) in sort.iter().zip(["Full-sort", "Pre-sorted"]).filter(|i| i.0.groups > 0) {
+                    let (names, average, peak) = (i.names(), i.total / i.groups, i.peak);
+                    if text {
+                        self.w.spaces();
+                        let s = if names.len() > 1 { "s" } else { "" };
+                        self.w.buf.push_str(&format!("{label} Groups: {}  Sort Method{s}: {}  Average Memory: {average}kB  Peak Memory: {peak}kB\n", i.groups, names.join(", ")));
+                        continue;
+                    }
+                    let name = format!("{label} Groups");
+                    self.w.open("Incremental Sort Groups", Some(&name), true);
+                    self.w.raw("Group Count", &i.groups.to_string());
+                    self.w.list("Sort Methods Used", &names);
+                    self.w.open("Sort Space", Some("Sort Space Memory"), true);
+                    self.w.raw("Average Sort Space Used", &average.to_string());
+                    self.w.raw("Peak Sort Space Used", &peak.to_string());
+                    self.w.close("Sort Space", true);
+                    self.w.close("Incremental Sort Groups", true);
+                }
+            }
+        }
+        // show_memoize_info()
+        if ex.sname == "Memoize" {
+            let keys: Vec<String> = ex.cached.iter().map(|n| self.expr(n, upper)).collect();
+            self.w.text("Cache Key", &keys.join(", "));
+            self.w.text("Cache Mode", if ex.binary { "binary" } else { "logical" });
+            let m = &ex.memo;
+            if self.o.costs && text {
+                self.w.spaces();
+                self.w.buf.push_str(&format!("Estimates: capacity={:.0} distinct keys={:.0} lookups={:.0} hit percent={:.2}%\n", m.capacity, m.distinct, ex.lookups, m.hit * 100.0));
+            } else if self.o.costs {
+                self.w.raw("Estimated Capacity", &format!("{:.0}", m.capacity));
+                self.w.raw("Estimated Distinct Lookup Keys", &format!("{:.0}", m.distinct));
+                self.w.raw("Estimated Lookups", &format!("{:.0}", ex.lookups));
+                self.w.raw("Estimated Hit Percent", &format!("{:.2}", m.hit * 100.0));
+            }
+            let [hits, misses, evictions, overflows, bytes] = self.instr.and_then(|i| i.nodes.borrow().get(&ex.key).map(|i| i.cache)).unwrap_or_default();
+            if self.o.analyze && misses > 0 {
+                let kb = bytes.div_ceil(1024);
+                if text {
+                    self.w.spaces();
+                    self.w.buf.push_str(&format!("Hits: {hits}  Misses: {misses}  Evictions: {evictions}  Overflows: {overflows}  Memory Usage: {kb}kB\n"));
+                } else {
+                    for (name, n) in [("Cache Hits", hits), ("Cache Misses", misses), ("Cache Evictions", evictions), ("Cache Overflows", overflows), ("Peak Memory Usage", kb)] {
+                        self.w.raw(name, &n.to_string());
+                    }
+                }
+            }
+        }
         if !ex.filter.is_empty() {
             let s = self.quals(&ex.filter, if ex.is_scan { self.o.verbose || ex.pname == "Subquery Scan" } else { upper });
             self.w.text("Filter", &s);
@@ -2551,6 +2735,7 @@ pub struct Statement<'a> {
 pub fn estimate(cat: &Catalog, s: &crate::optimizer::Settings, p: &Plan, width: usize) -> (crate::costsize::Cost, Vec<(crate::selfuncs::ColInfo, DataType)>) {
     let reg = Registry::default();
     let mut e = Explainer::new(cat, &reg, &[], &[], false);
+    e.incsort = s.enable.incsort;
     e.number(p);
     e.name_relations(p);
     let q = Query { plan: p.clone(), columns: vec![] };
@@ -2566,6 +2751,7 @@ pub fn estimate(cat: &Catalog, s: &crate::optimizer::Settings, p: &Plan, width: 
 /// ExplainOnePlan(): the rows of the result
 pub fn explain(cat: &Catalog, reg: &Registry, o: Options, st: &Statement) -> Vec<String> {
     let mut e = Explainer::new(cat, reg, st.params, st.param_types, o.verbose);
+    e.incsort = st.settings.enable.incsort;
     // the WITH queries are planned first, but come later in the range table
     let mut subqueries = Vec::new();
     for (_, q, _) in st.ctes {

@@ -387,16 +387,19 @@ pub enum Plan {
     /// With no group keys, always yields exactly one row (plain aggregation).
     /// `sets`: the keys of each grouping set. The others are NULL in its
     /// rows, and the last key is not one: it is the number of the set.
-    Agg { input: Box<Plan>, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, aggs: Vec<AggSpec> },
+    Agg { input: Box<Plan>, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, aggs: Vec<AggSpec>, how: Grouping },
     /// WindowAgg nodes (one per window clause, in processing order)
-    WindowAgg { input: Box<Plan>, windows: Vec<WindowClause>, funcs: Vec<WinFunc> },
+    /// `sorted`: the input is in the order that the first one wants
+    WindowAgg { input: Box<Plan>, windows: Vec<WindowClause>, funcs: Vec<WinFunc>, sorted: bool },
     Project { input: Box<Plan>, exprs: Vec<BExpr> },
     /// DISTINCT over the first `width` columns
     Unique { input: Box<Plan>, width: usize },
     /// DISTINCT ON: the first row (in the input's order) of each group of
     /// equal `keys` columns
-    DistinctOn { input: Box<Plan>, keys: Vec<usize> },
-    Sort { input: Box<Plan>, keys: Vec<SortKey> },
+    /// `sorted`: rows with equal keys come together
+    DistinctOn { input: Box<Plan>, keys: Vec<usize>, sorted: bool },
+    /// `presorted`: the input is in the order of so many of the keys
+    Sort { input: Box<Plan>, keys: Vec<SortKey>, presorted: usize },
     Limit { input: Box<Plan>, limit: Option<BExpr>, offset: Option<BExpr> },
     SetOp { op: crate::ast::SetOp, all: bool, left: Box<Plan>, right: Box<Plan> },
     /// precomputed rows (system catalog relations)
@@ -437,6 +440,14 @@ pub enum Plan {
         /// one expression per key column, over the left row; several
         /// alternatives for conditions joined by OR
         keys: Vec<Vec<BExpr>>,
+        /// bounds of the key column after those, over the left row, too
+        lower: Option<(BExpr, bool)>,
+        upper: Option<(BExpr, bool)>,
+        /// the conditions of the inner scan, over the joined row
+        own: Option<BExpr>,
+        /// what the inner scan found is kept for rows with the same values
+        memo: Option<std::sync::Arc<Memo>>,
+        /// what else the join checks
         qual: Option<BExpr>,
         left_width: usize,
         right_width: usize,
@@ -446,6 +457,27 @@ pub enum Plan {
         /// an index-only scan: see `Plan::IndexScan`
         only: bool,
     },
+}
+
+/// How the groups of an aggregation are found
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Grouping {
+    /// the input is sorted by the keys (and by what ordered aggregates want
+    /// after them): each group's rows come together
+    pub sorted: bool,
+    /// the keys that matter, in that order (None: all, not planned)
+    pub by: Option<Vec<usize>>,
+}
+
+/// Memoize
+#[derive(Debug, Clone, PartialEq)]
+pub struct Memo {
+    /// the values that the inner side depends on, over the left row
+    pub keys: Vec<BExpr>,
+    /// (EXPLAIN says so)
+    pub binary: bool,
+    /// how many bytes it may keep
+    pub limit: f64,
 }
 
 /// How a join of two plans runs

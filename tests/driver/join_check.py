@@ -63,6 +63,8 @@ def cond(ts, depth=0):
         return f"{t}.{c} = {u}.{d}" if t != u else f"{t}.a = {t}.b"
     if r < 0.58:
         return f"{t}.c = {u}.c"
+    if r < 0.61:
+        return f"{t}.{c} between {u}.a and {u}.b" + R.choice(["", " + 2"])
     if r < 0.68:
         return f"{t}.{c} {R.choice(['<','>','<=','<>'])} {u}.{d}"
     if r < 0.76:
@@ -113,9 +115,14 @@ class G:
         if j == "full join":
             on = f"{R.choice(a)}.{R.choice('ab')} = {R.choice(b)}.{R.choice('ab')}" + ("" if R.random() < 0.6 else f" and {R.choice(a)}.b = {R.choice(b)}.a")
         else:
+            # (a join by the same key, maybe of a table with itself)
+            k = R.choice(["a", "b", "ab"])
+            x, y = R.choice(a), R.choice(b)
+            key = [f"{x}.{e} = {y}.{e}" for e in k] if R.random() < 0.3 else []
             on = (
                 " and ".join(
-                    ([f"{R.choice(a)}.{R.choice('ab')} = {R.choice(b)}.{R.choice('ab')}"] if R.random() < 0.8 else [])
+                    key
+                    + ([f"{R.choice(a)}.{R.choice('ab')} = {R.choice(b)}.{R.choice('ab')}"] if R.random() < 0.8 else [])
                     + [cond(ts) for _ in range(R.choice([0, 0, 1, 2]))]
                 )
                 or "true"
@@ -133,13 +140,19 @@ S = [
     "set enable_hashjoin=off;set enable_mergejoin=off;",
     "set enable_hashjoin=off;set enable_seqscan=off;set enable_nestloop=off;",
     "set enable_sort=off;set enable_hashjoin=off;",
+    "set enable_memoize=off;set enable_hashjoin=off;",
+    "set enable_incremental_sort=off;",
+    "set enable_self_join_elimination=off;",
+    "set work_mem='64kB';set enable_hashjoin=off;set enable_mergejoin=off;",
 ]
 qs = []
 for i in range(n):
     g = G()
     f, ts = g.item(R.choice([2, 2, 3, 3, 4, 5]))
     w = " and ".join(cond(ts) for _ in range(R.choice([0, 0, 1, 1, 2])))
-    cols = [f"{t}.{c}" for t in ts for c in "abc"]
+    # (what is read of a few relations only may leave the others out)
+    seen = ts if R.random() < 0.6 else R.sample(ts, R.randint(1, len(ts)))
+    cols = [f"{t}.{c}" for t in seen for c in "abc"]
     R.shuffle(cols)
     cols = cols[: R.randint(2, 7)]
     q = f"select count(*), sum(hashtext(s::text)::bigint) from (select {', '.join(cols)} from {f}" + (f" where {w}" if w else "") + ") s"

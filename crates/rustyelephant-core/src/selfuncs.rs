@@ -334,6 +334,12 @@ impl Estimator {
         s1
     }
 
+    /// The same, with conditions that compare with values of other relations
+    /// (two of those are no range)
+    pub fn with_params(&self, own: &[&Node], join: &[&Node]) -> f64 {
+        self.clauselist(own, None) * join.iter().map(|n| self.clause(n, None)).product::<f64>()
+    }
+
     /// clause_selectivity()
     pub fn clause(&self, n: &Node, join: Option<JoinSel>) -> f64 {
         let joins = |n: &Node| join.filter(|_| self.relids(n).len() > 1);
@@ -988,17 +994,25 @@ impl Estimator {
 
     /// estimate_num_groups()
     pub fn num_groups(&self, exprs: &[&Node], rows: f64, set_rows: &dyn Fn(&Node) -> f64) -> f64 {
+        self.groups(exprs, rows, set_rows).0
+    }
+
+    /// The same, and is it a guess (SELFLAG_USED_DEFAULT)?
+    pub fn groups(&self, exprs: &[&Node], rows: f64, set_rows: &dyn Fn(&Node) -> f64) -> (f64, bool) {
         let rows = clamp_row_est(rows);
         if exprs.is_empty() {
-            return 1.0;
+            return (1.0, false);
         }
         let (mut n, mut times) = (1.0, 1.0f64);
         let mut found: Vec<(Node, usize, f64)> = Vec::new();
+        let mut guess = false;
         let mut add = |this: &Self, e: &Node| {
             let rels = this.relids(e);
             let Some(&rel) = rels.first() else { return };
             if !found.iter().any(|f| f.0 == *e) {
-                found.push((e.clone(), rel, this.num_distinct(&this.examine(e)).0));
+                let (n, default) = this.num_distinct(&this.examine(e));
+                guess |= default;
+                found.push((e.clone(), rel, n));
             }
         };
         for e in exprs {
@@ -1021,7 +1035,7 @@ impl Estimator {
                 None
             });
             if vars.is_empty() && volatile(e) {
-                return rows;
+                return (rows, false);
             }
             vars.iter().for_each(|v| add(self, v));
         }
@@ -1043,7 +1057,7 @@ impl Estimator {
                 n *= clamp_row_est(distinct);
             }
         }
-        (n * times).ceil().min(rows).max(1.0)
+        ((n * times).ceil().min(rows).max(1.0), guess)
     }
 
     /// estimate_hash_bucket_stats(): (frequency of the most common value,

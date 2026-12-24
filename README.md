@@ -174,7 +174,7 @@ Constants are fixed when the index is made: `at > '2024-01-01'` means the moment
 
 A function in an index can be called more often for a row than PostgreSQL calls it, which only shows if it has side effects (it has to be immutable).
 
-Not yet: INCLUDE, `WITH (...)`, NULLS NOT DISTINCT, REINDEX, and other access methods than btree. A partial index is not used for a condition with a parameter (`a > $1`).
+Not yet: INCLUDE, `WITH (...)`, NULLS NOT DISTINCT, and other access methods than btree. A partial index is not used for a condition with a parameter (`a > $1`).
 
 ## json and jsonb
 
@@ -184,7 +184,8 @@ Not yet: INCLUDE, `WITH (...)`, NULLS NOT DISTINCT, REINDEX, and other access me
 - **Building:** `to_json` / `to_jsonb`, `row_to_json`, `array_to_json`, `json[b]_build_object` / `_array` (with VARIADIC), `json[b]_object`; the aggregates `json[b]_agg`, `json[b]_object_agg` and their `_strict` and `_unique` forms, also as window functions. Records describe themselves (field names and types), so whole rows (`to_json(t)`, `json_agg(t)`, `t.*`) keep their column names, and a row an outer join did not find is null.
 - **Functions:** `json[b]_typeof`, `_array_length`, `_extract_path[_text]`, `_strip_nulls`; `jsonb_set`, `jsonb_set_lax`, `jsonb_insert`, `jsonb_pretty`; casts from jsonb to bool and the number types, and between json, jsonb and text.
 - **In FROM and the select list:** `json[b]_array_elements[_text]`, `_each[_text]`, `_object_keys`, `_to_record[set]` with a column definition list, and `_populate_record[set]`, whose base can be a row or `NULL::table`. `JOIN LATERAL function(...)`, inner or left, works for every set-returning function.
-- **Not yet:** jsonpath (`@?`, `@@`, `jsonb_path_*`), the SQL/JSON constructors and query functions (`JSON_OBJECT`, `JSON_VALUE`, `JSON_TABLE`, ...), GIN indexes (so `@>` and `?` scan the table), nested arrays (`int[][]`), and to_tsvector.
+- **jsonpath:** the type, `@?`, `@@` and the `jsonb_path_*` functions.
+- **Not yet:** the SQL/JSON constructors and query functions (`JSON_OBJECT`, `JSON_VALUE`, `JSON_TABLE`, ...), GIN indexes (so `@>` and `?` scan the table), nested arrays (`int[][]`), and to_tsvector.
 
 ## bytea
 
@@ -343,7 +344,7 @@ Different from PostgreSQL:
 - **Plans:** no Merge Append, no index nested loop into a partitioned table (a hash join takes its place), no partitionwise joins or aggregates, no pruning while a nested loop runs, and no exclusion by CHECK constraints.
 - **Foreign keys to a partitioned table** show in pg_constraint once; PostgreSQL has further rows for each partition (`..._fkey_1`), and names those in some errors.
 
-Not yet: typed tables (`OF type`), casts from a child's row type to its parent's, `REINDEX`, collations in partition keys other than the default (they are accepted; text is compared by bytes).
+Not yet: typed tables (`OF type`), casts from a child's row type to its parent's, collations in partition keys other than the default (they are accepted; text is compared by bytes).
 
 ## CREATE TABLE ... LIKE
 
@@ -522,6 +523,10 @@ The planner compares what the possible plans would cost, with PostgreSQL's formu
 - **`IN` and `EXISTS`** in WHERE and ON become **semi-joins**, with all join methods; so do their opposites as **anti-joins** (`NOT IN` only where nothing can be NULL), and left joins of which only the rows without a match are wanted. If the subquery has a match at most, it is an ordinary join; it can also be read first, without its duplicates.
 - **Other correlated subqueries** can use indexes on the outer row's values. In select lists, under OR, and in UPDATE and DELETE, `EXISTS` on an equality with the outer row, and `IN` over a subquery that does not depend on it, run once as a **hash table**.
 - **`min()` and `max()`** of a table read the first value of an index, if there is one.
+- **Joins that change nothing** are left out: a left join of which nothing is read and that has a match at most, and a join of a table with itself by a unique key.
+- **Nested loops** look rows up in an index by `=`, by `<`, `>` and BETWEEN, or both. With **Memoize** they keep what they found, up to `hash_mem`, for later rows with the same values.
+- **Incremental sorts:** if the rows come in the order of the first keys, from an index, a sorted subquery or a join, only the groups with the same first keys are sorted. ORDER BY with LIMIT then stops early.
+- **GROUP BY, DISTINCT, DISTINCT ON and window functions** use rows in order, too, from an index or an (incremental) sort, if that costs less than a hash table. Their keys are taken in the order that helps most. Then one group is worked on at a time, and LIMIT stops early.
 - **ORDER BY with LIMIT** keeps only the rows that can still be wanted while it sorts.
 - **Conditions** are simplified (`NOT (a = 1)` is `a <> 1`, constant expressions are computed once) and cheap ones run first. Those that do not depend on a row are checked once, before the scan starts, and one that is never true skips its scan.
 
@@ -529,7 +534,7 @@ The settings `enable_seqscan`, `enable_indexscan`, `enable_indexonlyscan`, `enab
 
 UPDATE and DELETE choose between an index and the whole table in the same way. The full WHERE condition is always rechecked, so an index plan can only narrow a scan, never change its result.
 
-`tests/driver/join_check.py` compares random joins (2 to 5 relations of all kinds, with NULLs, subqueries, ORDER BY and LIMIT, under different `enable_...` settings) with PostgreSQL.
+`tests/driver/join_check.py` compares random joins (2 to 5 relations of all kinds, with NULLs, subqueries, ORDER BY and LIMIT, under different `enable_...` settings) with PostgreSQL. `tests/driver/group_check.py` does the same for GROUP BY, DISTINCT, DISTINCT ON and window functions.
 
 Run times in milliseconds before and after plans were chosen by cost (`f` and `g` 200,000 rows each, `d1` 2,000, `d2` 500; the median of three runs on a machine with two cores, where a run can take twice as long as another):
 
@@ -555,6 +560,25 @@ Before and after semi-joins, on the same tables (`g` has the rows of `f`):
 | `NOT EXISTS` of 200,000 rows in 200,000 | 969 | 390 |
 | `max(v)`, with an index on `v` | 97 | 0.4 |
 
+Before and after the last changes to the planner:
+
+| Query | Before | After |
+|---|---|---|
+| `f` left joined with `d1`, of which nothing is read | 115 | 84 |
+| `f` joined with itself by its key | 249 | 74 |
+| first 20 rows of `f` by `d1, v`, with an index on `d1` | 77 | 1.2 |
+| rows of `f` in one of 299 ranges of `v`, given by `d1` | 14,775 | 4.0 |
+
+With groups in the order of an index, on the same table `f`:
+
+| Query | Before | After |
+|---|---|---|
+| first 10 groups by `d1` | 133 | 8.1 |
+| first 10 values of `d1` (`DISTINCT`) | 102 | 1.8 |
+| `count(DISTINCT d2)` for the first 10 groups | 305 | 3.8 |
+| `row_number()` in partitions by `d1`, first 10 rows | 422 | 1.6 |
+| a running sum in partitions by `d1`, all rows | 586 | 409 |
+
 A join of `d2`, `d1` and `f`, written so that the first two have no condition between them, was stopped after 30 seconds before, and takes about 0.2 seconds now.
 
 ```
@@ -572,7 +596,7 @@ EXPLAIN shows the plan that runs, in PostgreSQL's words, with conditions, sort a
 - **Options:** ANALYZE (actual times, rows and loops of each node, rows removed by filters), VERBOSE, TIMING, SUMMARY and FORMAT (text, JSON, XML, YAML). BUFFERS, WAL and SETTINGS are checked as in PostgreSQL but print nothing.
 - **Costs:** the estimated costs, rows and widths are computed with PostgreSQL's formulas from the statistics of the tables (`COSTS OFF` leaves them out). For a plan of the same shape over the same data they are PostgreSQL's numbers. The cost settings (`seq_page_cost`, `random_page_cost`, `cpu_tuple_cost`, `cpu_index_tuple_cost`, `cpu_operator_cost`, `effective_cache_size`, `work_mem`, `hash_mem_multiplier`) change them.
 - **Statements:** SELECT, INSERT, UPDATE, DELETE, EXECUTE, DECLARE CURSOR and CREATE TABLE AS; with ANALYZE only queries, since the scans of INSERT, UPDATE and DELETE are not measured yet.
-- **Differences from PostgreSQL's plans:** there are no incremental sorts, Memoize nodes, parallel plans or combinations of several indexes (BitmapAnd, BitmapOr). `IN` over a correlated subquery with LIMIT, DISTINCT or aggregates, and the subqueries of UPDATE and DELETE, stay subplans. GROUP BY always hashes or sorts, and does not use the order of an index. The rows of a table with a primary key are stored in its order, so the correlation of a column, and with it the cost of an index scan, can differ from PostgreSQL's, whose rows are in the order they were inserted.
+- **Differences from PostgreSQL's plans:** there are no parallel plans or combinations of several indexes (BitmapAnd, BitmapOr). Memoize is used for index lookups only, not for LATERAL subqueries, and a UNION is not sorted. A join of a table with itself by a unique index on expressions stays. `IN` over a correlated subquery with LIMIT, DISTINCT or aggregates, and the subqueries of UPDATE and DELETE, stay subplans. Grouping sets are always hashed. Rows are not grouped before a join (eager aggregation), an index is not used by a condition on its second key only (skip scans), and GROUP BY keeps columns that the primary key makes superfluous. The rows of a table with a primary key are stored in its order, so the correlation of a column, and with it the cost of an index scan, can differ from PostgreSQL's, whose rows are in the order they were inserted.
 
 ## Statistics
 
@@ -611,7 +635,7 @@ months, days and microseconds. Binary wire format matches, so drivers can use it
 - **Input and output:** ISO, `MDY`, month names, AM/PM, BC, `infinity`, `epoch`,
   `allballs`, time zone names and offsets, and intervals in PostgreSQL syntax,
   ISO 8601 (`P1Y2M`), `@ … ago` and SQL qualifiers (`interval '1 day 02:03' hour to minute`).
-  Output follows `DateStyle = ISO` and `IntervalStyle = postgres`.
+  Input and output follow `DateStyle` and `IntervalStyle`.
 - **Time zones:** read from the system tzdata (TZif files plus POSIX rules for
   dates past the table), so DST gaps and overlaps resolve as in PostgreSQL.
   `SET TimeZone`, `SET TIME ZONE 2` and the client's `TimeZone` startup
@@ -628,8 +652,8 @@ months, days and microseconds. Binary wire format matches, so drivers can use it
 - Datetime columns can be keys, secondary indexes, sorted, grouped, aggregated
   (`min`, `max`, `sum` and `avg` of interval), and survive crash recovery.
 
-Not yet: `timetz` (so `current_time` returns `time`), DateStyle other than ISO,
-and IntervalStyle other than postgres.
+Not yet: fields and precision in the interval type of a column
+(`interval day to second(2)`); in a literal they work.
 
 ## System catalogs
 
@@ -687,6 +711,7 @@ python3 tests/driver/modifying_with_check.py 5433 5440   # INSERT, UPDATE and DE
 python3 tests/driver/read_committed_check.py 5433 5440   # READ COMMITTED blocks under concurrency, stress runs included
 python3 tests/driver/index_only_check.py 5433 5440 # index-only scans under changes and old snapshots
 python3 tests/driver/join_check.py 5433 5440      # random joins under different planner settings
+python3 tests/driver/group_check.py 5433 5440     # random GROUP BY, DISTINCT and window functions
 python3 tests/driver/index_check.py 5433 5440     # expression and partial indexes under concurrency
 python3 tests/driver/upsert_check.py 5433 5440    # ON CONFLICT under concurrency, and a stress run
 python3 tests/driver/fk_race_check.py 5433 5440   # foreign keys under concurrency, and a stress run
@@ -803,11 +828,11 @@ The server's allocator does the counting (`memory.rs`, over [mimalloc](https://g
 ## Known gaps (next milestones)
 
 - **Storage:** see the OrioleDB gaps above. Data files use rustyelephant's own format, not PostgreSQL's heap.
-- **Planner:** there are no incremental sorts, Memoize nodes or parallel plans, and GROUP BY does not use the order of an index. The lookups of a nested loop in an index are by equality only, not by `<` or `>`. Joins that change nothing are not removed. `min()` and `max()` of partitioned tables, or in correlated subqueries, read all rows. The inner side of a merge join is read to its end. A subquery with its own ORDER BY, LIMIT or GROUP BY is planned on its own, and its order is not known outside. PostgreSQL's catalog relations have no statistics or indexes here. The size of an index is computed, not measured; the estimates do not know stable functions such as `now()`, extended statistics or the COST and ROWS of user functions. EXPLAIN ANALYZE does not run INSERT, UPDATE or DELETE.
-- **Indexes:** btree only. Not yet: INCLUDE, concurrent builds, REINDEX.
+- **Planner:** there are no parallel plans, and grouping sets do not use the order of an index. `min()` and `max()` of partitioned tables, or in correlated subqueries, read all rows. The inner side of a merge join is read to its end. A subquery with its own ORDER BY, LIMIT or GROUP BY is planned on its own. EXPLAIN ANALYZE says how PostgreSQL would have done a sort (Sort Method, memory, groups of an incremental sort); all sorts are done in memory here, also those larger than `work_mem`. It does not say so for the second and later sorts of window functions. PostgreSQL's catalog relations have no statistics or indexes here. The size of an index is computed, not measured; the estimates do not know stable functions such as `now()`, extended statistics or the COST and ROWS of user functions. EXPLAIN ANALYZE does not run INSERT, UPDATE or DELETE.
+- **Indexes:** btree only. Not yet: INCLUDE. `REINDEX` works; its CONCURRENTLY is accepted, but writers wait.
 - **Isolation:** SERIALIZABLE behaves like REPEATABLE READ (no SSI).
 - **Not implemented yet:**
-  - types: range types, timetz, multidimensional arrays and array slices, uuid, jsonpath
+  - types: range types, multidimensional arrays and array slices, uuid
   - DEFERRABLE UNIQUE and PRIMARY KEY constraints, EXCLUDE constraints, temporal (PERIOD) foreign keys
   - `UNLOGGED` tables (the word is accepted, the table is an ordinary one)
   - `WHERE CURRENT OF`, COPY of INSERT, UPDATE, DELETE or MERGE with RETURNING, system columns other than `tableoid`, COPY's BINARY and JSON formats; SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference, except those that change data, which run once)

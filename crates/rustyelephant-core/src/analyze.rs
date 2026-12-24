@@ -1157,12 +1157,7 @@ impl<'a> Binder<'a> {
                     loc,
                 ));
             }
-            for k in &keys {
-                if !order_idx.contains(k) {
-                    order_idx.push(*k);
-                    sort_keys.push(SortKey { expr: BExpr::Column(*k), desc: false, nulls_first: false });
-                }
-            }
+            // (the planner sorts by the other ones after those)
         }
 
         // the window definitions, after the target list and ORDER BY
@@ -1230,7 +1225,7 @@ impl<'a> Binder<'a> {
                 }
                 plan = project_sets(plan, below);
             }
-            plan = Plan::Agg { input: Box::new(plan), group_keys: agg.group_exprs, sets: agg.sets, aggs: agg.aggs };
+            plan = Plan::Agg { input: Box::new(plan), group_keys: agg.group_exprs, sets: agg.sets, aggs: agg.aggs, how: Default::default() };
             if let Some(h) = having {
                 plan = Plan::Filter { input: Box::new(plan), qual: h };
             }
@@ -1279,10 +1274,10 @@ impl<'a> Binder<'a> {
             plan = Plan::Unique { input: Box::new(plan), width: ntargets };
         }
         if !sort_keys.is_empty() {
-            plan = Plan::Sort { input: Box::new(plan), keys: sort_keys };
+            plan = Plan::Sort { input: Box::new(plan), keys: sort_keys, presorted: 0 };
         }
         if !distinct_on.is_empty() {
-            plan = Plan::DistinctOn { input: Box::new(plan), keys: distinct_on.iter().map(|(i, _)| *i).collect() };
+            plan = Plan::DistinctOn { input: Box::new(plan), keys: distinct_on.iter().map(|(i, _)| *i).collect(), sorted: false };
         }
         if let Some(top) = after {
             plan = project_sets(plan, top);
@@ -1645,7 +1640,7 @@ impl<'a> Binder<'a> {
                 keys.push(SortKey { expr: e, desc: o.desc, nulls_first: o.nulls_first.unwrap_or(o.desc) });
             }
             self.scopes.pop();
-            plan = Plan::Sort { input: Box::new(plan), keys };
+            plan = Plan::Sort { input: Box::new(plan), keys, presorted: 0 };
         }
         plan = self.bind_limit(plan, s)?;
         Ok(Query { plan, columns })
@@ -4278,7 +4273,7 @@ fn window_agg_plan(input: Plan, windows: Vec<WindowClause>, mut funcs: Vec<WinFu
     }
     let mut ws: Vec<Option<WindowClause>> = windows.into_iter().map(Some).collect();
     let windows = order.iter().map(|&i| ws[i].take().unwrap()).collect();
-    Plan::WindowAgg { input: Box::new(input), windows, funcs }
+    Plan::WindowAgg { input: Box::new(input), windows, funcs, sorted: false }
 }
 
 /// Does a bound expression reference the current input row?
@@ -4600,7 +4595,7 @@ fn plan_refs(p: &Plan, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> bool
                 || aggs.iter().any(|a| a.args.iter().any(e) || a.filter.as_ref().is_some_and(e) || a.order.iter().any(|k| e(&k.expr)))
         }
         Plan::Project { input, exprs } => plan_refs(input, depth, hit) || exprs.iter().any(e),
-        Plan::WindowAgg { input, windows, funcs } => {
+        Plan::WindowAgg { input, windows, funcs, .. } => {
             plan_refs(input, depth, hit)
                 || windows.iter().any(|w| {
                     w.partition.iter().any(e)
@@ -4610,7 +4605,7 @@ fn plan_refs(p: &Plan, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> bool
                 || funcs.iter().any(|f| f.args.iter().any(e) || f.filter.as_ref().is_some_and(e))
         }
         Plan::Unique { input, .. } | Plan::Trim { input, .. } | Plan::DistinctOn { input, .. } | Plan::LockRows { input, .. } => plan_refs(input, depth, hit),
-        Plan::Sort { input, keys } => plan_refs(input, depth, hit) || keys.iter().any(|k| e(&k.expr)),
+        Plan::Sort { input, keys, .. } => plan_refs(input, depth, hit) || keys.iter().any(|k| e(&k.expr)),
         Plan::Limit { input, limit, offset } => {
             plan_refs(input, depth, hit) || limit.as_ref().is_some_and(e) || offset.as_ref().is_some_and(e)
         }
@@ -4620,8 +4615,12 @@ fn plan_refs(p: &Plan, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> bool
                 || r.lower.as_ref().is_some_and(|(x, _)| e(x))
                 || r.upper.as_ref().is_some_and(|(x, _)| e(x))
         }),
-        Plan::IndexNestLoop { left, keys, qual, .. } => {
-            plan_refs(left, depth, hit) || keys.iter().flatten().any(e) || qual.as_ref().is_some_and(e)
+        Plan::IndexNestLoop { left, keys, lower, upper, own, memo, qual, .. } => {
+            plan_refs(left, depth, hit)
+                || keys.iter().flatten().any(e)
+                || lower.iter().chain(upper).any(|(x, _)| e(x))
+                || own.iter().chain(qual).any(e)
+                || memo.iter().flat_map(|m| &m.keys).any(e)
         }
     }
 }

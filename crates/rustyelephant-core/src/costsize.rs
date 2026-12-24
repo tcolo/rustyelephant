@@ -92,6 +92,17 @@ pub struct Cost {
     pub width: i32,
 }
 
+/// A Memoize node
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Memoized {
+    pub cost: Cost,
+    /// to read it again (startup, total)
+    pub again: (f64, f64),
+    pub capacity: f64,
+    pub distinct: f64,
+    pub hit: f64,
+}
+
 /// An index, as btcostestimate() sees it
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IndexSize {
@@ -291,11 +302,51 @@ impl Config {
 
     /// cost_sort(); `limit`: only so many rows are wanted (0: all)
     pub fn sort(&self, input: Cost, limit: f64) -> Cost {
-        let n = input.rows.max(2.0);
+        let (startup, run) = self.tuplesort(input.rows, input.width, limit);
+        let startup = startup + input.total;
+        Cost { startup, total: startup + run, ..input }
+    }
+
+    /// cost_incremental_sort(): of an input that comes in `groups` groups,
+    /// each to be sorted on its own
+    pub fn incremental_sort(&self, input: Cost, groups: f64, limit: f64) -> Cost {
+        let rows = input.rows.max(2.0);
+        let read = (input.total - input.startup) / groups;
+        let (start, run) = self.tuplesort(rows / groups, input.width, limit);
+        let startup = start + input.startup + read;
+        let mut total = run + (run + start) * (groups - 1.0) + read * (groups - 1.0);
+        total += self.cpu_tuple * rows;
+        total += 2.0 * self.cpu_tuple * groups;
+        Cost { startup, total: startup + total, rows, ..input }
+    }
+
+    /// cost_memoize_rescan(), for a scan that costs `input` each time and is
+    /// asked `calls` times for `distinct` different values (None: that is
+    /// not known), which are `width` bytes wide
+    pub fn memoize(&self, input: Cost, calls: f64, distinct: Option<f64>, width: i32) -> Memoized {
+        let entry = byte_size(input.rows, input.width) + 48.0 + 16.0 * input.rows + width as f64;
+        let entries = (self.hash_mem / entry).floor();
+        let distinct = distinct.unwrap_or(calls);
+        let evict = 1.0 - entries.min(distinct) / distinct;
+        let hit = ((calls - distinct) / calls) * (entries / distinct.max(entries));
+        let total = input.total * (1.0 - hit) + self.cpu_operator + self.cpu_tuple * evict + self.cpu_operator / 10.0 * evict * input.rows + self.cpu_tuple + self.cpu_operator * input.rows;
+        let startup = input.startup * (1.0 - hit) + self.cpu_tuple;
+        Memoized {
+            cost: Cost { startup: input.startup + self.cpu_tuple, total: input.total + self.cpu_tuple, ..input },
+            again: (startup, total),
+            capacity: distinct.min(entries).min(u32::MAX as f64),
+            distinct,
+            hit,
+        }
+    }
+
+    /// cost_tuplesort(): (startup, run)
+    fn tuplesort(&self, rows: f64, width: i32, limit: f64) -> (f64, f64) {
+        let n = rows.max(2.0);
         let compare = 2.0 * self.cpu_operator;
-        let bytes = byte_size(input.rows, input.width);
+        let bytes = byte_size(rows, width);
         let kept = if limit > 0.0 && limit < n { limit } else { n };
-        let kept_bytes = if limit > 0.0 && limit < n { byte_size(limit, input.width) } else { bytes };
+        let kept_bytes = if limit > 0.0 && limit < n { byte_size(limit, width) } else { bytes };
         let mut startup;
         if kept_bytes > self.work_mem {
             let pages = (bytes / BLCKSZ).ceil();
@@ -310,8 +361,7 @@ impl Config {
         } else {
             startup = compare * n * n.log2();
         }
-        startup += input.total;
-        Cost { startup, total: startup + self.cpu_operator * n, ..input }
+        (startup, self.cpu_operator * n)
     }
 
     /// cost_material()
@@ -529,12 +579,15 @@ pub fn btree_size(tuples: f64, key: f64, distinct: Option<f64>) -> IndexSize {
     // the entries of one value: lists of row addresses, each at most 812
     // bytes
     let bytes = match distinct {
-        Some(d) if d > 0.0 && tuples / d >= 2.0 => {
+        Some(d) if d > 0.0 && tuples / d > 1.0 => {
             let each = tuples / d;
             let full = ((808.0 - item) / 6.0).floor().max(1.0);
             let list = |n: f64| if n < 1.5 { item + 4.0 } else { maxalign(item + 6.0 * n) + 4.0 };
+            // (some values have one more than others)
             let rest = each % full;
-            d * ((each / full).floor() * list(full) + if rest >= 0.5 { list(rest) } else { 0.0 })
+            let (low, more) = (rest.floor(), rest.fract());
+            let part = |n: f64| if n > 0.0 { list(n) } else { 0.0 };
+            d * ((each / full).floor() * list(full) + (1.0 - more) * part(low) + more * part(low + 1.0))
         }
         _ => tuples * (item + 4.0),
     };

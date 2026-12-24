@@ -23,6 +23,8 @@ struct SubCost {
 /// The outer side of a nested loop that reads an index for each of its rows
 struct Outer {
     loops: f64,
+    /// the rows of the outer side
+    calls: f64,
     vars: HashSet<usize>,
     rels: BTreeSet<usize>,
 }
@@ -37,6 +39,8 @@ pub(super) struct Coster<'a> {
     /// the tables of the relations, and their first Var
     tables: Vec<Option<(&'a Table, usize)>>,
     subs: HashMap<String, SubCost>,
+    /// relations without their duplicates, and their rows
+    unified: Vec<(Rels, f64)>,
     /// the rows of the non-recursive terms of the queries being costed
     work: Vec<Cost>,
 }
@@ -159,7 +163,7 @@ fn set_rows(n: &Node) -> f64 {
 
 impl<'a> Coster<'a> {
     pub fn new(cat: &'a Catalog, s: &Settings) -> Coster<'a> {
-        Coster { cat, conf: s.config.clone(), exact: s.exact, changes: false, est: Estimator::default(), tables: vec![], subs: HashMap::new(), work: vec![] }
+        Coster { cat, conf: s.config.clone(), exact: s.exact, changes: false, est: Estimator::default(), tables: vec![], subs: HashMap::new(), unified: vec![], work: vec![] }
     }
 
     // ------------------------------------------------------------------
@@ -342,7 +346,7 @@ impl<'a> Coster<'a> {
             }
         }
         // the keys of groups are in the target list, used or not
-        if matches!(ex.sname, "Aggregate" | "Unique" | "WindowAgg") || !ex.projects {
+        if matches!(ex.sname, "Aggregate" | "Group" | "Unique" | "WindowAgg") || !ex.projects {
             let mut keys = Vec::new();
             for p in &ex.props {
                 if matches!(p.1, Prop::Keys(_) | Prop::Sets(_) | Prop::Window { .. }) {
@@ -352,7 +356,7 @@ impl<'a> Coster<'a> {
             if ex.sname == "WindowAgg" {
                 let mut x = &*ex;
                 while let [c] = &x.children[..]
-                    && matches!(c.sname, "WindowAgg" | "Sort")
+                    && matches!(c.sname, "WindowAgg" | "Sort" | "Incremental Sort")
                 {
                     if c.sname == "WindowAgg" {
                         c.props.iter().filter(|p| matches!(p.1, Prop::Window { .. })).for_each(|p| prop_nodes(&p.1, &mut keys));
@@ -375,7 +379,7 @@ impl<'a> Coster<'a> {
         // make_group_input_target(): the keys that are expressions are
         // computed below
         let mut keys: Vec<Node> = Vec::new();
-        if ex.sname == "Aggregate" {
+        if matches!(ex.sname, "Aggregate" | "Group") {
             for p in ex.props.iter().filter(|p| matches!(p.1, Prop::Keys(_) | Prop::Sets(_))) {
                 let mut v = Vec::new();
                 prop_nodes(&p.1, &mut v);
@@ -428,6 +432,9 @@ impl<'a> Coster<'a> {
         let extra: f64 = ex.before.iter().map(|x| cost(x.2.cost, x.1.contains(" exists_"))).sum();
         ex.cost.startup += extra;
         ex.cost.total += extra;
+        if ex.unified {
+            self.unified.push((rels.clone(), ex.cost.rows));
+        }
         rels
     }
 
@@ -505,17 +512,28 @@ impl<'a> Coster<'a> {
             ex.cost = Cost { startup: a.startup, total: a.total + 10.0 * b.total + conf.cpu_tuple * rows, rows, width: a.width.max(b.width) };
             return rels;
         }
-        if ex.sname == "Aggregate" && ex.children[0].sname == "Sort" {
-            ex.children[0].for_aggregates = true;
-        }
         // preprocess_rowmarks()
         self.changes |= ex.sname == "LockRows";
         for c in &mut ex.children {
-            rels.append(&mut self.visit(c, if subquery || ex.sname == "SetOp" { None } else { Some(need) }, bounded, None));
+            rels.append(&mut self.visit(c, if subquery || ex.sname == "SetOp" { None } else { Some(need) }, bounded, if ex.sname == "Memoize" { outer } else { None }));
         }
         let input = ex.children.first().map(|c| c.cost).unwrap_or_default();
         ex.cost = match ex.sname {
             "Sort" => conf.sort(input, limit),
+            "Incremental Sort" => {
+                let first = prop(ex, "Presorted Key");
+                let n = self.est.num_groups(&first.into_iter().map(strip_below).collect::<Vec<_>>(), input.rows.max(2.0), &|_| 1.0);
+                conf.incremental_sort(input, n, limit)
+            }
+            // (its keys are not asked of the scan below)
+            "Memoize" => {
+                let keys: Vec<Node> = ex.cached.iter().map(norm).collect();
+                let calls = clamp_row_est(outer.map_or(1.0, |o| o.calls));
+                let (n, guess) = self.est.groups(&keys.iter().collect::<Vec<_>>(), calls, &|_| 1.0);
+                let m = conf.memoize(input, calls, (!guess).then_some(n), keys.iter().map(|k| self.est.width(k)).sum());
+                (ex.memo, ex.lookups) = (m, calls);
+                m.cost
+            }
             "Hash" => Cost { startup: input.total, ..input },
             "Materialize" => conf.material(input),
             "LockRows" => Cost { total: input.total + conf.cpu_tuple * input.rows, ..input },
@@ -538,7 +556,7 @@ impl<'a> Coster<'a> {
                     width: self.width(target),
                 }
             }
-            "Aggregate" => self.aggregate(ex, input, target),
+            "Aggregate" | "Group" => self.aggregate(ex, input, target),
             "WindowAgg" => self.window(ex, input, target),
             "SetOp" => self.set_op(ex, target),
             "Subquery Scan" => {
@@ -607,7 +625,7 @@ impl<'a> Coster<'a> {
             top = &top.children[0];
         }
         let sets = top.sname == "SetOp" || top.members || top.props.iter().any(|p| matches!(p.1, Prop::Sets(_)));
-        if top.sname == "Aggregate" && top.strategy != Some("Plain") {
+        if matches!(top.sname, "Aggregate" | "Group") && top.strategy != Some("Plain") {
             keys = Some(prop(top, "Group Key").into_iter().map(norm).collect());
         }
         let column = |e: &Node| {
@@ -712,7 +730,8 @@ impl<'a> Coster<'a> {
         };
         let mine: Vec<&Node> = all.iter().copied().filter(|n| !joins(n)).collect();
         self.est.rels[rel].rows = clamp_row_est(r.tuples * self.est.clauselist(&mine, None));
-        let rows = clamp_row_est(r.tuples * self.est.clauselist(&all, None)).min(self.est.rels[rel].rows);
+        let theirs: Vec<&Node> = all.iter().copied().filter(|n| joins(n)).collect();
+        let rows = clamp_row_est(r.tuples * self.est.with_params(&mine, &theirs)).min(self.est.rels[rel].rows);
         let size = (r.tuples, r.pages);
         let filter = self.exprs(&ex.filter);
         let loops = outer.map_or(1.0, |o| o.loops);
@@ -741,8 +760,8 @@ impl<'a> Coster<'a> {
                 }
             }
             // (add_predicate_to_index_quals())
-            let quals: Vec<&Node> = conds.iter().copied().chain(&ex.implied).collect();
-            let share = self.est.clauselist(&quals, None);
+            let (theirs, quals): (Vec<&Node>, Vec<&Node>) = conds.iter().copied().chain(&ex.implied).partition(|n| joins(n));
+            let share = self.est.with_params(&quals, &theirs);
             let found = if unique && !arrays && equal.iter().all(|e| *e) {
                 1.0
             } else {
@@ -832,7 +851,7 @@ impl<'a> Coster<'a> {
             while matches!(x.sname, "Limit" | "Sort") && x.children.len() == 1 {
                 x = &x.children[0];
             }
-            matches!(x.sname, "Aggregate" | "Unique")
+            matches!(x.sname, "Aggregate" | "Group" | "Unique")
         };
         let groups = |x: &Ex| if grouped(x) { x.cost.rows } else { self.est.num_groups(&x.output.iter().map(strip_below).collect::<Vec<_>>(), x.cost.rows, &set_rows) };
         let command = ex.command.unwrap_or("");
@@ -931,7 +950,12 @@ impl<'a> Coster<'a> {
             let union = ex.children[0].members && ex.children[0].set_op;
             let groups = if union { input.rows } else { groups(&keys) };
             partitions = if how == 'h' { Some(self.conf.agg_partitions(groups, n, input.width, space)) } else { None };
-            kept(self.conf.agg(how, input, keys.len(), groups, trans, fin, n, space))
+            if ex.sname == "Group" {
+                // cost_group()
+                kept(Cost { total: input.total + self.conf.cpu_operator * input.rows * keys.len() as f64, rows: groups, ..input })
+            } else {
+                kept(self.conf.agg(how, input, keys.len(), groups, trans, fin, n, space))
+            }
         };
         ex.partitions = partitions;
         self.project_upper(c, target)
@@ -1045,11 +1069,25 @@ impl<'a> Coster<'a> {
         let (wants, need) = (given(l, &wants), given(r, need));
         let lrels = self.visit(l, Some(&wants), 0.0, None);
         let by_index = r.looked_up;
-        let outer = by_index.then(|| Outer { loops: l.cost.rows, vars: self.est.cols.iter().filter(|c| lrels.contains(&c.1.rel)).map(|c| *c.0).collect(), rels: lrels.clone() });
+        let memo = r.sname == "Memoize";
+        // get_loop_count(): of the relations whose values it takes
+        let mut loops = l.cost.rows;
+        if by_index {
+            let scan = if memo { &r.children[0] } else { &*r };
+            let conds = if scan.sname == "Bitmap Heap Scan" { prop(&scan.children[0], "Index Cond") } else { prop(scan, "Index Cond") };
+            let from: BTreeSet<usize> = conds.into_iter().flat_map(|c| self.est.relids(&norm(c))).filter(|i| lrels.contains(i)).collect();
+            let rows = |i: usize| self.unified.iter().filter(|u| u.0.contains(&i)).map(|u| u.1).fold(self.est.rels[i].rows, f64::min);
+            loops = from.iter().map(|i| rows(*i)).fold(f64::INFINITY, f64::min);
+            if !loops.is_finite() {
+                loops = l.cost.rows;
+            }
+        }
+        let outer = by_index.then(|| Outer { loops, calls: l.cost.rows, vars: self.est.cols.iter().filter(|c| lrels.contains(&c.1.rel)).map(|c| *c.0).collect(), rels: lrels.clone() });
         // (columns that a condition of the join reads are there above the
         // scan, though the index has checked it)
         let mut need = need;
         if let Some(o) = &outer {
+            let r = if memo { &r.children[0] } else { &*r };
             let conds = if r.sname == "Bitmap Heap Scan" { prop(&r.children[0], "Index Cond") } else { prop(r, "Index Cond") };
             for c in conds.into_iter().chain(&r.filter) {
                 let mut vars = Vec::new();
@@ -1074,6 +1112,7 @@ impl<'a> Coster<'a> {
         let mut unindexed = false;
         if let Some(o) = &outer {
             inner_rows = self.est.rels[*rrels.first().expect("a table")].rows;
+            let r = if memo { &r.children[0] } else { &*r };
             let conds = if r.sname == "Bitmap Heap Scan" { prop(&r.children[0], "Index Cond") } else { prop(r, "Index Cond") };
             let n = conds.len();
             for (i, c) in conds.into_iter().chain(&r.filter).enumerate() {
@@ -1172,10 +1211,11 @@ impl<'a> Coster<'a> {
                 "Function Scan" => (0.0, rc.total - rc.startup),
                 "Hash Join" if r.batches <= 1.0 => (0.0, rc.total - rc.startup),
                 "CTE Scan" | "WorkTable Scan" => self.conf.reread(rc, self.conf.cpu_tuple),
+                "Memoize" => r.memo.again,
                 "Materialize" | "Sort" => self.conf.reread(rc, self.conf.cpu_operator),
                 _ => (rc.startup, rc.total),
             };
-            self.conf.nest_loop(lc, rc, again, filter, matched, by_index && !unindexed, rows)
+            self.conf.nest_loop(lc, rc, again, filter, matched, by_index && !memo && !unindexed, rows)
         };
         if let Some(c) = kept {
             ex.children[1].cost = c;

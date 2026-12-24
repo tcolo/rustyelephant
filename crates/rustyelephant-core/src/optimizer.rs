@@ -11,7 +11,7 @@
 
 use crate::catalog::{Catalog, Table};
 use crate::plan::*;
-use crate::planner::{self, Want};
+use crate::planner::{self, Sorted, Want};
 use crate::types::{DataType, Datum};
 
 #[derive(Debug, Clone)]
@@ -38,13 +38,25 @@ pub struct Enable {
     /// off: an index scan reads the table, too
     pub indexonlyscan: bool,
     pub hashagg: bool,
+    pub incsort: bool,
+    pub memoize: bool,
+    /// remove joins of a table with itself
+    pub selfjoin: bool,
+    /// find the best order of the keys of GROUP BY and DISTINCT
+    pub groupkeys: bool,
+    pub distinctkeys: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        let enable = Enable { seqscan: true, indexscan: true, bitmapscan: true, nestloop: true, hashjoin: true, mergejoin: true, material: true, sort: true, indexonlyscan: true, hashagg: true };
+        let enable = Enable { seqscan: true, indexscan: true, bitmapscan: true, nestloop: true, hashjoin: true, mergejoin: true, material: true, sort: true, indexonlyscan: true, hashagg: true, incsort: true, memoize: true, selfjoin: true, groupkeys: true, distinctkeys: true };
         Settings { secured: false, exact: false, config: crate::costsize::Config::new(&|_| None), enable }
     }
+}
+
+/// The rows to change or to lock keep a relation of their own
+pub fn no_self_joins(s: &Settings) -> Settings {
+    Settings { enable: Enable { selfjoin: false, ..s.enable }, ..s.clone() }
 }
 
 pub fn optimize_query(q: Query, cat: &Catalog, s: &Settings) -> Query {
@@ -118,6 +130,10 @@ fn min_max(input: &Plan, aggs: &[AggSpec], cat: &Catalog, s: &Settings) -> Optio
     if !matches!(from, Plan::SeqScan { table, .. } if cat.scanned(table).is_some()) || aggs.is_empty() || crate::analyze::plan_refs_outer(input, 0) {
         return None;
     }
+    // (a disabled scan does not win over one that is not)
+    if !s.enable.indexscan && s.enable.seqscan {
+        return None;
+    }
     // (only plans that need no sort)
     let mut s = s.clone();
     s.enable.sort = false;
@@ -146,7 +162,7 @@ fn min_max(input: &Plan, aggs: &[AggSpec], cat: &Catalog, s: &Settings) -> Optio
             }
         }
         let rows = Plan::Project { input: Box::new(filter(own(input), vec![there])), exprs: vec![arg.clone()] };
-        let sorted = Plan::Sort { input: Box::new(rows), keys: vec![SortKey { expr: BExpr::Column(0), desc: max, nulls_first: max }] };
+        let sorted = Plan::Sort { input: Box::new(rows), keys: vec![SortKey { expr: BExpr::Column(0), desc: max, nulls_first: max }], presorted: 0 };
         let p = Plan::Limit { input: Box::new(sorted), limit: Some(BExpr::Const(Datum::Int8(1))), offset: None };
         let columns = vec![OutputColumn { name: "agg_target".into(), ty: a.result_type.clone(), table_oid: None, attnum: None }];
         let q = optimize_query(Query { plan: p, columns }, cat, &s);
@@ -196,11 +212,12 @@ fn rows_wanted(limit: &Option<BExpr>, offset: &Option<BExpr>, outer: f64) -> f64
     if outer > 0.0 && (outer < 1.0) == (own < 1.0) { own.min(outer) } else { own }
 }
 
-/// The best plan for `p`, and whether its rows are in the order wanted
-pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, bool) {
+/// The best plan for `p`, and how far its rows are in the order that is
+/// wanted
+pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, Sorted) {
     // (what is planned already stays as it is)
     if matches!(&p, Plan::IndexScan { .. } | Plan::IndexNestLoop { .. }) || matches!(&p, Plan::NestLoop { method, .. } if *method != Method::Auto) {
-        return (p, false);
+        return (p, Sorted::default());
     }
     let p = pull_up(move_quals(p));
     if let Some(done) = planner::plan(&p, cat, s, w) {
@@ -208,7 +225,11 @@ pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, b
     }
     let limit = |limit: f64| Want { limit, ..Want::default() };
     let p = match p {
-        Plan::SubqueryScan { query, rel } => Plan::SubqueryScan { query: Box::new(query_for(*query, cat, s, w.limit)), rel },
+        Plan::SubqueryScan { query, rel } => {
+            let order = order_of(&query.plan);
+            let keys = w.order.iter().zip(&order).take_while(|(a, b)| a == b).count();
+            return (Plan::SubqueryScan { query: Box::new(query_for(*query, cat, s, w.limit)), rel }, Sorted { keys, ..Default::default() });
+        }
         Plan::Lateral { join, left, right, qual, base, left_width, right_width } => Plan::Lateral {
             join,
             left: bx(*left, cat, s),
@@ -232,29 +253,7 @@ pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, b
             let (input, sorted) = optimize_with(*input, cat, s, w);
             return (Plan::OneTimeFilter { input: Box::new(input), qual: expr(qual, cat, s) }, sorted);
         }
-        Plan::Agg { input, group_keys, sets, mut aggs } => {
-            let first = if group_keys.is_empty() && sets.is_empty() { min_max(&input, &aggs, cat, s) } else { None };
-            let mut all: Vec<BExpr> = group_keys.clone();
-            for a in &aggs {
-                all.extend(a.args.iter().chain(&a.filter).chain(a.order.iter().map(|k| &k.expr)).cloned());
-            }
-            let columns = read(&all);
-            let input = optimize_with(*input, cat, s, &Want { columns, ..Want::default() }).0;
-            let (input, all) = over(input, all);
-            let mut all = all.into_iter().map(|e| expr(e, cat, s));
-            let mut next = || all.next().expect("as many as before");
-            let group_keys = group_keys.iter().map(|_| next()).collect();
-            for a in &mut aggs {
-                a.args.iter_mut().for_each(|x| *x = next());
-                a.filter.iter_mut().for_each(|x| *x = next());
-                a.order.iter_mut().for_each(|k| k.expr = next());
-            }
-            let plan = Plan::Agg { sets, input: Box::new(input), group_keys, aggs };
-            match first {
-                Some((p, n, cost)) if cost < crate::explain::estimate(cat, s, &plan, n).0.total => p,
-                _ => plan,
-            }
-        }
+        Plan::Agg { input, group_keys, sets, aggs, .. } => return aggregate(*input, group_keys, sets, aggs, cat, s, w),
         Plan::Project { input, exprs } => {
             let sets = exprs.iter().any(BExpr::returns_set);
             let plain = |e: &BExpr| !has_volatile(e) && !has_sublink(e) && !has_set(e);
@@ -262,12 +261,12 @@ pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, b
             let order: Vec<SortKey> = w.order.iter().map(|k| SortKey { expr: crate::rewrite::substitute(&k.expr, &exprs), ..k.clone() }).collect();
             let order = if order.iter().all(|k| plain(&k.expr)) { order } else { vec![] };
             let known = !order.is_empty();
-            let below = Want { order, limit: if sets && w.limit >= 1.0 { 0.0 } else { w.limit }, columns: read(&exprs) };
+            let below = Want { order, any: w.any, whole: w.whole, limit: if sets && w.limit >= 1.0 { 0.0 } else { w.limit }, columns: read(&exprs) };
             let (input, sorted) = optimize_with(*input, cat, s, &below);
             let (input, exprs) = over(input, exprs);
-            return (Plan::Project { input: Box::new(input), exprs: exprs.into_iter().map(|e| expr(e, cat, s)).collect() }, sorted && known);
+            return (Plan::Project { input: Box::new(input), exprs: exprs.into_iter().map(|e| expr(e, cat, s)).collect() }, if known { sorted } else { Sorted::default() });
         }
-        Plan::WindowAgg { input, mut windows, funcs } => {
+        Plan::WindowAgg { input, mut windows, funcs, .. } => {
             // optimize_window_clauses(): the ranking functions do not look
             // at the frame, so it can be the cheapest one
             for (i, w) in windows.iter_mut().enumerate() {
@@ -281,17 +280,21 @@ pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, b
                     };
                 }
             }
-            Plan::WindowAgg { input: bx(*input, cat, s), windows, funcs }
+            return window_agg(*input, windows, funcs, cat, s, w);
         }
-        Plan::Unique { input, width } => Plan::Unique { input: bx(*input, cat, s), width },
-        Plan::DistinctOn { input, keys } => Plan::DistinctOn { input: bx(*input, cat, s), keys },
-        Plan::Sort { input, keys } => {
-            let sorted = keys.starts_with(&w.order);
-            let (input, is) = optimize_with(*input, cat, s, &Want { order: keys.clone(), limit: w.limit, columns: w.columns.clone() });
-            if is {
+        Plan::Unique { input, width } => return distinct(*input, width, cat, s, w),
+        Plan::DistinctOn { input, keys, .. } => {
+            return distinct_on(*input, keys, cat, s, w);
+        }
+        Plan::Sort { input, keys, .. } => {
+            let sorted = Sorted { keys: keys.iter().zip(&w.order).take_while(|(a, b)| a == b).count(), ..Default::default() };
+            let (input, there) = optimize_with(*input, cat, s, &Want { order: keys.clone(), limit: w.limit, columns: w.columns.clone(), ..Want::default() });
+            if there.keys == keys.len() {
                 return (input, sorted);
             }
-            return (Plan::Sort { input: Box::new(input), keys: keys.into_iter().map(|k| SortKey { expr: expr(k.expr, cat, s), ..k }).collect() }, sorted);
+            let presorted = (0..there.keys).filter(|k| !there.same.contains(k)).count();
+            let keys = keys.into_iter().enumerate().filter(|(i, _)| !there.same.contains(i)).map(|k| k.1);
+            return (Plan::Sort { input: Box::new(input), keys: keys.map(|k| SortKey { expr: expr(k.expr, cat, s), ..k }).collect(), presorted }, sorted);
         }
         Plan::Limit { input, limit, offset } => {
             let (input, sorted) = optimize_with(*input, cat, s, &Want { limit: rows_wanted(&limit, &offset, w.limit), ..w.clone() });
@@ -309,6 +312,7 @@ pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, b
             return (Plan::Trim { input: Box::new(input), width }, sorted);
         }
         Plan::LockRows { input, marks, alone } => {
+            let s = &no_self_joins(s);
             let (input, sorted) = optimize_with(*input, cat, s, &Want { columns: None, ..w.clone() });
             return (Plan::LockRows { input: Box::new(input), marks, alone }, sorted);
         }
@@ -326,30 +330,355 @@ pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, b
         }
         other => other,
     };
-    (p, false)
+    (p, Sorted::default())
+}
+
+/// A plan whose rows are in the order `order`, of which the first `any` keys
+/// can be in any order (make_ordered_path()), and `exprs` over its rows
+struct Ordered {
+    plan: Plan,
+    exprs: Vec<BExpr>,
+    /// the keys it is sorted by, but for those that say nothing
+    keys: Vec<usize>,
+    disabled: u32,
+}
+
+fn in_order(input: Plan, exprs: Vec<BExpr>, order: &[SortKey], w: Want, cat: &Catalog, s: &Settings) -> Ordered {
+    let (p, there) = optimize_with(input, cat, s, &Want { order: order.to_vec(), whole: true, ..w });
+    let new = |k: &usize| !there.same.contains(k) && !matches!(order[*k].expr, BExpr::Const(_)) && !order[..*k].iter().any(|o| o.expr == order[*k].expr);
+    let presorted = match there.order {
+        Some(_) => there.keys,
+        None => (0..there.keys).filter(new).count(),
+    };
+    let keys: Vec<usize> = there.order.clone().unwrap_or_else(|| (0..order.len()).filter(new).collect());
+    let n = exprs.len();
+    let all = exprs.into_iter().chain(keys.iter().map(|k| order[*k].expr.clone())).collect();
+    // (without expressions the rows are wanted as they are)
+    let (p, mut all) = if n > 0 { over(p, all) } else { (p, all) };
+    let by = all.split_off(n);
+    let mut disabled = there.disabled;
+    let mut plan = p;
+    if presorted < keys.len() {
+        disabled += u32::from(presorted == 0 && !s.enable.sort);
+        let by = keys.iter().zip(by).map(|(k, e)| SortKey { expr: expr(e, cat, s), ..order[*k].clone() }).collect();
+        plan = Plan::Sort { input: Box::new(plan), keys: by, presorted };
+    }
+    Ordered { plan, exprs: all, keys, disabled }
+}
+
+/// What it costs to have the rows that are wanted, in their order: (nodes
+/// that are disabled, startup, total)
+fn final_cost(p: &Plan, sorted: &Sorted, w: &Want, cat: &Catalog, s: &Settings) -> (u32, f64, f64) {
+    let mut p = p.clone();
+    let mut disabled = sorted.disabled;
+    if sorted.keys < w.order.len() {
+        let there = if s.enable.incsort { sorted.keys } else { 0 };
+        let keys: Vec<SortKey> = w.order.iter().enumerate().filter(|(k, _)| !sorted.same.contains(k)).map(|k| k.1.clone()).collect();
+        let presorted = (0..there).filter(|k| !sorted.same.contains(k)).count();
+        disabled += u32::from(presorted == 0 && !s.enable.sort);
+        p = Plan::Sort { input: Box::new(p), keys, presorted };
+    }
+    let mut share = w.limit;
+    if w.limit >= 1.0 {
+        if !w.whole {
+            p = Plan::Limit { input: Box::new(p), limit: Some(BExpr::Const(Datum::Int8(w.limit as i64))), offset: None };
+            let c = crate::explain::estimate(cat, s, &p, 0).0;
+            return (disabled, c.startup, c.total);
+        }
+    }
+    let c = crate::explain::estimate(cat, s, &p, 0).0;
+    if share >= 1.0 {
+        share = share / c.rows.max(1.0);
+    }
+    (disabled, c.startup, if share > 0.0 && share < 1.0 { c.startup + share * (c.total - c.startup) } else { c.total })
+}
+
+/// add_path() and get_cheapest_fractional_path(), of the rows sorted (`a`)
+/// or in a hash table
+fn better(a: (Plan, Sorted), b: (Plan, Sorted), w: &Want, cat: &Catalog, s: &Settings) -> (Plan, Sorted) {
+    let (x, y) = (final_cost(&a.0, &a.1, w, cat, s), final_cost(&b.0, &b.1, w, cat, s));
+    let first = if x.0 != y.0 { x.0 < y.0 } else { x.2 <= y.2 || (w.limit == 0.0 && x.2 <= y.2 * 1.01 && x.1 <= y.1 * 1.01) };
+    if first { a } else { b }
+}
+
+/// How far rows that are sorted by the columns `by` are in the order wanted.
+/// `one`: columns that have one value
+fn order_there(by: &[SortKey], one: &dyn Fn(usize) -> bool, w: &Want) -> Sorted {
+    let (mut out, mut next) = (Sorted::default(), 0);
+    for (j, k) in w.order.iter().enumerate() {
+        if matches!(k.expr, BExpr::Column(c) if one(c)) || by[..next].iter().any(|b| b.expr == k.expr) {
+            out.same.push(j);
+        } else if by.get(next) == Some(k) {
+            next += 1;
+        } else {
+            break;
+        }
+        out.keys = j + 1;
+    }
+    out
+}
+
+/// The first `n` columns, as ORDER BY has them (preprocess_groupclause())
+fn columns_in_order(n: usize, w: &Want) -> Vec<SortKey> {
+    let mut v: Vec<SortKey> = Vec::new();
+    for k in &w.order {
+        match k.expr {
+            BExpr::Column(c) if c < n => {
+                if !v.iter().any(|x| x.expr == k.expr) {
+                    v.push(k.clone());
+                }
+            }
+            _ => break,
+        }
+    }
+    for c in (0..n).map(BExpr::Column) {
+        if !v.iter().any(|x| x.expr == c) {
+            // (the direction is that of ORDER BY)
+            v.push(w.order.iter().find(|k| k.expr == c).cloned().unwrap_or(SortKey { expr: c, desc: false, nulls_first: false }));
+        }
+    }
+    v
+}
+
+fn column(k: &SortKey) -> usize {
+    if let BExpr::Column(c) = k.expr { c } else { unreachable!("a column") }
+}
+
+/// create_grouping_paths()
+fn aggregate(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, aggs: Vec<AggSpec>, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, Sorted) {
+    let n = group_keys.len();
+    let first = if n == 0 && sets.is_empty() { min_max(&input, &aggs, cat, s) } else { None };
+    let mut all: Vec<BExpr> = group_keys.clone();
+    for a in &aggs {
+        all.extend(a.args.iter().chain(&a.filter).chain(a.order.iter().map(|k| &k.expr)).cloned());
+    }
+    let columns = read(&all);
+    let make = |input: Plan, all: Vec<BExpr>, sets: Vec<Vec<usize>>, how: Grouping| {
+        let mut all = all.into_iter().map(|e| expr(e, cat, s));
+        let mut next = || all.next().expect("as many as before");
+        let group_keys = (0..n).map(|_| next()).collect();
+        let mut aggs = aggs.clone();
+        for a in &mut aggs {
+            a.args.iter_mut().for_each(|x| *x = next());
+            a.filter.iter_mut().for_each(|x| *x = next());
+            a.order.iter_mut().for_each(|k| k.expr = next());
+        }
+        Plan::Agg { sets, input: Box::new(input), group_keys, aggs, how }
+    };
+    // what aggregates with ORDER BY or DISTINCT want after the keys
+    // (adjust_group_pathkeys_for_groupagg())
+    let more: Vec<SortKey> = match sets.is_empty() {
+        true => crate::exec::presorted_aggregates(&group_keys, &aggs).0.iter().filter(|k| !group_keys.contains(k.expr)).map(|k| SortKey { expr: k.expr.clone(), desc: k.desc, nulls_first: k.nulls_first }).collect(),
+        false => vec![],
+    };
+    let ordered = sets.is_empty() && aggs.iter().any(|a| a.distinct || !a.order.is_empty());
+    let cheapest = |input: Plan| {
+        let (input, there) = optimize_with(input, cat, s, &Want { columns: columns.clone(), ..Want::default() });
+        let (input, all) = over(input, all.clone());
+        (input, all, there.disabled)
+    };
+    if !sets.is_empty() || (n == 0 && more.is_empty()) {
+        let (input, all, _) = cheapest(input);
+        let plan = make(input, all, sets, Grouping::default());
+        return match first {
+            Some((p, n, cost)) if cost < crate::explain::estimate(cat, s, &plan, n).0.total => (p, Sorted::default()),
+            _ => (plan, Sorted::default()),
+        };
+    }
+    let by = columns_in_order(n, w);
+    let order: Vec<SortKey> = by.iter().map(|k| SortKey { expr: group_keys[column(k)].clone(), ..k.clone() }).chain(more).collect();
+    let hashed = if ordered { None } else { Some(cheapest(input.clone())) };
+    // (the groups come one after the other: LIMIT can stop early)
+    let mut limit = 0.0;
+    if w.limit > 0.0 && w.order.iter().all(|k| matches!(k.expr, BExpr::Column(c) if c < n)) {
+        limit = w.limit;
+        if limit >= 1.0 {
+            limit = match &hashed {
+                Some((input, all, _)) => {
+                    let p = make(input.clone(), all.clone(), vec![], Grouping::default());
+                    (limit / crate::explain::estimate(cat, s, &p, 0).0.rows.max(1.0)).min(0.999)
+                }
+                None => 0.0,
+            };
+        }
+    }
+    let any = if s.enable.groupkeys { n } else { 0 };
+    let sort = |any: usize| {
+        let o = in_order(input.clone(), all.clone(), &order, Want { any, limit, columns: columns.clone(), ..Want::default() }, cat, s);
+        let keys = |list: &[usize]| list.iter().filter(|k| **k < n).map(|k| column(&by[*k])).collect::<Vec<usize>>();
+    let own = keys(&o.keys);
+    let there: Vec<SortKey> = o.keys.iter().filter(|k| **k < n).map(|k| by[*k].clone()).collect();
+    let sorted = Sorted { disabled: o.disabled, ..order_there(&there, &|c| c < n && !own.contains(&c), w) };
+        let plan = make(o.plan, o.exprs, vec![], Grouping { sorted: true, by: Some(own.clone()) });
+        ((plan, sorted), own, o.keys.is_sorted())
+    };
+    let (mut a, own, plain) = sort(any);
+    if !plain && !w.order.is_empty() {
+        // (in the order of the query, too)
+        a = better(sort(0).0, a, w, cat, s);
+    }
+    let Some((input, all, disabled)) = hashed else { return a };
+    let plain: Vec<usize> = by.iter().map(column).filter(|c| own.contains(c)).collect();
+    let b = make(input, all, vec![], Grouping { sorted: false, by: Some(plain) });
+    better(a, (b, Sorted { disabled: disabled + u32::from(!s.enable.hashagg), ..Default::default() }), w, cat, s)
+}
+
+/// create_distinct_paths()
+fn distinct(input: Plan, width: usize, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, Sorted) {
+    let order = columns_in_order(width, w);
+    let hashed = optimize_with(input.clone(), cat, s, &Want::default());
+    let mut limit = 0.0;
+    if w.limit > 0.0 && w.order.iter().all(|k| matches!(k.expr, BExpr::Column(c) if c < width)) {
+        limit = w.limit;
+        if limit >= 1.0 {
+            let p = Plan::Unique { input: Box::new(hashed.0.clone()), width };
+            limit = (limit / crate::explain::estimate(cat, s, &p, 0).0.rows.max(1.0)).min(0.999);
+        }
+    }
+    let any = if s.enable.distinctkeys { width } else { 0 };
+    let sort = |any: usize| {
+        let o = in_order(input.clone(), vec![], &order, Want { any, limit, ..Want::default() }, cat, s);
+    let own: Vec<usize> = o.keys.iter().map(|k| column(&order[*k])).collect();
+    let there: Vec<SortKey> = o.keys.iter().map(|k| order[*k].clone()).collect();
+        let sorted = Sorted { disabled: o.disabled, ..order_there(&there, &|c| c < width && !own.contains(&c), w) };
+        ((Plan::DistinctOn { input: Box::new(o.plan), keys: own.clone(), sorted: true }, sorted), own, o.keys.is_sorted())
+    };
+    let (mut a, own, plain) = sort(any);
+    if own.is_empty() && width > 0 {
+        // all rows are the same
+        let sorted = Sorted { keys: w.order.len(), ..Default::default() };
+        return (Plan::Limit { input: Box::new(hashed.0), limit: Some(BExpr::Const(Datum::Int8(1))), offset: None }, sorted);
+    }
+    if !plain && !w.order.is_empty() {
+        a = better(sort(0).0, a, w, cat, s);
+    }
+    if !s.enable.hashagg {
+        return a;
+    }
+    let b = Plan::Unique { input: Box::new(hashed.0), width };
+    better(a, (b, Sorted { disabled: hashed.1.disabled, ..Default::default() }), w, cat, s)
+}
+
+/// create_distinct_paths() for DISTINCT ON
+fn distinct_on(input: Plan, keys: Vec<usize>, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, Sorted) {
+    let (input, own) = match input {
+        Plan::Sort { input, keys, .. } => (*input, keys),
+        input => (input, vec![]),
+    };
+    // (what ORDER BY does not say comes after it)
+    let mut order = own.clone();
+    for k in &keys {
+        if !order.iter().any(|o| o.expr == BExpr::Column(*k)) {
+            order.push(SortKey { expr: BExpr::Column(*k), desc: false, nulls_first: false });
+        }
+    }
+    let on = |k: &SortKey| matches!(k.expr, BExpr::Column(c) if keys.contains(&c));
+    let n = order.iter().take_while(|k| on(k)).count();
+    let columns: Columns = w.columns.as_ref().map(|c| c.iter().chain(&keys).copied().chain(order.iter().flat_map(|k| crate::rewrite::row_columns(&k.expr))).collect());
+    let sort = |any: usize| {
+        let o = in_order(input.clone(), vec![], &order, Want { any, limit: if w.limit > 0.0 && w.limit < 1.0 { w.limit } else { 0.0 }, columns: columns.clone(), ..Want::default() }, cat, s);
+        let there: Vec<SortKey> = o.keys.iter().filter(|k| on(&order[**k])).map(|k| order[*k].clone()).collect();
+        let left: Vec<usize> = there.iter().map(column).collect();
+        let is = |w: &Want| Sorted { disabled: o.disabled, ..order_there(&there, &|c| keys.contains(&c) && !left.contains(&c), w) };
+        let below = Want { order: own.clone(), limit: w.limit, whole: w.whole, ..Want::default() };
+        // (the rows come out in the whole order, as the query has it)
+        let sorted = if o.keys.is_sorted() { Sorted { keys: own.len(), disabled: o.disabled, ..Default::default() } } else { is(&below) };
+        let plan = match left.is_empty() {
+            // all are the same
+            true => Plan::Limit { input: Box::new(o.plan), limit: Some(BExpr::Const(Datum::Int8(1))), offset: None },
+            false => Plan::DistinctOn { input: Box::new(o.plan), keys: left, sorted: true },
+        };
+        ((plan, sorted), below, o.keys.is_sorted())
+    };
+    let any = if s.enable.distinctkeys { n } else { 0 };
+    let (mut a, below, plain) = sort(any);
+    if !plain {
+        a = better(sort(0).0, a, &below, cat, s);
+    }
+    let (mut p, sorted) = a;
+    if sorted.keys < own.len() {
+        p = Plan::Sort { input: Box::new(p), keys: own.clone(), presorted: if s.enable.incsort { sorted.keys } else { 0 } };
+    }
+    (p, Sorted { keys: own.iter().zip(&w.order).take_while(|(a, b)| a == b).count(), ..Default::default() })
+}
+
+/// create_window_paths()
+fn window_agg(input: Plan, windows: Vec<WindowClause>, funcs: Vec<WinFunc>, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, Sorted) {
+    // make_pathkeys_for_window()
+    let keys = |c: &WindowClause| {
+        let part = c.partition.iter().map(|e| SortKey { expr: e.clone(), desc: false, nulls_first: false });
+        part.chain(c.order.iter().cloned()).fold(Vec::new(), |mut v: Vec<SortKey>, k| {
+            if !v.iter().any(|x| x.expr == k.expr) {
+                v.push(k);
+            }
+            v
+        })
+    };
+    let first = windows.first().map(keys).unwrap_or_default();
+    // what is read of the input
+    let columns = w.columns.as_ref().map(|c| {
+        let bound = |b: &FrameBoundSpec| if let FrameBoundSpec::Preceding(e) | FrameBoundSpec::Following(e) = b { crate::rewrite::row_columns(e) } else { Default::default() };
+        let mut c = c.clone();
+        for x in &windows {
+            c.extend(x.partition.iter().chain(x.order.iter().map(|k| &k.expr)).flat_map(crate::rewrite::row_columns));
+            c.extend(bound(&x.frame.start));
+            c.extend(bound(&x.frame.end));
+        }
+        c.extend(funcs.iter().flat_map(|f| f.args.iter().chain(&f.filter)).flat_map(crate::rewrite::row_columns));
+        c
+    });
+    let last = windows.iter().map(keys).rfind(|k| !k.is_empty()).unwrap_or_default();
+    let sorted = order_there(&last, &|_| false, w);
+    if first.is_empty() {
+        let input = optimize_with(input, cat, s, &Want { columns, ..Want::default() }).0;
+        return (Plan::WindowAgg { input: Box::new(input), windows, funcs, sorted: false }, sorted);
+    }
+    let limit = if sorted.keys == w.order.len() { w.limit } else { 0.0 };
+    // (no projection is taken away: the columns stay)
+    let (p, there) = optimize_with(input, cat, s, &Want { order: first.clone(), whole: true, limit, columns, ..Want::default() });
+    let mut p = p;
+    if there.keys < first.len() {
+        let presorted = (0..there.keys).filter(|k| !there.same.contains(k)).count();
+        let keys = first.into_iter().enumerate().filter(|(k, _)| !there.same.contains(k)).map(|k| SortKey { expr: expr(k.1.expr, cat, s), ..k.1 }).collect();
+        p = Plan::Sort { input: Box::new(p), keys, presorted };
+    }
+    (Plan::WindowAgg { input: Box::new(p), windows, funcs, sorted: true }, sorted)
+}
+
+/// The order of a plan's rows, as the query says it
+pub(crate) fn order_of(p: &Plan) -> Vec<SortKey> {
+    match p {
+        Plan::Sort { keys, .. } => keys.clone(),
+        Plan::Limit { input, .. } | Plan::LockRows { input, .. } | Plan::OneTimeFilter { input, .. } => order_of(input),
+        Plan::Trim { input, width } => order_of(input).into_iter().take_while(|k| crate::rewrite::row_columns(&k.expr).iter().all(|c| c < width)).collect(),
+        Plan::Filter { input, .. } if matches!(**input, Plan::SubqueryScan { .. }) => order_of(input),
+        // (the scan of a subquery gives its rows as they come)
+        Plan::SubqueryScan { query, .. } => order_of(&query.plan),
+        _ => vec![],
+    }
 }
 
 /// Conditions on the rows of what is no table and no join
-fn optimize_filter(input: Plan, qual: BExpr, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, bool) {
+fn optimize_filter(input: Plan, qual: BExpr, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, Sorted) {
     // conditions on the left side of a lateral join go there
     if let Plan::Lateral { join, left, right, qual: on, base, left_width, right_width } = input {
         let (down, stay): (Vec<BExpr>, Vec<BExpr>) = conjuncts(&qual).into_iter().cloned().partition(|c| !has_volatile(c) && c.columns_used().is_some_and(|v| !v.is_empty() && v.iter().all(|&i| i < left_width)));
         let input = Plan::Lateral { join, left: Box::new(filter(*left, down)), right, qual: on, base, left_width, right_width };
         return match and_all(stay) {
             Some(q) => filter_over(optimize(input, cat, s), q, cat, s, &None),
-            None => (optimize(input, cat, s), false),
+            None => (optimize(input, cat, s), Sorted::default()),
         };
     }
     // (an Append gives them to its parts first)
     if matches!(input, Plan::Append(_)) {
         return filter_over(input, qual, cat, s, &w.columns);
     }
-    let (input, sorted) = optimize_with(input, cat, s, &Want { limit: 0.0, columns: None, order: w.order.clone() });
+    let (input, sorted) = optimize_with(input, cat, s, &Want { limit: 0.0, columns: None, ..w.clone() });
     let (p, _) = filter_over(input, qual, cat, s, &None);
     (p, sorted)
 }
 
-fn filter_over(input: Plan, qual: BExpr, cat: &Catalog, s: &Settings, columns: &Columns) -> (Plan, bool) {
+fn filter_over(input: Plan, qual: BExpr, cat: &Catalog, s: &Settings, columns: &Columns) -> (Plan, Sorted) {
     let input = Box::new(input);
     let qual = expr(simplify_qual(qual), cat, s);
     let qual = null_tests(qual, &input, cat);
@@ -361,7 +690,7 @@ fn filter_over(input: Plan, qual: BExpr, cat: &Catalog, s: &Settings, columns: &
     let once = |c: &BExpr| !matches!(c, BExpr::Const(_)) && !crate::analyze::reads_row(c) && !has_volatile(c);
     // a condition that is never true: no rows, whatever the others say
     if conjuncts(&qual).iter().any(|c| matches!(c.bare(), BExpr::Const(Datum::Null | Datum::Bool(false)))) {
-        return (Plan::OneTimeFilter { input: Box::new(whole(input)), qual: BExpr::Const(Datum::Bool(false)) }, false);
+        return (Plan::OneTimeFilter { input: Box::new(whole(input)), qual: BExpr::Const(Datum::Bool(false)) }, Sorted::default());
     }
     let (gate, rest): (Vec<&BExpr>, Vec<&BExpr>) = conjuncts(&qual).into_iter().filter(|c| **c != BExpr::Const(Datum::Bool(true))).partition(|c| once(c));
     let all = |v: Vec<&BExpr>| and_all(v.into_iter().cloned().collect());
@@ -379,7 +708,7 @@ fn filter_over(input: Plan, qual: BExpr, cat: &Catalog, s: &Settings, columns: &
         Some(g) => Plan::OneTimeFilter { input: Box::new(p), qual: g },
         None => p,
     };
-    (p, false)
+    (p, Sorted::default())
 }
 
 /// Conditions on the rows of an Append: they go to its parts, and leave
@@ -821,9 +1150,9 @@ fn push_into(p: Plan, quals: Vec<BExpr>) -> (Plan, Vec<BExpr>) {
         return (p, quals);
     }
     match p {
-        Plan::Sort { input, keys } => {
+        Plan::Sort { input, keys, presorted } => {
             let (input, left) = push_into(*input, quals);
-            (Plan::Sort { input: Box::new(input), keys }, left)
+            (Plan::Sort { input: Box::new(input), keys, presorted }, left)
         }
         Plan::Trim { input, width } => {
             let (input, left) = push_into(*input, quals);
@@ -870,7 +1199,7 @@ fn push_into(p: Plan, quals: Vec<BExpr>) -> (Plan, Vec<BExpr>) {
 /// GROUP BY columns alone choose groups, and can choose their rows instead
 fn push_rows(input: Plan, quals: Vec<BExpr>) -> Plan {
     match input {
-        Plan::Agg { input, group_keys, sets, aggs } => {
+        Plan::Agg { input, group_keys, sets, aggs, how } => {
             // (a grouping set has rows where a key is NULL)
             let on_keys = |c: &BExpr| sets.is_empty() && c.columns_used().is_some_and(|v| !v.is_empty() && v.iter().all(|&i| i < group_keys.len() && !has_volatile(&group_keys[i]) && !has_sublink(&group_keys[i])));
             let (down, stay): (Vec<BExpr>, Vec<BExpr>) = quals.into_iter().partition(on_keys);
@@ -883,7 +1212,7 @@ fn push_rows(input: Plan, quals: Vec<BExpr>) -> Plan {
                     })
                 })
                 .collect();
-            filter(Plan::Agg { input: Box::new(filter(*input, down)), group_keys, sets, aggs }, stay)
+            filter(Plan::Agg { input: Box::new(filter(*input, down)), group_keys, sets, aggs, how }, stay)
         }
         Plan::Filter { input, qual } if matches!(*input, Plan::Agg { .. }) => {
             let input = push_rows(*input, quals);
@@ -1257,20 +1586,24 @@ pub fn or_list(c: &BExpr) -> Option<BExpr> {
     Some(BExpr::InList { expr: Box::new(key?.clone()), list, negated: false })
 }
 
+/// The operator with its operands exchanged
+pub(crate) fn flipped(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Le => CmpOp::Ge,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Ge => CmpOp::Le,
+        o => o,
+    }
+}
+
 /// match_clause_to_indexcol(): "key op constant" as (op, constant, is the
 /// key on the left), with the operator flipped if it is on the right
 pub fn key_condition<'a>(c: &'a BExpr, key: &BExpr) -> Option<(CmpOp, &'a BExpr, bool)> {
     match c {
         BExpr::Cmp { op, left, right } if is_key(left, key) && is_steady(right) => Some((*op, right, true)),
         BExpr::Cmp { op, left, right } if is_key(right, key) && is_steady(left) => {
-            let flipped = match op {
-                CmpOp::Lt => CmpOp::Gt,
-                CmpOp::Le => CmpOp::Ge,
-                CmpOp::Gt => CmpOp::Lt,
-                CmpOp::Ge => CmpOp::Le,
-                o => *o,
-            };
-            Some((flipped, left, false))
+            Some((flipped(*op), left, false))
         }
         // match_boolean_index_clause()
         c if is_key(c, key) => Some((CmpOp::Eq, &TRUE, true)),
