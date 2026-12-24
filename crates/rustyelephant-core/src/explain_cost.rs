@@ -223,8 +223,8 @@ impl<'a> Coster<'a> {
 
     /// estimate_rel_size() and the statistics of the columns
     fn table(&mut self, t: &'a Table, base: usize, inherited: bool) -> usize {
-        let (_, pages, tuples) = crate::statistics::estimate_size(self.cat, t, self.exact);
-        let rel = self.add_rel(RelInfo { tuples, rows: tuples, pages, values: false }, Some((t, base)));
+        let (_, pages, tuples, seen) = crate::statistics::estimate_size(self.cat, t, self.exact);
+        let rel = self.add_rel(RelInfo { tuples, rows: tuples, pages, seen, values: false }, Some((t, base)));
         self.columns(t, base, rel, inherited);
         rel
     }
@@ -401,7 +401,7 @@ impl<'a> Coster<'a> {
             // preprocess_targetlist(): ctid, and tableoid for one of several
             // tables
             ex.junk = match ex.sname {
-                "Seq Scan" | "Index Scan" | "Bitmap Heap Scan" if ex.table.is_some() => 6,
+                "Seq Scan" | "Index Scan" | "Index Only Scan" | "Bitmap Heap Scan" if ex.table.is_some() => 6,
                 "Subquery Scan" => 0,
                 "Append" => ex.children.first().map_or(0, |c| c.junk),
                 _ => ex.children.iter().map(|c| c.junk).sum(),
@@ -457,7 +457,7 @@ impl<'a> Coster<'a> {
         match ex.sname {
             "Nested Loop" | "Hash Join" | "Merge Join" => return self.join(ex, target, need),
             "Append" => return self.append(ex, target, need),
-            "Seq Scan" | "Index Scan" | "Bitmap Heap Scan" if ex.table.is_some() => return self.scan(ex, target, outer),
+            "Seq Scan" | "Index Scan" | "Index Only Scan" | "Bitmap Heap Scan" if ex.table.is_some() => return self.scan(ex, target, outer),
             _ => {}
         }
         let mut rels = Rels::new();
@@ -659,7 +659,7 @@ impl<'a> Coster<'a> {
             pages = (tuples * (w as f64 + 28.0) / 8168.0).ceil();
         }
         let filter: Vec<Node> = ex.filter.clone();
-        let rel = self.add_rel(RelInfo { tuples, rows: tuples, pages, values: ex.sname == "Values Scan" }, None);
+        let rel = self.add_rel(RelInfo { tuples, rows: tuples, pages, values: ex.sname == "Values Scan", ..Default::default() }, None);
         if let Some((base, n)) = ex.vars {
             for (i, ty) in ex.types.iter().enumerate().take(n) {
                 self.column(base + i, rel, None, ty, i == 0 && ex.has_oid, None);
@@ -750,12 +750,12 @@ impl<'a> Coster<'a> {
             let args = conds.iter().filter_map(|c| if let Node::OpExpr { args, .. } | Node::ScalarArrayOpExpr { args, .. } = c { args.get(1) } else { None });
             let args = self.exprs(args);
             let (startup, total, _) = self.conf.btree(ix, found, scans, conds.len(), args, loops);
-            if ex.sname == "Index Scan" {
+            if ex.sname != "Bitmap Heap Scan" {
                 let mut cor = keys.first().map_or(0.0, |k| self.est.correlation(k));
                 if keys.len() > 1 {
                     cor *= 0.75;
                 }
-                self.conf.index_scan(size, (startup, total), ix, share, cor, filter, loops, rows, 1.0)
+                self.conf.index_scan(size, (startup, total), ix, share, cor, filter, loops, rows, if ex.sname == "Index Only Scan" { 1.0 - r.seen } else { 1.0 })
             } else {
                 let found = clamp_row_est(share * r.tuples);
                 bitmap = Some(Cost { startup: 0.0, total, rows: found, width: 0 });

@@ -303,6 +303,8 @@ struct Choice {
     /// it makes true
     pred: Vec<Node>,
     implied: Vec<usize>,
+    /// it has all columns that are read (check_index_only())
+    only: bool,
     /// the leading keys that have one value
     fixed: usize,
     size: IndexSize,
@@ -980,9 +982,9 @@ impl<'a> Planner<'a> {
             return Rel { rels: bit(i), rows: cost.rows, paths: vec![Rc::new(Path { kind: Kind::Whole(i), cost, disabled: 0, keys: vec![] })], total: None, startup: None };
         };
         self.tables.push(Some((t, offset)));
-        let (rows, pages, tuples) = crate::statistics::estimate_size(self.cat, t, self.s.exact);
+        let (rows, pages, tuples, seen) = crate::statistics::estimate_size(self.cat, t, self.s.exact);
         let _ = rows;
-        self.est.rels.push(RelInfo { tuples, rows: tuples, pages, values: false });
+        self.est.rels.push(RelInfo { tuples, rows: tuples, pages, seen, values: false });
         self.types.extend(t.columns.iter().map(|c| c.ty.clone()));
         self.types.resize(offset + width, DataType::Int8);
         self.columns(t, offset, i);
@@ -1077,8 +1079,14 @@ impl<'a> Planner<'a> {
             let used: Vec<usize> = used;
             let own: Vec<&BExpr> = used.iter().map(|&u| conds[u].bare()).collect();
             let pred = c.pred.iter().filter(|p| !crate::predtest::implied_by(std::slice::from_ref(p), &own)).map(|p| self.node(&p.map_columns(&|c| c + offset))).collect();
-            let implied = (0..conds.len()).filter(|k| c.partial && !used.contains(k) && crate::predtest::implied_by(std::slice::from_ref(conds[*k]), &c.pred.iter().collect::<Vec<_>>())).collect();
-            v.push(Choice { name: c.name, keys: c.keys, unique: c.unique, ranges, used, pred, implied, fixed, size });
+            let implied: Vec<usize> = (0..conds.len()).filter(|k| c.partial && !used.contains(k) && crate::predtest::implied_by(std::slice::from_ref(conds[*k]), &c.pred.iter().collect::<Vec<_>>())).collect();
+            // (the rows of a scan of the primary key have no other columns)
+            let key = |x: usize| c.keys.iter().any(|k| *k == BExpr::Column(x));
+            let leaf = leaf_of(&self.leaves, offset);
+            let above = (0..self.leaves[leaf].width).filter(|x| self.needed[offset + x] & !bit(leaf) != 0);
+            let checked = (0..conds.len()).filter(|k: &usize| !implied.contains(k)).flat_map(|k| row_columns(conds[k]));
+            let only = self.s.enable.indexonlyscan && above.chain(checked).all(key);
+            v.push(Choice { only, name: c.name, keys: c.keys, unique: c.unique, ranges, used, pred, implied, fixed, size });
         }
         v.reverse();
         v
@@ -1125,7 +1133,7 @@ impl<'a> Planner<'a> {
                 self.useful(v, bit(i))
             };
             let (forward, backward) = (order(false), order(true));
-            if c.ranges.is_none() && forward.is_empty() && backward.is_empty() {
+            if c.ranges.is_none() && forward.is_empty() && backward.is_empty() && !c.only {
                 continue;
             }
             let conds: Vec<&Rc<Clause>> = c.used.iter().map(|&u| &scan.quals[u]).collect();
@@ -1135,7 +1143,7 @@ impl<'a> Planner<'a> {
                 if order == ScanOrder::Backward && keys.is_empty() {
                     continue;
                 }
-                let cost = Cost { width, ..self.conf.index_scan(size, (index.0, index.1), c.size, share, cor, rest, 1.0, rel.rows, 1.0) };
+                let cost = Cost { width, ..self.conf.index_scan(size, (index.0, index.1), c.size, share, cor, rest, 1.0, rel.rows, if c.only { 1.0 - info.seen } else { 1.0 }) };
                 paths.push(Path { kind: Kind::Index { leaf: i, index: n, order }, cost, disabled: u32::from(!self.s.enable.indexscan), keys });
             }
             if c.ranges.is_some() {
@@ -1814,7 +1822,7 @@ impl<'a> Planner<'a> {
         let total = start + (total - start) * keys.len() as f64;
         let rest = self.qual_cost(t.quals.iter().enumerate().filter(|(k, _)| !own.contains(k) && !c.implied.contains(k)).map(|q| q.1));
         let every = self.qual_cost(t.quals.iter().chain(used.iter()));
-        let plain = self.conf.index_scan(size, (start, total), c.size, share, cor, rest, loops, found, 1.0);
+        let plain = self.conf.index_scan(size, (start, total), c.size, share, cor, rest, loops, found, if c.only { 1.0 - info.seen } else { 1.0 });
         let bitmap = self.conf.bitmap_scan(size, total + 0.1 * self.conf.cpu_operator * found, c.size.pages, share, every, loops, found);
         let (po, bo) = (u32::from(!self.s.enable.indexscan), u32::from(!self.s.enable.bitmapscan));
         let a = Path { kind: Kind::Whole(0), cost: plain, disabled: po, keys: vec![] };
@@ -1844,7 +1852,11 @@ impl<'a> Planner<'a> {
                 let Plan::SeqScan { table, rel } = &self.leaves[*leaf].plan else { unreachable!() };
                 let c = &self.scans[*leaf].as_ref().expect("a table").choices[*index];
                 let ranges = c.ranges.clone().unwrap_or_else(|| vec![KeyRangeExpr { prefix: vec![], lower: None, upper: None }]);
-                (filtered(*leaf, Plan::IndexScan { table: table.clone(), index: c.name.clone(), ranges, rel: rel.clone(), order: *order }), own(*leaf))
+                let only = c.only && *order != ScanOrder::Table;
+                let p = Plan::IndexScan { table: table.clone(), index: c.name.clone(), ranges, rel: rel.clone(), order: *order, only };
+                // (what the predicate implies may read columns that are not there)
+                let quals = self.scans[*leaf].as_ref().expect("a table").local.iter().enumerate().filter(|(k, _)| !only || !c.implied.contains(k)).map(|(_, q)| q.clone()).collect();
+                (optimizer::filter(p, quals), own(*leaf))
             }
             Kind::Join(j) => {
                 let (left, mut columns) = self.build(&j.outer);
@@ -1865,7 +1877,9 @@ impl<'a> Planner<'a> {
                     How::Lookup { leaf, index, keys, bitmap } => {
                         let Plan::SeqScan { table, rel } = &self.leaves[*leaf].plan else { unreachable!() };
                         let t = self.scans[*leaf].as_ref().expect("a table");
-                        on.extend(t.local.iter().map(|q| q.map_columns(&|c| c + left_width)));
+                        let c = &t.choices[*index];
+                        let only = c.only && !bitmap;
+                        on.extend(t.local.iter().enumerate().filter(|(k, _)| !only || !c.implied.contains(k)).map(|(_, q)| q.map_columns(&|c| c + left_width)));
                         Plan::IndexNestLoop {
                             join: j.join,
                             left: Box::new(left),
@@ -1877,6 +1891,7 @@ impl<'a> Planner<'a> {
                             right_width,
                             rel: rel.clone(),
                             bitmap: *bitmap,
+                            only,
                         }
                     }
                     how => {

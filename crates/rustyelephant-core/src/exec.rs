@@ -51,6 +51,11 @@ pub trait RowSource {
         }
         Ok((rows, None))
     }
+    /// the same from the entries of the index: the columns that are not in it
+    /// are NULL. Also says if the rows were read in the table all the same
+    fn index_only(&self, table: &str, index: &str, range: &KeyRange, back: bool, n: usize) -> PgResult<(Vec<Row>, Option<KeyRange>, bool)> {
+        self.index_some(table, index, range, back, n).map(|(r, k)| (r, k, true))
+    }
     /// a statement of a volatile function starts and ends (see
     /// Storage::enter_statement)
     fn enter(&self) -> Option<crate::storage::Caller> {
@@ -421,7 +426,7 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                 None => Ok(true),
             }
         }
-        Plan::IndexScan { table, index, ranges, order, .. } => {
+        Plan::IndexScan { table, index, ranges, order, only, .. } => {
             let mut evaluated = Vec::new();
             for r in ranges {
                 if let Some(kr) = eval_range(r, ctx, outer)? {
@@ -436,6 +441,12 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                 });
                 evaluated.dedup();
             }
+            let count = |i: Instr| {
+                if let Some(instr) = ctx.instr {
+                    instr.add(node_key(p), i);
+                }
+            };
+            count(Instr { searches: evaluated.len() as u64, ..Default::default() });
             if *order != ScanOrder::Table {
                 let back = *order == ScanOrder::Backward;
                 if back {
@@ -446,7 +457,15 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                 for r in evaluated {
                     let mut left = Some(r);
                     while let Some(r) = left {
-                        let (rows, next) = ctx.rows.index_some(table, index, &r, back, n)?;
+                        let (rows, next) = if *only {
+                            let (rows, next, there) = ctx.rows.index_only(table, index, &r, back, n)?;
+                            if there {
+                                count(Instr { heap: rows.len() as u64, ..Default::default() });
+                            }
+                            (rows, next)
+                        } else {
+                            ctx.rows.index_some(table, index, &r, back, n)?
+                        };
                         if !push_all(rows, sink)? {
                             return Ok(false);
                         }
@@ -464,7 +483,7 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                 None => Ok(true),
             }
         }
-        Plan::IndexNestLoop { join, left, table, index, keys, qual, right_width, .. } => run(left, ctx, outer, &mut |lr| {
+        Plan::IndexNestLoop { join, left, table, index, keys, qual, right_width, only, .. } => run(left, ctx, outer, &mut |lr| {
             let mut matched = false;
             let mut lookups: Vec<Key> = Vec::with_capacity(keys.len());
             'alternatives: for alt in keys {
@@ -485,7 +504,19 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             let start = ctx.instr.and_then(|i| i.now());
             for Key(key) in lookups {
                 let range = KeyRange { lo: Some((key.clone(), true)), hi: Some((key, true)) };
-                let found = ctx.rows.index_scan(table, index, &range)?;
+                let found = if *only {
+                    let (mut all, mut left) = (Vec::new(), Some(range));
+                    while let Some(r) = left {
+                        let (rows, next, there) = ctx.rows.index_only(table, index, &r, false, 1000)?;
+                        seen.heap += if there { rows.len() as u64 } else { 0 };
+                        all.extend(rows);
+                        left = next;
+                    }
+                    all
+                } else {
+                    ctx.rows.index_scan(table, index, &range)?
+                };
+                seen.searches += 1;
                 seen.fetched += found.len() as u64;
                 seen.total = start.map(|s| s.elapsed()).unwrap_or_default();
                 for rr in found {
@@ -852,6 +883,9 @@ impl RowSource for OneRow<'_> {
     }
     fn index_some(&self, table: &str, index: &str, range: &KeyRange, back: bool, n: usize) -> PgResult<(Vec<Row>, Option<KeyRange>)> {
         if table == self.table { Ok((vec![self.row.clone()], None)) } else { self.others.index_some(table, index, range, back, n) }
+    }
+    fn index_only(&self, table: &str, index: &str, range: &KeyRange, back: bool, n: usize) -> PgResult<(Vec<Row>, Option<KeyRange>, bool)> {
+        if table == self.table { Ok((vec![self.row.clone()], None, true)) } else { self.others.index_only(table, index, range, back, n) }
     }
     fn transaction(&self) -> Option<(&Storage, &Txn)> {
         self.others.transaction()

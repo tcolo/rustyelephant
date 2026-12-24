@@ -782,11 +782,11 @@ fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
         Plan::Trim { input, width } => Plan::Trim { input: b(input), width: *width },
         Plan::LockRows { input, marks, alone } => Plan::LockRows { input: b(input), marks: marks.clone(), alone: *alone },
         Plan::RecursiveUnion { id, all, nonrec, rec } => Plan::RecursiveUnion { id: *id, all: *all, nonrec: b(nonrec), rec: b(rec) },
-        Plan::IndexScan { table, index, ranges, rel, order } => {
+        Plan::IndexScan { table, index, ranges, rel, order, only } => {
             let ranges = ranges.iter().map(|r| KeyRangeExpr { prefix: es(&r.prefix), lower: bound(&r.lower), upper: bound(&r.upper) }).collect();
-            Plan::IndexScan { table: table.clone(), index: index.clone(), ranges, rel: rel.clone(), order: *order }
+            Plan::IndexScan { table: table.clone(), index: index.clone(), ranges, rel: rel.clone(), order: *order, only: *only }
         }
-        Plan::IndexNestLoop { join, left, table, index, keys, qual, left_width, right_width, rel, bitmap } => Plan::IndexNestLoop {
+        Plan::IndexNestLoop { join, left, table, index, keys, qual, left_width, right_width, rel, bitmap, only } => Plan::IndexNestLoop {
             join: *join,
             left: b(left),
             table: table.clone(),
@@ -797,6 +797,7 @@ fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
             right_width: *right_width,
             rel: rel.clone(),
             bitmap: *bitmap,
+            only: *only,
         },
     }
 }

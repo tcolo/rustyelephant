@@ -657,6 +657,7 @@ pub(crate) fn planner_settings(settings: &std::collections::BTreeMap<String, Str
             mergejoin: on("enable_mergejoin"),
             material: on("enable_material"),
             sort: on("enable_sort"),
+            indexonlyscan: on("enable_indexonlyscan"),
             hashagg: on("enable_hashagg"),
         },
     }
@@ -1731,8 +1732,33 @@ impl RowSource for TxnRows<'_> {
                 }
             }
         }
-        let rest = last.map(|k| if back { KeyRange { lo: range.lo.clone(), hi: Some((k, false)) } } else { KeyRange { lo: Some((k, false)), hi: range.hi.clone() } });
-        Ok((rows, rest))
+        Ok((rows, last.map(|k| after(range, k, back))))
+    }
+
+    fn index_only(&self, table: &str, index: &str, range: &KeyRange, back: bool, n: usize) -> PgResult<(Vec<Row>, Option<KeyRange>, bool)> {
+        let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
+        let Some(i) = t.indexes.iter().find(|i| i.name == index) else {
+            // (the primary key's tree has the rows)
+            return self.index_some(table, index, range, back, n).map(|(r, k)| (r, k, false));
+        };
+        if !i.columns.iter().all(|&c| c == crate::catalog::EXPR || same_if_equal(&t.columns[c].ty)) {
+            return self.index_some(table, index, range, back, n).map(|(r, k)| (r, k, true));
+        }
+        self.read_lock(t)?;
+        // (entries have versions as rows do: those that are seen here are
+        // of rows that are seen)
+        let (found, last) = self.storage.scan_some(self.txn, i.oid, range, back, n)?;
+        let make = |(key, _): (Vec<Datum>, Row)| {
+            let mut row = vec![Datum::Null; t.columns.len()];
+            for (&c, d) in i.columns.iter().zip(key) {
+                if c != crate::catalog::EXPR {
+                    row[c] = d;
+                }
+            }
+            row
+        };
+        let rows = found.into_iter().map(make).collect();
+        Ok((rows, last.map(|k| after(range, k, back)), false))
     }
 
     fn transaction(&self) -> Option<(&Storage, &Txn)> {
@@ -1759,6 +1785,18 @@ impl RowSource for TxnRows<'_> {
     fn blocking_pids(&self, pid: i32) -> Vec<i32> {
         self.storage.blocking_pids(pid)
     }
+}
+
+/// What is left of a range after a key
+fn after(range: &KeyRange, key: Vec<Datum>, back: bool) -> KeyRange {
+    if back { KeyRange { lo: range.lo.clone(), hi: Some((key, false)) } } else { KeyRange { lo: Some((key, false)), hi: range.hi.clone() } }
+}
+
+/// btequalimage: are equal values the same to the last bit? (1.0 and 1.00
+/// are equal, and so are 0 and -0: an index may have the one while its
+/// table has the other)
+fn same_if_equal(t: &DataType) -> bool {
+    t.is_integer() || matches!(t, DataType::Bool | DataType::Text | DataType::Varchar(_) | DataType::Name | DataType::Oid | DataType::Date | DataType::Timestamp(_) | DataType::TimestampTz(_) | DataType::Bytea | DataType::Enum(_))
 }
 
 /// Rows (with primary keys) found through an index: the primary key tree
@@ -4006,7 +4044,7 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
         let qual = optimizer::scan_qual(qual, cat, ps);
         let choice = optimizer::best_index(cat, t, &qual, ps);
         let input = match choice {
-            Some(ch) => Plan::IndexScan { table: t.name.clone(), index: ch.index, ranges: ch.ranges, rel: r, order: ch.order },
+            Some(ch) => Plan::IndexScan { table: t.name.clone(), index: ch.index, ranges: ch.ranges, rel: r, order: ch.order, only: false },
             None => scan,
         };
         Ok(Query { plan: Plan::Filter { input: Box::new(input), qual }, columns: vec![] })

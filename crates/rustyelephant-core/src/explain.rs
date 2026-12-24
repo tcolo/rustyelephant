@@ -126,6 +126,10 @@ pub struct Instr {
     pub rows: u64,
     /// rows the inner side of an index join read (before its filter)
     pub fetched: u64,
+    /// how often an index was searched, and rows of an index-only scan that
+    /// were read in the table
+    pub searches: u64,
+    pub heap: u64,
     /// time until the first row, and in all (without the consumers' time)
     pub startup: Duration,
     pub total: Duration,
@@ -148,6 +152,8 @@ impl Instrumentation {
         e.loops += i.loops;
         e.rows += i.rows;
         e.fetched += i.fetched;
+        e.searches += i.searches;
+        e.heap += i.heap;
         e.startup += i.startup;
         e.total += i.total;
     }
@@ -343,6 +349,8 @@ struct Ex {
     batches: f64,
     /// a system catalog: its oid column comes first, and is unique
     has_oid: bool,
+    /// the plan node of an index scan
+    scan_key: usize,
     /// the expressions in the table's indexes: (index, key)
     keys: Vec<(Node, u32, usize)>,
     /// the predicate of the index, as far as the conditions do not say it
@@ -1245,20 +1253,21 @@ impl Explainer<'_> {
     }
 
     /// An index scan: `conds` found the rows, `rest` is checked on them.
-    /// One that gives them in the table's order is a bitmap scan
-    fn index_scan(&mut self, p: &Plan, index: &str, s: Shown, conds: Vec<Node>, pred: Vec<Node>, rest: Vec<Node>, plain: bool) -> Shown {
+    /// `plain`: not a bitmap scan; and does it only read the index?
+    fn index_scan(&mut self, p: &Plan, index: &str, s: Shown, conds: Vec<Node>, pred: Vec<Node>, rest: Vec<Node>, plain: Option<bool>) -> Shown {
         let mut ex = s.ex;
         ex.implied = pred.clone();
-        if plain {
-            ex.pname = "Index Scan".into();
-            ex.sname = "Index Scan";
+        ex.scan_key = node_key(p);
+        if let Some(only) = plain {
+            ex.sname = if only { "Index Only Scan" } else { "Index Scan" };
+            ex.pname = ex.sname.into();
             ex.index = Some(index.to_string());
             ex.props.push(("Index Cond", Prop::Scan(conds)));
         } else {
             ex.pname = "Bitmap Heap Scan".into();
             ex.sname = "Bitmap Heap Scan";
             ex.props.push(("Recheck Cond", Prop::Scan(conds.iter().cloned().chain(pred).collect())));
-            let inner = Ex { index: Some(index.to_string()), props: vec![("Index Cond", Prop::Scan(conds))], is_scan: true, no_output: true, ..Ex::new("Bitmap Index Scan", p) };
+            let inner = Ex { index: Some(index.to_string()), props: vec![("Index Cond", Prop::Scan(conds))], is_scan: true, no_output: true, scan_key: node_key(p), ..Ex::new("Bitmap Index Scan", p) };
             ex.children.push(inner);
         }
         ex.filter = rest;
@@ -1267,7 +1276,7 @@ impl Explainer<'_> {
 
     /// Filter(IndexScan): the conditions the index served, and the others
     fn filtered_index_scan(&mut self, p: &Plan, input: &Plan, qual: &BExpr, env: &Env) -> Shown {
-        let Plan::IndexScan { table, index, ranges, rel, order } = input else { unreachable!() };
+        let Plan::IndexScan { table, index, ranges, rel, order, only } = input else { unreachable!() };
         let s = self.scan(input, "Index Scan", "Relation Name", rel);
         let t = self.cat.scanned(table).expect("a table");
         let (cols, pred) = crate::optimizer::index_keys(self.cat, t, index);
@@ -1318,7 +1327,7 @@ impl Explainer<'_> {
         // (what the conditions say already is not checked twice)
         let found: Vec<&BExpr> = conjuncts(qual).into_iter().filter(|c| served(c).is_some()).collect();
         let pred = pred.iter().filter(|p| !crate::predtest::implied_by(std::slice::from_ref(p), &found)).map(|p| self.expr(p, &s.out, env)).collect();
-        let mut s = self.index_scan(input, index, s, conds, pred, rest, *order != ScanOrder::Table);
+        let mut s = self.index_scan(input, index, s, conds, pred, rest, (*order != ScanOrder::Table).then_some(*only));
         s.ex.backward = *order == ScanOrder::Backward;
         s.ex.key = node_key(p);
         s.ex.removed.push((node_key(input), node_key(p)));
@@ -1393,9 +1402,9 @@ impl Explainer<'_> {
                 shown(ex, out)
             }
             Plan::SeqScan { rel, .. } => self.scan(p, "Seq Scan", "Relation Name", rel),
-            Plan::IndexScan { rel, index, order, .. } => {
+            Plan::IndexScan { rel, index, order, only, .. } => {
                 let s = self.scan(p, "Index Scan", "Relation Name", rel);
-                let mut s = self.index_scan(p, index, s, vec![], vec![], vec![], *order != ScanOrder::Table);
+                let mut s = self.index_scan(p, index, s, vec![], vec![], vec![], (*order != ScanOrder::Table).then_some(*only));
                 s.ex.backward = *order == ScanOrder::Backward;
                 s
             }
@@ -1613,7 +1622,7 @@ impl Explainer<'_> {
                 ex.children = vec![l, inner];
                 shown(ex, out)
             }
-            Plan::IndexNestLoop { join, left, table, index, keys, qual, rel, bitmap, .. } => {
+            Plan::IndexNestLoop { join, left, table, index, keys, qual, rel, bitmap, only, .. } => {
                 let (l, lout) = self.child(left, env);
                 let lw = lout.len();
                 let s = self.scan(p, "Index Scan", "Relation Name", rel);
@@ -1659,8 +1668,10 @@ impl Explainer<'_> {
                 }
                 let inner_key = node_key(p) + 1;
                 let pred = pred.iter().map(|p| self.expr(p, &seen, env)).collect();
-                let mut inner = self.index_scan(p, index, s, conds, pred, rest, !bitmap);
+                let mut inner = self.index_scan(p, index, s, conds, pred, rest, (!bitmap).then_some(*only));
                 inner.ex.key = inner_key;
+                inner.ex.scan_key = inner_key;
+                inner.ex.children.iter_mut().for_each(|c| c.scan_key = inner_key);
                 inner.ex.looked_up = true;
                 inner.ex.children.iter_mut().for_each(|c| c.key = inner_key);
                 self.take_subs(&mut inner.ex);
@@ -2315,7 +2326,7 @@ impl Printer<'_> {
         let on = &self.enable;
         let disabled = match ex.sname {
             "Seq Scan" => !on.seqscan,
-            "Index Scan" => !on.indexscan,
+            "Index Scan" | "Index Only Scan" => !on.indexscan,
             "Bitmap Heap Scan" => !on.bitmapscan,
             "Nested Loop" => !on.nestloop,
             "Hash Join" => !on.hashjoin,
@@ -2424,6 +2435,14 @@ impl Printer<'_> {
         }
         if !ex.filter.is_empty() {
             say_removed(self, "Filter");
+        }
+        if self.o.analyze && ex.index.is_some() && ex.scan_key != 0 {
+            let i = self.instr.and_then(|i| i.nodes.borrow().get(&ex.scan_key).copied()).unwrap_or_default();
+            if ex.sname == "Index Only Scan" {
+                self.w.raw("Heap Fetches", &(i.heap / i.loops.max(1)).to_string());
+            }
+            // show_indexsearches_info()
+            self.w.raw("Index Searches", &i.searches.to_string());
         }
         if !ex.before.is_empty() || !ex.children.is_empty() || !ex.after.is_empty() {
             self.w.open("Plans", Some("Plans"), false);
