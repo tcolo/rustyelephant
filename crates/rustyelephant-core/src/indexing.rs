@@ -177,8 +177,6 @@ pub fn define(cat: &Catalog, info: &SessionInfo, t: &Table, ci: &CreateIndexStmt
     let subquery = |e: &Expr, what: &str| crate::ri::first_sublink(e).map_or(Ok(()), |loc| Err(errpos(not_yet(&format!("cannot use subquery in index {what}")), loc)));
     let mut b = Binder::plain(cat, info);
     b.push_table_scope(t, None);
-    let sets = |e: PgError, what: &str| if e.message.starts_with("set-returning functions inside") { PgError { message: format!("set-returning functions are not allowed in index {what}"), ..e } } else { e };
-    let retset = |x: &BExpr| matches!(x, BExpr::UserFn { call, .. } if call.func.retset) || matches!(x, BExpr::SrfCall { .. });
     let mut sys = false;
     let mut pred = None;
     if let Some(w) = &ci.pred {
@@ -187,10 +185,7 @@ pub fn define(cat: &Catalog, info: &SessionInfo, t: &Table, ci: &CreateIndexStmt
             return Err(system());
         }
         b.set_expr_kind("index predicates");
-        let x = b.bind_bool(w, "WHERE").map_err(|e| sets(e, "predicates"))?;
-        if retset(&x) {
-            return Err(errpos(not_yet("set-returning functions are not allowed in index predicates"), w.location()));
-        }
+        let x = b.bind_bool(w, "WHERE")?;
         pred = Some((w, x));
     }
     let mut bound: Vec<Option<(BExpr, DataType)>> = Vec::new();
@@ -205,10 +200,7 @@ pub fn define(cat: &Catalog, info: &SessionInfo, t: &Table, ci: &CreateIndexStmt
             return Err(system());
         }
         b.set_expr_kind("index expressions");
-        let (bx, ty) = b.bind_scalar(x).map_err(|e| sets(e, "expressions"))?;
-        if retset(&bx) {
-            return Err(errpos(not_yet("set-returning functions are not allowed in index expressions"), x.location()));
-        }
+        let (bx, ty) = b.bind_scalar(x)?;
         bound.push(Some((bx, ty)));
     }
     b.check_calls()?;

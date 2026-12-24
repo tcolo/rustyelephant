@@ -524,6 +524,7 @@ static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
     ("quote_literal", C::QuoteLiteral, Declared),
     ("quote_nullable", C::QuoteNullable, Declared),
     ("pg_size_pretty", C::SizePretty, Declared),
+    ("pg_size_pretty_numeric", C::SizePretty, Declared),
 ];
 
 /// The implementation of a built-in, by its prosrc.

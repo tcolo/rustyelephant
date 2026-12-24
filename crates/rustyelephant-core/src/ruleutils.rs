@@ -156,6 +156,7 @@ fn is_simple_node(node: &Node, parent: &Node, flags: u32) -> bool {
         | Node::SqlValueFunction { .. }
         | Node::NullIfExpr { .. }
         | Node::FuncExpr { .. }
+        | Node::SubLink { .. }
         | Node::CaseExpr { .. } => true,
         Node::RelabelType { arg, .. } | Node::CoerceViaIO { arg, .. } | Node::CoerceToDomain { arg, .. } | Node::ArrayCoerceExpr { arg, .. } => is_simple_node(arg, node, flags),
         Node::OpExpr { .. } | Node::NullTest { .. } | Node::BooleanTest { .. } | Node::DistinctExpr { .. } => {
@@ -350,8 +351,9 @@ impl Ctx {
                 self.rule_expr(x, true);
                 self.buf.push(')');
             }
-            Node::Any(x) => {
-                self.buf.push_str("(ANY ");
+            Node::Any(what, x) => {
+                self.buf.push('(');
+                self.buf.push_str(what);
                 self.rule_expr(x, showimplicit);
                 self.buf.push(')');
             }
@@ -393,7 +395,7 @@ impl Ctx {
                 self.rule_list(&side(1), true);
                 self.buf.push_str("))");
             }
-            Node::Bound { .. } | Node::SubLink { .. } => self.buf.push_str("?"),
+            Node::Bound { .. } | Node::SubLink { .. } | Node::SubValue { .. } => self.buf.push_str("?"),
             // get_windowfunc_expr()
             Node::WindowFunc { name, args, .. } => {
                 self.buf.push_str(name);
@@ -1295,8 +1297,8 @@ impl Ctx {
                 }
                 self.column_alias_list(col_aliases);
             }
-            DFrom::Sub { query, alias, col_aliases } => {
-                self.buf.push('(');
+            DFrom::Sub { query, alias, col_aliases, lateral } => {
+                self.buf.push_str(if *lateral { "LATERAL (" } else { "(" });
                 self.query_def(query, true, None);
                 self.buf.push(')');
                 self.buf.push_str(&format!(" {}", quote_identifier(alias)));
@@ -1428,23 +1430,48 @@ impl Ctx {
     fn sublink_expr(&mut self, node: &Node, kind: crate::plan::SubLinkKind, test: Option<&Node>, id: usize) {
         use crate::plan::SubLinkKind as K;
         self.buf.push_str(if kind == K::Array { "ARRAY(" } else { "(" });
-        if kind == K::Quantified {
-            // the left operand of the ScalarArrayOpExpr, then the operator
-            if let Some(Node::ScalarArrayOpExpr { opno, use_or, args }) = test {
-                self.rule_expr_paren(&args[0], true, node);
-                let name = generate_operator_name(*opno, expr_type(&args[0]), pgcat::get_element_type(expr_type(&args[1])));
-                self.buf.push_str(&format!(" {name} {} ", if *use_or { "ANY" } else { "ALL" }));
+        // the left operands of the test, and the name of its (first) operator
+        let mut opname = String::from("=");
+        let mut operand = |n: &Node, first: bool| -> Option<Node> {
+            let Node::OpExpr { opno, args, .. } = n else { return None };
+            if first {
+                opname = generate_operator_name(*opno, expr_type(&args[0]), expr_type(&args[1]));
             }
-        } else if let Some(t) = test {
-            self.rule_expr_paren(t, true, node);
+            args.first().cloned()
+        };
+        match test {
+            Some(n @ Node::OpExpr { .. }) => {
+                if let Some(l) = operand(n, true) {
+                    self.rule_expr_paren(&l, true, node);
+                }
+            }
+            Some(Node::BoolExpr { args: list, .. } | Node::RowCompare { ops: list, .. }) => {
+                let left: Vec<Node> = list.iter().enumerate().filter_map(|(i, n)| operand(n, i == 0)).collect();
+                self.buf.push('(');
+                self.rule_list(&left, true);
+                self.buf.push(')');
+            }
+            Some(t) => self.rule_expr_paren(t, true, node),
+            None => {}
         }
         let need_paren = match kind {
-            K::Quantified => true,
+            K::AnyTest if opname != "=" => {
+                self.buf.push_str(&format!(" {opname} ANY "));
+                true
+            }
+            K::AllTest => {
+                self.buf.push_str(&format!(" {opname} ALL "));
+                true
+            }
+            K::RowCompare => {
+                self.buf.push_str(&format!(" {opname} "));
+                true
+            }
             K::Exists | K::HashExists => {
                 self.buf.push_str("EXISTS ");
                 true
             }
-            K::Any => {
+            K::Any | K::AnyTest => {
                 self.buf.push_str(" IN ");
                 true
             }

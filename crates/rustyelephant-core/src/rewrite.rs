@@ -259,7 +259,7 @@ fn analyze(cat: &Catalog, info: &SessionInfo, v: &View) -> PgResult<Result<Level
         }
     };
     columns.truncate(v.columns.len());
-    if columns.iter().any(|e| matches!(e, BExpr::SrfCall { .. })) {
+    if columns.iter().any(crate::optimizer::has_set) {
         return Ok(Err("Views that return set-returning functions are not automatically updatable."));
     }
     let [FromItem::Table { name, alias, only, .. }] = q.from.as_slice() else { return Ok(Err(NOT_SIMPLE)) };
@@ -552,6 +552,9 @@ fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
         Plan::NestLoop { join, left, right, qual, left_width, right_width } => {
             Plan::NestLoop { join: *join, left: b(left), right: b(right), qual: qual.as_ref().map(e), left_width: *left_width, right_width: *right_width }
         }
+        Plan::Lateral { join, left, right, qual, base, left_width, right_width } => {
+            Plan::Lateral { join: *join, left: b(left), right: b(right), qual: qual.as_ref().map(e), base: *base, left_width: *left_width, right_width: *right_width }
+        }
         Plan::Filter { input, qual } => Plan::Filter { input: b(input), qual: e(qual) },
         Plan::OneTimeFilter { input, qual } => Plan::OneTimeFilter { input: b(input), qual: e(qual) },
         Plan::Agg { input, group_keys, aggs } => Plan::Agg {
@@ -600,6 +603,66 @@ fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
         Plan::Trim { input, width } => Plan::Trim { input: b(input), width: *width },
         Plan::LockRows { input, marks, alone } => Plan::LockRows { input: b(input), marks: marks.clone(), alone: *alone },
         Plan::RecursiveUnion { id, all, nonrec, rec } => Plan::RecursiveUnion { id: *id, all: *all, nonrec: b(nonrec), rec: b(rec) },
-        Plan::IndexScan { .. } | Plan::IndexNestLoop { .. } | Plan::DiamondJoin { .. } => unreachable!("only the optimizer makes index plans"),
+        // (it is chosen again when the plan is optimized again)
+        Plan::DiamondJoin { tree, .. } => rewrite_plan(tree, depth, leaf),
+        Plan::IndexScan { .. } | Plan::IndexNestLoop { .. } => unreachable!("only the optimizer makes index plans"),
     }
+}
+
+/// The lateral references of the plan of a FROM item to the first `limit`
+/// columns of the row they see: `f` says what takes their places, over that
+/// row
+pub fn map_lateral(p: &Plan, limit: usize, f: &dyn Fn(usize) -> BExpr) -> Plan {
+    let on = |p: &Plan| Box::new(map_lateral(p, limit, f));
+    match p {
+        Plan::SubqueryScan { query, rel } => {
+            let plan = rewrite_plan(&query.plan, 1, &|x, depth| match x {
+                BExpr::OuterColumn { levels_up, index } if *levels_up == depth && *index < limit => Some(sink(&f(*index), depth)),
+                _ => None,
+            });
+            Plan::SubqueryScan { query: Box::new(Query { plan, columns: query.columns.clone() }), rel: rel.clone() }
+        }
+        Plan::FunctionScan { func, args, ordinality, rel } => {
+            let args = args
+                .iter()
+                .map(|e| {
+                    rewrite(e, 0, &|x, depth| match x {
+                        BExpr::Column(i) if depth == 0 && *i < limit => Some(f(*i)),
+                        BExpr::OuterColumn { levels_up, index } if depth > 0 && *levels_up == depth && *index < limit => Some(sink(&f(*index), depth)),
+                        _ => None,
+                    })
+                })
+                .collect();
+            Plan::FunctionScan { func: *func, args, ordinality: *ordinality, rel: rel.clone() }
+        }
+        Plan::Lateral { join, left, right, qual, base, left_width, right_width } => Plan::Lateral {
+            join: *join,
+            left: on(left),
+            right: Box::new(map_lateral(right, limit.min(*base), f)),
+            qual: qual.clone(),
+            base: *base,
+            left_width: *left_width,
+            right_width: *right_width,
+        },
+        Plan::LateralFunction { left, func, args, ordinality, qual, outer, width, rel } => {
+            Plan::LateralFunction { left: on(left), func: *func, args: args.clone(), ordinality: *ordinality, qual: qual.clone(), outer: *outer, width: *width, rel: rel.clone() }
+        }
+        Plan::NestLoop { join, left, right, qual, left_width, right_width } => {
+            Plan::NestLoop { join: *join, left: on(left), right: on(right), qual: qual.clone(), left_width: *left_width, right_width: *right_width }
+        }
+        Plan::DiamondJoin { tree, .. } => map_lateral(tree, limit, f),
+        Plan::Filter { input, qual } => Plan::Filter { input: on(input), qual: qual.clone() },
+        Plan::Project { input, exprs } => Plan::Project { input: on(input), exprs: exprs.clone() },
+        p => p.clone(),
+    }
+}
+
+/// The columns that the lateral references of a FROM item's plan are to
+pub fn lateral_columns(p: &Plan) -> std::collections::BTreeSet<usize> {
+    let seen = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    map_lateral(p, usize::MAX, &|i| {
+        seen.borrow_mut().insert(i);
+        BExpr::Column(i)
+    });
+    seen.into_inner()
 }

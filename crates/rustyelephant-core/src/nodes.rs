@@ -131,6 +131,8 @@ pub enum Node {
     /// An expression the binder built itself (aggregates, sublinks, and the
     /// other forms parse_expr.rs does not transform yet)
     Bound { expr: crate::plan::BExpr, ty: DataType },
+    /// PARAM_SUBLINK: a column of the subquery in a SubLink's test
+    SubValue { index: usize, ty: DataType },
     /// CoerceToDomainValue: VALUE in a domain's constraint
     DomainValue(DataType),
     /// EXPLAIN only: text such as (InitPlan expr_1).col1
@@ -138,7 +140,7 @@ pub enum Node {
     /// EXPLAIN only: an expression the plan node below has computed
     Below(Box<Node>),
     /// EXPLAIN only: (ANY test), the test naming the subplan
-    Any(Box<Node>),
+    Any(&'static str, Box<Node>),
     /// EXPLAIN only: a call whose function is known by name
     Call { name: String, args: Vec<Node> },
     /// EXPLAIN only: a window function over a window with a name
@@ -188,10 +190,8 @@ impl Node {
             Node::BooleanTest { arg, kind } => Node::BooleanTest { arg: one(arg, f), kind },
             Node::FieldSelect { arg, field, name, ty } => Node::FieldSelect { arg: one(arg, f), field, name, ty },
             Node::SubscriptingRef { container, index, ty } => Node::SubscriptingRef { container: one(container, f), index: one(index, f), ty },
-            // an IN's operand belongs to the sublink; op ANY (subquery) is
-            // its test over ARRAY(subquery)
-            Node::SubLink { kind: crate::plan::SubLinkKind::Quantified, test: Some(t), .. } => t.map(f),
-            n @ Node::SubLink { .. } => n,
+            // the test belongs to the sublink
+            n @ (Node::SubLink { .. } | Node::SubValue { .. }) => n,
             Node::Aggref { aggfnoid, name, args, order, distinct, filter, declared, ret } => Node::Aggref {
                 aggfnoid,
                 name,
@@ -208,7 +208,7 @@ impl Node {
             Node::RowExpr { args, explicit, names, nullable, ty, whole } => Node::RowExpr { args: all(args, f), explicit, names, nullable, ty, whole },
             Node::RowCompare { op, eqs, ops } => Node::RowCompare { op, eqs: all(eqs, f), ops: all(ops, f) },
             Node::Below(x) => Node::Below(one(x, f)),
-            Node::Any(x) => Node::Any(one(x, f)),
+            Node::Any(what, x) => Node::Any(what, one(x, f)),
             Node::Call { name, args } => Node::Call { name, args: all(args, f) },
             Node::Over { name, args, filter, window, ty } => Node::Over { name, args: all(args, f), filter: filter.map(|x| one(x, f)), window, ty },
         }
@@ -232,7 +232,7 @@ pub fn expr_type(n: &Node) -> u32 {
         Node::RowExpr { ty, .. } => *ty,
         Node::Raw(_, ty) | Node::Over { ty, .. } | Node::DomainValue(ty) => ty.oid(),
         Node::Below(x) => expr_type(x),
-        Node::Any(_) => pgcat::BOOLOID,
+        Node::Any(..) => pgcat::BOOLOID,
         Node::Call { .. } => 0,
         Node::Aggref { ret, .. } | Node::WindowFunc { ret, .. } => *ret,
         Node::DistinctExpr { .. } | Node::ScalarArrayOpExpr { .. } | Node::BoolExpr { .. } | Node::NullTest { .. } | Node::BooleanTest { .. } | Node::RowCompare { .. } => {
@@ -240,7 +240,7 @@ pub fn expr_type(n: &Node) -> u32 {
         }
         Node::CollateExpr { arg, .. } => expr_type(arg),
         Node::ArrayExpr { array_ty, .. } => *array_ty,
-        Node::Var { ty, .. } | Node::Param { ty, .. } | Node::Bound { ty, .. } | Node::SubscriptingRef { ty, .. } | Node::FieldSelect { ty, .. } | Node::SubLink { ty, .. } => ty.oid(),
+        Node::Var { ty, .. } | Node::Param { ty, .. } | Node::Bound { ty, .. } | Node::SubscriptingRef { ty, .. } | Node::FieldSelect { ty, .. } | Node::SubLink { ty, .. } | Node::SubValue { ty, .. } => ty.oid(),
     }
 }
 
@@ -281,7 +281,7 @@ pub fn expr_typmod(n: &Node) -> i32 {
             if t >= 0 && args.iter().all(|a| expr_type(a) == *ty && expr_typmod(a) == t) { t } else { -1 }
         }
         Node::NullIfExpr { args, .. } => args.first().map(expr_typmod).unwrap_or(-1),
-        Node::Var { ty, .. } | Node::Param { ty, .. } | Node::Bound { ty, .. } | Node::SubscriptingRef { ty, .. } | Node::FieldSelect { ty, .. } | Node::SubLink { ty, .. } => {
+        Node::Var { ty, .. } | Node::Param { ty, .. } | Node::Bound { ty, .. } | Node::SubscriptingRef { ty, .. } | Node::FieldSelect { ty, .. } | Node::SubLink { ty, .. } | Node::SubValue { ty, .. } => {
             crate::syscat::typmod_of(ty)
         }
         Node::ArrayExpr { elements, multidims, array_ty, elem_ty } => {

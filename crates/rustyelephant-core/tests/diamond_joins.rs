@@ -127,11 +127,24 @@ fn explain_and_setting() {
     assert!(run(&mut s, "SET rustyelephant.diamond_join = maybe").unwrap_err().contains("22023"));
 }
 
+/// Joins that are, contain or are next to something LATERAL
+const LATERAL: [&str; 8] = [
+    // the joins inside read the row in front
+    "SELECT o.a, q.* FROM t3 o, LATERAL (SELECT x.b, z.c FROM t0 x, t1 y, t2 z WHERE x.a = y.a AND y.b = z.b AND x.b = o.b ORDER BY 1, 2 LIMIT 3) q",
+    "SELECT o.a, q.n FROM t3 o LEFT JOIN LATERAL (SELECT count(*) n FROM t0 x, t1 y, t2 z WHERE x.a = y.a AND y.b = z.b AND z.c = o.c) q ON true",
+    "SELECT o.a, q.a FROM t3 o CROSS JOIN LATERAL (SELECT x.a + o.a AS a FROM t0 x, t1 y, t2 z WHERE x.a = y.a AND y.b = z.b AND x.b = o.b) q",
+    "SELECT * FROM t0 x, t1 y, t2 z, LATERAL (SELECT x.a + z.a AS s OFFSET 0) l WHERE x.a = y.a AND y.b = z.b AND l.s > 2",
+    "SELECT * FROM t0 x, t1 y, t2 z, generate_series(1, x.a) g WHERE x.a = y.a AND y.b = z.b AND g = z.a",
+    "SELECT * FROM t3 o JOIN t0 x ON x.c = o.c JOIN t1 y ON x.a = y.a JOIN generate_series(0, o.a) g ON g = y.b",
+    "SELECT * FROM t0 x JOIN LATERAL (SELECT * FROM t1 WHERE t1.a = x.a) y ON true JOIN LATERAL (SELECT * FROM t2 WHERE t2.b = y.b) z ON true JOIN t3 w ON w.c = z.c",
+    "SELECT * FROM (SELECT p.*, q.b AS qb FROM v p, LATERAL (SELECT y.b FROM t1 y, t2 z, t3 w WHERE y.b = z.b AND z.a = w.a AND y.a = p.a) q) r WHERE r.a = 2",
+];
+
 #[test]
 fn views_subqueries_and_limits() {
     let mut s = setup();
     run(&mut s, "CREATE VIEW v AS SELECT x.a, y.b, z.c FROM t0 x JOIN t1 y ON x.a = y.a JOIN t2 z ON y.b = z.b").unwrap();
-    for sql in [
+    for sql in LATERAL.into_iter().chain([
         "SELECT * FROM v WHERE a = 2",
         "SELECT * FROM v JOIN t4 ON t4.a = v.a JOIN t3 ON t3.c = v.c",
         "SELECT v.a, count(*) FROM v GROUP BY v.a",
@@ -143,7 +156,10 @@ fn views_subqueries_and_limits() {
         // NULLs in an array key are equal, as they are to =
         "SELECT count(*) FROM t0 x, t1 y, t2 z WHERE ARRAY[x.a] = ARRAY[y.a] AND ARRAY[y.a] = ARRAY[z.a]",
         "SELECT count(*) FROM t0 x, t1 y, t2 z WHERE x.a::float8 = y.d::float8 AND y.d = z.d",
-    ] {
+        // rows compared with subqueries, whose joins they are
+        "SELECT count(*) FROM t3 WHERE (a, b) IN (SELECT x.a, z.b FROM t0 x, t1 y, t2 z WHERE x.a = y.a AND y.b = z.b)",
+        "SELECT count(*) FROM t3 WHERE a < ALL (SELECT x.a FROM t0 x, t1 y, t2 z WHERE x.a = y.a AND y.b = z.b AND x.a > 3)",
+    ]) {
         mode(&mut s, "off");
         let want = sorted(run(&mut s, sql).unwrap());
         for m in ["on", "force"] {
@@ -152,6 +168,7 @@ fn views_subqueries_and_limits() {
         }
     }
     mode(&mut s, "on");
+    assert!(plan(&mut s, LATERAL[0]).contains("Diamond Join"));
     let sql = "UPDATE t4 SET c = 'u' FROM t0 x, t1 y WHERE t4.a = x.a AND x.c = y.c RETURNING t4.a";
     assert!(run(&mut s, sql).is_ok());
 }

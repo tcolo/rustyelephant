@@ -64,7 +64,7 @@ pub enum DSetOp {
 pub enum DFrom {
     /// a relation; `alias` when the reference name differs from it
     Rel { name: String, only: bool, alias: Option<String>, col_aliases: Vec<String> },
-    Sub { query: Box<DQuery>, alias: String, col_aliases: Vec<String> },
+    Sub { query: Box<DQuery>, alias: String, col_aliases: Vec<String>, lateral: bool },
     Func { expr: Node, alias: Option<String>, col_aliases: Vec<String>, ordinality: bool, lateral: bool },
     Join { kind: JoinKind, left: Box<DFrom>, right: Box<DFrom>, quals: Option<Node>, using: Vec<String> },
 }
@@ -150,12 +150,17 @@ impl<'c> Analyzer<'c> {
                 cols.extend(rc.into_iter().map(|(n, t)| (refname.clone(), n, t)));
                 Ok(DFrom::Rel { name: name.clone(), only: *only, alias, col_aliases: print })
             }
-            FromItem::Subquery { query, alias, col_aliases } => {
+            FromItem::Subquery { query, alias, col_aliases, lateral } => {
                 *rtes += 1;
-                // not LATERAL: the subquery sees only enclosing queries' levels
-                let saved = std::mem::take(&mut self.levels);
+                // without LATERAL it sees only the enclosing queries
+                let mut own = None;
+                if let Some(l) = self.levels.last_mut() {
+                    own = Some(std::mem::replace(&mut l.cols, if *lateral { cols.clone() } else { vec![] }));
+                }
                 let r = self.query(query, None);
-                self.levels = saved;
+                if let (Some(l), Some(own)) = (self.levels.last_mut(), own) {
+                    l.cols = own;
+                }
                 let q = r?;
                 let refname = if alias.is_empty() { "unnamed_subquery".to_string() } else { alias.clone() };
                 let mut print = Vec::new();
@@ -167,7 +172,7 @@ impl<'c> Analyzer<'c> {
                 if col_aliases.is_empty() {
                     print.clear();
                 }
-                Ok(DFrom::Sub { query: Box::new(q), alias: refname, col_aliases: print })
+                Ok(DFrom::Sub { query: Box::new(q), alias: refname, col_aliases: print, lateral: *lateral })
             }
             FromItem::Function { name, args, alias, col_aliases, col_defs, ordinality, loc } => {
                 use crate::adt::json::JsonSrf;
@@ -311,7 +316,7 @@ impl<'c> Analyzer<'c> {
             // the parser's wrapper for a left side that is itself a set
             // operation: SELECT * FROM (left) "*SELECT*" op right
             let wrapped = match s.from.as_slice() {
-                [FromItem::Subquery { query, alias, col_aliases }]
+                [FromItem::Subquery { query, alias, col_aliases, .. }]
                     if alias == "*SELECT*" && col_aliases.is_empty() && matches!(s.targets.as_slice(), [SelectItem::Star(None, _)]) && s.where_clause.is_none() && s.group_by.is_empty() && s.having.is_none() && s.distinct_on.is_empty() && !s.distinct =>
                 {
                     Some(query.clone())

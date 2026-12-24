@@ -209,6 +209,8 @@ pub type ExplainOption = (String, Option<String>, Loc);
 
 #[derive(Default, Debug, Clone, PartialEq)]
 pub struct SelectStmt {
+    /// VALUES with one row: the target list is what it has
+    pub one_row: bool,
     pub distinct: bool,
     /// DISTINCT ON (expressions); empty for none
     pub distinct_on: Vec<Expr>,
@@ -473,7 +475,7 @@ pub enum SelectItem {
 pub enum FromItem {
     Table { name: String, alias: Option<String>, col_aliases: Vec<String>, loc: Loc, only: bool },
     /// alias is empty for an unaliased subquery (allowed since PostgreSQL 16)
-    Subquery { query: Box<SelectStmt>, alias: String, col_aliases: Vec<String> },
+    Subquery { query: Box<SelectStmt>, alias: String, col_aliases: Vec<String>, lateral: bool },
     /// `natural`: NATURAL join, whose USING list is the common column names
     Join { kind: JoinKind, left: Box<FromItem>, right: Box<FromItem>, on: Option<Expr>, using: Vec<String>, natural: bool },
     /// set-returning function in FROM: generate_series(1, 3) AS g(x)
