@@ -231,6 +231,8 @@ pub enum Object {
     Constraint(String, String),
     /// a table's index with an expression that uses a type or function
     Index(String, String),
+    /// a policy of a table
+    Policy(String, String),
     /// a constraint, default or trigger: its description and its table
     Part(String, Option<String>),
 }
@@ -262,6 +264,7 @@ impl Found<'_> {
             Object::Default(t, c) => format!("default value for column {} of table {}", crate::pgcat::quote_identifier(c), names::shown(t)),
             Object::Constraint(t, c) => format!("constraint {} on table {}", crate::pgcat::quote_identifier(c), names::shown(t)),
             Object::Index(t, i) => format!("index {}", names::shown(&names::beside(t, i))),
+            Object::Policy(t, p) => format!("policy {} on table {}", crate::pgcat::quote_identifier(p), names::shown(t)),
             Object::Part(d, _) => d.clone(),
         }
     }
@@ -295,6 +298,7 @@ impl Found<'_> {
             }
         }
         v.extend(cat.functions.values().filter(|f| crate::functions::uses_type(f, oid)).map(|f| (f.oid, Object::Function(f.oid))));
+        v.extend(crate::policy::all(cat).filter(|p| p.mentions(&token)).filter_map(|p| Some((p.oid, Object::Policy(cat.table_by_oid(p.rel)?.name.clone(), p.name.clone())))));
         for t in cat.types.list().into_iter().filter(|t| t.own() && t.oid != oid) {
             match &t.kind {
                 crate::pgtype::Kind::Domain(d) if uses(&d.base) || d.checks.iter().any(|c| in_expr(&c.expr)) => v.push((t.oid, Object::Type(t.oid))),
@@ -358,6 +362,7 @@ impl Found<'_> {
                         Dependent::Relation(t) => (cat.tables.get(&t).map_or(0, |t| t.oid), Object::Table(t)),
                         Dependent::Index(t, i) => (cat.tables.get(&t).and_then(|t| t.indexes.iter().find(|x| x.name == i)).map_or(0, |i| i.oid), Object::Index(t, i)),
                         Dependent::Table(d, t) => (cat.tables.get(&t).map_or(0, |t| t.oid), Object::Part(d, Some(t))),
+                        Dependent::Policy(t, p, oid) => (oid, Object::Policy(t, p)),
                         Dependent::Trigger(d, oid) => {
                             let rel = cat.triggers.iter().find(|(_, l)| l.iter().any(|t| t.oid == oid)).and_then(|(r, _)| crate::trigger::relation(cat, *r));
                             (oid, Object::Part(d, rel.map(|r| r.0.to_string())))
@@ -365,7 +370,19 @@ impl Found<'_> {
                     });
                 }
             }
-            Object::Index(..) | Object::Part(..) | Object::Attribute(..) | Object::Default(..) | Object::Constraint(..) => {}
+            Object::Index(..) | Object::Policy(..) | Object::Part(..) | Object::Attribute(..) | Object::Default(..) | Object::Constraint(..) => {}
+        }
+        if let Object::Table(k) | Object::View(k) | Object::Sequence(k) = o {
+            for (p, _) in crate::policy::reading(cat, std::slice::from_ref(k)) {
+                if let Some(t) = cat.table_by_oid(p.rel) {
+                    v.push((p.oid, Object::Policy(t.name.clone(), p.name.clone())));
+                }
+            }
+        }
+        if let Object::Column(t, c) = o
+            && let Some(t) = cat.tables.get(t)
+        {
+            v.extend(crate::policy::using_column(cat, t, c).into_iter().filter_map(|p| Some((p.oid, Object::Policy(cat.table_by_oid(p.rel)?.name.clone(), p.name.clone())))));
         }
         if let Object::Table(k) | Object::View(k) = o
             && let Some(rel) = cat.tables.get(k).map(|t| t.oid).or_else(|| cat.views.get(k).map(|v| v.oid))
@@ -432,7 +449,7 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
     let goes = |o: &Object| match o {
         // a partition goes with its table
         Object::Table(t) => cat.tables.get(t).filter(|t| t.bound.is_some()).and_then(|t| cat.table_by_oid(*t.parents.first()?)).is_some_and(|p| found.seen.contains(&Object::Table(p.name.clone()))),
-        Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Index(t, _) | Object::Part(_, Some(t)) => found.seen.contains(&Object::Table(t.clone())),
+        Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Index(t, _) | Object::Policy(t, _) | Object::Part(_, Some(t)) => found.seen.contains(&Object::Table(t.clone())),
         Object::Attribute(t, _) => found.seen.contains(&Object::Type(*t)),
         _ => false,
     };
@@ -470,6 +487,7 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
             Object::Default(t, c) if cat.tables.contains_key(t) => table(t, AlterAction::SetDefault { column: c.clone(), default: None }),
             Object::Constraint(t, c) if cat.tables.contains_key(t) => table(t, AlterAction::DropConstraint { name: c.clone(), if_exists, cascade }),
             Object::Index(t, i) if cat.tables.get(t).is_some_and(|t| t.indexes.iter().any(|x| x.name == *i)) => Statement::DropIndex { names: vec![names::beside(t, i)], if_exists },
+            Object::Policy(t, p) if cat.tables.contains_key(t) => Statement::Policy(Box::new(crate::ast::PolicyStmt { name: p.clone(), table: t.clone(), cmd: crate::ast::PolicyCmd::Drop { if_exists } })),
             Object::Attribute(t, c) => {
                 if let Some(ty) = cat.types.get(*t) {
                     let name = crate::ast::TypeName { name: crate::pgtype::token(ty.oid), typmod: None, scale: None, loc: crate::ast::Loc::NONE };
@@ -528,7 +546,7 @@ pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, list: &
     let goes = |o: &Object| match o {
         // a partition goes with its table
         Object::Table(t) => cat.tables.get(t).filter(|t| t.bound.is_some()).and_then(|t| cat.table_by_oid(*t.parents.first()?)).is_some_and(|p| found.seen.contains(&Object::Table(p.name.clone()))),
-        Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Index(t, _) | Object::Part(_, Some(t)) => table_goes(t),
+        Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Index(t, _) | Object::Policy(t, _) | Object::Part(_, Some(t)) => table_goes(t),
         Object::Attribute(t, _) => found.seen.contains(&Object::Type(*t)),
         _ => false,
     };
@@ -722,6 +740,12 @@ impl Renames {
             }
             if changed {
                 crate::functions::replace(storage, txn, old, f)?;
+            }
+        }
+        for p in crate::policy::all(cat) {
+            let new = p.renamed(&mut |e| self.expr(e), &mut |sql| rewrite(sql, false, &mut { self }))?;
+            if let Some(new) = new {
+                p.replace(storage, txn, &new)?;
             }
         }
         for t in cat.triggers.values().flat_map(|l| l.iter()) {

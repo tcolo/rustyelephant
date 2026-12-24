@@ -109,7 +109,11 @@ fn spec(p: &Plan) -> Option<Spec> {
     let width = left_width + right_width;
     let (mut rels, mut quals) = (Vec::new(), Vec::new());
     flatten(p, 0, &mut rels, &mut quals)?;
-    if rels.len() < 3 || quals.iter().any(has_volatile) {
+    // A policy's condition has to come before any that could give away the
+    // rows it hides. These joins check conditions in an order of their own, so
+    // such a join keeps the plan it has.
+    let kept_apart = |q: &BExpr| has_volatile(q) || matches!(q, BExpr::Secure { .. });
+    if rels.len() < 3 || quals.iter().any(kept_apart) {
         return None;
     }
     let offsets: Vec<usize> = rels.iter().map(|r| r.1).collect();

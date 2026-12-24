@@ -177,3 +177,100 @@ fn views_subqueries_and_limits() {
     let sql = "UPDATE t4 SET c = 'u' FROM t0 x, t1 y WHERE t4.a = x.a AND x.c = y.c RETURNING t4.a";
     assert!(run(&mut s, sql).is_ok());
 }
+
+/// Row-level security: a condition of the user must not see a row that a
+/// policy hides, or it could tell what is in it. leak() fails if it does.
+#[test]
+fn hidden_rows_stay_hidden() {
+    let mut s = setup();
+    let must = |s: &mut Session, sql: &str| run(s, sql).unwrap_or_else(|e| panic!("{e}: {sql}"));
+    must(
+        &mut s,
+        "CREATE TABLE sec (a int, b bigint, hidden bool, owner text);
+         INSERT INTO sec SELECT a, b, h, CASE WHEN h THEN 'boss' ELSE 'joe' END FROM generate_series(0, 5) a, generate_series(0, 4) b, (VALUES (true), (false)) v(h);
+         CREATE TABLE boss (name text); INSERT INTO boss VALUES ('boss');
+         CREATE FUNCTION leak(h bool) RETURNS bool LANGUAGE plpgsql IMMUTABLE COST 0.0001 AS $$ BEGIN IF h THEN RAISE EXCEPTION 'saw a hidden row'; END IF; RETURN true; END $$;
+         CREATE FUNCTION leak(n int, h bool) RETURNS int LANGUAGE plpgsql IMMUTABLE COST 0.0001 AS $$ BEGIN IF h THEN RAISE EXCEPTION 'saw a hidden row'; END IF; RETURN n; END $$;
+         ALTER TABLE sec ENABLE ROW LEVEL SECURITY;
+         CREATE VIEW barrier WITH (security_barrier) AS SELECT x.a, y.b, x.hidden FROM sec x JOIN t1 y ON x.a = y.a JOIN t2 z ON y.b = z.b WHERE NOT x.hidden;
+         CREATE VIEW plain AS SELECT * FROM sec;
+         CREATE ROLE joe; GRANT SELECT ON ALL TABLES IN SCHEMA public TO joe; GRANT CREATE ON SCHEMA public TO joe",
+    );
+    let policies = [
+        "NOT hidden",
+        "owner = 'joe'",
+        // these cannot be checked without a subquery
+        "NOT EXISTS (SELECT 1 FROM boss WHERE boss.name = sec.owner)",
+        "owner NOT IN (SELECT name FROM boss)",
+        "(SELECT count(*) FROM boss WHERE boss.name = owner) = 0",
+    ];
+    let mut rows = 0;
+    for policy in policies {
+        must(&mut s, &format!("RESET ROLE; DROP POLICY IF EXISTS p ON sec; CREATE POLICY p ON sec USING ({policy}); SET ROLE joe"));
+        for sql in [
+            "SELECT * FROM sec x, t1 y, t2 z WHERE x.a = y.a AND y.b = z.b AND leak(x.hidden)",
+            "SELECT * FROM t1 y, sec x, t2 z WHERE x.a = y.a AND y.b = z.b AND leak(x.hidden) AND x.b < z.b",
+            // with columns of two tables, so that it is a condition of the join
+            "SELECT * FROM t1 y, t2 z, sec x WHERE x.a = y.a AND y.b = z.b AND leak(y.b::int, x.hidden) > 1",
+            "SELECT * FROM t1 y, t2 z, sec x WHERE x.a = y.a AND y.b = z.b AND leak(z.b::int, x.hidden) = y.b",
+            // in a join key
+            "SELECT * FROM sec x, t1 y, t2 z WHERE leak(x.a, x.hidden) = y.a AND y.b = z.b",
+            "SELECT count(*) FROM t1 y, t2 z, sec x WHERE leak(x.a, x.hidden) = y.a AND y.b = z.b",
+            // twice, in subqueries, in a view and in LATERAL
+            "SELECT * FROM sec x, sec y, t2 z WHERE x.a = y.a AND y.b = z.b AND leak(x.hidden) AND leak(y.hidden) AND leak(1, x.hidden OR y.hidden) = 1",
+            "SELECT * FROM (SELECT * FROM sec OFFSET 0) x, t1 y, t2 z WHERE x.a = y.a AND y.b = z.b AND leak(x.hidden)",
+            "SELECT q.b FROM (SELECT x.b, x.hidden FROM sec x, t1 y, t2 z WHERE x.a = y.a AND y.b = z.b) q WHERE leak(q.hidden)",
+            "SELECT * FROM t1 y, t2 z, LATERAL (SELECT * FROM sec x WHERE x.a = y.a AND leak(x.hidden)) q WHERE y.b = z.b",
+            "SELECT * FROM t3 o WHERE EXISTS (SELECT 1 FROM sec x, t1 y, t2 z WHERE x.a = y.a AND y.b = z.b AND x.b = o.b AND leak(x.hidden))",
+            "SELECT * FROM barrier v, t3 w, t4 u WHERE v.a = w.a AND w.b = u.b AND leak(v.hidden)",
+            "SELECT v.a FROM barrier v WHERE leak(v.hidden)",
+            "SELECT * FROM sec x JOIN t1 y ON x.a = y.a JOIN t2 z ON y.b = z.b AND leak(y.a, x.hidden) = y.a LEFT JOIN t3 w ON w.a = x.a AND leak(x.hidden)",
+        ] {
+            mode(&mut s, "off");
+            let want = run(&mut s, sql).map(sorted);
+            for m in ["on", "force"] {
+                mode(&mut s, m);
+                let got = run(&mut s, sql).map(sorted);
+                assert!(got.is_ok(), "{policy}: {m} (off: {}): {got:?}: {sql}", if want.is_ok() { "ok" } else { "fails too" });
+                assert_eq!(got, want, "{policy}: {m}: {sql}");
+                rows += got.unwrap().len();
+            }
+        }
+    }
+    // statements that change the rows, which also have the policy's condition
+    must(&mut s, "RESET ROLE; GRANT ALL ON ALL TABLES IN SCHEMA public TO joe; CREATE VIEW upd WITH (security_barrier) AS SELECT * FROM sec WHERE NOT hidden");
+    for policy in policies {
+        must(&mut s, &format!("RESET ROLE; DROP POLICY IF EXISTS p ON sec; CREATE POLICY p ON sec USING ({policy}); GRANT ALL ON upd TO joe; SET ROLE joe"));
+        for sql in [
+            "UPDATE sec x SET b = x.b FROM t1 y, t2 z WHERE x.a = y.a AND y.b = z.b AND leak(x.hidden) RETURNING x.a, x.b",
+            "UPDATE sec x SET b = x.b FROM t1 y, t2 z WHERE x.a = y.a AND y.b = z.b AND leak(y.a, x.hidden) = y.a RETURNING x.a, x.b",
+            "UPDATE upd x SET b = x.b FROM t1 y, t2 z WHERE x.a = y.a AND y.b = z.b AND leak(y.a, x.hidden) = y.a RETURNING x.a, x.b",
+            "UPDATE t0 u SET c = u.c FROM sec x, t1 y WHERE u.a = x.a AND x.b = y.b AND leak(u.a, x.hidden) = u.a RETURNING u.a, u.b",
+            "DELETE FROM sec x USING t1 y, t2 z WHERE x.a = y.a AND y.b = z.b AND leak(y.a, x.hidden) = y.a RETURNING x.a, x.b",
+            "DELETE FROM upd x USING t1 y, t2 z WHERE x.a = y.a AND y.b = z.b AND leak(y.a, x.hidden) = y.a RETURNING x.a, x.b",
+            "WITH m AS (MERGE INTO sec x USING (SELECT DISTINCT y.a FROM t1 y JOIN t2 z ON y.b = z.b) q ON x.a = q.a AND leak(x.hidden) WHEN MATCHED AND leak(q.a, x.hidden) = q.a THEN UPDATE SET b = x.b RETURNING x.a, x.b) SELECT * FROM m",
+        ] {
+            let mut want = None;
+            for m in ["off", "on", "force"] {
+                mode(&mut s, m);
+                must(&mut s, "BEGIN");
+                let got = run(&mut s, sql).map(sorted);
+                must(&mut s, "ROLLBACK");
+                if m == "off" && got.is_err() {
+                    // not of these joins: a condition on the table alone goes
+                    // to its scan, while a policy with a correlated subquery
+                    // stays above it
+                    assert!(policy.contains("count(*)") && sql.contains("leak(x.hidden)"), "{policy}: {got:?}: {sql}");
+                    break;
+                }
+                assert!(got.is_ok(), "{policy}: {m}: {got:?}: {sql}");
+                assert_eq!(*want.get_or_insert_with(|| got.clone()).as_ref().unwrap(), got.unwrap(), "{policy}: {m}: {sql}");
+            }
+        }
+    }
+    assert!(rows > 1000, "{rows}");
+    // a join with a table that has a policy is still a diamond
+    must(&mut s, "RESET ROLE; DROP POLICY p ON sec; CREATE POLICY p ON sec USING (NOT hidden); SET ROLE joe");
+    mode(&mut s, "on");
+    assert!(plan(&mut s, "SELECT * FROM t1 y, sec x, t2 z WHERE x.a = y.a AND y.b = z.b").contains("Diamond Join"));
+}

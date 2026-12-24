@@ -64,7 +64,7 @@ struct PushedLock {
 impl RangeEntry {
     /// What EXPLAIN needs to know of a scan
     fn rel(&self, name: &str) -> std::sync::Arc<Rel> {
-        Rel { alias: self.alias.clone(), name: name.into(), system: false, cte: false, cols: self.cols.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(), virt: None }.into()
+        Rel { alias: self.alias.clone(), name: name.into(), system: false, cte: false, cols: self.cols.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(), barrier: false, virt: None }.into()
     }
 }
 
@@ -180,6 +180,18 @@ pub struct SessionInfo {
     pub(crate) cursors: std::sync::Arc<std::sync::Mutex<crate::engine::Cursors>>,
 }
 
+impl SessionInfo {
+    /// The value of a setting, which a function of the running statement may
+    /// have changed
+    pub fn setting(&self, name: &str) -> Option<String> {
+        let changed = self.set_config.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = changed.iter().rev().find(|c| c.0.eq_ignore_ascii_case(name)).filter(|c| c.1 != "default") {
+            return Some(c.1.clone());
+        }
+        self.settings.get(name).or_else(|| self.settings.get(&name.to_lowercase())).cloned()
+    }
+}
+
 pub struct Binder<'a> {
     pub catalog: &'a Catalog,
     pub session: &'a SessionInfo,
@@ -237,6 +249,11 @@ pub struct Binder<'a> {
     pub modifying_with: bool,
     /// virtual generated columns stay columns (updatable views)
     pub keep_virtual: bool,
+    /// the policies of the tables hold (the query is one to run)
+    pub secure: bool,
+    /// the tables whose policies, and the views whose queries, are being
+    /// analyzed (activeRIRs)
+    policies: Vec<u32>,
     /// CREATE VIEW: the place of each `*` in the text, and its columns
     pub stars: Option<Vec<(usize, usize, String)>>,
     /// EXPLAIN: a record of the expressions
@@ -268,12 +285,106 @@ type InlineArgs = (Vec<Typed>, usize, Option<std::sync::Arc<crate::functions::Fn
 
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, session: &'a SessionInfo, param_hints: &[Option<DataType>]) -> Self {
-        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), inlining: Vec::new(), inlined: None, no_vars: false, needs: Vec::new(), recording: !catalog.sec.allows_all(session.me.role), as_role: None, below: 0, called: Default::default(), keyed: Default::default(), set_at: None, srfs: (0, None), filters: Vec::new(), no_inline: false, call_at: None, case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), modifying_with: false, keep_virtual: false, view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None, locking: Vec::new(), pushed_lock: None, marks_up: Vec::new(), lock_node: false }
+        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), inlining: Vec::new(), inlined: None, no_vars: false, needs: Vec::new(), recording: !catalog.sec.allows_all(session.me.role), as_role: None, below: 0, called: Default::default(), keyed: Default::default(), set_at: None, srfs: (0, None), filters: Vec::new(), no_inline: false, call_at: None, case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), modifying_with: false, keep_virtual: false, secure: true, policies: Vec::new(), view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None, locking: Vec::new(), pushed_lock: None, marks_up: Vec::new(), lock_node: false }
     }
 
     /// For the expressions and queries of the catalog
     pub fn plain(catalog: &'a Catalog, session: &'a SessionInfo) -> Self {
-        Binder { no_vars: true, ..Binder::new(catalog, session, &[]) }
+        Binder { no_vars: true, secure: false, ..Binder::new(catalog, session, &[]) }
+    }
+
+    /// The role that the queries of a view run as
+    pub fn reads_as(&mut self, role: Option<u32>) {
+        self.as_role = role;
+    }
+
+    /// Analyze the conditions of a table's policies. Those with subqueries
+    /// must not lead back to the table
+    pub fn in_policy<T>(&mut self, t: &Table, sublinks: bool, f: impl FnOnce(&mut Self) -> PgResult<T>) -> PgResult<T> {
+        if !sublinks {
+            return f(self);
+        }
+        if self.policies.contains(&t.oid) {
+            return pg_err!("42P17", "infinite recursion detected in policy for relation \"{}\"", names::bare(&t.name));
+        }
+        self.policies.push(t.oid);
+        let r = f(self);
+        self.policies.pop();
+        r
+    }
+
+    /// A condition of a policy of the table, over its row. The table is known
+    /// as `called` in it; its subqueries read with the privileges of `role`
+    pub fn bind_policy(&mut self, t: &Table, called: &str, e: &Expr, role: Option<u32>) -> PgResult<BExpr> {
+        let mut inner = Binder::new(self.catalog, self.session, &[]);
+        // (as for a view)
+        inner.scopes.clear();
+        inner.no_vars = true;
+        inner.secure = self.secure;
+        inner.recording = self.recording;
+        inner.as_role = role;
+        inner.below = self.below + self.scopes.len();
+        inner.view_depth = self.view_depth + 1;
+        inner.policies = std::mem::take(&mut self.policies);
+        inner.next_worktable = self.next_worktable;
+        inner.explain = self.explain.take();
+        inner.push_table_scope(t, Some(called));
+        inner.set_expr_kind("policy expressions");
+        let r = inner.bind_bool(e, "POLICY");
+        self.explain = inner.explain;
+        self.policies = inner.policies;
+        self.next_worktable = inner.next_worktable;
+        let at = self.needs.len();
+        self.needs.extend(inner.needs);
+        debug_assert!(at <= self.needs.len());
+        self.called.extend(inner.called);
+        r.map_err(|e| PgError { position: None, ..e })
+    }
+
+    /// What the policies say about the rows of a scan
+    fn row_security(&mut self, t: &Table, locked: bool, family: bool) -> PgResult<Option<BExpr>> {
+        // (those of the table that an updatable view changes come later)
+        if !self.secure || self.catalog.policies.is_empty() || self.keep_virtual && self.scopes.len() <= 2 && self.view_depth == 0 {
+            return Ok(None);
+        }
+        let role = self.as_role;
+        if !crate::policy::enabled(self.catalog, self.session, role, t, false)? {
+            return Ok(None);
+        }
+        let commands: &[char] = if locked { &[crate::policy::UPDATE, crate::policy::SELECT] } else { &[crate::policy::SELECT] };
+        let quals = crate::policy::quals(self, t, role, commands)?;
+        let n = t.columns.len();
+        let all = quals.into_iter().reduce(|a, b| BExpr::And(Box::new(a), Box::new(b)));
+        Ok(all.map(|q| if family { crate::family::table_oid_column(&q, n) } else { crate::generated::in_table(&q, t.oid) }))
+    }
+
+    /// EXPLAIN: the conditions of the views above the table that a statement
+    /// changes
+    pub fn record_views(&mut self, rel: &crate::rewrite::TargetRel) -> PgResult<()> {
+        let mut next = match rel {
+            crate::rewrite::TargetRel::View(v) => Some(*v),
+            _ => None,
+        };
+        while let Some(v) = next {
+            let Some(reg) = self.explain.as_mut() else { return Ok(()) };
+            let mut b = Binder::plain(self.catalog, self.session);
+            b.keep_virtual = true;
+            b.explain = Some(Default::default());
+            b.bind_select(&v.query)?;
+            if let Some(r) = b.explain.take() {
+                reg.add_virtual(r, &[]);
+            }
+            next = match v.query.from.as_slice() {
+                [FromItem::Table { name, .. }] => self.catalog.views.get(name),
+                _ => None,
+            };
+        }
+        Ok(())
+    }
+
+    /// The privileges that the statement needs on the table that it changes
+    pub fn target_mode(&self, rel: u32) -> crate::acl::AclMode {
+        self.needs.iter().rev().find(|n| n.oid == rel && n.target).map_or(crate::acl::SELECT, |n| n.mode)
     }
 
     /// EXPLAIN: how to print the expressions of a table's virtual columns
@@ -426,6 +537,7 @@ impl<'a> Binder<'a> {
             (base.inserted, base.updated) = (map(&need.inserted), map(&need.updated));
             base.mode = need.mode;
             base.as_role = role;
+            base.target = true;
             base.depth = need.depth + 1;
             self.needs.push(base.clone());
             need = base;
@@ -1814,6 +1926,9 @@ impl<'a> Binder<'a> {
                     if self.view_depth > 32 {
                         return pg_err!("42P17", "infinite recursion detected in rules for relation \"{name}\"");
                     }
+                    if self.policies.contains(&v.oid) {
+                        return pg_err!("42P17", "infinite recursion detected in rules for relation \"{}\"", names::bare(name));
+                    }
                     let locked = self.lock_of(alias.as_deref().unwrap_or(names::bare(name))).is_some();
                     let perm = self.need(v.oid, name, crate::acl::Kind::View, v.columns.iter().map(|c| c.0.clone()).collect(), locked);
                     let reader = std::mem::replace(&mut self.as_role, v.reads_as(&self.catalog.sec));
@@ -1824,7 +1939,9 @@ impl<'a> Binder<'a> {
                     let saved_hidden = std::mem::take(&mut self.hidden_ctes);
                     self.view_depth += 1;
                     self.pushed_lock = self.lock_of(alias.as_deref().unwrap_or(names::bare(name)));
+                    self.policies.push(v.oid);
                     let r = self.bind_select(&v.query);
+                    self.policies.pop();
                     self.pushed_lock = None;
                     let mut marks = std::mem::take(&mut self.marks_up);
                     self.lock_node |= marks.is_empty() && self.lock_of(alias.as_deref().unwrap_or(names::bare(name))).is_some() && matches!(&r, Ok(q) if locks_rows(&q.plan));
@@ -1870,7 +1987,8 @@ impl<'a> Binder<'a> {
                     let width = n + marks.iter().map(|m| m.key.len()).sum::<usize>();
                     ent.marks = marks;
                     ent.perm = perm;
-                    return Ok((Plan::SubqueryScan { query: Box::new(q), rel: ent.rel(name) }, vec![ent], width));
+                    let rel = Rel { barrier: v.is_barrier(), ..(*ent.rel(name)).clone() };
+                    return Ok((Plan::SubqueryScan { query: Box::new(q), rel: rel.into() }, vec![ent], width));
                 }
                 // a sequence reads as its one data row
                 if let Some(s) = self.catalog.sequences.get(name) {
@@ -1916,6 +2034,11 @@ impl<'a> Binder<'a> {
                         rel = Rel { virt, ..(*rel).clone() }.into();
                     }
                 }
+                let hidden = self.row_security(t, locked, !*only && has_children(self.catalog, t))?;
+                let filtered = |p: Plan| match hidden {
+                    Some(qual) => Plan::Filter { input: Box::new(p), qual },
+                    None => p,
+                };
                 let mut table = name.to_string();
                 if !*only && has_children(self.catalog, t) {
                     let lock = self.lock_of(&ent.alias);
@@ -1926,7 +2049,7 @@ impl<'a> Binder<'a> {
                         ent.marks.push(RowMark { table, oid: 0, key: vec![width, width + 1], unique: vec![], strength: l.strength, wait: l.wait });
                         width += 1;
                     }
-                    return Ok((plan, vec![ent], width + 1));
+                    return Ok((filtered(plan), vec![ent], width + 1));
                 }
                 if let Some(l) = self.lock_of(&ent.alias) {
                     let key = t.pk_columns().map(|c| c.to_vec()).unwrap_or_else(|| {
@@ -1938,7 +2061,7 @@ impl<'a> Binder<'a> {
                     let unique = t.key_columns();
                     ent.marks.push(RowMark { table: table.clone(), oid: t.oid, key, unique, strength: l.strength, wait: l.wait });
                 }
-                Ok((Plan::SeqScan { table, rel }, vec![ent], width))
+                Ok((filtered(Plan::SeqScan { table, rel }), vec![ent], width))
             }
             FromItem::Function { name, args, alias, col_aliases, col_defs, ordinality, loc } => {
                 // arguments see the FROM items before them, and enclosing queries
@@ -3575,7 +3698,7 @@ fn append_part(root: &Table, c: &Table, alias: &str, tag: Tag) -> AppendPart {
             vec![c.columns.len()]
         });
     }
-    let rel = std::sync::Arc::new(Rel { alias: alias.to_string(), name: c.name.clone(), system: false, cte: false, cols, virt: None });
+    let rel = std::sync::Arc::new(Rel { alias: alias.to_string(), name: c.name.clone(), system: false, cte: false, cols, barrier: false, virt: None });
     AppendPart { plan: Plan::SeqScan { table, rel }, oid: c.oid, map: root.map_to(c), key }
 }
 
@@ -4141,7 +4264,7 @@ fn refs_current_row(e: &BExpr) -> bool {
         | BExpr::And(left, right)
         | BExpr::Or(left, right)
         | BExpr::Like { expr: left, pattern: right, .. } => refs_current_row(left) || refs_current_row(right),
-        BExpr::Neg { expr, .. } | BExpr::Not(expr) | BExpr::IsNull { expr, .. } | BExpr::IsBool { expr, .. } | BExpr::Domain { expr, .. } | BExpr::Field { expr, .. } | BExpr::RowIsNull { expr, .. } | BExpr::Cast { expr, .. } => {
+        BExpr::Neg { expr, .. } | BExpr::Not(expr) | BExpr::IsNull { expr, .. } | BExpr::IsBool { expr, .. } | BExpr::Secure { expr, .. } | BExpr::Domain { expr, .. } | BExpr::Field { expr, .. } | BExpr::RowIsNull { expr, .. } | BExpr::Cast { expr, .. } => {
             refs_current_row(expr)
         }
         BExpr::InList { expr, list, .. } => refs_current_row(expr) || list.iter().any(refs_current_row),
@@ -4486,7 +4609,7 @@ fn expr_refs(e: &BExpr, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> boo
         | BExpr::And(left, right)
         | BExpr::Or(left, right)
         | BExpr::Like { expr: left, pattern: right, .. } => r(left) || r(right),
-        BExpr::Neg { expr, .. } | BExpr::Not(expr) | BExpr::IsNull { expr, .. } | BExpr::IsBool { expr, .. } | BExpr::Domain { expr, .. } | BExpr::Field { expr, .. } | BExpr::RowIsNull { expr, .. } | BExpr::Cast { expr, .. } => r(expr),
+        BExpr::Neg { expr, .. } | BExpr::Not(expr) | BExpr::IsNull { expr, .. } | BExpr::IsBool { expr, .. } | BExpr::Secure { expr, .. } | BExpr::Domain { expr, .. } | BExpr::Field { expr, .. } | BExpr::RowIsNull { expr, .. } | BExpr::Cast { expr, .. } => r(expr),
         BExpr::InList { expr, list, .. } => r(expr) || list.iter().any(r),
         BExpr::Case { whens, else_expr } => whens.iter().any(|(a, b)| r(a) || r(b)) || else_expr.as_ref().is_some_and(|x| r(x)),
         BExpr::Func { args, .. } | BExpr::UserFn { args, .. } | BExpr::Cat { args, .. } | BExpr::ArrayCons { items: args, .. } | BExpr::SrfCall { args, .. } | BExpr::JsonConv { args, .. } | BExpr::Row(args, _) => args.iter().any(r),

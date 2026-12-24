@@ -154,6 +154,7 @@ impl Names for Scope {
 /// An analyzed piece of SQL
 #[derive(Debug)]
 struct Plan {
+    row_security: Option<String>,
     generation: u64,
     kind: PlanKind,
     /// the privileges it needs, and the functions it calls
@@ -852,6 +853,7 @@ impl<'a> Exec<'a> {
     fn usable(&self, p: &Plan) -> bool {
         p.generation == self.shared.generation.load(Ordering::Relaxed)
             && p.me == self.info.me
+            && p.row_security == self.info.settings.get("row_security").cloned()
             && *p.path == *crate::names::enter(&self.cat, &self.info)
             && p.used.iter().all(|(r, t)| match r {
                 Ref::Var(i) => match self.type_of(*i) {
@@ -934,7 +936,7 @@ impl<'a> Exec<'a> {
         .map_err(|e| self.sql_error(e, x))?;
         self.check_rights(&b.needs, &b.called, &kind, x)?;
         let used = std::mem::take(&mut *lock(&scope.used));
-        let p = Arc::new(Plan { needs: std::mem::take(&mut b.needs), called: std::mem::take(&mut b.called), me: self.info.me, generation: self.shared.generation.load(Ordering::Relaxed), kind, used, path });
+        let p = Arc::new(Plan { needs: std::mem::take(&mut b.needs), called: std::mem::take(&mut b.called), me: self.info.me, row_security: self.info.settings.get("row_security").cloned(), generation: self.shared.generation.load(Ordering::Relaxed), kind, used, path });
         *lock(&self.p.plans[x.id]) = Some(p.clone());
         Ok(p)
     }

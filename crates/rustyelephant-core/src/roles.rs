@@ -223,7 +223,7 @@ fn spec_name(cat: &Catalog, info: &SessionInfo, r: &RoleSpec) -> String {
     }
 }
 
-fn grantee_oids(cat: &Catalog, info: &SessionInfo, list: &[RoleSpec]) -> PgResult<Vec<u32>> {
+pub(crate) fn grantee_oids(cat: &Catalog, info: &SessionInfo, list: &[RoleSpec]) -> PgResult<Vec<u32>> {
     list.iter().map(|r| if r.role == RoleRef::Public { Ok(PUBLIC) } else { role_oid(cat, info, r) }).collect()
 }
 
@@ -1098,6 +1098,9 @@ impl Run<'_> {
                 remove_member(self.storage(), self.txn, m)?;
             }
         }
+        for role in &ids {
+            crate::policy::forget_role(self.storage(), self.txn, &*self.catalog()?, self.info, *role, &mut r.notices)?;
+        }
         let cat = self.catalog()?;
         let mut roots = Vec::new();
         use crate::schema::Object as O;
@@ -1479,6 +1482,9 @@ pub fn shared_dependencies(cat: &Catalog) -> Vec<(u32, u32, usize, u32, char)> {
     }
     let owned = sec.rights.iter().map(|((c, o), r)| (*c, *o, r.owner)).chain(sec.defaults.iter().map(|d| (826, d.oid, d.role)));
     out.extend(owned.filter(|x| x.2 >= crate::pgcat::FIRST_NORMAL_OID).map(|(c, o, r)| (c, o, 0, r, 'o')));
+    for p in crate::policy::all(cat) {
+        out.extend(p.roles.iter().filter(|r| **r != PUBLIC).map(|r| (3256, p.oid, 0, *r, 'r')));
+    }
     for m in sec.members.iter().filter(|m| m.oid >= crate::pgcat::FIRST_NORMAL_OID) {
         if m.grantor >= crate::pgcat::FIRST_NORMAL_OID {
             out.push((1261, m.oid, 0, m.grantor, 'a'));
@@ -1525,6 +1531,9 @@ fn dependents(cat: &Catalog, sec: &Security, role: u32) -> Vec<String> {
         if has(&d.acl, d.role) {
             out.push((d.oid, 826, 0, format!("privileges for {what}")));
         }
+    }
+    for p in crate::policy::all(cat).filter(|p| p.roles.contains(&role)) {
+        out.push((p.oid, 3256, 0, format!("target of {}", p.describe(cat))));
     }
     for m in sec.members.iter().filter(|m| m.grantor == role) {
         out.push((m.oid, 1261, 0, format!("privileges for membership of role {} in role {}", quote_identifier(&sec.role_name(m.member)), quote_identifier(&sec.role_name(m.role)))));
@@ -1792,6 +1801,13 @@ pub fn before(cat: &Catalog, info: &SessionInfo, stmt: &Statement) -> PgResult<(
         }
         Statement::DropTrigger { table, .. } => owns_rel(table, Some(Kind::Relation)),
         Statement::RenameTrigger { table, .. } => owns_rel(table, None),
+        Statement::Policy(p) => {
+            owns_rel(&p.table, matches!(p.cmd, PolicyCmd::Drop { .. }).then_some(Kind::Relation))?;
+            if let PolicyCmd::Create { using, check, .. } | PolicyCmd::Alter { using, check, .. } = &p.cmd {
+                check_types_in(cat, info, |w| using.iter().chain(check).for_each(|c| w.expr(&mut c.expr.clone())))?;
+            }
+            Ok(())
+        }
         Statement::AlterTable(a) => {
             owns_rel(&a.table, None)?;
             for x in &a.actions {
@@ -1908,7 +1924,7 @@ pub fn before(cat: &Catalog, info: &SessionInfo, stmt: &Statement) -> PgResult<(
         }
         Statement::Comment { on, .. } => match on {
             CommentOn::Table(n) | CommentOn::Sequence(n) | CommentOn::View(n) => owns_rel(n, None),
-            CommentOn::Column(n, _) | CommentOn::Constraint(_, n) | CommentOn::Trigger(_, n) => owns_rel(n, Some(Kind::Relation)),
+            CommentOn::Column(n, _) | CommentOn::Constraint(_, n) | CommentOn::Trigger(_, n) | CommentOn::Policy(_, n) => owns_rel(n, Some(Kind::Relation)),
             CommentOn::Index(n) => match cat.index_owner(n) {
                 Some(t) if !sec.owns(me, CLASS_REL, t.oid) => Err(not_owner(Kind::Index, names::bare(n))),
                 _ => Ok(()),
