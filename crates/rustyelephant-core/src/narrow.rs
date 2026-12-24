@@ -1,0 +1,98 @@
+//! Which columns of a table a finished plan reads: scans leave the others
+//! NULL, so that their values need not be copied. PostgreSQL's scans hand out
+//! pointers to the tuples in a page, and slot_getsomeattrs() takes them apart
+//! as far as the plan nodes above need them.
+
+use crate::plan::*;
+use crate::rewrite::row_columns;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+/// The columns of a node's rows that are read above it (None: all)
+type Need = Option<BTreeSet<usize>>;
+
+fn and<'e>(need: &Need, exprs: impl IntoIterator<Item = &'e BExpr>) -> Need {
+    let mut n = need.clone()?;
+    n.extend(exprs.into_iter().flat_map(row_columns));
+    Some(n)
+}
+
+fn read<'e>(exprs: impl IntoIterator<Item = &'e BExpr>) -> Need {
+    and(&Some(BTreeSet::new()), exprs)
+}
+
+/// What the left and the right side of a join have to give
+fn sides(need: &Need, left_width: usize) -> (Need, Need) {
+    let Some(n) = need else { return (None, None) };
+    (Some(n.iter().copied().filter(|c| *c < left_width).collect()), Some(n.iter().filter(|c| **c >= left_width).map(|c| c - left_width).collect()))
+}
+
+/// All rows of a query, with all their columns, are wanted
+pub fn query(q: &mut Query) {
+    plan(&mut q.plan, &None);
+}
+
+fn plan(p: &mut Plan, need: &Need) {
+    match p {
+        Plan::SeqScan { rel, .. } => {
+            let n = rel.cols.len();
+            let keep: Option<Arc<[bool]>> = need.as_ref().filter(|c| (0..n).any(|i| !c.contains(&i))).map(|c| (0..n).map(|i| c.contains(&i)).collect());
+            if rel.keep != keep {
+                Arc::make_mut(rel).keep = keep;
+            }
+        }
+        Plan::Project { input, exprs } => plan(input, &read(&*exprs)),
+        Plan::Filter { input, qual } => plan(input, &and(need, [&*qual])),
+        Plan::OneTimeFilter { input, .. } | Plan::Limit { input, .. } => plan(input, need),
+        Plan::Sort { input, keys, .. } => plan(input, &and(need, keys.iter().map(|k| &k.expr))),
+        Plan::Trim { input, width } => plan(input, &need.clone().or_else(|| Some((0..*width).collect()))),
+        Plan::Unique { input, width } => plan(input, &need.clone().map(|mut n| {
+            n.extend(0..*width);
+            n
+        })),
+        Plan::DistinctOn { input, keys, .. } => plan(input, &need.clone().map(|mut n| {
+            n.extend(keys.iter().copied());
+            n
+        })),
+        Plan::Agg { input, group_keys, aggs, .. } => {
+            let of = aggs.iter().flat_map(|a| a.args.iter().chain(&a.filter).chain(a.order.iter().map(|k| &k.expr)));
+            plan(input, &read(group_keys.iter().chain(of)));
+        }
+        Plan::NestLoop { left, right, qual, left_width, method, .. } => {
+            let (mut l, mut r) = sides(&and(need, &*qual), *left_width);
+            if let Method::Merge(m) = method {
+                l = and(&l, m.keys.iter().map(|k| &k.left));
+                r = and(&r, m.keys.iter().map(|k| &k.right));
+            }
+            plan(left, &l);
+            plan(right, &r);
+        }
+        Plan::IndexNestLoop { left, keys, lower, upper, own, memo, qual, left_width, .. } => {
+            let l = sides(&and(need, own.iter().chain(&*qual)), *left_width).0;
+            let l = and(&l, keys.iter().flatten().chain(lower.iter().chain(&*upper).map(|b| &b.0)).chain(memo.iter().flat_map(|m| &m.keys)));
+            plan(left, &l);
+        }
+        Plan::Append(a) => {
+            let width = a.rel.cols.len();
+            for p in &mut a.parts {
+                let below = need.as_ref().map(|n| {
+                    let c = n.iter().filter(|c| **c < width).map(|c| p.map.as_ref().map_or(*c, |m| m[*c]));
+                    c.chain(p.key.iter().copied()).collect()
+                });
+                plan(&mut p.plan, &below);
+            }
+        }
+        Plan::SubqueryScan { query, .. } => plan(&mut query.plan, &None),
+        Plan::WindowAgg { input, .. } | Plan::LockRows { input, .. } => plan(input, &None),
+        Plan::SetOp { left, right, .. } | Plan::Lateral { left, right, .. } => {
+            plan(left, &None);
+            plan(right, &None);
+        }
+        Plan::RecursiveUnion { nonrec, rec, .. } => {
+            plan(nonrec, &None);
+            plan(rec, &None);
+        }
+        Plan::LateralFunction { left, .. } => plan(left, &None),
+        Plan::Result | Plan::Values { .. } | Plan::ValuesScan { .. } | Plan::FunctionScan { .. } | Plan::WorkTableScan { .. } | Plan::IndexScan { .. } => {}
+    }
+}

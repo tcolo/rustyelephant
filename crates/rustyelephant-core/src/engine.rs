@@ -1742,13 +1742,13 @@ impl RowSource for TxnRows<'_> {
         Ok(self.storage.scan(self.txn, t.oid)?.into_iter().map(|r| keyed(table, r)).collect())
     }
 
-    fn scan_first(&self, table: &str, n: usize) -> PgResult<(Vec<Row>, Option<Vec<Datum>>)> {
+    fn scan_first(&self, table: &str, n: usize, keep: Option<&[bool]>) -> PgResult<(Vec<Row>, Option<Vec<Datum>>)> {
         if table.starts_with(crate::catalog::KEYED) {
             return Ok((self.scan(table)?, None));
         }
         let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
         self.read_lock(t)?;
-        self.storage.scan_first(self.txn, t.oid, n)
+        self.storage.scan_first(self.txn, t.oid, None, n, keep)
     }
 
     fn scan_after(&self, table: &str, key: Vec<Datum>) -> PgResult<Vec<Row>> {
@@ -1756,10 +1756,9 @@ impl RowSource for TxnRows<'_> {
         self.storage.scan_after(self.txn, t.oid, key)
     }
 
-    fn scan_next(&self, table: &str, key: Vec<Datum>, n: usize) -> PgResult<(Vec<Row>, Option<Vec<Datum>>)> {
+    fn scan_next(&self, table: &str, key: Vec<Datum>, n: usize, keep: Option<&[bool]>) -> PgResult<(Vec<Row>, Option<Vec<Datum>>)> {
         let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
-        let (rows, next) = self.storage.scan_some(self.txn, t.oid, &KeyRange { lo: Some((key, false)), hi: None }, false, n)?;
-        Ok((rows.into_iter().map(|r| r.1).collect(), next))
+        self.storage.scan_first(self.txn, t.oid, Some(key), n, keep)
     }
 
     fn index_scan(&self, table: &str, index: &str, range: &KeyRange) -> PgResult<Vec<Row>> {
@@ -4116,7 +4115,7 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
             system: false,
             cte: false,
             cols: t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(),
-            barrier: false, pulled: 0, virt: None,
+            barrier: false, pulled: 0, virt: None, keep: None,
         });
         let scan = Plan::SeqScan { table: t.name.clone(), rel: r.clone() };
         if target.family.is_some() {
@@ -5331,7 +5330,7 @@ pub(crate) fn keyed_scan(target: &Target, name: String) -> (crate::plan::Plan, u
         // the oid and key of each row
         let mut a = scan.clone();
         let mut cols = crate::conflict::columns(t);
-        a.rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols: std::mem::take(&mut cols), barrier: false, pulled: 0, virt: None });
+        a.rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols: std::mem::take(&mut cols), barrier: false, pulled: 0, virt: None, keep: None });
         for p in &mut a.parts {
             if let crate::plan::Plan::SeqScan { rel, .. } = &mut p.plan {
                 *rel = std::sync::Arc::new(crate::plan::Rel { alias: a.rel.alias.clone(), ..(**rel).clone() });
@@ -5344,7 +5343,7 @@ pub(crate) fn keyed_scan(target: &Target, name: String) -> (crate::plan::Plan, u
     let mut table = t.name.clone();
     if let Some(rows) = &target.rows {
         cols.push(("ctid".into(), DataType::Int8));
-        let rel = crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None };
+        let rel = crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None };
         let rows = rows.iter().map(|(k, r)| r.iter().chain(k).cloned().collect()).collect();
         return (crate::plan::Plan::Values { rows, rel: rel.into() }, 1);
     }
@@ -5352,7 +5351,7 @@ pub(crate) fn keyed_scan(target: &Target, name: String) -> (crate::plan::Plan, u
         table.insert(0, crate::catalog::KEYED);
         cols.push(("ctid".into(), DataType::Int8));
     }
-    let rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None });
+    let rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None });
     (crate::plan::Plan::SeqScan { table, rel }, key)
 }
 

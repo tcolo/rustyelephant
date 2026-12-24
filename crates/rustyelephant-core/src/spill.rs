@@ -414,7 +414,7 @@ pub fn tuple_len(row: &[Datum]) -> usize {
                     Datum::Bytea(b) => b.len(),
                     Datum::Bit(b) => b.bytes.len() + 4,
                     // (its digits, four in two bytes)
-                    Datum::Numeric(n) => 2 + n.to_string().len().div_ceil(4) * 2,
+                    Datum::Numeric(n) => 2 + n.text_len().div_ceil(4) * 2,
                     Datum::Record(r) => 20 + tuple_len(&r.vals),
                     Datum::Array(a) => 20 + a.items.iter().map(|x| tuple_len(std::slice::from_ref(x)) - 16).sum::<usize>(),
                     d => codec::encoded_len(std::slice::from_ref(d)),
@@ -529,7 +529,8 @@ pub struct RowSort {
     limit: usize,
     /// only so many rows are wanted
     bound: Option<usize>,
-    rows: Vec<Row>,
+    /// with the start of the first key: see [`start`]
+    rows: Vec<(u64, Row)>,
     /// as tuplesort.c counts them, without the array of them
     bytes: usize,
     runs: Vec<RowFile>,
@@ -542,6 +543,66 @@ type Out<'s> = dyn FnMut(Row) -> PgResult<bool> + 's;
 
 fn compare(by: &[SortColumn], a: &Row, b: &Row) -> Ordering {
     by.iter().map(|k| sort_cmp(&a[k.column], &b[k.column], k.desc, k.nulls_first)).find(|c| *c != Ordering::Equal).unwrap_or(Ordering::Equal)
+}
+
+/// The start of a key as a number that is in the same order, so that most
+/// comparisons need not look at the rows (SortTuple.datum1 and the
+/// abbreviated keys of tuplesort.c). Equal ones say nothing
+fn start(by: &[SortColumn], row: &Row) -> u64 {
+    let Some(k) = by.first() else { return 0 };
+    let number = |v: f64| {
+        let bits = (if v.is_nan() { f64::NAN.abs() } else { v + 0.0 }).to_bits();
+        if bits >> 63 == 0 { bits | 1 << 63 } else { !bits }
+    };
+    let n = match &row[k.column] {
+        Datum::Null => return if k.nulls_first { 0 } else { u64::MAX },
+        Datum::Bool(b) => u64::from(*b),
+        Datum::Int2(v) => i64::from(*v) as u64 ^ 1 << 63,
+        Datum::Int4(v) | Datum::Date(v) => i64::from(*v) as u64 ^ 1 << 63,
+        Datum::Int8(v) | Datum::Time(v) | Datum::Timestamp(v) | Datum::TimestampTz(v) => *v as u64 ^ 1 << 63,
+        Datum::Float4(v) => number(f64::from(*v)),
+        Datum::Float8(v) => number(*v),
+        Datum::Numeric(n) => number(n.to_f64()),
+        Datum::Oid(o) | Datum::Reg(o, _) => u64::from(*o),
+        Datum::Enum(_, place) => number(*place),
+        Datum::Text(s) => first_bytes(s.as_bytes()),
+        Datum::Bytea(b) => first_bytes(b),
+        // (nothing is known of the others)
+        _ => 1 << 63,
+    };
+    if k.desc { !n } else { n }
+}
+
+/// Tell the processor that the row in this place will be read soon
+#[inline]
+fn ahead(rows: &[(u64, Row)], place: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        if let Some((_, r)) = rows.get(place) {
+            // SAFETY: this only is a hint, for any address
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(r.as_ptr().cast()) };
+        }
+        for d in rows.get(place / 2).iter().flat_map(|r| &r.1) {
+            if let Datum::Text(s) = d {
+                // SAFETY: the same
+                unsafe { _mm_prefetch::<_MM_HINT_T0>(s.as_ptr().cast()) };
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (rows, place);
+}
+
+fn first_bytes(b: &[u8]) -> u64 {
+    match b.first_chunk::<8>() {
+        Some(f) => u64::from_be_bytes(*f),
+        None => {
+            let mut f = [0; 8];
+            f[..b.len()].copy_from_slice(b);
+            u64::from_be_bytes(f)
+        }
+    }
 }
 
 /// What a tuple takes in memory: one that may be freed before the end has a
@@ -558,14 +619,14 @@ impl RowSort {
 
     pub fn push(&mut self, row: Row) -> PgResult<()> {
         self.bytes += sorted_len(&row, self.bound.is_some());
-        self.rows.push(row);
+        self.rows.push((start(&self.by, &row), row));
         // (the rows that LIMIT cannot reach need not be kept)
         if let Some(n) = self.bound
             && self.rows.len() >= n.saturating_mul(2).max(1000)
         {
             self.sort();
             self.rows.truncate(n);
-            self.bytes = self.rows.iter().map(|r| sorted_len(r, true)).sum();
+            self.bytes = self.rows.iter().map(|r| sorted_len(&r.1, true)).sum();
         }
         if self.bytes + 24 * self.rows.len().max(1024) > self.limit {
             self.dump()?;
@@ -575,7 +636,7 @@ impl RowSort {
 
     fn sort(&mut self) {
         let by = &self.by;
-        self.rows.sort_by(|a, b| compare(by, a, b));
+        self.rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| compare(by, &a.1, &b.1)));
     }
 
     /// dumptuples(): a run of what is in memory
@@ -586,7 +647,7 @@ impl RowSort {
         }
         let mut f = RowFile::create()?;
         let mut bytes = 0;
-        for r in self.rows.drain(..) {
+        for (_, r) in self.rows.drain(..) {
             bytes += tuple_len(&r) as u64 - 6;
             f.push(&r)?;
         }
@@ -604,7 +665,7 @@ impl RowSort {
     /// kB on disk, if it needed any
     pub fn disk(&self) -> Option<u64> {
         // (blocks with a trailer, the last ones of a few tapes not full)
-        let left: usize = self.rows.iter().map(|r| tuple_len(r) - 6).sum();
+        let left: usize = self.rows.iter().map(|r| tuple_len(&r.1) - 6).sum();
         (!self.runs.is_empty()).then(|| ((self.tape + left as u64).div_ceil(8176) + 2) * 8)
     }
 
@@ -614,7 +675,10 @@ impl RowSort {
         if self.runs.is_empty() {
             self.sort();
             self.bytes = 0;
-            for r in self.rows.drain(..) {
+            let mut rows = std::mem::take(&mut self.rows).into_iter();
+            while let Some((_, r)) = rows.next() {
+                // (sorted rows are all over the memory)
+                ahead(rows.as_slice(), 12);
                 if !out(r)? {
                     return Ok(false);
                 }
@@ -652,9 +716,10 @@ fn merge(by: &[SortColumn], runs: Vec<RowFile>, out: &mut Out) -> PgResult<bool>
     let chunk = (BUFFER * 8 / runs.len().max(1)).clamp(8192, BUFFER);
     let mut inputs: Vec<Position> = runs.iter().map(|_| Position::new(chunk)).collect();
     // a heap of the next row of each run
-    let mut heap: Vec<(Row, usize)> = Vec::with_capacity(runs.len());
-    let less = |a: &(Row, usize), b: &(Row, usize)| compare(by, &a.0, &b.0).then(a.1.cmp(&b.1)) == Ordering::Less;
-    fn down(heap: &mut [(Row, usize)], mut i: usize, less: &dyn Fn(&(Row, usize), &(Row, usize)) -> bool) {
+    type Next = (u64, Row, usize);
+    let mut heap: Vec<Next> = Vec::with_capacity(runs.len());
+    let less = |a: &Next, b: &Next| a.0.cmp(&b.0).then_with(|| compare(by, &a.1, &b.1)).then(a.2.cmp(&b.2)) == Ordering::Less;
+    fn down(heap: &mut [Next], mut i: usize, less: &impl Fn(&Next, &Next) -> bool) {
         loop {
             let mut least = i;
             for c in [2 * i + 1, 2 * i + 2] {
@@ -671,17 +736,17 @@ fn merge(by: &[SortColumn], runs: Vec<RowFile>, out: &mut Out) -> PgResult<bool>
     }
     for (i, p) in inputs.iter_mut().enumerate() {
         if let Some(r) = p.next(&runs[i])? {
-            heap.push((r, i));
+            heap.push((start(by, &r), r, i));
         }
     }
     for i in (0..heap.len() / 2).rev() {
         down(&mut heap, i, &less);
     }
-    while let Some((_, i)) = heap.first() {
+    while let Some((_, _, i)) = heap.first() {
         let i = *i;
         let row = match inputs[i].next(&runs[i])? {
-            Some(r) => std::mem::replace(&mut heap[0].0, r),
-            None => heap.swap_remove(0).0,
+            Some(r) => std::mem::replace(&mut heap[0], (start(by, &r), r, i)).1,
+            None => heap.swap_remove(0).1,
         };
         if !heap.is_empty() {
             down(&mut heap, 0, &less);

@@ -67,7 +67,7 @@ pub fn optimize_query(q: Query, cat: &Catalog, s: &Settings) -> Query {
 fn query_for(q: Query, cat: &Catalog, s: &Settings, limit: f64) -> Query {
     SHARED.with(|m| m.borrow_mut().depth += 1);
     let s = &Settings { secured: has_secured(&q.plan), ..s.clone() };
-    let q = Query { plan: optimize_with(q.plan, cat, s, &Want { limit, ..Want::default() }).0, columns: q.columns };
+    let mut q = Query { plan: optimize_with(q.plan, cat, s, &Want { limit, ..Want::default() }).0, columns: q.columns };
     SHARED.with(|m| {
         let mut m = m.borrow_mut();
         m.depth -= 1;
@@ -75,6 +75,7 @@ fn query_for(q: Query, cat: &Catalog, s: &Settings, limit: f64) -> Query {
             m.done.clear();
         }
     });
+    crate::narrow::query(&mut q);
     q
 }
 
@@ -1694,6 +1695,7 @@ pub fn best_index(cat: &Catalog, t: &Table, qual: &BExpr, s: &Settings) -> Optio
         cols: t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(),
         barrier: false,
         pulled: 0,
+        keep: None,
         virt: None,
     };
     // (their subqueries are planned already, and find no rows by an index)

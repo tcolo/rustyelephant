@@ -419,24 +419,56 @@ impl KeyRange {
 }
 
 /// CRC-32C (Castagnoli), as PostgreSQL uses for WAL and control files.
+/// (pg_crc32c_choose(): by the processor if it can)
 pub fn crc32c(data: &[u8]) -> u32 {
-    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
-    let t = TABLE.get_or_init(|| {
-        let mut t = [0u32; 256];
-        for (i, e) in t.iter_mut().enumerate() {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sse4.2") {
+        // SAFETY: the processor has the instructions
+        return unsafe { crc32c_sse42(data) };
+    }
+    crc32c_sb8(data)
+}
+
+/// pg_comp_crc32c_sse42()
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+fn crc32c_sse42(data: &[u8]) -> u32 {
+    use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
+    let mut words = data.chunks_exact(8);
+    let mut crc = u64::from(!0u32);
+    for w in &mut words {
+        crc = _mm_crc32_u64(crc, u64::from_le_bytes(w.try_into().expect("8 bytes")));
+    }
+    !words.remainder().iter().fold(crc as u32, |crc, b| _mm_crc32_u8(crc, *b))
+}
+
+/// pg_comp_crc32c_sb8(): eight bytes at a time, by tables
+fn crc32c_sb8(data: &[u8]) -> u32 {
+    static TABLES: std::sync::OnceLock<[[u32; 256]; 8]> = std::sync::OnceLock::new();
+    let t = TABLES.get_or_init(|| {
+        let mut t = [[0u32; 256]; 8];
+        for i in 0..256 {
             let mut c = i as u32;
             for _ in 0..8 {
                 c = if c & 1 != 0 { 0x82F63B78 ^ (c >> 1) } else { c >> 1 };
             }
-            *e = c;
+            t[0][i] = c;
+        }
+        for n in 1..8 {
+            for i in 0..256 {
+                let c = t[n - 1][i];
+                t[n][i] = t[0][(c & 0xff) as usize] ^ (c >> 8);
+            }
         }
         t
     });
+    let mut words = data.chunks_exact(8);
     let mut crc = !0u32;
-    for &b in data {
-        crc = t[((crc ^ b as u32) & 0xff) as usize] ^ (crc >> 8);
+    for w in &mut words {
+        let x = (u64::from_le_bytes(w.try_into().expect("8 bytes")) ^ u64::from(crc)).to_le_bytes();
+        crc = (0..8).fold(0, |c, i| c ^ t[7 - i][x[i] as usize]);
     }
-    !crc
+    !words.remainder().iter().fold(crc, |crc, b| t[0][((crc ^ u32::from(*b)) & 0xff) as usize] ^ (crc >> 8))
 }
 
 #[cfg(test)]
@@ -477,5 +509,9 @@ mod tests {
     #[test]
     fn crc() {
         assert_eq!(crc32c(b"123456789"), 0xE3069283);
+        let data: Vec<u8> = (0..1000u32).map(|i| (i * i % 251) as u8).collect();
+        for n in [0, 1, 7, 8, 9, 63, 1000] {
+            assert_eq!(crc32c(&data[..n]), crc32c_sb8(&data[..n]));
+        }
     }
 }

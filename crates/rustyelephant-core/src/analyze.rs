@@ -64,7 +64,7 @@ struct PushedLock {
 impl RangeEntry {
     /// What EXPLAIN needs to know of a scan
     fn rel(&self, name: &str) -> std::sync::Arc<Rel> {
-        Rel { alias: self.alias.clone(), name: name.into(), system: false, cte: false, cols: self.cols.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(), barrier: false, pulled: 0, virt: None }.into()
+        Rel { alias: self.alias.clone(), name: name.into(), system: false, cte: false, cols: self.cols.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(), barrier: false, pulled: 0, virt: None, keep: None }.into()
     }
 }
 
@@ -3722,7 +3722,7 @@ fn append_part(root: &Table, c: &Table, alias: &str, tag: Tag) -> AppendPart {
             vec![c.columns.len()]
         });
     }
-    let rel = std::sync::Arc::new(Rel { alias: alias.to_string(), name: c.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None });
+    let rel = std::sync::Arc::new(Rel { alias: alias.to_string(), name: c.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None });
     AppendPart { plan: Plan::SeqScan { table, rel }, oid: c.oid, map: root.map_to(c), key }
 }
 
@@ -5543,7 +5543,7 @@ impl Binder<'_> {
             return pg_err!("42P13", "aggregate {oid} needs to have compatible input type and transition type");
         }
         let calls = crate::node_agg::Calls { trans: trans_call, finish: finish_call, writes: modify == 'w', moving: None };
-        let def = crate::node_agg::AggDef { aggfnoid: oid, transfn: "", transfn_strict: strict(trans), finalfn: None, finalfn_strict: finish != 0 && strict(finish), trans_type, init, json: None, calls: Some(Box::new(calls)) };
+        let def = crate::node_agg::AggDef { aggfnoid: oid, transfn: "", transfn_strict: strict(trans), finalfn: None, finalfn_strict: finish != 0 && strict(finish), trans_type, init, json: None, simple: None, calls: Some(Box::new(calls)) };
         Ok(Some((def, inverse)))
     }
 

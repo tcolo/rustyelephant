@@ -408,16 +408,28 @@ impl Versions<'_> {
     /// a transaction, and where those of its changes start that it does
     /// not see
     fn read_version(&self, t: &LeafTuple, own: (Oxid, UndoLoc), snap: Csn) -> Option<Row> {
+        self.version(t, own, snap).cloned()
+    }
+
+    fn version<'t>(&'t self, t: &'t LeafTuple, own: (Oxid, UndoLoc), snap: Csn) -> Option<&'t Row> {
         let (mut hdr, mut row) = (&t.hdr, &t.row);
         loop {
             if self.visible(hdr, own, snap) {
-                return if hdr.deleted { None } else { Some(row.clone()) };
+                return if hdr.deleted { None } else { Some(row) };
             }
             let rec = self.undo.get(hdr.undo)?;
             let (h, r, _) = rec.prev.as_ref()?;
             hdr = h;
             row = r;
         }
+    }
+}
+
+/// The columns of a row that are read; the others are NULL
+fn some_of(row: &Row, keep: Option<&[bool]>) -> Row {
+    match keep {
+        Some(k) => row.iter().enumerate().map(|(i, d)| if k.get(i) == Some(&false) { crate::types::Datum::Null } else { d.clone() }).collect(),
+        None => row.clone(),
     }
 }
 
@@ -1241,16 +1253,18 @@ impl Storage {
 
     /// The first `n` tuples of a tree: their visible rows, and the last
     /// key if there may be more (see [`Storage::scan_after`]).
-    pub fn scan_first(&self, txn: &Txn, tree: TreeId, n: usize) -> PgResult<(Vec<Row>, Option<Key>)> {
+    /// (of the columns `keep`; the others are NULL)
+    pub fn scan_first(&self, txn: &Txn, tree: TreeId, after: Option<Key>, n: usize, keep: Option<&[bool]>) -> PgResult<(Vec<Row>, Option<Key>)> {
+        let range = KeyRange { lo: after.map(|k| (k, false)), hi: None };
         let mut g = self.lock();
         if !g.bt.has_tree(tree) {
             return Err(PgError::new("XX000", format!("storage tree {tree} does not exist")));
         }
         let (bt, v) = g.split();
-        let (mut seen, mut out, mut last) = (0, Vec::new(), None);
-        bt.for_each_range_while(tree, &KeyRange::default(), &mut |t| {
+        let (mut seen, mut out, mut last) = (0, Vec::with_capacity(n), None);
+        bt.for_each_range_while(tree, &range, &mut |t| {
             seen += 1;
-            out.extend(v.read_version(t, txn.own(), txn.snapshot.get()));
+            out.extend(v.version(t, txn.own(), txn.snapshot.get()).map(|r| some_of(r, keep)));
             if seen == n {
                 last = Some(t.key.clone());
             }

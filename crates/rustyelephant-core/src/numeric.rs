@@ -316,7 +316,28 @@ impl Numeric {
             Kind::NaN => f64::NAN,
             Kind::PosInf => f64::INFINITY,
             Kind::NegInf => f64::NEG_INFINITY,
-            Kind::Finite => self.to_string().parse().unwrap_or(f64::NAN),
+            Kind::Finite => {
+                // both exact: the quotient is the nearest number
+                if let (true, Some(m)) = (self.scale <= 22 && self.mag.0.len() <= 2, self.mag.to_u128().filter(|m| *m <= 1 << 53)) {
+                    let v = m as f64 / 10f64.powi(self.scale as i32);
+                    return if self.neg { -v } else { v };
+                }
+                self.to_string().parse().unwrap_or(f64::NAN)
+            }
+        }
+    }
+
+    /// The length of its text
+    pub fn text_len(&self) -> usize {
+        match self.kind {
+            Kind::NaN => 3,
+            Kind::PosInf => 8,
+            Kind::NegInf => 9,
+            Kind::Finite => {
+                let digits = self.mag.0.last().map_or(0, |l| 9 * (self.mag.0.len() - 1) + l.ilog10() as usize + 1);
+                let scale = self.scale as usize;
+                usize::from(self.neg) + digits.max(scale + 1) + usize::from(scale > 0)
+            }
         }
     }
 
