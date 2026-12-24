@@ -193,6 +193,8 @@ thread_local! {
 pub struct UserProc {
     pub row: &'static PgProc,
     pub schema: String,
+    /// of an aggregate
+    pub agg: Option<(&'static PgAggregate, std::sync::Arc<crate::aggregatecmds::Agg>)>,
     /// names of the input arguments ("" without one), if any has one
     pub argnames: Option<Vec<String>>,
     /// the defaults of the last arguments
@@ -209,6 +211,18 @@ pub fn proc_row(oid: u32) -> Option<&'static PgProc> {
         return USER_PROCS.with(|u| u.borrow().iter().find(|p| p.row.oid == oid).map(|p| p.row));
     }
     index().procs.get(&oid).copied()
+}
+
+/// SearchSysCache(AGGFNOID)
+pub fn aggregate(oid: u32) -> Option<&'static PgAggregate> {
+    if oid >= FIRST_NORMAL_OID {
+        return user_aggregate(oid).map(|a| a.0);
+    }
+    data::AGGREGATES.iter().find(|a| a.func == oid)
+}
+
+pub fn user_aggregate(oid: u32) -> Option<(&'static PgAggregate, std::sync::Arc<crate::aggregatecmds::Agg>)> {
+    USER_PROCS.with(|u| u.borrow().iter().find(|p| p.row.oid == oid).and_then(|p| p.agg.clone()))
 }
 
 /// Is it made with CREATE FUNCTION? (The constructors of range types that
@@ -278,9 +292,58 @@ pub fn procs_called(name: &str) -> Vec<&'static PgProc> {
     v
 }
 
-/// Operators with a name
-pub fn operators_named(name: &str) -> &'static [&'static PgOperator] {
-    index().operators_by_name.get(name).map(|v| v.as_slice()).unwrap_or(&[])
+/// An operator made with CREATE OPERATOR
+#[derive(Debug, Clone)]
+pub struct UserOper {
+    pub row: &'static PgOperator,
+    /// its name with its schema
+    pub key: String,
+    /// oprrest and oprjoin
+    pub rest: u32,
+    pub join: u32,
+    pub merges: bool,
+    pub hashes: bool,
+    pub comment: Option<String>,
+}
+
+thread_local! {
+    /// Those that the running statement can see
+    static USER_OPERS: std::cell::RefCell<std::sync::Arc<Vec<UserOper>>> = Default::default();
+}
+
+pub fn set_user_opers(o: std::sync::Arc<Vec<UserOper>>) {
+    USER_OPERS.with(|u| *u.borrow_mut() = o);
+}
+
+pub fn user_opers() -> std::sync::Arc<Vec<UserOper>> {
+    USER_OPERS.with(|u| u.borrow().clone())
+}
+
+/// SearchSysCache(OPEROID)
+pub fn oper_row(oid: u32) -> Option<&'static PgOperator> {
+    if oid >= FIRST_NORMAL_OID {
+        return USER_OPERS.with(|u| u.borrow().iter().find(|o| o.row.oid == oid).map(|o| o.row));
+    }
+    data::OPERATORS.binary_search_by_key(&oid, |o| o.oid).ok().map(|i| &data::OPERATORS[i])
+}
+
+/// The schema of an operator
+pub fn oper_schema(oid: u32) -> String {
+    if oid < FIRST_NORMAL_OID {
+        return "pg_catalog".into();
+    }
+    USER_OPERS.with(|u| u.borrow().iter().find(|o| o.row.oid == oid).map_or_else(String::new, |o| crate::names::schema_of(&o.key).to_string()))
+}
+
+/// Operators with a name, in all schemas
+pub fn operators_named(name: &str) -> Vec<&'static PgOperator> {
+    let mut v = index().operators_by_name.get(name).cloned().unwrap_or_default();
+    USER_OPERS.with(|u| v.extend(u.borrow().iter().map(|o| o.row).filter(|o| o.name == name)));
+    v
+}
+
+pub fn builtin_operators_named(name: &str) -> &'static [&'static PgOperator] {
+    index().operators_by_name.get(name).map_or(&[], |v| v.as_slice())
 }
 
 /// get_element_type(): the element type of a "true" array type (typelem
@@ -354,6 +417,8 @@ pub fn format_type_be(oid: u32) -> String {
         1184 => "timestamp with time zone",
         1560 => "bit",
         1562 => "bit varying",
+        // a reserved word
+        ANYOID => "\"any\"",
         _ => t.name,
     }
     .to_string()

@@ -86,6 +86,9 @@ pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) 
     if let F::Range(op) = f {
         return crate::adt::rangetypes::call(op, &a, ty);
     }
+    if let F::Transition(oid) = f {
+        return crate::node_agg::call(oid, &a, ty);
+    }
     if let F::Misc(op) = f {
         return crate::adt::misc::call(op, &a, ty);
     }

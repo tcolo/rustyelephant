@@ -1101,7 +1101,8 @@ pub fn justify_interval(a: &Interval) -> PgResult<Interval> {
 }
 
 /// Add months and days in local time (clamping the day to the month's end).
-fn add_months_days(local: i64, months: i32, days: i32) -> PgResult<i64> {
+/// (`first`: the smallest Julian day that days may lead to)
+fn add_months_days(local: i64, months: i32, days: i32, first: i64) -> PgResult<i64> {
     let mut tm = Tm::from_pg_usecs(local);
     if months != 0 {
         let total = tm.year * 12 + (tm.mon as i64 - 1) + months as i64;
@@ -1110,6 +1111,10 @@ fn add_months_days(local: i64, months: i32, days: i32) -> PgResult<i64> {
         tm.mday = tm.mday.min(days_in_month(tm.year, tm.mon));
     }
     let t = tm.to_pg_usecs().ok_or_else(|| out_of_range("timestamp"))?;
+    // 2451545: the Julian day of 2000-01-01
+    if days != 0 && t.div_euclid(USECS_PER_DAY) + 2451545 + (days as i64) < first {
+        return Err(out_of_range("timestamp"));
+    }
     (days as i64).checked_mul(USECS_PER_DAY).and_then(|d| t.checked_add(d)).ok_or_else(|| out_of_range("timestamp"))
 }
 
@@ -1129,7 +1134,17 @@ pub fn timestamp_add(t: i64, iv: &Interval) -> PgResult<i64> {
     if let Some(r) = add_infinite(t, iv) {
         return r;
     }
-    let r = add_months_days(t, iv.months, iv.days)?.checked_add(iv.micros).ok_or_else(|| out_of_range("timestamp"))?;
+    let mut r = t;
+    // each step has to stay in range (tm2timestamp())
+    for (months, days) in [(iv.months, 0), (0, iv.days)] {
+        if (months, days) != (0, 0) {
+            r = add_months_days(r, months, days, 0)?;
+            if !ts_in_range(r) {
+                return Err(out_of_range("timestamp"));
+            }
+        }
+    }
+    let r = r.checked_add(iv.micros).ok_or_else(|| out_of_range("timestamp"))?;
     if !ts_in_range(r) {
         return Err(out_of_range("timestamp"));
     }
@@ -1143,9 +1158,14 @@ pub fn timestamptz_add(t: i64, iv: &Interval) -> PgResult<i64> {
     }
     let tz = session_tz();
     let mut r = t;
-    if iv.months != 0 || iv.days != 0 {
-        let (local, _, _) = tz_to_local(t, &tz);
-        r = local_to_tz(add_months_days(local, iv.months, iv.days)?, &tz);
+    for (months, days) in [(iv.months, 0), (0, iv.days)] {
+        if (months, days) != (0, 0) {
+            let (local, _, _) = tz_to_local(r, &tz);
+            r = local_to_tz(add_months_days(local, months, days, -1)?, &tz);
+            if !ts_in_range(r) {
+                return Err(out_of_range("timestamp"));
+            }
+        }
     }
     let r = r.checked_add(iv.micros).ok_or_else(|| out_of_range("timestamp"))?;
     if !ts_in_range(r) {

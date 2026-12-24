@@ -47,9 +47,6 @@ pub struct FuncCandidate {
 /// A possibly schema-qualified name, split (DeconstructQualifiedName).
 /// The schema is "" for a name to be found along the search path.
 pub fn deconstruct_qualified_name(name: &str) -> (Option<&str>, &str) {
-    if name.chars().all(|c| !c.is_alphanumeric()) {
-        return (None, name); // an operator
-    }
     crate::names::of_call(name)
 }
 
@@ -190,46 +187,76 @@ pub fn funcname_get_candidates(
     Ok((result, fgc_flags))
 }
 
+/// What stands between the schemas that an operator in a stored definition
+/// is looked for in
+pub const EITHER: char = '\u{1f}';
+
+/// The name of an operator, the schemas to look for it in, one after the
+/// other, and whether it was written with one
+fn operator_places(name: &str) -> (Vec<String>, &str, bool) {
+    let path = crate::names::path();
+    let (schema, op) = match (crate::names::explicit(name), name.strip_prefix("pg_catalog.")) {
+        (Some(s), _) => (Some(s), crate::names::bare(name)),
+        (_, Some(o)) => (Some("pg_catalog"), o),
+        _ => (None, name),
+    };
+    match schema {
+        Some(s) if s == crate::names::TEMP => (vec![path.temp.clone()], op, true),
+        Some(s) => (s.split(EITHER).map(String::from).collect(), op, !s.contains(EITHER)),
+        None => {
+            let mut v = path.schemas.clone();
+            v.insert(path.system.min(v.len()), "pg_catalog".into());
+            // the temporary schema is only searched if it is named
+            v.retain(|s| path.temp.is_empty() || *s != path.temp);
+            (v, op, false)
+        }
+    }
+}
+
 /// OpernameGetOprid(): the operator of exactly these input types, or 0.
 /// Prefix operators have `oprleft` 0.
 pub fn opername_get_oprid(name: &str, oprleft: u32, oprright: u32) -> u32 {
-    let (schemaname, opername) = deconstruct_qualified_name(name);
-    if let Some(s) = schemaname {
-        // search only in exact schema given
-        if s != "pg_catalog" {
-            return 0;
-        }
+    let (places, op, _) = operator_places(name);
+    let hits: Vec<_> = operators_named(op).into_iter().filter(|o| o.left == oprleft && o.right == oprright).collect();
+    match hits.as_slice() {
+        [] => 0,
+        // (by far the most of them)
+        [o] if o.oid < FIRST_NORMAL_OID => if places.iter().any(|p| p == "pg_catalog") { o.oid } else { 0 },
+        _ => places.iter().find_map(|p| hits.iter().find(|o| oper_schema(o.oid) == *p)).map_or(0, |o| o.oid),
     }
-    operators_named(opername).iter().find(|o| o.left == oprleft && o.right == oprright).map(|o| o.oid).unwrap_or(0)
 }
 
 /// OpernameGetCandidates(): the operators of a name and kind ('b' binary,
-/// 'l' prefix). Candidates have two argument types (left 0 for prefix).
+/// 'l' prefix, '\0' either). Candidates have two argument types (left 0 for
+/// prefix).
 pub fn opername_get_candidates(name: &str, oprkind: char) -> Result<(Vec<FuncCandidate>, u32), PgError> {
     let mut fgc_flags = 0;
-    let (schemaname, opername) = deconstruct_qualified_name(name);
-    let namespace_id = match schemaname {
-        Some(s) => {
-            fgc_flags |= FGC_SCHEMA_GIVEN;
-            lookup_explicit_namespace(s)?;
-            fgc_flags |= FGC_SCHEMA_EXISTS;
-            Some(s)
-        }
-        None => None,
-    };
+    let (places, op, given) = operator_places(name);
+    if given {
+        fgc_flags |= FGC_SCHEMA_GIVEN;
+        lookup_explicit_namespace(&places[0])?;
+        fgc_flags |= FGC_SCHEMA_EXISTS;
+    }
     let mut result: Vec<FuncCandidate> = Vec::new();
-    for o in operators_named(opername) {
-        if o.kind != oprkind {
+    for o in operators_named(op) {
+        if oprkind != '\0' && o.kind != oprkind {
             continue;
         }
         fgc_flags |= FGC_NAME_EXISTS; // the name is present in pg_operator
-        if namespace_id.is_some_and(|ns| ns != "pg_catalog") {
+        let schema = oper_schema(o.oid);
+        let Some(pathpos) = places.iter().position(|p| *p == schema) else { continue };
+        fgc_flags |= FGC_NAME_VISIBLE; // operator is in the right schema
+        // does it have the same arguments as something we already accepted?
+        // the one that comes first in the path hides the other
+        if let Some(prev) = result.iter_mut().find(|p| p.args == [o.left, o.right]) {
+            if (pathpos as i32) < prev.pathpos {
+                (prev.pathpos, prev.oid) = (pathpos as i32, o.oid);
+            }
             continue;
         }
-        fgc_flags |= FGC_NAME_VISIBLE; // operator is in the right schema
         result.insert(
             0,
-            FuncCandidate { pathpos: 0, oid: o.oid, nominalnargs: 2, nargs: 2, nvargs: 0, ndargs: 0, argnumbers: None, args: vec![o.left, o.right] },
+            FuncCandidate { pathpos: pathpos as i32, oid: o.oid, nominalnargs: 2, nargs: 2, nvargs: 0, ndargs: 0, argnumbers: None, args: vec![o.left, o.right] },
         );
     }
     Ok((result, fgc_flags))

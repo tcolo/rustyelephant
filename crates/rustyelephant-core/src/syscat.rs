@@ -20,7 +20,7 @@ use crate::catalog::{Catalog, Row, Table};
 use crate::error::{PgError, PgResult, code};
 use crate::exec::ExecCtx;
 use crate::pg_err;
-use crate::types::{ArrayVal, DataType, Datum, RegKind, datum_from_text};
+use crate::types::{ArrayVal, DataType, Datum, RegKind, RegName, datum_from_text};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
@@ -521,7 +521,7 @@ pub(crate) fn row(cols: &[(String, DataType)], vals: Vec<(&str, Datum)>) -> Row 
             DataType::Int8 => Datum::Int8(0),
             DataType::Float4 => Datum::Float4(0.0),
             DataType::Oid => o(0),
-            DataType::Reg(_) => Datum::Reg(0, None),
+            DataType::Reg(k) => Datum::Reg(0, RegName::Of(*k)),
             DataType::Name | DataType::QChar => t(""),
             _ => Datum::Null,
         })
@@ -586,6 +586,8 @@ fn base_types() -> &'static [TypeRow] {
             r(D::Reg(RegKind::Type), 4, true, 'N', false, 'i'),
             r(D::Reg(RegKind::Namespace), 4, true, 'N', false, 'i'),
             r(D::Reg(RegKind::Role), 4, true, 'N', false, 'i'),
+            r(D::Reg(RegKind::Oper), 4, true, 'N', false, 'i'),
+            r(D::Reg(RegKind::Operator), 4, true, 'N', false, 'i'),
             r(D::Json, -1, false, 'U', false, 'i'),
             r(D::Jsonb, -1, false, 'U', false, 'i'),
             r(D::JsonPath, -1, false, 'U', false, 'i'),
@@ -687,19 +689,19 @@ pub fn format_type(oid: u32, typmod: Option<i32>) -> String {
 
 /// Default btree operator classes: (opclass oid, name, opfamily, input type).
 const BTREE_OPCLASSES: &[(u32, &str, u32, u32)] = &[
-    (424, "bool_ops", 424, 16),
-    (426, "bpchar_ops", 426, 1042),
-    (429, "char_ops", 429, 18),
-    (1970, "float4_ops", 1970, 700),
-    (1971, "float8_ops", 1970, 701),
+    (10003, "bool_ops", 424, 16),
+    (10004, "bpchar_ops", 426, 1042),
+    (10007, "char_ops", 429, 18),
+    (10012, "float4_ops", 1970, 700),
+    (3123, "float8_ops", 1970, 701),
     (1978, "int4_ops", 1976, 23),
     (1979, "int2_ops", 1976, 21),
     (3124, "int8_ops", 1976, 20),
     (1981, "oid_ops", 1989, 26),
-    (1982, "interval_ops", 1982, 1186),
-    (1986, "name_ops", 1994, 19),
-    (1996, "time_ops", 1996, 1083),
-    (2000, "timetz_ops", 2000, 1266),
+    (10022, "interval_ops", 1982, 1186),
+    (10028, "name_ops", 1994, 19),
+    (10038, "time_ops", 1996, 1083),
+    (10041, "timetz_ops", 2000, 1266),
     (3122, "date_ops", 434, 1082),
     (3125, "numeric_ops", 1988, 1700),
     (3126, "text_ops", 1994, 25),
@@ -759,7 +761,7 @@ pub fn check_opclass(name: &str, ty: &DataType) -> PgResult<Option<&'static str>
     let name = names::bare(name);
     if let Some(p) = PATTERN_OPCLASSES.iter().find(|p| p.1 == name) {
         // (a text is taken as a character, but not the other way round)
-        if ops == 3126 || p.3 == 1042 && ops == 426 {
+        if ops == 3126 || p.3 == 1042 && ops == 10004 {
             return Ok(Some(p.1));
         }
         return Err(PgError::new(code::DATATYPE_MISMATCH, format!("operator class \"{name}\" does not accept data type {}", crate::pgcat::format_type_be(ty.oid()))));
@@ -861,25 +863,69 @@ fn relation_key(cat: &Catalog, oid: u32) -> Option<String> {
 
 /// The text a reg* value prints as (None: no such object; prints the oid).
 pub fn reg_name(cat: &Catalog, sess: &SessionInfo, kind: RegKind, oid: u32) -> Option<String> {
+    names::enter(cat, sess);
+    reg_name_in_path(cat, kind, oid)
+}
+
+fn reg_name_in_path(cat: &Catalog, kind: RegKind, oid: u32) -> Option<String> {
     match kind {
-        RegKind::Class => {
-            names::enter(cat, sess);
-            relation_key(cat, oid).map(|k| names::shown(&k))
-        }
+        RegKind::Class => relation_key(cat, oid).map(|k| names::shown(&k)),
         RegKind::Type => (type_by_oid(oid).is_some() || crate::pgcat::type_row(oid).is_some()).then(|| format_type(oid, None)),
         RegKind::Namespace => namespaces(cat).iter().find(|n| n.0 == oid).map(|n| quote_ident(n.1)),
         RegKind::Role => cat.sec.role(oid).map(|r| quote_ident(&r.name)),
+        RegKind::Oper => crate::operatorcmds::reg_name(oid),
+        RegKind::Operator => crate::operatorcmds::format(oid),
         RegKind::Proc => crate::functions::regproc_name(cat, oid),
         RegKind::Procedure => crate::functions::regprocedure_name(cat, oid),
     }
 }
 
-/// Fill in the printed name of a reg* datum.
-pub fn reg_fill(cat: &Catalog, sess: &SessionInfo, kind: RegKind, d: Datum) -> Datum {
-    match d {
-        Datum::Reg(oid, None) | Datum::Oid(oid) => Datum::Reg(oid, reg_name(cat, sess, kind, oid).map(Arc::from)),
-        other => other,
-    }
+thread_local! {
+    /// the catalog of the statement, and the names already looked up in it
+    static CURRENT: std::cell::RefCell<(std::sync::Weak<Catalog>, Option<Arc<names::Path>>, HashMap<(u8, u32), Option<String>>)> = Default::default();
+}
+
+thread_local! {
+    /// a transaction that changed the catalog has it to itself: it has to
+    /// last until the statement's values are printed
+    static KEPT: std::cell::RefCell<Option<Arc<Catalog>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The end of the statement
+pub fn leave() {
+    KEPT.take();
+}
+
+/// From here on, reg* values are read and printed with this catalog
+pub fn enter(cat: &Arc<Catalog>) {
+    KEPT.replace(Some(cat.clone()));
+    CURRENT.with_borrow_mut(|c| {
+        if c.0.as_ptr() != Arc::as_ptr(cat) {
+            *c = (Arc::downgrade(cat), None, HashMap::new());
+        }
+    });
+}
+
+pub fn current_catalog() -> Option<Arc<Catalog>> {
+    CURRENT.with_borrow(|c| c.0.upgrade())
+}
+
+/// regclassout() and the like: None if there is no such object
+pub fn reg_out(kind: RegKind, oid: u32) -> Option<String> {
+    let cat = current_catalog()?;
+    let path = names::path();
+    let known = CURRENT.with_borrow_mut(|c| {
+        if c.1.as_ref().is_none_or(|p| !Arc::ptr_eq(p, &path)) {
+            c.1 = Some(path);
+            c.2.clear();
+        }
+        c.2.get(&(kind.code(), oid)).cloned()
+    });
+    known.unwrap_or_else(|| {
+        let n = reg_name_in_path(&cat, kind, oid);
+        CURRENT.with_borrow_mut(|c| c.2.insert((kind.code(), oid), n.clone()));
+        n
+    })
 }
 
 /// Strip quotes / fold case of an identifier written as text.
@@ -894,6 +940,12 @@ pub(crate) fn ident_from_text(s: &str) -> String {
 
 /// regclassin / regtypein / ...: name (or number) to oid.
 pub fn reg_in(cat: &Catalog, sess: &SessionInfo, kind: RegKind, s: &str) -> PgResult<u32> {
+    names::enter(cat, sess);
+    reg_in_path(cat, kind, s)
+}
+
+/// The same, with the search path entered last
+pub fn reg_in_path(cat: &Catalog, kind: RegKind, s: &str) -> PgResult<u32> {
     let st = s.trim();
     if !st.is_empty() && st.chars().all(|c| c.is_ascii_digit()) {
         return st.parse().map_err(|_| PgError::new(code::INVALID_TEXT_REPRESENTATION, format!("invalid input syntax for type oid: \"{s}\"")));
@@ -904,7 +956,7 @@ pub fn reg_in(cat: &Catalog, sess: &SessionInfo, kind: RegKind, s: &str) -> PgRe
     match kind {
         RegKind::Class => {
             let name = names::from_text(st)?;
-            let key = names::find(cat, &names::enter(cat, sess), &name);
+            let key = names::find(cat, &names::path(), &name);
             // as RangeVarGetRelid() reports it
             if names::missing_schema(cat, &key).is_some() {
                 return Err(names::no_schema(names::schema_of(&key)));
@@ -916,7 +968,6 @@ pub fn reg_in(cat: &Catalog, sess: &SessionInfo, kind: RegKind, s: &str) -> PgRe
             found.map(|r| r.0).ok_or_else(|| PgError::new(code::UNDEFINED_TABLE, format!("relation \"{}\" does not exist", names::dotted(&key))))
         }
         RegKind::Type => {
-            names::enter(cat, sess);
             let ty = parse_type_text(cat, st).ok_or_else(|| PgError::new(code::UNDEFINED_OBJECT, format!("type \"{st}\" does not exist")))?;
             match ty.oid() {
                 0 => pg_err!(code::UNDEFINED_OBJECT, "type \"{st}\" does not exist"),
@@ -931,8 +982,10 @@ pub fn reg_in(cat: &Catalog, sess: &SessionInfo, kind: RegKind, s: &str) -> PgRe
             let n = ident_from_text(st);
             cat.sec.role_named(&n).map(|r| r.oid).ok_or_else(|| crate::roles::missing_role(&n))
         }
-        RegKind::Proc => crate::functions::regproc_in(cat, sess, st, false),
-        RegKind::Procedure => crate::functions::regproc_in(cat, sess, st, true),
+        RegKind::Proc => crate::functions::regproc_in(cat, st, false),
+        RegKind::Procedure => crate::functions::regproc_in(cat, st, true),
+        RegKind::Oper => crate::operatorcmds::reg_in(cat, st, false),
+        RegKind::Operator => crate::operatorcmds::reg_in(cat, st, true),
     }
 }
 
@@ -975,8 +1028,7 @@ fn parse_type_text(cat: &Catalog, s: &str) -> Option<DataType> {
 pub fn datum_in(cat: &Catalog, sess: &SessionInfo, s: &str, ty: &DataType) -> PgResult<Datum> {
     match ty {
         DataType::Reg(k) => {
-            let oid = reg_in(cat, sess, *k, s)?;
-            Ok(reg_fill(cat, sess, *k, Datum::Reg(oid, None)))
+            Ok(Datum::Reg(reg_in(cat, sess, *k, s)?, RegName::Of(*k)))
         }
         // aclitemin()
         DataType::AclItem => {
@@ -1160,13 +1212,60 @@ fn index_stats(cat: &Catalog) -> Vec<(&Table, &crate::catalog::Index, String, us
     out
 }
 
+/// The rows of a catalog that PostgreSQL ships (tools/gen_rows.py), except
+/// those that depend on something else
+fn shipped(def: &RelDef) -> &'static [Row] {
+    const FILES: &[(&str, &str)] = &[
+        ("pg_operator", include_str!("pgcat/rows/pg_operator.tsv")),
+        ("pg_aggregate", include_str!("pgcat/rows/pg_aggregate.tsv")),
+        ("pg_amop", include_str!("pgcat/rows/pg_amop.tsv")),
+        ("pg_amproc", include_str!("pgcat/rows/pg_amproc.tsv")),
+        ("pg_opclass", include_str!("pgcat/rows/pg_opclass.tsv")),
+        ("pg_opfamily", include_str!("pgcat/rows/pg_opfamily.tsv")),
+        ("pg_cast", include_str!("pgcat/rows/pg_cast.tsv")),
+        ("pg_am", include_str!("pgcat/rows/pg_am.tsv")),
+        ("pg_proc", include_str!("pgcat/rows/pg_proc.tsv")),
+        ("pg_description", include_str!("pgcat/rows/pg_description.tsv")),
+    ];
+    static ROWS: [OnceLock<Vec<Row>>; 10] = [const { OnceLock::new() }; 10];
+    let Some(k) = FILES.iter().position(|f| f.0 == def.name) else { return &[] };
+    ROWS[k].get_or_init(|| {
+        let cols = columns(def);
+        let value = |s: &str, ty: &DataType| match ty {
+            _ if s == "\\N" => Datum::Null,
+            // (they are stored as numbers)
+            DataType::Reg(k) => Datum::Reg(s.parse().unwrap_or(0), RegName::Of(*k)),
+            ty => {
+                // (COPY's escapes, as far as they occur)
+                let (mut text, mut it) = (String::new(), s.chars());
+                while let Some(c) = it.next() {
+                    text.push(match c {
+                        '\\' => match it.next() {
+                            Some('n') => '\n',
+                            Some('t') => '\t',
+                            Some(c) => c,
+                            None => '\\',
+                        },
+                        c => c,
+                    });
+                }
+                datum_from_text(&text, ty).unwrap_or(Datum::Null)
+            }
+        };
+        // (libpq calls the functions of large objects by a message that is not
+        // implemented, once it finds them)
+        let large = |l: &str| def.name == "pg_proc" && l.split('\t').nth(1).is_some_and(|n| n.starts_with("lo_") || matches!(n, "loread" | "lowrite"));
+        FILES[k].1.lines().filter(|l| !large(l)).map(|l| l.split('\t').zip(cols).map(|(s, c)| value(s, &c.1)).collect()).collect()
+    })
+}
+
 /// Rows of one catalog relation, as of the statement's snapshot.
 pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
     if let Some(r) = crate::aclcat::rows(def, cat, sess) {
         return r;
     }
     let cols = columns(def);
-    let mut out = Vec::new();
+    let mut out = if def.schema == PC { shipped(def).to_vec() } else { vec![] };
     let mut push = |vals: Vec<(&str, Datum)>| out.push(row(cols, vals));
     let user = cat.sec.role_name(ROLE_OID);
     let db = sess.database.clone();
@@ -1350,7 +1449,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
         }
         (PC, "pg_type") => {
-            let reg = |name: &str| Datum::Reg(crate::pgcat::builtins_named(name).first().map_or(0, |p| p.oid), Some(Arc::from(name)));
+            let reg = |name: &str| Datum::Reg(crate::pgcat::builtins_named(name).first().map_or(0, |p| p.oid), RegName::Shown(Arc::from(name)));
             for r in base_types() {
                 let typname = r.ty.typname();
                 let io = match r.ty {
@@ -1413,7 +1512,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ]);
                 }
             }
-            let reg = |name: &str| Datum::Reg(crate::pgcat::builtins_named(name).first().map_or(0, |p| p.oid), Some(Arc::from(name)));
+            let reg = |name: &str| Datum::Reg(crate::pgcat::builtins_named(name).first().map_or(0, |p| p.oid), RegName::Shown(Arc::from(name)));
             for ty in cat.types.list() {
                 let ns = ns_oid(cat, &ty.key);
                 let Some(r) = crate::pgcat::type_row(ty.oid) else { continue };
@@ -1479,8 +1578,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         (PC, "pg_range") => {
             use crate::pgcat;
             let reg = |oid: u32| match pgcat::proc_row(oid) {
-                Some(p) => Datum::Reg(oid, Some(Arc::from(p.name))),
-                None => Datum::Reg(0, None),
+                Some(p) => Datum::Reg(oid, RegName::Shown(Arc::from(p.name))),
+                None => Datum::Reg(0, RegName::Unknown),
             };
             // a function of the built-in ones, by its name and number of arguments
             let named = |name: &str, n: usize, arg: u32| pgcat::builtins_named(name).iter().find(|p| p.args.len() == n && (arg == 0 || p.args[0] == arg)).map_or(0, |p| p.oid);
@@ -1732,6 +1831,9 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     _ => {}
                 }
             }
+            for x in cat.operators.iter() {
+                x.comment.iter().for_each(|c| d(x.row.oid, 2617, 0, c));
+            }
             for ty in cat.types.list() {
                 ty.comment.iter().for_each(|c| d(ty.oid, 1247, 0, c));
                 if let Some(x) = ty.domain() {
@@ -1836,6 +1938,27 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("deptype", t(deptype)),
                 ]);
             };
+            // AggregateCreate()
+            for f in cat.functions.values() {
+                let Some(a) = &f.agg else { continue };
+                for g in a.functions().into_iter().filter(|g| *g >= crate::pgcat::FIRST_NORMAL_OID) {
+                    dep_of(1255, f.oid, 0, 1255, g, 0, "n");
+                }
+                if a.sortop >= crate::pgcat::FIRST_NORMAL_OID {
+                    dep_of(1255, f.oid, 0, 2617, a.sortop, 0, "n");
+                }
+            }
+            // makeOperatorDependencies()
+            for x in cat.operators.iter() {
+                let r = x.row;
+                dep_of(2617, r.oid, 0, 2615, ns_oid(cat, &x.key), 0, "n");
+                for ty in [r.left, r.right, r.result].into_iter().filter(|t| *t >= crate::pgcat::FIRST_NORMAL_OID) {
+                    dep_of(2617, r.oid, 0, 1247, ty, 0, "n");
+                }
+                for f in [r.code, x.rest, x.join].into_iter().filter(|f| *f >= crate::pgcat::FIRST_NORMAL_OID) {
+                    dep_of(2617, r.oid, 0, 1255, f, 0, "n");
+                }
+            }
             // types, and what has them
             let users = |ty: &DataType| (ty.oid() >= crate::pgcat::FIRST_NORMAL_OID).then_some(ty.oid());
             for ty in cat.types.list() {
@@ -2129,23 +2252,58 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 }
             }
         }
-        (PC, "pg_opclass") => {
-            for (oid, name, family, intype) in BTREE_OPCLASSES.iter().chain(PATTERN_OPCLASSES) {
+        (PC, "pg_aggregate") => {
+            for f in cat.functions.values() {
+                let Some(a) = &f.agg else { continue };
+                let proc = |oid: u32| Datum::Reg(oid, RegName::Of(RegKind::Proc));
                 push(vec![
-                    ("oid", o(*oid)),
-                    ("opcmethod", o(AM_BTREE)),
-                    ("opcname", t(*name)),
-                    ("opcnamespace", o(NS_PG_CATALOG)),
-                    ("opcowner", o(ROLE_OID)),
-                    ("opcfamily", o(*family)),
-                    ("opcintype", o(*intype)),
-                    ("opcdefault", b(!name.ends_with("_pattern_ops"))),
+                    ("aggfnoid", proc(f.oid)),
+                    ("aggkind", t(a.kind.to_string())),
+                    ("aggnumdirectargs", i2(a.direct as i64)),
+                    ("aggtransfn", proc(a.transfn)),
+                    ("aggfinalfn", proc(a.finalfn)),
+                    ("aggcombinefn", proc(a.combinefn)),
+                    ("aggserialfn", proc(a.serialfn)),
+                    ("aggdeserialfn", proc(a.deserialfn)),
+                    ("aggmtransfn", proc(a.mtransfn)),
+                    ("aggminvtransfn", proc(a.minvtransfn)),
+                    ("aggmfinalfn", proc(a.mfinalfn)),
+                    ("aggfinalextra", b(a.finalextra)),
+                    ("aggmfinalextra", b(a.mfinalextra)),
+                    ("aggfinalmodify", t(a.finalmodify.to_string())),
+                    ("aggmfinalmodify", t(a.mfinalmodify.to_string())),
+                    ("aggsortop", o(a.sortop)),
+                    ("aggtranstype", o(a.transtype)),
+                    ("aggtransspace", i4(a.transspace as i64)),
+                    ("aggmtranstype", o(a.mtranstype)),
+                    ("aggmtransspace", i4(a.mtransspace as i64)),
+                    ("agginitval", a.init.as_ref().map_or(Datum::Null, t)),
+                    ("aggminitval", a.minit.as_ref().map_or(Datum::Null, t)),
                 ]);
             }
         }
-        (PC, "pg_am") => {
-            push(vec![("oid", o(AM_BTREE)), ("amname", t("btree")), ("amhandler", Datum::Reg(0, Some(Arc::from("bthandler")))), ("amtype", t("i"))]);
-            push(vec![("oid", o(AM_HEAP)), ("amname", t("heap")), ("amhandler", Datum::Reg(0, Some(Arc::from("heap_tableam_handler")))), ("amtype", t("t"))]);
+        (PC, "pg_operator") => {
+            for x in cat.operators.iter() {
+                let r = x.row;
+                let proc = |oid: u32| Datum::Reg(oid, RegName::Of(RegKind::Proc));
+                push(vec![
+                    ("oid", o(r.oid)),
+                    ("oprname", t(r.name)),
+                    ("oprnamespace", o(ns_oid(cat, &x.key))),
+                    ("oprowner", o(ROLE_OID)),
+                    ("oprkind", t(r.kind.to_string())),
+                    ("oprcanmerge", b(x.merges)),
+                    ("oprcanhash", b(x.hashes)),
+                    ("oprleft", o(r.left)),
+                    ("oprright", o(r.right)),
+                    ("oprresult", o(r.result)),
+                    ("oprcom", o(r.com)),
+                    ("oprnegate", o(r.negate)),
+                    ("oprcode", proc(r.code)),
+                    ("oprrest", proc(x.rest)),
+                    ("oprjoin", proc(x.join)),
+                ]);
+            }
         }
         (PC, "pg_collation") => {
             for (oid, name, prov) in [(COLL_DEFAULT, "default", "d"), (950, "C", "c"), (951, "POSIX", "c")] {
@@ -2191,6 +2349,10 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         }
         (PC, "pg_locks") => {
             use crate::storage::LockTarget;
+            // the lock of the query itself
+            if let Some(d) = RELS.iter().find(|d| d.schema == PC && d.name == "pg_locks") {
+                push(vec![("locktype", t("relation")), ("database", o(DATABASE_OID)), ("relation", o(d.oid)), ("pid", i4(sess.pid as i64)), ("mode", t("AccessShareLock")), ("granted", b(true)), ("fastpath", b(true))]);
+            }
             let locks = sess.seq.as_ref().map(|s| s.db.storage.list_locks()).unwrap_or_default();
             for l in locks {
                 let mut r = vec![("database", o(DATABASE_OID)), ("pid", i4(l.pid as i64)), ("mode", t(l.mode.name())), ("granted", b(l.granted)), ("fastpath", b(false))];
@@ -2260,7 +2422,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("schemaname", t(names::schema_of(&s.name))),
                     ("sequencename", t(names::bare(&s.name))),
                     ("sequenceowner", t(&user)),
-                    ("data_type", Datum::Reg(ty, Some(Arc::from(format_type(ty, None))))),
+                    ("data_type", Datum::Reg(ty, RegName::Shown(Arc::from(format_type(ty, None))))),
                     ("start_value", Datum::Int8(p.start)),
                     ("min_value", Datum::Int8(p.min)),
                     ("max_value", Datum::Int8(p.max)),
@@ -2615,7 +2777,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         crate::pgcat::ANYOID => crate::pgcat::ANYOID,
                         x => crate::pgcat::get_element_type(x),
                     }))),
-                    ("prokind", t(if f.procedure { "p" } else { "f" })),
+                    ("prokind", t(if f.agg.is_some() { "a" } else if f.procedure { "p" } else { "f" })),
                     ("prosecdef", b(f.secdef)),
                     ("proleakproof", b(f.leakproof)),
                     ("proisstrict", b(f.strict)),
@@ -2952,6 +3114,8 @@ pub enum CatFunc {
     /// pg_input_is_valid(text, type)
     InputIsValid,
     FunctionIsVisible,
+    OperatorIsVisible,
+    DescribeObject,
     MyTempSchema,
     IsOtherTempSchema,
     FormatType,
@@ -3091,6 +3255,11 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
         },
         F::MyTempSchema => o(cat.schemas.get(&sess.temp.schema).map_or(0, |s| s.oid)),
         F::IsOtherTempSchema => b(cat.schemas.iter().any(|(n, s)| s.oid == oid_arg(0) && names::is_temp(n) && *n != sess.temp.schema)),
+        F::DescribeObject => crate::objectaddress::describe(cat, sess, oid_arg(0), oid_arg(1), args[2].as_i64().unwrap_or(0) as i32).map_or(Datum::Null, t),
+        F::OperatorIsVisible => {
+            names::enter(cat, sess);
+            crate::operatorcmds::visible(oid_arg(0)).map_or(Datum::Null, b)
+        }
         F::FunctionIsVisible => {
             names::enter(cat, sess);
             match cat.functions.get(&oid_arg(0)) {
@@ -3154,7 +3323,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
         F::PartKeyDef => cat.table_by_oid(oid_arg(0)).and_then(|t| crate::partition::key_def(t, false, false)).map_or(Datum::Null, Datum::Text),
         F::PartConstraintDef => cat.table_by_oid(oid_arg(0)).and_then(|t| crate::partition::constraint_def(cat, sess, t)).map_or(Datum::Null, Datum::Text),
         F::PartitionRoot => match above(cat, oid_arg(0)) {
-            Some(v) => reg_fill(cat, sess, RegKind::Class, Datum::Reg(*v.last().expect("itself at least"), None)),
+            Some(v) => Datum::Reg(*v.last().expect("itself at least"), RegName::Of(RegKind::Class)),
             None => Datum::Null,
         },
         F::SatisfiesHash => crate::partition::satisfies_hash(cat, sess, &args)?,
@@ -3286,8 +3455,8 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
         F::ToReg(k) => {
             let s = args[0].to_text().unwrap_or_default();
             match reg_in(cat, sess, k, &s) {
-                Ok(0) if s.trim() == "-" => Datum::Reg(0, None),
-                Ok(o) if reg_name(cat, sess, k, o).is_some() => reg_fill(cat, sess, k, Datum::Reg(o, None)),
+                Ok(0) if s.trim() == "-" => Datum::Reg(0, RegName::Unknown),
+                Ok(o) if reg_name(cat, sess, k, o).is_some() => Datum::Reg(o, RegName::Of(k)),
                 _ => Datum::Null,
             }
         }
@@ -3438,7 +3607,13 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             match f {
                 F::AdvisoryLock { shared, session, wait } => {
                     let got = storage.lock_advisory(txn, target, shared, session, wait)?;
-                    if wait { t("") } else { b(got) }
+                    match ty {
+                        _ if !wait => b(got),
+                        // (void is 0 to a function that is said to return a number)
+                        DataType::Int4 => Datum::Int4(0),
+                        DataType::Int8 => Datum::Int8(0),
+                        _ => t(""),
+                    }
                 }
                 F::AdvisoryUnlock { shared } => {
                     let done = storage.unlock_advisory(txn, target, shared);
@@ -3802,7 +3977,7 @@ pub fn srf_rows(f: Srf, args: &[Datum], ty: &DataType, ctx: &ExecCtx) -> PgResul
         Srf::PgPartitionAncestors | Srf::PgPartitionTree => {
             let cat = ctx.catalog;
             let oid = args[0].as_oid().unwrap_or(0);
-            let reg = |o: u32| reg_fill(cat, ctx.session, RegKind::Class, Datum::Reg(o, None));
+            let reg = |o: u32| Datum::Reg(o, RegName::Of(RegKind::Class));
             let Some(up) = above(cat, oid) else { return Ok(out) };
             if f == Srf::PgPartitionAncestors {
                 return Ok(up.into_iter().map(reg).collect());

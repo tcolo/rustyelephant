@@ -187,7 +187,7 @@ impl Window<'_> {
         let ranked = |f: &Func| matches!(f.f.kind, WinKind::Rank | WinKind::DenseRank | WinKind::PercentRank | WinKind::CumeDist);
         let frames = self.funcs.iter().any(framed);
         let groups = self.funcs.iter().any(ranked) || frames && (frame.mode != FrameMode::Rows || matches!(frame.exclude, FrameExclude::Group | FrameExclude::Ties));
-        let mut states = self.funcs.iter().map(State::new).collect::<PgResult<Vec<_>>>()?;
+        let mut states = self.funcs.iter().map(|f| State::new(f, self.clause)).collect::<PgResult<Vec<_>>>()?;
         let (mut head, mut tail) = (Edge::default(), Edge::default());
         let mut results = Vec::with_capacity(self.funcs.len());
         for i in 0..n {
@@ -198,7 +198,7 @@ impl Window<'_> {
             let bounds = if frames { (p.head(i, so.as_ref(), &mut head)?, p.tail(i, eo.as_ref(), &mut tail)?) } else { (0, 0) };
             for (f, s) in self.funcs.iter().zip(&mut states) {
                 let args = width + f.args.start..width + f.args.end;
-                results.push(compute(f.f, s, &mut p, i, bounds, args)?);
+                results.push(compute(f.f, s, &mut p, i, bounds, args, env.ctx)?);
             }
             let mut row = p.part.take(i, width)?;
             for (f, v) in self.funcs.iter().zip(results.drain(..)) {
@@ -407,10 +407,13 @@ enum State {
     /// the transition value of an aggregate, the frame it is of, and the
     /// result
     Agg { state: na::PerGroup, frame: Option<(usize, usize)>, last: Option<Datum> },
+    /// one with an inverse transition function: how many values are in it,
+    /// and of which rows
+    Moving { state: na::PerGroup, count: i64, base: usize, upto: usize },
 }
 
 impl State {
-    fn new(f: &Func) -> PgResult<State> {
+    fn new(f: &Func, w: &WindowClause) -> PgResult<State> {
         let name = match f.f.kind {
             WinKind::RowNumber => "row_number",
             WinKind::Rank => "rank",
@@ -425,15 +428,23 @@ impl State {
         }
         Ok(match &f.f.kind {
             WinKind::Ntile => State::Ntile([0; 4]),
+            WinKind::Agg(spec) if let Some((def, _)) = moving(spec, w) => State::Moving { state: na::initialize(def), count: 0, base: 0, upto: 0 },
             WinKind::Agg(spec) => State::Agg { state: na::initialize(&spec.def), frame: None, last: None },
             _ => State::Nothing,
         })
     }
 }
 
+/// initialize_peragg(): the moving-aggregate implementation, with an inverse
+/// transition function, if the start of the frame can move
+fn moving<'a>(spec: &'a crate::plan::AggSpec, w: &WindowClause) -> Option<&'a (Box<na::AggDef>, crate::plan::BExpr)> {
+    let can_move = !matches!(w.frame.start, FrameBoundSpec::UnboundedPreceding) && w.frame.exclude == FrameExclude::NoOthers;
+    spec.def.calls.as_ref()?.moving.as_ref().filter(|_| can_move)
+}
+
 /// The value of a function for row `i`, whose frame is `h..t`. `args`: where
 /// the arguments are in a row
-fn compute(f: &WinFunc, state: &mut State, p: &mut Partition, i: usize, (h, t): (usize, usize), args: std::ops::Range<usize>) -> PgResult<Datum> {
+fn compute(f: &WinFunc, state: &mut State, p: &mut Partition, i: usize, (h, t): (usize, usize), args: std::ops::Range<usize>, ctx: &ExecCtx) -> PgResult<Datum> {
     let n = p.n;
     let at = args.start;
     let ignore = f.ignore_nulls == Some(true);
@@ -541,6 +552,29 @@ fn compute(f: &WinFunc, state: &mut State, p: &mut Partition, i: usize, (h, t): 
             }
             Datum::Null
         }
+        WinKind::Agg(spec) if let Some((def, inverse)) = moving(spec, p.w) => {
+            let State::Moving { state, count, base, upto } = state else { unreachable!("made for a moving aggregate") };
+            let t = t.max(h);
+            // the rows that the frame has left go out again, one by one
+            let mut restart = i == 0 || *upto <= h;
+            while !restart && *base < h {
+                let row = p.part.get(*base)?;
+                restart = row[args.end] == Datum::Bool(true) && !na::retreat(def, inverse, state, count, &row[args.clone()], ctx)?;
+                *base += 1;
+            }
+            if restart {
+                (*state, *count, *base, *upto) = (na::initialize(def), 0, h, h);
+            }
+            while *upto < t {
+                crate::interrupt::check_for_interrupts()?;
+                let row = p.part.get(*upto)?;
+                if row[args.end] == Datum::Bool(true) {
+                    na::advance_moving(def, state, count, &row[args.clone()], &spec.arg_type, ctx)?;
+                }
+                *upto += 1;
+            }
+            na::finalize(def, state, &spec.arg_type, ctx)?
+        }
         WinKind::Agg(spec) => {
             let State::Agg { state, frame, last } = state else { unreachable!("made for an aggregate") };
             let t = t.max(h);
@@ -567,11 +601,11 @@ fn compute(f: &WinFunc, state: &mut State, p: &mut Partition, i: usize, (h, t): 
                 }
                 let row = p.part.get(j)?;
                 if row[args.end] == Datum::Bool(true) {
-                    na::advance(&spec.def, state, &row[args.clone()], &spec.arg_type)?;
+                    na::advance(&spec.def, state, &row[args.clone()], &spec.arg_type, ctx)?;
                 }
             }
             *frame = Some((h, t));
-            let v = na::finalize(&spec.def, state, &spec.arg_type)?;
+            let v = na::finalize(&spec.def, state, &spec.arg_type, ctx)?;
             *last = Some(v.clone());
             v
         }

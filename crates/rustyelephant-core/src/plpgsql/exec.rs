@@ -663,7 +663,8 @@ impl<'a> Exec<'a> {
         let rname = var_name(&self.c.vars[rec]);
         match &self.vals[rec] {
             Val::Rec(Some(r)) => match r.desc().iter().position(|c| c.0 == name) {
-                Some(i) => Ok(r.vals[i].clone()),
+                // (an attribute that the type got since then is NULL)
+                Some(i) => Ok(r.vals.get(i).cloned().unwrap_or(Datum::Null)),
                 None => Err(no_field(rname, name)),
             },
             _ => match self.type_of(rec) {

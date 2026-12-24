@@ -158,11 +158,16 @@ pub fn strip(n: &Node) -> &Node {
 
 /// (oprrest, oprjoin)
 fn estimators(opno: u32) -> (&'static str, &'static str) {
+    if opno >= pgcat::FIRST_NORMAL_OID {
+        // (one that a user made cannot be asked)
+        let name = |f: u32| if f < pgcat::FIRST_NORMAL_OID { pgcat::proc_row(f).map_or("", |p| p.name) } else { "" };
+        return pgcat::user_opers().iter().find(|o| o.row.oid == opno).map_or(("", ""), |o| (name(o.rest), name(o.join)));
+    }
     data::OPERATOR_SELECTIVITY.binary_search_by_key(&opno, |o| o.0).map_or(("", ""), |i| (data::OPERATOR_SELECTIVITY[i].1, data::OPERATOR_SELECTIVITY[i].2))
 }
 
 fn operator(opno: u32) -> Option<&'static pgcat::PgOperator> {
-    data::OPERATORS.binary_search_by_key(&opno, |o| o.oid).ok().map(|i| &data::OPERATORS[i])
+    pgcat::oper_row(opno)
 }
 
 /// compare_datums(), for texts of character(n) without their blanks

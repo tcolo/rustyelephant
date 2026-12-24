@@ -113,6 +113,24 @@ pub struct Txn {
     /// a check for duplicates met a row committed since the snapshot
     met_newer: Cell<bool>,
     done: RefCell<Done>,
+    /// commit() or abort() has it
+    ended: Cell<bool>,
+}
+
+thread_local! {
+    /// transactions of statements that panicked, for abort_lost()
+    static LOST: RefCell<Vec<Txn>> = const { RefCell::new(Vec::new()) };
+}
+
+impl Drop for Txn {
+    fn drop(&mut self) {
+        if !self.ended.get() && std::thread::panicking() {
+            let mut t = Txn::new(self.oxid, self.snapshot.get(), self.pid);
+            std::mem::swap(&mut t, self);
+            self.ended.set(true);
+            let _ = LOST.try_with(|l| l.borrow_mut().push(t));
+        }
+    }
 }
 
 /// What a transaction has done so far
@@ -134,6 +152,10 @@ struct Done {
 }
 
 impl Txn {
+    fn new(oxid: Oxid, snapshot: Csn, pid: i32) -> Txn {
+        Txn { oxid, snapshot: Cell::new(snapshot), hide: Cell::new(UndoLoc::MAX), started: Cell::new(UndoLoc::MAX), called: RefCell::default(), wait_on: RefCell::default(), pid, lock_timeout: Cell::new(0), session_locks: RefCell::default(), queued_lock: Cell::new(None), tables: RefCell::default(), read_committed: Cell::new(false), met_newer: Cell::new(false), queued: RefCell::default(), done: RefCell::default(), ended: Cell::new(false) }
+    }
+
     /// what read_version() needs to know its versions
     fn own(&self) -> (Oxid, UndoLoc) {
         (self.oxid, self.hide.get())
@@ -808,7 +830,7 @@ impl Storage {
         g.owners.insert(oxid, session);
         g.xacts.insert(oxid, XState::InProgress);
         g.active.insert(oxid, snapshot);
-        Txn { oxid, snapshot: Cell::new(snapshot), hide: Cell::new(UndoLoc::MAX), started: Cell::new(UndoLoc::MAX), called: RefCell::default(), wait_on: RefCell::default(), pid: session, lock_timeout: Cell::new(0), session_locks: RefCell::default(), queued_lock: Cell::new(None), tables: RefCell::default(), read_committed: Cell::new(false), met_newer: Cell::new(false), queued: RefCell::default(), done: RefCell::default() }
+        Txn::new(oxid, snapshot, session)
     }
 
     /// The sessions that the given session is waiting for, if it is blocked
@@ -977,7 +999,16 @@ impl Storage {
         Ok(())
     }
 
+    /// Undo what statements did that panicked on this thread: nobody else
+    /// has their transactions
+    pub fn abort_lost(&self) {
+        for t in LOST.with(|l| std::mem::take(&mut *l.borrow_mut())) {
+            let _ = self.abort(t);
+        }
+    }
+
     pub fn abort(&self, txn: Txn) -> PgResult<()> {
+        txn.ended.set(true);
         let mut g = self.lock();
         let r = g.finish_abort(&txn);
         self.cv.notify_all();
@@ -1010,6 +1041,7 @@ impl Storage {
     }
 
     pub fn commit(&self, txn: Txn) -> PgResult<()> {
+        txn.ended.set(true);
         let mut g = self.lock();
         if txn.done.borrow().ops.is_empty() {
             // read-only: nothing to log

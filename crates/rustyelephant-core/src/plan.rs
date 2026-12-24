@@ -97,6 +97,9 @@ pub enum ScalarFunc {
     JsonPath(crate::adt::jsonpath_exec::PathOp),
     Misc(crate::adt::misc::MiscOp),
     Range(crate::adt::rangetypes::RangeOp),
+    /// a transition or final function of an aggregate, called by itself
+    /// (its oid)
+    Transition(u32),
     Substr,
     Btrim,
     Ltrim,
@@ -281,6 +284,8 @@ pub enum BExpr {
     RowIsNull { expr: Box<BExpr>, not: bool },
     /// left op ANY/ALL (array)
     ScalarArrayOp { op: CmpOp, left: Box<BExpr>, right: Box<BExpr>, all: bool },
+    /// the same for other operators: `test` of the row (left, element)
+    ArrayTest { left: Box<BExpr>, right: Box<BExpr>, test: Box<BExpr>, all: bool },
     /// POSIX regular expression match: ~ ~* !~ !~*
     Regex { expr: Box<BExpr>, pattern: Box<BExpr>, case_insensitive: bool, negated: bool },
     /// functions that need the catalog (pg_get_indexdef, format_type, ...)
@@ -686,6 +691,7 @@ impl BExpr {
             BExpr::RowIsNull { expr, not } => BExpr::RowIsNull { expr: t(expr), not: *not },
             BExpr::Subscript { expr, index } => BExpr::Subscript { expr: t(expr), index: t(index) },
             BExpr::ScalarArrayOp { op, left, right, all } => BExpr::ScalarArrayOp { op: *op, left: t(left), right: t(right), all: *all },
+            BExpr::ArrayTest { left, right, test, all } => BExpr::ArrayTest { left: t(left), right: t(right), test: test.clone(), all: *all },
             BExpr::Regex { expr, pattern, case_insensitive, negated } => {
                 BExpr::Regex { expr: t(expr), pattern: t(pattern), case_insensitive: *case_insensitive, negated: *negated }
             }

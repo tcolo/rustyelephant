@@ -204,6 +204,8 @@ pub fn alter(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, na
         for f in cat.functions.values().filter(|f| inside(&&f.name)) {
             new.function(f, names::key(to, names::bare(&f.name)));
         }
+        new.schema = Some((name.to_string(), to.to_string()));
+        crate::operatorcmds::schema_renamed(storage, txn, cat, name, to)?;
         new.apply(storage, txn, cat)?;
     }
     Ok(ExecResult::command("ALTER SCHEMA"))
@@ -222,6 +224,7 @@ pub enum Object {
     Sequence(String),
     Function(u32),
     Type(u32),
+    Operator(u32),
     /// a table's column
     Column(String, String),
     /// an attribute of a composite type
@@ -259,6 +262,7 @@ impl Found<'_> {
             Object::Sequence(k) => format!("sequence {}", names::shown(k)),
             Object::Function(o) => self.cat.functions.get(o).map_or(String::new(), |f| format!("function {}", f.signature())),
             Object::Type(o) => format!("type {}", crate::pgcat::format_type_be(*o)),
+            Object::Operator(o) => format!("operator {}", crate::operatorcmds::format(*o).unwrap_or_default()),
             Object::Column(t, c) => format!("column {} of table {}", crate::pgcat::quote_identifier(c), names::shown(t)),
             Object::Attribute(o, c) => format!("column {} of composite type {}", crate::pgcat::quote_identifier(c), crate::pgcat::format_type_be(*o)),
             Object::Default(t, c) => format!("default value for column {} of table {}", crate::pgcat::quote_identifier(c), names::shown(t)),
@@ -298,6 +302,9 @@ impl Found<'_> {
             }
         }
         v.extend(cat.functions.values().filter(|f| crate::functions::uses_type(f, oid)).map(|f| (f.oid, Object::Function(f.oid))));
+        let array = crate::pgtype::array_oid(oid);
+        let takes = |t: u32| t != 0 && (t == oid || t == array);
+        v.extend(cat.operators.iter().filter(|o| takes(o.row.left) || takes(o.row.right) || takes(o.row.result)).map(|o| (o.row.oid, Object::Operator(o.row.oid))));
         v.extend(crate::policy::all(cat).filter(|p| p.mentions(&token)).filter_map(|p| Some((p.oid, Object::Policy(cat.table_by_oid(p.rel)?.name.clone(), p.name.clone())))));
         for t in cat.types.list().into_iter().filter(|t| t.own() && t.oid != oid) {
             match &t.kind {
@@ -332,6 +339,7 @@ impl Found<'_> {
                 v.extend(cat.sequences.values().filter(|t| here(&t.name) && t.owner.is_none()).map(|t| (t.oid, Object::Sequence(t.name.clone()))));
                 v.extend(cat.functions.values().filter(|f| here(&f.name)).map(|f| (f.oid, Object::Function(f.oid))));
                 v.extend(cat.types.list().into_iter().filter(|t| t.own() && here(&t.key)).map(|t| (t.oid, Object::Type(t.oid))));
+                v.extend(cat.operators.iter().filter(|o| here(&o.key)).map(|o| (o.row.oid, Object::Operator(o.row.oid))));
             }
             Object::Type(o) => {
                 v.extend(self.users_of_type(*o));
@@ -362,7 +370,10 @@ impl Found<'_> {
                 v.extend(views(k));
                 v.extend(defaults(k));
             }
-            Object::Function(o) => {
+            Object::Function(o) | Object::Operator(o) => {
+                let of = |a: &crate::aggregatecmds::Agg| a.functions().contains(o) || a.sortop == *o;
+                v.extend(cat.functions.values().filter(|f| f.agg.as_ref().is_some_and(|a| of(a))).map(|f| (f.oid, Object::Function(f.oid))));
+                v.extend(cat.operators.iter().filter(|x| [x.row.code, x.rest, x.join].contains(o)).map(|x| (x.row.oid, Object::Operator(x.row.oid))));
                 for d in crate::functions::dependents(cat, self.info, *o) {
                     v.push(match d {
                         Dependent::View(n) => (cat.views[&n].oid, Object::View(n)),
@@ -446,6 +457,20 @@ pub fn row_types_used(cat: &Catalog, info: &SessionInfo, list: &[String]) -> boo
     })
 }
 
+/// Are operators or aggregates among what depends on these objects?
+pub fn reaches_operators(cat: &Catalog, info: &SessionInfo, roots: &[Object]) -> bool {
+    if cat.operators.is_empty() && cat.functions.values().all(|f| f.agg.is_none()) {
+        return false;
+    }
+    let mut found = Found { cat, info, seen: vec![], out: vec![] };
+    roots.iter().for_each(|o| found.visit(o.clone(), String::new()));
+    found.seen.iter().any(|o| match o {
+        Object::Operator(_) => true,
+        Object::Function(f) => !roots.contains(o) && cat.functions.get(f).is_some_and(|f| f.agg.is_some()),
+        _ => false,
+    })
+}
+
 /// performMultipleDeletions(): these objects, and with `cascade` what
 /// depends on them
 #[allow(clippy::too_many_arguments)]
@@ -491,6 +516,10 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
                 if cat.functions.contains_key(f) {
                     crate::functions::drop_oids(&db.storage, txn, &cat, info, &[*f])?;
                 }
+                continue;
+            }
+            Object::Operator(o) => {
+                crate::operatorcmds::remove(&db.storage, txn, &cat, info, *o)?;
                 continue;
             }
             Object::Column(t, c) if cat.tables.contains_key(t) => table(t, AlterAction::DropColumn { name: c.clone(), if_exists, cascade }),
@@ -578,7 +607,7 @@ pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, list: &
     }
     // each kind takes what depends on it along
     let here = |k: &String| gone.iter().any(|g| names::schema_of(k) == *g);
-    for step in 0..5 {
+    for step in 0..6 {
         let cat = db.catalog(txn, info)?;
         let (if_exists, cascade) = (false, true);
         let views = cat.views.keys().chain(cat.broken.iter().filter(|b| b.1.view).map(|b| b.0));
@@ -586,13 +615,23 @@ pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, list: &
             0 => Statement::DropView { names: views.filter(|k| here(k)).cloned().collect(), if_exists, cascade },
             1 => Statement::DropTable { names: cat.tables.keys().chain(cat.broken.iter().filter(|b| !b.1.view).map(|b| b.0)).filter(|k| here(k)).cloned().collect(), if_exists, cascade },
             2 => Statement::DropSequence { names: cat.sequences.keys().filter(|k| here(k)).cloned().collect(), if_exists, cascade },
-            4 => {
+            3 => {
+                let own: Vec<Object> = cat.operators.iter().filter(|o| here(&o.key)).map(|o| Object::Operator(o.row.oid)).collect();
+                drop_objects(db, txn, &cat, info, &own, true, ri, &mut vec![])?;
+                continue;
+            }
+            5 => {
                 let own: Vec<Object> = cat.types.list().into_iter().filter(|t| t.own() && here(&t.key)).map(|t| Object::Type(t.oid)).collect();
                 drop_objects(db, txn, &cat, info, &own, true, ri, &mut vec![])?;
                 continue;
             }
             _ => {
                 let oids: Vec<u32> = cat.functions.values().filter(|f| here(&f.name)).map(|f| f.oid).collect();
+                let roots: Vec<Object> = oids.iter().map(|o| Object::Function(*o)).collect();
+                if reaches_operators(&cat, info, &roots) {
+                    drop_objects(db, txn, &cat, info, &roots, true, ri, &mut vec![])?;
+                    continue;
+                }
                 crate::functions::drop_oids(&db.storage, txn, &cat, info, &oids)?;
                 continue;
             }
@@ -619,6 +658,10 @@ pub struct Renames {
     functions: BTreeMap<u32, String>,
     /// the functions, as calls name them
     calls: BTreeMap<String, String>,
+    /// a schema with another name
+    schema: Option<(String, String)>,
+    /// an operator that moves: its name, from where, and to where
+    pub operator: Option<(String, String, String)>,
 }
 
 impl Names for &Renames {
@@ -634,6 +677,20 @@ impl Names for &Renames {
         };
         if let Some(n) = self.calls.get(&k) {
             *name = n.clone();
+        }
+    }
+    fn operator(&mut self, name: &mut String) {
+        use crate::pgcat::namespace::EITHER;
+        let Some(places) = names::explicit(name) else { return };
+        if let Some((op, from, to)) = &self.operator {
+            // (others of its name may still be where it was)
+            if names::bare(name) == op && places.split(EITHER).any(|s| s == from) && !places.split(EITHER).any(|s| s == to) {
+                let new: Vec<&str> = places.split(EITHER).flat_map(|s| if s == from { vec![s, to.as_str()] } else { vec![s] }).collect();
+                *name = names::qualified(&new.join(&EITHER.to_string()), op);
+            }
+        } else if let Some((from, to)) = &self.schema {
+            let new: Vec<&str> = places.split(EITHER).map(|s| if s == from { to.as_str() } else { s }).collect();
+            *name = names::qualified(&new.join(&EITHER.to_string()), names::bare(name));
         }
     }
     fn regclass(&mut self, text: &mut String) {

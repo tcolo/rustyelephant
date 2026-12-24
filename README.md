@@ -150,7 +150,7 @@ Different from PostgreSQL: when several generated columns depend on one that is 
 - **LATERAL:** a subquery or function in FROM can use the items before it, with `CROSS JOIN`, `JOIN ... ON`, `LEFT JOIN` and a comma, in any nesting, in views and in the FROM and USING of UPDATE, DELETE and MERGE. References that are not allowed (from a RIGHT or FULL JOIN, or without the word LATERAL) fail with PostgreSQL's errors and hints. A simple LATERAL subquery becomes an ordinary join, so it can use a hash join or an index; the others run once for each row of the left side.
 - **Set-returning functions** can be anywhere in a select list, ORDER BY, GROUP BY and DISTINCT ON: `generate_series(1, 3) * 10`, `(jsonb_each(j)).key`, `f(unnest(a))`, also in `INSERT ... VALUES` with one row. Calls at the same depth run in lockstep, and those in the arguments of another one run first, as in PostgreSQL's ProjectSet. Where a set makes no sense (WHERE, CASE, COALESCE, aggregates, ...) the errors are PostgreSQL's.
 - **Rows and subqueries:** `(a, b) IN (SELECT ...)`, `NOT IN`, `op ANY` and `op ALL` with any operator (`<`, `LIKE`, `~`, ...), and `(a, b) = (SELECT ...)`, with SQL's rules for NULLs. `IN` and `= ANY` look the rows up in a hash table when the subquery does not use the outer row.
-- **Not yet:** repeated runs of a LATERAL subquery with the same values are not remembered (PostgreSQL's Memoize), and `op ANY (array)` works with the comparison operators only.
+- **Not yet:** repeated runs of a LATERAL subquery with the same values are not remembered (PostgreSQL's Memoize).
 
 ## GROUPING SETS and aliases for joins
 
@@ -276,7 +276,7 @@ Not yet: GiST and SP-GiST indexes (`&&` and `@>` on a range column read the whol
 
 ## Functions and procedures
 
-`CREATE [OR REPLACE] FUNCTION` and `PROCEDURE` in `LANGUAGE sql` and `LANGUAGE plpgsql` (the next section), with `CALL`, `ALTER`, `DROP` and `COMMENT ON` for both.
+`CREATE [OR REPLACE] FUNCTION` and `PROCEDURE` in `LANGUAGE sql`, `LANGUAGE plpgsql` (the next section) and `LANGUAGE internal` (a built-in function under another name), with `CALL`, `ALTER`, `DROP` and `COMMENT ON` for both.
 
 - **Arguments:** names, `DEFAULT`, `OUT`, `INOUT` and `VARIADIC`, overloading, and the polymorphic types (`anyelement`, `anyarray`, `anycompatible`, ...). Calls can name arguments (`f(a => 1)`), also those of built-in functions.
 - **Results:** one value, `SETOF`, `RETURNS TABLE (...)`, `OUT` columns, `record` with a column definition list, and the rows of a table (`SETOF customers`). Functions work in expressions, in the select list, in FROM (also LATERAL and `WITH ORDINALITY`), in views, defaults and CHECK constraints.
@@ -287,13 +287,20 @@ Not yet: GiST and SP-GiST indexes (`&&` and `@>` on a range column read the whol
 
 Differences and limits:
 
-- **Languages:** `sql` and `plpgsql`. Functions in C, and aggregates and window functions of your own are not implemented yet.
+- **Languages:** `sql`, `plpgsql` and `internal`. Functions in C and window functions of your own are not implemented yet.
 - **In a `LANGUAGE sql` body:** no CREATE, DROP, COPY or other utility statements yet.
 - **`SETOF` functions** in the select list must be the whole expression. In FROM they are always run as functions; PostgreSQL inlines simple ones, which shows in EXPLAIN.
 - **`BEGIN ATOMIC`** bodies are shown and dumped as written where they change data, not deparsed. Such a dump needs `search_path` to contain `public`.
 - **`SET name TO value`** of a function changes what `current_setting()` gives in it, and the planner's settings, but not the time zone or the date and number formats.
 - **READ COMMITTED:** all statements of a function use the snapshot of the statement that calls it. When a row in the way turns out to be newer than that, an `EXCEPTION` block does not catch the unique violation: the calling statement runs again with a new snapshot.
-- `pg_proc` lists your functions, not the built-in ones.
+
+## Operators and aggregates of your own
+
+- **Statements:** `CREATE`, `ALTER` (`SET (...)`, `OWNER TO`, `SET SCHEMA`), `DROP` and `COMMENT ON OPERATOR`, and `CREATE [OR REPLACE]`, `ALTER`, `DROP` and `COMMENT ON AGGREGATE` in the new and the old (`BASETYPE`) style. Checks and errors are ported from operatorcmds.c, pg_operator.c, aggregatecmds.c and pg_aggregate.c, with the shells that a commutator or negator leaves behind.
+- **Operators** are found along the search path or as `OPERATOR(schema.op)`, by PostgreSQL's rules, and run as calls of their function, also in `op ANY (array)`. Views, defaults, constraints and SQL-standard bodies keep the operator they were made with.
+- **Aggregates** run through their transition and final functions, with `FILTER`, `DISTINCT`, `ORDER BY`, polymorphic and `VARIADIC` arguments, `FINALFUNC_EXTRA`, and as window functions, with the inverse transition function when the start of the frame moves. Aggregates that do the same with their input share its state.
+- **Dependencies, owners and dumps:** dropping a function, type or schema follows them, and pg_dump writes them as it does from PostgreSQL.
+- **Not yet:** operator classes and families (so no index, merge or hash join uses an operator of yours), calls of ordered-set aggregates (`WITHIN GROUP`), inverse transitions with an `internal` state, estimator functions of your own (they are kept but not asked), and support functions.
 
 ## PL/pgSQL
 
@@ -689,7 +696,7 @@ PostgreSQL 19. Drivers and ORMs can introspect the database the same way.
 - **How they're built:** rustyelephant stores only the CREATE statements, in catalog tree 1. These relations are computed from that catalog under the statement's snapshot. Objects the engine keeps implicitly get derived oids: the primary-key index (the table tree itself), constraints and column defaults. Sequences have oids of their own. Relations with nothing to show (policies, publications) are present and empty.
 - **Name resolution:** `pg_catalog` is searched first unless `search_path` puts it elsewhere, as in PostgreSQL.
 - **Types:**
-  - `oid` and `regclass` / `regtype` / `regnamespace` / `regrole`, with name input and output
+  - `oid` and `regclass` / `regtype` / `regproc` / `regprocedure` / `regoper` / `regoperator` / `regnamespace` / `regrole`, with name input and output
   - `name`, `"char"`, `pg_node_tree`, `int2vector`, `oidvector`
   - one-dimensional arrays: literals, `ARRAY[...]`, `ARRAY(subquery)`, subscripts, `op ANY/ALL (array)`, `||`, text and binary wire formats
 - **Functions:** `format_type`, `pg_get_expr`, `pg_get_indexdef`, `pg_get_constraintdef`, `pg_get_userbyid`, `pg_table_is_visible`, `pg_get_serial_sequence`, `to_regclass`, `current_schemas`, `quote_ident`, `array_to_string`, `array_upper`, `cardinality` and more. `pg_get_expr` deparses column defaults with a port of `ruleutils.c`, from the expression tree that a port of parse analysis builds (`'-1'::integer`, `(1 + (2 * 3))` or `1 + 2 * 3` when pretty, `SUBSTRING(... FROM ...)`, `CASE` with its line breaks, `= ANY (ARRAY[...])`).
@@ -701,10 +708,11 @@ PostgreSQL 19. Drivers and ORMs can introspect the database the same way.
 - **Speed:** `\d table` takes about 80 ms with 300 tables.
 
 **Differences from PostgreSQL:**
-- Tables report the `heap` access method (`pg_am` lists `heap` and `btree`), so that dumps restore into PostgreSQL unchanged; the storage underneath is the OrioleDB-style engine described above.
+- Tables report the `heap` access method so that dumps restore into PostgreSQL unchanged; the storage underneath is the OrioleDB-style engine described above.
 - `pg_table_size` and the other size functions return NULL, because page counts aren't visible to the catalog layer.
 - `pg_database` lists only the current database, with collation `C`, the byte order rustyelephant compares text in.
-- `pg_proc` is empty.
+
+pg_proc, pg_operator, pg_aggregate, pg_cast, pg_am, pg_opclass, pg_opfamily, pg_amop, pg_amproc and pg_description have the rows that PostgreSQL 19.0 ships (`tools/gen_rows.py`), whether or not what they describe has been ported. The functions for large objects are left out, because clients would call them.
 
 ## pg_dump and pg_restore
 

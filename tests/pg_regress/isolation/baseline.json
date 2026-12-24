@@ -54,7 +54,7 @@
  "lock-update-delete": {"file": "pass", "pass": 12, "order": 0, "fail": 0, "lost": 0, "total": 12},
  "lock-update-traversal": {"file": "fail", "pass": 0, "order": 0, "fail": 3, "lost": 0, "total": 3},
  "inherit-temp": {"file": "fail", "pass": 0, "order": 0, "fail": 9, "lost": 0, "total": 9},
- "temp-schema-cleanup": {"file": "fail", "pass": 0, "order": 0, "fail": 2, "lost": 0, "total": 2},
+ "temp-schema-cleanup": {"file": "pass", "pass": 2, "order": 0, "fail": 0, "lost": 0, "total": 2},
  "insert-conflict-do-nothing": {"file": "pass", "pass": 2, "order": 0, "fail": 0, "lost": 0, "total": 2},
  "insert-conflict-do-nothing-2": {"file": "fail", "pass": 0, "order": 0, "fail": 8, "lost": 0, "total": 8},
  "insert-conflict-do-update": {"file": "pass", "pass": 2, "order": 0, "fail": 0, "lost": 0, "total": 2},

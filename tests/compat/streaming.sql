@@ -72,3 +72,12 @@ copy st2 (id, a) from stdin;
 1	x
 \.
 drop table st, st2, st3, st4;
+-- a user's aggregate over a moving frame, on disk
+create function mv_add(int8, int4) returns int8 language sql immutable strict as 'select $1 + $2';
+create function mv_sub(int8, int4) returns int8 language sql immutable strict as 'select $1 - $2';
+create aggregate mvsum(int4) (sfunc = mv_add, stype = int8, initcond = '0', msfunc = mv_add, minvfunc = mv_sub, mstype = int8, minitcond = '0');
+create table mv as select i as id, i * 7919 % 1009 as v, i % 3 as p from generate_series(1, 3000) i;
+select id, m from (select id, mvsum(v) over (partition by p order by id rows between 200 preceding and 100 following) m from mv) s where id % 300 = 0 order by id;
+select id, m from (select id, mvsum(v) filter (where v % 2 = 0) over (order by v range between 5 preceding and 5 following) m from mv) s where id % 300 = 0 order by id;
+select count(*), sum(m) from (select mvsum(v) m from mv group by p) s;
+drop table mv; drop aggregate mvsum(int4); drop function mv_add(int8, int4), mv_sub(int8, int4);

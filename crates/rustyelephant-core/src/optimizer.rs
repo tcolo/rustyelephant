@@ -140,7 +140,7 @@ fn min_max(input: &Plan, aggs: &[AggSpec], cat: &Catalog, s: &Settings) -> Optio
     s.enable.sort = false;
     let sort_op = |a: &AggSpec| {
         let op = crate::pgcat::data::AGGREGATES.iter().find(|x| x.func == a.def.aggfnoid)?.sortop;
-        crate::pgcat::data::OPERATORS.iter().find(|o| o.oid == op).map(|o| o.name)
+        crate::pgcat::oper_row(op).filter(|o| o.oid < crate::pgcat::FIRST_NORMAL_OID).map(|o| o.name)
     };
     let (mut row, mut cost) = (Vec::new(), s.config.cpu_tuple);
     for a in aggs {
@@ -984,6 +984,7 @@ pub fn expr(e: BExpr, cat: &Catalog, s: &Settings) -> BExpr {
         BExpr::RowIsNull { expr: x, not } => BExpr::RowIsNull { expr: r(x), not },
         BExpr::Subscript { expr: x, index } => BExpr::Subscript { expr: r(x), index: r(index) },
         BExpr::ScalarArrayOp { op, left, right, all } => BExpr::ScalarArrayOp { op, left: r(left), right: r(right), all },
+        BExpr::ArrayTest { left, right, test, all } => BExpr::ArrayTest { left: r(left), right: r(right), test, all },
         BExpr::Regex { expr: x, pattern, case_insensitive, negated } => BExpr::Regex { expr: r(x), pattern: r(pattern), case_insensitive, negated },
         other => other,
     }
@@ -1283,6 +1284,7 @@ fn leaks(e: &BExpr) -> bool {
             // (the comparisons of numeric, arrays and so on may fail)
             BExpr::Cmp { left, right, .. } | BExpr::IsDistinct { left, right, .. } => [left, right].iter().any(|x| matches!(***x, BExpr::Const(Datum::Numeric(_) | Datum::Array(_) | Datum::Record(_)))),
             BExpr::InList { .. } | BExpr::ScalarArrayOp { .. } | BExpr::ArrayCons { .. } => false,
+            BExpr::ArrayTest { .. } => true,
             BExpr::Cast { from, to, .. } => !(from == to || keeps_order(from, to)),
             BExpr::UserFn { call, .. } => !call.func.leakproof,
             _ => true,

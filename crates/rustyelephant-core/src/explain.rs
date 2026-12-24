@@ -1301,7 +1301,7 @@ impl Explainer<'_> {
     /// Put an index's column on the left of its condition
     fn commute(n: Node, column_left: bool) -> Node {
         match n {
-            Node::OpExpr { opno, ret, mut args } if !column_left && args.len() == 2 => match pgcat::data::OPERATORS.iter().find(|o| o.oid == opno).map(|o| o.com) {
+            Node::OpExpr { opno, ret, mut args } if !column_left && args.len() == 2 => match pgcat::oper_row(opno).map(|o| o.com) {
                 Some(com) if com != 0 => {
                     args.reverse();
                     Node::OpExpr { opno: com, ret, args }

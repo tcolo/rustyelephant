@@ -21,6 +21,7 @@ pub trait Names {
     /// this name
     fn relation(&mut self, name: &mut String, shadowed: bool);
     fn function(&mut self, name: &mut String);
+    fn operator(&mut self, _name: &mut String) {}
     /// a literal that names a relation: 'name'::regclass
     fn regclass(&mut self, _text: &mut String) {}
     fn type_name(&mut self, _name: &mut TypeName) {}
@@ -64,6 +65,8 @@ enum Edit {
     /// a name at that place, another alias behind it
     Name(String, Option<String>),
     Literal(String),
+    /// OPERATOR(schema.op) for an operator, or another one for that
+    Operator(String),
 }
 
 impl<'n> Walk<'n> {
@@ -146,6 +149,20 @@ impl<'n> Walk<'n> {
                 _ => pgcat::quote_identifier(n),
             };
             e.push((at, Edit::Name(text, None)));
+        }
+    }
+
+    fn operator(&mut self, name: &mut String, loc: Loc) {
+        if matches!(name.as_str(), "and" | "or" | "not") {
+            return;
+        }
+        self.names.at(loc);
+        let old = name.clone();
+        self.names.operator(name);
+        if *name != old
+            && let (Some(e), Some(at)) = (&mut self.edits, loc.get())
+        {
+            e.push((at, Edit::Operator(operator_sql(name))));
         }
     }
 
@@ -280,6 +297,7 @@ impl<'n> Walk<'n> {
                     self.function(name, *loc);
                 }
             }
+            Expr::BinaryOp { op, loc, .. } | Expr::UnaryOp { op, loc, .. } | Expr::AnyAll { op, loc, .. } => self.operator(op, *loc),
             Expr::Cast { type_name, .. } if !matches!(type_name.name.as_str(), "regclass" | "pg_catalog.regclass") => self.type_name(type_name),
             Expr::Cast { expr, type_name, .. } if matches!(type_name.name.as_str(), "regclass" | "pg_catalog.regclass") => self.regclass(expr),
             _ => {}
@@ -489,6 +507,14 @@ fn edited(sql: &str, mut edits: Vec<(usize, Edit)>) -> Option<String> {
                 text.splice(at..(end + 1).min(text.len()), new.chars());
             }
             Edit::Literal(_) => {}
+            Edit::Operator(new) if text.get(at).is_some_and(|c| c.is_alphabetic()) => {
+                let end = text[at..].iter().position(|c| *c == ')').map_or(text.len(), |n| at + n + 1);
+                text.splice(at..end, new.chars());
+            }
+            Edit::Operator(new) => {
+                let end = text[at..].iter().position(|c| !"~!@#^&|`?+-*/%<>=".contains(*c)).map_or(text.len(), |n| at + n);
+                text.splice(at..end, new.chars());
+            }
         }
     }
     Some(text.into_iter().collect())
@@ -537,6 +563,29 @@ impl Names for Finder<'_> {
             }
         } else if !built_in || self.path.for_functions().any(|s| s != names::PUBLIC && homes.contains(&s.as_str())) {
             *name = names::qualified(names::NOWHERE, n);
+        }
+    }
+
+    fn operator(&mut self, name: &mut String) {
+        if !self.stored || self.cat.operators.is_empty() {
+            return;
+        }
+        match names::explicit(name) {
+            Some(names::TEMP) => *name = names::qualified(&self.path.temp, names::bare(name)),
+            Some(_) => {}
+            None => {
+                // which one it is depends on the types: it is found among
+                // those that the path has now
+                let mut places: Vec<&str> = self.path.for_functions().map(String::as_str).filter(|s| self.cat.operators.iter().any(|o| o.row.name == *name && names::schema_of(&o.key) == *s)).collect();
+                if places.is_empty() {
+                    return;
+                }
+                if !pgcat::builtin_operators_named(name).is_empty() {
+                    let before = self.path.schemas[..self.path.system.min(self.path.schemas.len())].iter().filter(|s| places.contains(&s.as_str())).count();
+                    places.insert(before, "pg_catalog");
+                }
+                *name = names::qualified(&places.join(&pgcat::namespace::EITHER.to_string()), name);
+            }
         }
     }
 
@@ -1012,6 +1061,7 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
         Statement::Comment { on, .. } => match on {
             CommentOn::Table(n) | CommentOn::Column(n, _) | CommentOn::Index(n) | CommentOn::Sequence(n) | CommentOn::View(n) | CommentOn::Constraint(_, n) | CommentOn::Trigger(_, n) | CommentOn::Policy(_, n) => existing(n, false)?,
             CommentOn::Function(_, f) => routine(cat, path, f, false)?,
+            CommentOn::Operator(_) => {}
             CommentOn::Type(t) | CommentOn::Domain(t) | CommentOn::DomainConstraint(_, t) => type_name(cat, path, t),
             CommentOn::Schema(_) | CommentOn::Role(_) => {}
         },

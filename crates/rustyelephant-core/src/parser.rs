@@ -542,8 +542,11 @@ impl<'a> Parser<'a> {
                         CommentOn::Role(self.role_id()?)
                     } else if self.eat_kw("schema") {
                         CommentOn::Schema(self.ident()?)
+                    } else if self.is_kw("operator") && !matches!(self.peek_at(1), Token::Word(w) if matches!(w.as_str(), "class" | "family") && self.peek_at(2) != &Token::Dot) {
+                        self.next();
+                        CommentOn::Operator(self.operator_with_argtypes()?)
                     } else if let Some(kind) = self.routine_kind() {
-                        CommentOn::Function(kind, self.function_with_argtypes()?)
+                        CommentOn::Function(kind, self.function_with_argtypes(kind)?)
                     } else {
                         let what = match self.peek() {
                             Token::Word(w) => w.to_uppercase(),
@@ -1152,11 +1155,19 @@ impl<'a> Parser<'a> {
         if self.is_kw("function") || self.is_kw("procedure") {
             return self.create_function(or_replace);
         }
+        if self.is_kw("aggregate") {
+            return self.create_aggregate(or_replace);
+        }
         if self.is_kw("trigger") || (self.is_kw("constraint") && self.is_kw_at(1, "trigger")) {
             return self.create_trigger(or_replace, at);
         }
         if or_replace {
             return Err(self.statement_not_implemented("CREATE OR REPLACE"));
+        }
+        if self.is_kw("operator") && !matches!(self.peek_at(1), Token::Word(w) if matches!(w.as_str(), "class" | "family") && self.peek_at(2) != &Token::Dot) {
+            self.next();
+            let name = self.any_operator()?;
+            return Ok(Statement::CreateOperator { name, defs: self.definition()? });
         }
         if self.eat_kw("policy") {
             return self.create_policy();
@@ -1868,8 +1879,20 @@ impl<'a> Parser<'a> {
         if let Some(s) = self.alter_role()? {
             return Ok(s);
         }
+        if self.is_kw("operator") && !matches!(self.peek_at(1), Token::Word(w) if matches!(w.as_str(), "class" | "family") && self.peek_at(2) != &Token::Dot) {
+            self.next();
+            let op = self.operator_with_argtypes()?;
+            let action = if self.eat_kw("owner") {
+                self.expect_kw("to")?;
+                AlterOperatorAction::Owner(self.role_spec()?)
+            } else {
+                self.expect_kw("set")?;
+                if self.eat_kw("schema") { AlterOperatorAction::Schema(self.ident()?) } else { AlterOperatorAction::Set(self.definition()?) }
+            };
+            return Ok(Statement::AlterOperator { op, action });
+        }
         if let Some(kind) = self.routine_kind() {
-            let name = self.function_with_argtypes()?;
+            let name = self.function_with_argtypes(kind)?;
             let action = if self.eat_kw("rename") {
                 self.expect_kw("to")?;
                 AlterFunctionAction::Rename(self.ident()?)
@@ -2979,6 +3002,8 @@ impl<'a> Parser<'a> {
             Some(RoutineKind::Procedure)
         } else if self.eat_kw("routine") {
             Some(RoutineKind::Routine)
+        } else if self.eat_kw("aggregate") {
+            Some(RoutineKind::Aggregate)
         } else {
             None
         }
@@ -2994,9 +3019,136 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// OPERATOR ( any_operator )
+    fn qualified_operator(&mut self) -> PgResult<String> {
+        self.next();
+        self.expect(&Token::LParen)?;
+        let op = self.any_operator()?;
+        self.expect(&Token::RParen)?;
+        // (nothing comes before pg_catalog, unless the path says so)
+        Ok(match crate::names::explicit(&op) {
+            Some("pg_catalog") if !crate::names::path().explicit_system => crate::names::bare(&op).to_string(),
+            _ => op,
+        })
+    }
+
+    /// any_operator: [schema .] operator
+    fn any_operator(&mut self) -> PgResult<String> {
+        let mut parts = Vec::new();
+        while !matches!(self.peek(), Token::Op(_)) {
+            parts.push(self.ident()?);
+            self.expect(&Token::Dot)?;
+        }
+        match self.peek().clone() {
+            Token::Op(o) if !matches!(o.as_str(), "=>" | ":=" | "::" | ":" | "..") => {
+                self.next();
+                match parts.as_slice() {
+                    [] => Ok(o),
+                    // (marked with public too: without a schema, one is
+                    // looked for along the path)
+                    [s] | [_, s] => Ok(crate::names::qualified(s, &o)),
+                    _ => Err(PgError::new(code::SYNTAX_ERROR, format!("improper qualified name (too many dotted names): {}.{o}", parts.join(".")))),
+                }
+            }
+            _ => Err(self.syntax_error()),
+        }
+    }
+
+    /// operator_with_argtypes
+    fn operator_with_argtypes(&mut self) -> PgResult<OperatorRef> {
+        let name = self.any_operator()?;
+        self.expect(&Token::LParen)?;
+        let arg = |p: &mut Self| Ok::<_, PgError>(if p.eat_kw("none") { None } else { Some(p.func_type()?) });
+        let left = arg(self)?;
+        if left.is_some() && self.peek() == &Token::RParen {
+            let e = PgError::new(code::SYNTAX_ERROR, "missing argument").with_hint("Use NONE to denote the missing argument of a unary operator.");
+            return Err(crate::analyze::errpos(e, self.loc().get()));
+        }
+        self.expect(&Token::Comma)?;
+        let right = if left.is_none() { Some(self.func_type()?) } else { arg(self)? };
+        self.expect(&Token::RParen)?;
+        Ok(OperatorRef { name, left, right })
+    }
+
+    /// definition: ( name [= value], ... )
+    fn definition(&mut self) -> PgResult<Vec<DefElem>> {
+        self.expect(&Token::LParen)?;
+        let mut out = Vec::new();
+        loop {
+            let name = self.label()?;
+            let arg = if self.eat_op("=") { Some(self.def_arg()?) } else { None };
+            out.push(DefElem { name, arg });
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect(&Token::RParen)?;
+        Ok(out)
+    }
+
+    /// def_arg
+    fn def_arg(&mut self) -> PgResult<DefArg> {
+        let end = |t: &Token| matches!(t, Token::Comma | Token::RParen);
+        match self.peek().clone() {
+            Token::String(s) => {
+                self.next();
+                return Ok(DefArg::String(s));
+            }
+            Token::Integer(n) | Token::Float(n) => {
+                self.next();
+                return Ok(DefArg::Number(n));
+            }
+            Token::Op(o) if matches!(o.as_str(), "+" | "-") && matches!(self.peek_at(1), Token::Integer(_) | Token::Float(_)) => {
+                self.next();
+                let (Token::Integer(n) | Token::Float(n)) = self.next() else { unreachable!() };
+                return Ok(DefArg::Number(if o == "-" { format!("-{n}") } else { n }));
+            }
+            Token::Op(_) => return Ok(DefArg::Operator(self.any_operator()?)),
+            Token::Word(w) if end(self.peek_at(1)) && (w == "none" || !self.at_ident()) => {
+                self.next();
+                return Ok(DefArg::Word(w));
+            }
+            Token::Word(w) if w == "operator" && self.peek_at(1) == &Token::LParen => {
+                self.next();
+                self.next();
+                let o = self.any_operator()?;
+                self.expect(&Token::RParen)?;
+                return Ok(DefArg::Operator(o));
+            }
+            _ => {}
+        }
+        // a name with nothing behind it
+        let start = self.i;
+        let mut names = None;
+        if self.at_name()
+            && let Ok(n) = self.function_name()
+            && end(self.peek())
+        {
+            names = Some(n);
+        }
+        self.i = start;
+        let setof = self.eat_kw("setof");
+        let ty = match self.func_type() {
+            Ok(t) => t,
+            // (what is only the name of a function)
+            Err(_) if let Some(n) = &names => {
+                self.i = start;
+                self.function_name()?;
+                TypeName { name: n.clone(), typmod: None, scale: None, loc: Loc::NONE }
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(DefArg::Type { names, ty, setof })
+    }
+
     /// function_with_argtypes
-    fn function_with_argtypes(&mut self) -> PgResult<FunctionRef> {
+    fn function_with_argtypes(&mut self, kind: RoutineKind) -> PgResult<FunctionRef> {
         let name = self.function_name()?;
+        if kind == RoutineKind::Aggregate {
+            // aggregate_with_argtypes
+            let args = self.aggr_args()?.0;
+            return Ok(FunctionRef { name, args: Some(args.into_iter().map(|p| (p.mode, p.ty)).collect()) });
+        }
         if self.peek() != &Token::LParen {
             return Ok(FunctionRef { name, args: None });
         }
@@ -3052,6 +3204,58 @@ impl<'a> Parser<'a> {
         self.type_name()
     }
 
+    /// DefineStmt for an aggregate
+    fn create_aggregate(&mut self, or_replace: bool) -> PgResult<Statement> {
+        self.next();
+        let name = self.function_name()?;
+        // old_aggr_definition: the first word has a value
+        let old = self.peek() == &Token::LParen && matches!(self.peek_at(1), Token::Word(_) | Token::QuotedIdent(_)) && self.peek_at(2) == &Token::Op("=".into());
+        let (args, direct) = if old {
+            (None, -1)
+        } else {
+            let (a, d) = self.aggr_args()?;
+            (Some(a), d)
+        };
+        let defs = self.definition()?;
+        Ok(Statement::CreateAggregate(Box::new(CreateAggregateStmt { or_replace, name, args, direct, defs })))
+    }
+
+    /// aggr_args, and the number of direct arguments (-1 without ORDER BY)
+    fn aggr_args(&mut self) -> PgResult<(Vec<FunctionParam>, i32)> {
+        self.expect(&Token::LParen)?;
+        if self.eat_op("*") {
+            self.expect(&Token::RParen)?;
+            return Ok((vec![], -1));
+        }
+        let list = |p: &mut Self| {
+            let mut v = vec![p.func_arg()?];
+            while p.eat(&Token::Comma) {
+                v.push(p.func_arg()?);
+            }
+            Ok::<_, PgError>(v)
+        };
+        let mut args = if self.is_kw("order") && self.is_kw_at(1, "by") { vec![] } else { list(self)? };
+        let mut direct = -1;
+        if self.eat_kw("order") {
+            self.expect_kw("by")?;
+            direct = args.len() as i32;
+            let at = self.loc();
+            let ordered = list(self)?;
+            // makeOrderedSetArgs(): a VARIADIC argument is given twice
+            match args.last() {
+                Some(last) if last.mode == 'v' => {
+                    if !matches!(ordered.as_slice(), [o] if o.mode == 'v' && o.ty.name == last.ty.name) {
+                        let e = PgError::new(code::FEATURE_NOT_SUPPORTED, "an ordered-set aggregate with a VARIADIC direct argument must have one VARIADIC aggregated argument of the same data type");
+                        return Err(crate::analyze::errpos(e, at.get()));
+                    }
+                }
+                _ => args.extend(ordered),
+            }
+        }
+        self.expect(&Token::RParen)?;
+        Ok((args, direct))
+    }
+
     /// func_arg: [mode] [name] [mode] type
     fn func_arg(&mut self) -> PgResult<FunctionParam> {
         let loc = self.loc();
@@ -3060,7 +3264,7 @@ impl<'a> Parser<'a> {
         // without a name the type ends the argument
         if !self.is_kw("setof") {
             let ty = self.func_type();
-            let ends = matches!(self.peek(), Token::Comma | Token::RParen) || self.is_kw("default") || self.is_op("=") || self.is_op(":=");
+            let ends = matches!(self.peek(), Token::Comma | Token::RParen) || self.is_kw("default") || self.is_op("=") || self.is_op(":=") || self.is_kw("order");
             if let Ok(ty) = ty
                 && ends
             {
@@ -3094,6 +3298,9 @@ impl<'a> Parser<'a> {
                 self.expect_kw(kw)?;
             }
             FnOption::Strict(true)
+        } else if self.is_kw("aggregate") && matches!(self.peek_at(1), Token::String(_)) && !alter {
+            self.next();
+            FnOption::Aggregate(self.sconst()?)
         } else if self.eat_kw("strict") {
             FnOption::Strict(true)
         } else if self.eat_kw("immutable") {
@@ -3536,14 +3743,30 @@ impl<'a> Parser<'a> {
         if let Some(s) = self.drop_role()? {
             return Ok(s);
         }
+        if self.is_kw("operator") && !matches!(self.peek_at(1), Token::Word(w) if matches!(w.as_str(), "class" | "family") && self.peek_at(2) != &Token::Dot) {
+            self.next();
+            let if_exists = self.eat_kw("if");
+            if if_exists {
+                self.expect_kw("exists")?;
+            }
+            let mut list = vec![self.operator_with_argtypes()?];
+            while self.eat(&Token::Comma) {
+                list.push(self.operator_with_argtypes()?);
+            }
+            let cascade = self.eat_kw("cascade");
+            if !cascade {
+                self.eat_kw("restrict");
+            }
+            return Ok(Statement::DropOperator { list, if_exists, cascade });
+        }
         if let Some(kind) = self.routine_kind() {
             let if_exists = self.eat_kw("if");
             if if_exists {
                 self.expect_kw("exists")?;
             }
-            let mut names = vec![self.function_with_argtypes()?];
+            let mut names = vec![self.function_with_argtypes(kind)?];
             while self.eat(&Token::Comma) {
-                names.push(self.function_with_argtypes()?);
+                names.push(self.function_with_argtypes(kind)?);
             }
             let cascade = self.eat_kw("cascade");
             if !cascade {
@@ -5369,18 +5592,7 @@ impl<'a> Parser<'a> {
                 Ok(Expr::BinaryOp { op, left: Box::new(left), right: Box::new(right), loc: at })
             }
             Infix::Operator => {
-                // OPERATOR(pg_catalog.~): an explicitly qualified operator
-                self.next();
-                self.expect(&Token::LParen)?;
-                if let Token::Word(w) = self.peek().clone() {
-                    if w != "pg_catalog" {
-                        return Err(PgError::new(code::UNDEFINED_TABLE, format!("schema \"{w}\" does not exist")));
-                    }
-                    self.next();
-                    self.expect(&Token::Dot)?;
-                }
-                let Token::Op(op) = self.next() else { return Err(self.syntax_error()) };
-                self.expect(&Token::RParen)?;
+                let op = self.qualified_operator()?;
                 self.binary_rhs(left, op, prec, at)
             }
             Infix::Collate => {
@@ -5592,6 +5804,11 @@ impl<'a> Parser<'a> {
                 return Ok(Expr::UnaryOp { op, expr: Box::new(e), loc: at });
             }
         }
+        if self.is_kw("operator") && self.peek_at(1) == &Token::LParen {
+            let op = self.qualified_operator()?;
+            let e = self.expr_prec(Prec::Other.next())?;
+            return Ok(Expr::UnaryOp { op, expr: Box::new(e), loc: at });
+        }
         // c_expr: only a columnref, a PARAM and a parenthesized expression
         // or subquery take subscripts (opt_indirection)
         let paren = self.peek() == &Token::LParen;
@@ -5744,6 +5961,7 @@ impl<'a> Parser<'a> {
             // typed literal: int4 '42', text 'x', boolean 't' ...
             "int" | "int2" | "int4" | "int8" | "integer" | "smallint" | "bigint" | "text" | "boolean" | "bool"
             | "real" | "float4" | "float8" | "varchar" | "numeric" | "double" | "varbit" | "json" | "jsonb" | "bytea"
+            | "regclass" | "regtype" | "regproc" | "regprocedure" | "regoper" | "regoperator" | "regnamespace" | "regrole"
                 if matches!(self.peek_at(1), Token::String(_))
                     || (w == "double" && self.is_kw_at(1, "precision") && matches!(self.peek_at(2), Token::String(_))) =>
             {

@@ -765,6 +765,7 @@ enum Event {
     Begin(Notices, Begin),
     Rows(Vec<DataRow>),
     Lines(Vec<Vec<u8>>),
+    Flush,
     /// a statement is over; how many rows or lines there were
     Complete(Box<Result<ExecResult, PgError>>, usize),
 }
@@ -778,8 +779,12 @@ fn lost() -> PgError {
     PgError::new("08006", "connection to client lost")
 }
 
-/// The rows wait until there are so many bytes of them
+/// The rows wait until there are so many bytes of them (the first ones of a
+/// result until there are PQ_SEND_BUFFER_SIZE), or the result ends. Nothing
+/// goes out before that: clients may count on hearing nothing from a query
+/// string while one of its statements waits
 const BATCH: usize = 1 << 15;
+const FIRST: usize = 1 << 13;
 /// and so many batches until the client has taken some
 const BATCHES: usize = 4;
 
@@ -859,7 +864,7 @@ impl ToClient {
     fn grown(&mut self, bytes: usize) -> Result<(), PgError> {
         self.count += 1;
         self.bytes += bytes + 1;
-        if self.bytes >= BATCH { self.flush() } else { Ok(()) }
+        if self.bytes >= if self.sent { BATCH } else { FIRST } { self.flush().and_then(|()| self.send(Event::Flush)) } else { Ok(()) }
     }
 }
 
@@ -945,14 +950,13 @@ impl Backend {
                     for r in rows {
                         client.feed(PgWireBackendMessage::DataRow(r)).await?;
                     }
-                    client.flush().await?;
                 }
                 Event::Lines(lines) => {
                     for l in lines {
                         client.feed(PgWireBackendMessage::CopyData(CopyData::new(l.into()))).await?;
                     }
-                    client.flush().await?;
                 }
+                Event::Flush => client.flush().await?,
                 Event::Complete(r, n) => {
                     done.statements += 1;
                     match *r {

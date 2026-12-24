@@ -15,7 +15,7 @@ use crate::ast::Expr;
 use crate::error::{PgError, PgResult, code};
 use crate::names;
 use crate::pgcat::{self, PgType, quote_identifier};
-use crate::types::{DataType, Datum, RowDesc};
+use crate::types::{DataType, Datum, RegName, RowDesc};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -508,7 +508,7 @@ pub fn is_users(t: &DataType) -> bool {
 
 /// May values of the type need settle()?
 pub fn unsettled_type(t: &DataType) -> bool {
-    is_users(t) || matches!(t, DataType::Record) || matches!(t, DataType::Array(e) if unsettled_type(e))
+    is_users(t) || matches!(t, DataType::Record | DataType::Reg(_)) || matches!(t, DataType::Array(e) if unsettled_type(e))
 }
 
 /// Before a value leaves the statement: enum values have their labels only
@@ -516,6 +516,7 @@ pub fn unsettled_type(t: &DataType) -> bool {
 pub fn settle(d: &mut Datum) {
     match d {
         Datum::Enum(..) => *d = Datum::Text(d.to_text().unwrap_or_default()),
+        Datum::Reg(o, RegName::Of(_)) => *d = Datum::Reg(*o, RegName::Shown(d.to_text().unwrap_or_default().into())),
         Datum::Range(r) if r.span.iter().flat_map(bounds).any(unsettled) => {
             let mut v = (**r).clone();
             v.span.iter_mut().for_each(settle_bounds);
@@ -553,7 +554,7 @@ fn settle_bounds((l, u): &mut Bounds) {
 
 fn unsettled(d: &Datum) -> bool {
     match d {
-        Datum::Enum(..) => true,
+        Datum::Enum(..) | Datum::Reg(_, RegName::Of(_)) => true,
         Datum::Array(a) => a.items.iter().any(unsettled),
         Datum::Record(r) => r.typ != 0 || r.vals.iter().any(unsettled),
         Datum::Range(r) => r.span.iter().flat_map(bounds).any(unsettled),

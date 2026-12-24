@@ -1,0 +1,22 @@
+-- regclass and the like inside rows, ranges and arrays
+create type prx as (a regclass, b int); create type orr as range(subtype=regclass);
+create table t1(a int); create table rg(a regclass, b regclass[], c prx, d orr);
+insert into rg select 't1'::regclass, array['t1'::regclass], row('t1'::regclass,1)::prx, orr('t1'::regclass,null);
+select * from rg; alter table t1 rename to t2; select * from rg; copy rg to stdout; 
+select '(t2,3)'::prx, '{"(t2,3)"}'::prx[], '[t2,]'::orr = d from rg;
+select '(nope,3)'::prx; select '[nope,)'::orr;
+select a::regclass from unnest(array['t2','pg_class']) a; select ('(' || x || ',1)')::prx from unnest(array['t2','pg_class']) x;
+prepare q(prx) as select $1; execute q('(t2,5)'); execute q(row('t2',5));
+drop table t2;
+drop table rg; drop type prx, orr;
+create table rg(a regclass, b regclass[]); insert into rg values ('pg_class', array['pg_type'::regclass]);
+select a from rg; select b from rg; select a::text, b::text from rg; select * from (select a,b from rg order by 1) x; select a||'x' from rg; select array[a] from rg; select row(a,b) from rg; select to_json(a), to_json(b) from rg; copy rg to stdout; drop table rg;
+select timestamptz '2056-09-19 01:27:32' + interval '+5.71629 mons -32 millennium 1039571573 hours';
+select timestamp '2000-01-01' + interval '-6713 years -40 days 100 days'; select date '4714-11-24 BC' - interval '1 day' + interval '1 day';
+select oid::regclass, relname from pg_class where oid::regclass::text='pg_class'; select 1259::regclass, 0::regclass, 99999::regclass, 23::regtype::text;
+create table xa(a int); create schema sa; select 'xa'::regclass; set search_path to sa; select 'public.xa'::regclass; select oid::regclass from pg_class where relname='xa'; set search_path to public; select 'xa'::regclass; 
+begin; create table xb(a int); select 'xb'::regclass; alter table xb rename to xc; select 'xc'::regclass, count(*) from pg_class where oid='xc'::regclass; rollback;
+create function rf() returns text language plpgsql as $$ declare r regclass; begin create table inr(a int); r := 'inr'; alter table inr rename to inr2; return r::text || ' ' || format('%s',r); end $$; select rf(); drop table inr2; drop function rf();
+declare c cursor with hold for select 'xa'::regclass; fetch c; 
+drop table xa; drop schema sa;
+select regclass 'pg_class', regoperator '+(int4,int4)', regtype 'int';

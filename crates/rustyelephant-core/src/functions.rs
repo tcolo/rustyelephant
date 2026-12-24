@@ -87,6 +87,8 @@ pub enum Body {
 pub enum Lang {
     Sql,
     PlPgSql,
+    /// a built-in function under another name, or an aggregate
+    Internal,
 }
 
 impl Lang {
@@ -94,6 +96,7 @@ impl Lang {
         match self {
             Lang::Sql => "sql",
             Lang::PlPgSql => "plpgsql",
+            Lang::Internal => "internal",
         }
     }
     /// pg_language.oid
@@ -101,6 +104,7 @@ impl Lang {
         match self {
             Lang::Sql => 14,
             Lang::PlPgSql => 13672,
+            Lang::Internal => 12,
         }
     }
 }
@@ -126,6 +130,8 @@ pub struct Function {
     /// SET name TO value
     pub config: Vec<(String, String)>,
     pub comment: Option<String>,
+    /// of an aggregate
+    pub agg: Option<Arc<crate::aggregatecmds::Agg>>,
     /// the row of the catalog's system view
     pub row: &'static PgProc,
 }
@@ -142,7 +148,11 @@ impl Function {
         self.inputs().map(|p| p.ty.oid).collect()
     }
     pub fn kind(&self) -> &'static str {
-        if self.procedure { "procedure" } else { "function" }
+        match self.agg {
+            Some(_) => "aggregate",
+            None if self.procedure => "procedure",
+            None => "function",
+        }
     }
     /// format_procedure(): name(argument types)
     pub fn signature(&self) -> String {
@@ -200,7 +210,7 @@ fn proc_row(f: &Function, def: &str) -> &'static PgProc {
         retset: f.retset,
         strict: f.strict,
         volatile: f.volatile,
-        kind: if f.procedure { 'p' } else { 'f' },
+        kind: if f.agg.is_some() { 'a' } else if f.procedure { 'p' } else { 'f' },
         variadic: match last {
             Some(p) if p.mode == 'v' => match p.ty.oid {
                 pgcat::ANYARRAYOID => pgcat::ANYELEMENTOID,
@@ -212,8 +222,9 @@ fn proc_row(f: &Function, def: &str) -> &'static PgProc {
         },
         nargdefaults: f.inputs().filter(|p| p.default.is_some()).count() as u16,
         defaults: &[],
-        src: "",
-        lang: 'u',
+        // (a built-in function under another name is run like that one)
+        src: if f.lang == Lang::Internal { Box::leak(f.source().to_string().into_boxed_str()) } else { "" },
+        lang: if f.lang == Lang::Internal && f.agg.is_none() { 'i' } else { 'u' },
         sql_body: None,
     }));
     rows.insert((f.oid, def.to_string()), p);
@@ -235,6 +246,11 @@ fn invalid(m: impl Into<String>) -> PgError {
 
 /// A type name of a signature. `cat`: None when reading a stored
 /// definition, whose tables may not have been read yet
+/// The oid of a type in a command, pseudo-types too
+pub fn type_oid(cat: &Catalog, t: &TypeName) -> PgResult<u32> {
+    Ok(resolve_type(Some(cat), t, &mut vec![])?.oid)
+}
+
 fn resolve_type(cat: Option<&Catalog>, t: &TypeName, notices: &mut Vec<(&'static str, String)>) -> PgResult<FnType> {
     if let Some((rel, col)) = t.name.strip_suffix("%TYPE").and_then(|n| n.rsplit_once('.')) {
         let cat = cat.expect("not stored");
@@ -293,6 +309,7 @@ fn from_statement(cat: Option<&Catalog>, info: &SessionInfo, c: &CreateFunctionS
         rows: 0.0,
         config: vec![],
         comment: c.comment.clone(),
+        agg: None,
         row: &pgcat::data::PROCS[0],
     };
     let mut language = None;
@@ -320,6 +337,7 @@ fn from_statement(cat: Option<&Catalog>, info: &SessionInfo, c: &CreateFunctionS
                 text = Some(s.clone());
             }
             FnOption::Rows(r) => rows = Some(*r),
+            FnOption::Aggregate(a) => f.agg = crate::aggregatecmds::Agg::load(a).map(Arc::new),
             FnOption::Window => return Err(invalid("cannot specify WINDOW for a function in language sql")),
             o => apply_option(&mut f, o, info)?,
         }
@@ -332,7 +350,13 @@ fn from_statement(cat: Option<&Catalog>, info: &SessionInfo, c: &CreateFunctionS
     match language.as_str() {
         "sql" => {}
         "plpgsql" => f.lang = Lang::PlPgSql,
-        "c" | "internal" => return pg_err!(code::FEATURE_NOT_SUPPORTED, "LANGUAGE {language} is not implemented yet"),
+        "internal" => {
+            f.lang = Lang::Internal;
+            if !c.options.iter().any(|o| matches!(o.0, FnOption::Cost(_))) {
+                f.cost = 1.0;
+            }
+        }
+        "c" => return pg_err!(code::FEATURE_NOT_SUPPORTED, "LANGUAGE {language} is not implemented yet"),
         l => {
             let e = PgError::new(code::UNDEFINED_OBJECT, format!("language \"{l}\" does not exist"));
             return Err(if ["plpython3u", "plperl", "plperlu", "pltcl", "pltclu"].contains(&l) { e.with_hint("Use CREATE EXTENSION to load the language into the database.") } else { e });
@@ -434,6 +458,16 @@ fn from_statement(cat: Option<&Catalog>, info: &SessionInfo, c: &CreateFunctionS
             return Err(PgError::new("42P13", "cannot determine result data type").with_detail(d));
         }
     }
+    if f.lang == Lang::Internal {
+        // fmgr_internal_validator()
+        let src = f.source().to_string();
+        if f.agg.is_none() && cat.is_some() && !pgcat::data::PROCS.iter().any(|p| p.lang == 'i' && p.src == src) {
+            return pg_err!(code::UNDEFINED_FUNCTION, "there is no built-in function named \"{src}\"");
+        }
+        let def = definition(&f);
+        f.row = proc_row(&f, &def);
+        return Ok(f);
+    }
     // fmgr_sql_validator(), plpgsql_validator()
     let pseudo = |t: &FnType| t.oid != RECORDOID && !t.polymorphic() && pgcat::type_row(t.oid).is_some_and(|t| t.typtype == 'p');
     let pl = f.lang == Lang::PlPgSql;
@@ -456,7 +490,7 @@ fn from_statement(cat: Option<&Catalog>, info: &SessionInfo, c: &CreateFunctionS
 
 /// check_valid_polymorphic_signature(): why the result type cannot be
 /// derived from the arguments
-fn undetermined_result(ret: u32, args: &[u32]) -> Option<String> {
+pub fn undetermined_result(ret: u32, args: &[u32]) -> Option<String> {
     use pgcat::*;
     let (family, name): (&[u32], &str) = match ret {
         ANYELEMENTOID | ANYARRAYOID | ANYNONARRAYOID | ANYENUMOID => {
@@ -522,7 +556,7 @@ fn apply_option(f: &mut Function, o: &FnOption, info: &SessionInfo) -> PgResult<
         FnOption::Reset(None) => f.config.clear(),
         FnOption::Reset(Some(name)) => f.config.retain(|c| !c.0.eq_ignore_ascii_case(name)),
         FnOption::Support => return pg_err!(code::FEATURE_NOT_SUPPORTED, "SUPPORT functions are not implemented yet"),
-        FnOption::Language(_) | FnOption::As(..) | FnOption::Window => {}
+        FnOption::Language(_) | FnOption::As(..) | FnOption::Window | FnOption::Aggregate(_) => {}
     }
     Ok(())
 }
@@ -579,6 +613,9 @@ fn definition(f: &Function) -> String {
         s.push_str(&format!(" SET {} TO {}", quote_name(n), crate::sequence::quote_literal(v)));
     }
     // rustyelephant extension, in stored definitions
+    if let Some(a) = &f.agg {
+        s.push_str(&format!(" AGGREGATE {}", crate::sequence::quote_literal(&a.save())));
+    }
     if let Some(c) = &f.comment {
         s.push_str(&format!(" COMMENT {}", crate::sequence::quote_literal(c)));
     }
@@ -605,7 +642,7 @@ pub fn load(oid: u32, sql: &str) -> PgResult<Function> {
 /// The functions of a catalog, for the resolution of calls
 pub fn visible_procs(cat: &Catalog) -> Vec<pgcat::UserProc> {
     let mut v = range_constructors(cat);
-    v.extend(cat.functions.values().map(|f| pgcat::UserProc { row: f.row, schema: names::schema_of(&f.name).to_string(), argnames: f.names(), defaults: f.inputs().filter_map(|p| p.default.clone()).collect() }));
+    v.extend(cat.functions.values().map(|f| pgcat::UserProc { row: f.row, schema: names::schema_of(&f.name).to_string(), agg: f.agg.as_ref().map(|a| (a.row(f.oid), a.clone())), argnames: f.names(), defaults: f.inputs().filter_map(|p| p.default.clone()).collect() }));
     v
 }
 
@@ -637,7 +674,7 @@ fn range_constructors(cat: &Catalog) -> Vec<pgcat::UserProc> {
                 sql_body: None,
             }))
         });
-        out.push(pgcat::UserProc { row, schema: names::schema_of(&t.key).to_string(), argnames: None, defaults: vec![] });
+        out.push(pgcat::UserProc { row, schema: names::schema_of(&t.key).to_string(), agg: None, argnames: None, defaults: vec![] });
     };
     for t in cat.types.list() {
         match &t.kind {
@@ -703,7 +740,7 @@ pub fn create(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, c
         None => f.oid = storage.alloc_oid(),
     }
     f.row = proc_row(&f, &definition(&f));
-    let checked = info.settings.get("check_function_bodies").is_none_or(|v| !matches!(v.as_str(), "off" | "false" | "no" | "0"));
+    let checked = f.lang != Lang::Internal && info.settings.get("check_function_bodies").is_none_or(|v| !matches!(v.as_str(), "off" | "false" | "no" | "0"));
     if checked || !matches!(f.body, Body::Text(_)) {
         // the body may call the function itself
         let mut with_self = cat.clone();
@@ -731,11 +768,45 @@ pub fn create(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, c
     Ok(r)
 }
 
+/// ProcedureCreate() for an aggregate
+pub fn define_aggregate(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, mut f: Function, or_replace: bool, shown: &str) -> PgResult<()> {
+    match cat.functions.values().find(|o| o.name == f.name && o.input_types() == f.input_types()) {
+        Some(_) if !or_replace => return pg_err!("42723", "function \"{shown}\" already exists with same argument types"),
+        Some(o) => {
+            if !cat.sec.owns(info.me.role, crate::acl::CLASS_PROC, o.oid) {
+                return Err(crate::acl::not_owner(crate::acl::Kind::Function, shown));
+            }
+            check_replacement(o, &f)?;
+            let kind = |f: &Function| f.agg.as_ref().map(|a| (a.kind, a.direct));
+            if let (Some(old), Some(new)) = (kind(o), kind(&f)) {
+                if old.0 != new.0 {
+                    let what = match old.0 {
+                        'n' => "an ordinary aggregate function",
+                        'o' => "an ordered-set aggregate",
+                        _ => "a hypothetical-set aggregate",
+                    };
+                    return Err(PgError::new(code::WRONG_OBJECT_TYPE, "cannot change routine kind").with_detail(format!("\"{shown}\" is {what}.")));
+                }
+                if old.1 != new.1 {
+                    return Err(invalid("cannot change number of direct arguments of an aggregate function"));
+                }
+            }
+            f.oid = o.oid;
+            f.comment = o.comment.clone();
+            remove(storage, txn, o)?;
+        }
+        None => f.oid = storage.alloc_oid(),
+    }
+    f.row = proc_row(&f, &definition(&f));
+    store(storage, txn, &f)
+}
+
 /// What CREATE OR REPLACE cannot change
 fn check_replacement(o: &Function, f: &Function) -> PgResult<()> {
     let drop = format!("Use DROP {} {} first.", o.kind().to_uppercase(), o.signature());
-    if o.procedure != f.procedure {
-        return Err(PgError::new(code::WRONG_OBJECT_TYPE, "cannot change routine kind").with_detail(format!("\"{}\" is a {}.", o.name, o.kind())));
+    if o.kind() != f.kind() {
+        let kind = if o.agg.is_some() { "an aggregate function" } else if o.procedure { "a procedure" } else { "a function" };
+        return Err(PgError::new(code::WRONG_OBJECT_TYPE, "cannot change routine kind").with_detail(format!("\"{}\" is {kind}.", names::bare(&o.name))));
     }
     if o.ret != f.ret || o.retset != f.retset {
         let what = if o.procedure { "cannot change whether a procedure has output parameters" } else { "cannot change return type of existing function" };
@@ -837,7 +908,7 @@ pub fn lookup<'c>(cat: &'c Catalog, kind: RoutineKind, o: &FunctionRef, missing_
                     .with_hint(format!("Specify the argument list to select the {what} unambiguously.")));
             }
             [] if missing_ok => return Ok(None),
-            [] => return pg_err!(code::UNDEFINED_FUNCTION, "could not find a {what} named \"{}\"", names::dotted(&o.name)),
+            [] => return pg_err!(code::UNDEFINED_FUNCTION, "could not find {} {what} named \"{}\"", if what == "aggregate" { "an" } else { "a" }, names::dotted(&o.name)),
             [f] => *f,
             _ => unreachable!(),
         },
@@ -862,12 +933,23 @@ pub fn lookup<'c>(cat: &'c Catalog, kind: RoutineKind, o: &FunctionRef, missing_
             let list = types.iter().map(FnType::format).collect::<Vec<_>>().join(", ");
             match hit {
                 Some(f) => *f,
-                None if let Some(p) = builtins.iter().find(|p| p.args == inputs) => return Err(required(p)),
+                None if let Some(p) = builtins.iter().find(|p| p.args == inputs) => {
+                    if kind == RoutineKind::Aggregate && p.kind != 'a' {
+                        return pg_err!(code::WRONG_OBJECT_TYPE, "function {}({list}) is not an aggregate", names::dotted(&o.name));
+                    }
+                    return Err(required(p));
+                }
                 None if missing_ok => return Ok(None),
-                None => return pg_err!(code::UNDEFINED_FUNCTION, "{what} {}({list}) does not exist", names::dotted(&o.name)),
+                None => {
+                    let list = if kind == RoutineKind::Aggregate && args.is_empty() { "*".into() } else { list };
+                    return pg_err!(code::UNDEFINED_FUNCTION, "{what} {}({list}) does not exist", names::dotted(&o.name));
+                }
             }
         }
     };
+    if kind == RoutineKind::Aggregate && found.agg.is_none() {
+        return pg_err!(code::WRONG_OBJECT_TYPE, "function {} is not an aggregate", found.long_signature());
+    }
     if (kind == RoutineKind::Function && found.procedure) || (kind == RoutineKind::Procedure && !found.procedure) {
         return pg_err!(code::WRONG_OBJECT_TYPE, "{} is not a {what}", found.long_signature());
     }
@@ -938,7 +1020,8 @@ pub fn drop_dependents(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Sessi
 }
 
 /// DROP FUNCTION, PROCEDURE and ROUTINE
-pub fn drop(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, kind: RoutineKind, list: &[FunctionRef], if_exists: bool, cascade: bool) -> PgResult<ExecResult> {
+#[allow(clippy::too_many_arguments)]
+pub fn drop(db: &crate::engine::Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, kind: RoutineKind, list: &[FunctionRef], if_exists: bool, cascade: bool, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
     let mut r = ExecResult::command(format!("DROP {}", kind.name().to_uppercase()));
     let mut found: Vec<&Arc<Function>> = Vec::new();
     for n in list {
@@ -947,6 +1030,10 @@ pub fn drop(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, kin
             continue;
         }
         match lookup(cat, kind, n, if_exists)? {
+            Some(f) if f.agg.is_some() && kind != RoutineKind::Aggregate => {
+                // RemoveObjects()
+                return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is an aggregate function", names::dotted(&n.name))).with_hint("Use DROP AGGREGATE to drop aggregate functions."));
+            }
             Some(f) => found.push(f),
             None => {
                 let args = match &n.args {
@@ -960,7 +1047,14 @@ pub fn drop(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, kin
             }
         }
     }
-    drop_found(storage, txn, cat, info, kind, found, cascade, r)
+    // where operators are among what depends on them
+    let mut roots: Vec<_> = found.iter().map(|f| crate::schema::Object::Function(f.oid)).collect();
+    roots.dedup();
+    if crate::schema::reaches_operators(cat, info, &roots) {
+        crate::schema::drop_objects(db, txn, cat, info, &roots, cascade, ri, &mut r.notices)?;
+        return Ok(r);
+    }
+    drop_found(&db.storage, txn, cat, info, kind, found, cascade, r)
 }
 
 /// DROP SCHEMA ... CASCADE: its functions
@@ -1136,6 +1230,8 @@ fn calls(cat: &Catalog, info: &SessionInfo, bind: impl FnOnce(&mut Binder) -> Pg
     let mut b = Binder::new(cat, info, &[]);
     // what cannot be analyzed any more depends on nothing
     let _ = bind(&mut b);
+    // (what a user's operator calls: the operator depends on it)
+    b.called.retain(|f| !b.called_by_operator.contains(f));
     b.called
 }
 
@@ -1150,21 +1246,21 @@ pub fn view_keys(cat: &Catalog, info: &SessionInfo, v: &crate::catalog::View) ->
 }
 
 pub fn view_calls(cat: &Catalog, info: &SessionInfo, v: &crate::catalog::View) -> BTreeSet<u32> {
-    if cat.functions.is_empty() {
+    if cat.functions.is_empty() && cat.operators.is_empty() {
         return BTreeSet::new();
     }
     calls(cat, info, |b| b.bind_select(&v.query).map(|_| ()))
 }
 
 pub fn default_calls(cat: &Catalog, info: &SessionInfo, d: &Expr, ty: &DataType) -> BTreeSet<u32> {
-    if cat.functions.is_empty() {
+    if cat.functions.is_empty() && cat.operators.is_empty() {
         return BTreeSet::new();
     }
     calls(cat, info, |b| b.bind_argument_default(d, ty.oid()).map(|_| ()))
 }
 
 pub fn check_calls(cat: &Catalog, info: &SessionInfo, t: &crate::catalog::Table, e: &Expr) -> BTreeSet<u32> {
-    if cat.functions.is_empty() {
+    if cat.functions.is_empty() && cat.operators.is_empty() {
         return BTreeSet::new();
     }
     calls(cat, info, |b| {
@@ -1837,6 +1933,14 @@ fn arguments(cat: &Catalog, sess: &SessionInfo, f: &Function, table: bool, defau
         };
         out.push(format!("{mode}{name}{}{default}", p.ty.format()));
     }
+    // the direct arguments of an ordered-set aggregate come first; a
+    // variadic one is shown twice
+    if let Some(a) = f.agg.as_ref().filter(|a| a.kind != 'n') {
+        let direct = (a.direct as usize).min(out.len());
+        let ordered = if direct == out.len() { out[direct.saturating_sub(1)..].to_vec() } else { out.split_off(direct) };
+        let n = out.len() + ordered.len();
+        return (format!("{}{}ORDER BY {}", out.join(", "), if out.is_empty() { "" } else { " " }, ordered.join(", ")), n);
+    }
     (out.join(", "), out.len())
 }
 
@@ -1890,6 +1994,9 @@ pub fn describe(cat: &Catalog, sess: &SessionInfo, what: &str, oid: u32, n: i64)
             Some(p) => builtin(p, what),
         };
     };
+    if f.agg.is_some() && what == "pg_get_functiondef" {
+        return pg_err!(code::WRONG_OBJECT_TYPE, "\"{}\" is an aggregate function", names::bare(&f.name));
+    }
     Ok(Some(match what {
         "pg_get_function_arguments" => arguments(cat, sess, f, false, true).0,
         "pg_get_function_identity_arguments" => arguments(cat, sess, f, false, false).0,
@@ -1924,7 +2031,7 @@ pub fn describe(cat: &Catalog, sess: &SessionInfo, what: &str, oid: u32, n: i64)
             o.push_str(if f.strict { " STRICT" } else { "" });
             o.push_str(if f.secdef { " SECURITY DEFINER" } else { "" });
             o.push_str(if f.leakproof { " LEAKPROOF" } else { "" });
-            if f.cost != 100.0 {
+            if f.cost != if f.lang == Lang::Internal { 1.0 } else { 100.0 } {
                 o.push_str(&format!(" COST {}", f.cost));
             }
             if f.rows > 0.0 && f.rows != 1000.0 {
@@ -1992,14 +2099,14 @@ pub fn regproc_name(cat: &Catalog, oid: u32) -> Option<String> {
 }
 
 /// regprocin() and regprocedurein()
-pub fn regproc_in(cat: &Catalog, sess: &SessionInfo, s: &str, with_args: bool) -> PgResult<u32> {
+pub fn regproc_in(cat: &Catalog, s: &str, with_args: bool) -> PgResult<u32> {
     let (name, args) = match s.split_once('(') {
         Some((n, a)) if with_args => (n, a.trim_end().strip_suffix(')').ok_or_else(|| PgError::new(code::INVALID_TEXT_REPRESENTATION, "expected a right parenthesis"))?),
         None if with_args => return pg_err!(code::INVALID_TEXT_REPRESENTATION, "expected a left parenthesis"),
         _ => (s, ""),
     };
     let name = names::from_text(name)?;
-    let path = names::enter(cat, sess);
+    let path = names::path();
     let schema = names::explicit(&name);
     // along the path, a function hides others with its arguments
     let place = |p: &PgProc| {
