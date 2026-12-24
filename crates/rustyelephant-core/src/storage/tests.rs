@@ -474,3 +474,77 @@ fn hidden_changes_are_written_but_not_seen() {
     assert_eq!(rows(&t), vec![row(0, "new"), row(2, "old"), row(9, "new")]);
     assert_eq!(s.hidden_change(&t, 700, &k(0)).unwrap(), None);
 }
+
+/// The entries of a GiST index are found by the unions of its pages, also
+/// after splits, eviction, a crash and deletions
+#[test]
+fn gist_search_finds_what_matches() {
+    use crate::adt::rangetypes::{Bound, RangeOp, range};
+    use crate::gist::{Search, Strategy, matches};
+    let dir = tmpdir("gist");
+    let small = || Options { max_pages: 12, ..Options::default() };
+    let mut s = Storage::open(Some(&dir), small()).unwrap();
+    setup(&s, 701);
+    let mut seed = 7u64;
+    let mut next = |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) % n) as i32
+    };
+    let bound = |v: Option<i32>, inc: bool| Bound { val: v.map(Datum::Int4), inc: inc && v.is_some() };
+    let mut value = |far: i32| match next(40) {
+        0 => Datum::Null,
+        1 => range(3904, None),
+        2 => range(3904, Some((bound(None, false), bound(Some(next(20000)), false)))),
+        3 => range(3904, Some((bound(Some(next(20000)), true), bound(None, false)))),
+        _ => {
+            let a = next(20000);
+            range(3904, Some((bound(Some(a), true), bound(Some(a + 1 + next(far as u64)), false))))
+        }
+    };
+    let ops = [RangeOp::Overlaps, RangeOp::Contains, RangeOp::ContainedBy, RangeOp::Before, RangeOp::After, RangeOp::Overleft, RangeOp::Overright, RangeOp::Adjacent];
+    let mut all: Vec<Vec<Datum>> = Vec::new();
+    for round in 0..6 {
+        let w = s.begin();
+        for i in 0..1500 {
+            let key = vec![value(if i % 50 == 0 { 5000 } else { 20 }), Datum::Int4(round * 10000 + i)];
+            s.write(&w, 701, key.clone(), WriteMode::Insert, Some(vec![])).unwrap();
+            all.push(key);
+        }
+        for _ in 0..200 {
+            let gone = all.swap_remove((round as usize * 7919 + all.len() / 3) % all.len());
+            s.write(&w, 701, gone, WriteMode::Delete, None).unwrap();
+        }
+        s.commit(w).unwrap();
+        // what is rolled back is not found
+        let w = s.begin();
+        s.write(&w, 701, vec![range(3904, None), Datum::Int4(-1)], WriteMode::Insert, Some(vec![])).unwrap();
+        s.abort(w).unwrap();
+        if round % 2 == 0 {
+            s.checkpoint().unwrap();
+        }
+        if round == 3 {
+            drop(s);
+            s = Storage::open(Some(&dir), small()).unwrap();
+        }
+        let r = s.begin();
+        for n in 0..60 {
+            let strategy = if n % 9 == 8 { Strategy::Equal } else { Strategy::Op(ops[n % 9]) };
+            let wanted = if n == 17 { Strategy::Null } else { strategy };
+            let v = loop {
+                let v = value(300);
+                if !v.is_null() {
+                    break v;
+                }
+            };
+            let search = vec![Search { column: 0, strategy: wanted, value: v }];
+            let mut want: Vec<i32> = all.iter().filter(|k| matches(k, &search)).map(|k| k[1].as_i64().unwrap() as i32).collect();
+            let range = KeyRange { search, ..Default::default() };
+            let mut got: Vec<i32> = s.scan_range(&r, 701, &range).unwrap().iter().map(|(k, _)| k[1].as_i64().unwrap() as i32).collect();
+            want.sort();
+            got.sort();
+            assert_eq!(got, want, "round {round}, {:?}", range.search);
+        }
+        s.commit(r).unwrap();
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}

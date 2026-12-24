@@ -601,6 +601,7 @@ pub fn create_class(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionI
 pub fn alter_family(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, name: &str, am: &str, dropping: bool, items: &[OpItem]) -> PgResult<ExecResult> {
     let storage = &db.storage;
     let m = method(am)?;
+    crate::resolve::usage(cat, info, name)?;
     let family = family_of(cat, m, name)?.oid;
     superuser(cat, info, "alter an operator family")?;
     let done = ExecResult::command("ALTER OPERATOR FAMILY");
@@ -674,6 +675,7 @@ fn change(storage: &Storage, txn: &Txn, cat: &Catalog, class: bool, oid: u32, ke
 }
 
 pub fn alter(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, class: bool, name: &str, am: &str, action: &AlterOpObject) -> PgResult<ExecResult> {
+    crate::resolve::usage(cat, info, name)?;
     let (oid, key) = object(cat, class, name, am)?;
     let (what, id, kind) = if class { ("class", CLASS_OPCLASS, Kind::OpClass) } else { ("family", CLASS_OPFAMILY, Kind::OpFamily) };
     let me = info.me.role;
@@ -720,6 +722,7 @@ pub fn alter(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, cl
 }
 
 pub fn comment(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, class: bool, name: &str, am: &str, text: Option<String>) -> PgResult<ExecResult> {
+    crate::resolve::usage(cat, info, name)?;
     let (oid, key) = object(cat, class, name, am)?;
     if !cat.sec.owns(info.me.role, if class { CLASS_OPCLASS } else { CLASS_OPFAMILY }, oid) {
         return Err(not_owner(if class { Kind::OpClass } else { Kind::OpFamily }, names::bare(&key)));
