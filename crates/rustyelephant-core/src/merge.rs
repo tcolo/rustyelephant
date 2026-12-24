@@ -16,7 +16,7 @@ use crate::exec::{ExecCtx, eval, exec_query};
 use crate::optimizer::{self, Settings};
 use crate::pg_err;
 use crate::plan::{BExpr, JoinType, OutputColumn, Plan, Query};
-use crate::rewrite::{Command, InsertItem, Target, TargetRel, resolve, substitute};
+use crate::rewrite::{Access, Command, InsertItem, Target, TargetRel, resolve};
 use crate::ri::Event;
 use crate::trigger::{Firing, Op};
 use crate::storage::{Storage, Txn};
@@ -150,7 +150,7 @@ fn insert_action(b: &mut Binder, rel: &TargetRel, i: &InsertStmt) -> PgResult<Bo
 enum Act<'c> {
     Insert(Target<'c>, Vec<InsertItem>, Vec<Option<BExpr>>),
     Update(Target<'c>, Vec<(usize, SetTo)>),
-    Delete,
+    Delete(Target<'c>),
     Nothing,
 }
 
@@ -169,8 +169,16 @@ pub(crate) struct Planned<'c> {
 }
 
 /// The rewriter's part, and transform_MERGE_to_join()
-pub(crate) fn plan<'c>(cat: &'c Catalog, info: &SessionInfo, m: &MergeStmt, a: Analyzed<'c>, ps: &Settings) -> PgResult<Planned<'c>> {
+pub(crate) fn plan<'c>(b: &mut Binder, cat: &'c Catalog, info: &SessionInfo, m: &MergeStmt, a: Analyzed<'c>, ps: &Settings) -> PgResult<Planned<'c>> {
     let Analyzed { rel, source, width, on, returning, when } = a;
+    // the policies of the table
+    let secured = |b: &mut Binder, mut t: Target<'c>, access: Access| -> PgResult<Target<'c>> {
+        if t.secured(cat, info)? {
+            let mode = b.target_mode(t.table.oid);
+            t.secure(b, mode, access)?;
+        }
+        Ok(t)
+    };
     let mut acts = Vec::new();
     for ((cond, act), w) in when.into_iter().zip(&m.when) {
         let act = match (act, &w.action) {
@@ -180,6 +188,7 @@ pub(crate) fn plan<'c>(cat: &'c Catalog, info: &SessionInfo, m: &MergeStmt, a: A
                 let given = if matches!(i.source, InsertSource::Values(_)) { &InsertSource::Values(vec![given]) } else { &i.source };
                 let mut items = engine::insert_items(&targets, given, targets.len());
                 let target = resolve(cat, info, rel, Command::Insert, &mut items).map_err(view_error)?;
+                let target = secured(b, target, Access::MergeInsert { returning: !m.returning.is_empty() })?;
                 engine::check_overriding(target.table, &mut items, i.overriding)?;
                 Act::Insert(target, items, vals)
             }
@@ -187,19 +196,21 @@ pub(crate) fn plan<'c>(cat: &'c Catalog, info: &SessionInfo, m: &MergeStmt, a: A
                 let mut items = engine::update_items(&rel, u)?;
                 let set: Vec<usize> = items.iter().map(|x| x.column).collect();
                 let target = resolve(cat, info, rel, Command::Update, &mut items).map_err(view_error)?;
+                let target = secured(b, target, Access::MergeUpdate)?;
                 let sets: Vec<(usize, SetTo)> = sets.into_iter().map(|(ci, to)| (items[set.iter().position(|&x| x == ci).expect("listed above")].column, to)).collect();
                 check_identity(target.table, &sets)?;
                 Act::Update(target, sets)
             }
             (Bound::Delete, _) => {
-                resolve(cat, info, rel, Command::Delete, &mut vec![]).map_err(view_error)?;
-                Act::Delete
+                let target = resolve(cat, info, rel, Command::Delete, &mut vec![]).map_err(view_error)?;
+                Act::Delete(secured(b, target, Access::MergeDelete)?)
             }
             _ => Act::Nothing,
         };
         acts.push((w.kind, cond, act));
     }
-    let mut target = resolve(cat, info, rel, Command::Delete, &mut vec![]).map_err(view_error)?;
+    let target = resolve(cat, info, rel, Command::Delete, &mut vec![]).map_err(view_error)?;
+    let mut target = secured(b, target, Access::Merge)?;
     target.with_family(cat, info, m.only)?;
     if target.instead || acts.iter().any(|a| matches!(&a.2, Act::Insert(t, ..) | Act::Update(t, _) if t.instead)) {
         return pg_err!(code::FEATURE_NOT_SUPPORTED, "MERGE into a view with INSTEAD OF triggers is not implemented yet");
@@ -224,40 +235,17 @@ pub(crate) fn plan<'c>(cat: &'c Catalog, info: &SessionInfo, m: &MergeStmt, a: A
     };
     let optimize = |plan: Plan| optimizer::optimize_query(Query { plan, columns: vec![] }, cat, ps);
     let target_width = target.table.columns.len() + key;
-    // the target's rows are looked up in an index if there is one, unless
-    // all of them are needed
-    let by_index = (!marked && ps.index_scans).then(|| {
-        let swap: Vec<BExpr> = (0..target_width).map(|i| BExpr::Column(width + i)).chain((0..width).map(BExpr::Column)).collect();
-        let on = match &quals {
-            Some(q) => BExpr::And(Box::new(row(on.clone())), Box::new(q.clone())),
-            None => row(on.clone()),
-        };
-        let input = Plan::NestLoop {
-            join: if join == JoinType::Right { JoinType::Left } else { join },
-            left: Box::new(source.clone()),
-            right: Box::new(scan.clone()),
-            qual: Some(substitute(&on, &swap)),
-            left_width: width,
-            right_width: target_width,
-        };
-        optimize(Plan::Project { input: Box::new(input), exprs: swap })
-    });
-    let query = match by_index {
-        Some(q) if matches!(&q.plan, Plan::Project { input, .. } if matches!(**input, Plan::IndexNestLoop { .. })) => q,
-        _ => {
-            let left = match quals {
-                Some(qual) => Plan::Filter { input: Box::new(scan), qual },
-                None => scan,
-            };
-            let right = if marked {
-                let exprs = (0..width).map(BExpr::Column).chain([BExpr::Const(Datum::Bool(true))]).collect();
-                Plan::Project { input: Box::new(source), exprs }
-            } else {
-                source
-            };
-            optimize(Plan::NestLoop { join, left: Box::new(left), right: Box::new(right), qual: Some(row(on)), left_width: target_width, right_width: width + marked as usize })
-        }
+    let left = match quals {
+        Some(qual) => Plan::Filter { input: Box::new(scan), qual },
+        None => scan,
     };
+    let right = if marked {
+        let exprs = (0..width).map(BExpr::Column).chain([BExpr::Const(Datum::Bool(true))]).collect();
+        Plan::Project { input: Box::new(source), exprs }
+    } else {
+        source
+    };
+    let query = optimize(Plan::NestLoop { join, left: Box::new(left), right: Box::new(right), qual: Some(row(on)), left_width: target_width, right_width: width + marked as usize, method: Default::default() });
     let when = acts
         .into_iter()
         .map(|(kind, cond, act)| {
@@ -299,11 +287,15 @@ pub(crate) fn merge(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionI
     if matches!(a.rel, TargetRel::View(_)) && m.when.iter().all(|w| w.action == MergeAction::Nothing) {
         return Ok(ExecResult { columns: a.columns(), ..ExecResult::command("MERGE 0") });
     }
-    let p = plan(cat, info, m, a, ps)?;
+    let p = plan(&mut b, cat, info, m, a, ps)?;
+    if p.target.secured(cat, info)? {
+        // (what the policies read)
+        b.check_rights()?;
+    }
     let t = p.target.table;
     let mut updated: Vec<usize> = vec![];
     let has = |f: &dyn Fn(&Act) -> bool| p.when.iter().any(|w| f(&w.2));
-    let (ins, upd, del) = (has(&|a| matches!(a, Act::Insert(..))), has(&|a| matches!(a, Act::Update(..))), has(&|a| matches!(a, Act::Delete)));
+    let (ins, upd, del) = (has(&|a| matches!(a, Act::Insert(..))), has(&|a| matches!(a, Act::Update(..))), has(&|a| matches!(a, Act::Delete(_))));
     for (_, _, a) in &p.when {
         if let Act::Update(_, sets) = a {
             updated.extend(sets.iter().map(|s| s.0));
@@ -341,7 +333,7 @@ pub(crate) fn merge(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionI
             };
             let mut act = None;
             for (k, cond, a) in &p.when {
-                if *k == kind && cond.as_ref().map_or(Ok(true), |c| Ok::<_, PgError>(eval(c, &row, &ctx, None)? == Datum::Bool(true)))? {
+                if *k == kind && cond.as_ref().map_or(Ok(true), |c| crate::exec::holds(c, &row, &ctx, None))? {
                     act = Some(a);
                     break;
                 }
@@ -356,7 +348,8 @@ pub(crate) fn merge(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionI
             };
             let returned = match act {
                 None | Some(Act::Nothing) => continue,
-                Some(Act::Delete) => {
+                Some(Act::Delete(target)) => {
+                    target.check_guards(&row[..n].to_vec(), &ctx)?;
                     once(&mut todo)?;
                     let old = row[..n].to_vec();
                     if before(Op::Delete, Some(&old), None)?.is_none() {
@@ -367,6 +360,7 @@ pub(crate) fn merge(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionI
                 }
                 Some(Act::Update(target, sets)) => {
                     let old = row[..n].to_vec();
+                    target.check_guards(&old, &ctx)?;
                     let mut new = old.clone();
                     for (ci, to) in sets {
                         new[*ci] = match to {
@@ -381,7 +375,7 @@ pub(crate) fn merge(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionI
                             None => continue,
                         }
                     }
-                    checks.complete(t, &mut new, &ctx)?;
+                    target.complete(&target.policies, &checks, t, &mut new, &|r| r.clone(), &ctx)?;
                     target.check_new_row(&new, &ctx)?;
                     if fire.is_none() {
                         once(&mut todo)?;
@@ -393,7 +387,7 @@ pub(crate) fn merge(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionI
                     let vals = vals.iter().map(|v| v.as_ref().map(|e| eval(e, &row, &ctx, None)).transpose()).collect::<PgResult<Vec<_>>>()?;
                     let new = engine::fill_row(cat, info, t, items, vals, &ctx)?;
                     let Some(mut new) = before(Op::Insert, None, Some(&new))? else { continue };
-                    checks.complete(t, &mut new, &ctx)?;
+                    target.complete(&target.policies, &checks, t, &mut new, &|r| r.clone(), &ctx)?;
                     target.check_new_row(&new, &ctx)?;
                     todo.inserts.push(new.clone());
                     (Do::Insert, new.clone(), None, Some(new), "INSERT")
@@ -470,21 +464,22 @@ fn merge_family(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
         };
         let mut act = None;
         for (k, cond, a) in &p.when {
-            if *k == kind && cond.as_ref().map_or(Ok(true), |c| Ok::<_, PgError>(eval(c, &row, &ctx, None)? == Datum::Bool(true)))? {
+            if *k == kind && cond.as_ref().map_or(Ok(true), |c| crate::exec::holds(c, &row, &ctx, None))? {
                 act = Some(a);
                 break;
             }
         }
         let source = &row[n + p.key..n + p.key + p.width];
         let seen = row[..n].to_vec();
-        if let (Some(at), Some(Act::Delete | Act::Update(..))) = (&place, act)
+        if let (Some(at), Some(Act::Delete(_) | Act::Update(..))) = (&place, act)
             && (storage.hidden_change(txn, at.oid, &at.key)?.is_some() || !changed.insert((at.oid, KeyVec(at.key.clone()))))
         {
             return Err(PgError::new("21000", "MERGE command cannot affect row a second time").with_hint("Ensure that not more than one source row matches any one target row."));
         }
         let (oid, shown, old, new, action) = match act {
             None | Some(Act::Nothing) => continue,
-            Some(Act::Delete) => {
+            Some(Act::Delete(target)) => {
+                target.check_guards(&seen, &ctx)?;
                 let at = place.expect("matched");
                 let leaf = fam.leaf(at.oid)?;
                 let old = fam.stored(&leaf, &at.key, &seen)?;
@@ -497,6 +492,7 @@ fn merge_family(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
                 (at.oid, seen.clone(), Some(seen), None, "DELETE")
             }
             Some(Act::Update(target, sets)) => {
+                target.check_guards(&seen, &ctx)?;
                 let at = place.expect("matched");
                 let leaf = fam.leaf(at.oid)?;
                 let old = fam.stored(&leaf, &at.key, &seen)?;
@@ -507,7 +503,7 @@ fn merge_family(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
                         SetTo::Default => eval_default(ctx.rows, cat, t, *ci, info)?,
                     };
                 }
-                let c = fam.before_update(leaf, at.key, old, new, Some(target), &ctx)?;
+                let c = fam.before_update(leaf, at.key, old, new, target, &ctx)?;
                 let Some((oid, _, new)) = c.as_root() else { continue };
                 updates.push(c);
                 (oid, new.clone(), Some(seen), Some(new), "UPDATE")
@@ -516,7 +512,7 @@ fn merge_family(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
                 let vals = vals.iter().map(|v| v.as_ref().map(|e| eval(e, &row, &ctx, None)).transpose()).collect::<PgResult<Vec<_>>>()?;
                 let new = engine::fill_row(cat, info, t, items, vals, &ctx)?;
                 let (leaf, new) = if t.partitioned() { fam.route(&new, &ctx)? } else { (fam.leaf(t.oid)?, new) };
-                let Some(new) = fam.before_insert(&leaf, new, Some(target), &ctx)? else { continue };
+                let Some(new) = fam.before_insert(&leaf, new, target, true, &ctx)? else { continue };
                 let shown = leaf.to_root(&new);
                 let oid = leaf.t.oid;
                 inserts.push((leaf, new));

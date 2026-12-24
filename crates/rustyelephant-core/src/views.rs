@@ -44,8 +44,10 @@ fn view_sql(v: &View) -> String {
     if !comments.is_empty() {
         s.push_str(&format!(" COMMENTS ({})", comments.join(", ")));
     }
-    if let Some(k) = &v.invoker {
-        s.push_str(&format!(" WITH (security_invoker = {})", crate::sequence::quote_literal(k)));
+    let options = [("security_invoker", &v.invoker), ("security_barrier", &v.barrier)];
+    let options: Vec<String> = options.iter().filter_map(|(n, o)| o.as_ref().map(|k| format!("{n} = {}", crate::sequence::quote_literal(k)))).collect();
+    if !options.is_empty() {
+        s.push_str(&format!(" WITH ({})", options.join(", ")));
     }
     s.push_str(&format!(" AS {}", v.query_sql));
     if let Some(k) = &v.check_option {
@@ -59,7 +61,7 @@ fn view_sql(v: &View) -> String {
 pub(crate) fn store(storage: &Storage, txn: &Txn, v: &View) -> PgResult<()> {
     let sql = view_sql(v);
     let back = load(&v.name, v.oid, &sql).map_err(|e| PgError::new(code::FEATURE_NOT_SUPPORTED, format!("the definition of view \"{}\" cannot be stored: {}", v.name, e.message)))?;
-    if back.columns != v.columns || back.query_sql != v.query_sql || back.check_option != v.check_option || back.invoker != v.invoker || back.defaults.len() != v.defaults.len() {
+    if back.columns != v.columns || back.query_sql != v.query_sql || back.check_option != v.check_option || back.invoker != v.invoker || back.barrier != v.barrier || back.defaults.len() != v.defaults.len() {
         return pg_err!(code::FEATURE_NOT_SUPPORTED, "the definition of view \"{}\" cannot be stored", v.name);
     }
     crate::engine::catalog_insert(storage, txn, &v.name, v.oid, &sql, "view")
@@ -84,7 +86,7 @@ pub fn load(name: &str, oid: u32, sql: &str) -> PgResult<View> {
         };
         columns.push((n.clone(), ty));
     }
-    Ok(View { name: name.to_string(), oid, columns, query: c.query, query_sql: c.query_sql, check_option: c.check_option, invoker: c.invoker, defaults: c.defaults.into_iter().collect(), target: None, comments: c.comments.into_iter().collect() })
+    Ok(View { name: name.to_string(), oid, columns, query: c.query, query_sql: c.query_sql, check_option: c.check_option, invoker: c.invoker, barrier: c.barrier, defaults: c.defaults.into_iter().collect(), target: None, comments: c.comments.into_iter().collect() })
 }
 
 /// Definitions used to end in COMMENTS (...), which does not parse where
@@ -420,7 +422,7 @@ pub fn create_view(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionIn
     let oid = existing.map(|v| v.oid).unwrap_or_else(|| storage.alloc_oid());
     let comments = existing.map(|v| v.comments.clone()).unwrap_or_default();
     let defaults = existing.map(|v| v.defaults.clone()).unwrap_or_default();
-    let v = View { name: c.name.clone(), oid, columns, query: c.query.clone(), query_sql: c.query_sql.clone(), check_option: c.check_option.clone(), invoker: c.invoker.clone(), defaults, target: None, comments };
+    let v = View { name: c.name.clone(), oid, columns, query: c.query.clone(), query_sql: c.query_sql.clone(), check_option: c.check_option.clone(), invoker: c.invoker.clone(), barrier: c.barrier.clone(), defaults, target: None, comments };
     check_check_option(cat, info, &v)?;
     if existing.is_some() {
         storage.mark_ddl(txn, oid)?;
@@ -489,6 +491,8 @@ pub fn drop_views(storage: &Storage, txn: &Txn, cat: &Catalog, names: &[String],
     if !extra.is_empty() {
         notices.push(("NOTICE", crate::engine::cascade_notice(&extra.iter().map(|v| format!("view {}", crate::names::shown(v))).collect::<Vec<_>>())));
     }
+    let gone: Vec<String> = found.iter().chain(&extra).cloned().collect();
+    crate::engine::drop_policies(storage, txn, cat, "view", &gone, cascade, &mut notices)?;
     for n in found.iter().chain(&extra) {
         storage.mark_ddl(txn, cat.views[n].oid)?;
         drop_row(storage, txn, cat, n)?;
@@ -562,7 +566,11 @@ pub fn alter_view(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInf
             }
             A::SetViewOptions { options } => {
                 for (n, o) in options {
-                    *(if n == "check_option" { &mut nv.check_option } else { &mut nv.invoker }) = o.clone();
+                    *(match n.as_str() {
+                        "check_option" => &mut nv.check_option,
+                        "security_barrier" => &mut nv.barrier,
+                        _ => &mut nv.invoker,
+                    }) = o.clone();
                 }
                 check_check_option(cat, info, &nv)?;
             }

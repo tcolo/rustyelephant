@@ -60,7 +60,7 @@ fn bind_all(cat: &Catalog, info: &SessionInfo, t: &Table, kind: char) -> PgResul
 }
 
 /// tableoid, for a row that is known to be in the table
-fn in_table(e: &BExpr, oid: u32) -> BExpr {
+pub fn in_table(e: &BExpr, oid: u32) -> BExpr {
     e.transform(&mut |x| matches!(x, BExpr::TableOid).then_some(BExpr::Const(Datum::Oid(oid))))
 }
 
@@ -410,7 +410,7 @@ fn walk(p: Plan) -> (Plan, Map) {
         }
         p @ (Plan::NestLoop { .. } | Plan::Lateral { .. }) => {
             let (join, left, right, qual, left_width, right_width, base) = match p {
-                Plan::NestLoop { join, left, right, qual, left_width, right_width } => (join, left, right, qual, left_width, right_width, None),
+                Plan::NestLoop { join, left, right, qual, left_width, right_width, .. } => (join, left, right, qual, left_width, right_width, None),
                 Plan::Lateral { join, left, right, qual, base, left_width, right_width } => (join, left, right, qual, left_width, right_width, Some(base)),
                 _ => unreachable!(),
             };
@@ -450,7 +450,7 @@ fn walk(p: Plan) -> (Plan, Map) {
             let qual = qual.map(|q| on(&m, q));
             let (left, right) = (Box::new(left), Box::new(right));
             match base {
-                None => (Plan::NestLoop { join, left, right, qual, left_width, right_width }, m),
+                None => (Plan::NestLoop { join, left, right, qual, left_width, right_width, method: Default::default() }, m),
                 Some(base) => (Plan::Lateral { join, left, right, qual, base, left_width, right_width }, m),
             }
         }

@@ -389,6 +389,9 @@ static RELS: &[RelDef] = &[
     rel!(PC, "pg_depend", 2608, 'r', "classid oid, objid oid, objsubid integer, refclassid oid, refobjid oid, refobjsubid integer, deptype \"char\""),
     rel!(PC, "pg_foreign_table", 3118, 'r', "ftrelid oid, ftserver oid, ftoptions text[]"),
     rel!(PC, "pg_event_trigger", 3466, 'r', "oid oid, evtname name, evtevent name, evtowner oid, evtfoid oid, evtenabled \"char\", evttags text[]"),
+    rel!(PC, "pg_statistic", 2619, 'r', "starelid oid, staattnum smallint, stainherit boolean, stanullfrac real, stawidth integer, stadistinct real, stakind1 smallint, stakind2 smallint, stakind3 smallint, stakind4 smallint, stakind5 smallint, staop1 oid, staop2 oid, staop3 oid, staop4 oid, staop5 oid, stacoll1 oid, stacoll2 oid, stacoll3 oid, stacoll4 oid, stacoll5 oid, stanumbers1 real[], stanumbers2 real[], stanumbers3 real[], stanumbers4 real[], stanumbers5 real[], stavalues1 text, stavalues2 text, stavalues3 text, stavalues4 text, stavalues5 text"),
+    rel!(PC, "pg_stats", 12053, 'v', "schemaname name, tablename name, tableid oid, attname name, attnum smallint, inherited boolean, null_frac real, avg_width integer, n_distinct real, most_common_vals text, most_common_freqs real[], histogram_bounds text, correlation real, most_common_elems text, most_common_elem_freqs real[], elem_count_histogram real[], range_length_histogram text, range_empty_frac real, range_bounds_histogram text"),
+    rel!(PC, "pg_policies", 12018, 'v', "schemaname name, tablename name, policyname name, permissive text, roles name[], cmd text, qual text, with_check text"),
     rel!(PC, "pg_tables", 12033, 'v', "schemaname name, tablename name, tableowner name, tablespace name, hasindexes boolean, hasrules boolean, hastriggers boolean, rowsecurity boolean"),
     rel!(PC, "pg_indexes", 12043, 'v', "schemaname name, tablename name, indexname name, tablespace name, indexdef text"),
     rel!(PC, "pg_locks", 12073, 'v', "locktype text, database oid, relation oid, page integer, tuple smallint, virtualxid text, transactionid oid, classid oid, objid oid, objsubid smallint, virtualtransaction text, pid integer, mode text, granted boolean, fastpath boolean, waitstart timestamp with time zone"),
@@ -1109,6 +1112,34 @@ fn strip_outer_parens(s: &str) -> &str {
 // Relation contents
 // ----------------------------------------------------------------------
 
+/// The columns with statistics
+fn all_stats(cat: &Catalog) -> impl Iterator<Item = (&Table, usize, &crate::statistics::ColumnStats)> {
+    cat.stats.iter().filter_map(|(oid, s)| Some((cat.table_by_oid(*oid)?, s))).flat_map(|(t, s)| {
+        let there = move |c: &crate::statistics::ColumnStats| t.column_index(&c.name).filter(|&i| t.columns[i].ty.oid() == c.typ);
+        s.columns().iter().filter_map(move |c| Some((t, there(c)?, c)))
+    })
+}
+
+/// Those of the expressions in indexes: with the names and numbers of the
+/// indexes' columns, and their types
+fn index_stats(cat: &Catalog) -> Vec<(&Table, &crate::catalog::Index, String, usize, DataType, &crate::statistics::ColumnStats)> {
+    let mut out = vec![];
+    for (oid, s) in &cat.stats {
+        let Some(t) = cat.table_by_oid(*oid) else { continue };
+        for i in t.indexes.iter().filter(|i| i.columns.contains(&crate::catalog::EXPR)) {
+            let names = crate::indexing::column_names(t, &i.columns, i.more.as_deref());
+            let Ok(rule) = cat.index_rules.get(cat, t, i) else { continue };
+            for (k, name) in names.into_iter().enumerate() {
+                let id = crate::statistics::index_column(i.oid, k);
+                if let Some(c) = s.columns().iter().find(|c| c.name == id) {
+                    out.push((t, i, name, k, rule.types[k].clone(), c));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Rows of one catalog relation, as of the statement's snapshot.
 pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
     if let Some(r) = crate::aclcat::rows(def, cat, sess) {
@@ -1139,11 +1170,14 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("relispartition", b(tb.bound.is_some())),
                     ("relhassubclass", b(cat.children.contains_key(&tb.oid))),
                     ("relpartbound", if tb.bound.is_some() { t(format!("{{PARTITIONBOUND :relid {}}}", tb.oid)) } else { Datum::Null }),
-                    ("reltuples", Datum::Float4(-1.0)),
+                    ("reltuples", Datum::Float4(cat.stats.get(&tb.oid).map_or(-1.0, |s| s.tuples))),
+                    ("relpages", i4(cat.stats.get(&tb.oid).map_or(0, |s| s.pages) as i64)),
                     ("relhasindex", b(!idx.is_empty())),
                     ("relhastriggers", b(has_triggers(cat, tb.oid, Some(tb)))),
                     ("relpersistence", persistence(&tb.name)),
                     ("reltype", o(crate::pgtype::row_type(tb.oid))),
+                    ("relrowsecurity", b(crate::policy::flags(cat, tb.oid).0)),
+                    ("relforcerowsecurity", b(crate::policy::flags(cat, tb.oid).1)),
                     ("relkind", t(if tb.partitioned() { "p" } else { "r" })),
                     ("relnatts", i2(tb.columns.len() as i64)),
                     ("relispopulated", b(true)),
@@ -1198,7 +1232,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("relispopulated", b(true)),
                     ("relreplident", t("n")),
                     ("reloptions", {
-                        let l: Vec<Datum> = v.invoker.iter().map(|i| t(format!("security_invoker={i}"))).chain(v.check_option.iter().map(|c| t(format!("check_option={}", c.to_lowercase())))).collect();
+                        let l: Vec<Datum> = v.barrier.iter().map(|i| t(format!("security_barrier={i}"))).chain(v.invoker.iter().map(|i| t(format!("security_invoker={i}")))).chain(v.check_option.iter().map(|c| t(format!("check_option={}", c.to_lowercase())))).collect();
                         if l.is_empty() { Datum::Null } else { ArrayVal::new(l, &DataType::Text) }
                     }),
                 ]);
@@ -1673,6 +1707,11 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     d(g.oid, 2620, 0, c);
                 }
             }
+            for p in crate::policy::all(cat) {
+                if let Some(c) = &p.comment {
+                    d(p.oid, 3256, 0, c);
+                }
+            }
             for v in cat.views.values() {
                 use crate::catalog::CommentTarget as T;
                 for (k, text) in &v.comments {
@@ -1797,6 +1836,17 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 }
                 if g.from != 0 {
                     dep(2620, g.oid, 1259, g.from, 0, "a");
+                }
+            }
+            for p in crate::policy::all(cat) {
+                dep(3256, p.oid, 1259, p.rel, 0, "a");
+                for f in crate::policy::calls(cat, sess, p).into_iter().filter(|f| *f >= 16384) {
+                    dep(3256, p.oid, 1255, f, 0, "n");
+                }
+                for (rel, columns) in crate::policy::relations(cat, p) {
+                    for c in columns {
+                        dep(3256, p.oid, 1259, rel, c as i64, "n");
+                    }
                 }
             }
             // relations are in their schema
@@ -2057,7 +2107,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         }
         (PC, "pg_tables") => {
             for tb in cat.tables.values() {
-                push(vec![("schemaname", t(names::schema_of(&tb.name))), ("tablename", t(names::bare(&tb.name))), ("tableowner", t(&user)), ("tablespace", Datum::Null), ("hasindexes", b(!table_indexes(tb).is_empty())), ("hastriggers", b(has_triggers(cat, tb.oid, Some(tb))))]);
+                push(vec![("schemaname", t(names::schema_of(&tb.name))), ("tablename", t(names::bare(&tb.name))), ("tableowner", t(&user)), ("tablespace", Datum::Null), ("hasindexes", b(!table_indexes(tb).is_empty())), ("hastriggers", b(has_triggers(cat, tb.oid, Some(tb)))), ("rowsecurity", b(crate::policy::flags(cat, tb.oid).0))]);
             }
             for d in RELS.iter().filter(|d| d.kind == 'r') {
                 push(vec![("schemaname", t(d.schema)), ("tablename", t(d.name)), ("tableowner", t(&user)), ("tablespace", Datum::Null)]);
@@ -2528,6 +2578,99 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 ("lanvalidator", o(13671)),
             ]);
         }
+        (PC, "pg_statistic") => {
+            let reals = |v: &[f32]| if v.is_empty() { Datum::Null } else { ArrayVal::new(v.iter().map(|f| Datum::Float4(*f)).collect(), &DataType::Float4) };
+            let columns = all_stats(cat).map(|(tb, i, s)| (tb.oid, i, tb.columns[i].ty.clone(), s));
+            let indexes = index_stats(cat).into_iter().map(|(_, x, _, k, ty, s)| (x.oid, k, ty, s));
+            for (rel, i, ty, s) in columns.chain(indexes) {
+                let ty = &ty;
+                let coll = crate::pgcat::type_row(crate::pgtype::base_type(ty).oid()).map_or(0, |r| r.collation);
+                const NAMES: [[&str; 5]; 5] = [
+                    ["stakind1", "staop1", "stacoll1", "stanumbers1", "stavalues1"],
+                    ["stakind2", "staop2", "stacoll2", "stanumbers2", "stavalues2"],
+                    ["stakind3", "staop3", "stacoll3", "stanumbers3", "stavalues3"],
+                    ["stakind4", "staop4", "stacoll4", "stanumbers4", "stavalues4"],
+                    ["stakind5", "staop5", "stacoll5", "stanumbers5", "stavalues5"],
+                ];
+                let mut r = vec![("starelid", o(rel)), ("staattnum", i2(i as i64 + 1)), ("stainherit", b(s.inherited)), ("stanullfrac", Datum::Float4(s.null_frac)), ("stawidth", i4(s.width as i64)), ("stadistinct", Datum::Float4(s.distinct))];
+                for (k, n) in NAMES.iter().enumerate() {
+                    let slot = s.slots.get(k);
+                    r.push((n[0], i2(slot.map_or(0, |x| x.kind) as i64)));
+                    r.push((n[1], o(slot.map_or(0, |x| x.op))));
+                    r.push((n[2], o(slot.map_or(0, |_| coll))));
+                    r.push((n[3], slot.map_or(Datum::Null, |x| reals(&x.numbers))));
+                    r.push((n[4], slot.filter(|x| !x.values.is_empty()).map_or(Datum::Null, |x| crate::statistics::array(&x.values, ty).to_text().map_or(Datum::Null, t))));
+                }
+                push(r);
+            }
+        }
+        (PC, "pg_stats") => {
+            use crate::statistics::{KIND_HISTOGRAM, KIND_MCV};
+            let columns = all_stats(cat).map(|(tb, i, s)| (tb, names::bare(&tb.name).to_string(), tb.oid, tb.columns[i].name.clone(), i, tb.columns[i].ty.clone(), s));
+            let indexes = index_stats(cat).into_iter().map(|(tb, x, name, k, ty, s)| (tb, x.name.clone(), x.oid, name, k, ty, s));
+            for (tb, of, rel, name, i, ty, s) in columns.chain(indexes) {
+                // (security_barrier)
+                let read: Vec<String> = if rel == tb.oid { vec![name.clone()] } else { tb.columns.iter().map(|c| c.name.clone()).collect() };
+                if !crate::aclcat::may_see(cat, sess, tb.oid, &read) || crate::policy::active(cat, sess, tb) {
+                    continue;
+                }
+                let values = |k: i16| s.slot(k).and_then(|x| crate::statistics::array(&x.values, &ty).to_text()).map_or(Datum::Null, t);
+                push(vec![
+                    ("schemaname", t(names::schema_of(&tb.name))),
+                    ("tablename", t(&of)),
+                    ("tableid", o(rel)),
+                    ("attname", t(&name)),
+                    ("attnum", i2(i as i64 + 1)),
+                    ("inherited", b(s.inherited)),
+                    ("null_frac", Datum::Float4(s.null_frac)),
+                    ("avg_width", i4(s.width as i64)),
+                    ("n_distinct", Datum::Float4(s.distinct)),
+                    ("most_common_vals", values(KIND_MCV)),
+                    ("most_common_freqs", s.slot(KIND_MCV).map_or(Datum::Null, |x| ArrayVal::new(x.numbers.iter().map(|f| Datum::Float4(*f)).collect(), &DataType::Float4))),
+                    ("histogram_bounds", values(KIND_HISTOGRAM)),
+                    ("correlation", s.correlation().map_or(Datum::Null, Datum::Float4)),
+                ]);
+            }
+        }
+        (PC, "pg_policy") => {
+            for p in crate::policy::all(cat) {
+                let expr = |c: bool, there: bool| if there { t(format!("{{POLICY :oid {} :check {c}}}", p.oid)) } else { Datum::Null };
+                push(vec![
+                    ("oid", o(p.oid)),
+                    ("polname", t(&p.name)),
+                    ("polrelid", o(p.rel)),
+                    ("polcmd", t(p.command.to_string())),
+                    ("polpermissive", b(p.permissive)),
+                    ("polroles", ArrayVal::new(p.roles.iter().map(|r| o(*r)).collect(), &DataType::Oid)),
+                    ("polqual", expr(false, p.using.is_some())),
+                    ("polwithcheck", expr(true, p.check.is_some())),
+                ]);
+            }
+        }
+        (PC, "pg_policies") => {
+            for p in crate::policy::all(cat) {
+                let Some(tb) = cat.table_by_oid(p.rel) else { continue };
+                let mut roles: Vec<String> = if p.roles == [0] { vec!["public".into()] } else { p.roles.iter().map(|r| cat.sec.role_name(*r)).collect() };
+                roles.sort();
+                let text = |c: bool| p.text(cat, sess, c, false).map_or(Datum::Null, t);
+                push(vec![
+                    ("schemaname", t(names::schema_of(&tb.name))),
+                    ("tablename", t(names::bare(&tb.name))),
+                    ("policyname", t(&p.name)),
+                    ("permissive", t(if p.permissive { "PERMISSIVE" } else { "RESTRICTIVE" })),
+                    ("roles", ArrayVal::new(roles.into_iter().map(t).collect(), &DataType::Name)),
+                    ("cmd", t(match p.command {
+                        crate::policy::SELECT => "SELECT",
+                        crate::policy::INSERT => "INSERT",
+                        crate::policy::UPDATE => "UPDATE",
+                        crate::policy::DELETE => "DELETE",
+                        _ => "ALL",
+                    })),
+                    ("qual", text(false)),
+                    ("with_check", text(true)),
+                ]);
+            }
+        }
         (PC, "pg_trigger") => {
             for g in cat.triggers.values().flat_map(|l| l.iter()) {
                 let Some((_, columns)) = crate::trigger::relation(cat, g.rel) else { continue };
@@ -2607,7 +2750,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 }
             }
         }
-        // empty in this server: no policies, publications, inheritance,
+        // empty in this server: no publications, inheritance,
         // rules, extensions, ...
         _ => {}
     }
@@ -2778,6 +2921,7 @@ pub enum CatFunc {
     ArrayRemove,
     PgBackendPid,
     TriggerDepth,
+    RowSecurityActive,
     /// pg_get_triggerdef(oid[, pretty])
     GetTriggerDef,
     /// pg_table_size and friends: page counts are not visible here
@@ -2890,6 +3034,12 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             if let Some(rel) = txt.strip_prefix("{PARTITIONBOUND :relid ").and_then(|r| r.strip_suffix('}')).and_then(|r| r.parse::<u32>().ok()) {
                 let bound = cat.table_by_oid(rel).and_then(|t| Some((t.oid, cat.table_by_oid(*t.parents.first()?)?))).and_then(|(oid, p)| crate::partition::desc(cat, sess, p).ok()?.parts.iter().find(|x| x.0 == oid).map(|x| x.1.sql()));
                 return Ok(bound.map_or(Datum::Null, Datum::Text));
+            }
+            if let Some((oid, check)) = txt.strip_prefix("{POLICY :oid ").and_then(|r| r.strip_suffix('}')).and_then(|r| r.split_once(" :check "))
+                && let Ok(oid) = oid.parse::<u32>()
+            {
+                let pretty = args.get(2).and_then(|d| d.as_bool()).unwrap_or(false);
+                return Ok(crate::policy::all(cat).find(|p| p.oid == oid).and_then(|p| p.text(cat, sess, check == "true", pretty)).map_or(Datum::Null, Datum::Text));
             }
             if let Some((rel, con)) = txt.strip_prefix("{CHECK :relid ").and_then(|r| r.strip_suffix('}')).and_then(|r| r.split_once(" :name "))
                 && let Ok(rel) = rel.parse::<u32>()
@@ -3162,6 +3312,15 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             };
             ArrayVal::new(items, &elem)
         }
+        F::RowSecurityActive => {
+            let table = match &args[0] {
+                Datum::Text(s) => {
+                    datum_in(cat, sess, s, &DataType::Reg(crate::types::RegKind::Class))?.as_oid().and_then(|rel| cat.table_by_oid(rel))
+                }
+                d => d.as_oid().and_then(|rel| cat.table_by_oid(rel)),
+            };
+            b(table.is_some_and(|t| crate::policy::active(cat, sess, t)))
+        }
         F::TriggerDepth => i4(crate::trigger::depth() as i64),
         F::GetTriggerDef => {
             let oid = oid_arg(0);
@@ -3178,6 +3337,8 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             let mut value = args[1].to_text().unwrap_or_else(|| "default".into());
             if crate::roles::is_identity(&name) {
                 value = crate::roles::check_identity(cat, sess, &name, &value)?;
+            } else if value != "default" && !name.eq_ignore_ascii_case("search_path") && !name.to_lowercase().starts_with("transaction_") {
+                value = crate::engine::check_setting(&name.to_lowercase(), &value)?;
             }
             sess.set_config.lock().unwrap_or_else(|e| e.into_inner()).push((name, value.clone(), args.get(2) == Some(&Datum::Bool(true))));
             t(value)
@@ -3253,8 +3414,8 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
         F::RelationSize => Datum::Null,
         F::CurrentSetting => {
             let name = args[0].to_text().unwrap_or_default();
-            match sess.settings.get(&name.to_lowercase()) {
-                Some(v) => t(v.clone()),
+            match sess.setting(&name) {
+                Some(v) => t(v),
                 None if flag(1) => Datum::Null,
                 None => return pg_err!(code::UNDEFINED_OBJECT, "unrecognized configuration parameter \"{name}\""),
             }

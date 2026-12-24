@@ -106,6 +106,9 @@ fn same_results() {
 fn explain_and_setting() {
     let mut s = setup();
     let sql = "SELECT * FROM t0 x, t1 y, t2 z WHERE x.a = y.a AND y.b = z.b AND x.d < z.d";
+    // it stands for hash joins: whether they are the best is the planner's
+    // to say
+    run(&mut s, "SET enable_mergejoin = off").unwrap();
     assert_eq!(
         plan(&mut s, sql),
         "Diamond Join
@@ -119,8 +122,9 @@ fn explain_and_setting() {
     );
     // a join of two is an ordinary hash join
     assert!(plan(&mut s, "SELECT * FROM t0 x, t1 y WHERE x.a = y.a").contains("Hash Join"));
-    // an index is used unless told otherwise
-    let sql = "SELECT * FROM t0 x JOIN t1 y ON x.c = y.c JOIN t3 z ON y.a = z.a";
+    // an index is used if that is cheaper, unless told otherwise
+    run(&mut s, "RESET enable_mergejoin; CREATE TABLE many (a int PRIMARY KEY, x int); INSERT INTO many SELECT i, i FROM generate_series(1, 5000) i; ANALYZE").unwrap();
+    let sql = "SELECT * FROM t0 x JOIN t1 y ON x.c = y.c JOIN many z ON y.a = z.a";
     assert!(plan(&mut s, sql).contains("Index Scan"));
     mode(&mut s, "force");
     assert!(plan(&mut s, sql).starts_with("Diamond Join"));

@@ -1,0 +1,162 @@
+"""Random joins of small tables with NULLs, under different enable_...
+settings: both servers have to give the same rows (all of them as a sum of
+hashes, or the first ones in an order).
+
+usage: python3 join_check.py REF_PORT OXIDE_PORT [SEED [QUERIES]]
+"""
+
+import random
+import sys
+
+import psycopg
+
+seed = int(sys.argv[3]) if len(sys.argv) > 3 else 1
+n = int(sys.argv[4]) if len(sys.argv) > 4 else 400
+R = random.Random(seed)
+setup = """set client_min_messages=error; drop table if exists f0,f1,f2,f3,f4;
+create table f0(a int primary key,b int,c text); create table f1(a int,b int,c text); create table f2(a int,b int,c text, primary key(a,b)); create table f3(a bigint,b int unique,c text); create table f4(a int,b bigint,c text);
+insert into f0 select i, nullif(i%7,3), 'x'||(i%5) from generate_series(1,40) i;
+insert into f1 select nullif(i%11,4), nullif(i%5,2), case when i%6<>0 then 'x'||(i%7) end from generate_series(1,60) i;
+insert into f2 select i%13, i, 'x'||(i%3) from generate_series(1,50) i;
+insert into f3 select nullif(i%9,1), case when i%8<>0 then i end, 'x'||(i%4) from generate_series(1,45) i;
+insert into f4 select nullif(i%6,0), nullif(i%10,5), null from generate_series(1,20) i;
+create index on f1(a); create index on f1(b,a); create index on f3(a); create index on f4(b);
+analyze f0;analyze f1;analyze f2;analyze f3;analyze f4;
+"""
+
+
+def cond(ts, depth=0):
+    r = R.random()
+    t = R.choice(ts)
+    u = R.choice(ts)
+    c = R.choice("ab")
+    d = R.choice("ab")
+    if r < 0.5:
+        if len(ts) > 1:
+            while u == t:
+                u = R.choice(ts)
+        return f"{t}.{c} = {u}.{d}" if t != u else f"{t}.a = {t}.b"
+    if r < 0.58:
+        return f"{t}.c = {u}.c"
+    if r < 0.68:
+        return f"{t}.{c} {R.choice(['<','>','<=','<>'])} {u}.{d}"
+    if r < 0.76:
+        return f"{t}.{c} {R.choice(['=','<','>','='])} {R.randint(0,12)}"
+    if r < 0.80:
+        return f"{t}.{c} is {R.choice(['','not '])}null"
+    if r < 0.84:
+        return f"coalesce({t}.{c},{R.randint(0,5)}) = {R.randint(0,5)}"
+    if r < 0.87:
+        return f"{t}.{c} in (1,3,{R.randint(0,9)})"
+    if r < 0.90:
+        return f"exists (select 1 from f1 z where z.a = {t}.{c} and z.b > {R.randint(0,4)})"
+    if r < 0.93:
+        return f"{t}.{c} = (select max(z.a) from f4 z where z.b < {u}.{d})"
+    if depth < 1:
+        return "(" + cond(ts, 1) + " or " + cond(ts, 1) + ")"
+    return "true"
+
+
+class G:
+    def __init__(s):
+        s.k = 0
+
+    def item(s, n):
+        if n == 1:
+            al = f"t{s.k}"
+            s.k += 1
+            r = R.random()
+            f = f"f{R.randint(0,4)}"
+            if r < 0.12:
+                return f"(select a, b+0 as b, c from {f} where a>{R.randint(0,5)}) {al}", [al]
+            if r < 0.18:
+                return f"(select a, max(b) as b, min(c) c from {f} group by a) {al}", [al]
+            if r < 0.22:
+                return f"(select x.a, y.b, y.c from {f} x left join f2 y on x.a=y.a) {al}", [al]
+            if r < 0.25:
+                return f"(select a, b, c from {f} order by a, b, c limit 7) {al}", [al]
+            if r < 0.28:
+                return f"(select i as a, i+1 as b, 'x'||i as c from generate_series(1,{R.randint(0,8)}) i) {al}", [al]
+            return f"{f} {al}", [al]
+        k = R.randint(1, n - 1)
+        l, a = s.item(k)
+        r, b = s.item(n - k)
+        j = R.choice(["join", "join", "left join", "left join", "right join", "full join"])
+        ts = a + b
+        if j == "full join":
+            on = f"{R.choice(a)}.{R.choice('ab')} = {R.choice(b)}.{R.choice('ab')}" + ("" if R.random() < 0.6 else f" and {R.choice(a)}.b = {R.choice(b)}.a")
+        else:
+            on = (
+                " and ".join(
+                    ([f"{R.choice(a)}.{R.choice('ab')} = {R.choice(b)}.{R.choice('ab')}"] if R.random() < 0.8 else [])
+                    + [cond(ts) for _ in range(R.choice([0, 0, 1, 2]))]
+                )
+                or "true"
+            )
+        return f"({l} {j} {r} on {on})", ts
+
+
+S = [
+    "",
+    "set enable_hashjoin=off;",
+    "set enable_mergejoin=off;",
+    "set enable_hashjoin=off;set enable_nestloop=off;",
+    "set enable_nestloop=off;set enable_mergejoin=off;",
+    "set enable_seqscan=off;",
+    "set enable_hashjoin=off;set enable_mergejoin=off;",
+    "set enable_hashjoin=off;set enable_seqscan=off;set enable_nestloop=off;",
+    "set enable_sort=off;set enable_hashjoin=off;",
+]
+qs = []
+for i in range(n):
+    g = G()
+    f, ts = g.item(R.choice([2, 2, 3, 3, 4, 5]))
+    w = " and ".join(cond(ts) for _ in range(R.choice([0, 0, 1, 1, 2])))
+    cols = [f"{t}.{c}" for t in ts for c in "abc"]
+    R.shuffle(cols)
+    cols = cols[: R.randint(2, 7)]
+    q = f"select count(*), sum(hashtext(s::text)::bigint) from (select {', '.join(cols)} from {f}" + (f" where {w}" if w else "") + ") s"
+    r = R.random()
+    if r < 0.35:
+        dr = R.choice(["", " desc"])
+        q = (
+            f"select {', '.join(cols)} from {f}"
+            + (f" where {w}" if w else "")
+            + " order by "
+            + ", ".join(f"{k}{dr}" for k in range(1, len(cols) + 1))
+            + f" limit {R.randint(1,30)}"
+        )
+    qs.append((R.choice(S), q))
+
+
+def connect(port):
+    c = psycopg.connect(host="localhost", port=port, user="postgres", dbname="postgres", autocommit=True)
+    for q in setup.split(";"):
+        if q.strip():
+            c.execute(q)
+    return c
+
+
+def rows(c, settings, q):
+    c.execute("reset all")
+    for s in settings.split(";"):
+        if s:
+            c.execute(s)
+    try:
+        return c.execute(q).fetchall()
+    except psycopg.Error as e:
+        return e.sqlstate
+
+
+ref, ours = connect(sys.argv[1]), connect(sys.argv[2])
+bad = 0
+for s, q in qs:
+    a, b = rows(ref, s, q), rows(ours, s, q)
+    if a != b:
+        bad += 1
+        print("DIFFERS", s, q, "\n  reference:", str(a)[:200], "\n  ours:", str(b)[:200])
+for c in (ref, ours):
+    c.execute("reset all")
+    c.execute("drop table f0, f1, f2, f3, f4")
+print(f"{n} random joins, {bad} differ (seed {seed})")
+sys.exit(bool(bad))

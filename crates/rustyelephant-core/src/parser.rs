@@ -92,6 +92,8 @@ const CAS_ENFORCED: u32 = 128;
 const ALTERED: &str = "FOREIGN KEY";
 
 
+#[path = "parse_policy.rs"]
+mod parse_policy;
 #[path = "parse_role.rs"]
 mod parse_role;
 
@@ -532,6 +534,10 @@ impl<'a> Parser<'a> {
                         let name = self.ident()?;
                         self.expect_kw("on")?;
                         CommentOn::Trigger(name, self.qualified_name()?)
+                    } else if self.eat_kw("policy") {
+                        let name = self.ident()?;
+                        self.expect_kw("on")?;
+                        CommentOn::Policy(name, self.qualified_name()?)
                     } else if self.eat_kw("role") {
                         CommentOn::Role(self.role_id()?)
                     } else if self.eat_kw("schema") {
@@ -703,6 +709,7 @@ impl<'a> Parser<'a> {
                 }
                 "vacuum" | "analyze" | "analyse" => {
                     let vacuum = self.is_kw("vacuum");
+                    let mut analyze = !vacuum;
                     let what = if vacuum { "VACUUM" } else { "ANALYZE" };
                     self.next();
                     let mut freeze = false;
@@ -721,8 +728,10 @@ impl<'a> Parser<'a> {
                             }
                             let mut on = true;
                             if !matches!(self.peek(), Token::Comma | Token::RParen) {
-                                on = !["off", "false", "no"].iter().any(|k| self.is_kw(k)) && !matches!(self.peek(), Token::Integer(n) if n == "0");
-                                self.next();
+                                on = !matches!(self.next(), Token::Word(w) | Token::Integer(w) if matches!(w.as_str(), "false" | "off" | "0"));
+                            }
+                            if matches!(name.as_str(), "analyze" | "analyse") {
+                                analyze = on;
                             }
                             if name == "freeze" {
                                 freeze = on;
@@ -734,21 +743,28 @@ impl<'a> Parser<'a> {
                         self.expect(&Token::RParen)?;
                     } else if vacuum {
                         for k in ["full", "freeze", "verbose", "analyze"] {
-                            freeze |= self.eat_kw(k) && k == "freeze";
+                            if self.eat_kw(k) {
+                                analyze |= k == "analyze";
+                                freeze |= k == "freeze";
+                            }
                         }
+                        analyze |= self.eat_kw("analyse");
                     } else {
                         self.eat_kw("verbose");
                     }
-                    let mut rels = Vec::new();
+                    let (mut rels, mut alone) = (Vec::new(), Vec::new());
                     while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
-                        let (name, _, loc) = self.relation_expr()?;
+                        let (name, only, loc) = self.relation_expr()?;
+                        if only {
+                            alone.push(name.clone());
+                        }
                         let cols = if self.peek() == &Token::LParen { self.paren_ident_list()? } else { vec![] };
                         rels.push((name, cols, loc));
                         if !self.eat(&Token::Comma) {
                             break;
                         }
                     }
-                    Ok(Statement::Vacuum { vacuum, freeze, rels })
+                    Ok(Statement::Vacuum { vacuum, analyze, freeze, rels, only: alone })
                 }
                 "checkpoint" => {
                     self.next();
@@ -1092,6 +1108,9 @@ impl<'a> Parser<'a> {
         }
         if or_replace {
             return Err(self.statement_not_implemented("CREATE OR REPLACE"));
+        }
+        if self.eat_kw("policy") {
+            return self.create_policy();
         }
         if let Some(s) = self.create_role()? {
             return Ok(s);
@@ -1838,6 +1857,9 @@ impl<'a> Parser<'a> {
             self.next();
             return self.alter_type(domain);
         }
+        if self.eat_kw("policy") {
+            return self.alter_policy();
+        }
         if self.eat_kw("trigger") {
             let name = self.ident()?;
             self.expect_kw("on")?;
@@ -2041,6 +2063,20 @@ impl<'a> Parser<'a> {
             self.next();
             self.next();
             return Ok(AlterAction::SetSchema { schema: self.ident()? });
+        }
+        for (words, what, enabled, forced) in [
+            (&["enable"][..], "ENABLE", Some(true), None),
+            (&["disable"], "DISABLE", Some(false), None),
+            (&["force"], "FORCE", None, Some(true)),
+            (&["no", "force"], "NO FORCE", None, Some(false)),
+        ] {
+            let n = words.len();
+            if words.iter().enumerate().all(|(i, w)| self.is_kw_at(i, w)) && self.is_kw_at(n, "row") {
+                (0..=n).for_each(|_| drop(self.next()));
+                self.expect_kw("level")?;
+                self.expect_kw("security")?;
+                return Ok(AlterAction::RowSecurity { what, enabled, forced });
+            }
         }
         for (verb, state) in [("enable", 'O'), ("disable", 'D')] {
             let mut state = state;
@@ -3351,10 +3387,14 @@ impl<'a> Parser<'a> {
             self.expect(&Token::RParen)?;
         }
         let mut comments = if self.eat_kw("comments") { self.view_comments()? } else { vec![] };
-        let (mut check_option, mut invoker) = (None, None);
+        let (mut check_option, mut invoker, mut barrier) = (None, None, None);
         if self.eat_kw("with") {
             for (n, v) in self.view_options(true)? {
-                *(if n == "check_option" { &mut check_option } else { &mut invoker }) = v;
+                *(match n.as_str() {
+                    "check_option" => &mut check_option,
+                    "security_barrier" => &mut barrier,
+                    _ => &mut invoker,
+                }) = v;
             }
         }
         self.expect_kw("as")?;
@@ -3381,7 +3421,7 @@ impl<'a> Parser<'a> {
         if self.eat_kw("comments") {
             comments = self.view_comments()?;
         }
-        Ok(Statement::CreateView(Box::new(CreateViewStmt { name, temp_on: None, or_replace, columns, col_types, query, query_sql, check_option, invoker, defaults, comments })))
+        Ok(Statement::CreateView(Box::new(CreateViewStmt { name, temp_on: None, or_replace, columns, col_types, query, query_sql, check_option, invoker, barrier, defaults, comments })))
     }
 
     /// reloptions of a view: (check_option = local | cascaded), or just
@@ -3408,17 +3448,14 @@ impl<'a> Parser<'a> {
                     }
                     found.push((name, Some(v)));
                 }
-                "security_invoker" if values => {
+                "security_invoker" | "security_barrier" if values => {
                     let v = value.unwrap_or_else(|| "true".into());
                     if crate::roles::parse_bool(&v).is_none() {
-                        return Err(PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for boolean option \"security_invoker\": {v}")));
+                        return Err(PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for boolean option \"{name}\": {v}")));
                     }
                     found.push((name, Some(v)));
                 }
-                "check_option" | "security_invoker" => found.push((name, None)),
-                "security_barrier" => {
-                    return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("the view option {name} is not implemented yet")));
-                }
+                "check_option" | "security_invoker" | "security_barrier" => found.push((name, None)),
                 _ => return Err(PgError::new(code::INVALID_PARAMETER_VALUE, format!("unrecognized parameter \"{name}\""))),
             }
             if !self.eat(&Token::Comma) {
@@ -3473,6 +3510,17 @@ impl<'a> Parser<'a> {
             let table = self.qualified_name()?;
             let _ = self.eat_kw("cascade") || self.eat_kw("restrict");
             return Ok(Statement::DropTrigger { name, table, if_exists });
+        }
+        if self.eat_kw("policy") {
+            let if_exists = self.eat_kw("if");
+            if if_exists {
+                self.expect_kw("exists")?;
+            }
+            let name = self.ident()?;
+            self.expect_kw("on")?;
+            let table = self.qualified_name()?;
+            let _ = self.eat_kw("cascade") || self.eat_kw("restrict");
+            return Ok(Statement::Policy(Box::new(PolicyStmt { name, table, cmd: PolicyCmd::Drop { if_exists } })));
         }
         if self.eat_kw("view") {
             let mut if_exists = false;

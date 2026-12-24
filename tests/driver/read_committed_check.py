@@ -214,12 +214,15 @@ def ddl_stress(port, secs=5, threads=6):
         total = k.execute("select count(*) from t").fetchone()[0]
         by = []
         for on in ("on", "off"):
+            k.execute(f"set enable_seqscan = {'off' if on == 'on' else 'on'}")
             k.execute(f"set enable_indexscan = {on}")
+            k.execute(f"set enable_bitmapscan = {on}")
             by.append([k.execute(f"select count(*), sum(id) from t where k = {v}").fetchone() for v in range(1, 60)])
         left = [x for x, in k.execute("select indexname from pg_indexes where tablename = 't' and indexname like 'ix%'").fetchall()]
         # each index by itself
         for x in left[1:]:
             k.execute(f"drop index {left.pop(0)}")
+            k.execute("set enable_seqscan = off")
             k.execute("set enable_indexscan = on")
             by.append([k.execute(f"select count(*), sum(id) from t where k = {v}").fetchone() for v in range(1, 60)])
     return sum(rows), total, all(b == by[1] for b in by), done[0], errs

@@ -12,6 +12,7 @@ use crate::ast::{Expr, FromItem, SelectItem};
 use crate::catalog::{Catalog, Table, View};
 use crate::error::{PgError, PgResult, code};
 use crate::plan::*;
+use crate::policy::{self, Check};
 use crate::types::{DataType, Datum};
 use std::sync::Arc;
 
@@ -83,6 +84,16 @@ pub struct Target<'c> {
     pub checks: Vec<(String, BExpr)>,
     /// ON CONFLICT: what the existing row must satisfy to be in each view
     pub visible: Vec<(String, BExpr)>,
+    /// row-level security: what new rows must satisfy
+    pub policies: Vec<Check>,
+    /// what the rows that are there must: the one that ON CONFLICT finds, or
+    /// that MERGE changes
+    pub guards: Vec<Check>,
+    /// ON CONFLICT DO UPDATE: what the changed row must satisfy
+    pub conflict_policies: Vec<Check>,
+    /// whose policies these are: the owner of the view above the table (None:
+    /// the current role)
+    reader: Option<u32>,
     /// `table` is a view with INSTEAD OF triggers for the command
     pub instead: bool,
     /// its rows then, with numbers as their keys
@@ -151,23 +162,138 @@ impl Target<'_> {
     /// WCO_VIEW_CONFLICT_CHECK
     pub fn check_visible(&self, row: &crate::catalog::Row, ctx: &crate::exec::ExecCtx) -> PgResult<()> {
         for (view, qual) in &self.visible {
-            if crate::exec::eval(qual, row, ctx, None)? != Datum::Bool(true) {
+            if !crate::exec::holds(qual, row, ctx, None)? {
                 return Err(PgError::new("55000", format!("conflicting row is not visible through view \"{view}\"")));
             }
         }
         Ok(())
     }
 
+    /// Do the policies of the table hold for this statement?
+    pub fn secured(&self, cat: &Catalog, info: &SessionInfo) -> PgResult<bool> {
+        Ok(!self.instead && !cat.policies.is_empty() && policy::enabled(cat, info, self.reader, self.table, false)?)
+    }
+
+    /// get_row_security_policies() for the target of a statement. `mode`:
+    /// the privileges that it needs on the table
+    pub fn secure(&mut self, b: &mut Binder, mode: crate::acl::AclMode, access: Access) -> PgResult<()> {
+        use crate::ast::ConflictAction;
+        use policy::{DELETE, INSERT, Kind, SELECT, UPDATE};
+        let (t, role) = (self.table, self.reader);
+        let reads = mode & crate::acl::SELECT != 0;
+        let mut quals: Vec<char> = Vec::new();
+        let (mut new, mut guards, mut changed) = (Vec::new(), Vec::new(), Vec::new());
+        match access {
+            Access::Insert(action) => {
+                policy::checks(b, t, role, Kind::New, INSERT, false, &mut new)?;
+                if reads {
+                    policy::checks(b, t, role, Kind::New, SELECT, true, &mut new)?;
+                }
+                if matches!(action, Some(ConflictAction::Update | ConflictAction::Select)) {
+                    let update = action == Some(ConflictAction::Update);
+                    if mode & crate::acl::UPDATE != 0 {
+                        policy::checks(b, t, role, Kind::Conflict, UPDATE, true, &mut guards)?;
+                    }
+                    if reads {
+                        policy::checks(b, t, role, Kind::Conflict, SELECT, true, &mut guards)?;
+                    }
+                    if update {
+                        policy::checks(b, t, role, Kind::New, UPDATE, false, &mut changed)?;
+                        if reads {
+                            policy::checks(b, t, role, Kind::New, SELECT, true, &mut changed)?;
+                        }
+                    }
+                }
+            }
+            Access::Update => {
+                quals.push(UPDATE);
+                policy::checks(b, t, role, Kind::New, UPDATE, false, &mut new)?;
+                if reads {
+                    policy::checks(b, t, role, Kind::New, SELECT, true, &mut new)?;
+                }
+            }
+            Access::Delete => quals.push(DELETE),
+            Access::Merge => {}
+            Access::MergeInsert { returning } => {
+                policy::checks(b, t, role, Kind::New, INSERT, false, &mut new)?;
+                if reads && returning {
+                    policy::checks(b, t, role, Kind::New, SELECT, true, &mut new)?;
+                }
+            }
+            Access::MergeUpdate => {
+                policy::checks(b, t, role, Kind::Merge, UPDATE, true, &mut guards)?;
+                policy::checks(b, t, role, Kind::New, UPDATE, false, &mut new)?;
+                if reads {
+                    policy::checks(b, t, role, Kind::New, SELECT, true, &mut new)?;
+                }
+            }
+            Access::MergeDelete => policy::checks(b, t, role, Kind::Merge, DELETE, true, &mut guards)?,
+        }
+        if reads && matches!(access, Access::Update | Access::Delete | Access::Merge) {
+            quals.push(SELECT);
+        }
+        let mut quals = policy::quals(b, t, role, &quals)?;
+        // virtual columns are not in the rows
+        let map = crate::generated::target_map(b.catalog, b.session, t)?;
+        let family = crate::analyze::has_children(b.catalog, t);
+        let fix = |e: &mut BExpr| {
+            if let Some(m) = &map {
+                *e = substitute(e, m);
+            }
+            if !family {
+                *e = crate::generated::in_table(e, t.oid);
+            }
+        };
+        quals.iter_mut().chain([&mut new, &mut guards, &mut changed].into_iter().flatten().map(|c| &mut c.qual)).for_each(fix);
+        // before the conditions of the views
+        let n = quals.len() as u32;
+        let deeper = |q: &BExpr| q.transform(&mut |x| if let BExpr::Secure { level, expr } = x { Some(BExpr::Secure { level: level + n, expr: expr.clone() }) } else { None });
+        quals.extend(self.quals.iter().map(deeper));
+        self.quals = quals;
+        self.policies = new;
+        self.guards = guards;
+        self.conflict_policies = changed;
+        Ok(())
+    }
+
+    /// The constraints of a table on a new row (`t`: a partition, maybe, and
+    /// `seen` its row as one of the target's table), after the policies
+    pub fn complete(&self, policies: &[Check], rules: &crate::generated::RowRules, t: &Table, row: &mut crate::catalog::Row, seen: &dyn Fn(&crate::catalog::Row) -> crate::catalog::Row, ctx: &crate::exec::ExecCtx) -> PgResult<()> {
+        if !policies.is_empty() {
+            rules.compute(row, ctx)?;
+            policy::run_checks(policies, self.table, &seen(row), ctx)?;
+        }
+        rules.complete(t, row, ctx)
+    }
+
+    /// The policies on a row that is there already
+    pub fn check_guards(&self, row: &crate::catalog::Row, ctx: &crate::exec::ExecCtx) -> PgResult<()> {
+        policy::run_checks(&self.guards, self.table, row, ctx)
+    }
+
     /// ExecWithCheckOptions()
     pub fn check_new_row(&self, row: &crate::catalog::Row, ctx: &crate::exec::ExecCtx) -> PgResult<()> {
         for (view, qual) in &self.checks {
-            if crate::exec::eval(qual, row, ctx, None)? != Datum::Bool(true) {
+            if !crate::exec::holds(qual, row, ctx, None)? {
                 return Err(PgError::new("44000", format!("new row violates check option for view \"{view}\""))
                     .with_row(self.table.oid, row));
             }
         }
         Ok(())
     }
+}
+
+/// What a statement does with its target, for row-level security
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Access {
+    Insert(Option<crate::ast::ConflictAction>),
+    Update,
+    Delete,
+    /// MERGE: the rows of the target that it finds, and its actions
+    Merge,
+    MergeInsert { returning: bool },
+    MergeUpdate,
+    MergeDelete,
 }
 
 /// What a statement says for a column it names
@@ -244,6 +370,8 @@ fn analyze(cat: &Catalog, info: &SessionInfo, v: &View) -> PgResult<Result<Level
         return Ok(Err(reason));
     }
     let mut b = Binder::plain(cat, info);
+    b.secure = true;
+    b.reads_as(v.reads_as(&cat.sec));
     b.keep_virtual = true;
     let bound = b.bind_select(q).map_err(|mut e| {
         e.position = None;
@@ -351,7 +479,7 @@ impl Target<'_> {
             return Ok(());
         }
         let t = self.table;
-        let rel = Arc::new(Rel { alias: self.alias.clone(), name: t.name.clone(), system: false, cte: false, cols: crate::conflict::columns(t), virt: None });
+        let rel = Arc::new(Rel { alias: self.alias.clone(), name: t.name.clone(), system: false, cte: false, cols: crate::conflict::columns(t), barrier: false, pulled: 0, virt: None });
         if only {
             // a partitioned table alone has no rows
             self.family = Some(Append { parts: vec![], rel, tag: Tag::Key, steps: vec![], removed: 0 });
@@ -371,13 +499,15 @@ pub fn resolve<'c>(cat: &'c Catalog, info: &SessionInfo, rel: TargetRel<'c>, cmd
     let mut v = match rel {
         TargetRel::Table(table) => {
             let columns = crate::generated::target_map(cat, info, table)?;
-            return Ok(Target { table, alias: crate::names::bare(&table.name).to_string(), columns, quals: vec![], checks: vec![], visible: vec![], instead: false, rows: None, view: false, only: false, family: None });
+            return Ok(Target { table, alias: crate::names::bare(&table.name).to_string(), columns, quals: vec![], checks: vec![], visible: vec![], policies: vec![], guards: vec![], conflict_policies: vec![], reader: None, instead: false, rows: None, view: false, only: false, family: None });
         }
         TargetRel::View(v) => v,
     };
     // the named view's columns, and conditions, over the row reached so far
     let mut columns: Vec<BExpr> = (0..v.columns.len()).map(BExpr::Column).collect();
     let mut quals: Vec<BExpr> = Vec::new();
+    // those of views with security_barrier, the innermost last
+    let mut barriers: Vec<BExpr> = Vec::new();
     let mut checks: Vec<(String, Option<BExpr>)> = Vec::new();
     let mut visible: Vec<(String, BExpr)> = Vec::new();
     let mut cascaded = false;
@@ -387,8 +517,9 @@ pub fn resolve<'c>(cat: &'c Catalog, info: &SessionInfo, rel: TargetRel<'c>, cmd
             && instead_trigger(cat, v, cmd)
         {
             let checks = if cmd == Command::Delete { vec![] } else { checks.into_iter().filter_map(|(n, q)| q.map(|q| (n, q))).collect() };
-            let quals = if cmd == Command::Insert { vec![] } else { quals };
-            return Ok(Target { table, alias: crate::names::bare(&v.name).to_string(), columns: Some(columns), quals, checks, visible, instead: true, rows: None, view: true, only: false, family: None });
+            let barriers = barriers.into_iter().rev().enumerate().map(|(i, q)| policy::secure(i as u32, q));
+            let quals = if cmd == Command::Insert { vec![] } else { barriers.chain(quals).collect() };
+            return Ok(Target { table, alias: crate::names::bare(&v.name).to_string(), columns: Some(columns), quals, checks, visible, policies: vec![], guards: vec![], conflict_policies: vec![], reader: None, instead: true, rows: None, view: true, only: false, family: None });
         }
         let level = analyze(cat, info, v)?.map_err(|why| not_updatable_error(v, cmd, why))?;
         if cmd != Command::Delete && level.columns.iter().all(|c| c.1.is_some()) {
@@ -421,6 +552,7 @@ pub fn resolve<'c>(cat: &'c Catalog, info: &SessionInfo, rel: TargetRel<'c>, cmd
         let below = |e: BExpr| substitute(&e, &map);
         columns = columns.into_iter().map(below).collect();
         quals = quals.into_iter().map(below).collect();
+        barriers = barriers.into_iter().map(below).collect();
         checks = checks.into_iter().map(|(n, q)| (n, q.map(below))).collect();
         visible = visible.into_iter().map(|(n, q)| (n, below(q))).collect();
         // a cascaded check option covers the views below
@@ -431,7 +563,7 @@ pub fn resolve<'c>(cat: &'c Catalog, info: &SessionInfo, rel: TargetRel<'c>, cmd
         }
         if let Some(q) = level.qual {
             visible.insert(0, (v.name.clone(), q.clone()));
-            quals.push(q);
+            if v.is_barrier() { &mut barriers } else { &mut quals }.push(q);
         }
         match TargetRel::open(cat, &level.base)? {
             TargetRel::View(next) => v = next,
@@ -443,11 +575,12 @@ pub fn resolve<'c>(cat: &'c Catalog, info: &SessionInfo, rel: TargetRel<'c>, cmd
                     }
                 }
                 let mut checks: Vec<(String, BExpr)> = if cmd == Command::Delete { vec![] } else { checks.into_iter().filter_map(|(n, q)| q.map(|q| (n, q))).collect() };
-                let mut quals = if cmd == Command::Insert { vec![] } else { quals };
+                let barriers = barriers.into_iter().rev().enumerate().map(|(i, q)| policy::secure(i as u32, q));
+                let mut quals = if cmd == Command::Insert { vec![] } else { barriers.chain(quals).collect() };
                 if let Some(map) = crate::generated::target_map(cat, info, table)? {
                     columns.iter_mut().chain(&mut quals).chain(checks.iter_mut().map(|c| &mut c.1)).chain(visible.iter_mut().map(|c| &mut c.1)).for_each(|e| *e = substitute(e, &map));
                 }
-                return Ok(Target { table, alias: level.alias, columns: Some(columns), quals, checks, visible, instead: false, rows: None, view: true, only: level.only, family: None });
+                return Ok(Target { table, alias: level.alias, columns: Some(columns), quals, checks, visible, policies: vec![], guards: vec![], conflict_policies: vec![], reader: v.reads_as(&cat.sec), instead: false, rows: None, view: true, only: level.only, family: None });
             }
         }
     }
@@ -510,11 +643,45 @@ type Leaf<'f> = dyn Fn(&BExpr, usize) -> Option<BExpr> + 'f;
 /// Replace the columns of the row `e` is evaluated on by `map`, also in
 /// the subqueries inside it
 pub fn substitute(e: &BExpr, map: &[BExpr]) -> BExpr {
-    rewrite(e, 0, &|x, depth| match x {
+    rewrite_row(e, &|x, depth| match x {
         BExpr::Column(i) if depth == 0 => Some(map[*i].clone()),
         BExpr::OuterColumn { levels_up, index } if depth > 0 && *levels_up == depth => Some(sink(&map[*index], depth)),
         _ => None,
     })
+}
+
+/// The columns of the row renumbered, also in the subqueries that read them
+pub fn move_columns(e: &BExpr, m: &dyn Fn(usize) -> usize) -> BExpr {
+    rewrite_row(e, &|x, depth| match x {
+        BExpr::Column(i) if depth == 0 => Some(BExpr::Column(m(*i))),
+        BExpr::OuterColumn { levels_up, index } if depth > 0 && *levels_up == depth => Some(BExpr::OuterColumn { levels_up: *levels_up, index: m(*index) }),
+        _ => None,
+    })
+}
+
+/// rewrite() for what the row alone matters to: subqueries that do not read
+/// it stay the same ones
+fn rewrite_row(e: &BExpr, leaf: &Leaf) -> BExpr {
+    e.transform(&mut |x| match x {
+        BExpr::SubLink { kind, plan, test, negated } if !crate::analyze::is_correlated(plan) => Some(BExpr::SubLink { kind: *kind, plan: plan.clone(), test: test.as_ref().map(|t| Box::new(rewrite_row(t, leaf))), negated: *negated }),
+        x @ BExpr::SubLink { .. } => Some(rewrite(x, 0, leaf)),
+        x => leaf(x, 0),
+    })
+}
+
+/// The columns of the row that an expression reads, itself or in the
+/// subqueries inside it
+pub fn row_columns(e: &BExpr) -> std::collections::BTreeSet<usize> {
+    let seen = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    rewrite_row(e, &|x, depth| {
+        match x {
+            BExpr::Column(i) if depth == 0 => drop(seen.borrow_mut().insert(*i)),
+            BExpr::OuterColumn { levels_up, index } if depth > 0 && *levels_up == depth => drop(seen.borrow_mut().insert(*index)),
+            _ => {}
+        }
+        None
+    });
+    seen.into_inner()
 }
 
 /// An expression moved `by` query levels down
@@ -544,13 +711,24 @@ fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
     let es = |v: &[BExpr]| v.iter().map(e).collect::<Vec<BExpr>>();
     let b = |p: &Plan| Box::new(rewrite_plan(p, depth, leaf));
     let keys = |k: &[SortKey]| k.iter().map(|k| SortKey { expr: e(&k.expr), ..k.clone() }).collect::<Vec<_>>();
+    let method = |m: &Method| match m {
+        Method::Merge(m) => Method::Merge(std::sync::Arc::new(Merge { keys: m.keys.iter().map(|k| MergeKey { left: e(&k.left), right: e(&k.right), desc: k.desc }).collect(), keep: m.keep })),
+        m => m.clone(),
+    };
+    let bound = |b: &Option<(BExpr, bool)>| b.as_ref().map(|(x, inclusive)| (e(x), *inclusive));
     match p {
-        Plan::Result | Plan::SeqScan { .. } | Plan::Values { .. } | Plan::WorkTableScan { .. } | Plan::Append(_) => p.clone(),
+        Plan::Result | Plan::SeqScan { .. } | Plan::Values { .. } | Plan::WorkTableScan { .. } => p.clone(),
+        Plan::Append(a) => {
+            let mut a = a.clone();
+            a.parts.iter_mut().for_each(|p| p.plan = rewrite_plan(&p.plan, depth, leaf));
+            a.steps.iter_mut().for_each(|s| s.quals = es(&s.quals));
+            Plan::Append(a)
+        }
         Plan::SubqueryScan { query, rel } => {
             Plan::SubqueryScan { query: Box::new(Query { plan: rewrite_plan(&query.plan, depth + 1, leaf), columns: query.columns.clone() }), rel: rel.clone() }
         }
-        Plan::NestLoop { join, left, right, qual, left_width, right_width } => {
-            Plan::NestLoop { join: *join, left: b(left), right: b(right), qual: qual.as_ref().map(e), left_width: *left_width, right_width: *right_width }
+        Plan::NestLoop { join, left, right, qual, left_width, right_width, method: m } => {
+            Plan::NestLoop { join: *join, left: b(left), right: b(right), qual: qual.as_ref().map(e), left_width: *left_width, right_width: *right_width, method: method(m) }
         }
         Plan::Lateral { join, left, right, qual, base, left_width, right_width } => {
             Plan::Lateral { join: *join, left: b(left), right: b(right), qual: qual.as_ref().map(e), base: *base, left_width: *left_width, right_width: *right_width }
@@ -606,7 +784,22 @@ fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
         Plan::RecursiveUnion { id, all, nonrec, rec } => Plan::RecursiveUnion { id: *id, all: *all, nonrec: b(nonrec), rec: b(rec) },
         // (it is chosen again when the plan is optimized again)
         Plan::DiamondJoin { tree, .. } => rewrite_plan(tree, depth, leaf),
-        Plan::IndexScan { .. } | Plan::IndexNestLoop { .. } => unreachable!("only the optimizer makes index plans"),
+        Plan::IndexScan { table, index, ranges, rel, order } => {
+            let ranges = ranges.iter().map(|r| KeyRangeExpr { prefix: es(&r.prefix), lower: bound(&r.lower), upper: bound(&r.upper) }).collect();
+            Plan::IndexScan { table: table.clone(), index: index.clone(), ranges, rel: rel.clone(), order: *order }
+        }
+        Plan::IndexNestLoop { join, left, table, index, keys, qual, left_width, right_width, rel, bitmap } => Plan::IndexNestLoop {
+            join: *join,
+            left: b(left),
+            table: table.clone(),
+            index: index.clone(),
+            keys: keys.iter().map(|k| es(k)).collect(),
+            qual: qual.as_ref().map(e),
+            left_width: *left_width,
+            right_width: *right_width,
+            rel: rel.clone(),
+            bitmap: *bitmap,
+        },
     }
 }
 
@@ -648,8 +841,8 @@ pub fn map_lateral(p: &Plan, limit: usize, f: &dyn Fn(usize) -> BExpr) -> Plan {
         Plan::LateralFunction { left, func, args, ordinality, qual, outer, width, rel } => {
             Plan::LateralFunction { left: on(left), func: *func, args: args.clone(), ordinality: *ordinality, qual: qual.clone(), outer: *outer, width: *width, rel: rel.clone() }
         }
-        Plan::NestLoop { join, left, right, qual, left_width, right_width } => {
-            Plan::NestLoop { join: *join, left: on(left), right: on(right), qual: qual.clone(), left_width: *left_width, right_width: *right_width }
+        Plan::NestLoop { join, left, right, qual, left_width, right_width, method } => {
+            Plan::NestLoop { join: *join, left: on(left), right: on(right), qual: qual.clone(), left_width: *left_width, right_width: *right_width, method: method.clone() }
         }
         Plan::DiamondJoin { tree, .. } => map_lateral(tree, limit, f),
         Plan::Filter { input, qual } => Plan::Filter { input: on(input), qual: qual.clone() },

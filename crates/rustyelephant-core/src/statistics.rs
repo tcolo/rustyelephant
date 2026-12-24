@@ -1,0 +1,697 @@
+//! ANALYZE: what the values of each column look like, a port of the standard
+//! statistics of commands/analyze.c, and the sizes that pg_class shows.
+//!
+//! PostgreSQL's planner thinks in pages of heap files. There are none here:
+//! rows are in the leaves of trees. The number of pages is the one that the
+//! rows would fill in PostgreSQL, so that its cost constants keep their
+//! meaning.
+
+use crate::analyze::SessionInfo;
+use crate::catalog::{Catalog, Row, Table};
+use crate::error::PgResult;
+use crate::storage::{CATALOG_TREE, Storage, Txn, WriteMode, codec};
+use crate::types::{ArrayVal, DataType, Datum, compare_datums};
+use std::cmp::Ordering;
+use std::sync::{Arc, OnceLock};
+
+pub const KIND_MCV: i16 = 1;
+pub const KIND_HISTOGRAM: i16 = 2;
+pub const KIND_CORRELATION: i16 = 3;
+
+/// wider values are only counted
+const WIDTH_THRESHOLD: usize = 1024;
+
+/// A slot of a pg_statistic row
+#[derive(Debug, Clone, PartialEq)]
+pub struct Slot {
+    pub kind: i16,
+    /// "=" or "<"
+    pub op: u32,
+    pub numbers: Vec<f32>,
+    pub values: Vec<Datum>,
+}
+
+/// A row of pg_statistic
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnStats {
+    pub name: String,
+    pub typ: u32,
+    /// with the tables below this one
+    pub inherited: bool,
+    pub null_frac: f32,
+    pub width: i32,
+    pub distinct: f32,
+    pub slots: Vec<Slot>,
+}
+
+impl ColumnStats {
+    pub fn slot(&self, kind: i16) -> Option<&Slot> {
+        self.slots.iter().find(|s| s.kind == kind)
+    }
+    pub fn correlation(&self) -> Option<f32> {
+        self.slot(KIND_CORRELATION).and_then(|s| s.numbers.first().copied())
+    }
+}
+
+/// What is known of a table
+#[derive(Debug, Default)]
+pub struct TableStats {
+    /// reltuples; -1: never counted
+    pub tuples: f32,
+    /// relpages
+    pub pages: i32,
+    /// read when they are needed
+    bytes: Arc<Vec<u8>>,
+    columns: OnceLock<Vec<ColumnStats>>,
+}
+
+impl TableStats {
+    pub fn columns(&self) -> &[ColumnStats] {
+        self.columns.get_or_init(|| {
+            let mut r = codec::Reader::new(&self.bytes);
+            let mut out = Vec::new();
+            while !r.done() {
+                match read_column(&mut r) {
+                    Some(c) => out.push(c),
+                    None => break,
+                }
+            }
+            out
+        })
+    }
+
+    /// The statistics of a column, if it still has the type that they are of
+    pub fn column(&self, t: &Table, i: usize, inherited: bool) -> Option<&ColumnStats> {
+        self.position(t, i, inherited).map(|p| &self.columns()[p])
+    }
+
+    /// Where they are among those of the table
+    pub fn position(&self, t: &Table, i: usize, inherited: bool) -> Option<usize> {
+        let c = t.columns.get(i)?;
+        self.columns().iter().position(|s| s.name == c.name && s.typ == c.ty.oid() && s.inherited == inherited)
+    }
+
+    /// From its rows of the catalog, in their order
+    pub fn load(rows: &[Row]) -> Option<TableStats> {
+        let Datum::Text(sizes) = rows.first()?.get(2)? else { return None };
+        let (tuples, pages) = sizes.split_once(' ')?;
+        let mut bytes = Vec::new();
+        for r in rows {
+            let Datum::Bytea(b) = r.get(4)? else { return None };
+            bytes.extend_from_slice(b);
+        }
+        Some(TableStats { tuples: tuples.parse().ok()?, pages: pages.parse().ok()?, bytes: bytes.into(), columns: OnceLock::new() })
+    }
+}
+
+fn write_column(out: &mut Vec<u8>, c: &ColumnStats) {
+    let mut row = vec![Datum::Text(c.name.clone()), Datum::Oid(c.typ), Datum::Bool(c.inherited), Datum::Float4(c.null_frac), Datum::Int4(c.width), Datum::Float4(c.distinct)];
+    for s in &c.slots {
+        row.extend([Datum::Int2(s.kind), Datum::Oid(s.op), Datum::Int4(s.numbers.len() as i32), Datum::Int4(s.values.len() as i32)]);
+        row.extend(s.numbers.iter().map(|n| Datum::Float4(*n)));
+        row.extend(s.values.iter().cloned());
+    }
+    codec::encode_row(out, &row);
+}
+
+fn read_column(r: &mut codec::Reader) -> Option<ColumnStats> {
+    let mut row = codec::decode_row(r)?.into_iter();
+    let (Datum::Text(name), Datum::Oid(typ), Datum::Bool(inherited), Datum::Float4(null_frac), Datum::Int4(width), Datum::Float4(distinct)) = (row.next()?, row.next()?, row.next()?, row.next()?, row.next()?, row.next()?) else { return None };
+    let mut slots = Vec::new();
+    while let Some(k) = row.next() {
+        let (Datum::Int2(kind), Datum::Oid(op), Datum::Int4(n), Datum::Int4(v)) = (k, row.next()?, row.next()?, row.next()?) else { return None };
+        let numbers = (0..n).map(|_| if let Some(Datum::Float4(f)) = row.next() { Some(f) } else { None }).collect::<Option<Vec<_>>>()?;
+        let values = (0..v).map(|_| row.next()).collect::<Option<Vec<_>>>()?;
+        slots.push(Slot { kind, op, numbers, values });
+    }
+    Some(ColumnStats { name, typ, inherited, null_frac, width, distinct, slots })
+}
+
+/// Statistics are larger than a row can be: this much is in each
+const PIECE: usize = 3000;
+
+fn key(rel: u32, piece: usize) -> Vec<Datum> {
+    vec![Datum::Text(format!("\u{1}stats {rel} {piece:05}"))]
+}
+
+fn store(storage: &Storage, txn: &Txn, rel: u32, tuples: f32, pages: i32, bytes: Arc<Vec<u8>>) -> PgResult<()> {
+    remove(storage, txn, rel)?;
+    let none: &[u8] = &[];
+    let pieces = if bytes.is_empty() { vec![none] } else { bytes.chunks(PIECE).collect() };
+    for (i, p) in pieces.into_iter().enumerate() {
+        let k = key(rel, i);
+        let sizes = if i == 0 { format!("{tuples} {pages}") } else { String::new() };
+        let row = vec![k[0].clone(), Datum::Int8(rel as i64), Datum::Text(sizes), Datum::Text("stats".into()), Datum::Bytea(p.to_vec().into())];
+        storage.write(txn, CATALOG_TREE, k, WriteMode::Insert, Some(row))?;
+    }
+    Ok(())
+}
+
+fn rows(storage: &Storage, txn: &Txn, rel: u32) -> PgResult<Vec<Row>> {
+    let mut out = Vec::new();
+    while let Some(r) = storage.get(txn, CATALOG_TREE, &key(rel, out.len()))? {
+        out.push(r);
+    }
+    Ok(out)
+}
+
+pub fn remove(storage: &Storage, txn: &Txn, rel: u32) -> PgResult<()> {
+    for i in 0..rows(storage, txn, rel)?.len() {
+        storage.write(txn, CATALOG_TREE, key(rel, i), WriteMode::Delete, None)?;
+    }
+    Ok(())
+}
+
+fn of(storage: &Storage, txn: &Txn, rel: u32) -> PgResult<TableStats> {
+    Ok(TableStats::load(&rows(storage, txn, rel)?).unwrap_or(TableStats { tuples: -1.0, ..Default::default() }))
+}
+
+/// A column has another name
+pub fn rename_column(storage: &Storage, txn: &Txn, rel: u32, from: &str, to: &str) -> PgResult<()> {
+    let s = of(storage, txn, rel)?;
+    if !s.columns().iter().any(|c| c.name == from) {
+        return Ok(());
+    }
+    let mut bytes = Vec::new();
+    for c in s.columns() {
+        let name = if c.name == from { to.to_string() } else { c.name.clone() };
+        write_column(&mut bytes, &ColumnStats { name, ..c.clone() });
+    }
+    store(storage, txn, rel, s.tuples, s.pages, bytes.into())
+}
+
+/// TRUNCATE: the table is as if it was new, but the values that will be
+/// there are thought to be like those that were
+pub fn truncated(storage: &Storage, txn: &Txn, rel: u32) -> PgResult<()> {
+    let s = of(storage, txn, rel)?;
+    if s.tuples == -1.0 && s.pages == 0 { Ok(()) } else { store(storage, txn, rel, -1.0, 0, s.bytes) }
+}
+
+/// index_update_stats(), and VACUUM: the rows have been counted
+pub fn counted(storage: &Storage, txn: &Txn, t: &Table, rows: &[(Vec<Datum>, Row)], vacuum: bool) -> PgResult<()> {
+    if t.partitioned() {
+        return Ok(());
+    }
+    let s = of(storage, txn, t.oid)?;
+    let (n, pages) = heap_size(t, rows.iter().map(|r| &r.1));
+    let tuples = if n == 0 && s.tuples < 0.0 && !vacuum { -1.0 } else { n as f32 };
+    if (tuples, pages) == (s.tuples, s.pages) { Ok(()) } else { store(storage, txn, t.oid, tuples, pages, s.bytes) }
+}
+
+// ----------------------------------------------------------------------
+// The size that rows have in PostgreSQL
+// ----------------------------------------------------------------------
+
+fn align(n: usize, a: char) -> usize {
+    let to = match a {
+        'd' => 8,
+        'i' => 4,
+        's' => 2,
+        _ => 1,
+    };
+    n.div_ceil(to) * to
+}
+
+/// VARSIZE of a value of variable length, with its header of four bytes
+fn var_size(d: &Datum) -> usize {
+    match d {
+        Datum::Numeric(n) => {
+            let s = n.to_string();
+            let s = s.trim_start_matches('-');
+            if !s.starts_with(|c: char| c.is_ascii_digit()) {
+                return 6;
+            }
+            let (whole, part) = s.split_once('.').unwrap_or((s, ""));
+            // digits in base 10000, without the zeros at both ends
+            let (whole, scale) = (whole.trim_start_matches('0'), part.len());
+            let mut groups: Vec<bool> = Vec::new();
+            let head = whole.len() % 4;
+            if head > 0 {
+                groups.push(whole[..head].bytes().any(|c| c != b'0'));
+            }
+            groups.extend(whole.as_bytes()[head..].chunks(4).map(|g| g.iter().any(|c| *c != b'0')));
+            let weight = groups.len();
+            groups.extend(part.as_bytes().chunks(4).map(|g| g.iter().any(|c| *c != b'0')));
+            let first = groups.iter().position(|g| *g).unwrap_or(groups.len());
+            let digits = groups.iter().rposition(|g| *g).map_or(0, |l| l + 1 - first);
+            let weight = weight as i64 - first as i64 - 1;
+            4 + if scale <= 63 && (-64..=63).contains(&weight) { 2 } else { 4 } + 2 * digits
+        }
+        Datum::Text(s) => 4 + s.len(),
+        Datum::Bytea(b) => 4 + b.len(),
+        Datum::Bit(_) => 8 + d.to_text().map_or(0, |s| s.len().div_ceil(8)),
+        Datum::Array(a) => {
+            if a.vector {
+                return 24 + a.items.iter().map(|i| fixed_size(i).0).sum::<usize>();
+            }
+            if a.items.is_empty() {
+                return 16;
+            }
+            let mut n = 24;
+            if a.items.iter().any(Datum::is_null) {
+                n = align(n + a.items.len().div_ceil(8), 'd');
+            }
+            let row = crate::pgcat::type_row(a.elem_oid);
+            let al = row.map_or('i', |r| r.align);
+            for i in a.items.iter().filter(|i| !i.is_null()) {
+                let size = match row.map_or(-1, |r| r.len) {
+                    -1 => var_size(i),
+                    len => len as usize,
+                };
+                n = align(align(n, al) + size, al);
+            }
+            n
+        }
+        Datum::Record(r) => {
+            let mut n = 24;
+            for v in r.vals.iter().filter(|v| !v.is_null()) {
+                let (size, al) = fixed_size(v);
+                n = align(n, al) + size;
+            }
+            n
+        }
+        Datum::Jsonb(j) => {
+            use crate::adt::json::Jb;
+            // convertToJsonb(): a scalar is in an array of one
+            4 + match &**j {
+                j @ (Jb::Arr(_) | Jb::Obj(_)) => json_size(j, 0),
+                j => json_size(&Jb::Arr(vec![j.clone()]), 0),
+            }
+        }
+        d => 4 + d.to_text().map_or(0, |s| s.len()),
+    }
+}
+
+/// convertJsonbValue(): the bytes that a value takes at an offset
+fn json_size(j: &crate::adt::json::Jb, at: usize) -> usize {
+    use crate::adt::json::Jb;
+    let pad = at.next_multiple_of(4) - at;
+    let all = |start: usize, items: &mut dyn Iterator<Item = &Jb>| items.fold(start, |n, x| n + json_size(x, n)) - at;
+    match j {
+        Jb::Null | Jb::Bool(_) => 0,
+        Jb::Str(s) => s.len(),
+        Jb::Num(n) => pad + var_size(&Datum::Numeric(n.clone())),
+        Jb::Arr(v) => all(at + pad + 4 + 4 * v.len(), &mut v.iter()),
+        Jb::Obj(v) => all(at + pad + 4 + 8 * v.len() + v.iter().map(|(k, _)| k.len()).sum::<usize>(), &mut v.iter().map(|(_, x)| x)),
+    }
+}
+
+/// The size of a value whose type is not at hand
+fn fixed_size(d: &Datum) -> (usize, char) {
+    match d {
+        Datum::Bool(_) => (1, 'c'),
+        Datum::Int2(_) => (2, 's'),
+        Datum::Int4(_) | Datum::Float4(_) | Datum::Date(_) | Datum::Oid(_) | Datum::Reg(..) | Datum::Enum(..) => (4, 'i'),
+        Datum::Int8(_) | Datum::Float8(_) | Datum::Time(_) | Datum::Timestamp(_) | Datum::TimestampTz(_) => (8, 'd'),
+        Datum::Interval(_) => (16, 'd'),
+        d => match short(var_size(d)) {
+            (n, true) => (n, 'c'),
+            (n, false) => (n, 'i'),
+        },
+    }
+}
+
+/// VARATT_CAN_MAKE_SHORT: with a header of one byte
+fn short(size: usize) -> (usize, bool) {
+    if size - 3 <= 127 { (size - 3, true) } else { (size, false) }
+}
+
+/// A value as it is in a heap tuple: its size and alignment
+fn stored_size(d: &Datum, ty: &DataType) -> (usize, char) {
+    let ty = crate::pgtype::base_type(ty);
+    let row = crate::pgcat::type_row(ty.oid());
+    match row.map_or(-1, |r| r.len) {
+        -1 => {
+            let mut n = var_size(d);
+            if let (DataType::Char(w), Datum::Text(s)) = (&ty, d) {
+                n += (*w as usize).saturating_sub(s.chars().count());
+            }
+            match short(n) {
+                (n, true) => (n, 'c'),
+                (n, false) => (n, row.map_or('i', |r| r.align)),
+            }
+        }
+        len => (len.max(1) as usize, row.map_or('i', |r| r.align)),
+    }
+}
+
+/// estimate_rel_size(): the rows that a table has now, the pages that they
+/// would fill, and how many rows the planner expects there
+pub fn estimate_size(cat: &Catalog, t: &Table, exact: bool) -> (f64, f64, f64) {
+    let mut heap = Heap::default();
+    let mut measure = |r: Option<&Row>| {
+        if let Some(r) = r {
+            heap.add(t, r);
+        }
+        (heap.rows as f64, heap.pages as f64)
+    };
+    let size = if t.partitioned() { None } else { cat.storage.0.as_ref().and_then(|s| s.size(t.oid, exact, &mut measure)) };
+    let (rows, pages) = size.unwrap_or((0.0, 0.0));
+    let mut pages = pages.ceil();
+    let stats: Option<&TableStats> = cat.stats.get(&t.oid).map(|s| &**s);
+    let known = stats.map_or(-1.0, |s| s.tuples as f64);
+    if pages < 10.0 && known < 0.0 && !cat.children.contains_key(&t.oid) {
+        pages = 10.0;
+    }
+    let counted = stats.map_or(0.0, |s| s.pages as f64);
+    let density = if known >= 0.0 && counted > 0.0 {
+        known / counted
+    } else {
+        let width = |i: usize| {
+            let ty = &t.columns[i].ty;
+            stats.and_then(|s| s.column(t, i, false).or_else(|| s.column(t, i, true))).map(|c| c.width).filter(|w| *w > 0).unwrap_or_else(|| crate::selfuncs::type_width(ty.oid(), crate::syscat::typmod_of(ty)))
+        };
+        (8168 / ((0..t.columns.len()).map(width).sum::<i32>() + 28)).max(1) as f64
+    };
+    (rows, pages, if pages == 0.0 { 0.0 } else { (density * pages).round_ties_even() })
+}
+
+/// How many rows there are, and the pages that they fill
+fn heap_size<'r>(t: &Table, rows: impl Iterator<Item = &'r Row>) -> (usize, i32) {
+    let mut h = Heap::default();
+    rows.for_each(|r| h.add(t, r));
+    (h.rows, h.pages)
+}
+
+/// The pages of a table as rows are added at its end
+#[derive(Default)]
+struct Heap {
+    rows: usize,
+    pages: i32,
+    free: usize,
+}
+
+impl Heap {
+    fn add(&mut self, t: &Table, r: &Row) {
+        const EMPTY: usize = 8192 - 24;
+        self.rows += 1;
+        let mut size = 0usize;
+        let mut nulls = false;
+        for (c, d) in t.columns.iter().zip(r) {
+            if d.is_null() {
+                nulls = true;
+                continue;
+            }
+            let (s, al) = stored_size(d, &c.ty);
+            // (a large value moves to the TOAST table)
+            size = if s > 2032 { size.next_multiple_of(4) + 18 } else { align(size, al) + s };
+        }
+        let head = align(23 + if nulls { t.columns.len().div_ceil(8) } else { 0 }, 'd');
+        let size = align(head + size, 'd') + 4;
+        if self.free < size {
+            self.pages += 1;
+            self.free = EMPTY;
+        }
+        self.free = self.free.saturating_sub(size);
+    }
+}
+
+// ----------------------------------------------------------------------
+// ANALYZE
+// ----------------------------------------------------------------------
+
+/// default_statistics_target
+fn target(info: &SessionInfo) -> usize {
+    info.settings.get("default_statistics_target").and_then(|v| v.parse().ok()).unwrap_or(100)
+}
+
+/// acquire_sample_rows(): some of the rows, in their order
+fn sample(rows: Vec<Row>, wanted: usize) -> Vec<Row> {
+    if rows.len() <= wanted {
+        return rows;
+    }
+    // each set of `wanted` rows is as likely as any other
+    let (mut left, mut need) = (rows.len(), wanted);
+    let mut seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1;
+    let mut out = Vec::with_capacity(wanted);
+    for r in rows {
+        // xorshift64*
+        seed ^= seed >> 12;
+        seed ^= seed << 25;
+        seed ^= seed >> 27;
+        let u = seed.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11;
+        if (u as f64 / (1u64 << 53) as f64) * (left as f64) < need as f64 {
+            out.push(r);
+            need -= 1;
+        }
+        left -= 1;
+    }
+    out
+}
+
+/// The name under which the statistics of a table have those of an
+/// expression in one of its indexes
+pub fn index_column(index: u32, key: usize) -> String {
+    format!("\u{1}{index}/{key}")
+}
+
+/// compute_index_stats()
+fn expressions(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, t: &Table, rows: &[Row], total: f64, target: usize) -> PgResult<Vec<ColumnStats>> {
+    let mut out = Vec::new();
+    for i in t.indexes.iter().filter(|i| i.columns.contains(&crate::catalog::EXPR)) {
+        let Ok(rule) = cat.index_rules.get(cat, t, i) else { continue };
+        let mut found: Vec<Row> = Vec::new();
+        for r in rows {
+            found.extend(crate::indexing::values(storage, txn, (cat, info), t, i, r)?);
+        }
+        let share = if rows.is_empty() { 0.0 } else { found.len() as f64 / rows.len() as f64 };
+        for k in (0..i.columns.len()).filter(|&k| i.columns[k] == crate::catalog::EXPR && !found.is_empty()) {
+            crate::interrupt::check_for_interrupts()?;
+            out.extend(column(&index_column(i.oid, k), &rule.types[k], found.iter().map(|r| &r[k]), found.len(), total * share, target, false));
+        }
+    }
+    Ok(out)
+}
+
+/// do_analyze_rel(): `columns`: only these (none: all)
+pub fn analyze(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, t: &Table, columns: &[String]) -> PgResult<()> {
+    let target = target(info);
+    // (std_typanalyze() asks for 300 rows for each value to keep)
+    let wanted = (300 * target).max(100);
+    let mut found: Vec<ColumnStats> = Vec::new();
+    let old = of(storage, txn, t.oid)?;
+    let (mut tuples, mut pages) = (0.0, 0);
+    if !t.partitioned() {
+        let rows: Vec<Row> = storage.scan(txn, t.oid)?.into_iter().map(|r| r.1).collect();
+        let (n, p) = heap_size(t, rows.iter());
+        (tuples, pages) = (n as f64, p);
+        let rows = sample(rows, wanted);
+        found.extend(columns_of(t, columns, &rows, tuples, target, false)?);
+        if columns.is_empty() {
+            found.extend(expressions(storage, txn, cat, info, t, &rows, tuples, target)?);
+        }
+    }
+    let family = cat.inheritors(t);
+    if family.len() > 1 {
+        // acquire_inherited_sample_rows()
+        let mut all: Vec<Row> = Vec::new();
+        for c in family.iter().filter(|c| !c.partitioned()) {
+            let map = t.map_to(c);
+            all.extend(storage.scan(txn, c.oid)?.into_iter().map(|(_, r)| match &map {
+                Some(m) => m.iter().map(|&i| r[i].clone()).collect(),
+                None => r,
+            }));
+        }
+        let n = all.len() as f64;
+        let rows = sample(all, wanted);
+        found.extend(columns_of(t, columns, &rows, n, target, true)?);
+        if t.partitioned() {
+            (tuples, pages) = (n, -1);
+        }
+    }
+    // what is known of other columns stays, and of those without rows now
+    let keep = old.columns().iter().filter(|o| t.column_index(&o.name).is_some() && !found.iter().any(|f| f.name == o.name && f.inherited == o.inherited)).cloned().collect::<Vec<_>>();
+    found.extend(keep);
+    found.sort_by_key(|c| (t.column_index(&c.name).unwrap_or(usize::MAX), c.inherited));
+    let mut bytes = Vec::new();
+    found.iter().for_each(|c| write_column(&mut bytes, c));
+    store(storage, txn, t.oid, tuples as f32, pages, bytes.into())
+}
+
+fn columns_of(t: &Table, only: &[String], rows: &[Row], total: f64, target: usize, inherited: bool) -> PgResult<Vec<ColumnStats>> {
+    let mut out = Vec::new();
+    if rows.is_empty() {
+        return Ok(out);
+    }
+    for (i, c) in t.columns.iter().enumerate() {
+        // (virtual columns are not stored)
+        if (!only.is_empty() && !only.contains(&c.name)) || c.generated == Some(crate::generated::VIRTUAL) {
+            continue;
+        }
+        crate::interrupt::check_for_interrupts()?;
+        out.extend(column(&c.name, &c.ty, rows.iter().map(|r| r.get(i).unwrap_or(&Datum::Null)), rows.len(), total, target, inherited));
+    }
+    Ok(out)
+}
+
+/// compute_scalar_stats(), compute_distinct_stats() and
+/// compute_trivial_stats()
+pub fn column<'v>(name: &str, ty: &DataType, values: impl Iterator<Item = &'v Datum>, sampled: usize, total: f64, target: usize, inherited: bool) -> Option<ColumnStats> {
+    let base = crate::pgtype::base_type(ty);
+    let row = crate::pgcat::type_row(base.oid())?;
+    let varlena = row.len == -1;
+    let (mut nulls, mut width, mut wide) = (0usize, 0usize, 0usize);
+    let mut kept: Vec<(&Datum, usize)> = Vec::new();
+    for v in values {
+        if v.is_null() {
+            nulls += 1;
+            continue;
+        }
+        if varlena {
+            let n = stored_size(v, ty).0;
+            width += n;
+            if n > WIDTH_THRESHOLD {
+                wide += 1;
+                continue;
+            }
+        }
+        kept.push((v, kept.len()));
+    }
+    let present = sampled - nulls;
+    let mut s = ColumnStats { name: name.to_string(), typ: ty.oid(), inherited, null_frac: 1.0, width: if varlena { 0 } else { row.len as i32 }, distinct: 0.0, slots: vec![] };
+    if present == 0 {
+        return (nulls > 0).then_some(s);
+    }
+    s.null_frac = (nulls as f64 / sampled as f64) as f32;
+    if varlena {
+        s.width = (width as f64 / present as f64) as i32;
+    }
+    let op = |n: &str| crate::pgcat::parse_oper::oper(n, base.oid(), base.oid()).ok().map(|o| o.oid);
+    let Some(eq) = op("=") else { return Some(s) };
+    if kept.is_empty() {
+        // all of them too wide: thought to be different
+        s.distinct = -(1.0 - s.null_frac);
+        return Some(s);
+    }
+    let less = op("<");
+    // groups of equal values: where each starts, and how many they are
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let mut xy = 0.0;
+    if less.is_some() {
+        kept.sort_by(|a, b| compare_datums(a.0, b.0).then(a.1.cmp(&b.1)));
+        for (i, (v, at)) in kept.iter().enumerate() {
+            xy += i as f64 * *at as f64;
+            match groups.last_mut() {
+                Some(g) if compare_datums(kept[g.0].0, v) == Ordering::Equal => g.1 += 1,
+                _ => groups.push((i, 1)),
+            }
+        }
+    } else {
+        for (i, (v, _)) in kept.iter().enumerate() {
+            match groups.iter().position(|g| compare_datums(kept[g.0].0, v) == Ordering::Equal) {
+                Some(g) => groups[g].1 += 1,
+                None if groups.len() < 2 * target.max(5) => groups.push((i, 1)),
+                None => {}
+            }
+        }
+    }
+    let distinct = groups.len();
+    let mut common: Vec<(usize, usize)> = groups.iter().filter(|g| g.1 > 1).copied().collect();
+    let multiple = common.len();
+    // the most frequent first, and of those as frequent the first
+    common.sort_by_key(|g| std::cmp::Reverse(g.1));
+    common.truncate(target);
+    let mut d = if multiple == 0 {
+        -(1.0 - s.null_frac as f64)
+    } else if wide == 0 && multiple == distinct {
+        distinct as f64
+    } else {
+        // Haas and Stokes
+        let f1 = (distinct - multiple + wide) as f64;
+        let d = f1 + multiple as f64;
+        let n = present as f64;
+        let all = total * (1.0 - s.null_frac as f64);
+        let e = if all > 0.0 { n * d / ((n - f1) + f1 * n / all) } else { 0.0 };
+        (e.max(d).min(all) + 0.5).floor()
+    };
+    s.distinct = d as f32;
+    if s.distinct as f64 > 0.1 * total {
+        d = -(s.distinct as f64 / total);
+        s.distinct = d as f32;
+    }
+    if !(common.len() == distinct && wide == 0 && s.distinct > 0.0 && common.len() <= target) {
+        let counts: Vec<usize> = common.iter().map(|g| g.1).collect();
+        common.truncate(worth_keeping(&counts, s.distinct as f64, s.null_frac as f64, sampled, total));
+    }
+    if !common.is_empty() {
+        s.slots.push(Slot { kind: KIND_MCV, op: eq, numbers: common.iter().map(|g| (g.1 as f64 / sampled as f64) as f32).collect(), values: common.iter().map(|g| kept[g.0].0.clone()).collect() });
+    }
+    let Some(less) = less else { return Some(s) };
+    let bounds = (distinct - common.len()).min(target + 1);
+    if bounds >= 2 {
+        let gone: std::collections::HashSet<usize> = common.iter().map(|g| g.0).collect();
+        let rest: Vec<&Datum> = groups.iter().filter(|g| !gone.contains(&g.0)).flat_map(|g| &kept[g.0..g.0 + g.1]).map(|v| v.0).collect();
+        let values = (0..bounds).map(|i| rest[i * (rest.len() - 1) / (bounds - 1)].clone()).collect();
+        s.slots.push(Slot { kind: KIND_HISTOGRAM, op: less, numbers: vec![], values });
+    }
+    if kept.len() > 1 {
+        let n = kept.len() as f64;
+        let x = (n - 1.0) * n / 2.0;
+        let x2 = (n - 1.0) * n * (2.0 * n - 1.0) / 6.0;
+        let c = (n * xy - x * x) / (n * x2 - x * x);
+        s.slots.push(Slot { kind: KIND_CORRELATION, op: less, numbers: vec![c as f32], values: vec![] });
+    }
+    Some(s)
+}
+
+/// analyze_mcv_list(): how many of the values are more common than those that
+/// are not in the list
+fn worth_keeping(counts: &[usize], distinct: f64, null_frac: f64, sampled: usize, total: f64) -> usize {
+    let mut n = counts.len();
+    if sampled as f64 == total || total <= 1.0 {
+        return n;
+    }
+    let distinct = if distinct < 0.0 { -distinct * total } else { distinct };
+    let size = sampled as f64;
+    while n > 0 {
+        let sum: usize = counts[..n - 1].iter().sum();
+        let mut selec = (1.0 - sum as f64 / size - null_frac).clamp(0.0, 1.0);
+        let others = distinct - (n as f64 - 1.0);
+        if others > 1.0 {
+            selec /= others;
+        }
+        let count = counts[n - 1] as f64;
+        let k = total * count / size;
+        let variance = size * k * (total - k) * (total - size) / (total * total * (total - 1.0));
+        if count > selec * size + 2.0 * variance.sqrt() + 0.5 {
+            break;
+        }
+        n -= 1;
+    }
+    n
+}
+
+/// Values as the array that pg_statistic has
+pub fn array(values: &[Datum], ty: &DataType) -> Datum {
+    ArrayVal::new(values.to_vec(), &crate::pgtype::base_type(ty))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stats(v: &[Option<i32>]) -> ColumnStats {
+        let d: Vec<Datum> = v.iter().map(|x| x.map_or(Datum::Null, Datum::Int4)).collect();
+        column("a", &DataType::Int4, d.iter(), d.len(), d.len() as f64, 100, false).unwrap()
+    }
+
+    #[test]
+    fn unique_and_common_values() {
+        let s = stats(&(0..1000).map(Some).collect::<Vec<_>>());
+        assert_eq!((s.distinct, s.null_frac, s.width), (-1.0, 0.0, 4));
+        assert_eq!(s.slot(KIND_HISTOGRAM).unwrap().values.len(), 101);
+        assert_eq!(s.correlation(), Some(1.0));
+        let s = stats(&[Some(1), Some(1), Some(2), Some(2), Some(2), None]);
+        assert_eq!(s.distinct, -(2.0 / 6.0));
+        assert_eq!(s.slot(KIND_MCV).unwrap().values, vec![Datum::Int4(2), Datum::Int4(1)]);
+        let mut b = Vec::new();
+        write_column(&mut b, &s);
+        assert_eq!(read_column(&mut codec::Reader::new(&b)), Some(s));
+    }
+
+    #[test]
+    fn sizes() {
+        let n = |s: &str| var_size(&crate::types::datum_from_text(s, &DataType::Numeric(None)).unwrap());
+        assert_eq!([n("0"), n("1"), n("10000"), n("12345.678"), n("0.0001")], [6, 8, 8, 12, 8]);
+    }
+}

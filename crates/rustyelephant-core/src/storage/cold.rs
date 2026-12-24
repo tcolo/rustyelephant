@@ -336,6 +336,44 @@ impl Entry {
         Ok(self.file.find(key)?.filter(|&i| !self.dead.has(i)))
     }
 
+    /// The least and the greatest value of the keys' first column, also of
+    /// rows that are dead by now
+    pub(super) fn ends(&self, first: &mut Option<Datum>, last: &mut Option<Datum>) {
+        let is = |a: &Datum, b: &Option<Datum>, o| b.as_ref().is_none_or(|b| crate::types::compare_datums(a, b) == o);
+        if is(&self.file.first[0], first, Ordering::Less) {
+            *first = Some(self.file.first[0].clone());
+        }
+        if is(&self.file.last[0], last, Ordering::Greater) {
+            *last = Some(self.file.last[0].clone());
+        }
+    }
+
+    pub(super) fn some_rows(&self) -> PgResult<Vec<Row>> {
+        Ok(self.file.read(0..BLOCK.min(self.file.rows))?.into_iter().map(|r| r.1).collect())
+    }
+
+    /// Up to `n` of its rows in a range of keys, from its start or its end,
+    /// in that order; and the key of the last one if there may be more
+    fn rows_from(&self, range: &KeyRange, back: bool, n: usize) -> PgResult<(Vec<(Key, Row)>, Option<Key>)> {
+        let (mut r, mut out) = (self.file.range(range)?, Vec::new());
+        while !r.is_empty() && out.len() < n {
+            let some = (n as u64).clamp(1, BLOCK).min(r.end - r.start);
+            let part = if back { r.end - some..r.end } else { r.start..r.start + some };
+            if back { r.end = part.start } else { r.start = part.end }
+            // (few rows: they may be in the block that is at hand)
+            let rows = if some <= 8 { part.clone().map(|i| self.file.row(i)).collect::<PgResult<Vec<_>>>()? } else { self.file.read(part.clone())? };
+            let mut live: Vec<_> = part.zip(rows).filter(|(i, _)| !self.dead.has(*i)).map(|x| x.1).collect();
+            if back {
+                live.reverse();
+            }
+            out.append(&mut live);
+        }
+        let more = out.len() > n || !r.is_empty();
+        out.truncate(n);
+        let last = out.last().filter(|_| more).map(|r| r.0.clone());
+        Ok((out, last))
+    }
+
     /// Its rows, or those in a range of keys
     fn rows(&self, range: Option<&KeyRange>, out: &mut Vec<(Key, Row)>) -> PgResult<()> {
         let r = match range {
@@ -576,6 +614,28 @@ pub(super) fn merged(mut rows: Vec<(Key, Row)>, files: &[Entry], range: Option<&
         rows.sort_by(|a, b| cmp(&a.0, &b.0));
     }
     Ok(rows)
+}
+
+/// Some rows of a range, from its start or its end: `rows` are those of the
+/// tree, up to the key `last` if there may be more. The answer ends where the
+/// first of all sources does.
+pub(super) fn merged_some(mut rows: Vec<(Key, Row)>, last: Option<Key>, files: &[Entry], range: &KeyRange, back: bool, n: usize) -> PgResult<(Vec<(Key, Row)>, Option<Key>)> {
+    if files.is_empty() {
+        return Ok((rows, last));
+    }
+    let order = |a: &Key, b: &Key| if back { cmp(b, a) } else { cmp(a, b) };
+    let mut ends: Vec<Key> = last.into_iter().collect();
+    for e in files {
+        let (some, last) = e.rows_from(range, back, n)?;
+        rows.extend(some);
+        ends.extend(last);
+    }
+    rows.sort_by(|a, b| order(&a.0, &b.0));
+    let end = ends.into_iter().min_by(order);
+    if let Some(end) = &end {
+        rows.retain(|r| order(&r.0, end) != Ordering::Greater);
+    }
+    Ok((rows, end))
 }
 
 /// Marks a tree as worked on, until it is dropped

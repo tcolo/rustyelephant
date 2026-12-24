@@ -229,6 +229,10 @@ pub enum BExpr {
     /// several tables
     TableOid,
     Const(Datum),
+    /// a condition of row-level security: those of a lower level are
+    /// evaluated first, and before the statement's own unless these cannot
+    /// tell anything about the row (RestrictInfo.security_level)
+    Secure { level: u32, expr: Box<BExpr> },
     /// column of the current input row
     Column(usize),
     /// column of an enclosing query's row (correlated subquery):
@@ -337,6 +341,11 @@ pub struct Rel {
     pub cols: Vec<(String, DataType)>,
     /// its virtual generated columns, until they are expanded
     pub virt: crate::generated::Virtual,
+    /// a view with security_barrier
+    pub barrier: bool,
+    /// how many subqueries around it became part of the query (EXPLAIN
+    /// counts them)
+    pub pulled: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -354,7 +363,7 @@ pub enum Plan {
     /// this join is itself given that way, or `base` NULLs, and then the row
     /// of the left side
     Lateral { join: JoinType, left: Box<Plan>, right: Box<Plan>, qual: Option<BExpr>, base: usize, left_width: usize, right_width: usize },
-    NestLoop { join: JoinType, left: Box<Plan>, right: Box<Plan>, qual: Option<BExpr>, left_width: usize, right_width: usize },
+    NestLoop { join: JoinType, left: Box<Plan>, right: Box<Plan>, qual: Option<BExpr>, left_width: usize, right_width: usize, method: Method },
     /// three or more relations joined at once, by Lookup & Expand; `tree` is
     /// the tree of inner joins that it stands for
     DiamondJoin { tree: Box<Plan>, spec: std::sync::Arc<crate::diamond::Spec> },
@@ -405,7 +414,7 @@ pub enum Plan {
     WorkTableScan { id: usize, rel: std::sync::Arc<Rel> },
     /// Scan of the table's primary-key tree restricted to key ranges
     /// (one per IN-list value); the original WHERE stays as a Filter above.
-    IndexScan { table: String, index: String, ranges: Vec<KeyRangeExpr>, rel: std::sync::Arc<Rel> },
+    IndexScan { table: String, index: String, ranges: Vec<KeyRangeExpr>, rel: std::sync::Arc<Rel>, order: ScanOrder },
     /// Nested loop whose inner side is a primary-key lookup with keys
     /// computed from the outer row (a parameterized index scan).
     IndexNestLoop {
@@ -420,7 +429,47 @@ pub enum Plan {
         left_width: usize,
         right_width: usize,
         rel: std::sync::Arc<Rel>,
+        /// shown as a bitmap scan
+        bitmap: bool,
     },
+}
+
+/// How a join of two plans runs
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Method {
+    /// not planned: hashed if it can be
+    #[default]
+    Auto,
+    /// `keep`: EXPLAIN shows that the inner rows are kept (Materialize)
+    Loop { keep: bool },
+    Hash,
+    /// both sides are in the order of the keys
+    Merge(std::sync::Arc<Merge>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Merge {
+    pub keys: Vec<MergeKey>,
+    /// a Materialize node on the inner side
+    pub keep: bool,
+}
+
+/// left = right, each over the rows of its side
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergeKey {
+    pub left: BExpr,
+    pub right: BExpr,
+    pub desc: bool,
+}
+
+/// The order in which an index scan gives the rows
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScanOrder {
+    /// that of the table: a bitmap scan
+    #[default]
+    Table,
+    Forward,
+    Backward,
 }
 
 /// What an Append adds to each row
@@ -551,6 +600,7 @@ impl BExpr {
                 whens: whens.iter().map(|(a, b)| (a.transform(f), b.transform(f))).collect(),
                 else_expr: else_expr.as_ref().map(|x| Box::new(x.transform(f))),
             },
+            BExpr::Secure { level, expr } => BExpr::Secure { level: *level, expr: t(expr) },
             BExpr::Domain { expr, checks } => BExpr::Domain { expr: t(expr), checks: checks.clone() },
             BExpr::Cast { expr, from, to, explicit } => BExpr::Cast { expr: t(expr), from: from.clone(), to: to.clone(), explicit: *explicit },
             BExpr::Context { expr, context } => BExpr::Context { expr: t(expr), context: context.clone() },
@@ -600,8 +650,19 @@ impl BExpr {
         if sub { None } else { Some(cols) }
     }
 
+    /// The condition itself, whatever its security level
+    pub fn bare(&self) -> &BExpr {
+        match self {
+            BExpr::Secure { expr, .. } => expr,
+            e => e,
+        }
+    }
+
     /// Renumber current-row columns.
     pub fn map_columns(&self, m: &dyn Fn(usize) -> usize) -> BExpr {
+        if self.columns_used().is_none() {
+            return crate::rewrite::move_columns(self, m);
+        }
         self.transform(&mut |e| match e {
             BExpr::Column(i) => Some(BExpr::Column(m(*i))),
             _ => None,

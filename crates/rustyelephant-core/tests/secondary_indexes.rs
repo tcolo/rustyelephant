@@ -29,6 +29,12 @@ fn session() -> Session {
     Session::new(Database::new("postgres"), "postgres")
 }
 
+/// Read tables only through indexes where that is possible, or never
+fn force(s: &mut Session, index: bool) {
+    let (on, off) = if index { ("on", "off") } else { ("off", "on") };
+    ok(s, &format!("SET enable_indexscan = {on}; SET enable_bitmapscan = off; SET enable_seqscan = {off}"));
+}
+
 #[test]
 fn unique_constraints_use_their_index() {
     let mut s = session();
@@ -64,6 +70,8 @@ fn create_and_drop_index() {
     }
     ok(&mut s, "CREATE INDEX ON p (city)");
     ok(&mut s, "CREATE INDEX p_age_city ON p (age, city)");
+    // (small tables: the planner would often just read them)
+    force(&mut s, true);
     assert!(plan(&mut s, "SELECT * FROM p WHERE city = 'c3'").starts_with("Index Scan using p_city_idx on p"));
     assert!(plan(&mut s, "SELECT * FROM p WHERE age = 7 AND city = 'c7'").starts_with("Index Scan using p_age_city"));
     assert!(plan(&mut s, "SELECT * FROM p WHERE age BETWEEN 3 AND 5").contains("p_age_city"));
@@ -99,6 +107,8 @@ fn joins_through_secondary_indexes() {
     for i in 0..400 {
         ok(&mut s, &format!("INSERT INTO ord VALUES ({i}, {}, 'o{i}')", (i * 7) % 60));
     }
+    force(&mut s, true);
+    ok(&mut s, "SET enable_hashjoin = off; SET enable_mergejoin = off");
     let q = "SELECT c.id, o.id FROM cust c JOIN ord o ON o.cust = c.id";
     let p = plan(&mut s, q);
     assert!(p.contains("Index Scan using ord_cust on ord"), "{p}");
@@ -106,9 +116,9 @@ fn joins_through_secondary_indexes() {
     assert!(plan(&mut s, lq).contains("ord_cust"));
     for q in [q, lq, "SELECT count(*) FROM cust c WHERE EXISTS (SELECT 1 FROM ord o WHERE o.cust = c.id)"] {
         let on = sorted(ok(&mut s, q));
-        ok(&mut s, "SET enable_indexscan = off");
+        force(&mut s, false);
         let off = sorted(ok(&mut s, q));
-        ok(&mut s, "SET enable_indexscan = on");
+        force(&mut s, true);
         assert_eq!(on, off, "{q}");
     }
 }
@@ -159,9 +169,9 @@ fn random_workload_keeps_indexes_consistent() {
                 "SELECT x.id, y.id FROM w x JOIN w y ON y.a = x.c".to_string(),
             ] {
                 let on = sorted(ok(&mut s, &q));
-                ok(&mut s, "SET enable_indexscan = off");
+                force(&mut s, false);
                 let off = sorted(ok(&mut s, &q));
-                ok(&mut s, "SET enable_indexscan = on");
+                force(&mut s, true);
                 assert_eq!(on, off, "step {step}: {q}");
             }
             // the unique index agrees with the data

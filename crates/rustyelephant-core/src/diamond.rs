@@ -18,10 +18,10 @@ use std::collections::{BTreeMap, HashMap};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
     Off,
-    /// joins of three or more relations that would be hash joins
+    /// joins of three or more relations that are hash joins
     #[default]
     On,
-    /// also those that would look up each row in an index
+    /// all inner joins on equality: the planner is told to use no others
     Force,
 }
 
@@ -89,13 +89,19 @@ fn checks(rest: &[BExpr], offsets: &[usize], shape: &Shape) -> Vec<Vec<usize>> {
     checks
 }
 
+/// A join that this one can stand for: a hash join. Others are chosen for the
+/// order of their rows, which something above may count on.
+fn hashed(p: &Plan) -> bool {
+    matches!(p, Plan::NestLoop { join: JoinType::Inner, method: Method::Hash | Method::Auto, .. })
+}
+
 /// The relations of a tree of inner joins, with where their columns start,
 /// and its conditions over the joined row
 /// (None if a condition cannot be moved to it: a correlated subquery knows the
 /// columns by their places)
 fn flatten<'p>(p: &'p Plan, offset: usize, rels: &mut Vec<(&'p Plan, usize)>, quals: &mut Vec<BExpr>) -> Option<()> {
     match p {
-        Plan::NestLoop { join: JoinType::Inner, left, right, qual, left_width, .. } => {
+        Plan::NestLoop { left, right, qual, left_width, .. } if hashed(p) => {
             flatten(left, offset, rels, quals)?;
             flatten(right, offset + left_width, rels, quals)?;
             if offset > 0 && qual.as_ref().is_some_and(|q| q.columns_used().is_none()) {
@@ -121,7 +127,7 @@ pub fn relations(tree: &Plan) -> Vec<&Plan> {
     walk(tree, &mut rels);
     fn walk<'p>(p: &'p Plan, rels: &mut Vec<&'p Plan>) {
         match p {
-            Plan::NestLoop { join: JoinType::Inner, left, right, .. } => {
+            Plan::NestLoop { left, right, .. } if hashed(p) => {
                 walk(left, rels);
                 walk(right, rels);
             }
@@ -141,7 +147,10 @@ fn spec(p: &Plan) -> Option<Spec> {
     flatten(p, 0, &mut rels, &mut quals)?;
     // (a file is joined in batches of columns, which only this join does)
     let least = if rels.iter().any(|r| crate::vector::chain(r.0, None)) { 2 } else { 3 };
-    if rels.len() < least || quals.iter().any(has_volatile) {
+    // (a condition of row-level security must be checked before others, and
+    // this join has an order of its own)
+    let secured = |q: &BExpr| matches!(q, BExpr::Secure { .. });
+    if rels.len() < least || quals.iter().any(|q| has_volatile(q) || secured(q)) {
         return None;
     }
     let offsets: Vec<usize> = rels.iter().map(|r| r.1).collect();
@@ -198,55 +207,26 @@ pub fn choose(p: &mut Plan, mode: Mode) {
     if mode == Mode::Off {
         return;
     }
-    if matches!(p, Plan::NestLoop { join: JoinType::Inner, .. } | Plan::IndexNestLoop { join: JoinType::Inner, .. }) {
-        let candidate = if mode == Mode::Force { without_lookups(p) } else { None };
-        if let Some(spec) = spec(candidate.as_ref().unwrap_or(p)) {
-            let mut tree = candidate.unwrap_or_else(|| std::mem::replace(p, Plan::Result));
-            below(&mut tree, mode);
-            *p = Plan::DiamondJoin { tree: Box::new(tree), spec: std::sync::Arc::new(spec) };
-            return;
-        }
+    if hashed(p)
+        && let Some(spec) = spec(p)
+    {
+        let mut tree = std::mem::replace(p, Plan::Result);
+        below(&mut tree, mode);
+        *p = Plan::DiamondJoin { tree: Box::new(tree), spec: std::sync::Arc::new(spec) };
+        return;
     }
     children(p, &mut |c| choose(c, mode));
 }
 
 /// The relations below a tree of joins
 fn below(p: &mut Plan, mode: Mode) {
+    let joined = hashed(p);
     match p {
-        Plan::NestLoop { join: JoinType::Inner, left, right, .. } => {
+        Plan::NestLoop { left, right, .. } if joined => {
             below(left, mode);
             below(right, mode);
         }
         p => choose(p, mode),
-    }
-}
-
-/// The tree with joins of sequential scans in place of index lookups
-fn without_lookups(p: &Plan) -> Option<Plan> {
-    match p {
-        Plan::IndexNestLoop { join: JoinType::Inner, left, table, qual, left_width, right_width, rel, .. } => Some(Plan::NestLoop {
-            join: JoinType::Inner,
-            left: Box::new(without_lookups(left).unwrap_or_else(|| (**left).clone())),
-            right: Box::new(Plan::SeqScan { table: table.clone(), rel: rel.clone() }),
-            qual: qual.clone(),
-            left_width: *left_width,
-            right_width: *right_width,
-        }),
-        Plan::NestLoop { join: JoinType::Inner, left, right, qual, left_width, right_width } => {
-            let (l, r) = (without_lookups(left), without_lookups(right));
-            if l.is_none() && r.is_none() {
-                return None;
-            }
-            Some(Plan::NestLoop {
-                join: JoinType::Inner,
-                left: Box::new(l.unwrap_or_else(|| (**left).clone())),
-                right: Box::new(r.unwrap_or_else(|| (**right).clone())),
-                qual: qual.clone(),
-                left_width: *left_width,
-                right_width: *right_width,
-            })
-        }
-        _ => None,
     }
 }
 

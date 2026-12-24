@@ -102,6 +102,11 @@ pub fn describe(path: &str) -> PgResult<Vec<(String, DataType)>> {
     Ok(f.fields().iter().map(|f| (f.name.clone(), type_of(f.kind))).collect())
 }
 
+/// For the planner: how many rows there are
+pub fn file_rows(path: &str) -> f64 {
+    File::open(path.as_ref()).map_or(1000.0, |f| f.rows() as f64)
+}
+
 /// COPY TO (FORMAT vortex)
 pub fn write_file(path: &str, columns: &[(String, DataType)], rows: &[Row]) -> PgResult<()> {
     if !path.starts_with('/') {
@@ -349,6 +354,8 @@ fn compile(e: &BExpr, l: &Layout, env: &Env) -> Option<(Fast, Kind)> {
     let truth = |x: &BExpr| sub(x).filter(|x| x.1 == Kind::Bool).map(|x| x.0);
     let comparable = |a: Kind, b: Kind| a == b || is_int(a) && is_int(b) || is_decimal(a) && is_decimal(b);
     Some(match e {
+        // (conditions are checked one after the other, in the order they have)
+        BExpr::Secure { expr, .. } => return compile(expr, l, env),
         BExpr::Column(c) => {
             let at = l.cols.iter().position(|x| x == c)?;
             (Fast::Col(at), l.kinds[at]?)
@@ -745,8 +752,11 @@ fn uses<'e>(exprs: impl IntoIterator<Item = &'e BExpr>) -> Option<BTreeSet<usize
     })
 }
 
-/// A condition as one that the file can check
+/// A condition as one that the file can check. It does so before all others,
+/// those of row-level security too: that tells nothing about hidden rows, as
+/// comparing a column with a constant neither fails nor calls a function.
 fn pushable(c: &BExpr, f: &File, env: &Env) -> Option<Pred> {
+    let c = c.bare();
     let column = |e: &BExpr| match e {
         BExpr::Column(i) => Some(*i),
         BExpr::Cast { expr, from, to, .. } if crate::optimizer::keeps_order(from, to) => match &**expr {

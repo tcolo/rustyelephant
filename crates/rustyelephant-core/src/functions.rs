@@ -924,6 +924,7 @@ fn drop_found(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, k
     let mut views: Vec<String> = Vec::new();
     let mut functions: Vec<Arc<Function>> = Vec::new();
     let mut triggers: Vec<(String, u32)> = Vec::new();
+    let mut policies: Vec<(String, u32)> = Vec::new();
     let mut indexes: Vec<(String, String, String)> = Vec::new();
     for f in &found {
         let deps = dependents(cat, info, f.oid);
@@ -944,6 +945,13 @@ fn drop_found(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, k
                     }
                 }
                 Dependent::Function(_) => {}
+                Dependent::Policy(_, _, oid) => {
+                    let what = d.describe();
+                    lines.push((what.clone(), String::new()));
+                    if !policies.iter().any(|x| x.1 == oid) {
+                        policies.push((what, oid));
+                    }
+                }
                 Dependent::Trigger(what, oid) => {
                     lines.push((what.clone(), String::new()));
                     triggers.push((what, oid));
@@ -972,7 +980,7 @@ fn drop_found(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, k
                 .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
         }
     }
-    let extra: Vec<String> = functions.iter().map(|g| format!("function {}", g.signature())).chain(views.iter().map(|v| format!("view {}", names::shown(v)))).chain(triggers.iter().map(|t| t.0.clone())).chain(indexes.iter().map(|i| i.2.clone())).collect();
+    let extra: Vec<String> = functions.iter().map(|g| format!("function {}", g.signature())).chain(views.iter().map(|v| format!("view {}", names::shown(v)))).chain(triggers.iter().map(|t| t.0.clone())).chain(indexes.iter().map(|i| i.2.clone())).chain(policies.iter().map(|p| p.0.clone())).collect();
     if !extra.is_empty() {
         r.notices.push(("NOTICE", crate::engine::cascade_notice(&extra)));
     }
@@ -982,6 +990,8 @@ fn drop_found(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, k
     }
     let gone: Vec<&crate::trigger::Trigger> = cat.triggers.values().flat_map(|l| l.iter()).filter(|t| triggers.iter().any(|x| x.1 == t.oid)).collect();
     crate::trigger::drop_all(storage, txn, &gone)?;
+    let gone: Vec<&crate::policy::Policy> = crate::policy::all(cat).filter(|p| policies.iter().any(|x| x.1 == p.oid)).collect();
+    crate::policy::drop_all(storage, txn, &gone)?;
     for (t, i, _) in &indexes {
         let t = &cat.tables[t];
         if let Some(i) = t.indexes.iter().find(|x| x.name == *i) {
@@ -1052,6 +1062,8 @@ pub enum Dependent {
     Relation(String),
     /// its description and its oid
     Trigger(String, u32),
+    /// its table, name and oid
+    Policy(String, String, u32),
 }
 
 impl Dependent {
@@ -1061,6 +1073,7 @@ impl Dependent {
             Dependent::Function(f) => format!("function {}", f.signature()),
             Dependent::Relation(t) => format!("table {}", names::shown(t)),
             Dependent::Table(t, _) | Dependent::Trigger(t, _) => t.clone(),
+            Dependent::Policy(t, p, _) => format!("policy {} on table {}", quote_identifier(p), names::shown(t)),
             Dependent::Index(t, i) => format!("index {}", names::shown(&names::beside(t, i))),
         }
     }
@@ -1195,6 +1208,11 @@ pub fn dependents(cat: &Catalog, info: &SessionInfo, oid: u32) -> Vec<Dependent>
     out.extend(cat.views.values().filter(|v| view_calls(cat, info, v).contains(&oid)).map(|v| (v.oid, Dependent::View(v.name.clone()))));
     out.extend(cat.functions.values().filter(|f| f.oid != oid && body_calls(cat, info, f).contains(&oid)).map(|f| (f.oid, Dependent::Function(f.clone()))));
     out.extend(cat.triggers.values().flat_map(|l| l.iter()).filter(|t| t.func == oid).map(|t| (t.oid, Dependent::Trigger(crate::trigger::describe(cat, t), t.oid))));
+    for p in crate::policy::all(cat).filter(|p| crate::policy::calls(cat, info, p).contains(&oid)) {
+        if let Some(t) = cat.table_by_oid(p.rel) {
+            out.push((p.oid, Dependent::Policy(t.name.clone(), p.name.clone(), p.oid)));
+        }
+    }
     out.sort_by_key(|x| x.0);
     out.into_iter().map(|x| x.1).collect()
 }

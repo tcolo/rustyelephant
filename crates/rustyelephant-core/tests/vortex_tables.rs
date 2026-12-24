@@ -93,6 +93,24 @@ fn compare(s: &mut Session, r: &mut Rng, what: &str) {
         "SELECT count(*) FROM @ x JOIN @ y ON x.id = y.a JOIN @ z ON y.id = z.a".into(),
         "SELECT id FROM @ ORDER BY id DESC LIMIT 7".into(),
     ];
+    // the first and the last of an index: in that order, piece by piece
+    let n = 1 + r.below(40);
+    for sql in [
+        format!("SELECT id FROM @ ORDER BY id LIMIT {n}"),
+        format!("SELECT * FROM @ ORDER BY id DESC LIMIT {n} OFFSET 3"),
+        format!("SELECT id, c FROM @ WHERE id > {x} ORDER BY id LIMIT {n}"),
+        format!("SELECT id, c FROM @ WHERE id <= {x} ORDER BY id DESC LIMIT {n}"),
+        format!("SELECT id FROM @ WHERE id BETWEEN {x} AND {} ORDER BY id", x + 70),
+        format!("SELECT a FROM @ WHERE a >= {} ORDER BY a LIMIT {n}", r.below(200)),
+        "SELECT min(id), max(id) FROM @".into(),
+    ] {
+        ok(s, "SET enable_seqscan = off; SET enable_sort = off");
+        let both = ["h", "v"].map(|t| ok(s, &sql.replace('@', t)));
+        ok(s, "RESET enable_seqscan; RESET enable_sort");
+        // (as text: NaN is not equal to itself)
+        assert_eq!(format!("{:?}", both[0]), format!("{:?}", both[1]), "{what}: {sql}");
+        assert_eq!(format!("{:?}", ok(s, &sql.replace('@', "v"))), format!("{:?}", both[0]), "{what}: {sql}");
+    }
     for sql in list.drain(..) {
         let want = sorted(ok(s, &sql.replace('@', "h")));
         for set in ["on", "off"] {
