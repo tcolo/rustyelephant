@@ -12,6 +12,7 @@ pub mod roles;
 pub mod scram;
 pub mod guc_names;
 pub mod datetime;
+pub mod dest;
 pub mod domains;
 pub mod datetime_ops;
 pub mod ast;

@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard};
-use wal::{WalOp, WalRecord, WalWriter};
+use wal::{OpLog, WalOp, WalRecord, WalWriter};
 
 /// Tree holding the system catalog (table definitions).
 pub const CATALOG_TREE: TreeId = 1;
@@ -119,7 +119,7 @@ pub struct Txn {
 #[derive(Debug, Default)]
 struct Done {
     undo: Vec<(TreeId, Key, UndoLoc)>,
-    ops: Vec<WalOp>,
+    ops: OpLog,
     created: Vec<TreeId>,
     dropped: Vec<TreeId>,
     /// tables whose index set this transaction changes (CREATE/DROP INDEX);
@@ -496,7 +496,7 @@ impl Inner {
 
     fn commit_conflicts(&self, txn: &Txn, since: usize) -> bool {
         let changed = |t: &TreeId| self.ddl_change.get(t).is_some_and(|c| *c > txn.snapshot.get());
-        txn.done.borrow().ops[since..].iter().any(|op| matches!(op, WalOp::Put { tree, .. } | WalOp::Delete { tree, .. } if changed(tree)))
+        txn.done.borrow().ops.trees(since).any(|t| changed(&t))
             || txn.done.borrow().ddl.iter().any(|t| self.last_write.get(t).is_some_and(|c| *c > txn.snapshot.get()))
     }
 
@@ -711,7 +711,7 @@ impl Inner {
                 let _ = fs::remove_file(p);
             }
         }
-        txn.done.borrow_mut().ops.clear();
+        txn.done.borrow_mut().ops.truncate(0);
         txn.done.borrow_mut().dropped.clear();
         self.xacts.insert(txn.oxid, XState::Aborted);
         self.active.remove(&txn.oxid);
@@ -970,16 +970,7 @@ impl Storage {
         g.release_row_locks(txn, m.row_locks);
         g.release_locks(txn, m.locks);
         if txn.done.borrow().wrote.len() != m.wrote {
-            let still: BTreeSet<TreeId> = txn
-                .done
-                .borrow()
-                .ops
-                .iter()
-                .filter_map(|op| match op {
-                    WalOp::Put { tree, .. } | WalOp::Delete { tree, .. } => Some(*tree),
-                    _ => None,
-                })
-                .collect();
+            let still: BTreeSet<TreeId> = txn.done.borrow().ops.trees(0).collect();
             txn.done.borrow_mut().wrote.retain(|t| still.contains(t));
         }
         self.cv.notify_all();
@@ -1033,16 +1024,7 @@ impl Storage {
         // Index builds and writers of the same table must not overlap: the
         // builder would miss the writer's rows, or the writer would skip the
         // new index. Whoever commits second retries (optimistic DDL locking).
-        let written: BTreeSet<TreeId> = txn
-            .done
-            .borrow()
-            .ops
-            .iter()
-            .filter_map(|op| match op {
-                WalOp::Put { tree, .. } | WalOp::Delete { tree, .. } => Some(*tree),
-                _ => None,
-            })
-            .collect();
+        let written: BTreeSet<TreeId> = txn.done.borrow().ops.trees(0).collect();
         if g.commit_conflicts(&txn, 0) {
             let _ = g.finish_abort(&txn);
             self.cv.notify_all();
@@ -1050,8 +1032,8 @@ impl Storage {
         }
         let csn = g.last_csn + 1;
         if let Some(w) = g.wal.as_mut() {
-            w.append(&WalRecord::Commit { oxid: txn.oxid, csn, ops: std::mem::take(&mut txn.done.borrow_mut().ops) });
-            if let Err(e) = w.flush(true) {
+            let ops = std::mem::take(&mut txn.done.borrow_mut().ops);
+            if let Err(e) = w.commit(txn.oxid, csn, &ops).and_then(|()| w.flush(true)) {
                 let _ = g.finish_abort(&txn);
                 self.cv.notify_all();
                 return Err(e);
@@ -1647,6 +1629,7 @@ impl Storage {
         {
             *def = settled;
         }
+        let mut logged = false;
         let moved = mode == WriteMode::Move;
         let mode = if moved { WriteMode::Delete } else { mode };
         let mut g = self.lock();
@@ -1732,9 +1715,18 @@ impl Storage {
                 if mode != WriteMode::Insert {
                     return Ok(Write::NotFound);
                 }
-                let row = row.clone().expect("row for insert");
+                let row = row.take().expect("row for insert");
+                txn.done.borrow_mut().ops.put(tree, &key, &row);
+                logged = true;
+                let undone = |e| {
+                    let n = txn.done.borrow().ops.len();
+                    txn.done.borrow_mut().ops.truncate(n - 1);
+                    Err(e)
+                };
                 let t = LeafTuple::new(key.clone(), TupleHdr { xact: own, deleted: false, undo: 0 }, row);
-                Btrees::check_tuple_size(&t)?;
+                if let Err(e) = Btrees::check_tuple_size(&t) {
+                    return undone(e);
+                }
                 let loc = g.undo.push(UndoRec { writer: own, prev: None, moved: false });
                 let mut t = t;
                 t.hdr.undo = loc;
@@ -1745,16 +1737,17 @@ impl Storage {
                 };
                 if let Err(e) = bt.insert(tree, t, &dead) {
                     g.undo.recs.pop_back();
-                    return Err(e);
+                    return undone(e);
                 }
                 loc
             }
         };
         txn.done.borrow_mut().undo.push((tree, key.clone(), loc));
-        txn.done.borrow_mut().ops.push(match mode {
-            WriteMode::Delete => WalOp::Delete { tree, key },
-            _ => WalOp::Put { tree, key, row: row.unwrap() },
-        });
+        match &row {
+            _ if logged => {}
+            Some(row) if mode != WriteMode::Delete => txn.done.borrow_mut().ops.put(tree, &key, row),
+            _ => txn.done.borrow_mut().ops.push(WalOp::Delete { tree, key }),
+        }
         Ok(Write::Done)
     }
 

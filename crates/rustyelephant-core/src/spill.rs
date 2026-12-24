@@ -15,13 +15,13 @@ use crate::error::{PgError, PgResult};
 use crate::exec::sort_cmp;
 use crate::storage::codec::{self, Reader};
 use crate::types::{ArrayVal, Datum, RecordVal, RowDesc};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering as Atomic};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 // ----------------------------------------------------------------------
 // Files (fd.c, buffile.c)
@@ -33,7 +33,18 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     /// temp_file_limit in bytes, and what this session's files take
     static LIMIT: Cell<Option<u64>> = const { Cell::new(None) };
-    static USED: Cell<u64> = const { Cell::new(0) };
+    static USED: RefCell<Arc<AtomicU64>> = RefCell::default();
+}
+
+/// The session whose statement runs on this thread from now on: what its
+/// files take is counted here. (They can outlive the statement, and end on
+/// another thread)
+pub fn set_session(used: &Arc<AtomicU64>) {
+    USED.with(|u| {
+        if !Arc::ptr_eq(&u.borrow(), used) {
+            *u.borrow_mut() = used.clone();
+        }
+    });
 }
 
 /// Where the files go: a data directory's own place for them. What an earlier
@@ -65,6 +76,7 @@ struct TempFile {
     /// not written yet
     buf: Vec<u8>,
     written: u64,
+    used: Arc<AtomicU64>,
     #[cfg_attr(unix, allow(dead_code))]
     path: PathBuf,
 }
@@ -82,7 +94,7 @@ impl TempFile {
         let file = o.open(&path).or_else(|_| std::fs::create_dir_all(&dir).and_then(|()| o.open(&path))).map_err(|e| failed("create", e))?;
         #[cfg(unix)]
         std::fs::remove_file(&path).map_err(|e| failed("unlink", e))?;
-        Ok(TempFile { file, buf: Vec::new(), written: 0, path })
+        Ok(TempFile { file, buf: Vec::new(), written: 0, used: USED.with(|u| u.borrow().clone()), path })
     }
 
     fn write(&mut self, bytes: &[u8]) -> PgResult<()> {
@@ -98,12 +110,12 @@ impl TempFile {
         // FileWriteV()
         let n = self.buf.len() as u64;
         if let Some(limit) = LIMIT.get()
-            && USED.get() + n > limit
+            && self.used.load(Atomic::Relaxed) + n > limit
         {
             return Err(PgError::new("53400", format!("temporary file size exceeds \"temp_file_limit\" ({}kB)", limit / 1024)));
         }
         self.file.write_all(&self.buf).map_err(|e| failed("write to", e))?;
-        USED.set(USED.get() + n);
+        self.used.fetch_add(n, Atomic::Relaxed);
         self.written += n;
         self.buf.clear();
         // (a buffer for each of many files would be much)
@@ -131,7 +143,7 @@ impl TempFile {
 
 impl Drop for TempFile {
     fn drop(&mut self) {
-        USED.set(USED.get().saturating_sub(self.written));
+        self.used.fetch_sub(self.written, Atomic::Relaxed);
         #[cfg(not(unix))]
         let _ = std::fs::remove_file(&self.path);
     }
@@ -314,7 +326,11 @@ struct Position {
 
 impl Position {
     fn new(chunk: usize) -> Position {
-        Position { at: 0, buf: Vec::new(), used: 0, chunk }
+        Position::from(0, chunk)
+    }
+
+    fn from(at: u64, chunk: usize) -> Position {
+        Position { at, buf: Vec::new(), used: 0, chunk }
     }
 
     /// The next row
@@ -427,16 +443,118 @@ pub struct Store {
     bytes: usize,
     rows: Vec<Row>,
     file: Option<RowFile>,
+    /// where every BLOCK-th row starts in the file
+    marks: Vec<u64>,
+    /// the blocks that were read last, for get(): their numbers, rows, and
+    /// when they were used
+    blocks: Vec<(usize, Vec<Row>, u64)>,
+    clock: u64,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Store({} rows)", self.len())
+    }
+}
+
+const BLOCK: usize = 64;
+const BLOCKS: usize = 8;
+
+/// The rows of a result that is too large for the memory, on their way to
+/// the client
+#[derive(Clone)]
+pub struct Stored(pub Arc<Mutex<Store>>);
+
+impl std::fmt::Debug for Stored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Stored")
+    }
+}
+
+impl PartialEq for Stored {
+    fn eq(&self, o: &Stored) -> bool {
+        Arc::ptr_eq(&self.0, &o.0)
+    }
 }
 
 impl Store {
     pub fn new(limit: f64) -> Store {
-        Store { limit: limit as usize, bytes: 0, rows: vec![], file: None }
+        Store { limit: limit as usize, bytes: 0, rows: vec![], file: None, marks: vec![], blocks: vec![], clock: 0 }
+    }
+
+    /// Rows that are in memory already stay there
+    pub fn of(rows: Vec<Row>) -> Store {
+        Store { rows, ..Store::new(f64::INFINITY) }
+    }
+
+    /// The rows, if they are in memory
+    pub fn into_rows(self) -> Result<Vec<Row>, Store> {
+        if self.file.is_some() { Err(self) } else { Ok(self.rows) }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Any row, by its number
+    #[inline]
+    pub fn get(&mut self, i: usize) -> PgResult<&Row> {
+        if self.file.is_none() {
+            return Ok(&self.rows[i]);
+        }
+        let k = self.block(i / BLOCK)?;
+        Ok(&self.blocks[k].1[i % BLOCK])
+    }
+
+    fn block(&mut self, n: usize) -> PgResult<usize> {
+        self.clock += 1;
+        if let Some(k) = self.blocks.iter().position(|b| b.0 == n) {
+            self.blocks[k].2 = self.clock;
+            return Ok(k);
+        }
+        let f = self.file.as_mut().expect("it has a file");
+        f.finish()?;
+        let end = self.marks.get(n + 1).copied().unwrap_or(f.file.written);
+        let mut p = Position::from(self.marks[n], (end - self.marks[n]) as usize);
+        let mut rows = Vec::with_capacity(BLOCK);
+        while rows.len() < BLOCK
+            && let Some(r) = p.next(f)?
+        {
+            rows.push(r);
+        }
+        let k = if self.blocks.len() < BLOCKS {
+            self.blocks.push((0, vec![], 0));
+            self.blocks.len() - 1
+        } else {
+            (0..BLOCKS).min_by_key(|k| self.blocks[*k].2).expect("there are some")
+        };
+        self.blocks[k] = (n, rows, self.clock);
+        Ok(k)
+    }
+
+    /// The first `n` values of a row, which nobody asks for again
+    pub fn take(&mut self, i: usize, n: usize) -> PgResult<Row> {
+        if self.file.is_none() {
+            return Ok(self.rows[i][..n].iter_mut().map(|d| std::mem::replace(d, Datum::Null)).collect());
+        }
+        Ok(self.get(i)?[..n].to_vec())
+    }
+
+    fn write(f: &mut RowFile, marks: &mut Vec<u64>, row: &Row) -> PgResult<()> {
+        if f.len() % BLOCK == 0 {
+            marks.push(f.size());
+        }
+        f.push(row)
     }
 
     pub fn push(&mut self, row: Row) -> PgResult<()> {
         if let Some(f) = &mut self.file {
-            return f.push(&row);
+            // (the last block grows)
+            if f.len() % BLOCK != 0 {
+                let last = f.len() / BLOCK;
+                self.blocks.retain(|b| b.0 != last);
+            }
+            return Store::write(f, &mut self.marks, &row);
         }
         self.bytes += tuple_len(&row) + 16;
         self.rows.push(row);
@@ -444,7 +562,7 @@ impl Store {
             // dumptuples()
             let mut f = RowFile::create()?;
             for r in std::mem::take(&mut self.rows) {
-                f.push(&r)?;
+                Store::write(&mut f, &mut self.marks, &r)?;
             }
             self.file = Some(f);
         }
@@ -780,7 +898,7 @@ mod tests {
         for mem in [1e9, 40000.0] {
             assert_eq!(sort(mem, Some(1500)).0[..1500], all[..1500]);
         }
-        assert_eq!(USED.get(), 0);
+        assert_eq!(USED.with(|u| u.borrow().load(Atomic::Relaxed)), 0);
     }
 
     #[test]
@@ -818,6 +936,6 @@ mod tests {
         assert_eq!(e.message, "temporary file size exceeds \"temp_file_limit\" (100kB)");
         drop(s);
         set_limit(None);
-        assert_eq!(USED.get(), 0);
+        assert_eq!(USED.with(|u| u.borrow().load(Atomic::Relaxed)), 0);
     }
 }

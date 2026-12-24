@@ -174,6 +174,8 @@ pub struct SessionInfo {
     pub temp: std::sync::Arc<names::Temporary>,
     /// how many cursors got a name ("<unnamed portal 1>")
     pub portals: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// what the session's temporary files take, in bytes
+    pub temp_files: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// the transition tables of a trigger function
     pub transitions: std::sync::Arc<Vec<crate::trigger::Transition>>,
     /// the open cursors

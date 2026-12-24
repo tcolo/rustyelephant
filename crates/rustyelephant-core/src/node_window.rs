@@ -5,19 +5,20 @@
 //! nth_value, with RESPECT/IGNORE NULLS), plus the btree in_range support
 //! functions that RANGE offset frames compare with.
 //!
-//! Each window clause is processed in turn over the whole input: the rows
-//! are sorted (stably) by its partition and order keys, as the Sort below
-//! each WindowAgg node does, and the window's functions are computed per
-//! partition. The output keeps the order of the last sort; each row is
-//! followed by the window function results in reverse order (so that
-//! `BExpr::WindowRef(k)` is `row[len - 1 - k]`).
+//! The windows work one after the other: each sorts its rows (stably) by its
+//! partition and order keys, as the Sort below each WindowAgg node does,
+//! keeps one partition at a time, in memory or on disk (spill.rs), and goes
+//! through it row by row. The output keeps the order of the last sort; each
+//! row is followed by the results of all window functions in reverse order
+//! (so that `BExpr::WindowRef(k)` is `row[len - 1 - k]`).
 
 use crate::ast::{FrameExclude, FrameMode};
 use crate::catalog::Row;
 use crate::error::{PgError, PgResult, code};
-use crate::exec::{ExecCtx, Outer, eval, sort_cmp};
+use crate::exec::{ExecCtx, Outer, eval};
 use crate::node_agg as na;
 use crate::plan::{FrameBoundSpec, WinFunc, WinKind, WindowClause};
+use crate::spill::{RowSort, SortColumn, Store};
 use crate::types::{Datum, compare_datums};
 use std::cmp::Ordering;
 
@@ -33,98 +34,182 @@ fn same_all(a: &[Datum], b: &[Datum]) -> bool {
     a.iter().zip(b).all(|(x, y)| same(x, y))
 }
 
-pub fn exec_window_agg(rows: Vec<Row>, windows: &[WindowClause], funcs: &[WinFunc], ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec<Row>> {
-    let n = rows.len();
-    let mut results: Vec<Vec<Datum>> = vec![vec![Datum::Null; funcs.len()]; n];
-    let mut order: Vec<usize> = (0..n).collect();
-    for (wi, w) in windows.iter().enumerate() {
-        let wfuncs: Vec<usize> = (0..funcs.len()).filter(|&f| funcs[f].winref == wi).collect();
-        if wfuncs.is_empty() {
-            continue;
-        }
-        // the Sort below this WindowAgg: partition keys, then order keys
-        let mut pkeys = Vec::with_capacity(n);
-        let mut okeys = Vec::with_capacity(n);
-        for r in &rows {
-            let mut p = Vec::with_capacity(w.partition.len());
-            for e in &w.partition {
-                p.push(eval(e, r, ctx, outer)?);
-            }
-            let mut o = Vec::with_capacity(w.order.len());
-            for k in &w.order {
-                o.push(eval(&k.expr, r, ctx, outer)?);
-            }
-            pkeys.push(p);
-            okeys.push(o);
-        }
-        if !w.partition.is_empty() || !w.order.is_empty() {
-            order.sort_by(|&a, &b| {
-                for (x, y) in pkeys[a].iter().zip(&pkeys[b]) {
-                    let c = sort_cmp(x, y, false, false);
-                    if c != Ordering::Equal {
-                        return c;
-                    }
-                }
-                for (i, k) in w.order.iter().enumerate() {
-                    let c = sort_cmp(&okeys[a][i], &okeys[b][i], k.desc, k.nulls_first);
-                    if c != Ordering::Equal {
-                        return c;
-                    }
-                }
-                Ordering::Equal
+/// The windows of a WindowAgg, to which its input goes row by row
+pub struct Windows<'a> {
+    windows: Vec<Window<'a>>,
+    /// how many results follow each row
+    results: usize,
+    env: Env<'a>,
+}
+
+#[derive(Clone, Copy)]
+struct Env<'a> {
+    ctx: &'a ExecCtx<'a>,
+    outer: Option<&'a Outer<'a>>,
+}
+
+type Sink<'s> = dyn FnMut(Row) -> PgResult<bool> + 's;
+
+/// One window clause, with the functions that use it. The rows that it keeps
+/// have more values after the results: those of the partition's and the
+/// order's keys, and then the arguments of each function and its filter
+struct Window<'a> {
+    clause: &'a WindowClause,
+    funcs: Vec<Func<'a>>,
+    /// the length of a row with its results
+    width: Option<usize>,
+    /// the input comes in the order of the keys
+    sorted: bool,
+    sort: Option<RowSort>,
+    part: Store,
+    /// the values of the partition's keys
+    key: Vec<Datum>,
+    offsets: Option<(Option<Datum>, Option<Datum>)>,
+}
+
+struct Func<'a> {
+    f: &'a WinFunc,
+    /// which function it is: its result is so far from the end of a row
+    number: usize,
+    /// where its arguments are, after the keys, and behind them the filter
+    args: std::ops::Range<usize>,
+}
+
+impl<'a> Windows<'a> {
+    /// `sorted`: the input is in the order that the first window wants
+    pub fn new(windows: &'a [WindowClause], funcs: &'a [WinFunc], sorted: bool, ctx: &'a ExecCtx<'a>, outer: Option<&'a Outer<'a>>) -> Windows<'a> {
+        let work_mem = ctx.memory().0;
+        let mut of = Vec::new();
+        for (i, clause) in windows.iter().enumerate() {
+            let mut at = clause.partition.len() + clause.order.len();
+            let own = funcs.iter().enumerate().filter(|(_, f)| f.winref == i).map(|(number, f)| {
+                let args = at..at + f.args.len();
+                at = args.end + 1;
+                Func { f, number, args }
             });
+            let own: Vec<Func> = own.collect();
+            if !own.is_empty() {
+                let sorted = i == 0 && sorted || clause.partition.is_empty() && clause.order.is_empty();
+                of.push(Window { clause, funcs: own, width: None, sorted, sort: None, part: Store::new(work_mem), key: vec![], offsets: None });
+            }
         }
-        // the functions' arguments, evaluated once per row
-        let mut args: Vec<Vec<Vec<Datum>>> = Vec::with_capacity(wfuncs.len());
-        let mut filters: Vec<Vec<bool>> = Vec::with_capacity(wfuncs.len());
-        for &f in &wfuncs {
-            let mut fa = Vec::with_capacity(n);
-            let mut ff = Vec::with_capacity(n);
-            for r in &rows {
-                let mut v = Vec::with_capacity(funcs[f].args.len());
-                for a in &funcs[f].args {
-                    v.push(eval(a, r, ctx, outer)?);
-                }
-                fa.push(v);
-                ff.push(match &funcs[f].filter {
-                    Some(e) => eval(e, r, ctx, outer)? == Datum::Bool(true),
-                    None => true,
-                });
-            }
-            args.push(fa);
-            filters.push(ff);
-        }
-        let mut offsets: Option<(Option<Datum>, Option<Datum>)> = None;
-        let mut start = 0;
-        while start < n {
-            let mut end = start + 1;
-            while end < n && same_all(&pkeys[order[start]], &pkeys[order[end]]) {
-                end += 1;
-            }
-            let part: Vec<usize> = order[start..end].to_vec();
-            if offsets.is_none() {
-                // begin_partition(): the frame offsets, once per scan
-                offsets = Some(frame_offsets(w, ctx, outer)?);
-            }
-            let (so, eo) = offsets.as_ref().unwrap();
-            let p = Partition::new(&part, &okeys, w);
-            for (j, &f) in wfuncs.iter().enumerate() {
-                let vals = compute(&funcs[f], &p, w, so.as_ref(), eo.as_ref(), &args[j], &filters[j])?;
-                for (pos, v) in vals.into_iter().enumerate() {
-                    results[part[pos]][f] = v;
-                }
-            }
-            start = end;
-        }
+        Windows { windows: of, results: funcs.len(), env: Env { ctx, outer } }
     }
-    let mut out = Vec::with_capacity(n);
-    let mut rows: Vec<Option<Row>> = rows.into_iter().map(Some).collect();
-    for i in order {
-        let mut r = rows[i].take().unwrap();
-        r.extend(results[i].iter().rev().cloned());
-        out.push(r);
+
+    /// Another row
+    pub fn push(&mut self, mut row: Row, sink: &mut Sink) -> PgResult<bool> {
+        row.extend(std::iter::repeat_n(Datum::Null, self.results));
+        push(&mut self.windows, row, self.env, sink)
     }
-    Ok(out)
+
+    /// There are no more rows, or none that have anything to do with those
+    /// so far
+    pub fn end(&mut self, sink: &mut Sink) -> PgResult<bool> {
+        end(&mut self.windows, self.env, sink)
+    }
+}
+
+/// A row for the first of some windows; the last one's go out
+fn push(windows: &mut [Window], mut row: Row, env: Env, sink: &mut Sink) -> PgResult<bool> {
+    let Some((w, rest)) = windows.split_first_mut() else { return sink(row) };
+    let Env { ctx, outer } = env;
+    let width = *w.width.get_or_insert(row.len());
+    // each expression is evaluated once per row
+    row.reserve_exact(w.funcs.last().map_or(0, |f| f.args.end + 1));
+    for e in w.clause.partition.iter().chain(w.clause.order.iter().map(|k| &k.expr)) {
+        row.push(eval(e, &row, ctx, outer)?);
+    }
+    for f in &w.funcs {
+        for e in &f.f.args {
+            row.push(eval(e, &row, ctx, outer)?);
+        }
+        row.push(match &f.f.filter {
+            Some(e) => Datum::Bool(eval(e, &row, ctx, outer)? == Datum::Bool(true)),
+            None => Datum::Bool(true),
+        });
+    }
+    if w.sorted {
+        return w.add(row, rest, env, sink);
+    }
+    let clause = w.clause;
+    let sort = w.sort.get_or_insert_with(|| {
+        let keys = clause.partition.iter().map(|_| (false, false)).chain(clause.order.iter().map(|k| (k.desc, k.nulls_first)));
+        let by = keys.enumerate().map(|(i, (desc, nulls_first))| SortColumn { column: width + i, desc, nulls_first });
+        RowSort::new(by.collect(), ctx.memory().0, None)
+    });
+    sort.push(row)?;
+    Ok(true)
+}
+
+fn end(windows: &mut [Window], env: Env, sink: &mut Sink) -> PgResult<bool> {
+    let Some((w, rest)) = windows.split_first_mut() else { return Ok(true) };
+    if let Some(mut s) = w.sort.take()
+        && !s.finish(&mut |r| w.add(r, rest, env, sink))?
+    {
+        return Ok(false);
+    }
+    Ok(w.partition(rest, env, sink)? && end(rest, env, sink)?)
+}
+
+impl Window<'_> {
+    /// The next row in the order of the keys
+    fn add(&mut self, row: Row, rest: &mut [Window], env: Env, sink: &mut Sink) -> PgResult<bool> {
+        let n = self.clause.partition.len();
+        if n > 0 {
+            let key = &row[self.width.expect("it had a row")..][..n];
+            if self.part.is_empty() || !same_all(&self.key, key) {
+                self.key = key.to_vec();
+                if !self.partition(rest, env, sink)? {
+                    return Ok(false);
+                }
+            }
+        }
+        self.part.push(row)?;
+        Ok(true)
+    }
+
+    /// All rows of a partition are there: ExecWindowAgg() for each
+    fn partition(&mut self, rest: &mut [Window], env: Env, sink: &mut Sink) -> PgResult<bool> {
+        let part = std::mem::replace(&mut self.part, Store::new(env.ctx.memory().0));
+        if part.is_empty() {
+            return Ok(true);
+        }
+        let width = self.width.expect("it had a row");
+        if self.offsets.is_none() {
+            // begin_partition(): the frame offsets, once per scan
+            self.offsets = Some(frame_offsets(self.clause, env.ctx, env.outer)?);
+        }
+        let (so, eo) = self.offsets.as_ref().expect("just made");
+        let n = part.len();
+        let mut p = Partition { part, n, w: self.clause, keys: width + self.clause.partition.len(), group: Group { number: 0, start: 0, end: 0 } };
+        let frame = &self.clause.frame;
+        let framed = |f: &Func| matches!(f.f.kind, WinKind::FirstValue | WinKind::LastValue | WinKind::NthValue | WinKind::Agg(_));
+        let ranked = |f: &Func| matches!(f.f.kind, WinKind::Rank | WinKind::DenseRank | WinKind::PercentRank | WinKind::CumeDist);
+        let frames = self.funcs.iter().any(framed);
+        let groups = self.funcs.iter().any(ranked) || frames && (frame.mode != FrameMode::Rows || matches!(frame.exclude, FrameExclude::Group | FrameExclude::Ties));
+        let mut states = self.funcs.iter().map(State::new).collect::<PgResult<Vec<_>>>()?;
+        let (mut head, mut tail) = (Edge::default(), Edge::default());
+        let mut results = Vec::with_capacity(self.funcs.len());
+        for i in 0..n {
+            crate::interrupt::check_for_interrupts()?;
+            if groups && i == p.group.end {
+                p.group = Group { number: if i == 0 { 0 } else { p.group.number + 1 }, start: i, end: p.peers(i)? };
+            }
+            let bounds = if frames { (p.head(i, so.as_ref(), &mut head)?, p.tail(i, eo.as_ref(), &mut tail)?) } else { (0, 0) };
+            for (f, s) in self.funcs.iter().zip(&mut states) {
+                let args = width + f.args.start..width + f.args.end;
+                results.push(compute(f.f, s, &mut p, i, bounds, args)?);
+            }
+            let mut row = p.part.take(i, width)?;
+            for (f, v) in self.funcs.iter().zip(results.drain(..)) {
+                row[width - 1 - f.number] = v;
+            }
+            if !push(rest, row, env, sink)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// update_frameheadpos()/update_frametailpos() inputs: the evaluated
@@ -149,408 +234,348 @@ fn frame_offsets(w: &WindowClause, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRe
     Ok((ev(&w.frame.start, "starting")?, ev(&w.frame.end, "ending")?))
 }
 
-/// One partition in window order: positions 0..n, their order keys and
-/// peer groups.
+/// One partition in window order: positions 0..n
 struct Partition<'a> {
-    rows: &'a [usize],
-    okeys: &'a [Vec<Datum>],
-    /// peer group number of each position
-    group: Vec<usize>,
-    /// (first, last + 1) position of each peer group
-    groups: Vec<(usize, usize)>,
+    part: Store,
+    n: usize,
+    w: &'a WindowClause,
+    /// where the order's keys start in a row
+    keys: usize,
+    /// the peers of the current row
+    group: Group,
 }
 
-impl<'a> Partition<'a> {
-    fn new(rows: &'a [usize], okeys: &'a [Vec<Datum>], w: &WindowClause) -> Self {
-        let n = rows.len();
-        let mut group = Vec::with_capacity(n);
-        let mut groups: Vec<(usize, usize)> = Vec::new();
-        for i in 0..n {
-            // without ORDER BY all rows of the partition are peers
-            let new = i == 0 || (!w.order.is_empty() && !same_all(&okeys[rows[i - 1]], &okeys[rows[i]]));
-            if new {
-                if let Some(g) = groups.last_mut() {
-                    g.1 = i;
-                }
-                groups.push((i, n));
-            }
-            group.push(groups.len() - 1);
+/// A peer group: which one it is, its first row and the one after its last
+#[derive(Clone, Copy, Default)]
+struct Group {
+    number: i64,
+    start: usize,
+    end: usize,
+}
+
+/// Where a frame starts or ends, for frames that need to be searched: both
+/// only move forward (framehead_ptr and grouptail_ptr)
+#[derive(Default)]
+struct Edge {
+    pos: usize,
+    group: Option<Group>,
+}
+
+impl Partition<'_> {
+    /// Behind the last of the rows that are the same to ORDER BY as `i`,
+    /// which is the first of them
+    fn peers(&mut self, i: usize) -> PgResult<usize> {
+        // without ORDER BY all rows of the partition are peers
+        let k = self.w.order.len();
+        if k == 0 || i >= self.n {
+            return Ok(self.n);
         }
-        Partition { rows, okeys, group, groups }
+        let key = self.part.get(i)?[self.keys..self.keys + k].to_vec();
+        let mut j = i + 1;
+        while j < self.n && same_all(&self.part.get(j)?[self.keys..self.keys + k], &key) {
+            j += 1;
+        }
+        Ok(j)
     }
-    fn len(&self) -> usize {
-        self.rows.len()
-    }
-    fn key(&self, pos: usize) -> &Datum {
-        &self.okeys[self.rows[pos]][0]
-    }
-}
 
-/// The frame of each position: [head, tail) and the exclusion
-struct Frames {
-    bounds: Vec<(usize, usize)>,
-}
+    fn key(&mut self, pos: usize) -> PgResult<&Datum> {
+        let k = self.keys;
+        Ok(&self.part.get(pos)?[k])
+    }
 
-fn frames(p: &Partition, w: &WindowClause, so: Option<&Datum>, eo: Option<&Datum>) -> PgResult<Frames> {
-    let n = p.len();
-    let f = &w.frame;
-    let int = |d: Option<&Datum>| match d {
-        Some(Datum::Int8(v)) => *v,
-        _ => 0,
-    };
-    let mut bounds = Vec::with_capacity(n);
-    // RANGE offset frames advance monotonically, as nodeWindowAgg.c does
-    let mut head_pos = 0usize;
-    let mut tail_pos = 0usize;
-    let asc = w.order.first().map(|k| !k.desc).unwrap_or(true);
-    let nulls_first = w.order.first().map(|k| k.nulls_first).unwrap_or(false);
-    for i in 0..n {
-        let g = p.group[i];
-        let head = match &f.start {
-            FrameBoundSpec::UnboundedPreceding => 0,
-            FrameBoundSpec::CurrentRow => match f.mode {
-                FrameMode::Rows => i,
-                _ => p.groups[g].0,
+    /// The peer group with this number (its start is `n` if there is none)
+    fn group(&mut self, number: i64, e: &mut Edge) -> PgResult<Group> {
+        let mut g = match e.group {
+            Some(g) => g,
+            None => Group { number: 0, start: 0, end: self.peers(0)? },
+        };
+        while g.number < number && g.start < self.n {
+            g = Group { number: g.number + 1, start: g.end, end: self.peers(g.end)? };
+        }
+        e.group = Some(g);
+        Ok(g)
+    }
+
+    /// update_frameheadpos()
+    fn head(&mut self, i: usize, offset: Option<&Datum>, e: &mut Edge) -> PgResult<usize> {
+        let f = &self.w.frame;
+        let preceding = match f.start {
+            FrameBoundSpec::UnboundedPreceding => return Ok(0),
+            FrameBoundSpec::UnboundedFollowing => return Ok(self.n),
+            FrameBoundSpec::CurrentRow => return Ok(if f.mode == FrameMode::Rows { i } else { self.group.start }),
+            FrameBoundSpec::Preceding(_) => true,
+            FrameBoundSpec::Following(_) => false,
+        };
+        match f.mode {
+            FrameMode::Rows => Ok(moved(i as i64, preceding, offset).clamp(0, self.n as i64) as usize),
+            FrameMode::Groups => match moved(self.group.number, preceding, offset) {
+                g if g < 0 => Ok(0),
+                g => Ok(self.group(g, e)?.start),
             },
-            FrameBoundSpec::Preceding(_) | FrameBoundSpec::Following(_) => {
-                let preceding = matches!(f.start, FrameBoundSpec::Preceding(_));
-                match f.mode {
-                    FrameMode::Rows => {
-                        let off = int(so);
-                        let h = if preceding { (i as i64).saturating_sub(off) } else { (i as i64).saturating_add(off) };
-                        h.clamp(0, n as i64) as usize
-                    }
-                    FrameMode::Groups => {
-                        let off = int(so);
-                        let mg = if preceding { (g as i64).saturating_sub(off) } else { (g as i64).saturating_add(off) };
-                        if mg < 0 {
-                            0
-                        } else if mg as usize >= p.groups.len() {
-                            n
-                        } else {
-                            p.groups[mg as usize].0
-                        }
-                    }
-                    FrameMode::Range => {
-                        let mut sub = preceding;
-                        let mut less = false;
-                        if !asc {
-                            sub = !sub;
-                            less = true;
-                        }
-                        let curr = p.key(i);
-                        while head_pos < n {
-                            let hv = p.key(head_pos);
-                            if hv.is_null() || curr.is_null() {
-                                if nulls_first {
-                                    if !hv.is_null() || curr.is_null() {
-                                        break;
-                                    }
-                                } else if hv.is_null() || !curr.is_null() {
-                                    break;
-                                }
-                            } else if in_range(hv, curr, so.unwrap(), sub, less)? {
+            FrameMode::Range => {
+                let (asc, nulls_first) = self.direction();
+                let (sub, less) = (preceding == asc, !asc);
+                let curr = self.key(i)?.clone();
+                while e.pos < self.n {
+                    let hv = self.key(e.pos)?;
+                    if hv.is_null() || curr.is_null() {
+                        if nulls_first {
+                            if !hv.is_null() || curr.is_null() {
                                 break;
                             }
-                            head_pos += 1;
-                        }
-                        head_pos
-                    }
-                }
-            }
-            FrameBoundSpec::UnboundedFollowing => n,
-        };
-        let tail = match &f.end {
-            FrameBoundSpec::UnboundedFollowing => n,
-            FrameBoundSpec::CurrentRow => match f.mode {
-                FrameMode::Rows => i + 1,
-                _ => p.groups[g].1,
-            },
-            FrameBoundSpec::Preceding(_) | FrameBoundSpec::Following(_) => {
-                let preceding = matches!(f.end, FrameBoundSpec::Preceding(_));
-                match f.mode {
-                    FrameMode::Rows => {
-                        let off = int(eo);
-                        let t = if preceding { (i as i64).saturating_sub(off) } else { (i as i64).saturating_add(off) };
-                        t.saturating_add(1).clamp(0, n as i64) as usize
-                    }
-                    FrameMode::Groups => {
-                        let off = int(eo);
-                        let mg = if preceding { (g as i64).saturating_sub(off) } else { (g as i64).saturating_add(off) };
-                        if mg < 0 {
-                            0
-                        } else if mg as usize >= p.groups.len() {
-                            n
-                        } else {
-                            p.groups[mg as usize].1
-                        }
-                    }
-                    FrameMode::Range => {
-                        let mut sub = preceding;
-                        let mut less = true;
-                        if !asc {
-                            sub = !sub;
-                            less = false;
-                        }
-                        let curr = p.key(i);
-                        while tail_pos < n {
-                            let tv = p.key(tail_pos);
-                            if tv.is_null() || curr.is_null() {
-                                if nulls_first {
-                                    if !tv.is_null() {
-                                        break;
-                                    }
-                                } else if !curr.is_null() {
-                                    break;
-                                }
-                            } else if !in_range(tv, curr, eo.unwrap(), sub, less)? {
-                                break;
-                            }
-                            tail_pos += 1;
-                        }
-                        tail_pos
-                    }
-                }
-            }
-            FrameBoundSpec::UnboundedPreceding => 0,
-        };
-        bounds.push((head, tail));
-    }
-    Ok(Frames { bounds })
-}
-
-/// row_is_in_frame()'s exclusion test
-fn excluded(p: &Partition, w: &WindowClause, cur: usize, j: usize) -> bool {
-    match w.frame.exclude {
-        FrameExclude::NoOthers => false,
-        FrameExclude::CurrentRow => j == cur,
-        FrameExclude::Group => p.group[j] == p.group[cur],
-        FrameExclude::Ties => j != cur && p.group[j] == p.group[cur],
-    }
-}
-
-fn frame_rows(p: &Partition, w: &WindowClause, fr: &Frames, cur: usize) -> Vec<usize> {
-    let (h, t) = fr.bounds[cur];
-    (h..t.max(h)).filter(|&j| !excluded(p, w, cur, j)).collect()
-}
-
-fn no_null_treatment(f: &WinFunc, name: &str) -> PgResult<()> {
-    if f.ignore_nulls.is_some() {
-        return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("function {name} does not allow RESPECT/IGNORE NULLS")));
-    }
-    Ok(())
-}
-
-fn compute(f: &WinFunc, p: &Partition, w: &WindowClause, so: Option<&Datum>, eo: Option<&Datum>, args: &[Vec<Datum>], filter: &[bool]) -> PgResult<Vec<Datum>> {
-    let n = p.len();
-    let arg = |pos: usize, k: usize| -> &Datum { &args[p.rows[pos]][k] };
-    let ignore = f.ignore_nulls == Some(true);
-    let mut out = Vec::with_capacity(n);
-    match &f.kind {
-        WinKind::RowNumber => {
-            no_null_treatment(f, "row_number")?;
-            for i in 0..n {
-                out.push(Datum::Int8(i as i64 + 1));
-            }
-        }
-        WinKind::Rank => {
-            no_null_treatment(f, "rank")?;
-            for i in 0..n {
-                out.push(Datum::Int8(p.groups[p.group[i]].0 as i64 + 1));
-            }
-        }
-        WinKind::DenseRank => {
-            no_null_treatment(f, "dense_rank")?;
-            for i in 0..n {
-                out.push(Datum::Int8(p.group[i] as i64 + 1));
-            }
-        }
-        WinKind::PercentRank => {
-            no_null_treatment(f, "percent_rank")?;
-            for i in 0..n {
-                let r = p.groups[p.group[i]].0 as f64;
-                out.push(Datum::Float8(if n > 1 { r / (n as f64 - 1.0) } else { 0.0 }));
-            }
-        }
-        WinKind::CumeDist => {
-            no_null_treatment(f, "cume_dist")?;
-            for i in 0..n {
-                out.push(Datum::Float8(p.groups[p.group[i]].1 as f64 / n as f64));
-            }
-        }
-        WinKind::Ntile => {
-            no_null_treatment(f, "ntile")?;
-            // window_ntile(): the bucket count is read until it is not null
-            let (mut ntile, mut rows_per_bucket, mut boundary, mut remainder) = (0i64, 0i64, 0i64, 0i64);
-            for i in 0..n {
-                if ntile == 0 {
-                    let nb = match arg(i, 0) {
-                        Datum::Null => {
-                            out.push(Datum::Null);
-                            continue;
-                        }
-                        Datum::Int4(v) => *v as i64,
-                        d => d.as_i64().unwrap_or(0),
-                    };
-                    if nb <= 0 {
-                        return Err(PgError::new("22014", "argument of ntile must be greater than zero"));
-                    }
-                    ntile = 1;
-                    rows_per_bucket = 0;
-                    boundary = n as i64 / nb;
-                    if boundary <= 0 {
-                        boundary = 1;
-                    } else {
-                        remainder = n as i64 % nb;
-                        if remainder != 0 {
-                            boundary += 1;
-                        }
-                    }
-                }
-                rows_per_bucket += 1;
-                if boundary < rows_per_bucket {
-                    if remainder != 0 && ntile == remainder {
-                        remainder = 0;
-                        boundary -= 1;
-                    }
-                    ntile += 1;
-                    rows_per_bucket = 1;
-                }
-                out.push(Datum::Int4(ntile as i32));
-            }
-        }
-        WinKind::Lag | WinKind::Lead => {
-            let forward = matches!(f.kind, WinKind::Lead);
-            let nargs = f.args.len();
-            for i in 0..n {
-                let off = if nargs >= 2 {
-                    match arg(i, 1) {
-                        Datum::Null => {
-                            out.push(Datum::Null);
-                            continue;
-                        }
-                        d => d.as_i64().unwrap_or(0),
-                    }
-                } else {
-                    1
-                };
-                let rel = if forward { off } else { -off };
-                let target: Option<usize> = if !ignore || rel == 0 {
-                    let t = i as i64 + rel;
-                    if t >= 0 && (t as usize) < n { Some(t as usize) } else { None }
-                } else {
-                    // IGNORE NULLS: the |rel|-th row with a non-null value
-                    let step: i64 = if rel > 0 { 1 } else { -1 };
-                    let want = rel.unsigned_abs();
-                    let mut seen = 0u64;
-                    let mut pos = i as i64;
-                    let mut found = None;
-                    loop {
-                        pos += step;
-                        if pos < 0 || pos as usize >= n {
+                        } else if hv.is_null() || !curr.is_null() {
                             break;
                         }
-                        if !arg(pos as usize, 0).is_null() {
-                            seen += 1;
-                            if seen >= want {
-                                found = Some(pos as usize);
+                    } else if in_range(hv, &curr, offset.expect("the frame has an offset"), sub, less)? {
+                        break;
+                    }
+                    e.pos += 1;
+                }
+                Ok(e.pos)
+            }
+        }
+    }
+
+    /// update_frametailpos()
+    fn tail(&mut self, i: usize, offset: Option<&Datum>, e: &mut Edge) -> PgResult<usize> {
+        let f = &self.w.frame;
+        let preceding = match f.end {
+            FrameBoundSpec::UnboundedPreceding => return Ok(0),
+            FrameBoundSpec::UnboundedFollowing => return Ok(self.n),
+            FrameBoundSpec::CurrentRow => return Ok(if f.mode == FrameMode::Rows { i + 1 } else { self.group.end }),
+            FrameBoundSpec::Preceding(_) => true,
+            FrameBoundSpec::Following(_) => false,
+        };
+        match f.mode {
+            FrameMode::Rows => Ok(moved(i as i64, preceding, offset).saturating_add(1).clamp(0, self.n as i64) as usize),
+            FrameMode::Groups => match moved(self.group.number, preceding, offset) {
+                g if g < 0 => Ok(0),
+                g => Ok(self.group(g, e)?.end),
+            },
+            FrameMode::Range => {
+                let (asc, nulls_first) = self.direction();
+                let (sub, less) = (preceding == asc, asc);
+                let curr = self.key(i)?.clone();
+                while e.pos < self.n {
+                    let tv = self.key(e.pos)?;
+                    if tv.is_null() || curr.is_null() {
+                        if nulls_first {
+                            if !tv.is_null() {
                                 break;
                             }
+                        } else if !curr.is_null() {
+                            break;
+                        }
+                    } else if !in_range(tv, &curr, offset.expect("the frame has an offset"), sub, less)? {
+                        break;
+                    }
+                    e.pos += 1;
+                }
+                Ok(e.pos)
+            }
+        }
+    }
+
+    /// Ascending? NULLs first?
+    fn direction(&self) -> (bool, bool) {
+        self.w.order.first().map_or((true, false), |k| (!k.desc, k.nulls_first))
+    }
+
+    /// row_is_in_frame()'s exclusion test
+    fn excluded(&self, cur: usize, j: usize) -> bool {
+        let peer = (self.group.start..self.group.end).contains(&j);
+        match self.w.frame.exclude {
+            FrameExclude::NoOthers => false,
+            FrameExclude::CurrentRow => j == cur,
+            FrameExclude::Group => peer,
+            FrameExclude::Ties => j != cur && peer,
+        }
+    }
+}
+
+/// A row or group so many places before or after another one
+fn moved(from: i64, preceding: bool, offset: Option<&Datum>) -> i64 {
+    let off = if let Some(Datum::Int8(v)) = offset { *v } else { 0 };
+    if preceding { from.saturating_sub(off) } else { from.saturating_add(off) }
+}
+
+/// What a function knows from one row of a partition to the next
+enum State {
+    Nothing,
+    /// window_ntile()'s: ntile, rows_per_bucket, boundary, remainder
+    Ntile([i64; 4]),
+    /// the transition value of an aggregate, the frame it is of, and the
+    /// result
+    Agg { state: na::PerGroup, frame: Option<(usize, usize)>, last: Option<Datum> },
+}
+
+impl State {
+    fn new(f: &Func) -> PgResult<State> {
+        let name = match f.f.kind {
+            WinKind::RowNumber => "row_number",
+            WinKind::Rank => "rank",
+            WinKind::DenseRank => "dense_rank",
+            WinKind::PercentRank => "percent_rank",
+            WinKind::CumeDist => "cume_dist",
+            WinKind::Ntile => "ntile",
+            _ => "",
+        };
+        if !name.is_empty() && f.f.ignore_nulls.is_some() {
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("function {name} does not allow RESPECT/IGNORE NULLS")));
+        }
+        Ok(match &f.f.kind {
+            WinKind::Ntile => State::Ntile([0; 4]),
+            WinKind::Agg(spec) => State::Agg { state: na::initialize(&spec.def), frame: None, last: None },
+            _ => State::Nothing,
+        })
+    }
+}
+
+/// The value of a function for row `i`, whose frame is `h..t`. `args`: where
+/// the arguments are in a row
+fn compute(f: &WinFunc, state: &mut State, p: &mut Partition, i: usize, (h, t): (usize, usize), args: std::ops::Range<usize>) -> PgResult<Datum> {
+    let n = p.n;
+    let at = args.start;
+    let ignore = f.ignore_nulls == Some(true);
+    Ok(match &f.kind {
+        WinKind::RowNumber => Datum::Int8(i as i64 + 1),
+        WinKind::Rank => Datum::Int8(p.group.start as i64 + 1),
+        WinKind::DenseRank => Datum::Int8(p.group.number + 1),
+        WinKind::PercentRank => Datum::Float8(if n > 1 { p.group.start as f64 / (n as f64 - 1.0) } else { 0.0 }),
+        WinKind::CumeDist => Datum::Float8(p.group.end as f64 / n as f64),
+        WinKind::Ntile => {
+            let State::Ntile([ntile, rows_per_bucket, boundary, remainder]) = state else { unreachable!("made for ntile") };
+            // window_ntile(): the bucket count is read until it is not null
+            if *ntile == 0 {
+                let nb = match &p.part.get(i)?[at] {
+                    Datum::Null => return Ok(Datum::Null),
+                    d => d.as_i64().unwrap_or(0),
+                };
+                if nb <= 0 {
+                    return Err(PgError::new("22014", "argument of ntile must be greater than zero"));
+                }
+                *ntile = 1;
+                *boundary = n as i64 / nb;
+                if *boundary <= 0 {
+                    *boundary = 1;
+                } else {
+                    *remainder = n as i64 % nb;
+                    if *remainder != 0 {
+                        *boundary += 1;
+                    }
+                }
+            }
+            *rows_per_bucket += 1;
+            if *boundary < *rows_per_bucket {
+                if *remainder != 0 && *ntile == *remainder {
+                    *remainder = 0;
+                    *boundary -= 1;
+                }
+                *ntile += 1;
+                *rows_per_bucket = 1;
+            }
+            Datum::Int4(*ntile as i32)
+        }
+        WinKind::Lag | WinKind::Lead => {
+            let off = if f.args.len() >= 2 {
+                match &p.part.get(i)?[at + 1] {
+                    Datum::Null => return Ok(Datum::Null),
+                    d => d.as_i64().unwrap_or(0),
+                }
+            } else {
+                1
+            };
+            let rel = if matches!(f.kind, WinKind::Lead) { off } else { -off };
+            let there = |pos: i64| (0..n as i64).contains(&pos).then_some(pos as usize);
+            let target = if !ignore || rel == 0 {
+                there((i as i64).saturating_add(rel))
+            } else {
+                // IGNORE NULLS: the |rel|-th row with a non-null value
+                let (mut pos, mut left) = (i as i64, rel.unsigned_abs());
+                loop {
+                    pos += rel.signum();
+                    let Some(j) = there(pos) else { break None };
+                    if !p.part.get(j)?[at].is_null() {
+                        left -= 1;
+                        if left == 0 {
+                            break Some(j);
                         }
                     }
-                    found
-                };
-                out.push(match target {
-                    Some(t) => arg(t, 0).clone(),
-                    None if nargs >= 3 => arg(i, 2).clone(),
-                    None => Datum::Null,
-                });
+                }
+            };
+            match target {
+                Some(j) => p.part.get(j)?[at].clone(),
+                None if f.args.len() >= 3 => p.part.get(i)?[at + 2].clone(),
+                None => Datum::Null,
             }
         }
         WinKind::FirstValue | WinKind::LastValue | WinKind::NthValue => {
-            let fr = frames(p, w, so, eo)?;
-            for i in 0..n {
-                let nth: usize = match f.kind {
-                    WinKind::NthValue => match arg(i, 1) {
-                        Datum::Null => {
-                            out.push(Datum::Null);
-                            continue;
-                        }
-                        d => {
-                            let v = d.as_i64().unwrap_or(0);
-                            if v <= 0 {
-                                return Err(PgError::new("22016", "argument of nth_value must be greater than zero"));
-                            }
-                            v as usize - 1
-                        }
-                    },
-                    _ => 0,
-                };
-                let mut rows = frame_rows(p, w, &fr, i);
-                if matches!(f.kind, WinKind::LastValue) {
-                    rows.reverse();
+            let mut nth = 0;
+            if matches!(f.kind, WinKind::NthValue) {
+                match &p.part.get(i)?[at + 1] {
+                    Datum::Null => return Ok(Datum::Null),
+                    d => nth = d.as_i64().unwrap_or(0) - 1,
                 }
-                if ignore {
-                    rows.retain(|&j| !arg(j, 0).is_null());
+                if nth < 0 {
+                    return Err(PgError::new("22016", "argument of nth_value must be greater than zero"));
                 }
-                out.push(rows.get(nth).map(|&j| arg(j, 0).clone()).unwrap_or(Datum::Null));
             }
+            let last = matches!(f.kind, WinKind::LastValue);
+            let len = t.saturating_sub(h);
+            let place = |k: usize| if last { t - 1 - k } else { h + k };
+            if !ignore && p.w.frame.exclude == FrameExclude::NoOthers {
+                return Ok(if (nth as usize) < len { p.part.get(place(nth as usize))?[at].clone() } else { Datum::Null });
+            }
+            for j in (0..len).map(place) {
+                if p.excluded(i, j) {
+                    continue;
+                }
+                let v = &p.part.get(j)?[at];
+                if ignore && v.is_null() {
+                    continue;
+                }
+                if nth == 0 {
+                    return Ok(v.clone());
+                }
+                nth -= 1;
+            }
+            Datum::Null
         }
         WinKind::Agg(spec) => {
-            let fr = frames(p, w, so, eo)?;
+            let State::Agg { state, frame, last } = state else { unreachable!("made for an aggregate") };
+            let t = t.max(h);
             // eval_windowaggregates(): restart the aggregate unless the frame
             // only grew at its end
-            let mut state = na::initialize(&spec.def);
-            let mut cur: Option<(usize, usize)> = None;
-            let mut last: Option<Datum> = None;
-            for i in 0..n {
+            let whole = p.w.frame.exclude == FrameExclude::NoOthers;
+            let from = match *frame {
+                Some((ch, ct)) if whole && ch == h && t >= ct => ct,
+                _ => {
+                    *state = na::initialize(&spec.def);
+                    *last = None;
+                    h
+                }
+            };
+            if from == t
+                && let Some(v) = last
+            {
+                return Ok(v.clone());
+            }
+            for j in from..t {
                 crate::interrupt::check_for_interrupts()?;
-                let (h, t) = fr.bounds[i];
-                let t = t.max(h);
-                if w.frame.exclude == FrameExclude::NoOthers {
-                    match cur {
-                        Some((ch, ct)) if ch == h && t >= ct => {
-                            if t == ct
-                                && let Some(v) = &last {
-                                    out.push(v.clone());
-                                    continue;
-                                }
-                            for j in ct..t {
-                                if filter[p.rows[j]] {
-                                    na::advance(&spec.def, &mut state, arg_row(args, p, j), &spec.arg_type)?;
-                                }
-                            }
-                        }
-                        _ => {
-                            state = na::initialize(&spec.def);
-                            for j in h..t {
-                                if filter[p.rows[j]] {
-                                    na::advance(&spec.def, &mut state, arg_row(args, p, j), &spec.arg_type)?;
-                                }
-                            }
-                        }
-                    }
-                    cur = Some((h, t));
-                    let v = na::finalize(&spec.def, &state, &spec.arg_type)?;
-                    last = Some(v.clone());
-                    out.push(v);
-                } else {
-                    let mut st = na::initialize(&spec.def);
-                    for j in frame_rows(p, w, &fr, i) {
-                        if filter[p.rows[j]] {
-                            na::advance(&spec.def, &mut st, arg_row(args, p, j), &spec.arg_type)?;
-                        }
-                    }
-                    out.push(na::finalize(&spec.def, &st, &spec.arg_type)?);
+                if !whole && p.excluded(i, j) {
+                    continue;
+                }
+                let row = p.part.get(j)?;
+                if row[args.end] == Datum::Bool(true) {
+                    na::advance(&spec.def, state, &row[args.clone()], &spec.arg_type)?;
                 }
             }
+            *frame = Some((h, t));
+            let v = na::finalize(&spec.def, state, &spec.arg_type)?;
+            *last = Some(v.clone());
+            v
         }
-    }
-    Ok(out)
-}
-
-fn arg_row<'x>(args: &'x [Vec<Datum>], p: &Partition, pos: usize) -> &'x [Datum] {
-    &args[p.rows[pos]]
+    })
 }
 
 fn bad_size() -> PgError {
