@@ -761,6 +761,60 @@ impl<'a> Parser<'a> {
                     }
                     Ok(Statement::Vacuum { vacuum, analyze, rels, only: alone })
                 }
+                "reindex" => {
+                    // ReindexStmt
+                    use crate::ast::{ReindexKind as K, ReindexStmt};
+                    self.next();
+                    let mut s = ReindexStmt { kind: K::Index, name: None, verbose: false, concurrently: false, tablespace: None };
+                    if self.eat(&Token::LParen) {
+                        loop {
+                            let loc = self.loc();
+                            let name = self.label()?;
+                            let value = match self.peek() {
+                                Token::Comma | Token::RParen => None,
+                                Token::Word(_) | Token::Integer(_) | Token::QuotedIdent(_) | Token::String(_) => match self.next() {
+                                    Token::Word(w) | Token::Integer(w) | Token::QuotedIdent(w) | Token::String(w) => Some(w),
+                                    _ => None,
+                                },
+                                _ => return Err(self.syntax_error()),
+                            };
+                            match name.as_str() {
+                                "verbose" => s.verbose = crate::explain::def_boolean(&name, &value)?,
+                                "concurrently" => s.concurrently = crate::explain::def_boolean(&name, &value)?,
+                                "tablespace" => {
+                                    let Some(v) = value else { return Err(PgError::new(code::SYNTAX_ERROR, "tablespace requires a parameter")) };
+                                    s.tablespace = Some(v);
+                                }
+                                _ => return Err(crate::analyze::errpos(PgError::new(code::SYNTAX_ERROR, format!("unrecognized REINDEX option \"{name}\"")), loc.get())),
+                            }
+                            if !self.eat(&Token::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect(&Token::RParen)?;
+                    }
+                    s.kind = if self.eat_kw("index") {
+                        K::Index
+                    } else if self.eat_kw("table") {
+                        K::Table
+                    } else if self.eat_kw("schema") {
+                        K::Schema
+                    } else if self.eat_kw("system") {
+                        K::System
+                    } else if self.eat_kw("database") {
+                        K::Database
+                    } else {
+                        return Err(self.syntax_error());
+                    };
+                    s.concurrently |= self.eat_kw("concurrently");
+                    s.name = match s.kind {
+                        K::Index | K::Table => Some(self.qualified_name()?),
+                        K::Schema => Some(self.ident()?),
+                        _ if matches!(self.peek(), Token::Semicolon | Token::Eof) => None,
+                        _ => Some(self.ident()?),
+                    };
+                    Ok(Statement::Reindex(s))
+                }
                 "checkpoint" => {
                     self.next();
                     Ok(Statement::Checkpoint)

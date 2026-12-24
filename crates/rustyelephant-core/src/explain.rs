@@ -53,7 +53,7 @@ pub struct Options {
     pub format: Format,
 }
 
-fn def_boolean(name: &str, v: &Option<String>) -> PgResult<bool> {
+pub fn def_boolean(name: &str, v: &Option<String>) -> PgResult<bool> {
     match v.as_deref().map(str::to_lowercase).as_deref() {
         None | Some("true" | "on" | "1") => Ok(true),
         Some("false" | "off" | "0") => Ok(false),

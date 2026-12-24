@@ -52,6 +52,8 @@ pub enum DtOp {
     /// date_trunc(field, x): 2 timestamp, 3 timestamptz, 4 interval
     DateTrunc(u8),
     DateTruncZone,
+    TstzAddIntervalZone,
+    TstzSubIntervalZone,
     Age2,
     Age1,
     AgeTz2,
@@ -222,6 +224,15 @@ pub fn call(op: DtOp, a: &[Datum]) -> PgResult<Datum> {
         TsAddInterval => Datum::Timestamp(timestamp_add(i(&a[0]), &iv(&a[1]))?),
         TsSubInterval => Datum::Timestamp(timestamp_add(i(&a[0]), &interval_neg(&iv(&a[1]))?)?),
         TsDiff | TstzDiff => Datum::Interval(timestamp_diff(i(&a[0]), i(&a[1]))?),
+        TstzAddIntervalZone | TstzSubIntervalZone => {
+            // date_add(), date_subtract() with a zone
+            let own = crate::datetime::ctx();
+            crate::datetime::set_ctx(crate::datetime::Ctx { tz: zone_arg(&a[2])?, ..own.clone() });
+            let v = if op == TstzSubIntervalZone { interval_neg(&iv(&a[1])) } else { Ok(iv(&a[1])) };
+            let r = v.and_then(|v| timestamptz_add(i(&a[0]), &v));
+            crate::datetime::set_ctx(own);
+            Datum::TimestampTz(r?)
+        }
         TstzAddInterval => Datum::TimestampTz(timestamptz_add(i(&a[0]), &iv(&a[1]))?),
         TstzSubInterval => Datum::TimestampTz(timestamptz_add(i(&a[0]), &interval_neg(&iv(&a[1]))?)?),
         TimeAddInterval | TimeSubInterval => {

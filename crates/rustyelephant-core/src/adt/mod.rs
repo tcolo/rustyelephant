@@ -15,6 +15,7 @@ pub mod json;
 pub mod jsonpath;
 pub mod jsonpath_exec;
 pub mod like;
+pub mod misc;
 pub mod regexp;
 pub mod rowtypes;
 pub mod varlena;

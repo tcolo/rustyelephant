@@ -885,6 +885,13 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
             }
             _ => {}
         },
+        Statement::Reindex(r) => {
+            if matches!(r.kind, crate::ast::ReindexKind::Index | crate::ast::ReindexKind::Table)
+                && let Some(n) = &mut r.name
+            {
+                existing(n, false)?;
+            }
+        }
         Statement::Vacuum { rels, only, .. } => {
             for (n, _, _) in rels {
                 existing(n, false)?;

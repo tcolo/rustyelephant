@@ -2937,6 +2937,7 @@ impl Session {
         }
         let part = Part { storage, cat: &cat, info: &info, params, param_types, ps: &ps, checked: false };
         match stmt {
+            Statement::Reindex(s) => crate::reindex::exec(storage, txn, &cat, &info, s, !self.autocommit_stmt),
             Statement::Vacuum { vacuum, analyze, rels, only } => vacuum_stmt(storage, txn, &cat, &info, *vacuum, *analyze, rels, only),
             Statement::Explain { options, stmt } => explain_stmt(storage, txn, &cat, &info, options, stmt, params, param_types, &ps),
             Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => part.run_statement(txn, stmt, &mut self.ri),
@@ -4645,7 +4646,7 @@ pub(crate) fn build_index(storage: &Storage, txn: &Txn, by: By, t: &Table, mut i
 }
 
 /// The entries of a new index
-fn fill_index(storage: &Storage, txn: &Txn, by: By, t: &Table, idx: &Index, rows: &[(Vec<Datum>, Row)]) -> PgResult<()> {
+pub(crate) fn fill_index(storage: &Storage, txn: &Txn, by: By, t: &Table, idx: &Index, rows: &[(Vec<Datum>, Row)]) -> PgResult<()> {
     crate::statistics::counted(storage, txn, t, rows, false)?;
     let mut seen: BTreeSet<KeyVec> = BTreeSet::new();
     for (key, row) in rows {

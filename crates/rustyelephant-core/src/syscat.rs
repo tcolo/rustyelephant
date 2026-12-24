@@ -761,7 +761,7 @@ fn collation_of(ty: &DataType) -> u32 {
 }
 
 /// typstorage: p plain, m main, x extended
-fn type_storage(ty: &DataType) -> &'static str {
+pub fn type_storage(ty: &DataType) -> &'static str {
     let ty = &crate::pgtype::base_type(ty);
     match ty {
         DataType::Numeric(_) => "m",
@@ -809,7 +809,7 @@ fn relation_names(cat: &Catalog) -> Vec<(u32, String, u32)> {
     v
 }
 
-fn namespaces(cat: &Catalog) -> Vec<(u32, &str)> {
+pub fn namespaces(cat: &Catalog) -> Vec<(u32, &str)> {
     let mut v = vec![(NS_PG_CATALOG, "pg_catalog"), (NS_PG_TOAST, "pg_toast"), (NS_INFORMATION_SCHEMA, "information_schema")];
     v.extend(cat.schemas.iter().map(|(n, s)| (s.oid, n.as_str())));
     v.sort();
@@ -2893,7 +2893,6 @@ pub enum CatFunc {
     /// pg_get_functiondef() and its relatives, by prosrc
     FunctionInfo(&'static str),
     GetSerialSequence,
-    EncodingToChar,
     /// col_description, obj_description, shobj_description: no comments here
     Description,
     RelationIsPublishable,
@@ -3191,11 +3190,6 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             Datum::Int8(crate::sequence::setval(sess, s, v, called)?)
         }
         F::LastVal => Datum::Int8(crate::sequence::lastval(sess, cat)?),
-        F::EncodingToChar => t(match args[0].as_i64() {
-            Some(0) => "SQL_ASCII",
-            Some(6) => "UTF8",
-            _ => "",
-        }),
         F::Description | F::AlwaysNull => Datum::Null,
         F::RelationIsPublishable => {
             let o = oid_arg(0);

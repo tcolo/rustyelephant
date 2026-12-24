@@ -65,6 +65,7 @@ pub mod planner;
 pub mod plpgsql;
 pub mod policy;
 pub mod predtest;
+pub mod reindex;
 pub mod reloptions;
 pub mod rewrite;
 pub mod ri;

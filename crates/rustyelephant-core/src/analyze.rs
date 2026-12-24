@@ -6002,11 +6002,24 @@ impl Binder<'_> {
             return Ok((e, ty));
         }
         let Some(builtin) = (if proc.lang == 'i' { crate::fmgr::lookup(proc.src) } else { None }) else {
+            // the function of an operator, called by its name
+            if let Some(op) = pgcat::data::OPERATORS.iter().find(|o| (o.code == funcid || pgcat::proc_row(o.code).is_some_and(|p| p.src == proc.src)) && (o.left == 0) == (bound.len() == 1) && bound.len() <= 2) {
+                let declared: Vec<u32> = [op.left, op.right].into_iter().filter(|t| *t != 0).collect();
+                let ro = ResolvedOp { op, declared, result: op.result, src: proc.src, proname: proc.name };
+                let r = bound.pop().ok_or_else(|| not_implemented(proc.name))?;
+                let l = bound.pop();
+                return self.build_op(ro, l, r).map_err(|e| if e.sqlstate == code::FEATURE_NOT_SUPPORTED { not_implemented(proc.name) } else { e });
+            }
             return Err(not_implemented(proc.name));
         };
         // an explicit VARIADIC array for a VARIADIC "any" function
         if variadic && proc.variadic == pgcat::ANYOID {
+            use crate::adt::misc::MiscOp;
             use crate::adt::varlena::TextOp;
+            if let crate::fmgr::Impl::Scalar(ScalarFunc::Misc(MiscOp::NumNulls { nulls, .. })) = builtin.func {
+                let args = bound.into_iter().map(|b| b.0).collect();
+                return Ok((BExpr::Func { func: ScalarFunc::Misc(MiscOp::NumNulls { nulls, variadic: true }), args, ty: ty.clone() }, ty));
+            }
             let func = match builtin.func {
                 crate::fmgr::Impl::Scalar(ScalarFunc::Text(TextOp::Format { .. })) => TextOp::Format { variadic: true },
                 crate::fmgr::Impl::Scalar(ScalarFunc::Concat) => TextOp::ConcatVariadic,
