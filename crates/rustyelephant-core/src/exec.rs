@@ -127,7 +127,17 @@ pub fn eval_range(r: &KeyRangeExpr, ctx: &ExecCtx, outer: Option<&Outer>) -> PgR
         k.push(Datum::Null);
         hi = Some((k, false));
     }
-    Ok(Some(KeyRange { lo, hi }))
+    let mut search = Vec::with_capacity(r.search.len());
+    for s in &r.search {
+        let null = matches!(s.strategy, crate::gist::Strategy::Null | crate::gist::Strategy::NotNull);
+        let value = if null { Datum::Null } else { eval(&s.value, &empty, ctx, outer)? };
+        // (the operators are strict)
+        if value.is_null() && !null {
+            return Ok(None);
+        }
+        search.push(crate::gist::Search { column: s.column, strategy: s.strategy, value });
+    }
+    Ok(Some(KeyRange { lo, hi, search }))
 }
 
 /// Subquery results by the address of the plan. An entry holds on to its
@@ -831,7 +841,7 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                         None if key.is_empty() => None,
                         None => Some((key.clone(), true)),
                     };
-                    Ok(lookups.into_iter().map(|Key(key)| KeyRange { lo: end(&key, &lo), hi: end(&key, &hi) }).collect())
+                    Ok(lookups.into_iter().map(|Key(key)| KeyRange { lo: end(&key, &lo), hi: end(&key, &hi), ..Default::default() }).collect())
                 };
                 let mut seen = Instr { loops: 1, ..Default::default() };
                 let start = ctx.instr.and_then(|i| i.now());

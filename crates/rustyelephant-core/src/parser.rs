@@ -3632,12 +3632,7 @@ impl<'a> Parser<'a> {
         let name = if self.is_kw("on") && !if_not_exists { None } else { Some(self.ident()?) };
         self.expect_kw("on")?;
         let (table, only, _) = self.relation_expr()?;
-        if self.eat_kw("using") {
-            let m = self.label()?;
-            if m != "btree" {
-                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("access method \"{m}\" is not supported")));
-            }
-        }
+        let method = if self.eat_kw("using") { self.ident()? } else { String::new() };
         self.expect(&Token::LParen)?;
         let mut elems = Vec::new();
         loop {
@@ -3683,7 +3678,7 @@ impl<'a> Parser<'a> {
         let parent = self.parent_index()?;
         // rustyelephant extension, in stored definitions
         let invalid = self.eat_kw("invalid");
-        Ok(Statement::CreateIndex(CreateIndexStmt { name, table, elems, pred, unique, if_not_exists, only, parent, invalid }))
+        Ok(Statement::CreateIndex(CreateIndexStmt { name, table, method, elems, pred, unique, if_not_exists, only, parent, invalid }))
     }
 
     /// interval field qualifier: YEAR | MONTH | DAY | HOUR | MINUTE | SECOND [TO ...]

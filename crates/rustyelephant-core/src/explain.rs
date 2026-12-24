@@ -1345,6 +1345,12 @@ impl Explainer<'_> {
         let list = ranges.len() > 1 || (r0.prefix.len() == 1 && ranges.len() == 1);
         // (position in the key, is the column on the left)
         let served = |c: &BExpr| -> Option<(usize, bool)> {
+            if !r0.search.is_empty() {
+                return cols.iter().enumerate().find_map(|(k, key)| {
+                    let (strategy, v, left) = crate::gist::clause(c, key)?;
+                    r0.search.iter().any(|s| s.column == k && s.strategy == strategy && s.value == *v).then_some((k, left))
+                });
+            }
             if let BExpr::InList { expr, list: l, negated: false } = c {
                 let k = cols.iter().position(|k| crate::optimizer::is_key(expr, k))?;
                 let hit = list && l.len() == ranges.len() && ranges.iter().zip(l).all(|(r, v)| r.prefix.get(k) == Some(v));
@@ -1371,7 +1377,7 @@ impl Explainer<'_> {
                 BExpr::InList { .. } | BExpr::IsNull { .. } => None,
                 c => Some((c, true)),
             };
-            if let (Some((k, _)), Some((x, v))) = (hit, equal) {
+            if let (Some((k, _)), Some((x, v)), true) = (hit, equal, r0.search.is_empty()) {
                 let args = vec![self.expr(x, &s.out, env), Node::Const { ty: crate::pgcat::BOOLOID, typmod: -1, value: Datum::Bool(v) }];
                 let o = pgcat::parse_oper::oper("=", crate::pgcat::BOOLOID, crate::pgcat::BOOLOID);
                 let n = Node::OpExpr { opno: o.map_or(0, |o| o.oid), ret: crate::pgcat::BOOLOID, args };

@@ -809,6 +809,8 @@ pub struct CreateIndexStmt {
     /// None: derive "<table>_<cols>_idx" like ChooseRelationName()
     pub name: Option<String>,
     pub table: String,
+    /// USING; "": btree
+    pub method: String,
     pub elems: Vec<IndexElem>,
     /// WHERE: the rows of a partial index
     pub pred: Option<Expr>,

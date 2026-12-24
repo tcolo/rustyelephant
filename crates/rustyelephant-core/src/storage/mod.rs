@@ -1255,7 +1255,7 @@ impl Storage {
     /// key if there may be more (see [`Storage::scan_after`]).
     /// (of the columns `keep`; the others are NULL)
     pub fn scan_first(&self, txn: &Txn, tree: TreeId, after: Option<Key>, n: usize, keep: Option<&[bool]>) -> PgResult<(Vec<Row>, Option<Key>)> {
-        let range = KeyRange { lo: after.map(|k| (k, false)), hi: None };
+        let range = KeyRange { lo: after.map(|k| (k, false)), ..Default::default() };
         let mut g = self.lock();
         if !g.bt.has_tree(tree) {
             return Err(PgError::new("XX000", format!("storage tree {tree} does not exist")));
@@ -1369,7 +1369,7 @@ impl Storage {
 
     /// Visible rows whose keys follow `key`.
     pub fn scan_after(&self, txn: &Txn, tree: TreeId, key: Key) -> PgResult<Vec<Row>> {
-        let range = KeyRange { lo: Some((key, false)), hi: None };
+        let range = KeyRange { lo: Some((key, false)), ..Default::default() };
         Ok(self.scan_range(txn, tree, &range)?.into_iter().map(|(_, r)| r).collect())
     }
 

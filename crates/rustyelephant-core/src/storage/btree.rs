@@ -16,6 +16,7 @@
 use super::codec::{self, Key, Reader, cmp_keys};
 use crate::catalog::Row;
 use crate::error::{PgError, PgResult};
+use crate::gist::{self, Union};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
@@ -143,6 +144,8 @@ pub struct Btrees {
     free_pages: Vec<PageId>,
     pub trees: HashMap<TreeId, Tree>,
     pub dir: Option<PathBuf>,
+    /// what is below each child of an inner page of a GiST index
+    unions: HashMap<PageId, Vec<Option<Vec<Union>>>>,
     /// pages loaded from storage (statistics)
     pub loads: u64,
 }
@@ -175,6 +178,7 @@ impl Btrees {
     }
 
     pub fn free_page(&mut self, id: PageId) {
+        self.unions.remove(&id);
         self.pages[id] = None;
         self.free_pages.push(id);
     }
@@ -349,6 +353,9 @@ impl Btrees {
                 .collect(),
         };
         for i in wanted.into_iter().rev() {
+            if !range.search.is_empty() && !gist::may_match(self.union_of(tree, pid, i)?, &range.search) {
+                continue;
+            }
             let c = self.child(tree, pid, i)?;
             if !self.visit_back(tree, c, range, values, f)? {
                 return Ok(false);
@@ -449,12 +456,37 @@ impl Btrees {
                 .collect(),
         };
         for i in wanted {
+            if !range.search.is_empty() && !gist::may_match(self.union_of(tree, pid, i)?, &range.search) {
+                continue;
+            }
             let c = self.child(tree, pid, i)?;
             if !self.visit_range(tree, c, range, f)? {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    /// The union of what is below a child, in each column (gistunion())
+    fn union_of(&mut self, tree: TreeId, pid: PageId, idx: usize) -> PgResult<&[Union]> {
+        if self.unions.get(&pid).is_none_or(|v| v[idx].is_none()) {
+            let c = self.child(tree, pid, idx)?;
+            let mut all = Vec::new();
+            let n = match &self.page(c).body {
+                Body::Leaf(items) => {
+                    items.iter().for_each(|t| gist::add_key(&mut all, &t.key));
+                    0
+                }
+                Body::Inner { children, .. } => children.len(),
+            };
+            for i in 0..n {
+                gist::join(&mut all, self.union_of(tree, c, i)?);
+            }
+            let Body::Inner { children, .. } = &self.page(pid).body else { unreachable!() };
+            let n = children.len();
+            self.unions.entry(pid).or_insert_with(|| vec![None; n])[idx] = Some(all);
+        }
+        Ok(self.unions[&pid][idx].as_deref().unwrap_or(&[]))
     }
 
     fn visit(&mut self, tree: TreeId, pid: PageId, f: &mut dyn FnMut(&LeafTuple)) -> PgResult<()> {
@@ -482,6 +514,14 @@ impl Btrees {
     pub fn insert(&mut self, tree: TreeId, t: LeafTuple, is_dead: &dyn Fn(&LeafTuple) -> bool) -> PgResult<()> {
         Self::check_tuple_size(&t)?;
         let (path, leaf) = self.descend(tree, &t.key)?;
+        // gistinserttuple(): the predicates above cover it
+        if !self.unions.is_empty() {
+            for (pid, idx) in &path {
+                if let Some(u) = self.unions.get_mut(pid).and_then(|v| v.get_mut(*idx)?.as_mut()) {
+                    gist::add_key(u, &t.key);
+                }
+            }
+        }
         {
             let p = self.page_mut(leaf);
             p.dirty = true;
@@ -577,6 +617,7 @@ impl Btrees {
                 Body::Leaf(_) => 0,
                 Body::Inner { level, .. } => *level,
             };
+            self.unions.remove(&pid);
             let right = self.alloc_page(Page { body: right_body, block: None, dirty: true });
             match path.pop() {
                 None => {
@@ -595,6 +636,10 @@ impl Btrees {
                     if let Body::Inner { keys, children, .. } = &mut p.body {
                         keys.insert(idx, sep);
                         children.insert(idx + 1, Downlink::Mem(right));
+                    }
+                    if let Some(v) = self.unions.get_mut(&parent) {
+                        v[idx] = None;
+                        v.insert(idx + 1, None);
                     }
                     if self.page(parent).size() <= PAGE_USABLE {
                         return Ok(());

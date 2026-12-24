@@ -335,6 +335,12 @@ pub struct AnIndex {
     pub more: Option<std::sync::Arc<crate::catalog::IndexMore>>,
 }
 
+impl AnIndex {
+    pub fn method(&self) -> u32 {
+        self.more.as_ref().map_or(0, |m| m.method).max(crate::opclasscmds::BTREE)
+    }
+}
+
 pub fn indexes(t: &Table) -> Vec<AnIndex> {
     let mut v: Vec<AnIndex> = t
         .unique
@@ -384,7 +390,7 @@ fn ensure_indexes(db: &Database, txn: &Txn, info: &SessionInfo, parent: u32, chi
 /// The expressions and the predicate, by CompareIndexInfo() (the order of the
 /// entries does not matter)
 fn same_more(a: &Option<std::sync::Arc<crate::catalog::IndexMore>>, b: &Option<std::sync::Arc<crate::catalog::IndexMore>>) -> bool {
-    let parts = |m: &Option<std::sync::Arc<crate::catalog::IndexMore>>| m.as_ref().map_or((vec![], None), |m| (m.exprs.clone(), m.pred.clone()));
+    let parts = |m: &Option<std::sync::Arc<crate::catalog::IndexMore>>| m.as_ref().map_or((vec![], None, 0), |m| (m.exprs.clone(), m.pred.clone(), m.method));
     parts(a) == parts(b)
 }
 

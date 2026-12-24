@@ -33,7 +33,6 @@ pub const ROLE_OID: u32 = 10;
 pub const DATABASE_OID: u32 = 5;
 /// owner of the public schema since PostgreSQL 15
 pub const ROLE_DATABASE_OWNER: u32 = 6171;
-pub const AM_BTREE: u32 = 403;
 /// table access method of every user table (default_table_access_method)
 /// tables report the heap access method, so that pg_dump output restores
 /// into PostgreSQL as it is (the storage underneath is OrioleDB-style)
@@ -254,6 +253,13 @@ pub struct IndexInfo {
     pub more: Option<std::sync::Arc<crate::catalog::IndexMore>>,
     /// backing a constraint: (constraint oid, contype)
     pub constraint: Option<(u32, char)>,
+}
+
+impl IndexInfo {
+    /// The access method
+    fn method(&self) -> u32 {
+        self.more.as_ref().map_or(0, |m| m.method).max(crate::opclasscmds::BTREE)
+    }
 }
 
 /// The partitioned table's constraint that a partition's foreign key is
@@ -752,8 +758,8 @@ pub fn check_opclass(name: &str, ty: &DataType) -> PgResult<Option<String>> {
 }
 
 /// The class of a definition
-fn class_oid(name: &str) -> Option<u32> {
-    crate::opclasscmds::referenced(name).or_else(|| crate::opclasscmds::builtin().classes.iter().find(|c| c.method == crate::opclasscmds::BTREE && names::bare(&c.key) == name).map(|c| c.oid))
+fn class_oid(method: u32, name: &str) -> Option<u32> {
+    crate::opclasscmds::referenced(name).or_else(|| crate::opclasscmds::builtin().classes.iter().find(|c| c.method == method && names::bare(&c.key) == name).map(|c| c.oid))
 }
 
 fn collation_of(ty: &DataType) -> u32 {
@@ -1052,11 +1058,12 @@ pub fn index_def(tb: &Table, ix: &IndexInfo, pretty: bool) -> String {
     let option = |k: usize| more.and_then(|m| m.options.get(k)).map_or(String::new(), |o| crate::indexing::option_sql(o, false));
     let columns: Vec<String> = crate::indexing::column_defs(tb, &ix.columns, more, pretty).into_iter().enumerate().map(|(k, s)| s + &option(k)).collect();
     format!(
-        "CREATE {}INDEX {} ON {}{} USING btree ({}){}",
+        "CREATE {}INDEX {} ON {}{} USING {} ({}){}",
         if ix.unique { "UNIQUE " } else { "" },
         quote_ident(&ix.name),
         if tb.partitioned() { "ONLY " } else { "" },
         names::full(&tb.name),
+        crate::opclasscmds::method_name(ix.method()),
         columns.join(", "),
         crate::indexing::pred_sql(tb, more, pretty).map_or(String::new(), |p| format!(" WHERE {p}"))
     )
@@ -1294,7 +1301,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         ("relname", t(&ix.name)),
                         ("relnamespace", o(ns_oid(cat, &tb.name))),
                         ("relowner", o(ROLE_OID)),
-                        ("relam", o(AM_BTREE)),
+                        ("relam", o(ix.method())),
                         ("relfilenode", o(if tb.partitioned() { 0 } else { ix.oid })),
                         ("relpersistence", persistence(&tb.name)),
                         ("relkind", t(if tb.partitioned() { "I" } else { "i" })),
@@ -1661,7 +1668,10 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                             None => collation_of(t),
                         }).collect())),
                         ("indclass", oidvec(types.iter().enumerate().map(|(k, t)| {
-                            option(k).and_then(|o| o.opclass.as_deref()).and_then(class_oid).unwrap_or_else(|| opclass_of(t))
+                            option(k).and_then(|o| o.opclass.as_deref()).and_then(|c| class_oid(ix.method(), c)).unwrap_or_else(|| match ix.method() {
+                                crate::opclasscmds::BTREE => opclass_of(t),
+                                m => crate::opclasscmds::default_class(m, t.oid()).ok().flatten().map_or(0, |c| c.oid),
+                            })
                         }).collect())),
                         ("indoption", int2vec((0..n).map(|k| option(k).map_or(0, |o| o.desc as i64 | (o.nulls_first as i64) << 1)).collect())),
                         ("indexprs", if has(|m| !m.exprs.is_empty()) { t(format!("{{INDEXEXPRS :indexrelid {}}}", ix.oid)) } else { Datum::Null }),

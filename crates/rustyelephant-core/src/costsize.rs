@@ -255,6 +255,28 @@ impl Config {
         (startup, total, leaves)
     }
 
+    /// gistcostestimate(), spgcostestimate() and hashcostestimate()
+    pub fn other_index(&self, method: u32, ix: IndexSize, found: f64, quals: usize, args: Qual) -> (f64, f64) {
+        let hash = method == crate::opclasscmds::HASH;
+        // (no page above the others, or the one of a hash index)
+        let pages = if hash { ix.pages } else { (ix.pages - 1.0).max(1.0) };
+        let upper = if hash { 1.0 } else { 0.0 };
+        let found = found.min(ix.tuples).max(1.0);
+        let read = if pages > upper && ix.tuples > 1.0 { (found * (pages - upper) / ix.tuples).ceil() } else { 1.0 };
+        let mut startup = args.startup + args.per_tuple;
+        let mut total = startup + read * self.random_page + found * (self.cpu_index_tuple + self.cpu_operator * quals as f64);
+        if !hash {
+            let height = if pages > 1.0 { (pages.ln() / 100f64.ln()).trunc() } else { 0.0 };
+            let mut descent = (height + 1.0) * 50.0 * self.cpu_operator;
+            if ix.tuples > 1.0 {
+                descent += ix.tuples.ln().ceil() * self.cpu_operator;
+            }
+            startup += descent;
+            total += descent;
+        }
+        (startup, total)
+    }
+
     /// cost_index(): the rows of a table that `index` finds
     #[allow(clippy::too_many_arguments)]
     pub fn index_scan(&self, table: (f64, f64), index: (f64, f64), ix: IndexSize, share: f64, correlation: f64, qual: Qual, loops: f64, rows: f64, unseen: f64) -> Cost {

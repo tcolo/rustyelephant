@@ -797,7 +797,7 @@ fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
         Plan::LockRows { input, marks, alone } => Plan::LockRows { input: b(input), marks: marks.clone(), alone: *alone },
         Plan::RecursiveUnion { id, all, nonrec, rec } => Plan::RecursiveUnion { id: *id, all: *all, nonrec: b(nonrec), rec: b(rec) },
         Plan::IndexScan { table, index, ranges, rel, order, only } => {
-            let ranges = ranges.iter().map(|r| KeyRangeExpr { prefix: es(&r.prefix), lower: bound(&r.lower), upper: bound(&r.upper), not_null: r.not_null }).collect();
+            let ranges = ranges.iter().map(|r| KeyRangeExpr { prefix: es(&r.prefix), lower: bound(&r.lower), upper: bound(&r.upper), not_null: r.not_null, search: r.search.iter().map(|s| crate::gist::SearchExpr { value: e(&s.value), ..s.clone() }).collect() }).collect();
             Plan::IndexScan { table: table.clone(), index: index.clone(), ranges, rel: rel.clone(), order: *order, only: *only }
         }
         Plan::IndexNestLoop { join, left, table, index, keys, lower, upper, own, memo, qual, left_width, right_width, rel, bitmap, only } => Plan::IndexNestLoop {

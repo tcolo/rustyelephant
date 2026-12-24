@@ -383,6 +383,8 @@ pub fn cmp_prefix(key: &[Datum], bound: &[Datum]) -> Ordering {
 pub struct KeyRange {
     pub lo: Option<(Key, bool)>,
     pub hi: Option<(Key, bool)>,
+    /// of a GiST index: what the entries match
+    pub search: Vec<crate::gist::Search>,
 }
 
 impl KeyRange {
@@ -399,7 +401,7 @@ impl KeyRange {
                 return false;
             }
         }
-        true
+        self.search.is_empty() || crate::gist::matches(key, &self.search)
     }
 
     /// Can a subtree whose keys lie in [low_sep, high_sep) hold keys in range?
@@ -498,9 +500,9 @@ mod tests {
     #[test]
     fn prefix_ranges() {
         let k = |a: i32, b: i32| vec![Datum::Int4(a), Datum::Int4(b)];
-        let r = KeyRange { lo: Some((vec![Datum::Int4(2)], true)), hi: Some((vec![Datum::Int4(2)], true)) };
+        let r = KeyRange { lo: Some((vec![Datum::Int4(2)], true)), hi: Some((vec![Datum::Int4(2)], true)), ..Default::default() };
         assert!(r.contains(&k(2, 0)) && r.contains(&k(2, 99)) && !r.contains(&k(1, 9)) && !r.contains(&k(3, 0)));
-        let r = KeyRange { lo: Some((k(2, 5), false)), hi: None };
+        let r = KeyRange { lo: Some((k(2, 5), false)), ..Default::default() };
         assert!(!r.contains(&k(2, 5)) && r.contains(&k(2, 6)) && r.contains(&k(3, 0)));
         assert!(!r.may_overlap(None, Some(&k(2, 5))) || r.may_overlap(None, Some(&k(2, 5))));
         assert!(!r.may_overlap(None, Some(&k(1, 0))));

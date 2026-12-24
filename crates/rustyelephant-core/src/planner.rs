@@ -619,6 +619,8 @@ struct Rel {
 /// An index that a leaf could use, and what its own conditions find in it
 struct Choice {
     name: String,
+    /// the access method
+    method: u32,
     /// over the leaf's columns
     keys: Vec<BExpr>,
     unique: bool,
@@ -1667,7 +1669,7 @@ impl<'a> Planner<'a> {
 
     fn columns(&mut self, t: &Table, offset: usize, rel: usize) {
         let stats = self.cat.stats.get(&t.oid);
-        let whole = |x: &&crate::catalog::Index| x.more.as_ref().is_none_or(|m| m.pred.is_none());
+        let whole = |x: &&crate::catalog::Index| x.more.as_ref().is_none_or(|m| m.pred.is_none() && m.method == 0);
         let pk = t.pk_columns().unwrap_or(&[]);
         for (i, c) in t.columns.iter().enumerate() {
             let s = stats.and_then(|s| StatsRef::find(s, t, i, false));
@@ -1716,10 +1718,12 @@ impl<'a> Planner<'a> {
                 tuples
             };
             let size = btree_size(entries, width, if c.unique { None } else { distinct });
-            let found = optimizer::ranges_for_keys(&c.keys, &optimizer::promotable(conds.clone()));
+            let sorted = c.method == crate::opclasscmds::BTREE;
+            let given = optimizer::promotable(conds.clone());
+            let found = if sorted { optimizer::ranges_for_keys(&c.keys, &given) } else { optimizer::searches_for_keys(c.method, &c.keys, &given) };
             let (ranges, fixed, used) = match found {
                 Some((r, eq, used)) => (Some(r), eq, conds.iter().enumerate().filter(|(_, c)| used.contains(&(c.bare() as *const BExpr))).map(|(i, _)| i).collect()),
-                None if c.partial => (Some(vec![KeyRangeExpr { prefix: vec![], lower: None, upper: None, not_null: false }]), 0, vec![]),
+                None if c.partial => (Some(vec![KeyRangeExpr { prefix: vec![], lower: None, upper: None, not_null: false, search: vec![] }]), 0, vec![]),
                 None => (None, 0, vec![]),
             };
             let used: Vec<usize> = used;
@@ -1731,8 +1735,10 @@ impl<'a> Planner<'a> {
             let leaf = leaf_of(&self.leaves, offset);
             let above = (0..self.leaves[leaf].width).filter(|x| self.needed[offset + x] & !bit(leaf) != 0);
             let checked = (0..conds.len()).filter(|k: &usize| !implied.contains(k)).flat_map(|k| row_columns(conds[k]));
-            let only = self.s.enable.indexonlyscan && above.chain(checked).all(key);
-            v.push(Choice { only, name: c.name, keys: c.keys, unique: c.unique, ranges, used, pred, implied, fixed, size });
+            // (the types of the columns, if the access method has to know)
+            let types: Vec<DataType> = if sorted { vec![] } else { t.indexes.iter().find(|i| i.name == c.name).and_then(|i| self.cat.index_rules.get(self.cat, t, i).ok()).map_or(vec![], |r| r.types.clone()) };
+            let only = self.s.enable.indexonlyscan && crate::gist::can_return(c.method, &types) && above.chain(checked).all(key);
+            v.push(Choice { only, method: c.method, name: c.name, keys: c.keys, unique: c.unique, ranges, used, pred, implied, fixed, size });
         }
         v.reverse();
         v
@@ -1782,9 +1788,10 @@ impl<'a> Planner<'a> {
         paths.push(Path { kind: Kind::Whole(i), cost, disabled: u32::from(!self.s.enable.seqscan), keys: vec![] });
         for (n, c) in scan.choices.iter().enumerate() {
             // build_index_pathkeys(): the order of the entries
+            let sorted = c.method == crate::opclasscmds::BTREE;
             let order = |desc: bool| {
                 let mut v: Vec<Key> = Vec::new();
-                for &class in &classes[n] {
+                for &class in classes[n].iter().filter(|_| sorted) {
                     if self.redundant(class) || v.iter().any(|k| k.class == class) {
                         continue;
                     }
@@ -1793,7 +1800,8 @@ impl<'a> Planner<'a> {
                 self.useful(v, bit(i))
             };
             let (forward, backward) = (order(false), order(true));
-            if c.ranges.is_none() && forward.is_empty() && backward.is_empty() && !c.only {
+            // (amoptionalkey: a hash index needs a condition)
+            if c.ranges.is_none() && (forward.is_empty() && backward.is_empty() && !c.only || c.method == crate::opclasscmds::HASH) {
                 continue;
             }
             let conds: Vec<&Rc<Clause>> = c.used.iter().map(|&u| &scan.quals[u]).collect();
@@ -1846,6 +1854,10 @@ impl<'a> Planner<'a> {
             scans = f64::min(scans, (c.size.pages * 0.3333333).ceil()).max(1.0);
             (share * tuples / scans).round_ties_even()
         };
+        if c.method != crate::opclasscmds::BTREE {
+            let (startup, total) = self.conf.other_index(c.method, c.size, found, own.len(), Qual::default());
+            return ((startup, total), share, 0.0);
+        }
         let (startup, total, _) = self.conf.btree(c.size, found, scans, own.len() + join.len(), Qual::default(), loops);
         let first = self.node(&c.keys[0].map_columns(&|c| c + self.leaves[leaf].offset));
         let mut cor = self.est.correlation(&first);
@@ -2555,7 +2567,8 @@ impl<'a> Planner<'a> {
             let r = self.rels(x);
             r != 0 && within(r, outer) && !optimizer::has_sublink(x) && !has_volatile(x)
         };
-        for (n, c) in t.choices.iter().enumerate() {
+        // (only a btree index is searched with values of the other side)
+        for (n, c) in t.choices.iter().enumerate().filter(|c| c.1.method == crate::opclasscmds::BTREE) {
             let (mut keys, mut used, mut own) = (Vec::new(), Vec::new(), Vec::new());
             let mut bounds = [None, None];
             for k in &c.keys {
@@ -2762,7 +2775,7 @@ impl<'a> Planner<'a> {
             Kind::Index { leaf, index, order } => {
                 let Plan::SeqScan { table, rel } = &self.leaves[*leaf].plan else { unreachable!() };
                 let c = &self.scans[*leaf].as_ref().expect("a table").choices[*index];
-                let ranges = c.ranges.clone().unwrap_or_else(|| vec![KeyRangeExpr { prefix: vec![], lower: None, upper: None, not_null: false }]);
+                let ranges = c.ranges.clone().unwrap_or_else(|| vec![KeyRangeExpr { prefix: vec![], lower: None, upper: None, not_null: false, search: vec![] }]);
                 let only = c.only && *order != ScanOrder::Table;
                 let p = Plan::IndexScan { table: table.clone(), index: c.name.clone(), ranges, rel: rel.clone(), order: *order, only };
                 // (what the predicate implies may read columns that are not there)
@@ -3056,6 +3069,22 @@ fn operator(name: &'static str, l: u32, r: u32) -> u32 {
     OPERATORS.with(|o| *o.borrow_mut().entry((name, l, r)).or_insert_with(find))
 }
 
+/// The name of a predicate of ranges
+fn range_operator(op: crate::adt::rangetypes::RangeOp) -> Option<&'static str> {
+    use crate::adt::rangetypes::RangeOp as R;
+    Some(match op {
+        R::Contains | R::ContainsElem => "@>",
+        R::ContainedBy | R::ElemContainedBy => "<@",
+        R::Overlaps => "&&",
+        R::Before => "<<",
+        R::After => ">>",
+        R::Overleft => "&<",
+        R::Overright => "&>",
+        R::Adjacent => "-|-",
+        _ => return None,
+    })
+}
+
 /// An expression as far as the estimates look at it. (The binder's own nodes
 /// are only kept for EXPLAIN)
 pub fn to_node(e: &BExpr, ty: &dyn Fn(usize) -> DataType) -> Node {
@@ -3078,6 +3107,8 @@ pub fn to_node(e: &BExpr, ty: &dyn Fn(usize) -> DataType) -> Node {
             Datum::Oid(_) => 26,
             Datum::Bytea(_) => 17,
             Datum::Array(a) => pgcat::get_array_type(a.elem_oid),
+            Datum::Range(r) => r.oid,
+            Datum::Multirange(m) => m.oid,
             _ => 25,
         };
         Node::Const { ty: t, typmod: -1, value: d.clone() }
@@ -3150,6 +3181,7 @@ pub fn to_node(e: &BExpr, ty: &dyn Fn(usize) -> DataType) -> Node {
                 _ => compare(name, left, right),
             }
         }
+        BExpr::Func { func: ScalarFunc::Range(op), args, .. } if args.len() == 2 && range_operator(*op).is_some() => compare(range_operator(*op).unwrap_or_default(), &args[0], &args[1]),
         BExpr::IsDistinct { left, right, negated } => {
             let Node::OpExpr { opno, args, .. } = compare("=", left, right) else { unreachable!() };
             let d = Node::DistinctExpr { opno, args };

@@ -208,6 +208,8 @@ pub struct IndexMore {
     pub pred: Option<ast::Expr>,
     /// of each column
     pub options: Vec<IndexOption>,
+    /// the access method; 0: btree
+    pub method: u32,
 }
 
 /// What is not the default of an index's column. The entries are ordered
@@ -233,7 +235,7 @@ impl IndexOption {
 impl IndexMore {
     /// None if there is nothing in it
     pub fn settled(self) -> Option<std::sync::Arc<IndexMore>> {
-        let some = !self.exprs.is_empty() || self.pred.is_some() || self.options.iter().any(|o| *o != IndexOption::default());
+        let some = self.method != 0 || !self.exprs.is_empty() || self.pred.is_some() || self.options.iter().any(|o| *o != IndexOption::default());
         some.then(|| std::sync::Arc::new(self))
     }
 
@@ -249,7 +251,12 @@ impl IndexMore {
 impl Index {
     /// Neither expressions nor a predicate
     pub fn plain(&self) -> bool {
-        self.more.as_ref().is_none_or(|m| m.exprs.is_empty() && m.pred.is_none() && m.options.iter().all(|o| o.collation.is_none() && !o.own()))
+        self.more.as_ref().is_none_or(|m| m.method == 0 && m.exprs.is_empty() && m.pred.is_none() && m.options.iter().all(|o| o.collation.is_none() && !o.own()))
+    }
+
+    /// The access method
+    pub fn method(&self) -> u32 {
+        self.more.as_ref().map_or(0, |m| m.method).max(crate::opclasscmds::BTREE)
     }
 
     pub fn exprs(&self) -> impl Iterator<Item = &ast::Expr> {

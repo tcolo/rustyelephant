@@ -1877,7 +1877,9 @@ impl RowSource for TxnRows<'_> {
 
 /// What is left of a range after a key
 fn after(range: &KeyRange, key: Vec<Datum>, back: bool) -> KeyRange {
-    if back { KeyRange { lo: range.lo.clone(), hi: Some((key, false)) } } else { KeyRange { lo: Some((key, false)), hi: range.hi.clone() } }
+    let mut r = range.clone();
+    *(if back { &mut r.hi } else { &mut r.lo }) = Some((key, false));
+    r
 }
 
 /// btequalimage: are equal values the same to the last bit? (1.0 and 1.00
@@ -4642,7 +4644,7 @@ fn index_unique_violation(t: &Table, i: &Index, vals: &[Datum]) -> PgError {
 /// means "wait for it".
 fn add_entry(storage: &Storage, txn: &Txn, t: &Table, i: &Index, key: &[Datum], vals: Vec<Datum>) -> PgResult<()> {
     if i.unique && !vals.iter().any(|d| d.is_null()) {
-        let range = KeyRange { lo: Some((vals.clone(), true)), hi: Some((vals.clone(), true)) };
+        let range = KeyRange { lo: Some((vals.clone(), true)), hi: Some((vals.clone(), true)), ..Default::default() };
         if let Some((_, holder)) = storage.scan_latest_range(txn, i.oid, &range)?.into_iter().next() {
             if let Some(h) = holder {
                 storage.wait_error(txn, h);
@@ -6263,7 +6265,8 @@ pub(crate) fn index_sql(t: &Table, i: &Index) -> String {
         .map(|(k, &c)| if c == EXPR { format!("({})", exprs.next().expect("an expression for each").to_sql()) } else { quote_ident(&t.columns[c].name) } + &option(k))
         .collect();
     let pred = i.more.as_ref().and_then(|m| m.pred.as_ref()).map_or(String::new(), |p| format!(" WHERE ({})", p.to_sql()));
-    format!("CREATE {}INDEX {} ON {} ({}){pred}", if i.unique { "UNIQUE " } else { "" }, quote_ident(&i.name), quote_ident(&t.name), cols.join(", ")) + &parent_sql(i.parent) + if i.valid { "" } else { " INVALID" }
+    let using = if i.method() == crate::opclasscmds::BTREE { String::new() } else { format!(" USING {}", crate::opclasscmds::method_name(i.method())) };
+    format!("CREATE {}INDEX {} ON {}{using} ({}){pred}", if i.unique { "UNIQUE " } else { "" }, quote_ident(&i.name), quote_ident(&t.name), cols.join(", ")) + &parent_sql(i.parent) + if i.valid { "" } else { " INVALID" }
 }
 
 /// Is a relation or constraint name taken (in the catalog or in the table

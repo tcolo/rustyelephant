@@ -141,7 +141,8 @@ pub fn values(storage: &Storage, txn: &Txn, by: By, t: &Table, i: &Index, row: &
 /// A definition's columns, expressions and predicate, as it was stored
 pub fn stored(t: &Table, ci: &CreateIndexStmt) -> Option<(Vec<usize>, Option<Arc<IndexMore>>)> {
     let mut columns = Vec::new();
-    let mut more = IndexMore { pred: ci.pred.clone(), ..Default::default() };
+    let method = crate::opclasscmds::index_method(&ci.method).ok()?;
+    let mut more = IndexMore { pred: ci.pred.clone(), method: if method == crate::opclasscmds::BTREE { 0 } else { method }, ..Default::default() };
     for e in &ci.elems {
         match (&e.name, &e.expr) {
             (Some(n), _) => columns.push(t.column_index(n)?),
@@ -175,6 +176,16 @@ pub fn define(cat: &Catalog, info: &SessionInfo, t: &Table, ci: &CreateIndexStmt
         crate::analyze::walk_expr(e, &mut |x| found |= matches!(x, Expr::ColumnRef(p, _) if p.last().is_some_and(|c| SYSTEM.contains(&c.as_str()) && t.column_index(c).is_none())));
         found
     };
+    // DefineIndex()
+    use crate::opclasscmds::{BTREE, HASH, SPGIST};
+    let method = crate::opclasscmds::index_method(&ci.method)?;
+    let cannot = |what: &str| Err(not_yet(&format!("access method \"{}\" does not support {what}", crate::opclasscmds::method_name(method))));
+    if ci.unique && method != BTREE {
+        return cannot("unique indexes");
+    }
+    if ci.elems.len() > 1 && matches!(method, HASH | SPGIST) {
+        return cannot("multicolumn indexes");
+    }
     let system = || not_yet("index creation on system columns is not supported");
     let subquery = |e: &Expr, what: &str| crate::ri::first_sublink(e).map_or(Ok(()), |loc| Err(errpos(not_yet(&format!("cannot use subquery in index {what}")), loc)));
     let mut b = Binder::plain(cat, info);
@@ -218,7 +229,7 @@ pub fn define(cat: &Catalog, info: &SessionInfo, t: &Table, ci: &CreateIndexStmt
         return Err(bad("functions in index predicate must be marked IMMUTABLE"));
     }
     let mut columns = Vec::new();
-    let mut more = IndexMore { pred: pred.map(|(w, _)| settled(cat, info, t, w, true)), ..Default::default() };
+    let mut more = IndexMore { pred: pred.map(|(w, _)| settled(cat, info, t, w, true)), method: if method == BTREE { 0 } else { method }, ..Default::default() };
     for (e, bound) in ci.elems.iter().zip(bound) {
         let at = e.loc.get();
         let ty = match (&e.name, bound) {
@@ -259,13 +270,23 @@ pub fn define(cat: &Catalog, info: &SessionInfo, t: &Table, ci: &CreateIndexStmt
                 n => return Err(not_yet(&format!("collation \"{n}\" is not implemented yet"))),
             }
         }
-        let class = crate::opclasscmds::resolve(crate::opclasscmds::BTREE, e.opclass.as_deref(), ty.oid())?;
+        let class = crate::opclasscmds::resolve(method, e.opclass.as_deref(), ty.oid())?;
         let opclass = crate::opclasscmds::kept(&class);
-        if class.oid >= crate::pgcat::FIRST_NORMAL_OID {
-            crate::opclasscmds::sorts(&class, &ty)?;
-            if ci.unique && !crate::opclasscmds::like_default(&class).1 {
-                return Err(not_yet("unique indexes whose operator class has an equality operator of its own are not implemented yet"));
+        if method != BTREE {
+            // ComputeIndexAttrs(): the columns have no order (amcanorder)
+            let am = crate::opclasscmds::method_name(method);
+            if e.desc {
+                return Err(errpos(not_yet(&format!("access method \"{am}\" does not support ASC/DESC options")), at));
             }
+            if e.nulls_first.is_some() {
+                return Err(errpos(not_yet(&format!("access method \"{am}\" does not support NULLS FIRST/LAST options")), at));
+            }
+            crate::opclasscmds::usable(&class)?;
+        } else if class.oid >= crate::pgcat::FIRST_NORMAL_OID {
+            crate::opclasscmds::sorts(&class, &ty)?;
+        }
+        if ci.unique && !crate::opclasscmds::like_default(&class).1 {
+            return Err(not_yet("unique indexes whose operator class has an equality operator of its own are not implemented yet"));
         }
         if columns.last() == Some(&EXPR) && matches!(ty, DataType::Unknown | DataType::Record | DataType::Void) {
             let name = column_names(t, &columns, Some(&more)).pop().unwrap_or_default();

@@ -1574,7 +1574,7 @@ const FALSE: BExpr = BExpr::Const(Datum::Bool(false));
 
 /// A value that is there before the plan runs: a constant, or what a
 /// subquery finds that does not depend on this query (an InitPlan)
-fn is_steady(e: &BExpr) -> bool {
+pub(crate) fn is_steady(e: &BExpr) -> bool {
     match e {
         BExpr::SubLink { kind: SubLinkKind::Scalar, plan, .. } => !crate::analyze::is_correlated(plan),
         BExpr::Cast { expr, .. } => is_steady(expr),
@@ -1643,6 +1643,8 @@ pub(crate) struct Candidate {
     /// over the row of the table
     pub keys: Vec<BExpr>,
     pub unique: bool,
+    /// the access method
+    pub method: u32,
     pub partial: bool,
     /// the parts of its predicate
     pub pred: Vec<BExpr>,
@@ -1664,19 +1666,19 @@ pub(crate) fn candidate_indexes(cat: &Catalog, t: &Table, conds: &[&BExpr], offs
     let mut v = Vec::new();
     let columns = |c: &[usize]| c.iter().map(|&c| BExpr::Column(offset + c)).collect();
     if let Some(pk) = t.pk_columns() {
-        v.push(Candidate { name: pk_name(t), keys: columns(pk), unique: true, partial: false, pred: vec![] });
+        v.push(Candidate { name: pk_name(t), keys: columns(pk), unique: true, method: crate::opclasscmds::BTREE, partial: false, pred: vec![] });
     }
     let shift = |e: &BExpr| if offset == 0 { e.clone() } else { e.map_columns(&|i| i + offset) };
     for i in &t.indexes {
         if i.plain() {
-            v.push(Candidate { name: i.name.clone(), keys: columns(&i.columns), unique: i.unique, partial: false, pred: vec![] });
+            v.push(Candidate { name: i.name.clone(), keys: columns(&i.columns), unique: i.unique, method: i.method(), partial: false, pred: vec![] });
             continue;
         }
         let Ok(r) = cat.index_rules.get(cat, t, i) else { continue };
         if !crate::predtest::implied_by(&r.implied.iter().map(&shift).collect::<Vec<_>>(), conds) {
             continue;
         }
-        v.push(Candidate { name: i.name.clone(), keys: r.planned.iter().map(&shift).collect(), unique: i.unique, partial: !r.implied.is_empty(), pred: r.implied.iter().map(&shift).collect() });
+        v.push(Candidate { name: i.name.clone(), keys: r.planned.iter().map(&shift).collect(), unique: i.unique, method: i.method(), partial: !r.implied.is_empty(), pred: r.implied.iter().map(&shift).collect() });
     }
     v
 }
@@ -1711,6 +1713,29 @@ pub fn best_index(cat: &Catalog, t: &Table, qual: &BExpr, s: &Settings) -> Optio
             _ => return None,
         }
     }
+}
+
+/// The same for an index of another access method: each condition that one
+/// of its columns can be searched for
+pub(crate) fn searches_for_keys(method: u32, cols: &[BExpr], conds: &[&BExpr]) -> Option<(Vec<KeyRangeExpr>, usize, Vec<*const BExpr>)> {
+    if method == crate::opclasscmds::HASH {
+        let (c, v) = conds.iter().find_map(|c| match key_condition(c, cols.first()?) {
+            Some((CmpOp::Eq, v, _)) => Some((*c, v.clone())),
+            _ => None,
+        })?;
+        return Some((vec![KeyRangeExpr { prefix: vec![v], lower: None, upper: None, not_null: false, search: vec![] }], 0, vec![c]));
+    }
+    let mut search = Vec::new();
+    let mut used = Vec::new();
+    for (column, key) in cols.iter().enumerate() {
+        for c in conds {
+            if let Some((strategy, value, _)) = crate::gist::clause(c, key) {
+                search.push(crate::gist::SearchExpr { column, strategy, value: value.clone() });
+                used.push(*c as *const BExpr);
+            }
+        }
+    }
+    (!search.is_empty()).then(|| (vec![KeyRangeExpr { prefix: vec![], lower: None, upper: None, not_null: false, search }], 0, used))
 }
 
 /// Ranges on an index over `keys`: (ranges, leading equalities, the
@@ -1749,7 +1774,7 @@ pub(crate) fn ranges_for_keys(cols: &[BExpr], conds: &[&BExpr]) -> Option<(Vec<K
                     .map(|v| {
                         let mut p = prefix.clone();
                         p.push(v.clone());
-                        KeyRangeExpr { prefix: p, lower: None, upper: None, not_null: false }
+                        KeyRangeExpr { prefix: p, lower: None, upper: None, not_null: false, search: vec![] }
                     })
                     .collect();
                 used.push(c);
@@ -1777,7 +1802,7 @@ pub(crate) fn ranges_for_keys(cols: &[BExpr], conds: &[&BExpr]) -> Option<(Vec<K
         if used.is_empty() {
             return None;
         }
-        return Some((vec![KeyRangeExpr { prefix, lower, upper, not_null }], eqs, used));
+        return Some((vec![KeyRangeExpr { prefix, lower, upper, not_null, search: vec![] }], eqs, used));
     }
-    Some((vec![KeyRangeExpr { prefix, lower: None, upper: None, not_null: false }], eqs, used))
+    Some((vec![KeyRangeExpr { prefix, lower: None, upper: None, not_null: false, search: vec![] }], eqs, used))
 }

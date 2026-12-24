@@ -529,7 +529,7 @@ fn stored(storage: &Storage, txn: &Txn, t: &Table, a: &Arbiter, key: Vec<Datum>,
         Arbiter::Index(i, _) => (i.oid, i.columns.len()),
         Arbiter::Legacy(_) => return Ok(storage.scan(txn, t.oid)?.into_iter().find(|(_, r)| same(r)).map(|(k, r)| Hit::Stored(k, r))),
     };
-    let range = KeyRange { lo: Some((key.clone(), true)), hi: Some((key.clone(), true)) };
+    let range = KeyRange { lo: Some((key.clone(), true)), hi: Some((key.clone(), true)), ..Default::default() };
     let Some((mut entry, holder)) = storage.scan_latest_range(txn, tree, &range)?.into_iter().next() else { return Ok(None) };
     if let Some(h) = holder {
         return Err(storage.wait_error(txn, h));

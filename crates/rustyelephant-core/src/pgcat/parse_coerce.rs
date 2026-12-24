@@ -916,6 +916,12 @@ pub fn is_binary_coercible(source: u32, target: u32) -> bool {
     if target == ANYENUMOID && type_is_enum(source) {
         return true;
     }
+    if (target == ANYRANGEOID || target == ANYCOMPATIBLERANGEOID) && get_range_subtype(source) != 0 {
+        return true;
+    }
+    if (target == ANYMULTIRANGEOID || target == ANYCOMPATIBLEMULTIRANGEOID) && get_multirange_range(source) != 0 {
+        return true;
+    }
     // any composite type is OK for RECORD, and its arrays for record[]
     if (target == RECORDOID && is_complex(source)) || (target == RECORDARRAYOID && is_complex(get_element_type(source))) {
         return true;

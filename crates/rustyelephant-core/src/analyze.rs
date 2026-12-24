@@ -4625,7 +4625,7 @@ fn plan_refs(p: &Plan, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> bool
         }
         Plan::SetOp { left, right, .. } => plan_refs(left, depth, hit) || plan_refs(right, depth, hit),
         Plan::IndexScan { ranges, .. } => ranges.iter().any(|r| {
-            r.prefix.iter().any(e)
+            r.prefix.iter().any(e) || r.search.iter().any(|s| e(&s.value))
                 || r.lower.as_ref().is_some_and(|(x, _)| e(x))
                 || r.upper.as_ref().is_some_and(|(x, _)| e(x))
         }),

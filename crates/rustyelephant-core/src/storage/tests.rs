@@ -373,7 +373,7 @@ fn range_scan_prunes_and_respects_mvcc() {
     drop(s);
     let s = Storage::open(Some(&dir), Options::default()).unwrap();
     let r = s.begin();
-    let range = KeyRange { lo: Some((k(100), true)), hi: Some((k(110), false)) };
+    let range = KeyRange { lo: Some((k(100), true)), hi: Some((k(110), false)), ..Default::default() };
     let got: Vec<i64> = s.scan_range(&r, 700, &range).unwrap().iter().map(|(key, _)| key[0].as_i64().unwrap()).collect();
     assert_eq!(got, (100..110).collect::<Vec<_>>());
     assert!(s.stats().pages_loaded < 10, "only the path to the range is loaded, got {}", s.stats().pages_loaded);

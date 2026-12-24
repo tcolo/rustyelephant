@@ -612,6 +612,8 @@ pub struct KeyRangeExpr {
     pub upper: Option<(BExpr, bool)>,
     /// without either: the column after the prefix is not NULL
     pub not_null: bool,
+    /// what a GiST index is searched for
+    pub search: Vec<crate::gist::SearchExpr>,
 }
 
 /// An analyzed query with its output description.

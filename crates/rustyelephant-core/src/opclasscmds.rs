@@ -54,11 +54,21 @@ const METHODS: [Method; 6] = [
 
 /// get_index_am_oid() and GetIndexAmRoutineByAmId()
 fn method(name: &str) -> PgResult<&'static Method> {
+    // (the name that rtree indexes had)
+    let name = if name == "rtree" { "gist" } else { name };
     match METHODS.iter().find(|m| m.name == name) {
         Some(m) => Ok(m),
         None if name == "heap" => pg_err!(code::OBJECT_NOT_IN_PREREQUISITE_STATE, "access method \"{name}\" is not of type INDEX"),
         None => pg_err!(code::UNDEFINED_OBJECT, "access method \"{name}\" does not exist"),
     }
+}
+
+/// The access method of CREATE INDEX
+pub fn index_method(name: &str) -> PgResult<u32> {
+    if name == "heap" {
+        return pg_err!(code::INTERNAL_ERROR, "index access method handler function 3 did not return an IndexAmRoutine struct");
+    }
+    method(if name.is_empty() { "btree" } else { name }).map(|m| m.oid)
 }
 
 pub fn method_name(oid: u32) -> &'static str {
@@ -903,7 +913,7 @@ fn same_operator(a: u32, b: u32) -> bool {
 /// What a btree class of a user has in common with the default one of its
 /// type: (the order, equality, the operators)
 pub fn like_default(c: &Class) -> (bool, bool, bool) {
-    if c.oid < FIRST_NORMAL_OID {
+    if c.oid < FIRST_NORMAL_OID && (c.default || !names::bare(&c.key).contains("image")) {
         return (true, true, true);
     }
     let all = builtin();
@@ -912,6 +922,20 @@ pub fn like_default(c: &Class) -> (bool, bool, bool) {
     let Some(d) = default else { return (false, false, false) };
     let order = same_function(support(c, 1), support(d, 1));
     (order, same_operator(operator(c, 3), operator(d, 3)), (1..=5).all(|n| operator(c, n) == operator(d, n)))
+}
+
+/// The classes whose indexes there are, but for btree
+pub fn usable(c: &Class) -> PgResult<()> {
+    let known = match c.method {
+        GIST => matches!(names::bare(&c.key), "range_ops" | "multirange_ops") && c.oid < FIRST_NORMAL_OID,
+        SPGIST => names::bare(&c.key) == "range_ops" && c.oid < FIRST_NORMAL_OID,
+        HASH => {
+            let d = default_class(HASH, c.input)?;
+            c.oid < FIRST_NORMAL_OID || d.is_some_and(|d| same_operator(operator(c, 1), operator(&d, 1)))
+        }
+        _ => false,
+    };
+    if known { Ok(()) } else { pg_err!(code::FEATURE_NOT_SUPPORTED, "{} indexes with operator class \"{}\" are not implemented yet", method_name(c.method), names::bare(&c.key)) }
 }
 
 /// A btree index needs a comparison function (_bt_preprocess_keys() and

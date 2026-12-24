@@ -420,6 +420,7 @@ impl Estimator {
             "matchingsel" => DEFAULT_MATCHING_SEL,
             "contsel" => 0.001,
             "positionsel" => 0.1,
+            "rangesel" | "multirangesel" => self.ranges(opno, args),
             "" => 0.5,
             // areasel, arraycontsel, networksel, rangesel, ...
             _ => 0.005,
@@ -436,6 +437,15 @@ impl Estimator {
             (_, true) if !a.vars => Some((b, strip(l), false)),
             _ => None,
         }
+    }
+
+    /// rangesel() and multirangesel()
+    fn ranges(&self, opno: u32, args: &[Node]) -> f64 {
+        let name = pgcat::oper_row(opno).map_or("", |o| o.name);
+        let Some((v, other, left)) = self.restriction(args) else { return crate::rangesel::default(name) };
+        let Node::Const { value, .. } = other else { return crate::rangesel::default(name) };
+        let Some(name) = (if left { Some(name) } else { crate::rangesel::commuted(opno) }) else { return 0.01 };
+        crate::rangesel::restriction(name, v.ty, v.stats, value)
     }
 
     /// eqsel_internal()
@@ -787,6 +797,7 @@ impl Estimator {
             "matchingjoinsel" => DEFAULT_MATCHING_SEL,
             "contjoinsel" => 0.001,
             "positionjoinsel" => 0.1,
+            "rangesel" | "multirangesel" => self.ranges(opno, args),
             "" => 0.5,
             _ => 0.005,
         }
