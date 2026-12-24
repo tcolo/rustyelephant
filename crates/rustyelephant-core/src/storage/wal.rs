@@ -32,12 +32,21 @@ pub enum WalRecord {
     Oid { next: u32 },
     /// the full state of a sequence (nextval(), setval(), ALTER SEQUENCE)
     SeqSet { tree: TreeId, col: u16, last: i64, log_cnt: i64, called: bool },
+    /// rows went to a columnar file (see `cold`), those dead in it excepted
+    Freeze { tree: TreeId, file: super::cold::FileInfo },
+    /// a row of a file is in the tree again
+    Thaw { tree: TreeId, no: u64, at: u64, key: Key, row: Row },
+    /// all rows of a file are, and the file is not used any more
+    Melt { tree: TreeId, no: u64 },
 }
 
 const R_COMMIT: u8 = 1;
 const R_SEQ: u8 = 2;
 const R_OID: u8 = 3;
 const R_SEQSET: u8 = 4;
+const R_FREEZE: u8 = 5;
+const R_THAW: u8 = 6;
+const R_MELT: u8 = 7;
 const OP_PUT: u8 = 1;
 const OP_DELETE: u8 = 2;
 const OP_CREATE: u8 = 3;
@@ -93,6 +102,24 @@ pub fn encode(rec: &WalRecord) -> Vec<u8> {
             codec::put_u64(&mut p, *log_cnt as u64);
             p.push(*called as u8);
         }
+        WalRecord::Freeze { tree, file } => {
+            p.push(R_FREEZE);
+            codec::put_u32(&mut p, *tree);
+            file.encode(&mut p);
+        }
+        WalRecord::Thaw { tree, no, at, key, row } => {
+            p.push(R_THAW);
+            codec::put_u32(&mut p, *tree);
+            codec::put_u64(&mut p, *no);
+            codec::put_u64(&mut p, *at);
+            codec::encode_row(&mut p, key);
+            codec::encode_row(&mut p, row);
+        }
+        WalRecord::Melt { tree, no } => {
+            p.push(R_MELT);
+            codec::put_u32(&mut p, *tree);
+            codec::put_u64(&mut p, *no);
+        }
     }
     let mut out = Vec::with_capacity(p.len() + 8);
     codec::put_u32(&mut out, p.len() as u32);
@@ -123,6 +150,9 @@ fn decode_payload(p: &[u8]) -> Option<WalRecord> {
         R_SEQ => WalRecord::Seq { tree: r.u32()?, col: r.u16()?, value: r.u64()? as i64 },
         R_OID => WalRecord::Oid { next: r.u32()? },
         R_SEQSET => WalRecord::SeqSet { tree: r.u32()?, col: r.u16()?, last: r.u64()? as i64, log_cnt: r.u64()? as i64, called: r.u8()? != 0 },
+        R_FREEZE => WalRecord::Freeze { tree: r.u32()?, file: super::cold::FileInfo::decode(&mut r)? },
+        R_THAW => WalRecord::Thaw { tree: r.u32()?, no: r.u64()?, at: r.u64()?, key: codec::decode_row(&mut r)?, row: codec::decode_row(&mut r)? },
+        R_MELT => WalRecord::Melt { tree: r.u32()?, no: r.u64()? },
         _ => return None,
     };
     if !r.done() {

@@ -27,8 +27,9 @@ use crate::node_agg::{self as na, PerGroup};
 use crate::numeric::Numeric;
 use crate::optimizer::conjuncts;
 use crate::plan::*;
+use crate::storage::cold::View;
 use crate::types::{DataType, Datum, compare_datums};
-use rustyelephant_columnar::{Buffer, Builder, Column, Error, Field, File, Kind, Op as FileOp, Pred, Value, Values, Writer};
+use rustyelephant_columnar::{Buffer, Builder, Column, Error, Field, File, Kind, Op as FileOp, Pred, Value, Values};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -55,7 +56,7 @@ pub fn type_of(k: Kind) -> DataType {
     }
 }
 
-fn kind_of(t: &DataType) -> Option<Kind> {
+pub(crate) fn kind_of(t: &DataType) -> Option<Kind> {
     Some(match t {
         DataType::Bool => Kind::Bool,
         DataType::Int2 => Kind::Int2,
@@ -72,7 +73,7 @@ fn kind_of(t: &DataType) -> Option<Kind> {
     })
 }
 
-fn file_error(path: &str, doing: &str, e: Error) -> PgError {
+pub(crate) fn file_error(path: &str, doing: &str, e: Error) -> PgError {
     match e {
         Error::Io(e) => {
             let c = match e.kind() {
@@ -124,22 +125,32 @@ pub fn write_file(path: &str, columns: &[(String, DataType)], rows: &[Row]) -> P
     if fields.is_empty() {
         return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "a Vortex file needs at least one column"));
     }
-    // it gets its name when it is complete, so nobody reads a part of it
-    let part = format!("{path}.{}.tmp", std::process::id());
-    let run = || -> PgResult<()> {
-        let to = std::fs::File::create(&part).map_err(|e| file_error(path, "writing", Error::Io(e)))?;
-        let mut w = Writer::new(to, &fields);
+    // it gets its name when it is complete and on disk, so nobody reads a
+    // part of it, now or after a crash
+    let mut failed = None;
+    let r = rustyelephant_columnar::create_durable(path.as_ref(), &fields, |w| {
         for chunk in rows.chunks(65_536) {
-            crate::interrupt::check_for_interrupts()?;
-            let columns = fields.iter().enumerate().map(|(c, f)| column_of(chunk, c, f)).collect::<PgResult<Vec<_>>>()?;
-            w.push(rustyelephant_columnar::Batch { columns, len: chunk.len() }).map_err(|e| file_error(path, "writing", e))?;
+            let batch = crate::interrupt::check_for_interrupts().and_then(|_| columns_of(chunk, &fields));
+            match batch {
+                Ok(b) => w.push(b)?,
+                Err(e) => {
+                    failed = Some(e);
+                    return Err(Error::Data(String::new()));
+                }
+            }
         }
-        w.finish().map_err(|e| file_error(path, "writing", e))?;
-        std::fs::rename(&part, path).map_err(|e| file_error(path, "writing", Error::Io(e)))
-    };
-    run().inspect_err(|_| {
-        let _ = std::fs::remove_file(&part);
-    })
+        Ok(())
+    });
+    match (failed, r) {
+        (Some(e), _) => Err(e),
+        (None, r) => r.map(|_| ()).map_err(|e| file_error(path, "writing", e)),
+    }
+}
+
+/// Rows as columns of these kinds
+pub(crate) fn columns_of(rows: &[Row], fields: &[Field]) -> PgResult<rustyelephant_columnar::Batch> {
+    let columns = fields.iter().enumerate().map(|(c, f)| column_of(rows, c, f)).collect::<PgResult<Vec<_>>>()?;
+    Ok(rustyelephant_columnar::Batch { columns, len: rows.len() })
 }
 
 fn column_of(rows: &[Row], c: usize, f: &Field) -> PgResult<Column> {
@@ -202,7 +213,7 @@ struct Batch {
     len: usize,
 }
 
-fn value(c: &Column, i: usize) -> Datum {
+pub(crate) fn value(c: &Column, i: usize) -> Datum {
     if !c.is_valid(i) {
         return Datum::Null;
     }
@@ -678,25 +689,27 @@ fn source(p: &Plan) -> Option<(&str, &Rel)> {
 }
 
 /// Is it a plan that this executor can run?
-pub(crate) fn chain(p: &Plan) -> bool {
+/// (`ctx`: at run time. Then a table with columnar files counts, too.)
+pub(crate) fn chain(p: &Plan, ctx: Option<&ExecCtx>) -> bool {
     match p {
-        Plan::Filter { input, .. } => chain(input),
+        Plan::Filter { input, .. } => chain(input, ctx),
+        Plan::SeqScan { table, .. } => ctx.is_some_and(|c| c.rows.has_files(table)),
         // one file is enough: rows are cheap to turn into columns once
-        Plan::DiamondJoin { tree, .. } => crate::diamond::relations(tree).into_iter().any(chain),
-        Plan::Project { input, exprs } => !exprs.iter().any(|e| matches!(e, BExpr::SrfCall { .. })) && chain(input),
+        Plan::DiamondJoin { tree, .. } => crate::diamond::relations(tree).into_iter().any(|p| chain(p, ctx)),
+        Plan::Project { input, exprs } => !exprs.iter().any(|e| matches!(e, BExpr::SrfCall { .. })) && chain(input, ctx),
         p => source(p).is_some(),
     }
 }
 
-pub fn covers(p: &Plan, settings: &BTreeMap<String, String>) -> bool {
-    let shape = match p {
+pub fn covers(p: &Plan, ctx: &ExecCtx) -> bool {
+    let on = || ctx.session.settings.get("rustyelephant.vectorize").is_none_or(|v| v != "off");
+    match p {
         // (grouping sets are left to exec_agg(), which gets rows)
-        Plan::Agg { input, sets, aggs, .. } => sets.is_empty() && aggs.iter().all(|a| !a.distinct && a.order.is_empty()) && chain(input),
+        Plan::Agg { input, sets, aggs, .. } => sets.is_empty() && aggs.iter().all(|a| !a.distinct && a.order.is_empty()) && on() && chain(input, Some(ctx)),
         // a scan has no other way
-        p if source(p).is_some() => return true,
-        p => chain(p),
-    };
-    shape && settings.get("rustyelephant.vectorize").is_none_or(|v| v != "off")
+        p if source(p).is_some() => true,
+        p => on() && chain(p, Some(ctx)),
+    }
 }
 
 struct Op<'p> {
@@ -708,6 +721,10 @@ struct Op<'p> {
 enum What<'p> {
     /// `narrow`: what a join found out about the rows it needs
     Scan { path: String, file: File, preds: Vec<Pred>, narrow: std::cell::RefCell<Narrow> },
+    /// a table with columnar files: rows of the row store, and the files
+    /// with the conditions that they check. Rows must meet `conds`, which
+    /// are the same conditions.
+    Table { view: View, conds: Vec<BExpr>, preds: Vec<Pred> },
     Filter { input: Box<Op<'p>>, conds: Vec<Expr> },
     Project { input: Box<Op<'p>>, exprs: Vec<Expr> },
     Join(Box<Join<'p>>),
@@ -777,6 +794,11 @@ fn pushable(c: &BExpr, f: &File, env: &Env) -> Option<Pred> {
     f.can_check(&p).then_some(p)
 }
 
+/// How many of `n` rows meet some conditions
+fn guess(n: u64, preds: &[Pred]) -> u64 {
+    preds.iter().fold(n, |n, p| if matches!(p, Pred::Cmp { op: FileOp::Eq, .. }) { n / 200 } else { n / 3 })
+}
+
 /// Prepare a plan of which only some columns are needed (None: all)
 fn build<'p>(p: &'p Plan, need: Option<BTreeSet<usize>>, env: &Env) -> PgResult<Op<'p>> {
     let key = node_key(p);
@@ -796,6 +818,27 @@ fn build<'p>(p: &'p Plan, need: Option<BTreeSet<usize>>, env: &Env) -> PgResult<
                 let scan = scan(path, file, preds, need, node_key(input));
                 let conds = rest.into_iter().map(|c| Expr::new(c, &scan.layout, env)).collect();
                 return Ok(Op { layout: scan.layout.clone(), what: What::Filter { input: Box::new(scan), conds }, key });
+            }
+            if let Plan::SeqScan { table, rel } = &**input
+                && env.ctx.rows.has_files(table)
+            {
+                let view = env.ctx.rows.view(table)?;
+                // the kinds of the columns are the same in all files
+                let split = |c: &&BExpr| view.files.first().and_then(|f| pushable(c, &f.file.file, env));
+                let (mut preds, mut own, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+                for c in conds {
+                    match split(&c) {
+                        Some(p) => {
+                            preds.push(p);
+                            own.push(c.clone());
+                        }
+                        None => rest.push(c),
+                    }
+                }
+                let need = need.zip(uses(rest.iter().copied())).map(|(a, b)| a.union(&b).copied().collect());
+                let table = table_scan(view, rel, own, preds, need, node_key(input));
+                let conds = rest.into_iter().map(|c| Expr::new(c, &table.layout, env)).collect();
+                return Ok(Op { layout: table.layout.clone(), what: What::Filter { input: Box::new(table), conds }, key });
             }
             let need = need.zip(uses([qual])).map(|(a, b)| a.union(&b).copied().collect());
             let input = build(input, need, env)?;
@@ -817,6 +860,7 @@ fn build<'p>(p: &'p Plan, need: Option<BTreeSet<usize>>, env: &Env) -> PgResult<
             let (join, layout) = Join::build(tree, spec, need, env)?;
             Op { layout, what: What::Join(Box::new(join)), key }
         }
+        Plan::SeqScan { table, rel } => table_scan(env.ctx.rows.view(table)?, rel, vec![], vec![], need, key),
         p => {
             let (path, rel) = source(p).expect("a plan that is covered");
             scan(path, open(path, rel)?, vec![], need, key)
@@ -842,7 +886,29 @@ fn scan(path: &str, file: File, preds: Vec<Pred>, need: Option<BTreeSet<usize>>,
     Op { layout: Layout { cols, kinds, width }, what: What::Scan { path: path.to_string(), file, preds, narrow: Default::default() }, key }
 }
 
+fn table_scan(view: View, rel: &Rel, conds: Vec<BExpr>, preds: Vec<Pred>, need: Option<BTreeSet<usize>>, key: usize) -> Op<'static> {
+    let width = rel.cols.len();
+    let cols: Vec<usize> = need.map_or((0..width).collect(), |n| n.into_iter().collect());
+    let kinds = cols.iter().map(|&c| kind_of(&crate::pgtype::base_type(&rel.cols[c].1))).collect();
+    Op { layout: Layout { cols, kinds, width }, what: What::Table { view, conds, preds }, key }
+}
+
 type Push<'s> = dyn FnMut(Batch) -> PgResult<bool> + 's;
+
+/// A batch of a file, as batches that stay in the CPU's cache
+fn in_pieces(b: rustyelephant_columnar::Batch, push: &mut Push) -> PgResult<bool> {
+    let mut at = 0;
+    while at < b.len {
+        crate::interrupt::check_for_interrupts()?;
+        let end = (at + BATCH).min(b.len);
+        let part = b.slice(at..end);
+        if !push(Batch { len: part.len, cols: part.columns.into_iter().map(Col::Fast).collect() })? {
+            return Ok(false);
+        }
+        at = end;
+    }
+    Ok(true)
+}
 
 impl Op<'_> {
     /// False: no more batches are wanted. `top`: the executor of rows
@@ -878,16 +944,48 @@ impl Op<'_> {
                     None => file.scan(&self.layout.cols, &[preds.as_slice(), &more].concat()),
                 };
                 for b in batches.map_err(err)? {
-                    let b = b.map_err(err)?;
-                    let mut at = 0;
-                    while at < b.len {
-                        crate::interrupt::check_for_interrupts()?;
-                        let end = (at + BATCH).min(b.len);
-                        let part = b.slice(at..end);
-                        if !push(Batch { len: part.len, cols: part.columns.into_iter().map(Col::Fast).collect() })? {
-                            return Ok(false);
+                    if !in_pieces(b.map_err(err)?, push)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            What::Table { view, conds, preds } => {
+                for e in &view.files {
+                    let f = &e.file;
+                    let err = |x| f.error(x);
+                    let mut pass = |b: rustyelephant_columnar::Batch| in_pieces(b, push);
+                    let more = if e.live == f.rows {
+                        f.file.scan(&self.layout.cols, preds).map_err(err)?.try_fold(true, |more, b| if more { pass(b.map_err(err)?) } else { Ok(false) })?
+                    } else {
+                        // without those that are dead
+                        f.file.scan_numbered(&self.layout.cols, preds, 0..f.rows).map_err(err)?.try_fold(true, |more, b| {
+                            if !more {
+                                return Ok(false);
+                            }
+                            let (b, numbers) = b.map_err(err)?;
+                            let rows: Vec<u32> = (0..b.len as u32).filter(|&i| !e.dead.has(numbers[i as usize])).collect();
+                            if rows.len() == b.len { pass(b) } else { pass(b.take(&rows)) }
+                        })?
+                    };
+                    if !more {
+                        return Ok(false);
+                    }
+                }
+                for rows in view.rows.chunks(BATCH) {
+                    crate::interrupt::check_for_interrupts()?;
+                    let mut kept = Vec::with_capacity(rows.len());
+                    'rows: for r in rows {
+                        for c in conds {
+                            if eval(c, r, env.ctx, env.outer)? != Datum::Bool(true) {
+                                continue 'rows;
+                            }
                         }
-                        at = end;
+                        kept.push(r);
+                    }
+                    let cols = self.layout.cols.iter().zip(&self.layout.kinds).map(|(&c, k)| column(kept.iter().map(|r| r[c].clone()).collect(), *k)).collect();
+                    if !kept.is_empty() && !push(Batch { len: kept.len(), cols })? {
+                        return Ok(false);
                     }
                 }
                 Ok(true)
@@ -916,7 +1014,8 @@ impl Op<'_> {
     fn rows(&self) -> Option<u64> {
         match &self.what {
             // (a guess, as PostgreSQL's selfuncs.h has them without statistics)
-            What::Scan { file, preds, .. } => Some(preds.iter().fold(file.rows(), |n, p| if matches!(p, Pred::Cmp { op: FileOp::Eq, .. }) { n / 200 } else { n / 3 })),
+            What::Scan { file, preds, .. } => Some(guess(file.rows(), preds)),
+            What::Table { view, preds, .. } => Some(guess(view.rows.len() as u64 + view.files.iter().map(|e| e.live).sum::<u64>(), preds)),
             What::Filter { input, .. } | What::Project { input, .. } => input.rows(),
             What::Join(_) => None,
         }
@@ -1111,7 +1210,7 @@ impl<'p> Join<'p> {
         for (r, p) in crate::diamond::relations(tree).into_iter().enumerate() {
             let own = |n: &BTreeSet<usize>| n.range(range(r)).map(|i| i - spec.offsets[r]).collect::<BTreeSet<_>>();
             let need = need.as_ref().map(own).zip(uses(spec.keys[r].iter().flatten())).map(|(a, b)| a.union(&b).copied().collect());
-            leaves.push(if chain(p) {
+            leaves.push(if chain(p, Some(env.ctx)) {
                 Leaf::Batches(build(p, need, env)?)
             } else {
                 let width = range(r).len();

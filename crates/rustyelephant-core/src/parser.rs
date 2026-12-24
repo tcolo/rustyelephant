@@ -705,6 +705,7 @@ impl<'a> Parser<'a> {
                     let vacuum = self.is_kw("vacuum");
                     let what = if vacuum { "VACUUM" } else { "ANALYZE" };
                     self.next();
+                    let mut freeze = false;
                     if self.eat(&Token::LParen) {
                         // utility_option_list
                         let known: &[&str] = if vacuum {
@@ -718,8 +719,13 @@ impl<'a> Parser<'a> {
                             if !known.contains(&name.as_str()) {
                                 return Err(crate::analyze::errpos(PgError::new(code::SYNTAX_ERROR, format!("unrecognized {what} option \"{name}\"")), loc.get()));
                             }
+                            let mut on = true;
                             if !matches!(self.peek(), Token::Comma | Token::RParen) {
+                                on = !["off", "false", "no"].iter().any(|k| self.is_kw(k)) && !matches!(self.peek(), Token::Integer(n) if n == "0");
                                 self.next();
+                            }
+                            if name == "freeze" {
+                                freeze = on;
                             }
                             if !self.eat(&Token::Comma) {
                                 break;
@@ -728,7 +734,7 @@ impl<'a> Parser<'a> {
                         self.expect(&Token::RParen)?;
                     } else if vacuum {
                         for k in ["full", "freeze", "verbose", "analyze"] {
-                            self.eat_kw(k);
+                            freeze |= self.eat_kw(k) && k == "freeze";
                         }
                     } else {
                         self.eat_kw("verbose");
@@ -742,7 +748,7 @@ impl<'a> Parser<'a> {
                             break;
                         }
                     }
-                    Ok(Statement::Vacuum { vacuum, rels })
+                    Ok(Statement::Vacuum { vacuum, freeze, rels })
                 }
                 "checkpoint" => {
                     self.next();
@@ -1226,11 +1232,9 @@ impl<'a> Parser<'a> {
         }
         let bound = if of.is_some() || (!parents.is_empty() && (self.is_kw("for") || self.is_kw("default"))) { Some(self.partition_bound()?) } else { None };
         let partition_by = if self.is_kw("partition") && self.is_kw_at(1, "by") { Some(self.partition_spec()?) } else { None };
-        if self.eat_kw("using") {
-            let m = self.label()?;
-            if m != "heap" {
-                return Err(PgError::new(code::UNDEFINED_OBJECT, format!("access method \"{m}\" does not exist")));
-            }
+        let columnar = if self.eat_kw("using") { Some(self.access_method()?) } else { None };
+        if columnar == Some(true) && partition_by.is_some() {
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "access method \"vortex\" is not supported for a partitioned table").with_hint("Specify it for its partitions instead."));
         }
         // rustyelephant extension, in stored definitions: COMMENTS (TABLE
         // 'x', COLUMN "c" 'y', CONSTRAINT "n" 'z', INDEX "i" 'w')
@@ -1262,7 +1266,17 @@ impl<'a> Parser<'a> {
         }
         self.table_options()?;
         let on_commit = self.on_commit()?;
-        Ok(Statement::CreateTable(CreateTableStmt { name, loc: name_loc, on_commit, if_not_exists, columns, constraints, source, comments, likes, inherits, of, bound, partition_by, parents }))
+        Ok(Statement::CreateTable(CreateTableStmt { name, loc: name_loc, on_commit, if_not_exists, columns, constraints, source, comments, likes, inherits, of, bound, partition_by, parents, columnar }))
+    }
+
+    /// A table access method: is it the one of columnar files?
+    fn access_method(&mut self) -> PgResult<bool> {
+        let m = self.label()?;
+        match m.as_str() {
+            "heap" => Ok(false),
+            "vortex" => Ok(true),
+            _ => Err(PgError::new(code::UNDEFINED_OBJECT, format!("access method \"{m}\" does not exist"))),
+        }
     }
 
     /// TableLikeClause
@@ -1934,6 +1948,13 @@ impl<'a> Parser<'a> {
     }
 
     fn alter_action(&mut self, table: &str) -> PgResult<AlterAction> {
+        if self.is_kw("set") && self.is_kw_at(1, "access") && self.is_kw_at(2, "method") {
+            self.next();
+            self.next();
+            self.next();
+            let columnar = if self.eat_kw("default") { None } else { Some(self.access_method()?) };
+            return Ok(AlterAction::SetAccessMethod { columnar });
+        }
         let not_impl = |what: &str| Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("ALTER TABLE ... {what} is not implemented yet")));
         if self.eat_kw("add") {
             if self.is_kw("constraint") || self.is_kw("primary") || self.is_kw("unique") || self.is_kw("check") || self.is_kw("foreign") || (self.is_kw("not") && self.is_kw_at(1, "null")) {

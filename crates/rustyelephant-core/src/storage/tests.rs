@@ -474,3 +474,62 @@ fn hidden_changes_are_written_but_not_seen() {
     assert_eq!(rows(&t), vec![row(0, "new"), row(2, "old"), row(9, "new")]);
     assert_eq!(s.hidden_change(&t, 700, &k(0)).unwrap(), None);
 }
+
+fn cold_spec() -> cold::Spec {
+    use rustyelephant_columnar::Kind;
+    cold::Spec { kinds: vec![Kind::Int8, Kind::Text], key: Some(vec![0]) }
+}
+
+/// A tree with rows 1 to n
+fn filled(s: &Storage, tree: TreeId, n: i64) {
+    setup(s, tree);
+    let t = s.begin();
+    for i in 1..=n {
+        s.write(&t, tree, k(i), WriteMode::Insert, Some(row(i, "x"))).unwrap();
+    }
+    s.commit(t).unwrap();
+}
+
+/// VACUUM takes no lock on the table, so a DROP TABLE can be committed while
+/// rows are on their way to a file or back. The dropped tree is still there
+/// for old snapshots, but recovery does not have it any more.
+#[test]
+fn rows_of_a_dropped_tree_do_not_move() {
+    for (checkpoint, melt) in [(false, false), (false, true), (true, false), (true, true)] {
+        let d = tmpdir(&format!("dropped-{checkpoint}-{melt}"));
+        let s = Storage::open(Some(&d), Options::default()).unwrap();
+        filled(&s, 100, 50);
+        filled(&s, 101, 50);
+        assert_eq!(s.freeze(101, &cold_spec(), 1).unwrap(), 50);
+        if melt {
+            s.freeze(100, &cold_spec(), 1).unwrap();
+        }
+        let old = s.begin();
+        let t = s.begin();
+        s.drop_tree(&t, 100);
+        s.commit(t).unwrap();
+        if checkpoint {
+            s.checkpoint().unwrap();
+        }
+        if melt { s.melt_all(100).unwrap() } else { drop(s.freeze(100, &cold_spec(), 1).unwrap()) }
+        // who began before still sees them
+        assert_eq!(values(&s, &old, 100).len(), 50);
+        // a crash
+        std::mem::forget(old);
+        drop(s);
+        let s = Storage::open(Some(&d), Options::default()).unwrap_or_else(|e| panic!("checkpoint {checkpoint}, melt {melt}: {}", e.message));
+        let t = s.begin();
+        assert_eq!(values(&s, &t, 101).len(), 50);
+        // (a checkpoint that an old snapshot made keep the tree brings it
+        // back after a crash, as it does for every table: no name leads to it)
+        if !checkpoint {
+            assert!(s.scan(&t, 100).is_err());
+            s.checkpoint().unwrap();
+            assert_eq!(s.file_stats(100), (0, 0));
+            assert_eq!(fs::read_dir(d.join("columnar")).unwrap().count(), 1, "melt {melt}");
+        }
+        s.commit(t).unwrap();
+        drop(s);
+        let _ = fs::remove_dir_all(&d);
+    }
+}

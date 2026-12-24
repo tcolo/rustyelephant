@@ -140,7 +140,7 @@ fn spec(p: &Plan) -> Option<Spec> {
     let (mut rels, mut quals) = (Vec::new(), Vec::new());
     flatten(p, 0, &mut rels, &mut quals)?;
     // (a file is joined in batches of columns, which only this join does)
-    let least = if rels.iter().any(|r| crate::vector::chain(r.0)) { 2 } else { 3 };
+    let least = if rels.iter().any(|r| crate::vector::chain(r.0, None)) { 2 } else { 3 };
     if rels.len() < least || quals.iter().any(has_volatile) {
         return None;
     }

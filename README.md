@@ -140,7 +140,23 @@ SELECT flag, sum(price) FROM read_vortex('/data/t.vortex') WHERE qty < 24 GROUP 
 - **Scans** read only the columns that a filter, select list, join or aggregate above needs, and Vortex checks comparisons with constants and IS NULL itself, skipping blocks by their statistics.
 - **Types:** boolean, integers, floats, numeric with a precision of at most 38, text, varchar, date, timestamp and timestamptz. Infinite dates and NaN in numeric cannot be written. Files of other programs may also have 8-bit and unsigned integers (up to 32 bits) and timestamps in seconds or milliseconds.
 - **Rights:** as for COPY, `pg_read_server_files` and `pg_write_server_files`. Paths are absolute, and `read_vortex()` needs a constant.
-- **Not yet:** tables stored in Vortex (a file is a snapshot, outside transactions), several files in one scan, Bloom filters checked by the file, more than one thread above a scan, and spilling to disk. COPY TO holds all rows in memory.
+- **Files are not transactional:** a file written by COPY stays if the transaction rolls back, and each scan opens the path anew. It is on disk before it gets its name, so it is complete or not there. For transactions, use a table (below).
+- **Not yet:** several files in one scan, Bloom filters checked by the file, more than one thread above a scan, and spilling to disk. COPY TO holds all rows in memory.
+
+### Tables in Vortex files
+
+```sql
+CREATE TABLE t (id int PRIMARY KEY, price numeric(12,2)) USING vortex;
+VACUUM t;            -- moves rows to files; also done in the background
+ALTER TABLE t SET ACCESS METHOD heap;   -- rows move back with the next VACUUM
+```
+
+Such a table is as transactional as any other. Vortex files do not change and know nothing of transactions, so **only rows that every snapshot sees go to a file** (`storage::cold`). New and changed rows are in the row store, with its undo log and WAL. A write to a row in a file first moves it back there.
+
+- **Rows move** with VACUUM (from 4096 rows on), VACUUM FREEZE (from one on), and in the background once a table got 131072 new ones. An old transaction that is still open holds this up.
+- **Recovery:** the checkpoint lists the files and their dead rows, and the WAL has what moved since. Files that are not used any more are deleted after the next checkpoint, which 64 of them bring about.
+- **Rows stay in the row store** if a column has a type that files do not have (numeric needs a precision), if a value would not come back the same (infinity in a date), and all of them with `--in-memory`.
+- **Limits:** reading single rows by key from files is slower than from the row store, and is done under the storage lock. Older servers refuse a data directory that has had such files.
 
 Only the crate `rustyelephant-columnar` uses Vortex, whose API changes between versions.
 

@@ -119,7 +119,7 @@ pub enum Statement {
     /// CHECKPOINT
     Checkpoint,
     /// VACUUM and ANALYZE: (table, columns, location)
-    Vacuum { vacuum: bool, rels: Vec<(String, Vec<String>, Loc)> },
+    Vacuum { vacuum: bool, freeze: bool, rels: Vec<(String, Vec<String>, Loc)> },
     /// EXPLAIN [(options)] statement
     Explain { options: Vec<ExplainOption>, stmt: Box<Statement> },
     /// DEALLOCATE [PREPARE] name|ALL, DISCARD ALL|PLANS|...: accepted (tag only)
@@ -731,6 +731,8 @@ pub struct CreateTableStmt {
     pub partition_by: Option<PartitionSpec>,
     /// stored definitions: PARENTS (oid, ...)
     pub parents: Vec<u32>,
+    /// USING heap (false) or vortex (true)
+    pub columnar: Option<bool>,
 }
 
 /// TableLikeClause: LIKE table INCLUDING ...
@@ -1296,6 +1298,8 @@ pub struct AlterTableStmt {
 pub enum AlterAction {
     AddColumn { col: ColumnDef, if_not_exists: bool },
     AddConstraint(TableConstraint),
+    /// SET ACCESS METHOD vortex (true) or heap
+    SetAccessMethod { columnar: Option<bool> },
     DropColumn { name: String, if_exists: bool, cascade: bool },
     DropConstraint { name: String, if_exists: bool, cascade: bool },
     ValidateConstraint { name: String },

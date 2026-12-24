@@ -42,6 +42,14 @@ pub trait RowSource {
         }
         Ok(out)
     }
+    /// does a table have rows in columnar files, for `view` to read?
+    fn has_files(&self, _table: &str) -> bool {
+        false
+    }
+    /// a table's rows, and the files that have the rest of them
+    fn view(&self, table: &str) -> PgResult<crate::storage::cold::View> {
+        Ok(crate::storage::cold::View { rows: self.scan(table)?, files: vec![] })
+    }
     /// a statement of a volatile function starts and ends (see
     /// Storage::enter_statement)
     fn enter(&self) -> Option<crate::storage::Caller> {
@@ -300,7 +308,7 @@ pub(crate) fn run(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sin
 
 fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> PgResult<bool> {
     crate::stack::check_stack_depth()?;
-    if crate::vector::covers(p, &ctx.session.settings) {
+    if crate::vector::covers(p, ctx) {
         return crate::vector::exec(p, ctx, outer, sink);
     }
     match p {

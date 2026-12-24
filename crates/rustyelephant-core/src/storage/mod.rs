@@ -8,6 +8,7 @@
 //! * copy-on-write checkpoints: modified pages (and their parents) are
 //!   written to free blocks; a new checkpoint becomes current by atomically
 //!   replacing the control file, so storage always holds a consistent image
+//! * rows that every snapshot sees can lie in columnar files ([`cold`])
 //!
 //! Differences from OrioleDB, for now: one engine-wide lock instead of
 //! lock-free page reads; checkpoint images contain committed versions only,
@@ -16,6 +17,7 @@
 
 pub mod btree;
 pub mod codec;
+pub mod cold;
 pub mod locks;
 pub mod wal;
 
@@ -326,6 +328,8 @@ struct Inner {
     /// those who wait for a row, first come first served (the heavyweight
     /// tuple lock)
     queues: BTreeMap<LockTag, Vec<Oxid>>,
+    /// rows in columnar files
+    cold: cold::Cold,
 }
 
 /// A row, as the tag of its locks
@@ -728,6 +732,7 @@ impl Storage {
             locks: Locks::default(),
             row_locks: BTreeMap::new(),
             queues: BTreeMap::new(),
+            cold: cold::Cold::default(),
         };
         match dir {
             None => inner.bt.create_tree(CATALOG_TREE)?,
@@ -736,6 +741,7 @@ impl Storage {
                 fs::create_dir_all(d.join("wal")).map_err(io_err)?;
                 if d.join("control").exists() {
                     recover(&mut inner, d)?;
+                    inner.delete_strays(d);
                 } else {
                     inner.bt.create_tree(CATALOG_TREE)?;
                     checkpoint_locked(&mut inner)?;
@@ -1018,6 +1024,12 @@ impl Storage {
                 _ => None,
             })
             .collect();
+        let mut rows: BTreeMap<TreeId, u64> = BTreeMap::new();
+        for op in &txn.done.borrow().ops {
+            if let WalOp::Put { tree, .. } = op {
+                *rows.entry(*tree).or_default() += 1;
+            }
+        }
         if g.commit_conflicts(&txn, 0) {
             let _ = g.finish_abort(&txn);
             self.cv.notify_all();
@@ -1035,6 +1047,9 @@ impl Storage {
         g.last_csn = csn;
         for t in written {
             g.last_write.insert(t, csn);
+        }
+        for (t, n) in rows {
+            g.note_rows(t, n);
         }
         g.release(&txn);
         let list = std::mem::take(&mut txn.done.borrow_mut().ddl);
@@ -1220,10 +1235,12 @@ impl Storage {
         if !g.bt.has_tree(tree) {
             return Err(PgError::new("XX000", format!("storage tree {tree} does not exist")));
         }
+        let files = g.files(tree);
         let (bt, v) = g.split();
         let mut out = Vec::new();
         bt.for_each(tree, &mut |t| out.extend(v.read_version(t, txn.own(), txn.snapshot.get()).map(|r| (t.key.clone(), r))))?;
-        Ok(out)
+        drop(g);
+        cold::merged(out, &files, None)
     }
 
     /// The first `n` tuples of a tree: their visible rows, and the last
@@ -1232,6 +1249,10 @@ impl Storage {
         let mut g = self.lock();
         if !g.bt.has_tree(tree) {
             return Err(PgError::new("XX000", format!("storage tree {tree} does not exist")));
+        }
+        if !g.files(tree).is_empty() {
+            drop(g);
+            return Ok((self.scan(txn, tree)?.into_iter().map(|r| r.1).collect(), None));
         }
         let (bt, v) = g.split();
         let (mut seen, mut out, mut last) = (0, Vec::new(), None);
@@ -1258,16 +1279,20 @@ impl Storage {
         if !g.bt.has_tree(tree) {
             return Err(PgError::new("XX000", format!("storage tree {tree} does not exist")));
         }
+        let files = g.files(tree);
         let (bt, v) = g.split();
         let mut out = Vec::new();
         bt.for_each_range(tree, range, &mut |t| out.extend(v.read_version(t, txn.own(), txn.snapshot.get()).map(|r| (t.key.clone(), r))))?;
-        Ok(out)
+        drop(g);
+        cold::merged(out, &files, Some(range))
     }
 
     pub fn get(&self, txn: &Txn, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<Option<Row>> {
         let mut g = self.lock();
-        let t = g.bt.get(tree, key)?;
-        Ok(t.and_then(|t| g.read_version(&t, txn.own(), txn.snapshot.get())))
+        match g.bt.get(tree, key)? {
+            Some(t) => Ok(g.read_version(&t, txn.own(), txn.snapshot.get())),
+            None => g.cold_row(tree, key),
+        }
     }
 
     /// Latest versions regardless of snapshot, for uniqueness checks:
@@ -1283,6 +1308,7 @@ impl Storage {
 
     fn latest(&self, txn: &Txn, tree: TreeId, range: Option<&KeyRange>) -> PgResult<Vec<(Key, Row, Option<Oxid>)>> {
         let mut g = self.lock();
+        let files = g.files(tree);
         let (bt, v) = g.split();
         let mut out = Vec::new();
         let mut add = |t: &LeafTuple| {
@@ -1307,6 +1333,11 @@ impl Storage {
         match range {
             Some(r) => bt.for_each_range(tree, r, &mut add)?,
             None => bt.for_each(tree, &mut add)?,
+        }
+        drop(g);
+        if !files.is_empty() {
+            out.extend(cold::merged(vec![], &files, range)?.into_iter().map(|(k, r)| (k, r, None)));
+            out.sort_by(|a, b| codec::cmp_keys(&a.0, &b.0));
         }
         Ok(out)
     }
@@ -1374,6 +1405,7 @@ impl Storage {
             return Err(PgError::new("XX000", format!("storage tree {tree} does not exist")));
         }
         let last = g.last_csn;
+        let files = g.files(tree);
         let (bt, v) = g.split();
         let mut out = Vec::new();
         bt.for_each(tree, &mut |t| {
@@ -1382,6 +1414,11 @@ impl Storage {
                 out.push((t.key.clone(), r, doubt));
             }
         })?;
+        drop(g);
+        if !files.is_empty() {
+            out.extend(cold::merged(vec![], &files, None)?.into_iter().map(|(k, r)| (k, r, None)));
+            out.sort_by(|a, b| codec::cmp_keys(&a.0, &b.0));
+        }
         Ok(out)
     }
 
@@ -1389,9 +1426,12 @@ impl Storage {
     pub fn scan_others(&self, tree: TreeId) -> PgResult<Vec<Row>> {
         let mut g = self.lock();
         let last = g.last_csn;
+        let files = g.files(tree);
         let (bt, v) = g.split();
         let mut out = Vec::new();
         bt.for_each(tree, &mut |t| out.extend(v.read_version(t, (Oxid::MAX, UndoLoc::MAX), last)))?;
+        drop(g);
+        out.extend(cold::merged(vec![], &files, None)?.into_iter().map(|r| r.1));
         Ok(out)
     }
 
@@ -1410,9 +1450,13 @@ impl Storage {
         let mut g = self.lock();
         g.lock_table(txn, tree, LockMode::RowShare)?;
         let l = g.bt.locate(tree, key)?;
-        let Ok(i) = l.pos else { return Err(serialization_failure()) };
-        let t = g.bt.tuple(l.leaf, i).clone();
-        if t.hdr.xact != txn.oxid {
+        let t = match l.pos {
+            Ok(i) => Some(g.bt.tuple(l.leaf, i).clone()),
+            // in a file: it is as everybody sees it
+            Err(_) if g.is_cold(tree, key)? => None,
+            Err(_) => return Err(serialization_failure()),
+        };
+        if let Some(t) = t.filter(|t| t.hdr.xact != txn.oxid) {
             let seen = g.read_version(&t, txn.own(), txn.snapshot.get());
             let changed = t.hdr.deleted || seen.is_none_or(|r| columns_differ(&r, &t.row, cols));
             // a running transaction has put the row back after a delete that
@@ -1448,8 +1492,12 @@ impl Storage {
         // afterwards: the statement starts over
         g.lock_table(txn, tree, LockMode::RowShare)?;
         let l = g.bt.locate(tree, key)?;
-        let Ok(i) = l.pos else { return Ok(RowLock::Gone) };
-        let t = g.bt.tuple(l.leaf, i).clone();
+        let t = match l.pos {
+            Ok(i) => g.bt.tuple(l.leaf, i).clone(),
+            // in a file: a version that everybody sees
+            Err(_) if g.is_cold(tree, key)? => LeafTuple::new(key.clone(), TupleHdr::frozen(), vec![]),
+            Err(_) => return Ok(RowLock::Gone),
+        };
         let mut newer = false;
         if t.hdr.xact == own {
             if t.hdr.undo >= txn.hide.get() {
@@ -1528,6 +1576,7 @@ impl Storage {
         }
         txn.done.borrow_mut().wrote.insert(tree);
         let horizon = g.horizon();
+        g.thaw(tree, &key)?;
         let l = g.bt.locate(tree, &key)?;
         let loc = match l.pos {
             Ok(i) => {
@@ -1737,6 +1786,8 @@ pub struct SeqVal {
 }
 
 const CONTROL_MAGIC: u32 = 0x5245_4354; // "RECT"
+/// There may be columnar files: servers from before those must not open it
+const CONTROL_MAGIC_COLD: u32 = 0x3245_4354; // "TCE2"
 const MAP_MAGIC: u32 = 0x5245_4D50; // "REMP"
 
 fn map_path(dir: &Path, tree: TreeId, chkp: u64) -> PathBuf {
@@ -1902,6 +1953,7 @@ fn checkpoint_locked(g: &mut Inner) -> PgResult<()> {
             if let Some(p) = g.bt.drop_tree(t) {
                 dropped_files.push(p);
             }
+            g.drop_files(t);
         } else {
             g.pending_drops.push((t, c));
         }
@@ -1950,7 +2002,7 @@ fn checkpoint_locked(g: &mut Inner) -> PgResult<()> {
 
     // the control file switch makes the checkpoint current
     let mut c = Vec::new();
-    codec::put_u32(&mut c, CONTROL_MAGIC);
+    codec::put_u32(&mut c, if g.cold.announced { CONTROL_MAGIC_COLD } else { CONTROL_MAGIC });
     codec::put_u64(&mut c, new);
     codec::put_u64(&mut c, g.last_csn);
     codec::put_u64(&mut c, g.next_oxid);
@@ -1974,6 +2026,13 @@ fn checkpoint_locked(g: &mut Inner) -> PgResult<()> {
         codec::put_u64(&mut c, v.log_cnt as u64);
         c.push(v.called as u8);
     }
+    if g.cold.announced {
+        codec::put_u32(&mut c, g.cold.trees.values().map(|v| v.len() as u32).sum());
+        for (t, e) in g.cold.trees.iter().flat_map(|(t, v)| v.iter().map(move |e| (t, e))) {
+            codec::put_u32(&mut c, *t);
+            e.info().encode(&mut c);
+        }
+    }
     write_durable(&dir.join("control"), &with_crc(c))?;
 
     // old image's exclusive blocks are free from now on
@@ -1991,6 +2050,7 @@ fn checkpoint_locked(g: &mut Inner) -> PgResult<()> {
     }
     g.chkp = new;
     g.wal = Some(writer);
+    g.delete_doomed();
     Ok(())
 }
 
@@ -2003,8 +2063,10 @@ fn recover(g: &mut Inner, dir: &Path) -> PgResult<()> {
     let data = fs::read(dir.join("control")).map_err(io_err)?;
     let body = check_crc(&data).ok_or_else(|| bad("control file"))?;
     let mut r = Reader::new(body);
-    if r.u32() != Some(CONTROL_MAGIC) {
-        return Err(bad("control file"));
+    match r.u32() {
+        Some(CONTROL_MAGIC) => {}
+        Some(CONTROL_MAGIC_COLD) => g.cold.announced = true,
+        _ => return Err(bad("control file")),
     }
     let parse = |r: &mut Reader| -> Option<(u64, u64, u64, u32, BTreeMap<(TreeId, u16), i64>, Vec<TreeId>)> {
         let chkp = r.u64()?;
@@ -2029,6 +2091,12 @@ fn recover(g: &mut Inner, dir: &Path) -> PgResult<()> {
             let p = (|| Some(((r.u32()?, r.u16()?), SeqVal { last: r.u64()? as i64, log_cnt: r.u64()? as i64, called: r.u8()? != 0 })))();
             let (k, v) = p.ok_or_else(|| bad("control file"))?;
             g.seq_state.insert(k, v);
+        }
+    }
+    if g.cold.announced {
+        for _ in 0..r.u32().ok_or_else(|| bad("control file"))? {
+            let (tree, file) = (|| Some((r.u32()?, cold::FileInfo::decode(&mut r)?)))().ok_or_else(|| bad("control file"))?;
+            g.attach(tree, file)?;
         }
     }
     g.chkp = chkp;
@@ -2080,8 +2148,10 @@ fn recover(g: &mut Inner, dir: &Path) -> PgResult<()> {
                                 g.dead_files.push(p);
                                 g.dead_files.push(map_path(dir, tree, chkp));
                             }
+                            g.drop_files(tree);
                         }
                         WalOp::Put { tree, key, row } => {
+                            g.thaw(tree, &key)?;
                             let l = g.bt.locate(tree, &key)?;
                             match l.pos {
                                 Ok(i) => *g.bt.tuple_mut(l.leaf, i) = LeafTuple::new(key.clone(), TupleHdr::frozen(), row),
@@ -2090,6 +2160,7 @@ fn recover(g: &mut Inner, dir: &Path) -> PgResult<()> {
                             g.bt.refit(tree, &key, &|_| false)?;
                         }
                         WalOp::Delete { tree, key } => {
+                            g.thaw(tree, &key)?;
                             g.bt.remove(tree, &key)?;
                         }
                     }
@@ -2100,6 +2171,9 @@ fn recover(g: &mut Inner, dir: &Path) -> PgResult<()> {
                 *e = (*e).max(value);
             }
             WalRecord::Oid { next } => g.next_oid = g.next_oid.max(next),
+            WalRecord::Freeze { tree, file } => g.redo_freeze(tree, file)?,
+            WalRecord::Thaw { tree, no, at, key, row } => g.redo_thaw(tree, no, at, key, row)?,
+            WalRecord::Melt { tree, no } => g.redo_melt(tree, no)?,
             // records are in the order the states were set
             WalRecord::SeqSet { tree, col, last, log_cnt, called } => {
                 g.seq_state.insert((tree, col), SeqVal { last, log_cnt, called });

@@ -261,6 +261,14 @@ impl File {
         Ok(Numbered(self.reader(columns, scan)?))
     }
 
+    /// Some columns of a range of the rows
+    pub fn rows_between(&self, columns: &[usize], rows: std::ops::Range<u64>) -> Result<Reader> {
+        let names: FieldNames = columns.iter().map(|&c| self.fields[c].name.as_str()).collect();
+        let projection = select(names, root()).bind(self.file.dtype())?.optimize_recursive()?;
+        let scan = self.file.scan()?.with_projection(projection).with_row_range(rows);
+        self.reader(columns, scan)
+    }
+
     /// Some columns of the rows with these numbers, which must ascend
     pub fn take(&self, columns: &[usize], rows: Vec<u64>) -> Result<Reader> {
         let names: FieldNames = columns.iter().map(|&c| self.fields[c].name.as_str()).collect();
@@ -391,7 +399,41 @@ fn column(a: ArrayRef, kind: Kind, unit: i64, ctx: &mut ExecutionCtx) -> Result<
     Ok(Column { values, valid })
 }
 
-/// Writes a file. It gets its name when it is complete.
+/// Write a file so that it is there complete or not at all, whatever
+/// happens to the server or the machine: `fill` writes to another name, and
+/// the file gets its own once its contents are on disk.
+pub fn create_durable(path: &Path, fields: &[Field], fill: impl FnOnce(&mut Writer) -> Result<()>) -> Result<u64> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // each writer has a name of its own: sessions are threads of one process
+    let (part, to) = loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".{}.{n}.tmp", std::process::id()));
+        // (one that is there is what a crash left behind)
+        match std::fs::File::create_new(&name) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            r => break (std::path::PathBuf::from(name), r?),
+        }
+    };
+    let run = || -> Result<u64> {
+        let sync = to.try_clone()?;
+        let mut w = Writer::new(to, fields);
+        fill(&mut w)?;
+        let rows = w.finish()?;
+        sync.sync_all()?;
+        std::fs::rename(&part, path)?;
+        // the new name must survive too
+        if let Some(dir) = path.parent() {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        Ok(rows)
+    };
+    run().inspect_err(|_| {
+        let _ = std::fs::remove_file(&part);
+    })
+}
+
+/// Writes a file, see `create_durable`
 pub struct Writer {
     writer: BlockingWriter<'static, 'static, CurrentThreadRuntime>,
     names: FieldNames,

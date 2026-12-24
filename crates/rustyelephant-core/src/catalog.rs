@@ -277,6 +277,8 @@ pub struct Table {
     pub bound: Option<std::sync::Arc<ast::BoundSpec>>,
     /// a partitioned table's primary key: not all partitions have it
     pub pk_invalid: bool,
+    /// USING vortex: rows that all see go to columnar files (storage::cold)
+    pub columnar: bool,
 }
 
 /// A view (relkind 'v'): its query, rebound wherever the view is used

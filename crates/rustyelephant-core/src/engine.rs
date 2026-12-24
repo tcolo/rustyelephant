@@ -1616,6 +1616,18 @@ impl RowSource for TxnRows<'_> {
         Ok(rows_by_index_ranges(self.storage, self.txn, t, index, ranges)?.into_iter().map(|r| keyed(table, r)).collect())
     }
 
+    fn has_files(&self, table: &str) -> bool {
+        // (rows with their keys are for statements that change them)
+        let t = if table.starts_with(crate::catalog::KEYED) { None } else { self.catalog.scanned(table) };
+        t.filter(|t| t.columnar).is_some_and(|t| file_spec(t).is_some_and(|s| self.storage.has_files(t.oid, &s.kinds)))
+    }
+
+    fn view(&self, table: &str) -> PgResult<crate::storage::cold::View> {
+        let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
+        self.read_lock(t)?;
+        self.storage.view(self.txn, t.oid)
+    }
+
     fn transaction(&self) -> Option<(&Storage, &Txn)> {
         Some((self.storage, self.txn))
     }
@@ -1868,6 +1880,7 @@ impl Session {
             self.db.storage.commit(t.txn)
         };
         self.end_settings(r.is_ok());
+        self.db.tidy(&self.info);
         r
     }
 
@@ -2345,6 +2358,7 @@ impl Session {
                     let done = storage.commit(t.txn);
                     self.end_settings(done.is_ok());
                     done?;
+                    self.db.tidy(&self.info);
                     ExecResult { notices: self.take_notices(), ..ExecResult::command("COMMIT") }
                 };
                 if *chain {
@@ -2568,7 +2582,10 @@ impl Session {
             self.ri.reset();
             match result {
                 Ok(v) => match storage.commit(state.txn) {
-                    Ok(()) => return Ok(v),
+                    Ok(()) => {
+                        self.db.tidy(&self.info);
+                        return Ok(v);
+                    }
                     // commit-time conflict (e.g. a concurrent CREATE INDEX): run it again
                     Err(e) if e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 1000 => {
                         attempts += 1;
@@ -2750,7 +2767,7 @@ impl Session {
         }
         let part = Part { storage, cat: &cat, info: &info, params, param_types, ps: &ps, checked: false };
         match stmt {
-            Statement::Vacuum { vacuum, rels } => vacuum_stmt(&cat, &info, *vacuum, rels),
+            Statement::Vacuum { vacuum, freeze, rels } => vacuum_stmt(storage, &cat, &info, *vacuum, *freeze, rels),
             Statement::Explain { options, stmt } => explain_stmt(storage, txn, &cat, &info, options, stmt, params, param_types, &ps),
             Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => part.run_statement(txn, stmt, &mut self.ri),
             Statement::Copy(st) => {
@@ -3306,7 +3323,7 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
             }
         }
     }
-    let mut t = Table { name: c.name.clone(), oid, columns, unique, indexes: vec![], checks: inherited_checks, fkeys: vec![], comments: c.comments.iter().cloned().collect(), parents: c.parents.clone(), partition_by: c.partition_by.clone().map(Arc::new), bound: c.bound.clone().map(Arc::new), pk_invalid: c.constraints.iter().any(|t| t.invalid) };
+    let mut t = Table { name: c.name.clone(), oid, columns, unique, indexes: vec![], checks: inherited_checks, fkeys: vec![], comments: c.comments.iter().cloned().collect(), parents: c.parents.clone(), partition_by: c.partition_by.clone().map(Arc::new), bound: c.bound.clone().map(Arc::new), pk_invalid: c.constraints.iter().any(|t| t.invalid), columnar: c.columnar == Some(true) };
     if validate {
         for i in 0..t.columns.len() {
             crate::generated::check(cat, info, &t, i)?;
@@ -3716,16 +3733,72 @@ pub(crate) fn resolve_fkey(cat: &Catalog, t: &Table, k: usize) -> PgResult<Vec<S
 // INSERT / UPDATE / DELETE (nodeModifyTable.c)
 // ----------------------------------------------------------------------
 
-/// VACUUM and ANALYZE. There is nothing to do: old row versions live in the
-/// undo log, which cleans up after itself, and the planner uses no
-/// statistics. The names are checked as PostgreSQL does.
-fn vacuum_stmt(cat: &Catalog, info: &SessionInfo, vacuum: bool, rels: &[(String, Vec<String>, crate::ast::Loc)]) -> PgResult<ExecResult> {
+/// How a table's rows go to columnar files (storage::cold). None: it has a
+/// column of a type that they cannot have, or shall have no files
+fn file_spec(t: &Table) -> Option<crate::storage::cold::Spec> {
+    let kinds = t.columns.iter().map(|c| crate::vector::kind_of(&crate::pgtype::base_type(&c.ty))).collect::<Option<Vec<_>>>()?;
+    t.columnar.then(|| crate::storage::cold::Spec { kinds, key: t.pk_columns().map(<[usize]>::to_vec) })
+}
+
+fn not_in_files(t: &Table) -> Option<(&'static str, String)> {
+    let c = t.columns.iter().filter(|_| t.columnar).find(|c| crate::vector::kind_of(&crate::pgtype::base_type(&c.ty)).is_none())?;
+    Some(("WARNING", format!("rows of table \"{}\" stay in the row store: column \"{}\" of type {} cannot be in a Vortex file", names::bare(&t.name), c.name, c.ty.name())))
+}
+
+/// Move the rows of a table that all transactions see to files, or those in
+/// files back if it is not to have any
+fn move_rows(storage: &Storage, t: &Table, min: usize) -> PgResult<()> {
+    match file_spec(t) {
+        Some(s) => storage.freeze(t.oid, &s, min).map(|_| ()),
+        None if storage.file_stats(t.oid).0 > 0 => storage.melt_all(t.oid),
+        None => Ok(()),
+    }
+}
+
+impl Database {
+    /// After a commit: tables with columnar files that got many rows are
+    /// taken care of in the background (what autovacuum does)
+    fn tidy(self: &Arc<Self>, info: &SessionInfo) {
+        let due = self.storage.due();
+        if due.is_empty() {
+            return;
+        }
+        let txn = self.storage.begin();
+        let cat = self.catalog(&txn, info);
+        let _ = self.storage.commit(txn);
+        let tables: Vec<Table> = cat.iter().flat_map(|c| due.iter().filter_map(|&o| c.table_by_oid(o))).filter(|t| file_spec(t).is_some()).cloned().collect();
+        if tables.is_empty() {
+            return;
+        }
+        let db = self.clone();
+        std::thread::spawn(move || {
+            for t in tables {
+                // the rows stay where they are if this fails: nothing is lost
+                if let Err(e) = move_rows(&db.storage, &t, crate::storage::cold::MIN_ROWS) {
+                    eprintln!("LOG:  could not move rows of table \"{}\" to columnar files: {}", t.name, e.message);
+                }
+            }
+        });
+    }
+}
+
+/// VACUUM and ANALYZE. Old row versions live in the undo log, which cleans
+/// up after itself, and the planner uses no statistics; so all there is to do
+/// is to move rows to columnar files, of tables that have them. FREEZE does
+/// so however few they are. The names are checked as PostgreSQL does.
+fn vacuum_stmt(storage: &Storage, cat: &Catalog, info: &SessionInfo, vacuum: bool, freeze: bool, rels: &[(String, Vec<String>, crate::ast::Loc)]) -> PgResult<ExecResult> {
     let mut r = ExecResult::command(if vacuum { "VACUUM" } else { "ANALYZE" });
+    let min = if freeze { 1 } else { crate::storage::cold::MIN_ROWS };
+    let allowed = |oid| cat.sec.owns(info.me.role, crate::acl::CLASS_DATABASE, crate::syscat::DATABASE_OID) || cat.sec.allows(crate::acl::Kind::Table, crate::acl::CLASS_REL, oid, info.me.role, crate::acl::MAINTAIN);
+    if vacuum && rels.is_empty() {
+        for t in cat.tables.values().filter(|t| allowed(t.oid)) {
+            move_rows(storage, t, min)?;
+        }
+    }
     for (name, cols, _) in rels {
         // vacuum_is_permitted_for_relation()
         if let Some((_, oid)) = crate::acl::relation(cat, name)
-            && !cat.sec.owns(info.me.role, crate::acl::CLASS_DATABASE, crate::syscat::DATABASE_OID)
-            && !cat.sec.allows(crate::acl::Kind::Table, crate::acl::CLASS_REL, oid, info.me.role, crate::acl::MAINTAIN)
+            && !allowed(oid)
         {
             r.notices.push(("WARNING", format!("permission denied to {} \"{}\", skipping it", if vacuum { "vacuum" } else { "analyze" }, names::bare(name))));
             continue;
@@ -3737,6 +3810,13 @@ fn vacuum_stmt(cat: &Catalog, info: &SessionInfo, vacuum: bool, rels: &[(String,
                 }
                 if cols[..i].contains(c) {
                     return pg_err!(code::DUPLICATE_COLUMN, "column \"{c}\" of relation \"{name}\" appears more than once");
+                }
+            }
+            if vacuum {
+                // a partitioned table stands for its partitions
+                let parts = if t.partitioned() { cat.inheritors(t) } else { vec![] };
+                for t in parts.into_iter().chain([t]).filter(|t| !t.partitioned()) {
+                    move_rows(storage, t, min)?;
                 }
             }
         } else if cat.relation_exists(name) {
@@ -5825,6 +5905,9 @@ pub(crate) fn table_sql(t: &Table) -> String {
     if let Some(p) = &t.partition_by {
         sql.push_str(&format!(" PARTITION BY {}", crate::partition::spec_sql(p)));
     }
+    if t.columnar {
+        sql.push_str(" USING vortex");
+    }
     let mut tc = t.clone();
     tc.prune_comments();
     if !tc.comments.is_empty() {
@@ -6486,6 +6569,15 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 }
             }
             AlterAction::OwnerTo { .. } => {}
+            AlterAction::SetAccessMethod { columnar } => {
+                let on = columnar.unwrap_or(info.settings.get("default_table_access_method").is_some_and(|m| m == "vortex"));
+                if t.partitioned() {
+                    return pg_err!(code::FEATURE_NOT_SUPPORTED, "ALTER TABLE ... SET ACCESS METHOD is not supported for a partitioned table");
+                }
+                // the rows move with the next VACUUM
+                t.columnar = on;
+                notices.extend(not_in_files(&t));
+            }
             AlterAction::Inherit { .. } | AlterAction::AttachPartition { .. } | AlterAction::DetachPartition { .. } | AlterAction::AlterConstraint { .. } => return pg_err!(code::INTERNAL_ERROR, "not for one table"),
             AlterAction::EnableTrigger { which, state } => crate::trigger::enable(storage, txn, cat, old.oid, &t.name, which, *state, false)?,
             AlterAction::AddIdentity { column, always, options } => {
@@ -6904,6 +6996,9 @@ fn create_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
             e
         })?;
         t.parents = parents;
+        // (default_table_access_method)
+        t.columnar = !t.partitioned() && c.columnar.unwrap_or(info.settings.get("default_table_access_method").is_some_and(|m| m == "vortex"));
+        notices.extend(not_in_files(&t));
         crate::partition::check_key(cat, info, &t)?;
         if t.partitioned() {
             for u in &t.unique {
@@ -6937,7 +7032,7 @@ fn create_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
         crate::sequence::create_column_sequences(storage, &mut t);
         // constraint names and sequences chosen here are stored with the definition
         let has_seq = t.columns.iter().any(|c| c.seq.is_some());
-        let sql = if t.checks.is_empty() && t.fkeys.is_empty() && !has_seq && !family && !t.partitioned() && !c.source.is_empty() { c.source.clone() } else { table_sql(&t) };
+        let sql = if t.checks.is_empty() && t.fkeys.is_empty() && !has_seq && !family && !t.partitioned() && !t.columnar && !c.source.is_empty() { c.source.clone() } else { table_sql(&t) };
         catalog_insert(storage, txn, &c.name, oid, &sql, "table")?;
         // every UNIQUE constraint other than the primary key gets an index tree
         for u in t.unique.iter().filter(|u| !u.primary) {

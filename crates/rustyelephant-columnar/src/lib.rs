@@ -5,7 +5,7 @@
 //! Dates and timestamps are counted from PostgreSQL's epoch, 2000-01-01.
 
 mod file;
-pub use file::{File, Reader, Writer};
+pub use file::{File, Reader, Writer, create_durable};
 
 use std::ops::Range;
 use std::sync::Arc;

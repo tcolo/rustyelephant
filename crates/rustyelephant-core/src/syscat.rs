@@ -38,6 +38,8 @@ pub const AM_BTREE: u32 = 403;
 /// tables report the heap access method, so that pg_dump output restores
 /// into PostgreSQL as it is (the storage underneath is OrioleDB-style)
 pub const AM_HEAP: u32 = 2;
+/// that of tables with columnar files. (An oid that PostgreSQL does not use)
+pub const AM_VORTEX: u32 = 9990;
 pub const COLL_DEFAULT: u32 = 100;
 
 // ----------------------------------------------------------------------
@@ -1132,7 +1134,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("relchecks", i2(tb.checks.len() as i64)),
                     ("relnamespace", o(ns_oid(cat, &tb.name))),
                     ("relowner", o(ROLE_OID)),
-                    ("relam", o(if tb.partitioned() { 0 } else { AM_HEAP })),
+                    ("relam", o(if tb.partitioned() { 0 } else if tb.columnar { AM_VORTEX } else { AM_HEAP })),
                     ("relfilenode", o(if tb.partitioned() { 0 } else { tb.oid })),
                     ("relispartition", b(tb.bound.is_some())),
                     ("relhassubclass", b(cat.children.contains_key(&tb.oid))),
@@ -2017,6 +2019,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         (PC, "pg_am") => {
             push(vec![("oid", o(AM_BTREE)), ("amname", t("btree")), ("amhandler", Datum::Reg(0, Some(Arc::from("bthandler")))), ("amtype", t("i"))]);
             push(vec![("oid", o(AM_HEAP)), ("amname", t("heap")), ("amhandler", Datum::Reg(0, Some(Arc::from("heap_tableam_handler")))), ("amtype", t("t"))]);
+            push(vec![("oid", o(AM_VORTEX)), ("amname", t("vortex")), ("amhandler", Datum::Reg(0, Some(Arc::from("vortex_tableam_handler")))), ("amtype", t("t"))]);
         }
         (PC, "pg_collation") => {
             for (oid, name, prov) in [(COLL_DEFAULT, "default", "d"), (950, "C", "c"), (951, "POSIX", "c")] {
@@ -3591,6 +3594,7 @@ mod tests {
             partition_by: None,
             bound: None,
             pk_invalid: false,
+            columnar: false,
         };
         cat.tables.insert(tb.name.clone(), tb);
         cat.add_owned_sequences();
