@@ -131,6 +131,9 @@ pub enum Pending {
     /// unless another row has it now
     /// `on`: the table that had it, a partition perhaps
     Unreferenced { table: String, fk: String, key: Vec<Datum>, on: String },
+    /// unique_key_recheck(): the key of a deferrable UNIQUE or EXCLUDE
+    /// constraint, as its index has it
+    Key { table: String, constraint: String, key: Vec<Datum> },
     /// a constraint trigger: its oid and name, its table and what happened
     Trigger { trigger: u32, name: String, rel: u32, event: Event },
 }
@@ -139,7 +142,7 @@ impl Pending {
     /// the table with the event
     pub fn table<'a>(&'a self, cat: &'a Catalog) -> Option<&'a str> {
         match self {
-            Pending::Present { table, .. } => Some(table),
+            Pending::Present { table, .. } | Pending::Key { table, .. } => Some(table),
             Pending::Unreferenced { .. } => find_fk(cat, self).map(|f| f.ref_table.as_str()),
             Pending::Trigger { rel, .. } => crate::trigger::relation(cat, *rel).map(|r| r.0),
         }
@@ -149,6 +152,7 @@ impl Pending {
         match self {
             Pending::Present { fk, .. } | Pending::Unreferenced { fk, .. } => fk,
             Pending::Trigger { name, .. } => name,
+            Pending::Key { constraint, .. } => constraint,
         }
     }
 }
@@ -203,6 +207,7 @@ impl RiState {
         for p in std::mem::take(&mut self.deferred) {
             let immediate = match &p {
                 Pending::Trigger { trigger, rel, .. } => crate::trigger::of(cat, *rel).iter().find(|t| t.oid == *trigger).is_some_and(|t| !self.defers(&t.def.name, t.def.deferrable, t.def.deferred)),
+                Pending::Key { table, constraint, .. } => cat.tables.get(table).and_then(|t| t.unique.iter().find(|u| u.name == *constraint)).is_some_and(|u| !self.defers(&u.name, u.deferrable, u.deferred)),
                 _ => find_fk(cat, &p).is_some_and(|fk| !self.is_deferred(fk)),
             };
             if immediate {
@@ -219,7 +224,7 @@ impl RiState {
 fn find_fk<'c>(cat: &'c Catalog, p: &Pending) -> Option<&'c ForeignKey> {
     let table = match p {
         Pending::Present { table, .. } | Pending::Unreferenced { table, .. } => table,
-        Pending::Trigger { .. } => return None,
+        Pending::Trigger { .. } | Pending::Key { .. } => return None,
     };
     cat.tables.get(table)?.fkeys.iter().find(|f| f.name == p.fk_name())
 }
@@ -512,6 +517,7 @@ fn types<'t>(t: &'t Table, cols: &[usize]) -> Vec<&'t DataType> {
 }
 
 fn process(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
+    keys(ctx, t, events)?;
     referenced(ctx, t, events)?;
     let cat = ctx.cat;
     // the referencing side: new keys must be present
@@ -519,7 +525,7 @@ fn process(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
         for ev in events {
             let new = match ev {
                 Event::Insert(new) => new,
-                Event::Update(old, new) if !same(&key_of(old, &fk.columns), &key_of(new, &fk.columns)) => new,
+                Event::Update(old, new) if !still_valid(fk, &key_of(old, &fk.columns), &key_of(new, &fk.columns))? => new,
                 _ => continue,
             };
             let k = key_of(new, &fk.columns);
@@ -539,6 +545,40 @@ fn process(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
                 ctx.immediate.push(p);
             }
         }
+    }
+    Ok(())
+}
+
+/// ri_KeysEqual() of the referencing table: a period may have shrunk
+fn still_valid(fk: &ForeignKey, old: &[Datum], new: &[Datum]) -> PgResult<bool> {
+    use crate::adt::rangetypes::{RangeOp, call};
+    match (old.split_last(), new.split_last()) {
+        (Some((op, old)), Some((np, new))) if fk.period && !op.is_null() && !np.is_null() => {
+            Ok(!new.iter().any(Datum::is_null) && same(old, new) && call(RangeOp::ContainedBy, &[np.clone(), op.clone()], &DataType::Bool)? == Datum::Bool(true))
+        }
+        _ => Ok(same(old, new)),
+    }
+}
+
+/// The new keys of deferrable constraints
+fn keys(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
+    for u in t.unique.iter().filter(|u| u.deferrable && !u.primary) {
+        let Some(i) = t.constraint_index(u) else { continue };
+        let values = |r: &Row| crate::indexing::values(ctx.storage, ctx.txn, (ctx.cat, ctx.info), t, i, r);
+        let mut found = Vec::new();
+        for ev in events {
+            let (old, new) = match ev {
+                Event::Insert(new) => (None, new),
+                Event::Update(old, new) => (Some(old), new),
+                _ => continue,
+            };
+            let Some(key) = values(new)? else { continue };
+            if key.iter().any(Datum::is_null) || old.map(values).transpose()?.flatten().is_some_and(|k| same(&k, &key)) {
+                continue;
+            }
+            found.push(Pending::Key { table: t.name.clone(), constraint: u.name.clone(), key });
+        }
+        if ctx.state.defers(&u.name, u.deferrable, u.deferred) { ctx.state.deferred.extend(found) } else { ctx.immediate.extend(found) }
     }
     Ok(())
 }
@@ -653,6 +693,7 @@ fn referenced(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
                 let first = hits.iter().map(|(i, _, _)| *i).min().unwrap();
                 let k = &affected[first].0;
                 let (cn, fkn) = as_declared(cat, c, fk);
+                let fkn = cat.tables.get(&fk.ref_table).map_or(fkn.clone(), |pt| at_partition(cat, ctx.info, &fkn, (c, pt), &t.name));
                 return Err(PgError::new(
                     "23001",
                     format!("update or delete on table \"{}\" violates RESTRICT setting of foreign key constraint \"{}\" on table \"{}\"", t.name, fkn, cn),
@@ -961,6 +1002,7 @@ pub fn evaluate(storage: &Storage, txn: &Txn, cat: &Catalog, info: &crate::analy
     }
     let shown = |t: &Table, cols: &[usize], key: &[Datum]| shown_key(cat, info, t, cols, key);
     let mut ks = KeySets::new(storage);
+    let mut periods = Periods::default();
     let mut locked: BTreeSet<(u32, Vec<usize>, KeyVec)> = BTreeSet::new();
     for p in pend {
         if let Pending::Trigger { trigger, rel, event, .. } = p {
@@ -970,11 +1012,23 @@ pub fn evaluate(storage: &Storage, txn: &Txn, cat: &Catalog, info: &crate::analy
             f.after().call(g, op, old, new, &Changed::default())?;
             // it may have changed any table
             ks = KeySets::new(storage);
+            periods = Periods::default();
+            continue;
+        }
+        if let Pending::Key { table, constraint, key } = p {
+            let Some(t) = cat.tables.get(table) else { continue };
+            if let Some(u) = t.unique.iter().find(|u| u.name == *constraint) {
+                crate::exclusion::recheck(storage, txn, t, u, key)?;
+            }
             continue;
         }
         let Some(fk) = find_fk(cat, p) else { continue };
         let Some((pt, pcols)) = ref_columns(cat, fk) else { continue };
         let ptypes = types(pt, &pcols);
+        if fk.period {
+            period(storage, txn, cat, info, p, fk, pt, &pcols, &mut periods)?;
+            continue;
+        }
         match p {
             Pending::Present { table, key, .. } => {
                 let c = &cat.tables[table];
@@ -1004,10 +1058,11 @@ pub fn evaluate(storage: &Storage, txn: &Txn, cat: &Catalog, info: &crate::analy
                     storage.lock_key_share(txn, home, &row_key, &cols)?;
                 }
             }
-            Pending::Trigger { .. } => {}
+            Pending::Trigger { .. } | Pending::Key { .. } => {}
             Pending::Unreferenced { table, key, on, .. } => {
                 let c = &cat.tables[table];
                 let (cn, fkn) = as_declared(cat, c, fk);
+                let fkn = at_partition(cat, info, &fkn, (c, pt), on);
                 let k = KeyVec(cmp_key(key, &ptypes, &ptypes).unwrap_or_default());
                 // ri_Check_Pk_Match(): another row has the key now
                 if ks.get(txn, cat, pt, &pcols, &ptypes)?.contains_key(&k) {
@@ -1033,6 +1088,132 @@ pub fn evaluate(storage: &Storage, txn: &Txn, cat: &Catalog, info: &crate::analy
     Ok(())
 }
 
+/// The rows of tables by their keys without the period: the period, the
+/// partition and the key of the row there, and the transaction that deletes it
+#[derive(Default)]
+struct Periods {
+    snapshot: HashMap<(u32, Vec<usize>), PeriodRows>,
+    latest: HashMap<(u32, Vec<usize>), PeriodRows>,
+}
+
+type PeriodRows = BTreeMap<KeyVec, Vec<(Datum, u32, Vec<Datum>, Option<u64>)>>;
+
+impl Periods {
+    /// `latest`: as of the latest commit, not of the snapshot
+    fn of(&mut self, storage: &Storage, txn: &Txn, cat: &Catalog, t: &Table, cols: &[usize], latest: bool) -> PgResult<&PeriodRows> {
+        let id = (t.oid, cols.to_vec());
+        let all = if latest { &mut self.latest } else { &mut self.snapshot };
+        if !all.contains_key(&id) {
+            let mut set = PeriodRows::new();
+            for leaf in crate::inherit::leaves(cat, t) {
+                let Some(cols) = cols.iter().map(|&c| leaf.column_index(&t.columns[c].name)).collect::<Option<Vec<_>>>() else { continue };
+                let rows: Vec<(Vec<Datum>, Row, Option<u64>)> = match latest {
+                    true => storage.scan_committed(txn, leaf.oid)?,
+                    false => storage.scan(txn, leaf.oid)?.into_iter().map(|(k, r)| (k, r, None)).collect(),
+                };
+                for (key, row, deleter) in rows {
+                    let mut k = key_of(&row, &cols);
+                    if !k.iter().any(Datum::is_null)
+                        && let Some(p) = k.pop()
+                    {
+                        set.entry(KeyVec(k)).or_default().push((p, leaf.oid, key, deleter));
+                    }
+                }
+            }
+            all.insert(id.clone(), set);
+        }
+        Ok(&all[&id])
+    }
+}
+
+/// $n <@ range_agg(the periods that overlap `what`); with the rows that
+/// have them
+fn covered<'r>(rows: Option<&'r Vec<(Datum, u32, Vec<Datum>, Option<u64>)>>, period: &Datum, what: &Datum) -> PgResult<Option<Vec<&'r (Datum, u32, Vec<Datum>, Option<u64>)>>> {
+    use crate::adt::rangetypes::{RangeOp, call, range_agg};
+    let test = |op, a: &Datum, b: &Datum| call(op, &[a.clone(), b.clone()], &DataType::Bool).map(|d| d == Datum::Bool(true));
+    let mut found = Vec::new();
+    for r in rows.into_iter().flatten() {
+        if test(RangeOp::Overlaps, &r.0, period)? {
+            found.push(r);
+        }
+    }
+    let oid = match what {
+        Datum::Range(r) => crate::pgcat::get_range_multirange(r.oid),
+        Datum::Multirange(m) => m.oid,
+        _ => return Ok(None),
+    };
+    let all = range_agg(&found.iter().map(|r| r.0.clone()).collect::<Vec<_>>(), oid)?;
+    Ok((!all.is_null() && test(RangeOp::ContainedBy, what, &all)?).then_some(found))
+}
+
+/// The checks of a foreign key with PERIOD: the rows with the same key
+/// together have to cover the period
+#[allow(clippy::too_many_arguments)]
+fn period(storage: &Storage, txn: &Txn, cat: &Catalog, info: &crate::analyze::SessionInfo, p: &Pending, fk: &ForeignKey, pt: &Table, pcols: &[usize], periods: &mut Periods) -> PgResult<()> {
+    let ptypes = types(pt, pcols);
+    let n = pcols.len() - 1;
+    match p {
+        Pending::Present { table, key, .. } => {
+            let c = &cat.tables[table];
+            let ctypes = types(c, &fk.columns);
+            let there = periods.of(storage, txn, cat, c, &fk.columns, false)?.get(&KeyVec(key[..n].to_vec())).is_some_and(|v| v.iter().any(|r| compare_datums(&r.0, &key[n]).is_eq()));
+            if !there {
+                return Ok(());
+            }
+            owner_may(cat, info, pt, pcols, crate::acl::UPDATE, &[])?;
+            let Some(rows) = present(storage, txn, cat, pt, pcols, &ctypes, &ptypes, key, periods)? else {
+                return Err(PgError::new(code::FOREIGN_KEY_VIOLATION, format!("insert or update on table \"{}\" violates foreign key constraint \"{}\"", c.name, fk.name))
+                    .with_constraint(&c.name, &fk.name)
+                    .with_detail(format!("Key{} is not present in table \"{}\".", shown_key(cat, info, c, &fk.columns, key), pt.name)));
+            };
+            for (home, row_key) in rows {
+                let cols: Vec<usize> = match cat.table_by_oid(home) {
+                    Some(h) if h.oid != pt.oid => pcols.iter().filter_map(|&c| h.column_index(&pt.columns[c].name)).collect(),
+                    _ => pcols.to_vec(),
+                };
+                storage.lock_key_share(txn, home, &row_key, &cols)?;
+            }
+        }
+        Pending::Unreferenced { table, key, on, .. } => {
+            use crate::adt::rangetypes::{RangeOp, call};
+            let c = &cat.tables[table];
+            let (cn, fkn) = as_declared(cat, c, fk);
+            let fkn = at_partition(cat, info, &fkn, (c, pt), on);
+            let prefix = KeyVec(key[..n].to_vec());
+            let theirs: Vec<(Datum, Option<u64>)> = periods.of(storage, txn, cat, c, &fk.columns, true)?.get(&prefix).map_or(vec![], |v| v.iter().map(|r| (r.0.clone(), r.3)).collect());
+            for (period, deleter) in theirs {
+                // what the old row had of it
+                let part = call(RangeOp::Intersect, &[period.clone(), key[n].clone()], ptypes[n])?;
+                if crate::adt::rangetypes::whole(&part).is_none() {
+                    continue;
+                }
+                let rows = periods.of(storage, txn, cat, pt, pcols, false)?.get(&prefix);
+                if covered(rows, &part, &part)?.is_some() {
+                    continue;
+                }
+                if let Some(d) = deleter {
+                    return Err(storage.wait_error(txn, d));
+                }
+                return Err(PgError::new(code::FOREIGN_KEY_VIOLATION, format!("update or delete on table \"{on}\" violates foreign key constraint \"{fkn}\" on table \"{cn}\""))
+                    .with_constraint(&cn, &fkn)
+                    .with_detail(format!("Key{} is still referenced from table \"{cn}\".", shown_key(cat, info, pt, pcols, key))));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The referenced rows that cover a key with a period: their tables and keys
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn present(storage: &Storage, txn: &Txn, cat: &Catalog, pt: &Table, pcols: &[usize], ctypes: &[&DataType], ptypes: &[&DataType], key: &[Datum], periods: &mut Periods) -> PgResult<Option<Vec<(u32, Vec<Datum>)>>> {
+    let n = pcols.len() - 1;
+    let prefix: Option<Vec<Datum>> = key[..n].iter().zip(ctypes.iter().zip(ptypes)).map(|(d, (from, to))| if from == to { Some(d.clone()) } else { cast_datum(d.clone(), from, to, false).ok() }).collect();
+    let Some(prefix) = prefix else { return Ok(None) };
+    let rows = periods.of(storage, txn, cat, pt, pcols, false)?.get(&KeyVec(prefix));
+    Ok(covered(rows, &key[n], &key[n])?.map(|v| v.into_iter().map(|r| (r.1, r.2.clone())).collect()))
+}
+
 /// RI_Initial_Check(): ALTER TABLE ... ADD FOREIGN KEY / VALIDATE
 /// CONSTRAINT over the existing rows
 pub fn initial_check(storage: &Storage, txn: &Txn, cat: &Catalog, info: &crate::analyze::SessionInfo, c: &Table, fk: &ForeignKey) -> PgResult<()> {
@@ -1043,6 +1224,7 @@ pub fn initial_check(storage: &Storage, txn: &Txn, cat: &Catalog, info: &crate::
     let ptypes = types(pt, &pcols);
     let ctypes = types(c, &fk.columns);
     let mut ks = KeySets::new(storage);
+    let mut periods = Periods::default();
     for (_, row) in storage.scan(txn, c.oid)? {
         let k = key_of(&row, &fk.columns);
         let nulls = k.iter().filter(|d| d.is_null()).count();
@@ -1058,6 +1240,7 @@ pub fn initial_check(storage: &Storage, txn: &Txn, cat: &Catalog, info: &crate::
             owner_may(cat, info, pt, &pcols, crate::acl::UPDATE, &[])?;
         }
         let present = match cmp_key(&k, &ctypes, &ptypes) {
+            _ if fk.period => present(storage, txn, cat, pt, &pcols, &ctypes, &ptypes, &k, &mut periods)?.is_some(),
             Some(x) => ks.get(txn, cat, pt, &pcols, &ptypes)?.contains_key(&KeyVec(x)),
             None => false,
         };
@@ -1080,23 +1263,78 @@ pub fn as_declared(cat: &Catalog, c: &Table, fk: &ForeignKey) -> (String, String
     (bare(up), own.map_or_else(|| fk.name.clone(), |f| f.name.clone()))
 }
 
+/// The name that a foreign key of `c` has for a partition of the referenced
+/// table. PostgreSQL has a constraint for each, numbered by the bounds of the
+/// partitions that were there first, then as others come
+/// (addFkRecurseReferenced, CloneFkReferenced)
+fn at_partition(cat: &Catalog, info: &crate::analyze::SessionInfo, name: &str, (c, pt): (&Table, &Table), part: &str) -> String {
+    if !pt.partitioned() || pt.name == part {
+        return name.to_string();
+    }
+    fn walk<'c>(cat: &'c Catalog, info: &crate::analyze::SessionInfo, t: &'c Table, out: &mut Vec<(&'c Table, u32)>) {
+        for (oid, _) in crate::partition::desc(cat, info, t).iter().flat_map(|d| &d.parts) {
+            let Some(p) = cat.table_by_oid(*oid) else { continue };
+            out.push((p, t.oid));
+            if p.partitioned() {
+                walk(cat, info, p, out);
+            }
+        }
+    }
+    let mut all = Vec::new();
+    walk(cat, info, pt, &mut all);
+    all.sort_by_key(|(p, _)| if p.oid < c.oid { 0 } else { p.oid });
+    let mut named = HashMap::from([(pt.oid, name.to_string())]);
+    let mut taken = BTreeSet::new();
+    for (p, above) in all {
+        let base = if p.oid < c.oid { name } else { named.get(&above).map_or(name, String::as_str) };
+        let n = (1..).map(|n| format!("{base}_{n}")).find(|n| !taken.contains(n)).expect("there are enough numbers");
+        if p.name == part || names::bare(&p.name) == part {
+            return n;
+        }
+        taken.insert(n.clone());
+        named.insert(p.oid, n);
+    }
+    name.to_string()
+}
+
 /// RI_PartitionRemove_Check(): no row refers to one of the partition `part`
 /// of `t`, which `fk` of `r` references
 #[allow(clippy::too_many_arguments)]
 pub fn check_detach(storage: &Storage, txn: &Txn, cat: &Catalog, info: &crate::analyze::SessionInfo, t: &Table, part: &Table, r: &Table, fk: &ForeignKey) -> PgResult<()> {
-    let _ = info;
     let Some((_, pcols)) = ref_columns(cat, fk) else { return Ok(()) };
     let ptypes = types(t, &pcols);
     let Some(cols) = pcols.iter().map(|&c| part.column_index(&t.columns[c].name)).collect::<Option<Vec<_>>>() else { return Ok(()) };
+    let gone = |k: &[Datum]| {
+        let names: Vec<String> = fk.columns.iter().map(|&c| r.columns[c].name.clone()).collect();
+        let name = at_partition(cat, info, &fk.name, (r, t), &part.name);
+        Err(PgError::new(code::FOREIGN_KEY_VIOLATION, format!("removing partition \"{}\" violates foreign key constraint \"{name}\"", names::bare(&part.name)))
+            .with_constraint(&r.name, &name)
+            .with_detail(format!("Key ({})=({}) is still referenced from table \"{}\".", names.join(", "), format_row(k), names::bare(&r.name))))
+    };
+    if fk.period {
+        use crate::adt::rangetypes::{RangeOp, call};
+        let mut there = Periods::default();
+        let there = there.of(storage, txn, cat, part, &cols, false)?;
+        let mut mine = Periods::default();
+        for (k, rows) in mine.of(storage, txn, cat, r, &fk.columns, false)? {
+            for (period, ..) in rows {
+                for p in there.get(k).into_iter().flatten() {
+                    if call(RangeOp::Overlaps, &[p.0.clone(), period.clone()], &DataType::Bool)? == Datum::Bool(true) {
+                        let mut k = k.0.clone();
+                        k.push(period.clone());
+                        return gone(&k);
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
     let mut ks = KeySets::new(storage);
     let there = ks.get(txn, cat, part, &cols, &ptypes)?.clone();
     let mut mine = KeySets::new(storage);
     for k in mine.get(txn, cat, r, &fk.columns, &ptypes)?.keys() {
         if there.contains_key(k) {
-            let names: Vec<&str> = fk.ref_columns.iter().map(String::as_str).collect();
-            return Err(PgError::new(code::FOREIGN_KEY_VIOLATION, format!("removing partition \"{}\" violates foreign key constraint \"{}\"", names::bare(&part.name), fk.name))
-                .with_constraint(&r.name, &fk.name)
-                .with_detail(format!("Key ({})=({}) is still referenced from table \"{}\".", names.join(", "), format_row(&k.0), names::bare(&r.name))));
+            return gone(&k.0);
         }
     }
     Ok(())

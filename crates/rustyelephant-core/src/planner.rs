@@ -1736,7 +1736,13 @@ impl<'a> Planner<'a> {
             let above = (0..self.leaves[leaf].width).filter(|x| self.needed[offset + x] & !bit(leaf) != 0);
             let checked = (0..conds.len()).filter(|k: &usize| !implied.contains(k)).flat_map(|k| row_columns(conds[k]));
             // (the types of the columns, if the access method has to know)
-            let types: Vec<DataType> = if sorted { vec![] } else { t.indexes.iter().find(|i| i.name == c.name).and_then(|i| self.cat.index_rules.get(self.cat, t, i).ok()).map_or(vec![], |r| r.types.clone()) };
+            let types: Vec<DataType> = if sorted {
+                vec![]
+            } else if let Some(i) = t.indexes.iter().find(|i| i.name == c.name) {
+                self.cat.index_rules.get(self.cat, t, i).map_or(vec![], |r| r.types.clone())
+            } else {
+                t.pk_columns().unwrap_or(&[]).iter().map(|&c| t.columns[c].ty.clone()).collect()
+            };
             let only = self.s.enable.indexonlyscan && crate::gist::can_return(c.method, &types) && above.chain(checked).all(key);
             v.push(Choice { only, method: c.method, name: c.name, keys: c.keys, unique: c.unique, ranges, used, pred, implied, fixed, size });
         }

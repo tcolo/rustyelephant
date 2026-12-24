@@ -125,8 +125,13 @@ pub fn rel_name(name: &str, visible: bool) -> String {
 /// pg_get_constraintdef() of a FOREIGN KEY constraint
 pub fn fkey_def(t: &Table, f: &crate::catalog::ForeignKey, visible: bool) -> String {
     use ast::FkAction;
-    let cols: Vec<String> = f.columns.iter().map(|&i| quote_ident(&t.columns[i].name)).collect();
-    let rcols: Vec<String> = f.ref_columns.iter().map(|c| quote_ident(c)).collect();
+    let mut cols: Vec<String> = f.columns.iter().map(|&i| quote_ident(&t.columns[i].name)).collect();
+    let mut rcols: Vec<String> = f.ref_columns.iter().map(|c| quote_ident(c)).collect();
+    if f.period {
+        for c in [cols.last_mut(), rcols.last_mut()].into_iter().flatten() {
+            c.insert_str(0, "PERIOD ");
+        }
+    }
     let mut s = format!("FOREIGN KEY ({}) REFERENCES {}({})", cols.join(", "), rel_name(&f.ref_table, visible), rcols.join(", "));
     if f.match_full {
         s.push_str(" MATCH FULL");
@@ -285,7 +290,7 @@ pub fn table_indexes(t: &Table) -> Vec<IndexInfo> {
             unique: true,
             primary: true,
             parent: pk.parent,
-            more: None,
+            more: pk.more.clone(),
             constraint: Some((constraint_oid(oid), 'p')),
         });
     }
@@ -298,7 +303,7 @@ pub fn table_indexes(t: &Table) -> Vec<IndexInfo> {
             primary: false,
             parent: i.parent,
             more: i.more.clone(),
-            constraint: if i.constraint { Some((constraint_oid(i.oid), 'u')) } else { None },
+            constraint: if i.constraint { Some((constraint_oid(i.oid), if t.unique.iter().any(|u| u.exclude && u.name == i.name) { 'x' } else { 'u' })) } else { None },
         });
     }
     out
@@ -1062,7 +1067,7 @@ pub fn index_def(tb: &Table, ix: &IndexInfo, pretty: bool) -> String {
         if ix.unique { "UNIQUE " } else { "" },
         quote_ident(&ix.name),
         if tb.partitioned() { "ONLY " } else { "" },
-        names::full(&tb.name),
+        if pretty { rel_name(&tb.name, true) } else { names::full(&tb.name) },
         crate::opclasscmds::method_name(ix.method()),
         columns.join(", "),
         crate::indexing::pred_sql(tb, more, pretty).map_or(String::new(), |p| format!(" WHERE {p}"))
@@ -1089,9 +1094,34 @@ fn find_constraint(cat: &Catalog, oid: u32) -> Option<(&Table, IndexInfo)> {
     None
 }
 
-pub fn constraint_def(tb: &Table, ix: &IndexInfo) -> String {
-    let kind = if ix.primary { "PRIMARY KEY" } else { "UNIQUE" };
-    format!("{kind} ({})", col_list(tb, &ix.columns))
+pub fn constraint_def(tb: &Table, ix: &IndexInfo, pretty: bool) -> String {
+    let u = tb.unique.iter().find(|u| u.name == ix.name);
+    let mut s = if u.is_some_and(|u| u.exclude) {
+        // pg_get_indexdef_worker() with the operators
+        let more = ix.more.as_deref();
+        let columns: Vec<String> = crate::indexing::column_defs(tb, &ix.columns, more, pretty)
+            .into_iter()
+            .enumerate()
+            .map(|(k, s)| {
+                let o = more.and_then(|m| m.options.get(k)).cloned().unwrap_or_default();
+                let op = o.excl.and_then(crate::pgcat::oper_row).map_or("???", |o| o.name);
+                format!("{s}{} WITH {op}", crate::indexing::option_sql(&o, false))
+            })
+            .collect();
+        let pred = crate::indexing::pred_sql(tb, more, pretty).map_or(String::new(), |p| format!(" WHERE ({p})"));
+        format!("EXCLUDE USING {} ({}){pred}", crate::opclasscmds::method_name(ix.method()), columns.join(", "))
+    } else {
+        let kind = if ix.primary { "PRIMARY KEY" } else { "UNIQUE" };
+        let period = if ix.more.as_ref().is_some_and(|m| m.period) { " WITHOUT OVERLAPS" } else { "" };
+        format!("{kind} ({}{period})", col_list(tb, &ix.columns))
+    };
+    if u.is_some_and(|u| u.deferrable) {
+        s.push_str(" DEFERRABLE");
+    }
+    if u.is_some_and(|u| u.deferred) {
+        s.push_str(" INITIALLY DEFERRED");
+    }
+    s
 }
 
 /// pg_attrdef.adbin: PostgreSQL stores a node tree; here it refers to the
@@ -1657,7 +1687,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         ("indnkeyatts", i2(n as i64)),
                         ("indisunique", b(ix.unique)),
                         ("indisprimary", b(ix.primary)),
-                        ("indimmediate", b(true)),
+                        ("indimmediate", b(!tb.unique.iter().any(|u| u.deferrable && u.name == ix.name))),
+                        ("indisexclusion", b(has(|m| m.excludes()))),
                         ("indisvalid", b(!tb.partitioned() || crate::inherit::indexes(tb).iter().any(|i| i.oid == ix.oid && i.valid))),
                         ("indisready", b(true)),
                         ("indislive", b(true)),
@@ -1689,6 +1720,13 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                             ("conname", t(&ix.name)),
                             ("connamespace", o(ns_oid(cat, &tb.name))),
                             ("contype", t(kind.to_string())),
+                            ("condeferrable", b(tb.unique.iter().any(|u| u.deferrable && u.name == ix.name))),
+                            ("condeferred", b(tb.unique.iter().any(|u| u.deferred && u.name == ix.name))),
+                            ("conperiod", b(ix.more.as_ref().is_some_and(|m| m.period))),
+                            ("conexclop", match ix.more.as_ref().filter(|m| m.excludes()) {
+                                Some(m) => ArrayVal::new(m.options.iter().filter_map(|x| x.excl).map(o).collect(), &DataType::Oid),
+                                None => Datum::Null,
+                            }),
                             ("conenforced", b(true)),
                             ("convalidated", b(true)),
                             ("conrelid", o(tb.oid)),
@@ -1700,7 +1738,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                             ("coninhcount", i2((ix.parent != 0) as i64)),
                             ("conparentid", o(if ix.parent == 0 { 0 } else { constraint_oid(ix.parent) })),
                             ("connoinherit", b(ix.parent == 0)),
-                            ("conkey", int2arr(ix.columns.iter().map(|c| *c as i64 + 1).collect())),
+                            ("conkey", int2arr(ix.columns.iter().map(|c| if *c == crate::catalog::EXPR { 0 } else { *c as i64 + 1 }).collect())),
                         ]);
                     }
                 }
@@ -1743,6 +1781,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         ("conislocal", b(f.from == 0)),
                         ("coninhcount", i2((f.from != 0) as i64)),
                         ("conparentid", o(parent_fkey(cat, tb, f))),
+                        ("conperiod", b(f.period)),
                         ("connoinherit", b(f.from == 0 && !tb.partitioned())),
                         ("conkey", int2arr(f.columns.iter().map(|c| *c as i64 + 1).collect())),
                         ("confkey", int2arr(fkey)),
@@ -2620,7 +2659,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         (IS, "table_constraints") => {
             for tb in cat.tables.values().filter(|x| own_or_shared(sess, &x.name)) {
                 for ix in table_indexes(tb) {
-                    if ix.constraint.is_some() {
+                    if ix.constraint.is_some_and(|c| c.1 != 'x') {
+                        let defer = tb.unique.iter().find(|u| u.name == ix.name).map_or((false, false), |u| (u.deferrable, u.deferred));
                         push(vec![
                             ("constraint_catalog", t(&db)),
                             ("constraint_schema", t(names::schema_of(&tb.name))),
@@ -2629,8 +2669,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                             ("table_schema", t(names::schema_of(&tb.name))),
                             ("table_name", t(names::bare(&tb.name))),
                             ("constraint_type", t(if ix.primary { "PRIMARY KEY" } else { "UNIQUE" })),
-                            ("is_deferrable", yn(false)),
-                            ("initially_deferred", yn(false)),
+                            ("is_deferrable", yn(defer.0)),
+                            ("initially_deferred", yn(defer.1)),
                             ("enforced", yn(true)),
                             ("nulls_distinct", yn(true)),
                         ]);
@@ -2741,7 +2781,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         ("constraint_name", t(con)),
                     ]);
                 };
-                for u in &tb.unique {
+                for u in tb.unique.iter().filter(|u| !u.exclude) {
                     for &c in &u.columns {
                         add(&tb.name, &tb.columns[c].name, &u.name);
                     }
@@ -3460,7 +3500,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             }
         }
         F::GetConstraintDef => match find_constraint(cat, oid_arg(0)) {
-            Some((tb, ix)) => t(constraint_def(tb, &ix)),
+            Some((tb, ix)) => t(constraint_def(tb, &ix, args.get(1).is_some_and(|d| *d == Datum::Bool(true)))),
             None if let Some((tb, k)) = cat.tables.values().find_map(|tb| (0..tb.checks.len()).find(|k| check_oid(tb, *k) == oid_arg(0)).map(|k| (tb, k))) => {
                 let pretty = args.get(1).is_some_and(|d| *d == Datum::Bool(true));
                 t(check_def(tb, &tb.checks[k], pretty))
@@ -4101,8 +4141,8 @@ mod tests {
                 Column { name: "score".into(), ty: DataType::Numeric(Some((8, 2))), not_null: false, default: Some(ast::Expr::Literal(ast::Literal::Integer("0".into()), ast::Loc::NONE)), generated: None, serial: false, identity: None, seq: None, not_null_name: None, inh: Default::default() },
             ],
             unique: vec![
-                UniqueConstraint { name: "customers_pkey".into(), columns: vec![0], primary: true, parent: 0 },
-                UniqueConstraint { name: "customers_email_key".into(), columns: vec![1], primary: false, parent: 0 },
+                UniqueConstraint { name: "customers_pkey".into(), columns: vec![0], primary: true, parent: 0, ..Default::default() },
+                UniqueConstraint { name: "customers_email_key".into(), columns: vec![1], primary: false, parent: 0, ..Default::default() },
             ],
             indexes: vec![Index { name: "customers_email_key".into(), oid: 16391, columns: vec![1], unique: true, constraint: true, parent: 0, valid: true, more: None }],
             checks: vec![],
@@ -4138,7 +4178,7 @@ mod tests {
         assert_eq!(default_expr(tb, 3, true).unwrap(), "0");
         let idx = table_indexes(tb);
         assert_eq!(index_def(tb, &idx[1], false), "CREATE UNIQUE INDEX customers_email_key ON public.customers USING btree (email)");
-        assert_eq!(constraint_def(tb, &idx[0]), "PRIMARY KEY (id)");
+        assert_eq!(constraint_def(tb, &idx[0], false), "PRIMARY KEY (id)");
         assert_eq!(format_type(1043, Some(104)), "character varying(100)");
         assert_eq!(format_type(1700, Some(typmod_of(&DataType::Numeric(Some((8, 2)))))), "numeric(8,2)");
         assert_eq!(format_type(1184, Some(-1)), "timestamp with time zone");

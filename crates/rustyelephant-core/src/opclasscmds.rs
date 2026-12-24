@@ -904,6 +904,16 @@ pub fn operator(c: &Class, number: i32) -> u32 {
     with_all(|_, mut all| all.find(|m| !m.func && m.family == c.family && m.left == c.input && m.right == c.input && m.number == number).map_or(0, |m| m.object))
 }
 
+/// get_op_opfamily_strategy(), of operators to search with
+pub fn strategy_of(family: u32, op: u32) -> Option<i32> {
+    with_all(|_, mut all| all.find(|m| !m.func && m.family == family && m.object == op && m.sort == 0).map(|m| m.number))
+}
+
+pub fn family_name(oid: u32) -> String {
+    let own = CLASSES.with(|c| c.borrow().clone());
+    own.families.iter().chain(&builtin().families).find(|f| f.oid == oid).map_or(String::new(), |f| names::bare(&f.key).to_string())
+}
+
 /// Do two functions run the same C code?
 fn same_function(a: u32, b: u32) -> bool {
     a == b || matches!((pgcat::proc_row(a), pgcat::proc_row(b)), (Some(a), Some(b)) if a.lang == 'i' && b.lang == 'i' && !a.src.is_empty() && a.src == b.src)

@@ -1403,7 +1403,10 @@ impl Storage {
     }
 
     fn latest(&self, txn: &Txn, tree: TreeId, range: Option<&KeyRange>) -> PgResult<Vec<(Key, Row, Option<Oxid>)>> {
-        let mut g = self.lock();
+        Self::latest_in(&mut self.lock(), txn, tree, range)
+    }
+
+    fn latest_in(g: &mut Inner, txn: &Txn, tree: TreeId, range: Option<&KeyRange>) -> PgResult<Vec<(Key, Row, Option<Oxid>)>> {
         let (bt, v) = g.split();
         let mut out = Vec::new();
         let mut add = |t: &LeafTuple| {
@@ -1647,9 +1650,23 @@ impl Storage {
         {
             *def = settled;
         }
+        self.write_in(&mut self.lock(), txn, tree, key, mode, row)
+    }
+
+    /// Insert a row, unless there are others in `range`: then the first of
+    /// them, and who holds it. Nobody can write in between
+    pub fn insert_unless(&self, txn: &Txn, tree: TreeId, key: Key, row: Row, range: &KeyRange) -> PgResult<Result<Write, (Key, Option<Oxid>)>> {
+        crate::interrupt::check_for_interrupts()?;
+        let mut g = self.lock();
+        if let Some((k, _, holder)) = Self::latest_in(&mut g, txn, tree, Some(range))?.into_iter().min_by_key(|x| x.2.is_some()) {
+            return Ok(Err((k, holder)));
+        }
+        self.write_in(&mut g, txn, tree, key, WriteMode::Insert, Some(row)).map(Ok)
+    }
+
+    fn write_in(&self, g: &mut Inner, txn: &Txn, tree: TreeId, key: Key, mode: WriteMode, row: Option<Row>) -> PgResult<Write> {
         let moved = mode == WriteMode::Move;
         let mode = if moved { WriteMode::Delete } else { mode };
-        let mut g = self.lock();
         let own = txn.oxid;
         if tree != CATALOG_TREE {
             g.lock_table(txn, tree, LockMode::RowExclusive)?;

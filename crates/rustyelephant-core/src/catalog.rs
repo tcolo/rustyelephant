@@ -129,7 +129,7 @@ impl Sequence {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct UniqueConstraint {
     /// pg_constraint.conname, e.g. "t_pkey" or "t_email_key"
     pub name: String,
@@ -138,6 +138,12 @@ pub struct UniqueConstraint {
     /// a partition's: the oid of the index of the partitioned table that its
     /// index belongs to, or 0
     pub parent: u32,
+    /// EXCLUDE; the columns are those that are no expressions
+    pub exclude: bool,
+    /// what is not that of a btree index: WITHOUT OVERLAPS
+    pub more: Option<std::sync::Arc<IndexMore>>,
+    pub deferrable: bool,
+    pub deferred: bool,
 }
 
 /// A CHECK constraint (pg_constraint contype 'c'); the expression is kept
@@ -161,6 +167,9 @@ pub struct ForeignKey {
     pub ref_table: String,
     /// referenced columns, by name (the referenced table resolves them)
     pub ref_columns: Vec<String>,
+    /// PERIOD before the last column, on either side
+    pub period: bool,
+    pub ref_period: bool,
     pub match_full: bool,
     pub on_delete: ast::FkAction,
     pub on_update: ast::FkAction,
@@ -210,6 +219,8 @@ pub struct IndexMore {
     pub options: Vec<IndexOption>,
     /// the access method; 0: btree
     pub method: u32,
+    /// WITHOUT OVERLAPS
+    pub period: bool,
 }
 
 /// What is not the default of an index's column. The entries are ordered
@@ -223,6 +234,8 @@ pub struct IndexOption {
     pub collation: Option<String>,
     /// one of the ..._pattern_ops
     pub opclass: Option<String>,
+    /// the operator of an exclusion constraint
+    pub excl: Option<u32>,
 }
 
 impl IndexOption {
@@ -358,7 +371,7 @@ impl Table {
     /// The columns of the unique keys: changing them is what FOR KEY SHARE
     /// stops (HeapDetermineColumnsInfo's key_attrs)
     pub fn key_columns(&self) -> Vec<usize> {
-        let mut v: Vec<usize> = self.unique.iter().flat_map(|u| u.columns.clone()).chain(self.indexes.iter().filter(|i| i.unique && i.plain()).flat_map(|i| i.columns.clone())).collect();
+        let mut v: Vec<usize> = self.unique.iter().filter(|u| !u.exclude).flat_map(|u| u.columns.clone()).chain(self.indexes.iter().filter(|i| i.unique && i.plain()).flat_map(|i| i.columns.clone())).collect();
         v.sort();
         v.dedup();
         v
@@ -395,6 +408,15 @@ impl Table {
     /// without a primary key use a hidden ctid key.
     pub fn pk_columns(&self) -> Option<&[usize]> {
         self.unique.iter().find(|u| u.primary).map(|u| u.columns.as_slice())
+    }
+
+    /// The access method of an index, by its name
+    pub fn index_method(&self, name: &str) -> u32 {
+        let more = match self.indexes.iter().find(|i| i.name == name) {
+            Some(i) => i.more.as_ref(),
+            None => self.unique.iter().find(|u| u.primary).and_then(|u| u.more.as_ref()),
+        };
+        more.map_or(0, |m| m.method).max(crate::opclasscmds::BTREE)
     }
 
     /// The index backing a UNIQUE constraint, if it has one.

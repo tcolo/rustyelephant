@@ -87,37 +87,15 @@ pub fn expand(cat: &Catalog, info: &SessionInfo, c: &CreateTableStmt) -> PgResul
         }
         if has(INDEXES) {
             for i in crate::inherit::indexes(t) {
-                let cols: Vec<String> = i.columns.iter().filter_map(|&k| t.columns.get(k)).map(|c| c.name.clone()).collect();
                 match i.constraint {
                     Some(primary) => {
                         // transformIndexConstraints(): the same one twice is one
-                        if !out.constraints.iter().any(|x| x.check.is_none() && x.fk.is_none() && !x.not_null && x.columns == cols && x.primary == primary) {
-                            out.constraints.push(TableConstraint { primary, columns: cols, loc: l.loc, ..Default::default() });
+                        let tc = TableConstraint { loc: l.loc, ..constraint_of(t, &i, primary) };
+                        if tc.exclude.is_some() || !out.constraints.iter().any(|x| x.check.is_none() && x.fk.is_none() && x.exclude.is_none() && !x.not_null && x.columns == tc.columns && x.primary == primary && x.period == tc.period) {
+                            out.constraints.push(tc);
                         }
                     }
-                    None => indexes.push(CreateIndexStmt {
-                        name: None,
-                        table: c.name.clone(),
-                        method: crate::opclasscmds::method_name(i.method()).into(),
-                        elems: {
-                            let mut exprs = i.more.iter().flat_map(|m| m.exprs.iter().cloned());
-                            let option = |k: usize| i.more.as_ref().and_then(|m| m.options.get(k).cloned()).unwrap_or_default();
-                            i.columns
-                                .iter()
-                                .enumerate()
-                                .map(|(k, &c)| {
-                                    let expr = if c == EXPR { exprs.next() } else { None };
-                                    IndexElem { name: expr.is_none().then(|| t.columns[c].name.clone()), expr, desc: option(k).desc, nulls_first: (i.method() == crate::opclasscmds::BTREE).then_some(option(k).nulls_first), collation: option(k).collation, opclass: option(k).opclass, ..Default::default() }
-                                })
-                                .collect()
-                        },
-                        pred: i.more.as_ref().and_then(|m| m.pred.clone()),
-                        unique: i.unique,
-                        if_not_exists: false,
-                        only: false,
-                        parent: 0,
-                        invalid: false,
-                    }),
+                    None => indexes.push(CreateIndexStmt { table: c.name.clone(), ..index_stmt(t, &i) }),
                 }
             }
         }
@@ -164,4 +142,43 @@ fn table_columns(t: &Table, options: u32) -> PgResult<Vec<ColumnDef>> {
             Ok(d)
         })
         .collect()
+}
+
+/// generateClonedIndexStmt(): an index as a command for a table with the
+/// same columns
+pub fn index_stmt(t: &Table, i: &crate::inherit::AnIndex) -> CreateIndexStmt {
+    let mut exprs = i.more.iter().flat_map(|m| m.exprs.iter().cloned());
+    let option = |k: usize| i.more.as_ref().and_then(|m| m.options.get(k).cloned()).unwrap_or_default();
+    let sorted = i.method() == crate::opclasscmds::BTREE;
+    let elem = |(k, &c): (usize, &usize)| {
+        let expr = if c == EXPR { exprs.next() } else { None };
+        let o = option(k);
+        IndexElem { name: expr.is_none().then(|| t.columns[c].name.clone()), expr, desc: o.desc, nulls_first: sorted.then_some(o.nulls_first), collation: o.collation, opclass: o.opclass, excl: o.excl.map(crate::ast::ExclOp::Oid), ..Default::default() }
+    };
+    CreateIndexStmt {
+        name: None,
+        table: t.name.clone(),
+        method: crate::opclasscmds::method_name(i.method()).into(),
+        elems: i.columns.iter().enumerate().map(elem).collect(),
+        pred: i.more.as_ref().and_then(|m| m.pred.clone()),
+        unique: i.unique,
+        if_not_exists: false,
+        only: false,
+        parent: 0,
+        invalid: false,
+        period: false,
+    }
+}
+
+/// The same for the constraint that an index belongs to
+pub fn constraint_of(t: &Table, i: &crate::inherit::AnIndex, primary: bool) -> TableConstraint {
+    let u = t.unique.iter().find(|u| u.name == i.name);
+    let mut tc = TableConstraint { primary, cloned: true, deferrable: u.is_some_and(|u| u.deferrable), initially_deferred: u.is_some_and(|u| u.deferred), ..Default::default() };
+    if u.is_some_and(|u| u.exclude) {
+        tc.exclude = Some(Box::new(index_stmt(t, i)));
+    } else {
+        tc.columns = i.columns.iter().filter_map(|&k| t.columns.get(k)).map(|c| c.name.clone()).collect();
+        tc.period = i.more.as_ref().is_some_and(|m| m.period);
+    }
+    tc
 }

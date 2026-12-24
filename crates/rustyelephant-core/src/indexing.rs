@@ -8,7 +8,7 @@
 //! `Rules` has them bound, once for each catalog.
 
 use crate::analyze::{Binder, SessionInfo, errpos};
-use crate::ast::{CreateIndexStmt, Expr};
+use crate::ast::{CreateIndexStmt, ExclOp, Expr};
 use crate::catalog::{Catalog, EXPR, Index, IndexMore, IndexOption, Row, Table};
 use crate::error::{PgError, PgResult, code};
 use crate::exec::{ExecCtx, eval};
@@ -19,7 +19,7 @@ use crate::types::{DataType, Datum};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-const SYSTEM: [&str; 6] = ["tableoid", "ctid", "xmin", "xmax", "cmin", "cmax"];
+pub const SYSTEM: [&str; 6] = ["tableoid", "ctid", "xmin", "xmax", "cmin", "cmax"];
 
 /// Who maintains an index: for calls of functions in its expressions
 pub type By<'a> = (&'a Catalog, &'a SessionInfo);
@@ -142,7 +142,7 @@ pub fn values(storage: &Storage, txn: &Txn, by: By, t: &Table, i: &Index, row: &
 pub fn stored(t: &Table, ci: &CreateIndexStmt) -> Option<(Vec<usize>, Option<Arc<IndexMore>>)> {
     let mut columns = Vec::new();
     let method = crate::opclasscmds::index_method(&ci.method).ok()?;
-    let mut more = IndexMore { pred: ci.pred.clone(), method: if method == crate::opclasscmds::BTREE { 0 } else { method }, ..Default::default() };
+    let mut more = IndexMore { pred: ci.pred.clone(), method: if method == crate::opclasscmds::BTREE { 0 } else { method }, period: ci.period, ..Default::default() };
     for e in &ci.elems {
         match (&e.name, &e.expr) {
             (Some(n), _) => columns.push(t.column_index(n)?),
@@ -152,7 +152,7 @@ pub fn stored(t: &Table, ci: &CreateIndexStmt) -> Option<(Vec<usize>, Option<Arc
             }
             _ => return None,
         }
-        more.options.push(IndexOption { desc: e.desc, nulls_first: e.nulls_first.unwrap_or(e.desc), collation: e.collation.clone(), opclass: e.opclass.clone() });
+        more.options.push(IndexOption { desc: e.desc, nulls_first: e.nulls_first.unwrap_or(e.desc), collation: e.collation.clone(), opclass: e.opclass.clone(), excl: if let Some(ExclOp::Oid(o)) = e.excl { Some(o) } else { None } });
     }
     Some((columns, more.settled()))
 }
@@ -238,6 +238,9 @@ pub fn define(cat: &Catalog, info: &SessionInfo, t: &Table, ci: &CreateIndexStmt
                     if SYSTEM.contains(&n.as_str()) {
                         return Err(system());
                     }
+                    if e.excl.is_some() {
+                        return Err(PgError::new(code::UNDEFINED_COLUMN, format!("column \"{n}\" named in key does not exist")));
+                    }
                     return Err(errpos(PgError::new(code::UNDEFINED_COLUMN, format!("column \"{n}\" does not exist")), at));
                 };
                 columns.push(c);
@@ -292,7 +295,8 @@ pub fn define(cat: &Catalog, info: &SessionInfo, t: &Table, ci: &CreateIndexStmt
             let name = column_names(t, &columns, Some(&more)).pop().unwrap_or_default();
             return Err(PgError::new("42P16", format!("column \"{name}\" has pseudo-type {}", ty.name())));
         }
-        more.options.push(IndexOption { desc: e.desc, nulls_first: e.nulls_first.unwrap_or(e.desc), collation, opclass });
+        let excl = e.excl.as_ref().map(|op| crate::exclusion::operator(op, &ty, &class)).transpose()?;
+        more.options.push(IndexOption { desc: e.desc, nulls_first: e.nulls_first.unwrap_or(e.desc), collation, opclass, excl });
     }
     crate::generated::check_index(t, &columns, "indexes")?;
     if more.exprs.iter().chain(&more.pred).any(|e| crate::generated::reference(t, e, "v", crate::generated::has(t, crate::generated::VIRTUAL)).is_some()) {
@@ -414,5 +418,8 @@ pub fn option_sql(o: &IndexOption, stored: bool) -> String {
         (true, true) => " DESC",
         (true, false) => " DESC NULLS LAST",
     });
+    if let Some(op) = o.excl.filter(|_| stored) {
+        s.push_str(&format!(" WITH {op}"));
+    }
     s
 }

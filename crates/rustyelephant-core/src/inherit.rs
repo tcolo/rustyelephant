@@ -278,6 +278,23 @@ pub fn check_unique_covers_key(cat: &Catalog, info: &SessionInfo, t: &Table, col
     Ok(())
 }
 
+/// The same for a constraint: one that excludes has to test the partition key
+/// for equality
+pub fn check_constraint_covers_key(cat: &Catalog, info: &SessionInfo, t: &Table, u: &crate::catalog::UniqueConstraint) -> PgResult<()> {
+    let what = if u.exclude { "EXCLUDE" } else if u.primary { "PRIMARY KEY" } else { "UNIQUE" };
+    let index = t.constraint_index(u);
+    let (columns, more) = index.map_or((&u.columns, u.more.as_ref()), |i| (&i.columns, i.more.as_ref()));
+    if let Some(m) = more.filter(|m| t.partitioned() && m.excludes()) {
+        for c in crate::partition::key_parts(cat, info, t)?.iter().filter_map(|k| k.column) {
+            let ops: Vec<&str> = columns.iter().zip(&m.options).filter(|x| *x.0 == c).filter_map(|x| crate::pgcat::oper_row(x.1.excl?)).map(|o| o.name).collect();
+            if let Some(op) = ops.iter().find(|o| **o != "=").filter(|_| ops.first() != Some(&"=")) {
+                return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot match partition key to index on column \"{}\" using non-equal operator \"{op}\"", t.columns[c].name);
+            }
+        }
+    }
+    check_unique_covers_key(cat, info, t, columns, what)
+}
+
 /// The bound of a new partition, checked against those that are there, as it
 /// is stored
 pub fn new_bound(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, parent: &Table, name: &str, spec: &BoundSpec) -> PgResult<BoundSpec> {
@@ -346,9 +363,11 @@ pub fn indexes(t: &Table) -> Vec<AnIndex> {
         .unique
         .iter()
         .filter(|u| u.primary)
-        .map(|u| AnIndex { oid: pk_index_oid(t), columns: u.columns.clone(), unique: true, constraint: Some(true), name: u.name.clone(), parent: u.parent, valid: !t.partitioned() || t.pk_valid(), more: None })
+        .map(|u| AnIndex { oid: pk_index_oid(t), columns: u.columns.clone(), unique: true, constraint: Some(true), name: u.name.clone(), parent: u.parent, valid: !t.partitioned() || t.pk_valid(), more: u.more.clone() })
         .collect();
     v.extend(t.indexes.iter().map(|i| AnIndex { oid: i.oid, columns: i.columns.clone(), unique: i.unique, constraint: i.constraint.then_some(false), name: i.name.clone(), parent: i.parent, valid: i.valid, more: i.more.clone() }));
+    let keys = v.iter().take_while(|i| i.constraint == Some(true)).count();
+    v[keys..].sort_by_key(|i| i.oid);
     v
 }
 
@@ -390,7 +409,7 @@ fn ensure_indexes(db: &Database, txn: &Txn, info: &SessionInfo, parent: u32, chi
 /// The expressions and the predicate, by CompareIndexInfo() (the order of the
 /// entries does not matter)
 fn same_more(a: &Option<std::sync::Arc<crate::catalog::IndexMore>>, b: &Option<std::sync::Arc<crate::catalog::IndexMore>>) -> bool {
-    let parts = |m: &Option<std::sync::Arc<crate::catalog::IndexMore>>| m.as_ref().map_or((vec![], None, 0), |m| (m.exprs.clone(), m.pred.clone(), m.method));
+    let parts = |m: &Option<std::sync::Arc<crate::catalog::IndexMore>>| m.as_ref().map_or((vec![], None, 0, vec![]), |m| (m.exprs.clone(), m.pred.clone(), m.method, m.options.iter().filter_map(|o| o.excl).collect::<Vec<u32>>()));
     parts(a) == parts(b)
 }
 
@@ -418,8 +437,7 @@ fn index_for_partition(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionIn
                 return pg_err!("42P16", "multiple primary keys for table \"{}\" are not allowed", names::bare(&c.name));
             }
             // (it goes on to the partitions below by itself)
-            let names = columns.iter().map(|&k| c.columns[k].name.clone()).collect();
-            let tc = TableConstraint { primary, columns: names, parent: i.oid, ..Default::default() };
+            let tc = TableConstraint { parent: i.oid, ..crate::like::constraint_of(p, i, primary) };
             add_unique(db, txn, info, c.oid, &tc, false, &mut vec![])
         }
         None => {
@@ -434,7 +452,7 @@ fn index_for_partition(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionIn
 fn add_unique(db: &Database, txn: &Txn, info: &SessionInfo, oid: u32, tc: &TableConstraint, only: bool, notices: &mut Vec<(&'static str, String)>) -> PgResult<()> {
     let cat = db.catalog(txn, info)?;
     let t = cat.table_by_oid(oid).expect("the table is there");
-    if t.partitioned() {
+    if t.partitioned() && !tc.period && tc.exclude.is_none() {
         let cols = tc.columns.iter().filter_map(|n| t.column_index(n)).collect::<Vec<_>>();
         check_unique_covers_key(&cat, info, t, &cols, if tc.primary { "PRIMARY KEY" } else { "UNIQUE" })?;
     }
@@ -462,6 +480,9 @@ fn add_unique(db: &Database, txn: &Txn, info: &SessionInfo, oid: u32, tc: &Table
     let cat = db.catalog(txn, info)?;
     let t = cat.table_by_oid(oid).expect("the table is there");
     let Some(new) = indexes(t).into_iter().find(|i| !before.contains(&i.oid) || (tc.primary && i.constraint == Some(true))) else { return Ok(()) };
+    if let Some(u) = t.unique.iter().find(|u| u.name == new.name && (tc.period || u.exclude)) {
+        check_constraint_covers_key(&cat, info, t, u)?;
+    }
     if tc.parent != 0 {
         set_parent(&db.storage, txn, &mut t.clone(), new.oid, tc.parent)?;
     }

@@ -801,7 +801,17 @@ pub struct IndexElem {
     pub desc: bool,
     /// NULLS FIRST or LAST, if given
     pub nulls_first: Option<bool>,
+    /// WITH operator, in EXCLUDE
+    pub excl: Option<ExclOp>,
     pub loc: Loc,
+}
+
+/// The operator of a column of an exclusion constraint; in stored
+/// definitions its oid
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExclOp {
+    Name(String),
+    Oid(u32),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -822,6 +832,8 @@ pub struct CreateIndexStmt {
     pub parent: u32,
     /// stored definitions: not all partitions have one (not indisvalid)
     pub invalid: bool,
+    /// stored definitions: WITHOUT OVERLAPS
+    pub period: bool,
 }
 
 /// SeqOptElem: an option of CREATE/ALTER SEQUENCE or of an identity
@@ -1013,6 +1025,8 @@ pub struct ColumnDef {
     /// CONSTRAINT names given for the column's PRIMARY KEY / UNIQUE
     pub pk_name: Option<String>,
     pub unique_name: Option<String>,
+    /// (DEFERRABLE, INITIALLY DEFERRED) of PRIMARY KEY and of UNIQUE
+    pub key_defer: [(bool, bool); 2],
     /// serial ... SEQUENCE NAME x (written by ALTER TABLE renames)
     pub seq_name: Option<String>,
     /// GENERATED ALWAYS AS (default) STORED ('s') or VIRTUAL ('v')
@@ -1064,6 +1078,15 @@ pub struct TableConstraint {
     pub check: Option<Expr>,
     /// FOREIGN KEY (columns) REFERENCES ...
     pub fk: Option<ForeignKeyDef>,
+    /// EXCLUDE: its index
+    pub exclude: Option<Box<CreateIndexStmt>>,
+    /// stored definitions: an EXCLUDE constraint, whose index is stored
+    /// by itself
+    pub excluded: bool,
+    /// WITHOUT OVERLAPS, or PERIOD before the last column of a foreign key
+    pub period: bool,
+    /// a copy of another table's
+    pub cloned: bool,
     pub deferrable: bool,
     pub initially_deferred: bool,
     pub not_valid: bool,
@@ -1089,6 +1112,10 @@ impl Default for TableConstraint {
             columns: vec![],
             check: None,
             fk: None,
+            exclude: None,
+            excluded: false,
+            period: false,
+            cloned: false,
             deferrable: false,
             initially_deferred: false,
             not_valid: false,
@@ -1139,6 +1166,8 @@ impl FkAction {
 pub struct ForeignKeyDef {
     pub ref_table: String,
     pub ref_columns: Vec<String>,
+    /// PERIOD before the last referenced column
+    pub period: bool,
     pub match_full: bool,
     pub on_delete: FkAction,
     pub on_update: FkAction,

@@ -198,6 +198,15 @@ impl Arbiter<'_> {
             Arbiter::Index(i, _) => &i.name,
         }
     }
+    /// The rest of an exclusion constraint's index
+    fn excludes(&self) -> Option<&crate::catalog::IndexMore> {
+        let more = match self {
+            Arbiter::Primary(u) | Arbiter::Legacy(u) => u.more.as_deref(),
+            Arbiter::Index(i, _) => i.more.as_deref(),
+        };
+        more.filter(|m| m.excludes())
+    }
+
     fn columns(&self) -> &[usize] {
         match self {
             Arbiter::Primary(u) | Arbiter::Legacy(u) => &u.columns,
@@ -219,6 +228,10 @@ impl Arbiter<'_> {
 
     /// infer_arbiter_indexes(): is it the index that the clause means?
     fn inferred(&self, given: &[Elem], pred: &[&BExpr]) -> bool {
+        // (only the name can mean an exclusion constraint)
+        if self.excludes().is_some() {
+            return false;
+        }
         let elems: Vec<&BExpr> = given.iter().map(|e| &e.expr).collect();
         let columns: BTreeSet<usize> = elems.iter().filter_map(|e| if let BExpr::Column(c) = e { Some(*c) } else { None }).collect();
         if columns != self.columns().iter().copied().filter(|c| *c != EXPR).collect() {
@@ -270,6 +283,7 @@ fn unique_indexes<'t>(cat: &Catalog, t: &'t Table) -> PgResult<Vec<Arbiter<'t>>>
             None => Ok(Arbiter::Legacy(u)),
         })
         .collect::<PgResult<_>>()?;
+    out.sort_by_key(|a| !matches!(a, Arbiter::Primary(_)));
     for i in t.indexes.iter().filter(|i| i.unique && !i.constraint) {
         out.push(index(i)?);
     }
@@ -304,6 +318,9 @@ pub(crate) fn plan<'t>(cat: &Catalog, rel: &TargetRel, target: &Target<'t>, c: &
         arbiters.retain(|x| x.name() == name && !matches!(x, Arbiter::Index(i, _) if !i.constraint));
         if arbiters.is_empty() {
             return pg_err!(code::WRONG_OBJECT_TYPE, "constraint in ON CONFLICT clause has no associated index");
+        }
+        if c.action != ConflictAction::Nothing && arbiters.iter().any(|a| a.excludes().is_some()) {
+            return pg_err!(code::WRONG_OBJECT_TYPE, "ON CONFLICT DO {} not supported with exclusion constraints", if c.action == ConflictAction::Update { "UPDATE" } else { "SELECT" });
         }
     } else if let Some(elems) = a.elems {
         let elems: Vec<Elem> = elems.into_iter().map(|e| Elem { expr: target.on_table(e.expr), ..e }).collect();
@@ -417,6 +434,24 @@ impl<'a> Decider<'a> {
         let src = TxnRows::new(self.storage, txn, self.cat);
         let ctx = ExecCtx::new(self.cat, &src, &[], self.info);
         for (n, a) in self.conflict.arbiters.iter().enumerate() {
+            let t = self.table();
+            if t.unique.iter().any(|u| u.deferrable && u.name == a.name()) {
+                return Err(PgError::new("55000", "ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters").with_constraint(&t.name, a.name()));
+            }
+            if let Some(m) = a.excludes() {
+                // (an empty period is an error first)
+                let vals: Vec<Datum> = a.columns().iter().filter(|c| **c != EXPR).map(|&c| row[c].clone()).collect();
+                crate::exclusion::not_empty(t, a.columns(), Some(m), &vals)?;
+                let Some(range) = a.key(row, &ctx)?.and_then(|k| crate::exclusion::conflicts(m, &k)) else { continue };
+                let own = self.keys.iter().filter(|(k, i)| k.0 == n && i.is_some()).find(|(k, _)| crate::gist::matches(&k.1.0, &range.search));
+                if let Some((_, Some(i))) = own {
+                    return Ok(Some(Hit::Own(*i)));
+                }
+                if let Some(hit) = excluded(self.storage, txn, t, a, &range)? {
+                    return Ok(Some(hit));
+                }
+                continue;
+            }
             let Some(key) = a.key(row, &ctx)? else { continue };
             match self.keys.get(&(n, KeyVec(key.clone()))) {
                 Some(Some(i)) => return Ok(Some(Hit::Own(*i))),
@@ -544,6 +579,26 @@ fn stored(storage: &Storage, txn: &Txn, t: &Table, a: &Arbiter, key: Vec<Datum>,
     }
 }
 
+/// A row that an exclusion constraint does not allow next to another
+fn excluded(storage: &Storage, txn: &Txn, t: &Table, a: &Arbiter, range: &KeyRange) -> PgResult<Option<Hit>> {
+    let (tree, n) = match a {
+        Arbiter::Index(i, _) => (i.oid, i.columns.len()),
+        _ => (t.oid, 0),
+    };
+    let Some((mut entry, holder)) = storage.scan_latest_range(txn, tree, range)?.into_iter().next() else { return Ok(None) };
+    if let Some(h) = holder {
+        return Err(storage.wait_error(txn, h));
+    }
+    let key = entry.split_off(n);
+    match storage.get(txn, t.oid, &key)? {
+        Some(r) => Ok(Some(Hit::Stored(key, r))),
+        None => match storage.hidden_change(txn, t.oid, &key)? {
+            Some(Some(r)) => Ok(Some(Hit::New(r))),
+            _ => Err(serialization_failure()),
+        },
+    }
+}
+
 impl Conflict<'_> {
     /// The clause for a partition: its indexes that belong to the arbiters
     pub(crate) fn for_partition<'t>(&self, cat: &Catalog, root: &Table, t: &'t Table) -> PgResult<Conflict<'t>> {
@@ -556,8 +611,9 @@ impl Conflict<'_> {
                 let mut y: Vec<Option<usize>> = a.columns().iter().map(|c| Some(*c)).collect();
                 x.sort();
                 y.sort();
+                let later = |t: &Table, a: &Arbiter| t.unique.iter().any(|u| u.deferrable && u.name == a.name());
                 let more = |a: &Arbiter| if let Arbiter::Index(i, _) = a { i.exprs().cloned().collect() } else { vec![] };
-                x == y && more(r) == more(&a)
+                x == y && later(root, r) == later(t, &a) && more(r) == more(&a) && r.excludes().map(|m| m.options.iter().map(|o| o.excl).collect::<Vec<_>>()) == a.excludes().map(|m| m.options.iter().map(|o| o.excl).collect::<Vec<_>>())
             });
             if same || !self.named {
                 arbiters.push(a);
@@ -576,7 +632,7 @@ impl Conflict<'_> {
     /// An error of writing to an arbiter: the statement runs again, or the
     /// transaction's snapshot is too old
     pub(crate) fn late(&self, e: PgError, index: &str) -> PgError {
-        if e.sqlstate == code::UNIQUE_VIOLATION && self.arbitrates(index) { serialization_failure() } else { e }
+        if (e.sqlstate == code::UNIQUE_VIOLATION || e.sqlstate == crate::exclusion::EXCLUSION_VIOLATION) && self.arbitrates(index) { serialization_failure() } else { e }
     }
 
     /// The arbiters as EXPLAIN shows them: none if any index will do
