@@ -229,7 +229,7 @@ fn without_lookups(p: &Plan) -> Option<Plan> {
 fn children(p: &mut Plan, f: &mut dyn FnMut(&mut Plan)) {
     match p {
         Plan::Append(a) => a.parts.iter_mut().for_each(|x| f(&mut x.plan)),
-        Plan::NestLoop { left, right, .. } | Plan::SetOp { left, right, .. } => {
+        Plan::NestLoop { left, right, .. } | Plan::Lateral { left, right, .. } | Plan::SetOp { left, right, .. } => {
             f(left);
             f(right);
         }

@@ -216,12 +216,22 @@ fn in_other_plans() {
         "SELECT v.n, (SELECT count(*) FROM t WHERE b = v.n) FROM generate_series(1, 5) v(n)",
         "SELECT g, count(*) FROM t WHERE b = ANY (ARRAY[1, 2]) GROUP BY g ORDER BY g",
         "SELECT count(*) FROM t WHERE false",
+        // LATERAL: a scan that is run for each row of the item before it
+        "SELECT v.n, q.* FROM generate_series(1, 4) v(n), LATERAL (SELECT count(*), sum(f) FROM t WHERE b = v.n AND c > v.n * 2) q",
+        "SELECT v.n, q.g FROM generate_series(1, 4) v(n) LEFT JOIN LATERAL (SELECT g, b::bigint + v.n AS s FROM t WHERE b % 7 = v.n ORDER BY g, b LIMIT 2) q ON true",
+        "SELECT count(*) FROM generate_series(1, 4) v(n), LATERAL (SELECT * FROM t OFFSET 0) q WHERE q.a = v.n",
+        "SELECT count(*) FROM t WHERE (b, a) IN (SELECT n, n FROM generate_series(1, 9) n)",
+        "SELECT count(*) FROM (SELECT generate_series(1, a) + b::bigint AS s FROM t WHERE a < 9) q WHERE s > 3",
+        "SELECT x.b, y.c, count(*) FROM (SELECT * FROM t WHERE b < 4) x JOIN (SELECT * FROM t WHERE c < 500000000000) y ON x.b = y.a JOIN (VALUES (0), (1), (2)) z(n) ON z.n = y.a GROUP BY 1, 2",
         "SELECT sum(b) FROM t WHERE b > 1000000000000",
     ] {
         let [table, fast, slow] = three(&mut s, &files, sql);
         assert!(table.is_ok(), "{sql}: {table:?}");
         assert_eq!((&fast, &slow), (&table, &table), "{sql}");
     }
+    // (LATERAL means nothing for a function of a constant)
+    let n = run(&mut s, &format!("SELECT count(*) FROM (VALUES (1), (2)) v(n), LATERAL read_vortex('{t}') f WHERE f.b = v.n")).unwrap();
+    assert_eq!(n, run(&mut s, "SELECT count(*) FROM t WHERE b IN (1, 2)").unwrap());
     // no rows, and a view over a file that then changes
     run(&mut s, &format!("COPY (SELECT * FROM t WHERE false) TO '{t}.0' (FORMAT vortex); CREATE VIEW v AS SELECT * FROM read_vortex('{t}.0')")).unwrap();
     assert_eq!(run(&mut s, "SELECT count(*), sum(b) FROM v").unwrap(), [[Datum::Int8(0), Datum::Null]]);

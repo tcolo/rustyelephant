@@ -291,3 +291,10 @@ CREATE INDEX part_upper ON idx.part (upper(k)) WHERE id > 3;
 ALTER TABLE idx.part ATTACH PARTITION idx.part_2 FOR VALUES FROM (10) TO (20);
 CREATE UNIQUE INDEX part_uniq ON idx.part (id, (k || '!'));
 INSERT INTO idx.part SELECT i, 'p' || i FROM generate_series(0, 19) i;
+-- LATERAL, sets in expressions, and rows compared with subqueries in views
+CREATE SCHEMA lat;
+CREATE TABLE lat.t (a int, b int[], c text);
+INSERT INTO lat.t VALUES (1, '{1,2}', 'x'), (2, '{3}', 'y'), (3, NULL, NULL);
+CREATE VIEW lat.v1 AS SELECT t.a, x.u, n.k FROM lat.t CROSS JOIN LATERAL (SELECT unnest(t.b) + 1 AS u) x LEFT JOIN LATERAL (SELECT count(*) AS k FROM lat.t t2 WHERE t2.a <= x.u) n ON n.k > 1;
+CREATE VIEW lat.v2 AS SELECT a, generate_series(1, a) * 2 AS g, upper(c) || unnest(b) AS s FROM lat.t;
+CREATE VIEW lat.v3 AS SELECT a, (a, c) IN (SELECT a, c FROM lat.t) AS i, a > ALL (SELECT a FROM lat.t) AS g, (a, c) = (SELECT a, c FROM lat.t WHERE a = 1) AS e, (a, 1) < ANY (SELECT a, 2 FROM lat.t) AS l, (a, c) NOT IN (SELECT 1, 'x'::text) AS n FROM lat.t;

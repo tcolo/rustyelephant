@@ -115,8 +115,10 @@ pub struct ExecCtx<'a> {
     pub session: &'a SessionInfo,
     /// results of uncorrelated subqueries (InitPlans)
     cache: RefCell<SubplanCache<Vec<Row>>>,
-    /// hashed subplans: the rows without NULLs, and whether any had one
-    hashed: RefCell<SubplanCache<(BTreeSet<Key>, bool)>>,
+    /// hashed subplans: the rows without NULLs, and those with one
+    hashed: RefCell<SubplanCache<(BTreeSet<Key>, BTreeSet<Key>)>>,
+    /// the rows that the running tests of SubLinks look at
+    subvalues: RefCell<Vec<Row>>,
     /// the work tables of running recursive unions
     worktables: RefCell<HashMap<usize, Rc<Vec<Row>>>>,
     /// EXPLAIN ANALYZE counts what each node does
@@ -127,7 +129,7 @@ pub struct ExecCtx<'a> {
 
 impl<'a> ExecCtx<'a> {
     pub fn new(catalog: &'a Catalog, rows: &'a dyn RowSource, params: &'a [Datum], session: &'a SessionInfo) -> Self {
-        ExecCtx { catalog, rows, params, session, cache: RefCell::new(HashMap::new()), hashed: RefCell::new(HashMap::new()), worktables: RefCell::new(HashMap::new()), instr: None, tableoid: Default::default() }
+        ExecCtx { catalog, rows, params, session, cache: RefCell::new(HashMap::new()), hashed: RefCell::new(HashMap::new()), subvalues: Default::default(), worktables: RefCell::new(HashMap::new()), instr: None, tableoid: Default::default() }
     }
 }
 
@@ -135,6 +137,17 @@ impl<'a> ExecCtx<'a> {
 pub struct Outer<'o> {
     row: &'o Row,
     parent: Option<&'o Outer<'o>>,
+    /// not a query level, but what the FROM items of the innermost one see
+    /// of those before them (see Plan::Lateral)
+    lateral: bool,
+}
+
+/// The enclosing query levels, and the row for lateral references
+fn levels<'o>(outer: Option<&'o Outer<'o>>) -> (Option<&'o Outer<'o>>, Option<&'o Row>) {
+    match outer {
+        Some(o) if o.lateral => (o.parent, Some(o.row)),
+        o => (o, None),
+    }
 }
 
 /// Row wrapper with SQL ordering (NULLs equal to each other), used for
@@ -320,14 +333,15 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             r
         }
         Plan::FunctionScan { func, args, ordinality, .. } => {
-            let empty: Row = vec![];
+            let none: Row = vec![];
+            let empty = levels(outer).1.unwrap_or(&none);
             if let [BExpr::UserFn { call, args }] = args.as_slice() {
-                let rows = user_rows(call, args, &empty, ctx, outer)?;
+                let rows = user_rows(call, args, empty, ctx, outer)?;
                 return push_all(rows.into_iter().enumerate().map(|(i, r)| with_ordinality(r, *ordinality, i)), sink);
             }
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
-                vals.push(eval(a, &empty, ctx, outer)?);
+                vals.push(eval(a, empty, ctx, outer)?);
             }
             let out = srf_eval(*func, &vals, ctx)?;
             push_all(
@@ -470,14 +484,37 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
         }),
         Plan::SubqueryScan { query, .. } => {
             // the enclosing query is a level of its own for references
-            // further out; its columns are not visible (there is no LATERAL)
+            // further out; of its columns, those of LATERAL are visible
             let none: Row = vec![];
-            run(&query.plan, ctx, Some(&Outer { row: &none, parent: outer }), sink)
+            let (parent, row) = levels(outer);
+            run(&query.plan, ctx, Some(&Outer { row: row.unwrap_or(&none), parent, lateral: false }), sink)
         }
         Plan::Filter { input, qual } => run(input, ctx, outer, &mut |r| if is_true(Some(qual), &r, ctx, outer)? { sink(r) } else { Ok(true) }),
         Plan::OneTimeFilter { input, qual } => {
             if is_true(Some(qual), &vec![], ctx, outer)? { run(input, ctx, outer, sink) } else { Ok(true) }
         }
+        Plan::Lateral { join, left, right, qual, base, right_width, .. } => run(left, ctx, outer, &mut |lr| {
+            let (parent, above) = levels(outer);
+            let mut seen = above.cloned().unwrap_or_default();
+            seen.resize(*base, Datum::Null);
+            seen.extend(lr.iter().cloned());
+            let mut matched = false;
+            let more = run(right, ctx, Some(&Outer { row: &seen, parent, lateral: true }), &mut |rr| {
+                crate::interrupt::check_for_interrupts()?;
+                let mut row = Vec::with_capacity(lr.len() + rr.len());
+                row.extend_from_slice(&lr);
+                row.extend(rr);
+                if is_true(qual.as_ref(), &row, ctx, outer)? {
+                    matched = true;
+                    return sink(row);
+                }
+                Ok(true)
+            })?;
+            if !more {
+                return Ok(false);
+            }
+            if !matched && *join == JoinType::Left { sink(null_extend(lr, *right_width)) } else { Ok(true) }
+        }),
         Plan::NestLoop { join, left, right, qual, left_width, right_width } => {
             if let Some(q) = qual
                 && let Some(keys) = hash_keys(q, *left_width)
@@ -536,10 +573,10 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             let rows = exec_plan(input, ctx, outer)?;
             push_all(crate::node_window::exec_window_agg(rows, windows, funcs, ctx, outer)?, sink)
         }
-        Plan::Project { input, exprs } if exprs.iter().any(|e| matches!(e, BExpr::SrfCall { .. })) => run(input, ctx, outer, &mut |r| {
+        Plan::Project { input, exprs } if exprs.iter().any(BExpr::returns_set) => run(input, ctx, outer, &mut |r| {
             // ProjectSet: set-returning functions run in lockstep; shorter
             // results are padded with NULLs
-            let mut cols: Vec<Result<Datum, Vec<Datum>>> = Vec::with_capacity(exprs.len());
+            let mut cols: Vec<Result<Option<Datum>, Vec<Datum>>> = Vec::with_capacity(exprs.len());
             for e in exprs {
                 cols.push(match e {
                     BExpr::SrfCall { args, .. } if let [BExpr::UserFn { call, args }] = args.as_slice() => {
@@ -553,21 +590,26 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                         }
                         Err(srf_eval(*func, &vals, ctx)?)
                     }
-                    other => Ok(eval(other, &r, ctx, outer)?),
+                    other if crate::optimizer::has_volatile(other) => Ok(None),
+                    other => Ok(Some(eval(other, &r, ctx, outer)?)),
                 });
             }
             let n = cols.iter().filter_map(|c| c.as_ref().err().map(|v| v.len())).max().unwrap_or(0);
-            push_all(
-                (0..n).map(|i| {
-                    cols.iter()
-                        .map(|c| match c {
-                            Ok(d) => d.clone(),
-                            Err(v) => v.get(i).cloned().unwrap_or(Datum::Null),
-                        })
-                        .collect()
-                }),
-                sink,
-            )
+            for i in 0..n {
+                let mut out = Vec::with_capacity(cols.len());
+                for (c, e) in cols.iter().zip(exprs) {
+                    out.push(match c {
+                        Ok(Some(d)) => d.clone(),
+                        // evaluated for each row
+                        Ok(None) => eval(e, &r, ctx, outer)?,
+                        Err(v) => v.get(i).cloned().unwrap_or(Datum::Null),
+                    });
+                }
+                if !sink(out)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         }),
         Plan::Project { input, exprs } => run(input, ctx, outer, &mut |r| {
             let mut o = Vec::with_capacity(exprs.len());
@@ -1049,10 +1091,11 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
         BExpr::TableOid => Ok(Datum::Oid(ctx.tableoid.get())),
         BExpr::Column(i) => Ok(row[*i].clone()),
         BExpr::WindowRef(k) => Ok(crate::node_window::window_ref(row, *k)),
+        BExpr::SubValue(k) => Ok(ctx.subvalues.borrow().last().map_or(Datum::Null, |r| r[*k].clone())),
         BExpr::OuterColumn { levels_up, index } => {
-            let mut o = outer;
+            let mut o = levels(outer).0;
             for _ in 1..*levels_up {
-                o = o.and_then(|x| x.parent);
+                o = levels(o.and_then(|x| x.parent)).0;
             }
             Ok(o.map(|x| x.row[*index].clone()).unwrap_or(Datum::Null))
         }
@@ -1340,7 +1383,11 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
             }
             Ok(Datum::Bool(*or_equal))
         }
-        BExpr::SrfCall { .. } => pg_err!(code::FEATURE_NOT_SUPPORTED, "set-returning functions are only implemented at the top of a select list"),
+        BExpr::SrfCall { func, args } if !e.returns_set() => {
+            let vals = args.iter().map(|a| eval(a, row, ctx, outer)).collect::<PgResult<Vec<_>>>()?;
+            Ok(srf_eval(*func, &vals, ctx)?.pop().unwrap_or(Datum::Null))
+        }
+        BExpr::SrfCall { .. } => pg_err!(code::FEATURE_NOT_SUPPORTED, "set-valued function called in context that cannot accept a set"),
         BExpr::Cat { func, args, ty } => {
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
@@ -1365,15 +1412,15 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
             Ok(Datum::Bool(found != *negated))
         }
         BExpr::SubLink { kind: SubLinkKind::Any, plan, test, negated } if !is_correlated(plan) => {
-            let v = eval(test.as_ref().unwrap(), row, ctx, outer)?;
+            let v = operands(test.as_ref().expect("IN has an operand"), row, plan, ctx, outer)?;
             let h = hashed_sublink(plan, row, ctx, outer)?;
-            Ok(if h.0.is_empty() && !h.1 {
-                Datum::Bool(*negated)
-            } else if v.is_null() {
-                Datum::Null
-            } else if h.0.contains(&Key(vec![v])) {
+            // ExecHashSubPlan(): a NULL on either side makes it unknown,
+            // unless other columns differ
+            let nulls = v.iter().any(|d| d.is_null());
+            let v = Key(v);
+            Ok(if !nulls && h.0.contains(&v) {
                 Datum::Bool(!*negated)
-            } else if h.1 {
+            } else if h.1.iter().any(|r| rows_match(&v.0, &r.0) != Some(false)) || nulls && h.0.iter().any(|r| rows_match(&v.0, &r.0) != Some(false)) {
                 Datum::Null
             } else {
                 Datum::Bool(*negated)
@@ -1383,13 +1430,12 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
             // EXISTS needs one row, a scalar subquery two to know it is wrong
             let need = match kind {
                 SubLinkKind::Exists => 1,
-                SubLinkKind::Scalar => 2,
+                SubLinkKind::Scalar | SubLinkKind::RowCompare => 2,
                 _ => usize::MAX,
             };
             let rows = run_sublink(plan, need, row, ctx, outer)?;
             match kind {
                 SubLinkKind::Exists => Ok(Datum::Bool(!rows.is_empty() != *negated)),
-                SubLinkKind::Quantified => unreachable!("a quantified sublink runs as its ScalarArrayOp"),
                 SubLinkKind::HashExists => unreachable!("handled above"),
                 SubLinkKind::Array => {
                     let elem = plan.columns[0].ty.clone();
@@ -1402,38 +1448,84 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
                     Ok(rows.first().map(|r| r[0].clone()).unwrap_or(Datum::Null))
                 }
                 SubLinkKind::Any => {
-                    let v = eval(test.as_ref().unwrap(), row, ctx, outer)?;
-                    if rows.is_empty() {
-                        return Ok(Datum::Bool(*negated));
-                    }
-                    if v.is_null() {
-                        return Ok(Datum::Null);
-                    }
+                    let v = operands(test.as_ref().expect("IN has an operand"), row, plan, ctx, outer)?;
                     let mut saw_null = false;
                     for r in rows.iter() {
-                        if r[0].is_null() {
-                            saw_null = true;
-                        } else if compare_datums(&v, &r[0]) == Ordering::Equal {
-                            return Ok(Datum::Bool(!*negated));
+                        match rows_match(&v, r) {
+                            Some(true) => return Ok(Datum::Bool(!*negated)),
+                            Some(false) => {}
+                            None => saw_null = true,
                         }
                     }
                     Ok(if saw_null { Datum::Null } else { Datum::Bool(*negated) })
+                }
+                // ExecScanSubPlan()
+                SubLinkKind::AnyTest | SubLinkKind::AllTest | SubLinkKind::RowCompare => {
+                    if *kind == SubLinkKind::RowCompare && rows.len() > 1 {
+                        return pg_err!(code::CARDINALITY_VIOLATION, "more than one row returned by a subquery used as an expression");
+                    }
+                    let test = test.as_ref().expect("a test on the rows");
+                    // no row decides it, unless one does
+                    let mut result = match kind {
+                        SubLinkKind::AnyTest => Datum::Bool(false),
+                        SubLinkKind::AllTest => Datum::Bool(true),
+                        _ => Datum::Null,
+                    };
+                    for r in rows.iter() {
+                        ctx.subvalues.borrow_mut().push(r.clone());
+                        let d = eval(test, row, ctx, outer);
+                        ctx.subvalues.borrow_mut().pop();
+                        let d = d?;
+                        if *kind == SubLinkKind::RowCompare || d == Datum::Bool(*kind == SubLinkKind::AnyTest) {
+                            result = d;
+                            break;
+                        }
+                        if d.is_null() {
+                            result = d;
+                        }
+                    }
+                    Ok(match result {
+                        Datum::Bool(b) => Datum::Bool(b != *negated),
+                        d => d,
+                    })
                 }
             }
         }
     }
 }
 
+/// The left side of IN: the fields of a row, if the subquery has several
+/// columns
+fn operands(test: &BExpr, row: &Row, plan: &Query, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Row> {
+    match test {
+        BExpr::Row(items, _) if plan.columns.len() > 1 => items.iter().map(|e| eval(e, row, ctx, outer)).collect(),
+        e => Ok(vec![eval(e, row, ctx, outer)?]),
+    }
+}
+
+/// Are the values equal, field by field? (NULL: unknown)
+fn rows_match(a: &[Datum], b: &[Datum]) -> Option<bool> {
+    let mut result = Some(true);
+    for (x, y) in a.iter().zip(b) {
+        if x.is_null() || y.is_null() {
+            result = None;
+        } else if compare_datums(x, y) != Ordering::Equal {
+            return Some(false);
+        }
+    }
+    result
+}
+
 /// buildSubPlanHash(): the rows of an uncorrelated subquery as a set
-fn hashed_sublink(q: &Arc<Query>, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Rc<(BTreeSet<Key>, bool)>> {
+fn hashed_sublink(q: &Arc<Query>, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Rc<(BTreeSet<Key>, BTreeSet<Key>)>> {
     let key = Arc::as_ptr(q) as usize;
     if let Some((_, h)) = ctx.hashed.borrow().get(&key) {
         return Ok(h.clone());
     }
-    let (mut set, mut null) = (BTreeSet::new(), false);
-    run(&q.plan, ctx, Some(&Outer { row, parent: outer }), &mut |r| {
+    let (mut set, mut null) = (BTreeSet::new(), BTreeSet::new());
+    run(&q.plan, ctx, Some(&Outer { row, parent: outer, lateral: false }), &mut |r| {
         if r.iter().any(|d| d.is_null()) {
-            null = true;
+            null.insert(Key(r));
         } else {
             set.insert(Key(r));
         }
@@ -1449,7 +1541,7 @@ fn run_sublink(q: &Arc<Query>, need: usize, row: &Row, ctx: &ExecCtx, outer: Opt
     if let Some((_, r)) = ctx.cache.borrow().get(&key) {
         return Ok(r.clone());
     }
-    let o = Outer { row, parent: outer };
+    let o = Outer { row, parent: outer, lateral: false };
     let mut rows = Vec::new();
     run(&q.plan, ctx, Some(&o), &mut |r| {
         rows.push(r);
@@ -1493,6 +1585,13 @@ fn user_rows(call: &crate::functions::Call, args: &[BExpr], row: &Row, ctx: &Exe
 }
 
 fn srf_eval(func: crate::syscat::Srf, vals: &[Datum], ctx: &ExecCtx) -> PgResult<Vec<Datum>> {
+    // populate_record_worker(), get_record_type_from_argument()
+    if let (crate::syscat::Srf::Json(crate::adt::json::JsonSrf::Record { .. }), Some(Datum::Record(r))) = (func, vals.first())
+        && r.desc().is_empty()
+    {
+        return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("could not determine row type for result of {}", func.name()))
+            .with_hint("Provide a non-null record argument, or call the function in the FROM clause using a column definition list."));
+    }
     if func == crate::syscat::Srf::PgGetSequenceData {
         // pg_get_sequence_data(): NULLs for a relation that is not a sequence
         let s = vals.first().and_then(|d| d.as_oid()).and_then(|o| ctx.catalog.sequence_by_oid(o));

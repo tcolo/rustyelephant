@@ -3257,7 +3257,10 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             Some(v) => t(quote_literal_e(&v)),
         },
         F::SizePretty => {
-            let v = args[0].as_i64().unwrap_or(0);
+            let v = match &args[0] {
+                d @ Datum::Numeric(_) => d.to_text().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0) as i64,
+                d => d.as_i64().unwrap_or(0),
+            };
             // pg_size_pretty: switch units when the value reaches 10240 of the current one
             let mut size = v as f64;
             let mut unit = 0;

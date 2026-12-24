@@ -268,9 +268,6 @@ pub fn check_key(cat: &Catalog, info: &SessionInfo, t: &Table) -> PgResult<()> {
             b.push_table_scope(t, None);
             b.set_expr_kind("partition key expressions");
             let (x, et) = b.bind_scalar(e).map_err(|e| if e.message.contains("are not allowed in partition key") { no_position(e) } else { e })?;
-            if matches!(x, BExpr::UserFn { ref call, .. } if call.func.retset) || matches!(x, BExpr::SrfCall { .. }) {
-                return Err(at(PgError::new(code::FEATURE_NOT_SUPPORTED, "set-returning functions are not allowed in partition key expressions"), e.location()));
-            }
             let mut system = false;
             crate::analyze::walk_expr(e, &mut |x| system |= matches!(x, Expr::ColumnRef(p, _) if p.last().is_some_and(|c| SYSTEM.contains(&c.as_str()) && t.column_index(c).is_none())));
             if system {
@@ -365,9 +362,6 @@ pub fn transform_bound(ctx: &ExecCtx, info: &SessionInfo, parent: &Table, spec: 
             }
             er
         })?;
-        if matches!(x, BExpr::UserFn { ref call, .. } if call.func.retset) || matches!(x, BExpr::SrfCall { .. }) {
-            return Err(at(PgError::new(code::FEATURE_NOT_SUPPORTED, "set-returning functions are not allowed in partition bound"), e.location()));
-        }
         let to = &key[k].ty;
         let name = match key[k].column {
             Some(c) => parent.columns[c].name.clone(),

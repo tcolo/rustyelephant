@@ -89,7 +89,7 @@ fn core(e: &BExpr) -> &BExpr {
 
 /// clause_is_strict_for(): is the clause NULL (or, `allow_false`, not true)
 /// if the expression is NULL?
-fn strict_for(clause: &BExpr, sub: &BExpr, allow_false: bool) -> bool {
+pub(crate) fn strict_for(clause: &BExpr, sub: &BExpr, allow_false: bool) -> bool {
     let (clause, sub) = (core(clause), core(sub));
     if clause == sub {
         return true;
