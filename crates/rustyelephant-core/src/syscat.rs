@@ -1835,6 +1835,12 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 dep(1259, v.oid, 2615, ns_oid(cat, &v.name), 0, "n");
                 let r = rule_oid(v.oid);
                 dep(2618, r, 1259, v.oid, 0, "i");
+                // (check_functional_grouping())
+                for t in crate::functions::view_keys(cat, sess, v) {
+                    if let Some((con, _)) = cat.table_by_oid(t).and_then(|t| table_indexes(t).into_iter().find_map(|ix| ix.constraint.filter(|c| c.1 == 'p'))) {
+                        dep(2618, r, 2606, con, 0, "n");
+                    }
+                }
                 let mut rels = std::collections::BTreeSet::new();
                 crate::views::query_relations(&v.query, &mut rels);
                 for rel in rels {

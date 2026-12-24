@@ -298,3 +298,10 @@ INSERT INTO lat.t VALUES (1, '{1,2}', 'x'), (2, '{3}', 'y'), (3, NULL, NULL);
 CREATE VIEW lat.v1 AS SELECT t.a, x.u, n.k FROM lat.t CROSS JOIN LATERAL (SELECT unnest(t.b) + 1 AS u) x LEFT JOIN LATERAL (SELECT count(*) AS k FROM lat.t t2 WHERE t2.a <= x.u) n ON n.k > 1;
 CREATE VIEW lat.v2 AS SELECT a, generate_series(1, a) * 2 AS g, upper(c) || unnest(b) AS s FROM lat.t;
 CREATE VIEW lat.v3 AS SELECT a, (a, c) IN (SELECT a, c FROM lat.t) AS i, a > ALL (SELECT a FROM lat.t) AS g, (a, c) = (SELECT a, c FROM lat.t WHERE a = 1) AS e, (a, 1) < ANY (SELECT a, 2 FROM lat.t) AS l, (a, c) NOT IN (SELECT 1, 'x'::text) AS n FROM lat.t;
+-- grouping sets, columns that depend on a key, and aliases for joins in views
+CREATE VIEW lat.v4 AS SELECT a, c, count(*) AS n, grouping(a, c) AS g FROM lat.t GROUP BY GROUPING SETS (ROLLUP (a, c), CUBE ((a, c), a), ()) HAVING grouping(a) = 0;
+CREATE TABLE lat.keyed (id int PRIMARY KEY, name text);
+INSERT INTO lat.keyed VALUES (1, 'one'), (2, 'two');
+CREATE VIEW lat.v5 AS SELECT id, name, count(*) AS n FROM lat.keyed GROUP BY id;
+CREATE VIEW lat.v6 AS SELECT x.id, x.name, x.b FROM (lat.keyed JOIN lat.t ON id = a) AS x;
+CREATE VIEW lat.v7 AS SELECT x.a, t.c FROM lat.t JOIN lat.t t2 USING (a) AS x;

@@ -564,7 +564,7 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             }
             Ok(true)
         }
-        Plan::Agg { input, group_keys, aggs } => push_all(exec_agg(input, group_keys, aggs, ctx, outer)?, sink),
+        Plan::Agg { input, group_keys, sets, aggs } => push_all(exec_agg(input, group_keys, sets, aggs, ctx, outer)?, sink),
         Plan::WindowAgg { input, windows, funcs } => {
             let rows = exec_plan(input, ctx, outer)?;
             push_all(crate::node_window::exec_window_agg(rows, windows, funcs, ctx, outer)?, sink)
@@ -940,7 +940,7 @@ pub fn presorted_aggregates<'a>(keys: &'a [BExpr], aggs: &'a [AggSpec]) -> (Vec<
     (best, presorted)
 }
 
-fn exec_agg(input: &Plan, keys: &[BExpr], aggs: &[AggSpec], ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec<Row>> {
+fn exec_agg(input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &[AggSpec], ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec<Row>> {
     use crate::node_agg as na;
     struct Group {
         states: Vec<na::PerGroup>,
@@ -950,7 +950,11 @@ fn exec_agg(input: &Plan, keys: &[BExpr], aggs: &[AggSpec], ctx: &ExecCtx, outer
         /// arguments)
         pending: Vec<Vec<(Vec<Datum>, Vec<Datum>)>>,
     }
-    let (sort, presorted) = presorted_aggregates(keys, aggs);
+    // (each grouping set would need an order of its own)
+    let (sort, presorted) = if sets.is_empty() { presorted_aggregates(keys, aggs) } else { (vec![], vec![false; aggs.len()]) };
+    let keys = if sets.is_empty() { keys } else { &keys[..keys.len() - 1] };
+    let whole = [(0..keys.len()).collect::<Vec<usize>>()];
+    let each: &[Vec<usize>] = if sets.is_empty() { &whole } else { sets };
     let mut sorted = Vec::new();
     if !sort.is_empty() {
         // the Sort below the Agg node
@@ -980,37 +984,30 @@ fn exec_agg(input: &Plan, keys: &[BExpr], aggs: &[AggSpec], ctx: &ExecCtx, outer
         pending: vec![Vec::new(); aggs.len()],
     };
     let same = |a: &[Datum], b: &[Datum]| a.iter().zip(b).all(|(x, y)| (x.is_null() && y.is_null()) || (!x.is_null() && !y.is_null() && compare_datums(x, y) == Ordering::Equal));
-    let mut groups: BTreeMap<Key, Group> = BTreeMap::new();
+    let mut groups: Vec<BTreeMap<Key, Group>> = each.iter().map(|_| BTreeMap::new()).collect();
     let mut advance = |r: Row| -> PgResult<bool> {
         let r = &r;
         let mut k = Vec::with_capacity(keys.len());
         for e in keys {
             k.push(eval(e, r, ctx, outer)?);
         }
-        let g = groups.entry(Key(k)).or_insert_with(new_group);
+        // what each aggregate gets of the row: its arguments, and what it
+        // sorts them by (process_ordered_aggregate_*(): by themselves for
+        // DISTINCT)
+        let mut inputs: Vec<Option<(Vec<Datum>, Vec<Datum>)>> = Vec::with_capacity(aggs.len());
         for (i, a) in aggs.iter().enumerate() {
             if let Some(f) = &a.filter
                 && eval(f, r, ctx, outer)? != Datum::Bool(true) {
+                    inputs.push(None);
                     continue;
                 }
             let mut args = Vec::with_capacity(a.args.len());
             for e in &a.args {
                 args.push(eval(e, r, ctx, outer)?);
             }
-            if presorted[i] || (!a.distinct && a.order.is_empty()) {
-                if a.distinct {
-                    // presorted: duplicates are adjacent
-                    if g.last[i].as_ref().is_some_and(|p| same(p, &args)) {
-                        continue;
-                    }
-                    g.last[i] = Some(args.clone());
-                }
-                na::advance(&a.def, &mut g.states[i], &args, &a.arg_type)?;
-                continue;
-            }
-            // process_ordered_aggregate_*(): sort the inputs (by the
-            // arguments for DISTINCT), then skip duplicates
-            let sort_vals = if a.distinct && a.order.is_empty() {
+            let sort_vals = if presorted[i] || (!a.distinct && a.order.is_empty()) {
+                vec![]
+            } else if a.distinct && a.order.is_empty() {
                 args.clone()
             } else {
                 let mut v = Vec::with_capacity(a.order.len());
@@ -1019,7 +1016,29 @@ fn exec_agg(input: &Plan, keys: &[BExpr], aggs: &[AggSpec], ctx: &ExecCtx, outer
                 }
                 v
             };
-            g.pending[i].push((sort_vals, args));
+            inputs.push(Some((sort_vals, args)));
+        }
+        for (n, (set, groups)) in each.iter().zip(groups.iter_mut()).enumerate() {
+            let last = n + 1 == each.len();
+            let key = if last && set.len() == k.len() && sets.is_empty() { std::mem::take(&mut k) } else { set.iter().map(|&i| k[i].clone()).collect() };
+            let g = groups.entry(Key(key)).or_insert_with(new_group);
+            for (i, a) in aggs.iter().enumerate() {
+                let input = if last { inputs[i].take() } else { inputs[i].clone() };
+                let Some((sort_vals, args)) = input else { continue };
+                if presorted[i] || (!a.distinct && a.order.is_empty()) {
+                    if a.distinct {
+                        // presorted: duplicates are adjacent
+                        if g.last[i].as_ref().is_some_and(|p| same(p, &args)) {
+                            continue;
+                        }
+                        g.last[i] = Some(args.clone());
+                    }
+                    na::advance(&a.def, &mut g.states[i], &args, &a.arg_type)?;
+                    continue;
+                }
+                // sorted at the end, without the duplicates
+                g.pending[i].push((sort_vals, args));
+            }
         }
         Ok(true)
     };
@@ -1029,11 +1048,18 @@ fn exec_agg(input: &Plan, keys: &[BExpr], aggs: &[AggSpec], ctx: &ExecCtx, outer
         push_all(sorted, &mut advance)?;
     }
     // plain aggregation over an empty input still yields one row
-    if keys.is_empty() && groups.is_empty() {
-        groups.insert(Key(vec![]), new_group());
+    // (and so does an empty grouping set)
+    for (set, groups) in each.iter().zip(groups.iter_mut()) {
+        if set.is_empty() && groups.is_empty() {
+            groups.insert(Key(vec![]), new_group());
+        }
     }
-    let mut out = Vec::with_capacity(groups.len());
-    for (k, mut g) in groups {
+    let mut out = Vec::with_capacity(groups.iter().map(BTreeMap::len).sum());
+    // the empty ones first, then those with the most keys, as MixedAggregate
+    // has them
+    let mut order: Vec<(usize, BTreeMap<Key, Group>)> = groups.into_iter().enumerate().collect();
+    order.sort_by_key(|(n, _)| if each[*n].is_empty() { 0 } else { usize::MAX - each[*n].len() });
+    for (n, k, mut g) in order.into_iter().flat_map(|(n, groups)| groups.into_iter().map(move |(k, g)| (n, k, g))) {
         for (i, a) in aggs.iter().enumerate() {
             if g.pending[i].is_empty() {
                 continue;
@@ -1062,6 +1088,14 @@ fn exec_agg(input: &Plan, keys: &[BExpr], aggs: &[AggSpec], ctx: &ExecCtx, outer
             }
         }
         let mut row = k.0;
+        if !sets.is_empty() {
+            let mut all = vec![Datum::Null; keys.len()];
+            for (&i, d) in each[n].iter().zip(row) {
+                all[i] = d;
+            }
+            all.push(Datum::Int4(n as i32));
+            row = all;
+        }
         for (a, s) in aggs.iter().zip(&g.states) {
             row.push(na::finalize(&a.def, s, &a.arg_type)?);
         }
@@ -1082,6 +1116,10 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
         BExpr::TableOid => Ok(Datum::Oid(ctx.tableoid.get())),
         BExpr::Column(i) => Ok(row[*i].clone()),
         BExpr::WindowRef(k) => Ok(crate::node_window::window_ref(row, *k)),
+        BExpr::Grouping { set, masks, .. } => match eval(set, row, ctx, outer)? {
+            Datum::Int4(n) => Ok(Datum::Int4(masks[n as usize])),
+            _ => Ok(Datum::Null),
+        },
         BExpr::SubValue(k) => Ok(ctx.subvalues.borrow().last().map_or(Datum::Null, |r| r[*k].clone())),
         BExpr::OuterColumn { levels_up, index } => {
             let mut o = levels(outer).0;

@@ -209,10 +209,13 @@ impl<'n> Walk<'n> {
                     s.push((alias.clone(), None));
                 }
             }
-            FromItem::Join { left, right, on, .. } => {
+            FromItem::Join { left, right, on, alias, .. } => {
                 self.from(left);
                 self.from(right);
                 on.iter_mut().for_each(|e| self.expr(e));
+                if let (Some((name, _)), Some(s)) = (alias, self.scopes.last_mut()) {
+                    s.push((name.clone(), None));
+                }
             }
             FromItem::Function { name, args, alias, loc, col_defs, .. } => {
                 let old = name.clone();

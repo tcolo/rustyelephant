@@ -149,6 +149,13 @@ Different from PostgreSQL: when several generated columns depend on one that is 
 - **Rows and subqueries:** `(a, b) IN (SELECT ...)`, `NOT IN`, `op ANY` and `op ALL` with any operator (`<`, `LIKE`, `~`, ...), and `(a, b) = (SELECT ...)`, with SQL's rules for NULLs. `IN` and `= ANY` look the rows up in a hash table when the subquery does not use the outer row.
 - **Not yet:** repeated runs of a LATERAL subquery with the same values are not remembered (PostgreSQL's Memoize), and `op ANY (array)` works with the comparison operators only.
 
+## GROUPING SETS and aliases for joins
+
+- **GROUPING SETS, ROLLUP and CUBE** in any combination and nesting, `GROUP BY ()`, `GROUP BY DISTINCT`, and `GROUPING(...)`. All sets are computed in one pass over the rows, in hash tables.
+- **Columns that depend on a grouped primary key** can be used without grouping by them: `SELECT c.id, c.name, count(*) ... GROUP BY c.id`.
+- **Aliases for joins:** `(a JOIN b ON ...) AS x (c, d)` hides the tables in it, and `JOIN b USING (id) AS x` names the merged columns.
+- **Different from PostgreSQL:** `GROUP BY` of the same expression under two aliases (`SELECT g AS a, g AS b ... GROUP BY a, ROLLUP (b)`) counts it as one column. The order of the groups without ORDER BY can differ.
+
 ## Indexes on expressions and partial indexes
 
 `CREATE [UNIQUE] INDEX ... ON t (lower(name), (a + b) DESC) WHERE active`
@@ -681,6 +688,8 @@ exceptions and transaction status. The reflection check (29 cases) covers psycop
 catalog queries, and SQLAlchemy 2's inspector (tables, columns with
 defaults, primary keys, indexes, unique constraints) plus an ORM round trip. The copy check runs psycopg's COPY API (write_row, raw writes,
 reading rows, a failed COPY, COPY inside a rolled-back transaction).
+`grouping_sets.sql` covers GROUPING SETS, ROLLUP, CUBE, GROUPING() and columns
+that depend on a grouped key, `join_aliases.sql` aliases for joins;
 `lateral.sql` covers LATERAL subqueries and functions, `target_sets.sql`
 set-returning functions in expressions, and `row_subqueries.sql` rows compared
 with subqueries and `op ANY` / `op ALL`: results, errors, views and plans.
@@ -734,7 +743,6 @@ The server's allocator does the counting (`memory.rs`, over [mimalloc](https://g
   - DEFERRABLE UNIQUE and PRIMARY KEY constraints, EXCLUDE constraints, temporal (PERIOD) foreign keys
   - `UNLOGGED` tables (the word is accepted, the table is an ordinary one)
   - `WHERE CURRENT OF`, COPY of INSERT, UPDATE, DELETE or MERGE with RETURNING, system columns other than `tableoid`, COPY's BINARY and JSON formats; SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference, except those that change data, which run once)
-  - an alias for a join in parentheses (`(a JOIN b ON ...) AS x`) and `JOIN ... USING (...) AS x`
 - **Sequences:** CACHE is stored and shown but values are handed out one at a time (as with CACHE 1), and a column can own only one sequence. `log_cnt` does not restart after a checkpoint as PostgreSQL's does.
 - **UPDATE and unique keys:** an UPDATE that changes several primary or unique keys succeeds whenever the result is unique (as the SQL standard says), while PostgreSQL checks each row as it goes and fails `UPDATE t SET id = id + 1` when the next key still exists.
 - **Sort order of ties:** rows that compare equal under ORDER BY or a window's sort come out in a stable order, while PostgreSQL's sort (quicksort, and radix sort for 40 or more integer keys in PostgreSQL 19) does not preserve their input order. Results agree whenever the sort keys decide the order; `row_number()` over tied rows can number them differently.
