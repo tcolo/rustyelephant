@@ -181,6 +181,13 @@ pub struct SessionInfo {
 }
 
 impl SessionInfo {
+    /// ereport(WARNING) from a function
+    pub fn warn(&self, messages: Vec<String>) {
+        if !messages.is_empty() {
+            self.calls.notices.lock().unwrap_or_else(|e| e.into_inner()).extend(messages.into_iter().map(|m| ("WARNING", m)));
+        }
+    }
+
     /// The value of a setting, which a function of the running statement may
     /// have changed
     pub fn setting(&self, name: &str) -> Option<String> {
@@ -2071,8 +2078,8 @@ impl<'a> Binder<'a> {
                     let bound = match self.bind_user_srf(name, args, *loc, &defs) {
                         Ok(Some(b)) => return Ok(b),
                         Ok(None) => {
-                            let b = self.bind_srf_args(name, args)?;
-                            self.bind_srf(name, b, &defs)
+                            let (b, argnames) = self.bind_srf_args(args)?;
+                            self.bind_srf(name, b, &argnames, &defs)
                         }
                         Err(e) => Err(e),
                     };
@@ -2946,12 +2953,9 @@ impl<'a> Binder<'a> {
     /// The arguments of a set-returning function. NULL::table as the base
     /// of json_populate_record() and its kin is a record of NULLs with the
     /// table's columns (table row types are not types here otherwise).
-    fn bind_srf_args(&mut self, _name: &str, args: &[Expr]) -> PgResult<Vec<Typed>> {
-        let mut b = Vec::new();
-        for a in args {
-            b.push(self.bind_expr(a)?);
-        }
-        Ok(b)
+    fn bind_srf_args(&mut self, args: &[Expr]) -> PgResult<(Vec<Typed>, Vec<String>)> {
+        let (args, names) = crate::parse_expr::split_named(args);
+        Ok((args.into_iter().map(|a| self.bind_expr(a)).collect::<PgResult<_>>()?, names))
     }
 
     /// The columns of a set-returning function: its OUT parameters, or
@@ -3037,14 +3041,29 @@ impl<'a> Binder<'a> {
     /// Set-returning functions allowed in FROM.
     /// Set-returning functions: resolved with func_get_detail() and
     /// dispatched by prosrc.
-    fn bind_srf(&mut self, name: &str, b: Vec<Typed>, col_defs: &[(String, DataType)]) -> PgResult<BoundSrf> {
-        use pgcat::parse_func::{FuncDetail, func_get_detail, func_lookup_error};
-        let oids: Vec<u32> = b.iter().map(|x| x.1.oid()).collect();
-        let m = match func_get_detail(name, &oids, false, true, true)? {
+    fn bind_srf(&mut self, name: &str, mut b: Vec<Typed>, argnames: &[String], col_defs: &[(String, DataType)]) -> PgResult<BoundSrf> {
+        use pgcat::parse_func::{FuncDetail, func_get_detail_named, func_lookup_error};
+        let mut oids: Vec<u32> = b.iter().map(|x| x.1.oid()).collect();
+        let mut m = match func_get_detail_named(name, &oids, argnames, false, true, true)? {
             FuncDetail::Found(m) => m,
             d @ (FuncDetail::NotFound { .. } | FuncDetail::Multiple) => return Err(func_lookup_error(name, &oids, &d)),
             FuncDetail::Coercion { .. } => return pg_err!(code::FEATURE_NOT_SUPPORTED, "function {name} in FROM is not implemented yet"),
         };
+        // expand_function_arguments(): the arguments in the function's
+        // order, and its defaults
+        let total = m.proc.args.len();
+        if m.argnumbers.is_some() || (b.len() < total && total - b.len() <= m.proc.defaults.len()) {
+            let numbers = m.argnumbers.take().unwrap_or_else(|| (0..total).collect());
+            for &k in &numbers[b.len()..] {
+                let value = m.proc.defaults.len().checked_sub(total - k).and_then(|i| m.proc.defaults[i]);
+                b.push((BExpr::Const(value.map_or(Datum::Null, |s| Datum::Text(s.into()))), DataType::Unknown));
+            }
+            let mut order: Vec<_> = numbers.into_iter().zip(b).collect();
+            order.sort_by_key(|x| x.0);
+            b = order.into_iter().map(|x| x.1).collect();
+            oids = b.iter().map(|x| x.1.oid()).collect();
+            m.true_typeids = m.proc.args.to_vec();
+        }
         let mut declared = m.true_typeids.clone();
         let expected = pgcat::parse_coerce::enforce_generic_type_consistency(&oids, &mut declared, m.proc.ret, false)?;
         let srf = match srf_of(m.proc.src) {
@@ -3251,6 +3270,7 @@ impl<'a> Binder<'a> {
         let kind = |t: &DataType| match t {
             T::Date => 'D',
             T::Time(_) => 'T',
+            T::TimeTz(_) => 'E',
             T::Timestamp(_) => 'S',
             T::TimestampTz(_) => 'Z',
             T::Interval => 'I',
@@ -3267,6 +3287,11 @@ impl<'a> Binder<'a> {
             ("+", 'I', 'D') => Some((DateAddInterval, true, T::Date, iv.clone(), ts.clone())),
             ("+", 'D', 'T') => Some((DateAddTime, false, T::Date, T::Time(None), ts.clone())),
             ("+", 'T', 'D') => Some((DateAddTime, true, T::Date, T::Time(None), ts.clone())),
+            ("+", 'D', 'E') => Some((DateAddTimeTz, false, T::Date, T::TimeTz(None), tz.clone())),
+            ("+", 'E', 'D') => Some((DateAddTimeTz, true, T::Date, T::TimeTz(None), tz.clone())),
+            ("+", 'E', 'I') => Some((TimeAddInterval, false, T::TimeTz(None), iv.clone(), T::TimeTz(None))),
+            ("+", 'I', 'E') => Some((TimeAddInterval, true, T::TimeTz(None), iv.clone(), T::TimeTz(None))),
+            ("-", 'E', 'I') => Some((TimeSubInterval, false, T::TimeTz(None), iv.clone(), T::TimeTz(None))),
             ("+", 'S', 'I') => Some((TsAddInterval, false, ts.clone(), iv.clone(), ts.clone())),
             ("+", 'I', 'S') => Some((TsAddInterval, true, ts.clone(), iv.clone(), ts.clone())),
             ("+", 'Z', 'I') => Some((TstzAddInterval, false, tz.clone(), iv.clone(), tz.clone())),
@@ -3348,7 +3373,7 @@ impl<'a> Binder<'a> {
             && !matches!(to, DataType::Domain(_))
             && crate::pgtype::has_domain(to)
         {
-            return Ok(BExpr::Const(crate::typecmds::input(self.catalog, self.session, s, to)?));
+            return Ok(BExpr::Const(crate::literals::read(s, to, || crate::typecmds::input(self.catalog, self.session, s, to))?));
         }
         let checks = if crate::pgtype::has_domain(to) { crate::domains::Checks::new(self.catalog, self.session, to)? } else { None };
         let base = crate::pgtype::base_type(to);
@@ -3362,7 +3387,7 @@ impl<'a> Binder<'a> {
     fn coerce_plain(&mut self, e: BExpr, from: &DataType, to: &DataType, explicit: bool) -> PgResult<BExpr> {
         if *from == DataType::Unknown {
             match &e {
-                BExpr::Const(Datum::Text(s)) => return Ok(BExpr::Const(crate::syscat::datum_in(self.catalog, self.session, s, to)?)),
+                BExpr::Const(Datum::Text(s)) => return Ok(BExpr::Const(crate::literals::read(s, to, || crate::syscat::datum_in(self.catalog, self.session, s, to))?)),
                 BExpr::Const(Datum::Null) => return Ok(e),
                 BExpr::Param(i) => {
                     if let DataType::Reg(_) = to {
@@ -3945,6 +3970,12 @@ pub fn is_input_error(e: &PgError) -> bool {
         || (e.sqlstate == "42704" && e.message.starts_with("role \""))
         // byteain()'s hex_decode_safe() reports 22023
         || (e.sqlstate == "22023" && e.message.starts_with("invalid hexadecimal"))
+        // jsonpath_in()
+        || (e.sqlstate == "42601" && (e.message.ends_with("of jsonpath input") || e.message == "invalid input syntax for type jsonpath" || e.message.starts_with("@ is not allowed in root") || e.message.starts_with("LAST is allowed only")))
+        || (e.sqlstate == "0A000" && e.message.starts_with("XQuery \"x\" flag"))
+        || e.sqlstate == "2201B"
+        // DateTimeParseError(DTERR_BAD_TIMEZONE)
+        || (e.sqlstate == "22023" && e.message.starts_with("time zone \"") && e.message.ends_with("not recognized"))
 }
 
 pub fn own_location(e: &Expr) -> Option<usize> {
@@ -4025,6 +4056,7 @@ fn base_type(t: &DataType) -> DataType {
         DataType::Varchar(_) => DataType::Varchar(None),
         DataType::Numeric(_) => DataType::Numeric(None),
         DataType::Time(_) => DataType::Time(None),
+        DataType::TimeTz(_) => DataType::TimeTz(None),
         DataType::Timestamp(_) => DataType::Timestamp(None),
         DataType::TimestampTz(_) => DataType::TimestampTz(None),
         other => other.clone(),
@@ -4383,7 +4415,7 @@ enum OpImpl {
 }
 
 fn op_impl(r: &ResolvedOp) -> Option<OpImpl> {
-    if let Some(crate::fmgr::Builtin { func: crate::fmgr::Impl::Scalar(f @ (ScalarFunc::Int(_) | ScalarFunc::Text(_) | ScalarFunc::Regexp(_) | ScalarFunc::Bit(_) | ScalarFunc::Bytea(_) | ScalarFunc::Json(_))), .. }) =
+    if let Some(crate::fmgr::Builtin { func: crate::fmgr::Impl::Scalar(f @ (ScalarFunc::Int(_) | ScalarFunc::Text(_) | ScalarFunc::Regexp(_) | ScalarFunc::Bit(_) | ScalarFunc::Bytea(_) | ScalarFunc::Json(_) | ScalarFunc::JsonPath(_))), .. }) =
         crate::fmgr::lookup(r.src)
     {
         return Some(OpImpl::Builtin(f));
@@ -5267,8 +5299,8 @@ impl Binder<'_> {
                 let (f, ty) = match op {
                     SvfOp::CurrentTimestamp => (ScalarFunc::Dt(DtOp::Now), T::TimestampTz(None)),
                     SvfOp::CurrentDate => (ScalarFunc::Dt(DtOp::CurrentDate), T::Date),
-                    // current_time is time with time zone in PostgreSQL; plain time here
-                    SvfOp::CurrentTime | SvfOp::Localtime => (ScalarFunc::Dt(DtOp::LocalTime), T::Time(None)),
+                    SvfOp::CurrentTime => (ScalarFunc::Dt(DtOp::CurrentTime), T::TimeTz(None)),
+                    SvfOp::Localtime => (ScalarFunc::Dt(DtOp::LocalTime), T::Time(None)),
                     SvfOp::Localtimestamp => (ScalarFunc::Dt(DtOp::LocalTimestamp), T::Timestamp(None)),
                     SvfOp::CurrentRole | SvfOp::CurrentUser | SvfOp::User => (ScalarFunc::CurrentUser, T::Name),
                     SvfOp::SessionUser => (ScalarFunc::SessionUser, T::Name),
@@ -5279,6 +5311,7 @@ impl Binder<'_> {
                 let prec = u32::try_from(typmod).ok();
                 let to = match ty {
                     T::Time(_) if prec.is_some() => T::Time(prec.map(|p| p as _)),
+                    T::TimeTz(_) if prec.is_some() => T::TimeTz(prec.map(|p| p as _)),
                     T::Timestamp(_) if prec.is_some() => T::Timestamp(prec.map(|p| p as _)),
                     T::TimestampTz(_) if prec.is_some() => T::TimestampTz(prec.map(|p| p as _)),
                     _ => return Ok((e, ty)),
@@ -5921,7 +5954,7 @@ impl Binder<'_> {
             });
         }
         if proc.retset || crate::adt::json::JsonSrf::from_src(proc.src).is_some() {
-            let BoundSrf { func, args, ty, .. } = self.bind_srf(proc.name, bound, &[])?;
+            let BoundSrf { func, args, ty, .. } = self.bind_srf(proc.name, bound, &[], &[])?;
             return Ok((BExpr::SrfCall { func, args }, ty));
         }
         // expand_function_arguments(): the default arguments, typed as
@@ -5968,11 +6001,24 @@ impl Binder<'_> {
             return Ok((e, ty));
         }
         let Some(builtin) = (if proc.lang == 'i' { crate::fmgr::lookup(proc.src) } else { None }) else {
+            // the function of an operator, called by its name
+            if let Some(op) = pgcat::data::OPERATORS.iter().find(|o| (o.code == funcid || pgcat::proc_row(o.code).is_some_and(|p| p.src == proc.src)) && (o.left == 0) == (bound.len() == 1) && bound.len() <= 2) {
+                let declared: Vec<u32> = [op.left, op.right].into_iter().filter(|t| *t != 0).collect();
+                let ro = ResolvedOp { op, declared, result: op.result, src: proc.src, proname: proc.name };
+                let r = bound.pop().ok_or_else(|| not_implemented(proc.name))?;
+                let l = bound.pop();
+                return self.build_op(ro, l, r).map_err(|e| if e.sqlstate == code::FEATURE_NOT_SUPPORTED { not_implemented(proc.name) } else { e });
+            }
             return Err(not_implemented(proc.name));
         };
         // an explicit VARIADIC array for a VARIADIC "any" function
         if variadic && proc.variadic == pgcat::ANYOID {
+            use crate::adt::misc::MiscOp;
             use crate::adt::varlena::TextOp;
+            if let crate::fmgr::Impl::Scalar(ScalarFunc::Misc(MiscOp::NumNulls { nulls, .. })) = builtin.func {
+                let args = bound.into_iter().map(|b| b.0).collect();
+                return Ok((BExpr::Func { func: ScalarFunc::Misc(MiscOp::NumNulls { nulls, variadic: true }), args, ty: ty.clone() }, ty));
+            }
             let func = match builtin.func {
                 crate::fmgr::Impl::Scalar(ScalarFunc::Text(TextOp::Format { .. })) => TextOp::Format { variadic: true },
                 crate::fmgr::Impl::Scalar(ScalarFunc::Concat) => TextOp::ConcatVariadic,
@@ -6018,7 +6064,7 @@ impl Binder<'_> {
 /// Does the type have a hash opclass? (bit, varbit and json have none)
 fn type_is_hashable(t: &DataType) -> bool {
     match t {
-        DataType::Bit(_) | DataType::Varbit(_) | DataType::Json => false,
+        DataType::Bit(_) | DataType::Varbit(_) | DataType::Json | DataType::JsonPath => false,
         DataType::Array(e) => type_is_hashable(e),
         _ => true,
     }

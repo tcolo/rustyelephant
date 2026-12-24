@@ -159,6 +159,8 @@ pub fn hash_extended(d: &Datum, ty: &crate::types::DataType, seed: u64) -> u64 {
         Datum::Int2(v) => hash_uint32_extended(*v as i32 as u32, seed),
         Datum::Int4(v) | Datum::Date(v) => hash_uint32_extended(*v as u32, seed),
         Datum::Oid(v) | Datum::Reg(v, _) | Datum::Enum(v, _) => hash_uint32_extended(*v, seed),
+        // timetz_hash(): the time and the zone, by separate hashes
+        Datum::TimeTz(t, z) => hash_int8_extended(*t, seed) ^ hash_uint32_extended(-*z as u32, seed),
         Datum::Int8(v) | Datum::Time(v) | Datum::Timestamp(v) | Datum::TimestampTz(v) => hash_int8_extended(*v, seed),
         Datum::Float4(_) | Datum::Float8(_) => {
             let key = d.as_f64().unwrap_or(0.0);

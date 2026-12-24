@@ -30,6 +30,7 @@ pub enum DataType {
     Date,
     /// time(p) without time zone
     Time(Option<u32>),
+    TimeTz(Option<u32>),
     /// timestamp(p) without time zone
     Timestamp(Option<u32>),
     /// timestamp(p) with time zone
@@ -54,6 +55,7 @@ pub enum DataType {
     /// json: validated text
     Json,
     Jsonb,
+    JsonPath,
     /// record: an anonymous row (ROW(...))
     Record,
     /// bit(n); 0: no length modifier
@@ -134,6 +136,7 @@ impl DataType {
             DataType::Char(_) => 1042,
             DataType::Date => 1082,
             DataType::Time(_) => 1083,
+            DataType::TimeTz(_) => 1266,
             DataType::Timestamp(_) => 1114,
             DataType::TimestampTz(_) => 1184,
             DataType::Interval => 1186,
@@ -155,6 +158,7 @@ impl DataType {
             DataType::Array(e) => e.array_oid(),
             DataType::Json => 114,
             DataType::Jsonb => 3802,
+            DataType::JsonPath => 4072,
             DataType::Record => 2249,
             DataType::Bit(_) => 1560,
             DataType::Varbit(_) => 1562,
@@ -181,6 +185,7 @@ impl DataType {
             1042 => DataType::Char(0),
             1082 => DataType::Date,
             1083 => DataType::Time(None),
+            1266 => DataType::TimeTz(None),
             1114 => DataType::Timestamp(None),
             1184 => DataType::TimestampTz(None),
             1186 => DataType::Interval,
@@ -199,6 +204,7 @@ impl DataType {
             30 => DataType::OidVector,
             114 => DataType::Json,
             3802 => DataType::Jsonb,
+            4072 => DataType::JsonPath,
             2249 => DataType::Record,
             1560 => DataType::Bit(0),
             1562 => DataType::Varbit(None),
@@ -235,6 +241,7 @@ impl DataType {
             DataType::Char(_) => 1014,
             DataType::Date => 1182,
             DataType::Time(_) => 1183,
+            DataType::TimeTz(_) => 1270,
             DataType::Timestamp(_) => 1115,
             DataType::TimestampTz(_) => 1185,
             DataType::Interval => 1187,
@@ -253,6 +260,7 @@ impl DataType {
             DataType::OidVector => 1013,
             DataType::Json => 199,
             DataType::Jsonb => 3807,
+            DataType::JsonPath => 4073,
             DataType::Record => 2287,
             DataType::Bit(_) => 1561,
             DataType::Varbit(_) => 1563,
@@ -301,6 +309,8 @@ impl DataType {
             DataType::Char(n) => format!("character({n})"),
             DataType::Date => "date".into(),
             DataType::Time(None) => "time without time zone".into(),
+            DataType::TimeTz(None) => "time with time zone".into(),
+            DataType::TimeTz(Some(p)) => format!("time({p}) with time zone"),
             DataType::Time(Some(p)) => format!("time({p}) without time zone"),
             DataType::Timestamp(None) => "timestamp without time zone".into(),
             DataType::Timestamp(Some(p)) => format!("timestamp({p}) without time zone"),
@@ -318,6 +328,7 @@ impl DataType {
             DataType::Array(e) => format!("{}[]", e.name()),
             DataType::Json => "json".into(),
             DataType::Jsonb => "jsonb".into(),
+            DataType::JsonPath => "jsonpath".into(),
             DataType::Record => "record".into(),
             DataType::Bit(0) => "bit".into(),
             DataType::Bit(n) => format!("bit({n})"),
@@ -354,6 +365,7 @@ impl DataType {
             DataType::Char(_) => "bpchar",
             DataType::Date => "date",
             DataType::Time(_) => "time",
+            DataType::TimeTz(_) => "timetz",
             DataType::Timestamp(_) => "timestamp",
             DataType::TimestampTz(_) => "timestamptz",
             DataType::Interval => "interval",
@@ -368,6 +380,7 @@ impl DataType {
             DataType::Array(e) => array_typname(e),
             DataType::Json => "json",
             DataType::Jsonb => "jsonb",
+            DataType::JsonPath => "jsonpath",
             DataType::Record => "record",
             DataType::Bit(_) => "bit",
             DataType::Varbit(_) => "varbit",
@@ -430,6 +443,7 @@ impl DataType {
             "oidvector" => DataType::OidVector,
             "json" => DataType::Json,
             "jsonb" => DataType::Jsonb,
+            "jsonpath" => DataType::JsonPath,
             "bool" | "boolean" => DataType::Bool,
             "int2" | "smallint" => DataType::Int2,
             "int" | "int4" | "integer" => DataType::Int4,
@@ -478,9 +492,7 @@ impl DataType {
             "timestamp" | "timestamp without time zone" => DataType::Timestamp(check_prec(typmod)?),
             "timestamptz" | "timestamp with time zone" => DataType::TimestampTz(check_prec(typmod)?),
             "interval" => DataType::Interval,
-            "timetz" | "time with time zone" => {
-                return pg_err!(code::FEATURE_NOT_SUPPORTED, "type time with time zone is not implemented yet");
-            }
+            "timetz" | "time with time zone" => DataType::TimeTz(check_prec(typmod)?),
             _ => return pg_err!(code::UNDEFINED_OBJECT, "type \"{name}\" does not exist"),
         })
     }
@@ -508,7 +520,7 @@ impl DataType {
         }
     }
     pub fn is_datetime(&self) -> bool {
-        matches!(self, DataType::Date | DataType::Time(_) | DataType::Timestamp(_) | DataType::TimestampTz(_) | DataType::Interval)
+        matches!(self, DataType::Date | DataType::Time(_) | DataType::TimeTz(_) | DataType::Timestamp(_) | DataType::TimestampTz(_) | DataType::Interval)
     }
     /// Same type ignoring typmods (precision, length).
     pub fn same_base(&self, o: &DataType) -> bool {
@@ -560,6 +572,7 @@ fn array_typname(e: &DataType) -> &'static str {
         DataType::Char(_) => "_bpchar",
         DataType::Date => "_date",
         DataType::Time(_) => "_time",
+        DataType::TimeTz(_) => "_timetz",
         DataType::Timestamp(_) => "_timestamp",
         DataType::TimestampTz(_) => "_timestamptz",
         DataType::Interval => "_interval",
@@ -575,6 +588,7 @@ fn array_typname(e: &DataType) -> &'static str {
         DataType::Int2Vector => "_int2vector",
         DataType::Json => "_json",
         DataType::Jsonb => "_jsonb",
+        DataType::JsonPath => "_jsonpath",
         DataType::Bit(_) => "_bit",
         DataType::Varbit(_) => "_varbit",
         DataType::Bytea => "_bytea",
@@ -606,6 +620,8 @@ pub enum Datum {
     Date(i32),
     /// microseconds since midnight
     Time(i64),
+    /// the time, and its offset in seconds east of UTC
+    TimeTz(i64, i32),
     /// microseconds since 2000-01-01 (no zone)
     Timestamp(i64),
     /// microseconds since 2000-01-01 UTC
@@ -623,6 +639,7 @@ pub enum Datum {
     Bytea(std::sync::Arc<Vec<u8>>),
     /// jsonb (json is Text)
     Jsonb(std::sync::Arc<crate::adt::json::Jb>),
+    JsonPath(std::sync::Arc<crate::adt::jsonpath::JsonPath>),
     /// a value of an enum: its pg_enum oid, and where it is in the order
     Enum(u32, f64),
 }
@@ -734,6 +751,7 @@ impl Datum {
             Datum::Text(s) => s.clone(),
             Datum::Date(d) => crate::datetime::date_out(*d),
             Datum::Time(t) => crate::datetime::time_out(*t),
+            Datum::TimeTz(t, z) => crate::datetime::timetz_out(*t, *z),
             Datum::Timestamp(t) => crate::datetime::timestamp_out(*t),
             Datum::TimestampTz(t) => crate::datetime::timestamptz_out(*t),
             Datum::Interval(v) => crate::datetime::interval_out(v),
@@ -748,6 +766,7 @@ impl Datum {
             Datum::Bit(v) => crate::adt::varbit::varbit_out(v),
             Datum::Bytea(v) => crate::adt::bytea::byteaout(v),
             Datum::Jsonb(j) => j.to_text(),
+            Datum::JsonPath(p) => p.to_string(),
             Datum::Enum(o, _) => crate::pgtype::enum_label(*o).map_or_else(|| o.to_string(), |l| l.1),
         })
     }
@@ -1059,6 +1078,10 @@ pub fn datum_from_text(s: &str, ty: &DataType) -> PgResult<Datum> {
         DataType::Void => Datum::Text(String::new()),
         DataType::Date => Datum::Date(crate::datetime::date_in(s)?),
         DataType::Time(p) => Datum::Time(round_prec(crate::datetime::time_in(s)?, *p)),
+        DataType::TimeTz(p) => {
+            let (t, z) = crate::datetime::timetz_in(s)?;
+            Datum::TimeTz(round_prec(t, *p), z)
+        }
         DataType::Timestamp(p) => Datum::Timestamp(round_prec(crate::datetime::timestamp_in(s)?, *p)),
         DataType::TimestampTz(p) => Datum::TimestampTz(round_prec(crate::datetime::timestamptz_in(s)?, *p)),
         DataType::Interval => Datum::Interval(crate::datetime::interval_in(s)?),
@@ -1081,6 +1104,7 @@ pub fn datum_from_text(s: &str, ty: &DataType) -> PgResult<Datum> {
         DataType::Bytea => crate::adt::bytea::datum(crate::adt::bytea::byteain(s)?),
         DataType::Json => crate::adt::json::json_in(s)?,
         DataType::Jsonb => crate::adt::json::datum(crate::adt::json::jsonb_in(s)?),
+        DataType::JsonPath => crate::adt::jsonpath::jsonpath_in(s)?,
         DataType::Array(e) => array_in(s, e, &mut |v| datum_from_text(v, e))?,
         DataType::Varchar(n) => Datum::Text(check_length(s, *n, false)?),
         DataType::Char(n) => Datum::Text(check_length(s, Some(*n).filter(|n| *n > 0), true)?),
@@ -1170,7 +1194,7 @@ pub fn cast_datum(d: Datum, from: &DataType, to: &DataType, explicit: bool) -> P
     match (&d, to) {
         (Datum::Jsonb(j), DataType::Json) => return Ok(Datum::Text(j.to_text())),
         (Datum::Jsonb(j), _) if *to != DataType::Jsonb => return crate::adt::json::cast_jsonb(j, to),
-        (Datum::Text(s), DataType::Jsonb) => return datum_from_text(s, to),
+        (Datum::Text(s), DataType::Jsonb | DataType::JsonPath) => return datum_from_text(s, to),
         _ => {}
     }
     if from.is_datetime() || to.is_datetime() {
@@ -1345,8 +1369,23 @@ fn cast_datetime(d: Datum, from: &DataType, to: &DataType) -> PgResult<Datum> {
         (Datum::Timestamp(t), DataType::Time(p)) => Datum::Time(round_prec(t.rem_euclid(USECS_PER_DAY), *p)),
         (Datum::TimestampTz(t), DataType::Time(p)) => Datum::Time(round_prec(tz_to_local(*t, &tz).0.rem_euclid(USECS_PER_DAY), *p)),
         (Datum::Time(t), DataType::Time(p)) => Datum::Time(round_prec(*t, *p)),
+        (Datum::Time(t), DataType::TimeTz(p)) => {
+            let (t, z) = crate::datetime::time_timetz(*t);
+            Datum::TimeTz(round_prec(t, *p), z)
+        }
+        (Datum::TimeTz(t, z), DataType::TimeTz(p)) => Datum::TimeTz(round_prec(*t, *p), *z),
+        (Datum::TimeTz(t, _), DataType::Time(p)) => Datum::Time(round_prec(*t, *p)),
+        (Datum::TimestampTz(t), DataType::TimeTz(p)) => {
+            let (local, z, _) = tz_to_local(*t, &tz);
+            Datum::TimeTz(round_prec(local.rem_euclid(USECS_PER_DAY), *p), z)
+        }
         (Datum::Time(t), DataType::Interval) => Datum::Interval(Interval { months: 0, days: 0, micros: *t }),
-        (Datum::Interval(v), DataType::Time(_)) => Datum::Time(v.micros.rem_euclid(USECS_PER_DAY)),
+        (Datum::Interval(v), DataType::Time(_)) => {
+            if !v.is_finite() {
+                return Err(PgError::new(code::DATETIME_VALUE_OUT_OF_RANGE, "cannot convert infinite interval to time"));
+            }
+            Datum::Time(v.micros.rem_euclid(USECS_PER_DAY))
+        }
         (Datum::Interval(_), DataType::Interval) | (Datum::Date(_), DataType::Date) => d,
         _ => return cannot_cast(from, to),
     })
@@ -1397,6 +1436,7 @@ pub fn compare_datums(a: &Datum, b: &Datum) -> Ordering {
         (Datum::Date(x), Datum::Date(y)) => x.cmp(y),
         (Datum::Time(x), Datum::Time(y)) | (Datum::Timestamp(x), Datum::Timestamp(y)) | (Datum::TimestampTz(x), Datum::TimestampTz(y)) => x.cmp(y),
         (Datum::Interval(x), Datum::Interval(y)) => x.cmp_span(y),
+        (Datum::TimeTz(x, a), Datum::TimeTz(y, b)) => crate::datetime::timetz_cmp((*x, *a), (*y, *b)),
         (Datum::Oid(x) | Datum::Reg(x, _), Datum::Oid(y) | Datum::Reg(y, _)) => x.cmp(y),
         (Datum::Array(x), Datum::Array(y)) => {
             for (p, q) in x.items.iter().zip(&y.items) {

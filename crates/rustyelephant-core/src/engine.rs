@@ -1337,11 +1337,10 @@ pub(crate) fn check_setting(name: &str, value: &str) -> PgResult<String> {
             crate::datetime::zone_from_setting(value)?.name().to_string()
         }
         "datestyle" => {
-            let v = value.to_lowercase();
-            if v.contains("sql") || v.contains("german") || v.contains("postgres") || v.contains("dmy") || v.contains("ymd") {
-                return pg_err!(code::FEATURE_NOT_SUPPORTED, "only DateStyle ISO, MDY is implemented yet");
-            }
-            "ISO, MDY".to_string()
+            let now = crate::datetime::ctx();
+            let (style, order) = crate::adt::datetime::parse_datestyle(value, (now.date_style, now.date_order))
+                .map_err(|d| PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"DateStyle\": \"{value}\"")).with_detail(d))?;
+            crate::adt::datetime::show_datestyle(style, order)
         }
         "client_min_messages" => match value.to_lowercase().as_str() {
             "debug" => "debug2".to_string(),
@@ -1365,9 +1364,13 @@ pub(crate) fn check_setting(name: &str, value: &str) -> PgResult<String> {
             }
         }
         "bytea_output" => crate::adt::bytea::parse_output_setting(value)?.to_string(),
-        "intervalstyle" if !value.eq_ignore_ascii_case("postgres") => {
-            return pg_err!(code::FEATURE_NOT_SUPPORTED, "only IntervalStyle postgres is implemented yet");
-        }
+        "intervalstyle" => match crate::adt::datetime::parse_intervalstyle(value) {
+            Some((_, v)) => v.to_string(),
+            None => {
+                return Err(PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"IntervalStyle\": \"{value}\""))
+                    .with_hint("Available values: postgres, postgres_verbose, sql_standard, iso_8601."));
+            }
+        },
         n if !crate::guc_names::known(n) => return pg_err!(code::UNDEFINED_OBJECT, "unrecognized configuration parameter \"{name}\""),
         _ => value.to_string(),
     })
@@ -1950,7 +1953,10 @@ impl Session {
     /// Date/time context for this session (time zone, transaction start).
     pub fn datetime_ctx(&self) -> crate::datetime::Ctx {
         let now = crate::datetime::now_usecs();
-        crate::datetime::Ctx { tz: self.tz.clone(), txn_start: self.txn.as_ref().map(|t| t.start).unwrap_or(now), stmt_start: now }
+        let get = |n: &str| self.settings.get(n).map(String::as_str).unwrap_or_default();
+        let (date_style, date_order) = crate::adt::datetime::parse_datestyle(get("datestyle"), Default::default()).unwrap_or_default();
+        let interval_style = crate::adt::datetime::parse_intervalstyle(get("intervalstyle")).map(|s| s.0).unwrap_or_default();
+        crate::datetime::Ctx { tz: self.tz.clone(), txn_start: self.txn.as_ref().map(|t| t.start).unwrap_or(now), stmt_start: now, date_style, date_order, interval_style }
     }
 
     /// The value RESET and SET ... TO DEFAULT restore (the server default)
@@ -1965,8 +1971,16 @@ impl Session {
     }
 
     /// Apply a startup parameter sent by the client (e.g. TimeZone).
-    pub fn set_startup_param(&mut self, name: &str, value: &str) {
-        let _ = self.execute_stmt(&Statement::Set { name: name.to_string(), value: value.to_string() }, &[], &[]);
+    /// RESET goes back to it.
+    pub fn set_startup_param(&mut self, name: &str, value: &str) -> PgResult<()> {
+        self.execute_stmt(&Statement::Set { name: name.to_string(), value: value.to_string() }, &[], &[])?;
+        let name = name.to_lowercase();
+        if !crate::roles::is_identity(&name)
+            && let Some(v) = self.settings.get(&name)
+        {
+            self.given.insert(name, v.clone());
+        }
+        Ok(())
     }
 
     pub fn transaction_status(&self) -> TxnStatus {
@@ -1986,6 +2000,7 @@ impl Session {
         self.interrupt.enter();
         let _memory = crate::memory::begin_statement();
         crate::scan::take_notices();
+        crate::datetime::set_ctx(self.datetime_ctx());
         let stmts = match crate::parser::parse_written(sql) {
             Ok(s) => s,
             Err(e) => {
@@ -2354,6 +2369,10 @@ impl Session {
     }
 
     fn apply_setting(&mut self, name: &str, value: &str, local: bool) -> PgResult<()> {
+        if name == "datestyle" {
+            // a new style keeps the old order, and the other way round
+            crate::datetime::set_ctx(self.datetime_ctx());
+        }
         let value = check_setting(name, value)?;
         if name == "timezone" {
             self.tz = crate::datetime::zone_from_setting(&value)?;
@@ -2401,6 +2420,7 @@ impl Session {
     fn execute_stmt_guts(&mut self, stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
         crate::datetime::set_ctx(self.datetime_ctx());
         crate::adt::bytea::set_output_escape(self.bytea_escape());
+        let _noting = crate::literals::Noting::begin(writes(stmt).is_some_and(|w| w.starts_with("CREATE") || w.starts_with("ALTER")));
         let db = self.db.clone();
         let storage = &db.storage;
         // Transaction control works in any state.
@@ -2638,7 +2658,7 @@ impl Session {
             Some(t) => t,
             None => self.new_txn(false),
         };
-        crate::datetime::set_ctx(crate::datetime::Ctx { tz: self.tz.clone(), txn_start: state.start, stmt_start: crate::datetime::now_usecs() });
+        crate::datetime::set_ctx(crate::datetime::Ctx { txn_start: state.start, ..self.datetime_ctx() });
         self.show_modes(state.modes);
         if state.modes.read_only
             && let Some(what) = writes(stmt)
@@ -2934,6 +2954,7 @@ impl Session {
         }
         let part = Part { storage, cat: &cat, info: &info, params, param_types, ps: &ps, checked: false };
         match stmt {
+            Statement::Reindex(s) => crate::reindex::exec(storage, txn, &cat, &info, s, !self.autocommit_stmt),
             Statement::Vacuum { vacuum, analyze, rels, only } => vacuum_stmt(storage, txn, &cat, &info, *vacuum, *analyze, rels, only),
             Statement::Explain { options, stmt } => explain_stmt(storage, txn, &cat, &info, options, stmt, params, param_types, &ps),
             Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => part.run_statement(txn, stmt, &mut self.ri),
@@ -3328,6 +3349,7 @@ pub(crate) fn without_typmod(ty: &DataType) -> DataType {
         DataType::Char(_) => DataType::Text,
         DataType::Numeric(_) => DataType::Numeric(None),
         DataType::Time(_) => DataType::Time(None),
+        DataType::TimeTz(_) => DataType::TimeTz(None),
         DataType::Timestamp(_) => DataType::Timestamp(None),
         DataType::TimestampTz(_) => DataType::TimestampTz(None),
         other => other.clone(),
@@ -4646,7 +4668,7 @@ pub(crate) fn build_index(storage: &Storage, txn: &Txn, by: By, t: &Table, mut i
 }
 
 /// The entries of a new index
-fn fill_index(storage: &Storage, txn: &Txn, by: By, t: &Table, idx: &Index, rows: &[(Vec<Datum>, Row)]) -> PgResult<()> {
+pub(crate) fn fill_index(storage: &Storage, txn: &Txn, by: By, t: &Table, idx: &Index, rows: &[(Vec<Datum>, Row)]) -> PgResult<()> {
     crate::statistics::counted(storage, txn, t, rows, false)?;
     let mut seen: BTreeSet<KeyVec> = BTreeSet::new();
     for (key, row) in rows {

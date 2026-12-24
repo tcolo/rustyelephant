@@ -582,13 +582,10 @@ impl Numeric {
         let r = self.round(scale);
         let r = if scale >= 0 { r.with_scale_up(scale as u32) } else { r };
         // count integer digits
-        let int_digits = {
-            let d = r.mag.to_decimal();
-            let l = d.len() as i64 - r.scale as i64;
-            if r.mag.is_zero() { 0 } else { l.max(0) }
-        };
+        // (negative for a value with zeros after the decimal point)
+        let int_digits = r.mag.to_decimal().len() as i64 - r.scale as i64;
         let maxdigits = precision as i64 - scale as i64;
-        if int_digits > maxdigits {
+        if !r.mag.is_zero() && int_digits > maxdigits {
             return Err(PgError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, "numeric field overflow").with_detail(format!(
                 "A field with precision {precision}, scale {scale} must round to an absolute value less than {}.",
                 // maxdigits ? "10^" : "", maxdigits ? maxdigits : 1

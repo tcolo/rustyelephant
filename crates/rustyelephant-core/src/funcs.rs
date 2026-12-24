@@ -23,6 +23,24 @@ fn float(d: &Datum) -> f64 {
     d.as_f64().unwrap_or(0.0)
 }
 
+/// initcap()
+pub fn initcap(s: &str) -> String {
+    let mut out = String::new();
+    let mut prev_alnum = false;
+    for c in s.chars() {
+        if prev_alnum { out.extend(c.to_lowercase()) } else { out.extend(c.to_uppercase()) }
+        prev_alnum = c.is_alphanumeric();
+    }
+    out
+}
+
+/// split_part(); `n` is not zero
+pub fn split_part(s: &str, sep: &str, n: i64) -> String {
+    let parts: Vec<&str> = if sep.is_empty() { vec![s] } else { s.split(sep).collect() };
+    let i = if n > 0 { n - 1 } else { parts.len() as i64 + n };
+    usize::try_from(i).ok().and_then(|i| parts.get(i)).map_or(String::new(), |x| x.to_string())
+}
+
 pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) -> PgResult<Datum> {
     use ScalarFunc as F;
     if let F::Dt(op) = f {
@@ -64,6 +82,15 @@ pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) 
     }
     if let F::Json(op) = f {
         return crate::adt::json::call(op, &a);
+    }
+    if let F::Misc(op) = f {
+        return crate::adt::misc::call(op, &a, ty);
+    }
+    if let F::JsonPath(op) = f {
+        let mut warnings = vec![];
+        let r = crate::adt::jsonpath_exec::call(op, &a, &mut warnings);
+        session.warn(warnings);
+        return r;
     }
     if let F::Bytea(op) = f {
         return crate::adt::bytea::call(op, &a);
@@ -124,13 +151,7 @@ pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) 
         F::Lower => t(text(&a[0]).to_lowercase()),
         F::Upper => t(text(&a[0]).to_uppercase()),
         F::InitCap => {
-            let mut out = String::new();
-            let mut prev_alnum = false;
-            for c in text(&a[0]).chars() {
-                if prev_alnum { out.extend(c.to_lowercase()) } else { out.extend(c.to_uppercase()) }
-                prev_alnum = c.is_alphanumeric();
-            }
-            t(out)
+            t(initcap(&text(&a[0])))
         }
         F::Length => Ok(Datum::Int4(text(&a[0]).chars().count() as i32)),
         F::Reverse => t(text(&a[0]).chars().rev().collect()),
@@ -223,9 +244,7 @@ pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) 
             if n == 0 {
                 return pg_err!(code::INVALID_PARAMETER_VALUE, "field position must not be zero");
             }
-            let parts: Vec<&str> = if d.is_empty() { vec![s.as_str()] } else { s.split(d.as_str()).collect() };
-            let idx = if n > 0 { n - 1 } else { parts.len() as i64 + n };
-            t(parts.get(idx as usize).filter(|_| idx >= 0).map(|x| x.to_string()).unwrap_or_default())
+            t(split_part(&s, &d, n))
         }
         F::Abs | F::Round | F::Trunc | F::Floor | F::Ceil | F::Sign if ty.is_decimal() => {
             let n = a[0].as_numeric().unwrap();
@@ -404,15 +423,125 @@ fn random(op: crate::plan::RandomOp, a: &[Datum], ty: &DataType, session: &Sessi
             Datum::Float8(stddev * state.double_normal() + mean)
         }
         RandomOp::IntRange => {
-            let (rmin, rmax) = (a[0].as_i64().unwrap(), a[1].as_i64().unwrap());
+            let raw = |d: &Datum| match d {
+                Datum::Date(v) => *v as i64,
+                Datum::Timestamp(v) | Datum::TimestampTz(v) => *v,
+                d => d.as_i64().unwrap(),
+            };
+            let (rmin, rmax) = (raw(&a[0]), raw(&a[1]));
             if rmin > rmax {
                 return pg_err!(code::INVALID_PARAMETER_VALUE, "lower bound must be less than or equal to upper bound");
             }
+            let infinite = match a[0] {
+                Datum::Date(_) => rmin == i32::MIN as i64 || rmax == i32::MAX as i64,
+                Datum::Timestamp(_) | Datum::TimestampTz(_) => rmin == i64::MIN || rmax == i64::MAX,
+                _ => false,
+            };
+            if infinite {
+                return pg_err!(code::INVALID_PARAMETER_VALUE, "lower and upper bounds must be finite");
+            }
             let v = state.int64_range(rmin, rmax);
-            if *ty == DataType::Int4 { Datum::Int4(v as i32) } else { Datum::Int8(v) }
+            match a[0] {
+                Datum::Date(_) => Datum::Date(v as i32),
+                Datum::Timestamp(_) => Datum::Timestamp(v),
+                Datum::TimestampTz(_) => Datum::TimestampTz(v),
+                _ if *ty == DataType::Int4 => Datum::Int4(v as i32),
+                _ => Datum::Int8(v),
+            }
+        }
+        RandomOp::NumericRange => match (&a[0], &a[1]) {
+            (Datum::Numeric(x), Datum::Numeric(y)) => Datum::Numeric(random_numeric(state, x, y)?),
+            _ => return pg_err!(code::INTERNAL_ERROR, "numeric arguments expected"),
+        },
+        RandomOp::ArrayShuffle | RandomOp::ArraySample => {
+            // array_shuffle_n()
+            let Datum::Array(v) = &a[0] else { return pg_err!(code::INTERNAL_ERROR, "array argument expected") };
+            let len = v.items.len();
+            let mut n = len;
+            if op == RandomOp::ArraySample {
+                n = usize::try_from(a[1].as_i64().unwrap()).unwrap_or(usize::MAX);
+                if n > len {
+                    return pg_err!(code::INVALID_PARAMETER_VALUE, "sample size must be between 0 and {len}");
+                }
+            }
+            let mut items = v.items.clone();
+            for i in 0..n {
+                items.swap(i, state.uint64_range(i as u64, len as u64 - 1) as usize);
+            }
+            items.truncate(n);
+            let lower = if op == RandomOp::ArraySample || n == 0 { 1 } else { v.lower };
+            Datum::Array(std::sync::Arc::new(crate::types::ArrayVal { lower, items, elem_oid: v.elem_oid, vector: false }))
         }
         RandomOp::Setseed => unreachable!(),
     })
+}
+
+/// random_numeric() and random_var() of numeric.c: the same random numbers
+/// in the same order, so that a seed gives the same values
+fn random_numeric(state: &mut crate::adt::pg_prng::PgPrngState, rmin: &crate::numeric::Numeric, rmax: &crate::numeric::Numeric) -> PgResult<crate::numeric::Numeric> {
+    use crate::numeric::Numeric;
+    for (n, what) in [(rmin, "lower"), (rmax, "upper")] {
+        if !n.is_finite() {
+            return pg_err!(code::INVALID_PARAMETER_VALUE, "{what} bound cannot be {}", if n.is_nan() { "NaN" } else { "infinity" });
+        }
+    }
+    let rlen = rmax.sub(rmin)?;
+    if rlen.is_negative() && !rlen.is_zero() {
+        return pg_err!(code::INVALID_PARAMETER_VALUE, "lower bound must be less than or equal to upper bound");
+    }
+    if rlen.is_zero() {
+        return rmin.add(&rlen);
+    }
+    // its digits in base 10000, without leading zeros
+    let text = rlen.to_string();
+    let (int, frac) = text.split_once('.').unwrap_or((&text, ""));
+    let rscale = frac.len();
+    let pow10 = 10u64.pow(((4 - rscale % 4) % 4) as u32);
+    let all = format!("{}{int}{frac}{}", "0".repeat((4 - int.len() % 4) % 4), "0".repeat((4 - rscale % 4) % 4));
+    let digits: Vec<u64> = all.as_bytes().chunks(4).map(|c| c.iter().fold(0, |a, b| a * 10 + (b - b'0') as u64)).skip_while(|d| *d == 0).collect();
+    let n = digits.len();
+    let first = n.min(4);
+    let rlen64 = digits[..first].iter().fold(0, |a, d| a * 10000 + d);
+    loop {
+        let mut out = vec![0u64; n];
+        let mut put = |at: std::ops::Range<usize>, mut v: u64, backwards: bool| {
+            let mut at: Vec<usize> = at.collect();
+            if backwards {
+                at.reverse();
+            }
+            for i in at {
+                out[i] = v % 10000;
+                v /= 10000;
+            }
+        };
+        let v = if first == n && pow10 != 1 { state.uint64_range(0, rlen64 / pow10) * pow10 } else { state.uint64_range(0, rlen64) };
+        put(0..first, v, true);
+        let whole = if pow10 != 1 { n - 1 } else { n };
+        let mut i = first;
+        while i + 3 < whole {
+            put(i..i + 4, state.uint64_range(0, 10000u64.pow(4) - 1), false);
+            i += 4;
+        }
+        while i < whole {
+            put(i..i + 1, state.uint64_range(0, 9999), false);
+            i += 1;
+        }
+        if i < n {
+            put(i..i + 1, state.uint64_range(0, 10000 / pow10 - 1) * pow10, false);
+        }
+        // the number, with the scale of the range
+        let mut s: String = out.iter().map(|d| format!("{d:04}")).collect();
+        let fraction = rscale.div_ceil(4) * 4;
+        if s.len() < fraction {
+            s = "0".repeat(fraction - s.len()) + &s;
+        }
+        let point = s.len() - fraction;
+        let s = format!("0{}.{}", &s[..point], &s[point..point + rscale]);
+        let v = Numeric::parse(s.trim_end_matches('.'))?;
+        if v.cmp(&rlen) != std::cmp::Ordering::Greater {
+            return v.add(rmin);
+        }
+    }
 }
 
 /// printf("%g")

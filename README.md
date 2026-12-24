@@ -174,7 +174,7 @@ Constants are fixed when the index is made: `at > '2024-01-01'` means the moment
 
 A function in an index can be called more often for a row than PostgreSQL calls it, which only shows if it has side effects (it has to be immutable).
 
-Not yet: INCLUDE, `WITH (...)`, NULLS NOT DISTINCT, REINDEX, and other access methods than btree. A partial index is not used for a condition with a parameter (`a > $1`).
+Not yet: INCLUDE, `WITH (...)`, NULLS NOT DISTINCT, and other access methods than btree. A partial index is not used for a condition with a parameter (`a > $1`).
 
 ## json and jsonb
 
@@ -184,7 +184,8 @@ Not yet: INCLUDE, `WITH (...)`, NULLS NOT DISTINCT, REINDEX, and other access me
 - **Building:** `to_json` / `to_jsonb`, `row_to_json`, `array_to_json`, `json[b]_build_object` / `_array` (with VARIADIC), `json[b]_object`; the aggregates `json[b]_agg`, `json[b]_object_agg` and their `_strict` and `_unique` forms, also as window functions. Records describe themselves (field names and types), so whole rows (`to_json(t)`, `json_agg(t)`, `t.*`) keep their column names, and a row an outer join did not find is null.
 - **Functions:** `json[b]_typeof`, `_array_length`, `_extract_path[_text]`, `_strip_nulls`; `jsonb_set`, `jsonb_set_lax`, `jsonb_insert`, `jsonb_pretty`; casts from jsonb to bool and the number types, and between json, jsonb and text.
 - **In FROM and the select list:** `json[b]_array_elements[_text]`, `_each[_text]`, `_object_keys`, `_to_record[set]` with a column definition list, and `_populate_record[set]`, whose base can be a row or `NULL::table`. `JOIN LATERAL function(...)`, inner or left, works for every set-returning function.
-- **Not yet:** jsonpath (`@?`, `@@`, `jsonb_path_*`), the SQL/JSON constructors and query functions (`JSON_OBJECT`, `JSON_VALUE`, `JSON_TABLE`, ...), GIN indexes (so `@>` and `?` scan the table), nested arrays (`int[][]`), and to_tsvector.
+- **jsonpath:** the type, `@?`, `@@` and the `jsonb_path_*` functions.
+- **Not yet:** the SQL/JSON constructors and query functions (`JSON_OBJECT`, `JSON_VALUE`, `JSON_TABLE`, ...), GIN indexes (so `@>` and `?` scan the table), nested arrays (`int[][]`), and to_tsvector.
 
 ## bytea
 
@@ -343,7 +344,7 @@ Different from PostgreSQL:
 - **Plans:** no Merge Append, no index nested loop into a partitioned table (a hash join takes its place), no partitionwise joins or aggregates, no pruning while a nested loop runs, and no exclusion by CHECK constraints.
 - **Foreign keys to a partitioned table** show in pg_constraint once; PostgreSQL has further rows for each partition (`..._fkey_1`), and names those in some errors.
 
-Not yet: typed tables (`OF type`), casts from a child's row type to its parent's, `REINDEX`, collations in partition keys other than the default (they are accepted; text is compared by bytes).
+Not yet: typed tables (`OF type`), casts from a child's row type to its parent's, collations in partition keys other than the default (they are accepted; text is compared by bytes).
 
 ## CREATE TABLE ... LIKE
 
@@ -634,7 +635,7 @@ months, days and microseconds. Binary wire format matches, so drivers can use it
 - **Input and output:** ISO, `MDY`, month names, AM/PM, BC, `infinity`, `epoch`,
   `allballs`, time zone names and offsets, and intervals in PostgreSQL syntax,
   ISO 8601 (`P1Y2M`), `@ … ago` and SQL qualifiers (`interval '1 day 02:03' hour to minute`).
-  Output follows `DateStyle = ISO` and `IntervalStyle = postgres`.
+  Input and output follow `DateStyle` and `IntervalStyle`.
 - **Time zones:** read from the system tzdata (TZif files plus POSIX rules for
   dates past the table), so DST gaps and overlaps resolve as in PostgreSQL.
   `SET TimeZone`, `SET TIME ZONE 2` and the client's `TimeZone` startup
@@ -651,8 +652,8 @@ months, days and microseconds. Binary wire format matches, so drivers can use it
 - Datetime columns can be keys, secondary indexes, sorted, grouped, aggregated
   (`min`, `max`, `sum` and `avg` of interval), and survive crash recovery.
 
-Not yet: `timetz` (so `current_time` returns `time`), DateStyle other than ISO,
-and IntervalStyle other than postgres.
+Not yet: fields and precision in the interval type of a column
+(`interval day to second(2)`); in a literal they work.
 
 ## System catalogs
 
@@ -839,10 +840,10 @@ The server's allocator does the counting (`memory.rs`, over [mimalloc](https://g
 
 - **Storage:** see the OrioleDB gaps above. Data files use rustyelephant's own format, not PostgreSQL's heap.
 - **Planner:** there are no parallel plans, and grouping sets do not use the order of an index. `min()` and `max()` of partitioned tables, or in correlated subqueries, read all rows. The inner side of a merge join is read to its end. A subquery with its own ORDER BY, LIMIT or GROUP BY is planned on its own. EXPLAIN ANALYZE counts the memory and disk space of sorts and hash tables as PostgreSQL does, but the figures can differ, most of all for hash aggregates on disk, which work in another way here. Sort details are missing for the second and later sorts of window functions. PostgreSQL's catalog relations have no statistics or indexes here. The size of an index is computed, not measured; the estimates do not know stable functions such as `now()`, extended statistics or the COST and ROWS of user functions. EXPLAIN ANALYZE does not run INSERT, UPDATE or DELETE.
-- **Indexes:** btree only. Not yet: INCLUDE, concurrent builds, REINDEX.
+- **Indexes:** btree only. Not yet: INCLUDE. `REINDEX` works; its CONCURRENTLY is accepted, but writers wait.
 - **Isolation:** SERIALIZABLE behaves like REPEATABLE READ (no SSI).
 - **Not implemented yet:**
-  - types: range types, timetz, multidimensional arrays and array slices, uuid, jsonpath
+  - types: range types, multidimensional arrays and array slices, uuid
   - DEFERRABLE UNIQUE and PRIMARY KEY constraints, EXCLUDE constraints, temporal (PERIOD) foreign keys
   - `UNLOGGED` tables (the word is accepted, the table is an ordinary one)
   - `WHERE CURRENT OF`, COPY of INSERT, UPDATE, DELETE or MERGE with RETURNING, system columns other than `tableoid`, COPY's BINARY and JSON formats; SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference, except those that change data, which run once)

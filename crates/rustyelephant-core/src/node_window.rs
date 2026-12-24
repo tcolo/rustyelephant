@@ -633,7 +633,7 @@ pub fn in_range(val: &Datum, base: &Datum, offset: &Datum, sub: bool, less: bool
         let zero = Interval { months: 0, days: 0, micros: 0 };
         let neg = compare_datums(offset, &Datum::Interval(zero)) == Ordering::Less;
         let noend = o.months == i32::MAX && o.days == i32::MAX && o.micros == i64::MAX;
-        let signed = if sub { interval_neg(o) } else { *o };
+        let signed = if sub { interval_neg(o)? } else { *o };
         match (val, base) {
             (Datum::Time(v), Datum::Time(b)) => {
                 if o.micros < 0 {

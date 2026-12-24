@@ -121,6 +121,7 @@ pub enum Statement {
     /// CHECKPOINT
     Checkpoint,
     /// VACUUM and ANALYZE: (table, columns, location)
+    Reindex(ReindexStmt),
     Vacuum { vacuum: bool, analyze: bool, rels: Vec<(String, Vec<String>, Loc)>, only: Vec<String> },
     /// EXPLAIN [(options)] statement
     Explain { options: Vec<ExplainOption>, stmt: Box<Statement> },
@@ -1767,4 +1768,23 @@ impl Expr {
             _ => None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ReindexKind {
+    Index,
+    Table,
+    Schema,
+    System,
+    Database,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReindexStmt {
+    pub kind: ReindexKind,
+    /// DATABASE and SYSTEM may have none
+    pub name: Option<String>,
+    pub verbose: bool,
+    pub concurrently: bool,
+    pub tablespace: Option<String>,
 }

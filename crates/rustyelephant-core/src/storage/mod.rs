@@ -1626,6 +1626,13 @@ impl Storage {
     /// statement mark, calls [`Storage::wait`] and retries.
     pub fn write(&self, txn: &Txn, tree: TreeId, key: Key, mode: WriteMode, row: Option<Row>) -> PgResult<Write> {
         crate::interrupt::check_for_interrupts()?;
+        let mut row = row;
+        if tree == CATALOG_TREE
+            && let Some(crate::types::Datum::Text(def)) = row.as_mut().and_then(|r| r.get_mut(2))
+            && let Some(settled) = crate::literals::settle(def)?
+        {
+            *def = settled;
+        }
         let moved = mode == WriteMode::Move;
         let mode = if moved { WriteMode::Delete } else { mode };
         let mut g = self.lock();

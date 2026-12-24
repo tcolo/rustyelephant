@@ -1197,7 +1197,7 @@ impl Transformer<'_> {
                         let s = d.to_text().unwrap_or_default();
                         // bpcharin() with typmod -1 keeps the string as it is
                         let ty = if matches!(ty, DataType::Char(_)) { DataType::Text } else { ty };
-                        self.ps.input_literal(&s, &ty)?
+                        crate::literals::read(&s, &ty, || self.ps.input_literal(&s, &ty))?
                     }
                 };
                 return Ok(Node::Const { ty: target, typmod: inmod, value: v });

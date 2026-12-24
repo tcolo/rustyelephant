@@ -13,6 +13,10 @@
 //! PostgreSQL built --with-system-tzdata, including the POSIX rule in the
 //! TZif footer for times past the last listed transition.
 
+use crate::adt::datetime::{
+    DateOrder, DateStyle, Decoded, DtErr, IntervalStyle, PgTm, Special, decode_datetime, decode_interval, decode_iso8601_interval, encode_date_only, encode_datetime, encode_interval, encode_time_only,
+    parse_datetime, parse_error,
+};
 use crate::error::{PgError, PgResult, code};
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -39,6 +43,24 @@ pub struct Interval {
 }
 
 impl Interval {
+    pub const NOEND: Interval = Interval { months: i32::MAX, days: i32::MAX, micros: i64::MAX };
+    pub const NOBEGIN: Interval = Interval { months: i32::MIN, days: i32::MIN, micros: i64::MIN };
+
+    /// The days and the time get the same sign
+    fn level_days(&mut self) {
+        if self.days > 0 && self.micros < 0 {
+            self.micros += USECS_PER_DAY;
+            self.days -= 1;
+        } else if self.days < 0 && self.micros > 0 {
+            self.micros -= USECS_PER_DAY;
+            self.days += 1;
+        }
+    }
+
+    pub fn is_finite(&self) -> bool {
+        *self != Self::NOEND && *self != Self::NOBEGIN
+    }
+
     /// interval_cmp_value(): months count as 30 days, days as 24 hours
     pub fn span(&self) -> i128 {
         self.months as i128 * 30 * USECS_PER_DAY as i128 + self.days as i128 * USECS_PER_DAY as i128 + self.micros as i128
@@ -46,10 +68,6 @@ impl Interval {
     pub fn cmp_span(&self, o: &Interval) -> Ordering {
         self.span().cmp(&o.span())
     }
-}
-
-fn bad_input(ty: &str, s: &str) -> PgError {
-    PgError::new(code::INVALID_TEXT_REPRESENTATION, format!("invalid input syntax for type {ty}: \"{s}\""))
 }
 
 fn out_of_range(what: &str) -> PgError {
@@ -231,6 +249,73 @@ impl Tz {
     }
 }
 
+impl Tz {
+    /// pg_get_timezone_offset(): the offset (seconds east) of a zone that
+    /// has only one
+    pub fn fixed_offset(&self) -> Option<i32> {
+        match self {
+            Tz::Fixed(o, _) => Some(*o),
+            Tz::Zone(_, z) => {
+                let mut all = z.types.iter().map(|t| t.0).chain(z.rule.iter().flat_map(|r| [Some(r.std_off), r.dst.as_ref().map(|d| d.0)].into_iter().flatten()));
+                let first = all.next()?;
+                all.all(|o| o == first).then_some(first)
+            }
+        }
+    }
+
+    /// TimeZoneAbbrevIsKnown(): does the zone use the abbreviation (in
+    /// lower case), and always with the same offset? The offset is in
+    /// seconds east.
+    pub fn abbrev_is_known(&self, abbrev: &str) -> Option<(bool, i32, bool)> {
+        let Tz::Zone(_, z) = self else { return None };
+        let mut found: Option<(bool, i32, bool)> = None;
+        let rule = z.rule.iter().filter(|_| z.types.is_empty()).flat_map(|r| {
+            let dst = r.dst.as_ref().map(|d| (d.0, true, &d.1));
+            [Some((r.std_off, false, &r.std_abbr)), dst].into_iter().flatten()
+        });
+        for (off, dst, name) in z.types.iter().map(|t| (t.0, t.1, &t.2)).chain(rule) {
+            if !name.eq_ignore_ascii_case(abbrev) {
+                continue;
+            }
+            match &mut found {
+                None => found = Some((true, off, dst)),
+                Some(f) if f.1 != off || f.2 != dst => f.0 = false,
+                _ => {}
+            }
+        }
+        found
+    }
+
+    /// pg_interpret_timezone_abbrev(): what the abbreviation meant last
+    /// before a time (in seconds since 1970), or first after it
+    pub fn interpret_abbrev(&self, abbrev: &str, t: i64) -> Option<i32> {
+        let Tz::Zone(_, z) = self else { return None };
+        let is = |name: &str| name.eq_ignore_ascii_case(abbrev);
+        let n = z.trans.partition_point(|&x| x <= t);
+        if n == z.trans.len()
+            && let Some(r) = &z.rule
+        {
+            if is(&r.std_abbr) {
+                return Some(r.std_off);
+            }
+            if let Some(d) = r.dst.as_ref().filter(|d| is(&d.1)) {
+                return Some(d.0);
+            }
+        }
+        let of = |i: &u8| z.types.get(*i as usize).filter(|t| is(&t.2)).map(|t| t.0);
+        if let Some(o) = z.idx[..n].iter().rev().find_map(of) {
+            return Some(o);
+        }
+        if let Some(first) = z.trans.first() {
+            let (o, name) = z.offset_at(first - 1);
+            if is(&name) {
+                return Some(o);
+            }
+        }
+        z.idx[n..].iter().find_map(of)
+    }
+}
+
 impl ZoneData {
     fn offset_at(&self, t: i64) -> (i32, String) {
         let n = self.trans.partition_point(|&x| x <= t);
@@ -306,10 +391,12 @@ fn parse_posix(s: &str) -> Option<PosixRule> {
             Some(n)
         } else {
             let start = *i;
-            while *i < b.len() && b[*i].is_ascii_alphabetic() {
+            // getzname()
+            while *i < b.len() && !b[*i].is_ascii_digit() && !matches!(b[*i], b',' | b'-' | b'+') {
                 *i += 1;
             }
-            if *i - start < 3 {
+            // (tzparse() takes short names, and an offset without a name)
+            if *i == start && (start > 0 || b.is_empty()) {
                 return None;
             }
             Some(s[start..*i].to_string())
@@ -342,6 +429,10 @@ fn parse_posix(s: &str) -> Option<PosixRule> {
             } else {
                 break;
             }
+        }
+        // getsecs(): up to a week less one hour
+        if parts[0] > 167 || parts[1] > 59 || parts[2] > 60 {
+            return None;
         }
         Some(sign * (parts[0] * 3600 + parts[1] * 60 + parts[2]))
     };
@@ -387,8 +478,8 @@ fn parse_posix(s: &str) -> Option<PosixRule> {
         };
         Some((d, t))
     };
-    let (sd, st) = date(&mut i)?;
-    let (ed, et) = date(&mut i)?;
+    // TZDEFRULESTRING: a daylight-saving zone without rules has these
+    let ((sd, st), (ed, et)) = if i == b.len() { ((RuleDate::M(3, 2, 0), 7200), (RuleDate::M(11, 1, 0), 7200)) } else { (date(&mut i)?, date(&mut i)?) };
     Some(PosixRule { std_off, std_abbr, dst: Some((dst_off, dst_abbr, sd, st, ed, et)) })
 }
 
@@ -482,57 +573,47 @@ fn canonical_zone(name: &str) -> Option<String> {
     load_zone(&path).map(|_| path)
 }
 
-/// Abbreviations accepted in timestamp input (subset of the Default set).
-fn abbrev(s: &str) -> Option<i32> {
-    Some(match s.to_ascii_lowercase().as_str() {
-        "utc" | "gmt" | "z" | "zulu" | "ut" => 0,
-        "est" => -5 * 3600,
-        "edt" => -4 * 3600,
-        "cst" => -6 * 3600,
-        "cdt" => -5 * 3600,
-        "mst" => -7 * 3600,
-        "mdt" => -6 * 3600,
-        "pst" => -8 * 3600,
-        "pdt" => -7 * 3600,
-        "akst" => -9 * 3600,
-        "akdt" => -8 * 3600,
-        "hst" => -10 * 3600,
-        "wet" => 0,
-        "west" | "bst" => 3600,
-        "cet" | "met" => 3600,
-        "cest" | "mest" => 7200,
-        "eet" => 7200,
-        "eest" => 3 * 3600,
-        "msk" => 3 * 3600,
-        "ist" => 2 * 3600,
-        "jst" | "kst" => 9 * 3600,
-        "aest" => 10 * 3600,
-        "aedt" => 11 * 3600,
-        "nzst" => 12 * 3600,
-        "nzdt" => 13 * 3600,
-        _ => return None,
-    })
+/// pg_tzset(): a zone's name, or a POSIX string
+pub fn tzset(name: &str) -> Option<Tz> {
+    if let Some(name) = canonical_zone(name) {
+        let z = load_zone(&name)?;
+        return Some(Tz::Zone(name, z));
+    }
+    let name = name.to_uppercase();
+    let r = parse_posix(&name)?;
+    Some(Tz::Zone(name, Arc::new(ZoneData { trans: vec![], idx: vec![], types: vec![], rule: Some(r) })))
+}
+
+/// pg_tzset_offset(): a zone with a fixed offset, in seconds east. Its name
+/// is a POSIX string, with the sign turned round.
+pub fn tzset_offset(off: i32) -> Tz {
+    let a = off.abs();
+    let mut n = format!("{:02}", a / 3600);
+    if a % 3600 != 0 {
+        n += &format!(":{:02}", a % 3600 / 60);
+        if a % 60 != 0 {
+            n += &format!(":{:02}", a % 60);
+        }
+    }
+    let name = if off < 0 { format!("<-{n}>+{n}") } else { format!("<+{n}>-{n}") };
+    tzset(&name).unwrap_or(Tz::Fixed(off, name))
 }
 
 /// Parse a zone given in data or AT TIME ZONE: zone name, abbreviation,
 /// ISO offset ("+05:30", "-8"), or POSIX string ("EST5EDT", "<+02>-2").
 pub fn parse_zone(s: &str, posix_numeric: bool) -> Option<Tz> {
+    use crate::adt::datetime::{decode_timezone_abbrev, ZoneAbbrev};
     let t = s.trim();
-    if let Some(o) = abbrev(t) {
-        return Some(Tz::Fixed(o, t.to_uppercase()));
+    match decode_timezone_abbrev(&t.to_ascii_lowercase()) {
+        Ok(Some(ZoneAbbrev::Fixed(o, _))) => return Some(Tz::Fixed(o, t.to_uppercase())),
+        Ok(Some(ZoneAbbrev::Dynamic(z))) => return Some(z),
+        _ => {}
     }
     if let Some(off) = parse_offset(t) {
         let off = if posix_numeric { -off } else { off };
         return Some(Tz::Fixed(off, t.to_string()));
     }
-    if let Some(name) = canonical_zone(t) {
-        let z = load_zone(&name)?;
-        return Some(Tz::Zone(name, z));
-    }
-    if let Some(r) = parse_posix(t) {
-        return Some(Tz::Zone(t.to_string(), Arc::new(ZoneData { trans: vec![], idx: vec![], types: vec![], rule: Some(r) })));
-    }
-    None
+    tzset(t)
 }
 
 /// "+05", "-0530", "+05:30", "+05:30:15", "5" -> seconds east
@@ -564,12 +645,33 @@ pub fn parse_offset(s: &str) -> Option<i32> {
     Some(sign * (h * 3600 + m * 60 + sec))
 }
 
-/// TimeZone setting value -> zone (numeric strings are POSIX: west-positive).
+/// check_timezone(): the value of the TimeZone setting. A number is hours
+/// east of UTC.
 pub fn zone_from_setting(s: &str) -> PgResult<Tz> {
+    let bad = || PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"TimeZone\": \"{s}\""));
     if s.eq_ignore_ascii_case("local") || s.eq_ignore_ascii_case("default") {
         return Ok(Tz::utc());
     }
-    parse_zone(s, true).ok_or_else(|| PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"TimeZone\": \"{s}\"")))
+    if s.len() >= 8 && s.is_char_boundary(8) && s[..8].eq_ignore_ascii_case("interval") {
+        // INTERVAL 'offset'
+        let v = s[8..].trim().strip_prefix('\'').and_then(|v| v.strip_suffix('\'')).ok_or_else(bad)?;
+        let v = interval_in(v)?;
+        if v.months != 0 {
+            return Err(bad().with_detail("Cannot specify months in time zone interval."));
+        }
+        if v.days != 0 {
+            return Err(bad().with_detail("Cannot specify days in time zone interval."));
+        }
+        return Ok(tzset_offset((v.micros / USECS_PER_SEC) as i32));
+    }
+    if let Ok(hours) = s.trim_start().parse::<f64>()
+        && hours.is_finite()
+        && hours.abs() < 168.0
+        && s.trim_start().starts_with(|c: char| c.is_ascii_digit() || "+-.".contains(c))
+    {
+        return Ok(tzset_offset((hours * 3600.0) as i32));
+    }
+    tzset(s).ok_or_else(bad)
 }
 
 // ----------------------------------------------------------------------
@@ -582,10 +684,19 @@ pub struct Ctx {
     /// transaction_timestamp(), as pg microseconds UTC
     pub txn_start: i64,
     pub stmt_start: i64,
+    pub date_style: DateStyle,
+    pub date_order: DateOrder,
+    pub interval_style: IntervalStyle,
+}
+
+impl Default for Ctx {
+    fn default() -> Ctx {
+        Ctx { tz: Tz::utc(), txn_start: now_usecs(), stmt_start: now_usecs(), date_style: Default::default(), date_order: Default::default(), interval_style: Default::default() }
+    }
 }
 
 thread_local! {
-    static CTX: RefCell<Ctx> = RefCell::new(Ctx { tz: Tz::utc(), txn_start: now_usecs(), stmt_start: now_usecs() });
+    static CTX: RefCell<Ctx> = RefCell::new(Ctx::default());
 }
 
 pub fn set_ctx(c: Ctx) {
@@ -633,58 +744,56 @@ pub fn local_to_tz(local: i64, tz: &Tz) -> i64 {
 }
 
 // ----------------------------------------------------------------------
-// Output (DateStyle ISO, IntervalStyle postgres)
+// Output and input: the functions of date.c and timestamp.c. The formats
+// are in adt/datetime.rs.
 // ----------------------------------------------------------------------
 
-fn fmt_year(y: i64) -> (String, bool) {
-    if y <= 0 { (format!("{:04}", 1 - y), true) } else { (format!("{:04}", y), false) }
+fn tm_of(t: i64) -> PgTm {
+    let tm = Tm::from_pg_usecs(t);
+    PgTm::new(tm.year as i32, tm.mon as i32, tm.mday as i32, t.rem_euclid(USECS_PER_DAY))
 }
 
-fn fmt_frac(usec: u32) -> String {
-    if usec == 0 {
-        return String::new();
-    }
-    let s = format!(".{:06}", usec);
-    s.trim_end_matches('0').to_string()
+fn infinite(late: bool) -> String {
+    if late { "infinity" } else { "-infinity" }.into()
 }
 
 pub fn date_out(d: i32) -> String {
+    let c = ctx();
+    date_out_as(d, c.date_style, c.date_order)
+}
+
+pub fn date_out_as(d: i32, style: DateStyle, order: DateOrder) -> String {
     match d {
-        DATE_NOBEGIN => "-infinity".into(),
-        DATE_NOEND => "infinity".into(),
+        DATE_NOBEGIN | DATE_NOEND => infinite(d == DATE_NOEND),
         _ => {
             let (y, m, dd) = civil_from_days(d as i64 + UNIX_TO_PG_DAYS);
-            let (ys, bc) = fmt_year(y);
-            format!("{ys}-{m:02}-{dd:02}{}", if bc { " BC" } else { "" })
+            encode_date_only(&PgTm::new(y as i32, m as i32, dd as i32, 0), style, order)
         }
     }
 }
 
 pub fn time_out(t: i64) -> String {
-    let h = t / USECS_PER_HOUR;
-    let m = t % USECS_PER_HOUR / USECS_PER_MINUTE;
-    let s = t % USECS_PER_MINUTE / USECS_PER_SEC;
-    format!("{h:02}:{m:02}:{s:02}{}", fmt_frac((t % USECS_PER_SEC) as u32))
+    encode_time_only(&PgTm::new(2000, 1, 1, t), None, DateStyle::Iso)
+}
+
+/// timetz_out(); `off` is in seconds east
+pub fn timetz_out(t: i64, off: i32) -> String {
+    timetz_out_as(t, off, ctx().date_style)
+}
+
+pub fn timetz_out_as(t: i64, off: i32, style: DateStyle) -> String {
+    encode_time_only(&PgTm::new(2000, 1, 1, t), Some(-off), style)
 }
 
 pub fn timestamp_out(t: i64) -> String {
+    let c = ctx();
+    timestamp_out_as(t, c.date_style, c.date_order)
+}
+
+pub fn timestamp_out_as(t: i64, style: DateStyle, order: DateOrder) -> String {
     match t {
-        TS_NOBEGIN => "-infinity".into(),
-        TS_NOEND => "infinity".into(),
-        _ => {
-            let tm = Tm::from_pg_usecs(t);
-            let (ys, bc) = fmt_year(tm.year);
-            format!(
-                "{ys}-{:02}-{:02} {:02}:{:02}:{:02}{}{}",
-                tm.mon,
-                tm.mday,
-                tm.hour,
-                tm.min,
-                tm.sec,
-                fmt_frac(tm.usec),
-                if bc { " BC" } else { "" }
-            )
-        }
+        TS_NOBEGIN | TS_NOEND => infinite(t == TS_NOEND),
+        _ => encode_datetime(&tm_of(t), None, style, order),
     }
 }
 
@@ -702,548 +811,173 @@ pub fn fmt_offset(off: i32) -> String {
 }
 
 pub fn timestamptz_out(t: i64) -> String {
+    let c = ctx();
+    timestamptz_out_as(t, c.date_style, c.date_order)
+}
+
+pub fn timestamptz_out_as(t: i64, style: DateStyle, order: DateOrder) -> String {
     match t {
-        TS_NOBEGIN => "-infinity".into(),
-        TS_NOEND => "infinity".into(),
+        TS_NOBEGIN | TS_NOEND => infinite(t == TS_NOEND),
         _ => {
-            let (local, off, _) = tz_to_local(t, &session_tz());
-            let s = timestamp_out(local);
-            match s.strip_suffix(" BC") {
-                Some(base) => format!("{base}{} BC", fmt_offset(off)),
-                None => format!("{s}{}", fmt_offset(off)),
-            }
+            let (local, off, abbrev) = tz_to_local(t, &session_tz());
+            encode_datetime(&tm_of(local), Some((-off, Some(&abbrev))), style, order)
         }
     }
 }
 
-/// EncodeInterval(), IntervalStyle = postgres
 pub fn interval_out(iv: &Interval) -> String {
-    let year = iv.months / 12;
-    let mon = iv.months % 12;
-    let mut out = String::new();
-    let mut is_zero = true;
-    let mut is_before = false;
-    let mut part = |v: i64, unit: &str, out: &mut String| {
-        if v == 0 {
-            return;
-        }
-        out.push_str(&format!(
-            "{}{}{} {}{}",
-            if !is_zero { " " } else { "" },
-            if is_before && v > 0 { "+" } else { "" },
-            v,
-            unit,
-            if v != 1 { "s" } else { "" }
-        ));
-        is_before = v < 0;
-        is_zero = false;
-    };
-    part(year as i64, "year", &mut out);
-    part(mon as i64, "mon", &mut out);
-    part(iv.days as i64, "day", &mut out);
-    let t = iv.micros;
-    let hour = t / USECS_PER_HOUR;
-    let min = t % USECS_PER_HOUR / USECS_PER_MINUTE;
-    let sec = t % USECS_PER_MINUTE / USECS_PER_SEC;
-    let fsec = t % USECS_PER_SEC;
-    if is_zero || t != 0 {
-        let minus = t < 0;
-        out.push_str(&format!(
-            "{}{}{:02}:{:02}:{:02}{}",
-            if is_zero { "" } else { " " },
-            if minus { "-" } else if is_before { "+" } else { "" },
-            hour.abs(),
-            min.abs(),
-            sec.abs(),
-            fmt_frac(fsec.unsigned_abs() as u32)
-        ));
+    if !iv.is_finite() {
+        return infinite(*iv == Interval::NOEND);
     }
-    out
+    encode_interval(iv.months, iv.days, iv.micros, ctx().interval_style)
 }
 
-// ----------------------------------------------------------------------
-// Input (a practical subset of DecodeDateTime / DecodeInterval)
-// ----------------------------------------------------------------------
-
-const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
-const MONTH_NAMES: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-const DAY_NAMES: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-
-fn month_from_name(s: &str) -> Option<u32> {
-    let l = s.to_ascii_lowercase();
-    if l.len() < 3 {
-        return None;
-    }
-    MONTHS.iter().position(|m| l.starts_with(m) && MONTH_NAMES.iter().any(|full| full.to_ascii_lowercase().starts_with(&l))).map(|p| p as u32 + 1)
-}
-
-fn is_weekday(s: &str) -> bool {
-    let l = s.to_ascii_lowercase();
-    l.len() >= 3 && DAY_NAMES.iter().any(|d| d.to_ascii_lowercase().starts_with(&l))
-}
-
-/// Parsed date/time input.
-#[derive(Debug, Default)]
-struct Parsed {
-    date: Option<(i64, u32, u32)>,
-    time: Option<(u32, u32, u32, u32)>,
-    zone: Option<Tz>,
-    special: Option<&'static str>,
-    bc: bool,
-}
-
-fn parse_time_part(s: &str) -> Option<(u32, u32, u32, u32)> {
-    let p: Vec<&str> = s.split(':').collect();
-    if p.len() < 2 || p.len() > 3 {
-        return None;
-    }
-    let h: u32 = p[0].parse().ok()?;
-    let m: u32 = p[1].parse().ok()?;
-    let (sec, usec) = if p.len() == 3 {
-        let (si, sf) = p[2].split_once('.').unwrap_or((p[2], ""));
-        let sec: u32 = si.parse().ok()?;
-        let frac = if sf.is_empty() {
-            0
-        } else {
-            if !sf.chars().all(|c| c.is_ascii_digit()) {
-                return None;
-            }
-            // round to microseconds
-            let digits: String = sf.chars().chain("0000000".chars()).take(7).collect();
-            let v: u64 = digits.parse().ok()?;
-            ((v + 5) / 10) as u32
-        };
-        (sec, frac)
-    } else {
-        (0, 0)
-    };
-    if m > 59 || sec > 60 || h > 24 || (h == 24 && (m > 0 || sec > 0 || usec > 0)) {
-        return None;
-    }
-    Some((h, m, sec, usec))
-}
-
-/// Parse, distinguishing malformed input (Err(false)) from well-formed
-/// input with field values out of range (Err(true)).
-fn parse_checked(input: &str, want_zone: bool) -> Result<Parsed, bool> {
-    match parse_datetime(input, want_zone) {
-        Some(p) => Ok(p),
-        None => Err(parse_datetime_unchecked(input, want_zone)),
-    }
-}
-
-fn parse_datetime_unchecked(input: &str, want_zone: bool) -> bool {
-    RANGE_CHECK.with(|c| c.set(false));
-    let ok = parse_datetime(input, want_zone).is_some();
-    RANGE_CHECK.with(|c| c.set(true));
-    ok
-}
-
-thread_local! {
-    static RANGE_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
-}
-
-fn field_range(s: &str) -> PgError {
-    PgError::new("22008", format!("date/time field value out of range: \"{s}\""))
-}
-
-fn parse_datetime(input: &str, want_zone: bool) -> Option<Parsed> {
-    let s = input.trim();
-    let mut p = Parsed::default();
-    let lower = s.to_ascii_lowercase();
-    p.special = match lower.as_str() {
-        "now" => Some("now"),
-        "today" => Some("today"),
-        "tomorrow" => Some("tomorrow"),
-        "yesterday" => Some("yesterday"),
-        "epoch" => Some("epoch"),
-        "infinity" | "+infinity" => Some("infinity"),
-        "-infinity" => Some("-infinity"),
-        "allballs" => Some("allballs"),
-        _ => None,
-    };
-    if p.special.is_some() {
-        return Some(p);
-    }
-    // split ISO 'T' between date and time, then tokenize
-    let mut fields: Vec<String> = Vec::new();
-    for w in s.split_whitespace() {
-        let w = w.trim_end_matches(',');
-        if let Some((d, t)) = w.split_once(['T', 't']) {
-            if d.len() >= 8 && d.chars().next().is_some_and(|c| c.is_ascii_digit()) && t.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                fields.push(d.to_string());
-                fields.push(t.to_string());
-                continue;
-            }
-        }
-        fields.push(w.to_string());
-    }
-    let mut i = 0;
-    let mut pending_month: Option<u32> = None;
-    let mut nums: Vec<i64> = Vec::new();
-    while i < fields.len() {
-        let f = fields[i].clone();
-        let fl = f.to_ascii_lowercase();
-        i += 1;
-        if fl == "bc" {
-            p.bc = true;
-            continue;
-        }
-        if fl == "ad" || fl == "at" || is_weekday(&f) {
-            continue;
-        }
-        if fl == "am" || fl == "pm" || fl == "a.m." || fl == "p.m." {
-            let (h, m, sec, us) = p.time?;
-            if h == 0 || h > 12 {
-                return None;
-            }
-            let h = if fl.starts_with('p') { if h == 12 { 12 } else { h + 12 } } else if h == 12 { 0 } else { h };
-            p.time = Some((h, m, sec, us));
-            continue;
-        }
-        // date forms
-        if p.date.is_none() {
-            if let Some(d) = parse_date_token(&f) {
-                p.date = Some(d);
-                continue;
-            }
-            if let Some(m) = month_from_name(&f) {
-                pending_month = Some(m);
-                continue;
-            }
-        }
-        // time with optional attached zone: 10:00:00+02, 10:00Z
-        if f.contains(':') && f.chars().next().is_some_and(|c| c.is_ascii_digit()) && p.time.is_none() {
-            let cut = f.find(['+', '-', 'z', 'Z']).unwrap_or(f.len());
-            p.time = Some(parse_time_part(&f[..cut])?);
-            if cut < f.len() {
-                p.zone = Some(parse_zone(&f[cut..], false)?);
-            }
-            continue;
-        }
-        if f.chars().all(|c| c.is_ascii_digit()) && (pending_month.is_some() || !nums.is_empty() || f.len() <= 4) && p.date.is_none() {
-            nums.push(f.parse().ok()?);
-            if let Some(m) = pending_month {
-                if nums.len() == 2 {
-                    // Mon DD YYYY / DD Mon YYYY
-                    let (a, b) = (nums[0], nums[1]);
-                    let (d, y) = if a > 31 { (b, a) } else { (a, b) };
-                    p.date = Some((y, m, d as u32));
-                    pending_month = None;
-                    nums.clear();
-                }
-            }
-            continue;
-        }
-        // zone
-        if want_zone || p.zone.is_none() {
-            if let Some(z) = parse_zone(&f, false) {
-                p.zone = Some(z);
-                continue;
-            }
-        }
-        return None;
-    }
-    if pending_month.is_some() || !nums.is_empty() {
-        return None;
-    }
-    if let Some((y, m, d)) = p.date {
-        if p.bc {
-            if y <= 0 {
-                return None;
-            }
-            p.date = Some((1 - y, m, d));
-        }
-        let (y2, _, _) = p.date.unwrap();
-        let range_ok = (1..=12).contains(&m) && d >= 1 && d <= days_in_month(y2, m.clamp(1, 12));
-        if !range_ok && RANGE_CHECK.with(|c| c.get()) {
-            return None;
-        }
-    }
-    Some(p)
-}
-
-/// YYYY-MM-DD, YYYY/MM/DD, MM/DD/YYYY (MDY), DD.MM.YYYY, YYYYMMDD, YYYY-Mon-DD
-fn parse_date_token(f: &str) -> Option<(i64, u32, u32)> {
-    if f.len() == 8 && f.chars().all(|c| c.is_ascii_digit()) {
-        return Some((f[..4].parse().ok()?, f[4..6].parse().ok()?, f[6..].parse().ok()?));
-    }
-    let sep = f.chars().find(|c| matches!(c, '-' | '/' | '.'))?;
-    let parts: Vec<&str> = f.split(sep).collect();
-    if parts.len() != 3 || parts.iter().any(|x| x.is_empty()) {
-        return None;
-    }
-    let num = |x: &str| x.parse::<i64>().ok();
-    if let Some(m) = month_from_name(parts[1]) {
-        let (a, c) = (num(parts[0])?, num(parts[2])?);
-        return Some(if parts[0].len() >= 3 { (a, m, c as u32) } else { (c, m, a as u32) });
-    }
-    let (a, b, c) = (num(parts[0])?, num(parts[1])?, num(parts[2])?);
-    if parts[0].len() >= 3 {
-        Some((a, b as u32, c as u32))
-    } else if sep == '.' {
-        Some((c, b as u32, a as u32)) // DMY with dots
-    } else {
-        Some((c, a as u32, b as u32)) // MDY
-    }
-}
-
-fn special_ts(sp: &str, tz: &Tz) -> i64 {
-    let now = ctx().txn_start;
-    let today = |plus: i64| {
-        let (local, _, _) = tz_to_local(now, tz);
-        let day = local.div_euclid(USECS_PER_DAY) + plus;
-        local_to_tz(day * USECS_PER_DAY, tz)
-    };
-    match sp {
-        "now" => now,
-        "today" => today(0),
-        "tomorrow" => today(1),
-        "yesterday" => today(-1),
-        "epoch" => -UNIX_TO_PG_USECS,
-        "infinity" => TS_NOEND,
-        _ => TS_NOBEGIN,
-    }
-}
+/// MAXDATELEN + 1, the buffer for the fields of dates and times
+const DATE_BUFFER: usize = 129;
+const TIMESTAMP_BUFFER: usize = 153;
 
 pub fn timestamptz_in(s: &str) -> PgResult<i64> {
-    let p = parse_checked(s, true).map_err(|range| if range { field_range(s) } else { bad_input("timestamp with time zone", s) })?;
-    let tz = session_tz();
-    if let Some(sp) = p.special {
-        if sp == "allballs" {
-            return Err(bad_input("timestamp with time zone", s));
+    let bad = |e| parse_error(e, s, "timestamp with time zone");
+    let d = parse_datetime(s, TIMESTAMP_BUFFER).and_then(|f| decode_datetime(&f, false)).map_err(bad)?;
+    timestamp_of(&d, d.tz).ok_or_else(|| PgError::new(code::DATETIME_VALUE_OUT_OF_RANGE, format!("timestamp out of range: \"{s}\"")))
+}
+
+/// tm2timestamp(), and the special values
+fn timestamp_of(d: &Decoded, tz: i32) -> Option<i64> {
+    match d.special {
+        Special::Epoch => Some(-UNIX_TO_PG_USECS),
+        Special::Late => Some(TS_NOEND),
+        Special::Early => Some(TS_NOBEGIN),
+        Special::None => {
+            if !d.tm.valid_julian() {
+                return None;
+            }
+            let t = d.tm.pg_days().checked_mul(USECS_PER_DAY)?.checked_add(d.tm.time())?;
+            t.checked_add(tz as i64 * USECS_PER_SEC).filter(|t| ts_in_range(*t))
         }
-        return Ok(special_ts(sp, &tz));
     }
-    let (y, m, d) = p.date.ok_or_else(|| bad_input("timestamp with time zone", s))?;
-    let (h, mi, sec, us) = p.time.unwrap_or((0, 0, 0, 0));
-    let tm = Tm { year: y, mon: m, mday: d, hour: h, min: mi, sec, usec: us };
-    let local = tm.to_pg_usecs().ok_or_else(|| out_of_range("timestamp"))?;
-    let t = match &p.zone {
-        Some(z) => local_to_tz(local, z),
-        None => local_to_tz(local, &tz),
-    };
-    if !ts_in_range(t) {
-        return Err(PgError::new("22008", format!("timestamp out of range: \"{s}\"")));
-    }
-    Ok(t)
 }
 
 pub fn timestamp_in(s: &str) -> PgResult<i64> {
-    let p = parse_checked(s, false).map_err(|range| if range { field_range(s) } else { bad_input("timestamp", s) })?;
-    if let Some(sp) = p.special {
-        if sp == "allballs" {
-            return Err(bad_input("timestamp", s));
-        }
-        let tz = session_tz();
-        let t = special_ts(sp, &tz);
-        return Ok(if matches!(sp, "infinity" | "-infinity" | "epoch") { t } else { tz_to_local(t, &tz).0 });
-    }
-    let (y, m, d) = p.date.ok_or_else(|| bad_input("timestamp", s))?;
-    let (h, mi, sec, us) = p.time.unwrap_or((0, 0, 0, 0));
-    // a zone in timestamp-without-zone input is ignored, as in PostgreSQL
-    let t = Tm { year: y, mon: m, mday: d, hour: h, min: mi, sec, usec: us }.to_pg_usecs().ok_or_else(|| out_of_range("timestamp"))?;
-    if !ts_in_range(t) {
-        return Err(PgError::new("22008", format!("timestamp out of range: \"{s}\"")));
-    }
-    Ok(t)
+    let bad = |e| parse_error(e, s, "timestamp");
+    let d = parse_datetime(s, TIMESTAMP_BUFFER).and_then(|f| decode_datetime(&f, false)).map_err(bad)?;
+    timestamp_of(&d, 0).ok_or_else(|| PgError::new(code::DATETIME_VALUE_OUT_OF_RANGE, format!("timestamp out of range: \"{s}\"")))
 }
 
 pub fn date_in(s: &str) -> PgResult<i32> {
-    let p = parse_checked(s, false).map_err(|range| if range { field_range(s) } else { bad_input("date", s) })?;
-    if let Some(sp) = p.special {
-        return match sp {
-            "infinity" => Ok(DATE_NOEND),
-            "-infinity" => Ok(DATE_NOBEGIN),
-            "epoch" => Ok(-(UNIX_TO_PG_DAYS as i32)),
-            "now" | "today" | "tomorrow" | "yesterday" => {
-                let tz = session_tz();
-                Ok(tz_to_local(special_ts(sp, &tz), &tz).0.div_euclid(USECS_PER_DAY) as i32)
-            }
-            _ => Err(bad_input("date", s)),
-        };
+    let bad = |e| parse_error(e, s, "date");
+    let d = parse_datetime(s, DATE_BUFFER).and_then(|f| decode_datetime(&f, false)).map_err(bad)?;
+    match d.special {
+        Special::Epoch => return Ok(-(UNIX_TO_PG_DAYS as i32)),
+        Special::Late => return Ok(DATE_NOEND),
+        Special::Early => return Ok(DATE_NOBEGIN),
+        Special::None => {}
     }
-    if p.time.is_some_and(|t| t != (0, 0, 0, 0)) && p.date.is_none() {
-        return Err(bad_input("date", s));
+    let days = d.tm.pg_days();
+    // IS_VALID_DATE()
+    if !d.tm.valid_julian() || !(-2_451_545..2_145_031_949).contains(&days) {
+        return Err(PgError::new(code::DATETIME_VALUE_OUT_OF_RANGE, format!("date out of range: \"{s}\"")));
     }
-    let (y, m, d) = p.date.ok_or_else(|| bad_input("date", s))?;
-    let days = days_from_civil(y, m, d) - UNIX_TO_PG_DAYS;
-    i32::try_from(days).map_err(|_| PgError::new("22008", format!("date out of range: \"{s}\"")))
+    Ok(days as i32)
 }
 
 pub fn time_in(s: &str) -> PgResult<i64> {
-    let t = s.trim();
-    if t.eq_ignore_ascii_case("allballs") {
-        return Ok(0);
-    }
-    if t.eq_ignore_ascii_case("now") {
-        let tz = session_tz();
-        return Ok(tz_to_local(ctx().txn_start, &tz).0.rem_euclid(USECS_PER_DAY));
-    }
-    let p = parse_datetime(t, false).ok_or_else(|| bad_input("time without time zone", s))?;
-    let (h, m, sec, us) = p.time.ok_or_else(|| bad_input("time without time zone", s))?;
-    let v = h as i64 * USECS_PER_HOUR + m as i64 * USECS_PER_MINUTE + sec as i64 * USECS_PER_SEC + us as i64;
-    if v > USECS_PER_DAY {
-        return Err(PgError::new("22008", format!("date/time field value out of range: \"{s}\"")));
-    }
-    Ok(v)
+    let bad = |e| parse_error(e, s, "time");
+    Ok(parse_datetime(s, DATE_BUFFER).and_then(|f| decode_datetime(&f, true)).map_err(bad)?.tm.time())
 }
 
-/// DecodeInterval / DecodeISO8601Interval (postgres, SQL and ISO 8601 forms)
+/// timetz_in(): the time and its offset, in seconds east
+pub fn timetz_in(s: &str) -> PgResult<(i64, i32)> {
+    let bad = |e| parse_error(e, s, "time with time zone");
+    let d = parse_datetime(s, DATE_BUFFER).and_then(|f| decode_datetime(&f, true)).map_err(bad)?;
+    Ok((d.tm.time(), -d.tz))
+}
+
+/// time_timetz(): with the session's offset of today
+pub fn time_timetz(t: i64) -> (i64, i32) {
+    let tz = session_tz();
+    let today = tz_to_local(ctx().txn_start, &tz).0.div_euclid(USECS_PER_DAY) * USECS_PER_DAY;
+    (t, ((today + t - local_to_tz(today + t, &tz)) / USECS_PER_SEC) as i32)
+}
+
+/// timetz_cmp_internal(): by the time in UTC, then by the zone
+pub fn timetz_cmp(a: (i64, i32), b: (i64, i32)) -> Ordering {
+    let utc = |x: (i64, i32)| x.0 - x.1 as i64 * USECS_PER_SEC;
+    utc(a).cmp(&utc(b)).then(b.1.cmp(&a.1))
+}
+
 pub fn interval_in(s: &str) -> PgResult<Interval> {
-    let bad = || bad_input("interval", s);
-    let t = s.trim();
-    if t.starts_with(['P', 'p']) && t.len() > 1 {
-        return iso_interval(&t[1..]).ok_or_else(bad);
-    }
-    let t = t.strip_prefix('@').unwrap_or(t).trim();
-    let mut months: f64 = 0.0;
-    let mut days: f64 = 0.0;
-    let mut micros: f64 = 0.0;
-    let mut ago = false;
-    let toks: Vec<&str> = t.split_whitespace().collect();
-    if toks.is_empty() {
-        return Err(bad());
-    }
-    let mut i = 0;
-    let mut any = false;
-    while i < toks.len() {
-        let tk = toks[i];
-        i += 1;
-        if tk.eq_ignore_ascii_case("ago") {
-            ago = true;
-            continue;
-        }
-        // hh:mm[:ss[.f]] with optional sign
-        if tk.contains(':') {
-            let (sign, body) = match tk.as_bytes()[0] {
-                b'-' => (-1.0, &tk[1..]),
-                b'+' => (1.0, &tk[1..]),
-                _ => (1.0, tk),
-            };
-            let p: Vec<&str> = body.split(':').collect();
-            if p.len() < 2 || p.len() > 3 {
-                return Err(bad());
-            }
-            let h: f64 = p[0].parse().map_err(|_| bad())?;
-            let m: f64 = p[1].parse().map_err(|_| bad())?;
-            let sec: f64 = if p.len() == 3 { p[2].parse().map_err(|_| bad())? } else { 0.0 };
-            if m >= 60.0 || sec >= 60.0 {
-                return Err(PgError::new("22015", format!("interval field value out of range: \"{s}\"")));
-            }
-            micros += sign * (h * USECS_PER_HOUR as f64 + m * USECS_PER_MINUTE as f64 + sec * USECS_PER_SEC as f64);
-            any = true;
-            continue;
-        }
-        // number [unit] (unit may be attached: "1day", "3h")
-        let split = tk.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(tk.len());
-        let (num_s, mut unit) = (&tk[..split], tk[split..].to_string());
-        let v: f64 = num_s.parse().map_err(|_| bad())?;
-        if unit.is_empty() {
-            match toks.get(i) {
-                Some(u) if u.chars().all(|c| c.is_ascii_alphabetic()) && !u.eq_ignore_ascii_case("ago") => {
-                    unit = u.to_string();
-                    i += 1;
-                }
-                // a bare number means seconds
-                _ => unit = "second".into(),
-            }
-        }
-        let u = unit.to_ascii_lowercase();
-        let u = u.as_str();
-        match u {
-            "microsecond" | "microseconds" | "us" | "usec" | "usecs" | "useconds" => micros += v,
-            "millisecond" | "milliseconds" | "ms" | "msec" | "msecs" | "mseconds" => micros += v * 1000.0,
-            "second" | "seconds" | "s" | "sec" | "secs" => micros += v * USECS_PER_SEC as f64,
-            "minute" | "minutes" | "m" | "min" | "mins" => micros += v * USECS_PER_MINUTE as f64,
-            "hour" | "hours" | "h" | "hr" | "hrs" => micros += v * USECS_PER_HOUR as f64,
-            "day" | "days" | "d" => {
-                days += v.trunc();
-                micros += v.fract() * USECS_PER_DAY as f64;
-            }
-            "week" | "weeks" | "w" => {
-                let dd = v * 7.0;
-                days += dd.trunc();
-                micros += dd.fract() * USECS_PER_DAY as f64;
-            }
-            "month" | "months" | "mon" | "mons" => {
-                months += v.trunc();
-                let dd = v.fract() * 30.0;
-                days += dd.trunc();
-                micros += dd.fract() * USECS_PER_DAY as f64;
-            }
-            "year" | "years" | "y" | "yr" | "yrs" => months += (v * 12.0).trunc(),
-            "decade" | "decades" => months += (v * 120.0).trunc(),
-            "century" | "centuries" => months += (v * 1200.0).trunc(),
-            "millennium" | "millennia" | "millenniums" => months += (v * 12000.0).trunc(),
-            _ => return Err(bad()),
-        }
-        any = true;
-    }
-    if !any {
-        return Err(bad());
-    }
-    let mut iv = Interval { months: months as i32, days: days as i32, micros: micros.round() as i64 };
-    if ago {
-        iv = interval_neg(&iv);
-    }
-    Ok(iv)
+    interval_in_range(s, crate::adt::datetime::INTERVAL_FULL_RANGE)
 }
 
-fn iso_interval(s: &str) -> Option<Interval> {
-    let (date, time) = match s.split_once(['T', 't']) {
-        Some((d, t)) => (d, Some(t)),
-        None => (s, None),
+/// AdjustIntervalForTypmod()
+pub fn adjust_interval(mut v: Interval, range: u32, precision: Option<u32>) -> Interval {
+    use crate::adt::datetime::{INTERVAL_DAY, INTERVAL_HOUR, INTERVAL_MINUTE, INTERVAL_MONTH, INTERVAL_SECOND, INTERVAL_YEAR};
+    if !v.is_finite() {
+        return v;
+    }
+    let least = [INTERVAL_SECOND, INTERVAL_MINUTE, INTERVAL_HOUR, INTERVAL_DAY, INTERVAL_MONTH, INTERVAL_YEAR].into_iter().find(|f| range & f != 0);
+    match least {
+        Some(INTERVAL_YEAR) => v = Interval { months: v.months / 12 * 12, days: 0, micros: 0 },
+        Some(INTERVAL_MONTH) => (v.days, v.micros) = (0, 0),
+        Some(INTERVAL_DAY) => v.micros = 0,
+        Some(INTERVAL_HOUR) => v.micros = v.micros / USECS_PER_HOUR * USECS_PER_HOUR,
+        Some(INTERVAL_MINUTE) => v.micros = v.micros / USECS_PER_MINUTE * USECS_PER_MINUTE,
+        _ => {}
+    }
+    v.micros = crate::types::round_prec(v.micros, precision);
+    v
+}
+
+/// interval_in(); `range`: the fields of the typmod
+pub fn interval_in_range(s: &str, range: u32) -> PgResult<Interval> {
+    let r = parse_datetime(s, 256).and_then(|f| decode_interval(&f, range));
+    // a bad format can be one of ISO 8601
+    let r = match r {
+        Err(DtErr::BadFormat) => decode_iso8601_interval(s).map(|i| (i, Special::None)),
+        r => r,
     };
-    let mut iv = Interval::default();
-    let mut num = String::new();
-    for c in date.chars() {
-        if c.is_ascii_digit() || c == '.' || c == '-' {
-            num.push(c);
-            continue;
-        }
-        let v: f64 = num.parse().ok()?;
-        num.clear();
-        match c.to_ascii_uppercase() {
-            'Y' => iv.months += (v * 12.0) as i32,
-            'M' => iv.months += v as i32,
-            'W' => iv.days += (v * 7.0) as i32,
-            'D' => iv.days += v as i32,
-            _ => return None,
-        }
+    let (itm, special) = r.map_err(|e| parse_error(if e == DtErr::FieldOverflow { DtErr::IntervalOverflow } else { e }, s, "interval"))?;
+    match special {
+        Special::Late => return Ok(Interval::NOEND),
+        Special::Early => return Ok(Interval::NOBEGIN),
+        _ => {}
     }
-    if !num.is_empty() {
-        return None;
-    }
-    if let Some(t) = time {
-        for c in t.chars() {
-            if c.is_ascii_digit() || c == '.' || c == '-' {
-                num.push(c);
-                continue;
-            }
-            let v: f64 = num.parse().ok()?;
-            num.clear();
-            iv.micros += match c.to_ascii_uppercase() {
-                'H' => (v * USECS_PER_HOUR as f64) as i64,
-                'M' => (v * USECS_PER_MINUTE as f64) as i64,
-                'S' => (v * USECS_PER_SEC as f64).round() as i64,
-                _ => return None,
-            };
-        }
-    }
-    Some(iv)
+    // itmin2interval()
+    let months = i32::try_from(itm.year as i64 * 12 + itm.mon as i64).ok().map(|months| Interval { months, days: itm.mday, micros: itm.usec });
+    months.filter(|v| v.is_finite()).ok_or_else(|| out_of_range("interval"))
 }
 
 // ----------------------------------------------------------------------
 // Arithmetic (timestamp.c / date.c)
 // ----------------------------------------------------------------------
 
-pub fn interval_neg(a: &Interval) -> Interval {
-    Interval { months: -a.months, days: -a.days, micros: -a.micros }
+/// interval_um_internal()
+pub fn interval_neg(a: &Interval) -> PgResult<Interval> {
+    if !a.is_finite() {
+        return Ok(if *a == Interval::NOEND { Interval::NOBEGIN } else { Interval::NOEND });
+    }
+    let out = || out_of_range("interval");
+    finite(Interval { months: a.months.checked_neg().ok_or_else(out)?, days: a.days.checked_neg().ok_or_else(out)?, micros: a.micros.checked_neg().ok_or_else(out)? })
+}
+
+fn finite(v: Interval) -> PgResult<Interval> {
+    if v.is_finite() { Ok(v) } else { Err(out_of_range("interval")) }
+}
+
+/// interval_sign()
+fn interval_sign(a: &Interval) -> i32 {
+    a.span().signum() as i32
 }
 
 pub fn interval_add(a: &Interval, b: &Interval) -> PgResult<Interval> {
-    Ok(Interval {
+    match (a.is_finite(), b.is_finite()) {
+        (true, true) => {}
+        (false, false) if a != b => return Err(out_of_range("interval")),
+        (false, _) => return Ok(*a),
+        _ => return Ok(*b),
+    }
+    finite(Interval {
         months: a.months.checked_add(b.months).ok_or_else(|| out_of_range("interval"))?,
         days: a.days.checked_add(b.days).ok_or_else(|| out_of_range("interval"))?,
         micros: a.micros.checked_add(b.micros).ok_or_else(|| out_of_range("interval"))?,
@@ -1256,69 +990,76 @@ fn tsround(x: f64) -> f64 {
 
 /// interval_mul(): fractional months cascade to days, fractional days to time
 pub fn interval_mul(a: &Interval, f: f64) -> PgResult<Interval> {
-    if f.is_nan() {
+    if f.is_nan() || (!a.is_finite() && f == 0.0) || (f.is_infinite() && interval_sign(a) == 0) {
         return Err(out_of_range("interval"));
     }
-    let months = (a.months as f64 * f).trunc();
-    let days = (a.days as f64 * f).trunc();
-    let mut month_rem_days = (a.months as f64 * f - months) * 30.0;
-    month_rem_days = tsround(month_rem_days);
-    let mut sec_rem = (a.days as f64 * f - days + month_rem_days - month_rem_days.trunc()) * 86400.0;
-    sec_rem = tsround(sec_rem);
-    let mut days = days;
-    if sec_rem.abs() >= 86400.0 {
-        days += (sec_rem / 86400.0).trunc();
-        sec_rem -= (sec_rem / 86400.0).trunc() * 86400.0;
+    if !a.is_finite() {
+        return if f < 0.0 { interval_neg(a) } else { Ok(*a) };
     }
-    days += month_rem_days.trunc();
-    let micros = (a.micros as f64 * f + sec_rem * 1e6).round_ties_even();
-    if months.abs() > i32::MAX as f64 || days.abs() > i32::MAX as f64 || micros.abs() > 9.2e18 {
-        return Err(out_of_range("interval"));
+    if f.is_infinite() {
+        return Ok(if f * (interval_sign(a) as f64) < 0.0 { Interval::NOBEGIN } else { Interval::NOEND });
     }
-    Ok(Interval { months: months as i32, days: days as i32, micros: micros as i64 })
+    interval_cascade(a, |x| x * f)
+}
+
+/// The end of interval_mul() and interval_div(): fractions of months are
+/// days, and those of days time
+fn interval_cascade(a: &Interval, by: impl Fn(f64) -> f64) -> PgResult<Interval> {
+    let out = || out_of_range("interval");
+    let int32 = |x: f64| (x >= i32::MIN as f64 && x < -(i32::MIN as f64)).then_some(x as i32).ok_or_else(out);
+    let months = int32(by(a.months as f64))?;
+    let mut days = int32(by(a.days as f64))?;
+    let month_days = tsround((by(a.months as f64) - months as f64) * 30.0);
+    let mut secs = tsround((by(a.days as f64) - days as f64 + month_days - month_days.trunc()) * 86400.0);
+    if secs.abs() >= 86400.0 {
+        let more = (secs / 86400.0) as i32;
+        days = days.checked_add(more).ok_or_else(out)?;
+        secs -= more as f64 * 86400.0;
+    }
+    days = days.checked_add(month_days as i32).ok_or_else(out)?;
+    let micros = (by(a.micros as f64) + secs * 1e6).round_ties_even();
+    if !(micros >= i64::MIN as f64 && micros < -(i64::MIN as f64)) {
+        return Err(out());
+    }
+    finite(Interval { months, days, micros: micros as i64 })
 }
 
 pub fn interval_div(a: &Interval, f: f64) -> PgResult<Interval> {
     if f == 0.0 {
         return Err(PgError::new(code::DIVISION_BY_ZERO, "division by zero"));
     }
-    let months = (a.months as f64 / f).trunc();
-    let days = (a.days as f64 / f).trunc();
-    let mut month_rem_days = (a.months as f64 / f - months) * 30.0;
-    month_rem_days = tsround(month_rem_days);
-    let mut sec_rem = (a.days as f64 / f - days + month_rem_days - month_rem_days.trunc()) * 86400.0;
-    sec_rem = tsround(sec_rem);
-    let mut days = days;
-    if sec_rem.abs() >= 86400.0 {
-        days += (sec_rem / 86400.0).trunc();
-        sec_rem -= (sec_rem / 86400.0).trunc() * 86400.0;
+    if f.is_nan() || (!a.is_finite() && f.is_infinite()) {
+        return Err(out_of_range("interval"));
     }
-    days += month_rem_days.trunc();
-    let micros = (a.micros as f64 / f + sec_rem * 1e6).round_ties_even();
-    Ok(Interval { months: months as i32, days: days as i32, micros: micros as i64 })
+    if !a.is_finite() {
+        return if f < 0.0 { interval_neg(a) } else { Ok(*a) };
+    }
+    interval_cascade(a, |x| x / f)
 }
 
 /// interval_justify_hours()
-pub fn justify_hours(a: &Interval) -> Interval {
+/// interval_justify_hours()
+pub fn justify_hours(a: &Interval) -> PgResult<Interval> {
     let mut r = *a;
+    if !r.is_finite() {
+        return Ok(r);
+    }
     let whole = r.micros / USECS_PER_DAY;
     r.micros -= whole * USECS_PER_DAY;
-    r.days += whole as i32;
-    if r.days > 0 && r.micros < 0 {
-        r.micros += USECS_PER_DAY;
-        r.days -= 1;
-    } else if r.days < 0 && r.micros > 0 {
-        r.micros -= USECS_PER_DAY;
-        r.days += 1;
-    }
-    r
+    r.days = r.days.checked_add(whole as i32).ok_or_else(|| out_of_range("interval"))?;
+    r.level_days();
+    Ok(r)
 }
 
-pub fn justify_days(a: &Interval) -> Interval {
+/// interval_justify_days()
+pub fn justify_days(a: &Interval) -> PgResult<Interval> {
     let mut r = *a;
+    if !r.is_finite() {
+        return Ok(r);
+    }
     let whole = r.days / 30;
     r.days -= whole * 30;
-    r.months += whole;
+    r.months = r.months.checked_add(whole).ok_or_else(|| out_of_range("interval"))?;
     if r.months > 0 && r.days < 0 {
         r.days += 30;
         r.months -= 1;
@@ -1326,17 +1067,28 @@ pub fn justify_days(a: &Interval) -> Interval {
         r.days -= 30;
         r.months += 1;
     }
-    r
+    Ok(r)
 }
 
-pub fn justify_interval(a: &Interval) -> Interval {
+/// interval_justify_interval()
+pub fn justify_interval(a: &Interval) -> PgResult<Interval> {
     let mut r = *a;
+    if !r.is_finite() {
+        return Ok(r);
+    }
+    let out = || out_of_range("interval");
+    // pre-justify days if it might prevent overflow
+    if (r.days > 0 && r.micros > 0) || (r.days < 0 && r.micros < 0) {
+        let whole = r.days / 30;
+        r.days -= whole * 30;
+        r.months = r.months.checked_add(whole).ok_or_else(out)?;
+    }
     let whole_days = r.micros / USECS_PER_DAY;
     r.micros -= whole_days * USECS_PER_DAY;
     r.days += whole_days as i32;
     let whole_months = r.days / 30;
     r.days -= whole_months * 30;
-    r.months += whole_months;
+    r.months = r.months.checked_add(whole_months).ok_or_else(out)?;
     if r.months > 0 && (r.days < 0 || (r.days == 0 && r.micros < 0)) {
         r.days += 30;
         r.months -= 1;
@@ -1344,14 +1096,8 @@ pub fn justify_interval(a: &Interval) -> Interval {
         r.days -= 30;
         r.months += 1;
     }
-    if r.days > 0 && r.micros < 0 {
-        r.micros += USECS_PER_DAY;
-        r.days -= 1;
-    } else if r.days < 0 && r.micros > 0 {
-        r.micros -= USECS_PER_DAY;
-        r.days += 1;
-    }
-    r
+    r.level_days();
+    Ok(r)
 }
 
 /// Add months and days in local time (clamping the day to the month's end).
@@ -1364,13 +1110,24 @@ fn add_months_days(local: i64, months: i32, days: i32) -> PgResult<i64> {
         tm.mday = tm.mday.min(days_in_month(tm.year, tm.mon));
     }
     let t = tm.to_pg_usecs().ok_or_else(|| out_of_range("timestamp"))?;
-    t.checked_add(days as i64 * USECS_PER_DAY).ok_or_else(|| out_of_range("timestamp"))
+    (days as i64).checked_mul(USECS_PER_DAY).and_then(|d| t.checked_add(d)).ok_or_else(|| out_of_range("timestamp"))
+}
+
+/// A sum with an infinite timestamp or interval
+fn add_infinite(t: i64, iv: &Interval) -> Option<PgResult<i64>> {
+    if !iv.is_finite() {
+        let r = if *iv == Interval::NOEND { TS_NOEND } else { TS_NOBEGIN };
+        // the infinities cancel each other
+        let clash = (t == TS_NOBEGIN || t == TS_NOEND) && t != r;
+        return Some(if clash { Err(out_of_range("timestamp")) } else { Ok(r) });
+    }
+    (t == TS_NOBEGIN || t == TS_NOEND).then_some(Ok(t))
 }
 
 /// timestamp_pl_interval()
 pub fn timestamp_add(t: i64, iv: &Interval) -> PgResult<i64> {
-    if t == TS_NOBEGIN || t == TS_NOEND {
-        return Ok(t);
+    if let Some(r) = add_infinite(t, iv) {
+        return r;
     }
     let r = add_months_days(t, iv.months, iv.days)?.checked_add(iv.micros).ok_or_else(|| out_of_range("timestamp"))?;
     if !ts_in_range(r) {
@@ -1381,8 +1138,8 @@ pub fn timestamp_add(t: i64, iv: &Interval) -> PgResult<i64> {
 
 /// timestamptz_pl_interval(): months/days in local time of the session zone
 pub fn timestamptz_add(t: i64, iv: &Interval) -> PgResult<i64> {
-    if t == TS_NOBEGIN || t == TS_NOEND {
-        return Ok(t);
+    if let Some(r) = add_infinite(t, iv) {
+        return r;
     }
     let tz = session_tz();
     let mut r = t;
@@ -1397,17 +1154,29 @@ pub fn timestamptz_add(t: i64, iv: &Interval) -> PgResult<i64> {
     Ok(r)
 }
 
+/// A difference with infinite timestamps
+fn diff_infinite(a: i64, b: i64) -> Option<PgResult<Interval>> {
+    let infinite = |t: i64| t == TS_NOBEGIN || t == TS_NOEND;
+    if !infinite(a) && !infinite(b) {
+        return None;
+    }
+    Some(if a == b { Err(out_of_range("interval")) } else { Ok(if a == TS_NOEND || b == TS_NOBEGIN { Interval::NOEND } else { Interval::NOBEGIN }) })
+}
+
 /// timestamp_mi(): difference with whole days split out
 pub fn timestamp_diff(a: i64, b: i64) -> PgResult<Interval> {
-    if [a, b].iter().any(|x| *x == TS_NOBEGIN || *x == TS_NOEND) {
-        return Err(PgError::new("22008", "cannot subtract infinite timestamps"));
+    if let Some(r) = diff_infinite(a, b) {
+        return r;
     }
     let d = a.checked_sub(b).ok_or_else(|| out_of_range("interval"))?;
-    Ok(justify_hours(&Interval { months: 0, days: 0, micros: d }))
+    justify_hours(&Interval { months: 0, days: 0, micros: d })
 }
 
 /// age(): field-wise difference with borrowing (timestamp_age())
 pub fn age(a: i64, b: i64) -> PgResult<Interval> {
+    if let Some(r) = diff_infinite(a, b) {
+        return r;
+    }
     let (t1, t2) = (Tm::from_pg_usecs(a), Tm::from_pg_usecs(b));
     let mut usec = t1.usec as i64 - t2.usec as i64;
     let mut sec = t1.sec as i64 - t2.sec as i64;
@@ -1458,7 +1227,7 @@ pub fn age(a: i64, b: i64) -> PgResult<Interval> {
         micros: hour * USECS_PER_HOUR + min * USECS_PER_MINUTE + sec * USECS_PER_SEC + usec,
     };
     if neg {
-        iv = interval_neg(&iv);
+        iv = interval_neg(&iv)?;
     }
     Ok(iv)
 }
@@ -1469,31 +1238,7 @@ pub fn age(a: i64, b: i64) -> PgResult<Interval> {
 
 /// Normalize a field name (with aliases and plurals).
 pub fn field_name(s: &str) -> Option<&'static str> {
-    Some(match s.to_ascii_lowercase().trim() {
-        "microsecond" | "microseconds" | "us" | "usec" | "usecs" | "useconds" => "microseconds",
-        "millisecond" | "milliseconds" | "ms" | "msec" | "msecs" | "mseconds" => "milliseconds",
-        "second" | "seconds" | "s" | "sec" | "secs" => "second",
-        "minute" | "minutes" | "m" | "min" | "mins" => "minute",
-        "hour" | "hours" | "h" | "hr" | "hrs" => "hour",
-        "day" | "days" | "d" => "day",
-        "week" | "weeks" | "w" => "week",
-        "month" | "months" | "mon" | "mons" => "month",
-        "quarter" | "qtr" => "quarter",
-        "year" | "years" | "y" | "yr" | "yrs" => "year",
-        "decade" | "decades" => "decade",
-        "century" | "centuries" => "century",
-        "millennium" | "millennia" | "millenniums" => "millennium",
-        "epoch" => "epoch",
-        "dow" => "dow",
-        "doy" => "doy",
-        "isodow" => "isodow",
-        "isoyear" => "isoyear",
-        "julian" => "julian",
-        "timezone" => "timezone",
-        "timezone_hour" => "timezone_hour",
-        "timezone_minute" => "timezone_minute",
-        _ => return None,
-    })
+    crate::adt::datetime::unit_name(&s.to_ascii_lowercase())
 }
 
 fn bad_unit(f: &str, ty: &str) -> PgError {
@@ -1581,6 +1326,12 @@ pub fn trunc_local(field: &str, t: i64) -> PgResult<i64> {
 pub fn trunc_interval(field: &str, iv: &Interval) -> PgResult<Interval> {
     let f = field_name(field).ok_or_else(|| bad_unit(field, "interval"))?;
     let mut r = *iv;
+    if f == "week" {
+        return Err(bad_unit(field, "interval").with_detail("Months usually have fractional weeks."));
+    }
+    if !iv.is_finite() {
+        return Ok(r);
+    }
     let (years, mons) = (iv.months / 12, iv.months % 12);
     let t = iv.micros;
     let keep = |unit: i64| t / unit * unit;
@@ -1610,6 +1361,8 @@ pub enum Field {
     Int(i64),
     /// value * 10^-scale, exactly
     Scaled(i128, u32),
+    /// a Julian day and the microseconds after its midnight
+    Julian(i64, i64),
     /// non-finite (true = -infinity)
     Inf(bool),
     Null,
@@ -1645,14 +1398,14 @@ pub fn ts_field(f: &str, local: i64, utc: Option<i64>, zone: Option<i32>, ty: &s
         "isodow" => Field::Int((days + 3).rem_euclid(7) + 1),
         "doy" => Field::Int(days - days_from_civil(tm.year, 1, 1) + 1),
         "week" => Field::Int(iso_week(days).1),
-        "isoyear" => Field::Int(iso_week(days).0),
+        // there is no year 0
+        "isoyear" => Field::Int(match iso_week(days).0 {
+            y if y > 0 => y,
+            y => y - 1,
+        }),
         "julian" => {
-            let frac = local.rem_euclid(USECS_PER_DAY);
-            if frac == 0 {
-                Field::Int(days + 2440588)
-            } else {
-                Field::Scaled((days + 2440588) as i128 * USECS_PER_DAY as i128 + frac as i128, 0).julian()
-            }
+            // (an exact day is an integer in the numeric result too)
+            Field::Julian(days + 2440588, local.rem_euclid(USECS_PER_DAY))
         }
         "epoch" => {
             let t = utc.unwrap_or(local) + UNIX_TO_PG_USECS;
@@ -1665,20 +1418,19 @@ pub fn ts_field(f: &str, local: i64, utc: Option<i64>, zone: Option<i32>, ty: &s
     })
 }
 
-impl Field {
-    fn julian(self) -> Field {
-        // julian day with fraction: value / USECS_PER_DAY, shown with many digits
-        match self {
-            Field::Scaled(v, _) => Field::Scaled(v * 1_000_000_000_000 / USECS_PER_DAY as i128, 12),
-            x => x,
-        }
-    }
-}
-
 pub fn interval_field(f: &str, iv: &Interval) -> PgResult<Field> {
     let name = field_name(f).ok_or_else(|| PgError::new(code::INVALID_PARAMETER_VALUE, format!("unit \"{f}\" not recognized for type interval")))?;
     let t = iv.micros;
+    if !iv.is_finite() {
+        // NonFiniteIntervalPart()
+        return match name {
+            "microseconds" | "milliseconds" | "second" | "minute" | "week" | "month" | "quarter" => Ok(Field::Null),
+            "hour" | "day" | "year" | "decade" | "century" | "millennium" | "epoch" => Ok(Field::Inf(*iv == Interval::NOBEGIN)),
+            _ => Err(bad_unit(f, "interval")),
+        };
+    }
     Ok(match name {
+        "week" => Field::Int((iv.days / 7) as i64),
         "microseconds" => Field::Int(t % USECS_PER_MINUTE),
         "milliseconds" => Field::Scaled((t % USECS_PER_MINUTE) as i128, 3),
         "second" => Field::Scaled((t % USECS_PER_MINUTE) as i128, 6),
@@ -1686,7 +1438,8 @@ pub fn interval_field(f: &str, iv: &Interval) -> PgResult<Field> {
         "hour" => Field::Int(t / USECS_PER_HOUR),
         "day" => Field::Int(iv.days as i64),
         "month" => Field::Int((iv.months % 12) as i64),
-        "quarter" => Field::Int(((iv.months % 12) / 3 + 1) as i64),
+        // (never 0: it has the sign of the month)
+        "quarter" => Field::Int((iv.months % 12 / 3 + if iv.months < 0 { -1 } else { 1 }) as i64),
         "year" => Field::Int((iv.months / 12) as i64),
         "decade" => Field::Int((iv.months / 120) as i64),
         "century" => Field::Int((iv.months / 1200) as i64),
@@ -1724,7 +1477,7 @@ mod tests {
 
     #[test]
     fn io_formats() {
-        set_ctx(Ctx { tz: Tz::utc(), txn_start: 0, stmt_start: 0 });
+        set_ctx(Ctx { tz: Tz::utc(), txn_start: 0, stmt_start: 0, ..Default::default() });
         assert_eq!(timestamp_out(timestamp_in("2024-03-05 13:04:05.120").unwrap()), "2024-03-05 13:04:05.12");
         assert_eq!(timestamp_out(timestamp_in("2024-03-05T13:04:05").unwrap()), "2024-03-05 13:04:05");
         assert_eq!(timestamp_out(timestamp_in("March 5, 2024 1:04 pm").unwrap()), "2024-03-05 13:04:00");
@@ -1742,7 +1495,7 @@ mod tests {
     #[test]
     fn zones_and_dst() {
         let madrid = parse_zone("Europe/Madrid", false).expect("tzdata");
-        set_ctx(Ctx { tz: madrid.clone(), txn_start: 0, stmt_start: 0 });
+        set_ctx(Ctx { tz: madrid.clone(), txn_start: 0, stmt_start: 0, ..Default::default() });
         // summer and winter offsets
         assert_eq!(timestamptz_out(timestamptz_in("2024-07-01 12:00").unwrap()), "2024-07-01 12:00:00+02");
         assert_eq!(timestamptz_out(timestamptz_in("2024-01-01 12:00").unwrap()), "2024-01-01 12:00:00+01");
@@ -1770,7 +1523,7 @@ mod tests {
         assert_eq!(interval_out(&d), "1 day 03:00:00");
         let g = age(timestamp_in("2024-03-01").unwrap(), timestamp_in("2023-01-15").unwrap()).unwrap();
         assert_eq!(interval_out(&g), "1 year 1 mon 17 days");
-        assert_eq!(interval_out(&justify_interval(&iv("1 mon -1 hour"))), "29 days 23:00:00");
+        assert_eq!(interval_out(&justify_interval(&iv("1 mon -1 hour")).unwrap()), "29 days 23:00:00");
         assert_eq!(iv("1 mon").cmp_span(&iv("30 days")), Ordering::Equal);
     }
 }

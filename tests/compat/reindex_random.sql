@@ -1,0 +1,30 @@
+-- REINDEX; random() between bounds, array_shuffle(), date_add()
+\set VERBOSITY default
+create table t(a int primary key, b text, c int);
+insert into t select i, 'x'||i%100, i%7 from generate_series(1,5000) i;
+create index t_b on t(b); create unique index t_ca on t(c,a); create index t_e on t((a%10)) where c>3;
+reindex table t; reindex index concurrently t_ca; reindex (concurrently, verbose off) table t;
+set enable_seqscan=off;
+select count(*) from t where b='x5'; select count(*) from t where c=3 and a<100; select count(*) from t where a%10=3 and c>3;
+begin; reindex table t; delete from t where a<100; reindex index t_b; select count(*) from t where b='x5'; rollback;
+select count(*) from t where b='x5';
+begin; reindex index concurrently t_b; rollback; begin; reindex schema public; rollback;
+reindex index t; reindex table t_b; reindex index nope; reindex table nope; reindex schema nope; reindex database nope;
+reindex (foo) table t; reindex (verbose maybe) table t; reindex view x;
+reindex table pg_class; reindex table concurrently pg_class; reindex index pg_class_oid_index; reindex index concurrently pg_class_oid_index; reindex system concurrently postgres;
+create table n(a int); reindex table n; reindex table concurrently n; create table n2(a text); reindex table n2;
+create view v as select 1; reindex table v; create sequence s; reindex table s;
+create table p(a int, b int) partition by list(a); create table p1 partition of p for values in (1); create table p2 partition of p for values in (2);
+create index p_b on p(b); insert into p values (1,1),(2,2); reindex table p; reindex index p_b; begin; reindex table p; rollback; begin; reindex index p_b; rollback;
+reindex index p1_b_idx; select count(*) from p where b=2;
+reindex (tablespace nope) table t; reindex (tablespace pg_default) table t; reindex database postgres;
+create role r1; set role r1; reindex table t; reindex index t_b; reindex schema public; reindex index pg_class_oid_index; reset role; drop role r1;
+drop view v; drop sequence s; drop table t,n,n2,p;
+select random(1,1.0), random(2.50,2.5); select setseed(0.5);
+select random('2020-01-01'::date,'2021-01-01'), random('2020-01-01'::timestamp,'2021-01-01'), random('2020-01-01'::timestamptz,'2021-01-01') from generate_series(1,20);
+select random(2,1.0); select random('nan',1.0); select random(1.0,'infinity'); select random('-infinity'::date,'2021-01-01'); select random('2022-01-01'::timestamp,'2021-01-01');
+select array_sample(array[1,2,3],4); select array_sample(array[1,2,3],0), array_shuffle(array[1]), array_shuffle('{}'::int[]);
+select (select array_agg(x order by x) from unnest(array_shuffle(array[1,2,3,4])) x), array_length(array_sample(array[1,2,3],2),1);
+select date_add('2021-10-31 00:00:00+02'::timestamptz,'1 day','Europe/Warsaw'), date_subtract('2021-11-01 00:00:00+01'::timestamptz,'1 day','Europe/Warsaw'), date_add('2021-10-31 00:00:00+02'::timestamptz,'1 day'), date_subtract('2021-10-31'::timestamptz,'1 month'), date_add('2021-10-31'::timestamptz,'1 day','nope');
+select setseed(0.25);
+select random(0,1), random(1::numeric,1000), random(-1.5,2.25), random(0::numeric,123456789012345678901234567890.12345678901), random(0,0.00001), random(0::numeric,99999999999999999999) from generate_series(1,200);

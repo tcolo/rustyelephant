@@ -138,14 +138,17 @@ impl Backend {
     fn log_in<C: ClientInfo>(&self, client: &C, user: &str) -> Result<Arc<ConnSession>, PgWireError> {
         let counted = self.sessions.lock().unwrap_or_else(|e| e.into_inner()).entry(user.to_string()).or_default().clone();
         let login = rustyelephant_core::roles::admit(&self.db, user, Arc::strong_count(&counted) - 1).map_err(fatal_error)?;
-        let tz = client.metadata().iter().find(|(k, _)| k.eq_ignore_ascii_case("timezone")).map(|(_, v)| v.clone());
         let (pid, secret) = client.pid_and_secret_key();
         let key = (pid, secret.to_bytes());
         let mut s = Session::new(self.db.clone(), user);
         s.info.pid = pid;
         s.logged_in(&login);
-        if let Some(tz) = tz {
-            s.set_startup_param("timezone", &tz);
+        // process_startup_options(): the switches, then the other settings
+        let given = client.metadata();
+        let options = given.get("options").map(|o| startup_switches(o)).transpose().map_err(fatal_error)?.unwrap_or_default();
+        let others = given.iter().filter(|(k, _)| !matches!(k.as_str(), "user" | "database" | "options" | "replication") && !k.starts_with("_pq_."));
+        for (k, v) in options.iter().map(|(k, v)| (k, v)).chain(others) {
+            s.set_startup_param(k, v).map_err(fatal_error)?;
         }
         self.interrupts.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), s.interrupt.clone());
         let ending = self.ending(client);
@@ -178,6 +181,39 @@ impl Backend {
 // ----------------------------------------------------------------------
 // Startup and authentication (libpq/auth.c; the methods are in hba.rs)
 // ----------------------------------------------------------------------
+
+/// pg_split_opts() and the -c and -- switches of process_postgres_switches()
+fn startup_switches(options: &str) -> Result<Vec<(String, String)>, PgError> {
+    let mut args = vec![];
+    let mut cur: Option<String> = None;
+    let mut chars = options.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => cur.get_or_insert_default().extend(chars.next()),
+            c if c.is_ascii_whitespace() => args.extend(cur.take()),
+            c => cur.get_or_insert_default().push(c),
+        }
+    }
+    args.extend(cur);
+    let mut out = vec![];
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        let (sw, opt) = if let Some(o) = a.strip_prefix("--") {
+            ("--", o.to_string())
+        } else if let Some(o) = a.strip_prefix("-c") {
+            ("-c ", if o.is_empty() { it.next().unwrap_or_default() } else { o.to_string() })
+        } else if a == "-e" {
+            ("-c ", "datestyle=euro".into())
+        } else {
+            return Err(PgError::new("42601", format!("invalid command-line argument for server process: {a}")).with_hint("Try \"postgres --help\" for more information."));
+        };
+        let Some((n, v)) = opt.split_once('=') else {
+            return Err(PgError::new("42601", format!("{sw}{opt} requires a value")));
+        };
+        out.push((n.replace('-', "_"), v.to_string()));
+    }
+    Ok(out)
+}
 
 fn fatal_error(e: PgError) -> PgWireError {
     let mut i = to_wire_error(e);
@@ -332,6 +368,7 @@ fn hint_from_type(t: &Option<Type>) -> Option<DataType> {
         Type::BPCHAR => DataType::Char(1),
         Type::DATE => DataType::Date,
         Type::TIME => DataType::Time(None),
+        Type::TIMETZ => DataType::TimeTz(None),
         Type::TIMESTAMP => DataType::Timestamp(None),
         Type::TIMESTAMPTZ => DataType::TimestampTz(None),
         Type::INTERVAL => DataType::Interval,
@@ -443,6 +480,8 @@ fn datum_send(d: &Datum) -> Option<Vec<u8>> {
             b.extend_from_slice(j.to_text().as_bytes());
             b
         }
+        // jsonpath_send: likewise
+        Datum::JsonPath(p) => [&[1], p.to_string().as_bytes()].concat(),
         // byteasend: the bytes themselves
         Datum::Bytea(v) => v.to_vec(),
         Datum::Numeric(n) => {
@@ -502,9 +541,9 @@ fn datum_send(d: &Datum) -> Option<Vec<u8>> {
 /// text parameter
 fn json_recv(b: &[u8], ty: &DataType, binary: bool) -> Result<Datum, PgError> {
     let b = match (ty, binary) {
-        (DataType::Jsonb, true) => match b.split_first() {
+        (DataType::Jsonb | DataType::JsonPath, true) => match b.split_first() {
             Some((1, rest)) => rest,
-            v => return Err(PgError::new("XX000", format!("unsupported jsonb version number {}", v.map_or(0, |x| *x.0)))),
+            v => return Err(PgError::new("XX000", format!("unsupported {} version number {}", ty.name(), v.map_or(0, |x| *x.0)))),
         },
         _ => b,
     };
@@ -546,7 +585,7 @@ fn array_recv(elem: &DataType, b: &[u8]) -> Option<Datum> {
             DataType::Oid => Datum::Oid(u32::from_be_bytes(v.try_into().ok()?)),
             DataType::Numeric(_) => Datum::Numeric(numeric_recv(v)?),
             t if t.is_string() => Datum::Text(String::from_utf8(v.to_vec()).ok()?),
-            DataType::Json | DataType::Jsonb => json_recv(v, elem, true).ok()?,
+            DataType::Json | DataType::Jsonb | DataType::JsonPath => json_recv(v, elem, true).ok()?,
             t => datetime_recv(t, v)?,
         });
     }
@@ -557,6 +596,8 @@ fn array_recv(elem: &DataType, b: &[u8]) -> Option<Datum> {
 fn datetime_send(d: &Datum) -> Option<Vec<u8>> {
     Some(match d {
         Datum::Date(v) => v.to_be_bytes().to_vec(),
+        // timetz_send: the zone in seconds west
+        Datum::TimeTz(t, z) => [&t.to_be_bytes()[..], &(-z).to_be_bytes()[..]].concat(),
         Datum::Time(v) | Datum::Timestamp(v) | Datum::TimestampTz(v) => v.to_be_bytes().to_vec(),
         Datum::Interval(v) => {
             let mut b = v.micros.to_be_bytes().to_vec();
@@ -573,6 +614,7 @@ fn datetime_recv(dt: &DataType, b: &[u8]) -> Option<Datum> {
     Some(match dt {
         DataType::Date => Datum::Date(i32::from_be_bytes(b.get(..4)?.try_into().ok()?)),
         DataType::Time(_) => Datum::Time(i64be(b)?),
+        DataType::TimeTz(_) => Datum::TimeTz(i64be(b.get(..8)?)?, -i32::from_be_bytes(b.get(8..12)?.try_into().ok()?)),
         DataType::Timestamp(_) => Datum::Timestamp(i64be(b)?),
         DataType::TimestampTz(_) => Datum::TimestampTz(i64be(b)?),
         DataType::Interval => Datum::Interval(rustyelephant_core::datetime::Interval {
@@ -833,7 +875,7 @@ fn decode_params(portal: &Portal<Statement>, types: &[DataType]) -> PgWireResult
             DataType::Int8 => portal.parameter::<i64>(i, &ty)?.map(Datum::Int8),
             DataType::Float4 => portal.parameter::<f32>(i, &ty)?.map(Datum::Float4),
             DataType::Float8 => portal.parameter::<f64>(i, &ty)?.map(Datum::Float8),
-            DataType::Date | DataType::Time(_) | DataType::Timestamp(_) | DataType::TimestampTz(_) | DataType::Interval
+            DataType::Date | DataType::Time(_) | DataType::TimeTz(_) | DataType::Timestamp(_) | DataType::TimestampTz(_) | DataType::Interval
                 if portal.parameter_format.format_for(i) == FieldFormat::Binary =>
             {
                 match portal.parameters.get(i).cloned().flatten() {
@@ -842,7 +884,7 @@ fn decode_params(portal: &Portal<Statement>, types: &[DataType]) -> PgWireResult
                 }
             }
             DataType::Oid if portal.parameter_format.format_for(i) == FieldFormat::Binary => portal.parameter::<u32>(i, &ty)?.map(Datum::Oid),
-            DataType::Json | DataType::Jsonb => {
+            DataType::Json | DataType::Jsonb | DataType::JsonPath => {
                 let binary = portal.parameter_format.format_for(i) == FieldFormat::Binary;
                 match portal.parameters.get(i).cloned().flatten() {
                     None => None,

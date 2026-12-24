@@ -55,7 +55,11 @@ impl CmpOp {
 pub enum RandomOp {
     Double,
     Normal,
+    /// also of dates and timestamps
     IntRange,
+    NumericRange,
+    ArrayShuffle,
+    ArraySample,
     Setseed,
 }
 
@@ -90,6 +94,8 @@ pub enum ScalarFunc {
     Bit(crate::adt::varbit::BitOp),
     Bytea(crate::adt::bytea::ByteaOp),
     Json(crate::adt::json::JsonOp),
+    JsonPath(crate::adt::jsonpath_exec::PathOp),
+    Misc(crate::adt::misc::MiscOp),
     Substr,
     Btrim,
     Ltrim,

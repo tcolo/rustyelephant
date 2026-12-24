@@ -76,6 +76,8 @@ const T_TIME: u8 = 10;
 const T_TIMESTAMP: u8 = 11;
 const T_TIMESTAMPTZ: u8 = 12;
 const T_INTERVAL: u8 = 13;
+const T_TIMETZ: u8 = 22;
+const T_JSONPATH: u8 = 23;
 const T_OID: u8 = 14;
 /// reg* value: stored as its oid, like PostgreSQL
 const T_REG: u8 = 15;
@@ -134,6 +136,11 @@ pub fn encode_datum(out: &mut Vec<u8>, d: &Datum) {
             });
             out.extend_from_slice(&v.to_le_bytes());
         }
+        Datum::TimeTz(t, z) => {
+            out.push(T_TIMETZ);
+            out.extend_from_slice(&t.to_le_bytes());
+            out.extend_from_slice(&z.to_le_bytes());
+        }
         Datum::Interval(v) => {
             out.push(T_INTERVAL);
             out.extend_from_slice(&v.months.to_le_bytes());
@@ -147,6 +154,10 @@ pub fn encode_datum(out: &mut Vec<u8>, d: &Datum) {
         Datum::Bytea(v) => {
             out.push(T_BYTEA);
             put_bytes(out, v);
+        }
+        Datum::JsonPath(p) => {
+            out.push(T_JSONPATH);
+            put_bytes(out, p.to_stored().as_bytes());
         }
         Datum::Jsonb(j) => {
             out.push(T_JSONB);
@@ -195,6 +206,8 @@ pub fn decode_datum(r: &mut Reader) -> Option<Datum> {
         T_NUMERIC => Datum::Numeric(Numeric::parse(std::str::from_utf8(r.bytes()?).ok()?).ok()?),
         T_TEXT => Datum::Text(String::from_utf8(r.bytes()?.to_vec()).ok()?),
         T_DATE => Datum::Date(i32::from_le_bytes(r.take(4)?.try_into().ok()?)),
+        T_JSONPATH => crate::adt::jsonpath::jsonpath_in(std::str::from_utf8(r.bytes()?).ok()?).ok()?,
+        T_TIMETZ => Datum::TimeTz(i64::from_le_bytes(r.take(8)?.try_into().ok()?), i32::from_le_bytes(r.take(4)?.try_into().ok()?)),
         T_TIME => Datum::Time(i64::from_le_bytes(r.take(8)?.try_into().ok()?)),
         T_TIMESTAMP => Datum::Timestamp(i64::from_le_bytes(r.take(8)?.try_into().ok()?)),
         T_TIMESTAMPTZ => Datum::TimestampTz(i64::from_le_bytes(r.take(8)?.try_into().ok()?)),
@@ -266,6 +279,7 @@ pub fn encoded_len(row: &[Datum]) -> usize {
             Datum::Bit(v) => 5 + v.bytes.len(),
             Datum::Bytea(v) => 5 + v.len(),
             Datum::Jsonb(j) => j.size(),
+            Datum::JsonPath(p) => 5 + p.to_stored().len(),
             Datum::Int2(_) => 3,
             Datum::Int4(_) | Datum::Float4(_) => 5,
             Datum::Int8(_) | Datum::Float8(_) => 9,
@@ -273,6 +287,7 @@ pub fn encoded_len(row: &[Datum]) -> usize {
             Datum::Text(s) => 5 + s.len(),
             Datum::Date(_) => 5,
             Datum::Time(_) | Datum::Timestamp(_) | Datum::TimestampTz(_) => 9,
+            Datum::TimeTz(..) => 13,
             Datum::Interval(_) => 17,
             Datum::Oid(_) | Datum::Reg(..) => 5,
             Datum::Array(_) => {
