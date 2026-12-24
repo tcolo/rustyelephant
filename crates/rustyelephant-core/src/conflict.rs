@@ -169,7 +169,10 @@ pub(crate) fn analyze(b: &mut Binder, rel: &TargetRel, c: &OnConflict, returning
     let (mut sets, mut qual) = (Vec::new(), None);
     if c.action != ConflictAction::Nothing {
         b.push_excluded();
-        sets = bind_set(b, rel, &c.update)?;
+        // (DO SELECT changes nothing)
+        if c.action == ConflictAction::Update || c.lock.is_some() {
+            sets = bind_set(b, rel, &c.update)?;
+        }
         if let Some(w) = &c.update.where_clause {
             b.set_expr_kind("WHERE");
             qual = Some(b.bind_bool(w, "WHERE")?);
@@ -472,6 +475,7 @@ impl<'a> Decider<'a> {
             }
         }
         ctx.tableoid.set(t.oid);
+        self.target.check_guards(&self.seen(&old), &ctx)?;
         self.target.check_visible(&self.seen(&old), &ctx)?;
         // the existing row, then excluded's
         let mut both = self.seen(&old);
@@ -502,7 +506,7 @@ impl<'a> Decider<'a> {
         if self.part.is_some() && !crate::partition::fits(self.cat, self.info, t, &new, &ctx)? {
             return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "invalid ON UPDATE specification").with_detail("The result tuple would appear in a different partition than the original tuple."));
         }
-        self.checks.complete(t, &mut new, &ctx)?;
+        self.target.complete(&self.target.conflict_policies, self.checks, t, &mut new, &|r| self.seen(r), &ctx)?;
         self.target.check_new_row(&self.seen(&new), &ctx)?;
         self.take_keys(Some(&old), &new, &ctx)?;
         self.actions.push(Action::Update { key, old, new });

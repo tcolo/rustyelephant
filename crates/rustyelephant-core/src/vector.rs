@@ -398,6 +398,8 @@ fn compile(e: &BExpr, l: &Layout, env: &Env) -> Option<(Fast, Kind)> {
         BExpr::Or(a, b) => (Fast::Or(truth(a)?, truth(b)?), Kind::Bool),
         BExpr::Not(a) => (Fast::Not(truth(a)?), Kind::Bool),
         BExpr::IsNull { expr, negated } => (Fast::IsNull(sub(expr)?.0, *negated), Kind::Bool),
+        // (where it comes in the order is settled)
+        BExpr::Secure { expr, .. } => compile(expr, l, env)?,
         _ => return None,
     })
 }
@@ -730,7 +732,9 @@ fn pushable(c: &BExpr, f: &File, env: &Env) -> Option<Pred> {
         },
         _ => None,
     };
-    let p = match c {
+    // (what the file checks cannot tell anything about a row, so that it may
+    // come before a policy's condition)
+    let p = match c.bare() {
         BExpr::IsNull { expr, negated } => match &**expr {
             BExpr::Column(i) => Pred::IsNull { column: *i, negated: *negated },
             _ => return None,

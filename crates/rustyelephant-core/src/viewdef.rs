@@ -716,6 +716,19 @@ pub fn trigger_condition(cat: &Catalog, sess: &SessionInfo, columns: &[(String, 
     }
 }
 
+/// A condition of a policy on a table with these columns. It knows the table
+/// as `called`; as `name` it is printed
+pub fn policy_condition(cat: &Catalog, sess: &SessionInfo, called: &str, name: &str, columns: &[(String, DataType)], e: &Expr, pretty: bool) -> Option<String> {
+    let mut a = Analyzer::new(cat, sess);
+    let cols: Vec<(String, String, DataType)> = columns.iter().map(|(n, t)| (called.to_string(), n.clone(), t.clone())).collect();
+    let vars = columns.iter().map(|c| (name.to_string(), c.0.clone())).collect();
+    let row_types = cat.tables.values().find(|t| crate::names::bare(&t.name) == name).map(|t| (called.to_string(), crate::pgtype::row_type(t.oid)));
+    a.levels.push(Level { cols, windows: vec![], named_windows: vec![], row_types: row_types.into_iter().collect() });
+    a.depth = 1;
+    let n = a.transform(e).ok()?;
+    Some(crate::ruleutils::deparse_with_subqueries(&n, vars, std::mem::take(&mut a.subs), crate::ruleutils::pretty_flags(pretty)))
+}
+
 fn body_analyzer<'c>(cat: &'c Catalog, sess: &'c SessionInfo, func: &str, args: &[(String, DataType)]) -> Analyzer<'c> {
     let mut a = Analyzer::new(cat, sess);
     let names = args.iter().map(|x| x.0.clone()).collect();

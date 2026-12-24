@@ -141,7 +141,11 @@ fn spec(p: &Plan) -> Option<Spec> {
     flatten(p, 0, &mut rels, &mut quals)?;
     // (a file is joined in batches of columns, which only this join does)
     let least = if rels.iter().any(|r| crate::vector::chain(r.0)) { 2 } else { 3 };
-    if rels.len() < least || quals.iter().any(has_volatile) {
+    // A policy's condition has to come before any that could give away the
+    // rows it hides. These joins check conditions in an order of their own, so
+    // such a join keeps the plan it has.
+    let kept_apart = |q: &BExpr| has_volatile(q) || matches!(q, BExpr::Secure { .. });
+    if rels.len() < least || quals.iter().any(kept_apart) {
         return None;
     }
     let offsets: Vec<usize> = rels.iter().map(|r| r.1).collect();

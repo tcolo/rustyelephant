@@ -361,3 +361,63 @@ fn joins() {
     assert_eq!(text(one(&mut s, &lateral(&format!("read_vortex('{big}')"), &format!("read_vortex('{dim}')")))), want);
     assert_eq!(text(one(&mut s, &lateral(&format!("read_vortex('{big}')"), "dim"))), want);
 }
+
+/// Rows that a view or a policy hides must not get to a function
+#[test]
+fn hidden_rows_stay_hidden() {
+    let files = Files::new("hidden");
+    let mut s = setup(&files);
+    let must = |s: &mut Session, sql: &str| run(s, sql).unwrap_or_else(|e| panic!("{e}: {sql}"));
+    let (sec, all, seen) = (files.path("sec.vortex"), files.path("all.vortex"), files.path("seen.vortex"));
+    must(
+        &mut s,
+        &format!(
+            "CREATE TABLE sec (a int, b int, hidden bool, owner text);
+             INSERT INTO sec SELECT g % 7, g, g % 3 = 0, CASE WHEN g % 3 = 0 THEN 'boss' ELSE 'joe' END FROM generate_series(1, 5000) g;
+             COPY sec TO '{sec}' (FORMAT vortex);
+             CREATE TABLE boss (name text); INSERT INTO boss VALUES ('boss');
+             CREATE FUNCTION leak(h bool) RETURNS bool LANGUAGE plpgsql IMMUTABLE COST 0.0001 AS $$ BEGIN IF h THEN RAISE EXCEPTION 'saw a hidden row'; END IF; RETURN true; END $$;
+             CREATE FUNCTION leak(n int, h bool) RETURNS int LANGUAGE plpgsql IMMUTABLE COST 0.0001 AS $$ BEGIN IF h THEN RAISE EXCEPTION 'saw a hidden row'; END IF; RETURN n; END $$;
+             CREATE TABLE small (a int, b int); INSERT INTO small SELECT g, g % 4 FROM generate_series(0, 6) g;
+             ALTER TABLE sec ENABLE ROW LEVEL SECURITY;
+             CREATE ROLE joe; GRANT pg_write_server_files, pg_read_server_files TO joe; GRANT SELECT ON ALL TABLES IN SCHEMA public TO joe"
+        ),
+    );
+    let conditions = ["NOT hidden", "owner = 'joe'", "owner <> 'boss' AND b > 0", "upper(owner) = 'JOE'", "NOT EXISTS (SELECT 1 FROM boss WHERE name = owner)", "(SELECT count(*) FROM boss WHERE name = owner) = 0"];
+    for c in conditions {
+        must(&mut s, &format!("RESET ROLE; DROP VIEW IF EXISTS v; CREATE VIEW v WITH (security_barrier) AS SELECT * FROM read_vortex('{sec}') WHERE {c}; GRANT SELECT ON v TO joe; DROP POLICY IF EXISTS p ON sec; CREATE POLICY p ON sec USING ({c}); SET ROLE joe"));
+        for sql in [
+            "SELECT * FROM v WHERE leak(hidden)",
+            "SELECT a, b FROM v WHERE leak(a, hidden) = 3 AND b < 1000",
+            "SELECT count(*) FROM v WHERE leak(hidden) AND a = 1",
+            "SELECT a, count(*), sum(b), min(leak(b, hidden)) FROM v GROUP BY a",
+            "SELECT leak(a, hidden), max(b) FROM v WHERE a <> 2 GROUP BY 1",
+            "SELECT * FROM v, small s WHERE v.a = s.a AND leak(v.hidden) AND v.b < 200",
+            "SELECT count(*) FROM v, small s, small t WHERE v.a = s.a AND s.b = t.b AND leak(t.a, v.hidden) = t.a",
+            "SELECT count(*) FROM v LEFT JOIN small s ON v.a = s.a AND leak(s.a, v.hidden) = s.a WHERE leak(v.hidden)",
+            "SELECT count(*) FROM v, sec x WHERE v.b = x.b AND leak(v.hidden) AND leak(x.hidden)",
+            "SELECT count(*) FROM v, sec x WHERE v.b = x.b AND leak(1, v.hidden OR x.hidden) = 1",
+            // the file next to a table with a policy that the join has to check
+            "SELECT x.a, y.b FROM read_vortex('@') y, sec x WHERE x.b = y.b AND leak(y.a, x.hidden) = y.a AND y.b < 900",
+            "SELECT count(*) FROM read_vortex('@') y JOIN v ON v.b = y.b JOIN small s ON s.a = v.a WHERE leak(s.b, v.hidden) = s.b",
+            "SELECT s.a FROM small s WHERE EXISTS (SELECT 1 FROM v WHERE v.a = s.a AND leak(v.hidden) AND v.b > 4990)",
+        ] {
+            let sql = &sql.replace('@', &sec);
+            let [table, off, on] = three(&mut s, &files, sql);
+            assert!(on.is_ok(), "{c}: {on:?}: {sql}");
+            assert_eq!(off, on, "{c}: {sql}");
+            assert_eq!(table, on, "{c}: {sql}");
+            for set in ["diamond_join = force", "diamond_join = off"] {
+                must(&mut s, &format!("SET rustyelephant.{set}"));
+                assert_eq!(three(&mut s, &files, sql)[1], on, "{c}: {set}: {sql}");
+            }
+            must(&mut s, "RESET rustyelephant.diamond_join");
+        }
+        // a file has only the rows that its writer may see
+        must(&mut s, &format!("COPY sec TO '{seen}' (FORMAT vortex)"));
+        let n = |s: &mut Session, q: &str| text(must(s, q));
+        assert_eq!(n(&mut s, &format!("SELECT count(*), count(*) FILTER (WHERE hidden) FROM read_vortex('{seen}')")), n(&mut s, "SELECT count(*), 0::bigint FROM sec"), "{c}");
+        must(&mut s, &format!("RESET ROLE; COPY sec TO '{all}' (FORMAT vortex)"));
+        assert_eq!(n(&mut s, &format!("SELECT count(*) FROM read_vortex('{all}')")), n(&mut s, "SELECT 5000::bigint"), "{c}");
+    }
+}

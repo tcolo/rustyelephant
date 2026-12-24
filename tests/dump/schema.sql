@@ -305,3 +305,18 @@ INSERT INTO lat.keyed VALUES (1, 'one'), (2, 'two');
 CREATE VIEW lat.v5 AS SELECT id, name, count(*) AS n FROM lat.keyed GROUP BY id;
 CREATE VIEW lat.v6 AS SELECT x.id, x.name, x.b FROM (lat.keyed JOIN lat.t ON id = a) AS x;
 CREATE VIEW lat.v7 AS SELECT x.a, t.c FROM lat.t JOIN lat.t t2 USING (a) AS x;
+-- row-level security, and views with security_barrier
+CREATE SCHEMA rls;
+CREATE TABLE rls.people (name name PRIMARY KEY, lvl int);
+CREATE FUNCTION rls.allowed(int) RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT $1 > 0 $$;
+CREATE TABLE rls.doc (id int PRIMARY KEY, "Owner" name, lvl int);
+INSERT INTO rls.doc VALUES (1, 'postgres', 1), (2, 'regress_dump_a', 2);
+CREATE POLICY by_level ON rls.doc USING (lvl <= (SELECT p.lvl FROM rls.people p WHERE p.name = CURRENT_USER AND p.lvl > doc.id)) WITH CHECK (rls.allowed(lvl));
+CREATE POLICY "Mine only" ON rls.doc AS RESTRICTIVE FOR UPDATE TO "regress Dump c" USING ("Owner" = CURRENT_USER);
+CREATE POLICY new_ones ON rls.doc FOR INSERT TO regress_dump_b WITH CHECK (id IN (SELECT lvl FROM rls.people));
+COMMENT ON POLICY by_level ON rls.doc IS 'up to one''s own level';
+ALTER TABLE rls.doc ENABLE ROW LEVEL SECURITY;
+ALTER TABLE rls.doc FORCE ROW LEVEL SECURITY;
+CREATE TABLE rls.forced (a int);
+ALTER TABLE rls.forced FORCE ROW LEVEL SECURITY;
+CREATE VIEW rls.behind WITH (security_barrier = true, security_invoker = true) AS SELECT id FROM rls.doc WHERE lvl = 1 WITH LOCAL CHECK OPTION;

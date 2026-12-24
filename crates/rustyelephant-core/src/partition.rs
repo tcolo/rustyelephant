@@ -865,6 +865,7 @@ pub fn conjuncts(e: &BExpr) -> Vec<&BExpr> {
             v.extend(conjuncts(b));
             v
         }
+        BExpr::Secure { expr, .. } => conjuncts(expr),
         e => vec![e],
     }
 }
