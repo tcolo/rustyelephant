@@ -274,3 +274,29 @@ fn hidden_rows_stay_hidden() {
     mode(&mut s, "on");
     assert!(plan(&mut s, "SELECT * FROM t1 y, sec x, t2 z WHERE x.a = y.a AND y.b = z.b").contains("Diamond Join"));
 }
+
+/// The costs of EXPLAIN: as many rows as for the plan it replaces
+#[test]
+fn estimated_rows() {
+    let mut s = setup();
+    run(&mut s, "ANALYZE").unwrap();
+    let top = |s: &mut Session, sql: &str| -> (f64, f64, String) {
+        let plan: Vec<String> = run(s, &format!("EXPLAIN {sql}")).unwrap().into_iter().map(|r| r[0].to_text().unwrap()).collect();
+        let part = |name: &str, end: char| plan[0].split(name).nth(1).unwrap().split(end).next().unwrap().to_string();
+        let total = part("cost=", ' ').split("..").nth(1).unwrap().parse().unwrap();
+        (part("rows=", ' ').parse().unwrap(), total, plan.join("\n"))
+    };
+    for sql in [
+        "SELECT * FROM t1 x, t2 y, t3 z WHERE x.a = y.a AND y.b = z.b",
+        "SELECT * FROM t1 x, t2 y, t3 z WHERE x.a = y.a AND y.b = z.b AND x.b < z.a",
+        "SELECT * FROM t1 x, t2 y, t3 z, t4 u WHERE x.a = y.a AND y.b = z.b AND u.a = x.a AND x.b > 2",
+    ] {
+        mode(&mut s, "off");
+        let (want, _, _) = top(&mut s, sql);
+        mode(&mut s, "force");
+        let (rows, total, plan) = top(&mut s, sql);
+        assert!(plan.starts_with("Diamond Join"), "{plan}");
+        assert!(rows <= want * 1.5 + 1.0 && want <= rows * 1.5 + 1.0, "{want}: {plan}");
+        assert!(total > 0.0 && total.is_finite(), "{plan}");
+    }
+}
