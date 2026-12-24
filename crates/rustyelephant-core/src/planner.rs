@@ -1865,7 +1865,11 @@ impl<'a> Planner<'a> {
                     How::Lookup { leaf, index, keys, bitmap } => {
                         let Plan::SeqScan { table, rel } = &self.leaves[*leaf].plan else { unreachable!() };
                         let t = self.scans[*leaf].as_ref().expect("a table");
-                        on.extend(t.local.iter().map(|q| q.map_columns(&|c| c + left_width)));
+                        // first those of the table, which row-level security
+                        // may have given it: they filter the inner scan, and
+                        // the join only sees what is left
+                        let own: Vec<BExpr> = t.local.iter().map(|q| q.map_columns(&|c| c + left_width)).collect();
+                        on.splice(0..0, own);
                         Plan::IndexNestLoop {
                             join: j.join,
                             left: Box::new(left),

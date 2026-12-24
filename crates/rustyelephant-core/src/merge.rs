@@ -333,7 +333,7 @@ pub(crate) fn merge(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionI
             };
             let mut act = None;
             for (k, cond, a) in &p.when {
-                if *k == kind && cond.as_ref().map_or(Ok(true), |c| Ok::<_, PgError>(eval(c, &row, &ctx, None)? == Datum::Bool(true)))? {
+                if *k == kind && cond.as_ref().map_or(Ok(true), |c| crate::exec::holds(c, &row, &ctx, None))? {
                     act = Some(a);
                     break;
                 }
@@ -464,7 +464,7 @@ fn merge_family(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
         };
         let mut act = None;
         for (k, cond, a) in &p.when {
-            if *k == kind && cond.as_ref().map_or(Ok(true), |c| Ok::<_, PgError>(eval(c, &row, &ctx, None)? == Datum::Bool(true)))? {
+            if *k == kind && cond.as_ref().map_or(Ok(true), |c| crate::exec::holds(c, &row, &ctx, None))? {
                 act = Some(a);
                 break;
             }
