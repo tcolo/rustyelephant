@@ -245,10 +245,23 @@ fn push_all(rows: impl IntoIterator<Item = Row>, sink: &mut Sink) -> PgResult<bo
     Ok(true)
 }
 
+/// ExecQual(): is a condition true? Its parts are checked one after the
+/// other until one is not, be it false or NULL. (AND as an expression looks at
+/// the right side if the left one is NULL. Here that would be a condition of
+/// the query on a row that row-level security hides, and an error in it would
+/// tell of the row.)
+pub fn holds(q: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<bool> {
+    match q {
+        BExpr::And(a, b) => Ok(holds(a, row, ctx, outer)? && holds(b, row, ctx, outer)?),
+        BExpr::Secure { expr, .. } => holds(expr, row, ctx, outer),
+        q => Ok(eval(q, row, ctx, outer)? == Datum::Bool(true)),
+    }
+}
+
 fn is_true(qual: Option<&BExpr>, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<bool> {
     match qual {
         None => Ok(true),
-        Some(q) => Ok(eval(q, row, ctx, outer)? == Datum::Bool(true)),
+        Some(q) => holds(q, row, ctx, outer),
     }
 }
 
@@ -1150,7 +1163,7 @@ fn exec_agg(input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &[AggSpec],
         let mut inputs: Vec<Option<(Vec<Datum>, Vec<Datum>)>> = Vec::with_capacity(aggs.len());
         for (i, a) in aggs.iter().enumerate() {
             if let Some(f) = &a.filter
-                && eval(f, r, ctx, outer)? != Datum::Bool(true) {
+                && !holds(f, r, ctx, outer)? {
                     inputs.push(None);
                     continue;
                 }

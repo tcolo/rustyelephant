@@ -481,7 +481,7 @@ impl<'a> Decider<'a> {
         let mut both = self.seen(&old);
         both.extend(self.seen(&row));
         if let Some(q) = &c.qual
-            && eval(q, &both, &ctx, None)? != Datum::Bool(true)
+            && !crate::exec::holds(q, &both, &ctx, None)?
         {
             return Ok(());
         }
