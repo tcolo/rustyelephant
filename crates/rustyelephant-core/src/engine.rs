@@ -1239,7 +1239,7 @@ pub(crate) fn check_setting(name: &str, value: &str) -> PgResult<String> {
             Some(w) => return Err(PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"{name}\": \"{value}\"")).with_detail(format!("Unrecognized key word: \"{w}\"."))),
             None => value.to_string(),
         },
-        "rustyelephant.vectorize" => match crate::roles::parse_bool(value) {
+        "rustyelephant.vectorize" | "rustyelephant.join_filters" => match crate::roles::parse_bool(value) {
             Some(b) => if b { "on" } else { "off" }.to_string(),
             None => return pg_err!(code::INVALID_PARAMETER_VALUE, "parameter \"{name}\" requires a Boolean value"),
         },
@@ -1534,6 +1534,7 @@ pub(crate) fn default_settings() -> BTreeMap<String, String> {
         ("enable_indexscan", "on"),
         ("rustyelephant.diamond_join", "on"),
         ("rustyelephant.vectorize", "on"),
+        ("rustyelephant.join_filters", "on"),
         ("bytea_output", "hex"),
         ("statement_timeout", "0"),
         ("lock_timeout", "0"),

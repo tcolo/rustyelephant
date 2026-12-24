@@ -706,10 +706,18 @@ struct Op<'p> {
 }
 
 enum What<'p> {
-    Scan { path: String, file: File, preds: Vec<Pred> },
+    /// `narrow`: what a join found out about the rows it needs
+    Scan { path: String, file: File, preds: Vec<Pred>, narrow: std::cell::RefCell<Narrow> },
     Filter { input: Box<Op<'p>>, conds: Vec<Expr> },
     Project { input: Box<Op<'p>>, exprs: Vec<Expr> },
     Join(Box<Join<'p>>),
+}
+
+#[derive(Default)]
+struct Narrow {
+    preds: Vec<Pred>,
+    /// the numbers of the rows, for which all conditions of the scan are true
+    rows: Option<Vec<u64>>,
 }
 
 /// The columns that expressions use; all if it is not known
@@ -831,7 +839,7 @@ fn scan(path: &str, file: File, preds: Vec<Pred>, need: Option<BTreeSet<usize>>,
     let width = file.fields().len();
     let cols: Vec<usize> = need.map_or((0..width).collect(), |n| n.into_iter().collect());
     let kinds = cols.iter().map(|&c| Some(file.fields()[c].kind)).collect();
-    Op { layout: Layout { cols, kinds, width }, what: What::Scan { path: path.to_string(), file, preds }, key }
+    Op { layout: Layout { cols, kinds, width }, what: What::Scan { path: path.to_string(), file, preds, narrow: Default::default() }, key }
 }
 
 type Push<'s> = dyn FnMut(Batch) -> PgResult<bool> + 's;
@@ -861,9 +869,15 @@ impl Op<'_> {
 
     fn go(&self, env: &Env, push: &mut Push) -> PgResult<bool> {
         match &self.what {
-            What::Scan { path, file, preds } => {
+            What::Scan { path, file, preds, narrow } => {
                 let err = |e| file_error(path, "reading", e);
-                for b in file.scan(&self.layout.cols, preds).map_err(err)? {
+                let Narrow { preds: more, rows } = narrow.take();
+                let batches = match rows {
+                    Some(rows) if rows.is_empty() => return Ok(true),
+                    Some(rows) => file.take(&self.layout.cols, rows),
+                    None => file.scan(&self.layout.cols, &[preds.as_slice(), &more].concat()),
+                };
+                for b in batches.map_err(err)? {
                     let b = b.map_err(err)?;
                     let mut at = 0;
                     while at < b.len {
@@ -905,6 +919,15 @@ impl Op<'_> {
             What::Scan { file, preds, .. } => Some(preds.iter().fold(file.rows(), |n, p| if matches!(p, Pred::Cmp { op: FileOp::Eq, .. }) { n / 200 } else { n / 3 })),
             What::Filter { input, .. } | What::Project { input, .. } => input.rows(),
             What::Join(_) => None,
+        }
+    }
+
+    /// The scan whose columns it has, if it is one, perhaps with a filter
+    fn scan(&self) -> Option<&Op<'_>> {
+        match &self.what {
+            What::Scan { .. } => Some(self),
+            What::Filter { input, .. } => input.scan(),
+            _ => None,
         }
     }
 }
@@ -1134,6 +1157,110 @@ impl<'p> Join<'p> {
         Ok((cols, rows))
     }
 
+    /// The scan of a relation that the relations below it can narrow
+    fn filtered(&self, rel: usize, env: &Env) -> Option<&Op<'_>> {
+        let on = env.ctx.session.settings.get("rustyelephant.join_filters").is_none_or(|v| v != "off");
+        match &self.leaves[rel] {
+            Leaf::Batches(op) if on => op.scan(),
+            _ => None,
+        }
+    }
+
+    /// Predicate transfer (after Yang and others, "Predicate Transfer", CIDR
+    /// 2024, and its robust variants): the relations below one say which of
+    /// its rows can have a match, before it is read.
+    ///
+    /// * The values of a join column go to the file, as a list if there are
+    ///   few and else as a range. It skips blocks without them.
+    /// * If a sample shows that few rows have a match in one relation, the
+    ///   column that tells is read first, and all others only for its rows.
+    fn narrow(&self, rel: usize, t: &mut Tables, env: &Env) -> PgResult<()> {
+        const LIST: usize = 16;
+        const SAMPLE: u64 = 65_536;
+        // reading rows here and there costs more for each of them
+        const FEW: usize = 10;
+        let Some(op) = self.filtered(rel, env) else { return Ok(()) };
+        let What::Scan { path, file, preds, narrow } = &op.what else { unreachable!("a scan") };
+        let shape = &self.spec.shape;
+        // the column of the file that has a class
+        let column = |class: usize| -> Option<usize> {
+            let k = shape.classes[rel].iter().position(|&c| c == class)?;
+            self.keys[rel][k].iter().find_map(|e| if let BExpr::Column(c) = e.whole { Some(c) } else { None })
+        };
+        let mut more = Vec::new();
+        for &class in &shape.classes[rel] {
+            let below: Vec<usize> = shape.children(rel).filter(|&c| shape.up[c].contains(&class)).collect();
+            let (Some(column), false) = (column(class), below.is_empty()) else { continue };
+            let mut ids: Vec<Id> = t.codes[class].all();
+            for c in below.into_iter().filter(|&c| shape.up[c].len() == 1) {
+                let mut some: Vec<u32> = (0..ids.len() as u32).collect();
+                t.joiner.matching(c, std::slice::from_ref(&ids), &mut some);
+                ids = some.into_iter().map(|i| ids[i as usize]).collect();
+            }
+            let preds = t.codes[class].as_preds(&ids, column, file.fields()[column].kind, LIST);
+            // a range that has nearly all values of the column costs more than
+            // it saves
+            if let ([Pred::Cmp { value: Value::Int(lo), .. }, Pred::Cmp { value: Value::Int(hi), .. }], Some((least, most))) = (preds.as_slice(), file.bounds(column)) {
+                let span = |lo: i64, hi: i64| hi as i128 - lo as i128 + 1;
+                if span((*lo).max(least), (*hi).min(most)) * 10 > span(least, most) * 9 {
+                    continue;
+                }
+            }
+            more.extend(preds.into_iter().filter(|p| file.can_check(p)));
+        }
+        let all = [preds.as_slice(), &more].concat();
+        let err = |e| file_error(path, "reading", e);
+        // Text is worth it, and so are several columns. A number or two are read
+        // as fast as the column that would say which of them to read.
+        let worth = |keys: &[usize]| {
+            let others = || op.layout.cols.iter().filter(|c| !keys.contains(c));
+            others().any(|&c| file.fields()[c].kind == Kind::Text) || others().count() >= 3
+        };
+        // which relation leaves the fewest rows?
+        let children: Vec<(usize, Vec<usize>)> =
+            shape.children(rel).filter_map(|c| Some((c, shape.up[c].iter().map(|&k| column(k)).collect::<Option<Vec<_>>>()?))).filter(|c| worth(&c.1)).collect();
+        let mut rows = None;
+        if file.rows() >= 4 * SAMPLE && !children.is_empty() {
+            let mut best: Option<(usize, usize)> = None;
+            for (n, (c, cols)) in children.iter().enumerate() {
+                let (mut read, mut left) = (0, 0);
+                for b in file.scan_numbered(cols, &all, 0..SAMPLE).map_err(err)? {
+                    let (b, _) = b.map_err(err)?;
+                    read += b.len;
+                    left += self.matches(*c, b, t).len();
+                }
+                if read > 1024 && left * FEW <= read && best.is_none_or(|(l, _)| left < l) {
+                    best = Some((left, n));
+                }
+            }
+            if let Some((_, n)) = best {
+                let (c, cols) = &children[n];
+                let mut found: Vec<u64> = Vec::new();
+                for b in file.scan_numbered(cols, &all, 0..file.rows()).map_err(err)? {
+                    crate::interrupt::check_for_interrupts()?;
+                    let (b, numbers) = b.map_err(err)?;
+                    found.extend(self.matches(*c, b, t).into_iter().map(|r| numbers[r as usize]));
+                }
+                rows = Some(found);
+            }
+        }
+        narrow.replace(Narrow { preds: more, rows });
+        Ok(())
+    }
+
+    /// The rows of a batch of the keys of relation `child` that it has
+    fn matches(&self, child: usize, b: rustyelephant_columnar::Batch, t: &mut Tables) -> Vec<u32> {
+        let mut rows: Vec<u32> = (0..b.len as u32).collect();
+        let mut ids = Vec::with_capacity(b.columns.len());
+        for (&class, c) in self.spec.shape.up[child].iter().zip(b.columns) {
+            let v = t.codes[class].numbers(&Col::Fast(c), b.len, true);
+            rows.retain(|&r| !matches!(v[r as usize], NULL | MISSING));
+            ids.push(v);
+        }
+        t.joiner.matching(child, &ids, &mut rows);
+        rows
+    }
+
     /// Read all relations but the driver. None: one has no rows left, and so
     /// has the result.
     fn tables(&self, env: &Env) -> PgResult<Option<Tables<'_>>> {
@@ -1141,6 +1268,7 @@ impl<'p> Join<'p> {
         let classes = shape.classes.iter().flatten().max().map_or(0, |m| m + 1);
         let mut t = Tables { joiner: Joiner::new(shape), codes: (0..classes).map(|_| Codes::New).collect(), kept: self.leaves.iter().map(|_| vec![]).collect() };
         for &rel in shape.order[1..].iter().rev() {
+            self.narrow(rel, &mut t, env)?;
             let mut kept: Vec<Option<Kept>> = (0..self.leaves[rel].layout().cols.len()).map(|c| self.out.contains(&(rel, c)).then_some(Kept::New)).collect();
             let mut n = 0;
             self.leaves[rel].run(env, &mut |b| {
@@ -1166,6 +1294,16 @@ impl<'p> Join<'p> {
     fn drive(&self, env: &Env, each: &mut dyn FnMut(&mut Tables, &Batch, Vec<Vec<Id>>, Vec<u32>) -> PgResult<bool>) -> PgResult<bool> {
         let root = self.spec.shape.root();
         let (mut tables, mut empty) = (None, false);
+        // what the other relations have tells which rows of a file to read.
+        // (They are not read if it has no rows.)
+        if let Some(Op { what: What::Scan { path, file, preds, .. }, .. }) = self.filtered(root, env) {
+            if !file.any(preds).map_err(|e| file_error(path, "reading", e))? {
+                return Ok(true);
+            }
+            tables = self.tables(env)?;
+            let Some(t) = &mut tables else { return Ok(true) };
+            self.narrow(root, t, env)?;
+        }
         let more = self.leaves[root].run(env, &mut |b| {
             crate::interrupt::check_for_interrupts()?;
             // the others are read when the driver has a row, as in a hash join
@@ -1445,6 +1583,54 @@ impl Codes {
                 *self = Codes::Any(old.into_iter().map(|(d, n)| (Key(vec![d]), n)).collect());
                 self.numbers(c, len, known)
             }
+        }
+    }
+
+    /// The numbers that are given out
+    fn all(&self) -> Vec<Id> {
+        let n = match self {
+            Codes::New => 0,
+            Codes::Int { map, .. } => map.len(),
+            Codes::Text(m) => m.len(),
+            Codes::Any(m) => m.len(),
+        };
+        (1..=n as Id).collect()
+    }
+
+    /// Conditions that are true for the values with these numbers, on a
+    /// column of a file: a list, or the least and the greatest one
+    fn as_preds(&self, ids: &[Id], column: usize, kind: Kind, list: usize) -> Vec<Pred> {
+        let mut has = vec![false; self.all().len() + 1];
+        ids.iter().for_each(|&i| has[i as usize] = true);
+        match self {
+            Codes::Int { map, like, .. } => {
+                let (lo, hi) = match (kind, like) {
+                    (Kind::Int2, Datum::Int2(_) | Datum::Int4(_) | Datum::Int8(_)) => (i16::MIN as i64, i16::MAX as i64),
+                    (Kind::Int4, Datum::Int2(_) | Datum::Int4(_) | Datum::Int8(_)) => (i32::MIN as i64, i32::MAX as i64),
+                    (Kind::Int8, Datum::Int2(_) | Datum::Int4(_) | Datum::Int8(_)) => (i64::MIN, i64::MAX),
+                    (Kind::Date, Datum::Date(_)) => (-(1 << 30), 1 << 30),
+                    (Kind::Timestamp, Datum::Timestamp(_)) | (Kind::TimestampTz, Datum::TimestampTz(_)) => (-(1 << 62), 1 << 62),
+                    _ => return vec![],
+                };
+                // (the column cannot have what is outside)
+                let mut v: Vec<i64> = map.iter().filter(|x| has[*x.1 as usize]).map(|x| *x.0).collect();
+                if !matches!(kind, Kind::Int2 | Kind::Int4) && v.iter().any(|v| !(lo..=hi).contains(v)) {
+                    return vec![];
+                }
+                v.retain(|v| (lo..=hi).contains(v));
+                if v.len() <= list {
+                    v.sort_unstable();
+                    return vec![Pred::In { column, values: v.into_iter().map(Value::Int).collect() }];
+                }
+                let end = |op, v: Option<&i64>| Pred::Cmp { column, op, value: Value::Int(*v.expect("not empty")) };
+                vec![end(FileOp::Ge, v.iter().min()), end(FileOp::Le, v.iter().max())]
+            }
+            Codes::Text(m) if kind == Kind::Text && ids.len() <= list => {
+                let mut v: Vec<&String> = m.iter().filter(|x| has[*x.1 as usize]).map(|x| x.0).collect();
+                v.sort_unstable();
+                vec![Pred::In { column, values: v.into_iter().cloned().map(Value::Text).collect() }]
+            }
+            _ => vec![],
         }
     }
 

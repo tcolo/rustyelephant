@@ -10,16 +10,21 @@ use vortex::array::arrays::{BoolArray, DecimalArray, PrimitiveArray, StructArray
 use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex::buffer::{BitBuffer, Buffer};
-use vortex::dtype::{DType, DecimalDType, DecimalType, FieldNames, Nullability, PType, StructFields};
+use vortex::aggregates::stat_aggregate_fn;
+use vortex::expr::stats::{Precision, Stat};
+use vortex::dtype::{FieldPath, DType, DecimalDType, DecimalType, FieldNames, Nullability, PType, StructFields};
 use vortex::extension::datetime::{AnyTemporal, Date, TemporalMetadata, TimeUnit, Timestamp};
 use vortex::temporal::arrays::TemporalArray;
 use vortex::error::{VortexError, VortexResult};
-use vortex::expr::{Expression, and_collect, col, eq, gt, gt_eq, is_not_null, is_null, lit, lt, lt_eq, not_eq, root, select};
+use vortex::layout::scan::scan_builder::ScanBuilder;
+use vortex::expr::{BoundExpression, Expression, and_collect, col, eq, gt, gt_eq, is_not_null, is_null, lit, lt, lt_eq, not_eq, or_collect, pack, root, select};
 use vortex::file::{BlockingWriter, OpenOptionsSessionExt, VortexFile, WriteOptionsSessionExt};
 use vortex::io::runtime::BlockingRuntime;
 use vortex::io::runtime::current::{CurrentThreadRuntime, CurrentThreadWorkerPool};
 use vortex::io::session::RuntimeSessionExt;
 use vortex::mask::Mask;
+use vortex::scan::row_idx::row_idx;
+use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex::scalar::{DecimalValue, Scalar};
 use vortex::session::VortexSession;
 
@@ -145,7 +150,7 @@ impl File {
     /// Can a condition be checked by the file? (A column in another unit
     /// than ours is not worth the trouble.)
     pub fn can_check(&self, p: &Pred) -> bool {
-        let (Pred::Cmp { column, .. } | Pred::IsNull { column, .. }) = p;
+        let (Pred::Cmp { column, .. } | Pred::IsNull { column, .. } | Pred::In { column, .. }) = p;
         self.units[*column] == 1
     }
 
@@ -154,21 +159,12 @@ impl File {
         Ok(match p {
             Pred::IsNull { column, negated: false } => is_null(name(column)),
             Pred::IsNull { column, negated: true } => is_not_null(name(column)),
+            Pred::In { column, values } => {
+                let each = values.iter().map(|v| Ok(eq(name(column), lit(self.scalar(*column, v)?)))).collect::<VortexResult<Vec<_>>>()?;
+                or_collect(each).unwrap_or_else(|| lit(false))
+            }
             Pred::Cmp { column, op, value } => {
-                let DType::Struct(s, _) = self.file.dtype() else { unreachable!("checked by open") };
-                let t = s.fields().nth(*column).expect("a column of the file").with_nullability(Nullability::NonNullable);
-                let non = Nullability::NonNullable;
-                let v = match (value, &t) {
-                    (Value::Int(v), DType::Extension(e)) => match self.fields[*column].kind {
-                        Kind::Date => Scalar::try_extension_ref(e.clone(), Scalar::primitive(*v as i32 + EPOCH_DAYS, non))?,
-                        _ => Scalar::try_extension_ref(e.clone(), Scalar::primitive(*v + EPOCH_MICROS, non))?,
-                    },
-                    (Value::Int(v), _) => Scalar::primitive(*v, non).cast(&t)?,
-                    (Value::Decimal(v), DType::Decimal(d, _)) => Scalar::decimal(DecimalValue::I128(*v), *d, non),
-                    (Value::Text(v), _) => Scalar::utf8(v.as_str(), non),
-                    _ => unreachable!("a value of the column's kind"),
-                };
-                let (l, r) = (name(column), lit(v));
+                let (l, r) = (name(column), lit(self.scalar(*column, value)?));
                 match op {
                     Op::Eq => eq(l, r),
                     Op::Ne => not_eq(l, r),
@@ -181,20 +177,105 @@ impl File {
         })
     }
 
-    /// Some columns of the rows for which all the conditions are true, in
-    /// the file's order
-    pub fn scan(&self, columns: &[usize], preds: &[Pred]) -> Result<Reader> {
+    /// A value as the file has it
+    fn scalar(&self, column: usize, value: &Value) -> VortexResult<Scalar> {
+                let DType::Struct(s, _) = self.file.dtype() else { unreachable!("checked by open") };
+                let t = s.fields().nth(column).expect("a column of the file").with_nullability(Nullability::NonNullable);
+                let non = Nullability::NonNullable;
+                Ok(match (value, &t) {
+                    (Value::Int(v), DType::Extension(e)) => match self.fields[column].kind {
+                        Kind::Date => Scalar::try_extension_ref(e.clone(), Scalar::primitive(*v as i32 + EPOCH_DAYS, non))?,
+                        _ => Scalar::try_extension_ref(e.clone(), Scalar::primitive(*v + EPOCH_MICROS, non))?,
+                    },
+                    (Value::Int(v), _) => Scalar::primitive(*v, non).cast(&t)?,
+                    (Value::Decimal(v), DType::Decimal(d, _)) => Scalar::decimal(DecimalValue::I128(*v), *d, non),
+                    (Value::Text(v), _) => Scalar::utf8(v.as_str(), non),
+                    _ => unreachable!("a value of the column's kind"),
+                })
+    }
+
+    fn filters(&self, preds: &[Pred]) -> VortexResult<Option<BoundExpression>> {
+        let all = and_collect(preds.iter().map(|p| self.filter(p)).collect::<VortexResult<Vec<_>>>()?);
+        all.map(|f| f.bind(self.file.dtype()).and_then(|f| f.optimize_recursive())).transpose()
+    }
+
+    fn reader(&self, columns: &[usize], scan: ScanBuilder<ArrayRef>) -> Result<Reader> {
         let rt = &*RUNTIME;
-        let names: FieldNames = columns.iter().map(|&c| self.fields[c].name.as_str()).collect();
-        let projection = select(names, root()).bind(self.file.dtype())?.optimize_recursive()?;
-        let filter = and_collect(preds.iter().map(|p| self.filter(p)).collect::<VortexResult<Vec<_>>>()?);
-        let filter = filter.map(|f| f.bind(self.file.dtype()).and_then(|f| f.optimize_recursive())).transpose()?;
-        let scan = self.file.scan()?.with_projection(projection).with_some_filter(filter);
         Ok(Reader {
             chunks: Box::new(scan.into_array_iter(&rt.runtime)?),
             columns: columns.iter().map(|&c| (self.fields[c].kind, self.units[c])).collect(),
             ctx: rt.session.create_execution_ctx(),
         })
+    }
+
+    /// The least and the greatest value of a column of integers, dates or
+    /// timestamps, if the file says so
+    pub fn bounds(&self, column: usize) -> Option<(i64, i64)> {
+        let (stats, _) = self.file.file_stats()?.get_by_path(&FieldPath::from_name(self.fields[column].name.as_str()))?;
+        let shift = match self.fields[column].kind {
+            Kind::Date => EPOCH_DAYS as i64,
+            Kind::Timestamp | Kind::TimestampTz => EPOCH_MICROS,
+            _ => 0,
+        };
+        let end = |s: Stat| -> Option<i64> {
+            // (an inexact one is a bound too)
+            let v = match stats.get(&stat_aggregate_fn(s)?) {
+                Precision::Exact(v) | Precision::Inexact(v) => v,
+                Precision::Absent => return None,
+            };
+            let v = v.as_extension_opt().map(|e| e.to_storage_scalar()).unwrap_or(v);
+            let p = v.as_primitive_opt()?;
+            let v = match p.ptype() {
+                PType::I8 => p.typed_value::<i8>()?.into(),
+                PType::U8 => p.typed_value::<u8>()?.into(),
+                PType::I16 => p.typed_value::<i16>()?.into(),
+                PType::U16 => p.typed_value::<u16>()?.into(),
+                PType::I32 => p.typed_value::<i32>()?.into(),
+                PType::U32 => p.typed_value::<u32>()?.into(),
+                PType::I64 => p.typed_value::<i64>()?,
+                _ => return None,
+            };
+            v.checked_sub(shift)
+        };
+        (self.units[column] == 1).then_some(())?;
+        Some((end(Stat::Min)?, end(Stat::Max)?))
+    }
+
+    /// Is there a row for which all the conditions are true?
+    pub fn any(&self, preds: &[Pred]) -> Result<bool> {
+        if preds.is_empty() {
+            return Ok(self.rows() > 0);
+        }
+        let none = select(FieldNames::default(), root()).bind(self.file.dtype())?.optimize_recursive()?;
+        let scan = self.file.scan()?.with_projection(none).with_some_filter(self.filters(preds)?).with_limit(1);
+        Ok(self.reader(&[], scan)?.next().transpose()?.is_some_and(|b| b.len > 0))
+    }
+
+    /// As `scan`, of a range of the rows, with the number that each row has
+    /// in the file
+    pub fn scan_numbered(&self, columns: &[usize], preds: &[Pred], rows: std::ops::Range<u64>) -> Result<Numbered> {
+        let mut parts: Vec<(String, Expression)> = columns.iter().enumerate().map(|(i, &c)| (i.to_string(), col(self.fields[c].name.as_str()))).collect();
+        parts.push(("#".into(), row_idx()));
+        let projection = pack(parts, Nullability::NonNullable).bind(self.file.dtype())?.optimize_recursive()?;
+        let scan = self.file.scan()?.with_projection(projection).with_some_filter(self.filters(preds)?).with_row_range(rows);
+        Ok(Numbered(self.reader(columns, scan)?))
+    }
+
+    /// Some columns of the rows with these numbers, which must ascend
+    pub fn take(&self, columns: &[usize], rows: Vec<u64>) -> Result<Reader> {
+        let names: FieldNames = columns.iter().map(|&c| self.fields[c].name.as_str()).collect();
+        let projection = select(names, root()).bind(self.file.dtype())?.optimize_recursive()?;
+        let scan = self.file.scan()?.with_projection(projection).with_row_indices(StrictSortedBuffer::try_new(rows.into())?);
+        self.reader(columns, scan)
+    }
+
+    /// Some columns of the rows for which all the conditions are true, in
+    /// the file's order
+    pub fn scan(&self, columns: &[usize], preds: &[Pred]) -> Result<Reader> {
+        let names: FieldNames = columns.iter().map(|&c| self.fields[c].name.as_str()).collect();
+        let projection = select(names, root()).bind(self.file.dtype())?.optimize_recursive()?;
+        let scan = self.file.scan()?.with_projection(projection).with_some_filter(self.filters(preds)?);
+        self.reader(columns, scan)
     }
 }
 
@@ -210,6 +291,22 @@ impl Iterator for Reader {
     fn next(&mut self) -> Option<Result<Batch>> {
         let chunk = self.chunks.next()?;
         Some(chunk.map_err(Error::from).and_then(|c| self.batch(c)))
+    }
+}
+
+/// The batches of a numbered scan
+pub struct Numbered(Reader);
+
+impl Iterator for Numbered {
+    type Item = Result<(Batch, Buffer<u64>)>;
+    fn next(&mut self) -> Option<Self::Item> {
+        let chunk = self.0.chunks.next()?;
+        Some(chunk.map_err(Error::from).and_then(|c| {
+            let last = self.0.columns.len();
+            let rows = c.clone().execute::<StructArray>(&mut self.0.ctx)?;
+            let numbers = rows.unmasked_field(last).clone().execute::<PrimitiveArray>(&mut self.0.ctx)?.into_buffer::<u64>();
+            Ok((self.0.batch(rows.into_array())?, numbers))
+        }))
     }
 }
 

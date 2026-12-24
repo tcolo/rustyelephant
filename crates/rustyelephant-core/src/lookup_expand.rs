@@ -109,7 +109,7 @@ impl Shape {
         self.order[0]
     }
 
-    fn children(&self, r: usize) -> impl Iterator<Item = usize> + '_ {
+    pub fn children(&self, r: usize) -> impl Iterator<Item = usize> + '_ {
         (0..self.parent.len()).filter(move |&t| self.parent[t] == Some(r))
     }
 
@@ -370,6 +370,20 @@ impl<'s> Joiner<'s> {
                 });
             }
         }
+    }
+
+    /// Lookup in one relation only: `ids` has a column for each class that it
+    /// shares with its parent, in the order of the shape's `up`
+    pub fn matching(&mut self, child: usize, ids: &[Vec<Id>], rows: &mut Vec<u32>) {
+        let slot = self.up_slot[child];
+        self.ready(slot);
+        let up = &self.shape.up[child];
+        let Slot { classes, index, .. } = &self.slots[slot];
+        let (index, cur) = (index.as_ref().expect("just made"), &mut self.cur);
+        rows.retain(|&r| {
+            up.iter().zip(ids).for_each(|(&c, ids)| cur[c] = ids[r as usize]);
+            !index.lookup(classes, cur).is_empty()
+        });
     }
 
     /// Add rows that survive

@@ -329,7 +329,7 @@ fn joins() {
         let want = go("off", "off", &from(&mut |_| false));
         let some = r.below(n);
         for sql in [from(&mut |_| true), from(&mut |i| i == some), from(&mut |i| i != some)] {
-            for (diamond, vectorize) in [("on", "on"), ("force", "on"), ("on", "off"), ("off", "on")] {
+            for (diamond, vectorize) in [("on", "on"), ("on", "on; SET rustyelephant.join_filters = off"), ("force", "on; RESET rustyelephant.join_filters"), ("on", "off"), ("off", "on")] {
                 assert_eq!(go(diamond, vectorize, &sql), want, "{diamond} {vectorize}: {sql}");
             }
         }
@@ -344,6 +344,7 @@ fn joins() {
     run(&mut s, "RESET ALL").unwrap();
     let one = |s: &mut Session, sql: &str| run(s, sql).unwrap();
     assert_eq!(one(&mut s, &format!("SELECT x.a FROM read_vortex('{big}') x JOIN dim y ON x.a = y.a LIMIT 7")).len(), 7);
+    run(&mut s, "SET rustyelephant.join_filters = off").unwrap();
     let plan = one(&mut s, &format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT y.c, count(*) FROM dim y JOIN read_vortex('{big}') x ON x.a = y.a GROUP BY 1"));
     let plan: Vec<String> = plan.into_iter().map(|r| r[0].to_text().unwrap()).collect();
     let total = one(&mut s, "SELECT count(*) FROM big x JOIN dim y ON x.a = y.a")[0][0].to_text().unwrap();
@@ -356,8 +357,69 @@ fn joins() {
         let want = text(one(&mut s, &sql("big")));
         assert_eq!(text(one(&mut s, &sql(&format!("read_vortex('{big}')")))), want, "{tail}");
     }
+    run(&mut s, "RESET rustyelephant.join_filters").unwrap();
     let lateral = |x: &str, y: &str| format!("SELECT v.a, q.* FROM s1 v, LATERAL (SELECT count(*), sum(x.d) FROM {x} x, {y} y WHERE x.a = y.a AND y.b = v.b) q");
     let want = text(one(&mut s, &lateral("big", "dim")));
     assert_eq!(text(one(&mut s, &lateral(&format!("read_vortex('{big}')"), &format!("read_vortex('{dim}')")))), want);
     assert_eq!(text(one(&mut s, &lateral(&format!("read_vortex('{big}')"), "dim"))), want);
+}
+
+/// A file that is large enough to read its join columns first
+#[test]
+fn join_filters() {
+    let files = Files::new("filters");
+    let mut s = Session::new(Database::new("postgres"), "postgres");
+    let must = |s: &mut Session, sql: &str| run(s, sql).unwrap_or_else(|e| panic!("{e}: {sql}"));
+    must(&mut s, "CREATE TABLE f (id int, a int, b bigint, c text, d date, p numeric(10,2))");
+    for i in 0..3 {
+        // (NULLs, and values that come in order)
+        must(&mut s, &format!("INSERT INTO f SELECT g, nullif((g * 7919::bigint % 20000)::int, 13), g % 5000, 'c' || g % 300, date '2000-01-01' + g / 1000, g / 100.0 FROM generate_series({}, {}) g", i * 100_000 + 1, (i + 1) * 100_000));
+    }
+    must(&mut s, "CREATE TABLE x AS SELECT g AS a, 'n' || g % 25 AS n, g::bigint * 2 AS w, 'c' || g AS c, date '2000-01-01' + g AS d FROM generate_series(0, 19999) g");
+    for t in ["f", "x"] {
+        must(&mut s, &format!("COPY {t} TO '{}' (FORMAT vortex)", files.path(t)));
+    }
+    let (f, x) = (format!("read_vortex('{}')", files.path("f")), format!("read_vortex('{}')", files.path("x")));
+    let explain = |s: &mut Session, sql: &str| -> u64 {
+        // the rows that the scan of f gave
+        let plan = must(s, &format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {sql}"));
+        let line = plan.into_iter().map(|r| r[0].to_text().unwrap()).find(|l| l.contains("read_vortex f ")).expect("the scan");
+        // ("never executed": none)
+        line.split("rows=").nth(1).map_or(0, |n| n.split('.').next().unwrap().parse().unwrap())
+    };
+    let mut few = 0;
+    for tail in [
+        // read first: one row in 25, and by two relations
+        "F f JOIN X x ON f.a = x.a WHERE x.n = 'n3'",
+        "F f, X x, X y WHERE f.a = x.a AND f.b = y.w AND x.n = 'n3' AND y.n = 'n4'",
+        "F f, X x, X y WHERE f.a = x.a AND f.b = y.w AND x.n = 'n3' AND f.id % 3 = 1 AND f.p > 100 AND f.p < y.a",
+        // a list, a range, text, dates
+        "F f JOIN X x ON f.a = x.a WHERE x.a IN (5, 13, 77)",
+        "F f JOIN X x ON f.c = x.c WHERE x.a < 9",
+        "F f JOIN X x ON f.d = x.d WHERE x.a BETWEEN 100 AND 150",
+        "F f JOIN X x ON f.d = x.d AND f.a = x.a",
+        "F f JOIN X x ON f.a = x.a AND f.b = x.w WHERE x.n = 'n7'",
+        // nothing, and everything
+        "F f JOIN X x ON f.a = x.a WHERE x.a = 13",
+        "F f JOIN X x ON f.a = x.a WHERE x.a > 100000",
+        "F f JOIN X x ON f.a = x.a",
+        "F f JOIN X x ON f.a + 1 = x.a WHERE x.n = 'n3'",
+        // a chain: x is narrowed by y, and f by what is left of x
+        "F f JOIN X x ON f.b = x.a JOIN X y ON x.w = y.a WHERE y.n = 'n1'",
+    ] {
+        let sql = |f: &str, x: &str| format!("SELECT count(*), sum(f.p), min(f.c), max(f.d), min(f.id), sum(x.w) FROM {}", tail.replace("F f", &format!("{f} f")).replace("X x", &format!("{x} x")).replace("X y", &format!("{x} y")));
+        let want = must(&mut s, &sql("f", "x"));
+        for (a, b) in [(f.as_str(), x.as_str()), (f.as_str(), "x"), ("f", x.as_str())] {
+            for on in ["on", "off"] {
+                must(&mut s, &format!("SET rustyelephant.join_filters = {on}"));
+                assert_eq!(must(&mut s, &sql(a, b)), want, "{on}: {}", sql(a, b));
+            }
+        }
+        must(&mut s, "RESET rustyelephant.join_filters");
+        few += (explain(&mut s, &sql(&f, "x")) < 300_000 / 10) as usize;
+    }
+    assert!(few >= 8, "{few}");
+    // the same rows, in the same order
+    let sql = |on: &str| format!("SET rustyelephant.join_filters = {on}; SELECT f.id, x.n FROM {f} f JOIN x ON f.a = x.a WHERE x.n = 'n3'");
+    assert_eq!(must(&mut s, &sql("on")), must(&mut s, &sql("off")));
 }

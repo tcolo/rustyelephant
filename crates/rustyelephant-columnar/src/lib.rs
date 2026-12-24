@@ -280,6 +280,8 @@ pub enum Pred {
     /// (true only if the column is not NULL)
     Cmp { column: usize, op: Op, value: Value },
     IsNull { column: usize, negated: bool },
+    /// one of some values
+    In { column: usize, values: Vec<Value> },
 }
 
 /// What went wrong: with the file system, or with what is in the file
