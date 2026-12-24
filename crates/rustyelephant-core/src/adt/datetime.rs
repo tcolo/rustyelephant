@@ -319,6 +319,44 @@ fn decode_units(token: &str) -> (T, i32) {
     search(token, DELTA_TOKENS).unwrap_or((T::Unknown, 0))
 }
 
+/// The name of a field of date_part() and the like: DecodeUnits(), then
+/// DecodeSpecial(). None when it is not one.
+pub fn unit_name(token: &str) -> Option<&'static str> {
+    let val = match search(token, DELTA_TOKENS) {
+        Some((T::Units, v)) => v,
+        _ => match decode_special(token) {
+            (T::Units | T::Reserv, v) => v,
+            _ => return None,
+        },
+    };
+    Some(match val {
+        DTK_MICROSEC => "microseconds",
+        DTK_MILLISEC => "milliseconds",
+        DTK_SECOND => "second",
+        DTK_MINUTE => "minute",
+        DTK_HOUR => "hour",
+        DTK_DAY => "day",
+        DTK_WEEK => "week",
+        DTK_MONTH => "month",
+        DTK_QUARTER => "quarter",
+        DTK_YEAR => "year",
+        DTK_DECADE => "decade",
+        DTK_CENTURY => "century",
+        DTK_MILLENNIUM => "millennium",
+        DTK_EPOCH => "epoch",
+        DTK_DOW => "dow",
+        DTK_DOY => "doy",
+        DTK_ISODOW => "isodow",
+        DTK_ISOYEAR => "isoyear",
+        DTK_JULIAN => "julian",
+        DTK_TZ => "timezone",
+        DTK_TZ_HOUR => "timezone_hour",
+        DTK_TZ_MINUTE => "timezone_minute",
+        // known, but not a field of anything
+        _ => "special",
+    })
+}
+
 /// struct pg_tm with its fsec
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PgTm {

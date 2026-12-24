@@ -3269,39 +3269,41 @@ impl<'a> Parser<'a> {
     }
 
     /// interval field qualifier: YEAR | MONTH | DAY | HOUR | MINUTE | SECOND [TO ...]
-    fn interval_qualifier(&mut self) -> Option<String> {
-        const FIELDS: [&str; 6] = ["year", "month", "day", "hour", "minute", "second"];
-        let mut last = None;
-        if let Token::Word(w) = self.peek().clone() {
-            if FIELDS.contains(&w.as_str()) {
-                self.next();
-                last = Some(w);
-                if self.eat_kw("to") {
-                    if let Token::Word(w2) = self.peek().clone() {
-                        if FIELDS.contains(&w2.as_str()) {
-                            self.next();
-                            last = Some(w2);
-                        }
-                    }
-                }
-                if last.as_deref() == Some("second") && self.peek() == &Token::LParen {
-                    self.next();
-                    self.next();
-                    let _ = self.expect(&Token::RParen);
-                }
-            }
+    /// opt_interval: the fields of the typmod, and the precision
+    fn interval_qualifier(&mut self) -> Option<(u32, Option<u32>)> {
+        use crate::adt::datetime as dt;
+        const FIELDS: [(&str, u32); 6] =
+            [("year", dt::INTERVAL_YEAR), ("month", dt::INTERVAL_MONTH), ("day", dt::INTERVAL_DAY), ("hour", dt::INTERVAL_HOUR), ("minute", dt::INTERVAL_MINUTE), ("second", dt::INTERVAL_SECOND)];
+        let find = |t: &Token| if let Token::Word(w) = t { FIELDS.iter().position(|f| f.0 == w) } else { None };
+        let first = find(self.peek())?;
+        self.next();
+        let mut last = first;
+        if self.is_kw("to")
+            && let Some(l) = find(self.peek_at(1)).filter(|l| *l > first && (first == 0) == (*l == 1))
+        {
+            self.next();
+            self.next();
+            last = l;
         }
-        last
+        let mut precision = None;
+        if last == 5 && self.eat(&Token::LParen) {
+            if let Token::Integer(n) = self.next() {
+                precision = n.parse().ok();
+            }
+            let _ = self.expect(&Token::RParen);
+        }
+        Some((FIELDS[first..=last].iter().fold(0, |m, f| m | f.1), precision))
     }
 
-    /// INTERVAL '2' HOUR: a bare number takes the qualifier's unit, and
-    /// fields below the qualifier are dropped.
+    /// INTERVAL 'x' fields: what interval_in() with that typmod gives, in
+    /// a form that every IntervalStyle reads
     fn apply_interval_qualifier(&mut self, lit: String) -> PgResult<String> {
-        let Some(field) = self.interval_qualifier() else { return Ok(lit) };
-        let text = if lit.trim().parse::<f64>().is_ok() { format!("{lit} {field}") } else { lit };
-        let iv = crate::datetime::interval_in(&text)?;
-        let t = if field == "second" { iv } else { crate::datetime::trunc_interval(&field, &iv)? };
-        Ok(crate::datetime::interval_out(&t))
+        let Some((range, precision)) = self.interval_qualifier() else { return Ok(lit) };
+        let v = crate::datetime::adjust_interval(crate::datetime::interval_in_range(&lit, range)?, range, precision);
+        if !v.is_finite() {
+            return Ok(lit);
+        }
+        Ok(crate::adt::datetime::encode_interval(v.months, v.days, v.micros, Default::default()))
     }
 
     /// ViewStmt, after CREATE [OR REPLACE] [TEMP] VIEW
@@ -5246,7 +5248,7 @@ impl<'a> Parser<'a> {
         match self.peek() {
             Token::Word(w) => match w.as_str() {
                 "or" => Some((Prec::Or, Infix::Or)),
-                "at" if self.is_kw_at(1, "time") && self.is_kw_at(2, "zone") => Some((Prec::At, Infix::AtTimeZone)),
+                "at" if (self.is_kw_at(1, "time") && self.is_kw_at(2, "zone")) || self.is_kw_at(1, "local") => Some((Prec::At, Infix::AtTimeZone)),
                 "and" => Some((Prec::And, Infix::And)),
                 "operator" if self.peek_at(1) == &Token::LParen => Some((Prec::Other, Infix::Operator)),
                 "collate" => Some((Prec::Collate, Infix::Collate)),
@@ -5316,10 +5318,14 @@ impl<'a> Parser<'a> {
 
             Infix::AtTimeZone => {
                 self.next();
-                self.next();
-                self.next();
-                let zone = self.expr_prec(Prec::At.next())?;
-                Ok(Expr::Func { name: "pg_catalog.timezone".into(), args: vec![zone, left], star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: true, loc: at })
+                let args = if self.eat_kw("local") {
+                    vec![left]
+                } else {
+                    self.next();
+                    self.next();
+                    vec![self.expr_prec(Prec::At.next())?, left]
+                };
+                Ok(Expr::Func { name: "pg_catalog.timezone".into(), args, star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: true, loc: at })
             }
             Infix::Cast => {
                 self.next();
@@ -5662,7 +5668,7 @@ impl<'a> Parser<'a> {
                 let Token::String(s) = self.next() else { unreachable!() };
                 Ok(Expr::Cast { expr: Box::new(Expr::Literal(Literal::String(s), self.loc_back(1))), type_name, loc: Loc::NONE })
             }
-            "date" | "time" | "timestamp" | "timestamptz" | "interval" => {
+            "date" | "time" | "timetz" | "timestamp" | "timestamptz" | "interval" => {
                 // typed literal: TIMESTAMP [(p)] [WITH[OUT] TIME ZONE] 'x', INTERVAL 'x' [qualifier]
                 let save = self.i;
                 if let Ok(type_name) = self.type_name() {

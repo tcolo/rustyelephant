@@ -227,11 +227,9 @@ fn check_timezone(use_tz: bool, from: &str, to: &str) -> PgResult<()> {
         .with_hint("Use *_tz() function for time zone support."))
 }
 
-/// time_timetz(): with the session's offset of today
 fn time_timetz(t: i64) -> DateTime {
-    let tz = session_tz();
-    let today = tz_to_local(crate::datetime::ctx().txn_start, &tz).0.div_euclid(USECS_PER_DAY) * USECS_PER_DAY;
-    DateTime { ty: T::TimeTz, value: t, tz: ((today + t - local_to_tz(today + t, &tz)) / USECS_PER_SEC) as i32 }
+    let (value, tz) = crate::datetime::time_timetz(t);
+    DateTime { ty: T::TimeTz, value, tz }
 }
 
 /// compareDatetime(): None when the types cannot be compared
@@ -241,11 +239,7 @@ fn compare_datetime(a: &DateTime, b: &DateTime, use_tz: bool) -> PgResult<Option
         Ok(t) => local_to_tz(t, &session_tz()) as i128,
         Err(_) => t,
     };
-    // timetz_cmp()
-    let timetz = |a: &DateTime, b: &DateTime| {
-        let utc = |d: &DateTime| d.value - d.tz as i64 * USECS_PER_SEC;
-        utc(a).cmp(&utc(b)).then(b.tz.cmp(&a.tz))
-    };
+    let timetz = |a: &DateTime, b: &DateTime| crate::datetime::timetz_cmp((a.value, a.tz), (b.value, b.tz));
     Ok(Some(match (a.ty, b.ty) {
         (T::Date, T::Date) | (T::Time, T::Time) | (T::Timestamp, T::Timestamp) | (T::TimestampTz, T::TimestampTz) => a.value.cmp(&b.value),
         (T::TimeTz, T::TimeTz) => timetz(a, b),

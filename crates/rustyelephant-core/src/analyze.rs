@@ -3275,6 +3275,7 @@ impl<'a> Binder<'a> {
         let kind = |t: &DataType| match t {
             T::Date => 'D',
             T::Time(_) => 'T',
+            T::TimeTz(_) => 'E',
             T::Timestamp(_) => 'S',
             T::TimestampTz(_) => 'Z',
             T::Interval => 'I',
@@ -3291,6 +3292,11 @@ impl<'a> Binder<'a> {
             ("+", 'I', 'D') => Some((DateAddInterval, true, T::Date, iv.clone(), ts.clone())),
             ("+", 'D', 'T') => Some((DateAddTime, false, T::Date, T::Time(None), ts.clone())),
             ("+", 'T', 'D') => Some((DateAddTime, true, T::Date, T::Time(None), ts.clone())),
+            ("+", 'D', 'E') => Some((DateAddTimeTz, false, T::Date, T::TimeTz(None), tz.clone())),
+            ("+", 'E', 'D') => Some((DateAddTimeTz, true, T::Date, T::TimeTz(None), tz.clone())),
+            ("+", 'E', 'I') => Some((TimeAddInterval, false, T::TimeTz(None), iv.clone(), T::TimeTz(None))),
+            ("+", 'I', 'E') => Some((TimeAddInterval, true, T::TimeTz(None), iv.clone(), T::TimeTz(None))),
+            ("-", 'E', 'I') => Some((TimeSubInterval, false, T::TimeTz(None), iv.clone(), T::TimeTz(None))),
             ("+", 'S', 'I') => Some((TsAddInterval, false, ts.clone(), iv.clone(), ts.clone())),
             ("+", 'I', 'S') => Some((TsAddInterval, true, ts.clone(), iv.clone(), ts.clone())),
             ("+", 'Z', 'I') => Some((TstzAddInterval, false, tz.clone(), iv.clone(), tz.clone())),
@@ -3973,6 +3979,8 @@ pub fn is_input_error(e: &PgError) -> bool {
         || (e.sqlstate == "42601" && (e.message.ends_with("of jsonpath input") || e.message == "invalid input syntax for type jsonpath" || e.message.starts_with("@ is not allowed in root") || e.message.starts_with("LAST is allowed only")))
         || (e.sqlstate == "0A000" && e.message.starts_with("XQuery \"x\" flag"))
         || e.sqlstate == "2201B"
+        // DateTimeParseError(DTERR_BAD_TIMEZONE)
+        || (e.sqlstate == "22023" && e.message.starts_with("time zone \"") && e.message.ends_with("not recognized"))
 }
 
 pub fn own_location(e: &Expr) -> Option<usize> {
@@ -4053,6 +4061,7 @@ fn base_type(t: &DataType) -> DataType {
         DataType::Varchar(_) => DataType::Varchar(None),
         DataType::Numeric(_) => DataType::Numeric(None),
         DataType::Time(_) => DataType::Time(None),
+        DataType::TimeTz(_) => DataType::TimeTz(None),
         DataType::Timestamp(_) => DataType::Timestamp(None),
         DataType::TimestampTz(_) => DataType::TimestampTz(None),
         other => other.clone(),
@@ -5291,8 +5300,8 @@ impl Binder<'_> {
                 let (f, ty) = match op {
                     SvfOp::CurrentTimestamp => (ScalarFunc::Dt(DtOp::Now), T::TimestampTz(None)),
                     SvfOp::CurrentDate => (ScalarFunc::Dt(DtOp::CurrentDate), T::Date),
-                    // current_time is time with time zone in PostgreSQL; plain time here
-                    SvfOp::CurrentTime | SvfOp::Localtime => (ScalarFunc::Dt(DtOp::LocalTime), T::Time(None)),
+                    SvfOp::CurrentTime => (ScalarFunc::Dt(DtOp::CurrentTime), T::TimeTz(None)),
+                    SvfOp::Localtime => (ScalarFunc::Dt(DtOp::LocalTime), T::Time(None)),
                     SvfOp::Localtimestamp => (ScalarFunc::Dt(DtOp::LocalTimestamp), T::Timestamp(None)),
                     SvfOp::CurrentRole | SvfOp::CurrentUser | SvfOp::User => (ScalarFunc::CurrentUser, T::Name),
                     SvfOp::SessionUser => (ScalarFunc::SessionUser, T::Name),
@@ -5303,6 +5312,7 @@ impl Binder<'_> {
                 let prec = u32::try_from(typmod).ok();
                 let to = match ty {
                     T::Time(_) if prec.is_some() => T::Time(prec.map(|p| p as _)),
+                    T::TimeTz(_) if prec.is_some() => T::TimeTz(prec.map(|p| p as _)),
                     T::Timestamp(_) if prec.is_some() => T::Timestamp(prec.map(|p| p as _)),
                     T::TimestampTz(_) if prec.is_some() => T::TimestampTz(prec.map(|p| p as _)),
                     _ => return Ok((e, ty)),

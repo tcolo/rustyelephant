@@ -381,7 +381,8 @@ fn parse_posix(s: &str) -> Option<PosixRule> {
             while *i < b.len() && b[*i].is_ascii_alphabetic() {
                 *i += 1;
             }
-            if *i - start < 3 {
+            // (as in tzparse(), a number alone is an offset without a name)
+            if *i - start < 3 && !(*i == 0 && !b.is_empty()) {
                 return None;
             }
             Some(s[start..*i].to_string())
@@ -874,8 +875,40 @@ pub fn timetz_in(s: &str) -> PgResult<(i64, i32)> {
     Ok((d.tm.time(), -d.tz))
 }
 
+/// time_timetz(): with the session's offset of today
+pub fn time_timetz(t: i64) -> (i64, i32) {
+    let tz = session_tz();
+    let today = tz_to_local(ctx().txn_start, &tz).0.div_euclid(USECS_PER_DAY) * USECS_PER_DAY;
+    (t, ((today + t - local_to_tz(today + t, &tz)) / USECS_PER_SEC) as i32)
+}
+
+/// timetz_cmp_internal(): by the time in UTC, then by the zone
+pub fn timetz_cmp(a: (i64, i32), b: (i64, i32)) -> Ordering {
+    let utc = |x: (i64, i32)| x.0 - x.1 as i64 * USECS_PER_SEC;
+    utc(a).cmp(&utc(b)).then(b.1.cmp(&a.1))
+}
+
 pub fn interval_in(s: &str) -> PgResult<Interval> {
     interval_in_range(s, crate::adt::datetime::INTERVAL_FULL_RANGE)
+}
+
+/// AdjustIntervalForTypmod()
+pub fn adjust_interval(mut v: Interval, range: u32, precision: Option<u32>) -> Interval {
+    use crate::adt::datetime::{INTERVAL_DAY, INTERVAL_HOUR, INTERVAL_MINUTE, INTERVAL_MONTH, INTERVAL_SECOND, INTERVAL_YEAR};
+    if !v.is_finite() {
+        return v;
+    }
+    let least = [INTERVAL_SECOND, INTERVAL_MINUTE, INTERVAL_HOUR, INTERVAL_DAY, INTERVAL_MONTH, INTERVAL_YEAR].into_iter().find(|f| range & f != 0);
+    match least {
+        Some(INTERVAL_YEAR) => v = Interval { months: v.months / 12 * 12, days: 0, micros: 0 },
+        Some(INTERVAL_MONTH) => (v.days, v.micros) = (0, 0),
+        Some(INTERVAL_DAY) => v.micros = 0,
+        Some(INTERVAL_HOUR) => v.micros = v.micros / USECS_PER_HOUR * USECS_PER_HOUR,
+        Some(INTERVAL_MINUTE) => v.micros = v.micros / USECS_PER_MINUTE * USECS_PER_MINUTE,
+        _ => {}
+    }
+    v.micros = crate::types::round_prec(v.micros, precision);
+    v
 }
 
 /// interval_in(); `range`: the fields of the typmod
@@ -1194,31 +1227,7 @@ pub fn age(a: i64, b: i64) -> PgResult<Interval> {
 
 /// Normalize a field name (with aliases and plurals).
 pub fn field_name(s: &str) -> Option<&'static str> {
-    Some(match s.to_ascii_lowercase().trim() {
-        "microsecond" | "microseconds" | "us" | "usec" | "usecs" | "useconds" => "microseconds",
-        "millisecond" | "milliseconds" | "ms" | "msec" | "msecs" | "mseconds" => "milliseconds",
-        "second" | "seconds" | "s" | "sec" | "secs" => "second",
-        "minute" | "minutes" | "m" | "min" | "mins" => "minute",
-        "hour" | "hours" | "h" | "hr" | "hrs" => "hour",
-        "day" | "days" | "d" => "day",
-        "week" | "weeks" | "w" => "week",
-        "month" | "months" | "mon" | "mons" => "month",
-        "quarter" | "qtr" => "quarter",
-        "year" | "years" | "y" | "yr" | "yrs" => "year",
-        "decade" | "decades" => "decade",
-        "century" | "centuries" => "century",
-        "millennium" | "millennia" | "millenniums" => "millennium",
-        "epoch" => "epoch",
-        "dow" => "dow",
-        "doy" => "doy",
-        "isodow" => "isodow",
-        "isoyear" => "isoyear",
-        "julian" => "julian",
-        "timezone" => "timezone",
-        "timezone_hour" => "timezone_hour",
-        "timezone_minute" => "timezone_minute",
-        _ => return None,
-    })
+    crate::adt::datetime::unit_name(&s.to_ascii_lowercase())
 }
 
 fn bad_unit(f: &str, ty: &str) -> PgError {
@@ -1373,7 +1382,11 @@ pub fn ts_field(f: &str, local: i64, utc: Option<i64>, zone: Option<i32>, ty: &s
         "isodow" => Field::Int((days + 3).rem_euclid(7) + 1),
         "doy" => Field::Int(days - days_from_civil(tm.year, 1, 1) + 1),
         "week" => Field::Int(iso_week(days).1),
-        "isoyear" => Field::Int(iso_week(days).0),
+        // there is no year 0
+        "isoyear" => Field::Int(match iso_week(days).0 {
+            y if y > 0 => y,
+            y => y - 1,
+        }),
         "julian" => {
             let frac = local.rem_euclid(USECS_PER_DAY);
             if frac == 0 {
@@ -1406,7 +1419,16 @@ impl Field {
 pub fn interval_field(f: &str, iv: &Interval) -> PgResult<Field> {
     let name = field_name(f).ok_or_else(|| PgError::new(code::INVALID_PARAMETER_VALUE, format!("unit \"{f}\" not recognized for type interval")))?;
     let t = iv.micros;
+    if !iv.is_finite() {
+        // NonFiniteIntervalPart()
+        return match name {
+            "microseconds" | "milliseconds" | "second" | "minute" | "week" | "month" | "quarter" => Ok(Field::Null),
+            "hour" | "day" | "year" | "decade" | "century" | "millennium" | "epoch" => Ok(Field::Inf(*iv == Interval::NOBEGIN)),
+            _ => Err(bad_unit(f, "interval")),
+        };
+    }
     Ok(match name {
+        "week" => Field::Int((iv.days / 7) as i64),
         "microseconds" => Field::Int(t % USECS_PER_MINUTE),
         "milliseconds" => Field::Scaled((t % USECS_PER_MINUTE) as i128, 3),
         "second" => Field::Scaled((t % USECS_PER_MINUTE) as i128, 6),

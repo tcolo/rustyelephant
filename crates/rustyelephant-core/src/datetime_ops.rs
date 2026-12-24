@@ -23,6 +23,14 @@ pub enum DtOp {
     TimeAddInterval,
     TimeSubInterval,
     TimeDiff,
+    DateAddTimeTz,
+    CurrentTime,
+    /// date_bin(): 2 timestamp, 3 timestamptz
+    DateBin(u8),
+    /// AT LOCAL: 1 timestamptz, 2 timestamp, 3 timetz
+    AtLocal(u8),
+    /// timezone(zone, timetz): false zone's name, true an interval
+    TimeTzZone(bool),
     IntervalAdd,
     IntervalSub,
     IntervalNeg,
@@ -70,7 +78,7 @@ pub enum DtOp {
 fn i(d: &Datum) -> i64 {
     match d {
         Datum::Date(v) => *v as i64,
-        Datum::Time(v) | Datum::Timestamp(v) | Datum::TimestampTz(v) => *v,
+        Datum::Time(v) | Datum::TimeTz(v, _) | Datum::Timestamp(v) | Datum::TimestampTz(v) => *v,
         other => other.as_i64().unwrap_or(0),
     }
 }
@@ -149,17 +157,24 @@ fn extract(field: &str, x: &Datum, kind: u8, numeric: bool) -> PgResult<Datum> {
                 f => f,
             }
         }
-        1 => {
+        1 | 5 => {
             let t = i(x);
-            let name = field_name(field).ok_or_else(|| PgError::new(code::INVALID_PARAMETER_VALUE, format!("unit \"{field}\" not recognized for type time without time zone")))?;
+            let (ty, zone) = match x {
+                Datum::TimeTz(_, z) => ("time with time zone", Some(*z as i64)),
+                _ => ("time without time zone", None),
+            };
+            let name = field_name(field).ok_or_else(|| PgError::new(code::INVALID_PARAMETER_VALUE, format!("unit \"{field}\" not recognized for type {ty}")))?;
             match name {
                 "microseconds" => Field::Int(t % USECS_PER_MINUTE),
                 "milliseconds" => Field::Scaled((t % USECS_PER_MINUTE) as i128, 3),
                 "second" => Field::Scaled((t % USECS_PER_MINUTE) as i128, 6),
                 "minute" => Field::Int(t % USECS_PER_HOUR / USECS_PER_MINUTE),
                 "hour" => Field::Int(t / USECS_PER_HOUR),
-                "epoch" => Field::Scaled(t as i128, 6),
-                _ => return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("unit \"{field}\" not supported for type time without time zone"))),
+                "epoch" => Field::Scaled((t - zone.unwrap_or(0) * USECS_PER_SEC) as i128, 6),
+                "timezone" if zone.is_some() => Field::Int(zone.unwrap_or(0)),
+                "timezone_hour" if zone.is_some() => Field::Int(zone.unwrap_or(0) / 3600),
+                "timezone_minute" if zone.is_some() => Field::Int(zone.unwrap_or(0) / 60 % 60),
+                _ => return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("unit \"{field}\" not supported for type {ty}"))),
             }
         }
         2 => ts_field(field, i(x), None, None, "timestamp without time zone")?,
@@ -200,8 +215,71 @@ pub fn call(op: DtOp, a: &[Datum]) -> PgResult<Datum> {
         TsDiff | TstzDiff => Datum::Interval(timestamp_diff(i(&a[0]), i(&a[1]))?),
         TstzAddInterval => Datum::TimestampTz(timestamptz_add(i(&a[0]), &iv(&a[1]))?),
         TstzSubInterval => Datum::TimestampTz(timestamptz_add(i(&a[0]), &interval_neg(&iv(&a[1]))?)?),
-        TimeAddInterval => Datum::Time((i(&a[0]) + iv(&a[1]).micros).rem_euclid(USECS_PER_DAY)),
-        TimeSubInterval => Datum::Time((i(&a[0]) - iv(&a[1]).micros).rem_euclid(USECS_PER_DAY)),
+        TimeAddInterval | TimeSubInterval => {
+            let v = iv(&a[1]);
+            if !v.is_finite() {
+                let m = if op == TimeAddInterval { "cannot add infinite interval to time" } else { "cannot subtract infinite interval from time" };
+                return Err(PgError::new(code::DATETIME_VALUE_OUT_OF_RANGE, m));
+            }
+            let by = v.micros % USECS_PER_DAY;
+            let t = (i(&a[0]) + if op == TimeAddInterval { by } else { -by }).rem_euclid(USECS_PER_DAY);
+            match a[0] {
+                Datum::TimeTz(_, z) => Datum::TimeTz(t, z),
+                _ => Datum::Time(t),
+            }
+        }
+        DateAddTimeTz => {
+            let Datum::TimeTz(t, z) = a[1] else { return Ok(Datum::Null) };
+            match date_to_ts(i(&a[0]) as i32) {
+                d @ (TS_NOBEGIN | TS_NOEND) => Datum::TimestampTz(d),
+                d => {
+                    let r = d.checked_add(t - z as i64 * USECS_PER_SEC).filter(|r| ts_in_range(*r));
+                    Datum::TimestampTz(r.ok_or_else(|| PgError::new(code::DATETIME_VALUE_OUT_OF_RANGE, "date out of range for timestamp"))?)
+                }
+            }
+        }
+        CurrentTime => {
+            let (local, off, _) = tz_to_local(ctx().txn_start, &tz);
+            Datum::TimeTz(local.rem_euclid(USECS_PER_DAY), off)
+        }
+        DateBin(_) => {
+            // timestamp_bin()
+            let (stride, t, origin) = (iv(&a[0]), i(&a[1]), i(&a[2]));
+            let bad = |state: &'static str, m: &str| Err(PgError::new(state, m));
+            const RANGE: &str = code::DATETIME_VALUE_OUT_OF_RANGE;
+            if t == TS_NOBEGIN || t == TS_NOEND {
+                return Ok(a[1].clone());
+            }
+            if origin == TS_NOBEGIN || origin == TS_NOEND {
+                return bad(RANGE, "origin out of range");
+            }
+            if !stride.is_finite() {
+                return bad(RANGE, "timestamps cannot be binned into infinite intervals");
+            }
+            if stride.months != 0 {
+                return bad(code::FEATURE_NOT_SUPPORTED, "timestamps cannot be binned into intervals containing months or years");
+            }
+            let usecs = (stride.days as i64).checked_mul(USECS_PER_DAY).and_then(|d| d.checked_add(stride.micros));
+            let Some(usecs) = usecs else { return bad(RANGE, "interval out of range") };
+            if usecs <= 0 {
+                return bad(RANGE, "stride must be greater than zero");
+            }
+            let Some(diff) = t.checked_sub(origin) else { return bad(RANGE, "interval out of range") };
+            let r = origin.checked_add(diff.div_euclid(usecs) * usecs).filter(|r| ts_in_range(*r));
+            let Some(r) = r else { return bad(RANGE, "timestamp out of range") };
+            if matches!(a[1], Datum::TimestampTz(_)) { Datum::TimestampTz(r) } else { Datum::Timestamp(r) }
+        }
+        AtLocal(k) => match (k, &a[0]) {
+            (1, Datum::TimestampTz(t)) => Datum::Timestamp(tz_to_local(*t, &tz).0),
+            (_, Datum::Timestamp(t)) => Datum::TimestampTz(local_to_tz(*t, &tz)),
+            (_, Datum::TimeTz(t, z)) => timetz_at(*t, *z, tz_to_local(ctx().txn_start, &tz).1),
+            _ => Datum::Null,
+        },
+        TimeTzZone(interval) => {
+            let Datum::TimeTz(t, z) = a[1] else { return Ok(Datum::Null) };
+            let off = if interval { interval_zone(&iv(&a[0]))? } else { tz_to_local(ctx().txn_start, &zone_arg(&a[0])?).1 };
+            timetz_at(t, z, off)
+        }
         TimeDiff => Datum::Interval(Interval { months: 0, days: 0, micros: i(&a[0]) - i(&a[1]) }),
         IntervalAdd => Datum::Interval(interval_add(&iv(&a[0]), &iv(&a[1]))?),
         IntervalSub => Datum::Interval(interval_add(&iv(&a[0]), &interval_neg(&iv(&a[1]))?)?),
@@ -287,13 +365,22 @@ pub fn call(op: DtOp, a: &[Datum]) -> PgResult<Datum> {
             }
         }
         MakeInterval => {
-            let g = |k: usize| a.get(k).map(i).unwrap_or(0);
+            // make_interval()
+            let g = |k: usize| a.get(k).map(i).unwrap_or(0) as i32;
             let secs = a.get(6).map(f8).unwrap_or(0.0);
-            Datum::Interval(Interval {
-                months: (g(0) * 12 + g(1)) as i32,
-                days: (g(2) * 7 + g(3)) as i32,
-                micros: g(4) * USECS_PER_HOUR + g(5) * USECS_PER_MINUTE + (secs * 1e6).round() as i64,
-            })
+            let out = || PgError::new(code::DATETIME_VALUE_OUT_OF_RANGE, "interval out of range");
+            let sum = |x: i32, by: i32, y: i32| x.checked_mul(by).and_then(|v| v.checked_add(y)).ok_or_else(out);
+            let secs = (secs * 1e6).round_ties_even();
+            // (a range check that is false for NaN)
+            if !(secs >= i64::MIN as f64 && secs < -(i64::MIN as f64)) {
+                return Err(out());
+            }
+            let time = (g(4) as i64 * USECS_PER_HOUR).checked_add(g(5) as i64 * USECS_PER_MINUTE).and_then(|t| t.checked_add(secs as i64)).ok_or_else(out)?;
+            let v = Interval { months: sum(g(0), 12, g(1))?, days: sum(g(2), 7, g(3))?, micros: time };
+            if !v.is_finite() {
+                return Err(out());
+            }
+            Datum::Interval(v)
         }
         JustifyDays => Datum::Interval(justify_days(&iv(&a[0]))?),
         JustifyHours => Datum::Interval(justify_hours(&iv(&a[0]))?),
@@ -301,12 +388,13 @@ pub fn call(op: DtOp, a: &[Datum]) -> PgResult<Datum> {
         IsFinite(_) => Datum::Bool(match &a[0] {
             Datum::Date(d) => *d != DATE_NOBEGIN && *d != DATE_NOEND,
             Datum::Timestamp(t) | Datum::TimestampTz(t) => *t != TS_NOBEGIN && *t != TS_NOEND,
+            Datum::Interval(v) => v.is_finite(),
             _ => true,
         }),
         AtTimeZone(k) => {
             let zone = match k {
                 0 | 1 => zone_arg(&a[0])?,
-                _ => Tz::Fixed((iv(&a[0]).micros / USECS_PER_SEC) as i32, "interval".into()),
+                _ => Tz::Fixed(interval_zone(&iv(&a[0]))?, "interval".into()),
             };
             let t = i(&a[1]);
             if k % 2 == 0 {
@@ -339,6 +427,23 @@ pub fn call(op: DtOp, a: &[Datum]) -> PgResult<Datum> {
         ToTimestampFmt => Datum::TimestampTz(crate::adt::formatting_dch::to_timestamp(&text(&a[0]), &text(&a[1]))?),
         ToDate => Datum::Date(crate::adt::formatting_dch::to_date(&text(&a[0]), &text(&a[1]))?),
     })
+}
+
+/// A timetz in another zone
+fn timetz_at(t: i64, z: i32, off: i32) -> Datum {
+    Datum::TimeTz((t + (off - z) as i64 * USECS_PER_SEC).rem_euclid(USECS_PER_DAY), off)
+}
+
+/// An interval as a zone: the offset, in seconds east
+fn interval_zone(v: &Interval) -> PgResult<i32> {
+    let bad = |what: &str| Err(PgError::new(code::INVALID_PARAMETER_VALUE, format!("interval time zone \"{}\" must {what}", interval_out(v))));
+    if !v.is_finite() {
+        return bad("be finite");
+    }
+    if v.months != 0 || v.days != 0 {
+        return bad("not include months or days");
+    }
+    Ok((v.micros / USECS_PER_SEC) as i32)
 }
 
 fn zone_arg(d: &Datum) -> PgResult<Tz> {

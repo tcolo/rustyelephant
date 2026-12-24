@@ -1954,8 +1954,16 @@ impl Session {
     }
 
     /// Apply a startup parameter sent by the client (e.g. TimeZone).
-    pub fn set_startup_param(&mut self, name: &str, value: &str) {
-        let _ = self.execute_stmt(&Statement::Set { name: name.to_string(), value: value.to_string() }, &[], &[]);
+    /// RESET goes back to it.
+    pub fn set_startup_param(&mut self, name: &str, value: &str) -> PgResult<()> {
+        self.execute_stmt(&Statement::Set { name: name.to_string(), value: value.to_string() }, &[], &[])?;
+        let name = name.to_lowercase();
+        if !crate::roles::is_identity(&name)
+            && let Some(v) = self.settings.get(&name)
+        {
+            self.given.insert(name, v.clone());
+        }
+        Ok(())
     }
 
     pub fn transaction_status(&self) -> TxnStatus {
@@ -1975,6 +1983,7 @@ impl Session {
         self.interrupt.enter();
         let _memory = crate::memory::begin_statement();
         crate::scan::take_notices();
+        crate::datetime::set_ctx(self.datetime_ctx());
         let stmts = match crate::parser::parse_written(sql) {
             Ok(s) => s,
             Err(e) => {
@@ -3316,6 +3325,7 @@ pub(crate) fn without_typmod(ty: &DataType) -> DataType {
         DataType::Char(_) => DataType::Text,
         DataType::Numeric(_) => DataType::Numeric(None),
         DataType::Time(_) => DataType::Time(None),
+        DataType::TimeTz(_) => DataType::TimeTz(None),
         DataType::Timestamp(_) => DataType::Timestamp(None),
         DataType::TimestampTz(_) => DataType::TimestampTz(None),
         other => other.clone(),

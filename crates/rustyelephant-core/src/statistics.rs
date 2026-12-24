@@ -308,6 +308,7 @@ fn fixed_size(d: &Datum) -> (usize, char) {
         Datum::Int4(_) | Datum::Float4(_) | Datum::Date(_) | Datum::Oid(_) | Datum::Reg(..) | Datum::Enum(..) => (4, 'i'),
         Datum::Int8(_) | Datum::Float8(_) | Datum::Time(_) | Datum::Timestamp(_) | Datum::TimestampTz(_) => (8, 'd'),
         Datum::Interval(_) => (16, 'd'),
+        Datum::TimeTz(..) => (12, 'd'),
         d => match short(var_size(d)) {
             (n, true) => (n, 'c'),
             (n, false) => (n, 'i'),

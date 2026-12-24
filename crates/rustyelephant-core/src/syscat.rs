@@ -616,7 +616,7 @@ pub fn typmod_of(ty: &DataType) -> i32 {
         DataType::Char(0) => -1,
         DataType::Varchar(Some(n)) | DataType::Char(n) => *n as i32 + 4,
         DataType::Numeric(Some((p, s))) => (((*p as i32) << 16) | (*s & 0xffff)) + 4,
-        DataType::Time(Some(p)) | DataType::Timestamp(Some(p)) | DataType::TimestampTz(Some(p)) => *p as i32,
+        DataType::Time(Some(p)) | DataType::TimeTz(Some(p)) | DataType::Timestamp(Some(p)) | DataType::TimestampTz(Some(p)) => *p as i32,
         _ => -1,
     }
 }
@@ -640,6 +640,7 @@ pub fn apply_typmod(ty: DataType, typmod: i32) -> DataType {
             DataType::Numeric(Some(((v >> 16) as u32, ((v & 0xffff) as i16) as i32)))
         }
         DataType::Time(_) => DataType::Time(Some(typmod as u32)),
+        DataType::TimeTz(_) => DataType::TimeTz(Some(typmod as u32)),
         DataType::Timestamp(_) => DataType::Timestamp(Some(typmod as u32)),
         DataType::TimestampTz(_) => DataType::TimestampTz(Some(typmod as u32)),
         other => other,
@@ -670,6 +671,7 @@ pub fn format_type(oid: u32, typmod: Option<i32>) -> String {
         (DataType::Varchar(_), _) => "character varying".to_string(),
         (DataType::Numeric(_), _) => "numeric".to_string(),
         (DataType::Time(_), _) => "time without time zone".to_string(),
+        (DataType::TimeTz(_), _) => "time with time zone".to_string(),
         (DataType::Timestamp(_), _) => "timestamp without time zone".to_string(),
         (DataType::TimestampTz(_), _) => "timestamp with time zone".to_string(),
         _ => inner.name(),
@@ -691,6 +693,7 @@ const BTREE_OPCLASSES: &[(u32, &str, u32, u32)] = &[
     (1982, "interval_ops", 1982, 1186),
     (1986, "name_ops", 1994, 19),
     (1996, "time_ops", 1996, 1083),
+    (2000, "timetz_ops", 2000, 1266),
     (3122, "date_ops", 434, 1082),
     (3125, "numeric_ops", 1988, 1700),
     (3126, "text_ops", 1994, 25),
@@ -943,6 +946,7 @@ fn parse_type_text(cat: &Catalog, s: &str) -> Option<DataType> {
         DataType::Varchar(_) => DataType::Varchar(None),
         DataType::Numeric(_) => DataType::Numeric(None),
         DataType::Time(_) => DataType::Time(None),
+        DataType::TimeTz(_) => DataType::TimeTz(None),
         DataType::Timestamp(_) => DataType::Timestamp(None),
         DataType::TimestampTz(_) => DataType::TimestampTz(None),
         other => other,
@@ -2775,6 +2779,7 @@ fn info_column(db: &str, schema: &str, table: &str, pos: usize, name: &str, ty: 
             let n = n.split('(').next().unwrap().to_string();
             let n = match other {
                 DataType::Time(_) => "time without time zone".into(),
+                DataType::TimeTz(_) => "time with time zone".into(),
                 DataType::Timestamp(_) => "timestamp without time zone".into(),
                 DataType::TimestampTz(_) => "timestamp with time zone".into(),
                 _ => n,
@@ -2799,7 +2804,7 @@ fn info_column(db: &str, schema: &str, table: &str, pos: usize, name: &str, ty: 
     };
     let dt_prec = match ty {
         DataType::Date => i4(0),
-        DataType::Time(p) | DataType::Timestamp(p) | DataType::TimestampTz(p) => i4(p.unwrap_or(6) as i64),
+        DataType::Time(p) | DataType::TimeTz(p) | DataType::Timestamp(p) | DataType::TimestampTz(p) => i4(p.unwrap_or(6) as i64),
         DataType::Interval => i4(6),
         _ => null.clone(),
     };
@@ -3665,6 +3670,9 @@ pub fn srf_rows(f: Srf, args: &[Datum], ty: &DataType, ctx: &ExecCtx) -> PgResul
             let dir = step.cmp_span(&zero);
             if dir == std::cmp::Ordering::Equal {
                 return pg_err!(code::INVALID_PARAMETER_VALUE, "step size cannot equal zero");
+            }
+            if !step.is_finite() {
+                return pg_err!(code::INVALID_PARAMETER_VALUE, "step size cannot be infinite");
             }
             let get = |d: &Datum| match d {
                 Datum::Timestamp(v) | Datum::TimestampTz(v) => *v,
