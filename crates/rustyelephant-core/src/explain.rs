@@ -353,6 +353,11 @@ struct Ex {
     scan_key: usize,
     /// the expressions in the table's indexes: (index, key)
     keys: Vec<(Node, u32, usize)>,
+    /// a side of an inner join that is there without its duplicates, for a
+    /// semi-join
+    unified: bool,
+    /// Subquery Scan: the subquery has columns that are not seen here
+    hidden: bool,
     /// the predicate of the index, as far as the conditions do not say it
     implied: Vec<Node>,
     /// of a merge join: the first key is descending
@@ -812,7 +817,7 @@ impl Explainer<'_> {
         let key = Arc::as_ptr(plan) as usize;
         let (order, name) = self.subnames.get(&key).cloned().unwrap_or_else(|| (0, "expr".into()));
         let correlated = crate::analyze::is_correlated(plan);
-        let init = !correlated && matches!(kind, SubLinkKind::Scalar | SubLinkKind::Exists | SubLinkKind::Array | SubLinkKind::RowCompare);
+        let init = !correlated && matches!(kind, SubLinkKind::Scalar | SubLinkKind::MinMax | SubLinkKind::Exists | SubLinkKind::Array | SubLinkKind::RowCompare);
         let what = if init { "InitPlan" } else { "SubPlan" };
         if self.shown_subs.insert(key) {
             let mut inner: Env = vec![Rc::new(cols.to_vec())];
@@ -1016,6 +1021,7 @@ impl Explainer<'_> {
                 exprs.extend(qual);
                 below.push(left);
             }
+            Plan::ValuesScan { rows } => exprs.extend(rows.iter().flatten()),
             Plan::SubqueryScan { query, .. } => below.push(&query.plan),
             Plan::WindowAgg { input, .. } | Plan::Unique { input, .. } | Plan::DistinctOn { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::LockRows { input, .. } | Plan::Trim { input, .. } => below.push(input),
             Plan::SetOp { left, right, .. } => below.extend([&**left, &**right]),
@@ -1042,6 +1048,7 @@ impl Explainer<'_> {
                     SubLinkKind::AllTest => "all",
                     SubLinkKind::RowCompare => "rowcompare",
                     SubLinkKind::Array => "array",
+                    SubLinkKind::MinMax => "minmax",
                     _ => "expr",
                 };
                 let n = self.counts.entry(what).or_default();
@@ -1177,6 +1184,7 @@ impl Explainer<'_> {
             projects: true,
             target: Some(Target { tag: None, name: None, schema: None, alias }),
             children: vec![inner],
+            hidden: s.trimmed,
             ..Default::default()
         };
         ex.columns(&out);
@@ -1253,8 +1261,9 @@ impl Explainer<'_> {
     }
 
     /// An index scan: `conds` found the rows, `rest` is checked on them.
-    /// `plain`: not a bitmap scan; and does it only read the index?
-    fn index_scan(&mut self, p: &Plan, index: &str, s: Shown, conds: Vec<Node>, pred: Vec<Node>, rest: Vec<Node>, plain: Option<bool>) -> Shown {
+    /// `original`: `conds` as the query has them, whatever side the key is
+    /// on. `plain`: not a bitmap scan; and does it only read the index?
+    fn index_scan(&mut self, p: &Plan, index: &str, s: Shown, conds: Vec<Node>, original: Vec<Node>, pred: Vec<Node>, rest: Vec<Node>, plain: Option<bool>) -> Shown {
         let mut ex = s.ex;
         ex.implied = pred.clone();
         ex.scan_key = node_key(p);
@@ -1266,7 +1275,7 @@ impl Explainer<'_> {
         } else {
             ex.pname = "Bitmap Heap Scan".into();
             ex.sname = "Bitmap Heap Scan";
-            ex.props.push(("Recheck Cond", Prop::Scan(conds.iter().cloned().chain(pred).collect())));
+            ex.props.push(("Recheck Cond", Prop::Scan(original.into_iter().chain(pred).collect())));
             let inner = Ex { index: Some(index.to_string()), props: vec![("Index Cond", Prop::Scan(conds))], is_scan: true, no_output: true, scan_key: node_key(p), ..Ex::new("Bitmap Index Scan", p) };
             ex.children.push(inner);
         }
@@ -1289,6 +1298,10 @@ impl Explainer<'_> {
                 let hit = list && l.len() == ranges.len() && ranges.iter().zip(l).all(|(r, v)| r.prefix.get(k) == Some(v));
                 return hit.then_some((k, true));
             }
+            if let BExpr::IsNull { expr, negated: true } = c.bare() {
+                let k = cols.iter().position(|k| crate::optimizer::is_key(expr, k))?;
+                return (r0.not_null && k == r0.prefix.len()).then_some((k, true));
+            }
             let (k, (_, v, left)) = cols.iter().enumerate().find_map(|(k, key)| Some((k, crate::optimizer::key_condition(c, key)?)))?;
             let hit = r0.prefix.get(k) == Some(v) || (k == r0.prefix.len() && [&r0.lower, &r0.upper].into_iter().flatten().any(|(b, _)| b == v));
             hit.then_some((k, left))
@@ -1303,13 +1316,14 @@ impl Explainer<'_> {
                 BExpr::Not(x) => Some((&**x, false)),
                 BExpr::IsBool { expr, value: Some(v), .. } => Some((&**expr, *v)),
                 BExpr::Cmp { .. } if !cols.iter().any(|k| crate::optimizer::is_key(c, k)) => None,
-                BExpr::InList { .. } => None,
+                BExpr::InList { .. } | BExpr::IsNull { .. } => None,
                 c => Some((c, true)),
             };
             if let (Some((k, _)), Some((x, v))) = (hit, equal) {
                 let args = vec![self.expr(x, &s.out, env), Node::Const { ty: crate::pgcat::BOOLOID, typmod: -1, value: Datum::Bool(v) }];
                 let o = pgcat::parse_oper::oper("=", crate::pgcat::BOOLOID, crate::pgcat::BOOLOID);
-                conds.push((k, Node::OpExpr { opno: o.map_or(0, |o| o.oid), ret: crate::pgcat::BOOLOID, args }));
+                let n = Node::OpExpr { opno: o.map_or(0, |o| o.oid), ret: crate::pgcat::BOOLOID, args };
+                conds.push((k, n.clone(), n));
                 continue;
             }
             // (what the predicate says needs no check)
@@ -1318,16 +1332,17 @@ impl Explainer<'_> {
             }
             let n = self.expr(c, &s.out, env);
             match hit {
-                Some((k, left)) => conds.push((k, Self::commute(n, left))),
+                Some((k, left)) => conds.push((k, Self::commute(n.clone(), left), n)),
                 None => rest.push(n),
             }
         }
         conds.sort_by_key(|c| c.0);
+        let original = conds.iter().map(|c| c.2.clone()).collect();
         let conds = conds.into_iter().map(|c| c.1).collect();
         // (what the conditions say already is not checked twice)
         let found: Vec<&BExpr> = conjuncts(qual).into_iter().filter(|c| served(c).is_some()).collect();
         let pred = pred.iter().filter(|p| !crate::predtest::implied_by(std::slice::from_ref(p), &found)).map(|p| self.expr(p, &s.out, env)).collect();
-        let mut s = self.index_scan(input, index, s, conds, pred, rest, (*order != ScanOrder::Table).then_some(*only));
+        let mut s = self.index_scan(input, index, s, conds, original, pred, rest, (*order != ScanOrder::Table).then_some(*only));
         s.ex.backward = *order == ScanOrder::Backward;
         s.ex.key = node_key(p);
         s.ex.removed.push((node_key(input), node_key(p)));
@@ -1341,6 +1356,10 @@ impl Explainer<'_> {
             JoinType::Left => (" Left Join", "Left"),
             JoinType::Right => (" Right Join", "Right"),
             JoinType::Full => (" Full Join", "Full"),
+            JoinType::Semi => (" Semi Join", "Semi"),
+            JoinType::Anti => (" Anti Join", "Anti"),
+            JoinType::RightSemi => (" Right Semi Join", "Right Semi"),
+            JoinType::RightAnti => (" Right Anti Join", "Right Anti"),
         };
         ex.pname = if text.is_empty() && kind != "Nested Loop" { format!("{kind} Join") } else { format!("{kind}{text}") };
         ex.join = Some(name);
@@ -1404,7 +1423,7 @@ impl Explainer<'_> {
             Plan::SeqScan { rel, .. } => self.scan(p, "Seq Scan", "Relation Name", rel),
             Plan::IndexScan { rel, index, order, only, .. } => {
                 let s = self.scan(p, "Index Scan", "Relation Name", rel);
-                let mut s = self.index_scan(p, index, s, vec![], vec![], vec![], (*order != ScanOrder::Table).then_some(*only));
+                let mut s = self.index_scan(p, index, s, vec![], vec![], vec![], vec![], (*order != ScanOrder::Table).then_some(*only));
                 s.ex.backward = *order == ScanOrder::Backward;
                 s
             }
@@ -1412,6 +1431,9 @@ impl Explainer<'_> {
                 self.rtable += 1;
                 let mut ex = Ex::new("Result", p);
                 let out = rows[0].iter().map(|e| self.expr(e, &[], env)).collect();
+                if matches!(rows[0].first(), Some(BExpr::SubLink { kind: SubLinkKind::MinMax, .. })) {
+                    ex.props.push(("Replaces", Prop::Text("MinMaxAggregate".into())));
+                }
                 self.take_subs(&mut ex);
                 shown(ex, out)
             }
@@ -1546,8 +1568,16 @@ impl Explainer<'_> {
                 shown(ex, out)
             }
             Plan::NestLoop { join, left, right, qual, method, .. } => {
-                let (l, lout) = self.child(left, env);
-                let (r, rout) = self.child(right, env);
+                let (mut l, lout) = self.child(left, env);
+                let (mut r, rout) = self.child(right, env);
+                // (a DISTINCT of the query itself is in a Subquery Scan)
+                for (plan, ex) in [(left, &mut l), (right, &mut r)] {
+                    let (mut plan, mut ex) = (&**plan, ex);
+                    while let Plan::Sort { input, .. } = plan {
+                        (plan, ex) = (&**input, &mut ex.children[0]);
+                    }
+                    ex.unified = *join == JoinType::Inner && matches!(plan, Plan::Unique { .. } | Plan::DistinctOn { .. });
+                }
                 self.rtable += 1;
                 let lw = lout.len();
                 let mut out = lout;
@@ -1650,11 +1680,12 @@ impl Explainer<'_> {
                     };
                     let n = self.expr(c, &seen, env);
                     match hit {
-                        Some((k, left)) => conds.push((k, Self::commute(n, left))),
+                        Some((k, left)) => conds.push((k, Self::commute(n.clone(), left), n)),
                         None => rest.push(n),
                     }
                 }
                 conds.sort_by_key(|c| c.0);
+                let mut original: Vec<Node> = conds.iter().map(|c| c.2.clone()).collect();
                 let mut conds: Vec<Node> = conds.into_iter().map(|c| c.1).collect();
                 if keys.len() > 1 {
                     // one lookup for each alternative of an OR
@@ -1664,11 +1695,12 @@ impl Explainer<'_> {
                     if let Ok(o) = pgcat::parse_oper::oper("=", ct, et) {
                         let array_ty = DataType::from_oid(et).map(|t| DataType::Array(Box::new(t)).oid()).unwrap_or(0);
                         conds.push(Node::ScalarArrayOpExpr { opno: o.oid, use_or: true, args: vec![col, Node::ArrayExpr { array_ty, elem_ty: et, elements, multidims: false }] });
+                        original.extend(conds.last().cloned());
                     }
                 }
                 let inner_key = node_key(p) + 1;
                 let pred = pred.iter().map(|p| self.expr(p, &seen, env)).collect();
-                let mut inner = self.index_scan(p, index, s, conds, pred, rest, (!bitmap).then_some(*only));
+                let mut inner = self.index_scan(p, index, s, conds, original, pred, rest, (!bitmap).then_some(*only));
                 inner.ex.key = inner_key;
                 inner.ex.scan_key = inner_key;
                 inner.ex.children.iter_mut().for_each(|c| c.scan_key = inner_key);

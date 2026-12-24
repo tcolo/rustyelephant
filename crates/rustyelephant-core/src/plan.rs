@@ -209,6 +209,8 @@ pub enum SubLinkKind {
     /// of them if the subquery has several columns
     Any,
     Scalar,
+    /// the first value of an index, for min() or max()
+    MinMax,
     /// ARRAY(subquery)
     Array,
     /// ... op ANY (subquery), ... op ALL (subquery): `test` is the condition
@@ -320,6 +322,13 @@ pub enum JoinType {
     Left,
     Right,
     Full,
+    /// rows of the left side with a match, once each, and the first match
+    Semi,
+    /// those without a match; the columns of the right side are NULL
+    Anti,
+    /// the same for the rows of the right side
+    RightSemi,
+    RightAnti,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -542,6 +551,8 @@ pub struct KeyRangeExpr {
     /// (bound, inclusive)
     pub lower: Option<(BExpr, bool)>,
     pub upper: Option<(BExpr, bool)>,
+    /// without either: the column after the prefix is not NULL
+    pub not_null: bool,
 }
 
 /// An analyzed query with its output description.

@@ -935,7 +935,11 @@ impl Estimator {
         // get_foreign_key_join_selectivity()
         let mut rest: Vec<&Node> = clauses.to_vec();
         let mut share = 1.0;
+        let semi = matches!(join, "Semi" | "Anti");
         for (a, b) in lrels.iter().flat_map(|l| rrels.iter().flat_map(move |r| [(*l, *r), (*r, *l)])) {
+            if semi && (rrels.len() > 1 || !rrels.contains(&b)) {
+                continue;
+            }
             let (Some(Some((from, fb))), Some(Some((to, tb)))) = (tables.get(a), tables.get(b)) else { continue };
             for fk in from.fkeys.iter().filter(|f| f.ref_table == to.name) {
                 let pairs: Vec<(usize, usize)> = fk.columns.iter().zip(&fk.ref_columns).filter_map(|(x, y)| Some((fb + x, tb + to.columns.iter().position(|c| c.name == *y)?))).collect();
@@ -947,9 +951,14 @@ impl Estimator {
                 let found: BTreeSet<usize> = rest.iter().filter_map(|n| hit(n)).collect();
                 if found.len() == pairs.len() {
                     rest.retain(|n| hit(n).is_none());
-                    share *= 1.0 / self.rels[b].tuples.max(1.0);
+                    share *= if semi { self.rels[b].rows } else { 1.0 } / self.rels[b].tuples.max(1.0);
                 }
             }
+        }
+        if semi {
+            let s = clamp(share) * self.clauselist(&rest, Some(JoinSel::Semi(rrels, right)));
+            let above = self.clauselist(&pushed.iter().collect::<Vec<_>>(), Some(JoinSel::Inner));
+            return clamp_row_est(if join == "Semi" { left * s } else { left * (1.0 - s) * above });
         }
         let n = left * right * clamp(share) * self.clauselist(&rest, Some(JoinSel::Inner));
         let above = || self.clauselist(&pushed.iter().collect::<Vec<_>>(), Some(JoinSel::Inner));
@@ -959,6 +968,18 @@ impl Estimator {
             "Full" => n.max(left).max(right) * above(),
             _ => n * above(),
         })
+    }
+
+    /// compute_semi_anti_join_factors(): the share of the outer rows that
+    /// have a match, and how many. `semi`: the join is, or comes from, a
+    /// semi-join or anti-join with these relations of so many rows inside
+    pub fn semi_factors(&self, clauses: &[&Node], semi: Option<(&BTreeSet<usize>, f64)>, inner_rows: f64) -> (f64, f64) {
+        // (otherwise eqjoinsel() looks at the kind of join itself, so that
+        // this is not the share of rows with a match, as is meant, but the
+        // selectivity of the join)
+        let all = self.clauselist(clauses, Some(JoinSel::Inner));
+        let s = semi.map_or(all, |(r, n)| self.clauselist(clauses, Some(JoinSel::Semi(r, n))));
+        (s, if s > 0.0 { (all * inner_rows / s).max(1.0) } else { 1.0 })
     }
 
     // ------------------------------------------------------------------
@@ -988,7 +1009,7 @@ impl Estimator {
                 continue;
             }
             let v = self.examine(e);
-            if v.stats.is_some() || v.unique {
+            if v.stats.is_some() || v.unique || self.made(e).is_some() {
                 add(self, e);
                 continue;
             }

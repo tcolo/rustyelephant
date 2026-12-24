@@ -108,6 +108,62 @@ pub fn optimize(p: Plan, cat: &Catalog, s: &Settings) -> Plan {
     optimize_with(p, cat, s, &Want::default()).0
 }
 
+/// preprocess_minmax_aggregates(): min() and max() as the first values of
+/// indexes: that plan, its columns and its cost
+fn min_max(input: &Plan, aggs: &[AggSpec], cat: &Catalog, s: &Settings) -> Option<(Plan, usize, f64)> {
+    let mut from = input;
+    while let Plan::Filter { input, .. } = from {
+        from = input;
+    }
+    if !matches!(from, Plan::SeqScan { table, .. } if cat.scanned(table).is_some()) || aggs.is_empty() || crate::analyze::plan_refs_outer(input, 0) {
+        return None;
+    }
+    // (only plans that need no sort)
+    let mut s = s.clone();
+    s.enable.sort = false;
+    let sort_op = |a: &AggSpec| {
+        let op = crate::pgcat::data::AGGREGATES.iter().find(|x| x.func == a.def.aggfnoid)?.sortop;
+        crate::pgcat::data::OPERATORS.iter().find(|o| o.oid == op).map(|o| o.name)
+    };
+    let (mut row, mut cost) = (Vec::new(), s.config.cpu_tuple);
+    for a in aggs {
+        let [arg] = &a.args[..] else { return None };
+        if a.filter.is_some() || !a.order.is_empty() || has_volatile(arg) || has_sublink(arg) || crate::analyze::expr_refs_outer(arg, 0) {
+            return None;
+        }
+        let max = match sort_op(a)? {
+            "<" => false,
+            ">" => true,
+            _ => return None,
+        };
+        let there = BExpr::IsNull { expr: Box::new(arg.clone()), negated: true };
+        // (each scans a relation of its own)
+        fn own(p: &Plan) -> Plan {
+            match p {
+                Plan::Filter { input, qual } => Plan::Filter { input: Box::new(own(input)), qual: qual.clone() },
+                Plan::SeqScan { table, rel } => Plan::SeqScan { table: table.clone(), rel: std::sync::Arc::new((**rel).clone()) },
+                p => p.clone(),
+            }
+        }
+        let rows = Plan::Project { input: Box::new(filter(own(input), vec![there])), exprs: vec![arg.clone()] };
+        let sorted = Plan::Sort { input: Box::new(rows), keys: vec![SortKey { expr: BExpr::Column(0), desc: max, nulls_first: max }] };
+        let p = Plan::Limit { input: Box::new(sorted), limit: Some(BExpr::Const(Datum::Int8(1))), offset: None };
+        let columns = vec![OutputColumn { name: "agg_target".into(), ty: a.result_type.clone(), table_oid: None, attnum: None }];
+        let q = optimize_query(Query { plan: p, columns }, cat, &s);
+        let mut below = &q.plan;
+        loop {
+            below = match below {
+                Plan::Limit { input, .. } | Plan::Project { input, .. } | Plan::Filter { input, .. } | Plan::OneTimeFilter { input, .. } => input,
+                Plan::IndexScan { order: ScanOrder::Forward | ScanOrder::Backward, .. } => break,
+                _ => return None,
+            };
+        }
+        cost += crate::explain::estimate(cat, &s, &q.plan, 1).0.total;
+        row.push(BExpr::SubLink { kind: SubLinkKind::MinMax, plan: q.into(), test: None, negated: false });
+    }
+    Some((Plan::ValuesScan { rows: vec![row] }, aggs.len(), cost))
+}
+
 /// The rows of `exprs` over those of a plan that only picks columns
 fn over(input: Plan, exprs: Vec<BExpr>) -> (Plan, Vec<BExpr>) {
     match input {
@@ -177,6 +233,7 @@ pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, b
             return (Plan::OneTimeFilter { input: Box::new(input), qual: expr(qual, cat, s) }, sorted);
         }
         Plan::Agg { input, group_keys, sets, mut aggs } => {
+            let first = if group_keys.is_empty() && sets.is_empty() { min_max(&input, &aggs, cat, s) } else { None };
             let mut all: Vec<BExpr> = group_keys.clone();
             for a in &aggs {
                 all.extend(a.args.iter().chain(&a.filter).chain(a.order.iter().map(|k| &k.expr)).cloned());
@@ -192,7 +249,11 @@ pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, b
                 a.filter.iter_mut().for_each(|x| *x = next());
                 a.order.iter_mut().for_each(|k| k.expr = next());
             }
-            Plan::Agg { sets, input: Box::new(input), group_keys, aggs }
+            let plan = Plan::Agg { sets, input: Box::new(input), group_keys, aggs };
+            match first {
+                Some((p, n, cost)) if cost < crate::explain::estimate(cat, s, &plan, n).0.total => p,
+                _ => plan,
+            }
         }
         Plan::Project { input, exprs } => {
             let sets = exprs.iter().any(BExpr::returns_set);
@@ -1338,7 +1399,7 @@ pub(crate) fn ranges_for_keys(cols: &[BExpr], conds: &[&BExpr]) -> Option<(Vec<K
                     .map(|v| {
                         let mut p = prefix.clone();
                         p.push(v.clone());
-                        KeyRangeExpr { prefix: p, lower: None, upper: None }
+                        KeyRangeExpr { prefix: p, lower: None, upper: None, not_null: false }
                     })
                     .collect();
                 used.push(c);
@@ -1359,10 +1420,14 @@ pub(crate) fn ranges_for_keys(cols: &[BExpr], conds: &[&BExpr]) -> Option<(Vec<K
                 used.push(*c);
             }
         }
+        // (with a bound there are no NULLs anyway)
+        let not_null = conds.iter().find(|c| matches!(c, BExpr::IsNull { expr, negated: true } if is_key(expr, next)));
+        used.extend(not_null.map(|c| *c as *const BExpr));
+        let not_null = not_null.is_some();
         if used.is_empty() {
             return None;
         }
-        return Some((vec![KeyRangeExpr { prefix, lower, upper }], eqs, used));
+        return Some((vec![KeyRangeExpr { prefix, lower, upper, not_null }], eqs, used));
     }
-    Some((vec![KeyRangeExpr { prefix, lower: None, upper: None }], eqs, used))
+    Some((vec![KeyRangeExpr { prefix, lower: None, upper: None, not_null: false }], eqs, used))
 }

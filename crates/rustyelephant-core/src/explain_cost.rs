@@ -423,7 +423,9 @@ impl<'a> Coster<'a> {
             rels = [rel].into();
         }
         // SS_charge_for_initplans()
-        let extra: f64 = ex.before.iter().map(|x| x.2.cost.total).sum();
+        // (one row of EXISTS is enough)
+        let cost = |c: Cost, one: bool| if one { c.startup + (c.total - c.startup) / clamp_row_est(c.rows) } else { c.total };
+        let extra: f64 = ex.before.iter().map(|x| cost(x.2.cost, x.1.contains(" exists_"))).sum();
         ex.cost.startup += extra;
         ex.cost.total += extra;
         rels
@@ -545,7 +547,7 @@ impl<'a> Coster<'a> {
                 let filter: Vec<&Node> = ex.filter.iter().collect();
                 let rows = clamp_row_est(input.rows * self.est.clauselist(&filter, None));
                 self.est.rels[rel].rows = rows;
-                let trivial = target.iter().all(|n| matches!(n, Node::Var { .. })) && target.len() == ex.children[0].output.len();
+                let trivial = !ex.hidden && target.iter().all(|n| matches!(n, Node::Var { .. })) && target.len() == ex.children[0].output.len();
                 if filter.is_empty() && trivial {
                     Cost { rows, width: self.width(target), ..input }
                 } else {
@@ -564,7 +566,7 @@ impl<'a> Coster<'a> {
 
     fn result(&mut self, ex: &Ex, input: Cost, target: &[Node]) -> Cost {
         let once = prop(ex, "One-Time Filter");
-        if ex.props.iter().any(|p| p.0 == "Replaces") || matches!(once[..], [Node::Const { value: Datum::Bool(false) | Datum::Null, .. }]) {
+        if ex.props.iter().any(|p| p.0 == "Replaces" && !matches!(&p.1, Prop::Text(t) if t == "MinMaxAggregate")) || matches!(once[..], [Node::Const { value: Datum::Bool(false) | Datum::Null, .. }]) {
             // make_one_rel() of a relation that is known to be empty
             return Cost { startup: 0.0, total: 0.0, rows: 0.0, width: 0 };
         }
@@ -1044,6 +1046,26 @@ impl<'a> Coster<'a> {
         let lrels = self.visit(l, Some(&wants), 0.0, None);
         let by_index = r.looked_up;
         let outer = by_index.then(|| Outer { loops: l.cost.rows, vars: self.est.cols.iter().filter(|c| lrels.contains(&c.1.rel)).map(|c| *c.0).collect(), rels: lrels.clone() });
+        // (columns that a condition of the join reads are there above the
+        // scan, though the index has checked it)
+        let mut need = need;
+        if let Some(o) = &outer {
+            let conds = if r.sname == "Bitmap Heap Scan" { prop(&r.children[0], "Index Cond") } else { prop(r, "Index Cond") };
+            for c in conds.into_iter().chain(&r.filter) {
+                let mut vars = Vec::new();
+                norm(c).map(&mut |x| {
+                    if let Node::Var { .. } = x {
+                        vars.push(x.clone());
+                    }
+                    None
+                });
+                let theirs = |v: &Node| matches!(v, Node::Var { index, .. } if o.vars.contains(index));
+                if vars.iter().any(theirs) {
+                    vars.retain(|v| !theirs(v) && !need.contains(v));
+                    need.extend(vars);
+                }
+            }
+        }
         let rrels = self.visit(r, Some(&need), 0.0, outer.as_ref());
         let (lc, rc) = (l.cost, r.cost);
         // the conditions of the join, wherever they are checked
@@ -1069,19 +1091,44 @@ impl<'a> Coster<'a> {
         unindexed |= !rest.is_empty();
         clauses.extend(hash.iter().chain(&rest).map(|n| norm(n)));
         let all: Vec<&Node> = clauses.iter().collect();
-        let rows = self.est.join_rows(&self.tables, join, lc.rows, inner_rows, &lrels, &rrels, &all, &ex.filter);
-        let matched = (join != "Full" && self.inner_unique(&ex.children[1], &rrels, &all)).then(|| {
-            // compute_semi_anti_join_factors(): eqjoinsel() looks at the kind
-            // of join itself, so that this is not the share of rows with a
-            // match, as is meant, but the selectivity of the join
-            let s = self.est.clauselist(&all, Some(JoinSel::Inner));
-            (s, if s > 0.0 { inner_rows.max(1.0) } else { 1.0 })
-        });
+        // (the rows of the side of a semi-join before their duplicates go)
+        let before = |x: &Ex| {
+            let mut x = x;
+            while matches!(x.sname, "Hash" | "Sort" | "Materialize") {
+                x = &x.children[0];
+            }
+            if !x.unified {
+                return None;
+            }
+            x = &x.children[0];
+            while x.sname == "Sort" {
+                x = &x.children[0];
+            }
+            Some(x.cost.rows)
+        };
+        let unified = (before(&ex.children[0]), before(&ex.children[1]));
+        // (outer, inner) as PostgreSQL calls them, and what is inside
+        let est = &self.est;
+        let (rows, semi) = match (join, unified) {
+            ("Semi" | "Anti", _) => (est.join_rows(&self.tables, join, lc.rows, inner_rows, &lrels, &rrels, &all, &ex.filter), Some((&rrels, inner_rows))),
+            ("Right Semi" | "Right Anti", _) => (est.join_rows(&self.tables, &join[6..], inner_rows, lc.rows, &rrels, &lrels, &all, &ex.filter), Some((&lrels, lc.rows))),
+            ("Inner", (_, Some(n))) => (est.join_rows(&self.tables, "Semi", lc.rows, n, &lrels, &rrels, &all, &[]), Some((&rrels, n))),
+            ("Inner", (Some(n), _)) => (est.join_rows(&self.tables, "Semi", inner_rows, n, &rrels, &lrels, &all, &[]), Some((&lrels, n))),
+            _ => (est.join_rows(&self.tables, join, lc.rows, inner_rows, &lrels, &rrels, &all, &ex.filter), None),
+        };
+        let once = match join {
+            "Full" => false,
+            "Semi" | "Anti" => true,
+            _ => unified.1.is_some() || self.inner_unique(&ex.children[1], &rrels, &all),
+        };
+        let matched = once.then(|| self.est.semi_factors(&all, semi, inner_rows));
         let filter = self.exprs(rest.iter().copied()) + self.exprs(&ex.filter);
         let mut kept = None;
         let c = if ex.sname == "Hash Join" {
             let (buckets, batches) = self.conf.hash_table(rc.rows, rc.width);
             let (mut bucket, mut common, mut pass) = (1.0f64, 1.0f64, 1.0);
+            // (RELATION_WAS_MADE_UNIQUE())
+            let made = unified.1.map(|_| (1.0 / (buckets * batches), 1.0 / rc.rows.max(1.0)));
             for h in &hash {
                 let h = norm(h);
                 pass *= self.est.clause(&h, Some(JoinSel::Inner));
@@ -1093,10 +1140,11 @@ impl<'a> Coster<'a> {
                     common = common.min(f);
                 }
             }
+            (bucket, common) = made.unwrap_or((bucket, common));
             let pairs = clamp_row_est(pass * lc.rows * rc.rows);
             // (the Hash node has its input's costs, all of them at its start)
             let inner = Cost { startup: ex.children[1].children.first().map_or(rc.startup, |c| c.cost.startup), ..rc };
-            let (c, batches) = self.conf.hash_join(lc, inner, hash.len(), self.exprs(hash), filter, bucket, common, pairs, matched, rows);
+            let (c, batches) = self.conf.hash_join(lc, inner, hash.len(), self.exprs(hash), filter, bucket, common, pairs, matched, join == "Anti", rows);
             ex.batches = batches;
             c
         } else if ex.sname == "Merge Join" {
@@ -1106,7 +1154,7 @@ impl<'a> Coster<'a> {
             let range = match hash.first().map(|h| norm(h)) {
                 Some(h) if join != "Full" => {
                     let left = equality(&h).is_some_and(|(l, _)| self.est.relids(l).is_subset(&lrels));
-                    self.est.merge_range(&h, left, ex.desc, join == "Left", join == "Right")
+                    self.est.merge_range(&h, left, ex.desc, matches!(join, "Left" | "Anti"), matches!(join, "Right" | "Right Anti"))
                 }
                 _ => [0.0, 1.0, 0.0, 1.0],
             };
