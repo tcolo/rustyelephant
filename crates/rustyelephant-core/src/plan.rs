@@ -209,6 +209,8 @@ pub enum SubLinkKind {
     /// of them if the subquery has several columns
     Any,
     Scalar,
+    /// the first value of an index, for min() or max()
+    MinMax,
     /// ARRAY(subquery)
     Array,
     /// ... op ANY (subquery), ... op ALL (subquery): `test` is the condition
@@ -320,6 +322,13 @@ pub enum JoinType {
     Left,
     Right,
     Full,
+    /// rows of the left side with a match, once each, and the first match
+    Semi,
+    /// those without a match; the columns of the right side are NULL
+    Anti,
+    /// the same for the rows of the right side
+    RightSemi,
+    RightAnti,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -414,7 +423,7 @@ pub enum Plan {
     WorkTableScan { id: usize, rel: std::sync::Arc<Rel> },
     /// Scan of the table's primary-key tree restricted to key ranges
     /// (one per IN-list value); the original WHERE stays as a Filter above.
-    IndexScan { table: String, index: String, ranges: Vec<KeyRangeExpr>, rel: std::sync::Arc<Rel>, order: ScanOrder },
+    IndexScan { table: String, index: String, ranges: Vec<KeyRangeExpr>, rel: std::sync::Arc<Rel>, order: ScanOrder, only: bool },
     /// Nested loop whose inner side is a primary-key lookup with keys
     /// computed from the outer row (a parameterized index scan).
     IndexNestLoop {
@@ -431,6 +440,8 @@ pub enum Plan {
         rel: std::sync::Arc<Rel>,
         /// shown as a bitmap scan
         bitmap: bool,
+        /// an index-only scan: see `Plan::IndexScan`
+        only: bool,
     },
 }
 
@@ -543,6 +554,8 @@ pub struct KeyRangeExpr {
     /// (bound, inclusive)
     pub lower: Option<(BExpr, bool)>,
     pub upper: Option<(BExpr, bool)>,
+    /// without either: the column after the prefix is not NULL
+    pub not_null: bool,
 }
 
 /// An analyzed query with its output description.

@@ -92,6 +92,11 @@ fn compare(s: &mut Session, r: &mut Rng, what: &str) {
         "SELECT x.id, y.id FROM @ x JOIN @ y ON x.id = y.a WHERE x.a < 9".into(),
         "SELECT count(*) FROM @ x JOIN @ y ON x.id = y.a JOIN @ z ON y.id = z.a".into(),
         "SELECT id FROM @ ORDER BY id DESC LIMIT 7".into(),
+        // semi-joins and anti-joins
+        "SELECT x.id FROM @ x WHERE EXISTS (SELECT 1 FROM @ y WHERE y.a = x.id)".into(),
+        "SELECT x.id FROM @ x WHERE NOT EXISTS (SELECT 1 FROM @ y WHERE y.a = x.id AND y.d > 20)".into(),
+        "SELECT x.id, x.c FROM @ x WHERE x.a IN (SELECT y.id FROM @ y WHERE y.d < 70)".into(),
+        "SELECT x.id FROM @ x JOIN @ z ON z.id = x.a WHERE EXISTS (SELECT 1 FROM @ y WHERE y.a = z.id)".into(),
     ];
     // the first and the last of an index: in that order, piece by piece
     let n = 1 + r.below(40);
@@ -103,6 +108,13 @@ fn compare(s: &mut Session, r: &mut Rng, what: &str) {
         format!("SELECT id FROM @ WHERE id BETWEEN {x} AND {} ORDER BY id", x + 70),
         format!("SELECT a FROM @ WHERE a >= {} ORDER BY a LIMIT {n}", r.below(200)),
         "SELECT min(id), max(id) FROM @".into(),
+        "SELECT min(a), max(a) FROM @".into(),
+        format!("SELECT min(id), max(id) FROM @ WHERE id > {x}"),
+        format!("SELECT max(id) FROM @ WHERE id < {x}"),
+        // from an index only
+        format!("SELECT a FROM @ WHERE a BETWEEN {} AND 250 ORDER BY a", r.below(200)),
+        "SELECT count(id), count(a) FROM @".into(),
+        "SELECT a FROM @ ORDER BY a DESC LIMIT 12".into(),
     ] {
         ok(s, "SET enable_seqscan = off; SET enable_sort = off");
         let both = ["h", "v"].map(|t| ok(s, &sql.replace('@', t)));

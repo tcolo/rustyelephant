@@ -468,7 +468,7 @@ impl Config {
     /// in a bucket; `common`: of its most common value; `pairs`: rows that
     /// pass the hashed conditions; `matched` as in nest_loop()
     #[allow(clippy::too_many_arguments)]
-    pub fn hash_join(&self, outer: Cost, inner: Cost, keys: usize, hash: Qual, rest: Qual, bucket: f64, common: f64, pairs: f64, matched: Option<(f64, f64)>, rows: f64) -> (Cost, f64) {
+    pub fn hash_join(&self, outer: Cost, inner: Cost, keys: usize, hash: Qual, rest: Qual, bucket: f64, common: f64, pairs: f64, matched: Option<(f64, f64)>, anti: bool, rows: f64) -> (Cost, f64) {
         let mut startup = outer.startup + inner.total + (self.cpu_operator * keys as f64 + self.cpu_tuple) * inner.rows;
         let mut run = outer.total - outer.startup + self.cpu_operator * keys as f64 * outer.rows;
         let (buckets, batches) = self.hash_table(inner.rows, inner.width);
@@ -486,7 +486,7 @@ impl Config {
             let scanned = 2.0 / (count + 1.0);
             run += hash.per_tuple * hit * clamp_row_est(inner.rows * bucket * scanned) * 0.5;
             run += hash.per_tuple * (outer.rows - hit) * clamp_row_est(inner.rows / (buckets * batches)) * 0.05;
-            hit
+            if anti { outer.rows - hit } else { hit }
         } else {
             run += hash.per_tuple * outer.rows * clamp_row_est(inner.rows * bucket) * 0.5;
             pairs

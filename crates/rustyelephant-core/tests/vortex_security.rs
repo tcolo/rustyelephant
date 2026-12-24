@@ -88,7 +88,7 @@ const POLICIES: [&str; 6] = [
 ];
 
 /// Conditions and joins that fail for rows of tenant b
-const PROBES: [&str; 20] = [
+const PROBES: [&str; 25] = [
     "SELECT id FROM @ WHERE 100 / q > 3",
     "SELECT id FROM @ WHERE n::int > 100",
     "SELECT id FROM @ WHERE q < 40 AND 100 / q > 3 AND d > 10",
@@ -109,6 +109,11 @@ const PROBES: [&str; 20] = [
     "SELECT id FROM @ ORDER BY 100 / q, id LIMIT 9",
     "SELECT id FROM @ WHERE 100 / q > 3 ORDER BY id DESC LIMIT 9",
     "SELECT id FROM @ ORDER BY id LIMIT 9",
+    "SELECT q FROM @ WHERE 100 / q > 3 ORDER BY q, 1 LIMIT 9",
+    "SELECT min(q), max(q), min(id) FROM @",
+    "SELECT min(id) FROM @ WHERE 100 / q > 3",
+    "SELECT m.name FROM dim m WHERE EXISTS (SELECT 1 FROM @ x WHERE x.q = m.k AND 100 / x.q > m.k)",
+    "SELECT x.id FROM @ x WHERE x.id IN (SELECT y.n::int FROM @ y WHERE 100 / y.q > 3) AND NOT EXISTS (SELECT 1 FROM dim m WHERE m.k = 100 / x.q)",
 ];
 
 fn as_bob(s: &mut Session, way: &str, sql: &str) -> Result<(Rows, Vec<String>), String> {

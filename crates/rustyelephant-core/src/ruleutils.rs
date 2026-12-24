@@ -1551,7 +1551,7 @@ impl Ctx {
                 self.buf.push_str(" IN ");
                 true
             }
-            K::Scalar | K::Array => false,
+            K::Scalar | K::MinMax | K::Array => false,
         };
         if need_paren {
             self.buf.push('(');

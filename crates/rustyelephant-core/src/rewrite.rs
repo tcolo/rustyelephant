@@ -684,6 +684,18 @@ pub fn row_columns(e: &BExpr) -> std::collections::BTreeSet<usize> {
     seen.into_inner()
 }
 
+/// An expression of a subquery as one of the query around it: `row` has the
+/// places of the subquery's columns there
+pub fn lift(e: &BExpr, row: &[BExpr]) -> BExpr {
+    rewrite(e, 0, &|x, depth| match x {
+        BExpr::Column(i) if depth == 0 => Some(row[*i].clone()),
+        BExpr::OuterColumn { levels_up: 1, index } if depth == 0 => Some(BExpr::Column(*index)),
+        BExpr::OuterColumn { levels_up, index } if depth > 0 && *levels_up == depth => Some(sink(&row[*index], depth)),
+        BExpr::OuterColumn { levels_up, index } if *levels_up > depth => Some(BExpr::OuterColumn { levels_up: levels_up - 1, index: *index }),
+        _ => None,
+    })
+}
+
 /// An expression moved `by` query levels down
 fn sink(e: &BExpr, by: usize) -> BExpr {
     rewrite(e, 0, &|x, depth| match x {
@@ -784,11 +796,11 @@ fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
         Plan::RecursiveUnion { id, all, nonrec, rec } => Plan::RecursiveUnion { id: *id, all: *all, nonrec: b(nonrec), rec: b(rec) },
         // (it is chosen again when the plan is optimized again)
         Plan::DiamondJoin { tree, .. } => rewrite_plan(tree, depth, leaf),
-        Plan::IndexScan { table, index, ranges, rel, order } => {
-            let ranges = ranges.iter().map(|r| KeyRangeExpr { prefix: es(&r.prefix), lower: bound(&r.lower), upper: bound(&r.upper) }).collect();
-            Plan::IndexScan { table: table.clone(), index: index.clone(), ranges, rel: rel.clone(), order: *order }
+        Plan::IndexScan { table, index, ranges, rel, order, only } => {
+            let ranges = ranges.iter().map(|r| KeyRangeExpr { prefix: es(&r.prefix), lower: bound(&r.lower), upper: bound(&r.upper), not_null: r.not_null }).collect();
+            Plan::IndexScan { table: table.clone(), index: index.clone(), ranges, rel: rel.clone(), order: *order, only: *only }
         }
-        Plan::IndexNestLoop { join, left, table, index, keys, qual, left_width, right_width, rel, bitmap } => Plan::IndexNestLoop {
+        Plan::IndexNestLoop { join, left, table, index, keys, qual, left_width, right_width, rel, bitmap, only } => Plan::IndexNestLoop {
             join: *join,
             left: b(left),
             table: table.clone(),
@@ -799,6 +811,7 @@ fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
             right_width: *right_width,
             rel: rel.clone(),
             bitmap: *bitmap,
+            only: *only,
         },
     }
 }

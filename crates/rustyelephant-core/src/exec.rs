@@ -59,6 +59,11 @@ pub trait RowSource {
         }
         Ok((rows, None))
     }
+    /// the same from the entries of the index: the columns that are not in it
+    /// are NULL. Also says if the rows were read in the table all the same
+    fn index_only(&self, table: &str, index: &str, range: &KeyRange, back: bool, n: usize) -> PgResult<(Vec<Row>, Option<KeyRange>, bool)> {
+        self.index_some(table, index, range, back, n).map(|(r, k)| (r, k, true))
+    }
     /// a statement of a volatile function starts and ends (see
     /// Storage::enter_statement)
     fn enter(&self) -> Option<crate::storage::Caller> {
@@ -116,7 +121,13 @@ pub fn eval_range(r: &KeyRangeExpr, ctx: &ExecCtx, outer: Option<&Outer>) -> PgR
             }
         }
     };
-    let (Ok(lo), Ok(hi)) = (bound(&r.lower)?, bound(&r.upper)?) else { return Ok(None) };
+    let (Ok(lo), Ok(mut hi)) = (bound(&r.lower)?, bound(&r.upper)?) else { return Ok(None) };
+    if r.not_null && r.upper.is_none() {
+        // (NULLs come last)
+        let mut k = prefix.clone();
+        k.push(Datum::Null);
+        hi = Some((k, false));
+    }
     Ok(Some(KeyRange { lo, hi }))
 }
 
@@ -136,6 +147,8 @@ pub struct ExecCtx<'a> {
     hashed: RefCell<SubplanCache<(BTreeSet<Key>, BTreeSet<Key>)>>,
     /// the rows that the running tests of SubLinks look at
     subvalues: RefCell<Vec<Row>>,
+    /// a sort of which only so many rows are read: its node, and how many
+    bound: std::cell::Cell<Option<(usize, usize)>>,
     /// the work tables of running recursive unions
     worktables: RefCell<HashMap<usize, Rc<Vec<Row>>>>,
     /// EXPLAIN ANALYZE counts what each node does
@@ -146,7 +159,7 @@ pub struct ExecCtx<'a> {
 
 impl<'a> ExecCtx<'a> {
     pub fn new(catalog: &'a Catalog, rows: &'a dyn RowSource, params: &'a [Datum], session: &'a SessionInfo) -> Self {
-        ExecCtx { catalog, rows, params, session, cache: RefCell::new(HashMap::new()), hashed: RefCell::new(HashMap::new()), subvalues: Default::default(), worktables: RefCell::new(HashMap::new()), instr: None, tableoid: Default::default() }
+        ExecCtx { catalog, rows, params, session, cache: RefCell::new(HashMap::new()), hashed: RefCell::new(HashMap::new()), subvalues: Default::default(), worktables: RefCell::new(HashMap::new()), bound: Default::default(), instr: None, tableoid: Default::default() }
     }
 }
 
@@ -445,7 +458,7 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                 None => Ok(true),
             }
         }
-        Plan::IndexScan { table, index, ranges, order, .. } => {
+        Plan::IndexScan { table, index, ranges, order, only, .. } => {
             let mut evaluated = Vec::new();
             for r in ranges {
                 if let Some(kr) = eval_range(r, ctx, outer)? {
@@ -460,6 +473,12 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                 });
                 evaluated.dedup();
             }
+            let count = |i: Instr| {
+                if let Some(instr) = ctx.instr {
+                    instr.add(node_key(p), i);
+                }
+            };
+            count(Instr { searches: evaluated.len() as u64, ..Default::default() });
             if *order != ScanOrder::Table {
                 let back = *order == ScanOrder::Backward;
                 if back {
@@ -470,7 +489,15 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                 for r in evaluated {
                     let mut left = Some(r);
                     while let Some(r) = left {
-                        let (rows, next) = ctx.rows.index_some(table, index, &r, back, n)?;
+                        let (rows, next) = if *only {
+                            let (rows, next, there) = ctx.rows.index_only(table, index, &r, back, n)?;
+                            if there {
+                                count(Instr { heap: rows.len() as u64, ..Default::default() });
+                            }
+                            (rows, next)
+                        } else {
+                            ctx.rows.index_some(table, index, &r, back, n)?
+                        };
                         if !push_all(rows, sink)? {
                             return Ok(false);
                         }
@@ -488,7 +515,7 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                 None => Ok(true),
             }
         }
-        Plan::IndexNestLoop { join, left, table, index, keys, qual, right_width, .. } => run(left, ctx, outer, &mut |lr| {
+        Plan::IndexNestLoop { join, left, table, index, keys, qual, right_width, only, .. } => run(left, ctx, outer, &mut |lr| {
             let mut matched = false;
             let mut lookups: Vec<Key> = Vec::with_capacity(keys.len());
             'alternatives: for alt in keys {
@@ -509,7 +536,19 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             let start = ctx.instr.and_then(|i| i.now());
             for Key(key) in lookups {
                 let range = KeyRange { lo: Some((key.clone(), true)), hi: Some((key, true)) };
-                let found = ctx.rows.index_scan(table, index, &range)?;
+                let found = if *only {
+                    let (mut all, mut left) = (Vec::new(), Some(range));
+                    while let Some(r) = left {
+                        let (rows, next, there) = ctx.rows.index_only(table, index, &r, false, 1000)?;
+                        seen.heap += if there { rows.len() as u64 } else { 0 };
+                        all.extend(rows);
+                        left = next;
+                    }
+                    all
+                } else {
+                    ctx.rows.index_scan(table, index, &range)?
+                };
+                seen.searches += 1;
                 seen.fetched += found.len() as u64;
                 seen.total = start.map(|s| s.elapsed()).unwrap_or_default();
                 for rr in found {
@@ -518,6 +557,12 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                     if is_true(qual.as_ref(), &row, ctx, outer)? {
                         matched = true;
                         seen.rows += 1;
+                        if matches!(join, JoinType::Semi | JoinType::Anti) {
+                            if let Some(instr) = ctx.instr {
+                                instr.add(node_key(p) + 1, seen);
+                            }
+                            return if *join == JoinType::Semi { sink(row) } else { Ok(true) };
+                        }
                         if !sink(row)? {
                             if let Some(instr) = ctx.instr {
                                 instr.add(node_key(p) + 1, seen);
@@ -530,7 +575,7 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             if let Some(instr) = ctx.instr {
                 instr.add(node_key(p) + 1, seen);
             }
-            if !matched && *join == JoinType::Left { sink(null_extend(lr, *right_width)) } else { Ok(true) }
+            if !matched && matches!(join, JoinType::Left | JoinType::Anti) { sink(null_extend(lr, *right_width)) } else { Ok(true) }
         }),
         Plan::SubqueryScan { query, .. } => {
             // the enclosing query is a level of its own for references
@@ -577,6 +622,29 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             }
             // the right side runs when the left one has a row. Its rows are
             // kept as they come: it may have no end, and LIMIT stop it
+            if let JoinType::Semi | JoinType::Anti = join {
+                let mut inner: Option<Vec<Row>> = None;
+                return run(left, ctx, outer, &mut |lr| {
+                    if inner.is_none() {
+                        inner = Some(exec_plan(right, ctx, outer)?);
+                    }
+                    let mut matched = false;
+                    for rr in inner.iter().flatten() {
+                        crate::interrupt::check_for_interrupts()?;
+                        let mut row = Vec::with_capacity(lr.len() + rr.len());
+                        row.extend_from_slice(&lr);
+                        row.extend_from_slice(rr);
+                        if is_true(qual.as_ref(), &row, ctx, outer)? {
+                            if *join == JoinType::Semi {
+                                return sink(row);
+                            }
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if !matched && *join == JoinType::Anti { sink(null_extend(lr, *right_width)) } else { Ok(true) }
+                });
+            }
             let mut inner: Option<(Vec<Row>, Vec<bool>)> = None;
             let load = || -> PgResult<(Vec<Row>, Vec<bool>)> {
                 let r = exec_plan(right, ctx, outer)?;
@@ -708,16 +776,8 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             run(input, ctx, outer, &mut |r| if seen.insert(Key(r[..*width].to_vec())) { sink(r) } else { Ok(true) })
         }
         Plan::Sort { input, keys } => {
-            let mut keyed = Vec::new();
-            run(input, ctx, outer, &mut |r| {
-                let mut k = Vec::with_capacity(keys.len());
-                for key in keys {
-                    k.push(eval(&key.expr, &r, ctx, outer)?);
-                }
-                keyed.push((k, r));
-                Ok(true)
-            })?;
-            keyed.sort_by(|(a, _), (b, _)| {
+            let bound = ctx.bound.take().filter(|b| b.0 == node_key(p)).map(|b| b.1);
+            let order = |(a, _): &(Vec<Datum>, Row), (b, _): &(Vec<Datum>, Row)| {
                 for (i, key) in keys.iter().enumerate() {
                     let c = sort_cmp(&a[i], &b[i], key.desc, key.nulls_first);
                     if c != Ordering::Equal {
@@ -725,7 +785,22 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                     }
                 }
                 Ordering::Equal
-            });
+            };
+            let mut keyed = Vec::new();
+            run(input, ctx, outer, &mut |r| {
+                let mut k = Vec::with_capacity(keys.len());
+                for key in keys {
+                    k.push(eval(&key.expr, &r, ctx, outer)?);
+                }
+                keyed.push((k, r));
+                // (the rows that LIMIT cannot reach need not be kept)
+                if bound.is_some_and(|n| keyed.len() >= n.saturating_mul(2).max(1000)) {
+                    keyed.sort_by(order);
+                    keyed.truncate(bound.unwrap_or(usize::MAX));
+                }
+                Ok(true)
+            })?;
+            keyed.sort_by(order);
             push_all(keyed.into_iter().map(|(_, r)| r), sink)
         }
         Plan::Limit { input, limit, offset } => {
@@ -735,6 +810,18 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                 return Ok(true);
             }
             let mut stopped = false;
+            if let Some(n) = left {
+                let mut below = &**input;
+                while let Plan::Trim { input, .. } | Plan::Project { input, .. } = below {
+                    if matches!(below, Plan::Project { exprs, .. } if exprs.iter().any(BExpr::returns_set)) {
+                        break;
+                    }
+                    below = input;
+                }
+                if matches!(below, Plan::Sort { .. }) {
+                    ctx.bound.set(Some((node_key(below), skip.saturating_add(n))));
+                }
+            }
             run(input, ctx, outer, &mut |r| {
                 if skip > 0 {
                     skip -= 1;
@@ -877,6 +964,9 @@ impl RowSource for OneRow<'_> {
     }
     fn index_some(&self, table: &str, index: &str, range: &KeyRange, back: bool, n: usize) -> PgResult<(Vec<Row>, Option<KeyRange>)> {
         if table == self.table { Ok((vec![self.row.clone()], None)) } else { self.others.index_some(table, index, range, back, n) }
+    }
+    fn index_only(&self, table: &str, index: &str, range: &KeyRange, back: bool, n: usize) -> PgResult<(Vec<Row>, Option<KeyRange>, bool)> {
+        if table == self.table { Ok((vec![self.row.clone()], None, true)) } else { self.others.index_only(table, index, range, back, n) }
     }
     fn transaction(&self) -> Option<(&Storage, &Txn)> {
         self.others.transaction()
@@ -1562,7 +1652,7 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
             // EXISTS needs one row, a scalar subquery two to know it is wrong
             let need = match kind {
                 SubLinkKind::Exists => 1,
-                SubLinkKind::Scalar | SubLinkKind::RowCompare => 2,
+                SubLinkKind::Scalar | SubLinkKind::RowCompare | SubLinkKind::MinMax => 2,
                 _ => usize::MAX,
             };
             let rows = run_sublink(plan, need, row, ctx, outer)?;
@@ -1573,7 +1663,7 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
                     let elem = plan.columns[0].ty.clone();
                     Ok(crate::types::ArrayVal::new(rows.iter().map(|r| r[0].clone()).collect(), &elem))
                 }
-                SubLinkKind::Scalar => {
+                SubLinkKind::Scalar | SubLinkKind::MinMax => {
                     if rows.len() > 1 {
                         return pg_err!(code::CARDINALITY_VIOLATION, "more than one row returned by a subquery used as an expression");
                     }
@@ -1807,7 +1897,7 @@ fn merge_join(
     outer: Option<&Outer>,
     sink: &mut Sink,
 ) -> PgResult<bool> {
-    let (fill_left, fill_right) = (matches!(join, JoinType::Left | JoinType::Full), matches!(join, JoinType::Right | JoinType::Full));
+    let (fill_left, fill_right) = (matches!(join, JoinType::Left | JoinType::Full | JoinType::Anti), matches!(join, JoinType::Right | JoinType::Full | JoinType::RightAnti));
     // (None: a NULL among them, which joins with nothing)
     let key = |row: &Row, right: bool| -> PgResult<Option<Vec<Datum>>> {
         let mut k = Vec::with_capacity(keys.len());
@@ -1871,6 +1961,12 @@ fn merge_join(
                 if is_true(qual, &both, ctx, outer)? {
                     matched = true;
                     *joined = true;
+                    match join {
+                        JoinType::Semi => return sink(both),
+                        JoinType::Anti => break,
+                        JoinType::RightAnti => continue,
+                        _ => {}
+                    }
                     if !sink(both)? {
                         return Ok(false);
                     }
@@ -1919,7 +2015,8 @@ fn hash_join(
     outer: Option<&Outer>,
     sink: &mut Sink,
 ) -> PgResult<bool> {
-    let keep_right = matches!(join, JoinType::Right | JoinType::Full);
+    let keep_right = matches!(join, JoinType::Right | JoinType::Full | JoinType::RightAnti);
+    let marks = keep_right || join == JoinType::RightSemi;
     let load = || -> PgResult<Hashed> {
         let mut table = Hashed::default();
         run(right, ctx, outer, &mut |rr| {
@@ -1937,7 +2034,7 @@ fn hash_join(
             }
             Ok(true)
         })?;
-        if keep_right {
+        if marks {
             table.matched = vec![false; table.rows.len()];
         }
         Ok(table)
@@ -1958,12 +2055,22 @@ fn hash_join(
         let mut matched = false;
         if !null && let Some(found) = table.by_key.get(&Key(k)) {
             for &i in found {
+                let right = matches!(join, JoinType::RightSemi | JoinType::RightAnti);
+                if right && table.matched[i] {
+                    continue;
+                }
                 let mut row = lr.clone();
                 row.extend_from_slice(&table.rows[i]);
                 if is_true(Some(qual), &row, ctx, outer)? {
                     matched = true;
-                    if keep_right {
+                    if marks {
                         table.matched[i] = true;
+                    }
+                    match join {
+                        JoinType::Semi => return sink(row),
+                        JoinType::Anti => break,
+                        JoinType::RightAnti => continue,
+                        _ => {}
                     }
                     if !sink(row)? {
                         return Ok(false);
@@ -1971,7 +2078,7 @@ fn hash_join(
                 }
             }
         }
-        if !matched && matches!(join, JoinType::Left | JoinType::Full) { sink(null_extend(lr, right_width)) } else { Ok(true) }
+        if !matched && matches!(join, JoinType::Left | JoinType::Full | JoinType::Anti) { sink(null_extend(lr, right_width)) } else { Ok(true) }
     })?;
     if !more || !keep_right {
         return Ok(more);

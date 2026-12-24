@@ -21,8 +21,33 @@ insert into f2 select i%13, i, 'x'||(i%3) from generate_series(1,50) i;
 insert into f3 select nullif(i%9,1), case when i%8<>0 then i end, 'x'||(i%4) from generate_series(1,45) i;
 insert into f4 select nullif(i%6,0), nullif(i%10,5), null from generate_series(1,20) i;
 create index on f1(a); create index on f1(b,a); create index on f3(a); create index on f4(b);
-analyze f0;analyze f1;analyze f2;analyze f3;analyze f4;
+create index on f1(c, a) where b > 1; create index on f0(b, c);
+update f1 set b = b + 1 where a = 3; delete from f2 where b = 9; update f0 set c = 'y' || a where b = 2; insert into f3 values (3, 99, 'late');
+vacuum analyze f0;vacuum analyze f1;vacuum analyze f2;vacuum analyze f3;analyze f4;
 """
+
+
+def subquery(t, u, c, d):
+    """EXISTS and IN, which become semi-joins and anti-joins"""
+    f, g = f"f{R.randint(0,4)}", f"f{R.randint(0,4)}"
+    no = R.choice(["", "", "not "])
+    e = R.choice("ab")
+    r = R.random()
+    if r < 0.3:
+        return f"{no}exists (select 1 from {f} z where z.{e} = {t}.{c}" + R.choice(["", f" and z.b > {R.randint(0,9)}", f" and z.b <> {u}.{d}", f" and {u}.{d} < 9"]) + ")"
+    if r < 0.4:
+        return f"{no}exists (select 1 from {f} z join {g} y on z.a = y.{e} where y.b = {t}.{c})"
+    if r < 0.5:
+        return f"{no}exists (select 1 from {f} z where z.a {R.choice(['<', '>='])} {t}.{c} and z.b = {R.randint(0,9)})"
+    if r < 0.6:
+        return f"{no}exists (select 1 from {f} z where z.{e} = {t}.{c} and {R.choice(['', 'not '])}exists (select 1 from {g} y where y.a = z.b))"
+    if r < 0.8:
+        return f"{t}.{c} {no}in (select {e} from {f} z" + R.choice(["", " where b < 20", f" where z.c = {u}.c", " group by 1", " order by 1 limit 5"]) + ")"
+    if r < 0.86:
+        return f"({t}.a, {t}.b) {no}in (select a, b from {f})"
+    if r < 0.92:
+        return f"{t}.{c} in (values (1), ({R.randint(2,9)}), (null))"
+    return f"{t}.{c} {no}in (select z.a from {f} z left join {g} y on z.a = y.b where y.a is null)"
 
 
 def cond(ts, depth=0):
@@ -52,6 +77,8 @@ def cond(ts, depth=0):
         return f"exists (select 1 from f1 z where z.a = {t}.{c} and z.b > {R.randint(0,4)})"
     if r < 0.93:
         return f"{t}.{c} = (select max(z.a) from f4 z where z.b < {u}.{d})"
+    if r < 0.96:
+        return subquery(t, u, c, d)
     if depth < 1:
         return "(" + cond(ts, 1) + " or " + cond(ts, 1) + ")"
     return "true"
@@ -126,6 +153,12 @@ for i in range(n):
             + ", ".join(f"{k}{dr}" for k in range(1, len(cols) + 1))
             + f" limit {R.randint(1,30)}"
         )
+    if r > 0.93:
+        f, t = f"f{R.randint(0,4)}", R.choice(["", " where a > 3", " where b < 7 and a > 1", " where a is null"])
+        q = f"select max(b), min(a), min(b), max(a) from {f}{t}"
+    if 0.86 < r < 0.93:
+        # one table and its subqueries
+        q = f"select count(*), sum(a), min(c) from f{R.randint(0,4)} t where " + " and ".join(subquery("t", "t", R.choice("ab"), R.choice("ab")) for _ in range(R.randint(1, 3)))
     qs.append((R.choice(S), q))
 
 
