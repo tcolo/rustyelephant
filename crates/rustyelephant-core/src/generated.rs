@@ -489,10 +489,10 @@ fn walk(p: Plan) -> (Plan, Map) {
             let (p, m) = walk(*input);
             (Plan::Project { input: Box::new(p), exprs: all(&m, exprs) }, None)
         }
-        Plan::Agg { input, group_keys, aggs } => {
+        Plan::Agg { input, group_keys, sets, aggs } => {
             let (p, m) = walk(*input);
             let aggs = aggs.into_iter().map(|a| AggSpec { args: all(&m, a.args.clone()), filter: a.filter.clone().map(|f| on(&m, f)), order: keys(&m, a.order.clone()), ..a }).collect();
-            (Plan::Agg { input: Box::new(p), group_keys: all(&m, group_keys), aggs }, None)
+            (Plan::Agg { input: Box::new(p), group_keys: all(&m, group_keys), sets, aggs }, None)
         }
         // (the results of the window functions come after the input's columns)
         Plan::WindowAgg { input, windows, funcs } => {

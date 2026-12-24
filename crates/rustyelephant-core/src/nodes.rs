@@ -131,6 +131,9 @@ pub enum Node {
     /// An expression the binder built itself (aggregates, sublinks, and the
     /// other forms parse_expr.rs does not transform yet)
     Bound { expr: crate::plan::BExpr, ty: DataType },
+    /// GroupingFunc: see BExpr::Grouping; `set`: the column of the number of
+    /// the grouping set
+    GroupingFunc { args: Vec<Node>, set: Option<usize>, masks: Vec<i32> },
     /// PARAM_SUBLINK: a column of the subquery in a SubLink's test
     SubValue { index: usize, ty: DataType },
     /// CoerceToDomainValue: VALUE in a domain's constraint
@@ -209,6 +212,7 @@ impl Node {
             Node::RowCompare { op, eqs, ops } => Node::RowCompare { op, eqs: all(eqs, f), ops: all(ops, f) },
             Node::Below(x) => Node::Below(one(x, f)),
             Node::Any(what, x) => Node::Any(what, one(x, f)),
+            Node::GroupingFunc { args, set, masks } => Node::GroupingFunc { args: all(args, f), set, masks },
             Node::Call { name, args } => Node::Call { name, args: all(args, f) },
             Node::Over { name, args, filter, window, ty } => Node::Over { name, args: all(args, f), filter: filter.map(|x| one(x, f)), window, ty },
         }
@@ -233,6 +237,7 @@ pub fn expr_type(n: &Node) -> u32 {
         Node::Raw(_, ty) | Node::Over { ty, .. } | Node::DomainValue(ty) => ty.oid(),
         Node::Below(x) => expr_type(x),
         Node::Any(..) => pgcat::BOOLOID,
+        Node::GroupingFunc { .. } => 23,
         Node::Call { .. } => 0,
         Node::Aggref { ret, .. } | Node::WindowFunc { ret, .. } => *ret,
         Node::DistinctExpr { .. } | Node::ScalarArrayOpExpr { .. } | Node::BoolExpr { .. } | Node::NullTest { .. } | Node::BooleanTest { .. } | Node::RowCompare { .. } => {

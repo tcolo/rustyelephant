@@ -25,6 +25,7 @@ pub mod exec;
 pub mod explain;
 pub mod family;
 pub mod generated;
+pub mod grouping;
 pub mod fmgr;
 pub mod funcs;
 pub mod functions;

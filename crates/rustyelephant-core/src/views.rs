@@ -273,6 +273,22 @@ pub fn dependency_tree(cat: &Catalog, rel: &str) -> Vec<(String, String)> {
     out
 }
 
+/// The views that need the primary key of a table for their GROUP BY, and
+/// those that read them, each with what it depends on
+pub fn keyed_views(cat: &Catalog, info: &SessionInfo, table: u32, what: &str) -> Vec<(String, String)> {
+    let mut direct: Vec<&View> = cat.views.values().filter(|v| crate::functions::view_keys(cat, info, v).contains(&table)).collect();
+    direct.sort_by_key(|v| v.oid);
+    let mut out: Vec<(String, String)> = Vec::new();
+    for v in direct {
+        for d in std::iter::once((v.name.clone(), what.to_string())).chain(dependency_tree(cat, &v.name)) {
+            if !out.iter().any(|o| o.0 == d.0) {
+                out.push(d);
+            }
+        }
+    }
+    out
+}
+
 /// The views that use column `col` of table `rel`
 pub fn views_using_column(cat: &Catalog, rel: &str, col: &str) -> Vec<String> {
     dependent_views(cat, rel).into_iter().filter(|v| query_uses_column(&cat.views[v].query, col)).collect()
@@ -429,7 +445,7 @@ pub fn write_view(storage: &Storage, txn: &Txn, v: &View) -> PgResult<()> {
 }
 
 /// The DETAIL lines and notices of views depending on `what`
-fn dependency_error(what: &str, verb: &str, deps: &[(String, String)]) -> PgError {
+pub(crate) fn dependency_error(what: &str, verb: &str, deps: &[(String, String)]) -> PgError {
     let lines: Vec<String> = deps.iter().map(|(v, on)| format!("view {} depends on {on}", crate::names::shown(v))).collect();
     PgError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot {verb} {what} because other objects depend on it"))
         .with_detail(lines.join("\n"))

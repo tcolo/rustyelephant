@@ -284,6 +284,9 @@ pub enum BExpr {
     /// the k-th window function result, which the WindowAgg node appends
     /// to its input row (from the end of the row)
     WindowRef(usize),
+    /// GROUPING(): its value for each grouping set, whose number `set` is.
+    /// The arguments are only there to be shown
+    Grouping { set: Box<BExpr>, masks: std::sync::Arc<Vec<i32>>, args: Vec<BExpr> },
     /// PARAM_SUBLINK: a column of the row that a SubLink's test looks at
     SubValue(usize),
     /// a row comparison: the first pair whose `eqs` comparison is not true
@@ -361,7 +364,9 @@ pub enum Plan {
     OneTimeFilter { input: Box<Plan>, qual: BExpr },
     /// Output row = group keys followed by aggregate results.
     /// With no group keys, always yields exactly one row (plain aggregation).
-    Agg { input: Box<Plan>, group_keys: Vec<BExpr>, aggs: Vec<AggSpec> },
+    /// `sets`: the keys of each grouping set. The others are NULL in its
+    /// rows, and the last key is not one: it is the number of the set.
+    Agg { input: Box<Plan>, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, aggs: Vec<AggSpec> },
     /// WindowAgg nodes (one per window clause, in processing order)
     WindowAgg { input: Box<Plan>, windows: Vec<WindowClause>, funcs: Vec<WinFunc> },
     Project { input: Box<Plan>, exprs: Vec<BExpr> },
@@ -525,6 +530,7 @@ impl BExpr {
         match self {
             BExpr::TableOid | BExpr::Const(_) | BExpr::Column(_) | BExpr::OuterColumn { .. } | BExpr::Param(_) | BExpr::WindowRef(_) | BExpr::SubValue(_) => self.clone(),
             BExpr::Arith { op, ty, left, right } => BExpr::Arith { op: *op, ty: ty.clone(), left: t(left), right: t(right) },
+            BExpr::Grouping { set, masks, args } => BExpr::Grouping { set: t(set), masks: masks.clone(), args: args.iter().map(|x| x.transform(f)).collect() },
             BExpr::Neg { ty, expr } => BExpr::Neg { ty: ty.clone(), expr: t(expr) },
             BExpr::Cmp { op, left, right } => BExpr::Cmp { op: *op, left: t(left), right: t(right) },
             BExpr::Concat(a, b) => BExpr::Concat(t(a), t(b)),

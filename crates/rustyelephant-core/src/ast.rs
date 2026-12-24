@@ -221,6 +221,8 @@ pub struct SelectStmt {
     pub from: Vec<FromItem>,
     pub where_clause: Option<Expr>,
     pub group_by: Vec<Expr>,
+    /// GROUP BY DISTINCT
+    pub group_distinct: bool,
     pub having: Option<Expr>,
     pub order_by: Vec<OrderItem>,
     pub limit: Option<Expr>,
@@ -477,7 +479,8 @@ pub enum FromItem {
     /// alias is empty for an unaliased subquery (allowed since PostgreSQL 16)
     Subquery { query: Box<SelectStmt>, alias: String, col_aliases: Vec<String>, lateral: bool },
     /// `natural`: NATURAL join, whose USING list is the common column names
-    Join { kind: JoinKind, left: Box<FromItem>, right: Box<FromItem>, on: Option<Expr>, using: Vec<String>, natural: bool },
+    /// `alias`: (a JOIN b ...) AS x (c, d); `using_alias`: USING (...) AS x
+    Join { kind: JoinKind, left: Box<FromItem>, right: Box<FromItem>, on: Option<Expr>, using: Vec<String>, natural: bool, alias: Option<(String, Vec<String>)>, using_alias: Option<String> },
     /// set-returning function in FROM: generate_series(1, 3) AS g(x)
     Function { name: String, args: Vec<Expr>, alias: Option<String>, col_aliases: Vec<String>, col_defs: Vec<(String, TypeName, Loc)>, ordinality: bool, loc: Loc },
 }
@@ -1423,6 +1426,7 @@ impl Expr {
                 s.push_str(" END");
                 s
             }
+            Expr::Func { name, args, .. } if name == crate::grouping::GROUPING => format!("GROUPING({})", list(args)),
             Expr::Func { name, args, star, distinct, filter, order_by, sql_syntax, .. } => {
                 let bare = name.strip_prefix("pg_catalog.").unwrap_or(name);
                 // the grammar's own syntax, which parses back to the same call

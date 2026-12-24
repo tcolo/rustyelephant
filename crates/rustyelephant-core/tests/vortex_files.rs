@@ -216,6 +216,10 @@ fn in_other_plans() {
         "SELECT v.n, (SELECT count(*) FROM t WHERE b = v.n) FROM generate_series(1, 5) v(n)",
         "SELECT g, count(*) FROM t WHERE b = ANY (ARRAY[1, 2]) GROUP BY g ORDER BY g",
         "SELECT count(*) FROM t WHERE false",
+        // grouping sets
+        "SELECT g, k, GROUPING(g, k), count(*), sum(f), avg(b), min(h) FROM t WHERE b > 0 GROUP BY CUBE (g, k)",
+        "SELECT a, count(*) FROM t GROUP BY ROLLUP (a) HAVING count(*) > 10",
+        "SELECT count(*), sum(b) FROM t WHERE b > 1000000000000 GROUP BY GROUPING SETS ((), (), (a))",
         // LATERAL: a scan that is run for each row of the item before it
         "SELECT v.n, q.* FROM generate_series(1, 4) v(n), LATERAL (SELECT count(*), sum(f) FROM t WHERE b = v.n AND c > v.n * 2) q",
         "SELECT v.n, q.g FROM generate_series(1, 4) v(n) LEFT JOIN LATERAL (SELECT g, b::bigint + v.n AS s FROM t WHERE b % 7 = v.n ORDER BY g, b LIMIT 2) q ON true",
@@ -346,6 +350,12 @@ fn joins() {
     assert!(plan.iter().any(|l| l.contains(&format!("Diamond Join (actual rows={total}.00 loops=1)"))), "{plan:#?}");
     assert!(plan.iter().any(|l| l.contains("Seq Scan on dim y (actual rows=400.00 loops=1)")), "{plan:#?}");
     assert!(plan.iter().any(|l| l.contains("read_vortex x (actual rows=5000.00 loops=1)")), "{plan:#?}");
+    // grouping sets over a join, and over one without rows
+    for tail in ["GROUP BY ROLLUP (y.c, x.e)", "AND x.a > 100000 GROUP BY GROUPING SETS ((), (x.e))", "GROUP BY GROUPING SETS ((), ())"] {
+        let sql = |x: &str| format!("SELECT count(*) FROM {x} x JOIN dim y ON x.a = y.a WHERE x.a = x.a {tail}");
+        let want = text(one(&mut s, &sql("big")));
+        assert_eq!(text(one(&mut s, &sql(&format!("read_vortex('{big}')")))), want, "{tail}");
+    }
     let lateral = |x: &str, y: &str| format!("SELECT v.a, q.* FROM s1 v, LATERAL (SELECT count(*), sum(x.d) FROM {x} x, {y} y WHERE x.a = y.a AND y.b = v.b) q");
     let want = text(one(&mut s, &lateral("big", "dim")));
     assert_eq!(text(one(&mut s, &lateral(&format!("read_vortex('{big}')"), &format!("read_vortex('{dim}')")))), want);
