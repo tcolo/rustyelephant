@@ -792,23 +792,14 @@ fn elem_type(a: &ArrayVal, ty: &DataType) -> DataType {
 
 /// JsonEncodeDateTime(): ISO 8601 with a T, and a zone with minutes
 fn encode_datetime(d: &Datum) -> String {
-    let s = d.to_text().unwrap_or_default();
-    if matches!(d, Datum::Date(_)) {
-        return s;
-    }
-    let s = s.replacen(' ', "T", 1);
-    if !matches!(d, Datum::TimestampTz(_)) {
-        return s;
-    }
-    let (body, era) = match s.strip_suffix(" BC") {
-        Some(b) => (b.to_string(), " BC"),
-        None => (s, ""),
-    };
-    // "+01" becomes "+01:00"
-    let zone = body.find('T').and_then(|t| body[t..].rfind(['+', '-']).map(|z| t + z));
-    match zone {
-        Some(z) if body.len() - z == 3 => format!("{body}:00{era}"),
-        _ => format!("{body}{era}"),
+    use crate::adt::datetime::DateStyle::Xsd;
+    use crate::datetime as dt;
+    let order = Default::default();
+    match d {
+        Datum::Date(v) => dt::date_out_as(*v, Xsd, order),
+        Datum::Timestamp(v) => dt::timestamp_out_as(*v, Xsd, order),
+        Datum::TimestampTz(v) => dt::timestamptz_out_as(*v, Xsd, order),
+        d => d.to_text().unwrap_or_default(),
     }
 }
 

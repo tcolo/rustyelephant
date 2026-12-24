@@ -193,19 +193,19 @@ pub fn call(op: DtOp, a: &[Datum]) -> PgResult<Datum> {
             Datum::Int4((i(&a[0]) - i(&a[1])) as i32)
         }
         DateAddInterval => Datum::Timestamp(timestamp_add(date_to_ts(i(&a[0]) as i32), &iv(&a[1]))?),
-        DateSubInterval => Datum::Timestamp(timestamp_add(date_to_ts(i(&a[0]) as i32), &interval_neg(&iv(&a[1])))?),
+        DateSubInterval => Datum::Timestamp(timestamp_add(date_to_ts(i(&a[0]) as i32), &interval_neg(&iv(&a[1]))?)?),
         DateAddTime => Datum::Timestamp(date_to_ts(i(&a[0]) as i32) + i(&a[1])),
         TsAddInterval => Datum::Timestamp(timestamp_add(i(&a[0]), &iv(&a[1]))?),
-        TsSubInterval => Datum::Timestamp(timestamp_add(i(&a[0]), &interval_neg(&iv(&a[1])))?),
+        TsSubInterval => Datum::Timestamp(timestamp_add(i(&a[0]), &interval_neg(&iv(&a[1]))?)?),
         TsDiff | TstzDiff => Datum::Interval(timestamp_diff(i(&a[0]), i(&a[1]))?),
         TstzAddInterval => Datum::TimestampTz(timestamptz_add(i(&a[0]), &iv(&a[1]))?),
-        TstzSubInterval => Datum::TimestampTz(timestamptz_add(i(&a[0]), &interval_neg(&iv(&a[1])))?),
+        TstzSubInterval => Datum::TimestampTz(timestamptz_add(i(&a[0]), &interval_neg(&iv(&a[1]))?)?),
         TimeAddInterval => Datum::Time((i(&a[0]) + iv(&a[1]).micros).rem_euclid(USECS_PER_DAY)),
         TimeSubInterval => Datum::Time((i(&a[0]) - iv(&a[1]).micros).rem_euclid(USECS_PER_DAY)),
         TimeDiff => Datum::Interval(Interval { months: 0, days: 0, micros: i(&a[0]) - i(&a[1]) }),
         IntervalAdd => Datum::Interval(interval_add(&iv(&a[0]), &iv(&a[1]))?),
-        IntervalSub => Datum::Interval(interval_add(&iv(&a[0]), &interval_neg(&iv(&a[1])))?),
-        IntervalNeg => Datum::Interval(interval_neg(&iv(&a[0]))),
+        IntervalSub => Datum::Interval(interval_add(&iv(&a[0]), &interval_neg(&iv(&a[1]))?)?),
+        IntervalNeg => Datum::Interval(interval_neg(&iv(&a[0]))?),
         IntervalMul => {
             let (v, f) = if let Datum::Interval(x) = a[0] { (x, f8(&a[1])) } else { (iv(&a[1]), f8(&a[0])) };
             Datum::Interval(interval_mul(&v, f)?)
@@ -295,9 +295,9 @@ pub fn call(op: DtOp, a: &[Datum]) -> PgResult<Datum> {
                 micros: g(4) * USECS_PER_HOUR + g(5) * USECS_PER_MINUTE + (secs * 1e6).round() as i64,
             })
         }
-        JustifyDays => Datum::Interval(justify_days(&iv(&a[0]))),
-        JustifyHours => Datum::Interval(justify_hours(&iv(&a[0]))),
-        JustifyInterval => Datum::Interval(justify_interval(&iv(&a[0]))),
+        JustifyDays => Datum::Interval(justify_days(&iv(&a[0]))?),
+        JustifyHours => Datum::Interval(justify_hours(&iv(&a[0]))?),
+        JustifyInterval => Datum::Interval(justify_interval(&iv(&a[0]))?),
         IsFinite(_) => Datum::Bool(match &a[0] {
             Datum::Date(d) => *d != DATE_NOBEGIN && *d != DATE_NOEND,
             Datum::Timestamp(t) | Datum::TimestampTz(t) => *t != TS_NOBEGIN && *t != TS_NOEND,

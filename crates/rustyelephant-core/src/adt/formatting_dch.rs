@@ -5,7 +5,8 @@
 //!
 //! Zone offsets are in seconds east of UTC here (PostgreSQL's are west).
 
-use crate::datetime::{abbrev, civil_from_days, days_from_civil, UNIX_TO_PG_DAYS};
+use super::datetime::{decode_timezone_abbrev, ZoneAbbrev};
+use crate::datetime::{civil_from_days, days_from_civil, UNIX_TO_PG_DAYS};
 use crate::error::{code, PgError, PgResult};
 
 const BAD_FORMAT: &str = "22007"; // ERRCODE_INVALID_DATETIME_FORMAT
@@ -263,8 +264,8 @@ struct TmFromChar {
     tzh: i32,
     tzm: i32,
     ff: i32,
-    /// the offset of a zone abbreviation
-    zone: Option<i32>,
+    /// a zone abbreviation, and what it means
+    zone: Option<(String, ZoneAbbrev)>,
 }
 
 fn bad(m: String) -> PgError {
@@ -534,8 +535,12 @@ fn from_char(fmt: &Format, input: &str, std: bool) -> PgResult<TmFromChar> {
                 if key.1 == K::Tz {
                     // DecodeTimezoneAbbrevPrefix(): the longest known one
                     let alpha = s.rest().bytes().take(10).take_while(|c| c.is_ascii_alphabetic()).count();
-                    if let Some((len, off)) = (1..=alpha).rev().find_map(|l| abbrev(&s.rest()[..l]).map(|o| (l, o))) {
-                        out.zone = Some(off);
+                    let known = (1..=alpha).rev().find_map(|l| {
+                        let word = s.rest()[..l].to_ascii_lowercase();
+                        decode_timezone_abbrev(&word).ok().flatten().map(|z| (l, word, z))
+                    });
+                    if let Some((len, word, zone)) = known {
+                        out.zone = Some((word, zone));
                         out.tzsign = 0; // drop any earlier TZH/TZM info
                         s.pos += len;
                         done = true;
@@ -683,8 +688,13 @@ pub struct Parsed {
     pub fprec: i32,
 }
 
-fn date2j(y: i64, m: i32, d: i32) -> i64 {
+pub fn date2j(y: i64, m: i32, d: i32) -> i64 {
     days_from_civil(y, m as u32, 1) + d as i64 - 1 + UNIX_JDATE
+}
+
+pub fn j2date(jd: i64) -> (i32, i32, i32) {
+    let (y, m, d) = civil_from_days(jd - UNIX_JDATE);
+    (y as i32, m as i32, d as i32)
 }
 
 /// isoweek2j()
@@ -700,7 +710,7 @@ fn is_leap(y: i64) -> bool {
 
 const DAY_TAB: [i32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
-fn month_days(y: i64, m: i32) -> i32 {
+pub fn month_days(y: i64, m: i32) -> i32 {
     if m == 2 && is_leap(y) { 29 } else { DAY_TAB[m as usize - 1] }
 }
 
@@ -841,7 +851,16 @@ pub fn do_to_timestamp(input: &str, fmt: &Format, std: bool) -> PgResult<Parsed>
         }
         tm.zone = Some((f.tzh * 60 + f.tzm) * 60 * f.tzsign);
     } else {
-        tm.zone = f.zone;
+        // a dynamic abbreviation is resolved by the time
+        tm.zone = f.zone.map(|(word, z)| match z {
+            ZoneAbbrev::Fixed(o, _) => o,
+            ZoneAbbrev::Dynamic(z) => {
+                let days = date2j(tm.year, tm.mon, tm.mday) - UNIX_JDATE;
+                let local = days * 86_400 + tm.time().div_euclid(USECS_PER_SEC);
+                let off = z.local_offset(local);
+                z.interpret_abbrev(&word, local - off as i64).unwrap_or(off)
+            }
+        });
     }
     Ok(tm)
 }

@@ -1327,11 +1327,10 @@ pub(crate) fn check_setting(name: &str, value: &str) -> PgResult<String> {
             crate::datetime::zone_from_setting(value)?.name().to_string()
         }
         "datestyle" => {
-            let v = value.to_lowercase();
-            if v.contains("sql") || v.contains("german") || v.contains("postgres") || v.contains("dmy") || v.contains("ymd") {
-                return pg_err!(code::FEATURE_NOT_SUPPORTED, "only DateStyle ISO, MDY is implemented yet");
-            }
-            "ISO, MDY".to_string()
+            let now = crate::datetime::ctx();
+            let (style, order) = crate::adt::datetime::parse_datestyle(value, (now.date_style, now.date_order))
+                .map_err(|d| PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"DateStyle\": \"{value}\"")).with_detail(d))?;
+            crate::adt::datetime::show_datestyle(style, order)
         }
         "client_min_messages" => match value.to_lowercase().as_str() {
             "debug" => "debug2".to_string(),
@@ -1355,9 +1354,13 @@ pub(crate) fn check_setting(name: &str, value: &str) -> PgResult<String> {
             }
         }
         "bytea_output" => crate::adt::bytea::parse_output_setting(value)?.to_string(),
-        "intervalstyle" if !value.eq_ignore_ascii_case("postgres") => {
-            return pg_err!(code::FEATURE_NOT_SUPPORTED, "only IntervalStyle postgres is implemented yet");
-        }
+        "intervalstyle" => match crate::adt::datetime::parse_intervalstyle(value) {
+            Some((_, v)) => v.to_string(),
+            None => {
+                return Err(PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"IntervalStyle\": \"{value}\""))
+                    .with_hint("Available values: postgres, postgres_verbose, sql_standard, iso_8601."));
+            }
+        },
         n if !crate::guc_names::known(n) => return pg_err!(code::UNDEFINED_OBJECT, "unrecognized configuration parameter \"{name}\""),
         _ => value.to_string(),
     })
@@ -1933,7 +1936,10 @@ impl Session {
     /// Date/time context for this session (time zone, transaction start).
     pub fn datetime_ctx(&self) -> crate::datetime::Ctx {
         let now = crate::datetime::now_usecs();
-        crate::datetime::Ctx { tz: self.tz.clone(), txn_start: self.txn.as_ref().map(|t| t.start).unwrap_or(now), stmt_start: now }
+        let get = |n: &str| self.settings.get(n).map(String::as_str).unwrap_or_default();
+        let (date_style, date_order) = crate::adt::datetime::parse_datestyle(get("datestyle"), Default::default()).unwrap_or_default();
+        let interval_style = crate::adt::datetime::parse_intervalstyle(get("intervalstyle")).map(|s| s.0).unwrap_or_default();
+        crate::datetime::Ctx { tz: self.tz.clone(), txn_start: self.txn.as_ref().map(|t| t.start).unwrap_or(now), stmt_start: now, date_style, date_order, interval_style }
     }
 
     /// The value RESET and SET ... TO DEFAULT restore (the server default)
@@ -2337,6 +2343,10 @@ impl Session {
     }
 
     fn apply_setting(&mut self, name: &str, value: &str, local: bool) -> PgResult<()> {
+        if name == "datestyle" {
+            // a new style keeps the old order, and the other way round
+            crate::datetime::set_ctx(self.datetime_ctx());
+        }
         let value = check_setting(name, value)?;
         if name == "timezone" {
             self.tz = crate::datetime::zone_from_setting(&value)?;
@@ -2621,7 +2631,7 @@ impl Session {
             Some(t) => t,
             None => self.new_txn(false),
         };
-        crate::datetime::set_ctx(crate::datetime::Ctx { tz: self.tz.clone(), txn_start: state.start, stmt_start: crate::datetime::now_usecs() });
+        crate::datetime::set_ctx(crate::datetime::Ctx { txn_start: state.start, ..self.datetime_ctx() });
         self.show_modes(state.modes);
         if state.modes.read_only
             && let Some(what) = writes(stmt)

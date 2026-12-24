@@ -151,21 +151,20 @@ impl<'a> Val<'a> {
 
 /// JsonEncodeDateTime(): ISO 8601, zones always with minutes
 fn encode(d: &DateTime) -> String {
-    use crate::datetime::{date_out, fmt_offset, time_out, timestamp_out};
-    let zone = || {
-        let z = fmt_offset(d.tz);
-        if z.len() == 3 { z + ":00" } else { z }
-    };
+    use crate::adt::datetime::{encode_timezone, DateStyle::Xsd};
+    use crate::datetime::{date_out_as, time_out, timestamp_out_as, timetz_out_as};
+    let order = Default::default();
     match d.ty {
-        T::Date => date_out(d.value as i32),
+        T::Date => date_out_as(d.value as i32, Xsd, order),
         T::Time => time_out(d.value),
-        T::TimeTz => time_out(d.value) + &zone(),
-        T::Timestamp => timestamp_out(d.value).replacen(' ', "T", 1),
+        T::TimeTz => timetz_out_as(d.value, d.tz, Xsd),
+        T::Timestamp => timestamp_out_as(d.value, Xsd, order),
         T::TimestampTz => {
-            let s = timestamp_out(d.value + d.tz as i64 * USECS_PER_SEC).replacen(' ', "T", 1);
+            let s = timestamp_out_as(d.value + d.tz as i64 * USECS_PER_SEC, Xsd, order);
+            let zone = encode_timezone(-d.tz, Xsd);
             match s.strip_suffix(" BC") {
-                Some(b) => format!("{b}{} BC", zone()),
-                None => s + &zone(),
+                Some(b) => format!("{b}{zone} BC"),
+                None => s + &zone,
             }
         }
     }
