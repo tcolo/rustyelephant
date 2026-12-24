@@ -49,15 +49,44 @@ impl Mode {
 pub struct Spec {
     pub shape: Shape,
     /// where the columns of each relation start in the joined row
-    offsets: Vec<usize>,
-    width: usize,
+    pub(crate) offsets: Vec<usize>,
+    pub(crate) width: usize,
     /// for each relation, for each of its classes: expressions over its own
     /// row that must all have the class's value
-    keys: Vec<Vec<Vec<BExpr>>>,
+    pub(crate) keys: Vec<Vec<Vec<BExpr>>>,
     /// the conditions that are not in the classes, over the joined row
     pub rest: Vec<BExpr>,
     /// for each relation, those of `rest` that can be checked once it is bound
-    checks: Vec<Vec<usize>>,
+    pub(crate) checks: Vec<Vec<usize>>,
+}
+
+/// The relation that a column of the joined row is of. (One without columns
+/// starts where the next one does.)
+fn owner(offsets: &[usize], i: usize) -> usize {
+    offsets.partition_point(|&o| o <= i) - 1
+}
+
+impl Spec {
+    /// The same join with another relation as its driver
+    pub fn driven_by(&self, root: usize) -> Spec {
+        let shape = Shape::rooted(self.shape.classes.clone(), root).expect("it is connected");
+        let checks = checks(&self.rest, &self.offsets, &shape);
+        Spec { shape, checks, ..self.clone() }
+    }
+}
+
+/// Where each condition can be checked: when the last relation it uses is
+/// bound
+fn checks(rest: &[BExpr], offsets: &[usize], shape: &Shape) -> Vec<Vec<usize>> {
+    let mut checks = vec![Vec::new(); offsets.len()];
+    for (n, q) in rest.iter().enumerate() {
+        let last = match q.columns_used() {
+            Some(cols) => cols.iter().map(|&i| owner(offsets, i)).filter_map(|r| shape.order.iter().position(|&o| o == r)).max().unwrap_or(0),
+            None => offsets.len() - 1,
+        };
+        checks[shape.order[last]].push(n);
+    }
+    checks
 }
 
 /// The relations of a tree of inner joins, with where their columns start,
@@ -103,18 +132,20 @@ pub fn relations(tree: &Plan) -> Vec<&Plan> {
 }
 
 /// Can the tree be run this way? It must join three or more relations, all
-/// connected by equalities: a join of two has nothing to reorder.
+/// connected by equalities: a join of two has nothing to reorder, and is
+/// only run this way for a file of columns.
 fn spec(p: &Plan) -> Option<Spec> {
     let Plan::NestLoop { join: JoinType::Inner, left_width, right_width, .. } = p else { return None };
     let width = left_width + right_width;
     let (mut rels, mut quals) = (Vec::new(), Vec::new());
     flatten(p, 0, &mut rels, &mut quals)?;
-    if rels.len() < 3 || quals.iter().any(has_volatile) {
+    // (a file is joined in batches of columns, which only this join does)
+    let least = if rels.iter().any(|r| crate::vector::chain(r.0)) { 2 } else { 3 };
+    if rels.len() < least || quals.iter().any(has_volatile) {
         return None;
     }
     let offsets: Vec<usize> = rels.iter().map(|r| r.1).collect();
-    // (a relation without columns starts where the next one does)
-    let of = |i: usize| offsets.partition_point(|&o| o <= i) - 1;
+    let of = |i: usize| owner(&offsets, i);
     // the one relation whose columns it uses
     let one = |e: &BExpr| -> Option<usize> {
         let cols = e.columns_used()?;
@@ -157,14 +188,7 @@ fn spec(p: &Plan) -> Option<Spec> {
         }
     }
     let shape = Shape::new(of_rel)?;
-    let mut checks = vec![Vec::new(); rels.len()];
-    for (n, q) in rest.iter().enumerate() {
-        let last = match q.columns_used() {
-            Some(cols) => cols.iter().map(|&i| of(i)).filter_map(|r| shape.order.iter().position(|&o| o == r)).max().unwrap_or(0),
-            None => rels.len() - 1,
-        };
-        checks[shape.order[last]].push(n);
-    }
+    let checks = checks(&rest, &offsets, &shape);
     Some(Spec { shape, offsets, width, keys, rest, checks })
 }
 
@@ -356,7 +380,7 @@ impl<'a> State<'a> {
     fn lookup(&mut self, rel: usize, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<bool> {
         self.at.clear();
         for (&class, exprs) in self.spec.shape.classes[rel].iter().zip(&self.spec.keys[rel]) {
-            let known = rel == 0 || self.spec.shape.known_below(rel, class);
+            let known = rel == self.spec.shape.root() || self.spec.shape.known_below(rel, class);
             let mut first = None;
             for e in exprs {
                 let d = eval(e, row, ctx, outer)?;
@@ -467,14 +491,20 @@ pub fn exec(tree: &Plan, spec: &Spec, ctx: &ExecCtx, outer: Option<&Outer>, sink
     })
 }
 
+/// Are the aggregates of a join all `count(*)`, for which its rows need not
+/// be made?
+pub(crate) fn only_counts(spec: &Spec, aggs: &[AggSpec], ctx: &ExecCtx) -> bool {
+    const COUNT_STAR: u32 = 2803;
+    let star = |a: &AggSpec| a.def.aggfnoid == COUNT_STAR && a.filter.is_none() && !a.distinct && a.order.is_empty();
+    // (EXPLAIN ANALYZE shows the rows of the join)
+    ctx.instr.is_none() && spec.shape.acyclic && spec.rest.is_empty() && !aggs.is_empty() && aggs.iter().all(star)
+}
+
 /// `count(*)` of a join (eager aggregation): the rows need not be made if
 /// it is acyclic and has no other conditions
 pub fn exec_count(input: &Plan, aggs: &[AggSpec], ctx: &ExecCtx, outer: Option<&Outer>) -> Option<PgResult<Row>> {
     let Plan::DiamondJoin { tree, spec } = input else { return None };
-    const COUNT_STAR: u32 = 2803;
-    let star = |a: &AggSpec| a.def.aggfnoid == COUNT_STAR && a.filter.is_none() && !a.distinct && a.order.is_empty();
-    // (EXPLAIN ANALYZE shows the rows of the join)
-    if ctx.instr.is_some() || !spec.shape.acyclic || !spec.rest.is_empty() || aggs.is_empty() || !aggs.iter().all(star) {
+    if !only_counts(spec, aggs, ctx) {
         return None;
     }
     let mut total = 0i64;

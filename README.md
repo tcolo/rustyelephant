@@ -114,7 +114,7 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 
 ## Joins of three or more relations
 
-Inner hash joins of three or more relations run as one **Diamond Join** node, after Birler, Kemper and Neumann, [Robust Join Processing with Diamond Hardened Joins](https://db.in.tum.de/~birler/papers/diamond.pdf) (PVLDB 17, 2024). It is written from the paper and uses none of Umbra's code.
+Inner hash joins of three or more relations (of two, if one is a [Vortex file](#vortex-files)) run as one **Diamond Join** node, after Birler, Kemper and Neumann, [Robust Join Processing with Diamond Hardened Joins](https://db.in.tum.de/~birler/papers/diamond.pdf) (PVLDB 17, 2024). It is written from the paper and uses none of Umbra's code.
 
 - **Lookup, then Expand:** a row is kept only if every relation below it in the join tree has a match, and matches are enumerated after that. An acyclic join's equalities never make a row that is dropped later.
 - **Cycles** (triangles and the like) use the ternary Expand3, which starts from the shorter of two lists of matches.
@@ -134,11 +134,12 @@ COPY t TO '/data/t.vortex' (FORMAT vortex);
 SELECT flag, sum(price) FROM read_vortex('/data/t.vortex') WHERE qty < 24 GROUP BY flag;
 ```
 
-- **Vectorized:** filters, select lists and aggregates over a file run on batches of 2048 rows (`vector.rs`). An expression without a fast form, or that meets an overflow, a division by zero and the like, is evaluated by the executor of rows, so results and errors are the same. What is above that (joins, sorts, DISTINCT aggregates) gets rows. `SET rustyelephant.vectorize = off` turns it off.
-- **Scans** read only the columns that a filter, select list or aggregate above needs, and Vortex checks comparisons with constants and IS NULL itself, skipping blocks by their statistics.
+- **Vectorized:** filters, select lists and aggregates over a file run on batches of 2048 rows (`vector.rs`). An expression without a fast form, or that meets an overflow, a division by zero and the like, is evaluated by the executor of rows, so results and errors are the same. What is above that (sorts, DISTINCT aggregates, outer joins) gets rows. `SET rustyelephant.vectorize = off` turns it off.
+- **Joins:** inner joins on equality with a file, of two or more relations, are a [Diamond Join](#joins-of-three-or-more-relations) on batches. The other relations can be files, tables or anything else. The largest file is streamed and the others are kept in memory, so the order in FROM does not matter. Where every row has at most one match (keys of other tables), matches are found column by column.
+- **Scans** read only the columns that a filter, select list, join or aggregate above needs, and Vortex checks comparisons with constants and IS NULL itself, skipping blocks by their statistics.
 - **Types:** boolean, integers, floats, numeric with a precision of at most 38, text, varchar, date, timestamp and timestamptz. Infinite dates and NaN in numeric cannot be written. Files of other programs may also have 8-bit and unsigned integers (up to 32 bits) and timestamps in seconds or milliseconds.
 - **Rights:** as for COPY, `pg_read_server_files` and `pg_write_server_files`. Paths are absolute, and `read_vortex()` needs a constant.
-- **Not yet:** tables stored in Vortex (a file is a snapshot, outside transactions), several files in one scan, joins on batches, column pruning below joins, and spilling to disk. COPY TO holds all rows in memory.
+- **Not yet:** tables stored in Vortex (a file is a snapshot, outside transactions), several files in one scan, filters from joins in scans (RPT+), more than one thread above a scan, and spilling to disk. COPY TO holds all rows in memory.
 
 Only the crate `rustyelephant-columnar` uses Vortex, whose API changes between versions.
 

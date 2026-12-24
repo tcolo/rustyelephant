@@ -30,7 +30,8 @@ use std::ops::Range;
 pub type Id = u32;
 
 /// Which relations share which classes (attributes that must be equal), as
-/// a tree over the relations with relation 0, the driver, as its root
+/// a tree over the relations with the driver, the first one of `order`, as
+/// its root
 #[derive(Debug, Clone, PartialEq)]
 pub struct Shape {
     /// the classes of each relation
@@ -51,17 +52,22 @@ pub struct Shape {
 impl Shape {
     /// None if the relations are not connected (a cross product)
     pub fn new(classes: Vec<Vec<usize>>) -> Option<Shape> {
+        Shape::rooted(classes, 0)
+    }
+
+    /// With relation `root` as the driver
+    pub fn rooted(classes: Vec<Vec<usize>>, root: usize) -> Option<Shape> {
         let n = classes.len();
         let nclasses = classes.iter().flatten().max().map_or(0, |m| m + 1);
         let shared = |a: usize, b: usize| classes[a].iter().filter(|c| classes[b].contains(c)).count();
         // Prim's algorithm: a spanning tree with the most shared classes. It
         // is a join tree if the join has one (Bernstein and Goodman; Maier)
         let mut parent = vec![None; n];
-        let mut tree = vec![0];
+        let mut tree = vec![root];
         let mut weight = 0;
         while tree.len() < n {
             let mut best: Option<(usize, usize, usize)> = None;
-            for t in (1..n).filter(|t| !tree.contains(t)) {
+            for t in (0..n).filter(|t| !tree.contains(t)) {
                 for &p in &tree {
                     let w = shared(p, t);
                     if w > best.map_or(0, |b| b.0) {
@@ -83,13 +89,13 @@ impl Shape {
             .map(|t| parent[t].map_or(vec![], |p: usize| classes[t].iter().copied().filter(|c| classes[p].contains(c)).collect()))
             .collect();
         let mut closing = vec![vec![]; n];
-        let mut order = vec![0];
+        let mut order = vec![root];
         let mut bound = vec![false; nclasses];
-        classes[0].iter().for_each(|&c| bound[c] = true);
+        classes[root].iter().for_each(|&c| bound[c] = true);
         while order.len() < n {
             // one that closes a cycle filters, so it comes first; else the
             // relations stay in the order they were given
-            let ready = (1..n).filter(|t| !order.contains(t) && parent[*t].is_some_and(|p| order.contains(&p)));
+            let ready = (0..n).filter(|t| !order.contains(t) && parent[*t].is_some_and(|p| order.contains(&p)));
             let closes = |t: usize| -> Vec<usize> { classes[t].iter().copied().filter(|c| bound[*c] && !up[t].contains(c)).collect() };
             let t = ready.min_by_key(|&t| (closes(t).is_empty(), t))?;
             closing[t] = closes(t);
@@ -99,8 +105,12 @@ impl Shape {
         Some(Shape { classes, parent, order, up, closing, acyclic, nclasses })
     }
 
+    pub fn root(&self) -> usize {
+        self.order[0]
+    }
+
     fn children(&self, r: usize) -> impl Iterator<Item = usize> + '_ {
-        (1..self.parent.len()).filter(move |&t| self.parent[t] == Some(r))
+        (0..self.parent.len()).filter(move |&t| self.parent[t] == Some(r))
     }
 
     /// Must the id be known already when a row of `r` is added? (A relation
@@ -267,7 +277,7 @@ impl<'s> Joiner<'s> {
             })
         };
         let n = shape.classes.len();
-        let up_slot = (0..n).map(|r| if r == 0 { usize::MAX } else { slot(r, shape.up[r].clone()) }).collect();
+        let up_slot = (0..n).map(|r| if r == shape.root() { usize::MAX } else { slot(r, shape.up[r].clone()) }).collect();
         let full = |r: usize| -> Vec<usize> { shape.up[r].iter().chain(&shape.closing[r]).copied().collect() };
         let mut steps = Vec::new();
         let mut i = 1;
@@ -339,6 +349,87 @@ impl<'s> Joiner<'s> {
         self.rels[rel].rows == 0
     }
 
+    /// `survives` for many rows, given as columns of ids: those of `rows`
+    /// that do not are taken out
+    pub fn survivors(&mut self, rel: usize, cols: &[Vec<Id>], rows: &mut Vec<u32>) {
+        let shape = self.shape;
+        let own = &shape.classes[rel];
+        for c in shape.children(rel) {
+            let slot = self.up_slot[c];
+            self.ready(slot);
+            let Slot { classes, index, .. } = &self.slots[slot];
+            let index = index.as_ref().expect("just made");
+            if let [class] = classes.as_slice() {
+                let ids = &cols[own.iter().position(|o| o == class).expect("a class of both")];
+                rows.retain(|&r| index.starts.get(ids[r as usize] as usize..ids[r as usize] as usize + 2).is_some_and(|s| s[0] < s[1]));
+            } else {
+                let cur = &mut self.cur;
+                rows.retain(|&r| {
+                    own.iter().zip(cols).for_each(|(&c, ids)| cur[c] = ids[r as usize]);
+                    !index.lookup(classes, cur).is_empty()
+                });
+            }
+        }
+    }
+
+    /// Add rows that survive
+    #[must_use]
+    pub fn push_rows(&mut self, rel: usize, cols: &[Vec<Id>], rows: &[u32]) -> bool {
+        let r = &mut self.rels[rel];
+        if r.rows + rows.len() > u32::MAX as usize {
+            return false;
+        }
+        r.cols.iter_mut().zip(cols).for_each(|(c, ids)| c.extend(rows.iter().map(|&r| ids[r as usize])));
+        r.rows += rows.len();
+        true
+    }
+
+    /// Take the ids of a row of the driver, for `expand` and `count`
+    pub fn start(&mut self, cols: &[Vec<Id>], row: u32) {
+        for (&c, ids) in self.shape.classes[self.shape.root()].iter().zip(cols) {
+            self.cur[c] = ids[row as usize];
+        }
+    }
+
+    /// Has each row at most one match in each relation? (Joins with the keys
+    /// of other tables.) Then `gather` finds them.
+    pub fn is_unique(&mut self) -> bool {
+        let shape = self.shape;
+        shape.acyclic
+            && shape.order[1..].iter().all(|&r| {
+                let slot = self.up_slot[r];
+                self.ready(slot);
+                self.slots[slot].index.as_ref().expect("just made").starts.windows(2).all(|w| w[1] - w[0] <= 1)
+            })
+    }
+
+    /// The matches of rows of the driver that survive, by relation; if
+    /// `is_unique`
+    pub fn gather(&mut self, cols: &[Vec<Id>], rows: &[u32]) -> Vec<Vec<u32>> {
+        let shape = self.shape;
+        let mut found: Vec<Vec<u32>> = vec![vec![]; shape.classes.len()];
+        found[shape.root()] = rows.to_vec();
+        for &r in &shape.order[1..] {
+            let p = shape.parent[r].expect("not the root");
+            let Slot { classes, index, .. } = &self.slots[self.up_slot[r]];
+            let index = index.as_ref().expect("is_unique made it");
+            let from = if p == shape.root() { cols } else { &self.rels[p].cols };
+            let at = |class: &usize| &from[shape.classes[p].iter().position(|o| o == class).expect("a class of both")];
+            let ids: Vec<&Vec<Id>> = classes.iter().map(at).collect();
+            found[r] = found[p]
+                .iter()
+                .map(|&row| {
+                    let mut g = ids[0][row as usize];
+                    for (map, ids) in index.codes.iter().zip(&ids[1..]) {
+                        g = map[&pair(g, ids[row as usize])];
+                    }
+                    index.rows[index.starts[g as usize] as usize]
+                })
+                .collect();
+        }
+        found
+    }
+
     /// The rows of the result for a row of the driver that `survives` has
     /// just been true for. False: no more are wanted.
     pub fn expand<C: Consumer>(&mut self, c: &mut C) -> Result<bool, C::Error> {
@@ -408,7 +499,7 @@ impl<'s> Joiner<'s> {
     /// Only for an acyclic join without other conditions. None: too many.
     pub fn count(&mut self) -> Option<u64> {
         debug_assert!(self.shape.acyclic);
-        self.product(0)
+        self.product(self.shape.root())
     }
 
     /// The product of the weights of the groups below a row of `rel`, whose
@@ -502,27 +593,40 @@ mod tests {
         let mut j = Joiner::new(shape);
         // rows are dropped as the tables are built: their numbers here
         let mut kept = vec![vec![]; data.len()];
+        let columns = |r: usize| -> Vec<Vec<Id>> { (0..shape.classes[r].len()).map(|c| data[r].iter().map(|ids| ids[c]).collect()).collect() };
         for &r in shape.order[1..].iter().rev() {
+            let mut some: Vec<u32> = (0..data[r].len() as u32).collect();
+            j.survivors(r, &columns(r), &mut some);
             for (n, ids) in data[r].iter().enumerate() {
-                if j.survives(r, ids) {
-                    assert!(j.push(r, ids));
+                assert_eq!(j.survives(r, ids), some.contains(&(n as u32)));
+                if some.contains(&(n as u32)) {
                     kept[r].push(n);
                 }
             }
+            assert!(j.push_rows(r, &columns(r), &some));
         }
+        let root = shape.root();
+        let unique = j.is_unique();
+        let mut all: Vec<u32> = (0..data[root].len() as u32).collect();
+        j.survivors(root, &columns(root), &mut all);
+        let gathered = unique.then(|| j.gather(&columns(root), &all));
         let mut c = Collect { at: vec![0; data.len()], ..Default::default() };
         let mut count = 0;
-        for (n, ids) in data[0].iter().enumerate() {
-            if j.survives(0, ids) {
-                c.at[0] = n;
+        for (n, ids) in data[root].iter().enumerate() {
+            if j.survives(root, ids) {
+                c.at[root] = n;
                 assert_eq!(j.expand(&mut c), Ok(true));
                 if shape.acyclic {
-                    assert!(j.survives(0, ids));
+                    assert!(j.survives(root, ids));
                     count += j.count().unwrap();
                 }
             }
         }
-        let rows = c.out.iter().map(|r| r.iter().enumerate().map(|(rel, &n)| if rel == 0 { n } else { kept[rel][n] }).collect()).collect();
+        if let Some(g) = gathered {
+            let rows: Vec<Vec<usize>> = (0..all.len()).map(|i| g.iter().map(|r| r[i] as usize).collect()).collect();
+            assert_eq!(rows, c.out);
+        }
+        let rows = c.out.iter().map(|r| r.iter().enumerate().map(|(rel, &n)| if rel == root { n } else { kept[rel][n] }).collect()).collect();
         (rows, shape.acyclic.then_some(count), c.bound)
     }
 
@@ -561,7 +665,7 @@ mod tests {
                     c
                 })
                 .collect();
-            let Some(shape) = Shape::new(classes.clone()) else { continue };
+            let Some(shape) = Shape::rooted(classes.clone(), rng.below(n)) else { continue };
             *if shape.acyclic { &mut acyclic } else { &mut cyclic } += 1;
             let dom = 1 + rng.below(5);
             let data: Data = classes.iter().map(|c| (0..rng.below(9)).map(|_| c.iter().map(|_| rng.below(dom) as Id).collect()).collect()).collect();

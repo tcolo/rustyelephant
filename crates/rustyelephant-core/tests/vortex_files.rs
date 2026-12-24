@@ -238,3 +238,116 @@ fn in_other_plans() {
     run(&mut s, &format!("COPY t TO '{t}.0' (FORMAT vortex)")).unwrap();
     assert_eq!(run(&mut s, "SELECT count(*) FROM v").unwrap(), [[Datum::Int8(5000)]]);
 }
+
+/// Small tables with few values and NULLs, a large one, and one with a
+/// unique key; each is a file too
+fn join_setup(files: &Files) -> Session {
+    let mut s = Session::new(Database::new("postgres"), "postgres");
+    let mut r = Rng(23);
+    for (t, n, k) in [("s0", 14, 6), ("s1", 20, 6), ("s2", 9, 6), ("big", 5000, 400), ("dim", 400, 400)] {
+        run(&mut s, &format!("CREATE TABLE {t} (a int, b bigint, c text, d numeric(8,2), e date, f float8)")).unwrap();
+        let rows: Vec<String> = (0..n)
+            .map(|i| {
+                let mut v = |k: usize, f: &dyn Fn(usize) -> String| if r.below(12) == 0 { "NULL".to_string() } else { f(r.below(k)) };
+                let a = if t == "dim" { i.to_string() } else { v(k, &|x| x.to_string()) };
+                let b = v(k, &|x| x.to_string());
+                let c = if t == "dim" { format!("'{i}'") } else { v(k, &|x| format!("'{x}'")) };
+                format!("({a}, {b}, {c}, {}, {}, {})", v(5, &|x| format!("{x}.50")), v(5, &|x| format!("DATE '2000-01-01' + {x}")), v(5, &|x| format!("{x} / 2.0")))
+            })
+            .collect();
+        for c in rows.chunks(500) {
+            run(&mut s, &format!("INSERT INTO {t} VALUES {}", c.join(", "))).unwrap();
+        }
+        run(&mut s, &format!("COPY {t} TO '{}' (FORMAT vortex)", files.path(t))).unwrap();
+    }
+    s
+}
+
+#[test]
+fn joins() {
+    let files = Files::new("joins");
+    let mut s = join_setup(&files);
+    let mut r = Rng(31);
+    let (mut rows, mut large) = (0, 0);
+    for round in 0..900 {
+        let n = 2 + r.below(4);
+        // at most one of the large ones where every row can have many matches
+        let mut names: Vec<&str> = (0..n).map(|_| r.pick(&["s0", "s1", "s2"])).collect();
+        let star = round % 3 == 0;
+        if star {
+            names = std::iter::once("big").chain((1..n.min(4)).map(|_| r.pick(&["dim", "dim", "s2"]))).collect();
+            let at = r.below(names.len());
+            names.swap(0, at);
+        }
+        let n = names.len();
+        let mut conds = Vec::new();
+        for i in 1..n + if star { 0 } else { r.below(3) } {
+            let (x, y) = if i < n { (i, if star { names.iter().position(|t| *t == "big").unwrap().min(i - 1) } else { r.below(i) }) } else { (r.below(n), r.below(n)) };
+            conds.push(match r.below(if star { 4 } else { 9 }) {
+                0 => format!("x{x}.a = x{y}.a"),
+                1 => format!("x{x}.c = x{y}.c"),
+                2 => format!("x{x}.a = x{y}.b"),
+                3 => format!("x{x}.a = x{y}.a AND x{x}.c = x{y}.a::text"),
+                4 => format!("x{x}.d = x{y}.d"),
+                5 => format!("x{x}.e = x{y}.e"),
+                6 => format!("x{x}.f = x{y}.f"),
+                7 => format!("x{x}.d = x{y}.a"),
+                _ => format!("x{x}.a + 1 = x{y}.b"),
+            });
+        }
+        let last = n - 1;
+        match r.below(9) {
+            0 => conds.push(format!("x0.d < x{last}.d")),
+            1 => conds.push(format!("(x0.f > x1.f OR x{last}.a = 3)")),
+            2 => conds.push("x0.e > DATE '2000-01-02'".into()),
+            3 => conds.push(format!("x{last}.b % 3 = 1")),
+            4 => conds.push("EXISTS (SELECT 1 FROM s2 z WHERE z.a = x1.a AND z.b <> x0.b)".into()),
+            5 => conds.push("x1.c LIKE '%3%'".into()),
+            _ => {}
+        }
+        let cond = conds.join(" AND ");
+        let select = match r.below(6) {
+            0 => format!("SELECT * FROM @ WHERE {cond}"),
+            1 => format!("SELECT count(*) FROM @ WHERE {cond}"),
+            2 => format!("SELECT count(*), count(*) FILTER (WHERE x0.a > 2), sum(x1.d), avg(x0.f), min(x{last}.c), max(x0.e) FROM @ WHERE {cond}"),
+            3 => format!("SELECT x{last}.c, x0.e, count(*), sum(x0.d * x1.d), max(x1.b) FROM @ WHERE {cond} GROUP BY 1, 2"),
+            4 => format!("SELECT x0.a + x1.b, upper(x{last}.c) FROM @ WHERE {cond}"),
+            _ => format!("SELECT q.a, w.b, count(*) FROM (SELECT x0.a, x1.c FROM @ WHERE {cond}) q LEFT JOIN s2 w ON w.a = q.a GROUP BY 1, 2"),
+        };
+        let from = |file: &mut dyn FnMut(usize) -> bool| {
+            let list: Vec<String> = names.iter().enumerate().map(|(i, t)| if file(i) { format!("read_vortex('{}') x{i}", files.path(t)) } else { format!("{t} x{i}") }).collect();
+            select.replace('@', &list.join(", "))
+        };
+        let mut go = |diamond: &str, vectorize: &str, sql: &str| {
+            run(&mut s, &format!("SET rustyelephant.diamond_join = {diamond}; SET rustyelephant.vectorize = {vectorize}")).unwrap();
+            run(&mut s, sql).map(text)
+        };
+        let want = go("off", "off", &from(&mut |_| false));
+        let some = r.below(n);
+        for sql in [from(&mut |_| true), from(&mut |i| i == some), from(&mut |i| i != some)] {
+            for (diamond, vectorize) in [("on", "on"), ("force", "on"), ("on", "off"), ("off", "on")] {
+                assert_eq!(go(diamond, vectorize, &sql), want, "{diamond} {vectorize}: {sql}");
+            }
+        }
+        let n = want.unwrap().len();
+        rows += n;
+        large += (n > 2048) as usize;
+    }
+    assert!(rows > 50_000 && large > 5, "{rows} {large}");
+
+    // LIMIT stops it, EXPLAIN ANALYZE counts, and a join in LATERAL
+    let (big, dim) = (files.path("big"), files.path("dim"));
+    run(&mut s, "RESET ALL").unwrap();
+    let one = |s: &mut Session, sql: &str| run(s, sql).unwrap();
+    assert_eq!(one(&mut s, &format!("SELECT x.a FROM read_vortex('{big}') x JOIN dim y ON x.a = y.a LIMIT 7")).len(), 7);
+    let plan = one(&mut s, &format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT y.c, count(*) FROM dim y JOIN read_vortex('{big}') x ON x.a = y.a GROUP BY 1"));
+    let plan: Vec<String> = plan.into_iter().map(|r| r[0].to_text().unwrap()).collect();
+    let total = one(&mut s, "SELECT count(*) FROM big x JOIN dim y ON x.a = y.a")[0][0].to_text().unwrap();
+    assert!(plan.iter().any(|l| l.contains(&format!("Diamond Join (actual rows={total}.00 loops=1)"))), "{plan:#?}");
+    assert!(plan.iter().any(|l| l.contains("Seq Scan on dim y (actual rows=400.00 loops=1)")), "{plan:#?}");
+    assert!(plan.iter().any(|l| l.contains("read_vortex x (actual rows=5000.00 loops=1)")), "{plan:#?}");
+    let lateral = |x: &str, y: &str| format!("SELECT v.a, q.* FROM s1 v, LATERAL (SELECT count(*), sum(x.d) FROM {x} x, {y} y WHERE x.a = y.a AND y.b = v.b) q");
+    let want = text(one(&mut s, &lateral("big", "dim")));
+    assert_eq!(text(one(&mut s, &lateral(&format!("read_vortex('{big}')"), &format!("read_vortex('{dim}')")))), want);
+    assert_eq!(text(one(&mut s, &lateral(&format!("read_vortex('{big}')"), "dim"))), want);
+}

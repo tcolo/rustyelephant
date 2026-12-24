@@ -142,6 +142,103 @@ impl Column {
     }
 }
 
+/// A column that is put together from rows of others of its kind
+#[derive(Debug)]
+pub struct Builder {
+    values: Growing,
+    /// (None: no NULL so far)
+    valid: Option<Vec<bool>>,
+    len: usize,
+}
+
+#[derive(Debug)]
+enum Growing {
+    Bool(Vec<bool>),
+    Int2(Vec<i16>),
+    Int4(Vec<i32>),
+    Int8(Vec<i64>),
+    Float4(Vec<f32>),
+    Float8(Vec<f64>),
+    Decimal(Vec<i128>, u8),
+    Text(String, Vec<u32>),
+    Date(Vec<i32>),
+    Timestamp(Vec<i64>),
+    TimestampTz(Vec<i64>),
+}
+
+impl Builder {
+    /// For columns like this one
+    pub fn like(c: &Column) -> Builder {
+        let values = match &c.values {
+            Values::Bool(_) => Growing::Bool(vec![]),
+            Values::Int2(_) => Growing::Int2(vec![]),
+            Values::Int4(_) => Growing::Int4(vec![]),
+            Values::Int8(_) => Growing::Int8(vec![]),
+            Values::Float4(_) => Growing::Float4(vec![]),
+            Values::Float8(_) => Growing::Float8(vec![]),
+            Values::Decimal(_, s) => Growing::Decimal(vec![], *s),
+            Values::Text(_) => Growing::Text(String::new(), vec![0]),
+            Values::Date(_) => Growing::Date(vec![]),
+            Values::Timestamp(_) => Growing::Timestamp(vec![]),
+            Values::TimestampTz(_) => Growing::TimestampTz(vec![]),
+        };
+        Builder { values, valid: None, len: 0 }
+    }
+
+    /// Append some rows. False: the column is of another kind, or its text
+    /// would be too long; nothing was appended.
+    pub fn append(&mut self, c: &Column, rows: &[u32]) -> bool {
+        macro_rules! copy {
+            ($to:expr, $from:expr) => {
+                $to.extend(rows.iter().map(|&i| $from[i as usize]))
+            };
+        }
+        match (&mut self.values, &c.values) {
+            (Growing::Bool(to), Values::Bool(v)) => copy!(to, v),
+            (Growing::Int2(to), Values::Int2(v)) => copy!(to, v),
+            (Growing::Int4(to), Values::Int4(v)) | (Growing::Date(to), Values::Date(v)) => copy!(to, v),
+            (Growing::Int8(to), Values::Int8(v)) | (Growing::Timestamp(to), Values::Timestamp(v)) | (Growing::TimestampTz(to), Values::TimestampTz(v)) => copy!(to, v),
+            (Growing::Float4(to), Values::Float4(v)) => copy!(to, v),
+            (Growing::Float8(to), Values::Float8(v)) => copy!(to, v),
+            (Growing::Decimal(to, a), Values::Decimal(v, b)) if a == b => copy!(to, v),
+            (Growing::Text(to, ends), Values::Text(v)) => {
+                let more: usize = rows.iter().map(|&i| v.get(i as usize).len()).sum();
+                if to.len() + more > u32::MAX as usize {
+                    return false;
+                }
+                for &i in rows {
+                    to.push_str(v.get(i as usize));
+                    ends.push(to.len() as u32);
+                }
+            }
+            _ => return false,
+        }
+        if c.valid.is_some() || self.valid.is_some() {
+            let len = self.len;
+            self.valid.get_or_insert_with(|| vec![true; len]).extend(rows.iter().map(|&i| c.is_valid(i as usize)));
+        }
+        self.len += rows.len();
+        true
+    }
+
+    pub fn finish(self) -> Column {
+        let values = match self.values {
+            Growing::Bool(v) => Values::Bool(v.into()),
+            Growing::Int2(v) => Values::Int2(v.into()),
+            Growing::Int4(v) => Values::Int4(v.into()),
+            Growing::Int8(v) => Values::Int8(v.into()),
+            Growing::Float4(v) => Values::Float4(v.into()),
+            Growing::Float8(v) => Values::Float8(v.into()),
+            Growing::Decimal(v, s) => Values::Decimal(v.into(), s),
+            Growing::Text(t, ends) => Values::Text(Strings::new(t, ends)),
+            Growing::Date(v) => Values::Date(v.into()),
+            Growing::Timestamp(v) => Values::Timestamp(v.into()),
+            Growing::TimestampTz(v) => Values::TimestampTz(v.into()),
+        };
+        Column { values, valid: self.valid.map(Into::into) }
+    }
+}
+
 /// Rows, column by column
 #[derive(Debug, Clone)]
 pub struct Batch {

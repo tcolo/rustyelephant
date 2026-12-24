@@ -3,7 +3,9 @@
 //! the one above.
 //!
 //! It runs the parts of a plan above a file of columns (read_vortex()), and
-//! hands rows to the executor of rows above that. Results must be the same
+//! hands rows to the executor of rows above that. Joins with such files run
+//! here too (Lookup & Expand, see `lookup_expand`); their other relations
+//! can be anything. Results must be the same
 //! as those of `exec`, down to the errors:
 //!
 //! * an expression has a fast form over columns if all of it has one. If
@@ -17,15 +19,16 @@
 use crate::adt::float::Accum;
 use crate::catalog::Row;
 use crate::error::{PgError, PgResult, code};
+use crate::diamond::Spec;
 use crate::exec::{ExecCtx, Key, Outer, Sink, eval};
 use crate::explain::{Instr, node_key};
-use crate::lookup_expand::Mix;
+use crate::lookup_expand::{Consumer, Id, Joiner, Mix};
 use crate::node_agg::{self as na, PerGroup};
 use crate::numeric::Numeric;
 use crate::optimizer::conjuncts;
 use crate::plan::*;
 use crate::types::{DataType, Datum, compare_datums};
-use rustyelephant_columnar::{Buffer, Column, Error, Field, File, Kind, Op as FileOp, Pred, Value, Values, Writer};
+use rustyelephant_columnar::{Buffer, Builder, Column, Error, Field, File, Kind, Op as FileOp, Pred, Value, Values, Writer};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -675,9 +678,11 @@ fn source(p: &Plan) -> Option<(&str, &Rel)> {
 }
 
 /// Is it a plan that this executor can run?
-fn chain(p: &Plan) -> bool {
+pub(crate) fn chain(p: &Plan) -> bool {
     match p {
         Plan::Filter { input, .. } => chain(input),
+        // one file is enough: rows are cheap to turn into columns once
+        Plan::DiamondJoin { tree, .. } => crate::diamond::relations(tree).into_iter().any(chain),
         Plan::Project { input, exprs } => !exprs.iter().any(|e| matches!(e, BExpr::SrfCall { .. })) && chain(input),
         p => source(p).is_some(),
     }
@@ -693,16 +698,17 @@ pub fn covers(p: &Plan, settings: &BTreeMap<String, String>) -> bool {
     shape && settings.get("rustyelephant.vectorize").is_none_or(|v| v != "off")
 }
 
-struct Op {
-    what: What,
+struct Op<'p> {
+    what: What<'p>,
     layout: Layout,
     key: usize,
 }
 
-enum What {
+enum What<'p> {
     Scan { path: String, file: File, preds: Vec<Pred> },
-    Filter { input: Box<Op>, conds: Vec<Expr> },
-    Project { input: Box<Op>, exprs: Vec<Expr> },
+    Filter { input: Box<Op<'p>>, conds: Vec<Expr> },
+    Project { input: Box<Op<'p>>, exprs: Vec<Expr> },
+    Join(Box<Join<'p>>),
 }
 
 /// The columns that expressions use; all if it is not known
@@ -763,7 +769,7 @@ fn pushable(c: &BExpr, f: &File, env: &Env) -> Option<Pred> {
 }
 
 /// Prepare a plan of which only some columns are needed (None: all)
-fn build(p: &Plan, need: Option<BTreeSet<usize>>, env: &Env) -> PgResult<Op> {
+fn build<'p>(p: &'p Plan, need: Option<BTreeSet<usize>>, env: &Env) -> PgResult<Op<'p>> {
     let key = node_key(p);
     Ok(match p {
         Plan::Filter { input, qual } => {
@@ -798,6 +804,10 @@ fn build(p: &Plan, need: Option<BTreeSet<usize>>, env: &Env) -> PgResult<Op> {
             let kinds = exprs.iter().map(|e| e.fast.as_ref().map(|f| f.1)).collect();
             Op { layout: Layout { cols, kinds, width }, what: What::Project { input: Box::new(input), exprs }, key }
         }
+        Plan::DiamondJoin { tree, spec } => {
+            let (join, layout) = Join::build(tree, spec, need, env)?;
+            Op { layout, what: What::Join(Box::new(join)), key }
+        }
         p => {
             let (path, rel) = source(p).expect("a plan that is covered");
             scan(path, open(path, rel)?, vec![], need, key)
@@ -816,7 +826,7 @@ fn open(path: &str, rel: &Rel) -> PgResult<File> {
     Ok(f)
 }
 
-fn scan(path: &str, file: File, preds: Vec<Pred>, need: Option<BTreeSet<usize>>, key: usize) -> Op {
+fn scan(path: &str, file: File, preds: Vec<Pred>, need: Option<BTreeSet<usize>>, key: usize) -> Op<'static> {
     let width = file.fields().len();
     let cols: Vec<usize> = need.map_or((0..width).collect(), |n| n.into_iter().collect());
     let kinds = cols.iter().map(|&c| Some(file.fields()[c].kind)).collect();
@@ -825,7 +835,7 @@ fn scan(path: &str, file: File, preds: Vec<Pred>, need: Option<BTreeSet<usize>>,
 
 type Push<'s> = dyn FnMut(Batch) -> PgResult<bool> + 's;
 
-impl Op {
+impl Op<'_> {
     /// False: no more batches are wanted. `top`: the executor of rows
     /// counts what this node does
     fn run(&self, env: &Env, top: bool, push: &mut Push) -> PgResult<bool> {
@@ -882,7 +892,419 @@ impl Op {
                 let cols = exprs.iter().map(|e| e.eval(&b, env)).collect::<PgResult<Vec<_>>>()?;
                 push(Batch { cols, len: b.len })
             }),
+            What::Join(j) => j.run(env, push),
         }
+    }
+
+    /// About how many rows it gives, if that is known: which relation of a
+    /// join to read and which ones to keep
+    fn rows(&self) -> Option<u64> {
+        match &self.what {
+            // (a guess, as PostgreSQL's selfuncs.h has them without statistics)
+            What::Scan { file, preds, .. } => Some(preds.iter().fold(file.rows(), |n, p| if matches!(p, Pred::Cmp { op: FileOp::Eq, .. }) { n / 200 } else { n / 3 })),
+            What::Filter { input, .. } | What::Project { input, .. } => input.rows(),
+            What::Join(_) => None,
+        }
+    }
+}
+
+// ----------------------------------------------------------------------
+// Joins
+
+/// A relation of a join: batches, or the rows of any other plan
+enum Leaf<'p> {
+    Batches(Op<'p>),
+    Rows { plan: &'p Plan, layout: Layout },
+}
+
+struct Join<'p> {
+    spec: Spec,
+    leaves: Vec<Leaf<'p>>,
+    /// for each relation, for each of its classes: expressions over it that
+    /// must have the same value
+    keys: Vec<Vec<Vec<Expr>>>,
+    /// where each column of the result comes from: the relation, and the
+    /// column of its batches
+    out: Vec<(usize, usize)>,
+    /// the conditions that are not lookups, over the result
+    rest: Vec<Expr>,
+}
+
+/// The kinds of the columns of a plan's rows, as far as it is easily seen.
+/// (Batches whose values turn out to be of other kinds are Col::Any.)
+fn kinds_of(p: &Plan) -> Vec<Option<Kind>> {
+    match p {
+        Plan::SeqScan { rel, .. } | Plan::IndexScan { rel, .. } | Plan::Values { rel, .. } => rel.cols.iter().map(|c| kind_of(&c.1)).collect(),
+        Plan::Append(a) => a.rel.cols.iter().map(|c| kind_of(&c.1)).collect(),
+        Plan::SubqueryScan { query, .. } => query.columns.iter().map(|c| kind_of(&c.ty)).collect(),
+        Plan::Filter { input, .. } | Plan::OneTimeFilter { input, .. } => kinds_of(input),
+        _ => vec![],
+    }
+}
+
+/// Values as a column of a kind, if they all are of it
+fn column(v: Vec<Datum>, kind: Option<Kind>) -> Col {
+    fn all<T: Copy + Default>(v: &[Datum], get: impl Fn(&Datum) -> Option<T>) -> Option<Buffer<T>>
+    where
+        Buffer<T>: From<Vec<T>>,
+    {
+        v.iter().map(|d| if d.is_null() { Some(T::default()) } else { get(d) }).collect::<Option<Vec<T>>>().map(Into::into)
+    }
+    macro_rules! of {
+        ($kind:ident) => {
+            all(&v, |d| if let Datum::$kind(x) = d { Some(*x) } else { None }).map(Values::$kind)
+        };
+    }
+    let values = kind.and_then(|k| match k {
+        Kind::Bool => of!(Bool),
+        Kind::Int2 => of!(Int2),
+        Kind::Int4 => of!(Int4),
+        Kind::Int8 => of!(Int8),
+        Kind::Float4 => of!(Float4),
+        Kind::Float8 => of!(Float8),
+        Kind::Date => of!(Date),
+        Kind::Timestamp => of!(Timestamp),
+        Kind::TimestampTz => of!(TimestampTz),
+        // (the scale is part of a numeric's value)
+        Kind::Decimal { scale, .. } => all(&v, |d| if let Datum::Numeric(n) = d { n.unscaled(scale as u32).filter(|_| n.scale() == scale as u32) } else { None }).map(|v| Values::Decimal(v, scale)),
+        Kind::Text => v.iter().map(|d| match d {
+            Datum::Null => Some(""),
+            Datum::Text(s) => Some(s.as_str()),
+            _ => None,
+        }).collect::<Option<Vec<&str>>>().map(|v| Values::Text(v.into_iter().collect())),
+    });
+    match values {
+        None => Col::Any(v),
+        Some(values) => {
+            let valid: Vec<bool> = v.iter().map(|d| !d.is_null()).collect();
+            Col::Fast(Column { values, valid: valid.contains(&false).then(|| valid.into()) })
+        }
+    }
+}
+
+impl Leaf<'_> {
+    fn layout(&self) -> &Layout {
+        match self {
+            Leaf::Batches(op) => &op.layout,
+            Leaf::Rows { layout, .. } => layout,
+        }
+    }
+
+    fn run(&self, env: &Env, push: &mut Push) -> PgResult<bool> {
+        match self {
+            Leaf::Batches(op) => op.run(env, false, push),
+            Leaf::Rows { plan, layout } => {
+                let mut rows: Vec<Row> = Vec::with_capacity(BATCH);
+                let batch = |rows: &mut Vec<Row>| {
+                    let len = rows.len();
+                    let mut cols: Vec<Vec<Datum>> = layout.cols.iter().map(|_| Vec::with_capacity(len)).collect();
+                    for mut r in rows.drain(..) {
+                        cols.iter_mut().zip(&layout.cols).for_each(|(c, &at)| c.push(std::mem::replace(&mut r[at], Datum::Null)));
+                    }
+                    Batch { len, cols: cols.into_iter().zip(&layout.kinds).map(|(c, k)| column(c, *k)).collect() }
+                };
+                let more = crate::exec::run(plan, env.ctx, env.outer, &mut |r| {
+                    rows.push(r);
+                    if rows.len() < BATCH { Ok(true) } else { push(batch(&mut rows)) }
+                })?;
+                if !more {
+                    return Ok(false);
+                }
+                if rows.is_empty() { Ok(true) } else { push(batch(&mut rows)) }
+            }
+        }
+    }
+}
+
+/// A column of the rows of a relation that is kept
+enum Kept {
+    New,
+    Fast(Builder),
+    Any(Vec<Datum>),
+}
+
+impl Kept {
+    fn append(&mut self, c: &Col, rows: &[u32]) {
+        if let (Kept::New, Col::Fast(c)) = (&*self, c) {
+            *self = Kept::Fast(Builder::like(c));
+        }
+        if let (Kept::Fast(b), Col::Fast(c)) = (&mut *self, c)
+            && b.append(c, rows)
+        {
+            return;
+        }
+        if !matches!(self, Kept::Any(_)) {
+            let old = std::mem::replace(self, Kept::New).finish(0);
+            let n = match &old {
+                Col::Fast(c) => size(c),
+                Col::Any(v) => v.len(),
+            };
+            *self = Kept::Any((0..n).map(|i| old.get(i)).collect());
+        }
+        if let Kept::Any(v) = self {
+            v.extend(rows.iter().map(|&i| c.get(i as usize)));
+        }
+    }
+
+    fn finish(self, len: usize) -> Col {
+        match self {
+            Kept::New => Col::Any(vec![Datum::Null; len]),
+            Kept::Fast(b) => Col::Fast(b.finish()),
+            Kept::Any(v) => Col::Any(v),
+        }
+    }
+}
+
+fn size(c: &Column) -> usize {
+    match &c.values {
+        Values::Bool(v) => v.len(),
+        Values::Int2(v) => v.len(),
+        Values::Int4(v) | Values::Date(v) => v.len(),
+        Values::Int8(v) | Values::Timestamp(v) | Values::TimestampTz(v) => v.len(),
+        Values::Float4(v) => v.len(),
+        Values::Float8(v) => v.len(),
+        Values::Decimal(v, _) => v.len(),
+        Values::Text(v) => v.len(),
+    }
+}
+
+/// The tables of a running join
+struct Tables<'a> {
+    joiner: Joiner<'a>,
+    /// the numbers of the values of each class
+    codes: Vec<Codes>,
+    /// the columns of each relation's rows that the result has (the driver
+    /// keeps none)
+    kept: Vec<Vec<Option<Col>>>,
+}
+
+impl<'p> Join<'p> {
+    fn build(tree: &'p Plan, spec: &Spec, need: Option<BTreeSet<usize>>, env: &Env) -> PgResult<(Join<'p>, Layout)> {
+        let need = need.zip(uses(&spec.rest)).map(|(a, b)| a.union(&b).copied().collect::<BTreeSet<_>>());
+        let cols: Vec<usize> = need.as_ref().map_or((0..spec.width).collect(), |n| n.iter().copied().collect());
+        let mut leaves = Vec::new();
+        let range = |r: usize| spec.offsets[r]..spec.offsets.get(r + 1).copied().unwrap_or(spec.width);
+        for (r, p) in crate::diamond::relations(tree).into_iter().enumerate() {
+            let own = |n: &BTreeSet<usize>| n.range(range(r)).map(|i| i - spec.offsets[r]).collect::<BTreeSet<_>>();
+            let need = need.as_ref().map(own).zip(uses(spec.keys[r].iter().flatten())).map(|(a, b)| a.union(&b).copied().collect());
+            leaves.push(if chain(p) {
+                Leaf::Batches(build(p, need, env)?)
+            } else {
+                let width = range(r).len();
+                let kinds = kinds_of(p);
+                let cols: Vec<usize> = need.map_or((0..width).collect(), |n: BTreeSet<usize>| n.into_iter().collect());
+                Leaf::Rows { plan: p, layout: Layout { kinds: cols.iter().map(|&c| kinds.get(c).copied().flatten()).collect(), cols, width } }
+            });
+        }
+        // the largest file is read, and the other relations are kept in
+        // memory (the rows of a table are there anyway)
+        let sizes = leaves.iter().map(|l| if let Leaf::Batches(op) = l { op.rows() } else { None });
+        let root = sizes.enumerate().filter_map(|(r, n)| Some((n?, std::cmp::Reverse(r)))).max().map_or(0, |x| x.1.0);
+        let spec = if root == spec.shape.root() { spec.clone() } else { spec.driven_by(root) };
+        let of = |&c: &usize| {
+            let r = (0..leaves.len()).find(|&r| range(r).contains(&c)).expect("a column of a relation");
+            (r, leaves[r].layout().cols.iter().position(|&x| x == c - spec.offsets[r]).expect("a column that is needed"))
+        };
+        let out: Vec<(usize, usize)> = cols.iter().map(of).collect();
+        let kinds = out.iter().map(|&(r, at)| leaves[r].layout().kinds[at]).collect();
+        let layout = Layout { cols, kinds, width: spec.width };
+        let keys = spec.keys.iter().zip(&leaves).map(|(k, l)| k.iter().map(|k| k.iter().map(|e| Expr::new(e, l.layout(), env)).collect()).collect()).collect();
+        let rest = spec.rest.iter().map(|e| Expr::new(e, &layout, env)).collect();
+        Ok((Join { leaves, keys, out, rest, spec }, layout))
+    }
+
+    /// The ids of a batch's keys, and its rows that can be part of the
+    /// result
+    fn lookup(&self, rel: usize, b: &Batch, t: &mut Tables, env: &Env) -> PgResult<(Vec<Vec<Id>>, Vec<u32>)> {
+        let shape = &self.spec.shape;
+        let mut rows: Vec<u32> = (0..b.len as u32).collect();
+        let mut cols = Vec::with_capacity(self.keys[rel].len());
+        for (&class, exprs) in shape.classes[rel].iter().zip(&self.keys[rel]) {
+            let known = rel == shape.root() || shape.known_below(rel, class);
+            let mut first: Option<Vec<Id>> = None;
+            for e in exprs {
+                let ids = t.codes[class].numbers(&e.eval(b, env)?, b.len, known || first.is_some());
+                rows.retain(|&r| !matches!(ids[r as usize], NULL | MISSING) && first.as_ref().is_none_or(|f| f[r as usize] == ids[r as usize]));
+                first = first.or(Some(ids));
+            }
+            cols.push(first.expect("an expression"));
+        }
+        t.joiner.survivors(rel, &cols, &mut rows);
+        Ok((cols, rows))
+    }
+
+    /// Read all relations but the driver. None: one has no rows left, and so
+    /// has the result.
+    fn tables(&self, env: &Env) -> PgResult<Option<Tables<'_>>> {
+        let shape = &self.spec.shape;
+        let classes = shape.classes.iter().flatten().max().map_or(0, |m| m + 1);
+        let mut t = Tables { joiner: Joiner::new(shape), codes: (0..classes).map(|_| Codes::New).collect(), kept: self.leaves.iter().map(|_| vec![]).collect() };
+        for &rel in shape.order[1..].iter().rev() {
+            let mut kept: Vec<Option<Kept>> = (0..self.leaves[rel].layout().cols.len()).map(|c| self.out.contains(&(rel, c)).then_some(Kept::New)).collect();
+            let mut n = 0;
+            self.leaves[rel].run(env, &mut |b| {
+                crate::interrupt::check_for_interrupts()?;
+                let (cols, rows) = self.lookup(rel, &b, &mut t, env)?;
+                if !t.joiner.push_rows(rel, &cols, &rows) {
+                    return Err(PgError::new(code::PROGRAM_LIMIT_EXCEEDED, "too many rows in a join"));
+                }
+                n += rows.len();
+                kept.iter_mut().zip(&b.cols).for_each(|(k, c)| if let Some(k) = k { k.append(c, &rows) });
+                Ok(true)
+            })?;
+            if n == 0 {
+                return Ok(None);
+            }
+            t.kept[rel] = kept.into_iter().map(|k| k.map(|k| k.finish(n))).collect();
+        }
+        t.codes.iter_mut().for_each(Codes::seal);
+        Ok(Some(t))
+    }
+
+    /// `each` for the batches of the driver, with the rows that have a match
+    fn drive(&self, env: &Env, each: &mut dyn FnMut(&mut Tables, &Batch, Vec<Vec<Id>>, Vec<u32>) -> PgResult<bool>) -> PgResult<bool> {
+        let root = self.spec.shape.root();
+        let (mut tables, mut empty) = (None, false);
+        let more = self.leaves[root].run(env, &mut |b| {
+            crate::interrupt::check_for_interrupts()?;
+            // the others are read when the driver has a row, as in a hash join
+            if tables.is_none() {
+                tables = self.tables(env)?;
+                empty = tables.is_none();
+            }
+            let Some(t) = &mut tables else { return Ok(false) };
+            let (cols, rows) = self.lookup(root, &b, t, env)?;
+            if rows.is_empty() { Ok(true) } else { each(t, &b, cols, rows) }
+        })?;
+        Ok(more || empty)
+    }
+
+    fn run(&self, env: &Env, push: &mut Push) -> PgResult<bool> {
+        let shape = &self.spec.shape;
+        let last = *shape.order.last().expect("a relation");
+        let all: Vec<usize> = (0..self.rest.len()).collect();
+        let mut unique = None;
+        self.drive(env, &mut |t, b, cols, rows| {
+            let Tables { joiner, kept, .. } = t;
+            // one match each: no row becomes several
+            if *unique.get_or_insert_with(|| joiner.is_unique()) {
+                let found = joiner.gather(&cols, &rows);
+                return self.emit(b, kept, &found, &all, env, push);
+            }
+            let mut w = Walk {
+                join: self,
+                driver: b,
+                kept,
+                at: vec![0; self.leaves.len()],
+                found: vec![vec![]; self.leaves.len()],
+                row: vec![Datum::Null; self.spec.width],
+                env,
+                push: &mut *push,
+            };
+            for &r in &rows {
+                w.at[shape.root()] = r;
+                if !w.check(shape.root())? {
+                    continue;
+                }
+                joiner.start(&cols, r);
+                if !joiner.expand(&mut w)? {
+                    return Ok(false);
+                }
+            }
+            if w.found[0].is_empty() { Ok(true) } else { self.emit(b, kept, &w.found, &self.spec.checks[last], env, w.push) }
+        })
+    }
+
+    /// Hand on rows of the result, given by their numbers in each relation,
+    /// for which some conditions are left to check
+    fn emit(&self, driver: &Batch, kept: &[Vec<Option<Col>>], found: &[Vec<u32>], conds: &[usize], env: &Env, push: &mut Push) -> PgResult<bool> {
+        let root = self.spec.shape.root();
+        let part = |&(r, at): &(usize, usize)| if r == root { driver.cols[at].take(&found[r]) } else { kept[r][at].as_ref().expect("it is kept").take(&found[r]) };
+        let mut b = Batch { len: found[root].len(), cols: self.out.iter().map(part).collect() };
+        for &c in conds {
+            if let Some(rows) = self.rest[c].select(&b, env)? {
+                b = Batch { len: rows.len(), cols: b.cols.iter().map(|c| c.take(&rows)).collect() };
+            }
+            if b.len == 0 {
+                return Ok(true);
+            }
+        }
+        push(b)
+    }
+
+    /// The number of rows of the result (see `diamond::only_counts`)
+    fn count(&self, env: &Env) -> PgResult<i64> {
+        let mut total = 0i64;
+        let mut unique = None;
+        self.drive(env, &mut |t, _, cols, rows| {
+            let over = || crate::exec::int_range(&DataType::Int8);
+            if *unique.get_or_insert_with(|| t.joiner.is_unique()) {
+                total = total.checked_add(rows.len() as i64).ok_or_else(over)?;
+                return Ok(true);
+            }
+            for r in rows {
+                t.joiner.start(&cols, r);
+                let n = t.joiner.count().and_then(|n| i64::try_from(n).ok());
+                total = n.and_then(|n| total.checked_add(n)).ok_or_else(over)?;
+            }
+            Ok(true)
+        })?;
+        Ok(total)
+    }
+}
+
+/// Goes through the matches of a row of the driver
+struct Walk<'a, 's> {
+    join: &'a Join<'a>,
+    driver: &'a Batch,
+    kept: &'a [Vec<Option<Col>>],
+    /// the row of each relation that is bound
+    at: Vec<u32>,
+    /// the rows of the result so far
+    found: Vec<Vec<u32>>,
+    /// for conditions that are checked before all relations are bound
+    row: Row,
+    env: &'a Env<'a>,
+    push: &'a mut Push<'s>,
+}
+
+impl Consumer for Walk<'_, '_> {
+    type Error = PgError;
+    fn bind(&mut self, rel: usize, row: usize) {
+        self.at[rel] = row as u32;
+    }
+
+    /// The conditions of the last relation are checked in batches (`emit`)
+    fn check(&mut self, rel: usize) -> PgResult<bool> {
+        let j = self.join;
+        let shape = &j.spec.shape;
+        if j.spec.checks[rel].is_empty() || shape.order.last() == Some(&rel) {
+            return Ok(true);
+        }
+        for &c in &j.spec.checks[rel] {
+            let e = &j.rest[c];
+            for &(to, at) in &e.used {
+                let (r, col) = j.out[at];
+                let i = self.at[r] as usize;
+                self.row[to] = if r == shape.root() { self.driver.cols[col].get(i) } else { self.kept[r][col].as_ref().expect("it is kept").get(i) };
+            }
+            if eval(&e.whole, &self.row, self.env.ctx, self.env.outer)? != Datum::Bool(true) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn emit(&mut self) -> PgResult<bool> {
+        self.found.iter_mut().zip(&self.at).for_each(|(f, &at)| f.push(at));
+        if self.found[0].len() < BATCH {
+            return Ok(true);
+        }
+        crate::interrupt::check_for_interrupts()?;
+        let conds = &self.join.spec.checks[*self.join.spec.shape.order.last().expect("a relation")];
+        let more = self.join.emit(self.driver, self.kept, &self.found, conds, self.env, self.push)?;
+        self.found.iter_mut().for_each(Vec::clear);
+        Ok(more)
     }
 }
 
@@ -910,11 +1332,133 @@ pub fn exec(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
 // ----------------------------------------------------------------------
 // Aggregates
 
-/// The numbers of the values of a group key
+/// The numbers of the values of a group key or a join key, from 1
 enum Codes {
-    Int(HashMap<i64, u32, Mix>),
+    New,
+    /// `like`: a value that the integers stand for. `dense`: the numbers by
+    /// value, from the least one, when no more are added
+    Int { map: HashMap<i64, u32, Mix>, like: Datum, dense: Option<(i64, Vec<u32>)> },
     Text(HashMap<String, u32>),
     Any(BTreeMap<Key, u32>),
+}
+
+/// The number of NULL
+const NULL: u32 = 0;
+/// Of a value that is not known
+const MISSING: u32 = u32::MAX;
+
+fn as_ints(c: &Column) -> Option<Vec<i64>> {
+    Some(match &c.values {
+        Values::Bool(v) => v.iter().map(|&v| v.into()).collect(),
+        Values::Int2(v) => v.iter().map(|&v| v.into()).collect(),
+        Values::Int4(v) | Values::Date(v) => v.iter().map(|&v| v.into()).collect(),
+        Values::Int8(v) | Values::Timestamp(v) | Values::TimestampTz(v) => v.to_vec(),
+        _ => return None,
+    })
+}
+
+impl Codes {
+    /// The numbers of a batch of values; new values get one, or MISSING if
+    /// only `known` ones count
+    fn numbers(&mut self, c: &Col, len: usize, known: bool) -> Vec<u32> {
+        fn number<K: std::hash::Hash + Eq, S: std::hash::BuildHasher>(m: &mut HashMap<K, u32, S>, k: K, known: bool) -> u32 {
+            if known {
+                return m.get(&k).copied().unwrap_or(MISSING);
+            }
+            let next = m.len() as u32 + 1;
+            *m.entry(k).or_insert(next)
+        }
+        if let (Codes::New, Col::Fast(c)) = (&*self, c) {
+            // (a column of NULLs does not tell what they are)
+            let Some(first) = (0..len).find(|&i| c.is_valid(i)) else { return vec![NULL; len] };
+            *self = match &c.values {
+                Values::Text(_) => Codes::Text(HashMap::new()),
+                Values::Float4(_) | Values::Float8(_) | Values::Decimal(..) => Codes::Any(BTreeMap::new()),
+                _ => Codes::Int { map: HashMap::default(), like: value(c, first), dense: None },
+            };
+        }
+        if let Codes::New = self {
+            *self = Codes::Any(BTreeMap::new());
+        }
+        match (&mut *self, c) {
+            (Codes::Int { map, dense, .. }, Col::Fast(c)) if as_ints(c).is_some() => {
+                let v = as_ints(c).expect("just checked");
+                if let (true, Some((least, dense))) = (known, dense) {
+                    let at = |v: i64| dense.get(v.wrapping_sub(*least) as u64 as usize).copied().filter(|&n| n != NULL).unwrap_or(MISSING);
+                    return match &c.valid {
+                        None => v.into_iter().map(at).collect(),
+                        Some(k) => v.into_iter().zip(k.iter()).map(|(v, &k)| if k { at(v) } else { NULL }).collect(),
+                    };
+                }
+                // neighbors are often equal
+                let mut last: Option<(i64, u32)> = None;
+                (0..len)
+                    .map(|i| {
+                        if !c.is_valid(i) {
+                            return NULL;
+                        }
+                        match last {
+                            Some((l, n)) if l == v[i] => n,
+                            _ => {
+                                let n = number(map, v[i], known);
+                                last = Some((v[i], n));
+                                n
+                            }
+                        }
+                    })
+                    .collect()
+            }
+            (Codes::Text(m), Col::Fast(Column { values: Values::Text(v), valid })) => (0..len)
+                .map(|i| {
+                    if valid.as_ref().is_some_and(|k| !k[i]) {
+                        return NULL;
+                    }
+                    let s = v.get(i);
+                    match m.get(s) {
+                        Some(&n) => n,
+                        None => number(m, s.to_string(), known),
+                    }
+                })
+                .collect(),
+            (Codes::Any(m), c) => (0..len)
+                .map(|i| {
+                    let d = c.get(i);
+                    if d.is_null() {
+                        return NULL;
+                    }
+                    let k = Key(vec![d]);
+                    if known {
+                        return m.get(&k).copied().unwrap_or(MISSING);
+                    }
+                    let next = m.len() as u32 + 1;
+                    *m.entry(k).or_insert(next)
+                })
+                .collect(),
+            // values that did not come from the fast form
+            (_, c) => {
+                let old: Vec<(Datum, u32)> = match std::mem::replace(self, Codes::New) {
+                    Codes::Int { map, like, .. } => map.into_iter().map(|(k, n)| (int_like(k, Some(&like)), n)).collect(),
+                    Codes::Text(m) => m.into_iter().map(|(k, n)| (Datum::Text(k), n)).collect(),
+                    Codes::New | Codes::Any(_) => unreachable!("done above"),
+                };
+                *self = Codes::Any(old.into_iter().map(|(d, n)| (Key(vec![d]), n)).collect());
+                self.numbers(c, len, known)
+            }
+        }
+    }
+
+    /// No more values are added: if the integers are close to each other,
+    /// an array finds them faster than a hash table
+    fn seal(&mut self) {
+        let Codes::Int { map, dense, .. } = self else { return };
+        let (Some(&least), Some(&most)) = (map.keys().min(), map.keys().max()) else { return };
+        let span = most as i128 - least as i128 + 1;
+        if span <= map.len() as i128 * 8 + 1024 {
+            let mut v = vec![NULL; span as usize];
+            map.iter().for_each(|(&k, &n)| v[(k as i128 - least as i128) as usize] = n);
+            *dense = Some((least, v));
+        }
+    }
 }
 
 /// Numbers for the groups: each key's value gets a number, and so does each
@@ -928,95 +1472,14 @@ struct Groups {
 
 impl Groups {
     fn new(n: usize) -> Groups {
-        Groups { keys: (0..n).map(|_| Codes::Any(BTreeMap::new())).collect(), pairs: vec![HashMap::default(); n.saturating_sub(1)], first: vec![] }
-    }
-
-    fn code(codes: &mut Codes, c: &Col, len: usize) -> Vec<u32> {
-        const NULL: u32 = 0;
-        // (numbers start at 1)
-        fn number<K: std::hash::Hash + Eq, S: std::hash::BuildHasher>(m: &mut HashMap<K, u32, S>, k: K) -> u32 {
-            let next = m.len() as u32 + 1;
-            *m.entry(k).or_insert(next)
-        }
-        let ints = |c: &Column| -> Option<Vec<i64>> {
-            Some(match &c.values {
-                Values::Bool(v) => v.iter().map(|&v| v.into()).collect(),
-                Values::Int2(v) => v.iter().map(|&v| v.into()).collect(),
-                Values::Int4(v) | Values::Date(v) => v.iter().map(|&v| v.into()).collect(),
-                Values::Int8(v) | Values::Timestamp(v) | Values::TimestampTz(v) => v.to_vec(),
-                _ => return None,
-            })
-        };
-        if matches!(codes, Codes::Any(m) if m.is_empty())
-            && let Col::Fast(c) = c
-        {
-            match &c.values {
-                Values::Text(_) => *codes = Codes::Text(HashMap::new()),
-                Values::Float4(_) | Values::Float8(_) | Values::Decimal(..) => {}
-                _ => *codes = Codes::Int(HashMap::default()),
-            }
-        }
-        match (&mut *codes, c) {
-            (Codes::Int(m), Col::Fast(c)) => {
-                let v = ints(c).expect("a key keeps its kind");
-                // neighbors are often equal
-                let (mut last, mut code) = (0, None);
-                (0..len)
-                    .map(|i| {
-                        if !c.is_valid(i) {
-                            return NULL;
-                        }
-                        if code.is_none() || last != v[i] {
-                            last = v[i];
-                            code = Some(number(m, v[i]));
-                        }
-                        code.expect("just set")
-                    })
-                    .collect()
-            }
-            (Codes::Text(m), Col::Fast(Column { values: Values::Text(v), valid })) => (0..len)
-                .map(|i| {
-                    if valid.as_ref().is_some_and(|k| !k[i]) {
-                        return NULL;
-                    }
-                    let s = v.get(i);
-                    match m.get(s) {
-                        Some(&n) => n,
-                        None => number(m, s.to_string()),
-                    }
-                })
-                .collect(),
-            (Codes::Any(m), c) => (0..len)
-                .map(|i| {
-                    let d = c.get(i);
-                    if d.is_null() {
-                        return NULL;
-                    }
-                    let next = m.len() as u32 + 1;
-                    *m.entry(Key(vec![d])).or_insert(next)
-                })
-                .collect(),
-            // the fast form gave up in this batch
-            (_, c) => {
-                let old: Vec<(Datum, u32)> = match std::mem::replace(codes, Codes::Any(BTreeMap::new())) {
-                    Codes::Int(m) => {
-                        let like = (0..len).map(|i| c.get(i)).find(|d| !d.is_null());
-                        m.into_iter().map(|(k, n)| (int_like(k, like.as_ref()), n)).collect()
-                    }
-                    Codes::Text(m) => m.into_iter().map(|(k, n)| (Datum::Text(k), n)).collect(),
-                    Codes::Any(_) => unreachable!("done above"),
-                };
-                *codes = Codes::Any(old.into_iter().map(|(d, n)| (Key(vec![d]), n)).collect());
-                Self::code(codes, c, len)
-            }
-        }
+        Groups { keys: (0..n).map(|_| Codes::New).collect(), pairs: vec![HashMap::default(); n.saturating_sub(1)], first: vec![] }
     }
 
     /// The group of each row
     fn assign(&mut self, keys: &[Col], len: usize) -> Vec<u32> {
         let mut group = vec![0; len];
         for (k, c) in keys.iter().enumerate() {
-            let code = Self::code(&mut self.keys[k], c, len);
+            let code = self.keys[k].numbers(c, len, false);
             if k == 0 {
                 group = code;
                 continue;
@@ -1301,6 +1764,10 @@ fn states(acc: Acc, spec: &AggSpec) -> Vec<PerGroup> {
 }
 
 fn aggregate(input: &Plan, keys: &[BExpr], aggs: &[AggSpec], env: &Env) -> PgResult<Vec<Row>> {
+    if keys.is_empty() && let Plan::DiamondJoin { tree, spec } = input && crate::diamond::only_counts(spec, aggs, env.ctx) {
+        let n = Join::build(tree, spec, Some(BTreeSet::new()), env)?.0.count(env)?;
+        return Ok(vec![vec![Datum::Int8(n); aggs.len()]]);
+    }
     let need = uses(keys.iter().chain(aggs.iter().flat_map(|a| a.args.iter().chain(&a.filter))));
     let input = build(input, need, env)?;
     let keys: Vec<Expr> = keys.iter().map(|k| Expr::new(k, &input.layout, env)).collect();
