@@ -162,7 +162,7 @@ impl Target<'_> {
     /// WCO_VIEW_CONFLICT_CHECK
     pub fn check_visible(&self, row: &crate::catalog::Row, ctx: &crate::exec::ExecCtx) -> PgResult<()> {
         for (view, qual) in &self.visible {
-            if crate::exec::eval(qual, row, ctx, None)? != Datum::Bool(true) {
+            if !crate::exec::holds(qual, row, ctx, None)? {
                 return Err(PgError::new("55000", format!("conflicting row is not visible through view \"{view}\"")));
             }
         }
@@ -274,7 +274,7 @@ impl Target<'_> {
     /// ExecWithCheckOptions()
     pub fn check_new_row(&self, row: &crate::catalog::Row, ctx: &crate::exec::ExecCtx) -> PgResult<()> {
         for (view, qual) in &self.checks {
-            if crate::exec::eval(qual, row, ctx, None)? != Datum::Bool(true) {
+            if !crate::exec::holds(qual, row, ctx, None)? {
                 return Err(PgError::new("44000", format!("new row violates check option for view \"{view}\""))
                     .with_row(self.table.oid, row));
             }

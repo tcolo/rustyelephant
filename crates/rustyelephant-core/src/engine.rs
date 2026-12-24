@@ -5427,7 +5427,7 @@ fn matching_rows(
     };
     let mut out = Vec::new();
     for (k, r) in rows {
-        if eval(&q, &r, &ctx, None)? == Datum::Bool(true) {
+        if crate::exec::holds(&q, &r, &ctx, None)? {
             out.push((k, r));
         }
     }

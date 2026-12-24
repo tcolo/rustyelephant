@@ -1879,7 +1879,11 @@ impl<'a> Planner<'a> {
                         let t = self.scans[*leaf].as_ref().expect("a table");
                         let c = &t.choices[*index];
                         let only = c.only && !bitmap;
-                        on.extend(t.local.iter().enumerate().filter(|(k, _)| !only || !c.implied.contains(k)).map(|(_, q)| q.map_columns(&|c| c + left_width)));
+                        // first those of the table, which row-level security
+                        // may have given it: they filter the inner scan, and
+                        // the join only sees what is left
+                        let own: Vec<BExpr> = t.local.iter().enumerate().filter(|(k, _)| !only || !c.implied.contains(k)).map(|(_, q)| q.map_columns(&|c| c + left_width)).collect();
+                        on.splice(0..0, own);
                         Plan::IndexNestLoop {
                             join: j.join,
                             left: Box::new(left),
