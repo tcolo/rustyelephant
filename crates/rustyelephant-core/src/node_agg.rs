@@ -23,8 +23,10 @@
 use crate::adt::float::{Accum, AccumFinal, RegrAccum, RegrFinal};
 use crate::datetime::Interval;
 use crate::error::{PgError, PgResult, code};
+use crate::exec::{ExecCtx, eval};
 use crate::numeric::Numeric;
 use crate::pg_err;
+use crate::plan::BExpr;
 use crate::types::{ArrayVal, DataType, Datum, compare_datums};
 use std::cmp::Ordering;
 
@@ -117,6 +119,20 @@ pub struct AggDef {
     pub init: Option<Datum>,
     /// the json aggregates: which one, and its argument types
     pub json: Option<(crate::adt::json::AggKind, Vec<DataType>)>,
+    /// of a user's aggregate: calls of its functions
+    pub calls: Option<Box<Calls>>,
+}
+
+/// What a user's aggregate calls, as expressions: their columns are the
+/// state and then the arguments
+#[derive(Debug, Clone, PartialEq)]
+pub struct Calls {
+    pub trans: BExpr,
+    pub finish: Option<BExpr>,
+    /// its state may be changed by the final function
+    pub writes: bool,
+    /// the moving-aggregate implementation, and the inverse transition
+    pub moving: Option<(Box<AggDef>, BExpr)>,
 }
 
 const INTERNALOID: u32 = 2281;
@@ -124,7 +140,7 @@ const INTERNALOID: u32 = 2281;
 /// Build the definition of aggregate `aggfnoid`; None when one of its
 /// support functions is not ported
 pub fn agg_def(aggfnoid: u32, input: &[DataType]) -> PgResult<Option<AggDef>> {
-    let Some(agg) = crate::pgcat::data::AGGREGATES.iter().find(|a| a.func == aggfnoid) else { return Ok(None) };
+    let Some(agg) = crate::pgcat::aggregate(aggfnoid) else { return Ok(None) };
     let Some(tf) = crate::pgcat::proc_row(agg.transfn) else { return Ok(None) };
     let ff = if agg.finalfn != 0 { crate::pgcat::proc_row(agg.finalfn) } else { None };
     if !has_transfn(tf.src, input) || ff.is_some_and(|f| !has_finalfn(f.src)) {
@@ -159,6 +175,7 @@ pub fn agg_def(aggfnoid: u32, input: &[DataType]) -> PgResult<Option<AggDef>> {
         trans_type,
         init,
         json: crate::adt::json::AggKind::from_src(tf.src).map(|k| (k, input.to_vec())),
+        calls: None,
     }))
 }
 
@@ -168,7 +185,7 @@ pub fn initialize(def: &AggDef) -> PerGroup {
 }
 
 /// advance_transition_function()
-pub fn advance(def: &AggDef, g: &mut PerGroup, args: &[Datum], arg_type: &DataType) -> PgResult<()> {
+pub fn advance(def: &AggDef, g: &mut PerGroup, args: &[Datum], arg_type: &DataType, ctx: &ExecCtx) -> PgResult<()> {
     if def.transfn_strict {
         // skip any NULL input; a strict function never sees them
         if args.iter().any(|a| a.is_null()) {
@@ -186,12 +203,64 @@ pub fn advance(def: &AggDef, g: &mut PerGroup, args: &[Datum], arg_type: &DataTy
         }
     }
     let old = std::mem::replace(&mut g.value, TransValue::Datum(Datum::Null));
-    g.value = transfn(def, old, args, arg_type)?;
+    g.value = match &def.calls {
+        Some(c) => {
+            let mut row = Vec::with_capacity(args.len() + 1);
+            row.push(old.datum().clone());
+            row.extend_from_slice(args);
+            TransValue::Datum(eval(&c.trans, &row, ctx, None)?)
+        }
+        None => transfn(def, old, args, arg_type)?,
+    };
+    Ok(())
+}
+
+/// advance_windowaggregate_base(): take a row out again. False: the
+/// aggregate has to be computed anew
+pub fn retreat(def: &AggDef, inverse: &BExpr, g: &mut PerGroup, count: &mut i64, args: &[Datum], ctx: &ExecCtx) -> PgResult<bool> {
+    if def.transfn_strict && args.iter().any(|a| a.is_null()) {
+        return Ok(true);
+    }
+    // the last one: back to the initial state
+    if *count == 1 {
+        *g = initialize(def);
+        *count = 0;
+        return Ok(true);
+    }
+    let mut row = Vec::with_capacity(args.len() + 1);
+    row.push(g.value.datum().clone());
+    row.extend_from_slice(args);
+    let v = eval(inverse, &row, ctx, None)?;
+    if v.is_null() {
+        return Ok(false);
+    }
+    g.value = TransValue::Datum(v);
+    *count -= 1;
+    Ok(true)
+}
+
+/// advance_windowaggregate(), with an inverse transition function
+pub fn advance_moving(def: &AggDef, g: &mut PerGroup, count: &mut i64, args: &[Datum], arg_type: &DataType, ctx: &ExecCtx) -> PgResult<()> {
+    if def.transfn_strict && args.iter().any(|a| a.is_null()) {
+        return Ok(());
+    }
+    advance(def, g, args, arg_type, ctx)?;
+    if g.value.is_null() {
+        return pg_err!("22004", "moving-aggregate transition function must not return null");
+    }
+    *count += 1;
     Ok(())
 }
 
 /// finalize_aggregate()
-pub fn finalize(def: &AggDef, g: &PerGroup, arg_type: &DataType) -> PgResult<Datum> {
+pub fn finalize(def: &AggDef, g: &PerGroup, arg_type: &DataType, ctx: &ExecCtx) -> PgResult<Datum> {
+    if let Some(c) = &def.calls {
+        return match &c.finish {
+            None => Ok(g.value.datum().clone()),
+            Some(_) if def.finalfn_strict && g.value.is_null() => Ok(Datum::Null),
+            Some(f) => eval(f, &vec![g.value.datum().clone()], ctx, None),
+        };
+    }
     match def.finalfn {
         None => Ok(g.value.datum().clone()),
         Some(_) if def.finalfn_strict && g.value.is_null() => Ok(Datum::Null),
@@ -204,7 +273,7 @@ pub fn finalize(def: &AggDef, g: &PerGroup, arg_type: &DataType) -> PgResult<Dat
 
 fn has_transfn(src: &str, input: &[DataType]) -> bool {
     match src {
-        "int8inc" | "int8inc_any" | "int8inc_float8_float8" | "int2_sum" | "int4_sum" | "float4pl" | "float8pl" | "booland_statefunc"
+        "int8dec" | "int8dec_any" | "int2_avg_accum_inv" | "int4_avg_accum_inv" | "int8inc" | "int8inc_any" | "int8inc_float8_float8" | "int2_sum" | "int4_sum" | "float4pl" | "float8pl" | "booland_statefunc"
         | "boolor_statefunc" | "float4_accum" | "float8_accum" | "float8_regr_accum" | "int2_avg_accum" | "int4_avg_accum"
         | "numeric_avg_accum" | "numeric_accum" | "int8_accum" | "int2_accum" | "int4_accum" | "int8_avg_accum" | "interval_avg_accum"
         | "string_agg_transfn" | "bytea_string_agg_transfn" | "any_value_transfn" | "range_agg_transfn" | "multirange_agg_transfn"
@@ -348,6 +417,12 @@ fn transfn(def: &AggDef, state: TransValue, args: &[Datum], arg_type: &DataType)
             Ok(to_float_array(&acc.to_array()))
         }
         // numeric.c: int8[] {count, sum}
+        "int2_avg_accum_inv" | "int4_avg_accum_inv" => {
+            let (count, sum) = int8_array(state.datum())?;
+            let items = vec![Datum::Int8(count - 1), Datum::Int8(sum.wrapping_sub(int_arg(&args[0])))];
+            d(ArrayVal::new(items, &DataType::Int8))
+        }
+        "int8dec" | "int8dec_any" => d(Datum::Int8(int_arg(state.datum()).checked_sub(1).ok_or_else(bigint_range)?)),
         "int2_avg_accum" | "int4_avg_accum" => {
             let (count, sum) = int8_array(state.datum())?;
             let items = vec![Datum::Int8(count + 1), Datum::Int8(sum.wrapping_add(int_arg(&args[0])))];
@@ -502,10 +577,30 @@ fn do_numeric_accum(st: &mut NumericAggState, x: &Numeric) -> PgResult<()> {
 // ----------------------------------------------------------------------
 // final functions
 
+/// Can the function be called without an aggregate?
+pub fn callable(p: &crate::pgcat::PgProc) -> bool {
+    p.lang == 'i' && p.args.first().is_some_and(|t| *t != INTERNALOID) && p.ret != INTERNALOID && (has_transfn(p.src, &[]) || has_finalfn(p.src))
+}
+
+pub fn call(oid: u32, args: &[Datum], ty: &DataType) -> PgResult<Datum> {
+    let Some(p) = crate::pgcat::proc_row(oid) else { return Ok(Datum::Null) };
+    if p.strict && args.iter().any(|a| a.is_null()) {
+        return Ok(Datum::Null);
+    }
+    let state = TransValue::Datum(args[0].clone());
+    if has_finalfn(p.src) {
+        return finalfn(p.src, &state, ty);
+    }
+    let def = AggDef { aggfnoid: oid, transfn: p.src, transfn_strict: p.strict, finalfn: None, finalfn_strict: false, trans_type: ty.oid(), init: None, json: None, calls: None };
+    // (int8inc() has no other argument)
+    Ok(transfn(&def, state, if args.len() > 1 { &args[1..] } else { args }, ty)?.datum().clone())
+}
+
 fn has_finalfn(src: &str) -> bool {
     matches!(
         src,
         "float8_avg"
+            | "int2int4_sum"
             | "float8_var_pop"
             | "float8_var_samp"
             | "float8_stddev_pop"
@@ -613,6 +708,11 @@ fn finalfn(src: &str, state: &TransValue, arg_type: &DataType) -> PgResult<Datum
         "float8_covar_pop" => regr_final(RegrFinal::CovarPop),
         "float8_covar_samp" => regr_final(RegrFinal::CovarSamp),
         "float8_corr" => regr_final(RegrFinal::Corr),
+        "int2int4_sum" => {
+            let (count, sum) = int8_array(state.datum())?;
+            // no rows: NULL, as sum() has it
+            if count == 0 { Datum::Null } else { Datum::Int8(sum) }
+        }
         "int8_avg" => {
             let (count, sum) = int8_array(state.datum())?;
             if count == 0 {

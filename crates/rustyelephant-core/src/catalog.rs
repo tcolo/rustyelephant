@@ -408,6 +408,7 @@ pub struct Catalog {
     pub types: std::sync::Arc<crate::pgtype::Types>,
     /// by oid
     pub functions: BTreeMap<u32, std::sync::Arc<crate::functions::Function>>,
+    pub operators: std::sync::Arc<Vec<crate::pgcat::UserOper>>,
     /// by the oid of their table or view, in the order of their names
     pub triggers: BTreeMap<u32, std::sync::Arc<Vec<crate::trigger::Trigger>>>,
     /// by the oid of a table: what ANALYZE found

@@ -495,9 +495,9 @@ impl Parser<'_> {
             }
             "function" | "procedure" | "routine" => {
                 self.next();
-                let mut v = vec![self.function_with_argtypes()?];
+                let mut v = vec![self.function_with_argtypes(crate::ast::RoutineKind::Function)?];
                 while self.eat(&Token::Comma) {
-                    v.push(self.function_with_argtypes()?);
+                    v.push(self.function_with_argtypes(crate::ast::RoutineKind::Function)?);
                 }
                 let kind = match word.as_str() {
                     "function" => Kind::Function,

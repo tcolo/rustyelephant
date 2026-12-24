@@ -227,6 +227,8 @@ pub struct Binder<'a> {
     pub keyed: std::collections::BTreeSet<u32>,
     /// the user's functions called
     pub called: std::collections::BTreeSet<u32>,
+    /// those of them that only operators call
+    pub called_by_operator: std::collections::BTreeSet<u32>,
     /// the address of the call that may return a set, or that CALL runs
     set_at: Option<usize>,
     /// the set-returning functions met: how many, and where the last is
@@ -292,7 +294,7 @@ type InlineArgs = (Vec<Typed>, usize, Option<std::sync::Arc<crate::functions::Fn
 
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, session: &'a SessionInfo, param_hints: &[Option<DataType>]) -> Self {
-        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), inlining: Vec::new(), inlined: None, no_vars: false, needs: Vec::new(), recording: !catalog.sec.allows_all(session.me.role), as_role: None, below: 0, called: Default::default(), keyed: Default::default(), set_at: None, srfs: (0, None), filters: Vec::new(), no_inline: false, call_at: None, case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), modifying_with: false, keep_virtual: false, secure: true, policies: Vec::new(), view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None, locking: Vec::new(), pushed_lock: None, marks_up: Vec::new(), lock_node: false }
+        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), called_by_operator: Default::default(), inlining: Vec::new(), inlined: None, no_vars: false, needs: Vec::new(), recording: !catalog.sec.allows_all(session.me.role), as_role: None, below: 0, called: Default::default(), keyed: Default::default(), set_at: None, srfs: (0, None), filters: Vec::new(), no_inline: false, call_at: None, case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), modifying_with: false, keep_virtual: false, secure: true, policies: Vec::new(), view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None, locking: Vec::new(), pushed_lock: None, marks_up: Vec::new(), lock_node: false }
     }
 
     /// For the expressions and queries of the catalog
@@ -344,6 +346,7 @@ impl<'a> Binder<'a> {
         let at = self.needs.len();
         self.needs.extend(inner.needs);
         debug_assert!(at <= self.needs.len());
+        self.called_by_operator.extend(inner.called_by_operator);
         self.called.extend(inner.called);
         r.map_err(|e| PgError { position: None, ..e })
     }
@@ -3967,6 +3970,11 @@ pub fn is_input_error(e: &PgError) -> bool {
         // regprocin() and regprocedurein()
         || (e.sqlstate == "42883" && e.message.starts_with("function \""))
         || (e.sqlstate == "42725" && e.message.starts_with("more than one function"))
+        // regoperin() and regoperatorin()
+        || (e.sqlstate == "42883" && e.message.strip_prefix("operator does not exist: ").is_some_and(|o| o.contains('(') || !o.contains(' ')))
+        || (e.sqlstate == "42725" && e.message.starts_with("more than one operator named"))
+        || (e.sqlstate == "42P02" && e.message == "missing argument")
+        || (e.sqlstate == "54023" && e.message == "too many arguments")
         // the domains of an array, row or range in a literal
         || (matches!(e.sqlstate, "23514" | "23502") && (e.message.starts_with("value for domain ") || e.message.starts_with("domain ")))
         // range_in()
@@ -4309,6 +4317,7 @@ fn refs_current_row(e: &BExpr) -> bool {
         BExpr::Subscript { expr: left, index: right }
         | BExpr::FieldStore { expr: left, value: right, .. }
         | BExpr::ScalarArrayOp { left, right, .. }
+        | BExpr::ArrayTest { left, right, .. }
         | BExpr::Regex { expr: left, pattern: right, .. } => refs_current_row(left) || refs_current_row(right),
         BExpr::SubLink { .. } => true,
     }
@@ -4653,6 +4662,7 @@ fn expr_refs(e: &BExpr, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> boo
         BExpr::Subscript { expr: left, index: right }
         | BExpr::FieldStore { expr: left, value: right, .. }
         | BExpr::ScalarArrayOp { left, right, .. }
+        | BExpr::ArrayTest { left, right, .. }
         | BExpr::Regex { expr: left, pattern: right, .. } => r(left) || r(right),
         BExpr::SubLink { plan, test, .. } => test.as_ref().is_some_and(|t| r(t)) || plan_refs(&plan.plan, depth + 1, hit),
     }
@@ -4686,9 +4696,9 @@ fn is_immutable(n: &Node) -> bool {
     let plain = |t: u32| matches!(t, 16 | 18 | 19 | 20 | 21 | 23 | 25 | 700 | 701 | 1042 | 1043 | 1700);
     match n {
         // textanycat() and anytextcat(), whose bodies cast the other side
-        Node::OpExpr { opno, args, .. } if pgcat::data::OPERATORS.iter().any(|o| o.oid == *opno && matches!(o.code, 2003 | 2004)) => args.iter().all(|a| matches!(a, Node::Const { .. }) || plain(crate::nodes::expr_type(a))),
+        Node::OpExpr { opno, args, .. } if oper_row(*opno).is_some_and(|o| matches!(o.code, 2003 | 2004)) => args.iter().all(|a| matches!(a, Node::Const { .. }) || plain(crate::nodes::expr_type(a))),
         Node::FuncExpr { funcid, .. } => proc(*funcid),
-        Node::OpExpr { opno, .. } | Node::DistinctExpr { opno, .. } => pgcat::data::OPERATORS.iter().find(|o| o.oid == *opno).is_some_and(|o| proc(o.code)),
+        Node::OpExpr { opno, .. } | Node::DistinctExpr { opno, .. } => oper_row(*opno).is_some_and(|o| proc(o.code)),
         Node::RelabelType { .. } => true,
         Node::RowExpr { ty, .. } => *ty != pgcat::RECORDOID,
         Node::CoerceViaIO { arg, ty, .. } => plain(*ty) && plain(crate::nodes::expr_type(arg)),
@@ -4962,13 +4972,7 @@ impl crate::parse_expr::ParseState for Binder<'_> {
     }
 }
 
-/// SearchSysCache(OPEROID)
-fn oper_row(oid: u32) -> Option<&'static pgcat::PgOperator> {
-    use std::collections::HashMap;
-    use std::sync::OnceLock;
-    static IDX: OnceLock<HashMap<u32, &'static pgcat::PgOperator>> = OnceLock::new();
-    IDX.get_or_init(|| pgcat::data::OPERATORS.iter().map(|o| (o.oid, o)).collect()).get(&oid).copied()
-}
+use pgcat::oper_row;
 
 impl Binder<'_> {
     /// The binder's type for a node's type and typmod
@@ -5440,7 +5444,7 @@ impl Binder<'_> {
             };
             want.push(w);
         }
-        let Some(def) = crate::node_agg::agg_def(aggfnoid, &want)? else { return Err(not_impl()) };
+        let Some(def) = self.agg_def(aggfnoid, &want)? else { return Err(not_impl()) };
         let result_type = match (&result_type, want.first()) {
             // min/max(char(n)) keep the typmod, as the argument does
             (DataType::Char(_), Some(w @ DataType::Char(_))) => w.clone(),
@@ -5469,6 +5473,78 @@ impl Binder<'_> {
             }
         };
         Ok((BExpr::Column(ngroups + idx), result_type))
+    }
+
+    /// ExecInitAgg(): the parts of an aggregate, with calls of its functions
+    /// if a user made it
+    fn agg_def(&mut self, oid: u32, input: &[DataType]) -> PgResult<Option<crate::node_agg::AggDef>> {
+        let Some((_, a)) = pgcat::user_aggregate(oid) else { return crate::node_agg::agg_def(oid, input) };
+        self.called.insert(oid);
+        if a.transtype == pgcat::INTERNALOID {
+            return crate::node_agg::agg_def(oid, input);
+        }
+        // the owner of the aggregate may call them, and they are not what
+        // the query depends on
+        let saved = (self.called.clone(), self.called_by_operator.clone(), self.explain.take());
+        let plain = self.aggregate_calls(oid, input, [a.transfn, 0, a.finalfn], a.finalextra, a.finalmodify, a.transtype, &a.init);
+        // initialize_peragg()
+        let moving = if a.minvtransfn != 0 && a.mtranstype != pgcat::INTERNALOID && !(a.mfinalmodify == 'w' && a.finalmodify != 'w') {
+            self.aggregate_calls(oid, input, [a.mtransfn, a.minvtransfn, a.mfinalfn], a.mfinalextra, a.mfinalmodify, a.mtranstype, &a.minit).map(Some)
+        } else {
+            Ok(None)
+        };
+        (self.called, self.called_by_operator, self.explain) = saved;
+        let Some((mut def, _)) = plain? else { return Ok(None) };
+        if let (Some(Some((m, Some(inverse)))), Some(c)) = (moving?, &mut def.calls) {
+            c.moving = Some((Box::new(m), inverse));
+        }
+        Ok(Some(def))
+    }
+
+    /// `functions`: the transition, inverse transition and final function
+    #[allow(clippy::too_many_arguments)]
+    fn aggregate_calls(&mut self, oid: u32, input: &[DataType], functions: [u32; 3], extra: bool, modify: char, transtype: u32, init: &Option<String>) -> PgResult<Option<(crate::node_agg::AggDef, Option<BExpr>)>> {
+        use pgcat::parse_coerce::{enforce_generic_type_consistency, is_polymorphic_type};
+        let Some(proc) = pgcat::proc_row(oid) else { return Ok(None) };
+        let oids: Vec<u32> = input.iter().map(DataType::oid).collect();
+        // resolve_aggregate_transtype()
+        let resolve = |t: u32| if is_polymorphic_type(t) { enforce_generic_type_consistency(&oids, &mut proc.args.to_vec(), t, false) } else { Ok(t) };
+        let trans_type = resolve(transtype)?;
+        let (Some(state), Some(result)) = (DataType::from_oid(trans_type), DataType::from_oid(resolve(proc.ret)?)) else { return Ok(None) };
+        let [trans, inverse, finish] = functions;
+        let mut call = |f: u32, args: Vec<(BExpr, DataType)>, ret: &DataType| -> PgResult<BExpr> {
+            let declared = pgcat::proc_row(f).map_or(&[][..], |p| p.args);
+            let mut nodes = Vec::new();
+            for (i, (e, t)) in args.into_iter().enumerate() {
+                let want = declared.get(i).copied().filter(|d| *d != t.oid() && *d != pgcat::ANYOID && !is_polymorphic_type(*d)).and_then(DataType::from_oid);
+                nodes.push(match want {
+                    Some(w) => Node::Bound { expr: self.coerce(e, &t, &w, true)?, ty: w },
+                    None => Node::Bound { expr: e, ty: t },
+                });
+            }
+            let (e, t) = self.exec_node(Node::FuncExpr { funcid: f, ret: ret.oid(), variadic: false, format: CoercionForm::ExplicitCall, args: nodes })?;
+            if t.oid() == ret.oid() { Ok(e) } else { self.coerce(e, &t, ret, true) }
+        };
+        let mut args = vec![(BExpr::Column(0), state.clone())];
+        args.extend(input.iter().enumerate().map(|(i, t)| (BExpr::Column(i + 1), t.clone())));
+        let trans_call = call(trans, args.clone(), &state)?;
+        let inverse = if inverse != 0 { Some(call(inverse, args, &state)?) } else { None };
+        let mut last = vec![(BExpr::Column(0), state.clone())];
+        if extra {
+            last.extend(input.iter().map(|t| (BExpr::Const(Datum::Null), t.clone())));
+        }
+        let finish_call = if finish != 0 { Some(call(finish, last, &result)?) } else { None };
+        let strict = |f: u32| pgcat::proc_row(f).is_some_and(|p| p.strict);
+        let init = match init {
+            Some(s) => Some(crate::typecmds::input(self.catalog, self.session, s, &state)?),
+            None => None,
+        };
+        if strict(trans) && init.is_none() && !input.first().is_some_and(|t| t.oid() == trans_type || pgcat::parse_coerce::is_binary_coercible(t.oid(), trans_type)) {
+            return pg_err!("42P13", "aggregate {oid} needs to have compatible input type and transition type");
+        }
+        let calls = crate::node_agg::Calls { trans: trans_call, finish: finish_call, writes: modify == 'w', moving: None };
+        let def = crate::node_agg::AggDef { aggfnoid: oid, transfn: "", transfn_strict: strict(trans), finalfn: None, finalfn_strict: finish != 0 && strict(finish), trans_type, init, json: None, calls: Some(Box::new(calls)) };
+        Ok(Some((def, inverse)))
     }
 
     /// A WindowFunc: its arguments coerced to the function's declared
@@ -5524,7 +5600,7 @@ impl Binder<'_> {
             want.push(w);
         }
         let kind = if winagg {
-            let Some(def) = crate::node_agg::agg_def(winfnoid, &want)? else { return Err(not_impl()) };
+            let Some(def) = self.agg_def(winfnoid, &want)? else { return Err(not_impl()) };
             if let (DataType::Char(_), Some(w @ DataType::Char(_))) = (&result_type, want.first()) {
                 result_type = w.clone();
             }
@@ -5801,6 +5877,16 @@ impl Binder<'_> {
     }
 
     fn exec_op(&mut self, opno: u32, ret: u32, args: Vec<Node>) -> PgResult<Typed> {
+        if opno >= pgcat::FIRST_NORMAL_OID {
+            // a user's operator is a call of its function
+            let Some(op) = oper_row(opno) else { return pg_err!(code::INTERNAL_ERROR, "cache lookup failed for operator {opno}") };
+            self.called.insert(opno);
+            if op.code >= pgcat::FIRST_NORMAL_OID && !self.called.contains(&op.code) {
+                self.called_by_operator.insert(op.code);
+            }
+            // (exec_node() goes on with the operator, for EXPLAIN)
+            return self.exec_node_guts(Node::FuncExpr { funcid: op.code, ret, variadic: false, format: CoercionForm::ExplicitCall, args });
+        }
         let ro = Self::resolved_op(opno, ret, &args)?;
         let mut it = args.into_iter();
         let a = self.exec_node(it.next().expect("operator argument"))?;
@@ -5835,12 +5921,20 @@ impl Binder<'_> {
             Some(t) => t,
             None => return Err(Self::op_not_implemented(&ro)),
         };
-        let (Some(tl), Some(tr), Some(OpImpl::Cmp(cmp))) = (
-            Self::operand_type(&lt, Some(&rtype), ro.declared[0]),
-            Self::operand_type(&rtype, Some(&lt), ro.declared[1]),
-            op_impl(&ro),
-        ) else {
+        let (Some(tl), Some(tr)) = (Self::operand_type(&lt, Some(&rtype), ro.declared[0]), Self::operand_type(&rtype, Some(&lt), ro.declared[1])) else {
             return Err(Self::op_not_implemented(&ro));
+        };
+        let cmp = match op_impl(&ro) {
+            Some(OpImpl::Cmp(cmp)) if opno < pgcat::FIRST_NORMAL_OID => cmp,
+            // any other operator: the test of one element
+            _ => {
+                let lb = self.coerce(lb, &lt, &tl, false)?;
+                let (rb, at) = self.exec_node(r)?;
+                let rb = self.coerce(rb, &at, &DataType::Array(Box::new(tr.clone())), false)?;
+                let args = vec![Node::Bound { expr: BExpr::Column(0), ty: tl }, Node::Bound { expr: BExpr::Column(1), ty: tr }];
+                let (test, _) = self.exec_node(Node::OpExpr { opno, ret: pgcat::BOOLOID, args })?;
+                return Ok((BExpr::ArrayTest { left: Box::new(lb), right: Box::new(rb), test: Box::new(test), all: !use_or }, DataType::Bool));
+            }
         };
         let target = cmp_operand_type(&tl, &tr)?;
         let lb = self.coerce(lb, &lt, &target, false)?;
@@ -6010,7 +6104,7 @@ impl Binder<'_> {
             let oid = oids[0];
             let t = crate::syscat::format_type(oid, None);
             let ty = DataType::Reg(crate::types::RegKind::Type);
-            return Ok((BExpr::Const(Datum::Reg(oid, Some(std::sync::Arc::from(t.as_str())))), ty));
+            return Ok((BExpr::Const(Datum::Reg(oid, crate::types::RegName::Shown(std::sync::Arc::from(t.as_str())))), ty));
         }
         let mut bound = Vec::new();
         let nargs = args.len();
@@ -6079,6 +6173,14 @@ impl Binder<'_> {
                 let r = bound.pop().ok_or_else(|| not_implemented(proc.name))?;
                 let l = bound.pop();
                 return self.build_op(ro, l, r).map_err(|e| if e.sqlstate == code::FEATURE_NOT_SUPPORTED { not_implemented(proc.name) } else { e });
+            }
+            if crate::node_agg::callable(proc) {
+                let mut out = Vec::new();
+                for ((b, t), d) in bound.into_iter().zip(proc.args) {
+                    let want = DataType::from_oid(*d).filter(|w| w.oid() != t.oid()).unwrap_or_else(|| t.clone());
+                    out.push(self.coerce(b, &t, &want, false)?);
+                }
+                return Ok((BExpr::Func { func: ScalarFunc::Transition(funcid), args: out, ty: ty.clone() }, ty));
             }
             return Err(not_implemented(proc.name));
         };

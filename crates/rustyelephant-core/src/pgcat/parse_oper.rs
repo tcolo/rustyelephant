@@ -86,7 +86,7 @@ pub fn oper(opname: &str, mut ltype: u32, mut rtype: u32) -> Result<&'static PgO
         }
     }
     if oper_oid != 0 {
-        if let Some(o) = data::OPERATORS.iter().find(|o| o.oid == oper_oid) {
+        if let Some(o) = oper_row(oper_oid) {
             return Ok(o);
         }
     }
@@ -119,7 +119,7 @@ pub fn left_oper(opname: &str, arg: u32) -> Result<&'static PgOperator, PgError>
         }
     }
     if oper_oid != 0 {
-        if let Some(o) = data::OPERATORS.iter().find(|o| o.oid == oper_oid) {
+        if let Some(o) = oper_row(oper_oid) {
             return Ok(o);
         }
     }
@@ -141,7 +141,7 @@ pub fn op_signature_string(opname: &str, arg1: u32, arg2: u32) -> String {
 
 /// op_error(): complain about an unresolvable operator.
 fn op_error(opname: &str, arg1: u32, arg2: u32, fdresult: &OperResult, fgc_flags: u32) -> PgError {
-    let sig = op_signature_string(opname, arg1, arg2);
+    let sig = op_signature_string(&crate::names::dotted(opname), arg1, arg2);
     if let OperResult::Multiple = fdresult {
         return PgError::new(code::AMBIGUOUS_FUNCTION, format!("operator is not unique: {sig}"))
             .with_detail("Could not choose a best candidate operator.")

@@ -85,6 +85,37 @@ pub enum RegKind {
     Procedure,
     Namespace,
     Role,
+    Oper,
+    Operator,
+}
+
+/// What a reg* value prints as
+#[derive(Debug, Clone, PartialEq)]
+pub enum RegName {
+    /// its number
+    Unknown,
+    /// the name of the object of this kind, looked up when it is printed
+    Of(RegKind),
+    Shown(std::sync::Arc<str>),
+}
+
+impl RegKind {
+    /// how it is stored
+    pub fn code(self) -> u8 {
+        match self {
+            RegKind::Class => 1,
+            RegKind::Type => 2,
+            RegKind::Proc => 3,
+            RegKind::Procedure => 4,
+            RegKind::Namespace => 5,
+            RegKind::Role => 6,
+            RegKind::Oper => 7,
+            RegKind::Operator => 8,
+        }
+    }
+    pub fn of_code(c: u8) -> Option<RegKind> {
+        [RegKind::Class, RegKind::Type, RegKind::Proc, RegKind::Procedure, RegKind::Namespace, RegKind::Role, RegKind::Oper, RegKind::Operator].into_iter().find(|k| k.code() == c)
+    }
 }
 
 impl RegKind {
@@ -96,6 +127,8 @@ impl RegKind {
             RegKind::Procedure => "regprocedure",
             RegKind::Namespace => "regnamespace",
             RegKind::Role => "regrole",
+            RegKind::Oper => "regoper",
+            RegKind::Operator => "regoperator",
         }
     }
 }
@@ -151,6 +184,8 @@ impl DataType {
                 RegKind::Procedure => 2202,
                 RegKind::Namespace => 4089,
                 RegKind::Role => 4096,
+                RegKind::Oper => 2203,
+                RegKind::Operator => 2204,
             },
             DataType::Name => 19,
             DataType::QChar => 18,
@@ -199,6 +234,8 @@ impl DataType {
             2202 => DataType::Reg(RegKind::Procedure),
             4089 => DataType::Reg(RegKind::Namespace),
             4096 => DataType::Reg(RegKind::Role),
+            2203 => DataType::Reg(RegKind::Oper),
+            2204 => DataType::Reg(RegKind::Operator),
             19 => DataType::Name,
             18 => DataType::QChar,
             194 => DataType::NodeTree,
@@ -259,6 +296,8 @@ impl DataType {
                 RegKind::Procedure => 2207,
                 RegKind::Namespace => 4090,
                 RegKind::Role => 4097,
+                RegKind::Oper => 2208,
+                RegKind::Operator => 2209,
             },
             DataType::Name => 1003,
             DataType::QChar => 1002,
@@ -444,6 +483,8 @@ impl DataType {
             "regprocedure" => DataType::Reg(RegKind::Procedure),
             "regnamespace" => DataType::Reg(RegKind::Namespace),
             "regrole" => DataType::Reg(RegKind::Role),
+            "regoper" => DataType::Reg(RegKind::Oper),
+            "regoperator" => DataType::Reg(RegKind::Operator),
             "name" => DataType::Name,
             "\"char\"" => DataType::QChar,
             "pg_node_tree" => DataType::NodeTree,
@@ -595,6 +636,8 @@ fn array_typname(e: &DataType) -> &'static str {
         DataType::Reg(RegKind::Proc) => "_regproc",
         DataType::Reg(RegKind::Namespace) => "_regnamespace",
         DataType::Reg(RegKind::Role) => "_regrole",
+        DataType::Reg(RegKind::Oper) => "_regoper",
+        DataType::Reg(RegKind::Operator) => "_regoperator",
         DataType::Name => "_name",
         DataType::QChar => "_char",
         DataType::AclItem => "_aclitem",
@@ -642,7 +685,7 @@ pub enum Datum {
     Interval(Interval),
     Oid(u32),
     /// reg* value: the oid plus the name it prints as (None: no such object)
-    Reg(u32, Option<std::sync::Arc<str>>),
+    Reg(u32, RegName),
     Array(std::sync::Arc<ArrayVal>),
     /// a record: its field values, with their names and types
     Record(std::sync::Arc<RecordVal>),
@@ -772,9 +815,12 @@ impl Datum {
             Datum::Interval(v) => crate::datetime::interval_out(v),
             Datum::Oid(o) => o.to_string(),
             Datum::Reg(o, name) => match name {
-                Some(n) => n.to_string(),
-                None if *o == 0 => "-".into(),
-                None => o.to_string(),
+                RegName::Shown(n) => n.to_string(),
+                // regoperout() and regoperatorout() have a zero
+                RegName::Of(RegKind::Oper | RegKind::Operator) if *o == 0 => "0".into(),
+                _ if *o == 0 => "-".into(),
+                RegName::Of(k) => crate::syscat::reg_out(*k, *o).unwrap_or_else(|| o.to_string()),
+                RegName::Unknown => o.to_string(),
             },
             Datum::Array(a) => array_out(a),
             Datum::Record(r) => record_out(&r.vals),
@@ -1103,8 +1149,10 @@ pub fn datum_from_text(s: &str, ty: &DataType) -> PgResult<Datum> {
         DataType::TimestampTz(p) => Datum::TimestampTz(round_prec(crate::datetime::timestamptz_in(s)?, *p)),
         DataType::Interval => Datum::Interval(crate::datetime::interval_in(s)?),
         DataType::Oid => Datum::Oid(oid_in(s, ty)?),
-        // names are resolved by syscat::datum_in, which has the catalog
-        DataType::Reg(_) => Datum::Reg(oid_in(s, ty)?, None),
+        DataType::Reg(k) => match crate::syscat::current_catalog() {
+            Some(cat) => Datum::Reg(crate::syscat::reg_in_path(&cat, *k, s)?, RegName::Of(*k)),
+            None => Datum::Reg(oid_in(s, ty)?, RegName::Of(*k)),
+        },
         DataType::Name => {
             let mut n = s.to_string();
             while n.len() > 63 {
@@ -1263,10 +1311,10 @@ pub fn cast_datum(d: Datum, from: &DataType, to: &DataType, explicit: bool) -> P
     }
     match to {
         DataType::Oid => return d.as_oid().map(Datum::Oid).ok_or_else(|| cannot_cast_err(from, to)),
-        DataType::Reg(_) => {
+        DataType::Reg(k) => {
             return match d {
                 Datum::Reg(..) if from == to => Ok(d),
-                _ => d.as_oid().map(|o| Datum::Reg(o, None)).ok_or_else(|| cannot_cast_err(from, to)),
+                _ => d.as_oid().map(|o| Datum::Reg(o, RegName::Of(*k))).ok_or_else(|| cannot_cast_err(from, to)),
             };
         }
         DataType::Array(e) => {

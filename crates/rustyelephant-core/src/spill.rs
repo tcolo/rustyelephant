@@ -14,7 +14,7 @@ use crate::catalog::Row;
 use crate::error::{PgError, PgResult};
 use crate::exec::sort_cmp;
 use crate::storage::codec::{self, Reader};
-use crate::types::{ArrayVal, Datum, RecordVal, RowDesc};
+use crate::types::{ArrayVal, Datum, RecordVal, RegKind, RegName, RowDesc};
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::fs::File;
@@ -181,8 +181,12 @@ fn encode(out: &mut Vec<u8>, d: &Datum, descs: &mut Vec<RowDesc>) {
         Datum::Reg(oid, name) => {
             out.push(T_REG);
             codec::put_u32(out, *oid);
-            out.push(name.is_some() as u8);
-            codec::put_bytes(out, name.as_deref().unwrap_or("").as_bytes());
+            out.push(match name {
+                RegName::Unknown => 0,
+                RegName::Of(k) => k.code(),
+                RegName::Shown(_) => u8::MAX,
+            });
+            codec::put_bytes(out, if let RegName::Shown(n) = name { n.as_bytes() } else { b"" });
         }
         Datum::Record(r) => {
             out.push(T_RECORD);
@@ -227,9 +231,16 @@ fn decode(r: &mut Reader, descs: &[RowDesc]) -> Option<Datum> {
     Some(match r.peek()? {
         T_REG => {
             r.u8()?;
-            let (oid, named) = (r.u32()?, r.u8()? != 0);
+            let (oid, named) = (r.u32()?, r.u8()?);
             let name = std::str::from_utf8(r.bytes()?).ok()?;
-            Datum::Reg(oid, named.then(|| name.into()))
+            Datum::Reg(
+                oid,
+                match named {
+                    0 => RegName::Unknown,
+                    u8::MAX => RegName::Shown(name.into()),
+                    k => RegName::Of(RegKind::of_code(k)?),
+                },
+            )
         }
         T_RECORD => {
             r.u8()?;
@@ -721,14 +732,14 @@ mod tests {
     #[test]
     fn values_come_back() {
         let desc: RowDesc = Arc::new(vec![("f1".into(), crate::types::DataType::Int4)]);
-        let record = RecordVal::datum(vec![Datum::Reg(1259, Some("pg_class".into()))], desc);
+        let record = RecordVal::datum(vec![Datum::Reg(1259, RegName::Shown("pg_class".into()))], desc);
         let array = Datum::Array(Arc::new(ArrayVal { lower: 1, elem_oid: 2249, vector: false, items: vec![record.clone(), Datum::Null] }));
         let bound = |v: Datum| Bound { val: Some(v), inc: true };
-        let ends = || (bound(Datum::Reg(7, Some("a".into()))), Bound { val: None, inc: false });
+        let ends = || (bound(Datum::Reg(7, RegName::Shown("a".into()))), Bound { val: None, inc: false });
         let range = crate::adt::rangetypes::range(20000, Some(ends()));
         let plain = crate::adt::rangetypes::range(3904, None);
         let multirange = Datum::Multirange(Arc::new(MultirangeVal { oid: 20001, ranges: vec![ends(), (bound(record.clone()), bound(record.clone()))] }));
-        let row = vec![range, plain, multirange, Datum::Reg(7, None), record, array, Datum::Float8(-0.0), Datum::Bytea(Arc::new(vec![0; 200000]))];
+        let row = vec![range, plain, multirange, Datum::Reg(7, RegName::Of(RegKind::Type)), record, array, Datum::Float8(-0.0), Datum::Bytea(Arc::new(vec![0; 200000]))];
         let mut s = Store::new(100.0);
         for _ in 0..3 {
             s.push(row.clone()).unwrap();

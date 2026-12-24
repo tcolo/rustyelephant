@@ -97,8 +97,10 @@ impl Database {
         if let Some((v, cat, procs)) = shared {
             if version == Some(v) {
                 names::enter(&cat, info);
+                crate::syscat::enter(&cat);
                 crate::pgtype::enter(cat.types.clone());
                 crate::pgcat::set_user_procs(procs);
+                crate::pgcat::set_user_opers(cat.operators.clone());
                 return Ok(cat);
             }
         }
@@ -106,6 +108,7 @@ impl Database {
         cat.twins = Arc::new(names::find_twins(&cat));
         names::enter(&cat, info);
         let cat = Arc::new(cat);
+        crate::syscat::enter(&cat);
         if let Some(v) = version {
             *self.shared_catalog.lock().unwrap_or_else(|e| e.into_inner()) = Some((v, cat.clone(), procs));
         }
@@ -212,6 +215,17 @@ impl Database {
         }
         let procs = Arc::new(crate::functions::visible_procs(&cat));
         crate::pgcat::set_user_procs(procs.clone());
+        let opers = rows.iter().filter_map(|(_, r)| of_kind(r, &["operator"])).filter_map(|(_, oid, text)| {
+            let o = crate::operatorcmds::load(oid, &text);
+            if o.is_none() {
+                eprintln!("catalog: the definition of an operator (oid {oid}) cannot be read; stored as: {text}");
+            }
+            o
+        });
+        let mut opers: Vec<_> = opers.collect();
+        opers.sort_by_key(|o| o.row.oid);
+        cat.operators = Arc::new(opers);
+        crate::pgcat::set_user_opers(cat.operators.clone());
         let schemas: Vec<(String, u32, String)> = rows
             .iter()
             .filter_map(|(_, r)| match r.as_slice() {
@@ -231,7 +245,7 @@ impl Database {
                 _ => "table".to_string(),
             };
             let oid = *oid as u32;
-            if kind == "function" || kind == "type" || crate::roles::is_ours(&kind) {
+            if matches!(kind.as_str(), "function" | "type" | "operator") || crate::roles::is_ours(&kind) {
                 continue;
             }
             if kind == "view" {
@@ -912,6 +926,11 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             Statement::CreateType { name, def } => crate::typecmds::create(db, txn, cat, info, name, def),
             Statement::AlterType { domain, name, action } => crate::typecmds::alter(db, txn, cat, info, *domain, name, action, ri),
             Statement::DropType { domain, names, if_exists, cascade } => crate::typecmds::drop(db, txn, cat, info, *domain, names, *if_exists, *cascade, ri),
+            Statement::CreateAggregate(c) => crate::aggregatecmds::create(storage, txn, cat, info, c),
+            Statement::CreateOperator { name, defs } => crate::operatorcmds::create(storage, txn, cat, info, name, defs),
+            Statement::AlterOperator { op, action } => crate::operatorcmds::alter(storage, txn, cat, info, op, action),
+            Statement::DropOperator { list, if_exists, cascade } => crate::operatorcmds::drop(db, txn, cat, info, list, *if_exists, *cascade, ri),
+            Statement::Comment { on: crate::ast::CommentOn::Operator(o), text } => crate::operatorcmds::comment(storage, txn, cat, info, o, text.clone().filter(|t| !t.is_empty())),
             Statement::Comment { on: crate::ast::CommentOn::Type(t), text } => crate::typecmds::comment(storage, txn, cat, t, None, false, text.clone().filter(|t| !t.is_empty())),
             Statement::Comment { on: crate::ast::CommentOn::Domain(t), text } => crate::typecmds::comment(storage, txn, cat, t, None, true, text.clone().filter(|t| !t.is_empty())),
             Statement::Comment { on: crate::ast::CommentOn::DomainConstraint(n, t), text } => crate::typecmds::comment(storage, txn, cat, t, Some(n), true, text.clone().filter(|t| !t.is_empty())),
@@ -990,7 +1009,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             }
             Statement::CreateFunction(c) => crate::functions::create(storage, txn, cat, info, c),
             Statement::AlterFunction { kind, name, action } => crate::functions::alter(storage, txn, cat, info, *kind, name, action),
-            Statement::DropFunction { kind, names, if_exists, cascade } => crate::functions::drop(storage, txn, cat, info, *kind, names, *if_exists, *cascade),
+            Statement::DropFunction { kind, names, if_exists, cascade } => crate::functions::drop(db, txn, cat, info, *kind, names, *if_exists, *cascade, ri),
             Statement::CreateTrigger(s) => crate::trigger::create(storage, txn, cat, info, s),
             Statement::DropTrigger { name, table, if_exists } => crate::trigger::drop(storage, txn, cat, name, table, *if_exists),
             Statement::RenameTrigger { name, table, to } => crate::trigger::rename(storage, txn, cat, name, table, to),
@@ -1260,6 +1279,10 @@ pub(crate) fn defines(stmt: &Statement) -> bool {
             | Statement::CreateType { .. }
             | Statement::AlterType { .. }
             | Statement::DropType { .. }
+            | Statement::CreateAggregate(_)
+            | Statement::CreateOperator { .. }
+            | Statement::AlterOperator { .. }
+            | Statement::DropOperator { .. }
             | Statement::AlterTable(_)
             | Statement::AlterIndexRename { .. }
             | Statement::AttachIndex { .. }
@@ -1446,6 +1469,10 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
         Statement::CreateType { .. } => "CREATE TYPE",
         Statement::AlterType { domain, .. } => if *domain { "ALTER DOMAIN" } else { "ALTER TYPE" },
         Statement::DropType { domain, .. } => if *domain { "DROP DOMAIN" } else { "DROP TYPE" },
+        Statement::CreateAggregate(_) => "CREATE AGGREGATE",
+        Statement::CreateOperator { .. } => "CREATE OPERATOR",
+        Statement::AlterOperator { .. } => "ALTER OPERATOR",
+        Statement::DropOperator { .. } => "DROP OPERATOR",
         Statement::Comment { .. } => "COMMENT",
         Statement::CreateView(_) => "CREATE VIEW",
         Statement::DropView { .. } => "DROP VIEW",
@@ -1463,11 +1490,13 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
             crate::ast::RoutineKind::Function => "ALTER FUNCTION",
             crate::ast::RoutineKind::Procedure => "ALTER PROCEDURE",
             crate::ast::RoutineKind::Routine => "ALTER ROUTINE",
+            crate::ast::RoutineKind::Aggregate => "ALTER AGGREGATE",
         },
         Statement::DropFunction { kind, .. } => match kind {
             crate::ast::RoutineKind::Function => "DROP FUNCTION",
             crate::ast::RoutineKind::Procedure => "DROP PROCEDURE",
             crate::ast::RoutineKind::Routine => "DROP ROUTINE",
+            crate::ast::RoutineKind::Aggregate => "DROP AGGREGATE",
         },
         _ => return None,
     })
@@ -2306,6 +2335,7 @@ impl Session {
             // SendRowDescriptionMessage(): a domain is its base type
             cols.iter_mut().filter(|c| matches!(c.ty, DataType::Domain(_))).for_each(|c| c.ty = crate::pgtype::base_type(&c.ty));
         }
+        crate::syscat::leave();
         let set = std::mem::take(&mut *self.info.set_config.lock().unwrap_or_else(|e| e.into_inner()));
         if r.is_ok() {
             let outside = self.txn.is_none();
@@ -7122,6 +7152,7 @@ fn comment_on(storage: &Storage, txn: &Txn, cat: &Catalog, on: &crate::ast::Comm
             crate::sequence::set_comment(storage, txn, cat, s, text)?;
             return Ok(ExecResult::command("COMMENT"));
         }
+        O::Operator(_) => return pg_err!(code::INTERNAL_ERROR, "not a comment of a table"),
         O::Schema(s) => {
             return crate::schema::comment(storage, txn, cat, s, text.as_deref());
         }

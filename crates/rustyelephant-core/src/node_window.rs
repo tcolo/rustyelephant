@@ -109,7 +109,7 @@ pub fn exec_window_agg(rows: Vec<Row>, windows: &[WindowClause], funcs: &[WinFun
             let (so, eo) = offsets.as_ref().unwrap();
             let p = Partition::new(&part, &okeys, w);
             for (j, &f) in wfuncs.iter().enumerate() {
-                let vals = compute(&funcs[f], &p, w, so.as_ref(), eo.as_ref(), &args[j], &filters[j])?;
+                let vals = compute(&funcs[f], &p, w, so.as_ref(), eo.as_ref(), &args[j], &filters[j], ctx)?;
                 for (pos, v) in vals.into_iter().enumerate() {
                     results[part[pos]][f] = v;
                 }
@@ -341,7 +341,7 @@ fn no_null_treatment(f: &WinFunc, name: &str) -> PgResult<()> {
     Ok(())
 }
 
-fn compute(f: &WinFunc, p: &Partition, w: &WindowClause, so: Option<&Datum>, eo: Option<&Datum>, args: &[Vec<Datum>], filter: &[bool]) -> PgResult<Vec<Datum>> {
+fn compute(f: &WinFunc, p: &Partition, w: &WindowClause, so: Option<&Datum>, eo: Option<&Datum>, args: &[Vec<Datum>], filter: &[bool], ctx: &ExecCtx) -> PgResult<Vec<Datum>> {
     let n = p.len();
     let arg = |pos: usize, k: usize| -> &Datum { &args[p.rows[pos]][k] };
     let ignore = f.ignore_nulls == Some(true);
@@ -500,6 +500,33 @@ fn compute(f: &WinFunc, p: &Partition, w: &WindowClause, so: Option<&Datum>, eo:
             let fr = frames(p, w, so, eo)?;
             // eval_windowaggregates(): restart the aggregate unless the frame
             // only grew at its end
+            // initialize_peragg(): with an inverse transition function if the
+            // start of the frame can move
+            let moving = spec.def.calls.as_ref().and_then(|c| c.moving.as_ref()).filter(|_| !matches!(w.frame.start, FrameBoundSpec::UnboundedPreceding) && w.frame.exclude == FrameExclude::NoOthers);
+            if let Some((def, inverse)) = moving {
+                let (mut state, mut count, mut base, mut upto) = (na::initialize(def), 0, 0, 0);
+                for i in 0..n {
+                    crate::interrupt::check_for_interrupts()?;
+                    let (h, t) = fr.bounds[i];
+                    let t = t.max(h);
+                    let mut restart = i == 0 || upto <= h;
+                    while !restart && base < h {
+                        restart = filter[p.rows[base]] && !na::retreat(def, inverse, &mut state, &mut count, arg_row(args, p, base), ctx)?;
+                        base += 1;
+                    }
+                    if restart {
+                        (state, count, base, upto) = (na::initialize(def), 0, h, h);
+                    }
+                    while upto < t {
+                        if filter[p.rows[upto]] {
+                            na::advance_moving(def, &mut state, &mut count, arg_row(args, p, upto), &spec.arg_type, ctx)?;
+                        }
+                        upto += 1;
+                    }
+                    out.push(na::finalize(def, &state, &spec.arg_type, ctx)?);
+                }
+                return Ok(out);
+            }
             let mut state = na::initialize(&spec.def);
             let mut cur: Option<(usize, usize)> = None;
             let mut last: Option<Datum> = None;
@@ -517,7 +544,7 @@ fn compute(f: &WinFunc, p: &Partition, w: &WindowClause, so: Option<&Datum>, eo:
                                 }
                             for j in ct..t {
                                 if filter[p.rows[j]] {
-                                    na::advance(&spec.def, &mut state, arg_row(args, p, j), &spec.arg_type)?;
+                                    na::advance(&spec.def, &mut state, arg_row(args, p, j), &spec.arg_type, ctx)?;
                                 }
                             }
                         }
@@ -525,23 +552,23 @@ fn compute(f: &WinFunc, p: &Partition, w: &WindowClause, so: Option<&Datum>, eo:
                             state = na::initialize(&spec.def);
                             for j in h..t {
                                 if filter[p.rows[j]] {
-                                    na::advance(&spec.def, &mut state, arg_row(args, p, j), &spec.arg_type)?;
+                                    na::advance(&spec.def, &mut state, arg_row(args, p, j), &spec.arg_type, ctx)?;
                                 }
                             }
                         }
                     }
                     cur = Some((h, t));
-                    let v = na::finalize(&spec.def, &state, &spec.arg_type)?;
+                    let v = na::finalize(&spec.def, &state, &spec.arg_type, ctx)?;
                     last = Some(v.clone());
                     out.push(v);
                 } else {
                     let mut st = na::initialize(&spec.def);
                     for j in frame_rows(p, w, &fr, i) {
                         if filter[p.rows[j]] {
-                            na::advance(&spec.def, &mut st, arg_row(args, p, j), &spec.arg_type)?;
+                            na::advance(&spec.def, &mut st, arg_row(args, p, j), &spec.arg_type, ctx)?;
                         }
                     }
-                    out.push(na::finalize(&spec.def, &st, &spec.arg_type)?);
+                    out.push(na::finalize(&spec.def, &st, &spec.arg_type, ctx)?);
                 }
             }
         }

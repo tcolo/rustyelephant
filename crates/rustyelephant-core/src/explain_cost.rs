@@ -882,7 +882,7 @@ impl<'a> Coster<'a> {
         let mut states: Vec<(u32, &Vec<Node>, bool, &Option<Box<Node>>)> = Vec::new();
         for a in &aggs {
             let Node::Aggref { aggfnoid, args, distinct, filter, .. } = a else { continue };
-            let Some(row) = pgcat::data::AGGREGATES.iter().find(|r| r.func == *aggfnoid) else { continue };
+            let Some(row) = pgcat::aggregate(*aggfnoid) else { continue };
             if row.finalfn != 0 {
                 fin = fin + self.ops(crate::selfuncs::function_cost(row.finalfn));
             }

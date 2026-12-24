@@ -81,6 +81,8 @@ const T_JSONPATH: u8 = 23;
 const T_OID: u8 = 14;
 /// reg* value: stored as its oid, like PostgreSQL
 const T_REG: u8 = 15;
+/// with its kind
+const T_REG_OF: u8 = 26;
 const T_ARRAY: u8 = 16;
 const T_BIT: u8 = 17;
 const T_BYTEA: u8 = 18;
@@ -170,6 +172,11 @@ pub fn encode_datum(out: &mut Vec<u8>, d: &Datum) {
             out.extend_from_slice(&v.days.to_le_bytes());
             out.extend_from_slice(&v.micros.to_le_bytes());
         }
+        Datum::Reg(o, crate::types::RegName::Of(k)) => {
+            out.push(T_REG_OF);
+            out.extend_from_slice(&o.to_le_bytes());
+            out.push(k.code());
+        }
         Datum::Oid(o) | Datum::Reg(o, _) => {
             out.push(if matches!(d, Datum::Oid(_)) { T_OID } else { T_REG });
             out.extend_from_slice(&o.to_le_bytes());
@@ -251,7 +258,11 @@ pub fn decode_datum(r: &mut Reader) -> Option<Datum> {
             micros: i64::from_le_bytes(r.take(8)?.try_into().ok()?),
         }),
         T_OID => Datum::Oid(u32::from_le_bytes(r.take(4)?.try_into().ok()?)),
-        T_REG => Datum::Reg(u32::from_le_bytes(r.take(4)?.try_into().ok()?), None),
+        T_REG => Datum::Reg(u32::from_le_bytes(r.take(4)?.try_into().ok()?), crate::types::RegName::Unknown),
+        T_REG_OF => {
+            let oid = u32::from_le_bytes(r.take(4)?.try_into().ok()?);
+            Datum::Reg(oid, crate::types::RegName::Of(crate::types::RegKind::of_code(r.take(1)?[0])?))
+        }
         T_ARRAY => {
             let lower = i32::from_le_bytes(r.take(4)?.try_into().ok()?);
             let elem_oid = u32::from_le_bytes(r.take(4)?.try_into().ok()?);
@@ -333,6 +344,7 @@ pub fn encoded_len(row: &[Datum]) -> usize {
             Datum::Time(_) | Datum::Timestamp(_) | Datum::TimestampTz(_) => 9,
             Datum::TimeTz(..) => 13,
             Datum::Interval(_) => 17,
+            Datum::Reg(_, crate::types::RegName::Of(_)) => 6,
             Datum::Oid(_) | Datum::Reg(..) => 5,
             Datum::Array(_) | Datum::Range(_) | Datum::Multirange(_) => {
                 let mut v = Vec::new();

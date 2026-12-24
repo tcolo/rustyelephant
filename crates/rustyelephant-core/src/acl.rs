@@ -107,6 +107,7 @@ const PREDEFINED: [(u32, &str); 16] = [
 pub const CLASS_REL: u32 = 1259;
 pub const CLASS_PROC: u32 = 1255;
 pub const CLASS_TYPE: u32 = 1247;
+pub const CLASS_OPERATOR: u32 = 2617;
 pub const CLASS_SCHEMA: u32 = 2615;
 pub const CLASS_DATABASE: u32 = 1262;
 pub const CLASS_LANGUAGE: u32 = 2612;
@@ -131,6 +132,8 @@ pub enum Kind {
     Domain,
     LargeObject,
     ForeignServer,
+    Operator,
+    Aggregate,
     ForeignDataWrapper,
     Parameter,
     /// constraints, triggers: "relation"
@@ -156,6 +159,8 @@ impl Kind {
             Kind::Domain => "domain",
             Kind::LargeObject => "large object",
             Kind::ForeignServer => "foreign server",
+            Kind::Operator => "operator",
+            Kind::Aggregate => "aggregate",
             Kind::ForeignDataWrapper => "foreign-data wrapper",
             Kind::Parameter => "parameter",
             Kind::Relation => "relation",
@@ -173,6 +178,8 @@ impl Kind {
             Kind::Tablespace => CREATE,
             Kind::LargeObject => SELECT | UPDATE,
             Kind::Parameter => SET | ALTER_SYSTEM,
+            Kind::Operator => 0,
+            Kind::Aggregate => EXECUTE,
             Kind::Language | Kind::Type | Kind::Domain | Kind::ForeignServer | Kind::ForeignDataWrapper => USAGE,
         }
     }
@@ -1018,7 +1025,7 @@ pub fn check_function(cat: &Catalog, info: &SessionInfo, f: &crate::functions::F
     if cat.sec.allows(Kind::Function, CLASS_PROC, f.oid, info.me.role, EXECUTE) {
         return Ok(());
     }
-    Err(denied(if f.procedure { Kind::Procedure } else { Kind::Function }, names::bare(&f.name)))
+    Err(denied(if f.agg.is_some() { Kind::Aggregate } else if f.procedure { Kind::Procedure } else { Kind::Function }, names::bare(&f.name)))
 }
 
 /// The kind and oid of a relation (get_relkind_objtype())

@@ -79,6 +79,10 @@ pub enum Statement {
     DropView { names: Vec<String>, if_exists: bool, cascade: bool },
     /// DROP SEQUENCE [IF EXISTS] names [CASCADE | RESTRICT]
     DropSequence { names: Vec<String>, if_exists: bool, cascade: bool },
+    CreateAggregate(Box<CreateAggregateStmt>),
+    CreateOperator { name: String, defs: Vec<DefElem> },
+    AlterOperator { op: OperatorRef, action: AlterOperatorAction },
+    DropOperator { list: Vec<OperatorRef>, if_exists: bool, cascade: bool },
     /// CREATE TYPE and CREATE DOMAIN
     CreateType { name: String, def: TypeDef },
     AlterType { domain: bool, name: TypeName, action: AlterTypeAction },
@@ -909,6 +913,7 @@ pub enum CommentOn {
     Constraint(String, String),
     Schema(String),
     Function(RoutineKind, FunctionRef),
+    Operator(OperatorRef),
     /// TRIGGER name ON table
     Trigger(String, String),
     /// POLICY name ON table
@@ -1256,6 +1261,8 @@ pub enum FnOption {
     Parallel(String),
     Cost(f64),
     Rows(f64),
+    /// rustyelephant extension, in stored definitions: pg_aggregate's row
+    Aggregate(String),
     Support,
     /// SET name TO value; None: FROM CURRENT
     Set(String, Option<String>),
@@ -1269,6 +1276,7 @@ impl FnOption {
         match self {
             FnOption::Language(_) => "language",
             FnOption::As(..) => "as",
+            FnOption::Aggregate(_) => "aggregate",
             FnOption::Window => "window",
             FnOption::Volatility(_) => "volatility",
             FnOption::Strict(_) => "strict",
@@ -1288,6 +1296,7 @@ pub enum RoutineKind {
     Function,
     Procedure,
     Routine,
+    Aggregate,
 }
 
 impl RoutineKind {
@@ -1296,8 +1305,53 @@ impl RoutineKind {
             RoutineKind::Function => "function",
             RoutineKind::Procedure => "procedure",
             RoutineKind::Routine => "routine",
+            RoutineKind::Aggregate => "aggregate",
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateAggregateStmt {
+    pub or_replace: bool,
+    pub name: String,
+    /// None in the old style, with BASETYPE
+    pub args: Option<Vec<FunctionParam>>,
+    /// the number of direct arguments; -1 without ORDER BY
+    pub direct: i32,
+    pub defs: Vec<DefElem>,
+}
+
+/// An element of a definition: name [= value]
+#[derive(Debug, Clone, PartialEq)]
+pub struct DefElem {
+    pub name: String,
+    pub arg: Option<DefArg>,
+}
+
+/// def_arg. A name can also be read as a type
+#[derive(Debug, Clone, PartialEq)]
+pub enum DefArg {
+    Type { names: Option<String>, ty: TypeName, setof: bool },
+    /// a reserved word, or NONE
+    Word(String),
+    Operator(String),
+    Number(String),
+    String(String),
+}
+
+/// operator_with_argtypes: None is NONE
+#[derive(Debug, Clone, PartialEq)]
+pub struct OperatorRef {
+    pub name: String,
+    pub left: Option<TypeName>,
+    pub right: Option<TypeName>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterOperatorAction {
+    Set(Vec<DefElem>),
+    Owner(RoleSpec),
+    Schema(String),
 }
 
 /// ObjectWithArgs: name[(argtypes)], with the mode of each argument
@@ -1399,6 +1453,14 @@ fn quote_str(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+/// An operator, or AND, OR and NOT
+pub fn operator_sql(op: &str) -> String {
+    match crate::names::explicit(op) {
+        Some(s) => format!("OPERATOR({}.{})", quote_id(s), crate::names::bare(op)),
+        None => op.to_uppercase(),
+    }
+}
+
 impl Expr {
     /// SQL text that parses back to the same expression (used to store
     /// definitions rewritten by ALTER TABLE). Fully parenthesized.
@@ -1414,8 +1476,8 @@ impl Expr {
             Expr::Literal(Literal::String(s), _) => quote_str(s),
             Expr::ColumnRef(parts, _) => parts.iter().map(|p| quote_id(p)).collect::<Vec<_>>().join("."),
             Expr::Param(n, _) => format!("${}", n + 1),
-            Expr::BinaryOp { op, left, right, .. } => format!("({} {} {})", left.to_sql(), op.to_uppercase(), right.to_sql()),
-            Expr::UnaryOp { op, expr, .. } => format!("({} {})", op.to_uppercase(), expr.to_sql()),
+            Expr::BinaryOp { op, left, right, .. } => format!("({} {} {})", left.to_sql(), operator_sql(op), right.to_sql()),
+            Expr::UnaryOp { op, expr, .. } => format!("({} {})", operator_sql(op), expr.to_sql()),
             Expr::IsNull { expr, negated, .. } => format!("({} IS {}NULL)", expr.to_sql(), if *negated { "NOT " } else { "" }),
             Expr::IsBool { expr, value, negated, .. } => format!(
                 "({} IS {}{})",
@@ -1554,7 +1616,7 @@ impl Expr {
             Expr::Subscript { expr, index } => format!("({})[{}]", expr.to_sql(), index.to_sql()),
             Expr::Assembled { .. } => "NULL".into(),
             Expr::Field { expr, name, .. } => format!("({}).{}", expr.to_sql(), if name == "*" { "*".into() } else { quote_id(name) }),
-            Expr::AnyAll { op, left, right, all, .. } => format!("({} {op} {} ({}))", left.to_sql(), if *all { "ALL" } else { "ANY" }, right.to_sql()),
+            Expr::AnyAll { op, left, right, all, .. } => format!("({} {} {} ({}))", left.to_sql(), operator_sql(op), if *all { "ALL" } else { "ANY" }, right.to_sql()),
             Expr::Row { items, .. } => format!("ROW({})", list(items)),
             Expr::Collate { expr, collation, .. } => format!("({} COLLATE {})", expr.to_sql(), quote_id(collation)),
             // subqueries are rejected in stored expressions

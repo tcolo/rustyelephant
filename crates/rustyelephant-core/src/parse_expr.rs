@@ -132,7 +132,7 @@ impl ParseState for DefaultState {
         // (the default was checked against the catalog when it was set)
         if *ty == DataType::Reg(crate::types::RegKind::Class) && !s.trim().bytes().all(|b| b.is_ascii_digit()) {
             let name = crate::syscat::rel_name(crate::names::settle(&crate::names::from_text(s)?), self.visible);
-            return Ok(Datum::Reg(0, Some(std::sync::Arc::from(name.as_str()))));
+            return Ok(Datum::Reg(0, crate::types::RegName::Shown(std::sync::Arc::from(name.as_str()))));
         }
         crate::types::datum_from_text(s, ty)
     }
@@ -870,10 +870,7 @@ impl Transformer<'_> {
                 if contains_agg(a) {
                     return Err(nested(a));
                 }
-                if matches!(a, Expr::Variadic(_)) {
-                    return pg_err!(code::FEATURE_NOT_SUPPORTED, "VARIADIC in aggregate calls is not implemented yet");
-                }
-                nodes.push(self.transform_expr(a)?);
+                nodes.push(self.transform_expr(if let Expr::Variadic(x) = a { x } else { a })?);
             }
             let mut order = Vec::new();
             for o in order_by {
@@ -905,7 +902,8 @@ impl Transformer<'_> {
         // func_get_detail(): the pg_aggregate entry decides the argument and
         // result types (count(*) is count())
         let oids: Vec<u32> = nodes.iter().map(expr_type).collect();
-        let m = match func_get_detail(name, &oids, false, true, true)? {
+        let func_variadic = matches!(args.last(), Some(Expr::Variadic(_)));
+        let m = match func_get_detail(name, &oids, false, !func_variadic, true)? {
             FuncDetail::Found(m) if m.proc.kind == 'a' => m,
             d @ (FuncDetail::NotFound { .. } | FuncDetail::Multiple) => return Err(func_lookup_error(name, &oids, &d)),
             d => return Err(func_lookup_error(name, &oids, &d)),
@@ -931,6 +929,17 @@ impl Transformer<'_> {
                 let taken = std::mem::replace(n, Node::Const { ty: UNKNOWNOID, typmod: -1, value: Datum::Null });
                 *n = self.coerce_type(taken, UNKNOWNOID, declared[i], -1, CoercionContext::Implicit, CoercionForm::ImplicitCast)?;
             }
+        }
+        // the variadic arguments become an array, except for VARIADIC "any"
+        if m.nvargs > 0 && m.vatype != pgcat::ANYOID && m.proc.oid >= pgcat::FIRST_NORMAL_OID {
+            let start = nodes.len() - m.nvargs;
+            let elem = declared.get(start).copied().filter(|d| !pgcat::parse_coerce::is_polymorphic_type(*d)).unwrap_or_else(|| expr_type(&nodes[start]));
+            let elements = nodes.drain(start..).collect::<Vec<_>>();
+            let actual: Vec<u32> = elements.iter().map(expr_type).collect();
+            let elements = self.make_fn_arguments(elements, &actual, &vec![elem; actual.len()], &[])?;
+            declared.truncate(start);
+            declared.push(pgcat::get_array_type(elem));
+            nodes.push(Node::ArrayExpr { array_ty: pgcat::get_array_type(elem), elem_ty: elem, elements, multidims: false });
         }
         Ok(Node::Aggref { aggfnoid: m.proc.oid, name: name.to_string(), args: nodes, order, distinct, filter, declared, ret })
     }
@@ -1324,8 +1333,9 @@ impl Transformer<'_> {
             }
             None => (pgcat::parse_oper::left_oper(&name, rt)?, vec![r], vec![rt]),
         };
+        // do we have a real operator, or only a shell?
         if op.code == 0 {
-            return pg_err!(code::UNDEFINED_FUNCTION, "operator is only a shell: {}", op.name);
+            return pg_err!(code::UNDEFINED_FUNCTION, "operator is only a shell: {}", pgcat::parse_oper::op_signature_string(&crate::names::dotted(opname), op.left, op.right));
         }
         let mut declared = if actual.len() == 2 { vec![op.left, op.right] } else { vec![op.right] };
         let ret = pgcat::parse_coerce::enforce_generic_type_consistency(&actual, &mut declared, op.result, false)?;

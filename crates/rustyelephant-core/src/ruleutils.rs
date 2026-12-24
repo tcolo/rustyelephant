@@ -142,7 +142,7 @@ fn simple_binary_op_name(n: &Node) -> Option<&'static str> {
     if args.len() != 2 {
         return None;
     }
-    let op = pgcat::data::OPERATORS.iter().find(|o| o.oid == *opno)?;
+    let op = pgcat::oper_row(*opno)?;
     if op.name.len() == 1 { Some(op.name) } else { None }
 }
 
@@ -246,12 +246,12 @@ fn strip_implicit_coercions(n: &Node) -> &Node {
 /// generate_operator_name(): unqualified when the name resolves back to
 /// the operator for these argument types
 fn generate_operator_name(opno: u32, arg1: u32, arg2: u32) -> String {
-    let Some(op) = pgcat::data::OPERATORS.iter().find(|o| o.oid == opno) else { return format!("OPERATOR({opno})") };
+    let Some(op) = pgcat::oper_row(opno) else { return format!("OPERATOR({opno})") };
     let found = match op.kind {
         'b' => pgcat::parse_oper::oper(op.name, arg1, arg2).ok(),
         _ => pgcat::parse_oper::left_oper(op.name, arg2).ok(),
     };
-    if found.is_some_and(|f| f.oid == opno) { op.name.to_string() } else { format!("OPERATOR(pg_catalog.{})", op.name) }
+    if found.is_some_and(|f| f.oid == opno) { op.name.to_string() } else { format!("OPERATOR({}.{})", quote_identifier(&pgcat::oper_schema(opno)), op.name) }
 }
 
 /// generate_function_name(): (name, use VARIADIC)
@@ -376,7 +376,7 @@ impl Ctx {
             }
             Node::Over { name, args, filter, window, .. } => {
                 self.buf.push_str(&format!("{}(", quote_identifier(name)));
-                if args.is_empty() && name == "count" {
+                if args.is_empty() && crate::analyze::is_aggregate(name) {
                     self.buf.push('*');
                 }
                 self.rule_list(args, true);
@@ -409,10 +409,15 @@ impl Ctx {
             }
             Node::Bound { .. } | Node::SubLink { .. } | Node::SubValue { .. } => self.buf.push_str("?"),
             // get_windowfunc_expr()
-            Node::WindowFunc { name, args, .. } => {
-                self.buf.push_str(name);
+            Node::WindowFunc { winfnoid, winagg, name, args, filter, .. } => {
+                if *winfnoid >= pgcat::FIRST_NORMAL_OID {
+                    let types: Vec<u32> = args.iter().map(expr_type).collect();
+                    self.buf.push_str(&generate_function_name(*winfnoid, &types, false).0);
+                } else {
+                    self.buf.push_str(name);
+                }
                 self.buf.push('(');
-                if args.is_empty() && name == "count" {
+                if args.is_empty() && *winagg {
                     self.buf.push('*');
                 }
                 for (i, a) in args.iter().enumerate() {
@@ -421,7 +426,13 @@ impl Ctx {
                     }
                     self.rule_expr(a, true);
                 }
-                self.buf.push_str(") OVER ");
+                self.buf.push(')');
+                if let Some(f) = filter {
+                    self.buf.push_str(" FILTER (WHERE ");
+                    self.rule_expr(f, false);
+                    self.buf.push(')');
+                }
+                self.buf.push_str(" OVER ");
                 let Node::WindowFunc { winref, .. } = node else { unreachable!() };
                 let w = self.windows.last().and_then(|ws| ws.get(*winref)).cloned();
                 match w {
@@ -436,13 +447,18 @@ impl Ctx {
                 self.rule_list(args, true);
                 self.buf.push(')');
             }
-            Node::Aggref { name, args, distinct, order, filter, .. } => {
-                self.buf.push_str(name);
+            Node::Aggref { aggfnoid, name, args, distinct, order, filter, .. } => {
+                if *aggfnoid >= pgcat::FIRST_NORMAL_OID {
+                    let types: Vec<u32> = args.iter().map(expr_type).collect();
+                    self.buf.push_str(&generate_function_name(*aggfnoid, &types, false).0);
+                } else {
+                    self.buf.push_str(name);
+                }
                 self.buf.push('(');
                 if *distinct {
                     self.buf.push_str("DISTINCT ");
                 }
-                if args.is_empty() && name == "count" {
+                if args.is_empty() {
                     self.buf.push('*');
                 }
                 for (i, a) in args.iter().enumerate() {

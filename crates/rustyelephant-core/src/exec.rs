@@ -1581,6 +1581,23 @@ fn exec_agg(p: &Plan, input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &
         /// arguments)
         pending: Vec<Vec<(Vec<Datum>, Vec<Datum>)>>,
     }
+    // find_compatible_agg(): aggregates that do the same with their input
+    // share the state
+    let owner: Vec<usize> = (0..aggs.len())
+        .map(|i| {
+            let a = &aggs[i];
+            let same = |b: &AggSpec| {
+                let (x, y) = (&a.def, &b.def);
+                let calls = match (&x.calls, &y.calls) {
+                    (None, None) => x.transfn == y.transfn && x.json == y.json,
+                    (Some(c), Some(d)) => c.trans == d.trans && !c.writes && !d.writes,
+                    _ => false,
+                };
+                calls && x.transfn_strict == y.transfn_strict && x.trans_type == y.trans_type && x.init == y.init && a.args == b.args && a.distinct == b.distinct && a.filter == b.filter && a.order == b.order && a.arg_type == b.arg_type
+            };
+            aggs[..i].iter().position(same).filter(|_| !a.args.iter().any(crate::optimizer::has_volatile)).unwrap_or(i)
+        })
+        .collect();
     // (each grouping set would need an order of its own)
     let (sort, presorted) = if sets.is_empty() { presorted_aggregates(keys, aggs) } else { (vec![], vec![false; aggs.len()]) };
     let keys = if sets.is_empty() { keys } else { &keys[..keys.len() - 1] };
@@ -1641,7 +1658,7 @@ fn exec_agg(p: &Plan, input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &
                     }
                     prev = Some(args.clone());
                 }
-                na::advance(&a.def, &mut g.states[i], &args, &a.arg_type)?;
+                na::advance(&a.def, &mut g.states[i], &args, &a.arg_type, ctx)?;
             }
         }
         let mut row = k.0;
@@ -1653,8 +1670,8 @@ fn exec_agg(p: &Plan, input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &
             all.push(Datum::Int4(n as i32));
             row = all;
         }
-        for (a, s) in aggs.iter().zip(&g.states) {
-            row.push(na::finalize(&a.def, s, &a.arg_type)?);
+        for (i, a) in aggs.iter().enumerate() {
+            row.push(na::finalize(&a.def, &g.states[owner[i]], &a.arg_type, ctx)?);
         }
         Ok(row)
     };
@@ -1676,6 +1693,10 @@ fn exec_agg(p: &Plan, input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &
     let inputs_of = |r: &Row| -> PgResult<Vec<Option<(Vec<Datum>, Vec<Datum>)>>> {
         let mut inputs: Vec<Option<(Vec<Datum>, Vec<Datum>)>> = Vec::with_capacity(aggs.len());
         for (i, a) in aggs.iter().enumerate() {
+            if owner[i] != i {
+                inputs.push(None);
+                continue;
+            }
             if let Some(f) = &a.filter
                 && !holds(f, r, ctx, outer)? {
                     inputs.push(None);
@@ -1710,7 +1731,7 @@ fn exec_agg(p: &Plan, input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &
                 }
                 g.last[i] = Some(args.clone());
             }
-            return na::advance(&a.def, &mut g.states[i], &args, &a.arg_type);
+            return na::advance(&a.def, &mut g.states[i], &args, &a.arg_type, ctx);
         }
         // sorted at the end, without the duplicates
         g.pending[i].push((sort_vals, args));
@@ -2001,23 +2022,8 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
         }
         BExpr::Cast { expr, from, to, explicit } => {
             let v = eval(expr, row, ctx, outer)?;
-            if let DataType::Reg(k) = to {
-                if v.is_null() {
-                    return Ok(v);
-                }
-                if from.is_string() || *from == DataType::Unknown {
-                    return crate::syscat::datum_in(ctx.catalog, ctx.session, &v.to_text().unwrap_or_default(), to);
-                }
-                let d = cast_datum(v, from, to, *explicit)?;
-                return Ok(crate::syscat::reg_fill(ctx.catalog, ctx.session, *k, d));
-            }
-            if let (DataType::Array(e), DataType::Array(o)) = (to, from)
-                && let DataType::Reg(k) = **e
-                && !matches!(**o, DataType::Reg(_))
-                && let Datum::Array(a) = cast_datum(v.clone(), from, to, *explicit)?
-            {
-                let items = a.items.iter().map(|d| crate::syscat::reg_fill(ctx.catalog, ctx.session, k, d.clone())).collect();
-                return Ok(Datum::Array(std::sync::Arc::new(crate::types::ArrayVal { items, ..(*a).clone() })));
+            if matches!(to, DataType::Reg(_)) && !v.is_null() && (from.is_string() || *from == DataType::Unknown) {
+                return crate::syscat::datum_in(ctx.catalog, ctx.session, &v.to_text().unwrap_or_default(), to);
             }
             cast_datum(v, from, to, *explicit)
         }
@@ -2067,6 +2073,22 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
                 };
                 if m != *all {
                     return Ok(Datum::Bool(m));
+                }
+            }
+            Ok(if saw_null { Datum::Null } else { Datum::Bool(*all) })
+        }
+        // ExecEvalScalarArrayOp()
+        BExpr::ArrayTest { left, right, test, all } => {
+            let l = eval(left, row, ctx, outer)?;
+            let Datum::Array(a) = eval(right, row, ctx, outer)? else { return Ok(Datum::Null) };
+            let mut pair = vec![l, Datum::Null];
+            let mut saw_null = false;
+            for d in &a.items {
+                pair[1] = d.clone();
+                match eval(test, &pair, ctx, outer)? {
+                    Datum::Bool(m) if m != *all => return Ok(Datum::Bool(m)),
+                    Datum::Bool(_) => {}
+                    _ => saw_null = true,
                 }
             }
             Ok(if saw_null { Datum::Null } else { Datum::Bool(*all) })

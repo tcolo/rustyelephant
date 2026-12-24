@@ -137,6 +137,9 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Option<Vec<Row>>
             for d in syscat::all_relations() {
                 add(CLASS_REL, d.oid);
             }
+            for p in crate::pgcat::data::PROCS {
+                add(CLASS_PROC, p.oid);
+            }
         }
         ("information_schema", "enabled_roles") => {
             for r in sec.roles.values().filter(|r| sec.has_privs_of(me, r.oid)) {
@@ -373,6 +376,10 @@ pub fn finish(def: &RelDef, cat: &Catalog, sess: &SessionInfo, out: &mut Vec<Row
             }
         }
         "pg_proc" => fill(out, CLASS_PROC, "proowner", "proacl"),
+        "pg_operator" => {
+            let (Some(i), Some(w)) = (at("oid"), at("oprowner")) else { return };
+            out.iter_mut().filter(|r| oid(r, i) >= crate::pgcat::FIRST_NORMAL_OID).for_each(|r| r[w] = o(sec.owner(CLASS_OPERATOR, oid(r, i))));
+        }
         "pg_namespace" => fill(out, CLASS_SCHEMA, "nspowner", "nspacl"),
         "pg_language" => fill(out, CLASS_LANGUAGE, "lanowner", "lanacl"),
         "pg_database" => fill(out, CLASS_DATABASE, "datdba", "datacl"),
