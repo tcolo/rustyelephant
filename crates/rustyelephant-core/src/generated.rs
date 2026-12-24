@@ -473,9 +473,9 @@ fn walk(p: Plan) -> (Plan, Map) {
             let (p, m) = walk(*input);
             (Plan::OneTimeFilter { input: Box::new(p), qual: on(&m, qual) }, m)
         }
-        Plan::Sort { input, keys: k } => {
+        Plan::Sort { input, keys: k, presorted } => {
             let (p, m) = walk(*input);
-            (Plan::Sort { input: Box::new(p), keys: keys(&m, k) }, m)
+            (Plan::Sort { input: Box::new(p), keys: keys(&m, k), presorted }, m)
         }
         Plan::LockRows { input, marks, alone } => {
             let (p, m) = walk(*input);

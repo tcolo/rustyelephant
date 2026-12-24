@@ -11,7 +11,7 @@
 
 use crate::catalog::{Catalog, Table};
 use crate::plan::*;
-use crate::planner::{self, Want};
+use crate::planner::{self, Sorted, Want};
 use crate::types::{DataType, Datum};
 
 #[derive(Debug, Clone)]
@@ -38,13 +38,22 @@ pub struct Enable {
     /// off: an index scan reads the table, too
     pub indexonlyscan: bool,
     pub hashagg: bool,
+    pub incsort: bool,
+    pub memoize: bool,
+    /// remove joins of a table with itself
+    pub selfjoin: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        let enable = Enable { seqscan: true, indexscan: true, bitmapscan: true, nestloop: true, hashjoin: true, mergejoin: true, material: true, sort: true, indexonlyscan: true, hashagg: true };
+        let enable = Enable { seqscan: true, indexscan: true, bitmapscan: true, nestloop: true, hashjoin: true, mergejoin: true, material: true, sort: true, indexonlyscan: true, hashagg: true, incsort: true, memoize: true, selfjoin: true };
         Settings { secured: false, exact: false, config: crate::costsize::Config::new(&|_| None), enable }
     }
+}
+
+/// The rows to change or to lock keep a relation of their own
+pub fn no_self_joins(s: &Settings) -> Settings {
+    Settings { enable: Enable { selfjoin: false, ..s.enable }, ..s.clone() }
 }
 
 pub fn optimize_query(q: Query, cat: &Catalog, s: &Settings) -> Query {
@@ -118,6 +127,10 @@ fn min_max(input: &Plan, aggs: &[AggSpec], cat: &Catalog, s: &Settings) -> Optio
     if !matches!(from, Plan::SeqScan { table, .. } if cat.scanned(table).is_some()) || aggs.is_empty() || crate::analyze::plan_refs_outer(input, 0) {
         return None;
     }
+    // (a disabled scan does not win over one that is not)
+    if !s.enable.indexscan && s.enable.seqscan {
+        return None;
+    }
     // (only plans that need no sort)
     let mut s = s.clone();
     s.enable.sort = false;
@@ -146,7 +159,7 @@ fn min_max(input: &Plan, aggs: &[AggSpec], cat: &Catalog, s: &Settings) -> Optio
             }
         }
         let rows = Plan::Project { input: Box::new(filter(own(input), vec![there])), exprs: vec![arg.clone()] };
-        let sorted = Plan::Sort { input: Box::new(rows), keys: vec![SortKey { expr: BExpr::Column(0), desc: max, nulls_first: max }] };
+        let sorted = Plan::Sort { input: Box::new(rows), keys: vec![SortKey { expr: BExpr::Column(0), desc: max, nulls_first: max }], presorted: 0 };
         let p = Plan::Limit { input: Box::new(sorted), limit: Some(BExpr::Const(Datum::Int8(1))), offset: None };
         let columns = vec![OutputColumn { name: "agg_target".into(), ty: a.result_type.clone(), table_oid: None, attnum: None }];
         let q = optimize_query(Query { plan: p, columns }, cat, &s);
@@ -196,11 +209,12 @@ fn rows_wanted(limit: &Option<BExpr>, offset: &Option<BExpr>, outer: f64) -> f64
     if outer > 0.0 && (outer < 1.0) == (own < 1.0) { own.min(outer) } else { own }
 }
 
-/// The best plan for `p`, and whether its rows are in the order wanted
-pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, bool) {
+/// The best plan for `p`, and how far its rows are in the order that is
+/// wanted
+pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, Sorted) {
     // (what is planned already stays as it is)
     if matches!(&p, Plan::IndexScan { .. } | Plan::IndexNestLoop { .. }) || matches!(&p, Plan::NestLoop { method, .. } if *method != Method::Auto) {
-        return (p, false);
+        return (p, Sorted::default());
     }
     let p = pull_up(move_quals(p));
     if let Some(done) = planner::plan(&p, cat, s, w) {
@@ -208,7 +222,11 @@ pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, b
     }
     let limit = |limit: f64| Want { limit, ..Want::default() };
     let p = match p {
-        Plan::SubqueryScan { query, rel } => Plan::SubqueryScan { query: Box::new(query_for(*query, cat, s, w.limit)), rel },
+        Plan::SubqueryScan { query, rel } => {
+            let order = order_of(&query.plan);
+            let keys = w.order.iter().zip(&order).take_while(|(a, b)| a == b).count();
+            return (Plan::SubqueryScan { query: Box::new(query_for(*query, cat, s, w.limit)), rel }, Sorted { keys, same: vec![] });
+        }
         Plan::Lateral { join, left, right, qual, base, left_width, right_width } => Plan::Lateral {
             join,
             left: bx(*left, cat, s),
@@ -265,7 +283,7 @@ pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, b
             let below = Want { order, limit: if sets && w.limit >= 1.0 { 0.0 } else { w.limit }, columns: read(&exprs) };
             let (input, sorted) = optimize_with(*input, cat, s, &below);
             let (input, exprs) = over(input, exprs);
-            return (Plan::Project { input: Box::new(input), exprs: exprs.into_iter().map(|e| expr(e, cat, s)).collect() }, sorted && known);
+            return (Plan::Project { input: Box::new(input), exprs: exprs.into_iter().map(|e| expr(e, cat, s)).collect() }, if known { sorted } else { Sorted::default() });
         }
         Plan::WindowAgg { input, mut windows, funcs } => {
             // optimize_window_clauses(): the ranking functions do not look
@@ -285,13 +303,15 @@ pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, b
         }
         Plan::Unique { input, width } => Plan::Unique { input: bx(*input, cat, s), width },
         Plan::DistinctOn { input, keys } => Plan::DistinctOn { input: bx(*input, cat, s), keys },
-        Plan::Sort { input, keys } => {
-            let sorted = keys.starts_with(&w.order);
-            let (input, is) = optimize_with(*input, cat, s, &Want { order: keys.clone(), limit: w.limit, columns: w.columns.clone() });
-            if is {
+        Plan::Sort { input, keys, .. } => {
+            let sorted = Sorted { keys: keys.iter().zip(&w.order).take_while(|(a, b)| a == b).count(), same: vec![] };
+            let (input, there) = optimize_with(*input, cat, s, &Want { order: keys.clone(), limit: w.limit, columns: w.columns.clone() });
+            if there.keys == keys.len() {
                 return (input, sorted);
             }
-            return (Plan::Sort { input: Box::new(input), keys: keys.into_iter().map(|k| SortKey { expr: expr(k.expr, cat, s), ..k }).collect() }, sorted);
+            let presorted = (0..there.keys).filter(|k| !there.same.contains(k)).count();
+            let keys = keys.into_iter().enumerate().filter(|(i, _)| !there.same.contains(i)).map(|k| k.1);
+            return (Plan::Sort { input: Box::new(input), keys: keys.map(|k| SortKey { expr: expr(k.expr, cat, s), ..k }).collect(), presorted }, sorted);
         }
         Plan::Limit { input, limit, offset } => {
             let (input, sorted) = optimize_with(*input, cat, s, &Want { limit: rows_wanted(&limit, &offset, w.limit), ..w.clone() });
@@ -309,6 +329,7 @@ pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, b
             return (Plan::Trim { input: Box::new(input), width }, sorted);
         }
         Plan::LockRows { input, marks, alone } => {
+            let s = &no_self_joins(s);
             let (input, sorted) = optimize_with(*input, cat, s, &Want { columns: None, ..w.clone() });
             return (Plan::LockRows { input: Box::new(input), marks, alone }, sorted);
         }
@@ -326,18 +347,31 @@ pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, b
         }
         other => other,
     };
-    (p, false)
+    (p, Sorted::default())
+}
+
+/// The order of a plan's rows, as the query says it
+pub(crate) fn order_of(p: &Plan) -> Vec<SortKey> {
+    match p {
+        Plan::Sort { keys, .. } => keys.clone(),
+        Plan::Limit { input, .. } | Plan::LockRows { input, .. } | Plan::OneTimeFilter { input, .. } => order_of(input),
+        Plan::Trim { input, width } => order_of(input).into_iter().take_while(|k| crate::rewrite::row_columns(&k.expr).iter().all(|c| c < width)).collect(),
+        Plan::Filter { input, .. } if matches!(**input, Plan::SubqueryScan { .. }) => order_of(input),
+        // (the scan of a subquery gives its rows as they come)
+        Plan::SubqueryScan { query, .. } => order_of(&query.plan),
+        _ => vec![],
+    }
 }
 
 /// Conditions on the rows of what is no table and no join
-fn optimize_filter(input: Plan, qual: BExpr, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, bool) {
+fn optimize_filter(input: Plan, qual: BExpr, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, Sorted) {
     // conditions on the left side of a lateral join go there
     if let Plan::Lateral { join, left, right, qual: on, base, left_width, right_width } = input {
         let (down, stay): (Vec<BExpr>, Vec<BExpr>) = conjuncts(&qual).into_iter().cloned().partition(|c| !has_volatile(c) && c.columns_used().is_some_and(|v| !v.is_empty() && v.iter().all(|&i| i < left_width)));
         let input = Plan::Lateral { join, left: Box::new(filter(*left, down)), right, qual: on, base, left_width, right_width };
         return match and_all(stay) {
             Some(q) => filter_over(optimize(input, cat, s), q, cat, s, &None),
-            None => (optimize(input, cat, s), false),
+            None => (optimize(input, cat, s), Sorted::default()),
         };
     }
     // (an Append gives them to its parts first)
@@ -349,7 +383,7 @@ fn optimize_filter(input: Plan, qual: BExpr, cat: &Catalog, s: &Settings, w: &Wa
     (p, sorted)
 }
 
-fn filter_over(input: Plan, qual: BExpr, cat: &Catalog, s: &Settings, columns: &Columns) -> (Plan, bool) {
+fn filter_over(input: Plan, qual: BExpr, cat: &Catalog, s: &Settings, columns: &Columns) -> (Plan, Sorted) {
     let input = Box::new(input);
     let qual = expr(simplify_qual(qual), cat, s);
     let qual = null_tests(qual, &input, cat);
@@ -361,7 +395,7 @@ fn filter_over(input: Plan, qual: BExpr, cat: &Catalog, s: &Settings, columns: &
     let once = |c: &BExpr| !matches!(c, BExpr::Const(_)) && !crate::analyze::reads_row(c) && !has_volatile(c);
     // a condition that is never true: no rows, whatever the others say
     if conjuncts(&qual).iter().any(|c| matches!(c.bare(), BExpr::Const(Datum::Null | Datum::Bool(false)))) {
-        return (Plan::OneTimeFilter { input: Box::new(whole(input)), qual: BExpr::Const(Datum::Bool(false)) }, false);
+        return (Plan::OneTimeFilter { input: Box::new(whole(input)), qual: BExpr::Const(Datum::Bool(false)) }, Sorted::default());
     }
     let (gate, rest): (Vec<&BExpr>, Vec<&BExpr>) = conjuncts(&qual).into_iter().filter(|c| **c != BExpr::Const(Datum::Bool(true))).partition(|c| once(c));
     let all = |v: Vec<&BExpr>| and_all(v.into_iter().cloned().collect());
@@ -379,7 +413,7 @@ fn filter_over(input: Plan, qual: BExpr, cat: &Catalog, s: &Settings, columns: &
         Some(g) => Plan::OneTimeFilter { input: Box::new(p), qual: g },
         None => p,
     };
-    (p, false)
+    (p, Sorted::default())
 }
 
 /// Conditions on the rows of an Append: they go to its parts, and leave
@@ -821,9 +855,9 @@ fn push_into(p: Plan, quals: Vec<BExpr>) -> (Plan, Vec<BExpr>) {
         return (p, quals);
     }
     match p {
-        Plan::Sort { input, keys } => {
+        Plan::Sort { input, keys, presorted } => {
             let (input, left) = push_into(*input, quals);
-            (Plan::Sort { input: Box::new(input), keys }, left)
+            (Plan::Sort { input: Box::new(input), keys, presorted }, left)
         }
         Plan::Trim { input, width } => {
             let (input, left) = push_into(*input, quals);
@@ -1257,20 +1291,24 @@ pub fn or_list(c: &BExpr) -> Option<BExpr> {
     Some(BExpr::InList { expr: Box::new(key?.clone()), list, negated: false })
 }
 
+/// The operator with its operands exchanged
+pub(crate) fn flipped(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Le => CmpOp::Ge,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Ge => CmpOp::Le,
+        o => o,
+    }
+}
+
 /// match_clause_to_indexcol(): "key op constant" as (op, constant, is the
 /// key on the left), with the operator flipped if it is on the right
 pub fn key_condition<'a>(c: &'a BExpr, key: &BExpr) -> Option<(CmpOp, &'a BExpr, bool)> {
     match c {
         BExpr::Cmp { op, left, right } if is_key(left, key) && is_steady(right) => Some((*op, right, true)),
         BExpr::Cmp { op, left, right } if is_key(right, key) && is_steady(left) => {
-            let flipped = match op {
-                CmpOp::Lt => CmpOp::Gt,
-                CmpOp::Le => CmpOp::Ge,
-                CmpOp::Gt => CmpOp::Lt,
-                CmpOp::Ge => CmpOp::Le,
-                o => *o,
-            };
-            Some((flipped, left, false))
+            Some((flipped(*op), left, false))
         }
         // match_boolean_index_clause()
         c if is_key(c, key) => Some((CmpOp::Eq, &TRUE, true)),

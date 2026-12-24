@@ -1272,7 +1272,7 @@ impl<'a> Binder<'a> {
             plan = Plan::Unique { input: Box::new(plan), width: ntargets };
         }
         if !sort_keys.is_empty() {
-            plan = Plan::Sort { input: Box::new(plan), keys: sort_keys };
+            plan = Plan::Sort { input: Box::new(plan), keys: sort_keys, presorted: 0 };
         }
         if !distinct_on.is_empty() {
             plan = Plan::DistinctOn { input: Box::new(plan), keys: distinct_on.iter().map(|(i, _)| *i).collect() };
@@ -1638,7 +1638,7 @@ impl<'a> Binder<'a> {
                 keys.push(SortKey { expr: e, desc: o.desc, nulls_first: o.nulls_first.unwrap_or(o.desc) });
             }
             self.scopes.pop();
-            plan = Plan::Sort { input: Box::new(plan), keys };
+            plan = Plan::Sort { input: Box::new(plan), keys, presorted: 0 };
         }
         plan = self.bind_limit(plan, s)?;
         Ok(Query { plan, columns })
@@ -4578,7 +4578,7 @@ fn plan_refs(p: &Plan, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> bool
                 || funcs.iter().any(|f| f.args.iter().any(e) || f.filter.as_ref().is_some_and(e))
         }
         Plan::Unique { input, .. } | Plan::Trim { input, .. } | Plan::DistinctOn { input, .. } | Plan::LockRows { input, .. } => plan_refs(input, depth, hit),
-        Plan::Sort { input, keys } => plan_refs(input, depth, hit) || keys.iter().any(|k| e(&k.expr)),
+        Plan::Sort { input, keys, .. } => plan_refs(input, depth, hit) || keys.iter().any(|k| e(&k.expr)),
         Plan::Limit { input, limit, offset } => {
             plan_refs(input, depth, hit) || limit.as_ref().is_some_and(e) || offset.as_ref().is_some_and(e)
         }
@@ -4588,8 +4588,12 @@ fn plan_refs(p: &Plan, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> bool
                 || r.lower.as_ref().is_some_and(|(x, _)| e(x))
                 || r.upper.as_ref().is_some_and(|(x, _)| e(x))
         }),
-        Plan::IndexNestLoop { left, keys, qual, .. } => {
-            plan_refs(left, depth, hit) || keys.iter().flatten().any(e) || qual.as_ref().is_some_and(e)
+        Plan::IndexNestLoop { left, keys, lower, upper, own, memo, qual, .. } => {
+            plan_refs(left, depth, hit)
+                || keys.iter().flatten().any(e)
+                || lower.iter().chain(upper).any(|(x, _)| e(x))
+                || own.iter().chain(qual).any(e)
+                || memo.iter().flat_map(|m| &m.keys).any(e)
         }
     }
 }

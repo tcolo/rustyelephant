@@ -199,6 +199,80 @@ impl Ord for Key {
     }
 }
 
+/// About how many bytes a value takes
+fn bytes_of(d: &Datum) -> usize {
+    match d {
+        Datum::Null => 0,
+        Datum::Bool(_) => 1,
+        Datum::Int2(_) => 2,
+        Datum::Int4(_) | Datum::Float4(_) | Datum::Date(_) | Datum::Oid(_) => 4,
+        Datum::Int8(_) | Datum::Float8(_) | Datum::Timestamp(_) | Datum::TimestampTz(_) => 8,
+        Datum::Text(s) => s.len() + 4,
+        Datum::Bytea(b) => b.len() + 4,
+        d => d.to_text().map_or(16, |t| t.len() + 16),
+    }
+}
+
+/// The table of a Memoize node: what was found for each key, of which the
+/// ones not used for the longest time go if there are too many
+struct Cache {
+    found: BTreeMap<Key, (Rc<Vec<Row>>, u64, f64)>,
+    /// the keys by when they were used last
+    used: BTreeMap<u64, Key>,
+    clock: u64,
+    bytes: f64,
+    limit: f64,
+    /// hits, misses, evictions, overflows since they were asked for, and
+    /// the most bytes
+    counts: [u64; 5],
+}
+
+impl Cache {
+    fn new(limit: f64) -> Cache {
+        Cache { found: BTreeMap::new(), used: BTreeMap::new(), clock: 0, bytes: 0.0, limit, counts: [0; 5] }
+    }
+
+    fn get(&mut self, key: &Key) -> Option<Rc<Vec<Row>>> {
+        let Some((rows, at, _)) = self.found.get_mut(key) else {
+            self.counts[1] += 1;
+            return None;
+        };
+        self.counts[0] += 1;
+        self.clock += 1;
+        if let Some(k) = self.used.remove(at) {
+            self.used.insert(self.clock, k);
+        }
+        *at = self.clock;
+        Some(rows.clone())
+    }
+
+    fn put(&mut self, key: Key, rows: Rc<Vec<Row>>) {
+        let size = |r: &[Datum]| r.iter().map(bytes_of).sum::<usize>() as f64;
+        let bytes = 64.0 + size(&key.0) + rows.iter().map(|r| 40.0 + size(r)).sum::<f64>();
+        if bytes > self.limit {
+            self.counts[3] += 1;
+            return;
+        }
+        self.clock += 1;
+        self.bytes += bytes;
+        self.used.insert(self.clock, key.clone());
+        self.found.insert(key, (rows, self.clock, bytes));
+        self.counts[4] = self.counts[4].max(self.bytes as u64);
+        while self.bytes > self.limit
+            && let Some((_, k)) = self.used.pop_first()
+        {
+            self.bytes -= self.found.remove(&k).map_or(0.0, |f| f.2);
+            self.counts[2] += 1;
+        }
+    }
+
+    fn counted(&mut self) -> [u64; 5] {
+        let c = self.counts;
+        self.counts = [0, 0, 0, 0, c[4]];
+        c
+    }
+}
+
 /// The first row of a query, which then stops
 pub fn first_row(q: &Query, ctx: &ExecCtx) -> PgResult<Option<Row>> {
     let mut first = None;
@@ -504,68 +578,134 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                 None => Ok(true),
             }
         }
-        Plan::IndexNestLoop { join, left, table, index, keys, qual, right_width, only, .. } => run(left, ctx, outer, &mut |lr| {
-            let mut matched = false;
-            let mut lookups: Vec<Key> = Vec::with_capacity(keys.len());
-            'alternatives: for alt in keys {
-                let mut key = Vec::with_capacity(alt.len());
-                for k in alt {
-                    let d = eval(k, &lr, ctx, outer)?;
-                    if d.is_null() {
-                        continue 'alternatives;
-                    }
-                    key.push(d);
+        Plan::IndexNestLoop { join, left, table, index, keys, lower, upper, own, memo, qual, right_width, only, .. } => {
+            let mut cache = memo.as_ref().map(|m| Cache::new(m.limit));
+            let count = |seen: Instr| {
+                if let Some(instr) = ctx.instr {
+                    instr.add(node_key(p) + 1, seen);
                 }
-                let key = Key(key);
-                if !lookups.contains(&key) {
-                    lookups.push(key);
-                }
-            }
-            let mut seen = Instr { loops: 1, ..Default::default() };
-            let start = ctx.instr.and_then(|i| i.now());
-            for Key(key) in lookups {
-                let range = KeyRange { lo: Some((key.clone(), true)), hi: Some((key, true)) };
-                let found = if *only {
-                    let (mut all, mut left) = (Vec::new(), Some(range));
-                    while let Some(r) = left {
-                        let (rows, next, there) = ctx.rows.index_only(table, index, &r, false, 1000)?;
-                        seen.heap += if there { rows.len() as u64 } else { 0 };
-                        all.extend(rows);
-                        left = next;
+            };
+            run(left, ctx, outer, &mut |lr| {
+                // the ranges of the index to look at
+                let ranges = || -> PgResult<Vec<KeyRange>> {
+                    let bound = |b: &Option<(BExpr, bool)>| -> PgResult<Option<(Datum, bool)>> { b.as_ref().map(|(e, incl)| Ok((eval(e, &lr, ctx, outer)?, *incl))).transpose() };
+                    let (lo, hi) = (bound(lower)?, bound(upper)?);
+                    if lo.iter().chain(&hi).any(|b| b.0.is_null()) {
+                        return Ok(vec![]);
                     }
-                    all
-                } else {
-                    ctx.rows.index_scan(table, index, &range)?
+                    let mut lookups: Vec<Key> = Vec::with_capacity(keys.len());
+                    'alternatives: for alt in keys {
+                        let mut key = Vec::with_capacity(alt.len());
+                        for k in alt {
+                            let d = eval(k, &lr, ctx, outer)?;
+                            if d.is_null() {
+                                continue 'alternatives;
+                            }
+                            key.push(d);
+                        }
+                        let key = Key(key);
+                        if !lookups.contains(&key) {
+                            lookups.push(key);
+                        }
+                    }
+                    let end = |key: &Vec<Datum>, b: &Option<(Datum, bool)>| match b {
+                        Some((d, incl)) => Some((key.iter().cloned().chain([d.clone()]).collect(), *incl)),
+                        None if key.is_empty() => None,
+                        None => Some((key.clone(), true)),
+                    };
+                    Ok(lookups.into_iter().map(|Key(key)| KeyRange { lo: end(&key, &lo), hi: end(&key, &hi) }).collect())
                 };
-                seen.searches += 1;
-                seen.fetched += found.len() as u64;
-                seen.total = start.map(|s| s.elapsed()).unwrap_or_default();
-                for rr in found {
-                    let mut row = lr.clone();
-                    row.extend(rr);
-                    if is_true(qual.as_ref(), &row, ctx, outer)? {
-                        matched = true;
-                        seen.rows += 1;
-                        if matches!(join, JoinType::Semi | JoinType::Anti) {
-                            if let Some(instr) = ctx.instr {
-                                instr.add(node_key(p) + 1, seen);
-                            }
-                            return if *join == JoinType::Semi { sink(row) } else { Ok(true) };
+                let mut seen = Instr { loops: 1, ..Default::default() };
+                let start = ctx.instr.and_then(|i| i.now());
+                let find = |range: &KeyRange, seen: &mut Instr| -> PgResult<Vec<Row>> {
+                    let found = if *only {
+                        let (mut all, mut left) = (Vec::new(), Some(range.clone()));
+                        while let Some(r) = left {
+                            let (rows, next, there) = ctx.rows.index_only(table, index, &r, false, 1000)?;
+                            seen.heap += if there { rows.len() as u64 } else { 0 };
+                            all.extend(rows);
+                            left = next;
                         }
-                        if !sink(row)? {
-                            if let Some(instr) = ctx.instr {
-                                instr.add(node_key(p) + 1, seen);
+                        all
+                    } else {
+                        ctx.rows.index_scan(table, index, range)?
+                    };
+                    seen.searches += 1;
+                    seen.fetched += found.len() as u64;
+                    seen.total = start.map(|s| s.elapsed()).unwrap_or_default();
+                    Ok(found)
+                };
+                let mut matched = false;
+                let once = matches!(join, JoinType::Semi | JoinType::Anti);
+                // (true: no more rows for this one)
+                let mut give = |rr: Row, checked: bool, seen: &mut Instr, sink: &mut Sink| -> PgResult<Option<bool>> {
+                    let mut row = Vec::with_capacity(lr.len() + rr.len());
+                    row.extend_from_slice(&lr);
+                    row.extend(rr);
+                    if !checked {
+                        if !is_true(own.as_ref(), &row, ctx, outer)? {
+                            return Ok(None);
+                        }
+                        seen.rows += 1;
+                    }
+                    if !is_true(qual.as_ref(), &row, ctx, outer)? {
+                        return Ok(None);
+                    }
+                    matched = true;
+                    match join {
+                        JoinType::Semi => sink(row).map(Some),
+                        JoinType::Anti => Ok(Some(true)),
+                        _ => Ok(if sink(row)? { None } else { Some(false) }),
+                    }
+                };
+                if let (Some(cache), Some(m)) = (&mut cache, memo) {
+                    let key = Key(m.keys.iter().map(|k| eval(k, &lr, ctx, outer)).collect::<PgResult<_>>()?);
+                    let rows = match cache.get(&key) {
+                        Some(rows) => rows,
+                        None => {
+                            let mut kept = Vec::new();
+                            for r in ranges()? {
+                                for rr in find(&r, &mut seen)? {
+                                    let mut row = lr.clone();
+                                    row.extend(rr);
+                                    if is_true(own.as_ref(), &row, ctx, outer)? {
+                                        kept.push(row.split_off(lr.len()));
+                                    }
+                                }
                             }
-                            return Ok(false);
+                            seen.rows = kept.len() as u64;
+                            count(seen);
+                            let kept = Rc::new(kept);
+                            cache.put(key, kept.clone());
+                            kept
+                        }
+                    };
+                    if let Some(instr) = ctx.instr {
+                        instr.add(node_key(p) + 2, Instr { loops: 1, rows: rows.len() as u64, total: start.map(|s| s.elapsed()).unwrap_or_default(), cache: cache.counted(), ..Default::default() });
+                    }
+                    for rr in rows.iter() {
+                        if let Some(more) = give(rr.clone(), true, &mut seen, sink)? {
+                            return Ok(more);
                         }
                     }
+                } else {
+                    for r in ranges()? {
+                        for rr in find(&r, &mut seen)? {
+                            if let Some(more) = give(rr, false, &mut seen, sink)? {
+                                if once {
+                                    count(seen);
+                                    return Ok(more);
+                                }
+                                count(seen);
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    count(seen);
                 }
-            }
-            if let Some(instr) = ctx.instr {
-                instr.add(node_key(p) + 1, seen);
-            }
-            if !matched && matches!(join, JoinType::Left | JoinType::Anti) { sink(null_extend(lr, *right_width)) } else { Ok(true) }
-        }),
+                if !matched && matches!(join, JoinType::Left | JoinType::Anti) { sink(null_extend(lr, *right_width)) } else { Ok(true) }
+            })
+        }
         Plan::SubqueryScan { query, .. } => {
             // the enclosing query is a level of its own for references
             // further out; of its columns, those of LATERAL are visible
@@ -763,7 +903,7 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             let mut seen = BTreeSet::new();
             run(input, ctx, outer, &mut |r| if seen.insert(Key(r[..*width].to_vec())) { sink(r) } else { Ok(true) })
         }
-        Plan::Sort { input, keys } => {
+        Plan::Sort { input, keys, presorted } => {
             let bound = ctx.bound.take().filter(|b| b.0 == node_key(p)).map(|b| b.1);
             let order = |(a, _): &(Vec<Datum>, Row), (b, _): &(Vec<Datum>, Row)| {
                 for (i, key) in keys.iter().enumerate() {
@@ -774,12 +914,23 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                 }
                 Ordering::Equal
             };
-            let mut keyed = Vec::new();
-            run(input, ctx, outer, &mut |r| {
+            let mut keyed: Vec<(Vec<Datum>, Row)> = Vec::new();
+            // the rows with the same first keys come together, and are
+            // sorted on their own (nodeIncrementalSort.c)
+            let mut done = 0;
+            let more = run(input, ctx, outer, &mut |r| {
                 let mut k = Vec::with_capacity(keys.len());
                 for key in keys {
                     k.push(eval(&key.expr, &r, ctx, outer)?);
                 }
+                if *presorted > 0 && keyed.first().is_some_and(|f| (0..*presorted).any(|i| compare_datums(&f.0[i], &k[i]) != Ordering::Equal)) {
+                    keyed.sort_by(order);
+                    done += keyed.len();
+                    if !push_all(keyed.drain(..).map(|(_, r)| r), sink)? {
+                        return Ok(false);
+                    }
+                }
+                let bound = bound.map(|n| n.saturating_sub(done).max(1));
                 keyed.push((k, r));
                 // (the rows that LIMIT cannot reach need not be kept)
                 if bound.is_some_and(|n| keyed.len() >= n.saturating_mul(2).max(1000)) {
@@ -788,6 +939,9 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                 }
                 Ok(true)
             })?;
+            if !more {
+                return Ok(false);
+            }
             keyed.sort_by(order);
             push_all(keyed.into_iter().map(|(_, r)| r), sink)
         }

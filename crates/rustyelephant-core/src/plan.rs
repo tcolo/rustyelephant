@@ -390,7 +390,8 @@ pub enum Plan {
     /// DISTINCT ON: the first row (in the input's order) of each group of
     /// equal `keys` columns
     DistinctOn { input: Box<Plan>, keys: Vec<usize> },
-    Sort { input: Box<Plan>, keys: Vec<SortKey> },
+    /// `presorted`: the input is in the order of so many of the keys
+    Sort { input: Box<Plan>, keys: Vec<SortKey>, presorted: usize },
     Limit { input: Box<Plan>, limit: Option<BExpr>, offset: Option<BExpr> },
     SetOp { op: crate::ast::SetOp, all: bool, left: Box<Plan>, right: Box<Plan> },
     /// precomputed rows (system catalog relations)
@@ -431,6 +432,14 @@ pub enum Plan {
         /// one expression per key column, over the left row; several
         /// alternatives for conditions joined by OR
         keys: Vec<Vec<BExpr>>,
+        /// bounds of the key column after those, over the left row, too
+        lower: Option<(BExpr, bool)>,
+        upper: Option<(BExpr, bool)>,
+        /// the conditions of the inner scan, over the joined row
+        own: Option<BExpr>,
+        /// what the inner scan found is kept for rows with the same values
+        memo: Option<std::sync::Arc<Memo>>,
+        /// what else the join checks
         qual: Option<BExpr>,
         left_width: usize,
         right_width: usize,
@@ -440,6 +449,17 @@ pub enum Plan {
         /// an index-only scan: see `Plan::IndexScan`
         only: bool,
     },
+}
+
+/// Memoize
+#[derive(Debug, Clone, PartialEq)]
+pub struct Memo {
+    /// the values that the inner side depends on, over the left row
+    pub keys: Vec<BExpr>,
+    /// (EXPLAIN says so)
+    pub binary: bool,
+    /// how many bytes it may keep
+    pub limit: f64,
 }
 
 /// How a join of two plans runs

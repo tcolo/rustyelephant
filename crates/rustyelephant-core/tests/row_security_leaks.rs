@@ -100,6 +100,15 @@ fn semi_joins() {
                     ("SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM dim WHERE k = q AND 100 / q + k > 0)", 0),
                     ("SELECT k FROM dim LEFT JOIN t ON q = k AND 100 / q + k > 0 WHERE id IS NULL", 11),
                     ("SELECT min(q) FROM t WHERE 100 / q > 0 HAVING min(q) = 1", 1),
+                    // lookups by a range, kept rows, incremental sorts, and
+                    // joins that are left out
+                    ("SELECT k FROM dim JOIN t ON q >= k AND q < k + 1 AND 100 / q > 0", 2000),
+                    ("SELECT k FROM dim JOIN t ON q > k AND q <= k AND 100 / q > 0", 0),
+                    ("SELECT x.k FROM dim x JOIN dim y ON y.k > 50 LEFT JOIN t ON q = x.k AND 100 / q > 0 WHERE id IS NULL", 110),
+                    ("SELECT x.id FROM t x JOIN t y ON x.id = y.id AND 100 / y.q > 0", 2000),
+                    ("SELECT y.id FROM dim LEFT JOIN t y ON y.id = k * 3 AND 100 / y.q > 0", 61),
+                    ("SELECT k FROM dim LEFT JOIN t y ON y.id = k AND 100 / y.q > 0", 61),
+                    ("SELECT id FROM t WHERE 100 / q > 0 ORDER BY q, 100 / q, id LIMIT 7", 7),
                     ("SELECT max(q) FROM t WHERE 100 / q > 0 HAVING max(q) = 50", 1),
                 ] {
                     let got = run(sql).unwrap_or_else(|e| panic!("{policy}, {only}, {seq}: {sql}: {e}"));

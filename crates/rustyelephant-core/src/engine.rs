@@ -659,6 +659,9 @@ pub(crate) fn planner_settings(settings: &std::collections::BTreeMap<String, Str
             sort: on("enable_sort"),
             indexonlyscan: on("enable_indexonlyscan"),
             hashagg: on("enable_hashagg"),
+            incsort: on("enable_incremental_sort"),
+            memoize: on("enable_memoize"),
+            selfjoin: on("enable_self_join_elimination"),
         },
     }
 }
@@ -5237,7 +5240,7 @@ fn join_plan(b: &mut Binder, cat: &Catalog, target: &Target, name: String, from:
     if let Some(qual) = quals.into_iter().reduce(|a, b| BExpr::And(Box::new(a), Box::new(b))) {
         plan = Plan::Filter { input: Box::new(plan), qual };
     }
-    let q = optimizer::optimize_query(Query { plan, columns: vec![] }, cat, ps);
+    let q = optimizer::optimize_query(Query { plan, columns: vec![] }, cat, &optimizer::no_self_joins(ps));
     Ok((q, width))
 }
 
@@ -5367,7 +5370,7 @@ fn family_plan(b: &mut Binder, cat: &Catalog, rel: &TargetRel, target: &Target, 
         Some(q) => Plan::Filter { input: Box::new(scan), qual: crate::family::table_oid_column(&q, target.table.columns.len()) },
         None => scan,
     };
-    Ok((optimizer::optimize_query(Query { plan, columns: vec![] }, cat, ps), 0))
+    Ok((optimizer::optimize_query(Query { plan, columns: vec![] }, cat, &optimizer::no_self_joins(ps)), 0))
 }
 
 /// The condition on a target's rows: that of its views and the

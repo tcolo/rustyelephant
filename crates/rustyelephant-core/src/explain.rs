@@ -130,6 +130,8 @@ pub struct Instr {
     /// were read in the table
     pub searches: u64,
     pub heap: u64,
+    /// Memoize: hits, misses, evictions, overflows, and the most bytes
+    pub cache: [u64; 5],
     /// time until the first row, and in all (without the consumers' time)
     pub startup: Duration,
     pub total: Duration,
@@ -154,6 +156,8 @@ impl Instrumentation {
         e.fetched += i.fetched;
         e.searches += i.searches;
         e.heap += i.heap;
+        (0..4).for_each(|k| e.cache[k] += i.cache[k]);
+        e.cache[4] = e.cache[4].max(i.cache[4]);
         e.startup += i.startup;
         e.total += i.total;
     }
@@ -345,6 +349,12 @@ struct Ex {
     cte: Option<String>,
     /// an index scan for each row of the outer side
     looked_up: bool,
+    /// Memoize: the values it keeps rows for, and does it compare their
+    /// bytes?
+    cached: Vec<Node>,
+    binary: bool,
+    memo: crate::costsize::Memoized,
+    lookups: f64,
     /// of a hash join
     batches: f64,
     /// a system catalog: its oid column comes first, and is unique
@@ -1652,8 +1662,13 @@ impl Explainer<'_> {
                 ex.children = vec![l, inner];
                 shown(ex, out)
             }
-            Plan::IndexNestLoop { join, left, table, index, keys, qual, rel, bitmap, only, .. } => {
-                let (l, lout) = self.child(left, env);
+            Plan::IndexNestLoop { join, left, table, index, keys, lower, upper, own, memo, qual, rel, bitmap, only, .. } => {
+                let (mut l, lout) = self.child(left, env);
+                let (mut below_sort, mut lx) = (&**left, &mut l);
+                while let Plan::Sort { input, .. } = below_sort {
+                    (below_sort, lx) = (&**input, &mut lx.children[0]);
+                }
+                lx.unified = *join == JoinType::Inner && matches!(below_sort, Plan::Unique { .. } | Plan::DistinctOn { .. });
                 let lw = lout.len();
                 let s = self.scan(p, "Index Scan", "Relation Name", rel);
                 self.rtable += 1;
@@ -1668,7 +1683,8 @@ impl Explainer<'_> {
                 let cols: Vec<BExpr> = cols.iter().map(shift).collect();
                 let pred: Vec<BExpr> = pred.iter().map(shift).collect();
                 let (mut conds, mut rest) = (Vec::new(), Vec::new());
-                for c in qual.iter().flat_map(conjuncts) {
+                let next = keys[0].len();
+                for c in own.iter().flat_map(conjuncts) {
                     let side = |x: &BExpr| cols.iter().position(|k| crate::optimizer::is_key(x, k));
                     let hit = match c {
                         BExpr::Cmp { op: CmpOp::Eq, left: a, right: b } if keys.len() == 1 => match (side(a), side(b)) {
@@ -1676,6 +1692,23 @@ impl Explainer<'_> {
                             (Some(k), _) if keys[0].get(k) == Some(&**b) => Some((k, true)),
                             _ => None,
                         },
+                        BExpr::Cmp { op, left: a, right: b } => {
+                            let is = |op: CmpOp, k: &BExpr, v: &BExpr| {
+                                let (b, incl) = match op {
+                                    CmpOp::Gt => (lower, false),
+                                    CmpOp::Ge => (lower, true),
+                                    CmpOp::Lt => (upper, false),
+                                    CmpOp::Le => (upper, true),
+                                    _ => return false,
+                                };
+                                side(k) == Some(next) && b.as_ref().is_some_and(|b| b.0 == *v && b.1 == incl)
+                            };
+                            if is(*op, a, b) {
+                                Some((next, true))
+                            } else {
+                                is(crate::optimizer::flipped(*op), b, a).then_some((next, false))
+                            }
+                        }
                         _ => None,
                     };
                     let n = self.expr(c, &seen, env);
@@ -1708,9 +1741,21 @@ impl Explainer<'_> {
                 inner.ex.children.iter_mut().for_each(|c| c.key = inner_key);
                 self.take_subs(&mut inner.ex);
                 inner.ex.output = inner.out;
+                let mut inner = inner.ex;
+                if let Some(m) = memo {
+                    let output = inner.output.iter().cloned().map(below).collect();
+                    let cached = m.keys.iter().map(|k| self.expr(k, &seen, env)).collect();
+                    inner.looked_up = false;
+                    inner = Ex { children: vec![inner], output, projects: false, looked_up: true, cached, binary: m.binary, key: node_key(p) + 2, ..Ex::new("Memoize", p) };
+                }
                 let mut ex = Ex::new("Nested Loop", p);
                 Self::join_name(&mut ex, "Nested Loop", *join);
-                ex.children = vec![l, inner.ex];
+                if let Some(q) = qual {
+                    let quals = conjuncts(q).into_iter().map(|c| self.expr(c, &out, env)).collect();
+                    ex.props.push(("Join Filter", Prop::Upper(quals)));
+                    self.take_subs(&mut ex);
+                }
+                ex.children = vec![l, inner];
                 shown(ex, out)
             }
             Plan::Agg { input, group_keys, sets, aggs } => {
@@ -1804,10 +1849,15 @@ impl Explainer<'_> {
                 let call = keys.iter().filter_map(|k| out.get(*k).cloned()).collect();
                 shown(Ex { call, children: vec![c], projects: false, ..Ex::new("Unique", p) }, out)
             }
-            Plan::Sort { input, keys } => {
+            Plan::Sort { input, keys, presorted } => {
                 let (c, out) = self.child(input, env);
-                let ks = keys.iter().map(|k| (self.expr(&k.expr, &out, env), sort_options(k.desc, k.nulls_first))).collect();
-                let mut ex = Ex { children: vec![c], projects: false, props: vec![("Sort Key", Prop::Keys(ks))], ..Ex::new("Sort", p) };
+                let ks: Vec<(Node, String)> = keys.iter().map(|k| (self.expr(&k.expr, &out, env), sort_options(k.desc, k.nulls_first))).collect();
+                // (without their directions)
+                let first = ks[..*presorted].iter().map(|k| (k.0.clone(), String::new())).collect();
+                let mut ex = Ex { children: vec![c], projects: false, props: vec![("Sort Key", Prop::Keys(ks))], ..Ex::new(if *presorted > 0 { "Incremental Sort" } else { "Sort" }, p) };
+                if *presorted > 0 {
+                    ex.props.push(("Presorted Key", Prop::Keys(first)));
+                }
                 self.take_subs(&mut ex);
                 shown(ex, out)
             }
@@ -2454,6 +2504,34 @@ impl Printer<'_> {
                     }
                     let s = format!("{} AS ({})", quote_identifier(name), parts.join(" "));
                     self.w.text(label, &s);
+                }
+            }
+        }
+        // show_memoize_info()
+        if ex.sname == "Memoize" {
+            let keys: Vec<String> = ex.cached.iter().map(|n| self.expr(n, upper)).collect();
+            self.w.text("Cache Key", &keys.join(", "));
+            self.w.text("Cache Mode", if ex.binary { "binary" } else { "logical" });
+            let m = &ex.memo;
+            if self.o.costs && text {
+                self.w.spaces();
+                self.w.buf.push_str(&format!("Estimates: capacity={:.0} distinct keys={:.0} lookups={:.0} hit percent={:.2}%\n", m.capacity, m.distinct, ex.lookups, m.hit * 100.0));
+            } else if self.o.costs {
+                self.w.raw("Estimated Capacity", &format!("{:.0}", m.capacity));
+                self.w.raw("Estimated Distinct Lookup Keys", &format!("{:.0}", m.distinct));
+                self.w.raw("Estimated Lookups", &format!("{:.0}", ex.lookups));
+                self.w.raw("Estimated Hit Percent", &format!("{:.2}", m.hit * 100.0));
+            }
+            let [hits, misses, evictions, overflows, bytes] = self.instr.and_then(|i| i.nodes.borrow().get(&ex.key).map(|i| i.cache)).unwrap_or_default();
+            if self.o.analyze && misses > 0 {
+                let kb = bytes.div_ceil(1024);
+                if text {
+                    self.w.spaces();
+                    self.w.buf.push_str(&format!("Hits: {hits}  Misses: {misses}  Evictions: {evictions}  Overflows: {overflows}  Memory Usage: {kb}kB\n"));
+                } else {
+                    for (name, n) in [("Cache Hits", hits), ("Cache Misses", misses), ("Cache Evictions", evictions), ("Cache Overflows", overflows), ("Peak Memory Usage", kb)] {
+                        self.w.raw(name, &n.to_string());
+                    }
                 }
             }
         }

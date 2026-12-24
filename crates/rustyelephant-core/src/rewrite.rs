@@ -776,7 +776,7 @@ fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
         Plan::Project { input, exprs } => Plan::Project { input: b(input), exprs: es(exprs) },
         Plan::Unique { input, width } => Plan::Unique { input: b(input), width: *width },
         Plan::DistinctOn { input, keys } => Plan::DistinctOn { input: b(input), keys: keys.clone() },
-        Plan::Sort { input, keys: k } => Plan::Sort { input: b(input), keys: keys(k) },
+        Plan::Sort { input, keys: k, presorted } => Plan::Sort { input: b(input), keys: keys(k), presorted: *presorted },
         Plan::Limit { input, limit, offset } => Plan::Limit { input: b(input), limit: limit.as_ref().map(e), offset: offset.as_ref().map(e) },
         Plan::SetOp { op, all, left, right } => Plan::SetOp { op: *op, all: *all, left: b(left), right: b(right) },
         Plan::ValuesScan { rows } => Plan::ValuesScan { rows: rows.iter().map(|r| es(r)).collect() },
@@ -798,12 +798,16 @@ fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
             let ranges = ranges.iter().map(|r| KeyRangeExpr { prefix: es(&r.prefix), lower: bound(&r.lower), upper: bound(&r.upper), not_null: r.not_null }).collect();
             Plan::IndexScan { table: table.clone(), index: index.clone(), ranges, rel: rel.clone(), order: *order, only: *only }
         }
-        Plan::IndexNestLoop { join, left, table, index, keys, qual, left_width, right_width, rel, bitmap, only } => Plan::IndexNestLoop {
+        Plan::IndexNestLoop { join, left, table, index, keys, lower, upper, own, memo, qual, left_width, right_width, rel, bitmap, only } => Plan::IndexNestLoop {
             join: *join,
             left: b(left),
             table: table.clone(),
             index: index.clone(),
             keys: keys.iter().map(|k| es(k)).collect(),
+            lower: bound(lower),
+            upper: bound(upper),
+            own: own.as_ref().map(e),
+            memo: memo.as_ref().map(|m| std::sync::Arc::new(Memo { keys: es(&m.keys), ..(**m).clone() })),
             qual: qual.as_ref().map(e),
             left_width: *left_width,
             right_width: *right_width,
