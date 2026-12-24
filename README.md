@@ -68,7 +68,8 @@ Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
 | `rustyelephant-core::scan` | `src/backend/parser/scan.l` and the UESCAPE part of `parser.c` |
 | `rustyelephant-core::parser`, `ast` | `gram.y`, `nodes/parsenodes.h` |
 | `rustyelephant-core::analyze` | `parser/analyze.c`, `parse_expr.c`, `parse_coerce.c`, `parse_agg.c`, `parse_target.c` (plus a minimal planner) |
-| `rustyelephant-core::optimizer` | `optimizer/path/indxpath.c`, `joinpath.c` (index paths, parameterized joins; no costs yet) |
+| `rustyelephant-core::optimizer` | `optimizer/path/indxpath.c`, `joinpath.c` (index paths, parameterized joins; chosen by rule) |
+| `rustyelephant-core::costsize`, `selfuncs`, `explain_cost` | `optimizer/path/costsize.c`, `clausesel.c`, `utils/adt/selfuncs.c`, `like_support.c` (row estimates and costs, shown by EXPLAIN) |
 | `rustyelephant-core::explain` | `commands/explain.c`, `explain_state.c`, `explain_format.c` |
 | `rustyelephant-core::plan` | `nodes/primnodes.h`, `nodes/plannodes.h` |
 | `rustyelephant-core::exec` | `executor/nodeAgg.c`, `nodeNestloop.c`, `nodeSort.c`, `execExprInterp.c` … |
@@ -533,16 +534,17 @@ UPDATE and DELETE use the same key ranges. The full WHERE condition is always re
 ### EXPLAIN
 
 EXPLAIN shows the plan that runs, in PostgreSQL's words, with conditions, sort and group keys, subplans and window definitions printed by the port of ruleutils.c.
-- **Options:** ANALYZE (actual times, rows and loops of each node, rows removed by filters), VERBOSE, TIMING, SUMMARY and FORMAT (text, JSON, XML, YAML). The others are checked as in PostgreSQL but have nothing to show: there is no cost model, so COSTS prints no estimates, and BUFFERS, WAL and SETTINGS print nothing.
+- **Options:** ANALYZE (actual times, rows and loops of each node, rows removed by filters), VERBOSE, TIMING, SUMMARY and FORMAT (text, JSON, XML, YAML). BUFFERS, WAL and SETTINGS are checked as in PostgreSQL but print nothing.
+- **Costs:** the estimated costs, rows and widths are computed with PostgreSQL's formulas from the statistics of the tables (`COSTS OFF` leaves them out). For a plan of the same shape over the same data they are PostgreSQL's numbers. The cost settings (`seq_page_cost`, `random_page_cost`, `cpu_tuple_cost`, `cpu_index_tuple_cost`, `cpu_operator_cost`, `effective_cache_size`, `work_mem`, `hash_mem_multiplier`) change them.
 - **Statements:** SELECT, INSERT, UPDATE, DELETE, EXECUTE, DECLARE CURSOR and CREATE TABLE AS; with ANALYZE only queries, since the scans of INSERT, UPDATE and DELETE are not measured yet.
-- **Differences from PostgreSQL's plans** are differences of the planner: no costs or statistics means no choice of a sequential scan for a small table, no merge joins, index-only scans or incremental sorts, and joins run in the order they are written.
+- **Differences from PostgreSQL's plans** are differences of the planner: plans are chosen by rule and not by their costs yet, so there is no choice of a sequential scan for a small table, no merge joins, index-only scans or incremental sorts, and joins run in the order they are written.
 
 ## Statistics
 
 - **`ANALYZE`** looks at the rows of a table, or at a random sample of 300 for each unit of `default_statistics_target` if there are more, and keeps for each column what PostgreSQL's does: the fraction of nulls, the average width, the number of distinct values, the most common ones, a histogram and the correlation. With all rows in the sample the numbers are PostgreSQL's to the last digit. Tables with others below them get statistics of the whole family, too.
 - **To look at them:** `pg_stats`, `pg_statistic`, and `reltuples` and `relpages` in `pg_class`. There are no heap files here: `relpages` is the number of pages that the rows would fill in PostgreSQL.
 - **`VACUUM`** only counts the rows, as `CREATE INDEX` does, since old row versions clean up after themselves.
-- **The planner does not use any of this yet.** That is the next step.
+- **What uses it:** the estimates of EXPLAIN. The planner itself still goes by rules; choosing by cost is the next step.
 - **Not yet:** statistics of expression indexes and of the elements of arrays, `CREATE STATISTICS`, `ALTER COLUMN ... SET STATISTICS`, autovacuum. The columns of type `anyarray` have the type `text`.
 
 CREATE INDEX holds a per-table DDL lock, like PostgreSQL's ShareLock. New writers to the table wait, writers already running are waited for, and the build then reads a fresh snapshot, so it can't miss rows. As a safety net, a writer whose commit overlaps an index change of the same table fails with 40001 (single statements retry automatically).
@@ -763,7 +765,7 @@ The server's allocator does the counting (`memory.rs`, over [mimalloc](https://g
 ## Known gaps (next milestones)
 
 - **Storage:** see the OrioleDB gaps above. Data files use rustyelephant's own format, not PostgreSQL's heap.
-- **Planner:** no cost model; plans are chosen by rule. There are no merge joins, index-only scans, or ORDER BY through an index. EXPLAIN shows no cost estimates, and EXPLAIN ANALYZE does not run INSERT, UPDATE or DELETE.
+- **Planner:** plans are chosen by rule. EXPLAIN shows what they cost, but the costs do not decide anything yet, and of the `enable_...` settings only `enable_indexscan` has an effect. There are no merge joins, index-only scans, or ORDER BY through an index. The size of an index is computed, not measured; the estimates do not know stable functions such as `now()`, extended statistics or the COST and ROWS of user functions. EXPLAIN ANALYZE does not run INSERT, UPDATE or DELETE.
 - **Indexes:** btree only. Not yet: INCLUDE, concurrent builds, REINDEX.
 - **Isolation:** SERIALIZABLE behaves like REPEATABLE READ (no SSI).
 - **Not implemented yet:**

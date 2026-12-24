@@ -315,6 +315,56 @@ impl Btrees {
         Ok(Located { leaf, pos })
     }
 
+    /// Every leaf tuple in reverse key order (NULLs in the first column are
+    /// passed over), until `f` returns false
+    pub fn for_each_back(&mut self, tree: TreeId, f: &mut dyn FnMut(&LeafTuple) -> bool) -> PgResult<()> {
+        let root = self.root_page(tree)?;
+        self.visit_back(tree, root, f).map(|_| ())
+    }
+
+    fn visit_back(&mut self, tree: TreeId, pid: PageId, f: &mut dyn FnMut(&LeafTuple) -> bool) -> PgResult<bool> {
+        crate::interrupt::check_for_interrupts_locked()?;
+        let null = |k: &Key| k.first().is_some_and(|d| d.is_null());
+        let n = match &self.page(pid).body {
+            Body::Leaf(items) => {
+                let end = items.partition_point(|t| !null(&t.key));
+                return Ok(items[..end].iter().rev().all(|t| f(t)));
+            }
+            Body::Inner { keys, .. } => keys.partition_point(|k| !null(k)) + 1,
+        };
+        for i in (0..n).rev() {
+            let c = self.child(tree, pid, i)?;
+            if !self.visit_back(tree, c, f)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// How many leaves there are up to the one of a key, and altogether
+    pub fn leaves(&mut self, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<(usize, usize)> {
+        let root = self.root_page(tree)?;
+        self.count_leaves(tree, root, Some(key))
+    }
+
+    fn count_leaves(&mut self, tree: TreeId, pid: PageId, key: Option<&[crate::types::Datum]>) -> PgResult<(usize, usize)> {
+        let (level, n, at) = match &self.page(pid).body {
+            Body::Leaf(_) => return Ok((1, 1)),
+            Body::Inner { level, keys, children } => (*level, children.len(), key.map_or(children.len(), |key| keys.partition_point(|k| cmp_keys(k, key) != Ordering::Greater))),
+        };
+        if level <= 1 {
+            return Ok(((at + 1).min(n), n));
+        }
+        let (mut before, mut all) = (0, 0);
+        for i in 0..n {
+            let c = self.child(tree, pid, i)?;
+            let (b, a) = self.count_leaves(tree, c, if i == at { key } else { None })?;
+            before += if i < at { a } else if i == at { b } else { 0 };
+            all += a;
+        }
+        Ok((before, all))
+    }
+
     pub fn tuple(&self, leaf: PageId, i: usize) -> &LeafTuple {
         match &self.page(leaf).body {
             Body::Leaf(items) => &items[i],

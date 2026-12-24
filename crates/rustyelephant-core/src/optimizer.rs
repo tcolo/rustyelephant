@@ -730,15 +730,18 @@ fn push_rows(input: Plan, quals: Vec<BExpr>) -> Plan {
     }
 }
 
-/// canonicalize_qual() and simplify_boolean...: NOT goes down to the
-/// comparisons, and a condition that must be true needs no IS TRUE
+/// canonicalize_qual() and negate_clause(): NOT goes down to the
+/// comparisons
 fn simplify_qual(e: BExpr) -> BExpr {
     match e {
         BExpr::And(a, b) => BExpr::And(Box::new(simplify_qual(*a)), Box::new(simplify_qual(*b))),
         BExpr::Or(a, b) => BExpr::Or(Box::new(simplify_qual(*a)), Box::new(simplify_qual(*b))),
-        BExpr::IsBool { expr, value: Some(true), negated: false } => simplify_qual(*expr),
+        // (what is never NULL needs no IS TRUE: expr_is_nonnullable())
+        BExpr::IsBool { expr, value: Some(true), negated: false } if matches!(*expr, BExpr::IsNull { .. } | BExpr::IsBool { .. } | BExpr::IsDistinct { .. } | BExpr::RowIsNull { .. }) => simplify_qual(*expr),
         BExpr::Not(x) => negate(*x),
         BExpr::Secure { level, expr } => secured(level, simplify_qual(*expr)),
+        // never true
+        BExpr::Cmp { left, right, .. } if [&left, &right].iter().any(|x| matches!(***x, BExpr::Const(Datum::Null))) => BExpr::Const(Datum::Bool(false)),
         e => e,
     }
 }
@@ -876,7 +879,8 @@ fn eval_cost(e: &BExpr) -> u32 {
             BExpr::Cast { from, to, .. } if (textual(from) && textual(to)) || from.oid() == to.oid() => 0,
             BExpr::Cast { expr, .. } if matches!(**expr, BExpr::Const(_)) => 0,
             BExpr::Cast { from, to, .. } if textual(from) || textual(to) => 4,
-            BExpr::Cast { from, to, explicit: false, .. } if from.is_integer() && to.is_integer() => 0,
+            // (the operators have variants for operands of different types)
+            BExpr::Cast { from, to, explicit: false, .. } if (from.is_integer() && to.is_integer()) || (*from == DataType::Float4 && *to == DataType::Float8) => 0,
             BExpr::Cast { .. } => 2,
             BExpr::InList { list, .. } => if list.len() < 9 { list.len() as u32 } else { 4 },
             BExpr::ScalarArrayOp { right, .. } => match &**right {
@@ -1099,6 +1103,7 @@ pub fn key_condition<'a>(c: &'a BExpr, key: &BExpr) -> Option<(CmpOp, &'a BExpr,
         // match_boolean_index_clause()
         c if is_key(c, key) => Some((CmpOp::Eq, &TRUE, true)),
         BExpr::Not(x) if is_key(x, key) => Some((CmpOp::Eq, &FALSE, true)),
+        BExpr::IsBool { expr, value: Some(v), negated: false } if is_key(expr, key) => Some((CmpOp::Eq, if *v { &TRUE } else { &FALSE }, true)),
         _ => None,
     }
 }
