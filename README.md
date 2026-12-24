@@ -525,6 +525,7 @@ The planner compares what the possible plans would cost, with PostgreSQL's formu
 - **Joins that change nothing** are left out: a left join of which nothing is read and that has a match at most, and a join of a table with itself by a unique key.
 - **Nested loops** look rows up in an index by `=`, by `<`, `>` and BETWEEN, or both. With **Memoize** they keep what they found, up to `hash_mem`, for later rows with the same values.
 - **Incremental sorts:** if the rows come in the order of the first keys, from an index, a sorted subquery or a join, only the groups with the same first keys are sorted. ORDER BY with LIMIT then stops early.
+- **GROUP BY, DISTINCT, DISTINCT ON and window functions** use rows in order, too, from an index or an (incremental) sort, if that costs less than a hash table. Their keys are taken in the order that helps most. Then one group is worked on at a time, and LIMIT stops early.
 - **ORDER BY with LIMIT** keeps only the rows that can still be wanted while it sorts.
 - **Conditions** are simplified (`NOT (a = 1)` is `a <> 1`, constant expressions are computed once) and cheap ones run first. Those that do not depend on a row are checked once, before the scan starts, and one that is never true skips its scan.
 
@@ -532,7 +533,7 @@ The settings `enable_seqscan`, `enable_indexscan`, `enable_indexonlyscan`, `enab
 
 UPDATE and DELETE choose between an index and the whole table in the same way. The full WHERE condition is always rechecked, so an index plan can only narrow a scan, never change its result.
 
-`tests/driver/join_check.py` compares random joins (2 to 5 relations of all kinds, with NULLs, subqueries, ORDER BY and LIMIT, under different `enable_...` settings) with PostgreSQL.
+`tests/driver/join_check.py` compares random joins (2 to 5 relations of all kinds, with NULLs, subqueries, ORDER BY and LIMIT, under different `enable_...` settings) with PostgreSQL. `tests/driver/group_check.py` does the same for GROUP BY, DISTINCT, DISTINCT ON and window functions.
 
 Run times in milliseconds before and after plans were chosen by cost (`f` and `g` 200,000 rows each, `d1` 2,000, `d2` 500; the median of three runs on a machine with two cores, where a run can take twice as long as another):
 
@@ -567,6 +568,16 @@ Before and after the last changes to the planner:
 | first 20 rows of `f` by `d1, v`, with an index on `d1` | 77 | 1.2 |
 | rows of `f` in one of 299 ranges of `v`, given by `d1` | 14,775 | 4.0 |
 
+With groups in the order of an index, on the same table `f`:
+
+| Query | Before | After |
+|---|---|---|
+| first 10 groups by `d1` | 133 | 8.1 |
+| first 10 values of `d1` (`DISTINCT`) | 102 | 1.8 |
+| `count(DISTINCT d2)` for the first 10 groups | 305 | 3.8 |
+| `row_number()` in partitions by `d1`, first 10 rows | 422 | 1.6 |
+| a running sum in partitions by `d1`, all rows | 586 | 409 |
+
 A join of `d2`, `d1` and `f`, written so that the first two have no condition between them, was stopped after 30 seconds before, and takes about 0.2 seconds now.
 
 ```
@@ -584,7 +595,7 @@ EXPLAIN shows the plan that runs, in PostgreSQL's words, with conditions, sort a
 - **Options:** ANALYZE (actual times, rows and loops of each node, rows removed by filters), VERBOSE, TIMING, SUMMARY and FORMAT (text, JSON, XML, YAML). BUFFERS, WAL and SETTINGS are checked as in PostgreSQL but print nothing.
 - **Costs:** the estimated costs, rows and widths are computed with PostgreSQL's formulas from the statistics of the tables (`COSTS OFF` leaves them out). For a plan of the same shape over the same data they are PostgreSQL's numbers. The cost settings (`seq_page_cost`, `random_page_cost`, `cpu_tuple_cost`, `cpu_index_tuple_cost`, `cpu_operator_cost`, `effective_cache_size`, `work_mem`, `hash_mem_multiplier`) change them.
 - **Statements:** SELECT, INSERT, UPDATE, DELETE, EXECUTE, DECLARE CURSOR and CREATE TABLE AS; with ANALYZE only queries, since the scans of INSERT, UPDATE and DELETE are not measured yet.
-- **Differences from PostgreSQL's plans:** there are no parallel plans or combinations of several indexes (BitmapAnd, BitmapOr). Memoize is used for index lookups only, not for LATERAL subqueries, and incremental sorts only for ORDER BY and joins, not for GROUP BY, DISTINCT or window functions. A join of a table with itself by a unique index on expressions stays. `IN` over a correlated subquery with LIMIT, DISTINCT or aggregates, and the subqueries of UPDATE and DELETE, stay subplans. GROUP BY always hashes or sorts, and does not use the order of an index. The rows of a table with a primary key are stored in its order, so the correlation of a column, and with it the cost of an index scan, can differ from PostgreSQL's, whose rows are in the order they were inserted.
+- **Differences from PostgreSQL's plans:** there are no parallel plans or combinations of several indexes (BitmapAnd, BitmapOr). Memoize is used for index lookups only, not for LATERAL subqueries, and a UNION is not sorted. A join of a table with itself by a unique index on expressions stays. `IN` over a correlated subquery with LIMIT, DISTINCT or aggregates, and the subqueries of UPDATE and DELETE, stay subplans. Grouping sets are always hashed. Rows are not grouped before a join (eager aggregation), an index is not used by a condition on its second key only (skip scans), and GROUP BY keeps columns that the primary key makes superfluous. The rows of a table with a primary key are stored in its order, so the correlation of a column, and with it the cost of an index scan, can differ from PostgreSQL's, whose rows are in the order they were inserted.
 
 ## Statistics
 
@@ -699,6 +710,7 @@ python3 tests/driver/modifying_with_check.py 5433 5440   # INSERT, UPDATE and DE
 python3 tests/driver/read_committed_check.py 5433 5440   # READ COMMITTED blocks under concurrency, stress runs included
 python3 tests/driver/index_only_check.py 5433 5440 # index-only scans under changes and old snapshots
 python3 tests/driver/join_check.py 5433 5440      # random joins under different planner settings
+python3 tests/driver/group_check.py 5433 5440     # random GROUP BY, DISTINCT and window functions
 python3 tests/driver/index_check.py 5433 5440     # expression and partial indexes under concurrency
 python3 tests/driver/upsert_check.py 5433 5440    # ON CONFLICT under concurrency, and a stress run
 python3 tests/driver/fk_race_check.py 5433 5440   # foreign keys under concurrency, and a stress run
@@ -815,7 +827,7 @@ The server's allocator does the counting (`memory.rs`, over [mimalloc](https://g
 ## Known gaps (next milestones)
 
 - **Storage:** see the OrioleDB gaps above. Data files use rustyelephant's own format, not PostgreSQL's heap.
-- **Planner:** there are no parallel plans, and GROUP BY, DISTINCT and window functions do not use the order of an index. `min()` and `max()` of partitioned tables, or in correlated subqueries, read all rows. The inner side of a merge join is read to its end. A subquery with its own ORDER BY, LIMIT or GROUP BY is planned on its own. EXPLAIN ANALYZE does not show how a sort was done (Sort Method, groups of an incremental sort). PostgreSQL's catalog relations have no statistics or indexes here. The size of an index is computed, not measured; the estimates do not know stable functions such as `now()`, extended statistics or the COST and ROWS of user functions. EXPLAIN ANALYZE does not run INSERT, UPDATE or DELETE.
+- **Planner:** there are no parallel plans, and grouping sets do not use the order of an index. `min()` and `max()` of partitioned tables, or in correlated subqueries, read all rows. The inner side of a merge join is read to its end. A subquery with its own ORDER BY, LIMIT or GROUP BY is planned on its own. EXPLAIN ANALYZE says how PostgreSQL would have done a sort (Sort Method, memory, groups of an incremental sort); all sorts are done in memory here, also those larger than `work_mem`. It does not say so for the second and later sorts of window functions. PostgreSQL's catalog relations have no statistics or indexes here. The size of an index is computed, not measured; the estimates do not know stable functions such as `now()`, extended statistics or the COST and ROWS of user functions. EXPLAIN ANALYZE does not run INSERT, UPDATE or DELETE.
 - **Indexes:** btree only. Not yet: INCLUDE, concurrent builds, REINDEX.
 - **Isolation:** SERIALIZABLE behaves like REPEATABLE READ (no SSI).
 - **Not implemented yet:**

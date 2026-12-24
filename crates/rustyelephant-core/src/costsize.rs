@@ -579,12 +579,15 @@ pub fn btree_size(tuples: f64, key: f64, distinct: Option<f64>) -> IndexSize {
     // the entries of one value: lists of row addresses, each at most 812
     // bytes
     let bytes = match distinct {
-        Some(d) if d > 0.0 && tuples / d >= 2.0 => {
+        Some(d) if d > 0.0 && tuples / d > 1.0 => {
             let each = tuples / d;
             let full = ((808.0 - item) / 6.0).floor().max(1.0);
             let list = |n: f64| if n < 1.5 { item + 4.0 } else { maxalign(item + 6.0 * n) + 4.0 };
+            // (some values have one more than others)
             let rest = each % full;
-            d * ((each / full).floor() * list(full) + if rest >= 0.5 { list(rest) } else { 0.0 })
+            let (low, more) = (rest.floor(), rest.fract());
+            let part = |n: f64| if n > 0.0 { list(n) } else { 0.0 };
+            d * ((each / full).floor() * list(full) + (1.0 - more) * part(low) + more * part(low + 1.0))
         }
         _ => tuples * (item + 4.0),
     };

@@ -45,6 +45,11 @@ pub struct Sorted {
     /// the keys that say nothing: all rows have the same value, or an
     /// earlier key says it
     pub same: Vec<usize>,
+    /// if the first keys could be in any order: the one to sort by of all
+    /// keys but `same`. `keys` counts these then
+    pub order: Option<Vec<usize>>,
+    /// what is disabled, but used
+    pub disabled: u32,
 }
 
 /// What the plan above wants of the rows
@@ -52,8 +57,12 @@ pub struct Sorted {
 pub struct Want {
     /// their order, by the plan's output columns
     pub order: Vec<SortKey>,
+    /// how many of these keys can be in any order (GROUP BY, DISTINCT)
+    pub any: usize,
     /// how many of them (0: all; below 1: this share)
     pub limit: f64,
+    /// a sort has to give all rows, whatever the limit is
+    pub whole: bool,
     /// the columns it reads (None: all)
     pub columns: Option<BTreeSet<usize>>,
 }
@@ -409,7 +418,7 @@ fn exists_parts(p: &Plan) -> Option<(&Plan, Vec<&BExpr>)> {
             Some(BExpr::Const(d)) if d.as_i64().is_some_and(|n| n > 0) => exists_parts(input),
             _ => None,
         },
-        Plan::Agg { input, group_keys, sets, aggs } if !group_keys.is_empty() && sets.is_empty() && aggs.is_empty() => exists_parts(input),
+        Plan::Agg { input, group_keys, sets, aggs, .. } if !group_keys.is_empty() && sets.is_empty() && aggs.is_empty() => exists_parts(input),
         p => from_where(p),
     }
 }
@@ -654,6 +663,8 @@ struct Planner<'a> {
     uniques: HashMap<Rels, Rc<Rel>>,
     /// the order that is wanted
     order: Vec<Key>,
+    /// how many of its keys can be in any order
+    any: usize,
     /// by global column: the relations that read it, but for the bit of its
     /// own (all bits: the plan above)
     needed: Vec<Rels>,
@@ -692,6 +703,7 @@ pub fn plan(p: &Plan, cat: &Catalog, s: &Settings, w: &Want) -> Option<(Plan, So
         made: HashMap::new(),
         uniques: HashMap::new(),
         order: Vec::new(),
+        any: 0,
         needed: vec![0; flat.columns],
         startup: w.limit > 0.0,
         leaves: flat.leaves,
@@ -770,6 +782,7 @@ impl<'a> Planner<'a> {
             order.push(Key { class, desc: k.desc, nulls_first: k.nulls_first });
         }
         if ordered {
+            self.any = upto.get(w.any).copied().unwrap_or(order.len()).min(order.len());
             self.order = order;
         }
         let base: Vec<Rc<Rel>> = rels.into_iter().map(Rc::new).collect();
@@ -780,12 +793,17 @@ impl<'a> Planner<'a> {
         let base = self.rescan(base);
         self.indexed_clauses();
         let top = self.join_list(&list, &base);
-        let (path, sorted) = self.choose(&top, w, ordered);
+        let (path, sorted, order, disabled) = self.choose(&top, w, ordered);
         // (a key that says nothing new is there with those before it)
         upto.push(self.order.len());
+        let same: Vec<usize> = if ordered { (0..w.order.len()).filter(|n| upto[*n] == upto[*n + 1]).collect() } else { vec![] };
         let sorted = match ordered {
-            true => Sorted { keys: (0..=w.order.len()).rev().find(|n| upto[*n] <= sorted).unwrap_or(0), same: (0..w.order.len()).filter(|n| upto[*n] == upto[*n + 1]).collect() },
-            false => Sorted::default(),
+            true if w.any > 0 => {
+                let own: Vec<usize> = (0..w.order.len()).filter(|k| !same.contains(k)).collect();
+                Sorted { keys: sorted, same, order: Some(order.into_iter().map(|k| own[k]).collect()), disabled }
+            }
+            true => Sorted { keys: (0..=w.order.len()).rev().find(|n| upto[*n] <= sorted).unwrap_or(0), same, order: None, disabled },
+            false => Sorted { disabled, ..Default::default() },
         };
         let (mut plan, columns) = self.build(&path);
         // the columns where they were
@@ -796,13 +814,13 @@ impl<'a> Planner<'a> {
             plan = Plan::Project { input: Box::new(plan), exprs };
         }
         if empty {
-            return Some((Plan::OneTimeFilter { input: Box::new(plan), qual: BExpr::Const(Datum::Bool(false)) }, Sorted { keys: w.order.len(), same: vec![] }));
+            return Some((Plan::OneTimeFilter { input: Box::new(plan), qual: BExpr::Const(Datum::Bool(false)) }, Sorted { keys: w.order.len(), ..Default::default() }));
         }
         // conditions that read none of the rows
         gates.retain(|g| *g != BExpr::Const(Datum::Bool(true)));
         let gates: Vec<BExpr> = gates.into_iter().map(|g| optimizer::expr(optimizer::simplify_qual(g), self.cat, self.s)).filter(|g| *g != BExpr::Const(Datum::Bool(true))).collect();
         if gates.iter().any(never) {
-            return Some((Plan::OneTimeFilter { input: Box::new(plan), qual: BExpr::Const(Datum::Bool(false)) }, Sorted { keys: w.order.len(), same: vec![] }));
+            return Some((Plan::OneTimeFilter { input: Box::new(plan), qual: BExpr::Const(Datum::Bool(false)) }, Sorted { keys: w.order.len(), ..Default::default() }));
         }
         if let Some(q) = optimizer::and_all(gates) {
             plan = Plan::OneTimeFilter { input: Box::new(plan), qual: q };
@@ -1857,7 +1875,7 @@ impl<'a> Planner<'a> {
     /// truncate_useless_pathkeys()
     fn useful(&self, mut keys: Vec<Key>, rels: Rels) -> Vec<Key> {
         let merge = keys.iter().take_while(|k| self.mergeable(k, rels)).count();
-        let order = common(&keys, &self.order);
+        let order = common(&keys, &self.order).max(self.leading(&keys));
         keys.truncate(merge.max(order));
         keys
     }
@@ -1922,6 +1940,12 @@ impl<'a> Planner<'a> {
         (self.conf.incremental_sort(p.cost, groups, limit), p.disabled)
     }
 
+    /// count_common_leading_pathkeys_unordered(): the leading keys that the
+    /// order has among those that can be in any order
+    fn leading(&self, keys: &[Key]) -> usize {
+        keys.iter().take_while(|k| self.order[..self.any].contains(k)).count()
+    }
+
     /// How many of the keys need no sort (0 without incremental sorts,
     /// unless it is all of them)
     fn presorted(&self, have: &[Key], order: &[Key]) -> usize {
@@ -1930,34 +1954,54 @@ impl<'a> Planner<'a> {
     }
 
     /// The path to run (get_cheapest_fractional_path(), after
-    /// create_ordered_paths()), and how many keys of the order wanted its
-    /// rows have
-    fn choose(&self, rel: &Rel, w: &Want, ordered: bool) -> (Rc<Path>, usize) {
+    /// create_ordered_paths() or what groups the rows): (path, how many
+    /// keys of the order its rows have, that order, disabled nodes)
+    fn choose(&self, rel: &Rel, w: &Want, ordered: bool) -> (Rc<Path>, usize, Vec<usize>, u32) {
         let cheapest = rel.total.clone().expect("a path");
         // (no order is wanted, or all of it is the same)
-        let mut best: Option<(Cost, u32, Rc<Path>, usize)> = None;
+        let mut best: Option<(Cost, u32, Rc<Path>, usize, Vec<usize>)> = None;
         let mut limit = w.limit;
         if limit >= 1.0 {
             limit = (limit / cheapest.cost.rows).min(1.0);
         }
+        let bound = if w.limit >= 1.0 && !w.whole { w.limit } else { 0.0 };
         let value = |c: &Cost| if limit <= 0.0 || limit >= 1.0 { c.total } else { c.startup + limit * (c.total - c.startup) };
         let first = rel.paths.iter().filter(|p| Rc::ptr_eq(p, &cheapest)).chain(rel.paths.iter().filter(|p| !Rc::ptr_eq(p, &cheapest)));
+        let plain: Vec<usize> = (0..self.order.len()).collect();
         for p in first {
-            let n = if ordered { self.presorted(&p.keys, &self.order) } else { 0 };
-            if ordered && n == 0 && !self.order.is_empty() && !Rc::ptr_eq(p, &cheapest) {
+            if !ordered {
+                let better = best.as_ref().is_none_or(|(c, d, ..)| p.disabled < *d || (p.disabled == *d && value(&p.cost) < value(c)));
+                if better {
+                    best = Some((p.cost, p.disabled, p.clone(), 0, vec![]));
+                }
                 continue;
             }
-            let (cost, disabled) = match ordered {
-                true => self.sorted(p, &self.order, n, if w.limit >= 1.0 { w.limit } else { 0.0 }),
-                false => (p.cost, p.disabled),
-            };
-            let better = best.as_ref().is_none_or(|(c, d, _, _)| disabled < *d || (disabled == *d && value(&cost) < value(c)));
-            if better {
-                best = Some((cost, disabled, p.clone(), n));
+            // get_useful_group_keys_orderings(),
+            // get_useful_pathkeys_for_distinct()
+            let mut orders = vec![plain.clone()];
+            let n = self.leading(&p.keys);
+            if n > 0 && (self.s.enable.incsort || n == self.any) {
+                let lead: Vec<usize> = p.keys[..n].iter().filter_map(|k| self.order.iter().position(|o| o == k)).collect();
+                let all: Vec<usize> = lead.iter().copied().chain(plain.iter().copied().filter(|k| !lead.contains(k))).collect();
+                if all != plain {
+                    orders.push(all);
+                }
+            }
+            for order in orders {
+                let keys: Vec<Key> = order.iter().map(|k| self.order[*k]).collect();
+                let n = self.presorted(&p.keys, &keys);
+                if n == 0 && !keys.is_empty() && !Rc::ptr_eq(p, &cheapest) {
+                    continue;
+                }
+                let (cost, disabled) = self.sorted(p, &keys, n, bound);
+                let better = best.as_ref().is_none_or(|(c, d, ..)| disabled < *d || (disabled == *d && value(&cost) < value(c)));
+                if better {
+                    best = Some((cost, disabled, p.clone(), n, order));
+                }
             }
         }
-        let (_, _, p, n) = best.expect("the cheapest one at least");
-        (p, n)
+        let (_, disabled, p, n, order) = best.expect("the cheapest one at least");
+        (p, n, order, disabled)
     }
 
     // ------------------------------------------------------------------
@@ -2737,7 +2781,7 @@ impl<'a> Planner<'a> {
                             SortKey { expr: BExpr::Column(c), desc: false, nulls_first: false }
                         };
                         let p = if sort.is_empty() { p } else { Plan::Sort { input: Box::new(p), keys: sort.iter().map(place).collect(), presorted: *presorted } };
-                        Plan::DistinctOn { input: Box::new(p), keys: (0..*keys).collect() }
+                        Plan::DistinctOn { input: Box::new(p), keys: (0..*keys).collect(), sorted: true }
                     }
                 };
                 (p, columns.clone())

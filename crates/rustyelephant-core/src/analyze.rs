@@ -1150,12 +1150,7 @@ impl<'a> Binder<'a> {
                     loc,
                 ));
             }
-            for k in &keys {
-                if !order_idx.contains(k) {
-                    order_idx.push(*k);
-                    sort_keys.push(SortKey { expr: BExpr::Column(*k), desc: false, nulls_first: false });
-                }
-            }
+            // (the planner sorts by the other ones after those)
         }
 
         // the window definitions, after the target list and ORDER BY
@@ -1223,7 +1218,7 @@ impl<'a> Binder<'a> {
                 }
                 plan = project_sets(plan, below);
             }
-            plan = Plan::Agg { input: Box::new(plan), group_keys: agg.group_exprs, sets: agg.sets, aggs: agg.aggs };
+            plan = Plan::Agg { input: Box::new(plan), group_keys: agg.group_exprs, sets: agg.sets, aggs: agg.aggs, how: Default::default() };
             if let Some(h) = having {
                 plan = Plan::Filter { input: Box::new(plan), qual: h };
             }
@@ -1275,7 +1270,7 @@ impl<'a> Binder<'a> {
             plan = Plan::Sort { input: Box::new(plan), keys: sort_keys, presorted: 0 };
         }
         if !distinct_on.is_empty() {
-            plan = Plan::DistinctOn { input: Box::new(plan), keys: distinct_on.iter().map(|(i, _)| *i).collect() };
+            plan = Plan::DistinctOn { input: Box::new(plan), keys: distinct_on.iter().map(|(i, _)| *i).collect(), sorted: false };
         }
         if let Some(top) = after {
             plan = project_sets(plan, top);
@@ -4246,7 +4241,7 @@ fn window_agg_plan(input: Plan, windows: Vec<WindowClause>, mut funcs: Vec<WinFu
     }
     let mut ws: Vec<Option<WindowClause>> = windows.into_iter().map(Some).collect();
     let windows = order.iter().map(|&i| ws[i].take().unwrap()).collect();
-    Plan::WindowAgg { input: Box::new(input), windows, funcs }
+    Plan::WindowAgg { input: Box::new(input), windows, funcs, sorted: false }
 }
 
 /// Does a bound expression reference the current input row?
@@ -4568,7 +4563,7 @@ fn plan_refs(p: &Plan, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> bool
                 || aggs.iter().any(|a| a.args.iter().any(e) || a.filter.as_ref().is_some_and(e) || a.order.iter().any(|k| e(&k.expr)))
         }
         Plan::Project { input, exprs } => plan_refs(input, depth, hit) || exprs.iter().any(e),
-        Plan::WindowAgg { input, windows, funcs } => {
+        Plan::WindowAgg { input, windows, funcs, .. } => {
             plan_refs(input, depth, hit)
                 || windows.iter().any(|w| {
                     w.partition.iter().any(e)

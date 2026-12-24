@@ -346,7 +346,7 @@ impl<'a> Coster<'a> {
             }
         }
         // the keys of groups are in the target list, used or not
-        if matches!(ex.sname, "Aggregate" | "Unique" | "WindowAgg") || !ex.projects {
+        if matches!(ex.sname, "Aggregate" | "Group" | "Unique" | "WindowAgg") || !ex.projects {
             let mut keys = Vec::new();
             for p in &ex.props {
                 if matches!(p.1, Prop::Keys(_) | Prop::Sets(_) | Prop::Window { .. }) {
@@ -356,7 +356,7 @@ impl<'a> Coster<'a> {
             if ex.sname == "WindowAgg" {
                 let mut x = &*ex;
                 while let [c] = &x.children[..]
-                    && matches!(c.sname, "WindowAgg" | "Sort")
+                    && matches!(c.sname, "WindowAgg" | "Sort" | "Incremental Sort")
                 {
                     if c.sname == "WindowAgg" {
                         c.props.iter().filter(|p| matches!(p.1, Prop::Window { .. })).for_each(|p| prop_nodes(&p.1, &mut keys));
@@ -379,7 +379,7 @@ impl<'a> Coster<'a> {
         // make_group_input_target(): the keys that are expressions are
         // computed below
         let mut keys: Vec<Node> = Vec::new();
-        if ex.sname == "Aggregate" {
+        if matches!(ex.sname, "Aggregate" | "Group") {
             for p in ex.props.iter().filter(|p| matches!(p.1, Prop::Keys(_) | Prop::Sets(_))) {
                 let mut v = Vec::new();
                 prop_nodes(&p.1, &mut v);
@@ -512,9 +512,6 @@ impl<'a> Coster<'a> {
             ex.cost = Cost { startup: a.startup, total: a.total + 10.0 * b.total + conf.cpu_tuple * rows, rows, width: a.width.max(b.width) };
             return rels;
         }
-        if ex.sname == "Aggregate" && ex.children[0].sname == "Sort" {
-            ex.children[0].for_aggregates = true;
-        }
         // preprocess_rowmarks()
         self.changes |= ex.sname == "LockRows";
         for c in &mut ex.children {
@@ -559,7 +556,7 @@ impl<'a> Coster<'a> {
                     width: self.width(target),
                 }
             }
-            "Aggregate" => self.aggregate(ex, input, target),
+            "Aggregate" | "Group" => self.aggregate(ex, input, target),
             "WindowAgg" => self.window(ex, input, target),
             "SetOp" => self.set_op(ex, target),
             "Subquery Scan" => {
@@ -628,7 +625,7 @@ impl<'a> Coster<'a> {
             top = &top.children[0];
         }
         let sets = top.sname == "SetOp" || top.members || top.props.iter().any(|p| matches!(p.1, Prop::Sets(_)));
-        if top.sname == "Aggregate" && top.strategy != Some("Plain") {
+        if matches!(top.sname, "Aggregate" | "Group") && top.strategy != Some("Plain") {
             keys = Some(prop(top, "Group Key").into_iter().map(norm).collect());
         }
         let column = |e: &Node| {
@@ -854,7 +851,7 @@ impl<'a> Coster<'a> {
             while matches!(x.sname, "Limit" | "Sort") && x.children.len() == 1 {
                 x = &x.children[0];
             }
-            matches!(x.sname, "Aggregate" | "Unique")
+            matches!(x.sname, "Aggregate" | "Group" | "Unique")
         };
         let groups = |x: &Ex| if grouped(x) { x.cost.rows } else { self.est.num_groups(&x.output.iter().map(strip_below).collect::<Vec<_>>(), x.cost.rows, &set_rows) };
         let command = ex.command.unwrap_or("");
@@ -953,7 +950,12 @@ impl<'a> Coster<'a> {
             let union = ex.children[0].members && ex.children[0].set_op;
             let groups = if union { input.rows } else { groups(&keys) };
             partitions = if how == 'h' { Some(self.conf.agg_partitions(groups, n, input.width, space)) } else { None };
-            kept(self.conf.agg(how, input, keys.len(), groups, trans, fin, n, space))
+            if ex.sname == "Group" {
+                // cost_group()
+                kept(Cost { total: input.total + self.conf.cpu_operator * input.rows * keys.len() as f64, rows: groups, ..input })
+            } else {
+                kept(self.conf.agg(how, input, keys.len(), groups, trans, fin, n, space))
+            }
         };
         ex.partitions = partitions;
         self.project_upper(c, target)

@@ -9,7 +9,7 @@ use crate::analyze::{SessionInfo, is_correlated};
 use crate::ast::{SetOp, WaitPolicy};
 use crate::catalog::{Catalog, Row};
 use crate::error::{PgError, PgResult, code};
-use crate::explain::{Instr, Instrumentation, node_key};
+use crate::explain::{Instr, SortInfo, Instrumentation, node_key};
 use crate::pg_err;
 use crate::plan::*;
 use crate::storage::{KeyRange, RowLock, Storage, Txn};
@@ -199,6 +199,94 @@ impl Ord for Key {
     }
 }
 
+/// What EXPLAIN ANALYZE says of a sort: how tuplesort.c would have done it in
+/// memory (nothing is written to disk here), and in which groups
+/// nodeIncrementalSort.c would have
+struct SortCount {
+    incremental: bool,
+    bound: Option<usize>,
+    /// full groups, and those with one value of the first keys
+    out: [SortInfo; 2],
+    /// what is in the sort now: (rows, bytes) for each value of the first keys
+    now: Vec<(usize, usize)>,
+    /// reading one large group
+    prefix: bool,
+    done: usize,
+}
+
+impl SortCount {
+    fn new(incremental: bool, bound: Option<usize>) -> SortCount {
+        SortCount { incremental, bound, out: Default::default(), now: vec![], prefix: false, done: 0 }
+    }
+
+    fn left(&self) -> usize {
+        self.bound.map_or(usize::MAX, |b| b.saturating_sub(self.done))
+    }
+
+    fn rows(&self) -> usize {
+        self.now.iter().map(|n| n.0).sum()
+    }
+
+    /// (`new`: the first keys have another value than in the row before)
+    fn row(&mut self, r: &Row, new: bool) {
+        const MIN: usize = 32;
+        const MAX: usize = 64;
+        // (what palloc() takes for a MinimalTuple; one that may be freed
+        // before the end has a header, too)
+        let bytes = 16 + r.iter().map(bytes_of).sum::<usize>();
+        let bytes = if self.bound.is_some() { bytes.next_power_of_two() + 8 } else { bytes.next_multiple_of(8) };
+        if new && (self.prefix || self.rows() >= self.left().min(MIN)) {
+            let rows = self.rows();
+            self.sorted();
+            self.done += rows;
+            self.now.clear();
+            self.prefix = false;
+        }
+        if new || self.now.is_empty() {
+            self.now.push((0, 0));
+        }
+        let last = self.now.last_mut().expect("just made");
+        last.0 += 1;
+        last.1 += bytes;
+        if self.incremental && !self.prefix && self.rows() > MAX {
+            // switchToPresortedPrefixMode(): each value gets a sort of its own
+            let heap = self.sorted();
+            let mut left = if heap { self.left() } else { usize::MAX };
+            let groups = std::mem::take(&mut self.now);
+            self.prefix = true;
+            for (k, g) in groups.iter().enumerate() {
+                self.now = vec![(g.0.min(left), g.1)];
+                left -= g.0.min(left);
+                if k + 1 == groups.len() || left == 0 {
+                    break;
+                }
+                self.sorted();
+                self.done += g.0;
+            }
+        }
+    }
+
+    /// tuplesort_performsort(): was a heap of the first rows enough?
+    fn sorted(&mut self) -> bool {
+        let (rows, bytes) = self.now.iter().fold((0, 0), |a, n| (a.0 + n.0, a.1 + n.1));
+        let bound = self.bound.map(|_| self.left()).filter(|b| !self.incremental || self.prefix || *b < 32);
+        let heap = bound.is_some_and(|b| rows > 2 * b);
+        let kept = if heap { bound.unwrap_or(1).max(1) } else { rows };
+        let slots = if heap { 2 * kept + 1 } else { rows };
+        let bytes = (24 * slots.next_power_of_two().max(1024) + bytes / rows.max(1) * kept) as u64;
+        self.out[usize::from(self.prefix)].add(SortInfo { groups: 1, methods: if heap { 1 } else { 2 }, total: bytes.div_ceil(1024), peak: bytes.div_ceil(1024) });
+        heap
+    }
+
+    /// `more`: the rows left will be sorted, too
+    fn done(mut self, more: bool) -> [SortInfo; 2] {
+        if more && (!self.now.is_empty() || !self.incremental) {
+            self.sorted();
+        }
+        self.out
+    }
+}
+
 /// About how many bytes a value takes
 fn bytes_of(d: &Datum) -> usize {
     match d {
@@ -207,7 +295,7 @@ fn bytes_of(d: &Datum) -> usize {
         Datum::Int2(_) => 2,
         Datum::Int4(_) | Datum::Float4(_) | Datum::Date(_) | Datum::Oid(_) => 4,
         Datum::Int8(_) | Datum::Float8(_) | Datum::Timestamp(_) | Datum::TimestampTz(_) => 8,
-        Datum::Text(s) => s.len() + 4,
+        Datum::Text(s) => s.len() + if s.len() < 127 { 1 } else { 4 },
         Datum::Bytea(b) => b.len() + 4,
         d => d.to_text().map_or(16, |t| t.len() + 16),
     }
@@ -836,8 +924,29 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             }
             Ok(true)
         }
-        Plan::Agg { input, group_keys, sets, aggs } => push_all(exec_agg(input, group_keys, sets, aggs, ctx, outer)?, sink),
-        Plan::WindowAgg { input, windows, funcs } => {
+        Plan::Agg { input, group_keys, sets, aggs, how } => exec_agg(input, group_keys, sets, aggs, how.sorted, ctx, outer, sink),
+        Plan::WindowAgg { input, windows, funcs, sorted: true } if !windows[0].partition.is_empty() && windows.iter().all(|w| w.partition == windows[0].partition) => {
+            // one partition after the other
+            let mut rows: Vec<Row> = Vec::new();
+            let mut key: Vec<Datum> = Vec::new();
+            let more = run(input, ctx, outer, &mut |r| {
+                let k = windows[0].partition.iter().map(|e| eval(e, &r, ctx, outer)).collect::<PgResult<Vec<_>>>()?;
+                if !rows.is_empty() && k.iter().zip(&key).any(|(a, b)| compare_datums(a, b) != Ordering::Equal) {
+                    let done = crate::node_window::exec_window_agg(std::mem::take(&mut rows), windows, funcs, ctx, outer)?;
+                    if !push_all(done, sink)? {
+                        return Ok(false);
+                    }
+                }
+                key = k;
+                rows.push(r);
+                Ok(true)
+            })?;
+            if !more {
+                return Ok(false);
+            }
+            push_all(crate::node_window::exec_window_agg(rows, windows, funcs, ctx, outer)?, sink)
+        }
+        Plan::WindowAgg { input, windows, funcs, .. } => {
             let rows = exec_plan(input, ctx, outer)?;
             push_all(crate::node_window::exec_window_agg(rows, windows, funcs, ctx, outer)?, sink)
         }
@@ -895,7 +1004,17 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             }
             sink(o)
         }),
-        Plan::DistinctOn { input, keys } => {
+        Plan::DistinctOn { input, keys, sorted: true } => {
+            let mut last: Option<Vec<Datum>> = None;
+            run(input, ctx, outer, &mut |r| {
+                if last.as_ref().is_some_and(|l| keys.iter().zip(l).all(|(k, l)| compare_datums(&r[*k], l) == Ordering::Equal)) {
+                    return Ok(true);
+                }
+                last = Some(keys.iter().map(|k| r[*k].clone()).collect());
+                sink(r)
+            })
+        }
+        Plan::DistinctOn { input, keys, .. } => {
             let mut seen = BTreeSet::new();
             run(input, ctx, outer, &mut |r| if seen.insert(Key(keys.iter().map(|&k| r[k].clone()).collect())) { sink(r) } else { Ok(true) })
         }
@@ -915,6 +1034,7 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                 Ordering::Equal
             };
             let mut keyed: Vec<(Vec<Datum>, Row)> = Vec::new();
+            let mut count = ctx.instr.map(|_| SortCount::new(*presorted > 0, bound));
             // the rows with the same first keys come together, and are
             // sorted on their own (nodeIncrementalSort.c)
             let mut done = 0;
@@ -923,7 +1043,11 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                 for key in keys {
                     k.push(eval(&key.expr, &r, ctx, outer)?);
                 }
-                if *presorted > 0 && keyed.first().is_some_and(|f| (0..*presorted).any(|i| compare_datums(&f.0[i], &k[i]) != Ordering::Equal)) {
+                let new = *presorted > 0 && keyed.first().is_some_and(|f| (0..*presorted).any(|i| compare_datums(&f.0[i], &k[i]) != Ordering::Equal));
+                if let Some(c) = &mut count {
+                    c.row(&r, new);
+                }
+                if new {
                     keyed.sort_by(order);
                     done += keyed.len();
                     if !push_all(keyed.drain(..).map(|(_, r)| r), sink)? {
@@ -939,6 +1063,9 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                 }
                 Ok(true)
             })?;
+            if let (Some(c), Some(instr)) = (count, ctx.instr) {
+                instr.add(node_key(p), Instr { sort: c.done(more), ..Default::default() });
+            }
             if !more {
                 return Ok(false);
             }
@@ -1260,7 +1387,11 @@ pub fn presorted_aggregates<'a>(keys: &'a [BExpr], aggs: &'a [AggSpec]) -> (Vec<
     (best, presorted)
 }
 
-fn exec_agg(input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &[AggSpec], ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec<Row>> {
+/// `in_order`: the input is sorted by the keys, and by what
+/// presorted_aggregates() asks for after them: the groups come one after the
+/// other
+#[allow(clippy::too_many_arguments)]
+fn exec_agg(input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &[AggSpec], in_order: bool, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> PgResult<bool> {
     use crate::node_agg as na;
     struct Group {
         states: Vec<na::PerGroup>,
@@ -1276,6 +1407,7 @@ fn exec_agg(input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &[AggSpec],
     let whole = [(0..keys.len()).collect::<Vec<usize>>()];
     let each: &[Vec<usize>] = if sets.is_empty() { &whole } else { sets };
     let mut sorted = Vec::new();
+    let sort = if in_order { vec![] } else { sort };
     if !sort.is_empty() {
         // the Sort below the Agg node
         let mut keyed = Vec::new();
@@ -1304,6 +1436,48 @@ fn exec_agg(input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &[AggSpec],
         pending: vec![Vec::new(); aggs.len()],
     };
     let same = |a: &[Datum], b: &[Datum]| a.iter().zip(b).all(|(x, y)| (x.is_null() && y.is_null()) || (!x.is_null() && !y.is_null() && compare_datums(x, y) == Ordering::Equal));
+    let finish = |n: usize, k: Key, mut g: Group| -> PgResult<Row> {
+        for (i, a) in aggs.iter().enumerate() {
+            if g.pending[i].is_empty() {
+                continue;
+            }
+            let mut inputs = std::mem::take(&mut g.pending[i]);
+            let dirs: Vec<(bool, bool)> =
+                if a.distinct && a.order.is_empty() { vec![(false, false); a.args.len()] } else { a.order.iter().map(|k| (k.desc, k.nulls_first)).collect() };
+            inputs.sort_by(|x, y| {
+                for (n, (desc, nf)) in dirs.iter().enumerate() {
+                    let c = sort_cmp(&x.0[n], &y.0[n], *desc, *nf);
+                    if c != Ordering::Equal {
+                        return c;
+                    }
+                }
+                Ordering::Equal
+            });
+            let mut prev: Option<Vec<Datum>> = None;
+            for (_, args) in inputs {
+                if a.distinct {
+                    if prev.as_ref().is_some_and(|p| same(p, &args)) {
+                        continue;
+                    }
+                    prev = Some(args.clone());
+                }
+                na::advance(&a.def, &mut g.states[i], &args, &a.arg_type)?;
+            }
+        }
+        let mut row = k.0;
+        if !sets.is_empty() {
+            let mut all = vec![Datum::Null; keys.len()];
+            for (&i, d) in each[n].iter().zip(row) {
+                all[i] = d;
+            }
+            all.push(Datum::Int4(n as i32));
+            row = all;
+        }
+        for (a, s) in aggs.iter().zip(&g.states) {
+            row.push(na::finalize(&a.def, s, &a.arg_type)?);
+        }
+        Ok(row)
+    };
     let mut groups: Vec<BTreeMap<Key, Group>> = each.iter().map(|_| BTreeMap::new()).collect();
     let mut advance = |r: Row| -> PgResult<bool> {
         let r = &r;
@@ -1311,6 +1485,14 @@ fn exec_agg(input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &[AggSpec],
         for e in keys {
             k.push(eval(e, r, ctx, outer)?);
         }
+        let k_now = Key(k);
+        if in_order && groups[0].first_key_value().is_some_and(|g| *g.0 != k_now) {
+            let (key, g) = groups[0].pop_first().expect("tested");
+            if !sink(finish(0, key, g)?)? {
+                return Ok(false);
+            }
+        }
+        let mut k = k_now.0;
         // what each aggregate gets of the row: its arguments, and what it
         // sorts them by (process_ordered_aggregate_*(): by themselves for
         // DISTINCT)
@@ -1362,10 +1544,9 @@ fn exec_agg(input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &[AggSpec],
         }
         Ok(true)
     };
-    if sort.is_empty() {
-        run(input, ctx, outer, &mut advance)?;
-    } else {
-        push_all(sorted, &mut advance)?;
+    let more = if sort.is_empty() { run(input, ctx, outer, &mut advance)? } else { push_all(sorted, &mut advance)? };
+    if !more {
+        return Ok(false);
     }
     // plain aggregation over an empty input still yields one row
     // (and so does an empty grouping set)
@@ -1379,49 +1560,10 @@ fn exec_agg(input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &[AggSpec],
     // has them
     let mut order: Vec<(usize, BTreeMap<Key, Group>)> = groups.into_iter().enumerate().collect();
     order.sort_by_key(|(n, _)| if each[*n].is_empty() { 0 } else { usize::MAX - each[*n].len() });
-    for (n, k, mut g) in order.into_iter().flat_map(|(n, groups)| groups.into_iter().map(move |(k, g)| (n, k, g))) {
-        for (i, a) in aggs.iter().enumerate() {
-            if g.pending[i].is_empty() {
-                continue;
-            }
-            let mut inputs = std::mem::take(&mut g.pending[i]);
-            let dirs: Vec<(bool, bool)> =
-                if a.distinct && a.order.is_empty() { vec![(false, false); a.args.len()] } else { a.order.iter().map(|k| (k.desc, k.nulls_first)).collect() };
-            inputs.sort_by(|x, y| {
-                for (n, (desc, nf)) in dirs.iter().enumerate() {
-                    let c = sort_cmp(&x.0[n], &y.0[n], *desc, *nf);
-                    if c != Ordering::Equal {
-                        return c;
-                    }
-                }
-                Ordering::Equal
-            });
-            let mut prev: Option<Vec<Datum>> = None;
-            for (_, args) in inputs {
-                if a.distinct {
-                    if prev.as_ref().is_some_and(|p| same(p, &args)) {
-                        continue;
-                    }
-                    prev = Some(args.clone());
-                }
-                na::advance(&a.def, &mut g.states[i], &args, &a.arg_type)?;
-            }
-        }
-        let mut row = k.0;
-        if !sets.is_empty() {
-            let mut all = vec![Datum::Null; keys.len()];
-            for (&i, d) in each[n].iter().zip(row) {
-                all[i] = d;
-            }
-            all.push(Datum::Int4(n as i32));
-            row = all;
-        }
-        for (a, s) in aggs.iter().zip(&g.states) {
-            row.push(na::finalize(&a.def, s, &a.arg_type)?);
-        }
-        out.push(row);
+    for (n, k, g) in order.into_iter().flat_map(|(n, groups)| groups.into_iter().map(move |(k, g)| (n, k, g))) {
+        out.push(finish(n, k, g)?);
     }
-    Ok(out)
+    push_all(out, sink)
 }
 
 // ----------------------------------------------------------------------

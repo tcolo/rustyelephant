@@ -747,19 +747,21 @@ fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
         }
         Plan::Filter { input, qual } => Plan::Filter { input: b(input), qual: e(qual) },
         Plan::OneTimeFilter { input, qual } => Plan::OneTimeFilter { input: b(input), qual: e(qual) },
-        Plan::Agg { input, group_keys, sets, aggs } => Plan::Agg {
+        Plan::Agg { input, group_keys, sets, aggs, how } => Plan::Agg {
+            how: how.clone(),
             sets: sets.clone(),
             input: b(input),
             group_keys: es(group_keys),
             aggs: aggs.iter().map(|a| AggSpec { args: es(&a.args), filter: a.filter.as_ref().map(e), order: keys(&a.order), ..a.clone() }).collect(),
         },
-        Plan::WindowAgg { input, windows, funcs } => {
+        Plan::WindowAgg { input, windows, funcs, sorted } => {
             let bound = |f: &FrameBoundSpec| match f {
                 FrameBoundSpec::Preceding(x) => FrameBoundSpec::Preceding(e(x)),
                 FrameBoundSpec::Following(x) => FrameBoundSpec::Following(e(x)),
                 f => f.clone(),
             };
             Plan::WindowAgg {
+                sorted: *sorted,
                 input: b(input),
                 windows: windows
                     .iter()
@@ -775,7 +777,7 @@ fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
         }
         Plan::Project { input, exprs } => Plan::Project { input: b(input), exprs: es(exprs) },
         Plan::Unique { input, width } => Plan::Unique { input: b(input), width: *width },
-        Plan::DistinctOn { input, keys } => Plan::DistinctOn { input: b(input), keys: keys.clone() },
+        Plan::DistinctOn { input, keys, sorted } => Plan::DistinctOn { input: b(input), keys: keys.clone(), sorted: *sorted },
         Plan::Sort { input, keys: k, presorted } => Plan::Sort { input: b(input), keys: keys(k), presorted: *presorted },
         Plan::Limit { input, limit, offset } => Plan::Limit { input: b(input), limit: limit.as_ref().map(e), offset: offset.as_ref().map(e) },
         Plan::SetOp { op, all, left, right } => Plan::SetOp { op: *op, all: *all, left: b(left), right: b(right) },

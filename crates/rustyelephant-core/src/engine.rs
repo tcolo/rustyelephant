@@ -662,6 +662,8 @@ pub(crate) fn planner_settings(settings: &std::collections::BTreeMap<String, Str
             incsort: on("enable_incremental_sort"),
             memoize: on("enable_memoize"),
             selfjoin: on("enable_self_join_elimination"),
+            groupkeys: on("enable_group_by_reordering"),
+            distinctkeys: on("enable_distinct_reordering"),
         },
     }
 }

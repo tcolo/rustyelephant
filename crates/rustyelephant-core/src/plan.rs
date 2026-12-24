@@ -381,15 +381,17 @@ pub enum Plan {
     /// With no group keys, always yields exactly one row (plain aggregation).
     /// `sets`: the keys of each grouping set. The others are NULL in its
     /// rows, and the last key is not one: it is the number of the set.
-    Agg { input: Box<Plan>, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, aggs: Vec<AggSpec> },
+    Agg { input: Box<Plan>, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, aggs: Vec<AggSpec>, how: Grouping },
     /// WindowAgg nodes (one per window clause, in processing order)
-    WindowAgg { input: Box<Plan>, windows: Vec<WindowClause>, funcs: Vec<WinFunc> },
+    /// `sorted`: the input is in the order that the first one wants
+    WindowAgg { input: Box<Plan>, windows: Vec<WindowClause>, funcs: Vec<WinFunc>, sorted: bool },
     Project { input: Box<Plan>, exprs: Vec<BExpr> },
     /// DISTINCT over the first `width` columns
     Unique { input: Box<Plan>, width: usize },
     /// DISTINCT ON: the first row (in the input's order) of each group of
     /// equal `keys` columns
-    DistinctOn { input: Box<Plan>, keys: Vec<usize> },
+    /// `sorted`: rows with equal keys come together
+    DistinctOn { input: Box<Plan>, keys: Vec<usize>, sorted: bool },
     /// `presorted`: the input is in the order of so many of the keys
     Sort { input: Box<Plan>, keys: Vec<SortKey>, presorted: usize },
     Limit { input: Box<Plan>, limit: Option<BExpr>, offset: Option<BExpr> },
@@ -449,6 +451,16 @@ pub enum Plan {
         /// an index-only scan: see `Plan::IndexScan`
         only: bool,
     },
+}
+
+/// How the groups of an aggregation are found
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Grouping {
+    /// the input is sorted by the keys (and by what ordered aggregates want
+    /// after them): each group's rows come together
+    pub sorted: bool,
+    /// the keys that matter, in that order (None: all, not planned)
+    pub by: Option<Vec<usize>>,
 }
 
 /// Memoize
