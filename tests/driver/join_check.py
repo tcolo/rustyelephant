@@ -144,6 +144,8 @@ S = [
     "set enable_incremental_sort=off;",
     "set enable_self_join_elimination=off;",
     "set work_mem='64kB';set enable_hashjoin=off;set enable_mergejoin=off;",
+    "set work_mem='64kB';",
+    "set work_mem='64kB';set enable_mergejoin=off;set enable_nestloop=off;",
 ]
 qs = []
 for i in range(n):

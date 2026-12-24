@@ -333,6 +333,42 @@ fn shortest(s: &str) -> (String, i32) {
     (m.replace(['.', '-'], ""), e.parse().unwrap())
 }
 
+/// The digits that Ryu finds, as PostgreSQL has it. `{:e}` is different in
+/// two cases:
+/// - where the value is right between two numbers of as many digits, Ryu
+///   takes the even one, `{:e}` the higher one (`{:.*e}` rounds to even)
+/// - a number right between this value and the next one is read as one of
+///   them; Ryu does not count on that (acceptBounds)
+macro_rules! ryu {
+    ($v:expr, $t:ty) => {{
+        let is = |s: &str| s.parse::<$t>() == Ok($v);
+        let (mut d, mut e) = shortest(&format!("{:e}", $v));
+        // (the higher one of an even and an odd digit is odd)
+        if d.ends_with(['1', '3', '5', '7', '9']) {
+            let even = format!("{:.*e}", d.len() - 1, $v);
+            let (d2, e2) = shortest(&even);
+            if e2 == e && is(&even) {
+                d = d2;
+            }
+        }
+        // only numbers without a fraction can have so few digits there
+        if $v.abs() >= (1u64 << (<$t>::MANTISSA_DIGITS - 3)) as $t {
+            let sign = if $v < 0.0 { "-" } else { "" };
+            // a little further from zero, and a little nearer to it
+            let inside = |d: &str, e: i32| {
+                let n: u64 = d.parse().unwrap_or(0);
+                let e = e - d.len() as i32 + 1 - 20;
+                is(&format!("{sign}{n}00000000000000000001e{e}")) && is(&format!("{sign}{}99999999999999999999e{e}", n - 1))
+            };
+            while d.len() < 17 && !inside(&d, e) {
+                let (d2, e2) = shortest(&format!("{:.*e}", d.len(), $v));
+                (d, e) = (d2, e2);
+            }
+        }
+        (d, e)
+    }};
+}
+
 /// to_chars() of d2s.c / f2s.c: fixed-point when -4 <= exp < limit,
 /// otherwise d.ddde+XX
 fn to_chars(neg: bool, digits: &str, exp: i32, limit: i32) -> String {
@@ -397,7 +433,7 @@ pub fn float8out(v: f64) -> String {
     if let Some(s) = special(v) {
         return s;
     }
-    let (d, e) = shortest(&format!("{:e}", v));
+    let (d, e) = ryu!(v, f64);
     to_chars(v < 0.0, &d, e, 15)
 }
 
@@ -406,7 +442,7 @@ pub fn float4out(v: f32) -> String {
     if let Some(s) = special(v as f64) {
         return s;
     }
-    let (d, e) = shortest(&format!("{:e}", v));
+    let (d, e) = ryu!(v, f32);
     to_chars(v < 0.0, &d, e, 6)
 }
 

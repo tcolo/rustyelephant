@@ -2780,7 +2780,7 @@ impl<'a> Planner<'a> {
                             let c = (0..*keys).find(|i| self.classes[k.class].members.iter().any(|m| m.0 == BExpr::Column(columns[*i]))).expect("a key");
                             SortKey { expr: BExpr::Column(c), desc: false, nulls_first: false }
                         };
-                        let p = if sort.is_empty() { p } else { Plan::Sort { input: Box::new(p), keys: sort.iter().map(place).collect(), presorted: *presorted } };
+                        let p = if sort.is_empty() { p } else { Plan::Sort { input: Box::new(p), keys: sort.iter().map(place).collect(), presorted: *presorted, keep: None } };
                         Plan::DistinctOn { input: Box::new(p), keys: (0..*keys).collect(), sorted: true }
                     }
                 };
@@ -2834,7 +2834,13 @@ impl<'a> Planner<'a> {
                         let (mut left, mut right) = (left, right);
                         let method = match how {
                             How::Loop { keep } => Method::Loop { keep: *keep },
-                            How::Hash => Method::Hash,
+                            How::Hash => {
+                                let (buckets, batches) = self.conf.hash_table(j.inner.cost.rows, j.inner.cost.width);
+                                let rels = |c: &[usize]| c.iter().fold(0, |a, c| a | bit(leaf_of(&self.leaves, *c)));
+                                let (lr, rr) = (rels(&columns[..left_width]), rels(&columns[left_width..]));
+                                let keep = columns.iter().enumerate().filter(|(i, c)| self.needed.get(**c).is_none_or(|n| n & !(if *i < left_width { lr } else { rr }) != 0)).map(|c| c.0).collect();
+                                Method::Hash(Arc::new(HashPlan { buckets: buckets as u32, batches: batches as u32, keep: Some(Arc::new(keep)) }))
+                            }
                             How::Merge { clauses, outer_sort, presorted, inner_sort, keys, keep } => {
                                 let rels = |c: &[usize]| c.iter().fold(0, |a, c| a | bit(leaf_of(&self.leaves, *c)));
                                 let (lr, rr) = (rels(&columns[..left_width]), rels(&columns[left_width..]));
@@ -2860,7 +2866,12 @@ impl<'a> Planner<'a> {
                                         let e = member(k, side);
                                         SortKey { expr: if right { local(&e) } else { here(&e) }, desc: k.desc, nulls_first: k.nulls_first }
                                     };
-                                    Plan::Sort { input: Box::new(p), keys: keys.iter().map(key).collect(), presorted }
+                                    {
+                                        // (what the join or a plan above reads)
+                                        let from = if right { &columns[left_width..] } else { &columns[..left_width] };
+                                        let keep = Some(Arc::new((0..from.len()).filter(|i| self.needed.get(from[*i]).is_none_or(|n| n & !side != 0)).collect()));
+                                        Plan::Sort { input: Box::new(p), keys: keys.iter().map(key).collect(), presorted, keep }
+                                    }
                                 };
                                 left = sort(left, outer_sort, *presorted, lr, false);
                                 right = sort(right, inner_sort, 0, rr, true);

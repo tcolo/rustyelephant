@@ -38,6 +38,9 @@ impl<'a> Reader<'a> {
         self.pos += n;
         Some(s)
     }
+    pub fn peek(&self) -> Option<u8> {
+        self.buf.get(self.pos).copied()
+    }
     pub fn u8(&mut self) -> Option<u8> {
         self.take(1).map(|b| b[0])
     }

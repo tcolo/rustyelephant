@@ -1312,8 +1312,13 @@ pub(crate) fn check_setting(name: &str, value: &str) -> PgResult<String> {
                 Err(_) => return pg_err!(code::INVALID_PARAMETER_VALUE, "invalid value for parameter \"{name}\": \"{value}\""),
             }
         }
-        "work_mem" | "effective_cache_size" => {
-            let (unit, least, label) = if name == "work_mem" { (1024.0, 64.0, " kB") } else { (8192.0, 1.0, "") };
+        "temp_file_limit" if value.trim() == "-1" => "-1".to_string(),
+        "work_mem" | "effective_cache_size" | "temp_file_limit" => {
+            let (unit, least, label) = match name {
+                "work_mem" => (1024.0, 64.0, " kB"),
+                "temp_file_limit" => (1024.0, -1.0, " kB"),
+                _ => (8192.0, 1.0, ""),
+            };
             let Some(bytes) = crate::costsize::memory_setting(value, unit) else {
                 let e = PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"{name}\": \"{value}\""));
                 return Err(if value.trim_start().starts_with(|c: char| c.is_ascii_digit()) { e.with_hint("Valid units for this parameter are \"B\", \"kB\", \"MB\", \"GB\", and \"TB\".") } else { e });
@@ -1614,6 +1619,7 @@ pub(crate) fn default_settings() -> BTreeMap<String, String> {
         ("cpu_operator_cost", "0.0025"),
         ("effective_cache_size", "4GB"),
         ("work_mem", "4MB"),
+        ("temp_file_limit", "-1"),
         ("hash_mem_multiplier", "2"),
         ("transaction_isolation", "read committed"),
         ("transaction_read_only", "off"),
@@ -1719,6 +1725,12 @@ impl RowSource for TxnRows<'_> {
     fn scan_after(&self, table: &str, key: Vec<Datum>) -> PgResult<Vec<Row>> {
         let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
         self.storage.scan_after(self.txn, t.oid, key)
+    }
+
+    fn scan_next(&self, table: &str, key: Vec<Datum>, n: usize) -> PgResult<(Vec<Row>, Option<Vec<Datum>>)> {
+        let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
+        let (rows, next) = self.storage.scan_some(self.txn, t.oid, &KeyRange { lo: Some((key, false)), hi: None }, false, n)?;
+        Ok((rows.into_iter().map(|r| r.1).collect(), next))
     }
 
     fn index_scan(&self, table: &str, index: &str, range: &KeyRange) -> PgResult<Vec<Row>> {
@@ -3183,6 +3195,9 @@ impl Session {
                 Ok(ExecResult::command("RESET"))
             }
             Statement::Reset { name } => {
+                if let Some(n) = name {
+                    crate::guc_names::check_permission(n, &cat.sec, info.me.role)?;
+                }
                 let names: Vec<String> = match name {
                     Some(n) => vec![n.to_lowercase()],
                     None => default_settings().keys().filter(|k| !TXN_SETTINGS.contains(&k.as_str())).cloned().chain(["timezone".to_string()]).chain(self.settings.keys().filter(|k| k.contains('.')).cloned()).collect(),
@@ -3221,12 +3236,14 @@ impl Session {
             }
             Statement::Set { name, value } => {
                 let name = name.to_lowercase();
+                crate::guc_names::check_permission(&name, &cat.sec, info.me.role)?;
                 let value = if value.eq_ignore_ascii_case("default") { self.default_setting(&name) } else { value.clone() };
                 self.apply_setting(&name, &value, false)?;
                 Ok(ExecResult::command("SET"))
             }
             Statement::SetLocal { name, value } => {
                 let name = name.to_lowercase();
+                crate::guc_names::check_permission(&name, &cat.sec, info.me.role)?;
                 let value = if value.eq_ignore_ascii_case("default") { self.default_setting(&name) } else { value.clone() };
                 if self.autocommit_stmt {
                     check_setting(&name, &value)?;
@@ -5764,7 +5781,7 @@ fn program_read(cmd: &str) -> PgResult<Vec<u8>> {
 }
 
 /// strerror() for file errors
-fn io_message(e: &std::io::Error) -> String {
+pub(crate) fn io_message(e: &std::io::Error) -> String {
     match e.kind() {
         std::io::ErrorKind::NotFound => "No such file or directory".into(),
         std::io::ErrorKind::PermissionDenied => "Permission denied".into(),

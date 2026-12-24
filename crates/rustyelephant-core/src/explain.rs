@@ -124,11 +124,14 @@ pub fn options(list: &[crate::ast::ExplainOption]) -> PgResult<Options> {
 #[derive(Clone, Copy, Default, Debug)]
 pub struct SortInfo {
     pub groups: u64,
-    /// 1: top-N heapsort, 2: quicksort
+    /// 1: top-N heapsort, 2: quicksort, 8: external merge
     pub methods: u8,
     /// in kB, of all groups and of the largest one
     pub total: u64,
     pub peak: u64,
+    /// the same on disk
+    pub disk: u64,
+    pub disk_peak: u64,
 }
 
 impl SortInfo {
@@ -137,10 +140,12 @@ impl SortInfo {
         self.methods |= o.methods;
         self.total += o.total;
         self.peak = self.peak.max(o.peak);
+        self.disk += o.disk;
+        self.disk_peak = self.disk_peak.max(o.disk_peak);
     }
 
     fn names(&self) -> Vec<String> {
-        [(1, "top-N heapsort"), (2, "quicksort")].iter().filter(|m| self.methods & m.0 != 0).map(|m| m.1.to_string()).collect()
+        [(1, "top-N heapsort"), (2, "quicksort"), (8, "external merge")].iter().filter(|m| self.methods & m.0 != 0).map(|m| m.1.to_string()).collect()
     }
 }
 
@@ -158,6 +163,9 @@ pub struct Instr {
     pub cache: [u64; 5],
     /// Sort; or the full and the presorted groups of an incremental sort
     pub sort: [SortInfo; 2],
+    /// a hash join: batches, bytes and buckets; HashAggregate: batches,
+    /// bytes, and kB on disk
+    pub hash: [u64; 3],
     /// time until the first row, and in all (without the consumers' time)
     pub startup: Duration,
     pub total: Duration,
@@ -185,6 +193,7 @@ impl Instrumentation {
         (0..4).for_each(|k| e.cache[k] += i.cache[k]);
         e.cache[4] = e.cache[4].max(i.cache[4]);
         (0..2).for_each(|k| e.sort[k].add(i.sort[k]));
+        (0..3).for_each(|k| e.hash[k] = e.hash[k].max(i.hash[k]));
         e.startup += i.startup;
         e.total += i.total;
     }
@@ -384,6 +393,9 @@ struct Ex {
     lookups: f64,
     /// of a hash join
     batches: f64,
+    /// Hash: whose counts are its own, and what was planned: buckets, batches
+    table_key: usize,
+    table_size: (u32, u32),
     /// a system catalog: its oid column comes first, and is unique
     has_oid: bool,
     /// the plan node of an index scan
@@ -1625,7 +1637,7 @@ impl Explainer<'_> {
                 // the equalities that the method uses
                 let hashes = |c: &BExpr| match method {
                     Method::Loop { .. } => false,
-                    Method::Auto | Method::Hash => crate::exec::hash_keys(c, lw).is_some(),
+                    Method::Auto | Method::Hash(_) => crate::exec::hash_keys(c, lw).is_some(),
                     Method::Merge(m) => crate::exec::hash_keys(c, lw).is_some_and(|k| m.keys.iter().any(|x| k.iter().any(|(a, b)| *a == x.left && *b == x.right))),
                 };
                 let (hash, rest): (Vec<&BExpr>, Vec<&BExpr>) = qual.iter().flat_map(conjuncts).partition(|c| hashes(c));
@@ -1682,7 +1694,8 @@ impl Explainer<'_> {
                         .collect();
                     ex.props.push(("Hash Cond", Prop::Upper(conds)));
                     let output = r.output.iter().cloned().map(below).collect();
-                    Ex { children: vec![r], output, derived: Some((rkey, rkey)), ..Ex::new("Hash", p) }
+                    let table_size = if let Method::Hash(h) = method { (h.buckets, h.batches) } else { (1024, 1) };
+                    Ex { children: vec![r], output, derived: Some((node_key(p) + 3, node_key(p) + 3)), table_key: node_key(p) + 3, table_size, ..Ex::new("Hash", p) }
                 };
                 if !rest.is_empty() {
                     let quals = rest.into_iter().map(|c| self.expr(c, &out, env)).collect();
@@ -1894,7 +1907,7 @@ impl Explainer<'_> {
                 let call = keys.iter().filter_map(|k| out.get(*k).cloned()).collect();
                 shown(Ex { call, children: vec![c], projects: false, ..Ex::new("Unique", p) }, out)
             }
-            Plan::Sort { input, keys, presorted } => {
+            Plan::Sort { input, keys, presorted, .. } => {
                 let (c, out) = self.child(input, env);
                 let ks: Vec<(Node, String)> = keys.iter().map(|k| (self.expr(&k.expr, &out, env), sort_options(k.desc, k.nulls_first))).collect();
                 // (without their directions)
@@ -2583,33 +2596,56 @@ impl Printer<'_> {
         if self.o.analyze && matches!(ex.sname, "Sort" | "Incremental Sort") {
             let sort = self.instr.and_then(|i| i.nodes.borrow().get(&ex.key).map(|i| i.sort)).unwrap_or_default();
             if ex.sname == "Sort" && sort[0].groups > 0 {
-                let method = sort[0].names().join(", ");
+                let (method, disk) = (sort[0].names().join(", "), sort[0].disk_peak > 0);
+                let (used, space) = if disk { (sort[0].disk_peak, "Disk") } else { (sort[0].peak, "Memory") };
                 if text {
                     self.w.spaces();
-                    self.w.buf.push_str(&format!("Sort Method: {method}  Memory: {}kB\n", sort[0].peak));
+                    self.w.buf.push_str(&format!("Sort Method: {method}  {space}: {used}kB\n"));
                 } else {
                     self.w.text("Sort Method", &method);
-                    self.w.raw("Sort Space Used", &sort[0].peak.to_string());
-                    self.w.text("Sort Space Type", "Memory");
+                    self.w.raw("Sort Space Used", &used.to_string());
+                    self.w.text("Sort Space Type", space);
                 }
             } else if ex.sname == "Incremental Sort" {
                 for (i, label) in sort.iter().zip(["Full-sort", "Pre-sorted"]).filter(|i| i.0.groups > 0) {
-                    let (names, average, peak) = (i.names(), i.total / i.groups, i.peak);
+                    let names = i.names();
+                    let spaces = [("Memory", i.total, i.peak), ("Disk", i.disk, i.disk_peak)].into_iter().filter(|s| s.2 > 0);
                     if text {
                         self.w.spaces();
                         let s = if names.len() > 1 { "s" } else { "" };
-                        self.w.buf.push_str(&format!("{label} Groups: {}  Sort Method{s}: {}  Average Memory: {average}kB  Peak Memory: {peak}kB\n", i.groups, names.join(", ")));
+                        self.w.buf.push_str(&format!("{label} Groups: {}  Sort Method{s}: {}", i.groups, names.join(", ")));
+                        for (space, total, peak) in spaces {
+                            self.w.buf.push_str(&format!("  Average {space}: {}kB  Peak {space}: {peak}kB", total / i.groups));
+                        }
+                        self.w.buf.push('\n');
                         continue;
                     }
                     let name = format!("{label} Groups");
                     self.w.open("Incremental Sort Groups", Some(&name), true);
                     self.w.raw("Group Count", &i.groups.to_string());
                     self.w.list("Sort Methods Used", &names);
-                    self.w.open("Sort Space", Some("Sort Space Memory"), true);
-                    self.w.raw("Average Sort Space Used", &average.to_string());
-                    self.w.raw("Peak Sort Space Used", &peak.to_string());
-                    self.w.close("Sort Space", true);
+                    for (space, total, peak) in spaces {
+                        self.w.open("Sort Space", Some(&format!("Sort Space {space}")), true);
+                        self.w.raw("Average Sort Space Used", &(total / i.groups).to_string());
+                        self.w.raw("Peak Sort Space Used", &peak.to_string());
+                        self.w.close("Sort Space", true);
+                    }
                     self.w.close("Incremental Sort Groups", true);
+                }
+            }
+        }
+        // show_hash_info()
+        if self.o.analyze && ex.sname == "Hash" {
+            let [batches, bytes, buckets] = self.instr.and_then(|i| i.nodes.borrow().get(&ex.table_key).map(|i| i.hash)).unwrap_or_default();
+            let ((b, n), kb) = (ex.table_size, bytes.div_ceil(1024));
+            if batches > 0 && text {
+                self.w.spaces();
+                let same = buckets == b as u64 && batches == n as u64;
+                let (b, n) = if same { (String::new(), String::new()) } else { (format!(" (originally {b})"), format!(" (originally {n})")) };
+                self.w.buf.push_str(&format!("Buckets: {buckets}{b}  Batches: {batches}{n}  Memory Usage: {kb}kB\n"));
+            } else if batches > 0 {
+                for (name, v) in [("Hash Buckets", buckets), ("Original Hash Buckets", b as u64), ("Hash Batches", batches), ("Original Hash Batches", n as u64), ("Peak Memory Usage", kb)] {
+                    self.w.raw(name, &v.to_string());
                 }
             }
         }
@@ -2646,8 +2682,24 @@ impl Printer<'_> {
             self.w.text("Filter", &s);
         }
         // show_hashagg_info()
+        let mut hashed: Vec<(&str, String, &str)> = Vec::new();
         if let Some(n) = ex.partitions.filter(|n| self.o.costs && (*n > 0 || !text)) {
-            self.w.raw("Planned Partitions", &n.to_string());
+            hashed.push(("Planned Partitions", n.to_string(), ""));
+        }
+        let [batches, bytes, disk] = self.instr.filter(|_| self.o.analyze && matches!(ex.strategy, Some("Hashed" | "Mixed"))).and_then(|i| i.nodes.borrow().get(&ex.key).map(|i| i.hash)).unwrap_or_default();
+        if batches > 0 {
+            hashed.push((if text { "Batches" } else { "HashAgg Batches" }, batches.to_string(), ""));
+            hashed.push((if text { "Memory Usage" } else { "Peak Memory Usage" }, bytes.div_ceil(1024).to_string(), "kB"));
+            if batches > 1 || !text {
+                hashed.push(("Disk Usage", disk.to_string(), "kB"));
+            }
+        }
+        if text && !hashed.is_empty() {
+            self.w.spaces();
+            let all: Vec<String> = hashed.iter().map(|(n, v, unit)| format!("{n}: {v}{unit}")).collect();
+            self.w.buf.push_str(&format!("{}\n", all.join("  ")));
+        } else {
+            hashed.iter().for_each(|(n, v, _)| self.w.raw(n, v));
         }
         if !ex.filter.is_empty() {
             say_removed(self, "Filter");

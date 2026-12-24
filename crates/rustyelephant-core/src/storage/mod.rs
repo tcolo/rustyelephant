@@ -714,6 +714,9 @@ impl Inner {
 impl Storage {
     /// Open (or initialize) a data directory; `None` keeps everything in memory.
     pub fn open(dir: Option<&Path>, opts: Options) -> PgResult<Storage> {
+        if let Some(d) = dir {
+            crate::spill::set_directory(d);
+        }
         let mut inner = Inner {
             bt: Btrees::new(dir.map(|d| d.to_path_buf())),
             xacts: HashMap::new(),

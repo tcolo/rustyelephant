@@ -1,0 +1,45 @@
+-- sorts, joins and aggregates that do not fit into work_mem, and who may set
+-- the parameters
+create table s1(id int primary key, a int, b int, t text, n numeric);
+create table s2(k int, v text);
+insert into s1 select i, i%5000, (i*7919)%20011, 'x'||(i%300), i/7.0 from generate_series(1,20000) i;
+insert into s2 select (i*31)%6000, 'v'||i from generate_series(1,12000) i;
+insert into s2 select null, 'null'||i from generate_series(1,50) i;
+vacuum analyze s1; vacuum analyze s2;
+set max_parallel_workers_per_gather=0;
+set work_mem='64kB';
+set enable_mergejoin=off;
+select count(*), sum(hashtext(s::text)::bigint) from (select * from s1 join s2 on k = a) s;
+select count(*), sum(hashtext(s::text)::bigint) from (select * from s1 left join s2 on k = a) s;
+select count(*), sum(hashtext(s::text)::bigint) from (select * from s1 right join s2 on k = a) s;
+select count(*), sum(hashtext(s::text)::bigint) from (select * from s1 full join s2 on k = a) s;
+select count(*), sum(hashtext(s::text)::bigint) from (select * from s1 where exists (select 1 from s2 where k = a and v > t)) s;
+select count(*), sum(hashtext(s::text)::bigint) from (select * from s1 where not exists (select 1 from s2 where k = a)) s;
+select count(*), sum(hashtext(s::text)::bigint) from (select * from s2 where not exists (select 1 from s1 where k = a)) s;
+reset enable_mergejoin; set enable_hashjoin=off;
+select count(*), sum(hashtext(s::text)::bigint) from (select * from s1 full join s2 on k = a) s;
+select count(*), sum(hashtext(s::text)::bigint) from (select * from s1 right join s2 on k = a) s;
+reset enable_hashjoin;
+select count(*), sum(hashtext(s::text)::bigint) from (select b, count(*), sum(n), array_agg(id order by id) from s1 group by b) s;
+select count(*), sum(hashtext(s::text)::bigint) from (select b, a, t, count(*), max(n) from s1 group by grouping sets ((b),(a),(t),(a,t),())) s;
+select count(*), sum(hashtext(s::text)::bigint) from (select distinct b, t from s1) s;
+select count(*), sum(hashtext(s::text)::bigint) from (select b, t from s1 union select k, v from s2) s;
+select id, row(id, t), n from s1 order by row(b, t) limit 3 offset 9000;
+select count(*), sum(hashtext(s::text)::bigint) from (select id, sum(b) over (order by n) from s1) s;
+select count(*) from s1 x, s2 y where x.id < 20 and x.a <> y.k;
+set temp_file_limit='100kB';
+select * from s1 order by n desc;
+show temp_file_limit;
+set temp_file_limit='-2'; set temp_file_limit='x';
+reset all;
+drop table s1, s2;
+drop role if exists tfl; create role tfl; set role tfl;
+set temp_file_limit='1MB'; set work_mem='1MB'; reset role; set temp_file_limit='1MB'; show temp_file_limit; set temp_file_limit=-2; set temp_file_limit='-1'; show temp_file_limit; drop role tfl;
+create role tfl; set role tfl; set log_statement='all'; set session_replication_role=replica; set lc_messages='C'; reset role; drop role tfl;
+create role tfl; set role tfl;
+reset temp_file_limit; select set_config('temp_file_limit','5MB',false);  alter role tfl set temp_file_limit='1MB'; alter role tfl set work_mem='1MB'; alter role tfl reset log_statement; reset all; show temp_file_limit; reset role; alter role tfl set temp_file_limit='1MB'; drop role tfl;
+-- values of all kinds come back from the disk
+set work_mem='64kB';
+select count(*), md5(string_agg(s::text, ',')) from (select i, time with time zone '10:00+02' + i * interval '1 second' z, (case when i % 7 = 0 then '-infinity' else '1 day' end)::interval + i * interval '1 hour' v, ('$.a' || i)::jsonpath::text p, date '2000-01-01' + i d, i::numeric / 7 n, i::float8 / 3 f, i::float4 / 3 g, B'101' || i::bit(16) b, ('x' || i)::bytea y, i % 2 = 0 o, jsonb_build_object('a', i) j, json_build_array(i) k, array[i, null, i] a, row(i, 'q') r, 'a'::"char" c, timestamp '2000-01-01' + i * interval '1 hour' t, ('n' || i)::name m from generate_series(1, 3000) i order by md5(i::text)) s;
+select count(*), md5(string_agg(s::text, ',' order by z, v, d)) from (select distinct time with time zone '10:00+02' + i * interval '1 second' z, i * interval '1 hour' v, date '2000-01-01' + i d, ('{"a":' || i % 500 || '}')::jsonb j, array[i, null] a from generate_series(1, 5000) i) s;
+with x as (select ('$.a' || i)::jsonpath p, i from generate_series(1, 3000) i order by md5(i::text)) select count(*), count(jsonb_path_query_first('{"a5": 1}', p)) from x;

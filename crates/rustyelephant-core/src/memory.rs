@@ -1,7 +1,8 @@
 //! Memory limits. PostgreSQL bounds single values with MaxAllocSize
-//! (memutils.h) and sorts and hashes with work_mem, spilling to disk.
-//! Here rows are kept in memory, so instead a statement that needs too much
-//! fails with 53200, rather than have the kernel kill the server.
+//! (memutils.h) and sorts and hashes with work_mem, spilling to disk
+//! (spill.rs). Other rows are kept in memory here, above all results, so a
+//! statement that needs too much fails with 53200, rather than have the
+//! kernel kill the server.
 //!
 //! `CountingAlloc`, the server's global allocator, counts what each thread
 //! allocates. A statement runs on one thread, so the thread's count since
@@ -89,6 +90,12 @@ const TRIM_MIN: isize = 16 << 20;
 pub fn set_limits(statement: usize, server: usize) {
     STATEMENT_LIMIT.store(statement.min(isize::MAX as usize) as isize, Ordering::Relaxed);
     SERVER_LIMIT.store(server.min(isize::MAX as usize) as isize, Ordering::Relaxed);
+}
+
+/// What this thread has allocated, counted from some time on: for
+/// differences
+pub fn used() -> isize {
+    THREAD.with(|t| t.used.get() + t.pending.get())
 }
 
 pub fn statement_limit() -> usize {

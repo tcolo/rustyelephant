@@ -778,7 +778,7 @@ fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
         Plan::Project { input, exprs } => Plan::Project { input: b(input), exprs: es(exprs) },
         Plan::Unique { input, width } => Plan::Unique { input: b(input), width: *width },
         Plan::DistinctOn { input, keys, sorted } => Plan::DistinctOn { input: b(input), keys: keys.clone(), sorted: *sorted },
-        Plan::Sort { input, keys: k, presorted } => Plan::Sort { input: b(input), keys: keys(k), presorted: *presorted },
+        Plan::Sort { input, keys: k, presorted, keep } => Plan::Sort { input: b(input), keys: keys(k), presorted: *presorted, keep: keep.clone() },
         Plan::Limit { input, limit, offset } => Plan::Limit { input: b(input), limit: limit.as_ref().map(e), offset: offset.as_ref().map(e) },
         Plan::SetOp { op, all, left, right } => Plan::SetOp { op: *op, all: *all, left: b(left), right: b(right) },
         Plan::ValuesScan { rows } => Plan::ValuesScan { rows: rows.iter().map(|r| es(r)).collect() },

@@ -52,6 +52,7 @@ pub mod partition;
 pub mod partprune;
 pub mod parse_expr;
 pub mod parser;
+pub mod spill;
 pub mod stack;
 pub mod statistics;
 pub mod storage;

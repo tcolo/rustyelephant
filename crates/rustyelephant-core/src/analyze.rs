@@ -1274,7 +1274,7 @@ impl<'a> Binder<'a> {
             plan = Plan::Unique { input: Box::new(plan), width: ntargets };
         }
         if !sort_keys.is_empty() {
-            plan = Plan::Sort { input: Box::new(plan), keys: sort_keys, presorted: 0 };
+            plan = Plan::Sort { input: Box::new(plan), keys: sort_keys, presorted: 0, keep: None };
         }
         if !distinct_on.is_empty() {
             plan = Plan::DistinctOn { input: Box::new(plan), keys: distinct_on.iter().map(|(i, _)| *i).collect(), sorted: false };
@@ -1640,7 +1640,7 @@ impl<'a> Binder<'a> {
                 keys.push(SortKey { expr: e, desc: o.desc, nulls_first: o.nulls_first.unwrap_or(o.desc) });
             }
             self.scopes.pop();
-            plan = Plan::Sort { input: Box::new(plan), keys, presorted: 0 };
+            plan = Plan::Sort { input: Box::new(plan), keys, presorted: 0, keep: None };
         }
         plan = self.bind_limit(plan, s)?;
         Ok(Query { plan, columns })

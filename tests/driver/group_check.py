@@ -110,6 +110,8 @@ SETTINGS = [
     "set enable_hashagg=off;set enable_seqscan=off;",
     "set enable_group_by_reordering=off;set enable_distinct_reordering=off;set enable_hashagg=off;",
     "set enable_indexscan=off;set enable_indexonlyscan=off;",
+    "set work_mem='64kB';",
+    "set work_mem='64kB';set enable_sort=off;set enable_indexscan=off;",
 ]
 
 

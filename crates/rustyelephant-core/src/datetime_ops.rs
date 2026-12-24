@@ -134,7 +134,8 @@ fn field_datum(f: Field, as_numeric: bool) -> PgResult<Datum> {
             if as_numeric {
                 Datum::Numeric(Numeric::from_i64(days).add(&Numeric::from_i64(usecs).div(&Numeric::from_i64(USECS_PER_DAY))?)?)
             } else {
-                Datum::Float8(days as f64 + usecs as f64 / USECS_PER_DAY as f64)
+                // (the seconds and their fraction are added first)
+                Datum::Float8(days as f64 + ((usecs / USECS_PER_SEC) as f64 + (usecs % USECS_PER_SEC) as f64 / 1e6) / 86400.0)
             }
         }
         Field::Scaled(v, scale) => {
@@ -181,6 +182,8 @@ fn extract(field: &str, x: &Datum, kind: u8, numeric: bool) -> PgResult<Datum> {
                 "second" => Field::Scaled((t % USECS_PER_MINUTE) as i128, 6),
                 "minute" => Field::Int(t % USECS_PER_HOUR / USECS_PER_MINUTE),
                 "hour" => Field::Int(t / USECS_PER_HOUR),
+                // timetz_part_common(): the zone is added as a float
+                "epoch" if !numeric && zone.is_some() => return Ok(Datum::Float8(t as f64 / 1e6 - zone.unwrap_or(0) as f64)),
                 "epoch" => Field::Scaled((t - zone.unwrap_or(0) * USECS_PER_SEC) as i128, 6),
                 "timezone" if zone.is_some() => Field::Int(zone.unwrap_or(0)),
                 "timezone_hour" if zone.is_some() => Field::Int(zone.unwrap_or(0) / 3600),
@@ -194,8 +197,19 @@ fn extract(field: &str, x: &Datum, kind: u8, numeric: bool) -> PgResult<Datum> {
             let (local, off, _) = tz_to_local(t, &tz);
             ts_field(field, local, Some(t), Some(off), "timestamp with time zone")?
         }
+        // interval_part_common(): the parts are added as floats
+        _ if !numeric && field_name(field) == Some("epoch") && iv(x).is_finite() => {
+            let v = iv(x);
+            let day = 86400.0;
+            return Ok(Datum::Float8(v.micros as f64 / 1e6 + 365.25 * day * (v.months / 12) as f64 + 30.0 * day * (v.months % 12) as f64 + day * v.days as f64));
+        }
         _ => interval_field(field, &iv(x))?,
     };
+    // tm_sec * 1000.0 + fsec / 1000.0, and tm_sec + fsec / 1000000.0
+    if let (Field::Scaled(v, scale), false, Some("second" | "milliseconds")) = (&f, numeric, field_name(field)) {
+        let (sec, fsec) = ((v / 1_000_000) as f64, (v % 1_000_000) as f64);
+        return Ok(Datum::Float8(if *scale == 3 { sec * 1000.0 + fsec / 1000.0 } else { sec + fsec / 1e6 }));
+    }
     field_datum(f, numeric)
 }
 

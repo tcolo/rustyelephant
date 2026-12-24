@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Memory limits: statements that need too much fail with 53200, and the
-server stays up, usable and near its limit. Starts its own server.
+"""Memory limits: statements that need too much fail with 53200, or go on on
+disk up to temp_file_limit (53400), and the server stays up, usable and near its limit. Starts its own server.
 
   python3 tests/driver/memory_check.py target/release/rustyelephant-server
 """
@@ -59,9 +59,9 @@ run(k, "create table big(id int primary key, v text)")
 run(k, "insert into big select g, repeat('x', 100) from generate_series(1, 100000) g")
 run(k, "create table sink(a int, b text)")
 BIG = [
-    ("series", "select count(*) from generate_series(1, 1000000000)"),
-    ("numeric series", "select count(*) from generate_series(1::numeric, 1000000000)"),
-    ("timestamp series", "select count(*) from generate_series(timestamp '2000-01-01', timestamp '2900-01-01', interval '1 second')"),
+    ("series", "select count(s) from (select generate_series(1, 1000000000) s) t"),
+    ("numeric series", "select count(s) from (select generate_series(1::numeric, 1000000000) s) t"),
+    ("timestamp series", "select count(s) from (select generate_series(timestamp '2000-01-01', timestamp '2900-01-01', interval '1 second') s) t"),
     ("infinite recursion", "with recursive t(n) as (select 1 union all select n + 1 from t) select n from t order by n desc"),
     ("doubling recursion", "with recursive t(n, s) as (select 1, 'x' union all select n + 1, s || s from t) select count(*) from t"),
     ("cross join", "select a.id from big a, big b order by b.id"),
@@ -76,12 +76,26 @@ BIG = [
 ]
 # malloc keeps more than what is counted
 LIMIT = SERVER * 1.4
+ON_DISK = ("infinite recursion", "sort", "group by", "large values")
+run(k, "set temp_file_limit = '300MB'")
 for name, q in BIG:
     peak = 0
     r = run(k, q)
-    check(f"{name}", r == "53200" and peak < LIMIT, (r, f"peak {peak} MB"))
+    check(f"{name}", r == ("53400" if name in ON_DISK else "53200") and peak < LIMIT, (r, f"peak {peak} MB"))
+run(k, "reset temp_file_limit")
+# what does not fit into work_mem goes to disk
+time.sleep(0.3)
+for name, q, want in (("a sort on disk", "select count(*) from (select a.v from big a, generate_series(1, 30) order by a.v || a.id offset 1) s", 2999999),
+                      ("a hash aggregate on disk", "select count(*) from (select g, count(*) from generate_series(1, 5000000) g group by g) s", 5000000),
+                      ("a DISTINCT on disk", "select count(*) from (select distinct g::text from generate_series(1, 3000000) g) s", 3000000),
+                      ("a hash join on disk", "select count(*) from (select a.id * 100 + g k, a.v from big a, generate_series(1, 30) g) x join (select a.id * 100 + g k, a.v from big a, generate_series(1, 30) g) y using (k)", 3000000)):
+    peak = 0
+    base = rss()
+    r = run(k, q)
+    check(name, r == want and peak < base + 150, (r, f"{base} MB, peak {peak} MB"))
 # rows that nobody keeps take no memory
-for name, q, want in (("a cross join, counted", "select count(*) from big a, generate_series(1, 100)", 10000000),
+for name, q, want in (("a series, counted", "select count(*) from generate_series(1, 20000000)", 20000000),
+                      ("a cross join, counted", "select count(*) from big a, generate_series(1, 100)", 10000000),
                       ("a long recursion, counted", "with recursive t(n) as (select 1 union all select n + 1 from t where n < 3000000) select count(*) from t", 3000000),
                       ("endless recursion under LIMIT", "with recursive t(n) as (select 1 union all select n + 1 from t) select n from t offset 1000000 limit 1", 1000001)):
     time.sleep(0.3)
@@ -103,7 +117,7 @@ run(k, "begin")
 run(k, "insert into sink values (1, 'x')")
 r = run(k, BIG[0][1])
 check("in a transaction block", (r, run(k, "select 1"), run(k, "rollback")) == ("53200", "25P02", "ROLLBACK"), r)
-check("extended protocol", run(k, "select count(*) from generate_series(1, 1000000000) g") == "53200")
+check("extended protocol", run(k, "select count(s) from (select generate_series(1, 1000000000) s) t") == "53200")
 
 # COPY FROM STDIN: the server buffers the data
 peak = 0
