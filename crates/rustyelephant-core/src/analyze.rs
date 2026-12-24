@@ -3378,7 +3378,7 @@ impl<'a> Binder<'a> {
             && !matches!(to, DataType::Domain(_))
             && crate::pgtype::has_domain(to)
         {
-            return Ok(BExpr::Const(crate::typecmds::input(self.catalog, self.session, s, to)?));
+            return Ok(BExpr::Const(crate::literals::read(s, to, || crate::typecmds::input(self.catalog, self.session, s, to))?));
         }
         let checks = if crate::pgtype::has_domain(to) { crate::domains::Checks::new(self.catalog, self.session, to)? } else { None };
         let base = crate::pgtype::base_type(to);
@@ -3392,7 +3392,7 @@ impl<'a> Binder<'a> {
     fn coerce_plain(&mut self, e: BExpr, from: &DataType, to: &DataType, explicit: bool) -> PgResult<BExpr> {
         if *from == DataType::Unknown {
             match &e {
-                BExpr::Const(Datum::Text(s)) => return Ok(BExpr::Const(crate::syscat::datum_in(self.catalog, self.session, s, to)?)),
+                BExpr::Const(Datum::Text(s)) => return Ok(BExpr::Const(crate::literals::read(s, to, || crate::syscat::datum_in(self.catalog, self.session, s, to))?)),
                 BExpr::Const(Datum::Null) => return Ok(e),
                 BExpr::Param(i) => {
                     if let DataType::Reg(_) = to {

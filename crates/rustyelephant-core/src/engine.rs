@@ -2403,6 +2403,7 @@ impl Session {
     fn execute_stmt_guts(&mut self, stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
         crate::datetime::set_ctx(self.datetime_ctx());
         crate::adt::bytea::set_output_escape(self.bytea_escape());
+        let _noting = crate::literals::Noting::begin(writes(stmt).is_some_and(|w| w.starts_with("CREATE") || w.starts_with("ALTER")));
         let db = self.db.clone();
         let storage = &db.storage;
         // Transaction control works in any state.

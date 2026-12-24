@@ -1520,7 +1520,7 @@ mod tests {
         assert_eq!(interval_out(&d), "1 day 03:00:00");
         let g = age(timestamp_in("2024-03-01").unwrap(), timestamp_in("2023-01-15").unwrap()).unwrap();
         assert_eq!(interval_out(&g), "1 year 1 mon 17 days");
-        assert_eq!(interval_out(&justify_interval(&iv("1 mon -1 hour"))), "29 days 23:00:00");
+        assert_eq!(interval_out(&justify_interval(&iv("1 mon -1 hour")).unwrap()), "29 days 23:00:00");
         assert_eq!(iv("1 mon").cmp_span(&iv("30 days")), Ordering::Equal);
     }
 }
