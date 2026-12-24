@@ -421,3 +421,12 @@ fn hidden_rows_stay_hidden() {
         assert_eq!(n(&mut s, &format!("SELECT count(*) FROM read_vortex('{all}')")), n(&mut s, "SELECT 5000::bigint"), "{c}");
     }
 }
+
+#[test]
+fn estimated_rows() {
+    let files = Files::new("estimates");
+    let mut s = setup(&files);
+    let plan = run(&mut s, &format!("EXPLAIN SELECT * FROM read_vortex('{}') t", files.path("t.vortex"))).unwrap();
+    let line = plan[0][0].to_text().unwrap();
+    assert!(line.contains("rows=5000 "), "{line}");
+}

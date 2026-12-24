@@ -1,0 +1,1260 @@
+//! The costs and numbers of rows that EXPLAIN shows: what the planner of
+//! PostgreSQL would expect of each node of a plan that looks like this one.
+//!
+//! A plan node is costed from what its paths' functions in pathnode.c take:
+//! the nodes below it, the conditions it checks and the columns that the
+//! nodes above it need ([`Coster::node`]). The formulas are in costsize.rs,
+//! the numbers of rows come from selfuncs.rs.
+
+use super::*;
+use crate::catalog::Table;
+use crate::costsize::{Config, Cost, IndexSize, Qual, btree_size, clamp_row_est};
+use crate::selfuncs::{ColInfo, Estimator, JoinSel, RelInfo, children, strip, strip_below, type_width};
+use crate::statistics::TableStats;
+use std::collections::BTreeSet;
+
+/// What EXPLAIN needs for the costs
+pub struct Costing<'a> {
+    pub config: Config,
+    /// the rows and pages that a table has now
+    pub size: &'a dyn Fn(&Table) -> (f64, f64),
+    /// the ends of the first column of an index, by its oid
+    pub ends: &'a dyn Fn(u32) -> Option<(Datum, Datum)>,
+}
+
+/// A SubPlan, for cost_subplan()
+struct SubCost {
+    cost: Cost,
+    /// it keeps its rows, and does not depend on the query around it
+    keeps: bool,
+}
+
+/// The outer side of a nested loop that reads an index for each of its rows
+struct Outer {
+    loops: f64,
+    vars: HashSet<usize>,
+    rels: BTreeSet<usize>,
+}
+
+pub(super) struct Coster<'a> {
+    pub cat: &'a Catalog,
+    pub conf: Config,
+    pub size: &'a dyn Fn(&Table) -> (f64, f64),
+    pub ends: &'a dyn Fn(u32) -> Option<(Datum, Datum)>,
+    /// is this the plan that finds the rows of UPDATE, DELETE or MERGE?
+    changes: bool,
+    est: Estimator,
+    /// the tables of the relations, and their first Var
+    tables: Vec<Option<(&'a Table, usize)>>,
+    subs: HashMap<String, SubCost>,
+    /// the rows of the non-recursive terms of the queries being costed
+    work: Vec<Cost>,
+}
+
+type Rels = BTreeSet<usize>;
+
+/// An expression as the node that computes it has it
+fn norm(n: &Node) -> Node {
+    strip_below(n).clone().map(&mut |x| match x {
+        Node::Var { index, levels_up, ty } if *levels_up > 0 => Some(Node::Var { index: *index, levels_up: 0, ty: ty.clone() }),
+        Node::Below(x) => Some(norm(x)),
+        _ => None,
+    })
+}
+
+/// What an expression takes from the nodes below
+fn refs(n: &Node, out: &mut Vec<Node>) {
+    match n {
+        Node::Below(_) | Node::Var { .. } => {
+            let n = norm(n);
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        }
+        n => children(n).iter().for_each(|c| refs(c, out)),
+    }
+}
+
+fn prop_nodes<'e>(p: &'e Prop, out: &mut Vec<&'e Node>) {
+    match p {
+        Prop::Scan(q) | Prop::Upper(q) => out.extend(q),
+        Prop::Keys(ks) => out.extend(ks.iter().map(|k| &k.0)),
+        Prop::Sets(s) => out.extend(s.iter().flat_map(|s| &s.1)),
+        Prop::Window { partition, order, .. } => out.extend(partition.iter().chain(order).map(|k| &k.0)),
+        _ => {}
+    }
+}
+
+/// The conditions and keys of a node
+fn own<'e>(ex: &'e Ex) -> Vec<&'e Node> {
+    let mut v: Vec<&Node> = ex.filter.iter().collect();
+    ex.props.iter().for_each(|p| prop_nodes(&p.1, &mut v));
+    v.extend(&ex.call);
+    v
+}
+
+fn prop<'e>(ex: &'e Ex, name: &str) -> Vec<&'e Node> {
+    let mut v = Vec::new();
+    ex.props.iter().filter(|p| p.0 == name).for_each(|p| prop_nodes(&p.1, &mut v));
+    v
+}
+
+/// What the nodes of a plan take from the rows of plans around it
+fn params(ex: &Ex, out: &mut Vec<Node>) {
+    fn one(n: &Node, out: &mut Vec<Node>) {
+        match n {
+            Node::Var { levels_up: 0, .. } => {}
+            Node::Var { .. } => refs(n, out),
+            Node::Below(x) => {
+                let mut outer = false;
+                (**x).clone().map(&mut |y| {
+                    outer |= matches!(y, Node::Var { levels_up, .. } if *levels_up > 0);
+                    None
+                });
+                if outer {
+                    refs(n, out);
+                }
+            }
+            n => children(n).iter().for_each(|c| one(c, out)),
+        }
+    }
+    own(ex).into_iter().chain(&ex.output).for_each(|n| one(n, out));
+    ex.children.iter().chain(ex.before.iter().chain(&ex.after).map(|x| &x.2)).for_each(|c| params(c, out));
+}
+
+fn equality(n: &Node) -> Option<(&Node, &Node)> {
+    let Node::OpExpr { opno, args, .. } = n else { return None };
+    let [l, r] = &args[..] else { return None };
+    let o = pgcat::data::OPERATORS.binary_search_by_key(opno, |o| o.oid).ok()?;
+    (pgcat::data::OPERATORS[o].name == "=").then_some((l, r))
+}
+
+/// procost
+fn function_cost(oid: u32) -> f64 {
+    if oid >= pgcat::FIRST_NORMAL_OID {
+        return 100.0;
+    }
+    pgcat::data::PROC_COSTS.binary_search_by_key(&oid, |p| p.0).map_or(1.0, |i| pgcat::data::PROC_COSTS[i].1 as f64)
+}
+
+/// estimate_array_length()
+fn array_length(n: &Node) -> f64 {
+    match strip(n) {
+        Node::Const { value: Datum::Null, .. } => 0.0,
+        Node::Const { value: Datum::Array(a), .. } => a.items.len() as f64,
+        Node::ArrayExpr { elements, multidims: false, .. } => elements.len() as f64,
+        _ => 10.0,
+    }
+}
+
+/// expression_returns_set_rows(): the rows that a function is expected to
+/// return
+fn set_rows(n: &Node) -> f64 {
+    let (oid, name, args) = match n {
+        Node::Call { name, args } => {
+            if name == "read_vortex" {
+                // (a file knows how many rows it has)
+                let path = args.first().map(strip);
+                return if let Some(Node::Const { value: Datum::Text(path), .. }) = path { crate::vector::count(path).unwrap_or(1000.0) } else { 1000.0 };
+            }
+            let p = pgcat::procs_called(name).into_iter().filter(|p| p.retset).find(|p| p.args.len() == args.len() || p.args.len() > args.len());
+            let Some(p) = p else { return 1.0 };
+            (p.oid, name.as_str(), args)
+        }
+        Node::FuncExpr { funcid, args, .. } => match pgcat::proc_row(*funcid) {
+            Some(p) if p.retset => (p.oid, p.name, args),
+            _ => return children(n).iter().map(set_rows).fold(1.0, f64::max),
+        },
+        Node::Bound { .. } | Node::Raw(..) | Node::Var { .. } | Node::Below(_) => return 1.0,
+        n => return children(n).iter().map(set_rows).fold(1.0, f64::max),
+    };
+    let known: Option<Vec<&Datum>> = args.iter().map(|a| if let Node::Const { value, .. } = strip(a) { Some(value) } else { None }).collect();
+    if name == "generate_series" && args.iter().any(|a| matches!(strip(a), Node::Const { value: Datum::Null, .. })) {
+        return 0.0;
+    }
+    if name == "generate_series"
+        && let Some(v) = known
+        && v.len() >= 2
+    {
+        let span = |i: &crate::datetime::Interval| (i.months as f64 * 30.0 + i.days as f64) * 86_400_000_000.0 + i.micros as f64;
+        let n = match (v[0], v[1], v.get(2)) {
+            (Datum::Timestamp(a) | Datum::TimestampTz(a), Datum::Timestamp(b) | Datum::TimestampTz(b), Some(Datum::Interval(s))) if span(s) != 0.0 => Some(((b - a) as f64 / span(s) + 1.0).floor()),
+            (a, b, s) => match (a.as_f64(), b.as_f64(), s.map_or(Some(1.0), |s| s.as_f64())) {
+                (Some(a), Some(b), Some(s)) if s != 0.0 => Some(((b - a + s) / s).floor()),
+                _ => None,
+            },
+        };
+        if let Some(n) = n {
+            return n;
+        }
+    }
+    if name == "unnest" && args.len() == 1 {
+        return array_length(&args[0]);
+    }
+    if oid >= pgcat::FIRST_NORMAL_OID {
+        return 1000.0;
+    }
+    pgcat::data::PROC_COSTS.binary_search_by_key(&oid, |p| p.0).map_or(1000.0, |i| pgcat::data::PROC_COSTS[i].2 as f64)
+}
+
+impl<'a> Coster<'a> {
+    pub fn new(cat: &'a Catalog, c: &'a Costing<'a>) -> Coster<'a> {
+        Coster { cat, conf: c.config.clone(), size: c.size, ends: c.ends, changes: false, est: Estimator::default(), tables: vec![], subs: HashMap::new(), work: vec![] }
+    }
+
+    // ------------------------------------------------------------------
+    // Expressions (cost_qual_eval_walker())
+    // ------------------------------------------------------------------
+
+    fn ops(&self, n: f64) -> Qual {
+        Qual { startup: 0.0, per_tuple: n * self.conf.cpu_operator }
+    }
+
+    fn expr(&self, n: &Node) -> Qual {
+        let below = |n: &Node| children(n).iter().map(|c| self.expr(c)).sum::<Qual>();
+        match n {
+            Node::Var { .. } | Node::Const { .. } | Node::Param { .. } | Node::Below(_) | Node::Aggref { .. } | Node::WindowFunc { .. } | Node::Over { .. } => Qual::default(),
+            Node::Raw(s, _) => self.subplan(s, None),
+            Node::Any(kind, test) => {
+                let mut text = None;
+                let bare = (**test).clone().map(&mut |x| match x {
+                    Node::Raw(s, ty) if s.contains("SubPlan ") => {
+                        text.get_or_insert(s.clone());
+                        Some(Node::Raw(String::new(), ty.clone()))
+                    }
+                    _ => None,
+                });
+                self.expr(&bare) + text.map_or(Qual::default(), |t| self.subplan(&t, Some(kind)))
+            }
+            Node::FuncExpr { funcid, .. } => below(n) + self.ops(function_cost(*funcid)),
+            Node::Call { name, .. } => below(n) + self.ops(pgcat::procs_called(name).first().map_or(1.0, |p| function_cost(p.oid))),
+            Node::OpExpr { opno, .. } | Node::DistinctExpr { opno, .. } | Node::NullIfExpr { opno, .. } => below(n) + self.ops(function_cost(crate::selfuncs::operator_function(*opno))),
+            Node::ScalarArrayOpExpr { opno, args, .. } => {
+                let one = function_cost(crate::selfuncs::operator_function(*opno));
+                let len = args.get(1).map_or(10.0, array_length);
+                // convert_saop_to_hashed_saop(): a long list of constants
+                if len >= 9.0 && matches!(strip(&args[1]), Node::Const { .. }) {
+                    return below(n) + self.ops(2.0 * one) + Qual { startup: len * self.conf.cpu_operator, per_tuple: 0.0 };
+                }
+                below(n) + self.ops(one * len * 0.5)
+            }
+            Node::GroupingFunc { .. } => self.ops(1.0),
+            Node::CoerceViaIO { .. } => below(n) + self.ops(2.0),
+            Node::ArrayCoerceExpr { arg, elem, .. } => {
+                let e = self.expr(elem);
+                self.expr(arg) + Qual { startup: e.startup, per_tuple: e.per_tuple * array_length(arg) }
+            }
+            Node::RowCompare { ops, .. } => {
+                let sides = |n: &Node| children(n).iter().map(|c| self.expr(c)).sum::<Qual>();
+                ops.iter().map(sides).sum::<Qual>() + self.ops(ops.len() as f64)
+            }
+            Node::MinMaxExpr { .. } | Node::SqlValueFunction { .. } | Node::CoerceToDomain { .. } => below(n) + self.ops(1.0),
+            n => below(n),
+        }
+    }
+
+    fn exprs<'n>(&self, l: impl IntoIterator<Item = &'n Node>) -> Qual {
+        l.into_iter().map(|n| self.expr(n)).sum()
+    }
+
+    /// cost_subplan(), for the text that names it; `test`: ANY or ALL
+    fn subplan(&self, text: &str, test: Option<&str>) -> Qual {
+        let Some(at) = text.find("SubPlan ") else { return Qual::default() };
+        let name: String = text[at..].chars().take_while(|c| *c != ')').collect();
+        let Some(s) = self.subs.get(&name) else { return Qual::default() };
+        let c = s.cost;
+        if text.contains("hashed ") {
+            return Qual { startup: c.total + self.conf.cpu_operator * c.rows, per_tuple: 0.0 };
+        }
+        let run = c.total - c.startup;
+        let mut q = Qual::default();
+        q.per_tuple += match test {
+            Some("ANY " | "ALL ") => 0.5 * run + 0.5 * c.rows * self.conf.cpu_operator,
+            _ if text.starts_with("EXISTS(") => run / clamp_row_est(c.rows),
+            _ => run,
+        };
+        if s.keeps { q.startup += c.startup } else { q.per_tuple += c.startup }
+        q
+    }
+
+    // ------------------------------------------------------------------
+    // Relations
+    // ------------------------------------------------------------------
+
+    fn add_rel(&mut self, r: RelInfo, table: Option<(&'a Table, usize)>) -> usize {
+        self.est.rels.push(r);
+        self.tables.push(table);
+        self.est.rels.len() - 1
+    }
+
+    fn column(&mut self, var: usize, rel: usize, stats: Option<Rc<crate::statistics::ColumnStats>>, ty: &DataType, unique: bool, ends: Option<(Datum, Datum)>) {
+        let width = stats.as_ref().map(|s| s.width).filter(|w| *w > 0).unwrap_or_else(|| type_width(ty.oid(), crate::syscat::typmod_of(ty)));
+        self.est.cols.insert(var, ColInfo { rel, stats, unique, ends, width });
+    }
+
+    /// estimate_rel_size() and the statistics of the columns
+    fn table(&mut self, t: &'a Table, base: usize, inherited: bool) -> usize {
+        let stats: Option<&TableStats> = self.cat.stats.get(&t.oid).map(|s| &**s);
+        let known = stats.map_or(-1.0, |s| s.tuples as f64);
+        let (_, mut pages) = (self.size)(t);
+        let widths: Vec<i32> = (0..t.columns.len())
+            .map(|i| {
+                let ty = &t.columns[i].ty;
+                stats.and_then(|s| s.column(t, i, false).or_else(|| s.column(t, i, true))).map(|c| c.width).filter(|w| *w > 0).unwrap_or_else(|| type_width(ty.oid(), crate::syscat::typmod_of(ty)))
+            })
+            .collect();
+        if pages < 10.0 && known < 0.0 && !self.cat.tables.values().any(|c| c.parents.contains(&t.oid)) {
+            pages = 10.0;
+        }
+        let counted = stats.map_or(0.0, |s| s.pages as f64);
+        let density = if known >= 0.0 && counted > 0.0 { known / counted } else { (8168.0 / (widths.iter().sum::<i32>() + 28) as f64).floor().max(1.0) };
+        let tuples = if pages == 0.0 { 0.0 } else { (density * pages).round_ties_even() };
+        let rel = self.add_rel(RelInfo { tuples, rows: tuples, pages, values: false }, Some((t, base)));
+        self.columns(t, base, rel, inherited);
+        rel
+    }
+
+    fn columns(&mut self, t: &'a Table, base: usize, rel: usize, inherited: bool) {
+        let stats = self.cat.stats.get(&t.oid).cloned();
+        for (i, c) in t.columns.iter().enumerate() {
+            let s = stats.as_ref().and_then(|s| s.column(t, i, inherited)).map(|s| Rc::new(s.clone()));
+            let first = |cols: &[usize]| cols.first() == Some(&i);
+            let pk = t.pk_columns().unwrap_or(&[]);
+            let whole = |x: &&crate::catalog::Index| x.more.as_ref().is_none_or(|m| m.pred.is_none());
+            let unique = !inherited && (pk == [i] || t.indexes.iter().filter(whole).any(|x| x.unique && x.columns == [i]));
+            // get_actual_variable_range()
+            let index = if first(pk) { Some(t.oid) } else { t.indexes.iter().filter(whole).find(|x| first(&x.columns)).map(|x| x.oid) };
+            let ends = index.filter(|_| !inherited && s.is_some()).and_then(self.ends);
+            self.column(base + i, rel, s, &c.ty, unique, ends);
+        }
+    }
+
+    /// An index of a table with as many rows
+    fn index_size(&self, t: &Table, index: &str, base: usize, tuples: f64) -> (IndexSize, Vec<Node>, bool) {
+        let ix = t.indexes.iter().find(|i| i.name == index);
+        let (keys, pred) = crate::optimizer::index_keys(self.cat, t, index);
+        let mut width = 0.0;
+        let mut distinct = Some(1.0);
+        let mut nodes = Vec::new();
+        for (i, k) in keys.iter().enumerate() {
+            let n = match k {
+                BExpr::Column(c) => Node::Var { index: base + c, levels_up: 0, ty: t.columns[*c].ty.clone() },
+                _ => {
+                    let ty = ix.and_then(|x| self.cat.index_rules.get(self.cat, t, x).ok()).map_or(DataType::Text, |r| r.types[i].clone());
+                    Node::Raw(String::new(), ty)
+                }
+            };
+            let w = self.est.width(&n) as f64;
+            let align = if w >= 8.0 && w % 8.0 == 0.0 { 8.0 } else if w % 4.0 == 0.0 { 4.0 } else { 1.0 };
+            width = (width / align as f64).ceil() * align + w;
+            distinct = distinct.zip(self.est.skippable(&n)).map(|(a, b)| a * b);
+            nodes.push(n);
+        }
+        let unique = ix.is_none_or(|i| i.unique);
+        let tuples = if pred.is_empty() {
+            tuples
+        } else {
+            let pred: Vec<Node> = pred.iter().filter_map(|p| self.plain(p, t, base)).collect();
+            clamp_row_est(tuples * self.est.clauselist(&pred.iter().collect::<Vec<_>>(), None))
+        };
+        (btree_size(tuples, width, if unique { None } else { distinct }), nodes, unique)
+    }
+
+    /// The simplest conditions of a predicate as nodes
+    fn plain(&self, e: &BExpr, t: &Table, base: usize) -> Option<Node> {
+        let col = |e: &BExpr| if let BExpr::Column(c) = e { Some(Node::Var { index: base + c, levels_up: 0, ty: t.columns[*c].ty.clone() }) } else { None };
+        match e {
+            BExpr::Column(_) => col(e),
+            BExpr::Not(x) => Some(Node::BoolExpr { op: BoolOp::Not, args: vec![self.plain(x, t, base)?] }),
+            BExpr::IsNull { expr, negated } => Some(Node::NullTest { arg: Box::new(col(expr)?), is_null: !negated, flat: true }),
+            BExpr::Cmp { op, left, right } => {
+                let l = col(left)?;
+                let BExpr::Const(d) = &**right else { return None };
+                let ty = expr_type(&l);
+                let name = match op {
+                    CmpOp::Eq => "=",
+                    CmpOp::Ne => "<>",
+                    CmpOp::Lt => "<",
+                    CmpOp::Le => "<=",
+                    CmpOp::Gt => ">",
+                    CmpOp::Ge => ">=",
+                };
+                let o = pgcat::parse_oper::oper(name, ty, ty).ok()?;
+                Some(Node::OpExpr { opno: o.oid, ret: pgcat::BOOLOID, args: vec![l, Node::Const { ty, typmod: -1, value: d.clone() }] })
+            }
+            _ => None,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Plan nodes
+    // ------------------------------------------------------------------
+
+    /// Cost a node and those below it. `want`: what the node above takes
+    /// from it (None: everything). Returns the relations in it
+    pub fn node(&mut self, ex: &mut Ex, want: Option<&[Node]>, limit: f64) -> Rels {
+        self.visit(ex, want, limit, None)
+    }
+
+    fn visit(&mut self, ex: &mut Ex, want: Option<&[Node]>, limit: f64, outer: Option<&Outer>) -> Rels {
+        let changes = self.changes;
+        for (_, name, x) in ex.before.iter_mut().chain(&mut ex.after) {
+            self.changes = false;
+            self.visit(x, None, 0.0, None);
+            let mut p = Vec::new();
+            params(x, &mut p);
+            let keeps = p.is_empty() && matches!(x.sname, "Materialize" | "Function Scan" | "CTE Scan" | "WorkTable Scan" | "Sort");
+            self.subs.insert(name.clone(), SubCost { cost: x.cost, keeps });
+        }
+        self.changes = changes && ex.sname != "Subquery Scan";
+        let wanted = |n: &Node| want.is_none_or(|w| w.contains(&norm(n)));
+        let mut target: Vec<Node> = ex.output.iter().filter(|n| wanted(n)).cloned().collect();
+        if let Some(w) = want {
+            let mut seen: Vec<Node> = Vec::new();
+            target.retain(|n| {
+                let n = norm(n);
+                let new = !seen.contains(&n);
+                seen.push(n);
+                new
+            });
+            // what the node above only sorts or groups by
+            if ex.projects && ex.sname != "Subquery Scan" {
+                target.extend(w.iter().filter(|n| !matches!(n, Node::Var { .. }) && !seen.contains(n)).cloned());
+            }
+        }
+        // the keys of groups are in the target list, used or not
+        if matches!(ex.sname, "Aggregate" | "Unique" | "WindowAgg") || !ex.projects {
+            let mut keys = Vec::new();
+            for p in &ex.props {
+                if matches!(p.1, Prop::Keys(_) | Prop::Sets(_) | Prop::Window { .. }) {
+                    prop_nodes(&p.1, &mut keys);
+                }
+            }
+            if ex.sname == "WindowAgg" {
+                let mut x = &*ex;
+                while let [c] = &x.children[..]
+                    && matches!(c.sname, "WindowAgg" | "Sort")
+                {
+                    if c.sname == "WindowAgg" {
+                        c.props.iter().filter(|p| matches!(p.1, Prop::Window { .. })).for_each(|p| prop_nodes(&p.1, &mut keys));
+                    }
+                    x = c;
+                }
+            }
+            for k in keys {
+                let k = norm(k);
+                if ex.for_aggregates && !matches!(k, Node::Var { .. }) {
+                    continue;
+                }
+                if !matches!(k, Node::Const { .. }) && !target.iter().any(|t| norm(t) == k) {
+                    target.push(if ex.projects { k } else { Node::Below(Box::new(k)) });
+                }
+            }
+        }
+        target.extend(ex.more.iter().cloned());
+        let mut need = Vec::new();
+        // make_group_input_target(): the keys that are expressions are
+        // computed below
+        let mut keys: Vec<Node> = Vec::new();
+        if ex.sname == "Aggregate" {
+            for p in ex.props.iter().filter(|p| matches!(p.1, Prop::Keys(_) | Prop::Sets(_))) {
+                let mut v = Vec::new();
+                prop_nodes(&p.1, &mut v);
+                keys.extend(v.into_iter().map(norm).filter(|k| !matches!(k, Node::Var { .. } | Node::Const { .. })));
+            }
+        }
+        if !keys.is_empty() {
+            let over = |n: &Node| n.clone().map(&mut |x| keys.contains(x).then(|| Node::Below(Box::new(x.clone()))));
+            target.iter().chain(own(ex)).for_each(|n| refs(&over(n), &mut need));
+        }
+        if ex.for_aggregates {
+            // (make_agg() sorts by what no target list has)
+            target.iter().for_each(|n| refs(n, &mut need));
+            own(ex).into_iter().for_each(|n| refs(strip_below(n), &mut need));
+        } else if keys.is_empty() {
+            target.iter().chain(own(ex)).for_each(|n| refs(n, &mut need));
+        }
+        ex.after.iter().for_each(|x| params(&x.2, &mut need));
+        // Aggref and window functions take their arguments from below
+        let mut rels = self.cost(ex, &target, &need, limit, outer);
+        self.changes = changes;
+        if changes || ex.children.iter().any(|c| c.junk > 0) {
+            // preprocess_targetlist(): ctid, and tableoid for one of several
+            // tables
+            ex.junk = match ex.sname {
+                "Seq Scan" | "Index Scan" | "Bitmap Heap Scan" if ex.table.is_some() => 6,
+                "Subquery Scan" => 0,
+                "Append" => ex.children.first().map_or(0, |c| c.junk),
+                _ => ex.children.iter().map(|c| c.junk).sum(),
+            };
+            if ex.is_scan || (ex.projects && !ex.children.is_empty() && !matches!(ex.sname, "Hash" | "Materialize")) {
+                ex.cost.width += ex.junk;
+            }
+        }
+        // a subquery that PostgreSQL plans on its own, though its scan is
+        // not shown: another relation
+        if ex.subquery {
+            let rel = self.add_rel(RelInfo { tuples: ex.cost.rows, rows: ex.cost.rows, ..Default::default() }, None);
+            for (e, info) in self.subquery_columns(ex, rel) {
+                match &e {
+                    Node::Var { index, .. } => drop(self.est.cols.insert(*index, info)),
+                    _ => self.est.exprs.push((e, info)),
+                }
+            }
+            rels = [rel].into();
+        }
+        // SS_charge_for_initplans()
+        let extra: f64 = ex.before.iter().map(|x| x.2.cost.total).sum();
+        ex.cost.startup += extra;
+        ex.cost.total += extra;
+        rels
+    }
+
+    fn target_cost(&self, target: &[Node]) -> Qual {
+        self.exprs(target)
+    }
+
+    fn width(&self, target: &[Node]) -> i32 {
+        target.iter().map(|n| self.est.width(n) as i64).sum::<i64>().min(1073741823) as i32
+    }
+
+    /// The target list of a node above the joins: whole expressions, even
+    /// if parts of them are computed below (set_pathtarget_cost_width())
+    fn project_upper(&self, c: Cost, target: &[Node]) -> Cost {
+        fn whole(n: &Node) -> Node {
+            n.clone().map(&mut |x| if let Node::Below(x) = x { Some(whole(x)) } else { None })
+        }
+        self.project(c, &target.iter().map(whole).collect::<Vec<_>>())
+    }
+
+    /// The target list of a node that computes it (apply_projection_to_path())
+    fn project(&self, c: Cost, target: &[Node]) -> Cost {
+        let t = self.target_cost(target);
+        Cost { startup: c.startup + t.startup, total: c.total + t.startup + t.per_tuple * c.rows, rows: c.rows, width: self.width(target) }
+    }
+
+    fn cost(&mut self, ex: &mut Ex, target: &[Node], need: &[Node], limit: f64, outer: Option<&Outer>) -> Rels {
+        let conf = self.conf.clone();
+        match ex.sname {
+            "Nested Loop" | "Hash Join" => return self.join(ex, target, need),
+            "Diamond Join" => return self.diamond_join(ex, target, need),
+            "Append" => return self.append(ex, target, need),
+            "Seq Scan" | "Index Scan" | "Bitmap Heap Scan" if ex.table.is_some() => return self.scan(ex, target, outer),
+            _ => {}
+        }
+        let mut rels = Rels::new();
+        // a query of its own, all of whose columns are computed
+        let subquery = ex.sname == "Subquery Scan";
+        let bounded = match (&ex.limit, ex.sname) {
+            (Some(l), "Limit") => {
+                let (o, n) = limits(l);
+                if n > 0.0 && o >= 0.0 { n + o } else { 0.0 }
+            }
+            _ => 0.0,
+        };
+        if ex.sname == "ModifyTable" {
+            let insert = ex.operation == Some("Insert");
+            self.changes = !insert;
+            let c = &mut ex.children[0];
+            self.visit(c, if insert { None } else { Some(need) }, 0.0, None);
+            self.changes = false;
+            let wide = |t: &DataType| type_width(t.oid(), crate::syscat::typmod_of(t));
+            c.cost.width += ex.extra.iter().map(wide).sum::<i32>();
+            // the values become those of the columns
+            let made: Vec<Node> = if insert { c.output.clone() } else { c.more.clone() };
+            for (n, t) in made.iter().zip(&ex.into) {
+                let n = norm(n);
+                if expr_type(&n) != t.oid() || !matches!(n, Node::Var { .. }) {
+                    c.cost.width += wide(t) - self.est.width(&n);
+                }
+                if expr_type(&n) != t.oid() && !matches!(n, Node::Const { .. }) {
+                    c.cost.total += self.conf.cpu_operator * c.cost.rows;
+                }
+            }
+            ex.cost = if ex.returning { c.cost } else { Cost { rows: 0.0, width: 0, ..c.cost } };
+            return rels;
+        }
+        if ex.sname == "Recursive Union" {
+            let [a, b] = &mut ex.children[..] else { return rels };
+            self.visit(a, None, 0.0, None);
+            self.work.push(a.cost);
+            self.visit(b, None, 0.0, None);
+            self.work.pop();
+            let (a, b) = (a.cost, b.cost);
+            let rows = a.rows + 10.0 * b.rows;
+            ex.cost = Cost { startup: a.startup, total: a.total + 10.0 * b.total + conf.cpu_tuple * rows, rows, width: a.width.max(b.width) };
+            return rels;
+        }
+        if ex.sname == "Aggregate" && ex.children[0].sname == "Sort" {
+            ex.children[0].for_aggregates = true;
+        }
+        // preprocess_rowmarks()
+        self.changes |= ex.sname == "LockRows";
+        for c in &mut ex.children {
+            rels.append(&mut self.visit(c, if subquery || ex.sname == "SetOp" { None } else { Some(need) }, bounded, None));
+        }
+        let input = ex.children.first().map(|c| c.cost).unwrap_or_default();
+        ex.cost = match ex.sname {
+            "Sort" => conf.sort(input, limit),
+            "Hash" => Cost { startup: input.total, ..input },
+            "Materialize" => conf.material(input),
+            "LockRows" => Cost { total: input.total + conf.cpu_tuple * input.rows, ..input },
+            "Limit" => {
+                let (o, n) = ex.limit.as_ref().map_or((0.0, 0.0), limits);
+                conf.limit(input, o, n)
+            }
+            "Unique" => {
+                let keys: Vec<&Node> = ex.call.iter().map(strip_below).collect();
+                let n = self.est.num_groups(&keys, input.rows, &set_rows);
+                Cost { total: input.total + conf.cpu_operator * input.rows * keys.len() as f64, rows: n, ..input }
+            }
+            "ProjectSet" => {
+                let t = self.target_cost(target);
+                let rows = input.rows * target.iter().map(set_rows).fold(1.0, f64::max);
+                Cost {
+                    startup: input.startup + t.startup,
+                    total: input.total + t.startup + (conf.cpu_tuple + t.per_tuple) * input.rows + (rows - input.rows) * conf.cpu_tuple / 2.0,
+                    rows,
+                    width: self.width(target),
+                }
+            }
+            "Aggregate" => self.aggregate(ex, input, target),
+            "WindowAgg" => self.window(ex, input, target),
+            "SetOp" => self.set_op(ex, target),
+            "Subquery Scan" => {
+                rels = [self.subquery(ex)].into();
+                let rel = *rels.first().expect("added");
+                let filter: Vec<&Node> = ex.filter.iter().collect();
+                let rows = clamp_row_est(input.rows * self.est.clauselist(&filter, None));
+                self.est.rels[rel].rows = rows;
+                let trivial = target.iter().all(|n| matches!(n, Node::Var { .. })) && target.len() == ex.children[0].output.len();
+                if filter.is_empty() && trivial {
+                    Cost { rows, width: self.width(target), ..input }
+                } else {
+                    let q = self.exprs(filter);
+                    let c = Cost { startup: input.startup + q.startup, total: input.total + q.startup + (conf.cpu_tuple + q.per_tuple) * input.rows, rows, width: 0 };
+                    self.project(c, target)
+                }
+            }
+            "Result" => self.result(ex, input, target),
+            // Values Scan, Function Scan, CTE Scan, WorkTable Scan and the
+            // scans of catalogs
+            _ => return self.other_scan(ex, target),
+        };
+        rels
+    }
+
+    fn result(&mut self, ex: &Ex, input: Cost, target: &[Node]) -> Cost {
+        let once = prop(ex, "One-Time Filter");
+        if ex.props.iter().any(|p| p.0 == "Replaces") || matches!(once[..], [Node::Const { value: Datum::Bool(false) | Datum::Null, .. }]) {
+            // make_one_rel() of a relation that is known to be empty
+            return Cost { startup: 0.0, total: 0.0, rows: 0.0, width: 0 };
+        }
+        if ex.children.is_empty() {
+            let q = self.exprs(once);
+            let q = q.startup + q.per_tuple;
+            return self.project(Cost { startup: q, total: self.conf.cpu_tuple + q, rows: 1.0, width: 0 }, target);
+        }
+        if !once.is_empty() {
+            return Cost { width: self.width(target), ..input };
+        }
+        let filter: Vec<&Node> = ex.filter.iter().collect();
+        let q = self.exprs(filter.iter().copied());
+        let rows = if filter.is_empty() { input.rows } else { clamp_row_est(input.rows * self.est.clauselist(&filter, None)) };
+        let c = Cost { startup: input.startup + q.startup, total: input.total + q.startup + (self.conf.cpu_tuple + q.per_tuple) * input.rows, rows, width: 0 };
+        self.project(c, target)
+    }
+
+    /// The columns of a subquery in FROM (examine_simple_variable())
+    fn subquery(&mut self, ex: &Ex) -> usize {
+        let inner = &ex.children[0];
+        let rows = inner.cost.rows;
+        let rel = self.add_rel(RelInfo { tuples: rows, rows, ..Default::default() }, None);
+        let Some((base, n)) = ex.vars else { return rel };
+        for (i, (_, info)) in self.subquery_columns(inner, rel).into_iter().enumerate().take(n) {
+            self.est.cols.insert(base + i, info);
+        }
+        rel
+    }
+
+    fn subquery_columns(&self, inner: &Ex, rel: usize) -> Vec<(Node, ColInfo)> {
+        let mut top = inner;
+        let mut keys: Option<Vec<Node>> = None;
+        while matches!(top.sname, "Limit" | "LockRows" | "Sort" | "Unique" | "Result") && top.children.len() == 1 {
+            if top.sname == "Unique" {
+                keys = Some(top.call.iter().map(norm).collect());
+            }
+            top = &top.children[0];
+        }
+        let sets = top.sname == "SetOp" || top.members || top.props.iter().any(|p| matches!(p.1, Prop::Sets(_)));
+        if top.sname == "Aggregate" && top.strategy != Some("Plain") {
+            keys = Some(prop(top, "Group Key").into_iter().map(norm).collect());
+        }
+        let column = |e: &Node| {
+            let e = norm(e);
+            let mut info = ColInfo { rel, stats: None, unique: false, ends: None, width: self.est.width(&e) };
+            match &keys {
+                _ if sets => {}
+                Some(k) => info.unique = k.len() == 1 && k[0] == e,
+                None => {
+                    if let Node::Var { index, .. } = &e {
+                        info.stats = self.est.cols.get(index).and_then(|c| c.stats.clone());
+                    }
+                }
+            }
+            (e, info)
+        };
+        inner.output.iter().map(column).collect()
+    }
+
+    fn other_scan(&mut self, ex: &mut Ex, target: &[Node]) -> Rels {
+        let conf = &self.conf;
+        let mut per_row = conf.cpu_tuple;
+        let mut call = 0.0;
+        let mut pages = 0.0;
+        let tuples = match ex.sname {
+            "Function Scan" => {
+                let q = self.exprs(&ex.call);
+                call = q.startup + q.per_tuple;
+                clamp_row_est(ex.call.iter().map(set_rows).fold(0.0, f64::max))
+            }
+            "WorkTable Scan" => {
+                per_row += conf.cpu_tuple;
+                clamp_row_est(10.0 * self.work.last().map_or(1.0, |c| c.rows))
+            }
+            "CTE Scan" => {
+                per_row += conf.cpu_tuple;
+                match ex.cte.as_ref().and_then(|c| self.subs.get(c)) {
+                    Some(s) => s.cost.rows,
+                    None => ex.count.unwrap_or(1.0),
+                }
+            }
+            "Values Scan" => {
+                per_row += conf.cpu_operator;
+                ex.count.unwrap_or(1.0)
+            }
+            _ => ex.count.unwrap_or(1.0),
+        };
+        if ex.sname == "Seq Scan" {
+            // a catalog
+            let w: i32 = ex.output.iter().map(|n| self.est.width(n)).sum();
+            pages = (tuples * (w as f64 + 28.0) / 8168.0).ceil();
+        }
+        let filter: Vec<Node> = ex.filter.clone();
+        let rel = self.add_rel(RelInfo { tuples, rows: tuples, pages, values: ex.sname == "Values Scan" }, None);
+        if let Some((base, n)) = ex.vars {
+            for (i, ty) in ex.types.iter().enumerate().take(n) {
+                self.column(base + i, rel, None, ty, false, None);
+            }
+        }
+        let filter: Vec<&Node> = filter.iter().collect();
+        let rows = clamp_row_est(tuples * self.est.clauselist(&filter, None));
+        self.est.rels[rel].rows = rows;
+        let mut c = self.conf.seq_scan((tuples, pages), per_row, self.exprs(filter), rows);
+        c.startup += call;
+        c.total += call;
+        ex.cost = self.project(c, target);
+        [rel].into()
+    }
+
+    /// Scans of a table, through an index or not
+    fn scan(&mut self, ex: &mut Ex, target: &[Node], outer: Option<&Outer>) -> Rels {
+        let t = ex.table.as_ref().and_then(|t| self.cat.scanned(t)).expect("a table");
+        let base = ex.vars.map_or(0, |v| v.0);
+        let rel = self.table(t, base, false);
+        let r = self.est.rels[rel].clone();
+        let (conds, recheck) = (prop(ex, "Index Cond"), prop(ex, "Recheck Cond"));
+        let conds = if ex.sname == "Bitmap Heap Scan" { prop(&ex.children[0], "Index Cond") } else { conds };
+        let all: Vec<&Node> = conds.iter().copied().chain(&ex.filter).collect();
+        // those that use the outer side of the nested loop are not this
+        // relation's own
+        let joins = |n: &Node| {
+            outer.is_some_and(|o| {
+                let mut hit = false;
+                n.clone().map(&mut |x| {
+                    hit |= matches!(x, Node::Var { index, .. } if o.vars.contains(index));
+                    None
+                });
+                hit
+            })
+        };
+        let mine: Vec<&Node> = all.iter().copied().filter(|n| !joins(n)).collect();
+        self.est.rels[rel].rows = clamp_row_est(r.tuples * self.est.clauselist(&mine, None));
+        let rows = clamp_row_est(r.tuples * self.est.clauselist(&all, None)).min(self.est.rels[rel].rows);
+        let size = (r.tuples, r.pages);
+        let filter = self.exprs(&ex.filter);
+        let loops = outer.map_or(1.0, |o| o.loops);
+        let mut bitmap = None;
+        let c = if ex.sname == "Seq Scan" {
+            self.conf.seq_scan(size, self.conf.cpu_tuple, filter, rows)
+        } else {
+            let index = ex.index.clone().or_else(|| ex.children.first().and_then(|c| c.index.clone())).unwrap_or_default();
+            let (ix, keys, unique) = self.index_size(t, &index, base, r.tuples);
+            // btcostestimate(): conditions on the first keys
+            let mut scans = 1.0;
+            let mut arrays = false;
+            let mut equal = vec![false; keys.len()];
+            for c in &conds {
+                let (left, eq) = match c {
+                    Node::ScalarArrayOpExpr { args, .. } => {
+                        arrays = true;
+                        scans *= args.get(1).map_or(1.0, array_length).max(1.0);
+                        (args.first(), true)
+                    }
+                    c => (children(c).first().map(|_| c).and_then(|c| if let Node::OpExpr { args, .. } = c { args.first() } else { None }), equality(c).is_some()),
+                };
+                let at = left.and_then(|l| keys.iter().position(|k| *k == norm(strip(l)))).or_else(|| keys.iter().position(|k| matches!(k, Node::Raw(..))));
+                if let Some(k) = at {
+                    equal[k] |= eq;
+                }
+            }
+            // (add_predicate_to_index_quals())
+            let quals: Vec<&Node> = if recheck.len() > conds.len() { recheck.clone() } else { conds.clone() };
+            let share = self.est.clauselist(&quals, None);
+            let found = if unique && !arrays && equal.iter().all(|e| *e) {
+                1.0
+            } else {
+                scans = scans.min((ix.pages * 0.3333333).ceil()).max(1.0);
+                (share * r.tuples / scans).round_ties_even()
+            };
+            let args = conds.iter().filter_map(|c| if let Node::OpExpr { args, .. } | Node::ScalarArrayOpExpr { args, .. } = c { args.get(1) } else { None });
+            let args = self.exprs(args);
+            let (startup, total, _) = self.conf.btree(ix, found, scans, conds.len(), args, loops);
+            if ex.sname == "Index Scan" {
+                let mut cor = keys.first().map_or(0.0, |k| self.est.correlation(k));
+                if keys.len() > 1 {
+                    cor *= 0.75;
+                }
+                self.conf.index_scan(size, (startup, total), ix, share, cor, filter, loops, rows, 1.0)
+            } else {
+                let found = clamp_row_est(share * r.tuples);
+                bitmap = Some(Cost { startup: 0.0, total, rows: found, width: 0 });
+                // cost_bitmap_tree_node()
+                let index = total + 0.1 * self.conf.cpu_operator * rows;
+                self.conf.bitmap_scan(size, index, ix.pages, share, self.exprs(conds) + filter, loops, rows)
+            }
+        };
+        if let Some(b) = bitmap {
+            ex.children[0].cost = b;
+        }
+        ex.cost = self.project(c, target);
+        [rel].into()
+    }
+
+    fn append(&mut self, ex: &mut Ex, target: &[Node], need: &[Node]) -> Rels {
+        let conf = self.conf.clone();
+        let mut out = Cost::default();
+        let mut bytes = 0.0;
+        let mut own = RelInfo::default();
+        for (k, c) in ex.children.iter_mut().enumerate() {
+            let want: Option<Vec<Node>> = match (&ex.maps, ex.vars) {
+                (Some(maps), Some((base, n))) => {
+                    let column = |i: usize| c.output.get(maps[k].as_ref().map_or(i, |m| m[i])).map(norm);
+                    Some(need.iter().filter_map(|w| if let Node::Var { index, .. } = w { index.checked_sub(base).filter(|i| *i < n).and_then(column) } else { None }).collect())
+                }
+                _ => None,
+            };
+            let rels = self.visit(c, want.as_deref(), 0.0, None);
+            if ex.maps.is_some() {
+                if self.changes {
+                    c.junk += 4;
+                    c.cost.width += 4;
+                }
+                // (the parent's tableoid is computed in each part)
+                c.cost.width += target.iter().filter(|t| matches!(t, Node::Var { index, .. } if ex.vars.is_some_and(|v| *index == v.0 + v.1))).count() as i32 * 4;
+                own.tuples += rels.iter().map(|r| self.est.rels[*r].tuples).sum::<f64>();
+            }
+            if k == 0 {
+                out.startup = c.cost.startup;
+            }
+            out.total += c.cost.total;
+            out.rows += c.cost.rows;
+            bytes += c.cost.rows * c.cost.width as f64;
+        }
+        if ex.children.len() > 1 {
+            out.total += conf.cpu_tuple * 0.5 * out.rows;
+        }
+        own.rows = out.rows;
+        out.width = if out.rows > 0.0 { (bytes / out.rows).round_ties_even() as i32 } else { 0 };
+        if ex.maps.is_none() {
+            // a set operation: its columns have no statistics
+            if ex.set_op {
+                out.width = ex.children[0].output.iter().map(|n| type_width(expr_type(n), -1)).sum();
+            }
+            ex.cost = out;
+            return Rels::new();
+        }
+        ex.cost = out;
+        let t = ex.table.as_ref().and_then(|t| self.cat.scanned(t));
+        let rel = self.add_rel(own, None);
+        if let (Some(t), Some((base, _))) = (t, ex.vars) {
+            self.columns(t, base, rel, true);
+        }
+        [rel].into()
+    }
+
+    fn set_op(&mut self, ex: &Ex, target: &[Node]) -> Cost {
+        let (l, r) = (&ex.children[0], &ex.children[1]);
+        let grouped = |x: &Ex| {
+            let mut x = x;
+            while matches!(x.sname, "Limit" | "Sort") && x.children.len() == 1 {
+                x = &x.children[0];
+            }
+            matches!(x.sname, "Aggregate" | "Unique")
+        };
+        let groups = |x: &Ex| if grouped(x) { x.cost.rows } else { self.est.num_groups(&x.output.iter().map(strip_below).collect::<Vec<_>>(), x.cost.rows, &set_rows) };
+        let command = ex.command.unwrap_or("");
+        let (gl, gr) = (groups(l), groups(r));
+        let (n, swap) = if command.starts_with("Intersect") { (gl.min(gr), gr < gl) } else { (gl, false) };
+        let (l, r) = if swap { (r.cost, l.cost) } else { (l.cost, r.cost) };
+        let rows = match command {
+            "Except All" => l.rows,
+            "Intersect All" => l.rows.min(r.rows),
+            _ => n,
+        };
+        let startup = l.total + r.total + self.conf.cpu_operator * (l.rows + r.rows) * ex.output.len().max(target.len()) as f64;
+        Cost { startup, total: startup + self.conf.cpu_operator * rows, rows, width: target.iter().map(|n| type_width(expr_type(n), -1)).sum() }
+    }
+
+    fn aggregate(&mut self, ex: &mut Ex, input: Cost, target: &[Node]) -> Cost {
+        // the aggregates, each once (preprocess_aggrefs())
+        let mut aggs: Vec<Node> = Vec::new();
+        for n in target.iter().chain(&ex.filter) {
+            n.clone().map(&mut |x| {
+                if matches!(x, Node::Aggref { .. }) && !aggs.contains(x) {
+                    aggs.push(x.clone());
+                }
+                None
+            });
+        }
+        let (mut trans, mut fin, mut space) = (Qual::default(), Qual::default(), 0.0);
+        let mut states: Vec<(u32, &Vec<Node>, bool, &Option<Box<Node>>)> = Vec::new();
+        for a in &aggs {
+            let Node::Aggref { aggfnoid, args, distinct, filter, .. } = a else { continue };
+            let Some(row) = pgcat::data::AGGREGATES.iter().find(|r| r.func == *aggfnoid) else { continue };
+            if row.finalfn != 0 {
+                fin = fin + self.ops(function_cost(row.finalfn));
+            }
+            let state = (row.transfn, args, *distinct, filter);
+            if states.contains(&state) {
+                continue;
+            }
+            states.push(state);
+            trans = trans + self.ops(function_cost(row.transfn)) + self.exprs(args) + filter.as_ref().map_or(Qual::default(), |f| self.expr(f));
+            if row.transtype == pgcat::INTERNALOID {
+                space += 128.0;
+            } else if pgcat::type_row(row.transtype).is_some_and(|t| !t.byval) {
+                space += ((type_width(row.transtype, -1) as f64) / 8.0).ceil() * 8.0 + 16.0;
+            }
+        }
+        let n = states.len();
+        let sets = ex.props.iter().find_map(|p| if let Prop::Sets(s) = &p.1 { Some(s) } else { None });
+        let groups = |keys: &[&Node]| self.est.num_groups(&keys.iter().map(|k| strip_below(k)).collect::<Vec<_>>(), input.rows, &set_rows);
+        let having: Vec<&Node> = ex.filter.iter().collect();
+        let q = self.exprs(having.iter().copied());
+        let share = self.est.clauselist(&having, None);
+        // the end of cost_agg()
+        let kept = |mut c: Cost| {
+            if !having.is_empty() {
+                c.startup += q.startup;
+                c.total += q.startup + c.rows * q.per_tuple;
+                c.rows = clamp_row_est(c.rows * share);
+            }
+            c
+        };
+        let mut partitions = None;
+        let c = if let Some(sets) = sets {
+            // create_groupingsets_path()
+            let mut out: Option<Cost> = None;
+            let nothing = Cost { startup: 0.0, total: 0.0, ..input };
+            let empty = sets.iter().filter(|s| s.1.is_empty()).count() as f64;
+            let hashed = sets.iter().filter(|s| !s.1.is_empty()).count();
+            if empty > 0.0 {
+                let how = if hashed > 0 { 'm' } else { 'p' };
+                let mut c = self.conf.agg(how, input, 0, empty, trans, fin, n, space);
+                if hashed == 0 {
+                    c.rows = empty;
+                }
+                out = Some(kept(c));
+            }
+            for s in sets.iter().filter(|s| !s.1.is_empty()) {
+                let keys: Vec<&Node> = s.1.iter().collect();
+                partitions.get_or_insert(self.conf.agg_partitions(groups(&keys), n, input.width, space));
+                let from = if out.is_none() { input } else { nothing };
+                let c = kept(self.conf.agg('h', from, keys.len(), groups(&keys), trans, fin, n, space));
+                out = Some(match out {
+                    None => c,
+                    Some(o) => Cost { total: o.total + c.total, rows: o.rows + c.rows, ..o },
+                });
+            }
+            out.unwrap_or_default()
+        } else {
+            let keys = prop(ex, "Group Key");
+            let how = match ex.strategy {
+                Some("Plain") => 'p',
+                Some("Sorted") => 's',
+                _ => 'h',
+            };
+            // (the rows of a set operation are all taken to be different)
+            let union = ex.children[0].members && ex.children[0].set_op;
+            let groups = if union { input.rows } else { groups(&keys) };
+            partitions = if how == 'h' { Some(self.conf.agg_partitions(groups, n, input.width, space)) } else { None };
+            kept(self.conf.agg(how, input, keys.len(), groups, trans, fin, n, space))
+        };
+        ex.partitions = partitions;
+        self.project_upper(c, target)
+    }
+
+    /// cost_windowagg()
+    fn window(&mut self, ex: &Ex, input: Cost, target: &[Node]) -> Cost {
+        let conf = &self.conf;
+        let Some(Prop::Window { name, partition, order, frame }) = ex.props.iter().map(|p| &p.1).find(|p| matches!(p, Prop::Window { .. })) else { return input };
+        let (mut startup, mut total) = (input.startup, input.total);
+        let mut funcs: Vec<&Node> = Vec::new();
+        let mut seen: Vec<Node> = Vec::new();
+        for t in target {
+            t.clone().map(&mut |x| {
+                if matches!(x, Node::Over { window, .. } if window == name) && !seen.contains(x) {
+                    seen.push(x.clone());
+                }
+                if matches!(x, Node::Below(_)) { Some(Node::Raw(String::new(), DataType::Text)) } else { None }
+            });
+        }
+        funcs.extend(&seen);
+        for f in funcs {
+            let Node::Over { args, filter, .. } = f else { continue };
+            let q = self.exprs(args) + filter.as_ref().map_or(Qual::default(), |f| self.expr(f)) + self.ops(1.0);
+            startup += q.startup;
+            total += q.per_tuple * input.rows;
+        }
+        total += conf.cpu_operator * (partition.len() + order.len()) as f64 * input.rows;
+        total += conf.cpu_tuple * input.rows;
+        // get_windowclause_startup_tuples()
+        let groups = |k: &[(Node, String)], rows: f64| self.est.num_groups(&k.iter().map(|k| strip_below(&k.0)).collect::<Vec<_>>(), rows, &set_rows);
+        let part = if partition.is_empty() { input.rows } else { input.rows / groups(partition, input.rows) };
+        let peers = if order.is_empty() { 1.0 } else { part / groups(order, part) };
+        let text: String = frame.iter().map(|f| if let Frag::Text(t) = f { t } else { "?" }).collect();
+        let (mode, end) = (text.split(' ').next().unwrap_or("").to_string(), text.split("AND ").nth(1).unwrap_or("CURRENT ROW").to_string());
+        let mut first = if end.starts_with("UNBOUNDED FOLLOWING") {
+            part
+        } else if end.starts_with("CURRENT ROW") {
+            match mode.as_str() {
+                "ROWS" => 1.0,
+                _ if order.is_empty() => part,
+                _ => peers,
+            }
+        } else if end.contains("PRECEDING") {
+            1.0
+        } else {
+            let offset = match frame.iter().rev().find_map(|f| if let Frag::Expr(n) = f { Some(n) } else { None }) {
+                Some(Node::Const { value: Datum::Null, .. }) => 1.0,
+                Some(Node::Const { value, .. }) if value.as_i64().is_some() => value.as_i64().unwrap_or(1) as f64,
+                _ => part / peers * crate::selfuncs::DEFAULT_INEQ_SEL,
+            };
+            if mode == "ROWS" { offset + 1.0 } else { peers * (offset + 1.0) }
+        };
+        if !partition.is_empty() || !order.is_empty() {
+            first += 1.0;
+        }
+        let first = clamp_row_est(first.min(part));
+        if first > 1.0 {
+            startup += (total - startup) / input.rows * (first - 1.0);
+        }
+        self.project_upper(Cost { startup, total, rows: input.rows, width: 0 }, target)
+    }
+
+    // ------------------------------------------------------------------
+    // Joins
+    // ------------------------------------------------------------------
+
+    /// Has the inner relation at most one row for each outer one
+    /// (innerrel_is_unique())? `clauses` join them
+    fn inner_unique(&self, inner: &Ex, rels: &Rels, clauses: &[&Node]) -> bool {
+        if rels.len() != 1 {
+            return false;
+        }
+        let rel = *rels.first().expect("tested");
+        let mut equal: Vec<usize> = Vec::new();
+        let mut unique = false;
+        let mut side = |a: &Node, b: &Node| {
+            if self.est.relids(b).contains(&rel) {
+                return;
+            }
+            if let Node::Var { index, .. } = strip(a)
+                && let Some(c) = self.est.cols.get(index)
+                && c.rel == rel
+            {
+                unique |= c.unique;
+                equal.push(*index);
+            }
+        };
+        fn conditions<'e>(ex: &'e Ex, out: &mut Vec<&'e Node>) {
+            out.extend(prop(ex, "Index Cond").into_iter().chain(&ex.filter));
+            ex.children.iter().for_each(|c| conditions(c, out));
+        }
+        let mut all: Vec<&Node> = clauses.to_vec();
+        conditions(inner, &mut all);
+        for (l, r) in all.into_iter().filter_map(equality) {
+            side(l, r);
+            side(r, l);
+        }
+        let Some((t, base)) = self.tables[rel] else { return unique };
+        let covers = |c: &[usize]| !c.is_empty() && c.iter().all(|c| equal.contains(&(base + c)));
+        unique || covers(t.pk_columns().unwrap_or(&[])) || t.indexes.iter().any(|i| i.unique && i.more.is_none() && covers(&i.columns))
+    }
+
+    /// calc_joinrel_size_estimate()
+    #[allow(clippy::too_many_arguments)]
+    fn join_rows(&self, join: &str, left: f64, right: f64, lrels: &Rels, rrels: &Rels, clauses: &[&Node], pushed: &[Node]) -> f64 {
+        // get_foreign_key_join_selectivity()
+        let mut rest: Vec<&Node> = clauses.to_vec();
+        let mut share = 1.0;
+        for (a, b) in lrels.iter().flat_map(|l| rrels.iter().flat_map(move |r| [(*l, *r), (*r, *l)])) {
+            let (Some((from, fb)), Some((to, tb))) = (self.tables[a], self.tables[b]) else { continue };
+            for fk in from.fkeys.iter().filter(|f| f.ref_table == to.name) {
+                let pairs: Vec<(usize, usize)> = fk.columns.iter().zip(&fk.ref_columns).filter_map(|(x, y)| Some((fb + x, tb + to.columns.iter().position(|c| c.name == *y)?))).collect();
+                let hit = |n: &Node| {
+                    let var = |n: &Node| if let Node::Var { index, .. } = strip(n) { Some(*index) } else { None };
+                    let (x, y) = equality(n).and_then(|(l, r)| Some((var(l)?, var(r)?)))?;
+                    pairs.iter().position(|p| *p == (x, y) || *p == (y, x))
+                };
+                let found: HashSet<usize> = rest.iter().filter_map(|n| hit(n)).collect();
+                if found.len() == pairs.len() {
+                    rest.retain(|n| hit(n).is_none());
+                    share *= 1.0 / self.est.rels[b].tuples.max(1.0);
+                }
+            }
+        }
+        let n = left * right * share.clamp(0.0, 1.0) * self.est.clauselist(&rest, Some(JoinSel::Inner));
+        let above = || self.est.clauselist(&pushed.iter().collect::<Vec<_>>(), Some(JoinSel::Inner));
+        clamp_row_est(match join {
+            "Left" => n.max(left) * above(),
+            "Right" => n.max(right) * above(),
+            "Full" => n.max(left).max(right) * above(),
+            _ => n * above(),
+        })
+    }
+
+    fn join(&mut self, ex: &mut Ex, target: &[Node], need: &[Node]) -> Rels {
+        let join = ex.join.unwrap_or("Inner");
+        let mut wants = need.to_vec();
+        params(&ex.children[1], &mut wants);
+        let given = |x: &Ex, w: &[Node]| -> Vec<Node> { w.iter().filter(|n| matches!(n, Node::Var { .. }) || x.output.iter().any(|o| norm(o) == **n)).cloned().collect() };
+        let (l, r) = ex.children.split_at_mut(1);
+        let (l, r) = (&mut l[0], &mut r[0]);
+        let (wants, need) = (given(l, &wants), given(r, need));
+        let lrels = self.visit(l, Some(&wants), 0.0, None);
+        let by_index = r.looked_up;
+        let outer = by_index.then(|| Outer { loops: l.cost.rows, vars: self.est.cols.iter().filter(|c| lrels.contains(&c.1.rel)).map(|c| *c.0).collect(), rels: lrels.clone() });
+        let rrels = self.visit(r, Some(&need), 0.0, outer.as_ref());
+        let (lc, rc) = (l.cost, r.cost);
+        // the conditions of the join, wherever they are checked
+        let mut inner_rows = rc.rows;
+        let mut clauses: Vec<Node> = Vec::new();
+        let mut unindexed = false;
+        if let Some(o) = &outer {
+            inner_rows = self.est.rels[*rrels.first().expect("a table")].rows;
+            let conds = if r.sname == "Bitmap Heap Scan" { prop(&r.children[0], "Index Cond") } else { prop(r, "Index Cond") };
+            let n = conds.len();
+            for (i, c) in conds.into_iter().chain(&r.filter).enumerate() {
+                let c = norm(c);
+                if !self.est.relids(&c).is_disjoint(&o.rels) {
+                    unindexed |= i >= n;
+                    clauses.push(c);
+                }
+            }
+        }
+        let (hash, rest) = (prop(ex, "Hash Cond"), prop(ex, "Join Filter"));
+        unindexed |= !rest.is_empty();
+        clauses.extend(hash.iter().chain(&rest).map(|n| norm(n)));
+        let all: Vec<&Node> = clauses.iter().collect();
+        let rows = self.join_rows(join, lc.rows, inner_rows, &lrels, &rrels, &all, &ex.filter);
+        let matched = (join != "Full" && self.inner_unique(&ex.children[1], &rrels, &all)).then(|| {
+            // compute_semi_anti_join_factors(): eqjoinsel() looks at the kind
+            // of join itself, so that this is not the share of rows with a
+            // match, as is meant, but the selectivity of the join
+            let s = self.est.clauselist(&all, Some(JoinSel::Inner));
+            (s, if s > 0.0 { inner_rows.max(1.0) } else { 1.0 })
+        });
+        let filter = self.exprs(rest.iter().copied()) + self.exprs(&ex.filter);
+        let c = if ex.sname == "Hash Join" {
+            let (buckets, batches) = self.conf.hash_table(rc.rows, rc.width);
+            let (mut bucket, mut common, mut pass) = (1.0f64, 1.0f64, 1.0);
+            for h in &hash {
+                let h = norm(h);
+                pass *= self.est.clause(&h, Some(JoinSel::Inner));
+                let Some((a, b)) = equality(&h) else { continue };
+                let key = if self.est.relids(a).is_subset(&rrels) { a } else { b };
+                let (f, s) = self.est.bucket_stats(key, buckets * batches);
+                bucket = bucket.min(s);
+                if f > 0.0 {
+                    common = common.min(f);
+                }
+            }
+            let pairs = clamp_row_est(pass * lc.rows * rc.rows);
+            // (the Hash node has its input's costs, all of them at its start)
+            let inner = Cost { startup: ex.children[1].children.first().map_or(rc.startup, |c| c.cost.startup), ..rc };
+            let (c, batches) = self.conf.hash_join(lc, inner, hash.len(), self.exprs(hash), filter, bucket, common, pairs, matched, rows);
+            ex.batches = batches;
+            c
+        } else {
+            let r = &ex.children[1];
+            let again = match r.sname {
+                "Function Scan" => (0.0, rc.total - rc.startup),
+                "Hash Join" if r.batches <= 1.0 => (0.0, rc.total - rc.startup),
+                "CTE Scan" | "WorkTable Scan" => self.conf.reread(rc, self.conf.cpu_tuple),
+                "Materialize" | "Sort" => self.conf.reread(rc, self.conf.cpu_operator),
+                _ => (rc.startup, rc.total),
+            };
+            self.conf.nest_loop(lc, rc, again, filter, matched, by_index && !unindexed, rows)
+        };
+        ex.cost = self.project(c, target);
+        lrels.union(&rrels).copied().collect()
+    }
+
+    /// The rows are those of joining one relation after the other. Of the
+    /// work, there is a table to build for each relation but the first and a
+    /// lookup in each of them; rows are only made that are in the result
+    fn diamond_join(&mut self, ex: &mut Ex, target: &[Node], need: &[Node]) -> Rels {
+        let (hash, rest) = (prop(ex, "Hash Cond").into_iter().map(norm).collect::<Vec<_>>(), prop(ex, "Join Filter").into_iter().map(norm).collect::<Vec<_>>());
+        let keys: Vec<&Node> = hash.iter().collect();
+        let mut left: Vec<&Node> = hash.iter().chain(&rest).collect();
+        let mut rels = Rels::new();
+        let (mut startup, mut run, mut rows, mut driver) = (0.0, 0.0, 0.0, 0.0);
+        // (all relations first: before, it is not known what is a column of them)
+        let mut inputs = Vec::new();
+        for x in &mut ex.children {
+            let want: Vec<Node> = need.iter().filter(|n| matches!(n, Node::Var { .. }) || x.output.iter().any(|o| norm(o) == **n)).cloned().collect();
+            inputs.push((self.visit(x, Some(&want), 0.0, None), x.cost));
+        }
+        for (i, (own, c)) in inputs.into_iter().enumerate() {
+            if i == 0 {
+                (startup, run, rows, driver) = (c.startup, c.total - c.startup, c.rows, c.rows);
+                rels = own;
+                continue;
+            }
+            let all: Rels = rels.union(&own).copied().collect();
+            let (now, later): (Vec<&Node>, Vec<&Node>) = left.into_iter().partition(|n| self.est.relids(n).is_subset(&all));
+            left = later;
+            rows = self.join_rows("Inner", rows, c.rows, &rels, &own, &now, &[]);
+            startup += c.total + (self.conf.cpu_operator + self.conf.cpu_tuple) * c.rows;
+            rels = all;
+        }
+        let (keys, rest) = (self.exprs(keys), self.exprs(&rest));
+        startup += keys.startup + rest.startup;
+        run += keys.per_tuple * driver + (self.conf.cpu_tuple + rest.per_tuple) * rows;
+        ex.cost = self.project(Cost { startup, total: startup + run, rows, width: 0 }, target);
+        rels
+    }
+}
+
+/// preprocess_limit(): (OFFSET, LIMIT), 0 none, -1 not known
+fn limits(l: &(Option<Node>, Option<Node>)) -> (f64, f64) {
+    let value = |n: &Option<Node>| match n.as_ref().map(strip) {
+        None | Some(Node::Const { value: Datum::Null, .. }) => None,
+        Some(Node::Const { value, .. }) => Some(value.as_f64().unwrap_or(-1.0)),
+        Some(_) => Some(f64::NAN),
+    };
+    let offset = value(&l.1).map_or(0.0, |v| if v.is_nan() { -1.0 } else { v.max(0.0) });
+    (offset, value(&l.0).map_or(0.0, |v| if v.is_nan() { -1.0 } else { v.max(1.0) }))
+}

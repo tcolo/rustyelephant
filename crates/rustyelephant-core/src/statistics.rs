@@ -265,7 +265,29 @@ fn var_size(d: &Datum) -> usize {
             }
             n
         }
+        Datum::Jsonb(j) => {
+            use crate::adt::json::Jb;
+            // convertToJsonb(): a scalar is in an array of one
+            4 + match &**j {
+                j @ (Jb::Arr(_) | Jb::Obj(_)) => json_size(j, 0),
+                j => json_size(&Jb::Arr(vec![j.clone()]), 0),
+            }
+        }
         d => 4 + d.to_text().map_or(0, |s| s.len()),
+    }
+}
+
+/// convertJsonbValue(): the bytes that a value takes at an offset
+fn json_size(j: &crate::adt::json::Jb, at: usize) -> usize {
+    use crate::adt::json::Jb;
+    let pad = at.next_multiple_of(4) - at;
+    let all = |start: usize, items: &mut dyn Iterator<Item = &Jb>| items.fold(start, |n, x| n + json_size(x, n)) - at;
+    match j {
+        Jb::Null | Jb::Bool(_) => 0,
+        Jb::Str(s) => s.len(),
+        Jb::Num(n) => pad + var_size(&Datum::Numeric(n.clone())),
+        Jb::Arr(v) => all(at + pad + 4 + 4 * v.len(), &mut v.iter()),
+        Jb::Obj(v) => all(at + pad + 4 + 8 * v.len() + v.iter().map(|(k, _)| k.len()).sum::<usize>(), &mut v.iter().map(|(_, x)| x)),
     }
 }
 
@@ -306,6 +328,17 @@ fn stored_size(d: &Datum, ty: &DataType) -> (usize, char) {
         }
         len => (len.max(1) as usize, row.map_or('i', |r| r.align)),
     }
+}
+
+/// The rows that a table has now and the pages that they would fill. A large
+/// table is measured by its first rows
+pub fn live_size(storage: &Storage, txn: &Txn, t: &Table) -> PgResult<(f64, f64)> {
+    if t.partitioned() {
+        return Ok((0.0, 0.0));
+    }
+    let (rows, share) = storage.sample(txn, t.oid, 30000)?;
+    let (n, pages) = heap_size(t, rows.iter());
+    Ok((n as f64 * share, (pages as f64 * share).ceil()))
 }
 
 /// How many rows there are, and the pages that they fill
