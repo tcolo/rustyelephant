@@ -68,8 +68,9 @@ Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
 | `rustyelephant-core::scan` | `src/backend/parser/scan.l` and the UESCAPE part of `parser.c` |
 | `rustyelephant-core::parser`, `ast` | `gram.y`, `nodes/parsenodes.h` |
 | `rustyelephant-core::analyze` | `parser/analyze.c`, `parse_expr.c`, `parse_coerce.c`, `parse_agg.c`, `parse_target.c` (plus a minimal planner) |
-| `rustyelephant-core::optimizer` | `optimizer/path/indxpath.c`, `joinpath.c` (index paths, parameterized joins; chosen by rule) |
-| `rustyelephant-core::costsize`, `selfuncs`, `explain_cost` | `optimizer/path/costsize.c`, `clausesel.c`, `utils/adt/selfuncs.c`, `like_support.c` (row estimates and costs, shown by EXPLAIN) |
+| `rustyelephant-core::optimizer` | moving conditions down, pulling subqueries up, matching conditions with indexes (`prepjointree.c`, `clauses.c`, `indxpath.c`) |
+| `rustyelephant-core::planner` | the choice of scans, join order and join methods by cost: `initsplan.c`, `equivclass.c`, `joinrels.c`, `joinpath.c`, `pathkeys.c`, `pathnode.c` |
+| `rustyelephant-core::costsize`, `selfuncs`, `explain_cost` | `optimizer/path/costsize.c`, `clausesel.c`, `utils/adt/selfuncs.c`, `like_support.c` (row estimates and costs) |
 | `rustyelephant-core::explain` | `commands/explain.c`, `explain_state.c`, `explain_format.c` |
 | `rustyelephant-core::plan` | `nodes/primnodes.h`, `nodes/plannodes.h` |
 | `rustyelephant-core::exec` | `executor/nodeAgg.c`, `nodeNestloop.c`, `nodeSort.c`, `execExprInterp.c` … |
@@ -173,7 +174,7 @@ Constants are fixed when the index is made: `at > '2024-01-01'` means the moment
 
 A function in an index can be called more often for a row than PostgreSQL calls it, which only shows if it has side effects (it has to be immutable).
 
-Not yet: INCLUDE, `WITH (...)`, NULLS NOT DISTINCT, REINDEX, other access methods than btree, and the choice between a partial index and a sequential scan by cost. A partial index is not used for a condition with a parameter (`a > $1`).
+Not yet: INCLUDE, `WITH (...)`, NULLS NOT DISTINCT, REINDEX, and other access methods than btree. A partial index is not used for a condition with a parameter (`a > $1`).
 
 ## json and jsonb
 
@@ -510,17 +511,35 @@ Not yet: `SET (...)`, `SET STORAGE`, `SET STATISTICS`.
 
 Rows stream through the plan: each node passes its rows on one at a time, and the node above says when it has enough. `LIMIT`, `EXISTS` and scalar subqueries therefore read only what they need, `WITH RECURSIVE` may be endless under a `LIMIT`, and only sorts, windows, the inner side of joins and the like hold rows in memory. A secondary index's rows are fetched in the table's order, as by PostgreSQL's bitmap scan.
 
-The optimizer pass:
-- **WHERE on indexed columns:** equality on a leading prefix of an index's columns, then a range (`<`, `<=`, `>`, `>=`, `BETWEEN`) or an `IN` list on the next column, becomes an **Index Scan**. When several indexes fit, the planner prefers a unique index fully matched by equalities, then the most matched columns, then the primary key, because it needs no second lookup.
-- **Joins on an index's leading columns** become a **Nested Loop** whose inner side is an index lookup per outer row. This works for inner and left joins, whether the condition is in ON or in WHERE, and lookups through non-unique indexes return every match.
-- **Conditions joined by OR** on one indexed column (`t.a = o.x OR t.a = o.y`) become one lookup for each alternative.
-- **Correlated subqueries** keyed on the outer row get the same lookups. Without a usable index, `EXISTS` and `NOT EXISTS` on an equality with the outer row run once as a **hash table**, as do `IN` and `NOT IN` over a subquery that does not depend on the outer row.
-- **Conditions that do not depend on a row** (`WHERE (SELECT ...)`) are checked once, before the scan starts.
-- **Subqueries and views:** conditions on their columns move into them, below DISTINCT, GROUP BY (for the grouping columns) and set operations, so a filter on a view can use an index of its table.
-- **Conditions** are simplified (`NOT (a = 1)` is `a <> 1`, constant expressions are computed once) and cheap ones run first. A condition that is never true skips its scan.
-- **Other joins:** conditions in WHERE that read only one side of an inner join are pushed down to that side, and an equality between the two sides makes the join a **hash join**. Catalog queries such as psql's `\d` rely on this: they list several relations in FROM and put every condition in WHERE.
+The planner compares what the possible plans would cost, with PostgreSQL's formulas and the statistics of the tables, and runs the cheapest one:
+- **Scans:** a table is read from start to end, through an index in the index's order, or by a bitmap scan (the rows an index finds, in the table's order). An index can serve equality on its leading columns, then a range or an `IN` list (or `a = 1 OR a = 2`) on the next one. A small table is simply read.
+- **Join order:** all orders of up to 8 relations are tried, as with PostgreSQL's `join_collapse_limit`; larger FROM lists are joined in groups. Outer joins move only where that keeps the result the same.
+- **Join methods:** nested loops (reading the inner side again, from memory, or by an index lookup for each outer row), hash joins, and **merge joins** of two inputs that are sorted, or that an index gives in order. All work for inner, left, right and full joins, but for index lookups, which cannot do right and full joins.
+- **ORDER BY** needs no sort if an index gives the rows in that order, forwards or backwards. With `LIMIT`, only the first rows are read.
+- **Equal columns:** from `a.x = b.x AND b.x = 5` follows `a.x = 5`, and from `a.x = b.x AND b.x = c.x` that `a` and `c` can be joined directly.
+- **Subqueries and views:** those that only select become part of the query around them. Conditions on the columns of others move into them, below DISTINCT, GROUP BY (for the grouping columns) and set operations, so a filter on a view can use an index of its table.
+- **Correlated subqueries** can use indexes on the outer row's values. `EXISTS` and `NOT EXISTS` on an equality with the outer row run once as a **hash table**, as do `IN` and `NOT IN` over a subquery that does not depend on the outer row.
+- **Conditions** are simplified (`NOT (a = 1)` is `a <> 1`, constant expressions are computed once) and cheap ones run first. Those that do not depend on a row are checked once, before the scan starts, and one that is never true skips its scan.
 
-UPDATE and DELETE use the same key ranges. The full WHERE condition is always rechecked, so an index plan can only narrow a scan, never change its result. `SET enable_indexscan = off` turns this off, and the test suite runs over 400 generated queries both ways to confirm the results match.
+The settings `enable_seqscan`, `enable_indexscan`, `enable_bitmapscan`, `enable_nestloop`, `enable_hashjoin`, `enable_mergejoin`, `enable_material` and `enable_sort` work as in PostgreSQL: what is off is used only if there is no other way. EXPLAIN then says `Disabled: true`.
+
+UPDATE and DELETE choose between an index and the whole table in the same way. The full WHERE condition is always rechecked, so an index plan can only narrow a scan, never change its result.
+
+`tests/driver/join_check.py` compares random joins (2 to 5 relations of all kinds, with NULLs, subqueries, ORDER BY and LIMIT, under different `enable_...` settings) with PostgreSQL.
+
+Run times in milliseconds before and after plans were chosen by cost (`f` and `g` 200,000 rows each, `d1` 2,000, `d2` 500; the median of three runs on a machine with two cores, where a run can take twice as long as another):
+
+| Query | Before | After |
+|---|---|---|
+| `f` and `g` joined on the primary key | 725 | 321 |
+| `f` joined with itself and a few rows of `d1` | 1103 | 208 |
+| `f` joined with one row of `d1`, found by name | 411 | 1.6 |
+| `f` left join `g` for 199 rows of `f` | 716 | 1.5 |
+| `ORDER BY v LIMIT 5`, with an index on `v` | 105 | 0.5 |
+| three quarters of `f`, by an indexed column | 196 | 92 |
+| one row by its primary key | 0.6 | 0.7 |
+
+A join of `d2`, `d1` and `f`, written so that the first two have no condition between them, was stopped after 30 seconds before, and takes about 0.2 seconds now.
 
 ```
 => EXPLAIN SELECT * FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id < 2000;
@@ -537,15 +556,16 @@ EXPLAIN shows the plan that runs, in PostgreSQL's words, with conditions, sort a
 - **Options:** ANALYZE (actual times, rows and loops of each node, rows removed by filters), VERBOSE, TIMING, SUMMARY and FORMAT (text, JSON, XML, YAML). BUFFERS, WAL and SETTINGS are checked as in PostgreSQL but print nothing.
 - **Costs:** the estimated costs, rows and widths are computed with PostgreSQL's formulas from the statistics of the tables (`COSTS OFF` leaves them out). For a plan of the same shape over the same data they are PostgreSQL's numbers. The cost settings (`seq_page_cost`, `random_page_cost`, `cpu_tuple_cost`, `cpu_index_tuple_cost`, `cpu_operator_cost`, `effective_cache_size`, `work_mem`, `hash_mem_multiplier`) change them.
 - **Statements:** SELECT, INSERT, UPDATE, DELETE, EXECUTE, DECLARE CURSOR and CREATE TABLE AS; with ANALYZE only queries, since the scans of INSERT, UPDATE and DELETE are not measured yet.
-- **Differences from PostgreSQL's plans** are differences of the planner: plans are chosen by rule and not by their costs yet, so there is no choice of a sequential scan for a small table, no merge joins, index-only scans or incremental sorts, and joins run in the order they are written.
+- **Differences from PostgreSQL's plans:** there are no index-only scans, incremental sorts, Memoize nodes, parallel plans, combinations of several indexes (BitmapAnd, BitmapOr) or semi-joins (`IN` and `EXISTS` are hashed subplans). GROUP BY always hashes or sorts, and does not use the order of an index. The rows of a table with a primary key are stored in its order, so the correlation of a column, and with it the cost of an index scan, can differ from PostgreSQL's, whose rows are in the order they were inserted.
 
 ## Statistics
 
 - **`ANALYZE`** looks at the rows of a table, or at a random sample of 300 for each unit of `default_statistics_target` if there are more, and keeps for each column what PostgreSQL's does: the fraction of nulls, the average width, the number of distinct values, the most common ones, a histogram and the correlation. With all rows in the sample the numbers are PostgreSQL's to the last digit. Tables with others below them get statistics of the whole family, too.
 - **To look at them:** `pg_stats`, `pg_statistic`, and `reltuples` and `relpages` in `pg_class`. There are no heap files here: `relpages` is the number of pages that the rows would fill in PostgreSQL.
 - **`VACUUM`** only counts the rows, as `CREATE INDEX` does, since old row versions clean up after themselves.
-- **What uses it:** the estimates of EXPLAIN. The planner itself still goes by rules; choosing by cost is the next step.
-- **Not yet:** statistics of expression indexes and of the elements of arrays, `CREATE STATISTICS`, `ALTER COLUMN ... SET STATISTICS`, autovacuum. The columns of type `anyarray` have the type `text`.
+- **What uses it:** the planner, and the estimates of EXPLAIN. The expressions of indexes have statistics of their own.
+- **How many rows there are now** is measured on the first 30,000 rows of a table and kept until the table has changed a lot. EXPLAIN measures again.
+- **Not yet:** statistics of the elements of arrays, `CREATE STATISTICS`, `ALTER COLUMN ... SET STATISTICS`, autovacuum. The columns of type `anyarray` have the type `text`.
 
 CREATE INDEX holds a per-table DDL lock, like PostgreSQL's ShareLock. New writers to the table wait, writers already running are waited for, and the build then reads a fresh snapshot, so it can't miss rows. As a safety net, a writer whose commit overlaps an index change of the same table fails with 40001 (single statements retry automatically).
 
@@ -649,6 +669,7 @@ python3 tests/driver/function_check.py 5433 5440   # functions: extended protoco
 python3 tests/driver/plpgsql_check.py 5433 5440   # PL/pgSQL: notices and error fields, sessions with exception blocks, cancelling loops
 python3 tests/driver/modifying_with_check.py 5433 5440   # INSERT, UPDATE and DELETE in WITH: extended protocol, and a queue emptied by six sessions
 python3 tests/driver/read_committed_check.py 5433 5440   # READ COMMITTED blocks under concurrency, stress runs included
+python3 tests/driver/join_check.py 5433 5440      # random joins under different planner settings
 python3 tests/driver/index_check.py 5433 5440     # expression and partial indexes under concurrency
 python3 tests/driver/upsert_check.py 5433 5440    # ON CONFLICT under concurrency, and a stress run
 python3 tests/driver/fk_race_check.py 5433 5440   # foreign keys under concurrency, and a stress run
@@ -695,7 +716,7 @@ the float aggregates and seeded `random()`; `numerics.sql` covers numeric
 input, typmods, the numeric functions, the integer and numeric statistics
 aggregates and the hash functions; `aggregates.sql` covers the aggregates, their NULL, NaN and infinity rules and the input
 order ordered aggregates impose; `ruleutils.sql` covers how pg_get_expr, information_schema and psql show column defaults;
-`constraints.sql` covers CHECK and FOREIGN KEY constraints: naming, enforcement, every referential action, MATCH FULL, deferral and SET CONSTRAINTS, ALTER TABLE, DROP/TRUNCATE dependencies, psql's \d and the catalogs; `comments.sql` covers COMMENT ON and pg_description; `explain.sql` covers EXPLAIN's options, formats and conditions on plans both servers choose, conditions moved into views, and ANALYZE / VACUUM; `streaming.sql` covers reading only as many rows as needed, hashed subqueries, divisions of long numerics and the checks of WITH RECURSIVE; `json.sql` covers json and jsonb: input errors, operators, functions, aggregates, set-returning functions, whole rows, subscripts, tables and views; `views.sql` covers views: creation and its errors, queries through views, dependencies and CASCADE, pg_get_viewdef in both forms over a wide range of query shapes, the catalogs, psql's \d and \dv, and `op ANY/ALL (subquery)`; `prepare_cursor.sql` covers PREPARE / EXECUTE and SQL cursors; `sequences.sql` covers sequences and their options and errors, serial and identity columns through CREATE and ALTER TABLE, OWNED BY, the catalogs and psql's \d, and a pg_dump-style restore; `copy.sql` covers COPY in both directions: formats, every option and its errors, headers, ON_ERROR, files, programs, `\copy`, transactions and the error contexts; `windows.sql` covers the window functions, every frame mode and bound, RANGE offsets over each in_range type, IGNORE NULLS, window clauses and their errors; `formatting.sql` runs the to_char/to_number
+`constraints.sql` covers CHECK and FOREIGN KEY constraints: naming, enforcement, every referential action, MATCH FULL, deferral and SET CONSTRAINTS, ALTER TABLE, DROP/TRUNCATE dependencies, psql's \d and the catalogs; `comments.sql` covers COMMENT ON and pg_description; `explain.sql` covers EXPLAIN's options, formats and conditions on plans both servers choose, conditions moved into views, and ANALYZE / VACUUM; `index_order.sql` covers rows in the order of an index, and merge joins; `streaming.sql` covers reading only as many rows as needed, hashed subqueries, divisions of long numerics and the checks of WITH RECURSIVE; `json.sql` covers json and jsonb: input errors, operators, functions, aggregates, set-returning functions, whole rows, subscripts, tables and views; `views.sql` covers views: creation and its errors, queries through views, dependencies and CASCADE, pg_get_viewdef in both forms over a wide range of query shapes, the catalogs, psql's \d and \dv, and `op ANY/ALL (subquery)`; `prepare_cursor.sql` covers PREPARE / EXECUTE and SQL cursors; `sequences.sql` covers sequences and their options and errors, serial and identity columns through CREATE and ALTER TABLE, OWNED BY, the catalogs and psql's \d, and a pg_dump-style restore; `copy.sql` covers COPY in both directions: formats, every option and its errors, headers, ON_ERROR, files, programs, `\copy`, transactions and the error contexts; `windows.sql` covers the window functions, every frame mode and bound, RANGE offsets over each in_range type, IGNORE NULLS, window clauses and their errors; `formatting.sql` runs the to_char/to_number
 queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their
@@ -765,7 +786,7 @@ The server's allocator does the counting (`memory.rs`, over [mimalloc](https://g
 ## Known gaps (next milestones)
 
 - **Storage:** see the OrioleDB gaps above. Data files use rustyelephant's own format, not PostgreSQL's heap.
-- **Planner:** plans are chosen by rule. EXPLAIN shows what they cost, but the costs do not decide anything yet, and of the `enable_...` settings only `enable_indexscan` has an effect. There are no merge joins, index-only scans, or ORDER BY through an index. The size of an index is computed, not measured; the estimates do not know stable functions such as `now()`, extended statistics or the COST and ROWS of user functions. EXPLAIN ANALYZE does not run INSERT, UPDATE or DELETE.
+- **Planner:** there are no index-only scans, incremental sorts, Memoize nodes, semi-joins or parallel plans, and GROUP BY does not use the order of an index. The lookups of a nested loop in an index are by equality only, not by `<` or `>`. Joins that change nothing are not removed. A subquery with its own ORDER BY, LIMIT or GROUP BY is planned on its own, and its order is not known outside. PostgreSQL's catalog relations have no statistics or indexes here. The size of an index is computed, not measured; the estimates do not know stable functions such as `now()`, extended statistics or the COST and ROWS of user functions. EXPLAIN ANALYZE does not run INSERT, UPDATE or DELETE.
 - **Indexes:** btree only. Not yet: INCLUDE, concurrent builds, REINDEX.
 - **Isolation:** SERIALIZABLE behaves like REPEATABLE READ (no SSI).
 - **Not implemented yet:**

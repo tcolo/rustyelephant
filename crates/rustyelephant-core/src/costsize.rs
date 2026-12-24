@@ -6,13 +6,14 @@
 //! Costs are in the units of seq_page_cost. The functions take the numbers
 //! that PostgreSQL's take from its paths.
 
-use crate::analyze::SessionInfo;
+use crate::nodes::Node;
+use crate::selfuncs::{array_length, children, function_cost, operator_function, strip};
 pub use crate::selfuncs::clamp_row_est;
 
 const BLCKSZ: f64 = 8192.0;
 
 /// The settings that the formulas use
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub seq_page: f64,
     pub random_page: f64,
@@ -45,9 +46,9 @@ pub fn memory_setting(v: &str, unit: f64) -> Option<f64> {
 }
 
 impl Config {
-    pub fn new(info: &SessionInfo) -> Config {
-        let num = |name: &str, default: f64| info.setting(name).and_then(|v| v.trim().parse().ok()).unwrap_or(default);
-        let mem = |name: &str, unit: f64, default: f64| info.setting(name).and_then(|v| memory_setting(&v, unit)).unwrap_or(default);
+    pub fn new(setting: &dyn Fn(&str) -> Option<String>) -> Config {
+        let num = |name: &str, default: f64| setting(name).and_then(|v| v.trim().parse().ok()).unwrap_or(default);
+        let mem = |name: &str, unit: f64, default: f64| setting(name).and_then(|v| memory_setting(&v, unit)).unwrap_or(default);
         let work_mem = mem("work_mem", 1024.0, 4194304.0);
         Config {
             seq_page: num("seq_page_cost", 1.0),
@@ -114,6 +115,90 @@ fn pages(tuples: f64, width: i32) -> f64 {
 }
 
 impl Config {
+    fn ops(&self, n: f64) -> Qual {
+        Qual { startup: 0.0, per_tuple: n * self.cpu_operator }
+    }
+
+    /// cost_qual_eval_walker(). `subplan`: the cost of a subquery, by the
+    /// text that names it, and what is asked of its rows (ANY, ALL)
+    pub fn expr(&self, n: &Node, subplan: &dyn Fn(&str, Option<&str>) -> Qual) -> Qual {
+        let one = |n: &Node| self.expr(n, subplan);
+        let below = |n: &Node| children(n).iter().map(one).sum::<Qual>();
+        match n {
+            Node::Var { .. } | Node::Const { .. } | Node::Param { .. } | Node::Below(_) | Node::Aggref { .. } | Node::WindowFunc { .. } | Node::Over { .. } => Qual::default(),
+            Node::Raw(s, _) => subplan(s, None),
+            Node::Any(kind, test) => {
+                let mut text = None;
+                let bare = (**test).clone().map(&mut |x| match x {
+                    Node::Raw(s, ty) if s.contains("SubPlan ") => {
+                        text.get_or_insert(s.clone());
+                        Some(Node::Raw(String::new(), ty.clone()))
+                    }
+                    _ => None,
+                });
+                one(&bare) + text.map_or(Qual::default(), |t| subplan(&t, Some(kind)))
+            }
+            Node::FuncExpr { funcid, .. } => below(n) + self.ops(function_cost(*funcid)),
+            Node::Call { name, .. } => below(n) + self.ops(crate::pgcat::procs_called(name).first().map_or(1.0, |p| function_cost(p.oid))),
+            Node::OpExpr { opno, .. } | Node::DistinctExpr { opno, .. } | Node::NullIfExpr { opno, .. } => below(n) + self.ops(function_cost(operator_function(*opno))),
+            Node::ScalarArrayOpExpr { opno, args, .. } => {
+                let each = function_cost(operator_function(*opno));
+                let len = args.get(1).map_or(10.0, array_length);
+                let constant = match args.get(1).map(strip) {
+                    Some(Node::Const { .. }) => true,
+                    Some(Node::ArrayExpr { elements, .. }) => elements.iter().all(|e| matches!(e, Node::Const { .. })),
+                    _ => false,
+                };
+                // convert_saop_to_hashed_saop(): a long list of constants
+                if len >= 9.0 && constant {
+                    return below(n) + self.ops(2.0 * each) + Qual { startup: len * self.cpu_operator, per_tuple: 0.0 };
+                }
+                below(n) + self.ops(each * len * 0.5)
+            }
+            Node::GroupingFunc { .. } => self.ops(1.0),
+            Node::CoerceViaIO { .. } => below(n) + self.ops(2.0),
+            Node::ArrayCoerceExpr { arg, elem, .. } => {
+                let e = one(elem);
+                one(arg) + Qual { startup: e.startup, per_tuple: e.per_tuple * array_length(arg) }
+            }
+            Node::RowCompare { ops, .. } => {
+                let sides = |n: &Node| children(n).iter().map(one).sum::<Qual>();
+                ops.iter().map(sides).sum::<Qual>() + self.ops(ops.len() as f64)
+            }
+            Node::MinMaxExpr { .. } | Node::SqlValueFunction { .. } | Node::CoerceToDomain { .. } => below(n) + self.ops(1.0),
+            n => below(n),
+        }
+    }
+
+    /// The merge join of two inputs in order (with the costs of sorting, if
+    /// they are). `range`: which shares of the rows of each side are read
+    /// before the first match and until the last; `once`: the inner side is
+    /// never read again; `marks`: it can be, without being kept. Returns
+    /// also whether it is kept; `keep`: whether that is settled already
+    #[allow(clippy::too_many_arguments)]
+    pub fn merge_join(&self, outer: Cost, inner: Cost, range: [f64; 4], merge: Qual, rest: Qual, pairs: f64, once: bool, marks: bool, sorted: bool, material: bool, keep: Option<bool>, rows: f64) -> (Cost, bool) {
+        let (n, m) = (outer.rows.max(1.0), inner.rows.max(1.0));
+        let (oskip, iskip) = ((n * range[0]).round_ties_even(), (m * range[2]).round_ties_even());
+        let (orows, irows) = (clamp_row_est(n * range[1]), clamp_row_est(m * range[3]));
+        let (os, oe, is, ie) = (oskip / n, orows / n, iskip / m, irows / m);
+        let (orun, irun) = (outer.total - outer.startup, inner.total - inner.startup);
+        let mut startup = outer.startup + orun * os;
+        startup += inner.startup + irun * is;
+        let mut run = orun * (oe - os);
+        let inner_run = irun * (ie - is);
+        let again = if once { 0.0 } else { (pairs - m).max(0.0) };
+        let ratio = 1.0 + again / irows;
+        let (bare, mat) = (inner_run * ratio, inner_run + self.cpu_operator * irows * ratio);
+        let keep = keep.unwrap_or(!once && ((material && mat < bare) || (!sorted && !marks) || (material && sorted && byte_size(m, inner.width) > self.work_mem)));
+        run += if keep { mat } else { bare };
+        startup += merge.startup;
+        startup += merge.per_tuple * (oskip + iskip * ratio);
+        run += merge.per_tuple * ((orows - oskip) + (irows - iskip) * ratio);
+        startup += rest.startup;
+        run += (self.cpu_tuple + rest.per_tuple) * pairs;
+        (Cost { startup, total: startup + run, rows, width: 0 }, keep)
+    }
+
     /// cost_seqscan(), and with no pages the scans of what is in memory
     pub fn seq_scan(&self, table: (f64, f64), per_row: f64, qual: Qual, rows: f64) -> Cost {
         let (tuples, pages) = table;
@@ -481,7 +566,7 @@ mod tests {
 
     #[test]
     fn hash_tables() {
-        let c = Config::new(&SessionInfo::default());
+        let c = Config::new(&|_| None);
         assert_eq!(c.hash_table(100.0, 4), (1024.0, 1.0));
         assert_eq!(c.hash_table(1000.0, 8).1, 1.0);
         assert!(c.hash_table(1_000_000.0, 100).1 > 1.0);

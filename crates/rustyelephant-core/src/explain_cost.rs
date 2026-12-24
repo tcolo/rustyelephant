@@ -7,20 +7,11 @@
 //! the numbers of rows come from selfuncs.rs.
 
 use super::*;
+use crate::optimizer::Settings;
 use crate::catalog::Table;
 use crate::costsize::{Config, Cost, IndexSize, Qual, btree_size, clamp_row_est};
-use crate::selfuncs::{ColInfo, Estimator, JoinSel, RelInfo, children, strip, strip_below, type_width};
-use crate::statistics::TableStats;
+use crate::selfuncs::{ColInfo, Ends, Estimator, JoinSel, RelInfo, StatsRef, array_length, children, equality, strip, strip_below, type_width};
 use std::collections::BTreeSet;
-
-/// What EXPLAIN needs for the costs
-pub struct Costing<'a> {
-    pub config: Config,
-    /// the rows and pages that a table has now
-    pub size: &'a dyn Fn(&Table) -> (f64, f64),
-    /// the ends of the first column of an index, by its oid
-    pub ends: &'a dyn Fn(u32) -> Option<(Datum, Datum)>,
-}
 
 /// A SubPlan, for cost_subplan()
 struct SubCost {
@@ -39,8 +30,7 @@ struct Outer {
 pub(super) struct Coster<'a> {
     pub cat: &'a Catalog,
     pub conf: Config,
-    pub size: &'a dyn Fn(&Table) -> (f64, f64),
-    pub ends: &'a dyn Fn(u32) -> Option<(Datum, Datum)>,
+    exact: bool,
     /// is this the plan that finds the rows of UPDATE, DELETE or MERGE?
     changes: bool,
     est: Estimator,
@@ -122,31 +112,6 @@ fn params(ex: &Ex, out: &mut Vec<Node>) {
     ex.children.iter().chain(ex.before.iter().chain(&ex.after).map(|x| &x.2)).for_each(|c| params(c, out));
 }
 
-fn equality(n: &Node) -> Option<(&Node, &Node)> {
-    let Node::OpExpr { opno, args, .. } = n else { return None };
-    let [l, r] = &args[..] else { return None };
-    let o = pgcat::data::OPERATORS.binary_search_by_key(opno, |o| o.oid).ok()?;
-    (pgcat::data::OPERATORS[o].name == "=").then_some((l, r))
-}
-
-/// procost
-fn function_cost(oid: u32) -> f64 {
-    if oid >= pgcat::FIRST_NORMAL_OID {
-        return 100.0;
-    }
-    pgcat::data::PROC_COSTS.binary_search_by_key(&oid, |p| p.0).map_or(1.0, |i| pgcat::data::PROC_COSTS[i].1 as f64)
-}
-
-/// estimate_array_length()
-fn array_length(n: &Node) -> f64 {
-    match strip(n) {
-        Node::Const { value: Datum::Null, .. } => 0.0,
-        Node::Const { value: Datum::Array(a), .. } => a.items.len() as f64,
-        Node::ArrayExpr { elements, multidims: false, .. } => elements.len() as f64,
-        _ => 10.0,
-    }
-}
-
 /// expression_returns_set_rows(): the rows that a function is expected to
 /// return
 fn set_rows(n: &Node) -> f64 {
@@ -193,8 +158,8 @@ fn set_rows(n: &Node) -> f64 {
 }
 
 impl<'a> Coster<'a> {
-    pub fn new(cat: &'a Catalog, c: &'a Costing<'a>) -> Coster<'a> {
-        Coster { cat, conf: c.config.clone(), size: c.size, ends: c.ends, changes: false, est: Estimator::default(), tables: vec![], subs: HashMap::new(), work: vec![] }
+    pub fn new(cat: &'a Catalog, s: &Settings) -> Coster<'a> {
+        Coster { cat, conf: s.config.clone(), exact: s.exact, changes: false, est: Estimator::default(), tables: vec![], subs: HashMap::new(), work: vec![] }
     }
 
     // ------------------------------------------------------------------
@@ -206,46 +171,7 @@ impl<'a> Coster<'a> {
     }
 
     fn expr(&self, n: &Node) -> Qual {
-        let below = |n: &Node| children(n).iter().map(|c| self.expr(c)).sum::<Qual>();
-        match n {
-            Node::Var { .. } | Node::Const { .. } | Node::Param { .. } | Node::Below(_) | Node::Aggref { .. } | Node::WindowFunc { .. } | Node::Over { .. } => Qual::default(),
-            Node::Raw(s, _) => self.subplan(s, None),
-            Node::Any(kind, test) => {
-                let mut text = None;
-                let bare = (**test).clone().map(&mut |x| match x {
-                    Node::Raw(s, ty) if s.contains("SubPlan ") => {
-                        text.get_or_insert(s.clone());
-                        Some(Node::Raw(String::new(), ty.clone()))
-                    }
-                    _ => None,
-                });
-                self.expr(&bare) + text.map_or(Qual::default(), |t| self.subplan(&t, Some(kind)))
-            }
-            Node::FuncExpr { funcid, .. } => below(n) + self.ops(function_cost(*funcid)),
-            Node::Call { name, .. } => below(n) + self.ops(pgcat::procs_called(name).first().map_or(1.0, |p| function_cost(p.oid))),
-            Node::OpExpr { opno, .. } | Node::DistinctExpr { opno, .. } | Node::NullIfExpr { opno, .. } => below(n) + self.ops(function_cost(crate::selfuncs::operator_function(*opno))),
-            Node::ScalarArrayOpExpr { opno, args, .. } => {
-                let one = function_cost(crate::selfuncs::operator_function(*opno));
-                let len = args.get(1).map_or(10.0, array_length);
-                // convert_saop_to_hashed_saop(): a long list of constants
-                if len >= 9.0 && matches!(strip(&args[1]), Node::Const { .. }) {
-                    return below(n) + self.ops(2.0 * one) + Qual { startup: len * self.conf.cpu_operator, per_tuple: 0.0 };
-                }
-                below(n) + self.ops(one * len * 0.5)
-            }
-            Node::GroupingFunc { .. } => self.ops(1.0),
-            Node::CoerceViaIO { .. } => below(n) + self.ops(2.0),
-            Node::ArrayCoerceExpr { arg, elem, .. } => {
-                let e = self.expr(elem);
-                self.expr(arg) + Qual { startup: e.startup, per_tuple: e.per_tuple * array_length(arg) }
-            }
-            Node::RowCompare { ops, .. } => {
-                let sides = |n: &Node| children(n).iter().map(|c| self.expr(c)).sum::<Qual>();
-                ops.iter().map(sides).sum::<Qual>() + self.ops(ops.len() as f64)
-            }
-            Node::MinMaxExpr { .. } | Node::SqlValueFunction { .. } | Node::CoerceToDomain { .. } => below(n) + self.ops(1.0),
-            n => below(n),
-        }
+        self.conf.expr(n, &|text, test| self.subplan(text, test))
     }
 
     fn exprs<'n>(&self, l: impl IntoIterator<Item = &'n Node>) -> Qual {
@@ -272,6 +198,14 @@ impl<'a> Coster<'a> {
         q
     }
 
+    /// What is known of a column of the plan's rows
+    pub fn column_info(&self, n: &Node) -> ColInfo {
+        let n = norm(n);
+        let known = if let Node::Var { index, .. } = &n { self.est.cols.get(index) } else { None };
+        let known = known.or_else(|| self.est.exprs.iter().find(|e| e.0 == n).map(|e| &e.1));
+        known.cloned().unwrap_or_else(|| ColInfo { rel: 0, stats: None, unique: false, ends: None, width: self.est.width(&n) })
+    }
+
     // ------------------------------------------------------------------
     // Relations
     // ------------------------------------------------------------------
@@ -282,28 +216,14 @@ impl<'a> Coster<'a> {
         self.est.rels.len() - 1
     }
 
-    fn column(&mut self, var: usize, rel: usize, stats: Option<Rc<crate::statistics::ColumnStats>>, ty: &DataType, unique: bool, ends: Option<(Datum, Datum)>) {
+    fn column(&mut self, var: usize, rel: usize, stats: Option<StatsRef>, ty: &DataType, unique: bool, ends: Option<Ends>) {
         let width = stats.as_ref().map(|s| s.width).filter(|w| *w > 0).unwrap_or_else(|| type_width(ty.oid(), crate::syscat::typmod_of(ty)));
         self.est.cols.insert(var, ColInfo { rel, stats, unique, ends, width });
     }
 
     /// estimate_rel_size() and the statistics of the columns
     fn table(&mut self, t: &'a Table, base: usize, inherited: bool) -> usize {
-        let stats: Option<&TableStats> = self.cat.stats.get(&t.oid).map(|s| &**s);
-        let known = stats.map_or(-1.0, |s| s.tuples as f64);
-        let (_, mut pages) = (self.size)(t);
-        let widths: Vec<i32> = (0..t.columns.len())
-            .map(|i| {
-                let ty = &t.columns[i].ty;
-                stats.and_then(|s| s.column(t, i, false).or_else(|| s.column(t, i, true))).map(|c| c.width).filter(|w| *w > 0).unwrap_or_else(|| type_width(ty.oid(), crate::syscat::typmod_of(ty)))
-            })
-            .collect();
-        if pages < 10.0 && known < 0.0 && !self.cat.tables.values().any(|c| c.parents.contains(&t.oid)) {
-            pages = 10.0;
-        }
-        let counted = stats.map_or(0.0, |s| s.pages as f64);
-        let density = if known >= 0.0 && counted > 0.0 { known / counted } else { (8168.0 / (widths.iter().sum::<i32>() + 28) as f64).floor().max(1.0) };
-        let tuples = if pages == 0.0 { 0.0 } else { (density * pages).round_ties_even() };
+        let (_, pages, tuples) = crate::statistics::estimate_size(self.cat, t, self.exact);
         let rel = self.add_rel(RelInfo { tuples, rows: tuples, pages, values: false }, Some((t, base)));
         self.columns(t, base, rel, inherited);
         rel
@@ -312,20 +232,20 @@ impl<'a> Coster<'a> {
     fn columns(&mut self, t: &'a Table, base: usize, rel: usize, inherited: bool) {
         let stats = self.cat.stats.get(&t.oid).cloned();
         for (i, c) in t.columns.iter().enumerate() {
-            let s = stats.as_ref().and_then(|s| s.column(t, i, inherited)).map(|s| Rc::new(s.clone()));
+            let s = stats.as_ref().and_then(|s| StatsRef::find(s, t, i, inherited));
             let first = |cols: &[usize]| cols.first() == Some(&i);
             let pk = t.pk_columns().unwrap_or(&[]);
             let whole = |x: &&crate::catalog::Index| x.more.as_ref().is_none_or(|m| m.pred.is_none());
             let unique = !inherited && (pk == [i] || t.indexes.iter().filter(whole).any(|x| x.unique && x.columns == [i]));
             // get_actual_variable_range()
             let index = if first(pk) { Some(t.oid) } else { t.indexes.iter().filter(whole).find(|x| first(&x.columns)).map(|x| x.oid) };
-            let ends = index.filter(|_| !inherited && s.is_some()).and_then(self.ends);
+            let ends = index.filter(|_| !inherited && s.is_some()).map(|x| Ends::of(&self.cat.storage, x));
             self.column(base + i, rel, s, &c.ty, unique, ends);
         }
     }
 
     /// An index of a table with as many rows
-    fn index_size(&self, t: &Table, index: &str, base: usize, tuples: f64) -> (IndexSize, Vec<Node>, bool) {
+    fn index_size(&self, t: &Table, index: &str, base: usize, tuples: f64, made: &[(Node, u32, usize)]) -> (IndexSize, Vec<Node>, bool) {
         let ix = t.indexes.iter().find(|i| i.name == index);
         let (keys, pred) = crate::optimizer::index_keys(self.cat, t, index);
         let mut width = 0.0;
@@ -334,6 +254,10 @@ impl<'a> Coster<'a> {
         for (i, k) in keys.iter().enumerate() {
             let n = match k {
                 BExpr::Column(c) => Node::Var { index: base + c, levels_up: 0, ty: t.columns[*c].ty.clone() },
+                _ if ix.is_some_and(|x| made.iter().any(|m| m.1 == x.oid && m.2 == i)) => {
+                    let m = made.iter().find(|m| ix.is_some_and(|x| m.1 == x.oid) && m.2 == i).expect("tested");
+                    strip(&norm(&m.0)).clone()
+                }
                 _ => {
                     let ty = ix.and_then(|x| self.cat.index_rules.get(self.cat, t, x).ok()).map_or(DataType::Text, |r| r.types[i].clone());
                     Node::Raw(String::new(), ty)
@@ -531,7 +455,7 @@ impl<'a> Coster<'a> {
     fn cost(&mut self, ex: &mut Ex, target: &[Node], need: &[Node], limit: f64, outer: Option<&Outer>) -> Rels {
         let conf = self.conf.clone();
         match ex.sname {
-            "Nested Loop" | "Hash Join" => return self.join(ex, target, need),
+            "Nested Loop" | "Hash Join" | "Merge Join" => return self.join(ex, target, need),
             "Append" => return self.append(ex, target, need),
             "Seq Scan" | "Index Scan" | "Bitmap Heap Scan" if ex.table.is_some() => return self.scan(ex, target, outer),
             _ => {}
@@ -738,7 +662,7 @@ impl<'a> Coster<'a> {
         let rel = self.add_rel(RelInfo { tuples, rows: tuples, pages, values: ex.sname == "Values Scan" }, None);
         if let Some((base, n)) = ex.vars {
             for (i, ty) in ex.types.iter().enumerate().take(n) {
-                self.column(base + i, rel, None, ty, false, None);
+                self.column(base + i, rel, None, ty, i == 0 && ex.has_oid, None);
             }
         }
         let filter: Vec<&Node> = filter.iter().collect();
@@ -756,10 +680,22 @@ impl<'a> Coster<'a> {
         let t = ex.table.as_ref().and_then(|t| self.cat.scanned(t)).expect("a table");
         let base = ex.vars.map_or(0, |v| v.0);
         let rel = self.table(t, base, false);
+        // the expressions of indexes
+        let known = self.cat.stats.get(&t.oid);
+        for (n, index, k) in &ex.keys {
+            let Some(x) = t.indexes.iter().find(|x| x.oid == *index) else { continue };
+            let Ok(rule) = self.cat.index_rules.get(self.cat, t, x) else { continue };
+            let ty = &rule.types[*k];
+            let s = known.and_then(|s| StatsRef::of_index(s, *index, *k));
+            let width = s.as_ref().map(|s| s.width).filter(|w| *w > 0).unwrap_or_else(|| type_width(ty.oid(), crate::syscat::typmod_of(ty)));
+            let whole = x.more.as_ref().is_none_or(|m| m.pred.is_none());
+            let ends = (*k == 0 && s.is_some() && whole).then(|| Ends::of(&self.cat.storage, *index));
+            self.est.exprs.push((strip(&norm(n)).clone(), ColInfo { rel, stats: s, unique: x.unique && x.columns.len() == 1 && whole, ends, width }));
+        }
         let r = self.est.rels[rel].clone();
-        let (conds, recheck) = (prop(ex, "Index Cond"), prop(ex, "Recheck Cond"));
+        let conds = prop(ex, "Index Cond");
         let conds = if ex.sname == "Bitmap Heap Scan" { prop(&ex.children[0], "Index Cond") } else { conds };
-        let all: Vec<&Node> = conds.iter().copied().chain(&ex.filter).collect();
+        let all: Vec<&Node> = conds.iter().copied().chain(&ex.filter).chain(&ex.implied).collect();
         // those that use the outer side of the nested loop are not this
         // relation's own
         let joins = |n: &Node| {
@@ -783,7 +719,7 @@ impl<'a> Coster<'a> {
             self.conf.seq_scan(size, self.conf.cpu_tuple, filter, rows)
         } else {
             let index = ex.index.clone().or_else(|| ex.children.first().and_then(|c| c.index.clone())).unwrap_or_default();
-            let (ix, keys, unique) = self.index_size(t, &index, base, r.tuples);
+            let (ix, keys, unique) = self.index_size(t, &index, base, r.tuples, &ex.keys);
             // btcostestimate(): conditions on the first keys
             let mut scans = 1.0;
             let mut arrays = false;
@@ -803,7 +739,7 @@ impl<'a> Coster<'a> {
                 }
             }
             // (add_predicate_to_index_quals())
-            let quals: Vec<&Node> = if recheck.len() > conds.len() { recheck.clone() } else { conds.clone() };
+            let quals: Vec<&Node> = conds.iter().copied().chain(&ex.implied).collect();
             let share = self.est.clauselist(&quals, None);
             let found = if unique && !arrays && equal.iter().all(|e| *e) {
                 1.0
@@ -927,14 +863,14 @@ impl<'a> Coster<'a> {
             let Node::Aggref { aggfnoid, args, distinct, filter, .. } = a else { continue };
             let Some(row) = pgcat::data::AGGREGATES.iter().find(|r| r.func == *aggfnoid) else { continue };
             if row.finalfn != 0 {
-                fin = fin + self.ops(function_cost(row.finalfn));
+                fin = fin + self.ops(crate::selfuncs::function_cost(row.finalfn));
             }
             let state = (row.transfn, args, *distinct, filter);
             if states.contains(&state) {
                 continue;
             }
             states.push(state);
-            trans = trans + self.ops(function_cost(row.transfn)) + self.exprs(args) + filter.as_ref().map_or(Qual::default(), |f| self.expr(f));
+            trans = trans + self.ops(crate::selfuncs::function_cost(row.transfn)) + self.exprs(args) + filter.as_ref().map_or(Qual::default(), |f| self.expr(f));
             if row.transtype == pgcat::INTERNALOID {
                 space += 128.0;
             } else if pgcat::type_row(row.transtype).is_some_and(|t| !t.byval) {
@@ -1097,38 +1033,6 @@ impl<'a> Coster<'a> {
         unique || covers(t.pk_columns().unwrap_or(&[])) || t.indexes.iter().any(|i| i.unique && i.more.is_none() && covers(&i.columns))
     }
 
-    /// calc_joinrel_size_estimate()
-    #[allow(clippy::too_many_arguments)]
-    fn join_rows(&self, join: &str, left: f64, right: f64, lrels: &Rels, rrels: &Rels, clauses: &[&Node], pushed: &[Node]) -> f64 {
-        // get_foreign_key_join_selectivity()
-        let mut rest: Vec<&Node> = clauses.to_vec();
-        let mut share = 1.0;
-        for (a, b) in lrels.iter().flat_map(|l| rrels.iter().flat_map(move |r| [(*l, *r), (*r, *l)])) {
-            let (Some((from, fb)), Some((to, tb))) = (self.tables[a], self.tables[b]) else { continue };
-            for fk in from.fkeys.iter().filter(|f| f.ref_table == to.name) {
-                let pairs: Vec<(usize, usize)> = fk.columns.iter().zip(&fk.ref_columns).filter_map(|(x, y)| Some((fb + x, tb + to.columns.iter().position(|c| c.name == *y)?))).collect();
-                let hit = |n: &Node| {
-                    let var = |n: &Node| if let Node::Var { index, .. } = strip(n) { Some(*index) } else { None };
-                    let (x, y) = equality(n).and_then(|(l, r)| Some((var(l)?, var(r)?)))?;
-                    pairs.iter().position(|p| *p == (x, y) || *p == (y, x))
-                };
-                let found: HashSet<usize> = rest.iter().filter_map(|n| hit(n)).collect();
-                if found.len() == pairs.len() {
-                    rest.retain(|n| hit(n).is_none());
-                    share *= 1.0 / self.est.rels[b].tuples.max(1.0);
-                }
-            }
-        }
-        let n = left * right * share.clamp(0.0, 1.0) * self.est.clauselist(&rest, Some(JoinSel::Inner));
-        let above = || self.est.clauselist(&pushed.iter().collect::<Vec<_>>(), Some(JoinSel::Inner));
-        clamp_row_est(match join {
-            "Left" => n.max(left) * above(),
-            "Right" => n.max(right) * above(),
-            "Full" => n.max(left).max(right) * above(),
-            _ => n * above(),
-        })
-    }
-
     fn join(&mut self, ex: &mut Ex, target: &[Node], need: &[Node]) -> Rels {
         let join = ex.join.unwrap_or("Inner");
         let mut wants = need.to_vec();
@@ -1158,11 +1062,14 @@ impl<'a> Coster<'a> {
                 }
             }
         }
-        let (hash, rest) = (prop(ex, "Hash Cond"), prop(ex, "Join Filter"));
+        let (mut hash, rest) = (prop(ex, "Hash Cond"), prop(ex, "Join Filter"));
+        if ex.sname == "Merge Join" {
+            hash = prop(ex, "Merge Cond");
+        }
         unindexed |= !rest.is_empty();
         clauses.extend(hash.iter().chain(&rest).map(|n| norm(n)));
         let all: Vec<&Node> = clauses.iter().collect();
-        let rows = self.join_rows(join, lc.rows, inner_rows, &lrels, &rrels, &all, &ex.filter);
+        let rows = self.est.join_rows(&self.tables, join, lc.rows, inner_rows, &lrels, &rrels, &all, &ex.filter);
         let matched = (join != "Full" && self.inner_unique(&ex.children[1], &rrels, &all)).then(|| {
             // compute_semi_anti_join_factors(): eqjoinsel() looks at the kind
             // of join itself, so that this is not the share of rows with a
@@ -1171,6 +1078,7 @@ impl<'a> Coster<'a> {
             (s, if s > 0.0 { inner_rows.max(1.0) } else { 1.0 })
         });
         let filter = self.exprs(rest.iter().copied()) + self.exprs(&ex.filter);
+        let mut kept = None;
         let c = if ex.sname == "Hash Join" {
             let (buckets, batches) = self.conf.hash_table(rc.rows, rc.width);
             let (mut bucket, mut common, mut pass) = (1.0f64, 1.0f64, 1.0);
@@ -1191,6 +1099,25 @@ impl<'a> Coster<'a> {
             let (c, batches) = self.conf.hash_join(lc, inner, hash.len(), self.exprs(hash), filter, bucket, common, pairs, matched, rows);
             ex.batches = batches;
             c
+        } else if ex.sname == "Merge Join" {
+            let mq = self.exprs(hash.iter().copied());
+            let pass: f64 = hash.iter().map(|h| self.est.clause(&norm(h), Some(JoinSel::Inner))).product();
+            let pairs = clamp_row_est(pass * lc.rows * rc.rows);
+            let range = match hash.first().map(|h| norm(h)) {
+                Some(h) if join != "Full" => {
+                    let left = equality(&h).is_some_and(|(l, _)| self.est.relids(l).is_subset(&lrels));
+                    self.est.merge_range(&h, left, ex.desc, join == "Left", join == "Right")
+                }
+                _ => [0.0, 1.0, 0.0, 1.0],
+            };
+            let r = &ex.children[1];
+            let keep = r.sname == "Materialize";
+            let raw = if keep { r.children[0].cost } else { rc };
+            if keep {
+                // (create_mergejoin_plan() adds this and no more)
+                kept = Some(Cost { total: raw.total + self.conf.cpu_operator * raw.rows, ..raw });
+            }
+            self.conf.merge_join(lc, raw, range, mq, filter, pairs, matched.is_some() && all.len() == hash.len(), true, false, true, Some(keep), rows).0
         } else {
             let r = &ex.children[1];
             let again = match r.sname {
@@ -1202,6 +1129,9 @@ impl<'a> Coster<'a> {
             };
             self.conf.nest_loop(lc, rc, again, filter, matched, by_index && !unindexed, rows)
         };
+        if let Some(c) = kept {
+            ex.children[1].cost = c;
+        }
         ex.cost = self.project(c, target);
         lrels.union(&rrels).copied().collect()
     }

@@ -17,7 +17,6 @@
 
 #[path = "explain_cost.rs"]
 mod cost;
-pub use cost::Costing;
 
 use crate::ast::SetOp;
 use crate::catalog::Catalog;
@@ -342,6 +341,15 @@ struct Ex {
     looked_up: bool,
     /// of a hash join
     batches: f64,
+    /// a system catalog: its oid column comes first, and is unique
+    has_oid: bool,
+    /// the expressions in the table's indexes: (index, key)
+    keys: Vec<(Node, u32, usize)>,
+    /// the predicate of the index, as far as the conditions do not say it
+    implied: Vec<Node>,
+    /// of a merge join: the first key is descending
+    desc: bool,
+    backward: bool,
     /// ModifyTable: Modify::extra
     extra: Vec<DataType>,
     /// what it computes for the node above, but EXPLAIN does not say
@@ -535,6 +543,34 @@ fn part_rel(p: &Plan) -> Option<&Arc<Rel>> {
         Plan::SeqScan { rel, .. } | Plan::IndexScan { rel, .. } => Some(rel),
         Plan::Filter { input, .. } | Plan::OneTimeFilter { input, .. } => part_rel(input),
         _ => None,
+    }
+}
+
+impl<'a> Explainer<'a> {
+    fn new(cat: &'a Catalog, reg: &'a Registry, params: &'a [Datum], param_types: &'a [Option<DataType>], verbose: bool) -> Explainer<'a> {
+        Explainer {
+            cat,
+            reg,
+            params,
+            param_types,
+            verbose,
+            vars: vec![],
+            names: HashSet::new(),
+            parts: vec![],
+            named: HashMap::new(),
+            family: None,
+            part_names: HashSet::new(),
+            lateral: vec![],
+            subvalues: vec![],
+            planned: vec![],
+            rtable: 0,
+            subnames: HashMap::new(),
+            counts: HashMap::new(),
+            shown_subs: HashSet::new(),
+            subs: vec![],
+            inits: vec![],
+            windows: 0,
+        }
     }
 }
 
@@ -1165,7 +1201,7 @@ impl Explainer<'_> {
     }
 
     fn scan(&mut self, p: &Plan, name: &'static str, tag: &'static str, rel: &Rel) -> Shown {
-        self.rtable += 1;
+        self.rtable += 1 + rel.pulled;
         let (alias, out) = self.relation(rel);
         let schema = match tag {
             "CTE Name" => None,
@@ -1176,8 +1212,17 @@ impl Explainer<'_> {
         let target = Target { tag: Some(tag), name: Some(crate::names::bare(&rel.name).into()), schema: schema.filter(|_| self.verbose).map(String::from), alias };
         let mut ex = Ex { target: Some(target), is_scan: true, ..Ex::new(name, p) };
         ex.columns(&out);
+        ex.has_oid = rel.system && rel.cols.first().is_some_and(|c| c.0 == "oid");
         if tag == "Relation Name" && !rel.system && self.cat.scanned(&rel.name).is_some() {
             ex.table = Some(rel.name.clone());
+            let t = self.cat.scanned(&rel.name).expect("tested");
+            for x in t.indexes.iter().filter(|x| x.more.is_some()) {
+                let Ok(rule) = self.cat.index_rules.get(self.cat, t, x) else { continue };
+                for (k, e) in rule.planned.iter().enumerate().filter(|(_, e)| !matches!(e, BExpr::Column(_) | BExpr::WindowRef(_))) {
+                    let n = self.expr(e, &out, &vec![]);
+                    ex.keys.push((n, x.oid, k));
+                }
+            }
         }
         if let Plan::Values { rows, .. } = p {
             ex.count = Some(rows.len() as f64);
@@ -1200,12 +1245,11 @@ impl Explainer<'_> {
     }
 
     /// An index scan: `conds` found the rows, `rest` is checked on them.
-    /// Rows of a full key come out in table order; the others are sorted
-    /// by table position first, which is a bitmap scan
-    fn index_scan(&mut self, p: &Plan, index: &str, table: &str, s: Shown, conds: Vec<Node>, pred: Vec<Node>, rest: Vec<Node>, full_key: bool) -> Shown {
-        let primary = self.cat.scanned(table).is_some_and(|t| !t.indexes.iter().any(|i| i.name == index));
+    /// One that gives them in the table's order is a bitmap scan
+    fn index_scan(&mut self, p: &Plan, index: &str, s: Shown, conds: Vec<Node>, pred: Vec<Node>, rest: Vec<Node>, plain: bool) -> Shown {
         let mut ex = s.ex;
-        if primary || full_key {
+        ex.implied = pred.clone();
+        if plain {
             ex.pname = "Index Scan".into();
             ex.sname = "Index Scan";
             ex.index = Some(index.to_string());
@@ -1223,7 +1267,7 @@ impl Explainer<'_> {
 
     /// Filter(IndexScan): the conditions the index served, and the others
     fn filtered_index_scan(&mut self, p: &Plan, input: &Plan, qual: &BExpr, env: &Env) -> Shown {
-        let Plan::IndexScan { table, index, ranges, rel } = input else { unreachable!() };
+        let Plan::IndexScan { table, index, ranges, rel, order } = input else { unreachable!() };
         let s = self.scan(input, "Index Scan", "Relation Name", rel);
         let t = self.cat.scanned(table).expect("a table");
         let (cols, pred) = crate::optimizer::index_keys(self.cat, t, index);
@@ -1242,6 +1286,8 @@ impl Explainer<'_> {
         };
         let (mut conds, mut rest) = (Vec::new(), Vec::new());
         for c in conjuncts(qual) {
+            let list = if matches!(c.bare(), BExpr::Or(..)) { crate::optimizer::or_list(c.bare()).filter(|l| served(l).is_some()) } else { None };
+            let c = list.as_ref().unwrap_or(c);
             let hit = served(c);
             // a boolean key: "key = true"
             let equal = match c {
@@ -1272,8 +1318,8 @@ impl Explainer<'_> {
         // (what the conditions say already is not checked twice)
         let found: Vec<&BExpr> = conjuncts(qual).into_iter().filter(|c| served(c).is_some()).collect();
         let pred = pred.iter().filter(|p| !crate::predtest::implied_by(std::slice::from_ref(p), &found)).map(|p| self.expr(p, &s.out, env)).collect();
-        let full = ranges.len() == 1 && r0.prefix.len() == cols.len();
-        let mut s = self.index_scan(input, index, table, s, conds, pred, rest, full);
+        let mut s = self.index_scan(input, index, s, conds, pred, rest, *order != ScanOrder::Table);
+        s.ex.backward = *order == ScanOrder::Backward;
         s.ex.key = node_key(p);
         s.ex.removed.push((node_key(input), node_key(p)));
         self.take_subs(&mut s.ex);
@@ -1287,7 +1333,7 @@ impl Explainer<'_> {
             JoinType::Right => (" Right Join", "Right"),
             JoinType::Full => (" Full Join", "Full"),
         };
-        ex.pname = if text.is_empty() && kind == "Hash" { "Hash Join".into() } else { format!("{kind}{text}") };
+        ex.pname = if text.is_empty() && kind != "Nested Loop" { format!("{kind} Join") } else { format!("{kind}{text}") };
         ex.join = Some(name);
     }
 
@@ -1347,7 +1393,12 @@ impl Explainer<'_> {
                 shown(ex, out)
             }
             Plan::SeqScan { rel, .. } => self.scan(p, "Seq Scan", "Relation Name", rel),
-            Plan::IndexScan { rel, .. } => self.scan(p, "Index Scan", "Relation Name", rel),
+            Plan::IndexScan { rel, index, order, .. } => {
+                let s = self.scan(p, "Index Scan", "Relation Name", rel);
+                let mut s = self.index_scan(p, index, s, vec![], vec![], vec![], *order != ScanOrder::Table);
+                s.ex.backward = *order == ScanOrder::Backward;
+                s
+            }
             Plan::ValuesScan { rows } if rows.len() == 1 => {
                 self.rtable += 1;
                 let mut ex = Ex::new("Result", p);
@@ -1368,7 +1419,7 @@ impl Explainer<'_> {
                     r.iter().for_each(|e| drop(self.expr(e, &[], env)));
                 }
                 self.rtable += 1;
-                let (alias, out) = self.relation(&Rel { alias: "*VALUES*".into(), name: String::new(), system: false, cte: false, cols, barrier: false, virt: None });
+                let (alias, out) = self.relation(&Rel { alias: "*VALUES*".into(), name: String::new(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None });
                 let mut ex = Ex { target: Some(Target { tag: None, name: None, schema: None, alias }), is_scan: true, count: Some(rows.len() as f64), ..Ex::new("Values Scan", p) };
                 ex.columns(&out);
                 self.take_subs(&mut ex);
@@ -1485,21 +1536,55 @@ impl Explainer<'_> {
                 ex.children = vec![l, r];
                 shown(ex, out)
             }
-            Plan::NestLoop { join, left, right, qual, .. } => {
+            Plan::NestLoop { join, left, right, qual, method, .. } => {
                 let (l, lout) = self.child(left, env);
                 let (r, rout) = self.child(right, env);
                 self.rtable += 1;
                 let lw = lout.len();
                 let mut out = lout;
                 out.extend(rout);
-                let hashes = |c: &BExpr| crate::exec::hash_keys(c, lw).is_some();
+                // the equalities that the method uses
+                let hashes = |c: &BExpr| match method {
+                    Method::Loop { .. } => false,
+                    Method::Auto | Method::Hash => crate::exec::hash_keys(c, lw).is_some(),
+                    Method::Merge(m) => crate::exec::hash_keys(c, lw).is_some_and(|k| m.keys.iter().any(|x| k.iter().any(|(a, b)| *a == x.left && *b == x.right))),
+                };
                 let (hash, rest): (Vec<&BExpr>, Vec<&BExpr>) = qual.iter().flat_map(conjuncts).partition(|c| hashes(c));
                 let mut ex = Ex::new("Nested Loop", p);
                 let rkey = node_key(right);
-                let inner = if hash.is_empty() {
+                let inner = if let Method::Merge(m) = method {
+                    ex.sname = "Merge Join";
+                    ex.desc = m.keys.first().is_some_and(|k| k.desc);
+                    Self::join_name(&mut ex, "Merge", *join);
+                    // in the order of the keys
+                    let mut hash = hash;
+                    hash.sort_by_key(|c| {
+                        let k = crate::exec::hash_keys(c, lw).unwrap_or_default();
+                        m.keys.iter().position(|x| k.iter().any(|(a, b)| *a == x.left && *b == x.right))
+                    });
+                    let conds = hash
+                        .into_iter()
+                        .map(|c| {
+                            let n = self.expr(c, &out, env);
+                            let BExpr::Cmp { left: a, .. } = c else { return n };
+                            Self::commute(n, a.columns_used().is_some_and(|v| v.iter().all(|&i| i < lw)))
+                        })
+                        .collect();
+                    ex.props.push(("Merge Cond", Prop::Upper(conds)));
+                    if m.keep {
+                        let output = r.output.iter().cloned().map(below).collect();
+                        Ex { children: vec![r], output, derived: Some((rkey, rkey)), ..Ex::new("Materialize", p) }
+                    } else {
+                        r
+                    }
+                } else if hash.is_empty() {
                     Self::join_name(&mut ex, "Nested Loop", *join);
                     // kept in memory; the rows of these are already
-                    if matches!(r.sname, "Result" | "Function Scan" | "Values Scan") {
+                    let keep = match method {
+                        Method::Loop { keep } => *keep,
+                        _ => !matches!(r.sname, "Result" | "Function Scan" | "Values Scan"),
+                    };
+                    if !keep {
                         r
                     } else {
                         let output = r.output.iter().cloned().map(below).collect();
@@ -1528,7 +1613,7 @@ impl Explainer<'_> {
                 ex.children = vec![l, inner];
                 shown(ex, out)
             }
-            Plan::IndexNestLoop { join, left, table, index, keys, qual, rel, .. } => {
+            Plan::IndexNestLoop { join, left, table, index, keys, qual, rel, bitmap, .. } => {
                 let (l, lout) = self.child(left, env);
                 let lw = lout.len();
                 let s = self.scan(p, "Index Scan", "Relation Name", rel);
@@ -1572,10 +1657,9 @@ impl Explainer<'_> {
                         conds.push(Node::ScalarArrayOpExpr { opno: o.oid, use_or: true, args: vec![col, Node::ArrayExpr { array_ty, elem_ty: et, elements, multidims: false }] });
                     }
                 }
-                let full = keys[0].len() == cols.len();
                 let inner_key = node_key(p) + 1;
                 let pred = pred.iter().map(|p| self.expr(p, &seen, env)).collect();
-                let mut inner = self.index_scan(p, index, table, s, conds, pred, rest, full);
+                let mut inner = self.index_scan(p, index, s, conds, pred, rest, !bitmap);
                 inner.ex.key = inner_key;
                 inner.ex.looked_up = true;
                 inner.ex.children.iter_mut().for_each(|c| c.key = inner_key);
@@ -2067,6 +2151,7 @@ struct Printer<'a> {
     o: Options,
     vars: &'a [(String, String)],
     several: bool,
+    enable: crate::optimizer::Enable,
     instr: Option<&'a Instrumentation>,
 }
 
@@ -2178,10 +2263,10 @@ impl Printer<'_> {
         if let Some(i) = &ex.index {
             let bitmap = ex.sname == "Bitmap Index Scan";
             if text {
-                self.w.buf.push_str(&format!(" {} {}", if bitmap { "on" } else { "using" }, quote_identifier(i)));
+                self.w.buf.push_str(&format!("{} {} {}", if ex.backward { " Backward" } else { "" }, if bitmap { "on" } else { "using" }, quote_identifier(i)));
             } else {
                 if !bitmap {
-                    self.w.text("Scan Direction", "Forward");
+                    self.w.text("Scan Direction", if ex.backward { "Backward" } else { "Forward" });
                 }
                 self.w.text("Index Name", i);
             }
@@ -2226,7 +2311,21 @@ impl Printer<'_> {
                 }
             }
         }
-        if text { self.w.buf.push('\n') } else { self.w.raw("Disabled", "false") }
+        if text { self.w.buf.push('\n') }
+        let on = &self.enable;
+        let disabled = match ex.sname {
+            "Seq Scan" => !on.seqscan,
+            "Index Scan" => !on.indexscan,
+            "Bitmap Heap Scan" => !on.bitmapscan,
+            "Nested Loop" => !on.nestloop,
+            "Hash Join" => !on.hashjoin,
+            "Merge Join" => !on.mergejoin,
+            "Sort" => !on.sort,
+            _ => false,
+        };
+        if !text || disabled {
+            self.w.raw("Disabled", if disabled { "true" } else { "false" });
+        }
         let upper = self.several || self.o.verbose;
         if self.o.verbose && !ex.no_output && !ex.output.is_empty() {
             let items: Vec<String> = ex.output.iter().map(|n| self.expr(n, self.several)).collect();
@@ -2393,33 +2492,29 @@ pub struct Statement<'a> {
     pub planning: Duration,
     /// ANALYZE: the counts and the time it took
     pub run: Option<(&'a Instrumentation, Duration)>,
-    pub costing: &'a Costing<'a>,
+    pub settings: &'a crate::optimizer::Settings,
+}
+
+/// What a plan of a query's FROM list would cost, and what is known of its
+/// columns
+pub fn estimate(cat: &Catalog, s: &crate::optimizer::Settings, p: &Plan, width: usize) -> (crate::costsize::Cost, Vec<(crate::selfuncs::ColInfo, DataType)>) {
+    let reg = Registry::default();
+    let mut e = Explainer::new(cat, &reg, &[], &[], false);
+    e.number(p);
+    e.name_relations(p);
+    let q = Query { plan: p.clone(), columns: vec![] };
+    // (what a query around it has for the outer references)
+    let mut top = e.query(&q, &vec![]);
+    top.ex.output = top.out;
+    let mut c = cost::Coster::new(cat, s);
+    c.node(&mut top.ex, None, 0.0);
+    let cols = top.ex.output.iter().take(width).map(|n| (c.column_info(n), DataType::from_oid(expr_type(n)).unwrap_or(DataType::Text))).collect();
+    (top.ex.cost, cols)
 }
 
 /// ExplainOnePlan(): the rows of the result
 pub fn explain(cat: &Catalog, reg: &Registry, o: Options, st: &Statement) -> Vec<String> {
-    let mut e = Explainer {
-        cat,
-        reg,
-        params: st.params,
-        param_types: st.param_types,
-        verbose: o.verbose,
-        vars: vec![],
-        names: HashSet::new(),
-        parts: vec![],
-        named: HashMap::new(),
-        family: None,
-        part_names: HashSet::new(),
-        lateral: vec![], subvalues: vec![],
-        planned: vec![],
-        rtable: 0,
-        subnames: HashMap::new(),
-        counts: HashMap::new(),
-        shown_subs: HashSet::new(),
-        subs: vec![],
-        inits: vec![],
-        windows: 0,
-    };
+    let mut e = Explainer::new(cat, reg, st.params, st.param_types, o.verbose);
     // the WITH queries are planned first, but come later in the range table
     let mut subqueries = Vec::new();
     for (_, q, _) in st.ctes {
@@ -2453,11 +2548,11 @@ pub fn explain(cat: &Catalog, reg: &Registry, o: Options, st: &Statement) -> Vec
     }
     ex.before.splice(0..0, before);
     if o.costs {
-        cost::Coster::new(cat, st.costing).node(&mut ex, None, 0.0);
+        cost::Coster::new(cat, st.settings).node(&mut ex, None, 0.0);
     }
     let several = e.rtable > 1;
     let w = Writer { format: o.format, buf: String::new(), indent: 0, groups: vec![false] };
-    let mut p = Printer { w, o, vars: &e.vars, several, instr: st.run.map(|r| r.0) };
+    let mut p = Printer { w, o, vars: &e.vars, several, enable: st.settings.enable, instr: st.run.map(|r| r.0) };
     match o.format {
         Format::Text => {}
         Format::Json => {

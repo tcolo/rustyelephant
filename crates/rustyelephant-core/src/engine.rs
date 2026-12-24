@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex};
 
 /// The database: storage engine plus a cache of parsed table definitions.
 pub struct Database {
-    pub storage: Storage,
+    pub storage: Arc<Storage>,
     pub name: String,
     /// default TimeZone for new sessions
     pub default_timezone: Mutex<String>,
@@ -66,7 +66,7 @@ impl Database {
 
     /// Open or initialize a data directory.
     pub fn open(name: &str, dir: Option<&Path>, opts: Options) -> PgResult<Arc<Database>> {
-        let storage = Storage::open(dir, opts)?;
+        let storage = Arc::new(Storage::open(dir, opts)?);
         let db = Arc::new(Database { slots: Default::default(), storage, name: name.to_string(), default_timezone: Mutex::new("UTC".into()), table_cache: Mutex::new(HashMap::new()), full_cache: Default::default(), row_types: Default::default(), view_cache: Default::default(), parsed: Default::default(), function_cache: Mutex::new(HashMap::new()), shared_catalog: Mutex::new(None), reported_broken: Mutex::new(Default::default()) });
         // RemoveTempRelations(): what sessions left that did not end well
         let mut s = Session::new(db.clone(), "postgres");
@@ -132,6 +132,7 @@ impl Database {
     fn read_catalog(&self, txn: &Txn, info: &SessionInfo) -> PgResult<(Catalog, Arc<Vec<crate::pgcat::UserProc>>)> {
         let rows = self.storage.scan(txn, CATALOG_TREE)?;
         let mut cat = Catalog::new();
+        cat.storage = crate::catalog::StorageRef(Some(self.storage.clone()));
         let mut cache = self.table_cache.lock().unwrap_or_else(|e| e.into_inner());
         let mut views = self.view_cache.lock().unwrap_or_else(|e| e.into_inner());
         let mut parsed = self.parsed.lock().unwrap_or_else(|e| e.into_inner());
@@ -643,7 +644,22 @@ const TXN_SETTINGS: [&str; 3] = ["transaction_isolation", "transaction_read_only
 
 pub(crate) fn planner_settings(settings: &std::collections::BTreeMap<String, String>) -> Settings {
     let on = |k: &str| !matches!(settings.get(k).map(|v| v.to_lowercase()).as_deref(), Some("off" | "false" | "0" | "no"));
-    Settings { index_scans: on("enable_indexscan"), secured: false }
+    Settings {
+        secured: false,
+        exact: false,
+        config: crate::costsize::Config::new(&|k| settings.get(k).cloned()),
+        enable: optimizer::Enable {
+            seqscan: on("enable_seqscan"),
+            indexscan: on("enable_indexscan"),
+            bitmapscan: on("enable_bitmapscan"),
+            nestloop: on("enable_nestloop"),
+            hashjoin: on("enable_hashjoin"),
+            mergejoin: on("enable_mergejoin"),
+            material: on("enable_material"),
+            sort: on("enable_sort"),
+            hashagg: on("enable_hashagg"),
+        },
+    }
 }
 
 /// CreateCommandName(), for the statements a function may have
@@ -1698,6 +1714,25 @@ impl RowSource for TxnRows<'_> {
         let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
         self.read_lock(t)?;
         Ok(rows_by_index_ranges(self.storage, self.txn, t, index, ranges)?.into_iter().map(|r| keyed(table, r)).collect())
+    }
+
+    fn index_some(&self, table: &str, index: &str, range: &KeyRange, back: bool, n: usize) -> PgResult<(Vec<Row>, Option<KeyRange>)> {
+        let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
+        self.read_lock(t)?;
+        let secondary = t.indexes.iter().find(|i| i.name == index);
+        let (found, last) = self.storage.scan_some(self.txn, secondary.map_or(t.oid, |i| i.oid), range, back, n)?;
+        let mut rows = Vec::with_capacity(found.len());
+        for (mut key, row) in found {
+            match secondary {
+                None => rows.push(keyed(table, (key, row))),
+                Some(i) => {
+                    let pk = key.split_off(i.columns.len());
+                    rows.extend(self.storage.get(self.txn, t.oid, &pk)?.map(|r| keyed(table, (pk, r))));
+                }
+            }
+        }
+        let rest = last.map(|k| if back { KeyRange { lo: range.lo.clone(), hi: Some((k, false)) } } else { KeyRange { lo: Some((k, false)), hi: range.hi.clone() } });
+        Ok((rows, rest))
     }
 
     fn transaction(&self) -> Option<(&Storage, &Txn)> {
@@ -3875,6 +3910,8 @@ fn vacuum_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn explain_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, options: &[ExplainOption], stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>], ps: &Settings) -> PgResult<ExecResult> {
     use crate::explain::{Instrumentation, Registry};
+    // (the estimates are shown: tables are measured as they are now)
+    let ps = &Settings { exact: true, ..ps.clone() };
     let o = crate::explain::options(options)?;
     let start = std::time::Instant::now();
     let mut b = Binder::new(cat, info, param_types);
@@ -3937,10 +3974,7 @@ pub(crate) fn explain_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &S
         crate::exec::run_discard(&q, &ctx)?;
         run = Some((&instr, start.elapsed()));
     }
-    let size = |t: &Table| crate::statistics::live_size(storage, txn, t).unwrap_or((0.0, 0.0));
-    let ends = |tree: u32| storage.ends(txn, tree).ok().flatten();
-    let costing = crate::explain::Costing { config: crate::costsize::Config::new(info), size: &size, ends: &ends };
-    let lines = crate::explain::explain(cat, &reg, o, &crate::explain::Statement { query: &q, modify, ctes: &ctes, params, param_types, planning, run, costing: &costing });
+    let lines = crate::explain::explain(cat, &reg, o, &crate::explain::Statement { query: &q, modify, ctes: &ctes, params, param_types, planning, run, settings: ps });
     Ok(explain_result(lines, o.format))
 }
 
@@ -3962,7 +3996,7 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
             system: false,
             cte: false,
             cols: t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(),
-            barrier: false, virt: None,
+            barrier: false, pulled: 0, virt: None,
         });
         let scan = Plan::SeqScan { table: t.name.clone(), rel: r.clone() };
         if target.family.is_some() {
@@ -3970,9 +4004,9 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
         }
         let Some(qual) = target_qual(b, rel, target, alias, w)? else { return Ok(Query { plan: scan, columns: vec![] }) };
         let qual = optimizer::scan_qual(qual, cat, ps);
-        let choice = if ps.index_scans { optimizer::best_index(cat, t, &qual, 0) } else { None };
+        let choice = optimizer::best_index(cat, t, &qual, ps);
         let input = match choice {
-            Some(ch) => Plan::IndexScan { table: t.name.clone(), index: ch.index, ranges: ch.ranges, rel: r },
+            Some(ch) => Plan::IndexScan { table: t.name.clone(), index: ch.index, ranges: ch.ranges, rel: r, order: ch.order },
             None => scan,
         };
         Ok(Query { plan: Plan::Filter { input: Box::new(input), qual }, columns: vec![] })
@@ -5160,6 +5194,7 @@ fn join_plan(b: &mut Binder, cat: &Catalog, target: &Target, name: String, from:
         qual: None,
         left_width: t.columns.len() + key,
         right_width: width,
+        method: Default::default(),
     };
     if let Some(qual) = quals.into_iter().reduce(|a, b| BExpr::And(Box::new(a), Box::new(b))) {
         plan = Plan::Filter { input: Box::new(plan), qual };
@@ -5176,7 +5211,7 @@ pub(crate) fn keyed_scan(target: &Target, name: String) -> (crate::plan::Plan, u
         // the oid and key of each row
         let mut a = scan.clone();
         let mut cols = crate::conflict::columns(t);
-        a.rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols: std::mem::take(&mut cols), barrier: false, virt: None });
+        a.rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols: std::mem::take(&mut cols), barrier: false, pulled: 0, virt: None });
         for p in &mut a.parts {
             if let crate::plan::Plan::SeqScan { rel, .. } = &mut p.plan {
                 *rel = std::sync::Arc::new(crate::plan::Rel { alias: a.rel.alias.clone(), ..(**rel).clone() });
@@ -5189,7 +5224,7 @@ pub(crate) fn keyed_scan(target: &Target, name: String) -> (crate::plan::Plan, u
     let mut table = t.name.clone();
     if let Some(rows) = &target.rows {
         cols.push(("ctid".into(), DataType::Int8));
-        let rel = crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols, barrier: false, virt: None };
+        let rel = crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None };
         let rows = rows.iter().map(|(k, r)| r.iter().chain(k).cloned().collect()).collect();
         return (crate::plan::Plan::Values { rows, rel: rel.into() }, 1);
     }
@@ -5197,7 +5232,7 @@ pub(crate) fn keyed_scan(target: &Target, name: String) -> (crate::plan::Plan, u
         table.insert(0, crate::catalog::KEYED);
         cols.push(("ctid".into(), DataType::Int8));
     }
-    let rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols, barrier: false, virt: None });
+    let rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None });
     (crate::plan::Plan::SeqScan { table, rel }, key)
 }
 
@@ -5334,7 +5369,7 @@ fn matching_rows(
     let src = TxnRows { storage, txn, catalog: cat };
     let ctx = ExecCtx::new(cat, &src, params, info);
     // UPDATE/DELETE ... WHERE <indexed columns>: visit only the matching key ranges
-    let choice = if ps.index_scans { optimizer::best_index(cat, t, &q, 0) } else { None };
+    let choice = optimizer::best_index(cat, t, &q, ps);
     let rows = match choice {
         None => all()?,
         Some(ch) => {

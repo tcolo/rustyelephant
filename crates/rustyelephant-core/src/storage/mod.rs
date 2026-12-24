@@ -356,6 +356,16 @@ fn columns_differ(a: &Row, b: &Row, cols: &[usize]) -> bool {
 pub struct Storage {
     inner: Mutex<Inner>,
     cv: Condvar,
+    /// what size() found (locked after `inner`)
+    sizes: Mutex<HashMap<TreeId, Known>>,
+}
+
+/// The size of a tree when it was measured
+struct Known {
+    write: Csn,
+    leaves: usize,
+    rows: f64,
+    pages: f64,
 }
 
 fn io_err(e: std::io::Error) -> PgError {
@@ -742,7 +752,7 @@ impl Storage {
                 }
             }
         }
-        Ok(Storage { inner: Mutex::new(inner), cv: Condvar::new() })
+        Ok(Storage { inner: Mutex::new(inner), cv: Condvar::new(), sizes: Default::default() })
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -1247,37 +1257,97 @@ impl Storage {
     }
 
     /// The least and the greatest value, not NULL, of the first column of a
-    /// tree's keys
-    pub fn ends(&self, txn: &Txn, tree: TreeId) -> PgResult<Option<(crate::types::Datum, crate::types::Datum)>> {
+    /// tree's keys, as they are now
+    pub fn ends(&self, tree: TreeId) -> Option<(crate::types::Datum, crate::types::Datum)> {
         let mut g = self.lock();
         if !g.bt.has_tree(tree) {
-            return Ok(None);
+            return None;
         }
-        let (bt, v) = g.split();
         let (mut first, mut last) = (None, None);
-        bt.for_each_range_while(tree, &KeyRange::default(), &mut |t| {
-            if v.read_version(t, txn.own(), txn.snapshot.get()).is_some() {
+        g.bt.for_each_range_while(tree, &KeyRange::default(), &mut |t| {
+            if !t.hdr.deleted {
                 first = t.key.first().cloned();
             }
             first.is_none()
-        })?;
-        bt.for_each_back(tree, &mut |t| {
-            if !t.key.first().is_none_or(|k| k.is_null()) && v.read_version(t, txn.own(), txn.snapshot.get()).is_some() {
+        })
+        .ok()?;
+        g.bt.for_each_back(tree, &KeyRange::default(), true, &mut |t| {
+            if !t.hdr.deleted {
                 last = t.key.first().cloned();
             }
             last.is_none()
-        })?;
-        Ok(first.zip(last))
+        })
+        .ok()?;
+        first.zip(last)
     }
 
-    /// The first rows of a tree, of about `n` tuples, and how many times as
-    /// many there may be in all of it
-    pub fn sample(&self, txn: &Txn, tree: TreeId, n: usize) -> PgResult<(Vec<Row>, f64)> {
-        let (rows, more) = self.scan_first(txn, tree, n)?;
-        let Some(last) = more else { return Ok((rows, 1.0)) };
+    /// How large a tree is: `measure` looks at each of its first rows and
+    /// says in the end how many there are and what they measure. The answer
+    /// is kept, and scaled by the number of leaves, until much has changed
+    /// (not if `exact`)
+    pub fn size(&self, tree: TreeId, exact: bool, measure: &mut dyn FnMut(Option<&Row>) -> (f64, f64)) -> Option<(f64, f64)> {
+        const MOST: usize = 30000;
         let mut g = self.lock();
-        let (before, all) = g.bt.leaves(tree, &last)?;
-        Ok((rows, all as f64 / before.max(1) as f64))
+        if !g.bt.has_tree(tree) {
+            return None;
+        }
+        let write = g.last_write.get(&tree).copied().unwrap_or(0);
+        let leaves = g.bt.leaves(tree, None).ok()?.1;
+        let mut known = self.sizes.lock().unwrap_or_else(|p| p.into_inner());
+        if !exact && let Some(k) = known.get(&tree) {
+            if k.leaves == leaves && (k.write == write || leaves >= 8) {
+                return Some((k.rows, k.pages));
+            }
+            let share = leaves as f64 / k.leaves as f64;
+            if k.leaves >= 16 && (0.8..1.25).contains(&share) {
+                return Some((k.rows * share, k.pages * share));
+            }
+        }
+        let (mut n, mut last) = (0, None);
+        g.bt.for_each_range_while(tree, &KeyRange::default(), &mut |t| {
+            n += 1;
+            if !t.hdr.deleted {
+                measure(Some(&t.row));
+            }
+            if n == MOST {
+                last = Some(t.key.clone());
+            }
+            n < MOST
+        })
+        .ok()?;
+        let (rows, pages) = measure(None);
+        let share = match last {
+            Some(k) => leaves as f64 / g.bt.leaves(tree, Some(&k)).ok()?.0.max(1) as f64,
+            None => 1.0,
+        };
+        let size = (rows * share, pages * share);
+        known.insert(tree, Known { write, leaves, rows: size.0, pages: size.1 });
+        Some(size)
+    }
+
+    /// Some rows of a range, at its start or (`back`) at its end, in that
+    /// order; and the key to go on from if there may be more
+    pub fn scan_some(&self, txn: &Txn, tree: TreeId, range: &KeyRange, back: bool, n: usize) -> PgResult<(Vec<(Key, Row)>, Option<Key>)> {
+        let mut g = self.lock();
+        if !g.bt.has_tree(tree) {
+            return Err(PgError::new("XX000", format!("storage tree {tree} does not exist")));
+        }
+        let (bt, v) = g.split();
+        let (mut seen, mut out, mut last) = (0, Vec::new(), None);
+        let mut each = |t: &btree::LeafTuple| {
+            seen += 1;
+            out.extend(v.read_version(t, txn.own(), txn.snapshot.get()).map(|r| (t.key.clone(), r)));
+            if seen == n {
+                last = Some(t.key.clone());
+            }
+            seen < n
+        };
+        if back {
+            bt.for_each_back(tree, range, false, &mut each)?;
+        } else {
+            bt.for_each_range_while(tree, range, &mut each)?;
+        }
+        Ok((out, last))
     }
 
     /// Visible rows whose keys follow `key`.

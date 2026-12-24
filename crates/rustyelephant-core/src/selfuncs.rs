@@ -15,6 +15,7 @@ use crate::types::{Datum, compare_datums};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub const DEFAULT_EQ_SEL: f64 = 0.005;
 pub const DEFAULT_INEQ_SEL: f64 = 0.3333333333333333;
@@ -50,15 +51,53 @@ pub struct RelInfo {
     pub values: bool,
 }
 
+/// The statistics of a column, among those of its table
+#[derive(Debug, Clone)]
+pub struct StatsRef(Arc<crate::statistics::TableStats>, usize);
+
+impl StatsRef {
+    pub fn find(s: &Arc<crate::statistics::TableStats>, t: &crate::catalog::Table, i: usize, inherited: bool) -> Option<StatsRef> {
+        s.position(t, i, inherited).map(|p| StatsRef(s.clone(), p))
+    }
+
+    /// Of an expression that is a key of an index
+    pub fn of_index(s: &Arc<crate::statistics::TableStats>, index: u32, key: usize) -> Option<StatsRef> {
+        let name = crate::statistics::index_column(index, key);
+        s.columns().iter().position(|c| c.name == name).map(|p| StatsRef(s.clone(), p))
+    }
+}
+
+impl std::ops::Deref for StatsRef {
+    type Target = ColumnStats;
+    fn deref(&self) -> &ColumnStats {
+        &self.0.columns()[self.1]
+    }
+}
+
+/// The least and greatest value of the first column of an index, looked up
+/// when they are needed
+#[derive(Debug, Clone)]
+pub struct Ends(crate::catalog::StorageRef, u32, Rc<std::cell::OnceCell<Option<(Datum, Datum)>>>);
+
+impl Ends {
+    pub fn of(storage: &crate::catalog::StorageRef, index: u32) -> Ends {
+        Ends(storage.clone(), index, Rc::default())
+    }
+
+    fn get(&self) -> Option<&(Datum, Datum)> {
+        self.2.get_or_init(|| self.0.0.as_ref().and_then(|s| s.ends(self.1))).as_ref()
+    }
+}
+
 /// A column of one of them
 #[derive(Debug, Clone)]
 pub struct ColInfo {
     pub rel: usize,
-    pub stats: Option<Rc<ColumnStats>>,
+    pub stats: Option<StatsRef>,
     /// no two rows have the same value
     pub unique: bool,
     /// its least and greatest value, from an index that starts with it
-    pub ends: Option<(Datum, Datum)>,
+    pub ends: Option<Ends>,
     pub width: i32,
 }
 
@@ -88,7 +127,7 @@ struct Variable<'a> {
     unique: bool,
     /// character(n)
     blanks: bool,
-    ends: Option<&'a (Datum, Datum)>,
+    ends: Option<&'a Ends>,
     ty: u32,
 }
 
@@ -493,17 +532,18 @@ impl Estimator {
             return None;
         }
         // get_actual_variable_range(): the ends as they are now
-        let end = |i: usize| match v.ends {
+        let end = |i: usize| match v.ends.filter(|_| i == 0 || i == n - 1).and_then(|e| e.get()) {
             Some((first, _)) if i == 0 => first,
-            Some((_, last)) if i == n - 1 => last,
+            Some((_, last)) => last,
             _ => &h[i],
         };
-        let mut have_end = n == 2 && v.ends.is_some();
+        let known = || v.ends.is_some_and(|e| e.get().is_some());
+        let mut have_end = n == 2 && known();
         let (mut lo, mut hi) = (0, n);
         while lo < hi {
             let probe = (lo + hi) / 2;
             if (probe == 0 || probe == n - 1) && n > 2 {
-                have_end = v.ends.is_some();
+                have_end = known();
             }
             let below = match compare(v, end(probe), value) {
                 Ordering::Equal => or_equal != greater,
@@ -835,6 +875,88 @@ impl Estimator {
             0.5
         };
         matched + share * clamp(1.0 - matched - nulls)
+    }
+
+    /// mergejoinscansel(): the shares of the outer side's rows before the
+    /// first and up to the last that can match, and of the inner side's.
+    /// `left`: the outer side is on the left of the condition. A side whose
+    /// rows are all kept is read whole
+    pub fn merge_range(&self, clause: &Node, left: bool, desc: bool, all_outer: bool, all_inner: bool) -> [f64; 4] {
+        let whole = [0.0, 1.0, 0.0, 1.0];
+        let Node::OpExpr { args, .. } = clause else { return whole };
+        let [l, r] = &args[..] else { return whole };
+        let (a, b) = if left { (self.examine(l), self.examine(r)) } else { (self.examine(r), self.examine(l)) };
+        let (Some((mut a0, mut a1)), Some((mut b0, mut b1))) = (range(&a), range(&b)) else { return whole };
+        if desc {
+            std::mem::swap(&mut a0, &mut a1);
+            std::mem::swap(&mut b0, &mut b1);
+        }
+        let share = |v: &Variable, x: &Datum, or_equal: bool, default: f64| {
+            let s = self.scalar_ineq(v, x, desc, or_equal);
+            if s == DEFAULT_INEQ_SEL { default } else { s }
+        };
+        let (mut ae, mut be) = (share(&a, b1, true, 1.0), share(&b, a1, true, 1.0));
+        if ae > be {
+            ae = 1.0;
+        } else if ae < be {
+            be = 1.0;
+        } else {
+            (ae, be) = (1.0, 1.0);
+        }
+        let (mut a_s, mut b_s) = (share(&a, b0, false, 0.0), share(&b, a0, false, 0.0));
+        if a_s < b_s {
+            a_s = 0.0;
+        } else if a_s > b_s {
+            b_s = 0.0;
+        } else {
+            (a_s, b_s) = (0.0, 0.0);
+        }
+        // (descending: NULLs first)
+        if desc {
+            let nulls = |v: &Variable| v.stats.map_or(0.0, |s| s.null_frac as f64);
+            (a_s, ae) = (clamp(a_s + nulls(&a)), clamp(ae + nulls(&a)));
+            (b_s, be) = (clamp(b_s + nulls(&b)), clamp(be + nulls(&b)));
+        }
+        if a_s >= ae || all_outer {
+            (a_s, ae) = (0.0, 1.0);
+        }
+        if b_s >= be || all_inner {
+            (b_s, be) = (0.0, 1.0);
+        }
+        [a_s, ae, b_s, be]
+    }
+
+    /// calc_joinrel_size_estimate(). `pushed`: conditions on the rows of an
+    /// outer join; `tables`: of each relation, if it is one
+    #[allow(clippy::too_many_arguments)]
+    pub fn join_rows(&self, tables: &[Option<(&crate::catalog::Table, usize)>], join: &str, left: f64, right: f64, lrels: &BTreeSet<usize>, rrels: &BTreeSet<usize>, clauses: &[&Node], pushed: &[Node]) -> f64 {
+        // get_foreign_key_join_selectivity()
+        let mut rest: Vec<&Node> = clauses.to_vec();
+        let mut share = 1.0;
+        for (a, b) in lrels.iter().flat_map(|l| rrels.iter().flat_map(move |r| [(*l, *r), (*r, *l)])) {
+            let (Some(Some((from, fb))), Some(Some((to, tb)))) = (tables.get(a), tables.get(b)) else { continue };
+            for fk in from.fkeys.iter().filter(|f| f.ref_table == to.name) {
+                let pairs: Vec<(usize, usize)> = fk.columns.iter().zip(&fk.ref_columns).filter_map(|(x, y)| Some((fb + x, tb + to.columns.iter().position(|c| c.name == *y)?))).collect();
+                let hit = |n: &Node| {
+                    let var = |n: &Node| if let Node::Var { index, .. } = strip(n) { Some(*index) } else { None };
+                    let (x, y) = equality(n).and_then(|(l, r)| Some((var(l)?, var(r)?)))?;
+                    pairs.iter().position(|p| *p == (x, y) || *p == (y, x))
+                };
+                let found: BTreeSet<usize> = rest.iter().filter_map(|n| hit(n)).collect();
+                if found.len() == pairs.len() {
+                    rest.retain(|n| hit(n).is_none());
+                    share *= 1.0 / self.rels[b].tuples.max(1.0);
+                }
+            }
+        }
+        let n = left * right * clamp(share) * self.clauselist(&rest, Some(JoinSel::Inner));
+        let above = || self.clauselist(&pushed.iter().collect::<Vec<_>>(), Some(JoinSel::Inner));
+        clamp_row_est(match join {
+            "Left" => n.max(left) * above(),
+            "Right" => n.max(right) * above(),
+            "Full" => n.max(left).max(right) * above(),
+            _ => n * above(),
+        })
     }
 
     // ------------------------------------------------------------------
@@ -1203,6 +1325,48 @@ fn regex_part(p: &[char], level: usize) -> f64 {
         i += 1;
     }
     s.min(1.0)
+}
+
+/// get_variable_range()
+fn range<'v>(v: &Variable<'v>) -> Option<(&'v Datum, &'v Datum)> {
+    let s = v.stats?;
+    let h = values(v.stats, KIND_HISTOGRAM);
+    let mut ends = h.first().zip(h.last());
+    let common = numbers(v.stats, KIND_MCV).iter().map(|f| *f as f64).sum::<f64>();
+    if ends.is_some() || common + s.null_frac as f64 > 0.99999 {
+        for x in values(v.stats, KIND_MCV) {
+            ends = Some(match ends {
+                None => (x, x),
+                Some((lo, hi)) => (if compare_datums(x, lo) == Ordering::Less { x } else { lo }, if compare_datums(x, hi) == Ordering::Greater { x } else { hi }),
+            });
+        }
+    }
+    ends
+}
+
+/// The two sides of an equality
+pub fn equality(n: &Node) -> Option<(&Node, &Node)> {
+    let Node::OpExpr { opno, args, .. } = n else { return None };
+    let [l, r] = &args[..] else { return None };
+    (operator(*opno)?.name == "=").then_some((l, r))
+}
+
+/// procost
+pub fn function_cost(oid: u32) -> f64 {
+    if oid >= pgcat::FIRST_NORMAL_OID {
+        return 100.0;
+    }
+    data::PROC_COSTS.binary_search_by_key(&oid, |p| p.0).map_or(1.0, |i| data::PROC_COSTS[i].1 as f64)
+}
+
+/// estimate_array_length()
+pub fn array_length(n: &Node) -> f64 {
+    match strip(n) {
+        Node::Const { value: Datum::Null, .. } => 0.0,
+        Node::Const { value: Datum::Array(a), .. } => a.items.len() as f64,
+        Node::ArrayExpr { elements, multidims: false, .. } => elements.len() as f64,
+        _ => 10.0,
+    }
 }
 
 /// The function of an operator (get_opcode())

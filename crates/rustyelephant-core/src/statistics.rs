@@ -82,8 +82,13 @@ impl TableStats {
 
     /// The statistics of a column, if it still has the type that they are of
     pub fn column(&self, t: &Table, i: usize, inherited: bool) -> Option<&ColumnStats> {
+        self.position(t, i, inherited).map(|p| &self.columns()[p])
+    }
+
+    /// Where they are among those of the table
+    pub fn position(&self, t: &Table, i: usize, inherited: bool) -> Option<usize> {
         let c = t.columns.get(i)?;
-        self.columns().iter().find(|s| s.name == c.name && s.typ == c.ty.oid() && s.inherited == inherited)
+        self.columns().iter().position(|s| s.name == c.name && s.typ == c.ty.oid() && s.inherited == inherited)
     }
 
     /// From its rows of the catalog, in their order
@@ -330,23 +335,56 @@ fn stored_size(d: &Datum, ty: &DataType) -> (usize, char) {
     }
 }
 
-/// The rows that a table has now and the pages that they would fill. A large
-/// table is measured by its first rows
-pub fn live_size(storage: &Storage, txn: &Txn, t: &Table) -> PgResult<(f64, f64)> {
-    if t.partitioned() {
-        return Ok((0.0, 0.0));
+/// estimate_rel_size(): the rows that a table has now, the pages that they
+/// would fill, and how many rows the planner expects there
+pub fn estimate_size(cat: &Catalog, t: &Table, exact: bool) -> (f64, f64, f64) {
+    let mut heap = Heap::default();
+    let mut measure = |r: Option<&Row>| {
+        if let Some(r) = r {
+            heap.add(t, r);
+        }
+        (heap.rows as f64, heap.pages as f64)
+    };
+    let size = if t.partitioned() { None } else { cat.storage.0.as_ref().and_then(|s| s.size(t.oid, exact, &mut measure)) };
+    let (rows, pages) = size.unwrap_or((0.0, 0.0));
+    let mut pages = pages.ceil();
+    let stats: Option<&TableStats> = cat.stats.get(&t.oid).map(|s| &**s);
+    let known = stats.map_or(-1.0, |s| s.tuples as f64);
+    if pages < 10.0 && known < 0.0 && !cat.children.contains_key(&t.oid) {
+        pages = 10.0;
     }
-    let (rows, share) = storage.sample(txn, t.oid, 30000)?;
-    let (n, pages) = heap_size(t, rows.iter());
-    Ok((n as f64 * share, (pages as f64 * share).ceil()))
+    let counted = stats.map_or(0.0, |s| s.pages as f64);
+    let density = if known >= 0.0 && counted > 0.0 {
+        known / counted
+    } else {
+        let width = |i: usize| {
+            let ty = &t.columns[i].ty;
+            stats.and_then(|s| s.column(t, i, false).or_else(|| s.column(t, i, true))).map(|c| c.width).filter(|w| *w > 0).unwrap_or_else(|| crate::selfuncs::type_width(ty.oid(), crate::syscat::typmod_of(ty)))
+        };
+        (8168 / ((0..t.columns.len()).map(width).sum::<i32>() + 28)).max(1) as f64
+    };
+    (rows, pages, if pages == 0.0 { 0.0 } else { (density * pages).round_ties_even() })
 }
 
 /// How many rows there are, and the pages that they fill
 fn heap_size<'r>(t: &Table, rows: impl Iterator<Item = &'r Row>) -> (usize, i32) {
-    const EMPTY: usize = 8192 - 24;
-    let (mut n, mut pages, mut free) = (0, 0, 0);
-    for r in rows {
-        n += 1;
+    let mut h = Heap::default();
+    rows.for_each(|r| h.add(t, r));
+    (h.rows, h.pages)
+}
+
+/// The pages of a table as rows are added at its end
+#[derive(Default)]
+struct Heap {
+    rows: usize,
+    pages: i32,
+    free: usize,
+}
+
+impl Heap {
+    fn add(&mut self, t: &Table, r: &Row) {
+        const EMPTY: usize = 8192 - 24;
+        self.rows += 1;
         let mut size = 0usize;
         let mut nulls = false;
         for (c, d) in t.columns.iter().zip(r) {
@@ -360,13 +398,12 @@ fn heap_size<'r>(t: &Table, rows: impl Iterator<Item = &'r Row>) -> (usize, i32)
         }
         let head = align(23 + if nulls { t.columns.len().div_ceil(8) } else { 0 }, 'd');
         let size = align(head + size, 'd') + 4;
-        if free < size {
-            pages += 1;
-            free = EMPTY;
+        if self.free < size {
+            self.pages += 1;
+            self.free = EMPTY;
         }
-        free = free.saturating_sub(size);
+        self.free = self.free.saturating_sub(size);
     }
-    (n, pages)
 }
 
 // ----------------------------------------------------------------------
@@ -402,6 +439,30 @@ fn sample(rows: Vec<Row>, wanted: usize) -> Vec<Row> {
     out
 }
 
+/// The name under which the statistics of a table have those of an
+/// expression in one of its indexes
+pub fn index_column(index: u32, key: usize) -> String {
+    format!("\u{1}{index}/{key}")
+}
+
+/// compute_index_stats()
+fn expressions(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, t: &Table, rows: &[Row], total: f64, target: usize) -> PgResult<Vec<ColumnStats>> {
+    let mut out = Vec::new();
+    for i in t.indexes.iter().filter(|i| i.columns.contains(&crate::catalog::EXPR)) {
+        let Ok(rule) = cat.index_rules.get(cat, t, i) else { continue };
+        let mut found: Vec<Row> = Vec::new();
+        for r in rows {
+            found.extend(crate::indexing::values(storage, txn, (cat, info), t, i, r)?);
+        }
+        let share = if rows.is_empty() { 0.0 } else { found.len() as f64 / rows.len() as f64 };
+        for k in (0..i.columns.len()).filter(|&k| i.columns[k] == crate::catalog::EXPR && !found.is_empty()) {
+            crate::interrupt::check_for_interrupts()?;
+            out.extend(column(&index_column(i.oid, k), &rule.types[k], found.iter().map(|r| &r[k]), found.len(), total * share, target, false));
+        }
+    }
+    Ok(out)
+}
+
 /// do_analyze_rel(): `columns`: only these (none: all)
 pub fn analyze(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, t: &Table, columns: &[String]) -> PgResult<()> {
     let target = target(info);
@@ -416,6 +477,9 @@ pub fn analyze(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
         (tuples, pages) = (n as f64, p);
         let rows = sample(rows, wanted);
         found.extend(columns_of(t, columns, &rows, tuples, target, false)?);
+        if columns.is_empty() {
+            found.extend(expressions(storage, txn, cat, info, t, &rows, tuples, target)?);
+        }
     }
     let family = cat.inheritors(t);
     if family.len() > 1 {
@@ -438,7 +502,7 @@ pub fn analyze(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
     // what is known of other columns stays, and of those without rows now
     let keep = old.columns().iter().filter(|o| t.column_index(&o.name).is_some() && !found.iter().any(|f| f.name == o.name && f.inherited == o.inherited)).cloned().collect::<Vec<_>>();
     found.extend(keep);
-    found.sort_by_key(|c| (t.column_index(&c.name), c.inherited));
+    found.sort_by_key(|c| (t.column_index(&c.name).unwrap_or(usize::MAX), c.inherited));
     let mut bytes = Vec::new();
     found.iter().for_each(|c| write_column(&mut bytes, c));
     store(storage, txn, t.oid, tuples as f32, pages, bytes.into())

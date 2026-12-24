@@ -60,6 +60,7 @@ pub mod pgcat;
 pub mod pgtype;
 pub mod typecmds;
 pub mod plan;
+pub mod planner;
 pub mod plpgsql;
 pub mod policy;
 pub mod predtest;

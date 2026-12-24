@@ -223,15 +223,17 @@ try:
     time.sleep(0.5)
 finally:
     stop.set(); [w.join() for w in ws]
-by_index = q("SELECT city, count(*) FROM people WHERE city IN ('city1', 'city2', 'city3') GROUP BY city ORDER BY city")
-q("SET enable_indexscan = off")
 with conn(autocommit=True) as c:
+    c.execute("SET enable_seqscan = off")
+    by_index = c.execute("SELECT city, count(*) FROM people WHERE city IN ('city1', 'city2', 'city3') GROUP BY city ORDER BY city").fetchall()
+    c.execute("RESET enable_seqscan")
     c.execute("SET enable_indexscan = off")
+    c.execute("SET enable_bitmapscan = off")
     by_scan = c.execute("SELECT city, count(*) FROM people WHERE city IN ('city1', 'city2', 'city3') GROUP BY city ORDER BY city").fetchall()
 check("create index under concurrent inserts: index complete", by_index == by_scan, (by_index, by_scan))
 with conn(autocommit=True) as c:
     p = [r[0] for r in c.execute("EXPLAIN SELECT * FROM people WHERE city = 'city4'").fetchall()]
-check("planner uses the new index", p[0].startswith("Index Scan using people_city"), p)
+check("planner uses the new index", any("people_city" in x for x in p), p)
 
 # two transactions race for the same UNIQUE value
 a, b = conn(), conn()
@@ -300,7 +302,7 @@ check("alter: uncommitted ALTER and savepoint rollback vanish",
       q("SELECT count(*) FROM information_schema.columns WHERE table_name = 'alt' AND column_name = 'junk'") == [(0,)])
 check("alter: index on dropped column is gone, new index used",
       q("SELECT count(*) FROM pg_indexes WHERE indexname = 'alt_b'") == [(0,)]
-      and q("EXPLAIN SELECT * FROM alt WHERE d = 'y'")[0][0].startswith("Index Scan using alt_d")
+      and "alt_d" in str(q("EXPLAIN SELECT * FROM alt WHERE d = 'y'"))
       and q("SELECT count(*) FROM alt WHERE d = 'y'") == [(10,)])
 n = q("INSERT INTO alt (a) VALUES (1) RETURNING id")[0][0]
 check("alter: serial continues after the rewrite", n == 5001, n)

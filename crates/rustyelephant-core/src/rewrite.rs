@@ -479,7 +479,7 @@ impl Target<'_> {
             return Ok(());
         }
         let t = self.table;
-        let rel = Arc::new(Rel { alias: self.alias.clone(), name: t.name.clone(), system: false, cte: false, cols: crate::conflict::columns(t), barrier: false, virt: None });
+        let rel = Arc::new(Rel { alias: self.alias.clone(), name: t.name.clone(), system: false, cte: false, cols: crate::conflict::columns(t), barrier: false, pulled: 0, virt: None });
         if only {
             // a partitioned table alone has no rows
             self.family = Some(Append { parts: vec![], rel, tag: Tag::Key, steps: vec![], removed: 0 });
@@ -643,11 +643,45 @@ type Leaf<'f> = dyn Fn(&BExpr, usize) -> Option<BExpr> + 'f;
 /// Replace the columns of the row `e` is evaluated on by `map`, also in
 /// the subqueries inside it
 pub fn substitute(e: &BExpr, map: &[BExpr]) -> BExpr {
-    rewrite(e, 0, &|x, depth| match x {
+    rewrite_row(e, &|x, depth| match x {
         BExpr::Column(i) if depth == 0 => Some(map[*i].clone()),
         BExpr::OuterColumn { levels_up, index } if depth > 0 && *levels_up == depth => Some(sink(&map[*index], depth)),
         _ => None,
     })
+}
+
+/// The columns of the row renumbered, also in the subqueries that read them
+pub fn move_columns(e: &BExpr, m: &dyn Fn(usize) -> usize) -> BExpr {
+    rewrite_row(e, &|x, depth| match x {
+        BExpr::Column(i) if depth == 0 => Some(BExpr::Column(m(*i))),
+        BExpr::OuterColumn { levels_up, index } if depth > 0 && *levels_up == depth => Some(BExpr::OuterColumn { levels_up: *levels_up, index: m(*index) }),
+        _ => None,
+    })
+}
+
+/// rewrite() for what the row alone matters to: subqueries that do not read
+/// it stay the same ones
+fn rewrite_row(e: &BExpr, leaf: &Leaf) -> BExpr {
+    e.transform(&mut |x| match x {
+        BExpr::SubLink { kind, plan, test, negated } if !crate::analyze::is_correlated(plan) => Some(BExpr::SubLink { kind: *kind, plan: plan.clone(), test: test.as_ref().map(|t| Box::new(rewrite_row(t, leaf))), negated: *negated }),
+        x @ BExpr::SubLink { .. } => Some(rewrite(x, 0, leaf)),
+        x => leaf(x, 0),
+    })
+}
+
+/// The columns of the row that an expression reads, itself or in the
+/// subqueries inside it
+pub fn row_columns(e: &BExpr) -> std::collections::BTreeSet<usize> {
+    let seen = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    rewrite_row(e, &|x, depth| {
+        match x {
+            BExpr::Column(i) if depth == 0 => drop(seen.borrow_mut().insert(*i)),
+            BExpr::OuterColumn { levels_up, index } if depth > 0 && *levels_up == depth => drop(seen.borrow_mut().insert(*index)),
+            _ => {}
+        }
+        None
+    });
+    seen.into_inner()
 }
 
 /// An expression moved `by` query levels down
@@ -677,13 +711,24 @@ fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
     let es = |v: &[BExpr]| v.iter().map(e).collect::<Vec<BExpr>>();
     let b = |p: &Plan| Box::new(rewrite_plan(p, depth, leaf));
     let keys = |k: &[SortKey]| k.iter().map(|k| SortKey { expr: e(&k.expr), ..k.clone() }).collect::<Vec<_>>();
+    let method = |m: &Method| match m {
+        Method::Merge(m) => Method::Merge(std::sync::Arc::new(Merge { keys: m.keys.iter().map(|k| MergeKey { left: e(&k.left), right: e(&k.right), desc: k.desc }).collect(), keep: m.keep })),
+        m => m.clone(),
+    };
+    let bound = |b: &Option<(BExpr, bool)>| b.as_ref().map(|(x, inclusive)| (e(x), *inclusive));
     match p {
-        Plan::Result | Plan::SeqScan { .. } | Plan::Values { .. } | Plan::WorkTableScan { .. } | Plan::Append(_) => p.clone(),
+        Plan::Result | Plan::SeqScan { .. } | Plan::Values { .. } | Plan::WorkTableScan { .. } => p.clone(),
+        Plan::Append(a) => {
+            let mut a = a.clone();
+            a.parts.iter_mut().for_each(|p| p.plan = rewrite_plan(&p.plan, depth, leaf));
+            a.steps.iter_mut().for_each(|s| s.quals = es(&s.quals));
+            Plan::Append(a)
+        }
         Plan::SubqueryScan { query, rel } => {
             Plan::SubqueryScan { query: Box::new(Query { plan: rewrite_plan(&query.plan, depth + 1, leaf), columns: query.columns.clone() }), rel: rel.clone() }
         }
-        Plan::NestLoop { join, left, right, qual, left_width, right_width } => {
-            Plan::NestLoop { join: *join, left: b(left), right: b(right), qual: qual.as_ref().map(e), left_width: *left_width, right_width: *right_width }
+        Plan::NestLoop { join, left, right, qual, left_width, right_width, method: m } => {
+            Plan::NestLoop { join: *join, left: b(left), right: b(right), qual: qual.as_ref().map(e), left_width: *left_width, right_width: *right_width, method: method(m) }
         }
         Plan::Lateral { join, left, right, qual, base, left_width, right_width } => {
             Plan::Lateral { join: *join, left: b(left), right: b(right), qual: qual.as_ref().map(e), base: *base, left_width: *left_width, right_width: *right_width }
@@ -737,7 +782,22 @@ fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
         Plan::Trim { input, width } => Plan::Trim { input: b(input), width: *width },
         Plan::LockRows { input, marks, alone } => Plan::LockRows { input: b(input), marks: marks.clone(), alone: *alone },
         Plan::RecursiveUnion { id, all, nonrec, rec } => Plan::RecursiveUnion { id: *id, all: *all, nonrec: b(nonrec), rec: b(rec) },
-        Plan::IndexScan { .. } | Plan::IndexNestLoop { .. } => unreachable!("only the optimizer makes index plans"),
+        Plan::IndexScan { table, index, ranges, rel, order } => {
+            let ranges = ranges.iter().map(|r| KeyRangeExpr { prefix: es(&r.prefix), lower: bound(&r.lower), upper: bound(&r.upper) }).collect();
+            Plan::IndexScan { table: table.clone(), index: index.clone(), ranges, rel: rel.clone(), order: *order }
+        }
+        Plan::IndexNestLoop { join, left, table, index, keys, qual, left_width, right_width, rel, bitmap } => Plan::IndexNestLoop {
+            join: *join,
+            left: b(left),
+            table: table.clone(),
+            index: index.clone(),
+            keys: keys.iter().map(|k| es(k)).collect(),
+            qual: qual.as_ref().map(e),
+            left_width: *left_width,
+            right_width: *right_width,
+            rel: rel.clone(),
+            bitmap: *bitmap,
+        },
     }
 }
 
@@ -779,8 +839,8 @@ pub fn map_lateral(p: &Plan, limit: usize, f: &dyn Fn(usize) -> BExpr) -> Plan {
         Plan::LateralFunction { left, func, args, ordinality, qual, outer, width, rel } => {
             Plan::LateralFunction { left: on(left), func: *func, args: args.clone(), ordinality: *ordinality, qual: qual.clone(), outer: *outer, width: *width, rel: rel.clone() }
         }
-        Plan::NestLoop { join, left, right, qual, left_width, right_width } => {
-            Plan::NestLoop { join: *join, left: on(left), right: on(right), qual: qual.clone(), left_width: *left_width, right_width: *right_width }
+        Plan::NestLoop { join, left, right, qual, left_width, right_width, method } => {
+            Plan::NestLoop { join: *join, left: on(left), right: on(right), qual: qual.clone(), left_width: *left_width, right_width: *right_width, method: method.clone() }
         }
         Plan::Filter { input, qual } => Plan::Filter { input: on(input), qual: qual.clone() },
         Plan::Project { input, exprs } => Plan::Project { input: on(input), exprs: exprs.clone() },

@@ -42,6 +42,15 @@ pub trait RowSource {
         }
         Ok(out)
     }
+    /// some of the rows of a range in the order of the index, or from its
+    /// end, and the range that is left
+    fn index_some(&self, table: &str, index: &str, range: &KeyRange, back: bool, _n: usize) -> PgResult<(Vec<Row>, Option<KeyRange>)> {
+        let mut rows = self.index_scan(table, index, range)?;
+        if back {
+            rows.reverse();
+        }
+        Ok((rows, None))
+    }
     /// a statement of a volatile function starts and ends (see
     /// Storage::enter_statement)
     fn enter(&self) -> Option<crate::storage::Caller> {
@@ -412,7 +421,7 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                 None => Ok(true),
             }
         }
-        Plan::IndexScan { table, index, ranges, .. } => {
+        Plan::IndexScan { table, index, ranges, order, .. } => {
             let mut evaluated = Vec::new();
             for r in ranges {
                 if let Some(kr) = eval_range(r, ctx, outer)? {
@@ -426,6 +435,26 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                     _ => Ordering::Equal,
                 });
                 evaluated.dedup();
+            }
+            if *order != ScanOrder::Table {
+                let back = *order == ScanOrder::Backward;
+                if back {
+                    evaluated.reverse();
+                }
+                // a few rows first: often enough for LIMIT
+                let mut n = 10;
+                for r in evaluated {
+                    let mut left = Some(r);
+                    while let Some(r) = left {
+                        let (rows, next) = ctx.rows.index_some(table, index, &r, back, n)?;
+                        if !push_all(rows, sink)? {
+                            return Ok(false);
+                        }
+                        left = next;
+                        n = (n * 4).min(1000);
+                    }
+                }
+                return Ok(true);
             }
             if evaluated.len() > 1 {
                 return push_all(ctx.rows.index_scan_all(table, index, &evaluated)?, sink);
@@ -512,22 +541,44 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             }
             if !matched && *join == JoinType::Left { sink(null_extend(lr, *right_width)) } else { Ok(true) }
         }),
-        Plan::NestLoop { join, left, right, qual, left_width, right_width } => {
-            if let Some(q) = qual
+        Plan::NestLoop { join, left, right, qual, left_width, right_width, method } => {
+            if let Method::Merge(m) = method {
+                return merge_join(*join, left, right, qual.as_ref(), &m.keys, *left_width, *right_width, ctx, outer, sink);
+            }
+            if !matches!(method, Method::Loop { .. })
+                && let Some(q) = qual
                 && let Some(keys) = hash_keys(q, *left_width)
             {
                 return hash_join(*join, left, right, q, &keys, *left_width, *right_width, ctx, outer, sink);
             }
-            // the right side runs when the left one has a row
+            // the right side runs when the left one has a row. Its rows are
+            // kept as they come: it may have no end, and LIMIT stop it
             let mut inner: Option<(Vec<Row>, Vec<bool>)> = None;
             let load = || -> PgResult<(Vec<Row>, Vec<bool>)> {
                 let r = exec_plan(right, ctx, outer)?;
                 let n = r.len();
                 Ok((r, vec![false; n]))
             };
+            let fill_left = matches!(join, JoinType::Left | JoinType::Full);
             let more = run(left, ctx, outer, &mut |lr| {
                 if inner.is_none() {
-                    inner = Some(load()?);
+                    let (mut rows, mut joined) = (Vec::new(), Vec::new());
+                    let mut matched = false;
+                    let more = run(right, ctx, outer, &mut |rr| {
+                        let mut row = Vec::with_capacity(lr.len() + rr.len());
+                        row.extend_from_slice(&lr);
+                        row.extend_from_slice(&rr);
+                        rows.push(rr);
+                        let hit = is_true(qual.as_ref(), &row, ctx, outer)?;
+                        joined.push(hit);
+                        matched |= hit;
+                        if hit { sink(row) } else { Ok(true) }
+                    })?;
+                    if !more {
+                        return Ok(false);
+                    }
+                    inner = Some((rows, joined));
+                    return if !matched && fill_left { sink(null_extend(lr, *right_width)) } else { Ok(true) };
                 }
                 let (r, right_matched) = inner.as_mut().expect("just loaded");
                 let mut matched = false;
@@ -544,7 +595,7 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                         }
                     }
                 }
-                if !matched && matches!(join, JoinType::Left | JoinType::Full) { sink(null_extend(lr, *right_width)) } else { Ok(true) }
+                if !matched && fill_left { sink(null_extend(lr, *right_width)) } else { Ok(true) }
             })?;
             if !more {
                 return Ok(false);
@@ -607,6 +658,15 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             }
             Ok(true)
         }),
+        // only columns: they move, but for those that are there twice
+        Plan::Project { input, exprs } if exprs.iter().all(|e| matches!(e, BExpr::Column(_))) => {
+            let at = |e: &BExpr| if let BExpr::Column(i) = e { *i } else { unreachable!() };
+            let columns: Vec<(usize, bool)> = exprs.iter().enumerate().map(|(n, e)| (at(e), exprs[n + 1..].contains(e))).collect();
+            run(input, ctx, outer, &mut |mut r| {
+                let pick = |&(i, again): &(usize, bool)| if again { r[i].clone() } else { std::mem::replace(&mut r[i], Datum::Null) };
+                sink(columns.iter().map(pick).collect())
+            })
+        }
         Plan::Project { input, exprs } => run(input, ctx, outer, &mut |r| {
             let mut o = Vec::with_capacity(exprs.len());
             for e in exprs {
@@ -789,6 +849,9 @@ impl RowSource for OneRow<'_> {
     }
     fn index_scan_all(&self, table: &str, index: &str, ranges: &[KeyRange]) -> PgResult<Vec<Row>> {
         if table == self.table { Ok(vec![self.row.clone()]) } else { self.others.index_scan_all(table, index, ranges) }
+    }
+    fn index_some(&self, table: &str, index: &str, range: &KeyRange, back: bool, n: usize) -> PgResult<(Vec<Row>, Option<KeyRange>)> {
+        if table == self.table { Ok((vec![self.row.clone()], None)) } else { self.others.index_some(table, index, range, back, n) }
     }
     fn transaction(&self) -> Option<(&Storage, &Txn)> {
         self.others.transaction()
@@ -1674,7 +1737,7 @@ pub fn hash_keys(q: &BExpr, lw: usize) -> Option<Vec<(BExpr, BExpr)>> {
     let mut cs = Vec::new();
     conj(q, &mut cs);
     let side = |e: &BExpr| -> Option<bool> {
-        let cols = e.columns_used()?;
+        let cols = e.columns_used().unwrap_or_else(|| crate::rewrite::row_columns(e).into_iter().collect());
         if cols.is_empty() {
             None
         } else if cols.iter().all(|&i| i < lw) {
@@ -1696,6 +1759,108 @@ pub fn hash_keys(q: &BExpr, lw: usize) -> Option<Vec<(BExpr, BExpr)>> {
         }
     }
     if keys.is_empty() { None } else { Some(keys) }
+}
+
+/// ExecMergeJoin(): both sides come in the order of the keys. The right one
+/// is kept, as far as rows of the left one can meet it again
+#[allow(clippy::too_many_arguments)]
+fn merge_join(
+    join: JoinType,
+    left: &Plan,
+    right: &Plan,
+    qual: Option<&BExpr>,
+    keys: &[MergeKey],
+    left_width: usize,
+    right_width: usize,
+    ctx: &ExecCtx,
+    outer: Option<&Outer>,
+    sink: &mut Sink,
+) -> PgResult<bool> {
+    let (fill_left, fill_right) = (matches!(join, JoinType::Left | JoinType::Full), matches!(join, JoinType::Right | JoinType::Full));
+    // (None: a NULL among them, which joins with nothing)
+    let key = |row: &Row, right: bool| -> PgResult<Option<Vec<Datum>>> {
+        let mut k = Vec::with_capacity(keys.len());
+        for m in keys {
+            let v = eval(if right { &m.right } else { &m.left }, row, ctx, outer)?;
+            if v.is_null() {
+                return Ok(None);
+            }
+            k.push(v);
+        }
+        Ok(Some(k))
+    };
+    let order = |a: &[Datum], b: &[Datum]| keys.iter().zip(a.iter().zip(b)).map(|(m, (x, y))| sort_cmp(x, y, m.desc, m.desc)).find(|c| *c != Ordering::Equal).unwrap_or(Ordering::Equal);
+    type Inner = Vec<(Option<Vec<Datum>>, Row, bool)>;
+    let load = || -> PgResult<Inner> {
+        let mut rows = Vec::new();
+        run(right, ctx, outer, &mut |r| {
+            let k = key(&r, true)?;
+            if k.is_some() || fill_right {
+                rows.push((k, r, false));
+            }
+            Ok(true)
+        })?;
+        Ok(rows)
+    };
+    let alone = |r: &mut Row| {
+        let mut row = vec![Datum::Null; left_width];
+        row.append(r);
+        row
+    };
+    let mut inner: Option<Inner> = None;
+    let mut at = 0;
+    let more = run(left, ctx, outer, &mut |lr| {
+        if inner.is_none() {
+            inner = Some(load()?);
+        }
+        let rows = inner.as_mut().expect("just loaded");
+        let mut matched = false;
+        if let Some(k) = key(&lr, false)? {
+            while let Some((r, row, joined)) = rows.get_mut(at) {
+                if r.as_ref().is_some_and(|r| order(r, &k) != Ordering::Less) {
+                    break;
+                }
+                crate::interrupt::check_for_interrupts()?;
+                at += 1;
+                if fill_right && !*joined && !sink(alone(row))? {
+                    return Ok(false);
+                }
+                *row = Row::new();
+            }
+            for (r, row, joined) in rows[at..].iter_mut() {
+                // (one with a NULL key stands between those that are equal)
+                let Some(r) = r else { continue };
+                if order(r, &k) != Ordering::Equal {
+                    break;
+                }
+                crate::interrupt::check_for_interrupts()?;
+                let mut both = Vec::with_capacity(left_width + right_width);
+                both.extend_from_slice(&lr);
+                both.extend_from_slice(row);
+                if is_true(qual, &both, ctx, outer)? {
+                    matched = true;
+                    *joined = true;
+                    if !sink(both)? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        if !matched && fill_left { sink(null_extend(lr, right_width)) } else { Ok(true) }
+    })?;
+    if !more || !fill_right {
+        return Ok(more);
+    }
+    let mut rows = match inner {
+        Some(i) => i,
+        None => load()?,
+    };
+    for (_, row, _) in rows[at..].iter_mut().filter(|r| !r.2) {
+        if !sink(alone(row))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The right side of a hash join

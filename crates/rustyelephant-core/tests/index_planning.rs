@@ -1,5 +1,5 @@
 //! Index plans must never change results: run generated queries with
-//! enable_indexscan on and off and compare. Also checks EXPLAIN shapes.
+//! through indexes and without them, and compare. Also checks EXPLAIN shapes.
 
 use rustyelephant_core::{Database, Datum, Session};
 
@@ -9,6 +9,12 @@ fn run(s: &mut Session, sql: &str) -> Result<Vec<Vec<Datum>>, String> {
         last = r.map(|x| x.rows).map_err(|e| format!("{} ({})", e.message, e.sqlstate));
     }
     last
+}
+
+/// Read tables only through indexes where that is possible, or never
+fn force(s: &mut Session, index: bool) {
+    let (on, off) = if index { ("on", "off") } else { ("off", "on") };
+    run(s, &format!("SET enable_indexscan = {on}; SET enable_bitmapscan = off; SET enable_seqscan = {off}")).unwrap();
 }
 
 fn sorted(mut v: Vec<Vec<Datum>>) -> Vec<String> {
@@ -59,14 +65,17 @@ fn setup() -> Session {
 #[test]
 fn explain_uses_the_primary_key() {
     let mut s = setup();
+    assert!(plan(&mut s, "SELECT * FROM b WHERE y = 3").starts_with("Seq Scan on b"), "y alone is not a key prefix");
+    assert!(plan(&mut s, "SELECT * FROM a WHERE g = 3").starts_with("Seq Scan"));
+    assert!(plan(&mut s, "SELECT * FROM h WHERE n = 3").starts_with("Seq Scan"), "no primary key");
+    // (the tables are small: an index is not always the cheapest way)
+    force(&mut s, true);
+    run(&mut s, "SET enable_hashjoin = off; SET enable_mergejoin = off").unwrap();
     assert!(plan(&mut s, "SELECT * FROM a WHERE id = 5").starts_with("Index Scan using a_pkey on a"));
     assert!(plan(&mut s, "SELECT * FROM a WHERE id BETWEEN 5 AND 9").contains("Index Cond: ((id >= 5) AND (id <= 9))"));
     assert!(plan(&mut s, "SELECT * FROM a WHERE id IN (1, 2, 3)").contains("Index Cond: (id = ANY ('{1,2,3}'::integer[]))"));
     assert!(plan(&mut s, "SELECT * FROM b WHERE x = 3").contains("Index Scan using b_pkey"));
     assert!(plan(&mut s, "SELECT * FROM b WHERE x = 3 AND y > 4").contains("Index Cond: ((x = 3) AND (y > 4))"));
-    assert!(plan(&mut s, "SELECT * FROM b WHERE y = 3").starts_with("Seq Scan on b"), "y alone is not a key prefix");
-    assert!(plan(&mut s, "SELECT * FROM a WHERE g = 3").starts_with("Seq Scan"));
-    assert!(plan(&mut s, "SELECT * FROM h WHERE n = 3").starts_with("Seq Scan"), "no primary key");
     assert!(plan(&mut s, "SELECT * FROM c WHERE k = 'k010'").starts_with("Index Scan using c_pkey"));
     let j = plan(&mut s, "SELECT * FROM b JOIN a ON a.id = b.x");
     assert!(j.starts_with("Nested Loop") && j.contains("Index Scan using a_pkey on a"), "{j}");
@@ -75,7 +84,7 @@ fn explain_uses_the_primary_key() {
     let j = plan(&mut s, "SELECT * FROM h LEFT JOIN b ON b.x = h.n AND b.y = h.n");
     assert!(j.starts_with("Nested Loop Left Join") && j.contains("b_pkey"), "{j}");
     assert!(plan(&mut s, "SELECT * FROM b JOIN a ON a.id = b.x + 1").contains("a_pkey"), "expression of the outer row");
-    run(&mut s, "SET enable_indexscan = off").unwrap();
+    force(&mut s, false);
     assert!(plan(&mut s, "SELECT * FROM a WHERE id = 5").starts_with("Seq Scan"));
 }
 
@@ -132,9 +141,9 @@ fn index_plans_return_the_same_rows() {
         if q.contains("$1") {
             continue;
         }
-        run(&mut s, "SET enable_indexscan = on").unwrap();
+        force(&mut s, true);
         let on = run(&mut s, q).map(sorted);
-        run(&mut s, "SET enable_indexscan = off").unwrap();
+        force(&mut s, false);
         let off = run(&mut s, q).map(sorted);
         assert_eq!(on, off, "different results for: {q}");
         compared += 1;
@@ -157,7 +166,7 @@ fn update_and_delete_by_key() {
         run(&mut s, q).unwrap();
     }
     let check = |s: &mut Session, q: &str| sorted(run(s, q).unwrap());
-    run(&mut s, "SET enable_indexscan = off").unwrap();
+    force(&mut s, false);
     assert_eq!(check(&mut s, "SELECT name FROM a WHERE id = 7"), vec!["[Text(\"changed\")]"]);
     assert_eq!(check(&mut s, "SELECT count(*) FROM a"), vec!["[Int8(391)]"]);
     assert_eq!(check(&mut s, "SELECT count(*) FROM b WHERE v = 'w'"), vec!["[Int8(2)]"]);

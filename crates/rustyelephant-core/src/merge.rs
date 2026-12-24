@@ -16,7 +16,7 @@ use crate::exec::{ExecCtx, eval, exec_query};
 use crate::optimizer::{self, Settings};
 use crate::pg_err;
 use crate::plan::{BExpr, JoinType, OutputColumn, Plan, Query};
-use crate::rewrite::{Access, Command, InsertItem, Target, TargetRel, resolve, substitute};
+use crate::rewrite::{Access, Command, InsertItem, Target, TargetRel, resolve};
 use crate::ri::Event;
 use crate::trigger::{Firing, Op};
 use crate::storage::{Storage, Txn};
@@ -235,40 +235,17 @@ pub(crate) fn plan<'c>(b: &mut Binder, cat: &'c Catalog, info: &SessionInfo, m: 
     };
     let optimize = |plan: Plan| optimizer::optimize_query(Query { plan, columns: vec![] }, cat, ps);
     let target_width = target.table.columns.len() + key;
-    // the target's rows are looked up in an index if there is one, unless
-    // all of them are needed
-    let by_index = (!marked && ps.index_scans).then(|| {
-        let swap: Vec<BExpr> = (0..target_width).map(|i| BExpr::Column(width + i)).chain((0..width).map(BExpr::Column)).collect();
-        let on = match &quals {
-            Some(q) => BExpr::And(Box::new(q.clone()), Box::new(row(on.clone()))),
-            None => row(on.clone()),
-        };
-        let input = Plan::NestLoop {
-            join: if join == JoinType::Right { JoinType::Left } else { join },
-            left: Box::new(source.clone()),
-            right: Box::new(scan.clone()),
-            qual: Some(substitute(&on, &swap)),
-            left_width: width,
-            right_width: target_width,
-        };
-        optimize(Plan::Project { input: Box::new(input), exprs: swap })
-    });
-    let query = match by_index {
-        Some(q) if matches!(&q.plan, Plan::Project { input, .. } if matches!(**input, Plan::IndexNestLoop { .. })) => q,
-        _ => {
-            let left = match quals {
-                Some(qual) => Plan::Filter { input: Box::new(scan), qual },
-                None => scan,
-            };
-            let right = if marked {
-                let exprs = (0..width).map(BExpr::Column).chain([BExpr::Const(Datum::Bool(true))]).collect();
-                Plan::Project { input: Box::new(source), exprs }
-            } else {
-                source
-            };
-            optimize(Plan::NestLoop { join, left: Box::new(left), right: Box::new(right), qual: Some(row(on)), left_width: target_width, right_width: width + marked as usize })
-        }
+    let left = match quals {
+        Some(qual) => Plan::Filter { input: Box::new(scan), qual },
+        None => scan,
     };
+    let right = if marked {
+        let exprs = (0..width).map(BExpr::Column).chain([BExpr::Const(Datum::Bool(true))]).collect();
+        Plan::Project { input: Box::new(source), exprs }
+    } else {
+        source
+    };
+    let query = optimize(Plan::NestLoop { join, left: Box::new(left), right: Box::new(right), qual: Some(row(on)), left_width: target_width, right_width: width + marked as usize, method: Default::default() });
     let when = acts
         .into_iter()
         .map(|(kind, cond, act)| {

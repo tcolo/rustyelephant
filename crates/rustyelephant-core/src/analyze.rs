@@ -64,7 +64,7 @@ struct PushedLock {
 impl RangeEntry {
     /// What EXPLAIN needs to know of a scan
     fn rel(&self, name: &str) -> std::sync::Arc<Rel> {
-        Rel { alias: self.alias.clone(), name: name.into(), system: false, cte: false, cols: self.cols.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(), barrier: false, virt: None }.into()
+        Rel { alias: self.alias.clone(), name: name.into(), system: false, cte: false, cols: self.cols.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(), barrier: false, pulled: 0, virt: None }.into()
     }
 }
 
@@ -3515,7 +3515,7 @@ fn join_items(join: JoinType, left: Plan, right: Plan, lateral: bool, qual: Opti
     let (left, right) = (Box::new(left), Box::new(right));
     let used = if lateral { crate::rewrite::lateral_columns(&right) } else { Default::default() };
     if used.range(base..).next().is_none() {
-        return Plan::NestLoop { join, left, right, qual, left_width, right_width };
+        return Plan::NestLoop { join, left, right, qual, left_width, right_width, method: Default::default() };
     }
     match *right {
         Plan::FunctionScan { func, args, ordinality, rel } if used.iter().all(|&i| i >= base) && (base == 0 || !args.iter().any(contains_sublink_expr)) => {
@@ -3698,7 +3698,7 @@ fn append_part(root: &Table, c: &Table, alias: &str, tag: Tag) -> AppendPart {
             vec![c.columns.len()]
         });
     }
-    let rel = std::sync::Arc::new(Rel { alias: alias.to_string(), name: c.name.clone(), system: false, cte: false, cols, barrier: false, virt: None });
+    let rel = std::sync::Arc::new(Rel { alias: alias.to_string(), name: c.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None });
     AppendPart { plan: Plan::SeqScan { table, rel }, oid: c.oid, map: root.map_to(c), key }
 }
 

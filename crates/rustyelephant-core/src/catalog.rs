@@ -427,6 +427,17 @@ pub struct Catalog {
     pub bounds: crate::partition::Bounds,
     /// the expressions of indexes, as they are asked for
     pub index_rules: crate::indexing::Rules,
+    /// where the tables are, for the planner to see how large they are
+    pub storage: StorageRef,
+}
+
+#[derive(Clone, Default)]
+pub struct StorageRef(pub Option<std::sync::Arc<crate::storage::Storage>>);
+
+impl std::fmt::Debug for StorageRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("storage")
+    }
 }
 
 /// Definitions by name. The catalog is read again after each DDL statement:

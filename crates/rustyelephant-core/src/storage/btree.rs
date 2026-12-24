@@ -315,26 +315,42 @@ impl Btrees {
         Ok(Located { leaf, pos })
     }
 
-    /// Every leaf tuple in reverse key order (NULLs in the first column are
-    /// passed over), until `f` returns false
-    pub fn for_each_back(&mut self, tree: TreeId, f: &mut dyn FnMut(&LeafTuple) -> bool) -> PgResult<()> {
+    /// The leaf tuples of a range in reverse key order, until `f` returns
+    /// false. `values`: without those whose first column is NULL
+    pub fn for_each_back(&mut self, tree: TreeId, range: &codec::KeyRange, values: bool, f: &mut dyn FnMut(&LeafTuple) -> bool) -> PgResult<()> {
         let root = self.root_page(tree)?;
-        self.visit_back(tree, root, f).map(|_| ())
+        self.visit_back(tree, root, range, values, f).map(|_| ())
     }
 
-    fn visit_back(&mut self, tree: TreeId, pid: PageId, f: &mut dyn FnMut(&LeafTuple) -> bool) -> PgResult<bool> {
+    fn visit_back(&mut self, tree: TreeId, pid: PageId, range: &codec::KeyRange, values: bool, f: &mut dyn FnMut(&LeafTuple) -> bool) -> PgResult<bool> {
         crate::interrupt::check_for_interrupts_locked()?;
-        let null = |k: &Key| k.first().is_some_and(|d| d.is_null());
-        let n = match &self.page(pid).body {
+        let null = |k: &Key| values && k.first().is_some_and(|d| d.is_null());
+        let wanted: Vec<usize> = match &self.page(pid).body {
             Body::Leaf(items) => {
-                let end = items.partition_point(|t| !null(&t.key));
-                return Ok(items[..end].iter().rev().all(|t| f(t)));
+                let end = match &range.hi {
+                    Some((b, _)) => items.partition_point(|t| codec::cmp_prefix(&t.key, b) != Ordering::Greater),
+                    None => items.len(),
+                };
+                for t in items[..end].iter().rev().filter(|t| !null(&t.key)) {
+                    if let Some((b, _)) = &range.lo
+                        && codec::cmp_prefix(&t.key, b) == Ordering::Less
+                    {
+                        break;
+                    }
+                    if range.contains(&t.key) && !f(t) {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
             }
-            Body::Inner { keys, .. } => keys.partition_point(|k| !null(k)) + 1,
+            Body::Inner { keys, children, .. } => (0..children.len())
+                .filter(|&i| i == 0 || !null(&keys[i - 1]))
+                .filter(|&i| range.may_overlap(if i == 0 { None } else { Some(&keys[i - 1]) }, keys.get(i)))
+                .collect(),
         };
-        for i in (0..n).rev() {
+        for i in wanted.into_iter().rev() {
             let c = self.child(tree, pid, i)?;
-            if !self.visit_back(tree, c, f)? {
+            if !self.visit_back(tree, c, range, values, f)? {
                 return Ok(false);
             }
         }
@@ -342,9 +358,9 @@ impl Btrees {
     }
 
     /// How many leaves there are up to the one of a key, and altogether
-    pub fn leaves(&mut self, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<(usize, usize)> {
+    pub fn leaves(&mut self, tree: TreeId, key: Option<&[crate::types::Datum]>) -> PgResult<(usize, usize)> {
         let root = self.root_page(tree)?;
-        self.count_leaves(tree, root, Some(key))
+        self.count_leaves(tree, root, key)
     }
 
     fn count_leaves(&mut self, tree: TreeId, pid: PageId, key: Option<&[crate::types::Datum]>) -> PgResult<(usize, usize)> {

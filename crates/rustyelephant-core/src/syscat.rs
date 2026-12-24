@@ -1118,6 +1118,26 @@ fn all_stats(cat: &Catalog) -> impl Iterator<Item = (&Table, usize, &crate::stat
     })
 }
 
+/// Those of the expressions in indexes: with the names and numbers of the
+/// indexes' columns, and their types
+fn index_stats(cat: &Catalog) -> Vec<(&Table, &crate::catalog::Index, String, usize, DataType, &crate::statistics::ColumnStats)> {
+    let mut out = vec![];
+    for (oid, s) in &cat.stats {
+        let Some(t) = cat.table_by_oid(*oid) else { continue };
+        for i in t.indexes.iter().filter(|i| i.columns.contains(&crate::catalog::EXPR)) {
+            let names = crate::indexing::column_names(t, &i.columns, i.more.as_deref());
+            let Ok(rule) = cat.index_rules.get(cat, t, i) else { continue };
+            for (k, name) in names.into_iter().enumerate() {
+                let id = crate::statistics::index_column(i.oid, k);
+                if let Some(c) = s.columns().iter().find(|c| c.name == id) {
+                    out.push((t, i, name, k, rule.types[k].clone(), c));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Rows of one catalog relation, as of the statement's snapshot.
 pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
     if let Some(r) = crate::aclcat::rows(def, cat, sess) {
@@ -2557,8 +2577,10 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         }
         (PC, "pg_statistic") => {
             let reals = |v: &[f32]| if v.is_empty() { Datum::Null } else { ArrayVal::new(v.iter().map(|f| Datum::Float4(*f)).collect(), &DataType::Float4) };
-            for (tb, i, s) in all_stats(cat) {
-                let ty = &tb.columns[i].ty;
+            let columns = all_stats(cat).map(|(tb, i, s)| (tb.oid, i, tb.columns[i].ty.clone(), s));
+            let indexes = index_stats(cat).into_iter().map(|(_, x, _, k, ty, s)| (x.oid, k, ty, s));
+            for (rel, i, ty, s) in columns.chain(indexes) {
+                let ty = &ty;
                 let coll = crate::pgcat::type_row(crate::pgtype::base_type(ty).oid()).map_or(0, |r| r.collation);
                 const NAMES: [[&str; 5]; 5] = [
                     ["stakind1", "staop1", "stacoll1", "stanumbers1", "stavalues1"],
@@ -2567,7 +2589,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ["stakind4", "staop4", "stacoll4", "stanumbers4", "stavalues4"],
                     ["stakind5", "staop5", "stacoll5", "stanumbers5", "stavalues5"],
                 ];
-                let mut r = vec![("starelid", o(tb.oid)), ("staattnum", i2(i as i64 + 1)), ("stainherit", b(s.inherited)), ("stanullfrac", Datum::Float4(s.null_frac)), ("stawidth", i4(s.width as i64)), ("stadistinct", Datum::Float4(s.distinct))];
+                let mut r = vec![("starelid", o(rel)), ("staattnum", i2(i as i64 + 1)), ("stainherit", b(s.inherited)), ("stanullfrac", Datum::Float4(s.null_frac)), ("stawidth", i4(s.width as i64)), ("stadistinct", Datum::Float4(s.distinct))];
                 for (k, n) in NAMES.iter().enumerate() {
                     let slot = s.slots.get(k);
                     r.push((n[0], i2(slot.map_or(0, |x| x.kind) as i64)));
@@ -2581,18 +2603,20 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         }
         (PC, "pg_stats") => {
             use crate::statistics::{KIND_HISTOGRAM, KIND_MCV};
-            for (tb, i, s) in all_stats(cat) {
-                let c = &tb.columns[i];
+            let columns = all_stats(cat).map(|(tb, i, s)| (tb, names::bare(&tb.name).to_string(), tb.oid, tb.columns[i].name.clone(), i, tb.columns[i].ty.clone(), s));
+            let indexes = index_stats(cat).into_iter().map(|(tb, x, name, k, ty, s)| (tb, x.name.clone(), x.oid, name, k, ty, s));
+            for (tb, of, rel, name, i, ty, s) in columns.chain(indexes) {
                 // (security_barrier)
-                if !crate::aclcat::may_see(cat, sess, tb.oid, std::slice::from_ref(&c.name)) || crate::policy::active(cat, sess, tb) {
+                let read: Vec<String> = if rel == tb.oid { vec![name.clone()] } else { tb.columns.iter().map(|c| c.name.clone()).collect() };
+                if !crate::aclcat::may_see(cat, sess, tb.oid, &read) || crate::policy::active(cat, sess, tb) {
                     continue;
                 }
-                let values = |k: i16| s.slot(k).and_then(|x| crate::statistics::array(&x.values, &c.ty).to_text()).map_or(Datum::Null, t);
+                let values = |k: i16| s.slot(k).and_then(|x| crate::statistics::array(&x.values, &ty).to_text()).map_or(Datum::Null, t);
                 push(vec![
                     ("schemaname", t(names::schema_of(&tb.name))),
-                    ("tablename", t(names::bare(&tb.name))),
-                    ("tableid", o(tb.oid)),
-                    ("attname", t(&c.name)),
+                    ("tablename", t(&of)),
+                    ("tableid", o(rel)),
+                    ("attname", t(&name)),
                     ("attnum", i2(i as i64 + 1)),
                     ("inherited", b(s.inherited)),
                     ("null_frac", Datum::Float4(s.null_frac)),
