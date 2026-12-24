@@ -1946,6 +1946,9 @@ impl<'a> Binder<'a> {
                     (crate::syscat::Srf::Unnest, Some(c)) => crate::syscat::Srf::UnnestRows(c.len()),
                     _ => func,
                 };
+                if *ordinality && func == crate::syscat::Srf::ReadVortex {
+                    return Err(errpos(PgError::new(code::FEATURE_NOT_SUPPORTED, "WITH ORDINALITY is not supported for read_vortex"), loc.get()));
+                }
                 let scalar = cols.is_none() && !*ordinality;
                 let mut cols: Vec<ScopeCol> = match cols {
                     Some(cs) => cs.into_iter().map(|(name, ty)| ScopeCol { name, ty, hidden: false, attnum: None }).collect(),
@@ -2779,9 +2782,26 @@ impl<'a> Binder<'a> {
     /// Set-returning functions allowed in FROM.
     /// Set-returning functions: resolved with func_get_detail() and
     /// dispatched by prosrc.
+    /// read_vortex('/path/of/a/file'): its columns are those of the file, so
+    /// the path must be known now
+    fn bind_read_vortex(&self, b: Vec<Typed>, col_defs: &[(String, DataType)]) -> PgResult<BoundSrf> {
+        let [(BExpr::Const(Datum::Text(path)), DataType::Unknown | DataType::Text | DataType::Varchar(_))] = b.as_slice() else {
+            return pg_err!(code::FEATURE_NOT_SUPPORTED, "read_vortex needs the path of a file as a string constant");
+        };
+        if !col_defs.is_empty() {
+            return pg_err!(code::SYNTAX_ERROR, "a column definition list is redundant for read_vortex");
+        }
+        crate::roles::check_read_file(self.catalog, self.session)?;
+        let cols = crate::vector::describe(path)?;
+        Ok(BoundSrf { func: crate::syscat::Srf::ReadVortex, args: vec![BExpr::Const(Datum::Text(path.clone()))], ty: DataType::Record, cols: Some(cols), value_name: None })
+    }
+
     fn bind_srf(&mut self, name: &str, b: Vec<Typed>, col_defs: &[(String, DataType)]) -> PgResult<BoundSrf> {
         use crate::syscat::Srf;
         use pgcat::parse_func::{FuncDetail, func_get_detail, func_lookup_error};
+        if name == "read_vortex" {
+            return self.bind_read_vortex(b, col_defs);
+        }
         let oids: Vec<u32> = b.iter().map(|x| x.1.oid()).collect();
         let m = match func_get_detail(name, &oids, false, true, true)? {
             FuncDetail::Found(m) => m,

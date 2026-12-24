@@ -65,6 +65,7 @@ pub mod rewrite;
 pub mod ri;
 pub mod ruleutils;
 pub mod types;
+pub mod vector;
 pub mod viewdef;
 pub mod views;
 

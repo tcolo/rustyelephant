@@ -1239,6 +1239,10 @@ pub(crate) fn check_setting(name: &str, value: &str) -> PgResult<String> {
             Some(w) => return Err(PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"{name}\": \"{value}\"")).with_detail(format!("Unrecognized key word: \"{w}\"."))),
             None => value.to_string(),
         },
+        "rustyelephant.vectorize" => match crate::roles::parse_bool(value) {
+            Some(b) => if b { "on" } else { "off" }.to_string(),
+            None => return pg_err!(code::INVALID_PARAMETER_VALUE, "parameter \"{name}\" requires a Boolean value"),
+        },
         "rustyelephant.diamond_join" => match crate::diamond::Mode::from_setting(value) {
             Some(m) => m.name().to_string(),
             None => return Err(PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"{name}\": \"{value}\"")).with_hint("Available values: off, on, force.")),
@@ -1529,6 +1533,7 @@ pub(crate) fn default_settings() -> BTreeMap<String, String> {
         ("default_table_access_method", "orioledb"),
         ("enable_indexscan", "on"),
         ("rustyelephant.diamond_join", "on"),
+        ("rustyelephant.vectorize", "on"),
         ("bytea_output", "hex"),
         ("statement_timeout", "0"),
         ("lock_timeout", "0"),
@@ -2751,13 +2756,26 @@ impl Session {
                 let o = crate::copy::process_options(&st.options, st.is_from)?;
                 crate::roles::check_copy(&cat, &info, st)?;
                 if !st.is_from {
-                    let (names, rows, cols) = match &st.query {
+                    let file = match &st.filename {
+                        Some(f) if !st.is_program => Some(f),
+                        _ => None,
+                    };
+                    let vortex = o.format == crate::copy::Format::Vortex;
+                    if vortex && file.is_none() {
+                        return pg_err!(code::FEATURE_NOT_SUPPORTED, "COPY FORMAT VORTEX is only supported to a file");
+                    }
+                    let (columns, rows, cols) = match &st.query {
                         Some(q) if crate::ast::modifying(&q.with).is_some() => {
                             let r = part.run_statement(txn, &Statement::Select(q.clone()), &mut self.ri)?;
-                            (r.columns.unwrap_or_default().into_iter().map(|c| c.name).collect(), r.rows, None)
+                            (r.columns.unwrap_or_default().into_iter().map(|c| (c.name, c.ty)).collect(), r.rows, None)
                         }
                         _ => crate::copy::copy_to_rows(storage, txn, &cat, &info, st, params, &ps)?,
                     };
+                    if let Some(f) = file.filter(|_| vortex) {
+                        crate::vector::write_file(f, &columns, &rows)?;
+                        return Ok(ExecResult::command(format!("COPY {}", rows.len())));
+                    }
+                    let names: Vec<String> = columns.into_iter().map(|c| c.0).collect();
                     let t = st.table.as_ref().and_then(|n| cat.tables.get(n));
                     let cols = cols.unwrap_or_else(|| (0..names.len()).collect());
                     let fq = crate::copy::force_quote_flags(&o, t, &names, &cols)?;

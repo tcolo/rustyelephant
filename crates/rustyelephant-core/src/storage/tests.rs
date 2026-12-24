@@ -397,7 +397,7 @@ fn blocking_pids_names_the_holder() {
     let mut b = s.begin_for(22);
     s.write(&mut a, 100, k(1), WriteMode::Update, Some(row(1, "a2"))).unwrap();
     assert!(s.write(&mut b, 100, k(1), WriteMode::Update, Some(row(1, "b2"))).is_err());
-    assert_eq!(s.blocking_pids(22), vec![]); // not waiting yet
+    assert_eq!(s.blocking_pids(22), Vec::<i32>::new()); // not waiting yet
     let s2 = s.clone();
     let h = std::thread::spawn(move || {
         let r = s2.wait(&mut b);
@@ -405,11 +405,11 @@ fn blocking_pids_names_the_holder() {
     });
     std::thread::sleep(std::time::Duration::from_millis(50));
     assert_eq!(s.blocking_pids(22), vec![11]);
-    assert_eq!(s.blocking_pids(11), vec![]);
+    assert_eq!(s.blocking_pids(11), Vec::<i32>::new());
     s.commit(a).unwrap();
     let (r, b) = h.join().unwrap();
     r.unwrap();
-    assert_eq!(s.blocking_pids(22), vec![]);
+    assert_eq!(s.blocking_pids(22), Vec::<i32>::new());
     s.abort(b).unwrap();
 }
 

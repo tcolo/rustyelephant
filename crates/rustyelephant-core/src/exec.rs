@@ -287,6 +287,9 @@ pub(crate) fn run(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sin
 
 fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> PgResult<bool> {
     crate::stack::check_stack_depth()?;
+    if crate::vector::covers(p, &ctx.session.settings) {
+        return crate::vector::exec(p, ctx, outer, sink);
+    }
     match p {
         Plan::Result => sink(vec![]),
         Plan::Values { rows, .. } => push_all(rows.iter().cloned(), sink),

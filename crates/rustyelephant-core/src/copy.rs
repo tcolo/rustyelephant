@@ -15,7 +15,7 @@ use crate::exec::{ExecCtx, eval};
 use crate::pg_err;
 use crate::plan::BExpr;
 use crate::storage::{Storage, Txn};
-use crate::types::Datum;
+use crate::types::{DataType, Datum};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -23,6 +23,8 @@ pub enum Format {
     Csv,
     Binary,
     Json,
+    /// a file of columns, which PostgreSQL does not have (vector.rs)
+    Vortex,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +137,7 @@ pub fn process_options(opts: &[CopyOption], is_from: bool) -> PgResult<Options> 
                     "csv" => Format::Csv,
                     "binary" => Format::Binary,
                     "json" => Format::Json,
+                    "vortex" => Format::Vortex,
                     _ => return Err(opt_err(code::INVALID_PARAMETER_VALUE, format!("COPY format \"{f}\" not recognized"), o)),
                 });
             }
@@ -264,8 +267,12 @@ pub fn process_options(opts: &[CopyOption], is_from: bool) -> PgResult<Options> 
         }
     }
     let format = format.unwrap_or(Format::Text);
-    let mode = |f: Format| if f == Format::Binary { "BINARY" } else { "JSON" };
-    let binlike = matches!(format, Format::Binary | Format::Json);
+    let mode = |f: Format| match f {
+        Format::Binary => "BINARY",
+        Format::Vortex => "VORTEX",
+        _ => "JSON",
+    };
+    let binlike = matches!(format, Format::Binary | Format::Json | Format::Vortex);
     if delim.is_some() && binlike {
         return pg_err!(code::SYNTAX_ERROR, "cannot specify DELIMITER in {} mode", mode(format));
     }
@@ -346,6 +353,9 @@ pub fn process_options(opts: &[CopyOption], is_from: bool) -> PgResult<Options> 
     }
     if freeze == Some(true) && !is_from {
         return pg_err!(code::INVALID_PARAMETER_VALUE, "COPY FREEZE cannot be used with COPY TO");
+    }
+    if format == Format::Vortex && is_from {
+        return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "COPY FORMAT VORTEX is not supported for COPY FROM").with_hint("Use INSERT ... SELECT * FROM read_vortex('file')."));
     }
     if format == Format::Json && is_from {
         return pg_err!(code::INVALID_PARAMETER_VALUE, "COPY FORMAT JSON is not supported for COPY FROM");
@@ -627,7 +637,7 @@ pub fn copy_to_rows(
     st: &CopyStmt,
     params: &[Datum],
     ps: &crate::optimizer::Settings,
-) -> PgResult<(Vec<String>, Vec<Row>, Option<Vec<usize>>)> {
+) -> PgResult<(Vec<(String, DataType)>, Vec<Row>, Option<Vec<usize>>)> {
     if let Some(q) = &st.query {
         let mut b = Binder::new(cat, info, &[]);
         let q = b.bind_select(q)?;
@@ -636,7 +646,7 @@ pub fn copy_to_rows(
         let src = crate::engine::TxnRows::new(storage, txn, cat);
         let ctx = ExecCtx::new(cat, &src, params, info);
         let rows = crate::exec::exec_query(&q, &ctx, None)?;
-        let names = q.columns.iter().map(|c| c.name.clone()).collect();
+        let names = q.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect();
         return Ok((names, rows, None));
     }
     let name = st.table.as_ref().unwrap();
@@ -646,7 +656,7 @@ pub fn copy_to_rows(
     let t = cat.tables.get(name).ok_or_else(|| cat.missing(name))?;
     let cols = attnums(t, &st.columns)?;
     let rows: Vec<Row> = storage.scan(txn, t.oid)?.into_iter().map(|(_, r)| cols.iter().map(|&c| r[c].clone()).collect()).collect();
-    let names = cols.iter().map(|&c| t.columns[c].name.clone()).collect();
+    let names = cols.iter().map(|&c| (t.columns[c].name.clone(), t.columns[c].ty.clone())).collect();
     Ok((names, rows, Some(cols)))
 }
 

@@ -70,6 +70,7 @@ Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
 | `rustyelephant-core::analyze` | `parser/analyze.c`, `parse_expr.c`, `parse_coerce.c`, `parse_agg.c`, `parse_target.c` (plus a minimal planner) |
 | `rustyelephant-core::optimizer` | `optimizer/path/indxpath.c`, `joinpath.c` (index paths, parameterized joins; no costs yet) |
 | `rustyelephant-core::lookup_expand`, `diamond` | none: diamond-hardened joins (see [Joins of three or more relations](#joins-of-three-or-more-relations)) |
+| `rustyelephant-core::vector`, `rustyelephant-columnar` | none: the vectorized executor and Vortex files (see [Vortex files](#vortex-files)) |
 | `rustyelephant-core::explain` | `commands/explain.c`, `explain_state.c`, `explain_format.c` |
 | `rustyelephant-core::plan` | `nodes/primnodes.h`, `nodes/plannodes.h` |
 | `rustyelephant-core::exec` | `executor/nodeAgg.c`, `nodeNestloop.c`, `nodeSort.c`, `execExprInterp.c` … |
@@ -123,6 +124,23 @@ Inner hash joins of three or more relations run as one **Diamond Join** node, af
 - **Not yet:** outer joins inside the node, other aggregates without the rows, cost-based early expansion, and spilling to disk.
 
 `lookup_expand.rs` knows only ids and row numbers, not rows or types, so that it can be used under other executors.
+
+## Vortex files
+
+[Vortex](https://github.com/vortex-data/vortex) is a compressed columnar file format (Apache-2.0). Files are written and read on the server:
+
+```sql
+COPY t TO '/data/t.vortex' (FORMAT vortex);
+SELECT flag, sum(price) FROM read_vortex('/data/t.vortex') WHERE qty < 24 GROUP BY flag;
+```
+
+- **Vectorized:** filters, select lists and aggregates over a file run on batches of 2048 rows (`vector.rs`). An expression without a fast form, or that meets an overflow, a division by zero and the like, is evaluated by the executor of rows, so results and errors are the same. What is above that (joins, sorts, DISTINCT aggregates) gets rows. `SET rustyelephant.vectorize = off` turns it off.
+- **Scans** read only the columns that a filter, select list or aggregate above needs, and Vortex checks comparisons with constants and IS NULL itself, skipping blocks by their statistics.
+- **Types:** boolean, integers, floats, numeric with a precision of at most 38, text, varchar, date, timestamp and timestamptz. Infinite dates and NaN in numeric cannot be written. Files of other programs may also have 8-bit and unsigned integers (up to 32 bits) and timestamps in seconds or milliseconds.
+- **Rights:** as for COPY, `pg_read_server_files` and `pg_write_server_files`. Paths are absolute, and `read_vortex()` needs a constant.
+- **Not yet:** tables stored in Vortex (a file is a snapshot, outside transactions), several files in one scan, joins on batches, column pruning below joins, and spilling to disk. COPY TO holds all rows in memory.
+
+Only the crate `rustyelephant-columnar` uses Vortex, whose API changes between versions.
 
 ## CHECK and FOREIGN KEY constraints
 

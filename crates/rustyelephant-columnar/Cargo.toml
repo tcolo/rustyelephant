@@ -1,0 +1,11 @@
+[package]
+description = "Column batches and Vortex files for the rustyelephant engine"
+name = "rustyelephant-columnar"
+version = "0.1.0"
+edition = "2024"
+license = "PostgreSQL"
+
+
+[dependencies]
+# the API changes between minor versions: only this crate uses it
+vortex = { version = "0.99.0", default-features = false, features = ["files", "smol"] }

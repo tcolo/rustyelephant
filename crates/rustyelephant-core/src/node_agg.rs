@@ -677,3 +677,32 @@ fn finalfn(src: &str, state: &TransValue, arg_type: &DataType) -> PgResult<Datum
         other => return pg_err!(code::FEATURE_NOT_SUPPORTED, "final function {other} is not implemented yet"),
     })
 }
+
+// ----------------------------------------------------------------------
+// The states of the vectorized executor's aggregates (vector.rs)
+
+/// A state that is a value; None: there was no input
+pub fn state_of(v: Option<Datum>) -> PerGroup {
+    PerGroup { no_trans_value: v.is_none(), value: TransValue::Datum(v.unwrap_or(Datum::Null)) }
+}
+
+/// Of int2_sum, int4_sum, int2_avg_accum, int4_avg_accum or int8_avg_accum
+pub fn int_sum_state(def: &AggDef, n: i64, sum: i128) -> PerGroup {
+    let value = match def.transfn {
+        "int8_avg_accum" => TransValue::Internal(Box::new(Internal::Int128(Int128AggState { calc_sum_x2: false, n, sum_x: sum, sum_x2: 0 }))),
+        "int2_sum" | "int4_sum" => TransValue::Datum(if n == 0 { Datum::Null } else { Datum::Int8(sum as i64) }),
+        _ => TransValue::Datum(ArrayVal::new(vec![Datum::Int8(n), Datum::Int8(sum as i64)], &DataType::Int8)),
+    };
+    PerGroup { value, no_trans_value: false }
+}
+
+/// Of numeric_avg_accum
+pub fn numeric_sum_state(def: &AggDef, n: i64, sum: Numeric) -> PerGroup {
+    let st = NumericAggState { calc_sum_x2: def.transfn != "numeric_avg_accum", n, sum_x: sum, sum_x2: Numeric::zero(), nan: 0, pinf: 0, ninf: 0 };
+    PerGroup { value: TransValue::Internal(Box::new(Internal::Numeric(st))), no_trans_value: false }
+}
+
+/// Of float4_accum or float8_accum
+pub fn float_state(a: &Accum) -> PerGroup {
+    PerGroup { value: to_float_array(&a.to_array()), no_trans_value: false }
+}

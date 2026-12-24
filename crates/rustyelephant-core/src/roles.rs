@@ -2268,6 +2268,14 @@ pub fn check_copy(cat: &Catalog, info: &SessionInfo, st: &CopyStmt) -> PgResult<
     check(cat, info, &[n], &Default::default())
 }
 
+/// May the user read files of the server, as COPY FROM does?
+pub fn check_read_file(cat: &Catalog, info: &SessionInfo) -> PgResult<()> {
+    if cat.sec.has_privs_of(info.me.role, READ_SERVER_FILES) {
+        return Ok(());
+    }
+    Err(refused("read_vortex", format!("Only roles with privileges of the \"{}\" role may read a file.", cat.sec.role_name(READ_SERVER_FILES))))
+}
+
 /// The name of the bootstrap superuser (initdb --username)
 pub fn name_superuser(db: &Database, name: &str) -> PgResult<()> {
     check_line(name)?;

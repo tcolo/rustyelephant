@@ -295,6 +295,27 @@ impl Numeric {
         Numeric::finite(v < 0, BigUint::from_u128(v.unsigned_abs()), 0)
     }
 
+    /// The digits as an integer, with that many after the point. None if
+    /// there are more, or if they do not fit
+    pub fn unscaled(&self, scale: u32) -> Option<i128> {
+        if !self.is_finite() {
+            return None;
+        }
+        let v = i128::try_from(self.mag.to_u128()?).ok()?;
+        let v = match scale.checked_sub(self.scale) {
+            Some(up) => v.checked_mul(10i128.checked_pow(up)?)?,
+            None => {
+                let by = 10i128.checked_pow(self.scale - scale)?;
+                (v % by == 0).then_some(v / by)?
+            }
+        };
+        Some(if self.neg { -v } else { v })
+    }
+
+    pub fn from_unscaled(v: i128, scale: u32) -> Self {
+        Numeric::finite(v < 0, BigUint::from_u128(v.unsigned_abs()), scale)
+    }
+
     /// float8_numeric(): via "%.15g" text, then numeric_in.
     pub fn from_f64(v: f64) -> PgResult<Self> {
         if v.is_nan() {

@@ -3279,6 +3279,8 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
 pub enum Srf {
     /// a user's function: the only argument is the call
     User,
+    /// read_vortex('file'), which PostgreSQL does not have (vector.rs)
+    ReadVortex,
     GenerateSeries,
     GenerateSeriesTs,
     Unnest,
@@ -3408,7 +3410,7 @@ pub fn srf_rows(f: Srf, args: &[Datum], ty: &DataType, ctx: &ExecCtx) -> PgResul
     }
     let mut out = Vec::new();
     match f {
-        Srf::PgGetSequenceData | Srf::Json(_) | Srf::User => unreachable!("evaluated by the executor"),
+        Srf::PgGetSequenceData | Srf::Json(_) | Srf::User | Srf::ReadVortex => unreachable!("evaluated by the executor"),
         Srf::InputErrorInfo => {
             let e = input_error(ctx.catalog, ctx.session, args)?.err();
             let text = |s: Option<String>| s.map_or(Datum::Null, Datum::Text);
