@@ -150,6 +150,7 @@ impl Database {
         let mut index_rows = Vec::new();
         let mut triggers: Vec<crate::trigger::Trigger> = Vec::new();
         let mut security: BTreeMap<u32, crate::policy::RowSecurity> = BTreeMap::new();
+        let mut stats: BTreeMap<u32, Vec<Row>> = BTreeMap::new();
         // types before what is defined with them. (An older version's
         // functions name the row types of relations by the relations' names)
         let of_kind = |r: &Row, what: &[&str]| match r.as_slice() {
@@ -262,6 +263,10 @@ impl Database {
                     Some(p) => security.entry(p.rel).or_default().list.push(p),
                     None => eprintln!("catalog: the definition of a policy (oid {oid}) cannot be read; stored as: {sql}"),
                 }
+                continue;
+            }
+            if kind == "stats" {
+                stats.entry(oid).or_default().push(r);
                 continue;
             }
             if kind == "rowsec" {
@@ -410,6 +415,7 @@ impl Database {
                 triggers.extend(crate::trigger::from_ancestors(&cat, t, own, &by_table));
             }
         }
+        cat.stats = stats.into_iter().filter_map(|(rel, r)| Some((rel, Arc::new(crate::statistics::TableStats::load(&r)?)))).collect();
         for (rel, mut s) in security {
             s.list.sort_by(|a, b| a.name.cmp(&b.name));
             cat.policies.insert(rel, Arc::new(s));
@@ -1077,6 +1083,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                         storage.drop_tree(txn, t.oid);
                         crate::trigger::relation_dropped(storage, txn, cat, t.oid)?;
                         crate::policy::relation_dropped(storage, txn, cat, t.oid)?;
+                        crate::statistics::remove(storage, txn, t.oid)?;
                         for i in &t.indexes {
                             storage.write(txn, CATALOG_TREE, vec![Datum::Text(names::beside(&t.name, &i.name))], WriteMode::Delete, None)?;
                             storage.drop_tree(txn, i.oid);
@@ -1140,6 +1147,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                         crate::sequence::restart_owned(storage, t);
                     }
                     delete_all(storage, txn, (cat, info), t)?;
+                    crate::statistics::truncated(storage, txn, t.oid)?;
                 }
                 for f in &firing {
                     f.statement(TriggerTiming::After, Op::Truncate, &Changed::default())?;
@@ -1538,6 +1546,7 @@ pub(crate) fn default_settings() -> BTreeMap<String, String> {
         ("integer_datetimes", "on"),
         ("search_path", "\"$user\", public"),
         ("row_security", "on"),
+        ("default_statistics_target", "100"),
         ("transaction_isolation", "read committed"),
         ("transaction_read_only", "off"),
         ("transaction_deferrable", "off"),
@@ -2776,7 +2785,7 @@ impl Session {
         }
         let part = Part { storage, cat: &cat, info: &info, params, param_types, ps: &ps, checked: false };
         match stmt {
-            Statement::Vacuum { vacuum, rels } => vacuum_stmt(&cat, &info, *vacuum, rels),
+            Statement::Vacuum { vacuum, analyze, rels, only } => vacuum_stmt(storage, txn, &cat, &info, *vacuum, *analyze, rels, only),
             Statement::Explain { options, stmt } => explain_stmt(storage, txn, &cat, &info, options, stmt, params, param_types, &ps),
             Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => part.run_statement(txn, stmt, &mut self.ri),
             Statement::Copy(st) => {
@@ -3750,10 +3759,17 @@ pub(crate) fn resolve_fkey(cat: &Catalog, t: &Table, k: usize) -> PgResult<Vec<S
 // INSERT / UPDATE / DELETE (nodeModifyTable.c)
 // ----------------------------------------------------------------------
 
-/// VACUUM and ANALYZE. There is nothing to do: old row versions live in the
-/// undo log, which cleans up after itself, and the planner uses no
-/// statistics. The names are checked as PostgreSQL does.
-fn vacuum_stmt(cat: &Catalog, info: &SessionInfo, vacuum: bool, rels: &[(String, Vec<String>, crate::ast::Loc)]) -> PgResult<ExecResult> {
+/// VACUUM and ANALYZE. Old row versions live in the undo log, which cleans
+/// up after itself: VACUUM only counts the rows. The names are checked as
+/// PostgreSQL does.
+#[allow(clippy::too_many_arguments)]
+fn vacuum_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, vacuum: bool, analyze: bool, rels: &[(String, Vec<String>, crate::ast::Loc)], only: &[String]) -> PgResult<ExecResult> {
+    let mut todo: Vec<(&Table, &[String])> = Vec::new();
+    let allowed = |oid: u32| cat.sec.owns(info.me.role, crate::acl::CLASS_DATABASE, crate::syscat::DATABASE_OID) || cat.sec.allows(crate::acl::Kind::Table, crate::acl::CLASS_REL, oid, info.me.role, crate::acl::MAINTAIN);
+    if rels.is_empty() {
+        // get_all_vacuum_rels()
+        todo.extend(cat.tables.values().filter(|t| allowed(t.oid) && !names::elsewhere(&t.name)).map(|t| (t, &[][..])));
+    }
     let mut r = ExecResult::command(if vacuum { "VACUUM" } else { "ANALYZE" });
     for (name, cols, _) in rels {
         // vacuum_is_permitted_for_relation()
@@ -3773,11 +3789,24 @@ fn vacuum_stmt(cat: &Catalog, info: &SessionInfo, vacuum: bool, rels: &[(String,
                     return pg_err!(code::DUPLICATE_COLUMN, "column \"{c}\" of relation \"{name}\" appears more than once");
                 }
             }
+            todo.push((t, cols));
+            // expand_vacuum_rel(): the tables below it, too
+            if (t.partitioned() || analyze) && !only.contains(name) {
+                todo.extend(cat.inheritors(t).into_iter().skip(1).map(|c| (c, cols.as_slice())));
+            }
         } else if cat.relation_exists(name) {
             let what = if vacuum { "vacuum" } else { "analyze" };
             r.notices.push(("WARNING", format!("skipping \"{name}\" --- cannot {what} non-tables or special system tables")));
         } else if crate::syscat::lookup(name).is_none() {
             return Err(cat.missing(name));
+        }
+    }
+    for (t, cols) in todo {
+        if vacuum {
+            crate::statistics::counted(storage, txn, t, &storage.scan(txn, t.oid)?, true)?;
+        }
+        if analyze {
+            crate::statistics::analyze(storage, txn, cat, info, t, cols)?;
         }
     }
     Ok(r)
@@ -4451,6 +4480,7 @@ pub(crate) fn build_index(storage: &Storage, txn: &Txn, by: By, t: &Table, mut i
 
 /// The entries of a new index
 fn fill_index(storage: &Storage, txn: &Txn, by: By, t: &Table, idx: &Index, rows: &[(Vec<Datum>, Row)]) -> PgResult<()> {
+    crate::statistics::counted(storage, txn, t, rows, false)?;
     let mut seen: BTreeSet<KeyVec> = BTreeSet::new();
     for (key, row) in rows {
         let Some(vals) = indexing::values(storage, txn, by, t, idx, row)? else { continue };
@@ -6544,6 +6574,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 freeze_seq_names(&mut t);
                 crate::trigger::rename_column(storage, txn, cat, old.oid, from, to)?;
                 crate::policy::rename_column(storage, txn, cat, old, from, to)?;
+                crate::statistics::rename_column(storage, txn, old.oid, from, to)?;
                 t.columns[i].name = to.clone();
                 t.rename_comment(crate::catalog::CommentTarget::Column(from.clone()), crate::catalog::CommentTarget::Column(to.clone()));
                 if let Some(p) = &mut t.partition_by {

@@ -885,8 +885,11 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
             }
             _ => {}
         },
-        Statement::Vacuum { rels, .. } => {
+        Statement::Vacuum { rels, only, .. } => {
             for (n, _, _) in rels {
+                existing(n, false)?;
+            }
+            for n in only {
                 existing(n, false)?;
             }
         }

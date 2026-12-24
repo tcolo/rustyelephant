@@ -50,6 +50,7 @@ pub mod partprune;
 pub mod parse_expr;
 pub mod parser;
 pub mod stack;
+pub mod statistics;
 pub mod storage;
 pub mod syscat;
 pub mod trigger;

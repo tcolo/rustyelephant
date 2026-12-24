@@ -121,7 +121,7 @@ pub enum Statement {
     /// CHECKPOINT
     Checkpoint,
     /// VACUUM and ANALYZE: (table, columns, location)
-    Vacuum { vacuum: bool, rels: Vec<(String, Vec<String>, Loc)> },
+    Vacuum { vacuum: bool, analyze: bool, rels: Vec<(String, Vec<String>, Loc)>, only: Vec<String> },
     /// EXPLAIN [(options)] statement
     Explain { options: Vec<ExplainOption>, stmt: Box<Statement> },
     /// DEALLOCATE [PREPARE] name|ALL, DISCARD ALL|PLANS|...: accepted (tag only)

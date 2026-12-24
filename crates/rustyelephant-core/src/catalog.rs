@@ -410,6 +410,8 @@ pub struct Catalog {
     pub functions: BTreeMap<u32, std::sync::Arc<crate::functions::Function>>,
     /// by the oid of their table or view, in the order of their names
     pub triggers: BTreeMap<u32, std::sync::Arc<Vec<crate::trigger::Trigger>>>,
+    /// by the oid of a table: what ANALYZE found
+    pub stats: BTreeMap<u32, std::sync::Arc<crate::statistics::TableStats>>,
     /// by the oid of a table: row-level security
     pub policies: BTreeMap<u32, std::sync::Arc<crate::policy::RowSecurity>>,
     /// by the oid of a table: the foreign keys (oid of the referencing table,

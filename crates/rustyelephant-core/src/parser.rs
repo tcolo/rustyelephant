@@ -709,6 +709,7 @@ impl<'a> Parser<'a> {
                 }
                 "vacuum" | "analyze" | "analyse" => {
                     let vacuum = self.is_kw("vacuum");
+                    let mut analyze = !vacuum;
                     let what = if vacuum { "VACUUM" } else { "ANALYZE" };
                     self.next();
                     if self.eat(&Token::LParen) {
@@ -724,8 +725,12 @@ impl<'a> Parser<'a> {
                             if !known.contains(&name.as_str()) {
                                 return Err(crate::analyze::errpos(PgError::new(code::SYNTAX_ERROR, format!("unrecognized {what} option \"{name}\"")), loc.get()));
                             }
+                            let mut on = true;
                             if !matches!(self.peek(), Token::Comma | Token::RParen) {
-                                self.next();
+                                on = !matches!(self.next(), Token::Word(w) | Token::Integer(w) if matches!(w.as_str(), "false" | "off" | "0"));
+                            }
+                            if matches!(name.as_str(), "analyze" | "analyse") {
+                                analyze = on;
                             }
                             if !self.eat(&Token::Comma) {
                                 break;
@@ -734,21 +739,27 @@ impl<'a> Parser<'a> {
                         self.expect(&Token::RParen)?;
                     } else if vacuum {
                         for k in ["full", "freeze", "verbose", "analyze"] {
-                            self.eat_kw(k);
+                            if self.eat_kw(k) && k == "analyze" {
+                                analyze = true;
+                            }
                         }
+                        analyze |= self.eat_kw("analyse");
                     } else {
                         self.eat_kw("verbose");
                     }
-                    let mut rels = Vec::new();
+                    let (mut rels, mut alone) = (Vec::new(), Vec::new());
                     while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
-                        let (name, _, loc) = self.relation_expr()?;
+                        let (name, only, loc) = self.relation_expr()?;
+                        if only {
+                            alone.push(name.clone());
+                        }
                         let cols = if self.peek() == &Token::LParen { self.paren_ident_list()? } else { vec![] };
                         rels.push((name, cols, loc));
                         if !self.eat(&Token::Comma) {
                             break;
                         }
                     }
-                    Ok(Statement::Vacuum { vacuum, rels })
+                    Ok(Statement::Vacuum { vacuum, analyze, rels, only: alone })
                 }
                 "checkpoint" => {
                     self.next();

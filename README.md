@@ -537,7 +537,13 @@ EXPLAIN shows the plan that runs, in PostgreSQL's words, with conditions, sort a
 - **Statements:** SELECT, INSERT, UPDATE, DELETE, EXECUTE, DECLARE CURSOR and CREATE TABLE AS; with ANALYZE only queries, since the scans of INSERT, UPDATE and DELETE are not measured yet.
 - **Differences from PostgreSQL's plans** are differences of the planner: no costs or statistics means no choice of a sequential scan for a small table, no merge joins, index-only scans or incremental sorts, and joins run in the order they are written.
 
-`ANALYZE` and `VACUUM` are accepted and check their arguments; there is nothing for them to do.
+## Statistics
+
+- **`ANALYZE`** looks at the rows of a table, or at a random sample of 300 for each unit of `default_statistics_target` if there are more, and keeps for each column what PostgreSQL's does: the fraction of nulls, the average width, the number of distinct values, the most common ones, a histogram and the correlation. With all rows in the sample the numbers are PostgreSQL's to the last digit. Tables with others below them get statistics of the whole family, too.
+- **To look at them:** `pg_stats`, `pg_statistic`, and `reltuples` and `relpages` in `pg_class`. There are no heap files here: `relpages` is the number of pages that the rows would fill in PostgreSQL.
+- **`VACUUM`** only counts the rows, as `CREATE INDEX` does, since old row versions clean up after themselves.
+- **The planner does not use any of this yet.** That is the next step.
+- **Not yet:** statistics of expression indexes and of the elements of arrays, `CREATE STATISTICS`, `ALTER COLUMN ... SET STATISTICS`, autovacuum. The columns of type `anyarray` have the type `text`.
 
 CREATE INDEX holds a per-table DDL lock, like PostgreSQL's ShareLock. New writers to the table wait, writers already running are waited for, and the build then reads a fresh snapshot, so it can't miss rows. As a safety net, a writer whose commit overlaps an index change of the same table fails with 40001 (single statements retry automatically).
 
@@ -757,7 +763,7 @@ The server's allocator does the counting (`memory.rs`, over [mimalloc](https://g
 ## Known gaps (next milestones)
 
 - **Storage:** see the OrioleDB gaps above. Data files use rustyelephant's own format, not PostgreSQL's heap.
-- **Planner:** no cost model; plans are chosen by rule. There are no merge joins, statistics, index-only scans, or ORDER BY through an index. EXPLAIN shows no cost estimates, and EXPLAIN ANALYZE does not run INSERT, UPDATE or DELETE.
+- **Planner:** no cost model; plans are chosen by rule. There are no merge joins, index-only scans, or ORDER BY through an index. EXPLAIN shows no cost estimates, and EXPLAIN ANALYZE does not run INSERT, UPDATE or DELETE.
 - **Indexes:** btree only. Not yet: INCLUDE, concurrent builds, REINDEX.
 - **Isolation:** SERIALIZABLE behaves like REPEATABLE READ (no SSI).
 - **Not implemented yet:**

@@ -387,6 +387,8 @@ static RELS: &[RelDef] = &[
     rel!(PC, "pg_depend", 2608, 'r', "classid oid, objid oid, objsubid integer, refclassid oid, refobjid oid, refobjsubid integer, deptype \"char\""),
     rel!(PC, "pg_foreign_table", 3118, 'r', "ftrelid oid, ftserver oid, ftoptions text[]"),
     rel!(PC, "pg_event_trigger", 3466, 'r', "oid oid, evtname name, evtevent name, evtowner oid, evtfoid oid, evtenabled \"char\", evttags text[]"),
+    rel!(PC, "pg_statistic", 2619, 'r', "starelid oid, staattnum smallint, stainherit boolean, stanullfrac real, stawidth integer, stadistinct real, stakind1 smallint, stakind2 smallint, stakind3 smallint, stakind4 smallint, stakind5 smallint, staop1 oid, staop2 oid, staop3 oid, staop4 oid, staop5 oid, stacoll1 oid, stacoll2 oid, stacoll3 oid, stacoll4 oid, stacoll5 oid, stanumbers1 real[], stanumbers2 real[], stanumbers3 real[], stanumbers4 real[], stanumbers5 real[], stavalues1 text, stavalues2 text, stavalues3 text, stavalues4 text, stavalues5 text"),
+    rel!(PC, "pg_stats", 12053, 'v', "schemaname name, tablename name, tableid oid, attname name, attnum smallint, inherited boolean, null_frac real, avg_width integer, n_distinct real, most_common_vals text, most_common_freqs real[], histogram_bounds text, correlation real, most_common_elems text, most_common_elem_freqs real[], elem_count_histogram real[], range_length_histogram text, range_empty_frac real, range_bounds_histogram text"),
     rel!(PC, "pg_policies", 12018, 'v', "schemaname name, tablename name, policyname name, permissive text, roles name[], cmd text, qual text, with_check text"),
     rel!(PC, "pg_tables", 12033, 'v', "schemaname name, tablename name, tableowner name, tablespace name, hasindexes boolean, hasrules boolean, hastriggers boolean, rowsecurity boolean"),
     rel!(PC, "pg_indexes", 12043, 'v', "schemaname name, tablename name, indexname name, tablespace name, indexdef text"),
@@ -1108,6 +1110,14 @@ fn strip_outer_parens(s: &str) -> &str {
 // Relation contents
 // ----------------------------------------------------------------------
 
+/// The columns with statistics
+fn all_stats(cat: &Catalog) -> impl Iterator<Item = (&Table, usize, &crate::statistics::ColumnStats)> {
+    cat.stats.iter().filter_map(|(oid, s)| Some((cat.table_by_oid(*oid)?, s))).flat_map(|(t, s)| {
+        let there = move |c: &crate::statistics::ColumnStats| t.column_index(&c.name).filter(|&i| t.columns[i].ty.oid() == c.typ);
+        s.columns().iter().filter_map(move |c| Some((t, there(c)?, c)))
+    })
+}
+
 /// Rows of one catalog relation, as of the statement's snapshot.
 pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
     if let Some(r) = crate::aclcat::rows(def, cat, sess) {
@@ -1138,7 +1148,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("relispartition", b(tb.bound.is_some())),
                     ("relhassubclass", b(cat.children.contains_key(&tb.oid))),
                     ("relpartbound", if tb.bound.is_some() { t(format!("{{PARTITIONBOUND :relid {}}}", tb.oid)) } else { Datum::Null }),
-                    ("reltuples", Datum::Float4(-1.0)),
+                    ("reltuples", Datum::Float4(cat.stats.get(&tb.oid).map_or(-1.0, |s| s.tuples))),
+                    ("relpages", i4(cat.stats.get(&tb.oid).map_or(0, |s| s.pages) as i64)),
                     ("relhasindex", b(!idx.is_empty())),
                     ("relhastriggers", b(has_triggers(cat, tb.oid, Some(tb)))),
                     ("relpersistence", persistence(&tb.name)),
@@ -2543,6 +2554,56 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 ("laninline", o(13670)),
                 ("lanvalidator", o(13671)),
             ]);
+        }
+        (PC, "pg_statistic") => {
+            let reals = |v: &[f32]| if v.is_empty() { Datum::Null } else { ArrayVal::new(v.iter().map(|f| Datum::Float4(*f)).collect(), &DataType::Float4) };
+            for (tb, i, s) in all_stats(cat) {
+                let ty = &tb.columns[i].ty;
+                let coll = crate::pgcat::type_row(crate::pgtype::base_type(ty).oid()).map_or(0, |r| r.collation);
+                const NAMES: [[&str; 5]; 5] = [
+                    ["stakind1", "staop1", "stacoll1", "stanumbers1", "stavalues1"],
+                    ["stakind2", "staop2", "stacoll2", "stanumbers2", "stavalues2"],
+                    ["stakind3", "staop3", "stacoll3", "stanumbers3", "stavalues3"],
+                    ["stakind4", "staop4", "stacoll4", "stanumbers4", "stavalues4"],
+                    ["stakind5", "staop5", "stacoll5", "stanumbers5", "stavalues5"],
+                ];
+                let mut r = vec![("starelid", o(tb.oid)), ("staattnum", i2(i as i64 + 1)), ("stainherit", b(s.inherited)), ("stanullfrac", Datum::Float4(s.null_frac)), ("stawidth", i4(s.width as i64)), ("stadistinct", Datum::Float4(s.distinct))];
+                for (k, n) in NAMES.iter().enumerate() {
+                    let slot = s.slots.get(k);
+                    r.push((n[0], i2(slot.map_or(0, |x| x.kind) as i64)));
+                    r.push((n[1], o(slot.map_or(0, |x| x.op))));
+                    r.push((n[2], o(slot.map_or(0, |_| coll))));
+                    r.push((n[3], slot.map_or(Datum::Null, |x| reals(&x.numbers))));
+                    r.push((n[4], slot.filter(|x| !x.values.is_empty()).map_or(Datum::Null, |x| crate::statistics::array(&x.values, ty).to_text().map_or(Datum::Null, t))));
+                }
+                push(r);
+            }
+        }
+        (PC, "pg_stats") => {
+            use crate::statistics::{KIND_HISTOGRAM, KIND_MCV};
+            for (tb, i, s) in all_stats(cat) {
+                let c = &tb.columns[i];
+                // (security_barrier)
+                if !crate::aclcat::may_see(cat, sess, tb.oid, std::slice::from_ref(&c.name)) || crate::policy::active(cat, sess, tb) {
+                    continue;
+                }
+                let values = |k: i16| s.slot(k).and_then(|x| crate::statistics::array(&x.values, &c.ty).to_text()).map_or(Datum::Null, t);
+                push(vec![
+                    ("schemaname", t(names::schema_of(&tb.name))),
+                    ("tablename", t(names::bare(&tb.name))),
+                    ("tableid", o(tb.oid)),
+                    ("attname", t(&c.name)),
+                    ("attnum", i2(i as i64 + 1)),
+                    ("inherited", b(s.inherited)),
+                    ("null_frac", Datum::Float4(s.null_frac)),
+                    ("avg_width", i4(s.width as i64)),
+                    ("n_distinct", Datum::Float4(s.distinct)),
+                    ("most_common_vals", values(KIND_MCV)),
+                    ("most_common_freqs", s.slot(KIND_MCV).map_or(Datum::Null, |x| ArrayVal::new(x.numbers.iter().map(|f| Datum::Float4(*f)).collect(), &DataType::Float4))),
+                    ("histogram_bounds", values(KIND_HISTOGRAM)),
+                    ("correlation", s.correlation().map_or(Datum::Null, Datum::Float4)),
+                ]);
+            }
         }
         (PC, "pg_policy") => {
             for p in crate::policy::all(cat) {
