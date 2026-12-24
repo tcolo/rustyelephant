@@ -216,6 +216,10 @@ fn in_other_plans() {
         "SELECT v.n, (SELECT count(*) FROM t WHERE b = v.n) FROM generate_series(1, 5) v(n)",
         "SELECT g, count(*) FROM t WHERE b = ANY (ARRAY[1, 2]) GROUP BY g ORDER BY g",
         "SELECT count(*) FROM t WHERE false",
+        // grouping sets
+        "SELECT g, k, GROUPING(g, k), count(*), sum(f), avg(b), min(h) FROM t WHERE b > 0 GROUP BY CUBE (g, k)",
+        "SELECT a, count(*) FROM t GROUP BY ROLLUP (a) HAVING count(*) > 10",
+        "SELECT count(*), sum(b) FROM t WHERE b > 1000000000000 GROUP BY GROUPING SETS ((), (), (a))",
         // LATERAL: a scan that is run for each row of the item before it
         "SELECT v.n, q.* FROM generate_series(1, 4) v(n), LATERAL (SELECT count(*), sum(f) FROM t WHERE b = v.n AND c > v.n * 2) q",
         "SELECT v.n, q.g FROM generate_series(1, 4) v(n) LEFT JOIN LATERAL (SELECT g, b::bigint + v.n AS s FROM t WHERE b % 7 = v.n ORDER BY g, b LIMIT 2) q ON true",

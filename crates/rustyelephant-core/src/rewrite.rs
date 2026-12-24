@@ -557,7 +557,8 @@ fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
         }
         Plan::Filter { input, qual } => Plan::Filter { input: b(input), qual: e(qual) },
         Plan::OneTimeFilter { input, qual } => Plan::OneTimeFilter { input: b(input), qual: e(qual) },
-        Plan::Agg { input, group_keys, aggs } => Plan::Agg {
+        Plan::Agg { input, group_keys, sets, aggs } => Plan::Agg {
+            sets: sets.clone(),
             input: b(input),
             group_keys: es(group_keys),
             aggs: aggs.iter().map(|a| AggSpec { args: es(&a.args), filter: a.filter.as_ref().map(e), order: keys(&a.order), ..a.clone() }).collect(),

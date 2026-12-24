@@ -47,6 +47,8 @@ struct RangeEntry {
     oid_col: Option<usize>,
     /// the left side of a RIGHT or FULL join, for the right one
     bad_join: bool,
+    /// a join's alias: how far before each column the one is that it is
+    back: Vec<usize>,
 }
 
 /// The row locks a query level is asked for from above, for all its tables
@@ -105,7 +107,9 @@ pub const MERGE: &str = "\0merge";
 
 #[derive(Debug, Clone)]
 struct AggCtx {
+    /// (with grouping sets, something that equals no expression comes last)
     group_exprs: Vec<BExpr>,
+    sets: Vec<Vec<usize>>,
     aggs: Vec<AggSpec>,
 }
 
@@ -199,6 +203,9 @@ pub struct Binder<'a> {
     as_role: Option<u32>,
     /// how many query levels the views being expanded are below
     below: usize,
+    /// the tables whose primary key makes columns that are not in GROUP BY
+    /// known (not those of views in the query)
+    pub keyed: std::collections::BTreeSet<u32>,
     /// the user's functions called
     pub called: std::collections::BTreeSet<u32>,
     /// the address of the call that may return a set, or that CALL runs
@@ -261,7 +268,7 @@ type InlineArgs = (Vec<Typed>, usize, Option<std::sync::Arc<crate::functions::Fn
 
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, session: &'a SessionInfo, param_hints: &[Option<DataType>]) -> Self {
-        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), inlining: Vec::new(), inlined: None, no_vars: false, needs: Vec::new(), recording: !catalog.sec.allows_all(session.me.role), as_role: None, below: 0, called: Default::default(), set_at: None, srfs: (0, None), filters: Vec::new(), no_inline: false, call_at: None, case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), modifying_with: false, keep_virtual: false, view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None, locking: Vec::new(), pushed_lock: None, marks_up: Vec::new(), lock_node: false }
+        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), inlining: Vec::new(), inlined: None, no_vars: false, needs: Vec::new(), recording: !catalog.sec.allows_all(session.me.role), as_role: None, below: 0, called: Default::default(), keyed: Default::default(), set_at: None, srfs: (0, None), filters: Vec::new(), no_inline: false, call_at: None, case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), modifying_with: false, keep_virtual: false, view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None, locking: Vec::new(), pushed_lock: None, marks_up: Vec::new(), lock_node: false }
     }
 
     /// For the expressions and queries of the catalog
@@ -437,6 +444,9 @@ impl<'a> Binder<'a> {
         }
         let s = &self.scopes[self.scopes.len() - 1 - level];
         let Some(e) = s.entries.iter().rev().find(|e| index >= e.offset && index < e.offset + e.cols.len()) else { return };
+        if let Some(b) = e.back.get(index - e.offset) {
+            return self.mark(level, index - b);
+        }
         let (Some(k), Some(n)) = (e.perm, e.cols[index - e.offset].attnum) else { return };
         self.mark_column(k, n as usize - 1);
     }
@@ -501,7 +511,7 @@ impl<'a> Binder<'a> {
             offset: 0,
             scalar: false,
             nullable: false,
-            marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false,
+            marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![],
         });
         s.width = v.columns.len();
         self.scopes.push(s);
@@ -562,7 +572,7 @@ impl<'a> Binder<'a> {
                 // the source's columns come first in a *
                 s.entries.rotate_left(1);
                 let col = ScopeCol { name: "merge_action".into(), ty: DataType::Text, hidden: true, attnum: None };
-                s.entries.push(RangeEntry { alias: MERGE.into(), table_oid: None, cols: vec![col], offset, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false });
+                s.entries.push(RangeEntry { alias: MERGE.into(), table_oid: None, cols: vec![col], offset, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![] });
                 offset += 1;
             }
             // addNSItemForReturning(): only for qualified names
@@ -917,19 +927,34 @@ impl<'a> Binder<'a> {
         }) || self.scope().force_agg
             || !s.group_by.is_empty()
             || s.having.is_some()
-            || s.targets.iter().any(|t| matches!(t, SelectItem::Expr { expr, .. } if contains_agg(expr)))
-            || order_by.iter().any(|o| contains_agg(&o.expr));
+            || s.targets.iter().any(|t| matches!(t, SelectItem::Expr { expr, .. } if self.has_own_agg(expr)))
+            || order_by.iter().any(|o| self.has_own_agg(&o.expr));
 
         if has_agg {
             self.scope().mode = Mode::NoAgg("GROUP BY");
-            let mut keys = Vec::new();
-            for g in &s.group_by {
-                let ge = self.resolve_group_item(g, &s.targets)?;
-                let (b, t) = self.bind_expr(&ge)?;
-                check_sortable(&t, false, ge.location())?;
-                keys.push(b);
+            let mut keys: Vec<BExpr> = Vec::new();
+            let (items, grouping) = crate::grouping::flatten(&s.group_by)?;
+            let mut sets = Vec::new();
+            for g in &items {
+                sets.push(g.map(&mut |g: &Expr| {
+                    let ge = self.resolve_group_item(g, &s.targets)?;
+                    let (b, t) = self.bind_expr(&ge)?;
+                    check_sortable(&t, false, ge.location())?;
+                    Ok(keys.iter().position(|k| *k == b).unwrap_or_else(|| {
+                        keys.push(b);
+                        keys.len() - 1
+                    }))
+                })?);
             }
-            self.scope().agg = Some(AggCtx { group_exprs: keys, aggs: vec![] });
+            let mut sets = if grouping { crate::grouping::expand(&sets, s.group_distinct)? } else { vec![] };
+            // one grouping set is an ordinary GROUP BY
+            if sets.len() == 1 {
+                sets.clear();
+            }
+            if !sets.is_empty() {
+                keys.push(BExpr::SubValue(usize::MAX));
+            }
+            self.scope().agg = Some(AggCtx { group_exprs: keys, sets, aggs: vec![] });
             self.scope().mode = Mode::PostAgg;
         } else {
             self.scope().mode = Mode::Plain;
@@ -1073,6 +1098,7 @@ impl<'a> Binder<'a> {
 
         // Assemble the plan
         let group_count = self.scope().agg.as_ref().map(|a| a.group_exprs.len()).unwrap_or(0);
+        let grouping_sets = self.scope().agg.as_ref().is_some_and(|a| !a.sets.is_empty());
         if has_agg {
             let mut agg = self.scope().agg.take().unwrap();
             // sets to group by are made below: their values come after the
@@ -1085,14 +1111,14 @@ impl<'a> Binder<'a> {
                 }
                 plan = project_sets(plan, below);
             }
-            plan = Plan::Agg { input: Box::new(plan), group_keys: agg.group_exprs, aggs: agg.aggs };
+            plan = Plan::Agg { input: Box::new(plan), group_keys: agg.group_exprs, sets: agg.sets, aggs: agg.aggs };
             if let Some(h) = having {
                 plan = Plan::Filter { input: Box::new(plan), qual: h };
             }
         }
         let funcs = std::mem::take(&mut self.scope().win_funcs);
         if !funcs.is_empty() {
-            let sort_refs: Vec<BExpr> = order_idx.iter().map(|&i| exprs[i].clone()).chain((0..group_count).map(BExpr::Column)).collect();
+            let sort_refs: Vec<BExpr> = order_idx.iter().map(|&i| exprs[i].clone()).chain((0..group_count - grouping_sets as usize).map(BExpr::Column)).collect();
             plan = window_agg_plan(plan, windows, funcs, sort_refs);
         }
         let mut junk = exprs.len() > ntargets && !up;
@@ -1184,9 +1210,10 @@ impl<'a> Binder<'a> {
                     }
                 }
                 FromItem::Function { name, alias, .. } => out.push((alias.clone().unwrap_or_else(|| names::of_call(name).1.to_string()), Some("a function"))),
-                FromItem::Join { left, right, .. } => {
+                FromItem::Join { left, right, alias, using_alias, .. } => {
                     walk(b, left, out);
                     walk(b, right, out);
+                    out.extend(using_alias.iter().chain(alias.iter().map(|a| &a.0)).map(|u| (u.clone(), Some("a join"))));
                 }
             }
         }
@@ -1241,11 +1268,11 @@ impl<'a> Binder<'a> {
     /// GROUP BY items: ordinal, output alias, or input expression
     /// (findTargetlistEntrySQL92: input columns take precedence over aliases).
     fn resolve_group_item(&mut self, g: &Expr, targets: &[SelectItem]) -> PgResult<Expr> {
-        if let Expr::Literal(Literal::Integer(n), _) = g {
+        if let Expr::Literal(Literal::Integer(n), at) = g {
             let n: usize = n.parse().unwrap_or(0);
             return match targets.get(n.wrapping_sub(1)) {
                 Some(SelectItem::Expr { expr, .. }) => Ok(expr.clone()),
-                _ => pg_err!(code::INVALID_COLUMN_REFERENCE, "GROUP BY position {n} is not in select list"),
+                _ => Err(errpos(PgError::new(code::INVALID_COLUMN_REFERENCE, format!("GROUP BY position {n} is not in select list")), at.get())),
             };
         }
         if let Expr::ColumnRef(parts, _) = g
@@ -1473,7 +1500,7 @@ impl<'a> Binder<'a> {
                     .iter()
                     .map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: None })
                     .collect(),
-                offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false,
+                offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![],
             });
             scope.width = columns.len();
             scope.mode = Mode::NoAgg("ORDER BY");
@@ -1552,6 +1579,9 @@ impl<'a> Binder<'a> {
                         }
                         if let (Some(k), Some(n)) = (ent.perm, c.attnum) {
                             self.mark_column(k, n as usize - 1);
+                        }
+                        if !ent.back.is_empty() {
+                            self.mark(0, ent.offset + ci);
                         }
                         if self.scope().mode != Mode::PostAgg {
                             // by position: names may repeat (?column?, joined tables)
@@ -1735,7 +1765,7 @@ impl<'a> Binder<'a> {
                 }
                 let scols: Vec<ScopeCol> = cols.iter().map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: None }).collect();
                 let width = scols.len();
-                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols: scols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false };
+                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols: scols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![] };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 let mut plan = plan;
                 if let Plan::WorkTableScan { rel, .. } | Plan::SubqueryScan { rel, .. } = &mut plan {
@@ -1750,7 +1780,7 @@ impl<'a> Binder<'a> {
                 let t = self.session.transitions.iter().find(|t| t.name == *name).expect("found").clone();
                 let cols: Vec<ScopeCol> = t.columns.iter().map(|(n, ty)| ScopeCol { name: n.clone(), ty: ty.clone(), hidden: false, attnum: None }).collect();
                 let width = cols.len();
-                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false };
+                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![] };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 Ok((Plan::Values { rows: (*t.rows).clone(), rel: ent.rel(name) }, vec![ent], width))
             }
@@ -1770,7 +1800,7 @@ impl<'a> Binder<'a> {
                             .enumerate()
                             .map(|(i, (n, ty))| ScopeCol { name: n.clone(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) })
                             .collect(),
-                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false,
+                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![],
                     };
                     apply_col_aliases(&mut ent, col_aliases)?;
                     ent.perm = self.need(def.oid, def.name, if def.kind == 'v' { crate::acl::Kind::View } else { crate::acl::Kind::Table }, cols.iter().map(|c| c.0.clone()).collect(), false);
@@ -1834,7 +1864,7 @@ impl<'a> Binder<'a> {
                         alias: alias.clone().unwrap_or_else(|| names::bare(name).to_string()),
                         table_oid: Some(v.oid),
                         cols: v.columns.iter().enumerate().map(|(i, (cn, ty))| ScopeCol { name: cn.clone(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) }).collect(),
-                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false,
+                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![],
                     };
                     apply_col_aliases(&mut ent, col_aliases)?;
                     let width = n + marks.iter().map(|m| m.key.len()).sum::<usize>();
@@ -1852,7 +1882,7 @@ impl<'a> Binder<'a> {
                         alias: alias.clone().unwrap_or_else(|| names::bare(name).to_string()),
                         table_oid: Some(s.oid),
                         cols: cols.iter().enumerate().map(|(i, (n, ty))| ScopeCol { name: n.to_string(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) }).collect(),
-                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false,
+                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![],
                     };
                     apply_col_aliases(&mut ent, col_aliases)?;
                     ent.perm = self.need(s.oid, name, crate::acl::Kind::Sequence, cols.iter().map(|c| c.0.to_string()).collect(), false);
@@ -1978,7 +2008,7 @@ impl<'a> Binder<'a> {
                     cols.push(ScopeCol { name: "ordinality".into(), ty: DataType::Int8, hidden: false, attnum: None });
                 }
                 let width = cols.len();
-                let mut ent = RangeEntry { alias: alias_name, table_oid: None, cols, offset: 0, scalar, nullable: false, marks: vec![], row_type: if *ordinality { 0 } else { composite }, perm: None, oid_col: None, bad_join: false };
+                let mut ent = RangeEntry { alias: alias_name, table_oid: None, cols, offset: 0, scalar, nullable: false, marks: vec![], row_type: if *ordinality { 0 } else { composite }, perm: None, oid_col: None, bad_join: false, back: vec![] };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 let shown = match bargs.as_slice() {
                     [BExpr::UserFn { call, .. }] => names::bare(&call.func.name).to_string(),
@@ -1999,12 +2029,41 @@ impl<'a> Binder<'a> {
                     .map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: None })
                     .collect::<Vec<_>>();
                 let width = cols.len() + marks.iter().map(|m| m.key.len()).sum::<usize>();
-                let mut ent = RangeEntry { alias: alias.clone(), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks, row_type: 0, perm: None, oid_col: None, bad_join: false };
+                let mut ent = RangeEntry { alias: alias.clone(), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks, row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![] };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 self.lock_node |= locks_itself;
                 Ok((Plan::SubqueryScan { query: Box::new(q), rel: ent.rel("") }, vec![ent], width))
             }
-            FromItem::Join { kind, left, right, on, using, natural } => {
+            FromItem::Join { alias: Some((name, col_aliases)), .. } => {
+                let mut inner = item.clone();
+                if let FromItem::Join { alias, .. } = &mut inner {
+                    *alias = None;
+                }
+                let (plan, mut ents, width) = self.bind_from_item(&inner)?;
+                // the join's columns once more, as those of the alias, which
+                // hides everything in it
+                let mut exprs: Vec<BExpr> = (0..width).map(BExpr::Column).collect();
+                let mut ent = RangeEntry { alias: name.clone(), table_oid: None, cols: vec![], offset: width, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![] };
+                for e in &mut ents {
+                    for (i, c) in e.cols.iter_mut().enumerate().filter(|(_, c)| !c.hidden) {
+                        ent.back.push(exprs.len() - (e.offset + i));
+                        exprs.push(BExpr::Column(e.offset + i));
+                        ent.cols.push(ScopeCol { attnum: None, ..c.clone() });
+                        c.hidden = true;
+                    }
+                    if !e.alias.starts_with('\0') {
+                        e.alias.insert(0, '\0');
+                    }
+                }
+                if col_aliases.len() > ent.cols.len() {
+                    return pg_err!(code::INVALID_COLUMN_REFERENCE, "join expression \"{name}\" has {} columns available but {} columns specified", ent.cols.len(), col_aliases.len());
+                }
+                apply_col_aliases(&mut ent, col_aliases)?;
+                ents.insert(0, ent);
+                let width = exprs.len();
+                Ok((Plan::Project { input: Box::new(plan), exprs }, ents, width))
+            }
+            FromItem::Join { kind, left, right, on, using, natural, using_alias, .. } => {
                 let (lp, mut lents, lw) = self.bind_from_item(left)?;
                 // the right side sees what the join itself does, and its left
                 // side (p_lateral_ok)
@@ -2121,9 +2180,17 @@ impl<'a> Binder<'a> {
                     exprs.push(e);
                     cols.push(ScopeCol { name, ty, hidden: false, attnum: None });
                 }
-                let mut ents = vec![RangeEntry { alias: String::new(), table_oid: None, cols, offset: lw + rw, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false }];
+                let mut ents = vec![RangeEntry { alias: String::new(), table_oid: None, cols, offset: lw + rw, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![] }];
                 ents.extend(lents);
                 ents.extend(rents);
+                // the alias of USING has the merged columns, for those who
+                // ask by its name
+                if let Some(u) = using_alias {
+                    let mut e = RangeEntry { alias: u.clone(), ..ents[0].clone() };
+                    e.cols.iter_mut().for_each(|c| c.hidden = true);
+                    check_duplicate_aliases(self.catalog, std::slice::from_ref(&e), &ents)?;
+                    ents.push(e);
+                }
                 Ok((Plan::Project { input: Box::new(plan), exprs }, ents, lw + rw + n))
             }
         }
@@ -2150,6 +2217,54 @@ impl<'a> Binder<'a> {
         relation_of(self.catalog, e.table_oid?)
     }
 
+    /// check_functional_grouping(): a column of a table whose primary key is
+    /// in GROUP BY (in all the grouping sets) has one value in each group.
+    /// Where it is in the grouped row
+    fn dependent(&mut self, level: usize, idx: usize, ty: &DataType) -> PgResult<Option<usize>> {
+        let at = self.scopes.len() - 1 - level;
+        let scope = &self.scopes[at];
+        let base = base_column(scope, idx);
+        let Some(e) = scope.entries.iter().find(|e| base >= e.offset && base < e.offset + e.cols.len()) else { return Ok(None) };
+        let Some(t) = e.table_oid.and_then(|o| self.catalog.table_by_oid(o)) else { return Ok(None) };
+        let (Some(pk), Some(agg)) = (t.pk_columns(), &scope.agg) else { return Ok(None) };
+        let grouped = |c: &usize| {
+            let Some(i) = e.cols.iter().position(|x| x.attnum == Some(*c as i16 + 1)) else { return false };
+            let key = |k: usize| matches!(agg.group_exprs[k], BExpr::Column(x) if base_column(scope, x) == e.offset + i);
+            (0..agg.group_exprs.len()).any(|k| key(k) && agg.sets.iter().all(|s| s.contains(&k)))
+        };
+        if !pk.iter().all(grouped) {
+            return Ok(None);
+        }
+        const ANY_VALUE: u32 = 6291;
+        let Some(def) = crate::node_agg::agg_def(ANY_VALUE, std::slice::from_ref(ty))? else { return Ok(None) };
+        let spec = AggSpec { def, args: vec![BExpr::Column(idx)], distinct: false, filter: None, order: vec![], arg_type: ty.clone(), result_type: ty.clone() };
+        let table = t.oid;
+        if self.view_depth == 0 {
+            self.keyed.insert(table);
+        }
+        self.mark(level, idx);
+        let agg = self.scopes[at].agg.as_mut().expect("aggregated scope");
+        let i = agg.aggs.iter().position(|a| *a == spec).unwrap_or_else(|| {
+            agg.aggs.push(spec);
+            agg.aggs.len() - 1
+        });
+        Ok(Some(agg.group_exprs.len() + i))
+    }
+
+    /// Does it have an aggregate (or GROUPING()) of this query level, not
+    /// only those of a query around it?
+    fn has_own_agg(&mut self, e: &Expr) -> bool {
+        let mut calls = Vec::new();
+        walk_expr(e, &mut |x| {
+            if let Expr::Func { name, args, order_by, filter, .. } = x
+                && is_aggregate(name)
+            {
+                calls.push(args.iter().chain(order_by.iter().map(|o| &o.expr)).chain(filter.as_deref()).cloned().collect::<Vec<Expr>>());
+            }
+        });
+        calls.iter().any(|args| crate::parse_expr::ParseState::aggregate_level(self, &args.iter().collect::<Vec<_>>()) == 0)
+    }
+
     fn resolve_column(&mut self, parts: &[String]) -> PgResult<Typed> {
         let mut schema = None;
         let (qual, name) = match parts {
@@ -2170,6 +2285,9 @@ impl<'a> Binder<'a> {
                     let Some(ent) = scope.entries.iter().find(|e| self.is_entry(e, schema, q)) else { continue };
                     if scope.entries.iter().filter(|e| self.is_entry(e, schema, q)).count() > 1 {
                         return pg_err!("42P09", "table reference \"{q}\" is ambiguous");
+                    }
+                    if ent.cols.iter().filter(|c| c.name == name).count() > 1 {
+                        return pg_err!(code::AMBIGUOUS_COLUMN, "column reference \"{name}\" is ambiguous");
                     }
                     match ent.cols.iter().position(|c| c.name == name) {
                         Some(i) => Some((ent.offset + i, ent.cols[i].ty.clone())),
@@ -2202,11 +2320,10 @@ impl<'a> Binder<'a> {
                 }
                 if level == 0 {
                     if scope.mode == Mode::PostAgg {
-                        let alias = scope.entries.iter().find(|e| idx >= e.offset && idx < e.offset + e.cols.len()).map(|e| e.alias.clone());
-                        let colname = match alias {
-                            Some(a) if !a.is_empty() && !a.starts_with('*') => format!("{a}.{name}"),
-                            _ => name.to_string(),
-                        };
+                        let colname = grouped_name(scope, idx, name);
+                        if let Some(k) = self.dependent(0, idx, &ty)? {
+                            return Ok((BExpr::Column(k), ty));
+                        }
                         return Err(PgError::new(
                             code::GROUPING_ERROR,
                             format!("column \"{colname}\" must appear in the GROUP BY clause or be used in an aggregate function"),
@@ -2223,11 +2340,10 @@ impl<'a> Binder<'a> {
                         self.mark(level, idx);
                         return Ok((BExpr::OuterColumn { levels_up: level, index: k }, ty));
                     }
-                    let alias = scope.entries.iter().find(|e| idx >= e.offset && idx < e.offset + e.cols.len()).map(|e| e.alias.clone());
-                    let colname = match alias {
-                        Some(a) if !a.is_empty() && !a.starts_with('*') => format!("{a}.{name}"),
-                        _ => name.to_string(),
-                    };
+                    let colname = grouped_name(scope, idx, name);
+                    if let Some(index) = self.dependent(level, idx, &ty)? {
+                        return Ok((BExpr::OuterColumn { levels_up: level, index }, ty));
+                    }
                     return pg_err!(code::GROUPING_ERROR, "subquery uses ungrouped column \"{colname}\" from outer query");
                 }
                 self.mark(level, idx);
@@ -2266,8 +2382,9 @@ impl<'a> Binder<'a> {
         // searchRangeTableForRel(): by the relation meant, or by alias
         let oid = self.catalog.tables.get(rel).map(|t| t.oid).or_else(|| self.catalog.views.get(rel).map(|v| v.oid));
         let hit = self.scopes.iter().rev().find_map(|s| {
-            let of = |v: &'_ [RangeEntry]| v.iter().find(|e| (oid.is_some() && e.table_oid == oid) || e.alias == rel).map(|e| e.alias.clone());
-            of(&s.entries).map(|a| (a, true)).or_else(|| of(&s.siblings).or_else(|| of(&s.unseen)).map(|a| (a, false)))
+            // (those that a join's alias hides are there, but not visible)
+            let of = |v: &'_ [RangeEntry]| v.iter().find(|e| (oid.is_some() && e.table_oid == oid) || e.alias.trim_start_matches('\0') == rel).map(|e| e.alias.clone());
+            of(&s.entries).map(|a| if a.starts_with('\0') { (a.trim_start_matches('\0').to_string(), false) } else { (a, true) }).or_else(|| of(&s.siblings).or_else(|| of(&s.unseen)).map(|a| (a, false)))
         });
         // rte_visible_if_lateral()
         let lateral = self.scopes.iter().any(|s| s.siblings.iter().any(|e| e.alias == rel));
@@ -2505,6 +2622,9 @@ impl<'a> Binder<'a> {
                 };
                 let grouped = self.scopes[depth - 1 - level].mode == Mode::PostAgg;
                 self.mark_whole(&ent);
+                if !ent.back.is_empty() {
+                    (0..ent.cols.len()).for_each(|i| self.mark(level, ent.offset + i));
+                }
                 let (mut args, mut names) = (Vec::new(), Vec::new());
                 for (i, c) in ent.cols.iter().enumerate() {
                     args.push(if grouped {
@@ -3325,6 +3445,22 @@ fn srf_of(src: &str) -> Option<crate::syscat::Srf> {
     })
 }
 
+/// The column that one of a join's alias is
+fn base_column(scope: &Scope, mut idx: usize) -> usize {
+    while let Some(b) = scope.entries.iter().find(|e| idx >= e.offset && idx < e.offset + e.cols.len()).and_then(|e| e.back.get(idx - e.offset)) {
+        idx -= b;
+    }
+    idx
+}
+
+/// The name of a column in the errors about GROUP BY
+fn grouped_name(scope: &Scope, idx: usize, name: &str) -> String {
+    let at = base_column(scope, idx);
+    let Some(e) = scope.entries.iter().find(|e| at >= e.offset && at < e.offset + e.cols.len()) else { return name.to_string() };
+    let (alias, col) = (e.alias.trim_start_matches('\0'), &e.cols[at - e.offset].name);
+    if alias.is_empty() || alias.starts_with('*') { col.clone() } else { format!("{alias}.{col}") }
+}
+
 /// Is it computed as a whole, where its input is?
 fn is_leaf(e: &BExpr) -> bool {
     matches!(e, BExpr::Column(_) | BExpr::WindowRef(_) | BExpr::TableOid | BExpr::SubLink { .. })
@@ -3473,7 +3609,7 @@ fn table_entry(t: &Table, alias: Option<&str>, offset: usize) -> RangeEntry {
             .enumerate()
             .map(|(i, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: Some(i as i16 + 1) })
             .collect(),
-        offset, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false,
+        offset, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![],
     }
 }
 
@@ -3552,7 +3688,7 @@ fn check_duplicate_aliases(cat: &Catalog, a: &[RangeEntry], b: &[RangeEntry]) ->
     // two tables of one name are fine if neither has an alias
     let own = |e: &RangeEntry| e.table_oid.and_then(|o| relation_of(cat, o)).is_some_and(|k| names::bare(&k) == e.alias);
     for x in a {
-        if !x.alias.is_empty() && b.iter().any(|y| y.alias == x.alias && !(x.table_oid != y.table_oid && own(x) && own(y))) {
+        if !x.alias.is_empty() && !x.alias.starts_with('\0') && b.iter().any(|y| y.alias == x.alias && !(x.table_oid != y.table_oid && own(x) && own(y))) {
             return pg_err!("42712", "table name \"{}\" specified more than once", x.alias);
         }
     }
@@ -3824,6 +3960,10 @@ pub fn select_common_type(types: &[DataType], context: &str) -> PgResult<DataTyp
 /// Is the name an aggregate (FUNCDETAIL_AGGREGATE)? Ordered-set and
 /// hypothetical-set aggregates need WITHIN GROUP, which is not parsed.
 pub fn is_aggregate(name: &str) -> bool {
+    // (GROUPING() belongs where aggregates do)
+    if name == crate::grouping::GROUPING {
+        return true;
+    }
     let name = name.strip_prefix("pg_catalog.").unwrap_or(name);
     let procs = pgcat::procs_called(name);
     !procs.is_empty() && procs.iter().all(|p| p.kind == 'a')
@@ -4011,6 +4151,8 @@ fn refs_current_row(e: &BExpr) -> bool {
     match e {
         BExpr::Column(_) | BExpr::WindowRef(_) => true,
         BExpr::TableOid | BExpr::Const(_) | BExpr::Param(_) | BExpr::OuterColumn { .. } | BExpr::SubValue(_) => false,
+        // (it stands for the grouping sets of this query level)
+        BExpr::Grouping { .. } => true,
         BExpr::Context { expr, .. } => refs_current_row(expr),
         BExpr::Arith { left, right, .. }
         | BExpr::Cmp { left, right, .. }
@@ -4049,7 +4191,7 @@ fn figure_colname_internal(e: &Expr) -> (Option<String>, u8) {
     match e {
         Expr::ColumnRef(parts, _) => (parts.iter().rfind(|p| *p != "*").cloned(), 2),
         Expr::Row { .. } => (Some("row".into()), 2),
-        Expr::Func { name, .. } => (Some(names::of_call(name).1.to_string()), 2),
+        Expr::Func { name, .. } => (Some(names::of_call(name).1.trim_start_matches('\0').to_string()), 2),
         Expr::Over { func, .. } => figure_colname_internal(func),
         Expr::Cast { expr, type_name, .. } => {
             let (n, strength) = figure_colname_internal(expr);
@@ -4318,7 +4460,7 @@ fn plan_refs(p: &Plan, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> bool
         }
         Plan::DiamondJoin { tree, .. } => plan_refs(tree, depth, hit),
         Plan::Filter { input, qual } | Plan::OneTimeFilter { input, qual } => plan_refs(input, depth, hit) || e(qual),
-        Plan::Agg { input, group_keys, aggs } => {
+        Plan::Agg { input, group_keys, aggs, .. } => {
             plan_refs(input, depth, hit)
                 || group_keys.iter().any(e)
                 || aggs.iter().any(|a| a.args.iter().any(e) || a.filter.as_ref().is_some_and(e) || a.order.iter().any(|k| e(&k.expr)))
@@ -4355,6 +4497,7 @@ fn expr_refs(e: &BExpr, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> boo
     match e {
         BExpr::OuterColumn { levels_up, .. } => hit(*levels_up, depth),
         BExpr::TableOid | BExpr::Const(_) | BExpr::Param(_) | BExpr::Column(_) | BExpr::WindowRef(_) | BExpr::SubValue(_) => false,
+        BExpr::Grouping { set, args, .. } => r(set) || args.iter().any(r),
         BExpr::Context { expr, .. } => r(expr),
         BExpr::Arith { left, right, .. }
         | BExpr::Cmp { left, right, .. }
@@ -4583,6 +4726,31 @@ impl crate::parse_expr::ParseState for Binder<'_> {
         Ok(defs.len() - 1)
     }
 
+    fn grouping(&mut self, args: &[Expr], loc: Option<usize>) -> PgResult<Node> {
+        if let Mode::NoAgg(what) = self.scope().mode {
+            return Err(errpos(PgError::new(code::GROUPING_ERROR, format!("grouping operations are not allowed in {what}")), loc));
+        }
+        let mode = std::mem::replace(&mut self.scope().mode, Mode::NoAgg("GROUP BY"));
+        let bound: PgResult<Vec<Typed>> = args.iter().map(|e| self.bind_expr(e)).collect();
+        self.scope().mode = mode;
+        let mut keys = Vec::new();
+        let mut nodes = Vec::new();
+        let agg = self.scope().agg.clone();
+        for ((b, ty), e) in bound?.into_iter().zip(args) {
+            let Some(i) = agg.as_ref().and_then(|a| a.group_exprs.iter().position(|k| *k == b)) else {
+                return Err(errpos(PgError::new(code::GROUPING_ERROR, "arguments to GROUPING must be grouping expressions of the associated query level"), e.location()));
+            };
+            keys.push(i);
+            nodes.push(Node::Bound { expr: BExpr::Column(i), ty });
+        }
+        let sets = agg.map(|a| a.sets).unwrap_or_default();
+        // a bit for each argument, the last one's the lowest: is the column
+        // left out of the grouping set?
+        let mask = |s: &Vec<usize>| keys.iter().fold(0, |m, k| m << 1 | !s.contains(k) as i32);
+        let set = (!sets.is_empty()).then(|| self.scope().agg.as_ref().expect("grouping sets").group_exprs.len() - 1);
+        Ok(Node::GroupingFunc { args: nodes, set, masks: if sets.is_empty() { vec![0] } else { sets.iter().map(mask).collect() } })
+    }
+
     fn end_aggregate(&mut self) {
         let (mode, saved) = self.agg_saved.pop().expect("begin_aggregate");
         self.scope().agg = saved;
@@ -4622,6 +4790,13 @@ impl crate::parse_expr::ParseState for Binder<'_> {
         let (b, ty) = r?;
         match b {
             BExpr::Column(index) => Ok(Node::Var { index, levels_up, ty }),
+            BExpr::Grouping { .. } => {
+                let expr = b.transform(&mut |x| match x {
+                    BExpr::Column(index) => Some(BExpr::OuterColumn { levels_up, index: *index }),
+                    _ => None,
+                });
+                Ok(Node::Bound { expr, ty })
+            }
             _ => pg_err!(code::INTERNAL_ERROR, "outer-level aggregate did not bind to a column"),
         }
     }
@@ -4630,7 +4805,7 @@ impl crate::parse_expr::ParseState for Binder<'_> {
     /// key (or contains no column references at all) is computed below
     /// the Agg node and referenced by position.
     fn before_transform(&mut self, e: &Expr) -> Option<PgResult<Node>> {
-        if self.scope().mode != Mode::PostAgg || contains_agg(e) || contains_window(e) || contains_sublink(e) || matches!(e, Expr::Literal(_, _)) {
+        if self.scope().mode != Mode::PostAgg || contains_agg(e) || contains_window(e) || (contains_sublink(e) && !self.scope().agg.as_ref().is_some_and(|a| a.group_exprs.iter().any(contains_sublink_expr))) || (matches!(e, Expr::Literal(_, _)) && self.scope().agg.as_ref().is_none_or(|a| a.sets.is_empty())) {
             return None;
         }
         self.scope().mode = Mode::NoAgg("GROUP BY");
@@ -4641,7 +4816,7 @@ impl crate::parse_expr::ParseState for Binder<'_> {
             if let Some(i) = keys.iter().position(|k| k == &b) {
                 return Some(Ok(Node::Bound { expr: BExpr::Column(i), ty }));
             }
-            if !refs_current_row(&b) {
+            if !refs_current_row(&b) && !matches!(e, Expr::Literal(_, _)) && !contains_sublink(e) {
                 return Some(Ok(Node::Bound { expr: b, ty }));
             }
         }
@@ -4829,6 +5004,11 @@ impl Binder<'_> {
                 Ok((BExpr::Subscript { expr: Box::new(c), index: Box::new(i) }, ty))
             }
             Node::SubValue { index, .. } => Ok((BExpr::SubValue(index), ty)),
+            Node::GroupingFunc { args, set, masks } => {
+                let args = args.into_iter().map(|a| Ok(self.exec_node(a)?.0)).collect::<PgResult<Vec<_>>>()?;
+                let set = Box::new(set.map_or(BExpr::Const(Datum::Int4(0)), BExpr::Column));
+                Ok((BExpr::Grouping { set, masks: std::sync::Arc::new(masks), args }, DataType::Int4))
+            }
             Node::SubLink { kind, test, query, .. } => {
                 let test = match test {
                     Some(t) => Some(Box::new(self.exec_node(*t)?.0)),

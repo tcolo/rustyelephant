@@ -134,7 +134,7 @@ COPY t TO '/data/t.vortex' (FORMAT vortex);
 SELECT flag, sum(price) FROM read_vortex('/data/t.vortex') WHERE qty < 24 GROUP BY flag;
 ```
 
-- **Vectorized:** filters, select lists and aggregates over a file run on batches of 2048 rows (`vector.rs`). An expression without a fast form, or that meets an overflow, a division by zero and the like, is evaluated by the executor of rows, so results and errors are the same. What is above that (joins, sorts, DISTINCT aggregates) gets rows. `SET rustyelephant.vectorize = off` turns it off.
+- **Vectorized:** filters, select lists and aggregates over a file run on batches of 2048 rows (`vector.rs`). An expression without a fast form, or that meets an overflow, a division by zero and the like, is evaluated by the executor of rows, so results and errors are the same. What is above that (joins, sorts, DISTINCT aggregates, grouping sets) gets rows. `SET rustyelephant.vectorize = off` turns it off.
 - **Scans** read only the columns that a filter, select list or aggregate above needs, and Vortex checks comparisons with constants and IS NULL itself, skipping blocks by their statistics.
 - **Types:** boolean, integers, floats, numeric with a precision of at most 38, text, varchar, date, timestamp and timestamptz. Infinite dates and NaN in numeric cannot be written. Files of other programs may also have 8-bit and unsigned integers (up to 32 bits) and timestamps in seconds or milliseconds.
 - **Rights:** as for COPY, `pg_read_server_files` and `pg_write_server_files`. Paths are absolute, and `read_vortex()` needs a constant.
@@ -180,6 +180,13 @@ Different from PostgreSQL: when several generated columns depend on one that is 
 - **Set-returning functions** can be anywhere in a select list, ORDER BY, GROUP BY and DISTINCT ON: `generate_series(1, 3) * 10`, `(jsonb_each(j)).key`, `f(unnest(a))`, also in `INSERT ... VALUES` with one row. Calls at the same depth run in lockstep, and those in the arguments of another one run first, as in PostgreSQL's ProjectSet. Where a set makes no sense (WHERE, CASE, COALESCE, aggregates, ...) the errors are PostgreSQL's.
 - **Rows and subqueries:** `(a, b) IN (SELECT ...)`, `NOT IN`, `op ANY` and `op ALL` with any operator (`<`, `LIKE`, `~`, ...), and `(a, b) = (SELECT ...)`, with SQL's rules for NULLs. `IN` and `= ANY` look the rows up in a hash table when the subquery does not use the outer row.
 - **Not yet:** repeated runs of a LATERAL subquery with the same values are not remembered (PostgreSQL's Memoize), and `op ANY (array)` works with the comparison operators only.
+
+## GROUPING SETS and aliases for joins
+
+- **GROUPING SETS, ROLLUP and CUBE** in any combination and nesting, `GROUP BY ()`, `GROUP BY DISTINCT`, and `GROUPING(...)`. All sets are computed in one pass over the rows, in hash tables.
+- **Columns that depend on a grouped primary key** can be used without grouping by them: `SELECT c.id, c.name, count(*) ... GROUP BY c.id`.
+- **Aliases for joins:** `(a JOIN b ON ...) AS x (c, d)` hides the tables in it, and `JOIN b USING (id) AS x` names the merged columns.
+- **Different from PostgreSQL:** `GROUP BY` of the same expression under two aliases (`SELECT g AS a, g AS b ... GROUP BY a, ROLLUP (b)`) counts it as one column. The order of the groups without ORDER BY can differ.
 
 ## Indexes on expressions and partial indexes
 
@@ -713,6 +720,8 @@ exceptions and transaction status. The reflection check (29 cases) covers psycop
 catalog queries, and SQLAlchemy 2's inspector (tables, columns with
 defaults, primary keys, indexes, unique constraints) plus an ORM round trip. The copy check runs psycopg's COPY API (write_row, raw writes,
 reading rows, a failed COPY, COPY inside a rolled-back transaction).
+`grouping_sets.sql` covers GROUPING SETS, ROLLUP, CUBE, GROUPING() and columns
+that depend on a grouped key, `join_aliases.sql` aliases for joins;
 `lateral.sql` covers LATERAL subqueries and functions, `target_sets.sql`
 set-returning functions in expressions, and `row_subqueries.sql` rows compared
 with subqueries and `op ANY` / `op ALL`: results, errors, views and plans.
@@ -766,7 +775,6 @@ The server's allocator does the counting (`memory.rs`, over [mimalloc](https://g
   - DEFERRABLE UNIQUE and PRIMARY KEY constraints, EXCLUDE constraints, temporal (PERIOD) foreign keys
   - `UNLOGGED` tables (the word is accepted, the table is an ordinary one)
   - `WHERE CURRENT OF`, COPY of INSERT, UPDATE, DELETE or MERGE with RETURNING, system columns other than `tableoid`, COPY's BINARY and JSON formats; SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference, except those that change data, which run once)
-  - an alias for a join in parentheses (`(a JOIN b ON ...) AS x`) and `JOIN ... USING (...) AS x`
 - **Sequences:** CACHE is stored and shown but values are handed out one at a time (as with CACHE 1), and a column can own only one sequence. `log_cnt` does not restart after a checkpoint as PostgreSQL's does.
 - **UPDATE and unique keys:** an UPDATE that changes several primary or unique keys succeeds whenever the result is unique (as the SQL standard says), while PostgreSQL checks each row as it goes and fails `UPDATE t SET id = id + 1` when the next key still exists.
 - **Sort order of ties:** rows that compare equal under ORDER BY or a window's sort come out in a stable order, while PostgreSQL's sort (quicksort, and radix sort for 40 or more integer keys in PostgreSQL 19) does not preserve their input order. Results agree whenever the sort keys decide the order; `row_number()` over tied rows can number them differently.

@@ -28,6 +28,9 @@ pub struct DQuery {
     pub from: Vec<DFrom>,
     pub quals: Option<Node>,
     pub group: Vec<Node>,
+    /// instead of `group`, if there are grouping sets
+    pub group_sets: Vec<crate::grouping::Set<Node>>,
+    pub group_distinct: bool,
     pub having: Option<Node>,
     /// expression, DESC, NULLS FIRST
     pub order: Vec<(Node, bool, bool)>,
@@ -66,7 +69,7 @@ pub enum DFrom {
     Rel { name: String, only: bool, alias: Option<String>, col_aliases: Vec<String> },
     Sub { query: Box<DQuery>, alias: String, col_aliases: Vec<String>, lateral: bool },
     Func { expr: Node, alias: Option<String>, col_aliases: Vec<String>, ordinality: bool, lateral: bool },
-    Join { kind: JoinKind, left: Box<DFrom>, right: Box<DFrom>, quals: Option<Node>, using: Vec<String> },
+    Join { kind: JoinKind, left: Box<DFrom>, right: Box<DFrom>, quals: Option<Node>, using: Vec<String>, alias: Option<(String, Vec<String>)>, using_alias: Option<String> },
 }
 
 /// One query level of the analysis: its columns, as Var indexes
@@ -218,7 +221,7 @@ impl<'c> Analyzer<'c> {
                 cols.extend(fcols.into_iter().map(|(n, t)| (refname.clone(), n, t)));
                 Ok(DFrom::Func { expr: node, alias: Some(refname), col_aliases: print, ordinality: *ordinality, lateral })
             }
-            FromItem::Join { kind, left, right, on, using, natural } => {
+            FromItem::Join { kind, left, right, on, using, natural, alias, using_alias } => {
                 *rtes += 1;
                 let start = cols.len();
                 let l = self.from_item(left, cols, rtes)?;
@@ -254,7 +257,35 @@ impl<'c> Analyzer<'c> {
                     None => None,
                 };
                 let kind = if *natural && using.is_empty() && *kind == JoinKind::Inner { JoinKind::Cross } else { *kind };
-                Ok(DFrom::Join { kind, left: Box::new(l), right: Box::new(r), quals, using })
+                if let Some(u) = using_alias {
+                    let merged: Vec<_> = cols[start..start + using.len()].iter().map(|c| (format!("{u}\0"), c.1.clone(), c.2.clone())).collect();
+                    cols.extend(merged);
+                }
+                let mut print = None;
+                if let Some((name, given)) = alias {
+                    // the join's own columns, once each; names that repeat
+                    // get a number (set_join_column_names())
+                    let all: Vec<_> = cols[start..].to_vec();
+                    let mut own: Vec<(String, String, DataType)> = Vec::new();
+                    let mut changed = !given.is_empty();
+                    let shown: Vec<_> = all.iter().enumerate().filter(|(i, c)| !c.0.starts_with('\u{1}') && (c.0.starts_with('\0') || !c.0.ends_with('\0')) && (c.0.starts_with('\0') || !self.is_using_side(&all, *i))).map(|(_, c)| c.clone()).collect();
+                    for (i, c) in shown.into_iter().enumerate() {
+                        let was = given.get(i).unwrap_or(&c.1).clone();
+                        let mut n = was.clone();
+                        let mut k = 0;
+                        while own.iter().any(|o| o.1 == n) {
+                            k += 1;
+                            n = format!("{was}_{k}");
+                        }
+                        changed |= n != c.1;
+                        own.push((name.clone(), n, c.2));
+                    }
+                    // what is behind it keeps its place, out of sight
+                    cols[start..].iter_mut().for_each(|c| c.0.insert(0, '\u{1}'));
+                    print = Some((name.clone(), if changed { own.iter().map(|c| c.1.clone()).collect() } else { vec![] }));
+                    cols.extend(own);
+                }
+                Ok(DFrom::Join { kind, left: Box::new(l), right: Box::new(r), quals, using, alias: print, using_alias: using_alias.clone() })
             }
         }
     }
@@ -302,7 +333,7 @@ impl<'c> Analyzer<'c> {
         let lvl = self.levels.pop().unwrap();
         let mut q = r?;
         q.windows = lvl.windows;
-        q.names = cols.iter().map(|c| (c.0.trim_start_matches('\0').to_string(), c.1.clone())).collect();
+        q.names = cols.iter().map(|c| (c.0.trim_matches(['\0', '\u{1}']).to_string(), c.1.clone())).collect();
         q.varprefix = nested || rtes != 1;
         Ok(q)
     }
@@ -357,8 +388,11 @@ impl<'c> Analyzer<'c> {
                     // with USING joins, * shows each merged column once
                     let mut seen_merged: Vec<String> = Vec::new();
                     for (i, (rn, cn, ty)) in cols.iter().enumerate() {
+                        if rn.starts_with('\u{1}') {
+                            continue;
+                        }
                         if let Some(qn) = qual {
-                            if rn != qn {
+                            if rn.trim_end_matches('\0') != qn {
                                 continue;
                             }
                         } else if rn.starts_with('\0') {
@@ -396,8 +430,14 @@ impl<'c> Analyzer<'c> {
         if let Some(w) = &s.where_clause {
             q.quals = Some(self.transform(w)?);
         }
-        for g in &s.group_by {
-            q.group.push(self.group_expr(g, &q.targets)?);
+        q.group_distinct = s.group_distinct;
+        let (items, sets) = crate::grouping::flatten(&s.group_by)?;
+        for g in &items {
+            let g = g.map(&mut |g: &Expr| self.group_expr(g, &q.targets))?;
+            match g {
+                crate::grouping::Set::Simple(mut one) if !sets => q.group.append(&mut one),
+                g => q.group_sets.push(g),
+            }
         }
         if let Some(h) = &s.having {
             q.having = Some(self.transform(h)?);
@@ -534,6 +574,9 @@ pub fn sublink_id(q: &crate::plan::Query) -> Option<usize> {
 }
 
 impl ParseState for Analyzer<'_> {
+    fn grouping(&mut self, args: &[Expr], _loc: Option<usize>) -> PgResult<Node> {
+        Ok(Node::GroupingFunc { args: args.iter().map(|a| self.transform(a)).collect::<PgResult<_>>()?, set: None, masks: vec![] })
+    }
     fn column_ref(&mut self, parts: &[String]) -> PgResult<Node> {
         let (qual, name) = match parts {
             [n] => (None, n.as_str()),
@@ -544,13 +587,13 @@ impl ParseState for Analyzer<'_> {
         for (up, lvl) in self.levels.iter().rev().enumerate() {
             let found = match qual {
                 // a merged USING column wins over the sides' copies
-                None => lvl.cols.iter().position(|c| c.0.starts_with('\0') && c.1 == name).or_else(|| lvl.cols.iter().position(|c| c.1 == name)),
-                Some(q) => lvl.cols.iter().position(|c| c.0 == q && c.1 == name),
+                None => lvl.cols.iter().position(|c| c.0.starts_with('\0') && c.1 == name).or_else(|| lvl.cols.iter().position(|c| c.1 == name && !c.0.starts_with('\u{1}'))),
+                Some(q) => lvl.cols.iter().position(|c| c.0.trim_end_matches('\0') == q && c.1 == name),
             };
             // a relation's name (or name.*) is its whole row
             let rel = if name == "*" { qual } else if qual.is_none() { Some(name) } else { None };
             let whole = match rel {
-                Some(r) if found.is_none() => lvl.cols.iter().position(|c| c.0 == r).map(|i| (r, i)),
+                Some(r) if found.is_none() => lvl.cols.iter().position(|c| c.0.trim_end_matches('\0') == r).map(|i| (r, i)),
                 _ => None,
             };
             if up == 0 && (found.is_some() || whole.is_some()) {
@@ -563,7 +606,11 @@ impl ParseState for Analyzer<'_> {
                 // no fields: ruleutils.rs prints it as name.*
                 return Ok(Node::RowExpr { args: vec![], explicit: false, names: vec![r.to_string()], nullable: false, ty: lvl.row_types.iter().find(|t| t.0 == r).map_or(crate::pgcat::RECORDOID, |t| t.1), whole: None });
             }
-            if let Some(i) = found {
+            if let Some(mut i) = found {
+                // the alias of USING: the merged column
+                if lvl.cols[i].0.ends_with('\0') && !lvl.cols[i].0.starts_with('\0') {
+                    i = (0..i).rev().find(|&j| lvl.cols[j].0.starts_with('\0') && lvl.cols[j].1 == name).unwrap_or(i);
+                }
                 return Ok(Node::Var { index: i, levels_up: up, ty: lvl.cols[i].2.clone() });
             }
         }

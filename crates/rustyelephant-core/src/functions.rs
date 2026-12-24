@@ -1075,6 +1075,16 @@ fn calls(cat: &Catalog, info: &SessionInfo, bind: impl FnOnce(&mut Binder) -> Pg
     b.called
 }
 
+/// The tables whose primary key a view's GROUP BY relies on
+pub fn view_keys(cat: &Catalog, info: &SessionInfo, v: &crate::catalog::View) -> BTreeSet<u32> {
+    if !v.query_sql.to_ascii_lowercase().contains("group") {
+        return BTreeSet::new();
+    }
+    let mut b = Binder::new(cat, info, &[]);
+    let _ = b.bind_select(&v.query);
+    b.keyed
+}
+
 pub fn view_calls(cat: &Catalog, info: &SessionInfo, v: &crate::catalog::View) -> BTreeSet<u32> {
     if cat.functions.is_empty() {
         return BTreeSet::new();

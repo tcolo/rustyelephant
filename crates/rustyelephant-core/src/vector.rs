@@ -685,7 +685,8 @@ fn chain(p: &Plan) -> bool {
 
 pub fn covers(p: &Plan, settings: &BTreeMap<String, String>) -> bool {
     let shape = match p {
-        Plan::Agg { input, aggs, .. } => aggs.iter().all(|a| !a.distinct && a.order.is_empty()) && chain(input),
+        // (grouping sets are left to exec_agg(), which gets rows)
+        Plan::Agg { input, sets, aggs, .. } => sets.is_empty() && aggs.iter().all(|a| !a.distinct && a.order.is_empty()) && chain(input),
         // a scan has no other way
         p if source(p).is_some() => return true,
         p => chain(p),
@@ -889,7 +890,7 @@ impl Op {
 /// Run a plan that is covered
 pub fn exec(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> PgResult<bool> {
     let env = Env { ctx, outer };
-    if let Plan::Agg { input, group_keys, aggs } = p {
+    if let Plan::Agg { input, group_keys, aggs, .. } = p {
         for r in aggregate(input, group_keys, aggs, &env)? {
             if !sink(r)? {
                 return Ok(false);
