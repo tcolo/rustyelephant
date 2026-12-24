@@ -70,6 +70,9 @@ pub enum DataType {
     Domain(u32),
     /// also the row type of a table or view
     Composite(u32),
+    /// built-in or a user's, by oid (see adt/rangetypes.rs)
+    Range(u32),
+    Multirange(u32),
 }
 
 /// The reg* object identifier types.
@@ -165,7 +168,7 @@ impl DataType {
             DataType::Bytea => 17,
             DataType::Unknown => 705,
             DataType::Void => 2278,
-            DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) => *o,
+            DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) | DataType::Range(o) | DataType::Multirange(o) => *o,
         }
     }
 
@@ -213,6 +216,9 @@ impl DataType {
             2278 => DataType::Void,
             _ if oid >= crate::pgcat::FIRST_NORMAL_OID => return crate::pgtype::data_type(oid),
             _ => {
+                if let Some(t) = crate::adt::rangetypes::builtin(oid) {
+                    return Some(t);
+                }
                 let elem = crate::pgcat::get_element_type(oid);
                 if elem == 0 || elem == 22 || elem == 30 {
                     return None;
@@ -267,7 +273,8 @@ impl DataType {
             DataType::Bytea => 1001,
             DataType::AclItem => 1034,
             DataType::NodeTree | DataType::Array(_) | DataType::Unknown | DataType::Void => 0,
-            DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) => crate::pgtype::array_oid(*o),
+            DataType::Range(o) | DataType::Multirange(o) if *o < crate::pgcat::FIRST_NORMAL_OID => crate::pgcat::get_array_type(*o),
+            DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) | DataType::Range(o) | DataType::Multirange(o) => crate::pgtype::array_oid(*o),
         }
     }
 
@@ -338,13 +345,15 @@ impl DataType {
             DataType::Unknown => "unknown".into(),
             DataType::Void => "void".into(),
             DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) => crate::pgtype::format(*o).unwrap_or_else(|| "???".into()),
+            DataType::Range(o) | DataType::Multirange(o) => crate::pgcat::format_type_be(*o),
         }
     }
 
     /// The type in SQL that is stored: users' types by their oids
     pub fn stored(&self) -> String {
         match self {
-            DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) => format!("\"{}\"", crate::pgtype::token(*o)),
+            DataType::Range(o) | DataType::Multirange(o) if *o < crate::pgcat::FIRST_NORMAL_OID => self.name(),
+            DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) | DataType::Range(o) | DataType::Multirange(o) => format!("\"{}\"", crate::pgtype::token(*o)),
             DataType::Array(e) => format!("{}[]", e.stored()),
             t => t.name(),
         }
@@ -387,7 +396,7 @@ impl DataType {
             DataType::Bytea => "bytea",
             DataType::Unknown => "unknown",
             DataType::Void => "void",
-            DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) => crate::pgtype::row(*o).map_or("???", |r| r.name),
+            DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) | DataType::Range(o) | DataType::Multirange(o) => crate::pgcat::type_row(*o).map_or("???", |r| r.name),
         }
     }
 
@@ -493,7 +502,11 @@ impl DataType {
             "timestamptz" | "timestamp with time zone" => DataType::TimestampTz(check_prec(typmod)?),
             "interval" => DataType::Interval,
             "timetz" | "time with time zone" => DataType::TimeTz(check_prec(typmod)?),
-            _ => return pg_err!(code::UNDEFINED_OBJECT, "type \"{name}\" does not exist"),
+            _ => match crate::pgcat::type_named(name).and_then(|t| crate::adt::rangetypes::builtin(t.oid)) {
+                Some(_) if typmod.is_some() => return pg_err!(code::SYNTAX_ERROR, "type modifier is not allowed for type \"{name}\""),
+                Some(t) => t,
+                None => return pg_err!(code::UNDEFINED_OBJECT, "type \"{name}\" does not exist"),
+            },
         })
     }
 
@@ -525,7 +538,7 @@ impl DataType {
     /// Same type ignoring typmods (precision, length).
     pub fn same_base(&self, o: &DataType) -> bool {
         match (self, o) {
-            (DataType::Enum(_) | DataType::Domain(_) | DataType::Composite(_), _) => self == o,
+            (DataType::Enum(_) | DataType::Domain(_) | DataType::Composite(_) | DataType::Range(_) | DataType::Multirange(_), _) => self == o,
             _ => std::mem::discriminant(self) == std::mem::discriminant(o),
         }
     }
@@ -593,7 +606,7 @@ fn array_typname(e: &DataType) -> &'static str {
         DataType::Varbit(_) => "_varbit",
         DataType::Bytea => "_bytea",
         DataType::OidVector => "_oidvector",
-        DataType::Enum(_) | DataType::Domain(_) | DataType::Composite(_) => crate::pgtype::row(e.array_oid()).map_or("???", |r| r.name),
+        DataType::Enum(_) | DataType::Domain(_) | DataType::Composite(_) | DataType::Range(_) | DataType::Multirange(_) => crate::pgcat::type_row(e.array_oid()).map_or("???", |r| r.name),
         _ => "anyarray",
     }
 }
@@ -642,6 +655,8 @@ pub enum Datum {
     JsonPath(std::sync::Arc<crate::adt::jsonpath::JsonPath>),
     /// a value of an enum: its pg_enum oid, and where it is in the order
     Enum(u32, f64),
+    Range(std::sync::Arc<crate::adt::rangetypes::RangeVal>),
+    Multirange(std::sync::Arc<crate::adt::rangetypes::MultirangeVal>),
 }
 
 /// The names and types of a record's fields
@@ -767,6 +782,8 @@ impl Datum {
             Datum::Bytea(v) => crate::adt::bytea::byteaout(v),
             Datum::Jsonb(j) => j.to_text(),
             Datum::JsonPath(p) => p.to_string(),
+            Datum::Range(r) => crate::adt::rangetypes::range_out(r),
+            Datum::Multirange(m) => crate::adt::rangetypes::multirange_out(m),
             Datum::Enum(o, _) => crate::pgtype::enum_label(*o).map_or_else(|| o.to_string(), |l| l.1),
         })
     }
@@ -1112,7 +1129,17 @@ pub fn datum_from_text(s: &str, ty: &DataType) -> PgResult<Datum> {
         // (whoever makes the value checks the constraints)
         DataType::Domain(_) => datum_from_text(s, &crate::pgtype::base_type(ty))?,
         DataType::Composite(o) => crate::adt::rowtypes::record_in(s, *o, &mut datum_from_text)?,
+        DataType::Range(o) | DataType::Multirange(o) => {
+            let sub = crate::adt::rangetypes::subtype(ty).ok_or_else(|| PgError::new(code::FEATURE_NOT_SUPPORTED, format!("the subtype of {} is not implemented yet", ty.name())))?;
+            let mut elem_in = |v: &str| datum_from_text(v, &sub);
+            if matches!(ty, DataType::Range(_)) { crate::adt::rangetypes::range_in(s, *o, &mut elem_in)? } else { crate::adt::rangetypes::multirange_in(s, *o, &mut elem_in)? }
+        }
     })
+}
+
+/// The start of a string, in at most `max` bytes (pg_mbcliplen())
+pub fn clip(s: &str, max: usize) -> &str {
+    &s[..(0..=max.min(s.len())).rev().find(|i| s.is_char_boundary(*i)).unwrap_or(0)]
 }
 
 fn check_prec(p: Option<u32>) -> PgResult<Option<u32>> {
@@ -1229,6 +1256,7 @@ pub fn cast_datum(d: Datum, from: &DataType, to: &DataType, explicit: bool) -> P
         }
     }
     match (&d, to) {
+        (Datum::Range(_), DataType::Multirange(_)) => return crate::adt::rangetypes::call(crate::adt::rangetypes::RangeOp::MakeMulti, &[d], to),
         (Datum::Record(r), DataType::Record) => return Ok(Datum::Record(r.clone())),
         (Datum::Record(r), DataType::Composite(o)) => return crate::adt::rowtypes::convert(r, *o, explicit),
         _ => {}
@@ -1450,6 +1478,8 @@ pub fn compare_datums(a: &Datum, b: &Datum) -> Ordering {
         // record_cmp(): field by field, NULLs equal and last
         (Datum::Jsonb(x), Datum::Jsonb(y)) => crate::adt::json::cmp(x, y),
         (Datum::Enum(_, x), Datum::Enum(_, y)) => x.total_cmp(y),
+        (Datum::Range(x), Datum::Range(y)) => crate::adt::rangetypes::range_cmp(x, y),
+        (Datum::Multirange(x), Datum::Multirange(y)) => crate::adt::rangetypes::multirange_cmp(x, y),
         (Datum::Record(x), Datum::Record(y)) => {
             let (x, y) = (&x.vals, &y.vals);
             x.iter().zip(y.iter()).map(|(p, q)| compare_datums(p, q)).find(|c| *c != Ordering::Equal).unwrap_or_else(|| x.len().cmp(&y.len()))

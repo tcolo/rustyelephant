@@ -191,6 +191,9 @@ pub fn hash_extended(d: &Datum, ty: &crate::types::DataType, seed: u64) -> u64 {
             }
             result
         }
+        Datum::Range(r) => hash_span_extended(r.span.as_ref(), seed),
+        // hash_multirange_extended()
+        Datum::Multirange(m) => m.ranges.iter().fold(1u64, |h, r| (h << 5).wrapping_sub(h).wrapping_add(hash_span_extended(Some(r), seed))),
         // hash_record_extended()
         Datum::Record(r) => {
             let mut result: u64 = 0;
@@ -208,6 +211,27 @@ pub fn hash_extended(d: &Datum, ty: &crate::types::DataType, seed: u64) -> u64 {
     }
 }
 
+type Pair = (crate::adt::rangetypes::Bound, crate::adt::rangetypes::Bound);
+
+fn hash_bound(b: Option<&crate::adt::rangetypes::Bound>, seed: u64) -> u64 {
+    b.and_then(|b| b.val.as_ref()).map_or(0, |v| hash_extended(v, &crate::types::DataType::Unknown, seed))
+}
+
+/// hash_range_extended()
+fn hash_span_extended(s: Option<&Pair>, seed: u64) -> u64 {
+    let mut h = hash_uint32_extended(crate::adt::rangetypes::flags(s) as u32, seed) ^ hash_bound(s.map(|s| &s.0), seed);
+    // ROTATE_HIGH_AND_LOW_32BITS()
+    h = ((h << 1) & 0xffff_fffe_ffff_fffe) | ((h >> 31) & 0x0000_0001_0000_0001);
+    h ^ hash_bound(s.map(|s| &s.1), seed)
+}
+
+/// hash_range(): the hash functions without a seed give the low half of
+/// the extended ones with the seed 0
+fn hash_span(s: Option<&Pair>) -> u32 {
+    let h = hash_uint32(crate::adt::rangetypes::flags(s) as u32) ^ hash_bound(s.map(|s| &s.0), 0) as u32;
+    h.rotate_left(1) ^ hash_bound(s.map(|s| &s.1), 0) as u32
+}
+
 /// The hash support functions, by C name
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum HashOp {
@@ -220,6 +244,10 @@ pub enum HashOp {
     /// hashtext, hashname, hashbpchar (deterministic collations)
     Text,
     Numeric,
+    /// hashint4extended and the like: with a seed
+    Extended,
+    /// hash_range, hash_multirange
+    Range,
 }
 
 /// Run a hash support function; results are int4, as in pg_proc
@@ -227,7 +255,17 @@ pub fn call(op: HashOp, a: &[Datum]) -> PgResult<Datum> {
     if a[0].is_null() {
         return Ok(Datum::Null);
     }
+    if op == HashOp::Extended {
+        let Datum::Int8(seed) = a[1] else { return Ok(Datum::Null) };
+        return Ok(Datum::Int8(hash_extended(&a[0], &crate::types::DataType::Unknown, seed as u64) as i64));
+    }
     let h: u32 = match op {
+        HashOp::Extended => 0,
+        HashOp::Range => match &a[0] {
+            Datum::Range(r) => hash_span(r.span.as_ref()),
+            Datum::Multirange(m) => m.ranges.iter().fold(1u32, |h, r| (h << 5).wrapping_sub(h).wrapping_add(hash_span(Some(r)))),
+            _ => 0,
+        },
         HashOp::Int32 => match &a[0] {
             Datum::Bool(v) => hash_uint32(*v as u32),
             d => hash_uint32(d.as_i64().unwrap_or(0) as i32 as u32),

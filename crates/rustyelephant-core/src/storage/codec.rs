@@ -84,6 +84,29 @@ const T_BYTEA: u8 = 18;
 const T_JSONB: u8 = 19;
 const T_ENUM: u8 = 20;
 const T_RECORD: u8 = 21;
+const T_RANGE: u8 = 24;
+const T_MULTIRANGE: u8 = 25;
+
+/// A range: its flags, and the bounds it has
+fn encode_span(out: &mut Vec<u8>, s: Option<&(crate::adt::rangetypes::Bound, crate::adt::rangetypes::Bound)>) {
+    out.push(crate::adt::rangetypes::flags(s));
+    if let Some((l, u)) = s {
+        for v in [&l.val, &u.val].into_iter().flatten() {
+            encode_datum(out, v);
+        }
+    }
+}
+
+fn decode_span(r: &mut Reader) -> Option<crate::adt::rangetypes::Span> {
+    use crate::adt::rangetypes::Bound;
+    let f = r.u8()?;
+    if f & 0x01 != 0 {
+        return Some(None);
+    }
+    let mut bound = |inc: u8, inf: u8| Some(Bound { val: if f & inf != 0 { None } else { Some(decode_datum(r)?) }, inc: f & inc != 0 });
+    let lower = bound(0x02, 0x08)?;
+    Some(Some((lower, bound(0x04, 0x10)?)))
+}
 
 pub fn encode_datum(out: &mut Vec<u8>, d: &Datum) {
     match d {
@@ -172,6 +195,17 @@ pub fn encode_datum(out: &mut Vec<u8>, d: &Datum) {
             out.extend_from_slice(&o.to_le_bytes());
             out.extend_from_slice(&order.to_le_bytes());
         }
+        Datum::Range(r) => {
+            out.push(T_RANGE);
+            out.extend_from_slice(&r.oid.to_le_bytes());
+            encode_span(out, r.span.as_ref());
+        }
+        Datum::Multirange(m) => {
+            out.push(T_MULTIRANGE);
+            out.extend_from_slice(&m.oid.to_le_bytes());
+            out.extend_from_slice(&(m.ranges.len() as u32).to_le_bytes());
+            m.ranges.iter().for_each(|r| encode_span(out, Some(r)));
+        }
         // (what is stored is of a composite type, never anonymous)
         Datum::Record(r) => {
             out.push(T_RECORD);
@@ -233,6 +267,16 @@ pub fn decode_datum(r: &mut Reader) -> Option<Datum> {
         }
         T_BYTEA => Datum::Bytea(std::sync::Arc::new(r.bytes()?.to_vec())),
         T_ENUM => Datum::Enum(u32::from_le_bytes(r.take(4)?.try_into().ok()?), f64::from_le_bytes(r.take(8)?.try_into().ok()?)),
+        T_RANGE => {
+            let oid = u32::from_le_bytes(r.take(4)?.try_into().ok()?);
+            crate::adt::rangetypes::range(oid, decode_span(r)?)
+        }
+        T_MULTIRANGE => {
+            let oid = u32::from_le_bytes(r.take(4)?.try_into().ok()?);
+            let n = u32::from_le_bytes(r.take(4)?.try_into().ok()?);
+            let ranges = (0..n).map(|_| decode_span(r)?).collect::<Option<Vec<_>>>()?;
+            Datum::Multirange(std::sync::Arc::new(crate::adt::rangetypes::MultirangeVal { oid, ranges }))
+        }
         T_RECORD => {
             let typ = u32::from_le_bytes(r.take(4)?.try_into().ok()?);
             crate::types::RecordVal::of_type(decode_row(r)?, typ)
@@ -287,7 +331,7 @@ pub fn encoded_len(row: &[Datum]) -> usize {
             Datum::TimeTz(..) => 13,
             Datum::Interval(_) => 17,
             Datum::Oid(_) | Datum::Reg(..) => 5,
-            Datum::Array(_) => {
+            Datum::Array(_) | Datum::Range(_) | Datum::Multirange(_) => {
                 let mut v = Vec::new();
                 encode_datum(&mut v, d);
                 v.len()

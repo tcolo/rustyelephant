@@ -460,8 +460,8 @@ def main():
         for k, s in scores.items():
             o = old.get(k)
             # psql_pipeline varies between runs (the server sometimes sends
-            # rows out of step with the pipeline), so allow a loss of 1%
-            slack = 0 if a.isolation else o["total"] // 100 if o else 0
+            # rows out of step with the pipeline), so allow a loss of 1% there
+            slack = o["total"] // 100 if o and k == "psql_pipeline" else 0
             if o and (s["pass"] < o["pass"] - slack or (o["file"] == "pass" and s["file"] != "pass")
                       or ("died" in s and "died" not in o)):
                 bad.append(f"{k}: {o['file']} {o['pass']}/{o['total']} -> {s['file']} {s['pass']}/{s['total']} {s.get('died','')}")

@@ -534,6 +534,12 @@ impl Security {
     // ------------------------------------------------------------------
 
     pub fn owner(&self, class: u32, oid: u32) -> u32 {
+        if class == CLASS_TYPE && oid >= crate::pgcat::FIRST_NORMAL_OID {
+            let range = crate::pgcat::get_multirange_range(oid);
+            if range != 0 {
+                return self.owner(class, range);
+            }
+        }
         match self.rights.get(&(class, oid)) {
             Some(r) => r.owner,
             None if class == CLASS_SCHEMA && oid == crate::syscat::NS_PUBLIC => DATABASE_OWNER,
@@ -1067,7 +1073,9 @@ pub fn check_type(cat: &Catalog, info: &SessionInfo, ty: &crate::types::DataType
         t = e;
     }
     let oid = t.oid();
-    if oid >= crate::pgcat::FIRST_NORMAL_OID && crate::pgtype::relation_of(oid).is_none() && !cat.sec.allows(Kind::Type, CLASS_TYPE, oid, info.me.role, USAGE) {
+    // a multirange type has the owner and the privileges of its range type
+    let of = Some(crate::pgcat::get_multirange_range(oid)).filter(|r| *r != 0).unwrap_or(oid);
+    if oid >= crate::pgcat::FIRST_NORMAL_OID && crate::pgtype::relation_of(oid).is_none() && !cat.sec.allows(Kind::Type, CLASS_TYPE, of, info.me.role, USAGE) {
         return Err(denied(Kind::Type, &crate::pgcat::format_type_be(oid)));
     }
     Ok(())

@@ -83,6 +83,9 @@ pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) 
     if let F::Json(op) = f {
         return crate::adt::json::call(op, &a);
     }
+    if let F::Range(op) = f {
+        return crate::adt::rangetypes::call(op, &a, ty);
+    }
     if let F::Misc(op) = f {
         return crate::adt::misc::call(op, &a, ty);
     }

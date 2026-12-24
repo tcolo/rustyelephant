@@ -169,6 +169,13 @@ pub fn type_row(oid: u32) -> Option<&'static PgType> {
 
 /// SearchSysCache2(CASTSOURCETARGET)
 pub fn cast_row(source: u32, target: u32) -> Option<&'static PgCast> {
+    if source >= FIRST_NORMAL_OID && target >= FIRST_NORMAL_OID && get_range_multirange(source) == target {
+        // made with the range type
+        static MADE: OnceLock<std::sync::Mutex<HashMap<(u32, u32), &'static PgCast>>> = OnceLock::new();
+        let func = crate::pgtype::get(target).and_then(|t| if let crate::pgtype::Kind::Multirange { make, .. } = t.kind { Some(make[1]) } else { None })?;
+        let mut made = MADE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        return Some(made.entry((source, target)).or_insert_with(|| Box::leak(Box::new(PgCast { source, target, func, context: 'e', method: 'f' }))));
+    }
     index().casts.get(&(source, target)).copied()
 }
 
@@ -202,6 +209,12 @@ pub fn proc_row(oid: u32) -> Option<&'static PgProc> {
         return USER_PROCS.with(|u| u.borrow().iter().find(|p| p.row.oid == oid).map(|p| p.row));
     }
     index().procs.get(&oid).copied()
+}
+
+/// Is it made with CREATE FUNCTION? (The constructors of range types that
+/// users made are internal functions.)
+pub fn users_function(oid: u32) -> bool {
+    oid >= FIRST_NORMAL_OID && proc_row(oid).is_none_or(|p| p.lang == 'u')
 }
 
 pub const REFCURSOROID: u32 = 1790;
@@ -286,12 +299,26 @@ pub fn get_array_type(oid: u32) -> u32 {
 
 /// get_range_subtype(): the subtype of a range type, or 0.
 pub fn get_range_subtype(oid: u32) -> u32 {
+    if oid >= FIRST_NORMAL_OID {
+        return crate::pgtype::get(oid).and_then(|t| t.range().map(|r| r.subtype.oid())).unwrap_or(0);
+    }
     data::RANGES.iter().find(|r| r.typid == oid).map(|r| r.subtype).unwrap_or(0)
 }
 
 /// get_multirange_range(): the range type of a multirange type, or 0.
 pub fn get_multirange_range(oid: u32) -> u32 {
+    if oid >= FIRST_NORMAL_OID {
+        return crate::pgtype::get(oid).and_then(|t| t.range_of()).unwrap_or(0);
+    }
     data::RANGES.iter().find(|r| r.multitypid == oid).map(|r| r.typid).unwrap_or(0)
+}
+
+/// get_range_multirange(): the multirange type of a range type, or 0.
+pub fn get_range_multirange(oid: u32) -> u32 {
+    if oid >= FIRST_NORMAL_OID {
+        return crate::pgtype::get(oid).and_then(|t| t.range().map(|r| r.multirange)).unwrap_or(0);
+    }
+    data::RANGES.iter().find(|r| r.typid == oid).map(|r| r.multitypid).unwrap_or(0)
 }
 
 /// type_is_enum()

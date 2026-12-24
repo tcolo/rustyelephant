@@ -96,6 +96,7 @@ pub enum ScalarFunc {
     Json(crate::adt::json::JsonOp),
     JsonPath(crate::adt::jsonpath_exec::PathOp),
     Misc(crate::adt::misc::MiscOp),
+    Range(crate::adt::rangetypes::RangeOp),
     Substr,
     Btrim,
     Ltrim,

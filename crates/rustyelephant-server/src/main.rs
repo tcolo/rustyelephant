@@ -37,6 +37,7 @@ use pgwire::tokio::process_socket;
 use bytes::{BufMut, BytesMut};
 use pgwire::api::cancel::CancelHandler;
 use pgwire::messages::cancel::CancelRequest;
+use rustyelephant_core::adt::rangetypes::Bound;
 use rustyelephant_core::ast::Statement;
 use rustyelephant_core::interrupt::Interrupt;
 use rustyelephant_core::numeric::Numeric;
@@ -518,6 +519,17 @@ fn datum_send(d: &Datum) -> Option<Vec<u8>> {
             }
             b
         }
+        // range_send, multirange_send
+        Datum::Range(r) => span_send(r.span.as_ref()),
+        Datum::Multirange(m) => {
+            let mut b = (m.ranges.len() as i32).to_be_bytes().to_vec();
+            for r in &m.ranges {
+                let v = span_send(Some(r));
+                b.extend_from_slice(&(v.len() as i32).to_be_bytes());
+                b.extend_from_slice(&v);
+            }
+            b
+        }
         Datum::Record(r) => {
             // record_send: the number of columns; type, length and value of each
             let mut b = (r.vals.len() as i32).to_be_bytes().to_vec();
@@ -535,6 +547,59 @@ fn datum_send(d: &Datum) -> Option<Vec<u8>> {
         }
         other => datetime_send(other)?,
     })
+}
+
+/// The flags of a range, and its bounds, each behind its length
+fn span_send(s: Option<&(Bound, Bound)>) -> Vec<u8> {
+    let mut b = vec![rustyelephant_core::adt::rangetypes::flags(s)];
+    for v in s.iter().flat_map(|(l, u)| [&l.val, &u.val]).flatten() {
+        let v = datum_send(v).unwrap_or_default();
+        b.extend_from_slice(&(v.len() as i32).to_be_bytes());
+        b.extend_from_slice(&v);
+    }
+    b
+}
+
+/// range_recv(): None if the bytes are not a range
+fn span_recv(oid: u32, elem: &DataType, b: &[u8]) -> Option<Result<rustyelephant_core::adt::rangetypes::Span, PgError>> {
+    let (flags, mut rest) = b.split_first()?;
+    let mut bound = |inc: u8, inf: u8| -> Option<Bound> {
+        if flags & (inf | 0x01) != 0 {
+            return Some(Bound { val: None, inc: false });
+        }
+        let len = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+        let v = rest.get(4..4usize.checked_add(len)?)?;
+        rest = &rest[4 + len..];
+        Some(Bound { val: Some(value_recv(elem, v)?), inc: flags & inc != 0 })
+    };
+    let (lower, upper) = (bound(0x02, 0x08)?, bound(0x04, 0x10)?);
+    if !rest.is_empty() {
+        return None;
+    }
+    Some(if flags & 0x01 != 0 { Ok(None) } else { rustyelephant_core::adt::rangetypes::make(oid, lower, upper) })
+}
+
+/// range_recv() and multirange_recv() of the built-in types
+fn range_recv(ty: &DataType, b: &[u8]) -> Result<Datum, PgError> {
+    use rustyelephant_core::adt::rangetypes as rt;
+    let bad = || PgError::new("22P03", "invalid binary range parameter");
+    let elem = rt::subtype(ty).ok_or_else(bad)?;
+    match ty {
+        DataType::Multirange(oid) => {
+            let range = rustyelephant_core::pgcat::get_multirange_range(*oid);
+            let mut spans = Vec::new();
+            let n = u32::from_be_bytes(b.get(..4).ok_or_else(bad)?.try_into().map_err(|_| bad())?);
+            let mut rest = &b[4..];
+            for _ in 0..n {
+                let len = u32::from_be_bytes(rest.get(..4).ok_or_else(bad)?.try_into().map_err(|_| bad())?) as usize;
+                let v = rest.get(4..4usize.saturating_add(len)).ok_or_else(bad)?;
+                rest = &rest[4 + len..];
+                spans.push(span_recv(range, &elem, v).ok_or_else(bad)??);
+            }
+            if rest.is_empty() { rt::multirange(*oid, spans) } else { Err(bad()) }
+        }
+        t => Ok(rt::range(t.oid(), span_recv(t.oid(), &elem, b).ok_or_else(bad)??)),
+    }
 }
 
 /// json_recv / jsonb_recv (whose binary format has a version byte), or a
@@ -575,7 +640,15 @@ fn array_recv(elem: &DataType, b: &[u8]) -> Option<Datum> {
         }
         let v = b.get(pos..pos + len as usize)?;
         pos += len as usize;
-        items.push(match elem {
+        items.push(value_recv(elem, v)?);
+    }
+    Some(Datum::Array(std::sync::Arc::new(rustyelephant_core::types::ArrayVal { lower, items, elem_oid: elem.oid(), vector: false })))
+}
+
+/// The receive functions of what arrays and ranges are of
+fn value_recv(elem: &DataType, v: &[u8]) -> Option<Datum> {
+        Some(match elem {
+            DataType::Range(_) | DataType::Multirange(_) => range_recv(elem, v).ok()?,
             DataType::Bool => Datum::Bool(*v.first()? != 0),
             DataType::Int2 => Datum::Int2(i16::from_be_bytes(v.try_into().ok()?)),
             DataType::Int4 => Datum::Int4(i32::from_be_bytes(v.try_into().ok()?)),
@@ -587,9 +660,7 @@ fn array_recv(elem: &DataType, b: &[u8]) -> Option<Datum> {
             t if t.is_string() => Datum::Text(String::from_utf8(v.to_vec()).ok()?),
             DataType::Json | DataType::Jsonb | DataType::JsonPath => json_recv(v, elem, true).ok()?,
             t => datetime_recv(t, v)?,
-        });
-    }
-    Some(Datum::Array(std::sync::Arc::new(rustyelephant_core::types::ArrayVal { lower, items, elem_oid: elem.oid(), vector: false })))
+        })
 }
 
 /// date_send / time_send / timestamp_send / interval_send
@@ -914,6 +985,17 @@ fn decode_params(portal: &Portal<Statement>, types: &[DataType]) -> PgWireResult
                     Some(b) => Some(Datum::Numeric(numeric_recv(&b).ok_or_else(|| {
                         user_error(PgError::new("22P03", "invalid binary numeric parameter"))
                     })?)),
+                }
+            }
+            DataType::Range(o) | DataType::Multirange(o) if o < rustyelephant_core::pgcat::FIRST_NORMAL_OID => {
+                let binary = portal.parameter_format.format_for(i) == FieldFormat::Binary;
+                match portal.parameters.get(i).cloned().flatten() {
+                    None => None,
+                    Some(b) if binary => Some(range_recv(&dt, &b).map_err(user_error)?),
+                    Some(b) => {
+                        let s = std::str::from_utf8(&b).map_err(|_| user_error(PgError::new("22021", "invalid byte sequence for encoding \"UTF8\"")))?;
+                        Some(rustyelephant_core::types::datum_from_text(s, &dt).map_err(user_error)?)
+                    }
                 }
             }
             // the session knows them

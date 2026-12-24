@@ -302,6 +302,7 @@ impl Found<'_> {
         for t in cat.types.list().into_iter().filter(|t| t.own() && t.oid != oid) {
             match &t.kind {
                 crate::pgtype::Kind::Domain(d) if uses(&d.base) || d.checks.iter().any(|c| in_expr(&c.expr)) => v.push((t.oid, Object::Type(t.oid))),
+                crate::pgtype::Kind::Range(r) if uses(&r.subtype) => v.push((t.oid, Object::Type(t.oid))),
                 crate::pgtype::Kind::Composite(c) => v.extend(c.desc.iter().filter(|c| uses(&c.1)).map(|c| (t.oid, Object::Attribute(t.oid, c.0.clone())))),
                 _ => {}
             }
@@ -332,7 +333,14 @@ impl Found<'_> {
                 v.extend(cat.functions.values().filter(|f| here(&f.name)).map(|f| (f.oid, Object::Function(f.oid))));
                 v.extend(cat.types.list().into_iter().filter(|t| t.own() && here(&t.key)).map(|t| (t.oid, Object::Type(t.oid))));
             }
-            Object::Type(o) => v.extend(self.users_of_type(*o)),
+            Object::Type(o) => {
+                v.extend(self.users_of_type(*o));
+                // the multirange type goes with it
+                let m = crate::pgcat::get_range_multirange(*o);
+                if m >= crate::pgcat::FIRST_NORMAL_OID {
+                    v.push((m, Object::Type(m)));
+                }
+            }
             Object::Column(t, c) => v.extend(crate::views::views_using_column(cat, t, c).into_iter().map(|n| (cat.views[&n].oid, Object::View(n)))),
             Object::Table(k) => {
                 v.extend(cat.tables.get(k).into_iter().flat_map(|t| cat.children_of(t.oid)).map(|c| (c.oid, Object::Table(c.name.clone()))));
@@ -447,6 +455,8 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
         found.visit(o.clone(), String::new());
     }
     let goes = |o: &Object| match o {
+        // a multirange type goes with its range type
+        Object::Type(t) => cat.types.get(*t).and_then(|t| t.range_of()).is_some_and(|r| found.seen.contains(&Object::Type(r))),
         // a partition goes with its table
         Object::Table(t) => cat.tables.get(t).filter(|t| t.bound.is_some()).and_then(|t| cat.table_by_oid(*t.parents.first()?)).is_some_and(|p| found.seen.contains(&Object::Table(p.name.clone()))),
         Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Index(t, _) | Object::Policy(t, _) | Object::Part(_, Some(t)) => found.seen.contains(&Object::Table(t.clone())),
@@ -467,7 +477,7 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
     }
     use crate::ast::{AlterAction, AlterTableStmt};
     for (o, _) in &found.out {
-        if goes(o) && !matches!(o, Object::Table(_)) {
+        if goes(o) && !matches!(o, Object::Table(_) | Object::Type(_)) {
             continue;
         }
         let cat = db.catalog(txn, info)?;
@@ -548,6 +558,7 @@ pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, list: &
         Object::Table(t) => cat.tables.get(t).filter(|t| t.bound.is_some()).and_then(|t| cat.table_by_oid(*t.parents.first()?)).is_some_and(|p| found.seen.contains(&Object::Table(p.name.clone()))),
         Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Index(t, _) | Object::Policy(t, _) | Object::Part(_, Some(t)) => table_goes(t),
         Object::Attribute(t, _) => found.seen.contains(&Object::Type(*t)),
+        Object::Type(t) => cat.types.get(*t).and_then(|t| t.range_of()).is_some_and(|r| found.seen.contains(&Object::Type(r))),
         _ => false,
     };
     let extra: Vec<&(Object, String)> = found.out.iter().rev().filter(|(o, _)| !matches!(o, Object::Schema(_)) && !goes(o)).collect();

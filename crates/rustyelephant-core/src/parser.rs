@@ -2693,8 +2693,37 @@ impl<'a> Parser<'a> {
                 self.expect(&Token::RParen)?;
                 return Ok(Statement::CreateType { name, def: TypeDef::Enum(labels) });
             }
-            if self.is_kw("range") {
-                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "CREATE TYPE ... AS RANGE is not implemented yet"));
+            if self.eat_kw("range") {
+                // definition
+                self.expect(&Token::LParen)?;
+                let mut attrs = Vec::new();
+                loop {
+                    let loc = self.loc();
+                    let name = self.label()?;
+                    let value = if self.eat_op("=") {
+                        let loc = self.loc();
+                        Some(match self.peek().clone() {
+                            Token::String(s) => {
+                                self.next();
+                                TypeName { name: s, typmod: None, scale: None, loc }
+                            }
+                            Token::Integer(n) | Token::Float(n) => {
+                                self.next();
+                                TypeName { name: n, typmod: None, scale: None, loc }
+                            }
+                            _ if name == "subtype" => self.type_name()?,
+                            _ => self.any_type_name()?,
+                        })
+                    } else {
+                        None
+                    };
+                    attrs.push(crate::ast::RangeAttr { name, value, loc });
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RParen)?;
+                return Ok(Statement::CreateType { name, def: TypeDef::Range(attrs) });
             }
             self.expect(&Token::LParen)?;
             let mut attrs = Vec::new();

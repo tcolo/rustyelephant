@@ -109,6 +109,23 @@ pub enum Kind {
     Enum(Vec<Label>),
     Domain(Domain),
     Composite(Composite),
+    Range(Range),
+    /// of this range type; its constructors, without arguments, of a range,
+    /// and of an array of them
+    Multirange { range: u32, make: [u32; 3] },
+}
+
+/// A pg_range row
+#[derive(Debug, Clone, PartialEq)]
+pub struct Range {
+    pub subtype: DataType,
+    pub multirange: u32,
+    pub collation: u32,
+    pub opclass: u32,
+    /// subtype_diff: a function's oid, or 0
+    pub diff: u32,
+    /// its constructors, with two and three arguments
+    pub make: [u32; 2],
 }
 
 /// A pg_type row
@@ -142,6 +159,19 @@ impl UserType {
             _ => None,
         }
     }
+    pub fn range(&self) -> Option<&Range> {
+        match &self.kind {
+            Kind::Range(r) => Some(r),
+            _ => None,
+        }
+    }
+    /// The range type that a multirange type belongs to
+    pub fn range_of(&self) -> Option<u32> {
+        match self.kind {
+            Kind::Multirange { range, .. } => Some(range),
+            _ => None,
+        }
+    }
     /// made by CREATE TYPE or CREATE DOMAIN
     pub fn own(&self) -> bool {
         self.composite().is_none_or(|c| c.alone)
@@ -152,6 +182,8 @@ impl UserType {
             Kind::Enum(_) => 'e',
             Kind::Domain(_) => 'd',
             Kind::Composite(_) => 'c',
+            Kind::Range(_) => 'r',
+            Kind::Multirange { .. } => 'm',
         }
     }
     /// getObjectDescription()
@@ -172,6 +204,7 @@ pub struct Types {
     arrays: HashMap<u32, u32>,
     /// from a label's oid to its type
     labels: HashMap<u32, u32>,
+    ranges: Vec<u32>,
     /// labels that cannot be used yet
     new_labels: Vec<u32>,
 }
@@ -189,7 +222,17 @@ impl Types {
         for l in t.enum_labels() {
             self.labels.insert(l.oid, t.oid);
         }
+        if matches!(t.kind, Kind::Range(_) | Kind::Multirange { .. }) && !self.ranges.contains(&t.oid) {
+            self.ranges.push(t.oid);
+        }
         self.all.insert(t.oid, t);
+    }
+    /// The keys of the range and multirange types
+    pub fn ranges(&self) -> impl Iterator<Item = &str> {
+        self.ranges.iter().filter_map(|o| self.all.get(o)).map(|t| t.key.as_str())
+    }
+    pub fn has_ranges(&self) -> bool {
+        !self.ranges.is_empty()
     }
     pub fn has_enums(&self) -> bool {
         !self.labels.is_empty()
@@ -260,6 +303,8 @@ pub fn data_type(oid: u32) -> Option<DataType> {
         Kind::Enum(_) => DataType::Enum(oid),
         Kind::Domain(_) => DataType::Domain(oid),
         Kind::Composite(_) => DataType::Composite(oid),
+        Kind::Range(_) => DataType::Range(oid),
+        Kind::Multirange { .. } => DataType::Multirange(oid),
     })
 }
 
@@ -300,6 +345,7 @@ pub fn has_domain(t: &DataType) -> bool {
         DataType::Domain(_) => true,
         DataType::Array(e) => has_domain(e),
         DataType::Composite(oid) => row_desc(*oid).is_some_and(|d| d.iter().any(|c| has_domain(&c.1))),
+        DataType::Range(o) | DataType::Multirange(o) if *o >= pgcat::FIRST_NORMAL_OID => crate::adt::rangetypes::subtype(t).is_some_and(|s| has_domain(&s)),
         _ => false,
     }
 }
@@ -307,7 +353,7 @@ pub fn has_domain(t: &DataType) -> bool {
 /// Does the type have to do with this one?
 pub fn mentions(t: &DataType, oid: u32) -> bool {
     match t {
-        DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) => *o == oid,
+        DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) | DataType::Range(o) | DataType::Multirange(o) => *o == oid,
         DataType::Array(e) => mentions(e, oid),
         _ => false,
     }
@@ -378,6 +424,13 @@ pub fn array_name(types: &Types, key: &str) -> String {
 // pg_type rows for the resolution of operators and functions
 // ----------------------------------------------------------------------
 
+/// typalign of a range type, from that of its subtype
+fn range_align(t: &UserType) -> char {
+    let range = t.range_of().and_then(get);
+    let sub = range.as_deref().unwrap_or(t).range().and_then(|r| pgcat::type_row(r.subtype.oid()));
+    if sub.is_some_and(|s| s.align == 'd') { 'd' } else { 'i' }
+}
+
 /// SearchSysCache(TYPEOID) for a user's type. The rows live as long as the
 /// process, like the built-in ones; there is one for each that was asked for
 pub fn row(oid: u32) -> Option<&'static PgType> {
@@ -388,6 +441,8 @@ pub fn row(oid: u32) -> Option<&'static PgType> {
     let key = if elem.is_some() { names::beside(&t.key, &t.array_name) } else { t.key.clone() };
     let base = t.domain().map(|d| pgcat::type_row(base_type(&d.base).oid())).unwrap_or_default();
     let mark = (oid, key, base.map_or(t.typtype() as u32, |b| b.oid));
+    // (it asks for other rows)
+    let align = range_align(&t);
     let mut rows = ROWS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = rows.get(&mark) {
         return Some(r);
@@ -399,6 +454,7 @@ pub fn row(oid: u32) -> Option<&'static PgType> {
             let c = match (base, &t.kind) {
                 (Some(b), _) => (b.align, b.collation, b.delim),
                 (None, Kind::Composite(_)) => ('d', 0, ','),
+                (None, Kind::Range(_) | Kind::Multirange { .. }) => (align, 0, ','),
                 _ => ('i', 0, ','),
             };
             PgType { elem: e, align: if c.0 == 'd' { 'd' } else { 'i' }, collation: c.1, delim: c.2, ..plain }
@@ -406,6 +462,8 @@ pub fn row(oid: u32) -> Option<&'static PgType> {
         (None, Kind::Shell) => PgType { len: 4, byval: true, typtype: 'p', category: 'P', input: "shell_in", output: "shell_out", align: 'i', storage: 'p', ..plain },
         (None, Kind::Enum(_)) => PgType { len: 4, byval: true, typtype: 'e', category: 'E', array: t.array_oid, input: "enum_in", output: "enum_out", align: 'i', storage: 'p', ..plain },
         (None, Kind::Composite(_)) => PgType { typtype: 'c', category: 'C', array: t.array_oid, input: "record_in", output: "record_out", ..plain },
+        (None, Kind::Range(_)) => PgType { typtype: 'r', category: 'R', array: t.array_oid, input: "range_in", output: "range_out", align, ..plain },
+        (None, Kind::Multirange { .. }) => PgType { typtype: 'm', category: 'R', array: t.array_oid, input: "multirange_in", output: "multirange_out", align, ..plain },
         (None, Kind::Domain(_)) => {
             let b = base?;
             PgType { len: b.len, byval: b.byval, typtype: 'd', category: b.category, delim: b.delim, array: t.array_oid, input: "domain_in", output: b.output, align: b.align, storage: b.storage, collation: b.collation, ..plain }
@@ -442,6 +500,7 @@ pub fn enum_in(oid: u32, s: &str) -> PgResult<Datum> {
 pub fn is_users(t: &DataType) -> bool {
     match t {
         DataType::Enum(_) | DataType::Domain(_) | DataType::Composite(_) => true,
+        DataType::Range(o) | DataType::Multirange(o) => *o >= pgcat::FIRST_NORMAL_OID,
         DataType::Array(e) => is_users(e),
         _ => false,
     }
@@ -457,6 +516,16 @@ pub fn unsettled_type(t: &DataType) -> bool {
 pub fn settle(d: &mut Datum) {
     match d {
         Datum::Enum(..) => *d = Datum::Text(d.to_text().unwrap_or_default()),
+        Datum::Range(r) if r.span.iter().flat_map(bounds).any(unsettled) => {
+            let mut v = (**r).clone();
+            v.span.iter_mut().for_each(settle_bounds);
+            *r = Arc::new(v);
+        }
+        Datum::Multirange(m) if m.ranges.iter().flat_map(bounds).any(unsettled) => {
+            let mut v = (**m).clone();
+            v.ranges.iter_mut().for_each(settle_bounds);
+            *m = Arc::new(v);
+        }
         Datum::Array(a) if a.items.iter().any(unsettled) => {
             let mut v = (**a).clone();
             v.items.iter_mut().for_each(settle);
@@ -472,11 +541,23 @@ pub fn settle(d: &mut Datum) {
     }
 }
 
+type Bounds = (crate::adt::rangetypes::Bound, crate::adt::rangetypes::Bound);
+
+fn bounds((l, u): &Bounds) -> impl Iterator<Item = &Datum> {
+    l.val.iter().chain(&u.val)
+}
+
+fn settle_bounds((l, u): &mut Bounds) {
+    l.val.iter_mut().chain(&mut u.val).for_each(settle);
+}
+
 fn unsettled(d: &Datum) -> bool {
     match d {
         Datum::Enum(..) => true,
         Datum::Array(a) => a.items.iter().any(unsettled),
         Datum::Record(r) => r.typ != 0 || r.vals.iter().any(unsettled),
+        Datum::Range(r) => r.span.iter().flat_map(bounds).any(unsettled),
+        Datum::Multirange(m) => m.ranges.iter().flat_map(bounds).any(unsettled),
         _ => false,
     }
 }
@@ -530,6 +611,11 @@ pub fn save(t: &UserType) -> String {
                 v.extend([c.name.clone(), c.oid.to_string(), c.expr.to_sql(), c.valid.to_string(), opt(&c.comment)]);
             }
         }
+        Kind::Range(r) => {
+            v.push(r.subtype.stored());
+            v.extend([r.multirange, r.collation, r.opclass, r.diff, r.make[0], r.make[1]].map(|n| n.to_string()));
+        }
+        Kind::Multirange { range, make } => v.extend([*range, make[0], make[1], make[2]].map(|n| n.to_string())),
         Kind::Composite(c) => {
             v.push(c.relid.to_string());
             for (n, ty) in c.desc.iter() {
@@ -547,6 +633,9 @@ fn sketch(oid: u32, v: &[String]) -> Option<UserType> {
         "p" => Kind::Shell,
         "e" => Kind::Enum(vec![]),
         "d" => Kind::Domain(Domain { base: DataType::Text, default: None, not_null: None, checks: vec![] }),
+        // (what these are of is needed to read values, so it comes at once)
+        "r" => Kind::Range(Range { subtype: DataType::Void, multirange: v.get(6)?.parse().ok()?, collation: 0, opclass: 0, diff: 0, make: [0; 2] }),
+        "m" => Kind::Multirange { range: v.get(5)?.parse().ok()?, make: [0; 3] },
         "c" => Kind::Composite(Composite { relid: 0, desc: Default::default(), alone: true, comments: vec![] }),
         _ => return None,
     };
@@ -577,6 +666,14 @@ fn whole(mut t: UserType, v: &[String]) -> PgResult<UserType> {
                 let [name, oid, expr, valid, comment] = c else { return Err(bad()) };
                 d.checks.push(DomainCheck { name: name.clone(), oid: num(oid)?, expr: crate::parser::parse_expr(expr)?, valid: valid == "true", comment: given(comment) });
             }
+        }
+        Kind::Range(r) => {
+            let [sub, multirange, collation, opclass, diff, two, three] = v else { return Err(bad()) };
+            *r = Range { subtype: ty(sub)?, multirange: num(multirange)?, collation: num(collation)?, opclass: num(opclass)?, diff: num(diff)?, make: [num(two)?, num(three)?] };
+        }
+        Kind::Multirange { make, .. } => {
+            let [_, none, one, array] = v else { return Err(bad()) };
+            *make = [num(none)?, num(one)?, num(array)?];
         }
         Kind::Composite(k) => {
             let [relid, attrs @ ..] = v else { return Err(bad()) };
