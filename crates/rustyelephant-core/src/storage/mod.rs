@@ -1246,6 +1246,40 @@ impl Storage {
         Ok((out, last))
     }
 
+    /// The least and the greatest value, not NULL, of the first column of a
+    /// tree's keys
+    pub fn ends(&self, txn: &Txn, tree: TreeId) -> PgResult<Option<(crate::types::Datum, crate::types::Datum)>> {
+        let mut g = self.lock();
+        if !g.bt.has_tree(tree) {
+            return Ok(None);
+        }
+        let (bt, v) = g.split();
+        let (mut first, mut last) = (None, None);
+        bt.for_each_range_while(tree, &KeyRange::default(), &mut |t| {
+            if v.read_version(t, txn.own(), txn.snapshot.get()).is_some() {
+                first = t.key.first().cloned();
+            }
+            first.is_none()
+        })?;
+        bt.for_each_back(tree, &mut |t| {
+            if !t.key.first().is_none_or(|k| k.is_null()) && v.read_version(t, txn.own(), txn.snapshot.get()).is_some() {
+                last = t.key.first().cloned();
+            }
+            last.is_none()
+        })?;
+        Ok(first.zip(last))
+    }
+
+    /// The first rows of a tree, of about `n` tuples, and how many times as
+    /// many there may be in all of it
+    pub fn sample(&self, txn: &Txn, tree: TreeId, n: usize) -> PgResult<(Vec<Row>, f64)> {
+        let (rows, more) = self.scan_first(txn, tree, n)?;
+        let Some(last) = more else { return Ok((rows, 1.0)) };
+        let mut g = self.lock();
+        let (before, all) = g.bt.leaves(tree, &last)?;
+        Ok((rows, all as f64 / before.max(1) as f64))
+    }
+
     /// Visible rows whose keys follow `key`.
     pub fn scan_after(&self, txn: &Txn, tree: TreeId, key: Key) -> PgResult<Vec<Row>> {
         let range = KeyRange { lo: Some((key, false)), hi: None };

@@ -1282,6 +1282,33 @@ pub(crate) fn check_setting(name: &str, value: &str) -> PgResult<String> {
             Ok(n) => return pg_err!(code::INVALID_PARAMETER_VALUE, "{n} is outside the valid range for parameter \"{name}\" (1 .. 2147483647)"),
             Err(_) => return pg_err!(code::INVALID_PARAMETER_VALUE, "invalid value for parameter \"{name}\": \"{value}\""),
         },
+        // the planner's (guc_parameters.dat)
+        "seq_page_cost" | "random_page_cost" | "cpu_tuple_cost" | "cpu_index_tuple_cost" | "cpu_operator_cost" | "hash_mem_multiplier" => {
+            let (least, most, range) = if name == "hash_mem_multiplier" { (1.0, 1000.0, "1 .. 1000") } else { (0.0, f64::MAX, "0 .. 1.79769e+308") };
+            match value.trim().parse::<f64>() {
+                Ok(n) if n >= least && n <= most => crate::types::float_out(n),
+                Ok(n) => return pg_err!(code::INVALID_PARAMETER_VALUE, "{} is outside the valid range for parameter \"{name}\" ({range})", crate::types::float_out(n)),
+                Err(_) => return pg_err!(code::INVALID_PARAMETER_VALUE, "invalid value for parameter \"{name}\": \"{value}\""),
+            }
+        }
+        "work_mem" | "effective_cache_size" => {
+            let (unit, least, label) = if name == "work_mem" { (1024.0, 64.0, " kB") } else { (8192.0, 1.0, "") };
+            let Some(bytes) = crate::costsize::memory_setting(value, unit) else {
+                let e = PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"{name}\": \"{value}\""));
+                return Err(if value.trim_start().starts_with(|c: char| c.is_ascii_digit()) { e.with_hint("Valid units for this parameter are \"B\", \"kB\", \"MB\", \"GB\", and \"TB\".") } else { e });
+            };
+            let n = (bytes / unit).round_ties_even();
+            if n < least || n > 2147483647.0 {
+                return pg_err!(code::INVALID_PARAMETER_VALUE, "{n}{label} is outside the valid range for parameter \"{name}\" ({least}{label} .. 2147483647{label})");
+            }
+            let kb = n * unit / 1024.0;
+            let units = [("TB", 1073741824.0), ("GB", 1048576.0), ("MB", 1024.0), ("kB", 1.0)];
+            units.iter().find(|u| kb % u.1 == 0.0).map_or_else(String::new, |(u, n)| format!("{}{u}", kb / n))
+        }
+        n if n.starts_with("enable_") && crate::guc_names::known(n) => match crate::roles::parse_bool(value) {
+            Some(b) => if b { "on" } else { "off" }.to_string(),
+            None => return pg_err!(code::INVALID_PARAMETER_VALUE, "parameter \"{name}\" requires a Boolean value"),
+        },
         "md5_password_warnings" | "row_security" => match crate::roles::parse_bool(value) {
             Some(b) => if b { "on" } else { "off" }.to_string(),
             None => return pg_err!(code::INVALID_PARAMETER_VALUE, "parameter \"{name}\" requires a Boolean value"),
@@ -1556,6 +1583,14 @@ pub(crate) fn default_settings() -> BTreeMap<String, String> {
         ("search_path", "\"$user\", public"),
         ("row_security", "on"),
         ("default_statistics_target", "100"),
+        ("seq_page_cost", "1"),
+        ("random_page_cost", "4"),
+        ("cpu_tuple_cost", "0.01"),
+        ("cpu_index_tuple_cost", "0.005"),
+        ("cpu_operator_cost", "0.0025"),
+        ("effective_cache_size", "4GB"),
+        ("work_mem", "4MB"),
+        ("hash_mem_multiplier", "2"),
         ("transaction_isolation", "read committed"),
         ("transaction_read_only", "off"),
         ("transaction_deferrable", "off"),
@@ -1571,6 +1606,30 @@ pub(crate) fn default_settings() -> BTreeMap<String, String> {
         ("enable_indexscan", "on"),
         ("rustyelephant.diamond_join", "on"),
         ("rustyelephant.vectorize", "on"),
+        ("enable_bitmapscan", "on"),
+        ("enable_async_append", "on"),
+        ("enable_distinct_reordering", "on"),
+        ("enable_eager_aggregate", "on"),
+        ("enable_gathermerge", "on"),
+        ("enable_group_by_reordering", "on"),
+        ("enable_incremental_sort", "on"),
+        ("enable_memoize", "on"),
+        ("enable_parallel_append", "on"),
+        ("enable_parallel_hash", "on"),
+        ("enable_partition_pruning", "on"),
+        ("enable_partitionwise_aggregate", "off"),
+        ("enable_partitionwise_join", "off"),
+        ("enable_presorted_aggregate", "on"),
+        ("enable_self_join_elimination", "on"),
+        ("enable_tidscan", "on"),
+        ("enable_hashagg", "on"),
+        ("enable_hashjoin", "on"),
+        ("enable_indexonlyscan", "on"),
+        ("enable_material", "on"),
+        ("enable_mergejoin", "on"),
+        ("enable_nestloop", "on"),
+        ("enable_seqscan", "on"),
+        ("enable_sort", "on"),
         ("bytea_output", "hex"),
         ("statement_timeout", "0"),
         ("lock_timeout", "0"),
@@ -3902,7 +3961,10 @@ pub(crate) fn explain_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &S
         crate::exec::run_discard(&q, &ctx)?;
         run = Some((&instr, start.elapsed()));
     }
-    let lines = crate::explain::explain(cat, &reg, o, &crate::explain::Statement { query: &q, modify, ctes: &ctes, params, param_types, planning, run });
+    let size = |t: &Table| crate::statistics::live_size(storage, txn, t).unwrap_or((0.0, 0.0));
+    let ends = |tree: u32| storage.ends(txn, tree).ok().flatten();
+    let costing = crate::explain::Costing { config: crate::costsize::Config::new(info), size: &size, ends: &ends };
+    let lines = crate::explain::explain(cat, &reg, o, &crate::explain::Statement { query: &q, modify, ctes: &ctes, params, param_types, planning, run, costing: &costing });
     Ok(explain_result(lines, o.format))
 }
 
@@ -3971,7 +4033,8 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
                 b.pop_scope();
                 planned_conflict = Some(crate::conflict::plan(cat, &rel, &target, c, a, |ci| items[given + update_set.iter().position(|&x| x == ci).expect("listed above")].column)?);
             }
-            modify = Some(Modify { operation: "Insert", table: target.table.name.clone(), alias: shown(&rel, &target, i.alias.as_deref()), family: false, computed: false, conflict: None });
+            let missing = target.table.columns.iter().enumerate().filter(|(k, _)| !targets.contains(k)).map(|(_, c)| c.ty.clone()).collect();
+            modify = Some(Modify { extra: missing, sets: vec![], into: targets.iter().map(|k| target.table.columns[*k].ty.clone()).collect(), returning: !i.returning.is_empty(), operation: "Insert", table: target.table.name.clone(), alias: shown(&rel, &target, i.alias.as_deref()), family: false, computed: false, conflict: None });
             conflict_columns = crate::conflict::columns(target.table);
             match &i.source {
                 InsertSource::Select(s) => optimizer::optimize_query(b.bind_insert_select(s)?, cat, ps),
@@ -4001,14 +4064,24 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
         Statement::Update(u) => {
             let rel = open(&u.table, u.table_loc)?;
             b.record_views(&rel)?;
-            let mut target = crate::rewrite::resolve(cat, info, rel, Command::Update, &mut update_items(&rel, u)?)?;
+            let mut items = update_items(&rel, u)?;
+            let extra: Vec<DataType> = items.iter().map(|i| rel.column(i.column).1.clone()).collect();
+            // (only for the costs, so that an error in it is not shown here)
+            let mut sets = Vec::new();
+            if u.from.is_empty() && matches!(rel, TargetRel::Table(_)) {
+                rel.push_scope(b, u.alias.as_deref());
+                let bound = crate::conflict::bind_set(b, &rel, u).unwrap_or_default();
+                b.pop_scope();
+                sets = bound.into_iter().filter_map(|(_, s)| if let crate::conflict::SetTo::Expr(e) = s { Some(optimizer::expr(e, cat, ps)) } else { None }).collect();
+            }
+            let mut target = crate::rewrite::resolve(cat, info, rel, Command::Update, &mut items)?;
             if target.secured(cat, info)? {
                 let mode = needed_mode(cat, info, &target, &b.params, stmt)?;
                 target.secure(b, mode, Access::Update)?;
             }
             target.with_family(cat, info, u.only)?;
             b.record_virtual(target.table)?;
-            modify = Some(Modify { operation: "Update", table: target.table.name.clone(), alias: shown(&rel, &target, u.alias.as_deref()), family: target.family.is_some(), computed: u.computes(), conflict: None });
+            modify = Some(Modify { into: extra.clone(), returning: !u.returning.is_empty(), extra, sets, operation: "Update", table: target.table.name.clone(), alias: shown(&rel, &target, u.alias.as_deref()), family: target.family.is_some(), computed: u.computes(), conflict: None });
             if u.from.is_empty() {
                 target_scan(b, &rel, &target, u.alias.as_deref(), &u.where_clause)?
             } else {
@@ -4027,7 +4100,7 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
             }
             target.with_family(cat, info, d.only)?;
             b.record_virtual(target.table)?;
-            modify = Some(Modify { operation: "Delete", table: target.table.name.clone(), alias: shown(&rel, &target, d.alias.as_deref()), family: target.family.is_some(), computed: false, conflict: None });
+            modify = Some(Modify { extra: vec![], sets: vec![], into: vec![], returning: !d.returning.is_empty(), operation: "Delete", table: target.table.name.clone(), alias: shown(&rel, &target, d.alias.as_deref()), family: target.family.is_some(), computed: false, conflict: None });
             if d.using.is_empty() {
                 target_scan(b, &rel, &target, d.alias.as_deref(), &d.where_clause)?
             } else {
@@ -4042,7 +4115,7 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
             let p = crate::merge::plan(b, cat, info, m, a, ps)?;
             b.record_virtual(p.target.table)?;
             let rel = open(&m.table, m.table_loc)?;
-            modify = Some(Modify { operation: "Merge", table: p.target.table.name.clone(), alias: shown(&rel, &p.target, m.alias.as_deref()), family: p.target.family.is_some(), computed: false, conflict: None });
+            modify = Some(Modify { extra: vec![], sets: vec![], into: vec![], returning: !m.returning.is_empty(), operation: "Merge", table: p.target.table.name.clone(), alias: shown(&rel, &p.target, m.alias.as_deref()), family: p.target.family.is_some(), computed: false, conflict: None });
             p.query
         }
         _ => return pg_err!(code::FEATURE_NOT_SUPPORTED, "EXPLAIN of this statement is not implemented yet"),

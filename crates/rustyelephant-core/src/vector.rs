@@ -98,6 +98,11 @@ pub fn describe(path: &str) -> PgResult<Vec<(String, DataType)>> {
     Ok(f.fields().iter().map(|f| (f.name.clone(), type_of(f.kind))).collect())
 }
 
+/// The number of rows in a file, for the estimates of EXPLAIN
+pub fn count(path: &str) -> Option<f64> {
+    File::open(path.as_ref()).ok().map(|f| f.rows() as f64)
+}
+
 /// COPY TO (FORMAT vortex)
 pub fn write_file(path: &str, columns: &[(String, DataType)], rows: &[Row]) -> PgResult<()> {
     if !path.starts_with('/') {

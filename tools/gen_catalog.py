@@ -347,3 +347,20 @@ print("pub static RANGES: &[PgRange] = &[")
 for r in ranges:
     print(f"    PgRange {{ typid: {toid(r['rngtypid'])}, subtype: {toid(r['rngsubtype'])}, multitypid: {toid(r['rngmultitypid'])} }},")
 print("];")
+print()
+print("/// What the planner knows of the operators: oprrest and oprjoin, by oid")
+print("pub static OPERATOR_SELECTIVITY: &[(u32, &str, &str)] = &[")
+for o in sorted(ops, key=lambda o: int(o["oid"])):
+    rest, join = ("" if o.get(k) in (None, "-", "0") else o[k] for k in ("oprrest", "oprjoin"))
+    if rest or join:
+        print(f"    ({o['oid']}, {rs_str(rest)}, {rs_str(join)}),")
+print("];")
+print()
+print("/// Functions whose cost or number of rows is not the default: procost and")
+print("/// prorows, by oid")
+print("pub static PROC_COSTS: &[(u32, f32, f32)] = &[")
+for p in sorted(procs, key=lambda p: int(p["oid"])):
+    cost, rows = float(p["procost"]), float(p["prorows"])
+    if cost != 1 or rows != 0:
+        print(f"    ({p['oid']}, {cost!r}, {rows!r}),")
+print("];")
