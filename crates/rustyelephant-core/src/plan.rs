@@ -90,6 +90,7 @@ pub enum ScalarFunc {
     Bit(crate::adt::varbit::BitOp),
     Bytea(crate::adt::bytea::ByteaOp),
     Json(crate::adt::json::JsonOp),
+    JsonPath(crate::adt::jsonpath_exec::PathOp),
     Substr,
     Btrim,
     Ltrim,

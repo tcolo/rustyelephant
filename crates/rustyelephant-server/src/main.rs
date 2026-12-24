@@ -502,9 +502,9 @@ fn datum_send(d: &Datum) -> Option<Vec<u8>> {
 /// text parameter
 fn json_recv(b: &[u8], ty: &DataType, binary: bool) -> Result<Datum, PgError> {
     let b = match (ty, binary) {
-        (DataType::Jsonb, true) => match b.split_first() {
+        (DataType::Jsonb | DataType::JsonPath, true) => match b.split_first() {
             Some((1, rest)) => rest,
-            v => return Err(PgError::new("XX000", format!("unsupported jsonb version number {}", v.map_or(0, |x| *x.0)))),
+            v => return Err(PgError::new("XX000", format!("unsupported {} version number {}", ty.name(), v.map_or(0, |x| *x.0)))),
         },
         _ => b,
     };
@@ -546,7 +546,7 @@ fn array_recv(elem: &DataType, b: &[u8]) -> Option<Datum> {
             DataType::Oid => Datum::Oid(u32::from_be_bytes(v.try_into().ok()?)),
             DataType::Numeric(_) => Datum::Numeric(numeric_recv(v)?),
             t if t.is_string() => Datum::Text(String::from_utf8(v.to_vec()).ok()?),
-            DataType::Json | DataType::Jsonb => json_recv(v, elem, true).ok()?,
+            DataType::Json | DataType::Jsonb | DataType::JsonPath => json_recv(v, elem, true).ok()?,
             t => datetime_recv(t, v)?,
         });
     }
@@ -627,6 +627,8 @@ fn encode_rows(fields: Arc<Vec<FieldInfo>>, rows: Vec<Vec<Datum>>) -> PgWireResu
                 Datum::Float4(v) => encoder.encode_field_with_type_and_format(v, &ty, FieldFormat::Binary, &opts)?,
                 Datum::Float8(v) => encoder.encode_field_with_type_and_format(v, &ty, FieldFormat::Binary, &opts)?,
                 Datum::Numeric(n) => encoder.encode_field_with_type_and_format(&NumericWire(n.clone()), &ty, FieldFormat::Binary, &opts)?,
+                // jsonpath_send: a version byte, then the text
+                Datum::Text(v) if ty == Type::JSONPATH => encoder.encode_field_with_type_and_format(&RawWire([&[1], v.as_bytes()].concat()), &ty, FieldFormat::Binary, &opts)?,
                 Datum::Text(v) => encoder.encode_field_with_type_and_format(v, &ty, FieldFormat::Binary, &opts)?,
                 other => encoder.encode_field_with_type_and_format(&RawWire(datum_send(other).unwrap_or_default()), &ty, FieldFormat::Binary, &opts)?,
             }
@@ -842,7 +844,7 @@ fn decode_params(portal: &Portal<Statement>, types: &[DataType]) -> PgWireResult
                 }
             }
             DataType::Oid if portal.parameter_format.format_for(i) == FieldFormat::Binary => portal.parameter::<u32>(i, &ty)?.map(Datum::Oid),
-            DataType::Json | DataType::Jsonb => {
+            DataType::Json | DataType::Jsonb | DataType::JsonPath => {
                 let binary = portal.parameter_format.format_for(i) == FieldFormat::Binary;
                 match portal.parameters.get(i).cloned().flatten() {
                     None => None,

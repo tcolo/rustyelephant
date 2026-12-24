@@ -483,7 +483,7 @@ fn canonical_zone(name: &str) -> Option<String> {
 }
 
 /// Abbreviations accepted in timestamp input (subset of the Default set).
-fn abbrev(s: &str) -> Option<i32> {
+pub(crate) fn abbrev(s: &str) -> Option<i32> {
     Some(match s.to_ascii_lowercase().as_str() {
         "utc" | "gmt" | "z" | "zulu" | "ut" => 0,
         "est" => -5 * 3600,

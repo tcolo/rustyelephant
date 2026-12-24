@@ -23,6 +23,24 @@ fn float(d: &Datum) -> f64 {
     d.as_f64().unwrap_or(0.0)
 }
 
+/// initcap()
+pub fn initcap(s: &str) -> String {
+    let mut out = String::new();
+    let mut prev_alnum = false;
+    for c in s.chars() {
+        if prev_alnum { out.extend(c.to_lowercase()) } else { out.extend(c.to_uppercase()) }
+        prev_alnum = c.is_alphanumeric();
+    }
+    out
+}
+
+/// split_part(); `n` is not zero
+pub fn split_part(s: &str, sep: &str, n: i64) -> String {
+    let parts: Vec<&str> = if sep.is_empty() { vec![s] } else { s.split(sep).collect() };
+    let i = if n > 0 { n - 1 } else { parts.len() as i64 + n };
+    usize::try_from(i).ok().and_then(|i| parts.get(i)).map_or(String::new(), |x| x.to_string())
+}
+
 pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) -> PgResult<Datum> {
     use ScalarFunc as F;
     if let F::Dt(op) = f {
@@ -64,6 +82,12 @@ pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) 
     }
     if let F::Json(op) = f {
         return crate::adt::json::call(op, &a);
+    }
+    if let F::JsonPath(op) = f {
+        let mut warnings = vec![];
+        let r = crate::adt::jsonpath_exec::call(op, &a, &mut warnings);
+        session.warn(warnings);
+        return r;
     }
     if let F::Bytea(op) = f {
         return crate::adt::bytea::call(op, &a);
@@ -124,13 +148,7 @@ pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) 
         F::Lower => t(text(&a[0]).to_lowercase()),
         F::Upper => t(text(&a[0]).to_uppercase()),
         F::InitCap => {
-            let mut out = String::new();
-            let mut prev_alnum = false;
-            for c in text(&a[0]).chars() {
-                if prev_alnum { out.extend(c.to_lowercase()) } else { out.extend(c.to_uppercase()) }
-                prev_alnum = c.is_alphanumeric();
-            }
-            t(out)
+            t(initcap(&text(&a[0])))
         }
         F::Length => Ok(Datum::Int4(text(&a[0]).chars().count() as i32)),
         F::Reverse => t(text(&a[0]).chars().rev().collect()),
@@ -223,9 +241,7 @@ pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) 
             if n == 0 {
                 return pg_err!(code::INVALID_PARAMETER_VALUE, "field position must not be zero");
             }
-            let parts: Vec<&str> = if d.is_empty() { vec![s.as_str()] } else { s.split(d.as_str()).collect() };
-            let idx = if n > 0 { n - 1 } else { parts.len() as i64 + n };
-            t(parts.get(idx as usize).filter(|_| idx >= 0).map(|x| x.to_string()).unwrap_or_default())
+            t(split_part(&s, &d, n))
         }
         F::Abs | F::Round | F::Trunc | F::Floor | F::Ceil | F::Sign if ty.is_decimal() => {
             let n = a[0].as_numeric().unwrap();

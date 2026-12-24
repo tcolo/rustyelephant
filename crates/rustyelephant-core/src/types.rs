@@ -54,6 +54,8 @@ pub enum DataType {
     /// json: validated text
     Json,
     Jsonb,
+    /// the text that jsonpath_out() gives (adt/jsonpath.rs)
+    JsonPath,
     /// record: an anonymous row (ROW(...))
     Record,
     /// bit(n); 0: no length modifier
@@ -155,6 +157,7 @@ impl DataType {
             DataType::Array(e) => e.array_oid(),
             DataType::Json => 114,
             DataType::Jsonb => 3802,
+            DataType::JsonPath => 4072,
             DataType::Record => 2249,
             DataType::Bit(_) => 1560,
             DataType::Varbit(_) => 1562,
@@ -199,6 +202,7 @@ impl DataType {
             30 => DataType::OidVector,
             114 => DataType::Json,
             3802 => DataType::Jsonb,
+            4072 => DataType::JsonPath,
             2249 => DataType::Record,
             1560 => DataType::Bit(0),
             1562 => DataType::Varbit(None),
@@ -253,6 +257,7 @@ impl DataType {
             DataType::OidVector => 1013,
             DataType::Json => 199,
             DataType::Jsonb => 3807,
+            DataType::JsonPath => 4073,
             DataType::Record => 2287,
             DataType::Bit(_) => 1561,
             DataType::Varbit(_) => 1563,
@@ -318,6 +323,7 @@ impl DataType {
             DataType::Array(e) => format!("{}[]", e.name()),
             DataType::Json => "json".into(),
             DataType::Jsonb => "jsonb".into(),
+            DataType::JsonPath => "jsonpath".into(),
             DataType::Record => "record".into(),
             DataType::Bit(0) => "bit".into(),
             DataType::Bit(n) => format!("bit({n})"),
@@ -368,6 +374,7 @@ impl DataType {
             DataType::Array(e) => array_typname(e),
             DataType::Json => "json",
             DataType::Jsonb => "jsonb",
+            DataType::JsonPath => "jsonpath",
             DataType::Record => "record",
             DataType::Bit(_) => "bit",
             DataType::Varbit(_) => "varbit",
@@ -430,6 +437,7 @@ impl DataType {
             "oidvector" => DataType::OidVector,
             "json" => DataType::Json,
             "jsonb" => DataType::Jsonb,
+            "jsonpath" => DataType::JsonPath,
             "bool" | "boolean" => DataType::Bool,
             "int2" | "smallint" => DataType::Int2,
             "int" | "int4" | "integer" => DataType::Int4,
@@ -575,6 +583,7 @@ fn array_typname(e: &DataType) -> &'static str {
         DataType::Int2Vector => "_int2vector",
         DataType::Json => "_json",
         DataType::Jsonb => "_jsonb",
+        DataType::JsonPath => "_jsonpath",
         DataType::Bit(_) => "_bit",
         DataType::Varbit(_) => "_varbit",
         DataType::Bytea => "_bytea",
@@ -1081,6 +1090,7 @@ pub fn datum_from_text(s: &str, ty: &DataType) -> PgResult<Datum> {
         DataType::Bytea => crate::adt::bytea::datum(crate::adt::bytea::byteain(s)?),
         DataType::Json => crate::adt::json::json_in(s)?,
         DataType::Jsonb => crate::adt::json::datum(crate::adt::json::jsonb_in(s)?),
+        DataType::JsonPath => Datum::Text(crate::adt::jsonpath::jsonpath_in(s)?),
         DataType::Array(e) => array_in(s, e, &mut |v| datum_from_text(v, e))?,
         DataType::Varchar(n) => Datum::Text(check_length(s, *n, false)?),
         DataType::Char(n) => Datum::Text(check_length(s, Some(*n).filter(|n| *n > 0), true)?),
@@ -1170,7 +1180,7 @@ pub fn cast_datum(d: Datum, from: &DataType, to: &DataType, explicit: bool) -> P
     match (&d, to) {
         (Datum::Jsonb(j), DataType::Json) => return Ok(Datum::Text(j.to_text())),
         (Datum::Jsonb(j), _) if *to != DataType::Jsonb => return crate::adt::json::cast_jsonb(j, to),
-        (Datum::Text(s), DataType::Jsonb) => return datum_from_text(s, to),
+        (Datum::Text(s), DataType::Jsonb | DataType::JsonPath) => return datum_from_text(s, to),
         _ => {}
     }
     if from.is_datetime() || to.is_datetime() {

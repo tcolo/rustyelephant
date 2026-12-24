@@ -519,7 +519,7 @@ impl Jb {
         }
     }
 
-    fn is_scalar(&self) -> bool {
+    pub fn is_scalar(&self) -> bool {
         self.rank() < 4
     }
 
@@ -1566,6 +1566,8 @@ pub enum JsonSrf {
     ArrayElements { jsonb: bool, text: bool },
     Each { jsonb: bool, text: bool },
     ObjectKeys { jsonb: bool },
+    /// jsonb_path_query(), and its ..._tz variant (jsonpath_exec.rs)
+    PathQuery { tz: bool },
     /// json_to_record(), json_populate_record() and the set-returning
     /// ones; the first argument is the base record, whose description is
     /// the result's (for json_to_record, NULLs described by the column
@@ -1585,6 +1587,8 @@ impl JsonSrf {
             "each" => JsonSrf::Each { jsonb, text: false },
             "each_text" => JsonSrf::Each { jsonb, text: true },
             "object_keys" => JsonSrf::ObjectKeys { jsonb },
+            "path_query" if jsonb => JsonSrf::PathQuery { tz: false },
+            "path_query_tz" if jsonb => JsonSrf::PathQuery { tz: true },
             "to_record" => JsonSrf::Record { jsonb, set: false, populate: false },
             "to_recordset" => JsonSrf::Record { jsonb, set: true, populate: false },
             "populate_record" => JsonSrf::Record { jsonb, set: false, populate: true },
@@ -1598,6 +1602,7 @@ impl JsonSrf {
             JsonSrf::ArrayElements { jsonb, text } => (jsonb, if text { "array_elements_text" } else { "array_elements" }),
             JsonSrf::Each { jsonb, text } => (jsonb, if text { "each_text" } else { "each" }),
             JsonSrf::ObjectKeys { jsonb } => (jsonb, "object_keys"),
+            JsonSrf::PathQuery { tz } => (true, if tz { "path_query_tz" } else { "path_query" }),
             JsonSrf::Record { jsonb, set, populate } => (
                 jsonb,
                 match (populate, set) {
@@ -1766,7 +1771,7 @@ pub fn srf_rows(f: JsonSrf, a: &[Datum], ctx: &ExecCtx) -> PgResult<Vec<Datum>> 
             .map(|x| if x.is_object() { populate_record(base, x, ctx) } else { Err(invalid(format!("argument of {} must be an array of objects", f.name()))) })
             .collect();
     }
-    if a[0].is_null() {
+    if a.iter().any(|d| d.is_null()) {
         return Ok(vec![]);
     }
     let name = f.name();
@@ -1813,6 +1818,12 @@ pub fn srf_rows(f: JsonSrf, a: &[Datum], ctx: &ExecCtx) -> PgResult<Vec<Datum>> 
                 JVal::Arr(_) => bad(true),
                 _ => bad(false),
             }
+        }
+        JsonSrf::PathQuery { tz } => {
+            let mut warnings = vec![];
+            let r = super::jsonpath_exec::query(tz, a, &mut warnings);
+            ctx.session.warn(warnings);
+            r
         }
         JsonSrf::Record { .. } => unreachable!(),
     }

@@ -181,6 +181,13 @@ pub struct SessionInfo {
 }
 
 impl SessionInfo {
+    /// ereport(WARNING) from a function
+    pub fn warn(&self, messages: Vec<String>) {
+        if !messages.is_empty() {
+            self.calls.notices.lock().unwrap_or_else(|e| e.into_inner()).extend(messages.into_iter().map(|m| ("WARNING", m)));
+        }
+    }
+
     /// The value of a setting, which a function of the running statement may
     /// have changed
     pub fn setting(&self, name: &str) -> Option<String> {
@@ -2076,8 +2083,8 @@ impl<'a> Binder<'a> {
                     let bound = match self.bind_user_srf(name, args, *loc, &defs) {
                         Ok(Some(b)) => return Ok(b),
                         Ok(None) => {
-                            let b = self.bind_srf_args(name, args)?;
-                            self.bind_srf(name, b, &defs)
+                            let (b, argnames) = self.bind_srf_args(args)?;
+                            self.bind_srf(name, b, &argnames, &defs)
                         }
                         Err(e) => Err(e),
                     };
@@ -2951,12 +2958,9 @@ impl<'a> Binder<'a> {
     /// The arguments of a set-returning function. NULL::table as the base
     /// of json_populate_record() and its kin is a record of NULLs with the
     /// table's columns (table row types are not types here otherwise).
-    fn bind_srf_args(&mut self, _name: &str, args: &[Expr]) -> PgResult<Vec<Typed>> {
-        let mut b = Vec::new();
-        for a in args {
-            b.push(self.bind_expr(a)?);
-        }
-        Ok(b)
+    fn bind_srf_args(&mut self, args: &[Expr]) -> PgResult<(Vec<Typed>, Vec<String>)> {
+        let (args, names) = crate::parse_expr::split_named(args);
+        Ok((args.into_iter().map(|a| self.bind_expr(a)).collect::<PgResult<_>>()?, names))
     }
 
     /// The columns of a set-returning function: its OUT parameters, or
@@ -3042,14 +3046,29 @@ impl<'a> Binder<'a> {
     /// Set-returning functions allowed in FROM.
     /// Set-returning functions: resolved with func_get_detail() and
     /// dispatched by prosrc.
-    fn bind_srf(&mut self, name: &str, b: Vec<Typed>, col_defs: &[(String, DataType)]) -> PgResult<BoundSrf> {
-        use pgcat::parse_func::{FuncDetail, func_get_detail, func_lookup_error};
-        let oids: Vec<u32> = b.iter().map(|x| x.1.oid()).collect();
-        let m = match func_get_detail(name, &oids, false, true, true)? {
+    fn bind_srf(&mut self, name: &str, mut b: Vec<Typed>, argnames: &[String], col_defs: &[(String, DataType)]) -> PgResult<BoundSrf> {
+        use pgcat::parse_func::{FuncDetail, func_get_detail_named, func_lookup_error};
+        let mut oids: Vec<u32> = b.iter().map(|x| x.1.oid()).collect();
+        let mut m = match func_get_detail_named(name, &oids, argnames, false, true, true)? {
             FuncDetail::Found(m) => m,
             d @ (FuncDetail::NotFound { .. } | FuncDetail::Multiple) => return Err(func_lookup_error(name, &oids, &d)),
             FuncDetail::Coercion { .. } => return pg_err!(code::FEATURE_NOT_SUPPORTED, "function {name} in FROM is not implemented yet"),
         };
+        // expand_function_arguments(): the arguments in the function's
+        // order, and its defaults
+        let total = m.proc.args.len();
+        if m.argnumbers.is_some() || (b.len() < total && total - b.len() <= m.proc.defaults.len()) {
+            let numbers = m.argnumbers.take().unwrap_or_else(|| (0..total).collect());
+            for &k in &numbers[b.len()..] {
+                let value = m.proc.defaults.len().checked_sub(total - k).and_then(|i| m.proc.defaults[i]);
+                b.push((BExpr::Const(value.map_or(Datum::Null, |s| Datum::Text(s.into()))), DataType::Unknown));
+            }
+            let mut order: Vec<_> = numbers.into_iter().zip(b).collect();
+            order.sort_by_key(|x| x.0);
+            b = order.into_iter().map(|x| x.1).collect();
+            oids = b.iter().map(|x| x.1.oid()).collect();
+            m.true_typeids = m.proc.args.to_vec();
+        }
         let mut declared = m.true_typeids.clone();
         let expected = pgcat::parse_coerce::enforce_generic_type_consistency(&oids, &mut declared, m.proc.ret, false)?;
         let srf = match srf_of(m.proc.src) {
@@ -3950,6 +3969,10 @@ pub fn is_input_error(e: &PgError) -> bool {
         || (e.sqlstate == "42704" && e.message.starts_with("role \""))
         // byteain()'s hex_decode_safe() reports 22023
         || (e.sqlstate == "22023" && e.message.starts_with("invalid hexadecimal"))
+        // jsonpath_in()
+        || (e.sqlstate == "42601" && (e.message.ends_with("of jsonpath input") || e.message == "invalid input syntax for type jsonpath" || e.message.starts_with("@ is not allowed in root") || e.message.starts_with("LAST is allowed only")))
+        || (e.sqlstate == "0A000" && e.message.starts_with("XQuery \"x\" flag"))
+        || e.sqlstate == "2201B"
 }
 
 pub fn own_location(e: &Expr) -> Option<usize> {
@@ -4388,7 +4411,7 @@ enum OpImpl {
 }
 
 fn op_impl(r: &ResolvedOp) -> Option<OpImpl> {
-    if let Some(crate::fmgr::Builtin { func: crate::fmgr::Impl::Scalar(f @ (ScalarFunc::Int(_) | ScalarFunc::Text(_) | ScalarFunc::Regexp(_) | ScalarFunc::Bit(_) | ScalarFunc::Bytea(_) | ScalarFunc::Json(_))), .. }) =
+    if let Some(crate::fmgr::Builtin { func: crate::fmgr::Impl::Scalar(f @ (ScalarFunc::Int(_) | ScalarFunc::Text(_) | ScalarFunc::Regexp(_) | ScalarFunc::Bit(_) | ScalarFunc::Bytea(_) | ScalarFunc::Json(_) | ScalarFunc::JsonPath(_))), .. }) =
         crate::fmgr::lookup(r.src)
     {
         return Some(OpImpl::Builtin(f));
@@ -5922,7 +5945,7 @@ impl Binder<'_> {
             });
         }
         if proc.retset || crate::adt::json::JsonSrf::from_src(proc.src).is_some() {
-            let BoundSrf { func, args, ty, .. } = self.bind_srf(proc.name, bound, &[])?;
+            let BoundSrf { func, args, ty, .. } = self.bind_srf(proc.name, bound, &[], &[])?;
             return Ok((BExpr::SrfCall { func, args }, ty));
         }
         // expand_function_arguments(): the default arguments, typed as
@@ -6019,7 +6042,7 @@ impl Binder<'_> {
 /// Does the type have a hash opclass? (bit, varbit and json have none)
 fn type_is_hashable(t: &DataType) -> bool {
     match t {
-        DataType::Bit(_) | DataType::Varbit(_) | DataType::Json => false,
+        DataType::Bit(_) | DataType::Varbit(_) | DataType::Json | DataType::JsonPath => false,
         DataType::Array(e) => type_is_hashable(e),
         _ => true,
     }

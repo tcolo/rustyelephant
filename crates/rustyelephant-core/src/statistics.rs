@@ -287,7 +287,7 @@ fn var_size(d: &Datum) -> usize {
 }
 
 /// convertJsonbValue(): the bytes that a value takes at an offset
-fn json_size(j: &crate::adt::json::Jb, at: usize) -> usize {
+pub fn json_size(j: &crate::adt::json::Jb, at: usize) -> usize {
     use crate::adt::json::Jb;
     let pad = at.next_multiple_of(4) - at;
     let all = |start: usize, items: &mut dyn Iterator<Item = &Jb>| items.fold(start, |n, x| n + json_size(x, n)) - at;

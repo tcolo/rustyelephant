@@ -11,6 +11,7 @@ use crate::adt::float::FloatOp;
 use crate::adt::varbit::BitOp;
 use crate::adt::bytea::ByteaOp;
 use crate::adt::json::JsonOp;
+use crate::adt::jsonpath_exec::PathOp;
 use crate::adt::hashfn::HashOp;
 use crate::numeric::NumOp;
 use crate::adt::int::IntOp;
@@ -127,6 +128,16 @@ static TABLE: &[(&str, ScalarFunc, ArgMode)] = &[
     ("jsonb_delete_idx", F::Json(JsonOp::DeleteIdx), Declared),
     ("jsonb_delete_array", F::Json(JsonOp::DeleteKeys), Declared),
     ("jsonb_delete_path", F::Json(JsonOp::DeletePath), Declared),
+    ("jsonb_path_exists", F::JsonPath(PathOp::Exists { tz: false }), Declared),
+    ("jsonb_path_exists_tz", F::JsonPath(PathOp::Exists { tz: true }), Declared),
+    ("jsonb_path_match", F::JsonPath(PathOp::Match { tz: false }), Declared),
+    ("jsonb_path_match_tz", F::JsonPath(PathOp::Match { tz: true }), Declared),
+    ("jsonb_path_query_array", F::JsonPath(PathOp::QueryArray { tz: false }), Declared),
+    ("jsonb_path_query_array_tz", F::JsonPath(PathOp::QueryArray { tz: true }), Declared),
+    ("jsonb_path_query_first", F::JsonPath(PathOp::QueryFirst { tz: false }), Declared),
+    ("jsonb_path_query_first_tz", F::JsonPath(PathOp::QueryFirst { tz: true }), Declared),
+    ("jsonb_path_exists_opr", F::JsonPath(PathOp::Exists { tz: false }), Declared),
+    ("jsonb_path_match_opr", F::JsonPath(PathOp::Match { tz: false }), Declared),
     ("jsonb_set", F::Json(JsonOp::Set), Declared),
     ("jsonb_set_lax", F::Json(JsonOp::SetLax), Declared),
     ("jsonb_insert", F::Json(JsonOp::Insert), Declared),
