@@ -361,6 +361,8 @@ pub struct Rel {
     /// how many subqueries around it became part of the query (EXPLAIN
     /// counts them)
     pub pulled: usize,
+    /// which columns are read (None: all); a scan can leave the others NULL
+    pub keep: Option<std::sync::Arc<[bool]>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

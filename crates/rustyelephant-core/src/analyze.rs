@@ -64,7 +64,7 @@ struct PushedLock {
 impl RangeEntry {
     /// What EXPLAIN needs to know of a scan
     fn rel(&self, name: &str) -> std::sync::Arc<Rel> {
-        Rel { alias: self.alias.clone(), name: name.into(), system: false, cte: false, cols: self.cols.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(), barrier: false, pulled: 0, virt: None }.into()
+        Rel { alias: self.alias.clone(), name: name.into(), system: false, cte: false, cols: self.cols.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(), barrier: false, pulled: 0, virt: None, keep: None }.into()
     }
 }
 
@@ -3718,7 +3718,7 @@ fn append_part(root: &Table, c: &Table, alias: &str, tag: Tag) -> AppendPart {
             vec![c.columns.len()]
         });
     }
-    let rel = std::sync::Arc::new(Rel { alias: alias.to_string(), name: c.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None });
+    let rel = std::sync::Arc::new(Rel { alias: alias.to_string(), name: c.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None });
     AppendPart { plan: Plan::SeqScan { table, rel }, oid: c.oid, map: root.map_to(c), key }
 }
 

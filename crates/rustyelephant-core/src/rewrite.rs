@@ -479,7 +479,7 @@ impl Target<'_> {
             return Ok(());
         }
         let t = self.table;
-        let rel = Arc::new(Rel { alias: self.alias.clone(), name: t.name.clone(), system: false, cte: false, cols: crate::conflict::columns(t), barrier: false, pulled: 0, virt: None });
+        let rel = Arc::new(Rel { alias: self.alias.clone(), name: t.name.clone(), system: false, cte: false, cols: crate::conflict::columns(t), barrier: false, pulled: 0, virt: None, keep: None });
         if only {
             // a partitioned table alone has no rows
             self.family = Some(Append { parts: vec![], rel, tag: Tag::Key, steps: vec![], removed: 0 });

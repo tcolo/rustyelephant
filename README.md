@@ -517,6 +517,18 @@ The planner compares what the possible plans would cost, with PostgreSQL's formu
 - **Index-only scans:** if an index has every column that a query reads, the table is not looked at. PostgreSQL has to check the table for rows that may be too new to see, until VACUUM has marked its pages; here the entries of an index have versions of their own, so that is never needed. EXPLAIN's costs still follow PostgreSQL's, which count those pages, and `VACUUM` sets `relallvisible`. For types where equal values can look different (`numeric` 1.0 and 1.00, `float8` 0 and -0, `char(n)`, intervals and others) the rows are read in the table all the same, which `EXPLAIN ANALYZE` counts as Heap Fetches. The entries of an expression index only serve the plain columns in it.
 - **Join order:** all orders of up to 8 relations are tried, as with PostgreSQL's `join_collapse_limit`; larger FROM lists are joined in groups. Outer joins move only where that keeps the result the same.
 - **Join methods:** nested loops (reading the inner side again, from memory, or by an index lookup for each outer row), hash joins, and **merge joins** of two inputs that are sorted, or that an index gives in order. All work for inner, left, right and full joins, but for index lookups, which cannot do right and full joins.
+- **Speed:** hash joins, hash aggregates, `DISTINCT` and hashed subqueries use open-addressing hash tables, sorts compare the start of the first key before anything else, and scans copy only the columns that are read. With 1 million rows in memory (medians of five runs on one machine, no parallel plans):
+
+  | | rustyelephant | PostgreSQL 19 |
+  |---|---|---|
+  | sort by a number | 0.52 s | 0.31 s |
+  | sort by a text | 0.50 s | 1.43 s |
+  | hash join | 1.12 s | 1.23 s |
+  | hash aggregate, 1 million groups | 1.18 s | 0.70 s |
+  | hash aggregate, 1,000 groups | 0.22 s | 0.12 s |
+  | `count(*)` | 0.12 s | 0.05 s |
+
+- **Order without ORDER BY:** up to 10,000 groups of a hash aggregate come out sorted, more of them in the order they were found. PostgreSQL gives them in the order of its hash table. Do not rely on either.
 - **ORDER BY** needs no sort if an index gives the rows in that order, forwards or backwards. With `LIMIT`, only the first rows are read.
 - **Equal columns:** from `a.x = b.x AND b.x = 5` follows `a.x = 5`, and from `a.x = b.x AND b.x = c.x` that `a` and `c` can be joined directly.
 - **Subqueries and views:** those that only select become part of the query around them. Conditions on the columns of others move into them, below DISTINCT, GROUP BY (for the grouping columns) and set operations, so a filter on a view can use an index of its table.

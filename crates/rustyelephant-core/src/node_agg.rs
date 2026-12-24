@@ -117,6 +117,18 @@ pub struct AggDef {
     pub init: Option<Datum>,
     /// the json aggregates: which one, and its argument types
     pub json: Option<(crate::adt::json::AggKind, Vec<DataType>)>,
+    simple: Option<Simple>,
+}
+
+/// Transition functions that change the value in its place
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Simple {
+    /// int8inc, int8inc_any
+    Count,
+    /// int2_sum, int4_sum
+    Sum,
+    /// the *larger and *smaller ones
+    Extreme(Ordering),
 }
 
 const INTERNALOID: u32 = 2281;
@@ -159,6 +171,11 @@ pub fn agg_def(aggfnoid: u32, input: &[DataType]) -> PgResult<Option<AggDef>> {
         trans_type,
         init,
         json: crate::adt::json::AggKind::from_src(tf.src).map(|k| (k, input.to_vec())),
+        simple: match tf.src {
+            "int8inc" | "int8inc_any" => Some(Simple::Count),
+            "int2_sum" | "int4_sum" => Some(Simple::Sum),
+            src => larger_smaller(src).map(|l| Simple::Extreme(if l { Ordering::Greater } else { Ordering::Less })),
+        },
     }))
 }
 
@@ -184,6 +201,24 @@ pub fn advance(def: &AggDef, g: &mut PerGroup, args: &[Datum], arg_type: &DataTy
             // a strict transition function returned NULL: it stays NULL
             return Ok(());
         }
+    }
+    match (def.simple, &mut g.value) {
+        (Some(Simple::Count), TransValue::Datum(Datum::Int8(n))) => {
+            *n = n.checked_add(1).ok_or_else(bigint_range)?;
+            return Ok(());
+        }
+        (Some(Simple::Sum), TransValue::Datum(Datum::Int8(n))) => {
+            *n = n.wrapping_add(int_arg(&args[0]));
+            return Ok(());
+        }
+        // (state > input) ? state : input, and the mirror image
+        (Some(Simple::Extreme(keep)), TransValue::Datum(d)) => {
+            if compare_datums(d, &args[0]) != keep {
+                d.clone_from(&args[0]);
+            }
+            return Ok(());
+        }
+        _ => {}
     }
     let old = std::mem::replace(&mut g.value, TransValue::Datum(Datum::Null));
     g.value = transfn(def, old, args, arg_type)?;
