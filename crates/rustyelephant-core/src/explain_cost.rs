@@ -467,6 +467,7 @@ impl<'a> Coster<'a> {
         let conf = self.conf.clone();
         match ex.sname {
             "Nested Loop" | "Hash Join" | "Merge Join" => return self.join(ex, target, need),
+            "Diamond Join" => return self.diamond(ex, target, need),
             "Append" => return self.append(ex, target, need),
             "Seq Scan" | "Index Scan" | "Index Only Scan" | "Bitmap Heap Scan" if ex.table.is_some() => return self.scan(ex, target, outer),
             _ => {}
@@ -1042,6 +1043,57 @@ impl<'a> Coster<'a> {
         let Some((t, base)) = self.tables[rel] else { return unique };
         let covers = |c: &[usize]| !c.is_empty() && c.iter().all(|c| equal.contains(&(base + c)));
         unique || covers(t.pk_columns().unwrap_or(&[])) || t.indexes.iter().any(|i| i.unique && i.more.is_none() && covers(&i.columns))
+    }
+
+    /// A diamond join costs what the hash joins that it stands for would, one
+    /// after the other (PostgreSQL has no such node)
+    fn diamond(&mut self, ex: &mut Ex, target: &[Node], need: &[Node]) -> Rels {
+        let mut kids: Vec<(Rels, Cost, f64)> = Vec::new();
+        for k in &mut ex.children {
+            let own: Vec<Node> = need.iter().filter(|n| matches!(n, Node::Var { .. }) || k.output.iter().any(|o| norm(o) == **n)).cloned().collect();
+            let rels = self.visit(k, Some(&own), 0.0, None);
+            let startup = if k.sname == "Hash" { k.children[0].cost.startup } else { k.cost.startup };
+            kids.push((rels, k.cost, startup));
+        }
+        let mut left: Vec<(Node, bool)> = Vec::new();
+        for (name, hash) in [("Hash Cond", true), ("Join Filter", false)] {
+            left.extend(prop(ex, name).into_iter().map(|n| (norm(n), hash)));
+        }
+        let (mut done, mut c, _) = kids.remove(0);
+        while !kids.is_empty() {
+            // the next one that a condition connects
+            let known = |r: &Rels, n: &Node| {
+                let ids = self.est.relids(n);
+                !ids.is_disjoint(r) && !ids.is_disjoint(&done) && ids.iter().all(|i| r.contains(i) || done.contains(i))
+            };
+            let at = kids.iter().position(|k| left.iter().any(|(n, hash)| *hash && known(&k.0, n))).unwrap_or(0);
+            let (rels, rc, startup) = kids.remove(at);
+            let both: Rels = done.union(&rels).copied().collect();
+            let (now, later): (Vec<_>, Vec<_>) = left.into_iter().partition(|(n, _)| self.est.relids(n).is_subset(&both));
+            left = later;
+            let all: Vec<&Node> = now.iter().map(|c| &c.0).collect();
+            let rows = self.est.join_rows(&self.tables, "Inner", c.rows, rc.rows, &done, &rels, &all, &[]);
+            let (hash, rest): (Vec<_>, Vec<_>) = now.iter().partition(|c| c.1);
+            let (buckets, batches) = self.conf.hash_table(rc.rows, rc.width);
+            let (mut bucket, mut common, mut pass) = (1.0f64, 1.0f64, 1.0);
+            for (h, _) in &hash {
+                pass *= self.est.clause(h, Some(JoinSel::Inner));
+                let Some((a, b)) = equality(h) else { continue };
+                let key = if self.est.relids(a).is_subset(&rels) { a } else { b };
+                let (f, s) = self.est.bucket_stats(key, buckets * batches);
+                bucket = bucket.min(s);
+                if f > 0.0 {
+                    common = common.min(f);
+                }
+            }
+            let pairs = clamp_row_est(pass * c.rows * rc.rows);
+            let filter = self.exprs(rest.iter().map(|c| &c.0));
+            let keys = self.exprs(hash.iter().map(|c| &c.0));
+            c = self.conf.hash_join(c, Cost { startup, ..rc }, hash.len(), keys, filter, bucket, common, pairs, None, false, rows).0;
+            done = both;
+        }
+        ex.cost = self.project(c, target);
+        done
     }
 
     fn join(&mut self, ex: &mut Ex, target: &[Node], need: &[Node]) -> Rels {

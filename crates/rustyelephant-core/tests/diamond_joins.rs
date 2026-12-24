@@ -181,3 +181,22 @@ fn views_subqueries_and_limits() {
     let sql = "UPDATE t4 SET c = 'u' FROM t0 x, t1 y WHERE t4.a = x.a AND x.c = y.c RETURNING t4.a";
     assert!(run(&mut s, sql).is_ok());
 }
+
+/// The planner is told how many rows there are, and what they cost: about
+/// what it says of the hash joins
+#[test]
+fn estimates() {
+    let mut s = setup();
+    run(&mut s, "CREATE TABLE big (a int, b int); INSERT INTO big SELECT i % 500, i % 50 FROM generate_series(1, 20000) i; CREATE TABLE da (a int, n int); INSERT INTO da SELECT i, i FROM generate_series(0, 499) i; CREATE TABLE db (b int, m int); INSERT INTO db SELECT i, i FROM generate_series(0, 49) i").unwrap();
+    run(&mut s, "ANALYZE").unwrap();
+    let sql = "EXPLAIN SELECT * FROM big x JOIN da ON da.a = x.a JOIN db ON db.b = x.b WHERE da.n < 100";
+    let mut numbers = |m: &str| -> (String, f64, f64) {
+        mode(&mut s, m);
+        let line = run(&mut s, sql).unwrap()[0][0].to_text().unwrap();
+        let after = |k: &str| line.split(k).nth(1).unwrap().split(' ').next().unwrap().trim_start_matches(|c: char| c == '=').parse::<f64>().unwrap();
+        (line.clone(), after(".."), after("rows="))
+    };
+    let (off, on) = (numbers("off"), numbers("on"));
+    assert!(off.0.starts_with("Hash Join") && on.0.starts_with("Diamond Join"), "{} / {}", off.0, on.0);
+    assert!((0.8..1.25).contains(&(on.2 / off.2)) && (0.5..2.0).contains(&(on.1 / off.1)), "{} / {}", off.0, on.0);
+}
