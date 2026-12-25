@@ -144,7 +144,7 @@ pub fn query_relations(q: &SelectStmt, out: &mut BTreeSet<String>) {
         match f {
             FromItem::Table { name, .. } => {
                 if !ctes.contains(name) {
-                    out.insert(name.clone());
+                    out.insert(crate::names::settle(name).to_string());
                 }
             }
             FromItem::Subquery { query, .. } => walk_select(query, ctes, out),

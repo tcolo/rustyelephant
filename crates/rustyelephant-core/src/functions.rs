@@ -1323,7 +1323,7 @@ pub fn body_relations(f: &Function) -> BTreeSet<String> {
     out.extend(f.params.iter().map(|p| &p.ty).chain([&f.ret]).filter_map(FnType::rel));
     if !matches!(f.body, Body::Text(_)) {
         for s in statements(f).unwrap_or_default() {
-            out.extend(crate::parse_cte::body_references(&s));
+            out.extend(crate::parse_cte::statement_references(&s));
             match &s {
                 Statement::Insert(i) => out.insert(i.table.clone()),
                 Statement::Update(u) => out.insert(u.table.clone()),

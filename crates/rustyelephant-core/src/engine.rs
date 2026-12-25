@@ -812,7 +812,7 @@ fn statement_locks(cat: &Catalog, stmt: &Statement) -> Vec<(u32, LockMode)> {
                     && (l.rels.is_empty() || l.rels.iter().any(|r| r.0 == alias.as_deref().unwrap_or(names::bare(name))))
                     && !q.with.iter().flat_map(|w| &w.ctes).any(|c| c.name == *name)
                 {
-                    relation(cat, name, LockMode::RowShare, 0, out);
+                    relation(cat, names::settle(name), LockMode::RowShare, 0, out);
                 }
             }
         }

@@ -431,6 +431,8 @@ pub struct WithClause {
 pub struct Cte {
     pub name: String,
     pub columns: Vec<String>,
+    /// [NOT] MATERIALIZED; None: not said
+    pub materialized: Option<bool>,
     pub query: Box<SelectStmt>,
     /// INSERT, UPDATE, DELETE or MERGE instead of the query
     pub dml: Option<Box<Statement>>,

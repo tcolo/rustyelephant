@@ -1,6 +1,6 @@
 """Views, functions and policies while the columns of what they read are
-renamed, added and dropped: random queries over tables with the same column
-names, against PostgreSQL. What each gives, and its definition, must be the
+renamed, added and dropped: random queries, with joins, WITH and set
+operations, over tables with the same column names, against PostgreSQL. What each gives, and its definition, must be the
 same after every change; and a view made from the definition must give the
 same as the view.
 
@@ -37,6 +37,10 @@ class Query:
     def item(self, outer):
         t = rnd.choice(list(self.tables))
         cols = list(self.tables[t])
+        # a table that a WITH query has the name of
+        if t.startswith("follow."):
+            self.n += 1
+            return f"{t} s{self.n}", [(f"s{self.n}", c) for c in cols]
         self.n += 1
         alias = rnd.choice([t, f"s{self.n}"])
         kind = rnd.random()
@@ -92,6 +96,47 @@ class Query:
         return q(c) if (same == 1 or c in merged) and rnd.random() < 0.7 else f"{a}.{q(c)}"
 
     def select(self, depth=0, plain=False, up=()):
+        k = rnd.random()
+        if k < 0.2 and depth < 2:
+            return self.with_query(depth, plain, up)
+        if k < 0.3 and depth < 2:
+            # a set operation
+            (a, names), (b, more) = self.simple(depth, True, up), self.simple(depth, True, up)
+            n = min(len(names), len(more))
+            pick = lambda sql, cols, i: f"select {', '.join(q(c) for c in cols[:n])} from ({sql}) o{self.n}{i}"
+            return f"{pick(a, names, 0)} {rnd.choice(['union', 'union all', 'except', 'intersect'])} {pick(b, more, 1)}", names[:n]
+        return self.simple(depth, plain, up)
+
+    def with_query(self, depth, plain, up):
+        """WITH queries, which can have the name of a table"""
+        outer, parts = dict(self.tables), []
+        recursive = rnd.random() < 0.2
+        for _ in range(rnd.randint(1, 2)):
+            self.n += 1
+            name = rnd.choice([f"w{self.n}"] * 3 + ([] if recursive else [t for t in outer if "." not in t and t[0] != "w" and "follow." + t not in self.tables]))
+            if recursive:
+                t = rnd.choice([t for t in outer if t in self.tables and t[0] != "w"] or [None])
+                if t is None:
+                    continue
+                c, d = rnd.choice(outer[t]), rnd.choice(outer[t])
+                sql, names = f"select {t}.{q(c)} as k from {t} union select {t}.{q(d)} from {t} join {name} on {name}.k = {t}.{q(c)}", ["k"]
+                if "." in t:
+                    continue
+            else:
+                sql, names = self.select(depth + 1, plain=True)
+            given = [f"h{i}" for i in range(rnd.randint(1, len(names)))] if rnd.random() < 0.3 else []
+            if recursive:
+                given = []
+            how = rnd.choice(["", "", "materialized ", "not materialized "])
+            parts.append(f"{name}{'(' + ', '.join(given) + ')' if given else ''} as {how}({sql})")
+            if name in self.tables:
+                self.tables = {("follow." + t if t == name else t): c for t, c in self.tables.items()}
+            self.tables = {**self.tables, name: given + names[len(given):]}
+        body, names = self.simple(depth, plain, up)
+        self.tables = outer
+        return (f"with {'recursive ' if recursive else ''}{', '.join(parts)} {body}" if parts else body), names
+
+    def simple(self, depth=0, plain=False, up=()):
         src, cols, merged = self.source(depth)
         r = lambda: self.ref(cols, merged, up)
         names, items = [], []
@@ -217,7 +262,7 @@ for round_ in range(ROUNDS):
             # can differ: set_relation_column_names() numbers names that
             # repeat, where we keep those that the query had)
             x, y = (re.sub(r"\b(\w+) \1\b(?!\()", r"\1", str(z)) for z in (a, b))
-            if x != y and not re.search(r"_\d|(FROM|JOIN) \(*\w+ (\w+|\"[^\"]+\")\(|\) j\d+\(", x + y):
+            if x != y and not re.search(r"_\d|(FROM|JOIN) \(*[\w.]+ (\w+|\"[^\"]+\")\(|\) j\d+\(", x + y):
                 bad += 1
                 if bad <= 5:
                     print("DIFF definition", "\n  " + "\n  ".join(history[-14:]), "\n", a[1][0].replace("\\n", "\n") if a[1] else a, "\n", b[1][0].replace("\\n", "\n") if b[1] else b, flush=True)

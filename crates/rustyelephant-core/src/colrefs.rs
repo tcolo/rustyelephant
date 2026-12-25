@@ -540,7 +540,8 @@ impl Change<'_> {
     /// What a FROM item's columns can be called by, and its relation
     fn called(&self, f: &FromItem) -> (String, Option<u32>) {
         let FromItem::Table { name, alias, .. } = f else { return (String::new(), None) };
-        let oid = self.cat.tables.get(name).map(|t| t.oid).or_else(|| self.cat.views.get(name).map(|v| v.oid));
+        let key = names::settle(name);
+        let oid = self.cat.tables.get(key).map(|t| t.oid).or_else(|| self.cat.views.get(key).map(|v| v.oid));
         (alias.clone().unwrap_or_else(|| names::bare(name).to_string()), oid)
     }
 

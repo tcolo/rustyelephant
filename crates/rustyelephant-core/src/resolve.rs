@@ -41,6 +41,8 @@ pub struct Walk<'n> {
     /// what the FROM items of each query level are called, and what those
     /// become that get another name
     scopes: Vec<Vec<(String, Option<Renamed>)>>,
+    /// what those of the FROM list that is being looked at are called
+    beside: std::collections::HashSet<String>,
     /// the names of column references without a relation: one of them may be
     /// the row of a relation
     singles: Vec<String>,
@@ -72,9 +74,29 @@ enum Edit {
     Operator(String),
 }
 
+/// The names of the FROM items
+fn called(f: &FromItem, out: &mut std::collections::HashSet<String>) {
+    match f {
+        FromItem::Table { name, alias, .. } => {
+            out.insert(alias.clone().unwrap_or_else(|| names::bare(name).to_string()));
+        }
+        FromItem::Subquery { alias, .. } => {
+            out.insert(alias.clone());
+        }
+        FromItem::Function { name, alias, .. } => {
+            out.insert(alias.clone().unwrap_or_else(|| names::of_call(name).1.to_string()));
+        }
+        FromItem::Join { left, right, alias, .. } => {
+            out.extend(alias.iter().map(|a| a.0.clone()));
+            called(left, out);
+            called(right, out);
+        }
+    }
+}
+
 impl<'n> Walk<'n> {
     pub fn new(names: &'n mut dyn Names) -> Self {
-        Walk { names, ctes: vec![], edits: None, scopes: vec![], singles: vec![], own: None }
+        Walk { names, ctes: vec![], edits: None, scopes: vec![], beside: Default::default(), singles: vec![], own: None }
     }
 
     /// `alias`: the relation's, and the word before one that has to be added
@@ -83,11 +105,15 @@ impl<'n> Walk<'n> {
         let old = name.clone();
         let shadowed = self.ctes.contains(name) || names::explicit(name) == Some(names::PUBLIC) && self.ctes.iter().any(|c| c == names::bare(name));
         self.names.relation(name, shadowed);
+        // (a WITH query may have the new name)
+        if *name != old && names::explicit(name).is_none() && self.ctes.contains(name) {
+            *name = names::qualified(names::PUBLIC, name);
+        }
         let (was, is) = (names::bare(&old), names::bare(name));
         let called = alias.as_ref().and_then(|a| a.0.clone());
         let renamed = Renamed { schema: names::schema_of(&old).to_string(), to: is.to_string() };
         let mut behind = None;
-        if was != is && called.is_none() && self.singles.iter().any(|s| s == was) {
+        if was != is && called.is_none() && (self.singles.iter().any(|s| s == was) || self.beside.contains(is)) {
             // it stays known as what it was
             if let Some((a, word)) = alias {
                 behind = Some(format!(" {word}{}", pgcat::quote_identifier(was)));
@@ -201,7 +227,11 @@ impl<'n> Walk<'n> {
         let n = self.ctes.len();
         self.with_clause(&mut q.with);
         self.scopes.push(vec![]);
+        let mut names = Default::default();
+        q.from.iter().for_each(|f| called(f, &mut names));
+        let outer = std::mem::replace(&mut self.beside, names);
         q.from.iter_mut().for_each(|f| self.from(f));
+        self.beside = outer;
         self.items(&mut q.targets);
         q.distinct_on.iter_mut().for_each(|e| self.expr(e));
         q.values.iter_mut().flatten().for_each(|e| self.expr(e));

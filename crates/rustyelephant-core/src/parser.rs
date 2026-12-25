@@ -132,6 +132,8 @@ struct Parser<'a> {
     /// the first qualified name since this was reset
     first_name: Option<Loc>,
     places: Option<crate::colrefs::Places>,
+    /// for `places`: the names of the WITH queries in scope
+    with_names: Vec<String>,
 }
 
 impl<'a> Parser<'a> {
@@ -165,7 +167,7 @@ impl<'a> Parser<'a> {
             }
             cpos.push(chars);
         }
-        Parser { toks, i: 0, sql, cpos, lex_err, nesting: 0, written: false, first_name: None, places: None }
+        Parser { toks, i: 0, sql, cpos, lex_err, nesting: 0, written: false, first_name: None, places: None, with_names: Vec::new() }
     }
 
     /// the location of the current token
@@ -292,6 +294,25 @@ impl<'a> Parser<'a> {
     }
 
     /// qualified_name: [schema.]name
+    /// Is there a WITH query of that name? The schema public of a table is
+    /// kept then, or it would be read as the query
+    fn with_query(&self, name: &str) -> bool {
+        let word = |i: usize, w: &str| matches!(&self.toks[i].tok, Token::Word(x) if x == w);
+        let named = |t: &Token| matches!(t, Token::Word(x) | Token::QuotedIdent(x) if x == name);
+        (1..self.toks.len().saturating_sub(1)).any(|i| {
+            named(&self.toks[i].tok) && (word(i - 1, "with") || word(i - 1, "recursive") || self.toks[i - 1].tok == Token::Comma) && (word(i + 1, "as") || self.toks[i + 1].tok == Token::LParen)
+        })
+    }
+
+    /// A relation_expr in FROM
+    fn relation_in_from(&mut self) -> PgResult<(String, bool, Loc)> {
+        let start = self.i;
+        let (name, only, loc) = self.relation_expr()?;
+        let public = |t: &Spanned| matches!(&t.tok, Token::Word(x) | Token::QuotedIdent(x) if x == crate::names::PUBLIC);
+        let marked = crate::names::explicit(&name).is_none() && (start..self.i).any(|i| public(&self.toks[i]) && self.toks.get(i + 1).is_some_and(|t| t.tok == Token::Dot)) && self.with_query(&name);
+        Ok((if marked { crate::names::qualified(crate::names::PUBLIC, &name) } else { name }, only, loc))
+    }
+
     fn qualified_name(&mut self) -> PgResult<String> {
         self.first_name = self.first_name.or(Some(self.loc()));
         let first = self.ident()?;
@@ -1197,10 +1218,15 @@ impl<'a> Parser<'a> {
         };
         self.i = after;
         if self.is_kw("recursive") && self.is_kw_at(1, "view") {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "CREATE RECURSIVE VIEW is not implemented yet"));
+            self.next();
+            self.next();
+            return self.create_view(or_replace, true);
+        }
+        if self.eat_kw("recursive") {
+            return Err(self.syntax_error());
         }
         if self.eat_kw("view") {
-            return self.create_view(or_replace);
+            return self.create_view(or_replace, false);
         }
         if !or_replace && self.is_kw("materialized") && self.is_kw_at(1, "view") {
             self.next();
@@ -4147,10 +4173,14 @@ impl<'a> Parser<'a> {
         Ok(comments)
     }
 
-    fn create_view(&mut self, or_replace: bool) -> PgResult<Statement> {
+    /// ViewStmt. `recursive`: CREATE RECURSIVE VIEW
+    fn create_view(&mut self, or_replace: bool, recursive: bool) -> PgResult<Statement> {
         let name = self.qualified_name()?;
         let mut columns = Vec::new();
         let mut col_types = Vec::new();
+        if recursive && self.peek() != &Token::LParen {
+            return Err(self.syntax_error());
+        }
         if self.eat(&Token::LParen) {
             loop {
                 columns.push(self.ident()?);
@@ -4191,9 +4221,22 @@ impl<'a> Parser<'a> {
         }
         self.expect_kw("as")?;
         let start = self.toks[self.i].pos;
-        let query = self.select_stmt()?;
+        let mut query = self.select_stmt()?;
         let end = self.toks[self.i].pos;
-        let query_sql = self.sql[start..end].trim().to_string();
+        let mut query_sql = self.sql[start..end].trim().to_string();
+        if recursive {
+            // makeRecursiveViewSelect(). (A comment may end the text)
+            let bare = crate::names::bare(&name).to_string();
+            let list: Vec<String> = columns.iter().map(|c| crate::pgcat::quote_identifier(c)).collect();
+            let (list, of) = (list.join(", "), crate::pgcat::quote_identifier(&bare));
+            query_sql = format!("WITH RECURSIVE {of}({list}) AS ({query_sql}\n) SELECT {list} FROM {of}");
+            let cte = Cte { name: bare.clone(), columns: columns.clone(), materialized: None, query: Box::new(query), dml: None, result: None, loc: Loc::NONE };
+            query = empty_select();
+            query.with = Some(WithClause { recursive: true, ctes: vec![cte], outer: None });
+            query.targets = columns.iter().map(|c| SelectItem::Expr { expr: Expr::ColumnRef(vec![c.clone()], Loc::NONE), alias: None }).collect();
+            query.from = vec![FromItem::Table { name: bare, alias: None, col_aliases: vec![], loc: Loc::NONE, only: false }];
+        }
+        let check_at = self.loc();
         if self.is_kw("with") && (self.is_kw_at(1, "check") || self.is_kw_at(1, "cascaded") || self.is_kw_at(1, "local")) {
             self.next();
             let kind = if self.eat_kw("local") {
@@ -4204,6 +4247,10 @@ impl<'a> Parser<'a> {
             };
             self.expect_kw("check")?;
             self.expect_kw("option")?;
+            if recursive {
+                let e = PgError::new(code::FEATURE_NOT_SUPPORTED, "WITH CHECK OPTION not supported on recursive views");
+                return Err(crate::analyze::errpos(e, check_at.get()));
+            }
             if check_option.is_some() {
                 return Err(PgError::new(code::SYNTAX_ERROR, "parameter \"check_option\" specified more than once"));
             }
@@ -5032,8 +5079,10 @@ impl<'a> Parser<'a> {
 
     /// select_stmt with set operations. UNION/EXCEPT bind looser than INTERSECT.
     fn select_stmt(&mut self) -> PgResult<SelectStmt> {
+        let outer = self.with_names.len();
         let with = if self.is_kw("with") { Some(self.with_clause()?) } else { None };
         let mut s = self.select_body()?;
+        self.with_names.truncate(outer);
         if with.is_some() {
             if s.with.is_some() {
                 return Err(PgError::new(code::SYNTAX_ERROR, "multiple WITH clauses not allowed"));
@@ -5073,14 +5122,18 @@ impl<'a> Parser<'a> {
             let loc = self.loc();
             let name = self.ident()?;
             let columns = if self.peek() == &Token::LParen { self.paren_ident_list()? } else { vec![] };
-            self.expect_kw("as")?;
-            // opt_materialized: accepted; rustyelephant evaluates each
-            // reference on its own
-            if self.eat_kw("not") {
-                self.expect_kw("materialized")?;
-            } else {
-                self.eat_kw("materialized");
+            if recursive {
+                self.with_names.push(name.clone());
             }
+            self.expect_kw("as")?;
+            // opt_materialized: kept for pg_get_viewdef(); rustyelephant
+            // evaluates each reference on its own
+            let materialized = if self.eat_kw("not") {
+                self.expect_kw("materialized")?;
+                Some(false)
+            } else {
+                self.eat_kw("materialized").then_some(true)
+            };
             self.expect(&Token::LParen)?;
             let (mut query, mut dml) = (SelectStmt::default(), None);
             match self.preparable_stmt()? {
@@ -5091,7 +5144,10 @@ impl<'a> Parser<'a> {
             if self.is_kw("search") || self.is_kw("cycle") {
                 return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "SEARCH and CYCLE clauses are not implemented yet"));
             }
-            ctes.push(Cte { name, columns, query: Box::new(query), dml, result: None, loc });
+            if !recursive {
+                self.with_names.push(name.clone());
+            }
+            ctes.push(Cte { name, columns, materialized, query: Box::new(query), dml, result: None, loc });
             if !self.eat(&Token::Comma) {
                 break;
             }
@@ -5148,7 +5204,7 @@ impl<'a> Parser<'a> {
         let table_at = (self.loc(), Loc(self.loc().0 + 5));
         if self.eat_kw("table") {
             // TABLE relation_expr: SELECT * FROM relation_expr
-            let (name, only, at) = self.relation_expr()?;
+            let (name, only, at) = self.relation_in_from()?;
             let mut s = empty_select();
             s.targets = vec![SelectItem::Star(None, table_at)];
             s.from = vec![FromItem::Table { name, alias: None, col_aliases: vec![], loc: at, only }];
@@ -6027,7 +6083,7 @@ impl<'a> Parser<'a> {
             let at = self.loc();
             (self.qualified_name()?, false, at)
         } else {
-            self.relation_expr()?
+            self.relation_in_from()?
         };
         if lateral && self.peek() != &Token::LParen {
             return Err(self.syntax_error());
@@ -6084,7 +6140,9 @@ impl<'a> Parser<'a> {
         let col_aliases = if alias.is_some() { self.opt_col_aliases()? } else { vec![] };
         let item = FromItem::Table { name, alias, col_aliases, loc: at, only };
         let next = self.loc();
-        if let (Some(p), Some(next)) = (&mut self.places, next.get()) {
+        if let (Some(p), Some(next), FromItem::Table { name, .. }) = (&mut self.places, next.get(), &item)
+            && !self.with_names.contains(name)
+        {
             p.tables.push((next, item.clone()));
         }
         Ok(item)

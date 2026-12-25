@@ -105,6 +105,8 @@ struct Ctx {
     used: Vec<Vec<String>>,
     /// the window definitions of the query levels
     windows: Vec<Vec<DWindow>>,
+    /// and those of their WITH queries
+    ctes: Vec<Vec<String>>,
     varprefix: bool,
     in_group_by: bool,
     /// the target list of the query level
@@ -970,6 +972,7 @@ impl Ctx {
         let q = renamed.as_ref().unwrap_or(q);
         self.levels.push(q.names.clone());
         self.windows.push(q.windows.clone());
+        self.ctes.push(q.ctes.iter().map(|c| c.name.clone()).collect());
         self.varprefix = q.varprefix;
         let above = std::mem::replace(&mut self.targets, std::rc::Rc::new(q.targets.clone()));
         self.select_query_def(q, col_names_visible, result_names);
@@ -977,6 +980,7 @@ impl Ctx {
         self.levels.pop();
         self.used.pop();
         self.windows.pop();
+        self.ctes.pop();
         self.varprefix = saved_prefix;
         self.indent = saved_indent;
     }
@@ -1045,8 +1049,48 @@ impl Ctx {
         Some(new)
     }
 
+    /// get_with_clause()
+    fn with_clause(&mut self, q: &DQuery) {
+        if q.ctes.is_empty() {
+            return;
+        }
+        if self.pretty_indent() {
+            self.indent += PRETTYINDENT_STD;
+            self.buf.push(' ');
+        }
+        let mut sep = if q.recursive { "WITH RECURSIVE " } else { "WITH " };
+        for c in &q.ctes {
+            self.buf.push_str(sep);
+            self.buf.push_str(&quote_identifier(&c.name));
+            self.column_alias_list(&c.col_aliases);
+            self.buf.push_str(" AS ");
+            self.buf.push_str(match c.materialized {
+                None => "",
+                Some(true) => "MATERIALIZED ",
+                Some(false) => "NOT MATERIALIZED ",
+            });
+            self.buf.push('(');
+            if self.pretty_indent() {
+                self.context_keyword("", 0, 0, 0);
+            }
+            self.query_def(&c.query, true, None);
+            if self.pretty_indent() {
+                self.context_keyword("", 0, 0, 0);
+            }
+            self.buf.push(')');
+            sep = ", ";
+        }
+        if self.pretty_indent() {
+            self.indent -= PRETTYINDENT_STD;
+            self.context_keyword("", 0, 0, 0);
+        } else {
+            self.buf.push(' ');
+        }
+    }
+
     /// get_select_query_def()
     fn select_query_def(&mut self, q: &DQuery, col_names_visible: bool, result_names: Option<&[String]>) {
+        self.with_clause(q);
         let force_colno = match &q.setop {
             Some(s) => {
                 self.setop_query(s, col_names_visible, result_names);
@@ -1411,12 +1455,19 @@ impl Ctx {
     /// get_from_clause_item()
     fn from_item(&mut self, f: &DFrom) {
         match f {
-            DFrom::Rel { name, only, alias, col_aliases } => {
+            DFrom::Rel { name, cte, only, alias, col_aliases } => {
                 if *only {
                     self.buf.push_str("ONLY ");
                 }
                 // generate_relation_name()
-                self.buf.push_str(&crate::names::deparsed(name, true));
+                let bare = crate::names::bare(name);
+                let hidden = !cte && self.ctes.iter().flatten().any(|c| c == bare);
+                self.buf.push_str(&match (*cte, hidden) {
+                    (true, _) => quote_identifier(name).to_string(),
+                    // (a WITH query has its name)
+                    (_, true) => format!("{}.{}", quote_identifier(crate::names::schema_of(name)), quote_identifier(bare)),
+                    _ => crate::names::deparsed(name, true),
+                });
                 // get_rte_alias()
                 if let Some(a) = alias {
                     self.buf.push_str(&format!(" {}", quote_identifier(a)));
@@ -1512,7 +1563,7 @@ impl Ctx {
     fn setop_query(&mut self, s: &DSetOp, col_names_visible: bool, result_names: Option<&[String]>) {
         match s {
             DSetOp::Leaf(q) => {
-                let need_paren = !q.order.is_empty() || q.limit.is_some() || q.offset.is_some() || q.setop.is_some();
+                let need_paren = !q.ctes.is_empty() || !q.locking.is_empty() || !q.order.is_empty() || q.limit.is_some() || q.offset.is_some() || q.setop.is_some();
                 if need_paren {
                     self.buf.push('(');
                 }

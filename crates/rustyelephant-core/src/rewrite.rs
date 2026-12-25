@@ -394,6 +394,7 @@ fn analyze(cat: &Catalog, info: &SessionInfo, v: &View) -> PgResult<Result<Level
         return Ok(Err("Views that return set-returning functions are not automatically updatable."));
     }
     let [FromItem::Table { name, alias, only, .. }] = q.from.as_slice() else { return Ok(Err(NOT_SIMPLE)) };
+    let name = crate::names::settle(name);
     // tables come after system catalogs on the search path
     if crate::syscat::lookup(name).is_some() || cat.is_matview(name) || !(cat.tables.contains_key(name) || cat.views.contains_key(name)) {
         return Ok(Err(NOT_SIMPLE));
@@ -419,7 +420,7 @@ fn analyze(cat: &Catalog, info: &SessionInfo, v: &View) -> PgResult<Result<Level
             (e, why)
         })
         .collect();
-    Ok(Ok(Level { base: name.clone(), only: *only, alias: alias.clone().unwrap_or_else(|| crate::names::bare(name).to_string()), columns, qual, needs }))
+    Ok(Ok(Level { base: name.to_string(), only: *only, alias: alias.clone().unwrap_or_else(|| crate::names::bare(name).to_string()), columns, qual, needs }))
 }
 
 /// Why WITH CHECK OPTION cannot be used for a view, if so

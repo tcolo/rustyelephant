@@ -7,7 +7,7 @@
 //! The analysis covers SELECT with joins, subqueries in FROM and in
 //! expressions, set-returning functions, grouping, aggregates, window
 //! functions, VALUES, set operations, ORDER BY, LIMIT and OFFSET. Anything else
-//! (WITH, ...) fails, and the caller falls back to the query text.
+//! (data-modifying WITH, ...) fails, and the caller falls back to the query text.
 //!
 //! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 //! Portions Copyright (c) 1994, Regents of the University of California
@@ -54,6 +54,20 @@ pub struct DQuery {
     pub covered: std::collections::HashSet<usize>,
     /// context.varprefix: Vars are qualified
     pub varprefix: bool,
+    pub recursive: bool,
+    pub ctes: Vec<DCte>,
+    /// the types of the output columns, which those of a set operation's
+    /// first query may not have
+    pub types: Vec<u32>,
+}
+
+/// CommonTableExpr
+#[derive(Debug, Clone)]
+pub struct DCte {
+    pub name: String,
+    pub col_aliases: Vec<String>,
+    pub materialized: Option<bool>,
+    pub query: DQuery,
 }
 
 #[derive(Debug, Clone)]
@@ -75,14 +89,17 @@ pub enum DSetOp {
 #[derive(Debug, Clone)]
 pub enum DFrom {
     /// a relation; `alias` when the reference name differs from it
-    Rel { name: String, only: bool, alias: Option<String>, col_aliases: Vec<String> },
+    Rel { name: String, cte: bool, only: bool, alias: Option<String>, col_aliases: Vec<String> },
     Sub { query: Box<DQuery>, alias: String, col_aliases: Vec<String>, lateral: bool },
     Func { expr: Node, alias: Option<String>, col_aliases: Vec<String>, ordinality: bool, lateral: bool },
     Values { rows: Vec<Vec<Node>>, alias: String },
     Join { kind: JoinKind, left: Box<DFrom>, right: Box<DFrom>, quals: Option<Node>, using: Vec<String>, alias: Option<(String, Vec<String>)>, using_alias: Option<String> },
 }
 
+type Named = (String, DataType);
+
 /// One query level of the analysis: its columns, as Var indexes
+#[derive(Default)]
 struct Level {
     /// (reference name, column name, type); "" for a join's merged columns
     cols: Vec<(String, String, DataType)>,
@@ -103,6 +120,10 @@ pub struct Analyzer<'c> {
     cat: &'c Catalog,
     sess: &'c SessionInfo,
     levels: Vec<Level>,
+    /// the WITH queries in scope, with their columns
+    ctes: Vec<(String, Vec<Named>)>,
+    /// for a query of a set operation: literals keep the type unknown
+    keep_unknown: bool,
     /// how deeply the query being analyzed is nested (any kind of subquery)
     depth: usize,
     /// sublink queries, referenced by index from Node::SubLink
@@ -121,7 +142,7 @@ fn unsupported(what: &str) -> PgError {
 
 impl<'c> Analyzer<'c> {
     pub fn new(cat: &'c Catalog, sess: &'c SessionInfo) -> Self {
-        Analyzer { cat, sess, levels: Vec::new(), depth: 0, subs: Vec::new(), scalars: Vec::new(), local_refs: 0, args: None }
+        Analyzer { cat, sess, levels: Vec::new(), ctes: Vec::new(), keep_unknown: false, depth: 0, subs: Vec::new(), scalars: Vec::new(), local_refs: 0, args: None }
     }
 
     fn transform(&mut self, e: &Expr) -> PgResult<Node> {
@@ -170,26 +191,31 @@ impl<'c> Analyzer<'c> {
         match f {
             FromItem::Table { name, alias, col_aliases, only, .. } => {
                 *rtes += 1;
-                let mut rc = self.relation_columns(name)?;
+                let of_with = self.ctes.iter().rfind(|c| c.0 == *name).map(|c| c.1.clone());
+                let (cte, name) = (of_with.is_some(), if of_with.is_some() { name } else { crate::names::settle(name) });
+                let real = match of_with {
+                    Some(columns) => columns,
+                    None => self.relation_columns(name)?,
+                };
+                let mut rc = real.clone();
                 for (c, a) in rc.iter_mut().zip(col_aliases) {
                     c.0 = a.clone();
                 }
                 let refname = alias.clone().unwrap_or_else(|| crate::names::bare(name).to_string());
-                let oid = self.cat.tables.get(name).map(|t| t.oid).or_else(|| self.cat.views.get(name).map(|v| v.oid));
+                let oid = self.cat.tables.get(name).map(|t| t.oid).or_else(|| self.cat.views.get(name).map(|v| v.oid)).filter(|_| !cte);
                 if let (Some(oid), Some(l)) = (oid, self.levels.last_mut()) {
                     l.row_types.push((refname.clone(), crate::pgtype::row_type(oid)));
                 }
                 // set_relation_column_names(): print every column's name
                 // when an alias renames any
-                let real = self.relation_columns(name)?;
-                let changed = rc.iter().zip(&real).any(|(a, r)| a.0 != r.0);
+                let changed = rc.iter().zip(&real).any(|(a, r)| a.0 != r.0) || cte && !col_aliases.is_empty();
                 let print: Vec<String> = if changed { rc.iter().map(|c| c.0.clone()).collect() } else { vec![] };
                 // (`t t(a, b)` with the names that t has: colrefs.rs wrote it when
                 // they were others)
                 let idle = !changed && !col_aliases.is_empty() && refname == crate::names::bare(name);
                 let alias = if (alias.is_some() || changed) && !idle { Some(refname.clone()) } else { None };
                 cols.extend(rc.into_iter().map(|(n, t)| (refname.clone(), n, t)));
-                Ok(DFrom::Rel { name: name.clone(), only: *only, alias, col_aliases: print })
+                Ok(DFrom::Rel { name: name.to_string(), cte, only: *only, alias, col_aliases: print })
             }
             FromItem::Subquery { query, alias, col_aliases, lateral } => {
                 *rtes += 1;
@@ -208,7 +234,7 @@ impl<'c> Analyzer<'c> {
                 for (i, (_, n)) in q.targets.iter().enumerate() {
                     let name = col_aliases.get(i).cloned().unwrap_or_else(|| n.clone());
                     print.push(name.clone());
-                    cols.push((refname.clone(), name, DataType::from_oid(expr_type(&q.targets[i].0)).unwrap_or(DataType::Unknown)));
+                    cols.push((refname.clone(), name, DataType::from_oid(q.types[i]).unwrap_or(DataType::Unknown)));
                 }
                 if col_aliases.is_empty() {
                     print.clear();
@@ -373,18 +399,64 @@ impl<'c> Analyzer<'c> {
     }
 
     fn own_query(&mut self, s: &SelectStmt) -> PgResult<DQuery> {
-        if s.with.is_some() {
-            return Err(unsupported("WITH"));
+        let keep_unknown = std::mem::take(&mut self.keep_unknown);
+        let outer = self.ctes.len();
+        let nested = self.depth > 0;
+        self.levels.push(Level { named_windows: s.window.clone(), ..Default::default() });
+        self.depth += 1;
+        let r = self.with_clause(s).and_then(|with| Ok((with, self.level_query(s, nested, keep_unknown)?)));
+        self.depth -= 1;
+        self.levels.pop();
+        self.ctes.truncate(outer);
+        let (ctes, mut q) = r?;
+        q.recursive = s.with.as_ref().is_some_and(|w| w.recursive);
+        q.ctes = ctes;
+        Ok(q)
+    }
+
+    /// transformWithClause()
+    fn with_clause(&mut self, s: &SelectStmt) -> PgResult<Vec<DCte>> {
+        let Some(w) = &s.with else { return Ok(vec![]) };
+        if w.modifying().is_some() {
+            return Err(unsupported("a data-modifying WITH query"));
         }
-        if let Some((op, all, right)) = &s.set_op {
-            let _ = (op, all, right);
+        // PostgreSQL keeps WITH RECURSIVE in the order it was analyzed in
+        let order = if w.recursive { crate::parse_cte::sorted(w)?.0 } else { (0..w.ctes.len()).collect() };
+        let mut out = Vec::new();
+        for c in order.into_iter().map(|k| &w.ctes[k]) {
+            let columns = |q: &DQuery| -> Vec<Named> {
+                let name = |(i, t): (usize, &(Node, String))| c.columns.get(i).unwrap_or(&t.1).clone();
+                q.targets.iter().enumerate().map(name).zip(q.types.iter().map(|t| DataType::from_oid(*t).unwrap_or(DataType::Unknown))).collect()
+            };
+            let itself = w.recursive && crate::parse_cte::is_self_reference(&c.query, &c.name);
+            if itself {
+                // determineRecursiveColTypes(): by the non-recursive term
+                let mut first = (*c.query).clone();
+                first.set_op = None;
+                let q = self.query(&first, None)?;
+                self.ctes.push((c.name.clone(), columns(&q)));
+            }
+            let query = self.query(&c.query, None)?;
+            if !itself {
+                self.ctes.push((c.name.clone(), columns(&query)));
+            }
+            out.push(DCte { name: c.name.clone(), col_aliases: c.columns.clone(), materialized: c.materialized, query });
+        }
+        Ok(out)
+    }
+
+    /// A query without its WITH clause, in the level that is there for it
+    fn level_query(&mut self, s: &SelectStmt, nested: bool, keep_unknown: bool) -> PgResult<DQuery> {
+        if s.set_op.is_some() {
             let mut body = s.clone();
+            body.with = None;
             body.order_by = vec![];
             body.limit = None;
             body.offset = None;
-            let tree = self.setop_leaf(&body)?;
+            let mut tree = self.setop_leaf(&body)?;
+            let types = setop_types(self, &mut tree)?;
             let lq = leftmost(&tree).clone();
-            let mut q = DQuery { targets: lq.targets.clone(), names: lq.names.clone(), varprefix: lq.varprefix, ..Default::default() };
+            let mut q = DQuery { targets: lq.targets.clone(), types, names: lq.names.clone(), varprefix: lq.varprefix, ..Default::default() };
             q.setop = Some(tree);
             // ORDER BY of a set operation: by output column
             for o in &s.order_by {
@@ -396,33 +468,26 @@ impl<'c> Analyzer<'c> {
                 let Some(i) = idx.filter(|i| *i < q.targets.len()) else { return Err(unsupported("this ORDER BY of a set operation")) };
                 q.order.push((q.targets[i].0.clone(), o.desc, o.nulls_first.unwrap_or(o.desc)));
             }
-            self.levels.push(Level { cols: vec![], windows: vec![], named_windows: vec![], row_types: vec![], hidden: Default::default(), item_of: Default::default(), items: 0, covered: Default::default() });
-            let lim = s.limit.as_ref().map(|e| self.transform(e)).transpose();
-            let off = s.offset.as_ref().map(|e| self.transform(e)).transpose();
-            self.levels.pop();
-            q.limit = lim?;
-            q.offset = off?;
+            q.limit = s.limit.as_ref().map(|e| self.transform(e)).transpose()?;
+            q.offset = s.offset.as_ref().map(|e| self.transform(e)).transpose()?;
             return Ok(q);
         }
         let mut cols = Vec::new();
         let mut rtes = 0;
-        let nested = self.depth > 0;
-        self.levels.push(Level { cols: vec![], windows: vec![], named_windows: s.window.clone(), row_types: vec![], hidden: Default::default(), item_of: Default::default(), items: 0, covered: Default::default() });
-        self.depth += 1;
-        let r = self.query_body(s, &mut cols, &mut rtes);
-        self.depth -= 1;
-        let lvl = self.levels.pop().unwrap();
-        let mut q = r?;
-        q.windows = lvl.windows;
+        let mut q = self.query_body(s, &mut cols, &mut rtes, keep_unknown)?;
+        let lvl = self.levels.last_mut().unwrap();
+        q.windows = std::mem::take(&mut lvl.windows);
         q.names = cols.iter().map(|c| (c.0.trim_matches(['\0', '\u{1}']).to_string(), c.1.clone())).collect();
         q.item_of = (0..cols.len()).map(|i| lvl.item_of.get(&i).copied()).collect();
-        q.covered = lvl.covered;
+        q.covered = std::mem::take(&mut lvl.covered);
+        q.types = q.targets.iter().map(|t| expr_type(&t.0)).collect();
         q.varprefix = nested || rtes != 1;
         Ok(q)
     }
 
     fn setop_leaf(&mut self, s: &SelectStmt) -> PgResult<DSetOp> {
         if let Some((op, all, right)) = &s.set_op
+            && s.with.is_none()
             && s.order_by.is_empty()
             && s.limit.is_none()
             && s.offset.is_none()
@@ -449,13 +514,11 @@ impl<'c> Analyzer<'c> {
             return Ok(DSetOp::Op { op: *op, all: *all, left: Box::new(l), right: Box::new(r) });
         }
         // a leaf: a query nested in the set operation's
-        self.depth += 1;
-        let q = self.query(s, None);
-        self.depth -= 1;
-        Ok(DSetOp::Leaf(Box::new(q?)))
+        self.keep_unknown = true;
+        Ok(DSetOp::Leaf(Box::new(self.query(s, None)?)))
     }
 
-    fn query_body(&mut self, s: &SelectStmt, cols: &mut Vec<(String, String, DataType)>, rtes: &mut usize) -> PgResult<DQuery> {
+    fn query_body(&mut self, s: &SelectStmt, cols: &mut Vec<(String, String, DataType)>, rtes: &mut usize, keep_unknown: bool) -> PgResult<DQuery> {
         let mut q = DQuery::default();
         for f in &s.from {
             let d = self.from_item(f, cols, rtes)?;
@@ -490,7 +553,7 @@ impl<'c> Analyzer<'c> {
                 SelectItem::Expr { expr, alias } => {
                     let mut n = self.transform(expr)?;
                     // resolveTargetListUnknowns(): unknown literals are text
-                    if expr_type(&n) == crate::pgcat::UNKNOWNOID {
+                    if !keep_unknown && expr_type(&n) == crate::pgcat::UNKNOWNOID {
                         let mut t = Transformer { ps: self };
                         n = t.coerce_type(n, crate::pgcat::UNKNOWNOID, crate::pgcat::TEXTOID, -1, crate::pgcat::parse_coerce::CoercionContext::Implicit, crate::nodes::CoercionForm::ImplicitCast)?;
                     }
@@ -676,6 +739,29 @@ fn once(list: &mut Vec<Node>, n: Node) {
     }
 }
 
+/// constructSetOpTargetlist(): the common types, which literals of type
+/// unknown get
+fn setop_types(a: &mut Analyzer, s: &mut DSetOp) -> PgResult<Vec<u32>> {
+    use crate::pgcat::UNKNOWNOID;
+    let DSetOp::Op { left, right, .. } = s else {
+        return Ok(if let DSetOp::Leaf(q) = s { q.types.clone() } else { vec![] });
+    };
+    let (l, r) = (setop_types(a, left)?, setop_types(a, right)?);
+    if l.len() != r.len() {
+        return Err(unsupported("a set operation of different columns"));
+    }
+    let common = l.iter().zip(&r).map(|(l, r)| crate::pgcat::parse_coerce::select_common_type_from_oids(&[*l, *r]).map(|t| if t == UNKNOWNOID { crate::pgcat::TEXTOID } else { t })).collect::<Result<Vec<u32>, _>>().map_err(|_| unsupported("a set operation of these types"))?;
+    for side in [left, right] {
+        let DSetOp::Leaf(q) = &mut **side else { continue };
+        for (i, t) in common.iter().enumerate().filter(|(i, _)| q.types[*i] == UNKNOWNOID).map(|x| (x.0, *x.1)).collect::<Vec<_>>() {
+            let mut to = Transformer { ps: &mut *a };
+            q.targets[i].0 = to.coerce_type(q.targets[i].0.clone(), UNKNOWNOID, t, -1, crate::pgcat::parse_coerce::CoercionContext::Implicit, crate::nodes::CoercionForm::ImplicitCast)?;
+            q.types[i] = t;
+        }
+    }
+    Ok(common)
+}
+
 fn give_names(q: &mut DQuery, names: &[String]) {
     fn tree(s: &mut DSetOp, names: &[String]) {
         match s {
@@ -798,7 +884,8 @@ impl ParseState for Analyzer<'_> {
         let columns = q
             .targets
             .iter()
-            .map(|(n, name)| crate::plan::OutputColumn { name: name.clone(), ty: DataType::from_oid(expr_type(n)).unwrap_or(DataType::Unknown), table_oid: None, attnum: None })
+            .zip(&q.types)
+            .map(|((_, name), t)| crate::plan::OutputColumn { name: name.clone(), ty: DataType::from_oid(*t).unwrap_or(DataType::Unknown), table_oid: None, attnum: None })
             .collect();
         self.subs.push(q);
         Ok(sublink_marker(self.subs.len() - 1, columns))

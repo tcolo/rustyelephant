@@ -214,7 +214,7 @@
  "rowtypes": {"file": "fail", "pass": 219, "order": 1, "fail": 74, "lost": 0, "total": 294},
  "returning": {"file": "fail", "pass": 94, "order": 1, "fail": 61, "lost": 0, "total": 156},
  "largeobject": {"file": "fail", "pass": 58, "order": 0, "fail": 93, "lost": 0, "total": 151},
- "with": {"file": "fail", "pass": 200, "order": 5, "fail": 102, "lost": 0, "total": 307},
+ "with": {"file": "fail", "pass": 209, "order": 5, "fail": 93, "lost": 0, "total": 307},
  "xml": {"file": "fail", "pass": 1, "order": 0, "fail": 6, "lost": 0, "total": 7, "unaligned": 275},
  "rowtypes_alter": {"file": "fail", "pass": 395, "order": 0, "fail": 102, "lost": 0, "total": 497},
  "partition_join": {"file": "fail", "pass": 546, "order": 0, "fail": 104, "lost": 0, "total": 650},

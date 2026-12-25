@@ -742,7 +742,7 @@ pub struct Renames {
 
 impl Names for &Renames {
     fn relation(&mut self, name: &mut String, shadowed: bool) {
-        if let Some(n) = self.relations.get(name).filter(|_| !shadowed) {
+        if let Some(n) = self.relations.get(names::settle(name)).filter(|_| !shadowed || names::explicit(name).is_some()) {
             *name = n.clone();
         }
     }

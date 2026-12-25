@@ -364,3 +364,14 @@ CREATE FUNCTION follow.f() RETURNS SETOF int LANGUAGE sql BEGIN ATOMIC SELECT m 
 ALTER TABLE follow.t RENAME COLUMN i TO "Id";
 ALTER TABLE follow.u ADD COLUMN j int DEFAULT 9;
 ALTER TABLE follow.u RENAME COLUMN m TO n;
+
+-- WITH in views, and names of WITH queries that tables have too
+CREATE SCHEMA withs;
+CREATE TABLE withs.t (a int, b text);
+INSERT INTO withs.t VALUES (1, 'x'), (2, 'y');
+CREATE VIEW withs.v1 AS WITH t AS (SELECT a + 10 AS a FROM withs.t) SELECT t.a, (SELECT count(*) FROM withs.t) AS n FROM t;
+CREATE VIEW withs.v2 AS WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4), m AS MATERIALIZED (SELECT i FROM n) SELECT i FROM m;
+CREATE RECURSIVE VIEW withs."Count" (n) AS VALUES (1) UNION ALL SELECT n + 1 FROM "Count" WHERE n < 3;
+CREATE VIEW withs.v3 AS SELECT a, (SELECT b FROM withs.t t2 WHERE t2.a = t.a UNION SELECT t.b) AS b FROM withs.t;
+CREATE MATERIALIZED VIEW withs.m AS WITH q AS (SELECT sum(a) AS s FROM withs.t) SELECT s FROM q;
+CREATE FUNCTION withs.f(x int) RETURNS SETOF int LANGUAGE sql BEGIN ATOMIC WITH q AS (SELECT a FROM withs.t WHERE a > x) SELECT a FROM q; END;

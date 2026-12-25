@@ -86,6 +86,8 @@ struct CteDef {
     dml: Option<Box<ast::Statement>>,
     result: Option<ast::CteResult>,
     running: bool,
+    /// something refers to it
+    used: bool,
     /// while its recursive term is being analyzed: the work table and the
     /// non-recursive term's columns (usize::MAX: while the non-recursive
     /// term is analyzed, where a reference is an error)
@@ -409,7 +411,7 @@ impl<'a> Binder<'a> {
                 reg.add_virtual(r, &[]);
             }
             next = match v.query.from.as_slice() {
-                [FromItem::Table { name, .. }] => self.catalog.views.get(name),
+                [FromItem::Table { name, .. }] => self.catalog.views.get(names::settle(name)),
                 _ => None,
             };
         }
@@ -864,7 +866,12 @@ impl<'a> Binder<'a> {
             self.pushed_lock = lock.map(|l| PushedLock { up: false, ..l });
             let mut inner = s.clone();
             inner.with = None;
-            let r = r.and_then(|()| self.bind_query(&inner, resolve));
+            let mut r = r.and_then(|()| self.bind_query(&inner, resolve));
+            if r.is_ok() && w.outer.is_none()
+                && let Err(e) = self.unused_ctes(base)
+            {
+                r = Err(e);
+            }
             self.ctes.truncate(base);
             return r;
         }
@@ -875,6 +882,28 @@ impl<'a> Binder<'a> {
             }
         }
         Ok(q)
+    }
+
+    /// The WITH queries that nothing refers to are analyzed too, but not
+    /// run: their tables and functions need no privileges
+    fn unused_ctes(&mut self, base: usize) -> PgResult<()> {
+        for k in (base..self.ctes.len()).rev() {
+            if self.ctes[k].used || self.ctes[k].dml.is_some() {
+                continue;
+            }
+            self.ctes[k].used = true;
+            let was = (self.needs.len(), self.called.clone(), self.called_by_operator.clone(), self.keyed.clone(), self.explain.take(), self.lock_node);
+            let r = self.without_siblings(|b| b.bind_cte(k));
+            self.needs.truncate(was.0);
+            (self.called, self.called_by_operator, self.keyed, self.explain, self.lock_node) = (was.1, was.2, was.3, was.4, was.5);
+            let columns = r?.columns.len();
+            let c = &self.ctes[k];
+            if c.columns.len() > columns {
+                let e = PgError::new(code::INVALID_COLUMN_REFERENCE, format!("WITH query \"{}\" has {columns} columns available but {} columns specified", c.name, c.columns.len()));
+                return Err(errpos(e, c.loc.get()));
+            }
+        }
+        Ok(())
     }
 
     /// Bind without resolving unknown output columns (UNION arms).
@@ -984,6 +1013,7 @@ impl<'a> Binder<'a> {
             dml: c.dml.clone(),
             result: c.result.clone(),
             running: c.result.is_some(),
+            used: false,
             worktable: None,
         };
         if let Some(o) = &w.outer {
@@ -1483,7 +1513,8 @@ impl<'a> Binder<'a> {
         let Some((op, all, right_stmt)) = &s.set_op else { unreachable!() };
         let (op, all) = (*op, *all);
         let left = if s.values.is_empty() { self.bind_select_arm(s, false, None)? } else { self.bind_values(s, false)? };
-        let right = self.bind_select_raw(right_stmt)?;
+        // (it may have a WITH clause of its own)
+        let right = if right_stmt.with.is_some() { self.bind_query(right_stmt, false)? } else { self.bind_select_raw(right_stmt)? };
         let opname = match op {
             ast::SetOp::Union => "UNION",
             ast::SetOp::Intersect => "INTERSECT",
@@ -1866,6 +1897,7 @@ impl<'a> Binder<'a> {
         match item {
             FromItem::Table { name, alias, col_aliases, loc, .. } if self.ctes.iter().any(|c| &c.name == name) => {
                 let k = self.ctes.iter().rposition(|c| &c.name == name).unwrap();
+                self.ctes[k].used = true;
                 let cte = self.ctes[k].clone();
                 let (plan, mut cols) = match &cte.worktable {
                     Some((usize::MAX, _)) => {
