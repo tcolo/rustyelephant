@@ -540,7 +540,7 @@ impl Inner {
                 Some((hdr, row, reserve)) => {
                     let l = self.bt.locate(tree, &key)?;
                     let i = l.pos.expect("rolled-back tuple exists");
-                    *self.bt.tuple_mut(l.leaf, i) = LeafTuple { key, hdr, row, reserve };
+                    self.bt.replace(l.leaf, i, LeafTuple { key, hdr, row, reserve });
                 }
                 None => {
                     self.bt.remove(tree, &key)?;
@@ -1882,12 +1882,14 @@ impl Storage {
                 Btrees::check_tuple_size(&probe)?;
                 let loc = g.undo.push(UndoRec { writer: own, prev: Some((t.hdr.clone(), t.row.clone(), t.reserve)), moved });
                 let hdr = TupleHdr { xact: own, deleted: mode == WriteMode::Delete, undo: loc };
-                *g.bt.tuple_mut(l.leaf, i) = LeafTuple { key: key.clone(), hdr, row: new_row, reserve };
+                g.bt.replace(l.leaf, i, LeafTuple { key: key.clone(), hdr, row: new_row, reserve });
                 let Inner { bt, xacts, .. } = &mut *g;
-                bt.refit(tree, &key, &|x| {
-                    x.hdr.deleted
-                        && (x.hdr.xact == 0 || matches!(xacts.get(&x.hdr.xact), Some(XState::Committed(c)) if *c <= horizon) || !xacts.contains_key(&x.hdr.xact))
-                })?;
+                if bt.overfull(l.leaf) {
+                    bt.refit(tree, &key, &|x| {
+                        x.hdr.deleted
+                            && (x.hdr.xact == 0 || matches!(xacts.get(&x.hdr.xact), Some(XState::Committed(c)) if *c <= horizon) || !xacts.contains_key(&x.hdr.xact))
+                    })?;
+                }
                 loc
             }
             Err(_) => {
@@ -1917,7 +1919,7 @@ impl Storage {
                     x.hdr.deleted
                         && (x.hdr.xact == 0 || matches!(xacts.get(&x.hdr.xact), Some(XState::Committed(c)) if *c <= horizon) || !xacts.contains_key(&x.hdr.xact))
                 };
-                if let Err(e) = bt.insert(tree, t, &dead) {
+                if let Err(e) = bt.insert_at(tree, l, t, &dead) {
                     g.undo.recs.pop_back();
                     return undone(e);
                 }
@@ -2392,7 +2394,7 @@ fn recover(g: &mut Inner, dir: &Path) -> PgResult<()> {
                             }
                             let l = g.bt.locate(tree, &key)?;
                             match l.pos {
-                                Ok(i) => *g.bt.tuple_mut(l.leaf, i) = LeafTuple::new(key.clone(), TupleHdr::frozen(), row),
+                                Ok(i) => g.bt.replace(l.leaf, i, LeafTuple::new(key.clone(), TupleHdr::frozen(), row)),
                                 Err(_) => g.bt.insert(tree, LeafTuple::new(key.clone(), TupleHdr::frozen(), row), &|_| false)?,
                             }
                             g.bt.refit(tree, &key, &|_| false)?;

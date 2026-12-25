@@ -107,7 +107,7 @@ impl Rule {
 
     /// The operator classes of a GIN index
     pub fn classes(&self, i: &Index) -> Vec<crate::gin::Class> {
-        self.types.iter().enumerate().map(|(k, t)| crate::gin::class_of(i, k, t)).collect()
+        self.types.iter().enumerate().map(|(k, t)| crate::gin::class_of(i.more.as_deref(), k, t)).collect()
     }
 
     /// FormIndexDatum(): the values of a row; None if it is not in the index

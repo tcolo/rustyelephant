@@ -20,7 +20,7 @@ use crate::adt::hashfn;
 use crate::adt::json::{Jb, JsonOp};
 use crate::adt::jsonpath::{Item, JsonPath, Kind, Op};
 use crate::adt::jsonpath_exec::PathOp;
-use crate::catalog::Index;
+use crate::catalog::IndexMore;
 use crate::error::PgResult;
 use crate::gist::{Search, Strategy};
 use crate::plan::{BExpr, CmpOp, ScalarFunc};
@@ -60,12 +60,21 @@ const PATH_MATCH: u8 = 16;
 const PREFIX: usize = 2;
 
 /// The operator class of a column, by its type and the name of the class
-pub fn class_of(i: &Index, column: usize, ty: &DataType) -> Class {
-    let named = i.more.as_ref().and_then(|m| m.options.get(column)?.opclass.as_deref());
+pub fn class_of(more: Option<&IndexMore>, column: usize, ty: &DataType) -> Class {
+    let named = more.and_then(|m| m.options.get(column)?.opclass.as_deref());
     match crate::pgtype::base_type(ty) {
         DataType::Jsonb if named.is_some_and(|n| crate::names::bare(n) == "jsonb_path_ops") => Class::JsonbPath,
         DataType::Jsonb => Class::Jsonb,
         _ => Class::Array,
+    }
+}
+
+/// The type of the keys of a column
+pub fn key_type(more: Option<&IndexMore>, column: usize, ty: &DataType) -> DataType {
+    match class_of(more, column, ty) {
+        Class::Array => crate::pgtype::base_type(ty).elem_type().unwrap_or(DataType::Text),
+        Class::Jsonb => DataType::Text,
+        Class::JsonbPath => DataType::Int4,
     }
 }
 

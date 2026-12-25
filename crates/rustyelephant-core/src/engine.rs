@@ -5639,26 +5639,51 @@ pub(crate) fn build_index(storage: &Storage, txn: &Txn, by: By, t: &Table, mut i
 pub(crate) fn fill_index(storage: &Storage, txn: &Txn, by: By, t: &Table, idx: &Index, rows: &[(Vec<Datum>, Row)]) -> PgResult<()> {
     crate::statistics::counted(storage, txn, t, rows, false)?;
     if idx.method() == crate::opclasscmds::GIN {
-        // in the order of the tree
-        let mut all = vec![];
-        for (key, row) in rows {
-            if let Some(vals) = indexing::values(storage, txn, by, t, idx, row)? {
-                all.extend(gin_entries(by, t, idx, &vals, key)?);
+        // ginBuildCallback(): the rows of each key, which come in the order
+        // of the tree
+        let classes = by.0.index_rules.get(by.0, t, idx)?.classes(idx);
+        let mut found: HashMap<Vec<u8>, (Vec<Datum>, Vec<u32>)> = HashMap::new();
+        for (n, (_, row)) in rows.iter().enumerate() {
+            let Some(vals) = indexing::values(storage, txn, by, t, idx, row)? else { continue };
+            for e in crate::gin::entries(&classes, &vals, &[]) {
+                found.entry(crate::storage::codec::row_bytes(&e)).or_insert((e, vec![])).1.push(n as u32);
             }
         }
-        all.sort_by(|a, b| crate::storage::codec::cmp_keys(a, b));
-        return all.into_iter().try_for_each(|e| storage.write_entry(txn, idx.oid, e, vec![]).map(|_| ()));
+        let mut found: Vec<_> = found.into_values().collect();
+        found.sort_by(|a, b| crate::storage::codec::cmp_keys(&a.0, &b.0));
+        for (e, list) in found {
+            for n in list {
+                let entry: Vec<Datum> = e.iter().chain(&rows[n as usize].0).cloned().collect();
+                entry_fits(idx, &entry, &vec![])?;
+                storage.write_entry(txn, idx.oid, entry, vec![])?;
+            }
+        }
+        return Ok(());
     }
-    let mut seen: BTreeSet<KeyVec> = BTreeSet::new();
+    let mut all = Vec::with_capacity(rows.len());
     for (key, row) in rows {
         let Some(vals) = indexing::values(storage, txn, by, t, idx, row)? else { continue };
-        if idx.unique && idx.more.as_ref().is_none_or(|m| !m.period) && idx.may_repeat(&vals) && !seen.insert(KeyVec(vals.clone())) {
-            return Err(PgError::new(code::UNIQUE_VIOLATION, format!("could not create unique index \"{}\"", idx.name))
-                .with_detail(format!("Key ({})=({}) is duplicated.", indexing::key_names(t, idx), format_row(&vals))));
-        }
         crate::exclusion::not_empty(t, &idx.columns, idx.more.as_deref(), &vals)?;
         let (entry, included) = (index_entry(vals, key), indexing::included(idx, row));
         entry_fits(idx, &entry, &included)?;
+        all.push((entry, included));
+    }
+    let unique = idx.unique && idx.more.as_ref().is_none_or(|m| !m.period);
+    let key = |e: &(Vec<Datum>, Row)| e.0[..idx.columns.len()].to_vec();
+    let repeats = |e: &(Vec<Datum>, Row)| idx.may_repeat(&e.0[..idx.columns.len()]);
+    // (the first one in the order of the table, if there are several)
+    let order: Vec<Vec<Datum>> = if unique { all.iter().filter(|e| repeats(e)).map(key).collect() } else { vec![] };
+    all.sort_by(|a, b| crate::storage::codec::cmp_keys(&a.0, &b.0));
+    if unique && all.windows(2).any(|w| repeats(&w[0]) && crate::storage::codec::cmp_prefix(&w[1].0, &w[0].0[..idx.columns.len()]).is_eq()) {
+        let mut seen: BTreeSet<KeyVec> = BTreeSet::new();
+        for vals in order {
+            if !seen.insert(KeyVec(vals.clone())) {
+                return Err(PgError::new(code::UNIQUE_VIOLATION, format!("could not create unique index \"{}\"", idx.name))
+                    .with_detail(format!("Key ({})=({}) is duplicated.", indexing::key_names(t, idx), format_row(&vals))));
+            }
+        }
+    }
+    for (entry, included) in all {
         storage.write_entry(txn, idx.oid, entry, included)?;
     }
     // IndexCheckExclusion(): each row against the whole index

@@ -187,6 +187,14 @@ A function in an index can be called more often for a row than PostgreSQL calls 
 
 **Other access methods:** `USING gist` for ranges, multiranges, points, boxes, polygons and circles, also several in one index, `USING spgist` for ranges, points, boxes and polygons, and `USING hash` for `=`. Their entries are in the same ordered pages as those of a btree index, so transactions, recovery and checkpoints treat them alike. For GiST and SP-GiST, the union of what is below each page is kept in memory, and a search skips the pages whose union cannot match. The first search after a start reads the whole index once to make them. Costs and choice of plan follow PostgreSQL's estimates, but the size of an SP-GiST index is taken to be that of a GiST index.
 
+**GIN:** `USING gin` for arrays (`array_ops`: `&&`, `@>`, `<@`, `=`) and jsonb (`jsonb_ops`: `@>`, `?`, `?|`, `?&`, `@?`, `@@`; `jsonb_path_ops`: `@>`, `@?`, `@@`), over several columns, expressions and with `WHERE`.
+
+- **Storage:** each key of a row is an entry of its own in the ordered pages that all indexes have, so transactions, recovery and checkpoints need nothing special. An update writes only the keys that go or come.
+- **Search:** the keys of all conditions are read side by side until the shortest list ends, so a rare key next to a frequent one is fast.
+- **Estimates:** `ANALYZE` gathers the most common elements of arrays, and `&&`, `@>`, `<@` and `= ANY (column)` are estimated from them as in PostgreSQL. The size of a GIN index is a guess, so its costs are close to PostgreSQL's but not the same.
+- **Different from PostgreSQL:** there are no posting lists, so an index takes more space, and no pending list: `fastupdate` and `gin_pending_list_limit` have no effect, and `gin_clean_pending_list()` returns 0. An entry can have about 4 kB (PostgreSQL: 2.7 kB, compressed).
+- **Speed** against PostgreSQL 19 with 300,000 rows: searches take 2 to 10 times as long, building an index 3 to 13 times, inserting 20,000 rows into a table with three GIN indexes 10 times. Deleting rows removes their entries at once, which PostgreSQL leaves to VACUUM.
+
 **Beyond the key:**
 
 - **`INCLUDE (...)`** in btree, GiST and SP-GiST indexes and in key and exclusion constraints. The entries hold the values, so an index-only scan reads them there.
@@ -195,7 +203,9 @@ A function in an index can be called more often for a row than PostgreSQL calls 
 - **`ADD PRIMARY KEY | UNIQUE USING INDEX`** makes a constraint of a unique index. For a primary key the rows are written again, because the table is stored in the order of its key.
 - **`REPLICA IDENTITY`** `DEFAULT | FULL | NOTHING | USING INDEX` is stored, shown and dumped; there is no logical replication yet that would use it.
 
-Not yet: GIN and BRIN, GiST and SP-GiST for other types (text, inet), and a GiST, SP-GiST or hash index as the inner side of a nested loop that searches for values of the outer side. A partial index is not used for a condition with a parameter (`a > $1`).
+A nested loop can search a GIN, GiST or SP-GiST index for values of the outer side (`x.tags && y.tags`).
+
+Not yet: BRIN, GIN for tsvector, GiST and SP-GiST for other types (text, inet), several indexes for one scan (BitmapAnd), and a hash index as the inner side of a nested loop. A partial index is not used for a condition with a parameter (`a > $1`).
 
 ## json and jsonb
 
@@ -206,7 +216,7 @@ Not yet: GIN and BRIN, GiST and SP-GiST for other types (text, inet), and a GiST
 - **Functions:** `json[b]_typeof`, `_array_length`, `_extract_path[_text]`, `_strip_nulls`; `jsonb_set`, `jsonb_set_lax`, `jsonb_insert`, `jsonb_pretty`; casts from jsonb to bool and the number types, and between json, jsonb and text.
 - **In FROM and the select list:** `json[b]_array_elements[_text]`, `_each[_text]`, `_object_keys`, `_to_record[set]` with a column definition list, and `_populate_record[set]`, whose base can be a row or `NULL::table`. `JOIN LATERAL function(...)`, inner or left, works for every set-returning function.
 - **jsonpath:** the type, `@?`, `@@` and the `jsonb_path_*` functions.
-- **Not yet:** the SQL/JSON constructors and query functions (`JSON_OBJECT`, `JSON_VALUE`, `JSON_TABLE`, ...), GIN indexes (so `@>` and `?` scan the table), and to_tsvector.
+- **Not yet:** the SQL/JSON constructors and query functions (`JSON_OBJECT`, `JSON_VALUE`, `JSON_TABLE`, ...), and to_tsvector.
 
 ## bytea
 
@@ -777,7 +787,7 @@ PostgreSQL 19. Drivers and ORMs can introspect the database the same way.
 - **Types:**
   - `oid` and `regclass` / `regtype` / `regproc` / `regprocedure` / `regoper` / `regoperator` / `regnamespace` / `regrole`, with name input and output
   - `name`, `"char"`, `pg_node_tree`, `int2vector`, `oidvector`
-  - arrays with up to six dimensions and any lower bounds: literals, `ARRAY[[1,2],[3,4]]`, `ARRAY(subquery)`, subscripts and slices (`a[2][1]`, `a[1:2]`, `a[:][2:]`), also as targets in INSERT, UPDATE and PL/pgSQL, `op ANY/ALL (array)`, `||`, `@>`, `<@`, `&&`, `array_agg` of arrays, all functions of arrays, nested JSON arrays both ways, and the text and binary wire formats. The elements keep their length or precision (`varchar(5)[]`). There are no GIN indexes yet, so `@>`, `<@` and `&&` scan the table. Checked by `tests/driver/array_check.py` with random arrays, statements and assignments
+  - arrays with up to six dimensions and any lower bounds: literals, `ARRAY[[1,2],[3,4]]`, `ARRAY(subquery)`, subscripts and slices (`a[2][1]`, `a[1:2]`, `a[:][2:]`), also as targets in INSERT, UPDATE and PL/pgSQL, `op ANY/ALL (array)`, `||`, `@>`, `<@`, `&&`, `array_agg` of arrays, all functions of arrays, nested JSON arrays both ways, and the text and binary wire formats. The elements keep their length or precision (`varchar(5)[]`). GIN indexes serve `@>`, `<@`, `&&` and `=`. Checked by `tests/driver/array_check.py` with random arrays, statements and assignments
 - **Functions:** `format_type`, `pg_get_expr`, `pg_get_indexdef`, `pg_get_constraintdef`, `pg_get_userbyid`, `pg_table_is_visible`, `pg_get_serial_sequence`, `to_regclass`, `current_schemas`, `quote_ident`, `array_to_string`, `array_upper`, `cardinality` and more. `pg_get_expr` deparses column defaults with a port of `ruleutils.c`, from the expression tree that a port of parse analysis builds (`'-1'::integer`, `(1 + (2 * 3))` or `1 + 2 * 3` when pretty, `SUBSTRING(... FROM ...)`, `CASE` with its line breaks, `= ANY (ARRAY[...])`).
 - **Set-returning functions in FROM:** `generate_series` (integer, numeric and timestamp), `unnest`, `generate_subscripts`, `string_to_table`, `regexp_matches` and `regexp_split_to_table`, with `WITH ORDINALITY` and column aliases.
 - **Number formatting:** `to_char` for numeric, integer and float values and `to_number`, with every picture element (`9`, `0`, `.`, `D`, `,`, `G`, `S`, `MI`, `PL`, `SG`, `PR`, `L`, `RN`, `TH`, `V`, `EEEE`, `FM`, quoted text) and PostgreSQL's picture errors.
@@ -941,6 +951,9 @@ The bytea check sends Python bytes as binary parameters and reads bytea back in
 text, binary and escape formats, in arrays and through COPY. The TOAST check
 (`toast_check.py`) compares random changes of tables with values of up to 250 kB,
 and with `race` it lets sessions change and read such values at the same time.
+The GIN check
+(`gin_check.py`) compares searches of random arrays and jsonb values under changing
+indexes, and with `race` what an index finds with what a scan finds while others write.
 The pipeline check
 covers the extended protocol's pipelines: an error discards the messages up to
 the next Sync, the statements before a Sync run in one implicit transaction
@@ -985,7 +998,7 @@ The server's allocator does the counting (`memory.rs`, over [mimalloc](https://g
 
 - **Storage:** see the OrioleDB gaps above. Data files use rustyelephant's own format, not PostgreSQL's heap.
 - **Planner:** there are no parallel plans, and grouping sets do not use the order of an index. `min()` and `max()` of partitioned tables, or in correlated subqueries, read all rows. The inner side of a merge join is read to its end. A subquery with its own ORDER BY, LIMIT or GROUP BY is planned on its own. EXPLAIN ANALYZE counts the memory and disk space of sorts and hash tables as PostgreSQL does, but the figures can differ, most of all for hash aggregates on disk, which work in another way here. Sort details are missing for the second and later sorts of window functions. PostgreSQL's catalog relations have no statistics or indexes here. The size of an index is computed, not measured; the estimates do not know stable functions such as `now()`, extended statistics or the COST and ROWS of user functions. EXPLAIN ANALYZE does not run INSERT, UPDATE or DELETE.
-- **Indexes:** btree, and GiST, SP-GiST and hash as described above. The options of `WITH (...)`, `fillfactor` included, have no effect. `REINDEX` works; its CONCURRENTLY is accepted, but writers wait.
+- **Indexes:** btree, and GiST, SP-GiST, GIN and hash as described above. The options of `WITH (...)`, `fillfactor` included, have no effect. `REINDEX` works; its CONCURRENTLY is accepted, but writers wait.
 - **Isolation:** SERIALIZABLE behaves like REPEATABLE READ (no SSI).
 - **Not implemented yet:**
   - types: uuid, xid, money, inet

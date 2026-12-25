@@ -84,6 +84,10 @@ impl LeafTuple {
     fn size(&self) -> usize {
         self.data_size().max(self.reserve as usize) + 16
     }
+    /// in a page
+    fn taken(&self) -> usize {
+        self.size() - 16 + 4
+    }
 }
 
 #[derive(Debug)]
@@ -100,12 +104,25 @@ pub struct Page {
     pub block: Option<BlockNo>,
     /// modified since that image was written
     pub dirty: bool,
+    /// what size() found, until something may change
+    filled: std::cell::Cell<Option<usize>>,
 }
 
 impl Page {
+    fn new(body: Body, block: Option<BlockNo>) -> Page {
+        Page { body, block, dirty: block.is_none(), filled: Default::default() }
+    }
     fn size(&self) -> usize {
+        if let Some(n) = self.filled.get() {
+            return n;
+        }
+        let n = self.count();
+        self.filled.set(Some(n));
+        n
+    }
+    fn count(&self) -> usize {
         match &self.body {
-            Body::Leaf(items) => items.iter().map(|t| t.size() - 16 + 4).sum(),
+            Body::Leaf(items) => items.iter().map(LeafTuple::taken).sum(),
             Body::Inner { keys, children, .. } => 4 * children.len() + keys.iter().map(|k| codec::encoded_len(k)).sum::<usize>(),
         }
     }
@@ -137,6 +154,8 @@ pub struct Tree {
 
 /// Result of looking a key up in a leaf.
 pub struct Located {
+    /// the pages above it, and which child of each
+    path: Vec<(PageId, usize)>,
     pub leaf: PageId,
     pub pos: Result<usize, usize>,
 }
@@ -152,7 +171,7 @@ pub struct Btrees {
     /// pages loaded from storage (statistics)
     pub loads: u64,
     /// the page to split got its last tuple: only that goes to a new page
-    append: bool,
+    append: Option<f64>,
 }
 
 fn io_err(e: std::io::Error) -> PgError {
@@ -193,7 +212,9 @@ impl Btrees {
     }
 
     pub fn page_mut(&mut self, id: PageId) -> &mut Page {
-        self.pages[id].as_mut().expect("page in pool")
+        let p = self.pages[id].as_mut().expect("page in pool");
+        p.filled.set(None);
+        p
     }
 
     pub fn tree_path(dir: &Path, id: TreeId) -> PathBuf {
@@ -202,7 +223,7 @@ impl Btrees {
 
     /// Create an empty tree (a single empty leaf in memory).
     pub fn create_tree(&mut self, id: TreeId) -> PgResult<()> {
-        let root = self.alloc_page(Page { body: Body::Leaf(vec![]), block: None, dirty: true });
+        let root = self.alloc_page(Page::new(Body::Leaf(vec![]), None));
         let mut file = TreeFile::default();
         if let Some(dir) = &self.dir {
             let path = Self::tree_path(dir, id);
@@ -221,7 +242,7 @@ impl Btrees {
         let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(io_err)?;
         let root = match root {
             Some(b) => Downlink::Disk(b),
-            None => Downlink::Mem(self.alloc_page(Page { body: Body::Leaf(vec![]), block: None, dirty: true })),
+            None => Downlink::Mem(self.alloc_page(Page::new(Body::Leaf(vec![]), None))),
         };
         let file = TreeFile { path: Some(path), file: Some(f), nblocks, used, ..Default::default() };
         self.trees.insert(id, Tree { id, root, file });
@@ -258,7 +279,7 @@ impl Btrees {
         f.read_exact_at(&mut buf, block as u64 * BLCKSZ as u64).map_err(io_err)?;
         let body = deserialize_page(&buf).ok_or_else(|| corrupt(&format!("tree {tree} block {block}")))?;
         self.loads += 1;
-        Ok(self.alloc_page(Page { body, block: Some(block), dirty: false }))
+        Ok(self.alloc_page(Page::new(body, Some(block))))
     }
 
     pub fn write_block(&mut self, tree: TreeId, block: BlockNo, data: &[u8]) -> PgResult<()> {
@@ -316,12 +337,12 @@ impl Btrees {
     }
 
     pub fn locate(&mut self, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<Located> {
-        let (_, leaf) = self.descend(tree, key)?;
+        let (path, leaf) = self.descend(tree, key)?;
         let pos = match &self.page(leaf).body {
             Body::Leaf(items) => items.binary_search_by(|t| cmp_keys(&t.key, key)),
             _ => unreachable!(),
         };
-        Ok(Located { leaf, pos })
+        Ok(Located { path, leaf, pos })
     }
 
     /// The leaf tuples of a range in reverse key order, until `f` returns
@@ -400,13 +421,21 @@ impl Btrees {
         }
     }
 
-    pub fn tuple_mut(&mut self, leaf: PageId, i: usize) -> &mut LeafTuple {
+    /// Put another version in the place of a tuple
+    pub fn replace(&mut self, leaf: PageId, i: usize, t: LeafTuple) {
+        let filled = self.page(leaf).size() + t.taken() - self.tuple(leaf, i).taken();
         let p = self.page_mut(leaf);
         p.dirty = true;
         match &mut p.body {
-            Body::Leaf(items) => &mut items[i],
+            Body::Leaf(items) => items[i] = t,
             _ => unreachable!(),
         }
+        p.filled.set(Some(filled));
+    }
+
+    /// Is there too much in a page?
+    pub fn overfull(&self, leaf: PageId) -> bool {
+        self.page(leaf).size() > PAGE_USABLE
     }
 
     pub fn get(&mut self, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<Option<LeafTuple>> {
@@ -588,8 +617,15 @@ impl Btrees {
     /// Insert a tuple whose key is not present. `is_dead` tells page
     /// compaction which tuples may be removed before splitting.
     pub fn insert(&mut self, tree: TreeId, t: LeafTuple, is_dead: &dyn Fn(&LeafTuple) -> bool) -> PgResult<()> {
+        let at = self.locate(tree, &t.key)?;
+        self.insert_at(tree, at, t, is_dead)
+    }
+
+    /// The same where locate() has found that there is no such key
+    pub fn insert_at(&mut self, tree: TreeId, at: Located, t: LeafTuple, is_dead: &dyn Fn(&LeafTuple) -> bool) -> PgResult<()> {
         Self::check_tuple_size(&t)?;
-        let (path, leaf) = self.descend(tree, &t.key)?;
+        let Located { path, leaf, pos } = at;
+        let pos = pos.expect_err("a new key");
         // gistinserttuple(): the predicates above cover it
         if !self.unions.is_empty() {
             for (pid, idx) in &path {
@@ -598,15 +634,24 @@ impl Btrees {
                 }
             }
         }
+        let filled = self.page(leaf).size() + t.taken();
         {
             let p = self.page_mut(leaf);
             p.dirty = true;
             let Body::Leaf(items) = &mut p.body else { unreachable!() };
-            let pos = items.binary_search_by(|x| cmp_keys(&x.key, &t.key)).unwrap_err();
             let last = pos == items.len();
             items.insert(pos, t);
-            // chunks of large values come one after the other
-            self.append = last && tree & super::toast::TOAST != 0;
+            p.filled.set(Some(filled));
+            self.append = if !last {
+                None
+            } else if tree & super::toast::TOAST != 0 {
+                // chunks of large values come one after the other
+                Some(1.0)
+            } else {
+                // _bt_findsplitloc(): so do ascending keys
+                let end = path.iter().all(|(p, i)| matches!(&self.page(*p).body, Body::Inner { keys, .. } if *i == keys.len()));
+                end.then_some(0.9)
+            };
         }
         if self.page(leaf).size() <= PAGE_USABLE {
             return Ok(());
@@ -669,18 +714,15 @@ impl Btrees {
                 let p = self.page_mut(pid);
                 p.dirty = true;
                 match &mut p.body {
-                    Body::Leaf(items) if append && items.len() > 1 => {
-                        let right = items.split_off(items.len() - 1);
-                        (right[0].key.clone(), Body::Leaf(right))
-                    }
                     Body::Leaf(items) => {
                         // split by size, so both halves fit
                         let total: usize = items.iter().map(|t| t.size()).sum();
+                        let most = append.map_or(total / 2, |share| (total as f64 * share) as usize);
                         let mut acc = 0;
                         let mut at = items.len() / 2;
                         for (i, t) in items.iter().enumerate() {
                             acc += t.size();
-                            if acc >= total / 2 {
+                            if acc >= most {
                                 at = (i + 1).clamp(1, items.len() - 1);
                                 break;
                             }
@@ -689,7 +731,7 @@ impl Btrees {
                         (right[0].key.clone(), Body::Leaf(right))
                     }
                     Body::Inner { level, keys, children } => {
-                        let mid = keys.len() / 2;
+                        let mid = if append.is_some() { (keys.len() * 9 / 10).min(keys.len().saturating_sub(2)) } else { keys.len() / 2 };
                         let right_keys = keys.split_off(mid + 1);
                         let sep = keys.pop().unwrap();
                         let right_children = children.split_off(mid + 1);
@@ -702,15 +744,11 @@ impl Btrees {
                 Body::Inner { level, .. } => *level,
             };
             self.unions.remove(&pid);
-            let right = self.alloc_page(Page { body: right_body, block: None, dirty: true });
+            let right = self.alloc_page(Page::new(right_body, None));
             match path.pop() {
                 None => {
                     // split the root: the tree grows by one level
-                    let new_root = self.alloc_page(Page {
-                        body: Body::Inner { level: level + 1, keys: vec![sep], children: vec![Downlink::Mem(pid), Downlink::Mem(right)] },
-                        block: None,
-                        dirty: true,
-                    });
+                    let new_root = self.alloc_page(Page::new(Body::Inner { level: level + 1, keys: vec![sep], children: vec![Downlink::Mem(pid), Downlink::Mem(right)] }, None));
                     self.trees.get_mut(&tree).unwrap().root = Downlink::Mem(new_root);
                     return Ok(());
                 }
@@ -878,6 +916,23 @@ mod tests {
                 bt.remove(1, &[Datum::Int8(k)]).unwrap();
                 model.remove(&k);
             }
+        }
+        // ascending keys, which fill the pages, and tuples that grow
+        for k in 20000..24000 {
+            bt.insert(1, tup(k, 30), &|_| false).unwrap();
+            model.insert(k, ());
+        }
+        for k in (0..24000).step_by(3) {
+            let l = bt.locate(1, &[Datum::Int8(k)]).unwrap();
+            if let Ok(i) = l.pos {
+                bt.replace(l.leaf, i, tup(k, 80));
+                bt.refit(1, &[Datum::Int8(k)], &|_| false).unwrap();
+            }
+        }
+        // the sizes that are remembered are right
+        for p in bt.pages.iter().flatten() {
+            assert_eq!(p.size(), p.count());
+            assert!(p.size() <= PAGE_USABLE);
         }
         let mut keys = vec![];
         bt.for_each(1, &mut |t| keys.push(t.key[0].as_i64().unwrap())).unwrap();

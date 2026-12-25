@@ -1524,7 +1524,13 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 for ix in table_indexes(tb) {
                     let names = crate::indexing::column_names(tb, &ix.all(), ix.more.as_deref());
                     for (k, (n, ty)) in names.iter().zip(index_types(cat, tb, &ix)).enumerate() {
-                        large.set(ix.all().get(k).and_then(|c| tb.columns.get(*c)).map(|c| c.large).unwrap_or_default());
+                        // (a GIN index stores keys: opckeytype)
+                        let ty = if ix.method() == crate::opclasscmds::GIN {
+                            crate::gin::key_type(ix.more.as_deref(), k, &ty)
+                        } else {
+                            large.set(ix.all().get(k).and_then(|c| tb.columns.get(*c)).map(|c| c.large).unwrap_or_default());
+                            ty
+                        };
                         attr(ix.oid, k + 1, n, &ty, false, false, None, Default::default());
                     }
                 }
