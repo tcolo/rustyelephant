@@ -697,6 +697,9 @@ pub fn copy_to_source(
         return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("cannot copy from view \"{name}\"")).with_hint("Try the COPY (SELECT ...) TO variant."));
     }
     let t = cat.tables.get(name).ok_or_else(|| cat.missing(name))?;
+    if t.matview.as_ref().is_some_and(|m| !m.populated) {
+        return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("cannot copy from unpopulated materialized view \"{}\"", crate::names::bare(name))).with_hint("Use the REFRESH MATERIALIZED VIEW command."));
+    }
     let cols = attnums(t, &st.columns)?;
     if crate::policy::enabled(cat, info, None, t, false)? {
         // (`*` has the generated columns too)

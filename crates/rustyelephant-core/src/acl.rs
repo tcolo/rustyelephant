@@ -122,6 +122,7 @@ pub enum Kind {
     Column,
     Table,
     View,
+    MatView,
     Sequence,
     Index,
     Database,
@@ -152,6 +153,7 @@ impl Kind {
             Kind::Column => "column",
             Kind::Table => "table",
             Kind::View => "view",
+            Kind::MatView => "materialized view",
             Kind::Sequence => "sequence",
             Kind::Index => "index",
             Kind::Database => "database",
@@ -179,7 +181,7 @@ impl Kind {
     pub fn all(self) -> AclMode {
         match self {
             Kind::Column => INSERT | SELECT | UPDATE | REFERENCES,
-            Kind::Table | Kind::View | Kind::Index | Kind::Relation => INSERT | SELECT | UPDATE | DELETE | TRUNCATE | REFERENCES | TRIGGER | MAINTAIN,
+            Kind::Table | Kind::View | Kind::MatView | Kind::Index | Kind::Relation => INSERT | SELECT | UPDATE | DELETE | TRUNCATE | REFERENCES | TRIGGER | MAINTAIN,
             Kind::Sequence => USAGE | SELECT | UPDATE,
             Kind::Database => CREATE | TEMP | CONNECT,
             Kind::Function | Kind::Procedure | Kind::Routine => EXECUTE,
@@ -417,11 +419,22 @@ pub struct Me {
     pub auth: u32,
     /// in a SECURITY DEFINER function
     pub definer: bool,
+    /// InSecurityRestrictedOperation(): what the owner of a table or
+    /// materialized view made runs because somebody else maintains it. It
+    /// must leave nothing behind that runs later, as that role
+    pub restricted: bool,
+}
+
+impl Me {
+    /// SetUserIdAndSecContext() for such an operation
+    pub fn maintains_for(self, owner: u32) -> Me {
+        Me { role: owner, restricted: true, ..self }
+    }
 }
 
 impl Default for Me {
     fn default() -> Self {
-        Me { role: BOOTSTRAP, outer: BOOTSTRAP, session: BOOTSTRAP, auth: BOOTSTRAP, definer: false }
+        Me { role: BOOTSTRAP, outer: BOOTSTRAP, session: BOOTSTRAP, auth: BOOTSTRAP, definer: false, restricted: false }
     }
 }
 
@@ -792,7 +805,7 @@ impl Security {
     /// get_user_default_acl(): the privileges of a new object
     pub fn new_object(&self, kind: Kind, owner: u32, schema: u32) -> PgResult<Option<Acl>> {
         let letter = match kind {
-            Kind::Table | Kind::View => 'r',
+            Kind::Table | Kind::View | Kind::MatView => 'r',
             Kind::Sequence => 'S',
             Kind::Function => 'f',
             Kind::Type => 'T',
@@ -1037,11 +1050,15 @@ pub fn check_function(cat: &Catalog, info: &SessionInfo, f: &crate::functions::F
     Err(denied(if f.agg.is_some() { Kind::Aggregate } else if f.procedure { Kind::Procedure } else { Kind::Function }, names::bare(&f.name)))
 }
 
+pub fn table_kind(t: &crate::catalog::Table) -> Kind {
+    if t.matview.is_some() { Kind::MatView } else { Kind::Table }
+}
+
 /// The kind and oid of a relation (get_relkind_objtype())
 pub fn relation(cat: &Catalog, key: &str) -> Option<(Kind, u32)> {
     cat.tables
         .get(key)
-        .map(|t| (Kind::Table, t.oid))
+        .map(|t| (table_kind(t), t.oid))
         .or_else(|| cat.views.get(key).map(|v| (Kind::View, v.oid)))
         .or_else(|| cat.sequences.get(key).map(|s| (Kind::Sequence, s.oid)))
         .or_else(|| cat.broken.get(key).map(|b| (if b.view { Kind::View } else { Kind::Table }, b.oid)))

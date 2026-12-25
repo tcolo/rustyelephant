@@ -338,7 +338,7 @@ pub fn create(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, c
     b.check_calls()?;
     let me = info.me.role;
     if rights && !cat.sec.owns(me, CLASS_REL, t.oid) {
-        return Err(not_owner(Kind::Table, names::bare(rel)));
+        return Err(not_owner(crate::acl::table_kind(t), names::bare(rel)));
     }
     let key = match &c.name {
         Some(n) => n.clone(),

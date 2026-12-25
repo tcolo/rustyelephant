@@ -245,7 +245,7 @@ pub fn exec(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, s: 
                 }
                 return Err(cat.missing(name));
             };
-            if kind != Kind::Table {
+            if !matches!(kind, Kind::Table | Kind::MatView) {
                 return pg_err!(code::WRONG_OBJECT_TYPE, "\"{}\" is not a table or materialized view", names::bare(name));
             }
             acl::check_relation(cat, info, name, MAINTAIN)?;

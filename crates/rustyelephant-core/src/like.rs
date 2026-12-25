@@ -45,7 +45,7 @@ pub fn expand(cat: &Catalog, info: &SessionInfo, c: &CreateTableStmt) -> PgResul
             continue;
         }
         let src = if let Some(t) = cat.tables.get(&l.table) {
-            (oid, kind) = (t.oid, Kind::Table);
+            (oid, kind) = (t.oid, crate::acl::table_kind(t));
             columns = crate::conflict::columns(t);
             Some(t)
         } else if let Some(v) = cat.views.get(&l.table) {

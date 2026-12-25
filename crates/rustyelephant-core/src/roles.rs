@@ -1238,7 +1238,7 @@ fn relation_target(cat: &Catalog, key: &str) -> Option<Target> {
             None => crate::syscat::lookup(key).map(|d| crate::syscat::columns(d).iter().map(|c| c.0.clone()).collect()).unwrap_or_default(),
         },
     };
-    let (kind, system) = if kind == Kind::View { (Kind::Table, false) } else { (kind, true) };
+    let (kind, system) = if matches!(kind, Kind::View | Kind::MatView) { (Kind::Table, false) } else { (kind, true) };
     Some(Target { kind, shown: kind, class: CLASS_REL, oid, name: names::bare(key).to_string(), columns, system })
 }
 
@@ -1763,6 +1763,15 @@ pub fn before(cat: &Catalog, info: &SessionInfo, stmt: &Statement) -> PgResult<(
         Statement::CreateTableAs { name, if_not_exists, .. } | Statement::CreateSequence { name, if_not_exists, .. } => {
             if *if_not_exists && cat.relation_exists(name) { Ok(()) } else { check_create(cat, info, name) }
         }
+        Statement::CreateMatView(c) => {
+            if c.if_not_exists && cat.relation_exists(&c.name) {
+                return Ok(());
+            }
+            check_create(cat, info, &c.name)?;
+            check_types_in(cat, info, |w| w.select(&mut c.query.clone()))
+        }
+        // RangeVarCallbackMaintainsTable()
+        Statement::RefreshMatView { name, .. } => check_relation(cat, info, name, MAINTAIN),
         Statement::CreateView(c) => {
             check_create(cat, info, &c.name)?;
             check_types_in(cat, info, |w| w.select(&mut c.query.clone()))?;
@@ -1871,7 +1880,7 @@ pub fn before(cat: &Catalog, info: &SessionInfo, stmt: &Statement) -> PgResult<(
                 _ => Ok(()),
             }
         }
-        Statement::DropTable { names, .. } | Statement::DropView { names, .. } | Statement::DropSequence { names, .. } => {
+        Statement::DropTable { names, .. } | Statement::DropView { names, .. } | Statement::DropMatView { names, .. } | Statement::DropSequence { names, .. } => {
             for n in names {
                 if !owns_schema(n) {
                     owns_rel(n, None)?;
@@ -1946,7 +1955,7 @@ pub fn before(cat: &Catalog, info: &SessionInfo, stmt: &Statement) -> PgResult<(
             }
         }
         Statement::Comment { on, .. } => match on {
-            CommentOn::Table(n) | CommentOn::Sequence(n) | CommentOn::View(n) => owns_rel(n, None),
+            CommentOn::Table(n) | CommentOn::Sequence(n) | CommentOn::View(n) | CommentOn::MatView(n) => owns_rel(n, None),
             CommentOn::Column(n, _) | CommentOn::Constraint(_, n) | CommentOn::Trigger(_, n) | CommentOn::Policy(_, n) => owns_rel(n, Some(Kind::Relation)),
             CommentOn::Index(n) => match cat.index_owner(n) {
                 Some(t) if !sec.owns(me, CLASS_REL, t.oid) => Err(not_owner(Kind::Index, names::bare(n))),
@@ -1983,6 +1992,7 @@ pub fn after(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, stmt: 
         Statement::CreateTable(_)
             | Statement::CreateTableAs { .. }
             | Statement::CreateView(_)
+            | Statement::CreateMatView(_)
             | Statement::CreateSequence { .. }
             | Statement::CreateFunction(_)
             | Statement::CreateAggregate(_)
@@ -2099,7 +2109,7 @@ pub fn after(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, stmt: 
     // what is gone
     let drops = match stmt {
         Statement::DropTable { names, cascade, .. } => *cascade || names.iter().any(|n| has_table(n)),
-        Statement::DropView { names, cascade, .. } | Statement::DropSequence { names, cascade, .. } => *cascade || names.iter().any(|n| has_table(n)),
+        Statement::DropView { names, cascade, .. } | Statement::DropMatView { names, cascade, .. } | Statement::DropSequence { names, cascade, .. } => *cascade || names.iter().any(|n| has_table(n)),
         Statement::DropFunction { kind, names, cascade, .. } => *cascade || names.iter().any(|f| !matches!(crate::functions::lookup(cat, *kind, f, true), Ok(Some(f)) if !has(CLASS_PROC, f.oid))),
         Statement::DropType { names, cascade, .. } => *cascade || names.iter().any(|t| crate::pgtype::token_oid(&t.name).is_none_or(|o| has(CLASS_TYPE, o))),
         Statement::DropSchema { .. } | Statement::DropOwned { .. } | Statement::DropOperator { .. } | Statement::DropOpObject { .. } => true,
@@ -2186,6 +2196,9 @@ pub fn check_identity(cat: &Catalog, info: &SessionInfo, name: &str, value: &str
     let role = name.eq_ignore_ascii_case("role");
     if me.definer {
         return pg_err!(code::INSUFFICIENT_PRIVILEGE, "cannot set parameter \"{}\" within security-definer function", name.to_lowercase());
+    }
+    if me.restricted {
+        return pg_err!(code::INSUFFICIENT_PRIVILEGE, "cannot set parameter \"{}\" within security-restricted operation", name.to_lowercase());
     }
     if role && matches!(value, "none" | "default") {
         return Ok("none".into());

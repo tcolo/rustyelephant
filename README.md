@@ -88,6 +88,7 @@ Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
 | `rustyelephant-core::pgcat` | built-in catalog contents generated from PostgreSQL 19.0's `src/include/catalog/*.dat` (`tools/gen_catalog.py`), and ports of the code that consults them: `pgcat::parse_coerce` ← `parser/parse_coerce.c`, `pgcat::parse_oper` ← `parser/parse_oper.c`, `pgcat::parse_func` ← `parser/parse_func.c`, `pgcat::namespace` ← `catalog/namespace.c` |
 | `rustyelephant-core::catalog` | system catalog metadata (stored in the catalog tree) |
 | `rustyelephant-core::statext`, `statext_sel` | `CREATE STATISTICS` (`commands/statscmds.c`, `statistics/*.c`), and the estimates made with it |
+| `rustyelephant-core::matview` | `CREATE` and `REFRESH MATERIALIZED VIEW` (`commands/matview.c`, that part of `createas.c`) |
 | `rustyelephant-core::autovacuum` | the ANALYZE part of `postmaster/autovacuum.c` |
 | `rustyelephant-core::sysfuncs`, `stats`, `guc` | the functions under the system views: `pgstatfuncs.c`, `portalmem.c`, `prepare.c`; the counters of `utils/activity/pgstat*.c`; the parameters of `utils/misc/guc.c` and `guc_funcs.c` |
 | `rustyelephant-core::syscat` | `pg_catalog` / `information_schema` relations, `utils/adt/regproc.c`, `format_type.c`, `arrayfuncs.c` |
@@ -229,7 +230,19 @@ Not yet: GIN and BRIN, GiST and SP-GiST for other types (text, inet), and a GiST
 - **View column defaults:** `ALTER VIEW ... ALTER COLUMN ... SET / DROP DEFAULT`; they win over the table's defaults for rows inserted through the view.
 - **What is updatable:** `pg_relation_is_updatable`, `pg_column_is_updatable`, and `is_updatable` / `is_insertable_into` in information_schema.
 - **`security_barrier` and `security_invoker`:** see Row-level security, and Roles and permissions.
-- **Not yet:** rules; restoring a dump of a view with a whole-row column (`x.*::tab`); `CREATE RECURSIVE VIEW`, `WITH` in a view's query, materialized views, and renaming a column that a view uses.
+- **Not yet:** rules; restoring a dump of a view with a whole-row column (`x.*::tab`); `CREATE RECURSIVE VIEW`, `pg_get_viewdef` for a query with `WITH` (it gives the text as written), and renaming a column that a view uses.
+
+## Materialized views
+
+- **Statements:** `CREATE MATERIALIZED VIEW [IF NOT EXISTS] name [(columns)] [WITH (options)] AS query [WITH [NO] DATA]`, `REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA]`, `ALTER MATERIALIZED VIEW` (`RENAME`, `RENAME COLUMN`, `SET SCHEMA`, `OWNER TO`, `SET` and `RESET` of options), `DROP` and `COMMENT ON MATERIALIZED VIEW`.
+- **They read like tables:** with indexes of every kind (the planner uses them), ANALYZE, automatic ANALYZE, `CREATE STATISTICS`, VACUUM, REINDEX, `LIKE`, COPY TO and privileges. Reading one that has no data yet is an error that says to refresh it. Only a refresh writes them: INSERT, UPDATE, DELETE, MERGE, TRUNCATE, COPY FROM, row locks, triggers and foreign keys give PostgreSQL's errors.
+- **`REFRESH`** replaces all rows and builds the indexes anew. Readers wait until it commits.
+- **`REFRESH ... CONCURRENTLY`** computes the rows, compares them with those that are there, and deletes and inserts only the differences, so others go on reading. It needs a unique index on plain columns without a WHERE clause.
+- **The query runs as the owner** of the materialized view, whoever refreshes it, with the search path `pg_catalog, pg_temp`. Functions it calls cannot change the role, make temporary tables or types, or leave deferred triggers behind that would run later as the one who refreshes. ANALYZE has the same restrictions now for the functions in the indexes of a table.
+- **Dependencies:** as for views, in both directions, and RENAME and SET SCHEMA of what the query reads are followed.
+- **Catalogs:** `pg_class` (relkind `m`, `relispopulated`), `pg_matviews`, `pg_get_viewdef`, psql's `\dm` and `\d+`. pg_dump and pg_restore keep them, with or without their data, in every format.
+- **Slower than PostgreSQL:** a plain REFRESH deletes the old rows one by one. With 500,000 rows and one index it took 6.5 s, where PostgreSQL took 0.3 s; CONCURRENTLY took 0.8 s against 1.9 s (one run each, on the same machine). CONCURRENTLY holds the new rows in memory.
+- **Not yet:** `EXPLAIN ANALYZE CREATE MATERIALIZED VIEW`, `SET TABLESPACE` and `SET ACCESS METHOD`.
 
 ## UPDATE ... FROM and DELETE ... USING
 
@@ -821,6 +834,7 @@ cargo test                                  # unit tests, including storage (MVC
 tests/compat/run.sh                         # psql output vs. a real PostgreSQL
 python3 tests/driver/psycopg_check.py 5433 5440   # driver-level comparison
 python3 tests/driver/autoanalyze_check.py target/release/rustyelephant-server  # automatic ANALYZE
+python3 tests/driver/matview_check.py 5433 5440 target/release/rustyelephant-server  # REFRESH beside readers and writers, restarts, crashes
 python3 tests/driver/restart_check.py target/release/rustyelephant-server  # counters over a restart, orderly shutdown, crashes
 python3 tests/driver/views_check.py 5433 5440     # pg_cursors, pg_prepared_statements and pg_stat_activity through psycopg
 python3 tests/driver/reflection_check.py 5433 5440 # catalog introspection through psycopg and SQLAlchemy

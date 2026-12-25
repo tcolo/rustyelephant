@@ -495,7 +495,7 @@ impl<'a> Binder<'a> {
     pub fn need_target(&mut self, rel: &crate::rewrite::TargetRel, mode: crate::acl::AclMode) {
         use crate::rewrite::TargetRel as T;
         let (oid, key, kind) = match rel {
-            T::Table(t) => (t.oid, &t.name, crate::acl::Kind::Table),
+            T::Table(t) => (t.oid, &t.name, crate::acl::table_kind(t)),
             T::View(v) => (v.oid, &v.name, crate::acl::Kind::View),
         };
         let columns = (0..rel.width()).map(|i| rel.column(i).0.to_string()).collect();
@@ -2070,7 +2070,11 @@ impl<'a> Binder<'a> {
                 let mut ent = table_entry(t, alias.as_deref(), 0);
                 apply_col_aliases(&mut ent, col_aliases)?;
                 let locked = self.lock_of(&ent.alias).is_some();
-                ent.perm = self.need(t.oid, name, crate::acl::Kind::Table, t.columns.iter().map(|c| c.name.clone()).collect(), locked);
+                if locked && t.matview.is_some() {
+                    // CheckValidRowMarkRel()
+                    return pg_err!(code::WRONG_OBJECT_TYPE, "cannot lock rows in materialized view \"{}\"", names::bare(name));
+                }
+                ent.perm = self.need(t.oid, name, crate::acl::table_kind(t), t.columns.iter().map(|c| c.name.clone()).collect(), locked);
                 let mut rel = ent.rel(name);
                 if !self.keep_virtual {
                     let virt = crate::generated::of_scan(self.catalog, self.session, t, !*only && has_children(self.catalog, t))?;

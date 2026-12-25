@@ -753,7 +753,7 @@ pub fn create(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, c
     store(storage, txn, &f)?;
     if !names::in_temp(&f.name) {
         // what it needs goes with the session
-        let temporary = |k: &String| cat.tables.get(k).map(|t| (t.oid, "table")).or_else(|| cat.views.get(k).map(|v| (v.oid, "view"))).map(|(o, what)| (o, format!("{what} {}", names::shown(k))));
+        let temporary = |k: &String| cat.tables.get(k).map(|t| (t.oid, if t.matview.is_some() { "materialized view" } else { "table" })).or_else(|| cat.views.get(k).map(|v| (v.oid, "view"))).map(|(o, what)| (o, format!("{what} {}", names::shown(k))));
         let types = [f.ret.oid].into_iter().chain(f.params.iter().map(|p| p.ty.oid));
         let of_type = types.map(|t| crate::pgtype::base_oid(t)).find_map(|t| {
             let e = pgcat::get_element_type(t);
@@ -990,13 +990,13 @@ pub fn drop_dependents(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Sessi
     for r in rels {
         let using = functions_using(cat, r);
         if !using.is_empty() && !cascade {
-            let kind = if cat.views.contains_key(r) { "view" } else { "table" };
+            let me = crate::views::described(cat, r);
             let by_type = |f: &&Arc<Function>| f.ret.rel().as_ref() == Some(r);
-            let line = |f: &Arc<Function>, what: &str| format!("function {} depends on {what} {}", f.signature(), names::shown(r));
-            let mut lines: Vec<String> = using.iter().filter(by_type).map(|f| line(f, "type")).collect();
-            lines.extend(using.iter().filter(|f| !by_type(f)).map(|f| line(f, kind)));
-            lines.extend(crate::views::dependency_tree(cat, r).into_iter().map(|(v, on)| format!("view {} depends on {on}", names::shown(&v))));
-            return Err(PgError::new("2BP01", format!("cannot drop {kind} {} because other objects depend on it", names::shown(r)))
+            let line = |f: &Arc<Function>, what: &str| format!("function {} depends on {what}", f.signature());
+            let mut lines: Vec<String> = using.iter().filter(by_type).map(|f| line(f, &format!("type {}", names::shown(r)))).collect();
+            lines.extend(using.iter().filter(|f| !by_type(f)).map(|f| line(f, &me)));
+            lines.extend(crate::views::dependency_tree(cat, r).into_iter().map(|(v, on)| format!("{} depends on {on}", crate::views::described(cat, &v))));
+            return Err(PgError::new("2BP01", format!("cannot drop {me} because other objects depend on it"))
                 .with_detail(lines.join("\n"))
                 .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
         }
@@ -1010,7 +1010,7 @@ pub fn drop_dependents(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Sessi
         return Ok(());
     }
     if let Some(d) = found.iter().flat_map(|f| dependents(cat, info, f.oid)).find(|d| !matches!(d, Dependent::Function(g) if found.iter().any(|f| f.oid == g.oid))) {
-        return pg_err!(code::FEATURE_NOT_SUPPORTED, "DROP ... CASCADE to a function that {} uses is not implemented yet", d.describe());
+        return pg_err!(code::FEATURE_NOT_SUPPORTED, "DROP ... CASCADE to a function that {} uses is not implemented yet", d.describe(cat));
     }
     notices.push(("NOTICE", crate::engine::cascade_notice(&found.iter().map(|f| format!("function {}", f.signature())).collect::<Vec<_>>())));
     for f in &found {
@@ -1050,7 +1050,14 @@ pub fn drop(db: &crate::engine::Database, txn: &Txn, cat: &Catalog, info: &Sessi
     // where operators are among what depends on them
     let mut roots: Vec<_> = found.iter().map(|f| crate::schema::Object::Function(f.oid)).collect();
     roots.dedup();
-    if crate::schema::reaches_operators(cat, info, &roots) {
+    // (or functions, that use views which go)
+    let views_used = |f: &&Arc<Function>| {
+        dependents(cat, info, f.oid).iter().any(|d| match d {
+            Dependent::View(v) => std::iter::once(v.clone()).chain(crate::views::dependent_views_deep(cat, v)).any(|v| !functions_using(cat, &v).is_empty()),
+            _ => false,
+        })
+    };
+    if crate::schema::reaches_operators(cat, info, &roots) || found.iter().any(views_used) {
         crate::schema::drop_objects(db, txn, cat, info, &roots, cascade, ri, &mut r.notices)?;
         return Ok(r);
     }
@@ -1078,8 +1085,8 @@ fn drop_found(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, k
         for d in deps {
             match d {
                 Dependent::View(v) => {
-                    lines.push((format!("view {}", names::shown(&v)), String::new()));
-                    lines.extend(crate::views::dependency_tree(cat, &v).into_iter().map(|(n, on)| (format!("view {}", names::shown(&n)), on)));
+                    lines.push((crate::views::described(cat, &v), String::new()));
+                    lines.extend(crate::views::dependency_tree(cat, &v).into_iter().map(|(n, on)| (crate::views::described(cat, &n), on)));
                     let mut all = vec![v.clone()];
                     all.extend(crate::views::dependent_views_deep(cat, &v));
                     all.into_iter().for_each(|v| if !views.contains(&v) { views.push(v) });
@@ -1092,7 +1099,7 @@ fn drop_found(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, k
                 }
                 Dependent::Function(_) => {}
                 Dependent::Policy(_, _, oid) => {
-                    let what = d.describe();
+                    let what = d.describe(cat);
                     lines.push((what.clone(), String::new()));
                     if !policies.iter().any(|x| x.1 == oid) {
                         policies.push((what, oid));
@@ -1109,14 +1116,14 @@ fn drop_found(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, k
                     triggers.push((what, oid));
                 }
                 Dependent::Index(ref t, ref i) => {
-                    let what = d.describe();
+                    let what = d.describe(cat);
                     lines.push((what.clone(), String::new()));
                     if !indexes.iter().any(|x| x.0 == *t && x.1 == *i) {
                         indexes.push((t.clone(), i.clone(), what));
                     }
                 }
                 Dependent::Relation(_) | Dependent::Table(..) => {
-                    let what = d.describe();
+                    let what = d.describe(cat);
                     if cascade {
                         return pg_err!(code::FEATURE_NOT_SUPPORTED, "DROP {} ... CASCADE is not implemented yet for {what}", kind.name().to_uppercase());
                     }
@@ -1132,12 +1139,11 @@ fn drop_found(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, k
                 .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
         }
     }
-    let extra: Vec<String> = functions.iter().map(|g| format!("function {}", g.signature())).chain(views.iter().map(|v| format!("view {}", names::shown(v)))).chain(triggers.iter().map(|t| t.0.clone())).chain(indexes.iter().map(|i| i.2.clone())).chain(policies.iter().map(|p| p.0.clone())).chain(statistics.iter().map(|p| p.0.clone())).collect();
+    let extra: Vec<String> = functions.iter().map(|g| format!("function {}", g.signature())).chain(views.iter().map(|v| crate::views::described(cat, v))).chain(triggers.iter().map(|t| t.0.clone())).chain(indexes.iter().map(|i| i.2.clone())).chain(policies.iter().map(|p| p.0.clone())).chain(statistics.iter().map(|p| p.0.clone())).collect();
     if !extra.is_empty() {
         r.notices.push(("NOTICE", crate::engine::cascade_notice(&extra)));
     }
     for v in &views {
-        storage.mark_ddl(txn, cat.views[v].oid)?;
         crate::views::drop_row(storage, txn, cat, v)?;
     }
     let gone: Vec<&crate::trigger::Trigger> = cat.triggers.values().flat_map(|l| l.iter()).filter(|t| triggers.iter().any(|x| x.1 == t.oid)).collect();
@@ -1224,9 +1230,9 @@ pub enum Dependent {
 }
 
 impl Dependent {
-    pub fn describe(&self) -> String {
+    pub fn describe(&self, cat: &Catalog) -> String {
         match self {
-            Dependent::View(v) => format!("view {}", names::shown(v)),
+            Dependent::View(v) => crate::views::described(cat, v),
             Dependent::Function(f) => format!("function {}", f.signature()),
             Dependent::Relation(t) => format!("table {}", names::shown(t)),
             Dependent::Table(t, _) | Dependent::Trigger(t, _) | Dependent::Statistics(t, _) => t.clone(),
@@ -1369,7 +1375,7 @@ pub fn dependents(cat: &Catalog, info: &SessionInfo, oid: u32) -> Vec<Dependent>
             out.push((s.oid, Dependent::Statistics(s.describe(), s.oid)));
         }
     }
-    out.extend(cat.views.values().filter(|v| view_calls(cat, info, v).contains(&oid)).map(|v| (v.oid, Dependent::View(v.name.clone()))));
+    out.extend(cat.rules().filter(|v| view_calls(cat, info, v).contains(&oid)).map(|v| (v.oid, Dependent::View(v.name.clone()))));
     out.extend(cat.functions.values().filter(|f| f.oid != oid && body_calls(cat, info, f).contains(&oid)).map(|f| (f.oid, Dependent::Function(f.clone()))));
     out.extend(cat.triggers.values().flat_map(|l| l.iter()).filter(|t| t.func == oid).map(|t| (t.oid, Dependent::Trigger(crate::trigger::describe(cat, t), t.oid))));
     for p in crate::policy::all(cat).filter(|p| crate::policy::calls(cat, info, p).contains(&oid)) {

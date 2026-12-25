@@ -392,7 +392,7 @@ fn analyze(cat: &Catalog, info: &SessionInfo, v: &View) -> PgResult<Result<Level
     }
     let [FromItem::Table { name, alias, only, .. }] = q.from.as_slice() else { return Ok(Err(NOT_SIMPLE)) };
     // tables come after system catalogs on the search path
-    if crate::syscat::lookup(name).is_some() || !(cat.tables.contains_key(name) || cat.views.contains_key(name)) {
+    if crate::syscat::lookup(name).is_some() || cat.is_matview(name) || !(cat.tables.contains_key(name) || cat.views.contains_key(name)) {
         return Ok(Err(NOT_SIMPLE));
     }
     let qual = match input {
@@ -498,6 +498,10 @@ impl Target<'_> {
 pub fn resolve<'c>(cat: &'c Catalog, info: &SessionInfo, rel: TargetRel<'c>, cmd: Command, items: &mut Vec<InsertItem>) -> PgResult<Target<'c>> {
     let mut v = match rel {
         TargetRel::Table(table) => {
+            // CheckValidResultRel()
+            if table.matview.is_some() && !crate::matview::is_filled(table.oid) {
+                return crate::pg_err!(code::WRONG_OBJECT_TYPE, "cannot change materialized view \"{}\"", crate::names::bare(&table.name));
+            }
             let columns = crate::generated::target_map(cat, info, table)?;
             return Ok(Target { table, alias: crate::names::bare(&table.name).to_string(), columns, quals: vec![], checks: vec![], visible: vec![], policies: vec![], guards: vec![], conflict_policies: vec![], reader: None, instead: false, rows: None, view: false, only: false, family: None });
         }
@@ -594,8 +598,8 @@ const ALL_EVENTS: i32 = EVENT_UPDATE | EVENT_INSERT | EVENT_DELETE;
 /// relation_is_updatable(): the events a relation supports, with only
 /// these of its columns if given
 pub fn updatable_events(cat: &Catalog, info: &SessionInfo, oid: u32, triggers: bool, only: Option<&[usize]>) -> i32 {
-    if cat.tables.values().any(|t| t.oid == oid) {
-        return ALL_EVENTS;
+    if let Some(t) = cat.table_by_oid(oid) {
+        return if t.matview.is_some() { 0 } else { ALL_EVENTS };
     }
     let Some(v) = cat.views.values().find(|v| v.oid == oid) else { return 0 };
     // INSTEAD OF triggers for all of them, or none of this

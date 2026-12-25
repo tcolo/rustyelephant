@@ -741,7 +741,7 @@ fn broken_by(cat: &Catalog, info: &SessionInfo, new: &UserType, was: &Catalog) -
                 }
             }
         }
-        for w in cat.views.values() {
+        for w in cat.rules() {
             if crate::views::query_columns(cat, info, &w.query).is_err() {
                 v.push(User::View(w.name.clone()));
             }

@@ -6,8 +6,8 @@
 //!
 //! The analysis covers SELECT with joins, subqueries in FROM and in
 //! expressions, set-returning functions, grouping, aggregates, window
-//! functions, set operations, ORDER BY, LIMIT and OFFSET. Anything else
-//! (WITH, VALUES, ...) fails, and the caller falls back to the query text.
+//! functions, VALUES, set operations, ORDER BY, LIMIT and OFFSET. Anything else
+//! (WITH, ...) fails, and the caller falls back to the query text.
 
 use crate::analyze::SessionInfo;
 use crate::ast::{self, Expr, FromItem, JoinKind, SelectItem, SelectStmt};
@@ -26,6 +26,8 @@ pub struct DQuery {
     /// None: no DISTINCT; Some(empty): DISTINCT; else DISTINCT ON
     pub distinct: Option<Vec<Node>>,
     pub from: Vec<DFrom>,
+    /// it is no more than the VALUES in `from` (get_simple_values_rte())
+    pub simple_values: bool,
     pub quals: Option<Node>,
     pub group: Vec<Node>,
     /// instead of `group`, if there are grouping sets
@@ -69,6 +71,7 @@ pub enum DFrom {
     Rel { name: String, only: bool, alias: Option<String>, col_aliases: Vec<String> },
     Sub { query: Box<DQuery>, alias: String, col_aliases: Vec<String>, lateral: bool },
     Func { expr: Node, alias: Option<String>, col_aliases: Vec<String>, ordinality: bool, lateral: bool },
+    Values { rows: Vec<Vec<Node>>, alias: String },
     Join { kind: JoinKind, left: Box<DFrom>, right: Box<DFrom>, quals: Option<Node>, using: Vec<String>, alias: Option<(String, Vec<String>)>, using_alias: Option<String> },
 }
 
@@ -384,10 +387,15 @@ impl<'c> Analyzer<'c> {
             self.levels.last_mut().unwrap().cols = cols.clone();
             q.from.push(d);
         }
+        let values = s.one_row || !s.values.is_empty();
+        if values {
+            self.values_clause(s, names, cols, &mut q)?;
+            *rtes += 1;
+        }
         self.levels.last_mut().unwrap().cols = cols.clone();
         // the target list, with * expanded
         let mut k = 0;
-        for t in &s.targets {
+        for t in s.targets.iter().filter(|_| !values) {
             match t {
                 SelectItem::Star(qual, _) => {
                     // with USING joins, * shows each merged column once
@@ -483,6 +491,40 @@ impl<'c> Analyzer<'c> {
             q.offset = Some(self.transform(o)?);
         }
         Ok(q)
+    }
+
+    /// transformValuesClause()
+    fn values_clause(&mut self, s: &SelectStmt, names: Option<&[String]>, cols: &mut Vec<(String, String, DataType)>, q: &mut DQuery) -> PgResult<()> {
+        use crate::pgcat::{TEXTOID, UNKNOWNOID};
+        let first: Vec<Expr> = s.targets.iter().filter_map(|t| if let SelectItem::Expr { expr, .. } = t { Some(expr.clone()) } else { None }).collect();
+        let mut rows = Vec::new();
+        for r in if s.one_row { std::slice::from_ref(&first) } else { &s.values } {
+            rows.push(r.iter().map(|e| self.transform(e)).collect::<PgResult<Vec<Node>>>()?);
+        }
+        const ALIAS: &str = "*VALUES*";
+        for i in 0..first.len() {
+            let types: Vec<u32> = rows.iter().filter_map(|r| r.get(i)).map(expr_type).collect();
+            let ty = match crate::pgcat::parse_coerce::select_common_type_from_oids(&types) {
+                Ok(UNKNOWNOID) => TEXTOID,
+                Ok(t) => t,
+                Err(_) => return Err(unsupported("VALUES of several types")),
+            };
+            for n in rows.iter_mut().filter_map(|r| r.get_mut(i)) {
+                let from = expr_type(n);
+                if from != ty {
+                    let mut t = Transformer { ps: &mut *self };
+                    *n = t.coerce_type(n.clone(), from, ty, -1, crate::pgcat::parse_coerce::CoercionContext::Implicit, crate::nodes::CoercionForm::ImplicitCast)?;
+                }
+            }
+            let ty = DataType::from_oid(ty).ok_or_else(|| unsupported("VALUES of this type"))?;
+            let column = format!("column{}", i + 1);
+            let name = names.and_then(|n| n.get(i).cloned()).unwrap_or_else(|| column.clone());
+            q.targets.push((Node::Var { index: cols.len(), levels_up: 0, ty: ty.clone() }, name));
+            cols.push((ALIAS.to_string(), column, ty));
+        }
+        q.simple_values = q.targets.iter().enumerate().all(|(i, t)| t.1 == format!("column{}", i + 1));
+        q.from.push(DFrom::Values { rows, alias: ALIAS.to_string() });
+        Ok(())
     }
 
     /// is column i a non-merged copy of a USING column (the side columns

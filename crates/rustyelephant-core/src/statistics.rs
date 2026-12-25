@@ -567,7 +567,7 @@ pub fn analyze(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
     let mut settings = (*info.settings).clone();
     settings.insert("search_path".into(), "pg_catalog, pg_temp".into());
     let owner = cat.sec.owner(crate::acl::CLASS_REL, t.oid);
-    let own = SessionInfo { me: crate::acl::Me { role: owner, definer: true, ..info.me }, user: cat.sec.role_name(owner), settings: Arc::new(settings), ..info.clone() };
+    let own = SessionInfo { me: info.me.maintains_for(owner), user: cat.sec.role_name(owner), settings: Arc::new(settings), ..info.clone() };
     let info = &own;
     let _path = crate::names::keep();
     crate::names::enter(cat, info);

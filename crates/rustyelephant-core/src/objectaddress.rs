@@ -114,7 +114,7 @@ pub fn describe(cat: &Catalog, sess: &SessionInfo, class: u32, oid: u32, sub: i3
         }
         2618 => {
             let t = find("pg_rewrite")?;
-            format!("rule {} on {}", quote_identifier(&t.text("rulename")), relation(t.oid("ev_class"))?)
+            format!("rule {} on {}", t.text("rulename"), relation(t.oid("ev_class"))?)
         }
         2620 => {
             let t = find("pg_trigger")?;
