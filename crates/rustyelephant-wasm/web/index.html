@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rustyelephant in your browser</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --page: light-dark(#f4f5f3, #15191b);
+    --sheet: light-dark(#ffffff, #1d2326);
+    --ink: light-dark(#1b2427, #e4e9e8);
+    --soft: light-dark(#5a686c, #98a6a9);
+    --line: light-dark(#d6dbd8, #343d41);
+    --rust: light-dark(#a8431a, #ef8a5b);
+    --on-rust: light-dark(#ffffff, #1b1210);
+    --bad: light-dark(#a3182c, #ff8f98);
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--ink); font: 16px/1.5 system-ui, sans-serif; }
+  main { max-width: 60rem; margin: 0 auto; padding: 2rem 1rem 4rem; }
+  h1 { font-size: 1.6rem; line-height: 1.2; margin: 0 0 .3rem; }
+  p { margin: 0 0 1.2rem; color: var(--soft); max-width: 42rem; }
+  a { color: var(--rust); }
+  button { font: inherit; color: inherit; background: var(--sheet); border: 1px solid var(--line); border-radius: 6px; padding: .4rem .8rem; cursor: pointer; }
+  button:hover:enabled { border-color: var(--rust); }
+  button:disabled { opacity: .5; cursor: default; }
+  :focus-visible { outline: 2px solid var(--rust); outline-offset: 2px; }
+  #run { background: var(--rust); border-color: var(--rust); color: var(--on-rust); font-weight: 600; }
+  .row { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: 0 0 .8rem; }
+  label { display: block; font-weight: 600; margin-bottom: .3rem; }
+  textarea { display: block; width: 100%; min-height: 11rem; resize: vertical; margin-bottom: .8rem; padding: .8rem; font: 14px/1.5 var(--mono); color: inherit; background: var(--sheet); border: 1px solid var(--line); border-radius: 6px; tab-size: 4; }
+  #state { color: var(--soft); margin-left: auto; font-variant-numeric: tabular-nums; }
+  .answer { border-top: 1px solid var(--line); padding: 1rem 0; }
+  .sql { margin: 0 0 .6rem; font: 13px/1.5 var(--mono); color: var(--soft); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 6em; overflow: auto; }
+  .table { overflow-x: auto; background: var(--sheet); border: 1px solid var(--line); border-radius: 6px; max-height: 28rem; }
+  table { border-collapse: collapse; font: 13px/1.5 var(--mono); }
+  th, td { padding: .3rem .8rem; text-align: left; vertical-align: top; white-space: pre; border-bottom: 1px solid var(--line); }
+  th { position: sticky; top: 0; background: var(--sheet); }
+  th small { display: block; font-weight: 400; color: var(--soft); }
+  tr:last-child td { border-bottom: 0; }
+  .number { text-align: right; font-variant-numeric: tabular-nums; }
+  .null { color: var(--soft); font-style: italic; }
+  .tag, .notice { font: 13px/1.5 var(--mono); color: var(--soft); margin: .4rem 0; max-width: none; white-space: pre-wrap; }
+  .error { font: 13px/1.5 var(--mono); color: var(--bad); margin: .4rem 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<main>
+  <h1>rustyelephant in your browser</h1>
+  <p>A port of PostgreSQL 19 to Rust, compiled to WebAssembly. Everything runs on this page: there is no server, and the database is gone when you close or reload it.</p>
+
+  <div class="row" id="examples" role="group" aria-label="Examples"></div>
+  <label for="sql">SQL</label>
+  <textarea id="sql" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+  <div class="row">
+    <button id="run" disabled>Run</button>
+    <button id="stop" title="Ends the running query. The database starts empty again." disabled>Stop and reset</button>
+    <span id="state" role="status">Loading the database…</span>
+  </div>
+  <div id="answers" aria-live="polite"></div>
+</main>
+<script type="module">
+const MAX_ROWS = 500;
+const examples = {
+  "Tables": `drop table if exists city;
+create table city (id int primary key generated always as identity, name text not null, country text, people int);
+insert into city (name, country, people) values
+  ('Barcelona', 'Spain', 1660000), ('Madrid', 'Spain', 3330000),
+  ('Vienna', 'Austria', 2010000), ('Graz', 'Austria', 300000);
+select country, count(*), sum(people) as people from city group by country order by people desc;`,
+  "Window functions": `select g as day, round((10 + 5 * sin(g / 3.0))::numeric, 1) as value,
+       round(avg(10 + 5 * sin(g / 3.0)) over (order by g rows 6 preceding)::numeric, 1) as week
+from generate_series(1, 14) g;`,
+  "JSON": `select p->>'name' as name, jsonb_array_length(p->'tags') as tags, p @> '{"tags": ["rust"]}' as rusty
+from (values ('{"name": "one", "tags": ["rust", "wasm"]}'::jsonb), ('{"name": "two", "tags": ["c"]}')) v(p);`,
+  "Recursion": `with recursive fib(n, a, b) as (
+  select 1, 0::numeric, 1::numeric
+  union all
+  select n + 1, b, a + b from fib where n < 100
+)
+select n, a as fibonacci from fib where n % 10 = 0;`,
+  "PL/pgSQL": `create or replace function gcd_steps(a int, b int) returns int language plpgsql as $$
+declare steps int := 0; t int;
+begin
+  while b <> 0 loop
+    t := a % b; a := b; b := t; steps := steps + 1;
+    raise notice 'step %: % and %', steps, a, b;
+  end loop;
+  return steps;
+end $$;
+select gcd_steps(1071, 462);`,
+  "EXPLAIN": `create table if not exists big as select g as id, md5(g::text) as hash from generate_series(1, 100000) g;
+create index if not exists big_hash on big (hash);
+analyze big;
+explain analyze select * from big where hash = md5('4711');`,
+};
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, className, text) => Object.assign(document.createElement(tag), { className, textContent: text ?? "" });
+const numeric = /^(smallint|integer|bigint|numeric|real|double precision|oid)/;
+let worker, running = null;
+
+function start() {
+  $("run").disabled = $("stop").disabled = true;
+  $("state").textContent = "Loading the database…";
+  worker = new Worker(new URL("worker.js", import.meta.url), { type: "module" });
+  worker.onmessage = ({ data }) => {
+    if (data.ready) {
+      $("run").disabled = false;
+      $("state").textContent = "Ready";
+    } else if (data.crash !== undefined) {
+      const answer = running ?? show("");
+      restart(answer, `The database crashed: ${data.crash}`, !running);
+    } else {
+      fill(running, data.answer);
+      $("state").textContent = `${data.ms < 10 ? data.ms.toFixed(1) : Math.round(data.ms)} ms${data.answer.status === "idle" ? "" : `, in a ${data.answer.status === "failed" ? "failed " : ""}transaction`}`;
+      done();
+    }
+  };
+  worker.onerror = (e) => {
+    $("state").textContent = `Could not start: ${e.message ?? "see the console"}. The page has to come from a web server.`;
+  };
+}
+
+function done() {
+  running = null;
+  $("run").disabled = false;
+  $("stop").disabled = true;
+}
+
+function restart(answer, why, dead) {
+  answer.append(el("div", "error", dead ? why : `${why}\nThe database is empty again.`));
+  worker.terminate();
+  running = null;
+  if (dead) $("state").textContent = "Not running";
+  else start();
+}
+
+function show(sql) {
+  const answer = el("section", "answer");
+  answer.append(el("pre", "sql", sql.trim()));
+  $("answers").prepend(answer);
+  return answer;
+}
+
+function fill(answer, { results, notices, error }) {
+  const note = (n) => answer.append(el("p", "notice", `${n.severity}:  ${n.message}`));
+  for (const r of results) {
+    r.notices.forEach(note);
+    if (r.columns) answer.append(table(r));
+    answer.append(el("p", "tag", r.rows.length < r.rowCount ? `${r.tag} (the first ${r.rows.length} rows are shown)` : r.tag));
+  }
+  notices.forEach(note);
+  if (error) {
+    const lines = [`ERROR:  ${error.message}`];
+    for (const k of ["detail", "hint", "context"]) if (error[k]) lines.push(`${k.toUpperCase()}:  ${error[k]}`);
+    answer.append(el("div", "error", lines.join("\n")));
+  }
+}
+
+function table({ columns, rows }) {
+  const box = el("div", "table"), t = el("table"), head = el("tr");
+  box.tabIndex = 0;
+  for (const c of columns) {
+    const th = el("th", numeric.test(c.type) ? "number" : "", c.name);
+    th.scope = "col";
+    th.append(el("small", "", c.type));
+    head.append(th);
+  }
+  t.createTHead().append(head);
+  const body = t.createTBody();
+  for (const row of rows) {
+    const tr = body.insertRow();
+    row.forEach((v, i) => tr.append(el("td", v === null ? "null" : numeric.test(columns[i].type) ? "number" : "", v ?? "null")));
+  }
+  box.append(t);
+  return box;
+}
+
+function run() {
+  const sql = $("sql").value;
+  if ($("run").disabled || !sql.trim()) return;
+  running = show(sql);
+  $("run").disabled = true;
+  $("stop").disabled = false;
+  $("state").textContent = "Running…";
+  worker.postMessage({ sql, maxRows: MAX_ROWS });
+}
+
+$("run").onclick = run;
+$("stop").onclick = () => restart(running, "Stopped.");
+$("sql").onkeydown = (e) => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+    e.preventDefault();
+    run();
+  }
+};
+for (const [name, sql] of Object.entries(examples)) {
+  const b = el("button", "", name);
+  b.onclick = () => {
+    $("sql").value = sql;
+    run();
+  };
+  $("examples").append(b);
+}
+$("sql").value = examples.Tables;
+$("run").title = "Ctrl+Enter or ⌘+Enter";
+start();
+</script>
+</body>
+</html>

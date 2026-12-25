@@ -98,6 +98,7 @@ Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
 | `rustyelephant-core::engine` | `tcop/postgres.c`, `tcop/utility.c`, `nodeModifyTable.c`, `access/transam/xact.c` |
 | `rustyelephant-core::dest` | which results can be streamed, and to whom: `tcop/dest.c`, `access/common/printtup.c` |
 | `rustyelephant-server` | `libpq` backend protocol (`hba.rs`: `libpq/hba.c` and `auth.c`), via [pgwire](https://github.com/sunng87/pgwire) (MIT/Apache-2.0) |
+| `rustyelephant-wasm`, `rustyelephant-core::platform` | none: the engine in WebAssembly, and what takes the place of the operating system there |
 
 The design is idiomatic Rust rather than a line-by-line translation.
 `Result` takes the place of `ereport`/`longjmp`, and owned values take the
@@ -828,10 +829,36 @@ Roles restore from `pg_dumpall --roles-only`; the same script checks that they d
 
 Not yet: `CREATE DATABASE`, which a full `pg_dumpall` has, and other object kinds a dump can contain (extensions, ...).
 
+## WebAssembly
+
+`rustyelephant-wasm` is the engine as a WebAssembly module (`wasm32-wasip1`) with one session, for browsers and Node.js. It has no server and no wire protocol: JavaScript hands it SQL and gets the results.
+
+```
+rustup target add wasm32-wasip1
+crates/rustyelephant-wasm/build.sh                              # makes web/rustyelephant.wasm
+python3 -m http.server -d crates/rustyelephant-wasm/web 8000    # the demo: http://localhost:8000
+```
+
+```js
+import { RustyElephant } from "./rustyelephant.js";
+const db = await RustyElephant.open(fetch("rustyelephant.wasm"));
+db.query("select 1 as one").results[0].rows; // [["1"]]
+```
+
+`query()` blocks until the statement is done, so the demo calls it in a worker (`worker.js`). `web/wasi.js` gives the module what it needs of an operating system, with files in memory: temporary files, and a data directory if one is asked for (`{directory: "/data"}`). Nothing outlives the page yet.
+
+What is different there (`rustyelephant-core::platform`):
+- **No threads:** `statement_timeout` is checked by the statement itself, autovacuum does not run (use ANALYZE), and waiting for another session's lock is an error (55P03).
+- **A panic ends the module**, since it can't be unwound: the database has to be opened again.
+- **Time zones** come with the module (`tzdata.bin`, made by `tools/gen_tzdata.py` from the tz database, which is in the public domain).
+- **No programs or server files:** `COPY ... PROGRAM` fails, and COPY to and from files sees the files in memory. `COPY FROM STDIN` has no client to ask.
+- **Floating point:** the C library is musl's, so the last digit of functions like `cbrt()` can differ from glibc's.
+
 ## Testing
 
 ```
 cargo test                                  # unit tests, including storage (MVCC, recovery, CoW, eviction)
+node tests/wasm/run.mjs                     # the WebAssembly module, after crates/rustyelephant-wasm/build.sh
 tests/compat/run.sh                         # psql output vs. a real PostgreSQL
 python3 tests/driver/psycopg_check.py 5433 5440   # driver-level comparison
 python3 tests/driver/autoanalyze_check.py target/release/rustyelephant-server  # automatic ANALYZE

@@ -6729,6 +6729,7 @@ fn file_error(e: &std::io::Error, what: String, hint: &str) -> PgError {
 }
 
 /// wait_result_to_str()
+#[cfg(unix)]
 fn wait_result(status: std::process::ExitStatus) -> String {
     use std::os::unix::process::ExitStatusExt;
     match (status.code(), status.signal()) {
@@ -6736,6 +6737,11 @@ fn wait_result(status: std::process::ExitStatus) -> String {
         (None, Some(sig)) => format!("child process was terminated by signal {sig}"),
         _ => "child process exited with unrecognized status".into(),
     }
+}
+
+#[cfg(not(unix))]
+fn wait_result(status: std::process::ExitStatus) -> String {
+    format!("child process ended: {status}")
 }
 
 /// COPY ... TO PROGRAM: the data goes to the command's standard input

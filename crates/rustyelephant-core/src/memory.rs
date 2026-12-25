@@ -14,7 +14,10 @@
 //! any margin before it is, with more threads than processors, and all fail.
 
 use crate::error::{PgError, PgResult, code};
+#[cfg(not(target_family = "wasm"))]
 use mimalloc::MiMalloc;
+#[cfg(target_family = "wasm")]
+use std::alloc::System as MiMalloc;
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -269,6 +272,7 @@ impl Drop for StatementMemory {
 
 fn trim() {
     // SAFETY: it may be called at any time
+    #[cfg(not(target_family = "wasm"))]
     unsafe { mimalloc::sys::mi_collect(true) };
 }
 

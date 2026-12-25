@@ -19,11 +19,11 @@
 use super::codec::{self, Key, Reader, cmp_keys};
 use crate::catalog::Row;
 use crate::error::{PgError, PgResult};
+use crate::platform::FileExt;
 use crate::gist::{self, Union};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 pub const BLCKSZ: usize = 8192;
