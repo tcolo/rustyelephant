@@ -784,7 +784,7 @@ pub(crate) fn rewrite_plans(p: &Plan, depth: usize, leaf: &Leaf, node: &Node) ->
             sets: sets.clone(),
             input: b(input),
             group_keys: es(group_keys),
-            aggs: aggs.iter().map(|a| AggSpec { args: es(&a.args), filter: a.filter.as_ref().map(e), order: keys(&a.order), ..a.clone() }).collect(),
+            aggs: aggs.iter().map(|a| AggSpec { direct: es(&a.direct), args: es(&a.args), filter: a.filter.as_ref().map(e), order: keys(&a.order), ..a.clone() }).collect(),
         },
         Plan::WindowAgg { input, windows, funcs, sorted } => {
             let bound = |f: &FrameBoundSpec| match f {

@@ -776,7 +776,7 @@ fn columns(cat: &Catalog, table: &str) -> Vec<Col> {
         default: match &c.seq {
             Some(s) if c.serial || c.identity.is_some() => {
                 let arg = Expr::Literal(Literal::String(names::full(&s.name)), Loc::NONE);
-                Some(Expr::Func { name: "pg_catalog.nextval".into(), args: vec![arg], star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc: Loc::NONE })
+                Some(Expr::Func { name: "pg_catalog.nextval".into(), args: vec![arg], star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, within: false, loc: Loc::NONE })
             }
             _ if c.generated.is_some() => None,
             _ => c.default.clone(),
@@ -825,7 +825,9 @@ fn rule_below<'c>(cat: &'c Catalog, info: &SessionInfo, event: RuleEvent, mut ta
     let instead = |v: &crate::catalog::View| crate::trigger::of(cat, v.oid).iter().any(|t| t.def.timing == TriggerTiming::InsteadOf);
     while let Some(v) = cat.views.get(table).filter(|v| !instead(v)) {
         let [FromItem::Table { name, col_aliases, .. }] = v.query.from.as_slice() else { return None };
-        if !col_aliases.is_empty() || v.query.set_op.is_some() {
+        // (such views are not updatable, and a WITH query can have the name of
+        // the view itself)
+        if !col_aliases.is_empty() || v.query.set_op.is_some() || v.query.with.is_some() {
             return None;
         }
         table = names::settle(name);

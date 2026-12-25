@@ -492,12 +492,12 @@ impl Ctx {
                 self.rule_list(args, true);
                 self.buf.push(')');
             }
-            Node::Aggref { aggfnoid, name, args, distinct, order, filter, .. } => {
+            Node::Aggref { aggfnoid, name, direct, args, distinct, order, filter, .. } => {
                 let special = self.agg_as.take();
                 if let Some((f, _)) = &special {
                     self.buf.push_str(f);
                 } else if *aggfnoid >= pgcat::FIRST_NORMAL_OID {
-                    let types: Vec<u32> = args.iter().map(expr_type).collect();
+                    let types: Vec<u32> = direct.iter().flatten().chain(args).map(expr_type).collect();
                     self.buf.push_str(&generate_function_name(*aggfnoid, &types, false).0);
                 } else {
                     self.buf.push_str(name);
@@ -506,25 +506,28 @@ impl Ctx {
                 if *distinct {
                     self.buf.push_str("DISTINCT ");
                 }
-                if args.is_empty() {
-                    self.buf.push('*');
-                }
-                for (i, a) in args.iter().enumerate() {
-                    if i > 0 {
-                        self.buf.push_str(if special.is_some() { " : " } else { ", " });
-                    }
-                    self.rule_expr(a, true);
-                }
-                if !order.is_empty() {
-                    self.buf.push_str(" ORDER BY ");
-                    for (i, (o, desc, _)) in order.iter().enumerate() {
+                if let Some(direct) = direct {
+                    for (i, a) in direct.iter().enumerate() {
                         if i > 0 {
                             self.buf.push_str(", ");
                         }
-                        self.rule_expr(o, true);
-                        if *desc {
-                            self.buf.push_str(" DESC");
+                        self.rule_expr(a, true);
+                    }
+                    self.buf.push_str(") WITHIN GROUP (ORDER BY ");
+                    self.orderby(order, &[], false);
+                } else {
+                    if args.is_empty() {
+                        self.buf.push('*');
+                    }
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 {
+                            self.buf.push_str(if special.is_some() { " : " } else { ", " });
                         }
+                        self.rule_expr(a, true);
+                    }
+                    if !order.is_empty() {
+                        self.buf.push_str(" ORDER BY ");
+                        self.orderby(order, &[], false);
                     }
                 }
                 if let Some((_, o)) = &special {

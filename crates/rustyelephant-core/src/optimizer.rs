@@ -512,6 +512,7 @@ fn aggregate(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, aggs: V
         let group_keys = (0..n).map(|_| next()).collect();
         let mut aggs = aggs.clone();
         for a in &mut aggs {
+            a.direct.iter_mut().for_each(|x| *x = expr(x.clone(), cat, s));
             a.args.iter_mut().for_each(|x| *x = next());
             a.filter.iter_mut().for_each(|x| *x = next());
             a.order.iter_mut().for_each(|k| k.expr = next());
@@ -840,10 +841,17 @@ pub(crate) fn constant(e: &BExpr) -> BExpr {
             t => t.is_integer(),
         }
     }
+    // (floats as text depend on extra_float_digits)
+    fn number(t: &DataType) -> bool {
+        match t {
+            DataType::Array(e) => number(e),
+            DataType::Float4 | DataType::Float8 | DataType::Numeric(_) => true,
+            t => t.is_integer(),
+        }
+    }
     if let BExpr::Cast { expr, from, to, explicit } = e
         && let BExpr::Const(d) = constant(expr)
-        && plain(from)
-        && plain(to)
+        && (plain(from) && plain(to) || number(from) && number(to))
         && let Ok(d) = crate::types::cast_datum(d, from, to, *explicit)
     {
         return BExpr::Const(d);

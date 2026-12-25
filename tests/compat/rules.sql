@@ -74,6 +74,12 @@ drop rule rs1 on rs;
 create or replace rule rs2 as on insert to rs do instead select new.i * 2 as twice;
 insert into rs values (3);
 
+-- a view that is not updatable, whose WITH query has its name
+create recursive view rrec(n) as values (1) union all select n + 1 from rrec where n < 3;
+insert into rrec values (1);
+delete from rrec;
+drop view rrec;
+
 -- subqueries, WITH, joins
 create table rq(k int, v int);
 create table rq_sum(k int primary key, total int);
@@ -213,3 +219,7 @@ explain (costs off) insert into re values (1, 2);
 drop table ra2, rt, rt2, rs, rq, rq_sum, rp, rp_log, re, re2 cascade;
 drop role rule_owner;
 drop role rule_user;
+drop function if exists rf(int);
+drop type if exists rmood;
+drop view if exists rv;
+drop table if exists rlog, rlog2, ra;

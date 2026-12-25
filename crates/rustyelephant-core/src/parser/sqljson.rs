@@ -104,7 +104,7 @@ impl Parser<'_> {
                 self.expect(&Token::RParen)?;
                 let filter = self.opt_filter()?;
                 let name = format!("pg_catalog.{}", if object { "json_object_agg" } else { "json_agg" });
-                let f = Expr::Func { name, args, star: false, distinct: false, filter, order_by, sql_syntax: false, loc: at };
+                let f = Expr::Func { name, args, star: false, distinct: false, filter, order_by, sql_syntax: false, within: false, loc: at };
                 let call = self.func_over(f)?;
                 return Ok(Expr::Json(Box::new(JsonExpr::Agg { call, object, absent, unique, output }), at));
             }
@@ -453,7 +453,7 @@ impl Parser<'_> {
 fn array_query(query: &SelectStmt, format: Format, output: &Option<Output>, loc: Loc) -> Expr {
     let value = Value { expr: Expr::ColumnRef(vec!["q".into(), "a".into()], loc), format };
     let args = vec![Expr::Json(Box::new(JsonExpr::AggValue { value, object: false }), loc)];
-    let call = Expr::Func { name: "pg_catalog.json_agg".into(), args, star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc };
+    let call = Expr::Func { name: "pg_catalog.json_agg".into(), args, star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, within: false, loc };
     let expr = Expr::Json(Box::new(JsonExpr::Agg { call, object: false, absent: true, unique: false, output: output.clone() }), loc);
     let select = SelectStmt {
         targets: vec![SelectItem::Expr { expr, alias: None }],
