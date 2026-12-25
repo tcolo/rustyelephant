@@ -10,6 +10,9 @@
 //! own. Either way its state (last_value, log_cnt, is_called) lives in the
 //! storage's sequence map, changed outside transactions and WAL-logged at
 //! once, like the sequence relation's single tuple.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};

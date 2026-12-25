@@ -3,6 +3,9 @@
 //! (MergeAttributes, CreateInheritance, RemoveInheritance, the recursion of
 //! ALTER TABLE, ATTACH and DETACH PARTITION), and those of indexcmds.c about
 //! the indexes of partitioned tables.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::analyze::{SessionInfo, errpos};
 use crate::ast::*;

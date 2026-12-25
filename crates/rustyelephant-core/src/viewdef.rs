@@ -8,6 +8,9 @@
 //! expressions, set-returning functions, grouping, aggregates, window
 //! functions, set operations, ORDER BY, LIMIT and OFFSET. Anything else
 //! (WITH, VALUES, ...) fails, and the caller falls back to the query text.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::analyze::SessionInfo;
 use crate::ast::{self, Expr, FromItem, JoinKind, SelectItem, SelectStmt};

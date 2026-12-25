@@ -16,6 +16,13 @@ step.
   as does `LICENSE`.
 - The storage engine stays OrioleDB-style (index-organized B+-trees,
   undo-log MVCC, copy-on-write checkpoints); it is not ported from the heap.
+  Code may be ported from [OrioleDB](https://github.com/orioledb/orioledb),
+  which offers the PostgreSQL License. Files with code or structures from it
+  carry the Oriole DB Inc. and Supabase Inc. copyright lines, and
+  `licenses/OrioleDB.txt` has its license.
+- PostgreSQL has code of others in some files (`src/backend/regex`,
+  `src/common/d2s.c`, ...). A port of such a file keeps their notice as well,
+  and the full text goes to `licenses`.
 - Nothing comes from pgrust.
 
 ## Method

@@ -1,6 +1,9 @@
 //! PL/pgSQL's scanner, grammar and namespace: pl_scanner.c, pl_gram.y and
 //! the compile-time part of pl_comp.c and pl_funcs.c, as a recursive
 //! descent parser over the tokens of the SQL scanner.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::analyze::errpos;
 use crate::ast::{self, FetchDir, SelectItem, Statement};

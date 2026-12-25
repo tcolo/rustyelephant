@@ -7,6 +7,9 @@
 //! queries are values that are not known yet. What PostgreSQL finds in its
 //! operator classes (is this operator = or <?) is found by the names of the
 //! operators' estimators (pg_operator.oprrest).
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::nodes::{BoolOp, BoolTestType, Node, expr_type, expr_typmod};
 use crate::pgcat::{self, data};

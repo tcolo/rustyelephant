@@ -1,5 +1,8 @@
 //! Raw parse tree, the counterpart of include/nodes/parsenodes.h
 //! (SelectStmt, InsertStmt, ColumnRef, A_Expr, FuncCall, ...).
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {

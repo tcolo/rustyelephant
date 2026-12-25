@@ -15,6 +15,9 @@
 //! The numbers come from selfuncs.rs and costsize.rs. What a relation other
 //! than a table costs (a subquery, a function, a partitioned table) is what
 //! EXPLAIN would say of it.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::catalog::{Catalog, Table};
 use crate::costsize::{Config, Cost, IndexSize, Qual, btree_size, clamp_row_est};

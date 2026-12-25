@@ -1,6 +1,9 @@
 //! Data types and datums. Mirrors the role of src/backend/utils/adt/*:
 //! each type has an input function (text -> datum), an output function
 //! (datum -> text), comparison and cast rules.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::error::{PgError, PgResult, code};
 use crate::datetime::Interval;

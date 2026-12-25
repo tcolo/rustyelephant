@@ -4,6 +4,9 @@
 //! get_oper_expr, get_func_expr, get_func_sql_syntax, get_coercion_expr,
 //! get_const_expr, looks_like_function, generate_function_name and
 //! generate_operator_name — and pg_get_expr()'s entry point.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::nodes::*;
 use crate::viewdef::{DFrom, DQuery, DSetOp, DWindow};

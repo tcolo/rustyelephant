@@ -3,6 +3,9 @@
 //! parse_agg.c, parse_coerce.c, parse_clause.c and parse_target.c, with a
 //! deliberately simple planner folded in (seq scans, nested loops, sort/hash-free
 //! aggregation) until the real optimizer is ported.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::names;
 use crate::ast::{self, Expr, FromItem, JoinKind, Literal, Loc, SelectItem, SelectStmt, SetOp, WaitPolicy};

@@ -1,6 +1,9 @@
 //! Recursive-descent parser for the grammar in src/backend/parser/gram.y.
 //! Operator precedence follows the %left/%right table in gram.y:
 //!   OR < AND < NOT < IS < comparison < BETWEEN/IN/LIKE < Op (||) < + - < * / % < ^ < unary - < ::
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::ast::*;
 use crate::error::{PgError, PgResult, code};

@@ -12,6 +12,9 @@
 //! Time zones come from the system tz database (/usr/share/zoneinfo), like
 //! PostgreSQL built --with-system-tzdata, including the POSIX rule in the
 //! TZif footer for times past the last listed transition.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::adt::datetime::{
     DateOrder, DateStyle, Decoded, DtErr, IntervalStyle, PgTm, Special, decode_datetime, decode_interval, decode_iso8601_interval, encode_date_only, encode_datetime, encode_interval, encode_time_only,

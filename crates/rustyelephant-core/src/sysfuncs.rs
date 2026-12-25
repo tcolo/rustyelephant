@@ -6,6 +6,9 @@
 //! What this server has nothing of (replication, WAL archiving, shared
 //! memory, prepared transactions ...) gives no rows, as in a PostgreSQL that
 //! does not use it. What it has but does not count is NULL.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::acl::READ_ALL_STATS;
 use crate::analyze::SessionInfo;

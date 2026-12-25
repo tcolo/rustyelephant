@@ -5,6 +5,9 @@
 //! rows are in the leaves of trees. The number of pages is the one that the
 //! rows would fill in PostgreSQL, so that its cost constants keep their
 //! meaning.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::analyze::SessionInfo;
 use crate::catalog::{Catalog, Row, Table};

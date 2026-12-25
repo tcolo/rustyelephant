@@ -4,6 +4,9 @@
 //! to_date() and parse_datetime() of the SQL/JSON .datetime() methods.
 //!
 //! Zone offsets are in seconds east of UTC here (PostgreSQL's are west).
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use super::datetime::{decode_timezone_abbrev, ZoneAbbrev};
 use crate::datetime::{civil_from_days, days_from_civil, UNIX_TO_PG_DAYS};

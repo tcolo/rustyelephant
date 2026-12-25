@@ -9,6 +9,9 @@
 //! again. If a committed change is newer than the snapshot, a READ
 //! COMMITTED statement (or a single statement outside a block) runs again
 //! with a new one, and others fail with a serialization error (40001).
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::names;
 use crate::analyze::{Binder, SessionInfo};

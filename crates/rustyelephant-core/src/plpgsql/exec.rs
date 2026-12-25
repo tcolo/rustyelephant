@@ -5,6 +5,9 @@
 //! that calls the function, or again when the type of a variable in it or
 //! the catalog has changed. A statement's rows are fetched before anything
 //! is done with them.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use super::gram::*;
 use crate::analyze::{Binder, SessionInfo};

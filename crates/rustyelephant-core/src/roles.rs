@@ -3,6 +3,9 @@
 //! catalog/pg_shdepend.c in part (what depends on a role, DROP OWNED,
 //! REASSIGN OWNED) and commands/alter.c's changes of owners; and which
 //! privileges the commands that define things need.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::acl::*;
 use crate::analyze::{SessionInfo, errpos};

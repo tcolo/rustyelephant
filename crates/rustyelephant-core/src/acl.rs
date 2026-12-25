@@ -6,6 +6,9 @@
 //! Owners and privileges are not kept with the objects but in rows of their
 //! own, by class and oid, and only where they differ from the default: an
 //! object without one belongs to the bootstrap superuser.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::analyze::SessionInfo;
 use crate::catalog::Catalog;

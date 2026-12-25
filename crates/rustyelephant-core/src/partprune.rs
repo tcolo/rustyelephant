@@ -2,6 +2,9 @@
 //! (partitioning/partprune.c). PostgreSQL first makes pruning steps of the
 //! conditions and then performs them; here the steps are performed as they
 //! are found, both when the query is planned and when it runs.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::partition::{Bound, KeyPart, PartDesc, RangeDatum, conjuncts, hash_values, same_type, trimmed};
 use crate::plan::{BExpr, CmpOp};

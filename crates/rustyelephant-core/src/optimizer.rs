@@ -8,6 +8,9 @@
 //! ([`Want`]): their order, how many of them, and which columns.
 //!
 //! The matching of conditions with indexes (indxpath.c) is here, too.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::catalog::{Catalog, Table};
 use crate::plan::*;

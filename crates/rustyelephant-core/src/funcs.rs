@@ -1,5 +1,8 @@
 //! Built-in scalar functions (src/backend/utils/adt/varlena.c, float.c,
 //! oracle_compat.c, misc.c ...). Arguments arrive already coerced.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::memory::append;
 use crate::analyze::SessionInfo;

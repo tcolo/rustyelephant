@@ -13,6 +13,9 @@
 //! may start or continue an identifier (`ident_start`, `ident_cont`), and
 //! identifiers are folded to lower case for ASCII letters only
 //! (`downcase_identifier` for a multibyte server encoding).
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::error::{PgError, PgResult, code};
 use std::cell::RefCell;

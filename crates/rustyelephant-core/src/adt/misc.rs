@@ -1,6 +1,9 @@
 //! Small functions of several files of src/backend/utils/adt (PostgreSQL
 //! 19.0): misc.c, dbsize.c, mbutils.c, arrayfuncs.c, array_userfuncs.c, and
 //! the binary output functions of float.c and int.c.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use std::cmp::Ordering;
 use std::sync::Arc;

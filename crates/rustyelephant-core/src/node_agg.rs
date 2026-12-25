@@ -19,6 +19,9 @@
 //! serialization functions (no parallel aggregation), ordered-set and
 //! hypothetical-set aggregates, and the aggregates over types rustyelephant
 //! lacks (money, inet, xml, ranges, ...).
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::adt::float::{Accum, AccumFinal, RegrAccum, RegrFinal};
 use crate::datetime::Interval;

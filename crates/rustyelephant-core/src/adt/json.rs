@@ -6,6 +6,9 @@
 //! sorted by length, then bytes, without duplicates (the last one wins), as
 //! in jsonb_util.c. The binary format of jsonb.h is not used: the tree is
 //! what the executor holds and storage/codec.rs writes.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use std::cmp::Ordering;
 use std::sync::Arc;

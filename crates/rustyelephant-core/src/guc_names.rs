@@ -1,5 +1,8 @@
 //! The names of PostgreSQL's parameters (utils/misc/guc_parameters.dat),
 //! in lower case, sorted.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 pub const NAMES: &[&str] = &[
     "allow_alter_system", "allow_in_place_tablespaces", "allow_system_table_mods", "application_name", "archive_cleanup_command", "archive_command",

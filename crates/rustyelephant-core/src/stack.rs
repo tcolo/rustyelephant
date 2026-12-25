@@ -6,6 +6,9 @@
 //! is (`max_nesting`), which bounds the passes that cannot fail (cloning,
 //! dropping, optimizing). The passes with large frames call
 //! `check_stack_depth`, which looks at the stack actually used.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::error::{PgError, PgResult};
 use std::cell::Cell;

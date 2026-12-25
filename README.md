@@ -8,7 +8,8 @@ module by module from the **PostgreSQL 19.0 source code** (see
 PostgreSQL 19.0's catalog data; type coercion, operator and function
 resolution are ported from `parse_coerce.c`, `parse_oper.c`, `parse_func.c`
 and `namespace.c`, and numeric `^` from `numeric.c`. The storage engine follows OrioleDB's design rather than
-porting the heap, and no OrioleDB code is copied. Nothing comes from pgrust.
+porting the heap; code is ported from OrioleDB too, under the PostgreSQL License
+(see [License](#license)). Nothing comes from pgrust.
 
 **Compatibility target: PostgreSQL 19.0.** The server reports version 19.0,
 and every compatibility test diffs its output against a real PostgreSQL 19.0
@@ -978,3 +979,9 @@ The server's allocator does the counting (`memory.rs`, over [mimalloc](https://g
 - **UPDATE and unique keys:** an UPDATE that changes several primary or unique keys succeeds whenever the result is unique (as the SQL standard says), while PostgreSQL checks each row as it goes and fails `UPDATE t SET id = id + 1` when the next key still exists.
 - **Sort order of ties:** rows that compare equal under ORDER BY or a window's sort come out in a stable order, while PostgreSQL's sort (quicksort, and radix sort for 40 or more integer keys in PostgreSQL 19) does not preserve their input order. Results agree whenever the sort keys decide the order; `row_number()` over tied rows can number them differently.
 - **Numeric details:** `sqrt`, `exp`, `ln` and `^` with numeric arguments compute in float8.
+
+## License
+
+rustyelephant is released under the [PostgreSQL License](LICENSE). The notices of
+the projects that code was ported from (OrioleDB, Henry Spencer's regular
+expression package, Ryu) are in [licenses](licenses).

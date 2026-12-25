@@ -5,6 +5,9 @@
 //! A jsonpath value is the parsed path. What jsonpath_out() prints does not
 //! always read back as the same one: it leaves the parentheses out of
 //! ($.a + 1).string() inside of a comparison. to_stored() has them.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use std::fmt::Write;
 use std::sync::Arc;

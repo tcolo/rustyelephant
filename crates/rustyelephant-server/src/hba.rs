@@ -1,5 +1,8 @@
 //! Client authentication: pg_hba.conf (libpq/hba.c, in part) and the
 //! exchanges of libpq/auth.c: trust, reject, scram-sha-256, md5, password.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use std::net::IpAddr;
 use std::path::Path;

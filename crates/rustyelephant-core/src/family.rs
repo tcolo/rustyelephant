@@ -7,6 +7,9 @@
 //! expressions read rows of that shape. The rows themselves are written, with
 //! their triggers and constraints, as those of the table they are in (a
 //! leaf).
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::analyze::SessionInfo;
 use crate::catalog::{Catalog, Row, Table};

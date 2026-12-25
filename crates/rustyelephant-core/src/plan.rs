@@ -1,6 +1,9 @@
 //! Analyzed expressions and plan nodes: the counterparts of
 //! include/nodes/primnodes.h (Var, Const, OpExpr, FuncExpr, Aggref, ...)
 //! and include/nodes/plannodes.h (SeqScan, NestLoop, Agg, Sort, Limit, ...).
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::types::{DataType, Datum};
 

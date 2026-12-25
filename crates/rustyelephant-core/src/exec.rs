@@ -4,6 +4,9 @@
 //! So LIMIT, EXISTS and scalar subqueries read only as much as they need,
 //! and only nodes that must (Sort, WindowAgg, the inner side of a join, ...)
 //! hold their input in memory.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::analyze::{SessionInfo, is_correlated};
 use crate::ast::{SetOp, WaitPolicy};

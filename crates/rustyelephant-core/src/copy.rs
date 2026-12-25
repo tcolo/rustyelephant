@@ -6,6 +6,9 @@
 //!
 //! The text and CSV formats are supported, to and from the client
 //! (STDIN / STDOUT) and server-side files.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::analyze::{Binder, SessionInfo};
 use crate::ast::{CopyArg, CopyOption, CopyStmt};

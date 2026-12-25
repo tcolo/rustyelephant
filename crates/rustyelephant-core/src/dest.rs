@@ -8,6 +8,9 @@
 //! and call no functions that could, after they have locked their tables.
 //! The rows of others are kept until the statement is over, in memory or on
 //! disk.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::ExecResult;
 use crate::catalog::Row;

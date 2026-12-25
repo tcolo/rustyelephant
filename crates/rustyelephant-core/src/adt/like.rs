@@ -5,6 +5,9 @@
 //! ordinary matcher, as Generic_Text_IC_like() does. Collations are
 //! deterministic here, so the nondeterministic branch of MatchText is not
 //! needed.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::error::{PgError, PgResult, code};
 

@@ -2,6 +2,9 @@
 //! written by tools/gen_settings.py): what they may be set to, and how they
 //! are shown (guc.c, guc_funcs.c). A session keeps the ones that were set as
 //! SHOW shows them.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::acl::{READ_ALL_SETTINGS, Security};
 use crate::analyze::SessionInfo;

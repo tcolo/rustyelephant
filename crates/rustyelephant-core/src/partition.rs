@@ -1,6 +1,9 @@
 //! Partitioned tables: a port of partitioning/partbounds.c and partdesc.c
 //! (the partitions of a table with their bounds, in order),
 //! and execPartition.c's choice of the partition for a row.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::analyze::{Binder, SessionInfo};
 use crate::ast::{BoundKind, BoundSpec, Expr, Literal, Loc, PartitionSpec};

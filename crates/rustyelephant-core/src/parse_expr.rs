@@ -18,6 +18,9 @@
 //! forms not transformed here yet (aggregates, sublinks) the binder's own
 //! code, whose result comes back as a Node::Bound. For a column default
 //! there is no range table: such forms are errors.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::ast::{self, Expr, Literal};
 use crate::error::{PgError, PgResult, code};

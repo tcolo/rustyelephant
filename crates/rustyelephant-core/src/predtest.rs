@@ -1,6 +1,9 @@
 //! optimizer/util/predtest.c: does the truth of some conditions imply that
 //! a predicate is true? (Strong implication: predicate_implied_by() with
 //! weak = false.) Answers "no" when it cannot tell.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::plan::{BExpr, CmpOp, ScalarFunc};
 use crate::types::{DataType, Datum, compare_datums};

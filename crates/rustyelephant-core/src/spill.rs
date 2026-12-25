@@ -8,6 +8,9 @@
 //!
 //! A temporary file loses its name as soon as it is open, where the system
 //! allows it: whatever happens to the server, nothing is left behind.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::adt::rangetypes::{Bound, MultirangeVal};
 use crate::catalog::Row;

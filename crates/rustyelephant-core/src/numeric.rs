@@ -4,6 +4,9 @@
 //!
 //! Representation: sign + unscaled magnitude (base 1e9 limbs) + dscale.
 //! value = (-1)^neg * mag / 10^scale
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::error::{PgError, PgResult, code};
 use std::cmp::Ordering;

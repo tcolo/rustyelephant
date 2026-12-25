@@ -7,6 +7,9 @@
 //! it was before the statement. Here the statement first decides what to
 //! do with each row, remembering the keys it will have written, and then
 //! writes: nothing evaluated along the way can see its changes.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::analyze::{Binder, SessionInfo, errpos};
 use crate::ast::*;

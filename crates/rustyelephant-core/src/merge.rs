@@ -5,6 +5,9 @@
 //! the way sees these changes. Here the statement first decides what to do
 //! with each row, and then deletes, updates and inserts, so that only the
 //! result as a whole has to be unique.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::analyze::{Binder, SessionInfo, assign_errpos, errpos};
 use crate::ast::*;

@@ -4,6 +4,9 @@
 //! counts, and the transaction's go to the server's when it ends. When the
 //! server shuts down, it writes them to a file, and the next one starts with
 //! these. After a crash there is no such file: they start at zero then.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::catalog::Catalog;
 use crate::datetime::now_usecs;

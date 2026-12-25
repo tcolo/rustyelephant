@@ -9,6 +9,9 @@
 //! statements of a volatile function see what the transaction has done so
 //! far, those of other functions what the calling query sees; the calling
 //! query never sees what its functions change.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::names;
 use crate::analyze::{Binder, SessionInfo, errpos};

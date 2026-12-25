@@ -5,6 +5,8 @@
 //!
 //! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 //! Portions Copyright (c) 1994, Regents of the University of California
+//! Portions Copyright 2018 Ulf Adams (d2s.c and f2s.c are from Ryu, used
+//! under the Boost Software License: licenses/Ryu.txt)
 //!
 //! The C library calls (sin, pow, tgamma, ...) are the C library's own:
 //! Rust's f64 methods call the platform libm, and erf, erfc, tgamma and

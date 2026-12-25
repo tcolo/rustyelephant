@@ -6,6 +6,9 @@
 //! Function resolution (pgcat::parse_func) picks the pg_proc row; the binder
 //! coerces the arguments to its declared types and looks its prosrc up here.
 //! A built-in that is not listed is reported as not implemented yet.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::adt::float::FloatOp;
 use crate::adt::varbit::BitOp;

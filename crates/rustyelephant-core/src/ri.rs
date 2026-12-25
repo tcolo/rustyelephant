@@ -15,6 +15,9 @@
 //!   key is present in the referenced table (RI_FKey_check);
 //! - then runs the queued checks that are not deferred. Deferred ones wait
 //!   in the session's `RiState` until COMMIT or SET CONSTRAINTS IMMEDIATE.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::analyze::Binder;
 use crate::ast::FkAction;

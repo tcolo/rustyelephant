@@ -3,6 +3,9 @@
 //!
 //! The parser gives a grouping set in GROUP BY as a call of a function that
 //! no one can name ([`ROLLUP`] and the others), and so does GROUPING().
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::ast::Expr;
 use crate::error::{PgError, PgResult};

@@ -7,6 +7,9 @@
 //! The expression is the column's `default`. A stored column is computed
 //! whenever a row is written, after the BEFORE ROW triggers. A virtual one
 //! is NULL in the stored row: queries read its expression instead.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::analyze::{Binder, SessionInfo, errpos};
 use crate::ast::Expr;

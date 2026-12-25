@@ -2,6 +2,9 @@
 //! src/backend/access/common/reloptions.c. They tune PostgreSQL's heap and
 //! its autovacuum, of which only automatic ANALYZE is here: a table takes them,
 //! and nothing comes of the others.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::error::{PgError, PgResult, code};
 

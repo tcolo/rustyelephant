@@ -4,6 +4,9 @@
 //! JsonPathExecResult is `Res`: Ok(true) is jperOk, Ok(false) jperNotFound
 //! and Err(None) jperError, an error that is not to be thrown. Err(Some(e))
 //! is one that PostgreSQL would ereport().
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use std::borrow::Cow;
 use std::cell::OnceCell;

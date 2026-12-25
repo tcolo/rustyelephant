@@ -12,6 +12,9 @@
 //! Objects PostgreSQL has but the engine models implicitly get derived oids:
 //! the primary key index (the table tree itself is index-organized), the
 //! sequence behind a serial column, constraints and column defaults.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::names;
 use crate::analyze::SessionInfo;
