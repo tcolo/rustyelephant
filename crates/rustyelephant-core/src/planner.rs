@@ -1635,6 +1635,11 @@ impl<'a> Planner<'a> {
                     self.est.cols.insert(offset + c, ColInfo { rel: i, ends: None, ..info.clone() });
                 }
             }
+            if let Plan::Append(a) = &p
+                && let Some(t) = self.cat.scanned(&a.rel.name)
+            {
+                crate::statext_sel::relation(self.cat, &mut self.est, t, offset, i, true, &|_, _| None);
+            }
             self.leaves[i].plan = p;
             self.scans.push(None);
             let cost = Cost { width: self.width(bit(i)), ..cost };
@@ -1643,7 +1648,7 @@ impl<'a> Planner<'a> {
         self.tables.push(Some((t, offset)));
         let (rows, pages, tuples, seen) = crate::statistics::estimate_size(self.cat, t, self.s.exact);
         let _ = rows;
-        self.est.rels.push(RelInfo { tuples, rows: tuples, pages, seen, values: false });
+        self.est.rels.push(RelInfo { tuples, rows: tuples, pages, seen, values: false, ext: vec![] });
         self.columns(t, offset, i);
         // the conditions, as the scan will check them
         let mut quals = quals;
@@ -1700,6 +1705,12 @@ impl<'a> Planner<'a> {
                 self.est.exprs.push((node, ColInfo { rel, stats: s, unique: x.unique && x.columns.len() == 1 && whole(&x), ends, width }));
             }
         }
+        let mut made: Vec<(u32, usize, Node)> = Vec::new();
+        for s in crate::statext::of(self.cat, t.oid).filter(|s| !s.exprs().is_empty()) {
+            let Some(rule) = s.as_index(t).and_then(|i| self.cat.index_rules.get(self.cat, t, &i).ok()) else { continue };
+            made.extend(rule.planned.iter().enumerate().map(|(k, e)| (s.oid, k, self.node(&e.map_columns(&|c| c + offset)))));
+        }
+        crate::statext_sel::relation(self.cat, &mut self.est, t, offset, rel, false, &|s, k| made.iter().find(|m| m.0 == s.oid && m.1 == k).map(|m| m.2.clone()));
         for i in t.columns.len()..self.leaves[rel].width {
             self.est.cols.insert(offset + i, ColInfo { rel, stats: None, unique: true, ends: None, width: 6 });
         }
@@ -2559,9 +2570,15 @@ impl<'a> Planner<'a> {
                 // (RELATION_WAS_MADE_UNIQUE())
                 (bucket, common) = (1.0 / (buckets * batches), 1.0 / it.cost.rows.max(1.0));
             }
-            for c in &sided {
+            let key = |c: &Rc<Clause>| if let (Some(s), Node::OpExpr { args, .. }) = (c.sides, &c.node) { Some(args[usize::from(!within(s.left, inner.rels))].clone()) } else { None };
+            let sides: Vec<Node> = sided.iter().filter_map(&key).collect();
+            let (together, left) = if sides.len() == sided.len() { self.est.bucket_size_together(&sides.iter().collect::<Vec<_>>()) } else { (1.0, (0..sided.len()).collect()) };
+            if once.is_none() {
+                bucket = bucket.min(together);
+            }
+            for (i, c) in sided.iter().enumerate() {
                 pass *= self.est.clause(&c.node, Some(JoinSel::Inner));
-                let (Some(s), Node::OpExpr { args, .. }) = (c.sides, &c.node) else { continue };
+                let (Some(s), Node::OpExpr { args, .. }, true) = (c.sides, &c.node, left.contains(&i)) else { continue };
                 let (f, b) = self.est.bucket_stats(&args[usize::from(!within(s.left, inner.rels))], buckets * batches);
                 if once.is_some() {
                     continue;

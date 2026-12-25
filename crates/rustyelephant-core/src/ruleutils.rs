@@ -10,8 +10,8 @@ use crate::viewdef::{DFrom, DQuery, DSetOp, DWindow};
 use crate::pgcat::{self, quote_identifier};
 use crate::types::Datum;
 
-const PRETTYFLAG_PAREN: u32 = 0x1;
-const PRETTYFLAG_INDENT: u32 = 0x2;
+pub const PRETTYFLAG_PAREN: u32 = 0x1;
+pub const PRETTYFLAG_INDENT: u32 = 0x2;
 const PRETTYFLAG_SCHEMA: u32 = 0x4;
 const PRETTYINDENT_STD: i32 = 8;
 const PRETTYINDENT_VAR: i32 = 4;

@@ -228,7 +228,7 @@ impl<'a> Coster<'a> {
     /// estimate_rel_size() and the statistics of the columns
     fn table(&mut self, t: &'a Table, base: usize, inherited: bool) -> usize {
         let (_, pages, tuples, seen) = crate::statistics::estimate_size(self.cat, t, self.exact);
-        let rel = self.add_rel(RelInfo { tuples, rows: tuples, pages, seen, values: false }, Some((t, base)));
+        let rel = self.add_rel(RelInfo { tuples, rows: tuples, pages, seen, values: false, ext: vec![] }, Some((t, base)));
         self.columns(t, base, rel, inherited);
         rel
     }
@@ -712,6 +712,11 @@ impl<'a> Coster<'a> {
             let ends = (*k == 0 && s.is_some() && whole).then(|| Ends::of(&self.cat.storage, *index));
             self.est.exprs.push((strip(&norm(n)).clone(), ColInfo { rel, stats: s, unique: x.unique && x.columns.len() == 1 && whole, ends, width }));
         }
+        crate::statext_sel::relation(self.cat, &mut self.est, t, base, rel, false, &|s, k| ex.keys.iter().find(|x| x.1 == s.oid && x.2 == k).map(|x| norm(&x.0)));
+        // (what is grouped above are the rows of the whole table)
+        if let Some(p) = ex.above.as_ref().and_then(|p| self.cat.scanned(p)).filter(|_| self.est.rels[rel].ext.is_empty()) {
+            crate::statext_sel::relation(self.cat, &mut self.est, p, base, rel, true, &|_, _| None);
+        }
         let r = self.est.rels[rel].clone();
         let conds = prop(ex, "Index Cond");
         let conds = if ex.sname == "Bitmap Heap Scan" { prop(&ex.children[0], "Index Cond") } else { conds };
@@ -847,6 +852,8 @@ impl<'a> Coster<'a> {
         let rel = self.add_rel(own, None);
         if let (Some(t), Some((base, _))) = (t, ex.vars) {
             self.columns(t, base, rel, true);
+            // (the expressions are in the scans below)
+            crate::statext_sel::relation(self.cat, &mut self.est, t, base, rel, true, &|_, _| None);
         }
         [rel].into()
     }
@@ -1175,10 +1182,13 @@ impl<'a> Coster<'a> {
             let (mut bucket, mut common, mut pass) = (1.0f64, 1.0f64, 1.0);
             // (RELATION_WAS_MADE_UNIQUE())
             let made = unified.1.map(|_| (1.0 / (buckets * batches), 1.0 / rc.rows.max(1.0)));
-            for h in &hash {
+            let sides: Vec<Node> = hash.iter().filter_map(|h| equality(&norm(h)).map(|(a, b)| if self.est.relids(a).is_subset(&rrels) { a.clone() } else { b.clone() })).collect();
+            let (together, rest) = if sides.len() == hash.len() { self.est.bucket_size_together(&sides.iter().collect::<Vec<_>>()) } else { (1.0, (0..hash.len()).collect()) };
+            bucket = bucket.min(together);
+            for (i, h) in hash.iter().enumerate() {
                 let h = norm(h);
                 pass *= self.est.clause(&h, Some(JoinSel::Inner));
-                let Some((a, b)) = equality(&h) else { continue };
+                let Some((a, b)) = equality(&h).filter(|_| rest.contains(&i)) else { continue };
                 let key = if self.est.relids(a).is_subset(&rrels) { a } else { b };
                 let (f, s) = self.est.bucket_stats(key, buckets * batches);
                 bucket = bucket.min(s);

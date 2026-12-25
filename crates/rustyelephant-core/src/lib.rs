@@ -13,6 +13,8 @@ pub mod roles;
 pub mod scram;
 pub mod guc_names;
 pub mod guc;
+pub mod statext;
+mod statext_sel;
 pub mod stats;
 pub mod sysfuncs;
 pub mod datetime;

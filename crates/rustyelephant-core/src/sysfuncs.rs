@@ -169,6 +169,7 @@ pub fn rows(oid: u32, args: &[Datum], ctx: &ExecCtx) -> PgResult<Vec<Row>> {
                 .map(|(name, p)| vec![t(name), t(&*p.text), Datum::TimestampTz(p.time), regtypes(&p.types.iter().map(DataType::oid).collect::<Vec<_>>()), p.result.as_ref().map_or(Datum::Null, |r| regtypes(r)), Datum::Bool(p.from_sql), Datum::Int8(p.generic), Datum::Int8(p.custom)])
                 .collect()
         }
+        "pg_stats_ext_mcvlist_items" => crate::statext::mcv_items(&args[0])?,
         "show_all_settings" => crate::guc::settings(&ctx.catalog.sec, sess),
         "pg_get_wait_events" => fixed(include_str!("pgcat/rows/pg_wait_events.tsv")),
         "pg_available_extensions" => vec![vec![t("plpgsql"), t("1.0"), t("PL/pgSQL procedural language")]],

@@ -316,6 +316,13 @@ impl Database {
                 }
                 continue;
             }
+            if kind == "statext" {
+                match crate::statext::load(oid, sql) {
+                    Some(s) => cat.statexts.push(s),
+                    None => eprintln!("catalog: the definition of a statistics object (oid {oid}) cannot be read; stored as: {sql}"),
+                }
+                continue;
+            }
             if kind == "stats" {
                 stats.entry(oid).or_default().push(r);
                 continue;
@@ -426,6 +433,7 @@ impl Database {
             cat.tables.share(table, t);
         }
         drop(full);
+        cat.statexts.sort_by_key(|s| s.oid);
         cat.link_tables();
         cat.add_owned_sequences();
         let mut known = self.row_types.lock().unwrap_or_else(|e| e.into_inner());
@@ -829,6 +837,7 @@ fn statement_locks(cat: &Catalog, stmt: &Statement) -> Vec<(u32, LockMode)> {
         }
         Statement::CopyFromData { stmt: c, .. } => c.table.iter().for_each(|t| relation(cat, t, LockMode::RowExclusive, 0, &mut out)),
         Statement::Truncate { names, .. } => names.iter().for_each(|t| relation(cat, t, LockMode::AccessExclusive, 0, &mut out)),
+        Statement::CreateStats(c) => out.extend(c.table.as_ref().and_then(|t| cat.tables.get(t)).map(|t| (t.oid, LockMode::ShareUpdateExclusive))),
         // SKIP_LOCKED: vacuum_stmt() tries the locks. ANALYZE waits all the
         // same to read what is below a table (acquire_inherited_sample_rows())
         Statement::Vacuum { analyze, skip_locked: true, rels, only, .. } => {
@@ -956,6 +965,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             Statement::CreateView(c) => Some(&c.name),
             Statement::CreateFunction(c) => Some(&c.name),
             Statement::CreateType { name, .. } => Some(name),
+            Statement::CreateStats(c) => c.name.as_ref(),
             _ => None,
         };
         if new.is_some_and(|n| names::in_temp(n) && !cat.schemas.contains_key(names::schema_of(n))) {
@@ -1012,12 +1022,15 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             Statement::AlterSchema { name, rename, .. } => crate::schema::alter(storage, txn, cat, info, name, rename.as_deref()),
             Statement::CreateTable(c) => {
                 let there = cat.relation_exists(&c.name);
-                let (expanded, indexes) = if c.likes.is_empty() || (there && c.if_not_exists) { (None, vec![]) } else { crate::like::expand(cat, info, c).map(|(c, i)| (Some(c), i))? };
+                let (expanded, (indexes, statistics)) = if c.likes.is_empty() || (there && c.if_not_exists) { (None, (vec![], vec![])) } else { crate::like::expand(cat, info, c).map(|(c, i, s)| (Some(c), (i, s)))? };
                 let c = expanded.as_ref().unwrap_or(c);
                 let r = create_table(storage, txn, cat, info, c)?;
                 for i in &indexes {
                     let cat = db.catalog(txn, info)?;
                     create_index(db, txn, &cat, info, i)?;
+                }
+                for s in &statistics {
+                    crate::statext::create(storage, txn, &*db.catalog(txn, info)?, info, s, false)?;
                 }
                 if c.of.is_some() {
                     crate::inherit::partition_created(db, txn, info, &c.name)?;
@@ -1087,6 +1100,10 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             Statement::CreateTrigger(s) => crate::trigger::create(storage, txn, cat, info, s),
             Statement::DropTrigger { name, table, if_exists } => crate::trigger::drop(storage, txn, cat, name, table, *if_exists),
             Statement::RenameTrigger { name, table, to } => crate::trigger::rename(storage, txn, cat, name, table, to),
+            Statement::CreateStats(c) => crate::statext::create(storage, txn, cat, info, c, true),
+            Statement::AlterStats { name, if_exists, action } => crate::statext::alter(storage, txn, cat, info, name, *if_exists, action),
+            Statement::DropStats { names, if_exists, cascade } => crate::statext::drop(db, txn, cat, info, names, *if_exists, *cascade, ri),
+            Statement::Comment { on: crate::ast::CommentOn::Statistics(name), text } => crate::statext::comment(storage, txn, cat, info, name, text.clone().filter(|t| !t.is_empty())),
             Statement::Policy(s) => crate::policy::run(storage, txn, cat, info, s),
             Statement::Comment { on: crate::ast::CommentOn::Policy(name, table), text } => crate::policy::comment(storage, txn, cat, name, table, text.as_deref().filter(|t| !t.is_empty())),
             Statement::Comment { on: crate::ast::CommentOn::Trigger(name, table), text } => crate::trigger::comment(storage, txn, cat, name, table, text.as_deref().filter(|t| !t.is_empty())),
@@ -1211,6 +1228,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                         storage.drop_tree(txn, t.oid);
                         crate::trigger::relation_dropped(storage, txn, cat, t.oid)?;
                         crate::policy::relation_dropped(storage, txn, cat, t.oid)?;
+                        crate::statext::relation_dropped(storage, txn, cat, t.oid)?;
                         crate::statistics::remove(storage, txn, t.oid)?;
                         for i in &t.indexes {
                             storage.write(txn, CATALOG_TREE, vec![Datum::Text(names::beside(&t.name, &i.name))], WriteMode::Delete, None)?;
@@ -1350,6 +1368,9 @@ pub(crate) fn defines(stmt: &Statement) -> bool {
             | Statement::DropTrigger { .. }
             | Statement::RenameTrigger { .. }
             | Statement::Policy(_)
+            | Statement::CreateStats(_)
+            | Statement::AlterStats { .. }
+            | Statement::DropStats { .. }
             | Statement::Comment { .. }
             | Statement::CreateView(_)
             | Statement::DropView { .. }
@@ -1587,6 +1608,9 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
         Statement::CreateTrigger(_) => "CREATE TRIGGER",
         Statement::DropTrigger { .. } => "DROP TRIGGER",
         Statement::RenameTrigger { .. } => "ALTER TRIGGER",
+        Statement::CreateStats(_) => "CREATE STATISTICS",
+        Statement::AlterStats { .. } => "ALTER STATISTICS",
+        Statement::DropStats { .. } => "DROP STATISTICS",
         Statement::Policy(p) => match p.cmd {
             crate::ast::PolicyCmd::Create { .. } => "CREATE POLICY",
             crate::ast::PolicyCmd::Drop { .. } => "DROP POLICY",
@@ -7514,6 +7538,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                     notices.push(("NOTICE", cascade_notice(&names)));
                     crate::policy::drop_all(storage, txn, &policies)?;
                 }
+                crate::statext::column_dropped(storage, txn, cat, old, name)?;
                 // generated columns that are computed from it
                 let made: Vec<String> = (0..t.columns.len()).filter(|&k| k != i && crate::generated::uses_any(&t, k, &[name])).map(|k| t.columns[k].name.clone()).collect();
                 if !made.is_empty() {
@@ -7659,6 +7684,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                     return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot alter type of a column used by a generated column")
                         .with_detail(format!("Column \"{column}\" is used by generated column \"{}\".", t.columns[k].name)));
                 }
+                crate::statext::column_retyped(storage, txn, cat, old, column)?;
                 let generated = t.columns[i].generated;
                 if generated.is_some() && using.is_some() {
                     return Err(crate::analyze::errpos(PgError::new("42611", "cannot specify USING when altering type of generated column").with_detail(crate::generated::detail(column)), loc.get()));
@@ -7813,6 +7839,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 freeze_seq_names(&mut t);
                 crate::trigger::rename_column(storage, txn, cat, old.oid, from, to)?;
                 crate::policy::rename_column(storage, txn, cat, old, from, to)?;
+                crate::statext::column_renamed(storage, txn, cat, old, from, to)?;
                 crate::statistics::rename_column(storage, txn, old.oid, from, to)?;
                 t.columns[i].name = to.clone();
                 t.rename_comment(crate::catalog::CommentTarget::Column(from.clone()), crate::catalog::CommentTarget::Column(to.clone()));
@@ -8140,7 +8167,7 @@ fn comment_on(storage: &Storage, txn: &Txn, cat: &Catalog, on: &crate::ast::Comm
     let (t, target) = match on {
         O::Role(_) => unreachable!("roles.rs does it"),
         O::Type(_) | O::Domain(_) | O::DomainConstraint(..) => unreachable!("typecmds.rs does these"),
-        O::View(_) | O::Function(..) | O::Trigger(..) | O::Policy(..) => unreachable!(),
+        O::View(_) | O::Function(..) | O::Trigger(..) | O::Policy(..) | O::Statistics(_) => unreachable!(),
         O::Table(n) => (table(n)?, T::Table),
         O::Column(n, c) => {
             let t = table(n)?;

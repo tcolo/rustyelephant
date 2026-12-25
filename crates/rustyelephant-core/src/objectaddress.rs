@@ -120,6 +120,7 @@ pub fn describe(cat: &Catalog, sess: &SessionInfo, class: u32, oid: u32, sub: i3
             let t = find("pg_trigger")?;
             format!("trigger {} on {}", quote_identifier(&t.text("tgname")), relation(t.oid("tgrelid"))?)
         }
+        3381 => crate::statext::by_oid(cat, oid)?.describe(),
         3256 => {
             let t = find("pg_policy")?;
             format!("policy {} on {}", quote_identifier(&t.text("polname")), relation(t.oid("polrelid"))?)
