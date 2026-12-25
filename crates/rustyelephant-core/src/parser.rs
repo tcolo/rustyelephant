@@ -564,14 +564,18 @@ impl<'a> Parser<'a> {
                 "declare" => {
                     self.next();
                     let name = self.ident()?;
-                    let (mut scroll, mut insensitive) = (false, false);
+                    let (mut scroll, mut binary, mut insensitive) = (None, false, false);
                     // cursor_options
                     loop {
-                        if self.eat_kw("binary") || self.eat_kw("asensitive") {
+                        if self.eat_kw("asensitive") {
+                            continue;
+                        }
+                        if self.eat_kw("binary") {
+                            binary = true;
                             continue;
                         }
                         if self.eat_kw("scroll") {
-                            scroll = true;
+                            scroll = Some(true);
                             continue;
                         }
                         if self.eat_kw("insensitive") {
@@ -581,6 +585,7 @@ impl<'a> Parser<'a> {
                         if self.is_kw("no") && self.is_kw_at(1, "scroll") {
                             self.next();
                             self.next();
+                            scroll = Some(false);
                             continue;
                         }
                         if self.is_kw("sensitive") {
@@ -598,7 +603,7 @@ impl<'a> Parser<'a> {
                     }
                     self.expect_kw("for")?;
                     let query = self.select_stmt()?;
-                    Ok(Statement::DeclareCursor { name, hold, scroll, insensitive, query: Box::new(query) })
+                    Ok(Statement::DeclareCursor { name, hold, scroll, binary, insensitive, query: Box::new(query) })
                 }
                 "fetch" | "move" => {
                     let move_only = self.is_kw("move");

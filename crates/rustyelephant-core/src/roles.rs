@@ -1447,12 +1447,7 @@ fn defaults_kind(c: char) -> Kind {
 
 /// The spelling that pg_settings has
 fn canonical(n: &str) -> String {
-    match n.to_lowercase().as_str() {
-        "datestyle" => "DateStyle".into(),
-        "timezone" => "TimeZone".into(),
-        "intervalstyle" => "IntervalStyle".into(),
-        l => l.to_string(),
-    }
+    crate::guc::find(n).map_or_else(|| n.to_lowercase(), |g| g.name.to_string())
 }
 
 // ----------------------------------------------------------------------
@@ -2227,7 +2222,8 @@ pub struct Login {
     pub password: Option<String>,
     pub limit: i32,
     /// the settings of the role and the database, the more specific last
-    pub settings: Vec<(String, String)>,
+    /// and what they are of (GucSource)
+    pub settings: Vec<(String, String, &'static str)>,
     /// the roles it is a member of, for the +role entries of pg_hba.conf
     pub member_of: Vec<String>,
 }
@@ -2242,11 +2238,12 @@ pub fn login(db: &Database, name: &str) -> PgResult<Option<Login>> {
         let sec = &cat.sec;
         let Some(r) = sec.role_named(name) else { return Ok(None) };
         let mut settings = Vec::new();
-        for (d, o) in [(0, 0), (crate::syscat::DATABASE_OID, 0)] {
-            settings.extend(sec.settings.iter().filter(|s| (s.database, s.role) == (d, o)).flat_map(|s| s.config.clone()));
-        }
-        settings.extend(r.config.clone());
-        settings.extend(sec.settings.iter().filter(|s| (s.database, s.role) == (crate::syscat::DATABASE_OID, r.oid)).flat_map(|s| s.config.clone()));
+        let mut add = |list: Vec<(String, String)>, of: &'static str| settings.extend(list.into_iter().map(|(n, v)| (n, v, of)));
+        let of = |d: u32, o: u32| sec.settings.iter().filter(|s| (s.database, s.role) == (d, o)).flat_map(|s| s.config.clone()).collect::<Vec<_>>();
+        add(of(0, 0), "global");
+        add(of(crate::syscat::DATABASE_OID, 0), "database");
+        add(r.config.clone(), "user");
+        add(of(crate::syscat::DATABASE_OID, r.oid), "database user");
         let expired = r.valid_until.is_some_and(|v| v < crate::datetime::now_usecs());
         Ok(Some(Login {
             oid: r.oid,

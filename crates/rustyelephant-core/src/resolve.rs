@@ -615,6 +615,13 @@ pub fn written(cat: &Catalog, info: &SessionInfo, walk: impl FnOnce(&mut Walk)) 
     walk(&mut Walk::new(&mut Finder { cat, path: &path, transitions: &info.transitions, stored: false }));
 }
 
+/// The names of the query of a system view, along the path that is in
+/// effect: they mean the same in every catalog
+pub fn system(cat: &Catalog, q: &mut SelectStmt) {
+    let path = names::path();
+    Walk::new(&mut Finder { cat, path: &path, transitions: &[], stored: false }).select(q);
+}
+
 /// The names of an expression that is to be stored
 pub fn kept(cat: &Catalog, info: &SessionInfo, walk: impl FnOnce(&mut Walk)) {
     let path = names::enter(cat, info);

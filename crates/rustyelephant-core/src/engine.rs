@@ -52,6 +52,8 @@ pub struct Database {
     /// (Storage::version) and the functions the resolver looks up
     #[allow(clippy::type_complexity)]
     shared_catalog: Mutex<Option<(u64, Arc<Catalog>, Arc<Vec<crate::pgcat::UserProc>>)>>,
+    /// what was read and changed (pg_stat_*)
+    pub stats: crate::stats::Stats,
     /// the numbers of the sessions' temporary schemas
     slots: Mutex<BTreeSet<u32>>,
     /// unreadable catalog entries already logged
@@ -67,7 +69,7 @@ impl Database {
     /// Open or initialize a data directory.
     pub fn open(name: &str, dir: Option<&Path>, opts: Options) -> PgResult<Arc<Database>> {
         let storage = Arc::new(Storage::open(dir, opts)?);
-        let db = Arc::new(Database { slots: Default::default(), storage, name: name.to_string(), default_timezone: Mutex::new("UTC".into()), table_cache: Mutex::new(HashMap::new()), full_cache: Default::default(), row_types: Default::default(), view_cache: Default::default(), parsed: Default::default(), function_cache: Mutex::new(HashMap::new()), shared_catalog: Mutex::new(None), reported_broken: Mutex::new(Default::default()) });
+        let db = Arc::new(Database { stats: Default::default(), slots: Default::default(), storage, name: name.to_string(), default_timezone: Mutex::new("UTC".into()), table_cache: Mutex::new(HashMap::new()), full_cache: Default::default(), row_types: Default::default(), view_cache: Default::default(), parsed: Default::default(), function_cache: Mutex::new(HashMap::new()), shared_catalog: Mutex::new(None), reported_broken: Mutex::new(Default::default()) });
         // RemoveTempRelations(): what sessions left that did not end well
         let mut s = Session::new(db.clone(), "postgres");
         let left: Vec<String> = s.with_read_txn(|db, txn, info| Ok(db.catalog(txn, info)?.schemas.keys().filter(|n| names::is_temp(n)).cloned().collect()))?;
@@ -598,6 +600,7 @@ struct Guc {
 }
 
 struct Savepoint {
+    counted: crate::stats::Kept,
     settings: BTreeMap<String, String>,
     guc: Option<Guc>,
     name: String,
@@ -1453,9 +1456,21 @@ pub(crate) fn check_setting(name: &str, value: &str) -> PgResult<String> {
                     .with_hint("Available values: postgres, postgres_verbose, sql_standard, iso_8601."));
             }
         },
+        n if n.contains('.') && !valid_custom_name(n) => {
+            return Err(PgError::new("42602", format!("invalid configuration parameter name \"{name}\"")).with_detail("Custom parameter names must be two or more simple identifiers separated by dots."));
+        }
         n if !crate::guc_names::known(n) => return pg_err!(code::UNDEFINED_OBJECT, "unrecognized configuration parameter \"{name}\""),
-        _ => value.to_string(),
+        n => match crate::guc::find(n) {
+            Some(g) => g.check(value)?,
+            None => value.to_string(),
+        },
     })
+}
+
+/// valid_custom_variable_name()
+fn valid_custom_name(n: &str) -> bool {
+    let start = |c: char| c.is_ascii_alphabetic() || c == '_' || !c.is_ascii();
+    n.split('.').all(|w| w.starts_with(start) && w.chars().all(|c| start(c) || c.is_ascii_digit() || c == '$'))
 }
 
 /// parse_int() of a setting in milliseconds
@@ -1577,7 +1592,7 @@ pub struct Session {
     /// it sent more than a statement may use
     copy_too_large: bool,
     /// PREPARE'd statements: the statement and its parameter types
-    prepared: HashMap<String, (Statement, Vec<DataType>)>,
+    prepared: Arc<Mutex<PreparedStatements>>,
     /// open cursors (DECLARE), with their rows materialized
     cursors: Arc<Mutex<Cursors>>,
     /// what deferred triggers had to say at the end of the transaction
@@ -1586,11 +1601,46 @@ pub struct Session {
     guc: Option<Guc>,
     /// the values of session_authorization and role that info.me is from
     identity: [String; 2],
-    /// the settings that ALTER ROLE and ALTER DATABASE gave the session
-    given: BTreeMap<String, String>,
+    /// execute_stmt() calls itself
+    depth: usize,
     superuser: bool,
     /// the client, if it wants rows as they come
     pub dest: Option<std::cell::RefCell<Box<dyn crate::dest::DestReceiver>>>,
+}
+
+pub type PreparedStatements = HashMap<String, Prepared>;
+
+/// PreparedStatement and its CachedPlanSource
+#[derive(Debug, Clone)]
+pub struct Prepared {
+    pub stmt: Statement,
+    pub types: Vec<DataType>,
+    /// the types of the columns of its result
+    pub result: Option<Vec<u32>>,
+    pub text: Arc<str>,
+    pub time: i64,
+    /// PREPARE, not a message of the client's protocol
+    pub from_sql: bool,
+    /// how often it was planned with the values of its parameters. Every
+    /// execution plans it again: "generic" is the plan of a statement
+    /// without parameters
+    pub custom: i64,
+    pub generic: i64,
+}
+
+/// ExecSupportsBackwardScan(): whether PostgreSQL would run the plan
+/// backward without SCROLL
+fn runs_backward(p: &crate::plan::Plan) -> bool {
+    use crate::plan::Plan;
+    match p {
+        Plan::Project { input, exprs } => !exprs.iter().any(BExpr::returns_set) && runs_backward(input),
+        Plan::Filter { input, .. } | Plan::OneTimeFilter { input, .. } | Plan::Trim { input, .. } | Plan::Limit { input, .. } | Plan::LockRows { input, .. } => runs_backward(input),
+        Plan::Append(a) => a.parts.iter().all(|p| runs_backward(&p.plan)),
+        Plan::SubqueryScan { query, .. } => runs_backward(&query.plan),
+        Plan::Sort { presorted, .. } => *presorted == 0,
+        Plan::SeqScan { .. } | Plan::IndexScan { .. } | Plan::FunctionScan { .. } | Plan::ValuesScan { .. } | Plan::Values { .. } => true,
+        _ => false,
+    }
 }
 
 /// A cursor: its query's result, read with FETCH / MOVE
@@ -1605,6 +1655,12 @@ pub(crate) struct Cursor {
     pub hold: bool,
     /// declared in the running transaction
     pub in_txn: bool,
+    pub binary: bool,
+    pub scroll: bool,
+    /// NO SCROLL
+    pub forward: bool,
+    pub text: Arc<str>,
+    pub created: i64,
 }
 
 impl Cursor {
@@ -1612,6 +1668,15 @@ impl Cursor {
     pub fn fetch(&mut self, dir: &crate::ast::FetchDir, out: &mut dyn FnMut(&Row) -> PgResult<()>) -> PgResult<()> {
         use crate::ast::FetchDir as D;
         let n = self.rows.len() as i64;
+        let back = match dir {
+            D::Absolute(a) => *a < 0 || (self.pos > 0 && (*a <= self.pos as i64 || *a - 1 <= self.pos as i64 / 2)),
+            D::Relative(r) => *r < 0,
+            D::Forward(c) => c.is_some_and(|c| c < 0),
+            D::Backward(c) => c.is_none_or(|c| c > 0),
+        };
+        if back && self.forward {
+            return Err(PgError::new("55000", "cursor can only scan forward").with_hint("Declare it with SCROLL option to enable backward scan."));
+        }
         let mut pos = self.pos as i64;
         match dir {
             D::Forward(k) => {
@@ -1661,6 +1726,9 @@ impl Cursor {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if self.interrupt.is_terminated() {
+            self.db.stats.db(|d| d.killed += 1);
+        }
         // a connection that goes away aborts its transaction
         if let Some(t) = self.txn.take() {
             let _ = self.db.storage.abort(t.txn);
@@ -1800,6 +1868,14 @@ impl TxnRows<'_> {
     }
 }
 
+/// The oid of a table's index by its name
+fn index_oid(t: &Table, index: &str) -> u32 {
+    match t.indexes.iter().find(|i| i.name == index) {
+        Some(i) => i.oid,
+        None => crate::inherit::indexes(t).into_iter().find(|i| i.name == index).map_or(0, |i| i.oid),
+    }
+}
+
 impl RowSource for TxnRows<'_> {
     fn scan(&self, table: &str) -> PgResult<Vec<Row>> {
         let t = self
@@ -1807,7 +1883,9 @@ impl RowSource for TxnRows<'_> {
             .scanned(table)
             .ok_or_else(|| PgError::new(code::UNDEFINED_TABLE, format!("relation \"{table}\" does not exist")))?;
         self.read_lock(t)?;
-        Ok(self.storage.scan(self.txn, t.oid)?.into_iter().map(|r| keyed(table, r)).collect())
+        let rows = self.storage.scan(self.txn, t.oid)?;
+        crate::stats::scanned(t.oid, rows.len());
+        Ok(rows.into_iter().map(|r| keyed(table, r)).collect())
     }
 
     fn scan_first(&self, table: &str, n: usize, keep: Option<&[bool]>) -> PgResult<(Vec<Row>, Option<Vec<Datum>>)> {
@@ -1816,29 +1894,39 @@ impl RowSource for TxnRows<'_> {
         }
         let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
         self.read_lock(t)?;
-        self.storage.scan_first(self.txn, t.oid, None, n, keep)
+        let (rows, next) = self.storage.scan_first(self.txn, t.oid, None, n, keep)?;
+        crate::stats::scanned(t.oid, rows.len());
+        Ok((rows, next))
     }
 
     fn scan_after(&self, table: &str, key: Vec<Datum>) -> PgResult<Vec<Row>> {
         let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
-        self.storage.scan_after(self.txn, t.oid, key)
+        let rows = self.storage.scan_after(self.txn, t.oid, key)?;
+        crate::stats::count(t.oid, |c| c.returned += rows.len() as i64);
+        Ok(rows)
     }
 
     fn scan_next(&self, table: &str, key: Vec<Datum>, n: usize, keep: Option<&[bool]>) -> PgResult<(Vec<Row>, Option<Vec<Datum>>)> {
         let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
-        self.storage.scan_first(self.txn, t.oid, Some(key), n, keep)
+        let (rows, next) = self.storage.scan_first(self.txn, t.oid, Some(key), n, keep)?;
+        crate::stats::count(t.oid, |c| c.returned += rows.len() as i64);
+        Ok((rows, next))
     }
 
     fn index_scan(&self, table: &str, index: &str, range: &KeyRange) -> PgResult<Vec<Row>> {
         let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
         self.read_lock(t)?;
-        Ok(rows_by_index(self.storage, self.txn, t, index, range)?.into_iter().map(|r| keyed(table, r)).collect())
+        let rows = rows_by_index(self.storage, self.txn, t, index, range)?;
+        crate::stats::by_index(index_oid(t, index), rows.len());
+        Ok(rows.into_iter().map(|r| keyed(table, r)).collect())
     }
 
     fn index_scan_all(&self, table: &str, index: &str, ranges: &[KeyRange]) -> PgResult<Vec<Row>> {
         let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
         self.read_lock(t)?;
-        Ok(rows_by_index_ranges(self.storage, self.txn, t, index, ranges)?.into_iter().map(|r| keyed(table, r)).collect())
+        let rows = rows_by_index_ranges(self.storage, self.txn, t, index, ranges)?;
+        crate::stats::by_index(index_oid(t, index), rows.len());
+        Ok(rows.into_iter().map(|r| keyed(table, r)).collect())
     }
 
     fn index_some(&self, table: &str, index: &str, range: &KeyRange, back: bool, n: usize) -> PgResult<(Vec<Row>, Option<KeyRange>)> {
@@ -1846,6 +1934,7 @@ impl RowSource for TxnRows<'_> {
         self.read_lock(t)?;
         let secondary = t.indexes.iter().find(|i| i.name == index);
         let (found, last) = self.storage.scan_some(self.txn, secondary.map_or(t.oid, |i| i.oid), range, back, n)?;
+        crate::stats::by_index(index_oid(t, index), found.len());
         let mut rows = Vec::with_capacity(found.len());
         for (mut key, row) in found {
             match secondary {
@@ -1974,12 +2063,16 @@ impl Session {
         let zone = db.default_timezone.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let tz = crate::datetime::zone_from_setting(&zone).unwrap_or_else(|_| crate::datetime::Tz::utc());
         let mut settings = default_settings();
+        for k in settings.keys().cloned().collect::<Vec<_>>() {
+            settings.insert(k.clone(), crate::guc::default(&k).unwrap_or_else(|| settings[&k].clone()));
+        }
         settings.insert("timezone".into(), tz.name().to_string());
         settings.insert("role".into(), "none".into());
         settings.insert("session_authorization".into(), user.to_string());
         let cursors: Arc<Mutex<Cursors>> = Default::default();
-        let info = SessionInfo { user: user.to_string(), me: Default::default(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default(), seq: Some(Arc::new(crate::sequence::SeqSession::new(db.clone()))), pid: 0, set_config: Default::default(), txn_snapshot: None, fn_args: None, calls: Default::default(), cursors: cursors.clone(), temp_files: Default::default(), portals: Default::default(), transitions: Default::default(), temp: Arc::new(names::Temporary { schema: format!("pg_temp_{}", db.free_slot()), ..Default::default() }) };
-        Session { db, late_notices: vec![], interrupt: Default::default(), txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, pending_copy: None, copy_buf: Vec::new(), copy_too_large: false, prepared: HashMap::new(), cursors, guc: None, identity: Default::default(), given: Default::default(), superuser: false, dest: None }
+        let prepared: Arc<Mutex<PreparedStatements>> = Default::default();
+        let info = SessionInfo { prepared: prepared.clone(), query: "".into(), portal: None, reset_to: Default::default(), counted: Default::default(), activity: Default::default(), user: user.to_string(), me: Default::default(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default(), seq: Some(Arc::new(crate::sequence::SeqSession::new(db.clone()))), pid: 0, set_config: Default::default(), txn_snapshot: None, fn_args: None, calls: Default::default(), cursors: cursors.clone(), temp_files: Default::default(), portals: Default::default(), transitions: Default::default(), temp: Arc::new(names::Temporary { schema: format!("pg_temp_{}", db.free_slot()), ..Default::default() }) };
+        Session { db, late_notices: vec![], interrupt: Default::default(), txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, pending_copy: None, copy_buf: Vec::new(), copy_too_large: false, prepared, cursors, guc: None, identity: Default::default(), depth: 0, superuser: false, dest: None }
     }
 
     /// Is the role that logged in a superuser?
@@ -1991,21 +2084,133 @@ impl Session {
     pub fn logged_in(&mut self, l: &crate::roles::Login) {
         self.info.user = l.name.clone();
         self.superuser = l.superuser;
-        self.given.insert("role".into(), "none".into());
-        self.given.insert("session_authorization".into(), l.name.clone());
+        self.given("role", "none".into(), "default");
+        self.given("session_authorization", l.name.clone(), "override");
+        self.db.stats.db(|d| d.sessions += 1);
         self.info.me = crate::acl::Me { role: l.oid, outer: l.oid, session: l.oid, auth: l.oid, definer: false };
         self.identity = [l.name.clone(), "none".into()];
         self.settings.insert("session_authorization".into(), l.name.clone());
         self.info.settings = Arc::new(self.settings.clone());
-        for (n, v) in &l.settings {
+        for (n, v, of) in &l.settings {
             let n = n.to_lowercase();
             if crate::roles::is_identity(&n) {
                 let _ = self.execute_stmt(&Statement::Set { name: n, value: v.clone() }, &[], &[]);
             } else if self.apply_setting(&n, v, false).is_ok() {
-                self.given.insert(n, v.clone());
+                self.given_as_set(&n, of);
             }
         }
         self.guc = None;
+    }
+
+    /// RESET goes back to this value
+    fn given(&mut self, name: &str, value: String, of: &'static str) {
+        Arc::make_mut(&mut self.info.reset_to).insert(name.to_string(), (value, of));
+    }
+
+    fn given_as_set(&mut self, name: &str, of: &'static str) {
+        if let Some(v) = self.settings.get(name).cloned() {
+            self.given(name, v, of);
+        }
+    }
+
+    /// The query string that runs now, and the client's portal it is for
+    pub fn begin_query(&mut self, text: &Arc<str>, portal: Option<&str>) {
+        self.info.query = text.clone();
+        self.info.portal = portal.map(str::to_string);
+        let was = self.info.activity.report("active", Some(text));
+        self.lasted(was);
+        if self.txn.is_none() {
+            self.info.activity.change(|a| a.xact_start = a.query_start);
+        }
+    }
+
+    /// The client is to say what comes next
+    pub fn end_query(&mut self) {
+        let state = match self.transaction_status() {
+            TxnStatus::Idle => "idle",
+            TxnStatus::InBlock => "idle in transaction",
+            TxnStatus::Failed => "idle in transaction (aborted)",
+        };
+        self.info.portal = None;
+        let was = self.info.activity.report(state, None);
+        self.lasted(was);
+        self.show_transaction();
+    }
+
+    fn lasted(&self, (state, us): (&str, i64)) {
+        let d = std::time::Duration::from_micros(us.max(0) as u64);
+        self.db.stats.db(|s| {
+            s.session_time += d;
+            match state {
+                "active" => s.active_time += d,
+                "idle" => {}
+                _ => s.idle_in_transaction += d,
+            }
+        });
+    }
+
+    /// What others see of the transaction
+    fn show_transaction(&self) {
+        let (start, xid) = match &self.txn {
+            Some(t) => (t.start, (!self.db.storage.untouched(&t.txn)).then(|| t.txn.oxid)),
+            None => (0, None),
+        };
+        self.info.activity.change(|a| (a.xact_start, a.xid) = (start, xid));
+    }
+
+    fn counted(&self) -> std::sync::MutexGuard<'_, crate::stats::Pending> {
+        self.info.counted.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// AtEOXact_PgStat()
+    fn count_end(&self, committed: bool) {
+        let mut p = self.counted();
+        p.take_statement();
+        self.db.stats.flush(&mut p, Some(committed));
+        drop(p);
+        if self.db.stats.crowded() {
+            let txn = self.db.storage.begin();
+            if let Ok(cat) = self.db.catalog(&txn, &self.info) {
+                self.db.stats.forget(|o| crate::stats::exists(&cat, o));
+            }
+            let _ = self.db.storage.commit(txn);
+        }
+    }
+
+    /// The client has prepared a statement by its protocol
+    pub fn client_prepared(&mut self, name: &str, stmt: &Statement, hints: &[Option<DataType>], text: &Arc<str>) -> PgResult<()> {
+        let (types, columns) = self.describe(stmt, hints)?;
+        self.store_prepared(name, stmt, types, columns, text.clone(), false);
+        Ok(())
+    }
+
+    pub fn client_closed(&mut self, name: &str) {
+        self.all_prepared().remove(name);
+    }
+
+    /// The columns of a cursor that DECLARE made: it is a portal, too
+    pub fn cursor_columns(&self, name: &str) -> Option<Vec<OutputColumn>> {
+        self.open_cursors().get(name).map(|c| c.columns.clone())
+    }
+
+    /// It runs one that it has prepared
+    pub fn client_runs(&mut self, name: &str) {
+        self.planned(name);
+    }
+
+    fn planned(&self, name: &str) {
+        if let Some(p) = self.all_prepared().get_mut(name) {
+            *(if p.types.is_empty() { &mut p.generic } else { &mut p.custom }) += 1;
+        }
+    }
+
+    fn all_prepared(&self) -> std::sync::MutexGuard<'_, PreparedStatements> {
+        self.prepared.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn store_prepared(&self, name: &str, stmt: &Statement, types: Vec<DataType>, columns: Option<Vec<OutputColumn>>, text: Arc<str>, from_sql: bool) {
+        let result = columns.map(|c| c.iter().map(|c| c.ty.oid()).collect());
+        self.all_prepared().insert(name.to_string(), Prepared { stmt: stmt.clone(), types, result, text, time: crate::datetime::now_usecs(), from_sql, custom: 0, generic: 0 });
     }
 
     fn drop_schemas(&mut self, names: Vec<String>) -> PgResult<()> {
@@ -2074,25 +2279,29 @@ impl Session {
 
     /// The value RESET and SET ... TO DEFAULT restore (the server default)
     fn default_setting(&self, name: &str) -> String {
-        if let Some(v) = self.given.get(name) {
+        if let Some((v, _)) = self.info.reset_to.get(name) {
             return v.clone();
         }
         if name == "timezone" {
             return self.db.default_timezone.lock().unwrap_or_else(|e| e.into_inner()).clone();
         }
-        default_settings().get(name).cloned().unwrap_or_default()
+        crate::guc::default(name).or_else(|| default_settings().get(name).cloned()).unwrap_or_default()
     }
 
     /// Apply a startup parameter sent by the client (e.g. TimeZone).
     /// RESET goes back to it.
     pub fn set_startup_param(&mut self, name: &str, value: &str) -> PgResult<()> {
-        self.execute_stmt(&Statement::Set { name: name.to_string(), value: value.to_string() }, &[], &[])?;
         let name = name.to_lowercase();
-        if !crate::roles::is_identity(&name)
-            && let Some(v) = self.settings.get(&name)
-        {
-            self.given.insert(name, v.clone());
+        // (some can be set only now)
+        if crate::guc::find(&name).is_some_and(|g| g.context == "backend" || (g.context == "superuser-backend" && self.superuser)) {
+            self.apply_setting(&name, value, false)?;
+        } else {
+            self.execute_stmt(&Statement::Set { name: name.clone(), value: value.to_string() }, &[], &[])?;
         }
+        if !crate::roles::is_identity(&name) {
+            self.given_as_set(&name, "client");
+        }
+        self.show_application();
         Ok(())
     }
 
@@ -2109,6 +2318,13 @@ impl Session {
     /// Multiple statements run in an implicit transaction block, like
     /// PostgreSQL; execution stops at the first error.
     pub fn execute_sql(&mut self, sql: &str) -> Vec<PgResult<ExecResult>> {
+        self.begin_query(&sql.into(), None);
+        let out = self.execute_string(sql);
+        self.end_query();
+        out
+    }
+
+    fn execute_string(&mut self, sql: &str) -> Vec<PgResult<ExecResult>> {
         crate::stack::set_stack_base();
         self.interrupt.enter();
         let _memory = crate::memory::begin_statement();
@@ -2172,6 +2388,7 @@ impl Session {
             self.ri.reset();
             let _ = self.db.storage.abort(t.txn);
             self.end_settings(false);
+            self.count_end(false);
             return Ok(());
         } else if let Err(e) = self.run_deferred(&mut t) {
             self.ri.reset();
@@ -2181,6 +2398,7 @@ impl Session {
             self.db.storage.commit(t.txn)
         };
         self.end_settings(r.is_ok());
+        self.count_end(r.is_ok());
         r
     }
 
@@ -2321,7 +2539,8 @@ impl Session {
                 };
             }
             Statement::Execute { name, .. } => {
-                if let Some((inner, types)) = self.prepared.get(name).cloned() {
+                let found = self.all_prepared().get(name).map(|p| (p.stmt.clone(), p.types.clone()));
+                if let Some((inner, types)) = found {
                     let hints: Vec<Option<DataType>> = types.into_iter().map(Some).collect();
                     let (_, cols) = self.describe(&inner, &hints)?;
                     return Ok((vec![], cols));
@@ -2344,7 +2563,8 @@ impl Session {
                     call.columns.as_ref().map(|c| c.iter().map(|(n, t)| OutputColumn { name: n.clone(), ty: t.clone(), table_oid: None, attnum: None }).collect())
                 }
                 Statement::Explain { options, .. } => Some(explain_columns(crate::explain::options(options)?.format)),
-                Statement::Show { name } => Some(vec![OutputColumn { name: name.clone(), ty: DataType::Text, table_oid: None, attnum: None }]),
+                Statement::Show { name } if name.eq_ignore_ascii_case("all") => Some(["name", "setting", "description"].map(|n| OutputColumn { name: n.into(), ty: DataType::Text, table_oid: None, attnum: None }).to_vec()),
+                Statement::Show { name } => Some(vec![OutputColumn { name: crate::guc::find(name).map_or_else(|| name.clone(), |g| g.name.to_string()), ty: DataType::Text, table_oid: None, attnum: None }]),
                 _ => None,
             };
             // SendRowDescriptionMessage(): a domain is its base type
@@ -2358,7 +2578,8 @@ impl Session {
 
     /// A prepared statement and the values of its parameters
     fn evaluate_params(&mut self, name: &str, args: &[Expr]) -> PgResult<(Statement, Vec<Datum>, Vec<Option<DataType>>)> {
-        let Some((inner, ptypes)) = self.prepared.get(name).cloned() else {
+        let found = self.all_prepared().get(name).map(|p| (p.stmt.clone(), p.types.clone()));
+        let Some((inner, ptypes)) = found else {
             return pg_err!("26000", "prepared statement \"{name}\" does not exist");
         };
         if args.len() != ptypes.len() {
@@ -2398,6 +2619,26 @@ impl Session {
     /// Execute one parsed statement with bound parameter values.
     pub fn execute_stmt(&mut self, stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
         let block = self.txn.as_ref().map(|t| t.implicit);
+        self.depth += 1;
+        let r = self.execute_caught(block, stmt, params, param_types);
+        self.depth -= 1;
+        if self.depth == 0 {
+            if self.txn.is_none() || (block == Some(false) && matches!(stmt, Statement::Commit { chain: true } | Statement::Rollback { chain: true })) {
+                self.count_end(matches!(&r, Ok(r) if r.tag != "ROLLBACK"));
+            } else {
+                self.counted().take_statement();
+            }
+            if let Err(e) = &r
+                && e.sqlstate == "40P01"
+            {
+                self.db.stats.db(|d| d.deadlocks += 1);
+            }
+            self.show_transaction();
+        }
+        r
+    }
+
+    fn execute_caught(&mut self, block: Option<bool>, stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.execute(stmt, params, param_types)));
         done.unwrap_or_else(|p| {
             // a bug: its transaction is undone, as after any other error
@@ -2569,7 +2810,15 @@ impl Session {
         }
         self.settings.insert(name.to_string(), value);
         self.info.settings = Arc::new(self.settings.clone());
+        if name == "application_name" {
+            self.show_application();
+        }
         Ok(())
+    }
+
+    fn show_application(&self) {
+        let name = self.settings.get("application_name").cloned().unwrap_or_default();
+        self.info.activity.change(|a| a.application = name);
     }
 
     fn restore_settings(&mut self, mut s: BTreeMap<String, String>) {
@@ -2587,6 +2836,7 @@ impl Session {
         }
         self.settings = s;
         self.info.settings = Arc::new(self.settings.clone());
+        self.show_application();
     }
 
     /// AtEOXact_GUC()
@@ -2617,7 +2867,7 @@ impl Session {
                 if self.txn.as_ref().is_some_and(|t| t.failed) {
                     return pg_err!(code::IN_FAILED_SQL_TRANSACTION, "current transaction is aborted, commands ignored until end of transaction block");
                 }
-                if self.prepared.contains_key(name) {
+                if self.all_prepared().contains_key(name) {
                     return pg_err!("42P05", "prepared statement \"{name}\" already exists");
                 }
                 let mut hints = Vec::new();
@@ -2630,15 +2880,15 @@ impl Session {
                         Ok(())
                     })?;
                 }
-                let (ptypes, _) = self.describe(inner, &hints)?;
-                self.prepared.insert(name.clone(), ((**inner).clone(), ptypes));
+                let (ptypes, columns) = self.describe(inner, &hints)?;
+                self.store_prepared(name, inner, ptypes, columns, self.info.query.clone(), true);
                 return Ok(ExecResult::command("PREPARE"));
             }
             Statement::Deallocate { name } => {
                 match name {
-                    None => self.prepared.clear(),
+                    None => self.all_prepared().clear(),
                     Some(n) => {
-                        if self.prepared.remove(n).is_none() {
+                        if self.all_prepared().remove(n).is_none() {
                             return pg_err!("26000", "prepared statement \"{n}\" does not exist");
                         }
                     }
@@ -2647,12 +2897,14 @@ impl Session {
             }
             Statement::Execute { name, args } => {
                 let (inner, vals, types) = self.evaluate_params(name, args)?;
+                self.planned(name);
                 return self.execute_stmt(&inner, &vals, &types);
             }
             Statement::Explain { options, stmt } if matches!(**stmt, Statement::Execute { .. }) => {
                 // ExplainExecuteQuery(): the plan for these parameter values
                 let Statement::Execute { name, args } = &**stmt else { unreachable!() };
                 let (inner, vals, types) = self.evaluate_params(name, args)?;
+                self.planned(name);
                 return self.execute_stmt(&Statement::Explain { options: options.clone(), stmt: Box::new(inner) }, &vals, &types);
             }
             Statement::Begin { modes } => {
@@ -2756,7 +3008,7 @@ impl Session {
                     return pg_err!(code::IN_FAILED_SQL_TRANSACTION, "current transaction is aborted, commands ignored until end of transaction block");
                 }
                 let m = storage.mark(&t.txn);
-                t.savepoints.push(Savepoint { name: name.clone(), mark: m, read_only: t.modes.read_only, settings: self.settings.clone(), guc: self.guc.clone() });
+                t.savepoints.push(Savepoint { name: name.clone(), mark: m, read_only: t.modes.read_only, settings: self.settings.clone(), guc: self.guc.clone(), counted: self.info.counted.lock().unwrap_or_else(|e| e.into_inner()).keep() });
                 self.ri.marks.push(self.ri.deferred.len());
                 return Ok(ExecResult::command("SAVEPOINT"));
             }
@@ -2794,6 +3046,7 @@ impl Session {
                 }
                 self.ri.marks.truncate(i + 1);
                 storage.rollback_to(&t.txn, m)?;
+                self.info.counted.lock().unwrap_or_else(|e| e.into_inner()).undo_to(&t.savepoints[i].counted);
                 t.failed = false;
                 let (settings, guc) = (t.savepoints[i].settings.clone(), t.savepoints[i].guc.clone());
                 if self.guc.is_some() {
@@ -2818,7 +3071,7 @@ impl Session {
                     for n in self.settings.keys().filter(|k| !TXN_SETTINGS.contains(&k.as_str())).cloned().collect::<Vec<_>>() {
                         self.apply_setting(&n, &self.default_setting(&n), false)?;
                     }
-                    self.prepared.clear();
+                    self.all_prepared().clear();
                     storage.unlock_session(self.info.pid);
                 }
                 if matches!(tag.as_str(), "DISCARD ALL" | "DISCARD TEMP" | "DISCARD TEMPORARY") {
@@ -2848,6 +3101,7 @@ impl Session {
         };
         crate::datetime::set_ctx(crate::datetime::Ctx { txn_start: state.start, ..self.datetime_ctx() });
         self.show_modes(state.modes);
+        self.info.activity.change(|a| a.xact_start = state.start);
         if state.modes.read_only
             && let Some(what) = writes(stmt)
             && !(self.info.temp.used.load(std::sync::atomic::Ordering::Relaxed) && db.catalog(&state.txn, &self.info).is_ok_and(|c| only_temporary(&c, &self.info, stmt)))
@@ -3301,11 +3555,11 @@ impl Session {
                 let vals = args.iter().map(|a| eval(a, &vec![], &ctx, None)).collect::<PgResult<Vec<_>>>()?;
                 crate::functions::call_procedure(&call, &vals, &ctx)
             }
-            Statement::DeclareCursor { name, hold, scroll, insensitive, query } => {
+            Statement::DeclareCursor { name, hold, scroll, binary, insensitive, query } => {
                 if let Some(l) = query.locking.first() {
                     let bad = if *hold {
                         Some((code::FEATURE_NOT_SUPPORTED, "WITH HOLD ...", "is not supported", "Holdable"))
-                    } else if *scroll {
+                    } else if *scroll == Some(true) {
                         Some((code::FEATURE_NOT_SUPPORTED, "SCROLL CURSOR ...", "is not supported", "Scrollable"))
                     } else if *insensitive {
                         Some(("42P11", "INSENSITIVE CURSOR ...", "is not valid", "Insensitive"))
@@ -3336,8 +3590,9 @@ impl Session {
                 let q = optimizer::optimize_query(q, &cat, &ps);
                 let src = TxnRows { storage, txn, catalog: &cat };
                 let ctx = ExecCtx::new(&cat, &src, params, &info);
+                let scrolls = scroll.unwrap_or_else(|| query.locking.is_empty() && runs_backward(&q.plan));
                 let rows = crate::exec::stored(&q.plan, &ctx, None)?;
-                self.open_cursors().insert(name.clone(), Cursor { columns: q.columns, rows, pos: 0, hold: *hold, in_txn: !self.autocommit_stmt });
+                self.open_cursors().insert(name.clone(), Cursor { columns: q.columns, rows, pos: 0, hold: *hold, in_txn: !self.autocommit_stmt, binary: *binary, scroll: scrolls, forward: *scroll == Some(false), text: info.query.clone(), created: crate::datetime::ctx().stmt_start });
                 Ok(ExecResult::command("DECLARE CURSOR"))
             }
             Statement::Fetch { name, dir, move_only } => {
@@ -3451,10 +3706,10 @@ impl Session {
                 }
                 let names: Vec<String> = match name {
                     Some(n) => vec![n.to_lowercase()],
-                    None => default_settings().keys().filter(|k| !TXN_SETTINGS.contains(&k.as_str())).cloned().chain(["timezone".to_string()]).chain(self.settings.keys().filter(|k| k.contains('.')).cloned()).collect(),
+                    None => self.settings.keys().filter(|k| !TXN_SETTINGS.contains(&k.as_str()) && !crate::roles::is_identity(k) && crate::guc::find(k).is_none_or(|g| !g.is("NO_RESET_ALL") && crate::guc::check_context(k).is_ok())).cloned().collect(),
                 };
                 for n in names {
-                    if !self.settings.contains_key(&n) && !n.contains('.') {
+                    if !self.settings.contains_key(&n) && !crate::guc_names::known(&n) {
                         return pg_err!(code::UNDEFINED_OBJECT, "unrecognized configuration parameter \"{n}\"");
                     }
                     let v = self.default_setting(&n);
@@ -3505,19 +3760,22 @@ impl Session {
             }
             Statement::Show { name } => {
                 let key = name.to_lowercase();
-                let Some(v) = self.settings.get(&key) else {
+                if key == "all" {
+                    let columns = ["name", "setting", "description"].map(|n| OutputColumn { name: n.into(), ty: DataType::Text, table_oid: None, attnum: None });
+                    return Ok(ExecResult { columns: Some(columns.to_vec()), rows: crate::guc::show_all(&cat.sec, &info), ..ExecResult::command("SHOW") });
+                }
+                let guc = crate::guc::find(&key);
+                if let Some(g) = guc {
+                    crate::guc::examine(g, &cat.sec, info.me.role)?;
+                }
+                let Some(v) = self.settings.get(&key).cloned().or_else(|| crate::guc::default(&key)) else {
                     return pg_err!(code::UNDEFINED_OBJECT, "unrecognized configuration parameter \"{name}\"");
                 };
                 // SHOW labels the column with the parameter's canonical name
-                let label = match key.as_str() {
-                    "timezone" => "TimeZone",
-                    "datestyle" => "DateStyle",
-                    "intervalstyle" => "IntervalStyle",
-                    other => other,
-                };
+                let label = guc.map_or(key.as_str(), |g| g.name);
                 Ok(ExecResult {
                     columns: Some(vec![OutputColumn { name: label.to_string(), ty: DataType::Text, table_oid: None, attnum: None }]),
-                    rows: vec![vec![Datum::Text(v.clone())]],
+                    rows: vec![vec![Datum::Text(v)]],
                     tag: "SHOW".into(),
                     notices: vec![],
                     txn_event: None,
@@ -4326,12 +4584,22 @@ fn vacuum_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
             return Err(cat.missing(name));
         }
     }
+    let stats = info.seq.as_ref().map(|s| &s.db.stats);
     for (t, cols) in todo {
+        let start = std::time::Instant::now();
         if vacuum {
-            crate::statistics::counted(storage, txn, t, &storage.scan(txn, t.oid)?, true)?;
+            let rows = storage.scan(txn, t.oid)?;
+            crate::statistics::counted(storage, txn, t, &rows, true)?;
+            if let Some(s) = stats {
+                s.ran(t.oid, false, start.elapsed(), Some(rows.len() as i64));
+            }
         }
+        let start = std::time::Instant::now();
         if analyze {
             crate::statistics::analyze(storage, txn, cat, info, t, cols)?;
+            if let Some(s) = stats {
+                s.ran(t.oid, true, start.elapsed(), None);
+            }
         }
     }
     Ok(r)
@@ -5622,6 +5890,7 @@ pub(crate) fn write_insert(storage: &Storage, txn: &Txn, by: By, t: &Table, new_
     for row in new_rows {
         let key = tree_key(storage, t, row);
         insert_row(storage, txn, t, &key, row)?;
+        crate::stats::count(t.oid, |c| c.inserted += 1);
         add_index_entries(storage, txn, by, t, &key, row)?;
     }
     Ok(())
@@ -5652,6 +5921,7 @@ pub(crate) fn write_actions(storage: &Storage, txn: &Txn, by: By, t: &Table, c: 
                 check_secondary_unique(storage, txn, t, &BTreeSet::new(), std::slice::from_ref(&row))?;
                 let key = tree_key(storage, t, &row);
                 insert_row(storage, txn, t, &key, &row).map_err(|e| c.late(e, t.unique.iter().find(|u| u.primary).map_or("", |u| &u.name)))?;
+                crate::stats::count(t.oid, |c| c.inserted += 1);
                 for i in &t.indexes {
                     if let Some(vals) = indexing::values(storage, txn, by, t, i, &row)? {
                         add_entry(storage, txn, t, i, &key, vals, &row).map_err(|e| c.late(e, &i.name))?;
@@ -5897,7 +6167,7 @@ fn matching_rows(
     let t = target.table;
     let all = || match &target.rows {
         Some(r) => Ok(r.clone()),
-        None => storage.scan(txn, t.oid),
+        None => storage.scan(txn, t.oid).inspect(|r| crate::stats::scanned(t.oid, r.len())),
     };
     let Some(q) = target_qual(b, rel, target, alias, w)? else { return all() };
     let q = optimizer::scan_qual(q, cat, ps);
@@ -5912,7 +6182,9 @@ fn matching_rows(
             let mut out = Vec::new();
             for r in &ch.ranges {
                 if let Some(kr) = crate::exec::eval_range(r, &ctx, None)? {
-                    for (k, row) in rows_by_index(storage, txn, t, &ch.index, &kr)? {
+                    let found = rows_by_index(storage, txn, t, &ch.index, &kr)?;
+                    crate::stats::by_index(index_oid(t, &ch.index), found.len());
+                    for (k, row) in found {
                         if seen.insert(KeyVec(k.clone())) {
                             out.push((k, row));
                         }
@@ -6140,6 +6412,7 @@ pub(crate) fn write_update(storage: &Storage, txn: &Txn, by: By, t: &Table, chan
         insert_row(storage, txn, t, &key, &row)?;
         add_index_entries(storage, txn, by, t, &key, &row)?;
     }
+    crate::stats::count(t.oid, |c| c.updated += done.len() as i64);
     Ok(done)
 }
 
@@ -6280,6 +6553,7 @@ fn copy_from(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, st
                 check_secondary_unique(storage, txn, t, &BTreeSet::new(), std::slice::from_ref(&row))?;
                 let key = tree_key(storage, t, &row);
                 insert_row(storage, txn, t, &key, &row)?;
+                crate::stats::count(t.oid, |c| c.inserted += 1);
                 add_index_entries(storage, txn, (cat, info), t, &key, &row)
             })();
             match r {
@@ -6344,6 +6618,7 @@ fn copy_from(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, st
             check_secondary_unique(storage, txn, t, &BTreeSet::new(), std::slice::from_ref(&row))?;
             let key = tree_key(storage, t, &row);
             insert_row(storage, txn, t, &key, &row)?;
+            crate::stats::count(t.oid, |c| c.inserted += 1);
             add_index_entries(storage, txn, (cat, info), t, &key, &row)?;
             Ok(Some(row))
         })();
@@ -6400,6 +6675,7 @@ pub(crate) fn write_removal(storage: &Storage, txn: &Txn, by: By, t: &Table, tar
             deleted.push(row);
         }
     }
+    crate::stats::count(t.oid, |c| c.deleted += deleted.len() as i64);
     Ok(deleted)
 }
 

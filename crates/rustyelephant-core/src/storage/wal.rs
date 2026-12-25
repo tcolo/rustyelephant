@@ -126,6 +126,14 @@ impl OpLog {
     }
 }
 
+/// Records and bytes written since the server started (pg_stat_wal)
+pub static WRITTEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn note(bytes: usize) {
+    WRITTEN[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    WRITTEN[1].fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn encode(rec: &WalRecord) -> Vec<u8> {
     let mut p = Vec::new();
     match rec {
@@ -247,6 +255,7 @@ impl WalWriter {
     /// Buffer a record (written out with the next flush).
     pub fn append(&mut self, rec: &WalRecord) {
         let b = encode(rec);
+        note(b.len());
         self.size += b.len() as u64;
         self.pending.extend_from_slice(&b);
     }
@@ -280,6 +289,7 @@ impl WalWriter {
             let _ = self.file.seek(SeekFrom::Start(self.size));
             return Err(io_err(e));
         }
+        note(len + 8);
         self.size += len as u64 + 8;
         Ok(())
     }

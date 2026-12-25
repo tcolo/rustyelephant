@@ -7,6 +7,7 @@ use std::path::Path;
 use pgwire::error::{ErrorInfo, PgWireError};
 use pgwire::messages::startup::{Authentication, PasswordMessageFamily};
 use rustyelephant_core::roles::Login;
+use rustyelephant_core::types::{ArrayVal, DataType, Datum};
 use rustyelephant_core::scram::Exchange;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -210,6 +211,51 @@ impl Rules {
         };
         list.iter().find(|e| !e.local && !e.encrypted && from(&e.address) && e.databases.iter().any(db) && e.users.iter().any(who)).map(|e| e.method)
     }
+}
+
+/// The lines of the file, for pg_hba_file_rules
+pub fn listing(dir: Option<&Path>) -> Vec<Vec<Datum>> {
+    let Some(path) = dir.map(|d| d.canonicalize().unwrap_or_else(|_| d.to_path_buf()).join("pg_hba.conf")) else { return vec![] };
+    let Ok(text) = std::fs::read_to_string(&path) else { return vec![] };
+    let t = |s: &str| Datum::Text(s.to_string());
+    let list = |v: &[(String, bool)]| ArrayVal::new(v.iter().map(|x| t(&x.0)).collect(), &DataType::Text);
+    let (mut out, mut n) = (vec![], 0);
+    for (i, l) in text.lines().enumerate() {
+        let mut r = vec![Datum::Null; 11];
+        (r[1], r[2]) = (t(&path.display().to_string()), Datum::Int4(i as i32 + 1));
+        match entry(l) {
+            Ok(None) => continue,
+            Err(e) => r[10] = t(&e),
+            Ok(Some(e)) => {
+                n += 1;
+                r[0] = Datum::Int4(n);
+                r[3] = t(&fields(l).ok().and_then(|f| f.first()?.first().map(|w| w.0.clone())).unwrap_or_default());
+                (r[4], r[5]) = (list(&e.databases), list(&e.users));
+                match &e.address {
+                    _ if e.local => {}
+                    Address::All => r[6] = t("all"),
+                    Address::SameHost => r[6] = t("samehost"),
+                    Address::Net(ip, bits) => {
+                        r[6] = t(&ip.to_string());
+                        let mask = |of: u32| if *bits == 0 { 0 } else { u128::MAX << (of - *bits as u32) };
+                        r[7] = t(&match ip {
+                            IpAddr::V4(_) => std::net::Ipv4Addr::from(mask(32) as u32).to_string(),
+                            IpAddr::V6(_) => std::net::Ipv6Addr::from(mask(128)).to_string(),
+                        });
+                    }
+                }
+                r[8] = t(match e.method {
+                    Method::Trust => "trust",
+                    Method::Reject => "reject",
+                    Method::Scram => "scram-sha-256",
+                    Method::Md5 => "md5",
+                    Method::Password => "password",
+                });
+            }
+        }
+        out.push(r);
+    }
+    out
 }
 
 /// Where an exchange with the client is

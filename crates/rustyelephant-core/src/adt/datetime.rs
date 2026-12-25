@@ -654,6 +654,25 @@ pub enum ZoneAbbrev {
     Dynamic(Tz),
 }
 
+/// The abbreviations of the table (lower case), with their offsets now
+pub fn zone_abbrevs(now: i64) -> Vec<(&'static str, i32, bool)> {
+    tznames::DEFAULT
+        .iter()
+        .filter_map(|(name, a)| match a {
+            Abbrev::Off(o, dst) => Some((*name, *o, *dst)),
+            Abbrev::Zone(z) => {
+                let tz = tzset(z)?;
+                let (o, _, dst) = tz.now(now);
+                let unix = now.div_euclid(USECS_PER_SEC) + 10957 * 86400;
+                match tz.interpret_abbrev(name, unix) {
+                    Some(off) => Some((*name, off, off != o || dst)),
+                    None => Some((*name, o, dst)),
+                }
+            }
+        })
+        .collect()
+}
+
 /// DecodeTimezoneAbbrev(): the session's zone first, then the table
 pub fn decode_timezone_abbrev(token: &str) -> Dt<Option<ZoneAbbrev>> {
     let tz = session_tz();

@@ -144,6 +144,7 @@ impl TempFile {
 impl Drop for TempFile {
     fn drop(&mut self) {
         self.used.fetch_sub(self.written, Atomic::Relaxed);
+        crate::stats::temp_file(self.written);
         #[cfg(not(unix))]
         let _ = std::fs::remove_file(&self.path);
     }

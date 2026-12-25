@@ -328,19 +328,22 @@ pub struct RelDef {
     pub oid: u32,
     /// pg_class.relkind: 'r' table, 'v' view
     pub kind: char,
-    spec: &'static str,
+    pub(crate) spec: &'static str,
+    /// a view that is run from its definition: PostgreSQL's
+    pub sql: &'static str,
 }
 
 macro_rules! rel {
     ($schema:expr, $name:expr, $oid:expr, $kind:expr, $spec:expr) => {
-        RelDef { schema: $schema, name: $name, oid: $oid, kind: $kind, spec: $spec }
+        RelDef { schema: $schema, name: $name, oid: $oid, kind: $kind, spec: $spec, sql: "" }
     };
 }
 
 const PC: &str = "pg_catalog";
 const IS: &str = "information_schema";
 
-static RELS: &[RelDef] = &[
+/// The relations whose rows are made here; pgcat/sysviews.rs has the others
+static OWN: &[RelDef] = &[
     rel!(PC, "pg_namespace", 2615, 'r', "oid oid, nspname name, nspowner oid, nspacl aclitem[]"),
     rel!(PC, "pg_class", 1259, 'r', "oid oid, relname name, relnamespace oid, reltype oid, reloftype oid, relowner oid, relam oid, relfilenode oid, reltablespace oid, relpages integer, reltuples real, relallvisible integer, relallfrozen integer, reltoastrelid oid, relhasindex boolean, relisshared boolean, relpersistence \"char\", relkind \"char\", relnatts smallint, relchecks smallint, relhasrules boolean, relhastriggers boolean, relhassubclass boolean, relrowsecurity boolean, relforcerowsecurity boolean, relispopulated boolean, relreplident \"char\", relispartition boolean, relrewrite oid, relfrozenxid oid, relminmxid oid, relacl aclitem[], reloptions text[], relpartbound pg_node_tree"),
     rel!(PC, "pg_attribute", 1249, 'r', "attrelid oid, attname name, atttypid oid, attlen smallint, attnum smallint, atttypmod integer, attndims smallint, attbyval boolean, attalign \"char\", attstorage \"char\", attcompression \"char\", attnotnull boolean, atthasdef boolean, atthasmissing boolean, attidentity \"char\", attgenerated \"char\", attisdropped boolean, attislocal boolean, attinhcount smallint, attcollation oid, attstattarget smallint, attacl aclitem[], attoptions text[], attfdwoptions text[], attmissingval text[]"),
@@ -410,44 +413,49 @@ static RELS: &[RelDef] = &[
     rel!(PC, "pg_policies", 12018, 'v', "schemaname name, tablename name, policyname name, permissive text, roles name[], cmd text, qual text, with_check text"),
     rel!(PC, "pg_tables", 12033, 'v', "schemaname name, tablename name, tableowner name, tablespace name, hasindexes boolean, hasrules boolean, hastriggers boolean, rowsecurity boolean"),
     rel!(PC, "pg_indexes", 12043, 'v', "schemaname name, tablename name, indexname name, tablespace name, indexdef text"),
-    rel!(PC, "pg_locks", 12073, 'v', "locktype text, database oid, relation oid, page integer, tuple smallint, virtualxid text, transactionid oid, classid oid, objid oid, objsubid smallint, virtualtransaction text, pid integer, mode text, granted boolean, fastpath boolean, waitstart timestamp with time zone"),
+    rel!(PC, "pg_locks", 12078, 'v', "locktype text, database oid, relation oid, page integer, tuple smallint, virtualxid text, transactionid oid, classid oid, objid oid, objsubid smallint, virtualtransaction text, pid integer, mode text, granted boolean, fastpath boolean, waitstart timestamp with time zone"),
     rel!(PC, "pg_views", 12028, 'v', "schemaname name, viewname name, viewowner name, definition text"),
     rel!(PC, "pg_matviews", 12038, 'v', "schemaname name, matviewname name, matviewowner name, tablespace name, hasindexes boolean, ispopulated boolean, definition text"),
     rel!(PC, "pg_sequences", 12048, 'v', "schemaname name, sequencename name, sequenceowner name, data_type regtype, start_value bigint, min_value bigint, max_value bigint, increment_by bigint, cycle boolean, cache_size bigint, last_value bigint"),
-    rel!(PC, "pg_settings", 12110, 'v', "name text, setting text, unit text, category text, short_desc text, extra_desc text, context text, vartype text, source text, min_val text, max_val text, enumvals text[], boot_val text, reset_val text, sourcefile text, sourceline integer, pending_restart boolean"),
-    rel!(IS, "applicable_roles", 13343, 'v', "grantee name, role_name name, is_grantable text"),
-    rel!(IS, "administrable_role_authorizations", 13348, 'v', "grantee name, role_name name, is_grantable text"),
+    rel!(IS, "applicable_roles", 13343, 'v', "grantee name, role_name name, is_grantable varchar"),
+    rel!(IS, "administrable_role_authorizations", 13348, 'v', "grantee name, role_name name, is_grantable varchar"),
     rel!(IS, "column_column_usage", 13382, 'v', "table_catalog name, table_schema name, table_name name, column_name name, dependent_column name"),
     rel!(IS, "enabled_roles", 13432, 'v', "role_name name"),
-    rel!(IS, "column_privileges", 13392, 'v', "grantor name, grantee name, table_catalog name, table_schema name, table_name name, column_name name, privilege_type text, is_grantable text"),
-    rel!(IS, "role_column_grants", 13451, 'v', "grantor name, grantee name, table_catalog name, table_schema name, table_name name, column_name name, privilege_type text, is_grantable text"),
-    rel!(IS, "routine_privileges", 13460, 'v', "grantor name, grantee name, specific_catalog name, specific_schema name, specific_name name, routine_catalog name, routine_schema name, routine_name name, privilege_type text, is_grantable text"),
-    rel!(IS, "role_routine_grants", 13465, 'v', "grantor name, grantee name, specific_catalog name, specific_schema name, specific_name name, routine_catalog name, routine_schema name, routine_name name, privilege_type text, is_grantable text"),
-    rel!(IS, "table_privileges", 13524, 'v', "grantor name, grantee name, table_catalog name, table_schema name, table_name name, privilege_type text, is_grantable text, with_hierarchy text"),
-    rel!(IS, "role_table_grants", 13529, 'v', "grantor name, grantee name, table_catalog name, table_schema name, table_name name, privilege_type text, is_grantable text, with_hierarchy text"),
-    rel!(IS, "udt_privileges", 13553, 'v', "grantor name, grantee name, udt_catalog name, udt_schema name, udt_name name, privilege_type text, is_grantable text"),
-    rel!(IS, "role_udt_grants", 13558, 'v', "grantor name, grantee name, udt_catalog name, udt_schema name, udt_name name, privilege_type text, is_grantable text"),
-    rel!(IS, "usage_privileges", 13562, 'v', "grantor name, grantee name, object_catalog name, object_schema name, object_name name, object_type text, privilege_type text, is_grantable text"),
-    rel!(IS, "role_usage_grants", 13567, 'v', "grantor name, grantee name, object_catalog name, object_schema name, object_name name, object_type text, privilege_type text, is_grantable text"),
-    rel!(IS, "schemata", 13489, 'v', "catalog_name name, schema_name name, schema_owner name, default_character_set_catalog name, default_character_set_schema name, default_character_set_name name, sql_path text"),
-    rel!(IS, "tables", 13533, 'v', "table_catalog name, table_schema name, table_name name, table_type text, self_referencing_column_name name, reference_generation text, user_defined_type_catalog name, user_defined_type_schema name, user_defined_type_name name, is_insertable_into text, is_typed text, commit_action text"),
-    rel!(IS, "columns", 13402, 'v', "table_catalog name, table_schema name, table_name name, column_name name, ordinal_position int4, column_default text, is_nullable text, data_type text, character_maximum_length int4, character_octet_length int4, numeric_precision int4, numeric_precision_radix int4, numeric_scale int4, datetime_precision int4, interval_type text, interval_precision int4, character_set_catalog name, character_set_schema name, character_set_name name, collation_catalog name, collation_schema name, collation_name name, domain_catalog name, domain_schema name, domain_name name, udt_catalog name, udt_schema name, udt_name name, scope_catalog name, scope_schema name, scope_name name, maximum_cardinality int4, dtd_identifier name, is_self_referencing text, is_identity text, identity_generation text, identity_start text, identity_increment text, identity_maximum text, identity_minimum text, identity_cycle text, is_generated text, generation_expression text, is_updatable text"),
-    rel!(IS, "table_constraints", 13519, 'v', "constraint_catalog name, constraint_schema name, constraint_name name, table_catalog name, table_schema name, table_name name, constraint_type text, is_deferrable text, initially_deferred text, enforced text, nulls_distinct text"),
-    rel!(IS, "check_constraints", 13367, 'v', "constraint_catalog name, constraint_schema name, constraint_name name, check_clause text"),
+    rel!(IS, "column_privileges", 13392, 'v', "grantor name, grantee name, table_catalog name, table_schema name, table_name name, column_name name, privilege_type varchar, is_grantable varchar"),
+    rel!(IS, "role_column_grants", 13451, 'v', "grantor name, grantee name, table_catalog name, table_schema name, table_name name, column_name name, privilege_type varchar, is_grantable varchar"),
+    rel!(IS, "routine_privileges", 13460, 'v', "grantor name, grantee name, specific_catalog name, specific_schema name, specific_name name, routine_catalog name, routine_schema name, routine_name name, privilege_type varchar, is_grantable varchar"),
+    rel!(IS, "role_routine_grants", 13465, 'v', "grantor name, grantee name, specific_catalog name, specific_schema name, specific_name name, routine_catalog name, routine_schema name, routine_name name, privilege_type varchar, is_grantable varchar"),
+    rel!(IS, "table_privileges", 13524, 'v', "grantor name, grantee name, table_catalog name, table_schema name, table_name name, privilege_type varchar, is_grantable varchar, with_hierarchy varchar"),
+    rel!(IS, "role_table_grants", 13529, 'v', "grantor name, grantee name, table_catalog name, table_schema name, table_name name, privilege_type varchar, is_grantable varchar, with_hierarchy varchar"),
+    rel!(IS, "udt_privileges", 13553, 'v', "grantor name, grantee name, udt_catalog name, udt_schema name, udt_name name, privilege_type varchar, is_grantable varchar"),
+    rel!(IS, "role_udt_grants", 13558, 'v', "grantor name, grantee name, udt_catalog name, udt_schema name, udt_name name, privilege_type varchar, is_grantable varchar"),
+    rel!(IS, "usage_privileges", 13562, 'v', "grantor name, grantee name, object_catalog name, object_schema name, object_name name, object_type varchar, privilege_type varchar, is_grantable varchar"),
+    rel!(IS, "role_usage_grants", 13567, 'v', "grantor name, grantee name, object_catalog name, object_schema name, object_name name, object_type varchar, privilege_type varchar, is_grantable varchar"),
+    rel!(IS, "schemata", 13489, 'v', "catalog_name name, schema_name name, schema_owner name, default_character_set_catalog name, default_character_set_schema name, default_character_set_name name, sql_path varchar"),
+    rel!(IS, "tables", 13533, 'v', "table_catalog name, table_schema name, table_name name, table_type varchar, self_referencing_column_name name, reference_generation varchar, user_defined_type_catalog name, user_defined_type_schema name, user_defined_type_name name, is_insertable_into varchar, is_typed varchar, commit_action varchar"),
+    rel!(IS, "columns", 13402, 'v', "table_catalog name, table_schema name, table_name name, column_name name, ordinal_position int4, column_default varchar, is_nullable varchar, data_type varchar, character_maximum_length int4, character_octet_length int4, numeric_precision int4, numeric_precision_radix int4, numeric_scale int4, datetime_precision int4, interval_type varchar, interval_precision int4, character_set_catalog name, character_set_schema name, character_set_name name, collation_catalog name, collation_schema name, collation_name name, domain_catalog name, domain_schema name, domain_name name, udt_catalog name, udt_schema name, udt_name name, scope_catalog name, scope_schema name, scope_name name, maximum_cardinality int4, dtd_identifier name, is_self_referencing varchar, is_identity varchar, identity_generation varchar, identity_start varchar, identity_increment varchar, identity_maximum varchar, identity_minimum varchar, identity_cycle varchar, is_generated varchar, generation_expression varchar, is_updatable varchar"),
+    rel!(IS, "table_constraints", 13519, 'v', "constraint_catalog name, constraint_schema name, constraint_name name, table_catalog name, table_schema name, table_name name, constraint_type varchar, is_deferrable varchar, initially_deferred varchar, enforced varchar, nulls_distinct varchar"),
+    rel!(IS, "check_constraints", 13367, 'v', "constraint_catalog name, constraint_schema name, constraint_name name, check_clause varchar"),
     rel!(IS, "constraint_column_usage", 13407, 'v', "table_catalog name, table_schema name, table_name name, column_name name, constraint_catalog name, constraint_schema name, constraint_name name"),
-    rel!(IS, "referential_constraints", 13446, 'v', "constraint_catalog name, constraint_schema name, constraint_name name, unique_constraint_catalog name, unique_constraint_schema name, unique_constraint_name name, match_option text, update_rule text, delete_rule text"),
+    rel!(IS, "referential_constraints", 13446, 'v', "constraint_catalog name, constraint_schema name, constraint_name name, unique_constraint_catalog name, unique_constraint_schema name, unique_constraint_name name, match_option varchar, update_rule varchar, delete_rule varchar"),
     rel!(IS, "key_column_usage", 13436, 'v', "constraint_catalog name, constraint_schema name, constraint_name name, table_catalog name, table_schema name, table_name name, column_name name, ordinal_position int4, position_in_unique_constraint int4"),
-    rel!(IS, "views", 13591, 'v', "table_catalog name, table_schema name, table_name name, view_definition text, check_option text, is_updatable text, is_insertable_into text, is_trigger_updatable text, is_trigger_deletable text, is_trigger_insertable_into text"),
-    rel!(IS, "triggers", 13548, 'v', "trigger_catalog name, trigger_schema name, trigger_name name, event_manipulation text, event_object_catalog name, event_object_schema name, event_object_table name, action_order int4, action_condition text, action_statement text, action_orientation text, action_timing text, action_reference_old_table name, action_reference_new_table name, action_reference_old_row name, action_reference_new_row name, created timestamptz"),
+    rel!(IS, "views", 13591, 'v', "table_catalog name, table_schema name, table_name name, view_definition varchar, check_option varchar, is_updatable varchar, is_insertable_into varchar, is_trigger_updatable varchar, is_trigger_deletable varchar, is_trigger_insertable_into varchar"),
+    rel!(IS, "triggers", 13548, 'v', "trigger_catalog name, trigger_schema name, trigger_name name, event_manipulation varchar, event_object_catalog name, event_object_schema name, event_object_table name, action_order int4, action_condition varchar, action_statement varchar, action_orientation varchar, action_timing varchar, action_reference_old_table name, action_reference_new_table name, action_reference_old_row name, action_reference_new_row name, created timestamptz"),
     rel!(IS, "triggered_update_columns", 13543, 'v', "trigger_catalog name, trigger_schema name, trigger_name name, event_object_catalog name, event_object_schema name, event_object_table name, event_object_column name"),
-    rel!(IS, "sequences", 13494, 'v', "sequence_catalog name, sequence_schema name, sequence_name name, data_type text, numeric_precision int4, numeric_precision_radix int4, numeric_scale int4, start_value text, minimum_value text, maximum_value text, increment text, cycle_option text"),
+    rel!(IS, "sequences", 13494, 'v', "sequence_catalog name, sequence_schema name, sequence_name name, data_type varchar, numeric_precision int4, numeric_precision_radix int4, numeric_scale int4, start_value varchar, minimum_value varchar, maximum_value varchar, increment varchar, cycle_option varchar"),
 ];
+
+fn rels() -> &'static [&'static RelDef] {
+    static ALL: OnceLock<Vec<&'static RelDef>> = OnceLock::new();
+    ALL.get_or_init(|| OWN.iter().chain(crate::pgcat::sysviews::VIEWS).collect())
+}
 
 /// Column list of a catalog relation, parsed once.
 pub fn columns(def: &RelDef) -> &'static [(String, DataType)] {
     static CACHE: OnceLock<HashMap<u32, Vec<(String, DataType)>>> = OnceLock::new();
     let m = CACHE.get_or_init(|| {
-        RELS.iter()
+        rels()
+            .iter()
             .map(|d| {
                 let cols = d
                     .spec
@@ -479,16 +487,23 @@ pub fn language_oid(name: &str) -> Option<u32> {
 }
 
 pub fn by_oid(oid: u32) -> Option<&'static RelDef> {
-    RELS.iter().find(|d| d.oid == oid)
+    static OIDS: OnceLock<HashMap<u32, &'static RelDef>> = OnceLock::new();
+    OIDS.get_or_init(|| rels().iter().map(|d| (d.oid, *d)).collect()).get(&oid).copied()
 }
 
 pub fn lookup(name: &str) -> Option<&'static RelDef> {
     let (schema, rel) = (names::explicit(name).unwrap_or(PC), names::bare(name));
-    RELS.iter().find(|d| d.schema == schema && d.name == rel)
+    static NAMES: OnceLock<HashMap<&'static str, Vec<&'static RelDef>>> = OnceLock::new();
+    let all = NAMES.get_or_init(|| {
+        let mut m: HashMap<&'static str, Vec<&'static RelDef>> = HashMap::new();
+        rels().iter().for_each(|d| m.entry(d.name).or_default().push(d));
+        m
+    });
+    all.get(rel)?.iter().find(|d| d.schema == schema).copied()
 }
 
-pub fn all_relations() -> &'static [RelDef] {
-    RELS
+pub fn all_relations() -> &'static [&'static RelDef] {
+    rels()
 }
 
 fn nsp_oid(schema: &str) -> u32 {
@@ -830,7 +845,7 @@ fn relation_names(cat: &Catalog) -> Vec<(u32, String, u32)> {
     for vw in cat.views.values() {
         v.push((vw.oid, names::bare(&vw.name).to_string(), ns_oid(cat, &vw.name)));
     }
-    for d in RELS {
+    for d in rels() {
         v.push((d.oid, d.name.to_string(), nsp_oid(d.schema)));
     }
     v
@@ -1264,8 +1279,14 @@ fn shipped(def: &RelDef) -> &'static [Row] {
         ("pg_am", include_str!("pgcat/rows/pg_am.tsv")),
         ("pg_proc", include_str!("pgcat/rows/pg_proc.tsv")),
         ("pg_description", include_str!("pgcat/rows/pg_description.tsv")),
+        // (the pseudo-types)
+        ("pg_type", include_str!("pgcat/rows/pg_type.tsv")),
+        ("sql_features", include_str!("pgcat/rows/sql_features.tsv")),
+        ("sql_implementation_info", include_str!("pgcat/rows/sql_implementation_info.tsv")),
+        ("sql_parts", include_str!("pgcat/rows/sql_parts.tsv")),
+        ("sql_sizing", include_str!("pgcat/rows/sql_sizing.tsv")),
     ];
-    static ROWS: [OnceLock<Vec<Row>>; 10] = [const { OnceLock::new() }; 10];
+    static ROWS: [OnceLock<Vec<Row>>; 15] = [const { OnceLock::new() }; 15];
     let Some(k) = FILES.iter().position(|f| f.0 == def.name) else { return &[] };
     ROWS[k].get_or_init(|| {
         let cols = columns(def);
@@ -1303,7 +1324,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         return r;
     }
     let cols = columns(def);
-    let mut out = if def.schema == PC { shipped(def).to_vec() } else { vec![] };
+    let mut out = if def.kind == 'r' { shipped(def).to_vec() } else { vec![] };
     let mut push = |vals: Vec<(&str, Datum)>| out.push(row(cols, vals));
     let user = cat.sec.role_name(ROLE_OID);
     let db = sess.database.clone();
@@ -1412,7 +1433,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("relreplident", t("n")),
                 ]);
             }
-            for d in RELS {
+            for d in rels() {
                 push(vec![
                     ("oid", o(d.oid)),
                     ("relname", t(d.name)),
@@ -1420,6 +1441,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("relowner", o(ROLE_OID)),
                     ("relpersistence", t("p")),
                     ("relkind", t(d.kind.to_string())),
+                    ("relhasrules", b(d.kind == 'v')),
                     ("relnatts", i2(columns(d).len() as i64)),
                     ("relispopulated", b(true)),
                     ("relreplident", t("n")),
@@ -1482,7 +1504,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     attr(v.oid, i + 1, n, ty, false, v.defaults.contains_key(n), None, Default::default());
                 }
             }
-            for d in RELS {
+            for d in rels() {
                 for (i, (n, ty)) in columns(d).iter().enumerate() {
                     attr(d.oid, i + 1, n, ty, d.kind == 'r', false, None, Default::default());
                 }
@@ -2489,14 +2511,14 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             for tb in cat.tables.values() {
                 push(vec![("schemaname", t(names::schema_of(&tb.name))), ("tablename", t(names::bare(&tb.name))), ("tableowner", t(&user)), ("tablespace", Datum::Null), ("hasindexes", b(!table_indexes(tb).is_empty())), ("hastriggers", b(has_triggers(cat, tb.oid, Some(tb)))), ("rowsecurity", b(crate::policy::flags(cat, tb.oid).0))]);
             }
-            for d in RELS.iter().filter(|d| d.kind == 'r') {
+            for d in rels().iter().filter(|d| d.kind == 'r') {
                 push(vec![("schemaname", t(d.schema)), ("tablename", t(d.name)), ("tableowner", t(&user)), ("tablespace", Datum::Null)]);
             }
         }
         (PC, "pg_locks") => {
             use crate::storage::LockTarget;
             // the lock of the query itself
-            if let Some(d) = RELS.iter().find(|d| d.schema == PC && d.name == "pg_locks") {
+            if let Some(d) = rels().iter().find(|d| d.schema == PC && d.name == "pg_locks") {
                 push(vec![("locktype", t("relation")), ("database", o(DATABASE_OID)), ("relation", o(d.oid)), ("pid", i4(sess.pid as i64)), ("mode", t("AccessShareLock")), ("granted", b(true)), ("fastpath", b(true))]);
             }
             let locks = sess.seq.as_ref().map(|s| s.db.storage.list_locks()).unwrap_or_default();
@@ -2513,6 +2535,9 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
         }
         (PC, "pg_views") => {
+            for d in rels().iter().filter(|d| d.kind == 'v') {
+                push(vec![("schemaname", t(d.schema)), ("viewname", t(d.name)), ("viewowner", t(&user)), ("definition", system_definition(cat, sess, d, false).map_or(Datum::Null, t))]);
+            }
             for v in cat.views.values() {
                 push(vec![("schemaname", t(names::schema_of(&v.name))), ("viewname", t(names::bare(&v.name))), ("viewowner", t(&user)), ("definition", t(crate::viewdef::viewdef(cat, sess, v, false)))]);
             }
@@ -2613,7 +2638,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("is_typed", yn(false)),
                 ]);
             }
-            for d in RELS {
+            for d in rels() {
                 push(vec![
                     ("table_catalog", t(&db)),
                     ("table_schema", t(d.schema)),
@@ -2671,7 +2696,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     push(r);
                 }
             }
-            for d in RELS {
+            for d in rels() {
                 for (i, (n, ty)) in columns(d).iter().enumerate() {
                     push(info_column(&db, d.schema, d.name, i + 1, n, ty, true, None));
                 }
@@ -3323,6 +3348,18 @@ pub enum CatFunc {
     QuoteLiteral,
     QuoteNullable,
     CurrentSetting,
+    /// pg_settings_get_flags(text)
+    SettingFlags,
+    /// nameconcatoid(name, oid)
+    NameConcatOid,
+    /// pg_encoding_max_length(integer)
+    EncodingMaxLength,
+    /// pg_stat_get_*(), by prosrc without that prefix
+    Statistic(&'static str),
+    /// pg_stat_reset(), pg_stat_reset_single_table_counters(oid) ...
+    ResetStatistics(&'static str),
+    /// pg_stat_have_stats(text, oid, bigint)
+    HaveStatistics,
     /// sequence.c
     NextVal,
     CurrVal,
@@ -3351,7 +3388,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
     let cat = ctx.catalog;
     let sess = ctx.session;
     // strict functions
-    let strict = !matches!(f, F::QuoteNullable | F::FormatType | F::ArrayCat | F::ArrayAppend | F::ArrayPrepend | F::ArrayToString | F::PgBackendPid | F::SetConfig | F::ArrayRemove | F::EnumRange(_));
+    let strict = !matches!(f, F::QuoteNullable | F::FormatType | F::ArrayCat | F::ArrayAppend | F::ArrayPrepend | F::ArrayToString | F::PgBackendPid | F::SetConfig | F::ArrayRemove | F::EnumRange(_) | F::ResetStatistics("shared"));
     if strict && args.iter().any(|a| a.is_null()) {
         return Ok(Datum::Null);
     }
@@ -3496,15 +3533,19 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             crate::functions::describe(cat, sess, what, oid_arg(0), n)?.map_or(Datum::Null, t)
         }
         F::GetViewDef { by_name } => {
+            let system;
             let v = if by_name {
                 let n = args[0].to_text().unwrap_or_default();
                 let n = names::find(cat, &names::enter(cat, sess), &names::from_text(&n)?);
+                system = lookup(&n);
                 match cat.views.get(&n) {
+                    _ if system.is_some() => None,
                     Some(v) => Some(v),
                     None if names::relation_there(cat, &n) => None,
                     None => return Err(cat.missing(&n)),
                 }
             } else {
+                system = by_oid(oid_arg(0));
                 cat.views.values().find(|v| v.oid == oid_arg(0))
             };
             // a wrap column argument means pretty printing
@@ -3515,8 +3556,13 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             };
             match v {
                 Some(v) => t(crate::viewdef::viewdef(cat, sess, v, pretty)),
-                None => Datum::Null,
+                None => system.and_then(|d| system_definition(cat, sess, d, pretty)).map_or(Datum::Null, t),
             }
+        }
+        F::GetRuleDef if system_rule(oid_arg(0)).is_some() => {
+            let def = system_rule(oid_arg(0)).expect("just seen");
+            let pretty = args.get(1).is_some_and(|d| *d == Datum::Bool(true));
+            system_definition(cat, sess, def, pretty).map_or(Datum::Null, |body| t(format!("CREATE RULE \"_RETURN\" AS\n    ON SELECT TO {} DO INSTEAD {body}", if pretty { def.name.to_string() } else { format!("{}.{}", def.schema, def.name) })))
         }
         F::GetRuleDef => {
             let pretty = args.get(1).is_some_and(|d| *d == Datum::Bool(true));
@@ -3815,8 +3861,41 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             b(true)
         }
         F::RelationSize => Datum::Null,
+        F::SettingFlags => crate::guc::flags(&args[0].to_text().unwrap_or_default()),
+        F::NameConcatOid => {
+            let (name, tail) = (args[0].to_text().unwrap_or_default(), format!("_{}", oid_arg(1)));
+            let mut end = name.len().min(63 - tail.len());
+            while !name.is_char_boundary(end) {
+                end -= 1;
+            }
+            t(format!("{}{tail}", &name[..end]))
+        }
+        // (UTF8, the only encoding here)
+        F::EncodingMaxLength => match args[0].as_i64() {
+            Some(6) => i4(4),
+            Some(0) => i4(1),
+            _ => Datum::Null,
+        },
+        F::Statistic(what) => crate::sysfuncs::statistic_value(what, &args, ctx)?,
+        F::HaveStatistics => b(crate::sysfuncs::have_statistics(ctx, &args)?),
+        F::ResetStatistics(what) => {
+            if let Some(s) = sess.seq.as_ref().map(|s| &s.db.stats) {
+                match what {
+                    "" => s.reset(),
+                    "table" => s.reset_relation(oid_arg(0)),
+                    "function" => s.reset_function(oid_arg(0)),
+                    "shared" => crate::sysfuncs::reset_shared(sess, args[0].to_text())?,
+                    "slru" => crate::sysfuncs::reset_shared(sess, Some("slru".into()))?,
+                    _ => {}
+                }
+            }
+            t("")
+        }
         F::CurrentSetting => {
             let name = args[0].to_text().unwrap_or_default();
+            if let Some(g) = crate::guc::find(&name) {
+                crate::guc::examine(g, &cat.sec, sess.me.role)?;
+            }
             match sess.setting(&name) {
                 Some(v) => t(v),
                 None if flag(1) => Datum::Null,
@@ -3882,6 +3961,9 @@ pub enum Srf {
     RangeMinusMulti,
     /// json_array_elements(), jsonb_each(), json_to_record(), ...
     Json(crate::adt::json::JsonSrf),
+    /// a function that says something about the server (sysfuncs.rs), by its
+    /// pg_proc oid
+    System(u32),
 }
 
 impl Srf {
@@ -3889,6 +3971,7 @@ impl Srf {
     pub fn name(self) -> String {
         match self {
             Srf::Json(j) => j.name(),
+            Srf::System(o) => crate::sysfuncs::proc(o).name.into(),
             Srf::GenerateSeries | Srf::GenerateSeriesTs => "generate_series".into(),
             // the variants are named after their functions
             other => {
@@ -3910,7 +3993,8 @@ impl Srf {
     /// Does each result row spread into columns?
     pub fn returns_record(self) -> bool {
         use crate::adt::json::JsonSrf as J;
-        matches!(self, Srf::PgGetSequenceData | Srf::PgOptionsToTable | Srf::PgPartitionTree | Srf::AclExplode | Srf::InputErrorInfo | Srf::Json(J::Each { .. } | J::Record { .. }))
+        matches!(self, Srf::System(o) if crate::sysfuncs::columns(o).is_some())
+            || matches!(self, Srf::PgGetSequenceData | Srf::PgOptionsToTable | Srf::PgPartitionTree | Srf::AclExplode | Srf::InputErrorInfo | Srf::Json(J::Each { .. } | J::Record { .. }))
     }
 }
 
@@ -3923,6 +4007,7 @@ pub fn srf_desc(f: Srf) -> crate::types::RowDesc {
 /// parameters); None for the one-column functions
 pub fn srf_columns(f: Srf) -> Option<Vec<(&'static str, DataType)>> {
     match f {
+        Srf::System(o) => crate::sysfuncs::columns(o).map(<[_]>::to_vec),
         Srf::PgGetSequenceData => Some(vec![("last_value", DataType::Int8), ("is_called", DataType::Bool)]),
         Srf::InputErrorInfo => Some(["message", "detail", "hint", "sql_error_code"].map(|n| (n, DataType::Text)).to_vec()),
         Srf::AclExplode => Some(vec![("grantor", DataType::Oid), ("grantee", DataType::Oid), ("privilege_type", DataType::Text), ("is_grantable", DataType::Bool)]),
@@ -3935,6 +4020,22 @@ pub fn srf_columns(f: Srf) -> Option<Vec<(&'static str, DataType)>> {
 /// An index of a table, by its oid
 fn index_by_oid(cat: &Catalog, oid: u32) -> Option<(&Table, crate::inherit::AnIndex)> {
     cat.tables.values().find_map(|t| Some((t, crate::inherit::indexes(t).into_iter().find(|i| i.oid == oid)?)))
+}
+
+pub fn is_index(cat: &Catalog, oid: u32) -> bool {
+    index_by_oid(cat, oid).is_some()
+}
+
+/// pg_get_viewdef() of a view of the system's
+fn system_definition(cat: &Catalog, sess: &SessionInfo, def: &'static RelDef, pretty: bool) -> Option<String> {
+    let v = crate::analyze::system_view(cat, def).ok()??;
+    let _path = names::keep();
+    names::enter_system(def.schema);
+    Some(crate::viewdef::viewdef(cat, sess, &v, pretty))
+}
+
+fn system_rule(oid: u32) -> Option<&'static RelDef> {
+    rels().iter().copied().find(|d| d.kind == 'v' && rule_oid(d.oid) == oid)
 }
 
 fn is_partitioned(cat: &Catalog, oid: u32) -> bool {
@@ -4067,6 +4168,11 @@ pub fn srf_rows(f: Srf, args: &[Datum], ty: &DataType, ctx: &ExecCtx) -> PgResul
     if let Srf::Json(j) = f {
         return crate::adt::json::srf_rows(j, args, ctx);
     }
+    if let Srf::System(o) = f {
+        let rows = crate::sysfuncs::rows(o, args, ctx)?;
+        let record = crate::sysfuncs::columns(o).is_some();
+        return Ok(rows.into_iter().map(|mut r| if record { crate::sysfuncs::record(o, r) } else { r.pop().unwrap_or(Datum::Null) }).collect());
+    }
     if f == Srf::TextToTable {
         return Ok(crate::adt::varlena::text_to_array(args).unwrap_or_default());
     }
@@ -4075,7 +4181,7 @@ pub fn srf_rows(f: Srf, args: &[Datum], ty: &DataType, ctx: &ExecCtx) -> PgResul
     }
     let mut out = Vec::new();
     match f {
-        Srf::PgGetSequenceData | Srf::Json(_) | Srf::User => unreachable!("evaluated by the executor"),
+        Srf::PgGetSequenceData | Srf::Json(_) | Srf::User | Srf::System(_) => unreachable!("evaluated by the executor"),
         Srf::InputErrorInfo => {
             let e = input_error(ctx.catalog, ctx.session, args)?.err();
             let text = |s: Option<String>| s.map_or(Datum::Null, Datum::Text);

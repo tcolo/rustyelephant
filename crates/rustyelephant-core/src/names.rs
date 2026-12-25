@@ -324,6 +324,21 @@ pub fn keep() -> Kept {
     Kept(CURRENT.with_borrow(|c| c.clone()))
 }
 
+/// Names are looked up in pg_catalog, and in the schema if it is another
+/// one, as in the definitions of the system views
+pub fn enter_system(schema: &str) {
+    let mut schemas = vec![];
+    if schema != "pg_catalog" {
+        schemas.push(schema.to_string());
+    }
+    CURRENT.with_borrow_mut(|c| {
+        if let Some(c) = c {
+            let path = Path { schemas, system: 0, explicit_system: false, temp: c.path.temp.clone(), temp_there: false, temp_listed: false };
+            *c = Rc::new(Current { setting: String::new(), user: String::new(), role: c.role, sec: c.sec.clone(), schemas: c.schemas.clone(), twins: Default::default(), path: Arc::new(path) });
+        }
+    });
+}
+
 impl Drop for Kept {
     fn drop(&mut self) {
         CURRENT.set(self.0.take());

@@ -729,6 +729,19 @@ static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
     ("pg_terminate_backend", C::SignalBackend { terminate: true }, Declared),
     ("pg_advisory_unlock_all", C::AdvisoryUnlockAll, Declared),
     ("pg_isolation_test_session_is_blocked", C::IsolationTestSessionIsBlocked, Declared),
+    ("pg_settings_get_flags", C::SettingFlags, Declared),
+    ("nameconcatoid", C::NameConcatOid, Declared),
+    ("pg_encoding_max_length_sql", C::EncodingMaxLength, Declared),
+    ("pg_indexam_progress_phasename", C::AlwaysNull, Declared),
+    ("pg_get_statisticsobjdef_expressions", C::AlwaysNull, Declared),
+    ("pg_stat_reset_shared", C::ResetStatistics("shared"), Declared),
+    ("pg_stat_reset_slru", C::ResetStatistics("slru"), Declared),
+    ("pg_stat_have_stats", C::HaveStatistics, Declared),
+    ("pg_stat_reset", C::ResetStatistics(""), Declared),
+    ("pg_stat_reset_single_table_counters", C::ResetStatistics("table"), Declared),
+    ("pg_stat_reset_single_function_counters", C::ResetStatistics("function"), Declared),
+    ("pg_stat_clear_snapshot", C::ResetStatistics("none"), Declared),
+    ("pg_stat_force_next_flush", C::ResetStatistics("none"), Declared),
     ("show_config_by_name", C::CurrentSetting, Declared),
     ("show_config_by_name_missing_ok", C::CurrentSetting, Declared),
     ("quote_ident", C::QuoteIdent, Declared),
@@ -737,6 +750,16 @@ static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
     ("pg_size_pretty", C::SizePretty, Declared),
     ("pg_size_pretty_numeric", C::SizePretty, Declared),
 ];
+
+/// Is the function volatile (provolatile)?
+pub fn cat_volatile(f: C) -> bool {
+    static SOME: std::sync::OnceLock<Vec<C>> = std::sync::OnceLock::new();
+    SOME.get_or_init(|| {
+        let of = |src: &str| crate::pgcat::data::PROCS.iter().any(|p| p.src == src && p.volatile == 'v');
+        CAT_TABLE.iter().filter(|x| of(x.0)).map(|x| x.1).collect()
+    })
+    .contains(&f)
+}
 
 /// The implementation of a built-in, by its prosrc.
 pub fn lookup(prosrc: &str) -> Option<Builtin> {
@@ -756,6 +779,13 @@ pub fn lookup(prosrc: &str) -> Option<Builtin> {
     }
     if let Some((u, r)) = crate::aclcat::has_role_args(prosrc) {
         return Some(Builtin { func: Impl::Cat(C::HasRole(u, r)), args: ArgMode::Declared });
+    }
+    // (there are no such objects)
+    if matches!(prosrc, "has_foreign_data_wrapper_privilege_id" | "has_server_privilege_id" | "has_foreign_data_wrapper_privilege_id_id" | "has_server_privilege_id_id" | "has_foreign_data_wrapper_privilege_name_id" | "has_server_privilege_name_id") {
+        return Some(Builtin { func: Impl::Cat(C::AlwaysNull), args: ArgMode::Declared });
+    }
+    if let Some(what) = crate::sysfuncs::statistic(prosrc) {
+        return Some(Builtin { func: Impl::Cat(C::Statistic(what)), args: ArgMode::Declared });
     }
     None
 }

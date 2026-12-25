@@ -329,6 +329,7 @@ pub fn call(op: DtOp, a: &[Datum]) -> PgResult<Datum> {
         Sleep => {
             // in short steps, so that it can be cancelled
             let end = now_usecs() as f64 + f8(&a[0]) * 1e6;
+            let _waits = crate::interrupt::waits("Timeout", "PgSleep");
             loop {
                 crate::interrupt::check_for_interrupts()?;
                 let left = end - now_usecs() as f64;

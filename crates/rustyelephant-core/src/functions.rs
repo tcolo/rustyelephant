@@ -1776,6 +1776,13 @@ fn run(call: &Call, args: &[Datum], ctx: &ExecCtx, first_only: bool) -> PgResult
 /// A step of a volatile function starts with a new command id
 fn run_visible(call: &Call, args: &[Datum], ctx: &ExecCtx, first_only: bool) -> PgResult<Vec<Datum>> {
     let _path = names::keep();
+    // track_functions
+    let _counted = match ctx.session.setting("track_functions").as_deref() {
+        Some("all") => true,
+        Some("pl") => matches!(call.func.lang, Lang::PlPgSql),
+        _ => false,
+    }
+    .then(|| crate::stats::InFunction::new(call.func.oid));
     if call.func.volatile != 'v' {
         return run(call, args, ctx, first_only);
     }

@@ -82,6 +82,7 @@ Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
 | `rustyelephant-core::indexing`, `predtest` | expression and partial indexes: `commands/indexcmds.c` ComputeIndexAttrs and CheckPredicate, `catalog/index.c` FormIndexDatum; `optimizer/util/predtest.c` |
 | `rustyelephant-core::pgcat` | built-in catalog contents generated from PostgreSQL 19.0's `src/include/catalog/*.dat` (`tools/gen_catalog.py`), and ports of the code that consults them: `pgcat::parse_coerce` ← `parser/parse_coerce.c`, `pgcat::parse_oper` ← `parser/parse_oper.c`, `pgcat::parse_func` ← `parser/parse_func.c`, `pgcat::namespace` ← `catalog/namespace.c` |
 | `rustyelephant-core::catalog` | system catalog metadata (stored in the catalog tree) |
+| `rustyelephant-core::sysfuncs`, `stats`, `guc` | the functions under the system views: `pgstatfuncs.c`, `portalmem.c`, `prepare.c`; the counters of `utils/activity/pgstat*.c`; the parameters of `utils/misc/guc.c` and `guc_funcs.c` |
 | `rustyelephant-core::syscat` | `pg_catalog` / `information_schema` relations, `utils/adt/regproc.c`, `format_type.c`, `arrayfuncs.c` |
 | `rustyelephant-core::nodes`, `parse_expr`, `ruleutils` | `nodes/primnodes.h`, `parser/parse_expr.c` and the node builders of `parse_coerce.c`, `utils/adt/ruleutils.c` |
 | `rustyelephant-core::storage` | OrioleDB `src/btree`, `src/transam` (undo, CSN), `src/recovery` (WAL), `src/checkpoint` |
@@ -736,8 +737,8 @@ psql's describe commands (`\d`, `\d table`, `\d index`, `\d sequence`, `\dt`,
 `\di`, `\ds`, `\dn`, `\du`, with patterns) print the same output as
 PostgreSQL 19. Drivers and ORMs can introspect the database the same way.
 
-- **Catalog relations:** about 45 relations and views under `pg_catalog`, with PostgreSQL 19's column names, types and oids (the column lists were taken from a PostgreSQL 19 server's `pg_attribute`; `xid`, `anyarray` and information_schema's domains map to the nearest types rustyelephant has). They include pg_class, pg_attribute, pg_type, pg_namespace, pg_index, pg_constraint, pg_attrdef, pg_am, pg_collation, pg_database, pg_roles, pg_depend, pg_sequence, pg_tables, pg_indexes and pg_sequences. `information_schema` has `tables`, `columns`, `schemata`, `table_constraints`, `key_column_usage`, `sequences` and `views`.
-- **How they're built:** rustyelephant stores only the CREATE statements, in catalog tree 1. These relations are computed from that catalog under the statement's snapshot. Objects the engine keeps implicitly get derived oids: the primary-key index (the table tree itself), constraints and column defaults. Sequences have oids of their own. Relations with nothing to show (policies, publications) are present and empty.
+- **Catalog relations:** all 219 tables and views that a new PostgreSQL 19 database has in `pg_catalog` and `information_schema`, with their column names, types and oids. `xid` is `oid` here, `inet`, `pg_lsn` and the statistics types are `text`, and information_schema's domains are the types under them.
+- **How they're built:** rustyelephant stores only the CREATE statements, in catalog tree 1. The tables and the older views are computed from that catalog under the statement's snapshot; the other views run from PostgreSQL's own definitions (see below). Objects the engine keeps implicitly get derived oids: the primary-key index (the table tree itself), constraints and column defaults. Sequences have oids of their own. Relations with nothing to show (policies, publications) are present and empty.
 - **Name resolution:** `pg_catalog` is searched first unless `search_path` puts it elsewhere, as in PostgreSQL.
 - **Types:**
   - `oid` and `regclass` / `regtype` / `regproc` / `regprocedure` / `regoper` / `regoperator` / `regnamespace` / `regrole`, with name input and output
@@ -750,6 +751,25 @@ PostgreSQL 19. Drivers and ORMs can introspect the database the same way.
 - **Regular expressions:** `~`, `~*`, `!~`, `!~*`, `regexp_replace`, `regexp_match`, `regexp_matches`, `regexp_split_to_table`/`_array`, `regexp_count`, `regexp_instr`, `regexp_substr`, `regexp_like` and `substring(... FROM pattern)`, with PostgreSQL's flags and error messages. Patterns are checked by a port of the regex lexer and run on the `regex` crate (see PORTING.md for the differences).
 - **Other syntax:** `OPERATOR(pg_catalog.op)`, `COLLATE`, and `SHOW TRANSACTION ISOLATION LEVEL`.
 - **Speed:** `\d table` takes about 80 ms with 300 tables.
+
+### Views of the running server
+
+110 views run from their definitions in `system_views.sql` and `information_schema.sql`, over ports of the functions that they call. `pg_views`, `\d+` and `\sv` show the definitions. Clients that need them work, such as psycopg's named cursors, which look into `pg_cursors`.
+
+- **Cursors and prepared statements:** `pg_cursors` and `pg_prepared_statements` list those of SQL and of the client's protocol. A statement that the client prepared can be run with `EXECUTE`, and a cursor of `DECLARE` can be described as a portal. A `NO SCROLL` cursor does not go backward.
+- **Settings:** `pg_settings`, `SHOW ALL` and `pg_settings_get_flags()` know all 420 parameters of PostgreSQL 19 that it shows, with units, ranges, descriptions and where a value is from. `SET` checks every value as PostgreSQL does (`'64MB'`, `'1.5 h'`, enums, ranges) and refuses what needs a restart.
+- **Sessions:** `pg_stat_activity` has the client, state, statement, times, transaction number, and what a session waits for: a lock, the client, or `pg_sleep()`. Others' statements need `pg_read_all_stats`.
+- **Tables and indexes:** `pg_stat_all_tables` and `pg_stat_all_indexes` (and their `sys`, `user` and `xact` forms) count scans, rows read, inserted, updated and deleted, and runs of VACUUM and ANALYZE. `pg_stat_user_functions` counts calls when `track_functions` is on.
+- **The whole server:** `pg_stat_database` (transactions, rows, deadlocks, temporary files, session times), `pg_stat_wal`, `pg_stat_checkpointer`, `pg_hba_file_rules`, `pg_wait_events`, `pg_timezone_names` and `pg_timezone_abbrevs`. `pg_stat_reset()` and its relatives set counters back.
+- **information_schema:** also `domains`, `attributes`, `parameters`, `routines`, `element_types`, `view_table_usage`, `constraint_table_usage`, `sql_features` and the rest.
+
+What they do not say:
+- **Counters are kept in memory.** They start at zero when the server starts, and a transaction's counts show when it ends.
+- **NULL means "not counted".** That goes for blocks read and hit (`pg_statio_*`, `pg_stat_database`): there is no buffer cache whose hits could be counted. `n_dead_tup` is 0, because old versions of rows go with the undo log.
+- **Empty views:** what does not exist here gives no rows: replication, prepared transactions, publications, extended statistics, foreign data, shared memory. `pg_stat_io`, `pg_stat_slru` and the progress views are empty too.
+- **Many parameters change nothing.** `pg_settings` shows PostgreSQL's default for `shared_buffers`, `max_connections` and others that this server does not use. `autovacuum` shows `off`: run ANALYZE yourself.
+- **Memory:** `pg_backend_memory_contexts` has one row, for the whole process.
+- **Not there:** changing a parameter with `UPDATE pg_settings`, and calling the functions that return one record, such as `pg_stat_get_wal()`, outside FROM.
 
 **Differences from PostgreSQL:**
 - Tables report the `heap` access method so that dumps restore into PostgreSQL unchanged; the storage underneath is the OrioleDB-style engine described above.
@@ -778,6 +798,7 @@ Not yet: `CREATE DATABASE`, which a full `pg_dumpall` has, and other object kind
 cargo test                                  # unit tests, including storage (MVCC, recovery, CoW, eviction)
 tests/compat/run.sh                         # psql output vs. a real PostgreSQL
 python3 tests/driver/psycopg_check.py 5433 5440   # driver-level comparison
+python3 tests/driver/views_check.py 5433 5440     # pg_cursors, pg_prepared_statements and pg_stat_activity through psycopg
 python3 tests/driver/reflection_check.py 5433 5440 # catalog introspection through psycopg and SQLAlchemy
 python3 tests/driver/scan_check.py 5433 5440      # scanner errors psql cannot send as written
 python3 tests/driver/merge_check.py 5433 5440   # MERGE: extended protocol, and sessions merging into the same rows
@@ -842,7 +863,7 @@ queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their
 errors; `functions.sql`, `function_catalog.sql` and `function_effects.sql` cover functions and procedures: calls and errors, the catalogs and dependencies, what they change and see; `schemas.sql` and `schema_objects.sql` cover schemas, the search path, and renaming and moving what is in them; `types_basic.sql`, `types_domain.sql` and `types_row.sql` cover enums, domains and composite types: their errors, dependencies and changes, rows of tables as values, and all of them in functions, views, json and COPY; `roles_basic.sql`, `roles_privileges.sql`, `roles_catalog.sql` and `roles_checks.sql` cover roles: their commands and memberships, privileges and owners, the catalogs and information schema as different roles see them, and what each statement needs; `plpgsql.sql` and `plpgsql_control.sql` (PostgreSQL's own file) cover PL/pgSQL; `function_visibility.sql` covers what a function sees of the functions it calls; `array_input.sql` covers array literals and their errors; `returning_old_new.sql` covers old and new in RETURNING: every statement, their names, whole rows, subqueries, views and the errors; `merge.sql` covers MERGE: its actions, sources, RETURNING and merge_action(), conditions that hold without a source row, rows met twice, constraints, identity columns, views, WITH, the errors, and hashed right and full joins; `table_options.sql` covers the storage parameters of CREATE TABLE; `modifying_with.sql` covers INSERT, UPDATE and DELETE inside WITH: what each part sees, rows and keys that two parts change, order, constraints, failures, savepoints, CREATE TABLE AS, COPY, prepared statements, EXPLAIN and the errors; `update_from.sql` covers UPDATE ... FROM, DELETE ... USING, WITH in front of INSERT, UPDATE and DELETE, and multiple-column SET; `transaction_modes.sql` covers isolation levels, read-only transactions and their settings; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
-columns, views on views, check options, view defaults, RETURNING, the catalogs and EXPLAIN; `catalog.sql` covers psql's describe commands,
+columns, views on views, check options, view defaults, RETURNING, the catalogs and EXPLAIN; `system_views.sql` and `system_settings.sql` cover the statistics views, information_schema, settings, cursors and prepared statements; `catalog.sql` covers psql's describe commands,
 catalog and information_schema queries, arrays, reg* types and
 set-returning functions; `alter_savepoint.sql` covers ALTER TABLE (including
 psql's view of the result and its error messages) and savepoints; `datetime.sql` runs under UTC, Europe/Madrid,

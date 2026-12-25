@@ -286,6 +286,39 @@ impl Tz {
         found
     }
 
+    /// The offset (seconds east), the abbreviation and whether that is
+    /// daylight-saving time, at a time of day of PostgreSQL's
+    pub fn now(&self, us: i64) -> (i32, String, bool) {
+        let unix = us.div_euclid(USECS_PER_SEC) + UNIX_TO_PG_DAYS * 86400;
+        let (off, name) = self.offset_at(unix);
+        let dst = match self {
+            Tz::Fixed(..) => false,
+            Tz::Zone(_, z) => match &z.rule {
+                Some(r) => r.dst.as_ref().is_some_and(|d| (d.0, &d.1) == (off, &name)),
+                None => z.types.iter().rev().find(|t| t.0 == off && t.2 == name).is_some_and(|t| t.1),
+            },
+        };
+        (off, name, dst)
+    }
+
+    /// The abbreviations that a zone uses, and what they mean now
+    pub fn abbrevs(&self) -> Vec<(String, i32, bool)> {
+        let Tz::Zone(_, z) = self else { return vec![] };
+        let now = ctx().txn_start.div_euclid(USECS_PER_SEC) + UNIX_TO_PG_DAYS * 86400;
+        let mut out: Vec<(String, i32, bool)> = Vec::new();
+        for (_, _, name) in &z.types {
+            if !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_uppercase())
+                && !out.iter().any(|o| o.0 == *name)
+                && let Some(off) = self.interpret_abbrev(name, now)
+            {
+                let dst = z.types.iter().rev().find(|t| t.0 == off && t.2 == *name).is_some_and(|t| t.1);
+                out.push((name.clone(), off, dst));
+            }
+        }
+        out
+    }
+
     /// pg_interpret_timezone_abbrev(): what the abbreviation meant last
     /// before a time (in seconds since 1970), or first after it
     pub fn interpret_abbrev(&self, abbrev: &str, t: i64) -> Option<i32> {
@@ -571,6 +604,26 @@ fn canonical_zone(name: &str) -> Option<String> {
         path.push_str(&found);
     }
     load_zone(&path).map(|_| path)
+}
+
+/// pg_tzenumerate_next(): the zones of the tz database
+pub fn all_zones() -> Vec<Tz> {
+    fn walk(dir: &std::path::Path, prefix: &str, out: &mut Vec<String>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            // (right: zones that count leap seconds, which are not acceptable)
+            if name.starts_with('.') || (prefix.is_empty() && name == "right") {
+                continue;
+            }
+            let full = format!("{prefix}{name}");
+            if e.path().is_dir() { walk(&e.path(), &format!("{full}/"), out) } else { out.push(full) }
+        }
+    }
+    let dir = std::env::var("TZDIR").unwrap_or_else(|_| "/usr/share/zoneinfo".into());
+    let mut names = Vec::new();
+    walk(dir.as_ref(), "", &mut names);
+    names.sort();
+    names.into_iter().filter_map(|n| load_zone(&n).map(|z| Tz::Zone(n, z))).collect()
 }
 
 /// pg_tzset(): a zone's name, or a POSIX string

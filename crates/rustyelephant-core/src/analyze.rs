@@ -180,6 +180,19 @@ pub struct SessionInfo {
     pub transitions: std::sync::Arc<Vec<crate::trigger::Transition>>,
     /// the open cursors
     pub(crate) cursors: std::sync::Arc<std::sync::Mutex<crate::engine::Cursors>>,
+    /// the prepared statements, of PREPARE and of the client's protocol
+    pub prepared: std::sync::Arc<std::sync::Mutex<crate::engine::PreparedStatements>>,
+    /// the query string that is running
+    pub query: std::sync::Arc<str>,
+    /// the client's portal that it runs in, with the extended protocol
+    pub portal: Option<String>,
+    /// what RESET sets the parameters to that are not at their defaults,
+    /// and where that is from
+    pub reset_to: std::sync::Arc<std::collections::BTreeMap<String, (String, &'static str)>>,
+    /// what the transaction has read and changed
+    pub counted: std::sync::Arc<std::sync::Mutex<crate::stats::Pending>>,
+    /// what other sessions see of this one
+    pub activity: std::sync::Arc<crate::interrupt::Activity>,
 }
 
 impl SessionInfo {
@@ -197,7 +210,7 @@ impl SessionInfo {
         if let Some(c) = changed.iter().rev().find(|c| c.0.eq_ignore_ascii_case(name)).filter(|c| c.1 != "default") {
             return Some(c.1.clone());
         }
-        self.settings.get(name).or_else(|| self.settings.get(&name.to_lowercase())).cloned()
+        self.settings.get(name).or_else(|| self.settings.get(&name.to_lowercase())).cloned().or_else(|| crate::guc::default(name))
     }
 }
 
@@ -1909,7 +1922,7 @@ impl<'a> Binder<'a> {
                     return Err(errpos(names::of_another(name), loc.get()));
                 }
                 // pg_catalog comes first on the search path, then public
-                if let Some(def) = crate::syscat::lookup(name) {
+                if let Some(def) = crate::syscat::lookup(name).filter(|d| d.sql.is_empty()) {
                     let cols = crate::syscat::columns(def);
                     let mut ent = RangeEntry {
                         alias: alias.clone().unwrap_or_else(|| def.name.to_string()),
@@ -1929,7 +1942,11 @@ impl<'a> Binder<'a> {
                 }
                 // parserOpenTable(): at the RangeVar
                 // a view: its query, bound on its own (ApplyRetrieveRule)
-                if let Some(v) = self.catalog.views.get(name) {
+                let system = match crate::syscat::lookup(name) {
+                    Some(d) => system_view(self.catalog, d)?,
+                    None => None,
+                };
+                if let Some(v) = system.as_deref().or_else(|| self.catalog.views.get(name)) {
                     if self.view_depth > 32 {
                         return pg_err!("42P17", "infinite recursion detected in rules for relation \"{name}\"");
                     }
@@ -1947,7 +1964,20 @@ impl<'a> Binder<'a> {
                     self.view_depth += 1;
                     self.pushed_lock = self.lock_of(alias.as_deref().unwrap_or(names::bare(name)));
                     self.policies.push(v.oid);
-                    let r = self.bind_select(&v.query);
+                    let r = {
+                        let _path = system.as_ref().map(|_| {
+                            let kept = names::keep();
+                            names::enter_system(names::explicit(name).unwrap_or("pg_catalog"));
+                            kept
+                        });
+                        // (what CREATE VIEW notes is about its own text)
+                        let stars = system.as_ref().and_then(|_| self.stars.take());
+                        let r = self.bind_select(&v.query);
+                        if stars.is_some() {
+                            self.stars = stars;
+                        }
+                        r
+                    };
                     self.policies.pop();
                     self.pushed_lock = None;
                     let mut marks = std::mem::take(&mut self.marks_up);
@@ -1994,7 +2024,7 @@ impl<'a> Binder<'a> {
                     let width = n + marks.iter().map(|m| m.key.len()).sum::<usize>();
                     ent.marks = marks;
                     ent.perm = perm;
-                    let rel = Rel { barrier: v.is_barrier(), ..(*ent.rel(name)).clone() };
+                    let rel = Rel { barrier: v.is_barrier(), system: system.is_some(), ..(*ent.rel(name)).clone() };
                     return Ok((Plan::SubqueryScan { query: Box::new(q), rel: rel.into() }, vec![ent], width));
                 }
                 // a sequence reads as its one data row
@@ -3552,6 +3582,38 @@ fn join_items(join: JoinType, left: Plan, right: Plan, lateral: bool, qual: Opti
 }
 
 /// The set-returning functions there are, by prosrc
+/// A view of pg_catalog or information_schema: its definition
+pub fn system_view(cat: &Catalog, def: &'static crate::syscat::RelDef) -> PgResult<Option<std::sync::Arc<crate::catalog::View>>> {
+    static VIEWS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u32, std::sync::Arc<crate::catalog::View>>>> = std::sync::LazyLock::new(Default::default);
+    let sql = if def.sql.is_empty() { pgcat::sysviews::OTHERS.iter().find(|o| o.0 == def.oid).map_or("", |o| o.1) } else { def.sql };
+    if sql.is_empty() {
+        return Ok(None);
+    }
+    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = views.get(&def.oid) {
+        return Ok(Some(v.clone()));
+    }
+    let Some(ast::Statement::Select(mut query)) = crate::parser::parse(sql)?.pop() else { return pg_err!(code::INTERNAL_ERROR, "{} is not a query", def.name) };
+    let _path = names::keep();
+    names::enter_system(def.schema);
+    crate::resolve::system(cat, &mut query);
+    let v = std::sync::Arc::new(crate::catalog::View {
+        name: if def.schema == "pg_catalog" { def.name.to_string() } else { names::qualified(def.schema, def.name) },
+        oid: def.oid,
+        columns: crate::syscat::columns(def).to_vec(),
+        query: *query,
+        query_sql: sql.to_string(),
+        check_option: None,
+        invoker: None,
+        barrier: None,
+        defaults: Default::default(),
+        target: None,
+        comments: Default::default(),
+    });
+    views.insert(def.oid, v.clone());
+    Ok(Some(v))
+}
+
 fn srf_of(src: &str) -> Option<crate::syscat::Srf> {
     use crate::syscat::Srf;
     Some(match src {
@@ -3570,7 +3632,10 @@ fn srf_of(src: &str) -> Option<crate::syscat::Srf> {
         "pg_options_to_table" => Srf::PgOptionsToTable,
         "aclexplode" => Srf::AclExplode,
         "pg_input_error_info" => Srf::InputErrorInfo,
-        src => Srf::Json(crate::adt::json::JsonSrf::from_src(src)?),
+        src => match crate::sysfuncs::record_function(src) {
+            Some(o) => Srf::System(o),
+            None => Srf::Json(crate::adt::json::JsonSrf::from_src(src)?),
+        },
     })
 }
 

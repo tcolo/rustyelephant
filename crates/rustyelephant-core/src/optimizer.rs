@@ -1488,7 +1488,7 @@ pub(crate) fn has_sublink(e: &BExpr) -> bool {
 pub(crate) fn has_volatile(e: &BExpr) -> bool {
     let mut found = false;
     e.transform(&mut |x| {
-        found |= matches!(x, BExpr::Func { func, .. } if volatile(*func)) || matches!(x, BExpr::Cat { .. }) || matches!(x, BExpr::UserFn { call, .. } if call.func.volatile == 'v');
+        found |= matches!(x, BExpr::Func { func, .. } if volatile(*func)) || matches!(x, BExpr::Cat { func, .. } if crate::fmgr::cat_volatile(*func)) || matches!(x, BExpr::UserFn { call, .. } if call.func.volatile == 'v');
         None
     });
     found
