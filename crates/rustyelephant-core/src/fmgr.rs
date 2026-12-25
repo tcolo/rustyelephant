@@ -712,6 +712,7 @@ static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
     ("pg_trigger_depth", C::TriggerDepth, Declared),
     ("row_security_active", C::RowSecurityActive, Declared),
     ("row_security_active_name", C::RowSecurityActive, Declared),
+    ("gin_clean_pending_list", C::GinCleanPendingList, Declared),
     ("pg_table_size", C::RelationSize, Declared),
     ("pg_relation_size", C::RelationSize, Declared),
     ("pg_total_relation_size", C::RelationSize, Declared),

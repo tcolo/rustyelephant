@@ -2100,7 +2100,7 @@ impl RowSource for TxnRows<'_> {
     fn index_scan(&self, table: &str, index: &str, range: &KeyRange, keep: Option<&[bool]>) -> PgResult<Vec<Row>> {
         let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
         self.read_lock(t)?;
-        let rows = rows_by_index(self.storage, self.txn, t, index, range, keep)?;
+        let rows = rows_by_index(self.storage, self.txn, self.catalog, t, index, range, keep)?;
         crate::stats::by_index(index_oid(t, index), rows.len());
         Ok(rows.into_iter().map(|r| keyed(table, r)).collect())
     }
@@ -2108,7 +2108,7 @@ impl RowSource for TxnRows<'_> {
     fn index_scan_all(&self, table: &str, index: &str, ranges: &[KeyRange], keep: Option<&[bool]>) -> PgResult<Vec<Row>> {
         let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
         self.read_lock(t)?;
-        let rows = rows_by_index_ranges(self.storage, self.txn, t, index, ranges, keep)?;
+        let rows = rows_by_index_ranges(self.storage, self.txn, self.catalog, t, index, ranges, keep)?;
         crate::stats::by_index(index_oid(t, index), rows.len());
         Ok(rows.into_iter().map(|r| keyed(table, r)).collect())
     }
@@ -2206,11 +2206,11 @@ fn same_if_equal(t: &DataType) -> bool {
 
 /// Rows (with primary keys) found through an index: the primary key tree
 /// directly, or a secondary tree whose entries end with the primary key.
-fn rows_by_index(storage: &Storage, txn: &Txn, t: &Table, index: &str, range: &KeyRange, keep: Option<&[bool]>) -> PgResult<Vec<(Vec<Datum>, Row)>> {
-    rows_by_index_ranges(storage, txn, t, index, std::slice::from_ref(range), keep)
+fn rows_by_index(storage: &Storage, txn: &Txn, cat: &Catalog, t: &Table, index: &str, range: &KeyRange, keep: Option<&[bool]>) -> PgResult<Vec<(Vec<Datum>, Row)>> {
+    rows_by_index_ranges(storage, txn, cat, t, index, std::slice::from_ref(range), keep)
 }
 
-fn rows_by_index_ranges(storage: &Storage, txn: &Txn, t: &Table, index: &str, ranges: &[KeyRange], keep: Option<&[bool]>) -> PgResult<Vec<(Vec<Datum>, Row)>> {
+fn rows_by_index_ranges(storage: &Storage, txn: &Txn, cat: &Catalog, t: &Table, index: &str, ranges: &[KeyRange], keep: Option<&[bool]>) -> PgResult<Vec<(Vec<Datum>, Row)>> {
     let Some(idx) = t.indexes.iter().find(|i| i.name == index) else {
         let mut out = Vec::new();
         for r in ranges {
@@ -2221,7 +2221,12 @@ fn rows_by_index_ranges(storage: &Storage, txn: &Txn, t: &Table, index: &str, ra
     let mut out = Vec::new();
     // fetched in table order, as a bitmap heap scan does
     let mut keys: Vec<KeyVec> = Vec::new();
+    let classes = if idx.method() == crate::opclasscmds::GIN { cat.index_rules.get(cat, t, idx)?.classes(idx) } else { vec![] };
     for r in ranges {
+        if !classes.is_empty() {
+            keys.extend(crate::gin::search(storage, txn, idx.oid, &classes, &r.search)?.into_iter().map(KeyVec));
+            continue;
+        }
         keys.extend(storage.scan_range(txn, idx.oid, r)?.into_iter().map(|(mut e, _)| KeyVec(e.split_off(idx.columns.len()))));
     }
     keys.sort();
@@ -5476,12 +5481,22 @@ fn index_unique_violation(t: &Table, i: &Index, vals: &[Datum]) -> PgError {
         .with_detail(format!("Key ({})=({}) already exists.", indexing::key_names(t, i), format_row(vals)))
 }
 
+/// The entries of a row in a GIN index
+fn gin_entries(by: By, t: &Table, i: &Index, vals: &[Datum], key: &[Datum]) -> PgResult<Vec<Vec<Datum>>> {
+    let all = crate::gin::entries(&by.0.index_rules.get(by.0, t, i)?.classes(i), vals, key);
+    all.iter().try_for_each(|e| entry_fits(i, e, &vec![]))?;
+    Ok(all)
+}
+
 /// _bt_check_third_page(), with the limit that this storage has
 fn entry_fits(i: &Index, key: &[Datum], included: &Row) -> PgResult<()> {
     let size = crate::storage::codec::encoded_len(key) + crate::storage::codec::encoded_len(included);
     if size + 16 > crate::storage::btree::MAX_TUPLE {
-        return Err(PgError::new("54000", format!("index row size {size} exceeds maximum {} for index \"{}\"", crate::storage::btree::MAX_TUPLE - 16, i.name))
-            .with_hint("Values larger than half a page cannot be indexed.\nConsider a function index of an MD5 hash of the value, or use full text indexing."));
+        let e = PgError::new("54000", format!("index row size {size} exceeds maximum {} for index \"{}\"", crate::storage::btree::MAX_TUPLE - 16, i.name));
+        if i.method() == crate::opclasscmds::GIN {
+            return Err(e);
+        }
+        return Err(e.with_hint("Values larger than half a page cannot be indexed.\nConsider a function index of an MD5 hash of the value, or use full text indexing."));
     }
     Ok(())
 }
@@ -5489,7 +5504,10 @@ fn entry_fits(i: &Index, key: &[Datum], included: &Row) -> PgResult<()> {
 /// Add an entry to an index, enforcing uniqueness against the latest
 /// entries: a live one is a violation; one written by a running transaction
 /// means "wait for it".
-fn add_entry(storage: &Storage, txn: &Txn, t: &Table, i: &Index, key: &[Datum], vals: Vec<Datum>, row: &Row) -> PgResult<()> {
+fn add_entry(storage: &Storage, txn: &Txn, by: By, t: &Table, i: &Index, key: &[Datum], vals: Vec<Datum>, row: &Row) -> PgResult<()> {
+    if i.method() == crate::opclasscmds::GIN {
+        return gin_entries(by, t, i, &vals, key)?.into_iter().try_for_each(|e| storage.write_entry(txn, i.oid, e, vec![]).map(|_| ()));
+    }
     let more = i.more.as_deref();
     let excludes = more.is_some_and(|m| m.excludes());
     crate::exclusion::not_empty(t, &i.columns, more, &vals)?;
@@ -5548,7 +5566,7 @@ fn insert_row(storage: &Storage, txn: &Txn, t: &Table, key: &[Datum], row: &Row)
 fn add_index_entries(storage: &Storage, txn: &Txn, by: By, t: &Table, key: &[Datum], row: &Row) -> PgResult<()> {
     for i in &t.indexes {
         if let Some(vals) = indexing::values(storage, txn, by, t, i, row)? {
-            add_entry(storage, txn, t, i, key, vals, row)?;
+            add_entry(storage, txn, by, t, i, key, vals, row)?;
         }
     }
     Ok(())
@@ -5557,7 +5575,10 @@ fn add_index_entries(storage: &Storage, txn: &Txn, by: By, t: &Table, key: &[Dat
 fn remove_index_entries(storage: &Storage, txn: &Txn, by: By, t: &Table, key: &[Datum], row: &Row) -> PgResult<()> {
     for i in &t.indexes {
         if let Some(vals) = indexing::values(storage, txn, by, t, i, row)? {
-            storage.write(txn, i.oid, index_entry(vals, key), WriteMode::Delete, None)?;
+            let entries = if i.method() == crate::opclasscmds::GIN { gin_entries(by, t, i, &vals, key)? } else { vec![index_entry(vals, key)] };
+            for e in entries {
+                storage.write(txn, i.oid, e, WriteMode::Delete, None)?;
+            }
         }
     }
     Ok(())
@@ -5628,16 +5649,52 @@ pub(crate) fn build_index(storage: &Storage, txn: &Txn, by: By, t: &Table, mut i
 /// The entries of a new index
 pub(crate) fn fill_index(storage: &Storage, txn: &Txn, by: By, t: &Table, idx: &Index, rows: &[(Vec<Datum>, Row)]) -> PgResult<()> {
     crate::statistics::counted(storage, txn, t, rows, false)?;
-    let mut seen: BTreeSet<KeyVec> = BTreeSet::new();
+    if idx.method() == crate::opclasscmds::GIN {
+        // ginBuildCallback(): the rows of each key, which come in the order
+        // of the tree
+        let classes = by.0.index_rules.get(by.0, t, idx)?.classes(idx);
+        let mut found: HashMap<Vec<u8>, (Vec<Datum>, Vec<u32>)> = HashMap::new();
+        for (n, (_, row)) in rows.iter().enumerate() {
+            let Some(vals) = indexing::values(storage, txn, by, t, idx, row)? else { continue };
+            for e in crate::gin::entries(&classes, &vals, &[]) {
+                found.entry(crate::storage::codec::row_bytes(&e)).or_insert((e, vec![])).1.push(n as u32);
+            }
+        }
+        let mut found: Vec<_> = found.into_values().collect();
+        found.sort_by(|a, b| crate::storage::codec::cmp_keys(&a.0, &b.0));
+        for (e, list) in found {
+            for n in list {
+                let entry: Vec<Datum> = e.iter().chain(&rows[n as usize].0).cloned().collect();
+                entry_fits(idx, &entry, &vec![])?;
+                storage.write_entry(txn, idx.oid, entry, vec![])?;
+            }
+        }
+        return Ok(());
+    }
+    let mut all = Vec::with_capacity(rows.len());
     for (key, row) in rows {
         let Some(vals) = indexing::values(storage, txn, by, t, idx, row)? else { continue };
-        if idx.unique && idx.more.as_ref().is_none_or(|m| !m.period) && idx.may_repeat(&vals) && !seen.insert(KeyVec(vals.clone())) {
-            return Err(PgError::new(code::UNIQUE_VIOLATION, format!("could not create unique index \"{}\"", idx.name))
-                .with_detail(format!("Key ({})=({}) is duplicated.", indexing::key_names(t, idx), format_row(&vals))));
-        }
         crate::exclusion::not_empty(t, &idx.columns, idx.more.as_deref(), &vals)?;
         let (entry, included) = (index_entry(vals, key), indexing::included(idx, row));
         entry_fits(idx, &entry, &included)?;
+        all.push((entry, included));
+    }
+    let unique = idx.unique && idx.more.as_ref().is_none_or(|m| !m.period);
+    let key = |e: &(Vec<Datum>, Row)| e.0[..idx.columns.len()].to_vec();
+    let repeats = |e: &(Vec<Datum>, Row)| idx.may_repeat(&e.0[..idx.columns.len()]);
+    // (the first one in the order of the table, if there are several)
+    let order: Vec<Vec<Datum>> = if unique { all.iter().filter(|e| repeats(e)).map(key).collect() } else { vec![] };
+    all.sort_by(|a, b| crate::storage::codec::cmp_keys(&a.0, &b.0));
+    if unique && all.windows(2).any(|w| repeats(&w[0]) && crate::storage::codec::cmp_prefix(&w[1].0, &w[0].0[..idx.columns.len()]).is_eq()) {
+        let mut seen: BTreeSet<KeyVec> = BTreeSet::new();
+        for vals in order {
+            if !seen.insert(KeyVec(vals.clone())) {
+                return Err(PgError::new(code::UNIQUE_VIOLATION, format!("could not create unique index \"{}\"", idx.name))
+                    .with_detail(format!("Key ({})=({}) is duplicated.", indexing::key_names(t, idx), format_row(&vals))));
+            }
+        }
+    }
+    for (entry, included) in all {
         storage.write_entry(txn, idx.oid, entry, included)?;
     }
     // IndexCheckExclusion(): each row against the whole index
@@ -6211,7 +6268,7 @@ pub(crate) fn write_actions(storage: &Storage, txn: &Txn, by: By, t: &Table, c: 
                 crate::stats::count(t.oid, |c| c.inserted += 1);
                 for i in &t.indexes {
                     if let Some(vals) = indexing::values(storage, txn, by, t, i, &row)? {
-                        add_entry(storage, txn, t, i, &key, vals, &row).map_err(|e| c.late(e, &i.name))?;
+                        add_entry(storage, txn, by, t, i, &key, vals, &row).map_err(|e| c.late(e, &i.name))?;
                     }
                 }
                 events.push(Event::Insert(row));
@@ -6469,7 +6526,7 @@ fn matching_rows(
             let mut out = Vec::new();
             for r in &ch.ranges {
                 if let Some(kr) = crate::exec::eval_range(r, &ctx, None)? {
-                    let found = rows_by_index(storage, txn, t, &ch.index, &kr, None)?;
+                    let found = rows_by_index(storage, txn, cat, t, &ch.index, &kr, None)?;
                     crate::stats::by_index(index_oid(t, &ch.index), found.len());
                     for (k, row) in found {
                         if seen.insert(KeyVec(k.clone())) {
@@ -6678,6 +6735,19 @@ pub(crate) fn write_update(storage: &Storage, txn: &Txn, by: By, t: &Table, chan
             if storage.write_row(txn, t.oid, key.clone(), WriteMode::Update, row.clone(), t.rules())? == Write::Done {
                 done.push((old.clone(), row.clone()));
                 for (k, (before, after)) in changed_indexes(storage, txn, by, t, old, row)? {
+                    let i = &t.indexes[k];
+                    if i.method() == crate::opclasscmds::GIN {
+                        // (only the keys that go, and those that come)
+                        let all = |v: Option<Vec<Datum>>| v.map_or(Ok(vec![]), |v| gin_entries(by, t, i, &v, key));
+                        let (before, after) = (all(before)?, all(after)?);
+                        for e in crate::gin::without(&before, &after) {
+                            storage.write(txn, i.oid, e.clone(), WriteMode::Delete, None)?;
+                        }
+                        for e in crate::gin::without(&after, &before) {
+                            storage.write_entry(txn, i.oid, e.clone(), vec![])?;
+                        }
+                        continue;
+                    }
                     if let Some(vals) = before {
                         storage.write(txn, t.indexes[k].oid, index_entry(vals, key), WriteMode::Delete, None)?;
                     }
@@ -6693,7 +6763,7 @@ pub(crate) fn write_update(storage: &Storage, txn: &Txn, by: By, t: &Table, chan
     }
     // (row by row, or index by index within one)
     for (key, k, vals, row) in in_place {
-        add_entry(storage, txn, t, &t.indexes[k], key, vals, row)?;
+        add_entry(storage, txn, by, t, &t.indexes[k], key, vals, row)?;
     }
     for (key, row) in moved {
         insert_row(storage, txn, t, &key, &row)?;

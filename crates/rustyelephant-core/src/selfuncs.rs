@@ -440,12 +440,13 @@ impl Estimator {
             "icregexeqsel" => self.pattern(args, Pattern::RegexIc, false),
             "icregexnesel" => self.pattern(args, Pattern::RegexIc, true),
             "prefixsel" => self.pattern(args, Pattern::Prefix, false),
-            "matchingsel" => DEFAULT_MATCHING_SEL,
+            "matchingsel" => self.matching(opno, args),
+            "arraycontsel" => self.elements(opno, args),
             "contsel" => 0.001,
             "positionsel" => 0.1,
             "rangesel" | "multirangesel" => self.ranges(opno, args),
             "" => 0.5,
-            // areasel, arraycontsel, networksel, rangesel, ...
+            // areasel, networksel, ...
             _ => 0.005,
         }
     }
@@ -460,6 +461,58 @@ impl Estimator {
             (_, true) if !a.vars => Some((b, strip(l), false)),
             _ => None,
         }
+    }
+
+    /// arraycontsel()
+    fn elements(&self, opno: u32, args: &[Node]) -> f64 {
+        let op = pgcat::oper_row(opno).map_or("", |o| o.name);
+        let Some((v, Node::Const { ty, value, .. }, left)) = self.restriction(args) else { return crate::arraysel::default(op) };
+        let op = match op {
+            "@>" if !left => "<@",
+            "<@" if !left => "@>",
+            op => op,
+        };
+        match value {
+            Datum::Null => 0.0,
+            Datum::Array(a) if pgcat::get_element_type(*ty) == pgcat::get_element_type(crate::pgtype::base_oid(v.ty)) => crate::arraysel::restriction(op, v.stats, &a.items),
+            _ => crate::arraysel::default(op),
+        }
+    }
+
+    /// matchingsel(): generic_restriction_selectivity() of the operators of
+    /// jsonb
+    fn matching(&self, opno: u32, args: &[Node]) -> f64 {
+        use crate::adt::json::{self, JsonOp};
+        use crate::adt::jsonpath_exec::{self, PathOp};
+        let Some((v, Node::Const { value, .. }, left)) = self.restriction(args) else { return DEFAULT_MATCHING_SEL };
+        if value.is_null() {
+            return 0.0;
+        }
+        let Some(o) = pgcat::oper_row(opno).filter(|_| crate::pgtype::base_oid(v.ty) == crate::types::DataType::Jsonb.oid()) else { return DEFAULT_MATCHING_SEL };
+        let passes = |d: &Datum| {
+            let pair = if left { [d.clone(), value.clone()] } else { [value.clone(), d.clone()] };
+            let json = |op| json::call(op, &pair);
+            let path = |op| jsonpath_exec::call(op, &pair, &mut vec![]);
+            let r = match o.name {
+                "@>" => json(JsonOp::Contains),
+                "<@" => json(JsonOp::Contained),
+                "?" => json(JsonOp::Exists),
+                "?|" => json(JsonOp::ExistsAny),
+                "?&" => json(JsonOp::ExistsAll),
+                "@?" => path(PathOp::Exists { tz: false }),
+                _ => path(PathOp::Match { tz: false }),
+            };
+            matches!(r, Ok(Datum::Bool(true)))
+        };
+        let h = values(v.stats, KIND_HISTOGRAM);
+        let mut s = DEFAULT_MATCHING_SEL;
+        if h.len() >= 10 {
+            let found = h[1..h.len() - 1].iter().filter(|d| passes(d)).count() as f64 / (h.len() - 2) as f64;
+            let weight = (h.len() as f64 / 100.0).min(1.0);
+            s = found * weight + s * (1.0 - weight);
+        }
+        let (mcv, common) = self.common(&v, &passes);
+        clamp(s.clamp(0.0001, 0.9999) * (1.0 - v.stats.map_or(0.0, |s| s.null_frac as f64) - common) + mcv)
     }
 
     /// rangesel() and multirangesel()
@@ -687,6 +740,20 @@ impl Estimator {
             return 0.5;
         }
         let (eq, ne) = (matches!(name, "eqsel" | "eqjoinsel"), matches!(name, "neqsel" | "neqjoinsel"));
+        // scalararraysel_containment(): value = ANY(column)
+        if (eq || ne)
+            && join.is_none()
+            && let Node::Const { value, .. } = strip(left)
+        {
+            let v = self.examine(right);
+            if v.vars && v.rel.is_some() {
+                if value.is_null() {
+                    return 0.0;
+                }
+                let s = crate::arraysel::restriction(if any == eq { "@>" } else { "<@" }, v.stats, std::slice::from_ref(value));
+                return clamp(if ne { 1.0 - s } else { s });
+            }
+        }
         let one = |e: Node| {
             let pair = [left.clone(), e];
             match join {
@@ -818,6 +885,7 @@ impl Estimator {
             "scalarltjoinsel" | "scalarlejoinsel" | "scalargtjoinsel" | "scalargejoinsel" => DEFAULT_INEQ_SEL,
             "nlikejoinsel" | "regexnejoinsel" | "icnlikejoinsel" | "icregexnejoinsel" => 1.0 - DEFAULT_MATCH_SEL,
             "matchingjoinsel" => DEFAULT_MATCHING_SEL,
+            "arraycontjoinsel" => crate::arraysel::default(pgcat::oper_row(opno).map_or("", |o| o.name)),
             "contjoinsel" => 0.001,
             "positionjoinsel" => 0.1,
             "rangesel" | "multirangesel" => self.ranges(opno, args),
@@ -1449,12 +1517,15 @@ pub fn function_cost(oid: u32) -> f64 {
 }
 
 /// estimate_array_length()
-pub fn array_length(n: &Node) -> f64 {
+pub fn array_length(n: &Node, est: Option<&Estimator>) -> f64 {
     match strip(n) {
         Node::Const { value: Datum::Null, .. } => 0.0,
         Node::Const { value: Datum::Array(a), .. } => a.items.len() as f64,
         Node::ArrayExpr { elements, multidims: false, .. } => elements.len() as f64,
-        _ => 10.0,
+        // the average of a column
+        n => est
+            .and_then(|e| e.examine(n).stats?.slot(crate::statistics::KIND_DISTINCT_COUNTS)?.numbers.last().copied())
+            .map_or(10.0, |n| clamp_row_est(n as f64)),
     }
 }
 

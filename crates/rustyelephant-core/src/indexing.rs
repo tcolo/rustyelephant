@@ -105,6 +105,11 @@ impl Rule {
         Ok(Rule { more: more.cloned(), width: t.columns.len(), keys, types, pred, planned, implied })
     }
 
+    /// The operator classes of a GIN index
+    pub fn classes(&self, i: &Index) -> Vec<crate::gin::Class> {
+        self.types.iter().enumerate().map(|(k, t)| crate::gin::class_of(i.more.as_deref(), k, t)).collect()
+    }
+
     /// FormIndexDatum(): the values of a row; None if it is not in the index
     pub fn values(&self, row: &Row, ctx: &ExecCtx) -> PgResult<Option<Vec<Datum>>> {
         if let Some(p) = &self.pred
@@ -252,6 +257,9 @@ pub fn define(cat: &Catalog, info: &SessionInfo, t: &Table, ci: &CreateIndexStmt
     if ci.elems.len() > 1 && matches!(method, HASH | SPGIST) {
         return cannot("multicolumn indexes");
     }
+    if method == crate::opclasscmds::GIN && ci.elems.iter().any(|e| e.excl.is_some()) {
+        return cannot("exclusion constraints");
+    }
     let system = || not_yet("index creation on system columns is not supported");
     let subquery = |e: &Expr, what: &str| crate::ri::first_sublink(e).map_or(Ok(()), |loc| Err(errpos(not_yet(&format!("cannot use subquery in index {what}")), loc)));
     let mut b = Binder::plain(cat, info);
@@ -351,6 +359,13 @@ pub fn define(cat: &Catalog, info: &SessionInfo, t: &Table, ci: &CreateIndexStmt
                 return Err(errpos(not_yet(&format!("access method \"{am}\" does not support NULLS FIRST/LAST options")), at));
             }
             crate::opclasscmds::usable(&class)?;
+            // initGinState()
+            if method == crate::opclasscmds::GIN
+                && let Some(elem) = crate::pgtype::base_type(&ty).elem_type()
+                && !crate::analyze::has_order(&elem)
+            {
+                return Err(PgError::new(code::UNDEFINED_FUNCTION, format!("could not identify a comparison function for type {}", elem.name())));
+            }
         } else if class.oid >= crate::pgcat::FIRST_NORMAL_OID {
             crate::opclasscmds::sorts(&class, &ty)?;
         }

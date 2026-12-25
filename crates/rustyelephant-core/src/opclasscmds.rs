@@ -948,6 +948,7 @@ pub fn usable(c: &Class) -> PgResult<()> {
     let known = match c.method {
         GIST => matches!(names::bare(&c.key), "range_ops" | "multirange_ops" | "point_ops" | "box_ops" | "poly_ops" | "circle_ops") && c.oid < FIRST_NORMAL_OID,
         SPGIST => matches!(names::bare(&c.key), "range_ops" | "quad_point_ops" | "kd_point_ops" | "box_ops" | "poly_ops") && c.oid < FIRST_NORMAL_OID,
+        GIN => matches!(names::bare(&c.key), "array_ops" | "jsonb_ops" | "jsonb_path_ops") && c.oid < FIRST_NORMAL_OID,
         HASH => {
             let d = default_class(HASH, c.input)?;
             c.oid < FIRST_NORMAL_OID || d.is_some_and(|d| same_operator(operator(c, 1), operator(&d, 1)))

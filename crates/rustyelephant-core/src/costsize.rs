@@ -135,8 +135,8 @@ impl Config {
 
     /// cost_qual_eval_walker(). `subplan`: the cost of a subquery, by the
     /// text that names it, and what is asked of its rows (ANY, ALL)
-    pub fn expr(&self, n: &Node, subplan: &dyn Fn(&str, Option<&str>) -> Qual) -> Qual {
-        let one = |n: &Node| self.expr(n, subplan);
+    pub fn expr(&self, n: &Node, est: &crate::selfuncs::Estimator, subplan: &dyn Fn(&str, Option<&str>) -> Qual) -> Qual {
+        let one = |n: &Node| self.expr(n, est, subplan);
         let below = |n: &Node| children(n).iter().map(one).sum::<Qual>();
         match n {
             Node::Var { .. } | Node::Const { .. } | Node::Param { .. } | Node::Below(_) | Node::Aggref { .. } | Node::WindowFunc { .. } | Node::Over { .. } => Qual::default(),
@@ -157,7 +157,7 @@ impl Config {
             Node::OpExpr { opno, .. } | Node::DistinctExpr { opno, .. } | Node::NullIfExpr { opno, .. } => below(n) + self.ops(function_cost(operator_function(*opno))),
             Node::ScalarArrayOpExpr { opno, args, .. } => {
                 let each = function_cost(operator_function(*opno));
-                let len = args.get(1).map_or(10.0, array_length);
+                let len = args.get(1).map_or(10.0, |a| array_length(a, Some(est)));
                 let constant = match args.get(1).map(strip) {
                     Some(Node::Const { .. }) => true,
                     Some(Node::ArrayExpr { elements, .. }) => elements.iter().all(|e| matches!(e, Node::Const { .. })),
@@ -173,7 +173,7 @@ impl Config {
             Node::CoerceViaIO { .. } => below(n) + self.ops(2.0),
             Node::ArrayCoerceExpr { arg, elem, .. } => {
                 let e = one(elem);
-                one(arg) + Qual { startup: e.startup, per_tuple: e.per_tuple * array_length(arg) }
+                one(arg) + Qual { startup: e.startup, per_tuple: e.per_tuple * array_length(arg, Some(est)) }
             }
             Node::RowCompare { ops, .. } => {
                 let sides = |n: &Node| children(n).iter().map(one).sum::<Qual>();
@@ -258,14 +258,46 @@ impl Config {
         (startup, total, leaves)
     }
 
+    /// gincostestimate(): of an index with so many keys for a row. `search`:
+    /// how many keys are looked for (None: all). The pages and entries of
+    /// PostgreSQL's index are guessed: one key in four is new
+    pub fn gin(&self, tuples: f64, per_row: f64, search: Option<f64>, quals: usize, share: f64, loops: f64) -> (f64, f64) {
+        let keys = tuples * per_row;
+        let entries = (keys / 4.0).ceil().max(1.0);
+        let entry_pages = (entries * 24.0 / 8192.0).ceil().max(1.0);
+        let data_pages = (keys * 3.0 / 8192.0).ceil();
+        let search = search.unwrap_or(entries);
+        let page_cpu = 50.0 * self.cpu_operator;
+        let mut fetched = (search * entry_pages.powf(0.15).round_ties_even()).ceil();
+        let mut startup = 0.0;
+        if entries > 1.0 {
+            startup += (entries.ln() / 2f64.ln()).ceil() * self.cpu_operator * search;
+        }
+        let mut total = startup;
+        startup += fetched * page_cpu;
+        total += fetched * page_cpu;
+        let again = |n: f64, pages: f64| if loops > 1.0 { self.pages_fetched(n * loops, pages, pages) / loops } else { n };
+        fetched = again(fetched, entry_pages);
+        startup += fetched * self.random_page;
+        let mut data = (data_pages * search / entries).ceil().max((share * tuples / (8192.0 / 3.0)).ceil());
+        startup += page_cpu * search;
+        total += data * page_cpu;
+        data = again(data, data_pages);
+        total += startup + data * self.random_page;
+        total += search * self.cpu_operator * quals as f64;
+        total += tuples * share * self.cpu_index_tuple;
+        (startup, total)
+    }
+
     /// gistcostestimate(), spgcostestimate() and hashcostestimate()
-    pub fn other_index(&self, method: u32, ix: IndexSize, found: f64, quals: usize, args: Qual) -> (f64, f64) {
+    pub fn other_index(&self, method: u32, ix: IndexSize, found: f64, quals: usize, args: Qual, loops: f64) -> (f64, f64) {
         let hash = method == crate::opclasscmds::HASH;
         // (no page above the others, or the one of a hash index)
         let pages = if hash { ix.pages } else { (ix.pages - 1.0).max(1.0) };
         let upper = if hash { 1.0 } else { 0.0 };
         let found = found.min(ix.tuples).max(1.0);
         let read = if pages > upper && ix.tuples > 1.0 { (found * (pages - upper) / ix.tuples).ceil() } else { 1.0 };
+        let read = if loops > 1.0 { self.pages_fetched(read * loops, ix.pages, ix.pages) / loops } else { read };
         let mut startup = args.startup + args.per_tuple;
         let mut total = startup + read * self.random_page + found * (self.cpu_index_tuple + self.cpu_operator * quals as f64);
         if !hash {

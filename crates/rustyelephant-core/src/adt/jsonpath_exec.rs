@@ -1123,6 +1123,10 @@ fn args(a: &[Datum]) -> PgResult<(&Jb, &JsonPath, Option<&Jb>, bool)> {
 /// jsonb_path_query_array(), jsonb_path_query_first() and the operators
 /// @? and @@, which have two arguments
 pub fn call(op: PathOp, a: &[Datum], warnings: &mut Vec<String>) -> PgResult<Datum> {
+    // (all of them are strict)
+    if a.iter().any(Datum::is_null) {
+        return Ok(Datum::Null);
+    }
     let (json, path, vars, silent) = args(a)?;
     match op {
         PathOp::Exists { tz } => execute(path, vars, json, !silent, tz, false, warnings, |r, _| Ok(r.map_or(Datum::Null, Datum::Bool))),

@@ -1651,6 +1651,8 @@ pub(crate) struct Candidate {
     pub partial: bool,
     /// the parts of its predicate
     pub pred: Vec<BExpr>,
+    /// of a GIN index
+    pub classes: Vec<crate::gin::Class>,
 }
 
 /// The keys of an index of a table, and the parts of its predicate
@@ -1670,19 +1672,19 @@ pub(crate) fn candidate_indexes(cat: &Catalog, t: &Table, conds: &[&BExpr], offs
     let columns = |c: &[usize]| c.iter().map(|&c| BExpr::Column(offset + c)).collect();
     if let Some(pk) = t.pk_columns() {
         let name = pk_name(t);
-        v.push(Candidate { method: t.index_method(&name), name, keys: columns(pk), unique: true, partial: false, pred: vec![] });
+        v.push(Candidate { method: t.index_method(&name), name, keys: columns(pk), unique: true, partial: false, pred: vec![], classes: vec![] });
     }
     let shift = |e: &BExpr| if offset == 0 { e.clone() } else { e.map_columns(&|i| i + offset) };
     for i in &t.indexes {
         if i.plain() {
-            v.push(Candidate { name: i.name.clone(), keys: columns(&i.columns), unique: i.unique, method: i.method(), partial: false, pred: vec![] });
+            v.push(Candidate { name: i.name.clone(), keys: columns(&i.columns), unique: i.unique, method: i.method(), partial: false, pred: vec![], classes: vec![] });
             continue;
         }
         let Ok(r) = cat.index_rules.get(cat, t, i) else { continue };
         if !crate::predtest::implied_by(&r.implied.iter().map(&shift).collect::<Vec<_>>(), conds) {
             continue;
         }
-        v.push(Candidate { name: i.name.clone(), keys: r.planned.iter().map(&shift).collect(), unique: i.unique, method: i.method(), partial: !r.implied.is_empty(), pred: r.implied.iter().map(&shift).collect() });
+        v.push(Candidate { name: i.name.clone(), keys: r.planned.iter().map(&shift).collect(), unique: i.unique, method: i.method(), partial: !r.implied.is_empty(), pred: r.implied.iter().map(&shift).collect(), classes: if i.method() == crate::opclasscmds::GIN { r.classes(i) } else { vec![] } });
     }
     v
 }
@@ -1721,7 +1723,7 @@ pub fn best_index(cat: &Catalog, t: &Table, qual: &BExpr, s: &Settings) -> Optio
 
 /// The same for an index of another access method: each condition that one
 /// of its columns can be searched for
-pub(crate) fn searches_for_keys(method: u32, cols: &[BExpr], conds: &[&BExpr]) -> Option<(Vec<KeyRangeExpr>, usize, Vec<*const BExpr>)> {
+pub(crate) fn searches_for_keys(method: u32, classes: &[crate::gin::Class], cols: &[BExpr], conds: &[&BExpr]) -> Option<(Vec<KeyRangeExpr>, usize, Vec<*const BExpr>)> {
     if method == crate::opclasscmds::HASH {
         let (c, v) = conds.iter().find_map(|c| match key_condition(c, cols.first()?) {
             Some((CmpOp::Eq, v, _)) => Some((*c, v.clone())),
@@ -1733,7 +1735,8 @@ pub(crate) fn searches_for_keys(method: u32, cols: &[BExpr], conds: &[&BExpr]) -
     let mut used = Vec::new();
     for (column, key) in cols.iter().enumerate() {
         for c in conds {
-            if let Some((strategy, value, _)) = crate::gist::clause(c, key).filter(|f| !matches!(f.0, crate::gist::Strategy::Geo(op) if !crate::gist::searchable(method, op, false))) {
+            let class = classes.get(column);
+            if let Some((strategy, value, _)) = crate::gist::clause_of(method, c, key, &is_steady).filter(|f| class.is_none_or(|c| crate::gin::searchable(*c, f.0))) {
                 search.push(crate::gist::SearchExpr { column, strategy, value: value.clone() });
                 used.push(*c as *const BExpr);
             }

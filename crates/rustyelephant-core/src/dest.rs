@@ -94,10 +94,10 @@ impl Found {
                     self.exprs(r.prefix.iter().chain(r.lower.iter().chain(&r.upper).map(|b| &b.0)).chain(r.search.iter().map(|s| &s.value)));
                 }
             }
-            Plan::IndexNestLoop { left, table, keys, lower, upper, own, memo, qual, .. } => {
+            Plan::IndexNestLoop { left, table, keys, lower, upper, search, own, memo, qual, .. } => {
                 self.plan(left);
                 self.table(table);
-                self.exprs(keys.iter().flatten().chain(lower.iter().chain(upper).map(|b| &b.0)).chain(own).chain(qual).chain(memo.iter().flat_map(|m| &m.keys)));
+                self.exprs(keys.iter().flatten().chain(lower.iter().chain(upper).map(|b| &b.0)).chain(search.iter().map(|s| &s.value)).chain(own).chain(qual).chain(memo.iter().flat_map(|m| &m.keys)));
             }
             Plan::Append(a) => {
                 a.parts.iter().for_each(|p| self.plan(&p.plan));

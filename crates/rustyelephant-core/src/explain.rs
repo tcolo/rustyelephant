@@ -1396,13 +1396,14 @@ impl Explainer<'_> {
         let s = self.scan(input, "Index Scan", "Relation Name", rel);
         let t = self.cat.scanned(table).expect("a table");
         let (cols, pred) = crate::optimizer::index_keys(self.cat, t, index);
+        let method = t.index_method(index);
         let r0 = &ranges[0];
         let list = ranges.len() > 1 || (r0.prefix.len() == 1 && ranges.len() == 1);
         // (position in the key, is the column on the left)
         let served = |c: &BExpr| -> Option<(usize, bool)> {
             if !r0.search.is_empty() {
                 return cols.iter().enumerate().find_map(|(k, key)| {
-                    let (strategy, v, left) = crate::gist::clause(c, key)?;
+                    let (strategy, v, left) = crate::gist::clause_of(method, c, key, &crate::optimizer::is_steady)?;
                     r0.search.iter().any(|s| s.column == k && s.strategy == strategy && s.value == *v).then_some((k, left))
                 });
             }
@@ -1769,7 +1770,7 @@ impl Explainer<'_> {
                 ex.children = vec![l, inner];
                 shown(ex, out)
             }
-            Plan::IndexNestLoop { join, left, table, index, keys, lower, upper, own, memo, qual, rel, bitmap, only, .. } => {
+            Plan::IndexNestLoop { join, left, table, index, keys, lower, upper, search, own, memo, qual, rel, bitmap, only, .. } => {
                 let (mut l, lout) = self.child(left, env);
                 let (mut below_sort, mut lx) = (&**left, &mut l);
                 while let Plan::Sort { input, .. } = below_sort {
@@ -1791,9 +1792,14 @@ impl Explainer<'_> {
                 let pred: Vec<BExpr> = pred.iter().map(shift).collect();
                 let (mut conds, mut rest) = (Vec::new(), Vec::new());
                 let next = keys[0].len();
+                let method = t.index_method(index);
                 for c in own.iter().flat_map(conjuncts) {
                     let side = |x: &BExpr| cols.iter().position(|k| crate::optimizer::is_key(x, k));
                     let hit = match c {
+                        c if !search.is_empty() => cols.iter().enumerate().find_map(|(k, key)| {
+                            let (strategy, v, left) = crate::gist::clause_of(method, c, key, &|_| true)?;
+                            search.iter().any(|s| s.column == k && s.strategy == strategy && s.value == *v).then_some((k, left))
+                        }),
                         BExpr::Cmp { op: CmpOp::Eq, left: a, right: b } if keys.len() == 1 => match (side(a), side(b)) {
                             (_, Some(k)) if keys[0].get(k) == Some(&**a) => Some((k, false)),
                             (Some(k), _) if keys[0].get(k) == Some(&**b) => Some((k, true)),
@@ -2588,6 +2594,10 @@ impl Printer<'_> {
                 Prop::Scan(q) => {
                     let s = self.quals(q, self.o.verbose);
                     self.w.text(label, &s);
+                    // (with a filter too, it is not known which removed them)
+                    if *label == "Recheck Cond" && ex.filter.is_empty() {
+                        say_removed(self, "Index Recheck");
+                    }
                 }
                 Prop::Upper(q) => {
                     let s = self.quals(q, upper);

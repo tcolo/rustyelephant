@@ -20,6 +20,9 @@ use std::sync::{Arc, OnceLock};
 pub const KIND_MCV: i16 = 1;
 pub const KIND_HISTOGRAM: i16 = 2;
 pub const KIND_CORRELATION: i16 = 3;
+/// STATISTIC_KIND_MCELEM and STATISTIC_KIND_DECHIST
+pub const KIND_ELEMENTS: i16 = 4;
+pub const KIND_DISTINCT_COUNTS: i16 = 5;
 pub const KIND_RANGE_LENGTHS: i16 = 6;
 pub const KIND_RANGE_BOUNDS: i16 = 7;
 
@@ -641,7 +644,24 @@ fn columns_of(t: &Table, only: &[String], rows: &[Row], total: f64, target: usiz
 /// compute_scalar_stats(), compute_distinct_stats() and
 /// compute_trivial_stats(). `computed`: the values are not from a table,
 /// where they have shorter headers
-pub fn column<'v>(name: &str, ty: &DataType, values: impl Iterator<Item = &'v Datum>, sampled: usize, total: f64, target: usize, inherited: bool, computed: bool) -> Option<ColumnStats> {
+pub fn column<'v>(name: &str, ty: &DataType, values: impl Iterator<Item = &'v Datum> + Clone, sampled: usize, total: f64, target: usize, inherited: bool, computed: bool) -> Option<ColumnStats> {
+    let mut s = scalar(name, ty, values.clone(), sampled, total, target, inherited, computed)?;
+    // array_typanalyze()
+    if let DataType::Array(elem) = crate::pgtype::base_type(ty) {
+        let elem = crate::pgtype::base_type(&elem);
+        let hashed = || matches!(crate::opclasscmds::default_class(crate::opclasscmds::HASH, elem.oid()), Ok(Some(_)));
+        if crate::analyze::has_order(&elem)
+            && hashed()
+            && let Ok(eq) = crate::pgcat::parse_oper::oper("=", elem.oid(), elem.oid())
+        {
+            s.slots.extend(crate::arraysel::slots(values, eq.oid, target));
+        }
+    }
+    Some(s)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scalar<'v>(name: &str, ty: &DataType, values: impl Iterator<Item = &'v Datum> + Clone, sampled: usize, total: f64, target: usize, inherited: bool, computed: bool) -> Option<ColumnStats> {
     let base = crate::pgtype::base_type(ty);
     let row = crate::pgcat::type_row(base.oid())?;
     let varlena = row.len == -1;
@@ -757,6 +777,7 @@ pub fn column<'v>(name: &str, ty: &DataType, values: impl Iterator<Item = &'v Da
 pub fn slot_type(kind: i16, ty: &DataType) -> DataType {
     match (kind, crate::pgtype::base_type(ty)) {
         (KIND_RANGE_LENGTHS, _) => DataType::Float8,
+        (KIND_ELEMENTS, base) => base.elem_type().unwrap_or(base),
         (KIND_RANGE_BOUNDS, DataType::Multirange(o)) => DataType::Range(crate::pgcat::get_multirange_range(o)),
         _ => ty.clone(),
     }

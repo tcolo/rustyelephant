@@ -461,6 +461,8 @@ pub enum Plan {
         /// bounds of the key column after those, over the left row, too
         lower: Option<(BExpr, bool)>,
         upper: Option<(BExpr, bool)>,
+        /// what other access methods look for, over the left row
+        search: Vec<crate::gist::SearchExpr>,
         /// the conditions of the inner scan, over the joined row
         own: Option<BExpr>,
         /// what the inner scan found is kept for rows with the same values

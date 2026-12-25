@@ -69,10 +69,10 @@ fn plan(p: &mut Plan, need: &Need) {
             plan(left, &l);
             plan(right, &r);
         }
-        Plan::IndexNestLoop { left, keys, lower, upper, own, memo, qual, left_width, rel, .. } => {
+        Plan::IndexNestLoop { left, keys, lower, upper, search, own, memo, qual, left_width, rel, .. } => {
             let (l, r) = sides(&and(need, own.iter().chain(&*qual)), *left_width);
             scan(rel, &r);
-            let l = and(&l, keys.iter().flatten().chain(lower.iter().chain(&*upper).map(|b| &b.0)).chain(memo.iter().flat_map(|m| &m.keys)));
+            let l = and(&l, keys.iter().flatten().chain(lower.iter().chain(&*upper).map(|b| &b.0)).chain(search.iter().map(|s| &s.value)).chain(memo.iter().flat_map(|m| &m.keys)));
             plan(left, &l);
         }
         Plan::Append(a) => {
