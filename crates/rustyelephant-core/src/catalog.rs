@@ -221,6 +221,13 @@ pub struct IndexMore {
     pub method: u32,
     /// WITHOUT OVERLAPS
     pub period: bool,
+    /// INCLUDE: columns that the entries have beside the key
+    pub include: Vec<usize>,
+    pub nulls_not_distinct: bool,
+    /// WITH (...)
+    pub with: Vec<crate::reloptions::RelOption>,
+    /// the replica identity of the table (indisreplident)
+    pub replident: bool,
 }
 
 /// What is not the default of an index's column. The entries are ordered
@@ -248,8 +255,12 @@ impl IndexOption {
 impl IndexMore {
     /// None if there is nothing in it
     pub fn settled(self) -> Option<std::sync::Arc<IndexMore>> {
-        let some = self.method != 0 || !self.exprs.is_empty() || self.pred.is_some() || self.options.iter().any(|o| *o != IndexOption::default());
+        let some = self.method != 0 || !self.exprs.is_empty() || self.pred.is_some() || self.options.iter().any(|o| *o != IndexOption::default()) || self.period || self.has_tail();
         some.then(|| std::sync::Arc::new(self))
+    }
+
+    fn has_tail(&self) -> bool {
+        !self.include.is_empty() || self.nulls_not_distinct || !self.with.is_empty() || self.replident
     }
 
     pub fn each_expr(&self) -> impl Iterator<Item = &ast::Expr> {
@@ -267,6 +278,20 @@ impl Index {
         self.more.as_ref().is_none_or(|m| m.method == 0 && m.exprs.is_empty() && m.pred.is_none() && m.options.iter().all(|o| o.collation.is_none() && !o.own()))
     }
 
+    pub fn include(&self) -> &[usize] {
+        self.more.as_ref().map_or(&[], |m| &m.include)
+    }
+
+    /// NULLS NOT DISTINCT
+    pub fn equal_nulls(&self) -> bool {
+        self.more.as_ref().is_some_and(|m| m.nulls_not_distinct)
+    }
+
+    /// Can a row with this key be in conflict with another one?
+    pub fn may_repeat(&self, key: &[Datum]) -> bool {
+        self.equal_nulls() || !key.iter().any(|d| d.is_null())
+    }
+
     /// The access method
     pub fn method(&self) -> u32 {
         self.more.as_ref().map_or(0, |m| m.method).max(crate::opclasscmds::BTREE)
@@ -278,7 +303,7 @@ impl Index {
 
     /// Does it have a column, also in an expression?
     pub fn uses(&self, t: &Table, column: usize) -> bool {
-        self.columns.contains(&column) || self.exprs().any(|e| crate::ri::check_columns(t, e).contains(&t.columns[column].name))
+        self.columns.contains(&column) || self.include().contains(&column) || self.exprs().any(|e| crate::ri::check_columns(t, e).contains(&t.columns[column].name))
     }
 }
 
@@ -304,6 +329,10 @@ pub struct Table {
     pub bound: Option<std::sync::Arc<ast::BoundSpec>>,
     /// a partitioned table's primary key: not all partitions have it
     pub pk_invalid: bool,
+    /// WITH (...)
+    pub options: Vec<crate::reloptions::RelOption>,
+    /// relreplident
+    pub replident: char,
 }
 
 /// A view (relkind 'v'): its query, rebound wherever the view is used

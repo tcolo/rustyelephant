@@ -305,7 +305,7 @@ impl<'a> Parser<'a> {
                     let mut s = self.select_stmt()?;
                     // SELECT ... INTO name: CREATE TABLE AS
                     if let Some((name, _)) = s.into.take() {
-                        return Ok(Statement::CreateTableAs { name, if_not_exists: false, columns: vec![], query: Box::new(s), with_data: true, select_into: true, on_commit: OnCommit::None });
+                        return Ok(Statement::CreateTableAs { name, if_not_exists: false, columns: vec![], query: Box::new(s), with_data: true, select_into: true, on_commit: OnCommit::None, options: vec![] });
                     }
                     Ok(Statement::Select(Box::new(s)))
                 }
@@ -1225,11 +1225,11 @@ impl<'a> Parser<'a> {
         let name = self.qualified_name()?;
         if self.is_kw("with") || self.is_kw("without") {
             // (of CREATE TABLE AS: a table without columns has parentheses)
-            self.table_options()?;
-            return self.create_table_as(name, if_not_exists, vec![]);
+            let options = self.table_options()?;
+            return self.create_table_as(name, if_not_exists, vec![], options);
         }
         if self.is_kw("as") || (self.is_kw("on") && self.is_kw_at(1, "commit")) {
-            return self.create_table_as(name, if_not_exists, vec![]);
+            return self.create_table_as(name, if_not_exists, vec![], vec![]);
         }
         // create_as_target: name (col, ...) AS ... -- a list of bare names
         // is a CREATE TABLE AS column list, not column definitions
@@ -1240,9 +1240,9 @@ impl<'a> Parser<'a> {
                 if self.peek_at(k - 1) == &Token::RParen {
                     if self.peek() == &Token::LParen {
                         let columns = self.paren_ident_list()?;
-                        self.table_options()?;
+                        let options = self.table_options()?;
                         if self.is_kw("as") || self.is_kw("on") {
-                            return self.create_table_as(name, if_not_exists, columns);
+                            return self.create_table_as(name, if_not_exists, columns, options);
                         }
                         return Err(self.syntax_error());
                     }
@@ -1351,9 +1351,19 @@ impl<'a> Parser<'a> {
             self.table_options()?;
             return Err(PgError::new(code::WRONG_OBJECT_TYPE, "cannot specify storage parameters for a partitioned table").with_hint("Specify storage parameters for its leaf partitions instead."));
         }
-        self.table_options()?;
+        let options = self.table_options()?;
+        // rustyelephant extension, in stored definitions
+        let replident = if self.is_replica_identity() {
+            Some(match self.next() {
+                Token::Word(w) if w == "full" => 'f',
+                Token::Word(w) if w == "nothing" => 'n',
+                _ => 'i',
+            })
+        } else {
+            None
+        };
         let on_commit = self.on_commit()?;
-        Ok(Statement::CreateTable(CreateTableStmt { name, loc: name_loc, on_commit, if_not_exists, columns, constraints, source, comments, likes, inherits, of, bound, partition_by, parents }))
+        Ok(Statement::CreateTable(CreateTableStmt { name, loc: name_loc, on_commit, if_not_exists, columns, constraints, source, comments, likes, inherits, of, bound, partition_by, parents, options, replident }))
     }
 
     /// TableLikeClause
@@ -1503,17 +1513,24 @@ impl<'a> Parser<'a> {
     }
 
     /// OptWith: WITH reloptions, or WITHOUT OIDS
-    fn table_options(&mut self) -> PgResult<()> {
+    fn table_options(&mut self) -> PgResult<Vec<crate::reloptions::RelOption>> {
         if self.is_kw("without") && self.is_kw_at(1, "oids") {
             self.next();
             self.next();
-            return Ok(());
+            return Ok(vec![]);
         }
         if !self.is_kw("with") || self.peek_at(1) != &Token::LParen {
-            return Ok(());
+            return Ok(vec![]);
         }
         self.next();
-        self.next();
+        let options = self.rel_options()?;
+        crate::reloptions::check_table_options(&options)?;
+        Ok(options)
+    }
+
+    /// reloptions: '(' reloption_list ')'
+    fn rel_options(&mut self) -> PgResult<Vec<crate::reloptions::RelOption>> {
+        self.expect(&Token::LParen)?;
         let mut options = Vec::new();
         loop {
             let (mut namespace, mut name) = (None, self.label()?);
@@ -1536,7 +1553,56 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(&Token::RParen)?;
-        crate::reloptions::check_table_options(&options)
+        Ok(options)
+    }
+
+    /// opt_unique_null_treatment
+    fn null_treatment(&mut self) -> PgResult<bool> {
+        if !self.is_kw("nulls") || !(self.is_kw_at(1, "distinct") || self.is_kw_at(1, "not")) {
+            return Ok(false);
+        }
+        self.next();
+        let not = self.eat_kw("not");
+        self.expect_kw("distinct")?;
+        Ok(not)
+    }
+
+    /// opt_definition and opt_reloptions of an index
+    fn index_options(&mut self) -> PgResult<Vec<crate::reloptions::RelOption>> {
+        if self.is_kw("with") && self.peek_at(1) == &Token::LParen {
+            self.next();
+            return self.rel_options();
+        }
+        Ok(vec![])
+    }
+
+    /// opt_c_include and opt_definition of a key constraint
+    fn key_tail(&mut self, nulls_not_distinct: bool) -> PgResult<IndexTail> {
+        let mut include = Vec::new();
+        if self.eat_kw("include") {
+            include = self.paren_ident_list()?.into_iter().map(|n| IndexElem { name: Some(n), ..Default::default() }).collect();
+        }
+        Ok(IndexTail { include, nulls_not_distinct, with: self.index_options()?, replident: false })
+    }
+
+    /// rustyelephant extension, in stored definitions
+    fn is_replica_identity(&mut self) -> bool {
+        let is = self.is_kw("replica") && self.is_kw_at(1, "identity");
+        if is {
+            self.next();
+            self.next();
+        }
+        is
+    }
+
+    /// ExistingIndex
+    fn existing_index(&mut self) -> PgResult<Option<String>> {
+        if !self.is_kw("using") || !self.is_kw_at(1, "index") {
+            return Ok(None);
+        }
+        self.next();
+        self.next();
+        self.ident().map(Some)
     }
 
     /// [CONSTRAINT name] PRIMARY KEY (cols) | UNIQUE (cols)
@@ -1545,15 +1611,30 @@ impl<'a> Parser<'a> {
         let name = if self.eat_kw("constraint") { Some(self.ident()?) } else { None };
         if self.eat_kw("primary") {
             self.expect_kw("key")?;
+            if let Some(i) = self.existing_index()? {
+                let mut tc = TableConstraint { name, loc, primary: true, using_index: Some(i), ..Default::default() };
+                self.constraint_attrs(&mut tc, "PRIMARY KEY constraints", true)?;
+                return Ok(tc);
+            }
             let (columns, period) = self.key_columns()?;
+            let mut tail = self.key_tail(false)?;
             let parent = self.parent_index()?;
-            let mut tc = TableConstraint { name, loc, primary: true, columns, period, parent, invalid: self.eat_kw("invalid"), ..Default::default() };
+            let invalid = self.eat_kw("invalid");
+            tail.replident = self.is_replica_identity();
+            let mut tc = TableConstraint { name, loc, primary: true, columns, period, parent, invalid, tail, ..Default::default() };
             self.constraint_attrs(&mut tc, "PRIMARY KEY constraints", true)?;
             return Ok(tc);
         }
         if self.eat_kw("unique") {
+            if let Some(i) = self.existing_index()? {
+                let mut tc = TableConstraint { name, loc, using_index: Some(i), ..Default::default() };
+                self.constraint_attrs(&mut tc, "UNIQUE constraints", true)?;
+                return Ok(tc);
+            }
+            let nulls = self.null_treatment()?;
             let (columns, period) = self.key_columns()?;
-            let mut tc = TableConstraint { name, loc, columns, period, parent: self.parent_index()?, ..Default::default() };
+            let tail = self.key_tail(nulls)?;
+            let mut tc = TableConstraint { name, loc, columns, period, tail, parent: self.parent_index()?, ..Default::default() };
             self.constraint_attrs(&mut tc, "UNIQUE constraints", true)?;
             return Ok(tc);
         }
@@ -1602,11 +1683,9 @@ impl<'a> Parser<'a> {
             } else {
                 let method = if self.eat_kw("using") { self.ident()? } else { String::new() };
                 let elems = self.index_elems(true)?;
-                if self.is_kw("include") || self.is_kw("with") {
-                    return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "INCLUDE and WITH of an index are not implemented yet"));
-                }
+                let tail = self.key_tail(false)?;
                 let pred = if self.eat_kw("where") { Some(self.paren_expr()?) } else { None };
-                tc.exclude = Some(Box::new(CreateIndexStmt { name: None, table: String::new(), method, elems, pred, unique: false, if_not_exists: false, only: false, parent: 0, invalid: false, period: false }));
+                tc.exclude = Some(Box::new(CreateIndexStmt { name: None, table: String::new(), method, elems, pred, unique: false, if_not_exists: false, only: false, parent: 0, invalid: false, period: false, tail }));
             }
             self.constraint_attrs(&mut tc, "EXCLUDE constraints", true)?;
             return Ok(tc);
@@ -2097,7 +2176,12 @@ impl<'a> Parser<'a> {
                 let to = self.ident()?;
                 return Ok(Statement::AlterIndexRename { name: table, to, if_exists });
             }
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "only ALTER INDEX ... RENAME TO is implemented yet"));
+            if (self.is_kw("set") || self.is_kw("reset")) && self.peek_at(1) == &Token::LParen {
+                let reset = self.is_kw("reset");
+                self.next();
+                return Ok(Statement::AlterIndexOptions { name: table, if_exists, options: self.rel_options()?, reset });
+            }
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "only RENAME TO, SET (...), RESET (...) and ATTACH PARTITION of ALTER INDEX are implemented yet"));
         }
         if self.eat_kw("rename") {
             let action = if self.eat_kw("to") {
@@ -2260,6 +2344,30 @@ impl<'a> Parser<'a> {
                 TriggerSet::Named(self.ident()?)
             };
             return Ok(AlterAction::EnableTrigger { which, state });
+        }
+        if (self.is_kw("set") || self.is_kw("reset")) && self.peek_at(1) == &Token::LParen {
+            let reset = self.is_kw("reset");
+            self.next();
+            return Ok(AlterAction::SetRelOptions { options: self.rel_options()?, reset });
+        }
+        if self.is_kw("replica") && self.is_kw_at(1, "identity") {
+            self.next();
+            self.next();
+            // replica_identity
+            let kind = match self.next() {
+                Token::Word(w) if w == "nothing" => 'n',
+                Token::Word(w) if w == "full" => 'f',
+                Token::Word(w) if w == "default" => 'd',
+                Token::Word(w) if w == "using" => {
+                    self.expect_kw("index")?;
+                    return Ok(AlterAction::ReplicaIdentity { kind: 'i', index: Some(self.ident()?) });
+                }
+                _ => {
+                    self.i -= 1;
+                    return Err(self.syntax_error());
+                }
+            };
+            return Ok(AlterAction::ReplicaIdentity { kind, index: None });
         }
         if self.eat_kw("validate") {
             self.expect_kw("constraint")?;
@@ -2425,7 +2533,7 @@ impl<'a> Parser<'a> {
             }
             _ => {}
         }
-        let mut col = ColumnDef { name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial, pk_name: None, unique_name: None, key_defer: Default::default(), seq_name: None, generated: None, identity: None, owned_seq: None, owned_seq_comment: None, not_null_name: None, constraints: vec![], typeless, loc, inherited: self.inherited()?, not_null_inherited: Default::default(), not_null_no_inherit: false };
+        let mut col = ColumnDef { name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial, pk_name: None, unique_name: None, key_defer: Default::default(), key_tail: Default::default(), seq_name: None, generated: None, identity: None, owned_seq: None, owned_seq_comment: None, not_null_name: None, constraints: vec![], typeless, loc, inherited: self.inherited()?, not_null_inherited: Default::default(), not_null_no_inherit: false };
         // rustyelephant extension, used in stored definitions: the name of a
         // serial column's sequence after a rename
         if serial && self.is_kw("sequence") && self.is_kw_at(1, "name") {
@@ -2662,8 +2770,11 @@ impl<'a> Parser<'a> {
                 col.primary_key = true;
                 col.not_null = true;
                 last_con = 4;
+                col.key_tail[0].with = self.index_options()?;
             } else if self.eat_kw("unique") {
                 col.unique = true;
+                col.key_tail[1].nulls_not_distinct = self.null_treatment()?;
+                col.key_tail[1].with = self.index_options()?;
                 last_con = 5;
             } else if self.eat_kw("default") {
                 if conflict.is_none() {
@@ -3768,9 +3879,9 @@ impl<'a> Parser<'a> {
         let (table, only, _) = self.relation_expr()?;
         let method = if self.eat_kw("using") { self.ident()? } else { String::new() };
         let elems = self.index_elems(false)?;
-        if self.is_kw("include") || self.is_kw("with") {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "INCLUDE and WITH of an index are not implemented yet"));
-        }
+        let include = if self.eat_kw("include") { self.index_elems(false)? } else { vec![] };
+        let nulls_not_distinct = self.null_treatment()?;
+        let with = self.index_options()?;
         let pred = if self.eat_kw("where") { Some(self.expr()?) } else { None };
         let parent = self.parent_index()?;
         // rustyelephant extension, in stored definitions
@@ -3780,7 +3891,8 @@ impl<'a> Parser<'a> {
             self.next();
             self.next();
         }
-        Ok(Statement::CreateIndex(CreateIndexStmt { name, table, method, elems, pred, unique, if_not_exists, only, parent, invalid, period }))
+        let tail = IndexTail { include, nulls_not_distinct, with, replident: self.is_replica_identity() };
+        Ok(Statement::CreateIndex(CreateIndexStmt { name, table, method, elems, pred, unique, if_not_exists, only, parent, invalid, period, tail }))
     }
 
     /// interval field qualifier: YEAR | MONTH | DAY | HOUR | MINUTE | SECOND [TO ...]
@@ -4680,7 +4792,7 @@ impl<'a> Parser<'a> {
     }
 
     /// CreateAsStmt: ... AS SelectStmt [WITH [NO] DATA]
-    fn create_table_as(&mut self, name: String, if_not_exists: bool, columns: Vec<String>) -> PgResult<Statement> {
+    fn create_table_as(&mut self, name: String, if_not_exists: bool, columns: Vec<String>, options: Vec<crate::reloptions::RelOption>) -> PgResult<Statement> {
         let on_commit = self.on_commit()?;
         self.expect_kw("as")?;
         if !(self.is_kw("select") || self.is_kw("values") || self.is_kw("with") || self.is_kw("table") || self.peek() == &Token::LParen) {
@@ -4693,7 +4805,7 @@ impl<'a> Parser<'a> {
             with_data = !self.eat_kw("no");
             self.expect_kw("data")?;
         }
-        Ok(Statement::CreateTableAs { name, if_not_exists, columns, query: Box::new(query), with_data, select_into: false, on_commit })
+        Ok(Statement::CreateTableAs { name, if_not_exists, columns, query: Box::new(query), with_data, select_into: false, on_commit, options })
     }
 
     /// PreparableStmt, in a WITH clause

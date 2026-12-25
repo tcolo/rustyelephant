@@ -91,7 +91,7 @@ pub fn expand(cat: &Catalog, info: &SessionInfo, c: &CreateTableStmt) -> PgResul
                     Some(primary) => {
                         // transformIndexConstraints(): the same one twice is one
                         let tc = TableConstraint { loc: l.loc, ..constraint_of(t, &i, primary) };
-                        if tc.exclude.is_some() || !out.constraints.iter().any(|x| x.check.is_none() && x.fk.is_none() && x.exclude.is_none() && !x.not_null && x.columns == tc.columns && x.primary == primary && x.period == tc.period) {
+                        if tc.exclude.is_some() || !out.constraints.iter().any(|x| x.check.is_none() && x.fk.is_none() && x.exclude.is_none() && !x.not_null && x.columns == tc.columns && x.primary == primary && x.period == tc.period && x.tail.include == tc.tail.include && (x.deferrable, x.initially_deferred) == (tc.deferrable, tc.initially_deferred)) {
                             out.constraints.push(tc);
                         }
                     }
@@ -167,7 +167,14 @@ pub fn index_stmt(t: &Table, i: &crate::inherit::AnIndex) -> CreateIndexStmt {
         parent: 0,
         invalid: false,
         period: false,
+        tail: tail_of(t, i),
     }
+}
+
+fn tail_of(t: &Table, i: &crate::inherit::AnIndex) -> IndexTail {
+    let Some(m) = &i.more else { return IndexTail::default() };
+    let include = m.include.iter().map(|&c| IndexElem { name: Some(t.columns[c].name.clone()), ..Default::default() }).collect();
+    IndexTail { include, nulls_not_distinct: m.nulls_not_distinct, with: m.with.clone(), replident: false }
 }
 
 /// The same for the constraint that an index belongs to
@@ -179,6 +186,7 @@ pub fn constraint_of(t: &Table, i: &crate::inherit::AnIndex, primary: bool) -> T
     } else {
         tc.columns = i.columns.iter().filter_map(|&k| t.columns.get(k)).map(|c| c.name.clone()).collect();
         tc.period = i.more.as_ref().is_some_and(|m| m.period);
+        tc.tail = tail_of(t, i);
     }
     tc
 }

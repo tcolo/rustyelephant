@@ -55,7 +55,7 @@ impl UniqueConstraint {
 /// The entries that are in the way of one with these values. None: with a
 /// NULL there are none
 pub fn conflicts(more: &IndexMore, vals: &[Datum]) -> Option<KeyRange> {
-    if vals.iter().any(Datum::is_null) {
+    if !more.excludes() || vals.iter().any(Datum::is_null) {
         return None;
     }
     let search = more.options.iter().zip(vals).enumerate().filter_map(|(column, (o, v))| Some(Search { column, strategy: strategy(o.excl?)?, value: v.clone() })).collect();
@@ -130,7 +130,7 @@ pub fn add(cat: &Catalog, info: &SessionInfo, t: &mut Table, tc: &TableConstrain
         }
         None => {
             // ChooseIndexName()
-            let cols = indexing::column_names(t, &columns, more.as_deref()).join("_");
+            let cols = indexing::column_names(t, &indexing::all_columns(&columns, more.as_deref()), more.as_deref()).join("_");
             crate::engine::choose_constraint_name(names::bare(&t.name), Some(&cols), "excl", &|n| taken(t, n), &[])
         }
     };

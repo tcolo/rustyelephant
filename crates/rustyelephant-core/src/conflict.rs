@@ -223,7 +223,11 @@ impl Arbiter<'_> {
             },
             _ => self.columns().iter().map(|&c| r[c].clone()).collect(),
         };
-        Ok((!k.iter().any(Datum::is_null)).then_some(k))
+        let may = match self {
+            Arbiter::Index(i, _) => i.may_repeat(&k),
+            _ => !k.iter().any(Datum::is_null),
+        };
+        Ok(may.then_some(k))
     }
 
     /// infer_arbiter_indexes(): is it the index that the clause means?

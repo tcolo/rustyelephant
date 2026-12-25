@@ -10,6 +10,7 @@ enum Kind {
     Int(i64, i64),
     Real(f64, f64),
     IndexCleanup,
+    Buffering,
 }
 
 const MAX: i64 = i32::MAX as i64;
@@ -46,10 +47,78 @@ const TABLE: &[(&str, bool, Kind)] = &[
 ];
 
 /// One parameter: [namespace.]name [= value]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RelOption {
     pub namespace: Option<String>,
     pub name: String,
     pub value: Option<String>,
+}
+
+/// The same for the access methods
+fn of_index(method: u32) -> &'static [(&'static str, Kind)] {
+    use crate::opclasscmds::{BTREE, GIN, GIST, HASH, SPGIST};
+    match method {
+        BTREE => &[("deduplicate_items", Kind::Bool), ("fillfactor", Kind::Int(10, 100)), ("vacuum_cleanup_index_scale_factor", Kind::Real(0.0, 1e10))],
+        GIST => &[("fillfactor", Kind::Int(10, 100)), ("buffering", Kind::Buffering)],
+        HASH | SPGIST => &[("fillfactor", Kind::Int(10, 100))],
+        GIN => &[("fastupdate", Kind::Bool), ("gin_pending_list_limit", Kind::Int(64, MAX / 1024 * 1024))],
+        _ => &[],
+    }
+}
+
+/// index_reloptions()
+pub fn check_index_options(method: u32, options: &[RelOption]) -> PgResult<()> {
+    if let Some(ns) = options.iter().find_map(|o| o.namespace.as_deref()) {
+        return Err(invalid(format!("unrecognized parameter namespace \"{ns}\"")));
+    }
+    for (i, o) in options.iter().enumerate() {
+        let Some((name, kind)) = of_index(method).iter().find(|t| t.0 == o.name) else {
+            return Err(invalid(format!("unrecognized parameter \"{}\"", o.name)));
+        };
+        if options[..i].iter().any(|p| p.name == o.name) {
+            return Err(invalid(format!("parameter \"{name}\" specified more than once")));
+        }
+        check_value(name, kind, o.value.as_deref().unwrap_or("true"))?;
+    }
+    Ok(())
+}
+
+/// transformRelOptions(): those that were there, changed by SET or RESET
+pub fn changed(old: &[RelOption], given: &[RelOption], reset: bool) -> PgResult<Vec<RelOption>> {
+    let mut out: Vec<RelOption> = old.iter().filter(|o| !given.iter().any(|g| g.name == o.name && g.namespace == o.namespace)).cloned().collect();
+    if reset {
+        if given.iter().any(|g| g.value.is_some()) {
+            return Err(PgError::new(code::SYNTAX_ERROR, "RESET must not include values for parameters"));
+        }
+    } else {
+        out.extend(given.iter().cloned());
+    }
+    Ok(out)
+}
+
+/// The options as they are stored in definitions
+pub fn stored(options: &[RelOption]) -> String {
+    if options.is_empty() {
+        return String::new();
+    }
+    let q = crate::syscat::quote_ident;
+    let one = |o: &RelOption| format!("{}{}{}", o.namespace.as_ref().map_or(String::new(), |n| q(n) + "."), q(&o.name), o.value.as_ref().map_or(String::new(), |v| format!(" = {}", crate::sequence::quote_literal(v))));
+    format!(" WITH ({})", options.iter().map(one).collect::<Vec<_>>().join(", "))
+}
+
+/// pg_class.reloptions, of the relation itself or of its TOAST table
+pub fn shown(options: &[RelOption], toast: bool) -> Vec<String> {
+    options.iter().filter(|o| o.namespace.is_some() == toast && o.name != "oids").map(|o| format!("{}={}", o.name, o.value.as_deref().unwrap_or("true"))).collect()
+}
+
+/// flatten_reloptions()
+pub fn flat(options: &[RelOption]) -> String {
+    let one = |o: &RelOption| {
+        let v = o.value.as_deref().unwrap_or("true");
+        let q = crate::pgcat::quote_identifier(v);
+        format!("{}={}", crate::pgcat::quote_identifier(&o.name), if q == v { q } else { crate::sequence::quote_literal(v) })
+    };
+    options.iter().filter(|o| o.namespace.is_none()).map(one).collect::<Vec<_>>().join(", ")
 }
 
 fn invalid(m: String) -> PgError {
@@ -113,6 +182,13 @@ fn check_value(name: &str, kind: &Kind, value: &str) -> PgResult<()> {
         Kind::Real(min, max) => {
             let v = value.parse::<f64>().map_err(|_| invalid(format!("invalid value for floating point option \"{name}\": {value}")))?;
             bounds((*min..=*max).contains(&v), format!("{min:.6}"), format!("{max:.6}"))
+        }
+        Kind::Buffering => {
+            if ["on", "off", "auto"].iter().any(|x| x.eq_ignore_ascii_case(value)) {
+                Ok(())
+            } else {
+                Err(invalid(format!("invalid value for enum option \"{name}\": {value}")).with_detail("Valid values are \"on\", \"off\", and \"auto\"."))
+            }
         }
         Kind::IndexCleanup => {
             if ["auto", "on", "off", "true", "false", "yes", "no", "1", "0"].iter().any(|x| x.eq_ignore_ascii_case(value)) {

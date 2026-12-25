@@ -124,6 +124,58 @@ fn in_table(e: &BExpr, oid: u32) -> BExpr {
     e.transform(&mut |x| matches!(x, BExpr::TableOid).then_some(BExpr::Const(Datum::Oid(oid))))
 }
 
+/// The values of the columns that an index includes
+pub fn included(i: &Index, row: &Row) -> Row {
+    i.include().iter().map(|&c| row[c].clone()).collect()
+}
+
+/// The columns of the key, then those that are included
+pub fn all_columns(columns: &[usize], more: Option<&IndexMore>) -> Vec<usize> {
+    columns.iter().chain(more.iter().flat_map(|m| &m.include)).copied().collect()
+}
+
+/// The index of a partition for one of its parent: the columns by name
+pub fn for_child(more: &Option<Arc<IndexMore>>, p: &Table, c: &Table) -> Option<Arc<IndexMore>> {
+    let mut m = (**more.as_ref()?).clone();
+    m.include = m.include.iter().filter_map(|&k| c.column_index(&p.columns[k].name)).collect();
+    m.replident = false;
+    m.settled()
+}
+
+/// ComputeIndexAttrs() for the columns of INCLUDE
+fn include(t: &Table, ci: &CreateIndexStmt) -> PgResult<Vec<usize>> {
+    let mut out = Vec::new();
+    for e in &ci.tail.include {
+        let bad = |m: &str| Err(errpos(PgError::new("42P17", m), e.loc.get()));
+        let Some(n) = &e.name else {
+            return Err(errpos(PgError::new(code::FEATURE_NOT_SUPPORTED, "expressions are not supported in included columns"), e.loc.get()));
+        };
+        let Some(c) = t.column_index(n) else {
+            if SYSTEM.contains(&n.as_str()) {
+                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "index creation on system columns is not supported"));
+            }
+            if ci.elems.iter().any(|e| e.excl.is_some()) {
+                return Err(PgError::new(code::UNDEFINED_COLUMN, format!("column \"{n}\" named in key does not exist")));
+            }
+            return Err(errpos(PgError::new(code::UNDEFINED_COLUMN, format!("column \"{n}\" does not exist")), e.loc.get()));
+        };
+        if e.collation.is_some() {
+            return bad("including column does not support a collation");
+        }
+        if e.opclass.is_some() {
+            return bad("including column does not support an operator class");
+        }
+        if e.desc {
+            return bad("including column does not support ASC/DESC options");
+        }
+        if e.nulls_first.is_some() {
+            return bad("including column does not support NULLS FIRST/LAST options");
+        }
+        out.push(c);
+    }
+    Ok(out)
+}
+
 /// The values of a row in an index of its table
 pub fn values(storage: &Storage, txn: &Txn, by: By, t: &Table, i: &Index, row: &Row) -> PgResult<Option<Vec<Datum>>> {
     if i.more.is_none() {
@@ -143,6 +195,10 @@ pub fn stored(t: &Table, ci: &CreateIndexStmt) -> Option<(Vec<usize>, Option<Arc
     let mut columns = Vec::new();
     let method = crate::opclasscmds::index_method(&ci.method).ok()?;
     let mut more = IndexMore { pred: ci.pred.clone(), method: if method == crate::opclasscmds::BTREE { 0 } else { method }, period: ci.period, ..Default::default() };
+    for e in &ci.tail.include {
+        more.include.push(t.column_index(e.name.as_ref()?)?);
+    }
+    (more.nulls_not_distinct, more.with, more.replident) = (ci.tail.nulls_not_distinct, ci.tail.with.clone(), ci.tail.replident);
     for e in &ci.elems {
         match (&e.name, &e.expr) {
             (Some(n), _) => columns.push(t.column_index(n)?),
@@ -182,6 +238,9 @@ pub fn define(cat: &Catalog, info: &SessionInfo, t: &Table, ci: &CreateIndexStmt
     let cannot = |what: &str| Err(not_yet(&format!("access method \"{}\" does not support {what}", crate::opclasscmds::method_name(method))));
     if ci.unique && method != BTREE {
         return cannot("unique indexes");
+    }
+    if !ci.tail.include.is_empty() && !matches!(method, BTREE | crate::opclasscmds::GIST | SPGIST) {
+        return cannot("included columns");
     }
     if ci.elems.len() > 1 && matches!(method, HASH | SPGIST) {
         return cannot("multicolumn indexes");
@@ -298,7 +357,11 @@ pub fn define(cat: &Catalog, info: &SessionInfo, t: &Table, ci: &CreateIndexStmt
         let excl = e.excl.as_ref().map(|op| crate::exclusion::operator(op, &ty, &class)).transpose()?;
         more.options.push(IndexOption { desc: e.desc, nulls_first: e.nulls_first.unwrap_or(e.desc), collation, opclass, excl });
     }
-    crate::generated::check_index(t, &columns, "indexes")?;
+    more.include = include(t, ci)?;
+    more.nulls_not_distinct = ci.tail.nulls_not_distinct && ci.unique;
+    crate::reloptions::check_index_options(method, &ci.tail.with)?;
+    more.with = ci.tail.with.clone();
+    crate::generated::check_index(t, &all_columns(&columns, Some(&more)), "indexes")?;
     if more.exprs.iter().chain(&more.pred).any(|e| crate::generated::reference(t, e, "v", crate::generated::has(t, crate::generated::VIRTUAL)).is_some()) {
         return Err(not_yet("indexes on virtual generated columns are not supported"));
     }
@@ -392,6 +455,25 @@ pub fn column_defs(t: &Table, columns: &[usize], more: Option<&IndexMore>, prett
             if call { s } else { format!("({s})") }
         })
         .collect()
+}
+
+/// What a definition has after the columns of the key, before WHERE
+pub fn tail_sql(t: &Table, more: Option<&IndexMore>, stored: bool) -> String {
+    let Some(m) = more else { return String::new() };
+    let mut s = String::new();
+    if !m.include.is_empty() {
+        let q = if stored { crate::syscat::quote_ident } else { |s: &str| crate::pgcat::quote_identifier(s) };
+        s.push_str(&format!(" INCLUDE ({})", m.include.iter().map(|&c| q(&t.columns[c].name)).collect::<Vec<_>>().join(", ")));
+    }
+    if m.nulls_not_distinct {
+        s.push_str(" NULLS NOT DISTINCT");
+    }
+    if stored {
+        s.push_str(&crate::reloptions::stored(&m.with));
+    } else if !m.with.is_empty() {
+        s.push_str(&format!(" WITH ({})", crate::reloptions::flat(&m.with)));
+    }
+    s
 }
 
 /// "(a, lower(b))" of the messages about a key

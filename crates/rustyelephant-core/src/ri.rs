@@ -573,7 +573,7 @@ fn keys(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
                 _ => continue,
             };
             let Some(key) = values(new)? else { continue };
-            if key.iter().any(Datum::is_null) || old.map(values).transpose()?.flatten().is_some_and(|k| same(&k, &key)) {
+            if !i.may_repeat(&key) || old.map(values).transpose()?.flatten().is_some_and(|k| same(&k, &key)) {
                 continue;
             }
             found.push(Pending::Key { table: t.name.clone(), constraint: u.name.clone(), key });

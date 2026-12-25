@@ -1063,7 +1063,7 @@ impl<'a> Coster<'a> {
         }
         let Some((t, base)) = self.tables[rel] else { return unique };
         let covers = |c: &[usize]| !c.is_empty() && c.iter().all(|c| equal.contains(&(base + c)));
-        unique || covers(t.pk_columns().unwrap_or(&[])) || t.indexes.iter().any(|i| i.unique && i.more.is_none() && covers(&i.columns))
+        unique || covers(t.pk_columns().unwrap_or(&[])) || t.indexes.iter().any(|i| i.unique && i.plain() && covers(&i.columns))
     }
 
     fn join(&mut self, ex: &mut Ex, target: &[Node], need: &[Node]) -> Rels {

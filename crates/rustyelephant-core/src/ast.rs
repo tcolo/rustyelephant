@@ -30,7 +30,7 @@ pub enum Statement {
     CreateTable(CreateTableStmt),
     /// CREATE TABLE name [(columns)] AS query [WITH [NO] DATA], and
     /// SELECT ... INTO name
-    CreateTableAs { name: String, if_not_exists: bool, columns: Vec<String>, query: Box<SelectStmt>, with_data: bool, select_into: bool, on_commit: OnCommit },
+    CreateTableAs { name: String, if_not_exists: bool, columns: Vec<String>, query: Box<SelectStmt>, with_data: bool, select_into: bool, on_commit: OnCommit, options: Vec<crate::reloptions::RelOption> },
     DropTable { names: Vec<String>, if_exists: bool, cascade: bool },
     /// SET CONSTRAINTS { ALL | name, ... } { DEFERRED | IMMEDIATE }
     SetConstraints { names: Option<Vec<String>>, deferred: bool },
@@ -47,6 +47,8 @@ pub enum Statement {
     /// ALTER INDEX name ATTACH PARTITION index
     AttachIndex { index: String, partition: String, loc: Loc },
     AlterIndexRename { name: String, to: String, if_exists: bool },
+    /// ALTER INDEX ... SET (...) and RESET (...)
+    AlterIndexOptions { name: String, if_exists: bool, options: Vec<crate::reloptions::RelOption>, reset: bool },
     /// TRUNCATE [TABLE] names [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE]
     /// `only`: the names after ONLY
     Truncate { names: Vec<String>, only: Vec<String>, cascade: bool, restart_identity: bool },
@@ -744,6 +746,10 @@ pub struct CreateTableStmt {
     pub partition_by: Option<PartitionSpec>,
     /// stored definitions: PARENTS (oid, ...)
     pub parents: Vec<u32>,
+    /// WITH (...)
+    pub options: Vec<crate::reloptions::RelOption>,
+    /// stored definitions: REPLICA IDENTITY FULL, NOTHING or by an INDEX
+    pub replident: Option<char>,
 }
 
 /// TableLikeClause: LIKE table INCLUDING ...
@@ -814,6 +820,18 @@ pub enum ExclOp {
     Oid(u32),
 }
 
+/// What an index and a key constraint have after their columns
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct IndexTail {
+    /// INCLUDE (...)
+    pub include: Vec<IndexElem>,
+    pub nulls_not_distinct: bool,
+    /// WITH (...)
+    pub with: Vec<crate::reloptions::RelOption>,
+    /// stored definitions: the table's replica identity
+    pub replident: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateIndexStmt {
     /// None: derive "<table>_<cols>_idx" like ChooseRelationName()
@@ -834,6 +852,7 @@ pub struct CreateIndexStmt {
     pub invalid: bool,
     /// stored definitions: WITHOUT OVERLAPS
     pub period: bool,
+    pub tail: IndexTail,
 }
 
 /// SeqOptElem: an option of CREATE/ALTER SEQUENCE or of an identity
@@ -1027,6 +1046,8 @@ pub struct ColumnDef {
     pub unique_name: Option<String>,
     /// (DEFERRABLE, INITIALLY DEFERRED) of PRIMARY KEY and of UNIQUE
     pub key_defer: [(bool, bool); 2],
+    /// the rest of the two
+    pub key_tail: [IndexTail; 2],
     /// serial ... SEQUENCE NAME x (written by ALTER TABLE renames)
     pub seq_name: Option<String>,
     /// GENERATED ALWAYS AS (default) STORED ('s') or VIRTUAL ('v')
@@ -1087,6 +1108,9 @@ pub struct TableConstraint {
     pub period: bool,
     /// a copy of another table's
     pub cloned: bool,
+    pub tail: IndexTail,
+    /// PRIMARY KEY or UNIQUE USING INDEX
+    pub using_index: Option<String>,
     pub deferrable: bool,
     pub initially_deferred: bool,
     pub not_valid: bool,
@@ -1116,6 +1140,8 @@ impl Default for TableConstraint {
             excluded: false,
             period: false,
             cloned: false,
+            tail: IndexTail::default(),
+            using_index: None,
             deferrable: false,
             initially_deferred: false,
             not_valid: false,
@@ -1478,6 +1504,10 @@ pub enum AlterAction {
     EnableTrigger { which: TriggerSet, state: char },
     /// ENABLE, DISABLE, FORCE and NO FORCE ROW LEVEL SECURITY
     RowSecurity { what: &'static str, enabled: Option<bool>, forced: Option<bool> },
+    /// SET (option = value, ...) and RESET (option, ...)
+    SetRelOptions { options: Vec<crate::reloptions::RelOption>, reset: bool },
+    /// REPLICA IDENTITY: 'd', 'f', 'n' or 'i' with the index
+    ReplicaIdentity { kind: char, index: Option<String> },
     /// INHERIT parent (true), NO INHERIT parent
     Inherit { parent: String, loc: Loc, on: bool },
     AttachPartition { table: String, loc: Loc, bound: BoundSpec },

@@ -245,6 +245,13 @@ pub fn quote_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+impl IndexInfo {
+    /// with those of INCLUDE
+    pub fn all(&self) -> Vec<usize> {
+        crate::indexing::all_columns(&self.columns, self.more.as_deref())
+    }
+}
+
 /// An index as the catalogs show it: the primary key (the table tree) or
 /// a secondary index.
 pub struct IndexInfo {
@@ -515,6 +522,10 @@ fn int2vec(v: Vec<i64>) -> Datum {
 }
 fn oidvec(v: Vec<u32>) -> Datum {
     Datum::Array(Arc::new(ArrayVal { lower: 0, items: v.into_iter().map(o).collect(), elem_oid: 26, vector: true }))
+}
+fn reloptions(options: &[crate::reloptions::RelOption]) -> Datum {
+    let v = crate::reloptions::shown(options, false);
+    if v.is_empty() { Datum::Null } else { ArrayVal::new(v.iter().map(t).collect(), &DataType::Text) }
 }
 fn int2arr(v: Vec<i64>) -> Datum {
     ArrayVal::new(v.into_iter().map(i2).collect(), &DataType::Int2)
@@ -1063,13 +1074,14 @@ pub fn index_def(tb: &Table, ix: &IndexInfo, pretty: bool) -> String {
     let option = |k: usize| more.and_then(|m| m.options.get(k)).map_or(String::new(), |o| crate::indexing::option_sql(o, false));
     let columns: Vec<String> = crate::indexing::column_defs(tb, &ix.columns, more, pretty).into_iter().enumerate().map(|(k, s)| s + &option(k)).collect();
     format!(
-        "CREATE {}INDEX {} ON {}{} USING {} ({}){}",
+        "CREATE {}INDEX {} ON {}{} USING {} ({}){}{}",
         if ix.unique { "UNIQUE " } else { "" },
         quote_ident(&ix.name),
         if tb.partitioned() { "ONLY " } else { "" },
         if pretty { rel_name(&tb.name, true) } else { names::full(&tb.name) },
         crate::opclasscmds::method_name(ix.method()),
         columns.join(", "),
+        crate::indexing::tail_sql(tb, more, false),
         crate::indexing::pred_sql(tb, more, pretty).map_or(String::new(), |p| format!(" WHERE {p}"))
     )
 }
@@ -1078,8 +1090,8 @@ pub fn index_def(tb: &Table, ix: &IndexInfo, pretty: bool) -> String {
 fn index_types(cat: &Catalog, tb: &Table, ix: &IndexInfo) -> Vec<DataType> {
     let rule = tb.indexes.iter().find(|i| i.oid == ix.oid && !i.plain()).and_then(|i| cat.index_rules.get(cat, tb, i).ok());
     match rule {
-        Some(r) => r.types.clone(),
-        None => ix.columns.iter().map(|&c| tb.columns.get(c).map_or(DataType::Text, |c| c.ty.clone())).collect(),
+        Some(r) => r.types.iter().cloned().chain(ix.more.iter().flat_map(|m| &m.include).map(|&c| tb.columns[c].ty.clone())).collect(),
+        None => ix.all().iter().map(|&c| tb.columns.get(c).map_or(DataType::Text, |c| c.ty.clone())).collect(),
     }
 }
 
@@ -1109,11 +1121,14 @@ pub fn constraint_def(tb: &Table, ix: &IndexInfo, pretty: bool) -> String {
             })
             .collect();
         let pred = crate::indexing::pred_sql(tb, more, pretty).map_or(String::new(), |p| format!(" WHERE ({p})"));
-        format!("EXCLUDE USING {} ({}){pred}", crate::opclasscmds::method_name(ix.method()), columns.join(", "))
+        format!("EXCLUDE USING {} ({}){}{pred}", crate::opclasscmds::method_name(ix.method()), columns.join(", "), crate::indexing::tail_sql(tb, more, false))
     } else {
         let kind = if ix.primary { "PRIMARY KEY" } else { "UNIQUE" };
         let period = if ix.more.as_ref().is_some_and(|m| m.period) { " WITHOUT OVERLAPS" } else { "" };
-        format!("{kind} ({}{period})", col_list(tb, &ix.columns))
+        let more = ix.more.as_deref();
+        let nulls = if more.is_some_and(|m| m.nulls_not_distinct) { " NULLS NOT DISTINCT" } else { "" };
+        let include = more.filter(|m| !m.include.is_empty()).map_or(String::new(), |m| format!(" INCLUDE ({})", col_list(tb, &m.include)));
+        format!("{kind}{nulls} ({}{period}){include}", col_list(tb, &ix.columns))
     };
     if u.is_some_and(|u| u.deferrable) {
         s.push_str(" DEFERRABLE");
@@ -1320,7 +1335,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("relkind", t(if tb.partitioned() { "p" } else { "r" })),
                     ("relnatts", i2(tb.columns.len() as i64)),
                     ("relispopulated", b(true)),
-                    ("relreplident", t("d")),
+                    ("relreplident", t(tb.replident.to_string())),
+                    ("reloptions", reloptions(&tb.options)),
                 ]);
                 for ix in idx {
                     let mine = crate::inherit::indexes(tb).into_iter().find(|i| i.oid == ix.oid);
@@ -1335,7 +1351,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         ("relfilenode", o(if tb.partitioned() { 0 } else { ix.oid })),
                         ("relpersistence", persistence(&tb.name)),
                         ("relkind", t(if tb.partitioned() { "I" } else { "i" })),
-                        ("relnatts", i2(ix.columns.len() as i64)),
+                        ("relnatts", i2(ix.all().len() as i64)),
+                        ("reloptions", reloptions(ix.more.as_ref().map_or(&[], |m| &m.with))),
                         ("relispopulated", b(true)),
                         ("relreplident", t("n")),
                     ]);
@@ -1440,7 +1457,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     attr(tb.oid, i + 1, &c.name, &c.ty, c.not_null, hasdef, c.identity.or(c.generated), c.inh.column);
                 }
                 for ix in table_indexes(tb) {
-                    let names = crate::indexing::column_names(tb, &ix.columns, ix.more.as_deref());
+                    let names = crate::indexing::column_names(tb, &ix.all(), ix.more.as_deref());
                     for (k, (n, ty)) in names.iter().zip(index_types(cat, tb, &ix)).enumerate() {
                         attr(ix.oid, k + 1, n, &ty, false, false, None, Default::default());
                     }
@@ -1683,7 +1700,9 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     push(vec![
                         ("indexrelid", o(ix.oid)),
                         ("indrelid", o(tb.oid)),
-                        ("indnatts", i2(n as i64)),
+                        ("indnatts", i2(ix.all().len() as i64)),
+                        ("indnullsnotdistinct", b(has(|m| m.nulls_not_distinct))),
+                        ("indisreplident", b(has(|m| m.replident))),
                         ("indnkeyatts", i2(n as i64)),
                         ("indisunique", b(ix.unique)),
                         ("indisprimary", b(ix.primary)),
@@ -1692,13 +1711,13 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         ("indisvalid", b(!tb.partitioned() || crate::inherit::indexes(tb).iter().any(|i| i.oid == ix.oid && i.valid))),
                         ("indisready", b(true)),
                         ("indislive", b(true)),
-                        ("indkey", int2vec(ix.columns.iter().map(|c| if *c == crate::catalog::EXPR { 0 } else { *c as i64 + 1 }).collect())),
-                        ("indcollation", oidvec(types.iter().enumerate().map(|(k, t)| match option(k).and_then(|o| o.collation.as_deref()) {
+                        ("indkey", int2vec(ix.all().iter().map(|c| if *c == crate::catalog::EXPR { 0 } else { *c as i64 + 1 }).collect())),
+                        ("indcollation", oidvec(types.iter().take(n).enumerate().map(|(k, t)| match option(k).and_then(|o| o.collation.as_deref()) {
                             Some("C") => 950,
                             Some(_) => 951,
                             None => collation_of(t),
                         }).collect())),
-                        ("indclass", oidvec(types.iter().enumerate().map(|(k, t)| {
+                        ("indclass", oidvec(types.iter().take(n).enumerate().map(|(k, t)| {
                             option(k).and_then(|o| o.opclass.as_deref()).and_then(|c| class_oid(ix.method(), c)).unwrap_or_else(|| match ix.method() {
                                 crate::opclasscmds::BTREE => opclass_of(t),
                                 m => crate::opclasscmds::default_class(m, t.oid()).ok().flatten().map_or(0, |c| c.oid),
@@ -2236,7 +2255,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         }
                         None => (1259, ix.oid),
                     };
-                    let mut cols: std::collections::BTreeSet<usize> = ix.columns.iter().copied().filter(|c| *c != crate::catalog::EXPR).collect();
+                    let mut cols: std::collections::BTreeSet<usize> = ix.all().iter().copied().filter(|c| *c != crate::catalog::EXPR).collect();
                     for e in ix.more.iter().flat_map(|m| m.each_expr()) {
                         cols.extend(crate::ri::check_columns(tb, e).iter().filter_map(|n| tb.column_index(n)));
                         for g in crate::functions::check_calls(cat, sess, tb, e) {
@@ -2676,7 +2695,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                             ("is_deferrable", yn(defer.0)),
                             ("initially_deferred", yn(defer.1)),
                             ("enforced", yn(true)),
-                            ("nulls_distinct", yn(true)),
+                            ("nulls_distinct", if ix.primary { Datum::Null } else { yn(!ix.more.as_ref().is_some_and(|m| m.nulls_not_distinct)) }),
                         ]);
                     }
                 }
@@ -3459,7 +3478,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             match find_index(cat, oid_arg(0)) {
                 None => Datum::Null,
                 Some((tb, ix)) if col == 0 => t(index_def(tb, &ix, flag(2))),
-                Some((tb, ix)) => t(crate::indexing::column_defs(tb, &ix.columns, ix.more.as_deref(), flag(2)).into_iter().nth(col as usize - 1).unwrap_or_default()),
+                Some((tb, ix)) => t(crate::indexing::column_defs(tb, &ix.all(), ix.more.as_deref(), flag(2)).into_iter().nth(col as usize - 1).unwrap_or_default()),
             }
         }
         F::FunctionInfo(what) => {
@@ -4162,6 +4181,8 @@ mod tests {
             partition_by: None,
             bound: None,
             pk_invalid: false,
+            options: vec![],
+            replident: 'd',
         };
         cat.tables.insert(tb.name.clone(), tb);
         cat.add_owned_sequences();
