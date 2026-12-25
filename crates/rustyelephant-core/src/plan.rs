@@ -97,6 +97,8 @@ pub enum ScalarFunc {
     JsonPath(crate::adt::jsonpath_exec::PathOp),
     Misc(crate::adt::misc::MiscOp),
     Range(crate::adt::rangetypes::RangeOp),
+    /// geo_ops.c functions (adt::geo)
+    Geo(crate::adt::geo::GeoOp),
     /// a transition or final function of an aggregate, called by itself
     /// (its oid)
     Transition(u32),
@@ -279,6 +281,7 @@ pub enum BExpr {
     /// the row with other values in some fields
     FieldStore { expr: Box<BExpr>, index: usize, value: Box<BExpr>, typ: u32 },
     /// the array with another value at an index
+    /// (elem_oid 0: part of a geometric value)
     ElementStore { expr: Box<BExpr>, index: Box<BExpr>, value: Box<BExpr>, elem_oid: u32 },
     /// row IS NULL: every field is; row IS NOT NULL: no field is
     RowIsNull { expr: Box<BExpr>, not: bool },
@@ -537,6 +540,8 @@ pub enum ScanOrder {
     Table,
     Forward,
     Backward,
+    /// that of distances (gist::Strategy::Near)
+    Near,
 }
 
 /// What an Append adds to each row

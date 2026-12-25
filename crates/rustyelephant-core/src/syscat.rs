@@ -618,6 +618,10 @@ fn base_types() -> &'static [TypeRow] {
             r(D::Bytea, -1, false, 'U', false, 'i'),
         ];
         all.extend(ranges);
+        all.extend(crate::adt::geo::GeoType::ALL.map(|g| {
+            let row = crate::pgcat::type_row(g.oid()).expect("it is in pg_type");
+            r(D::Geo(g), row.len, false, row.category, row.preferred, row.align)
+        }));
         all
     })
 }
@@ -1491,10 +1495,12 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 let io = match r.ty {
                     DataType::Range(_) => "range_",
                     DataType::Multirange(_) => "multirange_",
+                    DataType::Geo(crate::adt::geo::GeoType::Polygon) => "poly_",
+                    DataType::Geo(g) => ["point_", "lseg_", "path_", "box_", "line_", "circle_"].into_iter().find(|n| n.starts_with(g.name())).unwrap_or(typname),
                     _ => typname,
                 };
                 // name is subscriptable as a fixed-length array of "char"
-                let elem = if matches!(r.ty, DataType::Name) { 18 } else { r.ty.elem_type().map(|e| e.oid()).unwrap_or(0) };
+                let elem = if matches!(r.ty, DataType::Name | DataType::Geo(_)) { crate::pgcat::type_row(r.oid).map_or(0, |t| t.elem) } else { r.ty.elem_type().map(|e| e.oid()).unwrap_or(0) };
                 push(vec![
                     ("oid", o(r.oid)),
                     ("typname", t(if matches!(r.ty, DataType::Char(_)) { "bpchar" } else { typname })),
@@ -1511,14 +1517,15 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("typcategory", t(r.category.to_string())),
                     ("typispreferred", b(r.preferred)),
                     ("typisdefined", b(true)),
-                    ("typdelim", t(",")),
+                    ("typdelim", t(if r.oid == 603 { ";" } else { "," })),
                     ("typelem", o(elem)),
                     ("typarray", o(r.ty.array_oid())),
+                    ("typsubscript", if elem != 0 && !matches!(r.ty, DataType::Int2Vector | DataType::OidVector) { reg("raw_array_subscript_handler") } else { reg("-") }),
                     ("typinput", reg(&format!("{io}in"))),
                     ("typoutput", reg(&format!("{io}out"))),
                     ("typreceive", reg(&format!("{io}recv"))),
                     ("typsend", reg(&format!("{io}send"))),
-                    ("typanalyze", reg(if io.ends_with('_') && io != typname { if io == "range_" { "range_typanalyze" } else { "multirange_typanalyze" } } else { "-" })),
+                    ("typanalyze", reg(if matches!(io, "range_" | "multirange_") { if io == "range_" { "range_typanalyze" } else { "multirange_typanalyze" } } else { "-" })),
                     ("typalign", t(r.align.to_string())),
                     ("typstorage", t(type_storage(&r.ty))),
                     ("typtypmod", i4(-1)),
@@ -1534,7 +1541,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         ("typtype", t("b")),
                         ("typcategory", t("A")),
                         ("typisdefined", b(true)),
-                        ("typdelim", t(",")),
+                        ("typdelim", t(if r.oid == 603 { ";" } else { "," })),
                         ("typelem", o(r.oid)),
                         ("typsubscript", reg("array_subscript_handler")),
                         ("typinput", reg("array_in")),

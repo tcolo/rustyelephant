@@ -245,6 +245,7 @@ fn var_size(d: &Datum) -> usize {
         }
         Datum::Text(s) => 4 + s.len(),
         Datum::Bytea(b) => 4 + b.len(),
+        Datum::Geo(g) => crate::adt::geo::size(g),
         Datum::Bit(_) => 8 + d.to_text().map_or(0, |s| s.len().div_ceil(8)),
         Datum::Array(a) => {
             if a.vector {
@@ -598,7 +599,8 @@ pub fn column<'v>(name: &str, ty: &DataType, values: impl Iterator<Item = &'v Da
         s.width = (width as f64 / present as f64) as i32;
     }
     let op = |n: &str| crate::pgcat::parse_oper::oper(n, base.oid(), base.oid()).ok().map(|o| o.oid);
-    let Some(eq) = op("=") else { return Some(s) };
+    // (an "=" of a geometric type is in no operator class)
+    let Some(eq) = op("=").filter(|_| crate::analyze::has_order(&base)) else { return Some(s) };
     if kept.is_empty() {
         // all of them too wide: thought to be different
         s.distinct = -(1.0 - s.null_frac);

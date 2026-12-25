@@ -732,6 +732,17 @@ impl<'a> Planner<'a> {
             }
         }
         let (_, _, list) = self.deconstruct(tree, all, &mut gates);
+        // (the operators of the conditions depend on them)
+        for l in &self.leaves {
+            let own = match &l.plan {
+                Plan::SeqScan { table, .. } => self.cat.scanned(table).map(|t| t.columns.iter().map(|c| c.ty.clone()).collect()),
+                _ => None,
+            };
+            let (start, rest) = if own.is_some() { (l.offset, DataType::Int8) } else { (l.offset, DataType::Text) };
+            self.types.resize(start, DataType::Text);
+            self.types.extend(own.or_else(|| column_types(&l.plan, l.width)).unwrap_or_default());
+            self.types.resize(start + l.width, rest);
+        }
         self.equalities();
         // what holds below an outer join need not hold for the rows that it
         // makes NULL (ec_below_outer_join)
@@ -1619,7 +1630,7 @@ impl<'a> Planner<'a> {
             self.tables.push(None);
             let types = column_types(&self.leaves[i].plan, width).unwrap_or_default();
             for c in 0..width {
-                self.types.push(types.get(c).cloned().or_else(|| cols.get(c).map(|c| c.1.clone())).unwrap_or(DataType::Text));
+                self.types[offset + c] = types.get(c).cloned().or_else(|| cols.get(c).map(|c| c.1.clone())).unwrap_or(DataType::Text);
                 if let Some((info, _)) = cols.get(c) {
                     self.est.cols.insert(offset + c, ColInfo { rel: i, ends: None, ..info.clone() });
                 }
@@ -1633,8 +1644,6 @@ impl<'a> Planner<'a> {
         let (rows, pages, tuples, seen) = crate::statistics::estimate_size(self.cat, t, self.s.exact);
         let _ = rows;
         self.est.rels.push(RelInfo { tuples, rows: tuples, pages, seen, values: false });
-        self.types.extend(t.columns.iter().map(|c| c.ty.clone()));
-        self.types.resize(offset + width, DataType::Int8);
         self.columns(t, offset, i);
         // the conditions, as the scan will check them
         let mut quals = quals;
@@ -1756,7 +1765,8 @@ impl<'a> Planner<'a> {
             } else {
                 t.pk_columns().unwrap_or(&[]).iter().map(|&c| t.columns[c].ty.clone()).collect()
             };
-            let only = self.s.enable.indexonlyscan && crate::gist::can_return(c.method, &types) && above.chain(checked).all(key);
+            let key = |x: usize| key(x) && (sorted || include.contains(&x) || c.keys.iter().zip(&types).any(|(k, t)| *k == BExpr::Column(x) && crate::gist::can_return(c.method, t)));
+            let only = self.s.enable.indexonlyscan && c.method != crate::opclasscmds::HASH && above.chain(checked).all(key);
             v.push(Choice { only, method: c.method, name: c.name, keys: c.keys, unique: c.unique, ranges, used, pred, implied, fixed, size });
         }
         v.reverse();
@@ -1818,15 +1828,22 @@ impl<'a> Planner<'a> {
                 }
                 self.useful(v, bit(i))
             };
-            let (forward, backward) = (order(false), order(true));
+            let (mut forward, backward) = (order(false), order(true));
+            let near = if sorted { vec![] } else { self.near(i, c) };
+            let first = if near.is_empty() { ScanOrder::Forward } else { ScanOrder::Near };
+            if first == ScanOrder::Near {
+                forward = self.order[..near.len()].to_vec();
+            }
             // (amoptionalkey: a hash index needs a condition)
             if c.ranges.is_none() && (forward.is_empty() && backward.is_empty() && !c.only || c.method == crate::opclasscmds::HASH) {
                 continue;
             }
             let conds: Vec<&Rc<Clause>> = c.used.iter().map(|&u| &scan.quals[u]).collect();
             let (index, share, cor) = self.search(i, c, &conds, &[], 0, 1.0);
+            // (genericcostestimate() counts the distances too)
+            let index = if near.is_empty() { index } else { (index.0, index.1 + near.len() as f64 * self.conf.cpu_operator * (share * size.0).round_ties_even().max(1.0)) };
             let rest = self.qual_cost(scan.quals.iter().enumerate().filter(|(k, _)| !c.used.contains(k) && !c.implied.contains(k)).map(|q| q.1));
-            for (order, keys) in [(ScanOrder::Forward, forward), (ScanOrder::Backward, backward)] {
+            for (order, keys) in [(first, forward), (ScanOrder::Backward, backward)] {
                 if order == ScanOrder::Backward && keys.is_empty() {
                     continue;
                 }
@@ -1844,6 +1861,28 @@ impl<'a> Planner<'a> {
         for p in others.into_iter().chain(bitmaps) {
             self.add_path(rel, p);
         }
+    }
+
+    /// match_pathkeys_to_index(): the first keys of the order that is wanted
+    /// that are distances from a column of the index
+    fn near(&self, leaf: usize, c: &Choice) -> Vec<crate::gist::SearchExpr> {
+        let offset = self.leaves[leaf].offset;
+        let mut found = vec![];
+        for k in &self.order {
+            // (only ascending and with NULLs last)
+            if k.desc || k.nulls_first {
+                break;
+            }
+            let one = self.classes[k.class].members.iter().filter(|m| m.1 == bit(leaf)).find_map(|m| {
+                let e = m.0.map_columns(&|c| c.wrapping_sub(offset));
+                c.keys.iter().enumerate().find_map(|(column, key)| crate::gist::distance(c.method, &e, key).map(|(op, v)| crate::gist::SearchExpr { column, strategy: crate::gist::Strategy::Near(op), value: v.clone() }))
+            });
+            match one {
+                Some(s) => found.push(s),
+                None => break,
+            }
+        }
+        found
     }
 
     /// btcostestimate() for conditions of the leaf (`own`) and of a join:
@@ -2794,7 +2833,10 @@ impl<'a> Planner<'a> {
             Kind::Index { leaf, index, order } => {
                 let Plan::SeqScan { table, rel } = &self.leaves[*leaf].plan else { unreachable!() };
                 let c = &self.scans[*leaf].as_ref().expect("a table").choices[*index];
-                let ranges = c.ranges.clone().unwrap_or_else(|| vec![KeyRangeExpr { prefix: vec![], lower: None, upper: None, not_null: false, search: vec![] }]);
+                let mut ranges = c.ranges.clone().unwrap_or_else(|| vec![KeyRangeExpr { prefix: vec![], lower: None, upper: None, not_null: false, search: vec![] }]);
+                if *order == ScanOrder::Near {
+                    ranges[0].search.extend(self.near(*leaf, c));
+                }
                 let only = c.only && *order != ScanOrder::Table;
                 let p = Plan::IndexScan { table: table.clone(), index: c.name.clone(), ranges, rel: rel.clone(), order: *order, only };
                 // (what the predicate implies may read columns that are not there)
@@ -3088,6 +3130,25 @@ fn operator(name: &'static str, l: u32, r: u32) -> u32 {
     OPERATORS.with(|o| *o.borrow_mut().entry((name, l, r)).or_insert_with(find))
 }
 
+/// The operator that a function of geo_ops.c implements
+pub(crate) fn geo_operator(op: crate::adt::geo::GeoOp, args: usize) -> u32 {
+    static FOUND: std::sync::OnceLock<Vec<[u32; 2]>> = std::sync::OnceLock::new();
+    let all = FOUND.get_or_init(|| {
+        let mut v = vec![[0; 2]; crate::adt::geo::FUNCTIONS.len()];
+        for o in pgcat::data::OPERATORS {
+            if let Some(f) = pgcat::proc_row(o.code).and_then(|p| crate::adt::geo::find(p.src)) {
+                // (<<| and |>> of points are also <^ and >^)
+                let v = &mut v[f.0 as usize][(o.left != 0) as usize];
+                if *v == 0 || !o.name.contains('^') {
+                    *v = o.oid;
+                }
+            }
+        }
+        v
+    });
+    if (1..=2).contains(&args) { all[op.0 as usize][args - 1] } else { 0 }
+}
+
 /// The name of a predicate of ranges
 fn range_operator(op: crate::adt::rangetypes::RangeOp) -> Option<&'static str> {
     use crate::adt::rangetypes::RangeOp as R;
@@ -3128,6 +3189,7 @@ pub fn to_node(e: &BExpr, ty: &dyn Fn(usize) -> DataType) -> Node {
             Datum::Array(a) => pgcat::get_array_type(a.elem_oid),
             Datum::Range(r) => r.oid,
             Datum::Multirange(m) => m.oid,
+            Datum::Geo(g) => crate::adt::geo::type_of(g).oid(),
             _ => 25,
         };
         Node::Const { ty: t, typmod: -1, value: d.clone() }
@@ -3201,6 +3263,7 @@ pub fn to_node(e: &BExpr, ty: &dyn Fn(usize) -> DataType) -> Node {
             }
         }
         BExpr::Func { func: ScalarFunc::Range(op), args, .. } if args.len() == 2 && range_operator(*op).is_some() => compare(range_operator(*op).unwrap_or_default(), &args[0], &args[1]),
+        BExpr::Func { func: ScalarFunc::Geo(op), args, ty: t } if geo_operator(*op, args.len()) != 0 => Node::OpExpr { opno: geo_operator(*op, args.len()), ret: t.oid(), args: all(args) },
         BExpr::IsDistinct { left, right, negated } => {
             let Node::OpExpr { opno, args, .. } = compare("=", left, right) else { unreachable!() };
             let d = Node::DistinctExpr { opno, args };

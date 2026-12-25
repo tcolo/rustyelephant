@@ -490,6 +490,7 @@ fn datum_send(d: &Datum) -> Option<Vec<u8>> {
         Datum::JsonPath(p) => [&[1], p.to_string().as_bytes()].concat(),
         // byteasend: the bytes themselves
         Datum::Bytea(v) => v.to_vec(),
+        Datum::Geo(g) => rustyelephant_core::adt::geo::send(g),
         Datum::Numeric(n) => {
             let mut b = BytesMut::new();
             NumericWire(n.clone()).to_sql(&Type::NUMERIC, &mut b).ok()?;
@@ -647,6 +648,10 @@ fn array_recv(elem: &DataType, b: &[u8]) -> Option<Datum> {
         pos += len as usize;
         items.push(value_recv(elem, v)?);
     }
+    // (nothing may be left)
+    if pos != b.len() {
+        return None;
+    }
     Some(Datum::Array(std::sync::Arc::new(rustyelephant_core::types::ArrayVal { lower, items, elem_oid: elem.oid(), vector: false })))
 }
 
@@ -654,6 +659,7 @@ fn array_recv(elem: &DataType, b: &[u8]) -> Option<Datum> {
 fn value_recv(elem: &DataType, v: &[u8]) -> Option<Datum> {
         Some(match elem {
             DataType::Range(_) | DataType::Multirange(_) => range_recv(elem, v).ok()?,
+            DataType::Geo(g) => rustyelephant_core::adt::geo::datum(rustyelephant_core::adt::geo::recv(*g, v).ok()?),
             DataType::Bool => Datum::Bool(*v.first()? != 0),
             DataType::Int2 => Datum::Int2(i16::from_be_bytes(v.try_into().ok()?)),
             DataType::Int4 => Datum::Int4(i32::from_be_bytes(v.try_into().ok()?)),
@@ -1247,6 +1253,17 @@ fn decode_params(portal: &Portal<Statement>, types: &[DataType]) -> PgWireResult
                 match portal.parameters.get(i).cloned().flatten() {
                     None => None,
                     Some(b) => Some(json_recv(&b, &dt, binary).map_err(user_error)?),
+                }
+            }
+            DataType::Geo(g) => {
+                let binary = portal.parameter_format.format_for(i) == FieldFormat::Binary;
+                match portal.parameters.get(i).cloned().flatten() {
+                    None => None,
+                    Some(b) if binary => Some(rustyelephant_core::adt::geo::datum(rustyelephant_core::adt::geo::recv(g, &b).map_err(user_error)?)),
+                    Some(b) => {
+                        let s = std::str::from_utf8(&b).map_err(|_| user_error(PgError::new("22021", "invalid byte sequence for encoding \"UTF8\"")))?;
+                        Some(rustyelephant_core::types::datum_from_text(s, &dt).map_err(user_error)?)
+                    }
                 }
             }
             // bytearecv: the bytes themselves

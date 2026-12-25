@@ -234,6 +234,10 @@ pub fn define(cat: &Catalog, info: &SessionInfo, t: &Table, ci: &CreateIndexStmt
     };
     // DefineIndex()
     use crate::opclasscmds::{BTREE, HASH, SPGIST};
+    if ci.method == "rtree" {
+        let mut notices = info.calls.notices.lock().unwrap_or_else(|e| e.into_inner());
+        notices.push(("NOTICE", "substituting access method \"gist\" for obsolete method \"rtree\"".into()));
+    }
     let method = crate::opclasscmds::index_method(&ci.method)?;
     let cannot = |what: &str| Err(not_yet(&format!("access method \"{}\" does not support {what}", crate::opclasscmds::method_name(method))));
     if ci.unique && method != BTREE {
@@ -354,7 +358,7 @@ pub fn define(cat: &Catalog, info: &SessionInfo, t: &Table, ci: &CreateIndexStmt
             let name = column_names(t, &columns, Some(&more)).pop().unwrap_or_default();
             return Err(PgError::new("42P16", format!("column \"{name}\" has pseudo-type {}", ty.name())));
         }
-        let excl = e.excl.as_ref().map(|op| crate::exclusion::operator(op, &ty, &class)).transpose()?;
+        let excl = e.excl.as_ref().map(|op| crate::exclusion::operator(op, &ty, &class)).transpose().map_err(|e| if e.sqlstate == code::WRONG_OBJECT_TYPE { errpos(e, at) } else { e })?;
         more.options.push(IndexOption { desc: e.desc, nulls_first: e.nulls_first.unwrap_or(e.desc), collation, opclass, excl });
     }
     more.include = include(t, ci)?;

@@ -98,7 +98,7 @@ impl PgError {
     /// ExecBuildSlotValueDescription(), for those who may see all of it
     pub fn with_row(mut self, table: u32, row: &[crate::types::Datum]) -> PgError {
         self.extra().row = Some((table, row.to_vec()));
-        self.with_detail(format!("Failing row contains ({}).", crate::engine::format_row(row)))
+        self.with_detail(format!("Failing row contains ({}).", crate::engine::format_failing(row)))
     }
     pub fn extra(&mut self) -> &mut ErrorExtra {
         self.extra.get_or_insert_with(Default::default)

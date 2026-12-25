@@ -6460,6 +6460,13 @@ impl<'a> Parser<'a> {
             }
             parts.push(self.label()?);
         }
+        // AexprConst: func_name Sconst, a literal of any type
+        if let Token::String(s) = self.peek().clone() {
+            let sl = self.loc();
+            self.next();
+            let type_name = TypeName { name: parts.join("."), typmod: None, scale: None, loc: at };
+            return Ok(Expr::Cast { expr: Box::new(Expr::Literal(Literal::String(s), sl)), type_name, loc: Loc::NONE });
+        }
         if parts.len() > 1 && self.peek() == &Token::LParen {
             // schema-qualified function: keep the schema for the binder's
             // FuncnameGetCandidates() (a leading database name is dropped)

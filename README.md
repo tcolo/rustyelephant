@@ -175,7 +175,7 @@ Constants are fixed when the index is made: `at > '2024-01-01'` means the moment
 
 A function in an index can be called more often for a row than PostgreSQL calls it, which only shows if it has side effects (it has to be immutable).
 
-**Other access methods:** `USING gist` for ranges and multiranges, also several in one index, `USING spgist` for ranges, and `USING hash` for `=`. Their entries are in the same ordered pages as those of a btree index, so transactions, recovery and checkpoints treat them alike. For GiST and SP-GiST, the union of what is below each page is kept in memory, and a search skips the pages whose union cannot match. The first search after a start reads the whole index once to make them. Costs and choice of plan follow PostgreSQL's estimates, but the size of an SP-GiST index is taken to be that of a GiST index.
+**Other access methods:** `USING gist` for ranges, multiranges, points, boxes, polygons and circles, also several in one index, `USING spgist` for ranges, points, boxes and polygons, and `USING hash` for `=`. Their entries are in the same ordered pages as those of a btree index, so transactions, recovery and checkpoints treat them alike. For GiST and SP-GiST, the union of what is below each page is kept in memory, and a search skips the pages whose union cannot match. The first search after a start reads the whole index once to make them. Costs and choice of plan follow PostgreSQL's estimates, but the size of an SP-GiST index is taken to be that of a GiST index.
 
 **Beyond the key:**
 
@@ -185,7 +185,7 @@ A function in an index can be called more often for a row than PostgreSQL calls 
 - **`ADD PRIMARY KEY | UNIQUE USING INDEX`** makes a constraint of a unique index. For a primary key the rows are written again, because the table is stored in the order of its key.
 - **`REPLICA IDENTITY`** `DEFAULT | FULL | NOTHING | USING INDEX` is stored, shown and dumped; there is no logical replication yet that would use it.
 
-Not yet: GIN and BRIN, GiST for other types, and a GiST, SP-GiST or hash index as the inner side of a nested loop that searches for values of the outer side. A partial index is not used for a condition with a parameter (`a > $1`).
+Not yet: GIN and BRIN, GiST and SP-GiST for other types (text, inet), and a GiST, SP-GiST or hash index as the inner side of a nested loop that searches for values of the outer side. A partial index is not used for a condition with a parameter (`a > $1`).
 
 ## json and jsonb
 
@@ -286,6 +286,21 @@ The six built-in ones (`int4range`, `int8range`, `numrange`, `tsrange`,
 
 Not yet: canonical functions of users' types.
 
+### Geometric types
+
+```sql
+CREATE TABLE place (name text, at point);
+CREATE INDEX ON place USING gist (at);
+SELECT name FROM place WHERE at <@ circle '<(0,0),10>' ORDER BY at <-> point '(1,2)' LIMIT 5;
+```
+
+- **`point`, `lseg`, `line`, `box`, `path`, `polygon` and `circle`** with all functions, operators and casts that PostgreSQL has for them, in text and binary format. A coordinate or a corner is read and set by its number (`at[0]`, `b[1]`).
+- **Comparisons** are PostgreSQL's: numbers that differ by no more than 0.000001 are the same, and `=` of boxes and circles compares their areas. The types have no order, so `DISTINCT`, `GROUP BY`, `UNIQUE` and `ORDER BY` refuse them.
+- **Indexes:** GiST and SP-GiST serve the operators of PostgreSQL's operator classes. `ORDER BY column <-> point` reads the nearest entries first, without a sort. Entries are kept in Z-order, so what is near is mostly on the same page.
+- **`extra_float_digits`** is followed by everything that prints a `float4` or `float8`.
+- **Different from PostgreSQL:** rows at the same distance may come in another order. PostgreSQL 19 can fail with `index returned tuples in wrong order` for distances from circles; here they are sorted by the exact distance.
+- **Checked** by `tests/driver/geo_check.py`: every function, operator and cast with random values, the binary format, and random changes and searches of a table with these indexes.
+
 ### Exclusion constraints and temporal keys
 
 ```sql
@@ -294,7 +309,7 @@ CREATE TABLE price (id int4range, valid daterange, amount numeric, PRIMARY KEY (
 CREATE TABLE sale (id int4range, valid daterange, FOREIGN KEY (id, PERIOD valid) REFERENCES price);
 ```
 
-- **`EXCLUDE`** with GiST (`=` and `&&` of ranges and multiranges), btree and hash (`=`), over columns and expressions, with `WHERE`, on partitioned tables, and in `LIKE ... INCLUDING INDEXES`. The search for a conflicting row and the insertion are one step of the storage, so two sessions cannot both miss the other's row.
+- **`EXCLUDE`** with GiST (`=` and `&&` of ranges and multiranges, `&&` and `~=` of geometric types), btree and hash (`=`), over columns and expressions, with `WHERE`, on partitioned tables, and in `LIKE ... INCLUDING INDEXES`. The search for a conflicting row and the insertion are one step of the storage, so two sessions cannot both miss the other's row.
 - **`WITHOUT OVERLAPS`** in primary keys and unique constraints, and **`PERIOD`** in foreign keys: the referenced rows together have to cover the period.
 - **`DEFERRABLE`** unique and exclusion constraints, with `INITIALLY DEFERRED` and `SET CONSTRAINTS`. A deferrable primary key is checked at the end of the statement.
 - **`ON CONFLICT DO NOTHING`** with an exclusion constraint, by its name or without a target.

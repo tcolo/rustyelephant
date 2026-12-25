@@ -687,11 +687,13 @@ pub struct Ctx {
     pub date_style: DateStyle,
     pub date_order: DateOrder,
     pub interval_style: IntervalStyle,
+    /// extra_float_digits
+    pub float_digits: i32,
 }
 
 impl Default for Ctx {
     fn default() -> Ctx {
-        Ctx { tz: Tz::utc(), txn_start: now_usecs(), stmt_start: now_usecs(), date_style: Default::default(), date_order: Default::default(), interval_style: Default::default() }
+        Ctx { tz: Tz::utc(), txn_start: now_usecs(), stmt_start: now_usecs(), date_style: Default::default(), date_order: Default::default(), interval_style: Default::default(), float_digits: 1 }
     }
 }
 
@@ -709,6 +711,10 @@ pub fn ctx() -> Ctx {
 
 pub fn session_tz() -> Tz {
     CTX.with(|x| x.borrow().tz.clone())
+}
+
+pub fn float_digits() -> i32 {
+    CTX.with(|x| x.borrow().float_digits)
 }
 
 /// Current time as a timestamptz value.

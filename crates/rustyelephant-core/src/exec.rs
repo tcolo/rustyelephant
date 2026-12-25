@@ -132,12 +132,12 @@ pub fn eval_range(r: &KeyRangeExpr, ctx: &ExecCtx, outer: Option<&Outer>) -> PgR
         let null = matches!(s.strategy, crate::gist::Strategy::Null | crate::gist::Strategy::NotNull);
         let value = if null { Datum::Null } else { eval(&s.value, &empty, ctx, outer)? };
         // (the operators are strict)
-        if value.is_null() && !null {
+        if value.is_null() && !null && !matches!(s.strategy, crate::gist::Strategy::Near(_)) {
             return Ok(None);
         }
         search.push(crate::gist::Search { column: s.column, strategy: s.strategy, value });
     }
-    Ok(Some(KeyRange { lo, hi, search }))
+    Ok(Some(KeyRange { lo, hi, search, after: None }))
 }
 
 /// Subquery results by the address of the plan. An entry holds on to its
@@ -804,11 +804,15 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                         } else {
                             ctx.rows.index_some(table, index, &r, back, n)?
                         };
+                        if *only && !rows.is_empty() && ranges.iter().flat_map(|r| &r.search).any(|s| matches!(s.strategy, crate::gist::Strategy::Near(op) if crate::gist::lossy(op))) {
+                            return pg_err!(code::FEATURE_NOT_SUPPORTED, "lossy distance functions are not supported in index-only scans");
+                        }
                         if !push_all(rows, sink)? {
                             return Ok(false);
                         }
                         left = next;
-                        n = (n * 4).min(1000);
+                        // (each part of a search by distance starts at the root)
+                        n = if *order == ScanOrder::Near { n * 4 } else { (n * 4).min(1000) };
                     }
                 }
                 return Ok(true);
@@ -2240,6 +2244,7 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
             let i = eval(index, row, ctx, outer)?;
             match (a, i.as_i64()) {
                 (Datum::Array(a), Some(i)) => Ok(a.get(i)),
+                (Datum::Geo(g), Some(i)) => Ok(crate::adt::geo::element(&g, i)),
                 // name[i]: its bytes, from 0 to NAMEDATALEN - 1
                 (Datum::Text(s), Some(i)) if (0..64).contains(&i) => {
                     Ok(Datum::Text(s.as_bytes().get(i as usize).map(|b| (*b as char).to_string()).unwrap_or_default()))
@@ -2341,6 +2346,14 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
             let Some(i) = i else {
                 return pg_err!(code::NULL_VALUE_NOT_ALLOWED, "array subscript in assignment must not be null");
             };
+            // array_set_element(): a value of fixed length stays as it is if
+            // it or the new part is NULL
+            if *elem_oid == 0 {
+                return match &old {
+                    Datum::Geo(g) if !v.is_null() => crate::adt::geo::with_element(g, i, &v),
+                    _ => Ok(old),
+                };
+            }
             let mut a = match old {
                 Datum::Array(a) => a,
                 _ => std::sync::Arc::new(crate::types::ArrayVal { lower: i as i32, items: vec![], elem_oid: *elem_oid, vector: false }),

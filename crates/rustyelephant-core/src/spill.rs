@@ -424,6 +424,7 @@ pub fn tuple_len(row: &[Datum]) -> usize {
             Datum::Int4(_) | Datum::Float4(_) | Datum::Date(_) | Datum::Oid(_) | Datum::Reg(..) | Datum::Enum(..) => (4, 4),
             Datum::Int8(_) | Datum::Float8(_) | Datum::Time(_) | Datum::Timestamp(_) | Datum::TimestampTz(_) => (8, 8),
             Datum::Interval(_) => (16, 8),
+            Datum::Geo(g) => (crate::adt::geo::size(g), 8),
             d => {
                 let n = match d {
                     Datum::Text(s) => s.len(),

@@ -520,7 +520,9 @@ impl Ctx {
             }
             Node::SubscriptingRef { container, index, .. } => {
                 // the container is parenthesized unless it is a Var
-                let parens = !matches!(**container, Node::Var { .. } | Node::SubscriptingRef { .. });
+                // (the subscripts of one array are in one node there)
+                let inner = matches!(&**container, Node::SubscriptingRef { ty, .. } if !matches!(ty, crate::types::DataType::Geo(_)));
+                let parens = !inner && !matches!(**container, Node::Var { .. });
                 if parens {
                     self.buf.push('(');
                 }

@@ -1,7 +1,8 @@
 //! Port of src/backend/access/gist and src/backend/utils/adt/
-//! rangetypes_gist.c (PostgreSQL 19.0), for ranges and multiranges: which
-//! conditions an index can search for, and which of its pages can have a
-//! match.
+//! rangetypes_gist.c, and of src/backend/access/gist/gistproc.c (PostgreSQL
+//! 19.0), for ranges, multiranges and geometric types: which conditions an
+//! index can search for, which of its pages can have a match, and how far
+//! from a point they are.
 //!
 //! The entries are in the pages of an ordered tree, as those of every other
 //! index are, so that transactions, recovery and checkpoints need nothing
@@ -14,15 +15,20 @@
 //! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 //! Portions Copyright (c) 1994, Regents of the University of California
 
+use crate::adt::geo::{self, Geo, GeoOp, Rect};
 use crate::adt::rangetypes::{Bound, RangeOp, RangeVal, call, cmp_lower, cmp_upper, whole};
 use crate::opclasscmds::{GIST, HASH, SPGIST};
 use crate::plan::{BExpr, CmpOp, ScalarFunc};
 use crate::types::{DataType, Datum};
 
-/// The strategies of range_ops and multirange_ops, and the tests for NULL
+/// The strategies of the operator classes, and the tests for NULL
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Strategy {
     Op(RangeOp),
+    Geo(GeoOp),
+    /// no condition: the entries are wanted in the order of this distance
+    /// (amcanorderbyop)
+    Near(GeoOp),
     Equal,
     Null,
     NotNull,
@@ -83,16 +89,54 @@ pub fn clause<'a>(c: &'a BExpr, key: &BExpr) -> Option<(Strategy, &'a BExpr, boo
             };
             Some((Strategy::Op(op), left, false))
         }
+        BExpr::Func { func: ScalarFunc::Geo(op), args, .. } => geo_clause(*op, args, key, false).map(|(op, v, left)| (Strategy::Geo(op), v, left)),
         _ => None,
     }
 }
 
-/// Can the index give back the values of its columns (gistcanreturn())?
-/// That of multiranges has only the range around each
-pub fn can_return(method: u32, types: &[DataType]) -> bool {
+/// A distance from the key that an index can give the entries in the order
+/// of (match_clause_to_ordering_op())
+pub fn distance<'a>(method: u32, e: &'a BExpr, key: &BExpr) -> Option<(GeoOp, &'a BExpr)> {
+    let BExpr::Func { func: ScalarFunc::Geo(op), args, .. } = e.bare() else { return None };
+    geo_clause(*op, args, key, true).filter(|f| searchable(method, f.0, true)).map(|(op, v, _)| (op, v))
+}
+
+/// An operator of geometric types with the key on its left, the commutator
+/// if it has to be
+fn geo_clause<'a>(op: GeoOp, args: &'a [BExpr], key: &BExpr, sort: bool) -> Option<(GeoOp, &'a BExpr, bool)> {
+    use crate::optimizer::{is_key, is_steady};
+    let [left, right] = args else { return None };
+    let any = |op| [GIST, SPGIST].into_iter().any(|m| searchable(m, op, sort));
+    if is_key(left, key) && is_steady(right) && any(op) {
+        return Some((op, right, true));
+    }
+    if !is_key(right, key) || !is_steady(left) {
+        return None;
+    }
+    let com = crate::pgcat::oper_row(crate::planner::geo_operator(op, 2))?.com;
+    let op = geo_function(com)?;
+    any(op).then_some((op, left, false))
+}
+
+/// The function of a built-in operator, if it is one of geo_ops.c
+pub fn geo_function(op: u32) -> Option<GeoOp> {
+    geo::find(crate::pgcat::proc_row(crate::pgcat::oper_row(op)?.code)?.src)
+}
+
+/// Is it in an operator class of the access method, for searches or for
+/// ORDER BY?
+pub fn searchable(method: u32, op: GeoOp, sort: bool) -> bool {
+    static FOUND: std::sync::OnceLock<Vec<(u32, GeoOp, bool)>> = std::sync::OnceLock::new();
+    FOUND.get_or_init(|| crate::opclasscmds::builtin_operators(&[GIST, SPGIST]).into_iter().filter_map(|(m, o, sort)| Some((m, geo_function(o)?, sort))).collect()).contains(&(method, op, sort))
+}
+
+/// Can an index give back the values of a column (gistcanreturn())?
+/// That of multiranges has only the range around each, and that of polygons
+/// and circles the box
+pub fn can_return(method: u32, ty: &DataType) -> bool {
     match method {
         HASH => false,
-        GIST | SPGIST => types.iter().all(|t| matches!(crate::pgtype::base_type(t), DataType::Range(_))),
+        GIST | SPGIST => matches!(crate::pgtype::base_type(ty), DataType::Range(_) | DataType::Geo(geo::GeoType::Point | geo::GeoType::Box)),
         _ => true,
     }
 }
@@ -101,14 +145,17 @@ pub fn can_return(method: u32, types: &[DataType]) -> bool {
 // The unions of pages
 // ----------------------------------------------------------------------
 
-/// What is below a downlink, in one column (range_super_union())
+/// What is below a downlink, in one column (range_super_union(),
+/// gist_box_union())
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Union {
     oid: u32,
     span: Option<(Bound, Bound)>,
+    /// the box around geometric values
+    rect: Option<Rect>,
     empty: bool,
     nulls: bool,
-    /// a value that is no range: nothing is known then
+    /// a value that has neither: nothing is known then
     other: bool,
 }
 
@@ -118,8 +165,17 @@ impl Union {
             Datum::Null => self.nulls = true,
             Datum::Range(r) => self.extend(r.oid, whole(d)),
             Datum::Multirange(m) => self.extend(crate::pgcat::get_multirange_range(m.oid), whole(d)),
+            Datum::Geo(g) => match geo::bounds(g) {
+                Some(b) => self.widen(b),
+                // (NaN)
+                None => self.other = true,
+            },
             _ => self.other = true,
         }
+    }
+
+    fn widen(&mut self, b: Rect) {
+        self.rect = Some(self.rect.map_or(b, |a| geo::joined(&a, &b)));
     }
 
     fn extend(&mut self, oid: u32, span: Option<(Bound, Bound)>) {
@@ -148,6 +204,9 @@ impl Union {
         if let Some(s) = &o.span {
             self.extend(o.oid, Some(s.clone()));
         }
+        if let Some(r) = o.rect {
+            self.widen(r);
+        }
     }
 
     /// range_gist_consistent_int_range(), ..._multirange() and
@@ -159,7 +218,9 @@ impl Union {
         }
         match s.strategy {
             Strategy::Null => return self.nulls,
-            Strategy::NotNull => return self.empty || self.span.is_some(),
+            Strategy::NotNull => return self.empty || self.span.is_some() || self.rect.is_some(),
+            Strategy::Near(_) => return true,
+            Strategy::Geo(op) => return self.rect.is_some_and(|r| rect_consistent(op, &r, &s.value)),
             _ => {}
         }
         // (an element is never empty)
@@ -186,9 +247,113 @@ impl Union {
             Strategy::Equal => test(R::Contains),
             // (anything contains what is empty)
             Strategy::Op(op) => test(op),
-            Strategy::Null | Strategy::NotNull => true,
+            Strategy::Null | Strategy::NotNull | Strategy::Near(_) | Strategy::Geo(_) => true,
         }
     }
+
+    /// gist_bbox_distance(): nothing below is nearer
+    fn nearest(&self, s: &Search) -> Rank {
+        let Datum::Geo(g) = &s.value else { return Rank(None) };
+        if self.other {
+            return Rank(Some(0.0));
+        }
+        match (&**g, &self.rect) {
+            (_, None) => Rank(None),
+            (Geo::Point(p), Some(r)) => {
+                let d = geo::box_distance(r, p) - slack(&[r, &Rect { high: *p, low: *p }]);
+                Rank(Some(if d > 0.0 { d } else { 0.0 }))
+            }
+            _ => Rank(Some(0.0)),
+        }
+    }
+}
+
+/// What rounding and the tolerance of the comparisons (EPSILON) can make
+fn slack(all: &[&Rect]) -> f64 {
+    let most = all.iter().flat_map(|r| [r.high.x, r.high.y, r.low.x, r.low.y]).map(f64::abs).filter(|v| v.is_finite()).fold(0.0, f64::max);
+    1e-5 + most * 1e-12
+}
+
+/// gist_box_consistent() and the others, for inner pages: can something in
+/// the box match? (rtree_internal_consistent())
+fn rect_consistent(op: GeoOp, page: &Rect, value: &Datum) -> bool {
+    let Datum::Geo(g) = value else { return false };
+    // (NaN: every entry is looked at)
+    let Some(q) = geo::bounds(g) else { return true };
+    let e = slack(&[page, &q]);
+    let (low, high) = (geo::Point { x: page.low.x - e, y: page.low.y - e }, geo::Point { x: page.high.x + e, y: page.high.y + e });
+    let overlap = low.x <= q.high.x && q.low.x <= high.x && low.y <= q.high.y && q.low.y <= high.y;
+    let name = op.name();
+    match name.split_once('_').map_or(name, |n| n.1) {
+        "left" => low.x <= q.low.x,
+        "overleft" => low.x <= q.high.x,
+        "right" => high.x >= q.high.x,
+        "overright" => high.x >= q.low.x,
+        "below" => low.y <= q.low.y,
+        "overbelow" => low.y <= q.high.y,
+        "above" => high.y >= q.high.y,
+        "overabove" => high.y >= q.low.y,
+        "contain" => low.x <= q.low.x && high.x >= q.high.x && low.y <= q.low.y && high.y >= q.high.y,
+        // box_overlap, box_same, point_eq, box_contained, on_pb,
+        // pt_contained_poly and others
+        _ => overlap,
+    }
+}
+
+/// A distance, or that of NULL. In the order of ORDER BY
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rank(Option<f64>);
+
+impl Rank {
+    fn cmp(&self, o: &Rank) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self.0, o.0) {
+            (None, None) => Ordering::Equal,
+            (None, _) => Ordering::Greater,
+            (_, None) => Ordering::Less,
+            (Some(a), Some(b)) => a.partial_cmp(&b).unwrap_or_else(|| a.is_nan().cmp(&b.is_nan())),
+        }
+    }
+}
+
+pub fn cmp_ranks(a: &[Rank], b: &[Rank]) -> std::cmp::Ordering {
+    a.iter().zip(b).map(|(a, b)| a.cmp(b)).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal)
+}
+
+fn nears(all: &[Search]) -> impl Iterator<Item = (&Search, GeoOp)> {
+    all.iter().filter_map(|s| match s.strategy {
+        Strategy::Near(op) => Some((s, op)),
+        _ => None,
+    })
+}
+
+/// Is it a distance from a polygon or a circle, of which PostgreSQL's index
+/// has only the box around it?
+pub fn lossy(op: GeoOp) -> bool {
+    matches!(op.name(), "dist_polyp" | "dist_cpoint")
+}
+
+/// Are the entries wanted in the order of a distance?
+pub fn by_distance(all: &[Search]) -> bool {
+    nears(all).next().is_some()
+}
+
+/// How near something in a page can be, at best
+pub fn page_ranks(page: &[Union], all: &[Search]) -> Vec<Rank> {
+    nears(all).map(|(s, _)| page.get(s.column).map_or(Rank(Some(0.0)), |u| u.nearest(s))).collect()
+}
+
+/// The distances of an entry
+pub fn ranks(key: &[Datum], all: &[Search]) -> Vec<Rank> {
+    nears(all)
+        .map(|(s, op)| {
+            let d = key.get(s.column).map(|d| geo::call(op, &[d.clone(), s.value.clone()]));
+            Rank(match d {
+                Some(Ok(Datum::Float8(v))) => Some(v),
+                _ => None,
+            })
+        })
+        .collect()
 }
 
 /// Can a page with these unions have a match (gistindex_keytest())?
@@ -203,9 +368,14 @@ pub fn matches(key: &[Datum], all: &[Search]) -> bool {
         match s.strategy {
             Strategy::Null => d.is_null(),
             Strategy::NotNull => !d.is_null(),
+            Strategy::Near(_) => true,
             _ if d.is_null() => false,
             Strategy::Equal => crate::types::compare_datums(d, &s.value).is_eq(),
             Strategy::Op(op) => call(op, &[d.clone(), s.value.clone()], &DataType::Bool).map_or(true, |d| d == Datum::Bool(true)),
+            // gist_point_consistent(): the box around it first, in which NaN
+            // never is
+            Strategy::Geo(op) if op.name().starts_with("pt_contained") && matches!(d, Datum::Geo(g) if geo::bounds(g).is_none()) => false,
+            Strategy::Geo(op) => geo::call(op, &[d.clone(), s.value.clone()]).map_or(true, |d| d == Datum::Bool(true)),
         }
     })
 }

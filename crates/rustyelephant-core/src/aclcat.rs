@@ -795,7 +795,7 @@ pub fn censor(cat: &Catalog, sess: &SessionInfo, mut e: PgError, given: &[String
         e.detail = (!some.is_empty()).then(|| {
             let names: Vec<&str> = some.iter().map(|c| c.0.as_str()).collect();
             let vals: Vec<Datum> = some.iter().map(|c| c.1.clone()).collect();
-            format!("Failing row contains ({}) = ({}).", names.join(", "), crate::engine::format_row(&vals))
+            format!("Failing row contains ({}) = ({}).", names.join(", "), crate::engine::format_failing(&vals))
         });
         return e;
     }
