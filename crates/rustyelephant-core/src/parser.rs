@@ -5423,7 +5423,8 @@ impl<'a> Parser<'a> {
             self.eat_kw("all");
         }
         // PostgreSQL allows an empty target list: SELECT FROM t
-        if !self.is_kw("from") && self.peek() != &Token::Eof && self.peek() != &Token::Semicolon {
+        const AFTER: [&str; 14] = ["from", "into", "where", "group", "having", "window", "union", "intersect", "except", "order", "limit", "offset", "fetch", "for"];
+        if !AFTER.iter().any(|k| self.is_kw(k)) && !matches!(self.peek(), Token::Eof | Token::Semicolon | Token::RParen) {
             s.targets = self.target_list()?;
         }
         if self.eat_kw("into") {

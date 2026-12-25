@@ -1433,7 +1433,8 @@ impl RegrAccum {
                 } else {
                     numerator / denominator
                 };
-                Some(result.min(1.0))
+                // (NaN stays NaN)
+                Some(if result > 1.0 { 1.0 } else { result })
             }
             RegrFinal::Slope => (n >= 1.0 && t.sxx != 0.0).then(|| t.sxy / t.sxx),
             RegrFinal::Intercept => {
