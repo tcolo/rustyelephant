@@ -446,6 +446,29 @@ pub struct Cte {
     pub dml: Option<Box<Statement>>,
     /// what that returns, while the statement runs
     pub result: Option<CteResult>,
+    pub search: Option<SearchClause>,
+    pub cycle: Option<CycleClause>,
+    pub loc: Loc,
+}
+
+/// CTESearchClause: SEARCH BREADTH | DEPTH FIRST BY columns SET seq
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchClause {
+    pub breadth: bool,
+    pub columns: Vec<String>,
+    pub seq: String,
+    pub loc: Loc,
+}
+
+/// CTECycleClause: CYCLE columns SET mark [TO value DEFAULT default]
+/// USING path
+#[derive(Debug, Clone, PartialEq)]
+pub struct CycleClause {
+    pub columns: Vec<String>,
+    pub mark: String,
+    pub value: Expr,
+    pub default: Expr,
+    pub path: String,
     pub loc: Loc,
 }
 

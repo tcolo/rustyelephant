@@ -86,7 +86,11 @@ impl Found {
 
     fn plan(&mut self, p: &Plan) {
         match p {
-            Plan::Result | Plan::Values { .. } | Plan::WorkTableScan { .. } => {}
+            Plan::Result | Plan::Values { .. } | Plan::WorkTableScan { .. } | Plan::CteScan { .. } => {}
+            Plan::With { ctes, input } => {
+                ctes.iter().for_each(|c| self.plan(&c.query.plan));
+                self.plan(input);
+            }
             Plan::SeqScan { table, .. } => self.table(table),
             Plan::IndexScan { table, ranges, .. } => {
                 self.table(table);

@@ -450,6 +450,14 @@ pub enum Plan {
     RecursiveUnion { id: usize, all: bool, nonrec: Box<Plan>, rec: Box<Plan> },
     /// WorkTableScan: the rows of the current round of RecursiveUnion `id`
     WorkTableScan { id: usize, rel: std::sync::Arc<Rel> },
+    /// The query of a WITH clause whose queries `ctes` run once, when the
+    /// first CteScan reads them
+    With { ctes: Vec<WithQuery>, input: Box<Plan> },
+    /// CteScan: the rows of such a query
+    /// `up`: how many query levels above is the WITH clause (while the query
+    /// is analyzed); `correlated`: as the query it reads; `rows`: how many
+    /// there may be
+    CteScan { id: usize, up: usize, correlated: bool, rows: Option<f64>, rel: std::sync::Arc<Rel> },
     /// Scan of the table's primary-key tree restricted to key ranges
     /// (one per IN-list value); the original WHERE stays as a Filter above.
     IndexScan { table: String, index: String, ranges: Vec<KeyRangeExpr>, rel: std::sync::Arc<Rel>, order: ScanOrder, only: bool },
@@ -482,6 +490,24 @@ pub enum Plan {
         /// an index-only scan: see `Plan::IndexScan`
         only: bool,
     },
+}
+
+/// A query of WITH that is not made a part of the one that reads it
+/// (SS_process_ctes())
+#[derive(Debug, Clone, PartialEq)]
+pub struct WithQuery {
+    pub id: usize,
+    pub name: String,
+    pub query: std::sync::Arc<Query>,
+    /// it reads rows of queries around the WITH clause: it runs again when
+    /// that does
+    pub correlated: bool,
+    /// its rows are kept, for the next one who reads them
+    pub keep: bool,
+    /// all of it runs at once. Otherwise only so much as is read; but who
+    /// wants more than that later runs it again up to there, which must not
+    /// show
+    pub whole: bool,
 }
 
 /// Columns of rows that wait in memory or on disk (None: all of them)

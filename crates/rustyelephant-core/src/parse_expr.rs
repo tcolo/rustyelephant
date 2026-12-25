@@ -34,6 +34,10 @@ use crate::types::{DataType, Datum};
 
 const INT4OID: u32 = 23;
 
+/// The first field of the rows that SEARCH BREADTH FIRST makes: no name that
+/// a query can have
+pub const DEPTH: &str = "\0*DEPTH*";
+
 /// What transformExpr() needs from the query being analyzed
 pub trait ParseState {
     /// transformColumnRef(): a Var (or the error PostgreSQL reports)
@@ -387,6 +391,9 @@ impl Transformer<'_> {
                     return Err(crate::analyze::errpos(PgError::new(code::FEATURE_NOT_SUPPORTED, "row expansion via \"*\" is not supported here"), loc.get()));
                 }
                 let row = self.transform_expr(expr)?;
+                if name == DEPTH {
+                    return Ok(Node::FieldSelect { arg: Box::new(row), field: 0, name: "*DEPTH*".into(), ty: DataType::Int8 });
+                }
                 if let Some(i) = self.fields_of(&row).and_then(|f| f.iter().position(|c| c.0 == *name)) {
                     self.ps.field_found(&row, i, name, *loc);
                 }

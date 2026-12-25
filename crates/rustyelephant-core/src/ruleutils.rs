@@ -1119,6 +1119,21 @@ impl Ctx {
                 self.context_keyword("", 0, 0, 0);
             }
             self.buf.push(')');
+            let list = |v: &[String]| v.iter().map(|n| quote_identifier(n).to_string()).collect::<Vec<_>>().join(", ");
+            if let Some(s) = &c.search {
+                self.buf.push_str(&format!(" SEARCH {} FIRST BY {} SET {}", if s.breadth { "BREADTH" } else { "DEPTH" }, list(&s.columns), quote_identifier(&s.seq)));
+            }
+            if let Some((y, value, default)) = &c.cycle {
+                self.buf.push_str(&format!(" CYCLE {} SET {}", list(&y.columns), quote_identifier(&y.mark)));
+                let is = |n: &Node, b: bool| matches!(n, Node::Const { value: Datum::Bool(x), .. } if *x == b);
+                if !(is(value, true) && is(default, false)) {
+                    self.buf.push_str(" TO ");
+                    self.rule_expr(value, false);
+                    self.buf.push_str(" DEFAULT ");
+                    self.rule_expr(default, false);
+                }
+                self.buf.push_str(&format!(" USING {}", quote_identifier(&y.path)));
+            }
             sep = ", ";
         }
         if self.pretty_indent() {

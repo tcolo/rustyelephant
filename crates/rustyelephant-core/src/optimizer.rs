@@ -66,6 +66,16 @@ pub fn optimize_query(q: Query, cat: &Catalog, s: &Settings) -> Query {
     query_for(q, cat, s, 0.0)
 }
 
+thread_local! {
+    /// how many rows the non-recursive terms have, around what is planned
+    static WORK_ROWS: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The rows of the non-recursive term, for the scan of the work table
+pub(crate) fn work_rows() -> f64 {
+    WORK_ROWS.with(|w| w.borrow().last().copied().unwrap_or(1.0))
+}
+
 /// `limit`: how many rows, or which share of them, are read (0: all)
 fn query_for(q: Query, cat: &Catalog, s: &Settings, limit: f64) -> Query {
     SHARED.with(|m| m.borrow_mut().depth += 1);
@@ -322,7 +332,34 @@ pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, S
             let (input, sorted) = optimize_with(*input, cat, s, &Want { columns: None, ..w.clone() });
             return (Plan::LockRows { input: Box::new(input), marks, alone }, sorted);
         }
-        Plan::RecursiveUnion { id, all, nonrec, rec } => Plan::RecursiveUnion { id, all, nonrec: bx(*nonrec, cat, s), rec: bx(*rec, cat, s) },
+        Plan::With { ctes, input } => {
+            // (they are planned first: how many rows they have matters to
+            // those who read them)
+            let mut input = *input;
+            let mut ctes = ctes;
+            for k in 0..ctes.len() {
+                let q = query_for((*ctes[k].query).clone(), cat, s, 0.0);
+                let rows = crate::explain::estimate(cat, s, &q.plan, q.columns.len()).0.rows;
+                let (id, correlated) = (ctes[k].id, ctes[k].correlated);
+                let known = |up: usize, rel: &std::sync::Arc<crate::plan::Rel>| Plan::CteScan { id, up, correlated, rows: Some(rows), rel: rel.clone() };
+                input = crate::rewrite::replace_scans(&input, id, &known);
+                for c in &mut ctes[k + 1..] {
+                    c.query = std::sync::Arc::new(Query { plan: crate::rewrite::replace_scans(&c.query.plan, id, &known), columns: c.query.columns.clone() });
+                }
+                ctes[k].query = std::sync::Arc::new(q);
+            }
+            let (input, sorted) = optimize_with(input, cat, s, w);
+            return (Plan::With { ctes, input: Box::new(input) }, sorted);
+        }
+        Plan::RecursiveUnion { id, all, nonrec, rec } => {
+            let nonrec = bx(*nonrec, cat, s);
+            let width = width_of(&nonrec).unwrap_or(0);
+            let rows = crate::explain::estimate(cat, s, &nonrec, width).0.rows;
+            WORK_ROWS.with(|w| w.borrow_mut().push(rows));
+            let rec = bx(*rec, cat, s);
+            WORK_ROWS.with(|w| w.borrow_mut().pop());
+            Plan::RecursiveUnion { id, all, nonrec, rec }
+        }
         Plan::ValuesScan { rows } => Plan::ValuesScan { rows: rows.into_iter().map(|r| r.into_iter().map(|e| expr(e, cat, s)).collect()).collect() },
         // (one without a partition reads nothing)
         Plan::Append(a) if a.parts.is_empty() => Plan::OneTimeFilter { input: Box::new(Plan::Append(a)), qual: BExpr::Const(Datum::Bool(false)) },
@@ -666,7 +703,7 @@ fn window_agg(input: Plan, windows: Vec<WindowClause>, funcs: Vec<WinFunc>, cat:
 pub(crate) fn order_of(p: &Plan) -> Vec<SortKey> {
     match p {
         Plan::Sort { keys, .. } => keys.clone(),
-        Plan::Limit { input, .. } | Plan::LockRows { input, .. } | Plan::OneTimeFilter { input, .. } => order_of(input),
+        Plan::Limit { input, .. } | Plan::LockRows { input, .. } | Plan::OneTimeFilter { input, .. } | Plan::With { input, .. } => order_of(input),
         Plan::Trim { input, width } => order_of(input).into_iter().take_while(|k| crate::rewrite::row_columns(&k.expr).iter().all(|c| c < width)).collect(),
         Plan::Filter { input, .. } if matches!(**input, Plan::SubqueryScan { .. }) => order_of(input),
         // (the scan of a subquery gives its rows as they come)
@@ -823,6 +860,10 @@ fn appends(p: &mut Plan, f: &mut dyn FnMut(&mut Plan)) {
             f(p);
         }
         Plan::SubqueryScan { query, .. } => appends(&mut query.plan, f),
+        Plan::With { ctes, input } => {
+            ctes.iter_mut().for_each(|c| appends(&mut std::sync::Arc::make_mut(&mut c.query).plan, f));
+            appends(input, f);
+        }
         Plan::NestLoop { left, right, .. } | Plan::Lateral { left, right, .. } | Plan::SetOp { left, right, .. } => {
             appends(left, f);
             appends(right, f);
@@ -1014,8 +1055,8 @@ pub(crate) fn width_of(p: &Plan) -> Option<usize> {
         // (with the keys of the rows that it locks, too)
         Plan::SubqueryScan { query, .. } => width_of(&query.plan).unwrap_or(query.columns.len()),
         Plan::Trim { width, .. } => *width,
-        Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::LockRows { input, .. } | Plan::OneTimeFilter { input, .. } => width_of(input)?,
-        Plan::FunctionScan { rel, .. } | Plan::Values { rel, .. } => rel.cols.len(),
+        Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::LockRows { input, .. } | Plan::OneTimeFilter { input, .. } | Plan::With { input, .. } => width_of(input)?,
+        Plan::FunctionScan { rel, .. } | Plan::Values { rel, .. } | Plan::CteScan { rel, .. } => rel.cols.len(),
         Plan::NestLoop { left_width, right_width, .. } => left_width + right_width,
         Plan::Project { exprs, .. } => exprs.len(),
         Plan::Filter { input, .. } => width_of(input)?,
@@ -1180,6 +1221,10 @@ fn push_into(p: Plan, quals: Vec<BExpr>) -> (Plan, Vec<BExpr>) {
         Plan::LockRows { input, marks, alone: false } => {
             let (input, left) = push_into(*input, quals);
             (Plan::LockRows { input: Box::new(input), marks, alone: false }, left)
+        }
+        Plan::With { ctes, input } => {
+            let (input, left) = push_into(*input, quals);
+            (Plan::With { ctes, input: Box::new(input) }, left)
         }
         // DISTINCT: any of the equal rows will do
         Plan::Unique { input, width } => {
@@ -1492,10 +1537,50 @@ pub(crate) fn has_sublink(e: &BExpr) -> bool {
 pub(crate) fn has_volatile(e: &BExpr) -> bool {
     let mut found = false;
     e.transform(&mut |x| {
-        found |= matches!(x, BExpr::Func { func, .. } if volatile(*func)) || matches!(x, BExpr::Cat { func, .. } if crate::fmgr::cat_volatile(*func)) || matches!(x, BExpr::UserFn { call, .. } if call.func.volatile == 'v');
+        found |= is_volatile(x);
         None
     });
     found
+}
+
+fn is_volatile(x: &BExpr) -> bool {
+    matches!(x, BExpr::Func { func, .. } if volatile(*func)) || matches!(x, BExpr::Cat { func, .. } if crate::fmgr::cat_volatile(*func)) || matches!(x, BExpr::UserFn { call, .. } if call.func.volatile == 'v')
+}
+
+/// What a query of WITH has that matters to where it runs
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Traits {
+    pub volatile: bool,
+    /// FOR UPDATE and the like
+    pub locks: bool,
+    /// the work table of a recursion around it
+    pub worktable: bool,
+    pub recursive: bool,
+}
+
+/// contain_volatile_functions(), contain_dml() and contain_outer_selfref()
+/// of a query
+pub(crate) fn traits(p: &Plan) -> Traits {
+    let t = std::cell::Cell::new(Traits::default());
+    crate::rewrite::rewrite_plans(
+        p,
+        0,
+        &|x, _| {
+            t.set(Traits { volatile: t.get().volatile || is_volatile(x), ..t.get() });
+            None
+        },
+        &|p, _| {
+            let v = t.get();
+            t.set(match p {
+                Plan::LockRows { .. } => Traits { locks: true, ..v },
+                Plan::WorkTableScan { .. } => Traits { worktable: true, ..v },
+                Plan::RecursiveUnion { .. } => Traits { recursive: true, ..v },
+                _ => v,
+            });
+            None
+        },
+    );
+    t.get()
 }
 
 pub(crate) fn volatile(f: ScalarFunc) -> bool {

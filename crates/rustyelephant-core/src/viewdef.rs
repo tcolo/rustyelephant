@@ -68,6 +68,9 @@ pub struct DCte {
     pub col_aliases: Vec<String>,
     pub materialized: Option<bool>,
     pub query: DQuery,
+    pub search: Option<ast::SearchClause>,
+    /// with its two values
+    pub cycle: Option<(ast::CycleClause, Node, Node)>,
 }
 
 #[derive(Debug, Clone)]
@@ -443,19 +446,42 @@ impl<'c> Analyzer<'c> {
                 let name = |(i, t): (usize, &(Node, String))| c.columns.get(i).unwrap_or(&t.1).clone();
                 q.targets.iter().enumerate().map(name).zip(q.types.iter().map(|t| DataType::from_oid(*t).unwrap_or(DataType::Unknown))).collect()
             };
+            // (the columns that SEARCH and CYCLE add)
+            let rows = || DataType::Array(Box::new(DataType::Record));
+            let mut added: Vec<Named> = c.search.iter().map(|s| (s.seq.clone(), if s.breadth { DataType::Record } else { rows() })).collect();
+            let mut cycle = None;
+            if let Some(y) = &c.cycle {
+                use crate::pgcat::{TEXTOID, UNKNOWNOID, parse_coerce as pc};
+                let (v, d) = (self.transform(&y.value)?, self.transform(&y.default)?);
+                let ty = pc::select_common_type_from_oids(&[expr_type(&v), expr_type(&d)]).map_err(|_| unsupported("this CYCLE clause"))?;
+                let ty = if ty == UNKNOWNOID { TEXTOID } else { ty };
+                let mut t = Transformer { ps: self };
+                let mut to = |n: Node| {
+                    let from = expr_type(&n);
+                    if from == ty { Ok(n) } else { t.coerce_type(n, from, ty, -1, pc::CoercionContext::Implicit, crate::nodes::CoercionForm::ImplicitCast) }
+                };
+                let (v, d) = (to(v)?, to(d)?);
+                added.push((y.mark.clone(), DataType::from_oid(ty).unwrap_or(DataType::Unknown)));
+                added.push((y.path.clone(), rows()));
+                cycle = Some((y.clone(), v, d));
+            }
+            let with_added = |mut v: Vec<Named>| {
+                v.extend(added.iter().cloned());
+                v
+            };
             let itself = w.recursive && crate::parse_cte::is_self_reference(&c.query, &c.name);
             if itself {
                 // determineRecursiveColTypes(): by the non-recursive term
                 let mut first = (*c.query).clone();
                 first.set_op = None;
                 let q = self.query(&first, None)?;
-                self.ctes.push((c.name.clone(), columns(&q)));
+                self.ctes.push((c.name.clone(), with_added(columns(&q))));
             }
             let query = self.query(&c.query, None)?;
             if !itself {
-                self.ctes.push((c.name.clone(), columns(&query)));
+                self.ctes.push((c.name.clone(), with_added(columns(&query))));
             }
-            out.push(DCte { name: c.name.clone(), col_aliases: c.columns.clone(), materialized: c.materialized, query });
+            out.push(DCte { name: c.name.clone(), col_aliases: c.columns.clone(), materialized: c.materialized, query, search: c.search.clone(), cycle });
         }
         Ok(out)
     }
