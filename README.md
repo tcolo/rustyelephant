@@ -194,7 +194,7 @@ A function in an index can be called more often for a row than PostgreSQL calls 
 - **Search:** the keys of all conditions are read side by side until the shortest list ends, so a rare key next to a frequent one is fast.
 - **Estimates:** `ANALYZE` gathers the most common elements of arrays, and `&&`, `@>`, `<@` and `= ANY (column)` are estimated from them as in PostgreSQL. The size of a GIN index is a guess, so its costs are close to PostgreSQL's but not the same.
 - **Different from PostgreSQL:** there are no posting lists, so an index takes more space, and no pending list: `fastupdate` and `gin_pending_list_limit` have no effect, and `gin_clean_pending_list()` returns 0. An entry can have about 4 kB (PostgreSQL: 2.7 kB, compressed).
-- **Speed** against PostgreSQL 19 with 300,000 rows: searches take 2 to 10 times as long, building an index 3 to 13 times, inserting 20,000 rows into a table with three GIN indexes 10 times. Deleting rows removes their entries at once, which PostgreSQL leaves to VACUUM.
+- **Speed** against PostgreSQL 19 with 300,000 rows: searches take 2 to 10 times as long, building an index 3 to 13 times, inserting 20,000 rows into a table with three GIN indexes 7 to 10 times. Deleting rows removes their entries at once, which PostgreSQL leaves to VACUUM: 20,000 rows take 1 second instead of 11 ms.
 
 **Beyond the key:**
 
