@@ -70,6 +70,7 @@ pub mod rangesel;
 pub mod opclasscmds;
 pub mod operatorcmds;
 pub mod optimizer;
+pub mod orderedset;
 pub mod parse_cte;
 pub mod partition;
 pub mod partprune;

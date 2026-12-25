@@ -377,3 +377,9 @@ CREATE MATERIALIZED VIEW withs.m AS WITH q AS (SELECT sum(a) AS s FROM withs.t) 
 CREATE FUNCTION withs.f(x int) RETURNS SETOF int LANGUAGE sql BEGIN ATOMIC WITH q AS (SELECT a FROM withs.t WHERE a > x) SELECT a FROM q; END;
 CREATE VIEW withs.v4 AS WITH RECURSIVE r AS (SELECT a, a AS b FROM withs.t UNION ALL SELECT r.b, r.b % 3 + 1 FROM r) SEARCH BREADTH FIRST BY a, b SET s CYCLE a, b SET c TO 1 DEFAULT 0 USING p SELECT a, b, c FROM r;
 CREATE VIEW withs.v5 AS WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 5) CYCLE n SET "is c" USING "Path" SELECT n, "is c" FROM r;
+
+-- WITHIN GROUP
+create aggregate dump_pdisc(float8 order by anyelement) (stype = internal, sfunc = ordered_set_transition, finalfunc = percentile_disc_final, finalfunc_extra = true, finalfunc_modify = read_write);
+create table dump_wg (g int, x int, i interval, t text);
+insert into dump_wg select k % 3, k * 5 % 7, make_interval(hours => k), chr(97 + k % 4) from generate_series(1, 20) k;
+create view dump_wg_v as select g, percentile_cont(0.5) within group (order by x) as med, percentile_cont(array[0.1, 0.9]::float8[]) within group (order by i desc) as ends, mode() within group (order by t nulls first) as m, rank(3, 'b') within group (order by x, t desc) filter (where x > 1) as r, dump_pdisc(0.4) within group (order by t) as p from dump_wg group by g;

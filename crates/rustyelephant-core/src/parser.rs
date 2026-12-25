@@ -6137,7 +6137,7 @@ impl<'a> Parser<'a> {
         let mut items = Vec::new();
         loop {
             let at = self.loc();
-            let set = |name: &str, args| Expr::Func { name: name.into(), args, star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc: at };
+            let set = |name: &str, args| Expr::Func { name: name.into(), args, star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, within: false, loc: at };
             if self.peek() == &Token::LParen && self.peek_at(1) == &Token::RParen {
                 self.next();
                 self.next();
@@ -6445,7 +6445,7 @@ impl<'a> Parser<'a> {
                     self.next();
                     vec![self.expr_prec(Prec::At.next())?, left]
                 };
-                Ok(Expr::Func { name: "pg_catalog.timezone".into(), args, star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: true, loc: at })
+                Ok(Expr::Func { name: "pg_catalog.timezone".into(), args, star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: true, within: false, loc: at })
             }
             Infix::Cast => {
                 self.next();
@@ -6894,7 +6894,7 @@ impl<'a> Parser<'a> {
                     args.push(self.expr()?);
                 }
                 self.expect(&Token::RParen)?;
-                Ok(Expr::Func { name: crate::grouping::GROUPING.into(), args, star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc: at })
+                Ok(Expr::Func { name: crate::grouping::GROUPING.into(), args, star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, within: false, loc: at })
             }
             "extract" if self.peek_at(1) == &Token::LParen => {
                 self.next();
@@ -6918,7 +6918,7 @@ impl<'a> Parser<'a> {
                     self.next();
                     self.expect(&Token::RParen)?;
                 }
-                Ok(Expr::Func { name: w.to_string(), args, star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc: at })
+                Ok(Expr::Func { name: w.to_string(), args, star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, within: false, loc: at })
             }
             "current_user" | "current_role" | "session_user" | "user" | "current_catalog" | "current_schema" => {
                 self.next();
@@ -6927,7 +6927,7 @@ impl<'a> Parser<'a> {
                     self.next();
                     self.next();
                 }
-                Ok(Expr::Func { name: w.to_string(), args: vec![], star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc: at })
+                Ok(Expr::Func { name: w.to_string(), args: vec![], star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, within: false, loc: at })
             }
             // type_func_name_keyword: usable as function names
             "left" | "right" if self.peek_at(1) == &Token::LParen => self.column_or_func(),
@@ -7050,7 +7050,7 @@ impl<'a> Parser<'a> {
         if self.eat_op("*") {
             self.expect(&Token::RParen)?;
             let filter = self.opt_filter()?;
-            let f = Expr::Func { name, args: vec![], star: true, distinct: false, filter, order_by: vec![], sql_syntax: false, loc: at };
+            let f = Expr::Func { name, args: vec![], star: true, distinct: false, filter, order_by: vec![], sql_syntax: false, within: false, loc: at };
             return self.func_over(f);
         }
         let distinct = self.eat_kw("distinct");
@@ -7093,11 +7093,32 @@ impl<'a> Parser<'a> {
             vec![]
         };
         self.expect(&Token::RParen)?;
-        let filter = self.opt_filter()?;
-        if self.is_kw("within") {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "WITHIN GROUP is not implemented yet"));
+        // within_group_clause
+        let mut order_by = order_by;
+        let within_at = self.loc();
+        let within = self.is_kw("within");
+        if within {
+            self.next();
+            self.expect_kw("group")?;
+            self.expect(&Token::LParen)?;
+            self.expect_kw("order")?;
+            self.expect_kw("by")?;
+            let list = self.order_list()?;
+            self.expect(&Token::RParen)?;
+            let refuse = |m: &str| Err(crate::analyze::errpos(PgError::new(code::SYNTAX_ERROR, m), within_at.get()));
+            if !order_by.is_empty() {
+                return refuse("cannot use multiple ORDER BY clauses with WITHIN GROUP");
+            }
+            if distinct {
+                return refuse("cannot use DISTINCT with WITHIN GROUP");
+            }
+            if matches!(args.last(), Some(Expr::Variadic(_))) {
+                return refuse("cannot use VARIADIC with WITHIN GROUP");
+            }
+            order_by = list;
         }
-        let f = Expr::Func { name, args, star: false, distinct, filter, order_by, sql_syntax: false, loc: at };
+        let filter = self.opt_filter()?;
+        let f = Expr::Func { name, args, star: false, distinct, filter, order_by, sql_syntax: false, within, loc: at };
         self.func_over(f)
     }
 
@@ -7377,13 +7398,13 @@ mod tests {
 
 /// A call of a pg_catalog function written by the grammar (SystemFuncName)
 fn sys_func(name: &str, args: Vec<Expr>, loc: Loc) -> Expr {
-    Expr::Func { name: format!("pg_catalog.{name}"), args, star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: true, loc }
+    Expr::Func { name: format!("pg_catalog.{name}"), args, star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: true, within: false, loc }
 }
 
 /// A plain call of a pg_catalog function written by the grammar
 /// (COERCE_EXPLICIT_CALL: like_escape, similar_to_escape)
 fn sys_call(name: &str, args: Vec<Expr>, loc: Loc) -> Expr {
-    Expr::Func { name: format!("pg_catalog.{name}"), args, star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc }
+    Expr::Func { name: format!("pg_catalog.{name}"), args, star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, within: false, loc }
 }
 
 /// unicode_normal_form: NFC | NFD | NFKC | NFKD

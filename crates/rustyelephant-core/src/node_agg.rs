@@ -16,9 +16,9 @@
 //! any_value_transfn. Internal-typed states are Rust structs.
 //!
 //! Not ported: moving-aggregate (inverse transition), combine and
-//! serialization functions (no parallel aggregation), ordered-set and
-//! hypothetical-set aggregates, and the aggregates over types rustyelephant
-//! lacks (money, inet, xml, ranges, ...).
+//! serialization functions (no parallel aggregation), and the aggregates
+//! over types rustyelephant lacks. The ordered-set and hypothetical-set
+//! aggregates are in orderedset.rs.
 //!
 //! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 //! Portions Copyright (c) 1994, Regents of the University of California
@@ -125,6 +125,9 @@ pub struct AggDef {
     /// of a user's aggregate: calls of its functions
     pub calls: Option<Box<Calls>>,
     pub simple: Option<Simple>,
+    /// the final function of an ordered-set aggregate that keeps its rows
+    /// in an [`crate::orderedset::Rows`]
+    pub set: Option<crate::orderedset::Final>,
 }
 
 /// Transition functions that change the value in its place
@@ -158,7 +161,8 @@ pub fn agg_def(aggfnoid: u32, input: &[DataType]) -> PgResult<Option<AggDef>> {
     let Some(agg) = crate::pgcat::aggregate(aggfnoid) else { return Ok(None) };
     let Some(tf) = crate::pgcat::proc_row(agg.transfn) else { return Ok(None) };
     let ff = if agg.finalfn != 0 { crate::pgcat::proc_row(agg.finalfn) } else { None };
-    if !has_transfn(tf.src, input) || ff.is_some_and(|f| !has_finalfn(f.src)) {
+    let set = if crate::orderedset::is_transition(tf.src) { ff.and_then(|f| crate::orderedset::Final::from_src(f.src)) } else { None };
+    if set.is_none() && (!has_transfn(tf.src, input) || ff.is_some_and(|f| !has_finalfn(f.src))) {
         return Ok(None);
     }
     // the transition type of a polymorphic aggregate follows the input
@@ -191,6 +195,7 @@ pub fn agg_def(aggfnoid: u32, input: &[DataType]) -> PgResult<Option<AggDef>> {
         init,
         json: crate::adt::json::AggKind::from_src(tf.src).map(|k| (k, input.to_vec())),
         calls: None,
+        set,
         simple: match tf.src {
             "int8inc" | "int8inc_any" => Some(Simple::Count),
             "int2_sum" | "int4_sum" => Some(Simple::Sum),
@@ -290,13 +295,18 @@ pub fn advance_moving(def: &AggDef, g: &mut PerGroup, count: &mut i64, args: &[D
     Ok(())
 }
 
-/// finalize_aggregate()
-pub fn finalize(def: &AggDef, g: &PerGroup, arg_type: &DataType, ctx: &ExecCtx) -> PgResult<Datum> {
+/// finalize_aggregate(). `direct`: the direct arguments of an ordered-set
+/// aggregate
+pub fn finalize(def: &AggDef, g: &PerGroup, direct: Vec<Datum>, arg_type: &DataType, ctx: &ExecCtx) -> PgResult<Datum> {
     if let Some(c) = &def.calls {
         return match &c.finish {
             None => Ok(g.value.datum().clone()),
-            Some(_) if def.finalfn_strict && g.value.is_null() => Ok(Datum::Null),
-            Some(f) => eval(f, &vec![g.value.datum().clone()], ctx, None),
+            Some(_) if def.finalfn_strict && (g.value.is_null() || direct.iter().any(Datum::is_null)) => Ok(Datum::Null),
+            Some(f) => {
+                let mut row = vec![g.value.datum().clone()];
+                row.extend(direct);
+                eval(f, &row, ctx, None)
+            }
         };
     }
     match def.finalfn {
@@ -633,7 +643,7 @@ pub fn call(oid: u32, args: &[Datum], ty: &DataType) -> PgResult<Datum> {
     if has_finalfn(p.src) {
         return finalfn(p.src, &state, ty);
     }
-    let def = AggDef { aggfnoid: oid, transfn: p.src, transfn_strict: p.strict, finalfn: None, finalfn_strict: false, trans_type: ty.oid(), init: None, json: None, simple: None, calls: None };
+    let def = AggDef { aggfnoid: oid, transfn: p.src, transfn_strict: p.strict, finalfn: None, finalfn_strict: false, trans_type: ty.oid(), init: None, json: None, simple: None, calls: None, set: None };
     // (int8inc() has no other argument)
     Ok(transfn(&def, state, if args.len() > 1 { &args[1..] } else { args }, ty)?.datum().clone())
 }

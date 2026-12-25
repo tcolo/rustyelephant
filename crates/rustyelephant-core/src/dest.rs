@@ -142,7 +142,7 @@ impl Found {
             Plan::Agg { input, group_keys, aggs, .. } => {
                 self.plan(input);
                 self.waits |= aggs.iter().any(|a| a.def.calls.is_some());
-                self.exprs(group_keys.iter().chain(aggs.iter().flat_map(|a| a.args.iter().chain(&a.filter).chain(a.order.iter().map(|k| &k.expr)))));
+                self.exprs(group_keys.iter().chain(aggs.iter().flat_map(|a| a.direct.iter().chain(&a.args).chain(&a.filter).chain(a.order.iter().map(|k| &k.expr)))));
             }
             Plan::Project { input, exprs } => {
                 self.plan(input);

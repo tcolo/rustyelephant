@@ -1755,7 +1755,7 @@ impl Expr {
                 s
             }
             Expr::Func { name, args, .. } if name == crate::grouping::GROUPING => format!("GROUPING({})", list(args)),
-            Expr::Func { name, args, star, distinct, filter, order_by, sql_syntax, .. } => {
+            Expr::Func { name, args, star, distinct, filter, order_by, sql_syntax, within, .. } => {
                 let bare = name.strip_prefix("pg_catalog.").unwrap_or(name);
                 // the grammar's own syntax, which parses back to the same call
                 if *sql_syntax {
@@ -1817,7 +1817,7 @@ impl Expr {
                             k
                         })
                         .collect();
-                    inner.push_str(&format!(" ORDER BY {}", keys.join(", ")));
+                    inner.push_str(&format!("{} ORDER BY {}", if *within { ") WITHIN GROUP (" } else { "" }, keys.join(", ")));
                 }
                 let schema = if name.starts_with("pg_catalog.") { "pg_catalog.".to_string() } else { crate::names::of_call(name).0.map(|s| format!("{}.", quote_id(s))).unwrap_or_default() };
                 let mut s = format!("{schema}{}({inner})", quote_id(crate::names::of_call(name).1));
@@ -1934,7 +1934,8 @@ pub enum Expr {
     /// `loc`: the function name
 /// name => value, in the arguments of a call (NamedArgExpr)
     NamedArg { name: String, arg: Box<Expr>, loc: Loc },
-    Func { name: String, args: Vec<Expr>, star: bool, distinct: bool, filter: Option<Box<Expr>>, order_by: Vec<OrderItem>, sql_syntax: bool, loc: Loc },
+    /// `within`: `order_by` is that of WITHIN GROUP
+    Func { name: String, args: Vec<Expr>, star: bool, distinct: bool, filter: Option<Box<Expr>>, order_by: Vec<OrderItem>, sql_syntax: bool, within: bool, loc: Loc },
     /// VARIADIC arg: the last argument of a call, passed as the variadic
     /// array itself
     Variadic(Box<Expr>),

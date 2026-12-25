@@ -785,7 +785,7 @@ impl Explainer<'_> {
                 Node::ArrayCoerceExpr { arg, ty, typmod: -1, .. } => {
                     let from = DataType::from_oid(expr_type(arg))?;
                     let value = match &**arg {
-                        Node::Const { value: value @ Datum::Array(_), .. } => value.clone(),
+                        Node::Const { value: value @ Datum::Array(_), .. } | Node::Bound { expr: BExpr::Const(value @ Datum::Array(_)), .. } => value.clone(),
                         Node::ArrayExpr { elem_ty, elements, .. } if !elements.is_empty() => {
                             let vals = elements.iter().map(|a| if let Node::Const { value, .. } = a { Some(value.clone()) } else { None }).collect::<Option<_>>()?;
                             ArrayVal::new(vals, &DataType::from_oid(*elem_ty)?)
@@ -841,6 +841,11 @@ impl Explainer<'_> {
                     Ok(o) => Node::OpExpr { opno: o.oid, ret: pgcat::BOOLOID, args: vec![l, r] },
                     Err(_) => Node::Raw("?".into(), DataType::Bool),
                 }
+            }
+            // (a constant array of another type)
+            BExpr::Cast { expr, to: to @ DataType::Array(_), .. } if matches!(**expr, BExpr::Const(Datum::Array(_))) && matches!(crate::optimizer::constant(e), BExpr::Const(_)) => {
+                let BExpr::Const(value) = crate::optimizer::constant(e) else { unreachable!("just seen") };
+                Node::Const { ty: to.oid(), typmod: -1, value }
             }
             BExpr::Cast { expr, to, explicit, .. } => Node::RelabelType {
                 arg: Box::new(sub(expr)),
@@ -1962,7 +1967,8 @@ impl Explainer<'_> {
                     out.push(Node::Raw("?".into(), DataType::Int4));
                 }
                 for a in aggs {
-                    out.push(self.aggregate(a, &cols, env));
+                    let n = self.aggregate(a, &cols, &out, env);
+                    out.push(n);
                 }
                 self.take_subs(&mut ex);
                 ex.children.push(c);
@@ -2095,7 +2101,7 @@ impl Explainer<'_> {
     }
 
     /// An aggregate call over the Agg node's input
-    fn aggregate(&mut self, a: &AggSpec, cols: &[Node], env: &Env) -> Node {
+    fn aggregate(&mut self, a: &AggSpec, cols: &[Node], keys: &[Node], env: &Env) -> Node {
         let reg = self.reg;
         let same = |x: &AggSpec| x.def == a.def && x.distinct == a.distinct && x.args.len() == a.args.len() && x.order.len() == a.order.len() && x.filter.is_some() == a.filter.is_some();
         let found = reg.aggs.iter().find(|(x, _)| x == a).or_else(|| {
@@ -2105,7 +2111,7 @@ impl Explainer<'_> {
         if found.is_none() && let [x @ BExpr::Column(_)] = &a.args[..] {
             return self.expr(x, cols, env);
         }
-        let Some((_, Node::Aggref { aggfnoid, name, order, distinct, declared, ret, args, .. })) = found else { return Node::Raw("?".into(), a.result_type.clone()) };
+        let Some((_, Node::Aggref { aggfnoid, name, direct, order, distinct, declared, ret, args, .. })) = found else { return Node::Raw("?".into(), a.result_type.clone()) };
         // the arguments as the call has them, without the casts to the
         // transition function's types
         let args = a
@@ -2121,9 +2127,15 @@ impl Explainer<'_> {
                 self.expr(bare, cols, env)
             })
             .collect();
-        let order = a.order.iter().zip(order).map(|(k, o)| (self.expr(&k.expr, cols, env), o.1, o.2)).collect();
+        let args: Vec<Node> = args;
+        let order = match direct {
+            None => a.order.iter().zip(order).map(|(k, o)| (self.expr(&k.expr, cols, env), o.1, o.2)).collect(),
+            Some(_) => a.args.iter().zip(order).map(|(x, o)| (self.expr(x, cols, env), o.1, o.2)).collect(),
+        };
+        // (they are over the GROUP BY columns)
+        let direct = direct.as_ref().map(|_| a.direct.iter().map(|d| self.expr(d, keys, env)).collect());
         let filter = a.filter.as_ref().map(|f| Box::new(self.expr(f, cols, env)));
-        Node::Aggref { aggfnoid: *aggfnoid, name: name.clone(), args, order, distinct: *distinct, filter, declared: declared.clone(), ret: *ret }
+        Node::Aggref { aggfnoid: *aggfnoid, name: name.clone(), direct, args, order, distinct: *distinct, filter, declared: declared.clone(), ret: *ret }
     }
 
     /// One WindowAgg for each window, over a Sort by its keys

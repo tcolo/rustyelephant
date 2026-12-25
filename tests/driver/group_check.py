@@ -23,7 +23,11 @@ create index on k2(a, c); create index on k2((a + b));
 delete from k1 where id % 17 = 0; update k1 set b = b + 1 where a = 4;
 vacuum analyze k1; vacuum analyze k2;
 """
-AGGS = ["count(*)", "sum(id)", "max(d)", "min(c)", "count(b)", "count(distinct b)", "sum(distinct d)", "string_agg(c, ',' order by c)", "string_agg(c, ',' order by d desc, c)", "count(*) filter (where b > 4)", "array_agg(d order by d, id)"]
+# ordered-set aggregates, over what is never ambiguous
+SETS = ["percentile_cont(0.3) within group (order by d)", "percentile_cont(array[0.9, 0, null, 0.45]) within group (order by b desc)", "percentile_disc(0.6) within group (order by c)", "percentile_disc(array[0.2, 1]) within group (order by d desc nulls last)", "mode() within group (order by b)",
+        "mode() within group (order by c desc nulls first)", "percentile_disc(0.5) within group (order by b) filter (where a > 3)", "rank(4) within group (order by b nulls first)", "dense_rank(4, 50) within group (order by b desc, d)", "percent_rank('x3') within group (order by c)", "cume_dist('x2', 7) within group (order by c desc, b)",
+        "cume_dist(null) within group (order by b)"]
+AGGS = SETS + ["count(*)", "sum(id)", "max(d)", "min(c)", "count(b)", "count(distinct b)", "sum(distinct d)", "string_agg(c, ',' order by c)", "string_agg(c, ',' order by d desc, c)", "count(*) filter (where b > 4)", "array_agg(d order by d, id)"]
 FROM = [("k1", "abcd"), ("k1", "abcd"), ("k1 where a > 5", "abcd"), ("k1 where b = 4", "abcd"), ("k1 where a = 6 and b is not null", "abcd"), ("(select * from k1 order by b) s", "abcd"), ("(select * from k1 order by a, d limit 200) s", "abcd")]
 
 

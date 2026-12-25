@@ -250,7 +250,7 @@ impl<'c> Analyzer<'c> {
                     return Err(unsupported("a column definition list"));
                 }
                 *rtes += 1;
-                let call = Expr::Func { name: name.clone(), args: args.clone(), star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc: *loc };
+                let call = Expr::Func { name: name.clone(), args: args.clone(), star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, within: false, loc: *loc };
                 // it sees the FROM items before it, inside a join too
                 if let Some(l) = self.levels.last_mut() {
                     l.cols = cols.clone();

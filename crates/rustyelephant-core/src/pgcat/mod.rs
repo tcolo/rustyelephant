@@ -217,6 +217,15 @@ pub fn proc_row(oid: u32) -> Option<&'static PgProc> {
     index().procs.get(&oid).copied()
 }
 
+/// aggnumdirectargs
+pub fn direct_args(oid: u32) -> usize {
+    const MODE: u32 = 3984;
+    match user_aggregate(oid) {
+        Some((_, a)) => a.direct as usize,
+        None => usize::from(oid != MODE && aggregate(oid).is_some_and(|a| a.kind != 'n')),
+    }
+}
+
 /// SearchSysCache(AGGFNOID)
 pub fn aggregate(oid: u32) -> Option<&'static PgAggregate> {
     if oid >= FIRST_NORMAL_OID {

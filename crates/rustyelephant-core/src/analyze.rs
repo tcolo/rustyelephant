@@ -1204,8 +1204,8 @@ impl<'a> Binder<'a> {
         let has_agg = s.window.iter().any(|w| {
             let mut found = false;
             walk_window(w, &mut |x| {
-                if let Expr::Func { name, .. } = x
-                    && is_aggregate(name) {
+                if let Expr::Func { name, within, .. } = x
+                    && (*within || is_aggregate(name)) {
                         found = true;
                     }
             });
@@ -2277,7 +2277,7 @@ impl<'a> Binder<'a> {
                             let (b, argnames) = self.bind_srf_args(args)?;
                             match self.bind_srf(name, b, &argnames, &defs) {
                                 Ok(b @ BoundSrf { func: crate::syscat::Srf::Scalar(_), .. }) => {
-                                    let call = Expr::Func { name: name.clone(), args: args.clone(), star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc: *loc };
+                                    let call = Expr::Func { name: name.clone(), args: args.clone(), star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, within: false, loc: *loc };
                                     let (e, ty) = self.bind_expr(&call)?;
                                     return Ok(BoundSrf { args: vec![e], ty, ..b });
                                 }
@@ -2580,7 +2580,7 @@ impl<'a> Binder<'a> {
         }
         const ANY_VALUE: u32 = 6291;
         let Some(def) = crate::node_agg::agg_def(ANY_VALUE, std::slice::from_ref(ty))? else { return Ok(None) };
-        let spec = AggSpec { def, args: vec![BExpr::Column(idx)], distinct: false, filter: None, order: vec![], arg_type: ty.clone(), result_type: ty.clone() };
+        let spec = AggSpec { def, direct: vec![], within: false, args: vec![BExpr::Column(idx)], distinct: false, filter: None, order: vec![], arg_type: ty.clone(), result_type: ty.clone() };
         let table = t.oid;
         if self.view_depth == 0 {
             self.keyed.insert(table);
@@ -2599,9 +2599,10 @@ impl<'a> Binder<'a> {
     fn has_own_agg(&mut self, e: &Expr) -> bool {
         let mut calls = Vec::new();
         walk_expr(e, &mut |x| {
-            if let Expr::Func { name, args, order_by, filter, .. } = x
-                && is_aggregate(name)
+            if let Expr::Func { name, args, order_by, filter, within, .. } = x
+                && (*within || is_aggregate(name))
             {
+                let args = if *within { &[][..] } else { args };
                 calls.push(args.iter().chain(order_by.iter().map(|o| &o.expr)).chain(filter.as_deref()).cloned().collect::<Vec<Expr>>());
             }
         });
@@ -3116,7 +3117,7 @@ impl<'a> Binder<'a> {
         if !pgcat::procs_called(name).iter().any(|p| p.oid >= pgcat::FIRST_NORMAL_OID) {
             return Ok(None);
         }
-        let e = Expr::Func { name: name.to_string(), args: args.to_vec(), star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc };
+        let e = Expr::Func { name: name.to_string(), args: args.to_vec(), star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, within: false, loc };
         let saved = self.set_at.replace(&e as *const Expr as usize);
         let node = crate::parse_expr::Transformer { ps: self }.transform_expr(&e);
         self.set_at = saved;
@@ -3173,7 +3174,7 @@ impl<'a> Binder<'a> {
         match e {
             Expr::Default => pg_err!(code::SYNTAX_ERROR, "DEFAULT is not allowed in this context"),
             Expr::Variadic(_) => pg_err!(code::SYNTAX_ERROR, "VARIADIC is only allowed for the last argument of a function call"),
-            Expr::Func { name, args, star, distinct, filter, order_by, .. } => self.bind_func_fallback(name, args, *star, *distinct, filter.as_deref(), order_by),
+            Expr::Func { name, args, star, distinct, filter, order_by, within, .. } => self.bind_func_fallback(name, args, *star, *distinct, filter.as_deref(), order_by, *within),
             other => pg_err!(code::INTERNAL_ERROR, "the binder has no fallback for {}", other.to_sql()),
         }
     }
@@ -3770,7 +3771,7 @@ impl<'a> Binder<'a> {
             return pg_err!(code::FEATURE_NOT_SUPPORTED, "with a SEARCH or CYCLE clause, the recursive reference to WITH query \"{}\" must be at the top level of its right-hand SELECT", cte.name);
         };
         let column = |of: &str, name: &str| Expr::ColumnRef(vec![of.to_string(), name.to_string()], Loc::NONE);
-        let func = |name: &str, args: Vec<Expr>| Expr::Func { name: format!("pg_catalog.{name}"), args, star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc: Loc::NONE };
+        let func = |name: &str, args: Vec<Expr>| Expr::Func { name: format!("pg_catalog.{name}"), args, star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, within: false, loc: Loc::NONE };
         let term = |query: SelectStmt, of: &str, again: bool| {
             let row = |columns: &[String], first: Option<Expr>| Expr::Row { items: first.into_iter().chain(columns.iter().map(|c| column(of, c))).collect(), explicit: true, loc: Loc::NONE };
             let path = |columns: &[String], path: &str| {
@@ -3879,8 +3880,24 @@ impl<'a> Binder<'a> {
     /// Function calls transformExpr() leaves to the binder: aggregates
     /// (Aggref is built here, with the Agg plan), the aggregate-only
     /// syntax used on plain functions, and window functions without OVER
-    fn bind_func_fallback(&mut self, qualified: &str, args: &[Expr], star: bool, distinct: bool, filter: Option<&Expr>, order_by: &[ast::OrderItem]) -> PgResult<Typed> {
+    #[allow(clippy::too_many_arguments)]
+    fn bind_func_fallback(&mut self, qualified: &str, args: &[Expr], star: bool, distinct: bool, filter: Option<&Expr>, order_by: &[ast::OrderItem], within: bool) -> PgResult<Typed> {
         let name = qualified.strip_prefix("pg_catalog.").unwrap_or(qualified);
+        if within {
+            // (what is sorted counts as arguments)
+            let below = crate::parse_expr::ParseState::begin_aggregate(self).is_ok();
+            let oids: PgResult<Vec<u32>> = args.iter().chain(order_by.iter().map(|o| &o.expr)).map(|a| Ok(self.bind_expr(a)?.1.oid())).collect();
+            if below {
+                crate::parse_expr::ParseState::end_aggregate(self);
+            }
+            let oids = oids?;
+            use pgcat::parse_func::{FuncDetail, func_get_detail, func_lookup_error};
+            return match func_get_detail(qualified, &oids, false, true, true)? {
+                FuncDetail::Found(m) if m.proc.kind == 'w' => pg_err!(code::WRONG_OBJECT_TYPE, "window function {name} requires an OVER clause"),
+                FuncDetail::Found(_) => pg_err!(code::WRONG_OBJECT_TYPE, "WITHIN GROUP specified, but {name} is not an aggregate function"),
+                d => Err(func_lookup_error(qualified, &oids, &d)),
+            };
+        }
         if !order_by.is_empty() {
             return pg_err!(code::WRONG_OBJECT_TYPE, "ORDER BY specified, but {name} is not an aggregate function");
         }
@@ -3903,6 +3920,7 @@ impl<'a> Binder<'a> {
         let unknown_const = args.len() == 1 && matches!(args[0], Expr::Literal(Literal::String(_), _));
         match func_get_detail(qualified, &oids, unknown_const, !func_variadic, true)? {
             FuncDetail::Found(m) if m.proc.kind == 'w' => pg_err!("42809", "window function {name} requires an OVER clause"),
+            FuncDetail::Found(m) if m.proc.kind == 'a' => pg_err!(code::WRONG_OBJECT_TYPE, "WITHIN GROUP is required for ordered-set aggregate {name}"),
             FuncDetail::Found(m) => pg_err!(code::INTERNAL_ERROR, "function {} reached the binder's fallback", m.proc.name),
             d => Err(func_lookup_error(qualified, &oids, &d)),
         }
@@ -4357,13 +4375,24 @@ pub(crate) fn arm_target_expr(s: &SelectStmt, i: usize) -> Option<&Expr> {
     None
 }
 
+/// Location of the first column inside an expression
+pub fn first_column_location(e: &Expr) -> Option<usize> {
+    let mut found = None;
+    walk_expr(e, &mut |x| {
+        if let (None, Expr::ColumnRef(_, loc)) = (found, x) {
+            found = loc.get();
+        }
+    });
+    found
+}
+
 /// Location of the first aggregate call inside an expression.
 pub fn first_agg_location(e: &Expr) -> Option<usize> {
     let mut found = None;
     walk_expr(e, &mut |x| {
         if found.is_none()
-            && let Expr::Func { name, loc, .. } = x
-            && is_aggregate(name)
+            && let Expr::Func { name, within, loc, .. } = x
+            && (*within || is_aggregate(name))
         {
             found = loc.get();
         }
@@ -4551,8 +4580,8 @@ pub fn select_common_type(types: &[DataType], context: &str) -> PgResult<DataTyp
         .ok_or_else(|| PgError::new(code::FEATURE_NOT_SUPPORTED, if oid == pgcat::TRIGGEROID { "trigger functions can only be called as triggers".to_string() } else { format!("type {} is not implemented yet", crate::syscat::format_type(oid, None)) }))
 }
 
-/// Is the name an aggregate (FUNCDETAIL_AGGREGATE)? Ordered-set and
-/// hypothetical-set aggregates need WITHIN GROUP, which is not parsed.
+/// Is the name that of aggregates only (FUNCDETAIL_AGGREGATE)? A call with
+/// WITHIN GROUP is one of an aggregate, too
 pub fn is_aggregate(name: &str) -> bool {
     // (GROUPING() belongs where aggregates do)
     if name == crate::grouping::GROUPING {
@@ -4567,8 +4596,8 @@ pub fn is_aggregate(name: &str) -> bool {
 pub fn contains_agg(e: &Expr) -> bool {
     let mut found = false;
     walk_expr(e, &mut |x| {
-        if let Expr::Func { name, .. } = x
-            && is_aggregate(name) {
+        if let Expr::Func { name, within, .. } = x
+            && (*within || is_aggregate(name)) {
                 found = true;
             }
     });
@@ -5092,7 +5121,7 @@ fn plan_refs(p: &Plan, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> bool
         Plan::Agg { input, group_keys, aggs, .. } => {
             plan_refs(input, depth, hit)
                 || group_keys.iter().any(e)
-                || aggs.iter().any(|a| a.args.iter().any(e) || a.filter.as_ref().is_some_and(e) || a.order.iter().any(|k| e(&k.expr)))
+                || aggs.iter().any(|a| a.direct.iter().chain(&a.args).any(e) || a.filter.as_ref().is_some_and(e) || a.order.iter().any(|k| e(&k.expr)))
         }
         Plan::Project { input, exprs } => plan_refs(input, depth, hit) || exprs.iter().any(e),
         Plan::WindowAgg { input, windows, funcs, .. } => {
@@ -5408,6 +5437,10 @@ impl crate::parse_expr::ParseState for Binder<'_> {
     /// check_agg_arguments()'s agglevelsup: the lowest query level any
     /// column of the arguments belongs to (0 without columns)
     fn aggregate_level(&mut self, exprs: &[&Expr]) -> usize {
+        self.lowest_level(exprs).unwrap_or(0)
+    }
+
+    fn lowest_level(&mut self, exprs: &[&Expr]) -> Option<usize> {
         let mut level: Option<usize> = None;
         for e in exprs {
             walk_expr(e, &mut |x| {
@@ -5417,7 +5450,7 @@ impl crate::parse_expr::ParseState for Binder<'_> {
                     }
             });
         }
-        level.unwrap_or(0)
+        level
     }
 
     /// An aggregate of an outer query level: it is analyzed in that query
@@ -5625,10 +5658,11 @@ impl Binder<'_> {
             Node::Param { index, .. } => Ok((BExpr::Param(index), ty)),
             Node::Bound { expr, .. } => Ok((expr, ty)),
             Node::Raw(..) | Node::Below(_) | Node::Any(..) | Node::Call { .. } | Node::Over { .. } => pg_err!(code::INTERNAL_ERROR, "an EXPLAIN node in a query"),
-            Node::Aggref { aggfnoid, name, args, order, distinct, filter, declared, ret } => {
+            Node::Aggref { aggfnoid, name, direct, args, order, distinct, filter, declared, ret } => {
                 let kept = self.explain.is_some().then(|| Node::Aggref {
                     aggfnoid,
                     name: name.clone(),
+                    direct: direct.clone(),
                     args: args.clone(),
                     order: order.clone(),
                     distinct,
@@ -5636,7 +5670,7 @@ impl Binder<'_> {
                     declared: declared.clone(),
                     ret,
                 });
-                let r = self.exec_aggref(aggfnoid, &name, args, order, distinct, filter, &declared, ret)?;
+                let r = self.exec_aggref(aggfnoid, &name, direct, args, order, distinct, filter, &declared, ret)?;
                 if let (Some(n), BExpr::Column(i)) = (kept, &r.0) {
                     let spec = self.scope().agg.as_ref().and_then(|a| a.aggs.get(i - a.group_exprs.len()).cloned());
                     if let (Some(reg), Some(spec)) = (self.explain.as_mut(), spec) {
@@ -5939,6 +5973,7 @@ impl Binder<'_> {
         &mut self,
         aggfnoid: u32,
         name: &str,
+        direct: Option<Vec<Node>>,
         args: Vec<Node>,
         order: Vec<(Node, bool, bool)>,
         distinct: bool,
@@ -5946,8 +5981,12 @@ impl Binder<'_> {
         declared: &[u32],
         ret: u32,
     ) -> PgResult<Typed> {
+        // (the direct arguments of an ordered-set aggregate are over the
+        // grouped rows)
+        let within = direct.is_some();
+        let ndirect = direct.as_ref().map_or(0, Vec::len);
         let mut bound = Vec::new();
-        for a in args {
+        for a in direct.into_iter().flatten().chain(args) {
             bound.push(self.exec_node(a)?);
         }
         let types: Vec<DataType> = bound.iter().map(|(_, t)| t.clone()).collect();
@@ -5978,8 +6017,8 @@ impl Binder<'_> {
             };
             want.push(w);
         }
-        let Some(def) = self.agg_def(aggfnoid, &want)? else { return Err(not_impl()) };
-        let result_type = match (&result_type, want.first()) {
+        let Some(def) = self.agg_def(aggfnoid, &want, ndirect)? else { return Err(not_impl()) };
+        let result_type = match (&result_type, want.get(ndirect)) {
             // min/max(char(n)) keep the typmod, as the argument does
             (DataType::Char(_), Some(w @ DataType::Char(_))) => w.clone(),
             _ => result_type,
@@ -5988,15 +6027,17 @@ impl Binder<'_> {
         for ((b, t), w) in bound.into_iter().zip(want.iter()) {
             out.push(self.coerce(b, &t, w, false)?);
         }
+        let direct: Vec<BExpr> = out.drain(..ndirect).collect();
         let mut sort = Vec::new();
-        for (o, desc, nulls_first) in order {
-            sort.push(SortKey { expr: self.exec_node(o)?.0, desc, nulls_first });
+        for (i, (o, desc, nulls_first)) in order.into_iter().enumerate() {
+            let expr = if within { out[i].clone() } else { self.exec_node(o)?.0 };
+            sort.push(SortKey { expr, desc, nulls_first });
         }
         let filter = match filter {
             Some(f) => Some(self.exec_node(*f)?.0),
             None => None,
         };
-        let spec = AggSpec { def, args: out, distinct, filter, order: sort, arg_type: want.first().cloned().unwrap_or(DataType::Int8), result_type: result_type.clone() };
+        let spec = AggSpec { def, direct, within, args: out, distinct, filter, order: sort, arg_type: want.get(ndirect).cloned().unwrap_or(DataType::Int8), result_type: result_type.clone() };
         let Some(ctx) = self.scope().agg.as_mut() else { return pg_err!(code::INTERNAL_ERROR, "Aggref outside an aggregated query") };
         let ngroups = ctx.group_exprs.len();
         let idx = match ctx.aggs.iter().position(|a| a == &spec) {
@@ -6022,19 +6063,19 @@ impl Binder<'_> {
         Ok(crate::optimizer::expr(e?.0, self.catalog, &crate::optimizer::Settings::default()))
     }
 
-    fn agg_def(&mut self, oid: u32, input: &[DataType]) -> PgResult<Option<crate::node_agg::AggDef>> {
-        let Some((_, a)) = pgcat::user_aggregate(oid) else { return crate::node_agg::agg_def(oid, input) };
+    fn agg_def(&mut self, oid: u32, input: &[DataType], direct: usize) -> PgResult<Option<crate::node_agg::AggDef>> {
+        let Some((_, a)) = pgcat::user_aggregate(oid) else { return crate::node_agg::agg_def(oid, &input[direct..]) };
         self.called.insert(oid);
         if a.transtype == pgcat::INTERNALOID {
-            return crate::node_agg::agg_def(oid, input);
+            return crate::node_agg::agg_def(oid, &input[direct..]);
         }
         // the owner of the aggregate may call them, and they are not what
         // the query depends on
         let saved = (self.called.clone(), self.called_by_operator.clone(), self.explain.take());
-        let plain = self.aggregate_calls(oid, input, [a.transfn, 0, a.finalfn], a.finalextra, a.finalmodify, a.transtype, &a.init);
+        let plain = self.aggregate_calls(oid, input, direct, [a.transfn, 0, a.finalfn], a.finalextra, a.finalmodify, a.transtype, &a.init);
         // initialize_peragg()
         let moving = if a.minvtransfn != 0 && a.mtranstype != pgcat::INTERNALOID && !(a.mfinalmodify == 'w' && a.finalmodify != 'w') {
-            self.aggregate_calls(oid, input, [a.mtransfn, a.minvtransfn, a.mfinalfn], a.mfinalextra, a.mfinalmodify, a.mtranstype, &a.minit).map(Some)
+            self.aggregate_calls(oid, input, direct, [a.mtransfn, a.minvtransfn, a.mfinalfn], a.mfinalextra, a.mfinalmodify, a.mtranstype, &a.minit).map(Some)
         } else {
             Ok(None)
         };
@@ -6048,7 +6089,7 @@ impl Binder<'_> {
 
     /// `functions`: the transition, inverse transition and final function
     #[allow(clippy::too_many_arguments)]
-    fn aggregate_calls(&mut self, oid: u32, input: &[DataType], functions: [u32; 3], extra: bool, modify: char, transtype: u32, init: &Option<String>) -> PgResult<Option<(crate::node_agg::AggDef, Option<BExpr>)>> {
+    fn aggregate_calls(&mut self, oid: u32, input: &[DataType], direct: usize, functions: [u32; 3], extra: bool, modify: char, transtype: u32, init: &Option<String>) -> PgResult<Option<(crate::node_agg::AggDef, Option<BExpr>)>> {
         use pgcat::parse_coerce::{enforce_generic_type_consistency, is_polymorphic_type};
         let Some(proc) = pgcat::proc_row(oid) else { return Ok(None) };
         let oids: Vec<u32> = input.iter().map(DataType::oid).collect();
@@ -6070,11 +6111,13 @@ impl Binder<'_> {
             let (e, t) = self.exec_node(Node::FuncExpr { funcid: f, ret: ret.oid(), variadic: false, format: CoercionForm::ExplicitCall, args: nodes })?;
             if t.oid() == ret.oid() { Ok(e) } else { self.coerce(e, &t, ret, true) }
         };
+        let (direct, input) = input.split_at(direct);
         let mut args = vec![(BExpr::Column(0), state.clone())];
         args.extend(input.iter().enumerate().map(|(i, t)| (BExpr::Column(i + 1), t.clone())));
         let trans_call = call(trans, args.clone(), &state)?;
         let inverse = if inverse != 0 { Some(call(inverse, args, &state)?) } else { None };
         let mut last = vec![(BExpr::Column(0), state.clone())];
+        last.extend(direct.iter().enumerate().map(|(i, t)| (BExpr::Column(i + 1), t.clone())));
         if extra {
             last.extend(input.iter().map(|t| (BExpr::Const(Datum::Null), t.clone())));
         }
@@ -6088,7 +6131,7 @@ impl Binder<'_> {
             return pg_err!("42P13", "aggregate {oid} needs to have compatible input type and transition type");
         }
         let calls = crate::node_agg::Calls { trans: trans_call, finish: finish_call, writes: modify == 'w', moving: None };
-        let def = crate::node_agg::AggDef { aggfnoid: oid, transfn: "", transfn_strict: strict(trans), finalfn: None, finalfn_strict: finish != 0 && strict(finish), trans_type, init, json: None, simple: None, calls: Some(Box::new(calls)) };
+        let def = crate::node_agg::AggDef { aggfnoid: oid, transfn: "", transfn_strict: strict(trans), finalfn: None, finalfn_strict: finish != 0 && strict(finish), trans_type, init, json: None, simple: None, set: None, calls: Some(Box::new(calls)) };
         Ok(Some((def, inverse)))
     }
 
@@ -6145,11 +6188,13 @@ impl Binder<'_> {
             want.push(w);
         }
         let kind = if winagg {
-            let Some(def) = self.agg_def(winfnoid, &want)? else { return Err(not_impl()) };
+            let Some(def) = self.agg_def(winfnoid, &want, 0)? else { return Err(not_impl()) };
             if let (DataType::Char(_), Some(w @ DataType::Char(_))) = (&result_type, want.first()) {
                 result_type = w.clone();
             }
             WinKind::Agg(Box::new(AggSpec {
+                direct: vec![],
+                within: false,
                 def,
                 args: vec![],
                 distinct: false,

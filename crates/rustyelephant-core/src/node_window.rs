@@ -576,7 +576,7 @@ fn compute(f: &WinFunc, state: &mut State, p: &mut Partition, i: usize, (h, t): 
                 }
                 *upto += 1;
             }
-            na::finalize(def, state, &spec.arg_type, ctx)?
+            na::finalize(def, state, vec![], &spec.arg_type, ctx)?
         }
         WinKind::Agg(spec) => {
             let State::Agg { state, frame, last } = state else { unreachable!("made for an aggregate") };
@@ -608,7 +608,7 @@ fn compute(f: &WinFunc, state: &mut State, p: &mut Partition, i: usize, (h, t): 
                 }
             }
             *frame = Some((h, t));
-            let v = na::finalize(&spec.def, state, &spec.arg_type, ctx)?;
+            let v = na::finalize(&spec.def, state, vec![], &spec.arg_type, ctx)?;
             *last = Some(v.clone());
             v
         }

@@ -889,7 +889,7 @@ fn process_owned_by(storage: &Storage, ch: &mut Changed, seq: &Sequence, owned_b
 pub fn nextval_expr(seq: &str) -> Expr {
     let lit = Expr::Literal(Literal::String(names::full(seq)), Loc::NONE);
     let arg = Expr::Cast { expr: Box::new(lit), type_name: TypeName { name: "regclass".into(), typmod: None, scale: None, loc: Loc::NONE }, loc: Loc::NONE };
-    Expr::Func { name: "nextval".into(), args: vec![arg], star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc: Loc::NONE }
+    Expr::Func { name: "nextval".into(), args: vec![arg], star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, within: false, loc: Loc::NONE }
 }
 
 /// COMMENT ON SEQUENCE

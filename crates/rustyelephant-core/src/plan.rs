@@ -210,6 +210,12 @@ pub struct WinFunc {
 pub struct AggSpec {
     /// pg_aggregate's transition and final functions (node_agg)
     pub def: crate::node_agg::AggDef,
+    /// the direct arguments of an ordered-set aggregate, over the GROUP BY
+    /// columns
+    pub direct: Vec<BExpr>,
+    /// it has WITHIN GROUP: `order` are the arguments, and its functions
+    /// sort them, not the executor
+    pub within: bool,
     pub args: Vec<BExpr>,
     pub distinct: bool,
     /// FILTER (WHERE ...)
@@ -219,6 +225,13 @@ pub struct AggSpec {
     /// type of the first argument (for sum/min/max result typing)
     pub arg_type: DataType,
     pub result_type: DataType,
+}
+
+impl AggSpec {
+    /// Does it want its input sorted, because of ORDER BY or DISTINCT?
+    pub fn sorts(&self) -> bool {
+        !self.within && (self.distinct || !self.order.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

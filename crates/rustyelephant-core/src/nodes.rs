@@ -100,9 +100,12 @@ pub enum Node {
     /// Aggref: an aggregate call. `args` and `order` are transformed but not
     /// yet coerced (the binder coerces them to the aggregate's transition
     /// input types); `declared` are the aggregate's argument types
+    /// `direct`: aggdirectargs of an ordered-set aggregate, whose `args`
+    /// are sorted as `order` says
     Aggref {
         aggfnoid: u32,
         name: String,
+        direct: Option<Vec<Node>>,
         args: Vec<Node>,
         order: Vec<(Node, bool, bool)>,
         distinct: bool,
@@ -198,9 +201,10 @@ impl Node {
             Node::SubscriptingRef { container, subs, ty } => Node::SubscriptingRef { container: one(container, f), subs: subs.into_iter().map(|s| s.map(&mut |n| n.map(f))).collect(), ty },
             // the test belongs to the sublink
             n @ (Node::SubLink { .. } | Node::SubValue { .. }) => n,
-            Node::Aggref { aggfnoid, name, args, order, distinct, filter, declared, ret } => Node::Aggref {
+            Node::Aggref { aggfnoid, name, direct, args, order, distinct, filter, declared, ret } => Node::Aggref {
                 aggfnoid,
                 name,
+                direct: direct.map(|d| all(d, f)),
                 args: all(args, f),
                 order: order.into_iter().map(|(n, d, l)| (n.map(f), d, l)).collect(),
                 distinct,

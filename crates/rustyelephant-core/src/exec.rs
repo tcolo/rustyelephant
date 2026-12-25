@@ -1747,7 +1747,7 @@ pub fn presorted_aggregates<'a>(keys: &'a [BExpr], aggs: &'a [AggSpec]) -> (Vec<
     let mut unprocessed: Vec<usize> = aggs
         .iter()
         .enumerate()
-        .filter(|(_, a)| a.distinct || !a.order.is_empty())
+        .filter(|(_, a)| a.sorts())
         // a FILTER is only allowed when the arguments are plain columns or
         // constants
         .filter(|(_, a)| a.filter.is_none() || a.args.iter().all(|e| matches!(e, BExpr::Column(_) | BExpr::Const(_))))
@@ -1822,6 +1822,8 @@ fn exec_agg(p: &Plan, input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &
         /// inputs of aggregates that sort for themselves: (sort values,
         /// arguments)
         pending: Vec<Vec<(Vec<Datum>, Vec<Datum>)>>,
+        /// the rows of ordered-set aggregates
+        sets: Vec<Option<crate::orderedset::Rows>>,
     }
     // find_compatible_agg(): aggregates that do the same with their input
     // share the state
@@ -1835,7 +1837,7 @@ fn exec_agg(p: &Plan, input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &
                     (Some(c), Some(d)) => c.trans == d.trans && !c.writes && !d.writes,
                     _ => false,
                 };
-                calls && x.transfn_strict == y.transfn_strict && x.trans_type == y.trans_type && x.init == y.init && a.args == b.args && a.distinct == b.distinct && a.filter == b.filter && a.order == b.order && a.arg_type == b.arg_type
+                calls && x.transfn_strict == y.transfn_strict && x.trans_type == y.trans_type && x.init == y.init && a.args == b.args && a.distinct == b.distinct && a.filter == b.filter && a.order == b.order && a.within == b.within && a.arg_type == b.arg_type
             };
             aggs[..i].iter().position(same).filter(|_| !a.args.iter().any(crate::optimizer::has_volatile)).unwrap_or(i)
         })
@@ -1866,13 +1868,15 @@ fn exec_agg(p: &Plan, input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &
             Ok(true)
         })?;
     }
-    let extras = aggs.iter().any(|a| a.distinct || !a.order.is_empty());
+    let extras = aggs.iter().any(|a| a.sorts() || a.def.set.is_some());
+    // (DESC, NULLS FIRST) of the arguments of ordered-set aggregates
+    let set_order: Vec<Vec<(bool, bool)>> = aggs.iter().map(|a| if a.def.set.is_some() { a.order.iter().map(|k| (k.desc, k.nulls_first)).collect() } else { vec![] }).collect();
     let new_group = || Group {
         states: match aggs {
             [a] => States::One([na::initialize(&a.def)]),
             aggs => States::Many(aggs.iter().map(|a| na::initialize(&a.def)).collect()),
         },
-        extra: extras.then(|| Box::new(Extra { last: vec![None; aggs.len()], pending: vec![Vec::new(); aggs.len()] })),
+        extra: extras.then(|| Box::new(Extra { last: vec![None; aggs.len()], pending: vec![Vec::new(); aggs.len()], sets: aggs.iter().map(|_| None).collect() })),
     };
     let same = |a: &[Datum], b: &[Datum]| a.iter().zip(b).all(|(x, y)| (x.is_null() && y.is_null()) || (!x.is_null() && !y.is_null() && compare_datums(x, y) == Ordering::Equal));
     let finish = |n: usize, k: Key, mut g: Group| -> PgResult<Row> {
@@ -1911,8 +1915,28 @@ fn exec_agg(p: &Plan, input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &
             all.push(Datum::Int4(n as i32));
             row = all;
         }
+        // (direct arguments are over the GROUP BY columns, and those that
+        // depend on them, which ANY_VALUE() has)
+        let first = row.len();
+        row.resize(first + aggs.len(), Datum::Null);
         for (i, a) in aggs.iter().enumerate() {
-            row.push(na::finalize(&a.def, &g.states[owner[i]], &a.arg_type, ctx)?);
+            if a.def.set.is_none() {
+                let direct = a.direct.iter().map(|e| eval(e, &row, ctx, outer)).collect::<PgResult<_>>()?;
+                row[first + i] = na::finalize(&a.def, &g.states[owner[i]], direct, &a.arg_type, ctx)?;
+            }
+        }
+        for (i, a) in aggs.iter().enumerate().filter(|(i, a)| a.def.set.is_some() && owner[*i] == *i) {
+            let (mut finals, mut places) = (vec![], vec![]);
+            for (j, b) in aggs.iter().enumerate().filter(|(j, _)| owner[*j] == i) {
+                if let Some(f) = b.def.set {
+                    finals.push((f, b.direct.iter().map(|e| eval(e, &row, ctx, outer)).collect::<PgResult<_>>()?));
+                    places.push(first + j);
+                }
+            }
+            let rows = g.extra.as_mut().and_then(|e| e.sets[i].take());
+            for (place, d) in places.into_iter().zip(crate::orderedset::finish(rows, &finals, &set_order[i], &a.arg_type)?) {
+                row[place] = d;
+            }
         }
         Ok(row)
     };
@@ -1946,7 +1970,7 @@ fn exec_agg(p: &Plan, input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &
         for e in &a.args {
             args.push(eval(e, r, ctx, outer)?);
         }
-        let sort_vals = if presorted[i] || (!a.distinct && a.order.is_empty()) {
+        let sort_vals = if presorted[i] || !a.sorts() {
             vec![]
         } else {
             agg_pathkeys(a).iter().map(|k| eval(k.expr, r, ctx, outer)).collect::<PgResult<_>>()?
@@ -1955,7 +1979,16 @@ fn exec_agg(p: &Plan, input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &
     };
     let add = |g: &mut Group, i: usize, sort_vals: Vec<Datum>, args: Vec<Datum>| -> PgResult<()> {
         let a = &aggs[i];
-        if presorted[i] || (!a.distinct && a.order.is_empty()) {
+        if a.def.set.is_some() {
+            // ordered_set_transition(): without the NULLs, but
+            // ordered_set_transition_multi() has them
+            if a.def.transfn == "ordered_set_transition" && args[0].is_null() {
+                return Ok(());
+            }
+            let rows = &mut g.extra.as_mut().expect("it keeps its rows").sets[i];
+            return rows.get_or_insert_with(|| crate::orderedset::Rows::new(&set_order[i], ctx.memory().0)).push(args);
+        }
+        if presorted[i] || !a.sorts() {
             if a.distinct {
                 // presorted: duplicates are adjacent
                 let last = &mut g.extra.as_mut().expect("it has a DISTINCT").last[i];
