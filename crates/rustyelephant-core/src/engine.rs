@@ -185,6 +185,7 @@ impl Database {
         };
         let mut index_rows = Vec::new();
         let mut triggers: Vec<crate::trigger::Trigger> = Vec::new();
+        let mut rules: Vec<crate::rules::Rule> = Vec::new();
         let mut security: BTreeMap<u32, crate::policy::RowSecurity> = BTreeMap::new();
         let mut stats: BTreeMap<u32, Vec<Row>> = BTreeMap::new();
         // types before what is defined with them. (An older version's
@@ -329,6 +330,13 @@ impl Database {
                 match crate::trigger::Trigger::load(&r) {
                     Some(t) => triggers.push(t),
                     None => eprintln!("catalog: the definition of a trigger (oid {oid}) cannot be read; stored as: {sql}"),
+                }
+                continue;
+            }
+            if kind == "rule" {
+                match crate::rules::Rule::load(&r) {
+                    Some(r) => rules.push(r),
+                    None => eprintln!("catalog: the definition of a rule (oid {oid}) cannot be read; stored as: {sql}"),
                 }
                 continue;
             }
@@ -510,6 +518,8 @@ impl Database {
             s.list.sort_by(|a, b| a.name.cmp(&b.name));
             cat.policies.insert(rel, Arc::new(s));
         }
+        rules.sort_by(|a, b| (a.rel, &a.def.name).cmp(&(b.rel, &b.def.name)));
+        cat.rewrites = rules.chunk_by(|a, b| a.rel == b.rel).map(|l| (l[0].rel, Arc::new(l.to_vec()))).collect();
         triggers.sort_by(|a, b| (a.rel, &a.def.name).cmp(&(b.rel, &b.def.name)));
         for list in triggers.chunk_by(|a, b| a.rel == b.rel) {
             if list.iter().any(|t| t.def.timing == crate::ast::TriggerTiming::InsteadOf) {
@@ -808,16 +818,26 @@ fn statement_locks(cat: &Catalog, stmt: &Statement) -> Vec<(u32, LockMode)> {
             }
         }
     }
-    fn targets(cat: &Catalog, s: &Statement, out: &mut Vec<(u32, LockMode)>) {
-        let name = match s {
+    fn name_of(s: &Statement) -> Option<&String> {
+        match s {
             Statement::Insert(i) => Some(&i.table),
             Statement::Update(u) => Some(&u.table),
             Statement::Delete(d) => Some(&d.table),
             Statement::Merge(m) => Some(&m.table),
             _ => None,
-        };
-        if let Some(n) = name {
+        }
+    }
+    fn targets(cat: &Catalog, s: &Statement, out: &mut Vec<(u32, LockMode)>) {
+        if let Some(n) = name_of(s) {
             relation(cat, n, LockMode::RowExclusive, 0, out);
+        }
+        // what the rules do. (Those that go round in circles are an error)
+        for a in crate::rules::actions(cat, s) {
+            let of = name_of(a).and_then(|n| cat.tables.get(n)).map(|t| t.oid);
+            if !of.is_some_and(|o| out.contains(&(o, LockMode::RowExclusive))) && out.len() < 1000 {
+                targets(cat, a, out);
+            }
+            crate::parse_cte::statement_references(a).iter().for_each(|n| relation(cat, n, LockMode::AccessShare, 0, out));
         }
         for c in s.with().into_iter().flat_map(|w| &w.ctes) {
             c.dml.iter().for_each(|d| targets(cat, d, out));
@@ -863,6 +883,9 @@ fn statement_locks(cat: &Catalog, stmt: &Statement) -> Vec<(u32, LockMode)> {
             }
             if let Some(q) = &c.query {
                 of_query(q, &mut out);
+            }
+            if let Some(s) = &c.dml {
+                out.extend(statement_locks(cat, s));
             }
         }
         Statement::CopyFromData { stmt: c, .. } => c.table.iter().for_each(|t| relation(cat, t, LockMode::RowExclusive, 0, &mut out)),
@@ -985,7 +1008,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
         return None;
     }
     let ps = planner_settings(&info.settings);
-    let part = Part { storage, cat, info, params, param_types, ps: &ps, checked: false, client: None };
+    let part = Part { storage, cat, info, params, param_types, ps: &ps, checked: false, client: None, rewritten: false };
     Some((|| {
         let (what, names): (&str, &[String]) = match stmt {
             Statement::AlterTable(a) => ("ALTER TABLE", std::slice::from_ref(&a.table)),
@@ -1167,6 +1190,10 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             Statement::CreateTrigger(s) => crate::trigger::create(storage, txn, cat, info, s),
             Statement::DropTrigger { name, table, if_exists } => crate::trigger::drop(storage, txn, cat, name, table, *if_exists),
             Statement::RenameTrigger { name, table, to } => crate::trigger::rename(storage, txn, cat, name, table, to),
+            Statement::CreateRule(s) => crate::rules::create(storage, txn, cat, info, s),
+            Statement::DropRule { name, table, if_exists } => crate::rules::drop(storage, txn, cat, name, table, *if_exists),
+            Statement::RenameRule { name, table, to } => crate::rules::rename(storage, txn, cat, name, table, to),
+            Statement::Comment { on: crate::ast::CommentOn::Rule(name, table), text } => crate::rules::comment(storage, txn, cat, name, table, text.as_deref().filter(|t| !t.is_empty())),
             Statement::CreateStats(c) => crate::statext::create(storage, txn, cat, info, c, true),
             Statement::AlterStats { name, if_exists, action } => crate::statext::alter(storage, txn, cat, info, name, *if_exists, action),
             Statement::DropStats { names, if_exists, cascade } => crate::statext::drop(db, txn, cat, info, names, *if_exists, *cascade, ri),
@@ -1409,7 +1436,7 @@ pub(crate) fn create_matview_table(storage: &Storage, txn: &Txn, cat: &Catalog, 
 /// A statement that nobody has to be allowed to run
 pub(crate) fn run_checked(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, stmt: &Statement, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
     let ps = planner_settings(&info.settings);
-    Part { storage, cat, info, params: &[], param_types: &[], ps: &ps, checked: true, client: None }.run_statement(txn, stmt, ri)
+    Part { storage, cat, info, params: &[], param_types: &[], ps: &ps, checked: true, client: None, rewritten: false }.run_statement(txn, stmt, ri)
 }
 
 /// DropErrorMsgWrongType()'s hint: how to drop what there is
@@ -1430,6 +1457,7 @@ pub(crate) fn remove_table(storage: &Storage, txn: &Txn, cat: &Catalog, t: &Tabl
     if storage.write(txn, CATALOG_TREE, vec![Datum::Text(t.name.clone())], WriteMode::Delete, None)? == Write::Done {
         storage.drop_tree(txn, t.oid);
         crate::trigger::relation_dropped(storage, txn, cat, t.oid)?;
+        crate::rules::relation_dropped(storage, txn, cat, t.oid)?;
         crate::policy::relation_dropped(storage, txn, cat, t.oid)?;
         crate::statext::relation_dropped(storage, txn, cat, t.oid)?;
         crate::statistics::remove(storage, txn, t.oid)?;
@@ -1509,6 +1537,9 @@ pub(crate) fn defines(stmt: &Statement) -> bool {
             | Statement::CreateTrigger(_)
             | Statement::DropTrigger { .. }
             | Statement::RenameTrigger { .. }
+            | Statement::CreateRule(_)
+            | Statement::DropRule { .. }
+            | Statement::RenameRule { .. }
             | Statement::Policy(_)
             | Statement::CreateStats(_)
             | Statement::AlterStats { .. }
@@ -1794,6 +1825,9 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
         Statement::CreateTrigger(_) => "CREATE TRIGGER",
         Statement::DropTrigger { .. } => "DROP TRIGGER",
         Statement::RenameTrigger { .. } => "ALTER TRIGGER",
+        Statement::CreateRule(_) => "CREATE RULE",
+        Statement::DropRule { .. } => "DROP RULE",
+        Statement::RenameRule { .. } => "ALTER RULE",
         Statement::CreateStats(_) => "CREATE STATISTICS",
         Statement::AlterStats { .. } => "ALTER STATISTICS",
         Statement::DropStats { .. } => "DROP STATISTICS",
@@ -2245,7 +2279,7 @@ impl RowSource for TxnRows<'_> {
         let ps = planner_settings(&info.settings);
         let shared = || info.calls.ri.lock().unwrap_or_else(|e| e.into_inner());
         let mut ri = shared().nested();
-        let r = Part { storage: self.storage, cat: self.catalog, info, params, param_types: types, ps: &ps, checked: false, client: None }.run_statement(self.txn, stmt, &mut ri)?;
+        let r = Part { storage: self.storage, cat: self.catalog, info, params, param_types: types, ps: &ps, checked: false, client: None, rewritten: false }.run_statement(self.txn, stmt, &mut ri)?;
         shared().deferred.append(&mut ri.deferred);
         Ok(r)
     }
@@ -3722,7 +3756,7 @@ impl Session {
         }
         // (what a query with data-modifying WITH queries gives has to wait)
         let client = stmt.with().is_none_or(|w| w.modifying().is_none()).then_some(self.dest.as_ref());
-        let part = Part { storage, cat: &cat, info: &info, params, param_types, ps: &ps, checked: false, client };
+        let part = Part { storage, cat: &cat, info: &info, params, param_types, ps: &ps, checked: false, client, rewritten: false };
         match stmt {
             Statement::Reindex(s) => crate::reindex::exec(storage, txn, &cat, &info, s, !self.autocommit_stmt),
             Statement::Vacuum { vacuum, analyze, skip_locked, rels, only } => vacuum_stmt(storage, txn, &cat, &info, *vacuum, *analyze, *skip_locked, rels, only),
@@ -3733,6 +3767,19 @@ impl Session {
                 crate::roles::check_copy(&cat, &info, st)?;
                 if !st.is_from {
                     let (names, rows, cols) = match &st.query {
+                        None if let Some(s) = &st.dml => {
+                            // BeginCopyTo()
+                            crate::rules::single(&cat, &info, s, param_types, "COPY")?;
+                            let returns = match &**s {
+                                Statement::Merge(m) => !m.returning.is_empty(),
+                                s => crate::rules::returning(s).is_some_and(|r| !r.is_empty()),
+                            };
+                            if !returns {
+                                return pg_err!(code::FEATURE_NOT_SUPPORTED, "COPY query must have a RETURNING clause");
+                            }
+                            let r = Part { client: None, ..part }.run_statement(txn, s, &mut self.ri)?;
+                            (r.columns.unwrap_or_default().into_iter().map(|c| c.name).collect(), crate::copy::CopySource::Rows(r.rows), None)
+                        }
                         Some(q) if crate::ast::modifying(&q.with).is_some() => {
                             let r = Part { client: None, ..part }.run_statement(txn, &Statement::Select(q.clone()), &mut self.ri)?;
                             (r.columns.unwrap_or_default().into_iter().map(|c| c.name).collect(), crate::copy::CopySource::Rows(r.rows), None)
@@ -4139,7 +4186,10 @@ fn describe_dml(
     let cols = if r.is_ok() && !returning.is_empty() { Some(b.bind_returning(returning, false).map(|(_, c)| c)) } else { None };
     b.pop_scope();
     r?;
-    b.need_below(&rel)?;
+    // (a view that rules write for is not looked into)
+    if !crate::rules::replaced(b.catalog, b.session, table, mode) {
+        b.need_below(&rel)?;
+    }
     match cols {
         Some(c) => Ok(Some(c?)),
         None => Ok(None),
@@ -4550,11 +4600,23 @@ pub(crate) fn rename_column_refs(e: &mut Expr, from: &str, to: &str) {
     walk(e, from, to);
 }
 
-/// reportDependentObjects()'s NOTICE: one object, or a count and a DETAIL
-/// line for each ("message\u{1}detail")
-/// The policies of other tables that read relations which are dropped
+/// The policies and rules of other tables that read relations which are
+/// dropped
 pub(crate) fn drop_policies(storage: &Storage, txn: &Txn, cat: &Catalog, kind: &str, rels: &[String], cascade: bool, notices: &mut Vec<(&'static str, String)>) -> PgResult<()> {
-    let found = crate::policy::reading(cat, rels);
+    let policies = crate::policy::reading(cat, rels);
+    let mut rules: Vec<(&crate::rules::Rule, &String)> = Vec::new();
+    // (those of views that go too are not told)
+    let views: Vec<String> = if cascade { rels.iter().flat_map(|r| crate::views::dependent_views_deep(cat, r)).collect() } else { vec![] };
+    for r in rels {
+        for (on, rule) in crate::rules::reading(cat, r) {
+            if !rels.iter().chain(&views).any(|x| x == on) && !rules.iter().any(|x| x.0.oid == rule.oid) {
+                rules.push((rule, r));
+            }
+        }
+    }
+    let mut found: Vec<(u32, String, &str)> = policies.iter().map(|(p, r)| (p.oid, p.describe(cat), *r)).collect();
+    found.extend(rules.iter().map(|(p, r)| (p.oid, p.describe(cat), r.as_str())));
+    found.sort_by_key(|f| f.0);
     if found.is_empty() {
         return Ok(());
     }
@@ -4563,13 +4625,16 @@ pub(crate) fn drop_policies(storage: &Storage, txn: &Txn, cat: &Catalog, kind: &
             [one] => format!("cannot drop {kind} {} because other objects depend on it", names::shown(one)),
             _ => "cannot drop desired object(s) because other objects depend on them".to_string(),
         };
-        let lines = found.iter().map(|(p, r)| format!("{} depends on {kind} {}", p.describe(cat), names::shown(r))).collect();
+        let lines = found.iter().map(|(_, p, r)| format!("{p} depends on {kind} {}", names::shown(r))).collect();
         return Err(PgError::new("2BP01", msg).with_detail(first_hundred(lines)).with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
     }
-    notices.push(("NOTICE", cascade_notice(&found.iter().map(|(p, _)| p.describe(cat)).collect::<Vec<_>>())));
-    crate::policy::drop_all(storage, txn, &found.iter().map(|x| x.0).collect::<Vec<_>>())
+    notices.push(("NOTICE", cascade_notice(&found.into_iter().map(|f| f.1).collect::<Vec<_>>())));
+    rules.iter().try_for_each(|r| r.0.remove(storage, txn))?;
+    crate::policy::drop_all(storage, txn, &policies.iter().map(|x| x.0).collect::<Vec<_>>())
 }
 
+/// reportDependentObjects()'s NOTICE: one object, or a count and a DETAIL
+/// line for each ("message\u{1}detail")
 pub(crate) fn cascade_notice(objs: &[String]) -> String {
     if objs.len() == 1 {
         format!("drop cascades to {}", objs[0])
@@ -4949,7 +5014,44 @@ fn vacuum_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
 
 /// EXPLAIN: the statement is analyzed and planned as it would be to run
 #[allow(clippy::too_many_arguments)]
+/// ExplainQuery(): one plan for each of the statements that rules make
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn explain_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, options: &[ExplainOption], stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>], ps: &Settings) -> PgResult<ExecResult> {
+    let with = crate::rules::rewrite_with(cat, info, stmt, param_types)?;
+    let stmt = with.as_ref().unwrap_or(stmt);
+    let Some(products) = crate::rules::rewrite(cat, info, stmt, param_types)? else {
+        return explain_one(storage, txn, cat, info, options, stmt, params, param_types, ps);
+    };
+    let format = crate::explain::options(options)?.format;
+    let mut out: Option<ExecResult> = None;
+    for p in products {
+        let mut r = explain_one(storage, txn, cat, info, options, &p.stmt, params, param_types, ps)?;
+        match &mut out {
+            None => out = Some(r),
+            // (they are one list, or one element)
+            Some(o) if format != crate::explain::Format::Text => {
+                if let ([Datum::Text(a)], Some([Datum::Text(b)])) = (o.rows[0].as_mut_slice(), r.rows.first().map(Vec::as_slice)) {
+                    let (open, close, between) = match format {
+                        crate::explain::Format::Json => ("[\n", "\n]", ",\n"),
+                        crate::explain::Format::Xml => (b.split_inclusive('\n').next().unwrap_or(""), "\n</explain>", "\n"),
+                        _ => ("", "", "\n"),
+                    };
+                    let head = a.strip_suffix(close).unwrap_or(a).to_string();
+                    *a = head + between + b.strip_prefix(open).unwrap_or(b);
+                }
+            }
+            Some(o) => {
+                o.rows.push(vec![Datum::Text(String::new())]);
+                o.rows.append(&mut r.rows);
+            }
+        }
+        storage.next_statement(txn);
+    }
+    Ok(out.unwrap_or_else(|| explain_result(vec!["Query rewrites to nothing".into()], format)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn explain_one(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, options: &[ExplainOption], stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>], ps: &Settings) -> PgResult<ExecResult> {
     use crate::explain::{Instrumentation, Registry};
     // (the estimates are shown: tables are measured as they are now)
     let ps = &Settings { exact: true, ..ps.clone() };
@@ -5263,6 +5365,12 @@ pub(crate) fn expand_values<'s>(b: &mut Binder, i: &'s InsertStmt) -> PgResult<s
     b.push_empty_scope("VALUES");
     let rows = rows.iter().map(|r| b.expand_stars(r)).collect::<PgResult<Vec<_>>>();
     b.pop_scope();
+    if let Ok([first, rest @ ..]) = rows.as_deref()
+        && let Some(other) = rest.iter().find(|r| r.len() != first.len())
+    {
+        let e = PgError::new(code::SYNTAX_ERROR, "VALUES lists must all be the same length");
+        return Err(crate::analyze::errpos(e, other.first().and_then(Expr::location)));
+    }
     Ok(Cow::Owned(InsertStmt { source: InsertSource::Values(rows?), ..i.clone() }))
 }
 
@@ -7613,6 +7721,11 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
             return crate::sequence::alter_table_on_sequence(storage, txn, cat, s, &a.actions);
         }
         if let Some(v) = cat.views.get(&a.table) {
+            if let Some(AlterAction::EnableRule { name, state }) = a.actions.first() {
+                storage.mark_ddl(txn, v.oid)?;
+                crate::rules::enable(storage, txn, cat, &a.table, name, *state)?;
+                return Ok(ExecResult::command("ALTER TABLE"));
+            }
             if let Some(AlterAction::EnableTrigger { which, state }) = a.actions.first() {
                 let state = match state {
                     'D' => "DISABLE",
@@ -7857,6 +7970,8 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                     }
                     return Err(no_column(name, &t.name));
                 };
+                // (what goes too, by age)
+                let mut casc: Vec<(u32, String)> = Vec::new();
                 // views that read the column
                 let vdeps = crate::views::views_using_column(cat, info, &old.name, name);
                 let fdeps = crate::colrefs::functions_using(cat, info, &old.name, name);
@@ -7884,7 +7999,13 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                             }
                         }
                     }
-                    notices.push(("NOTICE", cascade_notice(&all.iter().map(|v| crate::views::described(cat, v)).chain(fdeps.iter().map(|f| format!("function {}", f.signature()))).collect::<Vec<_>>())));
+                    let mut age = 0;
+                    for v in &all {
+                        // (one that reads another comes after it)
+                        age = cat.rule(v).map_or(0, |v| v.oid).max(age);
+                        casc.push((age, crate::views::described(cat, v)));
+                    }
+                    casc.extend(fdeps.iter().map(|f| (f.oid, format!("function {}", f.signature()))));
                     crate::functions::drop_oids(storage, txn, cat, info, &fdeps.iter().map(|f| f.oid).collect::<Vec<_>>())?;
                     for v in &all {
                         crate::views::drop_row(storage, txn, cat, v)?;
@@ -7898,7 +8019,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                             .with_detail(names.iter().map(|n| format!("{n} depends on column {name} of table {}", names::shown(&t.name))).collect::<Vec<_>>().join("\n"))
                             .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
                     }
-                    notices.push(("NOTICE", cascade_notice(&names)));
+                    casc.extend(triggers.iter().map(|t| t.oid).zip(names));
                     crate::trigger::drop_all(storage, txn, &triggers)?;
                 }
                 let policies = crate::policy::using_column(cat, old, name);
@@ -7909,8 +8030,23 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                             .with_detail(names.iter().map(|n| format!("{n} depends on column {name} of table {}", names::shown(&t.name))).collect::<Vec<_>>().join("\n"))
                             .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
                     }
-                    notices.push(("NOTICE", cascade_notice(&names)));
+                    casc.extend(policies.iter().map(|p| p.oid).zip(names));
                     crate::policy::drop_all(storage, txn, &policies)?;
+                }
+                let rules = crate::colrefs::rules_using(cat, info, &old.name, name);
+                if !rules.is_empty() {
+                    let names: Vec<String> = rules.iter().map(|r| r.1.describe(cat)).collect();
+                    if !*cascade {
+                        return Err(PgError::new("2BP01", format!("cannot drop column {name} of table {} because other objects depend on it", names::shown(&t.name)))
+                            .with_detail(names.iter().map(|n| format!("{n} depends on column {name} of table {}", names::shown(&t.name))).collect::<Vec<_>>().join("\n"))
+                            .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
+                    }
+                    casc.extend(rules.iter().map(|r| r.1.oid).zip(names));
+                    rules.iter().try_for_each(|r| r.1.remove(storage, txn))?;
+                }
+                if !casc.is_empty() {
+                    casc.sort_by_key(|c| c.0);
+                    notices.push(("NOTICE", cascade_notice(&casc.into_iter().map(|c| c.1).collect::<Vec<_>>())));
                 }
                 crate::statext::column_dropped(storage, txn, cat, old, name)?;
                 // generated columns that are computed from it
@@ -8046,6 +8182,10 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 if let Some(v) = crate::views::views_using_column(cat, info, &old.name, column).first() {
                     return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot alter type of a column used by a view or rule")
                         .with_detail(format!("rule _RETURN on {} depends on column \"{column}\".", crate::views::described(cat, v))));
+                }
+                if let Some((_, r)) = crate::colrefs::rules_using(cat, info, &old.name, column).first() {
+                    return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot alter type of a column used by a view or rule")
+                        .with_detail(format!("{} depends on column \"{column}\"", r.describe(cat))));
                 }
                 if let Some(g) = crate::trigger::using_column(cat, old.oid, column).first() {
                     return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot alter type of a column used in a trigger definition")
@@ -8266,6 +8406,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
             AlterAction::OwnerTo { .. } => {}
             AlterAction::Inherit { .. } | AlterAction::AttachPartition { .. } | AlterAction::DetachPartition { .. } | AlterAction::AlterConstraint { .. } => return pg_err!(code::INTERNAL_ERROR, "not for one table"),
             AlterAction::RowSecurity { enabled, forced, .. } => crate::policy::set_flags(storage, txn, cat, old.oid, *enabled, *forced)?,
+            AlterAction::EnableRule { name, state } => crate::rules::enable(storage, txn, cat, &t.name, name, *state)?,
             AlterAction::EnableTrigger { which, state } => crate::trigger::enable(storage, txn, cat, old.oid, &t.name, which, *state, false)?,
             AlterAction::AddIdentity { column, always, options } => {
                 let i = col_of(&t, column)?;
@@ -8550,7 +8691,7 @@ fn comment_on(storage: &Storage, txn: &Txn, cat: &Catalog, on: &crate::ast::Comm
     let (t, target) = match on {
         O::Role(_) => unreachable!("roles.rs does it"),
         O::Type(_) | O::Domain(_) | O::DomainConstraint(..) => unreachable!("typecmds.rs does these"),
-        O::View(_) | O::Function(..) | O::Trigger(..) | O::Policy(..) | O::Statistics(_) => unreachable!(),
+        O::View(_) | O::Function(..) | O::Trigger(..) | O::Rule(..) | O::Policy(..) | O::Statistics(_) => unreachable!(),
         O::Table(n) | O::MatView(n) => {
             let t = table(n)?;
             if t.matview.is_some() != matches!(on, O::MatView(_)) {
@@ -8963,30 +9104,34 @@ pub(crate) fn describe_statement(b: &mut Binder, stmt: &Statement) -> PgResult<O
     Ok(match stmt {
         Statement::Select(s) => Some(b.bind_select(s)?.columns),
         Statement::Insert(i) => describe_dml(b, &i.table, i.table_loc, i.alias.as_deref(), &i.returning, crate::acl::INSERT, |b, rel| {
-            let i = &*expand_values(b, i)?;
-            if let InsertSource::Values(_) = &i.source {
-                let t = TargetRel::open(b.catalog, &i.table)?;
-                b.push_empty_scope("VALUES");
-                let i = &*assemble_targets(&t, i)?;
-                let targets = insert_targets(&t, i)?;
-                let InsertSource::Values(rows) = &i.source else { unreachable!() };
-                let n = rows.first().map_or(0, Vec::len);
-                b.modifies(crate::acl::INSERT, targets.iter().take(n).map(|&c| rel.column(c).0));
-                for row in rows {
-                    for (e, &ci) in row.iter().zip(&targets) {
-                        if !matches!(e, Expr::Default) {
-                            let (x, ty) = b.bind_scalar(e)?;
-                            b.coerce_assign(x, &ty, t.column(ci).0, t.column(ci).1).map_err(|er| crate::analyze::assign_errpos(er, e))?;
+            // (the target is not visible there)
+            b.with_visible(false, true, |b| {
+                let i = &*expand_values(b, i)?;
+                if let InsertSource::Values(_) = &i.source {
+                    let t = TargetRel::open(b.catalog, &i.table)?;
+                    b.push_empty_scope("VALUES");
+                    let i = &*assemble_targets(&t, i)?;
+                    let targets = insert_targets(&t, i)?;
+                    let InsertSource::Values(rows) = &i.source else { unreachable!() };
+                    let n = rows.first().map_or(0, Vec::len);
+                    b.modifies(crate::acl::INSERT, targets.iter().take(n).map(|&c| rel.column(c).0));
+                    for row in rows {
+                        for (e, &ci) in row.iter().zip(&targets) {
+                            if !matches!(e, Expr::Default) {
+                                let (x, ty) = b.bind_scalar(e)?;
+                                b.coerce_assign(x, &ty, t.column(ci).0, t.column(ci).1).map_err(|er| crate::analyze::assign_errpos(er, e))?;
+                            }
                         }
                     }
-                }
-                b.pop_scope();
-            } else if let InsertSource::Select(s) = &i.source {
-                let n = b.bind_select(s)?.columns.len();
-                if let Ok(targets) = insert_targets(rel, i) {
+                    b.pop_scope();
+                } else if let InsertSource::Select(s) = &i.source {
+                    let n = b.bind_select(s)?.columns.len();
+                    let i = &InsertStmt { source: InsertSource::DefaultValues, columns: i.columns.iter().enumerate().filter(|(k, c)| !i.columns[..*k].contains(c) || i.indirection.get(*k).is_none_or(Vec::is_empty)).map(|c| c.1.clone()).collect(), ..i.clone() };
+                    let targets = insert_targets(rel, i)?;
                     b.modifies(crate::acl::INSERT, targets.iter().take(n).map(|&c| rel.column(c).0));
                 }
-            }
+                Ok(())
+            })?;
             if let Some(c) = &i.on_conflict {
                 let t = TargetRel::open(b.catalog, &i.table)?;
                 crate::conflict::analyze(b, &t, c, !i.returning.is_empty())?;
@@ -9047,13 +9192,15 @@ struct Part<'a> {
     /// the result is for the client, and maybe there is a way to it: rows
     /// can go there at once, or wait on disk
     client: Option<Option<&'a Dest>>,
+    /// the rules have been applied
+    rewritten: bool,
 }
 
 type Dest = std::cell::RefCell<Box<dyn crate::dest::DestReceiver>>;
 
 impl Part<'_> {
     fn run(&self, txn: &Txn, stmt: &Statement, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
-        let Part { storage, cat, info, params, param_types, ps, checked, client } = *self;
+        let Part { storage, cat, info, params, param_types, ps, checked, client, .. } = *self;
         match stmt {
             Statement::Insert(i) => insert(storage, txn, cat, info, i, params, param_types, ri).map_err(|e| crate::aclcat::censor(cat, info, e, &i.columns)),
             Statement::Update(u) => {
@@ -9101,6 +9248,15 @@ impl Part<'_> {
     /// each runs once: when something reads what it returns, or at the end
     /// (ExecPostprocessPlan). The triggers fire after everything.
     fn run_statement(&self, txn: &Txn, stmt: &Statement, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
+        if !self.rewritten {
+            let with = crate::rules::rewrite_with(self.cat, self.info, stmt, self.param_types)?;
+            let stmt = with.as_ref().unwrap_or(stmt);
+            let part = Part { rewritten: true, ..*self };
+            return match crate::rules::rewrite(self.cat, self.info, stmt, self.param_types)? {
+                Some(products) => part.run_products(txn, stmt, products, ri),
+                None => part.run_statement(txn, stmt, ri),
+            };
+        }
         // (so does a query with volatile functions)
         let mut first = Vec::new();
         if let Some(w) = stmt.with()
@@ -9149,6 +9305,65 @@ impl Part<'_> {
             after_statement(&mut RiCtx::new(self.storage, txn, self.cat, self.info, ri), t, b)?;
         }
         Ok(r)
+    }
+
+    /// The statements that rules made of one. Each sees what those before it
+    /// have changed (PortalRunMulti())
+    fn run_products(&self, txn: &Txn, stmt: &Statement, products: Vec<crate::rules::Product>, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
+        use crate::rules::Source;
+        if !self.checked && !products.is_empty() && !self.cat.sec.allows_all(self.info.me.role) {
+            let mut b = Binder::new(self.cat, self.info, self.param_types);
+            b.modifying_with = true;
+            b.no_below = crate::rules::has_own(self.cat, self.info, stmt) && !products.iter().any(|p| p.source == Source::Original);
+            describe_statement(&mut b, stmt)?;
+            b.check_rights()?;
+        }
+        for (role, s) in products.iter().flat_map(|p| &p.check).filter(|c| !self.cat.sec.allows_all(c.0)) {
+            let mut info = self.info.clone();
+            info.me.role = *role;
+            let mut b = Binder::new(self.cat, &info, self.param_types);
+            b.modifying_with = true;
+            b.no_below = crate::rules::has_own(self.cat, &info, s);
+            describe_statement(&mut b, s)?;
+            b.check_rights()?;
+        }
+        // the one whose tag is that of the statement
+        let same = |p: &crate::rules::Product| std::mem::discriminant(&p.stmt) == std::mem::discriminant(stmt);
+        let main = products.iter().position(|p| p.source == Source::Original).or_else(|| products.iter().rposition(|p| same(p) && p.source != Source::Also));
+        let tag = match stmt {
+            Statement::Insert(_) => "INSERT 0 0",
+            Statement::Update(_) => "UPDATE 0",
+            _ => "DELETE 0",
+        };
+        let mut result = ExecResult::command(tag);
+        let part = Part { checked: true, client: None, ..*self };
+        let returns = main.and_then(|k| crate::rules::returning(&products[k].stmt)).is_some_and(|r| !r.is_empty());
+        for (k, p) in products.into_iter().enumerate() {
+            if k > 0 {
+                self.storage.next_statement(txn);
+            }
+            let mut r = part.run_statement(txn, &p.stmt, ri)?;
+            // the client gets the rows of all of them, if it can. With
+            // RETURNING it gets no others (PORTAL_ONE_RETURNING)
+            if let (Some(Some(dest)), Some(columns), false) = (self.client, &r.columns, returns) {
+                let (columns, unsettled) = crate::dest::described(columns);
+                let mut dest = dest.borrow_mut();
+                if dest.another(&columns)? {
+                    for mut row in std::mem::take(&mut r.rows) {
+                        unsettled.iter().for_each(|&i| crate::pgtype::settle(&mut row[i]));
+                        dest.receive(row)?;
+                    }
+                    r.columns = None;
+                    result.streamed = true;
+                }
+            }
+            result.notices.append(&mut r.notices);
+            if main == Some(k) {
+                let notices = std::mem::take(&mut result.notices);
+                result = ExecResult { notices, streamed: result.streamed, ..r };
+            }
+        }
+        Ok(result)
     }
 
     fn run_parts(&self, txn: &Txn, stmt: &Statement, parts: &mut Parts, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {

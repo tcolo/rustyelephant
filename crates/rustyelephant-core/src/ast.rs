@@ -5,6 +5,7 @@
 //! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::tsearch::objects::Class as TsClass;
+use crate::types::DataType;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
@@ -28,6 +29,11 @@ pub enum Statement {
     DropTrigger { name: String, table: String, if_exists: bool },
     /// ALTER TRIGGER name ON table RENAME TO new
     RenameTrigger { name: String, table: String, to: String },
+    CreateRule(Box<CreateRuleStmt>),
+    /// DROP RULE [IF EXISTS] name ON table [CASCADE | RESTRICT]
+    DropRule { name: String, table: String, if_exists: bool },
+    /// ALTER RULE name ON table RENAME TO new
+    RenameRule { name: String, table: String, to: String },
     /// CREATE, ALTER or DROP POLICY
     Policy(Box<PolicyStmt>),
     /// CALL name(args): an Expr::Func
@@ -299,6 +305,8 @@ pub struct CopyStmt {
     pub table_loc: Loc,
     /// COPY (query) TO
     pub query: Option<Box<SelectStmt>>,
+    /// or INSERT, UPDATE, DELETE or MERGE
+    pub dml: Option<Box<Statement>>,
     pub columns: Vec<String>,
     pub is_from: bool,
     pub is_program: bool,
@@ -1025,6 +1033,8 @@ pub enum CommentOn {
     TextSearch(TsClass, String),
     /// TRIGGER name ON table
     Trigger(String, String),
+    /// RULE name ON table
+    Rule(String, String),
     /// POLICY name ON table
     Policy(String, String),
     Type(TypeName),
@@ -1074,6 +1084,30 @@ pub struct CreateTriggerStmt {
     pub when: Option<Expr>,
     pub func: String,
     pub args: Vec<String>,
+}
+
+/// RuleStmt
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateRuleStmt {
+    pub or_replace: bool,
+    pub name: String,
+    pub event: RuleEvent,
+    pub table: String,
+    pub table_loc: Loc,
+    pub qual: Option<Expr>,
+    pub instead: bool,
+    /// empty: NOTHING
+    pub actions: Vec<Statement>,
+    /// the statement as written
+    pub sql: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleEvent {
+    Select,
+    Update,
+    Insert,
+    Delete,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1618,6 +1652,8 @@ pub enum AlterAction {
     OwnerTo { role: RoleSpec },
     /// ENABLE [REPLICA | ALWAYS] / DISABLE TRIGGER; the state, as tgenabled
     EnableTrigger { which: TriggerSet, state: char },
+    /// the same of RULE; the state, as ev_enabled
+    EnableRule { name: String, state: char },
     /// ENABLE, DISABLE, FORCE and NO FORCE ROW LEVEL SECURITY
     RowSecurity { what: &'static str, enabled: Option<bool>, forced: Option<bool> },
     /// SET (option = value, ...) and RESET (option, ...)
@@ -1850,6 +1886,7 @@ impl Expr {
                 format!("({}){subs}", expr.to_sql())
             }
             Expr::Assembled { .. } => "NULL".into(),
+            Expr::Assigned { expr, .. } => expr.to_sql(),
             Expr::Field { expr, name, .. } => format!("({}).{}", expr.to_sql(), if name == "*" { "*".into() } else { quote_id(name) }),
             Expr::AnyAll { op, left, right, all, .. } => format!("({} {} {} ({}))", left.to_sql(), operator_sql(op), if *all { "ALL" } else { "ANY" }, right.to_sql()),
             Expr::Row { items, .. } => format!("ROW({})", list(items)),
@@ -1956,6 +1993,9 @@ pub enum Expr {
     /// a value for a column (of the type and name) that is put together
     /// from the parts an INSERT gives: transformAssignmentIndirection()
     Assembled { ty: TypeName, column: String, parts: Vec<(Vec<Expr>, Expr)> },
+    /// a value for a column, of its type: what a rule puts in the place of
+    /// a column of NEW (see rules.rs)
+    Assigned { expr: Box<Expr>, ty: DataType, column: String },
     /// (row).field, (row).*; behind the name of a column that is assigned to
     /// (in subscripts), `expr` is DEFAULT
     Field { expr: Box<Expr>, name: String, loc: Loc },
@@ -1984,6 +2024,7 @@ impl Expr {
             | Expr::IsNull { expr, .. }
             | Expr::IsBool { expr, .. }
             | Expr::Cast { expr, .. }
+            | Expr::Assigned { expr, .. }
             | Expr::Collate { expr, .. }
             | Expr::InSubquery { expr, .. }
             | Expr::NamedArg { arg: expr, .. }
@@ -2074,7 +2115,7 @@ impl Expr {
             | Expr::Collate { expr, loc, .. } => leftmost(loc.get(), expr.location()),
             Expr::Func { args, loc, .. } => args.iter().fold(loc.get(), |acc, a| leftmost(acc, a.location())),
             Expr::NamedArg { loc, .. } => loc.get(),
-            Expr::Variadic(e) | Expr::Subscript { expr: e, .. } | Expr::Field { expr: e, .. } => e.location(),
+            Expr::Variadic(e) | Expr::Subscript { expr: e, .. } | Expr::Field { expr: e, .. } | Expr::Assigned { expr: e, .. } => e.location(),
             Expr::Assembled { parts, .. } => parts.first().and_then(|p| p.1.location()),
             Expr::Over { func, .. } => func.location(),
             Expr::ScalarSubquery(_, l) | Expr::ArraySubquery(_, l) | Expr::Exists { loc: l, .. } => l.get(),

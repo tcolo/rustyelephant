@@ -1835,8 +1835,9 @@ pub fn before(cat: &Catalog, info: &SessionInfo, stmt: &Statement) -> PgResult<(
                 None => Ok(()),
             }
         }
-        Statement::DropTrigger { table, .. } => owns_rel(table, Some(Kind::Relation)),
-        Statement::RenameTrigger { table, .. } => owns_rel(table, None),
+        Statement::CreateRule(r) => owns_rel(&r.table, None),
+        Statement::DropTrigger { table, .. } | Statement::DropRule { table, .. } => owns_rel(table, Some(Kind::Relation)),
+        Statement::RenameTrigger { table, .. } | Statement::RenameRule { table, .. } => owns_rel(table, None),
         Statement::Policy(p) => {
             owns_rel(&p.table, matches!(p.cmd, PolicyCmd::Drop { .. }).then_some(Kind::Relation))?;
             if let PolicyCmd::Create { using, check, .. } | PolicyCmd::Alter { using, check, .. } = &p.cmd {
@@ -1965,7 +1966,7 @@ pub fn before(cat: &Catalog, info: &SessionInfo, stmt: &Statement) -> PgResult<(
         }
         Statement::Comment { on, .. } => match on {
             CommentOn::Table(n) | CommentOn::Sequence(n) | CommentOn::View(n) | CommentOn::MatView(n) => owns_rel(n, None),
-            CommentOn::Column(n, _) | CommentOn::Constraint(_, n) | CommentOn::Trigger(_, n) | CommentOn::Policy(_, n) => owns_rel(n, Some(Kind::Relation)),
+            CommentOn::Column(n, _) | CommentOn::Constraint(_, n) | CommentOn::Trigger(_, n) | CommentOn::Rule(_, n) | CommentOn::Policy(_, n) => owns_rel(n, Some(Kind::Relation)),
             CommentOn::Index(n) => match cat.index_owner(n) {
                 Some(t) if !sec.owns(me, CLASS_REL, t.oid) => Err(not_owner(Kind::Index, names::bare(n))),
                 _ => Ok(()),

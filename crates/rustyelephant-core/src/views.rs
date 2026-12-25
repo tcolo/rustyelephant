@@ -375,6 +375,7 @@ pub(crate) fn drop_row(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str) 
     if let Some(v) = cat.views.get(name) {
         storage.mark_ddl(txn, v.oid)?;
         crate::trigger::relation_dropped(storage, txn, cat, v.oid)?;
+        crate::rules::relation_dropped(storage, txn, cat, v.oid)?;
     }
     delete_row(storage, txn, name)
 }

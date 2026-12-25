@@ -602,12 +602,20 @@ const ALL_EVENTS: i32 = EVENT_UPDATE | EVENT_INSERT | EVENT_DELETE;
 /// relation_is_updatable(): the events a relation supports, with only
 /// these of its columns if given
 pub fn updatable_events(cat: &Catalog, info: &SessionInfo, oid: u32, triggers: bool, only: Option<&[usize]>) -> i32 {
+    // unconditional DO INSTEAD rules
+    let mut own = 0;
+    for r in crate::rules::of(cat, oid).iter().filter(|r| r.def.instead && r.def.qual.is_none()) {
+        own |= match r.def.event {
+            crate::ast::RuleEvent::Insert => EVENT_INSERT,
+            crate::ast::RuleEvent::Update => EVENT_UPDATE,
+            _ => EVENT_DELETE,
+        };
+    }
     if let Some(t) = cat.table_by_oid(oid) {
         return if t.matview.is_some() { 0 } else { ALL_EVENTS };
     }
     let Some(v) = cat.views.values().find(|v| v.oid == oid) else { return 0 };
     // INSTEAD OF triggers for all of them, or none of this
-    let mut own = 0;
     for (cmd, bit) in [(Command::Insert, EVENT_INSERT), (Command::Update, EVENT_UPDATE), (Command::Delete, EVENT_DELETE)] {
         if triggers && instead_trigger(cat, v, cmd) {
             own |= bit;

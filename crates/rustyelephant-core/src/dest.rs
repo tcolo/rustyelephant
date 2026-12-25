@@ -25,6 +25,9 @@ pub trait DestReceiver: Send {
     /// A result with these columns begins; the notices come before it
     fn startup(&mut self, columns: &[OutputColumn], notices: Notices);
     fn receive(&mut self, row: Row) -> PgResult<()>;
+    /// One of several results of a statement that rules rewrote begins, if
+    /// the client can have more than one (in the simple protocol)
+    fn another(&mut self, columns: &[OutputColumn]) -> PgResult<bool>;
     /// COPY TO STDOUT: the data begins, line by line
     fn copy_startup(&mut self, columns: usize, notices: Notices);
     fn copy_line(&mut self, line: Vec<u8>) -> PgResult<()>;

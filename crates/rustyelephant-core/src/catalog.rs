@@ -571,6 +571,8 @@ pub struct Catalog {
     pub tsearch: std::sync::Arc<Vec<crate::tsearch::objects::Object>>,
     /// by the oid of their table or view, in the order of their names
     pub triggers: BTreeMap<u32, std::sync::Arc<Vec<crate::trigger::Trigger>>>,
+    /// the same of rules
+    pub rewrites: BTreeMap<u32, std::sync::Arc<Vec<crate::rules::Rule>>>,
     /// by the oid of a table: what ANALYZE found
     pub stats: BTreeMap<u32, std::sync::Arc<crate::statistics::TableStats>>,
     /// the objects of CREATE STATISTICS, the oldest first

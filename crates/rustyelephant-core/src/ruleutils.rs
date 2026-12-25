@@ -8,7 +8,10 @@
 //! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 //! Portions Copyright (c) 1994, Regents of the University of California
 
+mod rules;
 mod sqljson;
+
+pub use rules::ruledef;
 
 use crate::nodes::*;
 use crate::viewdef::{DFrom, DQuery, DSetOp, DWindow};
@@ -578,20 +581,7 @@ impl Ctx {
                 if parens {
                     self.buf.push(')');
                 }
-                // printSubscripts()
-                for s in subs {
-                    self.buf.push('[');
-                    if let Some(e) = &s.lower {
-                        self.rule_expr(e, false);
-                    }
-                    if s.slice {
-                        self.buf.push(':');
-                    }
-                    if let Some(e) = &s.upper {
-                        self.rule_expr(e, false);
-                    }
-                    self.buf.push(']');
-                }
+                self.subscripts(subs);
             }
             Node::FuncExpr { .. } => self.func_expr(node, showimplicit),
             Node::OpExpr { opno, args, .. } => {
@@ -1053,7 +1043,8 @@ impl Ctx {
             }
         }
         let mut new = q.clone();
-        let mut mine: Vec<String> = Vec::new();
+        // (the relation that the query changes comes first)
+        let mut mine: Vec<String> = q.change.iter().map(|c| c.alias.clone().unwrap_or_else(|| crate::names::bare(&c.table).to_string())).collect();
         // by its place in FROM: before and after
         let mut changed: std::collections::BTreeMap<usize, (String, String)> = Default::default();
         let mut at = 0;
@@ -1147,6 +1138,9 @@ impl Ctx {
     /// get_select_query_def()
     fn select_query_def(&mut self, q: &DQuery, col_names_visible: bool, result_names: Option<&[String]>) {
         self.with_clause(q);
+        if let Some(d) = &q.change {
+            return self.change(q, d, col_names_visible);
+        }
         let force_colno = match &q.setop {
             Some(s) => {
                 self.setop_query(s, col_names_visible, result_names);
@@ -1267,6 +1261,10 @@ impl Ctx {
     fn variable(&mut self, index: usize, levels_up: usize) -> String {
         let lvl = self.levels.len().saturating_sub(1 + levels_up);
         let (refname, col) = self.levels.get(lvl).and_then(|l| l.get(index)).cloned().unwrap_or_else(|| (String::new(), format!("?column{}?", index + 1)));
+        if refname == crate::analyze::MERGE.trim_start_matches('\0') && col == "merge_action" {
+            self.buf.push_str("MERGE_ACTION()");
+            return col;
+        }
         if self.varprefix && !refname.is_empty() {
             self.buf.push_str(&quote_identifier(&refname));
             self.buf.push('.');

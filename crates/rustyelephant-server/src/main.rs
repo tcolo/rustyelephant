@@ -822,6 +822,8 @@ struct ToClient {
     tx: tokio::sync::mpsc::Sender<Event>,
     interrupt: Interrupt,
     format: Format,
+    /// the simple protocol: a statement can have several results
+    several: bool,
     encoder: Option<(Arc<Vec<FieldInfo>>, DataRowEncoder)>,
     begin: Option<(Notices, Begin)>,
     rows: Vec<DataRow>,
@@ -836,8 +838,8 @@ struct ToClient {
 }
 
 impl ToClient {
-    fn new(tx: tokio::sync::mpsc::Sender<Event>, interrupt: Interrupt, format: Format) -> ToClient {
-        ToClient { tx, interrupt, format, encoder: None, begin: None, rows: vec![], lines: vec![], bytes: 0, count: 0, sent: false, over: false, before: 0 }
+    fn new(tx: tokio::sync::mpsc::Sender<Event>, interrupt: Interrupt, format: Format, several: bool) -> ToClient {
+        ToClient { tx, interrupt, format, several, encoder: None, begin: None, rows: vec![], lines: vec![], bytes: 0, count: 0, sent: false, over: false, before: 0 }
     }
 
     fn reset(&mut self) {
@@ -904,6 +906,17 @@ impl DestReceiver for ToClient {
         let fields = Arc::new(field_info(columns, &self.format));
         self.encoder = Some((fields.clone(), DataRowEncoder::new(fields.clone())));
         self.begin = Some((notices, Begin::Rows(fields)));
+    }
+
+    fn another(&mut self, columns: &[OutputColumn]) -> Result<bool, PgError> {
+        if !self.several {
+            return Ok(false);
+        }
+        if self.begin.is_some() || !self.rows.is_empty() {
+            self.flush()?;
+        }
+        self.startup(columns, vec![]);
+        Ok(true)
     }
 
     fn receive(&mut self, row: Vec<Datum>) -> Result<(), PgError> {
@@ -1160,7 +1173,7 @@ impl SimpleQueryHandler for Backend {
         let s2 = sess.clone();
         let running = tokio::task::spawn_blocking(move || {
             let mut s = s2.session.lock().unwrap_or_else(|e| e.into_inner());
-            s.dest = Some(std::cell::RefCell::new(Box::new(ToClient::new(tx, s2.interrupt.clone(), Format::UnifiedText))));
+            s.dest = Some(std::cell::RefCell::new(Box::new(ToClient::new(tx, s2.interrupt.clone(), Format::UnifiedText, true))));
             // (the sender goes too if this panics)
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.execute_sql(&query.query))).map_err(|e| {
                 s.dest = None;
@@ -1463,7 +1476,7 @@ impl ExtendedQueryHandler for Backend {
             let mut s = s2.session.lock().unwrap_or_else(|e| e.into_inner());
             // the statements up to the next Sync share an implicit block
             s.begin_pipeline();
-            s.dest = Some(std::cell::RefCell::new(Box::new(ToClient::new(tx, s2.interrupt.clone(), format))));
+            s.dest = Some(std::cell::RefCell::new(Box::new(ToClient::new(tx, s2.interrupt.clone(), format, false))));
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.execute_stmt(&stmt, &params, &hints)));
             let dest = s.dest.take().expect("it was put there");
             match r {

@@ -12,6 +12,7 @@ pub mod aclcat;
 pub mod analyze;
 pub mod autovacuum;
 pub mod roles;
+pub mod rules;
 pub mod scram;
 pub mod guc_names;
 pub mod guc;

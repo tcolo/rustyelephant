@@ -246,6 +246,8 @@ pub enum Object {
     Index(String, String),
     /// a policy of a table
     Policy(String, String),
+    /// a rule of a table or view
+    Rule(String, String),
     /// a constraint, default or trigger: its description and its table
     Part(String, Option<String>),
 }
@@ -291,6 +293,7 @@ impl Found<'_> {
             Object::Constraint(t, c) => format!("constraint {} on table {}", crate::pgcat::quote_identifier(c), names::shown(t)),
             Object::Index(t, i) => format!("index {}", names::shown(&names::beside(t, i))),
             Object::Policy(t, p) => format!("policy {} on table {}", crate::pgcat::quote_identifier(p), names::shown(t)),
+            Object::Rule(t, r) => format!("rule {r} on {}", relation_described(self.cat, t)),
             Object::Part(d, _) => d.clone(),
         }
     }
@@ -338,6 +341,7 @@ impl Found<'_> {
         v.extend(cat.opclasses.members.iter().filter(needs).map(Self::member));
         v.extend(cat.statexts.iter().filter(|s| s.exprs().iter().any(in_expr)).map(|s| (s.oid, Object::Statistics(s.oid))));
         v.extend(crate::policy::all(cat).filter(|p| p.mentions(&token)).filter_map(|p| Some((p.oid, Object::Policy(cat.table_by_oid(p.rel)?.name.clone(), p.name.clone())))));
+        v.extend(crate::rules::all(cat).filter(|r| r.def.sql.contains(&token)).filter_map(|r| Some((r.oid, Object::Rule(crate::rules::relation_name(cat, r.rel)?.to_string(), r.def.name.clone())))));
         for t in cat.types.list().into_iter().filter(|t| t.own() && t.oid != oid) {
             match &t.kind {
                 crate::pgtype::Kind::Domain(d) if uses(&d.base) || d.checks.iter().any(|c| in_expr(&c.expr)) => v.push((t.oid, Object::Type(t.oid))),
@@ -441,6 +445,7 @@ impl Found<'_> {
                         Dependent::Relation(t) => (cat.tables.get(&t).map_or(0, |t| t.oid), Object::Table(t)),
                         Dependent::Index(t, i) => (cat.tables.get(&t).and_then(|t| t.indexes.iter().find(|x| x.name == i)).map_or(0, |i| i.oid), Object::Index(t, i)),
                         Dependent::Table(d, t) => (cat.tables.get(&t).map_or(0, |t| t.oid), Object::Part(d, Some(t))),
+                        Dependent::Rule(t, r, oid) => (oid, Object::Rule(t, r)),
                         Dependent::Policy(t, p, oid) => (oid, Object::Policy(t, p)),
                         Dependent::Statistics(_, oid) => (oid, Object::Statistics(oid)),
                         Dependent::Trigger(d, oid) => {
@@ -450,14 +455,18 @@ impl Found<'_> {
                     });
                 }
             }
-            Object::Index(..) | Object::Policy(..) | Object::Part(..) | Object::Attribute(..) | Object::Default(..) | Object::Constraint(..) => {}
+            Object::Index(..) | Object::Policy(..) | Object::Rule(..) | Object::Part(..) | Object::Attribute(..) | Object::Default(..) | Object::Constraint(..) => {}
         }
         if let Object::Table(k) | Object::View(k) | Object::Sequence(k) = o {
+            v.extend(crate::rules::reading(cat, k).into_iter().map(|(t, r)| (r.oid, Object::Rule(t.to_string(), r.def.name.clone()))));
             for (p, _) in crate::policy::reading(cat, std::slice::from_ref(k)) {
                 if let Some(t) = cat.table_by_oid(p.rel) {
                     v.push((p.oid, Object::Policy(t.name.clone(), p.name.clone())));
                 }
             }
+        }
+        if let Object::Column(t, c) = o {
+            v.extend(crate::colrefs::rules_using(cat, self.info, t, c).into_iter().map(|(t, r)| (r.oid, Object::Rule(t.to_string(), r.def.name.clone()))));
         }
         if let Object::Column(t, c) = o
             && let Some(t) = cat.tables.get(t)
@@ -546,6 +555,7 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
         // a partition goes with its table
         Object::Table(t) => cat.tables.get(t).filter(|t| t.bound.is_some()).and_then(|t| cat.table_by_oid(*t.parents.first()?)).is_some_and(|p| found.seen.contains(&Object::Table(p.name.clone()))),
         Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Index(t, _) | Object::Policy(t, _) | Object::Part(_, Some(t)) => found.seen.contains(&Object::Table(t.clone())),
+        Object::Rule(t, _) => found.seen.contains(&Object::Table(t.clone())) || found.seen.contains(&Object::View(t.clone())),
         Object::Statistics(o) => crate::statext::by_oid(cat, *o).and_then(|s| cat.table_by_oid(s.rel)).is_some_and(|t| found.seen.contains(&Object::Table(t.name.clone()))),
         Object::Attribute(t, _) => found.seen.contains(&Object::Type(*t)),
         // a class goes with its family, and members without a word
@@ -606,6 +616,7 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
             Object::Default(t, c) if cat.tables.contains_key(t) => table(t, AlterAction::SetDefault { column: c.clone(), default: None }),
             Object::Constraint(t, c) if cat.tables.contains_key(t) => table(t, AlterAction::DropConstraint { name: c.clone(), if_exists, cascade }),
             Object::Index(t, i) if cat.tables.get(t).is_some_and(|t| t.indexes.iter().any(|x| x.name == *i)) => Statement::DropIndex { names: vec![names::beside(t, i)], if_exists },
+            Object::Rule(t, r) => Statement::DropRule { name: r.clone(), table: t.clone(), if_exists },
             Object::Policy(t, p) if cat.tables.contains_key(t) => Statement::Policy(Box::new(crate::ast::PolicyStmt { name: p.clone(), table: t.clone(), cmd: crate::ast::PolicyCmd::Drop { if_exists } })),
             Object::Attribute(t, c) => {
                 if let Some(ty) = cat.types.get(*t) {
@@ -665,7 +676,7 @@ pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, list: &
     let goes = |o: &Object| match o {
         // a partition goes with its table
         Object::Table(t) => cat.tables.get(t).filter(|t| t.bound.is_some()).and_then(|t| cat.table_by_oid(*t.parents.first()?)).is_some_and(|p| found.seen.contains(&Object::Table(p.name.clone()))),
-        Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Index(t, _) | Object::Policy(t, _) | Object::Part(_, Some(t)) => table_goes(t),
+        Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Index(t, _) | Object::Policy(t, _) | Object::Rule(t, _) | Object::Part(_, Some(t)) => table_goes(t),
         Object::Statistics(o) => crate::statext::by_oid(cat, *o).and_then(|s| cat.table_by_oid(s.rel)).is_some_and(|t| found.seen.contains(&Object::Table(t.name.clone()))),
         Object::Attribute(t, _) => found.seen.contains(&Object::Type(*t)),
         Object::OpClass(c) => cat.opclasses.classes.iter().any(|x| x.oid == *c && found.seen.contains(&Object::OpFamily(x.family))),
@@ -909,6 +920,11 @@ impl Renames {
             let new = p.renamed(&mut |e| self.expr(e), &mut |sql| rewrite(sql, false, &mut { self }))?;
             if let Some(new) = new {
                 p.replace(storage, txn, &new)?;
+            }
+        }
+        for r in crate::rules::all(cat) {
+            if let Some(sql) = rewrite(&r.def.sql, false, &mut { self })? {
+                r.set_sql(storage, txn, sql)?;
             }
         }
         for t in cat.triggers.values().flat_map(|l| l.iter()) {

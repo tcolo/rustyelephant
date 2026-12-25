@@ -313,6 +313,12 @@ fn refused(a: &AlterAction) -> Option<String> {
             A::AddIdentity { .. } => "ALTER COLUMN ... ADD IDENTITY",
             A::SetIdentity { .. } => "ALTER COLUMN ... SET",
             A::DropIdentity { .. } => "ALTER COLUMN ... DROP IDENTITY",
+            A::EnableRule { state, .. } => match state {
+                'D' => "DISABLE RULE",
+                'R' => "ENABLE REPLICA RULE",
+                'A' => "ENABLE ALWAYS RULE",
+                _ => "ENABLE RULE",
+            },
             A::EnableTrigger { which, state } => {
                 let state = match state {
                     'D' => "DISABLE",

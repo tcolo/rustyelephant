@@ -433,6 +433,12 @@ impl<'n> Walk<'n> {
                 self.items(&mut m.returning.items);
             }
             Statement::Call(e) => self.expr(e),
+            Statement::CreateRule(r) => {
+                self.relation(&mut r.table, r.table_loc, None);
+                self.scopes.last_mut().into_iter().for_each(Vec::clear);
+                r.qual.iter_mut().for_each(|e| self.expr(e));
+                r.actions.iter_mut().for_each(|a| self.statement(a));
+            }
             _ => {}
         }
         self.scopes.pop();
@@ -783,7 +789,10 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
             Statement::DeclareCursor { mut query, .. } | Statement::CreateTableAs { mut query, .. } => w.select(&mut query),
             Statement::CreateView(mut c) => w.select(&mut c.query),
             Statement::CreateMatView(mut c) => w.select(&mut c.query),
-            Statement::Copy(mut c) => c.query.iter_mut().for_each(|q| w.select(q)),
+            Statement::Copy(mut c) => {
+                c.query.iter_mut().for_each(|q| w.select(q));
+                c.dml.iter_mut().for_each(|s| w.statement(s));
+            }
             mut s @ (Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) | Statement::Call(_)) => w.statement(&mut s),
             _ => {}
         }
@@ -814,6 +823,7 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
             let mut n = live();
             let mut w = Walk::new(&mut n);
             c.query.iter_mut().for_each(|q| w.select(q));
+            c.dml.iter_mut().for_each(|s| w.statement(s));
             c.where_clause.iter_mut().for_each(|e| w.expr(e));
         }
         Statement::CreateTableAs { name, query, .. } => {
@@ -953,8 +963,15 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
             c.when.iter_mut().for_each(|e| Walk::new(&mut kept).expr(e));
             c.func = function(cat, path, &c.func);
         }
-        Statement::DropTrigger { table, if_exists, .. } => existing(table, *if_exists)?,
-        Statement::RenameTrigger { table, .. } => existing(table, false)?,
+        Statement::DropTrigger { table, if_exists, .. } | Statement::DropRule { table, if_exists, .. } => existing(table, *if_exists)?,
+        Statement::RenameTrigger { table, .. } | Statement::RenameRule { table, .. } => existing(table, false)?,
+        Statement::CreateRule(r) => {
+            existing(&mut r.table.clone(), false)?;
+            if let Some(sql) = rewrite(&r.sql, true, &mut kept)? {
+                r.sql = sql;
+            }
+            Walk::new(&mut kept).statement(s);
+        }
         Statement::Policy(p) => {
             existing(&mut p.table, matches!(p.cmd, PolicyCmd::Drop { if_exists: true }))?;
             if let PolicyCmd::Create { using, check, .. } | PolicyCmd::Alter { using, check, .. } = &mut p.cmd {
@@ -1143,7 +1160,7 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
         }
         Statement::Prepare { types, .. } => types.iter_mut().for_each(|t| type_name(cat, path, t)),
         Statement::Comment { on, .. } => match on {
-            CommentOn::Table(n) | CommentOn::Column(n, _) | CommentOn::Index(n) | CommentOn::Sequence(n) | CommentOn::View(n) | CommentOn::MatView(n) | CommentOn::Constraint(_, n) | CommentOn::Trigger(_, n) | CommentOn::Policy(_, n) => existing(n, false)?,
+            CommentOn::Table(n) | CommentOn::Column(n, _) | CommentOn::Index(n) | CommentOn::Sequence(n) | CommentOn::View(n) | CommentOn::MatView(n) | CommentOn::Constraint(_, n) | CommentOn::Trigger(_, n) | CommentOn::Rule(_, n) | CommentOn::Policy(_, n) => existing(n, false)?,
             CommentOn::Function(_, f) => routine(cat, path, f, false)?,
             CommentOn::Operator(_) | CommentOn::OpObject { .. } | CommentOn::Statistics(_) | CommentOn::TextSearch(..) => {}
             CommentOn::Type(t) | CommentOn::Domain(t) | CommentOn::DomainConstraint(_, t) => type_name(cat, path, t),

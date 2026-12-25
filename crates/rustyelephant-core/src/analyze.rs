@@ -271,6 +271,8 @@ pub struct Binder<'a> {
     filters: Vec<Option<&'static str>>,
     /// a function in FROM is called
     pub no_inline: bool,
+    /// a view that a statement changes is not looked into: it has rules
+    pub no_below: bool,
     call_at: Option<usize>,
     /// the operand of the CASE being built (CaseTestExpr)
     case_test: Vec<Option<BExpr>>,
@@ -330,7 +332,7 @@ type InlineArgs = (Vec<Typed>, usize, Option<std::sync::Arc<crate::functions::Fn
 
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, session: &'a SessionInfo, param_hints: &[Option<DataType>]) -> Self {
-        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), called_by_operator: Default::default(), inlining: Vec::new(), inlined: None, no_vars: false, needs: Vec::new(), recording: !catalog.sec.allows_all(session.me.role), as_role: None, below: 0, called: Default::default(), keyed: Default::default(), set_at: None, srfs: (0, None), filters: Vec::new(), no_inline: false, call_at: None, case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), modifying_with: false, keep_virtual: false, secure: true, policies: Vec::new(), view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None, trace: None, locking: Vec::new(), pushed_lock: None, marks_up: Vec::new(), lock_node: false }
+        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), called_by_operator: Default::default(), inlining: Vec::new(), inlined: None, no_vars: false, needs: Vec::new(), recording: !catalog.sec.allows_all(session.me.role), as_role: None, below: 0, called: Default::default(), keyed: Default::default(), set_at: None, srfs: (0, None), filters: Vec::new(), no_inline: false, no_below: false, call_at: None, case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), modifying_with: false, keep_virtual: false, secure: true, policies: Vec::new(), view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None, trace: None, locking: Vec::new(), pushed_lock: None, marks_up: Vec::new(), lock_node: false }
     }
 
     /// For the expressions and queries of the catalog
@@ -560,6 +562,9 @@ impl<'a> Binder<'a> {
         use crate::acl::{DELETE, INSERT, UPDATE};
         use crate::rewrite::{Command, TargetRel, level};
         let TargetRel::View(mut v) = *rel else { return Ok(()) };
+        if self.no_below {
+            return Ok(());
+        }
         let Some(mut need) = self.needs.iter().rev().find(|n| n.oid == v.oid && n.mode & (INSERT | UPDATE | DELETE) != 0).cloned() else { return Ok(()) };
         let cmd = if need.mode & UPDATE != 0 { Command::Update } else if need.mode & DELETE != 0 { Command::Delete } else { Command::Insert };
         let cat = self.catalog;
@@ -697,6 +702,15 @@ impl<'a> Binder<'a> {
         s.entries.push(e);
     }
 
+    /// OLD and NEW for the parts of a rule. In its actions they are only for
+    /// qualified names
+    pub fn push_rule_scope(&mut self, rel: &crate::rewrite::TargetRel, old: bool, new: bool, plain: bool) {
+        self.push_old_new(rel);
+        let s = self.scope();
+        s.entries.iter_mut().flat_map(|e| &mut e.cols).for_each(|c| c.hidden = !plain);
+        s.entries.retain(|e| if e.alias == "old" { old } else { new });
+    }
+
     /// ON CONFLICT: the row proposed for insertion, as a second relation
     /// next to the target, whose columns come first
     pub fn push_excluded(&mut self) {
@@ -733,6 +747,7 @@ impl<'a> Binder<'a> {
         let (saved, width) = (s.entries.clone(), s.width);
         s.plain = saved.len();
         let target = saved[0].clone();
+        let outer: Vec<&str> = ["old", "new"].into_iter().filter(|n| self.scopes.iter().rev().skip(1).any(|s| s.entries.iter().any(|e| e.alias == *n))).collect();
         let result = (|| {
             let s = self.scope();
             let mut offset = width;
@@ -764,7 +779,8 @@ impl<'a> Binder<'a> {
                 add(&o.alias, o.new);
             }
             for (name, new) in [("old", false), ("new", true)] {
-                if !given[new as usize] && !taken.contains(&name) {
+                // (those of a rule come first)
+                if !given[new as usize] && !taken.contains(&name) && !outer.contains(&name) {
                     add(name, new);
                 }
             }
@@ -3014,7 +3030,7 @@ impl<'a> Binder<'a> {
                 }
                 // the whole row of a table or view has its type
                 let ty = ent.table_oid.map(crate::pgtype::row_type).or((ent.row_type != 0).then_some(ent.row_type)).filter(|t| crate::pgtype::row_desc(*t).is_some_and(|d| d.len() == args.len() && d.iter().zip(&ent.cols).all(|(d, c)| d.1 == c.ty)));
-                return Ok(Node::RowExpr { args, explicit: false, names, nullable: ent.nullable, ty: ty.unwrap_or(pgcat::RECORDOID), whole: ent.table_oid.map(|_| ent.alias.clone()) });
+                return Ok(Node::RowExpr { args, explicit: false, names, nullable: ent.nullable, ty: ty.unwrap_or(pgcat::RECORDOID), whole: (ent.table_oid.is_some() || ent.alias == "excluded").then(|| ent.alias.clone()) });
             }
             Err(e) => {
                 if matches!(e.sqlstate, code::UNDEFINED_COLUMN | code::UNDEFINED_TABLE)
@@ -3189,6 +3205,10 @@ impl<'a> Binder<'a> {
                 };
             }
             return Ok((whole, ty));
+        }
+        if let Expr::Assigned { expr, ty, column } = e {
+            let (v, vt) = self.bind_scalar(expr)?;
+            return Ok((self.coerce_assign(v, &vt, column, ty).map_err(|e| assign_errpos(e, expr))?, ty.clone()));
         }
         match e {
             Expr::Default => pg_err!(code::SYNTAX_ERROR, "DEFAULT is not allowed in this context"),
@@ -4653,7 +4673,7 @@ pub fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
                 walk_expr(v, f);
             }
         }
-        Expr::Field { expr, .. } => walk_expr(expr, f),
+        Expr::Field { expr, .. } | Expr::Assigned { expr, .. } => walk_expr(expr, f),
         Expr::Subscript { expr, subs } => {
             walk_expr(expr, f);
             subs.iter().flat_map(|s| s.each()).for_each(|e| walk_expr(e, f));

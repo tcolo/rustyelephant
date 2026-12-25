@@ -5,6 +5,7 @@
 //! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 //! Portions Copyright (c) 1994, Regents of the University of California
 
+mod rules;
 mod sqljson;
 
 use crate::tsearch::objects::Class as TsClass;
@@ -583,6 +584,10 @@ impl<'a> Parser<'a> {
                         let name = self.ident()?;
                         self.expect_kw("on")?;
                         CommentOn::Trigger(name, self.qualified_name()?)
+                    } else if self.eat_kw("rule") {
+                        let name = self.ident()?;
+                        self.expect_kw("on")?;
+                        CommentOn::Rule(name, self.qualified_name()?)
                     } else if self.eat_kw("policy") {
                         let name = self.ident()?;
                         self.expect_kw("on")?;
@@ -1246,6 +1251,9 @@ impl<'a> Parser<'a> {
         }
         if self.is_kw("trigger") || (self.is_kw("constraint") && self.is_kw_at(1, "trigger")) {
             return self.create_trigger(or_replace, at);
+        }
+        if self.is_kw("rule") {
+            return self.create_rule(or_replace, start);
         }
         if or_replace {
             return Err(self.statement_not_implemented("CREATE OR REPLACE"));
@@ -2204,6 +2212,14 @@ impl<'a> Parser<'a> {
         if self.eat_kw("statistics") {
             return self.alter_statistics();
         }
+        if self.eat_kw("rule") {
+            let name = self.ident()?;
+            self.expect_kw("on")?;
+            let table = self.qualified_name()?;
+            self.expect_kw("rename")?;
+            self.expect_kw("to")?;
+            return Ok(Statement::RenameRule { name, table, to: self.ident()? });
+        }
         if self.eat_kw("trigger") {
             let name = self.ident()?;
             self.expect_kw("on")?;
@@ -2439,10 +2455,14 @@ impl<'a> Parser<'a> {
             } else {
                 1
             };
-            if !self.is_kw_at(k, "trigger") {
+            let rule = self.is_kw_at(k, "rule");
+            if !rule && !self.is_kw_at(k, "trigger") {
                 continue;
             }
             (0..=k).for_each(|_| drop(self.next()));
+            if rule {
+                return Ok(AlterAction::EnableRule { name: self.ident()?, state });
+            }
             let which = if self.is_kw("all") {
                 self.next();
                 TriggerSet::All
@@ -4521,7 +4541,9 @@ impl<'a> Parser<'a> {
             let cascade = self.drop_behavior();
             return Ok(Statement::DropType { domain, names, if_exists, cascade });
         }
-        if self.eat_kw("trigger") {
+        if self.is_kw("trigger") || self.is_kw("rule") {
+            let rule = self.is_kw("rule");
+            self.next();
             let if_exists = self.eat_kw("if");
             if if_exists {
                 self.expect_kw("exists")?;
@@ -4530,7 +4552,7 @@ impl<'a> Parser<'a> {
             self.expect_kw("on")?;
             let table = self.qualified_name()?;
             let _ = self.eat_kw("cascade") || self.eat_kw("restrict");
-            return Ok(Statement::DropTrigger { name, table, if_exists });
+            return Ok(if rule { Statement::DropRule { name, table, if_exists } } else { Statement::DropTrigger { name, table, if_exists } });
         }
         if self.eat_kw("statistics") {
             let if_exists = self.eat_kw("if");
@@ -4772,8 +4794,10 @@ impl<'a> Parser<'a> {
             loop {
                 let row = self.insert_row()?;
                 // transformValuesClause(): at exprLocation() of the sublist
+                // (row.* counts when it is known what it is)
                 if let Some(first) = rows.first()
                     && row.len() != first.len()
+                    && !row.iter().chain(first).any(crate::analyze::is_star)
                 {
                     let at = row[0].location().map(|l| l + 1);
                     let mut e = PgError::new(code::SYNTAX_ERROR, "VALUES lists must all be the same length");
@@ -5380,8 +5404,10 @@ impl<'a> Parser<'a> {
                 }
                 self.expect(&Token::RParen)?;
                 // transformValuesClause(): at exprLocation() of the sublist
+                // (row.* counts when it is known what it is)
                 if let Some(first) = rows.first()
                     && row.len() != first.len()
+                    && !row.iter().chain(first).any(crate::analyze::is_star)
                 {
                     let mut e = PgError::new(code::SYNTAX_ERROR, "VALUES lists must all be the same length");
                     e.position = row[0].location().map(|l| l + 1);
@@ -5478,6 +5504,7 @@ impl<'a> Parser<'a> {
             table: None,
             table_loc: Loc::NONE,
             query: None,
+            dml: None,
             columns: vec![],
             is_from: false,
             is_program: false,
@@ -5487,10 +5514,18 @@ impl<'a> Parser<'a> {
         };
         if self.eat(&Token::LParen) {
             // COPY '(' PreparableStmt ')' TO ...
-            if !self.is_kw("select") && !self.is_kw("values") && !self.is_kw("with") && !self.is_kw("table") {
-                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "COPY (INSERT/UPDATE/DELETE ... RETURNING) is not implemented yet"));
+            let start = self.i;
+            if ["with", "insert", "update", "delete", "merge"].iter().any(|w| self.is_kw(w)) {
+                match self.statement()? {
+                    s @ (Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_)) => st.dml = Some(Box::new(s)),
+                    _ => self.i = start,
+                }
+            } else if !self.is_kw("select") && !self.is_kw("values") && !self.is_kw("table") {
+                return Err(self.syntax_error());
             }
-            st.query = Some(Box::new(self.select_stmt()?));
+            if st.dml.is_none() {
+                st.query = Some(Box::new(self.select_stmt()?));
+            }
             self.expect(&Token::RParen)?;
             let to_at = self.loc();
             self.expect_kw("to")?;

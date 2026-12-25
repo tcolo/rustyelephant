@@ -113,7 +113,7 @@ place of memory contexts. Behavior, SQLSTATEs and messages follow PostgreSQL.
 - **Subqueries:** in FROM (including column aliases and the alias-less form allowed since PostgreSQL 16), scalar subqueries, IN, EXISTS and `op ANY/ALL (subquery)` with any comparison operator, including correlated ones.
 - **Expressions:** row constructors (`ROW(1, 'a')`, `(a, b)`) and row comparisons, CASE, CAST and `::`, BETWEEN [SYMMETRIC], IN, LIKE/ILIKE with ESCAPE, SIMILAR TO, the SQL forms of SUBSTRING, POSITION, OVERLAY and TRIM, `VARIADIC` arguments, IS [NOT] DISTINCT FROM, IS TRUE/UNKNOWN, three-valued logic, `E''` and `$$` strings, and `--` and nested `/* */` comments.
 - **Aggregates:** every plain aggregate of pg_aggregate over the supported types (count, sum, avg, min, max, bool_and/or, every, bit_and/or/xor, any_value, string_agg, array_agg, the variance, stddev, regression and correlation aggregates), run by a port of nodeAgg.c through their transition and final functions, with DISTINCT, FILTER and `ORDER BY` inside the call. Aggregate calls are `Aggref` nodes of the parse tree (parse_agg.c), including aggregates of an outer query level (`select (select sum(o.b)) from t o` aggregates the outer query), and subqueries see only the grouped columns of an aggregated outer query.
-- **COPY:** `COPY table [(cols)] FROM / TO STDIN | STDOUT | 'file' | PROGRAM 'cmd'` and `COPY (query) TO`, in the text and CSV formats.
+- **COPY:** `COPY table [(cols)] FROM / TO STDIN | STDOUT | 'file' | PROGRAM 'cmd'` and `COPY (query) TO`, also of INSERT, UPDATE, DELETE and MERGE with RETURNING, in the text and CSV formats.
   - Options: the new and old option syntaxes, with DELIMITER, NULL, DEFAULT, HEADER (true, match or a line count), QUOTE, ESCAPE, FORCE_QUOTE / FORCE_NOT_NULL / FORCE_NULL, ENCODING (UTF8, LATIN1), FREEZE, ON_ERROR ignore / set_null with LOG_VERBOSITY and REJECT_LIMIT, and `COPY FROM ... WHERE`.
   - Input: parsed as copyfromparse.c does, with newline-style detection, backslash and octal/hex escapes, quoted CSV fields across lines and the `\.` end marker.
   - Rows: they get their defaults, CHECK, NOT NULL, unique and foreign key checks. Errors carry PostgreSQL's `COPY t, line n[, column c]: "..."` context, including the line-number-only form for rows that PostgreSQL buffers for multi-insert.
@@ -267,7 +267,8 @@ Parser, dictionaries, stemmers, ranking and headlines are ports of PostgreSQL's 
 - **View column defaults:** `ALTER VIEW ... ALTER COLUMN ... SET / DROP DEFAULT`; they win over the table's defaults for rows inserted through the view.
 - **What is updatable:** `pg_relation_is_updatable`, `pg_column_is_updatable`, and `is_updatable` / `is_insertable_into` in information_schema.
 - **`security_barrier` and `security_invoker`:** see Row-level security, and Roles and permissions.
-- **Not yet:** rules; restoring a dump of a view with a whole-row column (`x.*::tab`); data-modifying `WITH` in the text that `pg_get_functiondef` gives (it is as written). A view whose `*` stands for two columns that nothing but their place tells apart (`t FULL JOIN u USING (x), u v`) refuses changes to the columns of its tables. After changes, some lists of aliases and the numbers in names that repeat (`x_1`) differ from PostgreSQL's; what they mean does not.
+- **Rules** on views: see Rules.
+- **Not yet:** restoring a dump of a view with a whole-row column (`x.*::tab`); data-modifying `WITH` in the text that `pg_get_functiondef` gives (it is as written). A view whose `*` stands for two columns that nothing but their place tells apart (`t FULL JOIN u USING (x), u v`) refuses changes to the columns of its tables. After changes, some lists of aliases and the numbers in names that repeat (`x_1`) differ from PostgreSQL's; what they mean does not.
 
 ## Materialized views
 
@@ -452,7 +453,16 @@ Not yet, or different:
 - **On views with `INSTEAD OF` triggers:** MERGE, some forms of ON CONFLICT, and EXPLAIN.
 - **Trigger functions in C:** only `suppress_redundant_updates_trigger()`.
 - **`pg_trigger`** does not list the internal triggers of foreign keys.
-- **Event triggers** and `CREATE RULE` do not exist.
+- **Event triggers** do not exist.
+
+## Rules
+
+- **Commands:** `CREATE [OR REPLACE] RULE` for INSERT, UPDATE and DELETE on tables and views, `ALSO` and `INSTEAD`, with a condition, with no action, one, or several; `ALTER RULE ... RENAME`, `DROP RULE`, `COMMENT ON RULE`, and `ALTER TABLE ... ENABLE [REPLICA | ALWAYS]` and `DISABLE RULE`. `CREATE OR REPLACE RULE "_RETURN"` gives a view another query.
+- **What they do** is what rewriteHandler.c does: the action runs for the rows that the statement is about, evaluated again for each action; rules fire by name, before UPDATE and DELETE and after INSERT; the actions are rewritten in turn; RETURNING takes the list of the rule. Rules of a table also fire when it is changed through a view, in a `WITH` query and in `COPY (INSERT ...) TO`. An action has the privileges of the relation's owner.
+- **Rows of SELECT actions** go to clients of the simple protocol (psql), as PostgreSQL's do.
+- **Definitions** are kept as text with full names. They follow renames and new columns, they depend on what they use, and `pg_get_ruledef()`, `pg_rules`, psql's `\d` and pg_dump print them as PostgreSQL does.
+- **Different on purpose:** with a conditional `INSTEAD` rule for UPDATE on a table that is changed through a view, PostgreSQL 19 takes the new values for `OLD` where it decides which rows are left to the statement. Here `OLD` is the old row.
+- **Not yet:** `NOTIFY` as an action (there is no LISTEN and NOTIFY), and the rules of `pg_settings`.
 
 ## Inheritance and partitions
 

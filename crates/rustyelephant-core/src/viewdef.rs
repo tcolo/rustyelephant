@@ -12,6 +12,9 @@
 //! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 //! Portions Copyright (c) 1994, Regents of the University of California
 
+pub mod rules;
+pub use rules::ruledef;
+
 use crate::analyze::SessionInfo;
 use crate::ast::{self, Expr, FromItem, JoinKind, SelectItem, SelectStmt};
 use crate::catalog::Catalog;
@@ -59,6 +62,8 @@ pub struct DQuery {
     /// the types of the output columns, which those of a set operation's
     /// first query may not have
     pub types: Vec<u32>,
+    /// it is an INSERT, UPDATE or DELETE
+    pub change: Option<Box<rules::DChange>>,
 }
 
 /// CommonTableExpr
@@ -137,6 +142,8 @@ pub struct Analyzer<'c> {
     local_refs: usize,
     /// the function whose body this is
     args: Option<(crate::functions::FnArgs, Vec<DataType>)>,
+    /// in an INSERT of MERGE
+    in_merge: bool,
 }
 
 fn unsupported(what: &str) -> PgError {
@@ -145,7 +152,7 @@ fn unsupported(what: &str) -> PgError {
 
 impl<'c> Analyzer<'c> {
     pub fn new(cat: &'c Catalog, sess: &'c SessionInfo) -> Self {
-        Analyzer { cat, sess, levels: Vec::new(), ctes: Vec::new(), keep_unknown: false, depth: 0, subs: Vec::new(), scalars: Vec::new(), local_refs: 0, args: None }
+        Analyzer { cat, sess, levels: Vec::new(), ctes: Vec::new(), keep_unknown: false, depth: 0, subs: Vec::new(), scalars: Vec::new(), local_refs: 0, args: None, in_merge: false }
     }
 
     fn transform(&mut self, e: &Expr) -> PgResult<Node> {
@@ -422,7 +429,7 @@ impl<'c> Analyzer<'c> {
         let nested = self.depth > 0;
         self.levels.push(Level { named_windows: s.window.clone(), ..Default::default() });
         self.depth += 1;
-        let r = self.with_clause(s).and_then(|with| Ok((with, self.level_query(s, nested, keep_unknown)?)));
+        let r = self.with_queries(s.with.as_ref()).and_then(|with| Ok((with, self.level_query(s, nested, keep_unknown)?)));
         self.depth -= 1;
         self.levels.pop();
         self.ctes.truncate(outer);
@@ -433,8 +440,8 @@ impl<'c> Analyzer<'c> {
     }
 
     /// transformWithClause()
-    fn with_clause(&mut self, s: &SelectStmt) -> PgResult<Vec<DCte>> {
-        let Some(w) = &s.with else { return Ok(vec![]) };
+    fn with_queries(&mut self, w: Option<&ast::WithClause>) -> PgResult<Vec<DCte>> {
+        let Some(w) = w else { return Ok(vec![]) };
         if w.modifying().is_some() {
             return Err(unsupported("a data-modifying WITH query"));
         }
@@ -575,22 +582,7 @@ impl<'c> Analyzer<'c> {
         // the target list, with * expanded
         for t in s.targets.iter().filter(|_| !values) {
             match t {
-                SelectItem::Star(qual, _) => {
-                    for (i, (rn, cn, ty)) in cols.iter().enumerate() {
-                        if rn.starts_with('\u{1}') {
-                            continue;
-                        }
-                        if let Some(qn) = qual {
-                            if rn.trim_end_matches('\0') != qn {
-                                continue;
-                            }
-                        } else if self.is_using_side(i) || rn.ends_with('\0') && rn.len() > 1 && !rn.starts_with('\0') {
-                            continue;
-                        }
-                        let name = cn.clone();
-                        q.targets.push((Node::Var { index: i, levels_up: 0, ty: ty.clone() }, name));
-                    }
-                }
+                SelectItem::Star(..) => self.star_columns(t, cols, &mut q),
                 SelectItem::Expr { expr, alias } => {
                     let mut n = self.transform(expr)?;
                     // resolveTargetListUnknowns(): unknown literals are text
@@ -667,16 +659,44 @@ impl<'c> Analyzer<'c> {
         Ok(q)
     }
 
+    /// ExpandColumnRefStar()
+    fn star_columns(&self, t: &SelectItem, cols: &[(String, String, DataType)], q: &mut DQuery) {
+        let SelectItem::Star(qual, _) = t else { return };
+        let had = q.targets.len();
+        for (i, (rn, cn, ty)) in cols.iter().enumerate() {
+            if rn.starts_with('\u{1}') {
+                continue;
+            }
+            if let Some(qn) = qual {
+                if rn.trim_end_matches('\0') != qn {
+                    continue;
+                }
+            } else if self.is_using_side(i) || rn.ends_with('\0') && rn.len() > 1 && !rn.starts_with('\0') {
+                continue;
+            }
+            q.targets.push((Node::Var { index: i, levels_up: 0, ty: ty.clone() }, cn.clone()));
+        }
+        // a relation of a query around it
+        let Some(qn) = qual.as_ref().filter(|_| q.targets.len() == had) else { return };
+        for (up, l) in self.levels.iter().rev().enumerate().skip(1) {
+            let of: Vec<_> = l.cols.iter().enumerate().filter(|(_, c)| c.0 == *qn).map(|(i, c)| (Node::Var { index: i, levels_up: up, ty: c.2.clone() }, c.1.clone())).collect();
+            if !of.is_empty() {
+                q.targets.extend(of);
+                return;
+            }
+        }
+    }
+
     /// transformValuesClause()
     fn values_clause(&mut self, s: &SelectStmt, cols: &mut Vec<(String, String, DataType)>, q: &mut DQuery) -> PgResult<()> {
         use crate::pgcat::{TEXTOID, UNKNOWNOID};
         let first: Vec<Expr> = s.targets.iter().filter_map(|t| if let SelectItem::Expr { expr, .. } = t { Some(expr.clone()) } else { None }).collect();
         let mut rows = Vec::new();
         for r in if s.one_row { std::slice::from_ref(&first) } else { &s.values } {
-            rows.push(r.iter().map(|e| self.transform(e)).collect::<PgResult<Vec<Node>>>()?);
+            rows.push(self.without_stars(r)?.iter().map(|e| self.transform(e)).collect::<PgResult<Vec<Node>>>()?);
         }
         const ALIAS: &str = "*VALUES*";
-        for i in 0..first.len() {
+        for i in 0..rows.first().map_or(0, Vec::len) {
             let types: Vec<u32> = rows.iter().filter_map(|r| r.get(i)).map(expr_type).collect();
             let ty = match crate::pgcat::parse_coerce::select_common_type_from_oids(&types) {
                 Ok(UNKNOWNOID) => TEXTOID,
@@ -854,6 +874,10 @@ impl ParseState for Analyzer<'_> {
         }
     }
     fn column_ref(&mut self, parts: &[String]) -> PgResult<Node> {
+        if parts.len() == 2 && parts[0] == crate::analyze::MERGE {
+            let i = self.levels.last().and_then(|l| l.cols.iter().position(|c| c.0 == parts[0])).ok_or_else(|| unsupported("MERGE_ACTION() here"))?;
+            return Ok(Node::Var { index: i, levels_up: 0, ty: DataType::Text });
+        }
         let (qual, name) = match parts {
             [n] => (None, n.as_str()),
             [q, n] => (Some(q.as_str()), n.as_str()),
@@ -1030,9 +1054,17 @@ pub fn body_expression(cat: &Catalog, sess: &SessionInfo, func: &str, args: &[(S
 }
 
 /// A query of BEGIN ATOMIC, deparsed
-pub fn body_query(cat: &Catalog, sess: &SessionInfo, func: &str, args: &[(String, DataType)], q: &SelectStmt) -> Option<String> {
+pub fn body_query(cat: &Catalog, sess: &SessionInfo, func: &str, args: &[(String, DataType)], s: &ast::Statement) -> Option<String> {
     let mut a = body_analyzer(cat, sess, func, args);
-    let mut d = a.query(q, None).ok()?;
+    let mut d = match a.action(s) {
+        Ok(d) => d,
+        Err(e) => {
+            if std::env::var_os("RE_DEBUG_VIEWDEF").is_some() {
+                eprintln!("the body of {func}: {e:?}");
+            }
+            return None;
+        }
+    };
     let subs = std::mem::take(&mut a.subs);
     let names = args.iter().map(|x| x.0.clone()).collect();
     Some(crate::ruleutils::with_param_names(func, names, || crate::ruleutils::deparse_body_query(&mut d, subs)))

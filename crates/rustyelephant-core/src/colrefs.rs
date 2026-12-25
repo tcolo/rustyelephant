@@ -130,6 +130,7 @@ enum Holder {
     Function(u32, usize),
     /// a policy, and is it the WITH CHECK clause?
     Policy(u32, bool),
+    Rule(u32),
 }
 
 /// The queries that read relations whose columns are about to change
@@ -208,6 +209,13 @@ fn text_traced(cat: &Catalog, info: &SessionInfo, h: &Holder, sql: &str, joins: 
                 })
             })
         }
+        Holder::Rule(_) => {
+            let Statement::CreateRule(r) = &stmt else { return Err(broken()) };
+            analyzed(cat, info, joins, |b| {
+                crate::rules::analyze(cat, b, r)?;
+                Ok(vec![])
+            })
+        }
         Holder::Policy(oid, check) => {
             let p = crate::policy::all(cat).find(|p| p.oid == *oid).ok_or_else(broken)?;
             let t = cat.table_by_oid(p.rel).ok_or_else(broken)?;
@@ -219,6 +227,45 @@ fn text_traced(cat: &Catalog, info: &SessionInfo, h: &Holder, sql: &str, joins: 
             })
         }
     }
+}
+
+/// What a rule uses: relations, with their columns by number (0: the
+/// relation alone), for pg_depend
+pub fn rule_relations(cat: &Catalog, info: &SessionInfo, r: &crate::rules::Rule) -> BTreeMap<u32, BTreeSet<usize>> {
+    let mut out: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
+    if let Ok(s) = text_seen(cat, info, &Holder::Rule(r.oid), &r.def.sql) {
+        s.refs.iter().filter_map(|x| s.base(x)).for_each(|(rel, c)| {
+            out.entry(rel).or_default().insert(c + 1);
+        });
+    }
+    let names = r.def.actions.iter().flat_map(|a| crate::parse_cte::statement_references(a).into_iter().chain(crate::rules::target(a).map(String::from)));
+    for n in names {
+        if let Some(oid) = cat.tables.get(&n).map(|t| t.oid).or_else(|| cat.views.get(&n).map(|v| v.oid)) {
+            out.entry(oid).or_insert_with(|| BTreeSet::from([0]));
+        }
+    }
+    out
+}
+
+/// The rules that use a column of a relation, with their relations
+pub fn rules_using<'c>(cat: &'c Catalog, info: &SessionInfo, rel: &str, col: &str) -> Vec<(&'c str, &'c crate::rules::Rule)> {
+    let Some((oid, place)) = cat.tables.get(rel).and_then(|t| Some((t.oid, t.column_index(col)?))) else { return vec![] };
+    // (a column that INSERT or UPDATE has a value for)
+    let sets = |s: &Statement| match s {
+        Statement::Insert(i) if i.table == rel => match &i.source {
+            _ if !i.columns.is_empty() => i.columns.iter().any(|c| c == col),
+            crate::ast::InsertSource::Values(rows) if !rows[0].iter().any(crate::analyze::is_star) => place < rows[0].len(),
+            s => *s != crate::ast::InsertSource::DefaultValues,
+        },
+        Statement::Update(u) if u.table == rel => u.assignments.iter().any(|a| a.0 == col),
+        _ => false,
+    };
+    let uses = |r: &&crate::rules::Rule| {
+        (r.rel == oid || crate::rules::reads(r, rel)) && (r.def.actions.iter().any(sets) || text_seen(cat, info, &Holder::Rule(r.oid), &r.def.sql).is_ok_and(|s| s.refs.iter().any(|x| s.base(x) == Some((oid, place)))))
+    };
+    let mut v: Vec<_> = crate::rules::all(cat).filter(uses).filter_map(|r| Some((crate::rules::relation_name(cat, r.rel)?, r))).collect();
+    v.sort_by_key(|r| r.1.oid);
+    v
 }
 
 /// The columns of a relation by its oid
@@ -279,6 +326,7 @@ pub fn before(cat: &Catalog, info: &SessionInfo, stmt: &Statement) -> Option<Bef
             found.extend(p.clause(check).map(|c| (Holder::Policy(p.oid, check), format!("SELECT {}", c.sql))));
         }
     }
+    found.extend(crate::rules::all(cat).filter(|r| rels.iter().any(|x| x.0 == r.rel || crate::rules::reads(r, &x.1))).map(|r| (Holder::Rule(r.oid), r.def.sql.clone())));
     // (one that cannot be analyzed now is not worse afterwards)
     let queries: Vec<_> = found.into_iter().filter_map(|(h, sql)| text_seen(cat, info, &h, &sql).ok().map(|s| (h, sql, s))).collect();
     if queries.is_empty() {
@@ -348,6 +396,7 @@ pub fn after(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, b:
                 Holder::View(v) => cat.rule(v).is_some(),
                 Holder::Function(oid, _) => cat.functions.contains_key(oid),
                 Holder::Policy(oid, _) => crate::policy::all(cat).any(|p| p.oid == *oid),
+                Holder::Rule(oid) => crate::rules::all(cat).any(|r| r.oid == *oid),
             };
             if !there {
                 continue;
@@ -366,6 +415,11 @@ pub fn after(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, b:
                     views.insert(v.clone(), new);
                 }
                 Holder::Function(oid, i) => functions.entry(*oid).or_default().push((*i, new)),
+                Holder::Rule(oid) => {
+                    if let Some(r) = crate::rules::all(cat).find(|r| r.oid == *oid) {
+                        r.set_sql(storage, txn, new)?;
+                    }
+                }
                 Holder::Policy(oid, check) => policies.entry(*oid).or_default().push((*check, new)),
             }
         }
@@ -475,6 +529,7 @@ impl Change<'_> {
             Holder::View(v) => crate::views::described(&self.cat, v),
             Holder::Function(oid, _) => self.cat.functions.get(oid).map_or(String::new(), |f| format!("function {}", f.signature())),
             Holder::Policy(oid, _) => crate::policy::all(&self.cat).find(|p| p.oid == *oid).map_or(String::new(), |p| p.describe(&self.cat)),
+            Holder::Rule(oid) => crate::rules::all(&self.cat).find(|r| r.oid == *oid).map_or(String::new(), |r| r.describe(&self.cat)),
         }
     }
 
@@ -691,6 +746,7 @@ impl Change<'_> {
         match s {
             Statement::Insert(InsertStmt { table, columns, column_locs, .. }) => columns.iter().zip(column_locs).for_each(|(c, l)| each(table, c, l)),
             Statement::Update(UpdateStmt { table, assignments, target_locs, .. }) => assignments.iter().zip(target_locs).for_each(|(a, l)| each(table, &a.0, l)),
+            Statement::CreateRule(r) => r.actions.iter().for_each(|a| self.targets(a, text, edits)),
             _ => {}
         }
         for d in s.with().into_iter().flat_map(|w| &w.ctes).filter_map(|c| c.dml.as_ref()) {

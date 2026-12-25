@@ -1407,7 +1407,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("relrowsecurity", b(crate::policy::flags(cat, tb.oid).0)),
                     ("relforcerowsecurity", b(crate::policy::flags(cat, tb.oid).1)),
                     ("relkind", t(if tb.partitioned() { "p" } else if tb.matview.is_some() { "m" } else { "r" })),
-                    ("relhasrules", b(tb.matview.is_some())),
+                    ("relhasrules", b(tb.matview.is_some() || !crate::rules::of(cat, tb.oid).is_empty())),
                     ("relnatts", i2(tb.columns.len() as i64)),
                     ("relispopulated", b(tb.matview.as_ref().is_none_or(|m| m.populated))),
                     ("relreplident", t(tb.replident.to_string())),
@@ -2037,6 +2037,11 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     d(g.oid, 2620, 0, c);
                 }
             }
+            for r in crate::rules::all(cat) {
+                if let Some(c) = &r.comment {
+                    d(r.oid, 2618, 0, c);
+                }
+            }
             for p in crate::policy::all(cat) {
                 if let Some(c) = &p.comment {
                     d(p.oid, 3256, 0, c);
@@ -2208,6 +2213,9 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 all.dedup();
                 all.into_iter().for_each(|u| dep_of(2618, rule_oid(v.oid), 0, 1247, u, 0, "n"));
             }
+            for r in crate::rules::all(cat) {
+                crate::pgtype::named_in(&r.def.sql).into_iter().for_each(|u| dep_of(2618, r.oid, 0, 1247, u, 0, "n"));
+            }
             for f in cat.functions.values() {
                 let mut all: Vec<u32> = f.params.iter().map(|p| p.ty.oid).chain([f.ret.oid]).filter(|t| *t >= crate::pgcat::FIRST_NORMAL_OID).collect();
                 match &f.body {
@@ -2347,6 +2355,14 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         dep(1255, f.oid, 1255, g, 0, "n");
                     }
                 }
+            }
+            // rules: with their relation, and what they use
+            for r in crate::rules::all(cat) {
+                dep(2618, r.oid, 1259, r.rel, 0, "a");
+                for (oid, used) in crate::colrefs::rule_relations(cat, sess, r) {
+                    used.into_iter().for_each(|c| dep(2618, r.oid, 1259, oid, c as i64, "n"));
+                }
+                crate::rules::calls(cat, sess, r).into_iter().for_each(|g| dep(2618, r.oid, 1255, g, 0, "n"));
             }
             for v in cat.rules() {
                 for g in crate::functions::view_calls(cat, sess, v) {
@@ -2664,6 +2680,19 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("is_instead", b(true)),
                     ("ev_qual", t("<>")),
                     ("ev_action", t(format!("({{QUERY :commandType 1 :querySource 0 :canSetTag true :sql {}}})", v.query_sql.replace('}', "\\}")))),
+                ]);
+            }
+            for r in crate::rules::all(cat) {
+                let q = |s: &str| format!("({{QUERY :commandType {} :querySource 0 :canSetTag true :sql {}}})", r.def.event.number(), s.replace('}', "\\}"));
+                push(vec![
+                    ("oid", o(r.oid)),
+                    ("rulename", t(&r.def.name)),
+                    ("ev_class", o(r.rel)),
+                    ("ev_type", t(r.def.event.number().to_string())),
+                    ("ev_enabled", t(r.enabled.to_string())),
+                    ("is_instead", b(r.def.instead)),
+                    ("ev_qual", t(r.def.qual.as_ref().map_or("<>".to_string(), |e| q(&e.to_sql())))),
+                    ("ev_action", t(q(&r.def.sql))),
                 ]);
             }
         }
@@ -3852,7 +3881,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                     let body = crate::viewdef::viewdef(cat, sess, v, pretty);
                     t(format!("CREATE RULE \"_RETURN\" AS\n    ON SELECT TO {rel} DO INSTEAD {body}"))
                 }
-                None => Datum::Null,
+                None => crate::rules::all(cat).find(|r| r.oid == oid_arg(0)).and_then(|r| crate::rules::definition(cat, sess, r, pretty)).map_or(Datum::Null, t),
             }
         }
         F::GetConstraintDef => match find_constraint(cat, oid_arg(0)) {
@@ -3878,7 +3907,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                 });
                 match ty {
                     Some(s) => t(s),
-                    None => pg_err!(code::INTERNAL_ERROR, "cache lookup failed for constraint {}", oid_arg(0))?,
+                    None => Datum::Null,
                 }
             }
         },

@@ -1080,6 +1080,7 @@ fn drop_found(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, k
     let mut functions: Vec<Arc<Function>> = Vec::new();
     let mut triggers: Vec<(String, u32)> = Vec::new();
     let mut policies: Vec<(String, u32)> = Vec::new();
+    let mut rules: Vec<(String, u32)> = Vec::new();
     let mut statistics: Vec<(String, u32)> = Vec::new();
     let mut indexes: Vec<(String, String, String)> = Vec::new();
     for f in &found {
@@ -1101,6 +1102,13 @@ fn drop_found(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, k
                     }
                 }
                 Dependent::Function(_) => {}
+                Dependent::Rule(_, _, oid) => {
+                    let what = d.describe(cat);
+                    lines.push((what.clone(), String::new()));
+                    if !rules.iter().any(|x| x.1 == oid) {
+                        rules.push((what, oid));
+                    }
+                }
                 Dependent::Policy(_, _, oid) => {
                     let what = d.describe(cat);
                     lines.push((what.clone(), String::new()));
@@ -1142,7 +1150,7 @@ fn drop_found(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, k
                 .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
         }
     }
-    let extra: Vec<String> = functions.iter().map(|g| format!("function {}", g.signature())).chain(views.iter().map(|v| crate::views::described(cat, v))).chain(triggers.iter().map(|t| t.0.clone())).chain(indexes.iter().map(|i| i.2.clone())).chain(policies.iter().map(|p| p.0.clone())).chain(statistics.iter().map(|p| p.0.clone())).collect();
+    let extra: Vec<String> = functions.iter().map(|g| format!("function {}", g.signature())).chain(views.iter().map(|v| crate::views::described(cat, v))).chain(triggers.iter().map(|t| t.0.clone())).chain(indexes.iter().map(|i| i.2.clone())).chain(policies.iter().map(|p| p.0.clone())).chain(rules.iter().map(|p| p.0.clone())).chain(statistics.iter().map(|p| p.0.clone())).collect();
     if !extra.is_empty() {
         r.notices.push(("NOTICE", crate::engine::cascade_notice(&extra)));
     }
@@ -1153,6 +1161,7 @@ fn drop_found(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, k
     crate::trigger::drop_all(storage, txn, &gone)?;
     let gone: Vec<&crate::policy::Policy> = crate::policy::all(cat).filter(|p| policies.iter().any(|x| x.1 == p.oid)).collect();
     crate::policy::drop_all(storage, txn, &gone)?;
+    crate::rules::all(cat).filter(|r| rules.iter().any(|x| x.1 == r.oid)).try_for_each(|r| r.remove(storage, txn))?;
     for s in cat.statexts.iter().filter(|s| statistics.iter().any(|x| x.1 == s.oid)) {
         crate::statext::delete(storage, txn, s)?;
     }
@@ -1228,6 +1237,7 @@ pub enum Dependent {
     Trigger(String, u32),
     /// its table, name and oid
     Policy(String, String, u32),
+    Rule(String, String, u32),
     /// its description and its oid
     Statistics(String, u32),
 }
@@ -1239,6 +1249,7 @@ impl Dependent {
             Dependent::Function(f) => format!("function {}", f.signature()),
             Dependent::Relation(t) => format!("table {}", names::shown(t)),
             Dependent::Table(t, _) | Dependent::Trigger(t, _) | Dependent::Statistics(t, _) => t.clone(),
+            Dependent::Rule(t, r, _) => format!("rule {r} on {}", crate::views::described(cat, t)),
             Dependent::Policy(t, p, _) => format!("policy {} on table {}", quote_identifier(p), names::shown(t)),
             Dependent::Index(t, i) => format!("index {}", names::shown(&names::beside(t, i))),
         }
@@ -1247,7 +1258,7 @@ impl Dependent {
 
 /// The user's functions that a query, an expression or a statement calls
 /// (what recordDependencyOnExpr() finds)
-fn calls(cat: &Catalog, info: &SessionInfo, bind: impl FnOnce(&mut Binder) -> PgResult<()>) -> BTreeSet<u32> {
+pub(crate) fn calls(cat: &Catalog, info: &SessionInfo, bind: impl FnOnce(&mut Binder) -> PgResult<()>) -> BTreeSet<u32> {
     let mut b = Binder::new(cat, info, &[]);
     // what cannot be analyzed any more depends on nothing
     let _ = bind(&mut b);
@@ -1389,6 +1400,11 @@ pub fn dependents(cat: &Catalog, info: &SessionInfo, oid: u32) -> Vec<Dependent>
     out.extend(cat.rules().filter(|v| view_calls(cat, info, v).contains(&oid)).map(|v| (v.oid, Dependent::View(v.name.clone()))));
     out.extend(cat.functions.values().filter(|f| f.oid != oid && body_calls(cat, info, f).contains(&oid)).map(|f| (f.oid, Dependent::Function(f.clone()))));
     out.extend(cat.triggers.values().flat_map(|l| l.iter()).filter(|t| t.func == oid).map(|t| (t.oid, Dependent::Trigger(crate::trigger::describe(cat, t), t.oid))));
+    for r in crate::rules::all(cat).filter(|r| crate::rules::calls(cat, info, r).contains(&oid)) {
+        if let Some(t) = crate::rules::relation_name(cat, r.rel) {
+            out.push((r.oid, Dependent::Rule(t.to_string(), r.def.name.clone(), r.oid)));
+        }
+    }
     for p in crate::policy::all(cat).filter(|p| crate::policy::calls(cat, info, p).contains(&oid)) {
         if let Some(t) = cat.table_by_oid(p.rel) {
             out.push((p.oid, Dependent::Policy(t.name.clone(), p.name.clone(), p.oid)));
@@ -2010,7 +2026,7 @@ pub fn sqlbody(cat: &Catalog, sess: &SessionInfo, f: &Function) -> Option<String
             let mut s = String::from("BEGIN ATOMIC\n");
             for (stmt, sql) in stmts {
                 let text = match stmt {
-                    Statement::Select(q) => crate::viewdef::body_query(cat, sess, names::bare(&f.name), &args, q),
+                    s @ (Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_)) => crate::viewdef::body_query(cat, sess, names::bare(&f.name), &args, s),
                     _ => None,
                 };
                 match text {
