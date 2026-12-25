@@ -5,6 +5,7 @@
 
 use crate::plan::*;
 use crate::rewrite::row_columns;
+use crate::types::{DataType, Datum};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -40,10 +41,42 @@ fn scan(rel: &mut Arc<Rel>, need: &Need) {
     }
 }
 
+/// remove_unused_subquery_outputs(): the expressions of a subquery's select
+/// list that nobody reads become NULL, so that they are not computed
+fn unused_outputs(p: &mut Plan, mut need: BTreeSet<usize>, types: &[DataType]) {
+    match p {
+        Plan::Trim { input, .. } | Plan::Limit { input, .. } | Plan::With { input, .. } => unused_outputs(input, need, types),
+        Plan::Sort { input, keys, .. } => {
+            need.extend(keys.iter().flat_map(|k| row_columns(&k.expr)));
+            unused_outputs(input, need, types);
+        }
+        Plan::DistinctOn { input, keys, .. } => {
+            need.extend(keys.iter().copied());
+            unused_outputs(input, need, types);
+        }
+        Plan::Project { exprs, .. } => {
+            for (i, (e, ty)) in exprs.iter_mut().zip(types).enumerate() {
+                if !need.contains(&i) && !e.returns_set() && !crate::optimizer::has_volatile(e) {
+                    *e = BExpr::Cast { expr: Box::new(BExpr::Const(Datum::Null)), from: ty.clone(), to: ty.clone(), explicit: false };
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn plan(p: &mut Plan, need: &Need) {
     match p {
         Plan::SeqScan { rel, .. } | Plan::IndexScan { rel, .. } => scan(rel, need),
-        Plan::Project { input, exprs } => plan(input, &read(&*exprs)),
+        Plan::Project { input, exprs } => {
+            // (of a subquery that is a part of this query)
+            if let Some(n) = need {
+                for (_, e) in exprs.iter_mut().enumerate().filter(|(i, e)| !n.contains(i) && !matches!(e, BExpr::Column(_) | BExpr::Const(_)) && !e.returns_set() && !crate::optimizer::has_volatile(e)) {
+                    *e = BExpr::Const(Datum::Null);
+                }
+            }
+            plan(input, &read(&*exprs));
+        }
         Plan::Filter { input, qual } => plan(input, &and(need, [&*qual])),
         Plan::OneTimeFilter { input, .. } | Plan::Limit { input, .. } => plan(input, need),
         Plan::Sort { input, keys, .. } => plan(input, &and(need, keys.iter().map(|k| &k.expr))),
@@ -85,7 +118,13 @@ fn plan(p: &mut Plan, need: &Need) {
                 plan(&mut p.plan, &below);
             }
         }
-        Plan::SubqueryScan { query, .. } => plan(&mut query.plan, &None),
+        Plan::SubqueryScan { query, .. } => {
+            if let Some(n) = need {
+                let types: Vec<DataType> = query.columns.iter().map(|c| c.ty.clone()).collect();
+                unused_outputs(&mut query.plan, n.clone(), &types);
+            }
+            plan(&mut query.plan, &None);
+        }
         // (its queries have been narrowed when they were planned)
         Plan::With { input, .. } => plan(input, need),
         Plan::WindowAgg { input, .. } | Plan::LockRows { input, .. } => plan(input, &None),

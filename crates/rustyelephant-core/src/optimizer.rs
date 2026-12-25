@@ -971,7 +971,12 @@ pub fn expr(e: BExpr, cat: &Catalog, s: &Settings) -> BExpr {
                         SubLinkKind::Any | SubLinkKind::AnyTest | SubLinkKind::AllTest => 0.5,
                         _ => 0.0,
                     };
-                    let q = std::sync::Arc::new(query_for((*plan).clone(), cat, s, limit));
+                    let short = if kind == SubLinkKind::Exists { simplify_exists(&plan.plan, false) } else { None };
+                    let q = match short {
+                        Some(p) => Query { plan: p, columns: vec![] },
+                        None => (*plan).clone(),
+                    };
+                    let q = std::sync::Arc::new(query_for(q, cat, s, limit));
                     SHARED.with(|m| {
                         let done = &mut m.borrow_mut().done;
                         // what is optimized already stays as it is
@@ -1485,6 +1490,29 @@ pub fn scan_qual(e: BExpr, cat: &Catalog, s: &Settings) -> BExpr {
 /// runs once, as a hash table of t.a. Returns the subquery producing the
 /// keys and the outer expressions to look up. An index lookup per outer
 /// row, if the subquery already has one, is kept.
+/// simplify_EXISTS_query(): only the rows of FROM and WHERE matter to
+/// EXISTS, not the select list, GROUP BY, DISTINCT, ORDER BY, and a LIMIT
+/// that lets a row through. `list`: we are below the select list
+fn simplify_exists(p: &Plan, list: bool) -> Option<Plan> {
+    match p {
+        Plan::With { ctes, input } => Some(Plan::With { ctes: ctes.clone(), input: Box::new(simplify_exists(input, list)?) }),
+        Plan::Project { exprs, .. } if exprs.iter().any(BExpr::returns_set) => None,
+        Plan::Project { input, .. } => simplify_exists(input, true),
+        Plan::Trim { input, .. } | Plan::Sort { input, .. } | Plan::Unique { input, .. } | Plan::DistinctOn { input, .. } => simplify_exists(input, list),
+        Plan::Limit { input, limit, offset: None } => match limit.as_ref().map(constant) {
+            None | Some(BExpr::Const(Datum::Null)) => simplify_exists(input, list),
+            Some(BExpr::Const(d)) if d.as_i64().is_some_and(|n| n > 0) => simplify_exists(input, list),
+            _ => None,
+        },
+        _ if !list => None,
+        Plan::Agg { input, group_keys, sets, aggs, .. } if !group_keys.is_empty() && sets.is_empty() && aggs.is_empty() => simplify_exists(input, true),
+        Plan::Agg { .. } | Plan::WindowAgg { .. } | Plan::SetOp { .. } | Plan::LockRows { .. } | Plan::RecursiveUnion { .. } => None,
+        // (HAVING)
+        Plan::Filter { input, .. } if matches!(**input, Plan::Agg { .. }) => None,
+        p => Some(Plan::Project { input: Box::new(p.clone()), exprs: vec![] }),
+    }
+}
+
 fn hashed_exists(q: &Query) -> Option<(Query, Vec<BExpr>)> {
     use crate::analyze::{expr_refs_outer, plan_refs_outer};
     let mut p = &q.plan;

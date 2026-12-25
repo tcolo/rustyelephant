@@ -5062,6 +5062,7 @@ fn figure_colname_internal(e: &Expr) -> (Option<String>, u8) {
             }
             (Some("case".into()), 1)
         }
+        Expr::Exists { negated: true, .. } => (None, 0),
         Expr::Exists { .. } => (Some("exists".into()), 2),
         Expr::ScalarSubquery(q, _) => match q.targets.first() {
             Some(SelectItem::Expr { alias: Some(a), .. }) => (Some(a.clone()), 2),

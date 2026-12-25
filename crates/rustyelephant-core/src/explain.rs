@@ -508,11 +508,15 @@ struct Explainer<'a> {
     incsort: bool,
 }
 
+/// The typmod of the NULL in the place of a column that is not needed
+/// (narrow.rs), which is never in parentheses
+const UNNEEDED: i32 = -2;
+
 /// A column of the node below, as an upper node prints it: an expression
 /// is computed there, and is put in parentheses
 fn below(n: Node) -> Node {
     match n {
-        Node::Var { .. } | Node::Below(_) => n,
+        Node::Var { .. } | Node::Below(_) | Node::Const { typmod: UNNEEDED, .. } => n,
         n => Node::Below(Box::new(n)),
     }
 }
@@ -851,6 +855,8 @@ impl Explainer<'_> {
                     Err(_) => Node::Raw("?".into(), DataType::Bool),
                 }
             }
+            // (narrow.rs: a column that is not needed)
+            BExpr::Cast { expr, from, to, .. } if from == to && matches!(**expr, BExpr::Const(Datum::Null)) => Node::Const { ty: to.oid(), typmod: UNNEEDED, value: Datum::Null },
             // (a constant array of another type)
             BExpr::Cast { expr, to: to @ DataType::Array(_), .. } if matches!(**expr, BExpr::Const(Datum::Array(_))) && matches!(crate::optimizer::constant(e), BExpr::Const(_)) => {
                 let BExpr::Const(value) = crate::optimizer::constant(e) else { unreachable!("just seen") };
@@ -1142,7 +1148,12 @@ impl Explainer<'_> {
                     continue;
                 }
                 let what = match kind {
-                    SubLinkKind::Exists | SubLinkKind::HashExists => "exists",
+                    SubLinkKind::Exists => "exists",
+                    // (make_subplan() has planned it as "exists" before)
+                    SubLinkKind::HashExists => {
+                        *self.counts.entry("exists").or_default() += 1;
+                        "exists_to_any"
+                    }
                     SubLinkKind::Any | SubLinkKind::AnyTest => "any",
                     SubLinkKind::AllTest => "all",
                     SubLinkKind::RowCompare => "rowcompare",
