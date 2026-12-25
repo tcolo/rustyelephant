@@ -3282,6 +3282,8 @@ pub fn to_node(e: &BExpr, ty: &dyn Fn(usize) -> DataType) -> Node {
             Datum::Range(r) => r.oid,
             Datum::Multirange(m) => m.oid,
             Datum::Geo(g) => crate::adt::geo::type_of(g).oid(),
+            Datum::TsVector(_) => 3614,
+            Datum::TsQuery(_) => 3615,
             _ => 25,
         };
         Node::Const { ty: t, typmod: -1, value: d.clone() }

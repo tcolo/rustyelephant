@@ -259,27 +259,32 @@ impl Config {
     }
 
     /// gincostestimate(): of an index with so many keys for a row. `search`:
-    /// how many keys are looked for (None: all). The pages and entries of
+    /// how many keys are looked for (None: all), and how many of them are found
+    /// by their beginning. The pages and entries of
     /// PostgreSQL's index are guessed: one key in four is new
-    pub fn gin(&self, tuples: f64, per_row: f64, search: Option<f64>, quals: usize, share: f64, loops: f64) -> (f64, f64) {
+    pub fn gin(&self, tuples: f64, per_row: f64, search: Option<(f64, f64)>, quals: usize, share: f64, loops: f64) -> (f64, f64) {
         let keys = tuples * per_row;
         let entries = (keys / 4.0).ceil().max(1.0);
         let entry_pages = (entries * 24.0 / 8192.0).ceil().max(1.0);
         let data_pages = (keys * 3.0 / 8192.0).ceil();
-        let search = search.unwrap_or(entries);
+        let (search, partial) = search.unwrap_or((entries, 0.0));
+        // (a key and its beginning count once each)
+        let exact = search - (partial / 100.0);
+        let partial = (partial / entries).min(1.0);
         let page_cpu = 50.0 * self.cpu_operator;
-        let mut fetched = (search * entry_pages.powf(0.15).round_ties_even()).ceil();
+        let mut fetched = (search * entry_pages.powf(0.15).round_ties_even()).ceil() + (entry_pages * partial).ceil();
+        let posting = (data_pages * partial).ceil();
         let mut startup = 0.0;
         if entries > 1.0 {
             startup += (entries.ln() / 2f64.ln()).ceil() * self.cpu_operator * search;
         }
         let mut total = startup;
-        startup += fetched * page_cpu;
+        startup += (fetched + posting) * page_cpu;
         total += fetched * page_cpu;
         let again = |n: f64, pages: f64| if loops > 1.0 { self.pages_fetched(n * loops, pages, pages) / loops } else { n };
         fetched = again(fetched, entry_pages);
-        startup += fetched * self.random_page;
-        let mut data = (data_pages * search / entries).ceil().max((share * tuples / (8192.0 / 3.0)).ceil());
+        startup += (fetched + again(posting, data_pages)) * self.random_page;
+        let mut data = (data_pages * exact / entries).ceil().max((share * tuples / (8192.0 / 3.0)).ceil());
         startup += page_cpu * search;
         total += data * page_cpu;
         data = again(data, data_pages);

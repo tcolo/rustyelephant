@@ -107,6 +107,12 @@ pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) 
         session.warn(warnings);
         return r;
     }
+    if let F::TsVector(op) = f {
+        return crate::adt::tsvector::call(op, &a);
+    }
+    if let F::TsQuery(op) = f {
+        return crate::adt::tsquery::call(op, &a);
+    }
     if let F::Bytea(op) = f {
         return crate::adt::bytea::call(op, &a);
     }

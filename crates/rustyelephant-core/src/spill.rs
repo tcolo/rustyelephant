@@ -434,6 +434,8 @@ pub fn tuple_len(row: &[Datum]) -> usize {
                 let n = match d {
                     Datum::Text(s) => s.len(),
                     Datum::Bytea(b) => b.len(),
+                    Datum::TsVector(v) => v.size() - 4,
+                    Datum::TsQuery(q) => q.size() - 4,
                     Datum::Bit(b) => b.bytes.len() + 4,
                     // (its digits, four in two bytes)
                     Datum::Numeric(n) => 2 + n.text_len().div_ceil(4) * 2,

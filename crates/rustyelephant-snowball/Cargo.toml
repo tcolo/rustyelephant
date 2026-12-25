@@ -1,0 +1,10 @@
+[package]
+name = "rustyelephant-snowball"
+version = "0.1.0"
+# (what the Snowball compiler generates is Rust 2015)
+edition = "2015"
+description = "The Snowball stemmers, generated from the commit that PostgreSQL 19.0 uses"
+license = "BSD-3-Clause"
+
+[lints.rust]
+warnings = "allow"

@@ -5,6 +5,7 @@
 //! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 //! Portions Copyright (c) 1994, Regents of the University of California
 
+use crate::tsearch::objects::Class as TsClass;
 use crate::ast::*;
 use crate::error::{PgError, PgResult, code};
 use crate::storage::LockMode;
@@ -590,6 +591,8 @@ impl<'a> Parser<'a> {
                         CommentOn::Role(self.role_id()?)
                     } else if self.eat_kw("schema") {
                         CommentOn::Schema(self.ident()?)
+                    } else if let Some(class) = self.text_search()? {
+                        CommentOn::TextSearch(class, self.qualified_name()?)
                     } else if let Some(class) = self.op_object() {
                         let (name, method) = self.op_object_name()?;
                         CommentOn::OpObject { class, name, method }
@@ -1247,6 +1250,9 @@ impl<'a> Parser<'a> {
         }
         if let Some(class) = self.op_object() {
             return self.create_op_object(class);
+        }
+        if let Some(class) = self.text_search()? {
+            return Ok(Statement::CreateTsObject { class, name: self.qualified_name()?, defs: self.definition()? });
         }
         if self.is_kw("operator") && !matches!(self.peek_at(1), Token::Word(w) if matches!(w.as_str(), "class" | "family") && self.peek_at(2) != &Token::Dot) {
             self.next();
@@ -2119,6 +2125,9 @@ impl<'a> Parser<'a> {
         self.expect_kw("alter")?;
         if let Some(s) = self.alter_role()? {
             return Ok(s);
+        }
+        if let Some(class) = self.text_search()? {
+            return self.alter_text_search(class);
         }
         if let Some(class) = self.op_object() {
             let (name, method) = self.op_object_name()?;
@@ -3368,6 +3377,80 @@ impl<'a> Parser<'a> {
         Ok((name, self.ident()?))
     }
 
+    /// TEXT SEARCH and the class of object, if that comes next
+    fn text_search(&mut self) -> PgResult<Option<TsClass>> {
+        if !self.is_kw("text") || !self.is_kw_at(1, "search") {
+            return Ok(None);
+        }
+        self.next();
+        self.next();
+        for (word, class) in [("parser", TsClass::Parser), ("dictionary", TsClass::Dictionary), ("template", TsClass::Template), ("configuration", TsClass::Config)] {
+            if self.eat_kw(word) {
+                return Ok(Some(class));
+            }
+        }
+        Err(self.syntax_error())
+    }
+
+    /// any_name_list
+    fn any_name_list(&mut self) -> PgResult<Vec<String>> {
+        let mut names = vec![self.qualified_name()?];
+        while self.eat(&Token::Comma) {
+            names.push(self.qualified_name()?);
+        }
+        Ok(names)
+    }
+
+    /// AlterTSDictionaryStmt, AlterTSConfigurationStmt, and what of
+    /// RenameStmt, AlterObjectSchemaStmt and AlterOwnerStmt is about them
+    fn alter_text_search(&mut self, class: TsClass) -> PgResult<Statement> {
+        let name = self.qualified_name()?;
+        if class == TsClass::Dictionary && self.peek() == &Token::LParen {
+            return Ok(Statement::AlterTsDictionary { name, defs: self.definition()? });
+        }
+        let action = if self.eat_kw("rename") {
+            self.expect_kw("to")?;
+            AlterOpObject::Rename(self.ident()?)
+        } else if self.is_kw("owner") && class.owned() {
+            self.next();
+            self.expect_kw("to")?;
+            AlterOpObject::Owner(self.role_spec()?)
+        } else if self.eat_kw("set") {
+            self.expect_kw("schema")?;
+            AlterOpObject::Schema(self.ident()?)
+        } else if class == TsClass::Config && (self.is_kw("add") || self.is_kw("alter") || self.is_kw("drop")) {
+            let what = if self.eat_kw("add") { 'a' } else if self.eat_kw("alter") { 'u' } else { self.next(); 'd' };
+            self.expect_kw("mapping")?;
+            let if_exists = what == 'd' && self.eat_kw("if");
+            if if_exists {
+                self.expect_kw("exists")?;
+            }
+            let mut tokens = vec![];
+            if what != 'u' || self.is_kw("for") {
+                self.expect_kw("for")?;
+                tokens.push(self.ident()?);
+                while self.eat(&Token::Comma) {
+                    tokens.push(self.ident()?);
+                }
+            }
+            let action = if what == 'd' {
+                TsMapping::Drop { if_exists }
+            } else if what == 'u' && (tokens.is_empty() || self.is_kw("replace")) {
+                self.expect_kw("replace")?;
+                let old = self.qualified_name()?;
+                self.expect_kw("with")?;
+                TsMapping::Replace { old, new: self.qualified_name()? }
+            } else {
+                self.expect_kw("with")?;
+                TsMapping::With { dictionaries: self.any_name_list()?, over: what == 'u' }
+            };
+            return Ok(Statement::AlterTsConfig(Box::new(AlterTsConfigStmt { name, tokens, action })));
+        } else {
+            return Err(self.syntax_error());
+        };
+        Ok(Statement::AlterTsObject { class, name, action })
+    }
+
     /// CreateOpClassStmt and CreateOpFamilyStmt
     fn create_op_object(&mut self, class: bool) -> PgResult<Statement> {
         if !class {
@@ -3943,6 +4026,7 @@ impl<'a> Parser<'a> {
             let collation = if self.eat_kw("collate") { Some(self.any_name()?.join(".")) } else { None };
             // opt_qualified_name: the operator class
             let opclass = if matches!(self.peek(), Token::Comma | Token::RParen) || ["asc", "desc", "nulls", "with"].iter().any(|k| self.is_kw(k)) { None } else { Some(self.qualified_name()?) };
+            let params = if opclass.is_some() && self.peek() == &Token::LParen { self.rel_options()? } else { vec![] };
             let desc = !self.eat_kw("asc") && self.eat_kw("desc");
             let mut nulls_first = None;
             if self.eat_kw("nulls") {
@@ -3970,7 +4054,7 @@ impl<'a> Parser<'a> {
                 false if exclude => return Err(self.syntax_error()),
                 false => None,
             };
-            elems.push(IndexElem { name, expr, collation, opclass, desc, nulls_first, excl, loc });
+            elems.push(IndexElem { name, expr, collation, opclass, params, desc, nulls_first, excl, loc });
             if !self.eat(&Token::Comma) {
                 break;
             }
@@ -4359,6 +4443,18 @@ impl<'a> Parser<'a> {
         self.expect_kw("drop")?;
         if let Some(s) = self.drop_role()? {
             return Ok(s);
+        }
+        if let Some(class) = self.text_search()? {
+            let if_exists = self.eat_kw("if");
+            if if_exists {
+                self.expect_kw("exists")?;
+            }
+            let names = self.any_name_list()?;
+            let cascade = self.eat_kw("cascade");
+            if !cascade {
+                self.eat_kw("restrict");
+            }
+            return Ok(Statement::DropTsObject { class, names, if_exists, cascade });
         }
         if let Some(class) = self.op_object() {
             let if_exists = self.eat_kw("if");

@@ -479,6 +479,15 @@ impl Estimator {
         }
     }
 
+    /// tsmatchsel()
+    fn text_match(&self, args: &[Node]) -> f64 {
+        match self.restriction(args) {
+            Some((_, Node::Const { value: Datum::Null, .. }, _)) => 0.0,
+            Some((v, Node::Const { value: Datum::TsQuery(q), .. }, _)) if crate::pgtype::base_oid(v.ty) == 3614 => crate::arraysel::text_restriction(v.stats, q),
+            _ => 0.001,
+        }
+    }
+
     /// matchingsel(): generic_restriction_selectivity() of the operators of
     /// jsonb
     fn matching(&self, opno: u32, args: &[Node]) -> f64 {
@@ -886,7 +895,8 @@ impl Estimator {
             "nlikejoinsel" | "regexnejoinsel" | "icnlikejoinsel" | "icregexnejoinsel" => 1.0 - DEFAULT_MATCH_SEL,
             "matchingjoinsel" => DEFAULT_MATCHING_SEL,
             "arraycontjoinsel" => crate::arraysel::default(pgcat::oper_row(opno).map_or("", |o| o.name)),
-            "contjoinsel" => 0.001,
+            "tsmatchsel" => self.text_match(args),
+            "contjoinsel" | "tsmatchjoinsel" => 0.001,
             "positionjoinsel" => 0.1,
             "rangesel" | "multirangesel" => self.ranges(opno, args),
             "" => 0.5,

@@ -65,7 +65,22 @@ const RECORDS: &[&str] = &[
     "pg_timezone_names",
     "show_all_file_settings",
     "show_all_settings",
+    "ts_parse_byid",
+    "ts_parse_byname",
+    "ts_stat1",
+    "ts_stat2",
+    "ts_token_type_byid",
+    "ts_token_type_byname",
+    "tsvector_unnest",
 ];
+
+/// ts_debug(), a function in SQL with a source of its own
+const TS_DEBUG: [u32; 2] = [6183, 6184];
+
+/// The same for a function in SQL
+pub fn sql_function(oid: u32) -> Option<u32> {
+    TS_DEBUG.contains(&oid).then_some(oid)
+}
 
 /// Is it one of those? Its pg_proc oid
 pub fn record_function(src: &str) -> Option<u32> {
@@ -84,7 +99,7 @@ pub fn columns(oid: u32) -> Option<&'static [(&'static str, DataType)]> {
         let mut m = HashMap::new();
         for l in include_str!("pgcat/rows/pg_proc.tsv").lines() {
             let f: Vec<&'static str> = l.split('\t').collect();
-            let Some(oid) = f[0].parse().ok().filter(|o| RECORDS.binary_search(&proc_src(*o)).is_ok()) else { continue };
+            let Some(oid) = f[0].parse().ok().filter(|o| TS_DEBUG.contains(o) || RECORDS.binary_search(&proc_src(*o)).is_ok()) else { continue };
             // (these arrays have nothing that is quoted)
             let lists: Vec<&'static str> = f.iter().filter(|x| x.starts_with('{')).copied().collect();
             let list = |s: &'static str| s.trim_matches(['{', '}']).split(',').collect::<Vec<_>>();
@@ -173,6 +188,8 @@ pub fn rows(oid: u32, args: &[Datum], ctx: &ExecCtx) -> PgResult<Vec<Row>> {
                 .collect()
         }
         "pg_stats_ext_mcvlist_items" => crate::statext::mcv_items(&args[0])?,
+        "ts_parse_byid" | "ts_parse_byname" | "ts_stat1" | "ts_stat2" | "ts_token_type_byid" | "ts_token_type_byname" | "tsvector_unnest" => crate::tsearch::rows(p.src, args, ctx)?,
+        _ if TS_DEBUG.contains(&oid) => crate::tsearch::rows("ts_debug", args, ctx)?,
         "show_all_settings" => crate::guc::settings(&ctx.catalog.sec, sess),
         "pg_get_wait_events" => fixed(include_str!("pgcat/rows/pg_wait_events.tsv")),
         "pg_available_extensions" => vec![vec![t("plpgsql"), t("1.0"), t("PL/pgSQL procedural language")]],

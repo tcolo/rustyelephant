@@ -43,7 +43,7 @@ pub struct JNode {
 }
 
 impl JNode {
-    fn raw<'a>(&self, src: &'a str) -> &'a str {
+    pub(crate) fn raw<'a>(&self, src: &'a str) -> &'a str {
         &src[self.start..self.end]
     }
     /// The value as ->> gives it: strings de-escaped, null as NULL

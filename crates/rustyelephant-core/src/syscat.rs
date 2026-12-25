@@ -634,6 +634,10 @@ fn base_types() -> &'static [TypeRow] {
             r(D::Json, -1, false, 'U', false, 'i'),
             r(D::Jsonb, -1, false, 'U', false, 'i'),
             r(D::JsonPath, -1, false, 'U', false, 'i'),
+            r(D::TsVector, -1, false, 'U', false, 'i'),
+            r(D::TsQuery, -1, false, 'U', false, 'i'),
+            r(D::Reg(RegKind::Config), 4, true, 'N', false, 'i'),
+            r(D::Reg(RegKind::Dictionary), 4, true, 'N', false, 'i'),
             r(D::Bit(0), -1, false, 'V', false, 'i'),
             r(D::Varbit(None), -1, false, 'V', true, 'i'),
             r(D::Bytea, -1, false, 'U', false, 'i'),
@@ -880,7 +884,7 @@ fn persistence(key: &str) -> Datum {
 }
 
 /// The oid of the schema something is in
-fn ns_oid(cat: &Catalog, key: &str) -> u32 {
+pub fn ns_oid(cat: &Catalog, key: &str) -> u32 {
     match names::schema_of(key) {
         "pg_catalog" => NS_PG_CATALOG,
         "information_schema" => NS_INFORMATION_SCHEMA,
@@ -909,6 +913,8 @@ fn reg_name_in_path(cat: &Catalog, kind: RegKind, oid: u32) -> Option<String> {
         RegKind::Role => cat.sec.role(oid).map(|r| quote_ident(&r.name)),
         RegKind::Oper => crate::operatorcmds::reg_name(oid),
         RegKind::Operator => crate::operatorcmds::format(oid),
+        RegKind::Config => crate::tsearch::objects::shown(cat, crate::tsearch::objects::Class::Config, oid),
+        RegKind::Dictionary => crate::tsearch::objects::shown(cat, crate::tsearch::objects::Class::Dictionary, oid),
         RegKind::Proc => crate::functions::regproc_name(cat, oid),
         RegKind::Procedure => crate::functions::regprocedure_name(cat, oid),
     }
@@ -1020,6 +1026,8 @@ pub fn reg_in_path(cat: &Catalog, kind: RegKind, s: &str) -> PgResult<u32> {
         RegKind::Procedure => crate::functions::regproc_in(cat, st, true),
         RegKind::Oper => crate::operatorcmds::reg_in(cat, st, false),
         RegKind::Operator => crate::operatorcmds::reg_in(cat, st, true),
+        RegKind::Config => crate::tsearch::objects::reg_in(cat, crate::tsearch::objects::Class::Config, st),
+        RegKind::Dictionary => crate::tsearch::objects::reg_in(cat, crate::tsearch::objects::Class::Dictionary, st),
     }
 }
 
@@ -1961,6 +1969,9 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             for x in &cat.opclasses.classes {
                 x.comment.iter().for_each(|c| d(x.oid, 2616, 0, c));
             }
+            for x in cat.tsearch.iter() {
+                x.comment.iter().for_each(|c| d(x.oid, x.class().oid(), 0, c));
+            }
             for x in &cat.opclasses.families {
                 x.comment.iter().for_each(|c| d(x.oid, 2753, 0, c));
             }
@@ -2086,6 +2097,14 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             let first = crate::pgcat::FIRST_NORMAL_OID;
             for f in &cat.opclasses.families {
                 dep_of(2753, f.oid, 0, 2615, ns_oid(cat, &f.key), 0, "n");
+            }
+            // makeParserDependencies() and its relatives
+            for x in cat.tsearch.iter().filter(|x| x.oid >= first) {
+                let me = x.class().oid();
+                dep_of(me, x.oid, 0, 2615, ns_oid(cat, &x.key), 0, "n");
+                for (class, on) in x.needs().into_iter().filter(|n| n.1 >= first) {
+                    dep_of(me, x.oid, 0, class.oid(), on, 0, "n");
+                }
             }
             for c in &cat.opclasses.classes {
                 dep_of(2616, c.oid, 0, 2615, ns_oid(cat, &c.key), 0, "n");
@@ -2473,6 +2492,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 ]);
             }
         }
+        (PC, "pg_ts_parser" | "pg_ts_template" | "pg_ts_dict" | "pg_ts_config" | "pg_ts_config_map") => crate::tsearch::objects::rows(cat, def.name, &mut push),
         (PC, "pg_opfamily") => {
             for f in &cat.opclasses.families {
                 push(vec![("oid", o(f.oid)), ("opfmethod", o(f.method)), ("opfname", t(names::bare(&f.key))), ("opfnamespace", o(ns_oid(cat, &f.key))), ("opfowner", o(ROLE_OID))]);
@@ -3478,6 +3498,8 @@ pub enum CatFunc {
     OperatorIsVisible,
     /// of a class, or a family
     OpObjectIsVisible { class: bool },
+    /// the functions of text search that need a configuration
+    TextSearch(crate::tsearch::Func),
     DescribeObject,
     MyTempSchema,
     IsOtherTempSchema,
@@ -3637,6 +3659,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
         F::MyTempSchema => o(cat.schemas.get(&sess.temp.schema).map_or(0, |s| s.oid)),
         F::IsOtherTempSchema => b(cat.schemas.iter().any(|(n, s)| s.oid == oid_arg(0) && names::is_temp(n) && *n != sess.temp.schema)),
         F::DescribeObject => crate::objectaddress::describe(cat, sess, oid_arg(0), oid_arg(1), args[2].as_i64().unwrap_or(0) as i32).map_or(Datum::Null, t),
+        F::TextSearch(f) => crate::tsearch::call(f, &args, ctx)?,
         F::OpObjectIsVisible { class } => {
             names::enter(cat, sess);
             crate::opclasscmds::visible(cat, class, oid_arg(0)).map_or(Datum::Null, b)
@@ -4163,6 +4186,9 @@ pub enum Srf {
     /// a function that says something about the server (sysfuncs.rs), by its
     /// pg_proc oid
     System(u32),
+    /// a function that returns one value, in FROM, by its pg_proc oid: the
+    /// only argument is the call
+    Scalar(u32),
 }
 
 impl Srf {
@@ -4171,6 +4197,7 @@ impl Srf {
         match self {
             Srf::Json(j) => j.name(),
             Srf::System(o) => crate::sysfuncs::proc(o).name.into(),
+            Srf::Scalar(o) => crate::pgcat::proc_row(o).map_or(String::new(), |p| p.name.into()),
             Srf::GenerateSeries | Srf::GenerateSeriesTs => "generate_series".into(),
             // the variants are named after their functions
             other => {
@@ -4367,6 +4394,9 @@ pub fn srf_rows(f: Srf, args: &[Datum], ty: &DataType, ctx: &ExecCtx) -> PgResul
     if let Srf::Json(j) = f {
         return crate::adt::json::srf_rows(j, args, ctx);
     }
+    if let Srf::Scalar(_) = f {
+        return Ok(args.to_vec());
+    }
     if let Srf::System(o) = f {
         let rows = crate::sysfuncs::rows(o, args, ctx)?;
         let record = crate::sysfuncs::columns(o).is_some();
@@ -4380,7 +4410,7 @@ pub fn srf_rows(f: Srf, args: &[Datum], ty: &DataType, ctx: &ExecCtx) -> PgResul
     }
     let mut out = Vec::new();
     match f {
-        Srf::PgGetSequenceData | Srf::Json(_) | Srf::User | Srf::System(_) => unreachable!("evaluated by the executor"),
+        Srf::PgGetSequenceData | Srf::Json(_) | Srf::User | Srf::System(_) | Srf::Scalar(_) => unreachable!("evaluated by the executor"),
         Srf::InputErrorInfo => {
             let e = input_error(ctx.catalog, ctx.session, args)?.err();
             let text = |s: Option<String>| s.map_or(Datum::Null, Datum::Text);

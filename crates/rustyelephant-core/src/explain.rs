@@ -2082,9 +2082,14 @@ impl Explainer<'_> {
 
     fn function_call(&mut self, ex: &mut Ex, func: crate::syscat::Srf, args: &[BExpr], cols: &[Node], env: &Env) {
         let args: Vec<Node> = args.iter().map(|a| self.expr(a, cols, env)).collect();
-        ex.call = vec![Node::call(func.name(), args.clone())];
+        // (the argument of one that returns no set is the call)
+        let call = match (func, args) {
+            (crate::syscat::Srf::Scalar(_), mut a) if a.len() == 1 => a.remove(0),
+            (_, args) => Node::call(func.name(), args),
+        };
+        ex.call = vec![call.clone()];
         if self.verbose {
-            ex.props.push(("Function Call", Prop::Scan(vec![Node::call(func.name(), args)])));
+            ex.props.push(("Function Call", Prop::Scan(vec![call])));
         }
         self.take_subs(ex);
     }

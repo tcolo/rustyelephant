@@ -4,6 +4,8 @@
 //! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 //! Portions Copyright (c) 1994, Regents of the University of California
 
+use crate::tsearch::objects::Class as TsClass;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     Select(Box<SelectStmt>),
@@ -91,6 +93,12 @@ pub enum Statement {
     DropSequence { names: Vec<String>, if_exists: bool, cascade: bool },
     CreateAggregate(Box<CreateAggregateStmt>),
     CreateOperator { name: String, defs: Vec<DefElem> },
+    /// CREATE TEXT SEARCH PARSER, DICTIONARY, TEMPLATE, CONFIGURATION
+    CreateTsObject { class: TsClass, name: String, defs: Vec<DefElem> },
+    AlterTsDictionary { name: String, defs: Vec<DefElem> },
+    AlterTsConfig(Box<AlterTsConfigStmt>),
+    AlterTsObject { class: TsClass, name: String, action: AlterOpObject },
+    DropTsObject { class: TsClass, names: Vec<String>, if_exists: bool, cascade: bool },
     CreateOpFamily { name: String, method: String },
     CreateOpClass(Box<CreateOpClassStmt>),
     AlterOpFamily { name: String, method: String, drop: bool, items: Vec<OpItem> },
@@ -844,6 +852,8 @@ pub struct IndexElem {
     pub expr: Option<Expr>,
     pub collation: Option<String>,
     pub opclass: Option<String>,
+    /// of the operator class
+    pub params: Vec<crate::reloptions::RelOption>,
     pub desc: bool,
     /// NULLS FIRST or LAST, if given
     pub nulls_first: Option<bool>,
@@ -1011,6 +1021,7 @@ pub enum CommentOn {
     /// OPERATOR CLASS, or FAMILY, name USING method
     OpObject { class: bool, name: String, method: String },
     Statistics(String),
+    TextSearch(TsClass, String),
     /// TRIGGER name ON table
     Trigger(String, String),
     /// POLICY name ON table
@@ -1497,6 +1508,22 @@ pub enum AlterOpObject {
     Rename(String),
     Owner(RoleSpec),
     Schema(String),
+}
+
+/// ALTER TEXT SEARCH CONFIGURATION ... MAPPING
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterTsConfigStmt {
+    pub name: String,
+    pub tokens: Vec<String>,
+    pub action: TsMapping,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TsMapping {
+    /// ADD, or ALTER, which replaces the list that there is
+    With { dictionaries: Vec<String>, over: bool },
+    Replace { old: String, new: String },
+    Drop { if_exists: bool },
 }
 
 /// CREATE STATISTICS

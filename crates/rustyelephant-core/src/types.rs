@@ -62,6 +62,8 @@ pub enum DataType {
     Json,
     Jsonb,
     JsonPath,
+    TsVector,
+    TsQuery,
     /// record: an anonymous row (ROW(...))
     Record,
     /// bit(n); 0: no length modifier
@@ -95,6 +97,9 @@ pub enum RegKind {
     Role,
     Oper,
     Operator,
+    /// regconfig, regdictionary
+    Config,
+    Dictionary,
 }
 
 /// What a reg* value prints as
@@ -119,10 +124,12 @@ impl RegKind {
             RegKind::Role => 6,
             RegKind::Oper => 7,
             RegKind::Operator => 8,
+            RegKind::Config => 9,
+            RegKind::Dictionary => 10,
         }
     }
     pub fn of_code(c: u8) -> Option<RegKind> {
-        [RegKind::Class, RegKind::Type, RegKind::Proc, RegKind::Procedure, RegKind::Namespace, RegKind::Role, RegKind::Oper, RegKind::Operator].into_iter().find(|k| k.code() == c)
+        [RegKind::Class, RegKind::Type, RegKind::Proc, RegKind::Procedure, RegKind::Namespace, RegKind::Role, RegKind::Oper, RegKind::Operator, RegKind::Config, RegKind::Dictionary].into_iter().find(|k| k.code() == c)
     }
 }
 
@@ -137,6 +144,8 @@ impl RegKind {
             RegKind::Role => "regrole",
             RegKind::Oper => "regoper",
             RegKind::Operator => "regoperator",
+            RegKind::Config => "regconfig",
+            RegKind::Dictionary => "regdictionary",
         }
     }
 }
@@ -197,6 +206,8 @@ impl DataType {
                 RegKind::Role => 4096,
                 RegKind::Oper => 2203,
                 RegKind::Operator => 2204,
+                RegKind::Config => 3734,
+                RegKind::Dictionary => 3769,
             },
             DataType::Name => 19,
             DataType::QChar => 18,
@@ -209,6 +220,8 @@ impl DataType {
             DataType::Json => 114,
             DataType::Jsonb => 3802,
             DataType::JsonPath => 4072,
+            DataType::TsVector => 3614,
+            DataType::TsQuery => 3615,
             DataType::Record => 2249,
             DataType::Bit(_) => 1560,
             DataType::Varbit(_) => 1562,
@@ -249,6 +262,8 @@ impl DataType {
             4096 => DataType::Reg(RegKind::Role),
             2203 => DataType::Reg(RegKind::Oper),
             2204 => DataType::Reg(RegKind::Operator),
+            3734 => DataType::Reg(RegKind::Config),
+            3769 => DataType::Reg(RegKind::Dictionary),
             19 => DataType::Name,
             18 => DataType::QChar,
             194 => DataType::NodeTree,
@@ -259,6 +274,8 @@ impl DataType {
             114 => DataType::Json,
             3802 => DataType::Jsonb,
             4072 => DataType::JsonPath,
+            3614 => DataType::TsVector,
+            3615 => DataType::TsQuery,
             2249 => DataType::Record,
             1560 => DataType::Bit(0),
             1562 => DataType::Varbit(None),
@@ -315,6 +332,8 @@ impl DataType {
                 RegKind::Role => 4097,
                 RegKind::Oper => 2208,
                 RegKind::Operator => 2209,
+                RegKind::Config => 3735,
+                RegKind::Dictionary => 3770,
             },
             DataType::Name => 1003,
             DataType::QChar => 1002,
@@ -323,6 +342,8 @@ impl DataType {
             DataType::Json => 199,
             DataType::Jsonb => 3807,
             DataType::JsonPath => 4073,
+            DataType::TsVector => 3643,
+            DataType::TsQuery => 3645,
             DataType::Record => 2287,
             DataType::Bit(_) => 1561,
             DataType::Varbit(_) => 1563,
@@ -394,6 +415,8 @@ impl DataType {
             DataType::Json => "json".into(),
             DataType::Jsonb => "jsonb".into(),
             DataType::JsonPath => "jsonpath".into(),
+            DataType::TsVector => "tsvector".into(),
+            DataType::TsQuery => "tsquery".into(),
             DataType::Record => "record".into(),
             DataType::Bit(0) => "bit".into(),
             DataType::Bit(n) => format!("bit({n})"),
@@ -452,6 +475,8 @@ impl DataType {
             DataType::Json => "json",
             DataType::Jsonb => "jsonb",
             DataType::JsonPath => "jsonpath",
+            DataType::TsVector => "tsvector",
+            DataType::TsQuery => "tsquery",
             DataType::Record => "record",
             DataType::Bit(_) => "bit",
             DataType::Varbit(_) => "varbit",
@@ -509,6 +534,8 @@ impl DataType {
             "regrole" => DataType::Reg(RegKind::Role),
             "regoper" => DataType::Reg(RegKind::Oper),
             "regoperator" => DataType::Reg(RegKind::Operator),
+            "regconfig" => DataType::Reg(RegKind::Config),
+            "regdictionary" => DataType::Reg(RegKind::Dictionary),
             "name" => DataType::Name,
             "\"char\"" => DataType::QChar,
             "pg_node_tree" => DataType::NodeTree,
@@ -521,6 +548,8 @@ impl DataType {
             "json" => DataType::Json,
             "jsonb" => DataType::Jsonb,
             "jsonpath" => DataType::JsonPath,
+            "tsvector" => DataType::TsVector,
+            "tsquery" => DataType::TsQuery,
             "bool" | "boolean" => DataType::Bool,
             "int2" | "smallint" => DataType::Int2,
             "int" | "int4" | "integer" => DataType::Int4,
@@ -665,6 +694,8 @@ fn array_typname(e: &DataType) -> &'static str {
         DataType::Reg(RegKind::Role) => "_regrole",
         DataType::Reg(RegKind::Oper) => "_regoper",
         DataType::Reg(RegKind::Operator) => "_regoperator",
+        DataType::Reg(RegKind::Config) => "_regconfig",
+        DataType::Reg(RegKind::Dictionary) => "_regdictionary",
         DataType::Name => "_name",
         DataType::QChar => "_char",
         DataType::AclItem => "_aclitem",
@@ -672,6 +703,8 @@ fn array_typname(e: &DataType) -> &'static str {
         DataType::Json => "_json",
         DataType::Jsonb => "_jsonb",
         DataType::JsonPath => "_jsonpath",
+        DataType::TsVector => "_tsvector",
+        DataType::TsQuery => "_tsquery",
         DataType::Bit(_) => "_bit",
         DataType::Varbit(_) => "_varbit",
         DataType::Bytea => "_bytea",
@@ -725,6 +758,8 @@ pub enum Datum {
     /// jsonb (json is Text)
     Jsonb(std::sync::Arc<crate::adt::json::Jb>),
     JsonPath(std::sync::Arc<crate::adt::jsonpath::JsonPath>),
+    TsVector(std::sync::Arc<crate::adt::tsvector::TsVector>),
+    TsQuery(std::sync::Arc<crate::adt::tsquery::TsQuery>),
     /// a value of an enum: its pg_enum oid, and where it is in the order
     Enum(u32, f64),
     Range(std::sync::Arc<crate::adt::rangetypes::RangeVal>),
@@ -861,6 +896,9 @@ impl Datum {
             Datum::Geo(g) => crate::adt::geo::output(g),
             Datum::Jsonb(j) => j.to_text(),
             Datum::JsonPath(p) => p.to_string(),
+            Datum::TsVector(v) => crate::adt::tsvector::tsvector_out(v),
+            // (a query that was checked can be written)
+            Datum::TsQuery(q) => crate::adt::tsquery::text(&q.items).unwrap_or_default(),
             Datum::Range(r) => crate::adt::rangetypes::range_out(r),
             Datum::Multirange(m) => crate::adt::rangetypes::multirange_out(m),
             Datum::Enum(o, _) => crate::pgtype::enum_label(*o).map_or_else(|| o.to_string(), |l| l.1),
@@ -1222,6 +1260,13 @@ pub fn datum_from_text(s: &str, ty: &DataType) -> PgResult<Datum> {
         DataType::Json => crate::adt::json::json_in(s)?,
         DataType::Jsonb => crate::adt::json::datum(crate::adt::json::jsonb_in(s)?),
         DataType::JsonPath => crate::adt::jsonpath::jsonpath_in(s)?,
+        DataType::TsVector => crate::adt::tsvector::datum(crate::adt::tsvector::tsvector_in(s)?),
+        DataType::TsQuery => {
+            let mut notices = vec![];
+            let q = crate::adt::tsquery::tsquery_in(s, &mut notices)?;
+            notices.into_iter().for_each(crate::tsearch::notice);
+            q
+        }
         DataType::Array(e) => array_in(s, e, &mut |v| datum_from_text(v, e))?,
         DataType::Varchar(n) => Datum::Text(check_length(s, *n, false)?),
         DataType::Char(n) => Datum::Text(check_length(s, Some(*n).filter(|n| *n > 0), true)?),
@@ -1585,6 +1630,8 @@ pub fn compare_datums(a: &Datum, b: &Datum) -> Ordering {
         }
         // record_cmp(): field by field, NULLs equal and last
         (Datum::Jsonb(x), Datum::Jsonb(y)) => crate::adt::json::cmp(x, y),
+        (Datum::TsVector(x), Datum::TsVector(y)) => crate::adt::tsvector::cmp(x, y),
+        (Datum::TsQuery(x), Datum::TsQuery(y)) => crate::adt::tsquery::cmp(x, y),
         (Datum::Enum(_, x), Datum::Enum(_, y)) => x.total_cmp(y),
         (Datum::Range(x), Datum::Range(y)) => crate::adt::rangetypes::range_cmp(x, y),
         // (only for the pages of indexes)

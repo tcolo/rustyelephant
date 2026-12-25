@@ -210,7 +210,7 @@ pub fn load(all: &mut Classes, oid: u32, kind: &str, text: &str) -> bool {
 // ----------------------------------------------------------------------
 
 /// OpclassnameGetOpcid(), OpfamilynameGetOpfid() and LookupExplicitNamespace()
-fn find<'a, T>(list: impl Iterator<Item = &'a T>, key: impl Fn(&'a T) -> &'a str, name: &str) -> PgResult<Option<&'a T>> {
+pub fn find<'a, T>(list: impl Iterator<Item = &'a T>, key: impl Fn(&'a T) -> &'a str, name: &str) -> PgResult<Option<&'a T>> {
     let path = names::path();
     let all: Vec<(&'a T, &'a str)> = list.map(|x| (x, key(x))).filter(|x| names::bare(x.1) == names::bare(name)).collect();
     let within = |s: &str| all.iter().find(|x| names::schema_of(x.1) == s).map(|x| x.0);
@@ -946,9 +946,9 @@ pub fn builtin_operators(methods: &[u32]) -> Vec<(u32, u32, bool)> {
 /// The classes whose indexes there are, but for btree
 pub fn usable(c: &Class) -> PgResult<()> {
     let known = match c.method {
-        GIST => matches!(names::bare(&c.key), "range_ops" | "multirange_ops" | "point_ops" | "box_ops" | "poly_ops" | "circle_ops") && c.oid < FIRST_NORMAL_OID,
+        GIST => matches!(names::bare(&c.key), "range_ops" | "multirange_ops" | "point_ops" | "box_ops" | "poly_ops" | "circle_ops" | "tsvector_ops" | "tsquery_ops") && c.oid < FIRST_NORMAL_OID,
         SPGIST => matches!(names::bare(&c.key), "range_ops" | "quad_point_ops" | "kd_point_ops" | "box_ops" | "poly_ops") && c.oid < FIRST_NORMAL_OID,
-        GIN => matches!(names::bare(&c.key), "array_ops" | "jsonb_ops" | "jsonb_path_ops") && c.oid < FIRST_NORMAL_OID,
+        GIN => matches!(names::bare(&c.key), "array_ops" | "jsonb_ops" | "jsonb_path_ops" | "tsvector_ops") && c.oid < FIRST_NORMAL_OID,
         HASH => {
             let d = default_class(HASH, c.input)?;
             c.oid < FIRST_NORMAL_OID || d.is_some_and(|d| same_operator(operator(c, 1), operator(&d, 1)))

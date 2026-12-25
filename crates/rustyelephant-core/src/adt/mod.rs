@@ -22,3 +22,6 @@ pub mod rangetypes;
 pub mod regexp;
 pub mod rowtypes;
 pub mod varlena;
+pub mod tsquery;
+pub mod tsrank;
+pub mod tsvector;

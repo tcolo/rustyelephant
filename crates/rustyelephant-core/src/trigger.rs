@@ -26,6 +26,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 const SUPPRESS_REDUNDANT_UPDATES: u32 = 1291;
+/// tsvector_update_trigger(), tsvector_update_trigger_column()
+const UPDATE_VECTOR: u32 = 3752;
+const UPDATE_VECTOR_BY_COLUMN: u32 = 3753;
 
 /// A row of pg_trigger
 #[derive(Debug, Clone)]
@@ -440,7 +443,7 @@ pub fn create(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, s
             match crate::pgcat::procs_named(name).into_iter().find(|p| p.args.is_empty()) {
                 None => return pg_err!("42883", "function {}() does not exist", crate::names::dotted(&s.func)),
                 Some(p) if p.ret != crate::pgcat::TRIGGEROID => return Err(invalid(&format!("function {} must return type trigger", s.func))),
-                Some(p) if p.oid == SUPPRESS_REDUNDANT_UPDATES => p.oid,
+                Some(p) if matches!(p.oid, SUPPRESS_REDUNDANT_UPDATES | UPDATE_VECTOR | UPDATE_VECTOR_BY_COLUMN) => p.oid,
                 Some(_) => return Err(not_yet(&format!("trigger function {name} is not implemented yet"))),
             }
         }
@@ -825,6 +828,24 @@ impl<'a> Firing<'a> {
                 return pg_err!("39P01", "suppress_redundant_updates_trigger: must be called {wrong}");
             }
             return Ok(new.filter(|n| Some(*n) != old).cloned());
+        }
+        if matches!(t.func, UPDATE_VECTOR | UPDATE_VECTOR_BY_COLUMN) {
+            let wrong = if !t.def.row {
+                "row"
+            } else if t.def.timing != TriggerTiming::Before {
+                "BEFORE event"
+            } else if !matches!(op, Op::Insert | Op::Update) {
+                "INSERT or UPDATE"
+            } else {
+                ""
+            };
+            let Some(new) = new.filter(|_| wrong.is_empty()) else {
+                return pg_err!(code::INTERNAL_ERROR, "tsvector_update_trigger: must be fired {}{wrong}", if wrong == "BEFORE event" { "" } else { "for " });
+            };
+            let updated = |c: &str| self.updated.iter().any(|u| u == c);
+            let changed: Option<&dyn Fn(&str) -> bool> = if op == Op::Update { Some(&updated) } else { None };
+            crate::names::enter(self.cat, self.info);
+            return crate::tsearch::update_trigger(self.cat, &self.desc, &t.def.args, t.func == UPDATE_VECTOR_BY_COLUMN, new.clone(), changed).map(Some);
         }
         let Some(func) = self.cat.functions.get(&t.func) else { return pg_err!("42883", "function with OID {} does not exist", t.func) };
         crate::interrupt::check_for_interrupts()?;
