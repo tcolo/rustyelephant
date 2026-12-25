@@ -2067,6 +2067,11 @@ fn rows_by_index_ranges(storage: &Storage, txn: &Txn, t: &Table, index: &str, ra
 }
 
 impl Session {
+    /// ProcNumber: pg_temp_N is its schema
+    pub fn number(&self) -> i32 {
+        self.info.temp.schema.strip_prefix("pg_temp_").and_then(|n| n.parse().ok()).unwrap_or(-1)
+    }
+
     fn open_cursors(&self) -> std::sync::MutexGuard<'_, Cursors> {
         self.cursors.lock().unwrap_or_else(|e| e.into_inner())
     }

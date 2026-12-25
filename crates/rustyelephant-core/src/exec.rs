@@ -1590,13 +1590,11 @@ fn append_pathkeys<'a>(mut target: Vec<PathKey<'a>>, source: impl IntoIterator<I
     target
 }
 
-/// The sort an ordered or DISTINCT aggregate wants of its input
+/// The sort an ordered or DISTINCT aggregate wants of its input: its ORDER
+/// BY, then with DISTINCT the other arguments (transformDistinctClause())
 fn agg_pathkeys(a: &AggSpec) -> Vec<PathKey<'_>> {
-    if a.distinct {
-        append_pathkeys(vec![], a.args.iter().map(|e| PathKey { expr: e, desc: false, nulls_first: false }))
-    } else {
-        append_pathkeys(vec![], a.order.iter().map(|k| PathKey { expr: &k.expr, desc: k.desc, nulls_first: k.nulls_first }))
-    }
+    let order = append_pathkeys(vec![], a.order.iter().map(|k| PathKey { expr: &k.expr, desc: k.desc, nulls_first: k.nulls_first }));
+    if a.distinct { append_pathkeys(order, a.args.iter().map(|e| PathKey { expr: e, desc: false, nulls_first: false })) } else { order }
 }
 
 #[derive(PartialEq)]
@@ -1763,8 +1761,7 @@ fn exec_agg(p: &Plan, input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &
             if inputs.is_empty() {
                 continue;
             }
-            let dirs: Vec<(bool, bool)> =
-                if a.distinct && a.order.is_empty() { vec![(false, false); a.args.len()] } else { a.order.iter().map(|k| (k.desc, k.nulls_first)).collect() };
+            let dirs: Vec<(bool, bool)> = agg_pathkeys(a).iter().map(|k| (k.desc, k.nulls_first)).collect();
             inputs.sort_by(|x, y| {
                 for (n, (desc, nf)) in dirs.iter().enumerate() {
                     let c = sort_cmp(&x.0[n], &y.0[n], *desc, *nf);
@@ -1831,14 +1828,8 @@ fn exec_agg(p: &Plan, input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &
         }
         let sort_vals = if presorted[i] || (!a.distinct && a.order.is_empty()) {
             vec![]
-        } else if a.distinct && a.order.is_empty() {
-            args.clone()
         } else {
-            let mut v = Vec::with_capacity(a.order.len());
-            for k in &a.order {
-                v.push(eval(&k.expr, r, ctx, outer)?);
-            }
-            v
+            agg_pathkeys(a).iter().map(|k| eval(k.expr, r, ctx, outer)).collect::<PgResult<_>>()?
         };
         Ok(Some((sort_vals, args)))
     };
@@ -2356,9 +2347,9 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
             }
             let mut a = match old {
                 Datum::Array(a) => a,
-                _ => std::sync::Arc::new(crate::types::ArrayVal { lower: i as i32, items: vec![], elem_oid: *elem_oid, vector: false }),
+                _ => std::sync::Arc::new(crate::types::ArrayVal { lower: i as i32, items: vec![], elem_oid: *elem_oid, vector: false, dims: None }),
             };
-            crate::plpgsql::exec::set_element(&mut a, i as i32, v)?;
+            crate::adt::arrays::set_element(&mut a, &[i as i32], v)?;
             Ok(Datum::Array(a))
         }
         // ExecEvalRowNullInt()
@@ -2394,6 +2385,16 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
                 vals.push(eval(a, row, ctx, outer)?);
             }
             crate::syscat::call(*func, vals, ty, ctx)
+        }
+        // the arguments behind the first value are not looked at
+        BExpr::Func { func: ScalarFunc::Coalesce, args, .. } => {
+            for a in args {
+                let v = eval(a, row, ctx, outer)?;
+                if !v.is_null() {
+                    return Ok(v);
+                }
+            }
+            Ok(Datum::Null)
         }
         BExpr::Func { func, args, ty } => {
             let mut vals = Vec::with_capacity(args.len());
@@ -2438,6 +2439,15 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
                 SubLinkKind::HashExists => unreachable!("handled above"),
                 SubLinkKind::Array => {
                     let elem = plan.columns[0].ty.clone();
+                    if let DataType::Array(e) = &elem {
+                        // initArrayResultAny(), of arrays
+                        let mut all = vec![];
+                        for r in rows.iter() {
+                            crate::adt::arrays::check_accumulated(&all, &r[0])?;
+                            all.push(r[0].clone());
+                        }
+                        return crate::adt::arrays::accumulated(&all, e.oid());
+                    }
                     Ok(crate::types::ArrayVal::new(rows.iter().map(|r| r[0].clone()).collect(), &elem))
                 }
                 SubLinkKind::Scalar | SubLinkKind::MinMax => {

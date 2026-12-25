@@ -217,7 +217,7 @@ fn encode(out: &mut Vec<u8>, d: &Datum, descs: &mut Vec<RowDesc>) {
             out.push(T_ARRAY);
             codec::put_u32(out, a.lower as u32);
             codec::put_u32(out, a.elem_oid);
-            out.push(a.vector as u8);
+            codec::put_dims(out, a);
             codec::put_u32(out, a.items.len() as u32);
             a.items.iter().for_each(|v| encode(out, v, descs));
         }
@@ -263,8 +263,9 @@ fn decode(r: &mut Reader, descs: &[RowDesc]) -> Option<Datum> {
         }
         T_ARRAY => {
             r.u8()?;
-            let (lower, elem_oid, vector) = (r.u32()? as i32, r.u32()?, r.u8()? != 0);
-            Datum::Array(Arc::new(ArrayVal { lower, elem_oid, vector, items: list(r)? }))
+            let (lower, elem_oid) = (r.u32()? as i32, r.u32()?);
+            let (vector, dims) = codec::get_dims(r)?;
+            Datum::Array(Arc::new(ArrayVal { lower, elem_oid, vector, items: list(r)?, dims }))
         }
         T_RANGE => {
             r.u8()?;
@@ -918,7 +919,7 @@ mod tests {
     fn values_come_back() {
         let desc: RowDesc = Arc::new(vec![("f1".into(), crate::types::DataType::Int4)]);
         let record = RecordVal::datum(vec![Datum::Reg(1259, RegName::Shown("pg_class".into()))], desc);
-        let array = Datum::Array(Arc::new(ArrayVal { lower: 1, elem_oid: 2249, vector: false, items: vec![record.clone(), Datum::Null] }));
+        let array = Datum::Array(Arc::new(ArrayVal { lower: 1, elem_oid: 2249, vector: false, items: vec![record.clone(), Datum::Null], dims: Some([(2, 5), (1, -1)].into()) }));
         let bound = |v: Datum| Bound { val: Some(v), inc: true };
         let ends = || (bound(Datum::Reg(7, RegName::Shown("a".into()))), Bound { val: None, inc: false });
         let range = crate::adt::rangetypes::range(20000, Some(ends()));

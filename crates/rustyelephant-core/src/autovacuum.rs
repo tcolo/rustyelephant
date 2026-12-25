@@ -183,6 +183,7 @@ fn worker(db: &Arc<Database>) {
     if todo.is_empty() {
         return;
     }
+    let _ = activity.number.set(s.number());
     let _backend = Backend::register(&s.interrupt, activity);
     todo.sort_by(|a, b| b.0.total_cmp(&a.0));
     for (_, oid) in todo {

@@ -168,7 +168,8 @@ pub enum Diag {
 /// fields in it
 #[derive(Debug, Clone)]
 pub enum Step {
-    Index(PExpr),
+    /// all in a row
+    Index(Vec<crate::ast::Sub<PExpr>>),
     Field(String),
 }
 
@@ -1514,7 +1515,20 @@ impl<'a> Gram<'a> {
         let mut path = vec![];
         loop {
             if self.eat("[") {
-                path.push(Step::Index(self.read_expr(&["]"], "]")?.0));
+                // [e], [l:u], [l:], [:u] or [:]
+                let mut sub = crate::ast::Sub { slice: self.eat(":"), lower: None, upper: None };
+                if !sub.slice {
+                    let (e, end) = self.read_expr(&["]", ":"], "]")?;
+                    sub.slice = end.sym(":");
+                    if sub.slice { sub.lower = Some(e) } else { sub.upper = Some(e) }
+                }
+                if sub.slice && !self.eat("]") {
+                    sub.upper = Some(self.read_expr(&["]"], "]")?.0);
+                }
+                match path.last_mut() {
+                    Some(Step::Index(s)) => s.push(sub),
+                    _ => path.push(Step::Index(vec![sub])),
+                }
             } else if self.eat(".") {
                 path.push(Step::Field(self.any_identifier()?));
             } else if self.eat(":=") || self.eat("=") {

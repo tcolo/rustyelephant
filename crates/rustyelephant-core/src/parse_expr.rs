@@ -365,7 +365,7 @@ impl Transformer<'_> {
                 let v = crate::adt::varbit::bit_in(s, -1)?;
                 Ok(Node::Const { ty: 1560, typmod: -1, value: crate::adt::varbit::datum(v) })
             }
-            Expr::Subscript { expr, index } => self.transform_subscript(expr, index),
+            Expr::Subscript { expr, subs } => self.transform_subscripts(expr, subs),
             Expr::Field { expr, name, loc } => {
                 if name == "*" {
                     return Err(crate::analyze::errpos(PgError::new(code::FEATURE_NOT_SUPPORTED, "row expansion via \"*\" is not supported here"), loc.get()));
@@ -425,8 +425,13 @@ impl Transformer<'_> {
                 }
                 let col = q.columns[0].ty.clone();
                 let (kind, ty) = if matches!(e, Expr::ArraySubquery(..)) {
-                    let elem = if col == DataType::Unknown { DataType::Text } else { col };
-                    (crate::plan::SubLinkKind::Array, DataType::Array(Box::new(elem)))
+                    // (arrays make one with one more dimension)
+                    let ty = match col {
+                        DataType::Array(_) => col,
+                        DataType::Unknown => DataType::Array(Box::new(DataType::Text)),
+                        _ => DataType::Array(Box::new(col)),
+                    };
+                    (crate::plan::SubLinkKind::Array, ty)
                 } else {
                     (crate::plan::SubLinkKind::Scalar, col)
                 };
@@ -672,8 +677,9 @@ impl Transformer<'_> {
         self.transform_expr(&call).ok()
     }
 
-    /// transformContainerSubscripts(): an array subscript, coerced to int4
-    fn transform_subscript(&mut self, expr: &Expr, index: &Expr) -> PgResult<Node> {
+    /// transformContainerSubscripts(): the subscripts of an array are
+    /// coerced to int4
+    fn transform_subscripts(&mut self, expr: &Expr, subs: &[crate::ast::Sub<Expr>]) -> PgResult<Node> {
         let c = self.transform_expr(expr)?;
         let ct = crate::pgtype::base_oid(expr_type(&c));
         // arrays, the int2vector/oidvector types, and name (a fixed-length
@@ -681,19 +687,27 @@ impl Transformer<'_> {
         let elem_ty = if ct == 19 { Some(DataType::QChar) } else { DataType::from_oid(ct).and_then(|t| if let DataType::Geo(g) = t { crate::adt::geo::element_type(g) } else { t.elem_type() }) };
         // jsonb_subscript_transform(): int4 or text subscripts
         if ct == 3802 {
-            let i = self.transform_expr(index)?;
-            let it = expr_type(&i);
-            let int = matches!(it, 21 | 23);
-            let (want, ctx) = if int { (INT4OID, CoercionContext::Assignment) } else { (pgcat::TEXTOID, CoercionContext::Implicit) };
-            let i = if it == want { Some(i) } else { self.coerce_to_target_type(i, it, want, -1, ctx, CoercionForm::ImplicitCast)? };
-            let Some(i) = i else {
-                return Err(crate::analyze::errpos(
-                    PgError::new(code::DATATYPE_MISMATCH, format!("subscript type {} is not supported", pgcat::format_type_be(it)))
-                        .with_hint("jsonb subscript must be coercible to either integer or text."),
-                    index.location(),
-                ));
-            };
-            return Ok(Node::SubscriptingRef { container: Box::new(c), index: Box::new(i), ty: DataType::Jsonb });
+            let mut out = vec![];
+            for sub in subs {
+                if let Some(e) = sub.upper.as_ref().or(sub.lower.as_ref()).filter(|_| sub.slice) {
+                    return Err(crate::analyze::errpos(PgError::new(code::DATATYPE_MISMATCH, "jsonb subscript does not support slices"), e.location()));
+                }
+                let Some(index) = &sub.upper else { return pg_err!(code::DATATYPE_MISMATCH, "jsonb subscript does not support slices") };
+                let i = self.transform_expr(index)?;
+                let it = expr_type(&i);
+                let int = matches!(it, 21 | 23);
+                let (want, ctx) = if int { (INT4OID, CoercionContext::Assignment) } else { (pgcat::TEXTOID, CoercionContext::Implicit) };
+                let i = if it == want { Some(i) } else { self.coerce_to_target_type(i, it, want, -1, ctx, CoercionForm::ImplicitCast)? };
+                let Some(i) = i else {
+                    return Err(crate::analyze::errpos(
+                        PgError::new(code::DATATYPE_MISMATCH, format!("subscript type {} is not supported", pgcat::format_type_be(it)))
+                            .with_hint("jsonb subscript must be coercible to either integer or text."),
+                        index.location(),
+                    ));
+                };
+                out.push(crate::ast::Sub { slice: false, lower: None, upper: Some(i) });
+            }
+            return Ok(Node::SubscriptingRef { container: Box::new(c), subs: out, ty: DataType::Jsonb });
         }
         let Some(elem_ty) = elem_ty else {
             return Err(crate::analyze::errpos(
@@ -701,12 +715,36 @@ impl Transformer<'_> {
                 expr.location(),
             ));
         };
-        let i = self.transform_expr(index)?;
-        let it = expr_type(&i);
-        let Some(i) = self.coerce_to_target_type(i, it, INT4OID, -1, CoercionContext::Assignment, CoercionForm::ImplicitCast)? else {
-            return Err(crate::analyze::errpos(PgError::new(code::DATATYPE_MISMATCH, "array subscript must have type integer"), index.location()));
+        // array_subscript_transform(): with a slice among them, [n] is [1:n]
+        let slice = subs.iter().any(|s| s.slice);
+        let mut int = |e: &Expr| -> PgResult<Node> {
+            let i = self.transform_expr(e)?;
+            let it = expr_type(&i);
+            self.coerce_to_target_type(i, it, INT4OID, -1, CoercionContext::Assignment, CoercionForm::ImplicitCast)
+                .map_err(|x| if crate::analyze::is_input_error(&x) { crate::analyze::errpos(x, e.location()) } else { x })?
+                .ok_or_else(|| crate::analyze::errpos(PgError::new(code::DATATYPE_MISMATCH, "array subscript must have type integer"), e.location()))
         };
-        Ok(Node::SubscriptingRef { container: Box::new(c), index: Box::new(i), ty: elem_ty })
+        let mut out = vec![];
+        for s in subs {
+            let lower = match &s.lower {
+                Some(e) => Some(int(e)?),
+                None if slice && !s.slice => Some(Node::Const { ty: INT4OID, typmod: -1, value: Datum::Int4(1) }),
+                None => None,
+            };
+            out.push(crate::ast::Sub { slice, lower, upper: s.upper.as_ref().map(&mut int).transpose()? });
+        }
+        if subs.len() > crate::adt::arrays::MAXDIM {
+            return pg_err!(code::PROGRAM_LIMIT_EXCEEDED, "number of array dimensions ({}) exceeds the maximum allowed ({})", subs.len(), crate::adt::arrays::MAXDIM);
+        }
+        // (that of a vector is an array)
+        let ty = if !slice {
+            elem_ty
+        } else if matches!(ct, 22 | pgcat::OIDVECTOROID) {
+            DataType::Array(Box::new(elem_ty))
+        } else {
+            DataType::from_oid(ct).unwrap_or(DataType::Text)
+        };
+        Ok(Node::SubscriptingRef { container: Box::new(c), subs: out, ty })
     }
 
     /// transformSubLink() for ANY, ALL and a row compared with a subquery:

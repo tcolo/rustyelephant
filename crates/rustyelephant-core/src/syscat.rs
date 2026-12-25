@@ -533,10 +533,10 @@ fn yn(v: bool) -> Datum {
     t(if v { "YES" } else { "NO" })
 }
 fn int2vec(v: Vec<i64>) -> Datum {
-    Datum::Array(Arc::new(ArrayVal { lower: 0, items: v.into_iter().map(i2).collect(), elem_oid: 21, vector: true }))
+    Datum::Array(Arc::new(ArrayVal { lower: 0, items: v.into_iter().map(i2).collect(), elem_oid: 21, vector: true, dims: None }))
 }
 fn oidvec(v: Vec<u32>) -> Datum {
-    Datum::Array(Arc::new(ArrayVal { lower: 0, items: v.into_iter().map(o).collect(), elem_oid: 26, vector: true }))
+    Datum::Array(Arc::new(ArrayVal { lower: 0, items: v.into_iter().map(o).collect(), elem_oid: 26, vector: true, dims: None }))
 }
 fn reloptions(options: &[crate::reloptions::RelOption]) -> Datum {
     let v = crate::reloptions::shown(options, false);
@@ -666,11 +666,16 @@ pub fn typmod_of(ty: &DataType) -> i32 {
         DataType::Varchar(Some(n)) | DataType::Char(n) => *n as i32 + 4,
         DataType::Numeric(Some((p, s))) => (((*p as i32) << 16) | (*s & 0xffff)) + 4,
         DataType::Time(Some(p)) | DataType::TimeTz(Some(p)) | DataType::Timestamp(Some(p)) | DataType::TimestampTz(Some(p)) => *p as i32,
+        // the modifier of an array is that of its elements
+        DataType::Array(e) => typmod_of(e),
         _ => -1,
     }
 }
 
 pub fn apply_typmod(ty: DataType, typmod: i32) -> DataType {
+    if let DataType::Array(e) = ty {
+        return DataType::Array(Box::new(apply_typmod(*e, typmod)));
+    }
     if typmod < 0 {
         return match ty {
             DataType::Char(_) => DataType::Char(0),
@@ -716,7 +721,7 @@ pub fn format_type(oid: u32, typmod: Option<i32>) -> String {
         (DataType::Char(_), Some(m)) if m < 0 => "bpchar".to_string(),
         // a bit with typmod -1 is not BIT (which means bit(1)): quoted
         (DataType::Bit(_), Some(m)) if m < 0 => "\"bit\"".to_string(),
-        (_, Some(m)) if suffix.is_empty() => apply_typmod(inner.clone(), m).name(),
+        (_, Some(m)) => apply_typmod(inner.clone(), m).name(),
         (DataType::Varchar(_), _) => "character varying".to_string(),
         (DataType::Numeric(_), _) => "numeric".to_string(),
         (DataType::Time(_), _) => "time without time zone".to_string(),
@@ -3102,7 +3107,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("tgdeferrable", b(g.def.deferrable)),
                     ("tginitdeferred", b(g.def.deferred)),
                     ("tgnargs", i2(g.def.args.len() as i64)),
-                    ("tgattr", Datum::Array(std::sync::Arc::new(ArrayVal { lower: 0, items: attrs, elem_oid: 21, vector: true }))),
+                    ("tgattr", Datum::Array(std::sync::Arc::new(ArrayVal { lower: 0, items: attrs, elem_oid: 21, vector: true, dims: None }))),
                     ("tgargs", Datum::Bytea(args.into())),
                     ("tgqual", g.def.when.as_ref().map_or(Datum::Null, |w| t(format!("{{{}}}", w.to_sql())))),
                     ("tgoldtable", g.old_table().map_or(Datum::Null, |n| t(n))),
@@ -3388,7 +3393,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
     let cat = ctx.catalog;
     let sess = ctx.session;
     // strict functions
-    let strict = !matches!(f, F::QuoteNullable | F::FormatType | F::ArrayCat | F::ArrayAppend | F::ArrayPrepend | F::ArrayToString | F::PgBackendPid | F::SetConfig | F::ArrayRemove | F::EnumRange(_) | F::ResetStatistics("shared"));
+    let strict = !matches!(f, F::QuoteNullable | F::FormatType | F::ArrayCat | F::ArrayAppend | F::ArrayPrepend | F::ArrayToString | F::PgBackendPid | F::SetConfig | F::ArrayRemove | F::ArrayPosition | F::EnumRange(_) | F::ResetStatistics("shared"));
     if strict && args.iter().any(|a| a.is_null()) {
         return Ok(Datum::Null);
     }
@@ -3685,53 +3690,27 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
         F::ArrayUpper | F::ArrayLower | F::ArrayLength => {
             let a = arr(&args[0]).unwrap();
             let dim = args[1].as_i64().unwrap_or(0);
-            if dim != 1 || a.items.is_empty() {
-                return Ok(Datum::Null);
-            }
+            let dims = a.dimensions();
+            let Some(d) = usize::try_from(dim - 1).ok().and_then(|k| dims.get(k)) else { return Ok(Datum::Null) };
             i4(match f {
-                F::ArrayUpper => a.upper() as i64,
-                F::ArrayLower => a.lower as i64,
-                _ => a.items.len() as i64,
+                F::ArrayUpper => d.1 as i64 + d.0 as i64 - 1,
+                F::ArrayLower => d.1 as i64,
+                _ => d.0 as i64,
             })
         }
         F::Cardinality => i4(arr(&args[0]).unwrap().items.len() as i64),
-        F::ArrayCat | F::ArrayAppend | F::ArrayPrepend => {
-            let elem = ty.elem_type().unwrap_or(DataType::Text);
-            let mut items = Vec::new();
-            let mut lower = 1;
-            let add = |d: &Datum, items: &mut Vec<Datum>, as_elem: bool| match d {
-                Datum::Array(a) if !as_elem => items.extend(a.items.iter().cloned()),
-                Datum::Null if !as_elem => {}
-                other => items.push(other.clone()),
-            };
-            match f {
-                F::ArrayCat => {
-                    if args[0].is_null() && args[1].is_null() {
-                        return Ok(Datum::Null);
-                    }
-                    if let Some(a) = arr(&args[0]) {
-                        lower = a.lower;
-                    }
-                    add(&args[0], &mut items, false);
-                    add(&args[1], &mut items, false);
-                }
-                F::ArrayAppend => {
-                    if let Some(a) = arr(&args[0]) {
-                        lower = a.lower;
-                    }
-                    add(&args[0], &mut items, false);
-                    add(&args[1], &mut items, true);
-                }
-                _ => {
-                    add(&args[0], &mut items, true);
-                    add(&args[1], &mut items, false);
-                }
-            }
-            Datum::Array(Arc::new(ArrayVal { lower, items, elem_oid: elem.oid(), vector: false }))
+        F::ArrayCat => return crate::adt::arrays::cat(&args[0], &args[1]),
+        F::ArrayAppend | F::ArrayPrepend => {
+            let elem = ty.elem_type().unwrap_or(DataType::Text).oid();
+            let front = f == F::ArrayPrepend;
+            return crate::adt::arrays::add(&args[front as usize], &args[!front as usize], elem, front);
         }
         F::ArrayPosition => {
-            let a = arr(&args[0]).unwrap();
-            match a.items.iter().position(|d| !d.is_null() && crate::types::compare_datums(d, &args[1]) == std::cmp::Ordering::Equal) {
+            let Some(a) = arr(&args[0]) else { return Ok(Datum::Null) };
+            if a.ndim() > 1 {
+                return pg_err!(code::FEATURE_NOT_SUPPORTED, "searching for elements in multidimensional arrays is not supported");
+            }
+            match a.items.iter().position(|d| d.is_null() == args[1].is_null() && (d.is_null() || crate::types::compare_datums(d, &args[1]) == std::cmp::Ordering::Equal)) {
                 Some(i) => i4(i as i64 + a.lower as i64),
                 None => Datum::Null,
             }
@@ -3739,6 +3718,9 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
         F::ArrayRemove => {
             // array_remove(): not strict; NULL elements match a NULL
             let Some(a) = arr(&args[0]) else { return Ok(Datum::Null) };
+            if a.ndim() > 1 {
+                return pg_err!(code::FEATURE_NOT_SUPPORTED, "removing elements from multidimensional arrays is not supported");
+            }
             let items: Vec<Datum> = a
                 .items
                 .iter()
@@ -3749,11 +3731,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                 })
                 .cloned()
                 .collect();
-            let elem = match ty {
-                DataType::Array(e) => (**e).clone(),
-                other => other.clone(),
-            };
-            ArrayVal::new(items, &elem)
+            crate::adt::misc::with_items(a, items, a.lower)
         }
         F::RowSecurityActive => {
             let table = match &args[0] {
@@ -4265,8 +4243,9 @@ pub fn srf_rows(f: Srf, args: &[Datum], ty: &DataType, ctx: &ExecCtx) -> PgResul
         Srf::GenerateSubscripts => {
             let a = arr(&args[0]).unwrap();
             let rev = args.get(2).and_then(|d| d.as_bool()).unwrap_or(false);
-            if args[1].as_i64() == Some(1) {
-                let mut v: Vec<Datum> = (a.lower..=a.upper()).map(|i| i4(i as i64)).collect();
+            let dims = a.dimensions();
+            if let Some(d) = args[1].as_i64().and_then(|k| usize::try_from(k - 1).ok()).and_then(|k| dims.get(k)) {
+                let mut v: Vec<Datum> = (d.1 as i64..d.1 as i64 + d.0 as i64).map(i4).collect();
                 if rev {
                     v.reverse();
                 }

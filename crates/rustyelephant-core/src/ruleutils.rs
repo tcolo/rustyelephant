@@ -493,7 +493,7 @@ impl Ctx {
             Node::DomainValue(_) => self.buf.push_str("VALUE"),
             Node::FieldSelect { arg, name, .. } => {
                 // needs parentheses unless it is another field or subscript
-                let parens = !matches!(**arg, Node::FieldSelect { .. });
+                let parens = !matches!(**arg, Node::FieldSelect { .. } | Node::SubscriptingRef { .. });
                 if parens {
                     self.buf.push('(');
                 }
@@ -518,11 +518,9 @@ impl Ctx {
                     self.buf.push_str(&format!("::{}", crate::pgcat::format_type_be(*ty)));
                 }
             }
-            Node::SubscriptingRef { container, index, .. } => {
+            Node::SubscriptingRef { container, subs, .. } => {
                 // the container is parenthesized unless it is a Var
-                // (the subscripts of one array are in one node there)
-                let inner = matches!(&**container, Node::SubscriptingRef { ty, .. } if !matches!(ty, crate::types::DataType::Geo(_)));
-                let parens = !inner && !matches!(**container, Node::Var { .. });
+                let parens = !matches!(**container, Node::Var { .. });
                 if parens {
                     self.buf.push('(');
                 }
@@ -531,9 +529,19 @@ impl Ctx {
                     self.buf.push(')');
                 }
                 // printSubscripts()
-                self.buf.push('[');
-                self.rule_expr(index, showimplicit);
-                self.buf.push(']');
+                for s in subs {
+                    self.buf.push('[');
+                    if let Some(e) = &s.lower {
+                        self.rule_expr(e, false);
+                    }
+                    if s.slice {
+                        self.buf.push(':');
+                    }
+                    if let Some(e) = &s.upper {
+                        self.rule_expr(e, false);
+                    }
+                    self.buf.push(']');
+                }
             }
             Node::FuncExpr { .. } => self.func_expr(node, showimplicit),
             Node::OpExpr { opno, args, .. } => {

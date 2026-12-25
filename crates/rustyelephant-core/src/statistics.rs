@@ -254,7 +254,7 @@ fn var_size(d: &Datum) -> usize {
             if a.items.is_empty() {
                 return 16;
             }
-            let mut n = 24;
+            let mut n = align(16 + 8 * a.ndim(), 'd');
             if a.items.iter().any(Datum::is_null) {
                 n = align(n + a.items.len().div_ceil(8), 'd');
             }

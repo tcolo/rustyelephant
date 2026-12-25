@@ -97,6 +97,8 @@ pub enum ScalarFunc {
     JsonPath(crate::adt::jsonpath_exec::PathOp),
     Misc(crate::adt::misc::MiscOp),
     Range(crate::adt::rangetypes::RangeOp),
+    /// parts of arrays, and the operators between arrays (adt::arrays)
+    Array(crate::adt::arrays::ArrayOp),
     /// geo_ops.c functions (adt::geo)
     Geo(crate::adt::geo::GeoOp),
     /// a transition or final function of an aggregate, called by itself

@@ -1559,6 +1559,26 @@ pub fn operator_sql(op: &str) -> String {
     }
 }
 
+/// A_Indices: [upper], or a slice [lower:upper] of which both may be missing
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sub<T> {
+    pub slice: bool,
+    pub lower: Option<T>,
+    pub upper: Option<T>,
+}
+
+impl<T> Sub<T> {
+    pub fn each(&self) -> impl Iterator<Item = &T> {
+        self.lower.iter().chain(self.upper.iter())
+    }
+    pub fn each_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.lower.iter_mut().chain(self.upper.iter_mut())
+    }
+    pub fn map<U>(self, f: &mut dyn FnMut(T) -> U) -> Sub<U> {
+        Sub { slice: self.slice, lower: self.lower.map(&mut *f), upper: self.upper.map(&mut *f) }
+    }
+}
+
 impl Expr {
     /// SQL text that parses back to the same expression (used to store
     /// definitions rewritten by ALTER TABLE). Fully parenthesized.
@@ -1711,7 +1731,11 @@ impl Expr {
                 s
             }
             Expr::Array(items, _) => format!("ARRAY[{}]", list(items)),
-            Expr::Subscript { expr, index } => format!("({})[{}]", expr.to_sql(), index.to_sql()),
+            Expr::Subscript { expr, subs } => {
+                let part = |e: &Option<Expr>| e.as_ref().map(|e| e.to_sql()).unwrap_or_default();
+                let subs: String = subs.iter().map(|s| if s.slice { format!("[{}:{}]", part(&s.lower), part(&s.upper)) } else { format!("[{}]", part(&s.upper)) }).collect();
+                format!("({}){subs}", expr.to_sql())
+            }
             Expr::Assembled { .. } => "NULL".into(),
             Expr::Field { expr, name, .. } => format!("({}).{}", expr.to_sql(), if name == "*" { "*".into() } else { quote_id(name) }),
             Expr::AnyAll { op, left, right, all, .. } => format!("({} {} {} ({}))", left.to_sql(), operator_sql(op), if *all { "ALL" } else { "ANY" }, right.to_sql()),
@@ -1812,7 +1836,9 @@ pub enum Expr {
     /// ARRAY(SELECT ...)
     ArraySubquery(Box<SelectStmt>, Loc),
     /// expr[index]
-    Subscript { expr: Box<Expr>, index: Box<Expr> },
+    /// all the subscripts in a row; behind the name of a column that is
+    /// assigned to, `expr` is only there for its place
+    Subscript { expr: Box<Expr>, subs: Vec<Sub<Expr>> },
     /// a value for a column (of the type and name) that is put together
     /// from the parts an INSERT gives: transformAssignmentIndirection()
     Assembled { ty: TypeName, column: String, parts: Vec<(Vec<Expr>, Expr)> },
@@ -1896,9 +1922,9 @@ impl Expr {
                 p.iter_mut().for_each(&mut *f);
                 f(v);
             }),
-            Expr::Subscript { expr, index } => {
+            Expr::Subscript { expr, subs } => {
                 f(expr);
-                f(index);
+                subs.iter_mut().flat_map(|s| s.each_mut()).for_each(f);
             }
         }
     }
