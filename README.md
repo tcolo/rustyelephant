@@ -32,7 +32,9 @@ psql -h 127.0.0.1 -p 5432 -U postgres
 Options: `-D DATADIR` (default `./data`), `--in-memory`, `--checkpoint-timeout SECS`
 (default 60), `--max-pages N` (the in-memory page budget), `-U NAME` (the name of
 the first superuser, `postgres` unless given) and `-d NAME` (the name of the
-database). Until there is a `pg_hba.conf` in the data directory, clients are
+database). `-c NAME=VALUE` sets a parameter for the whole server, such as
+`-c autovacuum_naptime=10s` or `-c work_mem=64MB`; there is no `postgresql.conf`.
+Until there is a `pg_hba.conf` in the data directory, clients are
 trusted to be the role they say they are (see [Logging in](#logging-in)).
 Ctrl-C writes a checkpoint before exiting. A `kill -9` is safe too: the
 WAL is replayed on startup.
@@ -82,6 +84,7 @@ Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
 | `rustyelephant-core::indexing`, `predtest` | expression and partial indexes: `commands/indexcmds.c` ComputeIndexAttrs and CheckPredicate, `catalog/index.c` FormIndexDatum; `optimizer/util/predtest.c` |
 | `rustyelephant-core::pgcat` | built-in catalog contents generated from PostgreSQL 19.0's `src/include/catalog/*.dat` (`tools/gen_catalog.py`), and ports of the code that consults them: `pgcat::parse_coerce` ← `parser/parse_coerce.c`, `pgcat::parse_oper` ← `parser/parse_oper.c`, `pgcat::parse_func` ← `parser/parse_func.c`, `pgcat::namespace` ← `catalog/namespace.c` |
 | `rustyelephant-core::catalog` | system catalog metadata (stored in the catalog tree) |
+| `rustyelephant-core::autovacuum` | the ANALYZE part of `postmaster/autovacuum.c` |
 | `rustyelephant-core::sysfuncs`, `stats`, `guc` | the functions under the system views: `pgstatfuncs.c`, `portalmem.c`, `prepare.c`; the counters of `utils/activity/pgstat*.c`; the parameters of `utils/misc/guc.c` and `guc_funcs.c` |
 | `rustyelephant-core::syscat` | `pg_catalog` / `information_schema` relations, `utils/adt/regproc.c`, `format_type.c`, `arrayfuncs.c` |
 | `rustyelephant-core::nodes`, `parse_expr`, `ruleutils` | `nodes/primnodes.h`, `parser/parse_expr.c` and the node builders of `parse_coerce.c`, `utils/adt/ruleutils.c` |
@@ -681,7 +684,15 @@ EXPLAIN shows the plan that runs, in PostgreSQL's words, with conditions, sort a
 - **`VACUUM`** only counts the rows, as `CREATE INDEX` does, since old row versions clean up after themselves.
 - **What uses it:** the planner, and the estimates of EXPLAIN. The expressions of indexes have statistics of their own.
 - **How many rows there are now** is measured on the first 30,000 rows of a table and kept until the table has changed a lot. EXPLAIN measures again.
-- **Not yet:** statistics of the elements of arrays, `CREATE STATISTICS`, `ALTER COLUMN ... SET STATISTICS`, autovacuum. The columns of type `anyarray` have the type `text`.
+- **Automatic ANALYZE:** every minute (`autovacuum_naptime`), a thread analyzes the tables of which more than 50 rows plus a tenth have changed since the last time, the neediest first. The thresholds are PostgreSQL's parameters and storage parameters (`autovacuum_analyze_threshold`, `autovacuum_analyze_scale_factor`, `autovacuum_enabled`), and so are the pauses that keep it from slowing others down (`autovacuum_vacuum_cost_delay`). `-c autovacuum=off` switches it off.
+  - `ANALYZE (SKIP_LOCKED)` and `VACUUM (SKIP_LOCKED)` skip locked tables, too.
+  - It skips a table that somebody has locked, and gives way after `deadlock_timeout` to a statement that waits for it. Reading and writing go on meanwhile.
+  - Partitioned tables and temporary tables have to be analyzed by hand, as in PostgreSQL.
+  - `pg_stat_all_tables` shows when it ran, `pg_stat_autovacuum_scores` how close each table is, and `pg_stat_activity` the launcher and its worker. There is one worker.
+  - Errors, and runs longer than `log_autoanalyze_min_duration`, go to the server's log.
+- **What ANALYZE reads:** all rows of the table, in small steps, of which it keeps a sample (30,000 rows by default). PostgreSQL reads only some of the pages.
+- **Functions in the expressions of indexes** run as the table's owner during ANALYZE, whoever runs it.
+- **Not yet:** statistics of the elements of arrays, `CREATE STATISTICS`, `ALTER COLUMN ... SET STATISTICS`. There is no automatic VACUUM, because nothing needs it but the share of pages that index-only scans are planned with. The columns of type `anyarray` have the type `text`.
 
 CREATE INDEX holds a per-table DDL lock, like PostgreSQL's ShareLock. New writers to the table wait, writers already running are waited for, and the build then reads a fresh snapshot, so it can't miss rows. As a safety net, a writer whose commit overlaps an index change of the same table fails with 40001 (single statements retry automatically).
 
@@ -764,10 +775,10 @@ PostgreSQL 19. Drivers and ORMs can introspect the database the same way.
 - **information_schema:** also `domains`, `attributes`, `parameters`, `routines`, `element_types`, `view_table_usage`, `constraint_table_usage`, `sql_features` and the rest.
 
 What they do not say:
-- **Counters are kept in memory.** They start at zero when the server starts, and a transaction's counts show when it ends.
+- **Counters are kept in memory.** They start at zero when the server starts, and a transaction's counts show when it ends. So changes made just before a restart do not count for automatic ANALYZE.
 - **NULL means "not counted".** That goes for blocks read and hit (`pg_statio_*`, `pg_stat_database`): there is no buffer cache whose hits could be counted. `n_dead_tup` is 0, because old versions of rows go with the undo log.
 - **Empty views:** what does not exist here gives no rows: replication, prepared transactions, publications, extended statistics, foreign data, shared memory. `pg_stat_io`, `pg_stat_slru` and the progress views are empty too.
-- **Many parameters change nothing.** `pg_settings` shows PostgreSQL's default for `shared_buffers`, `max_connections` and others that this server does not use. `autovacuum` shows `off`: run ANALYZE yourself.
+- **Many parameters change nothing.** `pg_settings` shows PostgreSQL's default for `shared_buffers`, `max_connections` and others that this server does not use.
 - **Memory:** `pg_backend_memory_contexts` has one row, for the whole process.
 - **Not there:** changing a parameter with `UPDATE pg_settings`, and calling the functions that return one record, such as `pg_stat_get_wal()`, outside FROM.
 
@@ -798,6 +809,7 @@ Not yet: `CREATE DATABASE`, which a full `pg_dumpall` has, and other object kind
 cargo test                                  # unit tests, including storage (MVCC, recovery, CoW, eviction)
 tests/compat/run.sh                         # psql output vs. a real PostgreSQL
 python3 tests/driver/psycopg_check.py 5433 5440   # driver-level comparison
+python3 tests/driver/autoanalyze_check.py target/release/rustyelephant-server  # automatic ANALYZE
 python3 tests/driver/views_check.py 5433 5440     # pg_cursors, pg_prepared_statements and pg_stat_activity through psycopg
 python3 tests/driver/reflection_check.py 5433 5440 # catalog introspection through psycopg and SQLAlchemy
 python3 tests/driver/scan_check.py 5433 5440      # scanner errors psql cannot send as written

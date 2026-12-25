@@ -1,7 +1,7 @@
 //! The storage parameters of tables: a port of the checks of
 //! src/backend/access/common/reloptions.c. They tune PostgreSQL's heap and
-//! its autovacuum, which are not part of this storage: a table takes them,
-//! and nothing comes of it.
+//! its autovacuum, of which only automatic ANALYZE is here: a table takes them,
+//! and nothing comes of the others.
 
 use crate::error::{PgError, PgResult, code};
 

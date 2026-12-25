@@ -3840,7 +3840,16 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                 warn(format!("PID {pid} is not a PostgreSQL backend process"));
                 return Ok(b(false));
             };
-            crate::aclcat::may_signal(cat, sess, role, terminate)?;
+            // SIGNAL_BACKEND_NOAUTOVAC
+            if role == 0 && !crate::interrupt::is_worker(pid) {
+                crate::aclcat::may_signal(cat, sess, crate::acl::BOOTSTRAP, terminate)?;
+            } else if role == 0 && !crate::autovacuum::may_signal(cat, sess.me.role) {
+                let (what, verb) = if terminate { ("terminate process", "terminate") } else { ("cancel query", "cancel") };
+                return Err(PgError::new(code::INSUFFICIENT_PRIVILEGE, format!("permission denied to {what}")).with_detail(format!("Only roles with privileges of the \"pg_signal_autovacuum_worker\" role may {verb} autovacuum workers.")));
+            }
+            if role != 0 {
+                crate::aclcat::may_signal(cat, sess, role, terminate)?;
+            }
             if !terminate {
                 i.cancel();
             } else {

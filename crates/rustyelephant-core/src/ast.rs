@@ -135,7 +135,7 @@ pub enum Statement {
     Checkpoint,
     /// VACUUM and ANALYZE: (table, columns, location)
     Reindex(ReindexStmt),
-    Vacuum { vacuum: bool, analyze: bool, rels: Vec<(String, Vec<String>, Loc)>, only: Vec<String> },
+    Vacuum { vacuum: bool, analyze: bool, skip_locked: bool, rels: Vec<(String, Vec<String>, Loc)>, only: Vec<String> },
     /// EXPLAIN [(options)] statement
     Explain { options: Vec<ExplainOption>, stmt: Box<Statement> },
     /// DEALLOCATE [PREPARE] name|ALL, DISCARD ALL|PLANS|...: accepted (tag only)

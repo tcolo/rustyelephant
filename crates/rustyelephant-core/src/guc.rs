@@ -58,6 +58,21 @@ pub fn server_has(name: &str, value: String, source: &'static str) {
     SERVER.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), (value, source));
 }
 
+/// -c NAME=VALUE of the command line
+pub fn server_option(option: &str) -> PgResult<()> {
+    let Some((name, value)) = option.split_once('=') else { return pg_err!(code::SYNTAX_ERROR, "-c {option} requires a value") };
+    let name = name.trim().replace('-', "_").to_lowercase();
+    match find(&name) {
+        None => pg_err!(code::UNDEFINED_OBJECT, "unrecognized configuration parameter \"{name}\""),
+        Some(g) if g.context == "internal" => pg_err!("55P02", "parameter \"{}\" cannot be changed", g.name),
+        Some(_) => {
+            let v = crate::engine::check_setting(&name, value)?;
+            server_has(&name, v, "command line");
+            Ok(())
+        }
+    }
+}
+
 /// memory_unit_conversion_table and time_unit_conversion_table: the units
 /// that a value may have, largest first, in the parameter's own
 fn units(base: &str) -> &'static [(&'static str, f64)] {
@@ -228,6 +243,15 @@ impl Guc {
         }
     }
 
+    /// A value as SHOW shows it, in the parameter's own unit
+    pub fn number(&self, shown: &str) -> Option<f64> {
+        self.parse_number(shown).ok()
+    }
+
+    pub fn default_number(&self) -> Option<f64> {
+        self.number(&self.default().0)
+    }
+
     /// The value it has unless somebody sets it, and where that is from
     pub fn default(&self) -> (String, &'static str) {
         if let Some((v, s)) = SERVER.lock().unwrap_or_else(|e| e.into_inner()).get(&self.key) {
@@ -248,8 +272,7 @@ impl Guc {
 static DEFAULTS: LazyLock<BTreeMap<String, String>> = LazyLock::new(|| {
     let mut m = crate::engine::default_settings();
     m.insert("data_checksums".into(), "on".into());
-    // there is neither an autovacuum launcher nor a Unix socket
-    m.insert("autovacuum".into(), "off".into());
+    // there is no Unix socket
     m.insert("unix_socket_directories".into(), "".into());
     m.insert("timezone_abbreviations".into(), "Default".into());
     m.insert("archive_command".into(), "(disabled)".into());
