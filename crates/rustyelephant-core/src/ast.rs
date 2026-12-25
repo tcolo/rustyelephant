@@ -1071,6 +1071,8 @@ pub struct ColumnDef {
     /// the same of its NOT NULL constraint
     pub not_null_inherited: Inherited,
     pub not_null_no_inherit: bool,
+    /// (only in stored definitions)
+    pub not_null_not_valid: bool,
 }
 
 /// Where a column or constraint comes from: how many parents have it

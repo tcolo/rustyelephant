@@ -984,6 +984,9 @@ pub fn add_identity(cat: &Catalog, t: &mut Table, ci: usize, always: bool, opts:
     if !c.not_null {
         return pg_err!(code::OBJECT_NOT_IN_PREREQUISITE_STATE, "column \"{}\" of relation \"{}\" must be declared NOT NULL before identity can be added", c.name, t.name);
     }
+    if c.inh.not_valid {
+        return Err(crate::inherit::not_valid(t, c));
+    }
     if c.identity.is_some() {
         return pg_err!(code::OBJECT_NOT_IN_PREREQUISITE_STATE, "column \"{}\" of relation \"{}\" is already an identity column", c.name, t.name);
     }

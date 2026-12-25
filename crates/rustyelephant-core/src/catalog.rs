@@ -30,6 +30,13 @@ pub struct Column {
     pub inh: ColInherit,
 }
 
+impl Column {
+    /// attnullability is ATTNULLABLE_VALID: no row has NULL in it
+    pub fn never_null(&self) -> bool {
+        self.not_null && !self.inh.not_valid
+    }
+}
+
 /// What a column has to do with those of the table's parents
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ColInherit {
@@ -38,6 +45,8 @@ pub struct ColInherit {
     pub not_null: ast::Inherited,
     /// NOT NULL NO INHERIT
     pub no_inherit: bool,
+    /// NOT NULL ... NOT VALID: rows that were there may have NULL
+    pub not_valid: bool,
     /// a partition's: the identity is that of the partitioned table, and is
     /// not stored here
     pub identity: bool,

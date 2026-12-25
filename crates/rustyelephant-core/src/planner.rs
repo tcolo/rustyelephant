@@ -270,7 +270,7 @@ impl Flat<'_> {
             BExpr::Const(d) => !d.is_null(),
             BExpr::Column(c) if inner(t) => {
                 let l = &self.leaves[leaf_of(&self.leaves, *c)];
-                matches!(&l.plan, Plan::SeqScan { table, .. } if self.cat.scanned(table).is_some_and(|t| t.columns.get(c - l.offset).is_some_and(|c| c.not_null)))
+                matches!(&l.plan, Plan::SeqScan { table, .. } if self.cat.scanned(table).is_some_and(|t| t.columns.get(c - l.offset).is_some_and(|c| c.never_null())))
             }
             _ => false,
         }
@@ -1074,7 +1074,7 @@ impl<'a> Planner<'a> {
                 add(&mut on_strict, &on);
                 let not_null = |c: usize| {
                     let l = &self.leaves[leaf_of(&self.leaves, c)];
-                    matches!(&l.plan, Plan::SeqScan { table, .. } if self.cat.scanned(table).is_some_and(|t| t.columns.get(c - l.offset).is_some_and(|c| c.not_null)))
+                    matches!(&l.plan, Plan::SeqScan { table, .. } if self.cat.scanned(table).is_some_and(|t| t.columns.get(c - l.offset).is_some_and(|c| c.never_null())))
                 };
                 let whole = matches!(right.shape, Shape::Leaf(_));
                 let missing = |c: &usize| right.has(leaf_of(&self.leaves, *c)) && (on_strict.contains(c) || (whole && not_null(*c)));

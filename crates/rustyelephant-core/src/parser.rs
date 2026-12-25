@@ -2542,7 +2542,7 @@ impl<'a> Parser<'a> {
             }
             _ => {}
         }
-        let mut col = ColumnDef { name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial, pk_name: None, unique_name: None, key_defer: Default::default(), key_tail: Default::default(), seq_name: None, generated: None, identity: None, owned_seq: None, owned_seq_comment: None, not_null_name: None, constraints: vec![], typeless, loc, inherited: self.inherited()?, not_null_inherited: Default::default(), not_null_no_inherit: false };
+        let mut col = ColumnDef { name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial, pk_name: None, unique_name: None, key_defer: Default::default(), key_tail: Default::default(), seq_name: None, generated: None, identity: None, owned_seq: None, owned_seq_comment: None, not_null_name: None, constraints: vec![], typeless, loc, inherited: self.inherited()?, not_null_inherited: Default::default(), not_null_no_inherit: false, not_null_not_valid: false };
         // rustyelephant extension, used in stored definitions: the name of a
         // serial column's sequence after a rename
         if serial && self.is_kw("sequence") && self.is_kw_at(1, "name") {
@@ -2768,6 +2768,7 @@ impl<'a> Parser<'a> {
                 not_null.get_or_insert(no_inherit);
                 col.not_null_no_inherit |= no_inherit;
                 col.not_null_inherited = self.inherited()?;
+                col.not_null_not_valid = self.eat_kw("unvalidated");
             } else if self.eat_kw("null") {
                 if conflict.is_none() && ((saw_nullable && col.not_null) || col.identity.is_some()) {
                     conflict = Some(cerr("conflicting NULL/NOT NULL declarations", Some(at)));

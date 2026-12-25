@@ -1849,7 +1849,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         ("connamespace", o(ns_oid(cat, &tb.name))),
                         ("contype", t("n")),
                         ("conenforced", b(true)),
-                        ("convalidated", b(true)),
+                        ("convalidated", b(!c.inh.not_valid)),
                         ("conrelid", o(tb.oid)),
                         ("confupdtype", t(" ")),
                         ("confdeltype", t(" ")),
@@ -3588,7 +3588,8 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                 tb.columns.iter().enumerate().find(|(k, c)| c.not_null && not_null_oid(tb, k + 1) == oid_arg(0)).map(|(k, _)| (tb, k))
             }) =>
             {
-                t(format!("NOT NULL {}", quote_ident(&tb.columns[k].name)))
+                let c = &tb.columns[k];
+                t(format!("NOT NULL {}{}{}", quote_ident(&c.name), if c.inh.no_inherit { " NO INHERIT" } else { "" }, if c.inh.not_valid { " NOT VALID" } else { "" }))
             }
             None => {
                 let ty = cat.types.list().into_iter().filter_map(|t| t.domain()).find_map(|d| {
