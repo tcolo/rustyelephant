@@ -4,6 +4,9 @@
 //! get_oper_expr, get_func_expr, get_func_sql_syntax, get_coercion_expr,
 //! get_const_expr, looks_like_function, generate_function_name and
 //! generate_operator_name — and pg_get_expr()'s entry point.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::nodes::*;
 use crate::viewdef::{DFrom, DQuery, DSetOp, DWindow};
@@ -493,7 +496,7 @@ impl Ctx {
             Node::DomainValue(_) => self.buf.push_str("VALUE"),
             Node::FieldSelect { arg, name, .. } => {
                 // needs parentheses unless it is another field or subscript
-                let parens = !matches!(**arg, Node::FieldSelect { .. });
+                let parens = !matches!(**arg, Node::FieldSelect { .. } | Node::SubscriptingRef { .. });
                 if parens {
                     self.buf.push('(');
                 }
@@ -518,11 +521,9 @@ impl Ctx {
                     self.buf.push_str(&format!("::{}", crate::pgcat::format_type_be(*ty)));
                 }
             }
-            Node::SubscriptingRef { container, index, .. } => {
+            Node::SubscriptingRef { container, subs, .. } => {
                 // the container is parenthesized unless it is a Var
-                // (the subscripts of one array are in one node there)
-                let inner = matches!(&**container, Node::SubscriptingRef { ty, .. } if !matches!(ty, crate::types::DataType::Geo(_)));
-                let parens = !inner && !matches!(**container, Node::Var { .. });
+                let parens = !matches!(**container, Node::Var { .. });
                 if parens {
                     self.buf.push('(');
                 }
@@ -531,9 +532,19 @@ impl Ctx {
                     self.buf.push(')');
                 }
                 // printSubscripts()
-                self.buf.push('[');
-                self.rule_expr(index, showimplicit);
-                self.buf.push(']');
+                for s in subs {
+                    self.buf.push('[');
+                    if let Some(e) = &s.lower {
+                        self.rule_expr(e, false);
+                    }
+                    if s.slice {
+                        self.buf.push(':');
+                    }
+                    if let Some(e) = &s.upper {
+                        self.rule_expr(e, false);
+                    }
+                    self.buf.push(']');
+                }
             }
             Node::FuncExpr { .. } => self.func_expr(node, showimplicit),
             Node::OpExpr { opno, args, .. } => {

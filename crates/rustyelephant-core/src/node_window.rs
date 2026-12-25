@@ -11,6 +11,9 @@
 //! through it row by row. The output keeps the order of the last sort; each
 //! row is followed by the results of all window functions in reverse order
 //! (so that `BExpr::WindowRef(k)` is `row[len - 1 - k]`).
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::ast::{FrameExclude, FrameMode};
 use crate::catalog::Row;

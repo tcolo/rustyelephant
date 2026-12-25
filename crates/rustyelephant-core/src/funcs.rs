@@ -1,5 +1,8 @@
 //! Built-in scalar functions (src/backend/utils/adt/varlena.c, float.c,
 //! oracle_compat.c, misc.c ...). Arguments arrive already coerced.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::memory::append;
 use crate::analyze::SessionInfo;
@@ -85,6 +88,9 @@ pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) 
     }
     if let F::Range(op) = f {
         return crate::adt::rangetypes::call(op, &a, ty);
+    }
+    if let F::Array(op) = f {
+        return crate::adt::arrays::call(op, &a, ty);
     }
     if let F::Geo(op) = f {
         return crate::adt::geo::call(op, &a);
@@ -465,7 +471,9 @@ fn random(op: crate::plan::RandomOp, a: &[Datum], ty: &DataType, session: &Sessi
         RandomOp::ArrayShuffle | RandomOp::ArraySample => {
             // array_shuffle_n()
             let Datum::Array(v) = &a[0] else { return pg_err!(code::INTERNAL_ERROR, "array argument expected") };
-            let len = v.items.len();
+            // (of the first dimension)
+            let mut items = v.parts();
+            let len = items.len();
             let mut n = len;
             if op == RandomOp::ArraySample {
                 n = usize::try_from(a[1].as_i64().unwrap()).unwrap_or(usize::MAX);
@@ -473,13 +481,12 @@ fn random(op: crate::plan::RandomOp, a: &[Datum], ty: &DataType, session: &Sessi
                     return pg_err!(code::INVALID_PARAMETER_VALUE, "sample size must be between 0 and {len}");
                 }
             }
-            let mut items = v.items.clone();
             for i in 0..n {
                 items.swap(i, state.uint64_range(i as u64, len as u64 - 1) as usize);
             }
             items.truncate(n);
-            let lower = if op == RandomOp::ArraySample || n == 0 { 1 } else { v.lower };
-            Datum::Array(std::sync::Arc::new(crate::types::ArrayVal { lower, items, elem_oid: v.elem_oid, vector: false }))
+            let lower = if op == RandomOp::ArraySample { 1 } else { v.lower };
+            crate::adt::misc::with_items(v, items, lower)
         }
         RandomOp::Setseed => unreachable!(),
     })

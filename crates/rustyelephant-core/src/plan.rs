@@ -1,6 +1,9 @@
 //! Analyzed expressions and plan nodes: the counterparts of
 //! include/nodes/primnodes.h (Var, Const, OpExpr, FuncExpr, Aggref, ...)
 //! and include/nodes/plannodes.h (SeqScan, NestLoop, Agg, Sort, Limit, ...).
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::types::{DataType, Datum};
 
@@ -97,6 +100,8 @@ pub enum ScalarFunc {
     JsonPath(crate::adt::jsonpath_exec::PathOp),
     Misc(crate::adt::misc::MiscOp),
     Range(crate::adt::rangetypes::RangeOp),
+    /// parts of arrays, and the operators between arrays (adt::arrays)
+    Array(crate::adt::arrays::ArrayOp),
     /// geo_ops.c functions (adt::geo)
     Geo(crate::adt::geo::GeoOp),
     /// a transition or final function of an aggregate, called by itself

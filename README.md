@@ -8,7 +8,8 @@ module by module from the **PostgreSQL 19.0 source code** (see
 PostgreSQL 19.0's catalog data; type coercion, operator and function
 resolution are ported from `parse_coerce.c`, `parse_oper.c`, `parse_func.c`
 and `namespace.c`, and numeric `^` from `numeric.c`. The storage engine follows OrioleDB's design rather than
-porting the heap, and no OrioleDB code is copied. Nothing comes from pgrust.
+porting the heap; code is ported from OrioleDB too, under the PostgreSQL License
+(see [License](#license)). Nothing comes from pgrust.
 
 **Compatibility target: PostgreSQL 19.0.** The server reports version 19.0,
 and every compatibility test diffs its output against a real PostgreSQL 19.0
@@ -205,7 +206,7 @@ Not yet: GIN and BRIN, GiST and SP-GiST for other types (text, inet), and a GiST
 - **Functions:** `json[b]_typeof`, `_array_length`, `_extract_path[_text]`, `_strip_nulls`; `jsonb_set`, `jsonb_set_lax`, `jsonb_insert`, `jsonb_pretty`; casts from jsonb to bool and the number types, and between json, jsonb and text.
 - **In FROM and the select list:** `json[b]_array_elements[_text]`, `_each[_text]`, `_object_keys`, `_to_record[set]` with a column definition list, and `_populate_record[set]`, whose base can be a row or `NULL::table`. `JOIN LATERAL function(...)`, inner or left, works for every set-returning function.
 - **jsonpath:** the type, `@?`, `@@` and the `jsonb_path_*` functions.
-- **Not yet:** the SQL/JSON constructors and query functions (`JSON_OBJECT`, `JSON_VALUE`, `JSON_TABLE`, ...), GIN indexes (so `@>` and `?` scan the table), nested arrays (`int[][]`), and to_tsvector.
+- **Not yet:** the SQL/JSON constructors and query functions (`JSON_OBJECT`, `JSON_VALUE`, `JSON_TABLE`, ...), GIN indexes (so `@>` and `?` scan the table), and to_tsvector.
 
 ## bytea
 
@@ -371,7 +372,7 @@ Differences and limits:
 
 Functions, procedures and `DO` blocks, by a port of PL/pgSQL's scanner, grammar and executor.
 
-- **Variables:** scalars with defaults, `CONSTANT` and `NOT NULL`, `%TYPE` and `%ROWTYPE` (also of system tables), `record`, arrays (`a[i] := x`), variables of enum, domain and composite types, `refcursor`, labels, and `#variable_conflict`. A name that could be a variable or a column is an error, as in PostgreSQL.
+- **Variables:** scalars with defaults, `CONSTANT` and `NOT NULL`, `%TYPE` and `%ROWTYPE` (also of system tables), `record`, arrays (`a[i] := x`, `a[1:2] := y`, `FOREACH x SLICE 1 IN ARRAY a`), variables of enum, domain and composite types, `refcursor`, labels, and `#variable_conflict`. A name that could be a variable or a column is an error, as in PostgreSQL.
 - **Control:** `IF`, `CASE`, `LOOP`, `WHILE`, `FOR` over integers, queries, `EXECUTE` and cursors, `FOREACH`, `EXIT`, `CONTINUE`, `RETURN`, `RETURN NEXT`, `RETURN QUERY` and `ASSERT`.
 - **SQL:** every statement the server runs outside a function, CREATE, ALTER, DROP and TRUNCATE included; `INTO [STRICT]`, `PERFORM`, `CALL` with output variables, `EXECUTE ... USING`, `GET DIAGNOSTICS`, and `SET`, `RESET` and `SHOW`.
 - **Cursors:** bound and unbound, with arguments, `SCROLL`, `FETCH` and `MOVE` in every direction. A function can return an open cursor to the client.
@@ -776,7 +777,7 @@ PostgreSQL 19. Drivers and ORMs can introspect the database the same way.
 - **Types:**
   - `oid` and `regclass` / `regtype` / `regproc` / `regprocedure` / `regoper` / `regoperator` / `regnamespace` / `regrole`, with name input and output
   - `name`, `"char"`, `pg_node_tree`, `int2vector`, `oidvector`
-  - one-dimensional arrays: literals, `ARRAY[...]`, `ARRAY(subquery)`, subscripts, `op ANY/ALL (array)`, `||`, text and binary wire formats
+  - arrays with up to six dimensions and any lower bounds: literals, `ARRAY[[1,2],[3,4]]`, `ARRAY(subquery)`, subscripts and slices (`a[2][1]`, `a[1:2]`, `a[:][2:]`), also as targets in INSERT, UPDATE and PL/pgSQL, `op ANY/ALL (array)`, `||`, `@>`, `<@`, `&&`, `array_agg` of arrays, all functions of arrays, nested JSON arrays both ways, and the text and binary wire formats. The elements keep their length or precision (`varchar(5)[]`). There are no GIN indexes yet, so `@>`, `<@` and `&&` scan the table. Checked by `tests/driver/array_check.py` with random arrays, statements and assignments
 - **Functions:** `format_type`, `pg_get_expr`, `pg_get_indexdef`, `pg_get_constraintdef`, `pg_get_userbyid`, `pg_table_is_visible`, `pg_get_serial_sequence`, `to_regclass`, `current_schemas`, `quote_ident`, `array_to_string`, `array_upper`, `cardinality` and more. `pg_get_expr` deparses column defaults with a port of `ruleutils.c`, from the expression tree that a port of parse analysis builds (`'-1'::integer`, `(1 + (2 * 3))` or `1 + 2 * 3` when pretty, `SUBSTRING(... FROM ...)`, `CASE` with its line breaks, `= ANY (ARRAY[...])`).
 - **Set-returning functions in FROM:** `generate_series` (integer, numeric and timestamp), `unnest`, `generate_subscripts`, `string_to_table`, `regexp_matches` and `regexp_split_to_table`, with `WITH ORDINALITY` and column aliases.
 - **Number formatting:** `to_char` for numeric, integer and float values and `to_number`, with every picture element (`9`, `0`, `.`, `D`, `,`, `G`, `S`, `MI`, `PL`, `SG`, `PR`, `L`, `RN`, `TH`, `V`, `EEEE`, `FM`, quoted text) and PostgreSQL's picture errors.
@@ -900,7 +901,7 @@ order ordered aggregates impose; `ruleutils.sql` covers how pg_get_expr, informa
 queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their
-errors; `functions.sql`, `function_catalog.sql` and `function_effects.sql` cover functions and procedures: calls and errors, the catalogs and dependencies, what they change and see; `schemas.sql` and `schema_objects.sql` cover schemas, the search path, and renaming and moving what is in them; `types_basic.sql`, `types_domain.sql` and `types_row.sql` cover enums, domains and composite types: their errors, dependencies and changes, rows of tables as values, and all of them in functions, views, json and COPY; `roles_basic.sql`, `roles_privileges.sql`, `roles_catalog.sql` and `roles_checks.sql` cover roles: their commands and memberships, privileges and owners, the catalogs and information schema as different roles see them, and what each statement needs; `plpgsql.sql` and `plpgsql_control.sql` (PostgreSQL's own file) cover PL/pgSQL; `function_visibility.sql` covers what a function sees of the functions it calls; `array_input.sql` covers array literals and their errors; `returning_old_new.sql` covers old and new in RETURNING: every statement, their names, whole rows, subqueries, views and the errors; `merge.sql` covers MERGE: its actions, sources, RETURNING and merge_action(), conditions that hold without a source row, rows met twice, constraints, identity columns, views, WITH, the errors, and hashed right and full joins; `table_options.sql` covers the storage parameters of CREATE TABLE; `modifying_with.sql` covers INSERT, UPDATE and DELETE inside WITH: what each part sees, rows and keys that two parts change, order, constraints, failures, savepoints, CREATE TABLE AS, COPY, prepared statements, EXPLAIN and the errors; `update_from.sql` covers UPDATE ... FROM, DELETE ... USING, WITH in front of INSERT, UPDATE and DELETE, and multiple-column SET; `transaction_modes.sql` covers isolation levels, read-only transactions and their settings; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
+errors; `functions.sql`, `function_catalog.sql` and `function_effects.sql` cover functions and procedures: calls and errors, the catalogs and dependencies, what they change and see; `schemas.sql` and `schema_objects.sql` cover schemas, the search path, and renaming and moving what is in them; `types_basic.sql`, `types_domain.sql` and `types_row.sql` cover enums, domains and composite types: their errors, dependencies and changes, rows of tables as values, and all of them in functions, views, json and COPY; `roles_basic.sql`, `roles_privileges.sql`, `roles_catalog.sql` and `roles_checks.sql` cover roles: their commands and memberships, privileges and owners, the catalogs and information schema as different roles see them, and what each statement needs; `plpgsql.sql` and `plpgsql_control.sql` (PostgreSQL's own file) cover PL/pgSQL; `function_visibility.sql` covers what a function sees of the functions it calls; `array_input.sql` covers array literals and their errors; `arrays.sql` covers arrays of several dimensions, slices and what can be done with them; `not_null_not_valid.sql` covers NOT NULL constraints that are NOT VALID; `returning_old_new.sql` covers old and new in RETURNING: every statement, their names, whole rows, subqueries, views and the errors; `merge.sql` covers MERGE: its actions, sources, RETURNING and merge_action(), conditions that hold without a source row, rows met twice, constraints, identity columns, views, WITH, the errors, and hashed right and full joins; `table_options.sql` covers the storage parameters of CREATE TABLE; `modifying_with.sql` covers INSERT, UPDATE and DELETE inside WITH: what each part sees, rows and keys that two parts change, order, constraints, failures, savepoints, CREATE TABLE AS, COPY, prepared statements, EXPLAIN and the errors; `update_from.sql` covers UPDATE ... FROM, DELETE ... USING, WITH in front of INSERT, UPDATE and DELETE, and multiple-column SET; `transaction_modes.sql` covers isolation levels, read-only transactions and their settings; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
 columns, views on views, check options, view defaults, RETURNING, the catalogs and EXPLAIN; `system_views.sql` and `system_settings.sql` cover the statistics views, information_schema, settings, cursors and prepared statements; `catalog.sql` covers psql's describe commands,
 catalog and information_schema queries, arrays, reg* types and
 set-returning functions; `alter_savepoint.sql` covers ALTER TABLE (including
@@ -984,7 +985,7 @@ The server's allocator does the counting (`memory.rs`, over [mimalloc](https://g
 - **Indexes:** btree, and GiST, SP-GiST and hash as described above. The options of `WITH (...)`, `fillfactor` included, have no effect. `REINDEX` works; its CONCURRENTLY is accepted, but writers wait.
 - **Isolation:** SERIALIZABLE behaves like REPEATABLE READ (no SSI).
 - **Not implemented yet:**
-  - types: multidimensional arrays and array slices, uuid
+  - types: uuid, xid, money, inet
   - primary keys that are INITIALLY DEFERRED
   - `UNLOGGED` tables (the word is accepted, the table is an ordinary one)
   - `WHERE CURRENT OF`, COPY of INSERT, UPDATE, DELETE or MERGE with RETURNING, system columns other than `tableoid`, COPY's BINARY and JSON formats; SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference, except those that change data, which run once)
@@ -992,3 +993,9 @@ The server's allocator does the counting (`memory.rs`, over [mimalloc](https://g
 - **UPDATE and unique keys:** an UPDATE that changes several primary or unique keys succeeds whenever the result is unique (as the SQL standard says), while PostgreSQL checks each row as it goes and fails `UPDATE t SET id = id + 1` when the next key still exists.
 - **Sort order of ties:** rows that compare equal under ORDER BY or a window's sort come out in a stable order, while PostgreSQL's sort (quicksort, and radix sort for 40 or more integer keys in PostgreSQL 19) does not preserve their input order. Results agree whenever the sort keys decide the order; `row_number()` over tied rows can number them differently.
 - **Numeric details:** `sqrt`, `exp`, `ln` and `^` with numeric arguments compute in float8.
+
+## License
+
+rustyelephant is released under the [PostgreSQL License](LICENSE). The notices of
+the projects that code was ported from (OrioleDB, Henry Spencer's regular
+expression package, Ryu) are in [licenses](licenses).

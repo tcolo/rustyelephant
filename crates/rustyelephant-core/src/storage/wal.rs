@@ -5,6 +5,9 @@
 //! and synced before the commit is acknowledged, so the log only ever
 //! contains committed work, in commit (CSN) order. A torn tail fails the
 //! CRC check and is ignored during recovery.
+//!
+//! Portions Copyright (c) 2021-2026, Oriole DB Inc.
+//! Portions Copyright (c) 2025-2026, Supabase Inc.
 
 use super::btree::{Oxid, TreeId};
 use super::codec::{self, Key, Reader};

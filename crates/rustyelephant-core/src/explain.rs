@@ -14,6 +14,9 @@
 //! expression it builds ([`Registry`]); here an expression is found again
 //! by its shape, and the node is printed by ruleutils.rs with the columns
 //! the plan really reads.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 #[path = "explain_cost.rs"]
 mod cost;

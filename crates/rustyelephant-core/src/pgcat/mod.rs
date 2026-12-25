@@ -4,6 +4,9 @@
 //!
 //! Ported code that consults these catalogs lives in submodules named after
 //! the PostgreSQL source file they come from (`parse_coerce`, ...).
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 pub mod argnames;
 pub mod data;

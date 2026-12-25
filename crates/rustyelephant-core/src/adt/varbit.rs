@@ -5,6 +5,9 @@
 //! significant bit first, with the unused low bits of the last byte zero
 //! (VARBIT_PAD), as in the C struct; comparisons use bit_cmp()'s memcmp
 //! order.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::error::{PgError, PgResult, code};
 use crate::types::Datum;

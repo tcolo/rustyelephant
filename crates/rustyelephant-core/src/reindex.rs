@@ -5,6 +5,9 @@
 //! the table and has no entries of its own. The system catalogs are computed
 //! and have none either. What PostgreSQL does in several transactions is one
 //! here, so nothing is left behind when it fails.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::acl::{self, Kind, CLASS_DATABASE, CLASS_REL, CLASS_SCHEMA, MAINTAIN};
 use crate::analyze::SessionInfo;

@@ -3,6 +3,9 @@
 //! (MergeAttributes, CreateInheritance, RemoveInheritance, the recursion of
 //! ALTER TABLE, ATTACH and DETACH PARTITION), and those of indexcmds.c about
 //! the indexes of partitioned tables.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::analyze::{SessionInfo, errpos};
 use crate::ast::*;
@@ -98,7 +101,7 @@ fn inherited_column(p: &Table, c: &Column) -> Column {
         identity: None,
         seq: None,
         not_null_name: nn.then(|| not_null_name(p, c)),
-        inh: crate::catalog::ColInherit { column: Inherited { count: 1, local: false }, not_null: if nn { Inherited { count: 1, local: false } } else { Inherited::default() }, no_inherit: false, identity: false },
+        inh: crate::catalog::ColInherit { column: Inherited { count: 1, local: false }, not_null: if nn { Inherited { count: 1, local: false } } else { Inherited::default() }, no_inherit: false, not_valid: false, identity: false },
     }
 }
 
@@ -467,6 +470,12 @@ fn add_unique(db: &Database, txn: &Txn, info: &SessionInfo, oid: u32, tc: &Table
         named = t.indexes[k].columns.iter().map(|&c| t.columns[c].name.clone()).collect();
     }
     let before: Vec<u32> = indexes(t).iter().map(|i| i.oid).collect();
+    // ATPrepAddPrimaryKey()
+    if tc.primary {
+        for c in named.iter().filter_map(|n| t.columns.iter().find(|c| c.name == *n)).filter(|c| c.not_null) {
+            check_primary_key_column(t, c)?;
+        }
+    }
     // a primary key makes the columns NOT NULL, in the children too
     if tc.primary && cat.children.contains_key(&oid) {
         for n in &named {
@@ -475,9 +484,11 @@ fn add_unique(db: &Database, txn: &Txn, info: &SessionInfo, oid: u32, tc: &Table
             {
                 if only && t.partitioned() {
                     for ch in cat.children_of(oid) {
-                        if ch.columns.iter().any(|x| x.name == *n && !x.not_null) {
+                        let Some(x) = ch.columns.iter().find(|x| x.name == *n) else { continue };
+                        if !x.not_null {
                             return Err(PgError::new("42P16", format!("column \"{n}\" of table \"{}\" is not marked NOT NULL", names::bare(&ch.name))));
                         }
+                        check_primary_key_column(ch, x)?;
                     }
                 }
                 let nn = TableConstraint { not_null: true, columns: vec![n.clone()], ..Default::default() };
@@ -936,9 +947,9 @@ pub fn apply(db: &Database, txn: &Txn, info: &SessionInfo, oid: u32, act: &Alter
         }
         AlterAction::AddConstraint(TableConstraint { not_null: true, .. }) | AlterAction::SetNotNull { not_null: true, .. } => {
             let set = matches!(act, AlterAction::SetNotNull { .. });
-            let (col, given, mut no_inherit) = match act {
-                AlterAction::AddConstraint(tc) => (&tc.columns[0], tc.name.clone(), tc.no_inherit),
-                AlterAction::SetNotNull { column, .. } => (column, None, false),
+            let (col, given, mut no_inherit, unchecked) = match act {
+                AlterAction::AddConstraint(tc) => (&tc.columns[0], tc.name.clone(), tc.no_inherit, tc.not_valid),
+                AlterAction::SetNotNull { column, .. } => (column, None, false, false),
                 _ => unreachable!("matched above"),
             };
             let Some(i) = t.column_index(col) else { return run_one(db, txn, &cat, info, oid, act, notices) };
@@ -950,6 +961,9 @@ pub fn apply(db: &Database, txn: &Txn, info: &SessionInfo, oid: u32, act: &Alter
                 if below {
                     if c.inh.no_inherit {
                         return Err(changes_inheritance(t, c, set));
+                    }
+                    if !set && !unchecked && c.inh.not_valid {
+                        return Err(not_valid(t, c));
                     }
                     let one = t.bound.is_some();
                     return edit(db, txn, info, oid, |t| {
@@ -966,6 +980,9 @@ pub fn apply(db: &Database, txn: &Txn, info: &SessionInfo, oid: u32, act: &Alter
                 }
                 if !c.inh.not_null.local && t.bound.is_none() {
                     edit(db, txn, info, oid, |t| column_mut(t, col).inh.not_null.local = true)?;
+                } else if set && c.inh.not_valid {
+                    // SET NOT NULL validates it
+                    return apply(db, txn, info, oid, &AlterAction::ValidateConstraint { name: not_null_name(t, c) }, only, from, notices);
                 }
                 return Ok(());
             }
@@ -979,7 +996,7 @@ pub fn apply(db: &Database, txn: &Txn, info: &SessionInfo, oid: u32, act: &Alter
                 no_inherit = true;
             }
             let given = from.map_or(given, |f| f.name.clone());
-            let tc = TableConstraint { not_null: true, columns: vec![col.clone()], name: given, ..Default::default() };
+            let tc = TableConstraint { not_null: true, columns: vec![col.clone()], name: given, not_valid: unchecked, ..Default::default() };
             run_one(db, txn, &cat, info, oid, &if set && !below { act.clone() } else { AlterAction::AddConstraint(tc) }, notices)?;
             if below || no_inherit {
                 edit(db, txn, info, oid, |t| {
@@ -1019,6 +1036,22 @@ pub fn apply(db: &Database, txn: &Txn, info: &SessionInfo, oid: u32, act: &Alter
         }
         AlterAction::AddConstraint(tc) => add_unique(db, txn, info, oid, tc, only, notices),
         AlterAction::ValidateConstraint { name: con } => {
+            // QueueNNConstraintValidation()
+            if let Some(c) = t.columns.iter().find(|c| c.not_null && not_null_name(t, c) == *con)
+                && c.inh.not_valid
+                && !c.inh.no_inherit
+                && !below
+            {
+                for (ch, _) in below_with_parents(&cat, t) {
+                    if only {
+                        return Err(bad("constraint must be validated on child tables too".into()));
+                    }
+                    let ct = cat.table_by_oid(ch).expect("a child of the table");
+                    let Some(x) = ct.columns.iter().find(|x| x.name == c.name && x.inh.not_valid) else { continue };
+                    let now = db.catalog(txn, info)?;
+                    run_one(db, txn, &now, info, ch, &AlterAction::ValidateConstraint { name: not_null_name(ct, x) }, notices)?;
+                }
+            }
             if let Some(c) = t.checks.iter().find(|c| c.name == *con)
                 && !c.no_inherit
                 && c.not_valid
@@ -1302,6 +1335,26 @@ fn drop_not_null(db: &Database, txn: &Txn, info: &SessionInfo, oid: u32, col: &s
     Ok(())
 }
 
+/// AdjustNotNullInheritance(): a constraint that is not valid is no good
+pub fn not_valid(t: &Table, c: &Column) -> PgError {
+    PgError::new(NOT_READY, format!("incompatible NOT VALID constraint \"{}\" on relation \"{}\"", not_null_name(t, c), names::bare(&t.name)))
+        .with_hint("You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT.")
+}
+
+/// verifyNotNullPKCompatible()
+pub fn check_primary_key_column(t: &Table, c: &Column) -> PgResult<()> {
+    let (what, hint) = if c.inh.no_inherit {
+        ("NO INHERIT", "You might need to make the existing constraint inheritable using ALTER TABLE ... ALTER CONSTRAINT ... INHERIT.")
+    } else if c.inh.not_valid {
+        ("NOT VALID", "You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT.")
+    } else {
+        return Ok(());
+    };
+    Err(PgError::new(NOT_READY, format!("cannot create primary key on column \"{}\"", c.name))
+        .with_detail(format!("The constraint \"{}\" on column \"{}\" of table \"{}\", marked {what}, is incompatible with a primary key.", not_null_name(t, c), c.name, names::bare(&t.name)))
+        .with_hint(hint))
+}
+
 /// AdjustNotNullInheritance(), and what ATExecSetNotNull() says
 fn changes_inheritance(t: &Table, c: &Column, set: bool) -> PgError {
     let m = format!("cannot change NO INHERIT status of NOT NULL constraint \"{}\" on relation \"{}\"", not_null_name(t, c), names::bare(&t.name));
@@ -1510,6 +1563,10 @@ fn merge_existing(p: &Table, c: &Table) -> PgResult<Table> {
             if x.inh.no_inherit {
                 let n = not_null_name(c, &c.columns[k]);
                 return pg_err!("42P17", "constraint \"{n}\" conflicts with non-inherited constraint on child table \"{name}\"");
+            }
+            if !pc.inh.not_valid && x.inh.not_valid {
+                let n = not_null_name(c, &c.columns[k]);
+                return pg_err!("42P17", "constraint \"{n}\" conflicts with NOT VALID constraint on child table \"{name}\"");
             }
             add(&mut x.inh.not_null);
         }

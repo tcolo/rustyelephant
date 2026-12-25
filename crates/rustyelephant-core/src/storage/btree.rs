@@ -12,6 +12,9 @@
 //!   16 items ...          8188 CRC-32C of bytes 0..8188
 //! leaf item:  key row, data row         (versions on disk are always frozen)
 //! inner page: child0 block u32, then (key row, child block u32) per separator
+//!
+//! Portions Copyright (c) 2021-2026, Oriole DB Inc.
+//! Portions Copyright (c) 2025-2026, Supabase Inc.
 
 use super::codec::{self, Key, Reader, cmp_keys};
 use crate::catalog::Row;

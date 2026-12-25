@@ -1,6 +1,9 @@
 //! PL/pgSQL's scanner, grammar and namespace: pl_scanner.c, pl_gram.y and
 //! the compile-time part of pl_comp.c and pl_funcs.c, as a recursive
 //! descent parser over the tokens of the SQL scanner.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::analyze::errpos;
 use crate::ast::{self, FetchDir, SelectItem, Statement};
@@ -168,7 +171,8 @@ pub enum Diag {
 /// fields in it
 #[derive(Debug, Clone)]
 pub enum Step {
-    Index(PExpr),
+    /// all in a row
+    Index(Vec<crate::ast::Sub<PExpr>>),
     Field(String),
 }
 
@@ -1514,7 +1518,20 @@ impl<'a> Gram<'a> {
         let mut path = vec![];
         loop {
             if self.eat("[") {
-                path.push(Step::Index(self.read_expr(&["]"], "]")?.0));
+                // [e], [l:u], [l:], [:u] or [:]
+                let mut sub = crate::ast::Sub { slice: self.eat(":"), lower: None, upper: None };
+                if !sub.slice {
+                    let (e, end) = self.read_expr(&["]", ":"], "]")?;
+                    sub.slice = end.sym(":");
+                    if sub.slice { sub.lower = Some(e) } else { sub.upper = Some(e) }
+                }
+                if sub.slice && !self.eat("]") {
+                    sub.upper = Some(self.read_expr(&["]"], "]")?.0);
+                }
+                match path.last_mut() {
+                    Some(Step::Index(s)) => s.push(sub),
+                    _ => path.push(Step::Index(vec![sub])),
+                }
             } else if self.eat(".") {
                 path.push(Step::Field(self.any_identifier()?));
             } else if self.eat(":=") || self.eat("=") {

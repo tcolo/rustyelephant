@@ -5,6 +5,9 @@
 //! the nodes below it, the conditions it checks and the columns that the
 //! nodes above it need ([`Coster::node`]). The formulas are in costsize.rs,
 //! the numbers of rows come from selfuncs.rs.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use super::*;
 use crate::optimizer::Settings;

@@ -5,6 +5,9 @@
 //! written. AFTER triggers run when the statement is done, after its
 //! foreign key actions (ri.rs), or at COMMIT if they are deferred
 //! constraint triggers.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::analyze::{Binder, SessionInfo, errpos};
 use crate::ast::{CreateTriggerStmt, Expr, Statement, TriggerSet, TriggerTiming};

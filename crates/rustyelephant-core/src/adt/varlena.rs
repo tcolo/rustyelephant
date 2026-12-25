@@ -3,6 +3,9 @@
 //!
 //! The older text functions that predate the module-by-module port (lower,
 //! upper, substr, lpad, ...) are still in funcs.rs.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::memory::append;
 use crate::error::{PgError, PgResult, code};

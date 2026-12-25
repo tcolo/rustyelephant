@@ -1,6 +1,9 @@
 //! gram.y: CreateRoleStmt, AlterRoleStmt, DropRoleStmt, GrantRoleStmt,
 //! GrantStmt, AlterDefaultPrivilegesStmt, ReassignOwnedStmt, DropOwnedStmt
 //! and RoleSpec (a part of the parser)
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use super::*;
 use crate::acl::Kind;

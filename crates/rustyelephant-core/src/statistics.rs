@@ -5,6 +5,9 @@
 //! rows are in the leaves of trees. The number of pages is the one that the
 //! rows would fill in PostgreSQL, so that its cost constants keep their
 //! meaning.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::analyze::SessionInfo;
 use crate::catalog::{Catalog, Row, Table};
@@ -271,7 +274,7 @@ pub fn var_size(d: &Datum) -> usize {
             if a.items.is_empty() {
                 return 16;
             }
-            let mut n = 24;
+            let mut n = align(16 + 8 * a.ndim(), 'd');
             if a.items.iter().any(Datum::is_null) {
                 n = align(n + a.items.len().div_ceil(8), 'd');
             }

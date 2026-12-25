@@ -13,6 +13,9 @@
 //! lock-free page reads; checkpoint images contain committed versions only,
 //! so the undo log never needs to be persisted; no compression, TOAST, or
 //! secondary trees.
+//!
+//! Portions Copyright (c) 2021-2026, Oriole DB Inc.
+//! Portions Copyright (c) 2025-2026, Supabase Inc.
 
 pub mod btree;
 pub mod codec;

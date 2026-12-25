@@ -1,5 +1,8 @@
 //! CREATE TABLE (LIKE table ...): transformTableLikeClause() and
 //! expandTableLikeClause() of parser/parse_utilcmd.c.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::acl::{Kind, Need, SELECT};
 use crate::analyze::{SessionInfo, errpos};

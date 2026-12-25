@@ -3,6 +3,9 @@
 //! DISTINCT and hashed subqueries. The hash values are not PostgreSQL's
 //! (partition.rs has those, for hash partitions); they need only be equal
 //! where compare_datums() says that the values are.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::adt::json::Jb;
 use crate::adt::rangetypes::Bound;

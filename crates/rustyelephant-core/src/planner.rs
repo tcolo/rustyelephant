@@ -15,6 +15,9 @@
 //! The numbers come from selfuncs.rs and costsize.rs. What a relation other
 //! than a table costs (a subquery, a function, a partitioned table) is what
 //! EXPLAIN would say of it.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::catalog::{Catalog, Table};
 use crate::costsize::{Config, Cost, IndexSize, Qual, btree_size, clamp_row_est};
@@ -270,7 +273,7 @@ impl Flat<'_> {
             BExpr::Const(d) => !d.is_null(),
             BExpr::Column(c) if inner(t) => {
                 let l = &self.leaves[leaf_of(&self.leaves, *c)];
-                matches!(&l.plan, Plan::SeqScan { table, .. } if self.cat.scanned(table).is_some_and(|t| t.columns.get(c - l.offset).is_some_and(|c| c.not_null)))
+                matches!(&l.plan, Plan::SeqScan { table, .. } if self.cat.scanned(table).is_some_and(|t| t.columns.get(c - l.offset).is_some_and(|c| c.never_null())))
             }
             _ => false,
         }
@@ -1074,7 +1077,7 @@ impl<'a> Planner<'a> {
                 add(&mut on_strict, &on);
                 let not_null = |c: usize| {
                     let l = &self.leaves[leaf_of(&self.leaves, c)];
-                    matches!(&l.plan, Plan::SeqScan { table, .. } if self.cat.scanned(table).is_some_and(|t| t.columns.get(c - l.offset).is_some_and(|c| c.not_null)))
+                    matches!(&l.plan, Plan::SeqScan { table, .. } if self.cat.scanned(table).is_some_and(|t| t.columns.get(c - l.offset).is_some_and(|c| c.never_null())))
                 };
                 let whole = matches!(right.shape, Shape::Leaf(_));
                 let missing = |c: &usize| right.has(leaf_of(&self.leaves, *c)) && (on_strict.contains(c) || (whole && not_null(*c)));
@@ -3147,6 +3150,16 @@ fn operator(name: &'static str, l: u32, r: u32) -> u32 {
     OPERATORS.with(|o| *o.borrow_mut().entry((name, l, r)).or_insert_with(find))
 }
 
+fn array_operator(op: crate::adt::arrays::ArrayOp) -> u32 {
+    use crate::adt::arrays::ArrayOp as A;
+    match op {
+        A::Overlap => 2750,
+        A::Contains => 2751,
+        A::Contained => 2752,
+        _ => 0,
+    }
+}
+
 /// The operator that a function of geo_ops.c implements
 pub(crate) fn geo_operator(op: crate::adt::geo::GeoOp, args: usize) -> u32 {
     static FOUND: std::sync::OnceLock<Vec<[u32; 2]>> = std::sync::OnceLock::new();
@@ -3280,6 +3293,7 @@ pub fn to_node(e: &BExpr, ty: &dyn Fn(usize) -> DataType) -> Node {
             }
         }
         BExpr::Func { func: ScalarFunc::Range(op), args, .. } if args.len() == 2 && range_operator(*op).is_some() => compare(range_operator(*op).unwrap_or_default(), &args[0], &args[1]),
+        BExpr::Func { func: ScalarFunc::Array(op), args, ty: t } if array_operator(*op) != 0 => Node::OpExpr { opno: array_operator(*op), ret: t.oid(), args: all(args) },
         BExpr::Func { func: ScalarFunc::Geo(op), args, ty: t } if geo_operator(*op, args.len()) != 0 => Node::OpExpr { opno: geo_operator(*op, args.len()), ret: t.oid(), args: all(args) },
         BExpr::IsDistinct { left, right, negated } => {
             let Node::OpExpr { opno, args, .. } = compare("=", left, right) else { unreachable!() };

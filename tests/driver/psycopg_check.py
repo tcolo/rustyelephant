@@ -133,6 +133,15 @@ def workload(port):
             log(("dt-expr", binary, bc.fetchall()))
             bc.execute("SELECT id FROM ev WHERE at > %s ORDER BY id", (dt.datetime(2000, 1, 1, tzinfo=dt.timezone.utc),))
             log(("dt-filter", binary, bc.fetchall()))
+        # arrays with several dimensions, both ways
+        for binary in (False, True):
+            bc = c.cursor(binary=binary)
+            f = "%b" if binary else "%s"
+            for v, ty in (([[1, 2], [3, 4]], "int4[]"), ([[[1], [None]]], "int8[]"), ([["a", None], ["b,", '"']], "text[]"), ([[1.5, 2.5]], "float8[]"), ([], "int4[]"), ([None, 1], "int4[]")):
+                bc.execute(f"SELECT {f}::{ty}, array_dims({f}::{ty}), {f}::{ty}::text", (v, v, v))
+                log(("array", binary, ty, bc.fetchall()))
+            bc.execute("SELECT '[0:1][5:6]={{1,2},{3,4}}'::int[], ('{{1,2},{3,4}}'::int[])[2:2]")
+            log(("array-out", binary, bc.fetchall()))
         cur.execute("SELECT date 'infinity', timestamp '2024-01-01 10:00:00.5', interval '1 year 2 mons'")
         try:
             log(("dt-special", cur.fetchall()))

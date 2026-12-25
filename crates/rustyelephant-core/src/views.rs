@@ -5,6 +5,9 @@
 //!
 //! A view is stored as its query's SQL text plus its column names and
 //! types; every query that reads it binds that text as a subquery.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -6,6 +6,9 @@
 //! the catalog's keys in their place, so that everything after it needs no
 //! search path. In a stored definition a name without a schema is one of
 //! public, always: it does not depend on who reads it.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::analyze::SessionInfo;
 use crate::ast::*;

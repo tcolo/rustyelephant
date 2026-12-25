@@ -9,6 +9,9 @@
 //! again. If a committed change is newer than the snapshot, a READ
 //! COMMITTED statement (or a single statement outside a block) runs again
 //! with a new one, and others fail with a serialization error (40001).
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::names;
 use crate::analyze::{Binder, SessionInfo};
@@ -2221,6 +2224,11 @@ fn rows_by_index_ranges(storage: &Storage, txn: &Txn, t: &Table, index: &str, ra
 }
 
 impl Session {
+    /// ProcNumber: pg_temp_N is its schema
+    pub fn number(&self) -> i32 {
+        self.info.temp.schema.strip_prefix("pg_temp_").and_then(|n| n.parse().ok()).unwrap_or(-1)
+    }
+
     fn open_cursors(&self) -> std::sync::MutexGuard<'_, Cursors> {
         self.cursors.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -4376,7 +4384,7 @@ fn column_from_def(cd: &crate::ast::ColumnDef, ty: DataType, table: &str, valida
         None
     };
     let default = cd.default.as_ref().map(canonical_default);
-    Ok(Column { name: cd.name.clone(), ty, not_null: cd.not_null, default, generated: cd.generated, serial: cd.serial, identity, seq, not_null_name: cd.not_null_name.clone(), inh: crate::catalog::ColInherit { column: cd.inherited, not_null: cd.not_null_inherited, no_inherit: cd.not_null_no_inherit, identity: false } })
+    Ok(Column { name: cd.name.clone(), ty, not_null: cd.not_null, default, generated: cd.generated, serial: cd.serial, identity, seq, not_null_name: cd.not_null_name.clone(), inh: crate::catalog::ColInherit { column: cd.inherited, not_null: cd.not_null_inherited, no_inherit: cd.not_null_no_inherit, not_valid: cd.not_null_not_valid, identity: false } })
 }
 
 /// A default as stored: nextval() names its sequence without a schema,
@@ -7030,7 +7038,7 @@ pub(crate) fn table_sql(t: &Table) -> String {
         } else if !c.not_null && c.serial {
             s.push_str(" NULL");
         }
-        if c.not_null && (c.inh.no_inherit || c.inh.not_null != Default::default()) {
+        if c.not_null && (c.inh.no_inherit || c.inh.not_valid || c.inh.not_null != Default::default()) {
             if !s.ends_with(" NOT NULL") {
                 s.push_str(" NOT NULL");
             }
@@ -7038,6 +7046,9 @@ pub(crate) fn table_sql(t: &Table) -> String {
                 s.push_str(" NO INHERIT");
             }
             s.push_str(&inherited_sql(&c.inh.not_null));
+            if c.inh.not_valid {
+                s.push_str(" UNVALIDATED");
+            }
         }
         match c.identity {
             Some('a') => s.push_str(" GENERATED ALWAYS AS IDENTITY"),
@@ -7229,6 +7240,9 @@ fn add_unique(cat: &Catalog, t: &mut Table, cols: Vec<usize>, tc: &TableConstrai
     };
     if primary {
         for &c in &cols {
+            if t.columns[c].not_null {
+                crate::inherit::check_primary_key_column(t, &t.columns[c])?;
+            }
             t.columns[c].not_null = true;
         }
     } else {
@@ -7296,8 +7310,15 @@ fn check_replica_identity(cat: &Catalog, t: &Table, name: &str) -> PgResult<()> 
     if more.pred.is_some() {
         return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot use partial index \"{name}\" as replica identity");
     }
-    if let Some(&c) = i.columns.iter().find(|&&c| !t.columns[c].not_null) {
-        return pg_err!(code::WRONG_OBJECT_TYPE, "index \"{name}\" cannot be used as replica identity because column \"{}\" is nullable", t.columns[c].name);
+    for c in i.columns.iter().map(|&c| &t.columns[c]) {
+        if !c.not_null {
+            return pg_err!(code::WRONG_OBJECT_TYPE, "index \"{name}\" cannot be used as replica identity because column \"{}\" is nullable", c.name);
+        }
+        if c.inh.not_valid {
+            return Err(PgError::new("55000", format!("cannot use index \"{name}\" as replica identity"))
+                .with_detail(format!("The constraint \"{}\" on column \"{}\" is marked NOT VALID.", crate::syscat::not_null_name(t, c), c.name))
+                .with_hint("You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT."));
+        }
     }
     Ok(())
 }
@@ -7503,6 +7524,9 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 let i = col_of(&t, &tc.columns[0])?;
                 if t.columns[i].not_null {
                     let existing = crate::syscat::not_null_name(&t, &t.columns[i]);
+                    if !tc.not_valid && t.columns[i].inh.not_valid {
+                        return Err(crate::inherit::not_valid(&t, &t.columns[i]));
+                    }
                     if let Some(n) = tc.name.as_ref().filter(|n| **n != existing) {
                         return Err(PgError::new(
                             "55000",
@@ -7518,7 +7542,9 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                     }
                     t.columns[i].not_null = true;
                     t.columns[i].not_null_name = tc.name.clone();
-                    check_nulls = true;
+                    t.columns[i].inh.not_valid = tc.not_valid;
+                    t.columns[i].inh.no_inherit = tc.no_inherit;
+                    check_nulls |= !tc.not_valid;
                 }
             }
             AlterAction::AddConstraint(tc) if tc.check.is_some() || tc.fk.is_some() => {
@@ -7538,6 +7564,9 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                         f.not_valid = false;
                         verify_fkeys.push(name.clone());
                     }
+                } else if let Some(i) = t.columns.iter().position(|c| c.not_null && crate::syscat::not_null_name(&t, c) == *name) {
+                    check_nulls |= t.columns[i].inh.not_valid;
+                    t.columns[i].inh.not_valid = false;
                 } else if own_constraint_names(&t).contains(name) {
                     return pg_err!(code::WRONG_OBJECT_TYPE, "constraint \"{name}\" of relation \"{}\" is not a foreign key, check, or not-null constraint", t.name);
                 } else {
@@ -7752,6 +7781,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 }
                 in_replica_identity(&t, i)?;
                 t.columns[i].not_null = false;
+                t.columns[i].inh.not_valid = false;
                 t.columns[i].not_null_name = None;
             }
             AlterAction::DropConstraint { name, .. } if t.checks.iter().any(|c| &c.name == name) => {
@@ -7964,6 +7994,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                     t.columns[i].not_null_name = None;
                 }
                 t.columns[i].not_null = *not_null;
+                t.columns[i].inh.not_valid = false;
                 check_nulls |= *not_null;
             }
             AlterAction::RenameColumn { from, to } => {
@@ -8139,7 +8170,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
             };
             if check_nulls {
                 for (c, d) in t.columns.iter().zip(&new_row) {
-                    if c.not_null && d.is_null() && c.generated != Some(crate::generated::VIRTUAL) {
+                    if c.never_null() && d.is_null() && c.generated != Some(crate::generated::VIRTUAL) {
                         return pg_err!(code::NOT_NULL_VIOLATION, "column \"{}\" of relation \"{}\" contains null values", c.name, t.name);
                     }
                 }

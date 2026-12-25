@@ -4,6 +4,9 @@
 //! that use it are in ../datetime.rs.
 //!
 //! As in PostgreSQL, offsets (`tz`) are in seconds west of UTC here.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use super::formatting_dch::{date2j, j2date};
 use super::tznames::{self, Abbrev};

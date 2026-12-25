@@ -6,6 +6,9 @@
 //! The statement is analyzed against the view's columns. Then each column
 //! is replaced by its expression over the base table's row, so that the
 //! executor only ever sees the base table.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::analyze::{Binder, SessionInfo, contains_agg, contains_window};
 use crate::ast::{Expr, FromItem, SelectItem};

@@ -14,6 +14,42 @@
 //! - back references and lookahead/lookbehind constraints are reported as
 //!   not implemented;
 //! - basic regular expressions (the 'b' flag) are not implemented.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
+//!
+//! The lexer and the parse routines are a translation to Rust, changed to
+//! write the regex crate's syntax, of regc_lex.c and regcomp.c, which bear
+//! this notice:
+//!
+//! Copyright (c) 1998, 1999 Henry Spencer.  All rights reserved.
+//!
+//! Development of this software was funded, in part, by Cray Research Inc.,
+//! UUNET Communications Services Inc., Sun Microsystems Inc., and Scriptics
+//! Corporation, none of whom are responsible for the results.  The author
+//! thanks all of them.
+//!
+//! Redistribution and use in source and binary forms -- with or without
+//! modification -- are permitted for any purpose, provided that
+//! redistributions in source form retain this entire copyright notice and
+//! indicate the origin and nature of any modifications.
+//!
+//! I'd appreciate being given credit for this package in the documentation
+//! of software which uses it, but that is not a requirement.
+//!
+//! THIS SOFTWARE IS PROVIDED ``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES,
+//! INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY
+//! AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL
+//! HENRY SPENCER BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+//! EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+//! PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS;
+//! OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+//! WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
+//! OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF
+//! ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//!
+//! The names of character classes are from regc_locale.c, which was developed
+//! by the Tcl developers; licenses/regex.txt has their notice.
 
 use crate::memory::append;
 use crate::error::{PgError, PgResult, code};

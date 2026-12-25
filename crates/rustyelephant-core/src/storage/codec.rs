@@ -231,13 +231,33 @@ pub fn encode_datum(out: &mut Vec<u8>, d: &Datum) {
             out.push(T_ARRAY);
             out.extend_from_slice(&a.lower.to_le_bytes());
             out.extend_from_slice(&a.elem_oid.to_le_bytes());
-            out.push(a.vector as u8);
+            put_dims(out, a);
             out.extend_from_slice(&(a.items.len() as u32).to_le_bytes());
             for it in &a.items {
                 encode_datum(out, it);
             }
         }
     }
+}
+
+/// 0: one dimension, 1: a vector, 2 to 6: so many dimensions, and what they are
+pub fn put_dims(out: &mut Vec<u8>, a: &crate::types::ArrayVal) {
+    let Some(d) = &a.dims else { return out.push(a.vector as u8) };
+    out.push(d.len() as u8);
+    for (len, lower) in d.iter() {
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&lower.to_le_bytes());
+    }
+}
+
+#[allow(clippy::type_complexity)]
+pub fn get_dims(r: &mut Reader) -> Option<(bool, Option<Box<[(i32, i32)]>>)> {
+    let n = r.u8()?;
+    if n < 2 {
+        return Some((n == 1, None));
+    }
+    let mut int = || Some(i32::from_le_bytes(r.take(4)?.try_into().ok()?));
+    Some((false, Some((0..n).map(|_| Some((int()?, int()?))).collect::<Option<_>>()?)))
 }
 
 pub fn decode_datum(r: &mut Reader) -> Option<Datum> {
@@ -271,13 +291,13 @@ pub fn decode_datum(r: &mut Reader) -> Option<Datum> {
         T_ARRAY => {
             let lower = i32::from_le_bytes(r.take(4)?.try_into().ok()?);
             let elem_oid = u32::from_le_bytes(r.take(4)?.try_into().ok()?);
-            let vector = r.u8()? != 0;
+            let (vector, dims) = get_dims(r)?;
             let n = u32::from_le_bytes(r.take(4)?.try_into().ok()?) as usize;
             let mut items = Vec::with_capacity(n.min(4096));
             for _ in 0..n {
                 items.push(decode_datum(r)?);
             }
-            Datum::Array(std::sync::Arc::new(crate::types::ArrayVal { lower, items, elem_oid, vector }))
+            Datum::Array(std::sync::Arc::new(crate::types::ArrayVal { lower, items, elem_oid, vector, dims }))
         }
         T_BIT => {
             let len = u32::from_le_bytes(r.take(4)?.try_into().ok()?) as usize;

@@ -2,6 +2,9 @@
 //! thread looks at the tables every autovacuum_naptime and analyzes those
 //! of which many rows have changed since the last time. There is nothing to
 //! vacuum in this storage.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::catalog::{Catalog, Row, Table};
 use crate::engine::{Database, Session};
@@ -186,6 +189,7 @@ fn worker(db: &Arc<Database>) {
     if todo.is_empty() {
         return;
     }
+    let _ = activity.number.set(s.number());
     let _backend = Backend::register(&s.interrupt, activity);
     todo.sort_by(|a, b| b.0.total_cmp(&a.0));
     for (_, oid) in todo {

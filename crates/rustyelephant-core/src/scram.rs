@@ -1,6 +1,9 @@
 //! Passwords: ports of common/scram-common.c, the server's side of
 //! libpq/auth-scram.c, and libpq/crypt.c. Without channel binding, which
 //! needs TLS.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::adt::bytea::sha256;
 use crate::error::{PgError, PgResult, code};

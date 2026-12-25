@@ -2,10 +2,8 @@ rustyelephant — a Rust port of PostgreSQL
 
 Copyright (c) 2026, the rustyelephant contributors
 
-Portions Copyright (c) 2021-2026, Oriole DB Inc. and Supabase
-  (storage engine design and structures ported from OrioleDB, which is
-  dual-licensed under the Apache License 2.0 and the PostgreSQL License;
-  this port uses it under the PostgreSQL License)
+Portions Copyright (c) 2021-2026, Oriole DB Inc.
+Portions Copyright (c) 2025-2026, Supabase Inc.
 Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 Portions Copyright (c) 1994, The Regents of the University of California
 
@@ -25,3 +23,45 @@ INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND
 FITNESS FOR A PARTICULAR PURPOSE. THE SOFTWARE PROVIDED HEREUNDER IS ON AN
 "AS IS" BASIS, AND THE AUTHORS AND COPYRIGHT HOLDERS HAVE NO OBLIGATIONS TO
 PROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR MODIFICATIONS.
+
+--------------------------------------------------------------------------
+
+rustyelephant contains code ported from PostgreSQL, whose license is:
+
+PostgreSQL Database Management System
+(also known as Postgres, formerly known as Postgres95)
+
+Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+
+Portions Copyright (c) 1994, The Regents of the University of California
+
+Permission to use, copy, modify, and distribute this software and its
+documentation for any purpose, without fee, and without a written agreement
+is hereby granted, provided that the above copyright notice and this
+paragraph and the following two paragraphs appear in all copies.
+
+IN NO EVENT SHALL THE UNIVERSITY OF CALIFORNIA BE LIABLE TO ANY PARTY FOR
+DIRECT, INDIRECT, SPECIAL, INCIDENTAL, OR CONSEQUENTIAL DAMAGES, INCLUDING
+LOST PROFITS, ARISING OUT OF THE USE OF THIS SOFTWARE AND ITS
+DOCUMENTATION, EVEN IF THE UNIVERSITY OF CALIFORNIA HAS BEEN ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+THE UNIVERSITY OF CALIFORNIA SPECIFICALLY DISCLAIMS ANY WARRANTIES,
+INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY
+AND FITNESS FOR A PARTICULAR PURPOSE.  THE SOFTWARE PROVIDED HEREUNDER IS
+ON AN "AS IS" BASIS, AND THE UNIVERSITY OF CALIFORNIA HAS NO OBLIGATIONS TO
+PROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR MODIFICATIONS.
+
+--------------------------------------------------------------------------
+
+Code from other projects, with the full notices in the licenses directory:
+
+- OrioleDB (storage engine), which is dual-licensed under the Apache License
+  2.0 and the PostgreSQL License and used here under the PostgreSQL License:
+  licenses/OrioleDB.txt, and Supabase's patent grant for OrioleDB:
+  licenses/OrioleDB-PATENTS.txt
+- Henry Spencer's regular expression package, with parts by the Tcl
+  developers, by way of PostgreSQL's src/backend/regex: licenses/regex.txt
+- Ryu by Ulf Adams (output format of floating-point numbers), by way of
+  PostgreSQL's src/common, under the Boost Software License:
+  licenses/Ryu.txt

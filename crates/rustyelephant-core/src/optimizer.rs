@@ -8,6 +8,9 @@
 //! ([`Want`]): their order, how many of them, and which columns.
 //!
 //! The matching of conditions with indexes (indxpath.c) is here, too.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::catalog::{Catalog, Table};
 use crate::plan::*;
@@ -1313,7 +1316,7 @@ pub(crate) fn null_tests(q: BExpr, input: &Plan, cat: &Catalog) -> BExpr {
     let Some(t) = (if rel.system || rel.cte { None } else { cat.tables.get(&rel.name) }) else { return q };
     // (the tables below have it only if they inherit it)
     let below = matches!(input, Plan::Append(_));
-    let known = |c: usize| t.columns.get(c).is_some_and(|c| c.not_null && !(below && c.inh.no_inherit));
+    let known = |c: usize| t.columns.get(c).is_some_and(|c| c.never_null() && !(below && c.inh.no_inherit));
     fn walk(q: BExpr, known: &dyn Fn(usize) -> bool) -> BExpr {
         let is = |x: &BExpr, v: bool| *x == BExpr::Const(Datum::Bool(v));
         match q {

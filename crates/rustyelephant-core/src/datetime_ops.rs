@@ -1,5 +1,8 @@
 //! Date/time operators and functions (pg_operator / pg_proc entries for the
 //! datetime types), plus to_char/to_timestamp/to_date (formatting.c subset).
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::datetime::*;
 use crate::error::{PgError, PgResult, code};

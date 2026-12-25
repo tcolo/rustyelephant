@@ -40,6 +40,8 @@ pub struct Activity {
     pub address: Option<std::net::SocketAddr>,
     /// backend_type
     pub kind: &'static str,
+    /// its number, which is also that of its temporary schema
+    pub number: std::sync::OnceLock<i32>,
     state: Mutex<Doing>,
 }
 
@@ -61,7 +63,7 @@ pub struct Doing {
 impl Activity {
     pub fn new(pid: i32, role: u32, address: Option<std::net::SocketAddr>) -> Activity {
         let now = crate::datetime::now_usecs();
-        Activity { pid, role, start: now, address, kind: "client backend", state: Mutex::new(Doing { state: "idle", state_change: now, ..Doing::default() }) }
+        Activity { pid, role, start: now, address, kind: "client backend", number: Default::default(), state: Mutex::new(Doing { state: "idle", state_change: now, ..Doing::default() }) }
     }
 
     /// A process of the server's own: it has no role

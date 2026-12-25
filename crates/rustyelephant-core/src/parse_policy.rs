@@ -1,4 +1,7 @@
 //! CREATE POLICY and ALTER POLICY (gram.y)
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use super::*;
 use crate::policy::Clause;

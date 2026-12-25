@@ -1,5 +1,8 @@
 //! The abbreviations of time zones in src/timezone/tznames/Default
 //! (PostgreSQL 19.0), sorted.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Abbrev {

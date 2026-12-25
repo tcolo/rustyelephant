@@ -149,6 +149,7 @@ impl Backend {
         let mut s = Session::new(self.db.clone(), user);
         s.info.pid = pid;
         let activity = Arc::new(rustyelephant_core::interrupt::Activity::new(pid, login.oid, Some(client.socket_addr())));
+        let _ = activity.number.set(s.number());
         s.info.activity = activity.clone();
         s.logged_in(&login);
         // process_startup_options(): the switches, then the other settings
@@ -508,13 +509,13 @@ fn datum_send(d: &Datum) -> Option<Vec<u8>> {
         Datum::Array(a) => {
             // array_send: ndim, has-null flag, element type, dims, elements
             let mut b = Vec::new();
-            let ndim: i32 = if a.items.is_empty() { 0 } else { 1 };
-            b.extend_from_slice(&ndim.to_be_bytes());
+            let dims = a.dimensions();
+            b.extend_from_slice(&(dims.len() as i32).to_be_bytes());
             b.extend_from_slice(&(a.items.iter().any(|x| x.is_null()) as i32).to_be_bytes());
             b.extend_from_slice(&a.elem_oid.to_be_bytes());
-            if ndim == 1 {
-                b.extend_from_slice(&(a.items.len() as i32).to_be_bytes());
-                b.extend_from_slice(&a.lower.to_be_bytes());
+            for (len, lower) in dims {
+                b.extend_from_slice(&len.to_be_bytes());
+                b.extend_from_slice(&lower.to_be_bytes());
             }
             for it in &a.items {
                 match datum_send(it) {
@@ -624,21 +625,28 @@ fn json_recv(b: &[u8], ty: &DataType, binary: bool) -> Result<Datum, PgError> {
     rustyelephant_core::types::datum_from_text(s, ty)
 }
 
-/// array_recv for one-dimensional arrays of simple element types.
+/// array_recv for arrays of simple element types.
 fn array_recv(elem: &DataType, b: &[u8]) -> Option<Datum> {
     let i32at = |i: usize| b.get(i..i + 4).map(|x| i32::from_be_bytes(x.try_into().unwrap()));
     let ndim = i32at(0)?;
     let mut items = Vec::new();
-    let mut lower = 1;
     if ndim == 0 {
         return Some(rustyelephant_core::types::ArrayVal::new(items, elem));
     }
-    if ndim != 1 {
+    if !(1..=6).contains(&ndim) {
         return None;
     }
-    let n = i32at(12)? as usize;
-    lower = i32at(16).unwrap_or(lower);
-    let mut pos = 20;
+    let mut dims = Vec::new();
+    let mut n = 1i64;
+    for k in 0..ndim as usize {
+        let (len, lower) = (i32at(12 + 8 * k)?, i32at(16 + 8 * k)?);
+        n = n.saturating_mul(len as i64);
+        if len < 0 || n > 134_217_727 || lower.checked_add(len).is_none() {
+            return None;
+        }
+        dims.push((len, lower));
+    }
+    let mut pos = 12 + 8 * ndim as usize;
     for _ in 0..n {
         let len = i32at(pos)?;
         pos += 4;
@@ -654,7 +662,7 @@ fn array_recv(elem: &DataType, b: &[u8]) -> Option<Datum> {
     if pos != b.len() {
         return None;
     }
-    Some(Datum::Array(std::sync::Arc::new(rustyelephant_core::types::ArrayVal { lower, items, elem_oid: elem.oid(), vector: false })))
+    Some(Datum::Array(std::sync::Arc::new(rustyelephant_core::types::ArrayVal::with_dims(items, &dims, elem.oid()))))
 }
 
 /// The receive functions of what arrays and ranges are of

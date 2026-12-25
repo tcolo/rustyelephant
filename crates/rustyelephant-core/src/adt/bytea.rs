@@ -7,6 +7,9 @@
 //! convert / convert_from / convert_to (mbutils.c, for UTF8, LATIN1 and
 //! SQL_ASCII), and the hash functions md5, sha224..sha512 (cryptohashfuncs.c)
 //! and crc32 / crc32c.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use std::cell::Cell;
 use std::sync::Arc;

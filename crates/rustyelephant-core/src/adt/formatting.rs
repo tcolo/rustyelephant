@@ -12,6 +12,9 @@
 //! localeconv() has empty signs, decimal point ".", no thousands separator
 //! and no currency symbol, so NUM_prepare_locale() always arrives at "-",
 //! "+", ".", "," and " ".
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::error::{PgError, PgResult, code};
 use crate::numeric::Numeric;

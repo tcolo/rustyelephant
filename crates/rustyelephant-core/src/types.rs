@@ -1,6 +1,9 @@
 //! Data types and datums. Mirrors the role of src/backend/utils/adt/*:
 //! each type has an input function (text -> datum), an output function
 //! (datum -> text), comparison and cast rules.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::error::{PgError, PgResult, code};
 use crate::datetime::Interval;
@@ -146,18 +149,21 @@ pub struct ArrayVal {
     pub items: Vec<Datum>,
     pub elem_oid: u32,
     pub vector: bool,
+    /// the length and the lower bound of each dimension, if there are more
+    /// than one; `items` has the elements in their order then
+    pub dims: Option<Box<[(i32, i32)]>>,
 }
 
 impl ArrayVal {
     pub fn new(items: Vec<Datum>, elem: &DataType) -> Datum {
-        Datum::Array(std::sync::Arc::new(ArrayVal { lower: 1, items, elem_oid: elem.oid(), vector: false }))
+        Datum::Array(std::sync::Arc::new(ArrayVal { lower: 1, items, elem_oid: elem.oid(), vector: false, dims: None }))
     }
     pub fn get(&self, i: i64) -> Datum {
         let k = i - self.lower as i64;
-        if k < 0 { Datum::Null } else { self.items.get(k as usize).cloned().unwrap_or(Datum::Null) }
+        if k < 0 || self.dims.is_some() { Datum::Null } else { self.items.get(k as usize).cloned().unwrap_or(Datum::Null) }
     }
     pub fn upper(&self) -> i32 {
-        self.lower + self.items.len() as i32 - 1
+        self.lower + self.dims.as_ref().map_or(self.items.len() as i32, |d| d[0].0) - 1
     }
 }
 
@@ -268,11 +274,11 @@ impl DataType {
                     return Some(DataType::Geo(g));
                 }
                 let elem = crate::pgcat::get_element_type(oid);
-                if elem == 0 || elem == 22 || elem == 30 {
+                if elem == 0 {
                     return None;
                 }
                 let e = DataType::from_oid(elem)?;
-                if e.is_array() || e == DataType::Unknown {
+                if matches!(e, DataType::Array(_)) || e == DataType::Unknown {
                     return None;
                 }
                 DataType::Array(Box::new(e))
@@ -899,14 +905,21 @@ pub fn array_out(a: &ArrayVal) -> String {
     }
     let delim = delimiter(a.elem_oid);
     let mut out = String::new();
-    if a.lower != 1 && !a.items.is_empty() {
-        out.push_str(&format!("[{}:{}]=", a.lower, a.upper()));
+    let dims = a.dimensions();
+    if dims.iter().any(|d| d.1 != 1) {
+        dims.iter().for_each(|d| out.push_str(&format!("[{}:{}]", d.1, d.1 + d.0 - 1)));
+        out.push('=');
     }
-    out.push('{');
+    if dims.is_empty() {
+        out.push_str("{}");
+    }
+    // how many elements there are in the arrays of each level
+    let sizes: Vec<usize> = (0..dims.len()).map(|k| dims[k..].iter().map(|d| d.0 as usize).product()).collect();
     for (i, d) in a.items.iter().enumerate() {
         if i > 0 {
             out.push(delim);
         }
+        sizes.iter().filter(|n| i % **n == 0).for_each(|_| out.push('{'));
         match d.to_text() {
             None => out.push_str("NULL"),
             Some(t) => {
@@ -927,13 +940,13 @@ pub fn array_out(a: &ArrayVal) -> String {
                 }
             }
         }
+        sizes.iter().filter(|n| (i + 1) % **n == 0).for_each(|_| out.push('}'));
     }
-    out.push('}');
     out
 }
 
 /// array_in(): ReadArrayDimensions(), ReadArrayStr() and
-/// ReadArrayToken() of arrayfuncs.c, for arrays of one dimension
+/// ReadArrayToken() of arrayfuncs.c
 pub fn array_in(s: &str, elem: &DataType, elem_in: &mut dyn FnMut(&str) -> PgResult<Datum>) -> PgResult<Datum> {
     let delim = delimiter(elem.oid());
     let bad = |detail: &str| PgError::new(code::INVALID_TEXT_REPRESENTATION, format!("malformed array literal: \"{s}\"")).with_detail(detail);
@@ -1102,11 +1115,11 @@ pub fn array_in(s: &str, elem: &DataType, elem_in: &mut dyn FnMut(&str) -> PgRes
     if !p.trim_start_matches(space).is_empty() {
         return Err(bad("Junk after closing right brace."));
     }
-    if !items.is_empty() && lens.len() > 1 {
-        return pg_err!(code::FEATURE_NOT_SUPPORTED, "multidimensional arrays are not implemented yet");
+    let bounds: Vec<(i32, i32)> = lens.iter().enumerate().map(|(k, l)| (l.unwrap_or(0) as i32, dims.get(k).map_or(1, |d| d.0))).collect();
+    if items.is_empty() {
+        return Ok(ArrayVal::new(items, elem));
     }
-    let lower = if items.is_empty() { 1 } else { dims.first().map_or(1, |d| d.0) };
-    Ok(Datum::Array(std::sync::Arc::new(ArrayVal { lower, items, elem_oid: elem.oid(), vector: false })))
+    Ok(Datum::Array(std::sync::Arc::new(ArrayVal::with_dims(items, &bounds, elem.oid()))))
 }
 
 /// int2vector / oidvector input: space-separated, zero-based.
@@ -1116,7 +1129,7 @@ pub fn vector_in(s: &str, ty: &DataType) -> PgResult<Datum> {
     for w in s.split_whitespace() {
         items.push(datum_from_text(w, &elem)?);
     }
-    Ok(Datum::Array(std::sync::Arc::new(ArrayVal { lower: 0, items, elem_oid: elem.oid(), vector: true })))
+    Ok(Datum::Array(std::sync::Arc::new(ArrayVal { lower: 0, items, elem_oid: elem.oid(), vector: true, dims: None })))
 }
 
 fn oid_in(s: &str, ty: &DataType) -> PgResult<u32> {
@@ -1368,7 +1381,7 @@ pub fn cast_datum(d: Datum, from: &DataType, to: &DataType, explicit: bool) -> P
             for it in &a.items {
                 items.push(cast_datum(it.clone(), &fe, e, explicit)?);
             }
-            return Ok(Datum::Array(std::sync::Arc::new(ArrayVal { lower: a.lower, items, elem_oid: e.oid(), vector: false })));
+            return Ok(Datum::Array(std::sync::Arc::new(a.like(items, e.oid()))));
         }
         _ => {}
     }
@@ -1565,7 +1578,7 @@ pub fn compare_datums(a: &Datum, b: &Datum) -> Ordering {
                     return c;
                 }
             }
-            x.items.len().cmp(&y.items.len())
+            x.items.len().cmp(&y.items.len()).then_with(|| if x.vector || y.vector { Ordering::Equal } else { crate::adt::arrays::cmp_dims(x, y) })
         }
         // record_cmp(): field by field, NULLs equal and last
         (Datum::Jsonb(x), Datum::Jsonb(y)) => crate::adt::json::cmp(x, y),

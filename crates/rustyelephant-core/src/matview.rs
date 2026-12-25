@@ -4,6 +4,9 @@
 //! A materialized view is a table that keeps its query (catalog::MatView):
 //! storage, scans, indexes, statistics and privileges are those of a table,
 //! dependencies and pg_get_viewdef() those of a view (Catalog::rule()).
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use std::cell::Cell;
 use std::collections::HashMap;

@@ -1,5 +1,8 @@
 //! What the catalogs show of roles, owners and privileges, and the
 //! functions that ask about them (utils/adt/acl.c).
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::acl::*;
 use crate::analyze::SessionInfo;

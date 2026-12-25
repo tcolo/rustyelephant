@@ -5,6 +5,9 @@
 //! that calls the function, or again when the type of a variable in it or
 //! the catalog has changed. A statement's rows are fetched before anything
 //! is done with them.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use super::gram::*;
 use crate::analyze::{Binder, SessionInfo};
@@ -19,6 +22,8 @@ use crate::pgcat;
 use crate::datetime_ops::DtOp;
 use crate::plan::{BExpr, OutputColumn, Query, ScalarFunc};
 use crate::storage::{Storage, Txn, WAIT_SQLSTATE};
+use crate::adt::arrays;
+use crate::ast::Sub;
 use crate::types::{ArrayVal, DataType, Datum, RecordVal, RowDesc};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -453,7 +458,7 @@ pub fn call_trigger(func: &Arc<crate::functions::Function>, data: &crate::trigge
     let d = &data.trigger.def;
     let text = |s: &str| Val::Datum(Datum::Text(s.to_string()));
     let record = |r: Option<&Row>| Val::Rec(r.map(|r| Arc::new(RecordVal::new(r.clone(), data.desc.clone()))));
-    let argv = ArrayVal { lower: 0, items: d.args.iter().cloned().map(Datum::Text).collect(), elem_oid: DataType::Text.oid(), vector: false };
+    let argv = ArrayVal { lower: 0, items: d.args.iter().cloned().map(Datum::Text).collect(), elem_oid: DataType::Text.oid(), vector: false, dims: None };
     let values = [
         ("new", record(data.new)),
         ("old", record(data.old)),
@@ -1582,7 +1587,7 @@ impl<'a> Exec<'a> {
                 let (DataType::Array(elem), Datum::Array(a)) = (&t, &v) else {
                     return pg_err!(code::DATATYPE_MISMATCH, "FOREACH expression must yield an array, not type {}", t.name());
                 };
-                let dims = i64::from(!a.items.is_empty());
+                let dims = a.ndim() as i64;
                 if *slice > dims {
                     return pg_err!(code::ARRAY_SUBSCRIPT_ERROR, "slice dimension ({slice}) is out of the valid range 0..{dims}");
                 }
@@ -1593,7 +1598,7 @@ impl<'a> Exec<'a> {
                 if *slice == 0 && is_array {
                     return pg_err!(code::DATATYPE_MISMATCH, "FOREACH loop variable must not be of an array type");
                 }
-                let items: Vec<Datum> = if *slice > 0 { vec![v.clone()] } else { a.items.clone() };
+                let items: Vec<Datum> = a.slices(*slice as usize);
                 let ty = if *slice > 0 { t.clone() } else { (**elem).clone() };
                 let mut result = Rc_::Ok;
                 let mut found = false;
@@ -1848,24 +1853,46 @@ impl<'a> Exec<'a> {
                 vals[i] = self.store_part(part, &desc[i].1, rest, expr, f)?;
                 RecordVal::of_type(vals, typ)
             }
-            [Step::Index(ix), rest @ ..] => {
+            [Step::Index(subs), rest @ ..] => {
                 let DataType::Array(elem) = &base else {
                     return Err(at(PgError::new(code::DATATYPE_MISMATCH, format!("cannot subscript type {} because it does not support subscripting", ty.name()))));
                 };
-                let Some(i) = self.eval_int(ix)? else {
-                    return pg_err!(code::NULL_VALUE_NOT_ALLOWED, "array subscript in assignment must not be null");
-                };
-                let mut a = match old {
-                    Datum::Array(a) => a,
-                    _ => Arc::new(ArrayVal { lower: i, items: vec![], elem_oid: elem.oid(), vector: false }),
-                };
-                let part = a.get(i as i64);
-                let v = self.store_part(part, elem, rest, expr, name)?;
-                set_element(&mut a, i, v)?;
-                Datum::Array(a)
+                let (shape, bounds) = self.subscripts(subs)?;
+                let part_ty = if shape.slice { base.clone() } else { (**elem).clone() };
+                let mut args = vec![old];
+                args.extend(bounds.iter().cloned());
+                let part = if rest.is_empty() { Datum::Null } else { arrays::fetch(shape, &args)? };
+                let v = self.store_part(part, &part_ty, rest, expr, name)?;
+                args.insert(1, v);
+                arrays::store(shape, &args, elem.oid())?
             }
         };
         if *ty == base { Ok(new) } else { self.cast(new, &base, ty) }
+    }
+
+    /// The subscripts of an assignment (array_subscript_transform())
+    fn subscripts(&mut self, subs: &[Sub<PExpr>]) -> PgResult<(arrays::Shape, Vec<Datum>)> {
+        if subs.len() > arrays::MAXDIM {
+            return pg_err!(code::PROGRAM_LIMIT_EXCEEDED, "number of array dimensions ({}) exceeds the maximum allowed ({})", subs.len(), arrays::MAXDIM);
+        }
+        let slice = subs.iter().any(|s| s.slice);
+        let mut shape = arrays::Shape { n: subs.len() as u8, slice, lower: 0, upper: 0 };
+        let (mut lower, mut upper) = (vec![], vec![]);
+        for (k, s) in subs.iter().enumerate() {
+            let mut int = |e: &PExpr| Ok::<_, PgError>(self.eval_int(e)?.map_or(Datum::Null, Datum::Int4));
+            let l = match &s.lower {
+                Some(e) => Some(int(e)?),
+                None if slice && !s.slice => Some(Datum::Int4(1)),
+                None => None,
+            };
+            let u = s.upper.as_ref().map(&mut int).transpose()?;
+            shape.lower |= (l.is_some() as u8) << k;
+            shape.upper |= (u.is_some() as u8) << k;
+            lower.extend(l);
+            upper.extend(u);
+        }
+        lower.extend(upper);
+        Ok((shape, lower))
     }
 
     fn assign_part(&mut self, var: usize, path: &[Step], expr: &PExpr) -> PgResult<()> {
@@ -1876,7 +1903,12 @@ impl<'a> Exec<'a> {
                 return Err(self.sql_error(e, expr));
             }
         };
-        let ([Step::Index(ix)], Var::Var { .. }, DataType::Array(elem)) = (path, &self.c.vars[var], &ty) else {
+        // one element
+        let one: Option<Vec<&PExpr>> = match path {
+            [Step::Index(s)] if s.len() <= arrays::MAXDIM && !s.iter().any(|s| s.slice) => s.iter().map(|s| s.upper.as_ref()).collect(),
+            _ => None,
+        };
+        let (Some(at), Var::Var { .. }, DataType::Array(elem)) = (one, &self.c.vars[var], &ty) else {
             let old = self.fetch(var)?;
             let name = match &self.c.vars[var] {
                 Var::Field { rec, .. } => var_name(&self.c.vars[*rec]).to_string(),
@@ -1886,10 +1918,11 @@ impl<'a> Exec<'a> {
             return self.assign(var, new, &ty);
         };
         let elem = elem.clone();
-        let i = self.eval_int(ix)?;
+        let at = at.into_iter().map(|i| self.eval_int(i)).collect::<PgResult<Option<Vec<i32>>>>();
+        let at = at?;
         let (v, t) = self.eval(expr, Some(&elem))?;
         let v = self.assigned(expr, v, &t, &elem)?;
-        let Some(i) = i else {
+        let Some(at) = at else {
             return pg_err!(code::NULL_VALUE_NOT_ALLOWED, "array subscript in assignment must not be null");
         };
         // the variable's own array changes: no copy for each element
@@ -1897,11 +1930,14 @@ impl<'a> Exec<'a> {
             Val::Datum(d) => std::mem::replace(d, Datum::Null),
             _ => Datum::Null,
         };
+        let was = !old.is_null();
         let mut a = match old {
             Datum::Array(a) => a,
-            _ => Arc::new(ArrayVal { lower: i, items: vec![], elem_oid: elem.oid(), vector: false }),
+            _ => Arc::new(ArrayVal { lower: at[0], items: vec![], elem_oid: elem.oid(), vector: false, dims: None }),
         };
-        let r = set_element(&mut a, i, v);
+        // array_set_element_expanded(): several subscripts do not make what a
+        // variable holds when it is empty, unlike a NULL
+        let r = if at.len() > 1 && was && a.items.is_empty() && !a.vector { pg_err!("2202E", "array subscript out of range") } else { arrays::set_element(&mut a, &at, v) };
         self.vals[var] = Val::Datum(Datum::Array(a));
         r
     }
@@ -2175,22 +2211,6 @@ fn shown(d: &Datum) -> String {
         None => "NULL".into(),
         Some(s) => format!("'{}'", s.replace('\'', "''")),
     }
-}
-
-/// array_set_element(): the array grows, with NULLs between
-pub(crate) fn set_element(a: &mut Arc<ArrayVal>, i: i32, v: Datum) -> PgResult<()> {
-    let start = if a.items.is_empty() { i } else { a.lower.min(i) } as i64;
-    let end = if a.items.is_empty() { i as i64 + 1 } else { (a.lower as i64 + a.items.len() as i64).max(i as i64 + 1) };
-    if end - start > 134_217_727 {
-        return pg_err!(code::PROGRAM_LIMIT_EXCEEDED, "array size exceeds the maximum allowed (134217727)");
-    }
-    let a = Arc::make_mut(a);
-    let before = if a.items.is_empty() { 0 } else { (a.lower as i64 - start) as usize };
-    a.items.splice(0..0, std::iter::repeat_n(Datum::Null, before));
-    a.items.resize((end - start) as usize, Datum::Null);
-    a.lower = start as i32;
-    a.items[(i as i64 - start) as usize] = v;
-    Ok(())
 }
 
 fn command_of(x: &PExpr) -> &'static str {

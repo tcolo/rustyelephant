@@ -10,6 +10,9 @@
 //! own. Either way its state (last_value, log_cnt, is_called) lives in the
 //! storage's sequence map, changed outside transactions and WAL-logged at
 //! once, like the sequence relation's single tuple.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -983,6 +986,9 @@ pub fn add_identity(cat: &Catalog, t: &mut Table, ci: usize, always: bool, opts:
     let seq = column_sequence(cat, &t.name, &c.name, &c.ty, true, opts, &[])?;
     if !c.not_null {
         return pg_err!(code::OBJECT_NOT_IN_PREREQUISITE_STATE, "column \"{}\" of relation \"{}\" must be declared NOT NULL before identity can be added", c.name, t.name);
+    }
+    if c.inh.not_valid {
+        return Err(crate::inherit::not_valid(t, c));
     }
     if c.identity.is_some() {
         return pg_err!(code::OBJECT_NOT_IN_PREREQUISITE_STATE, "column \"{}\" of relation \"{}\" is already an identity column", c.name, t.name);

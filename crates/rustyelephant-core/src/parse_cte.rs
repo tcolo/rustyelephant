@@ -1,6 +1,9 @@
 //! Checks of WITH RECURSIVE before its queries are analyzed: a port of
 //! makeDependencyGraph(), TopologicalSort() and checkWellFormedRecursion()
 //! in src/backend/parser/parse_cte.c.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::analyze::{errpos, first_agg_location, walk_expr};
 use crate::ast::*;

@@ -7,6 +7,7 @@ pub mod tznames;
 pub mod varbit;
 pub mod formatting;
 pub mod formatting_dch;
+pub mod arrays;
 pub mod geo;
 pub mod hashfn;
 pub mod int;

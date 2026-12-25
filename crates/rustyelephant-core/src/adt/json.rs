@@ -6,6 +6,9 @@
 //! sorted by length, then bytes, without duplicates (the last one wins), as
 //! in jsonb_util.c. The binary format of jsonb.h is not used: the tree is
 //! what the executor holds and storage/codec.rs writes.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -827,11 +830,12 @@ pub fn to_json(out: &mut String, d: &Datum, ty: &DataType, pretty: bool) -> PgRe
         Cat::Array(a) => {
             let e = elem_type(a, ty);
             out.push('[');
-            for (i, x) in a.items.iter().enumerate() {
+            // array_dim_to_json()
+            for (i, x) in a.parts().iter().enumerate() {
                 if i > 0 {
                     out.push_str(sep);
                 }
-                to_json(out, x, &e, false)?;
+                to_json(out, x, if a.ndim() > 1 { ty } else { &e }, false)?;
             }
             out.push(']');
         }
@@ -875,7 +879,8 @@ pub fn to_jsonb(d: &Datum, ty: &DataType) -> PgResult<Jb> {
         },
         Cat::Array(a) => {
             let e = elem_type(a, ty);
-            Jb::Arr(a.items.iter().map(|x| to_jsonb(x, &e)).collect::<PgResult<_>>()?)
+            let e = if a.ndim() > 1 { ty } else { &e };
+            Jb::Arr(a.parts().iter().map(|x| to_jsonb(x, e)).collect::<PgResult<_>>()?)
         }
         Cat::Composite(r) => object(r.vals.iter().zip(r.desc().iter()).map(|(x, (n, t))| Ok((n.clone(), to_jsonb(x, t)?))).collect::<PgResult<_>>()?),
         Cat::Other => Jb::Str(d.to_text().unwrap_or_default()),
@@ -1326,6 +1331,16 @@ fn build_array(a: &[Datum], jsonb: bool) -> Datum {
 /// json_object() / jsonb_object() of text arrays
 fn object_from_texts(a: &[Datum], jsonb: bool) -> PgResult<Datum> {
     let bad = |m: &str| PgError::new(code::ARRAY_SUBSCRIPT_ERROR, m.to_string());
+    // a list of pairs has one dimension, or two of which the second is 2
+    let dims = |d: &Datum| if let Datum::Array(a) = d { a.dimensions() } else { vec![] };
+    match (a.len(), &dims(&a[0])[..]) {
+        (1, [] | [_] | [_, (2, _)]) | (_, [] | [_]) => {}
+        (1, [_, _]) => return Err(bad("array must have two columns")),
+        _ => return Err(bad("wrong number of array subscripts")),
+    }
+    if a.len() > 1 && dims(&a[1]).len() != dims(&a[0]).len() {
+        return Err(bad("wrong number of array subscripts"));
+    }
     let first = texts(&a[0]);
     let pairs: Vec<(Option<String>, Option<String>)> = if a.len() > 1 {
         let vals = texts(&a[1]);
@@ -1563,7 +1578,8 @@ pub enum JsonSrf {
     /// ones; the first argument is the base record, whose description is
     /// the result's (for json_to_record, NULLs described by the column
     /// definition list)
-    Record { jsonb: bool, set: bool, populate: bool },
+    /// (`domain`: of the rows, 0 if they are of no domain)
+    Record { jsonb: bool, set: bool, populate: bool, domain: u32 },
 }
 
 impl JsonSrf {
@@ -1580,10 +1596,10 @@ impl JsonSrf {
             "object_keys" => JsonSrf::ObjectKeys { jsonb },
             "path_query" if jsonb => JsonSrf::PathQuery { tz: false },
             "path_query_tz" if jsonb => JsonSrf::PathQuery { tz: true },
-            "to_record" => JsonSrf::Record { jsonb, set: false, populate: false },
-            "to_recordset" => JsonSrf::Record { jsonb, set: true, populate: false },
-            "populate_record" => JsonSrf::Record { jsonb, set: false, populate: true },
-            "populate_recordset" => JsonSrf::Record { jsonb, set: true, populate: true },
+            "to_record" => JsonSrf::Record { jsonb, set: false, populate: false, domain: 0 },
+            "to_recordset" => JsonSrf::Record { jsonb, set: true, populate: false, domain: 0 },
+            "populate_record" => JsonSrf::Record { jsonb, set: false, populate: true, domain: 0 },
+            "populate_recordset" => JsonSrf::Record { jsonb, set: true, populate: true, domain: 0 },
             _ => return None,
         })
     }
@@ -1594,7 +1610,7 @@ impl JsonSrf {
             JsonSrf::Each { jsonb, text } => (jsonb, if text { "each_text" } else { "each" }),
             JsonSrf::ObjectKeys { jsonb } => (jsonb, "object_keys"),
             JsonSrf::PathQuery { tz } => (true, if tz { "path_query_tz" } else { "path_query" }),
-            JsonSrf::Record { jsonb, set, populate } => (
+            JsonSrf::Record { jsonb, set, populate, .. } => (
                 jsonb,
                 match (populate, set) {
                     (false, false) => "to_record",
@@ -1663,9 +1679,10 @@ impl<'a> JsVal<'a> {
 }
 
 /// populate_record_field()
-fn populate_field(v: JsVal, ty: &DataType, col: Option<&str>, ctx: &ExecCtx) -> PgResult<Datum> {
+/// `old`: the value a row has already, whose fields stay where there are no new ones
+fn populate_field(v: JsVal, ty: &DataType, old: &Datum, col: Option<&str>, ctx: &ExecCtx) -> PgResult<Datum> {
     if let DataType::Domain(_) = ty {
-        let d = populate_field(v, &crate::pgtype::base_type(ty), col, ctx)?;
+        let d = populate_field(v, &crate::pgtype::base_type(ty), old, col, ctx)?;
         return in_domain(d, ty, ctx);
     }
     if v.is_null() {
@@ -1680,26 +1697,82 @@ fn populate_field(v: JsVal, ty: &DataType, col: Option<&str>, ctx: &ExecCtx) -> 
         return crate::types::datum_from_text(s, ty);
     }
     match ty {
-        DataType::Array(e) => {
-            let Some(items) = v.elements() else {
-                let err = PgError::new(code::INVALID_TEXT_REPRESENTATION, "expected JSON array");
-                return Err(match col {
-                    Some(c) => err.with_hint(format!("See the value of key \"{c}\".")),
-                    None => err,
-                });
-            };
-            if items.first().is_some_and(|x| x.elements().is_some()) && !matches!(**e, DataType::Json | DataType::Jsonb) {
-                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "multidimensional arrays are not implemented yet"));
-            }
-            let items = items.into_iter().map(|x| populate_field(x, e, None, ctx)).collect::<PgResult<Vec<_>>>()?;
-            Ok(ArrayVal::new(items, e))
-        }
+        DataType::Array(e) => populate_array(&v, e, col, ctx),
         // populate_composite()
-        DataType::Composite(o) if v.is_object() => populate_record(&RecordVal::nulls(*o), v, ctx),
+        DataType::Composite(o) if v.is_object() => match old {
+            Datum::Record(r) => populate_record(r, v, ctx),
+            _ => populate_record(&RecordVal::nulls(*o), v, ctx),
+        },
         DataType::Composite(_) if v.elements().is_some() => Err(invalid("cannot call populate_composite on an array")),
         DataType::Composite(_) => Err(invalid("cannot call populate_composite on a scalar")),
         DataType::Record => Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "input of anonymous composite types is not implemented")),
         _ => crate::types::datum_from_text(&v.text(), ty),
+    }
+}
+
+/// PopulateArrayContext
+struct ArrayBuild<'a, 'b> {
+    elem: &'a DataType,
+    col: Option<&'a str>,
+    ctx: &'a ExecCtx<'b>,
+    items: Vec<Datum>,
+    /// how many dimensions there are, once that is known
+    ndims: usize,
+    /// their lengths, and how many elements there are so far
+    dims: Vec<Option<i32>>,
+    sizes: Vec<i32>,
+}
+
+/// populate_array()
+fn populate_array(v: &JsVal, elem: &DataType, col: Option<&str>, ctx: &ExecCtx) -> PgResult<Datum> {
+    let mut b = ArrayBuild { elem, col, ctx, items: vec![], ndims: 0, dims: vec![], sizes: vec![] };
+    b.dimension(v, 0)?;
+    let dims: Vec<(i32, i32)> = b.dims.iter().map(|d| (d.unwrap_or(0), 1)).collect();
+    Ok(Datum::Array(std::sync::Arc::new(ArrayVal::with_dims(b.items, &dims, elem.oid()))))
+}
+
+impl ArrayBuild<'_, '_> {
+    /// populate_array_dim_jsonb()
+    fn dimension(&mut self, v: &JsVal, depth: usize) -> PgResult<()> {
+        crate::stack::check_stack_depth()?;
+        let Some(parts) = v.elements() else {
+            // populate_array_report_expected_array()
+            let err = PgError::new(code::INVALID_TEXT_REPRESENTATION, "expected JSON array");
+            let at: String = self.sizes[..depth].iter().map(|i| format!("[{i}]")).collect();
+            return Err(match (self.col, depth) {
+                (Some(c), 0) => err.with_hint(format!("See the value of key \"{c}\".")),
+                (Some(c), _) => err.with_hint(format!("See the array element {at} of key \"{c}\".")),
+                (None, 0) => err,
+                (None, _) => err.with_hint(format!("See the array element {at}.")),
+            });
+        };
+        if self.dims.len() <= depth {
+            if depth >= crate::adt::arrays::MAXDIM {
+                return crate::pg_err!(code::PROGRAM_LIMIT_EXCEEDED, "number of array dimensions ({}) exceeds the maximum allowed ({})", depth + 1, crate::adt::arrays::MAXDIM);
+            }
+            self.dims.push(None);
+            self.sizes.push(0);
+        }
+        // populate_array_assign_ndims()
+        if self.ndims == 0 && parts.first().is_none_or(|p| p.elements().is_none()) {
+            self.ndims = depth + 1;
+        }
+        self.sizes[depth] = 0;
+        for p in parts {
+            if self.ndims > 0 && depth + 1 >= self.ndims {
+                let d = populate_field(p, self.elem, &Datum::Null, None, self.ctx)?;
+                self.items.push(d);
+            } else {
+                self.dimension(&p, depth + 1)?;
+            }
+            self.sizes[depth] += 1;
+        }
+        // populate_array_check_dimension()
+        let n = self.sizes[depth];
+        if *self.dims[depth].get_or_insert(n) != n {
+            return Err(PgError::new(code::INVALID_TEXT_REPRESENTATION, "malformed JSON array").with_detail("Multidimensional arrays must have sub-arrays with matching dimensions."));
+        }
+        Ok(())
     }
 }
 
@@ -1716,7 +1789,7 @@ fn populate_record(base: &RecordVal, v: JsVal, ctx: &ExecCtx) -> PgResult<Datum>
     let mut vals = Vec::with_capacity(base.vals.len());
     for (d, (name, ty)) in base.vals.iter().zip(base.desc().iter()) {
         vals.push(match v.field(name) {
-            Some(x) => populate_field(x, ty, Some(name), ctx)?,
+            Some(x) => populate_field(x, ty, d, Some(name), ctx)?,
             None if d.is_null() && matches!(ty, DataType::Domain(_)) => in_domain(Datum::Null, ty, ctx)?,
             None => d.clone(),
         });
@@ -1725,7 +1798,11 @@ fn populate_record(base: &RecordVal, v: JsVal, ctx: &ExecCtx) -> PgResult<Datum>
 }
 
 pub fn srf_rows(f: JsonSrf, a: &[Datum], ctx: &ExecCtx) -> PgResult<Vec<Datum>> {
-    if let JsonSrf::Record { jsonb, set, .. } = f {
+    if let JsonSrf::Record { jsonb, set, domain, .. } = f {
+        let row = |base: &RecordVal, v: JsVal| {
+            let d = populate_record(base, v, ctx)?;
+            if domain != 0 { in_domain(d, &DataType::Domain(domain), ctx) } else { Ok(d) }
+        };
         let Datum::Record(base) = &a[0] else {
             return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("could not determine row type for result of {}", f.name()))
                 .with_hint("Provide a non-null record argument, or call the function in the FROM clause using a column definition list."));
@@ -1745,7 +1822,7 @@ pub fn srf_rows(f: JsonSrf, a: &[Datum], ctx: &ExecCtx) -> PgResult<Vec<Datum>> 
                 let what = if root.elements().is_some() { "an array" } else { "a scalar" };
                 return Err(invalid(format!("cannot call populate_composite on {what}")));
             }
-            return Ok(vec![populate_record(base, root, ctx)?]);
+            return Ok(vec![row(base, root)?]);
         }
         let Some(items) = root.elements() else {
             let what = if jsonb {
@@ -1759,7 +1836,7 @@ pub fn srf_rows(f: JsonSrf, a: &[Datum], ctx: &ExecCtx) -> PgResult<Vec<Datum>> 
         };
         return items
             .into_iter()
-            .map(|x| if x.is_object() { populate_record(base, x, ctx) } else { Err(invalid(format!("argument of {} must be an array of objects", f.name()))) })
+            .map(|x| if x.is_object() { row(base, x) } else { Err(invalid(format!("argument of {} must be an array of objects", f.name()))) })
             .collect();
     }
     if a.iter().any(|d| d.is_null()) {

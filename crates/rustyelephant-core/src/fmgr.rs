@@ -6,6 +6,9 @@
 //! Function resolution (pgcat::parse_func) picks the pg_proc row; the binder
 //! coerces the arguments to its declared types and looks its prosrc up here.
 //! A built-in that is not listed is reported as not implemented yet.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::adt::float::FloatOp;
 use crate::adt::varbit::BitOp;
@@ -143,6 +146,9 @@ static TABLE: &[(&str, ScalarFunc, ArgMode)] = &[
     ("int8send", F::Misc(MiscOp::Send), Declared),
     ("boolsend", F::Misc(MiscOp::Send), Declared),
     ("textsend", F::Misc(MiscOp::Send), Declared),
+    ("arraycontains", F::Array(crate::adt::arrays::ArrayOp::Contains), Declared),
+    ("arraycontained", F::Array(crate::adt::arrays::ArrayOp::Contained), Declared),
+    ("arrayoverlap", F::Array(crate::adt::arrays::ArrayOp::Overlap), Declared),
     ("array_dims", F::Misc(MiscOp::ArrayDims), Declared),
     ("array_ndims", F::Misc(MiscOp::ArrayNdims), Declared),
     ("array_replace", F::Misc(MiscOp::ArrayReplace), Declared),
@@ -301,6 +307,11 @@ static TABLE: &[(&str, ScalarFunc, ArgMode)] = &[
     ("timestamptz_hash_extended", F::Hash(HashOp::Extended), Declared),
     ("timetz_hash_extended", F::Hash(HashOp::Extended), Declared),
     ("hashenumextended", F::Hash(HashOp::Extended), Declared),
+    ("interval_hash", F::Hash(HashOp::Low), Declared),
+    ("timetz_hash", F::Hash(HashOp::Low), Declared),
+    ("interval_hash_extended", F::Hash(HashOp::Extended), Declared),
+    ("hash_array", F::Hash(HashOp::Array), Declared),
+    ("hash_array_extended", F::Hash(HashOp::Extended), Declared),
     ("hash_range", F::Hash(HashOp::Range), Declared),
     ("hash_multirange", F::Hash(HashOp::Range), Declared),
     ("jsonb_path_exists", F::JsonPath(PathOp::Exists { tz: false }), Declared),

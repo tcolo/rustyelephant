@@ -181,6 +181,8 @@ pub fn hash_extended(d: &Datum, ty: &crate::types::DataType, seed: u64) -> u64 {
                 hash_bytes_extended(&bytes, seed) ^ (weight as i64 as u64)
             }
         }
+        // interval_hash_extended(): the low half of interval_cmp_value()
+        Datum::Interval(i) => hash_int8_extended(i.span() as i64, seed),
         Datum::Bytea(b) => hash_bytes_extended(b, seed),
         // hash_array_extended()
         Datum::Array(a) => {
@@ -248,6 +250,9 @@ pub enum HashOp {
     Extended,
     /// hash_range, hash_multirange
     Range,
+    Array,
+    /// interval_hash, timetz_hash
+    Low,
 }
 
 /// Run a hash support function; results are int4, as in pg_proc
@@ -261,6 +266,12 @@ pub fn call(op: HashOp, a: &[Datum]) -> PgResult<Datum> {
     }
     let h: u32 = match op {
         HashOp::Extended => 0,
+        HashOp::Low => hash_extended(&a[0], &crate::types::DataType::Unknown, 0) as u32,
+        // hash_array()
+        HashOp::Array => match &a[0] {
+            Datum::Array(v) => v.items.iter().fold(1u32, |h, d| (h << 5).wrapping_sub(h).wrapping_add(if d.is_null() { 0 } else { hash_extended(d, &crate::types::DataType::from_oid(v.elem_oid).unwrap_or(crate::types::DataType::Unknown), 0) as u32 })),
+            _ => 0,
+        },
         HashOp::Range => match &a[0] {
             Datum::Range(r) => hash_span(r.span.as_ref()),
             Datum::Multirange(m) => m.ranges.iter().fold(1u32, |h, r| (h << 5).wrapping_sub(h).wrapping_add(hash_span(Some(r)))),

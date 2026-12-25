@@ -1,6 +1,9 @@
 //! Recursive-descent parser for the grammar in src/backend/parser/gram.y.
 //! Operator precedence follows the %left/%right table in gram.y:
 //!   OR < AND < NOT < IS < comparison < BETWEEN/IN/LIKE < Op (||) < + - < * / % < ^ < unary - < ::
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::ast::*;
 use crate::error::{PgError, PgResult, code};
@@ -2579,7 +2582,7 @@ impl<'a> Parser<'a> {
             }
             _ => {}
         }
-        let mut col = ColumnDef { name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial, pk_name: None, unique_name: None, key_defer: Default::default(), key_tail: Default::default(), seq_name: None, generated: None, identity: None, owned_seq: None, owned_seq_comment: None, not_null_name: None, constraints: vec![], typeless, loc, inherited: self.inherited()?, not_null_inherited: Default::default(), not_null_no_inherit: false };
+        let mut col = ColumnDef { name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial, pk_name: None, unique_name: None, key_defer: Default::default(), key_tail: Default::default(), seq_name: None, generated: None, identity: None, owned_seq: None, owned_seq_comment: None, not_null_name: None, constraints: vec![], typeless, loc, inherited: self.inherited()?, not_null_inherited: Default::default(), not_null_no_inherit: false, not_null_not_valid: false };
         // rustyelephant extension, used in stored definitions: the name of a
         // serial column's sequence after a rename
         if serial && self.is_kw("sequence") && self.is_kw_at(1, "name") {
@@ -2805,6 +2808,7 @@ impl<'a> Parser<'a> {
                 not_null.get_or_insert(no_inherit);
                 col.not_null_no_inherit |= no_inherit;
                 col.not_null_inherited = self.inherited()?;
+                col.not_null_not_valid = self.eat_kw("unvalidated");
             } else if self.eat_kw("null") {
                 if conflict.is_none() && ((saw_nullable && col.not_null) || col.identity.is_some()) {
                     conflict = Some(cerr("conflicting NULL/NOT NULL declarations", Some(at)));
@@ -2937,6 +2941,13 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("array") {
             dims += 1;
+            if self.eat(&Token::LBracket) {
+                if !matches!(self.peek(), Token::Integer(_)) {
+                    return Err(self.syntax_error());
+                }
+                self.next();
+                self.expect(&Token::RBracket)?;
+            }
         }
         // (the number of dimensions says nothing about the type)
         if dims > 0 {
@@ -4622,13 +4633,13 @@ impl<'a> Parser<'a> {
         let mut subs = Vec::new();
         loop {
             if self.eat(&Token::LBracket) {
-                subs.push(self.expr()?);
-                if self.is_op(":") {
-                    return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "array slices are not implemented yet"));
+                let sub = self.subscript()?;
+                match subs.last_mut() {
+                    Some(Expr::Subscript { subs, .. }) => subs.push(sub),
+                    _ => subs.push(Expr::Subscript { expr: Box::new(Expr::Array(vec![], loc.clone())), subs: vec![sub] }),
                 }
-                self.expect(&Token::RBracket)?;
             } else if self.eat(&Token::Dot) {
-                subs.push(Expr::Field { expr: Box::new(Expr::Default), name: self.label()?, loc });
+                subs.push(Expr::Field { expr: Box::new(Expr::Default), name: self.label()?, loc: loc.clone() });
             } else {
                 return Ok(subs);
             }
@@ -6300,17 +6311,54 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The rest of an indirection_el after [
+    fn subscript(&mut self) -> PgResult<crate::ast::Sub<Expr>> {
+        let colon = |p: &Self| p.is_op(":");
+        let lower = if colon(self) { None } else { Some(self.expr()?) };
+        let slice = self.eat_op(":");
+        let upper = if slice && self.peek() != &Token::RBracket { Some(self.expr()?) } else { None };
+        self.expect(&Token::RBracket)?;
+        Ok(if slice { crate::ast::Sub { slice, lower, upper } } else { crate::ast::Sub { slice, lower: None, upper: lower } })
+    }
+
+    /// array_expr after [
+    fn array_items(&mut self) -> PgResult<Vec<Expr>> {
+        let mut items = Vec::new();
+        while self.peek() != &Token::RBracket {
+            let at = self.loc();
+            items.push(if self.eat(&Token::LBracket) {
+                self.deeper(1)?;
+                Expr::Array(self.array_items()?, at)
+            } else {
+                self.expr()?
+            });
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+            if self.peek() == &Token::RBracket {
+                return Err(self.syntax_error());
+            }
+        }
+        self.expect(&Token::RBracket)?;
+        Ok(items)
+    }
+
     /// opt_indirection after a primary expression: a[1], (f(x))[2], (r).f
     fn subscripts(&mut self, mut e: Expr) -> PgResult<Expr> {
+        // (those of (a[1])[2] are not in a row)
+        let mut row = false;
         loop {
             if self.eat(&Token::LBracket) {
-                let index = self.expr()?;
-                if self.is_op(":") {
-                    return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "array slices are not implemented yet"));
+                let sub = self.subscript()?;
+                match &mut e {
+                    Expr::Subscript { subs, .. } if row => subs.push(sub),
+                    _ => e = Expr::Subscript { expr: Box::new(e), subs: vec![sub] },
                 }
-                self.expect(&Token::RBracket)?;
-                e = Expr::Subscript { expr: Box::new(e), index: Box::new(index) };
-            } else if self.eat(&Token::Dot) {
+                row = true;
+                continue;
+            }
+            row = false;
+            if self.eat(&Token::Dot) {
                 let loc = self.loc();
                 let name = if self.eat_op("*") { "*".into() } else { self.label()? };
                 let last = name == "*";
@@ -6443,19 +6491,7 @@ impl<'a> Parser<'a> {
                     return Ok(Expr::ArraySubquery(Box::new(q), at));
                 }
                 self.expect(&Token::LBracket)?;
-                let mut items = Vec::new();
-                if self.peek() != &Token::RBracket {
-                    loop {
-                        if self.peek() == &Token::LBracket {
-                            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "multidimensional arrays are not implemented yet"));
-                        }
-                        items.push(self.expr()?);
-                        if !self.eat(&Token::Comma) {
-                            break;
-                        }
-                    }
-                }
-                self.expect(&Token::RBracket)?;
+                let items = self.array_items()?;
                 Ok(Expr::Array(items, at))
             }
             "cast" => {

@@ -6,6 +6,9 @@
 //! the scan, which are evaluated before those of the statement that could
 //! tell something about a hidden row (BExpr::Secure). The checks of new rows
 //! are in the statement's target (rewrite.rs).
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::acl::{CLASS_REL, PUBLIC};
 use crate::analyze::{Binder, SessionInfo, contains_sublink};

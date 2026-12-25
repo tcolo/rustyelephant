@@ -5,6 +5,9 @@
 //!
 //! Costs are in the units of seq_page_cost. The functions take the numbers
 //! that PostgreSQL's take from its paths.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::nodes::Node;
 use crate::selfuncs::{array_length, children, function_cost, operator_function, strip};

@@ -16,6 +16,13 @@ step.
   as does `LICENSE`.
 - The storage engine stays OrioleDB-style (index-organized B+-trees,
   undo-log MVCC, copy-on-write checkpoints); it is not ported from the heap.
+  Code may be ported from [OrioleDB](https://github.com/orioledb/orioledb),
+  which offers the PostgreSQL License. Files with code or structures from it
+  carry the Oriole DB Inc. and Supabase Inc. copyright lines, and
+  `licenses/OrioleDB.txt` has its license.
+- PostgreSQL has code of others in some files (`src/backend/regex`,
+  `src/common/d2s.c`, ...). A port of such a file keeps their notice as well,
+  and the full text goes to `licenses`.
 - Nothing comes from pgrust.
 
 ## Method
@@ -160,7 +167,8 @@ step.
 | `optimizer/path/indxpath.c` check_index_only, `optimizer/util/plancat.c` allvisfrac, `executor/nodeIndexonlyscan.c`; `commands/explain.c` Heap Fetches and show_indexsearches_info | `planner.rs`, `statistics.rs`, `engine.rs` (`index_only`), `exec.rs`, `explain.rs` | done; no visibility map: index entries have versions. Neighbouring values of a list count as a search each |
 | `optimizer/util/plancat.c` infer_arbiter_indexes, infer_collation_opclass_match; `optimizer/path/indxpath.c` match_index_to_operand, match_boolean_index_clause, check_index_predicates | `conflict.rs`, `optimizer.rs` | done for btree |
 | gram.y OptTemp, OptTempTableName, OnCommitOption; `catalog/namespace.c`: the temporary schema (InitTempTableNamespace, RangeVarAdjustRelationPersistence, RemoveTempRelations, `pg_my_temp_schema`, `pg_is_other_temp_schema`); `tablecmds.c` register_on_commit_action, PreCommit_on_commit_actions; parse_relation.c query_uses_temp_object and `commands/view.c`'s temporary views; `commands/discard.c` DISCARD TEMP | `names.rs` (Temporary), `schema.rs` create_temp, `engine.rs` (drop_temp, on_commit_actions, only_temporary), `resolve.rs` temp_object, `views.rs`, `syscat.rs` | done; stored and logged like other tables, no temp_buffers |
-| `utils/adt/arrayfuncs.c` array_in (ReadArrayDimensions, ReadArrayStr, ReadArrayToken); `misc.c` pg_sleep | `types.rs`, `datetime_ops.rs` | done for one dimension |
+| `utils/adt/arrayfuncs.c` array_in (ReadArrayDimensions, ReadArrayStr, ReadArrayToken); `misc.c` pg_sleep | `types.rs`, `datetime_ops.rs` | done |
+| `utils/adt/arrayfuncs.c` (array_out, array_get_element, array_get_slice, array_set_element and its expanded form, array_set_slice, array_cmp, array_contain_compare, array_fill, accumArrayResultArr, array_create_iterator, hash_array), `arrayutils.c`, `array_userfuncs.c` (array_append, array_prepend, array_cat, array_agg_array_transfn, array_reverse, array_sort, array_shuffle), `arraysubs.c`; parse_node.c transformContainerSubscripts; `jsonfuncs.c` populate_array_dim; parse_clause.c transformDistinctClause for aggregates | `adt/arrays.rs`, `adt/misc.rs`, `adt/json.rs`, `parse_expr.rs`, `plpgsql/exec.rs`, `exec.rs` | done; no statistics of the elements and no GIN index |
 | (not a port) the catalog of a committed version is shared by all statements that see it, like PostgreSQL's relcache and syscache; it used to be read again for every statement | `engine.rs` (`Database::catalog`), `storage/mod.rs` (`Storage::version`) | done; a transaction that has changed the catalog still reads it for each statement |
 | gram.y returning_with_clause; `parser/analyze.c` transformReturningClause, addNSItemForReturning; ReturningExpr of the rewriter (an expression of a view's column is NULL without the row) and VAR_RETURNING_OLD / NEW of `executor/execExprInterp.c`; `t.*` as an operand in a select list | `analyze.rs` (`bind_returning`), `rewrite.rs` (`on_returning`), `engine.rs` (`with_old_new`), `parser.rs` | done; EXPLAIN VERBOSE does not show the RETURNING list |
 | `access/common/reloptions.c`: the table parameters of boolRelOpts, ternaryRelOpts, intRelOpts, realRelOpts and enumRelOpts, transformRelOptions, parse_one_reloption ; index_reloptions, the parameters of the access methods, `ruleutils.c` flatten_reloptions; `tablecmds.c` ATExecSetRelOptions | `reloptions.rs`, `engine.rs` | stored and shown; they do not tune this storage. The options of TOAST tables are kept, but there is no such table in pg_class |

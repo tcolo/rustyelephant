@@ -6,6 +6,9 @@
 //! What this server has nothing of (replication, WAL archiving, shared
 //! memory, prepared transactions ...) gives no rows, as in a PostgreSQL that
 //! does not use it. What it has but does not count is NULL.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::acl::READ_ALL_STATS;
 use crate::analyze::SessionInfo;
@@ -210,7 +213,11 @@ pub fn rows(oid: u32, args: &[Datum], ctx: &ExecCtx) -> PgResult<Vec<Row>> {
         // (who waits is known, but not how often)
         "pg_stat_get_lock" => ["relation", "extend", "frozenid", "page", "tuple", "transactionid", "virtualxid", "spectoken", "object", "userlock", "advisory", "applytransaction"].iter().map(|n| vec![t(*n), Datum::Null, Datum::Null, Datum::Null, shared(sess, "lock").0]).collect(),
         "pg_stat_get_autovacuum_scores" => crate::autovacuum::scores(ctx),
-        "pg_stat_get_backend_idset" => (1..=crate::interrupt::backends().len() as i32).map(|n| vec![Datum::Int4(n)]).collect(),
+        "pg_stat_get_backend_idset" => {
+            let mut n: Vec<i32> = crate::interrupt::backends().iter().filter_map(|b| b.number.get().copied()).collect();
+            n.sort();
+            n.into_iter().map(|n| vec![Datum::Int4(n)]).collect()
+        }
         "pg_stat_get_archiver" => vec![vec![Datum::Int8(0), Datum::Null, Datum::Null, Datum::Int8(0), Datum::Null, Datum::Null, shared(sess, "archiver").0]],
         "pg_stat_get_wal" => {
             let (since, [records, bytes, _]) = shared(sess, "wal");
@@ -348,11 +355,12 @@ pub fn statistic_value(what: &str, args: &[Datum], ctx: &ExecCtx) -> PgResult<Da
     let sess = ctx.session;
     // of a session, by its number
     if let Some(w) = what.strip_prefix("backend_") {
-        let n = args.first().and_then(Datum::as_i64).unwrap_or(0);
+        let n = args.first().and_then(Datum::as_i64).unwrap_or(-1);
+        let found = crate::interrupt::backends().into_iter().find(|b| b.number.get().is_some_and(|x| i64::from(*x) == n));
         if w == "pid" {
-            return Ok(crate::interrupt::backends().get((n - 1).max(0) as usize).filter(|_| n > 0).map_or(Datum::Null, |a| Datum::Int4(a.pid)));
+            return Ok(found.map_or(Datum::Null, |a| Datum::Int4(a.pid)));
         }
-        let Some(a) = crate::interrupt::backends().into_iter().nth((n - 1).max(0) as usize).filter(|_| n > 0) else {
+        let Some(a) = found else {
             return Ok(if w == "activity" { t("<backend information not available>") } else { Datum::Null });
         };
         let Some(r) = activity(&[Datum::Int4(a.pid)], ctx, 0).pop() else { return Ok(Datum::Null) };

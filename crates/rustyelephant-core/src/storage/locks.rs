@@ -2,6 +2,9 @@
 //! modes, conflicts and wait queues. A lock belongs to a session, named by
 //! its pid, and lasts until the transaction ends or, for the session-level
 //! advisory locks, until it is given back.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use super::TreeId;
 use std::collections::BTreeMap;

@@ -5,6 +5,9 @@
 //! parse_expr.rs builds these trees the way transformExpr() does,
 //! ruleutils.rs prints them back, and the binder (analyze.rs) turns them
 //! into the executor's plan expressions (plan.rs), as ExecInitExpr() does.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::pgcat;
 use crate::types::{DataType, Datum};
@@ -86,9 +89,9 @@ pub enum Node {
     Var { index: usize, levels_up: usize, ty: DataType },
     /// Param: $n (0-based), with the type the parameter has so far
     Param { index: usize, ty: DataType },
-    /// SubscriptingRef: container[index] (one array subscript), of the
+    /// SubscriptingRef: container[index] or container[lower:upper], of the
     /// element type
-    SubscriptingRef { container: Box<Node>, index: Box<Node>, ty: DataType },
+    SubscriptingRef { container: Box<Node>, subs: Vec<crate::ast::Sub<Node>>, ty: DataType },
     /// a field of a row
     FieldSelect { arg: Box<Node>, field: usize, name: String, ty: DataType },
     /// SubLink: EXISTS, EXPR, ARRAY and ANY (IN) sublinks over an analyzed
@@ -192,7 +195,7 @@ impl Node {
             Node::NullTest { arg, is_null, flat } => Node::NullTest { arg: one(arg, f), is_null, flat },
             Node::BooleanTest { arg, kind } => Node::BooleanTest { arg: one(arg, f), kind },
             Node::FieldSelect { arg, field, name, ty } => Node::FieldSelect { arg: one(arg, f), field, name, ty },
-            Node::SubscriptingRef { container, index, ty } => Node::SubscriptingRef { container: one(container, f), index: one(index, f), ty },
+            Node::SubscriptingRef { container, subs, ty } => Node::SubscriptingRef { container: one(container, f), subs: subs.into_iter().map(|s| s.map(&mut |n| n.map(f))).collect(), ty },
             // the test belongs to the sublink
             n @ (Node::SubLink { .. } | Node::SubValue { .. }) => n,
             Node::Aggref { aggfnoid, name, args, order, distinct, filter, declared, ret } => Node::Aggref {

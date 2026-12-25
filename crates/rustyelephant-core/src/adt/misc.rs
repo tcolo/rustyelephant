@@ -1,6 +1,9 @@
 //! Small functions of several files of src/backend/utils/adt (PostgreSQL
 //! 19.0): misc.c, dbsize.c, mbutils.c, arrayfuncs.c, array_userfuncs.c, and
 //! the binary output functions of float.c and int.c.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -69,9 +72,24 @@ fn int(d: &Datum) -> i64 {
     d.as_i64().unwrap_or(0)
 }
 
-/// The same array with other elements, from 1
-fn with_items(a: &ArrayVal, items: Vec<Datum>, lower: i32) -> Datum {
-    Datum::Array(Arc::new(ArrayVal { lower, items, elem_oid: a.elem_oid, vector: false }))
+/// The same array with other parts in its first dimension
+pub fn with_items(a: &ArrayVal, parts: Vec<Datum>, lower: i32) -> Datum {
+    let Some(d) = a.dims.as_ref().filter(|_| !a.items.is_empty()) else {
+        let lower = if parts.is_empty() { 1 } else { lower };
+        return Datum::Array(Arc::new(ArrayVal { lower, items: parts, elem_oid: a.elem_oid, vector: false, dims: None }));
+    };
+    let mut dims = d.to_vec();
+    dims[0] = (parts.len() as i32, lower);
+    let items = parts.iter().filter_map(array).flat_map(|p| p.items.iter().cloned()).collect();
+    Datum::Array(Arc::new(ArrayVal::with_dims(items, &dims, a.elem_oid)))
+}
+
+/// array_position() and others want one dimension
+fn one_dimension(a: &ArrayVal) -> PgResult<()> {
+    if a.ndim() > 1 {
+        return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "searching for elements in multidimensional arrays is not supported"));
+    }
+    Ok(())
 }
 
 /// Are two elements equal, or both NULL?
@@ -101,15 +119,17 @@ pub fn call(op: MiscOp, a: &[Datum], ty: &DataType) -> PgResult<Datum> {
         M::ArrayReplace => {
             let Some(v) = array(&a[0]) else { return Ok(Datum::Null) };
             let items = v.items.iter().map(|x| if same(x, &a[1]) { a[2].clone() } else { x.clone() }).collect();
-            return Ok(with_items(v, items, v.lower));
+            return Ok(Datum::Array(Arc::new(v.like(items, v.elem_oid))));
         }
         M::ArrayPositions => {
             let Some(v) = array(&a[0]) else { return Ok(Datum::Null) };
+            one_dimension(v)?;
             let at = v.items.iter().zip(v.lower..).filter(|(x, _)| same(x, &a[1])).map(|(_, i)| Datum::Int4(i)).collect();
             return Ok(ArrayVal::new(at, &DataType::Int4));
         }
         M::ArrayPositionStart => {
             let Some(v) = array(&a[0]) else { return Ok(Datum::Null) };
+            one_dimension(v)?;
             if a[2].is_null() {
                 return Err(no_null("initial position must not be null"));
             }
@@ -158,15 +178,19 @@ pub fn call(op: MiscOp, a: &[Datum], ty: &DataType) -> PgResult<Datum> {
             let n = v.items.len();
             match op {
                 M::ArrayDims if n == 0 => Datum::Null,
-                M::ArrayDims => Datum::Text(format!("[{}:{}]", v.lower, v.upper())),
+                M::ArrayDims => Datum::Text(v.dimensions().iter().map(|d| format!("[{}:{}]", d.1, d.1 + d.0 - 1)).collect()),
                 M::ArrayNdims if n == 0 => Datum::Null,
-                M::ArrayNdims => Datum::Int4(1),
-                M::ArrayReverse => with_items(v, v.items.iter().rev().cloned().collect(), v.lower),
+                M::ArrayNdims => Datum::Int4(v.ndim() as i32),
+                M::ArrayReverse => with_items(v, v.parts().into_iter().rev().collect(), v.lower),
                 M::ArraySort => {
                     // array_sort(array [, descending [, nulls_first]])
                     let desc = a.get(1).is_some_and(|d| d.as_bool() == Some(true));
                     let nulls_first = a.get(2).map_or(desc, |d| d.as_bool() == Some(true));
-                    let mut items = v.items.clone();
+                    let mut items = v.parts();
+                    let e = DataType::from_oid(v.elem_oid).unwrap_or(DataType::Text);
+                    if items.len() > 1 && !crate::analyze::has_order(&e) {
+                        return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("could not identify a comparison function for type {}", e.name())));
+                    }
                     items.sort_by(|a, b| match (a.is_null(), b.is_null()) {
                         (false, false) if desc => compare_datums(b, a),
                         (false, false) => compare_datums(a, b),
@@ -177,13 +201,26 @@ pub fn call(op: MiscOp, a: &[Datum], ty: &DataType) -> PgResult<Datum> {
                 }
                 M::TrimArray => {
                     let k = int(x);
+                    let mut parts = v.parts();
+                    let n = parts.len();
                     if !(0..=n as i64).contains(&k) {
                         return Err(PgError::new(ARRAY_SUBSCRIPT_ERROR, format!("number of elements to trim must be between 0 and {n}")));
                     }
-                    with_items(v, v.items[..n - k as usize].to_vec(), 1)
+                    parts.truncate(n - k as usize);
+                    let mut new = with_items(v, parts, 1);
+                    // (array_get_slice(): all lower bounds are 1)
+                    if let Datum::Array(a) = &mut new
+                        && let Some(d) = &mut Arc::make_mut(a).dims
+                    {
+                        d.iter_mut().for_each(|d| d.1 = 1);
+                    }
+                    new
                 }
                 _ => {
                     // width_bucket_array()
+                    if v.ndim() > 1 {
+                        return Err(PgError::new(ARRAY_SUBSCRIPT_ERROR, "thresholds must be one-dimensional array"));
+                    }
                     if v.items.iter().any(|d| d.is_null()) {
                         return Err(no_null("thresholds array must not contain NULLs"));
                     }
@@ -199,39 +236,7 @@ fn array_fill(a: &[Datum], ty: &DataType) -> PgResult<Datum> {
     let (Some(dims), Some(lower)) = (array(&a[1]), a.get(2).map_or(Some(None), |l| array(l).map(Some))) else {
         return Err(no_null("dimension array or low bound array cannot be null"));
     };
-    let subscripts = |d: &str| PgError::new(ARRAY_SUBSCRIPT_ERROR, "wrong number of array subscripts").with_detail(d);
-    if dims.items.iter().chain(lower.iter().flat_map(|l| &l.items)).any(|d| d.is_null()) {
-        return Err(no_null("dimension values cannot be null"));
-    }
-    let nd = dims.items.len();
-    if nd > 6 {
-        return Err(PgError::new("54000", format!("number of array dimensions ({nd}) exceeds the maximum allowed (6)")));
-    }
-    if lower.is_some_and(|l| l.items.len() != nd) {
-        return Err(subscripts("Low bound array has different size than dimensions array."));
-    }
-    let elem = ty.elem_type().unwrap_or(DataType::Text);
-    // ArrayGetNItems()
-    let mut total = 1i64;
-    for d in &dims.items {
-        let d = int(d);
-        total = total.saturating_mul(d.max(0));
-        if d < 0 || total > 134_217_727 {
-            return Err(PgError::new("54000", "array size exceeds the maximum allowed (134217727)"));
-        }
-    }
-    if nd == 0 || total == 0 {
-        return Ok(ArrayVal::new(vec![], &elem));
-    }
-    if nd > 1 {
-        return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "multidimensional arrays are not implemented yet"));
-    }
-    let lower = lower.map_or(1, |l| int(&l.items[0]));
-    // ArrayCheckBounds()
-    if lower + total > i32::MAX as i64 {
-        return Err(PgError::new("54000", format!("array lower bound is too large: {lower}")));
-    }
-    Ok(Datum::Array(Arc::new(ArrayVal { lower: lower as i32, items: vec![a[0].clone(); total as usize], elem_oid: elem.oid(), vector: false })))
+    super::arrays::fill(&a[0], dims, lower.map(|l| &**l), &ty.elem_type().unwrap_or(DataType::Text))
 }
 
 /// pg_size_bytes()

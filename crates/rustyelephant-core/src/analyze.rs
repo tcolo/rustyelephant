@@ -3,6 +3,9 @@
 //! parse_agg.c, parse_coerce.c, parse_clause.c and parse_target.c, with a
 //! deliberately simple planner folded in (seq scans, nested loops, sort/hash-free
 //! aggregation) until the real optimizer is ported.
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::names;
 use crate::ast::{self, Expr, FromItem, JoinKind, Literal, Loc, SelectItem, SelectStmt, SetOp, WaitPolicy};
@@ -2982,7 +2985,7 @@ impl<'a> Binder<'a> {
                     let (v, vt) = self.bind_scalar(value)?;
                     self.coerce_assign(v, &vt, column, &ty).map_err(|e| assign_errpos(e, value))?
                 } else {
-                    self.assign_part(whole, &ty, path, value, column, None)?
+                    self.assign_part(whole, &ty, path, value, column, None, None)?
                 };
             }
             return Ok((whole, ty));
@@ -3014,6 +3017,7 @@ impl<'a> Binder<'a> {
         let no_defs = |what: &str| if col_defs.is_empty() { Ok(()) } else { pg_err!(code::SYNTAX_ERROR, "{what}") };
         const OUT_PARAMS: &str = "a column definition list is redundant for a function with OUT parameters";
         const NOT_RECORD: &str = "a column definition list is only allowed for functions returning \"record\"";
+        let mut func = func;
         let cols = match func {
             Srf::Json(JsonSrf::Each { jsonb, text }) => {
                 no_defs(OUT_PARAMS)?;
@@ -3029,6 +3033,9 @@ impl<'a> Binder<'a> {
                 Some(col_defs.to_vec())
             }
             Srf::Json(JsonSrf::Record { populate: true, .. }) => {
+                if let (DataType::Domain(o), Srf::Json(JsonSrf::Record { domain, .. })) = (&ty, &mut func) {
+                    *domain = *o;
+                }
                 if let DataType::Composite(o) = crate::pgtype::base_type(&ty) {
                     no_defs("a column definition list is redundant for a function returning a named composite type")?;
                     // NULL stands for a row of NULLs
@@ -4053,6 +4060,8 @@ pub fn is_input_error(e: &PgError) -> bool {
         || (e.sqlstate == "42883" && e.message.strip_prefix("operator does not exist: ").is_some_and(|o| o.contains('(') || !o.contains(' ')))
         || (e.sqlstate == "42725" && e.message.starts_with("more than one operator named"))
         || (e.sqlstate == "42P02" && e.message == "missing argument")
+        // array_in()
+        || (e.sqlstate == "54000" && (e.message.starts_with("array ") || e.message.starts_with("number of array dimensions")))
         || (e.sqlstate == "54023" && e.message == "too many arguments")
         // the domains of an array, row or range in a literal
         || (matches!(e.sqlstate, "23514" | "23502") && (e.message.starts_with("value for domain ") || e.message.starts_with("domain ")))
@@ -4259,9 +4268,9 @@ pub fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             }
         }
         Expr::Field { expr, .. } => walk_expr(expr, f),
-        Expr::Subscript { expr, index } => {
+        Expr::Subscript { expr, subs } => {
             walk_expr(expr, f);
-            walk_expr(index, f);
+            subs.iter().flat_map(|s| s.each()).for_each(|e| walk_expr(e, f));
         }
         Expr::AnyAll { left, right, .. } => {
             walk_expr(left, f);
@@ -4457,6 +4466,21 @@ fn figure_colname_internal(e: &Expr) -> (Option<String>, u8) {
     }
 }
 
+/// The subscripts as the arguments of a function: the lower bounds that are
+/// given, and the upper ones
+fn shape_of(subs: Vec<crate::ast::Sub<BExpr>>) -> (crate::adt::arrays::Shape, Vec<BExpr>) {
+    let mut s = crate::adt::arrays::Shape { n: subs.len() as u8, slice: subs.iter().any(|s| s.slice), lower: 0, upper: 0 };
+    let (mut lower, mut upper) = (vec![], vec![]);
+    for (i, x) in subs.into_iter().enumerate() {
+        s.lower |= (x.lower.is_some() as u8) << i;
+        s.upper |= (x.upper.is_some() as u8) << i;
+        lower.extend(x.lower);
+        upper.extend(x.upper);
+    }
+    lower.extend(upper);
+    (s, lower)
+}
+
 /// Has the type an operator class for btree? json, jsonpath and the geometric
 /// types have none
 pub(crate) fn has_order(ty: &DataType) -> bool {
@@ -4513,7 +4537,7 @@ enum OpImpl {
 }
 
 fn op_impl(r: &ResolvedOp) -> Option<OpImpl> {
-    if let Some(crate::fmgr::Builtin { func: crate::fmgr::Impl::Scalar(f @ (ScalarFunc::Int(_) | ScalarFunc::Text(_) | ScalarFunc::Regexp(_) | ScalarFunc::Bit(_) | ScalarFunc::Bytea(_) | ScalarFunc::Json(_) | ScalarFunc::JsonPath(_) | ScalarFunc::Range(_) | ScalarFunc::Geo(_))), .. }) =
+    if let Some(crate::fmgr::Builtin { func: crate::fmgr::Impl::Scalar(f @ (ScalarFunc::Int(_) | ScalarFunc::Text(_) | ScalarFunc::Regexp(_) | ScalarFunc::Bit(_) | ScalarFunc::Bytea(_) | ScalarFunc::Json(_) | ScalarFunc::JsonPath(_) | ScalarFunc::Range(_) | ScalarFunc::Geo(_) | ScalarFunc::Array(_))), .. }) =
         // (path @> point is a function in SQL)
         crate::fmgr::lookup(if r.src.starts_with("see ") { r.proname } else { r.src })
     {
@@ -5286,15 +5310,29 @@ impl Binder<'_> {
                 }
                 Ok((BExpr::RowCompare { eqs: e, ops: o, or_equal: op == "<=" || op == ">=" }, DataType::Bool))
             }
-            Node::SubscriptingRef { container, index, .. } => {
-                let (c, ct) = self.exec_node(*container)?;
-                let (i, it) = self.exec_node(*index)?;
+            Node::SubscriptingRef { container, subs, .. } => {
+                let (mut c, ct) = self.exec_node(*container)?;
                 if ct == DataType::Jsonb {
-                    let i = self.coerce(i, &it, &DataType::Text, true)?;
-                    return Ok((BExpr::Func { func: ScalarFunc::Json(crate::adt::json::JsonOp::Subscript), args: vec![c, i], ty: ty.clone() }, ty));
+                    for e in subs.into_iter().filter_map(|s| s.upper) {
+                        let (i, it) = self.exec_node(e)?;
+                        let i = self.coerce(i, &it, &DataType::Text, true)?;
+                        c = BExpr::Func { func: ScalarFunc::Json(crate::adt::json::JsonOp::Subscript), args: vec![c, i], ty: ty.clone() };
+                    }
+                    return Ok((c, ty));
                 }
-                let i = self.coerce(i, &it, &DataType::Int8, false)?;
-                Ok((BExpr::Subscript { expr: Box::new(c), index: Box::new(i) }, ty))
+                if let [crate::ast::Sub { slice: false, upper: Some(_), .. }] = &subs[..] {
+                    let e = subs.into_iter().next().and_then(|s| s.upper).expect("matched above");
+                    let (i, it) = self.exec_node(e)?;
+                    let i = self.coerce(i, &it, &DataType::Int8, false)?;
+                    return Ok((BExpr::Subscript { expr: Box::new(c), index: Box::new(i) }, ty));
+                }
+                let mut bound = vec![];
+                for s in subs {
+                    let mut one = |e: Option<Node>| e.map(|e| Ok::<_, PgError>(self.exec_node(e)?.0)).transpose();
+                    bound.push(crate::ast::Sub { slice: s.slice, lower: one(s.lower)?, upper: one(s.upper)? });
+                }
+                let (shape, subs) = shape_of(bound);
+                Ok((BExpr::Func { func: ScalarFunc::Array(crate::adt::arrays::ArrayOp::Fetch(shape)), args: std::iter::once(c).chain(subs).collect(), ty: ty.clone() }, ty))
             }
             Node::SubValue { index, .. } => Ok((BExpr::SubValue(index), ty)),
             Node::GroupingFunc { args, set, masks } => {
@@ -5444,9 +5482,6 @@ impl Binder<'_> {
                 Ok((b, t))
             }
             Node::ArrayExpr { elem_ty, elements, multidims, .. } => {
-                if multidims {
-                    return pg_err!(code::FEATURE_NOT_SUPPORTED, "multidimensional arrays are not implemented yet");
-                }
                 let elem = match DataType::from_oid(elem_ty) {
                     Some(DataType::Unknown) | None if elem_ty == pgcat::UNKNOWNOID => DataType::Text,
                     Some(t) => t,
@@ -5456,7 +5491,15 @@ impl Binder<'_> {
                 for e in elements {
                     items.push(self.exec_node(e)?.0);
                 }
+                // (check_valid_oidvector() says so when it is printed)
+                if items.is_empty() && matches!(ty, DataType::Int2Vector | DataType::OidVector) {
+                    return pg_err!(code::DATATYPE_MISMATCH, "array is not a valid {}", ty.name());
+                }
                 let ty = DataType::Array(Box::new(elem.clone()));
+                if multidims {
+                    let func = ScalarFunc::Array(crate::adt::arrays::ArrayOp::OfArrays);
+                    return Ok((BExpr::Func { func, args: items, ty: ty.clone() }, ty));
+                }
                 if items.iter().all(|x| matches!(x, BExpr::Const(_))) {
                     let vals = items.into_iter().map(|x| if let BExpr::Const(d) = x { d } else { unreachable!() }).collect();
                     return Ok((BExpr::Const(crate::types::ArrayVal::new(vals, &elem)), ty));
@@ -6077,7 +6120,7 @@ impl Binder<'_> {
             return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot set {} to DEFAULT", if matches!(subs[0], Expr::Field { .. }) { "a subfield" } else { "an array element" });
         }
         if *ty != DataType::Jsonb {
-            return self.assign_part(prev.unwrap_or(BExpr::Column(ci)), ty, subs, value, col, None);
+            return self.assign_part(prev.unwrap_or(BExpr::Column(ci)), ty, subs, value, col, None, None);
         }
         let (v, vt) = self.bind_scalar(value)?;
         let v = self.coerce_assign(v, &vt, col, ty).map_err(|e| {
@@ -6089,7 +6132,19 @@ impl Binder<'_> {
         })?;
         let mut args = vec![prev.unwrap_or(BExpr::Column(ci)), v];
         let mut array = false;
-        for (i, s) in subs.iter().enumerate() {
+        let mut path = vec![];
+        for s in subs {
+            let Expr::Subscript { subs, .. } = s else {
+                return pg_err!(code::DATATYPE_MISMATCH, "cannot assign to a field of column \"{col}\" because its type jsonb is not a composite type");
+            };
+            for s in subs {
+                match (&s.upper, s.slice) {
+                    (Some(e), false) => path.push(e),
+                    (e, _) => return Err(errpos(PgError::new(code::DATATYPE_MISMATCH, "jsonb subscript does not support slices"), e.as_ref().or(s.lower.as_ref()).and_then(|e| e.location()))),
+                }
+            }
+        }
+        for (i, s) in path.into_iter().enumerate() {
             let (b, t) = self.bind_expr(s)?;
             if i == 0 {
                 array = t.is_integer();
@@ -6101,7 +6156,7 @@ impl Binder<'_> {
 
     /// transformAssignmentIndirection(): `whole` with `value` at the end of
     /// the path; `field`: the name of the field that is assigned to
-    fn assign_part(&mut self, whole: BExpr, ty: &DataType, path: &[Expr], value: &Expr, col: &str, field: Option<(&str, Option<usize>)>) -> PgResult<BExpr> {
+    fn assign_part(&mut self, whole: BExpr, ty: &DataType, path: &[Expr], value: &Expr, col: &str, field: Option<(&str, Option<usize>)>, target: Option<usize>) -> PgResult<BExpr> {
         let base = crate::pgtype::base_type(ty);
         let mismatch = |m: String, at: Option<usize>| errpos(PgError::new(code::DATATYPE_MISMATCH, m), at);
         let new = match path {
@@ -6113,7 +6168,7 @@ impl Binder<'_> {
                         Some((f, _)) => format!("subfield \"{f}\" is of type {want} but expression is of type {got}"),
                         None => format!("subscripted assignment to \"{col}\" requires type {want} but expression is of type {got}"),
                     };
-                    return Err(mismatch(m, field.map_or(value.location(), |f| f.1)).with_hint("You will need to rewrite or cast the expression."));
+                    return Err(mismatch(m, field.map_or(target, |f| f.1)).with_hint("You will need to rewrite or cast the expression."));
                 }
                 return self.coerce(v, &vt, ty, false).map_err(|e| assign_errpos(e, value));
             }
@@ -6126,24 +6181,50 @@ impl Binder<'_> {
                     return Err(errpos(PgError::new(code::UNDEFINED_COLUMN, format!("cannot assign to field \"{name}\" of column \"{col}\" because there is no such column in data type {}", ty.name())), loc.get()));
                 };
                 let old = BExpr::Field { expr: Box::new(whole.clone()), index };
-                let value = self.assign_part(old, &desc[index].1, rest, value, name, Some((name, loc.get())))?;
+                let value = self.assign_part(old, &desc[index].1, rest, value, name, Some((name, loc.get())), None)?;
                 BExpr::FieldStore { expr: Box::new(whole), index, value: Box::new(value), typ }
             }
-            [index, rest @ ..] => {
+            [Expr::Subscript { subs, expr: target }, rest @ ..] => {
+                use crate::adt::arrays::{ArrayOp, MAXDIM};
                 let point = if let DataType::Geo(g) = &base { crate::adt::geo::element_type(*g) } else { None };
                 let elem = if let DataType::Array(e) = &base { Some(&**e) } else { point.as_ref() };
                 let Some(elem) = elem else {
                     return Err(mismatch(format!("cannot subscript type {} because it does not support subscripting", ty.name()), None));
                 };
-                let (i, it) = self.bind_scalar(index)?;
-                if !crate::types::can_coerce(&it, &DataType::Int4, true) {
-                    return Err(mismatch("array subscript must have type integer".into(), index.location()));
+                let slice = subs.iter().any(|s| s.slice);
+                let mut bound = vec![];
+                for s in subs {
+                    let mut int = |e: &Expr| -> PgResult<BExpr> {
+                        let (i, it) = self.bind_scalar(e)?;
+                        if !crate::types::can_coerce(&it, &DataType::Int4, true) {
+                            return Err(mismatch("array subscript must have type integer".into(), e.location()));
+                        }
+                        self.coerce(i, &it, &DataType::Int4, false).map_err(|x| if is_input_error(&x) { errpos(x, e.location()) } else { x })
+                    };
+                    let lower = match &s.lower {
+                        Some(e) => Some(int(e)?),
+                        None if slice && !s.slice => Some(BExpr::Const(Datum::Int4(1))),
+                        None => None,
+                    };
+                    bound.push(crate::ast::Sub { slice, lower, upper: s.upper.as_ref().map(&mut int).transpose()? });
                 }
-                let i = self.coerce(i, &it, &DataType::Int4, false)?;
-                let old = BExpr::Subscript { expr: Box::new(whole.clone()), index: Box::new(i.clone()) };
-                let value = self.assign_part(old, elem, rest, value, col, None)?;
-                BExpr::ElementStore { expr: Box::new(whole), index: Box::new(i), value: Box::new(value), elem_oid: if point.is_some() { 0 } else { elem.oid() } }
+                if subs.len() > MAXDIM {
+                    return pg_err!(code::PROGRAM_LIMIT_EXCEEDED, "number of array dimensions ({}) exceeds the maximum allowed ({MAXDIM})", subs.len());
+                }
+                if let [crate::ast::Sub { slice: false, upper: Some(i), .. }] = &bound[..] {
+                    let i = i.clone();
+                    let old = BExpr::Subscript { expr: Box::new(whole.clone()), index: Box::new(i.clone()) };
+                    let value = self.assign_part(old, elem, rest, value, col, None, target.location())?;
+                    BExpr::ElementStore { expr: Box::new(whole), index: Box::new(i), value: Box::new(value), elem_oid: if point.is_some() { 0 } else { elem.oid() } }
+                } else {
+                    let (shape, subs) = shape_of(bound);
+                    let part = if slice { base.clone() } else { elem.clone() };
+                    let old = BExpr::Func { func: ScalarFunc::Array(ArrayOp::Fetch(shape)), args: std::iter::once(whole.clone()).chain(subs.iter().cloned()).collect(), ty: part.clone() };
+                    let value = self.assign_part(old, &part, rest, value, col, None, target.location())?;
+                    BExpr::Func { func: ScalarFunc::Array(ArrayOp::Store(shape)), args: [whole, value].into_iter().chain(subs).collect(), ty: base.clone() }
+                }
             }
+            _ => return pg_err!(code::INTERNAL_ERROR, "unexpected indirection"),
         };
         // the whole passes the constraints of its domain again
         if *ty == base { Ok(new) } else { self.coerce(new, &base, ty, false) }
@@ -6217,7 +6298,15 @@ impl Binder<'_> {
             let oid = oids[0];
             let t = crate::syscat::format_type(oid, None);
             let ty = DataType::Reg(crate::types::RegKind::Type);
-            return Ok((BExpr::Const(Datum::Reg(oid, crate::types::RegName::Shown(std::sync::Arc::from(t.as_str())))), ty));
+            let name = BExpr::Const(Datum::Reg(oid, crate::types::RegName::Shown(std::sync::Arc::from(t.as_str()))));
+            // (a set is still one row for each of its values)
+            if let Ok((arg, _)) = self.exec_node(args[0].clone())
+                && srf_depth(&arg) > 0
+            {
+                let whens = vec![(BExpr::IsNull { expr: Box::new(arg), negated: false }, name.clone())];
+                return Ok((BExpr::Case { whens, else_expr: Some(Box::new(name)) }, ty));
+            }
+            return Ok((name, ty));
         }
         let mut bound = Vec::new();
         let nargs = args.len();
