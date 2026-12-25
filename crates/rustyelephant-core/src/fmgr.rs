@@ -621,6 +621,8 @@ static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
     ("pg_type_is_visible", C::TypeIsVisible, Declared),
     ("pg_function_is_visible", C::FunctionIsVisible, Declared),
     ("pg_describe_object", C::DescribeObject, Declared),
+    ("pg_opclass_is_visible", C::OpObjectIsVisible { class: true }, Declared),
+    ("pg_opfamily_is_visible", C::OpObjectIsVisible { class: false }, Declared),
     ("pg_operator_is_visible", C::OperatorIsVisible, Declared),
     ("to_regoper", C::ToReg(crate::types::RegKind::Oper), Declared),
     ("to_regoperator", C::ToReg(crate::types::RegKind::Operator), Declared),

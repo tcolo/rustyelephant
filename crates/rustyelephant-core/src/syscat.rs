@@ -33,7 +33,6 @@ pub const ROLE_OID: u32 = 10;
 pub const DATABASE_OID: u32 = 5;
 /// owner of the public schema since PostgreSQL 15
 pub const ROLE_DATABASE_OWNER: u32 = 6171;
-pub const AM_BTREE: u32 = 403;
 /// table access method of every user table (default_table_access_method)
 /// tables report the heap access method, so that pg_dump output restores
 /// into PostgreSQL as it is (the storage underneath is OrioleDB-style)
@@ -254,6 +253,13 @@ pub struct IndexInfo {
     pub more: Option<std::sync::Arc<crate::catalog::IndexMore>>,
     /// backing a constraint: (constraint oid, contype)
     pub constraint: Option<(u32, char)>,
+}
+
+impl IndexInfo {
+    /// The access method
+    fn method(&self) -> u32 {
+        self.more.as_ref().map_or(0, |m| m.method).max(crate::opclasscmds::BTREE)
+    }
 }
 
 /// The partitioned table's constraint that a partition's foreign key is
@@ -709,9 +715,6 @@ const BTREE_OPCLASSES: &[(u32, &str, u32, u32)] = &[
     (3128, "timestamp_ops", 434, 1114),
 ];
 
-/// Those that compare texts by their bytes: (oid, name, family, type)
-const PATTERN_OPCLASSES: &[(u32, &str, u32, u32)] = &[(4217, "text_pattern_ops", 2095, 25), (4218, "varchar_pattern_ops", 2095, 25), (4219, "bpchar_pattern_ops", 2097, 1042)];
-
 /// The default btree operator class for a column type (varchar uses text_ops).
 pub fn opclass_of(ty: &DataType) -> u32 {
     let ty = &crate::pgtype::base_type(ty);
@@ -749,29 +752,14 @@ fn hash_opclass_of(ty: &DataType) -> u32 {
 /// (type, operator class), of those that have a fixed oid
 const HASH_OPCLASSES: &[(u32, u32)] = &[(16, 10048), (17, 10049), (18, 10008), (19, 10029), (20, 10021), (21, 10019), (23, 10020), (25, 10037), (26, 10031), (27, 10057), (28, 10051), (29, 10056), (30, 10033), (700, 10013), (701, 10014), (774, 10027), (829, 10025), (869, 10016), (1033, 10061), (1042, 10005), (1082, 10011), (1083, 10039), (1114, 10046), (1184, 10040), (1186, 10023), (1266, 10042), (1700, 10030), (2249, 10035), (2950, 10068), (3220, 10070), (3802, 10091), (5069, 10052)];
 
-/// ResolveOpClass(), for btree: naming the default class of a type changes
-/// nothing.
-/// The others that it knows: the name is returned
-pub fn opclass_named(name: &str) -> Option<u32> {
-    BTREE_OPCLASSES.iter().chain(PATTERN_OPCLASSES).find(|c| c.1 == name).map(|c| c.0)
+/// The btree class that an index column names: None is the built-in default
+pub fn check_opclass(name: &str, ty: &DataType) -> PgResult<Option<String>> {
+    crate::opclasscmds::resolve(crate::opclasscmds::BTREE, Some(name), ty.oid()).map(|c| crate::opclasscmds::kept(&c))
 }
 
-pub fn check_opclass(name: &str, ty: &DataType) -> PgResult<Option<&'static str>> {
-    let ops = opclass_of(ty);
-    let name = names::bare(name);
-    if let Some(p) = PATTERN_OPCLASSES.iter().find(|p| p.1 == name) {
-        // (a text is taken as a character, but not the other way round)
-        if ops == 3126 || p.3 == 1042 && ops == 10004 {
-            return Ok(Some(p.1));
-        }
-        return Err(PgError::new(code::DATATYPE_MISMATCH, format!("operator class \"{name}\" does not accept data type {}", crate::pgcat::format_type_be(ty.oid()))));
-    }
-    match (BTREE_OPCLASSES.iter().find(|c| c.1 == name), name) {
-        (Some(c), _) if c.0 == ops => Ok(None),
-        (None, "varchar_ops") if ops == 3126 => Ok(None),
-        (Some(_), _) | (None, "varchar_ops") => Err(PgError::new(code::DATATYPE_MISMATCH, format!("operator class \"{name}\" does not accept data type {}", ty.name()))),
-        _ => Err(PgError::new(code::UNDEFINED_OBJECT, format!("operator class \"{name}\" does not exist for access method \"btree\""))),
-    }
+/// The class of a definition
+fn class_oid(method: u32, name: &str) -> Option<u32> {
+    crate::opclasscmds::referenced(name).or_else(|| crate::opclasscmds::builtin().classes.iter().find(|c| c.method == method && names::bare(&c.key) == name).map(|c| c.oid))
 }
 
 fn collation_of(ty: &DataType) -> u32 {
@@ -1067,14 +1055,15 @@ fn col_list(tb: &Table, cols: &[usize]) -> String {
 
 pub fn index_def(tb: &Table, ix: &IndexInfo, pretty: bool) -> String {
     let more = ix.more.as_deref();
-    let option = |k: usize| more.and_then(|m| m.options.get(k)).map_or(String::new(), crate::indexing::option_sql);
+    let option = |k: usize| more.and_then(|m| m.options.get(k)).map_or(String::new(), |o| crate::indexing::option_sql(o, false));
     let columns: Vec<String> = crate::indexing::column_defs(tb, &ix.columns, more, pretty).into_iter().enumerate().map(|(k, s)| s + &option(k)).collect();
     format!(
-        "CREATE {}INDEX {} ON {}{} USING btree ({}){}",
+        "CREATE {}INDEX {} ON {}{} USING {} ({}){}",
         if ix.unique { "UNIQUE " } else { "" },
         quote_ident(&ix.name),
         if tb.partitioned() { "ONLY " } else { "" },
         names::full(&tb.name),
+        crate::opclasscmds::method_name(ix.method()),
         columns.join(", "),
         crate::indexing::pred_sql(tb, more, pretty).map_or(String::new(), |p| format!(" WHERE {p}"))
     )
@@ -1312,7 +1301,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         ("relname", t(&ix.name)),
                         ("relnamespace", o(ns_oid(cat, &tb.name))),
                         ("relowner", o(ROLE_OID)),
-                        ("relam", o(AM_BTREE)),
+                        ("relam", o(ix.method())),
                         ("relfilenode", o(if tb.partitioned() { 0 } else { ix.oid })),
                         ("relpersistence", persistence(&tb.name)),
                         ("relkind", t(if tb.partitioned() { "I" } else { "i" })),
@@ -1641,7 +1630,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("partnatts", i2(key.len() as i64)),
                     ("partdefid", o(default)),
                     ("partattrs", int2vec(key.iter().map(|k| k.column.map_or(0, |c| c as i64 + 1)).collect())),
-                    ("partclass", oidvec(key.iter().map(|k| if p.strategy == 'h' { hash_opclass_of(&k.ty) } else { opclass_of(&k.ty) }).collect())),
+                    ("partclass", oidvec(key.iter().zip(&p.keys).map(|(k, d)| if let Some(c) = d.opclass.as_deref().and_then(crate::opclasscmds::referenced) { c } else if p.strategy == 'h' { hash_opclass_of(&k.ty) } else { opclass_of(&k.ty) }).collect())),
                     ("partcollation", oidvec(key.iter().map(|k| collation_of(&k.ty)).collect())),
                     ("partexprs", if exprs { t(format!("{{PARTITIONKEY :relid {}}}", tb.oid)) } else { Datum::Null }),
                 ]);
@@ -1679,8 +1668,10 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                             None => collation_of(t),
                         }).collect())),
                         ("indclass", oidvec(types.iter().enumerate().map(|(k, t)| {
-                            let named = option(k).and_then(|o| o.opclass.as_deref()).and_then(|n| PATTERN_OPCLASSES.iter().find(|p| p.1 == n));
-                            named.map_or_else(|| opclass_of(t), |p| p.0)
+                            option(k).and_then(|o| o.opclass.as_deref()).and_then(|c| class_oid(ix.method(), c)).unwrap_or_else(|| match ix.method() {
+                                crate::opclasscmds::BTREE => opclass_of(t),
+                                m => crate::opclasscmds::default_class(m, t.oid()).ok().flatten().map_or(0, |c| c.oid),
+                            })
                         }).collect())),
                         ("indoption", int2vec((0..n).map(|k| option(k).map_or(0, |o| o.desc as i64 | (o.nulls_first as i64) << 1)).collect())),
                         ("indexprs", if has(|m| !m.exprs.is_empty()) { t(format!("{{INDEXEXPRS :indexrelid {}}}", ix.oid)) } else { Datum::Null }),
@@ -1831,6 +1822,12 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     _ => {}
                 }
             }
+            for x in &cat.opclasses.classes {
+                x.comment.iter().for_each(|c| d(x.oid, 2616, 0, c));
+            }
+            for x in &cat.opclasses.families {
+                x.comment.iter().for_each(|c| d(x.oid, 2753, 0, c));
+            }
             for x in cat.operators.iter() {
                 x.comment.iter().for_each(|c| d(x.row.oid, 2617, 0, c));
             }
@@ -1947,6 +1944,43 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 if a.sortop >= crate::pgcat::FIRST_NORMAL_OID {
                     dep_of(1255, f.oid, 0, 2617, a.sortop, 0, "n");
                 }
+            }
+            // DefineOpClass(), CreateOpFamily(), storeOperators() and
+            // storeProcedures()
+            let first = crate::pgcat::FIRST_NORMAL_OID;
+            for f in &cat.opclasses.families {
+                dep_of(2753, f.oid, 0, 2615, ns_oid(cat, &f.key), 0, "n");
+            }
+            for c in &cat.opclasses.classes {
+                dep_of(2616, c.oid, 0, 2615, ns_oid(cat, &c.key), 0, "n");
+                dep_of(2616, c.oid, 0, 2753, c.family, 0, "a");
+                for ty in [c.input, c.stored].into_iter().filter(|t| *t >= first) {
+                    dep_of(2616, c.oid, 0, 1247, ty, 0, "n");
+                }
+            }
+            for m in &cat.opclasses.members {
+                let me = if m.func { 2603 } else { 2602 };
+                let (class, of, own, other) = if m.class != 0 { (2616, m.class, "i", "n") } else { (2753, m.family, "a", "a") };
+                if m.object >= first {
+                    dep_of(me, m.oid, 0, if m.func { 1255 } else { 2617 }, m.object, 0, other);
+                }
+                dep_of(me, m.oid, 0, class, of, 0, own);
+                let mut types = vec![m.left, m.right];
+                types.dedup();
+                for ty in types.into_iter().filter(|t| crate::opclasscmds::type_needed(m, *t)) {
+                    dep_of(me, m.oid, 0, 1247, ty, 0, other);
+                }
+                if m.sort >= first {
+                    dep_of(me, m.oid, 0, 2753, m.sort, 0, other);
+                }
+            }
+            // of indexes and partitioned tables on the classes that they name
+            for tb in cat.tables.values() {
+                let own = |c: &Option<String>| c.as_deref().and_then(crate::opclasscmds::referenced);
+                for ix in &tb.indexes {
+                    ix.more.iter().flat_map(|m| &m.options).filter_map(|x| own(&x.opclass)).for_each(|c| dep_of(1259, ix.oid, 0, 2616, c, 0, "n"));
+                }
+                tb.partition_by.iter().flat_map(|p| &p.keys).filter_map(|k| own(&k.opclass)).for_each(|c| dep_of(1259, tb.oid, 0, 2616, c, 0, "n"));
             }
             // makeOperatorDependencies()
             for x in cat.operators.iter() {
@@ -2279,6 +2313,53 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("aggmtransspace", i4(a.mtransspace as i64)),
                     ("agginitval", a.init.as_ref().map_or(Datum::Null, t)),
                     ("aggminitval", a.minit.as_ref().map_or(Datum::Null, t)),
+                ]);
+            }
+        }
+        (PC, "pg_opfamily") => {
+            for f in &cat.opclasses.families {
+                push(vec![("oid", o(f.oid)), ("opfmethod", o(f.method)), ("opfname", t(names::bare(&f.key))), ("opfnamespace", o(ns_oid(cat, &f.key))), ("opfowner", o(ROLE_OID))]);
+            }
+        }
+        (PC, "pg_opclass") => {
+            for c in &cat.opclasses.classes {
+                push(vec![
+                    ("oid", o(c.oid)),
+                    ("opcmethod", o(c.method)),
+                    ("opcname", t(names::bare(&c.key))),
+                    ("opcnamespace", o(ns_oid(cat, &c.key))),
+                    ("opcowner", o(ROLE_OID)),
+                    ("opcfamily", o(c.family)),
+                    ("opcintype", o(c.input)),
+                    ("opcdefault", b(c.default)),
+                    ("opckeytype", o(c.stored)),
+                ]);
+            }
+        }
+        (PC, "pg_amop") => {
+            for m in cat.opclasses.members.iter().filter(|m| !m.func) {
+                push(vec![
+                    ("oid", o(m.oid)),
+                    ("amopfamily", o(m.family)),
+                    ("amoplefttype", o(m.left)),
+                    ("amoprighttype", o(m.right)),
+                    ("amopstrategy", i2(m.number as i64)),
+                    ("amoppurpose", t(if m.sort != 0 { "o" } else { "s" })),
+                    ("amopopr", o(m.object)),
+                    ("amopmethod", o(m.method)),
+                    ("amopsortfamily", o(m.sort)),
+                ]);
+            }
+        }
+        (PC, "pg_amproc") => {
+            for m in cat.opclasses.members.iter().filter(|m| m.func) {
+                push(vec![
+                    ("oid", o(m.oid)),
+                    ("amprocfamily", o(m.family)),
+                    ("amproclefttype", o(m.left)),
+                    ("amprocrighttype", o(m.right)),
+                    ("amprocnum", i2(m.number as i64)),
+                    ("amproc", Datum::Reg(m.object, RegName::Of(RegKind::Proc))),
                 ]);
             }
         }
@@ -3115,6 +3196,8 @@ pub enum CatFunc {
     InputIsValid,
     FunctionIsVisible,
     OperatorIsVisible,
+    /// of a class, or a family
+    OpObjectIsVisible { class: bool },
     DescribeObject,
     MyTempSchema,
     IsOtherTempSchema,
@@ -3256,6 +3339,10 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
         F::MyTempSchema => o(cat.schemas.get(&sess.temp.schema).map_or(0, |s| s.oid)),
         F::IsOtherTempSchema => b(cat.schemas.iter().any(|(n, s)| s.oid == oid_arg(0) && names::is_temp(n) && *n != sess.temp.schema)),
         F::DescribeObject => crate::objectaddress::describe(cat, sess, oid_arg(0), oid_arg(1), args[2].as_i64().unwrap_or(0) as i32).map_or(Datum::Null, t),
+        F::OpObjectIsVisible { class } => {
+            names::enter(cat, sess);
+            crate::opclasscmds::visible(cat, class, oid_arg(0)).map_or(Datum::Null, b)
+        }
         F::OperatorIsVisible => {
             names::enter(cat, sess);
             crate::operatorcmds::visible(oid_arg(0)).map_or(Datum::Null, b)

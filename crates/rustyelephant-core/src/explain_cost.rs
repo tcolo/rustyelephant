@@ -239,7 +239,7 @@ impl<'a> Coster<'a> {
             let s = stats.as_ref().and_then(|s| StatsRef::find(s, t, i, inherited));
             let first = |cols: &[usize]| cols.first() == Some(&i);
             let pk = t.pk_columns().unwrap_or(&[]);
-            let whole = |x: &&crate::catalog::Index| x.more.as_ref().is_none_or(|m| m.pred.is_none());
+            let whole = |x: &&crate::catalog::Index| x.more.as_ref().is_none_or(|m| m.pred.is_none() && m.method == 0);
             let unique = !inherited && (pk == [i] || t.indexes.iter().filter(whole).any(|x| x.unique && x.columns == [i]));
             // get_actual_variable_range()
             let index = if first(pk) { Some(t.oid) } else { t.indexes.iter().filter(whole).find(|x| first(&x.columns)).map(|x| x.oid) };
@@ -770,9 +770,16 @@ impl<'a> Coster<'a> {
             };
             let args = conds.iter().filter_map(|c| if let Node::OpExpr { args, .. } | Node::ScalarArrayOpExpr { args, .. } = c { args.get(1) } else { None });
             let args = self.exprs(args);
-            let (startup, total, _) = self.conf.btree(ix, found, scans, conds.len(), args, loops);
+            let method = t.indexes.iter().find(|x| x.name == index).map_or(crate::opclasscmds::BTREE, |x| x.method());
+            let sorted = method == crate::opclasscmds::BTREE;
+            let (startup, total) = if sorted {
+                let c = self.conf.btree(ix, found, scans, conds.len(), args, loops);
+                (c.0, c.1)
+            } else {
+                self.conf.other_index(method, ix, found, conds.len(), args)
+            };
             if ex.sname != "Bitmap Heap Scan" {
-                let mut cor = keys.first().map_or(0.0, |k| self.est.correlation(k));
+                let mut cor = keys.first().filter(|_| sorted).map_or(0.0, |k| self.est.correlation(k));
                 if keys.len() > 1 {
                     cor *= 0.75;
                 }

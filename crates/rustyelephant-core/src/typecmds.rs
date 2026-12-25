@@ -154,8 +154,11 @@ fn create_range(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
     // findRangeSubOpclass()
     let opclass = match opclass {
         Some(o) => {
-            crate::syscat::check_opclass(&o.name, &subtype)?;
-            crate::syscat::opclass_named(names::bare(&o.name)).unwrap_or_else(|| crate::syscat::opclass_of(&subtype))
+            let c = crate::opclasscmds::resolve(crate::opclasscmds::BTREE, Some(&o.name), subtype.oid())?;
+            if !crate::opclasscmds::like_default(&c).0 {
+                return pg_err!(code::FEATURE_NOT_SUPPORTED, "range types with a comparison function of a user are not implemented yet");
+            }
+            c.oid
         }
         None if !crate::partition::sortable(&subtype) => {
             return Err(PgError::new(code::UNDEFINED_OBJECT, format!("data type {} has no default operator class for access method \"btree\"", format_type_be(sub.oid)))

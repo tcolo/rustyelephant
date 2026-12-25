@@ -98,6 +98,7 @@ pub fn expand(cat: &Catalog, info: &SessionInfo, c: &CreateTableStmt) -> PgResul
                     None => indexes.push(CreateIndexStmt {
                         name: None,
                         table: c.name.clone(),
+                        method: crate::opclasscmds::method_name(i.method()).into(),
                         elems: {
                             let mut exprs = i.more.iter().flat_map(|m| m.exprs.iter().cloned());
                             let option = |k: usize| i.more.as_ref().and_then(|m| m.options.get(k).cloned()).unwrap_or_default();
@@ -106,7 +107,7 @@ pub fn expand(cat: &Catalog, info: &SessionInfo, c: &CreateTableStmt) -> PgResul
                                 .enumerate()
                                 .map(|(k, &c)| {
                                     let expr = if c == EXPR { exprs.next() } else { None };
-                                    IndexElem { name: expr.is_none().then(|| t.columns[c].name.clone()), expr, desc: option(k).desc, nulls_first: Some(option(k).nulls_first), collation: option(k).collation, opclass: option(k).opclass, ..Default::default() }
+                                    IndexElem { name: expr.is_none().then(|| t.columns[c].name.clone()), expr, desc: option(k).desc, nulls_first: (i.method() == crate::opclasscmds::BTREE).then_some(option(k).nulls_first), collation: option(k).collation, opclass: option(k).opclass, ..Default::default() }
                                 })
                                 .collect()
                         },

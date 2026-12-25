@@ -88,7 +88,7 @@ impl Found {
             Plan::IndexScan { table, ranges, .. } => {
                 self.table(table);
                 for r in ranges {
-                    self.exprs(r.prefix.iter().chain(r.lower.iter().chain(&r.upper).map(|b| &b.0)));
+                    self.exprs(r.prefix.iter().chain(r.lower.iter().chain(&r.upper).map(|b| &b.0)).chain(r.search.iter().map(|s| &s.value)));
                 }
             }
             Plan::IndexNestLoop { left, table, keys, lower, upper, own, memo, qual, .. } => {

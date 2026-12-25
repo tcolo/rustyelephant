@@ -542,6 +542,9 @@ impl<'a> Parser<'a> {
                         CommentOn::Role(self.role_id()?)
                     } else if self.eat_kw("schema") {
                         CommentOn::Schema(self.ident()?)
+                    } else if let Some(class) = self.op_object() {
+                        let (name, method) = self.op_object_name()?;
+                        CommentOn::OpObject { class, name, method }
                     } else if self.is_kw("operator") && !matches!(self.peek_at(1), Token::Word(w) if matches!(w.as_str(), "class" | "family") && self.peek_at(2) != &Token::Dot) {
                         self.next();
                         CommentOn::Operator(self.operator_with_argtypes()?)
@@ -1163,6 +1166,9 @@ impl<'a> Parser<'a> {
         }
         if or_replace {
             return Err(self.statement_not_implemented("CREATE OR REPLACE"));
+        }
+        if let Some(class) = self.op_object() {
+            return self.create_op_object(class);
         }
         if self.is_kw("operator") && !matches!(self.peek_at(1), Token::Word(w) if matches!(w.as_str(), "class" | "family") && self.peek_at(2) != &Token::Dot) {
             self.next();
@@ -1878,6 +1884,31 @@ impl<'a> Parser<'a> {
         self.expect_kw("alter")?;
         if let Some(s) = self.alter_role()? {
             return Ok(s);
+        }
+        if let Some(class) = self.op_object() {
+            let (name, method) = self.op_object_name()?;
+            let action = if self.eat_kw("rename") {
+                self.expect_kw("to")?;
+                AlterOpObject::Rename(self.ident()?)
+            } else if self.eat_kw("owner") {
+                self.expect_kw("to")?;
+                AlterOpObject::Owner(self.role_spec()?)
+            } else if self.is_kw("set") {
+                self.next();
+                self.expect_kw("schema")?;
+                AlterOpObject::Schema(self.ident()?)
+            } else if !class && (self.is_kw("add") || self.is_kw("drop")) {
+                let drop = self.is_kw("drop");
+                self.next();
+                let mut items = vec![self.opclass_item(drop)?];
+                while self.eat(&Token::Comma) {
+                    items.push(self.opclass_item(drop)?);
+                }
+                return Ok(Statement::AlterOpFamily { name, method, drop, items });
+            } else {
+                return Err(self.syntax_error());
+            };
+            return Ok(Statement::AlterOpObject { class, name, method, action });
         }
         if self.is_kw("operator") && !matches!(self.peek_at(1), Token::Word(w) if matches!(w.as_str(), "class" | "family") && self.peek_at(2) != &Token::Dot) {
             self.next();
@@ -3019,6 +3050,103 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// OPERATOR CLASS (true) or FAMILY, if that comes next
+    fn op_object(&mut self) -> Option<bool> {
+        let class = self.is_kw_at(1, "class");
+        if !self.is_kw("operator") || !(class || self.is_kw_at(1, "family")) || self.peek_at(2) == &Token::Dot {
+            return None;
+        }
+        self.next();
+        self.next();
+        Some(class)
+    }
+
+    /// any_name USING name
+    fn op_object_name(&mut self) -> PgResult<(String, String)> {
+        let name = self.function_name()?;
+        self.expect_kw("using")?;
+        Ok((name, self.ident()?))
+    }
+
+    /// CreateOpClassStmt and CreateOpFamilyStmt
+    fn create_op_object(&mut self, class: bool) -> PgResult<Statement> {
+        if !class {
+            let (name, method) = self.op_object_name()?;
+            return Ok(Statement::CreateOpFamily { name, method });
+        }
+        let name = self.function_name()?;
+        let default = self.eat_kw("default");
+        self.expect_kw("for")?;
+        self.expect_kw("type")?;
+        let ty = self.func_type()?;
+        self.expect_kw("using")?;
+        let method = self.ident()?;
+        let family = if self.eat_kw("family") { Some(self.function_name()?) } else { None };
+        self.expect_kw("as")?;
+        let mut items = vec![self.opclass_item(false)?];
+        while self.eat(&Token::Comma) {
+            items.push(self.opclass_item(false)?);
+        }
+        Ok(Statement::CreateOpClass(Box::new(CreateOpClassStmt { name, default, ty, method, family, items })))
+    }
+
+    fn type_list(&mut self) -> PgResult<Vec<TypeName>> {
+        self.expect(&Token::LParen)?;
+        let mut v = vec![self.func_type()?];
+        while self.eat(&Token::Comma) {
+            v.push(self.func_type()?);
+        }
+        self.expect(&Token::RParen)?;
+        Ok(v)
+    }
+
+    /// opclass_item, or opclass_drop
+    fn opclass_item(&mut self, drop: bool) -> PgResult<OpItem> {
+        if !drop && self.eat_kw("storage") {
+            return Ok(OpItem::Storage(self.func_type()?));
+        }
+        let func = self.is_kw("function");
+        if !func && !self.is_kw("operator") {
+            return Err(self.syntax_error());
+        }
+        self.next();
+        let Token::Integer(n) = self.peek().clone() else { return Err(self.syntax_error()) };
+        let number: i32 = n.parse().map_err(|_| self.syntax_error())?;
+        self.next();
+        if func {
+            let types = if drop || self.peek() == &Token::LParen { self.type_list()? } else { vec![] };
+            let func = if drop { None } else { Some(self.function_with_argtypes(RoutineKind::Function)?) };
+            return Ok(OpItem::Function { number, func, types });
+        }
+        if drop {
+            let mut types = self.type_list()?.into_iter();
+            let (left, right) = (types.next(), types.next());
+            if types.next().is_some() {
+                return Err(PgError::new(code::SYNTAX_ERROR, "one or two argument types must be specified"));
+            }
+            return Ok(OpItem::Operator { number, op: OperatorRef { name: String::new(), left, right }, typed: true, sort: None });
+        }
+        let start = self.i;
+        let name = self.any_operator()?;
+        let typed = self.peek() == &Token::LParen;
+        let op = if typed {
+            self.i = start;
+            self.operator_with_argtypes()?
+        } else {
+            OperatorRef { name, left: None, right: None }
+        };
+        let mut sort = None;
+        if self.eat_kw("for") {
+            if self.eat_kw("order") {
+                self.expect_kw("by")?;
+                sort = Some(self.function_name()?);
+            } else {
+                self.expect_kw("search")?;
+            }
+        }
+        Ok(OpItem::Operator { number, op, typed, sort })
+    }
+
     /// OPERATOR ( any_operator )
     fn qualified_operator(&mut self) -> PgResult<String> {
         self.next();
@@ -3504,12 +3632,7 @@ impl<'a> Parser<'a> {
         let name = if self.is_kw("on") && !if_not_exists { None } else { Some(self.ident()?) };
         self.expect_kw("on")?;
         let (table, only, _) = self.relation_expr()?;
-        if self.eat_kw("using") {
-            let m = self.label()?;
-            if m != "btree" {
-                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("access method \"{m}\" is not supported")));
-            }
-        }
+        let method = if self.eat_kw("using") { self.ident()? } else { String::new() };
         self.expect(&Token::LParen)?;
         let mut elems = Vec::new();
         loop {
@@ -3555,7 +3678,7 @@ impl<'a> Parser<'a> {
         let parent = self.parent_index()?;
         // rustyelephant extension, in stored definitions
         let invalid = self.eat_kw("invalid");
-        Ok(Statement::CreateIndex(CreateIndexStmt { name, table, elems, pred, unique, if_not_exists, only, parent, invalid }))
+        Ok(Statement::CreateIndex(CreateIndexStmt { name, table, method, elems, pred, unique, if_not_exists, only, parent, invalid }))
     }
 
     /// interval field qualifier: YEAR | MONTH | DAY | HOUR | MINUTE | SECOND [TO ...]
@@ -3742,6 +3865,18 @@ impl<'a> Parser<'a> {
         self.expect_kw("drop")?;
         if let Some(s) = self.drop_role()? {
             return Ok(s);
+        }
+        if let Some(class) = self.op_object() {
+            let if_exists = self.eat_kw("if");
+            if if_exists {
+                self.expect_kw("exists")?;
+            }
+            let (name, method) = self.op_object_name()?;
+            let cascade = self.eat_kw("cascade");
+            if !cascade {
+                self.eat_kw("restrict");
+            }
+            return Ok(Statement::DropOpObject { class, name, method, if_exists, cascade });
         }
         if self.is_kw("operator") && !matches!(self.peek_at(1), Token::Word(w) if matches!(w.as_str(), "class" | "family") && self.peek_at(2) != &Token::Dot) {
             self.next();

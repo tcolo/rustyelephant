@@ -99,7 +99,7 @@ pub(crate) fn check_identity(t: &Table, sets: &[(usize, SetTo)]) -> PgResult<()>
 /// and the collation, where given
 struct Elem {
     expr: BExpr,
-    opclass: Option<Option<&'static str>>,
+    opclass: Option<Option<String>>,
     collation: Option<String>,
 }
 
@@ -230,12 +230,17 @@ impl Arbiter<'_> {
             Arbiter::Index(_, rule) => rule.keys.clone(),
             _ => self.columns().iter().map(|c| BExpr::Column(*c)).collect(),
         };
-        let family = |c: Option<&str>| c.map(|c| c == "bpchar_pattern_ops");
+        let family = |c: Option<&str>| {
+            c.and_then(|c| match crate::opclasscmds::referenced(c) {
+                Some(oid) => crate::opclasscmds::class(oid).map(|c| c.family).filter(|f| *f >= crate::pgcat::FIRST_NORMAL_OID),
+                None => c.ends_with("_pattern_ops").then_some((c == "bpchar_pattern_ops") as u32),
+            })
+        };
         let fits = |e: &Elem| {
             keys.iter().enumerate().any(|(k, key)| {
                 let o = more.and_then(|m| m.options.get(k)).cloned().unwrap_or_default();
                 *key == e.expr
-                    && e.opclass.is_none_or(|c| family(c) == family(o.opclass.as_deref()))
+                    && e.opclass.as_ref().is_none_or(|c| family(c.as_deref()) == family(o.opclass.as_deref()))
                     && e.collation.as_ref().is_none_or(|c| c == o.collation.as_deref().unwrap_or("default"))
             })
         };
@@ -524,7 +529,7 @@ fn stored(storage: &Storage, txn: &Txn, t: &Table, a: &Arbiter, key: Vec<Datum>,
         Arbiter::Index(i, _) => (i.oid, i.columns.len()),
         Arbiter::Legacy(_) => return Ok(storage.scan(txn, t.oid)?.into_iter().find(|(_, r)| same(r)).map(|(k, r)| Hit::Stored(k, r))),
     };
-    let range = KeyRange { lo: Some((key.clone(), true)), hi: Some((key.clone(), true)) };
+    let range = KeyRange { lo: Some((key.clone(), true)), hi: Some((key.clone(), true)), ..Default::default() };
     let Some((mut entry, holder)) = storage.scan_latest_range(txn, tree, &range)?.into_iter().next() else { return Ok(None) };
     if let Some(h) = holder {
         return Err(storage.wait_error(txn, h));

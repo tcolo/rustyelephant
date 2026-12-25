@@ -175,7 +175,9 @@ Constants are fixed when the index is made: `at > '2024-01-01'` means the moment
 
 A function in an index can be called more often for a row than PostgreSQL calls it, which only shows if it has side effects (it has to be immutable).
 
-Not yet: INCLUDE, `WITH (...)`, NULLS NOT DISTINCT, and other access methods than btree. A partial index is not used for a condition with a parameter (`a > $1`).
+**Other access methods:** `USING gist` for ranges and multiranges, also several in one index, `USING spgist` for ranges, and `USING hash` for `=`. Their entries are in the same ordered pages as those of a btree index, so transactions, recovery and checkpoints treat them alike. For GiST and SP-GiST, the union of what is below each page is kept in memory, and a search skips the pages whose union cannot match. The first search after a start reads the whole index once to make them. Costs and choice of plan follow PostgreSQL's estimates, but the size of an SP-GiST index is taken to be that of a GiST index.
+
+Not yet: INCLUDE, `WITH (...)`, NULLS NOT DISTINCT, GIN and BRIN, GiST for other types, and a GiST, SP-GiST or hash index as the inner side of a nested loop that searches for values of the outer side. A partial index is not used for a condition with a parameter (`a > $1`).
 
 ## json and jsonb
 
@@ -272,7 +274,9 @@ The six built-in ones (`int4range`, `int8range`, `numrange`, `tsrange`,
 - **In tables:** as columns, primary keys, btree indexes and domains, in `ORDER BY` and `GROUP BY`, with the statistics that PostgreSQL's ANALYZE collects for them, and in the text and binary format for drivers.
 - **`x <@ '[5,8)'`** with a constant range becomes `x >= 5 AND x < 8`, so an index on `x` is used.
 
-Not yet: GiST and SP-GiST indexes (`&&` and `@>` on a range column read the whole table), and with them `EXCLUDE` constraints and `WITHOUT OVERLAPS`; canonical functions of users' types; estimates of how many rows `&&` and the like find.
+- **Indexes:** GiST and SP-GiST indexes serve `&&`, `@>`, `<@`, `<<`, `>>`, `&<`, `&>`, `-|-`, `=` and `IS NULL`; how many rows these find is estimated as PostgreSQL does it (`rangesel()`).
+
+Not yet: `EXCLUDE` constraints and `WITHOUT OVERLAPS`; canonical functions of users' types.
 
 ## Functions and procedures
 
@@ -300,7 +304,9 @@ Differences and limits:
 - **Operators** are found along the search path or as `OPERATOR(schema.op)`, by PostgreSQL's rules, and run as calls of their function, also in `op ANY (array)`. Views, defaults, constraints and SQL-standard bodies keep the operator they were made with.
 - **Aggregates** run through their transition and final functions, with `FILTER`, `DISTINCT`, `ORDER BY`, polymorphic and `VARIADIC` arguments, `FINALFUNC_EXTRA`, and as window functions, with the inverse transition function when the start of the frame moves. Aggregates that do the same with their input share its state.
 - **Dependencies, owners and dumps:** dropping a function, type or schema follows them, and pg_dump writes them as it does from PostgreSQL.
-- **Not yet:** operator classes and families (so no index, merge or hash join uses an operator of yours), calls of ordered-set aggregates (`WITHIN GROUP`), inverse transitions with an `internal` state, estimator functions of your own (they are kept but not asked), and support functions.
+- **Operator classes and families:** `CREATE`, `ALTER` (`ADD`, `DROP`, `RENAME TO`, `OWNER TO`, `SET SCHEMA`), `DROP` and `COMMENT ON`, for all index access methods and with PostgreSQL's checks and dependencies; `ALTER OPERATOR FAMILY` also adds to the built-in ones. Btree and hash indexes, `ON CONFLICT` and partition keys take a class of yours, or your default one for a type. Hash partitions use its hash function.
+- **What a class cannot do yet:** index entries, `ORDER BY ... USING` and range types always use the built-in order and equality of the type. Where a class of yours has another one, that is an error and not a wrong answer: for unique indexes, for sorting, and for a row whose range or list partition your comparison function would choose differently. GiST, SP-GiST, GIN and BRIN classes can be made and dumped, but not used in an index.
+- **Not yet:** merge and hash joins on operators of yours (they run as nested loops), calls of ordered-set aggregates (`WITHIN GROUP`), inverse transitions with an `internal` state, estimator functions of your own (they are kept but not asked), and support functions.
 
 ## PL/pgSQL
 

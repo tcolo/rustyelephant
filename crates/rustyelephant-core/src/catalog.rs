@@ -208,6 +208,8 @@ pub struct IndexMore {
     pub pred: Option<ast::Expr>,
     /// of each column
     pub options: Vec<IndexOption>,
+    /// the access method; 0: btree
+    pub method: u32,
 }
 
 /// What is not the default of an index's column. The entries are ordered
@@ -223,10 +225,17 @@ pub struct IndexOption {
     pub opclass: Option<String>,
 }
 
+impl IndexOption {
+    /// Has it an operator class that a user made?
+    pub fn own(&self) -> bool {
+        self.opclass.as_deref().and_then(crate::opclasscmds::referenced).is_some()
+    }
+}
+
 impl IndexMore {
     /// None if there is nothing in it
     pub fn settled(self) -> Option<std::sync::Arc<IndexMore>> {
-        let some = !self.exprs.is_empty() || self.pred.is_some() || self.options.iter().any(|o| *o != IndexOption::default());
+        let some = self.method != 0 || !self.exprs.is_empty() || self.pred.is_some() || self.options.iter().any(|o| *o != IndexOption::default());
         some.then(|| std::sync::Arc::new(self))
     }
 
@@ -242,7 +251,12 @@ impl IndexMore {
 impl Index {
     /// Neither expressions nor a predicate
     pub fn plain(&self) -> bool {
-        self.more.as_ref().is_none_or(|m| m.exprs.is_empty() && m.pred.is_none() && m.options.iter().all(|o| o.collation.is_none()))
+        self.more.as_ref().is_none_or(|m| m.method == 0 && m.exprs.is_empty() && m.pred.is_none() && m.options.iter().all(|o| o.collation.is_none() && !o.own()))
+    }
+
+    /// The access method
+    pub fn method(&self) -> u32 {
+        self.more.as_ref().map_or(0, |m| m.method).max(crate::opclasscmds::BTREE)
     }
 
     pub fn exprs(&self) -> impl Iterator<Item = &ast::Expr> {
@@ -409,6 +423,7 @@ pub struct Catalog {
     /// by oid
     pub functions: BTreeMap<u32, std::sync::Arc<crate::functions::Function>>,
     pub operators: std::sync::Arc<Vec<crate::pgcat::UserOper>>,
+    pub opclasses: std::sync::Arc<crate::opclasscmds::Classes>,
     /// by the oid of their table or view, in the order of their names
     pub triggers: BTreeMap<u32, std::sync::Arc<Vec<crate::trigger::Trigger>>>,
     /// by the oid of a table: what ANALYZE found

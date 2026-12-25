@@ -114,7 +114,7 @@
  "vacuum-skip-locked": {"file": "fail", "pass": 0, "order": 0, "fail": 16, "lost": 0, "total": 16},
  "stats": {"file": "fail", "pass": 0, "order": 0, "fail": 56, "lost": 0, "total": 56},
  "horizons": {"file": "fail", "pass": 0, "order": 0, "fail": 5, "lost": 0, "total": 5},
- "predicate-hash": {"file": "fail", "pass": 0, "order": 0, "fail": 40, "lost": 0, "total": 40},
+ "predicate-hash": {"file": "fail", "pass": 22, "order": 0, "fail": 18, "lost": 0, "total": 40},
  "predicate-gist": {"file": "fail", "pass": 0, "order": 0, "fail": 40, "lost": 0, "total": 40},
  "predicate-gin": {"file": "fail", "pass": 0, "order": 0, "fail": 31, "lost": 0, "total": 31},
  "partition-concurrent-attach": {"file": "fail", "pass": 2, "order": 0, "fail": 1, "lost": 0, "total": 3},

@@ -94,7 +94,7 @@ fn cmp_values(a: &Bound, a_lower: bool, b: &Bound, b_lower: bool) -> Ordering {
 }
 
 /// range_cmp_bounds()
-fn cmp_bounds(a: &Bound, a_lower: bool, b: &Bound, b_lower: bool) -> Ordering {
+pub fn cmp_bounds(a: &Bound, a_lower: bool, b: &Bound, b_lower: bool) -> Ordering {
     let c = cmp_values(a, a_lower, b, b_lower);
     if c != Ordering::Equal || a.val.is_none() {
         return c;
@@ -745,6 +745,13 @@ pub fn range_agg(vals: &[Datum], oid: u32) -> PgResult<Datum> {
 pub fn whole(d: &Datum) -> Option<Pair> {
     let p = parts(d).ok()?;
     Some((p.first()?.0.clone(), p.last()?.1.clone()))
+}
+
+/// The difference of two values by the subtype_diff of a type of ranges
+pub fn distance(oid: u32, a: &Datum, b: &Datum) -> Option<f64> {
+    let has = oid < pgcat::FIRST_NORMAL_OID || crate::pgtype::get(oid).is_some_and(|t| t.range().is_some_and(|r| r.diff != 0));
+    // (that of textrange and the like is nothing)
+    has.then(|| subdiff(a, b)).filter(|d| !d.is_nan())
 }
 
 /// How long it is by the type's subtype_diff; 1 without that function

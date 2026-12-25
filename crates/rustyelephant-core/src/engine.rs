@@ -101,6 +101,7 @@ impl Database {
                 crate::pgtype::enter(cat.types.clone());
                 crate::pgcat::set_user_procs(procs);
                 crate::pgcat::set_user_opers(cat.operators.clone());
+                crate::opclasscmds::set_user_classes(cat.opclasses.clone());
                 return Ok(cat);
             }
         }
@@ -226,6 +227,18 @@ impl Database {
         opers.sort_by_key(|o| o.row.oid);
         cat.operators = Arc::new(opers);
         crate::pgcat::set_user_opers(cat.operators.clone());
+        let mut classes = crate::opclasscmds::Classes::default();
+        for (_, r) in &rows {
+            if let Some(Datum::Text(kind)) = r.get(3)
+                && matches!(kind.as_str(), "opclass" | "opfamily" | "opmember")
+                && let Some((_, oid, text)) = of_kind(r, &[kind.as_str()])
+                && !crate::opclasscmds::load(&mut classes, oid, kind, &text)
+            {
+                eprintln!("catalog: the definition of an operator class or family (oid {oid}) cannot be read; stored as: {text}");
+            }
+        }
+        cat.opclasses = Arc::new(classes);
+        crate::opclasscmds::set_user_classes(cat.opclasses.clone());
         let schemas: Vec<(String, u32, String)> = rows
             .iter()
             .filter_map(|(_, r)| match r.as_slice() {
@@ -245,7 +258,7 @@ impl Database {
                 _ => "table".to_string(),
             };
             let oid = *oid as u32;
-            if matches!(kind.as_str(), "function" | "type" | "operator") || crate::roles::is_ours(&kind) {
+            if matches!(kind.as_str(), "function" | "type" | "operator" | "opclass" | "opfamily" | "opmember") || crate::roles::is_ours(&kind) {
                 continue;
             }
             if kind == "view" {
@@ -939,6 +952,15 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             Statement::AlterType { domain, name, action } => crate::typecmds::alter(db, txn, cat, info, *domain, name, action, ri),
             Statement::DropType { domain, names, if_exists, cascade } => crate::typecmds::drop(db, txn, cat, info, *domain, names, *if_exists, *cascade, ri),
             Statement::CreateAggregate(c) => crate::aggregatecmds::create(storage, txn, cat, info, c),
+            Statement::CreateOpFamily { name, method } => crate::opclasscmds::create_family(storage, txn, cat, info, name, method),
+            Statement::CreateOpClass(c) => {
+                let c = crate::opclasscmds::NewClass { name: &c.name, default: c.default, ty: &c.ty, method: &c.method, family: c.family.as_deref(), items: &c.items };
+                crate::opclasscmds::create_class(storage, txn, cat, info, &c)
+            }
+            Statement::AlterOpFamily { name, method, drop, items } => crate::opclasscmds::alter_family(db, txn, cat, info, name, method, *drop, items),
+            Statement::AlterOpObject { class, name, method, action } => crate::opclasscmds::alter(storage, txn, cat, info, *class, name, method, action),
+            Statement::DropOpObject { class, name, method, if_exists, cascade } => crate::opclasscmds::drop(db, txn, cat, info, *class, name, method, *if_exists, *cascade, ri),
+            Statement::Comment { on: crate::ast::CommentOn::OpObject { class, name, method }, text } => crate::opclasscmds::comment(storage, txn, cat, info, *class, name, method, text.clone().filter(|t| !t.is_empty())),
             Statement::CreateOperator { name, defs } => crate::operatorcmds::create(storage, txn, cat, info, name, defs),
             Statement::AlterOperator { op, action } => crate::operatorcmds::alter(storage, txn, cat, info, op, action),
             Statement::DropOperator { list, if_exists, cascade } => crate::operatorcmds::drop(db, txn, cat, info, list, *if_exists, *cascade, ri),
@@ -1292,6 +1314,11 @@ pub(crate) fn defines(stmt: &Statement) -> bool {
             | Statement::AlterType { .. }
             | Statement::DropType { .. }
             | Statement::CreateAggregate(_)
+            | Statement::CreateOpFamily { .. }
+            | Statement::CreateOpClass(_)
+            | Statement::AlterOpFamily { .. }
+            | Statement::AlterOpObject { .. }
+            | Statement::DropOpObject { .. }
             | Statement::CreateOperator { .. }
             | Statement::AlterOperator { .. }
             | Statement::DropOperator { .. }
@@ -1482,6 +1509,11 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
         Statement::AlterType { domain, .. } => if *domain { "ALTER DOMAIN" } else { "ALTER TYPE" },
         Statement::DropType { domain, .. } => if *domain { "DROP DOMAIN" } else { "DROP TYPE" },
         Statement::CreateAggregate(_) => "CREATE AGGREGATE",
+        Statement::CreateOpFamily { .. } => "CREATE OPERATOR FAMILY",
+        Statement::CreateOpClass(_) => "CREATE OPERATOR CLASS",
+        Statement::AlterOpFamily { .. } => "ALTER OPERATOR FAMILY",
+        Statement::AlterOpObject { class, .. } => if *class { "ALTER OPERATOR CLASS" } else { "ALTER OPERATOR FAMILY" },
+        Statement::DropOpObject { class, .. } => if *class { "DROP OPERATOR CLASS" } else { "DROP OPERATOR FAMILY" },
         Statement::CreateOperator { .. } => "CREATE OPERATOR",
         Statement::AlterOperator { .. } => "ALTER OPERATOR",
         Statement::DropOperator { .. } => "DROP OPERATOR",
@@ -1869,7 +1901,9 @@ impl RowSource for TxnRows<'_> {
 
 /// What is left of a range after a key
 fn after(range: &KeyRange, key: Vec<Datum>, back: bool) -> KeyRange {
-    if back { KeyRange { lo: range.lo.clone(), hi: Some((key, false)) } } else { KeyRange { lo: Some((key, false)), hi: range.hi.clone() } }
+    let mut r = range.clone();
+    *(if back { &mut r.hi } else { &mut r.lo }) = Some((key, false));
+    r
 }
 
 /// btequalimage: are equal values the same to the last bit? (1.0 and 1.00
@@ -4771,7 +4805,7 @@ fn index_unique_violation(t: &Table, i: &Index, vals: &[Datum]) -> PgError {
 /// means "wait for it".
 fn add_entry(storage: &Storage, txn: &Txn, t: &Table, i: &Index, key: &[Datum], vals: Vec<Datum>) -> PgResult<()> {
     if i.unique && !vals.iter().any(|d| d.is_null()) {
-        let range = KeyRange { lo: Some((vals.clone(), true)), hi: Some((vals.clone(), true)) };
+        let range = KeyRange { lo: Some((vals.clone(), true)), hi: Some((vals.clone(), true)), ..Default::default() };
         if let Some((_, holder)) = storage.scan_latest_range(txn, i.oid, &range)?.into_iter().next() {
             if let Some(h) = holder {
                 storage.wait_error(txn, h);
@@ -6420,7 +6454,7 @@ fn fkey_sql(t: &Table, f: &crate::catalog::ForeignKey) -> String {
 
 pub(crate) fn index_sql(t: &Table, i: &Index) -> String {
     let mut exprs = i.more.iter().flat_map(|m| &m.exprs);
-    let option = |k: usize| i.more.as_ref().and_then(|m| m.options.get(k)).map_or(String::new(), indexing::option_sql);
+    let option = |k: usize| i.more.as_ref().and_then(|m| m.options.get(k)).map_or(String::new(), |o| indexing::option_sql(o, true));
     let cols: Vec<String> = i
         .columns
         .iter()
@@ -6428,7 +6462,8 @@ pub(crate) fn index_sql(t: &Table, i: &Index) -> String {
         .map(|(k, &c)| if c == EXPR { format!("({})", exprs.next().expect("an expression for each").to_sql()) } else { quote_ident(&t.columns[c].name) } + &option(k))
         .collect();
     let pred = i.more.as_ref().and_then(|m| m.pred.as_ref()).map_or(String::new(), |p| format!(" WHERE ({})", p.to_sql()));
-    format!("CREATE {}INDEX {} ON {} ({}){pred}", if i.unique { "UNIQUE " } else { "" }, quote_ident(&i.name), quote_ident(&t.name), cols.join(", ")) + &parent_sql(i.parent) + if i.valid { "" } else { " INVALID" }
+    let using = if i.method() == crate::opclasscmds::BTREE { String::new() } else { format!(" USING {}", crate::opclasscmds::method_name(i.method())) };
+    format!("CREATE {}INDEX {} ON {}{using} ({}){pred}", if i.unique { "UNIQUE " } else { "" }, quote_ident(&i.name), quote_ident(&t.name), cols.join(", ")) + &parent_sql(i.parent) + if i.valid { "" } else { " INVALID" }
 }
 
 /// Is a relation or constraint name taken (in the catalog or in the table
@@ -7348,7 +7383,7 @@ fn comment_on(storage: &Storage, txn: &Txn, cat: &Catalog, on: &crate::ast::Comm
             crate::sequence::set_comment(storage, txn, cat, s, text)?;
             return Ok(ExecResult::command("COMMENT"));
         }
-        O::Operator(_) => return pg_err!(code::INTERNAL_ERROR, "not a comment of a table"),
+        O::Operator(_) | O::OpObject { .. } => return pg_err!(code::INTERNAL_ERROR, "not a comment of a table"),
         O::Schema(s) => {
             return crate::schema::comment(storage, txn, cat, s, text.as_deref());
         }
@@ -7460,7 +7495,7 @@ fn create_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
             e
         })?;
         t.parents = parents;
-        crate::partition::check_key(cat, info, &t)?;
+        crate::partition::check_key(cat, info, &mut t)?;
         if t.partitioned() {
             for u in &t.unique {
                 crate::inherit::check_unique_covers_key(cat, info, &t, &u.columns, if u.primary { "PRIMARY KEY" } else { "UNIQUE" })?;

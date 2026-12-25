@@ -26,6 +26,9 @@ pub struct KeyPart {
     /// over the table's row
     pub expr: BExpr,
     pub ty: DataType,
+    /// a function of the operator class of a user: the hash of a value and
+    /// a seed, or the comparison of two values
+    pub call: Option<BExpr>,
 }
 
 /// PartitionRangeDatum
@@ -184,8 +187,8 @@ pub fn key_def(t: &Table, columns_only: bool, pretty: bool) -> Option<String> {
                     s.push_str(&format!(" COLLATE {}", crate::syscat::quote_ident(names::bare(c))));
                 }
                 let _ = &ty;
-                if let Some(o) = k.opclass.as_ref().filter(|o| !default_opclass(names::bare(o))) {
-                    s.push_str(&format!(" {}", crate::syscat::quote_ident(names::bare(o))));
+                if let Some(o) = k.opclass.as_deref().and_then(crate::opclasscmds::shown) {
+                    s.push_str(&format!(" {o}"));
                 }
             }
             s
@@ -193,10 +196,6 @@ pub fn key_def(t: &Table, columns_only: bool, pretty: bool) -> Option<String> {
         .collect();
     let keys = keys.join(", ");
     Some(if columns_only { keys } else { format!("{} ({keys})", strategy_name(p.strategy)) })
-}
-
-fn default_opclass(name: &str) -> bool {
-    !name.ends_with("_pattern_ops")
 }
 
 /// The column that a part of the key is, if it is one: also "(a)"
@@ -220,26 +219,43 @@ fn no_position(e: PgError) -> PgError {
 /// RelationBuildPartitionKey()
 pub fn key_parts(cat: &Catalog, info: &SessionInfo, t: &Table) -> PgResult<Vec<KeyPart>> {
     let Some(p) = &t.partition_by else { return Ok(vec![]) };
+    let call = |k: &crate::ast::PartElem, ty: &DataType| -> PgResult<Option<BExpr>> {
+        use crate::opclasscmds::{class, like_default, method_name, referenced, support};
+        let Some(c) = k.opclass.as_deref().and_then(referenced).and_then(class) else { return Ok(None) };
+        let hash = p.strategy == 'h';
+        // RelationBuildPartitionKey()
+        let (number, second) = if hash { (2, DataType::Int8) } else { (1, ty.clone()) };
+        let f = support(&c, number);
+        if f == 0 {
+            return pg_err!("42P17", "operator class \"{}\" of access method {} is missing support function {number} for type {}", names::bare(&c.key), method_name(c.method), crate::pgcat::format_type_be(ty.oid()));
+        }
+        if !hash && like_default(&c).0 {
+            return Ok(None);
+        }
+        Binder::plain(cat, info).support_call(f, &[ty.clone(), second]).map(Some)
+    };
     p.keys
         .iter()
         .map(|k| {
             if let Some(c) = key_column(t, k) {
-                return Ok(KeyPart { column: Some(c), expr: BExpr::Column(c), ty: t.columns[c].ty.clone() });
+                let ty = t.columns[c].ty.clone();
+                return Ok(KeyPart { column: Some(c), expr: BExpr::Column(c), call: call(k, &ty)?, ty });
             }
             let Some(e) = &k.expr else { return pg_err!(code::UNDEFINED_COLUMN, "column \"{}\" named in partition key does not exist", k.name.as_deref().unwrap_or("")) };
             let mut b = Binder::plain(cat, info);
             b.push_table_scope(t, None);
             b.set_expr_kind("partition key expressions");
             let (expr, ty) = b.bind_scalar(e)?;
-            Ok(KeyPart { column: None, expr, ty })
+            Ok(KeyPart { column: None, expr, call: call(k, &ty)?, ty })
         })
         .collect()
 }
 
 /// transformPartitionSpec() and ComputePartitionAttrs(): the checks of a new
 /// partition key
-pub fn check_key(cat: &Catalog, info: &SessionInfo, t: &Table) -> PgResult<()> {
+pub fn check_key(cat: &Catalog, info: &SessionInfo, t: &mut Table) -> PgResult<()> {
     let Some(p) = &t.partition_by else { return Ok(()) };
+    let mut classes = Vec::new();
     let bad = |m: &str| PgError::new("42P17", m);
     let at = crate::analyze::errpos;
     if p.keys.len() > 32 {
@@ -302,24 +318,16 @@ pub fn check_key(cat: &Catalog, info: &SessionInfo, t: &Table) -> PgResult<()> {
             return pg_err!(code::DATATYPE_MISMATCH, "collations are not supported by type {}", ty.name());
         }
         let am = if p.strategy == 'h' { "hash" } else { "btree" };
-        match &k.opclass {
-            None => {
-                let ok = if p.strategy == 'h' { hashable(&ty) } else { sortable(&ty) };
-                if !ok {
-                    return Err(PgError::new(code::UNDEFINED_OBJECT, format!("data type {} has no default operator class for access method \"{am}\"", crate::pgcat::format_type_be(ty.oid())))
-                        .with_hint(format!("You must specify a {am} operator class or define a default {am} operator class for the data type.")));
-                }
-            }
-            Some(o) if p.strategy != 'h' => {
-                crate::syscat::check_opclass(o, &ty)?;
-            }
-            Some(o) => {
-                if !crate::pgcat::opclass_exists(names::bare(o), "hash") {
-                    return pg_err!(code::UNDEFINED_OBJECT, "operator class \"{}\" does not exist for access method \"hash\"", names::bare(o));
-                }
-            }
-        }
+        let method = if p.strategy == 'h' { crate::opclasscmds::HASH } else { crate::opclasscmds::BTREE };
+        let c = crate::opclasscmds::resolve(method, k.opclass.as_deref(), ty.oid()).map_err(|e| match &k.opclass {
+            None => e.with_hint(format!("You must specify a {am} operator class or define a default {am} operator class for the data type.")),
+            Some(_) => e,
+        })?;
+        classes.push(crate::opclasscmds::kept(&c));
     }
+    let mut p = (**p).clone();
+    p.keys.iter_mut().zip(classes).for_each(|(k, c)| k.opclass = c);
+    t.partition_by = Some(Arc::new(p));
     Ok(())
 }
 
@@ -331,10 +339,6 @@ pub(crate) fn mutable(t: &Table, e: &Expr) -> bool {
 
 pub(crate) fn sortable(ty: &DataType) -> bool {
     !matches!(ty.oid(), 114 | 600 | 601 | 602 | 603 | 604 | 628 | 718 | 142 | 28 | 29)
-}
-
-fn hashable(ty: &DataType) -> bool {
-    sortable(ty) && !matches!(ty, DataType::Bit(_) | DataType::Varbit(_))
 }
 
 // ----------------------------------------------------------------------
@@ -593,7 +597,7 @@ impl PartDesc {
     }
 
     /// get_partition_for_tuple()
-    pub fn find(&self, vals: &[Datum]) -> Option<usize> {
+    pub fn find(&self, vals: &[Datum], ctx: &ExecCtx) -> PgResult<Option<usize>> {
         let short: Vec<Datum>;
         let mut vals = vals;
         if self.key.iter().any(|k| matches!(k.ty, DataType::Char(_))) {
@@ -603,9 +607,9 @@ impl PartDesc {
         let found = match self.strategy {
             'h' => {
                 if self.remainders.is_empty() {
-                    return None;
+                    return Ok(None);
                 }
-                let h = hash_values(vals.iter().zip(self.key.iter().map(|k| &k.ty)));
+                let h = hash_values(&self.key, vals, Some(ctx))?;
                 self.remainders[(h % self.remainders.len() as u64) as usize]
             }
             'l' if vals[0].is_null() => self.null,
@@ -613,7 +617,45 @@ impl PartDesc {
             _ if vals.iter().any(Datum::is_null) => None,
             _ => self.ranges.find(vals),
         };
-        found.or(self.default)
+        self.agree(vals, found, ctx)?;
+        Ok(found.or(self.default))
+    }
+
+    /// The bounds are searched in the built-in order of the type. A
+    /// comparison function of a user has to say the same
+    fn agree(&self, vals: &[Datum], found: Option<usize>, ctx: &ExecCtx) -> PgResult<()> {
+        if self.strategy == 'h' || self.key.iter().all(|k| k.call.is_none()) || vals.iter().any(Datum::is_null) {
+            return Ok(());
+        }
+        // (in the order of the partitions, where its bounds are is known)
+        let sign = |k: &KeyPart, a: &Datum, b: &Datum| match &k.call {
+            None => Ok(compare_datums(a, b) as i64),
+            Some(f) => Ok(eval(f, &vec![a.clone(), b.clone()], ctx, None)?.as_i64().unwrap_or(0).signum()),
+        };
+        let against = |bound: &[RangeDatum]| -> PgResult<i64> {
+            for ((k, v), b) in self.key.iter().zip(vals).zip(bound) {
+                let c = match b {
+                    RangeDatum::Min => 1,
+                    RangeDatum::Max => -1,
+                    RangeDatum::Value(b) => sign(k, v, b)?,
+                };
+                if c != 0 {
+                    return Ok(c);
+                }
+            }
+            Ok(0)
+        };
+        for (i, p) in self.parts.iter().enumerate() {
+            let inside = match &p.1 {
+                Bound::Range(lo, hi) => against(lo)? >= 0 && against(hi)? < 0,
+                Bound::List(list) => list.iter().filter(|x| !x.is_null()).map(|x| sign(&self.key[0], &vals[0], x)).collect::<PgResult<Vec<_>>>()?.contains(&0),
+                _ => continue,
+            };
+            if inside != (found == Some(i)) {
+                return pg_err!(code::FEATURE_NOT_SUPPORTED, "partition keys whose comparison function has another order than the type are not implemented yet");
+            }
+        }
+        Ok(())
     }
 
     /// check_new_partition_bound()
@@ -715,18 +757,22 @@ impl PartDesc {
 // ----------------------------------------------------------------------
 
 /// compute_partition_hash_value()
-pub fn hash_values<'d>(vals: impl Iterator<Item = (&'d Datum, &'d DataType)>) -> u64 {
+pub fn hash_values(key: &[KeyPart], vals: &[Datum], ctx: Option<&ExecCtx>) -> PgResult<u64> {
     const SEED: u64 = 0x7A5B22367996DCFD;
     let mut row: u64 = 0;
-    for (d, ty) in vals {
+    for (d, k) in vals.iter().zip(key) {
         if d.is_null() {
             continue;
         }
-        let h = crate::adt::hashfn::hash_extended(d, ty, SEED);
+        let h = match (&k.call, ctx) {
+            (None, _) => crate::adt::hashfn::hash_extended(d, &k.ty, SEED),
+            (Some(f), Some(ctx)) => eval(f, &vec![d.clone(), Datum::Int8(SEED as i64)], ctx, None)?.as_i64().unwrap_or(0) as u64,
+            (Some(_), None) => return Err(PgError::new(code::INTERNAL_ERROR, "a hash function cannot be called here")),
+        };
         // hash_combine64()
         row ^= h.wrapping_add(0x49a0f4dd15e5a8e3).wrapping_add(row << 54).wrapping_add(row >> 7);
     }
-    row
+    Ok(row)
 }
 
 // ----------------------------------------------------------------------
@@ -762,7 +808,7 @@ pub fn route<'c>(cat: &'c Catalog, info: &SessionInfo, t: &'c Table, row: &Row, 
     while at.partitioned() {
         let d = desc(cat, info, at)?;
         let vals = d.values(r, ctx)?;
-        let Some(i) = d.find(&vals) else { return Err(no_partition(cat, info, at, &vals)) };
+        let Some(i) = d.find(&vals, ctx)? else { return Err(no_partition(cat, info, at, &vals)) };
         let next = cat.table_by_oid(d.parts[i].0).ok_or_else(|| PgError::new("XX000", "a partition is missing"))?;
         if next.partitioned() {
             own = convert(r, &at.map_to(next), next.columns.len());
@@ -809,7 +855,7 @@ pub fn fits(cat: &Catalog, info: &SessionInfo, t: &Table, row: &Row, ctx: &ExecC
     for a in cat.ancestors(t) {
         let d = desc(cat, info, a)?;
         let r = convert_back(row, &a.map_to(t));
-        if d.find(&d.values(&r, ctx)?).map(|i| d.parts[i].0) != Some(below.oid) {
+        if d.find(&d.values(&r, ctx)?, ctx)?.map(|i| d.parts[i].0) != Some(below.oid) {
             return Ok(false);
         }
         below = a;
@@ -1027,6 +1073,6 @@ pub fn satisfies_hash(cat: &Catalog, info: &SessionInfo, args: &[Datum]) -> PgRe
     if vals.len() != key.len() {
         return Err(bad(format!("number of partitioning columns ({}) does not match number of partition keys provided ({})", key.len(), vals.len())));
     }
-    let h = hash_values(vals.iter().zip(key.iter().map(|k| &k.ty)));
+    let h = hash_values(&key, vals, Some(&ExecCtx::new(cat, &crate::exec::NoRows, &[], info)))?;
     Ok(Datum::Bool(h % modulus as u64 == remainder as u64))
 }
