@@ -98,6 +98,7 @@ pub enum ScalarFunc {
     Bytea(crate::adt::bytea::ByteaOp),
     Json(crate::adt::json::JsonOp),
     JsonPath(crate::adt::jsonpath_exec::PathOp),
+    Basic(crate::adt::basic::BasicOp),
     TsVector(crate::adt::tsvector::VectorOp),
     TsQuery(crate::adt::tsquery::QueryOp),
     Misc(crate::adt::misc::MiscOp),
@@ -309,6 +310,8 @@ pub enum BExpr {
     /// a value of type `ty` turned into json, jsonb or an object key
     /// (to_json, json_build_object, ...)
     JsonConv { conv: crate::adt::json::Conv, args: Vec<BExpr>, ty: DataType },
+    /// one of the forms of SQL/JSON, of type `ty`
+    SqlJson { op: std::sync::Arc<crate::sqljson::JsonOp>, args: Vec<BExpr>, ty: DataType },
     /// the k-th window function result, which the WindowAgg node appends
     /// to its input row (from the end of the row)
     WindowRef(usize),
@@ -695,6 +698,7 @@ impl BExpr {
             BExpr::SrfCall { func, args } => BExpr::SrfCall { func: *func, args: args.iter().map(|x| x.transform(f)).collect() },
             BExpr::ArrayCons { items, elem } => BExpr::ArrayCons { items: items.iter().map(|x| x.transform(f)).collect(), elem: elem.clone() },
             BExpr::Row(items, info) => BExpr::Row(items.iter().map(|x| x.transform(f)).collect(), info.clone()),
+            BExpr::SqlJson { op, args, ty } => BExpr::SqlJson { op: op.clone(), args: args.iter().map(|x| x.transform(f)).collect(), ty: ty.clone() },
             BExpr::JsonConv { conv, args, ty } => BExpr::JsonConv { conv: *conv, args: args.iter().map(|x| x.transform(f)).collect(), ty: ty.clone() },
             BExpr::RowCompare { eqs, ops, or_equal } => BExpr::RowCompare {
                 eqs: eqs.iter().map(|x| x.transform(f)).collect(),

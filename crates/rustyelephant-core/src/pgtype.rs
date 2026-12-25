@@ -350,6 +350,15 @@ pub fn has_domain(t: &DataType) -> bool {
     }
 }
 
+/// DomainHasConstraints()
+pub fn domain_has_constraints(oid: u32) -> bool {
+    let Some(t) = get(oid) else { return false };
+    match &t.kind {
+        Kind::Domain(d) => d.not_null.is_some() || !d.checks.is_empty() || matches!(d.base, DataType::Domain(o) if domain_has_constraints(o)),
+        _ => false,
+    }
+}
+
 /// Does the type have to do with this one?
 pub fn mentions(t: &DataType, oid: u32) -> bool {
     match t {

@@ -274,6 +274,7 @@ pub fn var_size(d: &Datum) -> usize {
             crate::storage::toast::Place::Chunks { .. } => 21,
         },
         Datum::Geo(g) => crate::adt::geo::size(g),
+        Datum::Basic(b) => crate::adt::basic::size(b).0 + if crate::adt::basic::size(b).1.is_none() { 4 } else { 0 },
         Datum::TsVector(v) => v.size(),
         Datum::TsQuery(q) => q.size(),
         Datum::Bit(_) => 8 + d.to_text().map_or(0, |s| s.len().div_ceil(8)),

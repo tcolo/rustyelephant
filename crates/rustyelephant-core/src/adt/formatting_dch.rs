@@ -209,6 +209,11 @@ pub fn parse_format(fmt: &str, std: bool) -> PgResult<Format> {
     Ok(Format(nodes))
 }
 
+/// datetime_format_has_tz()
+pub fn has_zone(fmt: &str) -> bool {
+    parse_format(fmt, false).is_ok_and(|f| f.datetime_type() & DCH_ZONED != 0)
+}
+
 impl Format {
     /// DCH_datetime_type()
     pub fn datetime_type(&self) -> u32 {

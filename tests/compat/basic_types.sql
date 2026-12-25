@@ -1,0 +1,36 @@
+-- uuid, inet, cidr, macaddr, macaddr8, money, xid, xid8, pg_lsn, pg_snapshot
+SET timezone = 'UTC';
+CREATE TABLE bt(id int PRIMARY KEY, u uuid UNIQUE, i inet, c cidr, m macaddr, m8 macaddr8, y money, l pg_lsn, x xid8);
+CREATE INDEX bt_i ON bt(i);
+CREATE INDEX bt_c ON bt USING gist (c inet_ops);
+CREATE INDEX bt_s ON bt USING spgist (i);
+INSERT INTO bt SELECT g, ('00000000-0000-4000-8000-' || lpad(to_hex(g), 12, '0'))::uuid, '10.0.0.0'::inet + g * 7, set_masklen('10.0.0.0'::inet + g * 256, 24)::cidr,
+  ('08:00:2b:00:00:' || lpad(to_hex(g % 256), 2, '0'))::macaddr, '08:00:2b:01:02:03:04:05', g * 1.25, '0/0'::pg_lsn + g, g::text::xid8 FROM generate_series(1, 500) g;
+ANALYZE bt;
+SELECT * FROM bt WHERE u = '00000000-0000-4000-8000-000000000010';
+SELECT count(*), min(i), max(i) FROM bt WHERE i << '10.0.1.0/24';
+SELECT id FROM bt WHERE c >>= '10.0.7.9' ORDER BY id;
+SELECT sum(y), min(y), max(y), avg(y::numeric) FROM bt;
+SELECT max(l), max(x), count(DISTINCT m) FROM bt;
+SELECT host(i), text(i), abbrev(c), broadcast(c), netmask(c), hostmask(c), family(i) FROM bt WHERE id = 3;
+EXPLAIN (COSTS OFF) SELECT * FROM bt WHERE u = '00000000-0000-4000-8000-000000000010';
+EXPLAIN (COSTS OFF) SELECT * FROM bt WHERE i = '10.0.0.7';
+INSERT INTO bt(id, u) VALUES (0, '00000000-0000-4000-8000-000000000001');
+SELECT 'x'::uuid;
+SELECT '10.0.0.1/33'::inet;
+SELECT '10.0.0.1/8'::cidr;
+SELECT '1:2'::macaddr;
+SELECT '92233720368547758.08'::money;
+SELECT '5:3:'::pg_snapshot;
+SELECT pg_visible_in_snapshot('3'::xid8, '1:5:3'), pg_visible_in_snapshot('2'::xid8, '1:5:3'), pg_snapshot_xip('1:9:3,5');
+SELECT uuid_extract_version('00000000-0000-7000-8000-000000000001'), uuid_extract_timestamp('019535d9-3df7-79fb-b466-fa907fa17f9e');
+SELECT uuid_extract_version(gen_random_uuid()), uuid_extract_version(uuidv7()), uuidv7() < uuidv7();
+SELECT '1234.5'::money * 2, '1234.5'::money / '2'::money, cash_words('12.34');
+CREATE TABLE bp(t text COLLATE "C");
+CREATE INDEX ON bp(t);
+INSERT INTO bp SELECT 'k' || g FROM generate_series(1, 3000) g;
+ANALYZE bp;
+EXPLAIN (COSTS OFF) SELECT * FROM bp WHERE t LIKE 'k12%';
+EXPLAIN (COSTS OFF) SELECT * FROM bp WHERE t ~ '^k12';
+SELECT count(*) FROM bp WHERE t LIKE 'k12%';
+DROP TABLE bt, bp;

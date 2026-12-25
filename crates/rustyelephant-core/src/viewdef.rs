@@ -241,6 +241,21 @@ impl<'c> Analyzer<'c> {
                 }
                 Ok(DFrom::Sub { query: Box::new(q), alias: refname, col_aliases: print, lateral: *lateral })
             }
+            FromItem::JsonTable(t) => {
+                *rtes += 1;
+                if let Some(l) = self.levels.last_mut() {
+                    l.cols = cols.clone();
+                }
+                let refs = self.local_refs;
+                let n = crate::parse_expr::Transformer { ps: self }.transform_json_table(t)?;
+                let lateral = t.lateral || self.local_refs > refs;
+                let named = |i: usize, n: &str| t.col_aliases.get(i).cloned().unwrap_or_else(|| n.to_string());
+                let fcols: Vec<(String, DataType)> = n.cols.iter().enumerate().map(|(i, (n, ty, _))| (named(i, n), ty.clone())).collect();
+                let print = if t.col_aliases.is_empty() { vec![] } else { fcols.iter().map(|c| c.0.clone()).collect() };
+                let refname = t.refname().to_string();
+                cols.extend(fcols.into_iter().map(|(n, ty)| (refname.clone(), n, ty)));
+                Ok(DFrom::Func { expr: Node::Json(Box::new(crate::sqljson::JsonNode::Table(n))), alias: t.alias.clone(), col_aliases: print, ordinality: false, lateral })
+            }
             FromItem::Function { name, args, alias, col_aliases, col_defs, ordinality, loc } => {
                 use crate::adt::json::JsonSrf;
                 if !col_defs.is_empty() {
@@ -601,7 +616,7 @@ impl<'c> Analyzer<'c> {
                 match f {
                     FromItem::Table { name, alias, .. } => out.push(alias.clone().unwrap_or_else(|| crate::names::bare(name).to_string())),
                     FromItem::Subquery { alias, .. } => out.push(if alias.is_empty() { "unnamed_subquery".into() } else { alias.clone() }),
-                    FromItem::Function { .. } => {}
+                    FromItem::Function { .. } | FromItem::JsonTable(_) => {}
                     FromItem::Join { left, right, .. } => {
                         names(left, out);
                         names(right, out);

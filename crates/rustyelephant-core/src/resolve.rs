@@ -83,6 +83,9 @@ fn called(f: &FromItem, out: &mut std::collections::HashSet<String>) {
         FromItem::Subquery { alias, .. } => {
             out.insert(alias.clone());
         }
+        FromItem::JsonTable(t) => {
+            out.insert(t.refname().to_string());
+        }
         FromItem::Function { name, alias, .. } => {
             out.insert(alias.clone().unwrap_or_else(|| names::of_call(name).1.to_string()));
         }
@@ -289,6 +292,13 @@ impl<'n> Walk<'n> {
                     s.push((name.clone(), None));
                 }
             }
+            FromItem::JsonTable(t) => {
+                t.for_each_expr_mut(&mut |e| self.expr(e));
+                t.for_each_type_mut(&mut |y| self.type_name(y));
+                if let Some(s) = self.scopes.last_mut() {
+                    s.push((t.refname().to_string(), None));
+                }
+            }
             FromItem::Function { name, args, alias, loc, col_defs, .. } => {
                 let old = name.clone();
                 col_defs.iter_mut().for_each(|c| self.type_name(&mut c.1));
@@ -333,6 +343,12 @@ impl<'n> Walk<'n> {
             Expr::BinaryOp { op, loc, .. } | Expr::UnaryOp { op, loc, .. } | Expr::AnyAll { op, loc, .. } => self.operator(op, *loc),
             Expr::Cast { type_name, .. } if !matches!(type_name.name.as_str(), "regclass" | "pg_catalog.regclass") => self.type_name(type_name),
             Expr::Cast { expr, type_name, .. } if matches!(type_name.name.as_str(), "regclass" | "pg_catalog.regclass") => self.regclass(expr),
+            Expr::Json(j, _) => {
+                j.for_each_type_mut(&mut |y| self.type_name(y));
+                if let crate::sqljson::JsonExpr::ArrayQuery { query, .. } = &mut **j {
+                    self.select(query);
+                }
+            }
             _ => {}
         }
         e.for_each_child_mut(&mut |c| self.expr(c));

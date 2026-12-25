@@ -184,6 +184,11 @@ pub fn hash_extended(d: &Datum, ty: &crate::types::DataType, seed: u64) -> u64 {
         // interval_hash_extended(): the low half of interval_cmp_value()
         Datum::Interval(i) => hash_int8_extended(i.span() as i64, seed),
         Datum::Bytea(b) => hash_bytes_extended(b, seed),
+        Datum::Basic(v) => match crate::adt::basic::hash_key(v) {
+            crate::adt::basic::Hashed::Bytes(b) => hash_bytes_extended(&b, seed),
+            crate::adt::basic::Hashed::Int4(v) => hash_uint32_extended(v, seed),
+            crate::adt::basic::Hashed::Int8(v) => hash_int8_extended(v, seed),
+        },
         // hash_array_extended()
         Datum::Array(a) => {
             let mut result: u64 = 1;

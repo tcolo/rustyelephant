@@ -74,6 +74,8 @@ pub enum DataType {
     Bytea,
     /// point, lseg, path, box, polygon, line and circle
     Geo(crate::adt::geo::GeoType),
+    /// uuid, inet, macaddr, money, xid and other small ones
+    Basic(crate::adt::basic::BasicType),
     Unknown,
     /// the types that users make, by oid (see pgtype.rs)
     Enum(u32),
@@ -227,6 +229,7 @@ impl DataType {
             DataType::Varbit(_) => 1562,
             DataType::Bytea => 17,
             DataType::Geo(g) => g.oid(),
+            DataType::Basic(b) => b.oid(),
             DataType::Unknown => 705,
             DataType::Void => 2278,
             DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) | DataType::Range(o) | DataType::Multirange(o) => *o,
@@ -290,6 +293,9 @@ impl DataType {
                 if let Some(g) = crate::adt::geo::GeoType::from_oid(oid) {
                     return Some(DataType::Geo(g));
                 }
+                if let Some(b) = crate::adt::basic::BasicType::from_oid(oid) {
+                    return Some(DataType::Basic(b));
+                }
                 let elem = crate::pgcat::get_element_type(oid);
                 if elem == 0 {
                     return None;
@@ -349,6 +355,7 @@ impl DataType {
             DataType::Varbit(_) => 1563,
             DataType::Bytea => 1001,
             DataType::Geo(g) => g.array_oid(),
+            DataType::Basic(b) => b.array_oid(),
             DataType::AclItem => 1034,
             DataType::NodeTree | DataType::Statistics(_) | DataType::Array(_) | DataType::Unknown | DataType::Void => 0,
             DataType::Range(o) | DataType::Multirange(o) if *o < crate::pgcat::FIRST_NORMAL_OID => crate::pgcat::get_array_type(*o),
@@ -424,6 +431,7 @@ impl DataType {
             DataType::Varbit(Some(n)) => format!("bit varying({n})"),
             DataType::Bytea => "bytea".into(),
             DataType::Geo(g) => g.name().into(),
+            DataType::Basic(b) => b.name().into(),
             DataType::Unknown => "unknown".into(),
             DataType::Void => "void".into(),
             DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) => crate::pgtype::format(*o).unwrap_or_else(|| "???".into()),
@@ -482,6 +490,7 @@ impl DataType {
             DataType::Varbit(_) => "varbit",
             DataType::Bytea => "bytea",
             DataType::Geo(g) => g.name(),
+            DataType::Basic(b) => b.name(),
             DataType::Unknown => "unknown",
             DataType::Void => "void",
             DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) | DataType::Range(o) | DataType::Multirange(o) => crate::pgcat::type_row(*o).map_or("???", |r| r.name),
@@ -599,7 +608,7 @@ impl DataType {
             "timestamptz" | "timestamp with time zone" => DataType::TimestampTz(check_prec(typmod)?),
             "interval" => DataType::Interval,
             "timetz" | "time with time zone" => DataType::TimeTz(check_prec(typmod)?),
-            _ => match crate::pgcat::type_named(name).and_then(|t| crate::adt::rangetypes::builtin(t.oid).or_else(|| crate::adt::geo::GeoType::from_oid(t.oid).map(DataType::Geo))) {
+            _ => match crate::pgcat::type_named(name).and_then(|t| crate::adt::rangetypes::builtin(t.oid).or_else(|| crate::adt::geo::GeoType::from_oid(t.oid).map(DataType::Geo)).or_else(|| crate::adt::basic::BasicType::from_oid(t.oid).map(DataType::Basic))) {
                 Some(_) if typmod.is_some() => return pg_err!(code::SYNTAX_ERROR, "type modifier is not allowed for type \"{name}\""),
                 Some(t) => t,
                 None => return pg_err!(code::UNDEFINED_OBJECT, "type \"{name}\" does not exist"),
@@ -709,6 +718,7 @@ fn array_typname(e: &DataType) -> &'static str {
         DataType::Varbit(_) => "_varbit",
         DataType::Bytea => "_bytea",
         DataType::Geo(g) => g.array_name(),
+        DataType::Basic(b) => b.array_name(),
         DataType::OidVector => "_oidvector",
         DataType::Enum(_) | DataType::Domain(_) | DataType::Composite(_) | DataType::Range(_) | DataType::Multirange(_) => crate::pgcat::type_row(e.array_oid()).map_or("???", |r| r.name),
         _ => "anyarray",
@@ -755,6 +765,7 @@ pub enum Datum {
     /// bytea
     Bytea(std::sync::Arc<Vec<u8>>),
     Geo(std::sync::Arc<crate::adt::geo::Geo>),
+    Basic(crate::adt::basic::Basic),
     /// jsonb (json is Text)
     Jsonb(std::sync::Arc<crate::adt::json::Jb>),
     JsonPath(std::sync::Arc<crate::adt::jsonpath::JsonPath>),
@@ -894,6 +905,7 @@ impl Datum {
             Datum::Bit(v) => crate::adt::varbit::varbit_out(v),
             Datum::Bytea(v) => crate::adt::bytea::byteaout(v),
             Datum::Geo(g) => crate::adt::geo::output(g),
+            Datum::Basic(b) => crate::adt::basic::output(b),
             Datum::Jsonb(j) => j.to_text(),
             Datum::JsonPath(p) => p.to_string(),
             Datum::TsVector(v) => crate::adt::tsvector::tsvector_out(v),
@@ -1257,6 +1269,7 @@ pub fn datum_from_text(s: &str, ty: &DataType) -> PgResult<Datum> {
         DataType::Varbit(n) => crate::adt::varbit::datum(crate::adt::varbit::varbit_in(s, n.map_or(-1, |n| n as i32))?),
         DataType::Bytea => crate::adt::bytea::datum(crate::adt::bytea::byteain(s)?),
         DataType::Geo(g) => crate::adt::geo::datum(crate::adt::geo::input(*g, s)?),
+        DataType::Basic(b) => crate::adt::basic::input(*b, s)?,
         DataType::Json => crate::adt::json::json_in(s)?,
         DataType::Jsonb => crate::adt::json::datum(crate::adt::json::jsonb_in(s)?),
         DataType::JsonPath => crate::adt::jsonpath::jsonpath_in(s)?,
@@ -1337,6 +1350,24 @@ pub fn cast_datum(d: Datum, from: &DataType, to: &DataType, explicit: bool) -> P
     }
     if from == to && !matches!(to, DataType::Varchar(Some(_)) | DataType::Char(_) | DataType::Numeric(Some(_)) | DataType::Bit(_) | DataType::Varbit(Some(_))) {
         return Ok(d);
+    }
+    // the casts of the small types are functions, or change nothing
+    if (matches!(d, Datum::Basic(_)) || matches!(to, DataType::Basic(_))) && !from.is_string() && *from != DataType::Unknown {
+        use crate::adt::basic::{Basic, Inet};
+        // (varchar and char use the cast to text)
+        let target = if matches!(to, DataType::Varchar(_) | DataType::Char(_)) { 25 } else { to.oid() };
+        let f = crate::pgcat::cast_row(from.oid(), target).and_then(|c| crate::pgcat::proc_row(c.func)).and_then(|p| crate::adt::basic::find(p.src));
+        return match (f, &d) {
+            (Some(f), _) if target != to.oid() => cast_datum(crate::adt::basic::call(f, &[d])?, &DataType::Text, to, explicit),
+            (Some(f), _) => crate::adt::basic::call(f, &[d]),
+            // cidr to inet
+            (None, Datum::Basic(Basic::Inet(i))) if to.oid() == 869 => Ok(Datum::Basic(Basic::Inet(Inet { cidr: false, ..*i }))),
+            // int8 and oid8 are the same bits
+            (None, _) if to.oid() == 6437 && from.is_integer() => Ok(Datum::Basic(Basic::Oid8(d.as_i64().unwrap_or(0) as u64))),
+            (None, Datum::Basic(Basic::Oid8(v))) if *to == DataType::Int8 => Ok(Datum::Int8(*v as i64)),
+            (None, _) if to.is_string() => cast_datum(Datum::Text(d.to_text().unwrap_or_default()), &DataType::Text, to, explicit),
+            _ => cannot_cast(from, to),
+        };
     }
     // Anything -> string types: via output function (I/O conversion cast).
     if to.is_string() {
@@ -1630,6 +1661,7 @@ pub fn compare_datums(a: &Datum, b: &Datum) -> Ordering {
         }
         // record_cmp(): field by field, NULLs equal and last
         (Datum::Jsonb(x), Datum::Jsonb(y)) => crate::adt::json::cmp(x, y),
+        (Datum::Basic(x), Datum::Basic(y)) => crate::adt::basic::cmp(x, y),
         (Datum::TsVector(x), Datum::TsVector(y)) => crate::adt::tsvector::cmp(x, y),
         (Datum::TsQuery(x), Datum::TsQuery(y)) => crate::adt::tsquery::cmp(x, y),
         (Datum::Enum(_, x), Datum::Enum(_, y)) => x.total_cmp(y),

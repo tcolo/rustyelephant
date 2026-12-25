@@ -98,6 +98,8 @@ pub struct Txn {
     pub oxid: Oxid,
     /// repeatable-read snapshot: sees commits with csn <= snapshot
     snapshot: Cell<Csn>,
+    /// has it told its number? (pg_current_xact_id())
+    pub known: Cell<bool>,
     /// its own changes from here on are not visible to it: those of the
     /// running statement, if that has several parts
     hide: Cell<UndoLoc>,
@@ -167,7 +169,7 @@ struct Done {
 
 impl Txn {
     fn new(oxid: Oxid, snapshot: Csn, pid: i32) -> Txn {
-        Txn { oxid, snapshot: Cell::new(snapshot), hide: Cell::new(UndoLoc::MAX), started: Cell::new(UndoLoc::MAX), called: RefCell::default(), wait_on: RefCell::default(), pid, lock_timeout: Cell::new(0), patience: Cell::new(1000), session_locks: RefCell::default(), queued_lock: Cell::new(None), tables: RefCell::default(), read_committed: Cell::new(false), met_newer: Cell::new(false), queued: RefCell::default(), done: RefCell::default(), ended: Cell::new(false) }
+        Txn { oxid, snapshot: Cell::new(snapshot), known: Cell::new(false), hide: Cell::new(UndoLoc::MAX), started: Cell::new(UndoLoc::MAX), called: RefCell::default(), wait_on: RefCell::default(), pid, lock_timeout: Cell::new(0), patience: Cell::new(1000), session_locks: RefCell::default(), queued_lock: Cell::new(None), tables: RefCell::default(), read_committed: Cell::new(false), met_newer: Cell::new(false), queued: RefCell::default(), done: RefCell::default(), ended: Cell::new(false) }
     }
 
     /// what read_version() needs to know its versions
@@ -341,6 +343,9 @@ struct Inner {
     /// running transactions and their snapshots
     active: BTreeMap<Oxid, Csn>,
     next_oxid: Oxid,
+    /// the first transaction since the start, and those that were undone
+    first_oxid: Oxid,
+    undone: BTreeSet<Oxid>,
     last_csn: Csn,
     undo: Undo,
     /// waits-for graph for deadlock detection
@@ -790,6 +795,8 @@ impl Storage {
             xacts: HashMap::new(),
             active: BTreeMap::new(),
             next_oxid: 1,
+            first_oxid: 1,
+            undone: BTreeSet::new(),
             last_csn: 0,
             undo: Undo { base: 1, recs: VecDeque::new() },
             waits: HashMap::new(),
@@ -823,6 +830,7 @@ impl Storage {
                 }
             }
         }
+        inner.first_oxid = inner.next_oxid.max(4);
         Ok(Storage { inner: Mutex::new(inner), cv: Condvar::new(), sizes: Default::default() })
     }
 
@@ -1046,6 +1054,32 @@ impl Storage {
         Ok(())
     }
 
+    /// pg_current_snapshot(): the transactions that run (without those that
+    /// have changed nothing: all have a number here), and the next one
+    pub fn running(&self, txn: &Txn) -> (Vec<Oxid>, Oxid) {
+        let g = self.lock();
+        let mut v: Vec<Oxid> = g.owners.keys().copied().filter(|x| *x != txn.oxid || txn.known.get()).collect();
+        v.sort_unstable();
+        (v, g.next_oxid)
+    }
+
+    /// pg_xact_status(): None for one that is no longer known
+    pub fn xact_status(&self, oxid: Oxid) -> Result<Option<&'static str>, ()> {
+        let g = self.lock();
+        if oxid >= g.next_oxid {
+            return Err(());
+        }
+        Ok(if g.owners.contains_key(&oxid) {
+            Some("in progress")
+        } else if oxid < g.first_oxid {
+            None
+        } else if g.undone.contains(&oxid) {
+            Some("aborted")
+        } else {
+            Some("committed")
+        })
+    }
+
     /// Undo what statements did that panicked on this thread: nobody else
     /// has their transactions
     pub fn abort_lost(&self) {
@@ -1057,6 +1091,10 @@ impl Storage {
     pub fn abort(&self, txn: Txn) -> PgResult<()> {
         txn.ended.set(true);
         let mut g = self.lock();
+        // (only who knows its number can ask what became of it)
+        if txn.known.get() {
+            g.undone.insert(txn.oxid);
+        }
         let r = g.finish_abort(&txn);
         self.cv.notify_all();
         r
@@ -1065,6 +1103,9 @@ impl Storage {
     /// Commit: assign a CSN, write the WAL group and make it durable.
     /// The transaction has done nothing that others could see or wait for
     pub fn untouched(&self, txn: &Txn) -> bool {
+        if txn.known.get() {
+            return false;
+        }
         let d = txn.done.borrow();
         d.ops.is_empty() && d.undo.is_empty() && d.created.is_empty() && d.dropped.is_empty() && d.ddl.is_empty() && d.row_locks.is_empty() && !d.locks.iter().any(|l| matches!(l.0, LockTarget::Advisory(..)))
     }

@@ -141,6 +141,8 @@ pub enum Node {
     SubValue { index: usize, ty: DataType },
     /// CoerceToDomainValue: VALUE in a domain's constraint
     DomainValue(DataType),
+    /// one of the forms of SQL/JSON
+    Json(Box<crate::sqljson::JsonNode>),
     /// EXPLAIN only: text such as (InitPlan expr_1).col1
     Raw(String, DataType),
     /// EXPLAIN only: an expression the plan node below has computed
@@ -213,6 +215,7 @@ impl Node {
             }
             Node::RowExpr { args, explicit, names, nullable, ty, whole } => Node::RowExpr { args: all(args, f), explicit, names, nullable, ty, whole },
             Node::RowCompare { op, eqs, ops } => Node::RowCompare { op, eqs: all(eqs, f), ops: all(ops, f) },
+            Node::Json(j) => Node::Json(Box::new(j.map(f))),
             Node::Below(x) => Node::Below(one(x, f)),
             Node::Any(what, x) => Node::Any(what, one(x, f)),
             Node::GroupingFunc { args, set, masks } => Node::GroupingFunc { args: all(args, f), set, masks },
@@ -238,6 +241,7 @@ pub fn expr_type(n: &Node) -> u32 {
         Node::FuncExpr { ret, .. } | Node::OpExpr { ret, .. } | Node::NullIfExpr { ret, .. } => *ret,
         Node::RowExpr { ty, .. } => *ty,
         Node::Raw(_, ty) | Node::Over { ty, .. } | Node::DomainValue(ty) => ty.oid(),
+        Node::Json(j) => j.ty(),
         Node::Below(x) => expr_type(x),
         Node::Any(..) => pgcat::BOOLOID,
         Node::GroupingFunc { .. } => 23,
@@ -272,6 +276,7 @@ pub fn expr_typmod(n: &Node) -> i32 {
         }
         Node::FuncExpr { .. } => length_coercion_typmod(n).unwrap_or(-1),
         Node::CollateExpr { arg, .. } => expr_typmod(arg),
+        Node::Json(j) => j.typmod(),
         Node::CaseExpr { ty, whens, defresult, .. } => {
             // all results the same type and typmod
             let t = expr_typmod(defresult);

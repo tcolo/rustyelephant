@@ -121,7 +121,7 @@ pub(crate) fn strict_for(clause: &BExpr, sub: &BExpr, allow_false: bool) -> bool
     }
 }
 
-fn commuted(op: CmpOp) -> CmpOp {
+pub(crate) fn commuted(op: CmpOp) -> CmpOp {
     match op {
         CmpOp::Lt => CmpOp::Gt,
         CmpOp::Le => CmpOp::Ge,

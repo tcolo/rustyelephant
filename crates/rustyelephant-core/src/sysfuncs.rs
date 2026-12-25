@@ -43,6 +43,7 @@ const RECORDS: &[&str] = &[
     "pg_prepared_statement",
     "pg_prepared_xact",
     "pg_show_replication_origin_status",
+    "pg_snapshot_xip",
     "pg_stat_get_activity",
     "pg_stat_get_archiver",
     "pg_stat_get_autovacuum_scores",
@@ -190,6 +191,7 @@ pub fn rows(oid: u32, args: &[Datum], ctx: &ExecCtx) -> PgResult<Vec<Row>> {
         "pg_stats_ext_mcvlist_items" => crate::statext::mcv_items(&args[0])?,
         "ts_parse_byid" | "ts_parse_byname" | "ts_stat1" | "ts_stat2" | "ts_token_type_byid" | "ts_token_type_byname" | "tsvector_unnest" => crate::tsearch::rows(p.src, args, ctx)?,
         _ if TS_DEBUG.contains(&oid) => crate::tsearch::rows("ts_debug", args, ctx)?,
+        "pg_snapshot_xip" => crate::adt::basic::snapshot_xip(&args[0]),
         "show_all_settings" => crate::guc::settings(&ctx.catalog.sec, sess),
         "pg_get_wait_events" => fixed(include_str!("pgcat/rows/pg_wait_events.tsv")),
         "pg_available_extensions" => vec![vec![t("plpgsql"), t("1.0"), t("PL/pgSQL procedural language")]],
@@ -440,7 +442,7 @@ mod tests {
         assert!(RECORDS.is_sorted());
         for src in RECORDS {
             let oid = record_function(src).unwrap_or_else(|| panic!("{src}"));
-            assert!(columns(oid).is_some() || matches!(*src, "pg_get_publication_sequences" | "pg_stat_get_backend_idset"), "{src}");
+            assert!(columns(oid).is_some() || matches!(*src, "pg_get_publication_sequences" | "pg_snapshot_xip" | "pg_stat_get_backend_idset"), "{src}");
         }
         assert_eq!(columns(2084).map(<[_]>::len), Some(17));
         assert_eq!(columns(2022).map(<[_]>::len), Some(31));

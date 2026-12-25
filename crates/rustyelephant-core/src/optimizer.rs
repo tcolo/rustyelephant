@@ -975,6 +975,7 @@ pub fn expr(e: BExpr, cat: &Catalog, s: &Settings) -> BExpr {
         BExpr::SrfCall { func, args } => BExpr::SrfCall { func, args: args.into_iter().map(|y| expr(y, cat, s)).collect() },
         BExpr::ArrayCons { items, elem } => BExpr::ArrayCons { items: items.into_iter().map(|y| expr(y, cat, s)).collect(), elem },
         BExpr::Row(items, info) => BExpr::Row(items.into_iter().map(|y| expr(y, cat, s)).collect(), info),
+        BExpr::SqlJson { op, args, ty } => BExpr::SqlJson { op, args: args.into_iter().map(|y| expr(y, cat, s)).collect(), ty },
         BExpr::JsonConv { conv, args, ty } => BExpr::JsonConv { conv, args: args.into_iter().map(|y| expr(y, cat, s)).collect(), ty },
         BExpr::RowCompare { eqs, ops, or_equal } => BExpr::RowCompare {
             eqs: eqs.into_iter().map(|y| expr(y, cat, s)).collect(),
@@ -1393,7 +1394,7 @@ fn eval_cost(e: &BExpr) -> u32 {
         cost = cost.saturating_add(match x {
             BExpr::Arith { .. } | BExpr::Neg { .. } | BExpr::Cmp { .. } | BExpr::Concat(..) | BExpr::Like { .. } | BExpr::Regex { .. } | BExpr::IsDistinct { .. } => 2,
             BExpr::Func { func: ScalarFunc::Coalesce, .. } => 0,
-            BExpr::Func { .. } | BExpr::Cat { .. } | BExpr::JsonConv { .. } => 2,
+            BExpr::Func { .. } | BExpr::Cat { .. } | BExpr::JsonConv { .. } | BExpr::SqlJson { .. } => 2,
             BExpr::UserFn { call, .. } => (call.func.cost * 2.0) as u32,
             BExpr::Cast { from, to, .. } if (textual(from) && textual(to)) || from.oid() == to.oid() => 0,
             BExpr::Cast { expr, .. } if matches!(**expr, BExpr::Const(_)) => 0,
@@ -1629,6 +1630,60 @@ pub fn key_condition<'a>(c: &'a BExpr, key: &BExpr) -> Option<(CmpOp, &'a BExpr,
         BExpr::Not(x) if is_key(x, key) => Some((CmpOp::Eq, &FALSE, true)),
         BExpr::IsBool { expr, value: Some(v), negated: false } if is_key(expr, key) => Some((CmpOp::Eq, if *v { &TRUE } else { &FALSE }, true)),
         _ => None,
+    }
+}
+
+/// The conditions on a column of an index that follow from a clause that
+/// the index cannot check: a pattern with a fixed start (like_support.c),
+/// and one address in the network of another (network.c)
+/// (SupportRequestIndexCondition)
+pub(crate) fn derived(t: &Table, index: &str, c: &BExpr, pos: usize, key: &BExpr) -> Vec<BExpr> {
+    use crate::adt::basic::{Basic, BasicType, scan_bounds};
+    use crate::selfuncs::{Pattern, fixed_prefix, greater_string};
+    let BExpr::Column(k) = key else { return vec![] };
+    let Some(col) = t.columns.get(*k) else { return vec![] };
+    // (the family of a class for another type does not know these operators)
+    let option = t.indexes.iter().find(|i| i.name == index).and_then(|i| i.more.as_deref()).and_then(|m| m.options.get(pos));
+    if option.is_some_and(|o| o.own() || o.opclass.as_deref().is_some_and(|c| c.ends_with("bpchar_ops"))) {
+        return vec![];
+    }
+    let cmp = |op: CmpOp, e: &BExpr, v: Datum| BExpr::Cmp { op, left: Box::new(e.clone()), right: Box::new(BExpr::Const(v)) };
+    let pattern = |e: &BExpr, p: &BExpr, kind: Pattern| -> Vec<BExpr> {
+        let BExpr::Const(Datum::Text(p)) = p else { return vec![] };
+        if !is_key(e, key) || !matches!(col.ty, DataType::Text | DataType::Varchar(_) | DataType::Name) {
+            return vec![];
+        }
+        let (prefix, exact, _) = fixed_prefix(p, kind);
+        if exact {
+            return vec![cmp(CmpOp::Eq, e, Datum::Text(prefix))];
+        }
+        if prefix.is_empty() {
+            return vec![];
+        }
+        let next = greater_string(&prefix).map(|n| cmp(CmpOp::Lt, e, Datum::Text(n)));
+        std::iter::once(cmp(CmpOp::Ge, e, Datum::Text(prefix))).chain(next).collect()
+    };
+    match c.bare() {
+        BExpr::Like { expr, pattern: p, case_insensitive, negated: false } => pattern(expr, p, if *case_insensitive { Pattern::LikeIc } else { Pattern::Like }),
+        BExpr::Regex { expr, pattern: p, case_insensitive, negated: false } => pattern(expr, p, if *case_insensitive { Pattern::RegexIc } else { Pattern::Regex }),
+        BExpr::Func { func: crate::plan::ScalarFunc::Text(crate::adt::varlena::TextOp::StartsWith), args, .. } if args.len() == 2 => pattern(&args[0], &args[1], Pattern::Prefix),
+        BExpr::Func { func: crate::plan::ScalarFunc::Basic(op), args, .. } if matches!(col.ty, DataType::Basic(BasicType::Inet | BasicType::Cidr)) => {
+            let [l, r] = args.as_slice() else { return vec![] };
+            let (e, v, equal) = match op.name() {
+                "network_sub" => (l, r, false),
+                "network_subeq" => (l, r, true),
+                "network_sup" => (r, l, false),
+                "network_supeq" => (r, l, true),
+                _ => return vec![],
+            };
+            let BExpr::Const(Datum::Basic(Basic::Inet(v))) = v else { return vec![] };
+            if !is_key(e, key) {
+                return vec![];
+            }
+            let (first, last) = scan_bounds(v);
+            vec![cmp(if equal { CmpOp::Ge } else { CmpOp::Gt }, e, Datum::Basic(Basic::Inet(first))), cmp(CmpOp::Le, e, Datum::Basic(Basic::Inet(last)))]
+        }
+        _ => vec![],
     }
 }
 

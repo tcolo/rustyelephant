@@ -494,6 +494,7 @@ fn datum_send(d: &Datum) -> Option<Vec<u8>> {
         // byteasend: the bytes themselves
         Datum::Bytea(v) => v.to_vec(),
         Datum::Geo(g) => rustyelephant_core::adt::geo::send(g),
+        Datum::Basic(b) => rustyelephant_core::adt::basic::send(b),
         Datum::TsVector(v) => rustyelephant_core::adt::tsvector::send(v),
         Datum::TsQuery(q) => rustyelephant_core::adt::tsquery::send(q),
         Datum::Numeric(n) => {
@@ -682,6 +683,7 @@ fn value_recv(elem: &DataType, v: &[u8]) -> Option<Datum> {
             DataType::Range(_) | DataType::Multirange(_) => range_recv(elem, v).ok()?,
             DataType::Geo(g) => rustyelephant_core::adt::geo::datum(rustyelephant_core::adt::geo::recv(*g, v).ok()?),
             DataType::TsVector | DataType::TsQuery => text_search_recv(elem, v).ok()?,
+            DataType::Basic(b) => rustyelephant_core::adt::basic::recv(*b, v).ok()?,
             DataType::Bool => Datum::Bool(*v.first()? != 0),
             DataType::Int2 => Datum::Int2(i16::from_be_bytes(v.try_into().ok()?)),
             DataType::Int4 => Datum::Int4(i32::from_be_bytes(v.try_into().ok()?)),
@@ -1309,6 +1311,10 @@ fn decode_params(portal: &Portal<Parsed>, types: &[DataType]) -> PgWireResult<Ve
             DataType::TsVector | DataType::TsQuery if portal.parameter_format.format_for(i) == FieldFormat::Binary => match portal.parameters.get(i).cloned().flatten() {
                 None => None,
                 Some(b) => Some(text_search_recv(&dt, &b).map_err(user_error)?),
+            },
+            DataType::Basic(t) if portal.parameter_format.format_for(i) == FieldFormat::Binary => match portal.parameters.get(i).cloned().flatten() {
+                None => None,
+                Some(b) => Some(rustyelephant_core::adt::basic::recv(t, &b).map_err(user_error)?),
             },
             // bytearecv: the bytes themselves
             DataType::Bytea if portal.parameter_format.format_for(i) == FieldFormat::Binary => {

@@ -113,14 +113,15 @@ fn parse(input: &str) -> PgResult<VarBit> {
 
 /// bit_in(): `typmod` <= 0 takes the input's length; else it must match
 pub fn bit_in(input: &str, typmod: i32) -> PgResult<VarBit> {
-    let v = parse(input)?;
-    if typmod > 0 && v.len != typmod as usize {
-        return Err(PgError::new(
-            code::STRING_DATA_LENGTH_MISMATCH,
-            format!("bit string length {} does not match type bit({typmod})", v.len),
-        ));
+    // (the length is looked at before the digits)
+    let len = match input.strip_prefix(['x', 'X']) {
+        Some(d) => d.len() * 4,
+        None => input.strip_prefix(['b', 'B']).unwrap_or(input).len(),
+    };
+    if typmod > 0 && len != typmod as usize {
+        return Err(PgError::new(code::STRING_DATA_LENGTH_MISMATCH, format!("bit string length {len} does not match type bit({typmod})")));
     }
-    Ok(v)
+    parse(input)
 }
 
 /// varbit_in(): at most `typmod` bits

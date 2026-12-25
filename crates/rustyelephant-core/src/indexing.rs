@@ -349,6 +349,10 @@ pub fn define(cat: &Catalog, info: &SessionInfo, t: &Table, ci: &CreateIndexStmt
         }
         let class = crate::opclasscmds::resolve(method, e.opclass.as_deref(), ty.oid())?;
         let mut opclass = crate::opclasscmds::kept(&class);
+        // (the default class of char(n), for another type)
+        if opclass.is_none() && names::bare(&class.key) == "bpchar_ops" && !matches!(crate::pgtype::base_type(&ty), DataType::Char(_)) {
+            opclass = Some("bpchar_ops".into());
+        }
         if !e.params.is_empty() {
             crate::reloptions::check_class_options(method, names::bare(&class.key), &e.params)?;
             opclass.get_or_insert_with(|| names::bare(&class.key).to_string());

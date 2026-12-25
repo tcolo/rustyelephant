@@ -33,6 +33,9 @@ fn strategy(op: u32) -> Option<Strategy> {
     if let Some(f) = crate::gist::geo_function(op) {
         return crate::gist::searchable(GIST, f, false).then_some(Strategy::Geo(f));
     }
+    if let Some(s) = crate::gist::net_strategy(op) {
+        return Some(s);
+    }
     Some(match pgcat::oper_row(op)?.name {
         "=" => Strategy::Equal,
         "&&" => Strategy::Op(RangeOp::Overlaps),

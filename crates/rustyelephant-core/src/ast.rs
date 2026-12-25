@@ -520,6 +520,7 @@ pub enum FromItem {
     Join { kind: JoinKind, left: Box<FromItem>, right: Box<FromItem>, on: Option<Expr>, using: Vec<String>, natural: Option<Loc>, alias: Option<(String, Vec<String>, Loc)>, using_alias: Option<String> },
     /// set-returning function in FROM: generate_series(1, 3) AS g(x)
     Function { name: String, args: Vec<Expr>, alias: Option<String>, col_aliases: Vec<String>, col_defs: Vec<(String, TypeName, Loc)>, ordinality: bool, loc: Loc },
+    JsonTable(Box<crate::sqljson::JsonTable>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1829,6 +1830,7 @@ impl Expr {
             Expr::Field { expr, name, .. } => format!("({}).{}", expr.to_sql(), if name == "*" { "*".into() } else { quote_id(name) }),
             Expr::AnyAll { op, left, right, all, .. } => format!("({} {} {} ({}))", left.to_sql(), operator_sql(op), if *all { "ALL" } else { "ANY" }, right.to_sql()),
             Expr::Row { items, .. } => format!("ROW({})", list(items)),
+            Expr::Json(j, _) => j.to_sql(),
             Expr::Collate { expr, collation, .. } => format!("({} COLLATE {})", expr.to_sql(), quote_id(collation)),
             // subqueries are rejected in stored expressions
             Expr::InSubquery { .. } | Expr::Exists { .. } | Expr::ScalarSubquery(..) | Expr::ArraySubquery(..) | Expr::AnyAllSubquery { .. } => "NULL".into(),
@@ -1942,6 +1944,8 @@ pub enum Expr {
     AnyAllSubquery { op: String, left: Box<Expr>, query: Box<SelectStmt>, all: bool, loc: Loc },
     /// expr COLLATE name; `loc`: the COLLATE keyword
     Collate { expr: Box<Expr>, collation: String, loc: Loc },
+    /// one of the forms of SQL/JSON
+    Json(Box<crate::sqljson::JsonExpr>, Loc),
 }
 
 impl Expr {
@@ -2006,6 +2010,7 @@ impl Expr {
                 }
             }
             Expr::Array(items, _) | Expr::Row { items, .. } => items.iter_mut().for_each(f),
+            Expr::Json(j, _) => j.for_each_child_mut(f),
             Expr::Field { expr, .. } => f(expr),
             Expr::Assembled { parts, .. } => parts.iter_mut().for_each(|(p, v)| {
                 p.iter_mut().for_each(&mut *f);
@@ -2032,7 +2037,7 @@ impl Expr {
     /// location of the construct
     pub fn location(&self) -> Option<usize> {
         match self {
-            Expr::Literal(_, l) | Expr::ColumnRef(_, l) | Expr::Param(_, l) | Expr::Array(_, l) | Expr::Case { loc: l, .. } | Expr::Row { loc: l, .. } => l.get(),
+            Expr::Literal(_, l) | Expr::ColumnRef(_, l) | Expr::Param(_, l) | Expr::Array(_, l) | Expr::Json(_, l) | Expr::Case { loc: l, .. } | Expr::Row { loc: l, .. } => l.get(),
             Expr::BinaryOp { left, loc, .. } | Expr::AnyAll { left, loc, .. } | Expr::IsDistinctFrom { left, loc, .. } => leftmost(loc.get(), left.location()),
             Expr::AnyAllSubquery { left, loc, .. } => leftmost(loc.get(), left.location()),
             Expr::UnaryOp { expr, loc, .. }

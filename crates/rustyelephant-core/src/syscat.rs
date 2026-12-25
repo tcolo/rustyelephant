@@ -348,7 +348,7 @@ const IS: &str = "information_schema";
 /// The relations whose rows are made here; pgcat/sysviews.rs has the others
 static OWN: &[RelDef] = &[
     rel!(PC, "pg_namespace", 2615, 'r', "oid oid, nspname name, nspowner oid, nspacl aclitem[]"),
-    rel!(PC, "pg_class", 1259, 'r', "oid oid, relname name, relnamespace oid, reltype oid, reloftype oid, relowner oid, relam oid, relfilenode oid, reltablespace oid, relpages integer, reltuples real, relallvisible integer, relallfrozen integer, reltoastrelid oid, relhasindex boolean, relisshared boolean, relpersistence \"char\", relkind \"char\", relnatts smallint, relchecks smallint, relhasrules boolean, relhastriggers boolean, relhassubclass boolean, relrowsecurity boolean, relforcerowsecurity boolean, relispopulated boolean, relreplident \"char\", relispartition boolean, relrewrite oid, relfrozenxid oid, relminmxid oid, relacl aclitem[], reloptions text[], relpartbound pg_node_tree"),
+    rel!(PC, "pg_class", 1259, 'r', "oid oid, relname name, relnamespace oid, reltype oid, reloftype oid, relowner oid, relam oid, relfilenode oid, reltablespace oid, relpages integer, reltuples real, relallvisible integer, relallfrozen integer, reltoastrelid oid, relhasindex boolean, relisshared boolean, relpersistence \"char\", relkind \"char\", relnatts smallint, relchecks smallint, relhasrules boolean, relhastriggers boolean, relhassubclass boolean, relrowsecurity boolean, relforcerowsecurity boolean, relispopulated boolean, relreplident \"char\", relispartition boolean, relrewrite oid, relfrozenxid xid, relminmxid xid, relacl aclitem[], reloptions text[], relpartbound pg_node_tree"),
     rel!(PC, "pg_attribute", 1249, 'r', "attrelid oid, attname name, atttypid oid, attlen smallint, attnum smallint, atttypmod integer, attndims smallint, attbyval boolean, attalign \"char\", attstorage \"char\", attcompression \"char\", attnotnull boolean, atthasdef boolean, atthasmissing boolean, attidentity \"char\", attgenerated \"char\", attisdropped boolean, attislocal boolean, attinhcount smallint, attcollation oid, attstattarget smallint, attacl aclitem[], attoptions text[], attfdwoptions text[], attmissingval text[]"),
     rel!(PC, "pg_type", 1247, 'r', "oid oid, typname name, typnamespace oid, typowner oid, typlen smallint, typbyval boolean, typtype \"char\", typcategory \"char\", typispreferred boolean, typisdefined boolean, typdelim \"char\", typrelid oid, typsubscript regproc, typelem oid, typarray oid, typinput regproc, typoutput regproc, typreceive regproc, typsend regproc, typmodin regproc, typmodout regproc, typanalyze regproc, typalign \"char\", typstorage \"char\", typnotnull boolean, typbasetype oid, typtypmod integer, typndims integer, typcollation oid, typdefaultbin pg_node_tree, typdefault text, typacl aclitem[]"),
     rel!(PC, "pg_index", 2610, 'r', "indexrelid oid, indrelid oid, indnatts smallint, indnkeyatts smallint, indisunique boolean, indnullsnotdistinct boolean, indisprimary boolean, indisexclusion boolean, indimmediate boolean, indisclustered boolean, indisvalid boolean, indcheckxmin boolean, indisready boolean, indislive boolean, indisreplident boolean, indkey int2vector, indcollation oidvector, indclass oidvector, indoption int2vector, indexprs pg_node_tree, indpred pg_node_tree"),
@@ -357,7 +357,7 @@ static OWN: &[RelDef] = &[
     rel!(PC, "pg_attrdef", 2604, 'r', "oid oid, adrelid oid, adnum smallint, adbin pg_node_tree"),
     rel!(PC, "pg_am", 2601, 'r', "oid oid, amname name, amhandler regproc, amtype \"char\""),
     rel!(PC, "pg_collation", 3456, 'r', "oid oid, collname name, collnamespace oid, collowner oid, collprovider \"char\", collisdeterministic boolean, collencoding integer, collcollate text, collctype text, colllocale text, collicurules text, collversion text"),
-    rel!(PC, "pg_database", 1262, 'r', "oid oid, datname name, datdba oid, encoding integer, datlocprovider \"char\", datistemplate boolean, datallowconn boolean, dathasloginevt boolean, datconnlimit integer, datfrozenxid oid, datminmxid oid, dattablespace oid, datcollate text, datctype text, datlocale text, daticurules text, datcollversion text, datacl aclitem[]"),
+    rel!(PC, "pg_database", 1262, 'r', "oid oid, datname name, datdba oid, encoding integer, datlocprovider \"char\", datistemplate boolean, datallowconn boolean, dathasloginevt boolean, datconnlimit integer, datfrozenxid xid, datminmxid xid, dattablespace oid, datcollate text, datctype text, datlocale text, daticurules text, datcollversion text, datacl aclitem[]"),
     rel!(PC, "pg_authid", 1260, 'r', "oid oid, rolname name, rolsuper boolean, rolinherit boolean, rolcreaterole boolean, rolcreatedb boolean, rolcanlogin boolean, rolreplication boolean, rolbypassrls boolean, rolconnlimit integer, rolpassword text, rolvaliduntil timestamp with time zone"),
     rel!(PC, "pg_auth_members", 1261, 'r', "oid oid, roleid oid, member oid, grantor oid, admin_option boolean, inherit_option boolean, set_option boolean"),
     rel!(PC, "pg_roles", 12000, 'v', "rolname name, rolsuper boolean, rolinherit boolean, rolcreaterole boolean, rolcreatedb boolean, rolcanlogin boolean, rolreplication boolean, rolconnlimit integer, rolpassword text, rolvaliduntil timestamp with time zone, rolbypassrls boolean, rolconfig text[], oid oid"),
@@ -416,7 +416,7 @@ static OWN: &[RelDef] = &[
     rel!(PC, "pg_policies", 12018, 'v', "schemaname name, tablename name, policyname name, permissive text, roles name[], cmd text, qual text, with_check text"),
     rel!(PC, "pg_tables", 12033, 'v', "schemaname name, tablename name, tableowner name, tablespace name, hasindexes boolean, hasrules boolean, hastriggers boolean, rowsecurity boolean"),
     rel!(PC, "pg_indexes", 12043, 'v', "schemaname name, tablename name, indexname name, tablespace name, indexdef text"),
-    rel!(PC, "pg_locks", 12078, 'v', "locktype text, database oid, relation oid, page integer, tuple smallint, virtualxid text, transactionid oid, classid oid, objid oid, objsubid smallint, virtualtransaction text, pid integer, mode text, granted boolean, fastpath boolean, waitstart timestamp with time zone"),
+    rel!(PC, "pg_locks", 12078, 'v', "locktype text, database oid, relation oid, page integer, tuple smallint, virtualxid text, transactionid xid, classid oid, objid oid, objsubid smallint, virtualtransaction text, pid integer, mode text, granted boolean, fastpath boolean, waitstart timestamp with time zone"),
     rel!(PC, "pg_views", 12028, 'v', "schemaname name, viewname name, viewowner name, definition text"),
     rel!(PC, "pg_matviews", 12038, 'v', "schemaname name, matviewname name, matviewowner name, tablespace name, hasindexes boolean, ispopulated boolean, definition text"),
     rel!(PC, "pg_sequences", 12048, 'v', "schemaname name, sequencename name, sequenceowner name, data_type regtype, start_value bigint, min_value bigint, max_value bigint, increment_by bigint, cycle boolean, cache_size bigint, last_value bigint"),
@@ -561,6 +561,7 @@ pub(crate) fn row(cols: &[(String, DataType)], vals: Vec<(&str, Datum)>) -> Row 
             DataType::Int8 => Datum::Int8(0),
             DataType::Float4 => Datum::Float4(0.0),
             DataType::Oid => o(0),
+            DataType::Basic(crate::adt::basic::BasicType::Xid) => Datum::Basic(crate::adt::basic::Basic::Xid(0)),
             DataType::Reg(k) => Datum::Reg(0, RegName::Of(*k)),
             DataType::Name | DataType::QChar => t(""),
             _ => Datum::Null,
@@ -646,6 +647,10 @@ fn base_types() -> &'static [TypeRow] {
         all.extend(crate::adt::geo::GeoType::ALL.map(|g| {
             let row = crate::pgcat::type_row(g.oid()).expect("it is in pg_type");
             r(D::Geo(g), row.len, false, row.category, row.preferred, row.align)
+        }));
+        all.extend(crate::adt::basic::BasicType::ALL.map(|b| {
+            let row = crate::pgcat::type_row(b.oid()).expect("it is in pg_type");
+            r(D::Basic(b), row.len, row.byval, row.category, row.preferred, row.align)
         }));
         all
     })
@@ -780,6 +785,7 @@ pub fn opclass_of(ty: &DataType) -> u32 {
         DataType::Varbit(_) => return 10043,
         DataType::Bytea => return 10006,
         DataType::Jsonb => return 10090,
+        DataType::Basic(b) => return crate::opclasscmds::default_class(crate::opclasscmds::BTREE, b.oid()).ok().flatten().map_or(0, |c| c.oid),
         _ => {}
     }
     let oid = match ty {
@@ -794,6 +800,7 @@ fn hash_opclass_of(ty: &DataType) -> u32 {
     let find = |o: u32| HASH_OPCLASSES.iter().find(|c| c.0 == o).map(|c| c.1);
     match ty {
         DataType::Array(_) => 10001,
+        DataType::Basic(b) => crate::opclasscmds::default_class(crate::opclasscmds::HASH, b.oid()).ok().flatten().map_or(0, |c| c.oid),
         // varchar uses that of text; an enum has the one of anyenum
         _ => find(ty.oid()).unwrap_or(if ty.oid() == 1043 { 10037 } else { 10072 }),
     }
@@ -3480,8 +3487,56 @@ fn info_column(db: &str, schema: &str, table: &str, pos: usize, name: &str, ty: 
 // Catalog and array functions
 // ----------------------------------------------------------------------
 
+/// The functions about transactions
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum XactFunc {
+    Current,
+    IfAssigned,
+    Snapshot,
+    Status,
+    Age,
+    MultiAge,
+}
+
+/// xid8funcs.c, and age() of an xid
+fn xact(f: XactFunc, args: &[Datum], ty: &DataType, ctx: &ExecCtx) -> PgResult<Datum> {
+    use crate::adt::basic::{Basic, BasicType, Snapshot};
+    let Some((storage, txn)) = ctx.rows.transaction() else { return Ok(Datum::Null) };
+    // (the historical variants have bigint)
+    let fxid = |v: u64| if *ty == DataType::Int8 { Datum::Int8(v as i64) } else { Datum::Basic(Basic::Xid8(v)) };
+    let arg = match args.first() {
+        Some(Datum::Basic(Basic::Xid8(v))) => *v,
+        Some(Datum::Basic(Basic::Xid(v))) => u64::from(*v),
+        Some(d) => d.as_i64().unwrap_or(0) as u64,
+        None => 0,
+    };
+    Ok(match f {
+        XactFunc::Current => {
+            txn.known.set(true);
+            fxid(txn.oxid)
+        }
+        XactFunc::IfAssigned => if storage.untouched(txn) { Datum::Null } else { fxid(txn.oxid) },
+        XactFunc::Snapshot => {
+            let (xip, xmax) = storage.running(txn);
+            Datum::Basic(Basic::Snapshot(Arc::new(Snapshot { xmin: xip.first().copied().unwrap_or(xmax), xmax, xip, old: *ty == DataType::Basic(BasicType::TxidSnapshot) })))
+        }
+        XactFunc::Status => match storage.xact_status(arg) {
+            _ if arg == 0 => Datum::Null,
+            // (the bootstrap transaction and the frozen one)
+            _ if arg < 3 => t("committed"),
+            Ok(s) => s.map_or(Datum::Null, t),
+            Err(()) => return pg_err!(code::INVALID_PARAMETER_VALUE, "transaction ID {arg} is in the future"),
+        },
+        XactFunc::Age if arg < 3 => Datum::Int4(i32::MAX),
+        XactFunc::Age => Datum::Int4((txn.oxid as u32).wrapping_sub(arg as u32) as i32),
+        XactFunc::MultiAge if arg == 0 => Datum::Int4(i32::MAX),
+        XactFunc::MultiAge => Datum::Int4(1u32.wrapping_sub(arg as u32) as i32),
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CatFunc {
+    Xact(XactFunc),
     /// pg_relation_is_updatable(regclass, boolean)
     RelationIsUpdatable,
     /// pg_column_is_updatable(regclass, smallint, boolean)
@@ -3611,7 +3666,11 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
     }
     let oid_arg = |i: usize| args.get(i).and_then(|d| d.as_oid()).unwrap_or(0);
     let flag = |i: usize| args.get(i).and_then(|d| d.as_bool()).unwrap_or(false);
+    if let F::Xact(f) = f {
+        return xact(f, &args, ty, ctx);
+    }
     Ok(match f {
+        F::Xact(_) => Datum::Null,
         F::GetUserById => {
             let o = oid_arg(0);
             t(cat.sec.role(o).map_or_else(|| format!("unknown (OID={o})"), |r| r.name.clone()))

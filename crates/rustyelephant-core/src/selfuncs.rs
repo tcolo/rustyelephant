@@ -200,7 +200,7 @@ fn values(s: Option<&ColumnStats>, kind: i16) -> &[Datum] {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Pattern {
+pub(crate) enum Pattern {
     Like,
     LikeIc,
     Regex,
@@ -861,16 +861,8 @@ impl Estimator {
     fn prefix(&self, v: &Variable, prefix: &str) -> f64 {
         let from = Datum::Text(prefix.into());
         let Some(mut s) = self.histogram(v, &from, true, true) else { return DEFAULT_MATCH_SEL };
-        // make_greater_string()
-        let mut next: Vec<char> = prefix.chars().collect();
-        while let Some(c) = next.pop() {
-            if let Some(c) = (c as u32 + 1..=0x10ffff).take(0x900).find_map(char::from_u32) {
-                next.push(c);
-                break;
-            }
-        }
-        if !next.is_empty() {
-            let to = Datum::Text(next.into_iter().collect());
+        if let Some(to) = greater_string(prefix) {
+            let to = Datum::Text(to);
             s += self.histogram(v, &to, false, false).unwrap_or(1.0) - 1.0;
         }
         s.max(self.equal_const(v, &from, false))
@@ -1301,6 +1293,7 @@ fn scalars(value: &Datum, lo: &Datum, hi: &Datum) -> Option<(f64, f64, f64)> {
             Datum::Date(d) => *d as f64 * 86_400_000_000.0,
             Datum::Time(t) | Datum::Timestamp(t) | Datum::TimestampTz(t) => *t as f64,
             Datum::Interval(i) => i.micros as f64 + i.days as f64 * 86_400_000_000.0 + i.months as f64 * (365.25 / 12.0 * 86_400_000_000.0),
+            Datum::Basic(b) => return crate::adt::basic::scalar(b),
             d => return d.as_f64(),
         })
     };
@@ -1343,10 +1336,27 @@ fn string_scalars(mut v: &[u8], mut lo: &[u8], mut hi: &[u8], text: bool) -> (f6
     (one(v), one(lo), one(hi))
 }
 
+/// make_greater_string()
+pub(crate) fn greater_string(prefix: &str) -> Option<String> {
+    let mut next: Vec<char> = prefix.chars().collect();
+    while let Some(c) = next.pop() {
+        if let Some(c) = (c as u32 + 1..=0x10ffff).take(0x900).find_map(char::from_u32) {
+            next.push(c);
+            return Some(next.into_iter().collect());
+        }
+    }
+    None
+}
+
 /// pattern_fixed_prefix(): what every match starts with, is that all, and
 /// the selectivity of the rest of the pattern
-fn fixed_prefix(pat: &str, kind: Pattern) -> (String, bool, f64) {
-    let p: Vec<char> = pat.chars().collect();
+pub(crate) fn fixed_prefix(pat: &str, kind: Pattern) -> (String, bool, f64) {
+    let mut p: Vec<char> = pat.chars().collect();
+    // (^(name)$, as psql writes it)
+    if matches!(kind, Pattern::Regex | Pattern::RegexIc) && p.starts_with(&['^', '(']) && p.ends_with(&[')', '$']) && p.len() > 4 && !p[2..p.len() - 2].iter().any(|c| "\\^$.[]()|*+?{}".contains(*c)) {
+        p.remove(p.len() - 2);
+        p.remove(1);
+    }
     let mut out = String::new();
     match kind {
         Pattern::Prefix => (pat.into(), false, 1.0),

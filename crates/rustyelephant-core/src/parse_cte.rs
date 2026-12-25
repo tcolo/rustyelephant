@@ -201,6 +201,11 @@ impl Walker<'_> {
             }
             FromItem::Subquery { query, .. } => self.select(query),
             FromItem::Function { args, .. } => args.iter().try_for_each(|a| self.expr(a)),
+            FromItem::JsonTable(t) => {
+                let mut all = Vec::new();
+                t.for_each_expr(&mut |e| all.push(e));
+                all.into_iter().try_for_each(|a| self.expr(a))
+            }
             FromItem::Join { kind, left, right, on, .. } => {
                 let nullable = if self.context == Context::Ok { Context::OuterJoin } else { self.context };
                 let (l, r) = match kind {

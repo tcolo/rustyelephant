@@ -633,6 +633,8 @@ struct Choice {
     ranges: Option<Vec<KeyRangeExpr>>,
     /// which of the leaf's conditions they are made of
     used: Vec<usize>,
+    /// and conditions that follow from others (optimizer::derived())
+    extra: Vec<Rc<Clause>>,
     /// the predicate, but for what those say already; and which conditions
     /// it makes true
     pred: Vec<Node>,
@@ -1756,8 +1758,19 @@ impl<'a> Planner<'a> {
             };
             let size = btree_size(entries, width, if c.unique { None } else { distinct });
             let sorted = c.method == crate::opclasscmds::BTREE;
-            let given = optimizer::promotable(conds.clone());
+            let mut given = optimizer::promotable(conds.clone());
+            let more: Vec<BExpr> = if sorted { given.iter().flat_map(|q| c.keys.iter().enumerate().flat_map(|(i, k)| optimizer::derived(t, &c.name, q, i, k))).collect() } else { vec![] };
+            given.extend(more.iter());
             let found = if sorted { optimizer::ranges_for_keys(&c.keys, &given) } else { optimizer::searches_for_keys(c.method, &c.classes, &c.keys, &given) };
+            let extra = more
+                .iter()
+                .filter(|m| found.as_ref().is_some_and(|f| f.2.contains(&(*m as *const BExpr))))
+                .map(|m| {
+                    let e = m.map_columns(&|c| c + offset);
+                    let rels = bit(leaf_of(&self.leaves, offset));
+                    Rc::new(Clause { node: self.node(&e), expr: e, rels, required: rels, sides: None, delayed: false, pushed: true, cost: Qual::default() })
+                })
+                .collect();
             let (ranges, fixed, used) = match found {
                 Some((r, eq, used)) => (Some(r), eq, conds.iter().enumerate().filter(|(_, c)| used.contains(&(c.bare() as *const BExpr))).map(|(i, _)| i).collect()),
                 None if c.partial => (Some(vec![KeyRangeExpr { prefix: vec![], lower: None, upper: None, not_null: false, search: vec![] }]), 0, vec![]),
@@ -1784,7 +1797,7 @@ impl<'a> Planner<'a> {
             };
             let key = |x: usize| key(x) && (sorted || include.contains(&x) || c.keys.iter().zip(&types).any(|(k, t)| *k == BExpr::Column(x) && crate::gist::can_return(c.method, t)));
             let only = self.s.enable.indexonlyscan && !matches!(c.method, crate::opclasscmds::HASH | crate::opclasscmds::GIN) && above.chain(checked).all(key);
-            v.push(Choice { classes: c.classes, only, method: c.method, name: c.name, keys: c.keys, unique: c.unique, ranges, used, pred, implied, fixed, size });
+            v.push(Choice { classes: c.classes, only, method: c.method, name: c.name, keys: c.keys, unique: c.unique, ranges, used, extra, pred, implied, fixed, size });
         }
         v.reverse();
         v
@@ -1855,7 +1868,7 @@ impl<'a> Planner<'a> {
             if c.ranges.is_none() && (forward.is_empty() && backward.is_empty() && !c.only || c.method == crate::opclasscmds::HASH) {
                 continue;
             }
-            let conds: Vec<&Rc<Clause>> = c.used.iter().map(|&u| &scan.quals[u]).collect();
+            let conds: Vec<&Rc<Clause>> = c.used.iter().map(|&u| &scan.quals[u]).chain(&c.extra).collect();
             let (index, share, cor) = self.search(i, c, &conds, &[], 0, 1.0);
             // (genericcostestimate() counts the distances too)
             let index = if near.is_empty() { index } else { (index.0, index.1 + near.len() as f64 * self.conf.cpu_operator * (share * size.0).round_ties_even().max(1.0)) };
@@ -3240,6 +3253,24 @@ pub(crate) fn geo_operator(op: crate::adt::geo::GeoOp, args: usize) -> u32 {
     if (1..=2).contains(&args) { all[op.0 as usize][args - 1] } else { 0 }
 }
 
+/// The operator of a function of the small types
+pub(crate) fn basic_operator(op: crate::adt::basic::BasicOp, args: usize) -> u32 {
+    static FOUND: std::sync::OnceLock<Vec<[u32; 2]>> = std::sync::OnceLock::new();
+    let all = FOUND.get_or_init(|| {
+        let mut v = vec![[0; 2]; crate::adt::basic::FUNCTIONS.len()];
+        for o in pgcat::data::OPERATORS {
+            if let Some(f) = pgcat::proc_row(o.code).and_then(|p| crate::adt::basic::find(if p.src.starts_with("see ") { p.name } else { p.src })) {
+                let v = &mut v[f.0 as usize][(o.left != 0) as usize];
+                if *v == 0 {
+                    *v = o.oid;
+                }
+            }
+        }
+        v
+    });
+    if (1..=2).contains(&args) { all[op.0 as usize][args - 1] } else { 0 }
+}
+
 /// The name of a predicate of ranges
 fn range_operator(op: crate::adt::rangetypes::RangeOp) -> Option<&'static str> {
     use crate::adt::rangetypes::RangeOp as R;
@@ -3281,6 +3312,7 @@ pub fn to_node(e: &BExpr, ty: &dyn Fn(usize) -> DataType) -> Node {
             Datum::Range(r) => r.oid,
             Datum::Multirange(m) => m.oid,
             Datum::Geo(g) => crate::adt::geo::type_of(g).oid(),
+            Datum::Basic(b) => crate::adt::basic::type_of(b).oid(),
             Datum::TsVector(_) => 3614,
             Datum::TsQuery(_) => 3615,
             _ => 25,
@@ -3357,6 +3389,7 @@ pub fn to_node(e: &BExpr, ty: &dyn Fn(usize) -> DataType) -> Node {
         }
         BExpr::Func { func: ScalarFunc::Range(op), args, .. } if args.len() == 2 && range_operator(*op).is_some() => compare(range_operator(*op).unwrap_or_default(), &args[0], &args[1]),
         BExpr::Func { func: ScalarFunc::Array(op), args, ty: t } if array_operator(*op) != 0 => Node::OpExpr { opno: array_operator(*op), ret: t.oid(), args: all(args) },
+        BExpr::Func { func: ScalarFunc::Basic(op), args, ty: t } if basic_operator(*op, args.len()) != 0 => Node::OpExpr { opno: basic_operator(*op, args.len()), ret: t.oid(), args: all(args) },
         BExpr::Func { func: ScalarFunc::Geo(op), args, ty: t } if geo_operator(*op, args.len()) != 0 => Node::OpExpr { opno: geo_operator(*op, args.len()), ret: t.oid(), args: all(args) },
         BExpr::IsDistinct { left, right, negated } => {
             let Node::OpExpr { opno, args, .. } = compare("=", left, right) else { unreachable!() };
@@ -3409,7 +3442,7 @@ pub fn to_node(e: &BExpr, ty: &dyn Fn(usize) -> DataType) -> Node {
         BExpr::Arith { ty, left, right, .. } => Node::FuncExpr { funcid: 0, ret: ty.oid(), variadic: false, format: crate::nodes::CoercionForm::ExplicitCall, args: vec![n(left), n(right)] },
         BExpr::Neg { ty, expr } => Node::FuncExpr { funcid: 0, ret: ty.oid(), variadic: false, format: crate::nodes::CoercionForm::ExplicitCall, args: vec![n(expr)] },
         BExpr::Concat(a, b) => Node::FuncExpr { funcid: 0, ret: 25, variadic: false, format: crate::nodes::CoercionForm::ExplicitCall, args: vec![n(a), n(b)] },
-        BExpr::Func { args, ty: t, .. } | BExpr::Cat { args, ty: t, .. } | BExpr::JsonConv { args, ty: t, .. } => Node::FuncExpr { funcid: 0, ret: t.oid(), variadic: false, format: crate::nodes::CoercionForm::ExplicitCall, args: all(args) },
+        BExpr::Func { args, ty: t, .. } | BExpr::Cat { args, ty: t, .. } | BExpr::JsonConv { args, ty: t, .. } | BExpr::SqlJson { args, ty: t, .. } => Node::FuncExpr { funcid: 0, ret: t.oid(), variadic: false, format: crate::nodes::CoercionForm::ExplicitCall, args: all(args) },
         BExpr::UserFn { args, .. } => Node::FuncExpr { funcid: pgcat::FIRST_NORMAL_OID, ret: 25, variadic: false, format: crate::nodes::CoercionForm::ExplicitCall, args: all(args) },
         BExpr::ArrayCons { items, elem } => Node::ArrayExpr { array_ty: pgcat::get_array_type(elem.oid()), elem_ty: elem.oid(), elements: all(items), multidims: false },
         BExpr::Case { whens, else_expr } => Node::CaseExpr {

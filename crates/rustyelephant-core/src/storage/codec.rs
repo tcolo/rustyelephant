@@ -96,6 +96,7 @@ const T_GEO: u8 = 27;
 const T_STORED: u8 = 28;
 const T_TSVECTOR: u8 = 29;
 const T_TSQUERY: u8 = 30;
+const T_BASIC: u8 = 31;
 
 /// A range: its flags, and the bounds it has
 fn encode_span(out: &mut Vec<u8>, s: Option<&(crate::adt::rangetypes::Bound, crate::adt::rangetypes::Bound)>) {
@@ -209,6 +210,11 @@ pub fn encode_datum(out: &mut Vec<u8>, d: &Datum) {
             out.push(T_TSVECTOR);
             put_u32(out, v.encoded_len() as u32);
             v.encode(out);
+        }
+        Datum::Basic(b) => {
+            out.push(T_BASIC);
+            put_u32(out, crate::adt::basic::type_of(b).oid());
+            put_bytes(out, &crate::adt::basic::send(b));
         }
         Datum::TsQuery(q) => {
             out.push(T_TSQUERY);
@@ -341,6 +347,10 @@ pub fn decode_datum(r: &mut Reader) -> Option<Datum> {
         T_TSVECTOR => crate::adt::tsvector::datum(crate::adt::tsvector::TsVector::decode(r.bytes()?)?),
         T_TSQUERY => Datum::TsQuery(std::sync::Arc::new(crate::adt::tsquery::recv(r.bytes()?).ok()?)),
         T_GEO => crate::adt::geo::datum(crate::adt::geo::from_stored(r.bytes()?)?),
+        T_BASIC => {
+            let ty = crate::adt::basic::BasicType::from_oid(u32::from_le_bytes(r.take(4)?.try_into().ok()?))?;
+            crate::adt::basic::recv(ty, r.bytes()?).ok()?
+        }
         T_ENUM => Datum::Enum(u32::from_le_bytes(r.take(4)?.try_into().ok()?), f64::from_le_bytes(r.take(8)?.try_into().ok()?)),
         T_RANGE => {
             let oid = u32::from_le_bytes(r.take(4)?.try_into().ok()?);
@@ -400,6 +410,7 @@ pub fn encoded_len(row: &[Datum]) -> usize {
             },
             Datum::Geo(g) => 9 + crate::adt::geo::size(g),
             Datum::Jsonb(j) => j.size(),
+            Datum::Basic(b) => 9 + crate::adt::basic::send(b).len(),
             Datum::TsVector(v) => 5 + v.encoded_len(),
             Datum::TsQuery(q) => 5 + crate::adt::tsquery::send(q).len(),
             Datum::JsonPath(p) => 5 + p.to_stored().len(),

@@ -81,6 +81,11 @@ fn other(h: u64, d: &Datum) -> u64 {
         Datum::Range(r) => r.span.iter().fold(mix(h, 8), pair),
         Datum::Multirange(r) => r.ranges.iter().fold(mix(h, 9), pair),
         Datum::Bit(b) => mix(bytes(h, &b.bytes), b.len as u64),
+        Datum::Basic(v) => match crate::adt::basic::hash_key(v) {
+            crate::adt::basic::Hashed::Bytes(b) => bytes(h, &b),
+            crate::adt::basic::Hashed::Int4(v) => mix(h, u64::from(v)),
+            crate::adt::basic::Hashed::Int8(v) => mix(h, v as u64),
+        },
         d => d.as_f64().map_or(h, |v| number(h, v)),
     }
 }
