@@ -3,6 +3,8 @@
 //! Pipeline, mirroring PostgreSQL's backend:
 //!   scan (scan.l) -> parser (gram.y) -> analyze (parser/analyze.c + a
 //!   minimal planner) -> exec (executor/) over catalog (in-memory heap).
+// (what only the server's threads call)
+#![cfg_attr(target_family = "wasm", allow(dead_code))]
 
 pub mod adt;
 pub mod acl;
@@ -80,6 +82,7 @@ pub mod pgcat;
 pub mod pgtype;
 pub mod typecmds;
 pub mod plan;
+pub mod platform;
 pub mod planner;
 pub mod plpgsql;
 pub mod policy;

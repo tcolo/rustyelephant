@@ -576,6 +576,21 @@ fn zone_cache() -> &'static Mutex<HashMap<String, Option<Arc<ZoneData>>>> {
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[cfg(target_family = "wasm")]
+fn zone_file(name: &str) -> Option<&'static [u8]> {
+    crate::platform::tz::file(name)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn zone_file(name: &str) -> Option<Vec<u8>> {
+    std::fs::read(format!("{}/{name}", zone_dir())).ok()
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn zone_dir() -> String {
+    std::env::var("TZDIR").unwrap_or_else(|_| "/usr/share/zoneinfo".into())
+}
+
 fn load_zone(name: &str) -> Option<Arc<ZoneData>> {
     if name.is_empty() || name.contains("..") || name.starts_with('/') || !name.chars().all(|c| c.is_ascii_alphanumeric() || "/_+-".contains(c)) {
         return None;
@@ -584,9 +599,8 @@ fn load_zone(name: &str) -> Option<Arc<ZoneData>> {
     if let Some(z) = cache.get(name) {
         return z.clone();
     }
-    let dir = std::env::var("TZDIR").unwrap_or_else(|_| "/usr/share/zoneinfo".into());
     // zone names are case-insensitive in PostgreSQL: try as given, then canonical case
-    let z = std::fs::read(format!("{dir}/{name}")).ok().and_then(|d| parse_tzif(&d)).map(Arc::new);
+    let z = zone_file(name).and_then(|d| parse_tzif(&d)).map(Arc::new);
     cache.insert(name.to_string(), z.clone());
     z
 }
@@ -596,7 +610,18 @@ fn canonical_zone(name: &str) -> Option<String> {
     if load_zone(name).is_some() {
         return Some(name.to_string());
     }
-    let dir = std::env::var("TZDIR").unwrap_or_else(|_| "/usr/share/zoneinfo".into());
+    let path = zone_spelling(name)?;
+    load_zone(&path).map(|_| path)
+}
+
+#[cfg(target_family = "wasm")]
+fn zone_spelling(name: &str) -> Option<String> {
+    crate::platform::tz::names().find(|n| n.eq_ignore_ascii_case(name)).map(str::to_string)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn zone_spelling(name: &str) -> Option<String> {
+    let dir = zone_dir();
     let mut path = String::new();
     for part in name.split('/') {
         let entries = std::fs::read_dir(format!("{dir}/{path}")).ok()?;
@@ -606,11 +631,23 @@ fn canonical_zone(name: &str) -> Option<String> {
         }
         path.push_str(&found);
     }
-    load_zone(&path).map(|_| path)
+    Some(path)
 }
 
 /// pg_tzenumerate_next(): the zones of the tz database
 pub fn all_zones() -> Vec<Tz> {
+    let mut names = zone_names();
+    names.sort();
+    names.into_iter().filter_map(|n| load_zone(&n).map(|z| Tz::Zone(n, z))).collect()
+}
+
+#[cfg(target_family = "wasm")]
+fn zone_names() -> Vec<String> {
+    crate::platform::tz::names().map(str::to_string).collect()
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn zone_names() -> Vec<String> {
     fn walk(dir: &std::path::Path, prefix: &str, out: &mut Vec<String>) {
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().to_string();
@@ -622,11 +659,9 @@ pub fn all_zones() -> Vec<Tz> {
             if e.path().is_dir() { walk(&e.path(), &format!("{full}/"), out) } else { out.push(full) }
         }
     }
-    let dir = std::env::var("TZDIR").unwrap_or_else(|_| "/usr/share/zoneinfo".into());
     let mut names = Vec::new();
-    walk(dir.as_ref(), "", &mut names);
-    names.sort();
-    names.into_iter().filter_map(|n| load_zone(&n).map(|z| Tz::Zone(n, z))).collect()
+    walk(zone_dir().as_ref(), "", &mut names);
+    names
 }
 
 /// pg_tzset(): a zone's name, or a POSIX string

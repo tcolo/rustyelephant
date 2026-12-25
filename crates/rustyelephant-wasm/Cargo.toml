@@ -1,0 +1,12 @@
+[package]
+description = "rustyelephant in WebAssembly: one session, in the browser or in Node.js"
+name = "rustyelephant-wasm"
+version = "0.1.0"
+edition = "2024"
+license = "PostgreSQL"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rustyelephant-core = { version = "0.1.0", path = "../rustyelephant-core" }

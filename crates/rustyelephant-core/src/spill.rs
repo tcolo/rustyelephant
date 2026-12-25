@@ -88,8 +88,8 @@ const BUFFER: usize = 1 << 16;
 
 impl TempFile {
     fn create() -> PgResult<TempFile> {
-        let dir = DIRECTORY.get().cloned().unwrap_or_else(std::env::temp_dir);
-        let path = dir.join(format!("pgsql_tmp{}.{}", std::process::id(), NEXT.fetch_add(1, Atomic::Relaxed)));
+        let dir = DIRECTORY.get().cloned().unwrap_or_else(crate::platform::temp_dir);
+        let path = dir.join(format!("pgsql_tmp{}.{}", crate::platform::pid(), NEXT.fetch_add(1, Atomic::Relaxed)));
         let mut o = std::fs::OpenOptions::new();
         o.read(true).write(true).create_new(true);
         #[cfg(unix)]
@@ -127,8 +127,8 @@ impl TempFile {
     }
 
     fn read_at(&self, buf: &mut [u8], at: u64) -> PgResult<()> {
-        #[cfg(unix)]
-        return std::os::unix::fs::FileExt::read_exact_at(&self.file, buf, at).map_err(|e| failed("read from", e));
+        #[cfg(not(windows))]
+        return crate::platform::FileExt::read_exact_at(&self.file, buf, at).map_err(|e| failed("read from", e));
         #[cfg(windows)]
         {
             let (mut done, mut at) = (0, at);

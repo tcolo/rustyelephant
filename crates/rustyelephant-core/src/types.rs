@@ -729,6 +729,8 @@ pub enum Datum {
     Enum(u32, f64),
     Range(std::sync::Arc<crate::adt::rangetypes::RangeVal>),
     Multirange(std::sync::Arc<crate::adt::rangetypes::MultirangeVal>),
+    /// a large value as the storage keeps it, which nothing else sees
+    Stored(std::sync::Arc<crate::storage::toast::Stored>),
 }
 
 /// The names and types of a record's fields
@@ -828,6 +830,7 @@ impl Datum {
     pub fn to_text(&self) -> Option<String> {
         Some(match self {
             Datum::Null => return None,
+            Datum::Stored(_) => unreachable!("a large value is read by the storage"),
             Datum::Bool(b) => if *b { "t" } else { "f" }.to_string(),
             Datum::Int2(v) => v.to_string(),
             Datum::Int4(v) => v.to_string(),

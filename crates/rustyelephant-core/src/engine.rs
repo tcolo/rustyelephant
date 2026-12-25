@@ -2097,27 +2097,27 @@ impl RowSource for TxnRows<'_> {
         Ok((rows, next))
     }
 
-    fn index_scan(&self, table: &str, index: &str, range: &KeyRange) -> PgResult<Vec<Row>> {
+    fn index_scan(&self, table: &str, index: &str, range: &KeyRange, keep: Option<&[bool]>) -> PgResult<Vec<Row>> {
         let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
         self.read_lock(t)?;
-        let rows = rows_by_index(self.storage, self.txn, t, index, range)?;
+        let rows = rows_by_index(self.storage, self.txn, t, index, range, keep)?;
         crate::stats::by_index(index_oid(t, index), rows.len());
         Ok(rows.into_iter().map(|r| keyed(table, r)).collect())
     }
 
-    fn index_scan_all(&self, table: &str, index: &str, ranges: &[KeyRange]) -> PgResult<Vec<Row>> {
+    fn index_scan_all(&self, table: &str, index: &str, ranges: &[KeyRange], keep: Option<&[bool]>) -> PgResult<Vec<Row>> {
         let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
         self.read_lock(t)?;
-        let rows = rows_by_index_ranges(self.storage, self.txn, t, index, ranges)?;
+        let rows = rows_by_index_ranges(self.storage, self.txn, t, index, ranges, keep)?;
         crate::stats::by_index(index_oid(t, index), rows.len());
         Ok(rows.into_iter().map(|r| keyed(table, r)).collect())
     }
 
-    fn index_some(&self, table: &str, index: &str, range: &KeyRange, back: bool, n: usize) -> PgResult<(Vec<Row>, Option<KeyRange>)> {
+    fn index_some(&self, table: &str, index: &str, range: &KeyRange, back: bool, n: usize, keep: Option<&[bool]>) -> PgResult<(Vec<Row>, Option<KeyRange>)> {
         let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
         self.read_lock(t)?;
         let secondary = t.indexes.iter().find(|i| i.name == index);
-        let (found, last) = self.storage.scan_some(self.txn, secondary.map_or(t.oid, |i| i.oid), range, back, n)?;
+        let (found, last) = self.storage.scan_some(self.txn, secondary.map_or(t.oid, |i| i.oid), range, back, n, if secondary.is_none() { keep } else { None })?;
         crate::stats::by_index(index_oid(t, index), found.len());
         let mut rows = Vec::with_capacity(found.len());
         for (mut key, row) in found {
@@ -2125,7 +2125,7 @@ impl RowSource for TxnRows<'_> {
                 None => rows.push(keyed(table, (key, row))),
                 Some(i) => {
                     let pk = key.split_off(i.columns.len());
-                    rows.extend(self.storage.get(self.txn, t.oid, &pk)?.map(|r| keyed(table, (pk, r))));
+                    rows.extend(self.storage.get_some(self.txn, t.oid, &pk, keep)?.map(|r| keyed(table, (pk, r))));
                 }
             }
         }
@@ -2136,15 +2136,15 @@ impl RowSource for TxnRows<'_> {
         let t = self.catalog.scanned(table).ok_or_else(|| self.catalog.missing(table))?;
         let Some(i) = t.indexes.iter().find(|i| i.name == index) else {
             // (the primary key's tree has the rows)
-            return self.index_some(table, index, range, back, n).map(|(r, k)| (r, k, false));
+            return self.index_some(table, index, range, back, n, None).map(|(r, k)| (r, k, false));
         };
         if !i.columns.iter().all(|&c| c == crate::catalog::EXPR || same_if_equal(&t.columns[c].ty)) {
-            return self.index_some(table, index, range, back, n).map(|(r, k)| (r, k, true));
+            return self.index_some(table, index, range, back, n, None).map(|(r, k)| (r, k, true));
         }
         self.read_lock(t)?;
         // (entries have versions as rows do: those that are seen here are
         // of rows that are seen)
-        let (found, last) = self.storage.scan_some(self.txn, i.oid, range, back, n)?;
+        let (found, last) = self.storage.scan_some(self.txn, i.oid, range, back, n, None)?;
         let make = |(key, included): (Vec<Datum>, Row)| {
             let mut row = vec![Datum::Null; t.columns.len()];
             for (&c, d) in i.include().iter().zip(included) {
@@ -2206,15 +2206,15 @@ fn same_if_equal(t: &DataType) -> bool {
 
 /// Rows (with primary keys) found through an index: the primary key tree
 /// directly, or a secondary tree whose entries end with the primary key.
-fn rows_by_index(storage: &Storage, txn: &Txn, t: &Table, index: &str, range: &KeyRange) -> PgResult<Vec<(Vec<Datum>, Row)>> {
-    rows_by_index_ranges(storage, txn, t, index, std::slice::from_ref(range))
+fn rows_by_index(storage: &Storage, txn: &Txn, t: &Table, index: &str, range: &KeyRange, keep: Option<&[bool]>) -> PgResult<Vec<(Vec<Datum>, Row)>> {
+    rows_by_index_ranges(storage, txn, t, index, std::slice::from_ref(range), keep)
 }
 
-fn rows_by_index_ranges(storage: &Storage, txn: &Txn, t: &Table, index: &str, ranges: &[KeyRange]) -> PgResult<Vec<(Vec<Datum>, Row)>> {
+fn rows_by_index_ranges(storage: &Storage, txn: &Txn, t: &Table, index: &str, ranges: &[KeyRange], keep: Option<&[bool]>) -> PgResult<Vec<(Vec<Datum>, Row)>> {
     let Some(idx) = t.indexes.iter().find(|i| i.name == index) else {
         let mut out = Vec::new();
         for r in ranges {
-            out.extend(storage.scan_range(txn, t.oid, r)?);
+            out.extend(storage.scan_range_some(txn, t.oid, r, keep)?);
         }
         return Ok(out);
     };
@@ -2227,7 +2227,7 @@ fn rows_by_index_ranges(storage: &Storage, txn: &Txn, t: &Table, index: &str, ra
     keys.sort();
     keys.dedup();
     for KeyVec(pk) in keys {
-        if let Some(row) = storage.get(txn, t.oid, &pk)? {
+        if let Some(row) = storage.get_some(txn, t.oid, &pk, keep)? {
             out.push((pk, row));
         }
     }
@@ -2235,6 +2235,21 @@ fn rows_by_index_ranges(storage: &Storage, txn: &Txn, t: &Table, index: &str, ra
 }
 
 impl Session {
+    /// PreventInTransactionBlock(): the error ends the transaction
+    fn not_in_block(&mut self, what: &str) -> PgError {
+        if let Some(mut t) = self.txn.take() {
+            let failed = t.failed;
+            if !failed {
+                self.fail_txn(&mut t);
+            }
+            self.txn = Some(t);
+            if failed {
+                return PgError::new(code::IN_FAILED_SQL_TRANSACTION, "current transaction is aborted, commands ignored until end of transaction block");
+            }
+        }
+        PgError::new(code::ACTIVE_SQL_TRANSACTION, format!("{what} cannot run inside a transaction block"))
+    }
+
     /// ProcNumber: pg_temp_N is its schema
     pub fn number(&self) -> i32 {
         self.info.temp.schema.strip_prefix("pg_temp_").and_then(|n| n.parse().ok()).unwrap_or(-1)
@@ -3274,14 +3289,14 @@ impl Session {
                 return Ok(ExecResult::command("ROLLBACK"));
             }
             Statement::AlterTable(a) if self.txn.as_ref().is_some_and(|t| !t.implicit) && a.actions.iter().any(|x| matches!(x, AlterAction::DetachPartition { concurrently: true, .. })) => {
-                return pg_err!(code::ACTIVE_SQL_TRANSACTION, "ALTER TABLE ... DETACH CONCURRENTLY cannot run inside a transaction block");
+                return Err(self.not_in_block("ALTER TABLE ... DETACH CONCURRENTLY"));
             }
             Statement::Vacuum { vacuum: true, .. } if self.txn.as_ref().is_some_and(|t| !t.implicit) => {
-                return pg_err!(code::ACTIVE_SQL_TRANSACTION, "VACUUM cannot run inside a transaction block");
+                return Err(self.not_in_block("VACUUM"));
             }
             Statement::Utility { tag } => {
                 if tag == "DISCARD ALL" && self.txn.as_ref().is_some_and(|t| !t.implicit) {
-                    return pg_err!(code::ACTIVE_SQL_TRANSACTION, "DISCARD ALL cannot run inside a transaction block");
+                    return Err(self.not_in_block("DISCARD ALL"));
                 }
                 if tag == "DISCARD ALL" {
                     // DiscardAll()
@@ -4395,7 +4410,11 @@ fn column_from_def(cd: &crate::ast::ColumnDef, ty: DataType, table: &str, valida
         None
     };
     let default = cd.default.as_ref().map(canonical_default);
-    Ok(Column { name: cd.name.clone(), ty, not_null: cd.not_null, default, generated: cd.generated, serial: cd.serial, identity, seq, not_null_name: cd.not_null_name.clone(), inh: crate::catalog::ColInherit { column: cd.inherited, not_null: cd.not_null_inherited, no_inherit: cd.not_null_no_inherit, not_valid: cd.not_null_not_valid, identity: false } })
+    let large = crate::catalog::LargeValues {
+        storage: cd.storage.as_ref().map(|s| crate::catalog::storage_of(&ty, s)).transpose()?,
+        compression: cd.compression.as_ref().map(|c| crate::catalog::compression_of(&ty, c)).transpose()?.flatten(),
+    };
+    Ok(Column { large, name: cd.name.clone(), ty, not_null: cd.not_null, default, generated: cd.generated, serial: cd.serial, identity, seq, not_null_name: cd.not_null_name.clone(), inh: crate::catalog::ColInherit { column: cd.inherited, not_null: cd.not_null_inherited, no_inherit: cd.not_null_no_inherit, not_valid: cd.not_null_not_valid, identity: false } })
 }
 
 /// A default as stored: nextval() names its sequence without a schema,
@@ -5457,6 +5476,16 @@ fn index_unique_violation(t: &Table, i: &Index, vals: &[Datum]) -> PgError {
         .with_detail(format!("Key ({})=({}) already exists.", indexing::key_names(t, i), format_row(vals)))
 }
 
+/// _bt_check_third_page(), with the limit that this storage has
+fn entry_fits(i: &Index, key: &[Datum], included: &Row) -> PgResult<()> {
+    let size = crate::storage::codec::encoded_len(key) + crate::storage::codec::encoded_len(included);
+    if size + 16 > crate::storage::btree::MAX_TUPLE {
+        return Err(PgError::new("54000", format!("index row size {size} exceeds maximum {} for index \"{}\"", crate::storage::btree::MAX_TUPLE - 16, i.name))
+            .with_hint("Values larger than half a page cannot be indexed.\nConsider a function index of an MD5 hash of the value, or use full text indexing."));
+    }
+    Ok(())
+}
+
 /// Add an entry to an index, enforcing uniqueness against the latest
 /// entries: a live one is a violation; one written by a running transaction
 /// means "wait for it".
@@ -5472,8 +5501,10 @@ fn add_entry(storage: &Storage, txn: &Txn, t: &Table, i: &Index, key: &[Datum], 
         _ if i.unique && i.may_repeat(&vals) => Some(KeyRange { lo: Some((vals.clone(), true)), hi: Some((vals.clone(), true)), ..Default::default() }),
         _ => None,
     };
+    let (entry, included) = (index_entry(vals.clone(), key), indexing::included(i, row));
+    entry_fits(i, &entry, &included)?;
     if let Some(range) = range {
-        return match storage.insert_unless(txn, i.oid, index_entry(vals.clone(), key), indexing::included(i, row), &range)? {
+        return match storage.insert_unless(txn, i.oid, entry, included, &range, None)? {
             Ok(_) => Ok(()),
             Err((_, Some(h))) => {
                 storage.wait_error(txn, h);
@@ -5483,7 +5514,7 @@ fn add_entry(storage: &Storage, txn: &Txn, t: &Table, i: &Index, key: &[Datum], 
             Err(_) => Err(index_unique_violation(t, i, &vals)),
         };
     }
-    storage.write(txn, i.oid, index_entry(vals, key), WriteMode::Insert, Some(indexing::included(i, row)))?;
+    storage.write_entry(txn, i.oid, entry, included)?;
     Ok(())
 }
 
@@ -5494,7 +5525,7 @@ fn insert_row(storage: &Storage, txn: &Txn, t: &Table, key: &[Datum], row: &Row)
     if let Some((u, m)) = u.and_then(|u| Some((u, u.more.as_deref()?))) {
         crate::exclusion::not_empty(t, &u.columns, Some(m), key)?;
         if let Some(range) = crate::exclusion::conflicts(m, key) {
-            return match storage.insert_unless(txn, t.oid, key.to_vec(), row.clone(), &range)? {
+            return match storage.insert_unless(txn, t.oid, key.to_vec(), row.clone(), &range, Some(t.rules()))? {
                 Ok(_) => Ok(()),
                 Err((_, Some(h))) => {
                     storage.wait_error(txn, h);
@@ -5507,7 +5538,7 @@ fn insert_row(storage: &Storage, txn: &Txn, t: &Table, key: &[Datum], row: &Row)
             };
         }
     }
-    match (storage.write(txn, t.oid, key.to_vec(), WriteMode::Insert, Some(row.clone()))?, u) {
+    match (storage.write_row(txn, t.oid, key.to_vec(), WriteMode::Insert, row.clone(), t.rules())?, u) {
         (Write::Duplicate, Some(u)) => Err(unique_violation(t, u, row)),
         _ => Ok(()),
     }
@@ -5542,7 +5573,7 @@ pub(crate) fn change_rows(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
     for (_, mut row) in rows {
         f(&mut row);
         let key = tree_key(storage, t, &row);
-        storage.write(txn, t.oid, key.clone(), WriteMode::Insert, Some(row.clone()))?;
+        storage.write_row(txn, t.oid, key.clone(), WriteMode::Insert, row.clone(), t.rules())?;
         add_index_entries(storage, txn, (cat, info), t, &key, &row)?;
     }
     Ok(())
@@ -5605,7 +5636,9 @@ pub(crate) fn fill_index(storage: &Storage, txn: &Txn, by: By, t: &Table, idx: &
                 .with_detail(format!("Key ({})=({}) is duplicated.", indexing::key_names(t, idx), format_row(&vals))));
         }
         crate::exclusion::not_empty(t, &idx.columns, idx.more.as_deref(), &vals)?;
-        storage.write(txn, idx.oid, index_entry(vals, key), WriteMode::Insert, Some(indexing::included(idx, row)))?;
+        let (entry, included) = (index_entry(vals, key), indexing::included(idx, row));
+        entry_fits(idx, &entry, &included)?;
+        storage.write_entry(txn, idx.oid, entry, included)?;
     }
     // IndexCheckExclusion(): each row against the whole index
     if let Some(m) = idx.more.as_deref().filter(|m| m.excludes()) {
@@ -6436,7 +6469,7 @@ fn matching_rows(
             let mut out = Vec::new();
             for r in &ch.ranges {
                 if let Some(kr) = crate::exec::eval_range(r, &ctx, None)? {
-                    let found = rows_by_index(storage, txn, t, &ch.index, &kr)?;
+                    let found = rows_by_index(storage, txn, t, &ch.index, &kr, None)?;
                     crate::stats::by_index(index_oid(t, &ch.index), found.len());
                     for (k, row) in found {
                         if seen.insert(KeyVec(k.clone())) {
@@ -6642,7 +6675,7 @@ pub(crate) fn write_update(storage: &Storage, txn: &Txn, by: By, t: &Table, chan
             None => key.clone(),
         };
         if KeyVec(new_key.clone()) == KeyVec(key.clone()) {
-            if storage.write(txn, t.oid, key.clone(), WriteMode::Update, Some(row.clone()))? == Write::Done {
+            if storage.write_row(txn, t.oid, key.clone(), WriteMode::Update, row.clone(), t.rules())? == Write::Done {
                 done.push((old.clone(), row.clone()));
                 for (k, (before, after)) in changed_indexes(storage, txn, by, t, old, row)? {
                     if let Some(vals) = before {
@@ -6707,6 +6740,7 @@ fn file_error(e: &std::io::Error, what: String, hint: &str) -> PgError {
 }
 
 /// wait_result_to_str()
+#[cfg(unix)]
 fn wait_result(status: std::process::ExitStatus) -> String {
     use std::os::unix::process::ExitStatusExt;
     match (status.code(), status.signal()) {
@@ -6714,6 +6748,11 @@ fn wait_result(status: std::process::ExitStatus) -> String {
         (None, Some(sig)) => format!("child process was terminated by signal {sig}"),
         _ => "child process exited with unrecognized status".into(),
     }
+}
+
+#[cfg(not(unix))]
+fn wait_result(status: std::process::ExitStatus) -> String {
+    format!("child process ended: {status}")
 }
 
 /// COPY ... TO PROGRAM: the data goes to the command's standard input
@@ -7031,7 +7070,14 @@ pub(crate) fn table_sql(t: &Table) -> String {
         } else {
             c.ty.stored()
         };
-        let mut s = format!("{} {}{}", quote_ident(&c.name), ty, inherited_sql(&c.inh.column));
+        let mut s = format!("{} {}", quote_ident(&c.name), ty);
+        if let Some(k) = c.large.storage {
+            s.push_str(&format!(" STORAGE {}", crate::catalog::storage_name(k)));
+        }
+        if c.large.compression.is_some() {
+            s.push_str(" COMPRESSION pglz");
+        }
+        s.push_str(&inherited_sql(&c.inh.column));
         if let Some(sq) = &c.seq {
             s.push_str(&format!(" OWNED SEQUENCE {}", quote_ident(&sq.name)));
             if let Some(o) = sq.oid {
@@ -7924,6 +7970,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                     })?;
                 }
                 t.columns[i].ty = to;
+                t.columns[i].large = Default::default();
                 src[i] = ColSrc::Expr(e);
                 rewrite = true;
                 retype = true;
@@ -7951,6 +7998,15 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 for f in t.fkeys.iter().filter(|f| f.enforced && !f.not_valid && f.columns.contains(&i)) {
                     verify_fkeys.push(f.name.clone());
                 }
+            }
+            AlterAction::SetStorage { column, storage } => {
+                let i = col_of(&t, column)?;
+                let ty = &t.columns[i].ty;
+                t.columns[i].large.storage = Some(crate::catalog::storage_of(ty, storage)?).filter(|c| crate::syscat::type_storage(ty) != c.to_string());
+            }
+            AlterAction::SetCompression { column, method } => {
+                let i = col_of(&t, column)?;
+                t.columns[i].large.compression = crate::catalog::compression_of(&t.columns[i].ty, method)?;
             }
             AlterAction::DropExpression { column, if_exists } => {
                 // ATExecDropExpression()
@@ -8213,7 +8269,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 if let Some(u) = &pk {
                     crate::exclusion::not_empty(&t, &u.columns, u.more.as_deref(), key)?;
                 }
-                if storage.write(txn, old.oid, key.clone(), WriteMode::Insert, Some(row.clone()))? == Write::Duplicate {
+                if storage.write_row(txn, old.oid, key.clone(), WriteMode::Insert, row.clone(), t.rules())? == Write::Duplicate {
                     let pk = pk.as_ref().unwrap();
                     let names: Vec<&str> = pk.columns.iter().map(|&c| t.columns[c].name.as_str()).collect();
                     let vals: Vec<Datum> = pk.columns.iter().map(|&c| row[c].clone()).collect();

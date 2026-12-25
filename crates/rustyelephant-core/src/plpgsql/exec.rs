@@ -925,6 +925,8 @@ impl<'a> Exec<'a> {
                                 || matches!(func, ScalarFunc::Dt(DtOp::Now | DtOp::StatementTimestamp | DtOp::CurrentDate | DtOp::LocalTime | DtOp::LocalTimestamp)));
                         None
                     });
+                    // (its subqueries are planned like others)
+                    let expr = if crate::optimizer::has_sublink(&expr) { crate::optimizer::expr(expr, &self.cat, &crate::engine::planner_settings(&self.info.settings)) } else { expr };
                     PlanKind::Scalar { expr, ty, constant }
                 }
                 Parsed::Sql(stmt @ Statement::Select(s)) => {

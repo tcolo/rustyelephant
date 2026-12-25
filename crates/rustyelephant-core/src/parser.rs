@@ -1425,6 +1425,11 @@ impl<'a> Parser<'a> {
         Ok(Statement::CreateTable(CreateTableStmt { name, loc: name_loc, on_commit, if_not_exists, columns, constraints, source, comments, likes, inherits, of, bound, partition_by, parents, options, replident, matview }))
     }
 
+    /// ColId or DEFAULT
+    fn word_or_default(&mut self) -> PgResult<String> {
+        if self.eat_kw("default") { Ok("default".into()) } else { self.ident() }
+    }
+
     /// TableLikeClause
     fn like_clause(&mut self, at: usize) -> PgResult<LikeClause> {
         self.next();
@@ -2484,6 +2489,14 @@ impl<'a> Parser<'a> {
                 }
                 return Ok(AlterAction::DropExpression { column, if_exists });
             }
+            for what in ["storage", "compression"] {
+                if self.is_kw("set") && self.is_kw_at(1, what) {
+                    self.next();
+                    self.next();
+                    let v = self.word_or_default()?;
+                    return Ok(if what == "storage" { AlterAction::SetStorage { column, storage: v } } else { AlterAction::SetCompression { column, method: v } });
+                }
+            }
             // alter_identity_column_option_list
             if self.is_kw("restart") || (self.is_kw("set") && !self.is_kw_at(1, "default") && !self.is_kw_at(1, "not") && !self.is_kw_at(1, "data")) {
                 let mut always = None;
@@ -2600,7 +2613,10 @@ impl<'a> Parser<'a> {
             }
             _ => {}
         }
-        let mut col = ColumnDef { name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial, pk_name: None, unique_name: None, key_defer: Default::default(), key_tail: Default::default(), seq_name: None, generated: None, identity: None, owned_seq: None, owned_seq_comment: None, not_null_name: None, constraints: vec![], typeless, loc, inherited: self.inherited()?, not_null_inherited: Default::default(), not_null_no_inherit: false, not_null_not_valid: false };
+        // opt_column_storage, opt_column_compression
+        let storage = if self.eat_kw("storage") { Some(self.word_or_default()?) } else { None };
+        let compression = if self.eat_kw("compression") { Some(self.word_or_default()?) } else { None };
+        let mut col = ColumnDef { storage, compression, name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial, pk_name: None, unique_name: None, key_defer: Default::default(), key_tail: Default::default(), seq_name: None, generated: None, identity: None, owned_seq: None, owned_seq_comment: None, not_null_name: None, constraints: vec![], typeless, loc, inherited: self.inherited()?, not_null_inherited: Default::default(), not_null_no_inherit: false, not_null_not_valid: false };
         // rustyelephant extension, used in stored definitions: the name of a
         // serial column's sequence after a rename
         if serial && self.is_kw("sequence") && self.is_kw_at(1, "name") {

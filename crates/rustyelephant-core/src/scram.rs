@@ -50,9 +50,8 @@ pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
 
 /// pg_strong_random()
 pub fn random<const N: usize>() -> [u8; N] {
-    use std::io::Read;
     let mut b = [0u8; N];
-    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).expect("could not generate random numbers");
+    crate::platform::random_bytes(&mut b).expect("could not generate random numbers");
     b
 }
 

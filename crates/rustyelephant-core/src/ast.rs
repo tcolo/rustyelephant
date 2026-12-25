@@ -1103,6 +1103,9 @@ pub struct ColumnDef {
     pub not_null_no_inherit: bool,
     /// (only in stored definitions)
     pub not_null_not_valid: bool,
+    /// STORAGE and COMPRESSION
+    pub storage: Option<String>,
+    pub compression: Option<String>,
 }
 
 /// Where a column or constraint comes from: how many parents have it
@@ -1545,6 +1548,9 @@ pub enum AlterAction {
     RenameConstraint { from: String, to: String },
     /// ALTER COLUMN SET EXPRESSION AS (expr)
     SetExpression { column: String, expr: Expr },
+    /// ALTER COLUMN SET STORAGE and SET COMPRESSION
+    SetStorage { column: String, storage: String },
+    SetCompression { column: String, method: String },
     /// ALTER COLUMN DROP EXPRESSION [IF EXISTS]
     DropExpression { column: String, if_exists: bool },
     /// ALTER COLUMN ADD GENERATED ... AS IDENTITY [(options)]

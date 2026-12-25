@@ -298,7 +298,7 @@ fn refused(a: &AlterAction) -> Option<String> {
     use AlterAction as A;
     Some(
         match a {
-            A::RenameColumn { .. } | A::RenameTable { .. } | A::RenameConstraint { .. } | A::SetSchema { .. } | A::OwnerTo { .. } | A::SetRelOptions { .. } | A::ReplicaIdentity { .. } | A::SetViewOptions { .. } => return None,
+            A::RenameColumn { .. } | A::RenameTable { .. } | A::RenameConstraint { .. } | A::SetSchema { .. } | A::OwnerTo { .. } | A::SetRelOptions { .. } | A::ReplicaIdentity { .. } | A::SetViewOptions { .. } | A::SetStorage { .. } | A::SetCompression { .. } => return None,
             A::AddColumn { .. } => "ADD COLUMN",
             A::AddConstraint(_) => "ADD CONSTRAINT",
             A::DropColumn { .. } => "DROP COLUMN",

@@ -28,12 +28,70 @@ pub struct Column {
     /// (otherwise <table>_<column>_not_null)
     pub not_null_name: Option<String>,
     pub inh: ColInherit,
+    pub large: LargeValues,
 }
 
 impl Column {
+    /// attstorage: 'p', 'e', 'x' or 'm'
+    pub fn storage(&self) -> char {
+        self.large.storage.unwrap_or_else(|| crate::syscat::type_storage(&self.ty).chars().next().unwrap_or('p'))
+    }
+
     /// attnullability is ATTNULLABLE_VALID: no row has NULL in it
     pub fn never_null(&self) -> bool {
         self.not_null && !self.inh.not_valid
+    }
+}
+
+use crate::error::{PgError, PgResult, code};
+
+/// STORAGE and COMPRESSION of a column, where they are given
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LargeValues {
+    pub storage: Option<char>,
+    /// attcompression: 'p' (pglz)
+    pub compression: Option<char>,
+}
+
+/// GetAttributeStorage()
+pub fn storage_of(ty: &DataType, name: &str) -> PgResult<char> {
+    let own = crate::syscat::type_storage(ty).chars().next().unwrap_or('p');
+    let c = match name.to_ascii_lowercase().as_str() {
+        "plain" => 'p',
+        "external" => 'e',
+        "extended" => 'x',
+        "main" => 'm',
+        "default" => own,
+        _ => return Err(PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid storage type \"{name}\""))),
+    };
+    if c != 'p' && own == 'p' {
+        return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("column data type {} can only have storage PLAIN", crate::pgcat::format_type_be(ty.oid()))));
+    }
+    Ok(c)
+}
+
+/// GetAttributeCompression()
+pub fn compression_of(ty: &DataType, name: &str) -> PgResult<Option<char>> {
+    if name == "default" {
+        return Ok(None);
+    }
+    if crate::syscat::type_storage(ty) == "p" {
+        return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("column data type {} does not support compression", crate::pgcat::format_type_be(ty.oid()))));
+    }
+    match name {
+        "pglz" => Ok(Some('p')),
+        "lz4" => Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "compression method lz4 not supported").with_detail("This functionality requires the server to be built with lz4 support.")),
+        _ => Err(PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid compression method \"{name}\""))),
+    }
+}
+
+/// storage_name()
+pub fn storage_name(c: char) -> &'static str {
+    match c {
+        'p' => "PLAIN",
+        'm' => "MAIN",
+        'x' => "EXTENDED",
+        _ => "EXTERNAL",
     }
 }
 
@@ -400,6 +458,12 @@ impl View {
 }
 
 impl Table {
+    /// How to store large values, if not as usual
+    pub fn rules(&self) -> Option<crate::storage::toast::Rules> {
+        let target = self.options.iter().find(|o| o.namespace.is_none() && o.name == "toast_tuple_target").and_then(|o| o.value.as_ref()?.parse().ok());
+        (target.is_some() || self.columns.iter().any(|c| c.large.storage.is_some())).then(|| crate::storage::toast::Rules { storage: self.columns.iter().map(Column::storage).collect(), target })
+    }
+
     pub fn pk_valid(&self) -> bool {
         !self.pk_invalid
     }
