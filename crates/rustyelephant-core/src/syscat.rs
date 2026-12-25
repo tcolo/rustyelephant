@@ -3940,7 +3940,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             let pretty = args.get(1) == Some(&Datum::Bool(true));
             cat.triggers.values().flat_map(|l| l.iter()).find(|g| g.oid == oid).and_then(|g| g.definition(cat, sess, pretty)).map_or(Datum::Null, Datum::Text)
         }
-        F::PgBackendPid => i4(if sess.pid != 0 { sess.pid as i64 } else { std::process::id() as i64 }),
+        F::PgBackendPid => i4(if sess.pid != 0 { sess.pid as i64 } else { crate::platform::pid() as i64 }),
         // guc.c: set_config_by_name(). The new value is visible from the next
         // statement on, and is_local is not honored (nor is SET LOCAL yet)
         F::SetConfig => {

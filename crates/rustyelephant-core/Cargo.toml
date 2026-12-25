@@ -7,5 +7,7 @@ license = "PostgreSQL"
 
 
 [dependencies]
-mimalloc = { version = "3.7.3", default-features = false }
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl", "unicode-bool", "unicode-gencat"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+mimalloc = { version = "3.7.3", default-features = false }

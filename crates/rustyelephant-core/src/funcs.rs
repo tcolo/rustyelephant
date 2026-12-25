@@ -430,7 +430,7 @@ fn random(op: crate::plan::RandomOp, a: &[Datum], ty: &DataType, session: &Sessi
         return Ok(Datum::Text(String::new()));
     }
     // initialize_prng(): seed from a random source on first use
-    let state = guard.get_or_insert_with(|| PgPrngState::seed(random_f64().to_bits() ^ std::process::id() as u64));
+    let state = guard.get_or_insert_with(|| PgPrngState::seed(random_f64().to_bits() ^ crate::platform::pid() as u64));
     Ok(match op {
         RandomOp::Double => Datum::Float8(state.double()),
         RandomOp::Normal => {

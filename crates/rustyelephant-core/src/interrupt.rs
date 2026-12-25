@@ -6,6 +6,7 @@
 use crate::error::{PgError, PgResult};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(not(target_family = "wasm"))]
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -279,7 +280,7 @@ impl Interrupt {
             return None;
         }
         let id = self.0.timer.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = timers().send((Instant::now() + Duration::from_millis(ms), id, self.clone()));
+        set_alarm((Instant::now() + Duration::from_millis(ms), id, self.clone()));
         Some(Timer(self.clone()))
     }
 
@@ -304,7 +305,45 @@ impl Drop for Timer {
 
 type Alarm = (Instant, u64, Interrupt);
 
+#[cfg(not(target_family = "wasm"))]
+fn set_alarm(a: Alarm) {
+    let _ = timers().send(a);
+}
+
+/// Without threads, the running statement looks at the clock itself: an
+/// alarm is something pending until it is over
+#[cfg(target_family = "wasm")]
+fn set_alarm(a: Alarm) {
+    ALARMS.with(|s| s.borrow_mut().push(a));
+    pend();
+}
+
+#[cfg(target_family = "wasm")]
+thread_local! {
+    static ALARMS: RefCell<Vec<Alarm>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(target_family = "wasm")]
+fn look_at_the_clock() {
+    let now = Instant::now();
+    ALARMS.with(|s| s.borrow_mut().retain(|a| keep(a, now) || {
+        unpend();
+        false
+    }));
+}
+
+/// Does the alarm still count? If it is time, its statement is cancelled.
+fn keep((at, id, i): &Alarm, now: Instant) -> bool {
+    let current = i.0.timer.load(Ordering::SeqCst) == *id;
+    if current && *at <= now {
+        i.0.timeout.store(true, Ordering::SeqCst);
+        i.cancel();
+    }
+    current && *at > now
+}
+
 /// The thread that waits for all sessions' timeouts
+#[cfg(not(target_family = "wasm"))]
 fn timers() -> &'static Sender<Alarm> {
     static TIMERS: OnceLock<Sender<Alarm>> = OnceLock::new();
     TIMERS.get_or_init(|| {
@@ -323,14 +362,7 @@ fn timers() -> &'static Sender<Alarm> {
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
                 let now = Instant::now();
-                set.retain(|(at, id, i)| {
-                    let current = i.0.timer.load(Ordering::SeqCst) == *id;
-                    if current && *at <= now {
-                        i.0.timeout.store(true, Ordering::SeqCst);
-                        i.cancel();
-                    }
-                    current && *at > now
-                });
+                set.retain(|a| keep(a, now));
             }
         });
         tx
@@ -368,6 +400,8 @@ pub fn check_for_interrupts_locked() -> PgResult<()> {
 #[cold]
 #[inline(never)]
 fn process_interrupts(locked: bool) -> PgResult<()> {
+    #[cfg(target_family = "wasm")]
+    look_at_the_clock();
     crate::memory::check_limits(locked, || CURRENT.with(|c| c.borrow().0.pending.load(Ordering::Relaxed)))?;
     CURRENT.with(|c| {
         let c = c.borrow();

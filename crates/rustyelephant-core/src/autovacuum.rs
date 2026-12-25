@@ -118,6 +118,8 @@ impl Pace {
 }
 
 /// StartupProcess of the launcher: it runs until the database is closed
+/// (nothing in WebAssembly: there are no threads)
+#[cfg(not(target_family = "wasm"))]
 pub fn start(db: &Arc<Database>) {
     let db = Arc::downgrade(db);
     let started = std::thread::Builder::new().name("autovacuum launcher".into()).stack_size(crate::stack::SESSION_STACK).spawn(move || launcher(db));
@@ -125,6 +127,9 @@ pub fn start(db: &Arc<Database>) {
         eprintln!("could not start the autovacuum launcher: {e}");
     }
 }
+
+#[cfg(target_family = "wasm")]
+pub fn start(_: &Arc<Database>) {}
 
 /// AutoVacLauncherMain()
 fn launcher(db: Weak<Database>) {

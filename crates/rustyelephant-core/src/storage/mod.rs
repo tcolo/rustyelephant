@@ -1182,6 +1182,11 @@ impl Storage {
         let mut rounds = 0;
         let mut asked = false;
         while r.is_ok() && !g.blockers(txn.pid, &w).is_empty() {
+            // no other session can go on while this one waits
+            if cfg!(target_family = "wasm") {
+                r = Err(PgError::new("55P03", "could not obtain lock").with_detail("Another session holds it, and there are no threads here to wait for it."));
+                break;
+            }
             // DS_BLOCKED_BY_AUTOVACUUM
             if !asked && start.elapsed().as_millis() as u64 >= txn.patience.get() {
                 asked = true;
