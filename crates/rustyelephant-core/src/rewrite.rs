@@ -714,11 +714,19 @@ fn sink(e: &BExpr, by: usize) -> BExpr {
 }
 
 fn rewrite(e: &BExpr, depth: usize, leaf: &Leaf) -> BExpr {
+    rewrite_all(e, depth, leaf, &|_, _| None)
+}
+
+/// What takes the place of a plan node (None: it stays), given the depth of
+/// its query
+type Node<'f> = dyn Fn(&Plan, usize) -> Option<Plan> + 'f;
+
+fn rewrite_all(e: &BExpr, depth: usize, leaf: &Leaf, node: &Node) -> BExpr {
     e.transform(&mut |x| match x {
         BExpr::SubLink { kind, plan, test, negated } => Some(BExpr::SubLink {
             kind: *kind,
-            plan: Arc::new(Query { plan: rewrite_plan(&plan.plan, depth + 1, leaf), columns: plan.columns.clone() }),
-            test: test.as_ref().map(|t| Box::new(rewrite(t, depth, leaf))),
+            plan: Arc::new(Query { plan: rewrite_plans(&plan.plan, depth + 1, leaf, node), columns: plan.columns.clone() }),
+            test: test.as_ref().map(|t| Box::new(rewrite_all(t, depth, leaf, node))),
             negated: *negated,
         }),
         x => leaf(x, depth),
@@ -727,9 +735,16 @@ fn rewrite(e: &BExpr, depth: usize, leaf: &Leaf) -> BExpr {
 
 /// The plan of an analyzed (not yet optimized) subquery
 fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
-    let e = |x: &BExpr| rewrite(x, depth, leaf);
+    rewrite_plans(p, depth, leaf, &|_, _| None)
+}
+
+pub(crate) fn rewrite_plans(p: &Plan, depth: usize, leaf: &Leaf, node: &Node) -> Plan {
+    if let Some(new) = node(p, depth) {
+        return new;
+    }
+    let e = |x: &BExpr| rewrite_all(x, depth, leaf, node);
     let es = |v: &[BExpr]| v.iter().map(e).collect::<Vec<BExpr>>();
-    let b = |p: &Plan| Box::new(rewrite_plan(p, depth, leaf));
+    let b = |p: &Plan| Box::new(rewrite_plans(p, depth, leaf, node));
     let keys = |k: &[SortKey]| k.iter().map(|k| SortKey { expr: e(&k.expr), ..k.clone() }).collect::<Vec<_>>();
     let method = |m: &Method| match m {
         Method::Merge(m) => Method::Merge(std::sync::Arc::new(Merge { keys: m.keys.iter().map(|k| MergeKey { left: e(&k.left), right: e(&k.right), desc: k.desc }).collect(), keep: m.keep })),
@@ -737,15 +752,16 @@ fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
     };
     let bound = |b: &Option<(BExpr, bool)>| b.as_ref().map(|(x, inclusive)| (e(x), *inclusive));
     match p {
-        Plan::Result | Plan::SeqScan { .. } | Plan::Values { .. } | Plan::WorkTableScan { .. } => p.clone(),
+        Plan::Result | Plan::SeqScan { .. } | Plan::Values { .. } | Plan::WorkTableScan { .. } | Plan::CteScan { .. } => p.clone(),
+        Plan::With { ctes, input } => Plan::With { ctes: ctes.iter().map(|c| WithQuery { query: Arc::new(Query { plan: rewrite_plans(&c.query.plan, depth + 1, leaf, node), columns: c.query.columns.clone() }), ..c.clone() }).collect(), input: b(input) },
         Plan::Append(a) => {
             let mut a = a.clone();
-            a.parts.iter_mut().for_each(|p| p.plan = rewrite_plan(&p.plan, depth, leaf));
+            a.parts.iter_mut().for_each(|p| p.plan = rewrite_plans(&p.plan, depth, leaf, node));
             a.steps.iter_mut().for_each(|s| s.quals = es(&s.quals));
             Plan::Append(a)
         }
         Plan::SubqueryScan { query, rel } => {
-            Plan::SubqueryScan { query: Box::new(Query { plan: rewrite_plan(&query.plan, depth + 1, leaf), columns: query.columns.clone() }), rel: rel.clone() }
+            Plan::SubqueryScan { query: Box::new(Query { plan: rewrite_plans(&query.plan, depth + 1, leaf, node), columns: query.columns.clone() }), rel: rel.clone() }
         }
         Plan::NestLoop { join, left, right, qual, left_width, right_width, method: m } => {
             Plan::NestLoop { join: *join, left: b(left), right: b(right), qual: qual.as_ref().map(e), left_width: *left_width, right_width: *right_width, method: method(m) }
@@ -827,6 +843,31 @@ fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
             only: *only,
         },
     }
+}
+
+/// A query `by` levels further down
+pub(crate) fn deeper(q: &Query, by: usize) -> Query {
+    if by == 0 {
+        return q.clone();
+    }
+    let leaf = |x: &BExpr, depth: usize| match x {
+        BExpr::OuterColumn { levels_up, index } if *levels_up > depth => Some(BExpr::OuterColumn { levels_up: levels_up + by, index: *index }),
+        _ => None,
+    };
+    let node = |p: &Plan, depth: usize| match p {
+        Plan::CteScan { id, up, correlated, rows, rel } if *up > depth => Some(Plan::CteScan { id: *id, up: up + by, correlated: *correlated, rows: *rows, rel: rel.clone() }),
+        _ => None,
+    };
+    Query { plan: rewrite_plans(&q.plan, 0, &leaf, &node), columns: q.columns.clone() }
+}
+
+/// The plan with something else for the scans of a WITH query: `f` gets
+/// each one's `up` and relation
+pub(crate) fn replace_scans(p: &Plan, of: usize, f: &dyn Fn(usize, &Arc<crate::plan::Rel>) -> Plan) -> Plan {
+    rewrite_plans(p, 0, &|_, _| None, &|p, _| match p {
+        Plan::CteScan { id, up, rel, .. } if *id == of => Some(f(*up, rel)),
+        _ => None,
+    })
 }
 
 /// The lateral references of the plan of a FROM item to the first `limit`

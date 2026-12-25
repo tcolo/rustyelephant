@@ -1093,7 +1093,8 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                     return pg_err!(code::DUPLICATE_TABLE, "relation \"{name}\" already exists");
                 }
                 let mut b = Binder::new(cat, info, param_types);
-                b.modifying_with = crate::ast::modifying(&query.with).is_some();
+                let modifying = crate::ast::modifying(&query.with).is_some();
+                b.modifying_with = modifying;
                 let q = b.bind_select(query)?;
                 b.check_rights()?;
                 if columns.len() > q.columns.len() {
@@ -1122,7 +1123,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                 }
                 let cat2 = db.catalog(txn, info)?;
                 let mut query = query.clone();
-                let with = query.with.take();
+                let with = if modifying { query.with.take() } else { None };
                 let ins = InsertStmt { table: name.clone(), with, table_loc: crate::ast::Loc::NONE, alias: None, on_conflict: None, columns: vec![], column_locs: vec![], indirection: vec![], source: InsertSource::Select(query), returning: Default::default(), overriding: None };
                 let r = Part { cat: &cat2, checked: true, ..part }.run_statement(txn, &Statement::Insert(ins), ri)?;
                 let n = r.tag.rsplit(' ').next().unwrap_or("0").to_string();
@@ -1821,6 +1822,8 @@ fn runs_backward(p: &crate::plan::Plan) -> bool {
         Plan::Append(a) => a.parts.iter().all(|p| runs_backward(&p.plan)),
         Plan::SubqueryScan { query, .. } => runs_backward(&query.plan),
         Plan::Sort { presorted, .. } => *presorted == 0,
+        Plan::With { input, .. } => runs_backward(input),
+        Plan::CteScan { .. } => true,
         Plan::SeqScan { .. } | Plan::IndexScan { .. } | Plan::FunctionScan { .. } | Plan::ValuesScan { .. } | Plan::Values { .. } => true,
         _ => false,
     }
@@ -9029,7 +9032,17 @@ impl Part<'_> {
     /// each runs once: when something reads what it returns, or at the end
     /// (ExecPostprocessPlan). The triggers fire after everything.
     fn run_statement(&self, txn: &Txn, stmt: &Statement, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
-        let Some(with) = stmt.with().filter(|w| w.modifying().is_some()) else {
+        // (so does a query with volatile functions)
+        let mut first = Vec::new();
+        if let Some(w) = stmt.with()
+            && (w.modifying().is_some() || !matches!(stmt, Statement::Select(_)))
+        {
+            let mut b = Binder::new(self.cat, self.info, self.param_types);
+            b.modifying_with = true;
+            b.push_with(w)?;
+            first = b.run_first(w)?;
+        }
+        let Some(with) = stmt.with().filter(|w| w.modifying().is_some() || first.iter().any(Option::is_some)) else {
             if !self.checked && !matches!(stmt, Statement::Select(_)) {
                 check_rights(self.cat, self.info, stmt, self.param_types)?;
             }
@@ -9048,7 +9061,7 @@ impl Part<'_> {
         }
         let mut b = binder();
         b.push_with(with)?;
-        let mut parts = Parts { with: with.clone(), refs: with.ctes.iter().map(crate::parse_cte::cte_references).collect(), done: vec![false; with.ctes.len()] };
+        let mut parts = Parts { with: with.clone(), refs: with.ctes.iter().map(crate::parse_cte::cte_references).collect(), done: vec![false; with.ctes.len()], first };
         for (c, r) in parts.with.ctes.iter_mut().zip(b.cte_results()) {
             c.result = r;
         }
@@ -9094,12 +9107,20 @@ impl Part<'_> {
         for d in parts.needed(&parts.refs[k], visible) {
             self.run_part(txn, d, parts, ri)?;
         }
-        let mut stmt = (**parts.with.ctes[k].dml.as_ref().expect("a data-modifying query")).clone();
+        let mut stmt = match &parts.with.ctes[k].dml {
+            Some(d) => (**d).clone(),
+            None => Statement::Select(parts.with.ctes[k].query.clone()),
+        };
         let mut outer = parts.with.clone();
         outer.ctes.truncate(visible);
         if let Some(w) = stmt.with_mut() {
             let own = w.take().unwrap_or(WithClause { recursive: false, ctes: vec![], outer: None });
             *w = Some(WithClause { outer: Some(Box::new(outer)), ..own });
+        }
+        if let Some(columns) = parts.first[k].clone() {
+            let r = Part { client: None, checked: true, ..*self }.run(txn, &stmt, ri)?;
+            parts.with.ctes[k].result = Some(crate::ast::CteResult { columns: Some(columns), rows: Some(Arc::new(r.rows)) });
+            return Ok(());
         }
         let r = self.run(txn, &stmt, ri)?;
         if let Some(c) = &mut parts.with.ctes[k].result {
@@ -9115,6 +9136,8 @@ struct Parts {
     /// the names each query reads
     refs: Vec<Vec<String>>,
     done: Vec<bool>,
+    /// the columns of the queries that change nothing, but run once, too
+    first: Vec<Option<Vec<OutputColumn>>>,
 }
 
 impl Parts {
@@ -9130,11 +9153,15 @@ impl Parts {
         let mut todo: Vec<(&[String], usize)> = vec![(names, visible)];
         while let Some((names, visible)) = todo.pop() {
             for (i, c) in self.with.ctes[..visible].iter().enumerate() {
-                if names.contains(&c.name) && found.insert(i) && c.dml.is_none() {
+                if names.contains(&c.name) && found.insert(i) && !self.once(i) {
                     todo.push((&self.refs[i], self.visible(i)));
                 }
             }
         }
-        found.into_iter().filter(|&i| self.with.ctes[i].dml.is_some()).collect()
+        found.into_iter().filter(|&i| self.once(i)).collect()
+    }
+
+    fn once(&self, k: usize) -> bool {
+        self.with.ctes[k].dml.is_some() || self.first[k].is_some()
     }
 }

@@ -86,6 +86,8 @@ fn plan(p: &mut Plan, need: &Need) {
             }
         }
         Plan::SubqueryScan { query, .. } => plan(&mut query.plan, &None),
+        // (its queries have been narrowed when they were planned)
+        Plan::With { input, .. } => plan(input, need),
         Plan::WindowAgg { input, .. } | Plan::LockRows { input, .. } => plan(input, &None),
         Plan::SetOp { left, right, .. } | Plan::Lateral { left, right, .. } => {
             plan(left, &None);
@@ -96,6 +98,6 @@ fn plan(p: &mut Plan, need: &Need) {
             plan(rec, &None);
         }
         Plan::LateralFunction { left, .. } => plan(left, &None),
-        Plan::Result | Plan::Values { .. } | Plan::ValuesScan { .. } | Plan::FunctionScan { .. } | Plan::WorkTableScan { .. } => {}
+        Plan::Result | Plan::Values { .. } | Plan::ValuesScan { .. } | Plan::FunctionScan { .. } | Plan::WorkTableScan { .. } | Plan::CteScan { .. } => {}
     }
 }

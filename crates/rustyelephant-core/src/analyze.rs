@@ -73,6 +73,9 @@ impl RangeEntry {
     }
 }
 
+/// ScopeCol::attnum of a column that * leaves out (p_dontexpand)
+const NOT_IN_STAR: Option<i16> = Some(i16::MIN);
+
 /// A WITH query in scope
 #[derive(Debug, Clone)]
 struct CteDef {
@@ -88,6 +91,15 @@ struct CteDef {
     running: bool,
     /// something refers to it
     used: bool,
+    search: Option<ast::SearchClause>,
+    cycle: Option<ast::CycleClause>,
+    /// the columns that these add, at the end
+    added: Vec<(String, DataType)>,
+    /// they are in the query already
+    rewritten: bool,
+    /// what those who refer to it get: a scan of the query with that
+    /// number, its columns, and the place of the scope of its clause
+    bound: Option<(usize, Vec<OutputColumn>, usize)>,
     /// while its recursive term is being analyzed: the work table and the
     /// non-recursive term's columns (usize::MAX: while the non-recursive
     /// term is analyzed, where a reference is an error)
@@ -866,12 +878,7 @@ impl<'a> Binder<'a> {
             self.pushed_lock = lock.map(|l| PushedLock { up: false, ..l });
             let mut inner = s.clone();
             inner.with = None;
-            let mut r = r.and_then(|()| self.bind_query(&inner, resolve));
-            if r.is_ok() && w.outer.is_none()
-                && let Err(e) = self.unused_ctes(base)
-            {
-                r = Err(e);
-            }
+            let r = r.and_then(|()| self.bind_with(w, base, &inner, resolve));
             self.ctes.truncate(base);
             return r;
         }
@@ -884,26 +891,93 @@ impl<'a> Binder<'a> {
         Ok(q)
     }
 
-    /// The WITH queries that nothing refers to are analyzed too, but not
-    /// run: their tables and functions need no privileges
-    fn unused_ctes(&mut self, base: usize) -> PgResult<()> {
-        for k in (base..self.ctes.len()).rev() {
-            if self.ctes[k].used || self.ctes[k].dml.is_some() {
+    /// The queries of a WITH clause, and the one that has it. Each is
+    /// analyzed once, whoever reads it; then SS_process_ctes(): one that is
+    /// read once becomes a part of the query that reads it, if that does not
+    /// show, and the others run once
+    fn bind_with(&mut self, w: &ast::WithClause, base: usize, inner: &SelectStmt, resolve: bool) -> PgResult<Query> {
+        if w.modifying().is_some() {
+            return self.bind_query(inner, resolve);
+        }
+        let base = base + w.outer.as_ref().map_or(0, |o| o.ctes.len());
+        static IDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let mut reads = crate::parse_cte::body_references(&ast::Statement::Select(Box::new(inner.clone())));
+        w.ctes.iter().for_each(|c| reads.extend(crate::parse_cte::cte_references(c)));
+        // (by one that is hidden by a later one of the same name in it, too)
+        let order = if w.recursive { crate::parse_cte::sorted(w)?.0 } else { (0..w.ctes.len()).collect() };
+        let owner = self.scopes.len();
+        // number, query, how often it is read
+        let mut bound: Vec<(usize, usize, Query, usize)> = Vec::new();
+        for &i in &order {
+            let k = base + i;
+            let c = &w.ctes[i];
+            let itself = w.recursive && crate::parse_cte::is_self_reference(&c.query, &c.name);
+            let refs = reads.iter().filter(|n| **n == c.name).count() - if itself { 1 } else { 0 };
+            let was = (self.needs.len(), self.called.clone(), self.called_by_operator.clone(), self.keyed.clone());
+            self.scopes.push(Scope::new());
+            let q = self.bind_cte(k);
+            self.scopes.pop();
+            let mut q = q?;
+            if refs == 0 {
+                // it does not run: its tables and functions need no
+                // privileges
+                self.needs.truncate(was.0);
+                (self.called, self.called_by_operator, self.keyed) = (was.1, was.2, was.3);
+            }
+            let d = &self.ctes[k];
+            if d.columns.len() > q.columns.len() {
+                let e = PgError::new(code::INVALID_COLUMN_REFERENCE, format!("WITH query \"{}\" has {} columns available but {} columns specified", d.name, q.columns.len(), d.columns.len()));
+                return Err(errpos(e, d.loc.get()));
+            }
+            // it is not inlined, as to its locks
+            let mut p = &mut q.plan;
+            while let Plan::Trim { input, .. } | Plan::Limit { input, .. } = p {
+                p = input;
+            }
+            if let Plan::LockRows { alone, .. } = p {
+                *alone = true;
+            }
+            let id = IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.ctes[k].bound = Some((id, q.columns.clone(), owner));
+            bound.push((i, id, q, refs));
+        }
+        let mut main = self.bind_query(inner, resolve)?;
+        let mut kept: Vec<crate::plan::WithQuery> = Vec::new();
+        for n in 0..bound.len() {
+            let (i, id, q, refs) = bound[n].clone();
+            let c = &w.ctes[i];
+            let t = crate::optimizer::traits(&q.plan);
+            let itself = matches!(q.plan, Plan::RecursiveUnion { .. });
+            if refs == 0 {
                 continue;
             }
-            self.ctes[k].used = true;
-            let was = (self.needs.len(), self.called.clone(), self.called_by_operator.clone(), self.keyed.clone(), self.explain.take(), self.lock_node);
-            let r = self.without_siblings(|b| b.bind_cte(k));
-            self.needs.truncate(was.0);
-            (self.called, self.called_by_operator, self.keyed, self.explain, self.lock_node) = (was.1, was.2, was.3, was.4, was.5);
-            let columns = r?.columns.len();
-            let c = &self.ctes[k];
-            if c.columns.len() > columns {
-                let e = PgError::new(code::INVALID_COLUMN_REFERENCE, format!("WITH query \"{}\" has {columns} columns available but {} columns specified", c.name, c.columns.len()));
-                return Err(errpos(e, c.loc.get()));
+            let inline = (c.materialized == Some(false) || c.materialized.is_none() && refs == 1) && !itself && !t.locks && (refs == 1 || !t.worktable) && !t.volatile;
+            let correlated = is_correlated(&q);
+            let new: Box<dyn Fn(usize, &std::sync::Arc<Rel>) -> Plan> = if inline {
+                let q = q.clone();
+                Box::new(move |up, rel| Plan::SubqueryScan { query: Box::new(crate::rewrite::deeper(&q, up)), rel: Rel { cte: false, ..(**rel).clone() }.into() })
+            } else {
+                Box::new(move |up, rel| Plan::CteScan { id, up, correlated, rows: None, rel: rel.clone() })
+            };
+            main.plan = crate::rewrite::replace_scans(&main.plan, id, &*new);
+            for b in &mut bound[n + 1..] {
+                b.2.plan = crate::rewrite::replace_scans(&b.2.plan, id, &*new);
+            }
+            if !inline {
+                kept.push(crate::plan::WithQuery {
+                    id,
+                    name: c.name.clone(),
+                    query: std::sync::Arc::new(q),
+                    correlated,
+                    keep: refs > 1 || t.volatile || c.materialized == Some(true),
+                    whole: refs > 1 && t.volatile && !t.recursive,
+                });
             }
         }
-        Ok(())
+        if !kept.is_empty() {
+            main.plan = Plan::With { ctes: kept, input: Box::new(main.plan) };
+        }
+        Ok(main)
     }
 
     /// Bind without resolving unknown output columns (UNION arms).
@@ -1014,6 +1088,11 @@ impl<'a> Binder<'a> {
             result: c.result.clone(),
             running: c.result.is_some(),
             used: false,
+            search: c.search.clone(),
+            cycle: c.cycle.clone(),
+            added: vec![],
+            rewritten: false,
+            bound: None,
             worktable: None,
         };
         if let Some(o) = &w.outer {
@@ -1071,6 +1150,29 @@ impl<'a> Binder<'a> {
         self.ctes.truncate(nctes);
         self.ctes.extend(saved);
         r
+    }
+
+    /// The queries of the WITH clause of a statement that changes data (which
+    /// has been pushed) that have to run once and before the rest: they have
+    /// volatile functions. The columns of these
+    /// (The others can run as often as something reads them. A recursion may
+    /// have no end, but for what the reader wants)
+    pub fn run_first(&mut self, w: &ast::WithClause) -> PgResult<Vec<Option<Vec<OutputColumn>>>> {
+        let base = self.ctes.len() - w.ctes.len();
+        let mut out = Vec::new();
+        for (i, c) in w.ctes.iter().enumerate() {
+            if c.dml.is_some() {
+                out.push(None);
+                continue;
+            }
+            self.scopes.push(Scope::new());
+            let q = self.bind_cte(base + i);
+            self.scopes.pop();
+            let q = q?;
+            let t = crate::optimizer::traits(&q.plan);
+            out.push((t.volatile && !t.recursive).then_some(q.columns));
+        }
+        Ok(out)
     }
 
     /// What the data-modifying queries among the first WITH queries return
@@ -1718,7 +1820,7 @@ impl<'a> Binder<'a> {
         let (Some(start), Some(end)) = (at.0.get(), at.1.get()) else { return };
         let mut names: Vec<(String, String)> = Vec::new();
         for ent in entries.iter().filter(|e| qual.is_none_or(|q| self.is_entry(e, names::explicit(q), names::bare(q)))) {
-            for c in ent.cols.iter().filter(|c| !c.hidden || qual.is_some()) {
+            for c in ent.cols.iter().filter(|c| (!c.hidden || qual.is_some()) && c.attnum != NOT_IN_STAR) {
                 let alias = if ent.alias.starts_with('*') { String::new() } else { ent.alias.clone() };
                 names.push((alias, c.name.clone()));
             }
@@ -1754,7 +1856,7 @@ impl<'a> Binder<'a> {
                         self.needs[k].mode |= crate::acl::SELECT;
                     }
                     for (ci, c) in ent.cols.iter().enumerate() {
-                        if c.hidden && qual.is_none() {
+                        if c.hidden && qual.is_none() || c.attnum == NOT_IN_STAR {
                             continue;
                         }
                         if let (Some(k), Some(n)) = (ent.perm, c.attnum) {
@@ -1899,6 +2001,7 @@ impl<'a> Binder<'a> {
                 let k = self.ctes.iter().rposition(|c| &c.name == name).unwrap();
                 self.ctes[k].used = true;
                 let cte = self.ctes[k].clone();
+                let up = cte.bound.as_ref().map_or(0, |b| self.scopes.len() - 1 - b.2);
                 let (plan, mut cols) = match &cte.worktable {
                     Some((usize::MAX, _)) => {
                         return Err(errpos(
@@ -1908,7 +2011,7 @@ impl<'a> Binder<'a> {
                     }
                     // the recursive reference: the work table
                     Some((id, cols)) => (Plan::WorkTableScan { id: *id, rel: Default::default() }, cols.clone()),
-                    None if cte.dml.is_some() => {
+                    None if cte.dml.is_some() || cte.result.is_some() => {
                         if cte.result.is_none() {
                             self.describe_cte(k, &[])?;
                         }
@@ -1922,6 +2025,7 @@ impl<'a> Binder<'a> {
                         let rows = result.rows.map(|r| (*r).clone()).unwrap_or_default();
                         (Plan::Values { rows, rel: Default::default() }, columns)
                     }
+                    None if let Some((id, cols, _)) = &cte.bound => (Plan::CteScan { id: *id, up, correlated: true, rows: None, rel: Default::default() }, cols.clone()),
                     None => {
                         let mut q = self.without_siblings(|b| b.bind_cte(k))?;
                         // it is not inlined
@@ -1944,12 +2048,14 @@ impl<'a> Binder<'a> {
                 for (c, n) in cols.iter_mut().zip(&cte.columns) {
                     c.name = n.clone();
                 }
-                let scols: Vec<ScopeCol> = cols.iter().map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: None }).collect();
+                // (in queries inside the one that has the WITH clause)
+                let starred = if up > 0 || cte.worktable.is_some() { cols.len() - cte.added.len() } else { cols.len() };
+                let scols: Vec<ScopeCol> = cols.iter().enumerate().map(|(i, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: if i < starred { None } else { NOT_IN_STAR } }).collect();
                 let width = scols.len();
                 let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols: scols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 let mut plan = plan;
-                if let Plan::WorkTableScan { rel, .. } | Plan::SubqueryScan { rel, .. } = &mut plan {
+                if let Plan::WorkTableScan { rel, .. } | Plan::SubqueryScan { rel, .. } | Plan::CteScan { rel, .. } = &mut plan {
                     *rel = ent.rel(name);
                 }
                 if let Plan::Values { rel, .. } = &mut plan {
@@ -3540,9 +3646,167 @@ impl<'a> Binder<'a> {
         let saved = if cte.recursive { Vec::new() } else { self.ctes.split_off(k) };
         let nhidden = self.hidden_ctes.len();
         self.hidden_ctes.extend(saved.iter().map(|c| c.name.clone()));
-        let r = if self_ref { self.bind_recursive_cte(k, &cte) } else { self.bind_select(&cte.query) };
+        let r = if cte.search.is_some() || cte.cycle.is_some() {
+            self.bind_search_cycle(k, &cte, self_ref)
+        } else if self_ref {
+            self.bind_recursive_cte(k, &cte)
+        } else {
+            self.bind_select(&cte.query)
+        };
         self.hidden_ctes.truncate(nhidden);
         self.ctes.extend(saved);
+        r
+    }
+
+    /// The part of analyzeCTE() about SEARCH and CYCLE, and
+    /// rewriteSearchAndCycle(): the columns that these add are made by
+    /// queries around the two terms
+    fn bind_search_cycle(&mut self, k: usize, cte: &CteDef, recursive: bool) -> PgResult<Query> {
+        fn at<T>(e: PgError, loc: Loc) -> PgResult<T> {
+            Err(errpos(e, loc.get()))
+        }
+        let syntax = |m: String| PgError::new(code::SYNTAX_ERROR, m);
+        let rows = DataType::Array(Box::new(DataType::Record));
+        let mut added: Vec<(String, DataType)> = Vec::new();
+        if let Some(s) = &cte.search {
+            added.push((s.seq.clone(), if s.breadth { DataType::Record } else { rows.clone() }));
+        }
+        let mut marks = None;
+        if let Some(c) = &cte.cycle {
+            let (v, d) = (self.bind_expr(&c.value)?.1, self.bind_expr(&c.default)?.1);
+            let mut ty = select_common_type_at(&[v.clone(), d.clone()], "CYCLE", &[c.value.location(), c.default.location()])?;
+            if ty == DataType::Unknown {
+                ty = DataType::Text;
+            }
+            if !has_order(&ty) {
+                return pg_err!(code::UNDEFINED_FUNCTION, "could not identify an equality operator for type {}", ty.name());
+            }
+            let cast = |e: &Expr, from: &DataType| -> PgResult<Expr> {
+                if *from == ty {
+                    return Ok(e.clone());
+                }
+                let loc = e.location().map_or(Loc::NONE, |l| Loc(l as i32));
+                Ok(Expr::Cast { expr: Box::new(e.clone()), type_name: crate::parser::parse_type_name(&ty.name())?, loc })
+            };
+            let (value, default) = (cast(&c.value, &v)?, cast(&c.default, &d)?);
+            self.bind_expr(&value)?;
+            self.bind_expr(&default)?;
+            marks = Some((value, default));
+            added.push((c.mark.clone(), ty.clone()));
+            added.push((c.path.clone(), rows));
+        }
+        // the query as it is written
+        if !recursive {
+            self.bind_select(&cte.query)?;
+            return at(syntax("WITH query is not recursive".into()), cte.loc);
+        }
+        self.ctes[k].added = added.clone();
+        let q = self.bind_recursive_cte(k, cte)?;
+        let names: Vec<String> = q.columns.iter().enumerate().map(|(i, c)| cte.columns.get(i).unwrap_or(&c.name).clone()).collect();
+        let Some((op, all, right)) = &cte.query.set_op else { return pg_err!(code::INTERNAL_ERROR, "a recursive query without UNION") };
+        let several = |s: &SelectStmt| s.set_op.is_some() && s.with.is_none() && s.order_by.is_empty() && s.limit.is_none() && s.offset.is_none();
+        if matches!(cte.query.from.as_slice(), [FromItem::Subquery { query, alias, .. }] if alias == "*SELECT*" && several(query)) {
+            return pg_err!(code::FEATURE_NOT_SUPPORTED, "with a SEARCH or CYCLE clause, the left side of the UNION must be a SELECT");
+        }
+        if several(right) {
+            return pg_err!(code::SYNTAX_ERROR, "with a SEARCH or CYCLE clause, the right side of the UNION must be a SELECT");
+        }
+        let check = |what: &str, columns: &[String], loc: Loc| -> PgResult<()> {
+            for (i, c) in columns.iter().enumerate() {
+                if !names.contains(c) {
+                    return at(syntax(format!("{what} column \"{c}\" not in WITH query column list")), loc);
+                }
+                if columns[..i].contains(c) {
+                    return at(PgError::new(code::DUPLICATE_COLUMN, format!("{what} column \"{c}\" specified more than once")), loc);
+                }
+            }
+            Ok(())
+        };
+        let free = |what: &str, name: &str, loc: Loc| if names.iter().any(|n| n == name) { at(syntax(format!("{what} column name \"{name}\" already used in WITH query column list")), loc) } else { Ok(()) };
+        if let Some(s) = &cte.search {
+            check("search", &s.columns, s.loc)?;
+            free("search sequence", &s.seq, s.loc)?;
+        }
+        if let Some(c) = &cte.cycle {
+            check("cycle", &c.columns, c.loc)?;
+            free("cycle mark", &c.mark, c.loc)?;
+            free("cycle path", &c.path, c.loc)?;
+            if c.mark == c.path {
+                return at(syntax("cycle mark column name and cycle path column name are the same".into()), c.loc);
+            }
+            if let Some(s) = &cte.search {
+                for (what, name) in [("mark", &c.mark), ("path", &c.path)] {
+                    if s.seq == *name {
+                        return at(syntax(format!("search sequence column name and cycle {what} column name are the same")), s.loc);
+                    }
+                }
+            }
+        }
+        // the recursive reference, whose new columns the right side passes on
+        fn reference(f: &FromItem, name: &str) -> Option<String> {
+            match f {
+                FromItem::Table { name: n, alias, .. } if n == name => Some(alias.clone().unwrap_or_else(|| n.clone())),
+                FromItem::Join { left, right, .. } => reference(left, name).or_else(|| reference(right, name)),
+                _ => None,
+            }
+        }
+        let shadowed = right.with.iter().flat_map(|w| &w.ctes).any(|c| c.name == cte.name);
+        let Some(called) = right.from.iter().find_map(|f| reference(f, &cte.name)).filter(|_| !shadowed) else {
+            return pg_err!(code::FEATURE_NOT_SUPPORTED, "with a SEARCH or CYCLE clause, the recursive reference to WITH query \"{}\" must be at the top level of its right-hand SELECT", cte.name);
+        };
+        let column = |of: &str, name: &str| Expr::ColumnRef(vec![of.to_string(), name.to_string()], Loc::NONE);
+        let func = |name: &str, args: Vec<Expr>| Expr::Func { name: format!("pg_catalog.{name}"), args, star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc: Loc::NONE };
+        let term = |query: SelectStmt, of: &str, again: bool| {
+            let row = |columns: &[String], first: Option<Expr>| Expr::Row { items: first.into_iter().chain(columns.iter().map(|c| column(of, c))).collect(), explicit: true, loc: Loc::NONE };
+            let path = |columns: &[String], path: &str| {
+                let new = Expr::Array(vec![row(columns, None)], Loc::NONE);
+                if again { func("array_cat", vec![column(of, path), new]) } else { new }
+            };
+            let mut exprs: Vec<(Expr, String)> = names.iter().map(|n| (column(of, n), n.clone())).collect();
+            if let Some(s) = &cte.search {
+                let e = if s.breadth {
+                    let depth = if again {
+                        func("int8inc", vec![Expr::Field { expr: Box::new(column(of, &s.seq)), name: crate::parse_expr::DEPTH.into(), loc: Loc::NONE }])
+                    } else {
+                        Expr::Cast { expr: Box::new(Expr::Literal(Literal::Integer("0".into()), Loc::NONE)), type_name: ast::TypeName { name: "int8".into(), typmod: None, scale: None, loc: Loc::NONE }, loc: Loc::NONE }
+                    };
+                    row(&s.columns, Some(depth))
+                } else {
+                    path(&s.columns, &s.seq)
+                };
+                exprs.push((e, s.seq.clone()));
+            }
+            let mut where_clause = None;
+            if let (Some(c), Some((value, default))) = (&cte.cycle, &marks) {
+                let mark = if again {
+                    where_clause = Some(Expr::BinaryOp { op: "<>".into(), left: Box::new(column(of, &c.mark)), right: Box::new(value.clone()), loc: Loc::NONE });
+                    let seen = Expr::AnyAll { op: "=".into(), left: Box::new(row(&c.columns, None)), right: Box::new(column(of, &c.path)), all: false, loc: Loc::NONE };
+                    Expr::Case { operand: None, whens: vec![(seen, value.clone())], else_expr: Some(Box::new(default.clone())), loc: Loc::NONE }
+                } else {
+                    default.clone()
+                };
+                exprs.push((mark, c.mark.clone()));
+                exprs.push((path(&c.columns, &c.path), c.path.clone()));
+            }
+            let all: Vec<String> = names.iter().cloned().chain(added.iter().filter(|_| again).map(|a| a.0.clone())).collect();
+            SelectStmt {
+                targets: exprs.into_iter().map(|(expr, n)| SelectItem::Expr { expr, alias: Some(n) }).collect(),
+                from: vec![FromItem::Subquery { query: Box::new(query), alias: of.into(), col_aliases: all, lateral: false }],
+                where_clause,
+                ..Default::default()
+            }
+        };
+        let mut left = cte.query.clone();
+        left.set_op = None;
+        let with = left.with.take();
+        let mut right = (**right).clone();
+        right.targets.extend(added.iter().map(|a| SelectItem::Expr { expr: column(&called, &a.0), alias: Some(a.0.clone()) }));
+        let mut new = term(left, "*TLOCRN*", false);
+        new.with = with;
+        new.set_op = Some((*op, *all, Box::new(term(right, "*TROCRN*", true))));
+        self.ctes[k].rewritten = true;
+        let r = self.bind_recursive_cte(k, &CteDef { query: new, ..cte.clone() });
+        self.ctes[k].rewritten = false;
         r
     }
 
@@ -3561,7 +3825,11 @@ impl<'a> Binder<'a> {
         let q1 = q1?;
         let id = self.next_worktable;
         self.next_worktable += 1;
-        self.ctes[k].worktable = Some((id, q1.columns.clone()));
+        let mut columns = q1.columns.clone();
+        if !self.ctes[k].rewritten {
+            columns.extend(self.ctes[k].added.iter().map(|(n, t)| OutputColumn { name: n.clone(), ty: t.clone(), table_oid: None, attnum: None }));
+        }
+        self.ctes[k].worktable = Some((id, columns));
         let r = self.bind_select(rec);
         self.ctes[k].worktable = None;
         let q2 = r?;
@@ -4784,7 +5052,15 @@ fn plan_refs(p: &Plan, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> bool
         Plan::ValuesScan { rows } => rows.iter().flatten().any(e),
         // a work table changes every round: never an InitPlan
         Plan::WorkTableScan { .. } => true,
-        Plan::RecursiveUnion { nonrec, rec, .. } => plan_refs(nonrec, depth, hit) || plan_refs(rec, depth, hit),
+        Plan::CteScan { correlated, .. } => *correlated,
+        Plan::With { ctes, input } => ctes.iter().any(|c| plan_refs(&c.query.plan, depth + 1, hit)) || plan_refs(input, depth, hit),
+        // (but its own is a part of it)
+        Plan::RecursiveUnion { id, nonrec, rec, .. } => {
+            plan_refs(nonrec, depth, hit) || {
+                let rec = crate::rewrite::rewrite_plans(rec, depth, &|_, _| None, &|p, _| matches!(p, Plan::WorkTableScan { id: i, .. } if i == id).then_some(Plan::Result));
+                plan_refs(&rec, depth, hit)
+            }
+        }
         Plan::FunctionScan { args, .. } => args.iter().any(e),
         Plan::LateralFunction { left, args, qual, .. } => plan_refs(left, depth, hit) || args.iter().chain(qual).any(e),
         Plan::SubqueryScan { query, .. } => plan_refs(&query.plan, depth + 1, hit),

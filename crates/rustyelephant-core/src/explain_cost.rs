@@ -661,7 +661,7 @@ impl<'a> Coster<'a> {
             }
             "WorkTable Scan" => {
                 per_row += conf.cpu_tuple;
-                clamp_row_est(10.0 * self.work.last().map_or(1.0, |c| c.rows))
+                clamp_row_est(10.0 * self.work.last().map_or_else(crate::optimizer::work_rows, |c| c.rows))
             }
             "CTE Scan" => {
                 per_row += conf.cpu_tuple;

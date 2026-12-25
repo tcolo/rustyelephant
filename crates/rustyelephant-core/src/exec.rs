@@ -172,6 +172,8 @@ pub struct ExecCtx<'a> {
     memory: std::cell::OnceCell<(f64, f64)>,
     /// the work tables of running recursive unions
     worktables: RefCell<HashMap<usize, Rc<RefCell<Store>>>>,
+    /// the queries of WITH clauses that run once
+    ctes: RefCell<HashMap<usize, Rc<Cte>>>,
     /// EXPLAIN ANALYZE counts what each node does
     pub instr: Option<&'a Instrumentation>,
     /// the table of the row that a statement changes (BExpr::TableOid)
@@ -180,7 +182,7 @@ pub struct ExecCtx<'a> {
 
 impl<'a> ExecCtx<'a> {
     pub fn new(catalog: &'a Catalog, rows: &'a dyn RowSource, params: &'a [Datum], session: &'a SessionInfo) -> Self {
-        ExecCtx { catalog, rows, params, session, cache: RefCell::new(HashMap::new()), hashed: RefCell::new(HashMap::new()), subvalues: Default::default(), worktables: RefCell::new(HashMap::new()), bound: Default::default(), memory: Default::default(), instr: None, tableoid: Default::default() }
+        ExecCtx { catalog, rows, params, session, cache: RefCell::new(HashMap::new()), hashed: RefCell::new(HashMap::new()), subvalues: Default::default(), worktables: RefCell::new(HashMap::new()), ctes: Default::default(), bound: Default::default(), memory: Default::default(), instr: None, tableoid: Default::default() }
     }
 
     pub(crate) fn memory(&self) -> (f64, f64) {
@@ -192,6 +194,15 @@ impl<'a> ExecCtx<'a> {
             (c.work_mem, c.hash_mem)
         })
     }
+}
+
+/// CteScanState of the leader: a WITH query, and what it has given so far
+struct Cte {
+    query: crate::plan::WithQuery,
+    /// the rows of the queries around the WITH clause, from the inside
+    outer: Vec<Row>,
+    rows: RefCell<Store>,
+    done: std::cell::Cell<bool>,
 }
 
 /// Stack of enclosing rows for correlated subqueries.
@@ -605,6 +616,68 @@ fn recursive_union(id: usize, all: bool, nonrec: &Plan, rec: &Plan, ctx: &ExecCt
     }
 }
 
+/// Run a WITH query, in the place where its clause is
+fn run_cte(c: &Cte, ctx: &ExecCtx, sink: &mut Sink) -> PgResult<bool> {
+    fn within(rows: &[Row], parent: Option<&Outer>, f: &mut dyn FnMut(Option<&Outer>) -> PgResult<bool>) -> PgResult<bool> {
+        match rows.split_last() {
+            None => f(parent),
+            Some((row, rest)) => within(rest, Some(&Outer { row, parent, lateral: false }), f),
+        }
+    }
+    let none: Row = vec![];
+    within(&c.outer, None, &mut |parent| run(&c.query.query.plan, ctx, Some(&Outer { row: &none, parent, lateral: false }), sink))
+}
+
+/// CteScanNext(). The rows are the same for all who read them: what one has
+/// got is kept for the others, and only the rest is made
+fn scan_cte(c: &Cte, ctx: &ExecCtx, sink: &mut Sink) -> PgResult<bool> {
+    if !c.query.keep {
+        return run_cte(c, ctx, sink);
+    }
+    let mut next = 0;
+    if c.query.whole && !c.done.get() {
+        run_cte(c, ctx, &mut |r| {
+            crate::interrupt::check_for_interrupts()?;
+            c.rows.borrow_mut().push(r)?;
+            Ok(true)
+        })?;
+        c.done.set(true);
+    }
+    loop {
+        while next < c.rows.borrow().len() {
+            let row = c.rows.borrow_mut().get(next)?.clone();
+            next += 1;
+            if !sink(row)? {
+                return Ok(false);
+            }
+        }
+        if c.done.get() {
+            return Ok(true);
+        }
+        let mut at = 0;
+        let more = run_cte(c, ctx, &mut |r| {
+            at += 1;
+            if at <= next {
+                return Ok(true);
+            }
+            next = at;
+            // (someone else may have got to it meanwhile)
+            let there = at <= c.rows.borrow().len();
+            let row = if there {
+                c.rows.borrow_mut().get(at - 1)?.clone()
+            } else {
+                c.rows.borrow_mut().push(r.clone())?;
+                r
+            };
+            sink(row)
+        })?;
+        if !more {
+            return Ok(false);
+        }
+        c.done.set(true);
+    }
+}
+
 /// A LIMIT or OFFSET value (recompute_limits); None for NULL
 fn limit_value(e: &Option<BExpr>, state: &'static str, what: &str, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Option<usize>> {
     let Some(e) = e else { return Ok(None) };
@@ -667,6 +740,38 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                 }
             }
             Ok(true)
+        }
+        Plan::With { ctes, input } => {
+            let mut saved = Vec::new();
+            for c in ctes {
+                if !c.correlated && ctx.ctes.borrow().contains_key(&c.id) {
+                    continue;
+                }
+                let (mut rows, mut o) = (Vec::new(), if c.correlated { levels(outer).0 } else { None });
+                while let Some(x) = o {
+                    rows.push(x.row.clone());
+                    o = levels(x.parent).0;
+                }
+                let new = Cte { query: c.clone(), outer: rows, rows: RefCell::new(Store::new(ctx.memory().0)), done: Default::default() };
+                let old = ctx.ctes.borrow_mut().insert(c.id, Rc::new(new));
+                if c.correlated {
+                    saved.push((c.id, old));
+                }
+            }
+            let r = run(input, ctx, outer, sink);
+            // (it may be running further up, for another row)
+            let mut all = ctx.ctes.borrow_mut();
+            for (id, old) in saved {
+                match old {
+                    Some(c) => all.insert(id, c),
+                    None => all.remove(&id),
+                };
+            }
+            r
+        }
+        Plan::CteScan { id, rel, .. } => {
+            let Some(c) = ctx.ctes.borrow().get(id).cloned() else { return pg_err!(code::INTERNAL_ERROR, "WITH query \"{}\" is not there", rel.name) };
+            scan_cte(&c, ctx, sink)
         }
         Plan::RecursiveUnion { id, all, nonrec, rec } => {
             // the same WITH query may be running further up, waiting for

@@ -346,6 +346,8 @@ fn any(p: &Plan) -> bool {
         Plan::Append(a) => a.rel.virt.is_some(),
         Plan::NestLoop { left, right, .. } | Plan::Lateral { left, right, .. } | Plan::SetOp { left, right, .. } => any(left) || any(right),
         Plan::RecursiveUnion { nonrec, rec, .. } => any(nonrec) || any(rec),
+        // (its queries have been expanded on their own)
+        Plan::With { input, .. } => any(input),
         Plan::Filter { input, .. }
         | Plan::OneTimeFilter { input, .. }
         | Plan::Agg { input, .. }
@@ -510,6 +512,7 @@ fn walk(p: Plan) -> (Plan, Map) {
         Plan::DistinctOn { input, keys, sorted } => (Plan::DistinctOn { input: Box::new(plain(*input)), keys, sorted }, None),
         Plan::Trim { input, width } => (Plan::Trim { input: Box::new(plain(*input)), width }, None),
         Plan::SetOp { op, all, left, right } => (Plan::SetOp { op, all, left: Box::new(plain(*left)), right: Box::new(plain(*right)) }, None),
+        Plan::With { ctes, input } => (Plan::With { ctes, input: Box::new(plain(*input)) }, None),
         Plan::RecursiveUnion { id, all, nonrec, rec } => (Plan::RecursiveUnion { id, all, nonrec: Box::new(plain(*nonrec)), rec: Box::new(plain(*rec)) }, None),
         p => (p, None),
     }

@@ -493,6 +493,8 @@ struct Explainer<'a> {
     /// SubPlans of the node being shown, and InitPlans of the query
     subs: Vec<(&'static str, String, Ex)>,
     inits: Vec<(usize, (&'static str, String, Ex))>,
+    /// the WITH queries that run once: choose_plan_name()
+    ctes: HashMap<usize, String>,
     windows: usize,
     /// enable_incremental_sort
     incsort: bool,
@@ -567,6 +569,7 @@ pub(crate) fn is_simple(p: &Plan) -> bool {
             | Plan::Lateral { .. }
             | Plan::IndexNestLoop { .. }
             | Plan::WorkTableScan { .. }
+            | Plan::CteScan { .. }
             | Plan::SubqueryScan { .. } => true,
             _ => false,
         }
@@ -639,6 +642,7 @@ impl<'a> Explainer<'a> {
             incsort: true,
             subs: vec![],
             inits: vec![],
+            ctes: Default::default(),
             windows: 0,
         }
     }
@@ -1012,7 +1016,11 @@ impl Explainer<'_> {
             this.named.insert(Arc::as_ptr(rel) as usize, n);
         };
         match p {
-            Plan::SeqScan { rel, .. } | Plan::IndexScan { rel, .. } | Plan::Values { rel, .. } | Plan::FunctionScan { rel, .. } | Plan::WorkTableScan { rel, .. } => name(self, rel),
+            Plan::SeqScan { rel, .. } | Plan::IndexScan { rel, .. } | Plan::Values { rel, .. } | Plan::FunctionScan { rel, .. } | Plan::WorkTableScan { rel, .. } | Plan::CteScan { rel, .. } => name(self, rel),
+            Plan::With { ctes, input } => {
+                kept.extend(ctes.iter().map(|c| &c.query.plan));
+                self.name_level(input, kept);
+            }
             Plan::Append(a) => {
                 match &self.family {
                     Some((r, alias)) if *r == Arc::as_ptr(&a.rel) as usize => {
@@ -1100,6 +1108,10 @@ impl Explainer<'_> {
             Plan::SetOp { left, right, .. } => below.extend([&**left, &**right]),
             Plan::Append(a) => below.extend(a.parts.iter().map(|p| &p.plan)),
             Plan::RecursiveUnion { nonrec, rec, .. } => below.extend([&**nonrec, &**rec]),
+            Plan::With { ctes, input } => {
+                below.extend(ctes.iter().map(|c| &c.query.plan));
+                below.push(input);
+            }
             _ => {}
         }
         for e in exprs {
@@ -1599,6 +1611,30 @@ impl Explainer<'_> {
                 shown(ex, out)
             }
             Plan::WorkTableScan { rel, .. } => self.scan(p, "WorkTable Scan", "CTE Name", rel),
+            Plan::CteScan { id, rows, rel, .. } => {
+                let mut s = self.scan(p, "CTE Scan", "CTE Name", rel);
+                s.ex.cte = self.ctes.get(id).map(|n| format!("CTE {n}"));
+                s.ex.count = *rows;
+                s
+            }
+            Plan::With { ctes, input } => {
+                for c in ctes {
+                    let mut name = c.name.clone();
+                    let mut k = 0;
+                    while self.ctes.values().any(|n| *n == name) {
+                        k += 1;
+                        name = format!("{}_{k}", c.name);
+                    }
+                    self.ctes.insert(c.id, name.clone());
+                    let mut inner: Env = vec![Rc::new(vec![])];
+                    inner.extend(env.iter().cloned());
+                    let q = self.query(&c.query, &inner);
+                    let mut ex = q.ex;
+                    ex.output = q.out;
+                    self.inits.push((0, ("InitPlan", format!("CTE {name}"), ex)));
+                }
+                self.plan(input, env)
+            }
             Plan::RecursiveUnion { nonrec, rec, .. } => {
                 let (a, out) = self.child(nonrec, env);
                 let (b, _) = self.child(rec, env);

@@ -4230,7 +4230,7 @@ impl<'a> Parser<'a> {
             let list: Vec<String> = columns.iter().map(|c| crate::pgcat::quote_identifier(c)).collect();
             let (list, of) = (list.join(", "), crate::pgcat::quote_identifier(&bare));
             query_sql = format!("WITH RECURSIVE {of}({list}) AS ({query_sql}\n) SELECT {list} FROM {of}");
-            let cte = Cte { name: bare.clone(), columns: columns.clone(), materialized: None, query: Box::new(query), dml: None, result: None, loc: Loc::NONE };
+            let cte = Cte { name: bare.clone(), columns: columns.clone(), materialized: None, query: Box::new(query), dml: None, result: None, search: None, cycle: None, loc: Loc::NONE };
             query = empty_select();
             query.with = Some(WithClause { recursive: true, ctes: vec![cte], outer: None });
             query.targets = columns.iter().map(|c| SelectItem::Expr { expr: Expr::ColumnRef(vec![c.clone()], Loc::NONE), alias: None }).collect();
@@ -5141,18 +5141,74 @@ impl<'a> Parser<'a> {
                 s => dml = Some(Box::new(s)),
             }
             self.expect(&Token::RParen)?;
-            if self.is_kw("search") || self.is_kw("cycle") {
-                return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "SEARCH and CYCLE clauses are not implemented yet"));
-            }
+            let search = self.search_clause()?;
+            let cycle = self.cycle_clause()?;
             if !recursive {
                 self.with_names.push(name.clone());
             }
-            ctes.push(Cte { name, columns, materialized, query: Box::new(query), dml, result: None, loc });
+            ctes.push(Cte { name, columns, materialized, query: Box::new(query), dml, result: None, search, cycle, loc });
             if !self.eat(&Token::Comma) {
                 break;
             }
         }
         Ok(WithClause { recursive, ctes, outer: None })
+    }
+
+    /// columnList
+    fn column_list(&mut self) -> PgResult<Vec<String>> {
+        let mut v = vec![self.ident()?];
+        while self.eat(&Token::Comma) {
+            v.push(self.ident()?);
+        }
+        Ok(v)
+    }
+
+    fn search_clause(&mut self) -> PgResult<Option<SearchClause>> {
+        let loc = self.loc();
+        if !self.eat_kw("search") {
+            return Ok(None);
+        }
+        let breadth = self.eat_kw("breadth");
+        if !breadth {
+            self.expect_kw("depth")?;
+        }
+        self.expect_kw("first")?;
+        self.expect_kw("by")?;
+        let columns = self.column_list()?;
+        self.expect_kw("set")?;
+        Ok(Some(SearchClause { breadth, columns, seq: self.ident()?, loc }))
+    }
+
+    fn cycle_clause(&mut self) -> PgResult<Option<CycleClause>> {
+        let loc = self.loc();
+        if !self.eat_kw("cycle") {
+            return Ok(None);
+        }
+        let columns = self.column_list()?;
+        self.expect_kw("set")?;
+        let mark = self.ident()?;
+        let (mut value, mut default) = (Expr::Literal(Literal::Bool(true), Loc::NONE), Expr::Literal(Literal::Bool(false), Loc::NONE));
+        if self.eat_kw("to") {
+            value = self.aexpr_const()?;
+            self.expect_kw("default")?;
+            default = self.aexpr_const()?;
+        }
+        self.expect_kw("using")?;
+        Ok(Some(CycleClause { columns, mark, value, default, path: self.ident()?, loc }))
+    }
+
+    /// AexprConst: a literal, also with a type before it. Or behind it, as
+    /// pg_get_viewdef() has it: PostgreSQL does not take that back, so its
+    /// own dumps of such a view fail there
+    fn aexpr_const(&mut self) -> PgResult<Expr> {
+        let start = self.i;
+        let e = self.unary()?;
+        let literal = |e: &Expr| matches!(e, Expr::Literal(..));
+        if literal(&e) && !matches!(self.toks[start].tok, Token::Op(_)) || matches!(&e, Expr::Cast { expr, .. } if literal(expr) && !matches!(&self.toks[start].tok, Token::Word(w) if w == "cast")) {
+            return Ok(e);
+        }
+        self.i = start;
+        Err(self.syntax_error())
     }
 
     fn select_body(&mut self) -> PgResult<SelectStmt> {

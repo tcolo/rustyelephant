@@ -433,7 +433,7 @@ fn from_where(p: &Plan) -> Option<(&Plan, Vec<&BExpr>)> {
     };
     let item = matches!(
         from,
-        Plan::SeqScan { .. } | Plan::Append(_) | Plan::NestLoop { .. } | Plan::SubqueryScan { .. } | Plan::FunctionScan { .. } | Plan::Values { .. } | Plan::WorkTableScan { .. } | Plan::Project { .. } | Plan::Filter { .. }
+        Plan::SeqScan { .. } | Plan::Append(_) | Plan::NestLoop { .. } | Plan::SubqueryScan { .. } | Plan::FunctionScan { .. } | Plan::Values { .. } | Plan::WorkTableScan { .. } | Plan::CteScan { .. } | Plan::Project { .. } | Plan::Filter { .. }
     );
     // (the columns of USING are a select list over a join)
     let ok = item && raw(from) && !crate::analyze::plan_refs_outer(from, 0) && (!matches!(from, Plan::Project { .. } | Plan::Filter { .. }) || joins(from));
@@ -452,7 +452,7 @@ fn pullable(q: &BExpr) -> bool {
 /// Is it a join or a table, under conditions and select lists?
 fn joins(p: &Plan) -> bool {
     match p {
-        Plan::Filter { input, qual } => joins(input) || (matches!(**input, Plan::Append(_) | Plan::SubqueryScan { .. } | Plan::FunctionScan { .. } | Plan::Values { .. } | Plan::WorkTableScan { .. }) && conjuncts(qual).into_iter().any(pullable)),
+        Plan::Filter { input, qual } => joins(input) || (matches!(**input, Plan::Append(_) | Plan::SubqueryScan { .. } | Plan::FunctionScan { .. } | Plan::Values { .. } | Plan::WorkTableScan { .. } | Plan::CteScan { .. }) && conjuncts(qual).into_iter().any(pullable)),
         Plan::Project { input, .. } => joins(input),
         Plan::SubqueryScan { query, rel } => !rel.barrier && joins(&query.plan),
         Plan::NestLoop { method: Method::Auto, .. } | Plan::SeqScan { .. } => true,
@@ -3073,6 +3073,7 @@ fn with_query(p: &Plan) -> bool {
     match p {
         Plan::Filter { input, .. } => with_query(input),
         Plan::SeqScan { rel, .. } | Plan::Values { rel, .. } | Plan::SubqueryScan { rel, .. } => rel.cte,
+        Plan::CteScan { .. } => true,
         _ => false,
     }
 }
@@ -3188,7 +3189,7 @@ fn outer_params(n: &Node, est: &Estimator, leaf: usize) -> Node {
 /// The types of a FROM item's columns
 fn column_types(p: &Plan, width: usize) -> Option<Vec<DataType>> {
     let v: Vec<DataType> = match p {
-        Plan::SeqScan { rel, .. } | Plan::Values { rel, .. } | Plan::FunctionScan { rel, .. } | Plan::WorkTableScan { rel, .. } => rel.cols.iter().map(|c| c.1.clone()).collect(),
+        Plan::SeqScan { rel, .. } | Plan::Values { rel, .. } | Plan::FunctionScan { rel, .. } | Plan::WorkTableScan { rel, .. } | Plan::CteScan { rel, .. } => rel.cols.iter().map(|c| c.1.clone()).collect(),
         Plan::SubqueryScan { query, .. } => query.columns.iter().map(|c| c.ty.clone()).collect(),
         Plan::Append(a) => a.rel.cols.iter().map(|c| c.1.clone()).chain([DataType::Oid]).collect(),
         Plan::Filter { input, .. } | Plan::OneTimeFilter { input, .. } => return column_types(input, width),

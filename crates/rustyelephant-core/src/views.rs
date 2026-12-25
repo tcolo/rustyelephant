@@ -438,7 +438,10 @@ pub fn create_view(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionIn
             return pg_err!(code::DUPLICATE_COLUMN, "column \"{n}\" specified more than once");
         }
     }
-    if let Some((_, (n, t))) = columns.iter().enumerate().find(|(i, c)| c.1 == DataType::Void || rows.contains(i)) {
+    // (SEARCH BREADTH FIRST makes rows without a type)
+    let search = |n: &str| c.query.with.iter().flat_map(|w| &w.ctes).filter_map(|x| x.search.as_ref()).any(|s| s.breadth && s.seq == n);
+    let pseudo = |t: &DataType| *t == DataType::Void || matches!(t, DataType::Array(x) if **x == DataType::Record);
+    if let Some((_, (n, t))) = columns.iter().enumerate().find(|(i, c)| pseudo(&c.1) || rows.contains(i) || c.1 == DataType::Record && search(&c.0)) {
         return pg_err!(code::INVALID_TABLE_DEFINITION, "column \"{n}\" has pseudo-type {}", t.name());
     }
     let existing = cat.views.get(&c.name);
