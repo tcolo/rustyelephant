@@ -32,15 +32,17 @@ pub fn query(q: &mut Query) {
     plan(&mut q.plan, &None);
 }
 
+fn scan(rel: &mut Arc<Rel>, need: &Need) {
+    let n = rel.cols.len();
+    let keep: Option<Arc<[bool]>> = need.as_ref().filter(|c| (0..n).any(|i| !c.contains(&i))).map(|c| (0..n).map(|i| c.contains(&i)).collect());
+    if rel.keep != keep {
+        Arc::make_mut(rel).keep = keep;
+    }
+}
+
 fn plan(p: &mut Plan, need: &Need) {
     match p {
-        Plan::SeqScan { rel, .. } => {
-            let n = rel.cols.len();
-            let keep: Option<Arc<[bool]>> = need.as_ref().filter(|c| (0..n).any(|i| !c.contains(&i))).map(|c| (0..n).map(|i| c.contains(&i)).collect());
-            if rel.keep != keep {
-                Arc::make_mut(rel).keep = keep;
-            }
-        }
+        Plan::SeqScan { rel, .. } | Plan::IndexScan { rel, .. } => scan(rel, need),
         Plan::Project { input, exprs } => plan(input, &read(&*exprs)),
         Plan::Filter { input, qual } => plan(input, &and(need, [&*qual])),
         Plan::OneTimeFilter { input, .. } | Plan::Limit { input, .. } => plan(input, need),
@@ -67,8 +69,9 @@ fn plan(p: &mut Plan, need: &Need) {
             plan(left, &l);
             plan(right, &r);
         }
-        Plan::IndexNestLoop { left, keys, lower, upper, own, memo, qual, left_width, .. } => {
-            let l = sides(&and(need, own.iter().chain(&*qual)), *left_width).0;
+        Plan::IndexNestLoop { left, keys, lower, upper, own, memo, qual, left_width, rel, .. } => {
+            let (l, r) = sides(&and(need, own.iter().chain(&*qual)), *left_width);
+            scan(rel, &r);
             let l = and(&l, keys.iter().flatten().chain(lower.iter().chain(&*upper).map(|b| &b.0)).chain(memo.iter().flat_map(|m| &m.keys)));
             plan(left, &l);
         }
@@ -93,6 +96,6 @@ fn plan(p: &mut Plan, need: &Need) {
             plan(rec, &None);
         }
         Plan::LateralFunction { left, .. } => plan(left, &None),
-        Plan::Result | Plan::Values { .. } | Plan::ValuesScan { .. } | Plan::FunctionScan { .. } | Plan::WorkTableScan { .. } | Plan::IndexScan { .. } => {}
+        Plan::Result | Plan::Values { .. } | Plan::ValuesScan { .. } | Plan::FunctionScan { .. } | Plan::WorkTableScan { .. } => {}
     }
 }

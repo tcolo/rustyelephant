@@ -42,6 +42,10 @@ use wal::{OpLog, WalOp, WalRecord, WalWriter};
 /// Tree holding the system catalog (table definitions).
 pub const CATALOG_TREE: TreeId = 1;
 /// First OID handed out to user objects (FirstNormalObjectId).
+/// None: a row stays as it is; else the rules for its large values, if they
+/// are not the usual ones
+type Large = Option<Option<toast::Rules>>;
+
 /// Large values of a batch of rows: no more rows after so many bytes
 const MOST_AT_ONCE: usize = 8 << 20;
 pub const FIRST_NORMAL_OID: u32 = 16384;
@@ -1422,7 +1426,7 @@ impl Storage {
 
     /// Some rows of a range, at its start or (`back`) at its end, in that
     /// order; and the key to go on from if there may be more
-    pub fn scan_some(&self, txn: &Txn, tree: TreeId, range: &KeyRange, back: bool, n: usize) -> PgResult<(Vec<(Key, Row)>, Option<Key>)> {
+    pub fn scan_some(&self, txn: &Txn, tree: TreeId, range: &KeyRange, back: bool, n: usize, keep: Option<&[bool]>) -> PgResult<(Vec<(Key, Row)>, Option<Key>)> {
         let mut g = self.lock();
         if !g.bt.has_tree(tree) {
             return Err(PgError::new("XX000", format!("storage tree {tree} does not exist")));
@@ -1431,9 +1435,9 @@ impl Storage {
         let (mut seen, mut out, mut last, mut weight) = (0, Vec::new(), None, 0);
         let mut each = |t: &btree::LeafTuple| {
             seen += 1;
-            if let Some(r) = v.read_version(t, txn.own(), txn.snapshot.get()) {
-                weight += toast::weight(&r, None);
-                out.push((t.key.clone(), r));
+            if let Some(r) = v.version(t, txn.own(), txn.snapshot.get()) {
+                weight += toast::weight(r, keep);
+                out.push((t.key.clone(), toast::without(r, keep)));
             }
             let more = seen < n && weight < MOST_AT_ONCE;
             if !more {
@@ -1460,21 +1464,31 @@ impl Storage {
 
     /// Rows in a key range visible to the transaction, in key order.
     pub fn scan_range(&self, txn: &Txn, tree: TreeId, range: &codec::KeyRange) -> PgResult<Vec<(Key, Row)>> {
+        self.scan_range_some(txn, tree, range, None)
+    }
+
+    /// The same; large values of other columns than `keep` can be NULL
+    pub fn scan_range_some(&self, txn: &Txn, tree: TreeId, range: &codec::KeyRange, keep: Option<&[bool]>) -> PgResult<Vec<(Key, Row)>> {
         let mut g = self.lock();
         if !g.bt.has_tree(tree) {
             return Err(PgError::new("XX000", format!("storage tree {tree} does not exist")));
         }
         let (bt, v) = g.split();
         let mut out = Vec::new();
-        bt.for_each_range(tree, range, &mut |t| out.extend(v.read_version(t, txn.own(), txn.snapshot.get()).map(|r| (t.key.clone(), r))))?;
+        bt.for_each_range(tree, range, &mut |t| out.extend(v.version(t, txn.own(), txn.snapshot.get()).map(|r| (t.key.clone(), toast::without(r, keep)))))?;
         g.whole_rows(tree, out.iter_mut().map(|(k, r)| (&*k, r)))?;
         Ok(out)
     }
 
     pub fn get(&self, txn: &Txn, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<Option<Row>> {
+        self.get_some(txn, tree, key, None)
+    }
+
+    /// The same; large values of other columns than `keep` can be NULL
+    pub fn get_some(&self, txn: &Txn, tree: TreeId, key: &[crate::types::Datum], keep: Option<&[bool]>) -> PgResult<Option<Row>> {
         let mut g = self.lock();
         let t = g.bt.get(tree, key)?;
-        let mut r = t.and_then(|t| g.read_version(&t, txn.own(), txn.snapshot.get()));
+        let mut r = t.and_then(|t| g.versions().version(&t, txn.own(), txn.snapshot.get()).map(|r| toast::without(r, keep)));
         if let Some(r) = &mut r {
             g.whole(tree, key, r, None)?;
         }
@@ -1742,34 +1756,44 @@ impl Storage {
     /// statement mark, calls [`Storage::wait`] and retries.
     pub fn write(&self, txn: &Txn, tree: TreeId, key: Key, mode: WriteMode, row: Option<Row>) -> PgResult<Write> {
         crate::interrupt::check_for_interrupts()?;
-        let mut row = row;
+        self.write_as(txn, tree, key, mode, row, Some(None))
+    }
+
+    /// The same for a new version of a table's row, whose large values are
+    /// stored by the rules of the table
+    pub fn write_row(&self, txn: &Txn, tree: TreeId, key: Key, mode: WriteMode, row: Row, rules: Option<toast::Rules>) -> PgResult<Write> {
+        crate::interrupt::check_for_interrupts()?;
+        self.write_as(txn, tree, key, mode, Some(row), Some(rules))
+    }
+
+    fn write_as(&self, txn: &Txn, tree: TreeId, key: Key, mode: WriteMode, mut row: Option<Row>, large: Large) -> PgResult<Write> {
         if tree == CATALOG_TREE
             && let Some(crate::types::Datum::Text(def)) = row.as_mut().and_then(|r| r.get_mut(2))
             && let Some(settled) = crate::literals::settle(def)?
         {
             *def = settled;
         }
-        self.write_in(&mut self.lock(), txn, tree, key, mode, row, true)
+        self.write_in(&mut self.lock(), txn, tree, key, mode, row, large)
     }
 
     /// Insert an entry of an index: its values stay as they are
     pub fn write_entry(&self, txn: &Txn, tree: TreeId, key: Key, included: Row) -> PgResult<Write> {
         crate::interrupt::check_for_interrupts()?;
-        self.write_in(&mut self.lock(), txn, tree, key, WriteMode::Insert, Some(included), false)
+        self.write_in(&mut self.lock(), txn, tree, key, WriteMode::Insert, Some(included), None)
     }
 
-    /// Insert a row, or (`entry`) an entry of an index, unless there are others in `range`: then the first of
+    /// Insert a row, or an entry of an index (which has no large values), unless there are others in `range`: then the first of
     /// them, and who holds it. Nobody can write in between
-    pub fn insert_unless(&self, txn: &Txn, tree: TreeId, key: Key, row: Row, range: &KeyRange, entry: bool) -> PgResult<Result<Write, (Key, Option<Oxid>)>> {
+    pub fn insert_unless(&self, txn: &Txn, tree: TreeId, key: Key, row: Row, range: &KeyRange, large: Large) -> PgResult<Result<Write, (Key, Option<Oxid>)>> {
         crate::interrupt::check_for_interrupts()?;
         let mut g = self.lock();
         if let Some((k, _, holder)) = Self::latest_in(&mut g, txn, tree, Some(range))?.into_iter().min_by_key(|x| x.2.is_some()) {
             return Ok(Err((k, holder)));
         }
-        self.write_in(&mut g, txn, tree, key, WriteMode::Insert, Some(row), !entry).map(Ok)
+        self.write_in(&mut g, txn, tree, key, WriteMode::Insert, Some(row), large).map(Ok)
     }
 
-    fn write_in(&self, g: &mut Inner, txn: &Txn, tree: TreeId, key: Key, mode: WriteMode, mut row: Option<Row>, large: bool) -> PgResult<Write> {
+    fn write_in(&self, g: &mut Inner, txn: &Txn, tree: TreeId, key: Key, mode: WriteMode, mut row: Option<Row>, large: Large) -> PgResult<Write> {
         let mut logged = false;
         let moved = mode == WriteMode::Move;
         let mode = if moved { WriteMode::Delete } else { mode };
@@ -1838,10 +1862,10 @@ impl Storage {
                         self.cv.notify_all();
                     }
                 }
-                if large {
+                if let Some(rules) = &large {
                     match (&mut row, mode) {
-                        (Some(r), WriteMode::Insert) => self.toast(g, txn, tree, &key, r, None)?,
-                        (Some(r), WriteMode::Update) => self.toast(g, txn, tree, &key, r, Some(&t.row))?,
+                        (Some(r), WriteMode::Insert) => self.toast(g, txn, tree, &key, r, None, rules)?,
+                        (Some(r), WriteMode::Update) => self.toast(g, txn, tree, &key, r, Some(&t.row), rules)?,
                         _ => {
                             for (c, d) in t.row.iter().enumerate() {
                                 self.delete_chunks(g, txn, tree, &key, c, d)?;
@@ -1871,8 +1895,8 @@ impl Storage {
                     return Ok(Write::NotFound);
                 }
                 let mut row = row.take().expect("row for insert");
-                if large {
-                    self.toast(g, txn, tree, &key, &mut row, None)?;
+                if let Some(rules) = &large {
+                    self.toast(g, txn, tree, &key, &mut row, None, rules)?;
                 }
                 txn.done.borrow_mut().ops.put(tree, &key, &row);
                 logged = true;

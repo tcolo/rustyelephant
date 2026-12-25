@@ -102,6 +102,7 @@ fn inherited_column(p: &Table, c: &Column) -> Column {
         seq: None,
         not_null_name: nn.then(|| not_null_name(p, c)),
         inh: crate::catalog::ColInherit { column: Inherited { count: 1, local: false }, not_null: if nn { Inherited { count: 1, local: false } } else { Inherited::default() }, no_inherit: false, not_valid: false, identity: false },
+        large: c.large,
     }
 }
 
@@ -151,6 +152,11 @@ pub fn base(cat: &Catalog, info: &SessionInfo, c: &CreateTableStmt, notices: &mu
             if old.ty != new.ty {
                 return Err(PgError::new(code::DATATYPE_MISMATCH, format!("inherited column \"{}\" has a type conflict", new.name)).with_detail(format!("{} versus {}", type_text(&old.ty), type_text(&new.ty))));
             }
+            if old.storage() != new.storage() {
+                return Err(PgError::new(code::DATATYPE_MISMATCH, format!("inherited column \"{}\" has a storage parameter conflict", new.name)).with_detail(format!("{} versus {}", crate::catalog::storage_name(old.storage()), crate::catalog::storage_name(new.storage()))));
+            }
+            // (there is one method only, so no two that differ)
+            old.large.compression = old.large.compression.or(new.large.compression);
             if old.generated != new.generated {
                 return Err(PgError::new(code::DATATYPE_MISMATCH, format!("inherited column \"{}\" has a generation conflict", new.name)));
             }
@@ -229,6 +235,8 @@ impl Base {
                 old.inh.no_inherit = new.inh.no_inherit;
             }
         }
+        // (the storage stays that of the parent)
+        old.large.compression = new.large.compression.or(old.large.compression);
         crate::generated::check_child(old.generated, new.generated, new.default.is_some() || new.serial, new.identity.is_some(), &new.name)?;
         if new.default.is_some() || new.serial || new.identity.is_some() {
             conflicts.retain(|c| *c != old.name);
@@ -1146,7 +1154,7 @@ pub fn apply(db: &Database, txn: &Txn, info: &SessionInfo, oid: u32, act: &Alter
             run_one(db, txn, &cat, info, oid, act, notices)?;
             recurse(act, plain, notices)
         }
-        AlterAction::SetDefault { column, .. } | AlterAction::SetExpression { column, .. } => {
+        AlterAction::SetDefault { column, .. } | AlterAction::SetExpression { column, .. } | AlterAction::SetStorage { column, .. } => {
             run_one(db, txn, &cat, info, oid, act, notices)?;
             if !only {
                 let _ = column;

@@ -1483,6 +1483,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
         }
         (PC, "pg_attribute") => {
+            // of the next column: STORAGE and COMPRESSION
+            let large = std::cell::Cell::new(crate::catalog::LargeValues::default());
             let mut attr = |relid: u32, num: usize, name: &str, ty: &DataType, notnull: bool, hasdef: bool, identity: Option<char>, inh: crate::ast::Inherited| {
                 let (len, byval, align) = type_len(ty);
                 let ty_oid = match ty {
@@ -1499,7 +1501,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("attndims", i2(matches!(ty, DataType::Array(_)) as i64)),
                     ("attbyval", b(byval)),
                     ("attalign", t(align.to_string())),
-                    ("attstorage", t(type_storage(ty))),
+                    ("attstorage", large.get().storage.map_or_else(|| t(type_storage(ty)), |c| t(c.to_string()))),
+                    ("attcompression", t(large.take().compression.map(String::from).unwrap_or_default())),
                     ("attnotnull", b(notnull)),
                     ("atthasdef", b(hasdef)),
                     // (they exclude each other)
@@ -1514,11 +1517,13 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             for tb in cat.tables.values() {
                 for (i, c) in tb.columns.iter().enumerate() {
                     let hasdef = has_default(c);
+                    large.set(c.large);
                     attr(tb.oid, i + 1, &c.name, &c.ty, c.not_null, hasdef, c.identity.or(c.generated), c.inh.column);
                 }
                 for ix in table_indexes(tb) {
                     let names = crate::indexing::column_names(tb, &ix.all(), ix.more.as_deref());
                     for (k, (n, ty)) in names.iter().zip(index_types(cat, tb, &ix)).enumerate() {
+                        large.set(ix.all().get(k).and_then(|c| tb.columns.get(*c)).map(|c| c.large).unwrap_or_default());
                         attr(ix.oid, k + 1, n, &ty, false, false, None, Default::default());
                     }
                 }
@@ -4418,9 +4423,9 @@ mod tests {
             name: "customers".into(),
             oid: 16390,
             columns: vec![
-                Column { name: "id".into(), ty: DataType::Int4, not_null: true, default: None, generated: None, serial: true, identity: None, seq: Some(crate::catalog::OwnedSeq { name: "customers_id_seq".into(), oid: None, params: crate::catalog::SeqParams::ascending(DataType::Int4), comment: None }), not_null_name: None, inh: Default::default() },
-                Column { name: "email".into(), ty: DataType::Varchar(Some(100)), not_null: true, default: None, generated: None, serial: false, identity: None, seq: None, not_null_name: None, inh: Default::default() },
-                Column { name: "score".into(), ty: DataType::Numeric(Some((8, 2))), not_null: false, default: Some(ast::Expr::Literal(ast::Literal::Integer("0".into()), ast::Loc::NONE)), generated: None, serial: false, identity: None, seq: None, not_null_name: None, inh: Default::default() },
+                Column { name: "id".into(), ty: DataType::Int4, not_null: true, default: None, generated: None, serial: true, identity: None, seq: Some(crate::catalog::OwnedSeq { name: "customers_id_seq".into(), oid: None, params: crate::catalog::SeqParams::ascending(DataType::Int4), comment: None }), not_null_name: None, inh: Default::default(), large: Default::default() },
+                Column { name: "email".into(), ty: DataType::Varchar(Some(100)), not_null: true, default: None, generated: None, serial: false, identity: None, seq: None, not_null_name: None, inh: Default::default(), large: Default::default() },
+                Column { name: "score".into(), ty: DataType::Numeric(Some((8, 2))), not_null: false, default: Some(ast::Expr::Literal(ast::Literal::Integer("0".into()), ast::Loc::NONE)), generated: None, serial: false, identity: None, seq: None, not_null_name: None, inh: Default::default(), large: Default::default() },
             ],
             unique: vec![
                 UniqueConstraint { name: "customers_pkey".into(), columns: vec![0], primary: true, parent: 0, ..Default::default() },

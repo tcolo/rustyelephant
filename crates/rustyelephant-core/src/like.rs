@@ -132,6 +132,12 @@ fn table_columns(t: &Table, options: u32) -> PgResult<Vec<ColumnDef>> {
             d.not_null = c.not_null;
             d.not_null_name = c.not_null.then(|| not_null_name(t, c));
             d.not_null_no_inherit = c.not_null && c.inh.no_inherit;
+            if has(STORAGE) {
+                d.storage = c.large.storage.map(|k| crate::catalog::storage_name(k).into());
+            }
+            if has(COMPRESSION) {
+                d.compression = c.large.compression.map(|_| "pglz".into());
+            }
             if c.generated.is_some() {
                 if has(GENERATED) {
                     d.generated = c.generated;

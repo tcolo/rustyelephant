@@ -265,7 +265,7 @@ pub fn view_table(v: &View) -> Table {
         identity: None,
         seq: None,
         not_null_name: None,
-        inh: Default::default(),
+        inh: Default::default(), large: Default::default(),
     };
     Table { name: v.name.clone(), oid: v.oid, columns: v.columns.iter().map(column).collect(), unique: vec![], indexes: vec![], checks: vec![], fkeys: vec![], comments: Default::default(), parents: vec![], partition_by: None, bound: None, pk_invalid: false, options: vec![], replident: 'd' }
 }
