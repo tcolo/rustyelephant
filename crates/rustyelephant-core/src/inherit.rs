@@ -431,6 +431,14 @@ fn same_more(a: &Option<std::sync::Arc<crate::catalog::IndexMore>>, b: &Option<s
 /// there already, or a new one; and so for the partitions below
 #[allow(clippy::too_many_arguments)]
 fn index_for_partition(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, p: &Table, i: &AnIndex, c: &Table, _name: Option<&str>) -> PgResult<()> {
+    if c.foreign.is_some() {
+        // (a foreign table has no indexes)
+        if !i.unique {
+            return Ok(());
+        }
+        let pn = names::bare(&p.name);
+        return Err(wrong_type(format!("cannot create unique index on partitioned table \"{pn}\"")).with_detail(format!("Table \"{pn}\" contains partitions that are foreign tables.")));
+    }
     let storage = &db.storage;
     let columns: Vec<usize> = i.columns.iter().map(|&k| if k == EXPR { EXPR } else { c.column_index(&p.columns[k].name).expect("a partition has the columns") }).collect();
     let mine = indexes(c);
@@ -634,6 +642,16 @@ pub fn validate_index(db: &Database, txn: &Txn, info: &SessionInfo, index: &str)
 /// After CREATE TABLE ... PARTITION OF: what the partition needs besides
 /// its definition
 pub fn partition_created(db: &Database, txn: &Txn, info: &SessionInfo, name: &str) -> PgResult<()> {
+    {
+        let cat = db.catalog(txn, info)?;
+        if let Some(t) = cat.tables.get(name).filter(|t| t.foreign.is_some())
+            && let Some(p) = t.parents.first().and_then(|o| cat.table_by_oid(*o))
+            && indexes(p).iter().any(|i| i.unique)
+        {
+            let pn = names::bare(&p.name);
+            return Err(wrong_type(format!("cannot create foreign partition of partitioned table \"{pn}\"")).with_detail(format!("Table \"{pn}\" contains indexes that are unique.")));
+        }
+    }
     let cat = db.catalog(txn, info)?;
     let Some(t) = cat.tables.get(name) else { return Ok(()) };
     let Some(p) = t.parents.first().filter(|_| t.bound.is_some()).copied() else { return Ok(()) };
@@ -686,7 +704,7 @@ pub fn alter(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, a: &Al
 /// One action for the table alone
 fn run_one(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, oid: u32, act: &AlterAction, notices: &mut Vec<(&'static str, String)>) -> PgResult<()> {
     let t = cat.table_by_oid(oid).expect("the table is there");
-    let a = AlterTableStmt { view: false, matview: false, only: true, table: t.name.clone(), if_exists: false, actions: vec![act.clone()] };
+    let a = AlterTableStmt { view: false, foreign: false, matview: false, only: true, table: t.name.clone(), if_exists: false, actions: vec![act.clone()] };
     notices.extend(crate::engine::alter_table(&db.storage, txn, cat, info, &a)?.notices);
     Ok(())
 }
@@ -1736,6 +1754,9 @@ fn attach(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, p: &Table
         crate::engine::lock_referenced(storage, txn, cat, &c.name, &a.fkeys)?;
     }
     crate::engine::write_table_def(storage, txn, &t)?;
+    if c.foreign.is_some() && indexes(p).iter().any(|i| i.unique) {
+        return Err(wrong_type(format!("cannot attach foreign table \"{cn}\" as partition of partitioned table \"{pn}\"")).with_detail(format!("Partitioned table \"{pn}\" contains unique indexes.")));
+    }
     ensure_indexes(db, txn, info, p.oid, c.oid)?;
     let cat = db.catalog(txn, info)?;
     let t = cat.table_by_oid(c.oid).expect("the partition is there");

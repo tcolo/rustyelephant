@@ -115,6 +115,8 @@ pub const CLASS_OPCLASS: u32 = 2616;
 pub const CLASS_OPFAMILY: u32 = 2753;
 pub const CLASS_STATEXT: u32 = 3381;
 pub const CLASS_PUBLICATION: u32 = 6104;
+pub const CLASS_WRAPPER: u32 = 2328;
+pub const CLASS_SERVER: u32 = 1417;
 pub const CLASS_SCHEMA: u32 = 2615;
 pub const CLASS_DATABASE: u32 = 1262;
 pub const CLASS_LANGUAGE: u32 = 2612;
@@ -131,6 +133,7 @@ pub enum Kind {
     Table,
     View,
     MatView,
+    ForeignTable,
     Sequence,
     Index,
     Database,
@@ -167,6 +170,7 @@ impl Kind {
             Kind::Table => "table",
             Kind::View => "view",
             Kind::MatView => "materialized view",
+            Kind::ForeignTable => "foreign table",
             Kind::Sequence => "sequence",
             Kind::Index => "index",
             Kind::Database => "database",
@@ -199,7 +203,7 @@ impl Kind {
     pub fn all(self) -> AclMode {
         match self {
             Kind::Column => INSERT | SELECT | UPDATE | REFERENCES,
-            Kind::Table | Kind::View | Kind::MatView | Kind::Index | Kind::Relation => INSERT | SELECT | UPDATE | DELETE | TRUNCATE | REFERENCES | TRIGGER | MAINTAIN,
+            Kind::Table | Kind::View | Kind::MatView | Kind::ForeignTable | Kind::Index | Kind::Relation => INSERT | SELECT | UPDATE | DELETE | TRUNCATE | REFERENCES | TRIGGER | MAINTAIN,
             Kind::Sequence => USAGE | SELECT | UPDATE,
             Kind::Database => CREATE | TEMP | CONNECT,
             Kind::Function | Kind::Procedure | Kind::Routine => EXECUTE,
@@ -1069,7 +1073,13 @@ pub fn check_function(cat: &Catalog, info: &SessionInfo, f: &crate::functions::F
 }
 
 pub fn table_kind(t: &crate::catalog::Table) -> Kind {
-    if t.matview.is_some() { Kind::MatView } else { Kind::Table }
+    if t.matview.is_some() {
+        Kind::MatView
+    } else if t.foreign.is_some() {
+        Kind::ForeignTable
+    } else {
+        Kind::Table
+    }
 }
 
 /// The kind and oid of a relation (get_relkind_objtype())

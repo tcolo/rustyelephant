@@ -1123,6 +1123,9 @@ impl Run<'_> {
         roots.extend(cat.functions.values().filter(|f| mine(CLASS_PROC, f.oid)).map(|f| (f.oid, O::Function(f.oid))));
         roots.extend(cat.types.list().iter().filter(|t| t.own() && mine(CLASS_TYPE, t.oid)).map(|t| (t.oid, O::Type(t.oid))));
         roots.extend(cat.statexts.iter().filter(|t| mine(CLASS_STATEXT, t.oid)).map(|t| (t.oid, O::Statistics(t.oid))));
+        roots.extend(cat.foreign.wrappers.iter().filter(|t| mine(CLASS_WRAPPER, t.oid)).map(|t| (t.oid, O::Wrapper(t.oid))));
+        roots.extend(cat.foreign.servers.iter().filter(|t| mine(CLASS_SERVER, t.oid)).map(|t| (t.oid, O::Server(t.oid))));
+        roots.extend(cat.foreign.mappings.iter().filter(|t| ids.contains(&t.user)).map(|t| (t.oid, O::Mapping(t.oid))));
         roots.extend(cat.publications.iter().filter(|t| mine(CLASS_PUBLICATION, t.oid)).map(|t| (t.oid, O::Publication(t.oid))));
         roots.extend(cat.tsearch.iter().filter(|t| t.class().owned() && mine(t.class().oid(), t.oid)).map(|t| (t.oid, O::TextSearch(t.class(), t.oid))));
         roots.extend(cat.opclasses.classes.iter().filter(|t| mine(CLASS_OPCLASS, t.oid)).map(|t| (t.oid, O::OpClass(t.oid))));
@@ -1243,7 +1246,7 @@ fn relation_target(cat: &Catalog, key: &str) -> Option<Target> {
             None => crate::syscat::lookup(key).map(|d| crate::syscat::columns(d).iter().map(|c| c.0.clone()).collect()).unwrap_or_default(),
         },
     };
-    let (kind, system) = if matches!(kind, Kind::View | Kind::MatView) { (Kind::Table, false) } else { (kind, true) };
+    let (kind, system) = if matches!(kind, Kind::View | Kind::MatView | Kind::ForeignTable) { (Kind::Table, false) } else { (kind, true) };
     Some(Target { kind, shown: kind, class: CLASS_REL, oid, name: names::bare(key).to_string(), columns, system })
 }
 
@@ -1268,6 +1271,8 @@ fn target(cat: &Catalog, class: u32, oid: u32) -> Option<Target> {
             let c = crate::tsearch::objects::Class::of(class)?;
             of(c.kind(), names::bare(&cat.ts_object(c, oid)?.key))
         }
+        CLASS_WRAPPER => of(Kind::ForeignDataWrapper, &cat.foreign.wrapper(oid)?.name),
+        CLASS_SERVER => of(Kind::ForeignServer, &cat.foreign.server(oid)?.name),
         CLASS_PUBLICATION => of(Kind::Publication, &cat.publications.iter().find(|p| p.oid == oid)?.name),
         CLASS_SCHEMA => of(Kind::Schema, cat.schemas.iter().find(|s| s.1.oid == oid)?.0),
         CLASS_DATABASE => of(Kind::Database, &cat.sec.database),
@@ -1375,6 +1380,8 @@ fn objects(cat: &Catalog, info: &SessionInfo, g: &GrantStmt) -> PgResult<Vec<Tar
                         }
                         (CLASS_LANGUAGE, oid)
                     }
+                    Kind::ForeignDataWrapper => (CLASS_WRAPPER, cat.foreign.wrapper_named(n)?.oid),
+                    Kind::ForeignServer => (CLASS_SERVER, cat.foreign.server_named(n)?.oid),
                     Kind::Tablespace => match n.as_str() {
                         "pg_default" => (CLASS_TABLESPACE, 1663),
                         "pg_global" => (CLASS_TABLESPACE, 1664),
@@ -1481,6 +1488,7 @@ fn describe(cat: &Catalog, class: u32, oid: u32) -> String {
         CLASS_TSDICT | CLASS_TSCONFIG => crate::tsearch::objects::Class::of(class).and_then(|c| crate::tsearch::objects::describe(cat, c, oid)).unwrap_or_default(),
         CLASS_OPERATOR => format!("operator {}", crate::operatorcmds::format(oid).unwrap_or_default()),
         CLASS_SCHEMA => format!("schema {}", cat.schemas.iter().find(|s| s.1.oid == oid).map_or(String::new(), |s| quote_identifier(s.0))),
+        CLASS_WRAPPER | CLASS_SERVER => crate::foreign::describe(cat, class, oid).unwrap_or_default(),
         CLASS_DATABASE => format!("database {}", quote_identifier(&cat.sec.database)),
         _ => target(cat, class, oid).map_or(String::new(), |t| format!("{} {}", t.kind.word(), quote_identifier(&t.name))),
     }
@@ -1541,6 +1549,9 @@ fn dependents(cat: &Catalog, sec: &Security, role: u32) -> Vec<String> {
                 out.push((*oid, *class, 1 + columns.iter().position(|x| x == c).unwrap_or(0), format!("privileges for column {} of {d}", quote_identifier(c))));
             }
         }
+    }
+    for m in cat.foreign.mappings.iter().filter(|m| m.user == role) {
+        out.push((m.oid, 1418, 0, format!("owner of {}", crate::foreign::describe(cat, 1418, m.oid).unwrap_or_default())));
     }
     for d in &sec.defaults {
         let new = match d.kind {
@@ -1967,7 +1978,7 @@ pub fn before(cat: &Catalog, info: &SessionInfo, stmt: &Statement) -> PgResult<(
             }
         }
         Statement::Comment { on, .. } => match on {
-            CommentOn::Table(n) | CommentOn::Sequence(n) | CommentOn::View(n) | CommentOn::MatView(n) => owns_rel(n, None),
+            CommentOn::Table(n) | CommentOn::Sequence(n) | CommentOn::View(n) | CommentOn::MatView(n) | CommentOn::ForeignTable(n) => owns_rel(n, None),
             CommentOn::Column(n, _) | CommentOn::Constraint(_, n) | CommentOn::Trigger(_, n) | CommentOn::Rule(_, n) | CommentOn::Policy(_, n) => owns_rel(n, Some(Kind::Relation)),
             CommentOn::Index(n) => match cat.index_owner(n) {
                 Some(t) if !sec.owns(me, CLASS_REL, t.oid) => Err(not_owner(Kind::Index, names::bare(n))),
@@ -1985,6 +1996,11 @@ pub fn before(cat: &Catalog, info: &SessionInfo, stmt: &Statement) -> PgResult<(
         },
         _ => Ok(()),
     }
+}
+
+/// AlterObjectOwner_internal(): the object gets another owner
+pub fn give(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, class: u32, oid: u32, to: u32) -> PgResult<()> {
+    Run { db, txn, info }.change_owner(cat, class, oid, to)
 }
 
 /// A new schema gets its owner, and the default privileges
@@ -2154,6 +2170,8 @@ pub fn clean(db: &Database, txn: &Txn, info: &SessionInfo) -> PgResult<()> {
             CLASS_TYPE => new.types.get(*oid).is_some(),
             CLASS_OPERATOR => new.operators.iter().any(|o| o.row.oid == *oid),
             CLASS_OPCLASS => new.opclasses.classes.iter().any(|o| o.oid == *oid),
+            CLASS_WRAPPER => new.foreign.wrapper(*oid).is_some(),
+            CLASS_SERVER => new.foreign.server(*oid).is_some(),
             CLASS_PUBLICATION => new.publications.iter().any(|p| p.oid == *oid),
             CLASS_STATEXT => new.statexts.iter().any(|o| o.oid == *oid),
             CLASS_TSDICT | CLASS_TSCONFIG => new.tsearch.iter().any(|o| o.oid == *oid),

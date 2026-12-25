@@ -266,6 +266,8 @@ pub fn described(cat: &Catalog, key: &str) -> String {
         "sequence"
     } else if cat.is_matview(key) {
         "materialized view"
+    } else if cat.tables.get(key).is_some_and(|t| t.foreign.is_some()) {
+        "foreign table"
     } else {
         "table"
     };

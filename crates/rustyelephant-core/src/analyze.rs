@@ -4503,7 +4503,7 @@ fn relation_of(cat: &Catalog, oid: u32) -> Option<String> {
 }
 
 /// The edit distance of two names, in characters
-fn levenshtein(a: &str, b: &str) -> usize {
+pub(crate) fn levenshtein(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut row: Vec<usize> = (0..=b.len()).collect();
     for (i, x) in a.chars().enumerate() {

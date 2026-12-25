@@ -404,6 +404,8 @@ pub struct Table {
     pub replident: char,
     /// UNLOGGED: relpersistence only, the storage makes no difference
     pub unlogged: bool,
+    /// it is a foreign table
+    pub foreign: Option<std::sync::Arc<crate::foreign::ForeignTable>>,
     /// it is a materialized view
     pub matview: Option<std::sync::Arc<MatView>>,
 }
@@ -579,6 +581,7 @@ pub struct Catalog {
     pub stats: BTreeMap<u32, std::sync::Arc<crate::statistics::TableStats>>,
     /// the objects of CREATE STATISTICS, the oldest first
     pub statexts: Vec<crate::statext::Statext>,
+    pub foreign: crate::foreign::Foreign,
     /// by age
     pub publications: Vec<crate::publication::Publication>,
     /// by the oid of a table: row-level security

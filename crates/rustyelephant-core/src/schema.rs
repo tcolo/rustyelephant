@@ -156,7 +156,7 @@ fn schema_elements(elements: &[(Statement, Loc)], name: &str) -> PgResult<Vec<St
                 list.retain(|t| t.fk.is_none());
             }
             for k in keys {
-                out.push((5, Statement::AlterTable(AlterTableStmt { view: false, matview: false, only: false, table: c.name.clone(), if_exists: false, actions: vec![AlterAction::AddConstraint(k)] })));
+                out.push((5, Statement::AlterTable(AlterTableStmt { view: false, foreign: false, matview: false, only: false, table: c.name.clone(), if_exists: false, actions: vec![AlterAction::AddConstraint(k)] })));
             }
             // it is not what the text says any more
             c.source.clear();
@@ -233,6 +233,10 @@ pub enum Object {
     OpFamily(u32),
     Statistics(u32),
     Publication(u32),
+    /// a foreign-data wrapper, a server and a user mapping
+    Wrapper(u32),
+    Server(u32),
+    Mapping(u32),
     /// a table of a publication (pg_publication_rel), and its table
     Published(u32, String),
     TextSearch(TsClass, u32),
@@ -288,6 +292,9 @@ impl Found<'_> {
             Object::OpClass(o) | Object::OpFamily(o) => crate::opclasscmds::describe(self.cat, matches!(o, x if self.cat.opclasses.classes.iter().any(|c| c.oid == *x)), *o).unwrap_or_default(),
             Object::OpMember(_) => String::new(),
             Object::TextSearch(c, o) => crate::tsearch::objects::describe(self.cat, *c, *o).unwrap_or_default(),
+            Object::Wrapper(o) => crate::foreign::describe(self.cat, 2328, *o).unwrap_or_default(),
+            Object::Server(o) => crate::foreign::describe(self.cat, 1417, *o).unwrap_or_default(),
+            Object::Mapping(o) => crate::foreign::describe(self.cat, 1418, *o).unwrap_or_default(),
             Object::Publication(o) => crate::publication::describe(self.cat, 6104, *o).unwrap_or_default(),
             Object::Published(o, _) => crate::publication::describe(self.cat, 6106, *o).unwrap_or_default(),
             Object::Statistics(o) => crate::statext::by_oid(self.cat, *o).map_or(String::new(), |s| s.describe()),
@@ -435,7 +442,7 @@ impl Found<'_> {
                     v.extend(t.indexes.iter().filter(of).map(|i| (i.oid, Object::Index(t.name.clone(), i.name.clone()))));
                 }
             }
-            Object::OpMember(_) | Object::Statistics(_) | Object::Publication(_) | Object::Published(..) => {}
+            Object::OpMember(_) | Object::Statistics(_) | Object::Publication(_) | Object::Published(..) | Object::Wrapper(_) | Object::Server(_) | Object::Mapping(_) => {}
             Object::TextSearch(c, o) => v.extend(cat.tsearch.iter().filter(|x| x.needs().contains(&(*c, *o))).map(|x| (x.oid, Object::TextSearch(x.class(), x.oid)))),
             Object::Function(o) | Object::Operator(o) => {
                 let func = matches!(self.cat.functions.get(o), Some(_));
@@ -462,6 +469,7 @@ impl Found<'_> {
             }
             Object::Index(..) | Object::Policy(..) | Object::Rule(..) | Object::Part(..) | Object::Attribute(..) | Object::Default(..) | Object::Constraint(..) => {}
         }
+        v.extend(crate::foreign::dependents(cat, o));
         if let Object::Table(k) | Object::View(k) | Object::Sequence(k) = o {
             v.extend(crate::rules::reading(cat, k).into_iter().map(|(t, r)| (r.oid, Object::Rule(t.to_string(), r.def.name.clone()))));
             for (p, _) in crate::policy::reading(cat, std::slice::from_ref(k)) {
@@ -588,11 +596,11 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
         }
         let cat = db.catalog(txn, info)?;
         let (if_exists, cascade) = (true, true);
-        let table = |t: &String, a: AlterAction| Statement::AlterTable(AlterTableStmt { view: false, matview: false, only: false, table: t.clone(), if_exists, actions: vec![a] });
+        let table = |t: &String, a: AlterAction| Statement::AlterTable(AlterTableStmt { view: false, foreign: false, matview: false, only: false, table: t.clone(), if_exists, actions: vec![a] });
         let s = match o {
             Object::View(k) if cat.views.contains_key(k) => Statement::DropView { names: vec![k.clone()], if_exists, cascade },
             Object::Table(k) if cat.is_matview(k) => Statement::DropMatView { names: vec![k.clone()], if_exists, cascade },
-            Object::Table(k) if cat.tables.contains_key(k) => Statement::DropTable { names: vec![k.clone()], if_exists, cascade },
+            Object::Table(k) if cat.tables.contains_key(k) => Statement::DropTable { names: vec![k.clone()], if_exists, cascade, foreign: false },
             Object::Sequence(k) if cat.sequences.contains_key(k) => Statement::DropSequence { names: vec![k.clone()], if_exists, cascade },
             Object::Function(f) => {
                 if cat.functions.contains_key(f) {
@@ -612,6 +620,10 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
                 if let Some(s) = crate::statext::by_oid(&cat, *o) {
                     crate::statext::delete(&db.storage, txn, s)?;
                 }
+                continue;
+            }
+            Object::Wrapper(_) | Object::Server(_) | Object::Mapping(_) => {
+                crate::foreign::delete(&db.storage, txn, &cat, o)?;
                 continue;
             }
             Object::Publication(o) => {
@@ -724,7 +736,7 @@ pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, list: &
         let s = match step {
             0 => Statement::DropView { names: views.filter(|k| here(k)).cloned().collect(), if_exists, cascade },
             6 => Statement::DropMatView { names: cat.tables.values().filter(|t| t.matview.is_some() && here(&t.name)).map(|t| t.name.clone()).collect(), if_exists, cascade },
-            1 => Statement::DropTable { names: cat.tables.keys().chain(cat.broken.iter().filter(|b| !b.1.view).map(|b| b.0)).filter(|k| here(k)).cloned().collect(), if_exists, cascade },
+            1 => Statement::DropTable { names: cat.tables.keys().chain(cat.broken.iter().filter(|b| !b.1.view).map(|b| b.0)).filter(|k| here(k)).cloned().collect(), if_exists, cascade, foreign: false },
             2 => Statement::DropSequence { names: cat.sequences.keys().filter(|k| here(k)).cloned().collect(), if_exists, cascade },
             3 => {
                 let of = &cat.opclasses;

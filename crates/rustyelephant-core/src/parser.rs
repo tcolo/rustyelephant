@@ -5,6 +5,7 @@
 //! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 //! Portions Copyright (c) 1994, Regents of the University of California
 
+mod foreign;
 mod publication;
 mod rules;
 mod sqljson;
@@ -139,6 +140,11 @@ struct Parser<'a> {
     places: Option<crate::colrefs::Places>,
     /// for `places`: the names of the WITH queries in scope
     with_names: Vec<String>,
+    /// OPTIONS (...) behind the types of columns, until the command takes
+    /// them
+    column_options: Vec<(String, Vec<crate::ast::GenericOption>)>,
+    /// the first PRIMARY KEY or UNIQUE of a column
+    column_key: Option<(&'static str, Loc)>,
 }
 
 impl<'a> Parser<'a> {
@@ -172,7 +178,7 @@ impl<'a> Parser<'a> {
             }
             cpos.push(chars);
         }
-        Parser { toks, i: 0, sql, cpos, lex_err, nesting: 0, written: false, first_name: None, places: None, with_names: Vec::new() }
+        Parser { toks, i: 0, sql, cpos, lex_err, nesting: 0, written: false, first_name: None, places: None, with_names: Vec::new(), column_options: Vec::new(), column_key: None }
     }
 
     /// the location of the current token
@@ -563,6 +569,19 @@ impl<'a> Parser<'a> {
                         CommentOn::Index(self.qualified_name()?)
                     } else if self.eat_kw("sequence") {
                         CommentOn::Sequence(self.qualified_name()?)
+                    } else if self.is_kw("foreign") && self.is_kw_at(1, "table") {
+                        self.next();
+                        self.next();
+                        CommentOn::ForeignTable(self.qualified_name()?)
+                    } else if (self.is_kw("foreign") && self.is_kw_at(1, "data") && self.is_kw_at(2, "wrapper")) || self.is_kw("server") {
+                        let wrapper = self.is_kw("foreign");
+                        (0..if wrapper { 3 } else { 1 }).for_each(|_| {
+                            self.next();
+                        });
+                        let name = self.ident()?;
+                        self.expect_kw("is")?;
+                        let text = if self.eat_kw("null") { None } else { Some(self.sconst()?) };
+                        return Ok(Statement::Foreign(Box::new(crate::ast::ForeignStmt { cmd: crate::ast::ForeignCmd::Comment { wrapper, name, text } })));
                     } else if self.eat_kw("view") {
                         CommentOn::View(self.qualified_name()?)
                     } else if self.is_kw("materialized") && self.is_kw_at(1, "view") {
@@ -779,6 +798,7 @@ impl<'a> Parser<'a> {
                     }
                     Ok(Statement::Explain { options, stmt: Box::new(self.statement()?) })
                 }
+                "import" => self.import_foreign(),
                 "vacuum" | "analyze" | "analyse" => {
                     let vacuum = self.is_kw("vacuum");
                     let mut analyze = !vacuum;
@@ -1316,6 +1336,14 @@ impl<'a> Parser<'a> {
             let comment = if self.eat_kw("comment") { Some(self.sconst()?) } else { None };
             return Ok(Statement::CreateSequence { name, if_not_exists, options, comment });
         }
+        if !unique && let Some(s) = self.create_foreign()? {
+            return Ok(s);
+        }
+        let foreign = !unique && self.is_kw("foreign") && self.is_kw_at(1, "table");
+        if foreign {
+            self.next();
+        }
+        (self.column_options, self.column_key) = (vec![], None);
         if unique || !self.eat_kw("table") {
             return Err(self.statement_not_implemented(if unique { "CREATE UNIQUE" } else { "CREATE" }));
         }
@@ -1421,6 +1449,15 @@ impl<'a> Parser<'a> {
             self.expect(&Token::RParen)?;
         }
         let bound = if of.is_some() || (!parents.is_empty() && (self.is_kw("for") || self.is_kw("default"))) { Some(self.partition_bound()?) } else { None };
+        let mut foreign = if foreign {
+            let f = self.foreign_clause()?;
+            if let Some((what, loc)) = &self.column_key {
+                return Err(errpos_loc(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("{what} constraints are not supported on foreign tables")), *loc));
+            }
+            Some(f)
+        } else {
+            None
+        };
         let partition_by = if self.is_kw("partition") && self.is_kw_at(1, "by") { Some(self.partition_spec()?) } else { None };
         self.access_method()?;
         // rustyelephant extension, in stored definitions: COMMENTS (TABLE
@@ -1462,6 +1499,10 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        if self.eat_kw("foreign") {
+            let stored = crate::foreign::ForeignTable::read(&self.sconst()?);
+            foreign = Some(Box::new(crate::ast::ForeignClause { server: String::new(), options: vec![], columns: vec![], stored }));
+        }
         let on_commit = self.on_commit()?;
         // the last of them: the query of a materialized view
         let matview = if self.eat_kw("materialized") {
@@ -1472,7 +1513,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(Statement::CreateTable(CreateTableStmt { name, loc: name_loc, on_commit, unlogged: false, if_not_exists, columns, constraints, source, comments, likes, inherits, of, bound, partition_by, parents, options, replident, matview }))
+        Ok(Statement::CreateTable(CreateTableStmt { name, loc: name_loc, on_commit, unlogged: false, foreign, if_not_exists, columns, constraints, source, comments, likes, inherits, of, bound, partition_by, parents, options, replident, matview }))
     }
 
     /// ColId or DEFAULT
@@ -2284,7 +2325,15 @@ impl<'a> Parser<'a> {
             }
             return Ok(Statement::AlterSchema { name, rename, owner });
         }
-        let is_index = self.eat_kw("index");
+        if let Some(s) = self.alter_foreign()? {
+            return Ok(s);
+        }
+        let foreign = self.is_kw("foreign") && self.is_kw_at(1, "table");
+        if foreign {
+            self.next();
+        }
+        (self.column_options, self.column_key) = (vec![], None);
+        let is_index = !foreign && self.eat_kw("index");
         let view = !is_index && self.eat_kw("view");
         let matview = self.is_kw("materialized") && self.is_kw_at(1, "view");
         if matview {
@@ -2332,26 +2381,33 @@ impl<'a> Parser<'a> {
                 self.expect_kw("to")?;
                 AlterAction::RenameColumn { from, to: self.ident()? }
             };
-            return Ok(Statement::AlterTable(AlterTableStmt { view, matview, only, table, if_exists, actions: vec![action] }));
+            return Ok(Statement::AlterTable(AlterTableStmt { view, foreign, matview, only, table, if_exists, actions: vec![action] }));
         }
         if view && (self.is_kw("set") || self.is_kw("reset")) && self.peek_at(1) == &Token::LParen {
             let set = self.is_kw("set");
             self.next();
             let options = self.view_options(set)?;
-            return Ok(Statement::AlterTable(AlterTableStmt { view, matview, only, table, if_exists, actions: vec![AlterAction::SetViewOptions { options }] }));
+            return Ok(Statement::AlterTable(AlterTableStmt { view, foreign, matview, only, table, if_exists, actions: vec![AlterAction::SetViewOptions { options }] }));
         }
         let mut actions = Vec::new();
         loop {
             actions.push(self.alter_action(&table)?);
+            for (column, options) in std::mem::take(&mut self.column_options) {
+                actions.push(AlterAction::ForeignOptions { column: Some(column), options });
+            }
             if !self.eat(&Token::Comma) {
                 break;
             }
         }
-        Ok(Statement::AlterTable(AlterTableStmt { view, matview, only, table, if_exists, actions }))
+        Ok(Statement::AlterTable(AlterTableStmt { view, foreign, matview, only, table, if_exists, actions }))
     }
 
     fn alter_action(&mut self, table: &str) -> PgResult<AlterAction> {
         let not_impl = |what: &str| Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("ALTER TABLE ... {what} is not implemented yet")));
+        if self.is_kw("options") && self.peek_at(1) == &Token::LParen {
+            self.next();
+            return Ok(AlterAction::ForeignOptions { column: None, options: self.changed_options()? });
+        }
         if self.eat_kw("add") {
             if self.is_kw("constraint") || self.is_kw("primary") || self.is_kw("unique") || self.is_kw("check") || self.is_kw("foreign") || self.at_exclude() || (self.is_kw("not") && self.is_kw_at(1, "null")) {
                 return Ok(AlterAction::AddConstraint(self.table_constraint()?));
@@ -2521,6 +2577,9 @@ impl<'a> Parser<'a> {
             self.eat_kw("column");
             let loc = self.loc();
             let column = self.ident()?;
+            if self.eat_kw("options") {
+                return Ok(AlterAction::ForeignOptions { column: Some(column), options: self.changed_options()? });
+            }
             let set_data = self.is_kw("set") && self.is_kw_at(1, "data");
             if set_data {
                 self.next();
@@ -2688,6 +2747,10 @@ impl<'a> Parser<'a> {
         // opt_column_storage, opt_column_compression
         let storage = if self.eat_kw("storage") { Some(self.word_or_default()?) } else { None };
         let compression = if self.eat_kw("compression") { Some(self.word_or_default()?) } else { None };
+        if self.is_kw("options") && self.peek_at(1) == &Token::LParen {
+            let o = self.generic_options()?;
+            self.column_options.push((name.clone(), o));
+        }
         let mut col = ColumnDef { storage, compression, name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial, pk_name: None, unique_name: None, key_defer: Default::default(), key_tail: Default::default(), seq_name: None, generated: None, identity: None, owned_seq: None, owned_seq_comment: None, not_null_name: None, constraints: vec![], typeless, loc, inherited: self.inherited()?, not_null_inherited: Default::default(), not_null_no_inherit: false, not_null_not_valid: false };
         // rustyelephant extension, used in stored definitions: the name of a
         // serial column's sequence after a rename
@@ -2921,13 +2984,17 @@ impl<'a> Parser<'a> {
                 }
                 col.not_null = false;
                 saw_nullable = true;
-            } else if self.eat_kw("primary") {
+            } else if self.is_kw("primary") {
+                self.column_key.get_or_insert(("primary key", self.loc()));
+                self.next();
                 self.expect_kw("key")?;
                 col.primary_key = true;
                 col.not_null = true;
                 last_con = 4;
                 col.key_tail[0].with = self.index_options()?;
-            } else if self.eat_kw("unique") {
+            } else if self.is_kw("unique") {
+                self.column_key.get_or_insert(("unique", self.loc()));
+                self.next();
                 col.unique = true;
                 col.key_tail[1].nulls_not_distinct = self.null_treatment()?;
                 col.key_tail[1].with = self.index_options()?;
@@ -4632,8 +4699,15 @@ impl<'a> Parser<'a> {
             let _ = self.eat_kw("cascade") || self.eat_kw("restrict");
             return Ok(Statement::DropIndex { names, if_exists });
         }
-        let sequence = self.eat_kw("sequence");
-        let schema = !sequence && self.eat_kw("schema");
+        if let Some(s) = self.drop_foreign()? {
+            return Ok(s);
+        }
+        let foreign = self.is_kw("foreign") && self.is_kw_at(1, "table");
+        if foreign {
+            self.next();
+        }
+        let sequence = !foreign && self.eat_kw("sequence");
+        let schema = !foreign && !sequence && self.eat_kw("schema");
         if !sequence && !schema && !self.eat_kw("table") {
             return Err(self.statement_not_implemented("DROP"));
         }
@@ -4657,7 +4731,7 @@ impl<'a> Parser<'a> {
         if sequence {
             return Ok(Statement::DropSequence { names, if_exists, cascade });
         }
-        Ok(Statement::DropTable { names, if_exists, cascade })
+        Ok(Statement::DropTable { names, if_exists, cascade, foreign })
     }
 
     /// SeqOptElem, or None when the next token does not start one

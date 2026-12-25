@@ -535,7 +535,16 @@ impl Parser<'_> {
                     }
                 }
             }
-            "foreign" | "large" => return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("privileges on {} are not implemented yet", if word == "large" { "large objects" } else { "foreign servers and data wrappers" }))),
+            "foreign" if self.is_kw_at(1, "server") => {
+                self.next();
+                Kind::ForeignServer
+            }
+            "foreign" if self.is_kw_at(1, "data") && self.is_kw_at(2, "wrapper") => {
+                self.next();
+                self.next();
+                Kind::ForeignDataWrapper
+            }
+            "large" => return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "privileges on large objects are not implemented yet")),
             _ => return Ok((Kind::Table, self.relation_list()?)),
         };
         self.next();

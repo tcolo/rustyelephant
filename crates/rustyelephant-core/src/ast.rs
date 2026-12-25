@@ -35,6 +35,7 @@ pub enum Statement {
     /// ALTER RULE name ON table RENAME TO new
     RenameRule { name: String, table: String, to: String },
     /// CREATE, ALTER or DROP POLICY
+    Foreign(Box<ForeignStmt>),
     Publication(Box<PublicationStmt>),
     DropPublication { names: Vec<String>, if_exists: bool },
     Policy(Box<PolicyStmt>),
@@ -44,7 +45,8 @@ pub enum Statement {
     /// CREATE TABLE name [(columns)] AS query [WITH [NO] DATA], and
     /// SELECT ... INTO name
     CreateTableAs { name: String, if_not_exists: bool, columns: Vec<String>, query: Box<SelectStmt>, with_data: bool, select_into: bool, on_commit: OnCommit, options: Vec<crate::reloptions::RelOption> },
-    DropTable { names: Vec<String>, if_exists: bool, cascade: bool },
+    /// `foreign`: written DROP FOREIGN TABLE
+    DropTable { names: Vec<String>, if_exists: bool, cascade: bool, foreign: bool },
     /// SET CONSTRAINTS { ALL | name, ... } { DEFERRED | IMMEDIATE }
     SetConstraints { names: Option<Vec<String>>, deferred: bool },
     CreateIndex(CreateIndexStmt),
@@ -784,6 +786,7 @@ pub struct CreateTableStmt {
     pub loc: Loc,
     pub on_commit: OnCommit,
     pub unlogged: bool,
+    pub foreign: Option<Box<ForeignClause>>,
     pub if_not_exists: bool,
     pub columns: Vec<ColumnDef>,
     /// table-level PRIMARY KEY (cols) / UNIQUE (cols)
@@ -1024,6 +1027,7 @@ pub enum CommentOn {
     Index(String),
     Sequence(String),
     View(String),
+    ForeignTable(String),
     MatView(String),
     /// CONSTRAINT name ON table
     Constraint(String, String),
@@ -1044,6 +1048,60 @@ pub enum CommentOn {
     Type(TypeName),
     Domain(TypeName),
     DomainConstraint(String, TypeName),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OptionAction {
+    Unspecified,
+    Set,
+    Add,
+    Drop,
+}
+
+/// generic_option_elem, alter_generic_option_elem
+#[derive(Debug, Clone, PartialEq)]
+pub struct GenericOption {
+    pub action: OptionAction,
+    pub name: String,
+    pub value: String,
+}
+
+/// What CREATE FOREIGN TABLE has beyond CREATE TABLE
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForeignClause {
+    pub server: String,
+    pub options: Vec<GenericOption>,
+    /// OPTIONS (...) of columns
+    pub columns: Vec<(String, Vec<GenericOption>)>,
+    /// stored definitions: what it is
+    pub stored: Option<crate::foreign::ForeignTable>,
+}
+
+/// The commands of foreigncmds.c
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForeignStmt {
+    pub cmd: ForeignCmd,
+}
+
+/// HANDLER, VALIDATOR and CONNECTION (None: NO ...)
+pub type FdwFunctions = Vec<(String, Option<String>, Loc)>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ForeignCmd {
+    CreateWrapper { name: String, functions: FdwFunctions, options: Vec<GenericOption> },
+    AlterWrapper { name: String, functions: FdwFunctions, options: Vec<GenericOption> },
+    CreateServer { name: String, if_not_exists: bool, ty: Option<String>, version: Option<String>, wrapper: String, options: Vec<GenericOption> },
+    AlterServer { name: String, version: Option<Option<String>>, options: Vec<GenericOption> },
+    CreateMapping { user: RoleSpec, server: String, if_not_exists: bool, options: Vec<GenericOption> },
+    AlterMapping { user: RoleSpec, server: String, options: Vec<GenericOption> },
+    DropMapping { user: RoleSpec, server: String, if_exists: bool },
+    /// `wrapper`: or a server
+    Drop { wrapper: bool, names: Vec<String>, if_exists: bool, cascade: bool },
+    Rename { wrapper: bool, name: String, to: String },
+    Owner { wrapper: bool, name: String, to: RoleSpec },
+    Comment { wrapper: bool, name: String, text: Option<String> },
+    /// IMPORT FOREIGN SCHEMA
+    Import { server: String, schema: String },
 }
 
 /// CreatePublicationStmt, AlterPublicationStmt, RENAME and OWNER TO
@@ -1665,6 +1723,8 @@ pub struct AlterTableStmt {
     /// written as ALTER VIEW
     pub view: bool,
     /// written as ALTER MATERIALIZED VIEW
+    /// ALTER FOREIGN TABLE
+    pub foreign: bool,
     pub matview: bool,
     pub only: bool,
     pub table: String,
@@ -1714,6 +1774,8 @@ pub enum AlterAction {
     SetRelOptions { options: Vec<crate::reloptions::RelOption>, reset: bool },
     /// REPLICA IDENTITY: 'd', 'f', 'n' or 'i' with the index
     ReplicaIdentity { kind: char, index: Option<String> },
+    /// OPTIONS (...) of the foreign table, or of its column
+    ForeignOptions { column: Option<String>, options: Vec<GenericOption> },
     /// SET LOGGED, SET UNLOGGED
     SetLogged(bool),
     /// INHERIT parent (true), NO INHERIT parent

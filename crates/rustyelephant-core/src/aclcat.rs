@@ -390,6 +390,8 @@ pub fn finish(def: &RelDef, cat: &Catalog, sess: &SessionInfo, out: &mut Vec<Row
             out.iter_mut().filter(|r| oid(r, i) >= crate::pgcat::FIRST_NORMAL_OID).for_each(|r| r[w] = o(sec.owner(class, oid(r, i))));
         }
         "pg_namespace" => fill(out, CLASS_SCHEMA, "nspowner", "nspacl"),
+        "pg_foreign_data_wrapper" => fill(out, CLASS_WRAPPER, "fdwowner", "fdwacl"),
+        "pg_foreign_server" => fill(out, CLASS_SERVER, "srvowner", "srvacl"),
         "pg_language" => fill(out, CLASS_LANGUAGE, "lanowner", "lanacl"),
         "pg_database" => fill(out, CLASS_DATABASE, "datdba", "datacl"),
         "pg_tablespace" => fill(out, CLASS_TABLESPACE, "spcowner", "spcacl"),
@@ -528,6 +530,8 @@ pub fn asks(prosrc: &str) -> Option<Asks> {
         "function" => Kind::Function,
         "language" => Kind::Language,
         "schema" => Kind::Schema,
+        "server" => Kind::ForeignServer,
+        "foreign_data_wrapper" => Kind::ForeignDataWrapper,
         "tablespace" => Kind::Tablespace,
         "type" => Kind::Type,
         _ => return None,
@@ -615,6 +619,14 @@ pub fn has_privilege(cat: &Catalog, sess: &SessionInfo, a: Asks, args: &[Datum])
         Kind::Language => {
             let oid = if a.object { syscat::language_oid(&name).ok_or_else(|| PgError::new(code::UNDEFINED_OBJECT, format!("language \"{name}\" does not exist")))? } else { object.as_oid().unwrap_or(0) };
             (CLASS_LANGUAGE, oid, syscat::language(oid).is_some())
+        }
+        Kind::ForeignDataWrapper => {
+            let oid = if a.object { cat.foreign.wrapper_named(&name)?.oid } else { object.as_oid().unwrap_or(0) };
+            (CLASS_WRAPPER, oid, cat.foreign.wrapper(oid).is_some())
+        }
+        Kind::ForeignServer => {
+            let oid = if a.object { cat.foreign.server_named(&name)?.oid } else { object.as_oid().unwrap_or(0) };
+            (CLASS_SERVER, oid, cat.foreign.server(oid).is_some())
         }
         Kind::Database => {
             if a.object && name != sess.database {

@@ -347,6 +347,9 @@ impl Database {
                 }
                 continue;
             }
+            if crate::foreign::load(&mut cat.foreign, &kind, &r) {
+                continue;
+            }
             if kind == "publication" {
                 match crate::publication::Publication::load(&r) {
                     Some(p) => cat.publications.push(p),
@@ -473,6 +476,7 @@ impl Database {
         drop(full);
         cat.statexts.sort_by_key(|s| s.oid);
         cat.publications.sort_by_key(|s| s.oid);
+        cat.foreign.sort();
         cat.link_tables();
         cat.add_owned_sequences();
         let mut known = self.row_types.lock().unwrap_or_else(|e| e.into_inner());
@@ -996,6 +1000,9 @@ fn lock_tables(db: &Database, txn: &Txn, info: &SessionInfo, names: &[(String, c
 /// The commands that define things, and TRUNCATE. None: another statement
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn utility(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>], ri: &mut crate::ri::RiState) -> Option<PgResult<ExecResult>> {
+    if let Err(e) = crate::foreign::check_kinds(cat, stmt) {
+        return Some(Err(e));
+    }
     if defines(stmt)
         && let Err(e) = crate::roles::before(cat, info, stmt)
     {
@@ -1083,7 +1090,11 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             && (crate::schema::row_types_used(cat, info, names) || matches!(stmt, Statement::DropTable { .. }) && names.iter().filter_map(|n| cat.tables.get(n)).any(|t| cat.children_of(t.oid).any(|c| !names.contains(&c.name))) && names.iter().all(|n| cat.tables.contains_key(n)))
         {
             let view = matches!(stmt, Statement::DropView { .. });
-            let mut r = ExecResult::command(if view { "DROP VIEW" } else { "DROP TABLE" });
+            let mut r = ExecResult::command(match stmt {
+                _ if view => "DROP VIEW",
+                Statement::DropTable { foreign: true, .. } => "DROP FOREIGN TABLE",
+                _ => "DROP TABLE",
+            });
             let roots = names.iter().map(|n| if view { crate::schema::Object::View(n.clone()) } else { crate::schema::Object::Table(n.clone()) }).collect::<Vec<_>>();
             crate::schema::drop_objects(db, txn, cat, info, &roots, *cascade, ri, &mut r.notices)?;
             return Ok(r);
@@ -1207,6 +1218,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             Statement::DropStats { names, if_exists, cascade } => crate::statext::drop(db, txn, cat, info, names, *if_exists, *cascade, ri),
             Statement::Comment { on: crate::ast::CommentOn::Statistics(name), text } => crate::statext::comment(storage, txn, cat, info, name, text.clone().filter(|t| !t.is_empty())),
             Statement::Policy(s) => crate::policy::run(storage, txn, cat, info, s),
+            Statement::Foreign(s) => crate::foreign::run(db, txn, cat, info, s, ri),
             Statement::Publication(s) => crate::publication::run(storage, txn, cat, info, s),
             Statement::DropPublication { names, if_exists } => crate::publication::drop(storage, txn, cat, info, names, *if_exists),
             Statement::Comment { on: crate::ast::CommentOn::Publication(name), text } => crate::publication::comment(storage, txn, cat, info, name, text.clone().filter(|t| !t.is_empty())),
@@ -1242,6 +1254,9 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                 let mut r = if crate::inherit::concerns(cat, a) { crate::inherit::alter(db, txn, cat, info, a)? } else { alter_table(storage, txn, cat, info, a)? };
                 if a.matview {
                     r.tag = "ALTER MATERIALIZED VIEW".into();
+                }
+                if a.foreign {
+                    r.tag = "ALTER FOREIGN TABLE".into();
                 }
                 if let Some(b) = queries {
                     crate::colrefs::after(storage, txn, &*db.catalog(txn, info)?, info, b)?;
@@ -1283,7 +1298,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                 r.notices = notices;
                 Ok(r)
             }
-            Statement::DropTable { names, if_exists, cascade } => {
+            Statement::DropTable { names, if_exists, cascade, foreign } => {
                 let mut notices = vec![];
                 for n in names {
                     if cat.sequences.contains_key(n) || cat.views.contains_key(n) || cat.is_matview(n) || cat.broken.get(n).is_some_and(|b| b.view) {
@@ -1291,10 +1306,10 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                     }
                     if !cat.tables.contains_key(n) && !cat.broken.contains_key(n) {
                         if *if_exists {
-                            notices.push(("NOTICE", skipping(cat, "table", n)));
+                            notices.push(("NOTICE", skipping(cat, if *foreign { "foreign table" } else { "table" }, n)));
                             continue;
                         }
-                        return pg_err!(code::UNDEFINED_TABLE, "table \"{n}\" does not exist");
+                        return pg_err!(code::UNDEFINED_TABLE, "{}table \"{n}\" does not exist", if *foreign { "foreign " } else { "" });
                     }
                 }
                 // a relation with an unreadable definition: its catalog row
@@ -1348,7 +1363,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                     }
                     remove_table(storage, txn, cat, t)?;
                 }
-                let mut r = ExecResult::command("DROP TABLE");
+                let mut r = ExecResult::command(if *foreign { "DROP FOREIGN TABLE" } else { "DROP TABLE" });
                 r.notices = notices;
                 Ok(r)
             }
@@ -1398,6 +1413,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                     k += 1;
                 }
                 let firing: Vec<Firing> = names.iter().filter_map(|n| Firing::new(storage, txn, cat, info, &cat.tables[n], &[])).map(Firing::after).collect();
+                names.iter().try_for_each(|n| crate::foreign::check_reachable(cat, &cat.tables[n]))?;
                 for f in &firing {
                     f.statement(TriggerTiming::Before, Op::Truncate, &Changed::default())?;
                 }
@@ -1458,6 +1474,8 @@ pub(crate) fn drop_hint(cat: &Catalog, key: &str) -> &'static str {
         "Use DROP SEQUENCE to remove a sequence."
     } else if cat.is_matview(key) {
         "Use DROP MATERIALIZED VIEW to remove a materialized view."
+    } else if cat.tables.get(key).is_some_and(|t| t.foreign.is_some()) {
+        "Use DROP FOREIGN TABLE to remove a foreign table."
     } else {
         "Use DROP TABLE to remove a table."
     }
@@ -1553,6 +1571,7 @@ pub(crate) fn defines(stmt: &Statement) -> bool {
             | Statement::DropRule { .. }
             | Statement::RenameRule { .. }
             | Statement::Policy(_)
+            | Statement::Foreign(_)
             | Statement::Publication(_)
             | Statement::DropPublication { .. }
             | Statement::CreateStats(_)
@@ -1779,13 +1798,16 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
         Statement::Copy(c) if c.query.as_ref().is_some_and(|q| crate::ast::modifying(&q.with).is_some()) => "SELECT",
         Statement::Copy(c) if c.is_from => "COPY FROM",
         Statement::CopyFromData { .. } => "COPY FROM",
+        Statement::CreateTable(c) if c.foreign.is_some() => "CREATE FOREIGN TABLE",
         Statement::CreateTable(_) => "CREATE TABLE",
         Statement::CreateSchema { .. } => "CREATE SCHEMA",
         Statement::DropSchema { .. } => "DROP SCHEMA",
         Statement::AlterSchema { .. } => "ALTER SCHEMA",
         Statement::CreateTableAs { select_into: true, .. } => "SELECT INTO",
         Statement::CreateTableAs { .. } => "CREATE TABLE AS",
+        Statement::DropTable { foreign: true, .. } => "DROP FOREIGN TABLE",
         Statement::DropTable { .. } => "DROP TABLE",
+        Statement::AlterTable(a) if a.foreign => "ALTER FOREIGN TABLE",
         Statement::CreateIndex(_) => "CREATE INDEX",
         Statement::DropIndex { .. } => "DROP INDEX",
         Statement::AttachIndex { .. } => "ALTER INDEX",
@@ -1845,6 +1867,7 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
         Statement::CreateStats(_) => "CREATE STATISTICS",
         Statement::AlterStats { .. } => "ALTER STATISTICS",
         Statement::DropStats { .. } => "DROP STATISTICS",
+        Statement::Foreign(f) => crate::foreign::tag(f),
         Statement::Publication(p) if matches!(p.cmd, crate::ast::PublicationCmd::Create { .. }) => "CREATE PUBLICATION",
         Statement::Publication(_) => "ALTER PUBLICATION",
         Statement::DropPublication { .. } => "DROP PUBLICATION",
@@ -2166,6 +2189,7 @@ impl TxnRows<'_> {
     }
 
     fn read_lock(&self, t: &Table) -> PgResult<()> {
+        crate::foreign::check_reachable(self.catalog, t)?;
         crate::matview::check_scannable(t)?;
         self.storage.lock_for_read(self.txn, t.oid)
     }
@@ -2579,7 +2603,7 @@ impl Session {
                 }
                 let names: Vec<String> = there.iter().filter(|t| t.1 == OnCommit::Drop).map(|t| t.0.name.clone()).collect();
                 if !names.is_empty() {
-                    let s = Statement::DropTable { names, if_exists: true, cascade: true };
+                    let s = Statement::DropTable { names, if_exists: true, cascade: true, foreign: false };
                     utility_inside(&db, &t.txn, &cat, &self.info, &s, &[], &[], &mut self.ri).expect("a command that defines something")?;
                 }
                 Ok(())
@@ -4406,7 +4430,7 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
             }
         }
     }
-    let mut t = Table { name: c.name.clone(), oid, columns, unique, indexes: vec![], checks: inherited_checks, fkeys: vec![], comments: c.comments.iter().cloned().collect(), parents: c.parents.clone(), partition_by: c.partition_by.clone().map(Arc::new), bound: c.bound.clone().map(Arc::new), pk_invalid: c.constraints.iter().any(|t| t.invalid), options: c.options.clone(), replident: c.replident.unwrap_or('d'), unlogged: c.unlogged, matview: None };
+    let mut t = Table { name: c.name.clone(), oid, columns, unique, indexes: vec![], checks: inherited_checks, fkeys: vec![], comments: c.comments.iter().cloned().collect(), parents: c.parents.clone(), partition_by: c.partition_by.clone().map(Arc::new), bound: c.bound.clone().map(Arc::new), pk_invalid: c.constraints.iter().any(|t| t.invalid), options: c.options.clone(), replident: c.replident.unwrap_or('d'), unlogged: c.unlogged, foreign: c.foreign.as_ref().and_then(|f| f.stored.clone()).map(Arc::new), matview: None };
     if let Some(m) = &c.matview {
         let view = crate::catalog::View {
             name: t.name.clone(),
@@ -5011,6 +5035,17 @@ fn vacuum_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
             }
             continue;
         }
+        if t.foreign.is_some() {
+            // analyze_rel(): GetFdwRoutineForRelation()
+            if vacuum {
+                if named {
+                    r.notices.push(("WARNING", format!("skipping \"{}\" --- cannot vacuum non-tables or special system tables", names::bare(&t.name))));
+                }
+            } else if named || !rels.is_empty() {
+                crate::foreign::check_reachable(cat, t)?;
+            }
+            continue;
+        }
         let start = std::time::Instant::now();
         if vacuum {
             let rows = storage.scan(txn, t.oid)?;
@@ -5124,6 +5159,9 @@ fn explain_one(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
         let src = TxnRows { storage, txn, catalog: cat };
         let ctx = ExecCtx::new(cat, &src, params, info);
         optimizer::prune_at_start(&mut q.plan, &|e| eval(e, &vec![], &ctx, None).ok());
+    }
+    if let Some(t) = crate::dest::tables(&q).iter().filter_map(|n| cat.scanned(n)).find(|t| t.foreign.is_some()) {
+        crate::foreign::check_reachable(cat, t)?;
     }
     let planning = start.elapsed();
     let reg = b.explain.take().expect("set above");
@@ -5814,6 +5852,9 @@ fn create_index(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, ci:
         return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("cannot create index on relation \"{}\"", ci.table)).with_detail("This operation is not supported for views."));
     }
     let t = lookup(cat, &ci.table)?;
+    if t.foreign.is_some() {
+        return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("cannot create index on relation \"{}\"", names::bare(&ci.table))).with_detail("This operation is not supported for foreign tables."));
+    }
     let (columns, more) = indexing::define(cat, info, t, ci)?;
     let name = match &ci.name {
         Some(n) => {
@@ -6052,6 +6093,9 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
     check_overriding(t, &mut items, i.overriding)?;
     let fire = Firing::new(storage, txn, cat, info, t, &set_column);
     let updates = i.on_conflict.as_ref().is_some_and(|c| c.action == crate::ast::ConflictAction::Update);
+    if !target.instead {
+        crate::foreign::check_reachable(cat, t)?;
+    }
     let hidden = before_statement(storage, txn, cat, info, &fire, if updates { &[Op::Insert, Op::Update] } else { &[Op::Insert] }, param_types, &i.with, || Statement::Insert(i.clone()))?;
     let by_row = fire.as_ref().filter(|f| f.by_row(Op::Insert));
 
@@ -7089,6 +7133,7 @@ fn copy_from(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, st
         Some(t) => t,
         None => cat.tables.get(name).ok_or_else(|| cat.missing(name))?,
     };
+    crate::foreign::check_reachable(cat, t)?;
     if t.matview.is_some() {
         return pg_err!(code::WRONG_OBJECT_TYPE, "cannot copy to materialized view \"{}\"", names::bare(name));
     }
@@ -7479,7 +7524,8 @@ pub(crate) fn table_sql(t: &Table) -> String {
         sql.push_str(&format!(" COMMENTS ({})", items.join(", ")));
     }
     let query = t.matview.as_ref().map_or(String::new(), |m| format!(" MATERIALIZED {}AS {}", if m.populated { "" } else { "EMPTY " }, m.view.query_sql));
-    sql + &options + &query
+    let foreign = t.foreign.as_ref().map_or(String::new(), |f| format!(" FOREIGN {}", crate::sequence::quote_literal(&f.stored())));
+    sql + &options + &foreign + &query
 }
 
 fn inherited_sql(i: &crate::ast::Inherited) -> String {
@@ -7976,6 +8022,9 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 }
                 t.options = new;
             }
+            AlterAction::ForeignOptions { column, options } => {
+                crate::foreign::alter_options(crate::foreign::By { storage, txn, cat, info }, &mut t, column.as_deref(), options)?;
+            }
             AlterAction::SetLogged(on) => {
                 // ATPrepChangePersistence()
                 let bare = names::bare(&t.name);
@@ -8118,6 +8167,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                     notices.push(("NOTICE", cascade_notice(&casc.into_iter().map(|c| c.1).collect::<Vec<_>>())));
                 }
                 crate::statext::column_dropped(storage, txn, cat, old, name)?;
+                crate::foreign::column_dropped(&mut t, name);
                 // generated columns that are computed from it
                 let made: Vec<String> = (0..t.columns.len()).filter(|&k| k != i && crate::generated::uses_any(&t, k, &[name])).map(|k| t.columns[k].name.clone()).collect();
                 if !made.is_empty() {
@@ -8440,6 +8490,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 crate::trigger::rename_column(storage, txn, cat, old.oid, from, to)?;
                 crate::statext::column_renamed(storage, txn, cat, old, from, to)?;
                 crate::publication::column_renamed(storage, txn, cat, old, from, to)?;
+                crate::foreign::column_renamed(&mut t, from, to);
                 crate::statistics::rename_column(storage, txn, old.oid, from, to)?;
                 t.columns[i].name = to.clone();
                 t.rename_comment(crate::catalog::CommentTarget::Column(from.clone()), crate::catalog::CommentTarget::Column(to.clone()));
@@ -8770,6 +8821,14 @@ fn comment_on(storage: &Storage, txn: &Txn, cat: &Catalog, on: &crate::ast::Comm
         O::Role(_) => unreachable!("roles.rs does it"),
         O::Type(_) | O::Domain(_) | O::DomainConstraint(..) => unreachable!("typecmds.rs does these"),
         O::View(_) | O::Function(..) | O::Trigger(..) | O::Rule(..) | O::Policy(..) | O::Statistics(_) | O::Publication(_) => unreachable!(),
+        O::ForeignTable(n) => {
+            let t = table(n)?;
+            if t.foreign.is_none() {
+                return pg_err!(code::WRONG_OBJECT_TYPE, "\"{}\" is not a foreign table", names::bare(n));
+            }
+            (t, T::Table)
+        }
+        O::Table(n) if cat.tables.get(n).is_some_and(|t| t.foreign.is_some()) => return pg_err!(code::WRONG_OBJECT_TYPE, "\"{}\" is not a table", names::bare(n)),
         O::Table(n) | O::MatView(n) => {
             let t = table(n)?;
             if t.matview.is_some() != matches!(on, O::MatView(_)) {
@@ -8858,7 +8917,7 @@ fn alter_index_rename(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Sessio
     let constraint = t.unique.iter().any(|u| u.name == name);
     if constraint {
         // renaming a constraint's index renames the constraint too
-        let a = AlterTableStmt { view: false, matview: false, only: false, table: t.name.clone(), if_exists: false, actions: vec![AlterAction::RenameConstraint { from: name.into(), to: to.into() }] };
+        let a = AlterTableStmt { view: false, foreign: false, matview: false, only: false, table: t.name.clone(), if_exists: false, actions: vec![AlterAction::RenameConstraint { from: name.into(), to: to.into() }] };
         alter_table(storage, txn, cat, info, &a)?;
         return Ok(ExecResult::command("ALTER INDEX"));
     }
@@ -8968,6 +9027,9 @@ fn create_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
         if c.on_commit != OnCommit::None && !names::in_temp(&c.name) {
             return pg_err!(code::INVALID_TABLE_DEFINITION, "ON COMMIT can only be used on temporary tables");
         }
+        if c.foreign.is_some() {
+            crate::foreign::check_definition(c)?;
+        }
         // validate before allocating anything
         let names = schema_constraint_names(cat, names::schema_of(&c.name));
         let mut notices = Vec::new();
@@ -9034,6 +9096,7 @@ fn create_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
             t.fkeys[k].ref_columns = cols;
         }
         lock_referenced(storage, txn, cat, &t.name, &t.fkeys)?;
+        t.foreign = crate::foreign::define(crate::foreign::By { storage, txn, cat, info }, c)?;
         let oid = storage.alloc_oid();
         storage.create_tree(txn, oid)?;
         t.oid = oid;
@@ -9041,7 +9104,7 @@ fn create_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
         crate::sequence::create_column_sequences(storage, &mut t);
         // constraint names and sequences chosen here are stored with the definition
         let has_seq = t.columns.iter().any(|c| c.seq.is_some());
-        let sql = if t.checks.is_empty() && t.fkeys.is_empty() && !has_seq && !family && !t.partitioned() && !t.unique.iter().any(|u| u.exclude) && t.options.is_empty() && !c.source.is_empty() { c.source.clone() } else { table_sql(&t) };
+        let sql = if t.foreign.is_none() && !t.unlogged && t.checks.is_empty() && t.fkeys.is_empty() && !has_seq && !family && !t.partitioned() && !t.unique.iter().any(|u| u.exclude) && t.options.is_empty() && !c.source.is_empty() { c.source.clone() } else { table_sql(&t) };
         catalog_insert(storage, txn, &c.name, oid, &sql, "table")?;
         // every UNIQUE constraint other than the primary key gets an index tree
         for u in t.unique.iter().filter(|u| !u.primary) {
@@ -9058,7 +9121,7 @@ fn create_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
         if matches!(c.on_commit, OnCommit::Delete | OnCommit::Drop) {
             info.temp.on_commit.lock().unwrap_or_else(|e| e.into_inner()).push((oid, c.on_commit));
         }
-        Ok(ExecResult { notices, ..ExecResult::command("CREATE TABLE") })
+        Ok(ExecResult { notices, ..ExecResult::command(if c.foreign.is_some() { "CREATE FOREIGN TABLE" } else { "CREATE TABLE" }) })
 }
 
 #[cfg(test)]

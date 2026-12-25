@@ -277,7 +277,7 @@ pub fn check_attach(cat: &Catalog, t: &Table) -> PgResult<()> {
 /// is_publishable_class()
 pub fn publishable(cat: &Catalog, oid: u32) -> bool {
     let name = match cat.table_by_oid(oid) {
-        Some(t) if t.matview.is_none() && !t.unlogged => &t.name,
+        Some(t) if t.matview.is_none() && t.foreign.is_none() && !t.unlogged => &t.name,
         Some(_) => return false,
         None => match cat.sequences.values().find(|s| s.oid == oid) {
             Some(s) => &s.name,
@@ -533,6 +533,8 @@ fn open<'c>(cat: &'c Catalog, of: &PubTable) -> PgResult<Result<&'c Table, PgErr
             Err(refuse(schema, name, "individual partitions"))
         } else if t.matview.is_some() {
             Err(refuse(schema, name, "materialized views"))
+        } else if t.foreign.is_some() {
+            Err(refuse(schema, name, "foreign tables"))
         } else if names::in_temp(key) {
             Err(refuse(schema, name, "temporary tables"))
         } else if t.unlogged {

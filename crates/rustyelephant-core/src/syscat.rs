@@ -1392,8 +1392,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("relchecks", i2(tb.checks.len() as i64)),
                     ("relnamespace", o(ns_oid(cat, &tb.name))),
                     ("relowner", o(ROLE_OID)),
-                    ("relam", o(if tb.partitioned() { 0 } else { AM_HEAP })),
-                    ("relfilenode", o(if tb.partitioned() { 0 } else { tb.oid })),
+                    ("relam", o(if tb.partitioned() || tb.foreign.is_some() { 0 } else { AM_HEAP })),
+                    ("relfilenode", o(if tb.partitioned() || tb.foreign.is_some() { 0 } else { tb.oid })),
                     ("relispartition", b(tb.bound.is_some())),
                     ("relhassubclass", b(cat.children.contains_key(&tb.oid))),
                     ("relpartbound", if tb.bound.is_some() { t(format!("{{PARTITIONBOUND :relid {}}}", tb.oid)) } else { Datum::Null }),
@@ -1406,7 +1406,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("reltype", o(crate::pgtype::row_type(tb.oid))),
                     ("relrowsecurity", b(crate::policy::flags(cat, tb.oid).0)),
                     ("relforcerowsecurity", b(crate::policy::flags(cat, tb.oid).1)),
-                    ("relkind", t(if tb.partitioned() { "p" } else if tb.matview.is_some() { "m" } else { "r" })),
+                    ("relkind", t(if tb.partitioned() { "p" } else if tb.matview.is_some() { "m" } else if tb.foreign.is_some() { "f" } else { "r" })),
                     ("relhasrules", b(tb.matview.is_some() || !crate::rules::of(cat, tb.oid).is_empty())),
                     ("relnatts", i2(tb.columns.len() as i64)),
                     ("relispopulated", b(tb.matview.as_ref().is_none_or(|m| m.populated))),
@@ -1501,6 +1501,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         (PC, "pg_attribute") => {
             // of the next column: STORAGE and COMPRESSION
             let large = std::cell::Cell::new(crate::catalog::LargeValues::default());
+            // and OPTIONS of a foreign table's
+            let options = std::cell::Cell::new(Datum::Null);
             let mut attr = |relid: u32, num: usize, name: &str, ty: &DataType, notnull: bool, hasdef: bool, identity: Option<char>, inh: crate::ast::Inherited| {
                 let (len, byval, align) = type_len(ty);
                 let ty_oid = match ty {
@@ -1528,12 +1530,16 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("attinhcount", i2(inh.count as i64)),
                     ("attstattarget", i2(-1)),
                     ("attcollation", o(collation_of(ty))),
+                    ("attfdwoptions", options.replace(Datum::Null)),
                 ]);
             };
             for tb in cat.tables.values() {
                 for (i, c) in tb.columns.iter().enumerate() {
                     let hasdef = has_default(c);
                     large.set(c.large);
+                    if let Some(f) = &tb.foreign {
+                        options.set(crate::foreign::shown(f.column(&c.name)));
+                    }
                     attr(tb.oid, i + 1, &c.name, &c.ty, c.not_null, hasdef, c.identity.or(c.generated), c.inh.column);
                 }
                 for ix in table_indexes(tb) {
@@ -1973,6 +1979,12 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             for x in &cat.statexts {
                 x.comment.iter().for_each(|c| d(x.oid, 3381, 0, c));
             }
+            for x in &cat.foreign.wrappers {
+                x.comment.iter().for_each(|c| d(x.oid, 2328, 0, c));
+            }
+            for x in &cat.foreign.servers {
+                x.comment.iter().for_each(|c| d(x.oid, 1417, 0, c));
+            }
             for x in &cat.publications {
                 x.comment.iter().for_each(|c| d(x.oid, 6104, 0, c));
             }
@@ -2257,6 +2269,14 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     crate::pgtype::named_in(&e.to_sql()).into_iter().for_each(|u| dep(3381, s.oid, 1247, u, 0, "n"));
                 }
                 dep(3381, s.oid, 2615, ns_oid(cat, &s.key), 0, "n");
+            }
+            for w in &cat.foreign.wrappers {
+                [w.handler, w.validator, w.connection].into_iter().filter(|f| *f >= 16384).for_each(|f| dep(2328, w.oid, 1255, f, 0, "n"));
+            }
+            cat.foreign.servers.iter().for_each(|s| dep(1417, s.oid, 2328, s.wrapper, 0, "n"));
+            cat.foreign.mappings.iter().for_each(|m| dep(1418, m.oid, 1417, m.server, 0, "n"));
+            for tb in cat.tables.values() {
+                tb.foreign.iter().for_each(|f| dep(1259, tb.oid, 1417, f.server, 0, "n"));
             }
             for p in &cat.publications {
                 for m in &p.tables {
@@ -2636,7 +2656,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             push(vec![("oid", o(1664)), ("spcname", t("pg_global")), ("spcowner", o(ROLE_OID))]);
         }
         (PC, "pg_tables") => {
-            for tb in cat.tables.values().filter(|x| x.matview.is_none()) {
+            for tb in cat.tables.values().filter(|x| x.matview.is_none() && x.foreign.is_none()) {
                 push(vec![("schemaname", t(names::schema_of(&tb.name))), ("tablename", t(names::bare(&tb.name))), ("tableowner", t(&user)), ("tablespace", Datum::Null), ("hasindexes", b(!table_indexes(tb).is_empty())), ("hastriggers", b(has_triggers(cat, tb.oid, Some(tb)))), ("rowsecurity", b(crate::policy::flags(cat, tb.oid).0))]);
             }
             for d in rels().iter().filter(|d| d.kind == 'r') {
@@ -3305,6 +3325,45 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 ]);
             }
         }
+        (PC, "pg_foreign_data_wrapper") => {
+            for w in &cat.foreign.wrappers {
+                push(vec![
+                    ("oid", o(w.oid)),
+                    ("fdwname", t(&w.name)),
+                    ("fdwhandler", o(w.handler)),
+                    ("fdwvalidator", o(w.validator)),
+                    ("fdwconnection", o(w.connection)),
+                    ("fdwacl", Datum::Null),
+                    ("fdwoptions", crate::foreign::shown(&w.options)),
+                ]);
+            }
+        }
+        (PC, "pg_foreign_server") => {
+            let maybe = |s: &Option<String>| s.as_ref().map_or(Datum::Null, t);
+            for s in &cat.foreign.servers {
+                push(vec![
+                    ("oid", o(s.oid)),
+                    ("srvname", t(&s.name)),
+                    ("srvfdw", o(s.wrapper)),
+                    ("srvtype", maybe(&s.ty)),
+                    ("srvversion", maybe(&s.version)),
+                    ("srvacl", Datum::Null),
+                    ("srvoptions", crate::foreign::shown(&s.options)),
+                ]);
+            }
+        }
+        (PC, "pg_user_mapping") => {
+            for m in &cat.foreign.mappings {
+                push(vec![("oid", o(m.oid)), ("umuser", o(m.user)), ("umserver", o(m.server)), ("umoptions", crate::foreign::shown(&m.options))]);
+            }
+        }
+        (PC, "pg_foreign_table") => {
+            for tb in cat.tables.values() {
+                if let Some(f) = &tb.foreign {
+                    push(vec![("ftrelid", o(tb.oid)), ("ftserver", o(f.server)), ("ftoptions", crate::foreign::shown(&f.options))]);
+                }
+            }
+        }
         (PC, "pg_publication") => {
             for p in &cat.publications {
                 push(vec![
@@ -3662,6 +3721,7 @@ pub enum CatFunc {
     /// col_description, obj_description, shobj_description: no comments here
     Description,
     RelationIsPublishable,
+    FdwValidator,
     /// functions that return NULL for every object this server has
     AlwaysNull,
     /// has_*_privilege()
@@ -4000,6 +4060,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
         }
         F::LastVal => Datum::Int8(crate::sequence::lastval(sess, cat)?),
         F::Description | F::AlwaysNull => Datum::Null,
+        F::FdwValidator => crate::foreign::call_validator(&args)?,
         F::RelationIsPublishable => {
             let o = oid_arg(0);
             if cat.table_by_oid(o).is_none() && cat.views.values().all(|v| v.oid != o) && cat.sequences.values().all(|s| s.oid != o) && find_index(cat, o).is_none() && by_oid(o).is_none() {
@@ -4673,6 +4734,7 @@ mod tests {
             options: vec![],
             replident: 'd',
             unlogged: false,
+            foreign: None,
             matview: None,
         };
         cat.tables.insert(tb.name.clone(), tb);

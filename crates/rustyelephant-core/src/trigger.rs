@@ -270,7 +270,7 @@ pub fn view_table(v: &View) -> Table {
         not_null_name: None,
         inh: Default::default(), large: Default::default(),
     };
-    Table { name: v.name.clone(), oid: v.oid, columns: v.columns.iter().map(column).collect(), unique: vec![], indexes: vec![], checks: vec![], fkeys: vec![], comments: Default::default(), parents: vec![], partition_by: None, bound: None, pk_invalid: false, options: vec![], replident: 'd', unlogged: false, matview: None }
+    Table { name: v.name.clone(), oid: v.oid, columns: v.columns.iter().map(column).collect(), unique: vec![], indexes: vec![], checks: vec![], fkeys: vec![], comments: Default::default(), parents: vec![], partition_by: None, bound: None, pk_invalid: false, options: vec![], replident: 'd', unlogged: false, foreign: None, matview: None }
 }
 
 /// The columns a condition refers to: is it NEW, the column's name (None:
@@ -330,6 +330,18 @@ pub fn create(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, s
         TargetRel::Table(t) => {
             if t.matview.is_some() {
                 return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("relation \"{}\" cannot have triggers", s.table)).with_detail("This operation is not supported for materialized views."));
+            }
+            if t.foreign.is_some() {
+                let foreign = |d: &str| Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is a foreign table", crate::names::bare(&s.table))).with_detail(d));
+                if instead {
+                    return foreign("Foreign tables cannot have INSTEAD OF triggers.");
+                }
+                if s.constraint {
+                    return foreign("Foreign tables cannot have constraint triggers.");
+                }
+                if !s.referencing.is_empty() {
+                    return foreign("Triggers on foreign tables cannot have transition tables.");
+                }
             }
             if instead {
                 return Err(wrong("Tables cannot have INSTEAD OF triggers."));

@@ -35,7 +35,7 @@ pub struct Checks {
 /// A table with VALUE as its column
 pub fn value_table(base: &DataType) -> Table {
     let c = Column { name: "value".into(), ty: base.clone(), not_null: false, default: None, generated: None, serial: false, identity: None, seq: None, not_null_name: None, inh: Default::default(), large: Default::default() };
-    Table { name: String::new(), oid: 0, columns: vec![c], unique: vec![], indexes: vec![], checks: vec![], fkeys: vec![], comments: Default::default(), parents: vec![], partition_by: None, bound: None, pk_invalid: false, options: vec![], replident: 'd', unlogged: false, matview: None }
+    Table { name: String::new(), oid: 0, columns: vec![c], unique: vec![], indexes: vec![], checks: vec![], fkeys: vec![], comments: Default::default(), parents: vec![], partition_by: None, bound: None, pk_invalid: false, options: vec![], replident: 'd', unlogged: false, foreign: None, matview: None }
 }
 
 /// The CHECK expression of a domain, over a row of VALUE alone

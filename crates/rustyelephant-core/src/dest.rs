@@ -60,6 +60,13 @@ pub fn only_reads(q: &Query) -> Option<Vec<String>> {
     (!found.waits).then_some(found.tables)
 }
 
+/// The tables that it reads
+pub fn tables(q: &Query) -> Vec<String> {
+    let mut found = Found { tables: vec![], waits: false };
+    found.plan(&q.plan);
+    found.tables
+}
+
 struct Found {
     tables: Vec<String>,
     waits: bool,

@@ -744,6 +744,7 @@ static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
     ("pg_get_constraintdef_ext", C::GetConstraintDef, Declared),
     ("pg_get_serial_sequence", C::GetSerialSequence, Declared),
     ("pg_relation_is_publishable", C::RelationIsPublishable, Declared),
+    ("postgresql_fdw_validator", C::FdwValidator, Declared),
     // no statistics objects
     ("pg_get_statisticsobjdef_columns", C::StatisticsColumns, Declared),
     ("pg_get_statisticsobjdef", C::StatisticsDef, Declared),
@@ -893,10 +894,6 @@ pub fn lookup(prosrc: &str) -> Option<Builtin> {
     }
     if let Some((u, r)) = crate::aclcat::has_role_args(prosrc) {
         return Some(Builtin { func: Impl::Cat(C::HasRole(u, r)), args: ArgMode::Declared });
-    }
-    // (there are no such objects)
-    if matches!(prosrc, "has_foreign_data_wrapper_privilege_id" | "has_server_privilege_id" | "has_foreign_data_wrapper_privilege_id_id" | "has_server_privilege_id_id" | "has_foreign_data_wrapper_privilege_name_id" | "has_server_privilege_name_id") {
-        return Some(Builtin { func: Impl::Cat(C::AlwaysNull), args: ArgMode::Declared });
     }
     if let Some(what) = crate::sysfuncs::statistic(prosrc) {
         return Some(Builtin { func: Impl::Cat(C::Statistic(what)), args: ArgMode::Declared });
