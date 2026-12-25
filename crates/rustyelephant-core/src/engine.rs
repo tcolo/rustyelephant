@@ -2115,6 +2115,21 @@ fn rows_by_index_ranges(storage: &Storage, txn: &Txn, t: &Table, index: &str, ra
 }
 
 impl Session {
+    /// PreventInTransactionBlock(): the error ends the transaction
+    fn not_in_block(&mut self, what: &str) -> PgError {
+        if let Some(mut t) = self.txn.take() {
+            let failed = t.failed;
+            if !failed {
+                self.fail_txn(&mut t);
+            }
+            self.txn = Some(t);
+            if failed {
+                return PgError::new(code::IN_FAILED_SQL_TRANSACTION, "current transaction is aborted, commands ignored until end of transaction block");
+            }
+        }
+        PgError::new(code::ACTIVE_SQL_TRANSACTION, format!("{what} cannot run inside a transaction block"))
+    }
+
     /// ProcNumber: pg_temp_N is its schema
     pub fn number(&self) -> i32 {
         self.info.temp.schema.strip_prefix("pg_temp_").and_then(|n| n.parse().ok()).unwrap_or(-1)
@@ -3154,14 +3169,14 @@ impl Session {
                 return Ok(ExecResult::command("ROLLBACK"));
             }
             Statement::AlterTable(a) if self.txn.as_ref().is_some_and(|t| !t.implicit) && a.actions.iter().any(|x| matches!(x, AlterAction::DetachPartition { concurrently: true, .. })) => {
-                return pg_err!(code::ACTIVE_SQL_TRANSACTION, "ALTER TABLE ... DETACH CONCURRENTLY cannot run inside a transaction block");
+                return Err(self.not_in_block("ALTER TABLE ... DETACH CONCURRENTLY"));
             }
             Statement::Vacuum { vacuum: true, .. } if self.txn.as_ref().is_some_and(|t| !t.implicit) => {
-                return pg_err!(code::ACTIVE_SQL_TRANSACTION, "VACUUM cannot run inside a transaction block");
+                return Err(self.not_in_block("VACUUM"));
             }
             Statement::Utility { tag } => {
                 if tag == "DISCARD ALL" && self.txn.as_ref().is_some_and(|t| !t.implicit) {
-                    return pg_err!(code::ACTIVE_SQL_TRANSACTION, "DISCARD ALL cannot run inside a transaction block");
+                    return Err(self.not_in_block("DISCARD ALL"));
                 }
                 if tag == "DISCARD ALL" {
                     // DiscardAll()

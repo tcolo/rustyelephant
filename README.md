@@ -54,6 +54,7 @@ counters: the WAL is replayed on startup.
 | Row-level WAL | Each commit writes its row changes as one group with a checksum and syncs before acknowledging. A torn tail is detected and ignored (`wal.rs`). |
 | Copy-on-write checkpoints | Changed pages, and the parents that point to them, go to blocks that the current image doesn't use. Per-tree map files hold the root and used blocks, and an atomically replaced `control` file makes the new image current. A crash at any point leaves a consistent image plus WAL. Files of tables whose drop recovery redoes stay until the next checkpoint, since the current image still names them, so a second crash during recovery's aftermath loads the same image again. |
 | Secondary indexes | Each index is its own tree. An entry is the indexed values followed by the primary key, with no payload, and entries are versioned like rows. A lookup finds entries, then fetches rows by primary key. Every UNIQUE constraint gets an index, and uniqueness is checked against the newest entries: a live one is a violation, and one written by a running transaction means waiting for it. |
+| TOAST | Each table with large values has a second tree for them. A row of more than 2 kB has its largest values compressed (PostgreSQL's pglz); if that is not enough, they move to the TOAST tree in chunks of 2 kB, keyed by primary key, column, version and number of the chunk. Chunks go through the undo log and the WAL like rows, before their row, so rollback, snapshots and recovery need nothing else. An update that leaves a large value alone does not touch its chunks. Scans read only the large values of the columns that a query needs. `STORAGE`, `COMPRESSION pglz` and `toast_tuple_target` work as in PostgreSQL (`toast.rs`, `pglz.rs`). |
 | System trees | Table and index definitions live in a catalog tree, so CREATE, DROP and TRUNCATE TABLE and CREATE and DROP INDEX are transactional. |
 
 Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
@@ -63,8 +64,7 @@ Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
 - lock-free page reads (one engine-wide lock for now)
 - page chunks and high keys
 - persisting the undo log (checkpoint images hold committed versions only, so recovery is plain redo)
-- compression
-- TOAST (rows must fit in half a page)
+- compression of pages
 - parallel WAL apply
 
 ## Layout
@@ -215,7 +215,7 @@ Not yet: GIN and BRIN, GiST and SP-GiST for other types (text, inet), and a GiST
 - **Hashes:** `md5`, `sha224`, `sha256`, `sha384`, `sha512`, `crc32`, `crc32c`.
 - **Casts:** to and from text (through the type's input and output), and to and from `int2` / `int4` / `int8` (big-endian bytes).
 - **Wire and storage:** binary parameters and results are the raw bytes (bytearecv / byteasend); text parameters go through byteain. Values are stored as their bytes, in tables, indexes (bytea primary keys) and arrays, and round-trip through COPY and pg_dump in every format.
-- **Not yet:** values larger than a row can hold (TOAST, see Known gaps), and the `uuid` casts (no uuid type yet).
+- **Not yet:** the `uuid` casts (no uuid type yet).
 
 ## Views
 
@@ -887,7 +887,7 @@ order ordered aggregates impose; `ruleutils.sql` covers how pg_get_expr, informa
 queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their
-errors; `functions.sql`, `function_catalog.sql` and `function_effects.sql` cover functions and procedures: calls and errors, the catalogs and dependencies, what they change and see; `schemas.sql` and `schema_objects.sql` cover schemas, the search path, and renaming and moving what is in them; `types_basic.sql`, `types_domain.sql` and `types_row.sql` cover enums, domains and composite types: their errors, dependencies and changes, rows of tables as values, and all of them in functions, views, json and COPY; `roles_basic.sql`, `roles_privileges.sql`, `roles_catalog.sql` and `roles_checks.sql` cover roles: their commands and memberships, privileges and owners, the catalogs and information schema as different roles see them, and what each statement needs; `plpgsql.sql` and `plpgsql_control.sql` (PostgreSQL's own file) cover PL/pgSQL; `function_visibility.sql` covers what a function sees of the functions it calls; `array_input.sql` covers array literals and their errors; `arrays.sql` covers arrays of several dimensions, slices and what can be done with them; `not_null_not_valid.sql` covers NOT NULL constraints that are NOT VALID; `returning_old_new.sql` covers old and new in RETURNING: every statement, their names, whole rows, subqueries, views and the errors; `merge.sql` covers MERGE: its actions, sources, RETURNING and merge_action(), conditions that hold without a source row, rows met twice, constraints, identity columns, views, WITH, the errors, and hashed right and full joins; `table_options.sql` covers the storage parameters of CREATE TABLE; `modifying_with.sql` covers INSERT, UPDATE and DELETE inside WITH: what each part sees, rows and keys that two parts change, order, constraints, failures, savepoints, CREATE TABLE AS, COPY, prepared statements, EXPLAIN and the errors; `update_from.sql` covers UPDATE ... FROM, DELETE ... USING, WITH in front of INSERT, UPDATE and DELETE, and multiple-column SET; `transaction_modes.sql` covers isolation levels, read-only transactions and their settings; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
+errors; `functions.sql`, `function_catalog.sql` and `function_effects.sql` cover functions and procedures: calls and errors, the catalogs and dependencies, what they change and see; `schemas.sql` and `schema_objects.sql` cover schemas, the search path, and renaming and moving what is in them; `types_basic.sql`, `types_domain.sql` and `types_row.sql` cover enums, domains and composite types: their errors, dependencies and changes, rows of tables as values, and all of them in functions, views, json and COPY; `roles_basic.sql`, `roles_privileges.sql`, `roles_catalog.sql` and `roles_checks.sql` cover roles: their commands and memberships, privileges and owners, the catalogs and information schema as different roles see them, and what each statement needs; `plpgsql.sql` and `plpgsql_control.sql` (PostgreSQL's own file) cover PL/pgSQL; `function_visibility.sql` covers what a function sees of the functions it calls; `toast.sql` covers large values and the STORAGE and COMPRESSION of columns; `array_input.sql` covers array literals and their errors; `arrays.sql` covers arrays of several dimensions, slices and what can be done with them; `not_null_not_valid.sql` covers NOT NULL constraints that are NOT VALID; `returning_old_new.sql` covers old and new in RETURNING: every statement, their names, whole rows, subqueries, views and the errors; `merge.sql` covers MERGE: its actions, sources, RETURNING and merge_action(), conditions that hold without a source row, rows met twice, constraints, identity columns, views, WITH, the errors, and hashed right and full joins; `table_options.sql` covers the storage parameters of CREATE TABLE; `modifying_with.sql` covers INSERT, UPDATE and DELETE inside WITH: what each part sees, rows and keys that two parts change, order, constraints, failures, savepoints, CREATE TABLE AS, COPY, prepared statements, EXPLAIN and the errors; `update_from.sql` covers UPDATE ... FROM, DELETE ... USING, WITH in front of INSERT, UPDATE and DELETE, and multiple-column SET; `transaction_modes.sql` covers isolation levels, read-only transactions and their settings; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
 columns, views on views, check options, view defaults, RETURNING, the catalogs and EXPLAIN; `system_views.sql` and `system_settings.sql` cover the statistics views, information_schema, settings, cursors and prepared statements; `catalog.sql` covers psql's describe commands,
 catalog and information_schema queries, arrays, reg* types and
 set-returning functions; `alter_savepoint.sql` covers ALTER TABLE (including
@@ -924,7 +924,10 @@ The constraint check compares SQLAlchemy's reflection of foreign keys and
 CHECK constraints. The window check runs window queries with bound
 frame offsets and lag defaults over the extended protocol, in text and binary.
 The bytea check sends Python bytes as binary parameters and reads bytea back in
-text, binary and escape formats, in arrays and through COPY. The pipeline check
+text, binary and escape formats, in arrays and through COPY. The TOAST check
+(`toast_check.py`) compares random changes of tables with values of up to 250 kB,
+and with `race` it lets sessions change and read such values at the same time.
+The pipeline check
 covers the extended protocol's pipelines: an error discards the messages up to
 the next Sync, the statements before a Sync run in one implicit transaction
 (a failure rolls them all back, a deferred constraint fails at the Sync), and
@@ -972,6 +975,7 @@ The server's allocator does the counting (`memory.rs`, over [mimalloc](https://g
 - **Isolation:** SERIALIZABLE behaves like REPEATABLE READ (no SSI).
 - **Not implemented yet:**
   - types: uuid, xid, money, inet
+  - values of more than 4 kB in an index, also if they could be compressed; lz4; `pg_column_compression()`, `pg_column_size()` of columns, and the `pg_toast` relations
   - primary keys that are INITIALLY DEFERRED
   - `UNLOGGED` tables (the word is accepted, the table is an ordinary one)
   - `WHERE CURRENT OF`, COPY of INSERT, UPDATE, DELETE or MERGE with RETURNING, system columns other than `tableoid`, COPY's BINARY and JSON formats; SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference, except those that change data, which run once)
