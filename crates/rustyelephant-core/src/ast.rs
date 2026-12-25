@@ -439,6 +439,8 @@ pub struct WithClause {
 pub struct Cte {
     pub name: String,
     pub columns: Vec<String>,
+    /// [NOT] MATERIALIZED; None: not said
+    pub materialized: Option<bool>,
     pub query: Box<SelectStmt>,
     /// INSERT, UPDATE, DELETE or MERGE instead of the query
     pub dml: Option<Box<Statement>>,
@@ -512,9 +514,10 @@ pub enum FromItem {
     Table { name: String, alias: Option<String>, col_aliases: Vec<String>, loc: Loc, only: bool },
     /// alias is empty for an unaliased subquery (allowed since PostgreSQL 16)
     Subquery { query: Box<SelectStmt>, alias: String, col_aliases: Vec<String>, lateral: bool },
-    /// `natural`: NATURAL join, whose USING list is the common column names
-    /// `alias`: (a JOIN b ...) AS x (c, d); `using_alias`: USING (...) AS x
-    Join { kind: JoinKind, left: Box<FromItem>, right: Box<FromItem>, on: Option<Expr>, using: Vec<String>, natural: bool, alias: Option<(String, Vec<String>)>, using_alias: Option<String> },
+    /// `natural`: NATURAL join, whose USING list is the common column names,
+    /// and where the word is
+    /// `alias`: (a JOIN b ...) AS x (c, d), and where; `using_alias`: USING (...) AS x
+    Join { kind: JoinKind, left: Box<FromItem>, right: Box<FromItem>, on: Option<Expr>, using: Vec<String>, natural: Option<Loc>, alias: Option<(String, Vec<String>, Loc)>, using_alias: Option<String> },
     /// set-returning function in FROM: generate_series(1, 3) AS g(x)
     Function { name: String, args: Vec<Expr>, alias: Option<String>, col_aliases: Vec<String>, col_defs: Vec<(String, TypeName, Loc)>, ordinality: bool, loc: Loc },
 }

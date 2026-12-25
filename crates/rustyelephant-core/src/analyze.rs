@@ -52,6 +52,8 @@ struct RangeEntry {
     bad_join: bool,
     /// a join's alias: how far before each column the one is that it is
     back: Vec<usize>,
+    /// and its place in Trace::joins
+    traced: Option<usize>,
 }
 
 /// The row locks a query level is asked for from above, for all its tables
@@ -84,6 +86,8 @@ struct CteDef {
     dml: Option<Box<ast::Statement>>,
     result: Option<ast::CteResult>,
     running: bool,
+    /// something refers to it
+    used: bool,
     /// while its recursive term is being analyzed: the work table and the
     /// non-recursive term's columns (usize::MAX: while the non-recursive
     /// term is analyzed, where a reference is an error)
@@ -230,7 +234,7 @@ pub struct Binder<'a> {
     inlining: Vec<u32>,
     /// what is analyzed is no part of a function's text: its variables
     /// mean nothing here
-    no_vars: bool,
+    pub no_vars: bool,
     /// EXPLAIN: what the call just inlined became
     inlined: Option<Node>,
     /// the privileges needed on the relations, where that matters
@@ -254,7 +258,7 @@ pub struct Binder<'a> {
     /// win_forbid outside the FILTER clauses being analyzed
     filters: Vec<Option<&'static str>>,
     /// a function in FROM is called
-    no_inline: bool,
+    pub no_inline: bool,
     call_at: Option<usize>,
     /// the operand of the CASE being built (CaseTestExpr)
     case_test: Vec<Option<BExpr>>,
@@ -283,6 +287,8 @@ pub struct Binder<'a> {
     policies: Vec<u32>,
     /// CREATE VIEW: the place of each `*` in the text, and its columns
     pub stars: Option<Vec<(usize, usize, String)>>,
+    /// what the names in the query refer to (see colrefs.rs)
+    pub trace: Option<crate::colrefs::Trace>,
     /// EXPLAIN: a record of the expressions
     pub explain: Option<crate::explain::Registry>,
     /// and what aggregates, window functions and constant expressions in
@@ -312,7 +318,7 @@ type InlineArgs = (Vec<Typed>, usize, Option<std::sync::Arc<crate::functions::Fn
 
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, session: &'a SessionInfo, param_hints: &[Option<DataType>]) -> Self {
-        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), called_by_operator: Default::default(), inlining: Vec::new(), inlined: None, no_vars: false, needs: Vec::new(), recording: !catalog.sec.allows_all(session.me.role), as_role: None, below: 0, called: Default::default(), keyed: Default::default(), set_at: None, srfs: (0, None), filters: Vec::new(), no_inline: false, call_at: None, case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), modifying_with: false, keep_virtual: false, secure: true, policies: Vec::new(), view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None, locking: Vec::new(), pushed_lock: None, marks_up: Vec::new(), lock_node: false }
+        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), called_by_operator: Default::default(), inlining: Vec::new(), inlined: None, no_vars: false, needs: Vec::new(), recording: !catalog.sec.allows_all(session.me.role), as_role: None, below: 0, called: Default::default(), keyed: Default::default(), set_at: None, srfs: (0, None), filters: Vec::new(), no_inline: false, call_at: None, case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, next_worktable: 0, hidden_ctes: Vec::new(), modifying_with: false, keep_virtual: false, secure: true, policies: Vec::new(), view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None, trace: None, locking: Vec::new(), pushed_lock: None, marks_up: Vec::new(), lock_node: false }
     }
 
     /// For the expressions and queries of the catalog
@@ -355,10 +361,12 @@ impl<'a> Binder<'a> {
         inner.policies = std::mem::take(&mut self.policies);
         inner.next_worktable = self.next_worktable;
         inner.explain = self.explain.take();
+        inner.trace = self.trace.take();
         inner.push_table_scope(t, Some(called));
         inner.set_expr_kind("policy expressions");
         let r = inner.bind_bool(e, "POLICY");
         self.explain = inner.explain;
+        self.trace = inner.trace.take();
         self.policies = inner.policies;
         self.next_worktable = inner.next_worktable;
         let at = self.needs.len();
@@ -403,7 +411,7 @@ impl<'a> Binder<'a> {
                 reg.add_virtual(r, &[]);
             }
             next = match v.query.from.as_slice() {
-                [FromItem::Table { name, .. }] => self.catalog.views.get(name),
+                [FromItem::Table { name, .. }] => self.catalog.views.get(names::settle(name)),
                 _ => None,
             };
         }
@@ -659,7 +667,7 @@ impl<'a> Binder<'a> {
             offset: 0,
             scalar: false,
             nullable: false,
-            marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![],
+            marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None,
         });
         s.width = v.columns.len();
         self.scopes.push(s);
@@ -720,7 +728,7 @@ impl<'a> Binder<'a> {
                 // the source's columns come first in a *
                 s.entries.rotate_left(1);
                 let col = ScopeCol { name: "merge_action".into(), ty: DataType::Text, hidden: true, attnum: None };
-                s.entries.push(RangeEntry { alias: MERGE.into(), table_oid: None, cols: vec![col], offset, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![] });
+                s.entries.push(RangeEntry { alias: MERGE.into(), table_oid: None, cols: vec![col], offset, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None });
                 offset += 1;
             }
             // addNSItemForReturning(): only for qualified names
@@ -858,7 +866,12 @@ impl<'a> Binder<'a> {
             self.pushed_lock = lock.map(|l| PushedLock { up: false, ..l });
             let mut inner = s.clone();
             inner.with = None;
-            let r = r.and_then(|()| self.bind_query(&inner, resolve));
+            let mut r = r.and_then(|()| self.bind_query(&inner, resolve));
+            if r.is_ok() && w.outer.is_none()
+                && let Err(e) = self.unused_ctes(base)
+            {
+                r = Err(e);
+            }
             self.ctes.truncate(base);
             return r;
         }
@@ -869,6 +882,28 @@ impl<'a> Binder<'a> {
             }
         }
         Ok(q)
+    }
+
+    /// The WITH queries that nothing refers to are analyzed too, but not
+    /// run: their tables and functions need no privileges
+    fn unused_ctes(&mut self, base: usize) -> PgResult<()> {
+        for k in (base..self.ctes.len()).rev() {
+            if self.ctes[k].used || self.ctes[k].dml.is_some() {
+                continue;
+            }
+            self.ctes[k].used = true;
+            let was = (self.needs.len(), self.called.clone(), self.called_by_operator.clone(), self.keyed.clone(), self.explain.take(), self.lock_node);
+            let r = self.without_siblings(|b| b.bind_cte(k));
+            self.needs.truncate(was.0);
+            (self.called, self.called_by_operator, self.keyed, self.explain, self.lock_node) = (was.1, was.2, was.3, was.4, was.5);
+            let columns = r?.columns.len();
+            let c = &self.ctes[k];
+            if c.columns.len() > columns {
+                let e = PgError::new(code::INVALID_COLUMN_REFERENCE, format!("WITH query \"{}\" has {columns} columns available but {} columns specified", c.name, c.columns.len()));
+                return Err(errpos(e, c.loc.get()));
+            }
+        }
+        Ok(())
     }
 
     /// Bind without resolving unknown output columns (UNION arms).
@@ -978,6 +1013,7 @@ impl<'a> Binder<'a> {
             dml: c.dml.clone(),
             result: c.result.clone(),
             running: c.result.is_some(),
+            used: false,
             worktable: None,
         };
         if let Some(o) = &w.outer {
@@ -1477,7 +1513,8 @@ impl<'a> Binder<'a> {
         let Some((op, all, right_stmt)) = &s.set_op else { unreachable!() };
         let (op, all) = (*op, *all);
         let left = if s.values.is_empty() { self.bind_select_arm(s, false, None)? } else { self.bind_values(s, false)? };
-        let right = self.bind_select_raw(right_stmt)?;
+        // (it may have a WITH clause of its own)
+        let right = if right_stmt.with.is_some() { self.bind_query(right_stmt, false)? } else { self.bind_select_raw(right_stmt)? };
         let opname = match op {
             ast::SetOp::Union => "UNION",
             ast::SetOp::Intersect => "INTERSECT",
@@ -1643,7 +1680,7 @@ impl<'a> Binder<'a> {
                     .iter()
                     .map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: None })
                     .collect(),
-                offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![],
+                offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None,
             });
             scope.width = columns.len();
             scope.mode = Mode::NoAgg("ORDER BY");
@@ -1860,6 +1897,7 @@ impl<'a> Binder<'a> {
         match item {
             FromItem::Table { name, alias, col_aliases, loc, .. } if self.ctes.iter().any(|c| &c.name == name) => {
                 let k = self.ctes.iter().rposition(|c| &c.name == name).unwrap();
+                self.ctes[k].used = true;
                 let cte = self.ctes[k].clone();
                 let (plan, mut cols) = match &cte.worktable {
                     Some((usize::MAX, _)) => {
@@ -1908,7 +1946,7 @@ impl<'a> Binder<'a> {
                 }
                 let scols: Vec<ScopeCol> = cols.iter().map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: None }).collect();
                 let width = scols.len();
-                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols: scols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![] };
+                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols: scols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 let mut plan = plan;
                 if let Plan::WorkTableScan { rel, .. } | Plan::SubqueryScan { rel, .. } = &mut plan {
@@ -1923,7 +1961,7 @@ impl<'a> Binder<'a> {
                 let t = self.session.transitions.iter().find(|t| t.name == *name).expect("found").clone();
                 let cols: Vec<ScopeCol> = t.columns.iter().map(|(n, ty)| ScopeCol { name: n.clone(), ty: ty.clone(), hidden: false, attnum: None }).collect();
                 let width = cols.len();
-                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![] };
+                let mut ent = RangeEntry { alias: alias.clone().unwrap_or_else(|| name.clone()), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 Ok((Plan::Values { rows: (*t.rows).clone(), rel: ent.rel(name) }, vec![ent], width))
             }
@@ -1943,7 +1981,7 @@ impl<'a> Binder<'a> {
                             .enumerate()
                             .map(|(i, (n, ty))| ScopeCol { name: n.clone(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) })
                             .collect(),
-                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![],
+                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None,
                     };
                     apply_col_aliases(&mut ent, col_aliases)?;
                     ent.perm = self.need(def.oid, def.name, if def.kind == 'v' { crate::acl::Kind::View } else { crate::acl::Kind::Table }, cols.iter().map(|c| c.0.clone()).collect(), false);
@@ -1983,7 +2021,9 @@ impl<'a> Binder<'a> {
                         });
                         // (what CREATE VIEW notes is about its own text)
                         let stars = system.as_ref().and_then(|_| self.stars.take());
+                        let trace = self.trace.take();
                         let r = self.bind_select(&v.query);
+                        self.trace = trace;
                         if stars.is_some() {
                             self.stars = stars;
                         }
@@ -2029,7 +2069,7 @@ impl<'a> Binder<'a> {
                         alias: alias.clone().unwrap_or_else(|| names::bare(name).to_string()),
                         table_oid: Some(v.oid),
                         cols: v.columns.iter().enumerate().map(|(i, (cn, ty))| ScopeCol { name: cn.clone(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) }).collect(),
-                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![],
+                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None,
                     };
                     apply_col_aliases(&mut ent, col_aliases)?;
                     let width = n + marks.iter().map(|m| m.key.len()).sum::<usize>();
@@ -2048,7 +2088,7 @@ impl<'a> Binder<'a> {
                         alias: alias.clone().unwrap_or_else(|| names::bare(name).to_string()),
                         table_oid: Some(s.oid),
                         cols: cols.iter().enumerate().map(|(i, (n, ty))| ScopeCol { name: n.to_string(), ty: ty.clone(), hidden: false, attnum: Some(i as i16 + 1) }).collect(),
-                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![],
+                        offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None,
                     };
                     apply_col_aliases(&mut ent, col_aliases)?;
                     ent.perm = self.need(s.oid, name, crate::acl::Kind::Sequence, cols.iter().map(|c| c.0.to_string()).collect(), false);
@@ -2187,7 +2227,7 @@ impl<'a> Binder<'a> {
                     cols.push(ScopeCol { name: "ordinality".into(), ty: DataType::Int8, hidden: false, attnum: None });
                 }
                 let width = cols.len();
-                let mut ent = RangeEntry { alias: alias_name, table_oid: None, cols, offset: 0, scalar, nullable: false, marks: vec![], row_type: if *ordinality { 0 } else { composite }, perm: None, oid_col: None, bad_join: false, back: vec![] };
+                let mut ent = RangeEntry { alias: alias_name, table_oid: None, cols, offset: 0, scalar, nullable: false, marks: vec![], row_type: if *ordinality { 0 } else { composite }, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 let shown = match bargs.as_slice() {
                     [BExpr::UserFn { call, .. }] => names::bare(&call.func.name).to_string(),
@@ -2208,12 +2248,12 @@ impl<'a> Binder<'a> {
                     .map(|c| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: None })
                     .collect::<Vec<_>>();
                 let width = cols.len() + marks.iter().map(|m| m.key.len()).sum::<usize>();
-                let mut ent = RangeEntry { alias: alias.clone(), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks, row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![] };
+                let mut ent = RangeEntry { alias: alias.clone(), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks, row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None };
                 apply_col_aliases(&mut ent, col_aliases)?;
                 self.lock_node |= locks_itself;
                 Ok((Plan::SubqueryScan { query: Box::new(q), rel: ent.rel("") }, vec![ent], width))
             }
-            FromItem::Join { alias: Some((name, col_aliases)), .. } => {
+            FromItem::Join { alias: Some((name, col_aliases, loc)), .. } => {
                 let mut inner = item.clone();
                 if let FromItem::Join { alias, .. } = &mut inner {
                     *alias = None;
@@ -2222,9 +2262,14 @@ impl<'a> Binder<'a> {
                 // the join's columns once more, as those of the alias, which
                 // hides everything in it
                 let mut exprs: Vec<BExpr> = (0..width).map(BExpr::Column).collect();
-                let mut ent = RangeEntry { alias: name.clone(), table_oid: None, cols: vec![], offset: width, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![] };
-                for e in &mut ents {
+                let mut ent = RangeEntry { alias: name.clone(), table_oid: None, cols: vec![], offset: width, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None };
+                let mut from = Vec::new();
+                for (place, e) in ents.iter_mut().enumerate() {
                     for (i, c) in e.cols.iter_mut().enumerate().filter(|(_, c)| !c.hidden) {
+                        from.push(match e.traced {
+                            Some(k) => crate::colrefs::Origin::Join(k, i),
+                            None => crate::colrefs::Origin::Column(place, e.table_oid, i),
+                        });
                         ent.back.push(exprs.len() - (e.offset + i));
                         exprs.push(BExpr::Column(e.offset + i));
                         ent.cols.push(ScopeCol { attnum: None, ..c.clone() });
@@ -2234,10 +2279,18 @@ impl<'a> Binder<'a> {
                         e.alias.insert(0, '\0');
                     }
                 }
+                let traced = self.trace.as_mut().map(|t| {
+                    t.joins.push(crate::colrefs::JoinAlias { loc: loc.get(), names: ent.cols.iter().map(|c| c.name.clone()).collect(), from });
+                    t.joins.len() - 1
+                });
                 if col_aliases.len() > ent.cols.len() {
                     return pg_err!(code::INVALID_COLUMN_REFERENCE, "join expression \"{name}\" has {} columns available but {} columns specified", ent.cols.len(), col_aliases.len());
                 }
                 apply_col_aliases(&mut ent, col_aliases)?;
+                if let (Some(t), Some(k)) = (&mut self.trace, traced) {
+                    ent.traced = Some(k);
+                    t.joins[k].names = ent.cols.iter().map(|c| c.name.clone()).collect();
+                }
                 ents.insert(0, ent);
                 let width = exprs.len();
                 Ok((Plan::Project { input: Box::new(plan), exprs }, ents, width))
@@ -2269,7 +2322,7 @@ impl<'a> Binder<'a> {
                 // NATURAL: the column names both sides have, in the left
                 // side's order (none: a cross join)
                 let natural_cols: Vec<String>;
-                let using: &Vec<String> = if *natural {
+                let using: &Vec<String> = if natural.is_some() {
                     let visible = |ents: &[RangeEntry]| -> Vec<String> { ents.iter().flat_map(|e| e.cols.iter().filter(|c| !c.hidden).map(|c| c.name.clone())).collect() };
                     let rnames = visible(&rents);
                     natural_cols = visible(&lents).into_iter().filter(|n| rnames.contains(n)).collect();
@@ -2277,7 +2330,7 @@ impl<'a> Binder<'a> {
                 } else {
                     using
                 };
-                let kind = if *natural && using.is_empty() && *kind == JoinKind::Inner { &JoinKind::Cross } else { kind };
+                let kind = if natural.is_some() && using.is_empty() && *kind == JoinKind::Inner { &JoinKind::Cross } else { kind };
                 // Evaluate ON / USING against the combined scope.
                 let saved = std::mem::replace(&mut self.scope().entries, lents.clone());
                 let saved_w = self.scope().width;
@@ -2298,14 +2351,20 @@ impl<'a> Binder<'a> {
                         if using[..k].contains(col) {
                             return pg_err!(code::DUPLICATE_COLUMN, "column name \"{col}\" appears more than once in USING clause");
                         }
-                        let l = find_in_entries(&lents, col)?.ok_or_else(|| {
+                        let l = find_in_entries(&lents, col).map_err(|e| PgError { message: format!("common column name \"{col}\" appears more than once in left table"), ..e })?.ok_or_else(|| {
                             PgError::new(code::UNDEFINED_COLUMN, format!("column \"{col}\" specified in USING clause does not exist in left table"))
                         })?;
-                        let r = find_in_entries(&rents, col)?.ok_or_else(|| {
+                        let r = find_in_entries(&rents, col).map_err(|e| PgError { message: format!("common column name \"{col}\" appears more than once in right table"), ..e })?.ok_or_else(|| {
                             PgError::new(code::UNDEFINED_COLUMN, format!("column \"{col}\" specified in USING clause does not exist in right table"))
                         })?;
                         self.mark(0, l.0);
                         self.mark(0, r.0);
+                        if let Some(t) = &mut self.trace {
+                            let loc = natural.and_then(Loc::get);
+                            note(t, crate::colrefs::What::Join, &lents, (0, 0), l.0, col, None);
+                            note(t, crate::colrefs::What::Join, &rents, (0, lents.len()), r.0, col, None);
+                            t.refs.iter_mut().rev().take(2).for_each(|r| r.loc = loc);
+                        }
                         let c = self.resolve_cmp(BExpr::Column(l.0), &l.1, BExpr::Column(r.0), &r.1, "=")?;
                         let common = select_common_type(&[l.1.clone(), r.1.clone()], "JOIN/USING")?;
                         let lc = self.coerce(BExpr::Column(l.0), &l.1, &common, false)?;
@@ -2358,7 +2417,7 @@ impl<'a> Binder<'a> {
                     exprs.push(e);
                     cols.push(ScopeCol { name, ty, hidden: false, attnum: None });
                 }
-                let mut ents = vec![RangeEntry { alias: String::new(), table_oid: None, cols, offset: lw + rw, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![] }];
+                let mut ents = vec![RangeEntry { alias: String::new(), table_oid: None, cols, offset: lw + rw, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None }];
                 ents.extend(lents);
                 ents.extend(rents);
                 // the alias of USING has the merged columns, for those who
@@ -2492,6 +2551,9 @@ impl<'a> Binder<'a> {
                 }
             };
             if let Some((idx, ty)) = found {
+                if let Some(t) = &mut self.trace {
+                    note(t, crate::colrefs::What::Column, &scope.entries, (level, 0), idx, name, Some(parts));
+                }
                 if let Some(e) = scope.entries.iter().find(|e| e.bad_join && idx >= e.offset && idx < e.offset + e.cols.len()) {
                     return Err(PgError::new(code::INVALID_COLUMN_REFERENCE, format!("invalid reference to FROM-clause entry for table \"{}\"", e.alias))
                         .with_detail("The combining JOIN type must be INNER or LEFT for a LATERAL reference."));
@@ -2799,6 +2861,11 @@ impl<'a> Binder<'a> {
                     return Err(if star { PgError { sqlstate: code::UNDEFINED_TABLE.into(), ..e } } else { e });
                 };
                 let grouped = self.scopes[depth - 1 - level].mode == Mode::PostAgg;
+                if let Some(t) = &mut self.trace
+                    && let Some(place) = self.scopes[depth - 1 - level].entries.iter().position(|e| e.alias == ent.alias)
+                {
+                    t.refs.push(crate::colrefs::Ref { what: crate::colrefs::What::Row, at: (level, place), rel: ent.table_oid, column: 0, alias: ent.alias.clone(), name: parts[0].clone(), qualified: false, loc: None, join: None });
+                }
                 self.mark_whole(&ent);
                 if !ent.back.is_empty() {
                     (0..ent.cols.len()).for_each(|i| self.mark(level, ent.offset + i));
@@ -3837,7 +3904,7 @@ fn table_entry(t: &Table, alias: Option<&str>, offset: usize) -> RangeEntry {
             .enumerate()
             .map(|(i, c)| ScopeCol { name: c.name.clone(), ty: c.ty.clone(), hidden: false, attnum: Some(i as i16 + 1) })
             .collect(),
-        offset, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![],
+        offset, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None,
     }
 }
 
@@ -3944,6 +4011,15 @@ fn levenshtein(a: &str, b: &str) -> usize {
         }
     }
     row[b.len()]
+}
+
+/// A name was found: the column at `idx` of the row. `at`: the level, and
+/// the number of entries before these
+fn note(t: &mut crate::colrefs::Trace, what: crate::colrefs::What, entries: &[RangeEntry], at: (usize, usize), idx: usize, name: &str, parts: Option<&[String]>) {
+    let Some((i, e)) = entries.iter().enumerate().find(|(_, e)| idx >= e.offset && idx < e.offset + e.cols.len()) else { return };
+    // (what is looked up may not be what is written there)
+    let loc = t.at.as_ref().filter(|a| parts.is_some_and(|p| *p == a.1)).and_then(|a| a.0.get());
+    t.refs.push(crate::colrefs::Ref { what, at: (at.0, at.1 + i), rel: e.table_oid, column: idx - e.offset, alias: e.alias.clone(), name: name.to_string(), qualified: parts.is_some_and(|p| p.len() > 1), loc, join: e.traced });
 }
 
 fn find_in_entries(entries: &[RangeEntry], name: &str) -> PgResult<Option<(usize, DataType)>> {
@@ -4896,6 +4972,19 @@ impl crate::parse_expr::ParseState for Binder<'_> {
     fn is_call(&self, e: &Expr) -> bool {
         self.call_at == Some(e as *const Expr as usize)
     }
+    fn at(&mut self, loc: Loc, parts: &[String]) {
+        if let Some(t) = &mut self.trace {
+            t.at = Some((loc, parts.to_vec()));
+        }
+    }
+
+    fn field_found(&mut self, row: &Node, field: usize, name: &str, loc: Loc) {
+        if let Some(t) = &mut self.trace {
+            let rel = crate::pgtype::relation_of(crate::pgtype::base_oid(expr_type(row)));
+            t.refs.push(crate::colrefs::Ref { what: crate::colrefs::What::Field, at: (0, 0), rel, column: field, alias: String::new(), name: name.to_string(), qualified: true, loc: loc.get(), join: None });
+        }
+    }
+
     fn column_ref(&mut self, parts: &[String]) -> PgResult<Node> {
         match self.variables() {
             Some(v) => self.variable_ref(&*v, parts),

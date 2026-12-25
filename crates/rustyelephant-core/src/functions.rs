@@ -1309,13 +1309,21 @@ pub fn body_calls(cat: &Catalog, info: &SessionInfo, f: &Arc<Function>) -> BTree
     out
 }
 
+/// Look at a body with its arguments
+pub fn in_body<T>(cat: &Catalog, info: &SessionInfo, f: &Arc<Function>, look: impl FnOnce(&Catalog, &SessionInfo, &[DataType]) -> PgResult<T>) -> PgResult<T> {
+    let types: Vec<DataType> = f.inputs().map(|p| data_type(p.ty.oid).unwrap_or(DataType::Unknown)).collect();
+    let call = Call::new(cat, f.clone(), types)?;
+    let info = call.info(cat, info);
+    look(cat, &info, &call.arg_types)
+}
+
 /// The tables and views a body in SQL-standard form names
 pub fn body_relations(f: &Function) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     out.extend(f.params.iter().map(|p| &p.ty).chain([&f.ret]).filter_map(FnType::rel));
     if !matches!(f.body, Body::Text(_)) {
         for s in statements(f).unwrap_or_default() {
-            out.extend(crate::parse_cte::body_references(&s));
+            out.extend(crate::parse_cte::statement_references(&s));
             match &s {
                 Statement::Insert(i) => out.insert(i.table.clone()),
                 Statement::Update(u) => out.insert(u.table.clone()),

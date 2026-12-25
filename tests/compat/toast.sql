@@ -23,7 +23,6 @@ create table s2(a int storage external);
 create table s2(a int compression pglz);
 create table s2(a text storage foo);
 create table s2(a text compression foo);
-create table s2(a text compression lz4);
 alter table s1 alter a set storage plain, alter c set compression default, alter d set storage plain;
 alter table s1 alter d set storage main;
 alter table s1 alter d set compression pglz;

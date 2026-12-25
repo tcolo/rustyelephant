@@ -66,8 +66,7 @@ for name, f, want in FLAT:
 # the extended protocol parses and describes on its own paths
 check("extended protocol", run("select %s::int + " + rep("1", SMALL, "+"), (1,)) == SMALL + 1, "")
 check("extended protocol, refused", run("select %s::int + " + rep("1", HUGE, "+"), (1,)) == ERR, "")
-# expressions kept in the catalog are printed, stored and parsed again. A
-# stored definition must fit in half a page (54000: no TOAST yet)
+# expressions kept in the catalog are printed, stored and parsed again
 D = 200
 run("drop table if exists deep_t")
 r = run(f"create table deep_t(a int default {rep('1', D, '+')}, check (a > {rep('0', D, '+')}))")
@@ -77,8 +76,13 @@ check("stored default", r == D, r)
 r = run("select pg_get_constraintdef(oid) from pg_constraint where conrelid='deep_t'::regclass")
 check("catalog", str(r).startswith("CHECK"), r)
 run("drop table deep_t")
-for n in (LARGE, HUGE):
-    r = run(f"create table deep_t2(a int default {rep('1', n, '+')})")
-    check(f"default of {n} terms is refused", r in ("54000", ERR), r)
+run("drop table if exists deep_t2")
+r = run(f"create table deep_t2(a int default {rep('1', LARGE, '+')})")
+check(f"default of {LARGE} terms", r == "CREATE TABLE", r)
+r = run("insert into deep_t2 default values returning a")
+check(f"stored default of {LARGE} terms", r == LARGE, r)
+run("drop table deep_t2")
+r = run(f"create table deep_t2(a int default {rep('1', HUGE, '+')})")
+check(f"default of {HUGE} terms is refused", r in ("54000", ERR), r)
 check("server is up", run("select 1") == 1, "")
 sys.exit(bool(bad))

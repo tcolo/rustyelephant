@@ -7,6 +7,7 @@
 
 use crate::analyze::{errpos, first_agg_location, walk_expr};
 use crate::ast::*;
+use crate::names;
 use crate::error::{PgError, PgResult, code};
 
 /// RecursionContext: where the walker is
@@ -267,7 +268,7 @@ pub fn body_references(s: &Statement) -> Vec<String> {
 
 /// The same with its WITH queries, whose names are not
 pub fn statement_references(s: &Statement) -> Vec<String> {
-    references(|w| w.statement(s))
+    references(|w| w.statement(s)).into_iter().map(|n| names::settle(&n).to_string()).collect()
 }
 
 /// Does the query read `name`, unless captured by a WITH inside it?
@@ -277,8 +278,14 @@ pub fn is_self_reference(s: &SelectStmt, name: &str) -> bool {
 
 /// Check the queries of a WITH RECURSIVE clause.
 pub fn check_recursion(w: &WithClause) -> PgResult<()> {
+    let (order, refs) = sorted(w)?;
+    order.into_iter().filter(|&k| refs[k].contains(&w.ctes[k].name)).try_for_each(|k| check_well_formed(&w.ctes[k]))
+}
+
+/// TopologicalSort(): each query of WITH RECURSIVE after those it depends
+/// on; and what each refers to
+pub fn sorted(w: &WithClause) -> PgResult<(Vec<usize>, Vec<Vec<String>>)> {
     let refs: Vec<Vec<String>> = w.ctes.iter().map(cte_references).collect();
-    // TopologicalSort(): a query after those it depends on
     let mut order: Vec<usize> = (0..w.ctes.len()).collect();
     for i in 0..order.len() {
         let waits = |k: usize| order[i..].iter().any(|&d| d != k && refs[k].contains(&w.ctes[d].name));
@@ -290,7 +297,7 @@ pub fn check_recursion(w: &WithClause) -> PgResult<()> {
             }
         }
     }
-    order.into_iter().filter(|&k| refs[k].contains(&w.ctes[k].name)).try_for_each(|k| check_well_formed(&w.ctes[k]))
+    Ok((order, refs))
 }
 
 /// checkWellFormedRecursion(), for one self-referencing query

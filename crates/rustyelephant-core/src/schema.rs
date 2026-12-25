@@ -385,7 +385,10 @@ impl Found<'_> {
                     v.push((m, Object::Type(m)));
                 }
             }
-            Object::Column(t, c) => v.extend(crate::views::views_using_column(cat, t, c).into_iter().map(|n| rule_object(cat, n))),
+            Object::Column(t, c) => {
+                v.extend(crate::views::views_using_column(cat, self.info, t, c).into_iter().map(|n| rule_object(cat, n)));
+                v.extend(crate::colrefs::functions_using(cat, self.info, t, c).into_iter().map(|f| (f.oid, Object::Function(f.oid))));
+            }
             Object::Table(k) => {
                 v.extend(cat.tables.get(k).into_iter().flat_map(|t| cat.children_of(t.oid)).map(|c| (c.oid, Object::Table(c.name.clone()))));
                 v.extend(views(k));
@@ -749,7 +752,7 @@ pub struct Renames {
 
 impl Names for &Renames {
     fn relation(&mut self, name: &mut String, shadowed: bool) {
-        if let Some(n) = self.relations.get(name).filter(|_| !shadowed) {
+        if let Some(n) = self.relations.get(names::settle(name)).filter(|_| !shadowed || names::explicit(name).is_some()) {
             *name = n.clone();
         }
     }

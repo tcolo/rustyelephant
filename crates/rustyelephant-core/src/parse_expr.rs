@@ -36,6 +36,14 @@ const INT4OID: u32 = 23;
 pub trait ParseState {
     /// transformColumnRef(): a Var (or the error PostgreSQL reports)
     fn column_ref(&mut self, parts: &[String]) -> PgResult<Node>;
+    /// column_ref() is next for this, and it is at `loc` in the text
+    fn at(&mut self, _loc: ast::Loc, _parts: &[String]) {}
+    /// The column that (relation).name is, where whole rows are only named
+    fn field_of_relation(&mut self, _row: &Node, _name: &str) -> Option<Node> {
+        None
+    }
+    /// (row).name was found
+    fn field_found(&mut self, _row: &Node, _field: usize, _name: &str, _loc: ast::Loc) {}
     /// name.* where the name is a variable: its fields
     fn star(&mut self, _parts: &[String]) -> PgResult<Option<Vec<Node>>> {
         Ok(None)
@@ -359,10 +367,13 @@ impl Transformer<'_> {
 
     fn transform_expr_node(&mut self, e: &Expr) -> PgResult<Node> {
         match e {
-            Expr::ColumnRef(parts, _) => match self.ps.column_ref(parts) {
-                Err(e) if e.sqlstate == code::UNDEFINED_COLUMN && parts.len() > 1 => self.function_of_row(parts).ok_or(e),
-                r => r,
-            },
+            Expr::ColumnRef(parts, loc) => {
+                self.ps.at(*loc, parts);
+                match self.ps.column_ref(parts) {
+                    Err(e) if e.sqlstate == code::UNDEFINED_COLUMN && parts.len() > 1 => self.function_of_row(parts).ok_or(e),
+                    r => r,
+                }
+            }
             // make_const(): T_BitString through bit_in() with typmod -1
             Expr::Literal(Literal::BitString(s), _) => {
                 let v = crate::adt::varbit::bit_in(s, -1)?;
@@ -374,6 +385,12 @@ impl Transformer<'_> {
                     return Err(crate::analyze::errpos(PgError::new(code::FEATURE_NOT_SUPPORTED, "row expansion via \"*\" is not supported here"), loc.get()));
                 }
                 let row = self.transform_expr(expr)?;
+                if let Some(i) = self.fields_of(&row).and_then(|f| f.iter().position(|c| c.0 == *name)) {
+                    self.ps.field_found(&row, i, name, *loc);
+                }
+                if let Some(n) = self.ps.field_of_relation(&row, name) {
+                    return Ok(n);
+                }
                 self.select_field(row, name, expr)
             }
             Expr::Row { items, explicit, .. } => {
