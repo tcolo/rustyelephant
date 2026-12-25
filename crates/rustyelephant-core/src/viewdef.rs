@@ -1027,6 +1027,16 @@ pub fn trigger_condition(cat: &Catalog, sess: &SessionInfo, columns: &[(String, 
     }
 }
 
+/// An expression over a table's row, as parse analysis leaves it
+pub fn table_expression(cat: &Catalog, sess: &SessionInfo, name: &str, columns: &[(String, DataType)], e: &Expr) -> PgResult<Node> {
+    let mut a = Analyzer::new(cat, sess);
+    let cols: Vec<(String, String, DataType)> = columns.iter().map(|(n, t)| (name.to_string(), n.clone(), t.clone())).collect();
+    let row_types = cat.tables.values().find(|t| crate::names::bare(&t.name) == name).map(|t| (name.to_string(), crate::pgtype::row_type(t.oid)));
+    a.levels.push(Level { cols, windows: vec![], named_windows: vec![], row_types: row_types.into_iter().collect(), hidden: Default::default(), item_of: Default::default(), items: 0, covered: Default::default() });
+    a.depth = 1;
+    a.transform(e)
+}
+
 /// A condition of a policy on a table with these columns. It knows the table
 /// as `called`; as `name` it is printed
 pub fn policy_condition(cat: &Catalog, sess: &SessionInfo, called: &str, name: &str, columns: &[(String, DataType)], e: &Expr, pretty: bool) -> Option<String> {

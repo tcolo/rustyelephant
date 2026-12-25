@@ -5,6 +5,7 @@
 //! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 //! Portions Copyright (c) 1994, Regents of the University of California
 
+mod publication;
 mod rules;
 mod sqljson;
 
@@ -594,6 +595,8 @@ impl<'a> Parser<'a> {
                         CommentOn::Policy(name, self.qualified_name()?)
                     } else if self.eat_kw("statistics") {
                         CommentOn::Statistics(self.qualified_name()?)
+                    } else if self.eat_kw("publication") {
+                        CommentOn::Publication(self.ident()?)
                     } else if self.eat_kw("role") {
                         CommentOn::Role(self.role_id()?)
                     } else if self.eat_kw("schema") {
@@ -1182,8 +1185,10 @@ impl<'a> Parser<'a> {
         self.i = k;
         self.first_name = None;
         let mut s = self.create_what(after)?;
-        if let Statement::CreateMatView(c) = &mut s {
-            c.unlogged = unlogged;
+        match &mut s {
+            Statement::CreateMatView(c) => c.unlogged = unlogged,
+            Statement::CreateTable(c) => c.unlogged = unlogged,
+            _ => {}
         }
         if unlogged && matches!(&s, Statement::CreateTable(c) if c.partition_by.is_some()) {
             return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "partitioned tables cannot be unlogged"));
@@ -1271,6 +1276,9 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("policy") {
             return self.create_policy();
+        }
+        if self.eat_kw("publication") {
+            return self.create_publication();
         }
         if self.eat_kw("statistics") {
             return self.create_statistics();
@@ -1464,7 +1472,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(Statement::CreateTable(CreateTableStmt { name, loc: name_loc, on_commit, if_not_exists, columns, constraints, source, comments, likes, inherits, of, bound, partition_by, parents, options, replident, matview }))
+        Ok(Statement::CreateTable(CreateTableStmt { name, loc: name_loc, on_commit, unlogged: false, if_not_exists, columns, constraints, source, comments, likes, inherits, of, bound, partition_by, parents, options, replident, matview }))
     }
 
     /// ColId or DEFAULT
@@ -2209,6 +2217,9 @@ impl<'a> Parser<'a> {
         if self.eat_kw("policy") {
             return self.alter_policy();
         }
+        if self.eat_kw("publication") {
+            return self.alter_publication();
+        }
         if self.eat_kw("statistics") {
             return self.alter_statistics();
         }
@@ -2478,6 +2489,10 @@ impl<'a> Parser<'a> {
             let reset = self.is_kw("reset");
             self.next();
             return Ok(AlterAction::SetRelOptions { options: self.rel_options()?, reset });
+        }
+        if self.is_kw("set") && (self.is_kw_at(1, "logged") || self.is_kw_at(1, "unlogged")) {
+            self.next();
+            return Ok(AlterAction::SetLogged(self.next() == Token::Word("logged".into())));
         }
         if self.is_kw("replica") && self.is_kw_at(1, "identity") {
             self.next();
@@ -4568,6 +4583,9 @@ impl<'a> Parser<'a> {
                 self.eat_kw("restrict");
             }
             return Ok(Statement::DropStats { names, if_exists, cascade });
+        }
+        if self.eat_kw("publication") {
+            return self.drop_publication();
         }
         if self.eat_kw("policy") {
             let if_exists = self.eat_kw("if");

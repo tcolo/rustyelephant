@@ -92,6 +92,7 @@ pub mod platform;
 pub mod planner;
 pub mod plpgsql;
 pub mod policy;
+pub mod publication;
 pub mod predtest;
 pub mod reindex;
 pub mod reloptions;

@@ -1678,6 +1678,7 @@ fn attach(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, p: &Table
     if c.bound.is_some() {
         return Err(wrong_type(format!("\"{cn}\" is already a partition")));
     }
+    crate::publication::check_attach(cat, c)?;
     if !c.parents.is_empty() {
         return Err(wrong_type("cannot attach inheritance child as partition".into()));
     }

@@ -309,6 +309,11 @@ pub(crate) fn merge(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionI
         }
     }
     let ops: Vec<Op> = [(ins, Op::Insert), (upd, Op::Update), (del, Op::Delete)].into_iter().filter(|o| o.0).map(|o| o.1).collect();
+    for (there, update) in [(upd, true), (del, false)] {
+        if there && !p.target.instead && p.target.family.is_none() {
+            crate::publication::check_identity(cat, t, update)?;
+        }
+    }
     let fire = Firing::new(storage, txn, cat, info, t, &updated);
     let hidden = engine::before_statement(storage, txn, cat, info, &fire, &ops, param_types, &m.with, || Statement::Merge(Box::new(m.clone())))?;
     let before = |op: Op, old: Option<&Row>, new: Option<&Row>| match &fire {
@@ -450,6 +455,17 @@ fn merge_family(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
     let fam = Family::new(storage, txn, cat, info, t, updated);
     let src = TxnRows::new(storage, txn, cat);
     let ctx = ExecCtx::new(cat, &src, params, info);
+    if !cat.publications.is_empty() {
+        let has = |op: Op| ops.contains(&op);
+        let tables = crate::explain::target_tables(&p.query.plan, m.alias.as_deref().unwrap_or(&t.name), &|e| crate::exec::eval(e, &vec![], &ctx, None).ok());
+        for t in tables.into_iter().filter_map(|o| cat.table_by_oid(o)) {
+            for (there, update) in [(has(Op::Update), true), (has(Op::Delete), false)] {
+                if there {
+                    crate::publication::check_identity(cat, t, update)?;
+                }
+            }
+        }
+    }
     let both = engine::uses_old_new(&m.returning);
     let mut done = Done::default();
     let mut changed: BTreeSet<(u32, KeyVec)> = BTreeSet::new();

@@ -535,7 +535,7 @@ fn i4(v: i64) -> Datum {
 fn yn(v: bool) -> Datum {
     t(if v { "YES" } else { "NO" })
 }
-fn int2vec(v: Vec<i64>) -> Datum {
+pub(crate) fn int2vec(v: Vec<i64>) -> Datum {
     Datum::Array(Arc::new(ArrayVal { lower: 0, items: v.into_iter().map(i2).collect(), elem_oid: 21, vector: true, dims: None }))
 }
 fn oidvec(v: Vec<u32>) -> Datum {
@@ -1402,7 +1402,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("relallvisible", i4(cat.stats.get(&tb.oid).map_or(0, |s| s.visible) as i64)),
                     ("relhasindex", b(!idx.is_empty())),
                     ("relhastriggers", b(has_triggers(cat, tb.oid, Some(tb)))),
-                    ("relpersistence", persistence(&tb.name)),
+                    ("relpersistence", if tb.unlogged { t("u") } else { persistence(&tb.name) }),
                     ("reltype", o(crate::pgtype::row_type(tb.oid))),
                     ("relrowsecurity", b(crate::policy::flags(cat, tb.oid).0)),
                     ("relforcerowsecurity", b(crate::policy::flags(cat, tb.oid).1)),
@@ -1424,7 +1424,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         ("relowner", o(ROLE_OID)),
                         ("relam", o(ix.method())),
                         ("relfilenode", o(if tb.partitioned() { 0 } else { ix.oid })),
-                        ("relpersistence", persistence(&tb.name)),
+                        ("relpersistence", if tb.unlogged { t("u") } else { persistence(&tb.name) }),
                         ("relkind", t(if tb.partitioned() { "I" } else { "i" })),
                         ("relnatts", i2(ix.all().len() as i64)),
                         ("reloptions", reloptions(ix.more.as_ref().map_or(&[], |m| &m.with))),
@@ -1973,6 +1973,9 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             for x in &cat.statexts {
                 x.comment.iter().for_each(|c| d(x.oid, 3381, 0, c));
             }
+            for x in &cat.publications {
+                x.comment.iter().for_each(|c| d(x.oid, 6104, 0, c));
+            }
             for x in &cat.opclasses.classes {
                 x.comment.iter().for_each(|c| d(x.oid, 2616, 0, c));
             }
@@ -2254,6 +2257,18 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     crate::pgtype::named_in(&e.to_sql()).into_iter().for_each(|u| dep(3381, s.oid, 1247, u, 0, "n"));
                 }
                 dep(3381, s.oid, 2615, ns_oid(cat, &s.key), 0, "n");
+            }
+            for p in &cat.publications {
+                for m in &p.tables {
+                    dep(6106, m.oid, 6104, p.oid, 0, "a");
+                    dep(6106, m.oid, 1259, m.rel, 0, "a");
+                    let used = cat.table_by_oid(m.rel).map_or(vec![], |tb| m.used(tb));
+                    used.into_iter().for_each(|c| dep(6106, m.oid, 1259, m.rel, c as i64 + 1, "n"));
+                }
+                for (oid, schema) in &p.schemas {
+                    dep(6237, *oid, 6104, p.oid, 0, "a");
+                    dep(6237, *oid, 2615, *schema, 0, "a");
+                }
             }
             for p in crate::policy::all(cat) {
                 dep(3256, p.oid, 1259, p.rel, 0, "a");
@@ -3290,6 +3305,43 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 ]);
             }
         }
+        (PC, "pg_publication") => {
+            for p in &cat.publications {
+                push(vec![
+                    ("oid", o(p.oid)),
+                    ("pubname", t(&p.name)),
+                    ("pubowner", o(cat.sec.owner(crate::acl::CLASS_PUBLICATION, p.oid))),
+                    ("puballtables", b(p.all_tables)),
+                    ("puballsequences", b(p.all_sequences)),
+                    ("pubinsert", b(p.insert)),
+                    ("pubupdate", b(p.update)),
+                    ("pubdelete", b(p.delete)),
+                    ("pubtruncate", b(p.truncate)),
+                    ("pubviaroot", b(p.via_root)),
+                    ("pubgencols", t(p.gencols.to_string())),
+                ]);
+            }
+        }
+        (PC, "pg_publication_namespace") => {
+            for p in &cat.publications {
+                p.schemas.iter().for_each(|(oid, s)| push(vec![("oid", o(*oid)), ("pnpubid", o(p.oid)), ("pnnspid", o(*s))]));
+            }
+        }
+        (PC, "pg_publication_rel") => {
+            for p in &cat.publications {
+                for m in &p.tables {
+                    let Some(tb) = cat.table_by_oid(m.rel) else { continue };
+                    push(vec![
+                        ("oid", o(m.oid)),
+                        ("prpubid", o(p.oid)),
+                        ("prrelid", o(m.rel)),
+                        ("prexcept", b(m.except)),
+                        ("prqual", m.filter.as_ref().map_or(Datum::Null, |_| t(crate::publication::filter_ref(m.oid)))),
+                        ("prattrs", m.columns.as_ref().map_or(Datum::Null, |c| int2vec(crate::publication::numbers(tb, c).into_iter().map(|i| i as i64 + 1).collect()))),
+                    ]);
+                }
+            }
+        }
         (PC, "pg_policy") => {
             for p in crate::policy::all(cat) {
                 let expr = |c: bool, there: bool| if there { t(format!("{{POLICY :oid {} :check {c}}}", p.oid)) } else { Datum::Null };
@@ -3785,6 +3837,9 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                 let pretty = args.get(2).and_then(|d| d.as_bool()).unwrap_or(false);
                 return Ok(crate::policy::all(cat).find(|p| p.oid == oid).and_then(|p| p.text(cat, sess, check == "true", pretty)).map_or(Datum::Null, Datum::Text));
             }
+            if let Some(oid) = txt.strip_prefix("{PUBLICATIONREL :oid ").and_then(|r| r.strip_suffix('}')).and_then(|r| r.parse::<u32>().ok()) {
+                return Ok(crate::publication::member(cat, oid).and_then(|m| m.1.filter_text(cat, sess, flag(2))).map_or(Datum::Null, Datum::Text));
+            }
             if let Some((rel, con)) = txt.strip_prefix("{CHECK :relid ").and_then(|r| r.strip_suffix('}')).and_then(|r| r.split_once(" :name "))
                 && let Ok(rel) = rel.parse::<u32>()
             {
@@ -3947,7 +4002,10 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
         F::Description | F::AlwaysNull => Datum::Null,
         F::RelationIsPublishable => {
             let o = oid_arg(0);
-            b(cat.tables.values().any(|tb| tb.oid == o))
+            if cat.table_by_oid(o).is_none() && cat.views.values().all(|v| v.oid != o) && cat.sequences.values().all(|s| s.oid != o) && find_index(cat, o).is_none() && by_oid(o).is_none() {
+                return Ok(Datum::Null);
+            }
+            b(crate::publication::publishable(cat, o))
         }
         F::HasPrivilege(a) => crate::aclcat::has_privilege(cat, sess, a, &args)?,
         F::HasRole(u, r) => crate::aclcat::has_role(cat, sess, (u, r), &args)?,
@@ -4614,6 +4672,7 @@ mod tests {
             pk_invalid: false,
             options: vec![],
             replident: 'd',
+            unlogged: false,
             matview: None,
         };
         cat.tables.insert(tb.name.clone(), tb);

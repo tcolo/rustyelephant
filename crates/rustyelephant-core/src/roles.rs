@@ -1123,6 +1123,7 @@ impl Run<'_> {
         roots.extend(cat.functions.values().filter(|f| mine(CLASS_PROC, f.oid)).map(|f| (f.oid, O::Function(f.oid))));
         roots.extend(cat.types.list().iter().filter(|t| t.own() && mine(CLASS_TYPE, t.oid)).map(|t| (t.oid, O::Type(t.oid))));
         roots.extend(cat.statexts.iter().filter(|t| mine(CLASS_STATEXT, t.oid)).map(|t| (t.oid, O::Statistics(t.oid))));
+        roots.extend(cat.publications.iter().filter(|t| mine(CLASS_PUBLICATION, t.oid)).map(|t| (t.oid, O::Publication(t.oid))));
         roots.extend(cat.tsearch.iter().filter(|t| t.class().owned() && mine(t.class().oid(), t.oid)).map(|t| (t.oid, O::TextSearch(t.class(), t.oid))));
         roots.extend(cat.opclasses.classes.iter().filter(|t| mine(CLASS_OPCLASS, t.oid)).map(|t| (t.oid, O::OpClass(t.oid))));
         roots.extend(cat.opclasses.families.iter().filter(|t| mine(CLASS_OPFAMILY, t.oid)).map(|t| (t.oid, O::OpFamily(t.oid))));
@@ -1267,6 +1268,7 @@ fn target(cat: &Catalog, class: u32, oid: u32) -> Option<Target> {
             let c = crate::tsearch::objects::Class::of(class)?;
             of(c.kind(), names::bare(&cat.ts_object(c, oid)?.key))
         }
+        CLASS_PUBLICATION => of(Kind::Publication, &cat.publications.iter().find(|p| p.oid == oid)?.name),
         CLASS_SCHEMA => of(Kind::Schema, cat.schemas.iter().find(|s| s.1.oid == oid)?.0),
         CLASS_DATABASE => of(Kind::Database, &cat.sec.database),
         CLASS_LANGUAGE => of(Kind::Language, crate::syscat::language(oid)?),
@@ -1973,7 +1975,7 @@ pub fn before(cat: &Catalog, info: &SessionInfo, stmt: &Statement) -> PgResult<(
             },
             CommentOn::Function(kind, f) => owns_function(*kind, f, false),
             // operatorcmds::comment() checks
-            CommentOn::Operator(_) | CommentOn::OpObject { .. } | CommentOn::Statistics(_) | CommentOn::TextSearch(..) => Ok(()),
+            CommentOn::Operator(_) | CommentOn::OpObject { .. } | CommentOn::Statistics(_) | CommentOn::Publication(_) | CommentOn::TextSearch(..) => Ok(()),
             CommentOn::Type(t) | CommentOn::Domain(t) | CommentOn::DomainConstraint(_, t) => owns_type(t, false),
             CommentOn::Schema(n) => match cat.schemas.get(n) {
                 Some(s) if !sec.owns(me, CLASS_SCHEMA, s.oid) => Err(not_owner(Kind::Schema, n)),
@@ -2152,6 +2154,7 @@ pub fn clean(db: &Database, txn: &Txn, info: &SessionInfo) -> PgResult<()> {
             CLASS_TYPE => new.types.get(*oid).is_some(),
             CLASS_OPERATOR => new.operators.iter().any(|o| o.row.oid == *oid),
             CLASS_OPCLASS => new.opclasses.classes.iter().any(|o| o.oid == *oid),
+            CLASS_PUBLICATION => new.publications.iter().any(|p| p.oid == *oid),
             CLASS_STATEXT => new.statexts.iter().any(|o| o.oid == *oid),
             CLASS_TSDICT | CLASS_TSCONFIG => new.tsearch.iter().any(|o| o.oid == *oid),
             CLASS_OPFAMILY => new.opclasses.families.iter().any(|o| o.oid == *oid),

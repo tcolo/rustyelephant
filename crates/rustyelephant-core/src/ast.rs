@@ -35,6 +35,8 @@ pub enum Statement {
     /// ALTER RULE name ON table RENAME TO new
     RenameRule { name: String, table: String, to: String },
     /// CREATE, ALTER or DROP POLICY
+    Publication(Box<PublicationStmt>),
+    DropPublication { names: Vec<String>, if_exists: bool },
     Policy(Box<PolicyStmt>),
     /// CALL name(args): an Expr::Func
     Call(Box<Expr>),
@@ -781,6 +783,7 @@ pub struct CreateTableStmt {
     pub name: String,
     pub loc: Loc,
     pub on_commit: OnCommit,
+    pub unlogged: bool,
     pub if_not_exists: bool,
     pub columns: Vec<ColumnDef>,
     /// table-level PRIMARY KEY (cols) / UNIQUE (cols)
@@ -1030,6 +1033,7 @@ pub enum CommentOn {
     /// OPERATOR CLASS, or FAMILY, name USING method
     OpObject { class: bool, name: String, method: String },
     Statistics(String),
+    Publication(String),
     TextSearch(TsClass, String),
     /// TRIGGER name ON table
     Trigger(String, String),
@@ -1040,6 +1044,56 @@ pub enum CommentOn {
     Type(TypeName),
     Domain(TypeName),
     DomainConstraint(String, TypeName),
+}
+
+/// CreatePublicationStmt, AlterPublicationStmt, RENAME and OWNER TO
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicationStmt {
+    pub name: String,
+    pub cmd: PublicationCmd,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PublicationCmd {
+    Create { objects: PublicationObjects, options: Vec<(DefElem, Loc)> },
+    Options(Vec<(DefElem, Loc)>),
+    Objects(PubAction, PublicationObjects),
+    Rename(String),
+    Owner(RoleSpec),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PubAction {
+    Add,
+    Drop,
+    Set,
+}
+
+/// FOR ...
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PublicationObjects {
+    pub objects: Vec<PubObject>,
+    pub all_tables: bool,
+    pub all_sequences: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PubObject {
+    Table(PubTable),
+    /// TABLES IN SCHEMA
+    Schema(String),
+    CurrentSchema,
+}
+
+/// PublicationTable
+#[derive(Debug, Clone, PartialEq)]
+pub struct PubTable {
+    pub name: String,
+    pub only: bool,
+    pub columns: Option<Vec<String>>,
+    pub filter: Option<Expr>,
+    /// in EXCEPT (...)
+    pub except: bool,
 }
 
 /// CreatePolicyStmt, AlterPolicyStmt, and RENAME and DROP
@@ -1660,6 +1714,8 @@ pub enum AlterAction {
     SetRelOptions { options: Vec<crate::reloptions::RelOption>, reset: bool },
     /// REPLICA IDENTITY: 'd', 'f', 'n' or 'i' with the index
     ReplicaIdentity { kind: char, index: Option<String> },
+    /// SET LOGGED, SET UNLOGGED
+    SetLogged(bool),
     /// INHERIT parent (true), NO INHERIT parent
     Inherit { parent: String, loc: Loc, on: bool },
     AttachPartition { table: String, loc: Loc, bound: BoundSpec },

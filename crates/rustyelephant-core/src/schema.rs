@@ -232,6 +232,9 @@ pub enum Object {
     OpClass(u32),
     OpFamily(u32),
     Statistics(u32),
+    Publication(u32),
+    /// a table of a publication (pg_publication_rel), and its table
+    Published(u32, String),
     TextSearch(TsClass, u32),
     /// an operator or function of a family
     OpMember(u32),
@@ -285,6 +288,8 @@ impl Found<'_> {
             Object::OpClass(o) | Object::OpFamily(o) => crate::opclasscmds::describe(self.cat, matches!(o, x if self.cat.opclasses.classes.iter().any(|c| c.oid == *x)), *o).unwrap_or_default(),
             Object::OpMember(_) => String::new(),
             Object::TextSearch(c, o) => crate::tsearch::objects::describe(self.cat, *c, *o).unwrap_or_default(),
+            Object::Publication(o) => crate::publication::describe(self.cat, 6104, *o).unwrap_or_default(),
+            Object::Published(o, _) => crate::publication::describe(self.cat, 6106, *o).unwrap_or_default(),
             Object::Statistics(o) => crate::statext::by_oid(self.cat, *o).map_or(String::new(), |s| s.describe()),
             Object::Operator(o) => format!("operator {}", crate::operatorcmds::format(*o).unwrap_or_default()),
             Object::Column(t, c) => format!("column {} of {}", crate::pgcat::quote_identifier(c), relation_described(self.cat, t)),
@@ -430,7 +435,7 @@ impl Found<'_> {
                     v.extend(t.indexes.iter().filter(of).map(|i| (i.oid, Object::Index(t.name.clone(), i.name.clone()))));
                 }
             }
-            Object::OpMember(_) | Object::Statistics(_) => {}
+            Object::OpMember(_) | Object::Statistics(_) | Object::Publication(_) | Object::Published(..) => {}
             Object::TextSearch(c, o) => v.extend(cat.tsearch.iter().filter(|x| x.needs().contains(&(*c, *o))).map(|x| (x.oid, Object::TextSearch(x.class(), x.oid)))),
             Object::Function(o) | Object::Operator(o) => {
                 let func = matches!(self.cat.functions.get(o), Some(_));
@@ -471,6 +476,7 @@ impl Found<'_> {
         if let Object::Column(t, c) = o
             && let Some(t) = cat.tables.get(t)
         {
+            v.extend(crate::publication::using_column(cat, t, c).into_iter().map(|(_, m)| (m.oid, Object::Published(m.oid, t.name.clone()))));
             v.extend(crate::policy::using_column(cat, t, c).into_iter().filter_map(|p| Some((p.oid, Object::Policy(cat.table_by_oid(p.rel)?.name.clone(), p.name.clone())))));
         }
         if let Object::Table(k) | Object::View(k) = o
@@ -554,7 +560,7 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
         Object::Type(t) => cat.types.get(*t).and_then(|t| t.range_of()).is_some_and(|r| found.seen.contains(&Object::Type(r))),
         // a partition goes with its table
         Object::Table(t) => cat.tables.get(t).filter(|t| t.bound.is_some()).and_then(|t| cat.table_by_oid(*t.parents.first()?)).is_some_and(|p| found.seen.contains(&Object::Table(p.name.clone()))),
-        Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Index(t, _) | Object::Policy(t, _) | Object::Part(_, Some(t)) => found.seen.contains(&Object::Table(t.clone())),
+        Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Index(t, _) | Object::Policy(t, _) | Object::Published(_, t) | Object::Part(_, Some(t)) => found.seen.contains(&Object::Table(t.clone())),
         Object::Rule(t, _) => found.seen.contains(&Object::Table(t.clone())) || found.seen.contains(&Object::View(t.clone())),
         Object::Statistics(o) => crate::statext::by_oid(cat, *o).and_then(|s| cat.table_by_oid(s.rel)).is_some_and(|t| found.seen.contains(&Object::Table(t.name.clone()))),
         Object::Attribute(t, _) => found.seen.contains(&Object::Type(*t)),
@@ -606,6 +612,16 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
                 if let Some(s) = crate::statext::by_oid(&cat, *o) {
                     crate::statext::delete(&db.storage, txn, s)?;
                 }
+                continue;
+            }
+            Object::Publication(o) => {
+                if let Some(p) = cat.publications.iter().find(|p| p.oid == *o) {
+                    p.remove(&db.storage, txn)?;
+                }
+                continue;
+            }
+            Object::Published(o, _) => {
+                crate::publication::drop_members(&db.storage, txn, &cat, &[*o])?;
                 continue;
             }
             Object::Operator(o) => {
@@ -676,7 +692,7 @@ pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, list: &
     let goes = |o: &Object| match o {
         // a partition goes with its table
         Object::Table(t) => cat.tables.get(t).filter(|t| t.bound.is_some()).and_then(|t| cat.table_by_oid(*t.parents.first()?)).is_some_and(|p| found.seen.contains(&Object::Table(p.name.clone()))),
-        Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Index(t, _) | Object::Policy(t, _) | Object::Rule(t, _) | Object::Part(_, Some(t)) => table_goes(t),
+        Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Index(t, _) | Object::Policy(t, _) | Object::Published(_, t) | Object::Rule(t, _) | Object::Part(_, Some(t)) => table_goes(t),
         Object::Statistics(o) => crate::statext::by_oid(cat, *o).and_then(|s| cat.table_by_oid(s.rel)).is_some_and(|t| found.seen.contains(&Object::Table(t.name.clone()))),
         Object::Attribute(t, _) => found.seen.contains(&Object::Type(*t)),
         Object::OpClass(c) => cat.opclasses.classes.iter().any(|x| x.oid == *c && found.seen.contains(&Object::OpFamily(x.family))),
@@ -739,6 +755,9 @@ pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, list: &
         utility_inside(db, txn, &cat, info, &s, &[], &[], ri).expect("a command that defines something")?;
     }
     for n in gone {
+        if let Some(s) = cat.schemas.get(n) {
+            crate::publication::schema_dropped(&db.storage, txn, &*db.catalog(txn, info)?, s.oid)?;
+        }
         remove_row(&db.storage, txn, n)?;
     }
     Ok(r)

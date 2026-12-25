@@ -602,6 +602,14 @@ fn target_append<'p>(p: &'p Plan, alias: &str) -> Option<&'p crate::plan::Append
     }
 }
 
+/// The tables of a family that the plan of an UPDATE, DELETE or MERGE can
+/// change rows of
+pub(crate) fn target_tables(p: &Plan, alias: &str, value: &dyn Fn(&BExpr) -> Option<Datum>) -> Vec<u32> {
+    let Some(a) = target_append(p, alias) else { return vec![] };
+    let gone = crate::optimizer::prune_now(a, value);
+    a.parts.iter().map(|x| x.oid).filter(|o| !gone.contains(o)).collect()
+}
+
 /// (SELECT ... UNION ALL SELECT ...) as an arm of another UNION: its arms are
 /// those of the one above (flatten_simple_union_all())
 fn nested_union(p: &Plan) -> Option<&Plan> {

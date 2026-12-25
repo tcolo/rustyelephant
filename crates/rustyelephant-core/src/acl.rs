@@ -114,6 +114,7 @@ pub const CLASS_OPERATOR: u32 = 2617;
 pub const CLASS_OPCLASS: u32 = 2616;
 pub const CLASS_OPFAMILY: u32 = 2753;
 pub const CLASS_STATEXT: u32 = 3381;
+pub const CLASS_PUBLICATION: u32 = 6104;
 pub const CLASS_SCHEMA: u32 = 2615;
 pub const CLASS_DATABASE: u32 = 1262;
 pub const CLASS_LANGUAGE: u32 = 2612;
@@ -148,6 +149,7 @@ pub enum Kind {
     OpClass,
     OpFamily,
     Statistics,
+    Publication,
     TsParser,
     TsDictionary,
     TsTemplate,
@@ -182,6 +184,7 @@ impl Kind {
             Kind::Aggregate => "aggregate",
             Kind::OpClass => "operator class",
             Kind::Statistics => "statistics object",
+            Kind::Publication => "publication",
             Kind::TsParser => "text search parser",
             Kind::TsDictionary => "text search dictionary",
             Kind::TsTemplate => "text search template",
@@ -204,7 +207,7 @@ impl Kind {
             Kind::Tablespace => CREATE,
             Kind::LargeObject => SELECT | UPDATE,
             Kind::Parameter => SET | ALTER_SYSTEM,
-            Kind::Operator | Kind::OpClass | Kind::OpFamily | Kind::Statistics | Kind::TsParser | Kind::TsDictionary | Kind::TsTemplate | Kind::TsConfig => 0,
+            Kind::Operator | Kind::OpClass | Kind::OpFamily | Kind::Statistics | Kind::Publication | Kind::TsParser | Kind::TsDictionary | Kind::TsTemplate | Kind::TsConfig => 0,
             Kind::Aggregate => EXECUTE,
             Kind::Language | Kind::Type | Kind::Domain | Kind::ForeignServer | Kind::ForeignDataWrapper => USAGE,
         }
