@@ -69,13 +69,26 @@ fn of_index(method: u32) -> &'static [(&'static str, Kind)] {
     }
 }
 
+/// index_opclass_options(): the parameters of an operator class
+pub fn check_class_options(method: u32, class: &str, options: &[RelOption]) -> PgResult<()> {
+    const SIGLEN: &[(&str, Kind)] = &[("siglen", Kind::Int(1, 2024))];
+    if method != crate::opclasscmds::GIST || class != "tsvector_ops" {
+        return Err(invalid(format!("operator class {class} has no options")));
+    }
+    check(SIGLEN, options)
+}
+
 /// index_reloptions()
 pub fn check_index_options(method: u32, options: &[RelOption]) -> PgResult<()> {
+    check(of_index(method), options)
+}
+
+fn check(known: &[(&str, Kind)], options: &[RelOption]) -> PgResult<()> {
     if let Some(ns) = options.iter().find_map(|o| o.namespace.as_deref()) {
         return Err(invalid(format!("unrecognized parameter namespace \"{ns}\"")));
     }
     for (i, o) in options.iter().enumerate() {
-        let Some((name, kind)) = of_index(method).iter().find(|t| t.0 == o.name) else {
+        let Some((name, kind)) = known.iter().find(|t| t.0 == o.name) else {
             return Err(invalid(format!("unrecognized parameter \"{}\"", o.name)));
         };
         if options[..i].iter().any(|p| p.name == o.name) {

@@ -94,6 +94,8 @@ const T_MULTIRANGE: u8 = 25;
 const T_GEO: u8 = 27;
 /// a large value: compressed here, or in chunks
 const T_STORED: u8 = 28;
+const T_TSVECTOR: u8 = 29;
+const T_TSQUERY: u8 = 30;
 
 /// A range: its flags, and the bounds it has
 fn encode_span(out: &mut Vec<u8>, s: Option<&(crate::adt::rangetypes::Bound, crate::adt::rangetypes::Bound)>) {
@@ -202,6 +204,15 @@ pub fn encode_datum(out: &mut Vec<u8>, d: &Datum) {
             out.push(T_BIT);
             out.extend_from_slice(&(v.len as u32).to_le_bytes());
             out.extend_from_slice(&v.bytes);
+        }
+        Datum::TsVector(v) => {
+            out.push(T_TSVECTOR);
+            put_u32(out, v.encoded_len() as u32);
+            v.encode(out);
+        }
+        Datum::TsQuery(q) => {
+            out.push(T_TSQUERY);
+            put_bytes(out, &crate::adt::tsquery::send(q));
         }
         Datum::Geo(g) => {
             out.push(T_GEO);
@@ -327,6 +338,8 @@ pub fn decode_datum(r: &mut Reader) -> Option<Datum> {
             Datum::Bit(std::sync::Arc::new(crate::adt::varbit::VarBit { len, bytes }))
         }
         T_BYTEA => Datum::Bytea(std::sync::Arc::new(r.bytes()?.to_vec())),
+        T_TSVECTOR => crate::adt::tsvector::datum(crate::adt::tsvector::TsVector::decode(r.bytes()?)?),
+        T_TSQUERY => Datum::TsQuery(std::sync::Arc::new(crate::adt::tsquery::recv(r.bytes()?).ok()?)),
         T_GEO => crate::adt::geo::datum(crate::adt::geo::from_stored(r.bytes()?)?),
         T_ENUM => Datum::Enum(u32::from_le_bytes(r.take(4)?.try_into().ok()?), f64::from_le_bytes(r.take(8)?.try_into().ok()?)),
         T_RANGE => {
@@ -387,6 +400,8 @@ pub fn encoded_len(row: &[Datum]) -> usize {
             },
             Datum::Geo(g) => 9 + crate::adt::geo::size(g),
             Datum::Jsonb(j) => j.size(),
+            Datum::TsVector(v) => 5 + v.encoded_len(),
+            Datum::TsQuery(q) => 5 + crate::adt::tsquery::send(q).len(),
             Datum::JsonPath(p) => 5 + p.to_stored().len(),
             Datum::Int2(_) => 3,
             Datum::Int4(_) | Datum::Float4(_) => 5,

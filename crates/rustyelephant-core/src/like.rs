@@ -166,7 +166,7 @@ pub fn index_stmt(t: &Table, i: &crate::inherit::AnIndex) -> CreateIndexStmt {
     let elem = |(k, &c): (usize, &usize)| {
         let expr = if c == EXPR { exprs.next() } else { None };
         let o = option(k);
-        IndexElem { name: expr.is_none().then(|| t.columns[c].name.clone()), expr, desc: o.desc, nulls_first: sorted.then_some(o.nulls_first), collation: o.collation, opclass: o.opclass, excl: o.excl.map(crate::ast::ExclOp::Oid), ..Default::default() }
+        IndexElem { name: expr.is_none().then(|| t.columns[c].name.clone()), expr, desc: o.desc, nulls_first: sorted.then_some(o.nulls_first), collation: o.collation, opclass: o.opclass, params: o.params, excl: o.excl.map(crate::ast::ExclOp::Oid), ..Default::default() }
     };
     CreateIndexStmt {
         name: None,

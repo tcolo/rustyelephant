@@ -274,6 +274,8 @@ pub fn var_size(d: &Datum) -> usize {
             crate::storage::toast::Place::Chunks { .. } => 21,
         },
         Datum::Geo(g) => crate::adt::geo::size(g),
+        Datum::TsVector(v) => v.size(),
+        Datum::TsQuery(q) => q.size(),
         Datum::Bit(_) => 8 + d.to_text().map_or(0, |s| s.len().div_ceil(8)),
         Datum::Array(a) => {
             if a.vector {
@@ -657,6 +659,12 @@ pub fn column<'v>(name: &str, ty: &DataType, values: impl Iterator<Item = &'v Da
             s.slots.extend(crate::arraysel::slots(values, eq.oid, target));
         }
     }
+    // ts_typanalyze(): only that
+    else if crate::pgtype::base_type(ty) == DataType::TsVector {
+        s.slots.clear();
+        s.distinct = -(1.0 - s.null_frac);
+        s.slots.extend(crate::arraysel::word_slot(values, target));
+    }
     Some(s)
 }
 
@@ -777,6 +785,7 @@ fn scalar<'v>(name: &str, ty: &DataType, values: impl Iterator<Item = &'v Datum>
 pub fn slot_type(kind: i16, ty: &DataType) -> DataType {
     match (kind, crate::pgtype::base_type(ty)) {
         (KIND_RANGE_LENGTHS, _) => DataType::Float8,
+        (KIND_ELEMENTS, DataType::TsVector) => DataType::Text,
         (KIND_ELEMENTS, base) => base.elem_type().unwrap_or(base),
         (KIND_RANGE_BOUNDS, DataType::Multirange(o)) => DataType::Range(crate::pgcat::get_multirange_range(o)),
         _ => ty.clone(),

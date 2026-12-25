@@ -182,7 +182,7 @@ pub fn def_function(d: &DefElem) -> PgResult<String> {
     Ok(if names::explicit(&k).is_some() { k } else { names::qualified(names::NOWHERE, &k) })
 }
 
-fn def_name(d: &DefElem) -> PgResult<String> {
+pub fn def_name(d: &DefElem) -> PgResult<String> {
     match &d.arg {
         None => Err(requires(d, "")),
         Some(DefArg::Type { names: Some(k), .. } | DefArg::Operator(k) | DefArg::String(k)) => Ok(k.clone()),

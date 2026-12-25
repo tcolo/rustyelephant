@@ -6,6 +6,7 @@
 //! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 //! Portions Copyright (c) 1994, Regents of the University of California
 
+use crate::tsearch::objects::Class as TsClass;
 use crate::analyze::SessionInfo;
 use crate::ast::*;
 use crate::catalog::{Catalog, Table};
@@ -208,6 +209,7 @@ pub fn alter(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, na
         crate::operatorcmds::schema_renamed(storage, txn, cat, name, to)?;
         crate::opclasscmds::schema_renamed(storage, txn, cat, name, to)?;
         crate::statext::schema_renamed(storage, txn, cat, name, to)?;
+        crate::tsearch::commands::schema_renamed(storage, txn, cat, name, to)?;
         new.apply(storage, txn, cat)?;
     }
     Ok(ExecResult::command("ALTER SCHEMA"))
@@ -230,6 +232,7 @@ pub enum Object {
     OpClass(u32),
     OpFamily(u32),
     Statistics(u32),
+    TextSearch(TsClass, u32),
     /// an operator or function of a family
     OpMember(u32),
     /// a table's column
@@ -279,6 +282,7 @@ impl Found<'_> {
             Object::Type(o) => format!("type {}", crate::pgcat::format_type_be(*o)),
             Object::OpClass(o) | Object::OpFamily(o) => crate::opclasscmds::describe(self.cat, matches!(o, x if self.cat.opclasses.classes.iter().any(|c| c.oid == *x)), *o).unwrap_or_default(),
             Object::OpMember(_) => String::new(),
+            Object::TextSearch(c, o) => crate::tsearch::objects::describe(self.cat, *c, *o).unwrap_or_default(),
             Object::Statistics(o) => crate::statext::by_oid(self.cat, *o).map_or(String::new(), |s| s.describe()),
             Object::Operator(o) => format!("operator {}", crate::operatorcmds::format(*o).unwrap_or_default()),
             Object::Column(t, c) => format!("column {} of {}", crate::pgcat::quote_identifier(c), relation_described(self.cat, t)),
@@ -371,6 +375,7 @@ impl Found<'_> {
                 v.extend(cat.opclasses.classes.iter().filter(|o| here(&o.key)).map(|o| (o.oid, Object::OpClass(o.oid))));
                 v.extend(cat.opclasses.families.iter().filter(|o| here(&o.key)).map(|o| (o.oid, Object::OpFamily(o.oid))));
                 v.extend(cat.statexts.iter().filter(|o| here(&o.key)).map(|o| (o.oid, Object::Statistics(o.oid))));
+                v.extend(cat.tsearch.iter().filter(|o| here(&o.key)).map(|o| (o.oid, Object::TextSearch(o.class(), o.oid))));
             }
             Object::Type(o) => {
                 v.extend(self.users_of_type(*o));
@@ -419,6 +424,7 @@ impl Found<'_> {
                 }
             }
             Object::OpMember(_) | Object::Statistics(_) => {}
+            Object::TextSearch(c, o) => v.extend(cat.tsearch.iter().filter(|x| x.needs().contains(&(*c, *o))).map(|x| (x.oid, Object::TextSearch(x.class(), x.oid)))),
             Object::Function(o) | Object::Operator(o) => {
                 let func = matches!(self.cat.functions.get(o), Some(_));
                 v.extend(cat.opclasses.members.iter().filter(|m| m.object == *o && m.func == func).map(Self::member));
@@ -579,6 +585,10 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
                 crate::opclasscmds::delete(&db.storage, txn, *o)?;
                 continue;
             }
+            Object::TextSearch(_, o) => {
+                crate::tsearch::objects::delete(&db.storage, txn, *o)?;
+                continue;
+            }
             Object::Statistics(o) => {
                 if let Some(s) = crate::statext::by_oid(&cat, *o) {
                     crate::statext::delete(&db.storage, txn, s)?;
@@ -689,7 +699,7 @@ pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, list: &
             3 => {
                 let of = &cat.opclasses;
                 let classes = of.families.iter().filter(|o| here(&o.key)).map(|o| Object::OpFamily(o.oid)).chain(of.classes.iter().filter(|o| here(&o.key)).map(|o| Object::OpClass(o.oid)));
-                let own: Vec<Object> = cat.statexts.iter().filter(|s| here(&s.key)).map(|s| Object::Statistics(s.oid)).chain(classes).chain(cat.operators.iter().filter(|o| here(&o.key)).map(|o| Object::Operator(o.row.oid))).collect();
+                let own: Vec<Object> = cat.statexts.iter().filter(|s| here(&s.key)).map(|s| Object::Statistics(s.oid)).chain(cat.tsearch.iter().filter(|o| here(&o.key)).map(|o| Object::TextSearch(o.class(), o.oid))).chain(classes).chain(cat.operators.iter().filter(|o| here(&o.key)).map(|o| Object::Operator(o.row.oid))).collect();
                 drop_objects(db, txn, &cat, info, &own, true, ri, &mut vec![])?;
                 continue;
             }

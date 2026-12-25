@@ -7,6 +7,7 @@ license = "PostgreSQL"
 
 
 [dependencies]
+rustyelephant-snowball = { path = "../rustyelephant-snowball" }
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl", "unicode-bool", "unicode-gencat"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]

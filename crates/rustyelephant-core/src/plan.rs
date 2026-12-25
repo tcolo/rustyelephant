@@ -98,6 +98,8 @@ pub enum ScalarFunc {
     Bytea(crate::adt::bytea::ByteaOp),
     Json(crate::adt::json::JsonOp),
     JsonPath(crate::adt::jsonpath_exec::PathOp),
+    TsVector(crate::adt::tsvector::VectorOp),
+    TsQuery(crate::adt::tsquery::QueryOp),
     Misc(crate::adt::misc::MiscOp),
     Range(crate::adt::rangetypes::RangeOp),
     /// parts of arrays, and the operators between arrays (adt::arrays)

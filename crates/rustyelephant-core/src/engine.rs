@@ -13,6 +13,7 @@
 //! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 //! Portions Copyright (c) 1994, Regents of the University of California
 
+use crate::tsearch::objects::Class as TsClass;
 use crate::names;
 use crate::analyze::{Binder, SessionInfo};
 use crate::ast::*;
@@ -71,6 +72,9 @@ impl Database {
 
     /// Open or initialize a data directory.
     pub fn open(name: &str, dir: Option<&Path>, opts: Options) -> PgResult<Arc<Database>> {
+        if let Some(d) = dir {
+            crate::tsearch::files::set_directory(d);
+        }
         let storage = Arc::new(Storage::open(dir, opts)?);
         let db = Arc::new(Database { stats: Default::default(), slots: Default::default(), storage, name: name.to_string(), default_timezone: Mutex::new("UTC".into()), table_cache: Mutex::new(HashMap::new()), full_cache: Default::default(), row_types: Default::default(), view_cache: Default::default(), parsed: Default::default(), function_cache: Mutex::new(HashMap::new()), shared_catalog: Mutex::new(None), reported_broken: Mutex::new(Default::default()) });
         let kept = db.kept_counters();
@@ -128,6 +132,7 @@ impl Database {
                 crate::pgcat::set_user_procs(procs);
                 crate::pgcat::set_user_opers(cat.operators.clone());
                 crate::opclasscmds::set_user_classes(cat.opclasses.clone());
+                crate::tsearch::objects::set_user_objects(cat.tsearch.clone());
                 return Ok(cat);
             }
         }
@@ -265,6 +270,21 @@ impl Database {
         }
         cat.opclasses = Arc::new(classes);
         crate::opclasscmds::set_user_classes(cat.opclasses.clone());
+        let mut tsearch = vec![];
+        for (_, r) in &rows {
+            if let Some(Datum::Text(kind)) = r.get(3)
+                && crate::tsearch::objects::is_ours(kind)
+                && let Some((_, oid, text)) = of_kind(r, &[kind.as_str()])
+            {
+                match crate::tsearch::objects::load(oid, kind, &text) {
+                    Some(o) => tsearch.push(o),
+                    None => eprintln!("catalog: the definition of a text search object (oid {oid}) cannot be read; stored as: {text}"),
+                }
+            }
+        }
+        tsearch.sort_by_key(|o| o.oid);
+        cat.tsearch = Arc::new(tsearch);
+        crate::tsearch::objects::set_user_objects(cat.tsearch.clone());
         let schemas: Vec<(String, u32, String)> = rows
             .iter()
             .filter_map(|(_, r)| match r.as_slice() {
@@ -284,7 +304,7 @@ impl Database {
                 _ => "table".to_string(),
             };
             let oid = *oid as u32;
-            if matches!(kind.as_str(), "function" | "type" | "operator" | "opclass" | "opfamily" | "opmember") || crate::roles::is_ours(&kind) {
+            if matches!(kind.as_str(), "function" | "type" | "operator" | "opclass" | "opfamily" | "opmember") || crate::roles::is_ours(&kind) || crate::tsearch::objects::is_ours(&kind) {
                 continue;
             }
             if kind == "view" {
@@ -1053,6 +1073,12 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             Statement::DropOpObject { class, name, method, if_exists, cascade } => crate::opclasscmds::drop(db, txn, cat, info, *class, name, method, *if_exists, *cascade, ri),
             Statement::Comment { on: crate::ast::CommentOn::OpObject { class, name, method }, text } => crate::opclasscmds::comment(storage, txn, cat, info, *class, name, method, text.clone().filter(|t| !t.is_empty())),
             Statement::CreateOperator { name, defs } => crate::operatorcmds::create(storage, txn, cat, info, name, defs),
+            Statement::CreateTsObject { class, name, defs } => crate::tsearch::commands::create(storage, txn, cat, info, *class, name, defs),
+            Statement::AlterTsDictionary { name, defs } => crate::tsearch::commands::alter_dictionary(storage, txn, cat, info, name, defs),
+            Statement::AlterTsConfig(c) => crate::tsearch::commands::alter_config(storage, txn, cat, info, c),
+            Statement::AlterTsObject { class, name, action } => crate::tsearch::commands::alter(storage, txn, cat, info, *class, name, action),
+            Statement::DropTsObject { class, names, if_exists, cascade } => crate::tsearch::commands::drop(db, txn, cat, info, *class, names, *if_exists, *cascade, ri),
+            Statement::Comment { on: crate::ast::CommentOn::TextSearch(class, name), text } => crate::tsearch::commands::comment(storage, txn, cat, info, *class, name, text.clone().filter(|t| !t.is_empty())),
             Statement::AlterOperator { op, action } => crate::operatorcmds::alter(storage, txn, cat, info, op, action),
             Statement::DropOperator { list, if_exists, cascade } => crate::operatorcmds::drop(db, txn, cat, info, list, *if_exists, *cascade, ri),
             Statement::Comment { on: crate::ast::CommentOn::Operator(o), text } => crate::operatorcmds::comment(storage, txn, cat, info, o, text.clone().filter(|t| !t.is_empty())),
@@ -1494,6 +1520,11 @@ pub(crate) fn defines(stmt: &Statement) -> bool {
             | Statement::AlterOpObject { .. }
             | Statement::DropOpObject { .. }
             | Statement::CreateOperator { .. }
+            | Statement::CreateTsObject { .. }
+            | Statement::AlterTsDictionary { .. }
+            | Statement::AlterTsConfig(_)
+            | Statement::AlterTsObject { .. }
+            | Statement::DropTsObject { .. }
             | Statement::AlterOperator { .. }
             | Statement::DropOperator { .. }
             | Statement::AlterTable(_)
@@ -1577,6 +1608,18 @@ pub(crate) fn check_setting(name: &str, value: &str) -> PgResult<String> {
             None => return pg_err!(code::INVALID_PARAMETER_VALUE, "parameter \"{name}\" requires a Boolean value"),
         },
         // an empty path shows as ""
+        // check_default_text_search_config()
+        "default_text_search_config" => match crate::syscat::current_catalog() {
+            Some(cat) if !value.is_empty() => {
+                use crate::tsearch::objects::{named, Class};
+                let found = names::from_text(value).and_then(|n| named(&cat, Class::Config, &n));
+                match found {
+                    Ok(Some(c)) => names::full(&c.key),
+                    _ => return pg_err!(code::INVALID_PARAMETER_VALUE, "invalid value for parameter \"{name}\": \"{value}\""),
+                }
+            }
+            _ => value.to_string(),
+        },
         "search_path" if value.trim().is_empty() => "\"\"".to_string(),
         "timezone" => {
             crate::datetime::zone_from_setting(value)?.name().to_string()
@@ -1708,6 +1751,26 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
         Statement::AlterOpObject { class, .. } => if *class { "ALTER OPERATOR CLASS" } else { "ALTER OPERATOR FAMILY" },
         Statement::DropOpObject { class, .. } => if *class { "DROP OPERATOR CLASS" } else { "DROP OPERATOR FAMILY" },
         Statement::CreateOperator { .. } => "CREATE OPERATOR",
+        Statement::CreateTsObject { class, .. } => match class {
+            TsClass::Parser => "CREATE TEXT SEARCH PARSER",
+            TsClass::Dictionary => "CREATE TEXT SEARCH DICTIONARY",
+            TsClass::Template => "CREATE TEXT SEARCH TEMPLATE",
+            TsClass::Config => "CREATE TEXT SEARCH CONFIGURATION",
+        },
+        Statement::AlterTsDictionary { .. } => "ALTER TEXT SEARCH DICTIONARY",
+        Statement::AlterTsConfig(_) => "ALTER TEXT SEARCH CONFIGURATION",
+        Statement::AlterTsObject { class, .. } => match class {
+            TsClass::Parser => "ALTER TEXT SEARCH PARSER",
+            TsClass::Dictionary => "ALTER TEXT SEARCH DICTIONARY",
+            TsClass::Template => "ALTER TEXT SEARCH TEMPLATE",
+            TsClass::Config => "ALTER TEXT SEARCH CONFIGURATION",
+        },
+        Statement::DropTsObject { class, .. } => match class {
+            TsClass::Parser => "DROP TEXT SEARCH PARSER",
+            TsClass::Dictionary => "DROP TEXT SEARCH DICTIONARY",
+            TsClass::Template => "DROP TEXT SEARCH TEMPLATE",
+            TsClass::Config => "DROP TEXT SEARCH CONFIGURATION",
+        },
         Statement::AlterOperator { .. } => "ALTER OPERATOR",
         Statement::DropOperator { .. } => "DROP OPERATOR",
         Statement::Comment { .. } => "COMMENT",
@@ -1959,6 +2022,8 @@ pub(crate) fn default_settings() -> BTreeMap<String, String> {
         ("max_identifier_length", "63"),
         ("is_superuser", "on"),
         ("default_table_access_method", "orioledb"),
+        // (what initdb writes into postgresql.conf)
+        ("default_text_search_config", "pg_catalog.english"),
         ("enable_indexscan", "on"),
         ("enable_bitmapscan", "on"),
         ("enable_async_append", "on"),
@@ -3599,6 +3664,7 @@ impl Session {
             v
         };
         let mut notices = std::mem::take(&mut *calls.notices.lock().unwrap_or_else(|e| e.into_inner()));
+        notices.extend(crate::tsearch::take_notices().into_iter().map(|n| ("NOTICE", n)));
         match &mut r {
             Ok(r) => {
                 notices.append(&mut r.notices);
@@ -5459,7 +5525,10 @@ fn changed_indexes(storage: &Storage, txn: &Txn, by: By, t: &Table, a: &Row, b: 
 }
 
 /// Entry key in a secondary tree: indexed values, then the primary key.
-fn index_entry(mut values: Vec<Datum>, key: &[Datum]) -> Vec<Datum> {
+fn index_entry(i: &Index, mut values: Vec<Datum>, key: &[Datum]) -> Vec<Datum> {
+    if i.method() == crate::opclasscmds::GIST {
+        values = values.into_iter().map(crate::gist::compress).collect();
+    }
     values.extend(key.iter().cloned());
     values
 }
@@ -5508,7 +5577,7 @@ fn add_entry(storage: &Storage, txn: &Txn, by: By, t: &Table, i: &Index, key: &[
         _ if i.unique && i.may_repeat(&vals) => Some(KeyRange { lo: Some((vals.clone(), true)), hi: Some((vals.clone(), true)), ..Default::default() }),
         _ => None,
     };
-    let (entry, included) = (index_entry(vals.clone(), key), indexing::included(i, row));
+    let (entry, included) = (index_entry(i, vals.clone(), key), indexing::included(i, row));
     entry_fits(i, &entry, &included)?;
     if let Some(range) = range {
         return match storage.insert_unless(txn, i.oid, entry, included, &range, None)? {
@@ -5564,7 +5633,7 @@ fn add_index_entries(storage: &Storage, txn: &Txn, by: By, t: &Table, key: &[Dat
 fn remove_index_entries(storage: &Storage, txn: &Txn, by: By, t: &Table, key: &[Datum], row: &Row) -> PgResult<()> {
     for i in &t.indexes {
         if let Some(vals) = indexing::values(storage, txn, by, t, i, row)? {
-            let entries = if i.method() == crate::opclasscmds::GIN { gin_entries(by, t, i, &vals, key)? } else { vec![index_entry(vals, key)] };
+            let entries = if i.method() == crate::opclasscmds::GIN { gin_entries(by, t, i, &vals, key)? } else { vec![index_entry(i, vals, key)] };
             for e in entries {
                 storage.write(txn, i.oid, e, WriteMode::Delete, None)?;
             }
@@ -5664,7 +5733,7 @@ pub(crate) fn fill_index(storage: &Storage, txn: &Txn, by: By, t: &Table, idx: &
     for (key, row) in rows {
         let Some(vals) = indexing::values(storage, txn, by, t, idx, row)? else { continue };
         crate::exclusion::not_empty(t, &idx.columns, idx.more.as_deref(), &vals)?;
-        let (entry, included) = (index_entry(vals, key), indexing::included(idx, row));
+        let (entry, included) = (index_entry(idx, vals, key), indexing::included(idx, row));
         entry_fits(idx, &entry, &included)?;
         all.push((entry, included));
     }
@@ -5690,7 +5759,7 @@ pub(crate) fn fill_index(storage: &Storage, txn: &Txn, by: By, t: &Table, idx: &
     if let Some(m) = idx.more.as_deref().filter(|m| m.excludes()) {
         for (key, row) in rows {
             let Some(vals) = indexing::values(storage, txn, by, t, idx, row)? else { continue };
-            exclusive(storage, txn, t, (idx.oid, &idx.name, &indexing::key_names(t, idx)), m, &vals, &index_entry(vals.clone(), key))?;
+            exclusive(storage, txn, t, (idx.oid, &idx.name, &indexing::key_names(t, idx)), m, &vals, &index_entry(idx, vals.clone(), key))?;
         }
     }
     Ok(())
@@ -6738,7 +6807,7 @@ pub(crate) fn write_update(storage: &Storage, txn: &Txn, by: By, t: &Table, chan
                         continue;
                     }
                     if let Some(vals) = before {
-                        storage.write(txn, t.indexes[k].oid, index_entry(vals, key), WriteMode::Delete, None)?;
+                        storage.write(txn, t.indexes[k].oid, index_entry(&t.indexes[k], vals, key), WriteMode::Delete, None)?;
                     }
                     in_place.extend(after.map(|vals| (key, k, vals, row)));
                 }
@@ -8507,7 +8576,7 @@ fn comment_on(storage: &Storage, txn: &Txn, cat: &Catalog, on: &crate::ast::Comm
             crate::sequence::set_comment(storage, txn, cat, s, text)?;
             return Ok(ExecResult::command("COMMENT"));
         }
-        O::Operator(_) | O::OpObject { .. } => return pg_err!(code::INTERNAL_ERROR, "not a comment of a table"),
+        O::Operator(_) | O::OpObject { .. } | O::TextSearch(..) => return pg_err!(code::INTERNAL_ERROR, "not a comment of a table"),
         O::Schema(s) => {
             return crate::schema::comment(storage, txn, cat, s, text.as_deref());
         }

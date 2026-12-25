@@ -308,6 +308,8 @@ pub struct IndexOption {
     pub collation: Option<String>,
     /// one of the ..._pattern_ops
     pub opclass: Option<String>,
+    /// its parameters (attoptions)
+    pub params: Vec<crate::reloptions::RelOption>,
     /// the operator of an exclusion constraint
     pub excl: Option<u32>,
 }
@@ -565,6 +567,8 @@ pub struct Catalog {
     pub functions: BTreeMap<u32, std::sync::Arc<crate::functions::Function>>,
     pub operators: std::sync::Arc<Vec<crate::pgcat::UserOper>>,
     pub opclasses: std::sync::Arc<crate::opclasscmds::Classes>,
+    /// text search: the objects of users
+    pub tsearch: std::sync::Arc<Vec<crate::tsearch::objects::Object>>,
     /// by the oid of their table or view, in the order of their names
     pub triggers: BTreeMap<u32, std::sync::Arc<Vec<crate::trigger::Trigger>>>,
     /// by the oid of a table: what ANALYZE found

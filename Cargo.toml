@@ -1,5 +1,5 @@
 [workspace]
 resolver = "3"
-members = ["crates/rustyelephant-core", "crates/rustyelephant-server", "crates/rustyelephant-wasm"]
+members = ["crates/rustyelephant-core", "crates/rustyelephant-snowball", "crates/rustyelephant-server", "crates/rustyelephant-wasm"]
 # (rustyelephant-wasm is of use in WebAssembly only)
 default-members = ["crates/rustyelephant-core", "crates/rustyelephant-server"]

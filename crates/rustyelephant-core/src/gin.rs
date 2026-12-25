@@ -1,6 +1,7 @@
-//! GIN indexes, for arrays and jsonb: a port of the support functions in
+//! GIN indexes, for arrays, jsonb and tsvector: a port of the support functions in
 //! src/backend/access/gin/ginarrayproc.c and src/backend/utils/adt/
-//! jsonb_gin.c (PostgreSQL 19.0), and a search after ginget.c.
+//! jsonb_gin.c and tsginidx.c (PostgreSQL 19.0), and a search after
+//! ginget.c.
 //!
 //! An index has an entry for each key of each row, in an ordered tree like
 //! those of all other indexes, so that transactions, recovery and
@@ -20,6 +21,8 @@ use crate::adt::hashfn;
 use crate::adt::json::{Jb, JsonOp};
 use crate::adt::jsonpath::{Item, JsonPath, Kind, Op};
 use crate::adt::jsonpath_exec::PathOp;
+use crate::adt::tsquery::{self, TsQuery};
+use crate::adt::tsvector::VectorOp;
 use crate::catalog::IndexMore;
 use crate::error::PgResult;
 use crate::gist::{Search, Strategy};
@@ -35,6 +38,7 @@ pub enum Class {
     Array,
     Jsonb,
     JsonbPath,
+    Text,
 }
 
 // GinNullCategory
@@ -55,6 +59,8 @@ const EXISTS_ANY: u8 = 10;
 const EXISTS_ALL: u8 = 11;
 const PATH_EXISTS: u8 = 15;
 const PATH_MATCH: u8 = 16;
+// that of tsvector_ops
+const TEXT_MATCH: u8 = 21;
 
 /// How many columns of an entry are before the primary key
 const PREFIX: usize = 2;
@@ -65,6 +71,7 @@ pub fn class_of(more: Option<&IndexMore>, column: usize, ty: &DataType) -> Class
     match crate::pgtype::base_type(ty) {
         DataType::Jsonb if named.is_some_and(|n| crate::names::bare(n) == "jsonb_path_ops") => Class::JsonbPath,
         DataType::Jsonb => Class::Jsonb,
+        DataType::TsVector => Class::Text,
         _ => Class::Array,
     }
 }
@@ -73,7 +80,7 @@ pub fn class_of(more: Option<&IndexMore>, column: usize, ty: &DataType) -> Class
 pub fn key_type(more: Option<&IndexMore>, column: usize, ty: &DataType) -> DataType {
     match class_of(more, column, ty) {
         Class::Array => crate::pgtype::base_type(ty).elem_type().unwrap_or(DataType::Text),
-        Class::Jsonb => DataType::Text,
+        Class::Jsonb | Class::Text => DataType::Text,
         Class::JsonbPath => DataType::Int4,
     }
 }
@@ -82,13 +89,15 @@ impl Class {
     /// About how many keys a value of this width has: that of jsonb_ops has
     /// one for a name and one for its value
     pub fn keys_of(self, width: f64) -> f64 {
-        ((width - 20.0) / if self == Class::JsonbPath { 16.0 } else { 8.0 }).max(1.0)
+        // (a word, its WordEntry and its positions)
+        ((width - 20.0) / if matches!(self, Class::JsonbPath | Class::Text) { 16.0 } else { 8.0 }).max(1.0)
     }
 
     fn has(self, strategy: u8) -> bool {
         match self {
             Class::Array => strategy <= EQUAL,
-            Class::Jsonb => strategy >= JSON_CONTAINS,
+            Class::Jsonb => (JSON_CONTAINS..=PATH_MATCH).contains(&strategy),
+            Class::Text => strategy == TEXT_MATCH,
             Class::JsonbPath => matches!(strategy, JSON_CONTAINS | PATH_EXISTS | PATH_MATCH),
         }
     }
@@ -117,6 +126,8 @@ pub fn clause<'a>(c: &'a BExpr, key: &BExpr, is_steady: &dyn Fn(&BExpr) -> bool)
                 ScalarFunc::Json(JsonOp::ExistsAll) => (EXISTS_ALL, 0),
                 ScalarFunc::JsonPath(PathOp::Exists { tz: false }) => (PATH_EXISTS, 0),
                 ScalarFunc::JsonPath(PathOp::Match { tz: false }) => (PATH_MATCH, 0),
+                ScalarFunc::TsVector(VectorOp::MatchVq) => (TEXT_MATCH, 0),
+                ScalarFunc::TsVector(VectorOp::MatchQv) => (0, TEXT_MATCH),
                 _ => return None,
             };
             (left, right, n, commuted)
@@ -138,6 +149,8 @@ pub fn searchable(class: Class, s: Strategy) -> bool {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Counts {
     pub entries: f64,
+    /// those that are the beginning of a key
+    pub partial: f64,
     /// all entries of the column are needed
     pub full: bool,
     pub impossible: bool,
@@ -147,13 +160,20 @@ pub fn counts(class: Class, s: Strategy, value: Option<&Datum>) -> Counts {
     let (Strategy::Gin(n), Some(v)) = (s, value) else { return Counts { entries: 1.0, ..Counts::default() } };
     fn leaves(q: &Query) -> f64 {
         match q {
-            Query::Key(..) => 1.0,
+            Query::Key(..) | Query::Prefix(_) => 1.0,
             Query::And(v) | Query::Or(v) => v.iter().map(leaves).sum(),
             Query::All => 0.0,
         }
     }
     let q = query(class, n, v);
-    Counts { entries: leaves(&q), full: q == Query::All, impossible: q == Query::Or(vec![]) }
+    let mut c = Counts { entries: leaves(&q), partial: 0.0, full: q == Query::All, impossible: q == Query::Or(vec![]) };
+    if let (Class::Text, Datum::TsQuery(t)) = (class, v) {
+        // (all words of a query are looked for)
+        let words = || t.items.iter().filter_map(|i| if let tsquery::Item::Val(v) = i { Some(v) } else { None });
+        c.entries = words().count() as f64;
+        c.partial = words().filter(|v| v.prefix).count() as f64 * 100.0;
+    }
+    c
 }
 
 /// The same by the name of the operator
@@ -168,20 +188,22 @@ pub fn counts_of(class: Class, operator: &str, value: Option<&Datum>) -> Counts 
         ("?|", _) => EXISTS_ANY,
         ("?&", _) => EXISTS_ALL,
         ("@?", _) => PATH_EXISTS,
+        (_, Class::Text) => TEXT_MATCH,
         _ => PATH_MATCH,
     };
     counts(class, Strategy::Gin(n), value)
 }
 
-/// How many keys a search for all these conditions looks for. None: nothing
-/// can match; Some(None): it reads the whole index
-pub fn sought(all: &[(usize, Counts)]) -> Option<Option<f64>> {
+/// How many keys a search for all these conditions looks for, and how many
+/// it finds by their beginning. None: nothing can match; Some(None): it reads
+/// the whole index
+pub fn sought(all: &[(usize, Counts)]) -> Option<Option<(f64, f64)>> {
     if all.iter().any(|c| c.1.impossible) {
         return None;
     }
     let normal = |k: usize| all.iter().any(|c| c.0 == k && !c.1.full);
     let whole = all.is_empty() || all.iter().any(|c| !normal(c.0));
-    Some((!whole).then(|| all.iter().map(|c| c.1.entries).sum()))
+    Some((!whole).then(|| all.iter().fold((0.0, 0.0), |s, c| (s.0 + c.1.entries, s.1 + c.1.partial))))
 }
 
 // ----------------------------------------------------------------------
@@ -235,6 +257,8 @@ fn keys(class: Class, v: &Datum) -> Vec<Datum> {
             path_hashes(&rooted(j), 0, &mut out);
             out
         }
+        // gin_extract_tsvector()
+        (Class::Text, Datum::TsVector(v)) => v.iter().map(|w| Datum::Text(w.0.to_string())).collect(),
         _ => vec![],
     }
 }
@@ -340,6 +364,8 @@ fn mix_key(hash: u32, k: &str) -> u32 {
 #[derive(Debug, Clone, PartialEq)]
 enum Query {
     Key(i16, Datum),
+    /// the keys that begin like this
+    Prefix(String),
     And(Vec<Query>),
     /// none: nothing matches
     Or(Vec<Query>),
@@ -349,6 +375,32 @@ enum Query {
 
 fn all_of(keys: Vec<Datum>) -> Query {
     if keys.is_empty() { Query::All } else { Query::And(keys.into_iter().map(|k| Query::Key(NORMAL, k)).collect()) }
+}
+
+/// gin_extract_tsquery() with gin_tsquery_triconsistent(): positions and
+/// weights are checked with the row, and so is what must not be there
+fn text_query(q: &TsQuery, at: usize) -> Query {
+    use tsquery::Item;
+    let (oper, left) = match &q.items[at] {
+        Item::Val(v) if v.prefix => return Query::Prefix(v.word.clone()),
+        Item::Val(v) => return Query::Key(NORMAL, Datum::Text(v.word.clone())),
+        Item::Op { oper, left, .. } => (*oper, at + *left as usize),
+        Item::Stop => return Query::Or(vec![]),
+    };
+    if oper == Item::NOT || crate::stack::check_stack_depth().is_err() {
+        return Query::All;
+    }
+    let both = [text_query(q, left), text_query(q, at + 1)];
+    let all = both.contains(&Query::All);
+    if oper == Item::OR {
+        return if all { Query::All } else { Query::Or(both.into()) };
+    }
+    let mut both: Vec<Query> = both.into_iter().filter(|q| *q != Query::All).collect();
+    match both.len() {
+        0 => Query::All,
+        1 => both.remove(0),
+        _ => Query::And(both),
+    }
 }
 
 /// ginqueryarrayextract() with ginarrayconsistent(), and the same of jsonb
@@ -368,6 +420,10 @@ fn query(class: Class, strategy: u8, v: &Datum) -> Query {
             if k.is_empty() { empty() } else { Query::And(k.into_iter().map(key).collect()) }
         }
         JSON_CONTAINS => all_of(keys(class, v)),
+        TEXT_MATCH => match v {
+            Datum::TsQuery(q) if !q.items.is_empty() => text_query(q, 0),
+            _ => Query::Or(vec![]),
+        },
         EXISTS => Query::Key(NORMAL, text_key(KEY, &v.to_text().unwrap_or_default())),
         EXISTS_ANY | EXISTS_ALL => {
             let texts = if let Datum::Array(a) = v { a.items.iter().filter_map(Datum::to_text).map(|s| text_key(KEY, &s)).collect() } else { vec![] };
@@ -543,7 +599,7 @@ pub fn search(storage: &Storage, txn: &Txn, tree: u32, classes: &[Class], conds:
     for q in others {
         known = Some(match known {
             None => r.any(&q)?,
-            Some(k) if k.len() < 100 => r.having(k, &q)?,
+            Some(k) if k.len() < 100 && !q.has_prefix() => r.having(k, &q)?,
             Some(k) => both(k, &r.any(&q)?),
         });
     }
@@ -602,8 +658,37 @@ fn both(a: Vec<Key>, b: &[Key]) -> Vec<Key> {
 /// A condition on keys, over the columns
 enum Cond {
     Key(Key),
+    /// the entries between two keys
+    Between(KeyRange),
     And(Vec<Cond>),
     Or(Vec<Cond>),
+}
+
+impl Cond {
+    fn has_prefix(&self) -> bool {
+        match self {
+            Cond::Key(_) => false,
+            Cond::Between(_) => true,
+            Cond::And(v) | Cond::Or(v) => v.iter().any(Cond::has_prefix),
+        }
+    }
+}
+
+/// The entries of a column whose keys begin like this
+fn beginning(column: usize, s: &str) -> KeyRange {
+    let mut next = s.to_string();
+    let after = loop {
+        let Some(c) = next.pop() else { break None };
+        if let Some(n) = (c as u32 + 1..=char::MAX as u32).find_map(char::from_u32) {
+            next.push(n);
+            break Some(Datum::Text(next));
+        }
+    };
+    let (hi, inclusive) = match after {
+        Some(k) => (vec![tag(column, NORMAL), k], false),
+        None => (vec![tag(column, NORMAL)], true),
+    };
+    KeyRange { lo: Some((vec![tag(column, NORMAL), Datum::Text(s.into())], true)), hi: Some((hi, inclusive)), ..Default::default() }
 }
 
 impl Reader<'_> {
@@ -626,6 +711,7 @@ impl Reader<'_> {
     fn cond(column: usize, q: Query) -> Cond {
         match q {
             Query::Key(cat, k) => Cond::Key(vec![tag(column, cat), k]),
+            Query::Prefix(p) => Cond::Between(beginning(column, &p)),
             Query::And(v) => Cond::And(v.into_iter().map(|q| Self::cond(column, q)).collect()),
             Query::Or(v) => Cond::Or(v.into_iter().map(|q| Self::cond(column, q)).collect()),
             // (only ever alone)
@@ -701,6 +787,11 @@ impl Reader<'_> {
     fn any(&self, c: &Cond) -> PgResult<Vec<Key>> {
         match c {
             Cond::Key(k) => self.read(&of(k)),
+            Cond::Between(r) => {
+                let mut rows = self.read(r)?;
+                settle(&mut rows);
+                Ok(rows)
+            }
             Cond::Or(v) => {
                 let mut all = vec![];
                 for c in v {
@@ -735,6 +826,7 @@ impl Reader<'_> {
         fn test(r: &Reader, c: &Cond, pk: &Key) -> PgResult<bool> {
             match c {
                 Cond::Key(k) => r.has(k, pk),
+                Cond::Between(_) => Ok(r.any(c)?.binary_search_by(|x| cmp_keys(x, pk)).is_ok()),
                 Cond::And(v) => {
                     for c in v {
                         if !test(r, c, pk)? {

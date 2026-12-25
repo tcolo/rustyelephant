@@ -2129,7 +2129,14 @@ impl<'a> Binder<'a> {
                         Ok(Some(b)) => return Ok(b),
                         Ok(None) => {
                             let (b, argnames) = self.bind_srf_args(args)?;
-                            self.bind_srf(name, b, &argnames, &defs)
+                            match self.bind_srf(name, b, &argnames, &defs) {
+                                Ok(b @ BoundSrf { func: crate::syscat::Srf::Scalar(_), .. }) => {
+                                    let call = Expr::Func { name: name.clone(), args: args.clone(), star: false, distinct: false, filter: None, order_by: vec![], sql_syntax: false, loc: *loc };
+                                    let (e, ty) = self.bind_expr(&call)?;
+                                    return Ok(BoundSrf { args: vec![e], ty, ..b });
+                                }
+                                r => r,
+                            }
                         }
                         Err(e) => Err(e),
                     };
@@ -3119,8 +3126,16 @@ impl<'a> Binder<'a> {
         }
         let mut declared = m.true_typeids.clone();
         let expected = pgcat::parse_coerce::enforce_generic_type_consistency(&oids, &mut declared, m.proc.ret, false)?;
-        let srf = match srf_of(m.proc.src) {
+        let srf = match crate::sysfuncs::sql_function(m.proc.oid).map(crate::syscat::Srf::System).or_else(|| srf_of(m.proc.src)) {
             Some(f) => f,
+            // (the call is evaluated like any other)
+            None if !m.proc.retset && m.proc.ret != 2249 && m.proc.oid < pgcat::FIRST_NORMAL_OID => {
+                let Some(ty) = DataType::from_oid(expected) else { return Err(func_not_implemented(name, &oids, &m)) };
+                if !col_defs.is_empty() {
+                    return pg_err!(code::SYNTAX_ERROR, "a column definition list is only allowed for functions returning \"record\"");
+                }
+                return Ok(BoundSrf { func: crate::syscat::Srf::Scalar(m.proc.oid), args: vec![], ty, cols: None, value_name: None });
+            }
             None if !m.proc.retset => {
                 return pg_err!(code::FEATURE_NOT_SUPPORTED, "function {name} in FROM is not implemented yet");
             }
@@ -4060,6 +4075,10 @@ pub fn is_input_error(e: &PgError) -> bool {
         || (e.sqlstate == "42883" && e.message.strip_prefix("operator does not exist: ").is_some_and(|o| o.contains('(') || !o.contains(' ')))
         || (e.sqlstate == "42725" && e.message.starts_with("more than one operator named"))
         || (e.sqlstate == "42P02" && e.message == "missing argument")
+        // tsvectorin(), tsqueryin(), regconfigin() and regdictionaryin()
+        || (e.sqlstate == "42601" && ["syntax error in ts", "no operand in tsquery", "weight must be", "distance in phrase operator"].iter().any(|m| e.message.starts_with(m)))
+        || (e.sqlstate == "54000" && ["word is too long", "operand is too long", "string is too long for ts"].iter().any(|m| e.message.starts_with(m)))
+        || (e.sqlstate == "42704" && e.message.starts_with("text search ") && e.message.ends_with("does not exist"))
         // array_in()
         || (e.sqlstate == "54000" && (e.message.starts_with("array ") || e.message.starts_with("number of array dimensions")))
         || (e.sqlstate == "54023" && e.message == "too many arguments")
@@ -4541,7 +4560,7 @@ enum OpImpl {
 }
 
 fn op_impl(r: &ResolvedOp) -> Option<OpImpl> {
-    if let Some(crate::fmgr::Builtin { func: crate::fmgr::Impl::Scalar(f @ (ScalarFunc::Int(_) | ScalarFunc::Text(_) | ScalarFunc::Regexp(_) | ScalarFunc::Bit(_) | ScalarFunc::Bytea(_) | ScalarFunc::Json(_) | ScalarFunc::JsonPath(_) | ScalarFunc::Range(_) | ScalarFunc::Geo(_) | ScalarFunc::Array(_))), .. }) =
+    if let Some(crate::fmgr::Builtin { func: crate::fmgr::Impl::Scalar(f @ (ScalarFunc::Int(_) | ScalarFunc::Text(_) | ScalarFunc::Regexp(_) | ScalarFunc::Bit(_) | ScalarFunc::Bytea(_) | ScalarFunc::Json(_) | ScalarFunc::JsonPath(_) | ScalarFunc::Range(_) | ScalarFunc::Geo(_) | ScalarFunc::Array(_) | ScalarFunc::TsVector(_) | ScalarFunc::TsQuery(_))), .. }) =
         // (path @> point is a function in SQL)
         crate::fmgr::lookup(if r.src.starts_with("see ") { r.proname } else { r.src })
     {
@@ -4571,6 +4590,8 @@ fn op_impl(r: &ResolvedOp) -> Option<OpImpl> {
         "aclcontains" => return Some(OpImpl::Array(crate::syscat::CatFunc::AclContains)),
         "array_cat" => return Some(OpImpl::Array(crate::syscat::CatFunc::ArrayCat)),
         "array_append" => return Some(OpImpl::Array(crate::syscat::CatFunc::ArrayAppend)),
+        "ts_match_tq" => return Some(OpImpl::Array(crate::syscat::CatFunc::TextSearch(crate::tsearch::Func::Match { words: false }))),
+        "ts_match_tt" => return Some(OpImpl::Array(crate::syscat::CatFunc::TextSearch(crate::tsearch::Func::Match { words: true }))),
         "array_prepend" => return Some(OpImpl::Array(crate::syscat::CatFunc::ArrayPrepend)),
         _ => {}
     }
@@ -6444,7 +6465,7 @@ impl Binder<'_> {
 /// Does the type have a hash opclass? (bit, varbit and json have none)
 fn type_is_hashable(t: &DataType) -> bool {
     match t {
-        DataType::Bit(_) | DataType::Varbit(_) | DataType::Json | DataType::JsonPath | DataType::Range(_) | DataType::Multirange(_) | DataType::Geo(_) => false,
+        DataType::Bit(_) | DataType::Varbit(_) | DataType::Json | DataType::JsonPath | DataType::TsVector | DataType::TsQuery | DataType::Range(_) | DataType::Multirange(_) | DataType::Geo(_) => false,
         DataType::Array(e) => type_is_hashable(e),
         _ => true,
     }

@@ -118,6 +118,10 @@ pub const CLASS_SCHEMA: u32 = 2615;
 pub const CLASS_DATABASE: u32 = 1262;
 pub const CLASS_LANGUAGE: u32 = 2612;
 pub const CLASS_TABLESPACE: u32 = 1213;
+pub const CLASS_TSDICT: u32 = 3600;
+pub const CLASS_TSPARSER: u32 = 3601;
+pub const CLASS_TSCONFIG: u32 = 3602;
+pub const CLASS_TSTEMPLATE: u32 = 3764;
 
 /// ObjectType, as far as privileges go
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +148,10 @@ pub enum Kind {
     OpClass,
     OpFamily,
     Statistics,
+    TsParser,
+    TsDictionary,
+    TsTemplate,
+    TsConfig,
     ForeignDataWrapper,
     Parameter,
     /// constraints, triggers: "relation"
@@ -174,6 +182,10 @@ impl Kind {
             Kind::Aggregate => "aggregate",
             Kind::OpClass => "operator class",
             Kind::Statistics => "statistics object",
+            Kind::TsParser => "text search parser",
+            Kind::TsDictionary => "text search dictionary",
+            Kind::TsTemplate => "text search template",
+            Kind::TsConfig => "text search configuration",
             Kind::OpFamily => "operator family",
             Kind::ForeignDataWrapper => "foreign-data wrapper",
             Kind::Parameter => "parameter",
@@ -192,7 +204,7 @@ impl Kind {
             Kind::Tablespace => CREATE,
             Kind::LargeObject => SELECT | UPDATE,
             Kind::Parameter => SET | ALTER_SYSTEM,
-            Kind::Operator | Kind::OpClass | Kind::OpFamily | Kind::Statistics => 0,
+            Kind::Operator | Kind::OpClass | Kind::OpFamily | Kind::Statistics | Kind::TsParser | Kind::TsDictionary | Kind::TsTemplate | Kind::TsConfig => 0,
             Kind::Aggregate => EXECUTE,
             Kind::Language | Kind::Type | Kind::Domain | Kind::ForeignServer | Kind::ForeignDataWrapper => USAGE,
         }

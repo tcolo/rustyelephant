@@ -216,7 +216,7 @@ pub fn stored(t: &Table, ci: &CreateIndexStmt) -> Option<(Vec<usize>, Option<Arc
             }
             _ => return None,
         }
-        more.options.push(IndexOption { desc: e.desc, nulls_first: e.nulls_first.unwrap_or(e.desc), collation: e.collation.clone(), opclass: e.opclass.clone(), excl: if let Some(ExclOp::Oid(o)) = e.excl { Some(o) } else { None } });
+        more.options.push(IndexOption { desc: e.desc, nulls_first: e.nulls_first.unwrap_or(e.desc), collation: e.collation.clone(), opclass: e.opclass.clone(), params: e.params.clone(), excl: if let Some(ExclOp::Oid(o)) = e.excl { Some(o) } else { None } });
     }
     Some((columns, more.settled()))
 }
@@ -348,7 +348,11 @@ pub fn define(cat: &Catalog, info: &SessionInfo, t: &Table, ci: &CreateIndexStmt
             }
         }
         let class = crate::opclasscmds::resolve(method, e.opclass.as_deref(), ty.oid())?;
-        let opclass = crate::opclasscmds::kept(&class);
+        let mut opclass = crate::opclasscmds::kept(&class);
+        if !e.params.is_empty() {
+            crate::reloptions::check_class_options(method, names::bare(&class.key), &e.params)?;
+            opclass.get_or_insert_with(|| names::bare(&class.key).to_string());
+        }
         if method != BTREE {
             // ComputeIndexAttrs(): the columns have no order (amcanorder)
             let am = crate::opclasscmds::method_name(method);
@@ -377,7 +381,7 @@ pub fn define(cat: &Catalog, info: &SessionInfo, t: &Table, ci: &CreateIndexStmt
             return Err(PgError::new("42P16", format!("column \"{name}\" has pseudo-type {}", ty.name())));
         }
         let excl = e.excl.as_ref().map(|op| crate::exclusion::operator(op, &ty, &class)).transpose().map_err(|e| if e.sqlstate == code::WRONG_OBJECT_TYPE { errpos(e, at) } else { e })?;
-        more.options.push(IndexOption { desc: e.desc, nulls_first: e.nulls_first.unwrap_or(e.desc), collation, opclass, excl });
+        more.options.push(IndexOption { desc: e.desc, nulls_first: e.nulls_first.unwrap_or(e.desc), collation, opclass, params: e.params.clone(), excl });
     }
     more.include = include(t, ci)?;
     more.nulls_not_distinct = ci.tail.nulls_not_distinct && ci.unique;
@@ -512,9 +516,13 @@ pub fn pred_sql(t: &Table, more: Option<&IndexMore>, pretty: bool) -> Option<Str
 pub fn option_sql(o: &IndexOption, stored: bool) -> String {
     let mut s = o.collation.as_ref().map_or(String::new(), |c| format!(" COLLATE {}", crate::syscat::quote_ident(c)));
     let class = o.opclass.as_deref();
-    if let Some(c) = if stored { class.map(crate::pgcat::quote_identifier) } else { class.and_then(crate::opclasscmds::shown) } {
+    let shown = |c: &str| crate::opclasscmds::shown(c).or_else(|| (!o.params.is_empty()).then(|| crate::pgcat::quote_identifier(c)));
+    if let Some(c) = if stored { class.map(crate::pgcat::quote_identifier) } else { class.and_then(shown) } {
         s.push(' ');
         s.push_str(&c);
+        if !o.params.is_empty() {
+            s.push_str(&format!(" ({})", crate::reloptions::flat(&o.params)));
+        }
     }
     s.push_str(match (o.desc, o.nulls_first) {
         (false, false) => "",

@@ -1,6 +1,7 @@
 //! Port of src/backend/access/gist and src/backend/utils/adt/
 //! rangetypes_gist.c, and of src/backend/access/gist/gistproc.c (PostgreSQL
-//! 19.0), for ranges, multiranges and geometric types: which conditions an
+//! 19.0), for ranges, multiranges and geometric types, and of
+//! src/backend/utils/adt/tsgistidx.c and tsquery_gist.c: which conditions an
 //! index can search for, which of its pages can have a match, and how far
 //! from a point they are.
 //!
@@ -16,6 +17,8 @@
 //! Portions Copyright (c) 1994, Regents of the University of California
 
 use crate::adt::geo::{self, Geo, GeoOp, Rect};
+use crate::adt::tsquery::{self, QueryOp, TsQuery};
+use crate::adt::tsvector::{self, TsVector, VectorOp};
 use crate::adt::rangetypes::{Bound, RangeOp, RangeVal, call, cmp_lower, cmp_upper, whole};
 use crate::opclasscmds::{GIST, HASH, SPGIST};
 use crate::plan::{BExpr, CmpOp, ScalarFunc};
@@ -29,6 +32,10 @@ pub enum Strategy {
     /// no condition: the entries are wanted in the order of this distance
     /// (amcanorderbyop)
     Near(GeoOp),
+    /// tsvector @@ tsquery
+    Match,
+    /// tsquery @> and <@
+    Query(QueryOp),
     /// that of a GIN index, by its number
     Gin(u8),
     Equal,
@@ -101,6 +108,20 @@ fn clause<'a>(c: &'a BExpr, key: &BExpr, is_steady: Values) -> Option<(Strategy,
             Some((Strategy::Op(op), left, false))
         }
         BExpr::Func { func: ScalarFunc::Geo(op), args, .. } => geo_clause(*op, args, key, is_steady, false).map(|(op, v, left)| (Strategy::Geo(op), v, left)),
+        BExpr::Func { func: ScalarFunc::TsVector(op @ (VectorOp::MatchVq | VectorOp::MatchQv)), args, .. } => {
+            let [left, right] = args.as_slice() else { return None };
+            let first = *op == VectorOp::MatchVq;
+            let (vector, query) = if first { (left, right) } else { (right, left) };
+            (is_key(vector, key) && is_steady(query)).then_some((Strategy::Match, query, first))
+        }
+        BExpr::Func { func: ScalarFunc::TsQuery(op @ (QueryOp::Contains | QueryOp::Contained)), args, .. } => {
+            let [left, right] = args.as_slice() else { return None };
+            if is_key(left, key) && is_steady(right) {
+                return Some((Strategy::Query(*op), right, true));
+            }
+            let other = if *op == QueryOp::Contains { QueryOp::Contained } else { QueryOp::Contains };
+            (is_key(right, key) && is_steady(left)).then_some((Strategy::Query(other), left, false))
+        }
         _ => None,
     }
 }
@@ -153,6 +174,75 @@ pub fn can_return(method: u32, ty: &DataType) -> bool {
 }
 
 // ----------------------------------------------------------------------
+// Text search
+// ----------------------------------------------------------------------
+
+/// The words of a page, as bits (SignTSVector). The parameter siglen says how
+/// many PostgreSQL has; here it changes nothing
+type Words = [u64; 64];
+
+/// More than so many words are bits in an entry, too
+const MANY: usize = 120;
+
+/// gtsvector_compress() and gtsquery_compress(): what the index has of a
+/// value. That is not all of it: the row decides
+pub fn compress(d: Datum) -> Datum {
+    match d {
+        Datum::TsVector(v) => crate::adt::bytea::datum(hashes(&v)),
+        Datum::TsQuery(q) => Datum::Int8(tsquery::sign(&q) as i64),
+        d => d,
+    }
+}
+
+/// The hash values of the words, in their order; or the bits that they are
+fn hashes(v: &TsVector) -> Vec<u8> {
+    let mut all: Vec<u32> = v.iter().map(|w| tsquery::legacy_crc32(w.0.as_bytes()) as u32).collect();
+    if all.len() > MANY {
+        let mut words = [0; 64];
+        all.iter().for_each(|h| set(&mut words, *h));
+        return std::iter::once(1).chain(words.iter().flat_map(|w| w.to_be_bytes())).collect();
+    }
+    all.sort_unstable();
+    all.dedup();
+    std::iter::once(0).chain(all.iter().flat_map(|h| h.to_be_bytes())).collect()
+}
+
+fn set(words: &mut Words, hash: u32) {
+    words[hash as usize / 64 % 64] |= 1 << (hash % 64);
+}
+
+fn is_set(words: &Words, hash: u32) -> bool {
+    words[hash as usize / 64 % 64] & 1 << (hash % 64) != 0
+}
+
+/// The bits of an entry
+fn words_of(b: &[u8]) -> Words {
+    let mut words = [0; 64];
+    if b.first() == Some(&1) {
+        words.iter_mut().zip(b[1..].chunks_exact(8)).for_each(|(w, c)| *w = u64::from_be_bytes(c.try_into().unwrap_or_default()));
+    } else {
+        b.get(1..).unwrap_or(&[]).chunks_exact(4).for_each(|c| set(&mut words, u32::from_be_bytes(c.try_into().unwrap_or_default())));
+    }
+    words
+}
+
+/// gtsvector_consistent(), where `has` knows the hash values
+fn query_consistent(q: &TsQuery, has: &dyn Fn(u32) -> bool) -> bool {
+    use tsvector::Match;
+    !q.items.is_empty()
+        && tsvector::execute(&q.items, 0, tsvector::PHRASE_NO_POS, &mut |_, v, _| if v.prefix || has(v.crc as u32) { Match::Maybe } else { Match::No }).map_or(true, |m| m != Match::No)
+}
+
+fn entry_consistent(entry: &[u8], q: &TsQuery) -> bool {
+    if entry.first() == Some(&1) {
+        let words = words_of(entry);
+        return query_consistent(q, &|h| is_set(&words, h));
+    }
+    let list: Vec<&[u8]> = entry.get(1..).unwrap_or(&[]).chunks_exact(4).collect();
+    query_consistent(q, &|h| list.binary_search(&&h.to_be_bytes()[..]).is_ok())
+}
+
+// ----------------------------------------------------------------------
 // The unions of pages
 // ----------------------------------------------------------------------
 
@@ -164,6 +254,9 @@ pub struct Union {
     span: Option<(Bound, Bound)>,
     /// the box around geometric values
     rect: Option<Rect>,
+    words: Option<Box<Words>>,
+    /// of tsquery
+    sign: Option<u64>,
     empty: bool,
     nulls: bool,
     /// a value that has neither: nothing is known then
@@ -181,8 +274,14 @@ impl Union {
                 // (NaN)
                 None => self.other = true,
             },
+            Datum::Bytea(b) => self.add_words(&words_of(b)),
+            Datum::Int8(s) => self.sign = Some(self.sign.unwrap_or(0) | *s as u64),
             _ => self.other = true,
         }
+    }
+
+    fn add_words(&mut self, w: &Words) {
+        self.words.get_or_insert_with(|| Box::new([0; 64])).iter_mut().zip(w).for_each(|(a, b)| *a |= b);
     }
 
     fn widen(&mut self, b: Rect) {
@@ -218,6 +317,12 @@ impl Union {
         if let Some(r) = o.rect {
             self.widen(r);
         }
+        if let Some(w) = &o.words {
+            self.add_words(w);
+        }
+        if let Some(s) = o.sign {
+            self.sign = Some(self.sign.unwrap_or(0) | s);
+        }
     }
 
     /// range_gist_consistent_int_range(), ..._multirange() and
@@ -229,7 +334,17 @@ impl Union {
         }
         match s.strategy {
             Strategy::Null => return self.nulls,
-            Strategy::NotNull => return self.empty || self.span.is_some() || self.rect.is_some(),
+            Strategy::NotNull => return self.empty || self.span.is_some() || self.rect.is_some() || self.words.is_some() || self.sign.is_some(),
+            Strategy::Match => {
+                let Datum::TsQuery(q) = &s.value else { return true };
+                return self.words.as_ref().is_some_and(|w| query_consistent(q, &|h| is_set(w, h)));
+            }
+            // (what is contained in the query can have none of its bits)
+            Strategy::Query(op) => {
+                let Datum::TsQuery(q) = &s.value else { return true };
+                let q = tsquery::sign(q);
+                return self.sign.is_some_and(|s| op != QueryOp::Contains || s & q == q);
+            }
             Strategy::Near(_) => return true,
             Strategy::Geo(op) => return self.rect.is_some_and(|r| rect_consistent(op, &r, &s.value)),
             _ => {}
@@ -258,7 +373,7 @@ impl Union {
             Strategy::Equal => test(R::Contains),
             // (anything contains what is empty)
             Strategy::Op(op) => test(op),
-            Strategy::Null | Strategy::NotNull | Strategy::Near(_) | Strategy::Geo(_) | Strategy::Gin(_) => true,
+            _ => true,
         }
     }
 
@@ -381,6 +496,17 @@ pub fn matches(key: &[Datum], all: &[Search]) -> bool {
             Strategy::NotNull => !d.is_null(),
             Strategy::Near(_) | Strategy::Gin(_) => true,
             _ if d.is_null() => false,
+            Strategy::Match => match (d, &s.value) {
+                (Datum::Bytea(b), Datum::TsQuery(q)) => entry_consistent(b, q),
+                _ => true,
+            },
+            Strategy::Query(op) => match (d, &s.value) {
+                (Datum::Int8(key), Datum::TsQuery(q)) => {
+                    let (key, q) = (*key as u64, tsquery::sign(q));
+                    key & q == if op == QueryOp::Contains { q } else { key }
+                }
+                _ => true,
+            },
             Strategy::Equal => crate::types::compare_datums(d, &s.value).is_eq(),
             Strategy::Op(op) => call(op, &[d.clone(), s.value.clone()], &DataType::Bool).map_or(true, |d| d == Datum::Bool(true)),
             // gist_point_consistent(): the box around it first, in which NaN

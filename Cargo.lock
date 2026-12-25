@@ -1029,6 +1029,7 @@ version = "0.1.0"
 dependencies = [
  "mimalloc",
  "regex",
+ "rustyelephant-snowball",
 ]
 
 [[package]]
@@ -1043,6 +1044,10 @@ dependencies = [
  "rustyelephant-core",
  "tokio",
 ]
+
+[[package]]
+name = "rustyelephant-snowball"
+version = "0.1.0"
 
 [[package]]
 name = "rustyelephant-wasm"
