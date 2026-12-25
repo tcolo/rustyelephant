@@ -538,6 +538,8 @@ impl<'a> Parser<'a> {
                         let name = self.ident()?;
                         self.expect_kw("on")?;
                         CommentOn::Policy(name, self.qualified_name()?)
+                    } else if self.eat_kw("statistics") {
+                        CommentOn::Statistics(self.qualified_name()?)
                     } else if self.eat_kw("role") {
                         CommentOn::Role(self.role_id()?)
                     } else if self.eat_kw("schema") {
@@ -1186,6 +1188,9 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("policy") {
             return self.create_policy();
+        }
+        if self.eat_kw("statistics") {
+            return self.create_statistics();
         }
         if let Some(s) = self.create_role()? {
             return Ok(s);
@@ -2108,6 +2113,9 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("policy") {
             return self.alter_policy();
+        }
+        if self.eat_kw("statistics") {
+            return self.alter_statistics();
         }
         if self.eat_kw("trigger") {
             let name = self.ident()?;
@@ -3879,6 +3887,98 @@ impl<'a> Parser<'a> {
         Ok(elems)
     }
 
+    /// CreateStatsStmt
+    fn create_statistics(&mut self) -> PgResult<Statement> {
+        let if_not_exists = self.eat_kw("if");
+        if if_not_exists {
+            self.expect_kw("not")?;
+            self.expect_kw("exists")?;
+        }
+        let named = if_not_exists || !(self.is_kw("on") || self.peek() == &Token::LParen);
+        let name = if named { Some(self.qualified_name()?) } else { None };
+        // opt_name_list
+        let kinds = if self.peek() == &Token::LParen { self.paren_ident_list()? } else { vec![] };
+        self.expect_kw("on")?;
+        let mut elems = Vec::new();
+        loop {
+            // stats_param
+            let loc = self.loc();
+            let (mut name, mut expr) = (None, None);
+            if self.eat(&Token::LParen) {
+                expr = Some(self.expr()?);
+                self.expect(&Token::RParen)?;
+            } else if matches!(self.peek(), Token::Word(_) | Token::QuotedIdent(_)) && (matches!(self.peek_at(1), Token::Comma) || self.is_kw_at(1, "from")) {
+                name = Some(self.ident()?);
+            } else {
+                // func_expr_windowless
+                let at = self.i;
+                let e = self.column_or_func()?;
+                if matches!(e, Expr::ColumnRef(..)) {
+                    self.i = at + 1;
+                    return Err(self.syntax_error());
+                }
+                expr = Some(e);
+            }
+            elems.push(IndexElem { name, expr, loc, ..Default::default() });
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect_kw("from")?;
+        let from = self.from_list()?;
+        let table = match &from[..] {
+            [FromItem::Table { name, .. }] => Some(name.clone()),
+            _ => None,
+        };
+        Ok(Statement::CreateStats(Box::new(CreateStatsStmt { name, if_not_exists, kinds, elems, table, tables: from.len(), comment: None })))
+    }
+
+    /// AlterStatsStmt, and RENAME, OWNER and SCHEMA
+    fn alter_statistics(&mut self) -> PgResult<Statement> {
+        let if_exists = self.eat_kw("if");
+        if if_exists {
+            self.expect_kw("exists")?;
+        }
+        let name = self.qualified_name()?;
+        let action = if !if_exists && self.eat_kw("rename") {
+            self.expect_kw("to")?;
+            StatsAction::Object(AlterOpObject::Rename(self.ident()?))
+        } else if !if_exists && self.eat_kw("owner") {
+            self.expect_kw("to")?;
+            StatsAction::Object(AlterOpObject::Owner(self.role_spec()?))
+        } else {
+            self.expect_kw("set")?;
+            if !if_exists && self.eat_kw("schema") {
+                StatsAction::Object(AlterOpObject::Schema(self.ident()?))
+            } else {
+                self.expect_kw("statistics")?;
+                // set_statistics_value
+                if self.eat_kw("default") {
+                    StatsAction::Target(None)
+                } else {
+                    let minus = self.eat_op("-");
+                    if !minus {
+                        self.eat_op("+");
+                    }
+                    match self.next() {
+                        Token::Integer(n) => match n.parse::<i32>() {
+                            Ok(n) => StatsAction::Target(Some(if minus { -n } else { n })),
+                            Err(_) => {
+                                self.i -= 1;
+                                return Err(self.syntax_error());
+                            }
+                        },
+                        _ => {
+                            self.i -= 1;
+                            return Err(self.syntax_error());
+                        }
+                    }
+                }
+            }
+        };
+        Ok(Statement::AlterStats { name, if_exists, action })
+    }
+
     /// CREATE [UNIQUE] INDEX [CONCURRENTLY] [IF NOT EXISTS] [name] ON table [USING btree] (col [ASC|DESC] [NULLS ...], ...)
     fn create_index(&mut self, unique: bool) -> PgResult<Statement> {
         if self.eat_kw("concurrently") {
@@ -4164,6 +4264,21 @@ impl<'a> Parser<'a> {
             let table = self.qualified_name()?;
             let _ = self.eat_kw("cascade") || self.eat_kw("restrict");
             return Ok(Statement::DropTrigger { name, table, if_exists });
+        }
+        if self.eat_kw("statistics") {
+            let if_exists = self.eat_kw("if");
+            if if_exists {
+                self.expect_kw("exists")?;
+            }
+            let mut names = vec![self.qualified_name()?];
+            while self.eat(&Token::Comma) {
+                names.push(self.qualified_name()?);
+            }
+            let cascade = self.eat_kw("cascade");
+            if !cascade {
+                self.eat_kw("restrict");
+            }
+            return Ok(Statement::DropStats { names, if_exists, cascade });
         }
         if self.eat_kw("policy") {
             let if_exists = self.eat_kw("if");

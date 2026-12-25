@@ -901,6 +901,13 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
             existing(&mut c.table, false)?;
             c.elems.iter_mut().filter_map(|e| e.expr.as_mut()).chain(&mut c.pred).for_each(|e| Walk::new(&mut kept).expr(e));
         }
+        Statement::CreateStats(c) => {
+            c.table.iter_mut().try_for_each(|t| existing(t, false))?;
+            if let Some(n) = &mut c.name {
+                *n = names::to_create(cat, path, n)?;
+            }
+            c.elems.iter_mut().filter_map(|e| e.expr.as_mut()).for_each(|e| Walk::new(&mut kept).expr(e));
+        }
         Statement::DropTable { names, if_exists, .. } | Statement::DropView { names, if_exists, .. } | Statement::DropSequence { names, if_exists, .. } | Statement::DropIndex { names, if_exists } => {
             for n in names {
                 existing(n, *if_exists)?;
@@ -1069,7 +1076,7 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
         Statement::Comment { on, .. } => match on {
             CommentOn::Table(n) | CommentOn::Column(n, _) | CommentOn::Index(n) | CommentOn::Sequence(n) | CommentOn::View(n) | CommentOn::Constraint(_, n) | CommentOn::Trigger(_, n) | CommentOn::Policy(_, n) => existing(n, false)?,
             CommentOn::Function(_, f) => routine(cat, path, f, false)?,
-            CommentOn::Operator(_) | CommentOn::OpObject { .. } => {}
+            CommentOn::Operator(_) | CommentOn::OpObject { .. } | CommentOn::Statistics(_) => {}
             CommentOn::Type(t) | CommentOn::Domain(t) | CommentOn::DomainConstraint(_, t) => type_name(cat, path, t),
             CommentOn::Schema(_) | CommentOn::Role(_) => {}
         },

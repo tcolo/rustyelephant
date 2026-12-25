@@ -45,6 +45,9 @@ pub enum DataType {
     QChar,
     /// pg_node_tree: stored expressions (kept as SQL text here)
     NodeTree,
+    /// pg_ndistinct, pg_dependencies (their text) and pg_mcv_list (its
+    /// bytes), by oid
+    Statistics(u32),
     /// aclitem: a grant (kept as its text here)
     AclItem,
     /// one-dimensional array of the element type
@@ -195,6 +198,7 @@ impl DataType {
             DataType::Name => 19,
             DataType::QChar => 18,
             DataType::NodeTree => 194,
+            DataType::Statistics(o) => *o,
             DataType::AclItem => 1033,
             DataType::Int2Vector => 22,
             DataType::OidVector => 30,
@@ -245,6 +249,7 @@ impl DataType {
             19 => DataType::Name,
             18 => DataType::QChar,
             194 => DataType::NodeTree,
+            3361 | 3402 | 5017 => DataType::Statistics(oid),
             1033 => DataType::AclItem,
             22 => DataType::Int2Vector,
             30 => DataType::OidVector,
@@ -321,7 +326,7 @@ impl DataType {
             DataType::Bytea => 1001,
             DataType::Geo(g) => g.array_oid(),
             DataType::AclItem => 1034,
-            DataType::NodeTree | DataType::Array(_) | DataType::Unknown | DataType::Void => 0,
+            DataType::NodeTree | DataType::Statistics(_) | DataType::Array(_) | DataType::Unknown | DataType::Void => 0,
             DataType::Range(o) | DataType::Multirange(o) if *o < crate::pgcat::FIRST_NORMAL_OID => crate::pgcat::get_array_type(*o),
             DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) | DataType::Range(o) | DataType::Multirange(o) => crate::pgtype::array_oid(*o),
         }
@@ -378,6 +383,7 @@ impl DataType {
             DataType::Name => "name".into(),
             DataType::QChar => "\"char\"".into(),
             DataType::NodeTree => "pg_node_tree".into(),
+            DataType::Statistics(_) => self.typname().into(),
             DataType::AclItem => "aclitem".into(),
             DataType::Int2Vector => "int2vector".into(),
             DataType::OidVector => "oidvector".into(),
@@ -433,6 +439,9 @@ impl DataType {
             DataType::Name => "name",
             DataType::QChar => "char",
             DataType::NodeTree => "pg_node_tree",
+            DataType::Statistics(3361) => "pg_ndistinct",
+            DataType::Statistics(3402) => "pg_dependencies",
+            DataType::Statistics(_) => "pg_mcv_list",
             DataType::AclItem => "aclitem",
             DataType::Int2Vector => "int2vector",
             DataType::OidVector => "oidvector",
@@ -500,6 +509,9 @@ impl DataType {
             "name" => DataType::Name,
             "\"char\"" => DataType::QChar,
             "pg_node_tree" => DataType::NodeTree,
+            "pg_ndistinct" => DataType::Statistics(3361),
+            "pg_dependencies" => DataType::Statistics(3402),
+            "pg_mcv_list" => DataType::Statistics(5017),
             "aclitem" => DataType::AclItem,
             "int2vector" => DataType::Int2Vector,
             "oidvector" => DataType::OidVector,
@@ -1193,6 +1205,8 @@ pub fn datum_from_text(s: &str, ty: &DataType) -> PgResult<Datum> {
         }
         DataType::QChar => Datum::Text(s.chars().next().map(|c| c.to_string()).unwrap_or_default()),
         DataType::NodeTree | DataType::AclItem => Datum::Text(s.to_string()),
+        DataType::Statistics(5017) => return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot accept a value of type pg_mcv_list"),
+        DataType::Statistics(_) => return pg_err!(code::FEATURE_NOT_SUPPORTED, "input of values of type {} is not implemented yet", ty.name()),
         DataType::Int2Vector | DataType::OidVector => vector_in(s, ty)?,
         DataType::Record => return pg_err!(code::FEATURE_NOT_SUPPORTED, "input of anonymous composite types is not implemented"),
         DataType::Bit(n) => crate::adt::varbit::datum(crate::adt::varbit::bit_in(s, if *n == 0 { -1 } else { *n as i32 })?),

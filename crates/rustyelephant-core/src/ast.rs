@@ -90,6 +90,9 @@ pub enum Statement {
     /// of a class, or a family
     AlterOpObject { class: bool, name: String, method: String, action: AlterOpObject },
     DropOpObject { class: bool, name: String, method: String, if_exists: bool, cascade: bool },
+    CreateStats(Box<CreateStatsStmt>),
+    AlterStats { name: String, if_exists: bool, action: StatsAction },
+    DropStats { names: Vec<String>, if_exists: bool, cascade: bool },
     AlterOperator { op: OperatorRef, action: AlterOperatorAction },
     DropOperator { list: Vec<OperatorRef>, if_exists: bool, cascade: bool },
     /// CREATE TYPE and CREATE DOMAIN
@@ -956,6 +959,7 @@ pub enum CommentOn {
     Operator(OperatorRef),
     /// OPERATOR CLASS, or FAMILY, name USING method
     OpObject { class: bool, name: String, method: String },
+    Statistics(String),
     /// TRIGGER name ON table
     Trigger(String, String),
     /// POLICY name ON table
@@ -1439,6 +1443,28 @@ pub enum AlterOpObject {
     Rename(String),
     Owner(RoleSpec),
     Schema(String),
+}
+
+/// CREATE STATISTICS
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateStatsStmt {
+    pub name: Option<String>,
+    pub if_not_exists: bool,
+    pub kinds: Vec<String>,
+    /// StatsElem: a name or an expression
+    pub elems: Vec<IndexElem>,
+    /// FROM, if that is one table
+    pub table: Option<String>,
+    /// how many things FROM has
+    pub tables: usize,
+    pub comment: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StatsAction {
+    /// SET STATISTICS; None: DEFAULT
+    Target(Option<i32>),
+    Object(AlterOpObject),
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -426,6 +426,14 @@ impl<'a> Binder<'a> {
             }
             b.pop_scope();
         }
+        // and of its statistics, which the estimates look for
+        for s in crate::statext::of(self.catalog, t.oid).filter(|s| !s.exprs().is_empty()) {
+            b.push_table_scope(t, None);
+            for e in s.exprs() {
+                let _ = b.bind_scalar(e);
+            }
+            b.pop_scope();
+        }
         for (i, c) in t.columns.iter().enumerate() {
             if c.generated == Some(crate::generated::VIRTUAL) {
                 exprs.push(crate::generated::bind_with(&mut b, t, i)?);

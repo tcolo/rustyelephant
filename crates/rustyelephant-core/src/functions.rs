@@ -1070,6 +1070,7 @@ fn drop_found(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, k
     let mut functions: Vec<Arc<Function>> = Vec::new();
     let mut triggers: Vec<(String, u32)> = Vec::new();
     let mut policies: Vec<(String, u32)> = Vec::new();
+    let mut statistics: Vec<(String, u32)> = Vec::new();
     let mut indexes: Vec<(String, String, String)> = Vec::new();
     for f in &found {
         let deps = dependents(cat, info, f.oid);
@@ -1095,6 +1096,12 @@ fn drop_found(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, k
                     lines.push((what.clone(), String::new()));
                     if !policies.iter().any(|x| x.1 == oid) {
                         policies.push((what, oid));
+                    }
+                }
+                Dependent::Statistics(what, oid) => {
+                    lines.push((what.clone(), String::new()));
+                    if !statistics.iter().any(|x| x.1 == oid) {
+                        statistics.push((what, oid));
                     }
                 }
                 Dependent::Trigger(what, oid) => {
@@ -1125,7 +1132,7 @@ fn drop_found(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, k
                 .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
         }
     }
-    let extra: Vec<String> = functions.iter().map(|g| format!("function {}", g.signature())).chain(views.iter().map(|v| format!("view {}", names::shown(v)))).chain(triggers.iter().map(|t| t.0.clone())).chain(indexes.iter().map(|i| i.2.clone())).chain(policies.iter().map(|p| p.0.clone())).collect();
+    let extra: Vec<String> = functions.iter().map(|g| format!("function {}", g.signature())).chain(views.iter().map(|v| format!("view {}", names::shown(v)))).chain(triggers.iter().map(|t| t.0.clone())).chain(indexes.iter().map(|i| i.2.clone())).chain(policies.iter().map(|p| p.0.clone())).chain(statistics.iter().map(|p| p.0.clone())).collect();
     if !extra.is_empty() {
         r.notices.push(("NOTICE", crate::engine::cascade_notice(&extra)));
     }
@@ -1137,6 +1144,9 @@ fn drop_found(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, k
     crate::trigger::drop_all(storage, txn, &gone)?;
     let gone: Vec<&crate::policy::Policy> = crate::policy::all(cat).filter(|p| policies.iter().any(|x| x.1 == p.oid)).collect();
     crate::policy::drop_all(storage, txn, &gone)?;
+    for s in cat.statexts.iter().filter(|s| statistics.iter().any(|x| x.1 == s.oid)) {
+        crate::statext::delete(storage, txn, s)?;
+    }
     for (t, i, _) in &indexes {
         let t = &cat.tables[t];
         if let Some(i) = t.indexes.iter().find(|x| x.name == *i) {
@@ -1209,6 +1219,8 @@ pub enum Dependent {
     Trigger(String, u32),
     /// its table, name and oid
     Policy(String, String, u32),
+    /// its description and its oid
+    Statistics(String, u32),
 }
 
 impl Dependent {
@@ -1217,7 +1229,7 @@ impl Dependent {
             Dependent::View(v) => format!("view {}", names::shown(v)),
             Dependent::Function(f) => format!("function {}", f.signature()),
             Dependent::Relation(t) => format!("table {}", names::shown(t)),
-            Dependent::Table(t, _) | Dependent::Trigger(t, _) => t.clone(),
+            Dependent::Table(t, _) | Dependent::Trigger(t, _) | Dependent::Statistics(t, _) => t.clone(),
             Dependent::Policy(t, p, _) => format!("policy {} on table {}", quote_identifier(p), names::shown(t)),
             Dependent::Index(t, i) => format!("index {}", names::shown(&names::beside(t, i))),
         }
@@ -1351,6 +1363,11 @@ pub fn dependents(cat: &Catalog, info: &SessionInfo, oid: u32) -> Vec<Dependent>
     }
     for t in cat.tables.values() {
         out.extend(t.indexes.iter().filter(|i| i.exprs().any(|e| check_calls(cat, info, t, e).contains(&oid))).map(|i| (i.oid, Dependent::Index(t.name.clone(), i.name.clone()))));
+    }
+    for s in cat.statexts.iter().filter(|s| !s.exprs().is_empty()) {
+        if cat.table_by_oid(s.rel).is_some_and(|t| s.exprs().iter().any(|e| check_calls(cat, info, t, e).contains(&oid))) {
+            out.push((s.oid, Dependent::Statistics(s.describe(), s.oid)));
+        }
     }
     out.extend(cat.views.values().filter(|v| view_calls(cat, info, v).contains(&oid)).map(|v| (v.oid, Dependent::View(v.name.clone()))));
     out.extend(cat.functions.values().filter(|f| f.oid != oid && body_calls(cat, info, f).contains(&oid)).map(|f| (f.oid, Dependent::Function(f.clone()))));

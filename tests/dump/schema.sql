@@ -320,3 +320,14 @@ ALTER TABLE rls.doc FORCE ROW LEVEL SECURITY;
 CREATE TABLE rls.forced (a int);
 ALTER TABLE rls.forced FORCE ROW LEVEL SECURITY;
 CREATE VIEW rls.behind WITH (security_barrier = true, security_invoker = true) AS SELECT id FROM rls.doc WHERE lvl = 1 WITH LOCAL CHECK OPTION;
+-- extended statistics
+CREATE SCHEMA stx;
+CREATE TABLE stx.t (a int, b int, "C c" text, d date);
+INSERT INTO stx.t SELECT g % 10, g % 5, 'x' || g % 3, date '2020-01-01' + g % 4 FROM generate_series(1, 100) g;
+CREATE STATISTICS stx.every ON a, b, "C c" FROM stx.t;
+CREATE STATISTICS stx."Two kinds" (mcv, ndistinct) ON "C c", a FROM stx.t;
+CREATE STATISTICS rls.elsewhere (dependencies) ON (a + b), lower("C c"), d FROM stx.t;
+CREATE STATISTICS stx.one ON (a % 3) FROM stx.t;
+ALTER STATISTICS stx.every SET STATISTICS 50;
+ALTER STATISTICS stx.one OWNER TO regress_dump_a;
+COMMENT ON STATISTICS stx."Two kinds" IS 'what goes together';

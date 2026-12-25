@@ -21,7 +21,7 @@ pub const KIND_RANGE_LENGTHS: i16 = 6;
 pub const KIND_RANGE_BOUNDS: i16 = 7;
 
 /// wider values are only counted
-const WIDTH_THRESHOLD: usize = 1024;
+pub const WIDTH_THRESHOLD: usize = 1024;
 
 /// A slot of a pg_statistic row
 #[derive(Debug, Clone, PartialEq)]
@@ -67,6 +67,7 @@ pub struct TableStats {
     /// read when they are needed
     bytes: Arc<Vec<u8>>,
     columns: OnceLock<Vec<ColumnStats>>,
+    extended: OnceLock<crate::statext::Found>,
 }
 
 impl TableStats {
@@ -82,6 +83,11 @@ impl TableStats {
             }
             out
         })
+    }
+
+    /// What was found for an object of CREATE STATISTICS
+    pub fn extended(&self, oid: u32, inherited: bool) -> Option<&Arc<crate::statext::Data>> {
+        self.extended.get_or_init(|| crate::statext::read_all(self.columns())).get(&(oid, inherited))
     }
 
     /// The statistics of a column, if it still has the type that they are of
@@ -105,7 +111,7 @@ impl TableStats {
             let Datum::Bytea(b) = r.get(4)? else { return None };
             bytes.extend_from_slice(b);
         }
-        Some(TableStats { tuples: tuples.parse().ok()?, pages: pages.parse().ok()?, visible: visible.parse().ok()?, bytes: bytes.into(), columns: OnceLock::new() })
+        Some(TableStats { tuples: tuples.parse().ok()?, pages: pages.parse().ok()?, visible: visible.parse().ok()?, bytes: bytes.into(), columns: OnceLock::new(), extended: OnceLock::new() })
     }
 }
 
@@ -171,6 +177,17 @@ fn of(storage: &Storage, txn: &Txn, rel: u32) -> PgResult<TableStats> {
     Ok(TableStats::load(&rows(storage, txn, rel)?).unwrap_or(TableStats { tuples: -1.0, ..Default::default() }))
 }
 
+/// Some of the statistics are of something that is gone
+pub fn forget(storage: &Storage, txn: &Txn, rel: u32, gone: &dyn Fn(&str) -> bool) -> PgResult<()> {
+    let s = of(storage, txn, rel)?;
+    if !s.columns().iter().any(|c| gone(&c.name)) {
+        return Ok(());
+    }
+    let mut bytes = Vec::new();
+    s.columns().iter().filter(|c| !gone(&c.name)).for_each(|c| write_column(&mut bytes, c));
+    store(storage, txn, rel, s.tuples, s.pages, s.visible, bytes.into())
+}
+
 /// A column has another name
 pub fn rename_column(storage: &Storage, txn: &Txn, rel: u32, from: &str, to: &str) -> PgResult<()> {
     let s = of(storage, txn, rel)?;
@@ -219,7 +236,7 @@ fn align(n: usize, a: char) -> usize {
 }
 
 /// VARSIZE of a value of variable length, with its header of four bytes
-fn var_size(d: &Datum) -> usize {
+pub fn var_size(d: &Datum) -> usize {
     match d {
         Datum::Numeric(n) => {
             let s = n.to_string();
@@ -535,7 +552,7 @@ fn expressions(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
         let share = if rows.is_empty() { 0.0 } else { found.len() as f64 / rows.len() as f64 };
         for k in (0..i.columns.len()).filter(|&k| i.columns[k] == crate::catalog::EXPR && !found.is_empty()) {
             crate::interrupt::check_for_interrupts()?;
-            out.extend(column(&index_column(i.oid, k), &rule.types[k], found.iter().map(|r| &r[k]), found.len(), total * share, target, false));
+            out.extend(column(&index_column(i.oid, k), &rule.types[k], found.iter().map(|r| &r[k]), found.len(), total * share, target, false, true));
         }
     }
     Ok(out)
@@ -556,7 +573,7 @@ pub fn analyze(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
     crate::names::enter(cat, info);
     let target = target(info);
     // (std_typanalyze() asks for 300 rows for each value to keep)
-    let wanted = (300 * target).max(100);
+    let wanted = (300 * target.max(crate::statext::largest_target(cat, t.oid, target))).max(100);
     let mut found: Vec<ColumnStats> = Vec::new();
     let old = of(storage, txn, t.oid)?;
     let (mut tuples, mut pages) = (0.0, 0);
@@ -569,6 +586,7 @@ pub fn analyze(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
         if columns.is_empty() {
             found.extend(expressions(storage, txn, cat, info, t, &rows, tuples, target)?);
         }
+        found.extend(crate::statext::build(storage, txn, cat, info, t, columns, &rows, tuples, target, false)?);
     }
     let family = cat.inheritors(t);
     if family.len() > 1 {
@@ -580,12 +598,14 @@ pub fn analyze(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
         let n = s.seen as f64;
         let rows = s.done();
         found.extend(columns_of(t, columns, &rows, n, target, true)?);
+        found.extend(crate::statext::build(storage, txn, cat, info, t, columns, &rows, n, target, true)?);
         if t.partitioned() {
             (tuples, pages) = (n, -1);
         }
     }
+    let there = |n: &str| crate::statext::object_of(n).is_some_and(|oid| t.indexes.iter().any(|i| i.oid == oid) || crate::statext::of(cat, t.oid).any(|s| s.oid == oid));
     // what is known of other columns stays, and of those without rows now
-    let keep = old.columns().iter().filter(|o| t.column_index(&o.name).is_some() && !found.iter().any(|f| f.name == o.name && f.inherited == o.inherited)).cloned().collect::<Vec<_>>();
+    let keep = old.columns().iter().filter(|o| (t.column_index(&o.name).is_some() || there(&o.name)) && !found.iter().any(|f| f.name == o.name && f.inherited == o.inherited)).cloned().collect::<Vec<_>>();
     found.extend(keep);
     found.sort_by_key(|c| (t.column_index(&c.name).unwrap_or(usize::MAX), c.inherited));
     let mut bytes = Vec::new();
@@ -605,14 +625,15 @@ fn columns_of(t: &Table, only: &[String], rows: &[Row], total: f64, target: usiz
             continue;
         }
         crate::interrupt::check_for_interrupts()?;
-        out.extend(column(&c.name, &c.ty, rows.iter().map(|r| r.get(i).unwrap_or(&Datum::Null)), rows.len(), total, target, inherited));
+        out.extend(column(&c.name, &c.ty, rows.iter().map(|r| r.get(i).unwrap_or(&Datum::Null)), rows.len(), total, target, inherited, false));
     }
     Ok(out)
 }
 
 /// compute_scalar_stats(), compute_distinct_stats() and
-/// compute_trivial_stats()
-pub fn column<'v>(name: &str, ty: &DataType, values: impl Iterator<Item = &'v Datum>, sampled: usize, total: f64, target: usize, inherited: bool) -> Option<ColumnStats> {
+/// compute_trivial_stats(). `computed`: the values are not from a table,
+/// where they have shorter headers
+pub fn column<'v>(name: &str, ty: &DataType, values: impl Iterator<Item = &'v Datum>, sampled: usize, total: f64, target: usize, inherited: bool, computed: bool) -> Option<ColumnStats> {
     let base = crate::pgtype::base_type(ty);
     let row = crate::pgcat::type_row(base.oid())?;
     let varlena = row.len == -1;
@@ -624,7 +645,7 @@ pub fn column<'v>(name: &str, ty: &DataType, values: impl Iterator<Item = &'v Da
             continue;
         }
         if varlena {
-            let n = stored_size(v, ty).0;
+            let n = if computed { var_size(v) } else { stored_size(v, ty).0 };
             width += n;
             if n > WIDTH_THRESHOLD {
                 wide += 1;
@@ -807,7 +828,7 @@ mod tests {
 
     fn stats(v: &[Option<i32>]) -> ColumnStats {
         let d: Vec<Datum> = v.iter().map(|x| x.map_or(Datum::Null, Datum::Int4)).collect();
-        column("a", &DataType::Int4, d.iter(), d.len(), d.len() as f64, 100, false).unwrap()
+        column("a", &DataType::Int4, d.iter(), d.len(), d.len() as f64, 100, false, false).unwrap()
     }
 
     #[test]

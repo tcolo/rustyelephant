@@ -87,6 +87,7 @@ Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
 | `rustyelephant-core::indexing`, `predtest` | expression and partial indexes: `commands/indexcmds.c` ComputeIndexAttrs and CheckPredicate, `catalog/index.c` FormIndexDatum; `optimizer/util/predtest.c` |
 | `rustyelephant-core::pgcat` | built-in catalog contents generated from PostgreSQL 19.0's `src/include/catalog/*.dat` (`tools/gen_catalog.py`), and ports of the code that consults them: `pgcat::parse_coerce` ← `parser/parse_coerce.c`, `pgcat::parse_oper` ← `parser/parse_oper.c`, `pgcat::parse_func` ← `parser/parse_func.c`, `pgcat::namespace` ← `catalog/namespace.c` |
 | `rustyelephant-core::catalog` | system catalog metadata (stored in the catalog tree) |
+| `rustyelephant-core::statext`, `statext_sel` | `CREATE STATISTICS` (`commands/statscmds.c`, `statistics/*.c`), and the estimates made with it |
 | `rustyelephant-core::autovacuum` | the ANALYZE part of `postmaster/autovacuum.c` |
 | `rustyelephant-core::sysfuncs`, `stats`, `guc` | the functions under the system views: `pgstatfuncs.c`, `portalmem.c`, `prepare.c`; the counters of `utils/activity/pgstat*.c`; the parameters of `utils/misc/guc.c` and `guc_funcs.c` |
 | `rustyelephant-core::syscat` | `pg_catalog` / `information_schema` relations, `utils/adt/regproc.c`, `format_type.c`, `arrayfuncs.c` |
@@ -695,7 +696,12 @@ EXPLAIN shows the plan that runs, in PostgreSQL's words, with conditions, sort a
   - Errors, and runs longer than `log_autoanalyze_min_duration`, go to the server's log.
 - **What ANALYZE reads:** all rows of the table, in small steps, of which it keeps a sample (30,000 rows by default). PostgreSQL reads only some of the pages.
 - **Functions in the expressions of indexes** run as the table's owner during ANALYZE, whoever runs it.
-- **Not yet:** statistics of the elements of arrays, `CREATE STATISTICS`, `ALTER COLUMN ... SET STATISTICS`. There is no automatic VACUUM, because nothing needs it but the share of pages that index-only scans are planned with. The columns of type `anyarray` have the type `text`.
+- **`CREATE STATISTICS`** tells ANALYZE to look at several columns or expressions together. All kinds of PostgreSQL are there: `ndistinct`, `dependencies`, `mcv`, and the statistics of expressions.
+  - The planner uses them for conditions with AND, OR and NOT, for the number of groups, and for joins that hash by several columns.
+  - `ALTER STATISTICS` (target, name, owner, schema), `DROP STATISTICS`, `COMMENT ON STATISTICS` and `CREATE TABLE (LIKE ... INCLUDING STATISTICS)` work, and so do `\d`, `\dX` and `pg_dump`.
+  - The catalogs are `pg_statistic_ext`, `pg_statistic_ext_data`, `pg_stats_ext` and `pg_stats_ext_exprs`. `most_common_vals` and `most_common_val_nulls` have the type `text` there, because arrays have one dimension here.
+  - Limits: no statistics on virtual generated columns, and no input of `pg_ndistinct` and `pg_dependencies` values, `pg_restore_extended_stats()` or `pg_clear_extended_stats()`.
+- **Not yet:** statistics of the elements of arrays, `ALTER COLUMN ... SET STATISTICS`. There is no automatic VACUUM, because nothing needs it but the share of pages that index-only scans are planned with. The columns of type `anyarray` have the type `text`.
 
 CREATE INDEX holds a per-table DDL lock, like PostgreSQL's ShareLock. New writers to the table wait, writers already running are waited for, and the build then reads a fresh snapshot, so it can't miss rows. As a safety net, a writer whose commit overlaps an index change of the same table fails with 40001 (single statements retry automatically).
 
@@ -782,7 +788,7 @@ What they do not say:
   - After a crash or a `kill -9` they start at zero, as in PostgreSQL, and so does what automatic ANALYZE knows of changed rows.
   - A file that is damaged, or that does not belong to the state of the data, is not used; the log says so.
 - **NULL means "not counted".** That goes for blocks read and hit (`pg_statio_*`, `pg_stat_database`): there is no buffer cache whose hits could be counted. `n_dead_tup` is 0, because old versions of rows go with the undo log.
-- **Empty views:** what does not exist here gives no rows: replication, prepared transactions, publications, extended statistics, foreign data, shared memory. `pg_stat_io`, `pg_stat_slru` and the progress views are empty too.
+- **Empty views:** what does not exist here gives no rows: replication, prepared transactions, publications, foreign data, shared memory. `pg_stat_io`, `pg_stat_slru` and the progress views are empty too.
 - **Many parameters change nothing.** `pg_settings` shows PostgreSQL's default for `shared_buffers`, `max_connections` and others that this server does not use.
 - **Memory:** `pg_backend_memory_contexts` has one row, for the whole process.
 - **Not there:** changing a parameter with `UPDATE pg_settings`, and calling the functions that return one record, such as `pg_stat_get_wal()`, outside FROM.

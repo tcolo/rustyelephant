@@ -494,6 +494,8 @@ pub struct Catalog {
     pub triggers: BTreeMap<u32, std::sync::Arc<Vec<crate::trigger::Trigger>>>,
     /// by the oid of a table: what ANALYZE found
     pub stats: BTreeMap<u32, std::sync::Arc<crate::statistics::TableStats>>,
+    /// the objects of CREATE STATISTICS, the oldest first
+    pub statexts: Vec<crate::statext::Statext>,
     /// by the oid of a table: row-level security
     pub policies: BTreeMap<u32, std::sync::Arc<crate::policy::RowSecurity>>,
     /// by the oid of a table: the foreign keys (oid of the referencing table,

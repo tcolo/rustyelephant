@@ -377,7 +377,7 @@ pub fn define(cat: &Catalog, info: &SessionInfo, t: &Table, ci: &CreateIndexStmt
 
 /// An expression as it is stored: columns without the table's name (the
 /// partitions have others), and dates and times as they are understood now
-fn settled(cat: &Catalog, info: &SessionInfo, t: &Table, e: &Expr, pred: bool) -> Expr {
+pub(crate) fn settled(cat: &Catalog, info: &SessionInfo, t: &Table, e: &Expr, pred: bool) -> Expr {
     let mut e = e.clone();
     fn bare(e: &mut Expr, t: &Table) {
         if let Expr::ColumnRef(p, _) = e {

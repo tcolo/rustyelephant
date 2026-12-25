@@ -606,6 +606,9 @@ fn base_types() -> &'static [TypeRow] {
             r(D::Oid, 4, true, 'N', true, 'i'),
             r(D::OidVector, -1, false, 'A', false, 'i'),
             r(D::NodeTree, -1, false, 'Z', false, 'i'),
+            r(D::Statistics(3361), -1, false, 'Z', false, 'i'),
+            r(D::Statistics(3402), -1, false, 'Z', false, 'i'),
+            r(D::Statistics(5017), -1, false, 'Z', false, 'i'),
             r(D::AclItem, 16, false, 'U', false, 'd'),
             r(D::Float4, 4, true, 'N', false, 'i'),
             r(D::Float8, 8, true, 'N', true, 'd'),
@@ -1248,6 +1251,29 @@ fn all_stats(cat: &Catalog) -> impl Iterator<Item = (&Table, usize, &crate::stat
         let there = move |c: &crate::statistics::ColumnStats| t.column_index(&c.name).filter(|&i| t.columns[i].ty.oid() == c.typ);
         s.columns().iter().filter_map(move |c| Some((t, there(c)?, c)))
     })
+}
+
+/// What ANALYZE has found for the objects of CREATE STATISTICS: with their
+/// tables, and is it with the tables below?
+fn extended(cat: &Catalog) -> Vec<(&crate::statext::Statext, &Table, bool, &crate::statext::Data)> {
+    let mut out = vec![];
+    for s in &cat.statexts {
+        let (Some(t), Some(stats)) = (cat.table_by_oid(s.rel), cat.stats.get(&s.rel)) else { continue };
+        out.extend([false, true].into_iter().filter_map(|i| Some((s, t, i, &**stats.extended(s.oid, i)?))));
+    }
+    out
+}
+
+/// The expressions of such an object, their types and statistics
+fn expression_stats<'c>(cat: &'c Catalog, s: &crate::statext::Statext, t: &Table, inherited: bool) -> Vec<(String, DataType, Option<&'c crate::statistics::ColumnStats>)> {
+    let Some(rule) = s.as_index(t).and_then(|i| cat.index_rules.get(cat, t, &i).ok()) else { return vec![] };
+    let names = s.expressions(cat).unwrap_or_default();
+    let one = |(i, sql): (usize, String)| {
+        let k = s.columns.len() + i;
+        let id = crate::statistics::index_column(s.oid, k);
+        (sql, rule.types[k].clone(), cat.stats.get(&t.oid).and_then(|x| x.columns().iter().find(|c| c.name == id && c.inherited == inherited)))
+    };
+    names.into_iter().enumerate().map(one).collect()
 }
 
 /// Those of the expressions in indexes: with the names and numbers of the
@@ -1914,6 +1940,9 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     _ => {}
                 }
             }
+            for x in &cat.statexts {
+                x.comment.iter().for_each(|c| d(x.oid, 3381, 0, c));
+            }
             for x in &cat.opclasses.classes {
                 x.comment.iter().for_each(|c| d(x.oid, 2616, 0, c));
             }
@@ -2163,6 +2192,19 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 if g.from != 0 {
                     dep(2620, g.oid, 1259, g.from, 0, "a");
                 }
+            }
+            for s in &cat.statexts {
+                let Some(tb) = cat.table_by_oid(s.rel) else { continue };
+                let used = s.used(tb);
+                used.iter().for_each(|c| dep(3381, s.oid, 1259, tb.oid, *c as i64 + 1, "a"));
+                if used.is_empty() || s.columns.is_empty() {
+                    dep(3381, s.oid, 1259, tb.oid, 0, "a");
+                }
+                for e in s.exprs() {
+                    crate::functions::check_calls(cat, sess, tb, e).into_iter().filter(|f| *f >= 16384).for_each(|f| dep(3381, s.oid, 1255, f, 0, "n"));
+                    crate::pgtype::named_in(&e.to_sql()).into_iter().for_each(|u| dep(3381, s.oid, 1247, u, 0, "n"));
+                }
+                dep(3381, s.oid, 2615, ns_oid(cat, &s.key), 0, "n");
             }
             for p in crate::policy::all(cat) {
                 dep(3256, p.oid, 1259, p.rel, 0, "a");
@@ -3019,8 +3061,106 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 push(r);
             }
         }
-        (PC, "pg_stats") => {
+        (PC, "pg_statistic_ext") => {
+            for s in &cat.statexts {
+                let Some(tb) = cat.table_by_oid(s.rel) else { continue };
+                push(vec![
+                    ("oid", o(s.oid)),
+                    ("stxrelid", o(s.rel)),
+                    ("stxname", t(names::bare(&s.key))),
+                    ("stxnamespace", o(ns_oid(cat, &s.key))),
+                    ("stxowner", o(ROLE_OID)),
+                    ("stxkeys", int2vec(s.columns.iter().filter_map(|c| tb.column_index(c)).map(|i| i as i64 + 1).collect())),
+                    ("stxstattarget", s.target.map_or(Datum::Null, |n| i2(n as i64))),
+                    ("stxkind", ArrayVal::new(s.kinds.chars().map(|k| t(k.to_string())).collect(), &DataType::QChar)),
+                    ("stxexprs", s.expressions(cat).map_or(Datum::Null, |v| t(v.join(", ")))),
+                ]);
+            }
+        }
+        (PC, "pg_statistic_ext_data") => {
+            for (s, tb, inherited, d) in extended(cat) {
+                let exprs = expression_stats(cat, s, tb, inherited);
+                push(vec![
+                    ("stxoid", o(s.oid)),
+                    ("stxdinherit", b(inherited)),
+                    ("stxdndistinct", d.ndistinct.as_ref().map_or(Datum::Null, |l| t(crate::statext::ndistinct_text(s, tb, l)))),
+                    ("stxddependencies", d.dependencies.as_ref().map_or(Datum::Null, |l| t(crate::statext::dependencies_text(s, tb, l)))),
+                    ("stxdmcv", crate::statext::mcv_datum(d)),
+                    ("stxdexpr", if exprs.is_empty() { Datum::Null } else { t(format!("{{{}}}", exprs.iter().map(|e| e.2.map_or("NULL".to_string(), |c| format!("\"(0,0,{},{},{},{})\"", if c.inherited { 't' } else { 'f' }, c.null_frac, c.width, c.distinct))).collect::<Vec<_>>().join(","))) }),
+                ]);
+            }
+        }
+        (PC, "pg_stats_ext") => {
+            for (s, tb, inherited, d) in extended(cat) {
+                if !cat.sec.has_privs_of(sess.me.role, cat.sec.owner(crate::acl::CLASS_REL, tb.oid)) || crate::policy::active(cat, sess, tb) {
+                    continue;
+                }
+                let floats = |f: &dyn Fn(&crate::statext::Item) -> f64| d.mcv.as_ref().map_or(Datum::Null, |l| ArrayVal::new(l.iter().map(|i| Datum::Float8(f(i))).collect(), &DataType::Float8));
+                // (arrays have one dimension: these are the text of theirs)
+                let nested = |f: &dyn Fn(&crate::statext::Item) -> Datum| d.mcv.as_ref().map_or(Datum::Null, |l| t(format!("{{{}}}", l.iter().filter_map(|i| f(i).to_text()).collect::<Vec<_>>().join(","))));
+                push(vec![
+                    ("schemaname", t(names::schema_of(&tb.name))),
+                    ("tablename", t(names::bare(&tb.name))),
+                    ("tableid", o(tb.oid)),
+                    ("statistics_schemaname", t(names::schema_of(&s.key))),
+                    ("statistics_name", t(names::bare(&s.key))),
+                    ("statistics_id", o(s.oid)),
+                    ("statistics_owner", t(cat.sec.role_name(cat.sec.owner(crate::acl::CLASS_STATEXT, s.oid)))),
+                    ("attnames", if s.columns.is_empty() { Datum::Null } else { ArrayVal::new(s.columns.iter().map(t).collect(), &DataType::Name) }),
+                    ("exprs", s.expressions(cat).map_or(Datum::Null, |v| ArrayVal::new(v.into_iter().map(Datum::Text).collect(), &DataType::Text))),
+                    ("kinds", ArrayVal::new(s.kinds.chars().map(|k| t(k.to_string())).collect(), &DataType::QChar)),
+                    ("inherited", b(inherited)),
+                    ("n_distinct", d.ndistinct.as_ref().map_or(Datum::Null, |l| t(crate::statext::ndistinct_text(s, tb, l)))),
+                    ("dependencies", d.dependencies.as_ref().map_or(Datum::Null, |l| t(crate::statext::dependencies_text(s, tb, l)))),
+                    ("most_common_vals", nested(&|i| ArrayVal::new(i.values.iter().map(|v| v.to_text().map_or(Datum::Null, Datum::Text)).collect(), &DataType::Text))),
+                    ("most_common_val_nulls", nested(&|i| ArrayVal::new(i.values.iter().map(|v| Datum::Bool(v.is_null())).collect(), &DataType::Bool))),
+                    ("most_common_freqs", floats(&|i| i.frequency)),
+                    ("most_common_base_freqs", floats(&|i| i.base)),
+                ]);
+            }
+        }
+        (PC, "pg_stats") | (PC, "pg_stats_ext_exprs") => {
             use crate::statistics::{KIND_HISTOGRAM, KIND_MCV, KIND_RANGE_BOUNDS, KIND_RANGE_LENGTHS};
+            if def.name == "pg_stats_ext_exprs" {
+                for s in &cat.statexts {
+                    let Some(tb) = cat.table_by_oid(s.rel) else { continue };
+                    if !cat.sec.has_privs_of(sess.me.role, cat.sec.owner(crate::acl::CLASS_REL, tb.oid)) || crate::policy::active(cat, sess, tb) {
+                        continue;
+                    }
+                    let mut found: Vec<bool> = extended(cat).into_iter().filter(|x| x.0.oid == s.oid).map(|x| x.2).collect();
+                    let never = found.is_empty();
+                    if never {
+                        found.push(false);
+                    }
+                    for inherited in found {
+                        for (sql, ty, c) in expression_stats(cat, s, tb, inherited) {
+                            let values = |k: i16| c.and_then(|c| c.slot(k)).and_then(|x| crate::statistics::array(&x.values, &crate::statistics::slot_type(k, &ty)).to_text()).map_or(Datum::Null, t);
+                            push(vec![
+                                ("schemaname", t(names::schema_of(&tb.name))),
+                                ("tablename", t(names::bare(&tb.name))),
+                                ("tableid", o(tb.oid)),
+                                ("statistics_schemaname", t(names::schema_of(&s.key))),
+                                ("statistics_name", t(names::bare(&s.key))),
+                                ("statistics_id", o(s.oid)),
+                                ("statistics_owner", t(cat.sec.role_name(cat.sec.owner(crate::acl::CLASS_STATEXT, s.oid)))),
+                                ("expr", t(sql)),
+                                ("inherited", if never { Datum::Null } else { b(inherited) }),
+                                ("null_frac", c.map_or(Datum::Null, |c| Datum::Float4(c.null_frac))),
+                                ("avg_width", c.map_or(Datum::Null, |c| i4(c.width as i64))),
+                                ("n_distinct", c.map_or(Datum::Null, |c| Datum::Float4(c.distinct))),
+                                ("most_common_vals", values(KIND_MCV)),
+                                ("most_common_freqs", c.and_then(|c| c.slot(KIND_MCV)).map_or(Datum::Null, |x| ArrayVal::new(x.numbers.iter().map(|f| Datum::Float4(*f)).collect(), &DataType::Float4))),
+                                ("histogram_bounds", values(KIND_HISTOGRAM)),
+                                ("correlation", c.and_then(|c| c.correlation()).map_or(Datum::Null, Datum::Float4)),
+                                ("range_length_histogram", values(KIND_RANGE_LENGTHS)),
+                                ("range_empty_frac", c.and_then(|c| c.slot(KIND_RANGE_LENGTHS)).and_then(|x| x.numbers.first()).map_or(Datum::Null, |f| Datum::Float4(*f))),
+                                ("range_bounds_histogram", values(KIND_RANGE_BOUNDS)),
+                            ]);
+                        }
+                    }
+                }
+                return out;
+            }
             let columns = all_stats(cat).map(|(tb, i, s)| (tb, names::bare(&tb.name).to_string(), tb.oid, tb.columns[i].name.clone(), i, tb.columns[i].ty.clone(), s));
             let indexes = index_stats(cat).into_iter().map(|(tb, x, name, k, ty, s)| (tb, x.name.clone(), x.oid, name, k, ty, s));
             for (tb, of, rel, name, i, ty, s) in columns.chain(indexes) {
@@ -3188,7 +3328,7 @@ fn info_column(db: &str, schema: &str, table: &str, pos: usize, name: &str, ty: 
         DataType::Char(_) => ("character".to_string(), "bpchar".to_string()),
         DataType::Name => ("name".to_string(), "name".to_string()),
         DataType::QChar => ("\"char\"".to_string(), "char".to_string()),
-        DataType::Reg(_) | DataType::Oid | DataType::Int2Vector | DataType::OidVector | DataType::NodeTree | DataType::AclItem => (ty.typname().to_string(), ty.typname().to_string()),
+        DataType::Reg(_) | DataType::Oid | DataType::Int2Vector | DataType::OidVector | DataType::NodeTree | DataType::Statistics(_) | DataType::AclItem => (ty.typname().to_string(), ty.typname().to_string()),
         other => {
             let n = other.name();
             let n = n.split('(').next().unwrap().to_string();
@@ -3302,6 +3442,11 @@ pub enum CatFunc {
     GetIndexDef,
     GetConstraintDef,
     PartKeyDef,
+    /// pg_get_statisticsobjdef() and its relatives
+    StatisticsDef,
+    StatisticsColumns,
+    StatisticsExpressions,
+    StatisticsIsVisible,
     PartConstraintDef,
     PartitionRoot,
     SatisfiesHash,
@@ -3515,6 +3660,9 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                 None => t(txt),
             }
         }
+        F::StatisticsDef | F::StatisticsColumns => crate::statext::by_oid(cat, oid_arg(0)).and_then(|s| s.definition(cat, matches!(f, F::StatisticsColumns))).map_or(Datum::Null, Datum::Text),
+        F::StatisticsExpressions => crate::statext::by_oid(cat, oid_arg(0)).and_then(|s| s.expressions(cat)).map_or(Datum::Null, |v| ArrayVal::new(v.into_iter().map(Datum::Text).collect(), &DataType::Text)),
+        F::StatisticsIsVisible => crate::statext::is_visible(cat, oid_arg(0)).map_or(Datum::Null, Datum::Bool),
         F::PartKeyDef => cat.table_by_oid(oid_arg(0)).and_then(|t| crate::partition::key_def(t, false, false)).map_or(Datum::Null, Datum::Text),
         F::PartConstraintDef => cat.table_by_oid(oid_arg(0)).and_then(|t| crate::partition::constraint_def(cat, sess, t)).map_or(Datum::Null, Datum::Text),
         F::PartitionRoot => match above(cat, oid_arg(0)) {

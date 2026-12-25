@@ -376,10 +376,11 @@ pub fn finish(def: &RelDef, cat: &Catalog, sess: &SessionInfo, out: &mut Vec<Row
             }
         }
         "pg_proc" => fill(out, CLASS_PROC, "proowner", "proacl"),
-        "pg_operator" | "pg_opclass" | "pg_opfamily" => {
+        "pg_operator" | "pg_opclass" | "pg_opfamily" | "pg_statistic_ext" => {
             let (class, col) = match def.name {
                 "pg_operator" => (CLASS_OPERATOR, "oprowner"),
                 "pg_opclass" => (CLASS_OPCLASS, "opcowner"),
+                "pg_statistic_ext" => (CLASS_STATEXT, "stxowner"),
                 _ => (CLASS_OPFAMILY, "opfowner"),
             };
             let (Some(i), Some(w)) = (at("oid"), at(col)) else { return };

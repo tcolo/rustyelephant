@@ -51,6 +51,8 @@ pub struct RelInfo {
     pub pages: f64,
     /// RTE_VALUES
     pub values: bool,
+    /// statlist
+    pub ext: Vec<crate::statext_sel::ExtInfo>,
 }
 
 /// The statistics of a column, among those of its table
@@ -60,6 +62,12 @@ pub struct StatsRef(Arc<crate::statistics::TableStats>, usize);
 impl StatsRef {
     pub fn find(s: &Arc<crate::statistics::TableStats>, t: &crate::catalog::Table, i: usize, inherited: bool) -> Option<StatsRef> {
         s.position(t, i, inherited).map(|p| StatsRef(s.clone(), p))
+    }
+
+    /// Of an expression of CREATE STATISTICS
+    pub fn of_statistics(s: &Arc<crate::statistics::TableStats>, object: u32, at: usize, inherited: bool) -> Option<StatsRef> {
+        let name = crate::statistics::index_column(object, at);
+        s.columns().iter().position(|c| c.name == name && c.inherited == inherited).map(|p| StatsRef(s.clone(), p))
     }
 
     /// Of an expression that is a key of an index
@@ -118,6 +126,8 @@ pub struct Estimator {
     pub cols: HashMap<usize, ColInfo>,
     /// columns of subqueries, by the expressions that they are
     pub exprs: Vec<(Node, ColInfo)>,
+    /// extended statistics are not to be used now
+    pub simple: std::cell::Cell<bool>,
 }
 
 /// VariableStatData
@@ -157,7 +167,7 @@ pub fn strip(n: &Node) -> &Node {
 }
 
 /// (oprrest, oprjoin)
-fn estimators(opno: u32) -> (&'static str, &'static str) {
+pub fn estimators(opno: u32) -> (&'static str, &'static str) {
     if opno >= pgcat::FIRST_NORMAL_OID {
         // (one that a user made cannot be asked)
         let name = |f: u32| if f < pgcat::FIRST_NORMAL_OID { pgcat::proc_row(f).map_or("", |p| p.name) } else { "" };
@@ -289,8 +299,12 @@ impl Estimator {
             hi: Option<f64>,
         }
         let mut s1 = 1.0;
+        let mut done = BTreeSet::new();
+        if let Some(rel) = self.single_relation(clauses) {
+            s1 = self.extended(clauses, join, rel, &mut done, false);
+        }
         let mut ranges: Vec<Range> = Vec::new();
-        for c in clauses {
+        for (_, c) in clauses.iter().enumerate().filter(|(i, _)| !done.contains(i)) {
             let s2 = self.clause(c, join);
             if let Node::OpExpr { opno, args, .. } = c
                 && let [l, r] = &args[..]
@@ -355,10 +369,16 @@ impl Estimator {
             Node::Param { .. } => 0.5,
             Node::BoolExpr { op: BoolOp::Not, args } => 1.0 - self.clause(&args[0], join),
             Node::BoolExpr { op: BoolOp::And, args } => self.clauselist(&args.iter().collect::<Vec<_>>(), join),
-            Node::BoolExpr { args, .. } => args.iter().fold(0.0, |s1, a| {
-                let s2 = self.clause(a, join);
-                s1 + s2 - s1 * s2
-            }),
+            Node::BoolExpr { args, .. } => {
+                // clauselist_selectivity_or()
+                let list: Vec<&Node> = args.iter().collect();
+                let mut done = BTreeSet::new();
+                let start = self.single_relation(&list).map_or(0.0, |rel| self.extended(&list, join, rel, &mut done, true));
+                list.iter().enumerate().filter(|(i, _)| !done.contains(i)).fold(start, |s1, (_, a)| {
+                    let s2 = self.clause(a, join);
+                    s1 + s2 - s1 * s2
+                })
+            }
             Node::OpExpr { opno, args, .. } => match joins(n) {
                 Some(j) => self.operator_join(*opno, args, j),
                 None => self.operator(*opno, args),
@@ -1020,15 +1040,14 @@ impl Estimator {
             return (1.0, false);
         }
         let (mut n, mut times) = (1.0, 1.0f64);
-        let mut found: Vec<(Node, usize, f64)> = Vec::new();
+        let mut found: Vec<(Node, usize, f64, bool)> = Vec::new();
         let mut guess = false;
         let mut add = |this: &Self, e: &Node| {
             let rels = this.relids(e);
             let Some(&rel) = rels.first() else { return };
             if !found.iter().any(|f| f.0 == *e) {
                 let (n, default) = this.num_distinct(&this.examine(e));
-                guess |= default;
-                found.push((e.clone(), rel, n));
+                found.push((e.clone(), rel, n, default));
             }
         };
         for e in exprs {
@@ -1058,12 +1077,26 @@ impl Estimator {
         while let Some(rel) = found.first().map(|f| f.1) {
             let (mine, others): (Vec<_>, Vec<_>) = found.into_iter().partition(|f| f.1 == rel);
             found = others;
-            let mut distinct: f64 = mine.iter().map(|m| m.2).product();
-            let most = mine.iter().fold(1.0f64, |a, m| a.max(m.2));
+            let (mut distinct, mut most, mut count) = (1.0, 1.0f64, 0);
+            let mut mine = mine;
+            while mine.len() > 1
+                && let Some((used, n)) = self.distinct_together(&mine.iter().map(|m| &m.0).collect::<Vec<_>>(), rel)
+            {
+                (distinct, most, count) = (distinct * n, most.max(n), count + 1);
+                let mut i = 0;
+                mine.retain(|_| {
+                    i += 1;
+                    !used.contains(&(i - 1))
+                });
+            }
+            for m in &mine {
+                (distinct, most, count) = (distinct * m.2, most.max(m.2), count + 1);
+                guess |= m.3;
+            }
             let r = &self.rels[rel];
             if r.tuples > 0.0 {
                 let mut limit = r.tuples;
-                if mine.len() > 1 {
+                if count > 1 {
                     limit = (limit * 0.1).max(most).min(r.tuples);
                 }
                 distinct = distinct.min(limit);
@@ -1132,7 +1165,7 @@ pub fn strip_below(n: &Node) -> &Node {
 }
 
 /// contain_volatile_functions()
-fn volatile(n: &Node) -> bool {
+pub fn volatile(n: &Node) -> bool {
     let mut found = false;
     n.clone().map(&mut |x| {
         if let Node::FuncExpr { funcid, .. } = x {

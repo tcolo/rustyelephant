@@ -23,10 +23,11 @@ pub const STORAGE: u32 = 256;
 pub const ALL: u32 = 0x7fff_ffff;
 
 /// The statement with the columns and constraints of its LIKE clauses, and
-/// the indexes to make for them
-pub fn expand(cat: &Catalog, info: &SessionInfo, c: &CreateTableStmt) -> PgResult<(CreateTableStmt, Vec<CreateIndexStmt>)> {
+/// the indexes and statistics objects to make for them
+pub fn expand(cat: &Catalog, info: &SessionInfo, c: &CreateTableStmt) -> PgResult<(CreateTableStmt, Vec<CreateIndexStmt>, Vec<CreateStatsStmt>)> {
     let mut out = CreateTableStmt { likes: vec![], source: String::new(), ..c.clone() };
     let mut indexes = Vec::new();
+    let mut statistics = Vec::new();
     let mut before = 0;
     for l in &c.likes {
         let has = |o: u32| l.options & o != 0;
@@ -85,6 +86,9 @@ pub fn expand(cat: &Catalog, info: &SessionInfo, c: &CreateTableStmt) -> PgResul
                 out.constraints.push(TableConstraint { name: Some(k.name.clone()), check: Some(k.expr.clone()), no_inherit: k.no_inherit, enforced: k.enforced, not_valid: !k.enforced, loc: l.loc, ..Default::default() });
             }
         }
+        if has(STATISTICS) {
+            statistics.extend(crate::statext::cloned(cat, t, &c.name, has(COMMENTS)));
+        }
         if has(INDEXES) {
             for i in crate::inherit::indexes(t) {
                 match i.constraint {
@@ -100,7 +104,7 @@ pub fn expand(cat: &Catalog, info: &SessionInfo, c: &CreateTableStmt) -> PgResul
             }
         }
     }
-    Ok((out, indexes))
+    Ok((out, indexes, statistics))
 }
 
 fn parsed(sql: &str) -> PgResult<CreateTableStmt> {

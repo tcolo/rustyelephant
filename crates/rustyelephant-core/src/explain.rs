@@ -371,6 +371,8 @@ struct Ex {
     types: Vec<DataType>,
     /// the table that is scanned, or whose parts are
     table: Option<String>,
+    /// the table whose only part this is
+    above: Option<String>,
     /// rows that are known
     count: Option<f64>,
     /// the calls of a function scan; the columns of DISTINCT ON
@@ -772,7 +774,23 @@ impl Explainer<'_> {
                 Node::Param { index, .. } => Some(self.expr(&BExpr::Param(*index), cols, env)),
                 Node::SubValue { index, .. } => Some(self.expr(&BExpr::SubValue(*index), cols, env)),
                 Node::SubLink { .. } => subs.next().map(|q| self.expr(q, cols, env)),
-                // eval_const_expressions(): an array of constants is one
+                // eval_const_expressions(): a constant array of another type
+                Node::ArrayCoerceExpr { arg, ty, typmod: -1, .. } => {
+                    let from = DataType::from_oid(expr_type(arg))?;
+                    let value = match &**arg {
+                        Node::Const { value: value @ Datum::Array(_), .. } => value.clone(),
+                        Node::ArrayExpr { elem_ty, elements, .. } if !elements.is_empty() => {
+                            let vals = elements.iter().map(|a| if let Node::Const { value, .. } = a { Some(value.clone()) } else { None }).collect::<Option<_>>()?;
+                            ArrayVal::new(vals, &DataType::from_oid(*elem_ty)?)
+                        }
+                        _ => return None,
+                    };
+                    match crate::optimizer::constant(&BExpr::Cast { expr: Box::new(BExpr::Const(value)), from, to: DataType::from_oid(*ty)?, explicit: false }) {
+                        BExpr::Const(value) => Some(Node::Const { ty: *ty, typmod: -1, value }),
+                        _ => None,
+                    }
+                }
+                // an array of constants is one
                 Node::ArrayExpr { array_ty, elem_ty, elements, .. } if !elements.is_empty() && elements.iter().all(|a| matches!(a, Node::Const { .. })) => {
                     let vals = elements.iter().map(|a| if let Node::Const { value, .. } = a { value.clone() } else { Datum::Null }).collect();
                     Some(Node::Const { ty: *array_ty, typmod: -1, value: ArrayVal::new(vals, &DataType::from_oid(*elem_ty)?) })
@@ -1291,6 +1309,12 @@ impl Explainer<'_> {
                     ex.keys.push((n, x.oid, k));
                 }
             }
+            for s in crate::statext::of(self.cat, t.oid).filter(|s| !s.exprs().is_empty()) {
+                let Some(rule) = s.as_index(t).and_then(|i| self.cat.index_rules.get(self.cat, t, &i).ok()) else { continue };
+                for (k, e) in rule.planned.iter().enumerate().skip(s.columns.len()) {
+                    ex.keys.push((self.expr(e, &out, &vec![]), s.oid, k));
+                }
+            }
         }
         if let Plan::Values { rows, .. } = p {
             ex.count = Some(rows.len() as f64);
@@ -1481,6 +1505,9 @@ impl Explainer<'_> {
             Plan::Append(a) if a.parts.len() == 1 && a.removed == 0 => {
                 let c = &a.parts[0];
                 let mut s = self.plan(&c.plan, env);
+                if c.map.is_none() && s.ex.table.is_some() {
+                    s.ex.above = Some(a.rel.name.clone());
+                }
                 let own = std::mem::take(&mut s.out);
                 s.out = (0..a.rel.cols.len()).map(|i| own[c.map.as_ref().map_or(i, |m| m[i])].clone()).collect();
                 s.out.push(self.const_node(&Datum::Oid(c.oid), None));

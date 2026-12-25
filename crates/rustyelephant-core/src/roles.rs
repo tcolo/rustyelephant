@@ -137,7 +137,7 @@ pub fn own(storage: &Storage, txn: &Txn, cat: &Catalog, class: u32, oid: u32, ow
     write_rights(storage, txn, &cat.sec, class, oid, &Rights { owner, acl: None, columns: BTreeMap::new() })
 }
 
-fn remove_rights(storage: &Storage, txn: &Txn, class: u32, oid: u32) -> PgResult<()> {
+pub(crate) fn remove_rights(storage: &Storage, txn: &Txn, class: u32, oid: u32) -> PgResult<()> {
     put(storage, txn, &format!("rights {class} {oid}"), oid, "rights", None)
 }
 
@@ -1119,6 +1119,7 @@ impl Run<'_> {
         roots.extend(cat.sequences.values().filter(|s| s.owner.is_none() && mine(CLASS_REL, s.oid)).map(|t| (t.oid, O::Sequence(t.name.clone()))));
         roots.extend(cat.functions.values().filter(|f| mine(CLASS_PROC, f.oid)).map(|f| (f.oid, O::Function(f.oid))));
         roots.extend(cat.types.list().iter().filter(|t| t.own() && mine(CLASS_TYPE, t.oid)).map(|t| (t.oid, O::Type(t.oid))));
+        roots.extend(cat.statexts.iter().filter(|t| mine(CLASS_STATEXT, t.oid)).map(|t| (t.oid, O::Statistics(t.oid))));
         roots.extend(cat.opclasses.classes.iter().filter(|t| mine(CLASS_OPCLASS, t.oid)).map(|t| (t.oid, O::OpClass(t.oid))));
         roots.extend(cat.opclasses.families.iter().filter(|t| mine(CLASS_OPFAMILY, t.oid)).map(|t| (t.oid, O::OpFamily(t.oid))));
         roots.extend(cat.operators.iter().filter(|t| mine(CLASS_OPERATOR, t.row.oid)).map(|t| (t.row.oid, O::Operator(t.row.oid))));
@@ -1255,6 +1256,7 @@ fn target(cat: &Catalog, class: u32, oid: u32) -> Option<Target> {
         }
         CLASS_TYPE => of(Kind::Type, names::bare(&cat.types.get(oid)?.key)),
         CLASS_OPERATOR => of(Kind::Operator, cat.operators.iter().find(|o| o.row.oid == oid)?.row.name),
+        CLASS_STATEXT => of(Kind::Statistics, names::bare(&crate::statext::by_oid(cat, oid)?.key)),
         CLASS_OPCLASS => of(Kind::OpClass, names::bare(&cat.opclasses.classes.iter().find(|o| o.oid == oid)?.key)),
         CLASS_OPFAMILY => of(Kind::OpFamily, names::bare(&cat.opclasses.families.iter().find(|o| o.oid == oid)?.key)),
         CLASS_SCHEMA => of(Kind::Schema, cat.schemas.iter().find(|s| s.1.oid == oid)?.0),
@@ -1464,6 +1466,7 @@ fn describe(cat: &Catalog, class: u32, oid: u32) -> String {
         }
         CLASS_PROC => cat.functions.get(&oid).map_or(String::new(), |f| format!("function {}", f.signature())),
         CLASS_TYPE => format!("type {}", format_type_be(oid)),
+        CLASS_STATEXT => crate::statext::by_oid(cat, oid).map_or(String::new(), |s| s.describe()),
         CLASS_OPCLASS | CLASS_OPFAMILY => crate::opclasscmds::describe(cat, class == CLASS_OPCLASS, oid).unwrap_or_default(),
         CLASS_OPERATOR => format!("operator {}", crate::operatorcmds::format(oid).unwrap_or_default()),
         CLASS_SCHEMA => format!("schema {}", cat.schemas.iter().find(|s| s.1.oid == oid).map_or(String::new(), |s| quote_identifier(s.0))),
@@ -1951,7 +1954,7 @@ pub fn before(cat: &Catalog, info: &SessionInfo, stmt: &Statement) -> PgResult<(
             },
             CommentOn::Function(kind, f) => owns_function(*kind, f, false),
             // operatorcmds::comment() checks
-            CommentOn::Operator(_) | CommentOn::OpObject { .. } => Ok(()),
+            CommentOn::Operator(_) | CommentOn::OpObject { .. } | CommentOn::Statistics(_) => Ok(()),
             CommentOn::Type(t) | CommentOn::Domain(t) | CommentOn::DomainConstraint(_, t) => owns_type(t, false),
             CommentOn::Schema(n) => match cat.schemas.get(n) {
                 Some(s) if !sec.owns(me, CLASS_SCHEMA, s.oid) => Err(not_owner(Kind::Schema, n)),
@@ -2129,6 +2132,7 @@ pub fn clean(db: &Database, txn: &Txn, info: &SessionInfo) -> PgResult<()> {
             CLASS_TYPE => new.types.get(*oid).is_some(),
             CLASS_OPERATOR => new.operators.iter().any(|o| o.row.oid == *oid),
             CLASS_OPCLASS => new.opclasses.classes.iter().any(|o| o.oid == *oid),
+            CLASS_STATEXT => new.statexts.iter().any(|o| o.oid == *oid),
             CLASS_OPFAMILY => new.opclasses.families.iter().any(|o| o.oid == *oid),
             CLASS_SCHEMA => schemas.contains(oid),
             _ => continue,
