@@ -302,6 +302,13 @@ pub struct Stats {
     pub wal_bytes: u64,
 }
 
+impl Stats {
+    /// WAL records and bytes, and checkpoints, since the server started
+    pub fn counters(&self) -> [i64; 3] {
+        [self.wal_records as i64, self.wal_bytes as i64, self.checkpoints as i64]
+    }
+}
+
 /// What a session waits for
 #[derive(Debug, Clone)]
 enum Wait {
@@ -804,6 +811,11 @@ impl Storage {
 
     pub fn is_persistent(&self) -> bool {
         self.lock().dir.is_some()
+    }
+
+    /// The data directory, if there is one
+    pub fn directory(&self) -> Option<PathBuf> {
+        self.lock().dir.clone()
     }
 
     pub fn stats(&self) -> Stats {
@@ -1933,7 +1945,7 @@ fn wal_path(dir: &Path, chkp: u64) -> PathBuf {
     dir.join("wal").join(format!("{chkp}.wal"))
 }
 
-fn write_durable(path: &Path, data: &[u8]) -> PgResult<()> {
+pub(crate) fn write_durable(path: &Path, data: &[u8]) -> PgResult<()> {
     use std::io::Write as _;
     let tmp = path.with_extension("tmp");
     {
@@ -1950,13 +1962,13 @@ fn write_durable(path: &Path, data: &[u8]) -> PgResult<()> {
     Ok(())
 }
 
-fn with_crc(mut b: Vec<u8>) -> Vec<u8> {
+pub(crate) fn with_crc(mut b: Vec<u8>) -> Vec<u8> {
     let c = codec::crc32c(&b);
     codec::put_u32(&mut b, c);
     b
 }
 
-fn check_crc(b: &[u8]) -> Option<&[u8]> {
+pub(crate) fn check_crc(b: &[u8]) -> Option<&[u8]> {
     if b.len() < 4 {
         return None;
     }

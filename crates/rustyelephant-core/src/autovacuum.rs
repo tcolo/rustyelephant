@@ -126,7 +126,7 @@ pub fn start(db: &Arc<Database>) {
 /// AutoVacLauncherMain()
 fn launcher(db: Weak<Database>) {
     // (one that is terminated starts again)
-    while active() && launch(&db) {}
+    while active() && !crate::interrupt::shutting_down() && launch(&db) {}
 }
 
 /// false: the database is closed
@@ -140,7 +140,7 @@ fn launch(db: &Weak<Database>) -> bool {
         // (in steps, so that a closed database is let go)
         let end = std::time::Instant::now() + nap;
         while let Some(left) = end.checked_duration_since(std::time::Instant::now()).filter(|d| !d.is_zero()) {
-            std::thread::sleep(left.min(Duration::from_millis(500)));
+            std::thread::sleep(left.min(Duration::from_millis(100)));
             if db.strong_count() == 0 {
                 return false;
             }
@@ -151,6 +151,9 @@ fn launch(db: &Weak<Database>) -> bool {
             interrupt.clear();
         }
         let Some(db) = db.upgrade() else { return false };
+        if crate::interrupt::shutting_down() {
+            return false;
+        }
         // a bug here must not end it
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker(&db))).is_err() {
             db.storage.abort_lost();

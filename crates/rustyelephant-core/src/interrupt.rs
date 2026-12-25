@@ -115,6 +115,10 @@ impl Backend {
         let pid = a.pid;
         let _ = i.0.activity.set(a.clone());
         lock(&BACKENDS).insert(pid, (i.clone(), a));
+        // (it came while the server is shutting down)
+        if shutting_down() {
+            i.terminate();
+        }
         Backend(pid)
     }
 }
@@ -123,6 +127,29 @@ impl Drop for Backend {
     fn drop(&mut self) {
         lock(&BACKENDS).remove(&self.0);
     }
+}
+
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+/// Is the server about to end?
+pub fn shutting_down() -> bool {
+    SHUTDOWN.load(Ordering::SeqCst)
+}
+
+/// A fast shutdown (process_pm_shutdown_request()): every session is
+/// terminated. false: some have not ended in this time
+pub fn shut_down(patience: Duration) -> bool {
+    SHUTDOWN.store(true, Ordering::SeqCst);
+    let all: Vec<Interrupt> = lock(&BACKENDS).values().map(|b| b.0.clone()).collect();
+    all.iter().for_each(Interrupt::terminate);
+    let end = Instant::now() + patience;
+    while !lock(&BACKENDS).is_empty() {
+        if Instant::now() > end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
 }
 
 /// A process that can be told to stop, and its role (0: one of the

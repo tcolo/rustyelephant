@@ -36,8 +36,11 @@ database). `-c NAME=VALUE` sets a parameter for the whole server, such as
 `-c autovacuum_naptime=10s` or `-c work_mem=64MB`; there is no `postgresql.conf`.
 Until there is a `pg_hba.conf` in the data directory, clients are
 trusted to be the role they say they are (see [Logging in](#logging-in)).
-Ctrl-C writes a checkpoint before exiting. A `kill -9` is safe too: the
-WAL is replayed on startup.
+Ctrl-C and `kill` (SIGINT and SIGTERM) shut the server down as PostgreSQL's fast
+shutdown does: open sessions are ended and their transactions undone, then a
+checkpoint and the statistics counters are written. Sessions that have not ended
+after 10 seconds are not waited for. A `kill -9` is safe too, but for the
+counters: the WAL is replayed on startup.
 
 ## Storage engine (OrioleDB design)
 
@@ -760,7 +763,9 @@ PostgreSQL 19. Drivers and ORMs can introspect the database the same way.
 - **information_schema:** also `domains`, `attributes`, `parameters`, `routines`, `element_types`, `view_table_usage`, `constraint_table_usage`, `sql_features` and the rest.
 
 What they do not say:
-- **Counters are kept in memory.** They start at zero when the server starts, and a transaction's counts show when it ends. So changes made just before a restart do not count for automatic ANALYZE.
+- **Counters** show a transaction's counts when it ends. They outlast a restart: a shutdown writes them to `pg_stat/pgstat.stat` in the data directory, and the next start reads and removes that file.
+  - After a crash or a `kill -9` they start at zero, as in PostgreSQL, and so does what automatic ANALYZE knows of changed rows.
+  - A file that is damaged, or that does not belong to the state of the data, is not used; the log says so.
 - **NULL means "not counted".** That goes for blocks read and hit (`pg_statio_*`, `pg_stat_database`): there is no buffer cache whose hits could be counted. `n_dead_tup` is 0, because old versions of rows go with the undo log.
 - **Empty views:** what does not exist here gives no rows: replication, prepared transactions, publications, extended statistics, foreign data, shared memory. `pg_stat_io`, `pg_stat_slru` and the progress views are empty too.
 - **Many parameters change nothing.** `pg_settings` shows PostgreSQL's default for `shared_buffers`, `max_connections` and others that this server does not use.
@@ -795,6 +800,7 @@ cargo test                                  # unit tests, including storage (MVC
 tests/compat/run.sh                         # psql output vs. a real PostgreSQL
 python3 tests/driver/psycopg_check.py 5433 5440   # driver-level comparison
 python3 tests/driver/autoanalyze_check.py target/release/rustyelephant-server  # automatic ANALYZE
+python3 tests/driver/restart_check.py target/release/rustyelephant-server  # counters over a restart, orderly shutdown, crashes
 python3 tests/driver/views_check.py 5433 5440     # pg_cursors, pg_prepared_statements and pg_stat_activity through psycopg
 python3 tests/driver/reflection_check.py 5433 5440 # catalog introspection through psycopg and SQLAlchemy
 python3 tests/driver/scan_check.py 5433 5440      # scanner errors psql cannot send as written
