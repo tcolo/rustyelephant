@@ -167,7 +167,16 @@ struct Rel {
     last_scan: i64,
     vacuum: Runs,
     analyze: Runs,
+    auto_analyze: Runs,
     reset: i64,
+}
+
+/// What has been run on a table
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Run {
+    Vacuum,
+    Analyze,
+    AutoAnalyze,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -270,21 +279,37 @@ impl Stats {
         }
     }
 
-    /// pgstat_report_vacuum(), pgstat_report_analyze()
-    pub fn ran(&self, rel: u32, analyze: bool, took: Duration, live: Option<i64>) {
+    /// How many rows have changed since the last ANALYZE. None: nothing is
+    /// known of the table
+    pub fn changed(&self, rel: u32) -> Option<i64> {
+        self.all().rels.get(&rel).map(|r| r.changed)
+    }
+
+    /// The same for all relations where some have
+    pub fn all_changed(&self) -> Vec<(u32, i64)> {
+        self.all().rels.iter().filter(|r| r.1.changed > 0).map(|(k, r)| (*k, r.changed)).collect()
+    }
+
+    /// pgstat_report_vacuum(), pgstat_report_analyze(). `whole`: not only
+    /// some of the columns
+    pub fn ran(&self, rel: u32, run: Run, took: Duration, live: Option<i64>, whole: bool) {
         let mut a = self.all();
         let r = a.rels.entry(rel).or_default();
-        let runs = if analyze { &mut r.analyze } else { &mut r.vacuum };
+        let runs = match run {
+            Run::Vacuum => &mut r.vacuum,
+            Run::Analyze => &mut r.analyze,
+            Run::AutoAnalyze => &mut r.auto_analyze,
+        };
         runs.count += 1;
         runs.last = now_usecs();
         runs.time += took;
         if let Some(n) = live {
             (r.live, r.known) = (n, true);
         }
-        if analyze {
-            r.changed = 0;
-        } else {
-            r.inserted = 0;
+        match run {
+            Run::Vacuum => r.inserted = 0,
+            _ if whole => r.changed = 0,
+            _ => {}
         }
     }
 
@@ -422,7 +447,7 @@ pub fn value(s: &Stats, p: &Pending, cat: &Catalog, what: &str, oid: u32) -> Opt
             "active_time" => ms(d.active_time),
             "idle_in_transaction_time" => ms(d.idle_in_transaction),
             "stat_reset_time" => when(d.reset),
-            "numbackends" => Datum::Int4(if oid == crate::syscat::DATABASE_OID { crate::interrupt::backends().len() as i32 } else { 0 }),
+            "numbackends" => Datum::Int4(if oid == crate::syscat::DATABASE_OID { crate::interrupt::backends().iter().filter(|a| a.in_database()).count() as i32 } else { 0 }),
             // there is no cache of blocks whose hits could be counted
             "blocks_fetched" | "blocks_hit" | "blk_read_time" | "blk_write_time" => Datum::Null,
             "checksum_last_failure" => Datum::Null,
@@ -462,10 +487,13 @@ pub fn value(s: &Stats, p: &Pending, cat: &Catalog, what: &str, oid: u32) -> Opt
         "last_analyze_time" => when(r.analyze.last),
         "analyze_count" => Datum::Int8(r.analyze.count),
         "total_analyze_time" => ms(r.analyze.time),
-        // no autovacuum
-        "last_autovacuum_time" | "last_autoanalyze_time" => Datum::Null,
-        "autovacuum_count" | "autoanalyze_count" => Datum::Int8(0),
-        "total_autovacuum_time" | "total_autoanalyze_time" => ms(Duration::ZERO),
+        "last_autoanalyze_time" => when(r.auto_analyze.last),
+        "autoanalyze_count" => Datum::Int8(r.auto_analyze.count),
+        "total_autoanalyze_time" => ms(r.auto_analyze.time),
+        // there is nothing to vacuum
+        "last_autovacuum_time" => Datum::Null,
+        "autovacuum_count" => Datum::Int8(0),
+        "total_autovacuum_time" => ms(Duration::ZERO),
         "blocks_fetched" | "blocks_hit" => Datum::Null,
         _ => return None,
     })

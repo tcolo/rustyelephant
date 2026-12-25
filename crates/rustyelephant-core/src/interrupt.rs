@@ -38,6 +38,8 @@ pub struct Activity {
     pub role: u32,
     pub start: i64,
     pub address: Option<std::net::SocketAddr>,
+    /// backend_type
+    pub kind: &'static str,
     state: Mutex<Doing>,
 }
 
@@ -59,7 +61,16 @@ pub struct Doing {
 impl Activity {
     pub fn new(pid: i32, role: u32, address: Option<std::net::SocketAddr>) -> Activity {
         let now = crate::datetime::now_usecs();
-        Activity { pid, role, start: now, address, state: Mutex::new(Doing { state: "idle", state_change: now, ..Doing::default() }) }
+        Activity { pid, role, start: now, address, kind: "client backend", state: Mutex::new(Doing { state: "idle", state_change: now, ..Doing::default() }) }
+    }
+
+    /// A process of the server's own: it has no role
+    pub fn background(pid: i32, kind: &'static str) -> Activity {
+        Activity { kind, ..Activity::new(pid, 0, None) }
+    }
+
+    pub fn in_database(&self) -> bool {
+        self.kind != "autovacuum launcher"
     }
 
     pub fn state(&self) -> Doing {
@@ -114,8 +125,34 @@ impl Drop for Backend {
     }
 }
 
+/// A process that can be told to stop, and its role (0: one of the
+/// server's own)
 pub fn backend(pid: i32) -> Option<(Interrupt, u32)> {
     lock(&BACKENDS).get(&pid).map(|b| (b.0.clone(), b.1.role))
+}
+
+/// Is it an autovacuum worker?
+pub fn is_worker(pid: i32) -> bool {
+    lock(&BACKENDS).get(&pid).is_some_and(|b| b.1.kind == "autovacuum worker")
+}
+
+/// A session waits for this one: if that is only an automatic ANALYZE, it
+/// is cancelled
+pub fn give_way(pid: i32) {
+    if let Some((i, _)) = lock(&BACKENDS).get(&pid).filter(|b| b.1.kind == "autovacuum worker") {
+        i.cancel();
+    }
+}
+
+/// A pid that no session has
+pub fn free_pid() -> i32 {
+    let b = lock(&BACKENDS);
+    loop {
+        let pid = i32::from_le_bytes(crate::scram::random::<4>()) & 0x7FFF_FFFF;
+        if pid > 1 && !b.contains_key(&pid) {
+            return pid;
+        }
+    }
 }
 
 /// pgstat_report_wait_start(): the running session waits for this until the

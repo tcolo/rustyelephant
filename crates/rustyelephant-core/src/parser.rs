@@ -721,6 +721,7 @@ impl<'a> Parser<'a> {
                 "vacuum" | "analyze" | "analyse" => {
                     let vacuum = self.is_kw("vacuum");
                     let mut analyze = !vacuum;
+                    let mut skip_locked = false;
                     let what = if vacuum { "VACUUM" } else { "ANALYZE" };
                     self.next();
                     if self.eat(&Token::LParen) {
@@ -742,6 +743,9 @@ impl<'a> Parser<'a> {
                             }
                             if matches!(name.as_str(), "analyze" | "analyse") {
                                 analyze = on;
+                            }
+                            if name == "skip_locked" {
+                                skip_locked = on;
                             }
                             if !self.eat(&Token::Comma) {
                                 break;
@@ -770,7 +774,7 @@ impl<'a> Parser<'a> {
                             break;
                         }
                     }
-                    Ok(Statement::Vacuum { vacuum, analyze, rels, only: alone })
+                    Ok(Statement::Vacuum { vacuum, analyze, skip_locked, rels, only: alone })
                 }
                 "reindex" => {
                     // ReindexStmt

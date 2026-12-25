@@ -1688,6 +1688,18 @@ fn parse_args() -> Args {
             "--checkpoint-timeout" => a.checkpoint_secs = val("--checkpoint-timeout").parse().expect("seconds"),
             "--max-pages" => a.max_pages = val("--max-pages").parse().expect("page count"),
             "--timezone" => a.timezone = val("--timezone"),
+            "-c" => {
+                let o = val("-c");
+                match o.split_once('=') {
+                    Some((n, v)) if n.trim().eq_ignore_ascii_case("timezone") => a.timezone = v.to_string(),
+                    _ => {
+                        if let Err(e) = rustyelephant_core::guc::server_option(&o) {
+                            eprintln!("{}", e.message);
+                            std::process::exit(2);
+                        }
+                    }
+                }
+            }
             "-d" | "--database" => a.database = val("--database"),
             "-U" | "--superuser" => a.superuser = Some(val("--superuser")),
             "--max-memory" => a.max_memory = val("--max-memory").parse::<usize>().expect("megabytes") << 20,
@@ -1696,7 +1708,8 @@ fn parse_args() -> Args {
                 println!(
                     "usage: rustyelephant-server [-h HOST] [-p PORT] [-D DATADIR | --in-memory]\n\
                      \x20                           [--checkpoint-timeout SECS] [--max-pages N] [--timezone ZONE]\n\
-                     \x20                           [--max-memory MB] [--statement-memory MB] [-U SUPERUSER] [-d DATABASE]"
+                     \x20                           [--max-memory MB] [--statement-memory MB] [-U SUPERUSER] [-d DATABASE]\n\
+                     \x20                           [-c NAME=VALUE]..."
                 );
                 std::process::exit(0);
             }
@@ -1796,6 +1809,8 @@ async fn serve() {
     let backend = Arc::new(Backend { db: db.clone(), parser: Arc::new(OxideQueryParser), pid_gen: RandomPidSecretKeyGenerator::default(), interrupts: Default::default(), connections: Default::default(), dir: args.data.clone(), secret: rustyelephant_core::scram::random(), sessions: Default::default() });
     let connections = backend.connections.clone();
     let factory = Arc::new(Factory { backend });
+
+    rustyelephant_core::autovacuum::start(&db);
 
     // background checkpointer (like the checkpointer process)
     if args.data.is_some() {

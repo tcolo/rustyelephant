@@ -453,28 +453,67 @@ fn target(info: &SessionInfo) -> usize {
     info.settings.get("default_statistics_target").and_then(|v| v.parse().ok()).unwrap_or(100)
 }
 
-/// acquire_sample_rows(): some of the rows, in their order
-fn sample(rows: Vec<Row>, wanted: usize) -> Vec<Row> {
-    if rows.len() <= wanted {
-        return rows;
+/// acquire_sample_rows(): some of the rows that are offered, in their order.
+/// Each set of `wanted` rows is as likely as any other
+struct Sample {
+    wanted: usize,
+    seen: usize,
+    rows: Vec<(usize, Row)>,
+    seed: u64,
+}
+
+impl Sample {
+    fn new(wanted: usize) -> Sample {
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1;
+        Sample { wanted, seen: 0, rows: Vec::new(), seed }
     }
-    // each set of `wanted` rows is as likely as any other
-    let (mut left, mut need) = (rows.len(), wanted);
-    let mut seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1;
-    let mut out = Vec::with_capacity(wanted);
-    for r in rows {
-        // xorshift64*
-        seed ^= seed >> 12;
-        seed ^= seed << 25;
-        seed ^= seed >> 27;
-        let u = seed.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11;
-        if (u as f64 / (1u64 << 53) as f64) * (left as f64) < need as f64 {
-            out.push(r);
-            need -= 1;
+
+    /// The place of the next row: at the end, instead of another one, or
+    /// none
+    fn place(&mut self) -> Option<usize> {
+        self.seen += 1;
+        if self.rows.len() < self.wanted {
+            return Some(self.rows.len());
         }
-        left -= 1;
+        // xorshift64*
+        self.seed ^= self.seed >> 12;
+        self.seed ^= self.seed << 25;
+        self.seed ^= self.seed >> 27;
+        let u = (self.seed.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64;
+        let k = (u * self.seen as f64) as usize;
+        (k < self.wanted).then_some(k)
     }
-    out
+
+    fn put(&mut self, at: usize, row: Row) {
+        if at == self.rows.len() { self.rows.push((self.seen, row)) } else { self.rows[at] = (self.seen, row) }
+    }
+
+    fn done(mut self) -> Vec<Row> {
+        self.rows.sort_by_key(|r| r.0);
+        self.rows.into_iter().map(|r| r.1).collect()
+    }
+
+    /// The rows of a table: some at a time, so that others go on meanwhile
+    fn scan(&mut self, storage: &Storage, txn: &Txn, t: &Table, map: Option<&[usize]>, pace: crate::autovacuum::Pace) -> PgResult<Heap> {
+        let mut heap = Heap::default();
+        let (mut after, mut balance) = (None, 0.0);
+        loop {
+            let (rows, next) = storage.scan_first(txn, t.oid, after, 500, None)?;
+            let pages = heap.pages;
+            for r in rows {
+                heap.add(t, &r);
+                if let Some(at) = self.place() {
+                    self.put(at, match map {
+                        Some(m) => m.iter().map(|&i| r[i].clone()).collect(),
+                        None => r,
+                    });
+                }
+            }
+            pace.pause(heap.pages - pages, &mut balance)?;
+            let Some(k) = next else { return Ok(heap) };
+            after = Some(k);
+        }
+    }
 }
 
 /// The name under which the statistics of a table have those of an
@@ -501,8 +540,19 @@ fn expressions(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
     Ok(out)
 }
 
-/// do_analyze_rel(): `columns`: only these (none: all)
-pub fn analyze(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, t: &Table, columns: &[String]) -> PgResult<()> {
+/// do_analyze_rel(): `columns`: only these (none: all). The number of rows
+/// of the table itself
+pub fn analyze(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, t: &Table, columns: &[String], pace: crate::autovacuum::Pace) -> PgResult<Option<i64>> {
+    // functions in the expressions of indexes run as the table's owner,
+    // whoever analyzes it, and do not look into others' schemas
+    // (SetUserIdAndSecContext(), RestrictSearchPath())
+    let mut settings = (*info.settings).clone();
+    settings.insert("search_path".into(), "pg_catalog, pg_temp".into());
+    let owner = cat.sec.owner(crate::acl::CLASS_REL, t.oid);
+    let own = SessionInfo { me: crate::acl::Me { role: owner, definer: true, ..info.me }, user: cat.sec.role_name(owner), settings: Arc::new(settings), ..info.clone() };
+    let info = &own;
+    let _path = crate::names::keep();
+    crate::names::enter(cat, info);
     let target = target(info);
     // (std_typanalyze() asks for 300 rows for each value to keep)
     let wanted = (300 * target).max(100);
@@ -510,10 +560,10 @@ pub fn analyze(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
     let old = of(storage, txn, t.oid)?;
     let (mut tuples, mut pages) = (0.0, 0);
     if !t.partitioned() {
-        let rows: Vec<Row> = storage.scan(txn, t.oid)?.into_iter().map(|r| r.1).collect();
-        let (n, p) = heap_size(t, rows.iter());
-        (tuples, pages) = (n as f64, p);
-        let rows = sample(rows, wanted);
+        let mut s = Sample::new(wanted);
+        let heap = s.scan(storage, txn, t, None, pace)?;
+        (tuples, pages) = (heap.rows as f64, heap.pages);
+        let rows = s.done();
         found.extend(columns_of(t, columns, &rows, tuples, target, false)?);
         if columns.is_empty() {
             found.extend(expressions(storage, txn, cat, info, t, &rows, tuples, target)?);
@@ -522,16 +572,12 @@ pub fn analyze(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
     let family = cat.inheritors(t);
     if family.len() > 1 {
         // acquire_inherited_sample_rows()
-        let mut all: Vec<Row> = Vec::new();
+        let mut s = Sample::new(wanted);
         for c in family.iter().filter(|c| !c.partitioned()) {
-            let map = t.map_to(c);
-            all.extend(storage.scan(txn, c.oid)?.into_iter().map(|(_, r)| match &map {
-                Some(m) => m.iter().map(|&i| r[i].clone()).collect(),
-                None => r,
-            }));
+            s.scan(storage, txn, c, t.map_to(c).as_deref(), pace)?;
         }
-        let n = all.len() as f64;
-        let rows = sample(all, wanted);
+        let n = s.seen as f64;
+        let rows = s.done();
         found.extend(columns_of(t, columns, &rows, n, target, true)?);
         if t.partitioned() {
             (tuples, pages) = (n, -1);
@@ -543,7 +589,8 @@ pub fn analyze(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
     found.sort_by_key(|c| (t.column_index(&c.name).unwrap_or(usize::MAX), c.inherited));
     let mut bytes = Vec::new();
     found.iter().for_each(|c| write_column(&mut bytes, c));
-    store(storage, txn, t.oid, tuples as f32, pages, old.visible.min(pages.max(0)), bytes.into())
+    store(storage, txn, t.oid, tuples as f32, pages, old.visible.min(pages.max(0)), bytes.into())?;
+    Ok((!t.partitioned()).then_some(tuples as i64))
 }
 
 fn columns_of(t: &Table, only: &[String], rows: &[Row], total: f64, target: usize, inherited: bool) -> PgResult<Vec<ColumnStats>> {

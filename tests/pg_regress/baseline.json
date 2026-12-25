@@ -112,7 +112,7 @@
  "hash_index": {"file": "pass", "pass": 113, "order": 0, "fail": 0, "lost": 0, "total": 113},
  "update": {"file": "fail", "pass": 265, "order": 6, "fail": 18, "lost": 0, "total": 289},
  "delete": {"file": "fail", "pass": 8, "order": 0, "fail": 2, "lost": 0, "total": 10},
- "namespace": {"file": "fail", "pass": 34, "order": 0, "fail": 8, "lost": 0, "total": 42},
+ "namespace": {"file": "fail", "pass": 35, "order": 0, "fail": 7, "lost": 0, "total": 42},
  "prepared_xacts": {"file": "pass", "pass": 3, "order": 0, "fail": 0, "lost": 0, "total": 3, "unaligned": 98},
  "brin": {"file": "fail", "pass": 38, "order": 0, "fail": 39, "lost": 0, "total": 77},
  "gin": {"file": "fail", "pass": 30, "order": 0, "fail": 29, "lost": 0, "total": 59},

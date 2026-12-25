@@ -100,6 +100,8 @@ pub struct Txn {
     pid: i32,
     /// lock_timeout in milliseconds; 0: none
     lock_timeout: Cell<u64>,
+    /// deadlock_timeout: how long an automatic ANALYZE may be in the way
+    patience: Cell<u64>,
     /// session-level advisory locks that the running statement has taken
     session_locks: RefCell<Vec<(LockTarget, LockMode)>>,
     /// the table lock it has queued for
@@ -153,7 +155,7 @@ struct Done {
 
 impl Txn {
     fn new(oxid: Oxid, snapshot: Csn, pid: i32) -> Txn {
-        Txn { oxid, snapshot: Cell::new(snapshot), hide: Cell::new(UndoLoc::MAX), started: Cell::new(UndoLoc::MAX), called: RefCell::default(), wait_on: RefCell::default(), pid, lock_timeout: Cell::new(0), session_locks: RefCell::default(), queued_lock: Cell::new(None), tables: RefCell::default(), read_committed: Cell::new(false), met_newer: Cell::new(false), queued: RefCell::default(), done: RefCell::default(), ended: Cell::new(false) }
+        Txn { oxid, snapshot: Cell::new(snapshot), hide: Cell::new(UndoLoc::MAX), started: Cell::new(UndoLoc::MAX), called: RefCell::default(), wait_on: RefCell::default(), pid, lock_timeout: Cell::new(0), patience: Cell::new(1000), session_locks: RefCell::default(), queued_lock: Cell::new(None), tables: RefCell::default(), read_committed: Cell::new(false), met_newer: Cell::new(false), queued: RefCell::default(), done: RefCell::default(), ended: Cell::new(false) }
     }
 
     /// what read_version() needs to know its versions
@@ -1113,8 +1115,9 @@ impl Storage {
         }
     }
 
-    /// lock_timeout, in milliseconds (0: none)
-    pub fn set_lock_timeout(&self, txn: &Txn, ms: u64) {
+    /// lock_timeout, in milliseconds (0: none), and deadlock_timeout
+    pub fn set_lock_timeout(&self, txn: &Txn, ms: u64, patience: u64) {
+        txn.patience.set(patience);
         txn.lock_timeout.set(ms);
     }
 
@@ -1139,7 +1142,13 @@ impl Storage {
         let mut r = g.check_deadlock(txn.pid);
         self.cv.notify_all();
         let mut rounds = 0;
+        let mut asked = false;
         while r.is_ok() && !g.blockers(txn.pid, &w).is_empty() {
+            // DS_BLOCKED_BY_AUTOVACUUM
+            if !asked && start.elapsed().as_millis() as u64 >= txn.patience.get() {
+                asked = true;
+                g.blockers(txn.pid, &w).iter().for_each(|b| crate::interrupt::give_way(b.pid));
+            }
             // wake up now and then to see a cancellation
             let mut pause = 50;
             if limit > 0 {

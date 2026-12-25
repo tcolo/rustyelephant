@@ -808,6 +808,21 @@ fn statement_locks(cat: &Catalog, stmt: &Statement) -> Vec<(u32, LockMode)> {
         }
         Statement::CopyFromData { stmt: c, .. } => c.table.iter().for_each(|t| relation(cat, t, LockMode::RowExclusive, 0, &mut out)),
         Statement::Truncate { names, .. } => names.iter().for_each(|t| relation(cat, t, LockMode::AccessExclusive, 0, &mut out)),
+        // SKIP_LOCKED: vacuum_stmt() tries the locks. ANALYZE waits all the
+        // same to read what is below a table (acquire_inherited_sample_rows())
+        Statement::Vacuum { analyze, skip_locked: true, rels, only, .. } => {
+            for t in rels.iter().filter_map(|r| cat.tables.get(&r.0)).filter(|t| *analyze && !only.contains(&t.name)) {
+                out.extend(cat.inheritors(t).into_iter().skip(1).map(|c| (c.oid, LockMode::AccessShare)));
+            }
+        }
+        Statement::Vacuum { analyze, rels, only, .. } => {
+            for t in rels.iter().filter_map(|r| cat.tables.get(&r.0)) {
+                out.push((t.oid, LockMode::ShareUpdateExclusive));
+                if (t.partitioned() || *analyze) && !only.contains(&t.name) {
+                    out.extend(cat.inheritors(t).into_iter().skip(1).map(|c| (c.oid, LockMode::ShareUpdateExclusive)));
+                }
+            }
+        }
         _ => {}
     }
     out
@@ -1240,6 +1255,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                     }
                     delete_all(storage, txn, (cat, info), t)?;
                     crate::statistics::truncated(storage, txn, t.oid)?;
+                    crate::stats::count(t.oid, |c| c.truncated = true);
                 }
                 for f in &firing {
                     f.statement(TriggerTiming::After, Op::Truncate, &Changed::default())?;
@@ -2512,6 +2528,35 @@ impl Session {
         r
     }
 
+    pub(crate) fn database(&self) -> &Arc<Database> {
+        &self.db
+    }
+
+    /// Run `f` in a transaction of its own, without a client
+    pub(crate) fn in_background<T>(&mut self, f: impl FnOnce(&Database, &Txn, &SessionInfo) -> PgResult<T>) -> PgResult<T> {
+        crate::stack::set_stack_base();
+        self.interrupt.enter();
+        let _memory = crate::memory::begin_statement();
+        crate::datetime::set_ctx(self.datetime_ctx());
+        let db = self.db.clone();
+        let txn = db.storage.begin_for(self.info.pid);
+        txn.set_read_committed(true);
+        let r = db.catalog(&txn, &self.info).and_then(|cat| {
+            self.identify(&cat);
+            let mut info = self.info.clone();
+            info.calls = Default::default();
+            f(&db, &txn, &info)
+        });
+        crate::syscat::leave();
+        match r {
+            Ok(v) => db.storage.commit(txn).map(|()| v),
+            Err(e) => {
+                db.storage.abort(txn)?;
+                Err(e)
+            }
+        }
+    }
+
     /// Describe a statement: parameter types and result columns.
     pub fn describe(&mut self, stmt: &Statement, hints: &[Option<DataType>]) -> PgResult<(Vec<DataType>, Option<Vec<OutputColumn>>)> {
         // the client gave the oid alone
@@ -3352,7 +3397,7 @@ impl Session {
         let calls = Arc::new(crate::functions::Calls { read_only: self.info.settings.get("transaction_read_only").is_some_and(|v| v == "on"), ri: Mutex::new(self.ri.nested()), non_atomic: self.autocommit_stmt && matches!(stmt, Statement::Call(_) | Statement::Do { .. }), ..Default::default() });
         let db = self.db.clone();
         db.storage.begin_statement(txn);
-        db.storage.set_lock_timeout(txn, self.millis("lock_timeout"));
+        db.storage.set_lock_timeout(txn, self.millis("lock_timeout"), self.millis("deadlock_timeout"));
         txn.set_read_committed(self.info.settings.get("transaction_isolation").is_none_or(|v| v.starts_with("read")));
         let open: Vec<String> = self.open_cursors().keys().cloned().collect();
         let mut r = self.execute_with(stmt, txn, params, param_types, calls.clone());
@@ -3409,7 +3454,7 @@ impl Session {
         let part = Part { storage, cat: &cat, info: &info, params, param_types, ps: &ps, checked: false, client };
         match stmt {
             Statement::Reindex(s) => crate::reindex::exec(storage, txn, &cat, &info, s, !self.autocommit_stmt),
-            Statement::Vacuum { vacuum, analyze, rels, only } => vacuum_stmt(storage, txn, &cat, &info, *vacuum, *analyze, rels, only),
+            Statement::Vacuum { vacuum, analyze, skip_locked, rels, only } => vacuum_stmt(storage, txn, &cat, &info, *vacuum, *analyze, *skip_locked, rels, only),
             Statement::Explain { options, stmt } => explain_stmt(storage, txn, &cat, &info, options, stmt, params, param_types, &ps),
             Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => part.run_statement(txn, stmt, &mut self.ri),
             Statement::Copy(st) => {
@@ -4533,12 +4578,13 @@ pub(crate) fn resolve_fkey(cat: &Catalog, t: &Table, k: usize) -> PgResult<Vec<S
 /// up after itself: VACUUM only counts the rows. The names are checked as
 /// PostgreSQL does.
 #[allow(clippy::too_many_arguments)]
-fn vacuum_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, vacuum: bool, analyze: bool, rels: &[(String, Vec<String>, crate::ast::Loc)], only: &[String]) -> PgResult<ExecResult> {
-    let mut todo: Vec<(&Table, &[String])> = Vec::new();
+fn vacuum_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, vacuum: bool, analyze: bool, skip_locked: bool, rels: &[(String, Vec<String>, crate::ast::Loc)], only: &[String]) -> PgResult<ExecResult> {
+    // (with: was it named?)
+    let mut todo: Vec<(&Table, &[String], bool)> = Vec::new();
     let allowed = |oid: u32| cat.sec.owns(info.me.role, crate::acl::CLASS_DATABASE, crate::syscat::DATABASE_OID) || cat.sec.allows(crate::acl::Kind::Table, crate::acl::CLASS_REL, oid, info.me.role, crate::acl::MAINTAIN);
     if rels.is_empty() {
         // get_all_vacuum_rels()
-        todo.extend(cat.tables.values().filter(|t| allowed(t.oid) && !names::elsewhere(&t.name)).map(|t| (t, &[][..])));
+        todo.extend(cat.tables.values().filter(|t| allowed(t.oid) && !names::elsewhere(&t.name)).map(|t| (t, &[][..], false)));
     }
     let mut r = ExecResult::command(if vacuum { "VACUUM" } else { "ANALYZE" });
     for (name, cols, _) in rels {
@@ -4559,10 +4605,10 @@ fn vacuum_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
                     return pg_err!(code::DUPLICATE_COLUMN, "column \"{c}\" of relation \"{name}\" appears more than once");
                 }
             }
-            todo.push((t, cols));
+            todo.push((t, cols, true));
             // expand_vacuum_rel(): the tables below it, too
             if (t.partitioned() || analyze) && !only.contains(name) {
-                todo.extend(cat.inheritors(t).into_iter().skip(1).map(|c| (c, cols.as_slice())));
+                todo.extend(cat.inheritors(t).into_iter().skip(1).map(|c| (c, cols.as_slice(), false)));
             }
         } else if cat.relation_exists(name) {
             let what = if vacuum { "vacuum" } else { "analyze" };
@@ -4572,20 +4618,27 @@ fn vacuum_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
         }
     }
     let stats = info.seq.as_ref().map(|s| &s.db.stats);
-    for (t, cols) in todo {
+    for (t, cols, named) in todo {
+        // vacuum_open_relation()
+        if skip_locked && storage.lock_table_now(txn, t.oid, LockMode::ShareUpdateExclusive, true)?.is_none() {
+            if named {
+                r.notices.push(("WARNING", format!("skipping {} of \"{}\" --- lock not available", if vacuum { "vacuum" } else { "analyze" }, names::bare(&t.name))));
+            }
+            continue;
+        }
         let start = std::time::Instant::now();
         if vacuum {
             let rows = storage.scan(txn, t.oid)?;
             crate::statistics::counted(storage, txn, t, &rows, true)?;
             if let Some(s) = stats {
-                s.ran(t.oid, false, start.elapsed(), Some(rows.len() as i64));
+                s.ran(t.oid, crate::stats::Run::Vacuum, start.elapsed(), Some(rows.len() as i64), true);
             }
         }
         let start = std::time::Instant::now();
         if analyze {
-            crate::statistics::analyze(storage, txn, cat, info, t, cols)?;
+            let rows = crate::statistics::analyze(storage, txn, cat, info, t, cols, crate::autovacuum::Pace::by_hand(info))?;
             if let Some(s) = stats {
-                s.ran(t.oid, true, start.elapsed(), None);
+                s.ran(t.oid, crate::stats::Run::Analyze, start.elapsed(), rows, cols.is_empty());
             }
         }
     }

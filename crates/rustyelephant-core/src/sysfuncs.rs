@@ -208,6 +208,7 @@ pub fn rows(oid: u32, args: &[Datum], ctx: &ExecCtx) -> PgResult<Vec<Row>> {
         "pg_stat_get_activity" => activity(args, ctx, now),
         // (who waits is known, but not how often)
         "pg_stat_get_lock" => ["relation", "extend", "frozenid", "page", "tuple", "transactionid", "virtualxid", "spectoken", "object", "userlock", "advisory", "applytransaction"].iter().map(|n| vec![t(*n), Datum::Null, Datum::Null, Datum::Null, shared(sess, "lock").0]).collect(),
+        "pg_stat_get_autovacuum_scores" => crate::autovacuum::scores(ctx),
         "pg_stat_get_backend_idset" => (1..=crate::interrupt::backends().len() as i32).map(|n| vec![Datum::Int4(n)]).collect(),
         "pg_stat_get_archiver" => vec![vec![Datum::Int8(0), Datum::Null, Datum::Null, Datum::Int8(0), Datum::Null, Datum::Null, shared(sess, "archiver").0]],
         "pg_stat_get_wal" => {
@@ -251,9 +252,13 @@ fn activity(args: &[Datum], ctx: &ExecCtx, _now: i64) -> Vec<Row> {
         }
         let s = a.state();
         let mut r = vec![Datum::Null; 31];
-        r[0] = Datum::Oid(DATABASE_OID);
+        if a.in_database() {
+            r[0] = Datum::Oid(DATABASE_OID);
+        }
         r[1] = Datum::Int4(a.pid);
-        r[2] = Datum::Oid(a.role);
+        if a.role != 0 {
+            r[2] = Datum::Oid(a.role);
+        }
         r[3] = t(&s.application);
         r[15] = s.xid.map_or(Datum::Null, |x| Datum::Oid(x as u32));
         if !may_see(ctx, a.role) {
@@ -261,13 +266,15 @@ fn activity(args: &[Datum], ctx: &ExecCtx, _now: i64) -> Vec<Row> {
             out.push(r);
             continue;
         }
-        r[4] = t(s.state);
+        if !s.state.is_empty() {
+            r[4] = t(s.state);
+        }
         r[5] = t(&s.query);
         // what it waits for
         let lock = locks.iter().find(|l| l.pid == a.pid && !l.granted);
         let wait = match lock {
             Some(l) => Some(("Lock", if matches!(l.target, LockTarget::Advisory(..)) { "advisory" } else { "relation" })),
-            None if s.state != "active" => Some(("Client", "ClientRead")),
+            None if a.role != 0 && s.state != "active" => Some(("Client", "ClientRead")),
             None if store.as_ref().is_some_and(|x| !x.blocking_pids(a.pid).is_empty()) => Some(("Lock", "transactionid")),
             None => s.wait,
         };
@@ -275,12 +282,12 @@ fn activity(args: &[Datum], ctx: &ExecCtx, _now: i64) -> Vec<Row> {
         r[8] = time(s.xact_start);
         r[9] = time(s.query_start);
         r[10] = time(a.start);
-        r[11] = time(s.state_change);
+        r[11] = if s.state.is_empty() { Datum::Null } else { time(s.state_change) };
         if let Some(addr) = a.address {
             r[12] = t(addr.ip().to_canonical().to_string());
             r[14] = Datum::Int4(addr.port() as i32);
         }
-        r[17] = t("client backend");
+        r[17] = t(a.kind);
         r[18] = Datum::Bool(false);
         r[25] = Datum::Bool(false);
         r[27] = Datum::Bool(false);

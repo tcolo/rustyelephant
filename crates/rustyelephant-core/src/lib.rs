@@ -8,6 +8,7 @@ pub mod adt;
 pub mod acl;
 pub mod aclcat;
 pub mod analyze;
+pub mod autovacuum;
 pub mod roles;
 pub mod scram;
 pub mod guc_names;
