@@ -935,6 +935,11 @@ impl ParseState for Analyzer<'_> {
         Ok(())
     }
     fn end_aggregate(&mut self) {}
+    /// (the view was accepted: those in an aggregate's arguments are of a
+    /// query around it)
+    fn own_aggregate(&mut self, _e: &Expr) -> bool {
+        false
+    }
     fn begin_window(&mut self) -> PgResult<()> {
         Ok(())
     }

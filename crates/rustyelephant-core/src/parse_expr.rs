@@ -112,13 +112,13 @@ pub trait ParseState {
     fn window_ref(&mut self, _w: &ast::WindowSpec) -> PgResult<usize> {
         Err(unsupported("a window function"))
     }
-    /// the query level an aggregate over these expressions belongs to
-    fn aggregate_level(&mut self, _exprs: &[&Expr]) -> usize {
-        0
+    /// the query level an aggregate (or GROUPING()) belongs to
+    fn aggregate_level(&mut self, _call: &Expr) -> PgResult<usize> {
+        Ok(0)
     }
-    /// the lowest query level of a column in these expressions
-    fn lowest_level(&mut self, _exprs: &[&Expr]) -> Option<usize> {
-        None
+    /// is there an aggregate of this query level in it?
+    fn own_aggregate(&mut self, e: &Expr) -> bool {
+        crate::analyze::contains_agg(e)
     }
     /// analyze an aggregate of an outer query level there
     fn outer_aggregate(&mut self, _levels_up: usize, _e: &Expr) -> PgResult<Node> {
@@ -598,20 +598,13 @@ impl Transformer<'_> {
                     if args.len() > 31 {
                         return Err(crate::analyze::errpos(PgError::new("54023", "GROUPING must have fewer than 32 arguments"), loc.get()));
                     }
-                    let level = self.ps.aggregate_level(&args.iter().collect::<Vec<_>>());
+                    let level = self.ps.aggregate_level(e)?;
                     return if level > 0 { self.ps.outer_aggregate(level, e) } else { self.ps.grouping(args, loc.get()) };
                 }
                 let base = name.strip_prefix("pg_catalog.").unwrap_or(name);
                 if crate::analyze::is_aggregate(base) || *within && pgcat::procs_called(base).iter().any(|p| p.kind == 'a') {
-                    let mut parts: Vec<&Expr> = if *within { vec![] } else { args.iter().collect() };
-                    parts.extend(order_by.iter().map(|o| &o.expr));
-                    parts.extend(filter.as_deref());
-                    let level = self.ps.aggregate_level(&parts);
+                    let level = self.ps.aggregate_level(e)?;
                     if level > 0 {
-                        if *within && let Some(a) = args.iter().find(|a| self.ps.lowest_level(&[a]).is_some_and(|l| l < level)) {
-                            let m = "outer-level aggregate cannot contain a lower-level variable in its direct arguments";
-                            return Err(crate::analyze::errpos(PgError::new(code::GROUPING_ERROR, m), crate::analyze::first_column_location(a)));
-                        }
                         return self.ps.outer_aggregate(level, e);
                     }
                     return self.transform_aggregate(name, args, *star, *distinct, filter.as_deref(), order_by, *within).map_err(|e| if e.position.is_none() { crate::analyze::errpos(e, loc.get()) } else { e });
@@ -925,7 +918,7 @@ impl Transformer<'_> {
     /// an Aggref over the transformed arguments, ORDER BY items and FILTER
     #[allow(clippy::too_many_arguments)]
     fn transform_aggregate(&mut self, qualified: &str, args: &[Expr], star: bool, distinct: bool, filter: Option<&Expr>, order_by: &[ast::OrderItem], within: bool) -> PgResult<Node> {
-        use crate::analyze::{contains_agg, errpos, first_agg_location};
+        use crate::analyze::{errpos, first_agg_location};
         use pgcat::parse_func::{FuncDetail, func_get_detail, func_lookup_error};
         let name = qualified.strip_prefix("pg_catalog.").unwrap_or(qualified);
         self.ps.begin_aggregate()?;
@@ -940,7 +933,7 @@ impl Transformer<'_> {
                 if crate::analyze::contains_window(a) {
                     return Err(errpos(PgError::new(code::GROUPING_ERROR, "aggregate function calls cannot contain window function calls"), crate::analyze::first_window_location(a)));
                 }
-                if contains_agg(a) {
+                if self.ps.own_aggregate(a) {
                     return Err(errpos(PgError::new(code::GROUPING_ERROR, "aggregate function calls cannot be nested"), first_agg_location(a)));
                 }
                 // (that is found after what is wrong with the call)
@@ -974,14 +967,14 @@ impl Transformer<'_> {
                     return Err(errpos(PgError::new("42P20", "window functions are not allowed in FILTER"), crate::analyze::first_window_location(f)));
                 }
             for a in args {
-                if contains_agg(a) {
+                if self.ps.own_aggregate(a) {
                     return Err(nested(a));
                 }
                 nodes.push(self.transform_expr(if let Expr::Variadic(x) = a { x } else { a })?);
             }
             let mut order = Vec::new();
             for o in order_by {
-                if contains_agg(&o.expr) {
+                if self.ps.own_aggregate(&o.expr) {
                     return Err(nested(&o.expr));
                 }
                 order.push((self.transform_expr(&o.expr)?, o.desc, o.nulls_first.unwrap_or(o.desc)));
@@ -991,7 +984,7 @@ impl Transformer<'_> {
                     return Err(errpos(PgError::new(code::INVALID_COLUMN_REFERENCE, "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list"), o.expr.location()));
                 }
             let f = match filter {
-                Some(f) if contains_agg(f) => return Err(errpos(PgError::new(code::GROUPING_ERROR, "aggregate functions are not allowed in FILTER"), first_agg_location(f))),
+                Some(f) if self.ps.own_aggregate(f) => return Err(errpos(PgError::new(code::GROUPING_ERROR, "aggregate functions are not allowed in FILTER"), first_agg_location(f))),
                 Some(f) => {
                     self.ps.begin_filter();
                     let n = self.transform_expr(f);

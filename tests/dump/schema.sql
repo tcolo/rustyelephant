@@ -383,3 +383,4 @@ create aggregate dump_pdisc(float8 order by anyelement) (stype = internal, sfunc
 create table dump_wg (g int, x int, i interval, t text);
 insert into dump_wg select k % 3, k * 5 % 7, make_interval(hours => k), chr(97 + k % 4) from generate_series(1, 20) k;
 create view dump_wg_v as select g, percentile_cont(0.5) within group (order by x) as med, percentile_cont(array[0.1, 0.9]::float8[]) within group (order by i desc) as ends, mode() within group (order by t nulls first) as m, rank(3, 'b') within group (order by x, t desc) filter (where x > 1) as r, dump_pdisc(0.4) within group (order by t) as p from dump_wg group by g;
+create view dump_levels as select g, (select max((select w.t from dump_wg w where w.x = o.x order by 1 limit 1))) as m, (select sum(w.x + max(o.x)) from dump_wg w) as s from dump_wg o group by g;

@@ -212,6 +212,7 @@ pub fn node_key(p: &Plan) -> usize {
 
 /// An expression with its columns and subqueries taken out: what is left,
 /// and those parts in order.
+#[derive(Clone)]
 struct Shape {
     expr: BExpr,
     /// (levels up, column)
@@ -244,7 +245,7 @@ fn shape(e: &BExpr) -> Shape {
     Shape { expr, refs, subs }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Registry {
     /// by the text of the shape's expression
     exprs: HashMap<String, Vec<(Shape, Node)>>,
@@ -1255,7 +1256,9 @@ impl Explainer<'_> {
 
     /// Give the node the subqueries its expressions used
     fn take_subs(&mut self, ex: &mut Ex) {
-        ex.after.append(&mut self.subs);
+        // (ExecInitAgg(): those in the arguments of the aggregates come last)
+        let at = if ex.sname == "Aggregate" { 0 } else { ex.after.len() };
+        ex.after.splice(at..at, self.subs.drain(..));
     }
 
     /// A subquery that nothing was done to needs no Subquery Scan
