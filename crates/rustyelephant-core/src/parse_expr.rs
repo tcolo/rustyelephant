@@ -22,6 +22,8 @@
 //! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 //! Portions Copyright (c) 1994, Regents of the University of California
 
+mod sqljson;
+
 use crate::ast::{self, Expr, Literal};
 use crate::error::{PgError, PgResult, code};
 use crate::nodes::*;
@@ -622,6 +624,7 @@ impl Transformer<'_> {
             }
             Expr::Over { func, window, ignore_nulls } => self.transform_window_call(func, window.as_deref(), *ignore_nulls),
             Expr::Array(items, _) => self.transform_array(items, 0, 0, -1),
+            Expr::Json(j, loc) => self.transform_json(j, *loc),
             Expr::Collate { expr, collation, .. } => {
                 let arg = self.transform_expr(expr)?;
                 // transformCollateClause(): LookupCollation(), then the type check

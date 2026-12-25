@@ -30,7 +30,7 @@ use crate::adt::varlena::TextOp;
 use crate::plan::RandomOp;
 use crate::datetime_ops::DtOp;
 use crate::plan::ScalarFunc;
-use crate::syscat::CatFunc;
+use crate::syscat::{CatFunc, XactFunc as X};
 
 /// How the binder prepares the arguments of a built-in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -799,6 +799,13 @@ static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
     ("array_position", C::ArrayPosition, Declared),
     ("array_remove", C::ArrayRemove, Declared),
     ("pg_backend_pid", C::PgBackendPid, Declared),
+    // xid8funcs.c, xid.c
+    ("pg_current_xact_id", C::Xact(X::Current), Declared),
+    ("pg_current_xact_id_if_assigned", C::Xact(X::IfAssigned), Declared),
+    ("pg_current_snapshot", C::Xact(X::Snapshot), Declared),
+    ("pg_xact_status", C::Xact(X::Status), Declared),
+    ("xid_age", C::Xact(X::Age), Declared),
+    ("mxid_age", C::Xact(X::MultiAge), Declared),
     ("pg_trigger_depth", C::TriggerDepth, Declared),
     ("row_security_active", C::RowSecurityActive, Declared),
     ("row_security_active_name", C::RowSecurityActive, Declared),
@@ -876,6 +883,9 @@ pub fn lookup(prosrc: &str) -> Option<Builtin> {
     // geo_ops.c
     if let Some(op) = crate::adt::geo::find(prosrc) {
         return Some(Builtin { func: Impl::Scalar(F::Geo(op)), args: ArgMode::Declared });
+    }
+    if let Some(op) = crate::adt::basic::find(prosrc) {
+        return Some(Builtin { func: Impl::Scalar(F::Basic(op)), args: ArgMode::Declared });
     }
     // acl.c: has_*_privilege_* and pg_has_role_*
     if let Some(a) = crate::aclcat::asks(prosrc) {

@@ -90,6 +90,7 @@ fn analyze_parts<'c>(b: &mut Binder, rel: TargetRel<'c>, m: &MergeStmt) -> PgRes
     let source_name = match &m.source {
         FromItem::Table { name, alias, .. } => Some(alias.as_deref().unwrap_or(crate::names::bare(name))),
         FromItem::Function { name, alias, .. } => Some(alias.as_deref().unwrap_or(crate::names::of_call(name).1)),
+        FromItem::JsonTable(t) => Some(t.refname()),
         FromItem::Subquery { alias, .. } => Some(alias.as_str()),
         FromItem::Join { .. } => None,
     };

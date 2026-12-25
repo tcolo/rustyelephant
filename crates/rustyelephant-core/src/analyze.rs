@@ -1491,6 +1491,7 @@ impl<'a> Binder<'a> {
                     }
                 }
                 FromItem::Function { name, alias, .. } => out.push((alias.clone().unwrap_or_else(|| names::of_call(name).1.to_string()), Some("a function"))),
+                FromItem::JsonTable(t) => out.push((t.refname().to_string(), Some("a table function"))),
                 FromItem::Join { left, right, alias, using_alias, .. } => {
                     walk(b, left, out);
                     walk(b, right, out);
@@ -2340,6 +2341,25 @@ impl<'a> Binder<'a> {
                     _ => func.name(),
                 };
                 Ok((Plan::FunctionScan { func, args: bargs, ordinality: *ordinality, rel: ent.rel(&shown) }, vec![ent], width))
+            }
+            FromItem::JsonTable(t) => {
+                let saved_mode = self.scope().mode;
+                self.scope().mode = Mode::NoAgg("functions in FROM");
+                let active = std::mem::replace(&mut self.scope().lateral, true);
+                let bound = crate::parse_expr::Transformer { ps: self }.transform_json_table(t).and_then(|n| {
+                    let cols: Vec<ScopeCol> = n.cols.iter().map(|(name, ty, _)| ScopeCol { name: name.clone(), ty: ty.clone(), hidden: false, attnum: None }).collect();
+                    Ok((cols, self.exec_node(Node::Json(Box::new(crate::sqljson::JsonNode::Table(n))))?.0))
+                });
+                self.scope().mode = saved_mode;
+                self.scope().lateral = active;
+                let (cols, call) = bound?;
+                let width = cols.len();
+                let mut ent = RangeEntry { alias: t.refname().to_string(), table_oid: None, cols, offset: 0, scalar: false, nullable: false, marks: vec![], row_type: 0, perm: None, oid_col: None, bad_join: false, back: vec![], traced: None };
+                if t.col_aliases.len() > width {
+                    return pg_err!(code::INVALID_COLUMN_REFERENCE, "JSON_TABLE function has {width} columns available but {} columns specified", t.col_aliases.len());
+                }
+                apply_col_aliases(&mut ent, &t.col_aliases)?;
+                Ok((Plan::FunctionScan { func: crate::syscat::Srf::UnnestRows(width), args: vec![call], ordinality: false, rel: ent.rel(crate::sqljson::JsonTable::NAME) }, vec![ent], width))
             }
             FromItem::Subquery { query, alias, col_aliases, lateral } => {
                 self.pushed_lock = self.lock_of(alias);
@@ -3945,6 +3965,7 @@ fn may_be_lateral(f: &FromItem) -> bool {
         FromItem::Table { .. } => false,
         FromItem::Subquery { lateral, .. } => *lateral,
         FromItem::Function { args, .. } => !args.is_empty(),
+        FromItem::JsonTable(_) => true,
         FromItem::Join { left, right, .. } => may_be_lateral(left) || may_be_lateral(right),
     }
 }
@@ -4653,6 +4674,8 @@ pub fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             }
         }
         Expr::Func { args, .. } | Expr::Array(args, _) => args.iter().for_each(|x| walk_expr(x, f)),
+        // (the subquery is not walked)
+        Expr::Json(j, _) => j.for_each_child(&mut |x| walk_expr(x, f)),
         Expr::Assembled { parts, .. } => {
             for (p, v) in parts {
                 p.iter().for_each(|e| walk_expr(e, f));
@@ -4791,7 +4814,7 @@ fn refs_current_row(e: &BExpr) -> bool {
         BExpr::Case { whens, else_expr } => {
             whens.iter().any(|(a, b)| refs_current_row(a) || refs_current_row(b)) || else_expr.as_ref().is_some_and(|x| refs_current_row(x))
         }
-        BExpr::Func { args, .. } | BExpr::UserFn { args, .. } | BExpr::Cat { args, .. } | BExpr::ArrayCons { items: args, .. } | BExpr::SrfCall { args, .. } | BExpr::JsonConv { args, .. } | BExpr::Row(args, _) => args.iter().any(refs_current_row),
+        BExpr::Func { args, .. } | BExpr::UserFn { args, .. } | BExpr::Cat { args, .. } | BExpr::ArrayCons { items: args, .. } | BExpr::SrfCall { args, .. } | BExpr::JsonConv { args, .. } | BExpr::SqlJson { args, .. } | BExpr::Row(args, _) => args.iter().any(refs_current_row),
         BExpr::RowCompare { eqs, ops, .. } => eqs.iter().chain(ops).any(refs_current_row),
         BExpr::ElementStore { expr, index, value, .. } => refs_current_row(expr) || refs_current_row(index) || refs_current_row(value),
         BExpr::Subscript { expr: left, index: right }
@@ -4817,6 +4840,7 @@ fn figure_colname_internal(e: &Expr) -> (Option<String>, u8) {
         Expr::Row { .. } => (Some("row".into()), 2),
         Expr::Func { name, .. } => (Some(names::of_call(name).1.trim_start_matches('\0').to_string()), 2),
         Expr::Over { func, .. } => figure_colname_internal(func),
+        Expr::Json(j, _) => j.colname().map_or((None, 0), |n| (Some(n.into()), 2)),
         Expr::Cast { expr, type_name, .. } => {
             let (n, strength) = figure_colname_internal(expr);
             if strength <= 1
@@ -4878,6 +4902,7 @@ fn shape_of(subs: Vec<crate::ast::Sub<BExpr>>) -> (crate::adt::arrays::Shape, Ve
 pub(crate) fn has_order(ty: &DataType) -> bool {
     match crate::pgtype::base_type(ty) {
         DataType::Json | DataType::Geo(_) => false,
+        DataType::Basic(b) => b.has_order(),
         DataType::Array(e) => has_order(&e),
         _ => true,
     }
@@ -4938,6 +4963,12 @@ fn op_impl(r: &ResolvedOp) -> Option<OpImpl> {
         crate::fmgr::lookup(if r.src.starts_with("see ") { r.proname } else { r.src })
     {
         return Some(OpImpl::Builtin(f));
+    }
+    // the comparisons of the small types are those of their order
+    if let Some(op) = crate::adt::basic::find(if r.src.starts_with("see ") { r.proname } else { r.src }) {
+        if CmpOp::from_sql(r.op.name).is_none() || r.declared.len() != 2 || r.declared[0] != r.declared[1] {
+            return Some(OpImpl::Builtin(ScalarFunc::Basic(op)));
+        }
     }
     use pgcat::parse_coerce::type_category as cat;
     let src = r.src;
@@ -5172,7 +5203,7 @@ fn expr_refs(e: &BExpr, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> boo
         BExpr::Neg { expr, .. } | BExpr::Not(expr) | BExpr::IsNull { expr, .. } | BExpr::IsBool { expr, .. } | BExpr::Secure { expr, .. } | BExpr::Domain { expr, .. } | BExpr::Field { expr, .. } | BExpr::RowIsNull { expr, .. } | BExpr::Cast { expr, .. } => r(expr),
         BExpr::InList { expr, list, .. } => r(expr) || list.iter().any(r),
         BExpr::Case { whens, else_expr } => whens.iter().any(|(a, b)| r(a) || r(b)) || else_expr.as_ref().is_some_and(|x| r(x)),
-        BExpr::Func { args, .. } | BExpr::UserFn { args, .. } | BExpr::Cat { args, .. } | BExpr::ArrayCons { items: args, .. } | BExpr::SrfCall { args, .. } | BExpr::JsonConv { args, .. } | BExpr::Row(args, _) => args.iter().any(r),
+        BExpr::Func { args, .. } | BExpr::UserFn { args, .. } | BExpr::Cat { args, .. } | BExpr::ArrayCons { items: args, .. } | BExpr::SrfCall { args, .. } | BExpr::JsonConv { args, .. } | BExpr::SqlJson { args, .. } | BExpr::Row(args, _) => args.iter().any(r),
         BExpr::RowCompare { eqs, ops, .. } => eqs.iter().chain(ops).any(r),
         BExpr::ElementStore { expr, index, value, .. } => r(expr) || r(index) || r(value),
         BExpr::Subscript { expr: left, index: right }
@@ -5201,6 +5232,7 @@ pub fn contains_mutable(n: &Node) -> bool {
     n.clone().map(&mut |x| {
         found |= matches!(x, Node::FuncExpr { .. } | Node::OpExpr { .. } | Node::DistinctExpr { .. } | Node::CoerceViaIO { .. }) && !is_immutable(x);
         found |= matches!(x, Node::SqlValueFunction { .. });
+        found |= matches!(x, Node::Json(j) if j.is_mutable());
         None
     });
     found
@@ -5209,13 +5241,14 @@ pub fn contains_mutable(n: &Node) -> bool {
 fn is_immutable(n: &Node) -> bool {
     let proc = |oid: u32| pgcat::proc_row(oid).is_some_and(|p| p.volatile == 'i' && !p.retset && p.kind == 'f');
     // the I/O functions of the other types depend on settings
-    let plain = |t: u32| matches!(t, 16 | 18 | 19 | 20 | 21 | 23 | 25 | 700 | 701 | 1042 | 1043 | 1700);
+    let plain = |t: u32| matches!(t, 16 | 18 | 19 | 20 | 21 | 23 | 25 | 114 | 700 | 701 | 1042 | 1043 | 1700 | 3802 | 4072);
     match n {
         // textanycat() and anytextcat(), whose bodies cast the other side
         Node::OpExpr { opno, args, .. } if oper_row(*opno).is_some_and(|o| matches!(o.code, 2003 | 2004)) => args.iter().all(|a| matches!(a, Node::Const { .. }) || plain(crate::nodes::expr_type(a))),
         Node::FuncExpr { funcid, .. } => proc(*funcid),
         Node::OpExpr { opno, .. } | Node::DistinctExpr { opno, .. } => oper_row(*opno).is_some_and(|o| proc(o.code)),
         Node::RelabelType { .. } => true,
+        Node::Json(j) => matches!(&**j, crate::sqljson::JsonNode::Value { formatted, .. } if matches!(formatted, Node::Const { .. }) || is_immutable(formatted)),
         Node::RowExpr { ty, .. } => *ty != pgcat::RECORDOID,
         Node::CoerceViaIO { arg, ty, .. } => plain(*ty) && plain(crate::nodes::expr_type(arg)),
         _ => false,
@@ -5543,6 +5576,8 @@ impl Binder<'_> {
         self.explain_depth = self.explain_depth.saturating_sub(kept.is_some() as usize);
         let (mut e, ty) = r?;
         let mut folded = false;
+        // (a constant for SQL/JSON, by its own node)
+        folded |= fold && matches!((&e, &kept), (BExpr::Const(_), Some((Node::Json(_), _))));
         if fold && let Some(d) = self.fold(&e) {
             e = BExpr::Const(d);
             folded = true;
@@ -5701,6 +5736,7 @@ impl Binder<'_> {
                 Ok(r)
             }
             Node::DomainValue(ty) => Ok((BExpr::Column(0), ty)),
+            Node::Json(j) => self.exec_json(*j, ty),
             Node::FieldSelect { arg, field, ty, .. } => {
                 let (e, _) = self.exec_node(*arg)?;
                 Ok((
@@ -6448,6 +6484,8 @@ impl Binder<'_> {
         if from == to {
             return Ok((b, to));
         }
+        // (parse analysis allowed the cast)
+        let explicit = explicit || pgcat::cast_row(from.oid(), to.oid()).is_some_and(|c| c.context == 'e');
         let e = self.coerce(b, &from, &to, explicit)?;
         Ok((e, to))
     }
@@ -6666,6 +6704,123 @@ impl Binder<'_> {
         if *ty == base { Ok(new) } else { self.coerce(new, &base, ty, false) }
     }
 
+    /// ExecInitExpr() of the forms of SQL/JSON
+    fn exec_json(&mut self, n: crate::sqljson::JsonNode, ty: DataType) -> PgResult<Typed> {
+        use crate::adt::json::Conv;
+        use crate::sqljson::*;
+        let op = |op: JsonOp, args: Vec<BExpr>, ty: DataType| (BExpr::SqlJson { op: std::sync::Arc::new(op), args, ty: ty.clone() }, ty);
+        let all = |b: &mut Self, v: Vec<Node>| v.into_iter().map(|n| b.exec_node(n)).collect::<PgResult<Vec<Typed>>>();
+        match n {
+            JsonNode::Value { formatted, .. } => self.exec_node(formatted),
+            JsonNode::Is { arg, item, unique, base } => {
+                let (e, _) = self.exec_node(arg)?;
+                Ok(op(JsonOp::Is { item, unique, base }, vec![e], DataType::Bool))
+            }
+            JsonNode::Ctor { kind, args, func, coercion, returning, unique, absent, .. } => {
+                let jsonb = returning.format.ty == FormatType::Jsonb;
+                let json = if jsonb { DataType::Jsonb } else { DataType::Json };
+                let conv = if jsonb { Conv::Jsonb } else { Conv::Json };
+                let made = match func {
+                    Some(f) => self.exec_node(f)?,
+                    None => {
+                        let mut bound = Vec::new();
+                        for (b, t) in all(self, args)? {
+                            bound.push(if t == DataType::Unknown { (self.coerce(b, &t, &DataType::Text, false)?, DataType::Text) } else { (b, t) });
+                        }
+                        let mut one = bound.clone().into_iter();
+                        match kind {
+                            CtorKind::Object | CtorKind::Array => {
+                                let object = kind == CtorKind::Object;
+                                let args = one.enumerate().map(|(i, (b, ty))| BExpr::JsonConv { conv: if object && i % 2 == 0 { Conv::Key } else { conv }, args: vec![b], ty }).collect();
+                                op(if object { JsonOp::Object { jsonb, absent, unique } } else { JsonOp::Array { jsonb, absent } }, args, json)
+                            }
+                            CtorKind::Scalar => {
+                                let (b, ty) = one.next().expect("an argument");
+                                (BExpr::JsonConv { conv, args: vec![b], ty }, json)
+                            }
+                            // (EXPLAIN shows it)
+                            CtorKind::Parse | CtorKind::Serialize if !unique && self.explain.is_some() => {
+                                let (b, t) = one.next().expect("an argument");
+                                op(JsonOp::Same, vec![b], t)
+                            }
+                            CtorKind::Parse if unique => op(JsonOp::Parse { jsonb }, vec![one.next().expect("an argument").0], json),
+                            _ => one.next().expect("an argument"),
+                        }
+                    }
+                };
+                let Some(c) = coercion else { return Ok(made) };
+                self.case_test.push(Some(made.0));
+                let explain = self.explain.take();
+                let r = self.exec_node(c);
+                self.explain = explain;
+                self.case_test.pop();
+                r
+            }
+            JsonNode::Func(f) => {
+                // (only an error or an empty result evaluates these)
+                let domain = crate::pgtype::base_oid(f.returning.ty) != f.returning.ty;
+                let mut args = vec![
+                    match f.item {
+                        Some(n) => self.exec_node(n)?.0,
+                        None => BExpr::Const(Datum::Null),
+                    },
+                    self.exec_node(f.path)?.0,
+                ];
+                let mut vars = Vec::new();
+                for (name, n) in f.passing {
+                    let (b, t) = self.exec_node(n)?;
+                    args.push(b);
+                    vars.push((name, t));
+                }
+                let mut act = |b: &mut Self, n: BehaviorNode| -> PgResult<Act> {
+                    let value = match n.expr {
+                        Some(Node::Const { value: Datum::Null, .. }) if !domain => false,
+                        Some(e) => {
+                            let steady = !contains_mutable(&e);
+                            let (mut x, _) = b.exec_node(e)?;
+                            // eval_const_expressions(), whose errors nothing catches
+                            if steady && !matches!(x, BExpr::Const(_)) && !matches!(x, BExpr::Domain { .. }) {
+                                let ctx = crate::exec::ExecCtx::new(b.catalog, &crate::exec::NoRows, &[], b.session);
+                                x = BExpr::Const(crate::exec::eval(&x, &vec![], &ctx, None)?);
+                            }
+                            args.push(x);
+                            true
+                        }
+                        None => false,
+                    };
+                    Ok(Act { ty: n.ty, value, coerce: n.coerce })
+                };
+                let on_empty = match f.on_empty {
+                    Some(n) => Some(act(self, n)?),
+                    None => None,
+                };
+                let on_error = act(self, f.on_error)?;
+                let spec = FuncSpec { op: f.op, vars, ty: ty.clone(), wrapper: f.wrapper, omit_quotes: f.omit_quotes, use_json: f.use_json, use_io: f.use_io, on_empty, on_error, column: f.column };
+                Ok(op(JsonOp::Func(spec), args, ty))
+            }
+            JsonNode::Table(t) => {
+                let mut args = vec![self.exec_node(t.item)?.0];
+                let mut vars = Vec::new();
+                for (name, n) in t.passing {
+                    let (b, t) = self.exec_node(n)?;
+                    args.push(b);
+                    vars.push((name, t));
+                }
+                let mut cols = Vec::new();
+                for (_, _, n) in t.cols {
+                    cols.push(match n {
+                        Some(n) => {
+                            args.push(self.exec_node(n)?.0);
+                            Some(args.len() - 1)
+                        }
+                        None => None,
+                    });
+                }
+                Ok(op(JsonOp::Table(TableSpec { vars, error: t.on_error == BehaviorType::Error, cols, plan: t.plan }), args, DataType::Record))
+            }
+        }
+    }
+
     /// The json functions whose "any" or polymorphic arguments become json:
     /// to_json(), row_to_json(), array_to_json(), json_build_*()
     fn json_call(&mut self, src: &str, variadic: bool, bound: &mut Vec<Typed>) -> PgResult<Option<BExpr>> {
@@ -6721,9 +6876,10 @@ impl Binder<'_> {
         // a cast or length-coercion function: the cast
         let is_cast = pgcat::data::CASTS.iter().any(|c| c.func == funcid && c.target == ret);
         if is_cast && !args.is_empty() {
-            let explicit = format == CoercionForm::ExplicitCast
-                || format == CoercionForm::ExplicitCall
-                || matches!(args.get(2), Some(Node::Const { value: Datum::Bool(true), .. }));
+            let explicit = match args.get(2) {
+                Some(Node::Const { value: Datum::Bool(b), .. }) => *b,
+                _ => matches!(format, CoercionForm::ExplicitCast | CoercionForm::ExplicitCall),
+            };
             let mut it = args.into_iter();
             let (b, from) = self.exec_node(it.next().unwrap())?;
             return self.exec_cast(b, from, ty, explicit);
@@ -6876,6 +7032,7 @@ impl Binder<'_> {
 fn type_is_hashable(t: &DataType) -> bool {
     match t {
         DataType::Bit(_) | DataType::Varbit(_) | DataType::Json | DataType::JsonPath | DataType::TsVector | DataType::TsQuery | DataType::Range(_) | DataType::Multirange(_) | DataType::Geo(_) => false,
+        DataType::Basic(b) => b.has_hash(),
         DataType::Array(e) => type_is_hashable(e),
         _ => true,
     }

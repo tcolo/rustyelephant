@@ -659,6 +659,12 @@ impl<'a> Coster<'a> {
                 call = q.startup + q.per_tuple;
                 clamp_row_est(ex.call.iter().map(|n| set_rows(n, Some(&self.est))).fold(0.0, f64::max))
             }
+            // set_tablefunc_size_estimates()
+            "Table Function Scan" => {
+                let q = self.exprs(&ex.call);
+                call = q.startup + q.per_tuple;
+                100.0
+            }
             "WorkTable Scan" => {
                 per_row += conf.cpu_tuple;
                 clamp_row_est(10.0 * self.work.last().map_or_else(crate::optimizer::work_rows, |c| c.rows))

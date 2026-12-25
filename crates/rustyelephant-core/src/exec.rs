@@ -2517,6 +2517,18 @@ pub fn eval(e: &BExpr, row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgRes
             }
             crate::adt::json::convert(*conv, &vals, ty)
         }
+        BExpr::SqlJson { op, args, .. } => {
+            let arg = |i: usize| eval(&args[i], row, ctx, outer);
+            // a column of JSON_TABLE(), of the row's item
+            let column = |i: usize, item: &Datum| match &args[i] {
+                BExpr::SqlJson { op, args, .. } if matches!(**op, crate::sqljson::JsonOp::Func(_)) => {
+                    let crate::sqljson::JsonOp::Func(f) = &**op else { unreachable!() };
+                    crate::sqljson::func(f, Some(item), &|i| eval(&args[i], row, ctx, outer), ctx)
+                }
+                e => eval(e, row, ctx, outer),
+            };
+            crate::sqljson::eval(op, &arg, &column, ctx, args.len())
+        }
         BExpr::RowCompare { eqs, ops, or_equal } => {
             for (eq, op) in eqs.iter().zip(ops) {
                 match eval(eq, row, ctx, outer)? {

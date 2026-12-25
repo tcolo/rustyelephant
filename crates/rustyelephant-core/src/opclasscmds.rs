@@ -884,7 +884,7 @@ pub fn shown(name: &str) -> Option<String> {
     let Some(oid) = referenced(name) else {
         // (a name that the default class of a type has is not shown)
         let default = builtin().classes.iter().any(|c| c.default && names::bare(&c.key) == names::bare(name));
-        return (!default).then(|| pgcat::quote_identifier(names::bare(name)));
+        return (!default || names::bare(name) == "bpchar_ops").then(|| pgcat::quote_identifier(names::bare(name)));
     };
     let Some(c) = class(oid) else { return Some(oid.to_string()) };
     if c.default {
@@ -946,8 +946,8 @@ pub fn builtin_operators(methods: &[u32]) -> Vec<(u32, u32, bool)> {
 /// The classes whose indexes there are, but for btree
 pub fn usable(c: &Class) -> PgResult<()> {
     let known = match c.method {
-        GIST => matches!(names::bare(&c.key), "range_ops" | "multirange_ops" | "point_ops" | "box_ops" | "poly_ops" | "circle_ops" | "tsvector_ops" | "tsquery_ops") && c.oid < FIRST_NORMAL_OID,
-        SPGIST => matches!(names::bare(&c.key), "range_ops" | "quad_point_ops" | "kd_point_ops" | "box_ops" | "poly_ops") && c.oid < FIRST_NORMAL_OID,
+        GIST => matches!(names::bare(&c.key), "range_ops" | "multirange_ops" | "point_ops" | "box_ops" | "poly_ops" | "circle_ops" | "tsvector_ops" | "tsquery_ops" | "inet_ops") && c.oid < FIRST_NORMAL_OID,
+        SPGIST => matches!(names::bare(&c.key), "range_ops" | "quad_point_ops" | "kd_point_ops" | "box_ops" | "poly_ops" | "inet_ops") && c.oid < FIRST_NORMAL_OID,
         GIN => matches!(names::bare(&c.key), "array_ops" | "jsonb_ops" | "jsonb_path_ops" | "tsvector_ops") && c.oid < FIRST_NORMAL_OID,
         HASH => {
             let d = default_class(HASH, c.input)?;

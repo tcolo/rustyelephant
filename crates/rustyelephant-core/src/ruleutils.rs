@@ -8,6 +8,8 @@
 //! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 //! Portions Copyright (c) 1994, Regents of the University of California
 
+mod sqljson;
+
 use crate::nodes::*;
 use crate::viewdef::{DFrom, DQuery, DSetOp, DWindow};
 use crate::pgcat::{self, quote_identifier};
@@ -43,8 +45,23 @@ pub fn deparse_expression_cols(n: &Node, pretty_flags: u32, showimplicit: bool, 
 /// column name), and those of level 1 are always qualified
 pub fn deparse_for_explain(n: &Node, vars: &[(String, String)], qualify: bool) -> String {
     let mut c = Ctx { levels: vec![vars.to_vec()], varprefix: qualify, explain: true, ..Default::default() };
-    c.rule_expr(n, false);
+    c.rule_expr(&inlined(n), false);
     c.buf
+}
+
+/// inline_function(): the planner puts the bodies of the SQL functions
+/// anytextcat() and textanycat() in their places
+fn inlined(n: &Node) -> Node {
+    n.clone().map(&mut |x| {
+        let Node::OpExpr { opno: opno @ (2779 | 2780), args, .. } = x else { return None };
+        let any = (*opno == 2779) as usize;
+        let mut args: Vec<Node> = args.iter().map(inlined).collect();
+        if !matches!(args[any], Node::Const { .. }) {
+            let arg = std::mem::replace(&mut args[any], Node::Raw(String::new(), crate::DataType::Text));
+            args[any] = Node::CoerceViaIO { arg: Box::new(arg), ty: pgcat::TEXTOID, format: CoercionForm::ExplicitCast };
+        }
+        Some(Node::OpExpr { opno: 654, ret: pgcat::TEXTOID, args })
+    })
 }
 
 /// A condition on the columns of several relations, always qualified
@@ -113,6 +130,8 @@ struct Ctx {
     targets: std::rc::Rc<Vec<(Node, String)>>,
     subs: std::rc::Rc<Vec<DQuery>>,
     explain: bool,
+    /// the next aggregate is printed as this function, with its options
+    agg_as: Option<(&'static str, String)>,
 }
 
 const PRETTYINDENT_JOIN: i32 = 4;
@@ -140,6 +159,7 @@ pub fn looks_like_function(n: &Node) -> bool {
     match n {
         Node::FuncExpr { format, .. } => matches!(format, CoercionForm::ExplicitCall | CoercionForm::SqlSyntax),
         Node::CoalesceExpr { .. } | Node::MinMaxExpr { .. } | Node::NullIfExpr { .. } | Node::SqlValueFunction { .. } => true,
+        Node::Json(j) => matches!(**j, crate::sqljson::JsonNode::Func(_)),
         _ => false,
     }
 }
@@ -164,6 +184,14 @@ fn parent_is_cast_or_sql_syntax(parent: &Node) -> Option<bool> {
 /// isSimpleNode()
 fn is_simple_node(node: &Node, parent: &Node, flags: u32) -> bool {
     match node {
+        Node::Json(j) => match &**j {
+            crate::sqljson::JsonNode::Value { raw, .. } => is_simple_node(raw, node, flags),
+            crate::sqljson::JsonNode::Is { .. } => match parent_is_cast_or_sql_syntax(parent) {
+                Some(b) => !b,
+                None => matches!(parent, Node::BoolExpr { .. } | Node::ArrayExpr { .. } | Node::CoalesceExpr { .. } | Node::MinMaxExpr { .. } | Node::NullIfExpr { .. } | Node::CaseExpr { .. }),
+            },
+            _ => true,
+        },
         Node::Const { .. } | Node::Var { .. } | Node::Param { .. } | Node::DomainValue(_) | Node::SubscriptingRef { .. } | Node::RowExpr { explicit: false, .. } => true,
         // (. has the highest precedence)
         Node::FieldSelect { .. } => !matches!(parent, Node::FieldSelect { .. }),
@@ -418,7 +446,10 @@ impl Ctx {
             Node::Bound { .. } | Node::SubLink { .. } | Node::SubValue { .. } => self.buf.push_str("?"),
             // get_windowfunc_expr()
             Node::WindowFunc { winfnoid, winagg, name, args, filter, .. } => {
-                if *winfnoid >= pgcat::FIRST_NORMAL_OID {
+                let special = self.agg_as.take();
+                if let Some((f, _)) = &special {
+                    self.buf.push_str(f);
+                } else if *winfnoid >= pgcat::FIRST_NORMAL_OID {
                     let types: Vec<u32> = args.iter().map(expr_type).collect();
                     self.buf.push_str(&generate_function_name(*winfnoid, &types, false).0);
                 } else {
@@ -430,9 +461,12 @@ impl Ctx {
                 }
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
-                        self.buf.push_str(", ");
+                        self.buf.push_str(if special.is_some() { " : " } else { ", " });
                     }
                     self.rule_expr(a, true);
+                }
+                if let Some((_, o)) = &special {
+                    self.buf.push_str(o);
                 }
                 self.buf.push(')');
                 if let Some(f) = filter {
@@ -456,7 +490,10 @@ impl Ctx {
                 self.buf.push(')');
             }
             Node::Aggref { aggfnoid, name, direct, args, distinct, order, filter, .. } => {
-                if *aggfnoid >= pgcat::FIRST_NORMAL_OID {
+                let special = self.agg_as.take();
+                if let Some((f, _)) = &special {
+                    self.buf.push_str(f);
+                } else if *aggfnoid >= pgcat::FIRST_NORMAL_OID {
                     let types: Vec<u32> = direct.iter().flatten().chain(args).map(expr_type).collect();
                     self.buf.push_str(&generate_function_name(*aggfnoid, &types, false).0);
                 } else {
@@ -481,7 +518,7 @@ impl Ctx {
                     }
                     for (i, a) in args.iter().enumerate() {
                         if i > 0 {
-                            self.buf.push_str(", ");
+                            self.buf.push_str(if special.is_some() { " : " } else { ", " });
                         }
                         self.rule_expr(a, true);
                     }
@@ -489,6 +526,9 @@ impl Ctx {
                         self.buf.push_str(" ORDER BY ");
                         self.orderby(order, &[], false);
                     }
+                }
+                if let Some((_, o)) = &special {
+                    self.buf.push_str(o);
                 }
                 self.buf.push(')');
                 if let Some(f) = filter {
@@ -672,6 +712,7 @@ impl Ctx {
                 }
                 self.context_keyword("END", -PRETTYINDENT_VAR, 0, 0);
             }
+            Node::Json(j) => self.json_expr(node, j, showimplicit),
             Node::CaseTestExpr { .. } => self.buf.push_str("CASE_TEST_EXPR"),
             Node::ArrayExpr { array_ty, elements, .. } => {
                 self.buf.push_str("ARRAY[");

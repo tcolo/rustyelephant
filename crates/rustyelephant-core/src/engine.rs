@@ -2269,7 +2269,7 @@ fn after(range: &KeyRange, key: Vec<Datum>, back: bool) -> KeyRange {
 /// are equal, and so are 0 and -0: an index may have the one while its
 /// table has the other)
 fn same_if_equal(t: &DataType) -> bool {
-    t.is_integer() || matches!(t, DataType::Bool | DataType::Text | DataType::Varchar(_) | DataType::Name | DataType::Oid | DataType::Date | DataType::Timestamp(_) | DataType::TimestampTz(_) | DataType::Bytea | DataType::Enum(_))
+    t.is_integer() || matches!(t, DataType::Bool | DataType::Text | DataType::Varchar(_) | DataType::Name | DataType::Oid | DataType::Date | DataType::Timestamp(_) | DataType::TimestampTz(_) | DataType::Bytea | DataType::Enum(_)) || matches!(t, DataType::Basic(b) if !matches!(b, crate::adt::basic::BasicType::Inet | crate::adt::basic::BasicType::Cidr))
 }
 
 /// Rows (with primary keys) found through an index: the primary key tree

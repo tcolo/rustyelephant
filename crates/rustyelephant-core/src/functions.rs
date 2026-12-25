@@ -1938,7 +1938,7 @@ pub fn inline_body(f: &Function, args: &[(BExpr, DataType)]) -> Option<Expr> {
     let cheap = |e: &BExpr| {
         let mut ok = true;
         e.transform(&mut |x| {
-            ok &= !matches!(x, BExpr::UserFn { .. } | BExpr::SubLink { .. } | BExpr::Func { .. } | BExpr::Cat { .. } | BExpr::JsonConv { .. });
+            ok &= !matches!(x, BExpr::UserFn { .. } | BExpr::SubLink { .. } | BExpr::Func { .. } | BExpr::Cat { .. } | BExpr::JsonConv { .. } | BExpr::SqlJson { .. });
             None
         });
         ok

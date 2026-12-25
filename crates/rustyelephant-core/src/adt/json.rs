@@ -1320,12 +1320,74 @@ fn build_object(a: &[Datum], jsonb: bool) -> PgResult<Datum> {
     Ok(Datum::Text(s))
 }
 
-fn build_array(a: &[Datum], jsonb: bool) -> Datum {
+pub fn build_array(a: &[Datum], jsonb: bool) -> Datum {
     if jsonb {
         return datum(Jb::Arr(a.iter().map(|d| if d.is_null() { Jb::Null } else { jb(d).clone() }).collect()));
     }
     let v: Vec<&str> = a.iter().map(|d| if d.is_null() { "null" } else { txt(d) }).collect();
     Datum::Text(format!("[{}]", v.join(", ")))
+}
+
+/// json_build_object_worker(), jsonb_build_object_worker(), for JSON_OBJECT()
+pub fn build_object_worker(a: &[Datum], jsonb: bool, absent: bool, unique: bool) -> PgResult<Datum> {
+    if !unique && !absent {
+        return build_object(a, jsonb);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut kept = Vec::with_capacity(a.len());
+    for (i, kv) in a.chunks(2).enumerate() {
+        let skip = absent && kv[1].is_null();
+        if kv[0].is_null() && (jsonb || !skip || unique) {
+            return Err(if jsonb { invalid(format!("argument {}: key must not be null", 2 * i + 1)) } else { null_key() });
+        }
+        if unique && !seen.insert(txt(&kv[0])) {
+            let m = "duplicate JSON object key value";
+            let mut shown = String::new();
+            escape_json(&mut shown, txt(&kv[0]));
+            return Err(PgError::new("22030", if jsonb { m.to_string() } else { format!("{m}: {shown}") }));
+        }
+        if !skip {
+            kept.extend_from_slice(kv);
+        }
+    }
+    build_object(&kept, jsonb)
+}
+
+/// Are the keys of all objects in it different? (json_unique_...())
+pub fn unique_keys(n: &JNode) -> bool {
+    match &n.v {
+        JVal::Arr(v) => v.iter().all(unique_keys),
+        JVal::Obj(v) => {
+            let mut seen = std::collections::HashSet::new();
+            v.iter().all(|(k, x)| seen.insert(k.as_str()) && unique_keys(x))
+        }
+        _ => true,
+    }
+}
+
+/// json_populate_type() of a jsonb value. `omit_quotes`: a string comes
+/// without its quotes
+pub fn populate_type(d: &Datum, ty: &DataType, omit_quotes: bool, ctx: &ExecCtx) -> PgResult<Datum> {
+    if let DataType::Domain(_) = ty {
+        let v = populate_type(d, &crate::pgtype::base_type(ty), omit_quotes, ctx)?;
+        return in_domain(v, ty, ctx);
+    }
+    let Datum::Jsonb(j) = d else { return Ok(Datum::Null) };
+    if omit_quotes {
+        // JsonbUnquote()
+        let s = match &**j {
+            Jb::Str(s) => s.clone(),
+            j => j.to_text(),
+        };
+        return crate::types::datum_from_text(&s, ty);
+    }
+    match (&**j, ty) {
+        (_, DataType::Jsonb) => Ok(d.clone()),
+        (j @ (Jb::Arr(_) | Jb::Obj(_)), DataType::Array(_) | DataType::Composite(_)) => populate_field(JsVal::Jsonb(j), ty, &Datum::Null, None, ctx),
+        (j, DataType::Array(e)) => populate_array(&JsVal::Jsonb(j), e, None, ctx),
+        (_, DataType::Composite(_)) => Err(invalid("cannot call populate_composite on a scalar")),
+        (j, ty) => crate::types::datum_from_text(&j.to_text(), ty),
+    }
 }
 
 /// json_object() / jsonb_object() of text arrays
@@ -1777,7 +1839,7 @@ impl ArrayBuild<'_, '_> {
 }
 
 /// populate_domain()
-fn in_domain(d: Datum, ty: &DataType, ctx: &ExecCtx) -> PgResult<Datum> {
+pub fn in_domain(d: Datum, ty: &DataType, ctx: &ExecCtx) -> PgResult<Datum> {
     if let Some(c) = crate::domains::Checks::new(ctx.catalog, ctx.session, ty)? {
         c.run(&d, ctx)?;
     }

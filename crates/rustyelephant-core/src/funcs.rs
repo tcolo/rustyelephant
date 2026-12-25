@@ -95,6 +95,9 @@ pub fn call(f: ScalarFunc, a: Vec<Datum>, ty: &DataType, session: &SessionInfo) 
     if let F::Geo(op) = f {
         return crate::adt::geo::call(op, &a);
     }
+    if let F::Basic(op) = f {
+        return crate::adt::basic::call(op, &a);
+    }
     if let F::Transition(oid) = f {
         return crate::node_agg::call(oid, &a, ty);
     }

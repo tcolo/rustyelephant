@@ -192,9 +192,49 @@ fn offsets(j: &Jb, at: usize, map: &mut HashMap<*const Jb, usize>) -> usize {
     }
 }
 
+/// JsonPathVariable: the value of one of PASSING
+#[derive(Debug, Clone)]
+pub enum Var {
+    Json(Jb),
+    Dt(DateTime),
+    /// one that a path cannot have
+    Bad(String),
+}
+
+impl Var {
+    /// JsonItemFromDatum()
+    pub fn new(d: Datum, ty: &crate::types::DataType) -> PgResult<Var> {
+        use crate::types::DataType as D;
+        let dt = |ty, value, tz| Var::Dt(DateTime { ty, value, tz });
+        Ok(match (d, ty) {
+            (Datum::Null, _) => Var::Json(Jb::Null),
+            (Datum::Date(v), _) => dt(T::Date, v as i64, 0),
+            (Datum::Time(v), _) => dt(T::Time, v, 0),
+            (Datum::TimeTz(v, z), _) => dt(T::TimeTz, v, z),
+            (Datum::Timestamp(v), _) => dt(T::Timestamp, v, 0),
+            (Datum::TimestampTz(v), _) => dt(T::TimestampTz, v, 0),
+            (Datum::Jsonb(j), _) => Var::Json((*j).clone()),
+            (Datum::Text(s), D::Json) => Var::Json(super::json::jsonb_in(&s)?),
+            (d @ (Datum::Bool(_) | Datum::Int2(_) | Datum::Int4(_) | Datum::Int8(_) | Datum::Float4(_) | Datum::Float8(_) | Datum::Numeric(_)), _) => match super::json::convert(super::json::Conv::Jsonb, &[d], ty)? {
+                Datum::Jsonb(j) => Var::Json((*j).clone()),
+                _ => Var::Json(Jb::Null),
+            },
+            (d, ty) if crate::pgcat::parse_coerce::type_category(ty.oid()) == 'S' => Var::Json(Jb::Str(d.to_text().unwrap_or_default())),
+            (_, ty) => Var::Bad(crate::pgcat::format_type_be(ty.oid())),
+        })
+    }
+}
+
+/// The variables: the members of an object, or those of PASSING
+#[derive(Clone, Copy)]
+enum Vars<'a> {
+    Object(Option<&'a Jb>),
+    List(&'a [(String, Var)]),
+}
+
 /// JsonPathExecContext
 struct Exec<'a> {
-    vars: Option<&'a Jb>,
+    vars: Vars<'a>,
     root: Val<'a>,
     current: Val<'a>,
     /// baseObject: the container that .keyvalue() ids refer to, and its id
@@ -365,15 +405,24 @@ impl<'a> Exec<'a> {
             }
             Kind::Variable(name) => {
                 // getJsonPathVariable()
-                let v = match self.vars {
-                    Some(Jb::Obj(m)) => find_key(m, name),
-                    _ => None,
+                let (v, base) = match self.vars {
+                    Vars::Object(o @ Some(Jb::Obj(m))) => (find_key(m, name).map(|v| Val::J(Cow::Borrowed(v))), (o, 1)),
+                    Vars::Object(_) => (None, (None, 0)),
+                    // GetJsonPathVar()
+                    Vars::List(l) => match l.iter().position(|v| v.0 == *name) {
+                        Some(i) => match &l[i].1 {
+                            Var::Json(j) => (Some(Val::J(Cow::Borrowed(j))), (Some(j), if matches!(j, Jb::Null) { 0 } else { i as i64 + 1 })),
+                            Var::Dt(d) => (Some(Val::Dt(*d)), (None, i as i64 + 1)),
+                            Var::Bad(ty) => return Err(Some(PgError::new(code::INVALID_PARAMETER_VALUE, format!("could not convert value of type {ty} to jsonpath")))),
+                        },
+                        None => (None, (None, 0)),
+                    },
                 };
                 let Some(v) = v else {
                     return Err(Some(PgError::new(code::UNDEFINED_OBJECT, format!("could not find jsonpath variable \"{name}\""))));
                 };
-                let base = std::mem::replace(&mut self.base, (self.vars, 1));
-                let r = self.next(jsp, &Val::J(Cow::Borrowed(v)), found);
+                let base = std::mem::replace(&mut self.base, base);
+                let r = self.next(jsp, &v, found);
                 self.base = base;
                 r
             }
@@ -1063,7 +1112,7 @@ impl<'a> Exec<'a> {
 /// wanted; without, the search ends with the first one.
 fn execute<X>(
     path: &JsonPath,
-    vars: Option<&Jb>,
+    vars: Vars,
     json: &Jb,
     throw: bool,
     use_tz: bool,
@@ -1072,7 +1121,7 @@ fn execute<X>(
     finish: impl FnOnce(Option<bool>, Vec<Val>) -> PgResult<X>,
 ) -> PgResult<X> {
     // countVariablesFromJsonb()
-    if vars.is_some_and(|v| !matches!(v, Jb::Obj(_))) {
+    if matches!(vars, Vars::Object(Some(v)) if !matches!(v, Jb::Obj(_))) {
         return Err(PgError::new(code::INVALID_PARAMETER_VALUE, "\"vars\" argument is not an object")
             .with_detail("Jsonpath parameters should be encoded as key-value pairs of \"vars\" object."));
     }
@@ -1083,7 +1132,10 @@ fn execute<X>(
         current: root.clone(),
         root: root.clone(),
         base: (None, 0),
-        last_generated_id: 1 + vars.is_some() as i64,
+        last_generated_id: 1 + match vars {
+            Vars::Object(o) => o.is_some() as i64,
+            Vars::List(l) => l.len() as i64,
+        },
         innermost_size: -1,
         lax: path.lax,
         ignore_structural: path.lax,
@@ -1107,7 +1159,7 @@ fn execute<X>(
     finish(r, found)
 }
 
-fn args(a: &[Datum]) -> PgResult<(&Jb, &JsonPath, Option<&Jb>, bool)> {
+fn args(a: &[Datum]) -> PgResult<(&Jb, &JsonPath, Vars<'_>, bool)> {
     fn jb(d: &Datum) -> PgResult<&Jb> {
         match d {
             Datum::Jsonb(j) => Ok(j),
@@ -1116,7 +1168,7 @@ fn args(a: &[Datum]) -> PgResult<(&Jb, &JsonPath, Option<&Jb>, bool)> {
     }
     let Datum::JsonPath(path) = &a[1] else { return Err(PgError::new("XX000", "jsonpath argument expected")) };
     let (vars, silent) = if a.len() == 4 { (Some(jb(&a[2])?), a[3].as_bool() == Some(true)) } else { (None, true) };
-    Ok((jb(&a[0])?, path, vars, silent))
+    Ok((jb(&a[0])?, path, Vars::Object(vars), silent))
 }
 
 /// The functions jsonb_path_exists(), jsonb_path_match(),
@@ -1149,4 +1201,47 @@ pub fn call(op: PathOp, a: &[Datum], warnings: &mut Vec<String>) -> PgResult<Dat
 pub fn query(tz: bool, a: &[Datum], warnings: &mut Vec<String>) -> PgResult<Vec<Datum>> {
     let (json, path, vars, silent) = args(a)?;
     execute(path, vars, json, !silent, tz, true, warnings, |_, found| Ok(found.into_iter().map(|v| datum(v.into_jb())).collect()))
+}
+
+/// What a path gives to a SQL/JSON function
+pub enum Got {
+    Json(Jb),
+    /// a date or time, and as it is in json
+    Other(Datum, String),
+}
+
+impl Got {
+    pub fn into_jb(self) -> Jb {
+        match self {
+            Got::Json(j) => j,
+            Got::Other(_, s) => Jb::Str(s),
+        }
+    }
+}
+
+/// JsonPathExists(); None: an error that is not thrown
+pub fn exists(path: &JsonPath, vars: &[(String, Var)], json: &Jb, throw: bool) -> PgResult<Option<bool>> {
+    execute(path, Vars::List(vars), json, throw, true, false, &mut vec![], |r, _| Ok(r))
+}
+
+/// The items that a path gives; None: an error that is not thrown
+pub fn items(path: &JsonPath, vars: &[(String, Var)], json: &Jb, throw: bool) -> PgResult<Option<Vec<Got>>> {
+    execute(path, Vars::List(vars), json, throw, true, true, &mut vec![], |r, found| {
+        Ok(r.map(|_| {
+            let item = |v| match v {
+                Val::Dt(d) => {
+                    let value = match d.ty {
+                        T::Date => Datum::Date(d.value as i32),
+                        T::Time => Datum::Time(d.value),
+                        T::TimeTz => Datum::TimeTz(d.value, d.tz),
+                        T::Timestamp => Datum::Timestamp(d.value),
+                        T::TimestampTz => Datum::TimestampTz(d.value),
+                    };
+                    Got::Other(value, encode(&d))
+                }
+                v => Got::Json(v.into_jb()),
+            };
+            found.into_iter().map(item).collect()
+        }))
+    })
 }

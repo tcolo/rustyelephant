@@ -430,6 +430,7 @@ pub fn tuple_len(row: &[Datum]) -> usize {
             Datum::Int8(_) | Datum::Float8(_) | Datum::Time(_) | Datum::Timestamp(_) | Datum::TimestampTz(_) => (8, 8),
             Datum::Interval(_) => (16, 8),
             Datum::Geo(g) => (crate::adt::geo::size(g), 8),
+            Datum::Basic(b) if crate::adt::basic::size(b).1.is_some() => (crate::adt::basic::size(b).0, crate::adt::basic::size(b).1.unwrap_or(1)),
             d => {
                 let n = match d {
                     Datum::Text(s) => s.len(),
@@ -437,6 +438,7 @@ pub fn tuple_len(row: &[Datum]) -> usize {
                     Datum::TsVector(v) => v.size() - 4,
                     Datum::TsQuery(q) => q.size() - 4,
                     Datum::Bit(b) => b.bytes.len() + 4,
+                    Datum::Basic(b) => crate::adt::basic::size(b).0,
                     // (its digits, four in two bytes)
                     Datum::Numeric(n) => 2 + n.text_len().div_ceil(4) * 2,
                     Datum::Record(r) => 20 + tuple_len(&r.vals),

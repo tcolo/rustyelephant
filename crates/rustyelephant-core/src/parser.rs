@@ -5,6 +5,8 @@
 //! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 //! Portions Copyright (c) 1994, Regents of the University of California
 
+mod sqljson;
+
 use crate::tsearch::objects::Class as TsClass;
 use crate::ast::*;
 use crate::error::{PgError, PgResult, code};
@@ -4014,7 +4016,10 @@ impl<'a> Parser<'a> {
             } else if matches!(self.peek_at(1), Token::LParen | Token::Dot) {
                 // func_expr_windowless
                 let at = self.i;
-                let e = self.column_or_func()?;
+                let e = match self.peek().clone() {
+                    Token::Word(w) if sqljson::is_function(&w) && self.peek_at(1) == &Token::LParen => self.json_function(&w)?,
+                    _ => self.column_or_func()?,
+                };
                 if matches!(e, Expr::ColumnRef(..)) {
                     self.i = at + 1;
                     return Err(self.syntax_error());
@@ -4088,7 +4093,10 @@ impl<'a> Parser<'a> {
             } else {
                 // func_expr_windowless
                 let at = self.i;
-                let e = self.column_or_func()?;
+                let e = match self.peek().clone() {
+                    Token::Word(w) if sqljson::is_function(&w) && self.peek_at(1) == &Token::LParen => self.json_function(&w)?,
+                    _ => self.column_or_func()?,
+                };
                 if matches!(e, Expr::ColumnRef(..)) {
                     self.i = at + 1;
                     return Err(self.syntax_error());
@@ -6231,6 +6239,9 @@ impl<'a> Parser<'a> {
             self.next();
             return self.joined_table();
         }
+        if self.is_kw("json_table") && self.peek_at(1) == &Token::LParen {
+            return self.json_table(lateral);
+        }
         let (name, only, at) = if lateral {
             let at = self.loc();
             (self.qualified_name()?, false, at)
@@ -6479,6 +6490,8 @@ impl<'a> Parser<'a> {
                     self.expect_kw("normalized")?;
                     let e = sys_func("is_normalized", args, at);
                     Ok(if negated { Expr::UnaryOp { op: "not".into(), expr: Box::new(e), loc: at } } else { e })
+                } else if self.is_kw("json") {
+                    self.json_predicate(left, negated, at)
                 } else if self.eat_kw("distinct") {
                     self.expect_kw("from")?;
                     let right = self.expr_prec(Prec::Is.next())?;
@@ -6872,6 +6885,11 @@ impl<'a> Parser<'a> {
                 };
                 self.expect(&Token::RParen)?;
                 Ok(sys_func(name, args, at))
+            }
+            w if self.peek_at(1) == &Token::LParen && sqljson::is_function(w) => self.json_function(w),
+            "json_table" if self.peek_at(1) == &Token::LParen => {
+                self.next();
+                Err(self.syntax_error())
             }
             "normalize" if self.peek_at(1) == &Token::LParen => {
                 // NORMALIZE(a [, form])

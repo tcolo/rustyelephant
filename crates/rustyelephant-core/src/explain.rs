@@ -219,6 +219,11 @@ struct Shape {
     subs: Vec<BExpr>,
 }
 
+/// Is it JSON_TABLE()?
+fn is_table_function(args: &[BExpr]) -> bool {
+    matches!(args, [BExpr::SqlJson { op, .. }] if matches!(**op, crate::sqljson::JsonOp::Table(_)))
+}
+
 fn shape(e: &BExpr) -> Shape {
     let (mut refs, mut subs) = (Vec::new(), Vec::new());
     let expr = e.transform(&mut |x| match x {
@@ -291,7 +296,9 @@ impl Registry {
             self.exprs.entry(format!("{:?}", s.expr)).or_default().push((s, n));
         }
         let s = shape(e);
-        self.exprs.entry(format!("{:?}", s.expr)).or_default().push((s, n));
+        let v = self.exprs.entry(format!("{:?}", s.expr)).or_default();
+        // (a form of SQL/JSON can be nothing but its argument)
+        if matches!(n, Node::Json(_)) { v.insert(0, (s, n)) } else { v.push((s, n)) }
     }
     fn find(&self, e: &BExpr) -> &[(Shape, Node)] {
         self.exprs.get(&format!("{e:?}")).map(Vec::as_slice).unwrap_or(&[])
@@ -662,6 +669,7 @@ impl Explainer<'_> {
             (None, Datum::Int8(_)) => DataType::Int8,
             (None, Datum::Numeric(_)) => DataType::Numeric(None),
             (None, Datum::Float8(_)) => DataType::Float8,
+            (None, Datum::Basic(b)) => DataType::Basic(crate::adt::basic::type_of(b)),
             (None, Datum::Array(a)) => DataType::Array(Box::new(DataType::from_oid(a.elem_oid).unwrap_or(DataType::Text))),
             _ => DataType::Text,
         };
@@ -1454,7 +1462,7 @@ impl Explainer<'_> {
                 let args = vec![self.expr(x, &s.out, env), Node::Const { ty: crate::pgcat::BOOLOID, typmod: -1, value: Datum::Bool(v) }];
                 let o = pgcat::parse_oper::oper("=", crate::pgcat::BOOLOID, crate::pgcat::BOOLOID);
                 let n = Node::OpExpr { opno: o.map_or(0, |o| o.oid), ret: crate::pgcat::BOOLOID, args };
-                conds.push((k, n.clone(), n));
+                conds.push((k, n.clone(), Some(n)));
                 continue;
             }
             // (what the predicate says needs no check)
@@ -1463,12 +1471,19 @@ impl Explainer<'_> {
             }
             let n = self.expr(c, &s.out, env);
             match hit {
-                Some((k, left)) => conds.push((k, Self::commute(n.clone(), left), n)),
-                None => rest.push(n),
+                Some((k, left)) => conds.push((k, Self::commute(n.clone(), left), Some(n))),
+                None => {
+                    for (k, key) in cols.iter().enumerate().filter(|_| method == crate::opclasscmds::BTREE) {
+                        for m in crate::optimizer::derived(t, index, c, k, key).iter().filter(|m| served(m).is_some()) {
+                            conds.push((k, self.expr(m, &s.out, env), None));
+                        }
+                    }
+                    rest.push(n);
+                }
             }
         }
         conds.sort_by_key(|c| c.0);
-        let original = conds.iter().map(|c| c.2.clone()).collect();
+        let original = conds.iter().filter_map(|c| c.2.clone()).collect();
         let conds = conds.into_iter().map(|c| c.1).collect();
         // (what the conditions say already is not checked twice)
         let found: Vec<&BExpr> = conjuncts(qual).into_iter().filter(|c| served(c).is_some()).collect();
@@ -1591,14 +1606,16 @@ impl Explainer<'_> {
                 shown(ex, out)
             }
             Plan::FunctionScan { func, args, rel, .. } => {
-                let mut s = self.scan(p, "Function Scan", "Function Name", rel);
+                let table = is_table_function(args);
+                let mut s = if table { self.table_function_scan(p, rel) } else { self.scan(p, "Function Scan", "Function Name", rel) };
                 let seen = self.lateral.clone();
                 self.function_call(&mut s.ex, *func, args, &seen, env);
                 s
             }
             Plan::LateralFunction { left, func, args, qual, outer, rel, .. } => {
                 let (l, lout) = self.child(left, env);
-                let mut inner = self.scan(p, "Function Scan", "Function Name", rel);
+                let table = is_table_function(args);
+                let mut inner = if table { self.table_function_scan(p, rel) } else { self.scan(p, "Function Scan", "Function Name", rel) };
                 let outer_cols: Vec<Node> = lout.iter().map(param).collect();
                 self.function_call(&mut inner.ex, *func, args, &outer_cols, env);
                 inner.ex.key = node_key(p) + 1;
@@ -2086,9 +2103,24 @@ impl Explainer<'_> {
         }
     }
 
+    fn table_function_scan(&mut self, p: &Plan, rel: &Rel) -> Shown {
+        let mut s = self.scan(p, "Table Function Scan", "Table Function Name", rel);
+        if let Some(t) = &mut s.ex.target {
+            t.schema = None;
+        }
+        s
+    }
+
     fn function_call(&mut self, ex: &mut Ex, func: crate::syscat::Srf, args: &[BExpr], cols: &[Node], env: &Env) {
         let args: Vec<Node> = args.iter().map(|a| self.expr(a, cols, env)).collect();
         // (the argument of one that returns no set is the call)
+        if let [Node::Json(_)] = args.as_slice() {
+            ex.call = args.clone();
+            if self.verbose {
+                ex.props.push(("Table Function Call", Prop::Scan(args)));
+            }
+            return self.take_subs(ex);
+        }
         let call = match (func, args) {
             (crate::syscat::Srf::Scalar(_), mut a) if a.len() == 1 => a.remove(0),
             (_, args) => Node::call(func.name(), args),

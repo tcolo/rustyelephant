@@ -208,7 +208,9 @@ A function in an index can be called more often for a row than PostgreSQL calls 
 
 A nested loop can search a GIN, GiST or SP-GiST index for values of the outer side (`x.tags && y.tags`).
 
-Not yet: BRIN, GiST and SP-GiST for other types (text, inet), several indexes for one scan (BitmapAnd), and a hash index as the inner side of a nested loop. A partial index is not used for a condition with a parameter (`a > $1`).
+`<<`, `<<=`, `>>` and `>>=` of addresses, and `LIKE`, `~` and `starts_with()` with a fixed beginning, become a range of a btree index as in PostgreSQL. (`text_pattern_ops` changes nothing: a btree is always in the order of the bytes.)
+
+Not yet: BRIN, GiST and SP-GiST for text, several indexes for one scan (BitmapAnd), and a hash index as the inner side of a nested loop. A partial index is not used for a condition with a parameter (`a > $1`).
 
 ## json and jsonb
 
@@ -219,7 +221,15 @@ Not yet: BRIN, GiST and SP-GiST for other types (text, inet), several indexes fo
 - **Functions:** `json[b]_typeof`, `_array_length`, `_extract_path[_text]`, `_strip_nulls`; `jsonb_set`, `jsonb_set_lax`, `jsonb_insert`, `jsonb_pretty`; casts from jsonb to bool and the number types, and between json, jsonb and text.
 - **In FROM and the select list:** `json[b]_array_elements[_text]`, `_each[_text]`, `_object_keys`, `_to_record[set]` with a column definition list, and `_populate_record[set]`, whose base can be a row or `NULL::table`. `JOIN LATERAL function(...)`, inner or left, works for every set-returning function.
 - **jsonpath:** the type, `@?`, `@@` and the `jsonb_path_*` functions.
-- **Not yet:** the SQL/JSON constructors and query functions (`JSON_OBJECT`, `JSON_VALUE`, `JSON_TABLE`, ...).
+- **SQL/JSON:** the constructors `JSON()`, `JSON_SCALAR()`, `JSON_SERIALIZE()`, `JSON_OBJECT()`, `JSON_ARRAY()` (also of a query), the aggregates `JSON_OBJECTAGG()` and `JSON_ARRAYAGG()`, also as window functions, `IS JSON`, the query functions `JSON_EXISTS()`, `JSON_QUERY()` and `JSON_VALUE()` with `PASSING`, `RETURNING`, wrappers, quotes, `ON EMPTY` and `ON ERROR`, and `JSON_TABLE()` with nested paths. They can be in views, defaults, checks, generated columns and indexes.
+
+## uuid, network addresses, money and transaction ids
+
+- **`uuid`** with `gen_random_uuid()`, `uuidv4()`, `uuidv7()`, `uuid_extract_version()` and `uuid_extract_timestamp()`, and casts to and from bytea.
+- **`inet`, `cidr`, `macaddr`, `macaddr8`** with all their functions and operators, and the GiST and SP-GiST classes `inet_ops`. The number of rows for `<<` and `&&` is estimated with PostgreSQL's defaults, not from the statistics.
+- **`money`** as in the locale C: `$1,234.50`.
+- **`xid`, `cid`, `xid8`, `oid8`, `tid`, `pg_lsn`, `pg_snapshot`, `txid_snapshot`** with their functions. `pg_current_xact_id()`, `pg_current_snapshot()` and `pg_xact_status()` tell of this server's transactions. There are no system columns such as `ctid` and `xmin`.
+- With an SP-GiST index on IPv6 addresses, PostgreSQL 19 does not find all addresses that overlap a network; this server does.
 
 ## Full-text search
 
@@ -243,7 +253,6 @@ Parser, dictionaries, stemmers, ranking and headlines are ports of PostgreSQL's 
 - **Hashes:** `md5`, `sha224`, `sha256`, `sha384`, `sha512`, `crc32`, `crc32c`.
 - **Casts:** to and from text (through the type's input and output), and to and from `int2` / `int4` / `int8` (big-endian bytes).
 - **Wire and storage:** binary parameters and results are the raw bytes (bytearecv / byteasend); text parameters go through byteain. Values are stored as their bytes, in tables, indexes (bytea primary keys) and arrays, and round-trip through COPY and pg_dump in every format.
-- **Not yet:** the `uuid` casts (no uuid type yet).
 
 ## Views
 
@@ -806,7 +815,7 @@ psql's describe commands (`\d`, `\d table`, `\d index`, `\d sequence`, `\dt`,
 `\di`, `\ds`, `\dn`, `\du`, with patterns) print the same output as
 PostgreSQL 19. Drivers and ORMs can introspect the database the same way.
 
-- **Catalog relations:** all 219 tables and views that a new PostgreSQL 19 database has in `pg_catalog` and `information_schema`, with their column names, types and oids. `xid` is `oid` here, `inet`, `pg_lsn` and the statistics types are `text`, and information_schema's domains are the types under them.
+- **Catalog relations:** all 219 tables and views that a new PostgreSQL 19 database has in `pg_catalog` and `information_schema`, with their column names, types and oids. the statistics types are `text`, and information_schema's domains are the types under them.
 - **How they're built:** rustyelephant stores only the CREATE statements, in catalog tree 1. The tables and the older views are computed from that catalog under the statement's snapshot; the other views run from PostgreSQL's own definitions (see below). Objects the engine keeps implicitly get derived oids: the primary-key index (the table tree itself), constraints and column defaults. Sequences have oids of their own. Relations with nothing to show (policies, publications) are present and empty.
 - **Name resolution:** `pg_catalog` is searched first unless `search_path` puts it elsewhere, as in PostgreSQL.
 - **Types:**
@@ -1056,7 +1065,6 @@ The server's allocator does the counting (`memory.rs`, over [mimalloc](https://g
 - **Indexes:** btree, and GiST, SP-GiST, GIN and hash as described above. The options of `WITH (...)`, `fillfactor` included, have no effect. `REINDEX` works; its CONCURRENTLY is accepted, but writers wait.
 - **Isolation:** SERIALIZABLE behaves like REPEATABLE READ (no SSI).
 - **Not implemented yet:**
-  - types: uuid, xid, money, inet
   - values of more than 4 kB in an index, also if they could be compressed; lz4; `pg_column_compression()`, `pg_column_size()` of columns, and the `pg_toast` relations
   - primary keys that are INITIALLY DEFERRED
   - `UNLOGGED` tables (the word is accepted, the table is an ordinary one)

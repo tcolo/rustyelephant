@@ -16,6 +16,7 @@
 //! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 //! Portions Copyright (c) 1994, Regents of the University of California
 
+use crate::adt::basic::{self, Basic, BasicOp, BasicType, Inet};
 use crate::adt::geo::{self, Geo, GeoOp, Rect};
 use crate::adt::tsquery::{self, QueryOp, TsQuery};
 use crate::adt::tsvector::{self, TsVector, VectorOp};
@@ -32,6 +33,8 @@ pub enum Strategy {
     /// no condition: the entries are wanted in the order of this distance
     /// (amcanorderbyop)
     Near(GeoOp),
+    /// an operator of inet_ops (network_gist.c, network_spgist.c)
+    Net(BasicOp),
     /// tsvector @@ tsquery
     Match,
     /// tsquery @> and <@
@@ -81,6 +84,31 @@ fn clause<'a>(c: &'a BExpr, key: &BExpr, is_steady: Values) -> Option<(Strategy,
     static NULL: BExpr = NONE;
     match c {
         BExpr::IsNull { expr, negated } if is_key(expr, key) => Some((if *negated { Strategy::NotNull } else { Strategy::Null }, &NULL, true)),
+        BExpr::Cmp { op, left, right } if is_address(left) || is_address(right) => {
+            let op = if is_key(left, key) && is_steady(right) {
+                return Some((net(*op)?, right, true));
+            } else if is_key(right, key) && is_steady(left) {
+                crate::predtest::commuted(*op)
+            } else {
+                return None;
+            };
+            Some((net(op)?, left, false))
+        }
+        BExpr::Func { func: ScalarFunc::Basic(op), args, .. } => {
+            let [left, right] = args.as_slice() else { return None };
+            let com = match op.name() {
+                "network_sub" => "network_sup",
+                "network_subeq" => "network_supeq",
+                "network_sup" => "network_sub",
+                "network_supeq" => "network_subeq",
+                "network_overlap" => "network_overlap",
+                _ => return None,
+            };
+            if is_key(left, key) && is_steady(right) {
+                return Some((Strategy::Net(*op), right, true));
+            }
+            (is_key(right, key) && is_steady(left)).then_some((Strategy::Net(basic::find(com)?), left, false))
+        }
         BExpr::Cmp { op: CmpOp::Eq, left, right } if is_key(left, key) && is_steady(right) => Some((Strategy::Equal, right, true)),
         BExpr::Cmp { op: CmpOp::Eq, left, right } if is_key(right, key) && is_steady(left) => Some((Strategy::Equal, left, false)),
         BExpr::Func { func: ScalarFunc::Range(op), args, .. } => {
@@ -126,6 +154,33 @@ fn clause<'a>(c: &'a BExpr, key: &BExpr, is_steady: Values) -> Option<(Strategy,
     }
 }
 
+fn is_address(e: &BExpr) -> bool {
+    matches!(e, BExpr::Const(Datum::Basic(Basic::Inet(_)))) || matches!(e, BExpr::Cast { to: DataType::Basic(BasicType::Inet | BasicType::Cidr), .. })
+}
+
+/// The strategy of an operator of inet_ops
+pub fn net_strategy(op: u32) -> Option<Strategy> {
+    let f = basic::find(crate::pgcat::proc_row(crate::pgcat::oper_row(op)?.code)?.src)?;
+    match f.name() {
+        "network_eq" => Some(Strategy::Equal),
+        n if n.starts_with("network_") => Some(Strategy::Net(f)),
+        _ => None,
+    }
+}
+
+/// The comparisons of addresses
+fn net(op: CmpOp) -> Option<Strategy> {
+    basic::find(match op {
+        CmpOp::Eq => return Some(Strategy::Equal),
+        CmpOp::Ne => "network_ne",
+        CmpOp::Lt => "network_lt",
+        CmpOp::Le => "network_le",
+        CmpOp::Gt => "network_gt",
+        CmpOp::Ge => "network_ge",
+    })
+    .map(Strategy::Net)
+}
+
 /// A distance from the key that an index can give the entries in the order
 /// of (match_clause_to_ordering_op())
 pub fn distance<'a>(method: u32, e: &'a BExpr, key: &BExpr) -> Option<(GeoOp, &'a BExpr)> {
@@ -168,7 +223,7 @@ pub fn searchable(method: u32, op: GeoOp, sort: bool) -> bool {
 pub fn can_return(method: u32, ty: &DataType) -> bool {
     match method {
         HASH | crate::opclasscmds::GIN => false,
-        GIST | SPGIST => matches!(crate::pgtype::base_type(ty), DataType::Range(_) | DataType::Geo(geo::GeoType::Point | geo::GeoType::Box)),
+        GIST | SPGIST => matches!(crate::pgtype::base_type(ty), DataType::Range(_) | DataType::Geo(geo::GeoType::Point | geo::GeoType::Box) | DataType::Basic(_)),
         _ => true,
     }
 }
@@ -255,6 +310,9 @@ pub struct Union {
     /// the box around geometric values
     rect: Option<Rect>,
     words: Option<Box<Words>>,
+    /// of addresses: the first and the last one, and the network around all
+    /// if they are of one family
+    net: Option<(Inet, Inet, Option<Inet>)>,
     /// of tsquery
     sign: Option<u64>,
     empty: bool,
@@ -275,9 +333,22 @@ impl Union {
                 None => self.other = true,
             },
             Datum::Bytea(b) => self.add_words(&words_of(b)),
+            Datum::Basic(Basic::Inet(i)) => self.enclose(&(*i, *i, Some(*i))),
             Datum::Int8(s) => self.sign = Some(self.sign.unwrap_or(0) | *s as u64),
             _ => self.other = true,
         }
+    }
+
+    fn enclose(&mut self, n: &(Inet, Inet, Option<Inet>)) {
+        let order = |a: &Inet, b: &Inet| basic::cmp(&Basic::Inet(*a), &Basic::Inet(*b));
+        self.net = Some(match &self.net {
+            None => *n,
+            Some(s) => {
+                let first = if order(&n.0, &s.0).is_lt() { n.0 } else { s.0 };
+                let last = if order(&n.1, &s.1).is_gt() { n.1 } else { s.1 };
+                (first, last, s.2.zip(n.2).and_then(|(a, b)| basic::joined(&a, &b)))
+            }
+        });
     }
 
     fn add_words(&mut self, w: &Words) {
@@ -317,6 +388,9 @@ impl Union {
         if let Some(r) = o.rect {
             self.widen(r);
         }
+        if let Some(n) = &o.net {
+            self.enclose(n);
+        }
         if let Some(w) = &o.words {
             self.add_words(w);
         }
@@ -334,7 +408,8 @@ impl Union {
         }
         match s.strategy {
             Strategy::Null => return self.nulls,
-            Strategy::NotNull => return self.empty || self.span.is_some() || self.rect.is_some() || self.words.is_some() || self.sign.is_some(),
+            Strategy::NotNull => return self.empty || self.span.is_some() || self.rect.is_some() || self.words.is_some() || self.sign.is_some() || self.net.is_some(),
+            Strategy::Net(_) | Strategy::Equal if matches!(s.value, Datum::Basic(_)) => return self.net_consistent(s),
             Strategy::Match => {
                 let Datum::TsQuery(q) = &s.value else { return true };
                 return self.words.as_ref().is_some_and(|w| query_consistent(q, &|h| is_set(w, h)));
@@ -374,6 +449,29 @@ impl Union {
             // (anything contains what is empty)
             Strategy::Op(op) => test(op),
             _ => true,
+        }
+    }
+
+    /// inet_gist_consistent(), for inner pages
+    fn net_consistent(&self, s: &Search) -> bool {
+        let (Some((first, last, around)), Datum::Basic(q @ Basic::Inet(v))) = (&self.net, &s.value) else { return false };
+        let below = |a: &Inet, b: &Basic| basic::cmp(&Basic::Inet(*a), b);
+        let name = if let Strategy::Net(op) = s.strategy { op.name() } else { "network_eq" };
+        match name {
+            "network_lt" => below(first, q).is_lt(),
+            "network_le" => below(first, q).is_le(),
+            "network_gt" => below(last, q).is_gt(),
+            "network_ge" => below(last, q).is_ge(),
+            "network_eq" => below(first, q).is_le() && below(last, q).is_ge(),
+            "network_ne" => true,
+            _ => {
+                // (what is in a network lies between two values, and what a
+                // network is in starts with the same bits)
+                let (low, high) = basic::scan_bounds(v);
+                let within = below(first, &Basic::Inet(high)).is_le() && below(last, &Basic::Inet(low)).is_ge();
+                let near = around.is_none_or(|a| basic::overlap(&a, v));
+                if name.starts_with("network_sub") { within && near } else { near }
+            }
         }
     }
 
@@ -507,6 +605,7 @@ pub fn matches(key: &[Datum], all: &[Search]) -> bool {
                 }
                 _ => true,
             },
+            Strategy::Net(op) => basic::call(op, &[d.clone(), s.value.clone()]).map_or(true, |d| d == Datum::Bool(true)),
             Strategy::Equal => crate::types::compare_datums(d, &s.value).is_eq(),
             Strategy::Op(op) => call(op, &[d.clone(), s.value.clone()], &DataType::Bool).map_or(true, |d| d == Datum::Bool(true)),
             // gist_point_consistent(): the box around it first, in which NaN

@@ -326,7 +326,7 @@ fn has_transfn(src: &str, input: &[DataType]) -> bool {
         | "numeric_avg_accum" | "numeric_accum" | "int8_accum" | "int2_accum" | "int4_accum" | "int8_avg_accum" | "interval_avg_accum"
         | "string_agg_transfn" | "bytea_string_agg_transfn" | "any_value_transfn" | "range_agg_transfn" | "multirange_agg_transfn"
         | "range_intersect_agg_transfn" | "multirange_intersect_agg_transfn" => true,
-        "array_agg_array_transfn" => true,
+        "array_agg_array_transfn" | "cash_pl" => true,
         // array_agg over a type rustyelephant has arrays of
         "array_agg_transfn" => input.first().is_some_and(|t| !t.is_array() && DataType::from_oid(t.array_oid()).is_some()),
         "int2and" | "int4and" | "int8and" | "int2or" | "int4or" | "int8or" | "int2xor" | "int4xor" | "int8xor" => true,
@@ -346,7 +346,7 @@ fn larger_smaller(src: &str) -> Option<bool> {
         return None;
     };
     let base = base.strip_suffix('_').unwrap_or(base);
-    matches!(base, "int2" | "int4" | "int8" | "float4" | "float8" | "numeric" | "text" | "bpchar" | "date" | "time" | "timestamp" | "timestamptz" | "interval" | "oid" | "array" | "bytea" | "enum" | "record")
+    matches!(base, "int2" | "int4" | "int8" | "float4" | "float8" | "numeric" | "text" | "bpchar" | "date" | "time" | "timestamp" | "timestamptz" | "interval" | "oid" | "array" | "bytea" | "enum" | "record" | "network" | "cash" | "tid" | "xid8" | "pg_lsn" | "oid8")
         .then_some(larger)
 }
 
@@ -425,6 +425,10 @@ fn transfn(def: &AggDef, state: TransValue, args: &[Datum], arg_type: &DataType)
         "float4pl" => {
             let (a, b) = (state.datum().as_f64().unwrap_or(0.0) as f32, args[0].as_f64().unwrap_or(0.0) as f32);
             d(Datum::Float4(crate::adt::float::float4_arith(crate::adt::float::ArithKind::Add, a, b)?))
+        }
+        "cash_pl" => {
+            let op = crate::adt::basic::find(src).expect("a function of money");
+            d(crate::adt::basic::call(op, &[state.datum().clone(), args[0].clone()])?)
         }
         "float8pl" => {
             let (a, b) = (state.datum().as_f64().unwrap_or(0.0), args[0].as_f64().unwrap_or(0.0));
