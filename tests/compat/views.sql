@@ -91,3 +91,26 @@ SELECT 1 > ALL (SELECT 1, 2);
 SELECT ROW(1, NULL) IS NULL, ROW(NULL, NULL) IS NULL, ROW(1, 2) IS NOT NULL, ROW(1, NULL) IS NOT NULL;
 SELECT string_agg(x::text, '-') FROM n;
 DROP TABLE n;
+
+-- VALUES in definitions
+create view vals1 as values (1,'a'),(2,'b');
+select pg_get_viewdef('vals1'::regclass);
+create view vals2 as select * from (values (1,'a'),(2,'b')) x(a,b);
+select pg_get_viewdef('vals2'::regclass);
+create view vals3 as select 1 as a union all values (2),(3) order by 1;
+select pg_get_viewdef('vals3'::regclass);
+create view vals4(q) as values (1),(2) order by 1 limit 1;
+select pg_get_viewdef('vals4'::regclass);
+create view vals5 as select (values (1)) as a, 5 in (values (1), (2)) as b;
+select pg_get_viewdef('vals5'::regclass);
+create view vals6 as values (1),(2.5),(null);
+select pg_get_viewdef('vals6'::regclass);
+select * from vals6;
+create view vals7 as select x.a, y.column1 from (values (1),(2)) x(a), (values ('q')) y where x.a > 1;
+select pg_get_viewdef('vals7'::regclass);
+create table vals_t (z int);
+create view vals8 as values ((select max(z) from vals_t)), (3);
+select pg_get_viewdef('vals8'::regclass);
+drop table vals_t;
+drop view vals1, vals2, vals3, vals4, vals5, vals6, vals7, vals8;
+drop table vals_t;

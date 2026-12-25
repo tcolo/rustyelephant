@@ -286,6 +286,15 @@ pub struct RiCtx<'a> {
 }
 
 impl<'a> RiCtx<'a> {
+    /// afterTriggerMarkEvents(): it waits until the transaction ends
+    fn defer(&mut self, p: Pending) -> PgResult<()> {
+        if self.info.me.restricted {
+            return crate::pg_err!(code::INSUFFICIENT_PRIVILEGE, "cannot fire deferred trigger within security-restricted operation");
+        }
+        self.state.deferred.push(p);
+        Ok(())
+    }
+
     pub fn new(storage: &'a Storage, txn: &'a Txn, cat: &'a Catalog, info: &'a crate::analyze::SessionInfo, state: &'a mut RiState) -> Self {
         RiCtx { storage, txn, cat, info, state, immediate: Vec::new(), actions: Vec::new(), open: None }
     }
@@ -438,7 +447,7 @@ impl Fired<'_, '_> {
                 continue;
             }
             if g.def.constraint && ctx.state.defers(&g.def.name, g.def.deferrable, g.def.deferred) {
-                ctx.state.deferred.push(Pending::Trigger { trigger: g.oid, name: g.def.name.clone(), rel: self.t.oid, event: self.events[i].clone() });
+                ctx.defer(Pending::Trigger { trigger: g.oid, name: g.def.name.clone(), rel: self.t.oid, event: self.events[i].clone() })?;
                 continue;
             }
             let op = self.events[i].parts().0;
@@ -543,7 +552,7 @@ fn process(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
             }
             let p = Pending::Present { table: t.name.clone(), fk: fk.name.clone(), key: k };
             if ctx.state.is_deferred(fk) {
-                ctx.state.deferred.push(p);
+                ctx.defer(p)?;
             } else {
                 ctx.immediate.push(p);
             }
@@ -581,7 +590,7 @@ fn keys(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
             }
             found.push(Pending::Key { table: t.name.clone(), constraint: u.name.clone(), key });
         }
-        if ctx.state.defers(&u.name, u.deferrable, u.deferred) { ctx.state.deferred.extend(found) } else { ctx.immediate.extend(found) }
+        if ctx.state.defers(&u.name, u.deferrable, u.deferred) { found.into_iter().try_for_each(|p| ctx.defer(p))? } else { ctx.immediate.extend(found) }
     }
     Ok(())
 }
@@ -642,7 +651,7 @@ fn referenced(ctx: &mut RiCtx, t: &Table, events: &[Event]) -> PgResult<()> {
             for (k, _) in affected {
                 let p = Pending::Unreferenced { table: c.name.clone(), fk: fk.name.clone(), key: k, on: t.name.clone() };
                 if ctx.state.is_deferred(fk) {
-                    ctx.state.deferred.push(p);
+                    ctx.defer(p)?;
                 } else {
                     ctx.immediate.push(p);
                 }

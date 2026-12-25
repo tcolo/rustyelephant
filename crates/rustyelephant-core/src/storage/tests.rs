@@ -594,7 +594,7 @@ fn points_come_in_the_order_of_their_distances() {
         let mut range = KeyRange { search: search.clone(), ..Default::default() };
         let mut found: Vec<Vec<Datum>> = Vec::new();
         loop {
-            let (rows, last) = s.scan_some(&r, 702, &range, false, 700).unwrap();
+            let (rows, last) = s.scan_some(&r, 702, &range, false, 700, None).unwrap();
             found.extend(rows.into_iter().map(|r| r.0));
             let Some(k) = last else { break };
             range.after = Some((ranks(&k, &search), k));

@@ -267,7 +267,7 @@ pub fn view_table(v: &View) -> Table {
         not_null_name: None,
         inh: Default::default(), large: Default::default(),
     };
-    Table { name: v.name.clone(), oid: v.oid, columns: v.columns.iter().map(column).collect(), unique: vec![], indexes: vec![], checks: vec![], fkeys: vec![], comments: Default::default(), parents: vec![], partition_by: None, bound: None, pk_invalid: false, options: vec![], replident: 'd' }
+    Table { name: v.name.clone(), oid: v.oid, columns: v.columns.iter().map(column).collect(), unique: vec![], indexes: vec![], checks: vec![], fkeys: vec![], comments: Default::default(), parents: vec![], partition_by: None, bound: None, pk_invalid: false, options: vec![], replident: 'd', matview: None }
 }
 
 /// The columns a condition refers to: is it NEW, the column's name (None:
@@ -325,6 +325,9 @@ pub fn create(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, s
     let instead = s.timing == TriggerTiming::InsteadOf;
     let oid = match rel {
         TargetRel::Table(t) => {
+            if t.matview.is_some() {
+                return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("relation \"{}\" cannot have triggers", s.table)).with_detail("This operation is not supported for materialized views."));
+            }
             if instead {
                 return Err(wrong("Tables cannot have INSTEAD OF triggers."));
             }

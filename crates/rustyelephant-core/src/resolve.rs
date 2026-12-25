@@ -410,7 +410,7 @@ pub fn temp_object(cat: &Catalog, q: &SelectStmt) -> Option<String> {
                 return;
             }
             let (cat, k) = (self.0, name.as_str());
-            let found = (cat.tables.get(k).map(|t| (t.oid, "table")).or_else(|| cat.views.get(k).map(|v| (v.oid, "view")))).or_else(|| cat.sequences.get(k).map(|s| (s.oid, "sequence")));
+            let found = (cat.tables.get(k).map(|t| (t.oid, if t.matview.is_some() { "materialized view" } else { "table" })).or_else(|| cat.views.get(k).map(|v| (v.oid, "view")))).or_else(|| cat.sequences.get(k).map(|s| (s.oid, "sequence")));
             if let Some((oid, what)) = found {
                 self.1.push((oid, format!("{what} {}", names::shown(k))));
             }
@@ -736,6 +736,7 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
         match s.clone() {
             Statement::DeclareCursor { mut query, .. } | Statement::CreateTableAs { mut query, .. } => w.select(&mut query),
             Statement::CreateView(mut c) => w.select(&mut c.query),
+            Statement::CreateMatView(mut c) => w.select(&mut c.query),
             Statement::Copy(mut c) => c.query.iter_mut().for_each(|q| w.select(q)),
             mut s @ (Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) | Statement::Call(_)) => w.statement(&mut s),
             _ => {}
@@ -843,6 +844,25 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
                 _ => names::to_create(cat, path, &written)?,
             };
         }
+        Statement::CreateMatView(c) => {
+            if let Some(sql) = rewrite(&c.query_sql, true, &mut kept)? {
+                c.query_sql = sql;
+            }
+            Walk::new(&mut kept).select(&mut c.query);
+            // transformCreateTableAsStmt()
+            let unsupported = |m: &str| PgError::new(code::FEATURE_NOT_SUPPORTED, m);
+            if crate::ast::modifying(&c.query.with).is_some() {
+                return Err(unsupported("materialized views must not use data-modifying statements in WITH"));
+            }
+            if let Some(what) = temp_object(cat, &c.query) {
+                return Err(unsupported("materialized views must not use temporary objects").with_detail(format!("This view depends on temporary {what}.")));
+            }
+            if c.unlogged {
+                return Err(unsupported("materialized views cannot be unlogged"));
+            }
+            c.name = names::to_create(cat, path, &c.name)?;
+        }
+        Statement::RefreshMatView { name, .. } => existing(name, false)?,
         Statement::CreateFunction(c) => {
             c.name = names::to_create(cat, path, &c.name)?;
             for p in &mut c.params {
@@ -911,7 +931,7 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
             }
             c.elems.iter_mut().filter_map(|e| e.expr.as_mut()).for_each(|e| Walk::new(&mut kept).expr(e));
         }
-        Statement::DropTable { names, if_exists, .. } | Statement::DropView { names, if_exists, .. } | Statement::DropSequence { names, if_exists, .. } | Statement::DropIndex { names, if_exists } => {
+        Statement::DropTable { names, if_exists, .. } | Statement::DropView { names, if_exists, .. } | Statement::DropMatView { names, if_exists, .. } | Statement::DropSequence { names, if_exists, .. } | Statement::DropIndex { names, if_exists } => {
             for n in names {
                 existing(n, *if_exists)?;
             }
@@ -1077,7 +1097,7 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
         }
         Statement::Prepare { types, .. } => types.iter_mut().for_each(|t| type_name(cat, path, t)),
         Statement::Comment { on, .. } => match on {
-            CommentOn::Table(n) | CommentOn::Column(n, _) | CommentOn::Index(n) | CommentOn::Sequence(n) | CommentOn::View(n) | CommentOn::Constraint(_, n) | CommentOn::Trigger(_, n) | CommentOn::Policy(_, n) => existing(n, false)?,
+            CommentOn::Table(n) | CommentOn::Column(n, _) | CommentOn::Index(n) | CommentOn::Sequence(n) | CommentOn::View(n) | CommentOn::MatView(n) | CommentOn::Constraint(_, n) | CommentOn::Trigger(_, n) | CommentOn::Policy(_, n) => existing(n, false)?,
             CommentOn::Function(_, f) => routine(cat, path, f, false)?,
             CommentOn::Operator(_) | CommentOn::OpObject { .. } | CommentOn::Statistics(_) => {}
             CommentOn::Type(t) | CommentOn::Domain(t) | CommentOn::DomainConstraint(_, t) => type_name(cat, path, t),

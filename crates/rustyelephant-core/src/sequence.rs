@@ -918,8 +918,8 @@ pub fn drop_sequences(storage: &Storage, txn: &Txn, cat: &Catalog, names: &[Stri
     for n in names {
         match cat.sequences.get(n) {
             Some(s) => found.push(s),
-            None if cat.tables.contains_key(n) => {
-                return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("\"{n}\" is not a sequence")).with_hint("Use DROP TABLE to remove a table."));
+            None if cat.tables.contains_key(n) || cat.views.contains_key(n) => {
+                return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("\"{n}\" is not a sequence")).with_hint(crate::engine::drop_hint(cat, n)));
             }
             None if if_exists => notices.push(("NOTICE", crate::engine::skipping(cat, "sequence", n))),
             None => return pg_err!(code::UNDEFINED_TABLE, "sequence \"{n}\" does not exist"),

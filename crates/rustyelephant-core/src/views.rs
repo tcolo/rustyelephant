@@ -126,6 +126,7 @@ pub fn query_relations(q: &SelectStmt, out: &mut BTreeSet<String>) {
                 exprs.push(expr);
             }
         }
+        exprs.extend(q.values.iter().flatten());
         exprs.extend(q.where_clause.iter());
         exprs.extend(q.group_by.iter());
         exprs.extend(q.having.iter());
@@ -193,6 +194,7 @@ pub fn query_uses_column(q: &SelectStmt, col: &str) -> bool {
                 crate::ast::SelectItem::Expr { expr, .. } => exprs.push(expr),
             }
         }
+        exprs.extend(q.values.iter().flatten());
         exprs.extend(q.where_clause.iter());
         exprs.extend(q.group_by.iter());
         exprs.extend(q.having.iter());
@@ -238,8 +240,7 @@ pub fn query_uses_column(q: &SelectStmt, col: &str) -> bool {
 /// The views that read relation `rel`
 pub fn dependent_views(cat: &Catalog, rel: &str) -> Vec<String> {
     let mut v: Vec<&View> = cat
-        .views
-        .values()
+        .rules()
         .filter(|v| {
             let mut s = BTreeSet::new();
             query_relations(&v.query, &mut s);
@@ -249,6 +250,20 @@ pub fn dependent_views(cat: &Catalog, rel: &str) -> Vec<String> {
     // in creation (oid) order, as pg_depend returns them
     v.sort_by_key(|v| v.oid);
     v.into_iter().map(|v| v.name.clone()).collect()
+}
+
+/// getRelationDescription()
+pub fn described(cat: &Catalog, key: &str) -> String {
+    let kind = if cat.views.contains_key(key) || cat.broken.get(key).is_some_and(|b| b.view) {
+        "view"
+    } else if cat.sequences.contains_key(key) {
+        "sequence"
+    } else if cat.is_matview(key) {
+        "materialized view"
+    } else {
+        "table"
+    };
+    format!("{kind} {}", crate::names::shown(key))
 }
 
 /// findDependentObjects() for views: every view depending on `rel`,
@@ -262,16 +277,10 @@ pub fn dependency_tree(cat: &Catalog, rel: &str) -> Vec<(String, String)> {
                 continue;
             }
             out.push((v.clone(), what.to_string()));
-            walk(cat, &v, &format!("view {}", crate::names::shown(&v)), direct, false, out);
+            walk(cat, &v, &described(cat, &v), direct, false, out);
         }
     }
-    let what = if cat.views.contains_key(rel) {
-        format!("view {}", crate::names::shown(rel))
-    } else if cat.sequences.contains_key(rel) {
-        format!("sequence {}", crate::names::shown(rel))
-    } else {
-        format!("table {}", crate::names::shown(rel))
-    };
+    let what = described(cat, rel);
     let mut out = Vec::new();
     let direct = dependent_views(cat, rel);
     walk(cat, rel, &what, &direct, true, &mut out);
@@ -281,7 +290,7 @@ pub fn dependency_tree(cat: &Catalog, rel: &str) -> Vec<(String, String)> {
 /// The views that need the primary key of a table for their GROUP BY, and
 /// those that read them, each with what it depends on
 pub fn keyed_views(cat: &Catalog, info: &SessionInfo, table: u32, what: &str) -> Vec<(String, String)> {
-    let mut direct: Vec<&View> = cat.views.values().filter(|v| crate::functions::view_keys(cat, info, v).contains(&table)).collect();
+    let mut direct: Vec<&View> = cat.rules().filter(|v| crate::functions::view_keys(cat, info, v).contains(&table)).collect();
     direct.sort_by_key(|v| v.oid);
     let mut out: Vec<(String, String)> = Vec::new();
     for v in direct {
@@ -296,7 +305,7 @@ pub fn keyed_views(cat: &Catalog, info: &SessionInfo, table: u32, what: &str) ->
 
 /// The views that use column `col` of table `rel`
 pub fn views_using_column(cat: &Catalog, rel: &str, col: &str) -> Vec<String> {
-    dependent_views(cat, rel).into_iter().filter(|v| query_uses_column(&cat.views[v].query, col)).collect()
+    dependent_views(cat, rel).into_iter().filter(|v| cat.rule(v).is_some_and(|v| query_uses_column(&v.query, col))).collect()
 }
 
 /// Every view that depends on `rel`, directly or through other views, in
@@ -318,9 +327,13 @@ pub(crate) fn delete_row(storage: &Storage, txn: &Txn, name: &str) -> PgResult<(
     Ok(())
 }
 
-/// A view goes, with its triggers
+/// A view goes, with its triggers, or a materialized view
 pub(crate) fn drop_row(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str) -> PgResult<()> {
+    if let Some(t) = cat.tables.get(name) {
+        return crate::engine::remove_table(storage, txn, cat, t);
+    }
     if let Some(v) = cat.views.get(name) {
+        storage.mark_ddl(txn, v.oid)?;
         crate::trigger::relation_dropped(storage, txn, cat, v.oid)?;
     }
     delete_row(storage, txn, name)
@@ -338,7 +351,7 @@ fn check_check_option(cat: &Catalog, info: &SessionInfo, v: &View) -> PgResult<(
 
 /// `*` stands for the columns there are when the view is created, not for
 /// those its relations get later: write them into the stored query
-fn expand_stars(cat: &Catalog, info: &SessionInfo, c: &CreateViewStmt) -> PgResult<CreateViewStmt> {
+pub(crate) fn expand_stars(cat: &Catalog, info: &SessionInfo, c: &CreateViewStmt) -> PgResult<CreateViewStmt> {
     let mut c = c.clone();
     let parse = |sql: &str| match crate::parser::parse(sql).ok().and_then(|v| v.into_iter().next()) {
         Some(Statement::Select(q)) => Some(q),
@@ -396,7 +409,7 @@ pub fn create_view(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionIn
     }
     let existing = cat.views.get(&c.name);
     if existing.is_none() && crate::sequence::relation_taken(cat, &c.name) {
-        if c.or_replace && cat.tables.contains_key(&c.name) {
+        if c.or_replace && (cat.tables.contains_key(&c.name) || cat.sequences.contains_key(&c.name)) {
             return pg_err!(code::WRONG_OBJECT_TYPE, "\"{}\" is not a view", c.name);
         }
         return pg_err!(code::DUPLICATE_TABLE, "relation \"{}\" already exists", c.name);
@@ -450,57 +463,55 @@ pub fn write_view(storage: &Storage, txn: &Txn, v: &View) -> PgResult<()> {
 }
 
 /// The DETAIL lines and notices of views depending on `what`
-pub(crate) fn dependency_error(what: &str, verb: &str, deps: &[(String, String)]) -> PgError {
-    let lines: Vec<String> = deps.iter().map(|(v, on)| format!("view {} depends on {on}", crate::names::shown(v))).collect();
+pub(crate) fn dependency_error(cat: &Catalog, what: &str, verb: &str, deps: &[(String, String)]) -> PgError {
+    let lines: Vec<String> = deps.iter().map(|(v, on)| format!("{} depends on {on}", described(cat, v))).collect();
     PgError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot {verb} {what} because other objects depend on it"))
         .with_detail(lines.join("\n"))
         .with_hint("Use DROP ... CASCADE to drop the dependent objects too.")
 }
 
-/// DROP VIEW
-pub fn drop_views(storage: &Storage, txn: &Txn, cat: &Catalog, names: &[String], if_exists: bool, cascade: bool) -> PgResult<ExecResult> {
+/// DROP VIEW and DROP MATERIALIZED VIEW
+pub fn drop_views(storage: &Storage, txn: &Txn, cat: &Catalog, names: &[String], materialized: bool, if_exists: bool, cascade: bool) -> PgResult<ExecResult> {
     let mut notices = Vec::new();
     let mut found = Vec::new();
+    let kind = if materialized { "materialized view" } else { "view" };
     for n in names {
-        if cat.views.contains_key(n) {
+        if if materialized { cat.is_matview(n) } else { cat.views.contains_key(n) } {
             found.push(n.clone());
-        } else if let Some(b) = cat.broken.get(n).filter(|b| b.view) {
+        } else if let Some(b) = cat.broken.get(n).filter(|b| b.view && !materialized) {
             storage.mark_ddl(txn, b.oid)?;
             delete_row(storage, txn, n)?;
-        } else if cat.tables.contains_key(n) || cat.sequences.contains_key(n) {
-            let hint = if cat.tables.contains_key(n) { "Use DROP TABLE to remove a table." } else { "Use DROP SEQUENCE to remove a sequence." };
-            return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("\"{n}\" is not a view")).with_hint(hint));
+        } else if cat.tables.contains_key(n) || cat.views.contains_key(n) || cat.sequences.contains_key(n) {
+            return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("\"{n}\" is not a {kind}")).with_hint(crate::engine::drop_hint(cat, n)));
         } else if if_exists {
-            notices.push(("NOTICE", crate::engine::skipping(cat, "view", n)));
+            notices.push(("NOTICE", crate::engine::skipping(cat, kind, n)));
         } else {
-            return pg_err!(code::UNDEFINED_TABLE, "view \"{n}\" does not exist");
+            return pg_err!(code::UNDEFINED_TABLE, "{kind} \"{n}\" does not exist");
         }
     }
-    let mut extra: Vec<String> = Vec::new();
+    // (the notice has what depends on the last of them first)
+    let mut extra: Vec<Vec<String>> = Vec::new();
     for n in &found {
         let tree: Vec<(String, String)> = dependency_tree(cat, n).into_iter().filter(|d| !found.contains(&d.0)).collect();
         if tree.is_empty() {
             continue;
         }
         if !cascade {
-            return Err(dependency_error(&format!("view {}", crate::names::shown(n)), "drop", &tree));
+            return Err(dependency_error(cat, &described(cat, n), "drop", &tree));
         }
-        for (d, _) in tree {
-            if !extra.contains(&d) {
-                extra.push(d);
-            }
-        }
+        let new = tree.into_iter().map(|d| d.0).filter(|d| !extra.iter().any(|e| e.contains(d))).collect();
+        extra.push(new);
     }
+    let extra: Vec<String> = extra.into_iter().rev().flatten().collect();
     if !extra.is_empty() {
-        notices.push(("NOTICE", crate::engine::cascade_notice(&extra.iter().map(|v| format!("view {}", crate::names::shown(v))).collect::<Vec<_>>())));
+        notices.push(("NOTICE", crate::engine::cascade_notice(&extra.iter().map(|v| described(cat, v)).collect::<Vec<_>>())));
     }
     let gone: Vec<String> = found.iter().chain(&extra).cloned().collect();
-    crate::engine::drop_policies(storage, txn, cat, "view", &gone, cascade, &mut notices)?;
+    crate::engine::drop_policies(storage, txn, cat, kind, &gone, cascade, &mut notices)?;
     for n in found.iter().chain(&extra) {
-        storage.mark_ddl(txn, cat.views[n].oid)?;
         drop_row(storage, txn, cat, n)?;
     }
-    let mut r = ExecResult::command("DROP VIEW");
+    let mut r = ExecResult::command(if materialized { "DROP MATERIALIZED VIEW" } else { "DROP VIEW" });
     r.notices = notices;
     Ok(r)
 }
@@ -508,26 +519,23 @@ pub fn drop_views(storage: &Storage, txn: &Txn, cat: &Catalog, names: &[String],
 /// Views that block dropping `rel` (DROP TABLE); with CASCADE they are
 /// dropped and named in a notice
 pub fn drop_dependents(storage: &Storage, txn: &Txn, cat: &Catalog, rels: &[String], cascade: bool, notices: &mut Vec<(&'static str, String)>) -> PgResult<()> {
-    let mut all: Vec<String> = Vec::new();
+    let mut all: Vec<Vec<String>> = Vec::new();
     for r in rels {
         let deep: Vec<String> = dependent_views_deep(cat, r);
         if deep.is_empty() {
             continue;
         }
         if !cascade {
-            let kind = if cat.sequences.contains_key(r) { "sequence" } else { "table" };
-            return Err(dependency_error(&format!("{kind} {}", crate::names::shown(r)), "drop", &dependency_tree(cat, r)));
+            return Err(dependency_error(cat, &described(cat, r), "drop", &dependency_tree(cat, r)));
         }
-        for v in deep {
-            if !all.contains(&v) {
-                all.push(v);
-            }
-        }
+        let new = deep.into_iter().filter(|v| !all.iter().any(|e| e.contains(v))).collect();
+        all.push(new);
     }
+    let all: Vec<String> = all.into_iter().rev().flatten().collect();
     if all.is_empty() {
         return Ok(());
     }
-    notices.push(("NOTICE", crate::engine::cascade_notice(&all.iter().map(|v| format!("view {}", crate::names::shown(v))).collect::<Vec<_>>())));
+    notices.push(("NOTICE", crate::engine::cascade_notice(&all.iter().map(|v| described(cat, v)).collect::<Vec<_>>())));
     for v in &all {
         drop_row(storage, txn, cat, v)?;
     }

@@ -119,6 +119,9 @@ pub fn base(cat: &Catalog, info: &SessionInfo, c: &CreateTableStmt, notices: &mu
             }
             return Err(cat.missing(name));
         };
+        if p.matview.is_some() {
+            return Err(wrong_type(format!("inherited relation \"{bare}\" is not a table or foreign table")));
+        }
         if b.parents.contains(&p.oid) {
             return pg_err!(code::DUPLICATE_TABLE, "relation \"{bare}\" would be inherited from more than once");
         }
@@ -683,7 +686,7 @@ pub fn alter(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, a: &Al
 /// One action for the table alone
 fn run_one(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, oid: u32, act: &AlterAction, notices: &mut Vec<(&'static str, String)>) -> PgResult<()> {
     let t = cat.table_by_oid(oid).expect("the table is there");
-    let a = AlterTableStmt { view: false, only: true, table: t.name.clone(), if_exists: false, actions: vec![act.clone()] };
+    let a = AlterTableStmt { view: false, matview: false, only: true, table: t.name.clone(), if_exists: false, actions: vec![act.clone()] };
     notices.extend(crate::engine::alter_table(&db.storage, txn, cat, info, &a)?.notices);
     Ok(())
 }

@@ -58,3 +58,13 @@ create table one(id int primary key, a text); insert into one select g, repeat(m
 do $$ declare s int := 0; begin for i in 1..20 loop s := s + (select length(a) from one where id = i); end loop; raise notice '%', s; end $$;
 begin; vacuum one; select 1; rollback;
 drop table one;
+-- materialized views
+create table mt(id int primary key, a text); insert into mt select g, repeat(md5(g::text), 1000) from generate_series(1,5) g;
+create materialized view mv as select id, a || 'x' b from mt; create unique index on mv(id);
+select id, length(b), md5(b) from mv order by id;
+alter materialized view mv alter b set storage external;
+alter materialized view mv alter b set compression pglz;
+\d+ mv
+update mt set a = a || id where id > 3; refresh materialized view concurrently mv; select id, length(b), md5(b) from mv order by id;
+refresh materialized view mv; select id, length(b), md5(b) from mv order by id;
+drop materialized view mv; drop table mt;

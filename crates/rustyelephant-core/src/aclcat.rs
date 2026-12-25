@@ -393,10 +393,11 @@ pub fn finish(def: &RelDef, cat: &Catalog, sess: &SessionInfo, out: &mut Vec<Row
         "pg_language" => fill(out, CLASS_LANGUAGE, "lanowner", "lanacl"),
         "pg_database" => fill(out, CLASS_DATABASE, "datdba", "datacl"),
         "pg_tablespace" => fill(out, CLASS_TABLESPACE, "spcowner", "spcacl"),
-        "pg_tables" | "pg_views" | "pg_sequences" => {
+        "pg_tables" | "pg_views" | "pg_matviews" | "pg_sequences" => {
             let (name, owner) = match def.name {
                 "pg_tables" => ("tablename", "tableowner"),
                 "pg_views" => ("viewname", "viewowner"),
+                "pg_matviews" => ("matviewname", "matviewowner"),
                 _ => ("sequencename", "sequenceowner"),
             };
             let (Some(s), Some(n), Some(w)) = (at("schemaname"), at(name), at(owner)) else { return };

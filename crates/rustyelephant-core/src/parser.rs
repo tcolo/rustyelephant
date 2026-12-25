@@ -521,6 +521,10 @@ impl<'a> Parser<'a> {
                         CommentOn::Sequence(self.qualified_name()?)
                     } else if self.eat_kw("view") {
                         CommentOn::View(self.qualified_name()?)
+                    } else if self.is_kw("materialized") && self.is_kw_at(1, "view") {
+                        self.next();
+                        self.next();
+                        CommentOn::MatView(self.qualified_name()?)
                     } else if self.eat_kw("constraint") {
                         let name = self.ident()?;
                         self.expect_kw("on")?;
@@ -780,6 +784,14 @@ impl<'a> Parser<'a> {
                         }
                     }
                     Ok(Statement::Vacuum { vacuum, analyze, skip_locked, rels, only: alone })
+                }
+                "refresh" => {
+                    self.next();
+                    self.expect_kw("materialized")?;
+                    self.expect_kw("view")?;
+                    let concurrently = self.eat_kw("concurrently");
+                    let name = self.qualified_name()?;
+                    Ok(Statement::RefreshMatView { name, concurrently, with_data: self.with_data()? })
                 }
                 "reindex" => {
                     // ReindexStmt
@@ -1121,6 +1133,9 @@ impl<'a> Parser<'a> {
         self.i = k;
         self.first_name = None;
         let mut s = self.create_what(after)?;
+        if let Statement::CreateMatView(c) = &mut s {
+            c.unlogged = unlogged;
+        }
         if unlogged && matches!(&s, Statement::CreateTable(c) if c.partition_by.is_some()) {
             return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "partitioned tables cannot be unlogged"));
         }
@@ -1168,6 +1183,11 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("view") {
             return self.create_view(or_replace);
+        }
+        if !or_replace && self.is_kw("materialized") && self.is_kw_at(1, "view") {
+            self.next();
+            self.next();
+            return self.create_matview();
         }
         if self.is_kw("function") || self.is_kw("procedure") {
             return self.create_function(or_replace);
@@ -1334,12 +1354,7 @@ impl<'a> Parser<'a> {
         }
         let bound = if of.is_some() || (!parents.is_empty() && (self.is_kw("for") || self.is_kw("default"))) { Some(self.partition_bound()?) } else { None };
         let partition_by = if self.is_kw("partition") && self.is_kw_at(1, "by") { Some(self.partition_spec()?) } else { None };
-        if self.eat_kw("using") {
-            let m = self.label()?;
-            if m != "heap" {
-                return Err(PgError::new(code::UNDEFINED_OBJECT, format!("access method \"{m}\" does not exist")));
-            }
-        }
+        self.access_method()?;
         // rustyelephant extension, in stored definitions: COMMENTS (TABLE
         // 'x', COLUMN "c" 'y', CONSTRAINT "n" 'z', INDEX "i" 'w')
         let mut comments = Vec::new();
@@ -1380,7 +1395,16 @@ impl<'a> Parser<'a> {
             None
         };
         let on_commit = self.on_commit()?;
-        Ok(Statement::CreateTable(CreateTableStmt { name, loc: name_loc, on_commit, if_not_exists, columns, constraints, source, comments, likes, inherits, of, bound, partition_by, parents, options, replident }))
+        // the last of them: the query of a materialized view
+        let matview = if self.eat_kw("materialized") {
+            let empty = self.eat_kw("empty");
+            self.expect_kw("as")?;
+            let (q, sql) = self.query_with_text()?;
+            Some(Box::new((q, sql, !empty)))
+        } else {
+            None
+        };
+        Ok(Statement::CreateTable(CreateTableStmt { name, loc: name_loc, on_commit, if_not_exists, columns, constraints, source, comments, likes, inherits, of, bound, partition_by, parents, options, replident, matview }))
     }
 
     /// ColId or DEFAULT
@@ -2180,7 +2204,12 @@ impl<'a> Parser<'a> {
         }
         let is_index = self.eat_kw("index");
         let view = !is_index && self.eat_kw("view");
-        if !is_index && !view && !self.eat_kw("table") {
+        let matview = self.is_kw("materialized") && self.is_kw_at(1, "view");
+        if matview {
+            self.next();
+            self.next();
+        }
+        if !is_index && !view && !matview && !self.eat_kw("table") {
             return Err(self.statement_not_implemented("ALTER"));
         }
         let mut if_exists = false;
@@ -2221,13 +2250,13 @@ impl<'a> Parser<'a> {
                 self.expect_kw("to")?;
                 AlterAction::RenameColumn { from, to: self.ident()? }
             };
-            return Ok(Statement::AlterTable(AlterTableStmt { view, only, table, if_exists, actions: vec![action] }));
+            return Ok(Statement::AlterTable(AlterTableStmt { view, matview, only, table, if_exists, actions: vec![action] }));
         }
         if view && (self.is_kw("set") || self.is_kw("reset")) && self.peek_at(1) == &Token::LParen {
             let set = self.is_kw("set");
             self.next();
             let options = self.view_options(set)?;
-            return Ok(Statement::AlterTable(AlterTableStmt { view, only, table, if_exists, actions: vec![AlterAction::SetViewOptions { options }] }));
+            return Ok(Statement::AlterTable(AlterTableStmt { view, matview, only, table, if_exists, actions: vec![AlterAction::SetViewOptions { options }] }));
         }
         let mut actions = Vec::new();
         loop {
@@ -2236,7 +2265,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        Ok(Statement::AlterTable(AlterTableStmt { view, only, table, if_exists, actions }))
+        Ok(Statement::AlterTable(AlterTableStmt { view, matview, only, table, if_exists, actions }))
     }
 
     fn alter_action(&mut self, table: &str) -> PgResult<AlterAction> {
@@ -4169,6 +4198,56 @@ impl<'a> Parser<'a> {
         Ok(Statement::CreateView(Box::new(CreateViewStmt { name, temp_on: None, or_replace, columns, col_types, query, query_sql, check_option, invoker, barrier, defaults, comments })))
     }
 
+    /// CreateMatViewStmt, after CREATE [UNLOGGED] MATERIALIZED VIEW
+    fn create_matview(&mut self) -> PgResult<Statement> {
+        let mut if_not_exists = false;
+        if self.is_kw("if") && self.is_kw_at(1, "not") {
+            self.next();
+            self.next();
+            self.expect_kw("exists")?;
+            if_not_exists = true;
+        }
+        let name = self.qualified_name()?;
+        let columns = if self.peek() == &Token::LParen { self.paren_ident_list()? } else { vec![] };
+        self.access_method()?;
+        let options = self.table_options()?;
+        self.expect_kw("as")?;
+        if !(self.is_kw("select") || self.is_kw("values") || self.is_kw("with") || self.is_kw("table") || self.peek() == &Token::LParen) {
+            return Err(self.syntax_error());
+        }
+        let (query, query_sql) = self.query_with_text()?;
+        let with_data = self.with_data()?;
+        Ok(Statement::CreateMatView(Box::new(CreateMatViewStmt { name, if_not_exists, unlogged: false, columns, query, query_sql, with_data, options })))
+    }
+
+    fn query_with_text(&mut self) -> PgResult<(SelectStmt, String)> {
+        let start = self.toks[self.i].pos;
+        let query = self.select_stmt()?;
+        Ok((query, self.sql[start..self.toks[self.i].pos].trim().to_string()))
+    }
+
+    /// opt_with_data
+    fn with_data(&mut self) -> PgResult<bool> {
+        if !(self.is_kw("with") && (self.is_kw_at(1, "data") || (self.is_kw_at(1, "no") && self.is_kw_at(2, "data")))) {
+            return Ok(true);
+        }
+        self.next();
+        let data = !self.eat_kw("no");
+        self.expect_kw("data")?;
+        Ok(data)
+    }
+
+    /// table_access_method_clause
+    fn access_method(&mut self) -> PgResult<()> {
+        if self.eat_kw("using") {
+            let m = self.label()?;
+            if m != "heap" {
+                return Err(PgError::new(code::UNDEFINED_OBJECT, format!("access method \"{m}\" does not exist")));
+            }
+        }
+        Ok(())
+    }
+
     /// reloptions of a view: (check_option = local | cascaded), or just
     /// their names for RESET
     fn view_options(&mut self, values: bool) -> PgResult<Vec<(String, Option<String>)>> {
@@ -4310,6 +4389,10 @@ impl<'a> Parser<'a> {
             let _ = self.eat_kw("cascade") || self.eat_kw("restrict");
             return Ok(Statement::Policy(Box::new(PolicyStmt { name, table, cmd: PolicyCmd::Drop { if_exists } })));
         }
+        let matview = self.is_kw("materialized") && self.is_kw_at(1, "view");
+        if matview {
+            self.next();
+        }
         if self.eat_kw("view") {
             let mut if_exists = false;
             if self.eat_kw("if") {
@@ -4324,7 +4407,7 @@ impl<'a> Parser<'a> {
             if !cascade {
                 self.eat_kw("restrict");
             }
-            return Ok(Statement::DropView { names, if_exists, cascade });
+            return Ok(if matview { Statement::DropMatView { names, if_exists, cascade } } else { Statement::DropView { names, if_exists, cascade } });
         }
         if self.eat_kw("index") {
             self.eat_kw("concurrently");
@@ -4950,12 +5033,7 @@ impl<'a> Parser<'a> {
             return Err(self.syntax_error());
         }
         let query = self.select_stmt()?;
-        let mut with_data = true;
-        if self.is_kw("with") && (self.is_kw_at(1, "data") || (self.is_kw_at(1, "no") && self.is_kw_at(2, "data"))) {
-            self.next();
-            with_data = !self.eat_kw("no");
-            self.expect_kw("data")?;
-        }
+        let with_data = self.with_data()?;
         Ok(Statement::CreateTableAs { name, if_not_exists, columns, query: Box::new(query), with_data, select_into: false, on_commit, options })
     }
 

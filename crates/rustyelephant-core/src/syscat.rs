@@ -1391,9 +1391,10 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("reltype", o(crate::pgtype::row_type(tb.oid))),
                     ("relrowsecurity", b(crate::policy::flags(cat, tb.oid).0)),
                     ("relforcerowsecurity", b(crate::policy::flags(cat, tb.oid).1)),
-                    ("relkind", t(if tb.partitioned() { "p" } else { "r" })),
+                    ("relkind", t(if tb.partitioned() { "p" } else if tb.matview.is_some() { "m" } else { "r" })),
+                    ("relhasrules", b(tb.matview.is_some())),
                     ("relnatts", i2(tb.columns.len() as i64)),
-                    ("relispopulated", b(true)),
+                    ("relispopulated", b(tb.matview.as_ref().is_none_or(|m| m.populated))),
                     ("relreplident", t(tb.replident.to_string())),
                     ("reloptions", reloptions(&tb.options)),
                 ]);
@@ -2168,7 +2169,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     }
                 }
             }
-            for v in cat.views.values() {
+            for v in cat.rules() {
                 let mut all: Vec<u32> = crate::pgtype::named_in(&v.query_sql);
                 all.extend(v.columns.iter().filter_map(|c| users(&c.1)));
                 all.sort_unstable();
@@ -2259,8 +2260,10 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
             // a view: in its schema; its _RETURN rule belongs to it and
             // depends on the columns (or whole relations) its query uses
-            for v in cat.views.values() {
-                dep(1259, v.oid, 2615, ns_oid(cat, &v.name), 0, "n");
+            for v in cat.rules() {
+                if cat.views.contains_key(&v.name) {
+                    dep(1259, v.oid, 2615, ns_oid(cat, &v.name), 0, "n");
+                }
                 let r = rule_oid(v.oid);
                 dep(2618, r, 1259, v.oid, 0, "i");
                 // (check_functional_grouping())
@@ -2280,10 +2283,15 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                         continue;
                     };
                     let oid = cat.tables.get(&rel).map(|t| t.oid).or_else(|| cat.views.get(&rel).map(|w| w.oid)).unwrap();
+                    let mut used = false;
                     for (i, c) in cols.iter().enumerate() {
                         if crate::views::query_uses_column(&v.query, c) {
                             dep(2618, r, 1259, oid, i as i64 + 1, "n");
+                            used = true;
                         }
+                    }
+                    if !used {
+                        dep(2618, r, 1259, oid, 0, "n");
                     }
                 }
             }
@@ -2307,7 +2315,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     }
                 }
             }
-            for v in cat.views.values() {
+            for v in cat.rules() {
                 for g in crate::functions::view_calls(cat, sess, v) {
                     dep(2618, rule_oid(v.oid), 1255, g, 0, "n");
                 }
@@ -2563,7 +2571,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             push(vec![("oid", o(1664)), ("spcname", t("pg_global")), ("spcowner", o(ROLE_OID))]);
         }
         (PC, "pg_tables") => {
-            for tb in cat.tables.values() {
+            for tb in cat.tables.values().filter(|x| x.matview.is_none()) {
                 push(vec![("schemaname", t(names::schema_of(&tb.name))), ("tablename", t(names::bare(&tb.name))), ("tableowner", t(&user)), ("tablespace", Datum::Null), ("hasindexes", b(!table_indexes(tb).is_empty())), ("hastriggers", b(has_triggers(cat, tb.oid, Some(tb)))), ("rowsecurity", b(crate::policy::flags(cat, tb.oid).0))]);
             }
             for d in rels().iter().filter(|d| d.kind == 'r') {
@@ -2597,8 +2605,22 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 push(vec![("schemaname", t(names::schema_of(&v.name))), ("viewname", t(names::bare(&v.name))), ("viewowner", t(&user)), ("definition", t(crate::viewdef::viewdef(cat, sess, v, false)))]);
             }
         }
+        (PC, "pg_matviews") => {
+            for tb in cat.tables.values() {
+                let Some(m) = &tb.matview else { continue };
+                push(vec![
+                    ("schemaname", t(names::schema_of(&tb.name))),
+                    ("matviewname", t(names::bare(&tb.name))),
+                    ("matviewowner", t(&user)),
+                    ("tablespace", Datum::Null),
+                    ("hasindexes", b(!table_indexes(tb).is_empty())),
+                    ("ispopulated", b(m.populated)),
+                    ("definition", t(crate::viewdef::viewdef(cat, sess, &m.view, false))),
+                ]);
+            }
+        }
         (PC, "pg_rewrite") => {
-            for v in cat.views.values() {
+            for v in cat.rules() {
                 push(vec![
                     ("oid", o(rule_oid(v.oid))),
                     ("rulename", t("_RETURN")),
@@ -2665,7 +2687,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
         }
         (IS, "tables") => {
-            for tb in cat.tables.values().filter(|x| own_or_shared(sess, &x.name)) {
+            for tb in cat.tables.values().filter(|x| x.matview.is_none() && own_or_shared(sess, &x.name)) {
                 push(vec![
                     ("table_catalog", t(&db)),
                     ("table_schema", t(names::schema_of(&tb.name))),
@@ -2709,7 +2731,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
         }
         (IS, "columns") => {
-            for tb in cat.tables.values().filter(|x| own_or_shared(sess, &x.name)) {
+            for tb in cat.tables.values().filter(|x| x.matview.is_none() && own_or_shared(sess, &x.name)) {
                 for (i, c) in tb.columns.iter().enumerate() {
                     let mut r = info_column(&db, names::schema_of(&tb.name), names::bare(&tb.name), i + 1, &c.name, &c.ty, !c.not_null, default_expr_in(tb, i + 1, false, true));
                     if c.generated.is_some() {
@@ -3699,7 +3721,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                 let n = args[0].to_text().unwrap_or_default();
                 let n = names::find(cat, &names::enter(cat, sess), &names::from_text(&n)?);
                 system = lookup(&n);
-                match cat.views.get(&n) {
+                match cat.rule(&n) {
                     _ if system.is_some() => None,
                     Some(v) => Some(v),
                     None if names::relation_there(cat, &n) => None,
@@ -3707,7 +3729,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                 }
             } else {
                 system = by_oid(oid_arg(0));
-                cat.views.values().find(|v| v.oid == oid_arg(0))
+                cat.rules().find(|v| v.oid == oid_arg(0))
             };
             // a wrap column argument means pretty printing
             let pretty = match args.get(1) {
@@ -3727,7 +3749,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
         }
         F::GetRuleDef => {
             let pretty = args.get(1).is_some_and(|d| *d == Datum::Bool(true));
-            match cat.views.values().find(|v| rule_oid(v.oid) == oid_arg(0)) {
+            match cat.rules().find(|v| rule_oid(v.oid) == oid_arg(0)) {
                 Some(v) => {
                     let rel = rel_name(&v.name, pretty);
                     let body = crate::viewdef::viewdef(cat, sess, v, pretty);
@@ -4441,6 +4463,7 @@ mod tests {
             pk_invalid: false,
             options: vec![],
             replident: 'd',
+            matview: None,
         };
         cat.tables.insert(tb.name.clone(), tb);
         cat.add_owned_sequences();

@@ -155,7 +155,7 @@ fn schema_elements(elements: &[(Statement, Loc)], name: &str) -> PgResult<Vec<St
                 list.retain(|t| t.fk.is_none());
             }
             for k in keys {
-                out.push((5, Statement::AlterTable(AlterTableStmt { view: false, only: false, table: c.name.clone(), if_exists: false, actions: vec![AlterAction::AddConstraint(k)] })));
+                out.push((5, Statement::AlterTable(AlterTableStmt { view: false, matview: false, only: false, table: c.name.clone(), if_exists: false, actions: vec![AlterAction::AddConstraint(k)] })));
             }
             // it is not what the text says any more
             c.source.clear();
@@ -249,7 +249,15 @@ pub enum Object {
 
 /// The description of a table or view
 pub fn relation_described(cat: &Catalog, key: &str) -> String {
-    format!("{} {}", if cat.views.contains_key(key) { "view" } else { "table" }, names::shown(key))
+    crate::views::described(cat, key)
+}
+
+/// A view or a materialized view among what depends on something
+fn rule_object(cat: &Catalog, key: String) -> (u32, Object) {
+    match cat.tables.get(&key) {
+        Some(t) => (t.oid, Object::Table(key)),
+        None => (cat.views.get(&key).map_or(0, |v| v.oid), Object::View(key)),
+    }
 }
 
 struct Found<'a> {
@@ -264,7 +272,7 @@ impl Found<'_> {
     fn describe(&self, o: &Object) -> String {
         match o {
             Object::Schema(s) => format!("schema {}", crate::pgcat::quote_identifier(s)),
-            Object::Table(k) => format!("table {}", names::shown(k)),
+            Object::Table(k) => relation_described(self.cat, k),
             Object::View(k) => format!("view {}", names::shown(k)),
             Object::Sequence(k) => format!("sequence {}", names::shown(k)),
             Object::Function(o) => self.cat.functions.get(o).map_or(String::new(), |f| format!("function {}", f.signature())),
@@ -273,9 +281,9 @@ impl Found<'_> {
             Object::OpMember(_) => String::new(),
             Object::Statistics(o) => crate::statext::by_oid(self.cat, *o).map_or(String::new(), |s| s.describe()),
             Object::Operator(o) => format!("operator {}", crate::operatorcmds::format(*o).unwrap_or_default()),
-            Object::Column(t, c) => format!("column {} of table {}", crate::pgcat::quote_identifier(c), names::shown(t)),
+            Object::Column(t, c) => format!("column {} of {}", crate::pgcat::quote_identifier(c), relation_described(self.cat, t)),
             Object::Attribute(o, c) => format!("column {} of composite type {}", crate::pgcat::quote_identifier(c), crate::pgcat::format_type_be(*o)),
-            Object::Default(t, c) => format!("default value for column {} of table {}", crate::pgcat::quote_identifier(c), names::shown(t)),
+            Object::Default(t, c) => format!("default value for column {} of {}", crate::pgcat::quote_identifier(c), relation_described(self.cat, t)),
             Object::Constraint(t, c) => format!("constraint {} on table {}", crate::pgcat::quote_identifier(c), names::shown(t)),
             Object::Index(t, i) => format!("index {}", names::shown(&names::beside(t, i))),
             Object::Policy(t, p) => format!("policy {} on table {}", crate::pgcat::quote_identifier(p), names::shown(t)),
@@ -312,9 +320,9 @@ impl Found<'_> {
             v.extend(t.checks.iter().filter(|c| own(&c.expr)).map(|c| (t.oid, Object::Constraint(t.name.clone(), c.name.clone()))));
             v.extend(t.indexes.iter().filter(|i| i.exprs().any(in_expr) && !goes(i)).map(|i| (i.oid, Object::Index(t.name.clone(), i.name.clone()))));
         }
-        for w in cat.views.values() {
+        for w in cat.rules() {
             if w.query_sql.contains(&token) || w.columns.iter().any(|c| uses(&c.1)) && w.oid != crate::pgtype::relation_of(oid).unwrap_or(0) {
-                v.push((w.oid, Object::View(w.name.clone())));
+                v.push(rule_object(cat, w.name.clone()));
             }
         }
         v.extend(cat.functions.values().filter(|f| crate::functions::uses_type(f, oid)).map(|f| (f.oid, Object::Function(f.oid))));
@@ -342,7 +350,7 @@ impl Found<'_> {
         let cat = self.cat;
         let mut v: Vec<(u32, Object)> = Vec::new();
         let functions = |rel: &str| crate::functions::functions_using(cat, rel).into_iter().map(|f| (f.oid, Object::Function(f.oid))).collect::<Vec<_>>();
-        let views = |rel: &str| crate::views::dependent_views(cat, rel).into_iter().map(|n| (cat.views[&n].oid, Object::View(n))).collect::<Vec<_>>();
+        let views = |rel: &str| crate::views::dependent_views(cat, rel).into_iter().map(|n| rule_object(cat, n)).collect::<Vec<_>>();
         let defaults = |seq: &str| {
             let of = |(t, ci): (String, usize)| {
                 let tb = &cat.tables[&t];
@@ -372,7 +380,7 @@ impl Found<'_> {
                     v.push((m, Object::Type(m)));
                 }
             }
-            Object::Column(t, c) => v.extend(crate::views::views_using_column(cat, t, c).into_iter().map(|n| (cat.views[&n].oid, Object::View(n)))),
+            Object::Column(t, c) => v.extend(crate::views::views_using_column(cat, t, c).into_iter().map(|n| rule_object(cat, n))),
             Object::Table(k) => {
                 v.extend(cat.tables.get(k).into_iter().flat_map(|t| cat.children_of(t.oid)).map(|c| (c.oid, Object::Table(c.name.clone()))));
                 v.extend(views(k));
@@ -419,7 +427,7 @@ impl Found<'_> {
                 v.extend(cat.operators.iter().filter(|x| [x.row.code, x.rest, x.join].contains(o)).map(|x| (x.row.oid, Object::Operator(x.row.oid))));
                 for d in crate::functions::dependents(cat, self.info, *o) {
                     v.push(match d {
-                        Dependent::View(n) => (cat.views[&n].oid, Object::View(n)),
+                        Dependent::View(n) => rule_object(cat, n),
                         Dependent::Function(f) => (f.oid, Object::Function(f.oid)),
                         Dependent::Relation(t) => (cat.tables.get(&t).map_or(0, |t| t.oid), Object::Table(t)),
                         Dependent::Index(t, i) => (cat.tables.get(&t).and_then(|t| t.indexes.iter().find(|x| x.name == i)).map_or(0, |i| i.oid), Object::Index(t, i)),
@@ -555,9 +563,10 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
         }
         let cat = db.catalog(txn, info)?;
         let (if_exists, cascade) = (true, true);
-        let table = |t: &String, a: AlterAction| Statement::AlterTable(AlterTableStmt { view: false, only: false, table: t.clone(), if_exists, actions: vec![a] });
+        let table = |t: &String, a: AlterAction| Statement::AlterTable(AlterTableStmt { view: false, matview: false, only: false, table: t.clone(), if_exists, actions: vec![a] });
         let s = match o {
             Object::View(k) if cat.views.contains_key(k) => Statement::DropView { names: vec![k.clone()], if_exists, cascade },
+            Object::Table(k) if cat.is_matview(k) => Statement::DropMatView { names: vec![k.clone()], if_exists, cascade },
             Object::Table(k) if cat.tables.contains_key(k) => Statement::DropTable { names: vec![k.clone()], if_exists, cascade },
             Object::Sequence(k) if cat.sequences.contains_key(k) => Statement::DropSequence { names: vec![k.clone()], if_exists, cascade },
             Object::Function(f) => {
@@ -668,12 +677,13 @@ pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, list: &
     }
     // each kind takes what depends on it along
     let here = |k: &String| gone.iter().any(|g| names::schema_of(k) == *g);
-    for step in 0..6 {
+    for step in [0, 6, 1, 2, 3, 4, 5] {
         let cat = db.catalog(txn, info)?;
         let (if_exists, cascade) = (false, true);
         let views = cat.views.keys().chain(cat.broken.iter().filter(|b| b.1.view).map(|b| b.0));
         let s = match step {
             0 => Statement::DropView { names: views.filter(|k| here(k)).cloned().collect(), if_exists, cascade },
+            6 => Statement::DropMatView { names: cat.tables.values().filter(|t| t.matview.is_some() && here(&t.name)).map(|t| t.name.clone()).collect(), if_exists, cascade },
             1 => Statement::DropTable { names: cat.tables.keys().chain(cat.broken.iter().filter(|b| !b.1.view).map(|b| b.0)).filter(|k| here(k)).cloned().collect(), if_exists, cascade },
             2 => Statement::DropSequence { names: cat.sequences.keys().filter(|k| here(k)).cloned().collect(), if_exists, cascade },
             3 => {
@@ -699,7 +709,7 @@ pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, list: &
                 continue;
             }
         };
-        if matches!(&s, Statement::DropView { names, .. } | Statement::DropTable { names, .. } | Statement::DropSequence { names, .. } if names.is_empty()) {
+        if matches!(&s, Statement::DropView { names, .. } | Statement::DropMatView { names, .. } | Statement::DropTable { names, .. } | Statement::DropSequence { names, .. } if names.is_empty()) {
             continue;
         }
         utility_inside(db, txn, &cat, info, &s, &[], &[], ri).expect("a command that defines something")?;
@@ -807,6 +817,14 @@ impl Renames {
             }
             for m in t.indexes.iter_mut().filter_map(|i| i.more.as_mut()) {
                 changed |= std::sync::Arc::make_mut(m).each_expr_mut().map(|e| self.expr(e)).fold(false, |a, b| a | b);
+            }
+            if let Some(m) = &t.matview
+                && let Some(sql) = rewrite(&m.view.query_sql, false, &mut { self })?
+            {
+                let mut m = (**m).clone();
+                m.view.query_sql = sql;
+                t.matview = Some(Arc::new(m));
+                changed = true;
             }
             if changed {
                 storage.mark_ddl(txn, t.oid)?;
@@ -973,7 +991,7 @@ pub fn rename_function(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Sessi
     // the stored calls of functions with its name cannot be told apart
     let twins = cat.functions.values().any(|o| o.oid != f.oid && o.name == f.name);
     if twins && let Some(d) = crate::functions::dependents(cat, info, f.oid).iter().find(|d| !matches!(d, Dependent::Trigger(..))) {
-        return pg_err!(code::FEATURE_NOT_SUPPORTED, "renaming one of several functions named \"{}\" that {} uses is not implemented yet", f.name, d.describe());
+        return pg_err!(code::FEATURE_NOT_SUPPORTED, "renaming one of several functions named \"{}\" that {} uses is not implemented yet", f.name, d.describe(cat));
     }
     let mut r = Renames::default();
     r.function(f, to);

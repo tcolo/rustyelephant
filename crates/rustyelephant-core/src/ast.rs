@@ -81,6 +81,10 @@ pub enum Statement {
     /// CREATE [OR REPLACE] [TEMP] VIEW name [(columns)] AS query
     /// [WITH [CASCADED | LOCAL] CHECK OPTION]
     CreateView(Box<CreateViewStmt>),
+    CreateMatView(Box<CreateMatViewStmt>),
+    /// REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA]
+    RefreshMatView { name: String, concurrently: bool, with_data: bool },
+    DropMatView { names: Vec<String>, if_exists: bool, cascade: bool },
     /// DROP VIEW [IF EXISTS] names [CASCADE | RESTRICT]
     DropView { names: Vec<String>, if_exists: bool, cascade: bool },
     /// DROP SEQUENCE [IF EXISTS] names [CASCADE | RESTRICT]
@@ -757,6 +761,9 @@ pub struct CreateTableStmt {
     pub options: Vec<crate::reloptions::RelOption>,
     /// stored definitions: REPLICA IDENTITY FULL, NOTHING or by an INDEX
     pub replident: Option<char>,
+    /// stored definitions: MATERIALIZED [EMPTY] AS query, the query and its
+    /// text, and is it populated
+    pub matview: Option<Box<(SelectStmt, String, bool)>>,
 }
 
 /// TableLikeClause: LIKE table INCLUDING ...
@@ -909,6 +916,20 @@ pub enum AlterSeqAction {
     Schema(String),
 }
 
+/// CreateMatViewStmt
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateMatViewStmt {
+    pub name: String,
+    pub if_not_exists: bool,
+    pub unlogged: bool,
+    pub columns: Vec<String>,
+    pub query: SelectStmt,
+    /// the query as written
+    pub query_sql: String,
+    pub with_data: bool,
+    pub options: Vec<crate::reloptions::RelOption>,
+}
+
 /// ViewStmt
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateViewStmt {
@@ -955,6 +976,7 @@ pub enum CommentOn {
     Index(String),
     Sequence(String),
     View(String),
+    MatView(String),
     /// CONSTRAINT name ON table
     Constraint(String, String),
     Schema(String),
@@ -1500,6 +1522,8 @@ pub enum AlterFunctionAction {
 pub struct AlterTableStmt {
     /// written as ALTER VIEW
     pub view: bool,
+    /// written as ALTER MATERIALIZED VIEW
+    pub matview: bool,
     pub only: bool,
     pub table: String,
     pub if_exists: bool,

@@ -983,7 +983,7 @@ impl Ctx {
                     let real = crate::names::bare(name).to_string();
                     each(alias, Some(&real));
                 }
-                DFrom::Sub { alias, .. } => {
+                DFrom::Sub { alias, .. } | DFrom::Values { alias, .. } => {
                     let mut a = Some(std::mem::take(alias));
                     each(&mut a, None);
                     *alias = a.unwrap_or_default();
@@ -1074,6 +1074,12 @@ impl Ctx {
         if self.pretty_indent() {
             self.indent += PRETTYINDENT_STD;
             self.buf.push(' ');
+        }
+        if let [DFrom::Values { rows, .. }] = q.from.as_slice()
+            && q.simple_values
+        {
+            self.values_def(rows);
+            return;
         }
         self.buf.push_str("SELECT");
         match &q.distinct {
@@ -1399,6 +1405,11 @@ impl Ctx {
                 self.buf.push_str(&format!(" {}", quote_identifier(alias)));
                 self.column_alias_list(col_aliases);
             }
+            DFrom::Values { rows, alias } => {
+                self.buf.push('(');
+                self.values_def(rows);
+                self.buf.push_str(&format!(") {}", quote_identifier(alias)));
+            }
             DFrom::Func { expr, alias, col_aliases, ordinality, lateral } => {
                 if *lateral {
                     self.buf.push_str("LATERAL ");
@@ -1528,6 +1539,21 @@ impl Ctx {
                     self.context_keyword(")", 0, 0, 0);
                 }
             }
+        }
+    }
+
+    /// get_values_def()
+    fn values_def(&mut self, rows: &[Vec<Node>]) {
+        self.buf.push_str("VALUES ");
+        for (i, r) in rows.iter().enumerate() {
+            self.buf.push_str(if i > 0 { ", (" } else { "(" });
+            for (k, n) in r.iter().enumerate() {
+                if k > 0 {
+                    self.buf.push(',');
+                }
+                self.rule_expr(n, false);
+            }
+            self.buf.push(')');
         }
     }
 

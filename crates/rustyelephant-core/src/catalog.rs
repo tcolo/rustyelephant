@@ -400,6 +400,17 @@ pub struct Table {
     pub options: Vec<crate::reloptions::RelOption>,
     /// relreplident
     pub replident: char,
+    /// it is a materialized view
+    pub matview: Option<std::sync::Arc<MatView>>,
+}
+
+/// What a materialized view (relkind 'm') has beyond a table
+#[derive(Debug, Clone)]
+pub struct MatView {
+    /// its query; the name, oid and columns are the table's
+    pub view: View,
+    /// relispopulated
+    pub populated: bool,
 }
 
 /// A view (relkind 'v'): its query, rebound wherever the view is used
@@ -681,6 +692,19 @@ impl Catalog {
     pub fn index_owner(&self, key: &str) -> Option<&Table> {
         let (schema, name) = (crate::names::schema_of(key), crate::names::bare(key));
         self.tables.values().find(|t| crate::names::schema_of(&t.name) == schema && (t.indexes.iter().any(|i| i.name == name) || t.unique.iter().any(|u| u.primary && u.name == name)))
+    }
+
+    /// A view, or a materialized view as one: what has a _RETURN rule
+    pub fn rule(&self, key: &str) -> Option<&View> {
+        self.views.get(key).or_else(|| self.tables.get(key)?.matview.as_ref().map(|m| &m.view))
+    }
+
+    pub fn rules(&self) -> impl Iterator<Item = &View> {
+        self.views.values().chain(self.tables.values().filter_map(|t| t.matview.as_ref().map(|m| &m.view)))
+    }
+
+    pub fn is_matview(&self, key: &str) -> bool {
+        self.tables.get(key).is_some_and(|t| t.matview.is_some())
     }
 
     /// The columns of a table or view

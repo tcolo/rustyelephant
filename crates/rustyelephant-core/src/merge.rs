@@ -65,6 +65,9 @@ pub(crate) fn analyze<'c>(b: &mut Binder, cat: &'c Catalog, m: &MergeStmt) -> Pg
         }
     }
     let rel = TargetRel::open(cat, &m.table).map_err(|e| errpos(e, m.table_loc.get()))?;
+    if matches!(rel, TargetRel::Table(t) if t.matview.is_some()) {
+        return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("cannot execute MERGE on relation \"{}\"", rel.name())).with_detail("This operation is not supported for materialized views."));
+    }
     rel.push_scope(b, m.alias.as_deref());
     let mode = m.when.iter().fold(0, |p, w| {
         p | match w.action {

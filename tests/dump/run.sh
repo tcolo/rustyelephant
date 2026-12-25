@@ -61,9 +61,11 @@ for f in custom dir inserts colinserts split; do
   case $f in
     custom) pg_restore $O -d postgres "$OUT/custom.dump" 2> "$OUT/r-$f.err" ;;
     dir) pg_restore -j 2 $O -d postgres "$OUT/dir.dump" 2> "$OUT/r-$f.err" ;;
-    # --disable-triggers enables all of them at the end: back to what they were
+    # --disable-triggers enables all of them at the end: back to what they
+    # were. Neither dump refreshes the materialized views
     split) { psql -X -q $O -d postgres -f "$OUT/schema-only.sql" && psql -X -q $O -d postgres -f "$OUT/data-only.sql" &&
-      psql -X -q $O -d postgres -c "ALTER TABLE watched DISABLE TRIGGER g_off, ENABLE REPLICA TRIGGER h_replica, ENABLE ALWAYS TRIGGER i_always"; } > /dev/null 2> "$OUT/r-$f.err" ;;
+      psql -X -q $O -d postgres -c "ALTER TABLE watched DISABLE TRIGGER g_off, ENABLE REPLICA TRIGGER h_replica, ENABLE ALWAYS TRIGGER i_always" &&
+      psql -X -q $O -d postgres -f <(grep '^REFRESH' "$OUT/ref.sql"); } > /dev/null 2> "$OUT/r-$f.err" ;;
     *) psql -X -q $O -d postgres -f "$OUT/$f.sql" > /dev/null 2> "$OUT/r-$f.err" ;;
   esac
   pg_dump $O postgres > "$OUT/r-$f.sql" 2>> "$OUT/r-$f.err"

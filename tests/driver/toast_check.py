@@ -98,7 +98,7 @@ def differ():
                 sql.append(what)
                 if what in ("commit;", "rollback;"):
                     depth = 0
-        elif k < 0.83:
+        elif k < 0.83 and not depth:  # (PostgreSQL refuses it while a cursor is open)
             sql.append(f"alter table {t} alter {pick(['a', 'b'])} set storage {pick(['main', 'external', 'extended'])};")
         elif k < 0.84:
             sql.append(pick([f"truncate {t};", f"alter table {t} add column z{len(sql)} int default 1;", f"vacuum {t};", "checkpoint;", f"alter table {t} set (toast_tuple_target = {pick([128, 1000, 4000])});"]))

@@ -830,6 +830,13 @@ fn statement_locks(cat: &Catalog, stmt: &Statement) -> Vec<(u32, LockMode)> {
             crate::parse_cte::statement_references(stmt).iter().for_each(|n| relation(cat, n, LockMode::AccessShare, 0, &mut out));
         }
         Statement::Explain { stmt, .. } => return statement_locks(cat, stmt),
+        Statement::CreateMatView(c) => of_query(&c.query, &mut out),
+        Statement::RefreshMatView { name, concurrently, .. } => {
+            relation(cat, name, if *concurrently { LockMode::Exclusive } else { LockMode::AccessExclusive }, 0, &mut out);
+            if let Some(m) = cat.tables.get(name).and_then(|t| t.matview.as_ref()) {
+                of_query(&m.view.query, &mut out);
+            }
+        }
         Statement::Copy(c) => {
             if let Some(t) = &c.table {
                 relation(cat, t, if c.is_from { LockMode::RowExclusive } else { LockMode::AccessShare }, 0, &mut out);
@@ -873,6 +880,14 @@ fn lock_tables(db: &Database, txn: &Txn, info: &SessionInfo, names: &[(String, c
         while let Some((n, role)) = todo.pop() {
             loop {
                 let oid = match (cat.tables.get(&n), cat.views.get(&n)) {
+                    (Some(t), _) if t.matview.is_some() => {
+                        // (LockViewRecurse_walker() passes over those that a
+                        // view reads)
+                        if !done.is_empty() {
+                            break;
+                        }
+                        return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("cannot lock relation \"{n}\"")).with_detail("This operation is not supported for materialized views."));
+                    }
                     (Some(t), _) => t.oid,
                     (_, Some(v)) => {
                         let q = Statement::Select(Box::new(v.query.clone()));
@@ -956,6 +971,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             Statement::AlterTable(a) => ("ALTER TABLE", std::slice::from_ref(&a.table)),
             Statement::CreateIndex(c) => ("CREATE INDEX", std::slice::from_ref(&c.table)),
             Statement::DropTable { names, .. } => ("DROP TABLE", names),
+            Statement::DropMatView { names, .. } => ("DROP MATERIALIZED VIEW", names),
             Statement::Truncate { names, .. } => ("TRUNCATE", names),
             _ => ("", &[]),
         };
@@ -966,11 +982,19 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
         let new = match stmt {
             Statement::CreateTable(CreateTableStmt { name, .. }) | Statement::CreateTableAs { name, .. } | Statement::CreateSequence { name, .. } => Some(name),
             Statement::CreateView(c) => Some(&c.name),
+            Statement::CreateMatView(c) => Some(&c.name),
             Statement::CreateFunction(c) => Some(&c.name),
             Statement::CreateType { name, .. } => Some(name),
             Statement::CreateStats(c) => c.name.as_ref(),
             _ => None,
         };
+        if info.me.restricted && new.is_some_and(|n| names::in_temp(n)) {
+            match stmt {
+                Statement::CreateTable(_) | Statement::CreateTableAs { .. } | Statement::CreateView(_) | Statement::CreateSequence { .. } => return pg_err!(code::INSUFFICIENT_PRIVILEGE, "cannot create temporary table within security-restricted operation"),
+                Statement::CreateType { .. } => return pg_err!(code::INSUFFICIENT_PRIVILEGE, "cannot create a type in a temporary schema within security-restricted operation"),
+                _ => {}
+            }
+        }
         if new.is_some_and(|n| names::in_temp(n) && !cat.schemas.contains_key(names::schema_of(n))) {
             crate::schema::create_temp(storage, txn, info)?;
         }
@@ -988,8 +1012,23 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
         {
             crate::typecmds::check_relation(storage, txn, cat, &v.name)?;
         }
+        if let Statement::CreateMatView(v) = stmt
+            && !cat.relation_exists(&v.name)
+        {
+            crate::typecmds::check_relation(storage, txn, cat, &v.name)?;
+        }
         // so has anything that uses the row type to go with it
+        if let Statement::DropMatView { names, cascade, .. } = stmt
+            && names.iter().all(|n| cat.is_matview(n))
+            && crate::schema::row_types_used(cat, info, names)
+        {
+            let mut r = ExecResult::command("DROP MATERIALIZED VIEW");
+            let roots = names.iter().map(|n| crate::schema::Object::Table(n.clone())).collect::<Vec<_>>();
+            crate::schema::drop_objects(db, txn, cat, info, &roots, *cascade, ri, &mut r.notices)?;
+            return Ok(r);
+        }
         if let Statement::DropTable { names, cascade, .. } | Statement::DropView { names, cascade, .. } = stmt
+            && !names.iter().any(|n| cat.is_matview(n))
             && (crate::schema::row_types_used(cat, info, names) || matches!(stmt, Statement::DropTable { .. }) && names.iter().filter_map(|n| cat.tables.get(n)).any(|t| cat.children_of(t.oid).any(|c| !names.contains(&c.name))) && names.iter().all(|n| cat.tables.contains_key(n)))
         {
             let view = matches!(stmt, Statement::DropView { .. });
@@ -1024,6 +1063,9 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             Statement::DropSchema { names, if_exists, cascade } => crate::schema::drop(db, txn, cat, info, names, *if_exists, *cascade, ri),
             Statement::AlterSchema { name, rename, .. } => crate::schema::alter(storage, txn, cat, info, name, rename.as_deref()),
             Statement::CreateTable(c) => {
+                if c.matview.is_some() {
+                    return pg_err!(code::SYNTAX_ERROR, "syntax error at or near \"MATERIALIZED\"");
+                }
                 let there = cat.relation_exists(&c.name);
                 let (expanded, (indexes, statistics)) = if c.likes.is_empty() || (there && c.if_not_exists) { (None, (vec![], vec![])) } else { crate::like::expand(cat, info, c).map(|(c, i, s)| (Some(c), (i, s)))? };
                 let c = expanded.as_ref().unwrap_or(c);
@@ -1057,26 +1099,21 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                 if columns.len() > q.columns.len() {
                     return pg_err!(code::SYNTAX_ERROR, "too many column names were specified");
                 }
-                let mut defs = Vec::new();
+                let mut defs: Vec<(String, DataType)> = Vec::new();
                 for (i, c) in q.columns.iter().enumerate() {
                     let cname = columns.get(i).cloned().unwrap_or_else(|| c.name.clone());
-                    if defs.iter().any(|(n, _): &(String, String)| *n == cname) {
+                    if defs.iter().any(|(n, _)| *n == cname) {
                         return pg_err!(code::DUPLICATE_COLUMN, "column \"{cname}\" specified more than once");
                     }
                     crate::acl::check_type(cat, info, &c.ty)?;
                     let ty = match &c.ty {
-                        DataType::Unknown => "text".to_string(),
+                        DataType::Unknown => DataType::Text,
                         t @ (DataType::Void | DataType::Record) => return pg_err!("42P16", "column \"{cname}\" has pseudo-type {}", t.name()),
-                        DataType::Char(0) => "bpchar".to_string(),
-                        t => t.stored(),
+                        t => t.clone(),
                     };
                     defs.push((cname, ty));
                 }
-                let cols: Vec<String> = defs.iter().map(|(n, t)| format!("{} {t}", quote_ident(n))).collect();
-                let sql = format!("CREATE TABLE {} ({})", quote_ident(name), cols.join(", "));
-                let Some(Statement::CreateTable(mut c)) = crate::parser::parse(&sql)?.into_iter().next() else {
-                    return pg_err!(code::INTERNAL_ERROR, "could not build the table for CREATE TABLE AS");
-                };
+                let mut c = table_of_columns(name, &defs)?;
                 c.on_commit = *on_commit;
                 c.options = options.clone();
                 create_table(storage, txn, cat, info, &c)?;
@@ -1112,11 +1149,14 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             Statement::Comment { on: crate::ast::CommentOn::Trigger(name, table), text } => crate::trigger::comment(storage, txn, cat, name, table, text.as_deref().filter(|t| !t.is_empty())),
             Statement::Comment { on: crate::ast::CommentOn::Function(kind, name), text } => crate::functions::comment(storage, txn, cat, *kind, name, text.clone().filter(|t| !t.is_empty())),
             Statement::CreateView(c) => crate::views::create_view(storage, txn, cat, info, c),
-            Statement::DropView { names, if_exists, cascade } => {
+            Statement::CreateMatView(c) => crate::matview::create(db, txn, cat, info, c, ri),
+            Statement::RefreshMatView { name, concurrently, with_data } => crate::matview::refresh(db, txn, cat, info, name, *concurrently, *with_data, ri),
+            Statement::DropView { names, if_exists, cascade } | Statement::DropMatView { names, if_exists, cascade } => {
+                let materialized = matches!(stmt, Statement::DropMatView { .. });
                 let mut notices = vec![];
-                let known: Vec<String> = names.iter().filter(|n| cat.views.contains_key(*n)).cloned().collect();
+                let known: Vec<String> = names.iter().filter(|n| if materialized { cat.is_matview(n) } else { cat.views.contains_key(*n) }).cloned().collect();
                 crate::functions::drop_dependents(storage, txn, cat, info, &known, *cascade, &mut notices)?;
-                let mut r = crate::views::drop_views(storage, txn, cat, names, *if_exists, *cascade)?;
+                let mut r = crate::views::drop_views(storage, txn, cat, names, materialized, *if_exists, *cascade)?;
                 r.notices.splice(0..0, notices);
                 Ok(r)
             }
@@ -1124,8 +1164,14 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             Statement::CreateSequence { name, if_not_exists, options, .. } => crate::sequence::create_sequence(storage, txn, cat, name, *if_not_exists, options),
             Statement::AlterSequence { name, if_exists, action } => crate::sequence::alter_sequence(storage, txn, cat, info, name, *if_exists, action),
             Statement::DropSequence { names, if_exists, cascade } => crate::sequence::drop_sequences(storage, txn, cat, names, *if_exists, *cascade),
-            Statement::AlterTable(a) if crate::inherit::concerns(cat, a) => crate::inherit::alter(db, txn, cat, info, a),
-            Statement::AlterTable(a) => alter_table(storage, txn, cat, info, a),
+            Statement::AlterTable(a) => {
+                crate::matview::check_alter(cat, a)?;
+                let mut r = if crate::inherit::concerns(cat, a) { crate::inherit::alter(db, txn, cat, info, a)? } else { alter_table(storage, txn, cat, info, a)? };
+                if a.matview {
+                    r.tag = "ALTER MATERIALIZED VIEW".into();
+                }
+                Ok(r)
+            }
             Statement::AlterIndexOptions { name, if_exists, options, reset } => alter_index_options(storage, txn, cat, name, *if_exists, options, *reset),
             Statement::AlterIndexRename { name, to, if_exists } => alter_index_rename(storage, txn, cat, info, name, to, *if_exists),
             Statement::DropIndex { names, if_exists } => {
@@ -1164,11 +1210,8 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             Statement::DropTable { names, if_exists, cascade } => {
                 let mut notices = vec![];
                 for n in names {
-                    if cat.sequences.contains_key(n) {
-                        return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("\"{n}\" is not a table")).with_hint("Use DROP SEQUENCE to remove a sequence."));
-                    }
-                    if cat.views.contains_key(n) || cat.broken.get(n).is_some_and(|b| b.view) {
-                        return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("\"{n}\" is not a table")).with_hint("Use DROP VIEW to remove a view."));
+                    if cat.sequences.contains_key(n) || cat.views.contains_key(n) || cat.is_matview(n) || cat.broken.get(n).is_some_and(|b| b.view) {
+                        return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("\"{n}\" is not a table")).with_hint(drop_hint(cat, n)));
                     }
                     if !cat.tables.contains_key(n) && !cat.broken.contains_key(n) {
                         if *if_exists {
@@ -1227,18 +1270,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                     for p in &t.parents {
                         storage.mark_ddl(txn, *p)?;
                     }
-                    if storage.write(txn, CATALOG_TREE, vec![Datum::Text(n.clone())], WriteMode::Delete, None)? == Write::Done {
-                        storage.drop_tree(txn, t.oid);
-                        crate::trigger::relation_dropped(storage, txn, cat, t.oid)?;
-                        crate::policy::relation_dropped(storage, txn, cat, t.oid)?;
-                        crate::statext::relation_dropped(storage, txn, cat, t.oid)?;
-                        crate::statistics::remove(storage, txn, t.oid)?;
-                        for i in &t.indexes {
-                            storage.write(txn, CATALOG_TREE, vec![Datum::Text(names::beside(&t.name, &i.name))], WriteMode::Delete, None)?;
-                            storage.drop_tree(txn, i.oid);
-                        }
-                        storage.mark_ddl(txn, t.oid)?;
-                    }
+                    remove_table(storage, txn, cat, t)?;
                 }
                 let mut r = ExecResult::command("DROP TABLE");
                 r.notices = notices;
@@ -1248,6 +1280,9 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                 for n in names {
                     if !cat.tables.contains_key(n) {
                         return Err(cat.missing(n));
+                    }
+                    if cat.is_matview(n) {
+                        return pg_err!(code::WRONG_OBJECT_TYPE, "\"{}\" is not a table", names::bare(n));
                     }
                 }
                 // heap_truncate_check_FKs(): tables referencing these must be
@@ -1311,8 +1346,74 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
     })())
 }
 
+/// create_ctas_internal(): a table with these columns
+fn table_of_columns(name: &str, columns: &[(String, DataType)]) -> PgResult<CreateTableStmt> {
+    let ty = |t: &DataType| if *t == DataType::Char(0) { "bpchar".to_string() } else { t.stored() };
+    let cols: Vec<String> = columns.iter().map(|(n, t)| format!("{} {}", quote_ident(n), ty(t))).collect();
+    let sql = format!("CREATE TABLE {} ({})", quote_ident(name), cols.join(", "));
+    match crate::parser::parse(&sql)?.into_iter().next() {
+        Some(Statement::CreateTable(c)) => Ok(c),
+        _ => pg_err!(code::INTERNAL_ERROR, "could not build the table for CREATE TABLE AS"),
+    }
+}
+
+/// The table of a materialized view, without rows
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_matview_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, name: &str, columns: &[(String, DataType)], options: &[crate::reloptions::RelOption], query: crate::ast::CreateViewStmt) -> PgResult<()> {
+    let mut c = table_of_columns(name, columns)?;
+    c.options = options.to_vec();
+    c.matview = Some(Box::new((query.query, query.query_sql, false)));
+    // (the text of the statement does not have the query)
+    c.source.clear();
+    create_table(storage, txn, cat, info, &c).map(|_| ())
+}
+
+/// A statement that nobody has to be allowed to run
+pub(crate) fn run_checked(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, stmt: &Statement, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
+    let ps = planner_settings(&info.settings);
+    Part { storage, cat, info, params: &[], param_types: &[], ps: &ps, checked: true, client: None }.run_statement(txn, stmt, ri)
+}
+
+/// DropErrorMsgWrongType()'s hint: how to drop what there is
+pub(crate) fn drop_hint(cat: &Catalog, key: &str) -> &'static str {
+    if cat.views.contains_key(key) || cat.broken.get(key).is_some_and(|b| b.view) {
+        "Use DROP VIEW to remove a view."
+    } else if cat.sequences.contains_key(key) {
+        "Use DROP SEQUENCE to remove a sequence."
+    } else if cat.is_matview(key) {
+        "Use DROP MATERIALIZED VIEW to remove a materialized view."
+    } else {
+        "Use DROP TABLE to remove a table."
+    }
+}
+
+/// heap_drop_with_catalog()
+pub(crate) fn remove_table(storage: &Storage, txn: &Txn, cat: &Catalog, t: &Table) -> PgResult<()> {
+    if storage.write(txn, CATALOG_TREE, vec![Datum::Text(t.name.clone())], WriteMode::Delete, None)? == Write::Done {
+        storage.drop_tree(txn, t.oid);
+        crate::trigger::relation_dropped(storage, txn, cat, t.oid)?;
+        crate::policy::relation_dropped(storage, txn, cat, t.oid)?;
+        crate::statext::relation_dropped(storage, txn, cat, t.oid)?;
+        crate::statistics::remove(storage, txn, t.oid)?;
+        for i in &t.indexes {
+            storage.write(txn, CATALOG_TREE, vec![Datum::Text(names::beside(&t.name, &i.name))], WriteMode::Delete, None)?;
+            storage.drop_tree(txn, i.oid);
+        }
+        storage.mark_ddl(txn, t.oid)?;
+    }
+    Ok(())
+}
+
+/// One row goes, from the indexes too
+pub(crate) fn delete_one(storage: &Storage, txn: &Txn, by: By, t: &Table, key: &[Datum], row: &Row) -> PgResult<()> {
+    storage.write(txn, t.oid, key.to_vec(), WriteMode::Delete, None)?;
+    remove_index_entries(storage, txn, by, t, key, row)?;
+    crate::stats::count(t.oid, |c| c.deleted += 1);
+    Ok(())
+}
+
 /// Every row of a table goes
-fn delete_all(storage: &Storage, txn: &Txn, by: By, t: &Table) -> PgResult<()> {
+pub(crate) fn delete_all(storage: &Storage, txn: &Txn, by: By, t: &Table) -> PgResult<()> {
     for (key, row) in storage.scan(txn, t.oid)? {
         storage.write(txn, t.oid, key.clone(), WriteMode::Delete, None)?;
         remove_index_entries(storage, txn, by, t, &key, &row)?;
@@ -1377,6 +1478,9 @@ pub(crate) fn defines(stmt: &Statement) -> bool {
             | Statement::Comment { .. }
             | Statement::CreateView(_)
             | Statement::DropView { .. }
+            | Statement::CreateMatView(_)
+            | Statement::RefreshMatView { .. }
+            | Statement::DropMatView { .. }
             | Statement::CreateSequence { .. }
             | Statement::AlterSequence { .. }
             | Statement::DropSequence { .. }
@@ -1586,6 +1690,7 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
         Statement::DropIndex { .. } => "DROP INDEX",
         Statement::AttachIndex { .. } => "ALTER INDEX",
         Statement::AlterTable(a) if a.view => "ALTER VIEW",
+        Statement::AlterTable(a) if a.matview => "ALTER MATERIALIZED VIEW",
         Statement::AlterTable(_) => "ALTER TABLE",
         Statement::AlterIndexRename { .. } | Statement::AlterIndexOptions { .. } => "ALTER INDEX",
         Statement::Truncate { .. } => "TRUNCATE TABLE",
@@ -1608,6 +1713,9 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
         Statement::Comment { .. } => "COMMENT",
         Statement::CreateView(_) => "CREATE VIEW",
         Statement::DropView { .. } => "DROP VIEW",
+        Statement::CreateMatView(_) => "CREATE MATERIALIZED VIEW",
+        Statement::RefreshMatView { .. } => "REFRESH MATERIALIZED VIEW",
+        Statement::DropMatView { .. } => "DROP MATERIALIZED VIEW",
         Statement::CreateTrigger(_) => "CREATE TRIGGER",
         Statement::DropTrigger { .. } => "DROP TRIGGER",
         Statement::RenameTrigger { .. } => "ALTER TRIGGER",
@@ -1928,6 +2036,7 @@ impl TxnRows<'_> {
     }
 
     fn read_lock(&self, t: &Table) -> PgResult<()> {
+        crate::matview::check_scannable(t)?;
         self.storage.lock_for_read(self.txn, t.oid)
     }
 }
@@ -2171,7 +2280,7 @@ impl Session {
         self.given("role", "none".into(), "default");
         self.given("session_authorization", l.name.clone(), "override");
         self.db.stats.db(|d| d.sessions += 1);
-        self.info.me = crate::acl::Me { role: l.oid, outer: l.oid, session: l.oid, auth: l.oid, definer: false };
+        self.info.me = crate::acl::Me { role: l.oid, outer: l.oid, session: l.oid, auth: l.oid, definer: false, restricted: false };
         self.identity = [l.name.clone(), "none".into()];
         self.settings.insert("session_authorization".into(), l.name.clone());
         self.info.settings = Arc::new(self.settings.clone());
@@ -3669,6 +3778,9 @@ impl Session {
                 crate::functions::call_procedure(&call, &vals, &ctx)
             }
             Statement::DeclareCursor { name, hold, scroll, binary, insensitive, query } => {
+                if *hold && info.me.restricted {
+                    return pg_err!(code::INSUFFICIENT_PRIVILEGE, "cannot create a cursor WITH HOLD within security-restricted operation");
+                }
                 if let Some(l) = query.locking.first() {
                     let bad = if *hold {
                         Some((code::FEATURE_NOT_SUPPORTED, "WITH HOLD ...", "is not supported", "Holdable"))
@@ -4142,7 +4254,23 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
             }
         }
     }
-    let mut t = Table { name: c.name.clone(), oid, columns, unique, indexes: vec![], checks: inherited_checks, fkeys: vec![], comments: c.comments.iter().cloned().collect(), parents: c.parents.clone(), partition_by: c.partition_by.clone().map(Arc::new), bound: c.bound.clone().map(Arc::new), pk_invalid: c.constraints.iter().any(|t| t.invalid), options: c.options.clone(), replident: c.replident.unwrap_or('d') };
+    let mut t = Table { name: c.name.clone(), oid, columns, unique, indexes: vec![], checks: inherited_checks, fkeys: vec![], comments: c.comments.iter().cloned().collect(), parents: c.parents.clone(), partition_by: c.partition_by.clone().map(Arc::new), bound: c.bound.clone().map(Arc::new), pk_invalid: c.constraints.iter().any(|t| t.invalid), options: c.options.clone(), replident: c.replident.unwrap_or('d'), matview: None };
+    if let Some(m) = &c.matview {
+        let view = crate::catalog::View {
+            name: t.name.clone(),
+            oid,
+            columns: t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(),
+            query: m.0.clone(),
+            query_sql: m.1.clone(),
+            check_option: None,
+            invoker: None,
+            barrier: None,
+            defaults: Default::default(),
+            target: None,
+            comments: Default::default(),
+        };
+        t.matview = Some(Arc::new(crate::catalog::MatView { view, populated: m.2 }));
+    }
     if validate {
         for i in 0..t.columns.len() {
             crate::generated::check(cat, info, &t, i)?;
@@ -4561,7 +4689,11 @@ pub(crate) fn resolve_fkey(cat: &Catalog, t: &Table, k: usize) -> PgResult<Vec<S
     let p: &Table = if fk.ref_table == t.name {
         t
     } else {
-        cat.tables.get(&fk.ref_table).ok_or_else(|| PgError::new(code::UNDEFINED_TABLE, format!("relation \"{}\" does not exist", names::dotted(&fk.ref_table))))?
+        match cat.tables.get(&fk.ref_table) {
+            Some(p) if p.matview.is_none() => p,
+            None if !cat.relation_exists(&fk.ref_table) => return pg_err!(code::UNDEFINED_TABLE, "relation \"{}\" does not exist", names::dotted(&fk.ref_table)),
+            _ => return pg_err!(code::WRONG_OBJECT_TYPE, "referenced relation \"{}\" is not a table", names::bare(&fk.ref_table)),
+        }
     };
     match (names::in_temp(&t.name), names::in_temp(&p.name)) {
         (false, true) => return pg_err!(code::INVALID_TABLE_DEFINITION, "constraints on permanent tables may reference only permanent tables"),
@@ -4742,16 +4874,21 @@ pub(crate) fn explain_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &S
     b.explain = Some(Registry::default());
     // the query of the statement, without the data-modifying WITH queries,
     // which are planned on their own
+    let made = match stmt {
+        Statement::CreateTableAs { query, name, if_not_exists, .. } => Some((&**query, name, *if_not_exists)),
+        Statement::CreateMatView(c) => Some((&c.query, &c.name, c.if_not_exists)),
+        _ => None,
+    };
     let mut main = match stmt {
         Statement::DeclareCursor { query, .. } => Statement::Select(query.clone()),
-        Statement::CreateTableAs { query, name, if_not_exists, .. } => {
+        _ if let Some((query, name, if_not_exists)) = made => {
             if cat.relation_exists(name) {
-                if !*if_not_exists {
+                if !if_not_exists {
                     return pg_err!(code::DUPLICATE_TABLE, "relation \"{name}\" already exists");
                 }
-                return Ok(ExecResult { notices: vec![], ..explain_result(vec![], o.format) });
+                return Ok(explain_result(vec![], o.format).with_notice(format!("relation \"{name}\" already exists, skipping")));
             }
-            Statement::Select(query.clone())
+            Statement::Select(Box::new(query.clone()))
         }
         s => s.clone(),
     };
@@ -4788,7 +4925,7 @@ pub(crate) fn explain_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &S
     let instr = Instrumentation { timing: o.timing, nodes: Default::default() };
     let mut run = None;
     if o.analyze {
-        if modify.is_some() || !ctes.is_empty() || matches!(stmt, Statement::CreateTableAs { .. }) {
+        if modify.is_some() || !ctes.is_empty() || made.is_some() {
             return pg_err!(code::FEATURE_NOT_SUPPORTED, "EXPLAIN ANALYZE is only implemented for queries");
         }
         let src = TxnRows { storage, txn, catalog: cat };
@@ -6655,6 +6792,9 @@ fn copy_from(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, st
         Some(t) => t,
         None => cat.tables.get(name).ok_or_else(|| cat.missing(name))?,
     };
+    if t.matview.is_some() {
+        return pg_err!(code::WRONG_OBJECT_TYPE, "cannot copy to materialized view \"{}\"", names::bare(name));
+    }
     if view.is_none() && crate::policy::enabled(cat, info, None, t, false)? {
         return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "COPY FROM not supported with row-level security").with_hint("Use INSERT statements instead."));
     }
@@ -7038,7 +7178,8 @@ pub(crate) fn table_sql(t: &Table) -> String {
             .collect();
         sql.push_str(&format!(" COMMENTS ({})", items.join(", ")));
     }
-    sql + &options
+    let query = t.matview.as_ref().map_or(String::new(), |m| format!(" MATERIALIZED {}AS {}", if m.populated { "" } else { "EMPTY " }, m.view.query_sql));
+    sql + &options + &query
 }
 
 fn inherited_sql(i: &crate::ast::Inherited) -> String {
@@ -7563,9 +7704,9 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                     if !*cascade {
                         let mut lines: Vec<String> = Vec::new();
                         for v in &vdeps {
-                            lines.push(format!("view {} depends on column {name} of table {}", names::shown(v), names::shown(&t.name)));
+                            lines.push(format!("{} depends on column {name} of table {}", crate::views::described(cat, v), names::shown(&t.name)));
                             for (d, on) in crate::views::dependency_tree(cat, v) {
-                                lines.push(format!("view {d} depends on {on}"));
+                                lines.push(format!("{} depends on {on}", crate::views::described(cat, &d)));
                             }
                         }
                         return Err(PgError::new("2BP01", format!("cannot drop column {name} of table {} because other objects depend on it", names::shown(&t.name)))
@@ -7580,7 +7721,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                             }
                         }
                     }
-                    notices.push(("NOTICE", cascade_notice(&all.iter().map(|v| format!("view {v}")).collect::<Vec<_>>())));
+                    notices.push(("NOTICE", cascade_notice(&all.iter().map(|v| crate::views::described(cat, v)).collect::<Vec<_>>())));
                     for v in &all {
                         crate::views::drop_row(storage, txn, cat, v)?;
                     }
@@ -7720,9 +7861,9 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                     let views = crate::views::keyed_views(cat, info, old.oid, &what);
                     if !views.is_empty() {
                         if !*cascade {
-                            return Err(crate::views::dependency_error(&what, "drop", &views));
+                            return Err(crate::views::dependency_error(cat, &what, "drop", &views));
                         }
-                        notices.push(("NOTICE", cascade_notice(&views.iter().map(|v| format!("view {}", names::shown(&v.0))).collect::<Vec<_>>())));
+                        notices.push(("NOTICE", cascade_notice(&views.iter().map(|v| crate::views::described(cat, &v.0)).collect::<Vec<_>>())));
                         for v in &views {
                             crate::views::drop_row(storage, txn, cat, &v.0)?;
                         }
@@ -7740,7 +7881,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 let i = col_of(&t, column)?;
                 if let Some(v) = crate::views::views_using_column(cat, &old.name, column).first() {
                     return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot alter type of a column used by a view or rule")
-                        .with_detail(format!("rule _RETURN on view {v} depends on column \"{column}\".")));
+                        .with_detail(format!("rule _RETURN on {} depends on column \"{column}\".", crate::views::described(cat, v))));
                 }
                 if let Some(g) = crate::trigger::using_column(cat, old.oid, column).first() {
                     return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot alter type of a column used in a trigger definition")
@@ -8206,6 +8347,7 @@ fn comment_on(storage: &Storage, txn: &Txn, cat: &Catalog, on: &crate::ast::Comm
     let table = |n: &str| -> PgResult<&Table> {
         match cat.tables.get(n) {
             Some(t) => Ok(t),
+            None if matches!(on, O::MatView(_)) && cat.relation_exists(n) => pg_err!(code::WRONG_OBJECT_TYPE, "\"{n}\" is not a materialized view"),
             None if cat.sequences.contains_key(n) || cat.relation_exists(n) => pg_err!(code::WRONG_OBJECT_TYPE, "\"{n}\" is not a table"),
             None => Err(cat.missing(n)),
         }
@@ -8249,7 +8391,13 @@ fn comment_on(storage: &Storage, txn: &Txn, cat: &Catalog, on: &crate::ast::Comm
         O::Role(_) => unreachable!("roles.rs does it"),
         O::Type(_) | O::Domain(_) | O::DomainConstraint(..) => unreachable!("typecmds.rs does these"),
         O::View(_) | O::Function(..) | O::Trigger(..) | O::Policy(..) | O::Statistics(_) => unreachable!(),
-        O::Table(n) => (table(n)?, T::Table),
+        O::Table(n) | O::MatView(n) => {
+            let t = table(n)?;
+            if t.matview.is_some() != matches!(on, O::MatView(_)) {
+                return pg_err!(code::WRONG_OBJECT_TYPE, "\"{n}\" is not a {}", if t.matview.is_some() { "table" } else { "materialized view" });
+            }
+            (t, T::Table)
+        }
         O::Column(n, c) => {
             let t = table(n)?;
             if t.column_index(c).is_none() {
@@ -8331,7 +8479,7 @@ fn alter_index_rename(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Sessio
     let constraint = t.unique.iter().any(|u| u.name == name);
     if constraint {
         // renaming a constraint's index renames the constraint too
-        let a = AlterTableStmt { view: false, only: false, table: t.name.clone(), if_exists: false, actions: vec![AlterAction::RenameConstraint { from: name.into(), to: to.into() }] };
+        let a = AlterTableStmt { view: false, matview: false, only: false, table: t.name.clone(), if_exists: false, actions: vec![AlterAction::RenameConstraint { from: name.into(), to: to.into() }] };
         alter_table(storage, txn, cat, info, &a)?;
         return Ok(ExecResult::command("ALTER INDEX"));
     }
