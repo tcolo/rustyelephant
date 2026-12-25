@@ -215,7 +215,7 @@ pub fn query_uses_column(q: &SelectStmt, col: &str) -> bool {
             FromItem::Table { .. } => false,
             FromItem::Subquery { query, .. } => sel(query, col),
             FromItem::Join { left, right, on, using, natural, .. } => {
-                *natural || using.iter().any(|u| u == col) || from(left, col) || from(right, col) || on.as_ref().is_some_and(|e| expr(e, col))
+                natural.is_some() || using.iter().any(|u| u == col) || from(left, col) || from(right, col) || on.as_ref().is_some_and(|e| expr(e, col))
             }
             FromItem::Function { args, .. } => args.iter().any(|a| expr(a, col)),
         }
@@ -303,9 +303,43 @@ pub fn keyed_views(cat: &Catalog, info: &SessionInfo, table: u32, what: &str) ->
     out
 }
 
+/// Does a view need this column? A view whose query cannot be analyzed does
+/// if it has the name
+fn uses_column(cat: &Catalog, info: &SessionInfo, v: &View, rel: &str, col: &str) -> bool {
+    let place = match (cat.tables.get(rel), cat.views.get(rel)) {
+        (Some(t), _) => t.column_index(col).map(|i| (t.oid, i)),
+        (_, Some(w)) => w.columns.iter().position(|c| c.0 == col).map(|i| (w.oid, i)),
+        _ => None,
+    };
+    match (place, crate::colrefs::used(cat, info, v)) {
+        (Some(p), Some(used)) => used.contains(&p),
+        _ => query_uses_column(&v.query, col),
+    }
+}
+
+/// Another query for a view or materialized view, which gives the same
+pub(crate) fn set_query(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str, sql: String) -> PgResult<()> {
+    let Some(Statement::Select(q)) = crate::parser::parse(&sql)?.into_iter().next() else {
+        return pg_err!(code::INTERNAL_ERROR, "the query of view \"{name}\" cannot be read");
+    };
+    if let Some(v) = cat.views.get(name) {
+        storage.mark_ddl(txn, v.oid)?;
+        return write_view(storage, txn, &View { query: *q, query_sql: sql, ..v.clone() });
+    }
+    if let Some(old) = cat.tables.get(name)
+        && let Some(m) = &old.matview
+    {
+        let mut m = (**m).clone();
+        (m.view.query, m.view.query_sql) = (*q, sql);
+        storage.mark_ddl(txn, old.oid)?;
+        crate::schema::rewrite_table(storage, txn, old, &crate::catalog::Table { matview: Some(std::sync::Arc::new(m)), ..old.clone() })?;
+    }
+    Ok(())
+}
+
 /// The views that use column `col` of table `rel`
-pub fn views_using_column(cat: &Catalog, rel: &str, col: &str) -> Vec<String> {
-    dependent_views(cat, rel).into_iter().filter(|v| cat.rule(v).is_some_and(|v| query_uses_column(&v.query, col))).collect()
+pub fn views_using_column(cat: &Catalog, info: &SessionInfo, rel: &str, col: &str) -> Vec<String> {
+    dependent_views(cat, rel).into_iter().filter(|v| cat.rule(v).is_some_and(|v| uses_column(cat, info, v, rel, col))).collect()
 }
 
 /// Every view that depends on `rel`, directly or through other views, in
@@ -563,9 +597,6 @@ pub fn alter_view(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInf
                 };
                 if nv.columns.iter().any(|c| &c.0 == to) {
                     return pg_err!(code::DUPLICATE_COLUMN, "column \"{to}\" of relation \"{}\" already exists", v.name);
-                }
-                if !views_using_column(cat, &v.name, from).is_empty() {
-                    return pg_err!(code::FEATURE_NOT_SUPPORTED, "renaming a view column that other views use is not implemented yet");
                 }
                 nv.columns[i].0 = to.clone();
                 if let Some(d) = nv.defaults.remove(from) {

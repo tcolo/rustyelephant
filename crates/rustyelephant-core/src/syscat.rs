@@ -2269,6 +2269,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 }
                 let mut rels = std::collections::BTreeSet::new();
                 crate::views::query_relations(&v.query, &mut rels);
+                let needs = crate::colrefs::used(cat, sess, v);
                 for rel in rels {
                     let cols: Vec<String> = if let Some(tb) = cat.tables.get(&rel) {
                         tb.columns.iter().map(|c| c.name.clone()).collect()
@@ -2280,7 +2281,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     let oid = cat.tables.get(&rel).map(|t| t.oid).or_else(|| cat.views.get(&rel).map(|w| w.oid)).unwrap();
                     let mut used = false;
                     for (i, c) in cols.iter().enumerate() {
-                        if crate::views::query_uses_column(&v.query, c) {
+                        if needs.as_ref().map_or_else(|| crate::views::query_uses_column(&v.query, c), |n| n.contains(&(oid, i))) {
                             dep(2618, r, 1259, oid, i as i64 + 1, "n");
                             used = true;
                         }

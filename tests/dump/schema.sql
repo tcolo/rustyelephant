@@ -351,3 +351,16 @@ GRANT USAGE ON SCHEMA mat TO regress_dump_a;
 GRANT SELECT, MAINTAIN ON mat.totals TO regress_dump_b;
 CREATE STATISTICS mat.stat ON kind, "Sum of n" FROM mat.totals;
 REFRESH MATERIALIZED VIEW mat.above;
+
+-- what reads a table follows when its columns change
+CREATE SCHEMA follow;
+CREATE TABLE follow.t (i int, j int);
+CREATE TABLE follow.u (i int, m int);
+INSERT INTO follow.t VALUES (1, 2), (3, 4);
+INSERT INTO follow.u VALUES (1, 5), (4, 6);
+CREATE VIEW follow.v1 AS SELECT i, j, m FROM follow.t NATURAL JOIN follow.u ORDER BY i;
+CREATE VIEW follow.v2 AS SELECT jo.i, jo.m FROM (follow.t LEFT JOIN follow.u USING (i)) jo WHERE EXISTS (SELECT 1 FROM follow.t WHERE t.j = jo.j);
+CREATE FUNCTION follow.f() RETURNS SETOF int LANGUAGE sql BEGIN ATOMIC SELECT m FROM follow.t JOIN follow.u USING (i); END;
+ALTER TABLE follow.t RENAME COLUMN i TO "Id";
+ALTER TABLE follow.u ADD COLUMN j int DEFAULT 9;
+ALTER TABLE follow.u RENAME COLUMN m TO n;

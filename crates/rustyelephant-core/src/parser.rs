@@ -35,7 +35,24 @@ pub fn parse_written(sql: &str) -> PgResult<Vec<Statement>> {
     statements(p)
 }
 
+/// Where the select list items and the tables of a query are
+pub fn places(sql: &str) -> PgResult<crate::colrefs::Places> {
+    let mut p = Parser::new(tokenize(sql), sql);
+    p.places = Some(Default::default());
+    all_statements(&mut p)?;
+    Ok(p.places.take().unwrap_or_default())
+}
+
+/// The words and quoted names in a text
+pub fn words(sql: &str) -> Vec<String> {
+    tokenize(sql).toks.into_iter().filter_map(|t| if let Token::Word(w) | Token::QuotedIdent(w) = t.tok { Some(w) } else { None }).collect()
+}
+
 fn statements(mut p: Parser) -> PgResult<Vec<Statement>> {
+    all_statements(&mut p)
+}
+
+fn all_statements(p: &mut Parser) -> PgResult<Vec<Statement>> {
     let mut stmts = Vec::new();
     loop {
         while p.eat(&Token::Semicolon) {}
@@ -114,6 +131,7 @@ struct Parser<'a> {
     written: bool,
     /// the first qualified name since this was reset
     first_name: Option<Loc>,
+    places: Option<crate::colrefs::Places>,
 }
 
 impl<'a> Parser<'a> {
@@ -147,7 +165,7 @@ impl<'a> Parser<'a> {
             }
             cpos.push(chars);
         }
-        Parser { toks, i: 0, sql, cpos, lex_err, nesting: 0, written: false, first_name: None }
+        Parser { toks, i: 0, sql, cpos, lex_err, nesting: 0, written: false, first_name: None, places: None }
     }
 
     /// the location of the current token
@@ -5780,6 +5798,10 @@ impl<'a> Parser<'a> {
                 _ => None,
             }
         };
+        let next = self.loc();
+        if let (Some(p), None, Some(next)) = (&mut self.places, &alias, next.get()) {
+            p.items.push((next, expr.clone()));
+        }
         Ok(SelectItem::Expr { expr, alias })
     }
 
@@ -5814,6 +5836,7 @@ impl<'a> Parser<'a> {
     fn from_item_rule(&mut self) -> PgResult<FromItem> {
         let mut left = self.from_primary()?;
         loop {
+            let at = self.loc();
             let kind = if self.eat_kw("cross") {
                 self.expect_kw("join")?;
                 JoinKind::Cross
@@ -5837,7 +5860,11 @@ impl<'a> Parser<'a> {
                 if self.is_kw("on") || self.is_kw("using") {
                     return Err(self.syntax_error());
                 }
-                left = FromItem::Join { kind, left: Box::new(left), right: Box::new(right), on: None, using: vec![], natural: true, alias: None, using_alias: None };
+                let next = self.loc();
+                if let (Some(p), Some(at), Some(next)) = (&mut self.places, at.get(), next.get()) {
+                    p.naturals.push((at, next, kind));
+                }
+                left = FromItem::Join { kind, left: Box::new(left), right: Box::new(right), on: None, using: vec![], natural: Some(at), alias: None, using_alias: None };
                 self.deeper(JOIN_LEVELS)?;
                 continue;
             } else if self.eat_kw("join") {
@@ -5875,7 +5902,7 @@ impl<'a> Parser<'a> {
                     return Err(self.syntax_error());
                 }
             }
-            left = FromItem::Join { kind, left: Box::new(left), right: Box::new(right), on, using, natural: false, alias: None, using_alias };
+            left = FromItem::Join { kind, left: Box::new(left), right: Box::new(right), on, using, natural: None, alias: None, using_alias };
             self.deeper(JOIN_LEVELS)?;
         }
         Ok(left)
@@ -5924,10 +5951,15 @@ impl<'a> Parser<'a> {
             return Err(self.syntax_error());
         }
         self.expect(&Token::RParen)?;
-        if let FromItem::Join { alias, .. } = &mut j
-            && let Some(name) = self.opt_alias()?
-        {
-            *alias = Some((name, self.opt_col_aliases()?));
+        if let FromItem::Join { alias, .. } = &mut j {
+            let at = if self.is_kw("as") { Loc(self.cpos.get(self.i + 1).copied().unwrap_or(-1)) } else { self.loc() };
+            if let Some(name) = self.opt_alias()? {
+                *alias = Some((name, self.opt_col_aliases()?, at.clone()));
+                let next = self.loc();
+                if let (Some(p), Some(at), Some(next)) = (&mut self.places, at.get(), next.get()) {
+                    p.joins.push((at, next));
+                }
+            }
         }
         Ok(j)
     }
@@ -6034,7 +6066,12 @@ impl<'a> Parser<'a> {
         }
         let alias = self.opt_alias()?;
         let col_aliases = if alias.is_some() { self.opt_col_aliases()? } else { vec![] };
-        Ok(FromItem::Table { name, alias, col_aliases, loc: at, only })
+        let item = FromItem::Table { name, alias, col_aliases, loc: at, only };
+        let next = self.loc();
+        if let (Some(p), Some(next)) = (&mut self.places, next.get()) {
+            p.tables.push((next, item.clone()));
+        }
+        Ok(item)
     }
 
     /// alias_clause column list: AS t(a, b, c)

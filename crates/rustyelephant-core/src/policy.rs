@@ -92,7 +92,7 @@ fn key(rel: u32, name: &str) -> Vec<Datum> {
     vec![Datum::Text(format!("\u{1}policy {rel} {name}"))]
 }
 
-fn parse_clause(sql: &str) -> Option<Expr> {
+pub fn parse_clause(sql: &str) -> Option<Expr> {
     let q = parse_query(&format!("SELECT {sql}"))?;
     match q.targets.into_iter().next() {
         Some(crate::ast::SelectItem::Expr { expr, .. }) => Some(expr),
@@ -116,6 +116,18 @@ impl Policy {
     fn clauses(&self) -> impl Iterator<Item = &Clause> {
         self.using.iter().chain(&self.check)
     }
+    /// USING, or WITH CHECK
+    pub fn clause(&self, check: bool) -> Option<&Clause> {
+        if check { self.check.as_ref() } else { self.using.as_ref() }
+    }
+
+    pub fn set_clause(&mut self, check: bool, sql: &str) {
+        let c = if check { &mut self.check } else { &mut self.using };
+        if let (Some(c), Some(expr)) = (c, parse_clause(sql)) {
+            (c.expr, c.sql) = (expr, sql.to_string());
+        }
+    }
+
     fn clauses_mut(&mut self) -> impl Iterator<Item = &mut Clause> {
         self.using.iter_mut().chain(&mut self.check)
     }
@@ -293,29 +305,6 @@ pub fn reading<'c>(cat: &'c Catalog, rels: &[String]) -> Vec<(&'c Policy, &'c st
     }
     v.sort_by_key(|p| p.0.oid);
     v
-}
-
-/// A column of the table has a new name
-pub fn rename_column(storage: &Storage, txn: &Txn, cat: &Catalog, t: &Table, from: &str, to: &str) -> PgResult<()> {
-    for p in using_column(cat, t, from) {
-        let mut inside: BTreeSet<String> = BTreeSet::new();
-        p.queries().iter().for_each(|q| crate::views::query_relations(q, &mut inside));
-        if p.rel != t.oid || inside.contains(&t.name) {
-            return pg_err!(code::FEATURE_NOT_SUPPORTED, "renaming a column that a subquery of a policy uses is not implemented yet");
-        }
-        // may the name alone be a column of a table in a subquery?
-        let there = inside.iter().any(|r| cat.tables.get(r).is_some_and(|t| t.column_index(from).is_some()) || cat.views.get(r).is_some_and(|v| v.columns.iter().any(|c| c.0 == from)));
-        let mut new = p.clone();
-        for c in new.clauses_mut() {
-            let text = crate::resolve::rename_column(&format!("SELECT {}", c.sql), &c.called, from, to, !there)?;
-            let Some(sql) = text else { continue };
-            let sql = sql["SELECT ".len()..].to_string();
-            let Some(expr) = parse_clause(&sql) else { return pg_err!(code::INTERNAL_ERROR, "the definition of policy \"{}\" cannot be read", p.name) };
-            *c = Clause { expr, sql, called: c.called.clone() };
-        }
-        p.replace(storage, txn, &new)?;
-    }
-    Ok(())
 }
 
 /// The relations that a policy uses, with their columns by number (0: the

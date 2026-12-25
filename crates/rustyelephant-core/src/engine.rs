@@ -1148,7 +1148,14 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             Statement::Comment { on: crate::ast::CommentOn::Policy(name, table), text } => crate::policy::comment(storage, txn, cat, name, table, text.as_deref().filter(|t| !t.is_empty())),
             Statement::Comment { on: crate::ast::CommentOn::Trigger(name, table), text } => crate::trigger::comment(storage, txn, cat, name, table, text.as_deref().filter(|t| !t.is_empty())),
             Statement::Comment { on: crate::ast::CommentOn::Function(kind, name), text } => crate::functions::comment(storage, txn, cat, *kind, name, text.clone().filter(|t| !t.is_empty())),
-            Statement::CreateView(c) => crate::views::create_view(storage, txn, cat, info, c),
+            Statement::CreateView(c) => {
+                let queries = crate::colrefs::before(cat, info, stmt);
+                let r = crate::views::create_view(storage, txn, cat, info, c)?;
+                if let Some(b) = queries {
+                    crate::colrefs::after(storage, txn, &*db.catalog(txn, info)?, info, b)?;
+                }
+                Ok(r)
+            }
             Statement::CreateMatView(c) => crate::matview::create(db, txn, cat, info, c, ri),
             Statement::RefreshMatView { name, concurrently, with_data } => crate::matview::refresh(db, txn, cat, info, name, *concurrently, *with_data, ri),
             Statement::DropView { names, if_exists, cascade } | Statement::DropMatView { names, if_exists, cascade } => {
@@ -1166,9 +1173,13 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             Statement::DropSequence { names, if_exists, cascade } => crate::sequence::drop_sequences(storage, txn, cat, names, *if_exists, *cascade),
             Statement::AlterTable(a) => {
                 crate::matview::check_alter(cat, a)?;
+                let queries = crate::colrefs::before(cat, info, stmt);
                 let mut r = if crate::inherit::concerns(cat, a) { crate::inherit::alter(db, txn, cat, info, a)? } else { alter_table(storage, txn, cat, info, a)? };
                 if a.matview {
                     r.tag = "ALTER MATERIALIZED VIEW".into();
+                }
+                if let Some(b) = queries {
+                    crate::colrefs::after(storage, txn, &*db.catalog(txn, info)?, info, b)?;
                 }
                 Ok(r)
             }
@@ -7659,16 +7670,20 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                     return Err(no_column(name, &t.name));
                 };
                 // views that read the column
-                let vdeps = crate::views::views_using_column(cat, &old.name, name);
-                if !vdeps.is_empty() {
+                let vdeps = crate::views::views_using_column(cat, info, &old.name, name);
+                let fdeps = crate::colrefs::functions_using(cat, info, &old.name, name);
+                if !vdeps.is_empty() || !fdeps.is_empty() {
                     if !*cascade {
-                        let mut lines: Vec<String> = Vec::new();
+                        // by age
+                        let on = format!("column {name} of table {}", names::shown(&t.name));
+                        let mut found: Vec<(u32, Vec<String>)> = fdeps.iter().map(|f| (f.oid, vec![format!("function {} depends on {on}", f.signature())])).collect();
                         for v in &vdeps {
-                            lines.push(format!("{} depends on column {name} of table {}", crate::views::described(cat, v), names::shown(&t.name)));
-                            for (d, on) in crate::views::dependency_tree(cat, v) {
-                                lines.push(format!("{} depends on {on}", crate::views::described(cat, &d)));
-                            }
+                            let mut lines = vec![format!("{} depends on {on}", crate::views::described(cat, v))];
+                            lines.extend(crate::views::dependency_tree(cat, v).into_iter().map(|(d, on)| format!("{} depends on {on}", crate::views::described(cat, &d))));
+                            found.push((cat.rule(v).map_or(0, |v| v.oid), lines));
                         }
+                        found.sort_by_key(|x| x.0);
+                        let lines: Vec<String> = found.into_iter().flat_map(|x| x.1).collect();
                         return Err(PgError::new("2BP01", format!("cannot drop column {name} of table {} because other objects depend on it", names::shown(&t.name)))
                             .with_detail(lines.join("\n"))
                             .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
@@ -7681,7 +7696,8 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                             }
                         }
                     }
-                    notices.push(("NOTICE", cascade_notice(&all.iter().map(|v| crate::views::described(cat, v)).collect::<Vec<_>>())));
+                    notices.push(("NOTICE", cascade_notice(&all.iter().map(|v| crate::views::described(cat, v)).chain(fdeps.iter().map(|f| format!("function {}", f.signature()))).collect::<Vec<_>>())));
+                    crate::functions::drop_oids(storage, txn, cat, info, &fdeps.iter().map(|f| f.oid).collect::<Vec<_>>())?;
                     for v in &all {
                         crate::views::drop_row(storage, txn, cat, v)?;
                     }
@@ -7839,7 +7855,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
             }
             AlterAction::AlterType { column, type_name, using, loc } => {
                 let i = col_of(&t, column)?;
-                if let Some(v) = crate::views::views_using_column(cat, &old.name, column).first() {
+                if let Some(v) = crate::views::views_using_column(cat, info, &old.name, column).first() {
                     return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot alter type of a column used by a view or rule")
                         .with_detail(format!("rule _RETURN on {} depends on column \"{column}\".", crate::views::described(cat, v))));
                 }
@@ -8005,12 +8021,8 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 if t.column_index(to).is_some() {
                     return pg_err!(code::DUPLICATE_COLUMN, "column \"{to}\" of relation \"{}\" already exists", t.name);
                 }
-                if !crate::views::views_using_column(cat, &old.name, from).is_empty() {
-                    return pg_err!(code::FEATURE_NOT_SUPPORTED, "renaming a column that a view uses is not implemented yet");
-                }
                 freeze_seq_names(&mut t);
                 crate::trigger::rename_column(storage, txn, cat, old.oid, from, to)?;
-                crate::policy::rename_column(storage, txn, cat, old, from, to)?;
                 crate::statext::column_renamed(storage, txn, cat, old, from, to)?;
                 crate::statistics::rename_column(storage, txn, old.oid, from, to)?;
                 t.columns[i].name = to.clone();

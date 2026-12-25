@@ -255,7 +255,7 @@ impl<'n> Walk<'n> {
                 self.from(left);
                 self.from(right);
                 on.iter_mut().for_each(|e| self.expr(e));
-                if let (Some((name, _)), Some(s)) = (alias, self.scopes.last_mut()) {
+                if let (Some((name, ..)), Some(s)) = (alias, self.scopes.last_mut()) {
                     s.push((name.clone(), None));
                 }
             }
@@ -429,7 +429,7 @@ pub fn temp_object(cat: &Catalog, q: &SelectStmt) -> Option<String> {
 }
 
 /// Where the name that starts at `at` ends: its parts and the dots
-fn end_of_name(t: &[char], at: usize) -> usize {
+pub(crate) fn end_of_name(t: &[char], at: usize) -> usize {
     let part = |mut i: usize| {
         if t.get(i) == Some(&'"') {
             i += 1;
