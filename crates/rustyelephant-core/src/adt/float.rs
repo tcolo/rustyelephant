@@ -311,6 +311,33 @@ fn float_in(orig: &str, single: bool) -> PgResult<f64> {
     Ok(val)
 }
 
+/// float8in_internal() with a place to go on: a number inside a value of
+/// another type, which is all of `orig`; and where it ends, with the spaces
+/// after it
+pub fn float8in_internal(orig: &str, from: usize, type_name: &str) -> PgResult<(f64, usize)> {
+    let invalid = || PgError::new(code::INVALID_TEXT_REPRESENTATION, format!("invalid input syntax for type {type_name}: \"{orig}\""));
+    let b = orig.as_bytes();
+    let mut num = from;
+    while num < b.len() && is_space(b[num]) {
+        num += 1;
+    }
+    if num == b.len() {
+        return Err(invalid());
+    }
+    let (val, len, erange) = strtod(&b[num..], false);
+    if len == 0 {
+        return Err(invalid());
+    }
+    if erange && (val == 0.0 || val.is_infinite()) {
+        return Err(PgError::new(code::NUMERIC_VALUE_OUT_OF_RANGE, format!("\"{}\" is out of range for type double precision", &orig[num..num + len])));
+    }
+    let mut end = num + len;
+    while end < b.len() && is_space(b[end]) {
+        end += 1;
+    }
+    Ok((val, end))
+}
+
 /// float8in()
 pub fn float8in(s: &str) -> PgResult<f64> {
     float_in(s, false)
@@ -428,10 +455,22 @@ fn special(v: f64) -> Option<String> {
     }
 }
 
+/// "%.*g", as pg_strfromd() has it
+fn general(v: f64, precision: i32) -> String {
+    let n = precision.clamp(1, 32);
+    let (d, e) = shortest(&format!("{:.*e}", n as usize - 1, v));
+    let d = d.trim_end_matches('0');
+    to_chars(v < 0.0, d, e, n)
+}
+
 /// float8out()
 pub fn float8out(v: f64) -> String {
     if let Some(s) = special(v) {
         return s;
+    }
+    let extra = crate::datetime::float_digits();
+    if extra <= 0 {
+        return general(v, 15 + extra);
     }
     let (d, e) = ryu!(v, f64);
     to_chars(v < 0.0, &d, e, 15)
@@ -441,6 +480,10 @@ pub fn float8out(v: f64) -> String {
 pub fn float4out(v: f32) -> String {
     if let Some(s) = special(v as f64) {
         return s;
+    }
+    let extra = crate::datetime::float_digits();
+    if extra <= 0 {
+        return general(v as f64, 6 + extra);
     }
     let (d, e) = ryu!(v, f32);
     to_chars(v < 0.0, &d, e, 6)

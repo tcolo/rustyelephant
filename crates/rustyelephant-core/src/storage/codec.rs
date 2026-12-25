@@ -91,6 +91,7 @@ const T_ENUM: u8 = 20;
 const T_RECORD: u8 = 21;
 const T_RANGE: u8 = 24;
 const T_MULTIRANGE: u8 = 25;
+const T_GEO: u8 = 27;
 
 /// A range: its flags, and the bounds it has
 fn encode_span(out: &mut Vec<u8>, s: Option<&(crate::adt::rangetypes::Bound, crate::adt::rangetypes::Bound)>) {
@@ -200,6 +201,10 @@ pub fn encode_datum(out: &mut Vec<u8>, d: &Datum) {
             out.extend_from_slice(&(v.len as u32).to_le_bytes());
             out.extend_from_slice(&v.bytes);
         }
+        Datum::Geo(g) => {
+            out.push(T_GEO);
+            put_bytes(out, &crate::adt::geo::to_stored(g));
+        }
         Datum::Enum(o, order) => {
             out.push(T_ENUM);
             out.extend_from_slice(&o.to_le_bytes());
@@ -280,6 +285,7 @@ pub fn decode_datum(r: &mut Reader) -> Option<Datum> {
             Datum::Bit(std::sync::Arc::new(crate::adt::varbit::VarBit { len, bytes }))
         }
         T_BYTEA => Datum::Bytea(std::sync::Arc::new(r.bytes()?.to_vec())),
+        T_GEO => crate::adt::geo::datum(crate::adt::geo::from_stored(r.bytes()?)?),
         T_ENUM => Datum::Enum(u32::from_le_bytes(r.take(4)?.try_into().ok()?), f64::from_le_bytes(r.take(8)?.try_into().ok()?)),
         T_RANGE => {
             let oid = u32::from_le_bytes(r.take(4)?.try_into().ok()?);
@@ -333,6 +339,7 @@ pub fn encoded_len(row: &[Datum]) -> usize {
             Datum::Record(r) => 5 + encoded_len(&r.vals),
             Datum::Bit(v) => 5 + v.bytes.len(),
             Datum::Bytea(v) => 5 + v.len(),
+            Datum::Geo(g) => 9 + crate::adt::geo::size(g),
             Datum::Jsonb(j) => j.size(),
             Datum::JsonPath(p) => 5 + p.to_stored().len(),
             Datum::Int2(_) => 3,
@@ -385,6 +392,8 @@ pub struct KeyRange {
     pub hi: Option<(Key, bool)>,
     /// of a GiST index: what the entries match
     pub search: Vec<crate::gist::Search>,
+    /// in the order of distances: what to go on after
+    pub after: Option<(Vec<crate::gist::Rank>, Key)>,
 }
 
 impl KeyRange {

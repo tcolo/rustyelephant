@@ -64,6 +64,8 @@ pub enum DataType {
     Varbit(Option<u32>),
     /// bytea: a byte string
     Bytea,
+    /// point, lseg, path, box, polygon, line and circle
+    Geo(crate::adt::geo::GeoType),
     Unknown,
     /// the types that users make, by oid (see pgtype.rs)
     Enum(u32),
@@ -201,6 +203,7 @@ impl DataType {
             DataType::Bit(_) => 1560,
             DataType::Varbit(_) => 1562,
             DataType::Bytea => 17,
+            DataType::Geo(g) => g.oid(),
             DataType::Unknown => 705,
             DataType::Void => 2278,
             DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) | DataType::Range(o) | DataType::Multirange(o) => *o,
@@ -256,6 +259,9 @@ impl DataType {
                 if let Some(t) = crate::adt::rangetypes::builtin(oid) {
                     return Some(t);
                 }
+                if let Some(g) = crate::adt::geo::GeoType::from_oid(oid) {
+                    return Some(DataType::Geo(g));
+                }
                 let elem = crate::pgcat::get_element_type(oid);
                 if elem == 0 || elem == 22 || elem == 30 {
                     return None;
@@ -310,6 +316,7 @@ impl DataType {
             DataType::Bit(_) => 1561,
             DataType::Varbit(_) => 1563,
             DataType::Bytea => 1001,
+            DataType::Geo(g) => g.array_oid(),
             DataType::AclItem => 1034,
             DataType::NodeTree | DataType::Array(_) | DataType::Unknown | DataType::Void => 0,
             DataType::Range(o) | DataType::Multirange(o) if *o < crate::pgcat::FIRST_NORMAL_OID => crate::pgcat::get_array_type(*o),
@@ -381,6 +388,7 @@ impl DataType {
             DataType::Varbit(None) => "bit varying".into(),
             DataType::Varbit(Some(n)) => format!("bit varying({n})"),
             DataType::Bytea => "bytea".into(),
+            DataType::Geo(g) => g.name().into(),
             DataType::Unknown => "unknown".into(),
             DataType::Void => "void".into(),
             DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) => crate::pgtype::format(*o).unwrap_or_else(|| "???".into()),
@@ -433,6 +441,7 @@ impl DataType {
             DataType::Bit(_) => "bit",
             DataType::Varbit(_) => "varbit",
             DataType::Bytea => "bytea",
+            DataType::Geo(g) => g.name(),
             DataType::Unknown => "unknown",
             DataType::Void => "void",
             DataType::Enum(o) | DataType::Domain(o) | DataType::Composite(o) | DataType::Range(o) | DataType::Multirange(o) => crate::pgcat::type_row(*o).map_or("???", |r| r.name),
@@ -543,7 +552,7 @@ impl DataType {
             "timestamptz" | "timestamp with time zone" => DataType::TimestampTz(check_prec(typmod)?),
             "interval" => DataType::Interval,
             "timetz" | "time with time zone" => DataType::TimeTz(check_prec(typmod)?),
-            _ => match crate::pgcat::type_named(name).and_then(|t| crate::adt::rangetypes::builtin(t.oid)) {
+            _ => match crate::pgcat::type_named(name).and_then(|t| crate::adt::rangetypes::builtin(t.oid).or_else(|| crate::adt::geo::GeoType::from_oid(t.oid).map(DataType::Geo))) {
                 Some(_) if typmod.is_some() => return pg_err!(code::SYNTAX_ERROR, "type modifier is not allowed for type \"{name}\""),
                 Some(t) => t,
                 None => return pg_err!(code::UNDEFINED_OBJECT, "type \"{name}\" does not exist"),
@@ -648,6 +657,7 @@ fn array_typname(e: &DataType) -> &'static str {
         DataType::Bit(_) => "_bit",
         DataType::Varbit(_) => "_varbit",
         DataType::Bytea => "_bytea",
+        DataType::Geo(g) => g.array_name(),
         DataType::OidVector => "_oidvector",
         DataType::Enum(_) | DataType::Domain(_) | DataType::Composite(_) | DataType::Range(_) | DataType::Multirange(_) => crate::pgcat::type_row(e.array_oid()).map_or("???", |r| r.name),
         _ => "anyarray",
@@ -693,6 +703,7 @@ pub enum Datum {
     Bit(std::sync::Arc<crate::adt::varbit::VarBit>),
     /// bytea
     Bytea(std::sync::Arc<Vec<u8>>),
+    Geo(std::sync::Arc<crate::adt::geo::Geo>),
     /// jsonb (json is Text)
     Jsonb(std::sync::Arc<crate::adt::json::Jb>),
     JsonPath(std::sync::Arc<crate::adt::jsonpath::JsonPath>),
@@ -826,6 +837,7 @@ impl Datum {
             Datum::Record(r) => record_out(&r.vals),
             Datum::Bit(v) => crate::adt::varbit::varbit_out(v),
             Datum::Bytea(v) => crate::adt::bytea::byteaout(v),
+            Datum::Geo(g) => crate::adt::geo::output(g),
             Datum::Jsonb(j) => j.to_text(),
             Datum::JsonPath(p) => p.to_string(),
             Datum::Range(r) => crate::adt::rangetypes::range_out(r),
@@ -863,11 +875,17 @@ pub fn record_out(fields: &[Datum]) -> String {
     out
 }
 
+/// pg_type.typdelim of an element type
+fn delimiter(elem: u32) -> char {
+    if elem == crate::adt::geo::GeoType::Box.oid() { ';' } else { ',' }
+}
+
 /// array_out(): {a,b,"c d",NULL}; vectors print space-separated.
 pub fn array_out(a: &ArrayVal) -> String {
     if a.vector {
         return a.items.iter().map(|d| d.to_text().unwrap_or_default()).collect::<Vec<_>>().join(" ");
     }
+    let delim = delimiter(a.elem_oid);
     let mut out = String::new();
     if a.lower != 1 && !a.items.is_empty() {
         out.push_str(&format!("[{}:{}]=", a.lower, a.upper()));
@@ -875,14 +893,14 @@ pub fn array_out(a: &ArrayVal) -> String {
     out.push('{');
     for (i, d) in a.items.iter().enumerate() {
         if i > 0 {
-            out.push(',');
+            out.push(delim);
         }
         match d.to_text() {
             None => out.push_str("NULL"),
             Some(t) => {
                 let quote = t.is_empty()
                     || t.eq_ignore_ascii_case("null")
-                    || t.chars().any(|c| matches!(c, '{' | '}' | ',' | '"' | '\\') || c.is_ascii_whitespace());
+                    || t.chars().any(|c| matches!(c, '{' | '}' | '"' | '\\') || c == delim || c.is_ascii_whitespace());
                 if quote {
                     out.push('"');
                     for c in t.chars() {
@@ -905,6 +923,7 @@ pub fn array_out(a: &ArrayVal) -> String {
 /// array_in(): ReadArrayDimensions(), ReadArrayStr() and
 /// ReadArrayToken() of arrayfuncs.c, for arrays of one dimension
 pub fn array_in(s: &str, elem: &DataType, elem_in: &mut dyn FnMut(&str) -> PgResult<Datum>) -> PgResult<Datum> {
+    let delim = delimiter(elem.oid());
     let bad = |detail: &str| PgError::new(code::INVALID_TEXT_REPRESENTATION, format!("malformed array literal: \"{s}\"")).with_detail(detail);
     let eof = || bad("Unexpected end of input.");
     let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}');
@@ -1000,7 +1019,7 @@ pub fn array_in(s: &str, elem: &DataType, elem_in: &mut dyn FnMut(&str) -> PgRes
                     break;
                 }
             }
-            ',' => {
+            c if c == delim => {
                 p = &p[1..];
                 if !expect_delim {
                     return Err(bad("Unexpected \",\" character."));
@@ -1022,7 +1041,8 @@ pub fn array_in(s: &str, elem: &DataType, elem_in: &mut dyn FnMut(&str) -> PgRes
                     }
                     while it.next_if(|(_, c)| space(*c)).is_some() {}
                     match it.peek().ok_or_else(eof)?.1 {
-                        ',' | '{' | '}' => {}
+                        '{' | '}' => {}
+                        c if c == delim => {}
                         _ => return Err(bad("Incorrectly quoted array element.")),
                     }
                 } else {
@@ -1038,7 +1058,8 @@ pub fn array_in(s: &str, elem: &DataType, elem_in: &mut dyn FnMut(&str) -> PgRes
                                 len = val.len();
                                 escapes = true;
                             }
-                            ',' | '}' => break,
+                            '}' => break,
+                            c if c == delim => break,
                             c => {
                                 it.next();
                                 val.push(c);
@@ -1167,6 +1188,7 @@ pub fn datum_from_text(s: &str, ty: &DataType) -> PgResult<Datum> {
         DataType::Bit(n) => crate::adt::varbit::datum(crate::adt::varbit::bit_in(s, if *n == 0 { -1 } else { *n as i32 })?),
         DataType::Varbit(n) => crate::adt::varbit::datum(crate::adt::varbit::varbit_in(s, n.map_or(-1, |n| n as i32))?),
         DataType::Bytea => crate::adt::bytea::datum(crate::adt::bytea::byteain(s)?),
+        DataType::Geo(g) => crate::adt::geo::datum(crate::adt::geo::input(*g, s)?),
         DataType::Json => crate::adt::json::json_in(s)?,
         DataType::Jsonb => crate::adt::json::datum(crate::adt::json::jsonb_in(s)?),
         DataType::JsonPath => crate::adt::jsonpath::jsonpath_in(s)?,
@@ -1271,6 +1293,14 @@ pub fn cast_datum(d: Datum, from: &DataType, to: &DataType, explicit: bool) -> P
         (Datum::Jsonb(j), _) if *to != DataType::Jsonb => return crate::adt::json::cast_jsonb(j, to),
         (Datum::Text(s), DataType::Jsonb | DataType::JsonPath) => return datum_from_text(s, to),
         _ => {}
+    }
+    // the casts between geometric types are functions
+    if matches!(d, Datum::Geo(_)) || matches!(to, DataType::Geo(_)) {
+        let f = crate::pgcat::cast_row(from.oid(), to.oid()).and_then(|c| crate::pgcat::proc_row(c.func)).and_then(|p| crate::adt::geo::find(p.src));
+        return match f {
+            Some(f) => crate::adt::geo::call(f, &[d]),
+            None => pg_err!(code::CANNOT_COERCE, "cannot cast type {} to {}", from.name(), to.name()),
+        };
     }
     if from.is_datetime() || to.is_datetime() {
         return cast_datetime(d, from, to);
@@ -1527,6 +1557,8 @@ pub fn compare_datums(a: &Datum, b: &Datum) -> Ordering {
         (Datum::Jsonb(x), Datum::Jsonb(y)) => crate::adt::json::cmp(x, y),
         (Datum::Enum(_, x), Datum::Enum(_, y)) => x.total_cmp(y),
         (Datum::Range(x), Datum::Range(y)) => crate::adt::rangetypes::range_cmp(x, y),
+        // (only for the pages of indexes)
+        (Datum::Geo(x), Datum::Geo(y)) => crate::adt::geo::cmp(x, y),
         (Datum::Multirange(x), Datum::Multirange(y)) => crate::adt::rangetypes::multirange_cmp(x, y),
         (Datum::Record(x), Datum::Record(y)) => {
             let (x, y) = (&x.vals, &y.vals);

@@ -937,11 +937,17 @@ pub fn like_default(c: &Class) -> (bool, bool, bool) {
     (order, same_operator(operator(c, 3), operator(d, 3)), (1..=5).all(|n| operator(c, n) == operator(d, n)))
 }
 
+/// The built-in operators of access methods: the method, the operator, and
+/// is it for ORDER BY?
+pub fn builtin_operators(methods: &[u32]) -> Vec<(u32, u32, bool)> {
+    builtin().members.iter().filter(|m| !m.func && methods.contains(&m.method)).map(|m| (m.method, m.object, m.sort != 0)).collect()
+}
+
 /// The classes whose indexes there are, but for btree
 pub fn usable(c: &Class) -> PgResult<()> {
     let known = match c.method {
-        GIST => matches!(names::bare(&c.key), "range_ops" | "multirange_ops") && c.oid < FIRST_NORMAL_OID,
-        SPGIST => names::bare(&c.key) == "range_ops" && c.oid < FIRST_NORMAL_OID,
+        GIST => matches!(names::bare(&c.key), "range_ops" | "multirange_ops" | "point_ops" | "box_ops" | "poly_ops" | "circle_ops") && c.oid < FIRST_NORMAL_OID,
+        SPGIST => matches!(names::bare(&c.key), "range_ops" | "quad_point_ops" | "kd_point_ops" | "box_ops" | "poly_ops") && c.oid < FIRST_NORMAL_OID,
         HASH => {
             let d = default_class(HASH, c.input)?;
             c.oid < FIRST_NORMAL_OID || d.is_some_and(|d| same_operator(operator(c, 1), operator(&d, 1)))

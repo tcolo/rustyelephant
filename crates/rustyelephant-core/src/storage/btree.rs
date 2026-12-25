@@ -467,6 +467,77 @@ impl Btrees {
         Ok(true)
     }
 
+    /// The entries that match in the order of their distances
+    /// (getNextNearest()): of all pages and entries that are known, the
+    /// nearest one is next. Entries of the same distance are in the order of
+    /// the tree, which makes it possible to go on after one of them
+    pub fn for_each_near(&mut self, tree: TreeId, range: &codec::KeyRange, f: &mut dyn FnMut(&LeafTuple) -> bool) -> PgResult<()> {
+        struct Near {
+            ranks: Vec<gist::Rank>,
+            /// of an entry: its place on the page, and its key
+            entry: Option<(usize, Key)>,
+            page: PageId,
+        }
+        impl Ord for Near {
+            // (the heap has the greatest one first)
+            fn cmp(&self, o: &Near) -> Ordering {
+                gist::cmp_ranks(&o.ranks, &self.ranks).then_with(|| match (&self.entry, &o.entry) {
+                    (None, None) => Ordering::Equal,
+                    (None, _) => Ordering::Greater,
+                    (_, None) => Ordering::Less,
+                    (Some(a), Some(b)) => cmp_keys(&b.1, &a.1),
+                })
+            }
+        }
+        impl PartialOrd for Near {
+            fn partial_cmp(&self, o: &Near) -> Option<Ordering> {
+                Some(self.cmp(o))
+            }
+        }
+        impl PartialEq for Near {
+            fn eq(&self, o: &Near) -> bool {
+                self.cmp(o).is_eq()
+            }
+        }
+        impl Eq for Near {}
+
+        let mut heap = std::collections::BinaryHeap::new();
+        heap.push(Near { ranks: vec![], entry: None, page: self.root_page(tree)? });
+        while let Some(next) = heap.pop() {
+            crate::interrupt::check_for_interrupts_locked()?;
+            let pid = next.page;
+            if let Some((i, _)) = next.entry {
+                if !f(self.tuple(pid, i)) {
+                    return Ok(());
+                }
+                continue;
+            }
+            let n = match &self.page(pid).body {
+                Body::Leaf(items) => {
+                    for (i, t) in items.iter().enumerate().filter(|(_, t)| range.contains(&t.key)) {
+                        let ranks = gist::ranks(&t.key, &range.search);
+                        let seen = range.after.as_ref().is_some_and(|(r, k)| gist::cmp_ranks(&ranks, r).then_with(|| cmp_keys(&t.key, k)).is_le());
+                        if !seen {
+                            heap.push(Near { ranks, entry: Some((i, t.key.clone())), page: pid });
+                        }
+                    }
+                    0
+                }
+                Body::Inner { children, .. } => children.len(),
+            };
+            for i in 0..n {
+                let u = self.union_of(tree, pid, i)?;
+                if !gist::may_match(u, &range.search) {
+                    continue;
+                }
+                let ranks = gist::page_ranks(u, &range.search);
+                let page = self.child(tree, pid, i)?;
+                heap.push(Near { ranks, entry: None, page });
+            }
+        }
+        Ok(())
+    }
+
     /// The union of what is below a child, in each column (gistunion())
     fn union_of(&mut self, tree: TreeId, pid: PageId, idx: usize) -> PgResult<&[Union]> {
         if self.unions.get(&pid).is_none_or(|v| v[idx].is_none()) {

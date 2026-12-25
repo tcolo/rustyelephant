@@ -30,6 +30,9 @@ pub const EXCLUSION_VIOLATION: &str = "23P01";
 
 /// What the operator of a column asks an index for
 fn strategy(op: u32) -> Option<Strategy> {
+    if let Some(f) = crate::gist::geo_function(op) {
+        return crate::gist::searchable(GIST, f, false).then_some(Strategy::Geo(f));
+    }
     Some(match pgcat::oper_row(op)?.name {
         "=" => Strategy::Equal,
         "&&" => Strategy::Op(RangeOp::Overlaps),

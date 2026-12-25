@@ -548,3 +548,61 @@ fn gist_search_finds_what_matches() {
     }
     fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Points are found by box and by distance with few pages in memory, and a
+/// search by distance can go on where it stopped
+#[test]
+fn points_come_in_the_order_of_their_distances() {
+    use crate::adt::geo::{Geo, Point, call, datum, find};
+    use crate::gist::{Search, Strategy, matches, ranks};
+    let dir = tmpdir("near");
+    let small = || Options { max_pages: 12, ..Options::default() };
+    let mut s = Storage::open(Some(&dir), small()).unwrap();
+    setup(&s, 702);
+    let mut seed = 11u64;
+    let mut next = |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) % n) as f64
+    };
+    let point = |x: f64, y: f64| datum(Geo::Point(Point { x, y }));
+    let mut all: Vec<Vec<Datum>> = Vec::new();
+    let w = s.begin();
+    for i in 0..4000 {
+        // (some at the same place, some without one)
+        let p = match i % 100 {
+            0 => Datum::Null,
+            1 => point(f64::NAN, 1.0),
+            2 => point(f64::INFINITY, next(9)),
+            _ => point(next(300) - 150.0, next(300) - 150.0),
+        };
+        let key = vec![p, Datum::Int4(i)];
+        s.write(&w, 702, key.clone(), WriteMode::Insert, Some(vec![])).unwrap();
+        all.push(key);
+    }
+    s.commit(w).unwrap();
+    drop(s);
+    s = Storage::open(Some(&dir), small()).unwrap();
+    let (on, distance) = (find("on_pb").unwrap(), find("point_distance").unwrap());
+    for i in 0..12 {
+        let center = point(next(300) - 150.0, next(300) - 150.0);
+        let mut search = vec![Search { column: 0, strategy: Strategy::Near(distance), value: center.clone() }];
+        if i % 2 == 0 {
+            let square = call(find("points_box").unwrap(), &[center, point(next(300) - 150.0, next(300) - 150.0)]).unwrap();
+            search.push(Search { column: 0, strategy: Strategy::Geo(on), value: square });
+        }
+        let r = s.begin();
+        let mut range = KeyRange { search: search.clone(), ..Default::default() };
+        let mut found: Vec<Vec<Datum>> = Vec::new();
+        loop {
+            let (rows, last) = s.scan_some(&r, 702, &range, false, 700).unwrap();
+            found.extend(rows.into_iter().map(|r| r.0));
+            let Some(k) = last else { break };
+            range.after = Some((ranks(&k, &search), k));
+        }
+        s.commit(r).unwrap();
+        let mut want: Vec<_> = all.iter().filter(|k| matches(k, &search)).cloned().collect();
+        want.sort_by(|a, b| crate::gist::cmp_ranks(&ranks(a, &search), &ranks(b, &search)).then_with(|| super::codec::cmp_keys(a, b)));
+        assert_eq!(format!("{found:?}"), format!("{want:?}"));
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}

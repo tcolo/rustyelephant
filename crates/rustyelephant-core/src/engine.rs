@@ -1480,6 +1480,11 @@ pub(crate) fn check_setting(name: &str, value: &str) -> PgResult<String> {
                 None => "0".into(),
             }
         }
+        "extra_float_digits" => match value.trim().parse::<i32>() {
+            Ok(n) if (-15..=3).contains(&n) => n.to_string(),
+            Ok(n) => return pg_err!(code::INVALID_PARAMETER_VALUE, "{n} is outside the valid range for parameter \"extra_float_digits\" (-15 .. 3)"),
+            Err(_) => return pg_err!(code::INVALID_PARAMETER_VALUE, "invalid value for parameter \"extra_float_digits\": \"{value}\""),
+        },
         "bytea_output" => crate::adt::bytea::parse_output_setting(value)?.to_string(),
         "intervalstyle" => match crate::adt::datetime::parse_intervalstyle(value) {
             Some((_, v)) => v.to_string(),
@@ -2037,6 +2042,9 @@ impl RowSource for TxnRows<'_> {
 
 /// What is left of a range after a key
 fn after(range: &KeyRange, key: Vec<Datum>, back: bool) -> KeyRange {
+    if crate::gist::by_distance(&range.search) {
+        return KeyRange { after: Some((crate::gist::ranks(&key, &range.search), key)), ..range.clone() };
+    }
     let mut r = range.clone();
     *(if back { &mut r.hi } else { &mut r.lo }) = Some((key, false));
     r
@@ -2302,7 +2310,8 @@ impl Session {
         let get = |n: &str| self.settings.get(n).map(String::as_str).unwrap_or_default();
         let (date_style, date_order) = crate::adt::datetime::parse_datestyle(get("datestyle"), Default::default()).unwrap_or_default();
         let interval_style = crate::adt::datetime::parse_intervalstyle(get("intervalstyle")).map(|s| s.0).unwrap_or_default();
-        crate::datetime::Ctx { tz: self.tz.clone(), txn_start: self.txn.as_ref().map(|t| t.start).unwrap_or(now), stmt_start: now, date_style, date_order, interval_style }
+        let float_digits = get("extra_float_digits").parse().unwrap_or(1);
+        crate::datetime::Ctx { tz: self.tz.clone(), txn_start: self.txn.as_ref().map(|t| t.start).unwrap_or(now), stmt_start: now, date_style, date_order, interval_style, float_digits }
     }
 
     /// The value RESET and SET ... TO DEFAULT restore (the server default)
@@ -4152,6 +4161,10 @@ fn key_index(columns: &[Column], cols: &[usize], tc: &TableConstraint, check: bo
         }
         let types: Vec<DataType> = cols.iter().map(|&c| columns[c].ty.clone()).collect();
         more = (*crate::exclusion::period_key(&types, check)?).clone();
+    } else if check {
+        for &c in cols {
+            crate::opclasscmds::resolve(crate::opclasscmds::BTREE, None, columns[c].ty.oid())?;
+        }
     }
     for n in tc.tail.include.iter().filter_map(|e| e.name.as_ref()) {
         let c = columns.iter().position(|c| c.name == *n).ok_or_else(|| crate::analyze::errpos(PgError::new(code::UNDEFINED_COLUMN, format!("column \"{n}\" named in key does not exist")), tc.loc.get()))?;
@@ -5127,6 +5140,17 @@ pub(crate) fn null_value(t: &Table, i: usize, row: &Row) -> PgError {
 
 pub(crate) fn format_row(row: &[Datum]) -> String {
     row.iter().map(|d| d.to_text().unwrap_or_else(|| "null".into())).collect::<Vec<_>>().join(", ")
+}
+
+/// ExecBuildSlotValueDescription(): the same with at most 64 bytes of each
+/// value
+pub(crate) fn format_failing(row: &[Datum]) -> String {
+    let short = |d: &Datum| match d.to_text() {
+        None => "null".into(),
+        Some(s) if s.len() <= 64 => s,
+        Some(s) => format!("{}...", &s[..s.floor_char_boundary(64)]),
+    };
+    row.iter().map(short).collect::<Vec<String>>().join(", ")
 }
 
 fn unique_violation(t: &Table, u: &UniqueConstraint, row: &Row) -> PgError {
@@ -7357,7 +7381,9 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
             }
             AlterAction::AddConstraint(tc) if tc.exclude.is_some() => {
                 let others = schema_constraint_names(cat, names::schema_of(&t.name));
-                crate::exclusion::add(cat, info, &mut t, tc, &|t, n| name_taken(cat, t, n) || others.contains(n) || own_constraint_names(t).iter().any(|x| x == n))?;
+                // (ALTER TABLE knows no place in the text for its operator)
+                let strip = |e: PgError| if e.sqlstate == code::WRONG_OBJECT_TYPE { PgError { position: None, ..e } } else { e };
+                crate::exclusion::add(cat, info, &mut t, tc, &|t, n| name_taken(cat, t, n) || others.contains(n) || own_constraint_names(t).iter().any(|x| x == n)).map_err(strip)?;
             }
             AlterAction::AddConstraint(tc) if tc.using_index.is_some() => {
                 // ATExecAddIndexConstraint()

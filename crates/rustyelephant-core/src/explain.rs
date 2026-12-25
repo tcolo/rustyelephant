@@ -1315,7 +1315,7 @@ impl Explainer<'_> {
     /// An index scan: `conds` found the rows, `rest` is checked on them.
     /// `original`: `conds` as the query has them, whatever side the key is
     /// on. `plain`: not a bitmap scan; and does it only read the index?
-    fn index_scan(&mut self, p: &Plan, index: &str, s: Shown, conds: Vec<Node>, original: Vec<Node>, pred: Vec<Node>, rest: Vec<Node>, plain: Option<bool>) -> Shown {
+    fn index_scan(&mut self, p: &Plan, index: &str, s: Shown, conds: Vec<Node>, original: Vec<Node>, pred: Vec<Node>, rest: Vec<Node>, plain: Option<bool>, env: &Env) -> Shown {
         let mut ex = s.ex;
         ex.implied = pred.clone();
         ex.scan_key = node_key(p);
@@ -1323,7 +1323,19 @@ impl Explainer<'_> {
             ex.sname = if only { "Index Only Scan" } else { "Index Scan" };
             ex.pname = ex.sname.into();
             ex.index = Some(index.to_string());
-            ex.props.push(("Index Cond", Prop::Scan(conds)));
+            // (an expression that is a column of the index)
+            let stored = |n: Node| match n {
+                Node::OpExpr { opno, ret, mut args } if only && args.len() == 2 => {
+                    args[0] = below(args[0].clone());
+                    Node::OpExpr { opno, ret, args }
+                }
+                n => n,
+            };
+            ex.props.push(("Index Cond", Prop::Scan(conds.into_iter().map(stored).collect())));
+            let near: Vec<Node> = self.distances(p, &s.out, env).into_iter().map(stored).collect();
+            if !near.is_empty() {
+                ex.props.push(("Order By", Prop::Scan(near)));
+            }
         } else {
             ex.pname = "Bitmap Heap Scan".into();
             ex.sname = "Bitmap Heap Scan";
@@ -1333,6 +1345,22 @@ impl Explainer<'_> {
         }
         ex.filter = rest;
         Shown { ex, out: s.out, pending: None, trimmed: false }
+    }
+
+    /// What an index gives its entries in the order of
+    fn distances(&mut self, p: &Plan, out: &[Node], env: &Env) -> Vec<Node> {
+        let p = if let Plan::Filter { input, .. } = p { input } else { p };
+        let Plan::IndexScan { table, index, ranges, .. } = p else { return vec![] };
+        let Some(t) = self.cat.scanned(table) else { return vec![] };
+        let (cols, _) = crate::optimizer::index_keys(self.cat, t, index);
+        let mut found = vec![];
+        for s in ranges.iter().flat_map(|r| &r.search) {
+            if let crate::gist::Strategy::Near(op) = s.strategy {
+                let args = vec![self.expr(&cols[s.column], out, env), self.expr(&s.value, out, env)];
+                found.push(Node::OpExpr { opno: crate::planner::geo_operator(op, 2), ret: DataType::Float8.oid(), args });
+            }
+        }
+        found
     }
 
     /// Filter(IndexScan): the conditions the index served, and the others
@@ -1400,7 +1428,7 @@ impl Explainer<'_> {
         // (what the conditions say already is not checked twice)
         let found: Vec<&BExpr> = conjuncts(qual).into_iter().filter(|c| served(c).is_some()).collect();
         let pred = pred.iter().filter(|p| !crate::predtest::implied_by(std::slice::from_ref(p), &found)).map(|p| self.expr(p, &s.out, env)).collect();
-        let mut s = self.index_scan(input, index, s, conds, original, pred, rest, (*order != ScanOrder::Table).then_some(*only));
+        let mut s = self.index_scan(input, index, s, conds, original, pred, rest, (*order != ScanOrder::Table).then_some(*only), env);
         s.ex.backward = *order == ScanOrder::Backward;
         s.ex.key = node_key(p);
         s.ex.removed.push((node_key(input), node_key(p)));
@@ -1481,7 +1509,7 @@ impl Explainer<'_> {
             Plan::SeqScan { rel, .. } => self.scan(p, "Seq Scan", "Relation Name", rel),
             Plan::IndexScan { rel, index, order, only, .. } => {
                 let s = self.scan(p, "Index Scan", "Relation Name", rel);
-                let mut s = self.index_scan(p, index, s, vec![], vec![], vec![], vec![], (*order != ScanOrder::Table).then_some(*only));
+                let mut s = self.index_scan(p, index, s, vec![], vec![], vec![], vec![], (*order != ScanOrder::Table).then_some(*only), env);
                 s.ex.backward = *order == ScanOrder::Backward;
                 s
             }
@@ -1782,7 +1810,7 @@ impl Explainer<'_> {
                 }
                 let inner_key = node_key(p) + 1;
                 let pred = pred.iter().map(|p| self.expr(p, &seen, env)).collect();
-                let mut inner = self.index_scan(p, index, s, conds, original, pred, rest, (!bitmap).then_some(*only));
+                let mut inner = self.index_scan(p, index, s, conds, original, pred, rest, (!bitmap).then_some(*only), env);
                 inner.ex.key = inner_key;
                 inner.ex.scan_key = inner_key;
                 inner.ex.children.iter_mut().for_each(|c| c.scan_key = inner_key);
@@ -2050,7 +2078,10 @@ impl Explainer<'_> {
             let sorted = !w.partition.is_empty() || !w.order.is_empty();
             let (mut part, mut ord) = keys(self, &own);
             if sorted {
-                part.iter_mut().chain(ord.iter_mut()).for_each(|(n, _)| *n = below(n.clone()));
+                // (a scan has them in its own output)
+                if !(wi == 0 && there && c.is_scan) {
+                    part.iter_mut().chain(ord.iter_mut()).for_each(|(n, _)| *n = below(n.clone()));
+                }
                 let mut ks: Vec<(Node, String)> = Vec::new();
                 for k in part.iter().chain(&ord) {
                     if !ks.iter().any(|x| x.0 == k.0) {

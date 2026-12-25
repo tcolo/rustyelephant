@@ -1730,7 +1730,7 @@ pub(crate) fn searches_for_keys(method: u32, cols: &[BExpr], conds: &[&BExpr]) -
     let mut used = Vec::new();
     for (column, key) in cols.iter().enumerate() {
         for c in conds {
-            if let Some((strategy, value, _)) = crate::gist::clause(c, key) {
+            if let Some((strategy, value, _)) = crate::gist::clause(c, key).filter(|f| !matches!(f.0, crate::gist::Strategy::Geo(op) if !crate::gist::searchable(method, op, false))) {
                 search.push(crate::gist::SearchExpr { column, strategy, value: value.clone() });
                 used.push(*c as *const BExpr);
             }

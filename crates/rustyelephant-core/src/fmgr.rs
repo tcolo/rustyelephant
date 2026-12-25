@@ -769,6 +769,10 @@ pub fn lookup(prosrc: &str) -> Option<Builtin> {
     if let Some((_, func, args)) = CAT_TABLE.iter().find(|(s, _, _)| *s == prosrc) {
         return Some(Builtin { func: Impl::Cat(*func), args: *args });
     }
+    // geo_ops.c
+    if let Some(op) = crate::adt::geo::find(prosrc) {
+        return Some(Builtin { func: Impl::Scalar(F::Geo(op)), args: ArgMode::Declared });
+    }
     // acl.c: has_*_privilege_* and pg_has_role_*
     if let Some(a) = crate::aclcat::asks(prosrc) {
         return Some(Builtin { func: Impl::Cat(C::HasPrivilege(a)), args: ArgMode::Declared });

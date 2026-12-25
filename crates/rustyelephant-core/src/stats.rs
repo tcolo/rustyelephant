@@ -742,7 +742,9 @@ mod tests {
         assert!(All::read(&data, 6).is_err());
         for n in 0..data.len() {
             assert!(All::read(&data[..n], 5).is_err());
-            assert!(All::read(&crate::storage::with_crc(data[..n].to_vec()), 5).is_err());
+            // (without its own checksum it is whole)
+            let whole = n == data.len() - 4;
+            assert_eq!(All::read(&crate::storage::with_crc(data[..n].to_vec()), 5).is_ok(), whole);
         }
     }
 }

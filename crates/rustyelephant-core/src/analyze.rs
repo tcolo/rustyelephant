@@ -2284,8 +2284,7 @@ impl<'a> Binder<'a> {
                         })?;
                         self.mark(0, l.0);
                         self.mark(0, r.0);
-                        let (le, re) = self.resolve_cmp(BExpr::Column(l.0), &l.1, BExpr::Column(r.0), &r.1, "=")?;
-                        let c = BExpr::Cmp { op: CmpOp::Eq, left: Box::new(le), right: Box::new(re) };
+                        let c = self.resolve_cmp(BExpr::Column(l.0), &l.1, BExpr::Column(r.0), &r.1, "=")?;
                         let common = select_common_type(&[l.1.clone(), r.1.clone()], "JOIN/USING")?;
                         let lc = self.coerce(BExpr::Column(l.0), &l.1, &common, false)?;
                         let rc = self.coerce(BExpr::Column(r.0), &r.1, &common, false)?;
@@ -3221,6 +3220,13 @@ impl<'a> Binder<'a> {
         match imp {
             OpImpl::Cmp(cmp) => {
                 let target = cmp_operand_type(&tl, &tr)?;
+                // array_eq() and array_cmp() ask for them when they run
+                if let DataType::Array(e) = crate::pgtype::base_type(&target)
+                    && !has_order(&e)
+                {
+                    let what = if matches!(cmp, CmpOp::Eq | CmpOp::Ne) { "an equality operator" } else { "a comparison function" };
+                    return pg_err!(code::UNDEFINED_FUNCTION, "could not identify {what} for type {}", e.name());
+                }
                 let l = self.coerce(l, &lt, &target, false)?;
                 let r = self.coerce(r, &rt, &target, false)?;
                 Ok((BExpr::Cmp { op: cmp, left: Box::new(l), right: Box::new(r) }, DataType::Bool))
@@ -3358,20 +3364,14 @@ impl<'a> Binder<'a> {
         Ok((BExpr::Func { func: ScalarFunc::Dt(f), args: vec![l, r], ty: ty.clone() }, ty))
     }
 
-    /// Resolve the operand types of a comparison operator (oper() +
-    /// make_op()), for the places that build the comparison node themselves
-    /// (IS DISTINCT FROM, USING joins, simple CASE).
-    fn resolve_cmp(&mut self, l: BExpr, lt: &DataType, r: BExpr, rt: &DataType, op: &str) -> PgResult<(BExpr, BExpr)> {
+    /// The comparison of two columns that JOIN ... USING makes (oper() +
+    /// make_op())
+    fn resolve_cmp(&mut self, l: BExpr, lt: &DataType, r: BExpr, rt: &DataType, op: &str) -> PgResult<BExpr> {
         let ro = self.lookup_op(op, Some(lt), rt)?;
-        let (Some(tl), Some(tr), Some(OpImpl::Cmp(_))) = (
-            Self::operand_type(lt, Some(rt), ro.declared[0]),
-            Self::operand_type(rt, Some(lt), ro.declared[1]),
-            op_impl(&ro),
-        ) else {
+        if !matches!(op_impl(&ro), Some(OpImpl::Cmp(_) | OpImpl::Builtin(ScalarFunc::Geo(_)))) {
             return Err(Self::op_not_implemented(&ro));
-        };
-        let target = cmp_operand_type(&tl, &tr)?;
-        Ok((self.coerce(l, lt, &target, false)?, self.coerce(r, rt, &target, false)?))
+        }
+        Ok(self.build_op(ro, Some((l, lt.clone())), (r, rt.clone()))?.0)
     }
 
     fn coerce_bool(&mut self, e: BExpr, t: &DataType, what: &str) -> PgResult<BExpr> {
@@ -4445,10 +4445,15 @@ fn figure_colname_internal(e: &Expr) -> (Option<String>, u8) {
     }
 }
 
+/// Has the type an operator class for btree? json, jsonpath and the geometric
+/// types have none
+pub(crate) fn has_order(ty: &DataType) -> bool {
+    !matches!(crate::pgtype::base_type(ty), DataType::Json | DataType::Geo(_))
+}
+
 /// get_sort_group_operators(): json has no equality or ordering operator
 pub(crate) fn check_sortable(ty: &DataType, ordering: bool, loc: Option<usize>) -> PgResult<()> {
-    let json = |t: &DataType| *t == DataType::Json || matches!(t, DataType::Array(e) if **e == DataType::Json);
-    if !json(ty) {
+    if has_order(ty) && !matches!(ty, DataType::Array(e) if !has_order(e)) {
         return Ok(());
     }
     let what = if ordering { "ordering" } else { "equality" };
@@ -4496,8 +4501,9 @@ enum OpImpl {
 }
 
 fn op_impl(r: &ResolvedOp) -> Option<OpImpl> {
-    if let Some(crate::fmgr::Builtin { func: crate::fmgr::Impl::Scalar(f @ (ScalarFunc::Int(_) | ScalarFunc::Text(_) | ScalarFunc::Regexp(_) | ScalarFunc::Bit(_) | ScalarFunc::Bytea(_) | ScalarFunc::Json(_) | ScalarFunc::JsonPath(_) | ScalarFunc::Range(_))), .. }) =
-        crate::fmgr::lookup(r.src)
+    if let Some(crate::fmgr::Builtin { func: crate::fmgr::Impl::Scalar(f @ (ScalarFunc::Int(_) | ScalarFunc::Text(_) | ScalarFunc::Regexp(_) | ScalarFunc::Bit(_) | ScalarFunc::Bytea(_) | ScalarFunc::Json(_) | ScalarFunc::JsonPath(_) | ScalarFunc::Range(_) | ScalarFunc::Geo(_))), .. }) =
+        // (path @> point is a function in SQL)
+        crate::fmgr::lookup(if r.src.starts_with("see ") { r.proname } else { r.src })
     {
         return Some(OpImpl::Builtin(f));
     }
@@ -5349,15 +5355,30 @@ impl Binder<'_> {
             }
             Node::OpExpr { opno, ret, args } => self.exec_op(opno, ret, args),
             Node::DistinctExpr { opno, args } => {
-                let (l, r) = self.exec_cmp_operands(opno, args)?;
-                Ok((BExpr::IsDistinct { left: Box::new(l), right: Box::new(r), negated: false }, DataType::Bool))
+                Ok((
+                    match self.exec_equal(opno, args)? {
+                        BExpr::Cmp { left, right, .. } => BExpr::IsDistinct { left, right, negated: false },
+                        // ExecEvalDistinct(): not distinct if both are NULL,
+                        // distinct if one is, else as the operator says
+                        BExpr::Func { func, args, ty } => {
+                            let null = |i: usize| Box::new(BExpr::IsNull { expr: Box::new(args[i].clone()), negated: false });
+                            let whens = vec![(BExpr::And(null(0), null(1)), BExpr::Const(Datum::Bool(false))), (BExpr::Or(null(0), null(1)), BExpr::Const(Datum::Bool(true)))];
+                            let equal = BExpr::Func { func, args: args.clone(), ty };
+                            BExpr::Case { whens, else_expr: Some(Box::new(BExpr::Not(Box::new(equal)))) }
+                        }
+                        _ => unreachable!("exec_equal() gives one of them"),
+                    },
+                    DataType::Bool,
+                ))
             }
             Node::NullIfExpr { opno, args, .. } => {
                 // NULLIF(a, b): CASE WHEN a = b THEN NULL ELSE a END, with the
                 // result in a's own type
                 let first = self.exec_node(args[0].clone())?.0;
-                let (l, r) = self.exec_cmp_operands(opno, args)?;
-                let cond = BExpr::Cmp { op: CmpOp::Eq, left: Box::new(l), right: Box::new(r) };
+                let cond = match self.exec_equal(opno, args)? {
+                    BExpr::Cmp { left, right, .. } => BExpr::Cmp { op: CmpOp::Eq, left, right },
+                    c => c,
+                };
                 Ok((BExpr::Case { whens: vec![(cond, BExpr::Const(Datum::Null))], else_expr: Some(Box::new(first)) }, ty))
             }
             Node::ScalarArrayOpExpr { opno, use_or, args } => self.exec_saop(opno, use_or, args),
@@ -5977,13 +5998,13 @@ impl Binder<'_> {
         }
     }
 
-    /// The operands of a comparison operator, coerced to the type the
-    /// comparison runs in (DistinctExpr, NullIfExpr)
-    fn exec_cmp_operands(&mut self, opno: u32, args: Vec<Node>) -> PgResult<(BExpr, BExpr)> {
-        let (bool_oid, sig) = (pgcat::BOOLOID, args.iter().map(expr_type).collect::<Vec<_>>());
-        let _ = sig;
-        match self.exec_op(opno, bool_oid, args)? {
-            (BExpr::Cmp { left, right, .. }, _) => Ok((*left, *right)),
+    /// The equality of DistinctExpr and NullIfExpr: a comparison, or the
+    /// function of an operator that is not the order of its type (whose
+    /// arguments are read more than once)
+    fn exec_equal(&mut self, opno: u32, args: Vec<Node>) -> PgResult<BExpr> {
+        match self.exec_op(opno, pgcat::BOOLOID, args)?.0 {
+            c @ BExpr::Cmp { .. } => Ok(c),
+            c @ BExpr::Func { func: ScalarFunc::Geo(_), .. } if !crate::optimizer::has_volatile(&c) => Ok(c),
             _ => pg_err!(code::FEATURE_NOT_SUPPORTED, "this comparison operator is not implemented yet"),
         }
     }
@@ -6097,7 +6118,9 @@ impl Binder<'_> {
                 BExpr::FieldStore { expr: Box::new(whole), index, value: Box::new(value), typ }
             }
             [index, rest @ ..] => {
-                let DataType::Array(elem) = &base else {
+                let point = if let DataType::Geo(g) = &base { crate::adt::geo::element_type(*g) } else { None };
+                let elem = if let DataType::Array(e) = &base { Some(&**e) } else { point.as_ref() };
+                let Some(elem) = elem else {
                     return Err(mismatch(format!("cannot subscript type {} because it does not support subscripting", ty.name()), None));
                 };
                 let (i, it) = self.bind_scalar(index)?;
@@ -6107,7 +6130,7 @@ impl Binder<'_> {
                 let i = self.coerce(i, &it, &DataType::Int4, false)?;
                 let old = BExpr::Subscript { expr: Box::new(whole.clone()), index: Box::new(i.clone()) };
                 let value = self.assign_part(old, elem, rest, value, col, None)?;
-                BExpr::ElementStore { expr: Box::new(whole), index: Box::new(i), value: Box::new(value), elem_oid: elem.oid() }
+                BExpr::ElementStore { expr: Box::new(whole), index: Box::new(i), value: Box::new(value), elem_oid: if point.is_some() { 0 } else { elem.oid() } }
             }
         };
         // the whole passes the constraints of its domain again
@@ -6315,7 +6338,7 @@ impl Binder<'_> {
 /// Does the type have a hash opclass? (bit, varbit and json have none)
 fn type_is_hashable(t: &DataType) -> bool {
     match t {
-        DataType::Bit(_) | DataType::Varbit(_) | DataType::Json | DataType::JsonPath | DataType::Range(_) | DataType::Multirange(_) => false,
+        DataType::Bit(_) | DataType::Varbit(_) | DataType::Json | DataType::JsonPath | DataType::Range(_) | DataType::Multirange(_) | DataType::Geo(_) => false,
         DataType::Array(e) => type_is_hashable(e),
         _ => true,
     }

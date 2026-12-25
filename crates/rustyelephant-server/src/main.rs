@@ -492,6 +492,7 @@ fn datum_send(d: &Datum) -> Option<Vec<u8>> {
         Datum::JsonPath(p) => [&[1], p.to_string().as_bytes()].concat(),
         // byteasend: the bytes themselves
         Datum::Bytea(v) => v.to_vec(),
+        Datum::Geo(g) => rustyelephant_core::adt::geo::send(g),
         Datum::Numeric(n) => {
             let mut b = BytesMut::new();
             NumericWire(n.clone()).to_sql(&Type::NUMERIC, &mut b).ok()?;
@@ -649,6 +650,10 @@ fn array_recv(elem: &DataType, b: &[u8]) -> Option<Datum> {
         pos += len as usize;
         items.push(value_recv(elem, v)?);
     }
+    // (nothing may be left)
+    if pos != b.len() {
+        return None;
+    }
     Some(Datum::Array(std::sync::Arc::new(rustyelephant_core::types::ArrayVal { lower, items, elem_oid: elem.oid(), vector: false })))
 }
 
@@ -656,6 +661,7 @@ fn array_recv(elem: &DataType, b: &[u8]) -> Option<Datum> {
 fn value_recv(elem: &DataType, v: &[u8]) -> Option<Datum> {
         Some(match elem {
             DataType::Range(_) | DataType::Multirange(_) => range_recv(elem, v).ok()?,
+            DataType::Geo(g) => rustyelephant_core::adt::geo::datum(rustyelephant_core::adt::geo::recv(*g, v).ok()?),
             DataType::Bool => Datum::Bool(*v.first()? != 0),
             DataType::Int2 => Datum::Int2(i16::from_be_bytes(v.try_into().ok()?)),
             DataType::Int4 => Datum::Int4(i32::from_be_bytes(v.try_into().ok()?)),
@@ -1269,6 +1275,17 @@ fn decode_params(portal: &Portal<Parsed>, types: &[DataType]) -> PgWireResult<Ve
                     Some(b) => Some(json_recv(&b, &dt, binary).map_err(user_error)?),
                 }
             }
+            DataType::Geo(g) => {
+                let binary = portal.parameter_format.format_for(i) == FieldFormat::Binary;
+                match portal.parameters.get(i).cloned().flatten() {
+                    None => None,
+                    Some(b) if binary => Some(rustyelephant_core::adt::geo::datum(rustyelephant_core::adt::geo::recv(g, &b).map_err(user_error)?)),
+                    Some(b) => {
+                        let s = std::str::from_utf8(&b).map_err(|_| user_error(PgError::new("22021", "invalid byte sequence for encoding \"UTF8\"")))?;
+                        Some(rustyelephant_core::types::datum_from_text(s, &dt).map_err(user_error)?)
+                    }
+                }
+            }
             // bytearecv: the bytes themselves
             DataType::Bytea if portal.parameter_format.format_for(i) == FieldFormat::Binary => {
                 portal.parameters.get(i).cloned().flatten().map(|b| rustyelephant_core::adt::bytea::datum(b.to_vec()))
@@ -1769,6 +1786,29 @@ fn fatal(mut s: &std::net::TcpStream, code: &str, message: &str) {
     let _ = s.write_all(&m);
 }
 
+/// A client that comes while the server is shutting down
+async fn refuse(mut socket: TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let hello = async {
+        // it may ask for encryption first, twice (SSLRequest, GSSENCRequest),
+        // and takes the error only after an answer to that
+        for _ in 0..3 {
+            let len = socket.read_i32().await?;
+            let mut rest = vec![0; (len - 4).clamp(0, 10_000) as usize];
+            socket.read_exact(&mut rest).await?;
+            if !matches!(rest[..], [4, 210, 22, 47 | 48]) {
+                break;
+            }
+            socket.write_all(b"N").await?;
+        }
+        std::io::Result::Ok(())
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), hello).await;
+    if let Ok(s) = socket.into_std() {
+        fatal(&s, "57P03", "the database system is shutting down");
+    }
+}
+
 /// SIGINT, or the SIGTERM of a service manager
 async fn told_to_stop() {
     #[cfg(unix)]
@@ -1890,14 +1930,7 @@ async fn serve() {
     loop {
         let Ok((socket, addr)) = listener.accept().await else { continue };
         if rustyelephant_core::interrupt::shutting_down() {
-            tokio::spawn(async move {
-                // (what it says first is read, or it might not get the answer)
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), socket.readable()).await;
-                let _ = socket.try_read(&mut [0; 1024]);
-                if let Ok(s) = socket.into_std() {
-                    fatal(&s, "57P03", "the database system is shutting down");
-                }
-            });
+            tokio::spawn(refuse(socket));
             continue;
         }
         let f = factory.clone();

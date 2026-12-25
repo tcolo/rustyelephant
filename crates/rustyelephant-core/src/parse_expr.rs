@@ -678,7 +678,7 @@ impl Transformer<'_> {
         let ct = crate::pgtype::base_oid(expr_type(&c));
         // arrays, the int2vector/oidvector types, and name (a fixed-length
         // array of "char", typsubscript raw_array_subscript_handler)
-        let elem_ty = if ct == 19 { Some(DataType::QChar) } else { DataType::from_oid(ct).and_then(|t| t.elem_type()) };
+        let elem_ty = if ct == 19 { Some(DataType::QChar) } else { DataType::from_oid(ct).and_then(|t| if let DataType::Geo(g) = t { crate::adt::geo::element_type(g) } else { t.elem_type() }) };
         // jsonb_subscript_transform(): int4 or text subscripts
         if ct == 3802 {
             let i = self.transform_expr(index)?;

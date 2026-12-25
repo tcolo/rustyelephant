@@ -1401,7 +1401,9 @@ impl Storage {
             }
             seen < n
         };
-        if back {
+        if crate::gist::by_distance(&range.search) {
+            bt.for_each_near(tree, range, &mut each)?;
+        } else if back {
             bt.for_each_back(tree, range, false, &mut each)?;
         } else {
             bt.for_each_range_while(tree, range, &mut each)?;
