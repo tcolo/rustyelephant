@@ -1775,10 +1775,14 @@ async fn terminated(e: &Ending) {
 }
 
 /// The FATAL error for a client that did not ask anything
-fn farewell(mut s: &std::net::TcpStream) {
+fn farewell(s: &std::net::TcpStream) {
+    fatal(s, "57P01", rustyelephant_core::interrupt::TERMINATED);
+}
+
+fn fatal(mut s: &std::net::TcpStream, code: &str, message: &str) {
     use std::io::Write;
     let mut b = Vec::new();
-    for (k, v) in [(b'S', "FATAL"), (b'V', "FATAL"), (b'C', "57P01"), (b'M', rustyelephant_core::interrupt::TERMINATED)] {
+    for (k, v) in [(b'S', "FATAL"), (b'V', "FATAL"), (b'C', code), (b'M', message)] {
         b.push(k);
         b.extend_from_slice(v.as_bytes());
         b.push(0);
@@ -1790,8 +1794,75 @@ fn farewell(mut s: &std::net::TcpStream) {
     let _ = s.write_all(&m);
 }
 
+/// A client that comes while the server is shutting down
+async fn refuse(mut socket: TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let hello = async {
+        // it may ask for encryption first, twice (SSLRequest, GSSENCRequest),
+        // and takes the error only after an answer to that
+        for _ in 0..3 {
+            let len = socket.read_i32().await?;
+            let mut rest = vec![0; (len - 4).clamp(0, 10_000) as usize];
+            socket.read_exact(&mut rest).await?;
+            if !matches!(rest[..], [4, 210, 22, 47 | 48]) {
+                break;
+            }
+            socket.write_all(b"N").await?;
+        }
+        std::io::Result::Ok(())
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), hello).await;
+    if let Ok(s) = socket.into_std() {
+        fatal(&s, "57P03", "the database system is shutting down");
+    }
+}
+
+/// SIGINT, or the SIGTERM of a service manager
+async fn told_to_stop() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let (Ok(mut int), Ok(mut term)) = (signal(SignalKind::interrupt()), signal(SignalKind::terminate())) {
+            tokio::select! {
+                _ = int.recv() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// A fast shutdown: the sessions end, then a checkpoint and the statistics
+/// are written
+fn shut_down(db: &Arc<Database>) -> ! {
+    eprintln!("LOG:  received fast shutdown request");
+    if !rustyelephant_core::interrupt::shut_down(std::time::Duration::from_secs(10)) {
+        eprintln!("LOG:  some sessions do not end: shutting down without them");
+    }
+    eprintln!("LOG:  shutting down");
+    if let Err(e) = db.close() {
+        eprintln!("LOG:  shutdown checkpoint failed: {}", e.message);
+        std::process::exit(1);
+    }
+    eprintln!("LOG:  database system is shut down");
+    std::process::exit(0)
+}
+
 async fn serve() {
     let args = parse_args();
+    // (before the data is touched: another server may have the port)
+    let addr = format!("{}:{}", args.host, args.port);
+    let listener = TcpListener::bind(&addr).await.unwrap_or_else(|e| {
+        eprintln!("could not bind {addr}: {e}");
+        std::process::exit(1);
+    });
+    let rules = hba::Rules::read(args.data.as_deref()).unwrap_or_else(|e| {
+        eprintln!("could not load {e}");
+        std::process::exit(1);
+    });
     let statement_memory = args.statement_memory.unwrap_or(args.max_memory / 2).min(args.max_memory);
     rustyelephant_core::memory::set_limits(statement_memory, args.max_memory);
     let opts = rustyelephant_core::storage::Options { max_pages: args.max_pages, ..Default::default() };
@@ -1806,12 +1877,9 @@ async fn serve() {
         && let Err(e) = rustyelephant_core::roles::name_superuser(&db, name)
     {
         eprintln!("could not name the superuser: {}", e.message);
+        let _ = db.close();
         std::process::exit(1);
     }
-    let rules = hba::Rules::read(args.data.as_deref()).unwrap_or_else(|e| {
-        eprintln!("could not load {e}");
-        std::process::exit(1);
-    });
     match rustyelephant_core::datetime::zone_from_setting(&args.timezone) {
         Ok(tz) => *db.default_timezone.lock().unwrap_or_else(|e| e.into_inner()) = tz.name().to_string(),
         Err(_) => eprintln!("unknown time zone \"{}\", using UTC", args.timezone),
@@ -1853,23 +1921,15 @@ async fn serve() {
             }
         });
     }
-    // checkpoint on Ctrl-C for a fast restart (a kill -9 is fine too: WAL replay)
+    // (a kill -9 is fine for the data, too: the WAL is replayed)
     {
         let db = db.clone();
         tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                eprintln!("shutting down: writing checkpoint");
-                let _ = tokio::task::spawn_blocking(move || db.storage.checkpoint()).await;
-                std::process::exit(0);
-            }
+            told_to_stop().await;
+            let _ = tokio::task::spawn_blocking(move || shut_down(&db)).await;
         });
     }
 
-    let addr = format!("{}:{}", args.host, args.port);
-    let listener = TcpListener::bind(&addr).await.unwrap_or_else(|e| {
-        eprintln!("could not bind {addr}: {e}");
-        std::process::exit(1);
-    });
     eprintln!("rustyelephant listening on {addr}");
     if rules.trusts_all() {
         eprintln!("there is no pg_hba.conf: clients are trusted to be who they say they are");
@@ -1877,6 +1937,10 @@ async fn serve() {
     eprintln!("memory limits: {} MB, {} MB per statement", args.max_memory >> 20, statement_memory >> 20);
     loop {
         let Ok((socket, addr)) = listener.accept().await else { continue };
+        if rustyelephant_core::interrupt::shutting_down() {
+            tokio::spawn(refuse(socket));
+            continue;
+        }
         let f = factory.clone();
         let connections = connections.clone();
         tokio::spawn(async move {

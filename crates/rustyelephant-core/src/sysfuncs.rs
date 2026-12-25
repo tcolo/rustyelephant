@@ -308,9 +308,9 @@ pub fn statistic(src: &str) -> Option<&'static str> {
     (p.args.len() <= 1).then(|| &p.src["pg_stat_get_".len()..])
 }
 
-/// WAL records and bytes, and checkpoints, since the server started
+/// Storage's own, since the server started
 fn counters(sess: &SessionInfo) -> [i64; 3] {
-    storage(sess).map_or([0; 3], |s| [s.wal_records as i64, s.wal_bytes as i64, s.checkpoints as i64])
+    storage(sess).map_or([0; 3], |s| s.counters())
 }
 
 /// pg_stat_reset_shared()

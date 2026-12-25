@@ -70,6 +70,7 @@ impl Database {
     pub fn open(name: &str, dir: Option<&Path>, opts: Options) -> PgResult<Arc<Database>> {
         let storage = Arc::new(Storage::open(dir, opts)?);
         let db = Arc::new(Database { stats: Default::default(), slots: Default::default(), storage, name: name.to_string(), default_timezone: Mutex::new("UTC".into()), table_cache: Mutex::new(HashMap::new()), full_cache: Default::default(), row_types: Default::default(), view_cache: Default::default(), parsed: Default::default(), function_cache: Mutex::new(HashMap::new()), shared_catalog: Mutex::new(None), reported_broken: Mutex::new(Default::default()) });
+        let kept = db.kept_counters();
         // RemoveTempRelations(): what sessions left that did not end well
         let mut s = Session::new(db.clone(), "postgres");
         let left: Vec<String> = s.with_read_txn(|db, txn, info| Ok(db.catalog(txn, info)?.schemas.keys().filter(|n| names::is_temp(n)).cloned().collect()))?;
@@ -77,7 +78,27 @@ impl Database {
             s.drop_schemas(left)?;
         }
         drop(s);
+        db.stats.begin(kept, db.storage.stats().counters());
         Ok(db)
+    }
+
+    /// The server ends in good order, after its sessions
+    /// (ShutdownXLOG(), pgstat_before_server_shutdown())
+    pub fn close(self: &Arc<Database>) -> PgResult<()> {
+        let mut s = Session::new(self.clone(), "postgres");
+        // (nothing of what is gone is kept)
+        let r = s.with_read_txn(|db, txn, info| {
+            let cat = db.catalog(txn, info)?;
+            db.stats.forget(|o| crate::stats::exists(&cat, o));
+            Ok(())
+        });
+        drop(s);
+        if let Err(e) = r {
+            eprintln!("LOG:  the statistics of dropped objects are kept: {}", e.message);
+        }
+        self.storage.checkpoint()?;
+        self.keep_counters();
+        Ok(())
     }
 
     /// The number of a new session's temporary schema

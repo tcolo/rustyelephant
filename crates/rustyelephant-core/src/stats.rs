@@ -1,11 +1,13 @@
 //! The cumulative statistics (utils/activity/pgstat*.c, pgstatfuncs.c): what
 //! was read from and done to each table, index and function. A statement
 //! counts on its own thread; the session adds that to its transaction's
-//! counts, and the transaction's go to the server's when it ends. They are
-//! kept in memory only: they start at zero with the server.
+//! counts, and the transaction's go to the server's when it ends. When the
+//! server shuts down, it writes them to a file, and the next one starts with
+//! these. After a crash there is no such file: they start at zero then.
 
 use crate::catalog::Catalog;
 use crate::datetime::now_usecs;
+use crate::storage::codec;
 use crate::types::Datum;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -157,7 +159,7 @@ impl Pending {
 #[derive(Debug, Default, Clone)]
 struct Rel {
     counts: Counts,
-    /// since the last ANALYZE, or the server's start
+    /// since the last ANALYZE, or since counting began
     live: i64,
     dead: i64,
     /// `live` counts all rows
@@ -344,8 +346,6 @@ impl Stats {
 /// The kinds that pg_stat_reset_shared() can reset
 pub const SHARED: [&str; 8] = ["archiver", "bgwriter", "checkpointer", "io", "lock", "recovery_prefetch", "slru", "wal"];
 
-static STARTED: std::sync::LazyLock<i64> = std::sync::LazyLock::new(now_usecs);
-
 impl Stats {
     pub fn reset_shared(&self, kind: &'static str, now: [i64; 3]) {
         self.all().since.insert(kind, (now_usecs(), now));
@@ -353,7 +353,7 @@ impl Stats {
 
     /// Since when a kind counts, and what the counters were at that time
     pub fn since(&self, kind: &str) -> (i64, [i64; 3]) {
-        self.all().since.get(kind).copied().unwrap_or((*STARTED, [0; 3]))
+        self.all().since.get(kind).copied().unwrap_or((0, [0; 3]))
     }
 
     /// Is there an entry?
@@ -371,6 +371,220 @@ impl Stats {
             a.full = n;
         }
         yes
+    }
+}
+
+// ----------------------------------------------------------------------
+// The file (pgstat_write_statsfile(), pgstat_read_statsfile())
+// ----------------------------------------------------------------------
+
+/// What writes or reads the fields of an entry: both go the same way
+trait Fields {
+    fn number(&mut self, n: &mut i64);
+
+    fn time(&mut self, d: &mut Duration) {
+        let mut n = d.as_nanos() as i64;
+        self.number(&mut n);
+        *d = Duration::from_nanos(n.max(0) as u64);
+    }
+
+    fn flag(&mut self, b: &mut bool) {
+        let mut n = i64::from(*b);
+        self.number(&mut n);
+        *b = n != 0;
+    }
+
+    fn runs(&mut self, r: &mut Runs) {
+        self.number(&mut r.count);
+        self.number(&mut r.last);
+        self.time(&mut r.time);
+    }
+
+    fn rel(&mut self, r: &mut Rel) {
+        let c = &mut r.counts;
+        for n in [&mut c.scans, &mut c.returned, &mut c.fetched, &mut c.inserted, &mut c.updated, &mut c.deleted] {
+            self.number(n);
+        }
+        for n in [&mut r.live, &mut r.dead, &mut r.changed, &mut r.inserted, &mut r.last_scan, &mut r.reset] {
+            self.number(n);
+        }
+        self.flag(&mut r.known);
+        for x in [&mut r.vacuum, &mut r.analyze, &mut r.auto_analyze] {
+            self.runs(x);
+        }
+    }
+
+    fn func(&mut self, (c, reset): &mut (Calls, i64)) {
+        self.number(&mut c.calls);
+        self.time(&mut c.total);
+        self.time(&mut c.own);
+        self.number(reset);
+    }
+
+    fn database(&mut self, d: &mut Db) {
+        for n in [&mut d.commits, &mut d.rollbacks, &mut d.returned, &mut d.fetched, &mut d.inserted, &mut d.updated, &mut d.deleted] {
+            self.number(n);
+        }
+        for n in [&mut d.deadlocks, &mut d.temp_files, &mut d.temp_bytes, &mut d.sessions, &mut d.killed, &mut d.reset] {
+            self.number(n);
+        }
+        for t in [&mut d.session_time, &mut d.active_time, &mut d.idle_in_transaction] {
+            self.time(t);
+        }
+    }
+}
+
+struct Writer(Vec<u8>);
+
+impl Fields for Writer {
+    fn number(&mut self, n: &mut i64) {
+        codec::put_u64(&mut self.0, *n as u64);
+    }
+}
+
+/// `1`: does the file end too early?
+struct FileReader<'a>(codec::Reader<'a>, bool);
+
+impl Fields for FileReader<'_> {
+    fn number(&mut self, n: &mut i64) {
+        match self.0.u64() {
+            Some(v) => *n = v as i64,
+            None => self.1 = true,
+        }
+    }
+}
+
+/// PGSTAT_FILE_FORMAT_ID: another one for every change of the entries
+const FORMAT: u32 = 0x5245_5301;
+/// PGSTAT_STAT_PERMANENT_FILENAME
+const FILE: &str = "pg_stat/pgstat.stat";
+
+/// The counts of a file. Those of the shared kinds are in `since`, not yet
+/// as `Stats` has them
+#[derive(Debug)]
+pub struct KeptCounters(All);
+
+impl All {
+    /// `csn`: the last change of the data; `now`: the storage's counters
+    fn write(&mut self, csn: u64, now: [i64; 3]) -> Vec<u8> {
+        let mut w = Writer(Vec::new());
+        codec::put_u32(&mut w.0, FORMAT);
+        codec::put_u64(&mut w.0, csn);
+        for kind in SHARED {
+            let (mut at, then) = self.since.get(kind).copied().unwrap_or_default();
+            w.number(&mut at);
+            (0..3).for_each(|i| w.number(&mut (now[i] - then[i])));
+        }
+        w.database(&mut self.db);
+        w.number(&mut (self.rels.len() as i64));
+        for (oid, r) in &mut self.rels {
+            w.number(&mut i64::from(*oid));
+            w.rel(r);
+        }
+        w.number(&mut (self.funcs.len() as i64));
+        for (oid, c) in &mut self.funcs {
+            w.number(&mut i64::from(*oid));
+            w.func(c);
+        }
+        crate::storage::with_crc(w.0)
+    }
+
+    /// Err: what is wrong with the file
+    fn read(data: &[u8], csn: u64) -> Result<All, &'static str> {
+        let mut r = FileReader(codec::Reader::new(crate::storage::check_crc(data).ok_or("incorrect checksum")?), false);
+        if r.0.u32() != Some(FORMAT) {
+            return Err("found incorrect format ID");
+        }
+        if r.0.u64() != Some(csn) {
+            return Err("the data has changed since it was written");
+        }
+        let mut a = All::default();
+        let mut n = 0;
+        for kind in SHARED {
+            let mut s = (0, [0; 3]);
+            r.number(&mut s.0);
+            s.1.iter_mut().for_each(|n| r.number(n));
+            a.since.insert(kind, s);
+        }
+        r.database(&mut a.db);
+        for rels in [true, false] {
+            r.number(&mut n);
+            for _ in 0..n {
+                let mut oid = 0;
+                r.number(&mut oid);
+                if rels {
+                    r.rel(a.rels.entry(oid as u32).or_default());
+                } else {
+                    r.func(a.funcs.entry(oid as u32).or_default());
+                }
+                if r.1 {
+                    break;
+                }
+            }
+        }
+        if r.1 || !r.0.done() {
+            return Err("could not read end-of-file");
+        }
+        a.full = a.rels.len() + a.funcs.len();
+        Ok(a)
+    }
+}
+
+impl Stats {
+    /// The server starts: with the counts of the one before, or
+    /// (pgstat_reset_after_failure()) from zero
+    pub fn begin(&self, kept: Option<KeptCounters>, now: [i64; 3]) {
+        *self.all() = match kept {
+            Some(KeptCounters(mut a)) => {
+                for (_, had) in a.since.values_mut() {
+                    *had = std::array::from_fn(|i| now[i] - had[i]);
+                }
+                a
+            }
+            None => {
+                let at = now_usecs();
+                All { since: SHARED.into_iter().map(|k| (k, (at, [0; 3]))).collect(), ..All::default() }
+            }
+        };
+    }
+}
+
+impl crate::engine::Database {
+    /// pgstat_write_statsfile(). If that fails, only the counts are lost
+    pub(crate) fn keep_counters(&self) {
+        let Some(dir) = self.storage.directory() else { return };
+        let s = self.storage.stats();
+        let data = self.stats.all().write(s.last_csn, s.counters());
+        let path = dir.join(FILE);
+        let r = std::fs::create_dir_all(path.parent().expect("a directory")).map_err(|e| e.to_string());
+        if let Err(e) = r.and_then(|()| crate::storage::write_durable(&path, &data).map_err(|e| e.message)) {
+            eprintln!("LOG:  could not write statistics file \"{FILE}\": {e}");
+        }
+    }
+
+    /// pgstat_read_statsfile(). The file is only good for one start: if this
+    /// server crashes, the next one is not to find it
+    pub(crate) fn kept_counters(&self) -> Option<KeptCounters> {
+        let path = self.storage.directory()?.join(FILE);
+        let data = match std::fs::read(&path) {
+            Ok(d) => d,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("LOG:  could not open statistics file \"{FILE}\": {e}");
+                }
+                return None;
+            }
+        };
+        if let Err(e) = std::fs::remove_file(&path) {
+            eprintln!("LOG:  could not remove statistics file \"{FILE}\": {e}");
+        }
+        match All::read(&data, self.storage.stats().last_csn) {
+            Ok(a) => Some(KeptCounters(a)),
+            Err(why) => {
+                eprintln!("WARNING:  {why}\nLOG:  corrupted statistics file \"{FILE}\"");
+                None
+            }
+        }
     }
 }
 
@@ -497,4 +711,40 @@ pub fn value(s: &Stats, p: &Pending, cat: &Catalog, what: &str, oid: u32) -> Opt
         "blocks_fetched" | "blocks_hit" => Datum::Null,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_is_read_as_it_was_written() {
+        let s = Stats::default();
+        s.begin(None, [0; 3]);
+        s.ran(7, Run::Vacuum, Duration::from_micros(5), Some(100), true);
+        s.ran(7, Run::AutoAnalyze, Duration::from_micros(6), Some(90), true);
+        s.reset_function(8);
+        s.db(|d| (d.commits, d.session_time) = (3, Duration::from_nanos(77)));
+        s.reset_shared("wal", [10, 20, 1]);
+        let data = s.all().write(5, [15, 40, 3]);
+        let read = Stats::default();
+        read.begin(Some(KeptCounters(All::read(&data, 5).unwrap())), [2, 2, 2]);
+        assert_eq!(read.since("wal"), (s.since("wal").0, [2 - 5, 2 - 20, 0]));
+        // (everything else is the same, and so is what is written again)
+        let again = read.all().write(5, [2, 2, 2]);
+        let shown = |s: &Stats| {
+            let a = s.all();
+            format!("{:?} {:?} {:?}", a.rels, a.funcs, a.db)
+        };
+        assert_eq!(shown(&s), shown(&read));
+        assert_eq!(data, again);
+        // it is for this state of the data only, and has to be whole
+        assert!(All::read(&data, 6).is_err());
+        for n in 0..data.len() {
+            assert!(All::read(&data[..n], 5).is_err());
+            // (without its own checksum it is whole)
+            let whole = n == data.len() - 4;
+            assert_eq!(All::read(&crate::storage::with_crc(data[..n].to_vec()), 5).is_ok(), whole);
+        }
+    }
 }
