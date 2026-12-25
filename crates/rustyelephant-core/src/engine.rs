@@ -7360,7 +7360,9 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
             }
             AlterAction::AddConstraint(tc) if tc.exclude.is_some() => {
                 let others = schema_constraint_names(cat, names::schema_of(&t.name));
-                crate::exclusion::add(cat, info, &mut t, tc, &|t, n| name_taken(cat, t, n) || others.contains(n) || own_constraint_names(t).iter().any(|x| x == n))?;
+                // (ALTER TABLE knows no place in the text for its operator)
+                let strip = |e: PgError| if e.sqlstate == code::WRONG_OBJECT_TYPE { PgError { position: None, ..e } } else { e };
+                crate::exclusion::add(cat, info, &mut t, tc, &|t, n| name_taken(cat, t, n) || others.contains(n) || own_constraint_names(t).iter().any(|x| x == n)).map_err(strip)?;
             }
             AlterAction::AddConstraint(tc) if tc.using_index.is_some() => {
                 // ATExecAddIndexConstraint()

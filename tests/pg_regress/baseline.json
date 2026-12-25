@@ -227,7 +227,7 @@
  "tuplesort": {"file": "fail", "pass": 38, "order": 0, "fail": 70, "lost": 0, "total": 108},
  "explain": {"file": "fail", "pass": 34, "order": 0, "fail": 29, "lost": 0, "total": 63},
  "memoize": {"file": "fail", "pass": 79, "order": 0, "fail": 17, "lost": 0, "total": 96},
- "stats": {"file": "fail", "pass": 429, "order": 0, "fail": 78, "lost": 0, "total": 507},
+ "stats": {"file": "fail", "pass": 430, "order": 0, "fail": 77, "lost": 0, "total": 507},
  "predicate": {"file": "fail", "pass": 97, "order": 0, "fail": 40, "lost": 0, "total": 137},
  "numa": {"file": "fail", "pass": 5, "order": 0, "fail": 2, "lost": 0, "total": 7},
  "eager_aggregate": {"file": "fail", "pass": 102, "order": 0, "fail": 24, "lost": 0, "total": 126},
