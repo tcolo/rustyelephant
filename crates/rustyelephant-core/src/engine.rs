@@ -988,7 +988,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                 }
                 Ok(r)
             }
-            Statement::CreateTableAs { name, if_not_exists, columns, query, with_data, select_into, on_commit } => {
+            Statement::CreateTableAs { name, if_not_exists, columns, query, with_data, select_into, on_commit, options } => {
                 // ExecCreateTableAs(): the table takes the query's output
                 // columns, then INSERT INTO name query fills it
                 let tag = if *select_into { "SELECT" } else { "CREATE TABLE AS" };
@@ -1026,6 +1026,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                     return pg_err!(code::INTERNAL_ERROR, "could not build the table for CREATE TABLE AS");
                 };
                 c.on_commit = *on_commit;
+                c.options = options.clone();
                 create_table(storage, txn, cat, info, &c)?;
                 if !*with_data {
                     return Ok(ExecResult::command("CREATE TABLE AS"));
@@ -1069,6 +1070,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             Statement::DropSequence { names, if_exists, cascade } => crate::sequence::drop_sequences(storage, txn, cat, names, *if_exists, *cascade),
             Statement::AlterTable(a) if crate::inherit::concerns(cat, a) => crate::inherit::alter(db, txn, cat, info, a),
             Statement::AlterTable(a) => alter_table(storage, txn, cat, info, a),
+            Statement::AlterIndexOptions { name, if_exists, options, reset } => alter_index_options(storage, txn, cat, name, *if_exists, options, *reset),
             Statement::AlterIndexRename { name, to, if_exists } => alter_index_rename(storage, txn, cat, info, name, to, *if_exists),
             Statement::DropIndex { names, if_exists } => {
                 let mut notices = vec![];
@@ -1076,11 +1078,15 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
                 for n in names {
                     let (schema, bare) = (names::schema_of(n), names::bare(n));
                     let hit = cat.tables.values().filter(|t| names::schema_of(&t.name) == schema).find_map(|t| t.indexes.iter().find(|i| i.name == bare).map(|i| (t, i)));
-                    match hit {
-                        Some((t, i)) if i.constraint => {
+                    let key = cat.index_owner(n).filter(|_| hit.is_none());
+                    match hit.filter(|(_, i)| i.constraint).map(|x| x.0).or(key) {
+                        Some(t) => {
                             return Err(PgError::new("2BP01", format!("cannot drop index {} because constraint {} on table {} requires it", names::shown(n), quote_ident_min(bare), names::shown(&t.name)))
                                 .with_hint(format!("You can drop constraint {} on table {} instead.", quote_ident_min(bare), names::shown(&t.name))));
                         }
+                        None => {}
+                    }
+                    match hit {
                         Some(x) => found.push(x),
                         None if *if_exists => notices.push(("NOTICE", skipping(cat, "index", n))),
                         None => return pg_err!(code::UNDEFINED_OBJECT, "index \"{n}\" does not exist"),
@@ -1327,6 +1333,7 @@ pub(crate) fn defines(stmt: &Statement) -> bool {
             | Statement::DropOperator { .. }
             | Statement::AlterTable(_)
             | Statement::AlterIndexRename { .. }
+            | Statement::AlterIndexOptions { .. }
             | Statement::AttachIndex { .. }
             | Statement::DropIndex { .. }
             | Statement::DropTable { .. }
@@ -1514,7 +1521,7 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
         Statement::AttachIndex { .. } => "ALTER INDEX",
         Statement::AlterTable(a) if a.view => "ALTER VIEW",
         Statement::AlterTable(_) => "ALTER TABLE",
-        Statement::AlterIndexRename { .. } => "ALTER INDEX",
+        Statement::AlterIndexRename { .. } | Statement::AlterIndexOptions { .. } => "ALTER INDEX",
         Statement::Truncate { .. } => "TRUNCATE TABLE",
         Statement::CreateSequence { .. } => "CREATE SEQUENCE",
         Statement::AlterSequence { .. } => "ALTER SEQUENCE",
@@ -1949,8 +1956,11 @@ impl RowSource for TxnRows<'_> {
         // (entries have versions as rows do: those that are seen here are
         // of rows that are seen)
         let (found, last) = self.storage.scan_some(self.txn, i.oid, range, back, n)?;
-        let make = |(key, _): (Vec<Datum>, Row)| {
+        let make = |(key, included): (Vec<Datum>, Row)| {
             let mut row = vec![Datum::Null; t.columns.len()];
+            for (&c, d) in i.include().iter().zip(included) {
+                row[c] = d;
+            }
             for (&c, d) in i.columns.iter().zip(key) {
                 if c != crate::catalog::EXPR {
                     row[c] = d;
@@ -2838,7 +2848,11 @@ impl Session {
         let _noting = crate::literals::Noting::begin(writes(stmt).is_some_and(|w| w.starts_with("CREATE") || w.starts_with("ALTER")));
         let db = self.db.clone();
         let storage = &db.storage;
-        // Transaction control works in any state.
+        // IsTransactionExitStmt(): all that a failed transaction allows
+        let exits = matches!(stmt, Statement::Commit { .. } | Statement::Rollback { .. } | Statement::RollbackTo { .. } | Statement::Execute { .. });
+        if !exits && self.txn.as_ref().is_some_and(|t| t.failed && !t.implicit) {
+            return pg_err!(code::IN_FAILED_SQL_TRANSACTION, "current transaction is aborted, commands ignored until end of transaction block");
+        }
         match stmt {
             Statement::Prepare { name, types, stmt: inner } => {
                 if self.txn.as_ref().is_some_and(|t| t.failed) {
@@ -3627,7 +3641,7 @@ impl Session {
                         Some(ns) => {
                             for n in ns {
                                 let (schema, bare) = (names::schema_of(n), names::bare(n));
-                                let mut found: Vec<bool> = cat.tables.values().filter(|t| names::schema_of(&t.name) == schema).flat_map(|t| t.fkeys.iter()).filter(|f| f.name == bare).map(|f| f.deferrable).collect();
+                                let mut found: Vec<bool> = cat.tables.values().filter(|t| names::schema_of(&t.name) == schema).flat_map(|t| t.fkeys.iter().filter(|f| f.name == bare).map(|f| f.deferrable).chain(t.unique.iter().filter(|u| u.name == bare).map(|u| u.deferrable && !u.primary))).collect();
                                 if crate::trigger::constraint_there(&cat, schema, bare) {
                                     found.extend(cat.triggers.values().flat_map(|l| l.iter()).filter(|t| t.def.constraint && t.def.name == bare).map(|t| t.def.deferrable));
                                 }
@@ -3639,6 +3653,16 @@ impl Session {
                                     return pg_err!(code::WRONG_OBJECT_TYPE, "constraint \"{bare}\" is not deferrable");
                                 }
                                 self.ri.named.insert(bare.to_string(), *deferred);
+                                // and those of the partitions
+                                for t in cat.tables.values().filter(|t| t.partitioned() && names::schema_of(&t.name) == schema && t.unique.iter().any(|u| u.name == bare)) {
+                                    let mut above: Vec<u32> = t.indexes.iter().filter(|i| i.name == bare).map(|i| i.oid).collect();
+                                    for (p, i) in cat.inheritors(t).into_iter().flat_map(|p| p.indexes.iter().map(move |i| (p, i))).filter(|(p, _)| p.oid != t.oid) {
+                                        if above.contains(&i.parent) && p.unique.iter().any(|u| u.name == i.name) {
+                                            above.push(i.oid);
+                                            self.ri.named.insert(i.name.clone(), *deferred);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -3884,7 +3908,10 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
         inherited_checks = b.checks;
     }
     let mut unique: Vec<UniqueConstraint> = Vec::new();
-    let mut add = |cols: Vec<usize>, primary: bool, given: Option<&String>, parent: u32, columns: &mut Vec<Column>| -> PgResult<()> {
+    let mut add = |cols: Vec<usize>, tc: &TableConstraint, columns: &mut Vec<Column>| -> PgResult<()> {
+        let (primary, given, parent) = (tc.primary, tc.name.as_ref(), tc.parent);
+        let more = key_index(columns, &cols, tc, validate)?;
+        let all = indexing::all_columns(&cols, more.as_deref());
         if primary && unique.iter().any(|u| u.primary) {
             return pg_err!("42P16", "multiple primary keys for table \"{}\" are not allowed", c.name);
         }
@@ -3892,8 +3919,8 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
             Some(n) => n.clone(),
             None if primary => format!("{}_pkey", names::bare(&c.name)),
             None => {
-                let names: Vec<&str> = cols.iter().map(|&i| columns[i].name.as_str()).collect();
-                format!("{}_{}_key", names::bare(&c.name), names.join("_"))
+                let names = key_column_names(columns, &all);
+                format!("{}_{}_{}", names::bare(&c.name), names.join("_"), key_suffix(tc))
             }
         };
         let name = if unique.iter().any(|u| u.name == name) {
@@ -3918,7 +3945,7 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
                 x.not_null = true;
             }
         }
-        unique.push(UniqueConstraint { name, columns: cols, primary, parent });
+        unique.push(UniqueConstraint { name, columns: cols, primary, parent, exclude: tc.excluded, more, deferrable: tc.deferrable, deferred: tc.initially_deferred });
         Ok(())
     };
     for cd in &c.columns {
@@ -3927,14 +3954,14 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
         }
         let i = columns.iter().position(|x| x.name == cd.name).expect("one of the columns");
         if cd.primary_key {
-            add(vec![i], true, cd.pk_name.as_ref(), 0, &mut columns)?;
+            add(vec![i], &column_key(cd, true), &mut columns)?;
         }
         if cd.unique {
-            add(vec![i], false, cd.unique_name.as_ref(), 0, &mut columns)?;
+            add(vec![i], &column_key(cd, false), &mut columns)?;
         }
     }
     for tc in &c.constraints {
-        if tc.check.is_some() || tc.fk.is_some() {
+        if tc.check.is_some() || tc.fk.is_some() || tc.exclude.is_some() {
             continue;
         }
         if tc.not_null {
@@ -3967,16 +3994,16 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
             x.inh.no_inherit |= tc.no_inherit;
             continue;
         }
-        let (names, primary) = (&tc.columns, tc.primary);
+        let names = &tc.columns;
         let mut idx = Vec::new();
         for n in names {
             let i = columns
                 .iter()
                 .position(|x| &x.name == n)
-                .ok_or_else(|| PgError::new(code::UNDEFINED_COLUMN, format!("column \"{n}\" named in key does not exist")))?;
+                .ok_or_else(|| crate::analyze::errpos(PgError::new(code::UNDEFINED_COLUMN, format!("column \"{n}\" named in key does not exist")), tc.loc.get()))?;
             idx.push(i);
         }
-        add(idx, primary, tc.name.as_ref(), tc.parent, &mut columns)?;
+        add(idx, tc, &mut columns)?;
     }
     if validate {
         if c.partition_by.is_some() && columns.iter().any(|x| x.not_null && x.inh.no_inherit) {
@@ -3993,7 +4020,7 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
             }
         }
     }
-    let mut t = Table { name: c.name.clone(), oid, columns, unique, indexes: vec![], checks: inherited_checks, fkeys: vec![], comments: c.comments.iter().cloned().collect(), parents: c.parents.clone(), partition_by: c.partition_by.clone().map(Arc::new), bound: c.bound.clone().map(Arc::new), pk_invalid: c.constraints.iter().any(|t| t.invalid) };
+    let mut t = Table { name: c.name.clone(), oid, columns, unique, indexes: vec![], checks: inherited_checks, fkeys: vec![], comments: c.comments.iter().cloned().collect(), parents: c.parents.clone(), partition_by: c.partition_by.clone().map(Arc::new), bound: c.bound.clone().map(Arc::new), pk_invalid: c.constraints.iter().any(|t| t.invalid), options: c.options.clone(), replident: c.replident.unwrap_or('d') };
     if validate {
         for i in 0..t.columns.len() {
             crate::generated::check(cat, info, &t, i)?;
@@ -4021,6 +4048,54 @@ fn build_table(c: &CreateTableStmt, oid: u32, info: &SessionInfo, validate: bool
         name_not_nulls(&mut t, None, taken);
     }
     Ok(t)
+}
+
+/// PRIMARY KEY or UNIQUE of a column definition as one of the table
+fn column_key(cd: &crate::ast::ColumnDef, primary: bool) -> TableConstraint {
+    let (deferrable, initially_deferred) = cd.key_defer[!primary as usize];
+    TableConstraint { primary, name: if primary { cd.pk_name.clone() } else { cd.unique_name.clone() }, deferrable, initially_deferred, tail: cd.key_tail[!primary as usize].clone(), ..Default::default() }
+}
+
+/// ChooseIndexColumnNames() for plain columns
+fn key_column_names(columns: &[Column], cols: &[usize]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for &c in cols {
+        let base = &columns[c].name;
+        let name = if out.contains(base) { (1..).map(|k| format!("{base}{k}")).find(|n| !out.contains(n)).expect("there is one") } else { base.clone() };
+        out.push(name);
+    }
+    out
+}
+
+/// ChooseIndexName(): the copy of a key WITHOUT OVERLAPS is named as an
+/// exclusion constraint
+fn key_suffix(tc: &TableConstraint) -> &'static str {
+    if tc.cloned && tc.period { "excl" } else { "key" }
+}
+
+/// What the index of a PRIMARY KEY or UNIQUE constraint has beyond its
+/// columns. `check`: it is new
+fn key_index(columns: &[Column], cols: &[usize], tc: &TableConstraint, check: bool) -> PgResult<Option<Arc<crate::catalog::IndexMore>>> {
+    if check && tc.primary && tc.initially_deferred {
+        return pg_err!(code::FEATURE_NOT_SUPPORTED, "primary keys that are INITIALLY DEFERRED are not implemented yet");
+    }
+    let mut more = crate::catalog::IndexMore::default();
+    if tc.period {
+        if check {
+            crate::exclusion::check_period(columns, cols, tc)?;
+        }
+        let types: Vec<DataType> = cols.iter().map(|&c| columns[c].ty.clone()).collect();
+        more = (*crate::exclusion::period_key(&types, check)?).clone();
+    }
+    for n in tc.tail.include.iter().filter_map(|e| e.name.as_ref()) {
+        let c = columns.iter().position(|c| c.name == *n).ok_or_else(|| crate::analyze::errpos(PgError::new(code::UNDEFINED_COLUMN, format!("column \"{n}\" named in key does not exist")), tc.loc.get()))?;
+        more.include.push(c);
+    }
+    if check {
+        crate::reloptions::check_index_options(if more.method == 0 { crate::opclasscmds::BTREE } else { more.method }, &tc.tail.with)?;
+    }
+    (more.nulls_not_distinct, more.with, more.replident) = (tc.tail.nulls_not_distinct, tc.tail.with.clone(), tc.tail.replident);
+    Ok(more.settled())
 }
 
 /// AddRelationNotNullConstraints(): a NOT NULL constraint without a name is
@@ -4330,6 +4405,8 @@ fn add_fkey(t: &mut Table, tc: &TableConstraint, taken: &dyn Fn(&str) -> bool) -
         columns: cols,
         ref_table: d.ref_table.clone(),
         ref_columns: d.ref_columns.clone(),
+        period: tc.period,
+        ref_period: d.period,
         match_full: d.match_full,
         on_delete: d.on_delete,
         on_update: d.on_update,
@@ -4361,8 +4438,16 @@ pub(crate) fn resolve_fkey(cat: &Catalog, t: &Table, k: usize) -> PgResult<Vec<S
         (true, false) => return pg_err!(code::INVALID_TABLE_DEFINITION, "constraints on temporary tables may reference only temporary tables"),
         _ => {}
     }
+    let period = |m: &str| Err(PgError::new(code::INVALID_FOREIGN_KEY, m));
+    let without = || period("foreign key uses PERIOD on the referenced table but not the referencing table");
+    let with_period = fk.period || fk.ref_period;
+    if with_period && !fk.period {
+        return without();
+    }
     let pcols: Vec<usize> = if fk.ref_columns.is_empty() {
         match p.unique.iter().find(|u| u.primary) {
+            Some(pk) if pk.deferrable => return pg_err!("55000", "cannot use a deferrable primary key for referenced table \"{}\"", names::bare(&p.name)),
+            Some(pk) if pk.period() && !fk.period => return without(),
             Some(pk) => pk.columns.clone(),
             None => return pg_err!(code::INVALID_FOREIGN_KEY, "there is no primary key for referenced table \"{}\"", p.name),
         }
@@ -4374,18 +4459,41 @@ pub(crate) fn resolve_fkey(cat: &Catalog, t: &Table, k: usize) -> PgResult<Vec<S
                 None => return pg_err!(code::UNDEFINED_COLUMN, "column \"{n}\" referenced in foreign key constraint does not exist"),
             }
         }
+        if with_period && !fk.ref_period {
+            return period("foreign key uses PERIOD on the referencing table but not the referenced table");
+        }
         // transformFkeyCheckAttrs()
         let set: BTreeSet<usize> = v.iter().copied().collect();
         if set.len() != v.len() {
             return pg_err!(code::INVALID_FOREIGN_KEY, "foreign key referenced-columns list must not contain duplicates");
         }
-        if !p.unique.iter().any(|u| u.columns.len() == v.len() && u.columns.iter().copied().collect::<BTreeSet<_>>() == set) {
+        let fits = |u: &&UniqueConstraint| {
+            let plain = !u.exclude || t.constraint_index(u).is_some_and(|i| i.columns == u.columns && i.more.as_ref().is_none_or(|m| m.pred.is_none()));
+            let known = if with_period { (u.exclude || u.period()) && u.columns.last() == v.last() } else { !u.exclude };
+            plain && known && u.columns.len() == v.len() && u.columns.iter().copied().collect::<BTreeSet<_>>() == set
+        };
+        let found: Vec<&UniqueConstraint> = p.unique.iter().filter(fits).collect();
+        if !found.is_empty() && found.iter().all(|u| u.deferrable) {
+            return pg_err!("55000", "cannot use a deferrable unique constraint for referenced table \"{}\"", names::bare(&p.name));
+        }
+        let found = found.into_iter().find(|u| !u.deferrable);
+        if found.is_some_and(|u| u.period()) && !with_period {
+            return period("foreign key must use PERIOD when referencing a primary key using WITHOUT OVERLAPS");
+        }
+        if found.is_none() {
             return pg_err!(code::INVALID_FOREIGN_KEY, "there is no unique constraint matching given keys for referenced table \"{}\"", p.name);
         }
         v
     };
     if pcols.len() != fk.columns.len() {
         return pg_err!(code::INVALID_FOREIGN_KEY, "number of referencing and referenced columns for foreign key disagree");
+    }
+    if fk.period {
+        for (action, on) in [(fk.on_update, "ON UPDATE"), (fk.on_delete, "ON DELETE")] {
+            if action != crate::ast::FkAction::NoAction {
+                return pg_err!(code::FEATURE_NOT_SUPPORTED, "unsupported {on} action for foreign key constraint using PERIOD");
+            }
+        }
     }
     for (j, (&fc, &pc)) in fk.columns.iter().zip(&pcols).enumerate() {
         let (ft, pt) = (&t.columns[fc].ty, &p.columns[pc].ty);
@@ -4964,7 +5072,7 @@ fn tree_key(storage: &Storage, t: &Table, row: &Row) -> Vec<Datum> {
 }
 
 #[derive(Clone)]
-pub(crate) struct KeyVec(pub(crate) Vec<Datum>);
+pub(crate) struct KeyVec(pub Vec<Datum>);
 impl PartialEq for KeyVec {
     fn eq(&self, o: &Self) -> bool {
         self.cmp(o) == Ordering::Equal
@@ -5040,6 +5148,9 @@ type Entries = (Option<Vec<Datum>>, Option<Vec<Datum>>);
 fn changed_indexes(storage: &Storage, txn: &Txn, by: By, t: &Table, a: &Row, b: &Row) -> PgResult<Vec<(usize, Entries)>> {
     let mut out = Vec::new();
     for (k, i) in t.indexes.iter().enumerate() {
+        let same = |x: &Datum, y: &Datum| x.is_null() == y.is_null() && compare_datums(x, y) == Ordering::Equal;
+        // (a value that is equal can still look different)
+        let kept = i.include().iter().all(|&c| same(&a[c], &b[c]) && same_if_equal(&t.columns[c].ty));
         if i.more.is_none() && i.columns.iter().all(|&c| a[c].is_null() == b[c].is_null() && compare_datums(&a[c], &b[c]) == Ordering::Equal) {
             continue;
         }
@@ -5049,7 +5160,7 @@ fn changed_indexes(storage: &Storage, txn: &Txn, by: By, t: &Table, a: &Row, b: 
             (None, None) => true,
             _ => false,
         };
-        if !same {
+        if !same || !kept {
             out.push((k, e));
         }
     }
@@ -5071,26 +5182,64 @@ fn index_unique_violation(t: &Table, i: &Index, vals: &[Datum]) -> PgError {
 /// Add an entry to an index, enforcing uniqueness against the latest
 /// entries: a live one is a violation; one written by a running transaction
 /// means "wait for it".
-fn add_entry(storage: &Storage, txn: &Txn, t: &Table, i: &Index, key: &[Datum], vals: Vec<Datum>) -> PgResult<()> {
-    if i.unique && !vals.iter().any(|d| d.is_null()) {
-        let range = KeyRange { lo: Some((vals.clone(), true)), hi: Some((vals.clone(), true)), ..Default::default() };
-        if let Some((_, holder)) = storage.scan_latest_range(txn, i.oid, &range)?.into_iter().next() {
-            if let Some(h) = holder {
+fn add_entry(storage: &Storage, txn: &Txn, t: &Table, i: &Index, key: &[Datum], vals: Vec<Datum>, row: &Row) -> PgResult<()> {
+    let more = i.more.as_deref();
+    let excludes = more.is_some_and(|m| m.excludes());
+    crate::exclusion::not_empty(t, &i.columns, more, &vals)?;
+    // (a deferrable constraint is checked after the statement)
+    let later = i.constraint && t.unique.iter().any(|u| u.deferrable && u.name == i.name);
+    let range = match more {
+        _ if later => None,
+        Some(m) if excludes => crate::exclusion::conflicts(m, &vals),
+        _ if i.unique && i.may_repeat(&vals) => Some(KeyRange { lo: Some((vals.clone(), true)), hi: Some((vals.clone(), true)), ..Default::default() }),
+        _ => None,
+    };
+    if let Some(range) = range {
+        return match storage.insert_unless(txn, i.oid, index_entry(vals.clone(), key), indexing::included(i, row), &range)? {
+            Ok(_) => Ok(()),
+            Err((_, Some(h))) => {
                 storage.wait_error(txn, h);
-                return Err(PgError::new(WAIT_SQLSTATE, "unique key held by another transaction"));
+                Err(PgError::new(WAIT_SQLSTATE, "unique key held by another transaction"))
             }
-            return Err(index_unique_violation(t, i, &vals));
+            Err((k, None)) if excludes => Err(crate::exclusion::violation(t, &i.name, &indexing::key_names(t, i), &vals, &k, false)),
+            Err(_) => Err(index_unique_violation(t, i, &vals)),
+        };
+    }
+    storage.write(txn, i.oid, index_entry(vals, key), WriteMode::Insert, Some(indexing::included(i, row)))?;
+    Ok(())
+}
+
+/// Write a new row into the table's tree, which is the index of its primary
+/// key
+fn insert_row(storage: &Storage, txn: &Txn, t: &Table, key: &[Datum], row: &Row) -> PgResult<()> {
+    let u = t.unique.iter().find(|u| u.primary);
+    if let Some((u, m)) = u.and_then(|u| Some((u, u.more.as_deref()?))) {
+        crate::exclusion::not_empty(t, &u.columns, Some(m), key)?;
+        if let Some(range) = crate::exclusion::conflicts(m, key) {
+            return match storage.insert_unless(txn, t.oid, key.to_vec(), row.clone(), &range)? {
+                Ok(_) => Ok(()),
+                Err((_, Some(h))) => {
+                    storage.wait_error(txn, h);
+                    Err(PgError::new(WAIT_SQLSTATE, "key held by another transaction"))
+                }
+                Err((k, None)) => {
+                    let keys: Vec<String> = u.columns.iter().map(|&c| crate::pgcat::quote_identifier(&t.columns[c].name)).collect();
+                    Err(crate::exclusion::violation(t, &u.name, &keys.join(", "), key, &k, false))
+                }
+            };
         }
     }
-    storage.write(txn, i.oid, index_entry(vals, key), WriteMode::Insert, Some(vec![]))?;
-    Ok(())
+    match (storage.write(txn, t.oid, key.to_vec(), WriteMode::Insert, Some(row.clone()))?, u) {
+        (Write::Duplicate, Some(u)) => Err(unique_violation(t, u, row)),
+        _ => Ok(()),
+    }
 }
 
 /// Add the row's entries to the table's indexes
 fn add_index_entries(storage: &Storage, txn: &Txn, by: By, t: &Table, key: &[Datum], row: &Row) -> PgResult<()> {
     for i in &t.indexes {
         if let Some(vals) = indexing::values(storage, txn, by, t, i, row)? {
-            add_entry(storage, txn, t, i, key, vals)?;
+            add_entry(storage, txn, t, i, key, vals, row)?;
         }
     }
     Ok(())
@@ -5148,7 +5297,7 @@ fn create_index(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, ci:
             }
             n.clone()
         }
-        None => choose_index_name(cat, &t.name, &indexing::column_names(t, &columns, more.as_deref())),
+        None => choose_index_name(cat, &t.name, &indexing::column_names(t, &indexing::all_columns(&columns, more.as_deref()), more.as_deref())),
     };
     crate::inherit::create_index_on(db, txn, info, t.oid, &name, columns, more, ci.unique, 0, ci.only)?;
     Ok(ExecResult::command("CREATE INDEX"))
@@ -5173,13 +5322,30 @@ pub(crate) fn fill_index(storage: &Storage, txn: &Txn, by: By, t: &Table, idx: &
     let mut seen: BTreeSet<KeyVec> = BTreeSet::new();
     for (key, row) in rows {
         let Some(vals) = indexing::values(storage, txn, by, t, idx, row)? else { continue };
-        if idx.unique && !vals.iter().any(|d| d.is_null()) && !seen.insert(KeyVec(vals.clone())) {
+        if idx.unique && idx.more.as_ref().is_none_or(|m| !m.period) && idx.may_repeat(&vals) && !seen.insert(KeyVec(vals.clone())) {
             return Err(PgError::new(code::UNIQUE_VIOLATION, format!("could not create unique index \"{}\"", idx.name))
                 .with_detail(format!("Key ({})=({}) is duplicated.", indexing::key_names(t, idx), format_row(&vals))));
         }
-        storage.write(txn, idx.oid, index_entry(vals, key), WriteMode::Insert, Some(vec![]))?;
+        crate::exclusion::not_empty(t, &idx.columns, idx.more.as_deref(), &vals)?;
+        storage.write(txn, idx.oid, index_entry(vals, key), WriteMode::Insert, Some(indexing::included(idx, row)))?;
+    }
+    // IndexCheckExclusion(): each row against the whole index
+    if let Some(m) = idx.more.as_deref().filter(|m| m.excludes()) {
+        for (key, row) in rows {
+            let Some(vals) = indexing::values(storage, txn, by, t, idx, row)? else { continue };
+            exclusive(storage, txn, t, (idx.oid, &idx.name, &indexing::key_names(t, idx)), m, &vals, &index_entry(vals.clone(), key))?;
+        }
     }
     Ok(())
+}
+
+/// No other entry of a tree conflicts with this one, when the constraint is made
+fn exclusive(storage: &Storage, txn: &Txn, t: &Table, of: (u32, &str, &str), more: &crate::catalog::IndexMore, vals: &[Datum], own: &[Datum]) -> PgResult<()> {
+    let Some(range) = crate::exclusion::conflicts(more, vals) else { return Ok(()) };
+    match storage.scan_latest_range(txn, of.0, &range)?.into_iter().find(|(k, _)| !crate::storage::codec::cmp_keys(k, own).is_eq()) {
+        Some((k, _)) => Err(crate::exclusion::violation(t, of.1, of.2, vals, &k, true)),
+        None => Ok(()),
+    }
 }
 
 /// Replace an index's stored definition
@@ -5396,8 +5562,9 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
         let read = crate::parse_cte::body_references(&source);
         d.with_later = !w.ctes.iter().any(|c| read.contains(&c.name));
     }
-    // no trigger, foreign key or RETURNING looks at the rows again
-    let forgets = fire.is_none() && conflict.is_none() && t.fkeys.is_empty() && i.returning.is_empty() && !target.instead;
+    // no trigger, foreign key, deferrable constraint or RETURNING looks at the
+    // rows again
+    let forgets = fire.is_none() && conflict.is_none() && !t.checks_later() && i.returning.is_empty() && !target.instead;
     if t.partitioned() {
         use crate::family::{Done, Family};
         let fam = Family::new(storage, txn, cat, info, t, if updates { set_column.clone() } else { vec![] });
@@ -5408,7 +5575,7 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
         let mut pending: Vec<(std::rc::Rc<crate::family::Leaf>, Row)> = Vec::new();
         let mut shown: Vec<(u32, Row)> = Vec::new();
         let mut n = 0;
-        let quiet = |l: &crate::family::Leaf| l.fire.is_none() && l.t.fkeys.is_empty();
+        let quiet = |l: &crate::family::Leaf| l.fire.is_none() && !l.t.checks_later();
         if let Some(c) = &conflict {
             return insert_or(&fam, i, &rel, &target, c, source, &items, params, param_types, ri, hidden, if updates { vec![Op::Update, Op::Insert] } else { vec![Op::Insert] });
         }
@@ -5698,10 +5865,7 @@ pub(crate) fn write_insert(storage: &Storage, txn: &Txn, by: By, t: &Table, new_
     check_secondary_unique(storage, txn, t, &BTreeSet::new(), new_rows)?;
     for row in new_rows {
         let key = tree_key(storage, t, row);
-        if storage.write(txn, t.oid, key.clone(), WriteMode::Insert, Some(row.clone()))? == Write::Duplicate {
-            let pk = t.unique.iter().find(|u| u.primary).unwrap();
-            return Err(unique_violation(t, pk, row));
-        }
+        insert_row(storage, txn, t, &key, row)?;
         crate::stats::count(t.oid, |c| c.inserted += 1);
         add_index_entries(storage, txn, by, t, &key, row)?;
     }
@@ -5732,14 +5896,11 @@ pub(crate) fn write_actions(storage: &Storage, txn: &Txn, by: By, t: &Table, c: 
             Action::Insert(row) => {
                 check_secondary_unique(storage, txn, t, &BTreeSet::new(), std::slice::from_ref(&row))?;
                 let key = tree_key(storage, t, &row);
-                if storage.write(txn, t.oid, key.clone(), WriteMode::Insert, Some(row.clone()))? == Write::Duplicate {
-                    let pk = t.unique.iter().find(|u| u.primary).unwrap();
-                    return Err(c.late(unique_violation(t, pk, &row), &pk.name));
-                }
+                insert_row(storage, txn, t, &key, &row).map_err(|e| c.late(e, t.unique.iter().find(|u| u.primary).map_or("", |u| &u.name)))?;
                 crate::stats::count(t.oid, |c| c.inserted += 1);
                 for i in &t.indexes {
                     if let Some(vals) = indexing::values(storage, txn, by, t, i, &row)? {
-                        add_entry(storage, txn, t, i, &key, vals).map_err(|e| c.late(e, &i.name))?;
+                        add_entry(storage, txn, t, i, &key, vals, &row).map_err(|e| c.late(e, &i.name))?;
                     }
                 }
                 events.push(Event::Insert(row));
@@ -6209,7 +6370,7 @@ pub(crate) fn write_update(storage: &Storage, txn: &Txn, by: By, t: &Table, chan
                     if let Some(vals) = before {
                         storage.write(txn, t.indexes[k].oid, index_entry(vals, key), WriteMode::Delete, None)?;
                     }
-                    in_place.extend(after.map(|vals| (key, k, vals)));
+                    in_place.extend(after.map(|vals| (key, k, vals, row)));
                 }
             }
         } else if storage.write(txn, t.oid, key.clone(), WriteMode::Move, None)? == Write::Done {
@@ -6220,14 +6381,11 @@ pub(crate) fn write_update(storage: &Storage, txn: &Txn, by: By, t: &Table, chan
         written.push(done.len() > before);
     }
     // (row by row, or index by index within one)
-    for (key, k, vals) in in_place {
-        add_entry(storage, txn, t, &t.indexes[k], key, vals)?;
+    for (key, k, vals, row) in in_place {
+        add_entry(storage, txn, t, &t.indexes[k], key, vals, row)?;
     }
     for (key, row) in moved {
-        if storage.write(txn, t.oid, key.clone(), WriteMode::Insert, Some(row.clone()))? == Write::Duplicate {
-            let pk = t.unique.iter().find(|u| u.primary).unwrap();
-            return Err(unique_violation(t, pk, &row));
-        }
+        insert_row(storage, txn, t, &key, &row)?;
         add_index_entries(storage, txn, by, t, &key, &row)?;
     }
     crate::stats::count(t.oid, |c| c.updated += done.len() as i64);
@@ -6370,10 +6528,7 @@ fn copy_from(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, st
             let r = (|| -> PgResult<()> {
                 check_secondary_unique(storage, txn, t, &BTreeSet::new(), std::slice::from_ref(&row))?;
                 let key = tree_key(storage, t, &row);
-                if storage.write(txn, t.oid, key.clone(), WriteMode::Insert, Some(row.clone()))? == Write::Duplicate {
-                    let pk = t.unique.iter().find(|u| u.primary).unwrap();
-                    return Err(unique_violation(t, pk, &row));
-                }
+                insert_row(storage, txn, t, &key, &row)?;
                 crate::stats::count(t.oid, |c| c.inserted += 1);
                 add_index_entries(storage, txn, (cat, info), t, &key, &row)
             })();
@@ -6438,10 +6593,7 @@ fn copy_from(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, st
             }
             check_secondary_unique(storage, txn, t, &BTreeSet::new(), std::slice::from_ref(&row))?;
             let key = tree_key(storage, t, &row);
-            if storage.write(txn, t.oid, key.clone(), WriteMode::Insert, Some(row.clone()))? == Write::Duplicate {
-                let pk = t.unique.iter().find(|u| u.primary).unwrap();
-                return Err(unique_violation(t, pk, &row));
-            }
+            insert_row(storage, txn, t, &key, &row)?;
             crate::stats::count(t.oid, |c| c.inserted += 1);
             add_index_entries(storage, txn, (cat, info), t, &key, &row)?;
             Ok(Some(row))
@@ -6640,7 +6792,25 @@ pub(crate) fn table_sql(t: &Table) -> String {
     }
     for u in &t.unique {
         let cols: Vec<String> = u.columns.iter().map(|&i| quote_ident(&t.columns[i].name)).collect();
-        parts.push(format!("CONSTRAINT {} {} ({})", quote_ident(&u.name), if u.primary { "PRIMARY KEY" } else { "UNIQUE" }, cols.join(", ")) + &parent_sql(u.parent) + if u.primary && t.pk_invalid { " INVALID" } else { "" });
+        let what = if u.exclude { "EXCLUDE COLUMNS" } else if u.primary { "PRIMARY KEY" } else { "UNIQUE" };
+        let mut s = format!("CONSTRAINT {} {what} ({}{})", quote_ident(&u.name), cols.join(", "), if u.period() { " WITHOUT OVERLAPS" } else { "" });
+        if u.primary {
+            s.push_str(&indexing::tail_sql(t, u.more.as_deref(), true));
+        }
+        s.push_str(&parent_sql(u.parent));
+        if u.primary && t.pk_invalid {
+            s.push_str(" INVALID");
+        }
+        if u.primary && u.more.as_ref().is_some_and(|m| m.replident) {
+            s.push_str(" REPLICA IDENTITY");
+        }
+        if u.deferrable {
+            s.push_str(" DEFERRABLE");
+        }
+        if u.deferred {
+            s.push_str(" INITIALLY DEFERRED");
+        }
+        parts.push(s);
     }
     for c in &t.checks {
         let mut s = format!("CONSTRAINT {} CHECK ({})", quote_ident(&c.name), c.expr.to_sql());
@@ -6669,6 +6839,13 @@ pub(crate) fn table_sql(t: &Table) -> String {
     if let Some(p) = &t.partition_by {
         sql.push_str(&format!(" PARTITION BY {}", crate::partition::spec_sql(p)));
     }
+    let options = crate::reloptions::stored(&t.options)
+        + match t.replident {
+            'f' => " REPLICA IDENTITY FULL",
+            'n' => " REPLICA IDENTITY NOTHING",
+            'i' => " REPLICA IDENTITY INDEX",
+            _ => "",
+        };
     let mut tc = t.clone();
     tc.prune_comments();
     if !tc.comments.is_empty() {
@@ -6688,7 +6865,7 @@ pub(crate) fn table_sql(t: &Table) -> String {
             .collect();
         sql.push_str(&format!(" COMMENTS ({})", items.join(", ")));
     }
-    sql
+    sql + &options
 }
 
 fn inherited_sql(i: &crate::ast::Inherited) -> String {
@@ -6703,8 +6880,13 @@ fn parent_sql(oid: u32) -> String {
 }
 
 fn fkey_sql(t: &Table, f: &crate::catalog::ForeignKey) -> String {
-    let cols: Vec<String> = f.columns.iter().map(|&i| quote_ident(&t.columns[i].name)).collect();
-    let rcols: Vec<String> = f.ref_columns.iter().map(|c| quote_ident(c)).collect();
+    let mut cols: Vec<String> = f.columns.iter().map(|&i| quote_ident(&t.columns[i].name)).collect();
+    let mut rcols: Vec<String> = f.ref_columns.iter().map(|c| quote_ident(c)).collect();
+    if f.period {
+        for c in [cols.last_mut(), rcols.last_mut()].into_iter().flatten() {
+            c.insert_str(0, "PERIOD ");
+        }
+    }
     let mut s = format!("CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})", quote_ident(&f.name), cols.join(", "), quote_ident(&f.ref_table), rcols.join(", "));
     if f.match_full {
         s.push_str(" MATCH FULL");
@@ -6739,7 +6921,7 @@ pub(crate) fn index_sql(t: &Table, i: &Index) -> String {
         .collect();
     let pred = i.more.as_ref().and_then(|m| m.pred.as_ref()).map_or(String::new(), |p| format!(" WHERE ({})", p.to_sql()));
     let using = if i.method() == crate::opclasscmds::BTREE { String::new() } else { format!(" USING {}", crate::opclasscmds::method_name(i.method())) };
-    format!("CREATE {}INDEX {} ON {}{using} ({}){pred}", if i.unique { "UNIQUE " } else { "" }, quote_ident(&i.name), quote_ident(&t.name), cols.join(", ")) + &parent_sql(i.parent) + if i.valid { "" } else { " INVALID" }
+    format!("CREATE {}INDEX {} ON {}{using} ({}){}{pred}", if i.unique { "UNIQUE " } else { "" }, quote_ident(&i.name), quote_ident(&t.name), cols.join(", "), indexing::tail_sql(t, i.more.as_deref(), true)) + &parent_sql(i.parent) + if i.valid { "" } else { " INVALID" } + if i.more.as_ref().is_some_and(|m| m.period) { " WITHOUT OVERLAPS" } else { "" } + if i.more.as_ref().is_some_and(|m| m.replident) { " REPLICA IDENTITY" } else { "" }
 }
 
 /// Is a relation or constraint name taken (in the catalog or in the table
@@ -6751,16 +6933,18 @@ fn name_taken(cat: &Catalog, t: &Table, name: &str) -> bool {
         || t.indexes.iter().any(|i| i.name == name)
 }
 
-fn add_unique(cat: &Catalog, t: &mut Table, cols: Vec<usize>, primary: bool, given: Option<&String>) -> PgResult<()> {
+fn add_unique(cat: &Catalog, t: &mut Table, cols: Vec<usize>, tc: &TableConstraint) -> PgResult<()> {
+    let (primary, given) = (tc.primary, tc.name.as_ref());
     if primary && t.unique.iter().any(|u| u.primary) {
         return pg_err!("42P16", "multiple primary keys for table \"{}\" are not allowed", t.name);
     }
-    crate::generated::check_index(t, &cols, if primary { "primary keys" } else { "unique constraints" })?;
+    let more = key_index(&t.columns, &cols, tc, true).map_err(|e| PgError { position: None, ..e })?;
+    let all = indexing::all_columns(&cols, more.as_deref());
+    crate::generated::check_index(t, &all, if primary { "primary keys" } else { "unique constraints" })?;
     let base = if primary {
         format!("{}_pkey", names::bare(&t.name))
     } else {
-        let names: Vec<&str> = cols.iter().map(|&i| t.columns[i].name.as_str()).collect();
-        format!("{}_{}_key", names::bare(&t.name), names.join("_"))
+        format!("{}_{}_{}", names::bare(&t.name), key_column_names(&t.columns, &all).join("_"), key_suffix(tc))
     };
     let name = match given {
         Some(n) => {
@@ -6785,10 +6969,152 @@ fn add_unique(cat: &Catalog, t: &mut Table, cols: Vec<usize>, primary: bool, giv
             t.columns[c].not_null = true;
         }
     } else {
-        t.indexes.push(Index { name: name.clone(), oid: 0, columns: cols.clone(), unique: true, constraint: true, parent: 0, valid: true, more: None });
+        t.indexes.push(Index { name: name.clone(), oid: 0, columns: cols.clone(), unique: true, constraint: true, parent: 0, valid: true, more: more.clone() });
     }
-    t.unique.push(UniqueConstraint { name, columns: cols, primary, parent: 0 });
+    t.unique.push(UniqueConstraint { name, columns: cols, primary, more, deferrable: tc.deferrable, deferred: tc.initially_deferred, ..Default::default() });
     Ok(())
+}
+
+/// An error after something was said
+fn late_notice(mut e: PgError, m: String) -> PgError {
+    e.extra().notices.push(("NOTICE", m));
+    e
+}
+
+fn in_replica_identity(t: &Table, column: usize) -> PgResult<()> {
+    if t.indexes.iter().any(|i| i.more.as_ref().is_some_and(|m| m.replident) && i.columns.contains(&column)) {
+        return pg_err!("42P16", "column \"{}\" is in index used as replica identity", t.columns[column].name);
+    }
+    Ok(())
+}
+
+/// relation_mark_replica_identity()
+fn mark_replica_identity(t: &mut Table, kind: char, index: Option<&str>) {
+    t.replident = kind;
+    let mark = |name: &str, more: &mut Option<Arc<crate::catalog::IndexMore>>| {
+        let on = index == Some(name);
+        if more.as_ref().is_some_and(|m| m.replident) != on {
+            let mut m = more.as_deref().cloned().unwrap_or_default();
+            m.replident = on;
+            *more = m.settled();
+        }
+    };
+    for u in t.unique.iter_mut().filter(|u| u.primary) {
+        mark(&u.name, &mut u.more);
+    }
+    for i in &mut t.indexes {
+        mark(&i.name, &mut i.more);
+    }
+}
+
+/// ATExecReplicaIdentity() with an index
+fn check_replica_identity(cat: &Catalog, t: &Table, name: &str) -> PgResult<()> {
+    let bare = names::bare(&t.name);
+    let Some(i) = crate::inherit::indexes(t).into_iter().find(|i| i.name == name) else {
+        let other = names::beside(&t.name, name);
+        if cat.index_owner(&other).is_some() {
+            return pg_err!(code::WRONG_OBJECT_TYPE, "\"{name}\" is not an index for table \"{bare}\"");
+        }
+        if cat.relation_exists(&other) {
+            return pg_err!(code::WRONG_OBJECT_TYPE, "\"{name}\" is not an index");
+        }
+        return pg_err!(code::UNDEFINED_OBJECT, "index \"{name}\" for table \"{bare}\" does not exist");
+    };
+    let more = i.more.as_deref().cloned().unwrap_or_default();
+    if !i.unique {
+        return pg_err!(code::WRONG_OBJECT_TYPE, "cannot use non-unique index \"{name}\" as replica identity");
+    }
+    if t.unique.iter().any(|u| u.deferrable && u.name == name) {
+        return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot use non-immediate index \"{name}\" as replica identity");
+    }
+    if !more.exprs.is_empty() {
+        return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot use expression index \"{name}\" as replica identity");
+    }
+    if more.pred.is_some() {
+        return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot use partial index \"{name}\" as replica identity");
+    }
+    if let Some(&c) = i.columns.iter().find(|&&c| !t.columns[c].not_null) {
+        return pg_err!(code::WRONG_OBJECT_TYPE, "index \"{name}\" cannot be used as replica identity because column \"{}\" is nullable", t.columns[c].name);
+    }
+    Ok(())
+}
+
+/// transformIndexConstraint() with an existing index: its place in the table
+pub(crate) fn existing_index(cat: &Catalog, t: &Table, tc: &TableConstraint) -> PgResult<usize> {
+    let name = tc.using_index.as_deref().expect("USING INDEX");
+    let at = |e: PgError| Err(crate::analyze::errpos(e, tc.loc.get()));
+    let detail = |e: PgError| at(e.with_detail("Cannot create a primary key or unique constraint using such an index."));
+    let other = names::beside(&t.name, name);
+    let owner = if crate::inherit::indexes(t).iter().any(|i| i.name == name) { Some(t) } else { cat.index_owner(&other).filter(|o| o.oid != t.oid) };
+    let Some(owner) = owner else {
+        if cat.relation_exists(&other) && cat.index_owner(&other).is_none() {
+            return pg_err!(code::WRONG_OBJECT_TYPE, "\"{name}\" is not an index");
+        }
+        return at(PgError::new(code::UNDEFINED_OBJECT, format!("index \"{name}\" does not exist")));
+    };
+    let i = crate::inherit::indexes(owner).into_iter().find(|i| i.name == name).expect("it has the index");
+    if i.constraint.is_some() {
+        return at(PgError::new("55000", format!("index \"{name}\" is already associated with a constraint")));
+    }
+    if owner.oid != t.oid {
+        return at(PgError::new("55000", format!("index \"{name}\" does not belong to table \"{}\"", names::bare(&t.name))));
+    }
+    if !i.valid {
+        return at(PgError::new("55000", format!("index \"{name}\" is not valid")));
+    }
+    if !i.unique {
+        return detail(PgError::new(code::WRONG_OBJECT_TYPE, format!("\"{name}\" is not a unique index")));
+    }
+    let more = i.more.as_deref().cloned().unwrap_or_default();
+    if !more.exprs.is_empty() {
+        return detail(PgError::new(code::WRONG_OBJECT_TYPE, format!("index \"{name}\" contains expressions")));
+    }
+    if more.pred.is_some() {
+        return detail(PgError::new(code::WRONG_OBJECT_TYPE, format!("\"{name}\" is a partial index")));
+    }
+    if let Some(k) = more.options.iter().position(|o| *o != Default::default()) {
+        return detail(PgError::new(code::WRONG_OBJECT_TYPE, format!("index \"{name}\" column number {} does not have default sorting behavior", k + 1)));
+    }
+    if t.partitioned() {
+        return pg_err!(code::FEATURE_NOT_SUPPORTED, "ALTER TABLE / ADD CONSTRAINT USING INDEX is not supported on partitioned tables");
+    }
+    Ok(t.indexes.iter().position(|x| x.name == name).expect("one of its own"))
+}
+
+/// ALTER INDEX ... SET and RESET
+fn alter_index_options(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str, if_exists: bool, options: &[crate::reloptions::RelOption], reset: bool) -> PgResult<ExecResult> {
+    let Some(t) = cat.index_owner(name) else {
+        if cat.relation_exists(name) {
+            return pg_err!(code::WRONG_OBJECT_TYPE, "\"{}\" is not an index", names::bare(name));
+        }
+        if if_exists {
+            return Ok(ExecResult::command("ALTER INDEX").with_notice(format!("relation \"{}\" does not exist, skipping", names::bare(name))));
+        }
+        return pg_err!(code::UNDEFINED_TABLE, "relation \"{}\" does not exist", names::dotted(name));
+    };
+    let bare = names::bare(name);
+    storage.mark_ddl(txn, t.oid)?;
+    let mut t = t.clone();
+    let partitioned = t.partitioned();
+    let change = |more: &mut Option<Arc<crate::catalog::IndexMore>>, method: u32| -> PgResult<()> {
+        let mut m = more.as_deref().cloned().unwrap_or_default();
+        m.with = crate::reloptions::changed(&m.with, options, reset)?;
+        if partitioned {
+            return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("ALTER action {} cannot be performed on relation \"{bare}\"", if reset { "RESET" } else { "SET" })).with_detail("This operation is not supported for partitioned indexes."));
+        }
+        crate::reloptions::check_index_options(method, &m.with)?;
+        *more = m.settled();
+        Ok(())
+    };
+    let method = t.index_method(bare);
+    if let Some(u) = t.unique.iter_mut().find(|u| u.primary && u.name == bare) {
+        change(&mut u.more, method)?;
+        write_table_def(storage, txn, &t)?;
+    } else if let Some(k) = t.indexes.iter().position(|i| i.name == bare) {
+        change(&mut t.indexes[k].more, method)?;
+        write_index_def(storage, txn, &t, &t.indexes[k])?;
+    }
+    Ok(ExecResult::command("ALTER INDEX"))
 }
 
 fn constraint_cols(t: &Table, names: &[String]) -> PgResult<Vec<usize>> {
@@ -6899,10 +7225,10 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                     computed.insert(col.name.clone());
                 }
                 if col.primary_key {
-                    add_unique(cat, &mut t, vec![i], true, col.pk_name.as_ref())?;
+                    add_unique(cat, &mut t, vec![i], &column_key(col, true))?;
                 }
                 if col.unique {
-                    add_unique(cat, &mut t, vec![i], false, col.unique_name.as_ref())?;
+                    add_unique(cat, &mut t, vec![i], &column_key(col, false))?;
                 }
                 check_nulls |= t.columns[i].not_null;
                 rewrite = true;
@@ -6955,9 +7281,75 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                     return pg_err!(code::UNDEFINED_OBJECT, "constraint \"{name}\" of relation \"{}\" does not exist", t.name);
                 }
             }
+            AlterAction::AddConstraint(tc) if tc.exclude.is_some() => {
+                let others = schema_constraint_names(cat, names::schema_of(&t.name));
+                crate::exclusion::add(cat, info, &mut t, tc, &|t, n| name_taken(cat, t, n) || others.contains(n) || own_constraint_names(t).iter().any(|x| x == n))?;
+            }
+            AlterAction::AddConstraint(tc) if tc.using_index.is_some() => {
+                // ATExecAddIndexConstraint()
+                let k = existing_index(cat, &t, tc)?;
+                let from = t.indexes[k].name.clone();
+                let to = tc.name.clone().unwrap_or_else(|| from.clone());
+                let said = |e: PgError| if to == from { e } else { late_notice(e, format!("ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index \"{from}\" to \"{to}\"")) };
+                if to != from {
+                    notices.push(("NOTICE", format!("ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index \"{from}\" to \"{to}\"")));
+                    if name_taken(cat, &t, &to) {
+                        return Err(said(PgError::new(code::DUPLICATE_TABLE, format!("relation \"{to}\" already exists"))));
+                    }
+                    t.indexes[k].name = to.clone();
+                    t.rename_comment(crate::catalog::CommentTarget::Index(from.clone()), crate::catalog::CommentTarget::Index(to.clone()));
+                }
+                if tc.primary {
+                    if t.unique.iter().any(|u| u.primary) {
+                        return pg_err!("42P16", "multiple primary keys for table \"{}\" are not allowed", names::bare(&t.name));
+                    }
+                    if t.indexes[k].equal_nulls() {
+                        return pg_err!(code::FEATURE_NOT_SUPPORTED, "primary keys cannot use NULLS NOT DISTINCT indexes");
+                    }
+                    if tc.initially_deferred {
+                        return pg_err!(code::FEATURE_NOT_SUPPORTED, "primary keys that are INITIALLY DEFERRED are not implemented yet");
+                    }
+                }
+                if own_constraint_names(&t).contains(&to) {
+                    return Err(said(PgError::new("42710", format!("constraint \"{to}\" for relation \"{}\" already exists", names::bare(&t.name)))));
+                }
+                let mut u = UniqueConstraint { name: to.clone(), columns: t.indexes[k].columns.clone(), primary: tc.primary, deferrable: tc.deferrable, deferred: tc.initially_deferred, ..Default::default() };
+                if tc.primary {
+                    // the table's own tree is the index of the primary key
+                    let mut more = t.indexes.remove(k).more.as_deref().cloned().unwrap_or_default();
+                    more.options.clear();
+                    u.more = more.settled();
+                    u.columns.iter().for_each(|&c| t.columns[c].not_null = true);
+                    (check_nulls, rewrite) = (true, true);
+                } else {
+                    t.indexes[k].constraint = true;
+                }
+                t.unique.push(u);
+            }
+            AlterAction::SetRelOptions { options, reset } => {
+                let new = crate::reloptions::changed(&t.options, options, *reset)?;
+                if t.partitioned() {
+                    if !new.is_empty() {
+                        return Err(PgError::new(code::WRONG_OBJECT_TYPE, "cannot specify storage parameters for a partitioned table").with_hint("Specify storage parameters for its leaf partitions instead."));
+                    }
+                } else if !*reset {
+                    crate::reloptions::check_table_options(&new)?;
+                }
+                t.options = new;
+            }
+            AlterAction::ReplicaIdentity { kind, index } => {
+                if let Some(n) = index {
+                    check_replica_identity(cat, &t, n)?;
+                }
+                mark_replica_identity(&mut t, *kind, index.as_deref());
+            }
             AlterAction::AddConstraint(tc) => {
+                // (a primary key makes its columns NOT NULL first)
+                if let Some(n) = tc.columns.iter().find(|n| tc.primary && t.column_index(n).is_none()) {
+                    return pg_err!(code::UNDEFINED_COLUMN, "column \"{n}\" of relation \"{}\" does not exist", names::bare(&t.name));
+                }
                 let cols = constraint_cols(&t, &tc.columns)?;
-                add_unique(cat, &mut t, cols, tc.primary, tc.name.as_ref())?;
+                add_unique(cat, &mut t, cols, tc)?;
                 if tc.primary {
                     // the table tree is keyed by the primary key: re-key every row
                     check_nulls = true;
@@ -7058,8 +7450,11 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 t.checks.retain(|c| !crate::ri::check_columns(&tc, &c.expr).contains(name));
                 t.fkeys.retain(|f| !f.columns.contains(&i) && !(f.ref_table == tc.name && f.ref_columns.contains(name)));
                 // constraints and indexes on the column go with it
-                t.unique.retain(|u| !u.columns.contains(&i));
                 t.indexes.retain(|x| !x.uses(&tc, i));
+                t.unique.retain(|u| {
+                    let left = u.primary || tc.constraint_index(u).is_none_or(|x| t.indexes.iter().any(|y| y.name == x.name));
+                    left && !u.columns.contains(&i) && !u.more.as_ref().is_some_and(|m| m.include.contains(&i))
+                });
                 t.columns.remove(i);
                 src.remove(i);
                 let shift = |c: &mut usize| {
@@ -7069,6 +7464,11 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 };
                 t.unique.iter_mut().for_each(|u| u.columns.iter_mut().for_each(shift));
                 t.indexes.iter_mut().for_each(|x| x.columns.iter_mut().for_each(shift));
+                for m in t.unique.iter_mut().filter_map(|u| u.more.as_mut()).chain(t.indexes.iter_mut().filter_map(|x| x.more.as_mut())) {
+                    if !m.include.is_empty() {
+                        Arc::make_mut(m).include.iter_mut().for_each(shift);
+                    }
+                }
                 for f in t.fkeys.iter_mut() {
                     f.columns.iter_mut().for_each(shift);
                     if let Some(d) = f.del_set_cols.as_mut() {
@@ -7084,6 +7484,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 if t.unique.iter().any(|u| u.primary && u.columns.contains(&i)) {
                     return pg_err!("42P16", "column \"{}\" is in a primary key", t.columns[i].name);
                 }
+                in_replica_identity(&t, i)?;
                 t.columns[i].not_null = false;
                 t.columns[i].not_null_name = None;
             }
@@ -7287,6 +7688,9 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 }
                 if !*not_null && t.unique.iter().any(|u| u.primary && u.columns.contains(&i)) {
                     return pg_err!("42P16", "column \"{column}\" is in a primary key");
+                }
+                if !*not_null {
+                    in_replica_identity(&t, i)?;
                 }
                 if t.columns[i].not_null != *not_null {
                     // a new NOT NULL constraint is named after the current table and column
@@ -7495,6 +7899,9 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
             let pk = t.unique.iter().find(|u| u.primary).cloned();
             for (key, row) in rows.iter_mut() {
                 *key = tree_key(storage, &t, row);
+                if let Some(u) = &pk {
+                    crate::exclusion::not_empty(&t, &u.columns, u.more.as_deref(), key)?;
+                }
                 if storage.write(txn, old.oid, key.clone(), WriteMode::Insert, Some(row.clone()))? == Write::Duplicate {
                     let pk = pk.as_ref().unwrap();
                     let names: Vec<&str> = pk.columns.iter().map(|&c| t.columns[c].name.as_str()).collect();
@@ -7502,6 +7909,15 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                     return Err(PgError::new(code::UNIQUE_VIOLATION, format!("could not create unique index \"{}\"", pk.name))
                         .with_detail(format!("Key ({})=({}) is duplicated.", names.join(", "), format_row(&vals))));
                 }
+            }
+            if let Some((u, m)) = pk.as_ref().and_then(|u| Some((u, u.more.as_deref()?))) {
+                let keys: Vec<String> = u.columns.iter().map(|&c| crate::pgcat::quote_identifier(&t.columns[c].name)).collect();
+                for (key, _) in &rows {
+                    exclusive(storage, txn, &t, (old.oid, &u.name, &keys.join(", ")), m, key, key)?;
+                }
+            }
+            if pk.is_some() && !old.unique.iter().any(|u| u.primary) {
+                crate::statistics::counted(storage, txn, &t, &rows, false)?;
             }
         }
     }
@@ -7743,7 +8159,68 @@ pub(crate) fn lock_referenced(storage: &Storage, txn: &Txn, cat: &Catalog, table
     Ok(())
 }
 
+/// transformIndexConstraints(): a UNIQUE or EXCLUDE constraint with the same
+/// definition as another one is left out, and gives its name to one without
+fn without_repeated_keys(c: &CreateTableStmt) -> Option<CreateTableStmt> {
+    // a key of a column by its place, or one of the table
+    type At = (Option<usize>, usize);
+    let mut all: Vec<(At, TableConstraint)> = Vec::new();
+    for (i, cd) in c.columns.iter().enumerate() {
+        for primary in [true, false] {
+            if if primary { cd.primary_key } else { cd.unique } {
+                all.push(((Some(i), !primary as usize), TableConstraint { columns: vec![cd.name.clone()], ..column_key(cd, primary) }));
+            }
+        }
+    }
+    for (k, tc) in c.constraints.iter().enumerate().filter(|(_, x)| x.check.is_none() && x.fk.is_none() && !x.not_null && !x.excluded) {
+        all.push(((None, k), tc.clone()));
+    }
+    all.sort_by_key(|x| !x.1.primary);
+    let method = |x: &TableConstraint| x.exclude.as_ref().map(|e| if e.method.is_empty() { "btree".to_string() } else { e.method.clone() });
+    let same = |a: &TableConstraint, b: &TableConstraint| {
+        let of = |x: &TableConstraint| (x.columns.clone(), (x.tail.include.clone(), x.tail.nulls_not_distinct), x.period, x.deferrable, x.initially_deferred, method(x), x.exclude.as_ref().map(|e| (e.elems.clone(), e.pred.clone(), e.tail.include.clone())));
+        of(a) == of(b)
+    };
+    let mut kept: Vec<(At, TableConstraint)> = Vec::new();
+    let (mut gone, mut named) = (Vec::new(), Vec::new());
+    for (at, tc) in all {
+        match kept.iter_mut().find(|(_, x)| !tc.primary && same(x, &tc)) {
+            Some((to, x)) => {
+                if x.name.is_none() && tc.name.is_some() {
+                    x.name = tc.name.clone();
+                    named.push((*to, tc.name));
+                }
+                gone.push(at);
+            }
+            None => kept.push((at, tc)),
+        }
+    }
+    if gone.is_empty() {
+        return None;
+    }
+    let mut c = CreateTableStmt { source: String::new(), ..c.clone() };
+    for ((column, k), name) in named {
+        match (column, k) {
+            (Some(i), 0) => c.columns[i].pk_name = name,
+            (Some(i), _) => c.columns[i].unique_name = name,
+            (None, k) => c.constraints[k].name = name,
+        }
+    }
+    gone.sort();
+    for (column, k) in gone.into_iter().rev() {
+        match column {
+            Some(i) => c.columns[i].unique = false,
+            None => {
+                c.constraints.remove(k);
+            }
+        }
+    }
+    Some(c)
+}
+
 fn create_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, c: &CreateTableStmt) -> PgResult<ExecResult> {
+        let less = without_repeated_keys(c);
+        let c = less.as_ref().unwrap_or(c);
         if cat.tables.contains_key(&c.name) {
             if c.if_not_exists {
                 return Ok(ExecResult::command("CREATE TABLE").with_notice(format!("relation \"{}\" already exists, skipping", c.name)));
@@ -7772,9 +8249,34 @@ fn create_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
         })?;
         t.parents = parents;
         crate::partition::check_key(cat, info, &mut t)?;
+        if let Some(tc) = c.constraints.iter().find(|x| x.using_index.is_some()) {
+            return Err(crate::analyze::errpos(PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot use an existing index in CREATE TABLE"), tc.loc.get()));
+        }
+        for tc in c.constraints.iter().filter(|x| x.exclude.is_some()) {
+            for e in tc.exclude.iter().flat_map(|x| &x.elems) {
+                if let Some(n) = e.name.as_ref().filter(|n| t.column_index(n).is_none() && !indexing::SYSTEM.contains(&n.as_str())) {
+                    return Err(crate::analyze::errpos(PgError::new(code::UNDEFINED_COLUMN, format!("column \"{n}\" named in key does not exist")), e.loc.get()));
+                }
+            }
+            if let Some(n) = tc.exclude.iter().flat_map(|x| &x.tail.include).filter_map(|e| e.name.as_ref()).find(|n| t.column_index(n).is_none()) {
+                return Err(crate::analyze::errpos(PgError::new(code::UNDEFINED_COLUMN, format!("column \"{n}\" named in key does not exist")), tc.loc.get()));
+            }
+            crate::exclusion::add(cat, info, &mut t, tc, &|t, n| name_taken(cat, t, n) || names.contains(n) || own_constraint_names(t).iter().any(|x| x == n))?;
+        }
+        // the indexes are made in the order of the constraints
+        if t.unique.iter().any(|u| u.exclude) {
+            let (exclude, mut keys): (Vec<_>, Vec<_>) = std::mem::take(&mut t.unique).into_iter().partition(|u| u.exclude);
+            let listed: Vec<bool> = c.constraints.iter().filter(|x| !x.not_null && x.check.is_none() && x.fk.is_none()).map(|x| x.exclude.is_some()).collect();
+            let table_keys = keys.split_off(keys.len().saturating_sub(listed.iter().filter(|x| !**x).count()));
+            let (mut exclude, mut table_keys) = (exclude.into_iter(), table_keys.into_iter());
+            t.unique = keys;
+            for x in listed {
+                t.unique.extend(if x { exclude.next() } else { table_keys.next() });
+            }
+        }
         if t.partitioned() {
             for u in &t.unique {
-                crate::inherit::check_unique_covers_key(cat, info, &t, &u.columns, if u.primary { "PRIMARY KEY" } else { "UNIQUE" })?;
+                crate::inherit::check_constraint_covers_key(cat, info, &t, u)?;
             }
         }
         if let (Some(spec), Some(p)) = (&c.bound, t.parents.first().filter(|_| c.of.is_some()).and_then(|o| cat.table_by_oid(*o))) {
@@ -7804,15 +8306,16 @@ fn create_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo,
         crate::sequence::create_column_sequences(storage, &mut t);
         // constraint names and sequences chosen here are stored with the definition
         let has_seq = t.columns.iter().any(|c| c.seq.is_some());
-        let sql = if t.checks.is_empty() && t.fkeys.is_empty() && !has_seq && !family && !t.partitioned() && !c.source.is_empty() { c.source.clone() } else { table_sql(&t) };
+        let sql = if t.checks.is_empty() && t.fkeys.is_empty() && !has_seq && !family && !t.partitioned() && !t.unique.iter().any(|u| u.exclude) && t.options.is_empty() && !c.source.is_empty() { c.source.clone() } else { table_sql(&t) };
         catalog_insert(storage, txn, &c.name, oid, &sql, "table")?;
         // every UNIQUE constraint other than the primary key gets an index tree
         for u in t.unique.iter().filter(|u| !u.primary) {
             if cat.relation_exists(&names::beside(&t.name, &u.name)) {
                 return pg_err!(code::DUPLICATE_TABLE, "relation \"{}\" already exists", u.name);
             }
-            let cols: Vec<String> = u.columns.iter().map(|&i| quote_ident(&t.columns[i].name)).collect();
-            let sql = format!("CREATE UNIQUE INDEX {} ON {} ({})", quote_ident(&u.name), quote_ident(&c.name), cols.join(", "));
+            let made = t.constraint_index(u).cloned();
+            let index = made.unwrap_or_else(|| Index { name: u.name.clone(), oid: 0, columns: u.columns.clone(), unique: true, constraint: true, parent: 0, valid: true, more: u.more.clone() });
+            let sql = index_sql(&t, &index);
             let ioid = storage.alloc_oid();
             storage.create_tree(txn, ioid)?;
             catalog_insert(storage, txn, &names::beside(&t.name, &u.name), ioid, &sql, "constraint")?;
@@ -7829,6 +8332,76 @@ mod tests {
 
     fn run(s: &mut Session, sql: &str) -> PgResult<ExecResult> {
         s.execute_sql(sql).pop().unwrap()
+    }
+
+    /// INCLUDE, NULLS NOT DISTINCT, USING INDEX and REPLICA IDENTITY, and
+    /// that they are there again after a start
+    #[test]
+    fn index_tails() {
+        let dir = std::env::temp_dir().join(format!("rustyelephant-tails-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = |r: PgResult<ExecResult>| r.map_or_else(|e| e.sqlstate.to_string(), |_| "ok".into());
+        let shown = |s: &mut Session| -> Vec<String> {
+            let mut v: Vec<String> = run(s, "select pg_get_indexdef(indexrelid) || indisreplident || indisprimary from pg_index where indrelid = 't'::regclass").unwrap().rows.iter().map(|r| r[0].to_text().unwrap()).collect();
+            v.sort();
+            v
+        };
+        let before = {
+            let mut s = Session::new(Database::open("postgres", Some(&dir), Options::default()).unwrap(), "postgres");
+            for sql in [
+                "create table t(a int, b int, c numeric, d text) with (fillfactor=70)",
+                "insert into t select g, g, g, 'x' from generate_series(1, 200) g",
+                "create unique index i1 on t(a) include (c, d) with (fillfactor=50)",
+                "create unique index i2 on t(b) nulls not distinct",
+                "alter table t add constraint pk primary key using index i1",
+                "alter table t replica identity using index pk",
+                "create index i3 on t(b) include (c)",
+                "update t set c = 5.00 where b = 5",
+            ] {
+                run(&mut s, sql).unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+            }
+            assert_eq!(state(run(&mut s, "insert into t values (201, null)")), "ok");
+            assert_eq!(state(run(&mut s, "insert into t values (202, null)")), "23505");
+            assert_eq!(state(run(&mut s, "insert into t values (5, 300)")), "23505");
+            shown(&mut s)
+        };
+        assert_eq!(before.len(), 3);
+        assert_eq!(before[0], "CREATE INDEX i3 ON public.t USING btree (b) INCLUDE (c)falsefalse");
+        assert_eq!(before[2], "CREATE UNIQUE INDEX pk ON public.t USING btree (a) INCLUDE (c, d) WITH (fillfactor='50')truetrue");
+        let mut s = Session::new(Database::open("postgres", Some(&dir), Options::default()).unwrap(), "postgres");
+        assert_eq!(shown(&mut s), before);
+        run(&mut s, "set enable_seqscan = off").unwrap();
+        assert_eq!(run(&mut s, "select b, c from t where b = 5").unwrap().rows[0][1].to_text().unwrap(), "5.00");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// EXCLUDE, WITHOUT OVERLAPS and PERIOD, also across two sessions
+    #[test]
+    fn exclusion_constraints() {
+        let db = Database::open("postgres", None, Options::default()).unwrap();
+        let (mut a, mut b) = (Session::new(db.clone(), "postgres"), Session::new(db, "postgres"));
+        for sql in [
+            "create table p(id int4range, v int4range, primary key (id, v without overlaps))",
+            "create table c(id int4range, v int4range, foreign key (id, period v) references p)",
+            "create table x(r int4range, exclude using gist (r with &&) deferrable)",
+            "insert into p values ('[1,2)', '[1,5)'), ('[1,2)', '[5,9)')",
+            "insert into c values ('[1,2)', '[3,7)')",
+            "insert into x values ('[1,5)')",
+        ] {
+            run(&mut a, sql).unwrap();
+        }
+        let state = |r: PgResult<ExecResult>| r.map_or_else(|e| e.sqlstate.to_string(), |_| "ok".into());
+        assert_eq!(state(run(&mut b, "insert into p values ('[1,2)', '[8,10)')")), "23P01");
+        assert_eq!(state(run(&mut b, "insert into p values ('[1,2)', 'empty')")), "23514");
+        assert_eq!(state(run(&mut b, "insert into c values ('[1,2)', '[3,10)')")), "23503");
+        assert_eq!(state(run(&mut b, "delete from p where v @> 6")), "23503");
+        assert_eq!(state(run(&mut b, "update p set v = '[5,7)' where v @> 6")), "ok");
+        run(&mut a, "begin").unwrap();
+        run(&mut a, "set constraints all deferred").unwrap();
+        assert_eq!(state(run(&mut a, "insert into x values ('[2,3)')")), "ok");
+        assert_eq!(state(run(&mut a, "commit")), "23P01");
+        assert_eq!(state(run(&mut b, "insert into x values ('[2,3)')")), "23P01");
+        assert_eq!(state(run(&mut b, "insert into x values ('[5,6)')")), "ok");
     }
 
     /// An unreadable stored definition affects only its own relation

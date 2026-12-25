@@ -984,6 +984,7 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
                 _ => {}
             }
         }
+        Statement::AlterIndexOptions { name, if_exists, .. } => existing(name, *if_exists)?,
         Statement::AlterIndexRename { name, to, if_exists } => {
             existing(name, *if_exists)?;
             *to = names::beside(name, to);

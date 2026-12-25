@@ -54,6 +54,7 @@ pub mod nodes;
 pub mod numeric;
 pub mod aggregatecmds;
 pub mod objectaddress;
+pub mod exclusion;
 pub mod gist;
 pub mod rangesel;
 pub mod opclasscmds;

@@ -1666,7 +1666,8 @@ pub(crate) fn candidate_indexes(cat: &Catalog, t: &Table, conds: &[&BExpr], offs
     let mut v = Vec::new();
     let columns = |c: &[usize]| c.iter().map(|&c| BExpr::Column(offset + c)).collect();
     if let Some(pk) = t.pk_columns() {
-        v.push(Candidate { name: pk_name(t), keys: columns(pk), unique: true, method: crate::opclasscmds::BTREE, partial: false, pred: vec![] });
+        let name = pk_name(t);
+        v.push(Candidate { method: t.index_method(&name), name, keys: columns(pk), unique: true, partial: false, pred: vec![] });
     }
     let shift = |e: &BExpr| if offset == 0 { e.clone() } else { e.map_columns(&|i| i + offset) };
     for i in &t.indexes {

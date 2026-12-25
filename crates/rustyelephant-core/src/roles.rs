@@ -1880,7 +1880,7 @@ pub fn before(cat: &Catalog, info: &SessionInfo, stmt: &Statement) -> PgResult<(
             Some(t) if !sec.owns(me, CLASS_REL, t.oid) && !owns_schema(n) => Err(not_owner(Kind::Index, names::bare(n))),
             _ => Ok(()),
         }),
-        Statement::AlterIndexRename { name, .. } => match cat.index_owner(name) {
+        Statement::AlterIndexRename { name, .. } | Statement::AlterIndexOptions { name, .. } => match cat.index_owner(name) {
             Some(t) if !sec.owns(me, CLASS_REL, t.oid) => Err(not_owner(Kind::Index, names::bare(name))),
             _ => Ok(()),
         },

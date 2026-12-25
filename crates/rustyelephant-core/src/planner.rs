@@ -953,7 +953,7 @@ impl<'a> Planner<'a> {
             && let Some(t) = self.cat.scanned(table)
         {
             let pk = t.pk_columns().map(|c| c.to_vec());
-            return pk.into_iter().chain(t.indexes.iter().filter(|x| x.unique && x.more.is_none()).map(|x| x.columns.clone())).filter(|k| !k.is_empty()).collect();
+            return pk.into_iter().chain(t.indexes.iter().filter(|x| x.unique && x.plain()).map(|x| x.columns.clone())).filter(|k| !k.is_empty()).collect();
         }
         distinct_columns(&l.plan).into_iter().collect()
     }
@@ -1711,6 +1711,17 @@ impl<'a> Planner<'a> {
                 width = (width / align as f64).ceil() * align + w;
                 distinct = distinct.zip(self.est.skippable(&n)).map(|(a, b)| a * b);
             }
+            let more = match t.indexes.iter().find(|i| i.name == c.name) {
+                Some(i) => i.more.as_deref(),
+                None => t.unique.iter().find(|u| u.primary).and_then(|u| u.more.as_deref()),
+            };
+            for &k in more.iter().flat_map(|m| &m.include) {
+                let w = self.est.width(&self.node(&BExpr::Column(k + offset))) as f64;
+                let align = if w >= 8.0 && w % 8.0 == 0.0 { 8.0 } else if w % 4.0 == 0.0 { 4.0 } else { 1.0 };
+                width = (width / align as f64).ceil() * align + w;
+                // (_bt_allequalimage(): no deduplication)
+                distinct = None;
+            }
             let entries = if c.partial {
                 let pred: Vec<Node> = c.pred.iter().map(|p| self.node(&p.map_columns(&|c| c + offset))).collect();
                 clamp_row_est(tuples * self.est.clauselist(&pred.iter().collect::<Vec<_>>(), None))
@@ -1731,12 +1742,20 @@ impl<'a> Planner<'a> {
             let pred = c.pred.iter().filter(|p| !crate::predtest::implied_by(std::slice::from_ref(p), &own)).map(|p| self.node(&p.map_columns(&|c| c + offset))).collect();
             let implied: Vec<usize> = (0..conds.len()).filter(|k| c.partial && !used.contains(k) && crate::predtest::implied_by(std::slice::from_ref(conds[*k]), &c.pred.iter().collect::<Vec<_>>())).collect();
             // (the rows of a scan of the primary key have no other columns)
-            let key = |x: usize| c.keys.iter().any(|k| *k == BExpr::Column(x));
+            let index = t.indexes.iter().find(|i| i.name == c.name);
+            let include = index.map_or(&[][..], |i| i.include());
+            let key = |x: usize| include.contains(&x) || c.keys.iter().any(|k| *k == BExpr::Column(x));
             let leaf = leaf_of(&self.leaves, offset);
             let above = (0..self.leaves[leaf].width).filter(|x| self.needed[offset + x] & !bit(leaf) != 0);
             let checked = (0..conds.len()).filter(|k: &usize| !implied.contains(k)).flat_map(|k| row_columns(conds[k]));
             // (the types of the columns, if the access method has to know)
-            let types: Vec<DataType> = if sorted { vec![] } else { t.indexes.iter().find(|i| i.name == c.name).and_then(|i| self.cat.index_rules.get(self.cat, t, i).ok()).map_or(vec![], |r| r.types.clone()) };
+            let types: Vec<DataType> = if sorted {
+                vec![]
+            } else if let Some(i) = t.indexes.iter().find(|i| i.name == c.name) {
+                self.cat.index_rules.get(self.cat, t, i).map_or(vec![], |r| r.types.clone())
+            } else {
+                t.pk_columns().unwrap_or(&[]).iter().map(|&c| t.columns[c].ty.clone()).collect()
+            };
             let only = self.s.enable.indexonlyscan && crate::gist::can_return(c.method, &types) && above.chain(checked).all(key);
             v.push(Choice { only, method: c.method, name: c.name, keys: c.keys, unique: c.unique, ranges, used, pred, implied, fixed, size });
         }
@@ -2306,7 +2325,7 @@ impl<'a> Planner<'a> {
                 }
             }
             let covers = |c: &[usize]| !c.is_empty() && c.iter().all(|c| equal.contains(&(offset + c)));
-            unique |= covers(t.table.pk_columns().unwrap_or(&[])) || t.table.indexes.iter().any(|x| x.unique && x.more.is_none() && covers(&x.columns));
+            unique |= covers(t.table.pk_columns().unwrap_or(&[])) || t.table.indexes.iter().any(|x| x.unique && x.plain() && covers(&x.columns));
         }
         unique || distinct_columns(&self.leaves[i].plan).is_some_and(|c| c.iter().all(|c| equal.contains(&(offset + c))))
     }

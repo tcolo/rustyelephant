@@ -770,7 +770,7 @@ impl<'a> Coster<'a> {
             };
             let args = conds.iter().filter_map(|c| if let Node::OpExpr { args, .. } | Node::ScalarArrayOpExpr { args, .. } = c { args.get(1) } else { None });
             let args = self.exprs(args);
-            let method = t.indexes.iter().find(|x| x.name == index).map_or(crate::opclasscmds::BTREE, |x| x.method());
+            let method = t.index_method(&index);
             let sorted = method == crate::opclasscmds::BTREE;
             let (startup, total) = if sorted {
                 let c = self.conf.btree(ix, found, scans, conds.len(), args, loops);
@@ -1063,7 +1063,7 @@ impl<'a> Coster<'a> {
         }
         let Some((t, base)) = self.tables[rel] else { return unique };
         let covers = |c: &[usize]| !c.is_empty() && c.iter().all(|c| equal.contains(&(base + c)));
-        unique || covers(t.pk_columns().unwrap_or(&[])) || t.indexes.iter().any(|i| i.unique && i.more.is_none() && covers(&i.columns))
+        unique || covers(t.pk_columns().unwrap_or(&[])) || t.indexes.iter().any(|i| i.unique && i.plain() && covers(&i.columns))
     }
 
     fn join(&mut self, ex: &mut Ex, target: &[Node], need: &[Node]) -> Rels {

@@ -305,7 +305,7 @@ impl<'a> Parser<'a> {
                     let mut s = self.select_stmt()?;
                     // SELECT ... INTO name: CREATE TABLE AS
                     if let Some((name, _)) = s.into.take() {
-                        return Ok(Statement::CreateTableAs { name, if_not_exists: false, columns: vec![], query: Box::new(s), with_data: true, select_into: true, on_commit: OnCommit::None });
+                        return Ok(Statement::CreateTableAs { name, if_not_exists: false, columns: vec![], query: Box::new(s), with_data: true, select_into: true, on_commit: OnCommit::None, options: vec![] });
                     }
                     Ok(Statement::Select(Box::new(s)))
                 }
@@ -1230,11 +1230,11 @@ impl<'a> Parser<'a> {
         let name = self.qualified_name()?;
         if self.is_kw("with") || self.is_kw("without") {
             // (of CREATE TABLE AS: a table without columns has parentheses)
-            self.table_options()?;
-            return self.create_table_as(name, if_not_exists, vec![]);
+            let options = self.table_options()?;
+            return self.create_table_as(name, if_not_exists, vec![], options);
         }
         if self.is_kw("as") || (self.is_kw("on") && self.is_kw_at(1, "commit")) {
-            return self.create_table_as(name, if_not_exists, vec![]);
+            return self.create_table_as(name, if_not_exists, vec![], vec![]);
         }
         // create_as_target: name (col, ...) AS ... -- a list of bare names
         // is a CREATE TABLE AS column list, not column definitions
@@ -1245,9 +1245,9 @@ impl<'a> Parser<'a> {
                 if self.peek_at(k - 1) == &Token::RParen {
                     if self.peek() == &Token::LParen {
                         let columns = self.paren_ident_list()?;
-                        self.table_options()?;
+                        let options = self.table_options()?;
                         if self.is_kw("as") || self.is_kw("on") {
-                            return self.create_table_as(name, if_not_exists, columns);
+                            return self.create_table_as(name, if_not_exists, columns, options);
                         }
                         return Err(self.syntax_error());
                     }
@@ -1274,7 +1274,7 @@ impl<'a> Parser<'a> {
             return Err(self.syntax_error());
         }
         while list && self.peek() != &Token::RParen {
-            if self.is_kw("constraint") || self.is_kw("primary") || self.is_kw("unique") || self.is_kw("check") || self.is_kw("foreign") || self.is_kw("not") {
+            if self.is_kw("constraint") || self.is_kw("primary") || self.is_kw("unique") || self.is_kw("check") || self.is_kw("foreign") || self.is_kw("not") || self.at_exclude() {
                 constraints.push(self.table_constraint()?);
             } else if of.is_none() && self.is_kw("like") {
                 likes.push(self.like_clause(columns.len())?);
@@ -1356,9 +1356,19 @@ impl<'a> Parser<'a> {
             self.table_options()?;
             return Err(PgError::new(code::WRONG_OBJECT_TYPE, "cannot specify storage parameters for a partitioned table").with_hint("Specify storage parameters for its leaf partitions instead."));
         }
-        self.table_options()?;
+        let options = self.table_options()?;
+        // rustyelephant extension, in stored definitions
+        let replident = if self.is_replica_identity() {
+            Some(match self.next() {
+                Token::Word(w) if w == "full" => 'f',
+                Token::Word(w) if w == "nothing" => 'n',
+                _ => 'i',
+            })
+        } else {
+            None
+        };
         let on_commit = self.on_commit()?;
-        Ok(Statement::CreateTable(CreateTableStmt { name, loc: name_loc, on_commit, if_not_exists, columns, constraints, source, comments, likes, inherits, of, bound, partition_by, parents }))
+        Ok(Statement::CreateTable(CreateTableStmt { name, loc: name_loc, on_commit, if_not_exists, columns, constraints, source, comments, likes, inherits, of, bound, partition_by, parents, options, replident }))
     }
 
     /// TableLikeClause
@@ -1508,17 +1518,24 @@ impl<'a> Parser<'a> {
     }
 
     /// OptWith: WITH reloptions, or WITHOUT OIDS
-    fn table_options(&mut self) -> PgResult<()> {
+    fn table_options(&mut self) -> PgResult<Vec<crate::reloptions::RelOption>> {
         if self.is_kw("without") && self.is_kw_at(1, "oids") {
             self.next();
             self.next();
-            return Ok(());
+            return Ok(vec![]);
         }
         if !self.is_kw("with") || self.peek_at(1) != &Token::LParen {
-            return Ok(());
+            return Ok(vec![]);
         }
         self.next();
-        self.next();
+        let options = self.rel_options()?;
+        crate::reloptions::check_table_options(&options)?;
+        Ok(options)
+    }
+
+    /// reloptions: '(' reloption_list ')'
+    fn rel_options(&mut self) -> PgResult<Vec<crate::reloptions::RelOption>> {
+        self.expect(&Token::LParen)?;
         let mut options = Vec::new();
         loop {
             let (mut namespace, mut name) = (None, self.label()?);
@@ -1541,21 +1558,90 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(&Token::RParen)?;
-        crate::reloptions::check_table_options(&options)
+        Ok(options)
+    }
+
+    /// opt_unique_null_treatment
+    fn null_treatment(&mut self) -> PgResult<bool> {
+        if !self.is_kw("nulls") || !(self.is_kw_at(1, "distinct") || self.is_kw_at(1, "not")) {
+            return Ok(false);
+        }
+        self.next();
+        let not = self.eat_kw("not");
+        self.expect_kw("distinct")?;
+        Ok(not)
+    }
+
+    /// opt_definition and opt_reloptions of an index
+    fn index_options(&mut self) -> PgResult<Vec<crate::reloptions::RelOption>> {
+        if self.is_kw("with") && self.peek_at(1) == &Token::LParen {
+            self.next();
+            return self.rel_options();
+        }
+        Ok(vec![])
+    }
+
+    /// opt_c_include and opt_definition of a key constraint
+    fn key_tail(&mut self, nulls_not_distinct: bool) -> PgResult<IndexTail> {
+        let mut include = Vec::new();
+        if self.eat_kw("include") {
+            include = self.paren_ident_list()?.into_iter().map(|n| IndexElem { name: Some(n), ..Default::default() }).collect();
+        }
+        Ok(IndexTail { include, nulls_not_distinct, with: self.index_options()?, replident: false })
+    }
+
+    /// rustyelephant extension, in stored definitions
+    fn is_replica_identity(&mut self) -> bool {
+        let is = self.is_kw("replica") && self.is_kw_at(1, "identity");
+        if is {
+            self.next();
+            self.next();
+        }
+        is
+    }
+
+    /// ExistingIndex
+    fn existing_index(&mut self) -> PgResult<Option<String>> {
+        if !self.is_kw("using") || !self.is_kw_at(1, "index") {
+            return Ok(None);
+        }
+        self.next();
+        self.next();
+        self.ident().map(Some)
     }
 
     /// [CONSTRAINT name] PRIMARY KEY (cols) | UNIQUE (cols)
     fn table_constraint(&mut self) -> PgResult<TableConstraint> {
+        let loc = self.loc();
         let name = if self.eat_kw("constraint") { Some(self.ident()?) } else { None };
         if self.eat_kw("primary") {
             self.expect_kw("key")?;
-            let columns = self.paren_ident_list()?;
+            if let Some(i) = self.existing_index()? {
+                let mut tc = TableConstraint { name, loc, primary: true, using_index: Some(i), ..Default::default() };
+                self.constraint_attrs(&mut tc, "PRIMARY KEY constraints", true)?;
+                return Ok(tc);
+            }
+            let (columns, period) = self.key_columns()?;
+            let mut tail = self.key_tail(false)?;
             let parent = self.parent_index()?;
-            return Ok(TableConstraint { name, primary: true, columns, parent, invalid: self.eat_kw("invalid"), ..Default::default() });
+            let invalid = self.eat_kw("invalid");
+            tail.replident = self.is_replica_identity();
+            let mut tc = TableConstraint { name, loc, primary: true, columns, period, parent, invalid, tail, ..Default::default() };
+            self.constraint_attrs(&mut tc, "PRIMARY KEY constraints", true)?;
+            return Ok(tc);
         }
         if self.eat_kw("unique") {
-            let columns = self.paren_ident_list()?;
-            return Ok(TableConstraint { name, columns, parent: self.parent_index()?, ..Default::default() });
+            if let Some(i) = self.existing_index()? {
+                let mut tc = TableConstraint { name, loc, using_index: Some(i), ..Default::default() };
+                self.constraint_attrs(&mut tc, "UNIQUE constraints", true)?;
+                return Ok(tc);
+            }
+            let nulls = self.null_treatment()?;
+            let (columns, period) = self.key_columns()?;
+            let tail = self.key_tail(nulls)?;
+            let mut tc = TableConstraint { name, loc, columns, period, tail, parent: self.parent_index()?, ..Default::default() };
+            self.constraint_attrs(&mut tc, "UNIQUE constraints", true)?;
+            return Ok(tc);
         }
         if self.is_kw("not") && self.is_kw_at(1, "null") {
             self.next();
@@ -1579,18 +1665,73 @@ impl<'a> Parser<'a> {
             let loc = self.loc();
             self.next();
             self.expect_kw("key")?;
-            let columns = self.paren_ident_list()?;
+            let (columns, period) = self.period_columns()?;
             self.expect_kw("references")?;
-            let fk = self.references_tail()?;
-            let mut tc = TableConstraint { name, loc, columns, fk: Some(fk), ..Default::default() };
+            let fk = self.references_tail(true)?;
+            let mut tc = TableConstraint { name, loc, columns, period, fk: Some(fk), ..Default::default() };
             let (what, fk) = if tc.fk.is_some() { ("FOREIGN KEY constraints", true) } else { ("CHECK constraints", false) };
             self.constraint_attrs(&mut tc, what, fk)?;
             return Ok(tc);
         }
-        if self.is_kw("exclude") {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "EXCLUDE constraints are not implemented yet"));
+        if self.eat_kw("exclude") {
+            let mut tc = TableConstraint { name, loc, ..Default::default() };
+            // rustyelephant extension, in stored definitions
+            if self.is_kw("columns") && self.peek_at(1) == &Token::LParen {
+                self.next();
+                self.next();
+                while !self.eat(&Token::RParen) {
+                    tc.columns.push(self.ident()?);
+                    self.eat(&Token::Comma);
+                }
+                tc.excluded = true;
+                tc.parent = self.parent_index()?;
+            } else {
+                let method = if self.eat_kw("using") { self.ident()? } else { String::new() };
+                let elems = self.index_elems(true)?;
+                let tail = self.key_tail(false)?;
+                let pred = if self.eat_kw("where") { Some(self.paren_expr()?) } else { None };
+                tc.exclude = Some(Box::new(CreateIndexStmt { name: None, table: String::new(), method, elems, pred, unique: false, if_not_exists: false, only: false, parent: 0, invalid: false, period: false, tail }));
+            }
+            self.constraint_attrs(&mut tc, "EXCLUDE constraints", true)?;
+            return Ok(tc);
         }
         Err(self.syntax_error())
+    }
+
+    /// An EXCLUDE constraint, not a column of this name
+    fn at_exclude(&self) -> bool {
+        self.is_kw("exclude") && (self.peek_at(1) == &Token::LParen || self.is_kw_at(1, "using") || (self.is_kw_at(1, "columns") && self.peek_at(2) == &Token::LParen))
+    }
+
+    /// '(' columnList opt_without_overlaps ')'
+    fn key_columns(&mut self) -> PgResult<(Vec<String>, bool)> {
+        self.expect(&Token::LParen)?;
+        let mut v = vec![self.ident()?];
+        while self.eat(&Token::Comma) {
+            v.push(self.ident()?);
+        }
+        let period = self.eat_kw("without");
+        if period {
+            self.expect_kw("overlaps")?;
+        }
+        self.expect(&Token::RParen)?;
+        Ok((v, period))
+    }
+
+    /// '(' columnList optionalPeriodName ')'
+    fn period_columns(&mut self) -> PgResult<(Vec<String>, bool)> {
+        self.expect(&Token::LParen)?;
+        let mut v = vec![self.ident()?];
+        let mut period = false;
+        while !period && self.eat(&Token::Comma) {
+            period = self.is_kw("period") && !matches!(self.peek_at(1), Token::Comma | Token::RParen);
+            if period {
+                self.next();
+            }
+            v.push(self.ident()?);
+        }
+        self.expect(&Token::RParen)?;
+        Ok((v, period))
     }
 
     /// rustyelephant extension, in stored definitions: PARENT oid
@@ -1611,10 +1752,14 @@ impl<'a> Parser<'a> {
 
     /// REFERENCES qualified_name opt_column_list key_match key_actions
     /// (after REFERENCES)
-    fn references_tail(&mut self) -> PgResult<ForeignKeyDef> {
+    fn references_tail(&mut self, table: bool) -> PgResult<ForeignKeyDef> {
         let ref_table = self.qualified_name()?;
-        let ref_columns = if self.peek() == &Token::LParen { self.paren_ident_list()? } else { vec![] };
-        let mut fk = ForeignKeyDef { ref_table, ref_columns, match_full: false, on_delete: FkAction::NoAction, on_update: FkAction::NoAction, del_set_cols: None };
+        let (ref_columns, period) = match self.peek() {
+            Token::LParen if table => self.period_columns()?,
+            Token::LParen => (self.paren_ident_list()?, false),
+            _ => (vec![], false),
+        };
+        let mut fk = ForeignKeyDef { ref_table, ref_columns, period, match_full: false, on_delete: FkAction::NoAction, on_update: FkAction::NoAction, del_set_cols: None };
         let match_at = self.loc();
         if self.eat_kw("match") {
             if self.eat_kw("full") {
@@ -1714,7 +1859,7 @@ impl<'a> Parser<'a> {
             }
             bits = n;
         }
-        let trigger = what == "constraint triggers";
+        let trigger = what == "constraint triggers" || ["PRIMARY KEY constraints", "UNIQUE constraints", "EXCLUDE constraints"].contains(&what);
         let bad = |how: &str| Err(errpos_loc(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("{what} cannot be marked {how}")), start));
         if bits & (CAS_DEFERRABLE | CAS_INITIALLY_DEFERRED) != 0 {
             if !can_defer {
@@ -2036,7 +2181,12 @@ impl<'a> Parser<'a> {
                 let to = self.ident()?;
                 return Ok(Statement::AlterIndexRename { name: table, to, if_exists });
             }
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "only ALTER INDEX ... RENAME TO is implemented yet"));
+            if (self.is_kw("set") || self.is_kw("reset")) && self.peek_at(1) == &Token::LParen {
+                let reset = self.is_kw("reset");
+                self.next();
+                return Ok(Statement::AlterIndexOptions { name: table, if_exists, options: self.rel_options()?, reset });
+            }
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "only RENAME TO, SET (...), RESET (...) and ATTACH PARTITION of ALTER INDEX are implemented yet"));
         }
         if self.eat_kw("rename") {
             let action = if self.eat_kw("to") {
@@ -2072,7 +2222,7 @@ impl<'a> Parser<'a> {
     fn alter_action(&mut self, table: &str) -> PgResult<AlterAction> {
         let not_impl = |what: &str| Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("ALTER TABLE ... {what} is not implemented yet")));
         if self.eat_kw("add") {
-            if self.is_kw("constraint") || self.is_kw("primary") || self.is_kw("unique") || self.is_kw("check") || self.is_kw("foreign") || (self.is_kw("not") && self.is_kw_at(1, "null")) {
+            if self.is_kw("constraint") || self.is_kw("primary") || self.is_kw("unique") || self.is_kw("check") || self.is_kw("foreign") || self.at_exclude() || (self.is_kw("not") && self.is_kw_at(1, "null")) {
                 return Ok(AlterAction::AddConstraint(self.table_constraint()?));
             }
             self.eat_kw("column");
@@ -2199,6 +2349,30 @@ impl<'a> Parser<'a> {
                 TriggerSet::Named(self.ident()?)
             };
             return Ok(AlterAction::EnableTrigger { which, state });
+        }
+        if (self.is_kw("set") || self.is_kw("reset")) && self.peek_at(1) == &Token::LParen {
+            let reset = self.is_kw("reset");
+            self.next();
+            return Ok(AlterAction::SetRelOptions { options: self.rel_options()?, reset });
+        }
+        if self.is_kw("replica") && self.is_kw_at(1, "identity") {
+            self.next();
+            self.next();
+            // replica_identity
+            let kind = match self.next() {
+                Token::Word(w) if w == "nothing" => 'n',
+                Token::Word(w) if w == "full" => 'f',
+                Token::Word(w) if w == "default" => 'd',
+                Token::Word(w) if w == "using" => {
+                    self.expect_kw("index")?;
+                    return Ok(AlterAction::ReplicaIdentity { kind: 'i', index: Some(self.ident()?) });
+                }
+                _ => {
+                    self.i -= 1;
+                    return Err(self.syntax_error());
+                }
+            };
+            return Ok(AlterAction::ReplicaIdentity { kind, index: None });
         }
         if self.eat_kw("validate") {
             self.expect_kw("constraint")?;
@@ -2364,7 +2538,7 @@ impl<'a> Parser<'a> {
             }
             _ => {}
         }
-        let mut col = ColumnDef { name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial, pk_name: None, unique_name: None, seq_name: None, generated: None, identity: None, owned_seq: None, owned_seq_comment: None, not_null_name: None, constraints: vec![], typeless, loc, inherited: self.inherited()?, not_null_inherited: Default::default(), not_null_no_inherit: false };
+        let mut col = ColumnDef { name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial, pk_name: None, unique_name: None, key_defer: Default::default(), key_tail: Default::default(), seq_name: None, generated: None, identity: None, owned_seq: None, owned_seq_comment: None, not_null_name: None, constraints: vec![], typeless, loc, inherited: self.inherited()?, not_null_inherited: Default::default(), not_null_no_inherit: false };
         // rustyelephant extension, used in stored definitions: the name of a
         // serial column's sequence after a rename
         if serial && self.is_kw("sequence") && self.is_kw_at(1, "name") {
@@ -2409,6 +2583,8 @@ impl<'a> Parser<'a> {
         };
         let mut conflict: Option<PgError> = None;
         // the constraint before an attribute: 1 FOREIGN KEY, 2 CHECK, 3 other
+        // the attributes of PRIMARY KEY and UNIQUE
+        let mut keys = [TableConstraint::default(), TableConstraint::default()];
         let mut last_con = 0u8;
         let (mut saw_def, mut saw_init, mut saw_enf) = (false, false, false);
         // the first NOT NULL constraint: its name, is it NO INHERIT?
@@ -2479,7 +2655,7 @@ impl<'a> Parser<'a> {
                 } else {
                     self.next();
                     tc.columns = vec![col.name.clone()];
-                    tc.fk = Some(self.references_tail()?);
+                    tc.fk = Some(self.references_tail(false)?);
                 }
                 last_con = if tc.fk.is_some() { 1 } else { 2 };
                 saw_def = false;
@@ -2512,6 +2688,7 @@ impl<'a> Parser<'a> {
                 let err = |m: String| Err(errpos_loc(PgError::new(code::SYNTAX_ERROR, m), at));
                 let enforce = what.ends_with("ENFORCED");
                 let target = match (last_con, col.constraints.last_mut()) {
+                    (4 | 5, _) if !enforce => &mut keys[last_con as usize - 4],
                     (1, Some(tc)) => tc,
                     (2, Some(tc)) if enforce => tc,
                     _ => return err(format!("misplaced {what} clause")),
@@ -2597,8 +2774,13 @@ impl<'a> Parser<'a> {
                 self.expect_kw("key")?;
                 col.primary_key = true;
                 col.not_null = true;
+                last_con = 4;
+                col.key_tail[0].with = self.index_options()?;
             } else if self.eat_kw("unique") {
                 col.unique = true;
+                col.key_tail[1].nulls_not_distinct = self.null_treatment()?;
+                col.key_tail[1].with = self.index_options()?;
+                last_con = 5;
             } else if self.eat_kw("default") {
                 if conflict.is_none() {
                     if col.generated.is_some() {
@@ -2615,6 +2797,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        col.key_defer = [0, 1].map(|k: usize| (keys[k].deferrable, keys[k].initially_deferred));
         // those that must be inherited
         if conflict.is_none() && not_null == Some(true) && (serial || col.identity.is_some() || col.primary_key) {
             conflict = Some(PgError::new(code::SYNTAX_ERROR, format!("conflicting NO INHERIT declarations for not-null constraints on column \"{}\"", col.name)));
@@ -2872,7 +3055,7 @@ impl<'a> Parser<'a> {
             self.expect_kw("key")?;
             refused("42601", "primary key constraints not possible for domains")
         } else if self.eat_kw("references") {
-            self.references_tail()?;
+            self.references_tail(false)?;
             refused("42601", "foreign key constraints not possible for domains")
         } else if self.is_kw("generated") {
             self.next();
@@ -3622,22 +3805,8 @@ impl<'a> Parser<'a> {
         Ok(Statement::CreateFunction(Box::new(CreateFunctionStmt { procedure, or_replace, name, params, returns, table, options, body, body_at, comment })))
     }
 
-    /// CREATE [UNIQUE] INDEX [CONCURRENTLY] [IF NOT EXISTS] [name] ON table [USING btree] (col [ASC|DESC] [NULLS ...], ...)
-    fn create_index(&mut self, unique: bool) -> PgResult<Statement> {
-        if self.eat_kw("concurrently") {
-            // a normal build is already safe against concurrent writers (they retry)
-        }
-        let mut if_not_exists = false;
-        if self.is_kw("if") {
-            self.next();
-            self.expect_kw("not")?;
-            self.expect_kw("exists")?;
-            if_not_exists = true;
-        }
-        let name = if self.is_kw("on") && !if_not_exists { None } else { Some(self.ident()?) };
-        self.expect_kw("on")?;
-        let (table, only, _) = self.relation_expr()?;
-        let method = if self.eat_kw("using") { self.ident()? } else { String::new() };
+    /// index_params, or ExclusionConstraintList
+    fn index_elems(&mut self, exclude: bool) -> PgResult<Vec<IndexElem>> {
         self.expect(&Token::LParen)?;
         let mut elems = Vec::new();
         loop {
@@ -3661,7 +3830,7 @@ impl<'a> Parser<'a> {
             }
             let collation = if self.eat_kw("collate") { Some(self.any_name()?.join(".")) } else { None };
             // opt_qualified_name: the operator class
-            let opclass = if matches!(self.peek(), Token::Comma | Token::RParen) || ["asc", "desc", "nulls"].iter().any(|k| self.is_kw(k)) { None } else { Some(self.qualified_name()?) };
+            let opclass = if matches!(self.peek(), Token::Comma | Token::RParen) || ["asc", "desc", "nulls", "with"].iter().any(|k| self.is_kw(k)) { None } else { Some(self.qualified_name()?) };
             let desc = !self.eat_kw("asc") && self.eat_kw("desc");
             let mut nulls_first = None;
             if self.eat_kw("nulls") {
@@ -3670,20 +3839,65 @@ impl<'a> Parser<'a> {
                     self.expect_kw("last")?;
                 }
             }
-            elems.push(IndexElem { name, expr, collation, opclass, desc, nulls_first, loc });
+            // (in stored definitions, the oid)
+            let excl = match self.is_kw("with") && (exclude || matches!(self.peek_at(1), Token::Integer(_))) {
+                true => {
+                    self.next();
+                    Some(match self.peek().clone() {
+                        Token::Integer(_) => ExclOp::Oid(self.oid()?),
+                        _ if self.is_kw("operator") && self.peek_at(1) == &Token::LParen => {
+                            self.next();
+                            self.next();
+                            let op = self.any_operator()?;
+                            self.expect(&Token::RParen)?;
+                            ExclOp::Name(op)
+                        }
+                        _ => ExclOp::Name(self.any_operator()?),
+                    })
+                }
+                false if exclude => return Err(self.syntax_error()),
+                false => None,
+            };
+            elems.push(IndexElem { name, expr, collation, opclass, desc, nulls_first, excl, loc });
             if !self.eat(&Token::Comma) {
                 break;
             }
         }
         self.expect(&Token::RParen)?;
-        if self.is_kw("include") || self.is_kw("with") {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "INCLUDE and WITH of an index are not implemented yet"));
+        Ok(elems)
+    }
+
+    /// CREATE [UNIQUE] INDEX [CONCURRENTLY] [IF NOT EXISTS] [name] ON table [USING btree] (col [ASC|DESC] [NULLS ...], ...)
+    fn create_index(&mut self, unique: bool) -> PgResult<Statement> {
+        if self.eat_kw("concurrently") {
+            // a normal build is already safe against concurrent writers (they retry)
         }
+        let mut if_not_exists = false;
+        if self.is_kw("if") {
+            self.next();
+            self.expect_kw("not")?;
+            self.expect_kw("exists")?;
+            if_not_exists = true;
+        }
+        let name = if self.is_kw("on") && !if_not_exists { None } else { Some(self.ident()?) };
+        self.expect_kw("on")?;
+        let (table, only, _) = self.relation_expr()?;
+        let method = if self.eat_kw("using") { self.ident()? } else { String::new() };
+        let elems = self.index_elems(false)?;
+        let include = if self.eat_kw("include") { self.index_elems(false)? } else { vec![] };
+        let nulls_not_distinct = self.null_treatment()?;
+        let with = self.index_options()?;
         let pred = if self.eat_kw("where") { Some(self.expr()?) } else { None };
         let parent = self.parent_index()?;
         // rustyelephant extension, in stored definitions
         let invalid = self.eat_kw("invalid");
-        Ok(Statement::CreateIndex(CreateIndexStmt { name, table, method, elems, pred, unique, if_not_exists, only, parent, invalid }))
+        let period = self.is_kw("without") && self.is_kw_at(1, "overlaps");
+        if period {
+            self.next();
+            self.next();
+        }
+        let tail = IndexTail { include, nulls_not_distinct, with, replident: self.is_replica_identity() };
+        Ok(Statement::CreateIndex(CreateIndexStmt { name, table, method, elems, pred, unique, if_not_exists, only, parent, invalid, period, tail }))
     }
 
     /// interval field qualifier: YEAR | MONTH | DAY | HOUR | MINUTE | SECOND [TO ...]
@@ -4583,7 +4797,7 @@ impl<'a> Parser<'a> {
     }
 
     /// CreateAsStmt: ... AS SelectStmt [WITH [NO] DATA]
-    fn create_table_as(&mut self, name: String, if_not_exists: bool, columns: Vec<String>) -> PgResult<Statement> {
+    fn create_table_as(&mut self, name: String, if_not_exists: bool, columns: Vec<String>, options: Vec<crate::reloptions::RelOption>) -> PgResult<Statement> {
         let on_commit = self.on_commit()?;
         self.expect_kw("as")?;
         if !(self.is_kw("select") || self.is_kw("values") || self.is_kw("with") || self.is_kw("table") || self.peek() == &Token::LParen) {
@@ -4596,7 +4810,7 @@ impl<'a> Parser<'a> {
             with_data = !self.eat_kw("no");
             self.expect_kw("data")?;
         }
-        Ok(Statement::CreateTableAs { name, if_not_exists, columns, query: Box::new(query), with_data, select_into: false, on_commit })
+        Ok(Statement::CreateTableAs { name, if_not_exists, columns, query: Box::new(query), with_data, select_into: false, on_commit, options })
     }
 
     /// PreparableStmt, in a WITH clause

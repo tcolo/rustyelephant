@@ -129,7 +129,7 @@ impl Sequence {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct UniqueConstraint {
     /// pg_constraint.conname, e.g. "t_pkey" or "t_email_key"
     pub name: String,
@@ -138,6 +138,12 @@ pub struct UniqueConstraint {
     /// a partition's: the oid of the index of the partitioned table that its
     /// index belongs to, or 0
     pub parent: u32,
+    /// EXCLUDE; the columns are those that are no expressions
+    pub exclude: bool,
+    /// what is not that of a btree index: WITHOUT OVERLAPS
+    pub more: Option<std::sync::Arc<IndexMore>>,
+    pub deferrable: bool,
+    pub deferred: bool,
 }
 
 /// A CHECK constraint (pg_constraint contype 'c'); the expression is kept
@@ -161,6 +167,9 @@ pub struct ForeignKey {
     pub ref_table: String,
     /// referenced columns, by name (the referenced table resolves them)
     pub ref_columns: Vec<String>,
+    /// PERIOD before the last column, on either side
+    pub period: bool,
+    pub ref_period: bool,
     pub match_full: bool,
     pub on_delete: ast::FkAction,
     pub on_update: ast::FkAction,
@@ -210,6 +219,15 @@ pub struct IndexMore {
     pub options: Vec<IndexOption>,
     /// the access method; 0: btree
     pub method: u32,
+    /// WITHOUT OVERLAPS
+    pub period: bool,
+    /// INCLUDE: columns that the entries have beside the key
+    pub include: Vec<usize>,
+    pub nulls_not_distinct: bool,
+    /// WITH (...)
+    pub with: Vec<crate::reloptions::RelOption>,
+    /// the replica identity of the table (indisreplident)
+    pub replident: bool,
 }
 
 /// What is not the default of an index's column. The entries are ordered
@@ -223,6 +241,8 @@ pub struct IndexOption {
     pub collation: Option<String>,
     /// one of the ..._pattern_ops
     pub opclass: Option<String>,
+    /// the operator of an exclusion constraint
+    pub excl: Option<u32>,
 }
 
 impl IndexOption {
@@ -235,8 +255,12 @@ impl IndexOption {
 impl IndexMore {
     /// None if there is nothing in it
     pub fn settled(self) -> Option<std::sync::Arc<IndexMore>> {
-        let some = self.method != 0 || !self.exprs.is_empty() || self.pred.is_some() || self.options.iter().any(|o| *o != IndexOption::default());
+        let some = self.method != 0 || !self.exprs.is_empty() || self.pred.is_some() || self.options.iter().any(|o| *o != IndexOption::default()) || self.period || self.has_tail();
         some.then(|| std::sync::Arc::new(self))
+    }
+
+    fn has_tail(&self) -> bool {
+        !self.include.is_empty() || self.nulls_not_distinct || !self.with.is_empty() || self.replident
     }
 
     pub fn each_expr(&self) -> impl Iterator<Item = &ast::Expr> {
@@ -254,6 +278,20 @@ impl Index {
         self.more.as_ref().is_none_or(|m| m.method == 0 && m.exprs.is_empty() && m.pred.is_none() && m.options.iter().all(|o| o.collation.is_none() && !o.own()))
     }
 
+    pub fn include(&self) -> &[usize] {
+        self.more.as_ref().map_or(&[], |m| &m.include)
+    }
+
+    /// NULLS NOT DISTINCT
+    pub fn equal_nulls(&self) -> bool {
+        self.more.as_ref().is_some_and(|m| m.nulls_not_distinct)
+    }
+
+    /// Can a row with this key be in conflict with another one?
+    pub fn may_repeat(&self, key: &[Datum]) -> bool {
+        self.equal_nulls() || !key.iter().any(|d| d.is_null())
+    }
+
     /// The access method
     pub fn method(&self) -> u32 {
         self.more.as_ref().map_or(0, |m| m.method).max(crate::opclasscmds::BTREE)
@@ -265,7 +303,7 @@ impl Index {
 
     /// Does it have a column, also in an expression?
     pub fn uses(&self, t: &Table, column: usize) -> bool {
-        self.columns.contains(&column) || self.exprs().any(|e| crate::ri::check_columns(t, e).contains(&t.columns[column].name))
+        self.columns.contains(&column) || self.include().contains(&column) || self.exprs().any(|e| crate::ri::check_columns(t, e).contains(&t.columns[column].name))
     }
 }
 
@@ -291,6 +329,10 @@ pub struct Table {
     pub bound: Option<std::sync::Arc<ast::BoundSpec>>,
     /// a partitioned table's primary key: not all partitions have it
     pub pk_invalid: bool,
+    /// WITH (...)
+    pub options: Vec<crate::reloptions::RelOption>,
+    /// relreplident
+    pub replident: char,
 }
 
 /// A view (relkind 'v'): its query, rebound wherever the view is used
@@ -358,7 +400,7 @@ impl Table {
     /// The columns of the unique keys: changing them is what FOR KEY SHARE
     /// stops (HeapDetermineColumnsInfo's key_attrs)
     pub fn key_columns(&self) -> Vec<usize> {
-        let mut v: Vec<usize> = self.unique.iter().flat_map(|u| u.columns.clone()).chain(self.indexes.iter().filter(|i| i.unique && i.plain()).flat_map(|i| i.columns.clone())).collect();
+        let mut v: Vec<usize> = self.unique.iter().filter(|u| !u.exclude).flat_map(|u| u.columns.clone()).chain(self.indexes.iter().filter(|i| i.unique && i.plain()).flat_map(|i| i.columns.clone())).collect();
         v.sort();
         v.dedup();
         v
@@ -395,6 +437,21 @@ impl Table {
     /// without a primary key use a hidden ctid key.
     pub fn pk_columns(&self) -> Option<&[usize]> {
         self.unique.iter().find(|u| u.primary).map(|u| u.columns.as_slice())
+    }
+
+    /// Are new rows looked at again after the statement, for foreign keys or
+    /// deferrable constraints?
+    pub fn checks_later(&self) -> bool {
+        !self.fkeys.is_empty() || self.unique.iter().any(|u| u.deferrable)
+    }
+
+    /// The access method of an index, by its name
+    pub fn index_method(&self, name: &str) -> u32 {
+        let more = match self.indexes.iter().find(|i| i.name == name) {
+            Some(i) => i.more.as_ref(),
+            None => self.unique.iter().find(|u| u.primary).and_then(|u| u.more.as_ref()),
+        };
+        more.map_or(0, |m| m.method).max(crate::opclasscmds::BTREE)
     }
 
     /// The index backing a UNIQUE constraint, if it has one.

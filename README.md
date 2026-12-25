@@ -178,7 +178,15 @@ A function in an index can be called more often for a row than PostgreSQL calls 
 
 **Other access methods:** `USING gist` for ranges and multiranges, also several in one index, `USING spgist` for ranges, and `USING hash` for `=`. Their entries are in the same ordered pages as those of a btree index, so transactions, recovery and checkpoints treat them alike. For GiST and SP-GiST, the union of what is below each page is kept in memory, and a search skips the pages whose union cannot match. The first search after a start reads the whole index once to make them. Costs and choice of plan follow PostgreSQL's estimates, but the size of an SP-GiST index is taken to be that of a GiST index.
 
-Not yet: INCLUDE, `WITH (...)`, NULLS NOT DISTINCT, GIN and BRIN, GiST for other types, and a GiST, SP-GiST or hash index as the inner side of a nested loop that searches for values of the outer side. A partial index is not used for a condition with a parameter (`a > $1`).
+**Beyond the key:**
+
+- **`INCLUDE (...)`** in btree, GiST and SP-GiST indexes and in key and exclusion constraints. The entries hold the values, so an index-only scan reads them there.
+- **`NULLS NOT DISTINCT`** for unique indexes and constraints, also as the target of `ON CONFLICT`.
+- **`WITH (...)`** for indexes, constraints and tables, with `ALTER TABLE` and `ALTER INDEX ... SET / RESET (...)`. The options are checked, stored, shown and dumped as in PostgreSQL, but they tune its heap and its page layout, so they change nothing in this storage.
+- **`ADD PRIMARY KEY | UNIQUE USING INDEX`** makes a constraint of a unique index. For a primary key the rows are written again, because the table is stored in the order of its key.
+- **`REPLICA IDENTITY`** `DEFAULT | FULL | NOTHING | USING INDEX` is stored, shown and dumped; there is no logical replication yet that would use it.
+
+Not yet: GIN and BRIN, GiST for other types, and a GiST, SP-GiST or hash index as the inner side of a nested loop that searches for values of the outer side. A partial index is not used for a condition with a parameter (`a > $1`).
 
 ## json and jsonb
 
@@ -277,7 +285,22 @@ The six built-in ones (`int4range`, `int8range`, `numrange`, `tsrange`,
 
 - **Indexes:** GiST and SP-GiST indexes serve `&&`, `@>`, `<@`, `<<`, `>>`, `&<`, `&>`, `-|-`, `=` and `IS NULL`; how many rows these find is estimated as PostgreSQL does it (`rangesel()`).
 
-Not yet: `EXCLUDE` constraints and `WITHOUT OVERLAPS`; canonical functions of users' types.
+Not yet: canonical functions of users' types.
+
+### Exclusion constraints and temporal keys
+
+```sql
+CREATE TABLE booking (room int4range, during tstzrange, EXCLUDE USING gist (room WITH =, during WITH &&));
+CREATE TABLE price (id int4range, valid daterange, amount numeric, PRIMARY KEY (id, valid WITHOUT OVERLAPS));
+CREATE TABLE sale (id int4range, valid daterange, FOREIGN KEY (id, PERIOD valid) REFERENCES price);
+```
+
+- **`EXCLUDE`** with GiST (`=` and `&&` of ranges and multiranges), btree and hash (`=`), over columns and expressions, with `WHERE`, on partitioned tables, and in `LIKE ... INCLUDING INDEXES`. The search for a conflicting row and the insertion are one step of the storage, so two sessions cannot both miss the other's row.
+- **`WITHOUT OVERLAPS`** in primary keys and unique constraints, and **`PERIOD`** in foreign keys: the referenced rows together have to cover the period.
+- **`DEFERRABLE`** unique and exclusion constraints, with `INITIALLY DEFERRED` and `SET CONSTRAINTS`. A deferrable primary key is checked at the end of the statement.
+- **`ON CONFLICT DO NOTHING`** with an exclusion constraint, by its name or without a target.
+
+Not yet: other operators than those above in `EXCLUDE`, and primary keys that are `INITIALLY DEFERRED`.
 
 ## Functions and procedures
 
@@ -905,11 +928,11 @@ The server's allocator does the counting (`memory.rs`, over [mimalloc](https://g
 
 - **Storage:** see the OrioleDB gaps above. Data files use rustyelephant's own format, not PostgreSQL's heap.
 - **Planner:** there are no parallel plans, and grouping sets do not use the order of an index. `min()` and `max()` of partitioned tables, or in correlated subqueries, read all rows. The inner side of a merge join is read to its end. A subquery with its own ORDER BY, LIMIT or GROUP BY is planned on its own. EXPLAIN ANALYZE counts the memory and disk space of sorts and hash tables as PostgreSQL does, but the figures can differ, most of all for hash aggregates on disk, which work in another way here. Sort details are missing for the second and later sorts of window functions. PostgreSQL's catalog relations have no statistics or indexes here. The size of an index is computed, not measured; the estimates do not know stable functions such as `now()`, extended statistics or the COST and ROWS of user functions. EXPLAIN ANALYZE does not run INSERT, UPDATE or DELETE.
-- **Indexes:** btree only. Not yet: INCLUDE. `REINDEX` works; its CONCURRENTLY is accepted, but writers wait.
+- **Indexes:** btree, and GiST, SP-GiST and hash as described above. The options of `WITH (...)`, `fillfactor` included, have no effect. `REINDEX` works; its CONCURRENTLY is accepted, but writers wait.
 - **Isolation:** SERIALIZABLE behaves like REPEATABLE READ (no SSI).
 - **Not implemented yet:**
   - types: multidimensional arrays and array slices, uuid
-  - DEFERRABLE UNIQUE and PRIMARY KEY constraints, EXCLUDE constraints, temporal (PERIOD) foreign keys
+  - primary keys that are INITIALLY DEFERRED
   - `UNLOGGED` tables (the word is accepted, the table is an ordinary one)
   - `WHERE CURRENT OF`, COPY of INSERT, UPDATE, DELETE or MERGE with RETURNING, system columns other than `tableoid`, COPY's BINARY and JSON formats; SEARCH/CYCLE, MATERIALIZED (WITH queries are evaluated once per reference, except those that change data, which run once)
 - **Sequences:** CACHE is stored and shown but values are handed out one at a time (as with CACHE 1), and a column can own only one sequence. `log_cnt` does not restart after a checkpoint as PostgreSQL's does.
