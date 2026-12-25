@@ -2089,6 +2089,7 @@ impl<'a> Exec<'a> {
             return pg_err!("42P03", "cursor \"{n}\" already in use");
         }
         let c = self.c.clone();
+        let mut text = String::new();
         let out = match q {
             OpenQuery::Bound(args) => {
                 let Var::Var { cursor: Some(def), .. } = &c.vars[no] else { return pg_err!(code::INTERNAL_ERROR, "not a bound cursor") };
@@ -2103,16 +2104,24 @@ impl<'a> Exec<'a> {
                     (None, Some(_)) => return pg_err!(code::SYNTAX_ERROR, "arguments required for cursor"),
                     _ => {}
                 }
+                text.clone_from(&def.query.text);
                 self.sql(&def.query)?
             }
-            OpenQuery::Static(x) => self.sql(x)?,
-            OpenQuery::Dynamic(x, params) => self.dynamic(x, params, false)?.0,
+            OpenQuery::Static(x) => {
+                text.clone_from(&x.text);
+                self.sql(x)?
+            }
+            OpenQuery::Dynamic(x, params) => {
+                let r = self.dynamic(x, params, false)?;
+                text = r.1;
+                r.0
+            }
         };
         let Some(columns) = out.columns else {
             return pg_err!("42P11", "cannot open this query as cursor");
         };
         let name = given.clone().unwrap_or_else(|| format!("<unnamed portal {}>", self.info.portals.fetch_add(1, Ordering::Relaxed) + 1));
-        lock(&self.info.cursors).insert(name.clone(), Cursor { columns, rows: crate::spill::Store::of(out.rows), pos: 0, hold: false, in_txn: true });
+        lock(&self.info.cursors).insert(name.clone(), Cursor { columns, rows: crate::spill::Store::of(out.rows), pos: 0, hold: false, in_txn: true, binary: false, scroll: true, forward: false, text: text.trim().into(), created: crate::datetime::ctx().stmt_start });
         if given.is_none() {
             if let Var::Var { name, constant: true, .. } = &c.vars[no] {
                 return pg_err!("22005", "variable \"{name}\" is declared CONSTANT");

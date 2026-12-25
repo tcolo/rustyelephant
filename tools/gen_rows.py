@@ -15,7 +15,7 @@ import sys
 HOST, PORT, OUT = sys.argv[1:4]
 TABLES = {
     "pg_operator": "true", "pg_aggregate": "true", "pg_amop": "true", "pg_amproc": "true", "pg_opclass": "true",
-    "pg_opfamily": "true", "pg_description": "classoid not in ('pg_namespace'::regclass, 'pg_class'::regclass, 'pg_language'::regclass)", "pg_cast": "true", "pg_am": "true", "pg_proc": "pronamespace = 'pg_catalog'::regnamespace",
+    "pg_opfamily": "true", "pg_description": "classoid not in ('pg_namespace'::regclass, 'pg_class'::regclass, 'pg_language'::regclass)", "pg_cast": "true", "pg_am": "true", "pg_type": "typtype = 'p' and typname <> 'unknown' or typname = '_cstring'", "pg_proc": "pronamespace = 'pg_catalog'::regnamespace",
 }
 
 

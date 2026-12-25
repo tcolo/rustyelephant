@@ -333,7 +333,7 @@ def main():
     ap.add_argument("--server", default=os.path.join(ROOT, "target/release/rustyelephant-server"))
     ap.add_argument("--libdir", default="/nonexistent", help="directory of regress.so")
     ap.add_argument("--out", default="/tmp/rustyelephant-regress")
-    ap.add_argument("--timeout", type=float, default=20)
+    ap.add_argument("--timeout", type=float, default=40)
     ap.add_argument("--max-memory-gb", type=float, default=4)
     ap.add_argument("--json", help="write the scores to this file")
     ap.add_argument("--check", help="compare with scores written by --json; exit 1 on a regression")

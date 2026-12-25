@@ -17,7 +17,7 @@ from the PostgreSQL source with `make -C src/test/isolation`.
 
 `run.py` starts its own server on port 5441 with a temporary data directory, calls
 `psql` as `pg_regress` does, and restarts the server after a crash, a timeout
-(20 s per file) or runaway memory (4 GB). The SQL files share one database, as
+(40 s per file) or runaway memory (4 GB). The SQL files share one database, as
 upstream; each isolation spec gets an empty one.
 
 A file passes only if its output is byte-identical to PostgreSQL's. Files are

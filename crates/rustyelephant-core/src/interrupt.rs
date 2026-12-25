@@ -5,7 +5,6 @@
 
 use crate::error::{PgError, PgResult};
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
@@ -29,7 +28,69 @@ impl std::fmt::Debug for Interrupt {
 type Hook = Box<dyn Fn() + Send>;
 
 /// The sessions by pid
-static BACKENDS: LazyLock<Mutex<HashMap<i32, (Interrupt, u32)>>> = LazyLock::new(Default::default);
+static BACKENDS: LazyLock<Mutex<std::collections::BTreeMap<i32, (Interrupt, Arc<Activity>)>>> = LazyLock::new(Default::default);
+
+/// What a session is doing (PgBackendStatus)
+#[derive(Debug, Default)]
+pub struct Activity {
+    pub pid: i32,
+    /// who logged in
+    pub role: u32,
+    pub start: i64,
+    pub address: Option<std::net::SocketAddr>,
+    state: Mutex<Doing>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct Doing {
+    pub state: &'static str,
+    pub query: String,
+    pub application: String,
+    pub query_start: i64,
+    pub state_change: i64,
+    /// 0: there is no transaction
+    pub xact_start: i64,
+    /// the transaction's number, once it has changed something
+    pub xid: Option<u64>,
+    /// wait_event_type and wait_event
+    pub wait: Option<(&'static str, &'static str)>,
+}
+
+impl Activity {
+    pub fn new(pid: i32, role: u32, address: Option<std::net::SocketAddr>) -> Activity {
+        let now = crate::datetime::now_usecs();
+        Activity { pid, role, start: now, address, state: Mutex::new(Doing { state: "idle", state_change: now, ..Doing::default() }) }
+    }
+
+    pub fn state(&self) -> Doing {
+        lock(&self.state).clone()
+    }
+
+    pub fn change(&self, f: impl FnOnce(&mut Doing)) {
+        f(&mut lock(&self.state));
+    }
+
+    /// pgstat_report_activity(): how long the last state lasted, in
+    /// microseconds, and which it was
+    pub fn report(&self, state: &'static str, query: Option<&str>) -> (&'static str, i64) {
+        let now = crate::datetime::now_usecs();
+        let mut s = lock(&self.state);
+        if let Some(q) = query {
+            // track_activity_query_size
+            let mut end = q.len().min(1023);
+            while !q.is_char_boundary(end) {
+                end -= 1;
+            }
+            s.query.clear();
+            s.query.push_str(&q[..end]);
+            s.query_start = now;
+        }
+        let was = (s.state, now - s.state_change);
+        s.state = state;
+        s.state_change = now;
+        was
+    }
+}
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -39,9 +100,10 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub struct Backend(i32);
 
 impl Backend {
-    /// `role`: who logged in
-    pub fn register(pid: i32, i: &Interrupt, role: u32) -> Backend {
-        lock(&BACKENDS).insert(pid, (i.clone(), role));
+    pub fn register(i: &Interrupt, a: Arc<Activity>) -> Backend {
+        let pid = a.pid;
+        let _ = i.0.activity.set(a.clone());
+        lock(&BACKENDS).insert(pid, (i.clone(), a));
         Backend(pid)
     }
 }
@@ -53,7 +115,31 @@ impl Drop for Backend {
 }
 
 pub fn backend(pid: i32) -> Option<(Interrupt, u32)> {
-    lock(&BACKENDS).get(&pid).cloned()
+    lock(&BACKENDS).get(&pid).map(|b| (b.0.clone(), b.1.role))
+}
+
+/// pgstat_report_wait_start(): the running session waits for this until the
+/// result is dropped
+pub fn waits(class: &'static str, event: &'static str) -> Waiting {
+    let a = CURRENT.with(|c| c.borrow().0.activity.get().cloned());
+    if let Some(a) = &a {
+        a.change(|s| s.wait = Some((class, event)));
+    }
+    Waiting(a)
+}
+
+pub struct Waiting(Option<Arc<Activity>>);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        if let Some(a) = &self.0 {
+            a.change(|s| s.wait = None);
+        }
+    }
+}
+
+pub fn backends() -> Vec<Arc<Activity>> {
+    lock(&BACKENDS).values().map(|b| b.1.clone()).collect()
 }
 
 /// ProcDiePending of the running statement's session?
@@ -71,6 +157,8 @@ struct State {
     hook: Mutex<Option<Hook>>,
     /// it is the statement's timeout that cancels it
     timeout: AtomicBool,
+    /// what the others see of the session
+    activity: OnceLock<Arc<Activity>>,
     /// which statement's timer counts, if one is set (odd)
     timer: AtomicU64,
 }

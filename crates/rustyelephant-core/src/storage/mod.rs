@@ -294,6 +294,10 @@ pub struct Stats {
     pub pages_loaded: u64,
     pub undo_records: usize,
     pub last_csn: Csn,
+    /// since the server started
+    pub checkpoints: u64,
+    pub wal_records: u64,
+    pub wal_bytes: u64,
 }
 
 /// What a session waits for
@@ -808,6 +812,9 @@ impl Storage {
             pages_loaded: g.bt.loads,
             undo_records: g.undo.recs.len(),
             last_csn: g.last_csn,
+            checkpoints: CHECKPOINTS.load(std::sync::atomic::Ordering::Relaxed),
+            wal_records: wal::WRITTEN[0].load(std::sync::atomic::Ordering::Relaxed),
+            wal_bytes: wal::WRITTEN[1].load(std::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -2041,8 +2048,11 @@ fn evictable(g: &Inner, pid: PageId) -> bool {
     }
 }
 
+static CHECKPOINTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn checkpoint_locked(g: &mut Inner) -> PgResult<()> {
     let Some(dir) = g.dir.clone() else { return Ok(()) };
+    CHECKPOINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let new = g.chkp + 1;
     let horizon = g.horizon();
     let evict = g.bt.page_count() > g.opts.max_pages;

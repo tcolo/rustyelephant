@@ -63,7 +63,8 @@ pub enum Statement {
     /// DEALLOCATE [PREPARE] name | ALL (None)
     Deallocate { name: Option<String> },
     /// DECLARE name ... CURSOR [WITH HOLD] FOR query
-    DeclareCursor { name: String, hold: bool, scroll: bool, insensitive: bool, query: Box<SelectStmt> },
+    /// `scroll`: None if neither SCROLL nor NO SCROLL is given
+    DeclareCursor { name: String, hold: bool, scroll: Option<bool>, binary: bool, insensitive: bool, query: Box<SelectStmt> },
     /// FETCH / MOVE [direction] [FROM | IN] name
     Fetch { name: String, dir: FetchDir, move_only: bool },
     /// CLOSE name | ALL (None)

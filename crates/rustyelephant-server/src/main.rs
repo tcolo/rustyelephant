@@ -52,10 +52,10 @@ use pgwire::api::results::CopyResponse;
 use pgwire::messages::copy::{CopyData, CopyDone, CopyFail, CopyInResponse, CopyOutResponse};
 use rustyelephant_core::dest::{DestReceiver, Notices};
 use pgwire::api::portal::PortalExecutionState;
-use pgwire::api::query::send_ready_for_query;
+use pgwire::api::query::{send_describe_response, send_ready_for_query};
 use pgwire::api::store::Entry;
 use pgwire::messages::data::{DataRow, FieldDescription, RowDescription};
-use pgwire::messages::extendedquery::Execute;
+use pgwire::messages::extendedquery::{Close, CloseComplete, Describe, Execute, Parse, ParseComplete, TARGET_TYPE_BYTE_PORTAL, TARGET_TYPE_BYTE_STATEMENT};
 use pgwire::messages::response::{CommandComplete, EmptyQueryResponse};
 
 /// Per-connection state stored in pgwire's session extensions.
@@ -148,6 +148,8 @@ impl Backend {
         let key = (pid, secret.to_bytes());
         let mut s = Session::new(self.db.clone(), user);
         s.info.pid = pid;
+        let activity = Arc::new(rustyelephant_core::interrupt::Activity::new(pid, login.oid, Some(client.socket_addr())));
+        s.info.activity = activity.clone();
         s.logged_in(&login);
         // process_startup_options(): the switches, then the other settings
         let given = client.metadata();
@@ -161,7 +163,7 @@ impl Backend {
         if let Some(n) = ending.clone() {
             s.interrupt.on_termination(move || n.0.notify_one());
         }
-        let _backend = rustyelephant_core::interrupt::Backend::register(pid, &s.interrupt, login.oid);
+        let _backend = rustyelephant_core::interrupt::Backend::register(&s.interrupt, activity);
         let sess = ConnSession { _backend, _counted: counted, interrupt: s.interrupt.clone(), registry: self.interrupts.clone(), key, session: Mutex::new(s) };
         client.session_extensions().insert(sess);
         let sess = self.session(client);
@@ -1173,22 +1175,34 @@ impl SimpleQueryHandler for Backend {
 
 struct OxideQueryParser;
 
+/// The name of a statement or portal as the client gave it
+fn own_name(n: &str) -> &str {
+    if n == pgwire::api::DEFAULT_NAME { "" } else { n }
+}
+
+/// A statement with the text it was parsed from
+#[derive(Debug, Clone)]
+struct Parsed {
+    stmt: Statement,
+    text: Arc<str>,
+}
+
 #[async_trait]
 impl QueryParser for OxideQueryParser {
-    type Statement = Statement;
+    type Statement = Parsed;
 
-    async fn parse_sql<C>(&self, _client: &C, sql: &str, _types: &[Option<Type>]) -> PgWireResult<Option<Statement>>
+    async fn parse_sql<C>(&self, _client: &C, sql: &str, _types: &[Option<Type>]) -> PgWireResult<Option<Parsed>>
     where
         C: ClientInfo + Unpin + Send + Sync,
     {
-        Session::parse_one(sql).map_err(user_error)
+        Ok(Session::parse_one(sql).map_err(user_error)?.map(|stmt| Parsed { stmt, text: sql.into() }))
     }
 
-    fn get_parameter_types(&self, _stmt: &Statement) -> PgWireResult<Vec<Type>> {
+    fn get_parameter_types(&self, _stmt: &Parsed) -> PgWireResult<Vec<Type>> {
         Ok(vec![])
     }
 
-    fn get_result_schema(&self, _stmt: &Statement, _format: Option<&Format>) -> PgWireResult<Vec<FieldInfo>> {
+    fn get_result_schema(&self, _stmt: &Parsed, _format: Option<&Format>) -> PgWireResult<Vec<FieldInfo>> {
         Ok(vec![])
     }
 }
@@ -1197,17 +1211,23 @@ type Ready = (Arc<ConnSession>, Statement, Vec<Datum>, Vec<Option<DataType>>);
 
 impl Backend {
     /// The statement of a portal with its parameters, ready to run
-    async fn bound<C>(&self, client: &mut C, portal: &Portal<Statement>) -> PgWireResult<Ready>
+    async fn bound<C>(&self, client: &mut C, portal: &Portal<Parsed>) -> PgWireResult<Ready>
     where
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let sess = self.session_for_statement(client);
         sess.alive().await;
-        let stmt = portal.statement.statement.clone();
+        let Parsed { stmt, text } = portal.statement.statement.clone();
+        let (name, id) = (own_name(&portal.name).to_string(), own_name(&portal.statement.id).to_string());
         let hints: Vec<Option<DataType>> = portal.statement.parameter_types.iter().map(hint_from_type).collect();
         let (s2, st) = (sess.clone(), stmt.clone());
-        let described = tokio::task::spawn_blocking(move || s2.session.lock().unwrap_or_else(|e| e.into_inner()).describe(&st, &hints));
+        let described = tokio::task::spawn_blocking(move || {
+            let mut s = s2.session.lock().unwrap_or_else(|e| e.into_inner());
+            s.begin_query(&text, Some(&name));
+            s.client_runs(&id);
+            s.describe(&st, &hints)
+        });
         let types = match described.await.map_err(|e| PgWireError::ApiError(Box::new(e)))? {
             Ok((t, _)) => t,
             // an Err (not Response::Error) makes pgwire discard the
@@ -1221,7 +1241,7 @@ impl Backend {
 }
 
 /// Decode bound parameter values according to the resolved parameter types.
-fn decode_params(portal: &Portal<Statement>, types: &[DataType]) -> PgWireResult<Vec<Datum>> {
+fn decode_params(portal: &Portal<Parsed>, types: &[DataType]) -> PgWireResult<Vec<Datum>> {
     let mut out = Vec::with_capacity(portal.parameter_len());
     for i in 0..portal.parameter_len() {
         let dt = types.get(i).cloned().unwrap_or(DataType::Text);
@@ -1298,11 +1318,75 @@ fn decode_params(portal: &Portal<Statement>, types: &[DataType]) -> PgWireResult
 
 #[async_trait]
 impl ExtendedQueryHandler for Backend {
-    type Statement = Statement;
+    type Statement = Parsed;
     type QueryParser = OxideQueryParser;
 
     fn query_parser(&self) -> Arc<Self::QueryParser> {
         self.parser.clone()
+    }
+
+    /// Parse: pg_prepared_statements and EXECUTE know the statement, too
+    async fn on_parse<C>(&self, client: &mut C, message: Parse) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let name = message.name.clone().unwrap_or_else(|| pgwire::api::DEFAULT_NAME.to_owned());
+        match StoredStatement::parse(client, &message, self.parser.clone()).await? {
+            Some(stmt) => {
+                if !own_name(&name).is_empty() {
+                    let hints: Vec<Option<DataType>> = stmt.parameter_types.iter().map(hint_from_type).collect();
+                    let (sess, name, p) = (self.session(client), name.clone(), stmt.statement.clone());
+                    // (what is wrong with it is said when it is described or
+                    // bound)
+                    let _ = tokio::task::spawn_blocking(move || sess.session.lock().unwrap_or_else(|e| e.into_inner()).client_prepared(&name, &p.stmt, &hints, &p.text)).await;
+                }
+                client.portal_store().put_statement(Arc::new(stmt));
+            }
+            None => client.portal_store().put_empty_statement(&name),
+        }
+        client.send(PgWireBackendMessage::ParseComplete(ParseComplete::new())).await?;
+        Ok(())
+    }
+
+    /// Describe: a cursor that DECLARE made is not in the store
+    async fn on_describe<C>(&self, client: &mut C, message: Describe) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        if message.target_type == TARGET_TYPE_BYTE_PORTAL
+            && let Some(name) = message.name.as_deref().filter(|n| !n.is_empty())
+            && client.portal_store().get_portal(name).is_none()
+        {
+            let columns = self.session(client).session.lock().unwrap_or_else(|e| e.into_inner()).cursor_columns(name);
+            if let Some(c) = columns {
+                return send_describe_response(client, &DescribePortalResponse::new(field_info(&c, &Format::UnifiedText))).await;
+            }
+        }
+        self._on_describe(client, message).await
+    }
+
+    async fn on_close<C>(&self, client: &mut C, message: Close) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let name = message.name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME);
+        if message.target_type == TARGET_TYPE_BYTE_STATEMENT {
+            client.portal_store().rm_statement(name);
+            self.session(client).session.lock().unwrap_or_else(|e| e.into_inner()).client_closed(name);
+        } else {
+            client.portal_store().rm_portal(name);
+        }
+        client.send(PgWireBackendMessage::CloseComplete(CloseComplete::new())).await?;
+        Ok(())
     }
 
     /// An Execute that wants all rows sends them as they come. One that
@@ -1371,7 +1455,7 @@ impl ExtendedQueryHandler for Backend {
         Ok(())
     }
 
-    async fn do_query<C>(&self, client: &mut C, portal: &Portal<Statement>, _max_rows: usize) -> PgWireResult<Response>
+    async fn do_query<C>(&self, client: &mut C, portal: &Portal<Parsed>, _max_rows: usize) -> PgWireResult<Response>
     where
         C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
         C::PortalStore: PortalStore<Statement = Self::Statement>,
@@ -1412,7 +1496,9 @@ impl ExtendedQueryHandler for Backend {
         sess.alive().await;
         let (r, notices, status) = tokio::task::spawn_blocking(move || {
             let mut s = sess.session.lock().unwrap_or_else(|e| e.into_inner());
-            (s.sync(), s.take_notices(), s.transaction_status())
+            let r = s.sync();
+            s.end_query();
+            (r, s.take_notices(), s.transaction_status())
         })
         .await
         .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
@@ -1432,7 +1518,7 @@ impl ExtendedQueryHandler for Backend {
         Ok(())
     }
 
-    async fn do_describe_statement<C>(&self, client: &mut C, stmt: &StoredStatement<Statement>) -> PgWireResult<DescribeStatementResponse>
+    async fn do_describe_statement<C>(&self, client: &mut C, stmt: &StoredStatement<Parsed>) -> PgWireResult<DescribeStatementResponse>
     where
         C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
         C::PortalStore: PortalStore<Statement = Self::Statement>,
@@ -1441,12 +1527,12 @@ impl ExtendedQueryHandler for Backend {
     {
         let sess = self.session(client);
         let hints: Vec<Option<DataType>> = stmt.parameter_types.iter().map(hint_from_type).collect();
-        let (params, cols) = sess.session.lock().unwrap_or_else(|e| e.into_inner()).describe(&stmt.statement, &hints).map_err(user_error)?;
+        let (params, cols) = sess.session.lock().unwrap_or_else(|e| e.into_inner()).describe(&stmt.statement.stmt, &hints).map_err(user_error)?;
         let fields = cols.map(|c| field_info(&c, &Format::UnifiedText)).unwrap_or_default();
         Ok(DescribeStatementResponse::new(params.iter().map(pg_type).collect(), fields))
     }
 
-    async fn do_describe_portal<C>(&self, client: &mut C, portal: &Portal<Statement>) -> PgWireResult<DescribePortalResponse>
+    async fn do_describe_portal<C>(&self, client: &mut C, portal: &Portal<Parsed>) -> PgWireResult<DescribePortalResponse>
     where
         C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
         C::PortalStore: PortalStore<Statement = Self::Statement>,
@@ -1455,7 +1541,7 @@ impl ExtendedQueryHandler for Backend {
     {
         let sess = self.session(client);
         let hints: Vec<Option<DataType>> = portal.statement.parameter_types.iter().map(hint_from_type).collect();
-        let (_, cols) = sess.session.lock().unwrap_or_else(|e| e.into_inner()).describe(&portal.statement.statement, &hints).map_err(user_error)?;
+        let (_, cols) = sess.session.lock().unwrap_or_else(|e| e.into_inner()).describe(&portal.statement.statement.stmt, &hints).map_err(user_error)?;
         let fields = cols.map(|c| field_info(&c, &portal.result_column_format)).unwrap_or_default();
         Ok(DescribePortalResponse::new(fields))
     }
@@ -1697,6 +1783,16 @@ async fn serve() {
         Some(d) => eprintln!("data directory {} (checkpoint {}, csn {})", d.display(), st.checkpoint, st.last_csn),
         None => eprintln!("in-memory mode: nothing is written to disk"),
     }
+    let known = |name: &str, value: String| rustyelephant_core::guc::server_has(name, value, "command line");
+    known("port", args.port.to_string());
+    known("listen_addresses", args.host.clone());
+    if let Some(d) = &args.data {
+        let d = d.canonicalize().unwrap_or_else(|_| d.clone());
+        known("data_directory", d.display().to_string());
+        known("hba_file", d.join("pg_hba.conf").display().to_string());
+    }
+    let dir = args.data.clone();
+    let _ = rustyelephant_core::sysfuncs::HBA_RULES.set(Box::new(move || hba::listing(dir.as_deref())));
     let backend = Arc::new(Backend { db: db.clone(), parser: Arc::new(OxideQueryParser), pid_gen: RandomPidSecretKeyGenerator::default(), interrupts: Default::default(), connections: Default::default(), dir: args.data.clone(), secret: rustyelephant_core::scram::random(), sessions: Default::default() });
     let connections = backend.connections.clone();
     let factory = Arc::new(Factory { backend });

@@ -202,10 +202,15 @@ impl<'c> Analyzer<'c> {
                     Some((f, types)) => Some(crate::functions::Call::new(self.cat, f, types)?),
                     None => None,
                 };
+                let system = match &node {
+                    Node::FuncExpr { funcid, .. } => crate::sysfuncs::columns(*funcid),
+                    _ => None,
+                };
                 let mut fcols: Vec<(String, DataType)> = match (JsonSrf::from_src(name), ty) {
                     _ if user.as_ref().is_some_and(|c| c.columns.is_some()) => user.iter().flat_map(|c| c.columns.clone().unwrap_or_default()).enumerate().map(|(i, (n, t))| (named(i, &n), t)).collect(),
                     (_, t) if user.as_ref().is_some_and(|c| c.value_name().is_some()) => vec![(named(0, user.as_ref().and_then(|c| c.value_name()).unwrap_or_default()), t)],
                     (Some(JsonSrf::Each { jsonb, text }), _) => JsonSrf::each_desc(jsonb, text).into_iter().enumerate().map(|(i, (n, t))| (named(i, &n), t)).collect(),
+                    (_, DataType::Record) if system.is_some() => system.unwrap_or_default().iter().enumerate().map(|(i, (n, t))| (named(i, n), t.clone())).collect(),
                     (_, DataType::Record) => return Err(unsupported("a record-returning function in FROM")),
                     (Some(JsonSrf::ArrayElements { .. }), t) => vec![(named(0, "value"), t)],
                     (_, t) => vec![(named(0, &refname), t)],

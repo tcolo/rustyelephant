@@ -12,6 +12,7 @@ pub mod namespace;
 pub mod parse_coerce;
 pub mod parse_func;
 pub mod parse_oper;
+pub mod sysviews;
 
 use std::collections::HashMap;
 use std::sync::OnceLock;

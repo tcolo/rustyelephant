@@ -96,6 +96,7 @@ const SUPERUSER: &[&str] = &[
 /// set_config_with_handle(): may this role set the parameter?
 pub fn check_permission(name: &str, sec: &crate::acl::Security, role: u32) -> crate::error::PgResult<()> {
     let name = name.to_lowercase();
+    crate::guc::check_context(&name)?;
     if SUPERUSER.binary_search(&name.as_str()).is_ok() && !sec.is_superuser(role) {
         return Err(crate::error::PgError::new(crate::error::code::INSUFFICIENT_PRIVILEGE, format!("permission denied to set parameter \"{name}\"")));
     }
