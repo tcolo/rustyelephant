@@ -151,6 +151,8 @@ pub struct Btrees {
     unions: HashMap<PageId, Vec<Option<Vec<Union>>>>,
     /// pages loaded from storage (statistics)
     pub loads: u64,
+    /// the page to split got its last tuple: only that goes to a new page
+    append: bool,
 }
 
 fn io_err(e: std::io::Error) -> PgError {
@@ -601,7 +603,10 @@ impl Btrees {
             p.dirty = true;
             let Body::Leaf(items) = &mut p.body else { unreachable!() };
             let pos = items.binary_search_by(|x| cmp_keys(&x.key, &t.key)).unwrap_err();
+            let last = pos == items.len();
             items.insert(pos, t);
+            // chunks of large values come one after the other
+            self.append = last && tree & super::toast::TOAST != 0;
         }
         if self.page(leaf).size() <= PAGE_USABLE {
             return Ok(());
@@ -658,11 +663,16 @@ impl Btrees {
 
     /// Split an overfull page and propagate separators upward.
     fn split(&mut self, tree: TreeId, mut path: Vec<(PageId, usize)>, mut pid: PageId) -> PgResult<()> {
+        let append = std::mem::take(&mut self.append);
         loop {
             let (sep, right_body) = {
                 let p = self.page_mut(pid);
                 p.dirty = true;
                 match &mut p.body {
+                    Body::Leaf(items) if append && items.len() > 1 => {
+                        let right = items.split_off(items.len() - 1);
+                        (right[0].key.clone(), Body::Leaf(right))
+                    }
                     Body::Leaf(items) => {
                         // split by size, so both halves fit
                         let total: usize = items.iter().map(|t| t.size()).sum();

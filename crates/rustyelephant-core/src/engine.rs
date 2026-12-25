@@ -5309,6 +5309,16 @@ fn index_unique_violation(t: &Table, i: &Index, vals: &[Datum]) -> PgError {
         .with_detail(format!("Key ({})=({}) already exists.", indexing::key_names(t, i), format_row(vals)))
 }
 
+/// _bt_check_third_page(), with the limit that this storage has
+fn entry_fits(i: &Index, key: &[Datum], included: &Row) -> PgResult<()> {
+    let size = crate::storage::codec::encoded_len(key) + crate::storage::codec::encoded_len(included);
+    if size + 16 > crate::storage::btree::MAX_TUPLE {
+        return Err(PgError::new("54000", format!("index row size {size} exceeds maximum {} for index \"{}\"", crate::storage::btree::MAX_TUPLE - 16, i.name))
+            .with_hint("Values larger than half a page cannot be indexed.\nConsider a function index of an MD5 hash of the value, or use full text indexing."));
+    }
+    Ok(())
+}
+
 /// Add an entry to an index, enforcing uniqueness against the latest
 /// entries: a live one is a violation; one written by a running transaction
 /// means "wait for it".
@@ -5324,8 +5334,10 @@ fn add_entry(storage: &Storage, txn: &Txn, t: &Table, i: &Index, key: &[Datum], 
         _ if i.unique && i.may_repeat(&vals) => Some(KeyRange { lo: Some((vals.clone(), true)), hi: Some((vals.clone(), true)), ..Default::default() }),
         _ => None,
     };
+    let (entry, included) = (index_entry(vals.clone(), key), indexing::included(i, row));
+    entry_fits(i, &entry, &included)?;
     if let Some(range) = range {
-        return match storage.insert_unless(txn, i.oid, index_entry(vals.clone(), key), indexing::included(i, row), &range)? {
+        return match storage.insert_unless(txn, i.oid, entry, included, &range, true)? {
             Ok(_) => Ok(()),
             Err((_, Some(h))) => {
                 storage.wait_error(txn, h);
@@ -5335,7 +5347,7 @@ fn add_entry(storage: &Storage, txn: &Txn, t: &Table, i: &Index, key: &[Datum], 
             Err(_) => Err(index_unique_violation(t, i, &vals)),
         };
     }
-    storage.write(txn, i.oid, index_entry(vals, key), WriteMode::Insert, Some(indexing::included(i, row)))?;
+    storage.write_entry(txn, i.oid, entry, included)?;
     Ok(())
 }
 
@@ -5346,7 +5358,7 @@ fn insert_row(storage: &Storage, txn: &Txn, t: &Table, key: &[Datum], row: &Row)
     if let Some((u, m)) = u.and_then(|u| Some((u, u.more.as_deref()?))) {
         crate::exclusion::not_empty(t, &u.columns, Some(m), key)?;
         if let Some(range) = crate::exclusion::conflicts(m, key) {
-            return match storage.insert_unless(txn, t.oid, key.to_vec(), row.clone(), &range)? {
+            return match storage.insert_unless(txn, t.oid, key.to_vec(), row.clone(), &range, false)? {
                 Ok(_) => Ok(()),
                 Err((_, Some(h))) => {
                     storage.wait_error(txn, h);
@@ -5457,7 +5469,9 @@ pub(crate) fn fill_index(storage: &Storage, txn: &Txn, by: By, t: &Table, idx: &
                 .with_detail(format!("Key ({})=({}) is duplicated.", indexing::key_names(t, idx), format_row(&vals))));
         }
         crate::exclusion::not_empty(t, &idx.columns, idx.more.as_deref(), &vals)?;
-        storage.write(txn, idx.oid, index_entry(vals, key), WriteMode::Insert, Some(indexing::included(idx, row)))?;
+        let (entry, included) = (index_entry(vals, key), indexing::included(idx, row));
+        entry_fits(idx, &entry, &included)?;
+        storage.write_entry(txn, idx.oid, entry, included)?;
     }
     // IndexCheckExclusion(): each row against the whole index
     if let Some(m) = idx.more.as_deref().filter(|m| m.excludes()) {

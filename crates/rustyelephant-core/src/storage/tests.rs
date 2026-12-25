@@ -606,3 +606,177 @@ fn points_come_in_the_order_of_their_distances() {
     }
     fs::remove_dir_all(&dir).unwrap();
 }
+
+// ----------------------------------------------------------------------
+// Large values
+// ----------------------------------------------------------------------
+
+/// Text that does not compress, the same for the same seed
+fn noise(seed: u64, n: usize) -> String {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            char::from(33 + (x % 90) as u8)
+        })
+        .collect()
+}
+
+/// How many chunks there are, counting those that are deleted
+fn chunks(s: &Storage, tree: TreeId) -> usize {
+    let mut n = 0;
+    let mut g = s.lock();
+    if g.bt.has_tree(tree | toast::TOAST) {
+        g.bt.for_each(tree | toast::TOAST, &mut |_| n += 1).unwrap();
+    }
+    n
+}
+
+/// The chunks that the rows of a tree need
+fn needed(s: &Storage, tree: TreeId) -> usize {
+    let mut n = 0;
+    s.lock()
+        .bt
+        .for_each(tree, &mut |t| {
+            for d in t.row.iter().filter(|_| !t.hdr.deleted) {
+                if let Datum::Stored(v) = d
+                    && let toast::Place::Chunks { size, .. } = v.at
+                {
+                    n += (size as usize).div_ceil(1980);
+                }
+            }
+        })
+        .unwrap();
+    n
+}
+
+#[test]
+fn large_values_have_versions() {
+    let s = mem();
+    setup(&s, 100);
+    let (a, b) = (noise(1, 50_000), noise(2, 70_000));
+    let w = s.begin();
+    s.write(&w, 100, k(1), WriteMode::Insert, Some(row(1, &a))).unwrap();
+    s.commit(w).unwrap();
+    let old = s.begin();
+    let w = s.begin();
+    s.write(&w, 100, k(1), WriteMode::Update, Some(row(1, &b))).unwrap();
+    // several versions in one transaction, and back
+    let m = s.mark(&w);
+    s.write(&w, 100, k(1), WriteMode::Update, Some(row(1, &noise(3, 9_000)))).unwrap();
+    s.write(&w, 100, k(1), WriteMode::Delete, None).unwrap();
+    s.write(&w, 100, k(1), WriteMode::Insert, Some(row(1, &noise(4, 9_000)))).unwrap();
+    assert_eq!(values(&s, &w, 100), vec![(1, noise(4, 9_000))]);
+    s.rollback_to(&w, m).unwrap();
+    assert_eq!(values(&s, &w, 100), vec![(1, b.clone())]);
+    assert_eq!(values(&s, &old, 100), vec![(1, a.clone())]);
+    s.commit(w).unwrap();
+    assert_eq!(values(&s, &old, 100), vec![(1, a)]);
+    s.commit(old).unwrap();
+    // an update that leaves the value alone writes no chunks
+    let before = chunks(&s, 100);
+    let w = s.begin();
+    let mut r = row(1, &b);
+    r[0] = Datum::Int8(7);
+    s.write(&w, 100, k(1), WriteMode::Update, Some(r)).unwrap();
+    assert_eq!(w.done.borrow().ops.len(), 1);
+    s.commit(w).unwrap();
+    assert_eq!(chunks(&s, 100), before);
+}
+
+/// Transactions with large values against a model of them, with old
+/// snapshots, savepoints, rollbacks, checkpoints and crashes
+#[test]
+fn large_values_against_a_model() {
+    type Model = BTreeMap<i64, String>;
+    for seed in 1..=6u64 {
+        let dir = tmpdir(&format!("toast{seed}"));
+        let open = || Storage::open(Some(&dir), Options { max_pages: 40, ..Options::default() }).unwrap();
+        let mut s = open();
+        setup(&s, 100);
+        let mut model: Model = BTreeMap::new();
+        let mut x = seed.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 8) % n
+        };
+        let mut readers: Vec<(Txn, Model)> = vec![];
+        for step in 0..150 {
+            let w = s.begin();
+            let mut now = model.clone();
+            let mut saved: Option<(Mark, Model)> = None;
+            for _ in 0..next(8) {
+                let id = next(12) as i64;
+                let text = match next(5) {
+                    0 => "small".into(),
+                    1 => "abc".repeat(next(60_000) as usize),
+                    2 => noise(next(1 << 40), 1500 + next(1500) as usize),
+                    _ => noise(next(1 << 40), next(60_000) as usize),
+                };
+                match (next(10), now.contains_key(&id)) {
+                    (0, _) => saved = Some((s.mark(&w), now.clone())),
+                    (1, _) => {
+                        if let Some((m, old)) = saved.take() {
+                            s.rollback_to(&w, m).unwrap();
+                            now = old;
+                        }
+                    }
+                    (2 | 3, true) => {
+                        s.write(&w, 100, k(id), WriteMode::Delete, None).unwrap();
+                        now.remove(&id);
+                    }
+                    (_, there) => {
+                        s.write(&w, 100, k(id), if there { WriteMode::Update } else { WriteMode::Insert }, Some(row(id, &text))).unwrap();
+                        now.insert(id, text);
+                    }
+                }
+            }
+            let all = |m: &Model| m.iter().map(|(k, v)| (*k, v.clone())).collect::<Vec<_>>();
+            assert_eq!(values(&s, &w, 100), all(&now), "seed {seed}, step {step}");
+            for (r, m) in &readers {
+                assert_eq!(values(&s, r, 100), all(m), "seed {seed}, step {step}");
+            }
+            if next(3) == 0 {
+                s.abort(w).unwrap();
+            } else {
+                s.commit(w).unwrap();
+                model = now;
+            }
+            match next(12) {
+                0 | 1 => readers.push((s.begin(), model.clone())),
+                2 | 3 if !readers.is_empty() => s.commit(readers.remove(next(readers.len() as u64) as usize).0).unwrap(),
+                4 => s.checkpoint().unwrap(),
+                5 => {
+                    // a crash: running transactions are lost
+                    for (r, _) in readers.drain(..) {
+                        r.ended.set(true);
+                    }
+                    drop(s);
+                    s = open();
+                    let r = s.begin();
+                    assert_eq!(values(&s, &r, 100), all(&model), "seed {seed}, step {step}, after a crash");
+                    s.commit(r).unwrap();
+                }
+                _ => {}
+            }
+        }
+        for (r, _) in readers.drain(..) {
+            s.commit(r).unwrap();
+        }
+        // nothing is left behind (what a page keeps for others goes with the
+        // next change of the page or checkpoint)
+        s.checkpoint().unwrap();
+        assert_eq!(chunks(&s, 100), needed(&s, 100), "seed {seed}");
+        let t = s.begin();
+        s.drop_tree(&t, 100);
+        s.commit(t).unwrap();
+        s.checkpoint().unwrap();
+        assert!(!Btrees::tree_path(&dir, 100 | toast::TOAST).exists());
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

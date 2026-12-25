@@ -265,6 +265,11 @@ pub fn var_size(d: &Datum) -> usize {
         }
         Datum::Text(s) => 4 + s.len(),
         Datum::Bytea(b) => 4 + b.len(),
+        // compressed, or a TOAST pointer (18 bytes, once its header is short)
+        Datum::Stored(s) => match &s.at {
+            crate::storage::toast::Place::Row(b) => 8 + b.len(),
+            crate::storage::toast::Place::Chunks { .. } => 21,
+        },
         Datum::Geo(g) => crate::adt::geo::size(g),
         Datum::Bit(_) => 8 + d.to_text().map_or(0, |s| s.len().div_ceil(8)),
         Datum::Array(a) => {

@@ -92,6 +92,8 @@ const T_RECORD: u8 = 21;
 const T_RANGE: u8 = 24;
 const T_MULTIRANGE: u8 = 25;
 const T_GEO: u8 = 27;
+/// a large value: compressed here, or in chunks
+const T_STORED: u8 = 28;
 
 /// A range: its flags, and the bounds it has
 fn encode_span(out: &mut Vec<u8>, s: Option<&(crate::adt::rangetypes::Bound, crate::adt::rangetypes::Bound)>) {
@@ -221,6 +223,19 @@ pub fn encode_datum(out: &mut Vec<u8>, d: &Datum) {
             out.extend_from_slice(&(m.ranges.len() as u32).to_le_bytes());
             m.ranges.iter().for_each(|r| encode_span(out, Some(r)));
         }
+        Datum::Stored(s) => {
+            use super::toast::Place;
+            out.push(T_STORED);
+            put_u32(out, s.raw);
+            out.push(s.pglz as u8 | (matches!(s.at, Place::Chunks { .. }) as u8) << 1);
+            match &s.at {
+                Place::Row(b) => put_bytes(out, b),
+                Place::Chunks { version, size } => {
+                    put_u32(out, *version);
+                    put_u32(out, *size);
+                }
+            }
+        }
         // (what is stored is of a composite type, never anonymous)
         Datum::Record(r) => {
             out.push(T_RECORD);
@@ -299,6 +314,13 @@ pub fn decode_datum(r: &mut Reader) -> Option<Datum> {
             }
             Datum::Array(std::sync::Arc::new(crate::types::ArrayVal { lower, items, elem_oid, vector, dims }))
         }
+        T_STORED => {
+            use super::toast::{Place, Stored};
+            let raw = r.u32()?;
+            let f = r.u8()?;
+            let at = if f & 2 != 0 { Place::Chunks { version: r.u32()?, size: r.u32()? } } else { Place::Row(r.bytes()?.to_vec()) };
+            Datum::Stored(std::sync::Arc::new(Stored { raw, pglz: f & 1 != 0, at }))
+        }
         T_BIT => {
             let len = u32::from_le_bytes(r.take(4)?.try_into().ok()?) as usize;
             let bytes = r.take(len.div_ceil(8))?.to_vec();
@@ -359,6 +381,10 @@ pub fn encoded_len(row: &[Datum]) -> usize {
             Datum::Record(r) => 5 + encoded_len(&r.vals),
             Datum::Bit(v) => 5 + v.bytes.len(),
             Datum::Bytea(v) => 5 + v.len(),
+            Datum::Stored(s) => match &s.at {
+                super::toast::Place::Row(b) => 10 + b.len(),
+                super::toast::Place::Chunks { .. } => 14,
+            },
             Datum::Geo(g) => 9 + crate::adt::geo::size(g),
             Datum::Jsonb(j) => j.size(),
             Datum::JsonPath(p) => 5 + p.to_stored().len(),
