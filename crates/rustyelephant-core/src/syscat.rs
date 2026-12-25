@@ -2469,6 +2469,10 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
         }
         (PC, "pg_locks") => {
             use crate::storage::LockTarget;
+            // the lock of the query itself
+            if let Some(d) = RELS.iter().find(|d| d.schema == PC && d.name == "pg_locks") {
+                push(vec![("locktype", t("relation")), ("database", o(DATABASE_OID)), ("relation", o(d.oid)), ("pid", i4(sess.pid as i64)), ("mode", t("AccessShareLock")), ("granted", b(true)), ("fastpath", b(true))]);
+            }
             let locks = sess.seq.as_ref().map(|s| s.db.storage.list_locks()).unwrap_or_default();
             for l in locks {
                 let mut r = vec![("database", o(DATABASE_OID)), ("pid", i4(l.pid as i64)), ("mode", t(l.mode.name())), ("granted", b(l.granted)), ("fastpath", b(false))];
@@ -3118,7 +3122,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
 
 /// relhastriggers: foreign keys are triggers too
 fn has_triggers(cat: &Catalog, oid: u32, t: Option<&Table>) -> bool {
-    cat.triggers.contains_key(&oid) || t.is_some_and(|t| !t.fkeys.is_empty() || !cat.referencing(&t.name).is_empty())
+    cat.triggers.contains_key(&oid) || t.is_some_and(|t| t.checks_later() || !cat.referencing(&t.name).is_empty())
 }
 
 fn info_column(db: &str, schema: &str, table: &str, pos: usize, name: &str, ty: &DataType, nullable: bool, default: Option<String>) -> Vec<(&'static str, Datum)> {
@@ -3730,7 +3734,13 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             match f {
                 F::AdvisoryLock { shared, session, wait } => {
                     let got = storage.lock_advisory(txn, target, shared, session, wait)?;
-                    if wait { t("") } else { b(got) }
+                    match ty {
+                        _ if !wait => b(got),
+                        // (void is 0 to a function that is said to return a number)
+                        DataType::Int4 => Datum::Int4(0),
+                        DataType::Int8 => Datum::Int8(0),
+                        _ => t(""),
+                    }
                 }
                 F::AdvisoryUnlock { shared } => {
                     let done = storage.unlock_advisory(txn, target, shared);

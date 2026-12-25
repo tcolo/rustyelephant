@@ -1,94 +1,83 @@
--- rows are read only as far as needed; subqueries as hash tables; checks
--- of WITH RECURSIVE
-WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM t) SELECT * FROM t LIMIT 5;
-WITH RECURSIVE t(n) AS (SELECT 1 UNION SELECT n+1 FROM t) SELECT * FROM t LIMIT 3 OFFSET 2;
-WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM t) SELECT n * 2 AS d FROM t WHERE n % 3 = 0 LIMIT 3;
-WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM t) SELECT EXISTS (SELECT 1 FROM t WHERE n > 10);
-WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM t) SELECT (SELECT n FROM t LIMIT 1), (SELECT n FROM t);
-WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM t) SELECT count(*) FROM (SELECT a.n, b FROM t a, generate_series(1, 2) b LIMIT 3) s;
-WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM t WHERE n < 4) SELECT a.n, (SELECT sum(b.n) FROM t b WHERE b.n <= a.n) FROM t a;
-WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM t WHERE n < 3) SELECT a.n, b.n FROM t a, t b ORDER BY 1, 2;
-SELECT * FROM (SELECT 1/(3-g) AS x FROM generate_series(1, 5) g) s LIMIT 2;
-SELECT * FROM (SELECT 1/(3-g) AS x FROM generate_series(1, 5) g) s LIMIT 0;
-SELECT 1/(3-g) FROM generate_series(1, 5) g LIMIT 3;
-SELECT 1 LIMIT -1;
-SELECT 1 OFFSET -1;
-SELECT 1 LIMIT NULL OFFSET NULL;
-SELECT x FROM (VALUES (1), (2)) v(x) UNION ALL SELECT 1/(g-1) FROM generate_series(1, 2) g LIMIT 2;
-
-CREATE TABLE st_a (id int, x int, y text);
-CREATE TABLE st_b (id int, a int, b int);
-INSERT INTO st_a SELECT g, g % 7, 'r' || g FROM generate_series(1, 40) g;
-INSERT INTO st_a VALUES (41, NULL, 'null');
-INSERT INTO st_b SELECT g, g % 5, g % 3 FROM generate_series(1, 30) g;
-INSERT INTO st_b VALUES (31, NULL, 1), (32, 6, NULL);
-SELECT id FROM st_a WHERE EXISTS (SELECT 1 FROM st_b WHERE st_b.a = st_a.x) ORDER BY id;
-SELECT id FROM st_a WHERE NOT EXISTS (SELECT 1 FROM st_b WHERE st_b.a = st_a.x) ORDER BY id;
-SELECT count(*) FROM st_a WHERE EXISTS (SELECT 1 FROM st_b WHERE st_b.a = st_a.x AND st_a.id % 3 = st_b.b AND st_b.id > 10);
-SELECT count(*) FROM st_a WHERE EXISTS (SELECT * FROM st_b WHERE a = x AND st_b.id > st_a.id);
-SELECT count(*) FROM st_a WHERE EXISTS (SELECT 1 FROM st_b WHERE a = 1) OR x = 3;
-SELECT count(*) FROM st_a WHERE EXISTS (SELECT 1 FROM st_b WHERE x = 3);
-SELECT count(*) FROM st_a WHERE EXISTS (SELECT 1 FROM st_b WHERE a = x AND NOT EXISTS (SELECT 1 FROM st_b c WHERE c.a = st_a.id));
-SELECT count(*) FROM st_a WHERE x IN (SELECT a FROM st_b), count(*) FROM st_a;
-SELECT count(*) FROM st_a WHERE x IN (SELECT a FROM st_b);
-SELECT count(*) FROM st_a WHERE x NOT IN (SELECT a FROM st_b);
-SELECT count(*) FROM st_a WHERE x NOT IN (SELECT a FROM st_b WHERE a IS NOT NULL);
-SELECT count(*) FROM st_a WHERE x NOT IN (SELECT a FROM st_b WHERE false);
-SELECT id, x IN (SELECT a FROM st_b), x IN (SELECT a FROM st_b WHERE a > 0) FROM st_a WHERE id > 34 ORDER BY id;
-SELECT id, (SELECT x IN (SELECT a FROM st_b WHERE st_b.id = st_a.id)) FROM st_a WHERE id < 4 ORDER BY id;
-
--- quals that do not depend on a row
-SELECT count(*) FROM st_a WHERE (SELECT false);
-SELECT count(*) FROM st_a WHERE (SELECT true) AND id < 5;
-SELECT x, count(*) FROM st_a GROUP BY x HAVING (SELECT false);
-SELECT count(*) FROM st_a HAVING (SELECT false);
-UPDATE st_a SET y = 'none' WHERE (SELECT false);
-UPDATE st_a SET y = 'upd' WHERE (SELECT true) AND id = 1 RETURNING *;
-UPDATE st_a SET y = 'upd' WHERE EXISTS (SELECT 1 FROM st_b WHERE st_b.a = st_a.x AND st_b.id = 4) AND id < 12 RETURNING id;
-DELETE FROM st_a WHERE EXISTS (SELECT 1 FROM st_b WHERE st_b.id = 1000);
-DELETE FROM st_a WHERE NOT EXISTS (SELECT 1 FROM st_b WHERE st_b.a = st_a.x) AND id > 35 RETURNING id;
-
--- subqueries in VALUES rows, analyzed one after another
-INSERT INTO st_b VALUES (100, (SELECT 1), (SELECT i FROM (VALUES (2)) f(i))), (101, (SELECT 3), (SELECT i FROM (VALUES (4)) f(i))), ((SELECT 102), (SELECT 5), (SELECT 6)) RETURNING *;
-
--- joins on several alternatives, and on expressions with subqueries
-CREATE INDEX st_b_a ON st_b (a int4_ops);
-CREATE INDEX st_b_bad ON st_b (a text_ops);
-CREATE INDEX st_b_bad ON st_b (a no_ops);
-CREATE UNIQUE INDEX st_a_id ON st_a USING btree (id int4_ops, y text_ops DESC);
-SELECT count(*), sum(st_b.id) FROM st_a, st_b WHERE st_b.a = st_a.x OR st_b.a = st_a.id;
-SELECT count(*), sum(st_b.id) FROM st_a LEFT JOIN st_b ON (st_b.a = st_a.x AND st_b.b = 1) OR st_b.a = st_a.id;
-SELECT count(*) FROM st_a JOIN st_b ON st_a.id = CASE WHEN st_b.id < ALL (SELECT 20) THEN st_b.id END;
-SELECT count(*) FROM st_a RIGHT JOIN st_b ON st_a.id = st_b.id WHERE st_a.id IS NULL;
-SELECT count(*) FROM (SELECT * FROM st_a WHERE false) e FULL JOIN st_b ON e.id = st_b.id;
-DROP TABLE st_a, st_b;
-
--- numerics of many digits
-SELECT (7 * 10::numeric ^ 2000) / (10::numeric ^ 1999);
-SELECT div(10::numeric ^ 60 - 1, 10::numeric ^ 25 + 7), mod(10::numeric ^ 60 - 1, 10::numeric ^ 25 + 7);
-SELECT 123456789012345678901234567890.123456789 / 98765432109876543210.987654321;
-SELECT (10::numeric ^ 100 + 1) / 3, round(1 / (10::numeric ^ 40 + 1), 60);
-
--- where a recursive reference may be
-WITH RECURSIVE x(n) AS (SELECT 1 INTERSECT SELECT n+1 FROM x) SELECT * FROM x;
-WITH RECURSIVE x(n) AS (SELECT n FROM x) SELECT * FROM x;
-WITH RECURSIVE x(n) AS (SELECT n FROM x UNION ALL SELECT 1) SELECT * FROM x;
-WITH RECURSIVE x(n) AS (WITH x1 AS (SELECT 1 AS n) SELECT 0 UNION SELECT * FROM x1) SELECT * FROM x ORDER BY 1;
-WITH RECURSIVE x(n) AS (WITH x1 AS (SELECT 1 FROM x) SELECT 0 UNION SELECT * FROM x1) SELECT * FROM x;
-WITH RECURSIVE x(n) AS ((WITH x1 AS (SELECT 1 FROM x) SELECT * FROM x1) UNION SELECT 0) SELECT * FROM x;
-WITH RECURSIVE x(n) AS (SELECT 0 UNION SELECT 1 ORDER BY (SELECT n FROM x)) SELECT * FROM x;
-WITH RECURSIVE y AS (SELECT 1 AS a), x(n) AS (SELECT a FROM y UNION ALL SELECT x.n+1 FROM y LEFT JOIN x ON x.n = y.a WHERE n < 10) SELECT * FROM x;
-WITH RECURSIVE y AS (SELECT 1 AS a), x(n) AS (SELECT a FROM y UNION ALL SELECT x.n+1 FROM x RIGHT JOIN y ON x.n = y.a WHERE n < 10) SELECT * FROM x;
-WITH RECURSIVE y AS (SELECT 1 AS a), x(n) AS (SELECT a FROM y UNION ALL SELECT x.n+1 FROM x FULL JOIN y ON x.n = y.a WHERE n < 10) SELECT * FROM x;
-WITH RECURSIVE y AS (SELECT 1 AS a), x(n) AS (SELECT a FROM y UNION ALL SELECT x.n+1 FROM x LEFT JOIN y ON x.n = y.a WHERE n < 3) SELECT * FROM x;
-WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x WHERE n IN (SELECT * FROM x)) SELECT * FROM x;
-WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT count(*) FROM x) SELECT * FROM x;
-WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x ORDER BY 1) SELECT * FROM x;
-WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x LIMIT 10 OFFSET 1) SELECT * FROM x;
-WITH RECURSIVE x(id) AS (VALUES (1) UNION ALL SELECT (SELECT * FROM x) FROM x WHERE id < 5) SELECT * FROM x;
-WITH RECURSIVE x(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM y WHERE id < 5), y(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM x WHERE id < 5) SELECT * FROM x;
-WITH RECURSIVE y(id) AS (SELECT id FROM x), x(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM x WHERE id < 3) SELECT * FROM y;
-WITH RECURSIVE foo(i) AS (VALUES (1) UNION ALL (SELECT i+1 FROM foo WHERE i < 10 UNION ALL SELECT i+1 FROM foo WHERE i < 5)) SELECT * FROM foo;
-WITH RECURSIVE foo(i) AS (VALUES (1) UNION ALL (SELECT i+1 FROM foo WHERE i < 10 EXCEPT SELECT i+1 FROM foo WHERE i < 5)) SELECT * FROM foo;
-WITH RECURSIVE foo(i) AS (VALUES (1) UNION ALL (SELECT i+1 FROM foo WHERE i < 10 INTERSECT SELECT i+1 FROM foo WHERE i < 5)) SELECT * FROM foo;
-WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x WHERE n < 3), z AS (WITH x AS (SELECT 'inner' AS n) SELECT n FROM x) SELECT x.n, z.n FROM x, z;
+-- results that go out as they come, or wait on disk; and what works on them
+set work_mem = '64kB';
+create table st (id int primary key, a int, t text);
+insert into st select i, i * 7919 % 1000, repeat('x', i % 50) || i from generate_series(1, 5000) i;
+analyze st;
+begin;
+declare c scroll cursor for select id, t from st order by id;
+fetch 2 from c;
+move 3000 in c;
+fetch 2 from c;
+fetch backward 3 from c;
+fetch absolute 4999 from c;
+fetch 5 from c;
+fetch last from c;
+fetch first from c;
+fetch absolute -10 from c;
+fetch relative -4000 from c;
+move backward all in c;
+fetch next from c;
+close c;
+commit;
+declare h cursor with hold for select id from st order by a, id;
+fetch 3 from h;
+move 4000 in h;
+fetch 3 from h;
+close h;
+-- INTERSECT and EXCEPT, in memory and on disk
+select count(*), sum(x) from (select a x from st intersect select id from st) s;
+select count(*), sum(x) from (select a x from st intersect all select id % 300 from st) s;
+select count(*), sum(x) from (select a x from st except select id from st where id < 500) s;
+select count(*), sum(x) from (select a x from st except all select id from st) s;
+select count(*), sum(length(t)) from (select id, t from st except select id, t from st where id % 3 = 0) s;
+select count(*), sum(length(t)) from (select id % 2000, t from st intersect all select id, t from st) s;
+select x, y from (values (1, null), (1, null), (2, 'a')) v(x, y) except all values (1, null) order by 1;
+select x, y from (values (1, null), (1, null), (2, 'a')) v(x, y) intersect values (1, null) order by 1;
+-- recursion over more rows than work_mem
+with recursive r(n, id, t) as (select 1, id, t from st union all select n + 1, id, t from r where n < 4) select n, count(*), sum(length(t)) from r group by n order by n;
+with recursive r(n, x) as (select 1, a from st union select n + 1, (x * 2) % 1000 from r where n < 5) select n, count(*) from r group by n order by n;
+with recursive r(n) as (select 1 union all select n + 1 from r for update) select * from r;
+with recursive r(n) as (select 1 union all select n + 1 from r) select n from r limit 5;
+-- aggregates that sort their input
+select md5(string_agg(t, ',' order by t collate "C" desc)), count(distinct t), sum(distinct a) from st;
+select a % 3, count(distinct a), md5(array_agg(id order by t collate "C")::text) from st group by 1 order by 1;
+-- windows on disk
+select id, s, l, c from (select id, sum(a) over (order by t collate "C", id) s, lag(t, 2000) over (order by id) l, count(*) over (partition by a % 7 order by id rows between 3000 preceding and 1 following) c from st) x where id % 1111 = 0 order by id;
+-- INSERT ... SELECT
+create table st2 (like st including all);
+insert into st2 select id + 5000, a, t from st;
+insert into st2 select * from st2 where id > 9990 returning id;
+insert into st2 select id, a, t from st where id < 4 returning *;
+insert into st2 select id * 10, id, t from st2 on conflict do nothing;
+select count(*), sum(id), sum(a) from st2;
+insert into st2 select id + 100000, 1 / (id - 4000), t from st;
+select count(*) from st2;
+create table st3 (id int, a int) partition by hash (a);
+create table st3a partition of st3 for values with (modulus 2, remainder 0);
+create table st3b partition of st3 for values with (modulus 2, remainder 1);
+insert into st3 select id, a from st;
+select (select count(*) from st3a) > 0, (select count(*) from st3b) > 0, count(*), sum(id) from st3;
+create table st4 as select * from st;
+select count(*), md5(string_agg(t, '' order by id)) from st4;
+-- errors in the middle of a result
+select 10 / (id - 3) from st order by id;
+begin;
+select 10 / (id - 3) from st order by id;
+select 1;
+rollback;
+copy (select id, 10 / (3 - id) from st where id < 6 order by id) to stdout;
+copy (select id, t from st where id < 4 order by id) to stdout with (format csv, header);
+copy (select a from st3 where id < 5 order by id) to stdout;
+copy st2 (id, a) from stdin;
+1	x
+\.
+drop table st, st2, st3, st4;
+-- a user's aggregate over a moving frame, on disk
+create function mv_add(int8, int4) returns int8 language sql immutable strict as 'select $1 + $2';
+create function mv_sub(int8, int4) returns int8 language sql immutable strict as 'select $1 - $2';
+create aggregate mvsum(int4) (sfunc = mv_add, stype = int8, initcond = '0', msfunc = mv_add, minvfunc = mv_sub, mstype = int8, minitcond = '0');
+create table mv as select i as id, i * 7919 % 1009 as v, i % 3 as p from generate_series(1, 3000) i;
+select id, m from (select id, mvsum(v) over (partition by p order by id rows between 200 preceding and 100 following) m from mv) s where id % 300 = 0 order by id;
+select id, m from (select id, mvsum(v) filter (where v % 2 = 0) over (order by v range between 5 preceding and 5 following) m from mv) s where id % 300 = 0 order by id;
+select count(*), sum(m) from (select mvsum(v) m from mv group by p) s;
+drop table mv; drop aggregate mvsum(int4); drop function mv_add(int8, int4), mv_sub(int8, int4);

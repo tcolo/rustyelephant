@@ -410,6 +410,12 @@ impl Table {
         self.unique.iter().find(|u| u.primary).map(|u| u.columns.as_slice())
     }
 
+    /// Are new rows looked at again after the statement, for foreign keys or
+    /// deferrable constraints?
+    pub fn checks_later(&self) -> bool {
+        !self.fkeys.is_empty() || self.unique.iter().any(|u| u.deferrable)
+    }
+
     /// The access method of an index, by its name
     pub fn index_method(&self, name: &str) -> u32 {
         let more = match self.indexes.iter().find(|i| i.name == name) {

@@ -569,33 +569,48 @@ fn encode_out(o: &Options, line: Vec<u8>) -> PgResult<Vec<u8>> {
     Ok(out)
 }
 
-/// CopyTo(): the lines (each ends with a newline)
-pub fn copy_to_lines(o: &Options, names: &[String], rows: &[Row], force_quote: &[bool]) -> PgResult<Vec<Vec<u8>>> {
-    if o.format == Format::Binary {
-        return pg_err!(code::FEATURE_NOT_SUPPORTED, "COPY BINARY is not implemented yet");
+/// What COPY TO writes, line by line
+pub struct CopyOut {
+    options: Options,
+    names: Vec<String>,
+    force_quote: Vec<bool>,
+}
+
+impl CopyOut {
+    pub fn new(options: Options, names: Vec<String>, force_quote: Vec<bool>) -> PgResult<CopyOut> {
+        if options.format == Format::Binary {
+            return pg_err!(code::FEATURE_NOT_SUPPORTED, "COPY BINARY is not implemented yet");
+        }
+        if options.format == Format::Json {
+            return pg_err!(code::FEATURE_NOT_SUPPORTED, "COPY FORMAT JSON is not implemented yet");
+        }
+        Ok(CopyOut { options, names, force_quote })
     }
-    if o.format == Format::Json {
-        return pg_err!(code::FEATURE_NOT_SUPPORTED, "COPY FORMAT JSON is not implemented yet");
-    }
-    let csv = o.format == Format::Csv;
-    let single = names.len() == 1;
-    let mut out = Vec::with_capacity(rows.len() + 1);
-    if o.header == Header::True {
+
+    /// The line with the names of the columns
+    pub fn header(&self) -> PgResult<Option<Vec<u8>>> {
+        let o = &self.options;
+        if o.header != Header::True {
+            return Ok(None);
+        }
         let mut line = Vec::new();
-        for (k, n) in names.iter().enumerate() {
+        for (k, n) in self.names.iter().enumerate() {
             if k > 0 {
                 line.push(o.delim);
             }
-            if csv {
-                out_csv(&mut line, n, false, o, single);
+            if o.format == Format::Csv {
+                out_csv(&mut line, n, false, o, self.names.len() == 1);
             } else {
                 out_text(&mut line, n, o.delim);
             }
         }
         line.push(b'\n');
-        out.push(encode_out(o, line)?);
+        encode_out(o, line).map(Some)
     }
-    for r in rows {
+
+    /// CopyOneRowTo()
+    pub fn line(&self, r: &Row) -> PgResult<Vec<u8>> {
+        let o = &self.options;
         let mut line = Vec::new();
         for (k, d) in r.iter().enumerate() {
             if k > 0 {
@@ -604,8 +619,8 @@ pub fn copy_to_lines(o: &Options, names: &[String], rows: &[Row], force_quote: &
             match d.to_text() {
                 None => line.extend_from_slice(o.null_print.as_bytes()),
                 Some(s) => {
-                    if csv {
-                        out_csv(&mut line, &s, force_quote.get(k).copied().unwrap_or(false), o, single);
+                    if o.format == Format::Csv {
+                        out_csv(&mut line, &s, self.force_quote.get(k).copied().unwrap_or(false), o, self.names.len() == 1);
                     } else {
                         out_text(&mut line, &s, o.delim);
                     }
@@ -613,31 +628,69 @@ pub fn copy_to_lines(o: &Options, names: &[String], rows: &[Row], force_quote: &
             }
         }
         line.push(b'\n');
-        out.push(encode_out(o, line)?);
+        encode_out(o, line)
     }
-    Ok(out)
 }
 
-/// The rows and column names a COPY TO sends
-pub fn copy_to_rows(
+/// Where the rows of a COPY TO come from
+pub enum CopySource {
+    Query(crate::plan::Query),
+    /// some columns of a table
+    Table(u32, Vec<usize>),
+    Rows(Vec<Row>),
+}
+
+impl CopySource {
+    /// Can the client have the rows as they come? (see dest.rs)
+    pub fn only_reads(&self, storage: &Storage, txn: &Txn, cat: &Catalog) -> PgResult<bool> {
+        match self {
+            CopySource::Query(q) => crate::engine::TxnRows::new(storage, txn, cat).ready_to_stream(q),
+            CopySource::Table(oid, _) => storage.lock_for_read(txn, *oid).map(|()| true),
+            CopySource::Rows(_) => Ok(false),
+        }
+    }
+
+    pub fn each(self, storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, params: &[Datum], f: &mut dyn FnMut(Row) -> PgResult<()>) -> PgResult<()> {
+        match self {
+            CopySource::Query(q) => {
+                let src = crate::engine::TxnRows::new(storage, txn, cat);
+                crate::exec::for_each_row(&q, &ExecCtx::new(cat, &src, params, info), f)
+            }
+            CopySource::Table(oid, cols) => {
+                let mut after = None;
+                loop {
+                    let (rows, next) = storage.scan_first(txn, oid, after, 500, None)?;
+                    for mut r in rows {
+                        // (a column can be named once)
+                        f(cols.iter().map(|&c| std::mem::replace(&mut r[c], Datum::Null)).collect())?;
+                    }
+                    if next.is_none() {
+                        return Ok(());
+                    }
+                    after = next;
+                }
+            }
+            CopySource::Rows(rows) => rows.into_iter().try_for_each(f),
+        }
+    }
+}
+
+/// The column names of a COPY TO, its rows, and the columns of the table
+pub fn copy_to_source(
     storage: &Storage,
     txn: &Txn,
     cat: &Catalog,
     info: &SessionInfo,
     st: &CopyStmt,
-    params: &[Datum],
     ps: &crate::optimizer::Settings,
-) -> PgResult<(Vec<String>, Vec<Row>, Option<Vec<usize>>)> {
+) -> PgResult<(Vec<String>, CopySource, Option<Vec<usize>>)> {
     if let Some(q) = &st.query {
         let mut b = Binder::new(cat, info, &[]);
         let q = b.bind_select(q)?;
         b.check_rights()?;
         let q = crate::optimizer::optimize_query(q, cat, ps);
-        let src = crate::engine::TxnRows::new(storage, txn, cat);
-        let ctx = ExecCtx::new(cat, &src, params, info);
-        let rows = crate::exec::exec_query(&q, &ctx, None)?;
         let names = q.columns.iter().map(|c| c.name.clone()).collect();
-        return Ok((names, rows, None));
+        return Ok((names, CopySource::Query(q), None));
     }
     let name = st.table.as_ref().unwrap();
     if cat.views.contains_key(name) {
@@ -649,12 +702,11 @@ pub fn copy_to_rows(
         // (`*` has the generated columns too)
         let cols: Vec<usize> = if st.columns.is_empty() { (0..t.columns.len()).collect() } else { cols };
         let q = crate::policy::copy_query(t, &cols);
-        let (names, rows, _) = copy_to_rows(storage, txn, cat, info, &CopyStmt { table: None, query: Some(Box::new(q)), ..st.clone() }, params, ps)?;
+        let (names, rows, _) = copy_to_source(storage, txn, cat, info, &CopyStmt { table: None, query: Some(Box::new(q)), ..st.clone() }, ps)?;
         return Ok((names, rows, Some(cols)));
     }
-    let rows: Vec<Row> = storage.scan(txn, t.oid)?.into_iter().map(|(_, r)| cols.iter().map(|&c| r[c].clone()).collect()).collect();
     let names = cols.iter().map(|&c| t.columns[c].name.clone()).collect();
-    Ok((names, rows, Some(cols)))
+    Ok((names, CopySource::Table(t.oid, cols.clone()), Some(cols)))
 }
 
 pub fn force_quote_flags(o: &Options, t: Option<&Table>, names: &[String], cols: &[usize]) -> PgResult<Vec<bool>> {

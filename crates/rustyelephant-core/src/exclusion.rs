@@ -181,8 +181,10 @@ pub fn enforced<'t>(t: &'t Table, u: &'t UniqueConstraint) -> Option<Enforced<'t
 }
 
 /// The check of a deferrable constraint, after the statement or at COMMIT
-/// (unique_key_recheck())
-pub fn recheck(storage: &Storage, txn: &Txn, t: &Table, u: &UniqueConstraint, vals: &[Datum]) -> PgResult<()> {
+/// (unique_key_recheck()).
+/// `later`: is this key still to be checked itself? PostgreSQL only looks
+/// again at a row that was in conflict when it came, so not at the first one
+pub fn recheck(storage: &Storage, txn: &Txn, t: &Table, u: &UniqueConstraint, vals: &[Datum], later: &dyn Fn(&[Datum]) -> bool) -> PgResult<()> {
     let Some(e) = enforced(t, u) else { return Ok(()) };
     let own = KeyRange { lo: Some((vals.to_vec(), true)), hi: Some((vals.to_vec(), true)), ..Default::default() };
     let same: Vec<Key> = storage.scan_latest_range(txn, e.tree, &own)?.into_iter().filter(|x| x.1.is_none()).map(|x| x.0).collect();
@@ -202,6 +204,9 @@ pub fn recheck(storage: &Storage, txn: &Txn, t: &Table, u: &UniqueConstraint, va
         if let Some(h) = holder {
             storage.wait_error(txn, h);
             return Err(PgError::new(WAIT_SQLSTATE, "key held by another transaction"));
+        }
+        if later(&key[..vals.len()]) {
+            continue;
         }
         if e.more.is_some_and(|m| m.excludes()) {
             return Err(violation(t, &u.name, &e.keys, vals, &key, false));

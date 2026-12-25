@@ -43,6 +43,89 @@ const OP_DELETE: u8 = 2;
 const OP_CREATE: u8 = 3;
 const OP_DROP: u8 = 4;
 
+fn encode_op(p: &mut Vec<u8>, op: &WalOp) {
+    match op {
+        WalOp::Put { tree, key, row } => encode_put(p, *tree, key, row),
+        WalOp::Delete { tree, key } => {
+            p.push(OP_DELETE);
+            codec::put_u32(p, *tree);
+            codec::encode_row(p, key);
+        }
+        WalOp::CreateTree { tree } => {
+            p.push(OP_CREATE);
+            codec::put_u32(p, *tree);
+        }
+        WalOp::DropTree { tree } => {
+            p.push(OP_DROP);
+            codec::put_u32(p, *tree);
+        }
+    }
+}
+
+fn encode_put(p: &mut Vec<u8>, tree: TreeId, key: &Key, row: &Row) {
+    p.push(OP_PUT);
+    codec::put_u32(p, tree);
+    codec::encode_row(p, key);
+    codec::encode_row(p, row);
+}
+
+/// What a transaction has done so far, as its commit record will have it
+#[derive(Debug, Default)]
+pub struct OpLog {
+    /// the tree of each, if it changed a row, and where it ends: in which
+    /// piece, and there
+    ops: Vec<(Option<TreeId>, u32, u32)>,
+    pieces: Vec<Vec<u8>>,
+}
+
+const PIECE: usize = 1 << 16;
+
+impl OpLog {
+    fn add(&mut self, tree: Option<TreeId>, f: impl FnOnce(&mut Vec<u8>)) {
+        // (a large piece grows no more: that would copy it)
+        if self.pieces.last().is_none_or(|p| p.len() > PIECE / 4 * 3) {
+            self.pieces.push(Vec::with_capacity(if self.pieces.is_empty() { 0 } else { PIECE }));
+        }
+        let p = self.pieces.last_mut().expect("just made");
+        f(p);
+        let end = p.len() as u32;
+        self.ops.push((tree, self.pieces.len() as u32 - 1, end));
+    }
+
+    pub fn put(&mut self, tree: TreeId, key: &Key, row: &Row) {
+        self.add(Some(tree), |p| encode_put(p, tree, key, row));
+    }
+
+    pub fn push(&mut self, op: WalOp) {
+        let tree = if let WalOp::Put { tree, .. } | WalOp::Delete { tree, .. } = &op { Some(*tree) } else { None };
+        self.add(tree, |p| encode_op(p, &op));
+    }
+
+    pub fn len(&self) -> usize {
+        self.ops.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    pub fn truncate(&mut self, n: usize) {
+        self.ops.truncate(n);
+        match self.ops.last() {
+            Some(&(_, piece, end)) => {
+                self.pieces.truncate(piece as usize + 1);
+                self.pieces[piece as usize].truncate(end as usize);
+            }
+            None => self.pieces.clear(),
+        }
+    }
+
+    /// The trees in which rows were changed, from the `since`-th change on
+    pub fn trees(&self, since: usize) -> impl Iterator<Item = TreeId> {
+        self.ops[since..].iter().filter_map(|o| o.0)
+    }
+}
+
 pub fn encode(rec: &WalRecord) -> Vec<u8> {
     let mut p = Vec::new();
     match rec {
@@ -51,29 +134,7 @@ pub fn encode(rec: &WalRecord) -> Vec<u8> {
             codec::put_u64(&mut p, *oxid);
             codec::put_u64(&mut p, *csn);
             codec::put_u32(&mut p, ops.len() as u32);
-            for op in ops {
-                match op {
-                    WalOp::Put { tree, key, row } => {
-                        p.push(OP_PUT);
-                        codec::put_u32(&mut p, *tree);
-                        codec::encode_row(&mut p, key);
-                        codec::encode_row(&mut p, row);
-                    }
-                    WalOp::Delete { tree, key } => {
-                        p.push(OP_DELETE);
-                        codec::put_u32(&mut p, *tree);
-                        codec::encode_row(&mut p, key);
-                    }
-                    WalOp::CreateTree { tree } => {
-                        p.push(OP_CREATE);
-                        codec::put_u32(&mut p, *tree);
-                    }
-                    WalOp::DropTree { tree } => {
-                        p.push(OP_DROP);
-                        codec::put_u32(&mut p, *tree);
-                    }
-                }
-            }
+            ops.iter().for_each(|op| encode_op(&mut p, op));
         }
         WalRecord::Seq { tree, col, value } => {
             p.push(R_SEQ);
@@ -190,6 +251,39 @@ impl WalWriter {
         self.pending.extend_from_slice(&b);
     }
 
+    /// A commit record, written at once; if that fails, nothing of it is
+    /// left
+    pub fn commit(&mut self, oxid: Oxid, csn: u64, ops: &OpLog) -> PgResult<()> {
+        self.flush(false)?;
+        let mut p = vec![0; 8];
+        p.push(R_COMMIT);
+        codec::put_u64(&mut p, oxid);
+        codec::put_u64(&mut p, csn);
+        codec::put_u32(&mut p, ops.len() as u32);
+        let len = p.len() - 8 + ops.pieces.iter().map(Vec::len).sum::<usize>();
+        let n = u32::try_from(len).map_err(|_| PgError::new("54000", "the changes of the transaction are too large for one log record").with_detail("Up to 4 GB are possible."))?;
+        let crc = !ops.pieces.iter().fold(codec::crc32c_more(!0, &p[8..]), |crc, x| codec::crc32c_more(crc, x));
+        p[..4].copy_from_slice(&n.to_le_bytes());
+        p[4..8].copy_from_slice(&crc.to_le_bytes());
+        let mut write = || {
+            // (one write for a small one)
+            match &ops.pieces[..] {
+                [x] => {
+                    p.extend_from_slice(x);
+                    self.file.write_all(&p)
+                }
+                many => std::iter::once(&p).chain(many).try_for_each(|x| self.file.write_all(x)),
+            }
+        };
+        if let Err(e) = write() {
+            let _ = self.file.set_len(self.size);
+            let _ = self.file.seek(SeekFrom::Start(self.size));
+            return Err(io_err(e));
+        }
+        self.size += len as u64 + 8;
+        Ok(())
+    }
+
     /// Write buffered records; with `durable` also fdatasync.
     pub fn flush(&mut self, durable: bool) -> PgResult<()> {
         if !self.pending.is_empty() {
@@ -207,6 +301,33 @@ impl WalWriter {
 mod tests {
     use super::*;
     use crate::types::Datum;
+
+    /// what a transaction logs piece by piece is the same record
+    #[test]
+    fn commit_in_pieces() {
+        let path = std::env::temp_dir().join(format!("re-wal-pieces-{}", std::process::id()));
+        let mut w = WalWriter::open(&path, 0).unwrap();
+        let mut all = vec![];
+        for n in [1, 3, 5000] {
+            let mut log = OpLog::default();
+            let ops: Vec<WalOp> = (0..n).map(|i| WalOp::Put { tree: 7, key: vec![Datum::Int4(i)], row: vec![Datum::Int4(i), Datum::Text("x".repeat(i as usize % 100))] }).chain([WalOp::DropTree { tree: 9 }]).collect();
+            for op in &ops {
+                if let WalOp::Put { tree, key, row } = op { log.put(*tree, key, row) } else { log.push(op.clone()) }
+            }
+            for i in 0..n * 2 {
+                log.put(8, &vec![Datum::Int4(i)], &vec![Datum::Null]);
+            }
+            log.truncate(ops.len());
+            assert_eq!(log.trees(0).count(), n as usize);
+            w.commit(n as u64, 5, &log).unwrap();
+            all.push(WalRecord::Commit { oxid: n as u64, csn: 5, ops });
+            w.append(&WalRecord::Oid { next: 1 });
+            all.push(WalRecord::Oid { next: 1 });
+        }
+        w.flush(false).unwrap();
+        assert_eq!(read_all(&path).unwrap(), (all, w.size));
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn write_read_and_torn_tail() {

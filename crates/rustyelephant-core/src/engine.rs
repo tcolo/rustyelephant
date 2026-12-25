@@ -525,6 +525,10 @@ pub struct ExecResult {
     pub txn_event: Option<TxnEvent>,
     /// COPY FROM STDIN / TO STDOUT
     pub copy: Option<CopyIo>,
+    /// more rows, or lines of a COPY, than there was memory for
+    pub stored: Option<crate::spill::Stored>,
+    /// the DestReceiver has the rows already
+    pub streamed: bool,
 }
 
 /// The client side of a COPY
@@ -550,8 +554,16 @@ pub enum TxnStatus {
 }
 
 impl ExecResult {
+    /// The rows of a query that may be too many for the memory
+    pub(crate) fn of_store(columns: Vec<OutputColumn>, rows: crate::spill::Store, tag: String) -> Self {
+        let (rows, stored) = match rows.into_rows() {
+            Ok(rows) => (rows, None),
+            Err(s) => (vec![], Some(crate::spill::Stored(Arc::new(Mutex::new(s))))),
+        };
+        ExecResult { columns: Some(columns), rows, stored, ..Self::command(tag) }
+    }
     pub(crate) fn command(tag: impl Into<String>) -> Self {
-        ExecResult { columns: None, rows: vec![], tag: tag.into(), notices: vec![], txn_event: None, copy: None }
+        ExecResult { columns: None, rows: vec![], tag: tag.into(), notices: vec![], txn_event: None, copy: None, stored: None, streamed: false }
     }
     pub(crate) fn with_notice(mut self, n: impl Into<String>) -> Self {
         self.notices.push(("NOTICE", n.into()));
@@ -887,7 +899,7 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
         return None;
     }
     let ps = planner_settings(&info.settings);
-    let part = Part { storage, cat, info, params, param_types, ps: &ps, checked: false };
+    let part = Part { storage, cat, info, params, param_types, ps: &ps, checked: false, client: None };
     Some((|| {
         let (what, names): (&str, &[String]) = match stmt {
             Statement::AlterTable(a) => ("ALTER TABLE", std::slice::from_ref(&a.table)),
@@ -1565,6 +1577,8 @@ pub struct Session {
     /// the settings that ALTER ROLE and ALTER DATABASE gave the session
     given: BTreeMap<String, String>,
     superuser: bool,
+    /// the client, if it wants rows as they come
+    pub dest: Option<std::cell::RefCell<Box<dyn crate::dest::DestReceiver>>>,
 }
 
 /// A cursor: its query's result, read with FETCH / MOVE
@@ -1573,7 +1587,7 @@ pub(crate) type Cursors = HashMap<String, Cursor>;
 #[derive(Debug)]
 pub(crate) struct Cursor {
     pub columns: Vec<OutputColumn>,
-    pub rows: Vec<Row>,
+    pub rows: crate::spill::Store,
     /// 0: before the first row; rows.len() + 1: after the last
     pub pos: usize,
     pub hold: bool,
@@ -1583,10 +1597,9 @@ pub(crate) struct Cursor {
 
 impl Cursor {
     /// PortalRunFetch(): the rows a FETCH returns (or MOVE passes)
-    pub fn fetch(&mut self, dir: &crate::ast::FetchDir) -> Vec<Row> {
+    pub fn fetch(&mut self, dir: &crate::ast::FetchDir, out: &mut dyn FnMut(&Row) -> PgResult<()>) -> PgResult<()> {
         use crate::ast::FetchDir as D;
         let n = self.rows.len() as i64;
-        let mut out = Vec::new();
         let mut pos = self.pos as i64;
         match dir {
             D::Forward(k) => {
@@ -1598,7 +1611,7 @@ impl Cursor {
                         break;
                     }
                     pos += 1;
-                    out.push(self.rows[pos as usize - 1].clone());
+                    out(self.rows.get(pos as usize - 1)?)?;
                     taken += 1;
                 }
             }
@@ -1611,7 +1624,7 @@ impl Cursor {
                         break;
                     }
                     pos -= 1;
-                    out.push(self.rows[pos as usize - 1].clone());
+                    out(self.rows.get(pos as usize - 1)?)?;
                     taken += 1;
                 }
             }
@@ -1619,18 +1632,18 @@ impl Cursor {
                 pos = if *a >= 0 { *a } else { n + 1 + a };
                 pos = pos.clamp(0, n + 1);
                 if pos >= 1 && pos <= n {
-                    out.push(self.rows[pos as usize - 1].clone());
+                    out(self.rows.get(pos as usize - 1)?)?;
                 }
             }
             D::Relative(r) => {
                 pos = (pos + r).clamp(0, n + 1);
                 if pos >= 1 && pos <= n {
-                    out.push(self.rows[pos as usize - 1].clone());
+                    out(self.rows.get(pos as usize - 1)?)?;
                 }
             }
         }
         self.pos = pos as usize;
-        out
+        Ok(())
     }
 }
 
@@ -1759,6 +1772,17 @@ fn keyed(table: &str, (mut key, mut row): (Vec<Datum>, Row)) -> Row {
 
 impl TxnRows<'_> {
     /// Those who read a table wait only for who has it for himself alone
+    /// Can the rows of a query go to the client as they come? If so, its
+    /// tables are locked now: see dest.rs
+    pub(crate) fn ready_to_stream(&self, q: &crate::plan::Query) -> PgResult<bool> {
+        let Some(tables) = crate::dest::only_reads(q) else { return Ok(false) };
+        for t in tables {
+            let t = self.catalog.scanned(&t).ok_or_else(|| self.catalog.missing(&t))?;
+            self.read_lock(t)?;
+        }
+        Ok(true)
+    }
+
     fn read_lock(&self, t: &Table) -> PgResult<()> {
         self.storage.lock_for_read(self.txn, t.oid)
     }
@@ -1865,7 +1889,7 @@ impl RowSource for TxnRows<'_> {
         let ps = planner_settings(&info.settings);
         let shared = || info.calls.ri.lock().unwrap_or_else(|e| e.into_inner());
         let mut ri = shared().nested();
-        let r = Part { storage: self.storage, cat: self.catalog, info, params, param_types: types, ps: &ps, checked: false }.run_statement(self.txn, stmt, &mut ri)?;
+        let r = Part { storage: self.storage, cat: self.catalog, info, params, param_types: types, ps: &ps, checked: false, client: None }.run_statement(self.txn, stmt, &mut ri)?;
         shared().deferred.append(&mut ri.deferred);
         Ok(r)
     }
@@ -1936,8 +1960,8 @@ impl Session {
         settings.insert("role".into(), "none".into());
         settings.insert("session_authorization".into(), user.to_string());
         let cursors: Arc<Mutex<Cursors>> = Default::default();
-        let info = SessionInfo { user: user.to_string(), me: Default::default(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default(), seq: Some(Arc::new(crate::sequence::SeqSession::new(db.clone()))), pid: 0, set_config: Default::default(), txn_snapshot: None, fn_args: None, calls: Default::default(), cursors: cursors.clone(), portals: Default::default(), transitions: Default::default(), temp: Arc::new(names::Temporary { schema: format!("pg_temp_{}", db.free_slot()), ..Default::default() }) };
-        Session { db, late_notices: vec![], interrupt: Default::default(), txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, pending_copy: None, copy_buf: Vec::new(), copy_too_large: false, prepared: HashMap::new(), cursors, guc: None, identity: Default::default(), given: Default::default(), superuser: false }
+        let info = SessionInfo { user: user.to_string(), me: Default::default(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default(), seq: Some(Arc::new(crate::sequence::SeqSession::new(db.clone()))), pid: 0, set_config: Default::default(), txn_snapshot: None, fn_args: None, calls: Default::default(), cursors: cursors.clone(), temp_files: Default::default(), portals: Default::default(), transitions: Default::default(), temp: Arc::new(names::Temporary { schema: format!("pg_temp_{}", db.free_slot()), ..Default::default() }) };
+        Session { db, late_notices: vec![], interrupt: Default::default(), txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, pending_copy: None, copy_buf: Vec::new(), copy_too_large: false, prepared: HashMap::new(), cursors, guc: None, identity: Default::default(), given: Default::default(), superuser: false, dest: None }
     }
 
     /// Is the role that logged in a superuser?
@@ -2075,7 +2099,9 @@ impl Session {
             Ok(s) => s,
             Err(e) => {
                 self.mark_failed();
-                return vec![Err(e)];
+                let mut out = vec![];
+                self.done(&mut out, Err(e));
+                return out;
             }
         };
         // notices from the scanner (identifier truncation) come first
@@ -2094,17 +2120,26 @@ impl Session {
                 res.notices = std::mem::take(&mut scan_notices);
             }
             let failed = r.is_err();
+            // (notices that came before the rows went out are gone)
             // the client sends a COPY's data before anything else runs
             let copy_in = matches!(&r, Ok(res) if matches!(res.copy, Some(CopyIo::In { .. })));
-            out.push(r);
+            self.done(&mut out, r);
             if failed || copy_in {
                 break;
             }
         }
         if implicit && let Err(e) = self.finish_implicit() {
-            out.push(Err(e));
+            self.done(&mut out, Err(e));
         }
         out
+    }
+
+    /// A statement of a query string is over
+    fn done(&self, out: &mut Vec<PgResult<ExecResult>>, r: PgResult<ExecResult>) {
+        match &self.dest {
+            Some(d) => d.borrow_mut().complete(r),
+            None => out.push(r),
+        }
     }
 
     /// End an implicit transaction block: commit it, or roll it back if a
@@ -2343,6 +2378,22 @@ impl Session {
 
     /// Execute one parsed statement with bound parameter values.
     pub fn execute_stmt(&mut self, stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
+        let block = self.txn.as_ref().map(|t| t.implicit);
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.execute(stmt, params, param_types)));
+        done.unwrap_or_else(|p| {
+            // a bug: its transaction is undone, as after any other error
+            self.db.storage.abort_lost();
+            self.ri.reset();
+            if let (Some(implicit), None) = (block, &self.txn) {
+                self.txn = Some(self.new_txn(implicit));
+            }
+            self.mark_failed();
+            let what = p.downcast_ref::<String>().map(String::as_str).or_else(|| p.downcast_ref::<&str>().copied()).unwrap_or("unknown");
+            pg_err!(code::INTERNAL_ERROR, "internal error: {what}")
+        })
+    }
+
+    fn execute(&mut self, stmt: &Statement, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
         crate::stack::set_stack_base();
         self.interrupt.enter();
         let _memory = crate::memory::begin_statement();
@@ -2359,14 +2410,11 @@ impl Session {
         } else {
             self.execute_stmt_guts(stmt, params, param_types)
         };
-        if let Ok(ExecResult { columns: Some(cols), rows, .. }) = &mut r {
-            for (i, c) in cols.iter().enumerate() {
-                if crate::pgtype::unsettled_type(&c.ty) {
-                    rows.iter_mut().filter_map(|r| r.get_mut(i)).for_each(crate::pgtype::settle);
-                }
-            }
-            // SendRowDescriptionMessage(): a domain is its base type
-            cols.iter_mut().filter(|c| matches!(c.ty, DataType::Domain(_))).for_each(|c| c.ty = crate::pgtype::base_type(&c.ty));
+        if let Ok(res) = &mut r
+            && !res.streamed
+            && let Err(e) = self.deliver(res)
+        {
+            r = Err(e);
         }
         crate::syscat::leave();
         let set = std::mem::take(&mut *self.info.set_config.lock().unwrap_or_else(|e| e.into_inner()));
@@ -2395,6 +2443,52 @@ impl Session {
             }
         }
         r
+    }
+
+    /// The rows of a statement that is done, as the client is to have them:
+    /// for its DestReceiver, if there is one
+    fn deliver(&self, res: &mut ExecResult) -> PgResult<()> {
+        let stored = |res: &mut ExecResult| res.stored.take().map(|s| Arc::try_unwrap(s.0).map(|s| s.into_inner().unwrap_or_else(|e| e.into_inner())));
+        if let (Some(CopyIo::Out { columns, data }), Some(d)) = (&mut res.copy, &self.dest) {
+            let mut d = d.borrow_mut();
+            d.over();
+            d.copy_startup(*columns, std::mem::take(&mut res.notices));
+            std::mem::take(data).into_iter().try_for_each(|l| d.copy_line(l))?;
+            if let Some(Ok(s)) = stored(res) {
+                let mut rows = s.into_reader()?;
+                while let Some(r) = rows.next()? {
+                    if let Some(Datum::Bytea(l)) = r.into_iter().next() {
+                        d.copy_line(Arc::unwrap_or_clone(l))?;
+                    }
+                }
+            }
+            res.streamed = true;
+            return Ok(());
+        }
+        let Some(columns) = &mut res.columns else { return Ok(()) };
+        let unsettled;
+        (*columns, unsettled) = crate::dest::described(columns);
+        let settle = |r: &mut Row| unsettled.iter().filter(|&&i| i < r.len()).copied().collect::<Vec<_>>().into_iter().for_each(|i| crate::pgtype::settle(&mut r[i]));
+        let Some(d) = &self.dest else {
+            res.rows.iter_mut().for_each(settle);
+            return Ok(());
+        };
+        let mut d = d.borrow_mut();
+        d.over();
+        d.startup(columns, std::mem::take(&mut res.notices));
+        for mut r in std::mem::take(&mut res.rows) {
+            settle(&mut r);
+            d.receive(r)?;
+        }
+        if let Some(Ok(s)) = stored(res) {
+            let mut rows = s.into_reader()?;
+            while let Some(mut r) = rows.next()? {
+                settle(&mut r);
+                d.receive(r)?;
+            }
+        }
+        res.streamed = true;
+        Ok(())
     }
 
     /// The type of an oid that a client gives a parameter
@@ -2782,6 +2876,9 @@ impl Session {
                 let mark = storage.mark(&state.txn);
                 let queued = self.ri.deferred.len();
                 let mut r = self.execute_inner(stmt, &state.txn, params, param_types);
+                // a client that has a part of the result cannot get another
+                // one: that part would have to be right (see dest.rs)
+                let sent = self.dest.as_ref().is_some_and(|d| d.borrow().sent());
                 // the client gets the result before the commit at Sync, so
                 // what would fail there has to show now
                 if r.is_ok() && (restartable || each_statement) && !autocommit && storage.commit_conflicts(&state.txn, &mark) {
@@ -2791,7 +2888,17 @@ impl Session {
                     // the checks of the undone statement go with it
                     self.ri.deferred.truncate(queued);
                 }
+                // (before an error that stays one, the client gets the rows)
+                let again = matches!(&r, Err(e) if e.sqlstate == WAIT_SQLSTATE || e.sqlstate == code::SERIALIZATION_FAILURE);
+                if let (true, Some(d), false) = (again, &self.dest, sent) {
+                    d.borrow_mut().discard();
+                }
                 match r {
+                    Err(e) if sent => {
+                        storage.rollback_to(&state.txn, mark)?;
+                        let waits = e.sqlstate == WAIT_SQLSTATE;
+                        break Err(if waits { PgError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update") } else { e });
+                    }
                     Err(e) if e.sqlstate == WAIT_SQLSTATE => {
                         storage.rollback_to(&state.txn, mark)?;
                         storage.undo_session_locks(&state.txn);
@@ -2849,15 +2956,21 @@ impl Session {
                 Ok(v) => match storage.commit(state.txn) {
                     Ok(()) => return Ok(v),
                     // commit-time conflict (e.g. a concurrent CREATE INDEX): run it again
-                    Err(e) if e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 1000 => {
+                    Err(e) if e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 1000 && !self.dest.as_ref().is_some_and(|d| d.borrow().sent()) => {
                         attempts += 1;
+                        if let Some(d) = &self.dest {
+                            d.borrow_mut().discard();
+                        }
                         state = self.new_txn(false);
                     }
                     Err(e) => return Err(e),
                 },
                 // a deferred check met a key changed since the snapshot
-                Err(e) if e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 1000 => {
+                Err(e) if e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 1000 && !self.dest.as_ref().is_some_and(|d| d.borrow().sent()) => {
                     attempts += 1;
+                    if let Some(d) = &self.dest {
+                        d.borrow_mut().discard();
+                    }
                     storage.abort(state.txn)?;
                     state = self.new_txn(false);
                 }
@@ -3027,7 +3140,9 @@ impl Session {
         if let Some(r) = utility(&db, txn, &cat, &info, stmt, params, param_types, &mut self.ri) {
             return r;
         }
-        let part = Part { storage, cat: &cat, info: &info, params, param_types, ps: &ps, checked: false };
+        // (what a query with data-modifying WITH queries gives has to wait)
+        let client = stmt.with().is_none_or(|w| w.modifying().is_none()).then_some(self.dest.as_ref());
+        let part = Part { storage, cat: &cat, info: &info, params, param_types, ps: &ps, checked: false, client };
         match stmt {
             Statement::Reindex(s) => crate::reindex::exec(storage, txn, &cat, &info, s, !self.autocommit_stmt),
             Statement::Vacuum { vacuum, analyze, rels, only } => vacuum_stmt(storage, txn, &cat, &info, *vacuum, *analyze, rels, only),
@@ -3039,35 +3154,71 @@ impl Session {
                 if !st.is_from {
                     let (names, rows, cols) = match &st.query {
                         Some(q) if crate::ast::modifying(&q.with).is_some() => {
-                            let r = part.run_statement(txn, &Statement::Select(q.clone()), &mut self.ri)?;
-                            (r.columns.unwrap_or_default().into_iter().map(|c| c.name).collect(), r.rows, None)
+                            let r = Part { client: None, ..part }.run_statement(txn, &Statement::Select(q.clone()), &mut self.ri)?;
+                            (r.columns.unwrap_or_default().into_iter().map(|c| c.name).collect(), crate::copy::CopySource::Rows(r.rows), None)
                         }
-                        _ => crate::copy::copy_to_rows(storage, txn, &cat, &info, st, params, &ps)?,
+                        _ => crate::copy::copy_to_source(storage, txn, &cat, &info, st, &ps)?,
                     };
                     let t = st.table.as_ref().and_then(|n| cat.tables.get(n));
                     let cols = cols.unwrap_or_else(|| (0..names.len()).collect());
                     let fq = crate::copy::force_quote_flags(&o, t, &names, &cols)?;
-                    let lines = crate::copy::copy_to_lines(&o, &names, &rows, &fq)?;
-                    let n = rows.len();
-                    return match &st.filename {
-                        None => {
-                            let mut r = ExecResult::command(format!("COPY {n}"));
-                            r.copy = Some(CopyIo::Out { columns: names.len(), data: lines });
-                            Ok(r)
-                        }
-                        Some(f) if st.is_program => {
-                            program_write(f, &lines.concat())?;
-                            Ok(ExecResult::command(format!("COPY {n}")))
-                        }
-                        Some(f) => {
-                            if !f.starts_with('/') {
-                                return pg_err!("42602", "relative path not allowed for COPY to file");
-                            }
-                            let bytes: Vec<u8> = lines.concat();
-                            std::fs::write(f, bytes).map_err(|e| file_error(&e, format!("could not open file \"{f}\" for writing"), "COPY TO instructs the PostgreSQL server process to write a file. You may want a client-side facility such as psql's \\copy."))?;
-                            Ok(ExecResult::command(format!("COPY {n}")))
-                        }
+                    let columns = names.len();
+                    let lines = crate::copy::CopyOut::new(o, names, fq)?;
+                    let header = lines.header()?;
+                    let mut n = 0u64;
+                    // COPY TO a file writes it as the rows come
+                    let streams = match (&self.dest, &st.filename) {
+                        (Some(_), None) => rows.only_reads(storage, txn, &cat)?,
+                        _ => false,
                     };
+                    let each = |f: &mut dyn FnMut(Vec<u8>) -> PgResult<()>| -> PgResult<()> {
+                        header.into_iter().try_for_each(&mut *f)?;
+                        rows.each(storage, txn, &cat, &info, params, &mut |r| {
+                            n += 1;
+                            f(lines.line(&r)?)
+                        })
+                    };
+                    let Some(f) = &st.filename else {
+                        let mut r = ExecResult::command("COPY");
+                        let mut data = vec![];
+                        match &self.dest {
+                            Some(d) if streams => {
+                                d.borrow_mut().copy_startup(columns, vec![]);
+                                each(&mut |l| d.borrow_mut().copy_line(l))?;
+                                r.streamed = true;
+                            }
+                            Some(_) => {
+                                let mut s = crate::spill::Store::new(ExecCtx::new(&cat, &crate::exec::NoRows, &[], &info).memory().0);
+                                each(&mut |l| s.push(vec![Datum::Bytea(Arc::new(l))]))?;
+                                r.stored = Some(crate::spill::Stored(Arc::new(Mutex::new(s))));
+                            }
+                            None => each(&mut |l| {
+                                data.push(l);
+                                Ok(())
+                            })?,
+                        }
+                        r.tag = format!("COPY {n}");
+                        r.copy = Some(CopyIo::Out { columns, data });
+                        return Ok(r);
+                    };
+                    if st.is_program {
+                        let mut bytes = vec![];
+                        each(&mut |l| {
+                            bytes.extend(l);
+                            Ok(())
+                        })?;
+                        program_write(f, &bytes)?;
+                    } else {
+                        use std::io::Write;
+                        if !f.starts_with('/') {
+                            return pg_err!("42602", "relative path not allowed for COPY to file");
+                        }
+                        let failed = |e: &std::io::Error| file_error(e, format!("could not open file \"{f}\" for writing"), "COPY TO instructs the PostgreSQL server process to write a file. You may want a client-side facility such as psql's \\copy.");
+                        let mut out = std::io::BufWriter::with_capacity(1 << 16, std::fs::File::create(f).map_err(|e| failed(&e))?);
+                        each(&mut |l| out.write_all(&l).map_err(|e| PgError::new("58030", format!("could not write to COPY file: {}", io_message(&e)))))?;
+                        out.flush().map_err(|e| PgError::new("58030", format!("could not write to COPY file: {}", io_message(&e))))?;
+                    }
+                    return Ok(ExecResult::command(format!("COPY {n}")));
                 }
                 // COPY FROM: the table, columns and WHERE first
                 let name = st.table.as_ref().unwrap();
@@ -3166,7 +3317,7 @@ impl Session {
                 let q = optimizer::optimize_query(q, &cat, &ps);
                 let src = TxnRows { storage, txn, catalog: &cat };
                 let ctx = ExecCtx::new(&cat, &src, params, &info);
-                let rows = exec_query(&q, &ctx, None)?;
+                let rows = crate::exec::stored(&q.plan, &ctx, None)?;
                 self.open_cursors().insert(name.clone(), Cursor { columns: q.columns, rows, pos: 0, hold: *hold, in_txn: !self.autocommit_stmt });
                 Ok(ExecResult::command("DECLARE CURSOR"))
             }
@@ -3175,12 +3326,16 @@ impl Session {
                 let Some(c) = open.get_mut(name) else {
                     return pg_err!("34000", "cursor \"{name}\" does not exist");
                 };
-                let rows = c.fetch(dir);
-                let n = rows.len();
+                let mut rows = crate::spill::Store::new(ExecCtx::new(&cat, &crate::exec::NoRows, &[], &info).memory().0);
+                let mut n = 0;
+                c.fetch(dir, &mut |r| {
+                    n += 1;
+                    if *move_only { Ok(()) } else { rows.push(r.clone()) }
+                })?;
                 if *move_only {
                     return Ok(ExecResult::command(format!("MOVE {n}")));
                 }
-                Ok(ExecResult { columns: Some(c.columns.clone()), rows, tag: format!("FETCH {n}"), notices: vec![], txn_event: None, copy: None })
+                Ok(ExecResult::of_store(c.columns.clone(), rows, format!("FETCH {n}")))
             }
             Statement::CloseCursor { name } => {
                 match name {
@@ -3348,6 +3503,8 @@ impl Session {
                     notices: vec![],
                     txn_event: None,
                     copy: None,
+                    stored: None,
+                    streamed: false,
                 })
             }
             // handled before, or by utility()
@@ -4273,8 +4430,10 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
                 b.pop_scope();
                 planned_conflict = Some(crate::conflict::plan(cat, &rel, &target, c, a, |ci| items[given + update_set.iter().position(|&x| x == ci).expect("listed above")].column)?);
             }
-            let missing = target.table.columns.iter().enumerate().filter(|(k, _)| !targets.contains(k)).map(|(_, c)| c.ty.clone()).collect();
-            modify = Some(Modify { extra: missing, sets: vec![], into: targets.iter().map(|k| target.table.columns[*k].ty.clone()).collect(), returning: !i.returning.is_empty(), operation: "Insert", table: target.table.name.clone(), alias: shown(&rel, &target, i.alias.as_deref()), family: false, computed: false, conflict: None });
+            // (those of a view are columns of its table by now)
+            let into: Vec<usize> = if matches!(rel, TargetRel::View(_)) { items[..given].iter().map(|x| x.column).collect() } else { targets.clone() };
+            let missing = target.table.columns.iter().enumerate().filter(|(k, _)| !into.contains(k)).map(|(_, c)| c.ty.clone()).collect();
+            modify = Some(Modify { extra: missing, sets: vec![], into: into.iter().map(|k| target.table.columns[*k].ty.clone()).collect(), returning: !i.returning.is_empty(), operation: "Insert", table: target.table.name.clone(), alias: shown(&rel, &target, i.alias.as_deref()), family: false, computed: false, conflict: None });
             conflict_columns = crate::conflict::columns(target.table);
             match &i.source {
                 InsertSource::Select(s) => optimizer::optimize_query(b.bind_insert_select(s)?, cat, ps),
@@ -4388,6 +4547,8 @@ fn explain_result(lines: Vec<String>, f: crate::explain::Format) -> ExecResult {
         notices: vec![],
         txn_event: None,
         copy: None,
+                    stored: None,
+                    streamed: false,
     }
 }
 
@@ -4952,7 +5113,7 @@ fn returning_result<'r>(
         }
         out.push(o);
     }
-    Ok(ExecResult { columns: Some(cols), rows: out, tag: String::new(), notices: vec![], txn_event: None, copy: None })
+    Ok(ExecResult { columns: Some(cols), rows: out, tag: String::new(), notices: vec![], txn_event: None, copy: None, stored: None, streamed: false })
 }
 
 /// The row before and after the change, if there is one
@@ -5027,8 +5188,8 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
     let by_row = fire.as_ref().filter(|f| f.by_row(Op::Insert));
 
     // Build the source rows as (target index -> value or DEFAULT)
-    let source: Vec<Vec<Option<Datum>>> = match &i.source {
-        InsertSource::DefaultValues => vec![vec![]],
+    let source = match &i.source {
+        InsertSource::DefaultValues => Source::Given(vec![vec![]].into_iter()),
         InsertSource::Values(rows) => {
             let mut b = dml_binder(cat, info, param_types, &i.with)?;
             b.push_empty_scope("VALUES");
@@ -5055,7 +5216,7 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
                 }
                 out.push(vals);
             }
-            out
+            Source::Given(out.into_iter())
         }
         InsertSource::Select(s) => {
             let (mut b, q) = query.expect("bound above");
@@ -5070,16 +5231,16 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
             }
             let src = TxnRows { storage, txn, catalog: cat };
             let ctx = ExecCtx::new(cat, &src, params, info);
-            let rows = exec_query(&q, &ctx, None)?;
-            let mut out = Vec::new();
-            for r in rows {
-                let mut vals = Vec::new();
+            // (all rows, before the first one is written)
+            let mut out = crate::spill::Store::new(ctx.memory().0);
+            crate::exec::for_each_row(&q, &ctx, &mut |r| {
+                let mut vals = Vec::with_capacity(casts.len());
                 for c in &casts {
-                    vals.push(Some(eval(c, &r, &ctx, None)?));
+                    vals.push(eval(c, &r, &ctx, None)?);
                 }
-                out.push(vals);
-            }
-            out
+                out.push(vals)
+            })?;
+            Source::Query(out.into_reader()?)
         }
     };
 
@@ -5099,6 +5260,9 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
         let read = crate::parse_cte::body_references(&source);
         d.with_later = !w.ctes.iter().any(|c| read.contains(&c.name));
     }
+    // no trigger, foreign key, deferrable constraint or RETURNING looks at the
+    // rows again
+    let forgets = fire.is_none() && conflict.is_none() && !t.checks_later() && i.returning.is_empty() && !target.instead;
     if t.partitioned() {
         use crate::family::{Done, Family};
         let fam = Family::new(storage, txn, cat, info, t, if updates { set_column.clone() } else { vec![] });
@@ -5109,11 +5273,12 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
         let mut pending: Vec<(std::rc::Rc<crate::family::Leaf>, Row)> = Vec::new();
         let mut shown: Vec<(u32, Row)> = Vec::new();
         let mut n = 0;
+        let quiet = |l: &crate::family::Leaf| l.fire.is_none() && !l.t.checks_later();
         if let Some(c) = &conflict {
             return insert_or(&fam, i, &rel, &target, c, source, &items, params, param_types, ri, hidden, if updates { vec![Op::Update, Op::Insert] } else { vec![Op::Insert] });
         }
         for vals in source {
-            let row = fill_row(cat, info, t, &items, vals, &ctx)?;
+            let row = fill_row(cat, info, t, &items, vals?, &ctx)?;
             let (leaf, row) = fam.route(&row, &ctx)?;
             let Some(row) = fam.before_insert(&leaf, row, &target, true, &ctx)? else { continue };
             n += 1;
@@ -5126,22 +5291,30 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
             } else {
                 pending.push((leaf, row));
             }
+            if forgets && pending.len() >= BUFFERED && pending.iter().all(|(l, _)| quiet(l)) {
+                for (leaf, row) in pending.drain(..) {
+                    write_insert(storage, txn, (cat, info), leaf.t, std::slice::from_ref(&row))?;
+                }
+            }
         }
         let new_rows: Vec<Row> = shown.iter().map(|s| s.1.clone()).collect();
         let returned = returning_result(storage, txn, cat, info, &rel, &target, i.alias.as_deref(), &i.returning, &new_rows, &|k| (None, Some(&new_rows[k])), &|k| shown[k].0, params, param_types, false, &i.with, &[]);
         for (leaf, row) in pending {
             write_insert(storage, txn, (cat, info), leaf.t, std::slice::from_ref(&row))?;
-            done.add(leaf.t.oid, Event::Insert(row));
+            if !(forgets && quiet(&leaf)) {
+                done.add(leaf.t.oid, Event::Insert(row));
+            }
         }
         fam.after(ri, done, vec![Op::Insert])?;
         storage.hide_as_before(txn, hidden);
         return Ok(ExecResult { tag: format!("INSERT 0 {n}"), ..returned? });
     }
     let mut new_rows: Vec<Row> = Vec::new();
+    let mut written = 0;
     for vals in source {
         let check_src = TxnRows { storage, txn, catalog: cat };
         let check_ctx = ExecCtx::new(cat, &check_src, params, info);
-        let mut row = fill_row(cat, info, t, &items, vals, &check_ctx)?;
+        let mut row = fill_row(cat, info, t, &items, vals?, &check_ctx)?;
         if let Some(f) = fire.as_ref().filter(|_| target.instead) {
             new_rows.extend(f.row(TriggerTiming::InsteadOf, Op::Insert, None, Some(&row))?);
             continue;
@@ -5162,6 +5335,11 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
             write_insert(storage, txn, (cat, info), t, std::slice::from_ref(&row))?;
         }
         new_rows.push(row);
+        if new_rows.len() >= BUFFERED && forgets {
+            write_insert(storage, txn, (cat, info), t, &new_rows)?;
+            written += new_rows.len();
+            new_rows.clear();
+        }
     }
     let actions = decider.map(|d| d.actions).unwrap_or_default();
     if let Some(c) = &conflict {
@@ -5177,8 +5355,8 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
     if by_row.is_none() && !target.instead {
         write_insert(storage, txn, (cat, info), t, &new_rows)?;
     }
-    let n = new_rows.len();
-    let events = if target.instead { vec![] } else { new_rows.into_iter().map(Event::Insert).collect() };
+    let n = written + new_rows.len();
+    let events = if target.instead || forgets { vec![] } else { new_rows.into_iter().map(Event::Insert).collect() };
     after_statement(&mut RiCtx::new(storage, txn, cat, info, ri), t, Batch { table: t.name.clone(), events, ops: vec![Op::Insert], updated: vec![], statement: false })?;
     storage.hide_as_before(txn, hidden);
     Ok(ExecResult { tag: format!("INSERT 0 {n}"), ..returned? })
@@ -5187,14 +5365,14 @@ fn insert(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, i: &I
 /// INSERT ... ON CONFLICT into a partitioned table: each partition decides
 /// with its own indexes
 #[allow(clippy::too_many_arguments)]
-fn insert_or<'c>(fam: &crate::family::Family<'c>, i: &InsertStmt, rel: &TargetRel<'c>, target: &Target<'c>, c: &crate::conflict::Conflict, source: Vec<Vec<Option<Datum>>>, items: &[InsertItem], params: &[Datum], param_types: &[Option<DataType>], ri: &mut crate::ri::RiState, hidden: u64, ops: Vec<Op>) -> PgResult<ExecResult> {
+fn insert_or<'c>(fam: &crate::family::Family<'c>, i: &InsertStmt, rel: &TargetRel<'c>, target: &Target<'c>, c: &crate::conflict::Conflict, source: Source, items: &[InsertItem], params: &[Datum], param_types: &[Option<DataType>], ri: &mut crate::ri::RiState, hidden: u64, ops: Vec<Op>) -> PgResult<ExecResult> {
     let (storage, txn, cat, info, t) = (fam.storage, fam.txn, fam.cat, fam.info, fam.root);
     let src = TxnRows { storage, txn, catalog: cat };
     let ctx = ExecCtx::new(cat, &src, params, info);
     let mut rows = Vec::new();
     let mut leaves: Vec<std::rc::Rc<crate::family::Leaf>> = Vec::new();
     for vals in source {
-        let row = fill_row(cat, info, t, items, vals, &ctx)?;
+        let row = fill_row(cat, info, t, items, vals?, &ctx)?;
         let (leaf, row) = fam.route(&row, &ctx)?;
         let Some(row) = fam.before_insert(&leaf, row, target, false, &ctx)? else { continue };
         let k = leaves.iter().position(|l| l.t.oid == leaf.t.oid).unwrap_or_else(|| {
@@ -5241,6 +5419,26 @@ fn insert_or<'c>(fam: &crate::family::Family<'c>, i: &InsertStmt, rel: &TargetRe
     storage.hide_as_before(txn, hidden);
     Ok(ExecResult { tag: format!("INSERT 0 {}", new_rows.len()), ..returned? })
 }
+
+/// The rows of an INSERT as they are given (None: DEFAULT)
+enum Source {
+    Given(std::vec::IntoIter<Vec<Option<Datum>>>),
+    Query(crate::spill::StoreReader),
+}
+
+impl Iterator for Source {
+    type Item = PgResult<Vec<Option<Datum>>>;
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Source::Given(rows) => rows.next().map(Ok),
+            Source::Query(rows) => rows.next().transpose().map(|r| r.map(|r| r.into_iter().map(Some).collect())),
+        }
+    }
+}
+
+/// How many rows of an INSERT wait before they are written, if nothing else
+/// needs them (MAX_BUFFERED_TUPLES)
+const BUFFERED: usize = 1000;
 
 /// fireBSTriggers(), if the table has triggers: before anything of the
 /// statement runs, so its errors in analysis come first. What it writes from
@@ -7744,11 +7942,16 @@ struct Part<'a> {
     ps: &'a Settings,
     /// the privileges have been checked
     checked: bool,
+    /// the result is for the client, and maybe there is a way to it: rows
+    /// can go there at once, or wait on disk
+    client: Option<Option<&'a Dest>>,
 }
+
+type Dest = std::cell::RefCell<Box<dyn crate::dest::DestReceiver>>;
 
 impl Part<'_> {
     fn run(&self, txn: &Txn, stmt: &Statement, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
-        let Part { storage, cat, info, params, param_types, ps, checked } = *self;
+        let Part { storage, cat, info, params, param_types, ps, checked, client } = *self;
         match stmt {
             Statement::Insert(i) => insert(storage, txn, cat, info, i, params, param_types, ri).map_err(|e| crate::aclcat::censor(cat, info, e, &i.columns)),
             Statement::Update(u) => {
@@ -7767,9 +7970,25 @@ impl Part<'_> {
                 let q = optimizer::optimize_query(q, cat, ps);
                 let src = TxnRows { storage, txn, catalog: cat };
                 let ctx = ExecCtx::new(cat, &src, params, info);
-                let rows = exec_query(&q, &ctx, None)?;
-                let tag = format!("SELECT {}", rows.len());
-                Ok(ExecResult { columns: Some(q.columns), rows, tag, notices: vec![], txn_event: None, copy: None })
+                let Some(client) = client else {
+                    let rows = exec_query(&q, &ctx, None)?;
+                    let tag = format!("SELECT {}", rows.len());
+                    return Ok(ExecResult { columns: Some(q.columns), rows, ..ExecResult::command(tag) });
+                };
+                let Some(dest) = client.filter(|_| src.ready_to_stream(&q).is_ok_and(|r| r)) else {
+                    let rows = crate::exec::stored(&q.plan, &ctx, None)?;
+                    let tag = format!("SELECT {}", rows.len());
+                    return Ok(ExecResult::of_store(q.columns, rows, tag));
+                };
+                let mut n = 0u64;
+                let (columns, unsettled) = crate::dest::described(&q.columns);
+                dest.borrow_mut().startup(&columns, vec![]);
+                crate::exec::for_each_row(&q, &ctx, &mut |mut r| {
+                    n += 1;
+                    unsettled.iter().for_each(|&i| crate::pgtype::settle(&mut r[i]));
+                    dest.borrow_mut().receive(r)
+                })?;
+                Ok(ExecResult { columns: Some(columns), streamed: true, ..ExecResult::command(format!("SELECT {n}")) })
             }
             _ => pg_err!(code::INTERNAL_ERROR, "unexpected statement with a WITH clause"),
         }

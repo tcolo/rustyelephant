@@ -86,6 +86,7 @@ Data directory layout: `control`, `trees/<oid>.data` (8 KB blocks with CRC-32C),
 | `rustyelephant-core::nodes`, `parse_expr`, `ruleutils` | `nodes/primnodes.h`, `parser/parse_expr.c` and the node builders of `parse_coerce.c`, `utils/adt/ruleutils.c` |
 | `rustyelephant-core::storage` | OrioleDB `src/btree`, `src/transam` (undo, CSN), `src/recovery` (WAL), `src/checkpoint` |
 | `rustyelephant-core::engine` | `tcop/postgres.c`, `tcop/utility.c`, `nodeModifyTable.c`, `access/transam/xact.c` |
+| `rustyelephant-core::dest` | which results can be streamed, and to whom: `tcop/dest.c`, `access/common/printtup.c` |
 | `rustyelephant-server` | `libpq` backend protocol (`hba.rs`: `libpq/hba.c` and `auth.c`), via [pgwire](https://github.com/sunng87/pgwire) (MIT/Apache-2.0) |
 
 The design is idiomatic Rust rather than a line-by-line translation.
@@ -339,7 +340,7 @@ Not yet, or different:
 
 - **`COMMIT` and `ROLLBACK`** in procedures and `DO` blocks, and `SET CONSTRAINTS` in functions.
 - **Assignment** to a slice (`a[1:2]`).
-- **`FOR` over a query** and cursors read all rows before the first one is used, so a loop over a very large result needs memory for it.
+- **`FOR` over a query** and the cursors of PL/pgSQL read all rows before the first one is used, so a loop over a very large result needs memory for it.
 - **`WHERE CURRENT OF`** and COPY to or from files.
 - **Immutable functions** in PL/pgSQL are not evaluated in planning.
 - **A function that waits for a locked row** in READ COMMITTED runs again from the start of the client's statement, with what it did undone; its notices are sent once.
@@ -770,7 +771,9 @@ python3 tests/driver/upsert_check.py 5433 5440    # ON CONFLICT under concurrenc
 python3 tests/driver/fk_race_check.py 5433 5440   # foreign keys under concurrency, and a stress run
 python3 tests/driver/role_check.py target/release/rustyelephant-server   # logging in with passwords, pg_hba.conf, GRANTs at the same time, kill -9
 python3 tests/driver/cancel_check.py 5440         # cancel requests and clients that go away
+python3 tests/driver/frame_check.py 5433 5440     # random window frames, in memory and on disk
 python3 tests/driver/memory_check.py target/release/rustyelephant-server  # memory limits; starts its own server
+python3 tests/driver/stream_check.py target/release/rustyelephant-server  # results on their way: errors, cancels, slow clients
 python3 tests/driver/ddl_race_check.py 5440       # concurrent DDL on the same tables
 python3 tests/driver/concurrent_dml_check.py 5440 # concurrent single statements, simple and extended protocol
 python3 tests/driver/deep_query_check.py 5440     # very deep and very long statements
@@ -881,7 +884,11 @@ What a sort, a hash table or a join keeps goes to **temporary files** once it is
 
 `temp_file_limit` limits the space of a session's files (`53400`); only a superuser can change it. The files are in `pgsql_tmp` in the data directory (with `--in-memory`, in the system's directory for temporary files). On Unix they have no name once they are open, so they are gone when a statement ends, however it ends; what is left over elsewhere is removed at the next start.
 
-**Still in memory** are the result of a query before it is sent, the rows that `INSERT ... SELECT` writes, the partitions of window functions, the rows of `WITH` queries, `INTERSECT` and `EXCEPT`, the sorts of `count(DISTINCT x)` and `agg(x ORDER BY y)`, the values that `array_agg` and `string_agg` collect, and set-returning functions other than `generate_series()` in FROM. A statement that needs too much for these fails with `53200 out of memory` rather than having the kernel kill the server:
+- **Window functions** keep one partition at a time, `WITH RECURSIVE` the rows of its last round, and `INTERSECT` and `EXCEPT` count one side; all of them go to disk in the same way. So do the rows of cursors, and those that `INSERT ... SELECT` reads.
+
+**Results go to the client as they are made**, so they can be of any size, and the first rows come at once. This is so for queries and `COPY ... TO` that only read. A query that could still have to wait for another transaction (`FOR UPDATE`, functions of users, functions like `nextval()` or `pg_advisory_lock()`) first runs to its end, because a statement that waited starts over here; so do `RETURNING` and data-modifying `WITH` queries. The rows of queries and cursors then wait in memory up to `work_mem`, and on disk after that; those of `RETURNING` and of data-modifying `WITH` queries wait in memory. As in PostgreSQL, an error can come after some rows have gone out. If the client does not read, the query waits; it can be cancelled.
+
+**Still in memory** are the rows that a transaction has written, until it commits and they reach the data files (so one very large `INSERT ... SELECT` or `COPY ... FROM` can need too much), and all rows of an INSERT into a table with triggers or foreign keys, or with `RETURNING` or `ON CONFLICT`. So are the data of a `COPY ... FROM STDIN`, the inputs of `count(DISTINCT x)` and `agg(x ORDER BY y)` that need another order than the first such aggregate, the values that `array_agg` and `string_agg` collect, and set-returning functions other than `generate_series()` in FROM. A statement that needs too much for these fails with `53200 out of memory` rather than having the kernel kill the server:
 
 - `--statement-memory MB`: what one statement may use; half of `--max-memory` by default.
 - `--max-memory MB`: what the server may use; 60% of the machine's or container's memory by default. Past it, one large statement at a time is stopped; the other large ones pause until its memory is back, and small ones go on. What is counted stays within a few percent of the limit, but the allocator needs more: the process can grow about a third larger, and up to 60% larger while many sessions load and sort large amounts at once.

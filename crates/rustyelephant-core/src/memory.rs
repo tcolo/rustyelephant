@@ -98,6 +98,11 @@ pub fn used() -> isize {
     THREAD.with(|t| t.used.get() + t.pending.get())
 }
 
+/// The statement gave away so many bytes: another thread will free them
+pub fn give_away(bytes: isize) {
+    THREAD.with(|t| t.used.set(t.used.get() - bytes));
+}
+
 pub fn statement_limit() -> usize {
     STATEMENT_LIMIT.load(Ordering::Relaxed) as usize
 }

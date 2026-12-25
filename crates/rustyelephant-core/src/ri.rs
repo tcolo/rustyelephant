@@ -1004,7 +1004,7 @@ pub fn evaluate(storage: &Storage, txn: &Txn, cat: &Catalog, info: &crate::analy
     let mut ks = KeySets::new(storage);
     let mut periods = Periods::default();
     let mut locked: BTreeSet<(u32, Vec<usize>, KeyVec)> = BTreeSet::new();
-    for p in pend {
+    for (n, p) in pend.iter().enumerate() {
         if let Pending::Trigger { trigger, rel, event, .. } = p {
             let Some(g) = crate::trigger::of(cat, *rel).iter().find(|t| t.oid == *trigger) else { continue };
             let Some(f) = cat.tables.values().find(|t| t.oid == *rel).and_then(|t| Firing::new(storage, txn, cat, info, t, &[])) else { continue };
@@ -1018,7 +1018,8 @@ pub fn evaluate(storage: &Storage, txn: &Txn, cat: &Catalog, info: &crate::analy
         if let Pending::Key { table, constraint, key } = p {
             let Some(t) = cat.tables.get(table) else { continue };
             if let Some(u) = t.unique.iter().find(|u| u.name == *constraint) {
-                crate::exclusion::recheck(storage, txn, t, u, key)?;
+                let later = |other: &[Datum]| pend[n + 1..].iter().any(|x| matches!(x, Pending::Key { table: a, constraint: b, key } if a == table && b == constraint && same(key, other)));
+                crate::exclusion::recheck(storage, txn, t, u, key, &later)?;
             }
             continue;
         }

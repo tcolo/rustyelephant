@@ -323,6 +323,9 @@ fn check_well_formed(cte: &Cte) -> PgResult<()> {
             return Err(errpos(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("{what} in a recursive query is not implemented")), e.location()));
         }
     }
+    if !q.locking.is_empty() {
+        return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "FOR UPDATE/SHARE in a recursive query is not implemented"));
+    }
     w.within(Context::NonRecursiveTerm, |w| w.arm(q))?;
     w.within(Context::Ok, |w| w.select(rarg))
 }

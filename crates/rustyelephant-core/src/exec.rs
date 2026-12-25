@@ -19,7 +19,7 @@ use crate::types::{DataType, Datum, cast_datum, compare_datums};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -161,7 +161,7 @@ pub struct ExecCtx<'a> {
     /// work_mem and what hash tables may use, in bytes
     memory: std::cell::OnceCell<(f64, f64)>,
     /// the work tables of running recursive unions
-    worktables: RefCell<HashMap<usize, Rc<Vec<Row>>>>,
+    worktables: RefCell<HashMap<usize, Rc<RefCell<Store>>>>,
     /// EXPLAIN ANALYZE counts what each node does
     pub instr: Option<&'a Instrumentation>,
     /// the table of the row that a statement changes (BExpr::TableOid)
@@ -173,11 +173,12 @@ impl<'a> ExecCtx<'a> {
         ExecCtx { catalog, rows, params, session, cache: RefCell::new(HashMap::new()), hashed: RefCell::new(HashMap::new()), subvalues: Default::default(), worktables: RefCell::new(HashMap::new()), bound: Default::default(), memory: Default::default(), instr: None, tableoid: Default::default() }
     }
 
-    fn memory(&self) -> (f64, f64) {
+    pub(crate) fn memory(&self) -> (f64, f64) {
         *self.memory.get_or_init(|| {
             let c = crate::costsize::Config::new(&|k| self.session.setting(k));
             let limit = self.session.setting("temp_file_limit").and_then(|v| crate::costsize::memory_setting(&v, 1024.0)).filter(|b| *b >= 0.0);
             crate::spill::set_limit(limit.map(|b| (b / 1024.0) as u64));
+            crate::spill::set_session(&self.session.temp_files);
             (c.work_mem, c.hash_mem)
         })
     }
@@ -497,13 +498,19 @@ pub fn exec_plan(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Vec
 }
 
 /// The rows of a plan, to read them more than once
-fn stored(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Store> {
+pub(crate) fn stored(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Store> {
     let mut out = Store::new(ctx.memory().0);
     run(p, ctx, outer, &mut |r| {
         out.push(r)?;
         Ok(true)
     })?;
     Ok(out)
+}
+
+/// The rows of a query, one by one
+pub fn for_each_row(q: &Query, ctx: &ExecCtx, f: &mut dyn FnMut(Row) -> PgResult<()>) -> PgResult<()> {
+    ctx.memory();
+    run(&q.plan, ctx, None, &mut |r| f(r).map(|()| true)).map(|_| ())
 }
 
 /// Run a query for what EXPLAIN ANALYZE counts, not for its rows
@@ -565,13 +572,14 @@ fn null_extend(mut row: Row, n: usize) -> Row {
 /// ExecRecursiveUnion(). The rows go out as they are found.
 fn recursive_union(id: usize, all: bool, nonrec: &Plan, rec: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> PgResult<bool> {
     let mut seen = Set::default();
-    let mut work = Vec::new();
+    let work_mem = ctx.memory().0;
+    let mut work = Store::new(work_mem);
     let mut term = nonrec;
     loop {
         let more = run(term, ctx, outer, &mut |r| {
             crate::interrupt::check_for_interrupts()?;
             if all || seen.insert(&r) {
-                work.push(r.clone());
+                work.push(r.clone())?;
                 return sink(r);
             }
             Ok(true)
@@ -582,7 +590,7 @@ fn recursive_union(id: usize, all: bool, nonrec: &Plan, rec: &Plan, ctx: &ExecCt
         if work.is_empty() {
             return Ok(true);
         }
-        ctx.worktables.borrow_mut().insert(id, Rc::new(std::mem::take(&mut work)));
+        ctx.worktables.borrow_mut().insert(id, Rc::new(RefCell::new(std::mem::replace(&mut work, Store::new(work_mem)))));
         term = rec;
     }
 }
@@ -640,8 +648,15 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             Ok(true)
         }
         Plan::WorkTableScan { id, .. } => {
-            let rows = ctx.worktables.borrow().get(id).cloned();
-            push_all(rows.iter().flat_map(|r| r.iter().cloned()), sink)
+            let Some(rows) = ctx.worktables.borrow().get(id).cloned() else { return Ok(true) };
+            let n = rows.borrow().len();
+            for i in 0..n {
+                let row = rows.borrow_mut().get(i)?.clone();
+                if !sink(row)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         }
         Plan::RecursiveUnion { id, all, nonrec, rec } => {
             // the same WITH query may be running further up, waiting for
@@ -1073,30 +1088,22 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             Ok(true)
         }
         Plan::Agg { input, group_keys, sets, aggs, how } => exec_agg(p, input, group_keys, sets, aggs, how.sorted, ctx, outer, sink),
-        Plan::WindowAgg { input, windows, funcs, sorted: true } if !windows[0].partition.is_empty() && windows.iter().all(|w| w.partition == windows[0].partition) => {
-            // one partition after the other
-            let mut rows: Vec<Row> = Vec::new();
+        Plan::WindowAgg { input, windows, funcs, sorted } => {
+            let mut w = crate::node_window::Windows::new(windows, funcs, *sorted, ctx, outer);
+            // one partition after the other, if all windows have the same
+            let parts = *sorted && windows.len() > 1 && !windows[0].partition.is_empty() && windows.iter().all(|w| w.partition == windows[0].partition);
             let mut key: Vec<Datum> = Vec::new();
             let more = run(input, ctx, outer, &mut |r| {
-                let k = windows[0].partition.iter().map(|e| eval(e, &r, ctx, outer)).collect::<PgResult<Vec<_>>>()?;
-                if !rows.is_empty() && k.iter().zip(&key).any(|(a, b)| compare_datums(a, b) != Ordering::Equal) {
-                    let done = crate::node_window::exec_window_agg(std::mem::take(&mut rows), windows, funcs, ctx, outer)?;
-                    if !push_all(done, sink)? {
+                if parts {
+                    let k = windows[0].partition.iter().map(|e| eval(e, &r, ctx, outer)).collect::<PgResult<Vec<_>>>()?;
+                    if k.iter().zip(&key).any(|(a, b)| compare_datums(a, b) != Ordering::Equal) && !w.end(sink)? {
                         return Ok(false);
                     }
+                    key = k;
                 }
-                key = k;
-                rows.push(r);
-                Ok(true)
+                w.push(r, sink)
             })?;
-            if !more {
-                return Ok(false);
-            }
-            push_all(crate::node_window::exec_window_agg(rows, windows, funcs, ctx, outer)?, sink)
-        }
-        Plan::WindowAgg { input, windows, funcs, .. } => {
-            let rows = exec_plan(input, ctx, outer)?;
-            push_all(crate::node_window::exec_window_agg(rows, windows, funcs, ctx, outer)?, sink)
+            Ok(more && w.end(sink)?)
         }
         Plan::Project { input, exprs } if exprs.iter().any(BExpr::returns_set) => run(input, ctx, outer, &mut |r| {
             // ProjectSet: set-returning functions run in lockstep; shorter
@@ -1336,9 +1343,7 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             }
         }
         Plan::SetOp { op, all, left, right } => {
-            let l = exec_plan(left, ctx, outer)?;
-            let r = exec_plan(right, ctx, outer)?;
-            push_all(set_op(*op, *all, l, r), sink)
+            set_op(*op, *all, left, right, ctx, outer, sink)
         }
     }
 }
@@ -1446,30 +1451,97 @@ impl RowSource for OneRow<'_> {
     }
 }
 
-fn set_op(op: SetOp, all: bool, l: Vec<Row>, r: Vec<Row>) -> Vec<Row> {
-    let mut counts: BTreeMap<Key, usize> = BTreeMap::new();
-    for x in r {
-        *counts.entry(Key(x)).or_default() += 1;
-    }
+/// INTERSECT and EXCEPT (nodeSetOp.c): the rows of the right side are counted
+/// in a hash table, for those of the left one to look them up. If they are
+/// too many, both sides are sorted together
+fn set_op(op: SetOp, all: bool, left: &Plan, right: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> PgResult<bool> {
+    let limit = ctx.memory().1;
     let intersect = op == SetOp::Intersect;
-    let mut emitted = BTreeSet::new();
-    let mut out = Vec::new();
-    for x in l {
-        let k = Key(x.clone());
-        let c = counts.get(&k).copied().unwrap_or(0);
-        let keep = if all {
-            if c > 0 {
-                *counts.get_mut(&k).unwrap() -= 1;
-            }
-            (c > 0) == intersect
-        } else {
-            (c > 0) == intersect && emitted.insert(k)
-        };
-        if keep {
-            out.push(x);
+    let mut counts: Map<usize> = Map::default();
+    let mut bytes = 0;
+    let mut sort: Option<RowSort> = None;
+    run(right, ctx, outer, &mut |mut r| {
+        if let Some(s) = &mut sort {
+            r.push(Datum::Bool(true));
+            s.push(r)?;
+            return Ok(true);
         }
+        let h = hashing::hash(&r);
+        if let Some(i) = counts.find(h, &r) {
+            counts.items[i].1 += 1;
+            return Ok(true);
+        }
+        let width = r.len();
+        bytes += tuple_len(&r).next_multiple_of(8) + 8;
+        counts.insert(h, r, 1);
+        if charged(0, counts.len(), 0, bytes) > limit {
+            let by = (0..=width).map(|column| SortColumn { column, desc: false, nulls_first: false }).collect();
+            let s = sort.insert(RowSort::new(by, limit, None));
+            for (mut r, n) in std::mem::take(&mut counts).items {
+                r.push(Datum::Bool(true));
+                for _ in 1..n {
+                    s.push(r.clone())?;
+                }
+                s.push(r)?;
+            }
+        }
+        Ok(true)
+    })?;
+    let Some(mut sort) = sort else {
+        let mut seen: Option<Seen> = None;
+        let more = run(left, ctx, outer, &mut |r| {
+            let there = counts.find(hashing::hash(&r), &r).map(|i| &mut counts.items[i].1).filter(|n| **n > 0);
+            if there.is_some() != intersect {
+                if let (Some(n), true) = (there, all) {
+                    *n -= 1;
+                }
+                return Ok(true);
+            }
+            if all {
+                there.into_iter().for_each(|n| *n -= 1);
+                return sink(r);
+            }
+            seen.get_or_insert_with(|| Seen::new(r.len(), limit)).row(r, sink)
+        })?;
+        return Ok(more && seen.map_or(Ok(true), |mut s| s.finish(sink))?);
+    };
+    run(left, ctx, outer, &mut |mut r| {
+        r.push(Datum::Bool(false));
+        sort.push(r)?;
+        Ok(true)
+    })?;
+    // setop_retrieve_sorted(): the rows that are the same, those of the left
+    // side first
+    let mut now: Option<(Row, [usize; 2])> = None;
+    let out = |(row, [l, r]): (Row, [usize; 2]), sink: &mut Sink| -> PgResult<bool> {
+        let n = match (all, intersect) {
+            (true, true) => l.min(r),
+            (true, false) => l.saturating_sub(r),
+            (false, _) => usize::from(l > 0 && (r > 0) == intersect),
+        };
+        for _ in 0..n {
+            if !sink(row.clone())? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    let more = sort.finish(&mut |mut r| {
+        let side = usize::from(r.pop() == Some(Datum::Bool(true)));
+        if let Some((row, n)) = &mut now
+            && row.iter().zip(&r).all(|(a, b)| hashing::same(a, b))
+        {
+            n[side] += 1;
+            return Ok(true);
+        }
+        let mut n = [0; 2];
+        n[side] = 1;
+        now.replace((r, n)).map_or(Ok(true), |g| out(g, sink))
+    })?;
+    match now {
+        Some(g) if more => out(g, sink),
+        _ => Ok(more),
     }
-    out
 }
 
 pub fn sort_cmp(a: &Datum, b: &Datum, desc: bool, nulls_first: bool) -> Ordering {
@@ -1655,29 +1727,22 @@ fn exec_agg(p: &Plan, input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &
     let keys = if sets.is_empty() { keys } else { &keys[..keys.len() - 1] };
     let whole = [(0..keys.len()).collect::<Vec<usize>>()];
     let each: &[Vec<usize>] = if sets.is_empty() { &whole } else { sets };
-    let mut sorted = Vec::new();
+    let mut sorted: Option<(usize, RowSort)> = None;
     let sort = if in_order { vec![] } else { sort };
     if !sort.is_empty() {
         // the Sort below the Agg node
-        let mut keyed = Vec::new();
-        run(input, ctx, outer, &mut |r| {
-            let mut k = Vec::with_capacity(sort.len());
+        run(input, ctx, outer, &mut |mut r| {
+            let n = r.len();
             for p in &sort {
-                k.push(eval(p.expr, &r, ctx, outer)?);
+                r.push(eval(p.expr, &r, ctx, outer)?);
             }
-            keyed.push((k, r));
+            let (_, s) = sorted.get_or_insert_with(|| {
+                let by = sort.iter().enumerate().map(|(i, p)| SortColumn { column: n + i, desc: p.desc, nulls_first: p.nulls_first });
+                (n, RowSort::new(by.collect(), ctx.memory().0, None))
+            });
+            s.push(r)?;
             Ok(true)
         })?;
-        keyed.sort_by(|x, y| {
-            for (n, p) in sort.iter().enumerate() {
-                let c = sort_cmp(&x.0[n], &y.0[n], p.desc, p.nulls_first);
-                if c != Ordering::Equal {
-                    return c;
-                }
-            }
-            Ordering::Equal
-        });
-        sorted = keyed.into_iter().map(|(_, r)| r).collect();
     }
     let extras = aggs.iter().any(|a| a.distinct || !a.order.is_empty());
     let new_group = || Group {
@@ -1900,7 +1965,16 @@ fn exec_agg(p: &Plan, input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &
         }
         Ok(true)
     };
-    let more = if sort.is_empty() { run(input, ctx, outer, &mut advance)? } else { push_all(sorted, &mut advance)? };
+    let more = if sort.is_empty() {
+        run(input, ctx, outer, &mut advance)?
+    } else if let Some((n, mut s)) = sorted {
+        s.finish(&mut |mut r| {
+            r.truncate(n);
+            advance(r)
+        })?
+    } else {
+        true
+    };
     if !more {
         return Ok(false);
     }

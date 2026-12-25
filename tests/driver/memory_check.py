@@ -64,19 +64,18 @@ BIG = [
     ("timestamp series", "select count(s) from (select generate_series(timestamp '2000-01-01', timestamp '2900-01-01', interval '1 second') s) t"),
     ("infinite recursion", "with recursive t(n) as (select 1 union all select n + 1 from t) select n from t order by n desc"),
     ("doubling recursion", "with recursive t(n, s) as (select 1, 'x' union all select n + 1, s || s from t) select count(*) from t"),
-    ("cross join", "select a.id from big a, big b order by b.id"),
-    ("join with a condition", "select a.v from big a join big b on a.id <> b.id"),
+    ("cross join", "select a.id from big a, big b order by b.v || a.id"),
+    ("json_agg", "select length(json_agg(a.v)::text) from big a, generate_series(1, 100)"),
     ("sort", "select * from (select a.v from big a, generate_series(1, 100) order by a.v || a.id) s limit 1"),
     ("group by", "select count(*) from (select g, count(*) from generate_series(1, 100000000) g group by g) s"),
     ("string_agg", "select length(string_agg(repeat('x', 1000), '')) from generate_series(1, 1000000)"),
     ("array_agg", "select cardinality(array_agg(a.v)) from big a, generate_series(1, 100)"),
     ("insert", "insert into sink select a.id, b.v from big a, big b"),
-    ("window", "select sum(r) from (select row_number() over (order by a.id) r from big a, generate_series(1, 200)) s"),
     ("large values", "select count(distinct s) from (select repeat('x', 1000000) || g as s from generate_series(1, 100000) g) t"),
 ]
 # malloc keeps more than what is counted
 LIMIT = SERVER * 1.4
-ON_DISK = ("infinite recursion", "sort", "group by", "large values")
+ON_DISK = ("infinite recursion", "cross join", "sort", "group by", "large values", "insert")
 run(k, "set temp_file_limit = '300MB'")
 for name, q in BIG:
     peak = 0
@@ -85,7 +84,10 @@ for name, q in BIG:
 run(k, "reset temp_file_limit")
 # what does not fit into work_mem goes to disk
 time.sleep(0.3)
-for name, q, want in (("a sort on disk", "select count(*) from (select a.v from big a, generate_series(1, 30) order by a.v || a.id offset 1) s", 2999999),
+for name, q, want in (("a window on disk", "select sum(r)::bigint from (select row_number() over (order by a.id) r, lag(a.id) over (order by a.id) from big a, generate_series(1, 30)) s", 4500001500000),
+                      ("EXCEPT on disk", "select count(*) from (select a.id + g * 100000 from big a, generate_series(1, 30) g except select a.id from big a) s", 3000000),
+                      ("a recursion on disk", "with recursive t(n, id, v) as (select 1, id, v from big, generate_series(1, 10) union all select n + 1, id, v from t where n < 3) select count(*) from t", 3000000),
+                      ("a sort on disk", "select count(*) from (select a.v from big a, generate_series(1, 30) order by a.v || a.id offset 1) s", 2999999),
                       ("a hash aggregate on disk", "select count(*) from (select g, count(*) from generate_series(1, 5000000) g group by g) s", 5000000),
                       ("a DISTINCT on disk", "select count(*) from (select distinct g::text from generate_series(1, 3000000) g) s", 3000000),
                       ("a hash join on disk", "select count(*) from (select a.id * 100 + g k, a.v from big a, generate_series(1, 30) g) x join (select a.id * 100 + g k, a.v from big a, generate_series(1, 30) g) y using (k)", 3000000)):
@@ -93,6 +95,19 @@ for name, q, want in (("a sort on disk", "select count(*) from (select a.v from 
     base = rss()
     r = run(k, q)
     check(name, r == want and peak < base + 150, (r, f"{base} MB, peak {peak} MB"))
+# results that are larger than the memory of the server
+for name, q in (("rows for the client", "select a.id, a.v from big a, generate_series(1, 100)"), ("sorted rows for the client", "select a.id, a.v from big a, generate_series(1, 30) order by a.v, a.id")):
+    peak, n = 0, 0
+    base = rss()
+    with connect() as c:
+        for _ in c.cursor().stream(q):
+            n += 1
+    check(name, n == (10000000 if "sorted" not in name else 3000000) and peak < base + 150, (n, f"{base} MB, peak {peak} MB"))
+peak, n, base = 0, 0, rss()
+with k.cursor().copy("copy (select a.id, a.v from big a, generate_series(1, 100)) to stdout") as c:
+    for b in c:
+        n += len(b)
+check("COPY TO", n > 1000000000 and peak < base + 100, (n, f"{base} MB, peak {peak} MB"))
 # rows that nobody keeps take no memory
 for name, q, want in (("a series, counted", "select count(*) from generate_series(1, 20000000)", 20000000),
                       ("a cross join, counted", "select count(*) from big a, generate_series(1, 100)", 10000000),

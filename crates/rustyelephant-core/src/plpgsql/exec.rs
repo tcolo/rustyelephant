@@ -663,7 +663,8 @@ impl<'a> Exec<'a> {
         let rname = var_name(&self.c.vars[rec]);
         match &self.vals[rec] {
             Val::Rec(Some(r)) => match r.desc().iter().position(|c| c.0 == name) {
-                Some(i) => Ok(r.vals[i].clone()),
+                // (an attribute that the type got since then is NULL)
+                Some(i) => Ok(r.vals.get(i).cloned().unwrap_or(Datum::Null)),
                 None => Err(no_field(rname, name)),
             },
             _ => match self.type_of(rec) {
@@ -1561,9 +1562,10 @@ impl<'a> Exec<'a> {
                 let was = self.fetch(*cursor)?;
                 let name = self.open(*cursor, &OpenQuery::Bound(args.clone()))?;
                 let (rows, desc) = {
-                    let c = lock(&self.info.cursors);
-                    let c = c.get(&name).expect("just opened");
-                    (c.rows.clone(), row_desc(&c.columns))
+                    let mut c = lock(&self.info.cursors);
+                    let c = c.get_mut(&name).expect("just opened");
+                    let rows = (0..c.rows.len()).map(|i| c.rows.get(i).cloned()).collect::<PgResult<Vec<Row>>>()?;
+                    (rows, row_desc(&c.columns))
                 };
                 let rc = self.loop_rows(label, *target, rows, &desc, body)?;
                 lock(&self.info.cursors).remove(&name);
@@ -2110,7 +2112,7 @@ impl<'a> Exec<'a> {
             return pg_err!("42P11", "cannot open this query as cursor");
         };
         let name = given.clone().unwrap_or_else(|| format!("<unnamed portal {}>", self.info.portals.fetch_add(1, Ordering::Relaxed) + 1));
-        lock(&self.info.cursors).insert(name.clone(), Cursor { columns, rows: out.rows, pos: 0, hold: false, in_txn: true });
+        lock(&self.info.cursors).insert(name.clone(), Cursor { columns, rows: crate::spill::Store::of(out.rows), pos: 0, hold: false, in_txn: true });
         if given.is_none() {
             if let Var::Var { name, constant: true, .. } = &c.vars[no] {
                 return pg_err!("22005", "variable \"{name}\" is declared CONSTANT");
@@ -2142,7 +2144,12 @@ impl<'a> Exec<'a> {
         let (rows, desc) = {
             let mut all = lock(&self.info.cursors);
             let c = all.get_mut(&name).ok_or_else(missing)?;
-            (c.fetch(&dir), row_desc(&c.columns))
+            let mut rows = Vec::new();
+            c.fetch(&dir, &mut |r| {
+                rows.push(r.clone());
+                Ok(())
+            })?;
+            (rows, row_desc(&c.columns))
         };
         let n = rows.len();
         if !is_move && let Some(t) = target {
