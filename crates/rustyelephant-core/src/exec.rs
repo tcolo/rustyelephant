@@ -131,17 +131,23 @@ pub fn eval_range(r: &KeyRangeExpr, ctx: &ExecCtx, outer: Option<&Outer>) -> PgR
         k.push(Datum::Null);
         hi = Some((k, false));
     }
-    let mut search = Vec::with_capacity(r.search.len());
-    for s in &r.search {
+    let Some(search) = searches(&r.search, &empty, ctx, outer)? else { return Ok(None) };
+    Ok(Some(KeyRange { lo, hi, search, after: None }))
+}
+
+/// What to look for in an index that is no btree (None: nothing matches)
+fn searches(all: &[crate::gist::SearchExpr], row: &Row, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Option<Vec<crate::gist::Search>>> {
+    let mut search = Vec::with_capacity(all.len());
+    for s in all {
         let null = matches!(s.strategy, crate::gist::Strategy::Null | crate::gist::Strategy::NotNull);
-        let value = if null { Datum::Null } else { eval(&s.value, &empty, ctx, outer)? };
+        let value = if null { Datum::Null } else { eval(&s.value, row, ctx, outer)? };
         // (the operators are strict)
         if value.is_null() && !null && !matches!(s.strategy, crate::gist::Strategy::Near(_)) {
             return Ok(None);
         }
         search.push(crate::gist::Search { column: s.column, strategy: s.strategy, value });
     }
-    Ok(Some(KeyRange { lo, hi, search, after: None }))
+    Ok(Some(search))
 }
 
 /// Subquery results by the address of the plan. An entry holds on to its
@@ -830,7 +836,7 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                 None => Ok(true),
             }
         }
-        Plan::IndexNestLoop { join, left, table, index, keys, lower, upper, own, memo, qual, right_width, only, rel, .. } => {
+        Plan::IndexNestLoop { join, left, table, index, keys, lower, upper, search, own, memo, qual, right_width, only, rel, .. } => {
             let mut cache = memo.as_ref().map(|m| Cache::new(m.limit));
             let count = |seen: Instr| {
                 if let Some(instr) = ctx.instr {
@@ -844,6 +850,10 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                     let (lo, hi) = (bound(lower)?, bound(upper)?);
                     if lo.iter().chain(&hi).any(|b| b.0.is_null()) {
                         return Ok(vec![]);
+                    }
+                    if !search.is_empty() {
+                        let search = searches(search, &lr, ctx, outer)?.map(|search| KeyRange { search, ..Default::default() });
+                        return Ok(search.into_iter().collect());
                     }
                     let mut lookups: Vec<Key> = Vec::with_capacity(keys.len());
                     'alternatives: for alt in keys {

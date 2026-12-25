@@ -29,6 +29,8 @@ pub enum Strategy {
     /// no condition: the entries are wanted in the order of this distance
     /// (amcanorderbyop)
     Near(GeoOp),
+    /// that of a GIN index, by its number
+    Gin(u8),
     Equal,
     Null,
     NotNull,
@@ -54,10 +56,19 @@ pub struct SearchExpr {
 // The planner's side
 // ----------------------------------------------------------------------
 
+/// The same for any access method but btree and hash
+/// `value`: what the key may be compared with
+pub fn clause_of<'a>(method: u32, c: &'a BExpr, key: &BExpr, value: Values) -> Option<(Strategy, &'a BExpr, bool)> {
+    let found = if method == crate::opclasscmds::GIN { crate::gin::clause(c, key, value) } else { clause(c, key, value) };
+    found.filter(|f| !matches!(f.0, Strategy::Geo(op) if !searchable(method, op, false)))
+}
+
+type Values<'a> = &'a dyn Fn(&BExpr) -> bool;
+
 /// match_clause_to_indexcol(): the condition as one on the key, the value,
 /// and is the key on the left?
-pub fn clause<'a>(c: &'a BExpr, key: &BExpr) -> Option<(Strategy, &'a BExpr, bool)> {
-    use crate::optimizer::{is_key, is_steady};
+fn clause<'a>(c: &'a BExpr, key: &BExpr, is_steady: Values) -> Option<(Strategy, &'a BExpr, bool)> {
+    use crate::optimizer::is_key;
     use RangeOp as R;
     const NONE: BExpr = BExpr::Const(Datum::Null);
     static NULL: BExpr = NONE;
@@ -89,7 +100,7 @@ pub fn clause<'a>(c: &'a BExpr, key: &BExpr) -> Option<(Strategy, &'a BExpr, boo
             };
             Some((Strategy::Op(op), left, false))
         }
-        BExpr::Func { func: ScalarFunc::Geo(op), args, .. } => geo_clause(*op, args, key, false).map(|(op, v, left)| (Strategy::Geo(op), v, left)),
+        BExpr::Func { func: ScalarFunc::Geo(op), args, .. } => geo_clause(*op, args, key, is_steady, false).map(|(op, v, left)| (Strategy::Geo(op), v, left)),
         _ => None,
     }
 }
@@ -98,13 +109,13 @@ pub fn clause<'a>(c: &'a BExpr, key: &BExpr) -> Option<(Strategy, &'a BExpr, boo
 /// of (match_clause_to_ordering_op())
 pub fn distance<'a>(method: u32, e: &'a BExpr, key: &BExpr) -> Option<(GeoOp, &'a BExpr)> {
     let BExpr::Func { func: ScalarFunc::Geo(op), args, .. } = e.bare() else { return None };
-    geo_clause(*op, args, key, true).filter(|f| searchable(method, f.0, true)).map(|(op, v, _)| (op, v))
+    geo_clause(*op, args, key, &crate::optimizer::is_steady, true).filter(|f| searchable(method, f.0, true)).map(|(op, v, _)| (op, v))
 }
 
 /// An operator of geometric types with the key on its left, the commutator
 /// if it has to be
-fn geo_clause<'a>(op: GeoOp, args: &'a [BExpr], key: &BExpr, sort: bool) -> Option<(GeoOp, &'a BExpr, bool)> {
-    use crate::optimizer::{is_key, is_steady};
+fn geo_clause<'a>(op: GeoOp, args: &'a [BExpr], key: &BExpr, is_steady: Values, sort: bool) -> Option<(GeoOp, &'a BExpr, bool)> {
+    use crate::optimizer::is_key;
     let [left, right] = args else { return None };
     let any = |op| [GIST, SPGIST].into_iter().any(|m| searchable(m, op, sort));
     if is_key(left, key) && is_steady(right) && any(op) {
@@ -135,7 +146,7 @@ pub fn searchable(method: u32, op: GeoOp, sort: bool) -> bool {
 /// and circles the box
 pub fn can_return(method: u32, ty: &DataType) -> bool {
     match method {
-        HASH => false,
+        HASH | crate::opclasscmds::GIN => false,
         GIST | SPGIST => matches!(crate::pgtype::base_type(ty), DataType::Range(_) | DataType::Geo(geo::GeoType::Point | geo::GeoType::Box)),
         _ => true,
     }
@@ -247,7 +258,7 @@ impl Union {
             Strategy::Equal => test(R::Contains),
             // (anything contains what is empty)
             Strategy::Op(op) => test(op),
-            Strategy::Null | Strategy::NotNull | Strategy::Near(_) | Strategy::Geo(_) => true,
+            Strategy::Null | Strategy::NotNull | Strategy::Near(_) | Strategy::Geo(_) | Strategy::Gin(_) => true,
         }
     }
 
@@ -368,7 +379,7 @@ pub fn matches(key: &[Datum], all: &[Search]) -> bool {
         match s.strategy {
             Strategy::Null => d.is_null(),
             Strategy::NotNull => !d.is_null(),
-            Strategy::Near(_) => true,
+            Strategy::Near(_) | Strategy::Gin(_) => true,
             _ if d.is_null() => false,
             Strategy::Equal => crate::types::compare_datums(d, &s.value).is_eq(),
             Strategy::Op(op) => call(op, &[d.clone(), s.value.clone()], &DataType::Bool).map_or(true, |d| d == Datum::Bool(true)),

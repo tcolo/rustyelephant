@@ -121,7 +121,7 @@ fn params(ex: &Ex, out: &mut Vec<Node>) {
 
 /// expression_returns_set_rows(): the rows that a function is expected to
 /// return
-fn set_rows(n: &Node) -> f64 {
+fn set_rows(n: &Node, est: Option<&Estimator>) -> f64 {
     let (oid, name, args) = match n {
         Node::Call { name, args } => {
             let p = pgcat::procs_called(name).into_iter().filter(|p| p.retset).find(|p| p.args.len() == args.len() || p.args.len() > args.len());
@@ -130,10 +130,10 @@ fn set_rows(n: &Node) -> f64 {
         }
         Node::FuncExpr { funcid, args, .. } => match pgcat::proc_row(*funcid) {
             Some(p) if p.retset => (p.oid, p.name, args),
-            _ => return children(n).iter().map(set_rows).fold(1.0, f64::max),
+            _ => return children(n).iter().map(|n| set_rows(n, est)).fold(1.0, f64::max),
         },
         Node::Bound { .. } | Node::Raw(..) | Node::Var { .. } | Node::Below(_) => return 1.0,
-        n => return children(n).iter().map(set_rows).fold(1.0, f64::max),
+        n => return children(n).iter().map(|n| set_rows(n, est)).fold(1.0, f64::max),
     };
     let known: Option<Vec<&Datum>> = args.iter().map(|a| if let Node::Const { value, .. } = strip(a) { Some(value) } else { None }).collect();
     if name == "generate_series" && args.iter().any(|a| matches!(strip(a), Node::Const { value: Datum::Null, .. })) {
@@ -156,7 +156,7 @@ fn set_rows(n: &Node) -> f64 {
         }
     }
     if name == "unnest" && args.len() == 1 {
-        return array_length(&args[0]);
+        return array_length(&args[0], est);
     }
     if oid >= pgcat::FIRST_NORMAL_OID {
         return 1000.0;
@@ -178,7 +178,7 @@ impl<'a> Coster<'a> {
     }
 
     fn expr(&self, n: &Node) -> Qual {
-        self.conf.expr(n, &|text, test| self.subplan(text, test))
+        self.conf.expr(n, &self.est, &|text, test| self.subplan(text, test))
     }
 
     fn exprs<'n>(&self, l: impl IntoIterator<Item = &'n Node>) -> Qual {
@@ -546,12 +546,12 @@ impl<'a> Coster<'a> {
             }
             "Unique" => {
                 let keys: Vec<&Node> = ex.call.iter().map(strip_below).collect();
-                let n = self.est.num_groups(&keys, input.rows, &set_rows);
+                let n = self.est.num_groups(&keys, input.rows, &|n| set_rows(n, Some(&self.est)));
                 Cost { total: input.total + conf.cpu_operator * input.rows * keys.len() as f64, rows: n, ..input }
             }
             "ProjectSet" => {
                 let t = self.target_cost(target);
-                let rows = input.rows * target.iter().map(set_rows).fold(1.0, f64::max);
+                let rows = input.rows * target.iter().map(|n| set_rows(n, Some(&self.est))).fold(1.0, f64::max);
                 Cost {
                     startup: input.startup + t.startup,
                     total: input.total + t.startup + (conf.cpu_tuple + t.per_tuple) * input.rows + (rows - input.rows) * conf.cpu_tuple / 2.0,
@@ -657,7 +657,7 @@ impl<'a> Coster<'a> {
             "Function Scan" => {
                 let q = self.exprs(&ex.call);
                 call = q.startup + q.per_tuple;
-                clamp_row_est(ex.call.iter().map(set_rows).fold(0.0, f64::max))
+                clamp_row_est(ex.call.iter().map(|n| set_rows(n, Some(&self.est))).fold(0.0, f64::max))
             }
             "WorkTable Scan" => {
                 per_row += conf.cpu_tuple;
@@ -757,7 +757,7 @@ impl<'a> Coster<'a> {
                 let (left, eq) = match c {
                     Node::ScalarArrayOpExpr { args, .. } => {
                         arrays = true;
-                        scans *= args.get(1).map_or(1.0, array_length).max(1.0);
+                        scans *= args.get(1).map_or(1.0, |a| array_length(a, None)).max(1.0);
                         (args.first(), true)
                     }
                     c => (children(c).first().map(|_| c).and_then(|c| if let Node::OpExpr { args, .. } = c { args.first() } else { None }), equality(c).is_some()),
@@ -783,8 +783,18 @@ impl<'a> Coster<'a> {
             let (startup, total) = if sorted {
                 let c = self.conf.btree(ix, found, scans, conds.len(), args, loops);
                 (c.0, c.1)
+            } else if method == crate::opclasscmds::GIN {
+                let classes = t.indexes.iter().find(|i| i.name == index).and_then(|i| Some(self.cat.index_rules.get(self.cat, t, i).ok()?.classes(i))).unwrap_or_default();
+                let all: Vec<_> = conds.iter().filter_map(|c| {
+                    let Node::OpExpr { opno, args, .. } = c else { return None };
+                    let k = keys.iter().position(|k| *k == norm(strip(&args[0]))).unwrap_or(0);
+                    let value = if let Some(Node::Const { value, .. }) = args.get(1).map(strip) { Some(value) } else { None };
+                    Some((k, crate::gin::counts_of(*classes.get(k)?, crate::pgcat::oper_row(*opno)?.name, value)))
+                }).collect();
+                let per_row = keys.iter().zip(&classes).map(|(k, class)| class.keys_of(self.est.width(k) as f64)).sum();
+                crate::gin::sought(&all).map_or((0.0, 0.0), |n| self.conf.gin(r.tuples.min(ix.tuples), per_row, n, conds.len(), share, loops))
             } else {
-                self.conf.other_index(method, ix, found, conds.len(), args)
+                self.conf.other_index(method, ix, found, conds.len(), args, loops)
             };
             if ex.sname != "Bitmap Heap Scan" {
                 let mut cor = keys.first().filter(|_| sorted).map_or(0.0, |k| self.est.correlation(k));
@@ -870,7 +880,7 @@ impl<'a> Coster<'a> {
             }
             matches!(x.sname, "Aggregate" | "Group" | "Unique")
         };
-        let groups = |x: &Ex| if grouped(x) { x.cost.rows } else { self.est.num_groups(&x.output.iter().map(strip_below).collect::<Vec<_>>(), x.cost.rows, &set_rows) };
+        let groups = |x: &Ex| if grouped(x) { x.cost.rows } else { self.est.num_groups(&x.output.iter().map(strip_below).collect::<Vec<_>>(), x.cost.rows, &|n| set_rows(n, Some(&self.est))) };
         let command = ex.command.unwrap_or("");
         let (gl, gr) = (groups(l), groups(r));
         let (n, swap) = if command.starts_with("Intersect") { (gl.min(gr), gr < gl) } else { (gl, false) };
@@ -917,7 +927,7 @@ impl<'a> Coster<'a> {
         }
         let n = states.len();
         let sets = ex.props.iter().find_map(|p| if let Prop::Sets(s) = &p.1 { Some(s) } else { None });
-        let groups = |keys: &[&Node]| self.est.num_groups(&keys.iter().map(|k| strip_below(k)).collect::<Vec<_>>(), input.rows, &set_rows);
+        let groups = |keys: &[&Node]| self.est.num_groups(&keys.iter().map(|k| strip_below(k)).collect::<Vec<_>>(), input.rows, &|n| set_rows(n, Some(&self.est)));
         let having: Vec<&Node> = ex.filter.iter().collect();
         let q = self.exprs(having.iter().copied());
         let share = self.est.clauselist(&having, None);
@@ -1003,7 +1013,7 @@ impl<'a> Coster<'a> {
         total += conf.cpu_operator * (partition.len() + order.len()) as f64 * input.rows;
         total += conf.cpu_tuple * input.rows;
         // get_windowclause_startup_tuples()
-        let groups = |k: &[(Node, String)], rows: f64| self.est.num_groups(&k.iter().map(|k| strip_below(&k.0)).collect::<Vec<_>>(), rows, &set_rows);
+        let groups = |k: &[(Node, String)], rows: f64| self.est.num_groups(&k.iter().map(|k| strip_below(&k.0)).collect::<Vec<_>>(), rows, &|n| set_rows(n, Some(&self.est)));
         let part = if partition.is_empty() { input.rows } else { input.rows / groups(partition, input.rows) };
         let peers = if order.is_empty() { 1.0 } else { part / groups(order, part) };
         let text: String = frame.iter().map(|f| if let Frag::Text(t) = f { t } else { "?" }).collect();

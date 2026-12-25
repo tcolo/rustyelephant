@@ -4482,14 +4482,18 @@ fn shape_of(subs: Vec<crate::ast::Sub<BExpr>>) -> (crate::adt::arrays::Shape, Ve
 }
 
 /// Has the type an operator class for btree? json, jsonpath and the geometric
-/// types have none
+/// types have none, nor have arrays of them
 pub(crate) fn has_order(ty: &DataType) -> bool {
-    !matches!(crate::pgtype::base_type(ty), DataType::Json | DataType::Geo(_))
+    match crate::pgtype::base_type(ty) {
+        DataType::Json | DataType::Geo(_) => false,
+        DataType::Array(e) => has_order(&e),
+        _ => true,
+    }
 }
 
 /// get_sort_group_operators(): json has no equality or ordering operator
 pub(crate) fn check_sortable(ty: &DataType, ordering: bool, loc: Option<usize>) -> PgResult<()> {
-    if has_order(ty) && !matches!(ty, DataType::Array(e) if !has_order(e)) {
+    if has_order(ty) {
         return Ok(());
     }
     let what = if ordering { "ordering" } else { "equality" };
@@ -4738,10 +4742,11 @@ fn plan_refs(p: &Plan, depth: usize, hit: &dyn Fn(usize, usize) -> bool) -> bool
                 || r.lower.as_ref().is_some_and(|(x, _)| e(x))
                 || r.upper.as_ref().is_some_and(|(x, _)| e(x))
         }),
-        Plan::IndexNestLoop { left, keys, lower, upper, own, memo, qual, .. } => {
+        Plan::IndexNestLoop { left, keys, lower, upper, search, own, memo, qual, .. } => {
             plan_refs(left, depth, hit)
                 || keys.iter().flatten().any(e)
                 || lower.iter().chain(upper).any(|(x, _)| e(x))
+                || search.iter().any(|s| e(&s.value))
                 || own.iter().chain(qual).any(e)
                 || memo.iter().flat_map(|m| &m.keys).any(e)
         }

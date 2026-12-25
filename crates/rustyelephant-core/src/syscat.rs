@@ -3150,7 +3150,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
         }
         (PC, "pg_stats") | (PC, "pg_stats_ext_exprs") => {
-            use crate::statistics::{KIND_HISTOGRAM, KIND_MCV, KIND_RANGE_BOUNDS, KIND_RANGE_LENGTHS};
+            use crate::statistics::{KIND_DISTINCT_COUNTS, KIND_ELEMENTS, KIND_HISTOGRAM, KIND_MCV, KIND_RANGE_BOUNDS, KIND_RANGE_LENGTHS};
+            let numbers = |c: &crate::statistics::ColumnStats, k: i16| c.slot(k).map_or(Datum::Null, |x| ArrayVal::new(x.numbers.iter().map(|f| Datum::Float4(*f)).collect(), &DataType::Float4));
             if def.name == "pg_stats_ext_exprs" {
                 for s in &cat.statexts {
                     let Some(tb) = cat.table_by_oid(s.rel) else { continue };
@@ -3182,6 +3183,9 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                                 ("most_common_freqs", c.and_then(|c| c.slot(KIND_MCV)).map_or(Datum::Null, |x| ArrayVal::new(x.numbers.iter().map(|f| Datum::Float4(*f)).collect(), &DataType::Float4))),
                                 ("histogram_bounds", values(KIND_HISTOGRAM)),
                                 ("correlation", c.and_then(|c| c.correlation()).map_or(Datum::Null, Datum::Float4)),
+                                ("most_common_elems", values(KIND_ELEMENTS)),
+                                ("most_common_elem_freqs", c.map_or(Datum::Null, |c| numbers(c, KIND_ELEMENTS))),
+                                ("elem_count_histogram", c.map_or(Datum::Null, |c| numbers(c, KIND_DISTINCT_COUNTS))),
                                 ("range_length_histogram", values(KIND_RANGE_LENGTHS)),
                                 ("range_empty_frac", c.and_then(|c| c.slot(KIND_RANGE_LENGTHS)).and_then(|x| x.numbers.first()).map_or(Datum::Null, |f| Datum::Float4(*f))),
                                 ("range_bounds_histogram", values(KIND_RANGE_BOUNDS)),
@@ -3214,6 +3218,9 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("most_common_freqs", s.slot(KIND_MCV).map_or(Datum::Null, |x| ArrayVal::new(x.numbers.iter().map(|f| Datum::Float4(*f)).collect(), &DataType::Float4))),
                     ("histogram_bounds", values(KIND_HISTOGRAM)),
                     ("correlation", s.correlation().map_or(Datum::Null, Datum::Float4)),
+                    ("most_common_elems", values(KIND_ELEMENTS)),
+                    ("most_common_elem_freqs", numbers(&s, KIND_ELEMENTS)),
+                    ("elem_count_histogram", numbers(&s, KIND_DISTINCT_COUNTS)),
                     ("range_length_histogram", values(KIND_RANGE_LENGTHS)),
                     ("range_empty_frac", s.slot(KIND_RANGE_LENGTHS).and_then(|x| x.numbers.first()).map_or(Datum::Null, |f| Datum::Float4(*f))),
                     ("range_bounds_histogram", values(KIND_RANGE_BOUNDS)),
@@ -3523,6 +3530,7 @@ pub enum CatFunc {
     GetTriggerDef,
     /// pg_table_size and friends: page counts are not visible here
     RelationSize,
+    GinCleanPendingList,
     SizePretty,
     QuoteIdent,
     QuoteLiteral,
@@ -4027,6 +4035,24 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
             b(true)
         }
         F::RelationSize => Datum::Null,
+        // (there is no such list: entries go to their place at once)
+        F::GinCleanPendingList => {
+            let oid = oid_arg(0);
+            let Some((t, i)) = index_by_oid(cat, oid) else {
+                return Err(match cat.table_by_oid(oid) {
+                    Some(t) => PgError::new("42809", format!("\"{}\" is not an index", crate::names::bare(&t.name))),
+                    None => PgError::new("XX000", format!("could not open relation with OID {oid}")),
+                });
+            };
+            let (name, method) = (names::bare(&i.name), i.method());
+            if method != crate::opclasscmds::GIN {
+                return Err(PgError::new("42809", format!("\"{name}\" is not a GIN index")));
+            }
+            if !cat.sec.owns(sess.me.role, crate::acl::CLASS_REL, t.oid) {
+                return Err(PgError::new("42501", format!("must be owner of index {name}")));
+            }
+            Datum::Int8(0)
+        }
         F::SettingFlags => crate::guc::flags(&args[0].to_text().unwrap_or_default()),
         F::NameConcatOid => {
             let (name, tail) = (args[0].to_text().unwrap_or_default(), format!("_{}", oid_arg(1)));

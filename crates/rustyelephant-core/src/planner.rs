@@ -600,6 +600,8 @@ struct Look {
     /// bounds of the key after those
     lower: Option<(BExpr, bool)>,
     upper: Option<(BExpr, bool)>,
+    /// what else an index that is no btree looks for
+    search: Vec<crate::gist::SearchExpr>,
     /// the conditions of the join that the index checks, and all those that
     /// the scan can check (ppi_clauses)
     used: Vec<Rc<Clause>>,
@@ -621,6 +623,7 @@ struct Rel {
 
 /// An index that a leaf could use, and what its own conditions find in it
 struct Choice {
+    classes: Vec<crate::gin::Class>,
     name: String,
     /// the access method
     method: u32,
@@ -1475,7 +1478,7 @@ impl<'a> Planner<'a> {
             let node = self.node(&c.expr);
             let sides = c.sides.map(|s| Sides { left_class: self.live(s.left_class), right_class: self.live(s.right_class), ..s });
             let c = Rc::get_mut(c).expect("not shared yet");
-            c.cost = self.conf.expr(&node, &|_, _| Qual::default());
+            c.cost = self.conf.expr(&node, &self.est, &|_, _| Qual::default());
             c.node = node;
             c.sides = sides;
         }
@@ -1497,7 +1500,7 @@ impl<'a> Planner<'a> {
         };
         let node = self.node(&expr);
         let c = Rc::new(Clause {
-            cost: self.conf.expr(&node, &|_, _| Qual::default()),
+            cost: self.conf.expr(&node, &self.est, &|_, _| Qual::default()),
             node,
             expr,
             rels: m.1 | n.1,
@@ -1674,7 +1677,7 @@ impl<'a> Planner<'a> {
             .map(|q| {
                 let g = q.map_columns(&|c| c + offset);
                 let node = self.node(&g);
-                Rc::new(Clause { cost: self.conf.expr(&node, &|_, _| Qual::default()), node, expr: g, rels: bit(i), required: bit(i), sides: None, delayed: false, pushed: true })
+                Rc::new(Clause { cost: self.conf.expr(&node, &self.est, &|_, _| Qual::default()), node, expr: g, rels: bit(i), required: bit(i), sides: None, delayed: false, pushed: true })
             })
             .collect();
         let rows = clamp_row_est(tuples * self.share(&clauses, None));
@@ -1754,7 +1757,7 @@ impl<'a> Planner<'a> {
             let size = btree_size(entries, width, if c.unique { None } else { distinct });
             let sorted = c.method == crate::opclasscmds::BTREE;
             let given = optimizer::promotable(conds.clone());
-            let found = if sorted { optimizer::ranges_for_keys(&c.keys, &given) } else { optimizer::searches_for_keys(c.method, &c.keys, &given) };
+            let found = if sorted { optimizer::ranges_for_keys(&c.keys, &given) } else { optimizer::searches_for_keys(c.method, &c.classes, &c.keys, &given) };
             let (ranges, fixed, used) = match found {
                 Some((r, eq, used)) => (Some(r), eq, conds.iter().enumerate().filter(|(_, c)| used.contains(&(c.bare() as *const BExpr))).map(|(i, _)| i).collect()),
                 None if c.partial => (Some(vec![KeyRangeExpr { prefix: vec![], lower: None, upper: None, not_null: false, search: vec![] }]), 0, vec![]),
@@ -1780,8 +1783,8 @@ impl<'a> Planner<'a> {
                 t.pk_columns().unwrap_or(&[]).iter().map(|&c| t.columns[c].ty.clone()).collect()
             };
             let key = |x: usize| key(x) && (sorted || include.contains(&x) || c.keys.iter().zip(&types).any(|(k, t)| *k == BExpr::Column(x) && crate::gist::can_return(c.method, t)));
-            let only = self.s.enable.indexonlyscan && c.method != crate::opclasscmds::HASH && above.chain(checked).all(key);
-            v.push(Choice { only, method: c.method, name: c.name, keys: c.keys, unique: c.unique, ranges, used, pred, implied, fixed, size });
+            let only = self.s.enable.indexonlyscan && !matches!(c.method, crate::opclasscmds::HASH | crate::opclasscmds::GIN) && above.chain(checked).all(key);
+            v.push(Choice { classes: c.classes, only, method: c.method, name: c.name, keys: c.keys, unique: c.unique, ranges, used, pred, implied, fixed, size });
         }
         v.reverse();
         v
@@ -1858,6 +1861,10 @@ impl<'a> Planner<'a> {
             let index = if near.is_empty() { index } else { (index.0, index.1 + near.len() as f64 * self.conf.cpu_operator * (share * size.0).round_ties_even().max(1.0)) };
             let rest = self.qual_cost(scan.quals.iter().enumerate().filter(|(k, _)| !c.used.contains(k) && !c.implied.contains(k)).map(|q| q.1));
             for (order, keys) in [(first, forward), (ScanOrder::Backward, backward)] {
+                // (a GIN index has no amgettuple: only bitmap scans)
+                if c.method == crate::opclasscmds::GIN {
+                    break;
+                }
                 if order == ScanOrder::Backward && keys.is_empty() {
                     continue;
                 }
@@ -1909,7 +1916,7 @@ impl<'a> Planner<'a> {
         for q in own {
             if let Node::ScalarArrayOpExpr { args, .. } = &q.node {
                 arrays = true;
-                scans *= args.get(1).map_or(1.0, crate::selfuncs::array_length).max(1.0);
+                scans *= args.get(1).map_or(1.0, |a| crate::selfuncs::array_length(a, None)).max(1.0);
             }
             if let BExpr::Or(..) = q.expr.bare() {
                 arrays = true;
@@ -1926,8 +1933,22 @@ impl<'a> Planner<'a> {
             scans = f64::min(scans, (c.size.pages * 0.3333333).ceil()).max(1.0);
             (share * tuples / scans).round_ties_even()
         };
+        if c.method == crate::opclasscmds::GIN {
+            // gincost_opexpr() of each condition
+            let offset = self.leaves[leaf].offset;
+            let of = |q: &&Rc<Clause>, value: &dyn Fn(&BExpr) -> bool| {
+                let e = q.expr.bare().map_columns(&|c| c.wrapping_sub(offset));
+                let (k, (s, v, _)) = c.keys.iter().enumerate().find_map(|(k, key)| Some((k, crate::gin::clause(&e, key, value)?)))?;
+                Some((k, crate::gin::counts(c.classes[k], s, if let BExpr::Const(d) = v { Some(d) } else { None })))
+            };
+            let all: Vec<_> = own.iter().filter_map(|q| of(q, &optimizer::is_steady)).chain(join.iter().filter_map(|q| of(q, &|_| true))).collect();
+            let Some(keys) = crate::gin::sought(&all) else { return ((0.0, 0.0), 0.0, 0.0) };
+            let per_row = c.keys.iter().zip(&c.classes).map(|(k, class)| class.keys_of(self.est.width(&self.node(&k.map_columns(&|c| c + offset))) as f64)).sum();
+            let (startup, total) = self.conf.gin(tuples.min(c.size.tuples), per_row, keys, own.len() + join.len(), share, loops);
+            return ((startup, total), share, 0.0);
+        }
         if c.method != crate::opclasscmds::BTREE {
-            let (startup, total) = self.conf.other_index(c.method, c.size, found, own.len(), Qual::default());
+            let (startup, total) = self.conf.other_index(c.method, c.size, found, own.len() + join.len(), Qual::default(), loops);
             return ((startup, total), share, 0.0);
         }
         let (startup, total, _) = self.conf.btree(c.size, found, scans, own.len() + join.len(), Qual::default(), loops);
@@ -2635,18 +2656,46 @@ impl<'a> Planner<'a> {
         let offset = self.leaves[leaf].offset;
         let mut out = Vec::new();
         // get_baserel_parampathinfo()
-        let look = |index: usize, keys: Vec<Vec<BExpr>>, bounds: [Option<(BExpr, bool)>; 2], used: Vec<Rc<Clause>>, own: Vec<usize>| {
+        let look = |index: usize, keys: Vec<Vec<BExpr>>, bounds: [Option<(BExpr, bool)>; 2], search: Vec<crate::gist::SearchExpr>, used: Vec<Rc<Clause>>, own: Vec<usize>| {
             let from = used.iter().fold(0, |a, q| a | q.rels) & !inner;
             let all = on.iter().filter(|q| q.rels & inner != 0 && within(q.rels, inner | from) && !has_volatile(&q.expr)).cloned().collect();
             let [lower, upper] = bounds;
-            Rc::new(Look { leaf, index, keys, lower, upper, used, all, own, from })
+            Rc::new(Look { leaf, index, keys, lower, upper, search, used, all, own, from })
         };
         let other = |x: &BExpr| {
             let r = self.rels(x);
             r != 0 && within(r, outer) && !optimizer::has_sublink(x) && !has_volatile(x)
         };
-        // (only a btree index is searched with values of the other side)
-        for (n, c) in t.choices.iter().enumerate().filter(|c| c.1.method == crate::opclasscmds::BTREE) {
+        for (n, c) in t.choices.iter().enumerate() {
+            if c.method == crate::opclasscmds::HASH {
+                continue;
+            }
+            if c.method != crate::opclasscmds::BTREE {
+                let (mut search, mut used, mut own) = (vec![], vec![], vec![]);
+                for (column, k) in c.keys.iter().enumerate() {
+                    let k = k.map_columns(&|c| c + offset);
+                    let find = |e: &BExpr, value: &dyn Fn(&BExpr) -> bool| {
+                        let f = crate::gist::clause_of(c.method, e, &k, value)?;
+                        c.classes.get(column).is_none_or(|c| crate::gin::searchable(*c, f.0)).then(|| crate::gist::SearchExpr { column, strategy: f.0, value: f.1.clone() })
+                    };
+                    for q in on.iter().filter(|q| q.rels & inner != 0) {
+                        if let Some(s) = find(&q.expr, &other) {
+                            search.push(s);
+                            used.push(q.clone());
+                        }
+                    }
+                    for (x, q) in t.quals.iter().enumerate().filter(|q| !matches!(q.1.expr, BExpr::Secure { .. })) {
+                        if let Some(s) = find(q.expr.bare(), &|v| optimizer::is_steady(v) && !optimizer::has_sublink(v)) {
+                            search.push(s);
+                            own.push(x);
+                        }
+                    }
+                }
+                if !used.is_empty() {
+                    out.push(look(n, vec![vec![]], [None, None], search, used, own));
+                }
+                continue;
+            }
             let (mut keys, mut used, mut own) = (Vec::new(), Vec::new(), Vec::new());
             let mut bounds = [None, None];
             for k in &c.keys {
@@ -2714,7 +2763,7 @@ impl<'a> Planner<'a> {
                 break;
             }
             if !used.is_empty() {
-                out.push(look(n, vec![keys], bounds, used, own));
+                out.push(look(n, vec![keys], bounds, vec![], used, own));
                 continue;
             }
             // a = outer.x OR a = outer.y OR ...: a lookup for each
@@ -2738,7 +2787,7 @@ impl<'a> Planner<'a> {
                     })
                 };
                 if let Some(keys) = arms.into_iter().map(one).collect::<Option<Vec<_>>>() {
-                    out.push(look(n, keys, [None, None], vec![q.clone()], vec![]));
+                    out.push(look(n, keys, [None, None], vec![], vec![q.clone()], vec![]));
                     break;
                 }
             }
@@ -2773,7 +2822,18 @@ impl<'a> Planner<'a> {
         }
         let (mut keys, mut binary) = (Vec::new(), false);
         for q in &l.all {
-            let BExpr::Cmp { op, left, right } = &q.expr else { return None };
+            let (left, right, equal) = match &q.expr {
+                BExpr::Cmp { op, left, right } => (&**left, &**right, *op == CmpOp::Eq),
+                // (an operator of types that can be hashed)
+                BExpr::Func { args, .. } if args.len() == 2 => {
+                    let hashed = |e: &BExpr| matches!(crate::opclasscmds::default_class(crate::opclasscmds::HASH, crate::nodes::expr_type(&self.node(e))), Ok(Some(_)));
+                    if !hashed(&args[0]) || !hashed(&args[1]) {
+                        return None;
+                    }
+                    (&args[0], &args[1], false)
+                }
+                _ => return None,
+            };
             let (a, b) = (self.rels(left), self.rels(right));
             let e = if a == bit(l.leaf) && b != 0 && b & a == 0 {
                 right
@@ -2782,10 +2842,10 @@ impl<'a> Planner<'a> {
             } else {
                 return None;
             };
-            if !keys.contains(&**e) {
-                keys.push((**e).clone());
+            if !keys.contains(e) {
+                keys.push(e.clone());
             }
-            binary |= *op != CmpOp::Eq;
+            binary |= !equal;
         }
         Some((keys, binary))
     }
@@ -2818,7 +2878,7 @@ impl<'a> Planner<'a> {
         let (po, bo) = (u32::from(!self.s.enable.indexscan), u32::from(!self.s.enable.bitmapscan));
         let a = Path { kind: Kind::Whole(0), cost: plain, disabled: po, keys: vec![] };
         let b = Path { kind: Kind::Whole(0), cost: bitmap, disabled: bo, keys: vec![] };
-        let as_bitmap = l.keys.len() > 1 || way.unwrap_or_else(|| compare(&b, &a, 1.01, false) == Costs::Better1);
+        let as_bitmap = l.keys.len() > 1 || c.method == crate::opclasscmds::GIN || way.unwrap_or_else(|| compare(&b, &a, 1.01, false) == Costs::Better1);
         let (cost, off) = if as_bitmap { (bitmap, bo) } else { (plain, po) };
         let left = self.qual_cost(clauses.iter().filter(|q| !of(&l.all, q)));
         // has_indexed_join_quals()
@@ -2913,6 +2973,7 @@ impl<'a> Planner<'a> {
                             keys: l.keys.iter().map(|k| k.iter().map(here).collect()).collect(),
                             lower: bound(&l.lower),
                             upper: bound(&l.upper),
+                            search: l.search.iter().map(|s| crate::gist::SearchExpr { value: here(&s.value), ..s.clone() }).collect(),
                             own: optimizer::and_all(own.chain(scan.into_iter().map(|q| here(&q.expr))).collect()),
                             memo: memo.as_ref().map(|m| Arc::new(Memo { keys: m.keys.iter().map(here).collect(), ..(**m).clone() })),
                             qual: optimizer::and_all(on.into_iter().map(|q| here(&q.expr)).collect()),

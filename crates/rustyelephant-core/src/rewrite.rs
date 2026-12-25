@@ -807,7 +807,7 @@ fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
             let ranges = ranges.iter().map(|r| KeyRangeExpr { prefix: es(&r.prefix), lower: bound(&r.lower), upper: bound(&r.upper), not_null: r.not_null, search: r.search.iter().map(|s| crate::gist::SearchExpr { value: e(&s.value), ..s.clone() }).collect() }).collect();
             Plan::IndexScan { table: table.clone(), index: index.clone(), ranges, rel: rel.clone(), order: *order, only: *only }
         }
-        Plan::IndexNestLoop { join, left, table, index, keys, lower, upper, own, memo, qual, left_width, right_width, rel, bitmap, only } => Plan::IndexNestLoop {
+        Plan::IndexNestLoop { join, left, table, index, keys, lower, upper, search, own, memo, qual, left_width, right_width, rel, bitmap, only } => Plan::IndexNestLoop {
             join: *join,
             left: b(left),
             table: table.clone(),
@@ -815,6 +815,7 @@ fn rewrite_plan(p: &Plan, depth: usize, leaf: &Leaf) -> Plan {
             keys: keys.iter().map(|k| es(k)).collect(),
             lower: bound(lower),
             upper: bound(upper),
+            search: search.iter().map(|s| crate::gist::SearchExpr { value: e(&s.value), ..s.clone() }).collect(),
             own: own.as_ref().map(e),
             memo: memo.as_ref().map(|m| std::sync::Arc::new(Memo { keys: es(&m.keys), ..(**m).clone() })),
             qual: qual.as_ref().map(e),
