@@ -48,11 +48,13 @@ pub struct Enable {
     /// find the best order of the keys of GROUP BY and DISTINCT
     pub groupkeys: bool,
     pub distinctkeys: bool,
+    pub partwise_join: bool,
+    pub partwise_agg: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        let enable = Enable { seqscan: true, indexscan: true, bitmapscan: true, nestloop: true, hashjoin: true, mergejoin: true, material: true, sort: true, indexonlyscan: true, hashagg: true, incsort: true, memoize: true, selfjoin: true, groupkeys: true, distinctkeys: true };
+        let enable = Enable { seqscan: true, indexscan: true, bitmapscan: true, nestloop: true, hashjoin: true, mergejoin: true, material: true, sort: true, indexonlyscan: true, hashagg: true, incsort: true, memoize: true, selfjoin: true, groupkeys: true, distinctkeys: true, partwise_join: false, partwise_agg: false };
         Settings { secured: false, exact: false, config: crate::costsize::Config::new(&|_| None), enable }
     }
 }
@@ -235,7 +237,7 @@ fn rows_wanted(limit: &Option<BExpr>, offset: &Option<BExpr>, outer: f64) -> f64
 /// wanted
 pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, Sorted) {
     // (what is planned already stays as it is)
-    if matches!(&p, Plan::IndexScan { .. } | Plan::IndexNestLoop { .. }) || matches!(&p, Plan::NestLoop { method, .. } if *method != Method::Auto) {
+    if matches!(&p, Plan::IndexScan { .. } | Plan::IndexNestLoop { .. }) || matches!(&p, Plan::Append(a) if a.joined.is_some() || !a.order.is_empty()) || matches!(&p, Plan::NestLoop { method, .. } if *method != Method::Auto) {
         return (p, Sorted::default());
     }
     let p = pull_up(move_quals(p));
@@ -600,7 +602,9 @@ fn aggregate(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, aggs: V
     let Some((input, all, disabled)) = hashed else { return a };
     let plain: Vec<usize> = by.iter().map(column).filter(|c| own.contains(c)).collect();
     let b = make(input, all, vec![], Grouping { sorted: false, by: Some(plain) });
-    better(a, (b, Sorted { disabled: disabled + u32::from(!s.enable.hashagg), ..Default::default() }), w, cat, s)
+    // (a key that is equal to another one is no key to sort by)
+    let same = (0..w.order.len()).filter(|k| matches!(w.order[*k].expr, BExpr::Column(c) if c < n && !own.contains(&c) && !surplus.contains(&c))).collect();
+    better(a, (b, Sorted { disabled: disabled + u32::from(!s.enable.hashagg), same, ..Default::default() }), w, cat, s)
 }
 
 /// remove_useless_groupby_columns(): the keys that depend on others, which
@@ -661,6 +665,15 @@ fn useless_keys(input: &Plan, keys: &[BExpr], cat: &Catalog) -> Vec<usize> {
         }
     }
     out
+}
+
+/// The Append nodes that a plan reads
+pub fn append_of<'p>(p: &'p Plan, out: &mut Vec<&'p Append>) {
+    match p {
+        Plan::Append(a) => out.push(a),
+        Plan::Filter { input, .. } | Plan::OneTimeFilter { input, .. } | Plan::Project { input, .. } => append_of(input, out),
+        _ => {}
+    }
 }
 
 /// Is this node of the plan an Append?
@@ -1201,6 +1214,7 @@ pub(crate) fn width_of(p: &Plan) -> Option<usize> {
     Some(match p {
         Plan::Result => 0,
         Plan::SeqScan { table, rel } => rel.cols.len() + table.starts_with(crate::catalog::KEYED) as usize,
+        Plan::Append(a) if a.joined.is_some() => a.rel.cols.len(),
         Plan::Append(a) => a.rel.cols.len() + if a.tag == Tag::Key { 2 } else { 1 },
         // (with the keys of the rows that it locks, too)
         Plan::SubqueryScan { query, .. } => width_of(&query.plan).unwrap_or(query.columns.len()),

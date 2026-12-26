@@ -869,17 +869,27 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             // ExecInitAppend(): the parts that the values known by now leave
             let gone = crate::optimizer::prune_now(a, &|e| eval(e, &vec![], ctx, outer).ok());
             let width = a.rel.cols.len();
-            for part in a.parts.iter().filter(|p| !gone.contains(&p.oid)) {
-                let more = run(&part.plan, ctx, outer, &mut |mut r| {
-                    let key = (a.tag == Tag::Key).then(|| crate::types::RecordVal::of_type(part.key.iter().map(|&k| r[k].clone()).collect(), 0));
-                    match &part.map {
-                        None => r.truncate(width),
-                        Some(m) => r = m.iter().map(|&i| r[i].clone()).collect(),
-                    }
+            let row = |part: &AppendPart, mut r: Row| {
+                let key = (a.tag == Tag::Key).then(|| crate::types::RecordVal::of_type(part.key.iter().map(|&k| r[k].clone()).collect(), 0));
+                // (an Append itself, whose rows have the oid)
+                let whole = part.oid == 0 && a.joined.is_none();
+                match &part.map {
+                    None if whole => {}
+                    None => r.truncate(width),
+                    Some(m) => r = m.iter().map(|&i| r[i].clone()).collect(),
+                }
+                if a.joined.is_none() && !whole {
                     r.push(Datum::Oid(part.oid));
-                    r.extend(key);
-                    sink(r)
-                })?;
+                }
+                r.extend(key);
+                r
+            };
+            let parts: Vec<&AppendPart> = a.parts.iter().filter(|p| !gone.contains(&p.oid)).collect();
+            if a.merge && parts.len() > 1 {
+                return merge_append(&a.order, &parts, &row, ctx, outer, sink);
+            }
+            for part in parts {
+                let more = run(&part.plan, ctx, outer, &mut |r| sink(row(part, r)))?;
                 if !more {
                     return Ok(false);
                 }
@@ -1730,6 +1740,89 @@ impl PartialEq for PathKey<'_> {
 
 /// make_pathkeys_for_sortclauses() / append_pathkeys(): constants and
 /// repeated expressions are redundant
+/// Do the first rows of it come early, and are they the same if it runs
+/// again?
+fn starts_early(p: &Plan) -> bool {
+    let same = |e: &BExpr| !crate::optimizer::has_volatile(e) && !crate::optimizer::has_sublink(e);
+    match p {
+        Plan::IndexScan { .. } => true,
+        Plan::Filter { input, qual } => same(qual) && starts_early(input),
+        Plan::Project { input, exprs } => exprs.iter().all(same) && starts_early(input),
+        Plan::IndexNestLoop { left, qual, own, .. } => qual.iter().chain(own).all(same) && starts_early(left),
+        Plan::Append(a) => !a.order.is_empty() && a.parts.iter().all(|p| starts_early(&p.plan)),
+        _ => false,
+    }
+}
+
+/// nodeMergeAppend.c. A part runs once for its first rows, if these come
+/// early, and once more for all others if these are wanted, too
+fn merge_append(order: &[SortKey], parts: &[&AppendPart], row: &dyn Fn(&AppendPart, Row) -> Row, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut dyn FnMut(Row) -> PgResult<bool>) -> PgResult<bool> {
+    const FIRST: usize = 100;
+    struct Part {
+        rows: crate::spill::StoreReader,
+        /// how many it gave already, if there may be more
+        more: Option<usize>,
+    }
+    let mut state: Vec<Part> = Vec::new();
+    let mut heads: Vec<Option<(Vec<Datum>, Row)>> = Vec::new();
+    let read = |k: usize, skip: usize, first: bool| -> PgResult<Part> {
+        let mut store = crate::spill::Store::new(ctx.memory().0);
+        let mut n = 0;
+        let early = first && ctx.instr.is_none() && starts_early(&parts[k].plan);
+        let all = run(&parts[k].plan, ctx, outer, &mut |r| {
+            n += 1;
+            if n > skip {
+                store.push(row(parts[k], r))?;
+            }
+            Ok(!early || n < FIRST)
+        })?;
+        Ok(Part { rows: store.into_reader()?, more: (!all).then_some(n) })
+    };
+    let head = |k: usize, p: &mut Part| -> PgResult<Option<(Vec<Datum>, Row)>> {
+        let mut r = p.rows.next()?;
+        if r.is_none()
+            && let Some(n) = p.more
+        {
+            *p = read(k, n, false)?;
+            r = p.rows.next()?;
+        }
+        let Some(r) = r else { return Ok(None) };
+        let keys = order.iter().map(|o| eval(&o.expr, &r, ctx, outer)).collect::<PgResult<_>>()?;
+        Ok(Some((keys, r)))
+    };
+    for k in 0..parts.len() {
+        let mut p = read(k, 0, true)?;
+        heads.push(head(k, &mut p)?);
+        state.push(p);
+    }
+    let before = |a: &[Datum], b: &[Datum]| {
+        for ((x, y), o) in a.iter().zip(b).zip(order) {
+            let c = sort_cmp(x, y, o.desc, o.nulls_first);
+            if c != Ordering::Equal {
+                return c == Ordering::Less;
+            }
+        }
+        false
+    };
+    loop {
+        crate::interrupt::check_for_interrupts()?;
+        let mut best: Option<usize> = None;
+        for (k, h) in heads.iter().enumerate() {
+            if let Some(h) = h
+                && best.is_none_or(|b| heads[b].as_ref().is_some_and(|b| before(&h.0, &b.0)))
+            {
+                best = Some(k);
+            }
+        }
+        let Some(k) = best else { return Ok(true) };
+        let (_, r) = heads[k].take().expect("there is one");
+        if !sink(r)? {
+            return Ok(false);
+        }
+        heads[k] = head(k, &mut state[k])?;
+    }
+}
+
 fn append_pathkeys<'a>(mut target: Vec<PathKey<'a>>, source: impl IntoIterator<Item = PathKey<'a>>) -> Vec<PathKey<'a>> {
     for k in source {
         if matches!(k.expr, BExpr::Const(_)) || target.iter().any(|t| t.expr == k.expr) {

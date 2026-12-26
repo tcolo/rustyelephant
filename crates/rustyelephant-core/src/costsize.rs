@@ -395,6 +395,15 @@ impl Config {
         Cost { startup, total: startup + total, rows, ..input }
     }
 
+    /// cost_merge_append(), of `n` inputs whose costs together are `input`
+    pub fn merge_append(&self, input: Cost, n: usize) -> Cost {
+        let n = (n as f64).max(2.0);
+        let compare = 2.0 * self.cpu_operator * n.log2();
+        let startup = compare * n;
+        let run = input.rows * compare + self.cpu_tuple * 0.5 * input.rows;
+        Cost { startup: input.startup + startup, total: input.total + startup + run, ..input }
+    }
+
     /// cost_memoize_rescan(), for a scan that costs `input` each time and is
     /// asked `calls` times for `distinct` different values (None: that is
     /// not known), which are `width` bytes wide

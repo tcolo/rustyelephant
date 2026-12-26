@@ -778,6 +778,7 @@ const TXN_SETTINGS: [&str; 3] = ["transaction_isolation", "transaction_read_only
 
 pub(crate) fn planner_settings(settings: &std::collections::BTreeMap<String, String>) -> Settings {
     let on = |k: &str| !matches!(settings.get(k).map(|v| v.to_lowercase()).as_deref(), Some("off" | "false" | "0" | "no"));
+    let set = |k: &str| settings.get(k).is_some() && on(k);
     Settings {
         secured: false,
         exact: false,
@@ -798,6 +799,8 @@ pub(crate) fn planner_settings(settings: &std::collections::BTreeMap<String, Str
             selfjoin: on("enable_self_join_elimination"),
             groupkeys: on("enable_group_by_reordering"),
             distinctkeys: on("enable_distinct_reordering"),
+            partwise_join: set("enable_partitionwise_join"),
+            partwise_agg: set("enable_partitionwise_aggregate"),
         },
     }
 }

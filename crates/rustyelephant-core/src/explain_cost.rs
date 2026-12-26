@@ -410,7 +410,7 @@ impl<'a> Coster<'a> {
             ex.junk = match ex.sname {
                 "Seq Scan" | "Index Scan" | "Index Only Scan" | "Bitmap Heap Scan" if ex.table.is_some() => 6,
                 "Subquery Scan" => 0,
-                "Append" => ex.children.first().map_or(0, |c| c.junk),
+                "Append" | "Merge Append" => ex.children.first().map_or(0, |c| c.junk),
                 _ => ex.children.iter().map(|c| c.junk).sum(),
             };
             if ex.is_scan || (ex.projects && !ex.children.is_empty() && !matches!(ex.sname, "Hash" | "Materialize")) {
@@ -468,7 +468,7 @@ impl<'a> Coster<'a> {
         let conf = self.conf.clone();
         match ex.sname {
             "Nested Loop" | "Hash Join" | "Merge Join" => return self.join(ex, target, need),
-            "Append" => return self.append(ex, target, need),
+            "Append" | "Merge Append" => return self.append(ex, target, need, limit),
             "Seq Scan" | "Index Scan" | "Index Only Scan" | "Bitmap Heap Scan" if ex.table.is_some() => return self.scan(ex, target, outer),
             _ => {}
         }
@@ -853,7 +853,7 @@ impl<'a> Coster<'a> {
         [rel].into()
     }
 
-    fn append(&mut self, ex: &mut Ex, target: &[Node], need: &[Node]) -> Rels {
+    fn append(&mut self, ex: &mut Ex, target: &[Node], need: &[Node], limit: f64) -> Rels {
         let conf = self.conf.clone();
         let mut out = Cost::default();
         let mut bytes = 0.0;
@@ -866,8 +866,8 @@ impl<'a> Coster<'a> {
                 }
                 _ => None,
             };
-            let rels = self.visit(c, want.as_deref(), 0.0, None);
-            if ex.maps.is_some() {
+            let rels = self.visit(c, want.as_deref(), if ex.ordered { limit } else { 0.0 }, None);
+            if ex.maps.is_some() && ex.tables.is_empty() {
                 if self.changes {
                     c.junk += 4;
                     c.cost.width += 4;
@@ -876,14 +876,16 @@ impl<'a> Coster<'a> {
                 c.cost.width += target.iter().filter(|t| matches!(t, Node::Var { index, .. } if ex.vars.is_some_and(|v| *index == v.0 + v.1))).count() as i32 * 4;
                 own.tuples += rels.iter().map(|r| self.est.rels[*r].tuples).sum::<f64>();
             }
-            if k == 0 {
-                out.startup = c.cost.startup;
+            if k == 0 || ex.ordered {
+                out.startup += c.cost.startup;
             }
             out.total += c.cost.total;
             out.rows += c.cost.rows;
             bytes += c.cost.rows * c.cost.width as f64;
         }
-        if ex.children.len() > 1 {
+        if ex.sname == "Merge Append" {
+            out = conf.merge_append(out, ex.children.len());
+        } else if ex.children.len() > 1 {
             out.total += conf.cpu_tuple * 0.5 * out.rows;
         }
         own.rows = out.rows;
@@ -897,6 +899,18 @@ impl<'a> Coster<'a> {
             return Rels::new();
         }
         ex.cost = out;
+        if !ex.tables.is_empty() {
+            let mut rels = Rels::new();
+            for (name, base, tuples, rows) in &ex.tables {
+                let rel = self.add_rel(RelInfo { tuples: *tuples, rows: *rows, ..Default::default() }, None);
+                rels.insert(rel);
+                if let Some(t) = self.cat.scanned(name) {
+                    self.columns(t, *base, rel, true);
+                    crate::statext_sel::relation(self.cat, &mut self.est, t, *base, rel, true, &|_, _| None);
+                }
+            }
+            return rels;
+        }
         let t = ex.table.as_ref().and_then(|t| self.cat.scanned(t));
         let rel = self.add_rel(own, None);
         if let (Some(t), Some((base, _))) = (t, ex.vars) {
@@ -1145,6 +1159,7 @@ impl<'a> Coster<'a> {
             if !loops.is_finite() {
                 loops = l.cost.rows;
             }
+            loops = scan.loops.unwrap_or(loops);
         }
         let outer = by_index.then(|| Outer { loops, calls: l.cost.rows, vars: self.est.cols.iter().filter(|c| lrels.contains(&c.1.rel)).map(|c| *c.0).collect(), rels: lrels.clone() });
         // (columns that a condition of the join reads are there above the
@@ -1192,6 +1207,15 @@ impl<'a> Coster<'a> {
             hash = prop(ex, "Merge Cond");
         }
         unindexed |= !rest.is_empty();
+        // (the sort keys that a merge join reads: the clause has them itself)
+        let bare = |n: &Node| match n.clone() {
+            Node::OpExpr { opno, ret, args } => Node::OpExpr { opno, ret, args: args.iter().map(|a| strip_below(a).clone()).collect() },
+            n => n,
+        };
+        let merged: Vec<Node> = if ex.sname == "Merge Join" { hash.iter().map(|n| bare(n)).collect() } else { vec![] };
+        if !merged.is_empty() {
+            hash = merged.iter().collect();
+        }
         clauses.extend(hash.iter().chain(&rest).map(|n| norm(n)));
         let all: Vec<&Node> = clauses.iter().collect();
         // (the rows of the side of a semi-join before their duplicates go)

@@ -33,6 +33,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
+#[path = "partwise.rs"]
+mod partwise;
+pub use partwise::scans;
+
 /// A set of relations (Relids)
 type Rels = u128;
 
@@ -359,8 +363,10 @@ impl Flat<'_> {
                 if out.len() != width {
                     return undo(self);
                 }
-                if let Some(Leaf { plan: Plan::SeqScan { rel, .. }, .. }) = self.leaves.get_mut(leaves) {
-                    Arc::make_mut(rel).pulled += 1;
+                match self.leaves.get_mut(leaves).map(|l| &mut l.plan) {
+                    Some(Plan::SeqScan { rel, .. }) => Arc::make_mut(rel).pulled += 1,
+                    Some(Plan::Append(a)) => Arc::make_mut(&mut a.rel).pulled += 1,
+                    _ => {}
                 }
                 (t, out)
             }
@@ -477,7 +483,8 @@ fn pullable(q: &BExpr) -> bool {
 /// Is it a join or a table, under conditions and select lists?
 fn joins(p: &Plan) -> bool {
     match p {
-        Plan::Filter { input, qual } => joins(input) || (matches!(**input, Plan::Append(_) | Plan::SubqueryScan { .. } | Plan::FunctionScan { .. } | Plan::Values { .. } | Plan::WorkTableScan { .. } | Plan::CteScan { .. }) && conjuncts(qual).into_iter().any(pullable)),
+        Plan::Append(a) => a.joined.is_none() && a.order.is_empty(),
+        Plan::Filter { input, qual } => joins(input) || (matches!(**input, Plan::SubqueryScan { .. } | Plan::FunctionScan { .. } | Plan::Values { .. } | Plan::WorkTableScan { .. } | Plan::CteScan { .. }) && conjuncts(qual).into_iter().any(pullable)),
         Plan::Project { input, .. } => joins(input),
         Plan::SubqueryScan { query, rel } => !rel.barrier && joins(&query.plan),
         Plan::NestLoop { method: Method::Auto, .. } | Plan::SeqScan { .. } => true,
@@ -593,6 +600,10 @@ struct Path {
 enum Kind {
     /// relations that have no rows, or whose join has none (mark_dummy_rel())
     Dummy(Rels),
+    /// partitions, or joins of them: which of the planners below made the
+    /// path of each. `keys`: their order, if they have one; and are they
+    /// merged?
+    Append { rels: Rels, items: Vec<(Vec<usize>, Rc<Path>)>, keys: Vec<Key>, merge: bool },
     /// a relation as it is, or a table from start to end
     Whole(usize),
     Index { leaf: usize, index: usize, order: ScanOrder },
@@ -650,13 +661,14 @@ struct Rel {
     paths: Vec<Rc<Path>>,
     total: Option<Rc<Path>>,
     startup: Option<Rc<Path>>,
+    parts: Option<partwise::Parts>,
 }
 
 impl Rel {
     /// mark_dummy_rel()
     fn dummy(rels: Rels) -> Rel {
         let p = Rc::new(Path { kind: Kind::Dummy(rels), cost: Cost::default(), disabled: 0, keys: vec![] });
-        Rel { rels, rows: 0.0, paths: vec![p.clone()], total: Some(p.clone()), startup: Some(p) }
+        Rel { rels, rows: 0.0, paths: vec![p.clone()], total: Some(p.clone()), startup: Some(p), parts: None }
     }
 
     /// is_dummy_rel()
@@ -734,6 +746,23 @@ struct Planner<'a> {
     needed: Vec<Rels>,
     /// consider_startup
     startup: bool,
+    /// the partitioned tables, and the planners for their partitions
+    sources: Vec<Option<partwise::Source>>,
+    kids: Vec<partwise::Kid<'a>>,
+    /// in the place of a partition: what the columns of the planner above
+    /// are here, and how many classes both have
+    origin: Vec<BExpr>,
+    known: usize,
+    /// relations that are read as whole rows
+    whole: Rels,
+    /// in the place of a partition: loop_rows(), which count the rows of
+    /// whole tables
+    loops: Option<Rc<Vec<Vec<f64>>>>,
+    /// tuple_fraction, limit_tuples
+    fraction: f64,
+    bound: f64,
+    /// all_query_rels
+    all: Rels,
 }
 
 /// The best plan for a tree of joins, or for a table with conditions; and
@@ -750,8 +779,14 @@ pub fn plan(p: &Plan, cat: &Catalog, s: &Settings, w: &Want) -> Option<(Plan, So
         return None;
     }
     // (a select list over one relation that is no table)
-    if flat.leaves.len() == 1 && !matches!(&flat.leaves[0].plan, Plan::SeqScan { table, .. } if cat.scanned(table).is_some()) {
-        return None;
+    if flat.leaves.len() == 1 {
+        let ordered = |p: &Plan| matches!(p, Plan::SeqScan { table, .. } if cat.scanned(table).is_some_and(|t| t.pk_columns().is_some() || !t.indexes.is_empty()));
+        match &flat.leaves[0].plan {
+            Plan::SeqScan { table, .. } if cat.scanned(table).is_some() => {}
+            // (one whose parts can have an order)
+            Plan::Append(a) if a.tag == Tag::Oid && !w.order.is_empty() && a.parts.iter().any(|p| ordered(&p.plan)) => {}
+            _ => return None,
+        }
     }
     let mut pl = Planner {
         cat,
@@ -772,6 +807,15 @@ pub fn plan(p: &Plan, cat: &Catalog, s: &Settings, w: &Want) -> Option<(Plan, So
         any: 0,
         needed: vec![0; flat.columns],
         startup: w.limit > 0.0,
+        sources: Vec::new(),
+        kids: Vec::new(),
+        origin: Vec::new(),
+        known: usize::MAX,
+        whole: 0,
+        loops: None,
+        fraction: w.limit,
+        all: 0,
+        bound: if w.limit >= 1.0 && !w.whole { w.limit } else { 0.0 },
         leaves: flat.leaves,
     };
     pl.run(tree, out, w)
@@ -794,6 +838,7 @@ impl<'a> Planner<'a> {
         self.fold(&mut tree, &not_null, false);
         let tree = self.remove_useless(tree, &mut out, w);
         let all = tree.rels();
+        self.all = all;
         let mut gone = 0;
         for i in (0..self.leaves.len()).filter(|i| all & bit(*i) == 0) {
             self.leaves[i].plan = Plan::Result;
@@ -854,6 +899,14 @@ impl<'a> Planner<'a> {
             self.tlists.insert(bit(i), list);
         }
         let never = |q: &BExpr| matches!(q.bare(), BExpr::Const(Datum::Null | Datum::Bool(false)));
+        if self.s.enable.partwise_join {
+            self.whole = self.whole_rows(out.iter().chain(self.clauses.iter().map(|c| &c.expr)));
+        }
+        let n = self.leaves.len();
+        self.est.rels = vec![RelInfo::default(); n];
+        self.tables = vec![None; n];
+        self.scans = (0..n).map(|_| None).collect();
+        self.sources = (0..n).map(|_| None).collect();
         let mut rels = Vec::new();
         for i in 0..self.leaves.len() {
             rels.push(self.base(i));
@@ -883,13 +936,13 @@ impl<'a> Planner<'a> {
             self.any = upto.get(w.any).copied().unwrap_or(order.len()).min(order.len());
             self.order = order;
         }
-        let base: Vec<Rc<Rel>> = rels.into_iter().map(Rc::new).collect();
-        for (i, r) in base.iter().enumerate() {
-            debug_assert_eq!(r.rels, bit(i));
-        }
         self.reduce_unique();
-        let base = self.rescan(base);
-        self.indexed_clauses();
+        for (i, r) in rels.iter_mut().enumerate() {
+            debug_assert_eq!(r.rels, bit(i));
+            self.rescan(i, r);
+        }
+        let base: Vec<Rc<Rel>> = rels.into_iter().map(Rc::new).collect();
+        self.indexed_clauses(Rels::MAX);
         let top = self.join_list(&list, &base);
         let empty = top.is_dummy();
         let (path, sorted, order, disabled) = self.choose(&top, w, ordered);
@@ -1241,7 +1294,8 @@ impl<'a> Planner<'a> {
             }
         };
         let (scope, inner, list) = match t.shape {
-            Shape::Leaf(i) => (bit(i), bit(i), vec![Item::Rel(i)]),
+            // (inner_join_rels: only those of inner joins)
+            Shape::Leaf(i) => (bit(i), 0, vec![Item::Rel(i)]),
             Shape::Join { join, left, right, on } => {
                 let (l, li, ll) = self.deconstruct(*left, all, gates);
                 let (r, ri, rl) = self.deconstruct(*right, all, gates);
@@ -1653,8 +1707,9 @@ impl<'a> Planner<'a> {
 
     /// generate_implied_equalities_for_column(): those that an index could
     /// use come first, with its column on the left
-    fn indexed_clauses(&mut self) {
-        for leaf in 0..self.leaves.len() {
+    /// (`known`: the relations that are there)
+    fn indexed_clauses(&mut self, known: Rels) {
+        for leaf in (0..self.leaves.len()).filter(|i| known & bit(*i) != 0) {
             let Some(t) = &self.scans[leaf] else { continue };
             let offset = self.leaves[leaf].offset;
             let keys: Vec<BExpr> = t.choices.iter().flat_map(|c| c.keys.iter().map(|k| key_core(k).map_columns(&|c| c + offset))).collect();
@@ -1665,7 +1720,7 @@ impl<'a> Planner<'a> {
                         continue;
                     }
                     let Some(own) = c.members.iter().position(|m| m.0 == k) else { continue };
-                    let others: Vec<usize> = (0..c.members.len()).filter(|&m| c.members[m].1 & bit(leaf) == 0).collect();
+                    let others: Vec<usize> = (0..c.members.len()).filter(|&m| c.members[m].1 & bit(leaf) == 0 && within(c.members[m].1, known)).collect();
                     for m in others {
                         self.derived(i, own, m);
                     }
@@ -1761,17 +1816,35 @@ impl<'a> Planner<'a> {
             let map: Vec<BExpr> = (0..offset + width).map(|c| BExpr::Column(c.saturating_sub(offset))).collect();
             substitute(e, &map)
         };
-        let quals: Vec<BExpr> = std::mem::take(&mut self.leaves[i].quals).iter().map(local).collect();
+        // (a filter that an outer join keeps there)
+        if let Plan::Filter { input, qual } = &mut self.leaves[i].plan
+            && matches!(**input, Plan::Append(_))
+        {
+            let quals: Vec<BExpr> = conjuncts(qual).into_iter().map(|q| q.map_columns(&|c| c + offset)).collect();
+            self.leaves[i].plan = std::mem::replace(&mut **input, Plan::Result);
+            self.leaves[i].quals.splice(0..0, quals);
+        }
+        let global = std::mem::take(&mut self.leaves[i].quals);
+        let quals: Vec<BExpr> = global.iter().map(local).collect();
         let scanned = match &self.leaves[i].plan {
             Plan::SeqScan { table, .. } => self.cat.scanned(table),
             _ => None,
         };
         let Some(t) = scanned else {
             let p = optimizer::filter(self.leaves[i].plan.clone(), quals);
-            let p = optimizer::optimize(p, self.cat, self.s);
+            let read = matches!(self.leaves[i].plan, Plan::Append(_)).then(|| (0..width).filter(|c| self.needed[offset + c] & !bit(i) != 0).collect());
+            let p = optimizer::optimize_with(p, self.cat, self.s, &Want { columns: read, ..Want::default() }).0;
             let (cost, cols) = crate::explain::estimate(self.cat, self.s, &p, width);
-            self.est.rels.push(RelInfo { tuples: cost.rows, rows: cost.rows, ..Default::default() });
-            self.tables.push(None);
+            self.est.rels[i] = RelInfo { tuples: cost.rows, rows: cost.rows, ..Default::default() };
+            if let Plan::Append(a) = &self.leaves[i].plan
+                && a.tag == Tag::Oid
+                && !a.parts.is_empty()
+            {
+                let mut found = Vec::new();
+                optimizer::append_of(&p, &mut found);
+                let live = found.iter().flat_map(|a| &a.parts).map(|p| p.oid).collect();
+                self.sources[i] = Some(partwise::Source { append: (**a).clone(), quals: global, live });
+            }
             let types = column_types(&self.leaves[i].plan, width).unwrap_or_default();
             for c in 0..width {
                 self.types[offset + c] = types.get(c).cloned().or_else(|| cols.get(c).map(|c| c.1.clone())).unwrap_or(DataType::Text);
@@ -1786,17 +1859,26 @@ impl<'a> Planner<'a> {
             }
             let empty = matches!(&p, Plan::OneTimeFilter { qual, .. } if *qual == BExpr::Const(Datum::Bool(false))) || empty_query(&p);
             self.leaves[i].plan = p;
-            self.scans.push(None);
             if empty {
                 return Rel::dummy(bit(i));
             }
+            // (what is disabled, but used: of the parts of an Append)
+            let mut found = Vec::new();
+            optimizer::append_of(&self.leaves[i].plan, &mut found);
+            let used = |p: &Plan| match bare(p) {
+                Plan::SeqScan { .. } => !self.s.enable.seqscan,
+                Plan::IndexScan { order: ScanOrder::Table, .. } => !self.s.enable.bitmapscan,
+                Plan::IndexScan { .. } => !self.s.enable.indexscan,
+                _ => false,
+            };
+            let disabled = found.iter().flat_map(|a| &a.parts).filter(|p| used(&p.plan)).count() as u32;
             let cost = Cost { width: self.width(bit(i)), ..cost };
-            return Rel { rels: bit(i), rows: cost.rows, paths: vec![Rc::new(Path { kind: Kind::Whole(i), cost, disabled: 0, keys: vec![] })], total: None, startup: None };
+            return Rel { rels: bit(i), rows: cost.rows, paths: vec![Rc::new(Path { kind: Kind::Whole(i), cost, disabled, keys: vec![] })], total: None, startup: None, parts: None };
         };
-        self.tables.push(Some((t, offset)));
+        self.tables[i] = Some((t, offset));
         let (rows, pages, tuples, seen) = crate::statistics::estimate_size(self.cat, t, self.s.exact);
         let _ = rows;
-        self.est.rels.push(RelInfo { tuples, rows: tuples, pages, seen, values: false, ext: vec![] });
+        self.est.rels[i] = RelInfo { tuples, rows: tuples, pages, seen, values: false, ext: vec![] };
         self.columns(t, offset, i);
         // the conditions, as the scan will check them
         let mut quals = quals;
@@ -1808,7 +1890,6 @@ impl<'a> Planner<'a> {
             if conjuncts(&q).iter().any(|c| matches!(c.bare(), BExpr::Const(Datum::Null | Datum::Bool(false)))) {
                 self.leaves[i].plan = Plan::OneTimeFilter { input: Box::new(self.leaves[i].plan.clone()), qual: BExpr::Const(Datum::Bool(false)) };
                 self.est.rels[i].rows = 1.0;
-                self.scans.push(None);
                 return Rel::dummy(bit(i));
             }
             let written = optimizer::as_given(conjuncts(&q).into_iter().filter(|c| **c != BExpr::Const(Datum::Bool(true))).cloned().collect());
@@ -1827,8 +1908,8 @@ impl<'a> Planner<'a> {
         let rows = clamp_row_est(tuples * self.share(&clauses, None));
         self.est.rels[i].rows = rows;
         let choices = self.choices(t, offset, &quals, tuples);
-        self.scans.push(Some(TableLeaf { table: t, quals: clauses, local: quals, given, choices }));
-        Rel { rels: bit(i), rows, paths: vec![], total: None, startup: None }
+        self.scans[i] = Some(TableLeaf { table: t, quals: clauses, local: quals, given, choices });
+        Rel { rels: bit(i), rows, paths: vec![], total: None, startup: None, parts: None }
     }
 
     fn columns(&mut self, t: &Table, offset: usize, rel: usize) {
@@ -1946,33 +2027,33 @@ impl<'a> Planner<'a> {
         v
     }
 
-    /// set_rel_pathlist() for the tables, once it is known which orders are
+    /// set_rel_pathlist() of a table, once it is known which orders are
     /// useful
-    fn rescan(&mut self, base: Vec<Rc<Rel>>) -> Vec<Rc<Rel>> {
-        let mut out = Vec::new();
-        for (i, r) in base.into_iter().enumerate() {
-            let mut rel = Rc::try_unwrap(r).ok().expect("not shared yet");
-            if self.scans[i].is_some() {
-                self.table_paths(i, &mut rel);
-            } else if !self.leaves[i].order.is_empty() {
-                // convert_subquery_pathkeys()
-                let offset = self.leaves[i].offset;
-                let mut keys: Vec<Key> = Vec::new();
-                for k in self.leaves[i].order.clone() {
-                    let class = self.class_of(key_core(&k.expr.map_columns(&|c| c + offset)));
-                    if !self.redundant(class) && !keys.iter().any(|x| x.class == class) {
-                        keys.push(Key { class, desc: k.desc, nulls_first: k.nulls_first });
-                    }
-                }
-                let keys = self.useful(keys, bit(i));
-                for p in &mut rel.paths {
-                    Rc::get_mut(p).expect("not shared yet").keys = keys.clone();
+    fn rescan(&mut self, i: usize, rel: &mut Rel) {
+        if self.scans[i].is_some() {
+            self.table_paths(i, rel);
+        } else if !self.leaves[i].order.is_empty() {
+            // convert_subquery_pathkeys()
+            let offset = self.leaves[i].offset;
+            let mut keys: Vec<Key> = Vec::new();
+            for k in self.leaves[i].order.clone() {
+                let class = self.class_of(key_core(&k.expr.map_columns(&|c| c + offset)));
+                if !self.redundant(class) && !keys.iter().any(|x| x.class == class) {
+                    keys.push(Key { class, desc: k.desc, nulls_first: k.nulls_first });
                 }
             }
-            set_cheapest(&mut rel);
-            out.push(Rc::new(rel));
+            let keys = self.useful(keys, bit(i));
+            for p in &mut rel.paths {
+                Rc::get_mut(p).expect("not shared yet").keys = keys.clone();
+            }
         }
-        out
+        if !rel.is_dummy() {
+            rel.parts = self.leaf_parts(i);
+            if self.sources[i].is_some() {
+                self.ordered_leaf(i, rel);
+            }
+        }
+        set_cheapest(rel);
     }
 
     fn table_paths(&mut self, i: usize, rel: &mut Rel) {
@@ -2243,6 +2324,32 @@ impl<'a> Planner<'a> {
         let value = |c: &Cost| if limit <= 0.0 || limit >= 1.0 { c.total } else { c.startup + limit * (c.total - c.startup) };
         let first = rel.paths.iter().filter(|p| Rc::ptr_eq(p, &cheapest)).chain(rel.paths.iter().filter(|p| !Rc::ptr_eq(p, &cheapest)));
         let plain: Vec<usize> = (0..self.order.len()).collect();
+        // (add_path() to the relation of the sorted rows)
+        if ordered && self.any == 0 {
+            let mut all: Vec<(Path, Rc<Path>, usize)> = Vec::new();
+            for p in &rel.paths {
+                let n = self.presorted(&p.keys, &self.order);
+                if n == 0 && !self.order.is_empty() && !Rc::ptr_eq(p, &cheapest) {
+                    continue;
+                }
+                let (cost, disabled) = self.sorted(p, &self.order, n, bound);
+                let new = Path { kind: Kind::Dummy(0), cost, disabled, keys: vec![] };
+                let mut accept = true;
+                all.retain(|(old, ..)| {
+                    let mut c = if accept { compare(&new, old, 1.01, self.startup) } else { Costs::Different };
+                    if c == Costs::Equal {
+                        c = if compare(&new, old, 1.0000000001, self.startup) == Costs::Better1 { Costs::Better1 } else { Costs::Better2 };
+                    }
+                    accept &= c != Costs::Better2;
+                    c != Costs::Better1
+                });
+                if accept {
+                    all.push((new, p.clone(), n));
+                }
+            }
+            let (new, p, n) = all.into_iter().min_by(|a, b| (a.0.disabled, value(&a.0.cost)).partial_cmp(&(b.0.disabled, value(&b.0.cost))).unwrap_or(std::cmp::Ordering::Equal)).expect("the cheapest one at least");
+            return (p, n, plain, new.disabled);
+        }
         for p in first {
             if !ordered {
                 let better = best.as_ref().is_none_or(|(c, d, ..)| p.disabled < *d || (p.disabled == *d && value(&p.cost) < value(c)));
@@ -2334,6 +2441,7 @@ impl<'a> Planner<'a> {
             let rels = found
                 .into_iter()
                 .map(|mut r| {
+                    self.append_paths(&mut r);
                     set_cheapest(&mut r);
                     Rc::new(r)
                 })
@@ -2427,7 +2535,7 @@ impl<'a> Planner<'a> {
         let Some(kind) = self.legal(a.rels, b.rels) else { return };
         let (a, b) = if kind.is_some_and(|k| k.1) { (b, a) } else { (a, b) };
         let empty = |r: &Rc<Rel>| if self.dummies.contains(&r.rels) && !r.is_dummy() { Rc::new(Rel::dummy(r.rels)) } else { r.clone() };
-        let (a, mut b) = (&empty(a), empty(b));
+        let (a, b) = (&empty(a), empty(b));
         let join = match kind {
             None => JoinType::Inner,
             Some((i, _)) => self.specials[i].kind,
@@ -2437,19 +2545,38 @@ impl<'a> Planner<'a> {
         let at = match found.iter().position(|r| r.rels == both) {
             Some(i) => i,
             None => {
-                let rows = self.join_size(join, a, &b, &clauses);
-                // build_joinrel_tlist()
-                let of = |r: Rels| self.tlists.get(&r).cloned().unwrap_or_default();
-                let list = of(a.rels).into_iter().chain(of(b.rels)).filter(|c| self.needed[*c] & !both != 0).collect();
-                self.tlists.insert(both, list);
-                found.push(Rel { rels: both, rows, paths: vec![], total: None, startup: None });
+                let new = self.new_join(a, &b, join, &clauses);
+                found.push(new);
                 found.len() - 1
             }
         };
-        if found[at].is_dummy() {
+        let mut rel = std::mem::replace(&mut found[at], Rel { rels: 0, rows: 0.0, paths: vec![], total: None, startup: None, parts: None });
+        self.populate(&mut rel, a, &b, kind, join, &clauses);
+        found[at] = rel;
+    }
+
+    /// build_join_rel()
+    fn new_join(&mut self, a: &Rel, b: &Rel, join: JoinType, clauses: &[Rc<Clause>]) -> Rel {
+        let both = a.rels | b.rels;
+        let rows = self.join_size(join, a, b, clauses);
+        // build_joinrel_tlist()
+        if !self.tlists.contains_key(&both) {
+            let of = |r: Rels| self.tlists.get(&r).cloned().unwrap_or_default();
+            let list = of(a.rels).into_iter().chain(of(b.rels)).filter(|c| self.needed[*c] & !both != 0).collect();
+            self.tlists.insert(both, list);
+        }
+        let parts = self.joined_parts(a, b, join, clauses);
+        Rel { rels: both, rows, paths: vec![], total: None, startup: None, parts }
+    }
+
+    /// populate_joinrel_with_paths()
+    fn populate(&mut self, rel: &mut Rel, a: &Rc<Rel>, b: &Rc<Rel>, kind: Option<(usize, bool)>, join: JoinType, clauses: &Rc<Vec<Rc<Clause>>>) {
+        let both = rel.rels;
+        let mut b = b.clone();
+        if rel.is_dummy() {
             return;
         }
-        // populate_joinrel_with_paths(): what has no rows
+        // what has no rows
         // (restriction_is_constant_false())
         let never = |pushed: bool| clauses.iter().any(|c| (!pushed || c.pushed) && matches!(c.expr.bare(), BExpr::Const(Datum::Null | Datum::Bool(false))));
         let none = match join {
@@ -2458,7 +2585,7 @@ impl<'a> Planner<'a> {
             _ => a.is_dummy() || never(true),
         };
         if none {
-            found[at] = Rel::dummy(both);
+            *rel = Rel::dummy(both);
             return;
         }
         if matches!(join, JoinType::Left | JoinType::Anti) && never(false) && kind.is_some_and(|(i, _)| within(b.rels, self.specials[i].syn_right)) && !b.is_dummy() {
@@ -2466,7 +2593,6 @@ impl<'a> Planner<'a> {
             b = Rc::new(Rel::dummy(b.rels));
         }
         let b = &b;
-        let mut rel = std::mem::replace(&mut found[at], Rel { rels: 0, rows: 0.0, paths: vec![], total: None, startup: None });
         let back = match join {
             JoinType::Left => JoinType::Right,
             JoinType::Semi => JoinType::RightSemi,
@@ -2477,29 +2603,29 @@ impl<'a> Planner<'a> {
             let s = self.specials[kind.expect("a semi-join").0].clone();
             let inside = (b.rels, b.rows);
             if within(s.min_left, a.rels) && within(s.min_right, b.rels) {
-                self.join_paths(&mut rel, a, b, join, Some(inside), None, &clauses);
-                self.join_paths(&mut rel, b, a, back, Some(inside), None, &clauses);
+                self.join_paths(rel, a, b, join, Some(inside), None, clauses);
+                self.join_paths(rel, b, a, back, Some(inside), None, clauses);
             }
             // JOIN_UNIQUE_INNER, JOIN_UNIQUE_OUTER
             if s.syn_right == b.rels
                 && let Some(keys) = &s.unique
             {
                 let u = self.unique_rel(b, keys);
-                self.join_paths(&mut rel, a, &u, JoinType::Inner, Some(inside), Some(within(s.min_left, a.rels)), &clauses);
-                self.join_paths(&mut rel, &u, a, JoinType::Inner, Some(inside), None, &clauses);
+                self.join_paths(rel, a, &u, JoinType::Inner, Some(inside), Some(within(s.min_left, a.rels)), clauses);
+                self.join_paths(rel, &u, a, JoinType::Inner, Some(inside), None, clauses);
             }
         } else {
             let inside = (join == JoinType::Anti).then_some((b.rels, b.rows));
-            self.join_paths(&mut rel, a, b, join, inside, None, &clauses);
-            self.join_paths(&mut rel, b, a, back, inside, None, &clauses);
+            self.join_paths(rel, a, b, join, inside, None, clauses);
+            self.join_paths(rel, b, a, back, inside, None, clauses);
         }
         if rel.paths.is_empty() {
             // (PostgreSQL has no way to run it)
             let (Some(o), Some(i)) = (a.total.clone(), b.total.clone()) else { unreachable!("a path") };
             let cost = self.conf.nest_loop(o.cost, i.cost, (i.cost.startup, i.cost.total), self.qual_cost(clauses.iter()), None, false, rel.rows);
-            self.add_path(&mut rel, Path { cost, disabled: o.disabled + i.disabled, keys: vec![], kind: Kind::Join(Box::new(JoinPath { join, outer: o, inner: i, clauses, unique: false, how: How::Loop { keep: true } })) });
+            self.add_path(rel, Path { cost, disabled: o.disabled + i.disabled, keys: vec![], kind: Kind::Join(Box::new(JoinPath { join, outer: o, inner: i, clauses: clauses.clone(), unique: false, how: How::Loop { keep: true } })) });
         }
-        found[at] = rel;
+        self.try_parts(rel, a, b, kind, join);
     }
 
     /// create_unique_paths(): a relation without its duplicates
@@ -2517,7 +2643,7 @@ impl<'a> Planner<'a> {
             }
             v
         });
-        let mut u = Rel { rels: r.rels, rows, paths: vec![], total: None, startup: None };
+        let mut u = Rel { rels: r.rels, rows, paths: vec![], total: None, startup: None, parts: None };
         for p in &r.paths {
             let n = self.presorted(&p.keys, &order);
             if n == 0 && !Rc::ptr_eq(p, &input) {
@@ -2695,7 +2821,21 @@ impl<'a> Planner<'a> {
         let loops = matches!(join, JoinType::Inner | JoinType::Left | JoinType::Semi | JoinType::Anti);
         // (one without its duplicates is not looked up)
         let whole = !inner.paths.iter().any(|p| matches!(p.kind, Kind::Unique { .. }));
-        let lookups = if loops && whole { self.lookups(inner.rels, outer.rels, &on) } else { vec![] };
+        let mut lookups = if loops && whole { self.lookups(inner.rels, outer.rels, &on) } else { vec![] };
+        if loops && whole {
+            for (class, own, others) in self.other_members(inner.rels, outer.rels) {
+                for m in others {
+                    let c = self.derived(class, own, m);
+                    if on.iter().any(|q| Rc::ptr_eq(q, &c)) {
+                        continue;
+                    }
+                    // (the join still checks the clause that it stands for)
+                    let mut with: Vec<Rc<Clause>> = on.iter().filter(|q| !q.sides.is_some_and(|s| s.left_class == class && s.right_class == class)).cloned().collect();
+                    with.push(c.clone());
+                    lookups.extend(self.lookups(inner.rels, outer.rels, &with).into_iter().filter(|l| l.used.iter().any(|u| Rc::ptr_eq(u, &c))));
+                }
+            }
+        }
         if merge || loops {
             for o in &outer.paths {
                 let keys = kept(self, &o.keys);
@@ -2839,6 +2979,27 @@ impl<'a> Planner<'a> {
         found.sort_by_key(|f| -f.1);
         keys.extend(found.into_iter().map(|f| Key { class: f.0, desc: false, nulls_first: false }));
         keys
+    }
+
+    /// generate_implied_equalities_for_column(): the classes with a key of an
+    /// index of this table and several members on the other side of a join
+    fn other_members(&self, inner: Rels, outer: Rels) -> Vec<(usize, usize, Vec<usize>)> {
+        if inner.count_ones() != 1 || outer.count_ones() < 2 {
+            return vec![];
+        }
+        let leaf = inner.trailing_zeros() as usize;
+        let Some(t) = &self.scans[leaf] else { return vec![] };
+        let offset = self.leaves[leaf].offset;
+        let mut found = Vec::new();
+        for (i, c) in self.classes.iter().enumerate().filter(|(_, c)| c.merged.is_none() && c.constant.is_none() && c.members.len() > 2) {
+            let others: Vec<usize> = (0..c.members.len()).filter(|m| c.members[*m].1 != 0 && within(c.members[*m].1, outer)).collect();
+            if others.len() < 2 {
+                continue;
+            }
+            let own = (0..c.members.len()).find(|m| c.members[*m].1 == inner && t.choices.iter().any(|x| x.keys.iter().any(|k| optimizer::is_key(&c.members[*m].0, &k.map_columns(&|c| c + offset)))));
+            found.extend(own.map(|o| (i, o, others)));
+        }
+        found
     }
 
     /// The ways to look up the rows of a table by values of others
@@ -3004,6 +3165,12 @@ impl<'a> Planner<'a> {
         out
     }
 
+    /// get_loop_count()
+    fn loop_count(&self, l: &Look) -> f64 {
+        let loops = (0..self.leaves.len()).filter(|i| l.from & bit(*i) != 0).map(|i| self.loops.as_ref().map_or_else(|| self.loop_rows(l.leaf, i), |r| r[l.leaf][i])).fold(f64::INFINITY, f64::min);
+        if loops.is_finite() { loops.max(1.0) } else { 1.0 }
+    }
+
     /// adjust_rowcount_for_semijoins(): the rows of `outer`, by which the
     /// table `leaf` is looked up. If they come from the right side of a
     /// semi-join, it will be without its duplicates
@@ -3068,9 +3235,7 @@ impl<'a> Planner<'a> {
         let c = &t.choices[l.index];
         let info = &self.est.rels[l.leaf];
         let size = (info.tuples, info.pages);
-        // get_loop_count()
-        let loops = (0..self.leaves.len()).filter(|i| l.from & bit(*i) != 0).map(|i| self.loop_rows(l.leaf, i)).fold(f64::INFINITY, f64::min);
-        let loops = if loops.is_finite() { loops.max(1.0) } else { 1.0 };
+        let loops = self.loop_count(l);
         // get_parameterized_baserel_size(): the conditions of the join that
         // the scan can check are part of it
         let of = |v: &[Rc<Clause>], q: &Rc<Clause>| v.iter().any(|u| Rc::ptr_eq(u, q));
@@ -3186,6 +3351,7 @@ impl<'a> Planner<'a> {
                     p => (Plan::OneTimeFilter { input: Box::new(p), qual: BExpr::Const(Datum::Bool(false)) }, columns),
                 }
             }
+            Kind::Append { rels, items, keys, merge } => self.build_append(*rels, items, keys, *merge),
             Kind::Whole(i) => (filtered(*i, self.leaves[*i].plan.clone()), own(*i)),
             Kind::Index { leaf, index, order } => {
                 let Plan::SeqScan { table, rel } = &self.leaves[*leaf].plan else { unreachable!() };
@@ -3255,6 +3421,9 @@ impl<'a> Planner<'a> {
                         // may have given it: the others only see what is left
                         let own = t.local.iter().enumerate().filter(|(k, _)| !only || !c.implied.contains(k)).map(|(_, q)| q.map_columns(&|c| c + left_width));
                         let (scan, on): (Vec<&Rc<Clause>>, Vec<&Rc<Clause>>) = on.into_iter().partition(|q| l.all.iter().any(|a| Rc::ptr_eq(a, q)));
+                        // (a clause that stands for one of the join)
+                        let more = l.all.iter().filter(|a| !j.clauses.iter().any(|q| Rc::ptr_eq(a, q)));
+                        let scan: Vec<&Rc<Clause>> = scan.into_iter().chain(more).collect();
                         let bound = |b: &Option<(BExpr, bool)>| b.as_ref().map(|(e, incl)| (here(e), *incl));
                         Plan::IndexNestLoop {
                             join: j.join,
@@ -3275,6 +3444,7 @@ impl<'a> Planner<'a> {
                             unique: j.unique,
                             tlist,
                             only,
+                            loops: self.loops.is_some().then(|| self.loop_count(l)),
                         }
                     }
                     how => {
@@ -3497,6 +3667,7 @@ fn column_types(p: &Plan, width: usize) -> Option<Vec<DataType>> {
     let v: Vec<DataType> = match p {
         Plan::SeqScan { rel, .. } | Plan::Values { rel, .. } | Plan::FunctionScan { rel, .. } | Plan::WorkTableScan { rel, .. } | Plan::CteScan { rel, .. } => rel.cols.iter().map(|c| c.1.clone()).collect(),
         Plan::SubqueryScan { query, .. } => query.columns.iter().map(|c| c.ty.clone()).collect(),
+        Plan::Append(a) if a.joined.is_some() => a.rel.cols.iter().map(|c| c.1.clone()).collect(),
         Plan::Append(a) => a.rel.cols.iter().map(|c| c.1.clone()).chain([DataType::Oid]).collect(),
         Plan::Filter { input, .. } | Plan::OneTimeFilter { input, .. } => return column_types(input, width),
         _ => return None,

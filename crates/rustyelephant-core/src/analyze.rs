@@ -4376,7 +4376,7 @@ pub fn has_children(cat: &Catalog, t: &Table) -> bool {
 /// expand_inherited_rtentry(): a table with those that inherit from it, or
 /// its partitions
 pub fn expand(cat: &Catalog, info: &SessionInfo, t: &Table, rel: &std::sync::Arc<Rel>, tag: Tag) -> PgResult<Plan> {
-    let mut out = Append { parts: vec![], rel: rel.clone(), tag, steps: vec![], removed: 0 };
+    let mut out = Append { parts: vec![], rel: rel.clone(), tag, steps: vec![], removed: 0, joined: None, order: vec![], merge: false, within: false };
     if t.partitioned() {
         expand_partitions(cat, info, t, t, &mut out)?;
     } else {
