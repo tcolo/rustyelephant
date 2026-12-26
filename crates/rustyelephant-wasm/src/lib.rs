@@ -29,17 +29,6 @@ thread_local! {
     static ANSWER: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
-/// The host calls it once, before anything else
-#[cfg(target_family = "wasm")]
-#[unsafe(no_mangle)]
-pub extern "C" fn _initialize() {
-    unsafe extern "C" {
-        fn __wasm_call_ctors();
-    }
-    // SAFETY: the linker makes it, and it is called once
-    unsafe { __wasm_call_ctors() }
-}
-
 /// Memory for a text of this length; re_open() and re_query() free it
 #[unsafe(no_mangle)]
 pub extern "C" fn re_alloc(len: usize) -> *mut u8 {

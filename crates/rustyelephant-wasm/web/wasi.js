@@ -79,7 +79,8 @@ export class Wasi {
 
   start(instance) {
     this.memory = instance.exports.memory;
-    instance.exports._initialize();
+    // (older versions of Rust make modules without it)
+    instance.exports._initialize?.();
   }
 
   // the memory's buffer is another one after the module has grown it
