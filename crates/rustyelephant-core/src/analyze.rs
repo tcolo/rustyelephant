@@ -5098,7 +5098,6 @@ fn figure_colname_internal(e: &Expr) -> (Option<String>, u8) {
             }
             _ => (None, 0),
         },
-        Expr::Literal(Literal::Bool(_), _) => (Some("bool".into()), 1),
         Expr::Array(_, _) | Expr::ArraySubquery(..) => (Some("array".into()), 2),
         // the field selection's name is the last one
         Expr::Field { name, .. } if name != "*" => (Some(name.clone()), 2),

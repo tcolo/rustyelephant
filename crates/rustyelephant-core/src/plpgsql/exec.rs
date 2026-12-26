@@ -632,7 +632,7 @@ impl<'a> Exec<'a> {
         let mut attempts = 0;
         loop {
             if looks {
-                control.take_snapshot(self.txn, true);
+                control.take_snapshot(self.txn, true)?;
             }
             self.storage.begin_statement(self.txn);
             let before = self.before();
@@ -657,7 +657,7 @@ impl<'a> Exec<'a> {
     /// What others have defined in the meantime
     fn look_around(&mut self) -> PgResult<()> {
         if let Some(c) = self.control {
-            c.take_snapshot(self.txn, false);
+            c.take_snapshot(self.txn, false)?;
             if let Some(now) = self.db.newer_catalog(self.txn, &self.info, &self.cat)? {
                 self.shared.defined(&now);
                 self.cat = CatRef::Owned(now);
@@ -1274,7 +1274,7 @@ impl<'a> Exec<'a> {
         let mut attempts = 0;
         loop {
             if let (true, Some(c)) = (looks, self.control) {
-                c.take_snapshot(self.txn, true);
+                c.take_snapshot(self.txn, true)?;
             }
             self.storage.begin_statement(self.txn);
             let before = self.before();
