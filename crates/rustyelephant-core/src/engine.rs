@@ -1827,6 +1827,7 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
         Statement::RenameTrigger { .. } => "ALTER TRIGGER",
         Statement::CreateRule(_) => "CREATE RULE",
         Statement::DropRule { .. } => "DROP RULE",
+        Statement::Notify { .. } => "NOTIFY",
         Statement::RenameRule { .. } => "ALTER RULE",
         Statement::CreateStats(_) => "CREATE STATISTICS",
         Statement::AlterStats { .. } => "ALTER STATISTICS",
@@ -5025,6 +5026,9 @@ pub(crate) fn explain_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &S
     let format = crate::explain::options(options)?.format;
     let mut out: Option<ExecResult> = None;
     for p in products {
+        if let Statement::Notify { .. } = p.stmt {
+            return pg_err!(code::FEATURE_NOT_SUPPORTED, "NOTIFY is not implemented yet");
+        }
         let mut r = explain_one(storage, txn, cat, info, options, &p.stmt, params, param_types, ps)?;
         match &mut out {
             None => out = Some(r),
@@ -5144,7 +5148,7 @@ fn plan_statement(b: &mut Binder, cat: &Catalog, info: &SessionInfo, stmt: &Stat
             system: false,
             cte: false,
             cols: t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(),
-            barrier: false, pulled: 0, virt: None, keep: None,
+            barrier: false, pulled: 0, virt: None, keep: None, rule: false,
         });
         let scan = Plan::SeqScan { table: t.name.clone(), rel: r.clone() };
         if target.family.is_some() {
@@ -6540,7 +6544,7 @@ pub(crate) fn keyed_scan(target: &Target, name: String) -> (crate::plan::Plan, u
         // the oid and key of each row
         let mut a = scan.clone();
         let mut cols = crate::conflict::columns(t);
-        a.rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols: std::mem::take(&mut cols), barrier: false, pulled: 0, virt: None, keep: None });
+        a.rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols: std::mem::take(&mut cols), barrier: false, pulled: 0, virt: None, keep: None, rule: false });
         for p in &mut a.parts {
             if let crate::plan::Plan::SeqScan { rel, .. } = &mut p.plan {
                 *rel = std::sync::Arc::new(crate::plan::Rel { alias: a.rel.alias.clone(), ..(**rel).clone() });
@@ -6553,7 +6557,7 @@ pub(crate) fn keyed_scan(target: &Target, name: String) -> (crate::plan::Plan, u
     let mut table = t.name.clone();
     if let Some(rows) = &target.rows {
         cols.push(("ctid".into(), DataType::Int8));
-        let rel = crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None };
+        let rel = crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, rule: false };
         let rows = rows.iter().map(|(k, r)| r.iter().chain(k).cloned().collect()).collect();
         return (crate::plan::Plan::Values { rows, rel: rel.into() }, 1);
     }
@@ -6561,7 +6565,7 @@ pub(crate) fn keyed_scan(target: &Target, name: String) -> (crate::plan::Plan, u
         table.insert(0, crate::catalog::KEYED);
         cols.push(("ctid".into(), DataType::Int8));
     }
-    let rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None });
+    let rel = std::sync::Arc::new(crate::plan::Rel { alias: name, name: t.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, rule: false });
     (crate::plan::Plan::SeqScan { table, rel }, key)
 }
 
@@ -7721,10 +7725,14 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
             return crate::sequence::alter_table_on_sequence(storage, txn, cat, s, &a.actions);
         }
         if let Some(v) = cat.views.get(&a.table) {
-            if let Some(AlterAction::EnableRule { name, state }) = a.actions.first() {
-                storage.mark_ddl(txn, v.oid)?;
-                crate::rules::enable(storage, txn, cat, &a.table, name, *state)?;
-                return Ok(ExecResult::command("ALTER TABLE"));
+            if let Some(AlterAction::EnableRule { state, .. }) = a.actions.first() {
+                let state = match state {
+                    'D' => "DISABLE",
+                    'R' => "ENABLE REPLICA",
+                    'A' => "ENABLE ALWAYS",
+                    _ => "ENABLE",
+                };
+                return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("ALTER action {state} RULE cannot be performed on relation \"{}\"", names::bare(&a.table))).with_detail("This operation is not supported for views."));
             }
             if let Some(AlterAction::EnableTrigger { which, state }) = a.actions.first() {
                 let state = match state {
@@ -7975,11 +7983,15 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 // views that read the column
                 let vdeps = crate::views::views_using_column(cat, info, &old.name, name);
                 let fdeps = crate::colrefs::functions_using(cat, info, &old.name, name);
-                if !vdeps.is_empty() || !fdeps.is_empty() {
+                let below: Vec<String> = vdeps.iter().flat_map(|v| std::iter::once(v.clone()).chain(crate::views::dependent_views_deep(cat, v))).collect();
+                let mut rules = crate::colrefs::rules_using(cat, info, &old.name, name);
+                rules.retain(|r| !below.iter().any(|v| v == r.0));
+                if !vdeps.is_empty() || !fdeps.is_empty() || !rules.is_empty() {
                     if !*cascade {
                         // by age
                         let on = format!("column {name} of table {}", names::shown(&t.name));
                         let mut found: Vec<(u32, Vec<String>)> = fdeps.iter().map(|f| (f.oid, vec![format!("function {} depends on {on}", f.signature())])).collect();
+                        found.extend(rules.iter().map(|(_, r)| (r.oid, vec![format!("{} depends on {on}", r.describe(cat))])));
                         for v in &vdeps {
                             let mut lines = vec![format!("{} depends on {on}", crate::views::described(cat, v))];
                             lines.extend(crate::views::dependency_tree(cat, v).into_iter().map(|(d, on)| format!("{} depends on {on}", crate::views::described(cat, &d))));
@@ -8033,7 +8045,6 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                     casc.extend(policies.iter().map(|p| p.oid).zip(names));
                     crate::policy::drop_all(storage, txn, &policies)?;
                 }
-                let rules = crate::colrefs::rules_using(cat, info, &old.name, name);
                 if !rules.is_empty() {
                     let names: Vec<String> = rules.iter().map(|r| r.1.describe(cat)).collect();
                     if !*cascade {
@@ -8185,7 +8196,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 }
                 if let Some((_, r)) = crate::colrefs::rules_using(cat, info, &old.name, column).first() {
                     return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot alter type of a column used by a view or rule")
-                        .with_detail(format!("{} depends on column \"{column}\"", r.describe(cat))));
+                        .with_detail(format!("{} depends on column \"{column}\".", r.describe(cat))));
                 }
                 if let Some(g) = crate::trigger::using_column(cat, old.oid, column).first() {
                     return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot alter type of a column used in a trigger definition")
@@ -9339,6 +9350,9 @@ impl Part<'_> {
         let part = Part { checked: true, client: None, ..*self };
         let returns = main.and_then(|k| crate::rules::returning(&products[k].stmt)).is_some_and(|r| !r.is_empty());
         for (k, p) in products.into_iter().enumerate() {
+            if let Statement::Notify { .. } = p.stmt {
+                return pg_err!(code::FEATURE_NOT_SUPPORTED, "NOTIFY is not implemented yet");
+            }
             if k > 0 {
                 self.storage.next_statement(txn);
             }

@@ -423,6 +423,16 @@ fn analyze(cat: &Catalog, info: &SessionInfo, v: &View) -> PgResult<Result<Level
     Ok(Ok(Level { base: name.to_string(), only: *only, alias: alias.clone().unwrap_or_else(|| crate::names::bare(name).to_string()), columns, qual, needs }))
 }
 
+/// Can UPDATE set these columns of a view?
+pub fn settable<'n>(cat: &Catalog, info: &SessionInfo, v: &View, mut names: impl Iterator<Item = &'n str>) -> PgResult<()> {
+    let Some(name) = names.next() else { return Ok(()) };
+    let why = match analyze(cat, info, v)? {
+        Ok(l) => v.columns.iter().position(|c| c.0 == name).and_then(|i| l.columns.get(i)?.1).unwrap_or_default(),
+        Err(why) => why,
+    };
+    Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("cannot update column \"{name}\" of view \"{}\"", crate::names::bare(&v.name))).with_detail(why))
+}
+
 /// Why WITH CHECK OPTION cannot be used for a view, if so
 pub fn not_updatable(cat: &Catalog, info: &SessionInfo, v: &View) -> PgResult<Option<&'static str>> {
     Ok(match analyze(cat, info, v)? {
@@ -483,7 +493,7 @@ impl Target<'_> {
             return Ok(());
         }
         let t = self.table;
-        let rel = Arc::new(Rel { alias: self.alias.clone(), name: t.name.clone(), system: false, cte: false, cols: crate::conflict::columns(t), barrier: false, pulled: 0, virt: None, keep: None });
+        let rel = Arc::new(Rel { alias: self.alias.clone(), name: t.name.clone(), system: false, cte: false, cols: crate::conflict::columns(t), barrier: false, pulled: 0, virt: None, keep: None, rule: false });
         if only {
             // a partitioned table alone has no rows
             self.family = Some(Append { parts: vec![], rel, tag: Tag::Key, steps: vec![], removed: 0 });

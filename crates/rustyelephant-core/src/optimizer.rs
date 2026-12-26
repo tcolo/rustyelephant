@@ -856,6 +856,31 @@ pub(crate) fn constant(e: &BExpr) -> BExpr {
     {
         return BExpr::Const(d);
     }
+    let sides = |l: &BExpr, r: &BExpr| match (constant(l), constant(r)) {
+        (BExpr::Const(l), BExpr::Const(r)) if !matches!((&l, &r), (Datum::Record(_), _) | (_, Datum::Record(_))) => Some((l, r)),
+        _ => None,
+    };
+    match e {
+        BExpr::Cmp { op, left, right } if let Some((l, r)) = sides(left, right) => {
+            if l.is_null() || r.is_null() {
+                return BExpr::Const(Datum::Null);
+            }
+            let c = crate::types::compare_datums(&l, &r);
+            return BExpr::Const(Datum::Bool(match op {
+                CmpOp::Eq => c.is_eq(),
+                CmpOp::Ne => c.is_ne(),
+                CmpOp::Lt => c.is_lt(),
+                CmpOp::Le => c.is_le(),
+                CmpOp::Gt => c.is_gt(),
+                CmpOp::Ge => c.is_ge(),
+            }));
+        }
+        BExpr::IsDistinct { left, right, negated } if let Some((l, r)) = sides(left, right) => {
+            let same = if l.is_null() || r.is_null() { l.is_null() && r.is_null() } else { crate::types::compare_datums(&l, &r).is_eq() };
+            return BExpr::Const(Datum::Bool(same == *negated));
+        }
+        _ => {}
+    }
     e.clone()
 }
 
@@ -1317,6 +1342,14 @@ pub(crate) fn simplify_qual(e: BExpr) -> BExpr {
         BExpr::IsBool { expr, value: Some(true), negated: false } if matches!(*expr, BExpr::IsNull { .. } | BExpr::IsBool { .. } | BExpr::IsDistinct { .. } | BExpr::RowIsNull { .. }) => simplify_qual(*expr),
         BExpr::Not(x) => negate(*x),
         BExpr::Secure { level, expr } => secured(level, simplify_qual(*expr)),
+        BExpr::Cmp { .. } | BExpr::IsDistinct { .. } if let c @ BExpr::Const(_) = constant(&e) => match c {
+            BExpr::Const(Datum::Null) => BExpr::Const(Datum::Bool(false)),
+            c => c,
+        },
+        BExpr::IsBool { expr, value: Some(true), negated } if matches!(*expr, BExpr::Cmp { .. } | BExpr::IsDistinct { .. } | BExpr::Const(_)) => match simplify_qual(*expr) {
+            BExpr::Const(c) => BExpr::Const(Datum::Bool((c == Datum::Bool(true)) != negated)),
+            expr => BExpr::IsBool { expr: Box::new(expr), value: Some(true), negated },
+        },
         // never true
         BExpr::Cmp { left, right, .. } if [&left, &right].iter().any(|x| matches!(***x, BExpr::Const(Datum::Null))) => BExpr::Const(Datum::Bool(false)),
         e => e,
@@ -1880,6 +1913,7 @@ pub fn best_index(cat: &Catalog, t: &Table, qual: &BExpr, s: &Settings) -> Optio
         barrier: false,
         pulled: 0,
         keep: None,
+        rule: false,
         virt: None,
     };
     // (their subqueries are planned already, and find no rows by an index)

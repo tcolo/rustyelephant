@@ -27,7 +27,7 @@ use crate::types::{DataType, Datum};
 use std::collections::BTreeSet;
 
 /// The subquery with the rows of OLD and NEW
-const ROWS: &str = "*RULE*";
+pub const ROWS: &str = "*RULE*";
 const VIEW_RULE: &str = "_RETURN";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -149,6 +149,13 @@ pub fn all(cat: &Catalog) -> impl Iterator<Item = &Rule> {
     cat.rewrites.values().flat_map(|l| l.iter())
 }
 
+/// The key of an index?
+pub fn is_index(cat: &Catalog, key: &str) -> bool {
+    // (the search for a relation passes over them)
+    let lost = names::explicit(key) == Some(names::NOWHERE);
+    relation_oid(cat, key).is_none() && (cat.index_owner(key).is_some() || lost && cat.tables.values().any(|t| t.indexes.iter().any(|i| i.name == names::bare(key))))
+}
+
 fn find<'c>(cat: &'c Catalog, table: &str, name: &str) -> PgResult<&'c Rule> {
     let rel = relation_oid(cat, table).unwrap_or(0);
     match of(cat, rel).iter().find(|r| r.def.name == name) {
@@ -208,6 +215,9 @@ pub fn create(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, s
     if cat.is_matview(&s.table) {
         return Err(unsupported("rules on materialized views are not supported"));
     }
+    if is_index(cat, &s.table) {
+        return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("cannot open relation \"{bare}\"")).with_detail("This operation is not supported for indexes."));
+    }
     let view = cat.views.get(&s.table);
     let Some(rel) = relation_oid(cat, &s.table) else { return pg_err!(code::UNDEFINED_TABLE, "relation \"{}\" does not exist", names::dotted(&s.table)) };
     check(cat, info, s)?;
@@ -264,9 +274,8 @@ pub fn create(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, s
 fn view_rule(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, s: &CreateRuleStmt, v: &crate::catalog::View) -> PgResult<ExecResult> {
     let unsupported = |m: &str| Err(PgError::new(code::FEATURE_NOT_SUPPORTED, m));
     let q = match s.actions.as_slice() {
-        [] => return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "INSTEAD NOTHING rules on SELECT are not implemented").with_hint("Use views instead.")),
         [Statement::Select(q)] if s.instead => q,
-        [_] => return unsupported("rules on SELECT must have action INSTEAD SELECT"),
+        [] | [_] => return unsupported("rules on SELECT must have action INSTEAD SELECT"),
         _ => return unsupported("multiple actions for rules on SELECT are not implemented"),
     };
     if s.qual.is_some() {
@@ -331,6 +340,9 @@ fn check_result_list(cat: &Catalog, info: &SessionInfo, s: &CreateRuleStmt, a: &
 /// transformRuleStmt(): is everything there, and may it refer to it?
 fn check(cat: &Catalog, info: &SessionInfo, s: &CreateRuleStmt) -> PgResult<()> {
     let mut b = Binder::plain(cat, info);
+    if s.qual.is_some() && s.actions.iter().any(|a| matches!(a, Statement::Notify { .. })) {
+        return pg_err!("42P17", "rules with WHERE conditions can only have SELECT, INSERT, UPDATE, or DELETE actions");
+    }
     analyze(cat, &mut b, s)?;
     check_grouping(cat, info, s)?;
     let bad = |m: &str| Err(PgError::new("42P17", m));
@@ -392,7 +404,7 @@ fn check_grouping(cat: &Catalog, info: &SessionInfo, s: &CreateRuleStmt) -> PgRe
     let none = Statement::Select(Box::default());
     let cols = columns(cat, &s.table);
     let m = Maker { cat, info, param_types: &[], s: &none, table: &s.table, names: cols.iter().map(|c| c.name.clone()).collect(), cols, targets: vec![], via: None };
-    for a in &s.actions {
+    for a in s.actions.iter().filter(|a| !matches!(a, Statement::Notify { .. })) {
         let (mut a, mut used) = (a.clone(), BTreeSet::new());
         m.put(&mut used, &mut |x| x.statement(&mut a))?;
         let a = m.join(a, None, m.rows(&used, true)?);
@@ -455,7 +467,7 @@ pub fn analyze(cat: &Catalog, b: &mut Binder, s: &CreateRuleStmt) -> PgResult<()
         b.bind_bool(q, "WHERE")?;
         b.pop_scope();
     }
-    for a in &s.actions {
+    for a in s.actions.iter().filter(|a| !matches!(a, Statement::Notify { .. })) {
         b.push_rule_scope(&rel, true, true, false);
         b.modifying_with = a.with().is_some_and(|w| w.modifying().is_some());
         crate::engine::describe_statement(b, a)?;
@@ -467,7 +479,10 @@ pub fn analyze(cat: &Catalog, b: &mut Binder, s: &CreateRuleStmt) -> PgResult<()
 /// RemoveRewriteRuleById()
 pub fn drop(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str, table: &str, if_exists: bool) -> PgResult<ExecResult> {
     let done = ExecResult::command("DROP RULE");
-    if relation_oid(cat, table).is_none() && if_exists {
+    if relation_oid(cat, table).is_none() && !is_index(cat, table) && !cat.sequences.contains_key(table) {
+        if !if_exists {
+            return Err(cat.missing(table));
+        }
         return Ok(done.with_notice(format!("relation \"{}\" does not exist, skipping", names::dotted(table))));
     }
     if name == VIEW_RULE && cat.views.contains_key(table) {
@@ -480,7 +495,7 @@ pub fn drop(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str, table: &str
             r.remove(storage, txn)?;
             Ok(done)
         }
-        Err(_) if if_exists => Ok(done.with_notice(format!("rule \"{name}\" for relation \"{}\" does not exist, skipping", names::dotted(table)))),
+        Err(_) if if_exists => Ok(done.with_notice(format!("rule \"{name}\" for relation \"{}\" does not exist, skipping", names::bare(table)))),
         Err(e) => Err(e),
     }
 }
@@ -488,8 +503,11 @@ pub fn drop(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str, table: &str
 /// RenameRewriteRule()
 pub fn rename(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str, table: &str, to: &str) -> PgResult<ExecResult> {
     let bare = names::bare(table);
-    if cat.is_matview(table) || cat.sequences.contains_key(table) {
-        let what = if cat.is_matview(table) { "materialized views" } else { "sequences" };
+    if relation_oid(cat, table).is_none() && !is_index(cat, table) && !cat.sequences.contains_key(table) {
+        return Err(PgError { position: None, ..cat.missing(table) });
+    }
+    if cat.is_matview(table) || cat.sequences.contains_key(table) || is_index(cat, table) {
+        let what = if cat.is_matview(table) { "materialized views" } else if is_index(cat, table) { "indexes" } else { "sequences" };
         return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("relation \"{bare}\" cannot have rules")).with_detail(format!("This operation is not supported for {what}.")));
     }
     let of_view = |n: &str| n == VIEW_RULE && cat.views.contains_key(table);
@@ -830,6 +848,9 @@ fn rule_below<'c>(cat: &'c Catalog, info: &SessionInfo, event: RuleEvent, mut ta
         if !col_aliases.is_empty() || v.query.set_op.is_some() || v.query.with.is_some() {
             return None;
         }
+        if !matches!(crate::rewrite::not_updatable(cat, info, v), Ok(None)) {
+            return None;
+        }
         table = names::settle(name);
         if firing(cat, info, relation_oid(cat, table)?).any(|r| r.def.event == event) {
             return Some(table);
@@ -858,18 +879,20 @@ pub fn rewrite(cat: &Catalog, info: &SessionInfo, s: &Statement, param_types: &[
     if cat.rewrites.is_empty() {
         return Ok(None);
     }
+    let any = |table: &str, events: &[RuleEvent]| -> Option<String> {
+        let own = relation_oid(cat, table).is_some_and(|rel| firing(cat, info, rel).any(|r| events.contains(&r.def.event)));
+        if own { Some(table.to_string()) } else { events.iter().find_map(|e| rule_below(cat, info, *e, table)).map(String::from) }
+    };
     if let Statement::Merge(m) = s {
-        if let Some(rel) = relation_oid(cat, &m.table)
-            && firing(cat, info, rel).next().is_some()
-        {
-            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("cannot execute MERGE on relation \"{}\"", names::bare(&m.table))).with_detail("MERGE is not supported for relations with rules."));
+        if let Some(on) = any(&m.table, &[RuleEvent::Insert, RuleEvent::Update, RuleEvent::Delete]) {
+            return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("cannot execute MERGE on relation \"{}\"", names::bare(&on))).with_detail("MERGE is not supported for relations with rules."));
         }
         return Ok(None);
     }
     let Some((event, table)) = event_of(s) else { return Ok(None) };
     let Some(rel) = relation_oid(cat, table) else { return Ok(None) };
     if let Statement::Insert(InsertStmt { on_conflict: Some(_), .. }) = s
-        && of(cat, rel).iter().any(|r| matches!(r.def.event, RuleEvent::Insert | RuleEvent::Update))
+        && (of(cat, rel).iter().any(|r| matches!(r.def.event, RuleEvent::Insert | RuleEvent::Update)) || any(table, &[RuleEvent::Insert, RuleEvent::Update]).is_some())
     {
         return pg_err!(code::FEATURE_NOT_SUPPORTED, "INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules");
     }
@@ -944,6 +967,11 @@ fn fire(cat: &Catalog, info: &SessionInfo, s: &Statement, event: RuleEvent, tabl
             }
         }
         for a in &r.def.actions {
+            if let Statement::Notify { .. } = a {
+                let source = if r.def.instead { Source::Instead } else { Source::Also };
+                out.push(Product { stmt: a.clone(), source, check: vec![] });
+                continue;
+            }
             let (stmt, probe) = m.action(a, r.def.qual.as_ref(), &mut returned)?;
             let source = match (r.def.instead, &r.def.qual) {
                 (true, None) => Source::Instead,
@@ -1041,6 +1069,15 @@ fn both(a: Option<Expr>, b: Option<Expr>) -> Option<Expr> {
 /// qual IS NOT TRUE (AddInvertedQual())
 fn inverted(q: Expr) -> Expr {
     Expr::IsBool { expr: Box::new(q), value: Some(true), negated: true, loc: Loc::NONE }
+}
+
+/// The rows of an outer rule come before the target that its action adds
+fn rows_first(from: &mut [FromItem]) {
+    if let [_, FromItem::Subquery { alias, .. }, ..] = from
+        && alias == ROWS
+    {
+        from.swap(0, 1);
+    }
 }
 
 /// Makes the statements for one original statement
@@ -1214,7 +1251,7 @@ impl<'a> Maker<'a> {
         {
             return Some(e.clone());
         }
-        let ty = TypeName { name: crate::pgtype::token(self.cols[c].ty.oid()), typmod: None, scale: None, loc: Loc::NONE };
+        let ty = crate::parser::parse_type_name(&self.cols[c].ty.stored()).ok()?;
         Some(Expr::Assembled { ty, column: self.names[c].clone(), parts: std::iter::once((vec![], old)).chain(parts).collect() })
     }
 
@@ -1325,7 +1362,18 @@ impl<'a> Maker<'a> {
                     InsertSource::Select(q) => {
                         let names: Vec<String> = (0..self.targets.len()).map(|i| format!("c{i}")).collect();
                         let given = |c: usize| self.targets.iter().position(|t| *t == c).map(|k| column(&["s", &names[k]]));
-                        let from = FromItem::Subquery { query: q.clone(), alias: "s".into(), col_aliases: names.clone(), lateral: false };
+                        // (a bare constant gets the type of its column)
+                        let mut q = q.clone();
+                        if q.set_op.is_none() && q.values.is_empty() && !q.targets.iter().any(|t| matches!(t, SelectItem::Star(..))) {
+                            for (t, c) in q.targets.iter_mut().zip(&self.targets) {
+                                if let SelectItem::Expr { expr, .. } = t
+                                    && matches!(expr, Expr::Literal(Literal::Null | Literal::String(_), _))
+                                {
+                                    *expr = self.assigned(*c, expr.clone());
+                                }
+                            }
+                        }
+                        let from = FromItem::Subquery { query: q, alias: "s".into(), col_aliases: names.clone(), lateral: false };
                         select(all(&|_, c| self.value(c, &given)), vec![from], None)
                     }
                 };
@@ -1340,6 +1388,10 @@ impl<'a> Maker<'a> {
                 }
                 let mut from = if alone { vec![] } else { vec![rows_of(&u.table, u.alias.clone(), u.only)] };
                 from.extend(u.from.iter().cloned());
+                rows_first(&mut from);
+                if let (Some(via), Some(v)) = (&self.via, self.cat.views.get(&u.table)) {
+                    crate::rewrite::settable(self.cat, self.info, v, u.assignments.iter().map(|a| a.0.as_str()).filter(|c| via.base(c).is_none()))?;
+                }
                 let targets = all(&|new, c| if new { self.value(c, &given) } else { self.old(&alias, c) });
                 Ok(select(targets, from, u.where_clause.clone()))
             }
@@ -1347,6 +1399,7 @@ impl<'a> Maker<'a> {
                 let alias = d.alias.clone().unwrap_or_else(|| names::bare(&d.table).to_string());
                 let mut from = if alone { vec![] } else { vec![rows_of(&d.table, d.alias.clone(), d.only)] };
                 from.extend(d.using.iter().cloned());
+                rows_first(&mut from);
                 Ok(select(all(&|_, c| self.old(&alias, c)), from, d.where_clause.clone()))
             }
             _ => unreachable!("a statement that changes data"),

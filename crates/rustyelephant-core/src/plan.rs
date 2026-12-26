@@ -395,6 +395,8 @@ pub struct Rel {
     pub pulled: usize,
     /// which columns are read (None: all); a scan can leave the others NULL
     pub keep: Option<std::sync::Arc<[bool]>>,
+    /// of the statement that a rule changed
+    pub rule: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -482,6 +482,8 @@ struct Explainer<'a> {
     parts: Vec<Arc<Rel>>,
     /// the names of relations given in advance, by address
     named: HashMap<usize, String>,
+    /// name only the relations of the statement that a rule changed
+    of_rules: bool,
     /// the Append of what the statement changes, and its name
     family: Option<(usize, String)>,
     /// the names of the parts of Append nodes
@@ -642,6 +644,7 @@ impl<'a> Explainer<'a> {
             names: HashSet::new(),
             parts: vec![],
             named: HashMap::new(),
+            of_rules: false,
             family: None,
             part_names: HashSet::new(),
             lateral: vec![],
@@ -855,6 +858,14 @@ impl Explainer<'_> {
                     Err(_) => Node::Raw("?".into(), DataType::Bool),
                 }
             }
+            BExpr::IsDistinct { left, right, negated } => {
+                let (l, r) = (sub(left), sub(right));
+                match pgcat::parse_oper::oper("=", expr_type(&l), expr_type(&r)) {
+                    Ok(o) if *negated => Node::BoolExpr { op: BoolOp::Not, args: vec![Node::DistinctExpr { opno: o.oid, args: vec![l, r] }] },
+                    Ok(o) => Node::DistinctExpr { opno: o.oid, args: vec![l, r] },
+                    Err(_) => Node::Raw("?".into(), DataType::Bool),
+                }
+            }
             // (narrow.rs: a column that is not needed)
             BExpr::Cast { expr, from, to, .. } if from == to && matches!(**expr, BExpr::Const(Datum::Null)) => Node::Const { ty: to.oid(), typmod: UNNEEDED, value: Datum::Null },
             // (a constant array of another type)
@@ -1021,6 +1032,9 @@ impl Explainer<'_> {
         self.name_level(p, &mut kept);
         // the parts of Append nodes are at the end of the range table
         for rel in std::mem::take(&mut self.parts) {
+            if self.of_rules {
+                continue;
+            }
             let n = self.unique_name(&rel.alias);
             self.part_names.insert(n.clone());
             self.named.insert(Arc::as_ptr(&rel) as usize, n);
@@ -1032,6 +1046,9 @@ impl Explainer<'_> {
 
     fn name_level<'p>(&mut self, p: &'p Plan, kept: &mut Vec<&'p Plan>) {
         let name = |this: &mut Self, rel: &Arc<Rel>| {
+            if this.of_rules && !rel.rule || this.named.contains_key(&(Arc::as_ptr(rel) as usize)) {
+                return;
+            }
             let n = this.unique_name(&rel.alias);
             this.named.insert(Arc::as_ptr(rel) as usize, n);
         };
@@ -1613,7 +1630,7 @@ impl Explainer<'_> {
                     r.iter().for_each(|e| drop(self.expr(e, &[], env)));
                 }
                 self.rtable += 1;
-                let (alias, out) = self.relation(&Rel { alias: "*VALUES*".into(), name: String::new(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None });
+                let (alias, out) = self.relation(&Rel { alias: "*VALUES*".into(), name: String::new(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, rule: false });
                 let mut ex = Ex { target: Some(Target { tag: None, name: None, schema: None, alias }), is_scan: true, count: Some(rows.len() as f64), ..Ex::new("Values Scan", p) };
                 ex.columns(&out);
                 self.take_subs(&mut ex);
@@ -2986,6 +3003,10 @@ pub fn explain(cat: &Catalog, reg: &Registry, o: Options, st: &Statement) -> Vec
         e.number(&q.plan);
         subqueries.push(std::mem::take(&mut e.planned));
     }
+    // (the original's range table comes first)
+    e.of_rules = true;
+    e.name_relations(&st.query.plan);
+    e.of_rules = false;
     let target = st.modify.as_ref().map(|m| e.target(m, st.query));
     e.number(&st.query.plan);
     e.name_relations(&st.query.plan);

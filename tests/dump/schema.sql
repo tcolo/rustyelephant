@@ -384,3 +384,17 @@ create table dump_wg (g int, x int, i interval, t text);
 insert into dump_wg select k % 3, k * 5 % 7, make_interval(hours => k), chr(97 + k % 4) from generate_series(1, 20) k;
 create view dump_wg_v as select g, percentile_cont(0.5) within group (order by x) as med, percentile_cont(array[0.1, 0.9]::float8[]) within group (order by i desc) as ends, mode() within group (order by t nulls first) as m, rank(3, 'b') within group (order by x, t desc) filter (where x > 1) as r, dump_pdisc(0.4) within group (order by t) as p from dump_wg group by g;
 create view dump_levels as select g, (select max((select w.t from dump_wg w where w.x = o.x order by 1 limit 1))) as m, (select sum(w.x + max(o.x)) from dump_wg w) as s from dump_wg o group by g;
+
+-- rules
+CREATE TABLE ruled (a integer PRIMARY KEY, b text DEFAULT 'none', c integer);
+CREATE TABLE rule_log (at integer, what text, id serial);
+CREATE VIEW ruled_view AS SELECT a, b FROM ruled;
+CREATE RULE log_insert AS ON INSERT TO ruled DO ALSO INSERT INTO rule_log (at, what) VALUES (new.a, 'insert'), (new.c, DEFAULT);
+CREATE RULE log_update AS ON UPDATE TO ruled WHERE old.b IS DISTINCT FROM new.b DO (UPDATE rule_log SET what = new.b WHERE at = old.a; DELETE FROM rule_log USING ruled r WHERE r.a = rule_log.at AND r.c = old.c);
+CREATE RULE "Keep" AS ON DELETE TO ruled WHERE old.a IN (1, 2, old.c) DO INSTEAD NOTHING;
+CREATE RULE view_insert AS ON INSERT TO ruled_view DO INSTEAD INSERT INTO ruled (a, b) SELECT new.a, max(what) || new.b FROM rule_log GROUP BY id HAVING id > new.a RETURNING ruled.a, ruled.b;
+CREATE RULE view_delete AS ON DELETE TO ruled_view DO INSTEAD NOTHING;
+CREATE RULE told AS ON DELETE TO rule_log DO ALSO NOTIFY rule_log, 'it''s gone';
+ALTER TABLE ruled DISABLE RULE log_insert;
+ALTER TABLE ruled ENABLE ALWAYS RULE log_update;
+COMMENT ON RULE "Keep" ON ruled IS 'some stay';
