@@ -3568,9 +3568,9 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
     out
 }
 
-/// relhastriggers: foreign keys are triggers too
+/// relhastriggers: foreign keys are triggers too, if they are enforced
 fn has_triggers(cat: &Catalog, oid: u32, t: Option<&Table>) -> bool {
-    cat.triggers.contains_key(&oid) || t.is_some_and(|t| t.checks_later() || !cat.referencing(&t.name).is_empty())
+    cat.triggers.contains_key(&oid) || t.is_some_and(|t| t.fkeys.iter().any(|f| f.enforced) || t.unique.iter().any(|u| u.deferrable) || cat.referencing(&t.name).iter().any(|r| r.1.enforced))
 }
 
 fn info_column(db: &str, schema: &str, table: &str, pos: usize, name: &str, ty: &DataType, nullable: bool, default: Option<String>) -> Vec<(&'static str, Datum)> {

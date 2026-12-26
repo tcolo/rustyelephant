@@ -680,6 +680,8 @@ pub struct Joined {
     /// the order of the scans in the parts (planner::scans()) by their
     /// place in the range table
     pub order: Vec<usize>,
+    /// not joins of the partitions, but the groups of each
+    pub groups: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

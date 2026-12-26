@@ -72,6 +72,22 @@ pub struct Want {
     pub whole: bool,
     /// the columns it reads (None: all)
     pub columns: Option<BTreeSet<usize>>,
+    /// the rows of relations as a whole that are read above (BExpr::Row)
+    pub rows: Vec<BExpr>,
+    /// only these partitions of the tables (by their number among the
+    /// relations that are joined); then only these partitions of those
+    pub picks: Vec<Picks>,
+}
+
+/// Which partition of each table
+pub type Picks = Vec<(usize, usize)>;
+
+/// What grouping by partition has to know of the rows that it reads
+pub struct Grouped {
+    /// the partitions of the tables that each partition of the join is of
+    pub parts: Vec<Picks>,
+    /// all relations, for EXPLAIN (Joined::tables)
+    pub tables: Vec<(Arc<crate::plan::Rel>, f64, f64)>,
 }
 
 // ----------------------------------------------------------------------
@@ -763,32 +779,54 @@ struct Planner<'a> {
     bound: f64,
     /// all_query_rels
     all: Rels,
+    /// what the rows are grouped by, if only the partitions are asked for
+    keys: Option<Vec<BExpr>>,
+    grouped: Option<Grouped>,
 }
 
 /// The best plan for a tree of joins, or for a table with conditions; and
 /// by how many keys of the order that is wanted its rows are sorted. None:
 /// not such a tree
 pub fn plan(p: &Plan, cat: &Catalog, s: &Settings, w: &Want) -> Option<(Plan, Sorted)> {
+    let (mut pl, tree, out) = prepare(p, cat, s, w, false)?;
+    pl.run(tree, out, w)
+}
+
+/// The partitions of the rows of this plan, if every group by these keys is
+/// in one of them (group_by_has_partkey())
+pub fn grouped(p: &Plan, keys: &[BExpr], cat: &Catalog, s: &Settings, w: &Want) -> Option<Grouped> {
+    let (mut pl, tree, out) = prepare(p, cat, s, w, true)?;
+    pl.keys = Some(keys.to_vec());
+    pl.run(tree, out, w);
+    pl.grouped
+}
+
+/// (`ask`: only for the partitions)
+fn prepare<'a>(p: &Plan, cat: &'a Catalog, s: &'a Settings, w: &Want, ask: bool) -> Option<(Planner<'a>, Tree, Vec<BExpr>)> {
     if !joins(p) {
         return None;
     }
     let width = optimizer::width_of(p)?;
     let mut flat = Flat { cat, leaves: vec![], columns: 0 };
-    let (tree, out) = flat.add(p, width);
+    let (mut tree, mut out) = flat.add(p, width);
+    for p in &w.picks {
+        (tree, out) = flat.only(tree, out, p);
+    }
     if flat.leaves.len() > 120 {
         return None;
     }
     // (a select list over one relation that is no table)
-    if flat.leaves.len() == 1 {
+    if flat.leaves.len() == 1 && w.picks.is_empty() {
         let ordered = |p: &Plan| matches!(p, Plan::SeqScan { table, .. } if cat.scanned(table).is_some_and(|t| t.pk_columns().is_some() || !t.indexes.is_empty()));
         match &flat.leaves[0].plan {
             Plan::SeqScan { table, .. } if cat.scanned(table).is_some() => {}
             // (one whose parts can have an order)
+            Plan::Append(a) if a.tag == Tag::Oid && ask && !a.steps.is_empty() => {}
             Plan::Append(a) if a.tag == Tag::Oid && !w.order.is_empty() && a.parts.iter().any(|p| ordered(&p.plan)) => {}
             _ => return None,
         }
     }
-    let mut pl = Planner {
+    let pl = Planner {
         cat,
         s,
         conf: s.config.clone(),
@@ -817,8 +855,10 @@ pub fn plan(p: &Plan, cat: &Catalog, s: &Settings, w: &Want) -> Option<(Plan, So
         all: 0,
         bound: if w.limit >= 1.0 && !w.whole { w.limit } else { 0.0 },
         leaves: flat.leaves,
+        keys: None,
+        grouped: None,
     };
-    pl.run(tree, out, w)
+    Some((pl, tree, out))
 }
 
 impl<'a> Planner<'a> {
@@ -899,8 +939,9 @@ impl<'a> Planner<'a> {
             self.tlists.insert(bit(i), list);
         }
         let never = |q: &BExpr| matches!(q.bare(), BExpr::Const(Datum::Null | Datum::Bool(false)));
-        if self.s.enable.partwise_join {
-            self.whole = self.whole_rows(out.iter().chain(self.clauses.iter().map(|c| &c.expr)));
+        if self.s.enable.partwise_join || self.s.enable.partwise_agg {
+            let above: Vec<BExpr> = w.rows.iter().map(|e| substitute(e, &out)).collect();
+            self.whole = self.whole_rows(out.iter().chain(&above).chain(self.clauses.iter().map(|c| &c.expr)));
         }
         let n = self.leaves.len();
         self.est.rels = vec![RelInfo::default(); n];
@@ -944,6 +985,10 @@ impl<'a> Planner<'a> {
         let base: Vec<Rc<Rel>> = rels.into_iter().map(Rc::new).collect();
         self.indexed_clauses(Rels::MAX);
         let top = self.join_list(&list, &base);
+        if let Some(keys) = self.keys.take() {
+            self.grouped = self.group_parts(&top, &keys, &out);
+            return None;
+        }
         let empty = top.is_dummy();
         let (path, sorted, order, disabled) = self.choose(&top, w, ordered);
         // (a key that says nothing new is there with those before it)

@@ -84,6 +84,80 @@ fn whole_row(e: &BExpr, columns: std::ops::Range<usize>) -> bool {
     found
 }
 
+/// expand_single_inheritance_child(): partition `j` of a table or one that
+/// inherits from it; and where its columns have those of the table
+fn member(cat: &Catalog, a: &Append, j: usize) -> (Plan, Vec<BExpr>) {
+    let width = a.rel.cols.len();
+    let step = a.steps.first();
+    let oid = step.map_or_else(|| a.parts[j].oid, |t| t.desc.parts[j].0);
+    if let Some(p) = a.parts.iter().find(|p| p.oid == oid) {
+        let at = |c: usize| if c == width { BExpr::Const(Datum::Oid(oid)) } else { BExpr::Column(p.map.as_ref().map_or(c, |m| m[c])) };
+        return (p.plan.clone(), (0..=width).map(at).collect());
+    }
+    // it has partitions itself
+    let mut steps: Vec<PruneStep> = Vec::new();
+    for t in &a.steps {
+        if t.desc.oid == oid || steps.iter().any(|a| a.desc.parts.iter().any(|p| p.0 == t.desc.oid)) {
+            steps.push(t.clone());
+        }
+    }
+    let mut rel = a.rel.clone();
+    if let Some(t) = cat.table_by_oid(oid).filter(|_| steps.first().is_some_and(|s| s.map.is_none())) {
+        Arc::make_mut(&mut rel).name = t.name.clone();
+    }
+    let parts = a.parts.iter().filter(|p| step.is_some_and(|t| t.below[j].contains(&p.oid))).cloned().collect();
+    let sub = Append { parts, rel, tag: a.tag, steps, removed: 0, joined: None, order: vec![], merge: false, within: true };
+    (Plan::Append(Box::new(sub)), (0..=width).map(BExpr::Column).collect())
+}
+
+impl Tree {
+    fn map(self, f: &dyn Fn(&BExpr) -> BExpr) -> Tree {
+        let shape = match self.shape {
+            Shape::Leaf(i) => Shape::Leaf(i),
+            Shape::Join { join, left, right, on } => Shape::Join { join, left: Box::new(left.map(f)), right: Box::new(right.map(f)), on: on.iter().map(f).collect() },
+        };
+        Tree { shape, above: self.above.iter().map(f).collect() }
+    }
+}
+
+impl Flat<'_> {
+    /// With one partition in the place of each of these tables
+    pub(super) fn only(&mut self, tree: Tree, out: Vec<BExpr>, picks: &[(usize, usize)]) -> (Tree, Vec<BExpr>) {
+        let mut origin: Vec<BExpr> = Vec::new();
+        let mut columns = 0;
+        let mut quals: Vec<Vec<BExpr>> = Vec::new();
+        for (i, l) in self.leaves.iter_mut().enumerate() {
+            let mut own: Vec<BExpr> = std::mem::take(&mut l.quals);
+            // (a filter that an outer join keeps there)
+            if let Plan::Filter { input, qual } = &mut l.plan
+                && matches!(**input, Plan::Append(_))
+            {
+                own.extend(conjuncts(qual).into_iter().map(|q| q.map_columns(&|c| c + l.offset)));
+                l.plan = std::mem::replace(&mut **input, Plan::Result);
+            }
+            quals.push(own);
+            let pick = picks.iter().find(|p| p.0 == i).map(|p| p.1);
+            match (&l.plan, pick) {
+                (Plan::Append(a), Some(j)) => {
+                    let (plan, c) = member(self.cat, a, j);
+                    origin.extend(c.iter().map(|e| e.map_columns(&|c| c + columns)));
+                    l.width = optimizer::width_of(&plan).unwrap_or(l.width);
+                    l.plan = plan;
+                }
+                _ => origin.extend((0..l.width).map(|c| BExpr::Column(c + columns))),
+            }
+            l.offset = columns;
+            columns += l.width;
+        }
+        self.columns = columns;
+        let new = |e: &BExpr| substitute(e, &origin);
+        for (l, q) in self.leaves.iter_mut().zip(quals) {
+            l.quals = q.iter().map(new).collect();
+        }
+        (tree.map(&new), out.iter().map(new).collect())
+    }
+}
+
 /// The scans of a plan, in the order in which `build()` meets them
 pub fn scans<'p>(p: &'p Plan, out: &mut Vec<&'p Arc<crate::plan::Rel>>) {
     match p {
@@ -112,7 +186,13 @@ pub fn scans<'p>(p: &'p Plan, out: &mut Vec<&'p Arc<crate::plan::Rel>>) {
 impl<'a> Planner<'a> {
     /// The partitions of leaf `i`, if joins of them could be of use
     pub(super) fn leaf_parts(&self, i: usize) -> Option<Parts> {
-        if !self.s.enable.partwise_join || self.whole & bit(i) != 0 {
+        if !(self.s.enable.partwise_join || self.s.enable.partwise_agg) || self.whole & bit(i) != 0 {
+            return None;
+        }
+        // (a constant takes the place of tableoid, which an outer join would
+        // have to make NULL)
+        let oid = self.leaves[i].offset + self.leaves[i].width - 1;
+        if self.needed[oid] & !bit(i) != 0 && self.specials.iter().any(|s| s.nulls() & bit(i) != 0) {
             return None;
         }
         let s = self.sources[i].as_ref()?;
@@ -129,6 +209,26 @@ impl<'a> Planner<'a> {
         }
         let segments = step.below.iter().enumerate().map(|(j, b)| b.iter().any(|o| s.live.contains(o)).then(|| Segment { picks: vec![(i, j)], kid: 0, rel: None })).collect();
         Some(Parts { scheme: step.desc.clone(), keys, bounds: Some(Bounds::of(&step.desc)), merged: false, failed: false, segments })
+    }
+
+    /// group_by_has_partkey(), and the partitions
+    pub(super) fn group_parts(&self, top: &Rel, keys: &[BExpr], out: &[BExpr]) -> Option<Grouped> {
+        let parts = top.parts.as_ref().filter(|p| !p.failed && p.bounds.is_some() && !top.is_dummy())?;
+        let keys: Vec<BExpr> = keys.iter().map(|k| substitute(k, out)).collect();
+        if !parts.keys.iter().all(|(plain, _)| keys.iter().any(|k| plain.contains(key_core(k)))) {
+            return None;
+        }
+        let live = parts.segments.iter().flatten().filter(|s| s.rel.as_ref().is_none_or(|r| !r.is_dummy())).map(|s| s.picks.clone()).collect();
+        let mut tables = Vec::new();
+        for (i, l) in self.leaves.iter().enumerate() {
+            let rel = match &self.sources[i] {
+                Some(s) => s.append.rel.clone(),
+                // (a join that is not needed)
+                None => Arc::new(crate::plan::Rel { cols: vec![(String::new(), DataType::Text); l.width.saturating_sub(1)], ..Default::default() }),
+            };
+            tables.push((rel, self.est.rels[i].tuples, self.est.rels[i].rows));
+        }
+        Some(Grouped { parts: live, tables })
     }
 
     /// Which relations are read as whole rows?
@@ -272,6 +372,8 @@ impl<'a> Planner<'a> {
             fraction: self.fraction,
             bound: self.bound,
             all: self.all,
+            keys: None,
+            grouped: None,
             loops: Some(self.loops.clone().unwrap_or_else(|| Rc::new((0..n).map(|l| (0..n).map(|i| self.loop_rows(l, i)).collect()).collect()))),
             leaves,
             known: classes.len(),
@@ -283,32 +385,11 @@ impl<'a> Planner<'a> {
     /// build_simple_rel() of partition `j` of leaf `leaf`, and its paths
     fn pick(&self, kid: &mut Kid<'a>, leaf: usize, j: usize) {
         let s = self.sources[leaf].as_ref().expect("a partitioned table");
-        let step = s.append.steps.first();
-        let oid = step.map_or_else(|| s.append.parts[j].oid, |t| t.desc.parts[j].0);
         let (from, width) = (self.leaves[leaf].offset, self.leaves[leaf].width);
         let k = &mut kid.planner;
         let to = k.leaves[leaf].offset;
-        let (plan, columns): (Plan, Vec<BExpr>) = match s.append.parts.iter().find(|p| p.oid == oid) {
-            Some(p) => {
-                let at = |c: usize| if c + 1 == width { BExpr::Const(Datum::Oid(oid)) } else { BExpr::Column(to + p.map.as_ref().map_or(c, |m| m[c])) };
-                (p.plan.clone(), (0..width).map(at).collect())
-            }
-            // it has partitions itself
-            None => {
-                let mut steps: Vec<PruneStep> = Vec::new();
-                for t in &s.append.steps {
-                    if t.desc.oid == oid || steps.iter().any(|a| a.desc.parts.iter().any(|p| p.0 == t.desc.oid)) {
-                        steps.push(t.clone());
-                    }
-                }
-                let mut rel = s.append.rel.clone();
-                if let Some(t) = self.cat.table_by_oid(oid).filter(|_| steps.first().is_some_and(|s| s.map.is_none())) {
-                    Arc::make_mut(&mut rel).name = t.name.clone();
-                }
-                let parts = s.append.parts.iter().filter(|p| step.is_some_and(|t| t.below[j].contains(&p.oid))).cloned().collect();
-                (Plan::Append(Box::new(Append { parts, rel, tag: s.append.tag, steps, removed: 0, joined: None, order: vec![], merge: false, within: true })), (0..width).map(|c| BExpr::Column(to + c)).collect())
-            }
-        };
+        let (plan, columns) = member(self.cat, &s.append, j);
+        let columns: Vec<BExpr> = columns.iter().map(|e| e.map_columns(&|c| c + to)).collect();
         let own = optimizer::width_of(&plan).unwrap_or(width);
         if let Some(t) = column_types(&plan, own) {
             t.into_iter().enumerate().for_each(|(c, t)| k.types[to + c] = t);
@@ -727,7 +808,7 @@ impl<'a> Planner<'a> {
             let l = leaf_of(&self.leaves, *c);
             (leaves.iter().position(|i| *i == l).expect("one of them"), c - self.leaves[l].offset)
         };
-        let joined = Joined { tables, columns: columns.iter().map(of).collect(), order: place };
+        let joined = Joined { tables, columns: columns.iter().map(of).collect(), order: place, groups: false };
         let order = self.sort_keys(keys, rels, &columns);
         (Plan::Append(Box::new(Append { parts, rel: Arc::new(rel), tag: Tag::Oid, steps: vec![], removed: 0, joined: Some(Box::new(joined)), order, merge, within: false })), columns)
     }
@@ -780,7 +861,9 @@ impl<'a> Planner<'a> {
             }
             // (one that is not a part of the Append above)
             Kind::Append { rels, items, .. } => {
-                (0..self.leaves.len()).filter(|i| rels & bit(*i) != 0).for_each(|i| out.push([&[i], &picks[i][..]].concat()));
+                if items.len() > 1 {
+                    (0..self.leaves.len()).filter(|i| rels & bit(*i) != 0).for_each(|i| out.push([&[i], &picks[i][..]].concat()));
+                }
                 for (route, p) in items {
                     let mut picks = picks.to_vec();
                     let at = self.follow(route, &mut picks);

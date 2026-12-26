@@ -212,6 +212,20 @@ fn over(input: Plan, exprs: Vec<BExpr>) -> (Plan, Vec<BExpr>) {
     }
 }
 
+/// References to whole rows of relations in expressions
+fn rows_of<'e>(exprs: impl IntoIterator<Item = &'e BExpr>) -> Vec<BExpr> {
+    let mut found = Vec::new();
+    for e in exprs {
+        e.transform(&mut |x| {
+            if matches!(x, BExpr::Row(_, info) if info.typ != 0) {
+                found.push(x.clone());
+            }
+            None
+        });
+    }
+    found
+}
+
 /// The columns that expressions read
 fn read<'e>(exprs: impl IntoIterator<Item = &'e BExpr>) -> Option<std::collections::BTreeSet<usize>> {
     Some(exprs.into_iter().flat_map(crate::rewrite::row_columns).collect())
@@ -282,7 +296,7 @@ pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, S
             let order: Vec<SortKey> = w.order.iter().map(|k| SortKey { expr: crate::rewrite::substitute(&k.expr, &exprs), ..k.clone() }).collect();
             let order = if order.iter().all(|k| plain(&k.expr)) { order } else { vec![] };
             let known = !order.is_empty();
-            let below = Want { order, any: w.any, whole: w.whole, limit: if sets && w.limit >= 1.0 { 0.0 } else { w.limit }, columns: read(&exprs) };
+            let below = Want { order, any: w.any, whole: w.whole, limit: if sets && w.limit >= 1.0 { 0.0 } else { w.limit }, columns: read(&exprs), rows: rows_of(&exprs), picks: w.picks.clone() };
             let (input, sorted) = optimize_with(*input, cat, s, &below);
             // eval_const_expressions() of the select list
             let columns = match &input {
@@ -512,6 +526,76 @@ fn column(k: &SortKey) -> usize {
 
 /// create_grouping_paths()
 fn aggregate(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, aggs: Vec<AggSpec>, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, Sorted) {
+    let parts = if s.enable.partwise_agg && sets.is_empty() && !group_keys.is_empty() { by_partition(&input, &group_keys, &aggs, cat, s, w) } else { vec![] };
+    let mut best = aggregate_all(input, group_keys, sets, aggs, cat, s, w);
+    for p in parts {
+        best = better(best, p, w, cat, s);
+    }
+    best
+}
+
+/// create_partitionwise_grouping_paths(): each partition's groups by
+/// themselves, if no group is in two of them
+fn by_partition(input: &Plan, group_keys: &[BExpr], aggs: &[AggSpec], cat: &Catalog, s: &Settings, w: &Want) -> Vec<(Plan, Sorted)> {
+    let n = group_keys.len();
+    let all: Vec<&BExpr> = group_keys.iter().chain(aggs.iter().flat_map(|a| a.args.iter().chain(&a.filter).chain(a.order.iter().map(|k| &k.expr)))).collect();
+    let plain = pull_up(move_quals(input.clone()));
+    let Some(g) = planner::grouped(&plain, group_keys, cat, s, &Want { columns: read(all.iter().copied()), rows: rows_of(all.iter().copied()), picks: w.picks.clone(), ..Want::default() }) else { return vec![] };
+    if g.parts.is_empty() {
+        return vec![];
+    }
+    let of = |picks: &planner::Picks, w: &Want| {
+        let picks = w.picks.iter().cloned().chain([picks.clone()]).collect();
+        aggregate(input.clone(), group_keys.to_vec(), vec![], aggs.to_vec(), cat, s, &Want { picks, ..w.clone() })
+    };
+    if let [one] = &g.parts[..] {
+        return vec![of(one, w)];
+    }
+    let width = n + aggs.len();
+    let append = |plans: Vec<Plan>, order: Vec<SortKey>| {
+        let mut parts = Vec::new();
+        for plan in plans {
+            // accumulate_append_subpath()
+            match plan {
+                Plan::Append(a) if a.joined.as_ref().is_some_and(|j| j.groups) => parts.extend(a.parts),
+                plan => parts.push(AppendPart { plan, oid: 0, map: None, key: vec![] }),
+            }
+        }
+        let joined = Joined { tables: g.tables.clone(), columns: vec![], order: vec![], groups: true };
+        let rel = Rel { cols: vec![(String::new(), DataType::Text); width], ..Default::default() };
+        let merge = !order.is_empty();
+        Plan::Append(Box::new(Append { parts, rel: std::sync::Arc::new(rel), tag: Tag::Oid, steps: vec![], removed: 0, joined: Some(Box::new(joined)), order, merge, within: false }))
+    };
+    let cheapest: Vec<(Plan, Sorted)> = g.parts.iter().map(|p| of(p, &Want { picks: w.picks.clone(), limit: if w.limit < 1.0 { w.limit } else { 0.0 }, ..Want::default() })).collect();
+    let mut out = Vec::new();
+    // (add_paths_to_append_rel(): an order that one of them has)
+    let keys: Vec<SortKey> = w.order.iter().take_while(|k| matches!(k.expr, BExpr::Column(c) if c < n)).cloned().collect();
+    if !keys.is_empty() && keys.len() == w.order.len() {
+        let sorted: Vec<(Plan, Sorted)> = g.parts.iter().map(|p| of(p, &Want { picks: w.picks.clone(), order: keys.clone(), limit: w.limit, ..Want::default() })).collect();
+        if sorted.iter().any(|p| p.1.keys == keys.len()) {
+            let disabled = sorted.iter().map(|p| p.1.disabled).sum();
+            let same = sorted[0].1.same.clone();
+            let by: Vec<SortKey> = keys.iter().enumerate().filter(|(k, _)| !same.contains(k)).map(|k| k.1.clone()).collect();
+            let plans = sorted
+                .into_iter()
+                .map(|(p, there)| {
+                    if there.keys == keys.len() {
+                        return p;
+                    }
+                    let presorted = if s.enable.incsort { (0..there.keys).filter(|k| !same.contains(k)).count() } else { 0 };
+                    Plan::Sort { input: Box::new(p), keys: by.clone(), presorted, keep: None }
+                })
+                .collect();
+            out.push((append(plans, by), Sorted { keys: keys.len(), same, order: None, disabled }));
+        }
+    }
+    let disabled = cheapest.iter().map(|p| p.1.disabled).sum();
+    let same = cheapest[0].1.same.clone();
+    out.push((append(cheapest.into_iter().map(|p| p.0).collect(), vec![]), Sorted { disabled, same: if w.order.is_empty() { vec![] } else { same }, ..Default::default() }));
+    out
+}
+
+fn aggregate_all(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, aggs: Vec<AggSpec>, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, Sorted) {
     let n = group_keys.len();
     // int8inc_support(): count(x) of what is never NULL counts the rows
     let mut aggs = aggs;
@@ -533,6 +617,7 @@ fn aggregate(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, aggs: V
         all.extend(a.args.iter().chain(&a.filter).chain(a.order.iter().map(|k| &k.expr)).cloned());
     }
     let columns = read(&all);
+    let rows = rows_of(&all);
     let make = |input: Plan, all: Vec<BExpr>, sets: Vec<Vec<usize>>, how: Grouping| {
         let mut all = all.into_iter().map(|e| expr(e, cat, s));
         let mut next = || all.next().expect("as many as before");
@@ -554,7 +639,7 @@ fn aggregate(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, aggs: V
     };
     let ordered = sets.is_empty() && aggs.iter().any(|a| a.distinct || !a.order.is_empty());
     let cheapest = |input: Plan| {
-        let (input, there) = optimize_with(input, cat, s, &Want { columns: columns.clone(), ..Want::default() });
+        let (input, there) = optimize_with(input, cat, s, &Want { columns: columns.clone(), rows: rows.clone(), picks: w.picks.clone(), ..Want::default() });
         let (input, all) = over(input, all.clone());
         (input, all, there.disabled)
     };
@@ -586,7 +671,7 @@ fn aggregate(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, aggs: V
     }
     let any = if s.enable.groupkeys { by.len() } else { 0 };
     let sort = |any: usize| {
-        let o = in_order(input.clone(), all.clone(), &order, Want { any, limit, columns: columns.clone(), ..Want::default() }, cat, s);
+        let o = in_order(input.clone(), all.clone(), &order, Want { any, limit, columns: columns.clone(), rows: rows.clone(), picks: w.picks.clone(), ..Want::default() }, cat, s);
         let keys = |list: &[usize]| list.iter().filter(|k| **k < by.len()).map(|k| column(&by[*k])).collect::<Vec<usize>>();
     let own = keys(&o.keys);
     let there: Vec<SortKey> = o.keys.iter().filter(|k| **k < by.len()).map(|k| by[*k].clone()).collect();
@@ -876,6 +961,18 @@ fn filter_over(input: Plan, qual: BExpr, cat: &Catalog, s: &Settings, columns: &
     let p = match all(rest) {
         None => whole(input),
         Some(q) => match *input {
+            // (HAVING goes to the groups of each partition)
+            Plan::Append(mut a) if a.joined.as_ref().is_some_and(|j| j.groups) => {
+                let q = order_quals(q, false, s.secured);
+                for p in &mut a.parts {
+                    let plan = std::mem::replace(&mut p.plan, Plan::Result);
+                    p.plan = match plan {
+                        Plan::Sort { input, keys, presorted, keep } => Plan::Sort { input: Box::new(filter(*input, vec![q.clone()])), keys, presorted, keep },
+                        plan => filter(plan, vec![q.clone()]),
+                    };
+                }
+                Plan::Append(a)
+            }
             Plan::Append(a) => filter_append(*a, q, cat, s, columns),
             input => {
                 let qual = order_quals(q, !matches!(input, Plan::Agg { .. }), s.secured);
