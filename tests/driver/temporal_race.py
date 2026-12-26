@@ -51,17 +51,16 @@ for s in range(sessions):
             sql += ["begin;"] + [rnd.choice(some)() for _ in range(rnd.randint(1, 3))] + [rnd.choice(["commit;", "commit;", "rollback;"])]
         else:
             sql.append(rnd.choice(some)())
-    procs.append(subprocess.Popen(psql + ["-f", "-"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True))
-    procs[-1].given = "\n".join(sql) + "\n"
     with open(f"/tmp/race_{s}.sql", "w") as f:
-        f.write(procs[-1].given)
-for p in procs:
-    p.stdin.write(p.given)
-    p.stdin.close()
-    p.stdin = None
+        f.write("\n".join(sql) + "\n")
+# (files, not pipes: a session that waits for a full pipe keeps its locks)
+for s in range(sessions):
+    with open(f"/tmp/race_{s}.err", "w") as err:
+        procs.append(subprocess.Popen(psql + ["-f", f"/tmp/race_{s}.sql"], stdout=subprocess.DEVNULL, stderr=err))
 errors = {}
-for p in procs:
-    for line in p.communicate(timeout=300)[1].split("\n"):
+for s, p in enumerate(procs):
+    p.wait(timeout=300)
+    for line in open(f"/tmp/race_{s}.err").read().split("\n"):
         if "ERROR" in line:
             errors[line[-5:]] = errors.get(line[-5:], 0) + 1
 # (each row overlaps itself)

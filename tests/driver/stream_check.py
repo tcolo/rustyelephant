@@ -165,7 +165,11 @@ check("tags", m[b"C"] == [b"SELECT 0\0", b"SHOW\0", b"SELECT 5\0"] and len(m[b"T
 slow = Raw()
 slow.send((b"Q", b"select v from t, generate_series(1, 1000)\0"))
 time.sleep(1.5)
-rss = int(open(f"/proc/{proc.pid}/statm").read().split()[1]) * 4096 >> 20
+try:
+    rss = int(open(f"/proc/{proc.pid}/statm").read().split()[1]) * 4096 >> 20
+except FileNotFoundError:  # not Linux
+    import psutil
+    rss = psutil.Process(proc.pid).memory_info().rss >> 20
 t0 = time.time()
 k.execute("update t set v = v where id = 1")
 k.execute("select count(*) from t")

@@ -10,7 +10,7 @@ own and, where it compares, a PostgreSQL 19 of its own.
 
 It takes the server (cargo build --release -p rustyelephant-server), the
 programs of PostgreSQL 19 (--pg, or pg_config's on the PATH) and
-`pip install "psycopg[binary]" sqlalchemy`. What a check prints is in
+`pip install "psycopg[binary]" sqlalchemy psutil`. What a check prints is in
 OUT/<check>.log, and so are the logs of the servers.
 """
 import argparse, os, shutil, signal, socket, subprocess, sys, tempfile, time
@@ -84,8 +84,7 @@ class Runner:
         self.template = None
         # (not the bash of System32, which is that of WSL)
         self.bash = shutil.which("bash") or "bash"
-        # Windows has only one way to kill a process, and Python no SIGKILL for it
-        self.python = ["-c", "import runpy, signal, sys; signal.SIGKILL = signal.SIGTERM; sys.argv = sys.argv[1:]; sys.path.insert(0, __import__('os').path.dirname(sys.argv[0])); runpy.run_path(sys.argv[0], run_name='__main__')"] if WINDOWS else []
+        self.python = [os.path.join(HERE, "windows.py")] if WINDOWS else []
         self.env = {**os.environ, "TZ": "Europe/Madrid", "PATH": (a.pg or "") + os.pathsep + os.environ["PATH"], "PYTHONUNBUFFERED": "1", "PYTHONUTF8": "1"}
         for v in [v for v in self.env if v.startswith("PG") and v != "PGBIN"]:
             del self.env[v]
@@ -225,6 +224,10 @@ def main():
                 failed.append(name)
                 with open(os.path.join(r.out, f"{name}.log"), encoding="utf-8", errors="replace") as f:
                     print("".join("    " + l for l in f.readlines()[-40:]), flush=True)
+                for d in (name,) if name in ("compat", "dump") else ():
+                    for diff in sorted(f for f in os.listdir(os.path.join(r.out, d)) if f.endswith(".diff")):
+                        with open(os.path.join(r.out, d, diff), encoding="utf-8", errors="replace") as f:
+                            print("".join("    " + l for l in f.readlines()[:120]), end="", flush=True)
     finally:
         shutil.rmtree(r.tmp, ignore_errors=True)
     print(f"{len(names) - len(failed)} of {len(names)} checks passed" + (f"; failed: {' '.join(failed)}" if failed else ""))

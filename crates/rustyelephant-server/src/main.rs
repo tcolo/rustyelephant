@@ -1865,6 +1865,20 @@ async fn told_to_stop() {
             return;
         }
     }
+    // Ctrl+C and Ctrl+Break, the window that is closed, and Windows' own end
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
+        if let (Ok(mut c), Ok(mut brk), Ok(mut close), Ok(mut end)) = (ctrl_c(), ctrl_break(), ctrl_close(), ctrl_shutdown()) {
+            tokio::select! {
+                _ = c.recv() => {}
+                _ = brk.recv() => {}
+                _ = close.recv() => {}
+                _ = end.recv() => {}
+            }
+            return;
+        }
+    }
     if tokio::signal::ctrl_c().await.is_err() {
         std::future::pending::<()>().await;
     }
