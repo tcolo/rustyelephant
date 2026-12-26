@@ -802,6 +802,30 @@ pub(crate) fn planner_settings(settings: &std::collections::BTreeMap<String, Str
     }
 }
 
+/// NOTIFY, LISTEN and UNLISTEN: they do their work when the transaction
+/// commits
+fn notes(storage: &Storage, txn: &Txn, info: &SessionInfo, stmt: &Statement) -> Option<PgResult<ExecResult>> {
+    // CheckRestrictedOperation()
+    let restricted = |what: &str| if info.me.restricted { pg_err!(code::INSUFFICIENT_PRIVILEGE, "cannot execute {what} within security-restricted operation") } else { Ok(()) };
+    let r = match stmt {
+        Statement::Notify { channel, payload } => storage.notes(txn, |p| p.notify(channel, payload.as_deref().unwrap_or_default())),
+        Statement::Listen { channel } => restricted("LISTEN").and_then(|()| {
+            storage.notes(txn, |p| {
+                p.listen(channel);
+                Ok(())
+            })
+        }),
+        Statement::Unlisten { channel } => restricted("UNLISTEN").and_then(|()| {
+            storage.notes(txn, |p| {
+                p.unlisten(channel.as_deref());
+                Ok(())
+            })
+        }),
+        _ => return None,
+    };
+    Some(r.map(|()| ExecResult::command(command_name(stmt))))
+}
+
 /// CreateCommandName(), for the statements a function may have
 pub(crate) fn command_name(s: &Statement) -> &'static str {
     match s {
@@ -817,6 +841,9 @@ pub(crate) fn command_name(s: &Statement) -> &'static str {
         Statement::Do { .. } => "DO",
         Statement::Set { .. } | Statement::SetLocal { .. } => "SET",
         Statement::Explain { .. } => "EXPLAIN",
+        Statement::Notify { .. } => "NOTIFY",
+        Statement::Listen { .. } => "LISTEN",
+        Statement::Unlisten { .. } => "UNLISTEN",
         s => writes(s).unwrap_or("a utility command"),
     }
 }
@@ -1876,7 +1903,6 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
         Statement::RenameTrigger { .. } => "ALTER TRIGGER",
         Statement::CreateRule(_) => "CREATE RULE",
         Statement::DropRule { .. } => "DROP RULE",
-        Statement::Notify { .. } => "NOTIFY",
         Statement::RenameRule { .. } => "ALTER RULE",
         Statement::CreateStats(_) => "CREATE STATISTICS",
         Statement::AlterStats { .. } => "ALTER STATISTICS",
@@ -2086,6 +2112,7 @@ impl Drop for Session {
             self.db.slots.lock().unwrap_or_else(|e| e.into_inner()).remove(&n);
         }
         self.db.storage.unlock_session(self.info.pid);
+        self.db.storage.notifications.leave(self.info.pid);
     }
 }
 
@@ -2786,6 +2813,13 @@ impl Session {
         }
     }
 
+    /// ProcessNotifyInterrupt(): the next messages of NOTIFY for the client.
+    /// It gets them when it is in no transaction block, and has to ask
+    /// until there are none
+    pub fn notifications(&self) -> Vec<crate::notify::Notification> {
+        if self.txn.is_some() { vec![] } else { self.db.storage.notifications.read(self.info.pid) }
+    }
+
     /// The messages of deferred triggers, for the client
     pub fn take_notices(&mut self) -> Vec<(&'static str, String)> {
         std::mem::take(&mut self.late_notices)
@@ -2797,6 +2831,15 @@ impl Session {
         self.interrupt.enter();
         let _memory = crate::memory::begin_statement();
         self.finish_implicit()
+    }
+
+    /// The client got an error for something else than a statement that ran
+    /// (what it wants to bind is wrong ...): that fails the transaction, too
+    pub fn fail(&mut self) {
+        if self.txn.as_ref().is_some_and(|t| !t.failed) {
+            crate::stack::set_stack_base();
+            self.mark_failed();
+        }
     }
 
     fn mark_failed(&mut self) {
@@ -2926,6 +2969,10 @@ impl Session {
 
     /// Describe a statement: parameter types and result columns.
     pub fn describe(&mut self, stmt: &Statement, hints: &[Option<DataType>]) -> PgResult<(Vec<DataType>, Option<Vec<OutputColumn>>)> {
+        // (in a failed transaction, only what may end it is looked at)
+        if self.txn.as_ref().is_some_and(|t| t.failed && !t.implicit) && !matches!(stmt, Statement::Commit { .. } | Statement::Rollback { .. } | Statement::RollbackTo { .. }) {
+            return pg_err!(code::IN_FAILED_SQL_TRANSACTION, "current transaction is aborted, commands ignored until end of transaction block");
+        }
         // the client gave the oid alone
         let hints: Vec<Option<DataType>> = hints.iter().map(|h| if let Some(DataType::Enum(o)) = h { self.parameter_type(*o) } else { h.clone() }).collect();
         let hints = &hints[..];
@@ -3367,6 +3414,7 @@ impl Session {
                 let Some(mut t) = self.txn.take() else {
                     return Ok(ExecResult::command(word).with_warning("there is no transaction in progress"));
                 };
+                let implicit = t.implicit;
                 // what an open subtransaction set ends with it
                 let modes = Modes { read_only: t.savepoints.first().map_or(t.modes.read_only, |s| s.read_only), ..t.modes };
                 let committed = !(t.failed || !commit);
@@ -3392,8 +3440,14 @@ impl Session {
                     let done = storage.commit(t.txn);
                     self.end_settings(done.is_ok());
                     done?;
-                    ExecResult { notices: self.take_notices(), ..ExecResult::command("COMMIT") }
+                    let mut r = ExecResult { notices: self.take_notices(), ..ExecResult::command("COMMIT") };
+                    r.notices.extend(storage.notifications.take_warning(self.info.pid).map(|w| ("WARNING", w)));
+                    r
                 };
+                if implicit {
+                    // (there was only that of the query string or pipeline)
+                    r = r.with_warning("there is no transaction in progress");
+                }
                 if *chain {
                     // a new transaction starts at once, still in a block
                     // with the same modes (RestoreTransactionCharacteristics)
@@ -3476,6 +3530,7 @@ impl Session {
                     }
                     self.all_prepared().clear();
                     storage.unlock_session(self.info.pid);
+                    storage.notifications.unlisten_all(self.info.pid);
                 }
                 if matches!(tag.as_str(), "DISCARD ALL" | "DISCARD TEMP" | "DISCARD TEMPORARY") {
                     self.drop_temp()?;
@@ -3629,8 +3684,11 @@ impl Session {
             };
             self.ri.reset();
             match result {
-                Ok(v) => match storage.commit(state.txn) {
-                    Ok(()) => return Ok(v),
+                Ok(mut v) => match storage.commit(state.txn) {
+                    Ok(()) => {
+                        v.notices.extend(storage.notifications.take_warning(self.info.pid).map(|w| ("WARNING", w)));
+                        return Ok(v);
+                    }
                     // commit-time conflict (e.g. a concurrent CREATE INDEX): run it again
                     Err(e) if e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 1000 && !self.dest.as_ref().is_some_and(|d| d.borrow().sent()) => {
                         attempts += 1;
@@ -3816,6 +3874,9 @@ impl Session {
             return pg_err!(code::NO_ACTIVE_SQL_TRANSACTION, "LOCK TABLE can only be used in transaction blocks");
         }
         if let Some(r) = utility(&db, txn, &cat, &info, stmt, params, param_types, &mut self.ri) {
+            return r;
+        }
+        if let Some(r) = notes(storage, txn, &info, stmt) {
             return r;
         }
         // (what a query with data-modifying WITH queries gives has to wait)
@@ -4220,7 +4281,7 @@ fn cannot_reset(name: &str) -> PgError {
 fn takes_snapshot(s: &Statement) -> bool {
     !matches!(
         s,
-        Statement::Set { .. } | Statement::SetLocal { .. } | Statement::Reset { .. } | Statement::Show { .. } | Statement::SetTransaction { .. } | Statement::SetConstraints { .. } | Statement::Lock { .. } | Statement::Fetch { .. } | Statement::CloseCursor { .. } | Statement::Prepare { .. } | Statement::Deallocate { .. }
+        Statement::Set { .. } | Statement::SetLocal { .. } | Statement::Reset { .. } | Statement::Show { .. } | Statement::SetTransaction { .. } | Statement::SetConstraints { .. } | Statement::Lock { .. } | Statement::Listen { .. } | Statement::Notify { .. } | Statement::Unlisten { .. } | Statement::Fetch { .. } | Statement::CloseCursor { .. } | Statement::Prepare { .. } | Statement::Deallocate { .. }
     )
 }
 
@@ -5102,10 +5163,19 @@ pub(crate) fn explain_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &S
     let format = crate::explain::options(options)?.format;
     let mut out: Option<ExecResult> = None;
     for p in products {
-        if let Statement::Notify { .. } = p.stmt {
-            return pg_err!(code::FEATURE_NOT_SUPPORTED, "NOTIFY is not implemented yet");
-        }
-        let mut r = explain_one(storage, txn, cat, info, options, &p.stmt, params, param_types, ps)?;
+        let mut r = match p.stmt {
+            // ExplainOneUtility()
+            Statement::Notify { .. } => {
+                let s = match format {
+                    crate::explain::Format::Text => "NOTIFY",
+                    crate::explain::Format::Json => "[\n  \"Notify\"\n]",
+                    crate::explain::Format::Xml => "<explain xmlns=\"http://www.postgresql.org/2009/explain\">\n  <Notify />\n</explain>",
+                    crate::explain::Format::Yaml => "- \"Notify\"",
+                };
+                explain_result(vec![s.into()], format)
+            }
+            _ => explain_one(storage, txn, cat, info, options, &p.stmt, params, param_types, ps)?,
+        };
         match &mut out {
             None => out = Some(r),
             // (they are one list, or one element)
@@ -9496,6 +9566,9 @@ impl Part<'_> {
     /// each runs once: when something reads what it returns, or at the end
     /// (ExecPostprocessPlan). The triggers fire after everything.
     fn run_statement(&self, txn: &Txn, stmt: &Statement, ri: &mut crate::ri::RiState) -> PgResult<ExecResult> {
+        if let Some(r) = notes(self.storage, txn, self.info, stmt) {
+            return r;
+        }
         if !self.rewritten {
             let with = crate::rules::rewrite_with(self.cat, self.info, stmt, self.param_types)?;
             let stmt = with.as_ref().unwrap_or(stmt);
@@ -9587,9 +9660,6 @@ impl Part<'_> {
         let part = Part { checked: true, client: None, ..*self };
         let returns = main.and_then(|k| crate::rules::returning(&products[k].stmt)).is_some_and(|r| !r.is_empty());
         for (k, p) in products.into_iter().enumerate() {
-            if let Statement::Notify { .. } = p.stmt {
-                return pg_err!(code::FEATURE_NOT_SUPPORTED, "NOTIFY is not implemented yet");
-            }
             if k > 0 {
                 self.storage.next_statement(txn);
             }

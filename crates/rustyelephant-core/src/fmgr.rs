@@ -823,6 +823,8 @@ static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
     ("pg_indexes_size", C::RelationSize, Declared),
     ("set_config_by_name", C::SetConfig, Declared),
     ("pg_blocking_pids", C::BlockingPids, Declared),
+    ("pg_notify", C::Notify, Declared),
+    ("pg_notification_queue_usage", C::QueueUsage, Declared),
     ("pg_advisory_lock_int8", C::AdvisoryLock { shared: false, session: true, wait: true }, Declared),
     ("pg_advisory_lock_int4", C::AdvisoryLock { shared: false, session: true, wait: true }, Declared),
     ("pg_advisory_xact_lock_int8", C::AdvisoryLock { shared: false, session: false, wait: true }, Declared),

@@ -1083,7 +1083,7 @@ impl<'a> Exec<'a> {
     fn statement(&mut self, stmt: &Statement, params: &[Datum], types: &[Option<DataType>], info: &SessionInfo) -> PgResult<Output> {
         let what = crate::engine::command_name(stmt);
         let writes = crate::engine::writes(stmt).is_some();
-        if writes && !self.volatile {
+        if (writes || matches!(stmt, Statement::Notify { .. } | Statement::Listen { .. } | Statement::Unlisten { .. })) && !self.volatile {
             return pg_err!(code::FEATURE_NOT_SUPPORTED, "{what} is not allowed in a non-volatile function");
         }
         if writes && self.shared.read_only && !crate::engine::only_temporary(&self.cat, info, stmt) {
@@ -1168,6 +1168,10 @@ impl<'a> Exec<'a> {
             Statement::Copy(c) if c.filename.is_some() => pg_err!(code::FEATURE_NOT_SUPPORTED, "COPY with a file in a PL/pgSQL function is not implemented yet"),
             Statement::Copy(_) => pg_err!(code::FEATURE_NOT_SUPPORTED, "{COPY_ERROR}"),
             Statement::Utility { .. } => Ok(nothing),
+            Statement::Notify { .. } | Statement::Listen { .. } | Statement::Unlisten { .. } => {
+                TxnRows::new(self.storage, self.txn, &self.cat).execute(stmt, params, types, info)?;
+                Ok(nothing)
+            }
             s if crate::engine::defines(s) || matches!(s, Statement::Lock { .. }) => {
                 let mut ri = lock(&self.shared.ri).nested();
                 let r = crate::engine::utility(&self.db, self.txn, &self.cat, info, s, params, types, &mut ri).expect("a command that defines something")?;
