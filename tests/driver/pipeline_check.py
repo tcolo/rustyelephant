@@ -112,6 +112,9 @@ def run(port):
         # a deferred foreign key fails at the Sync's commit
         fk = setup + ["create table pw_child (id int references pw deferrable initially deferred)"]
         step(lambda: wire(port, fk, ["insert into pw values (1)", "insert into pw_child values (99)"]))
+        # so does one before the statement runs: parameters and names
+        step(lambda: tuple([x for x in g if x not in "12"] for g in wire(port, setup, ["insert into pw values (1)", "select nothing"])))
+        step(lambda: tuple([x for x in g if x not in "12"] for g in wire(port, setup, ["begin", "insert into pw values (1)", "select nothing", "commit"])))
         # BEGIN inside a pipeline makes the block explicit: no commit at Sync
         step(lambda: wire(port, setup, ["begin", "insert into pw values (1)"]))
         c.execute("drop table pc")

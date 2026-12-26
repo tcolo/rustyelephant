@@ -104,7 +104,8 @@ fn close() -> PgResult<()> {
 /// {"results": [{"columns": [{"name", "type"}] | null, "rows": [[text | null]],
 /// "rowCount", "tag", "notices": [{"severity", "message"}]}], "error": null |
 /// {"code", "message", "detail", "hint", "position", "context"}, "status":
-/// "idle" | "transaction" | "failed"}
+/// "idle" | "transaction" | "failed", "notices", "notifications": [{"pid",
+/// "channel", "payload"}]}: what NOTIFY has sent to the channels of LISTEN
 ///
 /// # Safety
 /// `ptr` is from re_alloc(len) and not used again
@@ -159,6 +160,24 @@ fn query(s: &mut Session, sql: &str, max: usize) -> String {
         TxnStatus::InBlock => "transaction",
         TxnStatus::Failed => "failed",
     };
+    out.push_str(",\"notifications\":[");
+    loop {
+        let more = s.notifications();
+        if more.is_empty() {
+            break;
+        }
+        for n in more {
+            if !out.ends_with('[') {
+                out.push(',');
+            }
+            let _ = write!(out, "{{\"pid\":{},\"channel\":", n.pid);
+            string(&mut out, &n.channel);
+            out.push_str(",\"payload\":");
+            string(&mut out, &n.payload);
+            out.push('}');
+        }
+    }
+    out.push(']');
     let _ = write!(out, ",\"error\":{},\"status\":\"{status}\"}}", failed.map_or("null".into(), |e| error(&e)));
     out
 }

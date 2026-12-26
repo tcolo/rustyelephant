@@ -56,7 +56,8 @@ use pgwire::api::query::{send_describe_response, send_ready_for_query};
 use pgwire::api::store::Entry;
 use pgwire::messages::data::{DataRow, FieldDescription, RowDescription};
 use pgwire::messages::extendedquery::{Close, CloseComplete, Describe, Execute, Parse, ParseComplete, TARGET_TYPE_BYTE_PORTAL, TARGET_TYPE_BYTE_STATEMENT};
-use pgwire::messages::response::{CommandComplete, EmptyQueryResponse};
+use pgwire::messages::Message;
+use pgwire::messages::response::{CommandComplete, EmptyQueryResponse, NotificationResponse};
 
 /// Per-connection state stored in pgwire's session extensions.
 struct ConnSession {
@@ -71,7 +72,17 @@ struct ConnSession {
     _backend: rustyelephant_core::interrupt::Backend,
     /// counts the sessions of the role
     _counted: Arc<()>,
+    /// may the client get messages of NOTIFY? BUSY, IDLE or NEARLY
+    state: std::sync::atomic::AtomicU8,
+    ending: Option<Ending>,
 }
+
+/// A message of the client is being answered
+const BUSY: u8 = 0;
+/// ReadyForQuery was sent, outside a transaction block
+const IDLE: u8 = 1;
+/// pgwire is about to send it
+const NEARLY: u8 = 2;
 
 impl Drop for ConnSession {
     fn drop(&mut self) {
@@ -87,6 +98,28 @@ impl ConnSession {
         if self.interrupt.is_terminated() {
             std::future::pending::<()>().await;
         }
+    }
+
+    /// The client has its ReadyForQuery: what came in the meantime, and from
+    /// now on, is sent at once
+    fn idle(&self) {
+        self.state.store(IDLE, std::sync::atomic::Ordering::SeqCst);
+        if let Some(e) = &self.ending {
+            e.3.notify_one();
+        }
+    }
+
+    /// The same for a ReadyForQuery that pgwire sends when this handler is
+    /// done
+    fn nearly_idle(self: Arc<Self>) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.state.store(NEARLY, SeqCst);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            if self.state.compare_exchange(NEARLY, IDLE, SeqCst, SeqCst).is_ok() {
+                self.idle();
+            }
+        });
     }
 
     /// Text output depends on the session (TimeZone, bytea_output): set
@@ -119,7 +152,8 @@ struct Backend {
 type CancelKey = (i32, bytes::Bytes);
 /// Set when the session is terminated, with the session itself; true: the
 /// client was refused, and knows it
-type Ending = Arc<(tokio::sync::Notify, Mutex<Option<std::sync::Weak<ConnSession>>>, std::sync::atomic::AtomicBool)>;
+/// The last: there are messages of NOTIFY for the session
+type Ending = Arc<(tokio::sync::Notify, Mutex<Option<std::sync::Weak<ConnSession>>>, std::sync::atomic::AtomicBool, tokio::sync::Notify)>;
 type Connections = Arc<Mutex<HashMap<std::net::SocketAddr, Ending>>>;
 type Interrupts = Arc<Mutex<HashMap<CancelKey, Interrupt>>>;
 
@@ -137,7 +171,9 @@ impl CancelHandler for Backend {
 impl Backend {
     /// The session of a client that has logged in
     fn session<C: ClientInfo>(&self, client: &C) -> Arc<ConnSession> {
-        client.session_extensions().get::<ConnSession>().expect("the client has logged in")
+        let s = client.session_extensions().get::<ConnSession>().expect("the client has logged in");
+        s.state.store(BUSY, std::sync::atomic::Ordering::SeqCst);
+        s
     }
 
     /// The client is who it says: start its session, if it may have one
@@ -164,8 +200,11 @@ impl Backend {
         if let Some(n) = ending.clone() {
             s.interrupt.on_termination(move || n.0.notify_one());
         }
+        if let Some(n) = ending.clone() {
+            self.db.storage.notifications.on_message(pid, move || n.3.notify_one());
+        }
         let _backend = rustyelephant_core::interrupt::Backend::register(&s.interrupt, activity);
-        let sess = ConnSession { _backend, _counted: counted, interrupt: s.interrupt.clone(), registry: self.interrupts.clone(), key, session: Mutex::new(s) };
+        let sess = ConnSession { _backend, _counted: counted, interrupt: s.interrupt.clone(), registry: self.interrupts.clone(), key, session: Mutex::new(s), state: Default::default(), ending: ending.clone() };
         client.session_extensions().insert(sess);
         let sess = self.session(client);
         if let Some(e) = ending {
@@ -176,6 +215,23 @@ impl Backend {
 
     fn ending<C: ClientInfo>(&self, client: &C) -> Option<Ending> {
         self.connections.lock().unwrap_or_else(|e| e.into_inner()).get(&client.socket_addr()).cloned()
+    }
+
+    /// ProcessNotifyInterrupt(), before a ReadyForQuery
+    async fn send_notifications<C>(&self, client: &mut C, sess: &ConnSession) -> PgWireResult<()>
+    where
+        C: Sink<PgWireBackendMessage> + Unpin + Send,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        loop {
+            let more = self.db.storage.notifications.read(sess.key.0);
+            if more.is_empty() {
+                return Ok(());
+            }
+            for n in more {
+                client.feed(PgWireBackendMessage::NotificationResponse(NotificationResponse::new(n.pid, n.channel, n.payload))).await?;
+            }
+        }
     }
 
     /// The session, about to run a statement that can be cancelled
@@ -1196,7 +1252,15 @@ impl SimpleQueryHandler for Backend {
             return Ok(());
         }
         client.set_state(PgWireConnectionState::ReadyForQuery);
-        send_ready_for_query(client, wire_status(status)).await
+        let idle = matches!(status, TxnStatus::Idle);
+        if idle {
+            self.send_notifications(client, &sess).await?;
+        }
+        send_ready_for_query(client, wire_status(status)).await?;
+        if idle {
+            sess.idle();
+        }
+        Ok(())
     }
 
     async fn do_query<C>(&self, _client: &mut C, _query: &str) -> PgWireResult<Vec<Response>>
@@ -1554,8 +1618,9 @@ impl ExtendedQueryHandler for Backend {
     {
         let sess = self.session(client);
         sess.alive().await;
+        let s2 = sess.clone();
         let (r, notices, status) = tokio::task::spawn_blocking(move || {
-            let mut s = sess.session.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = s2.session.lock().unwrap_or_else(|e| e.into_inner());
             let r = s.sync();
             s.end_query();
             (r, s.take_notices(), s.transaction_status())
@@ -1571,10 +1636,17 @@ impl ExtendedQueryHandler for Backend {
         }
         client.portal_store().rm_portal(pgwire::api::DEFAULT_NAME);
         client.set_transaction_status(wire_status(status));
+        let idle = matches!(status, TxnStatus::Idle);
+        if idle {
+            self.send_notifications(client, &sess).await?;
+        }
         client
             .send(PgWireBackendMessage::ReadyForQuery(pgwire::messages::response::ReadyForQuery::new(client.transaction_status())))
             .await?;
         client.flush().await?;
+        if idle {
+            sess.idle();
+        }
         Ok(())
     }
 
@@ -1632,18 +1704,36 @@ impl CopyHandler for Backend {
     {
         let sess = self.session_for_statement(client);
         let s2 = sess.clone();
-        let result = tokio::task::spawn_blocking(move || s2.session.lock().unwrap_or_else(|e| e.into_inner()).copy_in_done())
-            .await
-            .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
+        let (result, status) = tokio::task::spawn_blocking(move || {
+            let mut s = s2.session.lock().unwrap_or_else(|e| e.into_inner());
+            (s.copy_in_done(), s.transaction_status())
+        })
+        .await
+        .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
         sess.alive().await;
+        // (after the extended protocol's, there is a Sync)
+        let idle = matches!(status, TxnStatus::Idle) && matches!(client.state(), PgWireConnectionState::CopyInProgress(false));
         match result {
             Ok(r) => {
                 send_notices(client, &r.notices).await?;
                 let tag = Tag::new(&r.tag);
-                client.send(PgWireBackendMessage::CommandComplete(tag.into())).await?;
+                client.feed(PgWireBackendMessage::CommandComplete(tag.into())).await?;
+                if idle {
+                    self.send_notifications(client, &sess).await?;
+                }
+                client.flush().await?;
+                if idle {
+                    sess.nearly_idle();
+                }
                 Ok(())
             }
-            Err(e) => Err(reported(client, e).await?),
+            Err(e) => {
+                let e = reported(client, e).await?;
+                if idle {
+                    sess.nearly_idle();
+                }
+                Err(e)
+            }
         }
     }
 
@@ -1654,13 +1744,34 @@ impl CopyHandler for Backend {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let sess = self.session(client);
-        let e = sess.session.lock().unwrap_or_else(|e| e.into_inner()).copy_in_fail(&fail.message);
+        let (e, status) = {
+            let mut s = sess.session.lock().unwrap_or_else(|e| e.into_inner());
+            (s.copy_in_fail(&fail.message), s.transaction_status())
+        };
+        if matches!(status, TxnStatus::Idle) && matches!(client.state(), PgWireConnectionState::CopyInProgress(false)) {
+            sess.nearly_idle();
+        }
         PgWireError::UserError(Box::new(to_wire_error(e)))
     }
 }
 
 struct Factory {
     backend: Arc<Backend>,
+}
+
+/// Every error that a client gets comes by here. One before a statement
+/// runs (Parse, Bind, Describe) ends the transaction as any other does
+struct Failing;
+
+impl pgwire::api::ErrorHandler for Failing {
+    fn on_error<C>(&self, client: &C, _error: &mut PgWireError)
+    where
+        C: ClientInfo,
+    {
+        if let Some(s) = client.session_extensions().get::<ConnSession>() {
+            s.session.lock().unwrap_or_else(|e| e.into_inner()).fail();
+        }
+    }
 }
 
 impl PgWireServerHandlers for Factory {
@@ -1675,6 +1786,9 @@ impl PgWireServerHandlers for Factory {
     }
     fn copy_handler(&self) -> Arc<impl CopyHandler> {
         self.backend.clone()
+    }
+    fn error_handler(&self) -> Arc<impl pgwire::api::ErrorHandler> {
+        Arc::new(Failing)
     }
     fn cancel_handler(&self) -> Arc<impl CancelHandler> {
         self.backend.clone()
@@ -1806,6 +1920,33 @@ async fn terminated(e: &Ending) {
         if idle {
             return;
         }
+    }
+}
+
+/// The messages of NOTIFY for a client that waits (HandleNotifyInterrupt()
+/// while idle). They go past pgwire, which waits for the client: nothing of
+/// its own is on the way after a ReadyForQuery, and it does not go on before
+/// this is done, as both are in one task
+async fn deliver(e: &Ending, db: &Database, socket: &std::net::TcpStream, writer: &mut Option<TcpStream>) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let Some(sess) = e.1.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(std::sync::Weak::upgrade) else { return Ok(()) };
+    // (when it is idle, this is called again)
+    if sess.state.load(std::sync::atomic::Ordering::SeqCst) != IDLE {
+        return Ok(());
+    }
+    loop {
+        let more = db.storage.notifications.read(sess.key.0);
+        if more.is_empty() {
+            return Ok(());
+        }
+        let mut buf = bytes::BytesMut::new();
+        for n in more {
+            NotificationResponse::new(n.pid, n.channel, n.payload).encode(&mut buf).map_err(std::io::Error::other)?;
+        }
+        if writer.is_none() {
+            *writer = Some(TcpStream::from_std(socket.try_clone()?)?);
+        }
+        writer.as_mut().expect("just made").write_all(&buf).await?;
     }
 }
 
@@ -1992,21 +2133,39 @@ async fn serve() {
         }
         let f = factory.clone();
         let connections = connections.clone();
+        let db = db.clone();
         tokio::spawn(async move {
             let ending = Ending::default();
             connections.lock().unwrap_or_else(|e| e.into_inner()).insert(addr, ending.clone());
             // pg_terminate_backend() has to reach a client that is silent
             let both = socket.into_std().and_then(|s| Ok((s.try_clone()?, TcpStream::from_std(s)?)));
             let Ok((spare, socket)) = both else { return };
-            tokio::select! {
-                r = process_socket(socket, None, f) => {
-                    if let Err(e) = r {
-                        eprintln!("connection error: {e}");
-                    }
-                }
-                _ = terminated(&ending) => {
-                    if !ending.2.load(std::sync::atomic::Ordering::Relaxed) {
-                        farewell(&spare);
+            {
+                let mut serving = std::pin::pin!(process_socket(socket, None, f));
+                let mut over = std::pin::pin!(terminated(&ending));
+                let mut writer = None;
+                loop {
+                    tokio::select! {
+                        r = &mut serving => {
+                            if let Err(e) = r {
+                                eprintln!("connection error: {e}");
+                            }
+                            break;
+                        }
+                        _ = &mut over => {
+                            if !ending.2.load(std::sync::atomic::Ordering::Relaxed) {
+                                farewell(&spare);
+                            }
+                            break;
+                        }
+                        _ = ending.3.notified() => {
+                            tokio::select! {
+                                // (a client that is gone: pgwire finds out, too)
+                                _ = deliver(&ending, &db, &spare, &mut writer) => {}
+                                // (it may have a part of a message)
+                                _ = &mut over => break,
+                            }
+                        }
                     }
                 }
             }

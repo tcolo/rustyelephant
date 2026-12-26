@@ -106,6 +106,10 @@ pub fn give_away(bytes: isize) {
     THREAD.with(|t| t.used.set(t.used.get() - bytes));
 }
 
+pub fn server_limit() -> usize {
+    SERVER_LIMIT.load(Ordering::Relaxed) as usize
+}
+
 pub fn statement_limit() -> usize {
     STATEMENT_LIMIT.load(Ordering::Relaxed) as usize
 }

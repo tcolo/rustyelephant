@@ -165,6 +165,8 @@ struct Done {
     wrote: BTreeSet<TreeId>,
     /// row locks taken, oldest first
     row_locks: Vec<LockTag>,
+    /// LISTEN, NOTIFY and UNLISTEN
+    notes: crate::notify::Pending,
 }
 
 impl Txn {
@@ -201,6 +203,7 @@ pub struct Mark {
     dropped: usize,
     locks: usize,
     row_locks: usize,
+    notes: usize,
 }
 
 /// The statement that calls a function, while that runs one of its own
@@ -410,6 +413,8 @@ pub struct Storage {
     cv: Condvar,
     /// what size() found (locked after `inner`)
     sizes: Mutex<HashMap<TreeId, Known>>,
+    /// the messages between sessions (locked after `inner`)
+    pub notifications: crate::notify::Queue,
 }
 
 /// The size of a tree when it was measured
@@ -831,7 +836,7 @@ impl Storage {
             }
         }
         inner.first_oxid = inner.next_oxid.max(4);
-        Ok(Storage { inner: Mutex::new(inner), cv: Condvar::new(), sizes: Default::default() })
+        Ok(Storage { inner: Mutex::new(inner), cv: Condvar::new(), sizes: Default::default(), notifications: Default::default() })
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -1038,7 +1043,7 @@ impl Storage {
 
     pub fn mark(&self, txn: &Txn) -> Mark {
         let d = txn.done.borrow();
-        Mark { wrote: d.wrote.len(), undo: d.undo.len(), ops: d.ops.len(), created: d.created.len(), dropped: d.dropped.len(), locks: d.locks.len(), row_locks: d.row_locks.len() }
+        Mark { wrote: d.wrote.len(), undo: d.undo.len(), ops: d.ops.len(), created: d.created.len(), dropped: d.dropped.len(), locks: d.locks.len(), row_locks: d.row_locks.len(), notes: d.notes.len() }
     }
 
     /// Undo everything done after `m` (statement-level rollback).
@@ -1053,6 +1058,7 @@ impl Storage {
             }
         }
         txn.done.borrow_mut().ops.truncate(m.ops);
+        txn.done.borrow_mut().notes.truncate(m.notes);
         txn.done.borrow_mut().dropped.truncate(m.dropped);
         g.release_row_locks(txn, m.row_locks);
         g.release_locks(txn, m.locks);
@@ -1117,7 +1123,7 @@ impl Storage {
             return false;
         }
         let d = txn.done.borrow();
-        d.ops.is_empty() && d.undo.is_empty() && d.created.is_empty() && d.dropped.is_empty() && d.ddl.is_empty() && d.row_locks.is_empty() && !d.locks.iter().any(|l| matches!(l.0, LockTarget::Advisory(..)))
+        d.ops.is_empty() && d.undo.is_empty() && d.created.is_empty() && d.dropped.is_empty() && d.ddl.is_empty() && d.row_locks.is_empty() && d.notes.is_empty() && !d.locks.iter().any(|l| matches!(l.0, LockTarget::Advisory(..)))
     }
 
     /// Which committed state of `tree` the transaction sees, if it has not
@@ -1138,9 +1144,24 @@ impl Storage {
         self.lock().commit_conflicts(txn, m.ops)
     }
 
+    /// What the transaction has asked for of LISTEN and NOTIFY
+    pub fn notes(&self, txn: &Txn, f: impl FnOnce(&mut crate::notify::Pending) -> PgResult<()>) -> PgResult<()> {
+        f(&mut txn.done.borrow_mut().notes)
+    }
+
     pub fn commit(&self, txn: Txn) -> PgResult<()> {
         txn.ended.set(true);
         let mut g = self.lock();
+        let notes = std::mem::take(&mut txn.done.borrow_mut().notes);
+        // (the others get the messages in the order of the commits)
+        let notes = match (!notes.is_empty()).then(|| self.notifications.commit(txn.pid, notes)).transpose() {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = g.finish_abort(&txn);
+                self.cv.notify_all();
+                return Err(e);
+            }
+        };
         if txn.done.borrow().ops.is_empty() {
             // read-only: nothing to log
             g.release(&txn);
@@ -1148,6 +1169,9 @@ impl Storage {
             g.active.remove(&txn.oxid);
             g.owners.remove(&txn.oxid);
             g.trim();
+            if let Some(n) = notes {
+                n.done(txn.pid);
+            }
             self.cv.notify_all();
             return Ok(());
         }
@@ -1177,6 +1201,9 @@ impl Storage {
         let list = std::mem::take(&mut txn.done.borrow_mut().ddl);
         for t in list {
             g.ddl_change.insert(t, csn);
+        }
+        if let Some(n) = notes {
+            n.done(txn.pid);
         }
         g.xacts.insert(txn.oxid, XState::Committed(csn));
         g.active.remove(&txn.oxid);

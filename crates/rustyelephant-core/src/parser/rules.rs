@@ -51,17 +51,20 @@ impl Parser<'_> {
         Ok(Statement::CreateRule(Box::new(CreateRuleStmt { or_replace, name, event, table, table_loc, qual, instead, actions, sql })))
     }
 
+    /// NotifyStmt
+    pub(super) fn notify_stmt(&mut self) -> PgResult<Statement> {
+        self.next();
+        let channel = self.ident()?;
+        let payload = if self.eat(&Token::Comma) { Some(self.sconst()?) } else { None };
+        Ok(Statement::Notify { channel, payload })
+    }
+
     /// RuleActionStmt
     fn rule_action(&mut self) -> PgResult<Statement> {
         let begins = match self.peek() {
             Token::Word(w) => match w.as_str() {
                 "select" | "values" | "table" | "with" | "insert" | "update" | "delete" => true,
-                "notify" => {
-                    self.next();
-                    let channel = self.ident()?;
-                    let payload = if self.eat(&Token::Comma) { Some(self.sconst()?) } else { None };
-                    return Ok(Statement::Notify { channel, payload });
-                }
+                "notify" => return self.notify_stmt(),
                 _ => false,
             },
             Token::LParen => true,
