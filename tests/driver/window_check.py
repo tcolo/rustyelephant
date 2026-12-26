@@ -24,3 +24,4 @@ def run(port):
     return out
 a,b=run(int(sys.argv[1])),run(int(sys.argv[2]))
 for x,y in zip(a,b): print("same" if x==y else f"DIFF {x} | {y}")
+sys.exit(a != b)

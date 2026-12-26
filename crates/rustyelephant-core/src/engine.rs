@@ -7008,9 +7008,7 @@ fn wait_result(status: std::process::ExitStatus) -> String {
 /// COPY ... TO PROGRAM: the data goes to the command's standard input
 fn program_write(cmd: &str, data: &[u8]) -> PgResult<()> {
     use std::io::Write;
-    let mut child = std::process::Command::new("/bin/sh")
-        .arg("-c")
-        .arg(cmd)
+    let mut child = crate::platform::shell(cmd)
         .stdin(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| PgError::new("58030", format!("could not execute command \"{cmd}\": {}", io_message(&e))))?;
@@ -7026,9 +7024,7 @@ fn program_write(cmd: &str, data: &[u8]) -> PgResult<()> {
 
 /// COPY ... FROM PROGRAM: the command's standard output
 fn program_read(cmd: &str) -> PgResult<Vec<u8>> {
-    let out = std::process::Command::new("/bin/sh")
-        .arg("-c")
-        .arg(cmd)
+    let out = crate::platform::shell(cmd)
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| PgError::new("58030", format!("could not execute command \"{cmd}\": {}", io_message(&e))))?;

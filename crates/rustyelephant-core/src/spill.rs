@@ -106,7 +106,6 @@ impl TempFile {
     }
 
     fn flush(&mut self) -> PgResult<()> {
-        use std::io::Write;
         if self.buf.is_empty() {
             return Ok(());
         }
@@ -117,7 +116,7 @@ impl TempFile {
         {
             return Err(PgError::new("53400", format!("temporary file size exceeds \"temp_file_limit\" ({}kB)", limit / 1024)));
         }
-        self.file.write_all(&self.buf).map_err(|e| failed("write to", e))?;
+        crate::platform::FileExt::write_all_at(&self.file, &self.buf, self.written).map_err(|e| failed("write to", e))?;
         self.used.fetch_add(n, Atomic::Relaxed);
         self.written += n;
         self.buf.clear();
@@ -127,20 +126,7 @@ impl TempFile {
     }
 
     fn read_at(&self, buf: &mut [u8], at: u64) -> PgResult<()> {
-        #[cfg(not(windows))]
-        return crate::platform::FileExt::read_exact_at(&self.file, buf, at).map_err(|e| failed("read from", e));
-        #[cfg(windows)]
-        {
-            let (mut done, mut at) = (0, at);
-            while done < buf.len() {
-                match std::os::windows::fs::FileExt::seek_read(&self.file, &mut buf[done..], at) {
-                    Ok(0) => return Err(failed("read from", std::io::ErrorKind::UnexpectedEof.into())),
-                    Ok(n) => (done, at) = (done + n, at + n as u64),
-                    Err(e) => return Err(failed("read from", e)),
-                }
-            }
-            Ok(())
-        }
+        crate::platform::FileExt::read_exact_at(&self.file, buf, at).map_err(|e| failed("read from", e))
     }
 }
 

@@ -1704,7 +1704,7 @@ static ALLOC: rustyelephant_core::memory::CountingAlloc = rustyelephant_core::me
 /// third more than what is counted, and the kernel wants some too
 fn default_max_memory() -> usize {
     let read = |f: &str| std::fs::read_to_string(f).unwrap_or_default();
-    let machine = read("/proc/meminfo").lines().find_map(|l| l.strip_prefix("MemTotal:")?.trim().strip_suffix(" kB")?.trim().parse::<usize>().ok()).map(|kb| kb << 10);
+    let machine = rustyelephant_core::platform::machine_memory();
     // cgroup v2, v1; "max" or a huge number without a limit
     let container = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"].iter().find_map(|f| read(f).trim().parse::<usize>().ok());
     machine.into_iter().chain(container).min().unwrap_or(4 << 30) / 10 * 6

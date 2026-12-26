@@ -576,17 +576,17 @@ fn zone_cache() -> &'static Mutex<HashMap<String, Option<Arc<ZoneData>>>> {
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", windows))]
 fn zone_file(name: &str) -> Option<&'static [u8]> {
     crate::platform::tz::file(name)
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(unix)]
 fn zone_file(name: &str) -> Option<Vec<u8>> {
     std::fs::read(format!("{}/{name}", zone_dir())).ok()
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(unix)]
 fn zone_dir() -> String {
     std::env::var("TZDIR").unwrap_or_else(|_| "/usr/share/zoneinfo".into())
 }
@@ -614,12 +614,12 @@ fn canonical_zone(name: &str) -> Option<String> {
     load_zone(&path).map(|_| path)
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", windows))]
 fn zone_spelling(name: &str) -> Option<String> {
     crate::platform::tz::names().find(|n| n.eq_ignore_ascii_case(name)).map(str::to_string)
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(unix)]
 fn zone_spelling(name: &str) -> Option<String> {
     let dir = zone_dir();
     let mut path = String::new();
@@ -641,12 +641,12 @@ pub fn all_zones() -> Vec<Tz> {
     names.into_iter().filter_map(|n| load_zone(&n).map(|z| Tz::Zone(n, z))).collect()
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", windows))]
 fn zone_names() -> Vec<String> {
     crate::platform::tz::names().map(str::to_string).collect()
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(unix)]
 fn zone_names() -> Vec<String> {
     fn walk(dir: &std::path::Path, prefix: &str, out: &mut Vec<String>) {
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
