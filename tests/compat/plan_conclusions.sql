@@ -110,3 +110,7 @@ create function f1() returns setof int language plpgsql as 'begin return next 1;
 explain (verbose,costs off) select * from f1();
 create schema q; create function q.f2(int) returns int language plpgsql as 'begin return 1; end';
 explain (verbose,costs off) select * from q.f2(2) t;
+drop table pt, pu, bt, e, g, g2;
+drop function f1();
+drop function q.f2(int);
+drop schema q;
