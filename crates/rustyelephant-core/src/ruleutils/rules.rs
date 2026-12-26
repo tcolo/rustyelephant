@@ -31,26 +31,54 @@ pub fn ruledef(r: &CreateRuleStmt, table: &str, vars: Vec<(String, String)>, qua
     if let Some(q) = qual {
         c.buf.push_str(if flags & PRETTYFLAG_INDENT != 0 { "\n   WHERE " } else { " WHERE " });
         c.indent = PRETTYINDENT_STD;
+        // (the names in the first action's range table are taken)
+        let taken = first_names(r);
+        let own = c.used[0].len();
+        c.used[0].extend(taken);
         c.rule_expr(q, false);
+        c.used[0].truncate(own);
         c.indent = 0;
     }
     c.buf.push_str(if r.instead { " DO INSTEAD " } else { " DO " });
+    let action = |c: &mut Ctx, a: &DQuery| match &a.notify {
+        Some(n) => c.context_keyword(n, 0, 0, 1),
+        None => c.query_def(a, true, None),
+    };
     match actions {
         [] => c.buf.push_str("NOTHING;"),
         [a] => {
-            c.query_def(a, true, None);
+            action(&mut c, a);
             c.buf.push(';');
         }
         l => {
             c.buf.push('(');
             for a in l {
-                c.query_def(a, true, None);
+                action(&mut c, a);
                 c.buf.push_str(if flags != 0 { ";\n" } else { "; " });
             }
             c.buf.push_str(");");
         }
     }
     c.buf
+}
+
+/// The names in the range table of the first action (getInsertSelectQuery())
+fn first_names(r: &CreateRuleStmt) -> Vec<String> {
+    use crate::ast::{FromItem, InsertSource, InsertStmt, Statement as S};
+    let mut out: std::collections::HashSet<String> = Default::default();
+    let mut of = |own: Option<(&String, &Option<String>)>, from: &[FromItem]| {
+        out.extend(own.map(|(t, a)| a.clone().unwrap_or_else(|| names::bare(t).to_string())));
+        from.iter().for_each(|f| crate::resolve::called(f, &mut out));
+    };
+    match r.actions.first() {
+        Some(S::Select(q)) => of(None, &q.from),
+        Some(S::Insert(InsertStmt { source: InsertSource::Select(q), .. })) => of(None, &q.from),
+        Some(S::Insert(i)) => of(Some((&i.table, &i.alias)), &[]),
+        Some(S::Update(u)) => of(Some((&u.table, &u.alias)), &u.from),
+        Some(S::Delete(d)) => of(Some((&d.table, &d.alias)), &d.using),
+        _ => {}
+    }
+    out.into_iter().collect()
 }
 
 impl Ctx {

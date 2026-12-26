@@ -69,7 +69,7 @@ struct PushedLock {
 impl RangeEntry {
     /// What EXPLAIN needs to know of a scan
     fn rel(&self, name: &str) -> std::sync::Arc<Rel> {
-        Rel { alias: self.alias.clone(), name: name.into(), system: false, cte: false, cols: self.cols.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(), barrier: false, pulled: 0, virt: None, keep: None }.into()
+        Rel { alias: self.alias.clone(), name: name.into(), system: false, cte: false, cols: self.cols.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(), barrier: false, pulled: 0, virt: None, keep: None, rule: false }.into()
     }
 }
 
@@ -312,6 +312,8 @@ pub struct Binder<'a> {
     pub stars: Option<Vec<(usize, usize, String)>>,
     /// what the names in the query refer to (see colrefs.rs)
     pub trace: Option<crate::colrefs::Trace>,
+    /// the rows that a rule's action is for are being analyzed
+    in_rule: bool,
     /// EXPLAIN: a record of the expressions
     pub explain: Option<crate::explain::Registry>,
     /// and what aggregates, window functions and constant expressions in
@@ -391,7 +393,7 @@ type InlineArgs = (Vec<Typed>, usize, Option<std::sync::Arc<crate::functions::Fn
 
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, session: &'a SessionInfo, param_hints: &[Option<DataType>]) -> Self {
-        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), called_by_operator: Default::default(), inlining: Vec::new(), inlined: None, no_vars: false, needs: Vec::new(), recording: !catalog.sec.allows_all(session.me.role), as_role: None, below: 0, called: Default::default(), keyed: Default::default(), set_at: None, srfs: (0, None), filters: Vec::new(), no_inline: false, no_below: false, call_at: None, case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, levels: None, levels_of: Default::default(), next_worktable: 0, hidden_ctes: Vec::new(), modifying_with: false, keep_virtual: false, secure: true, policies: Vec::new(), view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None, trace: None, locking: Vec::new(), pushed_lock: None, marks_up: Vec::new(), lock_node: false }
+        Binder { catalog, session, params: param_hints.to_vec(), scopes: vec![Scope::new()], inline_args: Vec::new(), called_by_operator: Default::default(), inlining: Vec::new(), inlined: None, no_vars: false, needs: Vec::new(), recording: !catalog.sec.allows_all(session.me.role), as_role: None, below: 0, called: Default::default(), keyed: Default::default(), set_at: None, srfs: (0, None), filters: Vec::new(), no_inline: false, no_below: false, in_rule: false, call_at: None, case_test: Vec::new(), ctes: Vec::new(), agg_saved: Vec::new(), force_agg: None, levels: None, levels_of: Default::default(), next_worktable: 0, hidden_ctes: Vec::new(), modifying_with: false, keep_virtual: false, secure: true, policies: Vec::new(), view_depth: 0, explain: None, became: Vec::new(), explain_depth: 0, stars: None, trace: None, locking: Vec::new(), pushed_lock: None, marks_up: Vec::new(), lock_node: false }
     }
 
     /// For the expressions and queries of the catalog
@@ -767,7 +769,8 @@ impl<'a> Binder<'a> {
         self.push_old_new(rel);
         let s = self.scope();
         s.entries.iter_mut().flat_map(|e| &mut e.cols).for_each(|c| c.hidden = !plain);
-        s.entries.retain(|e| if e.alias == "old" { old } else { new });
+        let (seen, unseen) = std::mem::take(&mut s.entries).into_iter().partition(|e| if e.alias == "old" { old } else { new });
+        (s.entries, s.unseen) = (seen, unseen);
     }
 
     /// ON CONFLICT: the row proposed for insertion, as a second relation
@@ -786,6 +789,7 @@ impl<'a> Binder<'a> {
         let mut e = s.entries[0].clone();
         e.alias = "excluded".into();
         e.perm = None;
+        e.row_type = e.table_oid.map_or(0, crate::pgtype::row_type);
         e.table_oid = None;
         s.unseen.push(e);
     }
@@ -2071,6 +2075,22 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_from_item(&mut self, item: &FromItem) -> PgResult<(Plan, Vec<RangeEntry>, usize)> {
+        let mut r = self.any_from_item(item)?;
+        if self.in_rule {
+            let mut p = &mut r.0;
+            while let Plan::Filter { input, .. } | Plan::Project { input, .. } = p {
+                p = input;
+            }
+            match p {
+                Plan::SeqScan { rel, .. } | Plan::Values { rel, .. } | Plan::FunctionScan { rel, .. } | Plan::CteScan { rel, .. } => std::sync::Arc::make_mut(rel).rule = true,
+                Plan::Append(a) => std::sync::Arc::make_mut(&mut a.rel).rule = true,
+                _ => {}
+            }
+        }
+        Ok(r)
+    }
+
+    fn any_from_item(&mut self, item: &FromItem) -> PgResult<(Plan, Vec<RangeEntry>, usize)> {
         crate::stack::check_stack_depth()?;
         match item {
             FromItem::Table { name, alias, col_aliases, loc, .. } if self.ctes.iter().any(|c| &c.name == name) => {
@@ -2207,7 +2227,9 @@ impl<'a> Binder<'a> {
                         // (what CREATE VIEW notes is about its own text)
                         let stars = system.as_ref().and_then(|_| self.stars.take());
                         let trace = self.trace.take();
+                        let above = std::mem::replace(&mut self.in_rule, false);
                         let r = self.bind_select(&v.query);
+                        self.in_rule = above;
                         self.trace = trace;
                         if stars.is_some() {
                             self.stars = stars;
@@ -2441,7 +2463,9 @@ impl<'a> Binder<'a> {
             }
             FromItem::Subquery { query, alias, col_aliases, lateral } => {
                 self.pushed_lock = self.lock_of(alias);
+                let above = std::mem::replace(&mut self.in_rule, alias == crate::rules::ROWS);
                 let q = if *lateral { self.lateral_item(|b| b.bind_select(query)) } else { self.without_siblings(|b| b.bind_select(query)) };
+                self.in_rule = above;
                 self.pushed_lock = None;
                 let marks = std::mem::take(&mut self.marks_up);
                 let q = q?;
@@ -4396,7 +4420,7 @@ fn append_part(root: &Table, c: &Table, alias: &str, tag: Tag) -> AppendPart {
             vec![c.columns.len()]
         });
     }
-    let rel = std::sync::Arc::new(Rel { alias: alias.to_string(), name: c.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None });
+    let rel = std::sync::Arc::new(Rel { alias: alias.to_string(), name: c.name.clone(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, rule: false });
     AppendPart { plan: Plan::SeqScan { table, rel }, oid: c.oid, map: root.map_to(c), key }
 }
 

@@ -244,7 +244,7 @@ impl Flat<'_> {
                     return None;
                 }
                 let cols = query.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect();
-                let rel = crate::plan::Rel { alias: "unnamed_subquery".into(), name: String::new(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None };
+                let rel = crate::plan::Rel { alias: "unnamed_subquery".into(), name: String::new(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, rule: false };
                 let (r, row) = self.leaf(&Plan::SubqueryScan { query: Box::new(query.clone()), rel: Arc::new(rel) }, n);
                 (r, row, vec![])
             }

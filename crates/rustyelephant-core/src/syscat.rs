@@ -2404,6 +2404,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             // rules: with their relation, and what they use
             for r in crate::rules::all(cat) {
                 dep(2618, r.oid, 1259, r.rel, 0, "a");
+                dep(2618, r.oid, 1259, r.rel, 0, "n");
                 for (oid, used) in crate::colrefs::rule_relations(cat, sess, r) {
                     used.into_iter().for_each(|c| dep(2618, r.oid, 1259, oid, c as i64, "n"));
                 }

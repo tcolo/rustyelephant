@@ -75,7 +75,7 @@ enum Edit {
 }
 
 /// The names of the FROM items
-fn called(f: &FromItem, out: &mut std::collections::HashSet<String>) {
+pub(crate) fn called(f: &FromItem, out: &mut std::collections::HashSet<String>) {
     match f {
         FromItem::Table { name, alias, .. } => {
             out.insert(alias.clone().unwrap_or_else(|| names::bare(name).to_string()));

@@ -204,13 +204,12 @@ fn is_simple_node(node: &Node, parent: &Node, flags: u32) -> bool {
         | Node::SqlValueFunction { .. }
         | Node::NullIfExpr { .. }
         | Node::FuncExpr { .. }
-        | Node::SubLink { .. }
         | Node::Aggref { .. }
         | Node::GroupingFunc { .. }
         | Node::WindowFunc { .. }
         | Node::CaseExpr { .. } => true,
         Node::RelabelType { arg, .. } | Node::CoerceViaIO { arg, .. } | Node::CoerceToDomain { arg, .. } | Node::ArrayCoerceExpr { arg, .. } => is_simple_node(arg, node, flags),
-        Node::OpExpr { .. } | Node::NullTest { .. } | Node::BooleanTest { .. } | Node::DistinctExpr { .. } => {
+        Node::OpExpr { .. } | Node::SubLink { .. } | Node::NullTest { .. } | Node::BooleanTest { .. } | Node::DistinctExpr { .. } => {
             if let Node::OpExpr { .. } = node {
                 if flags & PRETTYFLAG_PAREN != 0 && matches!(parent, Node::OpExpr { .. }) {
                     let Some(op) = simple_binary_op_name(node) else { return false };

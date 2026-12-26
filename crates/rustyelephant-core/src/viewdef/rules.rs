@@ -108,6 +108,7 @@ fn deparsed(cat: &Catalog, sess: &SessionInfo, r: &crate::rules::Rule, table: &s
     let mut a = Analyzer::new(cat, sess);
     let vars = old_new(&mut a, table)?;
     let qual = r.def.qual.as_ref().map(|q| a.transform(q)).transpose()?;
+    a.rule_top = 2;
     let actions = r.def.actions.iter().map(|s| a.action(s)).collect::<PgResult<Vec<_>>>()?;
     Ok(crate::ruleutils::ruledef(&r.def, table, vars, qual.as_ref(), &actions, std::mem::take(&mut a.subs), pretty))
 }
@@ -128,6 +129,11 @@ impl Analyzer<'_> {
     pub(super) fn action(&mut self, s: &Statement) -> PgResult<DQuery> {
         if let Statement::Select(q) = s {
             return self.query(q, None);
+        }
+        // get_utility_query_def()
+        if let Statement::Notify { channel, payload } = s {
+            let more = payload.as_ref().map_or(String::new(), |p| format!(", {}", crate::syscat::quote_literal(p)));
+            return Ok(DQuery { notify: Some(format!("NOTIFY {}{more}", crate::pgcat::quote_identifier(channel))), ..Default::default() });
         }
         let outer = self.ctes.len();
         self.levels.push(Level::default());
@@ -323,7 +329,10 @@ impl Analyzer<'_> {
             }
             InsertSource::Select(s) => {
                 self.keep_unknown = true;
-                let q = self.query(s, None)?;
+                let top = if self.rule_top > 0 { std::mem::replace(&mut self.rule_top, 3) } else { 0 };
+                let q = self.query(s, None);
+                self.rule_top = top;
+                let q = q?;
                 (names(q.targets.len()), DSource::Query(Box::new(q)))
             }
         })
