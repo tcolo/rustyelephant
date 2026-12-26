@@ -31,7 +31,7 @@ DRIVER = {
     "notify_check": [R, O], "function_check": [R, O], "procedure_check": [R, O], "plpgsql_check": [R, O], "merge_check": [R, O], "modifying_with_check": [R, O],
     "matview_check": [R, O, BIN], "temp_check": [R, O, BIN], "types_check": [R, O, BIN],
     # sessions against each other
-    "table_lock_check": [R, O], "row_lock_check": [R, O], "partition_check": [R, O], "read_committed_check": [R, O],
+    "table_lock_check": [R, O], "row_lock_check": [R, O], "partition_check": [R, O], "read_committed_check": [R, O], "serializable_check": [R, O],
     "index_check": [R, O], "upsert_check": [R, O], "fk_race_check": [R, O],
     # random statements
     "join_check": [R, O], "plan_check": [R, O, "1"], "group_check": [R, O], "aggregate_level_check": [R, O], "frame_check": [R, O],
