@@ -2546,6 +2546,11 @@ impl<'a> Parser<'a> {
             self.next();
             return Ok(AlterAction::SetRelOptions { options: self.rel_options()?, reset });
         }
+        if self.is_kw("set") && self.is_kw_at(1, "tablespace") {
+            self.next();
+            self.next();
+            return Ok(AlterAction::SetTablespace(self.ident()?));
+        }
         if self.is_kw("set") && (self.is_kw_at(1, "logged") || self.is_kw_at(1, "unlogged")) {
             self.next();
             return Ok(AlterAction::SetLogged(self.next() == Token::Word("logged".into())));
@@ -2627,6 +2632,25 @@ impl<'a> Parser<'a> {
                     let v = self.word_or_default()?;
                     return Ok(if what == "storage" { AlterAction::SetStorage { column, storage: v } } else { AlterAction::SetCompression { column, method: v } });
                 }
+            }
+            if self.is_kw("set") && self.is_kw_at(1, "statistics") {
+                self.next();
+                self.next();
+                if self.eat_kw("default") {
+                    return Ok(AlterAction::SetStatistics { column, target: None });
+                }
+                let minus = self.eat_op("-");
+                let Token::Integer(n) = self.next() else {
+                    self.i -= 1;
+                    return Err(self.syntax_error());
+                };
+                let n: i64 = n.parse().map_err(|_| self.syntax_error())?;
+                return Ok(AlterAction::SetStatistics { column, target: Some(if minus { -n } else { n }) });
+            }
+            if (self.is_kw("set") || self.is_kw("reset")) && self.peek_at(1) == &Token::LParen {
+                let reset = self.is_kw("reset");
+                self.next();
+                return Ok(AlterAction::SetColumnOptions { column, options: self.rel_options()?, reset });
             }
             // alter_identity_column_option_list
             if self.is_kw("restart") || (self.is_kw("set") && !self.is_kw_at(1, "default") && !self.is_kw_at(1, "not") && !self.is_kw_at(1, "data")) {
@@ -2751,7 +2775,15 @@ impl<'a> Parser<'a> {
             let o = self.generic_options()?;
             self.column_options.push((name.clone(), o));
         }
-        let mut col = ColumnDef { storage, compression, name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial, pk_name: None, unique_name: None, key_defer: Default::default(), key_tail: Default::default(), seq_name: None, generated: None, identity: None, owned_seq: None, owned_seq_comment: None, not_null_name: None, constraints: vec![], typeless, loc, inherited: self.inherited()?, not_null_inherited: Default::default(), not_null_no_inherit: false, not_null_not_valid: false };
+        // rustyelephant extension, in stored definitions: SET STATISTICS and
+        // SET (...)
+        let mut tuning = crate::catalog::Tuning::default();
+        if self.eat_kw("tuned") {
+            let f = crate::pgtype::unpack(&self.sconst()?).unwrap_or_default();
+            tuning.target = f.first().and_then(|t| t.parse().ok());
+            tuning.options = f.get(1..).unwrap_or(&[]).chunks(2).map(|c| crate::reloptions::RelOption { namespace: None, name: c[0].clone(), value: c.get(1).cloned() }).collect();
+        }
+        let mut col = ColumnDef { tuning, storage, compression, name, type_name, not_null: serial, primary_key: false, unique: false, default: None, serial, pk_name: None, unique_name: None, key_defer: Default::default(), key_tail: Default::default(), seq_name: None, generated: None, identity: None, owned_seq: None, owned_seq_comment: None, not_null_name: None, constraints: vec![], typeless, loc, inherited: self.inherited()?, not_null_inherited: Default::default(), not_null_no_inherit: false, not_null_not_valid: false };
         // rustyelephant extension, used in stored definitions: the name of a
         // serial column's sequence after a rename
         if serial && self.is_kw("sequence") && self.is_kw_at(1, "name") {

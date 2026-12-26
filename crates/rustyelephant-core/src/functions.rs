@@ -334,6 +334,10 @@ fn from_statement(cat: Option<&Catalog>, info: &SessionInfo, c: &CreateFunctionS
         match o {
             FnOption::Language(l) => language = Some(l.clone()),
             FnOption::As(s, second) => {
+                if second.is_some() && c.options.iter().any(|o| matches!(&o.0, FnOption::Language(l) if l.eq_ignore_ascii_case("c"))) {
+                    // (this server does not load libraries in C)
+                    return pg_err!("58P01", "could not access file \"{s}\": No such file or directory");
+                }
                 if second.is_some() {
                     return Err(invalid(format!("only one AS item needed for language \"{}\"", language.as_deref().unwrap_or("sql"))));
                 }

@@ -273,13 +273,17 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Option<Vec<Row>>
                     // (collations, which everybody can use, are left out)
                     let domains = cat.types.list().into_iter().filter(|y| y.own() && y.domain().is_some()).map(|y| (y.key.clone(), "DOMAIN", Kind::Type, CLASS_TYPE, y.oid)).collect::<Vec<_>>();
                     let sequences = cat.sequences.values().map(|s| (s.name.clone(), "SEQUENCE", Kind::Sequence, CLASS_REL, s.oid));
-                    for (key, word, kind, class, oid) in domains.into_iter().chain(sequences) {
+                    let bare = |n: &str| names::key("", n);
+                    let wrappers = cat.foreign.wrappers.iter().map(|w| (bare(&w.name), "FOREIGN DATA WRAPPER", Kind::ForeignDataWrapper, CLASS_WRAPPER, w.oid));
+                    let servers = cat.foreign.servers.iter().map(|w| (bare(&w.name), "FOREIGN SERVER", Kind::ForeignServer, CLASS_SERVER, w.oid));
+                    for (key, word, kind, class, oid) in domains.into_iter().chain(sequences).chain(wrappers).chain(servers) {
+                        let foreign = matches!(kind, Kind::ForeignDataWrapper | Kind::ForeignServer);
                         for (g, w, grantable) in grants(&sec.acl(kind, class, oid), USAGE, sec.owner(class, oid)) {
                             push(vec![
                                 ("grantor", name(g.grantor)),
                                 ("grantee", name(g.grantee)),
                                 ("object_catalog", t(&sess.database)),
-                                ("object_schema", t(names::schema_of(&key))),
+                                ("object_schema", t(if foreign { "" } else { names::schema_of(&key) })),
                                 ("object_name", t(names::bare(&key))),
                                 ("object_type", t(word)),
                                 ("privilege_type", t(w)),

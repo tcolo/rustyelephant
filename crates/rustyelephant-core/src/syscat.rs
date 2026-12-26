@@ -1439,7 +1439,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("relname", t(names::bare(&s.name))),
                     ("relnamespace", o(ns_oid(cat, &s.name))),
                     ("relowner", o(ROLE_OID)),
-                    ("relpersistence", persistence(&s.name)),
+                    ("relpersistence", if s.owner.as_ref().and_then(|o| cat.table_by_oid(o.table_oid)).is_some_and(|t| t.unlogged) { t("u") } else { persistence(&s.name) }),
                     ("relkind", t("S")),
                     ("relnatts", i2(3)),
                     ("relispopulated", b(true)),
@@ -1503,12 +1503,15 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             let large = std::cell::Cell::new(crate::catalog::LargeValues::default());
             // and OPTIONS of a foreign table's
             let options = std::cell::Cell::new(Datum::Null);
+            // and SET STATISTICS, SET (...)
+            let tuned = std::cell::RefCell::new(crate::catalog::Tuning::default());
             let mut attr = |relid: u32, num: usize, name: &str, ty: &DataType, notnull: bool, hasdef: bool, identity: Option<char>, inh: crate::ast::Inherited| {
                 let (len, byval, align) = type_len(ty);
                 let ty_oid = match ty {
                     DataType::Array(e) => e.array_oid(),
                     other => other.oid(),
                 };
+                let tuning = tuned.take();
                 push(vec![
                     ("attrelid", o(relid)),
                     ("attname", t(name)),
@@ -1528,7 +1531,8 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     ("attgenerated", t(identity.filter(|k| matches!(k, 's' | 'v')).map(String::from).unwrap_or_default())),
                     ("attislocal", b(inh.local)),
                     ("attinhcount", i2(inh.count as i64)),
-                    ("attstattarget", i2(-1)),
+                    ("attstattarget", tuning.target.map_or(Datum::Null, |n| i2(n as i64))),
+                    ("attoptions", reloptions(&tuning.options)),
                     ("attcollation", o(collation_of(ty))),
                     ("attfdwoptions", options.replace(Datum::Null)),
                 ]);
@@ -1537,6 +1541,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 for (i, c) in tb.columns.iter().enumerate() {
                     let hasdef = has_default(c);
                     large.set(c.large);
+                    tuned.replace(c.tuning.clone());
                     if let Some(f) = &tb.foreign {
                         options.set(crate::foreign::shown(f.column(&c.name)));
                     }
@@ -4715,9 +4720,9 @@ mod tests {
             name: "customers".into(),
             oid: 16390,
             columns: vec![
-                Column { name: "id".into(), ty: DataType::Int4, not_null: true, default: None, generated: None, serial: true, identity: None, seq: Some(crate::catalog::OwnedSeq { name: "customers_id_seq".into(), oid: None, params: crate::catalog::SeqParams::ascending(DataType::Int4), comment: None }), not_null_name: None, inh: Default::default(), large: Default::default() },
-                Column { name: "email".into(), ty: DataType::Varchar(Some(100)), not_null: true, default: None, generated: None, serial: false, identity: None, seq: None, not_null_name: None, inh: Default::default(), large: Default::default() },
-                Column { name: "score".into(), ty: DataType::Numeric(Some((8, 2))), not_null: false, default: Some(ast::Expr::Literal(ast::Literal::Integer("0".into()), ast::Loc::NONE)), generated: None, serial: false, identity: None, seq: None, not_null_name: None, inh: Default::default(), large: Default::default() },
+                Column { name: "id".into(), ty: DataType::Int4, not_null: true, default: None, generated: None, serial: true, identity: None, seq: Some(crate::catalog::OwnedSeq { name: "customers_id_seq".into(), oid: None, params: crate::catalog::SeqParams::ascending(DataType::Int4), comment: None }), not_null_name: None, inh: Default::default(), large: Default::default(), tuning: Default::default() },
+                Column { name: "email".into(), ty: DataType::Varchar(Some(100)), not_null: true, default: None, generated: None, serial: false, identity: None, seq: None, not_null_name: None, inh: Default::default(), large: Default::default(), tuning: Default::default() },
+                Column { name: "score".into(), ty: DataType::Numeric(Some((8, 2))), not_null: false, default: Some(ast::Expr::Literal(ast::Literal::Integer("0".into()), ast::Loc::NONE)), generated: None, serial: false, identity: None, seq: None, not_null_name: None, inh: Default::default(), large: Default::default(), tuning: Default::default() },
             ],
             unique: vec![
                 UniqueConstraint { name: "customers_pkey".into(), columns: vec![0], primary: true, parent: 0, ..Default::default() },

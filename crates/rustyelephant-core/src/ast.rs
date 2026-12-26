@@ -1288,6 +1288,8 @@ pub struct ColumnDef {
     pub not_null_not_valid: bool,
     /// STORAGE and COMPRESSION
     pub storage: Option<String>,
+    /// stored definitions
+    pub tuning: crate::catalog::Tuning,
     pub compression: Option<String>,
 }
 
@@ -1751,6 +1753,11 @@ pub enum AlterAction {
     SetExpression { column: String, expr: Expr },
     /// ALTER COLUMN SET STORAGE and SET COMPRESSION
     SetStorage { column: String, storage: String },
+    /// SET STATISTICS n (None: DEFAULT)
+    SetStatistics { column: String, target: Option<i64> },
+    /// SET and RESET (option, ...) of a column
+    SetColumnOptions { column: String, options: Vec<crate::reloptions::RelOption>, reset: bool },
+    SetTablespace(String),
     SetCompression { column: String, method: String },
     /// ALTER COLUMN DROP EXPRESSION [IF EXISTS]
     DropExpression { column: String, if_exists: bool },

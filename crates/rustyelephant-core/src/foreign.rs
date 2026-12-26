@@ -858,6 +858,7 @@ fn check_actions(a: &AlterTableStmt) -> PgResult<()> {
         let what = match x {
             A::AlterConstraint { .. } => "ALTER CONSTRAINT",
             A::SetRelOptions { reset, .. } => if *reset { "RESET" } else { "SET" },
+            A::SetTablespace(_) => "SET TABLESPACE",
             A::SetLogged(on) => if *on { "SET LOGGED" } else { "SET UNLOGGED" },
             A::ReplicaIdentity { .. } => "REPLICA IDENTITY",
             A::SetCompression { .. } => "ALTER COLUMN ... SET COMPRESSION",

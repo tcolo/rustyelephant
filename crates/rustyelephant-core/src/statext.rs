@@ -798,7 +798,7 @@ pub fn build(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, t:
     }
     for s in of(cat, t.oid) {
         let rule = s.as_index(t).and_then(|i| Some((cat.index_rules.get(cat, t, &i).ok()?, i)));
-        let Some((rule, index)) = rule.filter(|_| only.is_empty() || s.columns.iter().all(|c| only.contains(c))) else {
+        let Some((rule, index)) = rule.filter(|_| s.columns.iter().all(|c| (only.is_empty() || only.contains(c)) && !t.columns.iter().any(|x| x.name == *c && x.tuning.target == Some(0)))) else {
             // report_ext_stats_not_computed()
             let m = format!("statistics object \"{}.{}\" could not be computed for relation \"{}.{}\"", names::schema_of(&s.key), names::bare(&s.key), names::schema_of(&t.name), names::bare(&t.name));
             info.calls.notices.lock().unwrap_or_else(|e| e.into_inner()).push(("WARNING", m));

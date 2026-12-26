@@ -4579,7 +4579,7 @@ fn column_from_def(cd: &crate::ast::ColumnDef, ty: DataType, table: &str, valida
         storage: cd.storage.as_ref().map(|s| crate::catalog::storage_of(&ty, s)).transpose()?,
         compression: cd.compression.as_ref().map(|c| crate::catalog::compression_of(&ty, c)).transpose()?.flatten(),
     };
-    Ok(Column { large, name: cd.name.clone(), ty, not_null: cd.not_null, default, generated: cd.generated, serial: cd.serial, identity, seq, not_null_name: cd.not_null_name.clone(), inh: crate::catalog::ColInherit { column: cd.inherited, not_null: cd.not_null_inherited, no_inherit: cd.not_null_no_inherit, not_valid: cd.not_null_not_valid, identity: false } })
+    Ok(Column { large, tuning: cd.tuning.clone(), name: cd.name.clone(), ty, not_null: cd.not_null, default, generated: cd.generated, serial: cd.serial, identity, seq, not_null_name: cd.not_null_name.clone(), inh: crate::catalog::ColInherit { column: cd.inherited, not_null: cd.not_null_inherited, no_inherit: cd.not_null_no_inherit, not_valid: cd.not_null_not_valid, identity: false } })
 }
 
 /// A default as stored: nextval() names its sequence without a schema,
@@ -7405,6 +7405,11 @@ pub(crate) fn table_sql(t: &Table) -> String {
         if c.large.compression.is_some() {
             s.push_str(" COMPRESSION pglz");
         }
+        if c.tuning != Default::default() {
+            let mut f = vec![c.tuning.target.map_or(String::new(), |t| t.to_string())];
+            f.extend(c.tuning.options.iter().flat_map(|o| [o.name.clone(), o.value.clone().unwrap_or_default()]));
+            s.push_str(&format!(" TUNED {}", crate::sequence::quote_literal(&crate::pgtype::pack(&f))));
+        }
         s.push_str(&inherited_sql(&c.inh.column));
         if let Some(sq) = &c.seq {
             s.push_str(&format!(" OWNED SEQUENCE {}", quote_ident(&sq.name)));
@@ -7856,6 +7861,10 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
     let mut check_nulls = false;
     let mut notices = Vec::new();
     let col_of = |t: &Table, name: &str| t.column_index(name).ok_or_else(|| no_column(name, &t.name));
+    let col_or_system = |t: &Table, name: &str| match t.column_index(name) {
+        None if matches!(name, "ctid" | "xmin" | "xmax" | "cmin" | "cmax" | "tableoid") => pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot alter system column \"{name}\""),
+        i => i.ok_or_else(|| no_column(name, &t.name)),
+    };
     let schema_names = schema_constraint_names(cat, names::schema_of(&t.name));
     let taken = |n: &str| schema_names.contains(n);
     // CHECK constraints to verify against every row, foreign keys to check
@@ -8330,7 +8339,15 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 let to = type_name.resolve()?;
                 crate::typecmds::check_member(&to, crate::pgtype::row_type(old.oid))?;
                 let from = t.columns[i].ty.clone();
+                if t.foreign.is_some() {
+                    // (without rows there is nothing to cast)
+                    if using.is_some() {
+                        return pg_err!(code::WRONG_OBJECT_TYPE, "\"{}\" is not a table", names::bare(&t.name));
+                    }
+                    crate::typecmds::used_by_column(cat, crate::pgtype::row_type(old.oid), &format!("cannot alter foreign table \"{}\" because ", names::bare(&old.name)), "uses its row type")?;
+                }
                 let e = match (&src[i], using) {
+                    (ColSrc::Old(_), None) if t.foreign.is_some() => BExpr::Const(Datum::Null),
                     (ColSrc::Old(j), Some(u)) => {
                         if crate::analyze::contains_sublink(u) {
                             return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot use subquery in transform expression");
@@ -8413,6 +8430,37 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 let ty = &t.columns[i].ty;
                 t.columns[i].large.storage = Some(crate::catalog::storage_of(ty, storage)?).filter(|c| crate::syscat::type_storage(ty) != c.to_string());
             }
+            AlterAction::SetStatistics { column, target } => {
+                // ATExecSetStatistics()
+                let mut target = target.filter(|n| *n != -1);
+                if let Some(n) = target {
+                    if n < 0 {
+                        return pg_err!(code::INVALID_PARAMETER_VALUE, "statistics target {n} is too low");
+                    }
+                    if n > 10000 {
+                        notices.push(("WARNING", "lowering statistics target to 10000".into()));
+                        target = Some(10000);
+                    }
+                }
+                let i = col_or_system(&t, column)?;
+                if t.columns[i].generated == Some(crate::generated::VIRTUAL) {
+                    return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot alter statistics on virtual generated column \"{column}\"");
+                }
+                t.columns[i].tuning.target = target.map(|n| n as i16);
+            }
+            AlterAction::SetColumnOptions { column, options, reset } => {
+                // ATExecSetOptions()
+                let i = col_or_system(&t, column)?;
+                let given: Vec<crate::reloptions::RelOption> = options.iter().filter(|o| o.namespace.is_some() || o.name != "pg_attver").cloned().collect();
+                let new = crate::reloptions::changed(&t.columns[i].tuning.options, &given, *reset)?;
+                crate::reloptions::check_column_options(&new)?;
+                t.columns[i].tuning.options = new;
+            }
+            AlterAction::SetTablespace(n) => match n.as_str() {
+                "pg_default" => {}
+                "pg_global" => return pg_err!(code::INVALID_PARAMETER_VALUE, "only shared relations can be placed in pg_global tablespace"),
+                _ => return pg_err!(code::UNDEFINED_OBJECT, "tablespace \"{n}\" does not exist"),
+            },
             AlterAction::SetCompression { column, method } => {
                 let i = col_of(&t, column)?;
                 t.columns[i].large.compression = crate::catalog::compression_of(&t.columns[i].ty, method)?;

@@ -103,6 +103,7 @@ fn inherited_column(p: &Table, c: &Column) -> Column {
         not_null_name: nn.then(|| not_null_name(p, c)),
         inh: crate::catalog::ColInherit { column: Inherited { count: 1, local: false }, not_null: if nn { Inherited { count: 1, local: false } } else { Inherited::default() }, no_inherit: false, not_valid: false, identity: false },
         large: c.large,
+        tuning: Default::default(),
     }
 }
 
@@ -557,6 +558,10 @@ fn set_valid(storage: &Storage, txn: &Txn, t: &mut Table, index: u32, valid: boo
 pub fn create_index_on(db: &Database, txn: &Txn, info: &SessionInfo, oid: u32, name: &str, columns: Vec<usize>, more: Option<std::sync::Arc<crate::catalog::IndexMore>>, unique: bool, parent: u32, only: bool) -> PgResult<u32> {
     let cat = db.catalog(txn, info)?;
     let t = cat.table_by_oid(oid).expect("the table is there");
+    if unique && !only && t.partitioned() && cat.inheritors(t).iter().any(|c| c.foreign.is_some()) {
+        let n = names::bare(&t.name);
+        return Err(wrong_type(format!("cannot create unique index on partitioned table \"{n}\"")).with_detail(format!("Table \"{n}\" contains partitions that are foreign tables.")));
+    }
     if unique {
         check_unique_covers_key(&cat, info, t, &columns, "UNIQUE")?;
     }
@@ -1175,7 +1180,7 @@ pub fn apply(db: &Database, txn: &Txn, info: &SessionInfo, oid: u32, act: &Alter
             run_one(db, txn, &cat, info, oid, act, notices)?;
             recurse(act, plain, notices)
         }
-        AlterAction::SetDefault { column, .. } | AlterAction::SetExpression { column, .. } | AlterAction::SetStorage { column, .. } => {
+        AlterAction::SetDefault { column, .. } | AlterAction::SetExpression { column, .. } | AlterAction::SetStorage { column, .. } | AlterAction::SetStatistics { column, .. } | AlterAction::SetColumnOptions { column, .. } => {
             run_one(db, txn, &cat, info, oid, act, notices)?;
             if !only {
                 let _ = column;

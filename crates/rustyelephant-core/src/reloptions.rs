@@ -83,6 +83,11 @@ pub fn check_index_options(method: u32, options: &[RelOption]) -> PgResult<()> {
     check(of_index(method), options)
 }
 
+/// attribute_reloptions()
+pub fn check_column_options(options: &[RelOption]) -> PgResult<()> {
+    check(&[("n_distinct", Kind::Real(-1.0, f64::MAX)), ("n_distinct_inherited", Kind::Real(-1.0, f64::MAX))], options)
+}
+
 fn check(known: &[(&str, Kind)], options: &[RelOption]) -> PgResult<()> {
     if let Some(ns) = options.iter().find_map(|o| o.namespace.as_deref()) {
         return Err(invalid(format!("unrecognized parameter namespace \"{ns}\"")));

@@ -29,6 +29,22 @@ pub struct Column {
     pub not_null_name: Option<String>,
     pub inh: ColInherit,
     pub large: LargeValues,
+    pub tuning: Tuning,
+}
+
+/// attstattarget and attoptions of a column
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Tuning {
+    pub target: Option<i16>,
+    pub options: Vec<crate::reloptions::RelOption>,
+}
+
+impl Tuning {
+    /// n_distinct, n_distinct_inherited
+    pub fn distinct(&self, inherited: bool) -> Option<f64> {
+        let name = if inherited { "n_distinct_inherited" } else { "n_distinct" };
+        self.options.iter().find(|o| o.name == name)?.value.as_ref()?.parse().ok().filter(|v| *v != 0.0)
+    }
 }
 
 impl Column {
