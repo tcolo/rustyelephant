@@ -1011,7 +1011,11 @@ impl Explainer<'_> {
                 };
                 let mut args = Vec::new();
                 for (k, t) in keys.into_iter().enumerate() {
-                    let l = self.expr(t, cols, env);
+                    // (there are operators for integers of different sizes)
+                    let l = match t {
+                        BExpr::Cast { expr, from, to, explicit: false, .. } if from.is_integer() && to.is_integer() => self.expr(expr, cols, env),
+                        t => self.expr(t, cols, env),
+                    };
                     let lt = DataType::from_oid(expr_type(&l)).unwrap_or(DataType::Text);
                     args.push(equal(l, column(!correlated, k, lt)));
                 }

@@ -250,33 +250,21 @@ impl Flat<'_> {
             }
         };
         // NOT IN is the opposite only where nothing can be NULL
-        if not && !(tests.iter().all(|e| self.not_null(t, e)) && row.iter().all(|e| self.not_null(&r, e))) {
+        if not && !(tests.iter().all(|e| self.not_null(t, e)) && (0..n).all(|i| output_not_null(&query.plan, i, self.cat))) {
             return None;
         }
         on.extend(tests.into_iter().zip(row).map(|(l, r)| BExpr::Cmp { op: CmpOp::Eq, left: Box::new(l.clone()), right: Box::new(r) }));
         Some((r, on))
     }
 
-    /// expr_is_nonnullable(): of a tree without outer joins
+    /// expr_is_nonnullable()
     fn not_null(&self, t: &Tree, e: &BExpr) -> bool {
-        fn inner(t: &Tree) -> bool {
-            match &t.shape {
-                Shape::Leaf(_) => true,
-                Shape::Join { join, left, right, .. } => match join {
-                    JoinType::Inner => inner(left) && inner(right),
-                    JoinType::Semi | JoinType::Anti => inner(left),
-                    _ => false,
-                },
-            }
-        }
-        match key_core(e) {
-            BExpr::Const(d) => !d.is_null(),
-            BExpr::Column(c) if inner(t) => {
-                let l = &self.leaves[leaf_of(&self.leaves, *c)];
-                matches!(&l.plan, Plan::SeqScan { table, .. } if self.cat.scanned(table).is_some_and(|t| t.columns.get(c - l.offset).is_some_and(|c| c.never_null())))
-            }
-            _ => false,
-        }
+        let nulled = nullable_rels(t);
+        crate::simplify::nonnull(key_core(e), &|c| {
+            let i = leaf_of(&self.leaves, c);
+            let l = &self.leaves[i];
+            nulled & bit(i) == 0 && crate::simplify::not_null_columns(&l.plan, self.cat).get(c - l.offset).copied().unwrap_or(false)
+        })
     }
 
     fn leaf(&mut self, p: &Plan, width: usize) -> (Tree, Vec<BExpr>) {
@@ -341,7 +329,7 @@ impl Flat<'_> {
                 };
                 (Tree { shape, above: vec![] }, lo)
             }
-            Plan::Filter { input, qual } if !has_volatile(qual) || matches!(**input, Plan::SeqScan { .. }) => {
+            Plan::Filter { input, qual } => {
                 let (mut t, out) = self.add(input, width);
                 let mut rest = Vec::new();
                 for q in conjuncts(qual) {
@@ -378,6 +366,43 @@ impl Flat<'_> {
             }
             p => self.leaf(p, width),
         }
+    }
+}
+
+/// The relations whose columns an outer join in it may make NULL
+fn nullable_rels(t: &Tree) -> Rels {
+    let Shape::Join { join, left, right, .. } = &t.shape else { return 0 };
+    nullable_rels(left)
+        | nullable_rels(right)
+        | match join {
+            JoinType::Inner | JoinType::Semi => 0,
+            JoinType::Full => left.rels() | right.rels(),
+            _ => right.rels(),
+        }
+}
+
+/// query_outputs_are_not_nullable(): is this column of a query never NULL,
+/// by what its tables and conditions say?
+fn output_not_null(p: &Plan, c: usize, cat: &Catalog) -> bool {
+    let strict = |q: &BExpr| conjuncts(q).into_iter().any(|q| match q.bare() {
+        BExpr::IsNull { expr, negated: true } => *key_core(expr) == BExpr::Column(c),
+        q => crate::predtest::strict_for(q, &BExpr::Column(c), true),
+    });
+    match p {
+        Plan::Unique { input, .. } | Plan::DistinctOn { input, .. } | Plan::Trim { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::LockRows { input, .. } => output_not_null(input, c, cat),
+        Plan::Project { input, exprs } => exprs.get(c).is_some_and(|e| crate::simplify::nonnull(key_core(e), &|c| output_not_null(input, c, cat))),
+        Plan::Agg { input, group_keys, sets, .. } => sets.is_empty() && group_keys.get(c).is_some_and(|e| crate::simplify::nonnull(key_core(e), &|c| output_not_null(input, c, cat))),
+        // (HAVING is not looked at)
+        Plan::Filter { input, qual } => output_not_null(input, c, cat) || (!matches!(**input, Plan::Agg { .. }) && strict(qual)),
+        Plan::NestLoop { join, left, right, qual, left_width, .. } => {
+            let there = match (join, c < *left_width) {
+                (JoinType::Inner, true) | (JoinType::Left | JoinType::Semi | JoinType::Anti, true) => output_not_null(left, c, cat),
+                (JoinType::Inner | JoinType::Right, false) => output_not_null(right, c - left_width, cat),
+                _ => false,
+            };
+            there || (*join == JoinType::Inner && qual.as_ref().is_some_and(strict))
+        }
+        p => crate::simplify::not_null_columns(p, cat).get(c).copied().unwrap_or(false),
     }
 }
 
@@ -761,7 +786,7 @@ impl<'a> Planner<'a> {
         }).collect();
         let mut tree = tree;
         self.fold(&mut tree, &not_null, true);
-        let nulled = self.nulled(&tree);
+        let nulled = nullable_rels(&tree);
         for e in &mut out {
             *e = crate::simplify::fold(e, &|c| not_null[c] && bit(leaf_of(&self.leaves, c)) & nulled == 0);
         }
@@ -902,18 +927,6 @@ impl<'a> Planner<'a> {
         Some((plan, sorted))
     }
 
-    /// The relations whose columns an outer join in it may make NULL
-    fn nulled(&self, t: &Tree) -> Rels {
-        let Shape::Join { join, left, right, .. } = &t.shape else { return 0 };
-        self.nulled(left)
-            | self.nulled(right)
-            | match join {
-                JoinType::Inner | JoinType::Semi => 0,
-                JoinType::Full => left.rels() | right.rels(),
-                _ => right.rels(),
-            }
-    }
-
     /// eval_const_expressions() of the conditions; later, when the outer
     /// joins are known, only restriction_is_always_true() and ..._false()
     fn fold(&self, t: &mut Tree, not_null: &[bool], first: bool) {
@@ -933,10 +946,10 @@ impl<'a> Planner<'a> {
                 *quals = vec![BExpr::Const(Datum::Bool(false))];
             }
         };
-        let nulled = self.nulled(t);
+        let nulled = nullable_rels(t);
         all(&mut t.above, nulled);
         if let Shape::Join { left, right, on, .. } = &mut t.shape {
-            let nulled = self.nulled(left) | self.nulled(right);
+            let nulled = nullable_rels(left) | nullable_rels(right);
             all(on, nulled);
             self.fold(left, not_null, first);
             self.fold(right, not_null, first);
@@ -1349,9 +1362,6 @@ impl<'a> Planner<'a> {
                 None if scope == all && !has_volatile(&q) => return gates.push(q),
                 None => required = scope,
             }
-        }
-        if has_volatile(&q) {
-            required = scope;
         }
         let mut pushed = true;
         let mut delayed = false;

@@ -828,7 +828,7 @@ pub(crate) fn order_of(p: &Plan) -> Vec<SortKey> {
 fn optimize_filter(input: Plan, qual: BExpr, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, Sorted) {
     // conditions on the left side of a lateral join go there
     if let Plan::Lateral { join, left, right, qual: on, base, left_width, right_width } = input {
-        let (down, stay): (Vec<BExpr>, Vec<BExpr>) = conjuncts(&qual).into_iter().cloned().partition(|c| !has_volatile(c) && c.columns_used().is_some_and(|v| !v.is_empty() && v.iter().all(|&i| i < left_width)));
+        let (down, stay): (Vec<BExpr>, Vec<BExpr>) = conjuncts(&qual).into_iter().cloned().partition(|c| c.columns_used().is_some_and(|v| !v.is_empty() && v.iter().all(|&i| i < left_width)));
         let input = Plan::Lateral { join, left: Box::new(filter(*left, down)), right, qual: on, base, left_width, right_width };
         return match and_all(stay) {
             Some(q) => filter_over(optimize(input, cat, s), q, cat, s, &None),
@@ -888,12 +888,13 @@ type Columns = Option<std::collections::BTreeSet<usize>>;
 
 fn filter_append(a: Append, qual: BExpr, cat: &Catalog, s: &Settings, columns: &Columns) -> Plan {
     let width = a.rel.cols.len();
+    // (volatile ones too: distribute_qual_to_rels())
     let own = |c: &BExpr| match c.columns_used() {
         Some(v) => v.iter().all(|&i| i <= width),
         // a subquery that reads the row
         None => false,
     };
-    let (down, stay): (Vec<BExpr>, Vec<BExpr>) = conjuncts(&qual).into_iter().cloned().partition(|c| !has_volatile(c) && own(c));
+    let (down, stay): (Vec<BExpr>, Vec<BExpr>) = conjuncts(&qual).into_iter().cloned().partition(own);
     let columns: Columns = columns.as_ref().map(|c| c.iter().copied().chain(stay.iter().flat_map(crate::rewrite::row_columns)).collect());
     let mut a = a;
     // (before the parts get them, so that their subqueries are the same)
@@ -902,7 +903,7 @@ fn filter_append(a: Append, qual: BExpr, cat: &Catalog, s: &Settings, columns: &
         for step in &mut a.steps {
             let there = |i: usize| step.map.as_ref().map_or(i, |m| m[i]);
             // (not those about tableoid)
-            step.quals.extend(down.iter().filter(|c| c.columns_used().is_some_and(|v| v.iter().all(|&i| i < width))).map(|c| c.map_columns(&there)));
+            step.quals.extend(down.iter().filter(|c| !has_volatile(c) && c.columns_used().is_some_and(|v| v.iter().all(|&i| i < width))).map(|c| c.map_columns(&there)));
         }
         let known = |e: &BExpr| match constant(e) {
             BExpr::Const(d) => Some(d),

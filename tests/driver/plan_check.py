@@ -64,6 +64,9 @@ def condition(t, depth=0):
         return f"({c()} {op()} {number()}) is {r.choice(['', 'not '])}{r.choice(['true', 'false', 'unknown'])}"
     if k == 14:
         return r.choice(["true", "false", "null::bool", f"{t}.a = {t}.a", f"{t}.c = {t}.c"])
+    if k == 16 and r.random() < 0.5:
+        # (a volatile function)
+        return f"plan_even({c()})"
     if k == 15 and depth < 2:
         return f"not ({condition(t, depth + 1)})"
     if depth < 2:
@@ -77,7 +80,7 @@ def where(ts, most=3):
 
 
 def query():
-    k = r.randrange(10)
+    k = r.randrange(12)
     if k < 4:
         return "select " + r.choice(["*", "a, b", "b, c", "count(*), sum(d), min(b), max(c)", "count(a), count(c), count(b)"]) + " from t1" + where(["t1"], 4)
     if k < 7:
@@ -91,6 +94,19 @@ def query():
     if k == 7:
         inner = f"select 1 from t2 y where {r.choice(['y.a = x.b', 'y.b = x.b and y.c = x.c', 'y.d = x.d'])} and {condition('y')}"
         return f"select x.a, x.b, x.d from t1 x where {r.choice(['', 'not '])}exists ({inner}) and {condition('x')}"
+    if k > 9:
+        c = r.choice("abcd")
+        inner = r.choice([
+            f"select {c} from t2 y{where(['y'], 2)}",
+            f"select y.{c} from t1 y{where(['y'], 1)}",
+            f"select y.{c} from t2 y left join t3 z on y.a = z.b and {condition('z')}{where(['y'], 1)}",
+            f"select z.{c} from t2 y left join t3 z on y.a = z.b{where(['z'], 1)}",
+            f"select distinct {c} from t2 y{where(['y'], 1)}",
+            f"select {c} from t2 y{where(['y'], 1)} group by {c}",
+            f"select coalesce({c}, 3) from t2 y{where(['y'], 1)}",
+        ])
+        x = r.choice(["x.a", "x.c", "x.d", "coalesce(x.c, 0)"])
+        return f"select count(*), sum(x.d) from {r.choice(['t1 x', 't3 x', 't2 x left join t1 v on v.d = x.d'])} where {x} {r.choice(['not ', 'not ', ''])}in ({inner}) and {condition('x')}"
     if k == 8:
         f = r.choice(["row_number()", "rank()", "dense_rank()", "ntile(3)", "count(*)", "count(c)", "sum(d)"])
         # (without ties what each function gives is certain)
@@ -115,6 +131,7 @@ for q in [
     "create table t3 (k int primary key, a int, b int not null, c int, d int not null, unique (d), unique (b, d))",
 ]:
     run(q)
+run("create or replace function plan_even(int) returns bool language plpgsql as 'begin return $1 % 2 = 0; end'")
 values = lambda *top: "(" + ", ".join("null" if x < 0 else str(r.randrange(x)) for x in top) + ")"
 some = lambda x: x if r.random() < 0.9 else -1
 run("insert into t1 values " + ", ".join(values(12, 6, some(10), some(40)) for _ in range(400)))
