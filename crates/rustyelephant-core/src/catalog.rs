@@ -29,6 +29,22 @@ pub struct Column {
     pub not_null_name: Option<String>,
     pub inh: ColInherit,
     pub large: LargeValues,
+    pub tuning: Tuning,
+}
+
+/// attstattarget and attoptions of a column
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Tuning {
+    pub target: Option<i16>,
+    pub options: Vec<crate::reloptions::RelOption>,
+}
+
+impl Tuning {
+    /// n_distinct, n_distinct_inherited
+    pub fn distinct(&self, inherited: bool) -> Option<f64> {
+        let name = if inherited { "n_distinct_inherited" } else { "n_distinct" };
+        self.options.iter().find(|o| o.name == name)?.value.as_ref()?.parse().ok().filter(|v| *v != 0.0)
+    }
 }
 
 impl Column {
@@ -402,6 +418,10 @@ pub struct Table {
     pub options: Vec<crate::reloptions::RelOption>,
     /// relreplident
     pub replident: char,
+    /// UNLOGGED: relpersistence only, the storage makes no difference
+    pub unlogged: bool,
+    /// it is a foreign table
+    pub foreign: Option<std::sync::Arc<crate::foreign::ForeignTable>>,
     /// it is a materialized view
     pub matview: Option<std::sync::Arc<MatView>>,
 }
@@ -577,6 +597,10 @@ pub struct Catalog {
     pub stats: BTreeMap<u32, std::sync::Arc<crate::statistics::TableStats>>,
     /// the objects of CREATE STATISTICS, the oldest first
     pub statexts: Vec<crate::statext::Statext>,
+    pub foreign: crate::foreign::Foreign,
+    /// by age
+    pub publications: Vec<crate::publication::Publication>,
+    pub subscriptions: Vec<crate::subscription::Subscription>,
     /// by the oid of a table: row-level security
     pub policies: BTreeMap<u32, std::sync::Arc<crate::policy::RowSecurity>>,
     /// by the oid of a table: the foreign keys (oid of the referencing table,

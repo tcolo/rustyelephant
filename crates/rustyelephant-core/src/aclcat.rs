@@ -273,13 +273,17 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Option<Vec<Row>>
                     // (collations, which everybody can use, are left out)
                     let domains = cat.types.list().into_iter().filter(|y| y.own() && y.domain().is_some()).map(|y| (y.key.clone(), "DOMAIN", Kind::Type, CLASS_TYPE, y.oid)).collect::<Vec<_>>();
                     let sequences = cat.sequences.values().map(|s| (s.name.clone(), "SEQUENCE", Kind::Sequence, CLASS_REL, s.oid));
-                    for (key, word, kind, class, oid) in domains.into_iter().chain(sequences) {
+                    let bare = |n: &str| names::key("", n);
+                    let wrappers = cat.foreign.wrappers.iter().map(|w| (bare(&w.name), "FOREIGN DATA WRAPPER", Kind::ForeignDataWrapper, CLASS_WRAPPER, w.oid));
+                    let servers = cat.foreign.servers.iter().map(|w| (bare(&w.name), "FOREIGN SERVER", Kind::ForeignServer, CLASS_SERVER, w.oid));
+                    for (key, word, kind, class, oid) in domains.into_iter().chain(sequences).chain(wrappers).chain(servers) {
+                        let foreign = matches!(kind, Kind::ForeignDataWrapper | Kind::ForeignServer);
                         for (g, w, grantable) in grants(&sec.acl(kind, class, oid), USAGE, sec.owner(class, oid)) {
                             push(vec![
                                 ("grantor", name(g.grantor)),
                                 ("grantee", name(g.grantee)),
                                 ("object_catalog", t(&sess.database)),
-                                ("object_schema", t(names::schema_of(&key))),
+                                ("object_schema", t(if foreign { "" } else { names::schema_of(&key) })),
                                 ("object_name", t(names::bare(&key))),
                                 ("object_type", t(word)),
                                 ("privilege_type", t(w)),
@@ -390,6 +394,8 @@ pub fn finish(def: &RelDef, cat: &Catalog, sess: &SessionInfo, out: &mut Vec<Row
             out.iter_mut().filter(|r| oid(r, i) >= crate::pgcat::FIRST_NORMAL_OID).for_each(|r| r[w] = o(sec.owner(class, oid(r, i))));
         }
         "pg_namespace" => fill(out, CLASS_SCHEMA, "nspowner", "nspacl"),
+        "pg_foreign_data_wrapper" => fill(out, CLASS_WRAPPER, "fdwowner", "fdwacl"),
+        "pg_foreign_server" => fill(out, CLASS_SERVER, "srvowner", "srvacl"),
         "pg_language" => fill(out, CLASS_LANGUAGE, "lanowner", "lanacl"),
         "pg_database" => fill(out, CLASS_DATABASE, "datdba", "datacl"),
         "pg_tablespace" => fill(out, CLASS_TABLESPACE, "spcowner", "spcacl"),
@@ -528,6 +534,8 @@ pub fn asks(prosrc: &str) -> Option<Asks> {
         "function" => Kind::Function,
         "language" => Kind::Language,
         "schema" => Kind::Schema,
+        "server" => Kind::ForeignServer,
+        "foreign_data_wrapper" => Kind::ForeignDataWrapper,
         "tablespace" => Kind::Tablespace,
         "type" => Kind::Type,
         _ => return None,
@@ -615,6 +623,14 @@ pub fn has_privilege(cat: &Catalog, sess: &SessionInfo, a: Asks, args: &[Datum])
         Kind::Language => {
             let oid = if a.object { syscat::language_oid(&name).ok_or_else(|| PgError::new(code::UNDEFINED_OBJECT, format!("language \"{name}\" does not exist")))? } else { object.as_oid().unwrap_or(0) };
             (CLASS_LANGUAGE, oid, syscat::language(oid).is_some())
+        }
+        Kind::ForeignDataWrapper => {
+            let oid = if a.object { cat.foreign.wrapper_named(&name)?.oid } else { object.as_oid().unwrap_or(0) };
+            (CLASS_WRAPPER, oid, cat.foreign.wrapper(oid).is_some())
+        }
+        Kind::ForeignServer => {
+            let oid = if a.object { cat.foreign.server_named(&name)?.oid } else { object.as_oid().unwrap_or(0) };
+            (CLASS_SERVER, oid, cat.foreign.server(oid).is_some())
         }
         Kind::Database => {
             if a.object && name != sess.database {

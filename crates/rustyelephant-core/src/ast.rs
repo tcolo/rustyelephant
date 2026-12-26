@@ -32,9 +32,15 @@ pub enum Statement {
     CreateRule(Box<CreateRuleStmt>),
     /// DROP RULE [IF EXISTS] name ON table [CASCADE | RESTRICT]
     DropRule { name: String, table: String, if_exists: bool },
+    /// only as the action of a rule
+    Notify { channel: String, payload: Option<String> },
     /// ALTER RULE name ON table RENAME TO new
     RenameRule { name: String, table: String, to: String },
     /// CREATE, ALTER or DROP POLICY
+    Foreign(Box<ForeignStmt>),
+    Publication(Box<PublicationStmt>),
+    DropPublication { names: Vec<String>, if_exists: bool },
+    Subscription(Box<SubscriptionStmt>),
     Policy(Box<PolicyStmt>),
     /// CALL name(args): an Expr::Func
     Call(Box<Expr>),
@@ -42,7 +48,8 @@ pub enum Statement {
     /// CREATE TABLE name [(columns)] AS query [WITH [NO] DATA], and
     /// SELECT ... INTO name
     CreateTableAs { name: String, if_not_exists: bool, columns: Vec<String>, query: Box<SelectStmt>, with_data: bool, select_into: bool, on_commit: OnCommit, options: Vec<crate::reloptions::RelOption> },
-    DropTable { names: Vec<String>, if_exists: bool, cascade: bool },
+    /// `foreign`: written DROP FOREIGN TABLE
+    DropTable { names: Vec<String>, if_exists: bool, cascade: bool, foreign: bool },
     /// SET CONSTRAINTS { ALL | name, ... } { DEFERRED | IMMEDIATE }
     SetConstraints { names: Option<Vec<String>>, deferred: bool },
     CreateIndex(CreateIndexStmt),
@@ -781,6 +788,8 @@ pub struct CreateTableStmt {
     pub name: String,
     pub loc: Loc,
     pub on_commit: OnCommit,
+    pub unlogged: bool,
+    pub foreign: Option<Box<ForeignClause>>,
     pub if_not_exists: bool,
     pub columns: Vec<ColumnDef>,
     /// table-level PRIMARY KEY (cols) / UNIQUE (cols)
@@ -1021,6 +1030,7 @@ pub enum CommentOn {
     Index(String),
     Sequence(String),
     View(String),
+    ForeignTable(String),
     MatView(String),
     /// CONSTRAINT name ON table
     Constraint(String, String),
@@ -1030,6 +1040,8 @@ pub enum CommentOn {
     /// OPERATOR CLASS, or FAMILY, name USING method
     OpObject { class: bool, name: String, method: String },
     Statistics(String),
+    Publication(String),
+    Subscription(String),
     TextSearch(TsClass, String),
     /// TRIGGER name ON table
     Trigger(String, String),
@@ -1040,6 +1052,139 @@ pub enum CommentOn {
     Type(TypeName),
     Domain(TypeName),
     DomainConstraint(String, TypeName),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OptionAction {
+    Unspecified,
+    Set,
+    Add,
+    Drop,
+}
+
+/// generic_option_elem, alter_generic_option_elem
+#[derive(Debug, Clone, PartialEq)]
+pub struct GenericOption {
+    pub action: OptionAction,
+    pub name: String,
+    pub value: String,
+}
+
+/// What CREATE FOREIGN TABLE has beyond CREATE TABLE
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForeignClause {
+    pub server: String,
+    pub options: Vec<GenericOption>,
+    /// OPTIONS (...) of columns
+    pub columns: Vec<(String, Vec<GenericOption>)>,
+    /// stored definitions: what it is
+    pub stored: Option<crate::foreign::ForeignTable>,
+}
+
+/// The commands of foreigncmds.c
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForeignStmt {
+    pub cmd: ForeignCmd,
+}
+
+/// HANDLER, VALIDATOR and CONNECTION (None: NO ...)
+pub type FdwFunctions = Vec<(String, Option<String>, Loc)>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ForeignCmd {
+    CreateWrapper { name: String, functions: FdwFunctions, options: Vec<GenericOption> },
+    AlterWrapper { name: String, functions: FdwFunctions, options: Vec<GenericOption> },
+    CreateServer { name: String, if_not_exists: bool, ty: Option<String>, version: Option<String>, wrapper: String, options: Vec<GenericOption> },
+    AlterServer { name: String, version: Option<Option<String>>, options: Vec<GenericOption> },
+    CreateMapping { user: RoleSpec, server: String, if_not_exists: bool, options: Vec<GenericOption> },
+    AlterMapping { user: RoleSpec, server: String, options: Vec<GenericOption> },
+    DropMapping { user: RoleSpec, server: String, if_exists: bool },
+    /// `wrapper`: or a server
+    Drop { wrapper: bool, names: Vec<String>, if_exists: bool, cascade: bool },
+    Rename { wrapper: bool, name: String, to: String },
+    Owner { wrapper: bool, name: String, to: RoleSpec },
+    Comment { wrapper: bool, name: String, text: Option<String> },
+    /// IMPORT FOREIGN SCHEMA
+    Import { server: String, schema: String },
+}
+
+/// CreatePublicationStmt, AlterPublicationStmt, RENAME and OWNER TO
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicationStmt {
+    pub name: String,
+    pub cmd: PublicationCmd,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PublicationCmd {
+    Create { objects: PublicationObjects, options: Vec<(DefElem, Loc)> },
+    Options(Vec<(DefElem, Loc)>),
+    Objects(PubAction, PublicationObjects),
+    Rename(String),
+    Owner(RoleSpec),
+}
+
+/// CREATE, ALTER, DROP and COMMENT ON SUBSCRIPTION
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubscriptionStmt {
+    pub name: String,
+    pub cmd: SubscriptionCmd,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SubSource {
+    Connection(String),
+    Server(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SubscriptionCmd {
+    Create { source: SubSource, publications: Vec<String>, options: Vec<(DefElem, Loc)> },
+    Options(Vec<(DefElem, Loc)>),
+    Source(SubSource),
+    /// ADD (Some(true)), DROP or SET (None) PUBLICATION
+    Publications { add: Option<bool>, publications: Vec<String>, options: Vec<(DefElem, Loc)> },
+    Refresh(Vec<(DefElem, Loc)>),
+    RefreshSequences,
+    Enable(bool),
+    Skip(Vec<(DefElem, Loc)>),
+    Rename(String),
+    Owner(RoleSpec),
+    Drop { if_exists: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PubAction {
+    Add,
+    Drop,
+    Set,
+}
+
+/// FOR ...
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PublicationObjects {
+    pub objects: Vec<PubObject>,
+    pub all_tables: bool,
+    pub all_sequences: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PubObject {
+    Table(PubTable),
+    /// TABLES IN SCHEMA
+    Schema(String),
+    CurrentSchema,
+}
+
+/// PublicationTable
+#[derive(Debug, Clone, PartialEq)]
+pub struct PubTable {
+    pub name: String,
+    pub only: bool,
+    pub columns: Option<Vec<String>>,
+    pub filter: Option<Expr>,
+    /// in EXCEPT (...)
+    pub except: bool,
 }
 
 /// CreatePolicyStmt, AlterPolicyStmt, and RENAME and DROP
@@ -1176,6 +1321,8 @@ pub struct ColumnDef {
     pub not_null_not_valid: bool,
     /// STORAGE and COMPRESSION
     pub storage: Option<String>,
+    /// stored definitions
+    pub tuning: crate::catalog::Tuning,
     pub compression: Option<String>,
 }
 
@@ -1611,6 +1758,8 @@ pub struct AlterTableStmt {
     /// written as ALTER VIEW
     pub view: bool,
     /// written as ALTER MATERIALIZED VIEW
+    /// ALTER FOREIGN TABLE
+    pub foreign: bool,
     pub matview: bool,
     pub only: bool,
     pub table: String,
@@ -1637,6 +1786,11 @@ pub enum AlterAction {
     SetExpression { column: String, expr: Expr },
     /// ALTER COLUMN SET STORAGE and SET COMPRESSION
     SetStorage { column: String, storage: String },
+    /// SET STATISTICS n (None: DEFAULT)
+    SetStatistics { column: String, target: Option<i64> },
+    /// SET and RESET (option, ...) of a column
+    SetColumnOptions { column: String, options: Vec<crate::reloptions::RelOption>, reset: bool },
+    SetTablespace(String),
     SetCompression { column: String, method: String },
     /// ALTER COLUMN DROP EXPRESSION [IF EXISTS]
     DropExpression { column: String, if_exists: bool },
@@ -1660,6 +1814,10 @@ pub enum AlterAction {
     SetRelOptions { options: Vec<crate::reloptions::RelOption>, reset: bool },
     /// REPLICA IDENTITY: 'd', 'f', 'n' or 'i' with the index
     ReplicaIdentity { kind: char, index: Option<String> },
+    /// OPTIONS (...) of the foreign table, or of its column
+    ForeignOptions { column: Option<String>, options: Vec<GenericOption> },
+    /// SET LOGGED, SET UNLOGGED
+    SetLogged(bool),
     /// INHERIT parent (true), NO INHERIT parent
     Inherit { parent: String, loc: Loc, on: bool },
     AttachPartition { table: String, loc: Loc, bound: BoundSpec },

@@ -62,6 +62,8 @@ pub struct DQuery {
     /// the types of the output columns, which those of a set operation's
     /// first query may not have
     pub types: Vec<u32>,
+    /// it is no query, but NOTIFY: its text
+    pub notify: Option<String>,
     /// it is an INSERT, UPDATE or DELETE
     pub change: Option<Box<rules::DChange>>,
 }
@@ -140,6 +142,9 @@ pub struct Analyzer<'c> {
     scalars: Vec<String>,
     /// column references resolved at the innermost level so far
     local_refs: usize,
+    /// how many levels there are where a query of a rule is that OLD and NEW
+    /// belong to
+    rule_top: usize,
     /// the function whose body this is
     args: Option<(crate::functions::FnArgs, Vec<DataType>)>,
     /// in an INSERT of MERGE
@@ -152,7 +157,7 @@ fn unsupported(what: &str) -> PgError {
 
 impl<'c> Analyzer<'c> {
     pub fn new(cat: &'c Catalog, sess: &'c SessionInfo) -> Self {
-        Analyzer { cat, sess, levels: Vec::new(), ctes: Vec::new(), keep_unknown: false, depth: 0, subs: Vec::new(), scalars: Vec::new(), local_refs: 0, args: None, in_merge: false }
+        Analyzer { cat, sess, levels: Vec::new(), ctes: Vec::new(), keep_unknown: false, depth: 0, subs: Vec::new(), scalars: Vec::new(), local_refs: 0, rule_top: 0, args: None, in_merge: false }
     }
 
     fn transform(&mut self, e: &Expr) -> PgResult<Node> {
@@ -864,6 +869,9 @@ pub fn sublink_id(q: &crate::plan::Query) -> Option<usize> {
 }
 
 impl ParseState for Analyzer<'_> {
+    fn of_own_level(&self, levels_up: usize) -> bool {
+        self.levels.len() == self.rule_top && levels_up + 1 == self.levels.len()
+    }
     fn grouping(&mut self, args: &[Expr], _loc: Option<usize>) -> PgResult<Node> {
         Ok(Node::GroupingFunc { args: args.iter().map(|a| self.transform(a)).collect::<PgResult<_>>()?, set: None, masks: vec![] })
     }
@@ -1025,6 +1033,16 @@ pub fn trigger_condition(cat: &Catalog, sess: &SessionInfo, columns: &[(String, 
         Ok(n) => crate::ruleutils::deparse_condition(&n, vars, crate::ruleutils::pretty_flags(pretty)),
         Err(_) => e.to_sql(),
     }
+}
+
+/// An expression over a table's row, as parse analysis leaves it
+pub fn table_expression(cat: &Catalog, sess: &SessionInfo, name: &str, columns: &[(String, DataType)], e: &Expr) -> PgResult<Node> {
+    let mut a = Analyzer::new(cat, sess);
+    let cols: Vec<(String, String, DataType)> = columns.iter().map(|(n, t)| (name.to_string(), n.clone(), t.clone())).collect();
+    let row_types = cat.tables.values().find(|t| crate::names::bare(&t.name) == name).map(|t| (name.to_string(), crate::pgtype::row_type(t.oid)));
+    a.levels.push(Level { cols, windows: vec![], named_windows: vec![], row_types: row_types.into_iter().collect(), hidden: Default::default(), item_of: Default::default(), items: 0, covered: Default::default() });
+    a.depth = 1;
+    a.transform(e)
 }
 
 /// A condition of a policy on a table with these columns. It knows the table

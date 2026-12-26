@@ -239,7 +239,16 @@ pub fn check(cat: &Catalog, info: &SessionInfo, t: &Table, i: usize) -> PgResult
     }
     if kind == VIRTUAL {
         if !b.called.is_empty() {
-            return Err(errpos(not_yet("generation expression uses user-defined function".into()).with_detail("Virtual generated columns that make use of user-defined functions are not yet supported."), e.location()));
+            let mut at = None;
+            crate::analyze::walk_expr(e, &mut |x| {
+                if let Expr::Func { name, loc, .. } = x
+                    && at.is_none()
+                    && cat.functions.values().any(|f| b.called.contains(&f.oid) && names::bare(&f.name) == names::bare(name))
+                {
+                    at = loc.get();
+                }
+            });
+            return Err(errpos(not_yet("generation expression uses user-defined function".into()).with_detail("Virtual generated columns that make use of user-defined functions are not yet supported."), at.or(e.location())));
         }
         let mut typed = None;
         crate::analyze::walk_expr(e, &mut |x| {

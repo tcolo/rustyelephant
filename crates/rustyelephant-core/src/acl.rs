@@ -114,6 +114,10 @@ pub const CLASS_OPERATOR: u32 = 2617;
 pub const CLASS_OPCLASS: u32 = 2616;
 pub const CLASS_OPFAMILY: u32 = 2753;
 pub const CLASS_STATEXT: u32 = 3381;
+pub const CLASS_PUBLICATION: u32 = 6104;
+pub const CLASS_SUBSCRIPTION: u32 = 6100;
+pub const CLASS_WRAPPER: u32 = 2328;
+pub const CLASS_SERVER: u32 = 1417;
 pub const CLASS_SCHEMA: u32 = 2615;
 pub const CLASS_DATABASE: u32 = 1262;
 pub const CLASS_LANGUAGE: u32 = 2612;
@@ -130,6 +134,7 @@ pub enum Kind {
     Table,
     View,
     MatView,
+    ForeignTable,
     Sequence,
     Index,
     Database,
@@ -148,6 +153,8 @@ pub enum Kind {
     OpClass,
     OpFamily,
     Statistics,
+    Publication,
+    Subscription,
     TsParser,
     TsDictionary,
     TsTemplate,
@@ -165,6 +172,7 @@ impl Kind {
             Kind::Table => "table",
             Kind::View => "view",
             Kind::MatView => "materialized view",
+            Kind::ForeignTable => "foreign table",
             Kind::Sequence => "sequence",
             Kind::Index => "index",
             Kind::Database => "database",
@@ -182,6 +190,8 @@ impl Kind {
             Kind::Aggregate => "aggregate",
             Kind::OpClass => "operator class",
             Kind::Statistics => "statistics object",
+            Kind::Publication => "publication",
+            Kind::Subscription => "subscription",
             Kind::TsParser => "text search parser",
             Kind::TsDictionary => "text search dictionary",
             Kind::TsTemplate => "text search template",
@@ -196,7 +206,7 @@ impl Kind {
     pub fn all(self) -> AclMode {
         match self {
             Kind::Column => INSERT | SELECT | UPDATE | REFERENCES,
-            Kind::Table | Kind::View | Kind::MatView | Kind::Index | Kind::Relation => INSERT | SELECT | UPDATE | DELETE | TRUNCATE | REFERENCES | TRIGGER | MAINTAIN,
+            Kind::Table | Kind::View | Kind::MatView | Kind::ForeignTable | Kind::Index | Kind::Relation => INSERT | SELECT | UPDATE | DELETE | TRUNCATE | REFERENCES | TRIGGER | MAINTAIN,
             Kind::Sequence => USAGE | SELECT | UPDATE,
             Kind::Database => CREATE | TEMP | CONNECT,
             Kind::Function | Kind::Procedure | Kind::Routine => EXECUTE,
@@ -204,7 +214,7 @@ impl Kind {
             Kind::Tablespace => CREATE,
             Kind::LargeObject => SELECT | UPDATE,
             Kind::Parameter => SET | ALTER_SYSTEM,
-            Kind::Operator | Kind::OpClass | Kind::OpFamily | Kind::Statistics | Kind::TsParser | Kind::TsDictionary | Kind::TsTemplate | Kind::TsConfig => 0,
+            Kind::Operator | Kind::OpClass | Kind::OpFamily | Kind::Statistics | Kind::Publication | Kind::Subscription | Kind::TsParser | Kind::TsDictionary | Kind::TsTemplate | Kind::TsConfig => 0,
             Kind::Aggregate => EXECUTE,
             Kind::Language | Kind::Type | Kind::Domain | Kind::ForeignServer | Kind::ForeignDataWrapper => USAGE,
         }
@@ -698,6 +708,10 @@ impl Security {
         if self.is_superuser(role) {
             return true;
         }
+        // (system_views.sql: all but the connection string)
+        if oid == CLASS_SUBSCRIPTION && mask & SELECT != 0 && column != "subconninfo" {
+            return true;
+        }
         let Some(a) = self.rights.get(&(CLASS_REL, oid)).and_then(|r| r.columns.get(column)) else { return false };
         self.mask(a, role, self.owner(CLASS_REL, oid), mask, false) != 0
     }
@@ -1066,7 +1080,13 @@ pub fn check_function(cat: &Catalog, info: &SessionInfo, f: &crate::functions::F
 }
 
 pub fn table_kind(t: &crate::catalog::Table) -> Kind {
-    if t.matview.is_some() { Kind::MatView } else { Kind::Table }
+    if t.matview.is_some() {
+        Kind::MatView
+    } else if t.foreign.is_some() {
+        Kind::ForeignTable
+    } else {
+        Kind::Table
+    }
 }
 
 /// The kind and oid of a relation (get_relkind_objtype())

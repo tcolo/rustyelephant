@@ -131,6 +131,7 @@ impl<'c> Family<'c> {
             return Ok(l.clone());
         }
         let t = self.cat.table_by_oid(oid).ok_or_else(|| PgError::new("XX000", "a table of the statement is missing"))?;
+        crate::foreign::check_reachable(self.cat, t)?;
         let map = self.root.map_to(t);
         let updated: Vec<usize> = self.updated.iter().map(|&c| map.as_ref().map_or(c, |m| m[c])).collect();
         let l = Rc::new(Leaf { t, fire: Firing::new(self.storage, self.txn, self.cat, self.info, t, &updated), checks: crate::ri::compile_checks(self.cat, self.info, t)?, map });

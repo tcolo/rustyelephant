@@ -156,7 +156,7 @@ fn schema_elements(elements: &[(Statement, Loc)], name: &str) -> PgResult<Vec<St
                 list.retain(|t| t.fk.is_none());
             }
             for k in keys {
-                out.push((5, Statement::AlterTable(AlterTableStmt { view: false, matview: false, only: false, table: c.name.clone(), if_exists: false, actions: vec![AlterAction::AddConstraint(k)] })));
+                out.push((5, Statement::AlterTable(AlterTableStmt { view: false, foreign: false, matview: false, only: false, table: c.name.clone(), if_exists: false, actions: vec![AlterAction::AddConstraint(k)] })));
             }
             // it is not what the text says any more
             c.source.clear();
@@ -232,6 +232,13 @@ pub enum Object {
     OpClass(u32),
     OpFamily(u32),
     Statistics(u32),
+    Publication(u32),
+    /// a foreign-data wrapper, a server and a user mapping
+    Wrapper(u32),
+    Server(u32),
+    Mapping(u32),
+    /// a table of a publication (pg_publication_rel), and its table
+    Published(u32, String),
     TextSearch(TsClass, u32),
     /// an operator or function of a family
     OpMember(u32),
@@ -276,7 +283,7 @@ struct Found<'a> {
 impl Found<'_> {
     fn describe(&self, o: &Object) -> String {
         match o {
-            Object::Schema(s) => format!("schema {}", crate::pgcat::quote_identifier(s)),
+            Object::Schema(s) => format!("schema {}", s),
             Object::Table(k) => relation_described(self.cat, k),
             Object::View(k) => format!("view {}", names::shown(k)),
             Object::Sequence(k) => format!("sequence {}", names::shown(k)),
@@ -285,14 +292,19 @@ impl Found<'_> {
             Object::OpClass(o) | Object::OpFamily(o) => crate::opclasscmds::describe(self.cat, matches!(o, x if self.cat.opclasses.classes.iter().any(|c| c.oid == *x)), *o).unwrap_or_default(),
             Object::OpMember(_) => String::new(),
             Object::TextSearch(c, o) => crate::tsearch::objects::describe(self.cat, *c, *o).unwrap_or_default(),
+            Object::Wrapper(o) => crate::foreign::describe(self.cat, 2328, *o).unwrap_or_default(),
+            Object::Server(o) => crate::foreign::describe(self.cat, 1417, *o).unwrap_or_default(),
+            Object::Mapping(o) => crate::foreign::describe(self.cat, 1418, *o).unwrap_or_default(),
+            Object::Publication(o) => crate::publication::describe(self.cat, 6104, *o).unwrap_or_default(),
+            Object::Published(o, _) => crate::publication::describe(self.cat, 6106, *o).unwrap_or_default(),
             Object::Statistics(o) => crate::statext::by_oid(self.cat, *o).map_or(String::new(), |s| s.describe()),
             Object::Operator(o) => format!("operator {}", crate::operatorcmds::format(*o).unwrap_or_default()),
-            Object::Column(t, c) => format!("column {} of {}", crate::pgcat::quote_identifier(c), relation_described(self.cat, t)),
-            Object::Attribute(o, c) => format!("column {} of composite type {}", crate::pgcat::quote_identifier(c), crate::pgcat::format_type_be(*o)),
-            Object::Default(t, c) => format!("default value for column {} of {}", crate::pgcat::quote_identifier(c), relation_described(self.cat, t)),
-            Object::Constraint(t, c) => format!("constraint {} on table {}", crate::pgcat::quote_identifier(c), names::shown(t)),
+            Object::Column(t, c) => format!("column {} of {}", c, relation_described(self.cat, t)),
+            Object::Attribute(o, c) => format!("column {} of composite type {}", c, crate::pgcat::format_type_be(*o)),
+            Object::Default(t, c) => format!("default value for column {} of {}", c, relation_described(self.cat, t)),
+            Object::Constraint(t, c) => format!("constraint {} on table {}", c, names::shown(t)),
             Object::Index(t, i) => format!("index {}", names::shown(&names::beside(t, i))),
-            Object::Policy(t, p) => format!("policy {} on table {}", crate::pgcat::quote_identifier(p), names::shown(t)),
+            Object::Policy(t, p) => format!("policy {} on table {}", p, names::shown(t)),
             Object::Rule(t, r) => format!("rule {r} on {}", relation_described(self.cat, t)),
             Object::Part(d, _) => d.clone(),
         }
@@ -362,7 +374,7 @@ impl Found<'_> {
         let defaults = |seq: &str| {
             let of = |(t, ci): (String, usize)| {
                 let tb = &cat.tables[&t];
-                (tb.oid, Object::Part(format!("default value for column {} of table {}", crate::pgcat::quote_identifier(&tb.columns[ci].name), names::shown(&t)), Some(t)))
+                (tb.oid, Object::Part(format!("default value for column {} of table {}", &tb.columns[ci].name, names::shown(&t)), Some(t)))
             };
             crate::sequence::dependent_defaults(cat, seq).into_iter().map(of).collect::<Vec<_>>()
         };
@@ -400,7 +412,7 @@ impl Found<'_> {
                 // (a foreign key depends on the partitions of the table it references)
                 let up: Vec<&str> = cat.tables.get(k).map_or(vec![k.as_str()], |t| std::iter::once(t).chain(cat.ancestors(t)).map(|t| t.name.as_str()).collect());
                 for (c, fk) in up.into_iter().flat_map(|n| cat.referencing(n)).filter(|(c, f)| c.name != *k && f.from == 0) {
-                    v.push((c.oid, Object::Part(format!("constraint {} on table {}", crate::pgcat::quote_identifier(&fk.name), names::shown(&c.name)), Some(c.name.clone()))));
+                    v.push((c.oid, Object::Part(format!("constraint {} on table {}", &fk.name, names::shown(&c.name)), Some(c.name.clone()))));
                 }
                 let own = cat.tables.get(k).into_iter().flat_map(|t| &t.columns).filter_map(|c| c.seq.as_ref());
                 own.for_each(|s| v.extend(defaults(&s.name)));
@@ -430,7 +442,7 @@ impl Found<'_> {
                     v.extend(t.indexes.iter().filter(of).map(|i| (i.oid, Object::Index(t.name.clone(), i.name.clone()))));
                 }
             }
-            Object::OpMember(_) | Object::Statistics(_) => {}
+            Object::OpMember(_) | Object::Statistics(_) | Object::Publication(_) | Object::Published(..) | Object::Wrapper(_) | Object::Server(_) | Object::Mapping(_) => {}
             Object::TextSearch(c, o) => v.extend(cat.tsearch.iter().filter(|x| x.needs().contains(&(*c, *o))).map(|x| (x.oid, Object::TextSearch(x.class(), x.oid)))),
             Object::Function(o) | Object::Operator(o) => {
                 let func = matches!(self.cat.functions.get(o), Some(_));
@@ -457,6 +469,7 @@ impl Found<'_> {
             }
             Object::Index(..) | Object::Policy(..) | Object::Rule(..) | Object::Part(..) | Object::Attribute(..) | Object::Default(..) | Object::Constraint(..) => {}
         }
+        v.extend(crate::foreign::dependents(cat, o));
         if let Object::Table(k) | Object::View(k) | Object::Sequence(k) = o {
             v.extend(crate::rules::reading(cat, k).into_iter().map(|(t, r)| (r.oid, Object::Rule(t.to_string(), r.def.name.clone()))));
             for (p, _) in crate::policy::reading(cat, std::slice::from_ref(k)) {
@@ -471,6 +484,7 @@ impl Found<'_> {
         if let Object::Column(t, c) = o
             && let Some(t) = cat.tables.get(t)
         {
+            v.extend(crate::publication::using_column(cat, t, c).into_iter().map(|(_, m)| (m.oid, Object::Published(m.oid, t.name.clone()))));
             v.extend(crate::policy::using_column(cat, t, c).into_iter().filter_map(|p| Some((p.oid, Object::Policy(cat.table_by_oid(p.rel)?.name.clone(), p.name.clone())))));
         }
         if let Object::Table(k) | Object::View(k) = o
@@ -549,12 +563,20 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
     for o in roots {
         found.visit(o.clone(), String::new());
     }
+    // (shared objects do not go with others)
+    let kept = found.seen.iter().find_map(|o| match o {
+        Object::Server(s) => crate::subscription::uses_server(cat, *s).map(|s| (o, format!("subscription {}", &s.name))),
+        _ => None,
+    });
+    if let Some((o, s)) = kept {
+        return Err(PgError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot drop {} because {s} depends on it", found.describe(o))).with_hint(format!("Drop {s} first.")));
+    }
     let goes = |o: &Object| match o {
         // a multirange type goes with its range type
         Object::Type(t) => cat.types.get(*t).and_then(|t| t.range_of()).is_some_and(|r| found.seen.contains(&Object::Type(r))),
         // a partition goes with its table
         Object::Table(t) => cat.tables.get(t).filter(|t| t.bound.is_some()).and_then(|t| cat.table_by_oid(*t.parents.first()?)).is_some_and(|p| found.seen.contains(&Object::Table(p.name.clone()))),
-        Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Index(t, _) | Object::Policy(t, _) | Object::Part(_, Some(t)) => found.seen.contains(&Object::Table(t.clone())),
+        Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Index(t, _) | Object::Policy(t, _) | Object::Published(_, t) | Object::Part(_, Some(t)) => found.seen.contains(&Object::Table(t.clone())),
         Object::Rule(t, _) => found.seen.contains(&Object::Table(t.clone())) || found.seen.contains(&Object::View(t.clone())),
         Object::Statistics(o) => crate::statext::by_oid(cat, *o).and_then(|s| cat.table_by_oid(s.rel)).is_some_and(|t| found.seen.contains(&Object::Table(t.name.clone()))),
         Object::Attribute(t, _) => found.seen.contains(&Object::Type(*t)),
@@ -582,11 +604,11 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
         }
         let cat = db.catalog(txn, info)?;
         let (if_exists, cascade) = (true, true);
-        let table = |t: &String, a: AlterAction| Statement::AlterTable(AlterTableStmt { view: false, matview: false, only: false, table: t.clone(), if_exists, actions: vec![a] });
+        let table = |t: &String, a: AlterAction| Statement::AlterTable(AlterTableStmt { view: false, foreign: false, matview: false, only: false, table: t.clone(), if_exists, actions: vec![a] });
         let s = match o {
             Object::View(k) if cat.views.contains_key(k) => Statement::DropView { names: vec![k.clone()], if_exists, cascade },
             Object::Table(k) if cat.is_matview(k) => Statement::DropMatView { names: vec![k.clone()], if_exists, cascade },
-            Object::Table(k) if cat.tables.contains_key(k) => Statement::DropTable { names: vec![k.clone()], if_exists, cascade },
+            Object::Table(k) if cat.tables.contains_key(k) => Statement::DropTable { names: vec![k.clone()], if_exists, cascade, foreign: false },
             Object::Sequence(k) if cat.sequences.contains_key(k) => Statement::DropSequence { names: vec![k.clone()], if_exists, cascade },
             Object::Function(f) => {
                 if cat.functions.contains_key(f) {
@@ -606,6 +628,20 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
                 if let Some(s) = crate::statext::by_oid(&cat, *o) {
                     crate::statext::delete(&db.storage, txn, s)?;
                 }
+                continue;
+            }
+            Object::Wrapper(_) | Object::Server(_) | Object::Mapping(_) => {
+                crate::foreign::delete(&db.storage, txn, &cat, o)?;
+                continue;
+            }
+            Object::Publication(o) => {
+                if let Some(p) = cat.publications.iter().find(|p| p.oid == *o) {
+                    p.remove(&db.storage, txn)?;
+                }
+                continue;
+            }
+            Object::Published(o, _) => {
+                crate::publication::drop_members(&db.storage, txn, &cat, &[*o])?;
                 continue;
             }
             Object::Operator(o) => {
@@ -676,7 +712,7 @@ pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, list: &
     let goes = |o: &Object| match o {
         // a partition goes with its table
         Object::Table(t) => cat.tables.get(t).filter(|t| t.bound.is_some()).and_then(|t| cat.table_by_oid(*t.parents.first()?)).is_some_and(|p| found.seen.contains(&Object::Table(p.name.clone()))),
-        Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Index(t, _) | Object::Policy(t, _) | Object::Rule(t, _) | Object::Part(_, Some(t)) => table_goes(t),
+        Object::Column(t, _) | Object::Default(t, _) | Object::Constraint(t, _) | Object::Index(t, _) | Object::Policy(t, _) | Object::Published(_, t) | Object::Rule(t, _) | Object::Part(_, Some(t)) => table_goes(t),
         Object::Statistics(o) => crate::statext::by_oid(cat, *o).and_then(|s| cat.table_by_oid(s.rel)).is_some_and(|t| found.seen.contains(&Object::Table(t.name.clone()))),
         Object::Attribute(t, _) => found.seen.contains(&Object::Type(*t)),
         Object::OpClass(c) => cat.opclasses.classes.iter().any(|x| x.oid == *c && found.seen.contains(&Object::OpFamily(x.family))),
@@ -687,7 +723,7 @@ pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, list: &
     let extra: Vec<&(Object, String)> = found.out.iter().rev().filter(|(o, _)| !matches!(o, Object::Schema(_)) && !goes(o)).collect();
     if !extra.is_empty() && !cascade {
         let what = match gone.as_slice() {
-            [n] => format!("cannot drop schema {} because other objects depend on it", crate::pgcat::quote_identifier(n)),
+            [n] => format!("cannot drop schema {} because other objects depend on it", n),
             _ => "cannot drop desired object(s) because other objects depend on them".to_string(),
         };
         let lines: Vec<String> = extra.iter().map(|(o, on)| format!("{} depends on {on}", found.describe(o))).collect();
@@ -708,7 +744,7 @@ pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, list: &
         let s = match step {
             0 => Statement::DropView { names: views.filter(|k| here(k)).cloned().collect(), if_exists, cascade },
             6 => Statement::DropMatView { names: cat.tables.values().filter(|t| t.matview.is_some() && here(&t.name)).map(|t| t.name.clone()).collect(), if_exists, cascade },
-            1 => Statement::DropTable { names: cat.tables.keys().chain(cat.broken.iter().filter(|b| !b.1.view).map(|b| b.0)).filter(|k| here(k)).cloned().collect(), if_exists, cascade },
+            1 => Statement::DropTable { names: cat.tables.keys().chain(cat.broken.iter().filter(|b| !b.1.view).map(|b| b.0)).filter(|k| here(k)).cloned().collect(), if_exists, cascade, foreign: false },
             2 => Statement::DropSequence { names: cat.sequences.keys().filter(|k| here(k)).cloned().collect(), if_exists, cascade },
             3 => {
                 let of = &cat.opclasses;
@@ -739,6 +775,9 @@ pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, list: &
         utility_inside(db, txn, &cat, info, &s, &[], &[], ri).expect("a command that defines something")?;
     }
     for n in gone {
+        if let Some(s) = cat.schemas.get(n) {
+            crate::publication::schema_dropped(&db.storage, txn, &*db.catalog(txn, info)?, s.oid)?;
+        }
         remove_row(&db.storage, txn, n)?;
     }
     Ok(r)

@@ -75,7 +75,7 @@ enum Edit {
 }
 
 /// The names of the FROM items
-fn called(f: &FromItem, out: &mut std::collections::HashSet<String>) {
+pub(crate) fn called(f: &FromItem, out: &mut std::collections::HashSet<String>) {
     match f {
         FromItem::Table { name, alias, .. } => {
             out.insert(alias.clone().unwrap_or_else(|| names::bare(name).to_string()));
@@ -972,6 +972,18 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
             }
             Walk::new(&mut kept).statement(s);
         }
+        Statement::Publication(p) => {
+            use crate::ast::{PubObject, PublicationCmd};
+            if let PublicationCmd::Create { objects, .. } | PublicationCmd::Objects(_, objects) = &mut p.cmd {
+                for o in &mut objects.objects {
+                    if let PubObject::Table(t) = o {
+                        // (what is not there is told later)
+                        existing(&mut t.name, true)?;
+                        t.filter.iter_mut().for_each(|e| Walk::new(&mut kept).expr(e));
+                    }
+                }
+            }
+        }
         Statement::Policy(p) => {
             existing(&mut p.table, matches!(p.cmd, PolicyCmd::Drop { if_exists: true }))?;
             if let PolicyCmd::Create { using, check, .. } | PolicyCmd::Alter { using, check, .. } = &mut p.cmd {
@@ -1160,9 +1172,9 @@ pub fn statement(cat: &Catalog, info: &SessionInfo, s: &mut Statement) -> PgResu
         }
         Statement::Prepare { types, .. } => types.iter_mut().for_each(|t| type_name(cat, path, t)),
         Statement::Comment { on, .. } => match on {
-            CommentOn::Table(n) | CommentOn::Column(n, _) | CommentOn::Index(n) | CommentOn::Sequence(n) | CommentOn::View(n) | CommentOn::MatView(n) | CommentOn::Constraint(_, n) | CommentOn::Trigger(_, n) | CommentOn::Rule(_, n) | CommentOn::Policy(_, n) => existing(n, false)?,
+            CommentOn::Table(n) | CommentOn::Column(n, _) | CommentOn::Index(n) | CommentOn::Sequence(n) | CommentOn::View(n) | CommentOn::MatView(n) | CommentOn::ForeignTable(n) | CommentOn::Constraint(_, n) | CommentOn::Trigger(_, n) | CommentOn::Rule(_, n) | CommentOn::Policy(_, n) => existing(n, false)?,
             CommentOn::Function(_, f) => routine(cat, path, f, false)?,
-            CommentOn::Operator(_) | CommentOn::OpObject { .. } | CommentOn::Statistics(_) | CommentOn::TextSearch(..) => {}
+            CommentOn::Operator(_) | CommentOn::OpObject { .. } | CommentOn::Statistics(_) | CommentOn::Publication(_) | CommentOn::Subscription(_) | CommentOn::TextSearch(..) => {}
             CommentOn::Type(t) | CommentOn::Domain(t) | CommentOn::DomainConstraint(_, t) => type_name(cat, path, t),
             CommentOn::Schema(_) | CommentOn::Role(_) => {}
         },

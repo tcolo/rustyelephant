@@ -31,6 +31,7 @@ const RECORDS: &[&str] = &[
     "pg_get_aios",
     "pg_get_backend_memory_contexts",
     "pg_get_dsm_registry_allocations",
+    "pg_get_object_address",
     "pg_get_publication_sequences",
     "pg_get_publication_tables_a",
     "pg_get_publication_tables_b",
@@ -40,6 +41,8 @@ const RECORDS: &[&str] = &[
     "pg_get_wait_events",
     "pg_hba_file_rules",
     "pg_ident_file_mappings",
+    "pg_identify_object",
+    "pg_identify_object_as_address",
     "pg_prepared_statement",
     "pg_prepared_xact",
     "pg_show_replication_origin_status",
@@ -191,6 +194,12 @@ pub fn rows(oid: u32, args: &[Datum], ctx: &ExecCtx) -> PgResult<Vec<Row>> {
         "pg_stats_ext_mcvlist_items" => crate::statext::mcv_items(&args[0])?,
         "ts_parse_byid" | "ts_parse_byname" | "ts_stat1" | "ts_stat2" | "ts_token_type_byid" | "ts_token_type_byname" | "tsvector_unnest" => crate::tsearch::rows(p.src, args, ctx)?,
         _ if TS_DEBUG.contains(&oid) => crate::tsearch::rows("ts_debug", args, ctx)?,
+        "pg_get_publication_tables_a" => crate::publication::tables(&ctx.catalog, args, None)?,
+        "pg_get_publication_tables_b" => crate::publication::tables(&ctx.catalog, &args[..1], args[1].as_oid())?,
+        "pg_get_publication_sequences" => crate::publication::sequences(&ctx.catalog, &args[0].to_text().unwrap_or_default())?,
+        "pg_get_object_address" => vec![crate::objectaddress::address(&ctx.catalog, sess, args)?],
+        "pg_identify_object" => vec![crate::objectaddress::identify(&ctx.catalog, sess, args)?],
+        "pg_identify_object_as_address" => vec![crate::objectaddress::as_address(&ctx.catalog, sess, args)?],
         "pg_snapshot_xip" => crate::adt::basic::snapshot_xip(&args[0]),
         "show_all_settings" => crate::guc::settings(&ctx.catalog.sec, sess),
         "pg_get_wait_events" => fixed(include_str!("pgcat/rows/pg_wait_events.tsv")),
@@ -243,8 +252,15 @@ pub fn rows(oid: u32, args: &[Datum], ctx: &ExecCtx) -> PgResult<Vec<Row>> {
             let n = |v: i64| Datum::Numeric(crate::numeric::Numeric::from_i64(v));
             vec![vec![Datum::Int8(records), Datum::Int8(0), n(bytes), n(0), Datum::Int8(0), since]]
         }
+        "pg_stat_get_subscription_stats" => {
+            let oid = args[0].as_oid().unwrap_or(0);
+            let mut r = vec![Datum::Oid(oid)];
+            r.extend(std::iter::repeat_n(Datum::Int8(0), 11));
+            r.push(sess.seq.as_ref().and_then(|s| s.db.stats.subscription_reset(oid)).map_or(Datum::Null, time));
+            vec![r]
+        }
         // (one row without anything in it, which the view leaves out)
-        "pg_stat_get_wal_receiver" | "pg_stat_get_recovery" | "pg_stat_get_replication_slot" | "pg_stat_get_subscription_stats" => {
+        "pg_stat_get_wal_receiver" | "pg_stat_get_recovery" | "pg_stat_get_replication_slot" => {
             vec![vec![Datum::Null; columns(oid).map_or(1, <[_]>::len)]]
         }
         "pg_stat_get_recovery_prefetch" => {

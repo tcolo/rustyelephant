@@ -703,6 +703,15 @@ pub fn copy_to_source(
     if t.matview.as_ref().is_some_and(|m| !m.populated) {
         return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("cannot copy from unpopulated materialized view \"{}\"", crate::names::bare(name))).with_hint("Use the REFRESH MATERIALIZED VIEW command."));
     }
+    if t.foreign.is_some() {
+        return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("cannot copy from foreign table \"{}\"", crate::names::bare(name))).with_hint("Try the COPY (SELECT ...) TO variant."));
+    }
+    if let Some(f) = cat.inheritors(t).into_iter().find(|f| t.partitioned() && f.foreign.is_some()) {
+        let n = crate::names::bare(&f.name);
+        return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("cannot copy from foreign table \"{n}\""))
+            .with_detail(format!("Partition \"{n}\" is a foreign table in partitioned table \"{}\".", crate::names::bare(name)))
+            .with_hint("Try the COPY (SELECT ...) TO variant."));
+    }
     let cols = attnums(t, &st.columns)?;
     if crate::policy::enabled(cat, info, None, t, false)? {
         // (`*` has the generated columns too)

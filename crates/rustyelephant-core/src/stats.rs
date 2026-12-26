@@ -221,6 +221,10 @@ struct All {
     full: usize,
     rels: HashMap<u32, Rel>,
     funcs: HashMap<u32, (Calls, i64)>,
+    /// when those of a subscription were reset (nothing else is counted, and
+    /// it is not kept in the file); and of all, those with a smaller oid
+    subscriptions: HashMap<u32, i64>,
+    all_subscriptions: (i64, u32),
     db: Db,
 }
 
@@ -337,6 +341,23 @@ impl Stats {
         let mut a = self.all();
         a.rels.insert(oid, Rel { reset: now_usecs(), ..Rel::default() });
         a.db.reset = now_usecs();
+    }
+
+    /// pg_stat_reset_subscription_stats(); `below`: all that are there
+    pub fn reset_subscriptions(&self, oid: Option<u32>, below: u32) {
+        let mut a = self.all();
+        match oid {
+            Some(o) => {
+                a.subscriptions.insert(o, now_usecs());
+            }
+            None => a.all_subscriptions = (now_usecs(), below),
+        }
+    }
+
+    pub fn subscription_reset(&self, oid: u32) -> Option<i64> {
+        let a = self.all();
+        let all = Some(a.all_subscriptions).filter(|x| oid < x.1).map(|x| x.0);
+        a.subscriptions.get(&oid).copied().max(all)
     }
 
     pub fn reset_function(&self, oid: u32) {

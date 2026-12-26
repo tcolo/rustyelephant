@@ -334,6 +334,10 @@ fn from_statement(cat: Option<&Catalog>, info: &SessionInfo, c: &CreateFunctionS
         match o {
             FnOption::Language(l) => language = Some(l.clone()),
             FnOption::As(s, second) => {
+                if second.is_some() && c.options.iter().any(|o| matches!(&o.0, FnOption::Language(l) if l.eq_ignore_ascii_case("c"))) {
+                    // (this server does not load libraries in C)
+                    return pg_err!("58P01", "could not access file \"{s}\": No such file or directory");
+                }
                 if second.is_some() {
                     return Err(invalid(format!("only one AS item needed for language \"{}\"", language.as_deref().unwrap_or("sql"))));
                 }
@@ -875,7 +879,7 @@ fn validate(cat: &Catalog, info: &SessionInfo, f: &Function, c: &CreateFunctionS
             return pg_err!(code::FEATURE_NOT_SUPPORTED, "arguments of type {} are not implemented yet", p.ty.format());
         }
         let call = Call::new(cat, Arc::new(f.clone()), types)?;
-        bind_body(cat, info, &call, true).map(|_| ())
+        bind_body(cat, info, &call, 0, true).map(|_| ())
     };
     // function_parse_error_transpose(): the position in the statement
     r.map_err(|e| match (e.position, &c.body_at) {
@@ -961,7 +965,7 @@ pub fn lookup<'c>(cat: &'c Catalog, kind: RoutineKind, o: &FunctionRef, missing_
 
 /// TypeNameToString(): the types with a syntax of their own are those of
 /// pg_catalog
-fn type_name_text(t: &TypeName) -> String {
+pub(crate) fn type_name_text(t: &TypeName) -> String {
     let (base, array) = match t.name.strip_suffix("[]") {
         Some(b) => (b, "[]"),
         None => (t.name.as_str(), ""),
@@ -1586,12 +1590,25 @@ pub struct Calls {
     pub(crate) non_atomic: bool,
 }
 
+impl Calls {
+    /// A function has defined something: the others see it
+    pub(crate) fn defined(&self, now: &Arc<Catalog>) {
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.bodies.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.programs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.catalog.lock().unwrap_or_else(|e| e.into_inner()) = Some(now.clone());
+    }
+}
+
 /// A statement of a body, analyzed
 #[derive(Debug)]
 pub(crate) enum Step {
     /// `locks`: the command, if it locks rows
     Query { query: Query, rights: (Vec<crate::acl::Need>, std::collections::BTreeSet<u32>), locks: Option<&'static str>, result: Option<Shape> },
     Statement { stmt: Statement, what: &'static str, result: Option<Shape> },
+    /// a command that defines something; the statements after it are
+    /// analyzed when it is done
+    Utility { stmt: Statement, what: &'static str },
     Call { call: Arc<Call>, args: Vec<BExpr> },
     /// a statement that is an error when it runs
     Refused(&'static str),
@@ -1615,8 +1632,9 @@ fn statements(f: &Function) -> PgResult<Vec<Statement>> {
     }
 }
 
-/// The analysis of a body, with check_sql_fn_retval() at the end
-fn bind_body(cat: &Catalog, info: &SessionInfo, call: &Call, validating: bool) -> PgResult<Vec<Step>> {
+/// The analysis of a body, with check_sql_fn_retval() at the end: of the
+/// statements from `from` on, up to one that defines something
+fn bind_body(cat: &Catalog, info: &SessionInfo, call: &Call, from: usize, validating: bool) -> PgResult<Vec<Step>> {
     let f = &call.func;
     let info = call.info(cat, info);
     let ps = crate::engine::planner_settings(&info.settings);
@@ -1624,9 +1642,28 @@ fn bind_body(cat: &Catalog, info: &SessionInfo, call: &Call, validating: bool) -
     let n = stmts.len();
     let mut steps = Vec::new();
     let context = |e: PgError, i: usize| {
-        if validating || e.sqlstate == crate::storage::WAIT_SQLSTATE { e } else { PgError { position: None, ..e }.with_context(format!("SQL function \"{}\" statement {}", f.name, i + 1)) }
+        if validating || e.sqlstate == crate::storage::WAIT_SQLSTATE {
+            return e;
+        }
+        let e = match &f.body {
+            Body::Text(t) if e.position.is_some() && e.internal_query().is_none() => e.with_query(t),
+            Body::Text(_) => e,
+            _ => PgError { position: None, ..e },
+        };
+        e.with_context(format!("SQL function \"{}\" statement {}", f.name, i + 1))
     };
-    for (i, mut stmt) in stmts.into_iter().enumerate() {
+    for (i, mut stmt) in stmts.into_iter().enumerate().skip(from) {
+        if matches!(f.body, Body::Text(_)) && crate::engine::defines(&stmt) {
+            let what = crate::engine::command_name(&stmt);
+            if i + 1 == n && f.ret.oid != VOIDOID {
+                shape(cat, &info, call, None).map_err(|e| context(e, i))?;
+            }
+            steps.push(Step::Utility { stmt, what });
+            if validating {
+                continue;
+            }
+            return Ok(steps);
+        }
         if matches!(f.body, Body::Text(_)) {
             crate::resolve::statement(cat, &info, &mut stmt).map_err(|e| context(e, i))?;
         }
@@ -1748,15 +1785,28 @@ fn run(call: &Call, args: &[Datum], ctx: &ExecCtx, first_only: bool) -> PgResult
     let steps = match known {
         Some(s) => s,
         None => {
-            let s = Arc::new(bind_body(ctx.catalog, ctx.session, call, false)?);
-            shared.bodies.lock().unwrap_or_else(|e| e.into_inner()).push((call.clone(), s.clone(), ctx.session.me));
+            let s = Arc::new(bind_body(ctx.catalog, ctx.session, call, 0, false)?);
+            if !matches!(s.last(), Some(Step::Utility { .. })) {
+                shared.bodies.lock().unwrap_or_else(|e| e.into_inner()).push((call.clone(), s.clone(), ctx.session.me));
+            }
             s
         }
     };
+    let n = if matches!(steps.last(), Some(Step::Utility { .. })) { statements(f)?.len() } else { steps.len() };
     let info = call.info(ctx.catalog, ctx.session);
     let types: Vec<Option<DataType>> = call.arg_types.iter().cloned().map(Some).collect();
     let mut out = Vec::new();
-    for (i, step) in steps.iter().enumerate() {
+    let mut steps = steps;
+    let mut first = 0;
+    // what the function itself has defined
+    let mut own: Option<Arc<Catalog>> = None;
+    for i in 0..n {
+        let last = own.clone();
+        let rows = last.as_ref().and_then(|c| ctx.rows.transaction().map(|(s, t)| crate::engine::TxnRows::new(s, t, c)));
+        let ctx = &match (&last, &rows) {
+            (Some(c), Some(r)) => ExecCtx::new(c, r, ctx.params, ctx.session),
+            _ => ExecCtx::new(ctx.catalog, ctx.rows, ctx.params, ctx.session),
+        };
         let r = (|| {
             crate::interrupt::check_for_interrupts()?;
             if f.volatile == 'v' && i > 0
@@ -1764,6 +1814,11 @@ fn run(call: &Call, args: &[Datum], ctx: &ExecCtx, first_only: bool) -> PgResult
             {
                 storage.next_statement(txn);
             }
+            if i == first + steps.len() {
+                steps = Arc::new(bind_body(ctx.catalog, ctx.session, call, i, false).map_err(|e| PgError { context: None, ..e })?);
+                first = i;
+            }
+            let step = &steps[i - first];
             let inner = ExecCtx::new(ctx.catalog, ctx.rows, args, &info);
             let (rows, result) = match step {
                 Step::Query { query, rights, locks, result } => {
@@ -1775,6 +1830,27 @@ fn run(call: &Call, args: &[Datum], ctx: &ExecCtx, first_only: bool) -> PgResult
                     }
                     let first = first_only && !f.retset && result.is_some();
                     (if first { crate::exec::first_row(query, &inner)?.into_iter().collect() } else { crate::exec::exec_query(query, &inner, None)? }, result)
+                }
+                Step::Utility { stmt, what } => {
+                    if f.volatile != 'v' {
+                        return pg_err!(code::FEATURE_NOT_SUPPORTED, "{what} is not allowed in a non-volatile function");
+                    }
+                    if shared.read_only {
+                        return pg_err!("25006", "cannot execute {what} in a read-only transaction");
+                    }
+                    let (Some((_, txn)), Some(seq)) = (ctx.rows.transaction(), &info.seq) else {
+                        return pg_err!(code::FEATURE_NOT_SUPPORTED, "{what} is not possible here");
+                    };
+                    let stmt = crate::resolve::ready(ctx.catalog, &info, stmt)?;
+                    let queue = || shared.ri.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut ri = queue().nested();
+                    let r = crate::engine::utility(&seq.db, txn, ctx.catalog, &info, &stmt, args, &types, &mut ri).expect("a command that defines something")?;
+                    queue().deferred.append(&mut ri.deferred);
+                    shared.notices.lock().unwrap_or_else(|e| e.into_inner()).extend(r.notices);
+                    let now = seq.db.catalog(txn, &info)?;
+                    shared.defined(&now);
+                    own = Some(now);
+                    (vec![], &None)
                 }
                 Step::Refused(what) => return pg_err!(code::FEATURE_NOT_SUPPORTED, "{what} is not allowed in an SQL function"),
                 Step::Call { call, args } => {

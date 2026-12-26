@@ -268,9 +268,9 @@ pub fn view_table(v: &View) -> Table {
         identity: None,
         seq: None,
         not_null_name: None,
-        inh: Default::default(), large: Default::default(),
+        inh: Default::default(), large: Default::default(), tuning: Default::default(),
     };
-    Table { name: v.name.clone(), oid: v.oid, columns: v.columns.iter().map(column).collect(), unique: vec![], indexes: vec![], checks: vec![], fkeys: vec![], comments: Default::default(), parents: vec![], partition_by: None, bound: None, pk_invalid: false, options: vec![], replident: 'd', matview: None }
+    Table { name: v.name.clone(), oid: v.oid, columns: v.columns.iter().map(column).collect(), unique: vec![], indexes: vec![], checks: vec![], fkeys: vec![], comments: Default::default(), parents: vec![], partition_by: None, bound: None, pk_invalid: false, options: vec![], replident: 'd', unlogged: false, foreign: None, matview: None }
 }
 
 /// The columns a condition refers to: is it NEW, the column's name (None:
@@ -330,6 +330,18 @@ pub fn create(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, s
         TargetRel::Table(t) => {
             if t.matview.is_some() {
                 return Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("relation \"{}\" cannot have triggers", s.table)).with_detail("This operation is not supported for materialized views."));
+            }
+            if t.foreign.is_some() {
+                let foreign = |d: &str| Err(PgError::new(code::WRONG_OBJECT_TYPE, format!("\"{}\" is a foreign table", crate::names::bare(&s.table))).with_detail(d));
+                if instead {
+                    return foreign("Foreign tables cannot have INSTEAD OF triggers.");
+                }
+                if s.constraint {
+                    return foreign("Foreign tables cannot have constraint triggers.");
+                }
+                if !s.referencing.is_empty() {
+                    return foreign("Triggers on foreign tables cannot have transition tables.");
+                }
             }
             if instead {
                 return Err(wrong("Tables cannot have INSTEAD OF triggers."));
@@ -530,7 +542,7 @@ pub fn drop(storage: &Storage, txn: &Txn, cat: &Catalog, name: &str, table: &str
         Ok(t) => {
             if t.inherited != 0 {
                 let above = cat.triggers.values().flat_map(|l| l.iter()).find(|g| g.oid == t.inherited);
-                let what = |g: &Trigger| format!("trigger {} on table {}", quote_ident(&g.def.name), relation(cat, g.rel).map_or(String::new(), |r| crate::names::shown(r.0)));
+                let what = |g: &Trigger| format!("trigger {} on table {}", g.def.name, relation(cat, g.rel).map_or(String::new(), |r| crate::names::shown(r.0)));
                 let up = above.map(what).unwrap_or_default();
                 return Err(PgError::new("2BP01", format!("cannot drop {} because {up} requires it", what(t))).with_hint(format!("You can drop {up} instead.")));
             }
@@ -656,7 +668,7 @@ pub fn using_column<'c>(cat: &'c Catalog, rel: u32, column: &str) -> Vec<&'c Tri
 /// "trigger x on table y"
 pub fn describe(cat: &Catalog, t: &Trigger) -> String {
     let table = relation(cat, t.rel).map_or("", |r| r.0);
-    format!("trigger {} on {} {}", quote_ident(&t.def.name), if cat.views.contains_key(table) { "view" } else { "table" }, crate::names::shown(table))
+    format!("trigger {} on {} {}", t.def.name, if cat.views.contains_key(table) { "view" } else { "table" }, crate::names::shown(table))
 }
 
 /// A column of the table has a new name

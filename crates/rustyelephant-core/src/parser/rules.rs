@@ -5,7 +5,7 @@
 
 use super::{Parser, Token};
 use crate::ast::{CreateRuleStmt, RuleEvent, Statement};
-use crate::error::{PgError, PgResult, code};
+use crate::error::PgResult;
 
 impl Parser<'_> {
     /// After CREATE [OR REPLACE], which is at `start` of the text
@@ -56,7 +56,12 @@ impl Parser<'_> {
         let begins = match self.peek() {
             Token::Word(w) => match w.as_str() {
                 "select" | "values" | "table" | "with" | "insert" | "update" | "delete" => true,
-                "notify" => return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "NOTIFY as the action of a rule is not implemented yet")),
+                "notify" => {
+                    self.next();
+                    let channel = self.ident()?;
+                    let payload = if self.eat(&Token::Comma) { Some(self.sconst()?) } else { None };
+                    return Ok(Statement::Notify { channel, payload });
+                }
                 _ => false,
             },
             Token::LParen => true,

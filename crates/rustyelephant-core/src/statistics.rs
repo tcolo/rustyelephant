@@ -587,7 +587,8 @@ pub fn analyze(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
     crate::names::enter(cat, info);
     let target = target(info);
     // (std_typanalyze() asks for 300 rows for each value to keep)
-    let wanted = (300 * target.max(crate::statext::largest_target(cat, t.oid, target))).max(100);
+    let most = t.columns.iter().map(|c| c.tuning.target.map_or(target, |n| n as usize)).max().unwrap_or(target);
+    let wanted = (300 * most.max(crate::statext::largest_target(cat, t.oid, target))).max(100);
     let mut found: Vec<ColumnStats> = Vec::new();
     let old = of(storage, txn, t.oid)?;
     let (mut tuples, mut pages) = (0.0, 0);
@@ -639,7 +640,16 @@ fn columns_of(t: &Table, only: &[String], rows: &[Row], total: f64, target: usiz
             continue;
         }
         crate::interrupt::check_for_interrupts()?;
-        out.extend(column(&c.name, &c.ty, rows.iter().map(|r| r.get(i).unwrap_or(&Datum::Null)), rows.len(), total, target, inherited, false));
+        // examine_attribute(): 0 is none
+        let target = c.tuning.target.map_or(target, |n| n as usize);
+        if target == 0 {
+            continue;
+        }
+        let mut made = column(&c.name, &c.ty, rows.iter().map(|r| r.get(i).unwrap_or(&Datum::Null)), rows.len(), total, target, inherited, false);
+        if let (Some(s), Some(n)) = (&mut made, c.tuning.distinct(inherited)) {
+            s.distinct = n as _;
+        }
+        out.extend(made);
     }
     Ok(out)
 }

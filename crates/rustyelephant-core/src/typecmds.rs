@@ -928,12 +928,12 @@ fn alter_attributes(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
         let told: Vec<String> = users
             .iter()
             .map(|u| match u {
-                User::DomainCheck(_, c, _) => format!("constraint {}", pgcat::quote_identifier(c)),
-                User::Check(t, c, _) => format!("constraint {} on table {}", pgcat::quote_identifier(c), names::shown(t)),
+                User::DomainCheck(_, c, _) => format!("constraint {}", c),
+                User::Check(t, c, _) => format!("constraint {} on table {}", c, names::shown(t)),
                 User::View(v) => format!("view {}", names::shown(v)),
             })
             .collect();
-        let what = format!("column {} of composite type {}", pgcat::quote_identifier(name), t.shown());
+        let what = format!("column {} of composite type {}", name, t.shown());
         if !cascade {
             let lines = told.iter().map(|u| format!("{u} depends on {what}")).collect();
             return Err(PgError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot drop {what} because other objects depend on it"))

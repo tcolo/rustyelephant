@@ -40,6 +40,11 @@ pub const DEPTH: &str = "\0*DEPTH*";
 
 /// What transformExpr() needs from the query being analyzed
 pub trait ParseState {
+    /// Is a column so many levels up one of the query itself? (OLD and NEW
+    /// of a rule)
+    fn of_own_level(&self, _levels_up: usize) -> bool {
+        false
+    }
     /// transformColumnRef(): a Var (or the error PostgreSQL reports)
     fn column_ref(&mut self, parts: &[String]) -> PgResult<Node>;
     /// column_ref() is next for this, and it is at `loc` in the text
@@ -1540,16 +1545,35 @@ impl Transformer<'_> {
             rexprs.push(self.transform_expr(x)?);
         }
         let mut result: Option<Node> = None;
-        // column defaults have no Vars, so every element is a non-Var
-        if rexprs.len() > 1 {
+        // contain_vars_of_level(): columns are compared one by one, so that
+        // there can be an array of constants
+        let ps = &self.ps;
+        let is_var: Vec<bool> = rexprs
+            .iter()
+            .map(|n| {
+                let mut found = false;
+                n.clone().map(&mut |x| {
+                    found |= match x {
+                        Node::Var { levels_up, .. } => *levels_up == 0 || ps.of_own_level(*levels_up),
+                        Node::Bound { expr, .. } => matches!(expr, crate::plan::BExpr::Column(_)),
+                        _ => false,
+                    };
+                    None
+                });
+                found
+            })
+            .collect();
+        if is_var.iter().filter(|v| !**v).count() > 1 {
             let mut all = vec![lexpr.clone()];
-            all.extend(rexprs.iter().cloned());
+            all.extend(rexprs.iter().zip(&is_var).filter(|x| !*x.1).map(|x| x.0.clone()));
             if let Ok(scalar) = self.select_common_type(&all, "IN", &[]) {
                 let ok = all.iter().all(|n| can_coerce_type(expr_type(n), scalar, CoercionContext::Implicit));
                 let array_ty = if ok && scalar != pgcat::RECORDOID { pgcat::get_array_type(scalar) } else { 0 };
                 if array_ty != 0 {
                     let mut elems = Vec::new();
-                    for r in rexprs.drain(..) {
+                    let (vars, others): (Vec<_>, Vec<_>) = std::mem::take(&mut rexprs).into_iter().zip(is_var).partition(|x| x.1);
+                    rexprs = vars.into_iter().map(|x| x.0).collect();
+                    for (r, _) in others {
                         elems.push(self.coerce_to_common_type(r, scalar, "IN")?);
                     }
                     let a = Node::ArrayExpr { array_ty, elem_ty: scalar, elements: elems, multidims: false };
