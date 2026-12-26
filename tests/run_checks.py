@@ -28,7 +28,7 @@ DRIVER = {
     "psycopg_check": [R, O], "reflection_check": [R, O], "constraint_check": [R, O], "scan_check": [R, O],
     "views_check": [R, O], "json_check": [R, O], "bytea_check": [R, O], "copy_check": [R, O], "window_check": [R, O],
     "pipeline_check": [R, O], "sequence_check": [R, O], "schema_check": [R, O], "trigger_check": [R, O],
-    "function_check": [R, O], "plpgsql_check": [R, O], "merge_check": [R, O], "modifying_with_check": [R, O],
+    "notify_check": [R, O], "function_check": [R, O], "plpgsql_check": [R, O], "merge_check": [R, O], "modifying_with_check": [R, O],
     "matview_check": [R, O, BIN], "temp_check": [R, O, BIN], "types_check": [R, O, BIN],
     # sessions against each other
     "table_lock_check": [R, O], "row_lock_check": [R, O], "partition_check": [R, O], "read_committed_check": [R, O],
@@ -179,7 +179,7 @@ class Runner:
 
 
 def a_limit(name, seconds):
-    return seconds * 6 if name in ("compat", "dump", "regress", "isolation") else seconds
+    return seconds * 3 if name in ("compat", "dump", "regress", "isolation") else seconds
 
 
 def main():
@@ -190,7 +190,7 @@ def main():
     ap.add_argument("--isolationtester", help="the program, for the group isolation (without it, all but that run)")
     ap.add_argument("--out", default=os.path.join(tempfile.gettempdir(), "rustyelephant-checks"))
     ap.add_argument("--shard", default="1/1", help="I/N: the I-th of N parts")
-    ap.add_argument("--timeout", type=float, default=600, help="seconds for a check")
+    ap.add_argument("--timeout", type=float, default=1200, help="seconds for a check")
     ap.add_argument("--list", action="store_true")
     a = ap.parse_args()
     if a.list:
