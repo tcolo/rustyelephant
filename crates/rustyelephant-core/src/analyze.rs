@@ -187,6 +187,8 @@ pub struct SessionInfo {
     pub txn_snapshot: Option<(u64, u64)>,
     /// in the body of a function: the names of its arguments
     pub fn_args: Option<std::sync::Arc<crate::functions::FnArgs>>,
+    /// in a transaction block
+    pub in_block: bool,
     /// what the functions called by the running statement share
     pub calls: std::sync::Arc<crate::functions::Calls>,
     /// its temporary relations

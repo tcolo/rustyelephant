@@ -384,7 +384,7 @@ static OWN: &[RelDef] = &[
     rel!(PC, "pg_ts_dict", 3600, 'r', "oid oid, dictname name, dictnamespace oid, dictowner oid, dicttemplate oid, dictinitoption text"),
     rel!(PC, "pg_ts_config", 3602, 'r', "oid oid, cfgname name, cfgnamespace oid, cfgowner oid, cfgparser oid"),
     rel!(PC, "pg_transform", 3576, 'r', "oid oid, trftype oid, trflang oid, trffromsql regproc, trftosql regproc"),
-    rel!(PC, "pg_subscription", 6100, 'r', "oid oid, subdbid oid, subskiplsn text, subname name, subowner oid, subenabled boolean, subbinary boolean, substream \"char\", subtwophasestate \"char\", subdisableonerr boolean, subpasswordrequired boolean, subrunasowner boolean, subfailover boolean, subretaindeadtuples boolean, submaxretention integer, subretentionactive boolean, subserver oid, subconninfo text, subslotname name, subsynccommit text, subwalrcvtimeout text, subpublications text[], suborigin text"),
+    rel!(PC, "pg_subscription", 6100, 'r', "oid oid, subdbid oid, subskiplsn pg_lsn, subname name, subowner oid, subenabled boolean, subbinary boolean, substream \"char\", subtwophasestate \"char\", subdisableonerr boolean, subpasswordrequired boolean, subrunasowner boolean, subfailover boolean, subretaindeadtuples boolean, submaxretention integer, subretentionactive boolean, subserver oid, subconninfo text, subslotname name, subsynccommit text, subwalrcvtimeout text, subpublications text[], suborigin text"),
     rel!(PC, "pg_opfamily", 2753, 'r', "oid oid, opfmethod oid, opfname name, opfnamespace oid, opfowner oid"),
     rel!(PC, "pg_operator", 2617, 'r', "oid oid, oprname name, oprnamespace oid, oprowner oid, oprkind \"char\", oprcanmerge boolean, oprcanhash boolean, oprleft oid, oprright oid, oprresult oid, oprcom oid, oprnegate oid, oprcode regproc, oprrest regproc, oprjoin regproc"),
     rel!(PC, "pg_largeobject_metadata", 2995, 'r', "oid oid, lomowner oid, lomacl aclitem[]"),
@@ -1330,12 +1330,13 @@ fn shipped(def: &RelDef) -> &'static [Row] {
         ("pg_description", include_str!("pgcat/rows/pg_description.tsv")),
         // (the pseudo-types)
         ("pg_type", include_str!("pgcat/rows/pg_type.tsv")),
+        ("pg_conversion", include_str!("pgcat/rows/pg_conversion.tsv")),
         ("sql_features", include_str!("pgcat/rows/sql_features.tsv")),
         ("sql_implementation_info", include_str!("pgcat/rows/sql_implementation_info.tsv")),
         ("sql_parts", include_str!("pgcat/rows/sql_parts.tsv")),
         ("sql_sizing", include_str!("pgcat/rows/sql_sizing.tsv")),
     ];
-    static ROWS: [OnceLock<Vec<Row>>; 15] = [const { OnceLock::new() }; 15];
+    static ROWS: [OnceLock<Vec<Row>>; 16] = [const { OnceLock::new() }; 16];
     let Some(k) = FILES.iter().position(|f| f.0 == def.name) else { return &[] };
     ROWS[k].get_or_init(|| {
         let cols = columns(def);
@@ -1981,6 +1982,9 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                     _ => {}
                 }
             }
+            for x in &cat.subscriptions {
+                x.comment.iter().for_each(|c| d(x.oid, 6100, 0, c));
+            }
             for x in &cat.statexts {
                 x.comment.iter().for_each(|c| d(x.oid, 3381, 0, c));
             }
@@ -2280,6 +2284,7 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
             }
             cat.foreign.servers.iter().for_each(|s| dep(1417, s.oid, 2328, s.wrapper, 0, "n"));
             cat.foreign.mappings.iter().for_each(|m| dep(1418, m.oid, 1417, m.server, 0, "n"));
+            cat.subscriptions.iter().filter(|s| s.server != 0).for_each(|s| dep(6100, s.oid, 1417, s.server, 0, "n"));
             for tb in cat.tables.values() {
                 tb.foreign.iter().for_each(|f| dep(1259, tb.oid, 1417, f.server, 0, "n"));
             }
@@ -3369,6 +3374,36 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 }
             }
         }
+        (PC, "pg_subscription") => {
+            for s in &cat.subscriptions {
+                let maybe = |x: &Option<String>| x.as_ref().map_or(Datum::Null, t);
+                push(vec![
+                    ("oid", o(s.oid)),
+                    ("subdbid", o(DATABASE_OID)),
+                    ("subskiplsn", Datum::Basic(crate::adt::basic::Basic::Lsn(s.skip))),
+                    ("subname", t(&s.name)),
+                    ("subowner", o(cat.sec.owner(crate::acl::CLASS_SUBSCRIPTION, s.oid))),
+                    ("subenabled", b(s.enabled)),
+                    ("subbinary", b(s.binary)),
+                    ("substream", t(s.streaming.to_string())),
+                    ("subtwophasestate", t(s.two_phase.to_string())),
+                    ("subdisableonerr", b(s.disable_on_error)),
+                    ("subpasswordrequired", b(s.password_required)),
+                    ("subrunasowner", b(s.run_as_owner)),
+                    ("subfailover", b(s.failover)),
+                    ("subretaindeadtuples", b(s.retain_dead_tuples)),
+                    ("submaxretention", i4(s.max_retention as i64)),
+                    ("subretentionactive", b(s.retention_active)),
+                    ("subserver", o(s.server)),
+                    ("subconninfo", maybe(&s.conninfo)),
+                    ("subslotname", maybe(&s.slot)),
+                    ("subsynccommit", t(&s.synchronous_commit)),
+                    ("subwalrcvtimeout", t(&s.receiver_timeout)),
+                    ("subpublications", ArrayVal::new(s.publications.iter().map(t).collect(), &DataType::Text)),
+                    ("suborigin", t(&s.origin)),
+                ]);
+            }
+        }
         (PC, "pg_publication") => {
             for p in &cat.publications {
                 push(vec![
@@ -3701,6 +3736,8 @@ pub enum CatFunc {
     /// the functions of text search that need a configuration
     TextSearch(crate::tsearch::Func),
     DescribeObject,
+    /// the row of a function in sysfuncs.rs
+    RecordOf(u32),
     MyTempSchema,
     IsOtherTempSchema,
     FormatType,
@@ -3863,6 +3900,10 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
         },
         F::MyTempSchema => o(cat.schemas.get(&sess.temp.schema).map_or(0, |s| s.oid)),
         F::IsOtherTempSchema => b(cat.schemas.iter().any(|(n, s)| s.oid == oid_arg(0) && names::is_temp(n) && *n != sess.temp.schema)),
+        F::RecordOf(f) => {
+            let desc = crate::sysfuncs::columns(f).unwrap_or_default().iter().map(|(n, t)| (n.to_string(), t.clone())).collect();
+            crate::types::RecordVal::datum(crate::objectaddress::call(f, cat, sess, &args)?, std::sync::Arc::new(desc))
+        }
         F::DescribeObject => crate::objectaddress::describe(cat, sess, oid_arg(0), oid_arg(1), args[2].as_i64().unwrap_or(0) as i32).map_or(Datum::Null, t),
         F::TextSearch(f) => crate::tsearch::call(f, &args, ctx)?,
         F::OpObjectIsVisible { class } => {
@@ -4318,6 +4359,9 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                     "" => s.reset(),
                     "table" => s.reset_relation(oid_arg(0)),
                     "function" => s.reset_function(oid_arg(0)),
+                    "subscription" if args[0].is_null() => s.reset_subscriptions(None, sess.seq.as_ref().map_or(0, |x| x.db.storage.alloc_oid())),
+                    "subscription" if oid_arg(0) == 0 => return pg_err!(code::INVALID_PARAMETER_VALUE, "invalid subscription OID 0"),
+                    "subscription" => s.reset_subscriptions(Some(oid_arg(0)), 0),
                     "shared" => crate::sysfuncs::reset_shared(sess, args[0].to_text())?,
                     "slru" => crate::sysfuncs::reset_shared(sess, Some("slru".into()))?,
                     _ => {}

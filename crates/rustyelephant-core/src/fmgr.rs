@@ -682,6 +682,9 @@ static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
     ("pg_type_is_visible", C::TypeIsVisible, Declared),
     ("pg_function_is_visible", C::FunctionIsVisible, Declared),
     ("pg_describe_object", C::DescribeObject, Declared),
+    ("pg_get_object_address", C::RecordOf(3954), Declared),
+    ("pg_identify_object", C::RecordOf(3839), Declared),
+    ("pg_identify_object_as_address", C::RecordOf(3382), Declared),
     // to_tsany.c, wparser.c, dict.c
     ("ts_match_tq", C::TextSearch(Ts::Match { words: false }), Declared),
     ("ts_match_tt", C::TextSearch(Ts::Match { words: true }), Declared),
@@ -851,6 +854,7 @@ static CAT_TABLE: &[(&str, CatFunc, ArgMode)] = &[
     ("pg_stat_have_stats", C::HaveStatistics, Declared),
     ("pg_stat_reset", C::ResetStatistics(""), Declared),
     ("pg_stat_reset_single_table_counters", C::ResetStatistics("table"), Declared),
+    ("pg_stat_reset_subscription_stats", C::ResetStatistics("subscription"), Declared),
     ("pg_stat_reset_single_function_counters", C::ResetStatistics("function"), Declared),
     ("pg_stat_clear_snapshot", C::ResetStatistics("none"), Declared),
     ("pg_stat_force_next_flush", C::ResetStatistics("none"), Declared),

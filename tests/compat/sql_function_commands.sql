@@ -1,0 +1,22 @@
+-- Commands that define things in SQL functions
+set check_function_bodies=on;
+create function ddl1() returns int language sql as 'create table made(a int); select 1';
+select ddl1(); select * from made;
+set check_function_bodies=off;
+create function ddl2() returns bigint language sql as 'insert into made values (1),(2); alter table made add b text default ''x''; update made set b = b||a; create index on made(b); select count(b) from made;';
+select ddl2(), ddl2(); select ddl2(); select * from made;
+create function ddl3() returns int language sql as 'drop table made; select a from made';
+select ddl3(); 
+create function ddl4() returns void language sql stable as 'drop table made';
+select ddl4(); 
+create function ddl5() returns int language sql as 'drop table made'; select ddl5();
+create function ddl6(int) returns void language sql as 'create role ddl_role; grant select on made to ddl_role; comment on table made is ''c''; insert into made values ($1); create view madev as select * from made; drop role ddl_role;';
+create table made(a int); select ddl6(3); select ddl6(3); select * from madev;
+create procedure ddl7(n int) language sql as 'create table made2 as select g from generate_series(1,n) g; insert into made2 values (n+1);';
+call ddl7(3); select * from made2; 
+begin; select ddl5(); rollback; select count(*) from made;
+create table outer_t(a int); insert into outer_t values (1),(2);
+create function ddl8(int) returns int language sql as 'create table made3(a int); insert into made3 values ($1); alter table made3 add b int default 7; update made3 set a=a+b; insert into outer_t select a from made3; drop table made3; select $1';
+select a, ddl8(a) from outer_t order by a; select * from outer_t order by a;
+drop view madev; drop table if exists made, made2, outer_t cascade;
+drop function if exists ddl1(), ddl2(), ddl3(), ddl4(), ddl5(), ddl6(int), ddl8(int); drop procedure ddl7(int);

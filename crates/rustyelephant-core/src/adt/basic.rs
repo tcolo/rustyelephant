@@ -711,7 +711,7 @@ fn tid_in(str: &str) -> PgResult<(u32, u16)> {
     Ok((block, v as u16))
 }
 
-fn lsn_in(str: &str) -> PgResult<u64> {
+pub(crate) fn lsn_in(str: &str) -> PgResult<u64> {
     let part = |s: &str| (1..=8).contains(&s.len()).then_some(s).filter(|s| s.bytes().all(|c| c.is_ascii_hexdigit())).and_then(|s| u64::from_str_radix(s, 16).ok());
     str.split_once('/').and_then(|(a, b)| Some(part(a)? << 32 | part(b)?)).ok_or_else(|| invalid("pg_lsn", str))
 }

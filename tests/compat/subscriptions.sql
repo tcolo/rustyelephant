@@ -1,0 +1,51 @@
+-- Subscriptions, as far as they do without a publisher
+create role sub_a; create role sub_b; grant pg_create_subscription to sub_a; grant create on database postgres to sub_a;
+create subscription s1 connection 'dbname=x' publication p, q with (connect=false);
+create subscription s1 connection 'dbname=x' publication p with (connect=false);
+create subscription s2 connection 'x' publication p with (connect=false);
+create subscription s2 connection 'dbname = ''a b' publication p with (connect=false);
+create subscription s2 connection 'dbname = ''a \'' b''  host=c\ d' publication p with (connect=false, slot_name=none, origin=NONE, streaming=off, two_phase, failover=1, binary=on, synchronous_commit=remote_apply, wal_receiver_timeout='30s', run_as_owner, password_required=false);
+create subscription s3 connection 'nope=1' publication p with (connect=false);
+create subscription s3 connection '' publication p with (connect=false, connect=true);
+create subscription s3 connection '' publication p with (connect=2);
+create subscription s3 connection '' publication p with (connect=false, slot_name='Bad Name');
+create subscription s3 connection '' publication p with (connect=false, slot_name=pg_conflict_detection);
+create subscription s3 connection '' publication p with (connect=false, slot_name='a123456789012345678901234567890123456789012345678901234567890123');
+create subscription s3 connection '' publication p with (connect=false, refresh=false);
+create subscription s3 connection '' publication p with (connect=false, streaming=1.5);
+create subscription s3 connection '' publication p with (connect=false, retain_dead_tuples, max_retention_duration=10);
+create subscription s3 connection '' publication p with (connect=false, wal_receiver_timeout='3 parsecs');
+create subscription s3 connection '' publication p with (connect=false, max_retention_duration=99999999999);
+create subscription s3 connection '' publication p with (connect=false, lsn='0/1');
+create subscription s3 server nowhere publication p with (connect=false);
+create subscription "S u" connection '' publication "P u", "q,r", "s""t" with (connect=false);
+select subname, subskiplsn, subenabled, subbinary, substream, subtwophasestate, subdisableonerr, subpasswordrequired, subrunasowner, subfailover, subretaindeadtuples, submaxretention, subretentionactive, subserver, subconninfo, subslotname, subsynccommit, subwalrcvtimeout, subpublications, suborigin, pg_get_userbyid(subowner) from pg_subscription order by subname;
+\dRs+
+\dRs s*
+comment on subscription s1 is 'one'; comment on subscription nope is 'x';
+select subname, obj_description(oid,'pg_subscription') from pg_subscription order by 1;
+alter subscription s1 set (slot_name=other, streaming=on, disable_on_error=true, origin='none');
+alter subscription s1 set (slot_name=none, two_phase=false);
+alter subscription s1 set (two_phase=true); alter subscription s1 set (enabled=true);
+alter subscription s1 set (refresh=false); alter subscription s1 set ();
+alter subscription s1 enable; alter subscription s1 set (slot_name=none); alter subscription s1 set (failover); alter subscription s1 set (two_phase=false);
+alter subscription s1 set (max_retention_duration=5); alter subscription s1 disable;
+alter subscription s1 add publication r with (refresh=false); alter subscription s1 add publication p, r with (refresh=false);
+alter subscription s1 drop publication q, r with (refresh=false); alter subscription s1 drop publication z with (refresh=false); alter subscription s1 drop publication p with (refresh=false);
+alter subscription s1 set publication a, b, a with (refresh=false); alter subscription s1 set publication a, b with (refresh=false); alter subscription s1 set publication c; 
+alter subscription s1 set publication c with (copy_data=false, refresh); alter subscription s1 add publication c; alter subscription s1 drop publication a;
+alter subscription s1 refresh publication; alter subscription s1 refresh sequences; alter subscription s1 refresh publication with (refresh=false);
+alter subscription s1 skip (lsn='1/ABCDEF'); alter subscription s1 skip (lsn='x'); alter subscription s1 skip (lsn='0/0'); alter subscription s1 skip (slot_name=x);
+alter subscription s1 connection 'port=1 user=me'; alter subscription s1 connection 'port'; alter subscription s1 server nowhere;
+alter subscription s1 rename to s2; alter subscription s1 rename to s9; alter subscription s9 owner to sub_b; alter subscription s9 owner to sub_b; alter subscription nope owner to sub_b; alter subscription s9 owner to nobody_there;
+\dRs+ s9
+begin; drop subscription s9; rollback; begin; alter subscription s9 set (failover=false); rollback; begin; alter subscription s9 rename to s10; alter subscription s10 disable; select subname from pg_subscription order by 1; rollback;
+do $$ begin drop subscription s9; end $$;
+set role sub_b; select subname from pg_subscription order by 1; select subconninfo from pg_subscription; alter subscription s9 disable; alter subscription s2 disable; alter subscription s9 rename to s1; create subscription s4 connection '' publication p with (connect=false); comment on subscription s2 is 'x';
+set role sub_a; create subscription s4 connection '' publication p with (connect=false); create subscription s4 connection 'password=x' publication p with (connect=false, slot_name=none, password_required=false); create subscription s4 connection 'password=x' publication p with (connect=false, slot_name=none); alter subscription s4 connection 'dbname=x'; alter subscription s4 set (password_required=false); alter subscription s4 owner to sub_b; drop subscription s4; reset role;
+select pg_stat_reset_subscription_stats(oid) from pg_subscription where subname='s9'; select pg_stat_reset_subscription_stats(0); select subname, apply_error_count, confl_insert_exists, stats_reset is null from pg_stat_subscription_stats order by 1;
+drop role sub_b; drop owned by sub_b; reassign owned by sub_b to postgres; select subname, pg_get_userbyid(subowner) from pg_subscription order by 1;
+drop subscription if exists nope; drop subscription nope; drop subscription s2; 
+alter subscription s9 disable; alter subscription s9 set (slot_name=none); drop subscription s9; alter subscription "S u" set (slot_name=none); drop subscription "S u" cascade;
+alter subscription s3 set (slot_name=none); drop subscription s3;
+revoke create on database postgres from sub_a; drop role sub_a, sub_b; select count(*) from pg_subscription;

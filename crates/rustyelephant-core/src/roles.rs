@@ -15,7 +15,7 @@ use crate::engine::{Database, ExecResult, catalog_insert};
 use crate::error::{PgError, PgResult, code};
 use crate::names;
 use crate::pg_err;
-use crate::pgcat::{format_type_be, quote_identifier};
+use crate::pgcat::format_type_be;
 use crate::pgtype::{pack, unpack};
 use crate::storage::{CATALOG_TREE, Storage, Txn, WriteMode};
 use crate::types::{DataType, Datum};
@@ -589,7 +589,7 @@ impl Run<'_> {
         left.members.retain(|m| !of(m));
         for g in gone.iter() {
             if g.oid < crate::pgcat::FIRST_NORMAL_OID {
-                return pg_err!(code::DEPENDENT_OBJECTS_STILL_EXIST, "cannot drop role {} because it is required by the database system", quote_identifier(&g.name));
+                return pg_err!(code::DEPENDENT_OBJECTS_STILL_EXIST, "cannot drop role {} because it is required by the database system", &g.name);
             }
             let used = dependents(cat, &left, g.oid);
             if !used.is_empty() {
@@ -1057,7 +1057,7 @@ impl Run<'_> {
         sec.check_can_set_role(me, new)?;
         for r in &ids {
             if *r < crate::pgcat::FIRST_NORMAL_OID {
-                return pg_err!(code::DEPENDENT_OBJECTS_STILL_EXIST, "cannot reassign ownership of objects owned by role {} because they are required by the database system", quote_identifier(&sec.role_name(*r)));
+                return pg_err!(code::DEPENDENT_OBJECTS_STILL_EXIST, "cannot reassign ownership of objects owned by role {} because they are required by the database system", &sec.role_name(*r));
             }
             let mut mine: Vec<(u32, u32)> = sec.rights.iter().filter(|x| x.1.owner == *r).map(|x| *x.0).collect();
             mine.sort_unstable();
@@ -1080,7 +1080,7 @@ impl Run<'_> {
                 return Err(refused("drop objects", format!("Only roles with privileges of role \"{}\" may drop objects owned by it.", cat.sec.role_name(*x))));
             }
             if *x < crate::pgcat::FIRST_NORMAL_OID {
-                return pg_err!(code::DEPENDENT_OBJECTS_STILL_EXIST, "cannot drop objects owned by role {} because they are required by the database system", quote_identifier(&cat.sec.role_name(*x)));
+                return pg_err!(code::DEPENDENT_OBJECTS_STILL_EXIST, "cannot drop objects owned by role {} because they are required by the database system", &cat.sec.role_name(*x));
             }
         }
         for role in &ids {
@@ -1273,6 +1273,7 @@ fn target(cat: &Catalog, class: u32, oid: u32) -> Option<Target> {
         }
         CLASS_WRAPPER => of(Kind::ForeignDataWrapper, &cat.foreign.wrapper(oid)?.name),
         CLASS_SERVER => of(Kind::ForeignServer, &cat.foreign.server(oid)?.name),
+        CLASS_SUBSCRIPTION => of(Kind::Subscription, &cat.subscriptions.iter().find(|p| p.oid == oid)?.name),
         CLASS_PUBLICATION => of(Kind::Publication, &cat.publications.iter().find(|p| p.oid == oid)?.name),
         CLASS_SCHEMA => of(Kind::Schema, cat.schemas.iter().find(|s| s.1.oid == oid)?.0),
         CLASS_DATABASE => of(Kind::Database, &cat.sec.database),
@@ -1487,10 +1488,10 @@ fn describe(cat: &Catalog, class: u32, oid: u32) -> String {
         CLASS_OPCLASS | CLASS_OPFAMILY => crate::opclasscmds::describe(cat, class == CLASS_OPCLASS, oid).unwrap_or_default(),
         CLASS_TSDICT | CLASS_TSCONFIG => crate::tsearch::objects::Class::of(class).and_then(|c| crate::tsearch::objects::describe(cat, c, oid)).unwrap_or_default(),
         CLASS_OPERATOR => format!("operator {}", crate::operatorcmds::format(oid).unwrap_or_default()),
-        CLASS_SCHEMA => format!("schema {}", cat.schemas.iter().find(|s| s.1.oid == oid).map_or(String::new(), |s| quote_identifier(s.0))),
+        CLASS_SCHEMA => format!("schema {}", cat.schemas.iter().find(|s| s.1.oid == oid).map_or(String::new(), |s| s.0.clone())),
         CLASS_WRAPPER | CLASS_SERVER => crate::foreign::describe(cat, class, oid).unwrap_or_default(),
-        CLASS_DATABASE => format!("database {}", quote_identifier(&cat.sec.database)),
-        _ => target(cat, class, oid).map_or(String::new(), |t| format!("{} {}", t.kind.word(), quote_identifier(&t.name))),
+        CLASS_DATABASE => format!("database {}", &cat.sec.database),
+        _ => target(cat, class, oid).map_or(String::new(), |t| format!("{} {}", t.kind.word(), &t.name)),
     }
 }
 
@@ -1546,7 +1547,7 @@ fn dependents(cat: &Catalog, sec: &Security, role: u32) -> Vec<String> {
         let columns = relation_key(cat, *oid).and_then(|k| relation_target(cat, &k)).map(|t| t.columns).unwrap_or_default();
         for (c, a) in &r.columns {
             if has(a, r.owner) {
-                out.push((*oid, *class, 1 + columns.iter().position(|x| x == c).unwrap_or(0), format!("privileges for column {} of {d}", quote_identifier(c))));
+                out.push((*oid, *class, 1 + columns.iter().position(|x| x == c).unwrap_or(0), format!("privileges for column {} of {d}", c)));
             }
         }
     }
@@ -1562,8 +1563,8 @@ fn dependents(cat: &Catalog, sec: &Security, role: u32) -> Vec<String> {
             'L' => "large objects",
             _ => "functions",
         };
-        let place = if d.schema == 0 { String::new() } else { cat.schemas.iter().find(|s| s.1.oid == d.schema).map_or(String::new(), |s| format!(" in schema {}", quote_identifier(s.0))) };
-        let what = format!("default privileges on new {new} belonging to role {}{place}", quote_identifier(&sec.role_name(d.role)));
+        let place = if d.schema == 0 { String::new() } else { cat.schemas.iter().find(|s| s.1.oid == d.schema).map_or(String::new(), |s| format!(" in schema {}", s.0)) };
+        let what = format!("default privileges on new {new} belonging to role {}{place}", &sec.role_name(d.role));
         if d.role == role {
             out.push((d.oid, 826, 0, format!("owner of {what}")));
         }
@@ -1575,7 +1576,7 @@ fn dependents(cat: &Catalog, sec: &Security, role: u32) -> Vec<String> {
         out.push((p.oid, 3256, 0, format!("target of {}", p.describe(cat))));
     }
     for m in sec.members.iter().filter(|m| m.grantor == role) {
-        out.push((m.oid, 1261, 0, format!("privileges for membership of role {} in role {}", quote_identifier(&sec.role_name(m.member)), quote_identifier(&sec.role_name(m.role)))));
+        out.push((m.oid, 1261, 0, format!("privileges for membership of role {} in role {}", &sec.role_name(m.member), &sec.role_name(m.role))));
     }
     // a column's sequence is made before its table
     let before: std::collections::HashMap<u32, u32> = cat.sequences.values().filter_map(|s| Some((s.oid, s.owner.as_ref()?.table_oid))).collect();
@@ -1986,7 +1987,7 @@ pub fn before(cat: &Catalog, info: &SessionInfo, stmt: &Statement) -> PgResult<(
             },
             CommentOn::Function(kind, f) => owns_function(*kind, f, false),
             // operatorcmds::comment() checks
-            CommentOn::Operator(_) | CommentOn::OpObject { .. } | CommentOn::Statistics(_) | CommentOn::Publication(_) | CommentOn::TextSearch(..) => Ok(()),
+            CommentOn::Operator(_) | CommentOn::OpObject { .. } | CommentOn::Statistics(_) | CommentOn::Publication(_) | CommentOn::Subscription(_) | CommentOn::TextSearch(..) => Ok(()),
             CommentOn::Type(t) | CommentOn::Domain(t) | CommentOn::DomainConstraint(_, t) => owns_type(t, false),
             CommentOn::Schema(n) => match cat.schemas.get(n) {
                 Some(s) if !sec.owns(me, CLASS_SCHEMA, s.oid) => Err(not_owner(Kind::Schema, n)),
@@ -2172,6 +2173,7 @@ pub fn clean(db: &Database, txn: &Txn, info: &SessionInfo) -> PgResult<()> {
             CLASS_OPCLASS => new.opclasses.classes.iter().any(|o| o.oid == *oid),
             CLASS_WRAPPER => new.foreign.wrapper(*oid).is_some(),
             CLASS_SERVER => new.foreign.server(*oid).is_some(),
+            CLASS_SUBSCRIPTION => new.subscriptions.iter().any(|p| p.oid == *oid),
             CLASS_PUBLICATION => new.publications.iter().any(|p| p.oid == *oid),
             CLASS_STATEXT => new.statexts.iter().any(|o| o.oid == *oid),
             CLASS_TSDICT | CLASS_TSCONFIG => new.tsearch.iter().any(|o| o.oid == *oid),

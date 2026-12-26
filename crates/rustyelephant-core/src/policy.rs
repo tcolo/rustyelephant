@@ -19,7 +19,6 @@ use crate::error::{PgError, PgResult, code};
 use crate::exec::{ExecCtx, eval};
 use crate::names;
 use crate::pg_err;
-use crate::pgcat::quote_identifier;
 use crate::pgtype::{pack, unpack};
 use crate::plan::BExpr;
 use crate::storage::{CATALOG_TREE, Storage, Txn, WriteMode};
@@ -186,7 +185,7 @@ impl Policy {
 
     /// "policy p on table t"
     pub fn describe(&self, cat: &Catalog) -> String {
-        format!("policy {} on table {}", quote_identifier(&self.name), cat.table_by_oid(self.rel).map_or(String::new(), |t| names::shown(&t.name)))
+        format!("policy {} on table {}", &self.name, cat.table_by_oid(self.rel).map_or(String::new(), |t| names::shown(&t.name)))
     }
 
     /// pg_get_expr() of polqual or polwithcheck

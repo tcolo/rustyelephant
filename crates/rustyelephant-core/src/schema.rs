@@ -283,7 +283,7 @@ struct Found<'a> {
 impl Found<'_> {
     fn describe(&self, o: &Object) -> String {
         match o {
-            Object::Schema(s) => format!("schema {}", crate::pgcat::quote_identifier(s)),
+            Object::Schema(s) => format!("schema {}", s),
             Object::Table(k) => relation_described(self.cat, k),
             Object::View(k) => format!("view {}", names::shown(k)),
             Object::Sequence(k) => format!("sequence {}", names::shown(k)),
@@ -299,12 +299,12 @@ impl Found<'_> {
             Object::Published(o, _) => crate::publication::describe(self.cat, 6106, *o).unwrap_or_default(),
             Object::Statistics(o) => crate::statext::by_oid(self.cat, *o).map_or(String::new(), |s| s.describe()),
             Object::Operator(o) => format!("operator {}", crate::operatorcmds::format(*o).unwrap_or_default()),
-            Object::Column(t, c) => format!("column {} of {}", crate::pgcat::quote_identifier(c), relation_described(self.cat, t)),
-            Object::Attribute(o, c) => format!("column {} of composite type {}", crate::pgcat::quote_identifier(c), crate::pgcat::format_type_be(*o)),
-            Object::Default(t, c) => format!("default value for column {} of {}", crate::pgcat::quote_identifier(c), relation_described(self.cat, t)),
-            Object::Constraint(t, c) => format!("constraint {} on table {}", crate::pgcat::quote_identifier(c), names::shown(t)),
+            Object::Column(t, c) => format!("column {} of {}", c, relation_described(self.cat, t)),
+            Object::Attribute(o, c) => format!("column {} of composite type {}", c, crate::pgcat::format_type_be(*o)),
+            Object::Default(t, c) => format!("default value for column {} of {}", c, relation_described(self.cat, t)),
+            Object::Constraint(t, c) => format!("constraint {} on table {}", c, names::shown(t)),
             Object::Index(t, i) => format!("index {}", names::shown(&names::beside(t, i))),
-            Object::Policy(t, p) => format!("policy {} on table {}", crate::pgcat::quote_identifier(p), names::shown(t)),
+            Object::Policy(t, p) => format!("policy {} on table {}", p, names::shown(t)),
             Object::Rule(t, r) => format!("rule {r} on {}", relation_described(self.cat, t)),
             Object::Part(d, _) => d.clone(),
         }
@@ -374,7 +374,7 @@ impl Found<'_> {
         let defaults = |seq: &str| {
             let of = |(t, ci): (String, usize)| {
                 let tb = &cat.tables[&t];
-                (tb.oid, Object::Part(format!("default value for column {} of table {}", crate::pgcat::quote_identifier(&tb.columns[ci].name), names::shown(&t)), Some(t)))
+                (tb.oid, Object::Part(format!("default value for column {} of table {}", &tb.columns[ci].name, names::shown(&t)), Some(t)))
             };
             crate::sequence::dependent_defaults(cat, seq).into_iter().map(of).collect::<Vec<_>>()
         };
@@ -412,7 +412,7 @@ impl Found<'_> {
                 // (a foreign key depends on the partitions of the table it references)
                 let up: Vec<&str> = cat.tables.get(k).map_or(vec![k.as_str()], |t| std::iter::once(t).chain(cat.ancestors(t)).map(|t| t.name.as_str()).collect());
                 for (c, fk) in up.into_iter().flat_map(|n| cat.referencing(n)).filter(|(c, f)| c.name != *k && f.from == 0) {
-                    v.push((c.oid, Object::Part(format!("constraint {} on table {}", crate::pgcat::quote_identifier(&fk.name), names::shown(&c.name)), Some(c.name.clone()))));
+                    v.push((c.oid, Object::Part(format!("constraint {} on table {}", &fk.name, names::shown(&c.name)), Some(c.name.clone()))));
                 }
                 let own = cat.tables.get(k).into_iter().flat_map(|t| &t.columns).filter_map(|c| c.seq.as_ref());
                 own.for_each(|s| v.extend(defaults(&s.name)));
@@ -562,6 +562,14 @@ pub fn drop_objects(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo,
     let mut found = Found { cat, info, seen: vec![], out: vec![] };
     for o in roots {
         found.visit(o.clone(), String::new());
+    }
+    // (shared objects do not go with others)
+    let kept = found.seen.iter().find_map(|o| match o {
+        Object::Server(s) => crate::subscription::uses_server(cat, *s).map(|s| (o, format!("subscription {}", &s.name))),
+        _ => None,
+    });
+    if let Some((o, s)) = kept {
+        return Err(PgError::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot drop {} because {s} depends on it", found.describe(o))).with_hint(format!("Drop {s} first.")));
     }
     let goes = |o: &Object| match o {
         // a multirange type goes with its range type
@@ -715,7 +723,7 @@ pub fn drop(db: &Database, txn: &Txn, cat: &Catalog, info: &SessionInfo, list: &
     let extra: Vec<&(Object, String)> = found.out.iter().rev().filter(|(o, _)| !matches!(o, Object::Schema(_)) && !goes(o)).collect();
     if !extra.is_empty() && !cascade {
         let what = match gone.as_slice() {
-            [n] => format!("cannot drop schema {} because other objects depend on it", crate::pgcat::quote_identifier(n)),
+            [n] => format!("cannot drop schema {} because other objects depend on it", n),
             _ => "cannot drop desired object(s) because other objects depend on them".to_string(),
         };
         let lines: Vec<String> = extra.iter().map(|(o, on)| format!("{} depends on {on}", found.describe(o))).collect();

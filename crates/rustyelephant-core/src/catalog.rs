@@ -600,6 +600,7 @@ pub struct Catalog {
     pub foreign: crate::foreign::Foreign,
     /// by age
     pub publications: Vec<crate::publication::Publication>,
+    pub subscriptions: Vec<crate::subscription::Subscription>,
     /// by the oid of a table: row-level security
     pub policies: BTreeMap<u32, std::sync::Arc<crate::policy::RowSecurity>>,
     /// by the oid of a table: the foreign keys (oid of the referencing table,

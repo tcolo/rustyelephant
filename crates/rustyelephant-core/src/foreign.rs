@@ -718,8 +718,8 @@ pub fn dependents(cat: &Catalog, o: &Object) -> Vec<(u32, Object)> {
 pub fn describe(cat: &Catalog, class: u32, oid: u32) -> Option<String> {
     let all = &cat.foreign;
     match class {
-        CLASS_WRAPPER => all.wrapper(oid).map(|w| format!("foreign-data wrapper {}", quote_identifier(&w.name))),
-        CLASS_SERVER => all.server(oid).map(|w| format!("server {}", quote_identifier(&w.name))),
+        CLASS_WRAPPER => all.wrapper(oid).map(|w| format!("foreign-data wrapper {}", &w.name)),
+        CLASS_SERVER => all.server(oid).map(|w| format!("server {}", w.name)),
         CLASS_MAPPING => all.mappings.iter().find(|m| m.oid == oid).map(|m| format!("user mapping for {} on server {}", user_name(cat, m.user), all.server(m.server).map_or("", |s| &s.name))),
         _ => None,
     }

@@ -7,6 +7,7 @@
 
 mod foreign;
 mod publication;
+mod subscription;
 mod rules;
 mod sqljson;
 
@@ -616,6 +617,8 @@ impl<'a> Parser<'a> {
                         CommentOn::Statistics(self.qualified_name()?)
                     } else if self.eat_kw("publication") {
                         CommentOn::Publication(self.ident()?)
+                    } else if self.eat_kw("subscription") {
+                        CommentOn::Subscription(self.ident()?)
                     } else if self.eat_kw("role") {
                         CommentOn::Role(self.role_id()?)
                     } else if self.eat_kw("schema") {
@@ -1299,6 +1302,9 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("publication") {
             return self.create_publication();
+        }
+        if self.eat_kw("subscription") {
+            return self.create_subscription();
         }
         if self.eat_kw("statistics") {
             return self.create_statistics();
@@ -2260,6 +2266,9 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("publication") {
             return self.alter_publication();
+        }
+        if self.eat_kw("subscription") {
+            return self.alter_subscription();
         }
         if self.eat_kw("statistics") {
             return self.alter_statistics();
@@ -4685,6 +4694,9 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("publication") {
             return self.drop_publication();
+        }
+        if self.eat_kw("subscription") {
+            return self.drop_subscription();
         }
         if self.eat_kw("policy") {
             let if_exists = self.eat_kw("if");

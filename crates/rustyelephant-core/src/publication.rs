@@ -19,7 +19,7 @@ use crate::names;
 use crate::nodes::{Node, expr_type};
 use crate::operatorcmds::{def_bool, def_string};
 use crate::pg_err;
-use crate::pgcat::{self, FIRST_NORMAL_OID, quote_identifier};
+use crate::pgcat::{self, FIRST_NORMAL_OID};
 use crate::pgtype::{pack, unpack};
 use crate::storage::{CATALOG_TREE, Storage, Txn, WriteMode};
 use crate::types::Datum;
@@ -1155,7 +1155,7 @@ pub fn check_identity(cat: &Catalog, t: &Table, update: bool) -> PgResult<()> {
 /// getObjectDescription() for the classes here
 pub fn describe(cat: &Catalog, class: u32, oid: u32) -> Option<String> {
     match class {
-        6104 => cat.publications.iter().find(|p| p.oid == oid).map(|p| format!("publication {}", quote_identifier(&p.name))),
+        6104 => cat.publications.iter().find(|p| p.oid == oid).map(|p| format!("publication {}", &p.name)),
         6106 => member(cat, oid).map(|(p, m)| m.describe(cat, p)),
         6237 => cat.publications.iter().find_map(|p| {
             let s = p.schemas.iter().find(|s| s.0 == oid)?;

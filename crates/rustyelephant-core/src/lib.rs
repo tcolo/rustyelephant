@@ -94,6 +94,7 @@ pub mod plpgsql;
 pub mod policy;
 pub mod foreign;
 pub mod publication;
+pub mod subscription;
 pub mod predtest;
 pub mod reindex;
 pub mod reloptions;

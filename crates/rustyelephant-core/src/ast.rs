@@ -38,6 +38,7 @@ pub enum Statement {
     Foreign(Box<ForeignStmt>),
     Publication(Box<PublicationStmt>),
     DropPublication { names: Vec<String>, if_exists: bool },
+    Subscription(Box<SubscriptionStmt>),
     Policy(Box<PolicyStmt>),
     /// CALL name(args): an Expr::Func
     Call(Box<Expr>),
@@ -1038,6 +1039,7 @@ pub enum CommentOn {
     OpObject { class: bool, name: String, method: String },
     Statistics(String),
     Publication(String),
+    Subscription(String),
     TextSearch(TsClass, String),
     /// TRIGGER name ON table
     Trigger(String, String),
@@ -1118,6 +1120,35 @@ pub enum PublicationCmd {
     Objects(PubAction, PublicationObjects),
     Rename(String),
     Owner(RoleSpec),
+}
+
+/// CREATE, ALTER, DROP and COMMENT ON SUBSCRIPTION
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubscriptionStmt {
+    pub name: String,
+    pub cmd: SubscriptionCmd,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SubSource {
+    Connection(String),
+    Server(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SubscriptionCmd {
+    Create { source: SubSource, publications: Vec<String>, options: Vec<(DefElem, Loc)> },
+    Options(Vec<(DefElem, Loc)>),
+    Source(SubSource),
+    /// ADD (Some(true)), DROP or SET (None) PUBLICATION
+    Publications { add: Option<bool>, publications: Vec<String>, options: Vec<(DefElem, Loc)> },
+    Refresh(Vec<(DefElem, Loc)>),
+    RefreshSequences,
+    Enable(bool),
+    Skip(Vec<(DefElem, Loc)>),
+    Rename(String),
+    Owner(RoleSpec),
+    Drop { if_exists: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

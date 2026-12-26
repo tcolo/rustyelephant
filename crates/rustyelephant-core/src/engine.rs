@@ -357,6 +357,13 @@ impl Database {
                 }
                 continue;
             }
+            if kind == "subscription" {
+                match crate::subscription::Subscription::load(&r) {
+                    Some(p) => cat.subscriptions.push(p),
+                    None => eprintln!("catalog: the definition of a subscription (oid {oid}) cannot be read; stored as: {sql}"),
+                }
+                continue;
+            }
             if kind == "statext" {
                 match crate::statext::load(oid, sql) {
                     Some(s) => cat.statexts.push(s),
@@ -476,6 +483,7 @@ impl Database {
         drop(full);
         cat.statexts.sort_by_key(|s| s.oid);
         cat.publications.sort_by_key(|s| s.oid);
+        cat.subscriptions.sort_by_key(|s| s.oid);
         cat.foreign.sort();
         cat.link_tables();
         cat.add_owned_sequences();
@@ -1220,6 +1228,8 @@ pub(crate) fn utility_inside(db: &Database, txn: &Txn, cat: &Catalog, info: &Ses
             Statement::Policy(s) => crate::policy::run(storage, txn, cat, info, s),
             Statement::Foreign(s) => crate::foreign::run(db, txn, cat, info, s, ri),
             Statement::Publication(s) => crate::publication::run(storage, txn, cat, info, s),
+            Statement::Subscription(s) => crate::subscription::run(db, txn, cat, info, s),
+            Statement::Comment { on: crate::ast::CommentOn::Subscription(name), text } => crate::subscription::comment(storage, txn, cat, info, name, text.clone().filter(|t| !t.is_empty())),
             Statement::DropPublication { names, if_exists } => crate::publication::drop(storage, txn, cat, info, names, *if_exists),
             Statement::Comment { on: crate::ast::CommentOn::Publication(name), text } => crate::publication::comment(storage, txn, cat, info, name, text.clone().filter(|t| !t.is_empty())),
             Statement::Comment { on: crate::ast::CommentOn::Policy(name, table), text } => crate::policy::comment(storage, txn, cat, name, table, text.as_deref().filter(|t| !t.is_empty())),
@@ -1573,6 +1583,7 @@ pub(crate) fn defines(stmt: &Statement) -> bool {
             | Statement::Policy(_)
             | Statement::Foreign(_)
             | Statement::Publication(_)
+            | Statement::Subscription(_)
             | Statement::DropPublication { .. }
             | Statement::CreateStats(_)
             | Statement::AlterStats { .. }
@@ -1871,6 +1882,7 @@ pub(crate) fn writes(s: &Statement) -> Option<&'static str> {
         Statement::Publication(p) if matches!(p.cmd, crate::ast::PublicationCmd::Create { .. }) => "CREATE PUBLICATION",
         Statement::Publication(_) => "ALTER PUBLICATION",
         Statement::DropPublication { .. } => "DROP PUBLICATION",
+        Statement::Subscription(s) => crate::subscription::tag(s),
         Statement::Policy(p) => match p.cmd {
             crate::ast::PolicyCmd::Create { .. } => "CREATE POLICY",
             crate::ast::PolicyCmd::Drop { .. } => "DROP POLICY",
@@ -2423,7 +2435,7 @@ impl Session {
         settings.insert("session_authorization".into(), user.to_string());
         let cursors: Arc<Mutex<Cursors>> = Default::default();
         let prepared: Arc<Mutex<PreparedStatements>> = Default::default();
-        let info = SessionInfo { prepared: prepared.clone(), query: "".into(), portal: None, reset_to: Default::default(), counted: Default::default(), activity: Default::default(), user: user.to_string(), me: Default::default(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default(), seq: Some(Arc::new(crate::sequence::SeqSession::new(db.clone()))), pid: 0, set_config: Default::default(), txn_snapshot: None, fn_args: None, calls: Default::default(), cursors: cursors.clone(), temp_files: Default::default(), portals: Default::default(), transitions: Default::default(), temp: Arc::new(names::Temporary { schema: format!("pg_temp_{}", db.free_slot()), ..Default::default() }) };
+        let info = SessionInfo { prepared: prepared.clone(), query: "".into(), portal: None, reset_to: Default::default(), counted: Default::default(), activity: Default::default(), user: user.to_string(), me: Default::default(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default(), seq: Some(Arc::new(crate::sequence::SeqSession::new(db.clone()))), pid: 0, set_config: Default::default(), txn_snapshot: None, fn_args: None, in_block: false, calls: Default::default(), cursors: cursors.clone(), temp_files: Default::default(), portals: Default::default(), transitions: Default::default(), temp: Arc::new(names::Temporary { schema: format!("pg_temp_{}", db.free_slot()), ..Default::default() }) };
         Session { db, late_notices: vec![], interrupt: Default::default(), txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, pending_copy: None, copy_buf: Vec::new(), copy_too_large: false, prepared, cursors, guc: None, identity: Default::default(), depth: 0, superuser: false, dest: None }
     }
 
@@ -3777,6 +3789,7 @@ impl Session {
         let mut info = self.info.clone();
         info.calls = calls;
         info.txn_snapshot = Some((txn.oxid, txn.snapshot()));
+        info.in_block = !self.autocommit_stmt;
         let db = self.db.clone();
         let storage = &db.storage;
         let cat = db.catalog(txn, &info)?;
@@ -8868,7 +8881,7 @@ fn comment_on(storage: &Storage, txn: &Txn, cat: &Catalog, on: &crate::ast::Comm
     let (t, target) = match on {
         O::Role(_) => unreachable!("roles.rs does it"),
         O::Type(_) | O::Domain(_) | O::DomainConstraint(..) => unreachable!("typecmds.rs does these"),
-        O::View(_) | O::Function(..) | O::Trigger(..) | O::Rule(..) | O::Policy(..) | O::Statistics(_) | O::Publication(_) => unreachable!(),
+        O::View(_) | O::Function(..) | O::Trigger(..) | O::Rule(..) | O::Policy(..) | O::Statistics(_) | O::Publication(_) | O::Subscription(_) => unreachable!(),
         O::ForeignTable(n) => {
             let t = table(n)?;
             if t.foreign.is_none() {

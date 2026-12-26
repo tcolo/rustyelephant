@@ -1174,13 +1174,9 @@ impl<'a> Exec<'a> {
                 lock(&self.shared.ri).deferred.append(&mut ri.deferred);
                 lock(&self.shared.notices).extend(r.notices);
                 // the rest of the function sees it
-                self.cat = CatRef::Owned(self.db.catalog(self.txn, &self.info)?);
-                self.shared.generation.fetch_add(1, Ordering::Relaxed);
-                lock(&self.shared.bodies).clear();
-                lock(&self.shared.programs).clear();
-                if let CatRef::Owned(c) = &self.cat {
-                    *lock(&self.shared.catalog) = Some(c.clone());
-                }
+                let now = self.db.catalog(self.txn, &self.info)?;
+                self.shared.defined(&now);
+                self.cat = CatRef::Owned(now);
                 let n = r.tag.strip_prefix("SELECT ").and_then(|n| n.parse().ok());
                 Ok(Output { processed: n, ..nothing })
             }

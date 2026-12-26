@@ -115,6 +115,7 @@ pub const CLASS_OPCLASS: u32 = 2616;
 pub const CLASS_OPFAMILY: u32 = 2753;
 pub const CLASS_STATEXT: u32 = 3381;
 pub const CLASS_PUBLICATION: u32 = 6104;
+pub const CLASS_SUBSCRIPTION: u32 = 6100;
 pub const CLASS_WRAPPER: u32 = 2328;
 pub const CLASS_SERVER: u32 = 1417;
 pub const CLASS_SCHEMA: u32 = 2615;
@@ -153,6 +154,7 @@ pub enum Kind {
     OpFamily,
     Statistics,
     Publication,
+    Subscription,
     TsParser,
     TsDictionary,
     TsTemplate,
@@ -189,6 +191,7 @@ impl Kind {
             Kind::OpClass => "operator class",
             Kind::Statistics => "statistics object",
             Kind::Publication => "publication",
+            Kind::Subscription => "subscription",
             Kind::TsParser => "text search parser",
             Kind::TsDictionary => "text search dictionary",
             Kind::TsTemplate => "text search template",
@@ -211,7 +214,7 @@ impl Kind {
             Kind::Tablespace => CREATE,
             Kind::LargeObject => SELECT | UPDATE,
             Kind::Parameter => SET | ALTER_SYSTEM,
-            Kind::Operator | Kind::OpClass | Kind::OpFamily | Kind::Statistics | Kind::Publication | Kind::TsParser | Kind::TsDictionary | Kind::TsTemplate | Kind::TsConfig => 0,
+            Kind::Operator | Kind::OpClass | Kind::OpFamily | Kind::Statistics | Kind::Publication | Kind::Subscription | Kind::TsParser | Kind::TsDictionary | Kind::TsTemplate | Kind::TsConfig => 0,
             Kind::Aggregate => EXECUTE,
             Kind::Language | Kind::Type | Kind::Domain | Kind::ForeignServer | Kind::ForeignDataWrapper => USAGE,
         }
@@ -703,6 +706,10 @@ impl Security {
     /// The privileges on a column alone (pg_attribute_aclmask())
     pub fn column_allows(&self, oid: u32, column: &str, role: u32, mask: AclMode) -> bool {
         if self.is_superuser(role) {
+            return true;
+        }
+        // (system_views.sql: all but the connection string)
+        if oid == CLASS_SUBSCRIPTION && mask & SELECT != 0 && column != "subconninfo" {
             return true;
         }
         let Some(a) = self.rights.get(&(CLASS_REL, oid)).and_then(|r| r.columns.get(column)) else { return false };
