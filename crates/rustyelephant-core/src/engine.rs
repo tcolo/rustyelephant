@@ -8338,7 +8338,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
                 }
                 if let Some((p, m)) = crate::publication::filtering_by(cat, old, column) {
                     return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot alter type of a column used by a publication WHERE clause")
-                        .with_detail(format!("{} depends on column \"{column}\"", m.describe(cat, p))));
+                        .with_detail(format!("{} depends on column \"{column}\".", m.describe(cat, p))));
                 }
                 if let Some(k) = (0..t.columns.len()).find(|&k| crate::generated::uses_any(&t, k, &[column])) {
                     return Err(PgError::new(code::FEATURE_NOT_SUPPORTED, "cannot alter type of a column used by a generated column")

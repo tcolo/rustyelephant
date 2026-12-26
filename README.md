@@ -398,7 +398,7 @@ Not yet: other operators than those above in `EXCLUDE`, and primary keys that ar
 Differences and limits:
 
 - **Languages:** `sql`, `plpgsql` and `internal`. Functions in C and window functions of your own are not implemented yet.
-- **In a `LANGUAGE sql` body:** no CREATE, DROP, COPY or other utility statements yet.
+- **In a `LANGUAGE sql` body:** `CREATE`, `ALTER`, `DROP`, `GRANT` and the like work, and the statements after them see what they did; `COPY`, `SET`, `ANALYZE`, `EXPLAIN` and cursors do not work there yet.
 - **`SETOF` functions** in the select list must be the whole expression. In FROM they are always run as functions; PostgreSQL inlines simple ones, which shows in EXPLAIN.
 - **`BEGIN ATOMIC`** bodies are shown and dumped as written where they change data, not deparsed. Such a dump needs `search_path` to contain `public`.
 - **`SET name TO value`** of a function changes what `current_setting()` gives in it, and the planner's settings, but not the time zone or the date and number formats.
@@ -536,7 +536,7 @@ Different from PostgreSQL, or not yet:
 - **There is no TLS.** Passwords are safe on the wire with `scram-sha-256`, but queries and results are readable, and so is everything with the method `password`. Use a tunnel or a private network.
 - **`pg_hba.conf`:** no host names, regular expressions, included files, `samenet`, or other methods (`peer`, `cert`, `ldap`, ...).
 - **Before this version** any user name could connect. Now the role has to exist: create it, or start a new data directory with `-U NAME`.
-- **Privileges** on large objects and parameters, and `GRANT` on foreign servers are not there. Everybody can change any setting: the few that need a superuser in PostgreSQL do nothing here.
+- **Privileges** on large objects and parameters are not there. Everybody can change any setting: the few that need a superuser in PostgreSQL do nothing here.
 - **Triggers that a foreign key's action fires** run as the current role, not as the table's owner.
 
 ## Row-level security
@@ -559,6 +559,23 @@ SELECT * FROM orders;         -- acme's orders only
 - **Subqueries** in policies are subject to the policies of the tables they read. A circle is an error, not an endless loop.
 - **Custom settings** such as `app.tenant` work with `SET`, `SET LOCAL`, `set_config()` and `current_setting()`, and are empty after the transaction that `SET LOCAL` was in.
 - **To look at them:** psql's `\d` and `\dp`, `pg_policy`, `pg_policies`, `pg_tables.rowsecurity`, `row_security_active()`. `pg_dump` has them all.
+
+## Publications and subscriptions
+
+**These are definitions only: this server has no logical replication. No change is ever sent to a subscriber or received from a publisher.** They are there so that schemas, dumps and tools that use them work.
+
+- **`CREATE / ALTER / DROP PUBLICATION`** in all forms of PostgreSQL 19: tables with column lists and `WHERE`, `TABLES IN SCHEMA`, `ALL TABLES [EXCEPT (...)]`, `ALL SEQUENCES`, and the options. The checks of PostgreSQL hold: an UPDATE or DELETE of a published table needs a replica identity, which must cover the columns that the publication's conditions and lists use.
+- **`CREATE / ALTER / DROP SUBSCRIPTION`** with every option and its checks, for a connection string or a foreign server. What has to reach the publisher is an error: create one with `connect = false`, and set `slot_name = NONE` before you drop it. An enabled subscription receives nothing.
+- **Catalogs:** `pg_publication`, `pg_publication_rel`, `pg_publication_namespace`, `pg_publication_tables`, `pg_subscription`, psql's `\dRp+` and `\dRs+`, and pg_dump.
+
+## Foreign data
+
+- **`CREATE FOREIGN DATA WRAPPER`, `SERVER`, `USER MAPPING` and `FOREIGN TABLE`** (also as partitions and children) with their options, `ALTER`, `DROP`, owners, privileges and comments; the catalogs, `\des+`, `\det+`, `\deu+`, `\dew+`, and pg_dump.
+- **Foreign tables cannot be read or written**, nor `IMPORT FOREIGN SCHEMA` be used: the handler of a wrapper is a library in C, which this server does not load.
+
+## Unlogged tables
+
+- **`CREATE UNLOGGED TABLE`** and `SET LOGGED / UNLOGGED`, with the rules for foreign keys and publications. They are written to the log like others: they are no faster, and keep their rows after a crash, when PostgreSQL empties them.
 
 ## Schemas
 
@@ -857,7 +874,7 @@ What they do not say:
   - After a crash or a `kill -9` they start at zero, as in PostgreSQL, and so does what automatic ANALYZE knows of changed rows.
   - A file that is damaged, or that does not belong to the state of the data, is not used; the log says so.
 - **NULL means "not counted".** That goes for blocks read and hit (`pg_statio_*`, `pg_stat_database`): there is no buffer cache whose hits could be counted. `n_dead_tup` is 0, because old versions of rows go with the undo log.
-- **Empty views:** what does not exist here gives no rows: replication, prepared transactions, publications, foreign data, shared memory. `pg_stat_io`, `pg_stat_slru` and the progress views are empty too.
+- **Empty views:** what does not exist here gives no rows: replication, prepared transactions, shared memory. `pg_stat_io`, `pg_stat_slru` and the progress views are empty too.
 - **Many parameters change nothing.** `pg_settings` shows PostgreSQL's default for `shared_buffers`, `max_connections` and others that this server does not use.
 - **Memory:** `pg_backend_memory_contexts` has one row, for the whole process.
 - **Not there:** changing a parameter with `UPDATE pg_settings`, and calling the functions that return one record, such as `pg_stat_get_wal()`, outside FROM.
@@ -984,7 +1001,7 @@ order ordered aggregates impose; `ruleutils.sql` covers how pg_get_expr, informa
 queries of PostgreSQL's own numeric, int4 and int8 regression tests plus
 float and error cases; `texts.sql` covers the text functions,
 LIKE/SIMILAR TO, `format()` and the regular expression functions and their
-errors; `exists.sql` covers what `EXISTS` ignores and unused columns of subqueries; `aggregate_levels.sql` covers which query an aggregate belongs to; `within_group.sql` covers ordered-set and hypothetical-set aggregates; `functions.sql`, `function_catalog.sql` and `function_effects.sql` cover functions and procedures: calls and errors, the catalogs and dependencies, what they change and see; `schemas.sql` and `schema_objects.sql` cover schemas, the search path, and renaming and moving what is in them; `types_basic.sql`, `types_domain.sql` and `types_row.sql` cover enums, domains and composite types: their errors, dependencies and changes, rows of tables as values, and all of them in functions, views, json and COPY; `roles_basic.sql`, `roles_privileges.sql`, `roles_catalog.sql` and `roles_checks.sql` cover roles: their commands and memberships, privileges and owners, the catalogs and information schema as different roles see them, and what each statement needs; `plpgsql.sql` and `plpgsql_control.sql` (PostgreSQL's own file) cover PL/pgSQL; `function_visibility.sql` covers what a function sees of the functions it calls; `toast.sql` covers large values and the STORAGE and COMPRESSION of columns; `array_input.sql` covers array literals and their errors; `arrays.sql` covers arrays of several dimensions, slices and what can be done with them; `not_null_not_valid.sql` covers NOT NULL constraints that are NOT VALID; `returning_old_new.sql` covers old and new in RETURNING: every statement, their names, whole rows, subqueries, views and the errors; `merge.sql` covers MERGE: its actions, sources, RETURNING and merge_action(), conditions that hold without a source row, rows met twice, constraints, identity columns, views, WITH, the errors, and hashed right and full joins; `table_options.sql` covers the storage parameters of CREATE TABLE; `modifying_with.sql` covers INSERT, UPDATE and DELETE inside WITH: what each part sees, rows and keys that two parts change, order, constraints, failures, savepoints, CREATE TABLE AS, COPY, prepared statements, EXPLAIN and the errors; `update_from.sql` covers UPDATE ... FROM, DELETE ... USING, WITH in front of INSERT, UPDATE and DELETE, and multiple-column SET; `transaction_modes.sql` covers isolation levels, read-only transactions and their settings; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
+errors; `exists.sql` covers what `EXISTS` ignores and unused columns of subqueries; `aggregate_levels.sql` covers which query an aggregate belongs to; `within_group.sql` covers ordered-set and hypothetical-set aggregates; `publications_foreign_data.sql` and `subscriptions.sql` cover those objects, their checks, catalogs and psql's commands; `object_addresses.sql` covers the descriptions and identities of objects; `sql_function_commands.sql` covers commands that define things in SQL functions; `functions.sql`, `function_catalog.sql` and `function_effects.sql` cover functions and procedures: calls and errors, the catalogs and dependencies, what they change and see; `schemas.sql` and `schema_objects.sql` cover schemas, the search path, and renaming and moving what is in them; `types_basic.sql`, `types_domain.sql` and `types_row.sql` cover enums, domains and composite types: their errors, dependencies and changes, rows of tables as values, and all of them in functions, views, json and COPY; `roles_basic.sql`, `roles_privileges.sql`, `roles_catalog.sql` and `roles_checks.sql` cover roles: their commands and memberships, privileges and owners, the catalogs and information schema as different roles see them, and what each statement needs; `plpgsql.sql` and `plpgsql_control.sql` (PostgreSQL's own file) cover PL/pgSQL; `function_visibility.sql` covers what a function sees of the functions it calls; `toast.sql` covers large values and the STORAGE and COMPRESSION of columns; `array_input.sql` covers array literals and their errors; `arrays.sql` covers arrays of several dimensions, slices and what can be done with them; `not_null_not_valid.sql` covers NOT NULL constraints that are NOT VALID; `returning_old_new.sql` covers old and new in RETURNING: every statement, their names, whole rows, subqueries, views and the errors; `merge.sql` covers MERGE: its actions, sources, RETURNING and merge_action(), conditions that hold without a source row, rows met twice, constraints, identity columns, views, WITH, the errors, and hashed right and full joins; `table_options.sql` covers the storage parameters of CREATE TABLE; `modifying_with.sql` covers INSERT, UPDATE and DELETE inside WITH: what each part sees, rows and keys that two parts change, order, constraints, failures, savepoints, CREATE TABLE AS, COPY, prepared statements, EXPLAIN and the errors; `update_from.sql` covers UPDATE ... FROM, DELETE ... USING, WITH in front of INSERT, UPDATE and DELETE, and multiple-column SET; `transaction_modes.sql` covers isolation levels, read-only transactions and their settings; `on_conflict.sql` covers INSERT ... ON CONFLICT: its actions, which index is meant, the errors, identity columns, foreign keys, views and EXPLAIN; `updatable_views.sql` covers INSERT, UPDATE and DELETE through views: why views are not updatable, computed, renamed and repeated
 columns, views on views, check options, view defaults, RETURNING, the catalogs and EXPLAIN; `system_views.sql` and `system_settings.sql` cover the statistics views, information_schema, settings, cursors and prepared statements; `catalog.sql` covers psql's describe commands,
 catalog and information_schema queries, arrays, reg* types and
 set-returning functions; `alter_savepoint.sql` covers ALTER TABLE (including
@@ -1079,7 +1096,8 @@ The server's allocator does the counting (`memory.rs`, over [mimalloc](https://g
 - **Not implemented yet:**
   - values of more than 4 kB in an index, also if they could be compressed; lz4; `pg_column_compression()`, `pg_column_size()` of columns, and the `pg_toast` relations
   - primary keys that are INITIALLY DEFERRED
-  - `UNLOGGED` tables (the word is accepted, the table is an ordinary one)
+  - logical replication: publications and subscriptions are only objects of the catalog
+  - reading foreign tables, `CREATE TRANSFORM`, `CREATE CONVERSION`, `CREATE CAST`, `LISTEN` and `NOTIFY`
   - `WHERE CURRENT OF`, COPY of INSERT, UPDATE, DELETE or MERGE with RETURNING, system columns other than `tableoid`, COPY's BINARY and JSON formats; column statistics of `WITH` queries that run once (joins with them are planned by their number of rows)
 - **Sequences:** CACHE is stored and shown but values are handed out one at a time (as with CACHE 1), and a column can own only one sequence. `log_cnt` does not restart after a checkpoint as PostgreSQL's does.
 - **UPDATE and unique keys:** an UPDATE that changes several primary or unique keys succeeds whenever the result is unique (as the SQL standard says), while PostgreSQL checks each row as it goes and fails `UPDATE t SET id = id + 1` when the next key still exists.
