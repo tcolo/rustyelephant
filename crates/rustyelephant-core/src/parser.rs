@@ -457,12 +457,13 @@ impl<'a> Parser<'a> {
                     }
                     Ok(Statement::Truncate { names, only: only_these, cascade, restart_identity })
                 }
-                "begin" | "start" => {
+                word @ ("begin" | "start") => {
+                    let start = word == "start";
                     self.next();
                     if !self.eat_kw("transaction") {
                         self.eat_kw("work");
                     }
-                    Ok(Statement::Begin { modes: self.transaction_modes()? })
+                    Ok(Statement::Begin { modes: self.transaction_modes()?, start })
                 }
                 "commit" | "end" => {
                     self.next();

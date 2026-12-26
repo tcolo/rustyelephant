@@ -485,6 +485,20 @@ impl<'a> Decider<'a> {
         Ok(())
     }
 
+    /// ExecOnConflictLockRow(), for a row that DO UPDATE does not change
+    /// (writing locks the others)
+    fn lock_existing(&self, txn: &Txn, key: &Vec<Datum>) -> PgResult<()> {
+        let t = self.table();
+        let keys = t.key_columns();
+        // ExecUpdateLockMode()
+        let strength = if self.conflict.sets.iter().any(|(c, _)| keys.contains(c)) { LockStrength::Update } else { LockStrength::NoKeyUpdate };
+        match self.storage.lock_row(txn, t.oid, key, strength, &keys)? {
+            RowLock::Done | RowLock::Own => Ok(()),
+            RowLock::Busy => Err(PgError::new(crate::storage::WAIT_SQLSTATE, "row is locked by another transaction")),
+            RowLock::Gone | RowLock::Changed(_) => Err(serialization_failure()),
+        }
+    }
+
     /// A row that passed its table's constraints
     pub(crate) fn row(&mut self, txn: &Txn, row: Row) -> PgResult<()> {
         let hit = self.find(txn, &row)?;
@@ -530,7 +544,8 @@ impl<'a> Decider<'a> {
         if let Some(q) = &c.qual
             && !crate::exec::holds(q, &both, &ctx, None)?
         {
-            return Ok(());
+            // (a row that is left as it is stays locked nevertheless)
+            return if c.action == ConflictAction::Update { self.lock_existing(txn, &key) } else { Ok(()) };
         }
         if c.action == ConflictAction::Select {
             self.actions.push(Action::Select(old));
@@ -547,7 +562,7 @@ impl<'a> Decider<'a> {
         if let Some(f) = self.fire {
             match f.row(TriggerTiming::Before, crate::trigger::Op::Update, Some(&old), Some(&new))? {
                 Some(r) => new = r,
-                None => return Ok(()),
+                None => return self.lock_existing(txn, &key),
             }
         }
         if self.part.is_some() && !crate::partition::fits(self.cat, self.info, t, &new, &ctx)? {
@@ -579,6 +594,10 @@ fn stored(storage: &Storage, txn: &Txn, t: &Table, a: &Arbiter, key: Vec<Datum>,
     let row_key = entry.split_off(n);
     if let Some(Some(r)) = storage.hidden_change(txn, t.oid, &row_key)? {
         return Ok(Some(Hit::New(r)));
+    }
+    // (not as an older version either)
+    if storage.newer_than_seen(txn, t.oid, &row_key)? {
+        return Err(serialization_failure());
     }
     match storage.get(txn, t.oid, &row_key)? {
         Some(r) if same(&r) => Ok(Some(Hit::Stored(row_key, r))),

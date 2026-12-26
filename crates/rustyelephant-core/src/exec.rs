@@ -82,6 +82,10 @@ pub trait RowSource {
         pg_err!(code::FEATURE_NOT_SUPPORTED, "a function that changes data cannot be called here")
     }
     /// the sessions that the given session waits for
+    fn safe_snapshot_blockers(&self, _pid: i32) -> Vec<i32> {
+        vec![]
+    }
+
     fn blocking_pids(&self, _pid: i32) -> Vec<i32> {
         vec![]
     }
@@ -1473,7 +1477,7 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             let Some((storage, txn)) = ctx.rows.transaction() else {
                 return pg_err!(code::FEATURE_NOT_SUPPORTED, "rows cannot be locked here");
             };
-            if ctx.session.calls.read_only
+            if ctx.session.calls.is_read_only()
                 && let Some(m) = marks.first()
             {
                 return pg_err!("25006", "cannot execute SELECT {} in a read-only transaction", m.strength.name());

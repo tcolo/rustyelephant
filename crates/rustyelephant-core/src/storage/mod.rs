@@ -21,6 +21,7 @@
 pub mod btree;
 pub mod codec;
 pub mod locks;
+pub mod predicate;
 mod pglz;
 pub mod toast;
 pub mod wal;
@@ -95,7 +96,7 @@ impl Undo {
 /// share the handle, so what changes is in cells.
 #[derive(Debug)]
 pub struct Txn {
-    pub oxid: Oxid,
+    oxid: Cell<Oxid>,
     /// repeatable-read snapshot: sees commits with csn <= snapshot
     snapshot: Cell<Csn>,
     /// has it told its number? (pg_current_xact_id())
@@ -131,6 +132,21 @@ pub struct Txn {
     done: RefCell<Done>,
     /// commit() or abort() has it
     ended: Cell<bool>,
+    /// SERIALIZABLE: what it reads and writes is followed
+    serial: Cell<Serial>,
+    /// PredicateLockingNeededForRelation(): not of these trees
+    exempt: RefCell<BTreeSet<TreeId>>,
+}
+
+/// MySerializableXact
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+enum Serial {
+    /// it is not serializable, or has no snapshot yet
+    #[default]
+    No,
+    Tracked(predicate::Id),
+    /// it is read-only, and safe without that
+    Safe,
 }
 
 thread_local! {
@@ -141,7 +157,7 @@ thread_local! {
 impl Drop for Txn {
     fn drop(&mut self) {
         if !self.ended.get() && std::thread::panicking() {
-            let mut t = Txn::new(self.oxid, self.snapshot.get(), self.pid);
+            let mut t = Txn::new(self.oxid.get(), self.snapshot.get(), self.pid);
             std::mem::swap(&mut t, self);
             self.ended.set(true);
             let _ = LOST.try_with(|l| l.borrow_mut().push(t));
@@ -171,12 +187,47 @@ struct Done {
 
 impl Txn {
     fn new(oxid: Oxid, snapshot: Csn, pid: i32) -> Txn {
-        Txn { oxid, snapshot: Cell::new(snapshot), known: Cell::new(false), hide: Cell::new(UndoLoc::MAX), started: Cell::new(UndoLoc::MAX), called: RefCell::default(), wait_on: RefCell::default(), pid, lock_timeout: Cell::new(0), patience: Cell::new(1000), session_locks: RefCell::default(), queued_lock: Cell::new(None), tables: RefCell::default(), read_committed: Cell::new(false), met_newer: Cell::new(false), queued: RefCell::default(), done: RefCell::default(), ended: Cell::new(false) }
+        Txn { oxid: Cell::new(oxid), snapshot: Cell::new(snapshot), known: Cell::new(false), hide: Cell::new(UndoLoc::MAX), started: Cell::new(UndoLoc::MAX), called: RefCell::default(), wait_on: RefCell::default(), pid, lock_timeout: Cell::new(0), patience: Cell::new(1000), session_locks: RefCell::default(), queued_lock: Cell::new(None), tables: RefCell::default(), read_committed: Cell::new(false), met_newer: Cell::new(false), queued: RefCell::default(), done: RefCell::default(), ended: Cell::new(false), serial: Cell::default(), exempt: RefCell::default() }
     }
 
     /// what read_version() needs to know its versions
     fn own(&self) -> (Oxid, UndoLoc) {
-        (self.oxid, self.hide.get())
+        (self.oxid.get(), self.hide.get())
+    }
+
+    pub fn oxid(&self) -> Oxid {
+        self.oxid.get()
+    }
+
+    /// A handle without a transaction, for [`Txn::swap`]
+    pub fn none(pid: i32) -> Txn {
+        let t = Txn::new(0, 0, pid);
+        t.ended.set(true);
+        t
+    }
+
+    /// The two handles change their transactions: a procedure that commits
+    /// goes on with another one, while those that called it hold the handle
+    pub fn swap(&self, other: &Txn) {
+        self.oxid.swap(&other.oxid);
+        self.snapshot.swap(&other.snapshot);
+        self.known.swap(&other.known);
+        self.hide.swap(&other.hide);
+        self.started.swap(&other.started);
+        self.called.swap(&other.called);
+        self.wait_on.swap(&other.wait_on);
+        self.lock_timeout.swap(&other.lock_timeout);
+        self.patience.swap(&other.patience);
+        self.session_locks.swap(&other.session_locks);
+        self.queued_lock.swap(&other.queued_lock);
+        self.tables.swap(&other.tables);
+        self.queued.swap(&other.queued);
+        self.read_committed.swap(&other.read_committed);
+        self.met_newer.swap(&other.met_newer);
+        self.done.swap(&other.done);
+        self.ended.swap(&other.ended);
+        self.serial.swap(&other.serial);
+        self.exempt.swap(&other.exempt);
     }
 
     pub fn snapshot(&self) -> Csn {
@@ -381,6 +432,8 @@ struct Inner {
     /// those who wait for a row, first come first served (the heavyweight
     /// tuple lock)
     queues: BTreeMap<LockTag, Vec<Oxid>>,
+    /// what serializable transactions have read
+    predicates: predicate::Predicates,
 }
 
 /// A row, as the tag of its locks
@@ -468,6 +521,19 @@ impl Versions<'_> {
         self.version(t, own, snap).cloned()
     }
 
+    /// HeapCheckForSerializableConflictOut(): the transactions whose versions
+    /// of a tuple are passed over on the way to the one that is seen
+    fn passed(&self, t: &LeafTuple, own: (Oxid, UndoLoc), snap: Csn, out: &mut BTreeSet<Oxid>) {
+        let mut hdr = &t.hdr;
+        while !self.visible(hdr, own, snap) {
+            if hdr.xact != own.0 {
+                out.insert(hdr.xact);
+            }
+            let Some((h, ..)) = self.undo.get(hdr.undo).and_then(|r| r.prev.as_ref()) else { return };
+            hdr = h;
+        }
+    }
+
     fn version<'t>(&'t self, t: &'t LeafTuple, own: (Oxid, UndoLoc), snap: Csn) -> Option<&'t Row> {
         let (mut hdr, mut row) = (&t.hdr, &t.row);
         loop {
@@ -490,7 +556,58 @@ fn some_of(row: &Row, keep: Option<&[bool]>) -> Row {
     }
 }
 
+/// What a scan reads, for the predicate locks
+enum Read<'a> {
+    Tree,
+    Range(&'a KeyRange),
+    Key(&'a [crate::types::Datum]),
+}
+
 impl Inner {
+    /// SerializationNeededForRead()
+    fn tracked(&mut self, txn: &Txn, tree: TreeId) -> Option<predicate::Id> {
+        let Serial::Tracked(id) = txn.serial.get() else { return None };
+        if tree == CATALOG_TREE || tree & toast::TOAST != 0 || txn.exempt.borrow().contains(&tree) {
+            return None;
+        }
+        if self.predicates.is_safe(id) {
+            self.predicates.release(id, false);
+            txn.serial.set(Serial::Safe);
+            return None;
+        }
+        Some(id)
+    }
+
+    /// A serializable transaction has read this, and passed over versions
+    /// that these others made
+    fn has_read(&mut self, id: predicate::Id, tree: TreeId, what: Read, passed: BTreeSet<Oxid>) -> PgResult<()> {
+        self.predicates.may_read(id)?;
+        match what {
+            Read::Tree => self.predicates.lock_tree(id, tree),
+            Read::Range(r) => self.predicates.lock_range(id, tree, KeyRange { after: None, ..r.clone() }),
+            Read::Key(k) => self.predicates.lock_key(id, tree, k),
+        }
+        passed.into_iter().try_for_each(|w| self.predicates.conflict_out(id, w))
+    }
+
+    /// CheckForSerializableConflictIn(). `over`: who wrote the version that
+    /// is changed
+    fn will_write(&mut self, txn: &Txn, tree: TreeId, key: Option<&[crate::types::Datum]>, over: Option<Oxid>) -> PgResult<()> {
+        match txn.serial.get() {
+            Serial::Tracked(id) if tree != CATALOG_TREE && tree & toast::TOAST == 0 => self.predicates.conflict_in(id, tree, key, over),
+            _ => Ok(()),
+        }
+    }
+
+    fn end_tracking(&mut self, txn: &Txn, commit: bool) {
+        if txn.serial.get() != Serial::No {
+            self.predicates.forget_snapshot(txn.oxid());
+        }
+        if let Serial::Tracked(id) = txn.serial.replace(Serial::No) {
+            self.predicates.release(id, commit);
+        }
+    }
+
     fn versions(&self) -> Versions<'_> {
         Versions { xacts: &self.xacts, undo: &self.undo }
     }
@@ -577,16 +694,16 @@ impl Inner {
         if self.row_locks.is_empty() {
             return None;
         }
-        self.row_locks.get(tag)?.iter().find(|h| h.by != txn.oxid && h.strength.conflicts(strength)).map(|h| h.by)
+        self.row_locks.get(tag)?.iter().find(|h| h.by != txn.oxid() && h.strength.conflicts(strength)).map(|h| h.by)
     }
 
     fn take_row_lock(&mut self, txn: &Txn, tree: TreeId, key: &Key, strength: LockStrength, cols: &[usize]) {
         let cols = if strength == LockStrength::KeyShare { cols } else { &[] };
         let tag = LockTag(tree, key.clone());
         let held = self.row_locks.entry(tag.clone()).or_default();
-        let covers = |h: &RowLockHeld| h.by == txn.oxid && (h.strength > strength || (h.strength == strength && cols.iter().all(|c| h.cols.contains(c))));
+        let covers = |h: &RowLockHeld| h.by == txn.oxid() && (h.strength > strength || (h.strength == strength && cols.iter().all(|c| h.cols.contains(c))));
         if !held.iter().any(covers) {
-            held.push(RowLockHeld { by: txn.oxid, strength, cols: cols.to_vec() });
+            held.push(RowLockHeld { by: txn.oxid(), strength, cols: cols.to_vec() });
             txn.done.borrow_mut().row_locks.push(tag);
         }
     }
@@ -596,7 +713,7 @@ impl Inner {
         let list = txn.done.borrow_mut().row_locks.split_off(keep);
         for tag in list {
             if let Some(l) = self.row_locks.get_mut(&tag) {
-                if let Some(i) = l.iter().rposition(|h| h.by == txn.oxid) {
+                if let Some(i) = l.iter().rposition(|h| h.by == txn.oxid()) {
                     l.remove(i);
                 }
                 if l.is_empty() {
@@ -725,8 +842,8 @@ impl Inner {
         }
         let tag = LockTag(tree, key.clone());
         let q = self.queues.get(&tag)?;
-        let me = q.iter().position(|x| *x == txn.oxid)?;
-        if self.row_locks.get(&tag).is_some_and(|l| l.iter().any(|h| h.by == txn.oxid)) {
+        let me = q.iter().position(|x| *x == txn.oxid())?;
+        if self.row_locks.get(&tag).is_some_and(|l| l.iter().any(|h| h.by == txn.oxid())) {
             return None;
         }
         q[..me].iter().copied().find(|x| self.xstate(*x) == XState::InProgress)
@@ -735,7 +852,7 @@ impl Inner {
     fn enter_queue(&mut self, txn: &Txn, tag: &LockTag) {
         if txn.queued.borrow().as_ref() != Some(tag) || txn.queued_lock.get().is_some() {
             self.leave_queue(txn);
-            self.queues.entry(tag.clone()).or_default().push(txn.oxid);
+            self.queues.entry(tag.clone()).or_default().push(txn.oxid());
             *txn.queued.borrow_mut() = Some(tag.clone());
         }
     }
@@ -747,7 +864,7 @@ impl Inner {
         if let Some(tag) = txn.queued.borrow_mut().take()
             && let Some(q) = self.queues.get_mut(&tag)
         {
-            q.retain(|x| *x != txn.oxid);
+            q.retain(|x| *x != txn.oxid());
             if q.is_empty() {
                 self.queues.remove(&tag);
             }
@@ -768,6 +885,7 @@ impl Inner {
     }
 
     fn finish_abort(&mut self, txn: &Txn) -> PgResult<()> {
+        self.end_tracking(txn, false);
         self.release(txn);
         let entries = std::mem::take(&mut txn.done.borrow_mut().undo);
         self.rollback_entries(entries)?;
@@ -779,12 +897,12 @@ impl Inner {
         }
         txn.done.borrow_mut().ops.truncate(0);
         txn.done.borrow_mut().dropped.clear();
-        self.xacts.insert(txn.oxid, XState::Aborted);
-        self.active.remove(&txn.oxid);
-        self.owners.remove(&txn.oxid);
+        self.xacts.insert(txn.oxid(), XState::Aborted);
+        self.active.remove(&txn.oxid());
+        self.owners.remove(&txn.oxid());
         self.trim();
         // nothing references the aborted oxid any more
-        self.xacts.remove(&txn.oxid);
+        self.xacts.remove(&txn.oxid());
         Ok(())
     }
 }
@@ -820,7 +938,7 @@ impl Storage {
             ddl_change: HashMap::new(),
             locks: Locks::default(),
             row_locks: BTreeMap::new(),
-            queues: BTreeMap::new(),
+            queues: BTreeMap::new(), predicates: Default::default(),
         };
         match dir {
             None => inner.bt.create_tree(CATALOG_TREE)?,
@@ -897,13 +1015,99 @@ impl Storage {
         out
     }
 
+    /// GetSafeSnapshotBlockingPids()
+    pub fn safe_snapshot_blockers(&self, pid: i32) -> Vec<i32> {
+        self.lock().predicates.safe_snapshot_blockers(pid)
+    }
+
     /// Take a new snapshot: at read committed, for the next statement or
     /// to run one again
     pub fn refresh(&self, txn: &Txn) {
         let mut g = self.lock();
         txn.snapshot.set(g.last_csn);
         txn.met_newer.set(false);
-        g.active.insert(txn.oxid, txn.snapshot.get());
+        g.active.insert(txn.oxid(), txn.snapshot.get());
+    }
+
+    /// GetSerializableTransactionSnapshot(): the first snapshot of a
+    /// serializable transaction. One that is READ ONLY and DEFERRABLE waits
+    /// until it can have a safe one. `from`: the transaction whose snapshot
+    /// it has imported
+    pub fn begin_serializable(&self, txn: &Txn, read_only: bool, deferrable: bool, from: Option<Oxid>) -> PgResult<()> {
+        if txn.serial.get() != Serial::No {
+            return Ok(());
+        }
+        let mut g = self.lock();
+        if let Some(x) = from {
+            let Some((at, ro)) = g.predicates.snapshot_of(x) else {
+                return Err(PgError::new(crate::error::code::FEATURE_NOT_SUPPORTED, "a serializable transaction cannot import a snapshot from a non-serializable transaction"));
+            };
+            if ro && !read_only {
+                return Err(PgError::new(crate::error::code::FEATURE_NOT_SUPPORTED, "a non-read-only serializable transaction cannot import a snapshot from a read-only transaction"));
+            }
+            if read_only && deferrable {
+                return Err(PgError::new(crate::error::code::FEATURE_NOT_SUPPORTED, "a snapshot-importing transaction must not be READ ONLY DEFERRABLE"));
+            }
+            txn.serial.set(g.predicates.begin(txn.oxid(), txn.pid, read_only, Some(at)).map_or(Serial::Safe, Serial::Tracked));
+            return Ok(());
+        }
+        loop {
+            let snap = g.last_csn;
+            txn.snapshot.set(snap);
+            g.active.insert(txn.oxid(), snap);
+            let Some(id) = g.predicates.begin(txn.oxid(), txn.pid, read_only, None) else {
+                txn.serial.set(Serial::Safe);
+                return Ok(());
+            };
+            txn.serial.set(Serial::Tracked(id));
+            if !(read_only && deferrable) {
+                return Ok(());
+            }
+            // GetSafeSnapshot()
+            let safe = loop {
+                if let Some(safe) = g.predicates.wait_safe(id) {
+                    break safe;
+                }
+                g = self.cv.wait_timeout(g, std::time::Duration::from_millis(50)).unwrap_or_else(|p| p.into_inner()).0;
+                crate::interrupt::check_for_interrupts_locked()?;
+            };
+            g.predicates.release(id, false);
+            txn.serial.set(Serial::Safe);
+            if safe {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The reads of temporary tables are not followed: nobody else writes
+    /// them
+    pub fn exempt(&self, txn: &Txn, trees: impl Iterator<Item = TreeId>) {
+        if let Serial::Tracked(_) = txn.serial.get() {
+            txn.exempt.borrow_mut().extend(trees);
+        }
+    }
+
+    /// Run something that reads or changes whole tables without looking at
+    /// their rows, as others see it
+    pub fn untracked<T>(&self, txn: &Txn, f: impl FnOnce() -> T) -> T {
+        let s = txn.serial.replace(Serial::No);
+        let r = f();
+        txn.serial.set(s);
+        r
+    }
+
+    /// CheckTableForSerializableConflictIn(): the table is emptied or goes
+    pub fn conflict_with_readers(&self, txn: &Txn, tree: TreeId) -> PgResult<()> {
+        self.lock().will_write(txn, tree, None, None)
+    }
+
+    /// TransferPredicateLocksToHeapRelation()
+    pub fn transfer_predicate_locks(&self, from: TreeId, to: TreeId) {
+        self.lock().predicates.transfer(from, to);
+    }
+
+    pub fn list_predicate_locks(&self) -> Vec<predicate::Shown> {
+        self.lock().predicates.list()
     }
 
     /// Look at what is committed now, whatever the transaction's snapshot is
@@ -930,7 +1134,7 @@ impl Storage {
             return false;
         }
         txn.snapshot.set(csn);
-        g.active.insert(txn.oxid, csn);
+        g.active.insert(txn.oxid(), csn);
         true
     }
 
@@ -977,7 +1181,7 @@ impl Storage {
             return Ok(false);
         }
         let t = self.lock().bt.get(tree, key)?;
-        Ok(t.is_some_and(|t| t.hdr.xact == txn.oxid && t.hdr.undo >= txn.started.get() && called.iter().any(|(a, b)| (*a..*b).contains(&t.hdr.undo))))
+        Ok(t.is_some_and(|t| t.hdr.xact == txn.oxid() && t.hdr.undo >= txn.started.get() && called.iter().any(|(a, b)| (*a..*b).contains(&t.hdr.undo))))
     }
 
     /// A statement starts: it sees all the transaction has done so far. It
@@ -1033,12 +1237,19 @@ impl Storage {
             return Ok(None);
         }
         let mut g = self.lock();
-        let t = g.bt.get(tree, key)?.filter(|t| t.hdr.xact == txn.oxid && t.hdr.undo >= txn.hide.get());
+        let t = g.bt.get(tree, key)?.filter(|t| t.hdr.xact == txn.oxid() && t.hdr.undo >= txn.hide.get());
         let mut r = t.map(|t| (!t.hdr.deleted).then_some(t.row));
         if let Some(Some(r)) = &mut r {
             g.whole(tree, key, r, None)?;
         }
         Ok(r)
+    }
+
+    /// Has a transaction that the snapshot does not show changed this tuple?
+    pub fn newer_than_seen(&self, txn: &Txn, tree: TreeId, key: &[crate::types::Datum]) -> PgResult<bool> {
+        let mut g = self.lock();
+        let Some(t) = g.bt.get(tree, key)? else { return Ok(false) };
+        Ok(t.hdr.xact != txn.oxid() && matches!(g.xstate(t.hdr.xact), XState::Committed(c) if c > txn.snapshot.get()))
     }
 
     pub fn mark(&self, txn: &Txn) -> Mark {
@@ -1074,7 +1285,7 @@ impl Storage {
     /// have changed nothing: all have a number here), and the next one
     pub fn running(&self, txn: &Txn) -> (Vec<Oxid>, Oxid) {
         let g = self.lock();
-        let mut v: Vec<Oxid> = g.owners.keys().copied().filter(|x| *x != txn.oxid || txn.known.get()).collect();
+        let mut v: Vec<Oxid> = g.owners.keys().copied().filter(|x| *x != txn.oxid() || txn.known.get()).collect();
         v.sort_unstable();
         (v, g.next_oxid)
     }
@@ -1109,7 +1320,7 @@ impl Storage {
         let mut g = self.lock();
         // (only who knows its number can ask what became of it)
         if txn.known.get() {
-            g.undone.insert(txn.oxid);
+            g.undone.insert(txn.oxid());
         }
         let r = g.finish_abort(&txn);
         self.cv.notify_all();
@@ -1152,6 +1363,13 @@ impl Storage {
     pub fn commit(&self, txn: Txn) -> PgResult<()> {
         txn.ended.set(true);
         let mut g = self.lock();
+        if let Serial::Tracked(id) = txn.serial.get()
+            && let Err(e) = g.predicates.before_commit(id)
+        {
+            let _ = g.finish_abort(&txn);
+            self.cv.notify_all();
+            return Err(e);
+        }
         let notes = std::mem::take(&mut txn.done.borrow_mut().notes);
         // (the others get the messages in the order of the commits)
         let notes = match (!notes.is_empty()).then(|| self.notifications.commit(txn.pid, notes)).transpose() {
@@ -1165,9 +1383,10 @@ impl Storage {
         if txn.done.borrow().ops.is_empty() {
             // read-only: nothing to log
             g.release(&txn);
-            g.xacts.remove(&txn.oxid);
-            g.active.remove(&txn.oxid);
-            g.owners.remove(&txn.oxid);
+            g.end_tracking(&txn, true);
+            g.xacts.remove(&txn.oxid());
+            g.active.remove(&txn.oxid());
+            g.owners.remove(&txn.oxid());
             g.trim();
             if let Some(n) = notes {
                 n.done(txn.pid);
@@ -1187,13 +1406,14 @@ impl Storage {
         let csn = g.last_csn + 1;
         if let Some(w) = g.wal.as_mut() {
             let ops = std::mem::take(&mut txn.done.borrow_mut().ops);
-            if let Err(e) = w.commit(txn.oxid, csn, &ops).and_then(|()| w.flush(true)) {
+            if let Err(e) = w.commit(txn.oxid(), csn, &ops).and_then(|()| w.flush(true)) {
                 let _ = g.finish_abort(&txn);
                 self.cv.notify_all();
                 return Err(e);
             }
         }
         g.last_csn = csn;
+        g.end_tracking(&txn, true);
         for t in written.into_iter().filter(|t| t & toast::TOAST == 0) {
             g.last_write.insert(t, csn);
         }
@@ -1205,9 +1425,9 @@ impl Storage {
         if let Some(n) = notes {
             n.done(txn.pid);
         }
-        g.xacts.insert(txn.oxid, XState::Committed(csn));
-        g.active.remove(&txn.oxid);
-        g.owners.remove(&txn.oxid);
+        g.xacts.insert(txn.oxid(), XState::Committed(csn));
+        g.active.remove(&txn.oxid());
+        g.owners.remove(&txn.oxid());
         let list = std::mem::take(&mut txn.done.borrow_mut().dropped);
         for d in list {
             g.pending_drops.push((d, csn));
@@ -1396,9 +1616,19 @@ impl Storage {
         if !g.bt.has_tree(tree) {
             return Err(PgError::new("XX000", format!("storage tree {tree} does not exist")));
         }
+        let serial = g.tracked(txn, tree);
+        let mut passed = BTreeSet::new();
         let (bt, v) = g.split();
         let mut out = Vec::new();
-        bt.for_each(tree, &mut |t| out.extend(v.read_version(t, txn.own(), txn.snapshot.get()).map(|r| (t.key.clone(), r))))?;
+        bt.for_each(tree, &mut |t| {
+            if serial.is_some() {
+                v.passed(t, txn.own(), txn.snapshot.get(), &mut passed);
+            }
+            out.extend(v.read_version(t, txn.own(), txn.snapshot.get()).map(|r| (t.key.clone(), r)));
+        })?;
+        if let Some(id) = serial {
+            g.has_read(id, tree, Read::Tree, passed)?;
+        }
         g.whole_rows(tree, out.iter_mut().map(|(k, r)| (&*k, r)))?;
         Ok(out)
     }
@@ -1412,12 +1642,17 @@ impl Storage {
         if !g.bt.has_tree(tree) {
             return Err(PgError::new("XX000", format!("storage tree {tree} does not exist")));
         }
+        let serial = g.tracked(txn, tree);
+        let mut passed = BTreeSet::new();
         let (bt, v) = g.split();
         let (mut seen, mut out, mut last) = (0, Vec::with_capacity(n), None);
         // the rows with large values, and how much memory those take
         let (mut large, mut weight) = (vec![], 0);
         bt.for_each_range_while(tree, &range, &mut |t| {
             seen += 1;
+            if serial.is_some() {
+                v.passed(t, txn.own(), txn.snapshot.get(), &mut passed);
+            }
             if let Some(r) = v.version(t, txn.own(), txn.snapshot.get()) {
                 let w = toast::weight(r, keep);
                 if w > 0 {
@@ -1432,6 +1667,10 @@ impl Storage {
             }
             more
         })?;
+        if let Some(id) = serial {
+            // (heap_beginscan() locks the relation)
+            g.has_read(id, tree, Read::Tree, passed)?;
+        }
         for (i, k) in large {
             g.whole(tree, &k, &mut out[i], None)?;
         }
@@ -1514,10 +1753,15 @@ impl Storage {
         if !g.bt.has_tree(tree) {
             return Err(PgError::new("XX000", format!("storage tree {tree} does not exist")));
         }
+        let serial = g.tracked(txn, tree);
+        let mut passed = BTreeSet::new();
         let (bt, v) = g.split();
         let (mut seen, mut out, mut last, mut weight) = (0, Vec::new(), None, 0);
         let mut each = |t: &btree::LeafTuple| {
             seen += 1;
+            if serial.is_some() {
+                v.passed(t, txn.own(), txn.snapshot.get(), &mut passed);
+            }
             if let Some(r) = v.version(t, txn.own(), txn.snapshot.get()) {
                 weight += toast::weight(r, keep);
                 out.push((t.key.clone(), toast::without(r, keep)));
@@ -1528,12 +1772,21 @@ impl Storage {
             }
             more
         };
-        if crate::gist::by_distance(&range.search) {
+        let near = crate::gist::by_distance(&range.search);
+        if near {
             bt.for_each_near(tree, range, &mut each)?;
         } else if back {
             bt.for_each_back(tree, range, false, &mut each)?;
         } else {
             bt.for_each_range_while(tree, range, &mut each)?;
+        }
+        if let Some(id) = serial {
+            // as far as it went
+            let mut part = range.clone();
+            if let (Some(k), false) = (&last, near) {
+                *(if back { &mut part.lo } else { &mut part.hi }) = Some((k.clone(), true));
+            }
+            g.has_read(id, tree, Read::Range(&part), passed)?;
         }
         g.whole_rows(tree, out.iter_mut().map(|(k, r)| (&*k, r)))?;
         Ok((out, last))
@@ -1556,9 +1809,19 @@ impl Storage {
         if !g.bt.has_tree(tree) {
             return Err(PgError::new("XX000", format!("storage tree {tree} does not exist")));
         }
+        let serial = g.tracked(txn, tree);
+        let mut passed = BTreeSet::new();
         let (bt, v) = g.split();
         let mut out = Vec::new();
-        bt.for_each_range(tree, range, &mut |t| out.extend(v.version(t, txn.own(), txn.snapshot.get()).map(|r| (t.key.clone(), toast::without(r, keep)))))?;
+        bt.for_each_range(tree, range, &mut |t| {
+            if serial.is_some() {
+                v.passed(t, txn.own(), txn.snapshot.get(), &mut passed);
+            }
+            out.extend(v.version(t, txn.own(), txn.snapshot.get()).map(|r| (t.key.clone(), toast::without(r, keep))));
+        })?;
+        if let Some(id) = serial {
+            g.has_read(id, tree, Read::Range(range), passed)?;
+        }
         g.whole_rows(tree, out.iter_mut().map(|(k, r)| (&*k, r)))?;
         Ok(out)
     }
@@ -1571,6 +1834,13 @@ impl Storage {
     pub fn get_some(&self, txn: &Txn, tree: TreeId, key: &[crate::types::Datum], keep: Option<&[bool]>) -> PgResult<Option<Row>> {
         let mut g = self.lock();
         let t = g.bt.get(tree, key)?;
+        if let Some(id) = g.tracked(txn, tree) {
+            let mut passed = BTreeSet::new();
+            if let Some(t) = &t {
+                g.versions().passed(t, txn.own(), txn.snapshot.get(), &mut passed);
+            }
+            g.has_read(id, tree, Read::Key(key), passed)?;
+        }
         let mut r = t.and_then(|t| g.versions().version(&t, txn.own(), txn.snapshot.get()).map(|r| toast::without(r, keep)));
         if let Some(r) = &mut r {
             g.whole(tree, key, r, None)?;
@@ -1597,7 +1867,7 @@ impl Storage {
         let (bt, v) = g.split();
         let mut out = Vec::new();
         let mut add = |t: &LeafTuple| {
-            if t.hdr.xact == txn.oxid {
+            if t.hdr.xact == txn.oxid() {
                 if !t.hdr.deleted {
                     out.push((t.key.clone(), t.row.clone(), None));
                 }
@@ -1649,7 +1919,7 @@ impl Storage {
 
     fn ddl_lock(&self, txn: &Txn, table: TreeId, mode: LockMode) -> PgResult<()> {
         let mut g = self.lock();
-        let own = txn.oxid;
+        let own = txn.oxid();
         g.lock_table(txn, table, mode)?;
         if mode == LockMode::Share {
             g.take_lock(txn, LockTarget::NewIndex(table), LockMode::Exclusive, false)?;
@@ -1690,7 +1960,7 @@ impl Storage {
         let mut out = Vec::new();
         bt.for_each(tree, &mut |t| {
             if let Some(r) = v.read_version(t, txn.own(), last) {
-                let doubt = (t.hdr.deleted && t.hdr.xact != txn.oxid && v.xstate(t.hdr.xact) == XState::InProgress).then_some(t.hdr.xact);
+                let doubt = (t.hdr.deleted && t.hdr.xact != txn.oxid() && v.xstate(t.hdr.xact) == XState::InProgress).then_some(t.hdr.xact);
                 out.push((t.key.clone(), r, doubt));
             }
         })?;
@@ -1727,7 +1997,7 @@ impl Storage {
         let Ok(i) = l.pos else { return Err(serialization_failure()) };
         let mut t = g.bt.tuple(l.leaf, i).clone();
         g.whole(tree, key, &mut t.row, Some(cols))?;
-        if t.hdr.xact != txn.oxid {
+        if t.hdr.xact != txn.oxid() {
             let seen = g.key_version(tree, &t, txn.own(), txn.snapshot.get(), cols)?;
             let changed = t.hdr.deleted || seen.is_none_or(|r| columns_differ(&r, &t.row, cols));
             // a running transaction has put the row back after a delete that
@@ -1758,7 +2028,7 @@ impl Storage {
     pub fn lock_row(&self, txn: &Txn, tree: TreeId, key: &Key, strength: LockStrength, cols: &[usize]) -> PgResult<RowLock> {
         crate::interrupt::check_for_interrupts()?;
         let mut g = self.lock();
-        let own = txn.oxid;
+        let own = txn.oxid();
         // if that has to wait, what is known of the table may be out of date
         // afterwards: the statement starts over
         g.lock_table(txn, tree, LockMode::RowShare)?;
@@ -1871,6 +2141,9 @@ impl Storage {
         crate::interrupt::check_for_interrupts()?;
         let mut g = self.lock();
         if let Some((k, _, holder)) = Self::latest_in(&mut g, txn, tree, Some(range))?.into_iter().min_by_key(|x| x.2.is_some()) {
+            if holder.is_none() {
+                g.will_write(txn, tree, Some(&key), None)?;
+            }
             return Ok(Err((k, holder)));
         }
         self.write_in(&mut g, txn, tree, key, WriteMode::Insert, Some(row), large).map(Ok)
@@ -1880,7 +2153,7 @@ impl Storage {
         let mut logged = false;
         let moved = mode == WriteMode::Move;
         let mode = if moved { WriteMode::Delete } else { mode };
-        let own = txn.oxid;
+        let own = txn.oxid();
         if tree & toast::TOAST == 0 {
             if tree != CATALOG_TREE {
                 g.lock_table(txn, tree, LockMode::RowExclusive)?;
@@ -1910,6 +2183,8 @@ impl Storage {
                     }
                 }
                 let exists = !t.hdr.deleted;
+                // (before a duplicate key is found: _bt_check_unique())
+                g.will_write(txn, tree, Some(&key), (mode != WriteMode::Insert).then_some(t.hdr.xact))?;
                 match mode {
                     WriteMode::Insert if exists => return Ok(Write::Duplicate),
                     WriteMode::Update | WriteMode::Delete if !exists => return Ok(Write::NotFound),
@@ -1979,6 +2254,7 @@ impl Storage {
                 if mode != WriteMode::Insert {
                     return Ok(Write::NotFound);
                 }
+                g.will_write(txn, tree, Some(&key), None)?;
                 let mut row = row.take().expect("row for insert");
                 if let Some(rules) = &large {
                     self.toast(g, txn, tree, &key, &mut row, None, rules)?;

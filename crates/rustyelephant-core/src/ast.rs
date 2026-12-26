@@ -130,7 +130,8 @@ pub enum Statement {
     CreateType { name: String, def: TypeDef },
     AlterType { domain: bool, name: TypeName, action: AlterTypeAction },
     DropType { domain: bool, names: Vec<TypeName>, if_exists: bool, cascade: bool },
-    Begin { modes: Vec<TxnMode> },
+    /// `start`: written START TRANSACTION
+    Begin { modes: Vec<TxnMode>, start: bool },
     /// SET TRANSACTION, or (session) SET SESSION CHARACTERISTICS AS
     /// TRANSACTION
     SetTransaction { session: bool, modes: Vec<TxnMode> },

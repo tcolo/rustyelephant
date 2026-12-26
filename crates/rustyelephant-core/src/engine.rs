@@ -31,6 +31,7 @@ use crate::ri::{Batch, Event, RiCtx, after_statement};
 use crate::trigger::{Changed, Firing, Op};
 use crate::storage::{self, LockMode, LockStrength, CATALOG_TREE, CTID_SEQ, KeyRange, Options, Storage, Txn, WAIT_SQLSTATE, Write, WriteMode};
 use crate::types::{DataType, Datum, compare_datums};
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -145,6 +146,15 @@ impl Database {
             *self.shared_catalog.lock().unwrap_or_else(|e| e.into_inner()) = Some((v, cat.clone(), procs));
         }
         Ok(cat)
+    }
+
+    /// The catalog, if others have changed it since `now` was read
+    pub(crate) fn newer_catalog(&self, txn: &Txn, info: &SessionInfo, now: &Catalog) -> PgResult<Option<Arc<Catalog>>> {
+        let Some(version) = self.storage.version(txn, CATALOG_TREE) else { return Ok(None) };
+        if matches!(&*self.shared_catalog.lock().unwrap_or_else(|e| e.into_inner()), Some((v, cat, _)) if *v == version && std::ptr::eq(&**cat, now)) {
+            return Ok(None);
+        }
+        self.catalog(txn, info).map(Some)
     }
 
     /// The labels that this transaction gave to enums that were there before
@@ -673,6 +683,9 @@ struct TxnState {
     snapshot_set: bool,
     /// transaction_timestamp()
     start: i64,
+    /// of the extended protocol, and nothing has run in it so far: the first
+    /// statement is no part of a block yet (XACT_FLAGS_PIPELINING)
+    first: bool,
 }
 
 /// The settings when a transaction block began, and those to have when it
@@ -703,7 +716,7 @@ struct Modes {
 
 impl TxnState {
     fn new(txn: Txn, implicit: bool, modes: Modes) -> Self {
-        TxnState { txn, savepoints: Vec::new(), failed: false, implicit, modes, snapshot_set: false, start: crate::datetime::now_usecs() }
+        TxnState { txn, savepoints: Vec::new(), failed: false, implicit, modes, snapshot_set: false, start: crate::datetime::now_usecs(), first: false }
     }
 
     /// The check hooks of transaction_isolation, _read_only and _deferrable
@@ -762,7 +775,7 @@ fn bool_setting(name: &str, v: &str) -> PgResult<bool> {
 }
 
 /// A transaction mode set as a parameter: SET [default_]transaction_... = value
-fn mode_setting(name: &str, v: &str) -> PgResult<TxnMode> {
+pub(crate) fn mode_setting(name: &str, v: &str) -> PgResult<TxnMode> {
     match name.strip_prefix("default_").unwrap_or(name) {
         "transaction_isolation" => match IsoLevel::ALL.iter().find(|l| l.name().eq_ignore_ascii_case(v)) {
             Some(l) => Ok(TxnMode::Isolation(*l)),
@@ -774,7 +787,7 @@ fn mode_setting(name: &str, v: &str) -> PgResult<TxnMode> {
     }
 }
 
-const TXN_SETTINGS: [&str; 3] = ["transaction_isolation", "transaction_read_only", "transaction_deferrable"];
+pub(crate) const TXN_SETTINGS: [&str; 3] = ["transaction_isolation", "transaction_read_only", "transaction_deferrable"];
 
 pub(crate) fn planner_settings(settings: &std::collections::BTreeMap<String, String>) -> Settings {
     let on = |k: &str| !matches!(settings.get(k).map(|v| v.to_lowercase()).as_deref(), Some("off" | "false" | "0" | "no"));
@@ -802,6 +815,98 @@ pub(crate) fn planner_settings(settings: &std::collections::BTreeMap<String, Str
             partwise_join: set("enable_partitionwise_join"),
             partwise_agg: set("enable_partitionwise_aggregate"),
         },
+    }
+}
+
+/// What a procedure can do that runs outside a transaction block, and a DO
+/// block: end the transaction, and go on with another one
+pub(crate) trait Transactions {
+    /// COMMIT or ROLLBACK. There is a new transaction in the handle then,
+    /// also after an error
+    fn end(&self, txn: &Txn, calls: &crate::functions::Calls, commit: bool, chain: bool) -> PgResult<()>;
+    /// How often that was
+    fn ended(&self) -> u64;
+    /// The session as it is after that
+    fn show(&self, txn: &Txn, info: &mut SessionInfo);
+    /// GetTransactionSnapshot(), for a statement (`lasting`), or only to see
+    /// what is in the catalog
+    fn take_snapshot(&self, txn: &Txn, lasting: bool) -> PgResult<()>;
+    /// SET TRANSACTION
+    fn set_modes(&self, txn: &Txn, calls: &crate::functions::Calls, info: &mut SessionInfo, modes: &[TxnMode]) -> PgResult<()>;
+}
+
+struct Procedure<'s> {
+    /// the state is that of the transaction, whose handle the callers have
+    inner: RefCell<(&'s mut Session, TxnState)>,
+    ended: Cell<u64>,
+    cat: RefCell<Arc<Catalog>>,
+}
+
+impl Transactions for Procedure<'_> {
+    fn end(&self, txn: &Txn, calls: &crate::functions::Calls, commit: bool, chain: bool) -> PgResult<()> {
+        let mut g = self.inner.borrow_mut();
+        let (s, state) = &mut *g;
+        let (modes, implicit) = (state.modes, state.implicit);
+        txn.swap(&state.txn);
+        let none = TxnState::new(Txn::none(s.info.pid), implicit, modes);
+        let r = s.end_in_procedure(std::mem::replace(state, none), calls, commit);
+        // SPI starts the next one at once
+        *state = s.new_txn(implicit);
+        if chain {
+            state.modes = modes;
+        }
+        txn.swap(&state.txn);
+        self.ended.set(self.ended.get() + 1);
+        s.show_modes(state.modes);
+        s.set_up(txn);
+        calls.read_only.store(state.modes.read_only, std::sync::atomic::Ordering::Relaxed);
+        crate::datetime::set_ctx(crate::datetime::Ctx { txn_start: state.start, tz: s.tz.clone(), ..crate::datetime::ctx() });
+        s.info.activity.change(|a| (a.xact_start, a.xid) = (state.start, None));
+        s.db.storage.begin_statement(txn);
+        let cat = s.db.catalog(txn, &s.info)?;
+        s.identify(&cat);
+        let known = calls.catalog.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| self.cat.borrow().clone());
+        if !Arc::ptr_eq(&known, &cat) {
+            calls.defined(&cat);
+        }
+        *self.cat.borrow_mut() = cat;
+        r
+    }
+
+    fn ended(&self) -> u64 {
+        self.ended.get()
+    }
+
+    fn show(&self, txn: &Txn, info: &mut SessionInfo) {
+        let g = self.inner.borrow();
+        (info.settings, info.me, info.user) = (g.0.info.settings.clone(), g.0.info.me, g.0.info.user.clone());
+        info.txn_snapshot = Some((txn.oxid(), txn.snapshot()));
+    }
+
+    fn take_snapshot(&self, txn: &Txn, lasting: bool) -> PgResult<()> {
+        let mut g = self.inner.borrow_mut();
+        let (s, state) = &mut *g;
+        if !state.snapshot_set || !state.modes.isolation.one_snapshot() {
+            s.db.storage.refresh(txn);
+        }
+        state.snapshot_set |= lasting;
+        if lasting && state.modes.isolation == IsoLevel::Serializable {
+            s.db.storage.begin_serializable(txn, state.modes.read_only, state.modes.deferrable, None)?;
+        }
+        Ok(())
+    }
+
+    fn set_modes(&self, txn: &Txn, calls: &crate::functions::Calls, info: &mut SessionInfo, modes: &[TxnMode]) -> PgResult<()> {
+        let mut g = self.inner.borrow_mut();
+        let (s, state) = &mut *g;
+        modes.iter().try_for_each(|m| state.set_mode(*m))?;
+        s.show_modes(state.modes);
+        s.set_up(txn);
+        calls.read_only.store(state.modes.read_only, std::sync::atomic::Ordering::Relaxed);
+        let mut now = (*info.settings).clone();
+        now.extend(TXN_SETTINGS.iter().filter_map(|n| s.settings.get(*n).map(|v| (n.to_string(), v.clone()))));
+        info.settings = Arc::new(now);
+        Ok(())
     }
 }
 
@@ -833,6 +938,7 @@ fn notes(storage: &Storage, txn: &Txn, info: &SessionInfo, stmt: &Statement) -> 
 pub(crate) fn command_name(s: &Statement) -> &'static str {
     match s {
         Statement::Select(_) => writes(s).unwrap_or("SELECT"),
+        Statement::Begin { start: true, .. } => "START TRANSACTION",
         Statement::Begin { .. } => "BEGIN",
         Statement::Commit { .. } => "COMMIT",
         Statement::Rollback { .. } => "ROLLBACK",
@@ -1526,6 +1632,7 @@ pub(crate) fn drop_hint(cat: &Catalog, key: &str) -> &'static str {
 /// heap_drop_with_catalog()
 pub(crate) fn remove_table(storage: &Storage, txn: &Txn, cat: &Catalog, t: &Table) -> PgResult<()> {
     if storage.write(txn, CATALOG_TREE, vec![Datum::Text(t.name.clone())], WriteMode::Delete, None)? == Write::Done {
+        std::iter::once(t.oid).chain(t.indexes.iter().map(|i| i.oid)).try_for_each(|o| storage.conflict_with_readers(txn, o))?;
         storage.drop_tree(txn, t.oid);
         crate::trigger::relation_dropped(storage, txn, cat, t.oid)?;
         crate::rules::relation_dropped(storage, txn, cat, t.oid)?;
@@ -1552,11 +1659,14 @@ pub(crate) fn delete_one(storage: &Storage, txn: &Txn, by: By, t: &Table, key: &
 
 /// Every row of a table goes
 pub(crate) fn delete_all(storage: &Storage, txn: &Txn, by: By, t: &Table) -> PgResult<()> {
-    for (key, row) in storage.scan(txn, t.oid)? {
-        storage.write(txn, t.oid, key.clone(), WriteMode::Delete, None)?;
-        remove_index_entries(storage, txn, by, t, &key, &row)?;
-    }
-    Ok(())
+    std::iter::once(t.oid).chain(t.indexes.iter().map(|i| i.oid)).try_for_each(|o| storage.conflict_with_readers(txn, o))?;
+    storage.untracked(txn, || {
+        for (key, row) in storage.scan(txn, t.oid)? {
+            storage.write(txn, t.oid, key.clone(), WriteMode::Delete, None)?;
+            remove_index_entries(storage, txn, by, t, &key, &row)?;
+        }
+        Ok(())
+    })
 }
 
 /// Does the statement change temporary tables of the session only? A
@@ -1951,6 +2061,11 @@ pub struct Session {
     ri: crate::ri::RiState,
     /// the statement runs in its own transaction
     autocommit_stmt: bool,
+    /// for the CALL or DO about to run: the transaction that it may end
+    /// (without its handle)
+    procedure: Option<TxnState>,
+    /// it has ended that, and this is the one after
+    renewed: Option<TxnState>,
     /// a COPY FROM STDIN waiting for its data
     pending_copy: Option<Box<CopyStmt>>,
     copy_buf: Vec<u8>,
@@ -2028,6 +2143,8 @@ pub(crate) struct Cursor {
     pub forward: bool,
     pub text: Arc<str>,
     pub created: i64,
+    /// a loop goes over it: it stays when the transaction ends
+    pub pinned: bool,
 }
 
 impl Cursor {
@@ -2236,6 +2353,9 @@ impl TxnRows<'_> {
     fn read_lock(&self, t: &Table) -> PgResult<()> {
         crate::foreign::check_reachable(self.catalog, t)?;
         crate::matview::check_scannable(t)?;
+        if crate::names::in_temp(&t.name) {
+            self.storage.exempt(self.txn, std::iter::once(t.oid).chain(t.indexes.iter().map(|i| i.oid)));
+        }
         self.storage.lock_for_read(self.txn, t.oid)
     }
 }
@@ -2370,6 +2490,10 @@ impl RowSource for TxnRows<'_> {
         Ok(r)
     }
 
+    fn safe_snapshot_blockers(&self, pid: i32) -> Vec<i32> {
+        self.storage.safe_snapshot_blockers(pid)
+    }
+
     fn blocking_pids(&self, pid: i32) -> Vec<i32> {
         self.storage.blocking_pids(pid)
     }
@@ -2476,7 +2600,7 @@ impl Session {
         let cursors: Arc<Mutex<Cursors>> = Default::default();
         let prepared: Arc<Mutex<PreparedStatements>> = Default::default();
         let info = SessionInfo { prepared: prepared.clone(), query: "".into(), portal: None, reset_to: Default::default(), counted: Default::default(), activity: Default::default(), user: user.to_string(), me: Default::default(), database: db.name.clone(), settings: Arc::new(settings.clone()), prng: Default::default(), seq: Some(Arc::new(crate::sequence::SeqSession::new(db.clone()))), pid: 0, set_config: Default::default(), txn_snapshot: None, fn_args: None, in_block: false, calls: Default::default(), cursors: cursors.clone(), temp_files: Default::default(), portals: Default::default(), transitions: Default::default(), temp: Arc::new(names::Temporary { schema: format!("pg_temp_{}", db.free_slot()), ..Default::default() }) };
-        Session { db, late_notices: vec![], interrupt: Default::default(), txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, pending_copy: None, copy_buf: Vec::new(), copy_too_large: false, prepared, cursors, guc: None, identity: Default::default(), depth: 0, superuser: false, dest: None }
+        Session { db, late_notices: vec![], interrupt: Default::default(), txn: None, info, settings, tz, ri: Default::default(), autocommit_stmt: false, procedure: None, renewed: None, pending_copy: None, copy_buf: Vec::new(), copy_too_large: false, prepared, cursors, guc: None, identity: Default::default(), depth: 0, superuser: false, dest: None }
     }
 
     /// Is the role that logged in a superuser?
@@ -2556,7 +2680,7 @@ impl Session {
     /// What others see of the transaction
     fn show_transaction(&self) {
         let (start, xid) = match &self.txn {
-            Some(t) => (t.start, (!self.db.storage.untouched(&t.txn)).then(|| t.txn.oxid)),
+            Some(t) => (t.start, (!self.db.storage.untouched(&t.txn)).then(|| t.txn.oxid())),
             None => (0, None),
         };
         self.info.activity.change(|a| (a.xact_start, a.xid) = (start, xid));
@@ -2812,7 +2936,7 @@ impl Session {
     /// PostgreSQL (exec_execute_message / finish_xact_command at Sync).
     pub fn begin_pipeline(&mut self) {
         if self.txn.is_none() {
-            self.txn = Some(self.new_txn(true));
+            self.txn = Some(TxnState { first: true, ..self.new_txn(true) });
         }
     }
 
@@ -3076,6 +3200,9 @@ impl Session {
         let r = self.execute_caught(block, stmt, params, param_types);
         self.depth -= 1;
         if self.depth == 0 {
+            if let Some(t) = &mut self.txn {
+                t.first = false;
+            }
             if self.txn.is_none() || (block == Some(false) && matches!(stmt, Statement::Commit { chain: true } | Statement::Rollback { chain: true })) {
                 self.count_end(matches!(&r, Ok(r) if r.tag != "ROLLBACK"));
             } else {
@@ -3360,21 +3487,21 @@ impl Session {
                 self.planned(name);
                 return self.execute_stmt(&Statement::Explain { options: options.clone(), stmt: Box::new(inner) }, &vals, &types);
             }
-            Statement::Begin { modes } => {
+            Statement::Begin { modes, .. } => {
                 if let Some(t) = &mut self.txn {
                     if t.implicit {
                         t.implicit = false;
                         self.set_modes(modes)?;
-                        let mut r = ExecResult::command("BEGIN");
+                        let mut r = ExecResult::command(command_name(stmt));
                         r.txn_event = Some(TxnEvent::Begin);
                         return Ok(r);
                     }
                     self.set_modes(modes)?;
-                    return Ok(ExecResult::command("BEGIN").with_warning("there is already a transaction in progress"));
+                    return Ok(ExecResult::command(command_name(stmt)).with_warning("there is already a transaction in progress"));
                 }
                 self.txn = Some(self.new_txn(false));
                 self.set_modes(modes)?;
-                let mut r = ExecResult::command("BEGIN");
+                let mut r = ExecResult::command(command_name(stmt));
                 r.txn_event = Some(TxnEvent::Begin);
                 return Ok(r);
             }
@@ -3604,12 +3731,26 @@ impl Session {
         // send even single statements) that has done nothing yet can start
         // over like a single statement
         let restartable = autocommit || (state.implicit && state.savepoints.is_empty() && storage.untouched(&state.txn));
+        // CALL and DO may end the transaction (SPI's non-atomic contexts)
+        let non_atomic = (autocommit || (state.implicit && state.first)) && matches!(stmt, Statement::Call(_) | Statement::Do { .. });
+        // they have done so: they cannot start over
+        let mut ended = false;
         let mut attempts = 0;
         loop {
             let result = loop {
                 let mark = storage.mark(&state.txn);
                 let queued = self.ri.deferred.len();
+                if let Err(e) = self.start_serializable(stmt, &state) {
+                    break Err(e);
+                }
+                self.procedure = non_atomic.then(|| TxnState { txn: Txn::none(self.info.pid), savepoints: vec![], ..state });
                 let mut r = self.execute_inner(stmt, &state.txn, params, param_types);
+                self.procedure = None;
+                if let Some(now) = self.renewed.take() {
+                    (state.modes, state.start, state.snapshot_set) = (now.modes, now.start, true);
+                    ended = true;
+                    break r;
+                }
                 // a client that has a part of the result cannot get another
                 // one: that part would have to be right (see dest.rs)
                 let sent = self.dest.as_ref().is_some_and(|d| d.borrow().sent());
@@ -3649,7 +3790,7 @@ impl Session {
                         storage.undo_session_locks(&state.txn);
                         storage.refresh(&state.txn);
                     }
-                    Err(e) if restartable && e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 1000 => {
+                    Err(e) if restartable && e.sqlstate == code::SERIALIZATION_FAILURE && !crate::storage::predicate::is_failure(&e) && attempts < 1000 => {
                         // single statement: retry with a new snapshot (read committed behavior)
                         attempts += 1;
                         storage.undo_session_locks(&state.txn);
@@ -3693,7 +3834,7 @@ impl Session {
                         return Ok(v);
                     }
                     // commit-time conflict (e.g. a concurrent CREATE INDEX): run it again
-                    Err(e) if e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 1000 && !self.dest.as_ref().is_some_and(|d| d.borrow().sent()) => {
+                    Err(e) if e.sqlstate == code::SERIALIZATION_FAILURE && !crate::storage::predicate::is_failure(&e) && attempts < 1000 && !ended && !self.dest.as_ref().is_some_and(|d| d.borrow().sent()) => {
                         attempts += 1;
                         if let Some(d) = &self.dest {
                             d.borrow_mut().discard();
@@ -3703,7 +3844,7 @@ impl Session {
                     Err(e) => return Err(e),
                 },
                 // a deferred check met a key changed since the snapshot
-                Err(e) if e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 1000 && !self.dest.as_ref().is_some_and(|d| d.borrow().sent()) => {
+                Err(e) if e.sqlstate == code::SERIALIZATION_FAILURE && !crate::storage::predicate::is_failure(&e) && attempts < 1000 && !ended && !self.dest.as_ref().is_some_and(|d| d.borrow().sent()) => {
                     attempts += 1;
                     if let Some(d) = &self.dest {
                         d.borrow_mut().discard();
@@ -3779,7 +3920,7 @@ impl Session {
             let mut run = || -> PgResult<()> {
                 // triggers may defer more
                 while !pend.is_empty() {
-                    let calls = Arc::new(crate::functions::Calls { read_only: t.modes.read_only, ri: Mutex::new(self.ri.nested()), ..Default::default() });
+                    let calls = Arc::new(crate::functions::Calls { read_only: t.modes.read_only.into(), ri: Mutex::new(self.ri.nested()), ..Default::default() });
                     let info = SessionInfo { calls: calls.clone(), ..self.info.clone() };
                     let cat = self.db.catalog(&t.txn, &info)?;
                     storage.begin_statement(&t.txn);
@@ -3820,13 +3961,84 @@ impl Session {
         }
     }
 
+    /// Run a procedure that may end the transaction
+    fn with_procedure<T>(&mut self, t: TxnState, cat: &Arc<Catalog>, f: impl FnOnce(&dyn Transactions) -> PgResult<T>) -> PgResult<T> {
+        let p = Procedure { ended: Cell::new(0), cat: RefCell::new(cat.clone()), inner: RefCell::new((self, t)) };
+        let r = f(&p);
+        let ended = p.ended.get() > 0;
+        let (s, t) = p.inner.into_inner();
+        s.renewed = ended.then_some(t);
+        r
+    }
+
+    /// The end of a transaction inside a procedure: _SPI_commit() and
+    /// _SPI_rollback()
+    fn end_in_procedure(&mut self, mut t: TxnState, calls: &crate::functions::Calls, commit: bool) -> PgResult<()> {
+        let db = self.db.clone();
+        // what was set so far stays with a commit, but not SET LOCAL
+        let set = std::mem::take(&mut *self.info.set_config.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut r = Ok(());
+        if commit {
+            let outside = std::mem::replace(&mut self.autocommit_stmt, false);
+            r = set.into_iter().filter(|s| !TXN_SETTINGS.contains(&s.0.to_lowercase().as_str())).try_for_each(|(name, value, local)| {
+                let name = name.to_lowercase();
+                if crate::roles::is_identity(&name) {
+                    return self.set_identity(&name, &value, local);
+                }
+                let value = if value.eq_ignore_ascii_case("default") { self.default_setting(&name) } else { value };
+                self.apply_setting(&name, &value, local)
+            });
+            self.autocommit_stmt = outside;
+        }
+        // PreCommit_Portals(), AtAbort_Portals()
+        self.open_cursors().retain(|_, c| c.pinned || (c.hold && (commit || !c.in_txn)));
+        self.open_cursors().values_mut().for_each(|c| c.in_txn = false);
+        let left = std::mem::take(&mut *calls.ri.lock().unwrap_or_else(|e| e.into_inner()));
+        self.ri.deferred.extend(left.deferred);
+        if commit && r.is_ok() {
+            r = self.run_deferred(&mut t);
+        }
+        let r = match r {
+            Ok(()) if commit => db.storage.commit(t.txn),
+            Ok(()) => db.storage.abort(t.txn),
+            Err(e) => db.storage.abort(t.txn).and(Err(e)),
+        };
+        self.ri.reset();
+        *calls.ri.lock().unwrap_or_else(|e| e.into_inner()) = self.ri.nested();
+        let done = commit && r.is_ok();
+        self.end_settings(done);
+        self.count_end(done);
+        let mut notices = calls.notices.lock().unwrap_or_else(|e| e.into_inner());
+        notices.append(&mut self.late_notices);
+        notices.extend(db.storage.notifications.take_warning(self.info.pid).map(|w| ("WARNING", w)));
+        r.map_err(|mut e| {
+            if e.extra.is_some() {
+                notices.append(&mut e.extra().notices);
+            }
+            e
+        })
+    }
+
+    /// GetTransactionSnapshot(), for SERIALIZABLE
+    fn start_serializable(&self, stmt: &Statement, t: &TxnState) -> PgResult<()> {
+        if t.modes.isolation != IsoLevel::Serializable || !takes_snapshot(stmt) || matches!(stmt, Statement::SetTransactionSnapshot { .. }) {
+            return Ok(());
+        }
+        self.db.storage.begin_serializable(&t.txn, t.modes.read_only, t.modes.deferrable, None)
+    }
+
+    /// What a transaction has to know of the settings
+    fn set_up(&self, txn: &Txn) {
+        self.db.storage.set_lock_timeout(txn, self.millis("lock_timeout"), self.millis("deadlock_timeout"));
+        txn.set_read_committed(self.info.settings.get("transaction_isolation").is_none_or(|v| v.starts_with("read")));
+    }
+
     fn execute_inner(&mut self, stmt: &Statement, txn: &Txn, params: &[Datum], param_types: &[Option<DataType>]) -> PgResult<ExecResult> {
         // what the functions it calls share
-        let calls = Arc::new(crate::functions::Calls { read_only: self.info.settings.get("transaction_read_only").is_some_and(|v| v == "on"), ri: Mutex::new(self.ri.nested()), non_atomic: self.autocommit_stmt && matches!(stmt, Statement::Call(_) | Statement::Do { .. }), ..Default::default() });
+        let calls = Arc::new(crate::functions::Calls { read_only: self.info.settings.get("transaction_read_only").is_some_and(|v| v == "on").into(), ri: Mutex::new(self.ri.nested()), ..Default::default() });
         let db = self.db.clone();
         db.storage.begin_statement(txn);
-        db.storage.set_lock_timeout(txn, self.millis("lock_timeout"), self.millis("deadlock_timeout"));
-        txn.set_read_committed(self.info.settings.get("transaction_isolation").is_none_or(|v| v.starts_with("read")));
+        self.set_up(txn);
         let open: Vec<String> = self.open_cursors().keys().cloned().collect();
         let mut r = self.execute_with(stmt, txn, params, param_types, calls.clone());
         db.storage.show_changes(txn);
@@ -3859,7 +4071,7 @@ impl Session {
     fn execute_with(&mut self, stmt: &Statement, txn: &Txn, params: &[Datum], param_types: &[Option<DataType>], calls: Arc<crate::functions::Calls>) -> PgResult<ExecResult> {
         let mut info = self.info.clone();
         info.calls = calls;
-        info.txn_snapshot = Some((txn.oxid, txn.snapshot()));
+        info.txn_snapshot = Some((txn.oxid(), txn.snapshot()));
         info.in_block = !self.autocommit_stmt;
         let db = self.db.clone();
         let storage = &db.storage;
@@ -4026,7 +4238,11 @@ impl Session {
             Statement::Do { language, body, at } => {
                 crate::roles::check_language(&cat, &info, language)?;
                 let src = TxnRows { storage, txn, catalog: &cat };
-                crate::functions::execute_do(language, body, *at, &ExecCtx::new(&cat, &src, &[], &info))
+                let ctx = ExecCtx::new(&cat, &src, &[], &info);
+                match self.procedure.take() {
+                    Some(t) => self.with_procedure(t, &cat, |c| crate::functions::execute_do(language, body, *at, &ctx, Some(c))),
+                    None => crate::functions::execute_do(language, body, *at, &ctx, None),
+                }
             }
             Statement::Call(e) => {
                 let mut b = Binder::new(&cat, &info, param_types);
@@ -4035,7 +4251,10 @@ impl Session {
                 let src = TxnRows { storage, txn, catalog: &cat };
                 let ctx = ExecCtx::new(&cat, &src, params, &info);
                 let vals = args.iter().map(|a| eval(a, &vec![], &ctx, None)).collect::<PgResult<Vec<_>>>()?;
-                crate::functions::call_procedure(&call, &vals, &ctx)
+                match self.procedure.take() {
+                    Some(t) if crate::functions::may_end_transactions(&call.func) => self.with_procedure(t, &cat, |c| crate::functions::call_procedure(&call, &vals, &ctx, Some(c))),
+                    _ => crate::functions::call_procedure(&call, &vals, &ctx, None),
+                }
             }
             Statement::DeclareCursor { name, hold, scroll, binary, insensitive, query } => {
                 if *hold && info.me.restricted {
@@ -4077,7 +4296,7 @@ impl Session {
                 let ctx = ExecCtx::new(&cat, &src, params, &info);
                 let scrolls = scroll.unwrap_or_else(|| query.locking.is_empty() && runs_backward(&q.plan));
                 let rows = crate::exec::stored(&q.plan, &ctx, None)?;
-                self.open_cursors().insert(name.clone(), Cursor { columns: q.columns, rows, pos: 0, hold: *hold, in_txn: !self.autocommit_stmt, binary: *binary, scroll: scrolls, forward: *scroll == Some(false), text: info.query.clone(), created: crate::datetime::ctx().stmt_start });
+                self.open_cursors().insert(name.clone(), Cursor { columns: q.columns, rows, pos: 0, hold: *hold, in_txn: !self.autocommit_stmt, binary: *binary, scroll: scrolls, forward: *scroll == Some(false), text: info.query.clone(), created: crate::datetime::ctx().stmt_start, pinned: false });
                 Ok(ExecResult::command("DECLARE CURSOR"))
             }
             Statement::Fetch { name, dir, move_only } => {
@@ -4111,12 +4330,18 @@ impl Session {
                 if self.autocommit_stmt {
                     return pg_err!(code::NO_ACTIVE_SQL_TRANSACTION, "SET TRANSACTION can only be used in transaction blocks");
                 }
-                let bad = || PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid snapshot identifier: \"{id}\""));
-                let (c, o) = id.split_once('-').ok_or_else(bad)?;
-                let csn = u64::from_str_radix(c, 16).map_err(|_| bad())?;
-                let oxid = u64::from_str_radix(o, 16).map_err(|_| bad())?;
-                if !storage.import_snapshot(txn, oxid, csn) {
-                    return pg_err!(code::INVALID_PARAMETER_VALUE, "could not import the requested snapshot");
+                // ImportSnapshot()
+                if !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F' | b'-')) {
+                    return pg_err!(code::INVALID_PARAMETER_VALUE, "invalid snapshot identifier: \"{id}\"");
+                }
+                let hex = |s: &str| u64::from_str_radix(s, 16).ok();
+                let known = id.split_once('-').and_then(|(c, o)| Some((hex(c)?, hex(o)?)));
+                let Some((_, oxid)) = known.filter(|(csn, oxid)| storage.import_snapshot(txn, *oxid, *csn)) else {
+                    return pg_err!(code::UNDEFINED_OBJECT, "snapshot \"{id}\" does not exist");
+                };
+                let on = |n: &str| info.settings.get(n).is_some_and(|v| v == "on");
+                if info.settings.get("transaction_isolation").is_some_and(|v| v == "serializable") {
+                    storage.begin_serializable(txn, on("transaction_read_only"), on("transaction_deferrable"), Some(oxid))?;
                 }
                 Ok(ExecResult::command("SET"))
             }
@@ -4275,13 +4500,13 @@ impl Session {
     }
 }
 
-fn cannot_reset(name: &str) -> PgError {
+pub(crate) fn cannot_reset(name: &str) -> PgError {
     PgError::new(code::FEATURE_NOT_SUPPORTED, format!("parameter \"{name}\" cannot be reset"))
 }
 
 /// PlannedStmtRequiresSnapshot(): after such a statement, the isolation
 /// level cannot change any more
-fn takes_snapshot(s: &Statement) -> bool {
+pub(crate) fn takes_snapshot(s: &Statement) -> bool {
     !matches!(
         s,
         Statement::Set { .. } | Statement::SetLocal { .. } | Statement::Reset { .. } | Statement::Show { .. } | Statement::SetTransaction { .. } | Statement::SetConstraints { .. } | Statement::Lock { .. } | Statement::Listen { .. } | Statement::Notify { .. } | Statement::Unlisten { .. } | Statement::Fetch { .. } | Statement::CloseCursor { .. } | Statement::Prepare { .. } | Statement::Deallocate { .. }
@@ -6090,6 +6315,7 @@ pub(crate) fn write_index_def(storage: &Storage, txn: &Txn, t: &Table, i: &Index
 
 pub(crate) fn remove_index(storage: &Storage, txn: &Txn, t: &Table, i: &Index) -> PgResult<()> {
     storage.write(txn, CATALOG_TREE, vec![Datum::Text(names::beside(&t.name, &i.name))], WriteMode::Delete, None)?;
+    storage.transfer_predicate_locks(i.oid, t.oid);
     storage.drop_tree(txn, i.oid);
     storage.mark_ddl(txn, t.oid)
 }
@@ -8885,6 +9111,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
     for oi in &old.indexes {
         let kept = t.indexes.iter().zip(&new_indexes).any(|(x, rebuild)| !rebuild && x.oid == oi.oid);
         if !kept {
+            storage.transfer_predicate_locks(oi.oid, old.oid);
             storage.drop_tree(txn, oi.oid);
         }
     }

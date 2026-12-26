@@ -661,13 +661,13 @@ pub fn add(storage: &Storage, txn: &Txn, i: &Index, types: &[DataType], key: &[D
         prefix.truncate(prefix.len() - 2);
         let entries = storage.scan_range(txn, i.oid, &KeyRange { lo: Some((prefix.clone(), true)), hi: Some((prefix, true)), ..Default::default() })?;
         let classes = classes(i, types);
-        let own: Vec<(Key, Row)> = entries.iter().filter(|e| parts(&e.0).is_some_and(|p| p.2 == txn.oxid as i64)).cloned().collect();
+        let own: Vec<(Key, Row)> = entries.iter().filter(|e| parts(&e.0).is_some_and(|p| p.2 == txn.oxid() as i64)).cloned().collect();
         let Some(range) = ranges(entries, &classes).pop().filter(|r| r.rows >= 0) else { return Ok(()) };
         for (k, ((d, mut have), c)) in vals.iter().zip(range.columns).zip(&classes).enumerate() {
             if !have.add(d, c, None) {
                 continue;
             }
-            let key = entry(&start, k as i16, txn.oxid as i64);
+            let key = entry(&start, k as i16, txn.oxid() as i64);
             let old = own.iter().find(|e| e.0 == key);
             let mut mine = old.map(|e| Summary::read(&e.1)).unwrap_or_default();
             mine.add(d, c, None);
