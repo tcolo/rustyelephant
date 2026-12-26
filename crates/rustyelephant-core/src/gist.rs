@@ -41,6 +41,8 @@ pub enum Strategy {
     Query(QueryOp),
     /// that of a GIN index, by its number
     Gin(u8),
+    /// a comparison, with a BRIN index
+    Cmp(CmpOp),
     Equal,
     Null,
     NotNull,
@@ -69,6 +71,11 @@ pub struct SearchExpr {
 /// The same for any access method but btree and hash
 /// `value`: what the key may be compared with
 pub fn clause_of<'a>(method: u32, c: &'a BExpr, key: &BExpr, value: Values) -> Option<(Strategy, &'a BExpr, bool)> {
+    if method == crate::brin::BRIN
+        && let Some((op, v, left)) = crate::optimizer::key_condition_with(c, key, value)
+    {
+        return Some((Strategy::Cmp(op), v, left));
+    }
     let found = if method == crate::opclasscmds::GIN { crate::gin::clause(c, key, value) } else { clause(c, key, value) };
     found.filter(|f| !matches!(f.0, Strategy::Geo(op) if !searchable(method, op, false)))
 }
@@ -78,16 +85,16 @@ type Values<'a> = &'a dyn Fn(&BExpr) -> bool;
 /// match_clause_to_indexcol(): the condition as one on the key, the value,
 /// and is the key on the left?
 fn clause<'a>(c: &'a BExpr, key: &BExpr, is_steady: Values) -> Option<(Strategy, &'a BExpr, bool)> {
-    use crate::optimizer::is_key;
+    use crate::optimizer::{is_compared, is_key};
     use RangeOp as R;
     const NONE: BExpr = BExpr::Const(Datum::Null);
     static NULL: BExpr = NONE;
     match c {
         BExpr::IsNull { expr, negated } if is_key(expr, key) => Some((if *negated { Strategy::NotNull } else { Strategy::Null }, &NULL, true)),
         BExpr::Cmp { op, left, right } if is_address(left) || is_address(right) => {
-            let op = if is_key(left, key) && is_steady(right) {
+            let op = if is_compared(left, key) && is_steady(right) {
                 return Some((net(*op)?, right, true));
-            } else if is_key(right, key) && is_steady(left) {
+            } else if is_compared(right, key) && is_steady(left) {
                 crate::predtest::commuted(*op)
             } else {
                 return None;
@@ -104,10 +111,10 @@ fn clause<'a>(c: &'a BExpr, key: &BExpr, is_steady: Values) -> Option<(Strategy,
                 "network_overlap" => "network_overlap",
                 _ => return None,
             };
-            if is_key(left, key) && is_steady(right) {
+            if is_compared(left, key) && is_steady(right) {
                 return Some((Strategy::Net(*op), right, true));
             }
-            (is_key(right, key) && is_steady(left)).then_some((Strategy::Net(basic::find(com)?), left, false))
+            (is_compared(right, key) && is_steady(left)).then_some((Strategy::Net(basic::find(com)?), left, false))
         }
         BExpr::Cmp { op: CmpOp::Eq, left, right } if is_key(left, key) && is_steady(right) => Some((Strategy::Equal, right, true)),
         BExpr::Cmp { op: CmpOp::Eq, left, right } if is_key(right, key) && is_steady(left) => Some((Strategy::Equal, left, false)),
@@ -193,7 +200,7 @@ pub fn distance<'a>(method: u32, e: &'a BExpr, key: &BExpr) -> Option<(GeoOp, &'
 fn geo_clause<'a>(op: GeoOp, args: &'a [BExpr], key: &BExpr, is_steady: Values, sort: bool) -> Option<(GeoOp, &'a BExpr, bool)> {
     use crate::optimizer::is_key;
     let [left, right] = args else { return None };
-    let any = |op| [GIST, SPGIST].into_iter().any(|m| searchable(m, op, sort));
+    let any = |op| [GIST, SPGIST, crate::brin::BRIN].into_iter().any(|m| searchable(m, op, sort));
     if is_key(left, key) && is_steady(right) && any(op) {
         return Some((op, right, true));
     }
@@ -214,7 +221,7 @@ pub fn geo_function(op: u32) -> Option<GeoOp> {
 /// ORDER BY?
 pub fn searchable(method: u32, op: GeoOp, sort: bool) -> bool {
     static FOUND: std::sync::OnceLock<Vec<(u32, GeoOp, bool)>> = std::sync::OnceLock::new();
-    FOUND.get_or_init(|| crate::opclasscmds::builtin_operators(&[GIST, SPGIST]).into_iter().filter_map(|(m, o, sort)| Some((m, geo_function(o)?, sort))).collect()).contains(&(method, op, sort))
+    FOUND.get_or_init(|| crate::opclasscmds::builtin_operators(&[GIST, SPGIST, crate::brin::BRIN]).into_iter().filter_map(|(m, o, sort)| Some((m, geo_function(o)?, sort))).collect()).contains(&(method, op, sort))
 }
 
 /// Can an index give back the values of a column (gistcanreturn())?
@@ -222,7 +229,7 @@ pub fn searchable(method: u32, op: GeoOp, sort: bool) -> bool {
 /// and circles the box
 pub fn can_return(method: u32, ty: &DataType) -> bool {
     match method {
-        HASH | crate::opclasscmds::GIN => false,
+        HASH | crate::opclasscmds::GIN | crate::brin::BRIN => false,
         GIST | SPGIST => matches!(crate::pgtype::base_type(ty), DataType::Range(_) | DataType::Geo(geo::GeoType::Point | geo::GeoType::Box) | DataType::Basic(_)),
         _ => true,
     }
@@ -592,7 +599,7 @@ pub fn matches(key: &[Datum], all: &[Search]) -> bool {
         match s.strategy {
             Strategy::Null => d.is_null(),
             Strategy::NotNull => !d.is_null(),
-            Strategy::Near(_) | Strategy::Gin(_) => true,
+            Strategy::Near(_) | Strategy::Gin(_) | Strategy::Cmp(_) => true,
             _ if d.is_null() => false,
             Strategy::Match => match (d, &s.value) {
                 (Datum::Bytea(b), Datum::TsQuery(q)) => entry_consistent(b, q),

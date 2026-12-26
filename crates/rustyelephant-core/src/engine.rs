@@ -2375,6 +2375,13 @@ fn rows_by_index_ranges(storage: &Storage, txn: &Txn, cat: &Catalog, t: &Table, 
         return Ok(out);
     };
     let mut out = Vec::new();
+    if idx.method() == crate::brin::BRIN {
+        let types = cat.index_rules.get(cat, t, idx)?.types.clone();
+        for part in crate::brin::search(storage, txn, idx, &types, ranges)? {
+            out.extend(storage.scan_range_some(txn, t.oid, &part, keep)?);
+        }
+        return Ok(out);
+    }
     // fetched in table order, as a bitmap heap scan does
     let mut keys: Vec<KeyVec> = Vec::new();
     let classes = if idx.method() == crate::opclasscmds::GIN { cat.index_rules.get(cat, t, idx)?.classes(idx) } else { vec![] };
@@ -5064,6 +5071,7 @@ fn vacuum_stmt(storage: &Storage, txn: &Txn, cat: &Catalog, info: &SessionInfo, 
         if vacuum {
             let rows = storage.scan(txn, t.oid)?;
             crate::statistics::counted(storage, txn, t, &rows, true)?;
+            summarize_new(storage, txn, (cat, info), t)?;
             if let Some(s) = stats {
                 s.ran(t.oid, crate::stats::Run::Vacuum, start.elapsed(), Some(rows.len() as i64), true);
             }
@@ -5758,6 +5766,9 @@ fn entry_fits(i: &Index, key: &[Datum], included: &Row) -> PgResult<()> {
 /// entries: a live one is a violation; one written by a running transaction
 /// means "wait for it".
 fn add_entry(storage: &Storage, txn: &Txn, by: By, t: &Table, i: &Index, key: &[Datum], vals: Vec<Datum>, row: &Row) -> PgResult<()> {
+    if i.method() == crate::brin::BRIN {
+        return crate::brin::add(storage, txn, i, &by.0.index_rules.get(by.0, t, i)?.types, key, &vals);
+    }
     if i.method() == crate::opclasscmds::GIN {
         return gin_entries(by, t, i, &vals, key)?.into_iter().try_for_each(|e| storage.write_entry(txn, i.oid, e, vec![]).map(|_| ()));
     }
@@ -5826,7 +5837,8 @@ fn add_index_entries(storage: &Storage, txn: &Txn, by: By, t: &Table, key: &[Dat
 }
 
 fn remove_index_entries(storage: &Storage, txn: &Txn, by: By, t: &Table, key: &[Datum], row: &Row) -> PgResult<()> {
-    for i in &t.indexes {
+    // (a BRIN index does not know single rows)
+    for i in t.indexes.iter().filter(|i| i.method() != crate::brin::BRIN) {
         if let Some(vals) = indexing::values(storage, txn, by, t, i, row)? {
             let entries = if i.method() == crate::opclasscmds::GIN { gin_entries(by, t, i, &vals, key)? } else { vec![index_entry(i, vals, key)] };
             for e in entries {
@@ -5902,9 +5914,30 @@ pub(crate) fn build_index(storage: &Storage, txn: &Txn, by: By, t: &Table, mut i
     Ok(idx.oid)
 }
 
+/// brinvacuumcleanup(): summarize the ranges that are full, unless somebody
+/// writes to the table now
+pub(crate) fn summarize_new(storage: &Storage, txn: &Txn, by: By, t: &Table) -> PgResult<()> {
+    if !t.indexes.iter().any(|i| i.method() == crate::brin::BRIN) || storage.lock_table_now(txn, t.oid, LockMode::Share, true)?.is_none() {
+        return Ok(());
+    }
+    for i in t.indexes.iter().filter(|i| i.method() == crate::brin::BRIN) {
+        summarize_index(storage, txn, by, t, i, None, false)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn summarize_index(storage: &Storage, txn: &Txn, by: By, t: &Table, i: &Index, only: Option<usize>, partial: bool) -> PgResult<i32> {
+    let types = by.0.index_rules.get(by.0, t, i)?.types.clone();
+    crate::brin::summarize(storage, txn, t, i, &types, only, partial, &|row| indexing::values(storage, txn, by, t, i, row))
+}
+
 /// The entries of a new index
 pub(crate) fn fill_index(storage: &Storage, txn: &Txn, by: By, t: &Table, idx: &Index, rows: &[(Vec<Datum>, Row)]) -> PgResult<()> {
     crate::statistics::counted(storage, txn, t, rows, false)?;
+    if idx.method() == crate::brin::BRIN {
+        let types = by.0.index_rules.get(by.0, t, idx)?.types.clone();
+        return crate::brin::build(storage, txn, t, idx, &types, rows, &|row| indexing::values(storage, txn, by, t, idx, row));
+    }
     if idx.method() == crate::opclasscmds::GIN {
         // ginBuildCallback(): the rows of each key, which come in the order
         // of the tree
@@ -7019,7 +7052,7 @@ pub(crate) fn write_update(storage: &Storage, txn: &Txn, by: By, t: &Table, chan
                         }
                         continue;
                     }
-                    if let Some(vals) = before {
+                    if let Some(vals) = before.filter(|_| i.method() != crate::brin::BRIN) {
                         storage.write(txn, t.indexes[k].oid, index_entry(&t.indexes[k], vals, key), WriteMode::Delete, None)?;
                     }
                     in_place.extend(after.map(|vals| (key, k, vals, row)));

@@ -65,6 +65,7 @@ fn of_index(method: u32) -> &'static [(&'static str, Kind)] {
         GIST => &[("fillfactor", Kind::Int(10, 100)), ("buffering", Kind::Buffering)],
         HASH | SPGIST => &[("fillfactor", Kind::Int(10, 100))],
         GIN => &[("fastupdate", Kind::Bool), ("gin_pending_list_limit", Kind::Int(64, MAX / 1024 * 1024))],
+        crate::brin::BRIN => &[("autosummarize", Kind::Bool), ("pages_per_range", Kind::Int(1, 131072))],
         _ => &[],
     }
 }
@@ -72,6 +73,12 @@ fn of_index(method: u32) -> &'static [(&'static str, Kind)] {
 /// index_opclass_options(): the parameters of an operator class
 pub fn check_class_options(method: u32, class: &str, options: &[RelOption]) -> PgResult<()> {
     const SIGLEN: &[(&str, Kind)] = &[("siglen", Kind::Int(1, 2024))];
+    if method == crate::brin::BRIN && class.ends_with("_bloom_ops") {
+        return check(&[("n_distinct_per_range", Kind::Real(-1.0, i32::MAX as f64)), ("false_positive_rate", Kind::Real(0.0001, 0.25))], options);
+    }
+    if method == crate::brin::BRIN && class.ends_with("_minmax_multi_ops") {
+        return check(&[("values_per_range", Kind::Int(8, 256))], options);
+    }
     if method != crate::opclasscmds::GIST || class != "tsvector_ops" {
         return Err(invalid(format!("operator class {class} has no options")));
     }

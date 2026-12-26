@@ -786,6 +786,7 @@ impl<'a> Coster<'a> {
             let args = self.exprs(args);
             let method = t.index_method(&index);
             let sorted = method == crate::opclasscmds::BTREE;
+            let mut share = share;
             let (startup, total) = if sorted {
                 let c = self.conf.btree(ix, found, scans, conds.len(), args, loops);
                 (c.0, c.1)
@@ -799,6 +800,16 @@ impl<'a> Coster<'a> {
                 }).collect();
                 let per_row = keys.iter().zip(&classes).map(|(k, class)| class.keys_of(self.est.width(k) as f64)).sum();
                 crate::gin::sought(&all).map_or((0.0, 0.0), |n| self.conf.gin(r.tuples.min(ix.tuples), per_row, n, conds.len(), share, loops))
+            } else if method == crate::brin::BRIN {
+                let more = t.indexes.iter().find(|i| i.name == index).and_then(|i| i.more.as_deref());
+                let used = |k: &Node| conds.iter().any(|c| match c {
+                    Node::OpExpr { args, .. } | Node::ScalarArrayOpExpr { args, .. } => args.first().is_some_and(|a| *k == norm(strip(a))),
+                    _ => false,
+                });
+                let cor = keys.iter().filter(|k| used(k)).map(|k| self.est.correlation(k).abs()).fold(0.0, f64::max);
+                let (cost, part) = self.conf.brin(size.1, crate::brin::pages_per_range(more), crate::brin::width(more, keys.len()), share, cor, args, loops);
+                share = part;
+                cost
             } else {
                 self.conf.other_index(method, ix, found, conds.len(), args, loops)
             };

@@ -253,6 +253,7 @@ impl Session {
             activity.change(|a| a.xact_start = a.query_start);
             let start = std::time::Instant::now();
             let rows = crate::statistics::analyze(&db.storage, txn, &cat, info, t, &[], Pace::of(t))?;
+            crate::engine::summarize_new(&db.storage, txn, (&cat, info), t)?;
             Ok(Some((rows, start.elapsed())))
         })?;
         if let Some((rows, took)) = done {

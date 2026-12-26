@@ -1466,6 +1466,11 @@ impl Explainer<'_> {
         // (position in the key, is the column on the left)
         let served = |c: &BExpr| -> Option<(usize, bool)> {
             if !r0.search.is_empty() {
+                if method == crate::brin::BRIN && matches!(c, BExpr::InList { .. }) {
+                    let (k, l) = crate::optimizer::brin_list(c, &cols)?;
+                    let equal = |s: &crate::gist::SearchExpr, v: &BExpr| s.column == k && s.strategy == crate::gist::Strategy::Cmp(CmpOp::Eq) && s.value == *v;
+                    return (l.len() == ranges.len() && ranges.iter().zip(&l).all(|(r, v)| r.search.iter().any(|s| equal(s, v)))).then_some((k, true));
+                }
                 return cols.iter().enumerate().find_map(|(k, key)| {
                     let (strategy, v, left) = crate::gist::clause_of(method, c, key, &crate::optimizer::is_steady)?;
                     r0.search.iter().any(|s| s.column == k && s.strategy == strategy && s.value == *v).then_some((k, left))

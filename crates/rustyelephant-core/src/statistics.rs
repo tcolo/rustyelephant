@@ -437,7 +437,7 @@ pub fn estimate_size(cat: &Catalog, t: &Table, exact: bool) -> (f64, f64, f64, f
 }
 
 /// How many rows there are, and the pages that they fill
-fn heap_size<'r>(t: &Table, rows: impl Iterator<Item = &'r Row>) -> (usize, i32) {
+pub(crate) fn heap_size<'r>(t: &Table, rows: impl Iterator<Item = &'r Row>) -> (usize, i32) {
     let mut h = Heap::default();
     rows.for_each(|r| h.add(t, r));
     (h.rows, h.pages)

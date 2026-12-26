@@ -1719,6 +1719,14 @@ pub fn is_key(e: &BExpr, key: &BExpr) -> bool {
     key_core(e) == key_core(key)
 }
 
+/// Is it the key as an operator compares it, with a value of a wider type?
+/// (the operator families have members for both types)
+pub fn is_compared(e: &BExpr, key: &BExpr) -> bool {
+    use crate::adt::basic::BasicType;
+    let same = |from: &DataType, to: &DataType| matches!((from, to), (DataType::Float4, DataType::Float8) | (DataType::Basic(BasicType::Cidr), DataType::Basic(BasicType::Inet)));
+    is_key(e, key) || matches!(e, BExpr::Cast { expr, from, to, explicit: false } if same(from, to) && is_key(expr, key))
+}
+
 /// The column that it is, but for such casts
 pub fn key_column(e: &BExpr) -> Option<usize> {
     match key_core(e) {
@@ -1775,14 +1783,26 @@ pub(crate) fn flipped(op: CmpOp) -> CmpOp {
 /// key on the left), with the operator flipped if it is on the right
 pub fn key_condition<'a>(c: &'a BExpr, key: &BExpr) -> Option<(CmpOp, &'a BExpr, bool)> {
     match c {
-        BExpr::Cmp { op, left, right } if is_key(left, key) && is_steady(right) => Some((*op, right, true)),
-        BExpr::Cmp { op, left, right } if is_key(right, key) && is_steady(left) => {
+        BExpr::Cmp { op, left, right } if is_compared(left, key) && is_steady(right) => Some((*op, right, true)),
+        BExpr::Cmp { op, left, right } if is_compared(right, key) && is_steady(left) => {
             Some((flipped(*op), left, false))
         }
         // match_boolean_index_clause()
         c if is_key(c, key) => Some((CmpOp::Eq, &TRUE, true)),
         BExpr::Not(x) if is_key(x, key) => Some((CmpOp::Eq, &FALSE, true)),
         BExpr::IsBool { expr, value: Some(v), negated: false } if is_key(expr, key) => Some((CmpOp::Eq, if *v { &TRUE } else { &FALSE }, true)),
+        _ => None,
+    }
+}
+
+/// The same for comparisons, with a test of one's own for the value
+pub fn key_condition_with<'a>(c: &'a BExpr, key: &BExpr, value: &dyn Fn(&BExpr) -> bool) -> Option<(CmpOp, &'a BExpr, bool)> {
+    // (character(n) compares without trailing blanks, and a BRIN index has
+    // the values like that)
+    let mine = |e: &BExpr| is_compared(e, key) || matches!(e, BExpr::Cast { expr, from: DataType::Char(_), to: DataType::Text, .. } if is_key(expr, key));
+    match c {
+        BExpr::Cmp { op, left, right } if mine(left) && value(right) => Some((*op, right, true)),
+        BExpr::Cmp { op, left, right } if mine(right) && value(left) => Some((flipped(*op), left, false)),
         _ => None,
     }
 }
@@ -1893,7 +1913,7 @@ pub(crate) fn candidate_indexes(cat: &Catalog, t: &Table, conds: &[&BExpr], offs
         if !crate::predtest::implied_by(&r.implied.iter().map(&shift).collect::<Vec<_>>(), conds) {
             continue;
         }
-        v.push(Candidate { name: i.name.clone(), keys: r.planned.iter().map(&shift).collect(), unique: i.unique, method: i.method(), partial: !r.implied.is_empty(), pred: r.implied.iter().map(&shift).collect(), classes: if i.method() == crate::opclasscmds::GIN { r.classes(i) } else { vec![] } });
+        v.push(Candidate { name: i.name.clone(), keys: r.planned.iter().map(&shift).collect(), unique: i.unique, method: i.method(), partial: !r.implied.is_empty(), pred: r.implied.iter().map(&shift).collect(), classes: if crate::opclasscmds::only_bitmaps(i.method()) { r.classes(i) } else { vec![] } });
     }
     v
 }
@@ -1931,6 +1951,14 @@ pub fn best_index(cat: &Catalog, t: &Table, qual: &BExpr, s: &Settings) -> Optio
     }
 }
 
+/// IN with constants on a column of a BRIN index
+pub(crate) fn brin_list(c: &BExpr, cols: &[BExpr]) -> Option<(usize, Vec<BExpr>)> {
+    let made = if let BExpr::Or(..) = c { or_list(c) } else { None };
+    let BExpr::InList { expr, list, negated: false } = made.as_ref().unwrap_or(c) else { return None };
+    let k = cols.iter().position(|k| is_compared(expr, k))?;
+    ((1..=1000).contains(&list.len()) && list.iter().all(is_const)).then(|| (k, list.clone()))
+}
+
 /// The same for an index of another access method: each condition that one
 /// of its columns can be searched for
 pub(crate) fn searches_for_keys(method: u32, classes: &[crate::gin::Class], cols: &[BExpr], conds: &[&BExpr]) -> Option<(Vec<KeyRangeExpr>, usize, Vec<*const BExpr>)> {
@@ -1952,7 +1980,16 @@ pub(crate) fn searches_for_keys(method: u32, classes: &[crate::gin::Class], cols
             }
         }
     }
-    (!search.is_empty()).then(|| (vec![KeyRangeExpr { prefix: vec![], lower: None, upper: None, not_null: false, search }], 0, used))
+    let range = |search| KeyRangeExpr { prefix: vec![], lower: None, upper: None, not_null: false, search };
+    // IN (constants): what one of the values matches
+    if method == crate::brin::BRIN
+        && let Some((column, list, c)) = conds.iter().find_map(|c| brin_list(c, cols).map(|(k, l)| (k, l, *c)))
+    {
+        let each = |v: &BExpr| range(search.iter().cloned().chain([crate::gist::SearchExpr { column, strategy: crate::gist::Strategy::Cmp(CmpOp::Eq), value: v.clone() }]).collect());
+        used.push(c);
+        return Some((list.iter().map(each).collect(), 0, used));
+    }
+    (!search.is_empty()).then(|| (vec![range(search)], 0, used))
 }
 
 /// Ranges on an index over `keys`: (ranges, leading equalities, the
