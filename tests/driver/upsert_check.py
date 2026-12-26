@@ -116,7 +116,7 @@ def stress(port, secs=4, threads=8):
                         k.execute("insert into u values (%s, 1) on conflict (id) do update set n = u.n + excluded.n", (x,))
                         done[i] += 1
                 except psycopg.Error as e:
-                    errs.add(e.sqlstate)
+                    errs.add(f"{e.sqlstate} {e.diag.message_detail or ''} (this is {k.info.backend_pid}, row {x})")
     ts = [threading.Thread(target=work, args=(i,), daemon=True) for i in range(threads)]
     [t.start() for t in ts]
     [t.join(secs + 20) for t in ts]
