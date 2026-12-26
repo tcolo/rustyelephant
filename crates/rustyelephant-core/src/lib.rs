@@ -53,6 +53,7 @@ pub mod literals;
 pub mod interrupt;
 pub mod memory;
 pub mod names;
+pub mod notify;
 pub mod resolve;
 pub mod colrefs;
 pub mod matview;

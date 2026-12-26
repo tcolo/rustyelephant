@@ -43,6 +43,7 @@ const RECORDS: &[&str] = &[
     "pg_ident_file_mappings",
     "pg_identify_object",
     "pg_identify_object_as_address",
+    "pg_listening_channels",
     "pg_prepared_statement",
     "pg_prepared_xact",
     "pg_show_replication_origin_status",
@@ -191,6 +192,7 @@ pub fn rows(oid: u32, args: &[Datum], ctx: &ExecCtx) -> PgResult<Vec<Row>> {
                 .map(|(name, p)| vec![t(name), t(&*p.text), Datum::TimestampTz(p.time), regtypes(&p.types.iter().map(DataType::oid).collect::<Vec<_>>()), p.result.as_ref().map_or(Datum::Null, |r| regtypes(r)), Datum::Bool(p.from_sql), Datum::Int8(p.generic), Datum::Int8(p.custom)])
                 .collect()
         }
+        "pg_listening_channels" => ctx.rows.transaction().map_or(vec![], |(s, _)| s.notifications.channels(sess.pid).into_iter().map(|c| vec![t(c)]).collect()),
         "pg_stats_ext_mcvlist_items" => crate::statext::mcv_items(&args[0])?,
         "ts_parse_byid" | "ts_parse_byname" | "ts_stat1" | "ts_stat2" | "ts_token_type_byid" | "ts_token_type_byname" | "tsvector_unnest" => crate::tsearch::rows(p.src, args, ctx)?,
         _ if TS_DEBUG.contains(&oid) => crate::tsearch::rows("ts_debug", args, ctx)?,
@@ -458,7 +460,7 @@ mod tests {
         assert!(RECORDS.is_sorted());
         for src in RECORDS {
             let oid = record_function(src).unwrap_or_else(|| panic!("{src}"));
-            assert!(columns(oid).is_some() || matches!(*src, "pg_get_publication_sequences" | "pg_snapshot_xip" | "pg_stat_get_backend_idset"), "{src}");
+            assert!(columns(oid).is_some() || matches!(*src, "pg_get_publication_sequences" | "pg_listening_channels" | "pg_snapshot_xip" | "pg_stat_get_backend_idset"), "{src}");
         }
         assert_eq!(columns(2084).map(<[_]>::len), Some(17));
         assert_eq!(columns(2022).map(<[_]>::len), Some(31));

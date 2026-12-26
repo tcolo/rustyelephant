@@ -536,6 +536,14 @@ impl<'a> Parser<'a> {
                         self.expect(&Token::RParen)?;
                     }
                     self.expect_kw("as")?;
+                    // PreparableStmt
+                    let begins = match self.peek() {
+                        Token::Word(w) => ["select", "values", "table", "with", "insert", "update", "delete", "merge"].contains(&w.as_str()),
+                        t => *t == Token::LParen,
+                    };
+                    if !begins {
+                        return Err(self.syntax_error());
+                    }
                     let stmt = self.statement()?;
                     Ok(Statement::Prepare { name, types, stmt: Box::new(stmt) })
                 }
@@ -755,6 +763,16 @@ impl<'a> Parser<'a> {
                     let mode = if self.eat_kw("in") { self.lock_mode()? } else { LockMode::AccessExclusive };
                     let nowait = self.eat_kw("nowait");
                     Ok(Statement::Lock { names, only: only_these, mode, nowait })
+                }
+                "notify" => self.notify_stmt(),
+                "listen" => {
+                    self.next();
+                    Ok(Statement::Listen { channel: self.ident()? })
+                }
+                "unlisten" => {
+                    self.next();
+                    let channel = if self.eat_op("*") { None } else { Some(self.ident()?) };
+                    Ok(Statement::Unlisten { channel })
                 }
                 "discard" => {
                     self.next();

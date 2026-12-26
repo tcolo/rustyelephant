@@ -3830,6 +3830,9 @@ pub enum CatFunc {
     AdvisoryLock { shared: bool, session: bool, wait: bool },
     AdvisoryUnlock { shared: bool },
     AdvisoryUnlockAll,
+    /// pg_notify(), pg_notification_queue_usage()
+    Notify,
+    QueueUsage,
     /// pg_cancel_backend(), pg_terminate_backend()
     SignalBackend { terminate: bool },
 }
@@ -3846,7 +3849,7 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
     let cat = ctx.catalog;
     let sess = ctx.session;
     // strict functions
-    let strict = !matches!(f, F::QuoteNullable | F::FormatType | F::ArrayCat | F::ArrayAppend | F::ArrayPrepend | F::ArrayToString | F::PgBackendPid | F::SetConfig | F::ArrayRemove | F::ArrayPosition | F::EnumRange(_) | F::ResetStatistics("shared"));
+    let strict = !matches!(f, F::QuoteNullable | F::FormatType | F::ArrayCat | F::ArrayAppend | F::ArrayPrepend | F::ArrayToString | F::PgBackendPid | F::SetConfig | F::ArrayRemove | F::ArrayPosition | F::EnumRange(_) | F::ResetStatistics("shared") | F::Notify);
     if strict && args.iter().any(|a| a.is_null()) {
         return Ok(Datum::Null);
     }
@@ -4279,6 +4282,16 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                 }
             }
         }
+        // async.c
+        F::Notify => {
+            let Some((storage, txn)) = ctx.rows.transaction() else {
+                return pg_err!(code::FEATURE_NOT_SUPPORTED, "pg_notify() cannot be used here");
+            };
+            let text = |i: usize| args[i].to_text().unwrap_or_default();
+            storage.notes(txn, |p| p.notify(&text(0), &text(1)))?;
+            t("")
+        }
+        F::QueueUsage => Datum::Float8(ctx.rows.transaction().map_or(0.0, |(s, _)| s.notifications.usage())),
         // signalfuncs.c
         F::SignalBackend { terminate } => {
             let warn = |m: String| sess.calls.notices.lock().unwrap_or_else(|e| e.into_inner()).push(("WARNING", m));

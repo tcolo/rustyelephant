@@ -1696,6 +1696,7 @@ fn bind_body(cat: &Catalog, info: &SessionInfo, call: &Call, from: usize, valida
                 }
                 Step::Call { call, args }
             }
+            Statement::Notify { .. } | Statement::Listen { .. } | Statement::Unlisten { .. } if matches!(f.body, Body::Text(_)) => Step::Statement { stmt, what, result: None },
             _ if matches!(f.body, Body::Atomic(_)) => {
                 return Err(context(PgError::new(code::FEATURE_NOT_SUPPORTED, format!("{what} is not yet supported in unquoted SQL function body")), i));
             }
@@ -1866,7 +1867,7 @@ fn run(call: &Call, args: &[Datum], ctx: &ExecCtx, first_only: bool) -> PgResult
                     if f.volatile != 'v' {
                         return pg_err!(code::FEATURE_NOT_SUPPORTED, "{what} is not allowed in a non-volatile function");
                     }
-                    if shared.read_only {
+                    if shared.read_only && crate::engine::writes(stmt).is_some() {
                         return pg_err!("25006", "cannot execute {what} in a read-only transaction");
                     }
                     (ctx.rows.execute(stmt, args, &types, &info)?.rows, result)

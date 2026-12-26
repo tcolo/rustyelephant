@@ -34,6 +34,9 @@ pub enum Statement {
     DropRule { name: String, table: String, if_exists: bool },
     /// only as the action of a rule
     Notify { channel: String, payload: Option<String> },
+    Listen { channel: String },
+    /// None: UNLISTEN *
+    Unlisten { channel: Option<String> },
     /// ALTER RULE name ON table RENAME TO new
     RenameRule { name: String, table: String, to: String },
     /// CREATE, ALTER or DROP POLICY
