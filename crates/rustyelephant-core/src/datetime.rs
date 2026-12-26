@@ -607,7 +607,8 @@ fn load_zone(name: &str) -> Option<Arc<ZoneData>> {
 
 /// Canonical spelling of a zone name ("europe/madrid" -> "Europe/Madrid").
 fn canonical_zone(name: &str) -> Option<String> {
-    if load_zone(name).is_some() {
+    // (macOS's file system finds a file by any spelling of its name)
+    if !cfg!(target_os = "macos") && load_zone(name).is_some() {
         return Some(name.to_string());
     }
     let path = zone_spelling(name)?;
