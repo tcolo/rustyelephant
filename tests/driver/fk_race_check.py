@@ -9,6 +9,7 @@ Sessions run at repeatable read, the level rustyelephant implements.
 """
 import random, sys, threading, time
 import psycopg
+from settled import settled
 
 T = "create table p(id int primary key, u int unique, note text); insert into p values (1,10,'x'),(2,20,'y'); "
 C = T + "create table c(id int primary key, pid int references p {act}); "
@@ -82,8 +83,7 @@ class Sess:
                 self.out = e.sqlstate
         self.t = threading.Thread(target=go, daemon=True)
         self.t.start()
-        self.t.join(0.25)
-        return self.t.is_alive()
+        return not settled(self.k, self.t, 0.25)
 
     def join(self):
         if self.t:
@@ -106,8 +106,7 @@ def scenario(port, setup, steps):
                 waiting.append(who)
             for w in list(waiting):
                 if w != who or not blocked:
-                    ss[w].t.join(0.25)
-                    if not ss[w].t.is_alive():
+                    if settled(ss[w].k, ss[w].t, 0.25):
                         log.append((w, "then " + str(ss[w].out)))
                         waiting.remove(w)
     except RuntimeError as e:

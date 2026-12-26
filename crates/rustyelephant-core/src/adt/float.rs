@@ -17,10 +17,16 @@
 use crate::error::{PgError, PgResult, code};
 use crate::numeric::Numeric;
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 unsafe extern "C" {
     fn dlopen(filename: *const std::ffi::c_char, flag: i32) -> *mut std::ffi::c_void;
     fn dlsym(handle: *mut std::ffi::c_void, symbol: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+}
+
+#[cfg(not(target_family = "wasm"))]
+unsafe extern "C" {
+    #[cfg_attr(target_vendor = "apple", link_name = "__error")]
+    #[cfg_attr(windows, link_name = "_errno")]
     fn __errno_location() -> *mut i32;
 }
 
@@ -31,8 +37,8 @@ unsafe extern "C" {
     fn lgamma(x: f64) -> f64;
 }
 
-/// WebAssembly's C library doesn't set errno in its math functions: the
-/// checks of their results have to do
+/// WebAssembly's C library doesn't set errno in its math functions (nor does
+/// macOS's): the checks of their results have to do
 #[cfg(target_family = "wasm")]
 #[allow(non_snake_case)]
 unsafe fn __errno_location() -> *mut i32 {
@@ -47,7 +53,7 @@ const ERANGE: i32 = 34;
 /// The C library's cbrt(). Rust links its own cbrt (compiler-builtins'
 /// port of musl), which rounds differently from glibc's (cbrt(27) is
 /// 3.0000000000000004 in glibc), so look glibc's up at run time.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn c_cbrt(x: f64) -> f64 {
     type F = extern "C" fn(f64) -> f64;
     static CBRT: std::sync::OnceLock<Option<F>> = std::sync::OnceLock::new();
@@ -68,13 +74,13 @@ fn c_cbrt(x: f64) -> f64 {
     }
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn c_cbrt(x: f64) -> f64 {
     x.cbrt()
 }
 
 fn set_errno(v: i32) {
-    // SAFETY: glibc's thread-local errno
+    // SAFETY: the C library's thread-local errno
     unsafe { *__errno_location() = v }
 }
 

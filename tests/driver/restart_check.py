@@ -103,7 +103,8 @@ try:
             c.execute("select 1")
             check(name, False, "still there")
         except psycopg.OperationalError as e:
-            check(f"{name} is told, too", "administrator command" in str(e), e)
+            # (Windows forgets what has arrived when it learns that the other side is gone)
+            check(f"{name} is told, too", "administrator command" in str(e) or os.name == "nt" and "10053" in str(e), e)
     log = open(LOG).read()
     check("the log says so", all(m in log for m in ("received fast shutdown request", "database system is shut down")) and "do not end" not in log, log)
     server = start("autovacuum=off")

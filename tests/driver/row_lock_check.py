@@ -9,6 +9,7 @@ done twice, and nothing lost.
 """
 import itertools, random, sys, threading, time
 import psycopg
+from settled import settled
 
 T = "create table u(id int primary key, k text unique, n int); insert into u values (1, 'one', 0), (2, 'two', 0), (3, 'three', 0); create table nk(x int, y text); insert into nk values (1, 'a'), (2, 'b'); create table r(id int primary key, uid int references u); create view v as select id, n from u where n < 100"
 LOCKS = ["update", "no key update", "share", "key share"]
@@ -91,8 +92,7 @@ class Sess:
                 self.out = (e.sqlstate, e.diag.message_primary)
         self.t = threading.Thread(target=go, daemon=True)
         self.t.start()
-        self.t.join(wait)
-        return self.t.is_alive()
+        return not settled(self.k, self.t, wait)
 
     def join(self):
         if self.t:
@@ -111,16 +111,13 @@ def scenario(k, steps, schema):
         for st in steps:
             who, sql = st.split(" ", 1)
             blocked = ss[who].run(sql, 0.12)
-            if blocked and port == int(sys.argv[2]):
-                blocked = ss[who].t.join(0.1) or ss[who].t.is_alive()
             log.append((st, "waits" if blocked else ss[who].out))
             if blocked:
                 waiting.append(who)
             for w in list(waiting):
                 if w == who and blocked:
                     continue
-                ss[w].t.join(0.15 if "rollback to" not in sql else 0.5)
-                if not ss[w].t.is_alive():
+                if settled(ss[w].k, ss[w].t, 0.15 if "rollback to" not in sql else 0.5):
                     log.append((w, "then", ss[w].out))
                     waiting.remove(w)
     except RuntimeError as e:

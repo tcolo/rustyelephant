@@ -228,6 +228,9 @@ if psycopg:
                     got.append((b_, back))
                 except psycopg.Error as e:
                     got.append((e.sqlstate, str(e).split("\n")[0]))
+            if os.name == "nt":
+                # (NaN has other bits in PostgreSQL there)
+                got = [(g[0].replace(b"\x7f" + b"\xff" * 7, b"\x7f\xf8" + b"\0" * 6) if isinstance(g[0], bytes) else g[0], g[1]) for g in got]
             if got[0] != got[1]:
                 print(f"seed {seed}: binary {ty} '{v}'\n  PostgreSQL: {got[0]}\n  here:       {got[1]}")
                 sys.exit(1)

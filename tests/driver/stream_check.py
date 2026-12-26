@@ -165,7 +165,11 @@ check("tags", m[b"C"] == [b"SELECT 0\0", b"SHOW\0", b"SELECT 5\0"] and len(m[b"T
 slow = Raw()
 slow.send((b"Q", b"select v from t, generate_series(1, 1000)\0"))
 time.sleep(1.5)
-rss = int(open(f"/proc/{proc.pid}/statm").read().split()[1]) * 4096 >> 20
+try:
+    rss = int(open(f"/proc/{proc.pid}/statm").read().split()[1]) * 4096 >> 20
+except FileNotFoundError:  # not Linux
+    import psutil
+    rss = psutil.Process(proc.pid).memory_info().rss >> 20
 t0 = time.time()
 k.execute("update t set v = v where id = 1")
 k.execute("select count(*) from t")
@@ -211,7 +215,11 @@ for i in range(20):
 t0 = time.time()
 k.execute("alter table t drop column c")
 check("clients that go away leave no locks", time.time() - t0 < 3, time.time() - t0)
-tmp = [os.readlink(f"/proc/{proc.pid}/fd/{f}") for f in os.listdir(f"/proc/{proc.pid}/fd") if os.path.lexists(f"/proc/{proc.pid}/fd/{f}")]
+if not os.path.isdir("/proc"):
+    import psutil
+    tmp = [f.path for f in psutil.Process(proc.pid).open_files()]
+else:
+    tmp = [os.readlink(f"/proc/{proc.pid}/fd/{f}") for f in os.listdir(f"/proc/{proc.pid}/fd") if os.path.lexists(f"/proc/{proc.pid}/fd/{f}")]
 check("no temporary files stay open", not any("pgsql_tmp" in f for f in tmp), tmp)
 check("the server is up", proc.poll() is None)
 proc.terminate()

@@ -9,6 +9,7 @@ to find what a scan of the table finds.
 """
 import random, sys, threading, time
 import psycopg
+from settled import settled
 
 T = """create table x(id int primary key, k text, n int, live boolean);
 insert into x values (1, 'One', 1, true), (2, 'Two', 2, false), (3, 'Three', 1, false);
@@ -63,8 +64,7 @@ class Sess:
                 self.out = (e.sqlstate, e.diag.message_detail)
         self.t = threading.Thread(target=go, daemon=True)
         self.t.start()
-        self.t.join(0.3)
-        return self.t.is_alive()
+        return not settled(self.k, self.t, 0.3)
 
     def join(self):
         if self.t:

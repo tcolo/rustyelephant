@@ -5,6 +5,7 @@ same rows, and in the same order where the query says so.
 usage: python3 group_check.py REF_PORT OXIDE_PORT [SEED [QUERIES]]
 """
 
+import platform
 import random
 import sys
 
@@ -139,6 +140,14 @@ def rows(c, settings, q, ordered):
         return e.sqlstate
 
 
+def rounded(v):
+    """PostgreSQL's compiler joins a multiplication and an addition where the
+    processor can (as ARM's): the last digit may be another one"""
+    if isinstance(v, float):
+        return float(f"{v:.13g}")
+    return type(v)(map(rounded, v)) if isinstance(v, (list, tuple)) else v
+
+
 ref, ours = connect(sys.argv[1]), connect(sys.argv[2])
 bad = failed = 0
 for _ in range(n):
@@ -146,6 +155,8 @@ for _ in range(n):
     s = R.choice(SETTINGS)
     a, b = rows(ref, s, q, ordered), rows(ours, s, q, ordered)
     failed += isinstance(a, str)
+    if platform.machine().lower() in ("arm64", "aarch64"):
+        a, b = rounded(a), rounded(b)
     if a != b:
         bad += 1
         print("DIFFERS", s, q, "\n  reference:", str(a)[:300], "\n  ours:", str(b)[:300])

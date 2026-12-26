@@ -11,6 +11,7 @@ implements; single statements run at the default level.
 """
 import random, sys, threading, time
 import psycopg
+from settled import settled
 
 T = "create table u(id int primary key, k text unique, n int); insert into u values (1, 'one', 0)"
 UP = "insert into u values (%d, %s, 1) on conflict (id) do update set n = u.n + 1 returning id, n"
@@ -58,8 +59,7 @@ class Sess:
                 self.out = e.sqlstate
         self.t = threading.Thread(target=go, daemon=True)
         self.t.start()
-        self.t.join(0.25)
-        return self.t.is_alive()
+        return not settled(self.k, self.t, 0.25)
 
     def join(self):
         if self.t:
@@ -88,8 +88,7 @@ def scenario(port, steps):
                 waiting.append(who)
                 continue
             for w in list(waiting):
-                ss[w].t.join(0.5)
-                if not ss[w].t.is_alive():
+                if settled(ss[w].k, ss[w].t, 0.5):
                     log.append((w, "then", ss[w].out))
                     waiting.remove(w)
     except RuntimeError as e:
@@ -117,7 +116,7 @@ def stress(port, secs=4, threads=8):
                         k.execute("insert into u values (%s, 1) on conflict (id) do update set n = u.n + excluded.n", (x,))
                         done[i] += 1
                 except psycopg.Error as e:
-                    errs.add(e.sqlstate)
+                    errs.add(f"{e.sqlstate} {e.diag.message_detail or ''} (this is {k.info.backend_pid}, row {x})")
     ts = [threading.Thread(target=work, args=(i,), daemon=True) for i in range(threads)]
     [t.start() for t in ts]
     [t.join(secs + 20) for t in ts]

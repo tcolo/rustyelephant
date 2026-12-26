@@ -71,3 +71,4 @@ for x, y in zip(a, b):
     else:
         print(f"DIFF\n  {x}\n  {y}")
 print(f"{same}/{len(a)} checks identical")
+sys.exit(0 if same == len(a) == len(b) else 1)

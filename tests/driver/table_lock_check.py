@@ -116,7 +116,8 @@ def scenario(k, steps):
     try:
         for st in steps:
             who, sql = st.split(" ", 1)
-            blocked = ss[who].run(sql, 0.05)
+            # (a timeout is to be over before anybody looks)
+            blocked = ss[who].run(sql, 5 if any("_timeout" in s for s in steps) else 0.05)
             while blocked and not (waits(k, ss[who])):
                 ss[who].t.join(0.02)
                 blocked = ss[who].t.is_alive()

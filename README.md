@@ -958,7 +958,12 @@ What is different there (`rustyelephant-core::platform`):
 
 ## Testing
 
+GitHub Actions (`.github/workflows/ci.yml`) builds rustyelephant on Linux, macOS and Windows for every push to `main` and every pull request, and runs the unit tests and the checks below there, against PostgreSQL 19. PostgreSQL's own regression and isolation suites run on Linux, `pg_dump` on Linux and macOS, and the WebAssembly module is built and tested, too. The programs are kept with each run.
+
+`tests/run_checks.py` runs the same checks anywhere, each with a fresh PostgreSQL and a fresh rustyelephant. A new check has to be added to its list. `tests/compat/platforms.py` lists what differs between PostgreSQL on Linux and on the other systems.
+
 ```
+tests/run_checks.py --pg /usr/lib/postgresql/19/bin   # all of these but the isolation tests, one after the other
 cargo test                                  # unit tests, including storage (MVCC, recovery, CoW, eviction)
 node tests/wasm/run.mjs                     # the WebAssembly module, after crates/rustyelephant-wasm/build.sh
 tests/compat/run.sh                         # psql output vs. a real PostgreSQL
@@ -1023,7 +1028,7 @@ column that moves, and ALTER under concurrent inserts.
 `tests/compat` runs each `.sql` file through `psql -a` (the PostgreSQL 19
 client) against a reference PostgreSQL 19.0 (`REF_PORT`, default 5433; the
 `postgresql-19` package from apt.postgresql.org, initialized with
-`--locale=C.UTF-8`, `TimeZone = 'Europe/Madrid'`, trust authentication) and against rustyelephant (`OXIDE_PORT`,
+`--locale=C.UTF-8 --lc-collate=C`, `TimeZone = 'Europe/Madrid'`, trust authentication) and against rustyelephant (`OXIDE_PORT`,
 default 5440), then diffs the output. Every file currently produces output
 identical to PostgreSQL 19.0. `coercion.sql` covers type coercion and common-type resolution
 (the parse_coerce.c port); `resolution.sql` covers operator and function
