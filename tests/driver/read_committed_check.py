@@ -8,6 +8,7 @@ amounts between accounts and count; nothing may be lost.
 """
 import random, sys, threading, time
 import psycopg
+from settled import settled
 
 T = ("create table t(id int primary key, k text unique, n int); insert into t values (1, 'one', 10), (2, 'two', 20), (3, 'three', 30);"
      "create table p(id int primary key); insert into p values (1); create table c(id int primary key, pid int references p deferrable)")
@@ -80,8 +81,7 @@ class Sess:
                 self.out = e.sqlstate
         self.t = threading.Thread(target=go, daemon=True)
         self.t.start()
-        self.t.join(0.25)
-        return self.t.is_alive()
+        return not settled(self.k, self.t, 0.25)
 
     def join(self):
         if self.t:
@@ -113,8 +113,7 @@ def scenario(port, steps):
             for w in list(waiting):
                 if w == who:
                     continue
-                ss[w].t.join(0.5)
-                if not ss[w].t.is_alive():
+                if settled(ss[w].k, ss[w].t, 0.5):
                     log.append((w, "then", ss[w].out))
                     waiting.remove(w)
     except RuntimeError as e:

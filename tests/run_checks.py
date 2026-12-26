@@ -204,7 +204,7 @@ def main():
         names += GROUPS.get(c, [c])
     # a check that nobody listed would never run
     listed = {script(n) for n in [*DRIVER, *ALONE]}
-    forgotten = [f for f in sorted(os.listdir(os.path.join(HERE, "driver"))) if f.endswith(".py") and os.path.join(HERE, "driver", f) not in listed]
+    forgotten = [f for f in sorted(os.listdir(os.path.join(HERE, "driver"))) if f.endswith(("_check.py", "_race.py")) and os.path.join(HERE, "driver", f) not in listed]
     if forgotten:
         sys.exit(f"not in tests/run_checks.py: {' '.join(forgotten)}")
     part, parts = map(int, a.shard.split("/"))
