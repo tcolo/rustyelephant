@@ -37,7 +37,7 @@ DRIVER = {
     "join_check": [R, O], "group_check": [R, O], "aggregate_level_check": [R, O], "frame_check": [R, O],
     "spill_check": [R, O], "index_only_check": [R, O], "column_follow_check": [R, O, "1"], "basic_check": [R, O, "1"],
     "array_check": [R, O, "1"], "geo_check": [R, O, "1"], "include_check": [R, O, "1"], "temporal_check": [R, O, "1"],
-    "rule_check": [R, O, "1"], "gin_check": [R, O, "1"], "toast_check": [R, O, "1"], "tsearch_check": [R, O, "1"],
+    "rule_check": [R, O, "1"], "rule_mix_check": [R, O, "1"], "gin_check": [R, O, "1"], "toast_check": [R, O, "1"], "tsearch_check": [R, O, "1"],
 }
 # without a PostgreSQL to compare with
 ALONE = {

@@ -928,7 +928,12 @@ What is different there (`rustyelephant-core::platform`):
 
 ## Testing
 
+GitHub Actions (`.github/workflows/ci.yml`) builds rustyelephant on Linux, macOS and Windows for every push to `main` and every pull request, and runs the unit tests and the checks below there, against PostgreSQL 19. PostgreSQL's own regression and isolation suites run on Linux, `pg_dump` on Linux and macOS, and the WebAssembly module is built and tested, too. The programs are kept with each run.
+
+`tests/run_checks.py` runs the same checks anywhere, each with a fresh PostgreSQL and a fresh rustyelephant. A new check has to be added to its list. `tests/compat/platforms.py` lists what differs between PostgreSQL on Linux and on the other systems.
+
 ```
+tests/run_checks.py --pg /usr/lib/postgresql/19/bin   # all of these but the isolation tests, one after the other
 cargo test                                  # unit tests, including storage (MVCC, recovery, CoW, eviction)
 node tests/wasm/run.mjs                     # the WebAssembly module, after crates/rustyelephant-wasm/build.sh
 tests/compat/run.sh                         # psql output vs. a real PostgreSQL
