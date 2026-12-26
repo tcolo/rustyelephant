@@ -788,6 +788,25 @@ impl<'a> Coster<'a> {
             let sorted = method == crate::opclasscmds::BTREE;
             let mut share = share;
             let (startup, total) = if sorted {
+                use crate::optimizer::Found;
+                let place = |n: &Node| keys.iter().position(|k| *k == norm(strip(n))).or_else(|| keys.iter().position(|k| matches!(k, Node::Raw(..)))).unwrap_or(0);
+                let mut all: Vec<(usize, Found, &Node)> = conds.iter().map(|c| match c {
+                    Node::OpExpr { args, .. } => (args.first().map_or(0, place), if equality(c).is_some() { Found::Equal } else { Found::Bound }, *c),
+                    Node::ScalarArrayOpExpr { opno, args, .. } => {
+                        let len = args.get(1).map(|a| array_length(a, None) as usize);
+                        (args.first().map_or(0, place), Found::Array { len, equal: crate::pgcat::oper_row(*opno).is_some_and(|o| o.name == "=") }, *c)
+                    }
+                    Node::NullTest { arg, is_null, .. } => (place(arg), if *is_null { Found::Null } else { Found::NotNull }, *c),
+                    Node::RowCompare { ops, .. } => (ops.first().map_or(0, |o| if let Node::OpExpr { args, .. } = o { args.first().map_or(0, place) } else { 0 }), Found::Row, *c),
+                    c => (place(c), Found::Equal, *c),
+                }).collect();
+                all.sort_by_key(|a| a.0);
+                let kinds: Vec<(usize, Found)> = all.iter().map(|a| (a.0, a.1)).collect();
+                let share = |of: &[usize]| {
+                    let (theirs, quals): (Vec<&Node>, Vec<&Node>) = of.iter().map(|i| all[*i].2).chain(&ex.implied).partition(|n| joins(n));
+                    self.est.with_params(&quals, &theirs)
+                };
+                let (found, scans) = crate::costsize::btree_bounds(&kinds, keys.len(), unique, ix.pages, r.tuples, &|k| self.est.skippable(&keys[k]), &share);
                 let c = self.conf.btree(ix, found, scans, conds.len(), args, loops);
                 (c.0, c.1)
             } else if method == crate::opclasscmds::GIN {

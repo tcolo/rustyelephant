@@ -87,7 +87,9 @@ fn create_and_drop_index() {
     ok(&mut s, "DROP INDEX p_name_key2, p_city_idx");
     assert!(plan(&mut s, "SELECT * FROM p WHERE city = 'c3'").contains("p_city_idx1"), "the second index on city remains");
     ok(&mut s, "DROP INDEX p_city_idx1");
-    assert!(plan(&mut s, "SELECT * FROM p WHERE city = 'c3'").starts_with("Seq Scan"));
+    // (the second column of an index can be looked up, too: a skip scan)
+    assert!(plan(&mut s, "SELECT * FROM p WHERE city = 'c3'").contains("p_age_city"));
+    assert_eq!(ok(&mut s, "SELECT count(*) FROM p WHERE city = 'c3'"), vec![vec![Datum::Int8(30)]]);
     ok(&mut s, "INSERT INTO p (city, age, name) VALUES ('x', 1, 'n5')");
     // a CREATE INDEX that is rolled back leaves nothing behind
     ok(&mut s, "BEGIN; CREATE INDEX tmp_idx ON p (name); ROLLBACK");

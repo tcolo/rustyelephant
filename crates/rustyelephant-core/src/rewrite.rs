@@ -493,7 +493,7 @@ impl Target<'_> {
             return Ok(());
         }
         let t = self.table;
-        let rel = Arc::new(Rel { alias: self.alias.clone(), name: t.name.clone(), system: false, cte: false, cols: crate::conflict::columns(t), barrier: false, pulled: 0, virt: None, keep: None, rule: false });
+        let rel = Arc::new(Rel { alias: self.alias.clone(), name: t.name.clone(), system: false, cte: false, cols: crate::conflict::columns(t), barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false });
         if only {
             // a partitioned table alone has no rows
             self.family = Some(Append { parts: vec![], rel, tag: Tag::Key, steps: vec![], removed: 0 });
@@ -765,7 +765,7 @@ pub(crate) fn rewrite_plans(p: &Plan, depth: usize, leaf: &Leaf, node: &Node) ->
     let b = |p: &Plan| Box::new(rewrite_plans(p, depth, leaf, node));
     let keys = |k: &[SortKey]| k.iter().map(|k| SortKey { expr: e(&k.expr), ..k.clone() }).collect::<Vec<_>>();
     let method = |m: &Method| match m {
-        Method::Merge(m) => Method::Merge(std::sync::Arc::new(Merge { keys: m.keys.iter().map(|k| MergeKey { left: e(&k.left), right: e(&k.right), desc: k.desc }).collect(), keep: m.keep })),
+        Method::Merge(m) => Method::Merge(std::sync::Arc::new(Merge { keys: m.keys.iter().map(|k| MergeKey { left: e(&k.left), right: e(&k.right), desc: k.desc }).collect(), keep: m.keep, unique: m.unique, tlist: m.tlist.clone() })),
         m => m.clone(),
     };
     let bound = |b: &Option<(BExpr, bool)>| b.as_ref().map(|(x, inclusive)| (e(x), *inclusive));
@@ -811,6 +811,7 @@ pub(crate) fn rewrite_plans(p: &Plan, depth: usize, leaf: &Leaf, node: &Node) ->
                         name: w.name.clone(),
                         partition: es(&w.partition),
                         order: keys(&w.order),
+                        run: es(&w.run),
                         frame: WindowFrame { start: bound(&w.frame.start), end: bound(&w.frame.end), ..w.frame.clone() },
                     })
                     .collect(),
@@ -839,10 +840,10 @@ pub(crate) fn rewrite_plans(p: &Plan, depth: usize, leaf: &Leaf, node: &Node) ->
         Plan::LockRows { input, marks, alone } => Plan::LockRows { input: b(input), marks: marks.clone(), alone: *alone },
         Plan::RecursiveUnion { id, all, nonrec, rec } => Plan::RecursiveUnion { id: *id, all: *all, nonrec: b(nonrec), rec: b(rec) },
         Plan::IndexScan { table, index, ranges, rel, order, only } => {
-            let ranges = ranges.iter().map(|r| KeyRangeExpr { prefix: es(&r.prefix), lower: bound(&r.lower), upper: bound(&r.upper), not_null: r.not_null, search: r.search.iter().map(|s| crate::gist::SearchExpr { value: e(&s.value), ..s.clone() }).collect() }).collect();
+            let ranges = ranges.iter().map(|r| KeyRangeExpr { prefix: es(&r.prefix), lower: bound(&r.lower), upper: bound(&r.upper), not_null: r.not_null, nulls: r.nulls, checks: r.checks.iter().map(|c| CheckExpr { values: es(&c.values), ..c.clone() }).collect(), search: r.search.iter().map(|s| crate::gist::SearchExpr { value: e(&s.value), ..s.clone() }).collect() }).collect();
             Plan::IndexScan { table: table.clone(), index: index.clone(), ranges, rel: rel.clone(), order: *order, only: *only }
         }
-        Plan::IndexNestLoop { join, left, table, index, keys, lower, upper, search, own, memo, qual, left_width, right_width, rel, bitmap, only } => Plan::IndexNestLoop {
+        Plan::IndexNestLoop { join, left, table, index, keys, lower, upper, search, own, memo, qual, left_width, right_width, rel, bitmap, unique, tlist, only } => Plan::IndexNestLoop {
             join: *join,
             left: b(left),
             table: table.clone(),
@@ -858,6 +859,8 @@ pub(crate) fn rewrite_plans(p: &Plan, depth: usize, leaf: &Leaf, node: &Node) ->
             right_width: *right_width,
             rel: rel.clone(),
             bitmap: *bitmap,
+            unique: *unique,
+            tlist: tlist.clone(),
             only: *only,
         },
     }

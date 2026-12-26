@@ -783,6 +783,11 @@ EXPLAIN shows the plan that runs, in PostgreSQL's words, with conditions, sort a
 - **Options:** ANALYZE (actual times, rows and loops of each node, rows removed by filters), VERBOSE, TIMING, SUMMARY and FORMAT (text, JSON, XML, YAML). BUFFERS, WAL and SETTINGS are checked as in PostgreSQL but print nothing.
 - **Costs:** the estimated costs, rows and widths are computed with PostgreSQL's formulas from the statistics of the tables (`COSTS OFF` leaves them out). For a plan of the same shape over the same data they are PostgreSQL's numbers. The cost settings (`seq_page_cost`, `random_page_cost`, `cpu_tuple_cost`, `cpu_index_tuple_cost`, `cpu_operator_cost`, `effective_cache_size`, `work_mem`, `hash_mem_multiplier`) change them.
 - **Statements:** SELECT, INSERT, UPDATE, DELETE, EXECUTE, DECLARE CURSOR and CREATE TABLE AS; with ANALYZE only queries, since the scans of INSERT, UPDATE and DELETE are not measured yet.
+- **Conditions** are simplified as in PostgreSQL: tests for NULL of a `NOT NULL` column disappear, and a relation or join that cannot have rows is not read (`Result` with `One-Time Filter: false` and `Replaces`).
+- **Index conditions:** a btree index checks every condition on its columns, also those after a range or a gap (skip scan), row comparisons, `= ANY (array)` and `IS NULL`. Pages of the index that cannot match are skipped.
+- **Windows** stop at conditions like `row_number() OVER (...) <= 3` (`Run Condition`), and conditions on columns that all windows are partitioned by are checked before the window.
+- **`GROUP BY`** leaves out columns that depend on a unique index of the others, and `count(x)` of a column that is never NULL counts rows.
+- **`NOT IN`** becomes an anti join where neither side can be NULL, by `NOT NULL` columns or the conditions of the subquery. Conditions with volatile functions are checked at the table whose columns they use, behind its row-security conditions.
 - **Differences from PostgreSQL's plans:** there are no parallel plans or combinations of several indexes (BitmapAnd, BitmapOr). Memoize is used for index lookups only, not for LATERAL subqueries, and a UNION is not sorted. A join of a table with itself by a unique index on expressions stays. `IN` over a correlated subquery with LIMIT, DISTINCT or aggregates, and the subqueries of UPDATE and DELETE, stay subplans. Grouping sets are always hashed. Rows are not grouped before a join (eager aggregation), an index is not used by a condition on its second key only (skip scans), and GROUP BY keeps columns that the primary key makes superfluous. The rows of a table with a primary key are stored in its order, so the correlation of a column, and with it the cost of an index scan, can differ from PostgreSQL's, whose rows are in the order they were inserted.
 
 ## Statistics
@@ -1067,6 +1072,9 @@ The bytea check sends Python bytes as binary parameters and reads bytea back in
 text, binary and escape formats, in arrays and through COPY. The TOAST check
 (`toast_check.py`) compares random changes of tables with values of up to 250 kB,
 and with `race` it lets sessions change and read such values at the same time.
+The plan check (`plan_check.py`) runs random conditions, joins, windows and groupings over tables with several indexes,
+under different `enable_...` settings and between random changes, and compares the rows with PostgreSQL's.
+
 The BRIN check (`brin_check.py`) makes random tables with every BRIN operator class, changes them,
 and compares random conditions with PostgreSQL and with a scan of the table; then it does so while
 others write, summarize and forget ranges.

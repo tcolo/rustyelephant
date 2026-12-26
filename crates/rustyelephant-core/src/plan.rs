@@ -175,6 +175,9 @@ pub struct WindowClause {
     pub partition: Vec<BExpr>,
     pub order: Vec<SortKey>,
     pub frame: WindowFrame,
+    /// conditions on its functions' values, over the node's output row:
+    /// what the query wants of them (runCondition)
+    pub run: Vec<BExpr>,
 }
 
 /// windowfuncs.c's functions, or an aggregate run over the frame
@@ -395,6 +398,9 @@ pub struct Rel {
     pub pulled: usize,
     /// which columns are read (None: all); a scan can leave the others NULL
     pub keep: Option<std::sync::Arc<[bool]>>,
+    /// the columns that joins and what is above them read, in the order of
+    /// PostgreSQL's target list (for EXPLAIN)
+    pub tlist: Option<std::sync::Arc<[usize]>>,
     /// of the statement that a rule changed
     pub rule: bool,
 }
@@ -502,6 +508,9 @@ pub enum Plan {
         rel: std::sync::Arc<Rel>,
         /// shown as a bitmap scan
         bitmap: bool,
+        /// an outer row has a match at most
+        unique: bool,
+        tlist: Tlist,
         /// an index-only scan: see `Plan::IndexScan`
         only: bool,
     },
@@ -533,6 +542,8 @@ pub type Kept = Option<std::sync::Arc<Vec<usize>>>;
 pub struct HashPlan {
     pub buckets: u32,
     pub batches: u32,
+    pub unique: bool,
+    pub tlist: Tlist,
     pub keep: Kept,
 }
 
@@ -557,6 +568,30 @@ pub struct Memo {
     pub limit: f64,
 }
 
+/// The columns of a join's rows that are read above it, as EXPLAIN shows
+/// them (None: not known)
+pub type Tlist = Option<std::sync::Arc<[usize]>>;
+
+impl Method {
+    pub fn tlist(&self) -> &Tlist {
+        match self {
+            Method::Auto => &None,
+            Method::Loop { tlist, .. } => tlist,
+            Method::Hash(h) => &h.tlist,
+            Method::Merge(m) => &m.tlist,
+        }
+    }
+
+    pub fn unique(&self) -> bool {
+        match self {
+            Method::Auto => false,
+            Method::Loop { unique, .. } => *unique,
+            Method::Hash(h) => h.unique,
+            Method::Merge(m) => m.unique,
+        }
+    }
+}
+
 /// How a join of two plans runs
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum Method {
@@ -564,7 +599,8 @@ pub enum Method {
     #[default]
     Auto,
     /// `keep`: EXPLAIN shows that the inner rows are kept (Materialize)
-    Loop { keep: bool },
+    /// `unique`: an outer row has a match at most (inner_unique)
+    Loop { keep: bool, unique: bool, tlist: Tlist },
     Hash(std::sync::Arc<HashPlan>),
     /// both sides are in the order of the keys
     Merge(std::sync::Arc<Merge>),
@@ -575,6 +611,8 @@ pub struct Merge {
     pub keys: Vec<MergeKey>,
     /// a Materialize node on the inner side
     pub keep: bool,
+    pub unique: bool,
+    pub tlist: Tlist,
 }
 
 /// left = right, each over the rows of its side
@@ -670,8 +708,21 @@ pub struct KeyRangeExpr {
     pub upper: Option<(BExpr, bool)>,
     /// without either: the column after the prefix is not NULL
     pub not_null: bool,
+    /// which values of the prefix are IS NULL (a bit for each)
+    pub nulls: u32,
+    /// what the entries in this range have to match, too
+    pub checks: Vec<CheckExpr>,
     /// what a GiST index is searched for
     pub search: Vec<crate::gist::SearchExpr>,
+}
+
+/// A condition on a column of an index that does not say where to start:
+/// it is `test` of one of the values
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckExpr {
+    pub column: usize,
+    pub test: crate::storage::codec::Test,
+    pub values: Vec<BExpr>,
 }
 
 /// An analyzed query with its output description.

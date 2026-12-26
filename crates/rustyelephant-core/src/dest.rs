@@ -105,7 +105,7 @@ impl Found {
             Plan::IndexScan { table, ranges, .. } => {
                 self.table(table);
                 for r in ranges {
-                    self.exprs(r.prefix.iter().chain(r.lower.iter().chain(&r.upper).map(|b| &b.0)).chain(r.search.iter().map(|s| &s.value)));
+                    self.exprs(r.prefix.iter().chain(r.lower.iter().chain(&r.upper).map(|b| &b.0)).chain(r.search.iter().map(|s| &s.value)).chain(r.checks.iter().flat_map(|c| &c.values)));
                 }
             }
             Plan::IndexNestLoop { left, table, keys, lower, upper, search, own, memo, qual, .. } => {
@@ -161,7 +161,7 @@ impl Found {
             Plan::WindowAgg { input, windows, funcs, .. } => {
                 self.plan(input);
                 for w in windows {
-                    self.exprs(w.partition.iter().chain(w.order.iter().map(|k| &k.expr)));
+                    self.exprs(w.partition.iter().chain(&w.run).chain(w.order.iter().map(|k| &k.expr)));
                     for b in [&w.frame.start, &w.frame.end] {
                         if let FrameBoundSpec::Preceding(e) | FrameBoundSpec::Following(e) = b {
                             self.exprs([e]);

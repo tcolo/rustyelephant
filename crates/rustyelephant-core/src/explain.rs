@@ -368,6 +368,13 @@ struct Ex {
     derived: Option<(usize, usize)>,
     output: Vec<Node>,
     no_output: bool,
+    /// reltarget: which of these columns are read above the node (None: not
+    /// known)
+    tlist: Option<Vec<usize>>,
+    /// make_group_input_target(): the columns that an aggregation reads
+    wants: Option<Vec<usize>>,
+    /// which columns are shown (None: all)
+    seen: Option<Vec<usize>>,
     /// can compute expressions of its own
     projects: bool,
     /// (relationship, name, plan)
@@ -444,6 +451,34 @@ struct Ex {
 }
 
 impl Ex {
+    /// The target lists that createplan.c gives: a scan has all columns of
+    /// its table (use_physical_tlist()), unless its rows are kept (`small`:
+    /// CP_SMALL_TLIST), and a join those that are read above it.
+    /// `exact`: which columns the node above wants
+    fn show_columns(&mut self, exact: Option<&[usize]>, small: bool) {
+        let kept = matches!(self.sname, "Hash" | "Sort" | "Incremental Sort" | "Materialize" | "Memoize");
+        let passes = kept || matches!(self.sname, "Limit" | "LockRows");
+        if passes && self.children.len() == 1 && self.children[0].output.len() == self.output.len() {
+            self.children[0].show_columns(exact, small || kept);
+            self.seen = self.children[0].seen.clone();
+        } else {
+            let scan = self.is_scan && self.sname != "Subquery Scan";
+            self.seen = match exact {
+                Some(e) if !scan || small => Some(e.to_vec()),
+                _ if scan && !small => None,
+                _ => self.tlist.clone(),
+            };
+            let wants = self.wants.take();
+            for c in &mut self.children {
+                let joins = matches!(self.sname, "Hash Join" | "Merge Join" | "Nested Loop");
+                c.show_columns(if joins { None } else { wants.as_deref() }, false);
+            }
+        }
+        for (_, _, x) in self.before.iter_mut().chain(&mut self.after) {
+            x.show_columns(None, false);
+        }
+    }
+
     fn new(name: &'static str, p: &Plan) -> Ex {
         Ex { pname: name.into(), sname: name, key: node_key(p), projects: true, ..Default::default() }
     }
@@ -919,6 +954,17 @@ impl Explainer<'_> {
             }
             BExpr::Func { func: ScalarFunc::Coalesce, args, ty } => Node::CoalesceExpr { ty: ty.oid(), args: args.iter().map(sub).collect() },
             BExpr::Context { expr, .. } => sub(expr),
+            BExpr::And(a, b) => Node::BoolExpr { op: BoolOp::And, args: vec![sub(a), sub(b)] },
+            BExpr::Or(..) => Node::BoolExpr { op: BoolOp::Or, args: crate::optimizer::disjuncts(e).into_iter().map(sub).collect() },
+            BExpr::RowCompare { eqs, ops, or_equal } => {
+                let op = match (&ops[0], or_equal) {
+                    (BExpr::Cmp { op: CmpOp::Lt | CmpOp::Le, .. }, false) => "<",
+                    (BExpr::Cmp { op: CmpOp::Lt | CmpOp::Le, .. }, true) => "<=",
+                    (_, false) => ">",
+                    (_, true) => ">=",
+                };
+                Node::RowCompare { op: op.into(), eqs: eqs.iter().map(&mut sub).collect(), ops: ops.iter().map(&mut sub).collect() }
+            }
             _ => Node::Raw("?".into(), DataType::Text),
         }
     }
@@ -965,7 +1011,11 @@ impl Explainer<'_> {
                 };
                 let mut args = Vec::new();
                 for (k, t) in keys.into_iter().enumerate() {
-                    let l = self.expr(t, cols, env);
+                    // (there are operators for integers of different sizes)
+                    let l = match t {
+                        BExpr::Cast { expr, from, to, explicit: false, .. } if from.is_integer() && to.is_integer() => self.expr(expr, cols, env),
+                        t => self.expr(t, cols, env),
+                    };
                     let lt = DataType::from_oid(expr_type(&l)).unwrap_or(DataType::Text);
                     args.push(equal(l, column(!correlated, k, lt)));
                 }
@@ -1365,6 +1415,7 @@ impl Explainer<'_> {
         let target = Target { tag: Some(tag), name: Some(crate::names::bare(&rel.name).into()), schema: schema.filter(|_| self.verbose).map(String::from), alias };
         let mut ex = Ex { target: Some(target), is_scan: true, ..Ex::new(name, p) };
         ex.columns(&out);
+        ex.tlist = rel.tlist.as_ref().map(|t| t.to_vec());
         ex.has_oid = rel.system && rel.cols.first().is_some_and(|c| c.0 == "oid");
         if tag == "Relation Name" && !rel.system && self.cat.scanned(&rel.name).is_some() {
             ex.table = Some(rel.name.clone());
@@ -1465,6 +1516,10 @@ impl Explainer<'_> {
         let list = ranges.len() > 1 || (r0.prefix.len() == 1 && ranges.len() == 1);
         // (position in the key, is the column on the left)
         let served = |c: &BExpr| -> Option<(usize, bool)> {
+            if method == crate::opclasscmds::BTREE {
+                let (k, _) = crate::optimizer::btree_clause(c, &cols, &crate::optimizer::is_steady)?;
+                return Some((k, crate::optimizer::key_condition(c.bare(), &cols[k]).is_none_or(|c| c.2)));
+            }
             if !r0.search.is_empty() {
                 if method == crate::brin::BRIN && matches!(c, BExpr::InList { .. }) {
                     let (k, l) = crate::optimizer::brin_list(c, &cols)?;
@@ -1490,8 +1545,14 @@ impl Explainer<'_> {
             hit.then_some((k, left))
         };
         let (mut conds, mut rest) = (Vec::new(), Vec::new());
+        // (order_qual_clauses(): the others are in the order of their costs)
+        let by_cost = crate::optimizer::order_quals(qual.clone(), false, false);
+        let rank = |c: &BExpr| conjuncts(&by_cost).iter().position(|x| *x == c).unwrap_or(0);
         for c in conjuncts(qual) {
             let list = if matches!(c.bare(), BExpr::Or(..)) { crate::optimizer::or_list(c.bare()).filter(|l| served(l).is_some()) } else { None };
+            // (with the row of the index on the left)
+            let written = c;
+            let list = list.or_else(|| crate::optimizer::row_condition(c.bare(), &cols, &crate::optimizer::is_steady).filter(|_| method == crate::opclasscmds::BTREE).map(|r| r.1));
             let c = list.as_ref().unwrap_or(c);
             let hit = served(c);
             // a boolean key: "key = true"
@@ -1499,7 +1560,7 @@ impl Explainer<'_> {
                 BExpr::Not(x) => Some((&**x, false)),
                 BExpr::IsBool { expr, value: Some(v), .. } => Some((&**expr, *v)),
                 BExpr::Cmp { .. } if !cols.iter().any(|k| crate::optimizer::is_key(c, k)) => None,
-                BExpr::InList { .. } | BExpr::IsNull { .. } => None,
+                BExpr::InList { .. } | BExpr::IsNull { .. } | BExpr::ScalarArrayOp { .. } | BExpr::RowCompare { .. } => None,
                 c => Some((c, true)),
             };
             if let (Some((k, _)), Some((x, v)), true) = (hit, equal, r0.search.is_empty()) {
@@ -1515,17 +1576,29 @@ impl Explainer<'_> {
             }
             let n = self.expr(c, &s.out, env);
             match hit {
-                Some((k, left)) => conds.push((k, Self::commute(n.clone(), left), Some(n))),
+                // (a bitmap scan checks the row as the query has it)
+                Some((k, _)) if *order == ScanOrder::Table && matches!(written.bare(), BExpr::RowCompare { .. }) && c != written.bare() => {
+                    conds.push((k, n, None));
+                    rest.push((rank(written), self.expr(written, &s.out, env)));
+                }
+                Some((k, left)) => {
+                    let original = if matches!(written.bare(), BExpr::Or(..)) { self.expr(written, &s.out, env) } else { n.clone() };
+                    conds.push((k, Self::commute(n, left), Some(original)));
+                }
                 None => {
                     for (k, key) in cols.iter().enumerate().filter(|_| method == crate::opclasscmds::BTREE) {
                         for m in crate::optimizer::derived(t, index, c, k, key).iter().filter(|m| served(m).is_some()) {
                             conds.push((k, self.expr(m, &s.out, env), None));
                         }
                     }
-                    rest.push(n);
+                    rest.push((rank(written), n));
                 }
             }
         }
+        if !conjuncts(qual).iter().any(|c| matches!(c, BExpr::Secure { .. })) {
+            rest.sort_by_key(|r| r.0);
+        }
+        let rest = rest.into_iter().map(|r| r.1).collect();
         conds.sort_by_key(|c| c.0);
         let original = conds.iter().filter_map(|c| c.2.clone()).collect();
         let conds = conds.into_iter().map(|c| c.1).collect();
@@ -1643,7 +1716,7 @@ impl Explainer<'_> {
                     r.iter().for_each(|e| drop(self.expr(e, &[], env)));
                 }
                 self.rtable += 1;
-                let (alias, out) = self.relation(&Rel { alias: "*VALUES*".into(), name: String::new(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, rule: false });
+                let (alias, out) = self.relation(&Rel { alias: "*VALUES*".into(), name: String::new(), system: false, cte: false, cols, barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false });
                 let mut ex = Ex { target: Some(Target { tag: None, name: None, schema: None, alias }), is_scan: true, count: Some(rows.len() as f64), ..Ex::new("Values Scan", p) };
                 ex.columns(&out);
                 self.take_subs(&mut ex);
@@ -1809,6 +1882,9 @@ impl Explainer<'_> {
                 };
                 let (hash, rest): (Vec<&BExpr>, Vec<&BExpr>) = qual.iter().flat_map(conjuncts).partition(|c| hashes(c));
                 let mut ex = Ex::new("Nested Loop", p);
+                if self.verbose && method.unique() {
+                    ex.props.push(("Inner Unique", Prop::Text("true".into())));
+                }
                 let rkey = node_key(right);
                 let inner = if let Method::Merge(m) = method {
                     ex.sname = "Merge Join";
@@ -1839,7 +1915,7 @@ impl Explainer<'_> {
                     Self::join_name(&mut ex, "Nested Loop", *join);
                     // kept in memory; the rows of these are already
                     let keep = match method {
-                        Method::Loop { keep } => *keep,
+                        Method::Loop { keep, .. } => *keep,
                         _ => !matches!(r.sname, "Result" | "Function Scan" | "Values Scan"),
                     };
                     if !keep {
@@ -1870,9 +1946,10 @@ impl Explainer<'_> {
                 }
                 self.take_subs(&mut ex);
                 ex.children = vec![l, inner];
+                ex.tlist = method.tlist().as_ref().map(|t| t.to_vec());
                 shown(ex, out)
             }
-            Plan::IndexNestLoop { join, left, table, index, keys, lower, upper, search, own, memo, qual, rel, bitmap, only, .. } => {
+            Plan::IndexNestLoop { join, left, table, index, keys, lower, upper, search, own, memo, qual, rel, bitmap, unique, tlist, only, .. } => {
                 let (mut l, lout) = self.child(left, env);
                 let (mut below_sort, mut lx) = (&**left, &mut l);
                 while let Plan::Sort { input, .. } = below_sort {
@@ -1926,6 +2003,21 @@ impl Explainer<'_> {
                         }
                         _ => None,
                     };
+                    // (what is not needed to find the first entry, too)
+                    let theirs = |e: &BExpr| !crate::optimizer::has_sublink(e) && !crate::optimizer::has_volatile(e) && crate::rewrite::row_columns(e).iter().all(|c| *c < lw);
+                    let made;
+                    let mut c = c;
+                    let mut hit = hit;
+                    if hit.is_none() && keys.len() == 1 && method == crate::opclasscmds::BTREE {
+                        hit = crate::optimizer::btree_clause(c, &cols, &theirs).map(|(k, _)| (k, crate::optimizer::key_condition_with(c, &cols[k], &theirs).is_none_or(|c| c.2)));
+                        if let Some((_, r)) = crate::optimizer::row_condition(c, &cols, &theirs) {
+                            made = r;
+                            c = &made;
+                        } else if let Some(l) = crate::optimizer::or_list(c).filter(|_| hit.is_some()) {
+                            made = l;
+                            c = &made;
+                        }
+                    }
                     let n = self.expr(c, &seen, env);
                     match hit {
                         Some((k, left)) => conds.push((k, Self::commute(n.clone(), left), n)),
@@ -1965,11 +2057,15 @@ impl Explainer<'_> {
                 }
                 let mut ex = Ex::new("Nested Loop", p);
                 Self::join_name(&mut ex, "Nested Loop", *join);
+                if self.verbose && *unique {
+                    ex.props.push(("Inner Unique", Prop::Text("true".into())));
+                }
                 if let Some(q) = qual {
                     let quals = conjuncts(q).into_iter().map(|c| self.expr(c, &out, env)).collect();
                     ex.props.push(("Join Filter", Prop::Upper(quals)));
                     self.take_subs(&mut ex);
                 }
+                ex.tlist = tlist.as_ref().map(|t| t.to_vec());
                 ex.children = vec![l, inner];
                 shown(ex, out)
             }
@@ -2023,6 +2119,17 @@ impl Explainer<'_> {
                         ex.props.push(("Group Key", Prop::Keys(ks)));
                     }
                 }
+                // the columns below, if there are no expressions
+                let read = group_keys.iter().enumerate().filter(|(k, _)| how.by.as_ref().is_none_or(|b| b.contains(k))).map(|k| k.1).chain(aggs.iter().flat_map(|a| a.args.iter().chain(a.order.iter().map(|k| &k.expr)).chain(&a.filter)));
+                let read: Option<Vec<usize>> = read.map(|e| if let BExpr::Column(c) = e { Some(*c) } else { None }).collect();
+                ex.wants = read.map(|v| {
+                    v.into_iter().fold(vec![], |mut v: Vec<usize>, c| {
+                        if !v.contains(&c) {
+                            v.push(c);
+                        }
+                        v
+                    })
+                });
                 let mut out: Vec<Node> = keys.into_iter().map(below).collect();
                 if !sets.is_empty() {
                     out.push(Node::Raw("?".into(), DataType::Int4));
@@ -2067,7 +2174,13 @@ impl Explainer<'_> {
                 }
                 let out = exprs.iter().map(|e| self.expr(e, &s.out, env)).collect();
                 self.take_subs(&mut s.ex);
-                shown(s.ex, out)
+                s.ex.tlist = None;
+                // (what the windows look at is one of the subquery's columns)
+                let hidden = match &**input {
+                    Plan::WindowAgg { windows, .. } => windows.iter().flat_map(|w| w.partition.iter().chain(w.order.iter().map(|k| &k.expr))).any(|e| !exprs.contains(e)),
+                    _ => false,
+                };
+                Shown { trimmed: hidden, ..shown(s.ex, out) }
             }
             Plan::Unique { input, width } => {
                 let (c, out) = self.child(input, env);
@@ -2156,6 +2269,12 @@ impl Explainer<'_> {
     }
 
     fn function_call(&mut self, ex: &mut Ex, func: crate::syscat::Srf, args: &[BExpr], cols: &[Node], env: &Env) {
+        if let [BExpr::UserFn { call, .. }] = args
+            && let Some(t) = &mut ex.target
+            && t.schema.is_some()
+        {
+            t.schema = Some(crate::pgcat::proc_schema(call.func.oid));
+        }
         let args: Vec<Node> = args.iter().map(|a| self.expr(a, cols, env)).collect();
         // (the argument of one that returns no set is the call)
         if let [Node::Json(_)] = args.as_slice() {
@@ -2167,6 +2286,7 @@ impl Explainer<'_> {
         }
         let call = match (func, args) {
             (crate::syscat::Srf::Scalar(_), mut a) if a.len() == 1 => a.remove(0),
+            (crate::syscat::Srf::User, mut a) if a.len() == 1 => a.remove(0),
             (_, args) => Node::call(func.name(), args),
         };
         ex.call = vec![call.clone()];
@@ -2186,6 +2306,11 @@ impl Explainer<'_> {
         // (a column that depends on the GROUP BY keys)
         if found.is_none() && let [x @ BExpr::Column(_)] = &a.args[..] {
             return self.expr(x, cols, env);
+        }
+        // (count(x) of what is never NULL)
+        if found.is_none() && a.def.aggfnoid == 2803 {
+            let filter = a.filter.as_ref().map(|f| Box::new(self.expr(f, cols, env)));
+            return Node::Aggref { aggfnoid: 2803, name: "count".into(), direct: None, args: vec![], order: vec![], distinct: false, filter, declared: vec![], ret: 20 };
         }
         let Some((_, Node::Aggref { aggfnoid, name, direct, order, distinct, declared, ret, args, .. })) = found else { return Node::Raw("?".into(), a.result_type.clone()) };
         // the arguments as the call has them, without the casts to the
@@ -2274,8 +2399,22 @@ impl Explainer<'_> {
             let bare = |v: Vec<(Node, String)>| v.into_iter().map(|(n, _)| (n, String::new())).collect();
             let frame = self.frame(&w.frame, env);
             let last = wi + 1 == windows.len();
+            // the values of the functions, as this node has them
+            let row = |results: &[Node], own: usize| -> Vec<Node> {
+                let of = |i: usize| if funcs[i].winref == own { results[i].clone() } else { below(results[i].clone()) };
+                cols[..ncols].iter().cloned().chain((0..funcs.len()).rev().map(of)).collect()
+            };
+            let run: Vec<Node> = w.run.iter().map(|q| self.expr(q, &row(&results, wi), env)).collect();
+            let mut filter: Vec<Node> = Vec::new();
+            for q in windows[..wi].iter().filter(|_| last).flat_map(|w| &w.run) {
+                filter.push(self.expr(q, &row(&results, wi), env));
+            }
             let mut ex = Ex::new("WindowAgg", p);
             ex.props.push(("Window", Prop::Window { name, partition: bare(part), order: bare(ord), frame }));
+            if !run.is_empty() {
+                ex.props.push(("Run Condition", Prop::Upper(run)));
+            }
+            ex.filter = filter;
             if !last {
                 ex.derived = Some((rows, rows));
             }
@@ -2331,7 +2470,7 @@ impl Explainer<'_> {
             M::Rows => "ROWS ",
             M::Groups => "GROUPS ",
         }));
-        let between = f.end != FrameBoundSpec::CurrentRow;
+        let between = f.end != FrameBoundSpec::CurrentRow || f.start == FrameBoundSpec::CurrentRow || f.exclude != X::NoOthers;
         if between {
             v.push(Frag::Text("BETWEEN "));
         }
@@ -2345,8 +2484,13 @@ impl Explainer<'_> {
                 FrameBoundSpec::CurrentRow => v.push(Frag::Text("CURRENT ROW ")),
                 FrameBoundSpec::Preceding(e) | FrameBoundSpec::Following(e) => {
                     // the offsets of ROWS and GROUPS are bigint
+                    let whole = e;
                     let e = if let BExpr::Cast { expr, .. } = e { &**expr } else { e };
                     v.push(Frag::Expr(match e {
+                        BExpr::Const(d) if f.mode == M::Range && let BExpr::Const(c @ Datum::Int8(_)) = crate::optimizer::constant(whole) => {
+                            let _ = d;
+                            self.const_node(&c, None)
+                        }
                         BExpr::Const(d) if f.mode != M::Range && d.as_i64().is_some() => self.const_node(&Datum::Int8(d.as_i64().expect("tested")), None),
                         e => self.expr(e, &[], env),
                     }));
@@ -2708,8 +2852,13 @@ impl Printer<'_> {
         }
         let upper = self.several || self.o.verbose;
         if self.o.verbose && !ex.no_output && !ex.output.is_empty() {
-            let items: Vec<String> = ex.output.iter().map(|n| self.expr(n, self.several)).collect();
-            self.w.list("Output", &items);
+            let items: Vec<String> = match &ex.seen {
+                Some(s) => s.iter().filter_map(|i| ex.output.get(*i)).map(|n| self.expr(n, self.several)).collect(),
+                None => ex.output.iter().map(|n| self.expr(n, self.several)).collect(),
+            };
+            if !items.is_empty() {
+                self.w.list("Output", &items);
+            }
         }
         let removed = counts.map(|c| c.4).unwrap_or(0.0);
         let say_removed = |p: &mut Self, what: &str| {
@@ -3048,6 +3197,9 @@ pub fn explain(cat: &Catalog, reg: &Registry, o: Options, st: &Statement) -> Vec
     ex.before.splice(0..0, before);
     if o.costs {
         cost::Coster::new(cat, st.settings).node(&mut ex, None, 0.0);
+    }
+    if o.verbose {
+        ex.show_columns(None, false);
     }
     let several = e.rtable > 1;
     let w = Writer { format: o.format, buf: String::new(), indent: 0, groups: vec![false] };

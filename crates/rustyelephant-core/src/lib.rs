@@ -103,6 +103,7 @@ pub mod reloptions;
 pub mod rewrite;
 pub mod ri;
 pub mod ruleutils;
+mod simplify;
 pub mod types;
 pub mod viewdef;
 pub mod views;

@@ -700,3 +700,73 @@ mod tests {
         assert!(c.hash_table(1_000_000.0, 100).1 > 1.0);
     }
 }
+
+/// btcostestimate(): how many entries each search of a btree index reads,
+/// and how many searches there are. `conds`: the conditions, in the order of
+/// the columns they are on; `distinct`: how many values a column has, if
+/// that is known; `share`: the selectivity of some of the conditions
+pub(crate) fn btree_bounds(conds: &[(usize, crate::optimizer::Found)], keys: usize, unique: bool, pages: f64, tuples: f64, distinct: &dyn Fn(usize) -> Option<f64>, share: &dyn Fn(&[usize]) -> f64) -> (f64, f64) {
+    use crate::optimizer::Found;
+    // only equalities, and what is known of the next column, say where to
+    // start and to stop; without a condition on a column each of its values
+    // is looked up (a skip scan)
+    let (mut bound, mut skip): (Vec<usize>, Vec<usize>) = (vec![], vec![]);
+    let (mut column, mut equal, mut row, mut array, mut null, mut scans) = (0, false, false, false, false, 1.0f64);
+    'all: for (i, &(at, found)) in conds.iter().enumerate() {
+        if column < at {
+            let before = scans;
+            if row {
+                break;
+            }
+            if equal {
+                column += 1;
+                skip.clear();
+            }
+            equal = false;
+            while column < at {
+                array = true;
+                let Some(mut values) = distinct(column) else {
+                    scans = before;
+                    break 'all;
+                };
+                if skip.is_empty() {
+                    values += 1.0;
+                } else {
+                    let part = share(&skip);
+                    if part < 0.3333333333333333 {
+                        scans = before;
+                        break 'all;
+                    }
+                    values = (values * part).round_ties_even().max(1.0);
+                }
+                scans *= values;
+                if pages < scans {
+                    scans = before;
+                    break 'all;
+                }
+                column += 1;
+                skip.clear();
+            }
+        }
+        match found {
+            Found::Equal => equal = true,
+            Found::Bound | Found::NotNull => {}
+            Found::Row => row = true,
+            Found::Null => (equal, null) = (true, true),
+            Found::Array { len, equal: e } => {
+                array = true;
+                scans *= (len.unwrap_or(10) as f64).max(1.0);
+                equal |= e;
+            }
+        }
+        bound.push(i);
+        if !equal && !row && column + 1 < keys {
+            skip.push(i);
+        }
+    }
+    if unique && column + 1 == keys && equal && !array && !null {
+        return (1.0, 1.0);
+    }
+    let scans = scans.min((pages * 0.3333333).ceil()).max(1.0);
+    ((share(&bound) * tuples / scans).round_ties_even(), scans)
+}
