@@ -1463,7 +1463,7 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             let Some((storage, txn)) = ctx.rows.transaction() else {
                 return pg_err!(code::FEATURE_NOT_SUPPORTED, "rows cannot be locked here");
             };
-            if ctx.session.calls.read_only
+            if ctx.session.calls.is_read_only()
                 && let Some(m) = marks.first()
             {
                 return pg_err!("25006", "cannot execute SELECT {} in a read-only transaction", m.strength.name());

@@ -13,7 +13,7 @@ use super::gram::*;
 use crate::analyze::{Binder, SessionInfo};
 use crate::ast::{Expr, FetchDir, Statement};
 use crate::catalog::{Catalog, Row};
-use crate::engine::{Cursor, Database, ExecResult, TxnRows};
+use crate::engine::{Cursor, Database, ExecResult, Transactions, TxnRows};
 use crate::error::{PgError, PgResult, code, intern_sqlstate, notice_text};
 use crate::exec::{ExecCtx, RowSource, eval};
 use crate::functions::{Call, Calls, FnArgs, Names, NamedArg};
@@ -162,6 +162,8 @@ struct Plan {
     row_security: Option<String>,
     generation: u64,
     kind: PlanKind,
+    /// it can see the database: more than immutable functions
+    looks: bool,
     /// the privileges it needs, and the functions it calls
     needs: Vec<crate::acl::Need>,
     called: std::collections::BTreeSet<u32>,
@@ -276,7 +278,6 @@ struct Exec<'a> {
     /// the result: its type and columns, None for void
     ret: Option<(DataType, Option<RowDesc>)>,
     retset: bool,
-    procedure: bool,
     volatile: bool,
     oid: u32,
     trigger: bool,
@@ -284,7 +285,25 @@ struct Exec<'a> {
     set: Vec<Datum>,
     rows: u64,
     error: Option<PgError>,
+    /// it may end the transaction; its statements then have snapshots of
+    /// their own, and wait and start over by themselves
+    control: Option<&'a dyn Transactions>,
+    /// Transactions::ended() as it knows it
+    ended: u64,
 }
+
+/// What a statement that starts over takes back
+struct Before {
+    mark: crate::storage::Mark,
+    deferred: usize,
+    generation: u64,
+    set: usize,
+    notices: usize,
+    cursors: Vec<String>,
+}
+
+/// SPI_ERROR_TRANSACTION
+const TRANSACTION_ERROR: &str = "unsupported transaction command in PL/pgSQL";
 
 /// Must the client's statement run again? Such errors are no exceptions
 fn restarts(e: &PgError, info: &SessionInfo) -> bool {
@@ -391,7 +410,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// plpgsql_exec_function(): the result as in functions.rs
-pub fn call(call: &Call, args: &[Datum], ctx: &ExecCtx) -> PgResult<Vec<Datum>> {
+pub(crate) fn call<'a>(call: &Call, args: &[Datum], ctx: &ExecCtx<'a>, control: Option<&'a dyn Transactions>) -> PgResult<Vec<Datum>> {
     let f = &call.func;
     if f.strict && args.iter().any(Datum::is_null) {
         return Ok(vec![]);
@@ -403,7 +422,8 @@ pub fn call(call: &Call, args: &[Datum], ctx: &ExecCtx) -> PgResult<Vec<Datum>> 
     let p = compiled(call, &cat, ctx)?;
     let ret = (call.ret != DataType::Void).then(|| (call.ret.clone(), call.columns.clone().map(Arc::new)));
     let mut x = Exec::new(p, ctx, cat, ret)?;
-    (x.retset, x.procedure, x.volatile, x.oid) = (f.retset, f.procedure, f.volatile == 'v', f.oid);
+    (x.retset, x.volatile, x.oid) = (f.retset, f.volatile == 'v', f.oid);
+    x.controlled_by(control);
     let info = call.info(ctx.catalog, ctx.session);
     (x.info.settings, x.info.me, x.info.user) = (info.settings, info.me, info.user);
     x.run(args)
@@ -495,7 +515,7 @@ pub fn call_trigger(func: &Arc<crate::functions::Function>, data: &crate::trigge
 }
 
 /// plpgsql_inline_handler(): DO
-pub fn run_inline(src: &str, ctx: &ExecCtx) -> PgResult<()> {
+pub(crate) fn run_inline<'a>(src: &str, ctx: &ExecCtx<'a>, control: Option<&'a dyn Transactions>) -> PgResult<()> {
     let _path = crate::names::keep();
     let cat = match &*lock(&ctx.session.calls.catalog) {
         Some(c) => CatRef::Owned(c.clone()),
@@ -504,7 +524,7 @@ pub fn run_inline(src: &str, ctx: &ExecCtx) -> PgResult<()> {
     let sig = Signature { name: "inline_code_block".into(), ..Default::default() };
     let prog = compile(&cat, src, &sig, default_conflict(ctx.session))?;
     let mut x = Exec::new(Arc::new(new_program(prog, "inline_code_block".into())), ctx, cat, None)?;
-    x.procedure = true;
+    x.controlled_by(control);
     x.run(&[]).map(|_| ())
 }
 
@@ -554,7 +574,6 @@ impl<'a> Exec<'a> {
             frame,
             ret,
             retset: false,
-            procedure: false,
             volatile: true,
             oid: 0,
             trigger: false,
@@ -562,7 +581,120 @@ impl<'a> Exec<'a> {
             set: vec![],
             rows: 0,
             error: None,
+            control: None,
+            ended: 0,
         })
+    }
+
+    fn controlled_by(&mut self, control: Option<&'a dyn Transactions>) {
+        self.control = control;
+        self.ended = control.map_or(0, |c| c.ended());
+    }
+
+    /// What a CALL or DO in this place gets. In a subtransaction, it cannot
+    /// end the transaction (IsTransactionBlock() in standard_ProcessUtility())
+    fn control_for(&self, dynamic: bool) -> Option<&'a dyn Transactions> {
+        self.control.filter(|_| !dynamic && self.shared.guarded.load(Ordering::Relaxed) == 0)
+    }
+
+    fn before(&self) -> Before {
+        Before {
+            mark: self.storage.mark(self.txn),
+            deferred: lock(&self.shared.ri).deferred.len(),
+            generation: self.shared.generation.load(Ordering::Relaxed),
+            set: lock(&self.info.set_config).len(),
+            notices: lock(&self.shared.notices).len(),
+            cursors: lock(&self.info.cursors).keys().cloned().collect(),
+        }
+    }
+
+    /// Undo what was done since then
+    fn undo(&self, b: Before) -> PgResult<()> {
+        self.storage.rollback_to(self.txn, b.mark)?;
+        self.storage.undo_session_locks(self.txn);
+        lock(&self.shared.ri).deferred.truncate(b.deferred);
+        lock(&self.info.set_config).truncate(b.set);
+        lock(&self.shared.notices).truncate(b.notices);
+        lock(&self.info.cursors).retain(|n, _| b.cursors.contains(n));
+        if self.shared.generation.load(Ordering::Relaxed) != b.generation {
+            let now = self.db.catalog(self.txn, &self.info)?;
+            self.shared.defined(&now);
+        }
+        Ok(())
+    }
+
+    /// Run a part of a procedure that may end transactions: what waits for
+    /// others, or meets what they have just changed, starts over here and
+    /// not with the client's statement, as there may be no way back to its
+    /// beginning. `looks`: it needs a snapshot
+    fn again<T>(&self, looks: bool, mut f: impl FnMut() -> PgResult<T>) -> PgResult<T> {
+        let Some(control) = self.control else { return f() };
+        let mut attempts = 0;
+        loop {
+            if looks {
+                control.take_snapshot(self.txn, true);
+            }
+            self.storage.begin_statement(self.txn);
+            let before = self.before();
+            let r = match f() {
+                Ok(_) if self.storage.commit_conflicts(self.txn, &before.mark) => pg_err!(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"),
+                r => r,
+            };
+            match r {
+                Err(e) if attempts < 1000 && restarts(&e, &self.info) => {
+                    self.undo(before)?;
+                    if e.sqlstate == WAIT_SQLSTATE {
+                        self.storage.wait(self.txn)?;
+                    } else {
+                        attempts += 1;
+                    }
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// What others have defined in the meantime
+    fn look_around(&mut self) -> PgResult<()> {
+        if let Some(c) = self.control {
+            c.take_snapshot(self.txn, false);
+            if let Some(now) = self.db.newer_catalog(self.txn, &self.info, &self.cat)? {
+                self.shared.defined(&now);
+                self.cat = CatRef::Owned(now);
+            }
+        }
+        Ok(())
+    }
+
+    /// A procedure that was called may have ended the transaction
+    fn renew(&mut self) {
+        if let Some(c) = self.control
+            && c.ended() != self.ended
+        {
+            self.ended = c.ended();
+            c.show(self.txn, &mut self.info);
+            self.refresh();
+        }
+    }
+
+    /// exec_stmt_commit(), exec_stmt_rollback()
+    fn end_transaction(&mut self, commit: bool, chain: bool) -> PgResult<()> {
+        let Some(c) = self.control else {
+            return pg_err!("2D000", "invalid transaction termination");
+        };
+        if self.shared.guarded.load(Ordering::Relaxed) > 0 {
+            return pg_err!("2D000", "cannot {} while a subtransaction is active", if commit { "commit" } else { "roll back" });
+        }
+        // HoldPinnedPortals()
+        if self.shared.writing_loops.load(Ordering::Relaxed) > 0 {
+            return pg_err!("55000", "cannot perform transaction commands inside a cursor loop that is not read-only");
+        }
+        if let Some(e) = lock(&self.shared.broken).first() {
+            return Err(e.clone());
+        }
+        let r = c.end(self.txn, &self.shared, commit, chain);
+        self.renew();
+        r
     }
 
     fn run(&mut self, args: &[Datum]) -> PgResult<Vec<Datum>> {
@@ -874,7 +1006,7 @@ impl<'a> Exec<'a> {
     /// plpgsql's error contexts for its SQL (_SPI_error_callback)
     fn sql_error(&self, e: PgError, x: &PExpr) -> PgError {
         // SPI returns SPI_ERROR_COPY: the caller raises the error
-        if e.sqlstate == WAIT_SQLSTATE || e.message == COPY_ERROR {
+        if e.sqlstate == WAIT_SQLSTATE || e.message == COPY_ERROR || e.message == TRANSACTION_ERROR {
             return e;
         }
         // not an error of the query, which is fine
@@ -907,6 +1039,7 @@ impl<'a> Exec<'a> {
             Parsed::Sql(s) => w.statement(s),
         });
         let mut b = Binder::new(&self.cat, &info, &[]);
+        let mut looks = true;
         let kind = (|| {
             Ok(match &parsed {
                 Parsed::Scalar(e) => {
@@ -922,6 +1055,13 @@ impl<'a> Exec<'a> {
                     expr.transform(&mut |x| {
                         constant &= !matches!(x, BExpr::Param(_) | BExpr::UserFn { .. } | BExpr::Cat { .. })
                             && !matches!(x, BExpr::Func { func, .. } if crate::optimizer::volatile(*func)
+                                || matches!(func, ScalarFunc::Dt(DtOp::Now | DtOp::StatementTimestamp | DtOp::CurrentDate | DtOp::LocalTime | DtOp::LocalTimestamp)));
+                        None
+                    });
+                    looks = crate::optimizer::has_sublink(&expr);
+                    expr.transform(&mut |x| {
+                        looks |= matches!(x, BExpr::UserFn { .. } | BExpr::Cat { .. })
+                            || matches!(x, BExpr::Func { func, .. } if crate::optimizer::volatile(*func)
                                 || matches!(func, ScalarFunc::Dt(DtOp::Now | DtOp::StatementTimestamp | DtOp::CurrentDate | DtOp::LocalTime | DtOp::LocalTimestamp)));
                         None
                     });
@@ -944,7 +1084,7 @@ impl<'a> Exec<'a> {
         .map_err(|e| self.sql_error(e, x))?;
         self.check_rights(&b.needs, &b.called, &kind, x)?;
         let used = std::mem::take(&mut *lock(&scope.used));
-        let p = Arc::new(Plan { needs: std::mem::take(&mut b.needs), called: std::mem::take(&mut b.called), me: self.info.me, row_security: self.info.settings.get("row_security").cloned(), generation: self.shared.generation.load(Ordering::Relaxed), kind, used, path });
+        let p = Arc::new(Plan { needs: std::mem::take(&mut b.needs), called: std::mem::take(&mut b.called), me: self.info.me, row_security: self.info.settings.get("row_security").cloned(), generation: self.shared.generation.load(Ordering::Relaxed), kind, looks, used, path });
         *lock(&self.p.plans[x.id]) = Some(p.clone());
         Ok(p)
     }
@@ -968,7 +1108,11 @@ impl<'a> Exec<'a> {
     /// exec_eval_expr(): the value and its type
     fn eval(&self, x: &PExpr, to: Option<&DataType>) -> PgResult<(Datum, DataType)> {
         let p = self.plan(x, to)?;
-        let params = self.params(&p)?;
+        if self.control.is_some() && p.looks { self.again(true, || self.eval_plan(x, &p)) } else { self.eval_plan(x, &p) }
+    }
+
+    fn eval_plan(&self, x: &PExpr, p: &Plan) -> PgResult<(Datum, DataType)> {
+        let params = self.params(p)?;
         let rows = TxnRows::new(self.storage, self.txn, &self.cat);
         let ctx = ExecCtx::new(&self.cat, &rows, &params, &self.info);
         match &p.kind {
@@ -1026,7 +1170,7 @@ impl<'a> Exec<'a> {
                 Ok((vec![v], Arc::new(vec![("?column?".to_string(), t)])))
             }
             PlanKind::Query(q) => {
-                let r = self.running(x, || crate::exec::exec_query(q, &ctx, None))?;
+                let r = self.again(true, || self.running(x, || crate::exec::exec_query(q, &ctx, None)))?;
                 Ok((r.into_iter().next().unwrap_or_default(), row_desc(&q.columns)))
             }
         }
@@ -1034,6 +1178,13 @@ impl<'a> Exec<'a> {
 
     /// Run the function's own SQL
     fn sql(&mut self, x: &PExpr) -> PgResult<Output> {
+        self.sql_rows(x, None)
+    }
+
+    /// `broken`: for a loop, which does not need all rows at once. Where they
+    /// cannot be had, it gets those before, and the error; `ahead`: a
+    /// function fetches some at a time (exec_for_query())
+    fn sql_rows(&mut self, x: &PExpr, broken: Option<(&mut Option<PgError>, bool)>) -> PgResult<Output> {
         let Parsed::Sql(stmt) = &x.parsed else {
             let (v, ty) = self.eval(x, None)?;
             let col = OutputColumn { name: "?column?".into(), ty, table_oid: None, attnum: None };
@@ -1042,12 +1193,43 @@ impl<'a> Exec<'a> {
         if let Statement::Select(s) = stmt
             && crate::ast::modifying(&s.with).is_none()
         {
+            self.look_around()?;
             let p = self.plan(x, None)?;
             let PlanKind::Query(q) = &p.kind else { unreachable!() };
             let params = self.params(&p)?;
             let src = TxnRows::new(self.storage, self.txn, &self.cat);
             let ctx = ExecCtx::new(&self.cat, &src, &params, &self.info);
-            let rows = self.running(x, || crate::exec::exec_query(q, &ctx, None))?;
+            let rows = match broken {
+                None => self.again(true, || self.running(x, || crate::exec::exec_query(q, &ctx, None)))?,
+                Some((broken, ahead)) => self.again(true, || {
+                    let mut rows = vec![];
+                    let mut raw = None;
+                    let r = self.running(x, || {
+                        crate::exec::for_each_row(q, &ctx, &mut |r| {
+                            rows.push(r);
+                            Ok(())
+                        })
+                        .inspect_err(|e| raw = Some(e.clone()))
+                    });
+                    if let Err(e) = r {
+                        if restarts(&e, &self.info) || crate::interrupt::terminating() {
+                            return Err(e);
+                        }
+                        if ahead && self.control.is_none() {
+                            // 10 rows, then 50 at a time
+                            let n = rows.len();
+                            rows.truncate(if n < 10 { 0 } else { 10 + (n - 10) / 50 * 50 });
+                        }
+                        // (SPI's cursors do not name the query)
+                        let e = raw.unwrap_or(e);
+                        if rows.is_empty() {
+                            return Err(e);
+                        }
+                        *broken = Some(e);
+                    }
+                    Ok(rows)
+                })?,
+            };
             return Ok(Output { command: "", columns: Some(q.columns.clone()), processed: Some(rows.len() as u64), rows, select: true, changes: false });
         }
         // the parameters of a statement that is analyzed when it runs: all
@@ -1074,19 +1256,54 @@ impl<'a> Exec<'a> {
         let info = self.scoped(scope);
         let stmt = stmt.clone();
         *self.frame.sql.borrow_mut() = Some(sql_context(x).into());
-        let r = self.statement(&stmt, &params, &types, &info);
+        let r = self.statement(&stmt, &params, &types, &info, false);
         *self.frame.sql.borrow_mut() = None;
         r.map_err(|e| self.sql_error(e, x))
     }
 
-    /// Any statement: SPI_execute_plan_extended()
-    fn statement(&mut self, stmt: &Statement, params: &[Datum], types: &[Option<DataType>], info: &SessionInfo) -> PgResult<Output> {
+    /// Any statement: SPI_execute_plan_extended(). `dynamic`: of EXECUTE,
+    /// which does not allow it to end the transaction
+    fn statement(&mut self, stmt: &Statement, params: &[Datum], types: &[Option<DataType>], info: &SessionInfo, dynamic: bool) -> PgResult<Output> {
+        let alone = self.control_for(dynamic).is_some() && matches!(stmt, Statement::Call(_) | Statement::Do { .. });
+        if self.control.is_none() || alone {
+            return self.run_statement(stmt, params, types, info, dynamic);
+        }
+        self.look_around()?;
+        // again(), for one that can change what this has
+        let looks = crate::engine::takes_snapshot(stmt);
+        let mut attempts = 0;
+        loop {
+            if let (true, Some(c)) = (looks, self.control) {
+                c.take_snapshot(self.txn, true);
+            }
+            self.storage.begin_statement(self.txn);
+            let before = self.before();
+            let r = match self.run_statement(stmt, params, types, info, dynamic) {
+                Ok(_) if self.storage.commit_conflicts(self.txn, &before.mark) => pg_err!(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"),
+                r => r,
+            };
+            match r {
+                Err(e) if attempts < 1000 && restarts(&e, &self.info) => {
+                    self.undo(before)?;
+                    self.refresh();
+                    if e.sqlstate == WAIT_SQLSTATE {
+                        self.storage.wait(self.txn)?;
+                    } else {
+                        attempts += 1;
+                    }
+                }
+                r => return r,
+            }
+        }
+    }
+
+    fn run_statement(&mut self, stmt: &Statement, params: &[Datum], types: &[Option<DataType>], info: &SessionInfo, dynamic: bool) -> PgResult<Output> {
         let what = crate::engine::command_name(stmt);
         let writes = crate::engine::writes(stmt).is_some();
         if (writes || matches!(stmt, Statement::Notify { .. } | Statement::Listen { .. } | Statement::Unlisten { .. })) && !self.volatile {
             return pg_err!(code::FEATURE_NOT_SUPPORTED, "{what} is not allowed in a non-volatile function");
         }
-        if writes && self.shared.read_only && !crate::engine::only_temporary(&self.cat, info, stmt) {
+        if writes && self.shared.is_read_only() && !crate::engine::only_temporary(&self.cat, info, stmt) {
             return pg_err!("25006", "cannot execute {what} in a read-only transaction");
         }
         if self.volatile {
@@ -1114,15 +1331,48 @@ impl<'a> Exec<'a> {
                 let (call, args) = b.bind_call(e)?;
                 b.check_rights()?;
                 let ctx = ExecCtx::new(&self.cat, &rows, params, info);
-                let vals = args.iter().map(|a| eval(a, &vec![], &ctx, None)).collect::<PgResult<Vec<_>>>()?;
-                let r = crate::functions::call_procedure(&call, &vals, &ctx)?;
+                let vals = || args.iter().map(|a| eval(a, &vec![], &ctx, None)).collect::<PgResult<Vec<_>>>();
+                let run = |control| crate::functions::call_procedure(&call, &vals()?, &ctx, control);
+                let r = match self.control_for(dynamic) {
+                    None => run(None),
+                    Some(c) if crate::functions::may_end_transactions(&call.func) => {
+                        let vals = self.again(true, vals)?;
+                        crate::functions::call_procedure(&call, &vals, &ctx, Some(c))
+                    }
+                    Some(_) => self.again(true, || run(None)),
+                };
+                let r = match r {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.renew();
+                        return Err(e);
+                    }
+                };
+                self.renew();
                 self.refresh();
                 Ok(Output { columns: r.columns, rows: r.rows, ..nothing })
             }
             Statement::Do { language, body, .. } => {
                 crate::roles::check_language(&self.cat, info, language)?;
-                crate::functions::run_do(language, body, &ExecCtx::new(&self.cat, &rows, &[], info))?;
+                let r = crate::functions::run_do(language, body, &ExecCtx::new(&self.cat, &rows, &[], info), self.control_for(dynamic));
+                self.renew();
+                r?;
                 self.refresh();
+                Ok(nothing)
+            }
+            Statement::Begin { .. } | Statement::Commit { .. } | Statement::Rollback { .. } | Statement::Savepoint { .. } | Statement::Release { .. } | Statement::RollbackTo { .. } => {
+                pg_err!(code::FEATURE_NOT_SUPPORTED, "{TRANSACTION_ERROR}")
+            }
+            Statement::SetTransaction { session: false, modes } => {
+                self.set_modes(info, modes)?;
+                Ok(nothing)
+            }
+            Statement::Set { name, value } | Statement::SetLocal { name, value } if self.control.is_some() && is_mode(name) => {
+                let name = name.to_lowercase();
+                if value.eq_ignore_ascii_case("default") {
+                    return Err(crate::engine::cannot_reset(&name));
+                }
+                self.set_modes(info, &[crate::engine::mode_setting(&name, value)?])?;
                 Ok(nothing)
             }
             Statement::Set { name, value } | Statement::SetLocal { name, value } if crate::roles::is_identity(name) => {
@@ -1188,6 +1438,31 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// SET TRANSACTION. A function runs after the transaction's snapshot was
+    /// taken: there, most of it comes too late
+    fn set_modes(&mut self, info: &SessionInfo, modes: &[crate::ast::TxnMode]) -> PgResult<()> {
+        use crate::ast::TxnMode;
+        if let Some(c) = self.control {
+            return c.set_modes(self.txn, &self.shared, &mut self.info, modes);
+        }
+        let is = |n: &str, v: &str| info.settings.get(n).is_some_and(|x| x.eq_ignore_ascii_case(v));
+        for m in modes {
+            let late = match m {
+                TxnMode::Isolation(l) if !is("transaction_isolation", l.name()) => "SET TRANSACTION ISOLATION LEVEL must be called before any query",
+                TxnMode::ReadOnly(false) if is("transaction_read_only", "on") => "transaction read-write mode must be set before any query",
+                TxnMode::ReadOnly(true) => {
+                    self.set("transaction_read_only".into(), "on".into(), false);
+                    self.shared.read_only.store(true, Ordering::Relaxed);
+                    continue;
+                }
+                TxnMode::Deferrable(_) => "SET TRANSACTION [NOT] DEFERRABLE must be called before any query",
+                _ => continue,
+            };
+            return pg_err!(code::ACTIVE_SQL_TRANSACTION, "{late}");
+        }
+        Ok(())
+    }
+
     fn become_role(&mut self, name: String, value: String, local: bool) {
         if name == "session_authorization" {
             self.set("role".into(), "none".into(), local);
@@ -1241,7 +1516,7 @@ impl<'a> Exec<'a> {
                     return pg_err!(code::FEATURE_NOT_SUPPORTED, "EXECUTE of transaction commands is not implemented");
                 }
                 let info = self.info.clone();
-                out = self.statement(&s, &params, &types, &info)?;
+                out = self.statement(&s, &params, &types, &info, true)?;
                 out.command = crate::engine::command_name(&s);
             }
             Ok(out)
@@ -1402,7 +1677,10 @@ impl<'a> Exec<'a> {
         let generation = self.shared.generation.load(Ordering::Relaxed);
         let settings = (self.info.settings.clone(), lock(&self.info.set_config).len());
         let cursors: Vec<String> = lock(&self.info.cursors).keys().cloned().collect();
-        let e = match self.statements(&b.body) {
+        self.shared.guarded.fetch_add(1, Ordering::Relaxed);
+        let r = self.statements(&b.body);
+        self.shared.guarded.fetch_sub(1, Ordering::Relaxed);
+        let e = match r {
             Ok(rc) => return Ok(rc),
             Err(e) => e,
         };
@@ -1423,7 +1701,7 @@ impl<'a> Exec<'a> {
         // of its own. Here they share the client's statement's: what comes
         // next would not see the row in the way, so all of it runs again
         // with a newer one ("update, else insert" in a loop would not end)
-        if e.sqlstate == code::UNIQUE_VIOLATION && !e.is_raised() && self.txn.read_committed() && self.storage.met_newer(self.txn) {
+        if self.control.is_none() && e.sqlstate == code::UNIQUE_VIOLATION && !e.is_raised() && self.txn.read_committed() && self.storage.met_newer(self.txn) {
             return Err(PgError::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"));
         }
         self.storage.rollback_to(self.txn, mark)?;
@@ -1551,30 +1829,35 @@ impl<'a> Exec<'a> {
             Kind::ForQuery { label, target, query, body } => {
                 // it is a cursor in PostgreSQL
                 self.info.portals.fetch_add(1, Ordering::Relaxed);
-                let out = self.sql(query)?;
+                let mut broken = None;
+                let out = self.sql_rows(query, Some((&mut broken, true)))?;
+                let reads = out.select && !out.changes;
                 let Some(cols) = out.columns else {
                     return pg_err!(code::FEATURE_NOT_SUPPORTED, "cannot open {} query as cursor", command_of(query));
                 };
-                return self.loop_rows(label, *target, out.rows, &row_desc(&cols), body);
+                return self.loop_pinned(reads, broken, label, *target, out.rows, &row_desc(&cols), body);
             }
             Kind::ForDynamic { label, target, query, params, body } => {
                 self.info.portals.fetch_add(1, Ordering::Relaxed);
                 let (out, _) = self.dynamic(query, params, false)?;
+                let reads = out.select && !out.changes;
                 let Some(cols) = out.columns else {
                     return pg_err!("42P11", "cannot open this query as cursor");
                 };
-                return self.loop_rows(label, *target, out.rows, &row_desc(&cols), body);
+                return self.loop_pinned(reads, None, label, *target, out.rows, &row_desc(&cols), body);
             }
             Kind::ForCursor { label, target, cursor, args, body } => {
                 let was = self.fetch(*cursor)?;
-                let name = self.open(*cursor, &OpenQuery::Bound(args.clone()))?;
+                let mut broken = None;
+                let name = self.open(*cursor, &OpenQuery::Bound(args.clone()), Some((&mut broken, false)))?;
                 let (rows, desc) = {
                     let mut c = lock(&self.info.cursors);
                     let c = c.get_mut(&name).expect("just opened");
+                    c.pinned = true;
                     let rows = (0..c.rows.len()).map(|i| c.rows.get(i).cloned()).collect::<PgResult<Vec<Row>>>()?;
                     (rows, row_desc(&c.columns))
                 };
-                let rc = self.loop_rows(label, *target, rows, &desc, body)?;
+                let rc = self.loop_pinned(true, broken, label, *target, rows, &desc, body)?;
                 lock(&self.info.cursors).remove(&name);
                 if was.is_null() {
                     self.vals[*cursor] = Val::Datum(Datum::Null);
@@ -1734,7 +2017,7 @@ impl<'a> Exec<'a> {
             }
             Kind::Call(x, _) => self.call_stmt(x)?,
             Kind::GetDiag { stacked, items } => self.diagnostics(*stacked, items)?,
-            Kind::Open { cursor, query } => drop(self.open(*cursor, query)?),
+            Kind::Open { cursor, query } => drop(self.open(*cursor, query, None)?),
             Kind::Fetch { cursor, dir, count, target, is_move } => self.fetch_stmt(*cursor, dir, count.as_ref(), *target, *is_move)?,
             Kind::Close(c) => {
                 let name = self.cursor_name(*c)?;
@@ -1742,12 +2025,7 @@ impl<'a> Exec<'a> {
                     return pg_err!("34000", "cursor \"{name}\" does not exist");
                 }
             }
-            Kind::Transaction(t) => {
-                if !self.procedure || !self.shared.non_atomic {
-                    return pg_err!("2D000", "invalid transaction termination");
-                }
-                return pg_err!(code::FEATURE_NOT_SUPPORTED, "{t} in a PL/pgSQL procedure is not implemented yet");
-            }
+            Kind::Transaction { commit, chain } => self.end_transaction(*commit, *chain)?,
         }
         Ok(Rc_::Ok)
     }
@@ -1775,7 +2053,24 @@ impl<'a> Exec<'a> {
         (!list.is_empty()).then(|| list.join(", "))
     }
 
-    fn loop_rows(&mut self, label: &Option<String>, target: usize, rows: Vec<Row>, desc: &RowDesc, body: &[Stmt]) -> PgResult<Rc_> {
+    /// `reads`: over the rows of a SELECT, which are kept when the
+    /// transaction ends. `broken`: the error that comes after the rows, or
+    /// when all have to be fetched as the transaction ends
+    fn loop_pinned(&mut self, reads: bool, broken: Option<PgError>, label: &Option<String>, target: usize, rows: Vec<Row>, desc: &RowDesc, body: &[Stmt]) -> PgResult<Rc_> {
+        self.shared.writing_loops.fetch_add(!reads as usize, Ordering::Relaxed);
+        let fails = broken.is_some();
+        lock(&self.shared.broken).extend(broken);
+        let (n, mut done) = (rows.len(), 0);
+        let r = self.loop_rows(label, target, rows, desc, body, &mut done);
+        self.shared.writing_loops.fetch_sub(!reads as usize, Ordering::Relaxed);
+        match fails.then(|| lock(&self.shared.broken).pop()).flatten() {
+            Some(e) if r.is_ok() && done == n => Err(e),
+            _ => r,
+        }
+    }
+
+    /// `done`: how many rows it has got through without leaving the loop
+    fn loop_rows(&mut self, label: &Option<String>, target: usize, rows: Vec<Row>, desc: &RowDesc, body: &[Stmt], done: &mut usize) -> PgResult<Rc_> {
         let found = !rows.is_empty();
         if !found {
             // the variable is a row of NULLs
@@ -1788,6 +2083,7 @@ impl<'a> Exec<'a> {
                 result = rc;
                 break;
             }
+            *done += 1;
         }
         self.found(found);
         Ok(result)
@@ -2056,7 +2352,10 @@ impl<'a> Exec<'a> {
     /// parameters (make_callstmt_target)
     fn call_stmt(&mut self, x: &PExpr) -> PgResult<()> {
         self.rows = 0;
-        let Parsed::Sql(Statement::Call(e)) = &x.parsed else { return Ok(()) };
+        let Parsed::Sql(Statement::Call(e)) = &x.parsed else {
+            // DO
+            return self.sql(x).map(|_| ());
+        };
         let Expr::Func { args, .. } = &**e else { return Ok(()) };
         let f = self.called_procedure(x, e)?;
         let mut targets = vec![];
@@ -2119,7 +2418,7 @@ impl<'a> Exec<'a> {
         }
     }
 
-    fn open(&mut self, no: usize, q: &OpenQuery) -> PgResult<String> {
+    fn open(&mut self, no: usize, q: &OpenQuery, broken: Option<(&mut Option<PgError>, bool)>) -> PgResult<String> {
         let given = self.fetch(no)?.to_text();
         if let Some(n) = &given
             && lock(&self.info.cursors).contains_key(n)
@@ -2143,7 +2442,7 @@ impl<'a> Exec<'a> {
                     _ => {}
                 }
                 text.clone_from(&def.query.text);
-                self.sql(&def.query)?
+                self.sql_rows(&def.query, broken)?
             }
             OpenQuery::Static(x) => {
                 text.clone_from(&x.text);
@@ -2159,7 +2458,7 @@ impl<'a> Exec<'a> {
             return pg_err!("42P11", "cannot open this query as cursor");
         };
         let name = given.clone().unwrap_or_else(|| format!("<unnamed portal {}>", self.info.portals.fetch_add(1, Ordering::Relaxed) + 1));
-        lock(&self.info.cursors).insert(name.clone(), Cursor { columns, rows: crate::spill::Store::of(out.rows), pos: 0, hold: false, in_txn: true, binary: false, scroll: true, forward: false, text: text.trim().into(), created: crate::datetime::ctx().stmt_start });
+        lock(&self.info.cursors).insert(name.clone(), Cursor { columns, rows: crate::spill::Store::of(out.rows), pos: 0, hold: false, in_txn: true, binary: false, scroll: true, forward: false, text: text.trim().into(), created: crate::datetime::ctx().stmt_start, pinned: false });
         if given.is_none() {
             if let Var::Var { name, constant: true, .. } = &c.vars[no] {
                 return pg_err!("22005", "variable \"{name}\" is declared CONSTANT");
@@ -2213,6 +2512,10 @@ fn shown(d: &Datum) -> String {
         None => "NULL".into(),
         Some(s) => format!("'{}'", s.replace('\'', "''")),
     }
+}
+
+fn is_mode(name: &str) -> bool {
+    crate::engine::TXN_SETTINGS.contains(&name.to_lowercase().as_str())
 }
 
 fn command_of(x: &PExpr) -> &'static str {

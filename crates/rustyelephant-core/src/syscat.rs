@@ -3694,9 +3694,9 @@ fn xact(f: XactFunc, args: &[Datum], ty: &DataType, ctx: &ExecCtx) -> PgResult<D
     Ok(match f {
         XactFunc::Current => {
             txn.known.set(true);
-            fxid(txn.oxid)
+            fxid(txn.oxid())
         }
-        XactFunc::IfAssigned => if storage.untouched(txn) { Datum::Null } else { fxid(txn.oxid) },
+        XactFunc::IfAssigned => if storage.untouched(txn) { Datum::Null } else { fxid(txn.oxid()) },
         XactFunc::Snapshot => {
             let (xip, xmax) = storage.running(txn);
             Datum::Basic(Basic::Snapshot(Arc::new(Snapshot { xmin: xip.first().copied().unwrap_or(xmax), xmax, xip, old: *ty == DataType::Basic(BasicType::TxidSnapshot) })))
@@ -3709,7 +3709,7 @@ fn xact(f: XactFunc, args: &[Datum], ty: &DataType, ctx: &ExecCtx) -> PgResult<D
             Err(()) => return pg_err!(code::INVALID_PARAMETER_VALUE, "transaction ID {arg} is in the future"),
         },
         XactFunc::Age if arg < 3 => Datum::Int4(i32::MAX),
-        XactFunc::Age => Datum::Int4((txn.oxid as u32).wrapping_sub(arg as u32) as i32),
+        XactFunc::Age => Datum::Int4((txn.oxid() as u32).wrapping_sub(arg as u32) as i32),
         XactFunc::MultiAge if arg == 0 => Datum::Int4(i32::MAX),
         XactFunc::MultiAge => Datum::Int4(1u32.wrapping_sub(arg as u32) as i32),
     })

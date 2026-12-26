@@ -847,18 +847,18 @@ fn transpose(mut e: PgError, src: &str, start: usize, escaped: bool) -> PgError 
 }
 
 /// ExecuteDoStmt(), called by a function or directly
-pub fn run_do(language: &str, body: &str, ctx: &ExecCtx) -> PgResult<()> {
+pub(crate) fn run_do<'a>(language: &str, body: &str, ctx: &ExecCtx<'a>, control: Option<&'a dyn crate::engine::Transactions>) -> PgResult<()> {
     match language.to_lowercase().as_str() {
-        "plpgsql" => crate::plpgsql::run_inline(body, ctx),
+        "plpgsql" => crate::plpgsql::run_inline(body, ctx, control),
         l @ ("sql" | "c" | "internal") => pg_err!(code::FEATURE_NOT_SUPPORTED, "language \"{l}\" does not support inline code execution"),
         l => pg_err!(code::UNDEFINED_OBJECT, "language \"{l}\" does not exist"),
     }
 }
 
 /// DO, as a statement of the client
-pub fn execute_do(language: &str, body: &str, at: Option<(usize, bool)>, ctx: &ExecCtx) -> PgResult<ExecResult> {
+pub(crate) fn execute_do<'a>(language: &str, body: &str, at: Option<(usize, bool)>, ctx: &ExecCtx<'a>, control: Option<&'a dyn crate::engine::Transactions>) -> PgResult<ExecResult> {
     ctx.rows.enter();
-    run_do(language, body, ctx).map_err(|e| match at {
+    run_do(language, body, ctx, control).map_err(|e| match at {
         Some((start, escaped)) if e.internal_query().is_none() => transpose(e, body, start, escaped),
         _ => e,
     })?;
@@ -1576,7 +1576,7 @@ impl FnArgs {
 /// transaction
 #[derive(Debug, Default)]
 pub struct Calls {
-    pub read_only: bool,
+    pub read_only: std::sync::atomic::AtomicBool,
     pub(crate) bodies: Mutex<Vec<(Call, Arc<Vec<Step>>, crate::acl::Me)>>,
     pub ri: Mutex<crate::ri::RiState>,
     /// PL/pgSQL functions, compiled for their arguments' types
@@ -1586,11 +1586,19 @@ pub struct Calls {
     pub(crate) generation: std::sync::atomic::AtomicU64,
     /// RAISE NOTICE and the like
     pub(crate) notices: Mutex<Vec<(&'static str, String)>>,
-    /// called by CALL or DO outside a transaction block
-    pub(crate) non_atomic: bool,
+    /// blocks with an EXCEPTION clause that are running
+    pub(crate) guarded: std::sync::atomic::AtomicUsize,
+    /// loops over the rows of something else than a SELECT
+    pub(crate) writing_loops: std::sync::atomic::AtomicUsize,
+    /// the errors that loops will meet when they have used up their rows
+    pub(crate) broken: Mutex<Vec<PgError>>,
 }
 
 impl Calls {
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// A function has defined something: the others see it
     pub(crate) fn defined(&self, now: &Arc<Catalog>) {
         self.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1770,7 +1778,7 @@ fn run(call: &Call, args: &[Datum], ctx: &ExecCtx, first_only: bool) -> PgResult
         return Ok(vec![]);
     }
     if f.lang == Lang::PlPgSql {
-        return crate::plpgsql::call(call, args, ctx);
+        return crate::plpgsql::call(call, args, ctx, None);
     }
     crate::stack::check_stack_depth()?;
     let shared = ctx.session.calls.clone();
@@ -1836,7 +1844,7 @@ fn run(call: &Call, args: &[Datum], ctx: &ExecCtx, first_only: bool) -> PgResult
                     if f.volatile != 'v' {
                         return pg_err!(code::FEATURE_NOT_SUPPORTED, "{what} is not allowed in a non-volatile function");
                     }
-                    if shared.read_only {
+                    if shared.is_read_only() {
                         return pg_err!("25006", "cannot execute {what} in a read-only transaction");
                     }
                     let (Some((_, txn)), Some(seq)) = (ctx.rows.transaction(), &info.seq) else {
@@ -1867,7 +1875,7 @@ fn run(call: &Call, args: &[Datum], ctx: &ExecCtx, first_only: bool) -> PgResult
                     if f.volatile != 'v' {
                         return pg_err!(code::FEATURE_NOT_SUPPORTED, "{what} is not allowed in a non-volatile function");
                     }
-                    if shared.read_only && crate::engine::writes(stmt).is_some() {
+                    if shared.is_read_only() && crate::engine::writes(stmt).is_some() {
                         return pg_err!("25006", "cannot execute {what} in a read-only transaction");
                     }
                     (ctx.rows.execute(stmt, args, &types, &info)?.rows, result)
@@ -1970,10 +1978,24 @@ pub fn call_rows(call: &Call, args: &[Datum], ctx: &ExecCtx) -> PgResult<Vec<Row
     Ok(out)
 }
 
+/// callcontext->atomic: a procedure with settings or privileges of its own
+/// cannot end the transaction
+pub(crate) fn may_end_transactions(f: &Function) -> bool {
+    f.lang == Lang::PlPgSql && !f.secdef && f.config.is_empty()
+}
+
 /// ExecuteCallStmt(). The arguments include those for OUT parameters,
-/// which are not looked at
-pub fn call_procedure(call: &Call, args: &[Datum], ctx: &ExecCtx) -> PgResult<ExecResult> {
-    let mut rows = run_visible(call, args, ctx, true)?;
+/// which are not looked at. `control`: it may end the transaction
+pub(crate) fn call_procedure<'a>(call: &Call, args: &[Datum], ctx: &ExecCtx<'a>, control: Option<&'a dyn crate::engine::Transactions>) -> PgResult<ExecResult> {
+    let mut rows = match control.filter(|_| may_end_transactions(&call.func)) {
+        // (no statement goes on after it that must not see its changes)
+        Some(c) => {
+            let _path = names::keep();
+            let _counted = matches!(ctx.session.setting("track_functions").as_deref(), Some("all" | "pl")).then(|| crate::stats::InFunction::new(call.func.oid));
+            crate::plpgsql::call(call, args, ctx, Some(c))?
+        }
+        None => run_visible(call, args, ctx, true)?,
+    };
     let mut r = ExecResult::command("CALL");
     if let Some(cols) = &call.columns {
         r.columns = Some(cols.iter().map(|(n, t)| OutputColumn { name: n.clone(), ty: t.clone(), table_oid: None, attnum: None }).collect());

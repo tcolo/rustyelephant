@@ -217,7 +217,7 @@ pub enum Kind {
     Fetch { cursor: usize, dir: FetchDir, count: Option<PExpr>, target: Option<Target>, is_move: bool },
     Close(usize),
     /// COMMIT or ROLLBACK
-    Transaction(&'static str),
+    Transaction { commit: bool, chain: bool },
 }
 
 impl Stmt {
@@ -253,7 +253,8 @@ impl Stmt {
             Kind::Fetch { is_move: true, .. } => "MOVE",
             Kind::Fetch { .. } => "FETCH",
             Kind::Close(_) => "CLOSE",
-            Kind::Transaction(t) => t,
+            Kind::Transaction { commit: true, .. } => "COMMIT",
+            Kind::Transaction { .. } => "ROLLBACK",
         }
     }
 }
@@ -1485,12 +1486,13 @@ impl<'a> Gram<'a> {
                 Ok(None)
             }
             Tk::Kw(w @ ("commit" | "rollback")) => {
+                let mut chain = false;
                 if self.eat_kw("and") {
-                    self.eat_kw("no");
+                    chain = !self.eat_kw("no");
                     self.expect_kw("chain")?;
                 }
                 self.expect(";")?;
-                some(Kind::Transaction(if w == "commit" { "COMMIT" } else { "ROLLBACK" }))
+                some(Kind::Transaction { commit: w == "commit", chain })
             }
             Tk::Datum(d, ..) => {
                 self.check_assignable(d, start)?;

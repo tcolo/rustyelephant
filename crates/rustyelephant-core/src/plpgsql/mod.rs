@@ -5,4 +5,5 @@ pub mod errcodes;
 pub mod exec;
 pub mod gram;
 
-pub use exec::{call, run_inline, validate};
+pub use exec::validate;
+pub(crate) use exec::{call, run_inline};

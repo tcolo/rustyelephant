@@ -123,7 +123,7 @@
  "partition-key-update-2": {"file": "pass", "pass": 2, "order": 0, "fail": 0, "lost": 0, "total": 2},
  "partition-key-update-3": {"file": "pass", "pass": 8, "order": 0, "fail": 0, "lost": 0, "total": 8},
  "partition-key-update-4": {"file": "pass", "pass": 4, "order": 0, "fail": 0, "lost": 0, "total": 4},
- "plpgsql-toast": {"file": "fail", "pass": 0, "order": 0, "fail": 7, "lost": 0, "total": 7},
+ "plpgsql-toast": {"file": "pass", "pass": 7, "order": 0, "fail": 0, "lost": 0, "total": 7},
  "cluster-conflict": {"file": "fail", "pass": 0, "order": 0, "fail": 2, "lost": 0, "total": 2},
  "cluster-conflict-partition": {"file": "fail", "pass": 0, "order": 0, "fail": 4, "lost": 0, "total": 4},
  "cluster-toast-value-reuse": {"file": "fail", "pass": 0, "order": 0, "fail": 1, "lost": 0, "total": 1},
