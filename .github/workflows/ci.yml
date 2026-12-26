@@ -18,6 +18,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # (without optimization, the planner needs more than the 2 MB of a test's
+  # thread; the server gives its sessions 256 MB)
+  RUST_MIN_STACK: 16777216
 
 defaults:
   run:
@@ -71,9 +74,8 @@ jobs:
           - { name: Linux, os: ubuntu-24.04, what: "races, crashes and limits", checks: alone }
           - { name: Linux, os: ubuntu-24.04, what: PostgreSQL's regression tests, checks: regress }
           - { name: Linux, os: ubuntu-24.04, what: PostgreSQL's isolation tests, checks: isolation }
-          - { name: macOS, os: macos-15, what: psql and pg_dump, checks: compat dump }
-          - { name: macOS, os: macos-15, what: drivers and random statements, checks: driver }
-          - { name: macOS, os: macos-15, what: "races, crashes and limits", checks: alone }
+          # (one job: GitHub has few of these machines)
+          - { name: macOS, os: macos-15, what: all checks, checks: compat dump driver alone }
           - { name: Windows, os: windows-2025, what: psql, checks: compat }
           - { name: Windows, os: windows-2025, what: drivers and random statements, checks: driver }
           - { name: Windows, os: windows-2025, what: "races, crashes and limits", checks: alone }

@@ -28,7 +28,7 @@ DRIVER = {
     "psycopg_check": [R, O], "reflection_check": [R, O], "constraint_check": [R, O], "scan_check": [R, O],
     "views_check": [R, O], "json_check": [R, O], "bytea_check": [R, O], "copy_check": [R, O], "window_check": [R, O],
     "pipeline_check": [R, O], "sequence_check": [R, O], "schema_check": [R, O], "trigger_check": [R, O],
-    "notify_check": [R, O], "function_check": [R, O], "plpgsql_check": [R, O], "merge_check": [R, O], "modifying_with_check": [R, O],
+    "notify_check": [R, O], "function_check": [R, O], "procedure_check": [R, O], "plpgsql_check": [R, O], "merge_check": [R, O], "modifying_with_check": [R, O],
     "matview_check": [R, O, BIN], "temp_check": [R, O, BIN], "types_check": [R, O, BIN],
     # sessions against each other
     "table_lock_check": [R, O], "row_lock_check": [R, O], "partition_check": [R, O], "read_committed_check": [R, O],
@@ -103,7 +103,9 @@ class Runner:
         """PostgreSQL as README.md describes the reference"""
         if not self.template:
             self.template = os.path.join(self.owned("template"), "data")
-            locale = ["--locale-provider=builtin", "--builtin-locale=C.UTF-8", "--locale=C", "--encoding=UTF8"] if WINDOWS or sys.platform == "darwin" else ["--locale=C.UTF-8"]
+            # sorted as in C, which is what rustyelephant says of its database and
+            # what lets LIKE use an index, with the letters of Unicode
+            locale = ["--locale-provider=builtin", "--builtin-locale=C.UTF-8", "--locale=C", "--encoding=UTF8"] if WINDOWS or sys.platform == "darwin" else ["--locale=C.UTF-8", "--lc-collate=C"]
             subprocess.run([*self.user, self.pg("initdb"), "-U", "postgres", "-A", "trust", "--no-sync", *locale, "-D", self.template], check=True, stdout=subprocess.DEVNULL, env=self.env)
             with open(os.path.join(self.template, "postgresql.conf"), "a") as f:
                 f.write(f"\nport = {REF}\nTimeZone = 'Europe/Madrid'\nfsync = off\n")

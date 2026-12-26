@@ -1020,7 +1020,7 @@ column that moves, and ALTER under concurrent inserts.
 `tests/compat` runs each `.sql` file through `psql -a` (the PostgreSQL 19
 client) against a reference PostgreSQL 19.0 (`REF_PORT`, default 5433; the
 `postgresql-19` package from apt.postgresql.org, initialized with
-`--locale=C.UTF-8`, `TimeZone = 'Europe/Madrid'`, trust authentication) and against rustyelephant (`OXIDE_PORT`,
+`--locale=C.UTF-8 --lc-collate=C`, `TimeZone = 'Europe/Madrid'`, trust authentication) and against rustyelephant (`OXIDE_PORT`,
 default 5440), then diffs the output. Every file currently produces output
 identical to PostgreSQL 19.0. `coercion.sql` covers type coercion and common-type resolution
 (the parse_coerce.c port); `resolution.sql` covers operator and function
