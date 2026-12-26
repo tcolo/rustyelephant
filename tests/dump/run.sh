@@ -29,13 +29,23 @@ pg_dump -h 127.0.0.1 -p $REF_PORT -U postgres re_dump_src > "$OUT/ref.sql"
 
 errs() { if [ -s "$2" ]; then echo "$1 printed:"; cat "$2"; fail=1; fi; }
 fail=0
+serve() {
+  (nohup "$BIN" -p $OXIDE_PORT -D "$OUT/$1" > "$OUT/$1.log" 2>&1 &)
+  for _ in $(seq 300); do pg_isready -q $O && return 0; sleep 0.1; done
+  echo "the server does not start:"; cat "$OUT/$1.log"; exit 1
+}
 start() {
-  rm -rf "$OUT/$1"; (nohup "$BIN" -p $OXIDE_PORT -D "$OUT/$1" > "$OUT/$1.log" 2>&1 &); sleep 1
+  rm -rf "$OUT/$1"; serve "$1"
   # (the one error that PostgreSQL gives too)
   psql -X -q $O -d postgres -f "$OUT/roles.sql" 2>&1 >/dev/null | grep -v 'role "postgres" already exists' > "$OUT/$1.roles.err"
   errs "restore of the roles" "$OUT/$1.roles.err"
 }
-stop() { pkill -f "rustyelephant-server -p $OXIDE_PORT"; sleep 0.5; }
+# (until it has written its checkpoint and the port is free)
+stop() {
+  pkill -f "rustyelephant-server -p $OXIDE_PORT"
+  for _ in $(seq 300); do pgrep -f "rustyelephant-server -p $OXIDE_PORT" >/dev/null || return 0; sleep 0.1; done
+  echo "the server does not stop"; exit 1
+}
 
 # PostgreSQL's dump into rustyelephant, and rustyelephant's dumps of it
 stop; start data
@@ -48,7 +58,7 @@ pg_dump --column-inserts --rows-per-insert=2 $O postgres > "$OUT/colinserts.sql"
 pg_dump -s $O postgres > "$OUT/schema-only.sql" 2>> "$OUT/dump.err"
 pg_dump -a --disable-triggers $O postgres > "$OUT/data-only.sql" 2>> "$OUT/dump.err"
 # the same after a restart
-stop; (nohup "$BIN" -p $OXIDE_PORT -D "$OUT/data" > "$OUT/data.log" 2>&1 &); sleep 1
+stop; serve data
 pg_dump $O postgres > "$OUT/restarted.sql" 2>> "$OUT/dump.err"
 pg_dumpall --roles-only $O > "$OUT/our-roles.sql" 2>> "$OUT/dump.err"
 stop

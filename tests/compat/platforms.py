@@ -12,7 +12,7 @@ MAC, WINDOWS = sys.platform == "darwin", platform.system() not in ("Darwin", "Li
 SETTINGS = """bgwriter_flush_after checkpoint_flush_after debug_exec_backend dynamic_shared_memory_type
  file_copy_method file_extend_method io_combine_limit io_max_combine_limit io_method krb_server_keyfile
  recovery_init_sync_method server_version shared_memory_type syslog_facility timing_clock_source
- unix_socket_directories wal_sync_method""".split()
+ unix_socket_directories update_process_title wal_sync_method""".split()
 COST = re.compile(r"\d+\.\d\d(?=\.\.|\s+rows=)")
 
 
