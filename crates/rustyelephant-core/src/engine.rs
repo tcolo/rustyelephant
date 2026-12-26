@@ -827,7 +827,7 @@ pub(crate) trait Transactions {
     fn show(&self, txn: &Txn, info: &mut SessionInfo);
     /// GetTransactionSnapshot(), for a statement (`lasting`), or only to see
     /// what is in the catalog
-    fn take_snapshot(&self, txn: &Txn, lasting: bool);
+    fn take_snapshot(&self, txn: &Txn, lasting: bool) -> PgResult<()>;
     /// SET TRANSACTION
     fn set_modes(&self, txn: &Txn, calls: &crate::functions::Calls, info: &mut SessionInfo, modes: &[TxnMode]) -> PgResult<()>;
 }
@@ -880,13 +880,17 @@ impl Transactions for Procedure<'_> {
         info.txn_snapshot = Some((txn.oxid(), txn.snapshot()));
     }
 
-    fn take_snapshot(&self, txn: &Txn, lasting: bool) {
+    fn take_snapshot(&self, txn: &Txn, lasting: bool) -> PgResult<()> {
         let mut g = self.inner.borrow_mut();
         let (s, state) = &mut *g;
         if !state.snapshot_set || !state.modes.isolation.one_snapshot() {
             s.db.storage.refresh(txn);
         }
         state.snapshot_set |= lasting;
+        if lasting && state.modes.isolation == IsoLevel::Serializable {
+            s.db.storage.begin_serializable(txn, state.modes.read_only, state.modes.deferrable, None)?;
+        }
+        Ok(())
     }
 
     fn set_modes(&self, txn: &Txn, calls: &crate::functions::Calls, info: &mut SessionInfo, modes: &[TxnMode]) -> PgResult<()> {
@@ -1625,6 +1629,7 @@ pub(crate) fn drop_hint(cat: &Catalog, key: &str) -> &'static str {
 /// heap_drop_with_catalog()
 pub(crate) fn remove_table(storage: &Storage, txn: &Txn, cat: &Catalog, t: &Table) -> PgResult<()> {
     if storage.write(txn, CATALOG_TREE, vec![Datum::Text(t.name.clone())], WriteMode::Delete, None)? == Write::Done {
+        std::iter::once(t.oid).chain(t.indexes.iter().map(|i| i.oid)).try_for_each(|o| storage.conflict_with_readers(txn, o))?;
         storage.drop_tree(txn, t.oid);
         crate::trigger::relation_dropped(storage, txn, cat, t.oid)?;
         crate::rules::relation_dropped(storage, txn, cat, t.oid)?;
@@ -1651,11 +1656,14 @@ pub(crate) fn delete_one(storage: &Storage, txn: &Txn, by: By, t: &Table, key: &
 
 /// Every row of a table goes
 pub(crate) fn delete_all(storage: &Storage, txn: &Txn, by: By, t: &Table) -> PgResult<()> {
-    for (key, row) in storage.scan(txn, t.oid)? {
-        storage.write(txn, t.oid, key.clone(), WriteMode::Delete, None)?;
-        remove_index_entries(storage, txn, by, t, &key, &row)?;
-    }
-    Ok(())
+    std::iter::once(t.oid).chain(t.indexes.iter().map(|i| i.oid)).try_for_each(|o| storage.conflict_with_readers(txn, o))?;
+    storage.untracked(txn, || {
+        for (key, row) in storage.scan(txn, t.oid)? {
+            storage.write(txn, t.oid, key.clone(), WriteMode::Delete, None)?;
+            remove_index_entries(storage, txn, by, t, &key, &row)?;
+        }
+        Ok(())
+    })
 }
 
 /// Does the statement change temporary tables of the session only? A
@@ -2342,6 +2350,9 @@ impl TxnRows<'_> {
     fn read_lock(&self, t: &Table) -> PgResult<()> {
         crate::foreign::check_reachable(self.catalog, t)?;
         crate::matview::check_scannable(t)?;
+        if crate::names::in_temp(&t.name) {
+            self.storage.exempt(self.txn, std::iter::once(t.oid).chain(t.indexes.iter().map(|i| i.oid)));
+        }
         self.storage.lock_for_read(self.txn, t.oid)
     }
 }
@@ -2474,6 +2485,10 @@ impl RowSource for TxnRows<'_> {
         let r = Part { storage: self.storage, cat: self.catalog, info, params, param_types: types, ps: &ps, checked: false, client: None, rewritten: false }.run_statement(self.txn, stmt, &mut ri)?;
         shared().deferred.append(&mut ri.deferred);
         Ok(r)
+    }
+
+    fn safe_snapshot_blockers(&self, pid: i32) -> Vec<i32> {
+        self.storage.safe_snapshot_blockers(pid)
     }
 
     fn blocking_pids(&self, pid: i32) -> Vec<i32> {
@@ -3722,6 +3737,9 @@ impl Session {
             let result = loop {
                 let mark = storage.mark(&state.txn);
                 let queued = self.ri.deferred.len();
+                if let Err(e) = self.start_serializable(stmt, &state) {
+                    break Err(e);
+                }
                 self.procedure = non_atomic.then(|| TxnState { txn: Txn::none(self.info.pid), savepoints: vec![], ..state });
                 let mut r = self.execute_inner(stmt, &state.txn, params, param_types);
                 self.procedure = None;
@@ -3769,7 +3787,7 @@ impl Session {
                         storage.undo_session_locks(&state.txn);
                         storage.refresh(&state.txn);
                     }
-                    Err(e) if restartable && e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 1000 => {
+                    Err(e) if restartable && e.sqlstate == code::SERIALIZATION_FAILURE && !crate::storage::predicate::is_failure(&e) && attempts < 1000 => {
                         // single statement: retry with a new snapshot (read committed behavior)
                         attempts += 1;
                         storage.undo_session_locks(&state.txn);
@@ -3813,7 +3831,7 @@ impl Session {
                         return Ok(v);
                     }
                     // commit-time conflict (e.g. a concurrent CREATE INDEX): run it again
-                    Err(e) if e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 1000 && !ended && !self.dest.as_ref().is_some_and(|d| d.borrow().sent()) => {
+                    Err(e) if e.sqlstate == code::SERIALIZATION_FAILURE && !crate::storage::predicate::is_failure(&e) && attempts < 1000 && !ended && !self.dest.as_ref().is_some_and(|d| d.borrow().sent()) => {
                         attempts += 1;
                         if let Some(d) = &self.dest {
                             d.borrow_mut().discard();
@@ -3823,7 +3841,7 @@ impl Session {
                     Err(e) => return Err(e),
                 },
                 // a deferred check met a key changed since the snapshot
-                Err(e) if e.sqlstate == code::SERIALIZATION_FAILURE && attempts < 1000 && !ended && !self.dest.as_ref().is_some_and(|d| d.borrow().sent()) => {
+                Err(e) if e.sqlstate == code::SERIALIZATION_FAILURE && !crate::storage::predicate::is_failure(&e) && attempts < 1000 && !ended && !self.dest.as_ref().is_some_and(|d| d.borrow().sent()) => {
                     attempts += 1;
                     if let Some(d) = &self.dest {
                         d.borrow_mut().discard();
@@ -3996,6 +4014,14 @@ impl Session {
             }
             e
         })
+    }
+
+    /// GetTransactionSnapshot(), for SERIALIZABLE
+    fn start_serializable(&self, stmt: &Statement, t: &TxnState) -> PgResult<()> {
+        if t.modes.isolation != IsoLevel::Serializable || !takes_snapshot(stmt) || matches!(stmt, Statement::SetTransactionSnapshot { .. }) {
+            return Ok(());
+        }
+        self.db.storage.begin_serializable(&t.txn, t.modes.read_only, t.modes.deferrable, None)
     }
 
     /// What a transaction has to know of the settings
@@ -4301,12 +4327,18 @@ impl Session {
                 if self.autocommit_stmt {
                     return pg_err!(code::NO_ACTIVE_SQL_TRANSACTION, "SET TRANSACTION can only be used in transaction blocks");
                 }
-                let bad = || PgError::new(code::INVALID_PARAMETER_VALUE, format!("invalid snapshot identifier: \"{id}\""));
-                let (c, o) = id.split_once('-').ok_or_else(bad)?;
-                let csn = u64::from_str_radix(c, 16).map_err(|_| bad())?;
-                let oxid = u64::from_str_radix(o, 16).map_err(|_| bad())?;
-                if !storage.import_snapshot(txn, oxid, csn) {
-                    return pg_err!(code::INVALID_PARAMETER_VALUE, "could not import the requested snapshot");
+                // ImportSnapshot()
+                if !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F' | b'-')) {
+                    return pg_err!(code::INVALID_PARAMETER_VALUE, "invalid snapshot identifier: \"{id}\"");
+                }
+                let hex = |s: &str| u64::from_str_radix(s, 16).ok();
+                let known = id.split_once('-').and_then(|(c, o)| Some((hex(c)?, hex(o)?)));
+                let Some((_, oxid)) = known.filter(|(csn, oxid)| storage.import_snapshot(txn, *oxid, *csn)) else {
+                    return pg_err!(code::UNDEFINED_OBJECT, "snapshot \"{id}\" does not exist");
+                };
+                let on = |n: &str| info.settings.get(n).is_some_and(|v| v == "on");
+                if info.settings.get("transaction_isolation").is_some_and(|v| v == "serializable") {
+                    storage.begin_serializable(txn, on("transaction_read_only"), on("transaction_deferrable"), Some(oxid))?;
                 }
                 Ok(ExecResult::command("SET"))
             }
@@ -6280,6 +6312,7 @@ pub(crate) fn write_index_def(storage: &Storage, txn: &Txn, t: &Table, i: &Index
 
 pub(crate) fn remove_index(storage: &Storage, txn: &Txn, t: &Table, i: &Index) -> PgResult<()> {
     storage.write(txn, CATALOG_TREE, vec![Datum::Text(names::beside(&t.name, &i.name))], WriteMode::Delete, None)?;
+    storage.transfer_predicate_locks(i.oid, t.oid);
     storage.drop_tree(txn, i.oid);
     storage.mark_ddl(txn, t.oid)
 }
@@ -9075,6 +9108,7 @@ pub(crate) fn alter_table(storage: &Storage, txn: &Txn, cat: &Catalog, info: &Se
     for oi in &old.indexes {
         let kept = t.indexes.iter().zip(&new_indexes).any(|(x, rebuild)| !rebuild && x.oid == oi.oid);
         if !kept {
+            storage.transfer_predicate_locks(oi.oid, old.oid);
             storage.drop_tree(txn, oi.oid);
         }
     }

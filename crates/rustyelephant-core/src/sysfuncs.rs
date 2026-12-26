@@ -321,6 +321,7 @@ fn activity(args: &[Datum], ctx: &ExecCtx, _now: i64) -> Vec<Row> {
             Some(l) => Some(("Lock", if matches!(l.target, LockTarget::Advisory(..)) { "advisory" } else { "relation" })),
             None if a.role != 0 && s.state != "active" => Some(("Client", "ClientRead")),
             None if store.as_ref().is_some_and(|x| !x.blocking_pids(a.pid).is_empty()) => Some(("Lock", "transactionid")),
+            None if store.as_ref().is_some_and(|x| !x.safe_snapshot_blockers(a.pid).is_empty()) => Some(("IPC", "SafeSnapshot")),
             None => s.wait,
         };
         (r[6], r[7]) = (maybe(wait.map(|w| w.0)), maybe(wait.map(|w| w.1)));

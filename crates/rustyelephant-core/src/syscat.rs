@@ -2692,6 +2692,13 @@ pub fn rows(def: &RelDef, cat: &Catalog, sess: &SessionInfo) -> Vec<Row> {
                 }
                 push(r);
             }
+            // SIREAD locks
+            for l in sess.seq.as_ref().map(|s| s.db.storage.list_predicate_locks()).unwrap_or_default() {
+                let mut r = vec![("locktype", t(l.kind)), ("database", o(DATABASE_OID)), ("relation", o(l.tree)), ("page", l.page.map_or(Datum::Null, |p| i4(p as i64))), ("tuple", l.tuple.map_or(Datum::Null, |x| i2(x as i64)))];
+                r.extend(["virtualxid", "transactionid", "classid", "objid", "objsubid", "virtualtransaction", "waitstart"].map(|c| (c, Datum::Null)));
+                r.extend([("pid", if l.pid == 0 { Datum::Null } else { i4(l.pid as i64) }), ("mode", t("SIReadLock")), ("granted", b(true)), ("fastpath", b(false))]);
+                push(r);
+            }
         }
         (PC, "pg_views") => {
             for d in rels().iter().filter(|d| d.kind == 'v') {
@@ -3826,6 +3833,7 @@ pub enum CatFunc {
     SetConfig,
     IsolationTestSessionIsBlocked,
     BlockingPids,
+    SafeSnapshotBlockingPids,
     /// pg_advisory_lock() and its relatives
     AdvisoryLock { shared: bool, session: bool, wait: bool },
     AdvisoryUnlock { shared: bool },
@@ -4242,9 +4250,11 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
         }
         // waitfuncs.c: is the first session waiting for one of the others?
         F::IsolationTestSessionIsBlocked => {
-            let blockers = ctx.rows.blocking_pids(args[0].as_i64().unwrap_or(0) as i32);
-            b(arr(&args[1]).is_some_and(|a| a.items.iter().any(|d| blockers.iter().any(|p| d.as_i64() == Some(*p as i64)))))
+            let pid = args[0].as_i64().unwrap_or(0) as i32;
+            let blockers = ctx.rows.blocking_pids(pid);
+            b(!ctx.rows.safe_snapshot_blockers(pid).is_empty() || arr(&args[1]).is_some_and(|a| a.items.iter().any(|d| blockers.iter().any(|p| d.as_i64() == Some(*p as i64)))))
         }
+        F::SafeSnapshotBlockingPids => ArrayVal::new(ctx.rows.safe_snapshot_blockers(args[0].as_i64().unwrap_or(0) as i32).into_iter().map(|p| i4(p as i64)).collect(), &DataType::Int4),
         F::BlockingPids => ArrayVal::new(ctx.rows.blocking_pids(args[0].as_i64().unwrap_or(0) as i32).into_iter().map(|p| i4(p as i64)).collect(), &DataType::Int4),
         // lockfuncs.c
         F::AdvisoryLock { .. } | F::AdvisoryUnlock { .. } | F::AdvisoryUnlockAll => {

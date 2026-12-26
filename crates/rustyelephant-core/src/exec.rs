@@ -82,6 +82,10 @@ pub trait RowSource {
         pg_err!(code::FEATURE_NOT_SUPPORTED, "a function that changes data cannot be called here")
     }
     /// the sessions that the given session waits for
+    fn safe_snapshot_blockers(&self, _pid: i32) -> Vec<i32> {
+        vec![]
+    }
+
     fn blocking_pids(&self, _pid: i32) -> Vec<i32> {
         vec![]
     }
