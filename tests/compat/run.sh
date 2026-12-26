@@ -12,7 +12,10 @@ DIR=$(cd "$(dirname "$0")" && pwd)
 OUT=${OUT:-/tmp/rustyelephant-compat}
 mkdir -p "$OUT"
 fail=0
-for f in "$DIR"/*.sql; do
+# (subscriptions.sql is the last one: PostgreSQL keeps the replication slot
+# pg_conflict_detection for minutes, which holds dead rows and is counted)
+for f in $(ls "$DIR"/*.sql | grep -v /subscriptions.sql) "$DIR"/subscriptions.sql; do
+  [ -f "$f" ] || continue
   name=$(basename "$f" .sql)
   for side in ref oxide; do
     port=$REF_PORT; [ $side = oxide ] && port=$OXIDE_PORT

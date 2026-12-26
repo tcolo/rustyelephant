@@ -907,6 +907,17 @@ pub fn rewrite(cat: &Catalog, info: &SessionInfo, s: &Statement, param_types: &[
     let mut stack = Vec::new();
     let v = products(cat, info, s, param_types, &mut stack)?;
     if s.with().is_some() && v.len() > 1 {
+        // (rewriteTargetView() has looked at the views by then)
+        for (event, table) in v.iter().filter_map(|p| event_of(&p.stmt)) {
+            let cmd = match event {
+                RuleEvent::Insert => crate::rewrite::Command::Insert,
+                RuleEvent::Update => crate::rewrite::Command::Update,
+                _ => crate::rewrite::Command::Delete,
+            };
+            if let Some(view) = cat.views.get(table) {
+                crate::rewrite::level(cat, info, view, cmd)?;
+            }
+        }
         return pg_err!(code::FEATURE_NOT_SUPPORTED, "WITH cannot be used in a query that is rewritten by rules into multiple queries");
     }
     Ok(Some(v))
