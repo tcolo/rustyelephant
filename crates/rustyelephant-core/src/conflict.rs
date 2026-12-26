@@ -644,7 +644,10 @@ impl Conflict<'_> {
 
     /// The arbiters as EXPLAIN shows them: none if any index will do
     pub(crate) fn names(&self) -> Vec<String> {
-        if self.named { self.arbiters.iter().map(|a| a.name().to_string()).collect() } else { vec![] }
+        // (in the order in which they were made)
+        let mut all: Vec<&Arbiter> = self.arbiters.iter().filter(|_| self.named).collect();
+        all.sort_by_key(|a| if let Arbiter::Index(i, _) = a { i.oid } else { 0 });
+        all.into_iter().map(|a| a.name().to_string()).collect()
     }
 
     pub(crate) fn resolution(&self) -> &'static str {

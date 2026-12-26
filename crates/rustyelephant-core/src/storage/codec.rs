@@ -457,11 +457,80 @@ pub fn cmp_prefix(key: &[Datum], bound: &[Datum]) -> Ordering {
     Ordering::Equal
 }
 
+/// What a column of an index entry is compared for
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Test {
+    Cmp(crate::plan::CmpOp),
+    Null,
+    NotNull,
+}
+
+/// A condition on one column of the entries: that it is so compared with
+/// one of these values
+#[derive(Debug, Clone, PartialEq)]
+pub struct Check {
+    pub column: usize,
+    pub test: Test,
+    pub values: Vec<Datum>,
+}
+
+impl Check {
+    fn holds(&self, key: &[Datum]) -> bool {
+        use crate::plan::CmpOp as C;
+        let Some(d) = key.get(self.column) else { return true };
+        match self.test {
+            Test::Null => d.is_null(),
+            Test::NotNull => !d.is_null(),
+            Test::Cmp(_) if d.is_null() => false,
+            Test::Cmp(op) => self.values.iter().any(|v| {
+                let c = cmp_prefix(std::slice::from_ref(d), std::slice::from_ref(v));
+                match op {
+                    C::Eq => c.is_eq(),
+                    C::Ne => c.is_ne(),
+                    C::Lt => c.is_lt(),
+                    C::Le => c.is_le(),
+                    C::Gt => c.is_gt(),
+                    C::Ge => c.is_ge(),
+                }
+            }),
+        }
+    }
+
+    /// Can it hold for a key between these two? With the same values before
+    /// this column its own is between theirs: other pages are skipped
+    fn may_hold(&self, low: &[Datum], high: &[Datum]) -> bool {
+        use crate::plan::CmpOp as C;
+        let c = self.column;
+        if low.len() <= c || high.len() <= c || cmp_prefix(&low[..c], &high[..c]).is_ne() {
+            return true;
+        }
+        let (l, h) = (&low[c..=c], &high[c..=c]);
+        match self.test {
+            // (NULLs come last)
+            Test::Null => h[0].is_null(),
+            Test::NotNull => !l[0].is_null(),
+            Test::Cmp(op) => self.values.iter().any(|v| {
+                let v = std::slice::from_ref(v);
+                match op {
+                    C::Eq => cmp_prefix(l, v).is_le() && cmp_prefix(h, v).is_ge(),
+                    C::Ne => true,
+                    C::Lt => cmp_prefix(l, v).is_lt(),
+                    C::Le => cmp_prefix(l, v).is_le(),
+                    C::Gt => cmp_prefix(h, v).is_gt(),
+                    C::Ge => cmp_prefix(h, v).is_ge(),
+                }
+            }),
+        }
+    }
+}
+
 /// A key range with prefix semantics: (bound, inclusive).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct KeyRange {
     pub lo: Option<(Key, bool)>,
     pub hi: Option<(Key, bool)>,
+    /// conditions on other columns
+    pub checks: Vec<Check>,
     /// of a GiST index: what the entries match
     pub search: Vec<crate::gist::Search>,
     /// in the order of distances: what to go on after
@@ -470,6 +539,9 @@ pub struct KeyRange {
 
 impl KeyRange {
     pub fn contains(&self, key: &[Datum]) -> bool {
+        if !self.checks.iter().all(|c| c.holds(key)) {
+            return false;
+        }
         if let Some((b, incl)) = &self.lo {
             let c = cmp_prefix(key, b);
             if c == Ordering::Less || (!incl && c == Ordering::Equal) {
@@ -496,6 +568,9 @@ impl KeyRange {
             if cmp_prefix(l, b) == Ordering::Greater {
                 return false;
             }
+        }
+        if let (Some(l), Some(h)) = (low_sep, high_sep) {
+            return self.checks.iter().all(|c| c.may_hold(l, h));
         }
         true
     }

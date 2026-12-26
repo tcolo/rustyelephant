@@ -103,7 +103,11 @@ impl RowSource for NoRows {
 pub fn eval_range(r: &KeyRangeExpr, ctx: &ExecCtx, outer: Option<&Outer>) -> PgResult<Option<KeyRange>> {
     let empty = vec![];
     let mut prefix = Vec::with_capacity(r.prefix.len());
-    for e in &r.prefix {
+    for (i, e) in r.prefix.iter().enumerate() {
+        if r.nulls >> i & 1 == 1 {
+            prefix.push(Datum::Null);
+            continue;
+        }
         let d = eval(e, &empty, ctx, outer)?;
         if d.is_null() {
             return Ok(None);
@@ -132,7 +136,22 @@ pub fn eval_range(r: &KeyRangeExpr, ctx: &ExecCtx, outer: Option<&Outer>) -> PgR
         hi = Some((k, false));
     }
     let Some(search) = searches(&r.search, &empty, ctx, outer)? else { return Ok(None) };
-    Ok(Some(KeyRange { lo, hi, search, after: None }))
+    let mut checks = Vec::with_capacity(r.checks.len());
+    for c in &r.checks {
+        let mut values = Vec::with_capacity(c.values.len());
+        for v in &c.values {
+            let d = eval(v, &empty, ctx, outer)?;
+            // (the operators are strict)
+            if !d.is_null() {
+                values.push(d);
+            }
+        }
+        if values.is_empty() && matches!(c.test, crate::storage::codec::Test::Cmp(_)) {
+            return Ok(None);
+        }
+        checks.push(crate::storage::codec::Check { column: c.column, test: c.test, values });
+    }
+    Ok(Some(KeyRange { lo, hi, checks, search, after: None }))
 }
 
 /// What to look for in an index that is no btree (None: nothing matches)
@@ -1214,6 +1233,17 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
         Plan::Agg { input, group_keys, sets, aggs, how } => exec_agg(p, input, group_keys, sets, aggs, how.sorted, ctx, outer, sink),
         Plan::WindowAgg { input, windows, funcs, sorted } => {
             let mut w = crate::node_window::Windows::new(windows, funcs, *sorted, ctx, outer);
+            // the run conditions
+            let quals: Vec<&BExpr> = windows.iter().flat_map(|w| &w.run).collect();
+            let mut wanted = |r: Row| {
+                for q in &quals {
+                    if !holds(q, &r, ctx, outer)? {
+                        return Ok(true);
+                    }
+                }
+                sink(r)
+            };
+            let sink: &mut Sink = &mut wanted;
             // one partition after the other, if all windows have the same
             let parts = *sorted && windows.len() > 1 && !windows[0].partition.is_empty() && windows.iter().all(|w| w.partition == windows[0].partition);
             let mut key: Vec<Datum> = Vec::new();

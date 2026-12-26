@@ -175,7 +175,12 @@ fn min_max(input: &Plan, aggs: &[AggSpec], cat: &Catalog, s: &Settings) -> Optio
                 p => p.clone(),
             }
         }
-        let rows = Plan::Project { input: Box::new(filter(own(input), vec![there])), exprs: vec![arg.clone()] };
+        // (build_minmax_path(): the new condition comes first)
+        let from = match own(input) {
+            Plan::Filter { input, qual } => Plan::Filter { input, qual: BExpr::And(Box::new(there), Box::new(qual)) },
+            p => filter(p, vec![there]),
+        };
+        let rows = Plan::Project { input: Box::new(from), exprs: vec![arg.clone()] };
         let sorted = Plan::Sort { input: Box::new(rows), keys: vec![SortKey { expr: BExpr::Column(0), desc: max, nulls_first: max }], presorted: 0, keep: None };
         let p = Plan::Limit { input: Box::new(sorted), limit: Some(BExpr::Const(Datum::Int8(1))), offset: None };
         let columns = vec![OutputColumn { name: "agg_target".into(), ty: a.result_type.clone(), table_oid: None, attnum: None }];
@@ -277,7 +282,13 @@ pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, S
             let known = !order.is_empty();
             let below = Want { order, any: w.any, whole: w.whole, limit: if sets && w.limit >= 1.0 { 0.0 } else { w.limit }, columns: read(&exprs) };
             let (input, sorted) = optimize_with(*input, cat, s, &below);
-            let (input, exprs) = over(input, exprs);
+            // eval_const_expressions() of the select list
+            let columns = match &input {
+                Plan::Filter { input, .. } => crate::simplify::not_null_columns(input, cat),
+                p => crate::simplify::not_null_columns(p, cat),
+            };
+            let not_null = |c: usize| columns.get(c).copied().unwrap_or(false);
+            let (input, exprs) = over(input, exprs.iter().map(|e| crate::simplify::fold(e, &not_null)).collect());
             return (Plan::Project { input: Box::new(input), exprs: exprs.into_iter().map(|e| expr(e, cat, s)).collect() }, if known { sorted } else { Sorted::default() });
         }
         Plan::WindowAgg { input, mut windows, funcs, .. } => {
@@ -500,6 +511,20 @@ fn column(k: &SortKey) -> usize {
 /// create_grouping_paths()
 fn aggregate(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, aggs: Vec<AggSpec>, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, Sorted) {
     let n = group_keys.len();
+    // int8inc_support(): count(x) of what is never NULL counts the rows
+    let mut aggs = aggs;
+    if aggs.iter().any(|a| a.def.aggfnoid == 2147 && !a.distinct && a.order.is_empty()) {
+        let columns = crate::simplify::not_null_columns(&input, cat);
+        let known = |c: usize| columns.get(c).copied().unwrap_or(false);
+        for a in aggs.iter_mut().filter(|a| a.def.aggfnoid == 2147 && !a.distinct && a.order.is_empty()) {
+            if a.args.iter().all(|x| crate::simplify::nonnull(x, &known))
+                && let Ok(Some(def)) = crate::node_agg::agg_def(2803, &[])
+            {
+                (a.def, a.args) = (def, vec![]);
+            }
+        }
+    }
+    let surplus = if sets.is_empty() { useless_keys(&input, &group_keys, cat) } else { vec![] };
     let first = if n == 0 && sets.is_empty() { min_max(&input, &aggs, cat, s) } else { None };
     let mut all: Vec<BExpr> = group_keys.clone();
     for a in &aggs {
@@ -539,7 +564,8 @@ fn aggregate(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, aggs: V
             _ => (plan, Sorted::default()),
         };
     }
-    let by = columns_in_order(n, w);
+    let mut by = columns_in_order(n, w);
+    by.retain(|k| !surplus.contains(&column(k)));
     let order: Vec<SortKey> = by.iter().map(|k| SortKey { expr: group_keys[column(k)].clone(), ..k.clone() }).chain(more).collect();
     let hashed = if ordered { None } else { Some(cheapest(input.clone())) };
     // (the groups come one after the other: LIMIT can stop early)
@@ -556,13 +582,13 @@ fn aggregate(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, aggs: V
             };
         }
     }
-    let any = if s.enable.groupkeys { n } else { 0 };
+    let any = if s.enable.groupkeys { by.len() } else { 0 };
     let sort = |any: usize| {
         let o = in_order(input.clone(), all.clone(), &order, Want { any, limit, columns: columns.clone(), ..Want::default() }, cat, s);
-        let keys = |list: &[usize]| list.iter().filter(|k| **k < n).map(|k| column(&by[*k])).collect::<Vec<usize>>();
+        let keys = |list: &[usize]| list.iter().filter(|k| **k < by.len()).map(|k| column(&by[*k])).collect::<Vec<usize>>();
     let own = keys(&o.keys);
-    let there: Vec<SortKey> = o.keys.iter().filter(|k| **k < n).map(|k| by[*k].clone()).collect();
-    let sorted = Sorted { disabled: o.disabled, ..order_there(&there, &|c| c < n && !own.contains(&c), w) };
+    let there: Vec<SortKey> = o.keys.iter().filter(|k| **k < by.len()).map(|k| by[*k].clone()).collect();
+    let sorted = Sorted { disabled: o.disabled, ..order_there(&there, &|c| c < n && !own.contains(&c) && !surplus.contains(&c), w) };
         let plan = make(o.plan, o.exprs, vec![], Grouping { sorted: true, by: Some(own.clone()) });
         ((plan, sorted), own, o.keys.is_sorted())
     };
@@ -575,6 +601,79 @@ fn aggregate(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, aggs: V
     let plain: Vec<usize> = by.iter().map(column).filter(|c| own.contains(c)).collect();
     let b = make(input, all, vec![], Grouping { sorted: false, by: Some(plain) });
     better(a, (b, Sorted { disabled: disabled + u32::from(!s.enable.hashagg), ..Default::default() }), w, cat, s)
+}
+
+/// remove_useless_groupby_columns(): the keys that depend on others, which
+/// are the columns of a unique index
+fn useless_keys(input: &Plan, keys: &[BExpr], cat: &Catalog) -> Vec<usize> {
+    // the relation that a column is of, its place there, and can an outer
+    // join make it NULL?
+    fn origin(p: &Plan, c: usize) -> Option<(*const Plan, &str, usize, bool)> {
+        match p {
+            Plan::SeqScan { table, .. } => Some((p, table, c, false)),
+            Plan::Append(a) => Some((p, &a.rel.name, c, false)),
+            Plan::Filter { input, .. } | Plan::OneTimeFilter { input, .. } => origin(input, c),
+            Plan::Project { input, exprs } => match exprs.get(c)? {
+                BExpr::Column(c) => origin(input, *c),
+                _ => None,
+            },
+            Plan::NestLoop { join, left, right, left_width, .. } => {
+                let (o, nulled) = if c < *left_width { (origin(left, c)?, matches!(join, JoinType::Right | JoinType::Full)) } else { (origin(right, c - left_width)?, matches!(join, JoinType::Left | JoinType::Full)) };
+                Some((o.0, o.1, o.2, o.3 || nulled))
+            }
+            Plan::SubqueryScan { query, .. } if crate::explain::is_simple(&query.plan) => origin(&query.plan, c),
+            _ => None,
+        }
+    }
+    let mut out = Vec::new();
+    if keys.len() < 2 {
+        return out;
+    }
+    let found: Vec<_> = keys.iter().map(|k| if let BExpr::Column(c) = k { origin(input, *c) } else { None }).collect();
+    for (i, f) in found.iter().enumerate() {
+        let Some((rel, table, ..)) = f else { continue };
+        if found[..i].iter().flatten().any(|o| o.0 == *rel) {
+            continue;
+        }
+        let Some(t) = cat.tables.get(*table) else { continue };
+        // (a table that others inherit from has their rows, too)
+        if t.partition_by.is_none() && is_append(input, *rel) {
+            continue;
+        }
+        let own: Vec<(usize, usize, bool)> = found.iter().enumerate().filter_map(|(k, o)| o.filter(|o| o.0 == *rel).map(|o| (k, o.2, o.3))).collect();
+        let nulled = own.iter().any(|o| o.2);
+        let columns: std::collections::BTreeSet<usize> = own.iter().map(|o| o.1).collect();
+        if columns.len() < 2 {
+            continue;
+        }
+        let pk = t.unique.iter().find(|u| u.primary && !u.deferrable).and(t.pk_columns()).map(|c| (c.to_vec(), false));
+        let deferred = |i: &crate::catalog::Index| t.unique.iter().any(|u| u.name == i.name && u.deferrable);
+        let others = t.indexes.iter().filter(|i| i.unique && i.plain() && !deferred(i)).map(|i| (i.columns.clone(), i.more.as_ref().is_some_and(|m| m.nulls_not_distinct)));
+        let mut best: Option<Vec<usize>> = None;
+        for (c, same) in pk.into_iter().chain(others) {
+            let sure = |c: &usize| (same && !nulled) || t.columns[*c].never_null();
+            if !c.is_empty() && c.len() < columns.len() && c.iter().all(|c| columns.contains(c) && sure(c)) && best.as_ref().is_none_or(|b| c.len() < b.len()) {
+                best = Some(c);
+            }
+        }
+        if let Some(b) = best {
+            out.extend(own.iter().filter(|o| !b.contains(&o.1)).map(|o| o.0));
+        }
+    }
+    out
+}
+
+/// Is this node of the plan an Append?
+fn is_append(p: &Plan, node: *const Plan) -> bool {
+    if std::ptr::eq(p, node) {
+        return matches!(p, Plan::Append(_));
+    }
+    match p {
+        Plan::Filter { input, .. } | Plan::OneTimeFilter { input, .. } | Plan::Project { input, .. } => is_append(input, node),
+        Plan::NestLoop { left, right, .. } => is_append(left, node) || is_append(right, node),
+        Plan::SubqueryScan { query, .. } => is_append(&query.plan, node),
+        _ => false,
+    }
 }
 
 /// create_distinct_paths()
@@ -658,6 +757,18 @@ fn distinct_on(input: Plan, keys: Vec<usize>, cat: &Catalog, s: &Settings, w: &W
 
 /// create_window_paths()
 fn window_agg(input: Plan, windows: Vec<WindowClause>, funcs: Vec<WinFunc>, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, Sorted) {
+    // make_pathkeys_for_window(): a column of which there is one value says
+    // nothing
+    let mut windows = windows;
+    if let Plan::Filter { qual, .. } = &input {
+        let one = |e: &BExpr| {
+            conjuncts(qual).into_iter().any(|c| match c {
+                BExpr::Cmp { op: CmpOp::Eq, left, right } => (key_core(left) == key_core(e) && is_const(right)) || (key_core(right) == key_core(e) && is_const(left)),
+                _ => false,
+            })
+        };
+        windows.iter_mut().for_each(|w| w.partition.retain(|e| !one(e)));
+    }
     // make_pathkeys_for_window()
     let keys = |c: &WindowClause| {
         let part = c.partition.iter().map(|e| SortKey { expr: e.clone(), desc: false, nulls_first: false });
@@ -1293,8 +1404,76 @@ fn push_into(p: Plan, quals: Vec<BExpr>) -> (Plan, Vec<BExpr>) {
             let input = push_rows(*input, down);
             (Plan::Project { input: Box::new(input), exprs }, left)
         }
+        Plan::Project { input, exprs } => {
+            let Plan::WindowAgg { input, mut windows, funcs, sorted } = *input else { unreachable!("tested") };
+            let (mut down, mut left) = (vec![], vec![]);
+            for c in quals {
+                // what all windows are partitioned by chooses partitions
+                let parts = |i: &usize| exprs.get(*i).is_some_and(|e| !has_volatile(e) && windows.iter().all(|w| w.partition.contains(e)));
+                if !has_volatile(&c) && c.columns_used().is_some_and(|v| !v.is_empty() && v.iter().all(parts)) {
+                    down.push(crate::rewrite::substitute(&c, &exprs));
+                } else if !run_condition(&c, &exprs, &mut windows, &funcs) {
+                    left.push(c);
+                }
+            }
+            let input = Box::new(filter(*input, down));
+            (Plan::Project { input: Box::new(Plan::WindowAgg { input, windows, funcs, sorted }), exprs }, left)
+        }
         p => (p, quals),
     }
+}
+
+/// check_and_push_window_quals(): can a window stop when this condition is
+/// not true any more? False: the condition itself has to stay, too
+fn run_condition(c: &BExpr, exprs: &[BExpr], windows: &mut [WindowClause], funcs: &[WinFunc]) -> bool {
+    use crate::ast::{FrameExclude, FrameMode};
+    let BExpr::Cmp { op, left, right } = c else { return false };
+    let func = |e: &BExpr| match key_core(e) {
+        BExpr::Column(i) => match exprs.get(*i).map(key_core) {
+            Some(BExpr::WindowRef(k)) => Some(*k),
+            _ => None,
+        },
+        _ => None,
+    };
+    let (k, on_left) = match (func(left), func(right)) {
+        (Some(k), _) if is_const(right) => (k, true),
+        (_, Some(k)) if is_const(left) => (k, false),
+        _ => return false,
+    };
+    let f = &funcs[k];
+    if f.args.iter().chain(&f.filter).any(|e| has_sublink(e) || has_volatile(e)) {
+        return false;
+    }
+    let w = &mut windows[f.winref];
+    // the support functions: do the values only rise, or only fall?
+    let (up, down) = match &f.kind {
+        WinKind::RowNumber | WinKind::Rank | WinKind::DenseRank | WinKind::PercentRank | WinKind::CumeDist | WinKind::Ntile => (true, false),
+        WinKind::Agg(a) if a.def.transfn.starts_with("int8inc") && a.def.transfn != "int8inc_float8_float8" || matches!(&f.kind, WinKind::Agg(a) if counts(a.def.aggfnoid)) => {
+            let star = matches!(&f.kind, WinKind::Agg(a) if a.def.transfn == "int8inc" || (a.args.is_empty() && f.args.is_empty()));
+            match w.frame.exclude {
+                FrameExclude::NoOthers => {}
+                FrameExclude::CurrentRow if star && f.filter.is_none() => {}
+                _ => return false,
+            }
+            if w.order.is_empty() && w.frame.mode == FrameMode::Range { (true, true) } else { (w.frame.start == FrameBoundSpec::UnboundedPreceding, w.frame.end == FrameBoundSpec::UnboundedFollowing) }
+        }
+        _ => return false,
+    };
+    let (new, all) = match op {
+        CmpOp::Lt | CmpOp::Le if (on_left && up) || (!on_left && down) => (*op, true),
+        CmpOp::Gt | CmpOp::Ge if (on_left && down) || (!on_left && up) => (*op, true),
+        CmpOp::Eq if up && down => (CmpOp::Eq, true),
+        CmpOp::Eq if up => (if on_left { CmpOp::Le } else { CmpOp::Ge }, false),
+        CmpOp::Eq if down => (if on_left { CmpOp::Ge } else { CmpOp::Le }, false),
+        _ => return false,
+    };
+    w.run.push(BExpr::Cmp { op: new, left: Box::new(crate::rewrite::substitute(left, exprs)), right: Box::new(crate::rewrite::substitute(right, exprs)) });
+    all
+}
+
+/// Is it a user's aggregate that counts with int8inc()?
+fn counts(aggfnoid: u32) -> bool {
+    crate::pgcat::user_aggregate(aggfnoid).is_some_and(|(_, a)| crate::pgcat::proc_row(a.transfn).is_some_and(|p| matches!(&*p.src, "int8inc" | "int8inc_any")))
 }
 
 /// Conditions on the rows a select list is computed from. Those on the
@@ -1397,33 +1576,15 @@ pub(crate) fn promotable<'a>(conds: Vec<&'a BExpr>) -> Vec<&'a BExpr> {
     conds.into_iter().filter(|c| level(c) == least || !leaks(c)).map(BExpr::bare).collect()
 }
 
-/// restriction_is_always_true() and ..._false(): IS NULL and IS NOT NULL of
-/// a NOT NULL column of the table that is scanned
+/// restriction_is_always_true() and ..._false(), and what else depends on
+/// the NOT NULL columns of the table that is scanned
 pub(crate) fn null_tests(q: BExpr, input: &Plan, cat: &Catalog) -> BExpr {
-    let rel = match input {
-        Plan::SeqScan { rel, .. } | Plan::IndexScan { rel, .. } => rel,
-        Plan::Append(a) => &a.rel,
-        _ => return q,
-    };
-    let Some(t) = (if rel.system || rel.cte { None } else { cat.tables.get(&rel.name) }) else { return q };
-    // (the tables below have it only if they inherit it)
-    let below = matches!(input, Plan::Append(_));
-    let known = |c: usize| t.columns.get(c).is_some_and(|c| c.never_null() && !(below && c.inh.no_inherit));
-    fn walk(q: BExpr, known: &dyn Fn(usize) -> bool) -> BExpr {
-        let is = |x: &BExpr, v: bool| *x == BExpr::Const(Datum::Bool(v));
-        match q {
-            BExpr::Secure { level, expr } => secured(level, walk(*expr, known)),
-            BExpr::IsNull { expr, negated } if matches!(*expr, BExpr::Column(c) if known(c)) => BExpr::Const(Datum::Bool(negated)),
-            BExpr::And(a, b) => BExpr::And(Box::new(walk(*a, known)), Box::new(walk(*b, known))),
-            BExpr::Or(a, b) => match (walk(*a, known), walk(*b, known)) {
-                (a, b) if is(&a, true) || is(&b, true) => BExpr::Const(Datum::Bool(true)),
-                (a, b) if is(&a, false) && is(&b, false) => BExpr::Const(Datum::Bool(false)),
-                (a, b) => BExpr::Or(Box::new(a), Box::new(b)),
-            },
-            q => q,
-        }
-    }
-    walk(q, &known)
+    let columns = crate::simplify::not_null_columns(input, cat);
+    let known = |c: usize| columns.get(c).copied().unwrap_or(false);
+    and_all(conjuncts(&q).into_iter().map(|c| match c {
+        BExpr::Secure { level, expr } => secured(*level, crate::simplify::qual(expr, &known)),
+        c => crate::simplify::qual(c, &known),
+    }).collect()).expect("a condition")
 }
 
 /// negate_clause()
@@ -1451,6 +1612,21 @@ fn negate(e: BExpr) -> BExpr {
     }
 }
 
+/// Is it a comparison with a constant, which an equivalence class gives?
+fn from_class(c: &BExpr) -> bool {
+    match c.bare() {
+        BExpr::Cmp { op: CmpOp::Eq, left, right } if !has_volatile(c) => (is_const(left) || is_const(right)) && !(is_const(left) && is_const(right)),
+        _ => false,
+    }
+}
+
+/// The conditions of a scan as they are known before order_qual_clauses():
+/// what equivalence classes give comes last
+pub(crate) fn as_given(quals: Vec<BExpr>) -> Vec<BExpr> {
+    let (last, first): (Vec<BExpr>, Vec<BExpr>) = quals.into_iter().partition(from_class);
+    first.into_iter().chain(last).collect()
+}
+
 /// order_qual_clauses(): the cheap conditions first, otherwise as written.
 /// `equal_last`: comparisons of a column with a constant come after the
 /// others of the same cost, as those made from equivalence classes do
@@ -1459,11 +1635,7 @@ pub fn order_quals(qual: BExpr, equal_last: bool, secured: bool) -> BExpr {
     if quals.len() < 2 {
         return qual;
     }
-    let late = |c: &BExpr| match c.bare() {
-        BExpr::Cmp { op: CmpOp::Eq, left, right } if equal_last && !has_volatile(c) => (is_const(left) || is_const(right)) && !(is_const(left) && is_const(right)),
-        _ => false,
-    };
-    let (last, first): (Vec<&BExpr>, Vec<&BExpr>) = quals.into_iter().partition(|c| late(c));
+    let (last, first): (Vec<&BExpr>, Vec<&BExpr>) = quals.into_iter().partition(|c| equal_last && from_class(c));
     // (those that cannot tell anything about hidden rows come first if they
     // are cheap)
     let any = secured || first.iter().chain(&last).any(|c| matches!(c, BExpr::Secure { .. }));
@@ -1807,6 +1979,77 @@ pub fn key_condition_with<'a>(c: &'a BExpr, key: &BExpr, value: &dyn Fn(&BExpr) 
     }
 }
 
+/// What a condition that a btree index can check says of its column
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Found {
+    Equal,
+    Bound,
+    /// one of so many values, if that is known; `equal`: with =
+    Array { len: Option<usize>, equal: bool },
+    Null,
+    NotNull,
+    /// a row comparison, whose first column it is
+    Row,
+}
+
+/// The array of a condition key op ANY (array), if it is a constant
+fn elements(e: &BExpr) -> Option<Vec<Datum>> {
+    match e {
+        BExpr::Const(Datum::Array(a)) => Some(a.items.to_vec()),
+        BExpr::Const(Datum::Null) => Some(vec![]),
+        BExpr::Cast { expr, .. } if matches!(**expr, BExpr::Const(Datum::Null)) => Some(vec![]),
+        e @ BExpr::Cast { .. } => match constant(e) {
+            c @ BExpr::Const(_) => elements(&c),
+            _ => None,
+        },
+        BExpr::ArrayCons { items, .. } => items.iter().map(|i| if let BExpr::Const(d) = constant(i) { Some(d) } else { None }).collect(),
+        _ => None,
+    }
+}
+
+/// expand_indexqual_rowcompare(): a row comparison with the row of the key
+/// on the left, if all of its columns are in the index
+pub(crate) fn row_condition(c: &BExpr, keys: &[BExpr], value: &dyn Fn(&BExpr) -> bool) -> Option<(usize, BExpr)> {
+    let BExpr::RowCompare { eqs, ops, or_equal } = c else { return None };
+    let turn = |c: &BExpr| match c {
+        BExpr::Cmp { op, left, right } => BExpr::Cmp { op: flipped(*op), left: right.clone(), right: left.clone() },
+        c => c.clone(),
+    };
+    let find = |c: &BExpr| match c {
+        BExpr::Cmp { op, left, right } if *op != CmpOp::Ne && value(right) => keys.iter().position(|k| is_compared(left, k)),
+        _ => None,
+    };
+    let all = |ops: &[BExpr]| ops.iter().map(find).collect::<Option<Vec<usize>>>().map(|v| v[0]);
+    if let Some(k) = all(ops) {
+        return Some((k, c.clone()));
+    }
+    let ops: Vec<BExpr> = ops.iter().map(turn).collect();
+    let k = all(&ops)?;
+    Some((k, BExpr::RowCompare { eqs: eqs.iter().map(turn).collect(), ops, or_equal: *or_equal }))
+}
+
+/// match_clause_to_index() of a btree: the column that a condition is on
+pub(crate) fn btree_clause(c: &BExpr, keys: &[BExpr], value: &dyn Fn(&BExpr) -> bool) -> Option<(usize, Found)> {
+    let c = c.bare();
+    if let BExpr::RowCompare { .. } = c {
+        return row_condition(c, keys, value).map(|(k, _)| (k, Found::Row));
+    }
+    let list = if let BExpr::Or(..) = c { or_list(c) } else { None };
+    keys.iter().enumerate().find_map(|(i, k)| {
+        let found = match list.as_ref().unwrap_or(c) {
+            BExpr::InList { expr, list, negated: false } if is_key(expr, k) && list.iter().all(is_const) => Found::Array { len: Some(list.len()), equal: true },
+            BExpr::ScalarArrayOp { op, left, right, all: false } if *op != CmpOp::Ne && is_key(left, k) && value(right) => Found::Array { len: elements(right).map(|v| v.len()), equal: *op == CmpOp::Eq },
+            BExpr::IsNull { expr, negated } if is_key(expr, k) => if *negated { Found::NotNull } else { Found::Null },
+            c => match key_condition(c, k).or_else(|| key_condition_with(c, k, value))? {
+                (CmpOp::Ne, ..) => return None,
+                (CmpOp::Eq, ..) => Found::Equal,
+                _ => Found::Bound,
+            },
+        };
+        Some((i, found))
+    })
+}
+
 /// The conditions on a column of an index that follow from a clause that
 /// the index cannot check: a pattern with a fixed start (like_support.c),
 /// and one address in the network of another (network.c)
@@ -1933,6 +2176,7 @@ pub fn best_index(cat: &Catalog, t: &Table, qual: &BExpr, s: &Settings) -> Optio
         barrier: false,
         pulled: 0,
         keep: None,
+        tlist: None,
         rule: false,
         virt: None,
     };
@@ -1967,7 +2211,7 @@ pub(crate) fn searches_for_keys(method: u32, classes: &[crate::gin::Class], cols
             Some((CmpOp::Eq, v, _)) => Some((*c, v.clone())),
             _ => None,
         })?;
-        return Some((vec![KeyRangeExpr { prefix: vec![v], lower: None, upper: None, not_null: false, search: vec![] }], 0, vec![c]));
+        return Some((vec![KeyRangeExpr { prefix: vec![v], lower: None, upper: None, not_null: false, nulls: 0, checks: vec![], search: vec![] }], 0, vec![c]));
     }
     let mut search = Vec::new();
     let mut used = Vec::new();
@@ -1980,7 +2224,7 @@ pub(crate) fn searches_for_keys(method: u32, classes: &[crate::gin::Class], cols
             }
         }
     }
-    let range = |search| KeyRangeExpr { prefix: vec![], lower: None, upper: None, not_null: false, search };
+    let range = |search| KeyRangeExpr { prefix: vec![], lower: None, upper: None, not_null: false, nulls: 0, checks: vec![], search };
     // IN (constants): what one of the values matches
     if method == crate::brin::BRIN
         && let Some((column, list, c)) = conds.iter().find_map(|c| brin_list(c, cols).map(|(k, l)| (k, l, *c)))
@@ -1995,68 +2239,100 @@ pub(crate) fn searches_for_keys(method: u32, classes: &[crate::gin::Class], cols
 /// Ranges on an index over `keys`: (ranges, leading equalities, the
 /// conditions that they are made of)
 pub(crate) fn ranges_for_keys(cols: &[BExpr], conds: &[&BExpr]) -> Option<(Vec<KeyRangeExpr>, usize, Vec<*const BExpr>)> {
-    let mut prefix = Vec::new();
-    let mut used: Vec<*const BExpr> = Vec::new();
-    for key in cols {
-        let eq = conds.iter().find_map(|c| match key_condition(c, key) {
-            Some((CmpOp::Eq, v, _)) => Some((v.clone(), *c)),
+    let found: Vec<(&BExpr, usize, Found)> = conds.iter().filter_map(|c| btree_clause(c, cols, &is_steady).map(|(k, f)| (*c, k, f))).collect();
+    if found.is_empty() {
+        return None;
+    }
+    let of = |k: usize| found.iter().filter(move |f| f.1 == k);
+    let used = || found.iter().map(|f| f.0 as *const BExpr).collect::<Vec<_>>();
+    // what the entries that are read have to match, too
+    use crate::storage::codec::Test;
+    let checks = |from: usize| -> Vec<CheckExpr> {
+        let list = |c: &BExpr| match if let BExpr::Or(..) = c { or_list(c) } else { None }.as_ref().unwrap_or(c) {
+            BExpr::InList { list, .. } => Some((CmpOp::Eq, list.clone())),
+            BExpr::ScalarArrayOp { op, right, .. } => elements(right).map(|v| (*op, v.into_iter().map(BExpr::Const).collect())),
             _ => None,
-        });
-        match eq {
-            Some((v, c)) => {
-                prefix.push(v);
-                used.push(c);
-            }
-            None => break,
+        };
+        let one = |f: &(&BExpr, usize, Found)| {
+            let (test, values) = match f.2 {
+                Found::Equal | Found::Bound => key_condition(f.0, &cols[f.1]).map(|(op, v, _)| (Test::Cmp(op), vec![v.clone()]))?,
+                Found::Array { len: Some(..=1000), .. } => list(f.0).map(|(op, v)| (Test::Cmp(op), v))?,
+                Found::Null => (Test::Null, vec![]),
+                Found::NotNull => (Test::NotNull, vec![]),
+                _ => return None,
+            };
+            Some(CheckExpr { column: f.1, test, values })
+        };
+        found.iter().filter(|f| f.1 >= from).filter_map(one).collect()
+    };
+    let one = |prefix: Vec<BExpr>, nulls: u32| {
+        let checks = checks(prefix.len());
+        KeyRangeExpr { prefix, lower: None, upper: None, not_null: false, nulls, checks, search: vec![] }
+    };
+    let (mut prefix, mut nulls) = (Vec::new(), 0u32);
+    for (k, key) in cols.iter().enumerate() {
+        if let Some(v) = of(k).filter(|f| f.2 == Found::Equal).find_map(|f| key_condition(f.0, key)) {
+            prefix.push(v.1.clone());
+        } else if k < 32 && of(k).any(|f| f.2 == Found::Null) {
+            nulls |= 1 << k;
+            prefix.push(BExpr::Const(Datum::Null));
+        } else {
+            break;
         }
     }
     let eqs = prefix.len();
-    if eqs < cols.len() {
-        let next = &cols[eqs];
-        // IN (constants) on the next key column: one range per value
-        if let Some((list, c)) = conds.iter().find_map(|c| match c {
-            BExpr::InList { expr, list, negated: false } if is_key(expr, next) && list.iter().all(is_const) => Some((list.clone(), *c)),
-            BExpr::Or(..) => match or_list(c) {
-                Some(BExpr::InList { expr, list, .. }) if is_key(&expr, next) => Some((list, *c)),
-                _ => None,
-            },
-            _ => None,
-        }) {
-            if list.len() <= 1000 {
-                let ranges = list
-                    .iter()
-                    .map(|v| {
-                        let mut p = prefix.clone();
-                        p.push(v.clone());
-                        KeyRangeExpr { prefix: p, lower: None, upper: None, not_null: false, search: vec![] }
-                    })
-                    .collect();
-                used.push(c);
-                return Some((ranges, eqs, used));
-            }
-        }
-        let mut lower = None;
-        let mut upper = None;
-        for c in conds {
-            if let Some((op, v, _)) = key_condition(c, next) {
-                match op {
-                    CmpOp::Gt if lower.is_none() => lower = Some((v.clone(), false)),
-                    CmpOp::Ge if lower.is_none() => lower = Some((v.clone(), true)),
-                    CmpOp::Lt if upper.is_none() => upper = Some((v.clone(), false)),
-                    CmpOp::Le if upper.is_none() => upper = Some((v.clone(), true)),
-                    _ => continue,
-                }
-                used.push(*c);
-            }
-        }
-        // (with a bound there are no NULLs anyway)
-        let not_null = conds.iter().find(|c| matches!(c, BExpr::IsNull { expr, negated: true } if is_key(expr, next)));
-        used.extend(not_null.map(|c| *c as *const BExpr));
-        let not_null = not_null.is_some();
-        if used.is_empty() {
-            return None;
-        }
-        return Some((vec![KeyRangeExpr { prefix, lower, upper, not_null, search: vec![] }], eqs, used));
+    if eqs == cols.len() {
+        return Some((vec![one(prefix, nulls)], eqs, used()));
     }
-    Some((vec![KeyRangeExpr { prefix, lower: None, upper: None, not_null: false, search: vec![] }], eqs, used))
+    let next = &cols[eqs];
+    // one of several constants: one range per value
+    let list = of(eqs).filter(|f| matches!(f.2, Found::Array { len: Some(..=1000), equal: true })).find_map(|f| {
+        let made = if let BExpr::Or(..) = f.0 { or_list(f.0) } else { None };
+        match made.as_ref().unwrap_or(f.0) {
+            BExpr::InList { list, .. } => Some(list.clone()),
+            BExpr::ScalarArrayOp { right, .. } => {
+                let mut v = elements(right)?;
+                v.retain(|d| !d.is_null());
+                v.sort_by(crate::types::compare_datums);
+                v.dedup_by(|a, b| crate::types::compare_datums(a, b).is_eq());
+                // (nothing equals NULL)
+                Some(if v.is_empty() { vec![BExpr::Const(Datum::Null)] } else { v.into_iter().map(BExpr::Const).collect() })
+            }
+            _ => None,
+        }
+    });
+    if let Some(list) = list {
+        let ranges = list.iter().map(|v| one(prefix.iter().cloned().chain([v.clone()]).collect(), nulls)).collect();
+        return Some((ranges, eqs, used()));
+    }
+    let (mut lower, mut upper) = (None, None);
+    let mut bound = |op: CmpOp, v: &BExpr| match op {
+        CmpOp::Gt if lower.is_none() => lower = Some((v.clone(), false)),
+        CmpOp::Ge if lower.is_none() => lower = Some((v.clone(), true)),
+        CmpOp::Lt if upper.is_none() => upper = Some((v.clone(), false)),
+        CmpOp::Le if upper.is_none() => upper = Some((v.clone(), true)),
+        _ => {}
+    };
+    for f in of(eqs) {
+        match f.2 {
+            Found::Bound => {
+                if let Some((op, v, _)) = key_condition(f.0, next) {
+                    bound(op, v);
+                }
+            }
+            // (the first columns can be equal)
+            Found::Row => {
+                if let Some((_, BExpr::RowCompare { ops, .. })) = row_condition(f.0, cols, &is_steady)
+                    && let BExpr::Cmp { op, right, .. } = &ops[0]
+                {
+                    bound(if matches!(op, CmpOp::Lt | CmpOp::Le) { CmpOp::Le } else { CmpOp::Ge }, right);
+                }
+            }
+            _ => {}
+        }
+    }
+    // (with a bound there are no NULLs anyway)
+    let not_null = of(eqs).any(|f| f.2 == Found::NotNull);
+    let checks = checks(eqs + usize::from(of(eqs).count() < 2));
+    Some((vec![KeyRangeExpr { prefix, lower, upper, not_null, nulls, checks, search: vec![] }], eqs, used()))
 }
