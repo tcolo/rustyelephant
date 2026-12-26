@@ -24,6 +24,12 @@ for f in "$DIR"/*.sql; do
       psql -X -q -a -h 127.0.0.1 -p "$port" -U postgres -d postgres -f "$f" > "$OUT/$name.$side" 2>&1
     fi
   done
+  # psql gives a notice the number of the line it reads when the notice
+  # arrives: during COPY's data, any of them
+  if [ "$name" = trigger_views_and_keys ]; then
+    for side in ref oxide; do sed -E 's/^(psql:.*:)[0-9]+(: NOTICE:)/\1\2/' "$OUT/$name.$side" > "$OUT/tmp" && mv "$OUT/tmp" "$OUT/$name.$side"; done
+  fi
+  [ "$(uname)" = Linux ] || "${PYTHON:-python3}" "$DIR/platforms.py" "$name" "$OUT/$name.ref" "$OUT/$name.oxide"
   if diff -u "$OUT/$name.ref" "$OUT/$name.oxide" > "$OUT/$name.diff"; then
     echo "ok    $name"
   else

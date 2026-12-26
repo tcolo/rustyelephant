@@ -100,7 +100,7 @@ pub fn shell(command: &str) -> std::process::Command {
         use std::os::windows::process::CommandExt;
         let mut c = std::process::Command::new("cmd.exe");
         // (cmd has its own rules for quotes: as system() does it)
-        c.raw_arg("/s /c \"").raw_arg(command).raw_arg("\"");
+        c.raw_arg(format!("/s /c \"{command}\""));
         c
     }
     #[cfg(not(windows))]

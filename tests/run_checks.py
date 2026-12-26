@@ -135,7 +135,7 @@ class Runner:
         own = compares or O in ALONE.get(name, [])
         if name == "compat":
             cmd = [self.bash, os.path.join(HERE, "compat", "run.sh").replace("\\", "/")]
-            env["OUT"] = os.path.join(self.out, "compat").replace("\\", "/")
+            env.update(OUT=os.path.join(self.out, "compat").replace("\\", "/"), PYTHON=sys.executable.replace("\\", "/"))
         elif name == "dump":
             cmd, own = [self.bash, os.path.join(HERE, "dump", "run.sh")], False
             env.update(OUT=os.path.join(self.out, "dump"), OXIDE_BIN=a.server)
@@ -151,7 +151,9 @@ class Runner:
         try:
             if own:
                 with open(os.path.join(self.out, f"{name}.server.log"), "w") as log:
-                    server = subprocess.Popen([a.server, "-p", O, "-D", os.path.join(self.tmp, f"own-{name}")], stdout=log, stderr=log, env=env)
+                    # (some statements of compat need more than a small machine gives them)
+                    memory = ["--max-memory", "7000", "--statement-memory", "4000"] if name == "compat" else []
+                    server = subprocess.Popen([a.server, "-p", O, *memory, "-D", os.path.join(self.tmp, f"own-{name}")], stdout=log, stderr=log, env=env)
                 wait_for(OURS, server, "rustyelephant")
             with open(os.path.join(self.out, f"{name}.log"), "w") as log:
                 p = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env, cwd=ROOT, start_new_session=not WINDOWS)

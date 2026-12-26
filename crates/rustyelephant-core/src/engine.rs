@@ -7002,7 +7002,10 @@ fn wait_result(status: std::process::ExitStatus) -> String {
 
 #[cfg(not(unix))]
 fn wait_result(status: std::process::ExitStatus) -> String {
-    format!("child process ended: {status}")
+    match status.code() {
+        Some(c) => format!("child process exited with exit code {c}"),
+        None => "child process exited with unrecognized status".into(),
+    }
 }
 
 /// COPY ... TO PROGRAM: the data goes to the command's standard input
