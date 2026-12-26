@@ -3737,6 +3737,8 @@ pub enum CatFunc {
     /// the functions of text search that need a configuration
     TextSearch(crate::tsearch::Func),
     DescribeObject,
+    /// brin_summarize_range() and the others
+    Brin(&'static str),
     /// the row of a function in sysfuncs.rs
     RecordOf(u32),
     MyTempSchema,
@@ -4336,6 +4338,38 @@ pub fn call(f: CatFunc, args: Vec<Datum>, ty: &DataType, ctx: &ExecCtx) -> PgRes
                 return Err(PgError::new("42501", format!("must be owner of index {name}")));
             }
             Datum::Int8(0)
+        }
+        F::Brin(what) => {
+            let blk = if what == "new" { u32::MAX as i64 } else { args[1].as_i64().unwrap_or(0) };
+            let most = if what == "desummarize" { u32::MAX as i64 - 1 } else { u32::MAX as i64 };
+            if !(0..=most).contains(&blk) {
+                return pg_err!(code::NUMERIC_VALUE_OUT_OF_RANGE, "block number out of range: {blk}");
+            }
+            let oid = oid_arg(0);
+            let Some((tb, i)) = index_by_oid(cat, oid) else {
+                return match cat.table_by_oid(oid) {
+                    Some(tb) => Err(PgError::new("42809", format!("\"{}\" is not an index", names::bare(&tb.name)))),
+                    None => Err(PgError::new("XX000", format!("could not open relation with OID {oid}"))),
+                };
+            };
+            if i.method() != crate::brin::BRIN || tb.partitioned() {
+                return Err(PgError::new("42809", format!("\"{}\" is not a BRIN index", names::bare(&i.name))));
+            }
+            if !cat.sec.owns(sess.me.role, crate::acl::CLASS_REL, tb.oid) {
+                return Err(PgError::new("42501", format!("must be owner of index {}", names::bare(&i.name))));
+            }
+            let Some(i) = tb.indexes.iter().find(|x| x.oid == oid) else { return pg_err!(code::INTERNAL_ERROR, "could not open relation with OID {oid}") };
+            let Some((storage, txn)) = ctx.rows.transaction() else { return pg_err!(code::FEATURE_NOT_SUPPORTED, "BRIN control functions are not possible here") };
+            let per = crate::brin::pages_per_range(i.more.as_deref()) as i64;
+            let only = (blk < u32::MAX as i64).then_some((blk / per) as usize);
+            if what == "desummarize" {
+                storage.lock_table(txn, tb.oid, crate::storage::LockMode::ShareUpdateExclusive)?;
+                let types = cat.index_rules.get(cat, tb, i)?.types.clone();
+                crate::brin::desummarize(storage, txn, i, &types, only.unwrap_or(0))?;
+                return Ok(t(""));
+            }
+            storage.lock_table(txn, tb.oid, crate::storage::LockMode::Share)?;
+            Datum::Int4(crate::engine::summarize_index(storage, txn, (cat, sess), tb, i, only, true)?)
         }
         F::SettingFlags => crate::guc::flags(&args[0].to_text().unwrap_or_default()),
         F::NameConcatOid => {

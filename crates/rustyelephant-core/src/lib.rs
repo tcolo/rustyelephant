@@ -65,6 +65,7 @@ pub mod aggregatecmds;
 pub mod objectaddress;
 pub mod exclusion;
 pub mod arraysel;
+pub mod brin;
 pub mod gin;
 pub mod gist;
 pub mod rangesel;

@@ -943,12 +943,18 @@ pub fn builtin_operators(methods: &[u32]) -> Vec<(u32, u32, bool)> {
     builtin().members.iter().filter(|m| !m.func && methods.contains(&m.method)).map(|m| (m.method, m.object, m.sort != 0)).collect()
 }
 
+/// Can rows only be found all at once (no amgettuple)?
+pub fn only_bitmaps(method: u32) -> bool {
+    matches!(method, GIN | crate::brin::BRIN)
+}
+
 /// The classes whose indexes there are, but for btree
 pub fn usable(c: &Class) -> PgResult<()> {
     let known = match c.method {
         GIST => matches!(names::bare(&c.key), "range_ops" | "multirange_ops" | "point_ops" | "box_ops" | "poly_ops" | "circle_ops" | "tsvector_ops" | "tsquery_ops" | "inet_ops") && c.oid < FIRST_NORMAL_OID,
         SPGIST => matches!(names::bare(&c.key), "range_ops" | "quad_point_ops" | "kd_point_ops" | "box_ops" | "poly_ops" | "inet_ops") && c.oid < FIRST_NORMAL_OID,
         GIN => matches!(names::bare(&c.key), "array_ops" | "jsonb_ops" | "jsonb_path_ops" | "tsvector_ops") && c.oid < FIRST_NORMAL_OID,
+        crate::brin::BRIN => c.oid < FIRST_NORMAL_OID,
         HASH => {
             let d = default_class(HASH, c.input)?;
             c.oid < FIRST_NORMAL_OID || d.is_some_and(|d| same_operator(operator(c, 1), operator(&d, 1)))

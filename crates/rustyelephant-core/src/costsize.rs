@@ -294,6 +294,19 @@ impl Config {
         (startup, total)
     }
 
+    /// brincostestimate(): the cost, and the share of the table in the ranges
+    /// that have to be read. `share`: of the rows that match
+    pub fn brin(&self, table_pages: f64, per_range: f64, width: f64, share: f64, correlation: f64, args: Qual, loops: f64) -> ((f64, f64), f64) {
+        let ranges = (table_pages / per_range).ceil().max(1.0);
+        let map = (ranges / 1360.0).floor() + 1.0;
+        let pages = 1.0 + map + (ranges * width / 8192.0).ceil();
+        let least = (ranges * share).ceil();
+        let found = if correlation.abs() < 1e-10 { ranges } else { (least / correlation.abs()).min(ranges) };
+        let startup = self.seq_page * map * loops + args.startup + args.per_tuple;
+        let total = startup + self.random_page * (pages - map) * loops + 0.1 * self.cpu_operator * found * per_range;
+        ((startup, total), (found / ranges).clamp(0.0, 1.0))
+    }
+
     /// gistcostestimate(), spgcostestimate() and hashcostestimate()
     pub fn other_index(&self, method: u32, ix: IndexSize, found: f64, quals: usize, args: Qual, loops: f64) -> (f64, f64) {
         let hash = method == crate::opclasscmds::HASH;

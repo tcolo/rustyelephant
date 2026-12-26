@@ -39,6 +39,8 @@ pub enum Class {
     Jsonb,
     JsonbPath,
     Text,
+    /// one of a BRIN index
+    Brin(crate::brin::Kind),
 }
 
 // GinNullCategory
@@ -82,6 +84,7 @@ pub fn key_type(more: Option<&IndexMore>, column: usize, ty: &DataType) -> DataT
         Class::Array => crate::pgtype::base_type(ty).elem_type().unwrap_or(DataType::Text),
         Class::Jsonb | Class::Text => DataType::Text,
         Class::JsonbPath => DataType::Int4,
+        Class::Brin(_) => ty.clone(),
     }
 }
 
@@ -98,6 +101,7 @@ impl Class {
             Class::Array => strategy <= EQUAL,
             Class::Jsonb => (JSON_CONTAINS..=PATH_MATCH).contains(&strategy),
             Class::Text => strategy == TEXT_MATCH,
+            Class::Brin(_) => false,
             Class::JsonbPath => matches!(strategy, JSON_CONTAINS | PATH_EXISTS | PATH_MATCH),
         }
     }
@@ -142,6 +146,9 @@ pub fn clause<'a>(c: &'a BExpr, key: &BExpr, is_steady: &dyn Fn(&BExpr) -> bool)
 
 /// The same, if the operator is one of the class
 pub fn searchable(class: Class, s: Strategy) -> bool {
+    if let Class::Brin(k) = class {
+        return k.searchable(s);
+    }
     matches!(s, Strategy::Gin(n) if class.has(n))
 }
 

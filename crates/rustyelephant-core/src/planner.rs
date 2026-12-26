@@ -624,6 +624,10 @@ struct Rel {
 /// An index that a leaf could use, and what its own conditions find in it
 struct Choice {
     classes: Vec<crate::gin::Class>,
+    /// pages_per_range of a BRIN index
+    per_range: f64,
+    /// and the size of its entries
+    entry: f64,
     name: String,
     /// the access method
     method: u32,
@@ -1796,8 +1800,9 @@ impl<'a> Planner<'a> {
                 t.pk_columns().unwrap_or(&[]).iter().map(|&c| t.columns[c].ty.clone()).collect()
             };
             let key = |x: usize| key(x) && (sorted || include.contains(&x) || c.keys.iter().zip(&types).any(|(k, t)| *k == BExpr::Column(x) && crate::gist::can_return(c.method, t)));
-            let only = self.s.enable.indexonlyscan && !matches!(c.method, crate::opclasscmds::HASH | crate::opclasscmds::GIN) && above.chain(checked).all(key);
-            v.push(Choice { classes: c.classes, only, method: c.method, name: c.name, keys: c.keys, unique: c.unique, ranges, used, extra, pred, implied, fixed, size });
+            let only = self.s.enable.indexonlyscan && c.method != crate::opclasscmds::HASH && !crate::opclasscmds::only_bitmaps(c.method) && above.chain(checked).all(key);
+            let more = t.indexes.iter().find(|i| i.name == c.name).and_then(|i| i.more.as_deref());
+            v.push(Choice { per_range: crate::brin::pages_per_range(more), entry: crate::brin::width(more, c.keys.len()), classes: c.classes, only, method: c.method, name: c.name, keys: c.keys, unique: c.unique, ranges, used, extra, pred, implied, fixed, size });
         }
         v.reverse();
         v
@@ -1865,7 +1870,7 @@ impl<'a> Planner<'a> {
                 forward = self.order[..near.len()].to_vec();
             }
             // (amoptionalkey: a hash index needs a condition)
-            if c.ranges.is_none() && (forward.is_empty() && backward.is_empty() && !c.only || c.method == crate::opclasscmds::HASH) {
+            if c.ranges.is_none() && (forward.is_empty() && backward.is_empty() && !c.only || c.method == crate::opclasscmds::HASH || c.method == crate::brin::BRIN) {
                 continue;
             }
             let conds: Vec<&Rc<Clause>> = c.used.iter().map(|&u| &scan.quals[u]).chain(&c.extra).collect();
@@ -1875,7 +1880,7 @@ impl<'a> Planner<'a> {
             let rest = self.qual_cost(scan.quals.iter().enumerate().filter(|(k, _)| !c.used.contains(k) && !c.implied.contains(k)).map(|q| q.1));
             for (order, keys) in [(first, forward), (ScanOrder::Backward, backward)] {
                 // (a GIN index has no amgettuple: only bitmap scans)
-                if c.method == crate::opclasscmds::GIN {
+                if crate::opclasscmds::only_bitmaps(c.method) {
                     break;
                 }
                 if order == ScanOrder::Backward && keys.is_empty() {
@@ -1959,6 +1964,19 @@ impl<'a> Planner<'a> {
             let per_row = c.keys.iter().zip(&c.classes).map(|(k, class)| class.keys_of(self.est.width(&self.node(&k.map_columns(&|c| c + offset))) as f64)).sum();
             let (startup, total) = self.conf.gin(tuples.min(c.size.tuples), per_row, keys, own.len() + join.len(), share, loops);
             return ((startup, total), share, 0.0);
+        }
+        if c.method == crate::brin::BRIN {
+            // (the best correlation of the columns that the query looks at)
+            let offset = self.leaves[leaf].offset;
+            let used = |k: &BExpr| {
+                own.iter().chain(join).any(|q| {
+                    let e = q.expr.bare().map_columns(&|c| c.wrapping_sub(offset));
+                    crate::gist::clause_of(c.method, &e, k, &|_| true).is_some() || optimizer::brin_list(&e, std::slice::from_ref(k)).is_some()
+                })
+            };
+            let cor = c.keys.iter().filter(|k| used(k)).map(|k| self.est.correlation(&self.node(&k.map_columns(&|c| c + offset))).abs()).fold(0.0, f64::max);
+            let (cost, share) = self.conf.brin(self.est.rels[leaf].pages, c.per_range, c.entry, share, cor, Qual::default(), loops);
+            return (cost, share, cor);
         }
         if c.method != crate::opclasscmds::BTREE {
             let (startup, total) = self.conf.other_index(c.method, c.size, found, own.len() + join.len(), Qual::default(), loops);
@@ -2891,7 +2909,7 @@ impl<'a> Planner<'a> {
         let (po, bo) = (u32::from(!self.s.enable.indexscan), u32::from(!self.s.enable.bitmapscan));
         let a = Path { kind: Kind::Whole(0), cost: plain, disabled: po, keys: vec![] };
         let b = Path { kind: Kind::Whole(0), cost: bitmap, disabled: bo, keys: vec![] };
-        let as_bitmap = l.keys.len() > 1 || c.method == crate::opclasscmds::GIN || way.unwrap_or_else(|| compare(&b, &a, 1.01, false) == Costs::Better1);
+        let as_bitmap = l.keys.len() > 1 || crate::opclasscmds::only_bitmaps(c.method) || way.unwrap_or_else(|| compare(&b, &a, 1.01, false) == Costs::Better1);
         let (cost, off) = if as_bitmap { (bitmap, bo) } else { (plain, po) };
         let left = self.qual_cost(clauses.iter().filter(|q| !of(&l.all, q)));
         // has_indexed_join_quals()

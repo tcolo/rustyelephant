@@ -105,8 +105,11 @@ impl Rule {
         Ok(Rule { more: more.cloned(), width: t.columns.len(), keys, types, pred, planned, implied })
     }
 
-    /// The operator classes of a GIN index
+    /// The operator classes of a GIN or BRIN index
     pub fn classes(&self, i: &Index) -> Vec<crate::gin::Class> {
+        if i.method() == crate::brin::BRIN {
+            return self.types.iter().enumerate().map(|(k, t)| crate::gin::Class::Brin(crate::brin::kind_of(i.more.as_deref(), k, t))).collect();
+        }
         self.types.iter().enumerate().map(|(k, t)| crate::gin::class_of(i.more.as_deref(), k, t)).collect()
     }
 
@@ -257,7 +260,7 @@ pub fn define(cat: &Catalog, info: &SessionInfo, t: &Table, ci: &CreateIndexStmt
     if ci.elems.len() > 1 && matches!(method, HASH | SPGIST) {
         return cannot("multicolumn indexes");
     }
-    if method == crate::opclasscmds::GIN && ci.elems.iter().any(|e| e.excl.is_some()) {
+    if crate::opclasscmds::only_bitmaps(method) && ci.elems.iter().any(|e| e.excl.is_some()) {
         return cannot("exclusion constraints");
     }
     let system = || not_yet("index creation on system columns is not supported");

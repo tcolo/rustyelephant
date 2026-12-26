@@ -901,6 +901,16 @@ impl Storage {
         g.active.insert(txn.oxid, txn.snapshot.get());
     }
 
+    /// Look at what is committed now, whatever the transaction's snapshot is
+    pub fn with_newest<T>(&self, txn: &Txn, f: impl FnOnce() -> PgResult<T>) -> PgResult<T> {
+        let before = txn.snapshot.get();
+        let now = self.lock().last_csn;
+        txn.snapshot.set(now);
+        let r = f();
+        txn.snapshot.set(before);
+        r
+    }
+
     /// Did a duplicate key come from a row that the statement cannot see?
     pub fn met_newer(&self, txn: &Txn) -> bool {
         txn.met_newer.get()
