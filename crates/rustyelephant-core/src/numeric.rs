@@ -387,6 +387,34 @@ impl Numeric {
         if self.neg { c.reverse() } else { c }
     }
 
+    /// Bytes that are in the order of the values, and the same for equal ones
+    /// (numeric_abbrev_convert(), but of the whole value)
+    pub fn sort_key(&self, out: &mut Vec<u8>) {
+        match self.special_cmp_key() {
+            0 => {}
+            k if k < 0 => return out.push(0),
+            k => return out.push(4 + k as u8),
+        }
+        if self.mag.0.iter().all(|d| *d == 0) {
+            return out.push(2);
+        }
+        out.push(if self.neg { 1 } else { 3 });
+        let start = out.len();
+        // the digits, in groups that begin at the decimal point
+        let scale = self.scale.next_multiple_of(9);
+        let mag = self.rescale_mag(scale);
+        let used = mag.0.len() - mag.0.iter().rev().take_while(|d| **d == 0).count();
+        out.extend_from_slice(&((used as i64 - i64::from(scale / 9)) as u32 ^ 1 << 31).to_be_bytes());
+        let zeros = mag.0.iter().take_while(|d| **d == 0).count();
+        for d in mag.0[zeros..used].iter().rev() {
+            out.extend_from_slice(&(d + 1).to_be_bytes());
+        }
+        out.extend_from_slice(&[0; 4]);
+        if self.neg {
+            out[start..].iter_mut().for_each(|b| *b = !*b);
+        }
+    }
+
     fn signed_add(&self, o: &Numeric, negate_o: bool) -> Numeric {
         let s = self.scale.max(o.scale);
         let (a, b) = (self.rescale_mag(s), o.rescale_mag(s));

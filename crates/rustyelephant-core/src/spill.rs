@@ -85,6 +85,8 @@ struct TempFile {
 }
 
 const BUFFER: usize = 1 << 16;
+/// how much of each of many files is read at a time
+const CHUNK: usize = 8192;
 
 impl TempFile {
     fn create() -> PgResult<TempFile> {
@@ -149,6 +151,8 @@ const T_RECORD: u8 = 201;
 const T_ARRAY: u8 = 202;
 const T_RANGE: u8 = 203;
 const T_MULTIRANGE: u8 = 204;
+/// so many NULLs one after the other
+const T_NULLS: u8 = 205;
 
 /// Is there something in it that codec.rs does not keep?
 fn special(d: &Datum) -> bool {
@@ -271,6 +275,53 @@ fn decode(r: &mut Reader, descs: &[RowDesc]) -> Option<Datum> {
     })
 }
 
+/// A row: how many values, and these. (Rows of joins have many columns that
+/// nobody reads)
+fn put_row<'d>(out: &mut Vec<u8>, row: impl ExactSizeIterator<Item = &'d Datum>, descs: &mut Vec<RowDesc>) {
+    fn flush(out: &mut Vec<u8>, nulls: &mut u8) {
+        match *nulls {
+            n @ 0..3 => (0..n).for_each(|_| codec::encode_datum(out, &Datum::Null)),
+            n => out.extend_from_slice(&[T_NULLS, n]),
+        }
+        *nulls = 0;
+    }
+    codec::put_u32(out, row.len() as u32);
+    let mut nulls = 0u8;
+    for d in row {
+        if matches!(d, Datum::Null) {
+            nulls += 1;
+            if nulls == u8::MAX {
+                flush(out, &mut nulls);
+            }
+            continue;
+        }
+        flush(out, &mut nulls);
+        encode(out, d, descs);
+    }
+    flush(out, &mut nulls);
+}
+
+/// The row; `slim`: that has only some columns of it
+fn get_row(r: &mut Reader, descs: &[RowDesc], slim: Option<&Narrow>) -> Option<Row> {
+    let len = r.u32()? as usize;
+    let columns = slim.and_then(|s| s.columns.as_ref());
+    let width = if columns.is_some() { slim?.width } else { len };
+    let mut row = Vec::with_capacity(width);
+    let mut n = 0;
+    while n < len {
+        if r.peek() == Some(T_NULLS) {
+            r.u8();
+            n += (r.u8()? as usize).max(1);
+            continue;
+        }
+        row.resize(columns.map_or(Some(n), |c| c.get(n).copied())?, Datum::Null);
+        row.push(decode(r, descs)?);
+        n += 1;
+    }
+    row.resize(width, Datum::Null);
+    Some(row)
+}
+
 /// A sequence of rows in a temporary file
 pub struct RowFile {
     file: TempFile,
@@ -287,10 +338,7 @@ impl RowFile {
     pub fn push(&mut self, row: &[Datum]) -> PgResult<()> {
         self.scratch.clear();
         self.scratch.extend_from_slice(&[0; 4]);
-        codec::put_u32(&mut self.scratch, row.len() as u32);
-        for d in row {
-            encode(&mut self.scratch, d, &mut self.descs);
-        }
+        put_row(&mut self.scratch, row.iter(), &mut self.descs);
         let n = u32::try_from(self.scratch.len() - 4).map_err(|_| PgError::new("54000", "row is too large for a temporary file"))?;
         self.scratch[..4].copy_from_slice(&n.to_le_bytes());
         self.rows += 1;
@@ -338,31 +386,33 @@ impl Position {
     /// The next row
     fn next(&mut self, f: &RowFile) -> PgResult<Option<Row>> {
         let bad = || PgError::new("XX001", "invalid row in temporary file");
+        let Some(at) = self.record(&f.file)? else { return Ok(None) };
+        let mut r = Reader::new(&self.buf[at]);
+        get_row(&mut r, &f.descs, None).ok_or_else(bad).map(Some)
+    }
+
+    /// Where the bytes after the next length are in the buffer, until more is
+    /// read
+    fn record(&mut self, f: &TempFile) -> PgResult<Option<std::ops::Range<usize>>> {
         if !self.fill(f, 4)? {
             return Ok(None);
         }
         let n = u32::from_le_bytes(self.buf[self.used..self.used + 4].try_into().expect("four bytes")) as usize;
         self.used += 4;
-        if !self.fill(f, n)? {
-            return Err(bad());
+        if !self.fill(f, n)? && n > 0 {
+            return Err(PgError::new("XX001", "invalid row in temporary file"));
         }
-        let mut r = Reader::new(&self.buf[self.used..self.used + n]);
         self.used += n;
-        let len = r.u32().ok_or_else(bad)? as usize;
-        let mut row = Vec::with_capacity(len);
-        for _ in 0..len {
-            row.push(decode(&mut r, &f.descs).ok_or_else(bad)?);
-        }
-        Ok(Some(row))
+        Ok(Some(self.used - n..self.used))
     }
 
     /// Have `n` bytes in the buffer. False: the end
-    fn fill(&mut self, f: &RowFile, n: usize) -> PgResult<bool> {
+    fn fill(&mut self, f: &TempFile, n: usize) -> PgResult<bool> {
         let have = self.buf.len() - self.used;
         if have >= n {
             return Ok(true);
         }
-        let left = f.file.written - self.at;
+        let left = f.written - self.at;
         if have == 0 && left == 0 {
             return Ok(false);
         }
@@ -370,7 +420,7 @@ impl Position {
         self.used = 0;
         let more = (n - have).max(self.chunk).min(left as usize);
         self.buf.resize(have + more, 0);
-        f.file.read_at(&mut self.buf[have..], self.at)?;
+        f.read_at(&mut self.buf[have..], self.at)?;
         self.at += more as u64;
         if self.buf.len() < n {
             return Err(PgError::new("XX001", "invalid row in temporary file"));
@@ -403,6 +453,11 @@ impl RowReader {
 
 /// How long a row is as a MinimalTuple (heap_form_minimal_tuple())
 pub fn tuple_len(row: &[Datum]) -> usize {
+    tuple_len_of(row.iter())
+}
+
+fn tuple_len_of<'d>(row: impl ExactSizeIterator<Item = &'d Datum>) -> usize {
+    let width = row.len();
     let (mut at, mut nulls) = (0usize, false);
     for d in row {
         let (size, align) = match d {
@@ -436,7 +491,7 @@ pub fn tuple_len(row: &[Datum]) -> usize {
         };
         at = at.next_multiple_of(align) + size;
     }
-    let header = 15 + if nulls { row.len().div_ceil(8) } else { 0 };
+    let header = 15 + if nulls { width.div_ceil(8) } else { 0 };
     header.next_multiple_of(8) + at
 }
 
@@ -636,18 +691,82 @@ pub struct SortColumn {
     pub nulls_first: bool,
 }
 
+/// Rows without the columns that nobody reads, as long as they are kept
+pub struct Narrow {
+    /// where those are that are left (None: all of them)
+    columns: Option<Vec<usize>>,
+    width: usize,
+}
+
+impl Narrow {
+    /// Of rows of `width` columns: `keep`, if that is known, and `also`
+    pub fn new(width: usize, keep: Option<&[usize]>, also: impl Iterator<Item = usize>) -> Narrow {
+        let columns = keep.map(|k| {
+            let mut v: Vec<usize> = k.iter().copied().filter(|c| *c < width).chain(also).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        });
+        // (it has to be worth it)
+        Narrow { columns: columns.filter(|c| c.len() + 2 < width), width }
+    }
+
+    /// Where a column is in such a row
+    pub fn place(&self, column: usize) -> usize {
+        self.columns.as_ref().map_or(column, |c| c.binary_search(&column).expect("a column that is kept"))
+    }
+
+    pub fn len(&self) -> usize {
+        self.columns.as_ref().map_or(self.width, Vec::len)
+    }
+
+    pub fn pack(&self, mut row: Row) -> Row {
+        match &self.columns {
+            Some(c) => c.iter().map(|c| std::mem::replace(&mut row[*c], Datum::Null)).collect(),
+            None => row,
+        }
+    }
+
+    /// The row as it was, with NULLs for the others
+    pub fn unpack(&self, row: Row) -> Row {
+        let Some(c) = &self.columns else { return row };
+        let mut out = Vec::with_capacity(self.width);
+        for (c, d) in c.iter().zip(row) {
+            out.resize(*c, Datum::Null);
+            out.push(d);
+        }
+        out.resize(self.width, Datum::Null);
+        out
+    }
+}
+
 /// Rows to sort: in memory as long as they fit, else in sorted runs on disk
 /// that are merged. Equal rows stay in the order they came
+///
+/// After the first run the rows are kept as bytes, as the runs have them: a
+/// key whose bytes are in the order that is wanted, and the values. So they
+/// are compared and merged without being read
 pub struct RowSort {
     by: Vec<SortColumn>,
+    slim: Narrow,
     limit: usize,
     /// only so many rows are wanted
     bound: Option<usize>,
     /// with the start of the first key: see [`start`]
     rows: Vec<(u64, Row)>,
+    /// the same as bytes: the start of the key, and where the row is
+    index: Vec<(u64, usize)>,
+    arena: Vec<u8>,
+    descs: Vec<RowDesc>,
+    /// what kinds of values the keys have (0: none yet), and are all of them
+    /// of those that there are keys for?
+    kinds: Vec<u8>,
+    keyed: bool,
     /// as tuplesort.c counts them, without the array of them
     bytes: usize,
-    runs: Vec<RowFile>,
+    /// the same on its tapes
+    left: u64,
+    runs: Vec<TempFile>,
     /// what the runs would take on PostgreSQL's tapes
     tape: u64,
 }
@@ -687,6 +806,90 @@ fn start(by: &[SortColumn], row: &Row) -> u64 {
     if k.desc { !n } else { n }
 }
 
+/// The key of one column: bytes in the order that is wanted. False: there is
+/// none for this value, or it is of another kind than those before
+fn put_key(out: &mut Vec<u8>, d: &Datum, k: &SortColumn, kind: &mut u8) -> bool {
+    if matches!(d, Datum::Null) {
+        out.push(if k.nulls_first { 0 } else { 2 });
+        return true;
+    }
+    out.push(1);
+    let at = out.len();
+    let int = |v: i32| (v as u32 ^ 1 << 31).to_be_bytes();
+    let long = |v: i64| (v as u64 ^ 1 << 63).to_be_bytes();
+    let number = |v: f64| {
+        let bits = (if v.is_nan() { f64::NAN.abs() } else { v + 0.0 }).to_bits();
+        (if bits >> 63 == 0 { bits | 1 << 63 } else { !bits }).to_be_bytes()
+    };
+    // (the end is before all other bytes)
+    let text = |out: &mut Vec<u8>, b: &[u8]| {
+        let mut rest = b;
+        while let Some(n) = rest.iter().position(|b| *b == 0) {
+            out.extend_from_slice(&rest[..n]);
+            out.extend_from_slice(&[0, 1]);
+            rest = &rest[n + 1..];
+        }
+        out.extend_from_slice(rest);
+        out.extend_from_slice(&[0, 0]);
+    };
+    let own = match d {
+        Datum::Bool(b) => {
+            out.push(u8::from(*b));
+            1
+        }
+        Datum::Int2(v) => {
+            out.extend_from_slice(&int(i32::from(*v)));
+            2
+        }
+        Datum::Int4(v) => {
+            out.extend_from_slice(&int(*v));
+            2
+        }
+        Datum::Int8(v) => {
+            out.extend_from_slice(&long(*v));
+            3
+        }
+        Datum::Float4(v) => {
+            out.extend_from_slice(&number(f64::from(*v)));
+            4
+        }
+        Datum::Float8(v) => {
+            out.extend_from_slice(&number(*v));
+            4
+        }
+        Datum::Numeric(n) => {
+            n.sort_key(out);
+            5
+        }
+        Datum::Text(s) => {
+            text(out, s.as_bytes());
+            6
+        }
+        Datum::Bytea(b) => {
+            text(out, b);
+            7
+        }
+        Datum::Date(v) => {
+            out.extend_from_slice(&int(*v));
+            8
+        }
+        Datum::Time(v) | Datum::Timestamp(v) | Datum::TimestampTz(v) => {
+            out.extend_from_slice(&long(*v));
+            9
+        }
+        Datum::Oid(o) | Datum::Reg(o, _) => {
+            out.extend_from_slice(&o.to_be_bytes());
+            10
+        }
+        _ => return false,
+    };
+    if k.desc {
+        out[at..].iter_mut().for_each(|b| *b = !*b);
+    }
+    let before = std::mem::replace(kind, own);
+    before == 0 || before == own
+}
+
 /// Tell the processor that the row in this place will be read soon
 #[inline]
 fn ahead(rows: &[(u64, Row)], place: usize) {
@@ -722,18 +925,81 @@ fn first_bytes(b: &[u8]) -> u64 {
 /// What a tuple takes in memory: one that may be freed before the end has a
 /// header, and a size that is a power of two (palloc())
 pub fn sorted_len(row: &[Datum], bounded: bool) -> usize {
-    let n = tuple_len(row);
+    chunk_len(tuple_len(row), bounded)
+}
+
+fn chunk_len(n: usize, bounded: bool) -> usize {
     if bounded { n.next_power_of_two() + 8 } else { n.next_multiple_of(8) }
+}
+
+/// (the length, the length of the key, the key, the values)
+fn key_of(record: &[u8]) -> &[u8] {
+    let n = record.first_chunk::<4>().map_or(0, |n| u32::from_le_bytes(*n) as usize);
+    &record[4..4 + n]
 }
 
 impl RowSort {
     pub fn new(by: Vec<SortColumn>, work_mem: f64, bound: Option<usize>) -> RowSort {
-        RowSort { by, limit: work_mem as usize, bound, rows: vec![], bytes: 0, runs: vec![], tape: 0 }
+        let kinds = vec![0; by.len()];
+        let slim = Narrow { columns: None, width: 0 };
+        RowSort { by, slim, limit: work_mem as usize, bound, rows: vec![], index: vec![], arena: vec![], descs: vec![], kinds, keyed: true, bytes: 0, left: 0, runs: vec![], tape: 0 }
+    }
+
+    /// Of rows of which only some columns are read. The columns to sort by
+    /// are those of the whole rows
+    pub fn narrow(by: Vec<SortColumn>, work_mem: f64, bound: Option<usize>, slim: Narrow) -> RowSort {
+        RowSort { slim, ..RowSort::new(by, work_mem, bound) }
+    }
+
+    /// The bytes of a row, after those of the others
+    fn put(&mut self, row: &Row) -> PgResult<()> {
+        let at = self.arena.len();
+        self.arena.extend_from_slice(&[0; 8]);
+        if self.keyed {
+            for (k, kind) in self.by.iter().zip(&mut self.kinds) {
+                if !put_key(&mut self.arena, &row[k.column], k, kind) {
+                    self.keyed = false;
+                    break;
+                }
+            }
+        }
+        let key = self.arena.len() - at - 8;
+        match &self.slim.columns {
+            Some(c) => put_row(&mut self.arena, c.iter().map(|c| &row[*c]), &mut self.descs),
+            None => put_row(&mut self.arena, row.iter(), &mut self.descs),
+        }
+        let n = u32::try_from(self.arena.len() - at - 4).map_err(|_| PgError::new("54000", "row is too large for a temporary file"))?;
+        self.arena[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        self.arena[at + 4..at + 8].copy_from_slice(&(key as u32).to_le_bytes());
+        self.index.push((first_bytes(&self.arena[at + 8..at + 8 + key]), at));
+        Ok(())
+    }
+
+    fn record(&self, at: usize) -> &[u8] {
+        let n = u32::from_le_bytes(self.arena[at..at + 4].try_into().expect("four bytes")) as usize;
+        &self.arena[at + 4..at + 4 + n]
+    }
+
+    /// The row that these bytes are
+    fn row(&self, record: &[u8]) -> PgResult<Row> {
+        let mut r = Reader::new(record);
+        r.pos = 4 + key_of(record).len();
+        get_row(&mut r, &self.descs, Some(&self.slim)).ok_or_else(|| PgError::new("XX001", "invalid row in temporary file"))
     }
 
     pub fn push(&mut self, row: Row) -> PgResult<()> {
-        self.bytes += sorted_len(&row, self.bound.is_some());
-        self.rows.push((start(&self.by, &row), row));
+        let n = match &self.slim.columns {
+            Some(c) => tuple_len_of(c.iter().map(|c| &row[*c])),
+            None => tuple_len(&row),
+        };
+        self.bytes += chunk_len(n, self.bound.is_some());
+        self.left += n as u64 - 6;
+        if self.runs.is_empty() {
+            let first = start(&self.by, &row);
+            self.rows.push((first, self.slim.pack(row)));
+        } else {
+            self.put(&row)?;
+        }
         // (the rows that LIMIT cannot reach need not be kept)
         if let Some(n) = self.bound
             && self.rows.len() >= n.saturating_mul(2).max(1000)
@@ -741,33 +1007,53 @@ impl RowSort {
             self.sort();
             self.rows.truncate(n);
             self.bytes = self.rows.iter().map(|r| sorted_len(&r.1, true)).sum();
+            self.left = self.rows.iter().map(|r| tuple_len(&r.1) as u64 - 6).sum();
         }
-        if self.bytes + 24 * self.rows.len().max(1024) > self.limit {
+        if self.bytes + 24 * (self.rows.len() + self.index.len()).max(1024) > self.limit {
             self.dump()?;
         }
         Ok(())
     }
 
     fn sort(&mut self) {
-        let by = &self.by;
-        self.rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| compare(by, &a.1, &b.1)));
+        let by: Vec<SortColumn> = self.by.iter().map(|k| SortColumn { column: self.slim.place(k.column), ..*k }).collect();
+        self.rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| compare(&by, &a.1, &b.1)));
     }
 
     /// dumptuples(): a run of what is in memory
     fn dump(&mut self) -> PgResult<()> {
-        self.sort();
-        if let Some(n) = self.bound {
-            self.rows.truncate(n);
+        let mut f = TempFile::create()?;
+        if !self.rows.is_empty() {
+            self.sort();
+            if let Some(n) = self.bound {
+                self.rows.truncate(n);
+            }
+            for (_, r) in std::mem::take(&mut self.rows) {
+                self.arena.clear();
+                self.put(&self.slim.unpack(r))?;
+                f.write(&self.arena)?;
+            }
+        } else {
+            let mut index = std::mem::take(&mut self.index);
+            if self.keyed {
+                index.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| key_of(self.record(a.1)).cmp(key_of(self.record(b.1)))).then(a.1.cmp(&b.1)));
+            } else {
+                let mut rows = index.iter().map(|x| Ok((self.row(self.record(x.1))?, x.1))).collect::<PgResult<Vec<_>>>()?;
+                rows.sort_by(|a, b| compare(&self.by, &a.0, &b.0));
+                index = rows.into_iter().map(|r| (0, r.1)).collect();
+            }
+            if let Some(n) = self.bound {
+                index.truncate(n);
+            }
+            for (_, at) in index {
+                f.write(&self.arena[at..at + 4 + self.record(at).len()])?;
+            }
         }
-        let mut f = RowFile::create()?;
-        let mut bytes = 0;
-        for (_, r) in self.rows.drain(..) {
-            bytes += tuple_len(&r) as u64 - 6;
-            f.push(&r)?;
-        }
-        f.finish()?;
-        self.tape += bytes;
-        self.bytes = 0;
+        f.flush()?;
+        self.arena.clear();
+        self.index.clear();
+        self.tape += self.left;
+        (self.bytes, self.left) = (0, 0);
         self.runs.push(f);
         Ok(())
     }
@@ -779,8 +1065,7 @@ impl RowSort {
     /// kB on disk, if it needed any
     pub fn disk(&self) -> Option<u64> {
         // (blocks with a trailer, the last ones of a few tapes not full)
-        let left: usize = self.rows.iter().map(|r| tuple_len(&r.1) - 6).sum();
-        (!self.runs.is_empty()).then(|| ((self.tape + left as u64).div_ceil(8176) + 2) * 8)
+        (!self.runs.is_empty()).then(|| ((self.tape + self.left).div_ceil(8176) + 2) * 8)
     }
 
     /// tuplesort_performsort() and the reading of all rows. The sort can be
@@ -788,56 +1073,86 @@ impl RowSort {
     pub fn finish(&mut self, out: &mut Out) -> PgResult<bool> {
         if self.runs.is_empty() {
             self.sort();
-            self.bytes = 0;
+            (self.bytes, self.left) = (0, 0);
             let mut rows = std::mem::take(&mut self.rows).into_iter();
             while let Some((_, r)) = rows.next() {
                 // (sorted rows are all over the memory)
                 ahead(rows.as_slice(), 12);
-                if !out(r)? {
+                if !out(self.slim.unpack(r))? {
                     return Ok(false);
                 }
             }
             return Ok(true);
         }
-        if !self.rows.is_empty() {
+        if !self.index.is_empty() {
             self.dump()?;
         }
+        (self.arena, self.index) = (vec![], vec![]);
         // tuplesort_merge_order(): so many runs at a time, neighbors first
-        let order = (self.limit / BUFFER).clamp(6, 500);
+        let order = (self.limit / CHUNK).clamp(6, 500);
         while self.runs.len() > order {
             let mut runs = std::mem::take(&mut self.runs).into_iter();
             loop {
-                let some: Vec<RowFile> = runs.by_ref().take(order).collect();
+                let some: Vec<TempFile> = runs.by_ref().take(order).collect();
                 if some.is_empty() {
                     break;
                 }
-                let mut f = RowFile::create()?;
-                merge(&self.by, some, &mut |r| {
-                    f.push(&r)?;
+                let mut f = TempFile::create()?;
+                self.merge(some, &mut |r| {
+                    f.write(&(r.len() as u32).to_le_bytes())?;
+                    f.write(r)?;
                     Ok(true)
                 })?;
-                f.finish()?;
+                f.flush()?;
                 self.runs.push(f);
             }
         }
         self.tape = 0;
-        merge(&self.by, std::mem::take(&mut self.runs), out)
+        let runs = std::mem::take(&mut self.runs);
+        let more = self.merge(runs, &mut |r| out(self.row(r)?))?;
+        self.descs.clear();
+        self.kinds.fill(0);
+        self.keyed = true;
+        Ok(more)
     }
-}
 
-/// mergeonerun()
-fn merge(by: &[SortColumn], runs: Vec<RowFile>, out: &mut Out) -> PgResult<bool> {
-    let chunk = (BUFFER * 8 / runs.len().max(1)).clamp(8192, BUFFER);
-    let mut inputs: Vec<Position> = runs.iter().map(|_| Position::new(chunk)).collect();
-    // a heap of the next row of each run
-    type Next = (u64, Row, usize);
-    let mut heap: Vec<Next> = Vec::with_capacity(runs.len());
-    let less = |a: &Next, b: &Next| a.0.cmp(&b.0).then_with(|| compare(by, &a.1, &b.1)).then(a.2.cmp(&b.2)) == Ordering::Less;
-    fn down(heap: &mut [Next], mut i: usize, less: &impl Fn(&Next, &Next) -> bool) {
-        loop {
+    /// mergeonerun(). What `out` gets are the bytes of the rows
+    fn merge(&self, runs: Vec<TempFile>, out: &mut dyn FnMut(&[u8]) -> PgResult<bool>) -> PgResult<bool> {
+        /// The next row of a run
+        struct Next {
+            input: Position,
+            at: std::ops::Range<usize>,
+            /// if there are no keys
+            row: Row,
+        }
+        impl Next {
+            fn record(&self) -> &[u8] {
+                &self.input.buf[self.at.clone()]
+            }
+        }
+        let chunk = (BUFFER * 8 / runs.len().max(1)).clamp(CHUNK, BUFFER);
+        let mut next: Vec<Next> = runs.iter().map(|_| Next { input: Position::new(chunk), at: 0..0, row: vec![] }).collect();
+        // the start of the next key of a run; None: it is at its end
+        let step = |n: &mut Next, f: &TempFile| -> PgResult<Option<u64>> {
+            let Some(at) = n.input.record(f)? else { return Ok(None) };
+            n.at = at;
+            if !self.keyed {
+                n.row = self.row(n.record())?;
+                return Ok(Some(0));
+            }
+            Ok(Some(first_bytes(key_of(n.record()))))
+        };
+        // a heap of the runs
+        type Head = (u64, usize);
+        let less = |next: &[Next], a: Head, b: Head| {
+            let (x, y) = (&next[a.1], &next[b.1]);
+            let rest = || if self.keyed { key_of(x.record()).cmp(key_of(y.record())) } else { compare(&self.by, &x.row, &y.row) };
+            a.0.cmp(&b.0).then_with(rest).then(a.1.cmp(&b.1)) == Ordering::Less
+        };
+        let down = |next: &[Next], heap: &mut [Head], mut i: usize| loop {
             let mut least = i;
             for c in [2 * i + 1, 2 * i + 2] {
-                if c < heap.len() && less(&heap[c], &heap[least]) {
+                if c < heap.len() && less(next, heap[c], heap[least]) {
                     least = c;
                 }
             }
@@ -846,30 +1161,32 @@ fn merge(by: &[SortColumn], runs: Vec<RowFile>, out: &mut Out) -> PgResult<bool>
             }
             heap.swap(i, least);
             i = least;
-        }
-    }
-    for (i, p) in inputs.iter_mut().enumerate() {
-        if let Some(r) = p.next(&runs[i])? {
-            heap.push((start(by, &r), r, i));
-        }
-    }
-    for i in (0..heap.len() / 2).rev() {
-        down(&mut heap, i, &less);
-    }
-    while let Some((_, _, i)) = heap.first() {
-        let i = *i;
-        let row = match inputs[i].next(&runs[i])? {
-            Some(r) => std::mem::replace(&mut heap[0], (start(by, &r), r, i)).1,
-            None => heap.swap_remove(0).1,
         };
-        if !heap.is_empty() {
-            down(&mut heap, 0, &less);
+        let mut heap: Vec<Head> = Vec::with_capacity(runs.len());
+        for (i, f) in runs.iter().enumerate() {
+            if let Some(k) = step(&mut next[i], f)? {
+                heap.push((k, i));
+            }
         }
-        if !out(row)? {
-            return Ok(false);
+        for i in (0..heap.len() / 2).rev() {
+            down(&next, &mut heap, i);
         }
+        while let Some(&(_, i)) = heap.first() {
+            if !out(next[i].record())? {
+                return Ok(false);
+            }
+            match step(&mut next[i], &runs[i])? {
+                Some(k) => heap[0] = (k, i),
+                None => {
+                    heap.swap_remove(0);
+                }
+            }
+            if !heap.is_empty() {
+                down(&next, &mut heap, 0);
+            }
+        }
+        Ok(true)
     }
-    Ok(true)
 }
 
 #[cfg(test)]
@@ -881,6 +1198,33 @@ mod tests {
     }
 
     /// the same order from memory, from a few runs, and from merges of merges
+    #[test]
+    fn narrow_rows() {
+        let row: Row = (0..9).map(Datum::Int4).collect();
+        let n = Narrow::new(9, Some(&[2, 5]), [7, 2].into_iter());
+        assert_eq!((n.len(), n.place(5), n.place(7)), (3, 1, 2));
+        let small = n.pack(row.clone());
+        assert_eq!(small, vec![Datum::Int4(2), Datum::Int4(5), Datum::Int4(7)]);
+        let back = n.unpack(small);
+        assert!(back.iter().enumerate().all(|(i, d)| *d == if [2, 5, 7].contains(&i) { Datum::Int4(i as i32) } else { Datum::Null }));
+        assert_eq!(back.len(), 9);
+        let n = Narrow::new(9, None, [].into_iter());
+        assert_eq!(n.unpack(n.pack(row.clone())), row);
+        // runs of NULLs in a file
+        let mut f = RowFile::create().unwrap();
+        let mut wide = vec![Datum::Null; 600];
+        (wide[3], wide[300], wide[302]) = (Datum::Int4(3), Datum::Text("x".into()), Datum::Bool(true));
+        for r in [&wide, &back, &row, &vec![]] {
+            f.push(r).unwrap();
+        }
+        assert!(f.size() < 200);
+        let mut r = RowReader::new(f).unwrap();
+        for want in [&wide, &back, &row, &vec![]] {
+            assert_eq!(r.next().unwrap().as_ref(), Some(want));
+        }
+        assert!(r.next().unwrap().is_none());
+    }
+
     #[test]
     fn external_sorts() {
         let by = vec![SortColumn { column: 1, desc: true, nulls_first: true }, SortColumn { column: 0, desc: false, nulls_first: false }];
@@ -902,10 +1246,87 @@ mod tests {
         assert!(runs > 1 && some == all);
         let (many, runs) = sort(28000.0, None);
         assert!(runs > 40 && many == all);
+        // of rows with some columns, and by keys that have no bytes in order
+        let mut s = RowSort::narrow(by.clone(), 28000.0, None, Narrow::new(12, Some(&[2]), [0, 1].into_iter()));
+        let wide = |r: Row| r.into_iter().chain((0..9).map(|_| Datum::Bool(true))).collect::<Row>();
+        rows(20000).into_iter().for_each(|r| s.push(wide(r)).unwrap());
+        let mut i = 0;
+        s.finish(&mut |r| {
+            assert!(r.len() == 12 && r[..3] == all[i] && r[3..].iter().all(Datum::is_null));
+            i += 1;
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(i, 20000);
+        for late in [0, 15000] {
+            let mut s = RowSort::new(by.clone(), 28000.0, None);
+            let value = |i: usize, d: &Datum| match d {
+                Datum::Text(t) if i >= late => Datum::TimeTz(t.len() as i64 * 1000 + t.as_bytes()[1..].iter().fold(0, |a, b| a * 10 + i64::from(*b)), 0),
+                _ => Datum::Null,
+            };
+            let all: Vec<Row> = rows(20000).into_iter().enumerate().map(|(i, r)| vec![r[0].clone(), value(i, &r[1]), r[2].clone()]).collect();
+            all.iter().for_each(|r| s.push(r.clone()).unwrap());
+            let mut want = all;
+            want.sort_by(|a, b| compare(&by, a, b));
+            let mut got = Vec::new();
+            s.finish(&mut |r| {
+                got.push(r);
+                Ok(true)
+            })
+            .unwrap();
+            assert!(got == want);
+        }
         for mem in [1e9, 40000.0] {
             assert_eq!(sort(mem, Some(1500)).0[..1500], all[..1500]);
         }
         assert_eq!(USED.with(|u| u.borrow().load(Atomic::Relaxed)), 0);
+    }
+
+    #[test]
+    fn keys_are_in_order() {
+        let text = |s: &str| Datum::Text(s.into());
+        let num = |s: &str| Datum::Numeric(crate::numeric::Numeric::parse(s).unwrap());
+        let nan = Datum::Float8(f64::NAN);
+        let lists: Vec<Vec<Datum>> = vec![
+            [i32::MIN, -70000, -1, 0, 1, 300, i32::MAX].map(Datum::Int4).into(),
+            [i64::MIN, -1, 0, 255, 256, i64::MAX].map(Datum::Int8).into(),
+            ["", "\u{0}", "\u{0}\u{0}", "\u{0}a", "\u{1}", "a", "a\u{0}", "a\u{0}b", "a\u{1}", "ab", "abcdefghi", "abcdefghj", "é"].map(text).into(),
+            [vec![f64::NEG_INFINITY, -2.5, -0.0, 1e-300, 2.5, f64::INFINITY].into_iter().map(Datum::Float8).collect(), vec![nan]].concat(),
+            ["-Infinity", "-123456789012345678901.5", "-1000000000", "-999999999.9", "-1.5", "-1.05", "-0.000000001", "-0.0000000001", "0", "0.0000000001", "0.05", "0.5", "0.50000000001", "1", "1.000000001", "9", "10", "999999999", "1000000000", "1000000001", "1000000000000000000", "Infinity", "NaN"].map(num).into(),
+            [false, true].map(Datum::Bool).into(),
+        ];
+        for (desc, nulls_first) in [(false, false), (false, true), (true, false), (true, true)] {
+            let k = SortColumn { column: 0, desc, nulls_first };
+            for l in &lists {
+                for a in l.iter().chain([&Datum::Null]) {
+                    for b in l.iter().chain([&Datum::Null]) {
+                        let key = |d: &Datum| {
+                            let mut v = Vec::new();
+                            assert!(put_key(&mut v, d, &k, &mut 0));
+                            // (what comes after it does not matter)
+                            v
+                        };
+                        let (mut x, mut y) = (key(a), key(b));
+                        assert_eq!(x.cmp(&y), sort_cmp(a, b, desc, nulls_first), "{a:?} {b:?} {desc}");
+                        if x != y {
+                            let c = x.cmp(&y);
+                            x.push(255);
+                            y.push(0);
+                            assert_eq!(x.cmp(&y), c, "{a:?} {b:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // equal, however they are written
+        for (a, b) in [("1.0", "1.000"), ("0", "0.00"), ("1000000000.0", "1000000000"), ("-0.10", "-0.1")] {
+            let key = |s: &str| {
+                let mut v = Vec::new();
+                crate::numeric::Numeric::parse(s).unwrap().sort_key(&mut v);
+                v
+            };
+            assert_eq!(key(a), key(b));
+        }
     }
 
     #[test]

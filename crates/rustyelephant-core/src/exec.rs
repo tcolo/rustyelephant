@@ -14,7 +14,7 @@ use crate::catalog::{Catalog, Row};
 use crate::error::{PgError, PgResult, code};
 use crate::hashing::{self, Map, Set};
 use crate::explain::{Instr, Instrumentation, SortInfo, node_key};
-use crate::spill::{RowFile, RowReader, RowSort, SortColumn, Store, StoreReader, sorted_len, tuple_len};
+use crate::spill::{Narrow, RowFile, RowReader, RowSort, SortColumn, Store, StoreReader, sorted_len, tuple_len};
 use crate::pg_err;
 use crate::plan::*;
 use crate::storage::{KeyRange, RowLock, Storage, Txn};
@@ -1401,21 +1401,49 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             Ok(true)
         }),
         // only columns: they move, but for those that are there twice
-        Plan::Project { input, exprs } if exprs.iter().all(|e| matches!(e, BExpr::Column(_))) => {
-            let at = |e: &BExpr| if let BExpr::Column(i) = e { *i } else { unreachable!() };
-            let columns: Vec<(usize, bool)> = exprs.iter().enumerate().map(|(n, e)| (at(e), exprs[n + 1..].contains(e))).collect();
+        Plan::Project { input, exprs } => {
+            /// A column that is not read again moves
+            enum Way {
+                Take(usize),
+                Copy(usize),
+                /// nobody reads it (narrow.rs)
+                Null,
+                Compute,
+            }
+            let way = |(i, e): (usize, &BExpr)| match e {
+                BExpr::Column(c) if exprs[i + 1..].iter().any(|x| *x == BExpr::Column(*c)) => Way::Copy(*c),
+                BExpr::Column(c) => Way::Take(*c),
+                BExpr::Const(Datum::Null) => Way::Null,
+                BExpr::Cast { expr, from, to, .. } if from == to && matches!(**expr, BExpr::Const(Datum::Null)) && !matches!(to, DataType::Domain(..)) => Way::Null,
+                _ => Way::Compute,
+            };
+            let ways: Vec<Way> = exprs.iter().enumerate().map(way).collect();
+            let computed: Vec<usize> = (0..ways.len()).filter(|i| matches!(ways[*i], Way::Compute)).collect();
             run(input, ctx, outer, &mut |mut r| {
-                let pick = |&(i, again): &(usize, bool)| if again { r[i].clone() } else { std::mem::replace(&mut r[i], Datum::Null) };
-                sink(columns.iter().map(pick).collect())
+                let mut o = Vec::with_capacity(exprs.len());
+                if computed.is_empty() {
+                    o.extend(ways.iter().map(|w| match w {
+                        Way::Take(c) => std::mem::replace(&mut r[*c], Datum::Null),
+                        Way::Copy(c) => r[*c].clone(),
+                        Way::Null | Way::Compute => Datum::Null,
+                    }));
+                    return sink(o);
+                }
+                // (first what reads the row)
+                o.resize(exprs.len(), Datum::Null);
+                for &i in &computed {
+                    o[i] = eval(&exprs[i], &r, ctx, outer)?;
+                }
+                for (d, w) in o.iter_mut().zip(&ways) {
+                    match w {
+                        Way::Take(c) => *d = std::mem::replace(&mut r[*c], Datum::Null),
+                        Way::Copy(c) => d.clone_from(&r[*c]),
+                        Way::Null | Way::Compute => {}
+                    }
+                }
+                sink(o)
             })
         }
-        Plan::Project { input, exprs } => run(input, ctx, outer, &mut |r| {
-            let mut o = Vec::with_capacity(exprs.len());
-            for e in exprs {
-                o.push(eval(e, &r, ctx, outer)?);
-            }
-            sink(o)
-        }),
         Plan::DistinctOn { input, keys, sorted: true } => {
             let mut last: Option<Vec<Datum>> = None;
             run(input, ctx, outer, &mut |r| {
@@ -1445,7 +1473,7 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
             // keys that are no columns come after the row
             let by: Vec<Option<usize>> = keys.iter().map(|k| if let BExpr::Column(c) = k.expr { Some(c) } else { None }).collect();
             let work_mem = ctx.memory().0;
-            let start = |width: usize, done: usize| {
+            let start = |narrow: Narrow, width: usize, done: usize| {
                 let mut next = width;
                 let columns = keys.iter().zip(&by).map(|(k, c)| {
                     let column = c.unwrap_or_else(|| {
@@ -1455,7 +1483,13 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                     SortColumn { column, desc: k.desc, nulls_first: k.nulls_first }
                 });
                 let columns: Vec<SortColumn> = columns.collect();
-                RowSort::new(columns, work_mem, bound.map(|n| n.saturating_sub(done).max(1)))
+                RowSort::narrow(columns, work_mem, bound.map(|n| n.saturating_sub(done).max(1)), narrow)
+            };
+            // (the rows of joins are wide)
+            let extra = by.iter().filter(|c| c.is_none()).count();
+            let slim = |n: usize| {
+                let own = by.iter().flatten().copied().chain(n..n + extra);
+                Narrow::new(n + extra, keep.as_ref().map(|k| &k[..]), own)
             };
             let mut sort: Option<RowSort> = None;
             let mut count = ctx.instr.map(|_| SortCount::new(*presorted > 0, bound));
@@ -1508,7 +1542,7 @@ fn run_node(p: &Plan, ctx: &ExecCtx, outer: Option<&Outer>, sink: &mut Sink) -> 
                     c.row(&r, false);
                 }
                 rows += 1;
-                sort.get_or_insert_with(|| start(n, done)).push(r)?;
+                sort.get_or_insert_with(|| start(slim(n), n, done)).push(r)?;
                 Ok(true)
             })?;
             if let (Some(mut c), Some(instr)) = (count, ctx.instr) {
@@ -2372,11 +2406,15 @@ fn exec_agg(p: &Plan, input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &
     // one group at a time: the rows come sorted, or all are of one
     let single = in_order || sets.is_empty() && keys.is_empty();
     let mut now: Option<(Vec<Datum>, Group)> = None;
+    let slim: std::cell::OnceCell<Narrow> = Default::default();
     // a row, of one grouping set if there are several, for later
     let put_off = |later: &mut RowSort, r: &Row, n: usize, all: &mut dyn Iterator<Item = Datum>| {
+        let slim = slim.get_or_init(|| Narrow::new(r.len(), reads.as_ref().map(|k| &k[..]), std::iter::empty()));
         let mut row = Vec::with_capacity(r.len() + 1 + keys.len());
         row.extend_from_slice(r);
         only(&mut row, &reads);
+        let mut row = slim.pack(row);
+        row.reserve_exact(1 + keys.len());
         row.push(Datum::Int4(n as i32));
         row.extend(all);
         later.push(row)
@@ -2455,7 +2493,7 @@ fn exec_agg(p: &Plan, input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &
         if hash_mem.is_finite() && later.is_none() {
             used += crate::memory::used() - before;
             if charged(used, groups.iter().map(Map::len).sum(), own, tuples) > hash_mem {
-                let width = width.get();
+                let width = slim.get_or_init(|| Narrow::new(width.get(), reads.as_ref().map(|k| &k[..]), std::iter::empty())).len();
                 let by = (width..=width + keys.len()).map(|column| SortColumn { column, desc: false, nulls_first: false }).collect();
                 later = Some(RowSort::new(by, hash_mem, None));
             }
@@ -2508,7 +2546,8 @@ fn exec_agg(p: &Plan, input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &
     }
     let Some(mut later) = later.take() else { return Ok(true) };
     // the others, one after the other
-    let width = width.get();
+    let slim = slim.get_or_init(|| Narrow::new(width.get(), None, std::iter::empty()));
+    let width = slim.len();
     let mut now: Option<(Vec<Datum>, Group)> = None;
     let key_of = |k: Vec<Datum>| -> (usize, Key) {
         let n = k[0].as_i64().unwrap_or(0) as usize;
@@ -2516,6 +2555,7 @@ fn exec_agg(p: &Plan, input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &
     };
     let more = later.finish(&mut |mut r| {
         let k = r.split_off(width);
+        let r = slim.unpack(r);
         if now.as_ref().is_some_and(|(have, _)| have.iter().zip(&k).any(|(a, b)| compare_datums(a, b) != Ordering::Equal)) {
             let (k, g) = now.take().expect("tested");
             let (n, k) = key_of(k);
@@ -3674,7 +3714,7 @@ fn hash_join(
     };
     // the rows for one of the left side
     let probe = |table: &mut Hashed, h: u64, mut lr: Row, sink: &mut Sink| -> PgResult<bool> {
-        let mut matched = false;
+        let (mut matched, mut slim) = (false, false);
         let mut next = table.first(h);
         while next != 0 {
             let i = next as usize - 1;
@@ -3687,6 +3727,11 @@ fn hash_join(
                 Some(true) => !more_to_it,
                 None => false,
             };
+            // (others get a copy: not of what nobody reads)
+            if next != 0 && !slim {
+                only(&mut lr, &keep_l);
+                slim = true;
+            }
             // (the last one can have the row itself)
             let mut row = if sure && next == 0 { std::mem::take(&mut lr) } else { vec![] };
             row.reserve_exact(left_width + right_width - row.len());
