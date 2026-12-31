@@ -1033,7 +1033,8 @@ impl Explainer<'_> {
         let key = Arc::as_ptr(plan) as usize;
         let (order, name) = self.subnames.get(&key).cloned().unwrap_or_else(|| (0, "expr".into()));
         let correlated = crate::analyze::is_correlated(plan);
-        let init = !correlated && matches!(kind, SubLinkKind::Scalar | SubLinkKind::MinMax | SubLinkKind::Exists | SubLinkKind::Array | SubLinkKind::RowCompare);
+        // (min() and max() are looked up once each time their query runs)
+        let init = kind == SubLinkKind::MinMax || !correlated && matches!(kind, SubLinkKind::Scalar | SubLinkKind::Exists | SubLinkKind::Array | SubLinkKind::RowCompare);
         let what = if init { "InitPlan" } else { "SubPlan" };
         if self.shown_subs.insert(key) {
             let mut inner: Env = vec![Rc::new(cols.to_vec())];
@@ -1189,6 +1190,18 @@ impl Explainer<'_> {
                 let mut all = Vec::new();
                 a.parts.iter().for_each(|p| crate::planner::scans(&p.plan, &mut all));
                 self.parts.extend(j.order.iter().filter_map(|i| all.get(*i).copied().cloned()));
+            }
+            // (what reads all of them is shown with the names of the first)
+            Plan::Append(a) if a.arms => {
+                for (i, p) in a.parts.iter().enumerate() {
+                    if let Some(r) = part_rel(&p.plan) {
+                        name(self, r);
+                        if i == 0 {
+                            let first = self.named.get(&(Arc::as_ptr(r) as usize)).cloned().unwrap_or_default();
+                            self.named.insert(Arc::as_ptr(&a.rel) as usize, first);
+                        }
+                    }
+                }
             }
             Plan::Append(a) => {
                 match &self.family {

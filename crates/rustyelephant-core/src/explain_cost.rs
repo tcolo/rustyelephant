@@ -927,6 +927,12 @@ impl<'a> Coster<'a> {
         }
         let t = ex.table.as_ref().and_then(|t| self.cat.scanned(t));
         let rel = self.add_rel(own, None);
+        // (nothing is known of the columns of a UNION ALL)
+        if let (None, Some((base, n))) = (t, ex.vars) {
+            for (i, ty) in ex.types.iter().enumerate().take(n) {
+                self.column(base + i, rel, None, ty, false, None);
+            }
+        }
         if let (Some(t), Some((base, _))) = (t, ex.vars) {
             self.columns(t, base, rel, true);
             // (the expressions are in the scans below)

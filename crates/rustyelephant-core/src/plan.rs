@@ -707,6 +707,9 @@ pub struct Append {
     pub merge: bool,
     /// of a partition that has partitions itself, below another Append
     pub within: bool,
+    /// the tables of a UNION ALL (pull_up_simple_union_all()); `rel` has the
+    /// names of the first one's columns
+    pub arms: bool,
 }
 
 /// The tables of a partitionwise join

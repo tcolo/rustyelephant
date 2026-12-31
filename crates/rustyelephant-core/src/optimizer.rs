@@ -89,6 +89,8 @@ pub(crate) fn work_rows() -> f64 {
 fn query_for(q: Query, cat: &Catalog, s: &Settings, limit: f64) -> Query {
     SHARED.with(|m| m.borrow_mut().depth += 1);
     let s = &Settings { secured: has_secured(&q.plan), ..s.clone() };
+    let mut q = q;
+    unions(&mut q.plan, cat);
     let mut q = Query { plan: optimize_with(q.plan, cat, s, &Want { limit, ..Want::default() }).0, columns: q.columns };
     SHARED.with(|m| {
         let mut m = m.borrow_mut();
@@ -99,6 +101,81 @@ fn query_for(q: Query, cat: &Catalog, s: &Settings, limit: f64) -> Query {
     });
     crate::narrow::query(&mut q);
     q
+}
+
+/// pull_up_simple_union_all(): subqueries in FROM that are UNION ALL of
+/// columns of tables become an Append of these
+fn unions(p: &mut Plan, cat: &Catalog) {
+    match p {
+        Plan::SubqueryScan { query, rel } => match union_of_tables(query, cat).filter(|_| !rel.barrier) {
+            Some(made) => *p = made,
+            None => unions(&mut query.plan, cat),
+        },
+        Plan::NestLoop { left, right, .. } | Plan::Lateral { left, right, .. } => {
+            unions(left, cat);
+            unions(right, cat);
+        }
+        Plan::LateralFunction { left: input, .. }
+        | Plan::With { input, .. }
+        | Plan::Filter { input, .. }
+        | Plan::OneTimeFilter { input, .. }
+        | Plan::Agg { input, .. }
+        | Plan::Project { input, .. }
+        | Plan::WindowAgg { input, .. }
+        | Plan::Unique { input, .. }
+        | Plan::DistinctOn { input, .. }
+        | Plan::Sort { input, .. }
+        | Plan::Limit { input, .. }
+        | Plan::LockRows { input, .. }
+        | Plan::Trim { input, .. } => unions(input, cat),
+        _ => {}
+    }
+}
+
+fn union_of_tables(q: &Query, cat: &Catalog) -> Option<Plan> {
+    use crate::ast::SetOp::Union;
+    fn arms<'p>(p: &'p Plan, out: &mut Vec<&'p Plan>) {
+        match p {
+            Plan::SetOp { op: Union, all: true, left, right, .. } => {
+                arms(left, out);
+                arms(right, out);
+            }
+            Plan::Project { input, exprs } if exprs.iter().enumerate().all(|(i, e)| *e == BExpr::Column(i)) && matches!(&**input, Plan::SubqueryScan { query, rel } if rel.alias == "*SELECT*" && query.columns.len() == exprs.len() && matches!(query.plan, Plan::SetOp { op: Union, all: true, .. })) => {
+                let Plan::SubqueryScan { query, .. } = &**input else { unreachable!("tested") };
+                arms(&query.plan, out);
+            }
+            p => out.push(p),
+        }
+    }
+    if !matches!(q.plan, Plan::SetOp { op: Union, all: true, .. }) {
+        return None;
+    }
+    let mut all = Vec::new();
+    arms(&q.plan, &mut all);
+    let width = q.columns.len();
+    let mut parts: Vec<AppendPart> = Vec::new();
+    let mut names = Vec::new();
+    for p in all {
+        let (from, map) = match p {
+            Plan::Project { input, exprs } => (&**input, exprs.iter().map(|e| if let BExpr::Column(c) = e { Some(*c) } else { None }).collect::<Option<Vec<usize>>>()?),
+            p => (p, (0..width).collect()),
+        };
+        // (is_safe_append_member(): without conditions)
+        let Plan::SeqScan { table, rel } = from else { return None };
+        cat.scanned(table).filter(|t| t.partition_by.is_none() && rel.virt.is_none() && !rel.rule)?;
+        if map.len() != width || map.iter().zip(&q.columns).any(|(m, c)| rel.cols.get(*m).is_none_or(|x| x.1 != c.ty)) {
+            return None;
+        }
+        if names.is_empty() {
+            names = map.iter().map(|m| rel.cols[*m].clone()).collect();
+        }
+        // (a number: the same table may be there twice, and nobody reads its
+        // tableoid)
+        parts.push(AppendPart { plan: from.clone(), oid: parts.len() as u32 + 1, map: Some(map), key: vec![] });
+    }
+    let rel = Rel { cols: names, ..Default::default() };
+    let a = Append { parts, rel: std::sync::Arc::new(rel), tag: Tag::Oid, steps: vec![], removed: 0, joined: None, order: vec![], merge: false, within: false, arms: true };
+    Some(Plan::Project { input: Box::new(Plan::Append(Box::new(a))), exprs: (0..width).map(BExpr::Column).collect() })
 }
 
 /// Are there conditions of row-level security in this query (not in those
@@ -150,9 +227,17 @@ fn min_max(input: &Plan, aggs: &[AggSpec], cat: &Catalog, s: &Settings) -> Optio
     while let Plan::Filter { input, .. } = from {
         from = input;
     }
-    if !matches!(from, Plan::SeqScan { table, .. } if cat.scanned(table).is_some()) || aggs.is_empty() || crate::analyze::plan_refs_outer(input, 0) {
+    // (a table, one with others below it, or a UNION ALL of tables)
+    let many = |p: &Plan| matches!(p, Plan::Append(a) if a.joined.is_none() && a.tag == Tag::Oid);
+    let fits = match from {
+        Plan::SeqScan { table, .. } => cat.scanned(table).is_some(),
+        Plan::Project { input, .. } => matches!(&**input, Plan::Append(a) if a.arms),
+        p => many(p),
+    };
+    if !fits || aggs.is_empty() {
         return None;
     }
+    let outer = crate::analyze::plan_refs_outer(input, 0) || aggs.iter().any(|a| a.args.iter().any(|x| crate::analyze::expr_refs_outer(x, 0)));
     // (a disabled scan does not win over one that is not)
     if !s.enable.indexscan && s.enable.seqscan {
         return None;
@@ -167,7 +252,7 @@ fn min_max(input: &Plan, aggs: &[AggSpec], cat: &Catalog, s: &Settings) -> Optio
     let (mut row, mut cost) = (Vec::new(), s.config.cpu_tuple);
     for a in aggs {
         let [arg] = &a.args[..] else { return None };
-        if a.filter.is_some() || !a.order.is_empty() || has_volatile(arg) || has_sublink(arg) || crate::analyze::expr_refs_outer(arg, 0) {
+        if a.filter.is_some() || !a.order.is_empty() || has_volatile(arg) || has_sublink(arg) {
             return None;
         }
         let max = match sort_op(a)? {
@@ -181,6 +266,13 @@ fn min_max(input: &Plan, aggs: &[AggSpec], cat: &Catalog, s: &Settings) -> Optio
             match p {
                 Plan::Filter { input, qual } => Plan::Filter { input: Box::new(own(input)), qual: qual.clone() },
                 Plan::SeqScan { table, rel } => Plan::SeqScan { table: table.clone(), rel: std::sync::Arc::new((**rel).clone()) },
+                Plan::Project { input, exprs } => Plan::Project { input: Box::new(own(input)), exprs: exprs.clone() },
+                Plan::Append(a) => {
+                    let mut a = a.clone();
+                    a.rel = std::sync::Arc::new((*a.rel).clone());
+                    a.parts.iter_mut().for_each(|p| p.plan = own(&p.plan));
+                    Plan::Append(a)
+                }
                 p => p.clone(),
             }
         }
@@ -193,12 +285,16 @@ fn min_max(input: &Plan, aggs: &[AggSpec], cat: &Catalog, s: &Settings) -> Optio
         let sorted = Plan::Sort { input: Box::new(rows), keys: vec![SortKey { expr: BExpr::Column(0), desc: max, nulls_first: max }], presorted: 0, keep: None };
         let p = Plan::Limit { input: Box::new(sorted), limit: Some(BExpr::Const(Datum::Int8(1))), offset: None };
         let columns = vec![OutputColumn { name: "agg_target".into(), ty: a.result_type.clone(), table_oid: None, attnum: None }];
-        let q = optimize_query(Query { plan: p, columns }, cat, &s);
+        let q = Query { plan: p, columns };
+        // (one level further down)
+        let q = if outer { crate::rewrite::deeper(&q, 1) } else { q };
+        let q = optimize_query(q, cat, &s);
         let mut below = &q.plan;
         loop {
             below = match below {
                 Plan::Limit { input, .. } | Plan::Project { input, .. } | Plan::Filter { input, .. } | Plan::OneTimeFilter { input, .. } => input,
                 Plan::IndexScan { order: ScanOrder::Forward | ScanOrder::Backward, .. } => break,
+                Plan::Append(a) if !a.order.is_empty() => break,
                 _ => return None,
             };
         }
@@ -567,7 +663,7 @@ fn by_partition(input: &Plan, group_keys: &[BExpr], aggs: &[AggSpec], cat: &Cata
         let joined = Joined { set: false, tables: g.tables.clone(), columns: vec![], order: vec![], groups: true };
         let rel = Rel { cols: vec![(String::new(), DataType::Text); width], ..Default::default() };
         let merge = !order.is_empty();
-        Plan::Append(Box::new(Append { parts, rel: std::sync::Arc::new(rel), tag: Tag::Oid, steps: vec![], removed: 0, joined: Some(Box::new(joined)), order, merge, within: false }))
+        Plan::Append(Box::new(Append { parts, rel: std::sync::Arc::new(rel), tag: Tag::Oid, steps: vec![], removed: 0, joined: Some(Box::new(joined)), order, merge, within: false, arms: false }))
     };
     let cheapest: Vec<(Plan, Sorted)> = g.parts.iter().map(|p| of(p, &Want { picks: w.picks.clone(), limit: if w.limit < 1.0 { w.limit } else { 0.0 }, ..Want::default() })).collect();
     let mut out = Vec::new();
@@ -869,6 +965,24 @@ fn union(all: bool, left: Plan, right: Plan, by: SetBy, cat: &Catalog, s: &Setti
     arms(right, all, &mut parts);
     let below = Want { limit: if all { w.limit } else { 0.0 }, ..Want::default() };
     let cheapest: Vec<(Plan, Sorted)> = parts.iter().map(|p| optimize_with(p.clone(), cat, s, &below)).collect();
+    // (is_dummy_rel(): arms without rows are left out)
+    fn dummy(p: &Plan) -> bool {
+        match p {
+            Plan::Project { input, .. } | Plan::Filter { input, .. } | Plan::Trim { input, .. } => dummy(input),
+            Plan::OneTimeFilter { qual, .. } => *qual == BExpr::Const(Datum::Bool(false)),
+            _ => false,
+        }
+    }
+    let live: Vec<bool> = cheapest.iter().map(|p| !dummy(&p.0)).collect();
+    let count = live.iter().filter(|l| **l).count();
+    let (cheapest, parts): (Vec<(Plan, Sorted)>, Vec<Plan>) = match count {
+        1 if all => {
+            let i = live.iter().position(|l| *l).expect("counted");
+            return optimize_with(parts.swap_remove(i), cat, s, w);
+        }
+        n if n < 2 => (cheapest, parts),
+        _ => cheapest.into_iter().zip(parts).zip(&live).filter(|p| *p.1).map(|p| p.0).unzip(),
+    };
     let disabled: u32 = cheapest.iter().map(|p| p.1.disabled).sum();
     let mut chain = cheapest.into_iter().map(|p| p.0);
     let first = chain.next().expect("two at least");
@@ -884,7 +998,7 @@ fn union(all: bool, left: Plan, right: Plan, by: SetBy, cat: &Catalog, s: &Setti
         let parts = parts.into_iter().map(|p| AppendPart { plan: p.plan, oid: 0, map: None, key: vec![] }).collect();
         let joined = Joined { set: true, tables: vec![], columns: vec![], order: vec![], groups: false };
         let rel = Rel { cols: vec![(String::new(), DataType::Text); by.width], ..Default::default() };
-        let p = Append { parts, rel: std::sync::Arc::new(rel), tag: Tag::Oid, steps: vec![], removed: 0, joined: Some(Box::new(joined)), order: order.to_vec(), merge: true, within: false };
+        let p = Append { parts, rel: std::sync::Arc::new(rel), tag: Tag::Oid, steps: vec![], removed: 0, joined: Some(Box::new(joined)), order: order.to_vec(), merge: true, within: false, arms: false };
         (Plan::Append(Box::new(p)), disabled, there, whole)
     };
     if all {
@@ -1556,6 +1670,26 @@ pub(crate) fn has_set(e: &BExpr) -> bool {
     found
 }
 
+/// Are its subqueries, if there are any, computed once (and without looking
+/// at WITH queries, which are counted by levels)? contain_subplans()
+fn only_init_plans(e: &BExpr) -> bool {
+    let mut fine = true;
+    e.transform(&mut |x| {
+        if let BExpr::SubLink { plan, .. } = x {
+            fine &= is_steady(x) && {
+                let cte = std::cell::Cell::new(false);
+                crate::rewrite::rewrite_plans(&plan.plan, 0, &|_, _| None, &|p, _| {
+                    cte.set(cte.get() || matches!(p, Plan::CteScan { .. } | Plan::With { .. } | Plan::WorkTableScan { .. }));
+                    None
+                });
+                !cte.get()
+            };
+        }
+        None
+    });
+    fine
+}
+
 /// Merge a condition with the one below it, or move it into the subquery
 /// it reads
 fn move_quals(p: Plan) -> Plan {
@@ -1578,14 +1712,14 @@ fn move_quals(p: Plan) -> Plan {
             }
         }
         // the columns of a join in FROM (those that USING merges)
-        Plan::Project { input, exprs } if matches!(*input, Plan::NestLoop { .. } | Plan::Filter { .. }) && !has_sublink(&qual) && !exprs.iter().any(|e| has_volatile(e) || has_sublink(e) || has_set(e)) => {
+        Plan::Project { input, exprs } if (matches!(*input, Plan::NestLoop { .. } | Plan::Filter { .. }) && !has_sublink(&qual) || matches!(&*input, Plan::Append(a) if a.arms) && only_init_plans(&qual)) && !exprs.iter().any(|e| has_volatile(e) || has_sublink(e) || has_set(e)) => {
             Plan::Project { input: Box::new(move_quals(Plan::Filter { input, qual: crate::rewrite::substitute(&qual, &exprs) })), exprs }
         }
         Plan::SubqueryScan { query, rel } => {
             // subquery_is_pushdown_safe(), qual_is_pushdown_safe(). (One that
             // only selects is part of the query)
             let simple = !rel.barrier && crate::explain::is_simple(&query.plan);
-            let (safe, rest): (Vec<BExpr>, Vec<BExpr>) = conjuncts(&qual).into_iter().cloned().partition(|c| !has_sublink(c) && (simple || !has_volatile(c)) && !(rel.barrier && leaks(c)));
+            let (safe, rest): (Vec<BExpr>, Vec<BExpr>) = conjuncts(&qual).into_iter().cloned().partition(|c| only_init_plans(c) && (simple || !has_volatile(c)) && !(rel.barrier && leaks(c)));
             // one query level down
             let safe = safe
                 .into_iter()

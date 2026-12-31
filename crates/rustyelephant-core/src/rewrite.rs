@@ -496,7 +496,7 @@ impl Target<'_> {
         let rel = Arc::new(Rel { alias: self.alias.clone(), name: t.name.clone(), system: false, cte: false, cols: crate::conflict::columns(t), barrier: false, pulled: 0, virt: None, keep: None, tlist: None, rule: false });
         if only {
             // a partitioned table alone has no rows
-            self.family = Some(Append { parts: vec![], rel, tag: Tag::Key, steps: vec![], removed: 0, joined: None, order: vec![], merge: false, within: false });
+            self.family = Some(Append { parts: vec![], rel, tag: Tag::Key, steps: vec![], removed: 0, joined: None, order: vec![], merge: false, within: false, arms: false });
             return Ok(());
         }
         if let Plan::Append(a) = crate::analyze::expand(cat, info, t, &rel, Tag::Key)? {

@@ -78,6 +78,15 @@ struct Part {
     disabled: u32,
 }
 
+/// The table that a part reads
+fn table_of(p: &Plan) -> Option<&str> {
+    match p {
+        Plan::SeqScan { table, .. } => Some(table),
+        Plan::Filter { input, .. } => table_of(input),
+        _ => None,
+    }
+}
+
 /// create_join_clause(): what follows from an equivalence class is made
 /// anew for a partition. Its column comes first if an index has it (`own`),
 /// otherwise last
@@ -141,7 +150,7 @@ fn member(cat: &Catalog, a: &Append, j: usize) -> (Plan, Vec<BExpr>) {
         Arc::make_mut(&mut rel).name = t.name.clone();
     }
     let parts = a.parts.iter().filter(|p| step.is_some_and(|t| t.below[j].contains(&p.oid))).cloned().collect();
-    let sub = Append { parts, rel, tag: a.tag, steps, removed: 0, joined: None, order: vec![], merge: false, within: true };
+    let sub = Append { parts, rel, tag: a.tag, steps, removed: 0, joined: None, order: vec![], merge: false, within: true, arms: false };
     (Plan::Append(Box::new(sub)), (0..=width).map(BExpr::Column).collect())
 }
 
@@ -446,7 +455,15 @@ impl<'a> Planner<'a> {
             }
             k.origin[from + c] = e.clone();
         }
-        let quals = s.quals.iter().map(|q| substitute(q, &k.origin)).collect();
+        let mut quals: Vec<BExpr> = s.quals.iter().map(|q| substitute(q, &k.origin)).collect();
+        // (the conditions of an arm of UNION ALL)
+        let plan = match plan {
+            Plan::Filter { input, qual } => {
+                quals.splice(0..0, conjuncts(&qual).into_iter().map(|q| q.map_columns(&|c| c + to)));
+                *input
+            }
+            p => p,
+        };
         k.leaves[leaf] = Leaf { plan, width: own, offset: to, quals, order: vec![] };
         let here = bit(leaf);
         for (i, c) in self.classes[..k.known].iter().enumerate() {
@@ -535,7 +552,7 @@ impl<'a> Planner<'a> {
         }
         let leaf = inner.trailing_zeros() as usize;
         let Some(s) = &self.sources[leaf] else { return vec![] };
-        let indexed = |p: &AppendPart| matches!(&p.plan, Plan::SeqScan { table, .. } if self.cat.scanned(table).is_some_and(|t| t.pk_columns().is_some() || !t.indexes.is_empty()));
+        let indexed = |p: &AppendPart| table_of(&p.plan).and_then(|t| self.cat.scanned(t)).is_some_and(|t| t.pk_columns().is_some() || !t.indexes.is_empty());
         if !on.iter().any(|q| q.rels & inner != 0 && q.rels & outer != 0) || !s.append.parts.iter().any(|p| s.live.contains(&p.oid) && indexed(p)) || s.quals.iter().any(optimizer::has_sublink) {
             return vec![];
         }
@@ -716,7 +733,12 @@ impl<'a> Planner<'a> {
                     optimizer::filter(Plan::IndexScan { table: table.clone(), index: c.name.clone(), ranges, rel, order, only }, quals)
                 }
             };
-            parts.push(match source.parts.iter().find(|p| p.oid == t.table.oid) {
+            // (without partitions, a part is known by its number)
+            let part = match (source.steps.is_empty(), &route[..]) {
+                (true, [k]) => self.kids[*k].picked[s.leaf].and_then(|j| source.parts.get(j)),
+                _ => source.parts.iter().find(|p| p.oid == t.table.oid),
+            };
+            parts.push(match part {
                 Some(s) => AppendPart { plan, ..s.clone() },
                 None => AppendPart { plan, oid: 0, map: None, key: vec![] },
             });
@@ -731,7 +753,7 @@ impl<'a> Planner<'a> {
             step.quals = step.quals.iter().map(deeper).collect();
             step.quals.extend(asked.iter().map(|q| q.map_columns(&|i| step.map.as_ref().map_or(i, |m| m[i]))));
         }
-        let plan = Plan::Append(Box::new(Append { parts, rel: source.rel.clone(), tag: source.tag, steps, removed: 0, joined: None, order: vec![], merge: false, within: false }));
+        let plan = Plan::Append(Box::new(Append { parts, rel: source.rel.clone(), tag: source.tag, steps, removed: 0, joined: None, order: vec![], merge: false, within: false, arms: source.arms }));
         let columns = (l.offset..l.offset + l.width).map(|c| crate::plan::OutputColumn { name: String::new(), ty: self.types[c].clone(), table_oid: None, attnum: None }).collect();
         (crate::plan::Query { plan, columns }, s.parts.iter().map(|p| p.1.loops).collect())
     }
@@ -885,7 +907,7 @@ impl<'a> Planner<'a> {
     pub(super) fn ordered_leaf(&mut self, i: usize, rel: &mut Rel) {
         let s = self.sources[i].as_ref().expect("a table with others below");
         let wanted = !self.order.is_empty() || self.classes.iter().any(|c| c.merged.is_none() && c.members.len() > 1 && c.members.iter().any(|m| m.1 & bit(i) != 0));
-        let indexed = |p: &AppendPart| matches!(&p.plan, Plan::SeqScan { table, .. } if self.cat.scanned(table).is_some_and(|t| t.pk_columns().is_some() || !t.indexes.is_empty()));
+        let indexed = |p: &AppendPart| table_of(&p.plan).and_then(|t| self.cat.scanned(t)).is_some_and(|t| t.pk_columns().is_some() || !t.indexes.is_empty());
         if !wanted || !s.append.parts.iter().any(|p| s.live.contains(&p.oid) && indexed(p)) {
             return;
         }
@@ -1114,7 +1136,7 @@ impl<'a> Planner<'a> {
         };
         let joined = Joined { set: false, tables, columns: columns.iter().map(of).collect(), order: place, groups: false };
         let order = self.sort_keys(keys, rels, &columns);
-        (Plan::Append(Box::new(Append { parts, rel: Arc::new(rel), tag: Tag::Oid, steps: vec![], removed: 0, joined: Some(Box::new(joined)), order, merge, within: false })), columns)
+        (Plan::Append(Box::new(Append { parts, rel: Arc::new(rel), tag: Tag::Oid, steps: vec![], removed: 0, joined: Some(Box::new(joined)), order, merge, within: false, arms: false })), columns)
     }
 
     /// The same for the partitions of one table
@@ -1129,7 +1151,11 @@ impl<'a> Planner<'a> {
                 Plan::SeqScan { table, .. } => self.cat.scanned(table).map(|t| t.oid),
                 _ => None,
             };
-            parts.push(match source.parts.iter().find(|p| Some(p.oid) == table) {
+            let part = match (source.steps.is_empty(), &route[..]) {
+                (true, [k]) => self.kids[*k].picked[i].and_then(|j| source.parts.get(j)),
+                _ => source.parts.iter().find(|p| Some(p.oid) == table),
+            };
+            parts.push(match part {
                 Some(s) => AppendPart { plan, ..s.clone() },
                 // (it has partitions itself)
                 None => AppendPart { plan, oid: 0, map: None, key: vec![] },
@@ -1140,7 +1166,7 @@ impl<'a> Planner<'a> {
         let columns: Vec<usize> = (l.offset..l.offset + l.width).collect();
         let order = if parts.len() > 1 { self.sort_keys(keys, bit(i), &columns) } else { vec![] };
         let steps = now.first().map_or(vec![], |a| a.steps.clone());
-        (Plan::Append(Box::new(Append { parts, rel: source.rel.clone(), tag: source.tag, steps, removed: 0, joined: None, order, merge, within: false })), columns)
+        (Plan::Append(Box::new(Append { parts, rel: source.rel.clone(), tag: source.tag, steps, removed: 0, joined: None, order, merge, within: false, arms: source.arms })), columns)
     }
 
     /// The places in the range table of what `scans()` finds
