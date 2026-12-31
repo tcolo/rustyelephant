@@ -443,6 +443,15 @@ pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, S
         }
         Plan::Limit { input, limit, offset } => {
             let (input, sorted) = optimize_with(*input, cat, s, &Want { limit: rows_wanted(&limit, &offset, w.limit), ..w.clone() });
+            // limit_needed(): OFFSET 0 only keeps the subquery as it is
+            let nothing = |e: &Option<BExpr>, zero: bool| match e.as_ref().map(constant) {
+                None | Some(BExpr::Const(Datum::Null)) => true,
+                Some(BExpr::Const(d)) => zero && d.as_i64() == Some(0),
+                _ => false,
+            };
+            if nothing(&limit, false) && nothing(&offset, true) {
+                return (input, sorted);
+            }
             return (Plan::Limit { input: Box::new(input), limit, offset }, sorted);
         }
         Plan::SetOp { op: crate::ast::SetOp::Union, all, left, right, by } => return union(all, *left, *right, by, cat, s, w),
@@ -696,6 +705,10 @@ fn by_partition(input: &Plan, group_keys: &[BExpr], aggs: &[AggSpec], cat: &Cata
 
 fn aggregate_all(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, aggs: Vec<AggSpec>, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, Sorted) {
     let n = group_keys.len();
+    // create_degenerate_grouping_paths(): one row, whatever the input has
+    if n == 0 && sets.is_empty() && aggs.is_empty() {
+        return (Plan::ValuesScan { rows: vec![vec![]] }, Sorted { keys: w.order.len(), ..Default::default() });
+    }
     // int8inc_support(): count(x) of what is never NULL counts the rows
     let mut aggs = aggs;
     if aggs.iter().any(|a| a.def.aggfnoid == 2147 && !a.distinct && a.order.is_empty()) {
@@ -1578,7 +1591,10 @@ pub(crate) fn width_of(p: &Plan) -> Option<usize> {
         Plan::Trim { width, .. } => *width,
         Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::LockRows { input, .. } | Plan::OneTimeFilter { input, .. } | Plan::With { input, .. } => width_of(input)?,
         Plan::FunctionScan { rel, .. } | Plan::Values { rel, .. } | Plan::CteScan { rel, .. } => rel.cols.len(),
-        Plan::NestLoop { left_width, right_width, .. } => left_width + right_width,
+        Plan::NestLoop { left_width, right_width, .. } | Plan::Lateral { left_width, right_width, .. } => left_width + right_width,
+        Plan::PartNestLoop(j) => j.left_width + j.right_width,
+        Plan::LateralFunction { left, width, .. } => width_of(left)? + width,
+        Plan::ValuesScan { rows } => rows.first()?.len(),
         Plan::Project { exprs, .. } => exprs.len(),
         Plan::Filter { input, .. } => width_of(input)?,
         _ => return None,

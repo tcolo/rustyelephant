@@ -960,6 +960,137 @@ pub fn map_lateral(p: &Plan, limit: usize, f: &dyn Fn(usize) -> BExpr) -> Plan {
     }
 }
 
+/// Where the columns that LATERAL items read are numbered from, in a plan
+/// that the join planner has not found a place for yet. Such a reference is
+/// one to the query above, as it will be when the item runs below a join
+const MARK: usize = 1 << 40;
+
+/// The column that a reference is marked with. (Those of a planner further
+/// out have a higher number, see hide_marks())
+fn mark_of(index: usize) -> Option<usize> {
+    index.checked_sub(MARK).filter(|c| *c < MARK)
+}
+
+/// The plan of an item for the planner of its own subqueries, to which these
+/// references are like others to the queries around it; and back
+pub(crate) fn hide_marks(p: &Plan, hide: bool) -> Plan {
+    rewrite_plan(p, 0, &|x, _| match x {
+        BExpr::OuterColumn { levels_up, index } if hide && *index >= MARK => Some(BExpr::OuterColumn { levels_up: *levels_up, index: index + MARK }),
+        BExpr::OuterColumn { levels_up, index } if !hide && *index >= 2 * MARK => Some(BExpr::OuterColumn { levels_up: *levels_up, index: index - MARK }),
+        _ => None,
+    })
+}
+
+/// An expression over the columns of the join planner, for the plan of an
+/// item that reads them
+pub(crate) fn mark(e: &BExpr) -> BExpr {
+    rewrite_row(e, &|x, depth| match x {
+        BExpr::Column(i) if depth == 0 => Some(marked(*i)),
+        BExpr::OuterColumn { levels_up, index } if depth > 0 && *levels_up == depth => Some(BExpr::OuterColumn { levels_up: depth + 1, index: MARK + index }),
+        _ => None,
+    })
+}
+
+pub(crate) fn marked(column: usize) -> BExpr {
+    BExpr::OuterColumn { levels_up: 1, index: MARK + column }
+}
+
+/// The opposite, for an expression that became one of the joins
+pub(crate) fn unmark(e: &BExpr) -> BExpr {
+    rewrite_row(e, &|x, depth| match x {
+        BExpr::OuterColumn { levels_up, index } if mark_of(*index).is_some() && *levels_up == depth + 1 => Some(match depth {
+            0 => BExpr::Column(index - MARK),
+            _ => BExpr::OuterColumn { levels_up: depth, index: index - MARK },
+        }),
+        _ => None,
+    })
+}
+
+/// The plan of a LATERAL subquery that becomes a part of the query around
+/// it: `row` is what it sees
+pub(crate) fn raise(p: &Plan, row: &[BExpr]) -> Plan {
+    rewrite_plan(p, 0, &|x, depth| match x {
+        BExpr::OuterColumn { levels_up, index } if *levels_up == depth + 1 && *index < MARK => Some(row.get(*index).map_or(BExpr::Const(Datum::Null), |e| sink(&mark(e), depth))),
+        BExpr::OuterColumn { levels_up, index } if *levels_up > depth => Some(BExpr::OuterColumn { levels_up: levels_up - 1, index: *index }),
+        _ => None,
+    })
+}
+
+/// The plan of a subquery in a condition over the columns of the join
+/// planner, for a scan of it that reads them
+pub(crate) fn mark_query(p: &Plan) -> Plan {
+    rewrite_plan(p, 1, &|x, depth| match x {
+        BExpr::OuterColumn { levels_up, index } if *levels_up == depth && *index < MARK => Some(BExpr::OuterColumn { levels_up: depth + 1, index: MARK + index }),
+        _ => None,
+    })
+}
+
+/// The columns that an item reads, in the order that it names them
+pub(crate) fn marks(p: &Plan) -> Vec<usize> {
+    let seen = std::cell::RefCell::new(Vec::new());
+    rewrite_plan(p, 0, &|x, depth| {
+        if let BExpr::OuterColumn { levels_up, index } = x
+            && mark_of(*index).is_some()
+            && *levels_up == depth + 1
+            && !seen.borrow().contains(&(index - MARK))
+        {
+            seen.borrow_mut().push(index - MARK);
+        }
+        None
+    });
+    seen.into_inner()
+}
+
+/// The columns of the query above that a query reads
+pub(crate) fn outer_refs(p: &Plan) -> std::collections::BTreeSet<usize> {
+    let seen = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    rewrite_plan(p, 0, &|x, depth| {
+        if let BExpr::OuterColumn { levels_up, index } = x
+            && *levels_up == depth + 1
+        {
+            seen.borrow_mut().insert(*index);
+        }
+        None
+    });
+    seen.into_inner()
+}
+
+/// The same item where those columns are other expressions
+pub(crate) fn move_marks(p: &Plan, f: &dyn Fn(usize) -> BExpr) -> Plan {
+    rewrite_plan(p, 0, &|x, depth| match x {
+        BExpr::OuterColumn { levels_up, index } if mark_of(*index).is_some() && *levels_up == depth + 1 => Some(sink(&mark(&f(index - MARK)), depth)),
+        _ => None,
+    })
+}
+
+/// The inner side of a join, as a query below it: the columns of the outer
+/// side that it reads are found there. Those of joins further out stay
+/// marked
+pub(crate) fn under(p: &Plan, left: &[usize]) -> Plan {
+    let leaf = |x: &BExpr, depth: usize| match x {
+        BExpr::OuterColumn { levels_up, index } if *levels_up > depth => Some(match mark_of(*index).and_then(|c| left.iter().position(|l| *l == c)) {
+            Some(i) => BExpr::OuterColumn { levels_up: depth + 1, index: i },
+            None => BExpr::OuterColumn { levels_up: levels_up + 1, index: *index },
+        }),
+        _ => None,
+    };
+    let node = |p: &Plan, depth: usize| match p {
+        Plan::CteScan { id, up, correlated, rows, rel } if *up > depth => Some(Plan::CteScan { id: *id, up: up + 1, correlated: *correlated, rows: *rows, rel: rel.clone() }),
+        _ => None,
+    };
+    rewrite_plans(p, 0, &leaf, &node)
+}
+
+/// Does a plan read a WITH query from further out?
+pub(crate) fn reads_with(p: &Plan) -> bool {
+    let found = std::cell::Cell::new(false);
+    rewrite_plans(p, 0, &|_, _| None, &|p, depth| {
+        found.set(found.get() || matches!(p, Plan::CteScan { up, .. } if *up > depth) || matches!(p, Plan::WorkTableScan { .. }));
+        None
+    });
+    found.get()
+}
+
 /// The columns that the lateral references of a FROM item's plan are to
 pub fn lateral_columns(p: &Plan) -> std::collections::BTreeSet<usize> {
     let seen = std::cell::RefCell::new(std::collections::BTreeSet::new());

@@ -135,6 +135,28 @@ pub(crate) fn fold(e: &BExpr, known: Known) -> BExpr {
                     _ => BExpr::Func { func: ScalarFunc::Coalesce, args: new, ty: ty.clone() },
                 }
             }
+            BExpr::Case { whens, else_expr } => {
+                let mut new = Vec::new();
+                let mut last = else_expr.as_ref().map(|x| f(x));
+                for (c, x) in whens {
+                    match f(c) {
+                        BExpr::Const(Datum::Bool(false) | Datum::Null) => {}
+                        // (those after it are never looked at)
+                        BExpr::Const(Datum::Bool(true)) => {
+                            last = Some(f(x));
+                            break;
+                        }
+                        c => new.push((c, f(x))),
+                    }
+                }
+                if new.len() == whens.len() {
+                    return None;
+                }
+                match (new.is_empty(), last) {
+                    (true, last) => last.unwrap_or(BExpr::Const(Datum::Null)),
+                    (false, last) => BExpr::Case { whens: new, else_expr: last.map(Box::new) },
+                }
+            }
             _ => return None,
         })
     })

@@ -410,6 +410,8 @@ struct Ex {
     cte: Option<String>,
     /// an index scan for each row of the outer side
     looked_up: bool,
+    /// a LATERAL item, or Memoize over one
+    lateral: bool,
     /// for so many, if that is known (Plan::IndexNestLoop)
     loops: Option<f64>,
     /// what the parts of an Append check that is looked up: conditions of
@@ -1483,7 +1485,9 @@ impl Explainer<'_> {
     fn child(&mut self, p: &Plan, env: &Env) -> (Ex, Vec<Node>) {
         let s = self.plan(p, env);
         let mut s = self.settle(s);
-        let out = s.out.iter().cloned().map(below).collect();
+        // (a value from further out is computed there, too)
+        let given = |n: Node| if matches!(n, Node::Var { levels_up: 1.., .. }) { Node::Below(Box::new(n)) } else { below(n) };
+        let out = s.out.iter().cloned().map(given).collect();
         s.ex.output = s.out;
         (s.ex, out)
     }
@@ -1880,6 +1884,9 @@ impl Explainer<'_> {
                 if matches!(rows[0].first(), Some(BExpr::SubLink { kind: SubLinkKind::MinMax, .. })) {
                     ex.props.push(("Replaces", Prop::Text("MinMaxAggregate".into())));
                 }
+                if rows[0].is_empty() {
+                    ex.props.push(("Replaces", Prop::Text("Aggregate".into())));
+                }
                 self.take_subs(&mut ex);
                 shown(ex, out)
             }
@@ -2106,10 +2113,17 @@ impl Explainer<'_> {
                         r
                     }
                 } else if hash.is_empty() {
-                    Self::join_name(&mut ex, "Nested Loop", *join);
+                    // (without conditions, a merge join is the same)
+                    if *join == JoinType::Full && rest.is_empty() && matches!(method, Method::Loop { .. }) {
+                        ex.sname = "Merge Join";
+                        Self::join_name(&mut ex, "Merge", *join);
+                    } else {
+                        Self::join_name(&mut ex, "Nested Loop", *join);
+                    }
                     // kept in memory; the rows of these are already
                     let keep = match method {
-                        Method::Loop { keep, .. } => *keep,
+                        // (ExecSupportsMarkRestore(): an index is read again)
+                        Method::Loop { keep, .. } => *keep && !(ex.sname == "Merge Join" && matches!(r.sname, "Index Scan" | "Index Only Scan" | "Sort")),
                         _ => !matches!(r.sname, "Result" | "Function Scan" | "Values Scan"),
                     };
                     if !keep {
@@ -2284,7 +2298,8 @@ impl Explainer<'_> {
                 let bare: Vec<Node> = out.iter().map(|n| if let Node::Below(x) = n { (**x).clone() } else { n.clone() }).collect();
                 inner.given = j.given.iter().flat_map(conjuncts).map(|c| self.expr(c, &bare, env)).collect();
                 inner.given_rows = j.rows;
-                inner.looked_up = true;
+                let lateral = j.given.is_none() && j.loops.is_empty();
+                inner.looked_up = !lateral;
                 if j.loops.len() == 1 {
                     inner.loops = Some(j.loops[0]);
                 }
@@ -2293,7 +2308,7 @@ impl Explainer<'_> {
                     let output = inner.output.iter().cloned().map(below).collect();
                     let cached = m.keys.iter().map(|k| self.expr(k, &inside[0], env)).collect();
                     inner.looked_up = false;
-                    inner = Ex { children: vec![inner], output, projects: false, looked_up: true, cached, binary: m.binary, key: node_key(p) + 2, ..Ex::new("Memoize", p) };
+                    inner = Ex { children: vec![inner], output, projects: false, looked_up: true, lateral, cached, binary: m.binary, key: node_key(p) + 2, ..Ex::new("Memoize", p) };
                 }
                 let mut ex = Ex::new("Nested Loop", p);
                 Self::join_name(&mut ex, "Nested Loop", j.join);

@@ -164,7 +164,7 @@ Different from PostgreSQL: when several generated columns depend on one that is 
 - **LATERAL:** a subquery or function in FROM can use the items before it, with `CROSS JOIN`, `JOIN ... ON`, `LEFT JOIN` and a comma, in any nesting, in views and in the FROM and USING of UPDATE, DELETE and MERGE. References that are not allowed (from a RIGHT or FULL JOIN, or without the word LATERAL) fail with PostgreSQL's errors and hints. A simple LATERAL subquery becomes an ordinary join, so it can use a hash join or an index; the others run once for each row of the left side.
 - **Set-returning functions** can be anywhere in a select list, ORDER BY, GROUP BY and DISTINCT ON: `generate_series(1, 3) * 10`, `(jsonb_each(j)).key`, `f(unnest(a))`, also in `INSERT ... VALUES` with one row. Calls at the same depth run in lockstep, and those in the arguments of another one run first, as in PostgreSQL's ProjectSet. Where a set makes no sense (WHERE, CASE, COALESCE, aggregates, ...) the errors are PostgreSQL's.
 - **Rows and subqueries:** `(a, b) IN (SELECT ...)`, `NOT IN`, `op ANY` and `op ALL` with any operator (`<`, `LIKE`, `~`, ...), and `(a, b) = (SELECT ...)`, with SQL's rules for NULLs. `IN` and `= ANY` look the rows up in a hash table when the subquery does not use the outer row.
-- **Not yet:** repeated runs of a LATERAL subquery with the same values are not remembered (PostgreSQL's Memoize).
+- **Plans:** LATERAL items take part in the choice of the join order. Conditions go into them, what they return is kept for rows with the same values (Memoize), and those that only select become part of the query. An `IN` over a subquery that reads the row is a semi-join, too.
 
 ## GROUPING SETS and aliases for joins
 
@@ -728,6 +728,8 @@ The planner compares what the possible plans would cost, with PostgreSQL's formu
 - **`min()` and `max()`** of a table, of its partitions or of tables with `UNION ALL` read the first value of an index, if there is one; so they do in correlated subqueries.
 - **`UNION ALL` of tables** in FROM or in a view is looked up, ordered and joined by the indexes of its tables. Arms with their own WHERE or with expressions are planned on their own: conditions move into them, but not lookups from a join or an order.
 - **`UNION`, `INTERSECT` and `EXCEPT`** use a hash table, or sort and merge, whichever costs less.
+- **Constants:** a subquery without FROM, or a VALUES list with one row, becomes part of the query. `USING (x)` or `COALESCE(a.x, b.x)` of a full join with a constant is looked up on both sides.
+- **An OR over several tables** also limits each of them, if every arm says something of it.
 - **Joins that change nothing** are left out: a left join of which nothing is read and that has a match at most, and a join of a table with itself by a unique key.
 - **Nested loops** look rows up in an index by `=`, by `<`, `>` and BETWEEN, or both. With **Memoize** they keep what they found, up to `hash_mem`, for later rows with the same values.
 - **Incremental sorts:** if the rows come in the order of the first keys, from an index, a sorted subquery or a join, only the groups with the same first keys are sorted. ORDER BY with LIMIT then stops early.
@@ -806,7 +808,7 @@ EXPLAIN shows the plan that runs, in PostgreSQL's words, with conditions, sort a
 - **Windows** stop at conditions like `row_number() OVER (...) <= 3` (`Run Condition`), and conditions on columns that all windows are partitioned by are checked before the window.
 - **`GROUP BY`** leaves out columns that depend on a unique index of the others, and `count(x)` of a column that is never NULL counts rows.
 - **`NOT IN`** becomes an anti join where neither side can be NULL, by `NOT NULL` columns or the conditions of the subquery. Conditions with volatile functions are checked at the table whose columns they use, behind its row-security conditions.
-- **Differences from PostgreSQL's plans:** there are no parallel plans or combinations of several indexes (BitmapAnd, BitmapOr). Memoize is used for index lookups only, not for LATERAL subqueries, and a UNION is not sorted. A join of a table with itself by a unique index on expressions stays. `IN` over a correlated subquery with LIMIT, DISTINCT or aggregates, and the subqueries of UPDATE and DELETE, stay subplans. Grouping sets are always hashed. Rows are not grouped before a join (eager aggregation), an index is not used by a condition on its second key only (skip scans), and GROUP BY keeps columns that the primary key makes superfluous. The rows of a table with a primary key are stored in its order, so the correlation of a column, and with it the cost of an index scan, can differ from PostgreSQL's, whose rows are in the order they were inserted.
+- **Differences from PostgreSQL's plans:** there are no parallel plans or combinations of several indexes (BitmapAnd, BitmapOr). A join of a table with itself by a unique index on expressions stays. The subqueries of UPDATE and DELETE stay subplans. Grouping sets are always hashed. Rows are not grouped before a join (eager aggregation), an index is not used by a condition on its second key only (skip scans), and GROUP BY keeps columns that the primary key makes superfluous. The rows of a table with a primary key are stored in its order, so the correlation of a column, and with it the cost of an index scan, can differ from PostgreSQL's, whose rows are in the order they were inserted.
 
 ## Statistics
 
@@ -1024,6 +1026,7 @@ python3 tests/driver/trigger_check.py 5433 5440   # notices, deferred triggers, 
 python3 tests/driver/partition_check.py 5433 5440 # partitions between sessions: attach, detach, moving rows, a stress run
 python3 tests/driver/part_lookup_check.py 5433 5440  # random lookups in partitions, and pruning while statements run
 python3 tests/driver/refute_check.py 5433 5440    # random CHECK constraints and conditions, and the tables they leave out
+python3 tests/driver/lateral_check.py 5433 5440   # random queries with LATERAL items below inner and outer joins
 python3 tests/driver/union_all_check.py 5433 5440 # random queries of UNION ALL in FROM and in views
 python3 tests/driver/partwise_check.py 5433 5440  # random joins and groups of partitioned tables, by partition, and their order
 python3 tests/driver/sequence_check.py 5433 5440  # currval/lastval per session, concurrent nextval

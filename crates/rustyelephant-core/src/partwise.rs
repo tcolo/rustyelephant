@@ -95,7 +95,7 @@ fn turned(c: &Rc<Clause>, leaf: usize, own: bool) -> Rc<Clause> {
         (BExpr::Cmp { op: CmpOp::Eq, left, right }, Node::OpExpr { .. }, Some(s)) if (if own { s.right } else { s.left }) == bit(leaf) && s.left_class == s.right_class => {
             let expr = BExpr::Cmp { op: CmpOp::Eq, left: right.clone(), right: left.clone() };
             let sides = Some(Sides { left: s.right, right: s.left, left_class: s.right_class, right_class: s.left_class });
-            Rc::new(Clause { node: c.node.clone(), expr, rels: c.rels, required: c.required, sides, delayed: c.delayed, pushed: c.pushed, cost: c.cost })
+            Rc::new(Clause { node: c.node.clone(), expr, rels: c.rels, required: c.required, sides, delayed: c.delayed, pushed: c.pushed, outer: c.outer, cost: c.cost })
         }
         _ => c.clone(),
     }
@@ -196,6 +196,10 @@ impl Flat<'_> {
         self.columns = columns;
         let new = |e: &BExpr| substitute(e, &origin);
         for (l, q) in self.leaves.iter_mut().zip(quals) {
+            if !l.refs.is_empty() {
+                l.plan = move_marks(&l.plan, &|c| origin[c].clone());
+                l.refs = marks(&l.plan);
+            }
             l.quals = q.iter().map(new).collect();
         }
         (tree.map(&new), out.iter().map(new).collect())
@@ -386,7 +390,7 @@ impl<'a> Planner<'a> {
         let mut columns = 0;
         for (i, l) in self.leaves.iter().enumerate() {
             let more = self.sources[i].iter().flat_map(|s| &s.append.parts).filter_map(|p| optimizer::width_of(&p.plan)).max().unwrap_or(0);
-            leaves.push(Leaf { plan: Plan::Result, width: 0, offset: columns, quals: vec![], order: vec![] });
+            leaves.push(Leaf { plan: Plan::Result, width: 0, offset: columns, quals: vec![], order: vec![], refs: vec![], place: vec![] });
             // (a place that stands for a partition has room for others, too)
             let room = self.leaves.get(i + 1).map_or(self.needed.len(), |n| n.offset) - l.offset;
             origin.extend((0..room).map(|c| BExpr::Column(columns + c)));
@@ -429,6 +433,13 @@ impl<'a> Planner<'a> {
             all: self.all,
             keys: None,
             grouped: None,
+            lateral: vec![0; self.leaves.len()],
+            given: vec![vec![]; self.leaves.len()],
+            implied: vec![],
+            arms: vec![],
+            both: self.both,
+            lost: false,
+            again: HashMap::new(),
             loops: Some(self.loops.clone().unwrap_or_else(|| Rc::new((0..n).map(|l| (0..n).map(|i| self.loop_rows(l, i)).collect()).collect()))),
             leaves,
             known: classes.len(),
@@ -464,7 +475,7 @@ impl<'a> Planner<'a> {
             }
             p => p,
         };
-        k.leaves[leaf] = Leaf { plan, width: own, offset: to, quals, order: vec![] };
+        k.leaves[leaf] = Leaf { plan, width: own, offset: to, quals, order: vec![], refs: vec![], place: vec![] };
         let here = bit(leaf);
         for (i, c) in self.classes[..k.known].iter().enumerate() {
             for (m, x) in c.members.iter().enumerate().filter(|(_, x)| x.1 & here != 0) {
@@ -474,7 +485,7 @@ impl<'a> Planner<'a> {
         }
         for (i, c) in self.clauses.iter().enumerate().filter(|(_, c)| c.rels & here != 0) {
             let expr = substitute(&c.expr, &k.origin);
-            k.clauses[i] = Rc::new(Clause { node: k.node(&expr), expr, rels: c.rels, required: c.required, sides: c.sides, delayed: c.delayed, pushed: c.pushed, cost: c.cost });
+            k.clauses[i] = Rc::new(Clause { node: k.node(&expr), expr, rels: c.rels, required: c.required, sides: c.sides, delayed: c.delayed, pushed: c.pushed, outer: c.outer, cost: c.cost });
         }
         for (i, x) in self.specials.iter().enumerate() {
             k.specials[i].unique = x.unique.as_ref().and_then(|u| u.iter().map(|c| if let BExpr::Column(n) = k.origin[*c] { Some(n) } else { None }).collect());
@@ -530,7 +541,7 @@ impl<'a> Planner<'a> {
                 .map(|c| {
                     let c = turned(c, leaf, true);
                     let expr = substitute(&c.expr, &kid.origin);
-                    Rc::new(Clause { node: kid.node(&expr), expr, rels: c.rels, required: c.required, sides: c.sides, delayed: c.delayed, pushed: c.pushed, cost: c.cost })
+                    Rc::new(Clause { node: kid.node(&expr), expr, rels: c.rels, required: c.required, sides: c.sides, delayed: c.delayed, pushed: c.pushed, outer: c.outer, cost: c.cost })
                 })
                 .collect();
             route.push(k);

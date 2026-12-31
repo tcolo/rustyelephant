@@ -112,7 +112,12 @@ fn plan(p: &mut Plan, need: &Need) {
             let need = and(need, &j.qual);
             let (_, r) = sides(&need, j.left_width);
             let (l, _) = sides(&and(&need, &j.given), j.left_width);
-            plan(&mut j.left, &and(&l, j.memo.iter().flat_map(|m| &m.keys)));
+            let mut l = and(&l, j.memo.iter().flat_map(|m| &m.keys));
+            // (what a LATERAL item reads)
+            if let (Some(l), None) = (&mut l, &j.given) {
+                l.extend(crate::rewrite::outer_refs(&j.right.plan));
+            }
+            plan(&mut j.left, &l);
             plan(&mut j.right.plan, &r);
         }
         Plan::Append(a) => {

@@ -594,7 +594,7 @@ impl<'a> Coster<'a> {
 
     fn result(&mut self, ex: &Ex, input: Cost, target: &[Node]) -> Cost {
         let once = prop(ex, "One-Time Filter");
-        if ex.props.iter().any(|p| p.0 == "Replaces" && !matches!(&p.1, Prop::Text(t) if t == "MinMaxAggregate")) || matches!(once[..], [Node::Const { value: Datum::Bool(false) | Datum::Null, .. }]) {
+        if ex.props.iter().any(|p| p.0 == "Replaces" && !matches!(&p.1, Prop::Text(t) if t == "MinMaxAggregate" || t == "Aggregate")) || matches!(once[..], [Node::Const { value: Datum::Bool(false) | Datum::Null, .. }]) {
             // make_one_rel() of a relation that is known to be empty
             return Cost { startup: 0.0, total: 0.0, rows: 0.0, width: 0 };
         }
@@ -1223,7 +1223,7 @@ impl<'a> Coster<'a> {
         let mut inner_rows = rc.rows;
         let mut clauses: Vec<Node> = Vec::new();
         let mut unindexed = false;
-        if let Some(o) = &outer {
+        if let Some(o) = outer.as_ref().filter(|_| !r.lateral) {
             inner_rows = self.est.rels[*rrels.first().expect("a table")].rows;
             let r = if memo { &r.children[0] } else { &*r };
             let conds = if r.sname == "Bitmap Heap Scan" { prop(&r.children[0], "Index Cond") } else { prop(r, "Index Cond") };
