@@ -56,12 +56,14 @@ pub struct Enable {
     pub distinctkeys: bool,
     pub partwise_join: bool,
     pub partwise_agg: bool,
+    /// partial aggregates below joins
+    pub eager: bool,
     pub pruning: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        let enable = Enable { seqscan: true, indexscan: true, bitmapscan: true, nestloop: true, hashjoin: true, mergejoin: true, material: true, sort: true, indexonlyscan: true, hashagg: true, incsort: true, memoize: true, selfjoin: true, groupkeys: true, distinctkeys: true, partwise_join: false, partwise_agg: false, pruning: true };
+        let enable = Enable { seqscan: true, indexscan: true, bitmapscan: true, nestloop: true, hashjoin: true, mergejoin: true, material: true, sort: true, indexonlyscan: true, hashagg: true, incsort: true, memoize: true, selfjoin: true, groupkeys: true, distinctkeys: true, partwise_join: false, partwise_agg: false, eager: true, pruning: true };
         Settings { secured: false, exact: false, generic: false, exclusion: Default::default(), config: crate::costsize::Config::new(&|_| None), enable, choices: None }
     }
 }
@@ -354,12 +356,23 @@ fn rows_wanted(limit: &Option<BExpr>, offset: &Option<BExpr>, outer: f64) -> f64
 /// wanted
 pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, Sorted) {
     // (what is planned already stays as it is)
-    if matches!(&p, Plan::IndexScan { .. } | Plan::IndexNestLoop { .. } | Plan::PartNestLoop(_)) || matches!(&p, Plan::Append(a) if a.joined.is_some() || !a.order.is_empty()) || matches!(&p, Plan::NestLoop { method, .. } if *method != Method::Auto) {
+    if matches!(&p, Plan::IndexScan { .. } | Plan::IndexNestLoop { .. } | Plan::PartNestLoop(_)) || matches!(&p, Plan::NestLoop { method, .. } if *method != Method::Auto) {
         return (p, Sorted::default());
+    }
+    if let Plan::Append(a) = &p
+        && (a.joined.is_some() || !a.order.is_empty())
+    {
+        let keys = w.order.iter().zip(&a.order).take_while(|(x, y)| x == y).count();
+        return (p, Sorted { keys, ..Default::default() });
     }
     let p = pull_up(move_quals(p));
     if let Some(done) = planner::plan(&p, cat, s, w) {
         return done;
+    }
+    if let Some(e) = &w.eager {
+        // (has_eager() said that there is one: never chosen)
+        let width = width_of(&p).unwrap_or(0) + e.aggs.len();
+        return (Plan::ValuesScan { rows: vec![vec![BExpr::Const(Datum::Null); width]] }, Sorted { disabled: 1 << 20, ..Default::default() });
     }
     let p = match p {
         Plan::SubqueryScan { query, rel } => {
@@ -398,7 +411,7 @@ pub fn optimize_with(p: Plan, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, S
             let order: Vec<SortKey> = w.order.iter().map(|k| SortKey { expr: crate::rewrite::substitute(&k.expr, &exprs), ..k.clone() }).collect();
             let order = if order.iter().all(|k| plain(&k.expr)) { order } else { vec![] };
             let known = !order.is_empty();
-            let below = Want { order, any: w.any, whole: w.whole, limit: if sets && w.limit >= 1.0 { 0.0 } else { w.limit }, columns: read(&exprs), rows: rows_of(&exprs), picks: w.picks.clone() };
+            let below = Want { order, any: w.any, whole: w.whole, limit: if sets && w.limit >= 1.0 { 0.0 } else { w.limit }, columns: read(&exprs), rows: rows_of(&exprs), picks: w.picks.clone(), eager: None };
             let (input, sorted) = optimize_with(*input, cat, s, &below);
             // eval_const_expressions() of the select list
             let columns = match &input {
@@ -634,23 +647,124 @@ fn column(k: &SortKey) -> usize {
 
 /// create_grouping_paths()
 fn aggregate(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, aggs: Vec<AggSpec>, cat: &Catalog, s: &Settings, w: &Want) -> (Plan, Sorted) {
+    // int8inc_support(): count(x) of what is never NULL counts the rows
+    let mut aggs = aggs;
+    if aggs.iter().any(|a| a.def.aggfnoid == 2147 && !a.distinct && a.order.is_empty()) {
+        let columns = crate::simplify::not_null_columns(&input, cat);
+        let known = |c: usize| columns.get(c).copied().unwrap_or(false);
+        for a in aggs.iter_mut().filter(|a| a.def.aggfnoid == 2147 && !a.distinct && a.order.is_empty()) {
+            if a.args.iter().all(|x| crate::simplify::nonnull(x, &known))
+                && let Ok(Some(def)) = crate::node_agg::agg_def(2803, &[])
+            {
+                (a.def, a.args) = (def, vec![]);
+            }
+        }
+    }
     let parts = if s.enable.partwise_agg && sets.is_empty() && !group_keys.is_empty() { by_partition(&input, &group_keys, &aggs, cat, s, w) } else { vec![] };
+    let split = if sets.is_empty() { eager(&input, &group_keys, &aggs, cat, s, w) } else { None };
     let mut best = aggregate_all(input, group_keys, sets, aggs, cat, s, w);
+    if let Some(p) = split {
+        best = better(best, p, w, cat, s);
+    }
     for p in parts {
         best = better(best, p, w, cat, s);
     }
     best
 }
 
+/// Rows with partial aggregates from below a join: what to ask for, if there
+/// is such a plan. The states come after the columns of `input`
+fn eager_want(input: &Plan, group_keys: &[BExpr], aggs: &[AggSpec], cat: &Catalog, s: &Settings, w: &Want) -> Option<Want> {
+    let (others, own): (Vec<&AggSpec>, Vec<&AggSpec>) = aggs.iter().partition(|a| a.split == Split::Column);
+    if !s.enable.eager || group_keys.is_empty() || own.is_empty() || !own.iter().all(|a| planner::splits_small(a)) {
+        return None;
+    }
+    let surplus = useless_keys(input, group_keys, cat);
+    let (extra, keys): (Vec<_>, Vec<_>) = group_keys.iter().enumerate().partition(|(k, _)| surplus.contains(k));
+    let others = extra.into_iter().map(|k| k.1).chain(others.into_iter().flat_map(|a| &a.args)).cloned().collect();
+    let e = planner::Eager { keys: keys.into_iter().map(|k| k.1.clone()).collect(), others, aggs: own.into_iter().cloned().collect() };
+    let columns = Some(e.reads().into_iter().collect());
+    let w = Want { columns, eager: Some(std::sync::Arc::new(e)), ..w.clone() };
+    let plain = pull_up(move_quals(input.clone()));
+    planner::has_eager(&plain, cat, s, &Want { columns: w.columns.clone(), eager: w.eager.clone(), picks: w.picks.clone(), ..Want::default() }).then_some(w)
+}
+
+/// The aggregates that take in the states that partial ones made: the
+/// columns from `next` on
+fn finals(aggs: &[AggSpec], mut next: usize, all: bool) -> Vec<AggSpec> {
+    let finish = |a: &AggSpec| {
+        if a.split == Split::Column && !all {
+            return a.clone();
+        }
+        next += 1;
+        let split = if a.split == Split::Column { Split::Column } else { Split::Final };
+        AggSpec { split, args: vec![BExpr::Column(next - 1)], filter: None, ..a.clone() }
+    };
+    aggs.iter().map(finish).collect()
+}
+
+/// The aggregation of such rows
+fn eager(input: &Plan, group_keys: &[BExpr], aggs: &[AggSpec], cat: &Catalog, s: &Settings, w: &Want) -> Option<(Plan, Sorted)> {
+    let width = width_of(input)?;
+    let w = eager_want(input, group_keys, aggs, cat, s, w)?;
+    Some(aggregate_all(input.clone(), group_keys.to_vec(), vec![], finals(aggs, width, false), cat, s, &w))
+}
+
+/// create_partial_grouping_paths() of a partition: groups with the states of
+/// their aggregates, in the order that is wanted if that is by keys
+fn partial(input: &Plan, group_keys: &[BExpr], aggs: &[AggSpec], cat: &Catalog, s: &Settings, w: &Want) -> (Plan, Sorted) {
+    let part = |a: &AggSpec| if a.split == Split::Column { a.clone() } else { AggSpec { split: Split::Partial, result_type: crate::node_agg::state_type(&a.def), ..a.clone() } };
+    let mut best = aggregate_all(input.clone(), group_keys.to_vec(), vec![], aggs.iter().map(part).collect(), cat, s, w);
+    if let (Some(width), Some(below)) = (width_of(input), eager_want(input, group_keys, aggs, cat, s, w)) {
+        let order = w.order.iter().map(|k| SortKey { expr: crate::rewrite::substitute(&k.expr, group_keys), ..k.clone() }).collect();
+        let (p, sorted) = optimize_with(input.clone(), cat, s, &Want { order, ..below });
+        let mut next = width;
+        let states = aggs.iter().map(|a| {
+            if a.split == Split::Column {
+                return a.args[0].clone();
+            }
+            next += 1;
+            BExpr::Column(next - 1)
+        });
+        let (p, exprs) = over(p, group_keys.iter().cloned().chain(states).collect());
+        best = better(best, (Plan::Project { input: Box::new(p), exprs }, sorted), w, cat, s);
+    }
+    for p in partial_parts(input, group_keys, aggs, cat, s, w) {
+        best = better(best, p, w, cat, s);
+    }
+    best
+}
+
+/// The same for all partitions
+fn partial_parts(input: &Plan, group_keys: &[BExpr], aggs: &[AggSpec], cat: &Catalog, s: &Settings, w: &Want) -> Vec<(Plan, Sorted)> {
+    match parts_of(input, group_keys, aggs, cat, s, w) {
+        Some(g) if g.parts.len() > 1 => appended(&g, group_keys.len(), aggs.len(), s, w, &|picks, w| partial(input, group_keys, aggs, cat, s, &Want { picks: w.picks.iter().cloned().chain([picks.clone()]).collect(), ..w.clone() })),
+        _ => vec![],
+    }
+}
+
+fn parts_of(input: &Plan, group_keys: &[BExpr], aggs: &[AggSpec], cat: &Catalog, s: &Settings, w: &Want) -> Option<planner::Grouped> {
+    let all: Vec<&BExpr> = group_keys.iter().chain(aggs.iter().flat_map(|a| a.args.iter().chain(&a.filter).chain(a.order.iter().map(|k| &k.expr)))).collect();
+    let plain = pull_up(move_quals(input.clone()));
+    planner::grouped(&plain, group_keys, cat, s, &Want { columns: read(all.iter().copied()), rows: rows_of(all.iter().copied()), picks: w.picks.clone(), ..Want::default() }).filter(|g| !g.parts.is_empty())
+}
+
 /// create_partitionwise_grouping_paths(): each partition's groups by
 /// themselves, if no group is in two of them
 fn by_partition(input: &Plan, group_keys: &[BExpr], aggs: &[AggSpec], cat: &Catalog, s: &Settings, w: &Want) -> Vec<(Plan, Sorted)> {
     let n = group_keys.len();
-    let all: Vec<&BExpr> = group_keys.iter().chain(aggs.iter().flat_map(|a| a.args.iter().chain(&a.filter).chain(a.order.iter().map(|k| &k.expr)))).collect();
-    let plain = pull_up(move_quals(input.clone()));
-    let Some(g) = planner::grouped(&plain, group_keys, cat, s, &Want { columns: read(all.iter().copied()), rows: rows_of(all.iter().copied()), picks: w.picks.clone(), ..Want::default() }) else { return vec![] };
-    if g.parts.is_empty() {
-        return vec![];
+    let Some(g) = parts_of(input, group_keys, aggs, cat, s, w) else { return vec![] };
+    if !g.full {
+        // PARTITIONWISE_AGGREGATE_PARTIAL: finished above all of them
+        if !aggs.iter().all(|a| a.split == Split::Column || planner::splits(a)) {
+            return vec![];
+        }
+        let keys: Vec<BExpr> = (0..n).map(BExpr::Column).collect();
+        let finish = |p: Plan| aggregate_all(p, keys.clone(), vec![], finals(aggs, n, true), cat, s, w);
+        // (in the order of the keys, too)
+        let order = columns_in_order(n, w);
+        let sorted = partial_parts(input, group_keys, aggs, cat, s, &Want { picks: w.picks.clone(), order, ..Want::default() });
+        return sorted.into_iter().map(|p| finish(p.0)).collect();
     }
     let of = |picks: &planner::Picks, w: &Want| {
         let picks = w.picks.iter().cloned().chain([picks.clone()]).collect();
@@ -659,7 +773,13 @@ fn by_partition(input: &Plan, group_keys: &[BExpr], aggs: &[AggSpec], cat: &Cata
     if let [one] = &g.parts[..] {
         return vec![of(one, w)];
     }
-    let width = n + aggs.len();
+    appended(&g, n, aggs.len(), s, w, &of)
+}
+
+/// add_paths_to_append_rel(), of what `of` makes of each partition: `n` keys
+/// and the results of `aggs` aggregates
+fn appended(g: &planner::Grouped, n: usize, aggs: usize, s: &Settings, w: &Want, of: &dyn Fn(&planner::Picks, &Want) -> (Plan, Sorted)) -> Vec<(Plan, Sorted)> {
+    let width = n + aggs;
     let append = |plans: Vec<Plan>, order: Vec<SortKey>| {
         let mut parts = Vec::new();
         for plan in plans {
@@ -709,26 +829,16 @@ fn aggregate_all(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, agg
     if n == 0 && sets.is_empty() && aggs.is_empty() {
         return (Plan::ValuesScan { rows: vec![vec![]] }, Sorted { keys: w.order.len(), ..Default::default() });
     }
-    // int8inc_support(): count(x) of what is never NULL counts the rows
-    let mut aggs = aggs;
-    if aggs.iter().any(|a| a.def.aggfnoid == 2147 && !a.distinct && a.order.is_empty()) {
-        let columns = crate::simplify::not_null_columns(&input, cat);
-        let known = |c: usize| columns.get(c).copied().unwrap_or(false);
-        for a in aggs.iter_mut().filter(|a| a.def.aggfnoid == 2147 && !a.distinct && a.order.is_empty()) {
-            if a.args.iter().all(|x| crate::simplify::nonnull(x, &known))
-                && let Ok(Some(def)) = crate::node_agg::agg_def(2803, &[])
-            {
-                (a.def, a.args) = (def, vec![]);
-            }
-        }
-    }
     let surplus = if sets.is_empty() { useless_keys(&input, &group_keys, cat) } else { vec![] };
     let first = if n == 0 && sets.is_empty() { min_max(&input, &aggs, cat, s) } else { None };
     let mut all: Vec<BExpr> = group_keys.clone();
     for a in &aggs {
         all.extend(a.args.iter().chain(&a.filter).chain(a.order.iter().map(|k| &k.expr)).cloned());
     }
-    let columns = read(&all);
+    let mut columns = read(&all);
+    if let (Some(c), Some(e)) = (&mut columns, &w.eager) {
+        c.extend(e.reads());
+    }
     let rows = rows_of(&all);
     let make = |input: Plan, all: Vec<BExpr>, sets: Vec<Vec<usize>>, how: Grouping| {
         let mut all = all.into_iter().map(|e| expr(e, cat, s));
@@ -751,7 +861,7 @@ fn aggregate_all(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, agg
     };
     let ordered = sets.is_empty() && aggs.iter().any(|a| a.distinct || !a.order.is_empty());
     let cheapest = |input: Plan| {
-        let (input, there) = optimize_with(input, cat, s, &Want { columns: columns.clone(), rows: rows.clone(), picks: w.picks.clone(), ..Want::default() });
+        let (input, there) = optimize_with(input, cat, s, &Want { columns: columns.clone(), rows: rows.clone(), picks: w.picks.clone(), eager: w.eager.clone(), ..Want::default() });
         let (input, all) = over(input, all.clone());
         (input, all, there.disabled)
     };
@@ -783,7 +893,7 @@ fn aggregate_all(input: Plan, group_keys: Vec<BExpr>, sets: Vec<Vec<usize>>, agg
     }
     let any = if s.enable.groupkeys { by.len() } else { 0 };
     let sort = |any: usize| {
-        let o = in_order(input.clone(), all.clone(), &order, Want { any, limit, columns: columns.clone(), rows: rows.clone(), picks: w.picks.clone(), ..Want::default() }, cat, s);
+        let o = in_order(input.clone(), all.clone(), &order, Want { any, limit, columns: columns.clone(), rows: rows.clone(), picks: w.picks.clone(), eager: w.eager.clone(), ..Want::default() }, cat, s);
         let keys = |list: &[usize]| list.iter().filter(|k| **k < by.len()).map(|k| column(&by[*k])).collect::<Vec<usize>>();
     let own = keys(&o.keys);
     let there: Vec<SortKey> = o.keys.iter().filter(|k| **k < by.len()).map(|k| by[*k].clone()).collect();

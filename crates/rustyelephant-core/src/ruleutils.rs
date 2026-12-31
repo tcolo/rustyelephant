@@ -205,6 +205,7 @@ fn is_simple_node(node: &Node, parent: &Node, flags: u32) -> bool {
         | Node::NullIfExpr { .. }
         | Node::FuncExpr { .. }
         | Node::Aggref { .. }
+        | Node::Partial(..)
         | Node::GroupingFunc { .. }
         | Node::WindowFunc { .. }
         | Node::CaseExpr { .. } => true,
@@ -490,6 +491,10 @@ impl Ctx {
                 self.buf.push_str("GROUPING(");
                 self.rule_list(args, true);
                 self.buf.push(')');
+            }
+            Node::Partial(x, _) => {
+                self.buf.push_str("PARTIAL ");
+                self.rule_expr(x, false);
             }
             Node::Aggref { aggfnoid, name, direct, args, distinct, order, filter, .. } => {
                 let special = self.agg_as.take();

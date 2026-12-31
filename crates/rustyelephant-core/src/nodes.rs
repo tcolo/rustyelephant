@@ -113,6 +113,9 @@ pub enum Node {
         declared: Vec<u32>,
         ret: u32,
     },
+    /// an Aggref whose result is its state (AGGSPLIT_INITIAL_SERIAL), and
+    /// the type of that
+    Partial(Box<Node>, DataType),
     /// WindowFunc: a window function or an aggregate over a window;
     /// `winref` indexes the query's window definitions. Arguments are not
     /// yet coerced to `declared`
@@ -203,6 +206,7 @@ impl Node {
             Node::SubscriptingRef { container, subs, ty } => Node::SubscriptingRef { container: one(container, f), subs: subs.into_iter().map(|s| s.map(&mut |n| n.map(f))).collect(), ty },
             // the test belongs to the sublink
             n @ (Node::SubLink { .. } | Node::SubValue { .. }) => n,
+            Node::Partial(x, ty) => Node::Partial(one(x, f), ty),
             Node::Aggref { aggfnoid, name, direct, args, order, distinct, filter, declared, ret } => Node::Aggref {
                 aggfnoid,
                 name,
@@ -251,6 +255,7 @@ pub fn expr_type(n: &Node) -> u32 {
         Node::GroupingFunc { .. } => 23,
         Node::Call { .. } => 0,
         Node::Aggref { ret, .. } | Node::WindowFunc { ret, .. } => *ret,
+        Node::Partial(_, ty) => ty.oid(),
         Node::DistinctExpr { .. } | Node::ScalarArrayOpExpr { .. } | Node::BoolExpr { .. } | Node::NullTest { .. } | Node::BooleanTest { .. } | Node::RowCompare { .. } => {
             pgcat::BOOLOID
         }

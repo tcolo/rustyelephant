@@ -2177,11 +2177,16 @@ fn exec_agg(p: &Plan, input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &
                     (Some(c), Some(d)) => c.trans == d.trans && !c.writes && !d.writes,
                     _ => false,
                 };
-                calls && x.transfn_strict == y.transfn_strict && x.trans_type == y.trans_type && x.init == y.init && a.args == b.args && a.distinct == b.distinct && a.filter == b.filter && a.order == b.order && a.within == b.within && a.arg_type == b.arg_type
+                calls && (a.split == Split::Final) == (b.split == Split::Final) && x.transfn_strict == y.transfn_strict && x.trans_type == y.trans_type && x.init == y.init && a.args == b.args && a.distinct == b.distinct && a.filter == b.filter && a.order == b.order && a.within == b.within && a.arg_type == b.arg_type
             };
             aggs[..i].iter().position(same).filter(|_| !a.args.iter().any(crate::optimizer::has_volatile)).unwrap_or(i)
         })
         .collect();
+    // (Agg of the states that partial aggregates made)
+    let advance_one = |a: &AggSpec, g: &mut na::PerGroup, args: &[Datum]| match a.split {
+        Split::Final => na::combine(&a.def, g, &args[0], &a.arg_type, ctx),
+        _ => na::advance(&a.def, g, args, &a.arg_type, ctx),
+    };
     struct Group {
         states: States,
         extra: Option<Box<Extra>>,
@@ -2243,7 +2248,7 @@ fn exec_agg(p: &Plan, input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &
                     }
                     prev = Some(args.clone());
                 }
-                na::advance(&a.def, &mut g.states[i], &args, &a.arg_type, ctx)?;
+                advance_one(a, &mut g.states[i], &args)?;
             }
         }
         let mut row = k.0;
@@ -2262,6 +2267,10 @@ fn exec_agg(p: &Plan, input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &
         for (i, a) in aggs.iter().enumerate() {
             if a.def.set.is_none() {
                 let direct = a.direct.iter().map(|e| eval(e, &row, ctx, outer)).collect::<PgResult<_>>()?;
+                if a.split == Split::Partial {
+                    row[first + i] = na::partial(&g.states[owner[i]]);
+                    continue;
+                }
                 row[first + i] = na::finalize(&a.def, &g.states[owner[i]], direct, &a.arg_type, ctx)?;
             }
         }
@@ -2337,7 +2346,7 @@ fn exec_agg(p: &Plan, input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &
                 }
                 *last = Some(args.clone());
             }
-            return na::advance(&a.def, &mut g.states[i], &args, &a.arg_type, ctx);
+            return advance_one(a, &mut g.states[i], &args);
         }
         // sorted at the end, without the duplicates
         g.extra.as_mut().expect("it sorts its inputs").pending[i].push((sort_vals, args));
@@ -2350,7 +2359,7 @@ fn exec_agg(p: &Plan, input: &Plan, keys: &[BExpr], sets: &[Vec<usize>], aggs: &
                 continue;
             }
             if let ([BExpr::Column(c)], false, true, None) = (a.args.as_slice(), a.distinct, presorted[i] || a.order.is_empty(), &a.filter) {
-                na::advance(&a.def, &mut g.states[i], std::slice::from_ref(&r[*c]), &a.arg_type, ctx)?;
+                advance_one(a, &mut g.states[i], std::slice::from_ref(&r[*c]))?;
             } else if let Some((sort_vals, args)) = input_of(i, r)? {
                 add(g, i, sort_vals, args)?;
             }

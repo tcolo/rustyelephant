@@ -34,7 +34,7 @@ DRIVER = {
     "table_lock_check": [R, O], "row_lock_check": [R, O], "partition_check": [R, O], "read_committed_check": [R, O], "serializable_check": [R, O], "plancache_check": [R, O],
     "index_check": [R, O], "upsert_check": [R, O], "fk_race_check": [R, O],
     # random statements
-    "join_check": [R, O], "plan_check": [R, O, "1"], "partwise_check": [R, O, "1", "300"], "part_lookup_check": [R, O, "1", "400"], "refute_check": [R, O, "1", "600"], "union_all_check": [R, O, "1", "600"], "lateral_check": [R, O, "1", "500"], "bitmap_check": [R, O, "1", "600"], "group_check": [R, O], "aggregate_level_check": [R, O], "frame_check": [R, O],
+    "join_check": [R, O], "plan_check": [R, O, "1"], "partwise_check": [R, O, "1", "300"], "part_lookup_check": [R, O, "1", "400"], "refute_check": [R, O, "1", "600"], "union_all_check": [R, O, "1", "600"], "lateral_check": [R, O, "1", "500"], "bitmap_check": [R, O, "1", "600"], "eager_check": [R, O, "1", "400"], "group_check": [R, O], "aggregate_level_check": [R, O], "frame_check": [R, O],
     "spill_check": [R, O], "index_only_check": [R, O], "column_follow_check": [R, O, "1"], "basic_check": [R, O, "1"],
     "array_check": [R, O, "1"], "geo_check": [R, O, "1"], "include_check": [R, O, "1"], "temporal_check": [R, O, "1"],
     "rule_check": [R, O, "1"], "rule_mix_check": [R, O, "1"], "gin_check": [R, O, "1"], "brin_check": [R, O, "1"], "toast_check": [R, O, "1"], "tsearch_check": [R, O, "1"],

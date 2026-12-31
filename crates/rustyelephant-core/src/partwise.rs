@@ -267,9 +267,7 @@ impl<'a> Planner<'a> {
     pub(super) fn group_parts(&self, top: &Rel, keys: &[BExpr], out: &[BExpr]) -> Option<Grouped> {
         let parts = top.parts.as_ref().filter(|p| !p.failed && p.bounds.is_some() && !top.is_dummy())?;
         let keys: Vec<BExpr> = keys.iter().map(|k| substitute(k, out)).collect();
-        if !parts.keys.iter().all(|(plain, _)| keys.iter().any(|k| plain.contains(key_core(k)))) {
-            return None;
-        }
+        let full = parts.keys.iter().all(|(plain, _)| keys.iter().any(|k| plain.contains(key_core(k))));
         let live = parts.segments.iter().flatten().filter(|s| s.rel.as_ref().is_none_or(|r| !r.is_dummy())).map(|s| s.picks.clone()).collect();
         let mut tables = Vec::new();
         for (i, l) in self.leaves.iter().enumerate() {
@@ -280,7 +278,7 @@ impl<'a> Planner<'a> {
             };
             tables.push((rel, self.est.rels[i].tuples, self.est.rels[i].rows));
         }
-        Some(Grouped { parts: live, tables })
+        Some(Grouped { parts: live, tables, full })
     }
 
     /// Which relations are read as whole rows?
@@ -440,6 +438,7 @@ impl<'a> Planner<'a> {
             both: self.both,
             lost: false,
             again: HashMap::new(),
+            eager: None,
             loop_now: std::cell::Cell::new(1.0),
             looks: Default::default(),
             loops: Some(self.loops.clone().unwrap_or_else(|| Rc::new((0..n).map(|l| (0..n).map(|i| self.loop_rows(l, i)).collect()).collect()))),
@@ -708,7 +707,8 @@ impl<'a> Planner<'a> {
             let mut columns: Vec<BExpr> = (0..self.needed.len()).map(BExpr::Column).collect();
             for r in route {
                 at = &at.kids[*r].planner;
-                columns = columns.iter().map(|e| substitute(e, &at.origin)).collect();
+                // (the states of partial aggregates came later)
+                columns = columns.iter().map(|e| if matches!(e, BExpr::Column(c) if *c >= at.origin.len()) { e.clone() } else { substitute(e, &at.origin) }).collect();
             }
             let offset = at.leaves[s.leaf].offset;
             let t = at.scans[s.leaf].as_ref().expect("a table");
@@ -1194,7 +1194,7 @@ impl<'a> Planner<'a> {
         match &p.kind {
             Kind::Dummy(rels) => (0..self.leaves.len()).filter(|i| rels & bit(*i) != 0).for_each(leaf),
             Kind::Whole(i) | Kind::Index { leaf: i, .. } | Kind::Bitmap { leaf: i, .. } => leaf(*i),
-            Kind::Unique { input, .. } => self.scan_order(input, picks, out),
+            Kind::Unique { input, .. } | Kind::Partial { input, .. } => self.scan_order(input, picks, out),
             Kind::Join(j) => {
                 self.scan_order(&j.outer, picks, out);
                 match &j.how {

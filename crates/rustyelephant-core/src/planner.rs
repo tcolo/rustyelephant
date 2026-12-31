@@ -37,6 +37,10 @@ use std::sync::Arc;
 mod partwise;
 pub use partwise::scans;
 
+#[path = "eager.rs"]
+mod eager;
+pub use eager::{Eager, splits, splits_small};
+
 /// A set of relations (Relids)
 type Rels = u128;
 
@@ -77,6 +81,8 @@ pub struct Want {
     /// only these partitions of the tables (by their number among the
     /// relations that are joined); then only these partitions of those
     pub picks: Vec<Picks>,
+    /// partial aggregates below a join; their states come after the columns
+    pub eager: Option<Arc<Eager>>,
 }
 
 /// Which partition of each table
@@ -88,6 +94,8 @@ pub struct Grouped {
     pub parts: Vec<Picks>,
     /// all relations, for EXPLAIN (Joined::tables)
     pub tables: Vec<(Arc<crate::plan::Rel>, f64, f64)>,
+    /// every group is in one of them (group_by_has_partkey())
+    pub full: bool,
 }
 
 // ----------------------------------------------------------------------
@@ -866,6 +874,9 @@ enum Kind {
     /// table or in order, after a sort if there are keys for it (and how
     /// many of them it is in the order of already)
     Unique { input: Rc<Path>, keys: usize, columns: Vec<usize>, sort: Option<(Vec<Key>, usize)> },
+    /// partial aggregates by these columns (with others that depend on
+    /// them), sorted likewise
+    Partial { input: Rc<Path>, keys: Vec<usize>, others: Vec<usize>, sort: Option<(Vec<Key>, usize)> },
 }
 
 struct JoinPath {
@@ -942,13 +953,16 @@ struct Rel {
     parts: Option<partwise::Parts>,
     /// the relations whose rows all its paths need (lateral_relids)
     lateral: Rels,
+    /// the same with partial aggregates; and of such a one, what is grouped
+    grouped: Option<Rc<Rel>>,
+    info: Option<eager::Info>,
 }
 
 impl Rel {
     /// mark_dummy_rel()
     fn dummy(rels: Rels) -> Rel {
         let p = Rc::new(Path { kind: Kind::Dummy(rels), cost: Cost::default(), disabled: 0, keys: vec![] });
-        Rel { rels, rows: 0.0, paths: vec![p.clone()], total: Some(p.clone()), startup: Some(p), parts: None, lateral: 0 }
+        Rel { rels, rows: 0.0, paths: vec![p.clone()], total: Some(p.clone()), startup: Some(p), parts: None, lateral: 0, grouped: None, info: None }
     }
 
     /// is_dummy_rel()
@@ -1078,6 +1092,8 @@ struct Planner<'a> {
     /// the share of the rows that relations have left out already because of
     /// a condition, by its address
     again: HashMap<usize, f64>,
+    /// aggregates that can be computed in part below a join
+    eager: Option<eager::Setup>,
     /// loop_count of the bitmaps that are being looked at
     loop_now: std::cell::Cell<f64>,
     /// bit_look(), by the relation and the addresses of the conditions
@@ -1093,13 +1109,18 @@ pub fn plan(p: &Plan, cat: &Catalog, s: &Settings, w: &Want) -> Option<(Plan, So
     pl.run(tree, out, w)
 }
 
-/// The partitions of the rows of this plan, if every group by these keys is
-/// in one of them (group_by_has_partkey())
+/// The partitions of the rows of this plan, and is every group by these keys
+/// in one of them?
 pub fn grouped(p: &Plan, keys: &[BExpr], cat: &Catalog, s: &Settings, w: &Want) -> Option<Grouped> {
     let (mut pl, tree, out) = prepare(p, cat, s, w, true)?;
     pl.keys = Some(keys.to_vec());
     pl.run(tree, out, w);
     pl.grouped
+}
+
+/// Is there a plan with partial aggregates below a join?
+pub fn has_eager(p: &Plan, cat: &Catalog, s: &Settings, w: &Want) -> bool {
+    prepare(p, cat, s, w, false).is_some_and(|(mut pl, tree, out)| pl.leaves.len() > 1 && pl.run(tree, out, w).is_some())
 }
 
 /// (`ask`: only for the partitions)
@@ -1170,6 +1191,7 @@ fn prepare<'a>(p: &Plan, cat: &'a Catalog, s: &'a Settings, w: &Want, ask: bool)
         both: 0,
         lost: false,
         again: HashMap::new(),
+        eager: None,
         loop_now: std::cell::Cell::new(1.0),
         looks: Default::default(),
     };
@@ -1229,8 +1251,11 @@ impl<'a> Planner<'a> {
         }
         // what the plan above reads
         let mut seen: Vec<usize> = Vec::new();
-        for (i, e) in out.iter().enumerate() {
-            if w.columns.as_ref().is_none_or(|c| c.contains(&i)) || w.order.iter().any(|k| k.expr.columns_used().is_none_or(|c| c.contains(&i))) {
+        // (first what is grouped, in the order of the aggregates)
+        let grouped = w.eager.as_ref().map_or_else(Vec::new, |e| e.reads());
+        let both = grouped.iter().copied().chain((0..out.len()).filter(|i| !grouped.contains(i)));
+        for (i, e) in both.map(|i| (i, &out[i])) {
+            if grouped.contains(&i) || w.columns.as_ref().is_none_or(|c| c.contains(&i)) || w.order.iter().any(|k| k.expr.columns_used().is_none_or(|c| c.contains(&i))) {
                 row_columns(e).into_iter().for_each(|c| self.needed[c] = Rels::MAX);
                 seen.extend(row_columns(e));
             }
@@ -1306,6 +1331,10 @@ impl<'a> Planner<'a> {
             debug_assert_eq!(r.rels, bit(i));
             self.rescan(i, r);
         }
+        if let Some(e) = &w.eager {
+            self.eager = Some(self.setup_eager(e, &out)?);
+            rels.iter_mut().for_each(|r| self.group_base(r));
+        }
         let base: Vec<Rc<Rel>> = rels.into_iter().map(Rc::new).collect();
         self.indexed_clauses(Rels::MAX);
         let top = self.join_list(&list, &base);
@@ -1316,6 +1345,7 @@ impl<'a> Planner<'a> {
             self.grouped = self.group_parts(&top, &keys, &out);
             return None;
         }
+        let top = if self.eager.is_some() { top.grouped.clone()? } else { top };
         let empty = top.is_dummy();
         let (path, sorted, order, disabled) = self.choose(&top, w, ordered);
         // (a key that says nothing new is there with those before it)
@@ -1333,7 +1363,12 @@ impl<'a> Planner<'a> {
         // the columns where they were
         let mut at = vec![usize::MAX; self.needed.len()];
         columns.iter().enumerate().for_each(|(i, c)| at[*c] = i);
-        let exprs: Vec<BExpr> = out.iter().map(|e| e.map_columns(&|i| at[i])).collect();
+        // (what only the partial aggregates read is not there)
+        let gone = |e: &BExpr| self.eager.is_some() && row_columns(e).iter().any(|c| at[*c] == usize::MAX);
+        let mut exprs: Vec<BExpr> = out.iter().map(|e| if gone(e) { BExpr::Const(Datum::Null) } else { e.map_columns(&|i| at[i]) }).collect();
+        if let Some(e) = &self.eager {
+            exprs.extend((e.first..self.needed.len()).map(|c| BExpr::Column(at[c])));
+        }
         if exprs.len() != columns.len() || !exprs.iter().enumerate().all(|(i, e)| *e == BExpr::Column(i)) {
             plan = Plan::Project { input: Box::new(plan), exprs };
         }
@@ -2359,6 +2394,11 @@ impl<'a> Planner<'a> {
 
     /// The width of the rows of a join: the columns that are still needed
     fn width(&self, rels: Rels) -> i32 {
+        if let (Some(e), Some(list)) = (&self.eager, self.tlists.get(&rels))
+            && rels & bit(e.leaf) != 0
+        {
+            return list.iter().map(|c| self.est.cols.get(c).map_or(32, |c| c.width)).sum();
+        }
         let mut w = 0i64;
         for (i, l) in self.leaves.iter().enumerate().filter(|(i, _)| rels & bit(*i) != 0) {
             for c in l.offset..l.offset + l.width {
@@ -2446,7 +2486,7 @@ impl<'a> Planner<'a> {
             };
             let disabled = found.iter().flat_map(|a| &a.parts).filter(|p| used(&p.plan)).count() as u32;
             let cost = Cost { width: self.width(bit(i)), ..cost };
-            return Rel { rels: bit(i), rows: cost.rows, paths: vec![Rc::new(Path { kind: Kind::Whole(i), cost, disabled, keys: vec![] })], total: None, startup: None, parts: None, lateral: self.lateral[i] };
+            return Rel { rels: bit(i), rows: cost.rows, paths: vec![Rc::new(Path { kind: Kind::Whole(i), cost, disabled, keys: vec![] })], total: None, startup: None, parts: None, lateral: self.lateral[i], grouped: None, info: None };
         };
         self.tables[i] = Some((t, offset));
         let (rows, pages, tuples, seen) = crate::statistics::estimate_size(self.cat, t, self.s.exact);
@@ -2493,7 +2533,7 @@ impl<'a> Planner<'a> {
         self.est.rels[i].rows = rows;
         let choices = self.choices(t, offset, &quals, tuples);
         self.scans[i] = Some(TableLeaf { table: t, quals: clauses, local: quals, given, choices });
-        Rel { rels: bit(i), rows, paths: vec![], total: None, startup: None, parts: None, lateral: 0 }
+        Rel { rels: bit(i), rows, paths: vec![], total: None, startup: None, parts: None, lateral: 0, grouped: None, info: None }
     }
 
     fn columns(&mut self, t: &Table, offset: usize, rel: usize) {
@@ -3272,6 +3312,15 @@ impl<'a> Planner<'a> {
                 .map(|mut r| {
                     self.append_paths(&mut r);
                     set_cheapest(&mut r);
+                    // (above all of them the aggregation is no partial one)
+                    if r.rels != self.all {
+                        self.group_paths(&mut r);
+                    } else if let Some(mut g) = r.grouped.take().and_then(Rc::into_inner)
+                        && !g.paths.is_empty()
+                    {
+                        set_cheapest(&mut g);
+                        r.grouped = Some(Rc::new(g));
+                    }
                     Rc::new(r)
                 })
                 .collect();
@@ -3422,8 +3471,9 @@ impl<'a> Planner<'a> {
                 found.len() - 1
             }
         };
-        let mut rel = std::mem::replace(&mut found[at], Rel { rels: 0, rows: 0.0, paths: vec![], total: None, startup: None, parts: None, lateral: 0 });
+        let mut rel = std::mem::replace(&mut found[at], Rel { rels: 0, rows: 0.0, paths: vec![], total: None, startup: None, parts: None, lateral: 0, grouped: None, info: None });
         self.populate(&mut rel, a, &b, kind, join, &clauses);
+        self.group_join(&mut rel, a, &b, kind, join, &clauses);
         found[at] = rel;
     }
 
@@ -3438,7 +3488,7 @@ impl<'a> Planner<'a> {
             self.tlists.insert(both, list);
         }
         let parts = if a.lateral | b.lateral == 0 { self.joined_parts(a, b, join, clauses) } else { None };
-        Rel { rels: both, rows, paths: vec![], total: None, startup: None, parts, lateral: self.lateral_of(both) }
+        Rel { rels: both, rows, paths: vec![], total: None, startup: None, parts, lateral: self.lateral_of(both), grouped: None, info: None }
     }
 
     /// populate_joinrel_with_paths()
@@ -3520,7 +3570,7 @@ impl<'a> Planner<'a> {
             }
             v
         });
-        let mut u = Rel { rels: r.rels, rows, paths: vec![], total: None, startup: None, parts: None, lateral: r.lateral };
+        let mut u = Rel { rels: r.rels, rows, paths: vec![], total: None, startup: None, parts: None, lateral: r.lateral, grouped: None, info: None };
         for p in &r.paths {
             let n = self.presorted(&p.keys, &order);
             if n == 0 && !Rc::ptr_eq(p, &input) {
@@ -4410,6 +4460,7 @@ impl<'a> Planner<'a> {
                 let p = Plan::IndexScan { table: table.clone(), index: String::new(), ranges: vec![], rel: rel.clone(), order: ScanOrder::Table, only: false, tree: Some(tree.clone()) };
                 (optimizer::filter(p, scan.local.clone()), own(*leaf))
             }
+            Kind::Partial { input, keys, others, sort } => self.build_partial(input, keys, others, sort),
             Kind::Unique { input, keys, columns, sort } => {
                 let (p, have) = self.build(input);
                 let at = |c: &usize| BExpr::Column(have.iter().position(|h| h == c).expect("a column of it"));

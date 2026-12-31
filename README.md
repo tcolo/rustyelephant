@@ -808,8 +808,9 @@ EXPLAIN shows the plan that runs, in PostgreSQL's words, with conditions, sort a
 - **Windows** stop at conditions like `row_number() OVER (...) <= 3` (`Run Condition`), and conditions on columns that all windows are partitioned by are checked before the window.
 - **`GROUP BY`** leaves out columns that depend on a unique index of the others, and `count(x)` of a column that is never NULL counts rows.
 - **`NOT IN`** becomes an anti join where neither side can be NULL, by `NOT NULL` columns or the conditions of the subquery. Conditions with volatile functions are checked at the table whose columns they use, behind its row-security conditions.
+- **Partial aggregates:** rows can be grouped below a join, and the results finished above it (`Partial` and `Finalize` nodes; `enable_eager_aggregate`, `min_eager_agg_group_size`). With `enable_partitionwise_aggregate` the same happens for each partition when the groups are not by the partition key. It works for every aggregate that has a combine function, users' ones with `COMBINEFUNC` too. Nothing runs in parallel yet.
 - **Several indexes for one scan:** a Bitmap Heap Scan can combine indexes with BitmapOr and BitmapAnd, for conditions with OR and AND, also with partial, GIN, GiST and BRIN indexes, for joins by an OR, and for the rows of UPDATE and DELETE. The bitmaps hold row keys, not pages, so EXPLAIN ANALYZE has no `Heap Blocks`. Arms of an OR with `<` or `>` become separate index scans rather than one with `ANY`.
-- **Differences from PostgreSQL's plans:** there are no parallel plans. A join of a table with itself by a unique index on expressions stays. The subqueries of UPDATE and DELETE stay subplans. Grouping sets are always hashed. Rows are not grouped before a join (eager aggregation), an index is not used by a condition on its second key only (skip scans), and GROUP BY keeps columns that the primary key makes superfluous. The rows of a table with a primary key are stored in its order, so the correlation of a column, and with it the cost of an index scan, can differ from PostgreSQL's, whose rows are in the order they were inserted.
+- **Differences from PostgreSQL's plans:** there are no parallel plans. A join of a table with itself by a unique index on expressions stays. The subqueries of UPDATE and DELETE stay subplans. Grouping sets are always hashed. The estimates for a partition use its own statistics, not its parent's. An index is not used by a condition on its second key only (skip scans), and GROUP BY keeps columns that the primary key makes superfluous. The rows of a table with a primary key are stored in its order, so the correlation of a column, and with it the cost of an index scan, can differ from PostgreSQL's, whose rows are in the order they were inserted.
 
 ## Statistics
 
@@ -1029,6 +1030,7 @@ python3 tests/driver/part_lookup_check.py 5433 5440  # random lookups in partiti
 python3 tests/driver/refute_check.py 5433 5440    # random CHECK constraints and conditions, and the tables they leave out
 python3 tests/driver/lateral_check.py 5433 5440   # random queries with LATERAL items below inner and outer joins
 python3 tests/driver/bitmap_check.py 5433 5440   # random conditions with OR and AND over tables with several indexes
+python3 tests/driver/eager_check.py 5433 5440    # random queries with aggregates that can be computed in part
 python3 tests/driver/union_all_check.py 5433 5440 # random queries of UNION ALL in FROM and in views
 python3 tests/driver/partwise_check.py 5433 5440  # random joins and groups of partitioned tables, by partition, and their order
 python3 tests/driver/sequence_check.py 5433 5440  # currval/lastval per session, concurrent nextval

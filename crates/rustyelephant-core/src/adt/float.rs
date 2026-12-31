@@ -1297,6 +1297,23 @@ impl Accum {
         Ok(())
     }
 
+    /// float8_combine()
+    pub fn combine(&mut self, o: &Accum) -> PgResult<()> {
+        if self.n == 0.0 {
+            *self = Accum { ..*o };
+        } else if o.n != 0.0 {
+            let n = self.n + o.n;
+            let sx = float8_arith(ArithKind::Add, self.sx, o.sx)?;
+            let tmp = self.sx / self.n - o.sx / o.n;
+            let sxx = self.sxx + o.sxx + self.n * o.n * tmp * tmp / n;
+            if sxx.is_infinite() && !self.sxx.is_infinite() && !o.sxx.is_infinite() {
+                return Err(float_overflow_error());
+            }
+            *self = Accum { n, sx, sxx };
+        }
+        Ok(())
+    }
+
     pub fn finish(&self, f: AccumFinal) -> Option<f64> {
         let (n, sxx) = (self.n, self.sxx);
         match f {
@@ -1332,6 +1349,51 @@ impl RegrAccum {
     }
     pub fn to_array(&self) -> [f64; 8] {
         [self.n, self.sx, self.sxx, self.sy, self.syy, self.sxy, self.common_x, self.common_y]
+    }
+
+    /// float8_regr_combine()
+    pub fn combine(&mut self, o: &RegrAccum) -> PgResult<()> {
+        let t = *self;
+        if t.n == 0.0 {
+            *self = *o;
+            return Ok(());
+        }
+        if o.n == 0.0 {
+            return Ok(());
+        }
+        let n = t.n + o.n;
+        let (sx, sy) = (t.sx + o.sx, t.sy + o.sy);
+        // have there been different inputs?
+        let same = |a: f64, b: f64| if a == b || (a.is_nan() && b.is_nan()) { a } else { f64::NAN };
+        let (common_x, common_y) = (same(t.common_x, o.common_x), same(t.common_y, o.common_y));
+        let (tmp_x, tmp_y) = (t.sx / t.n - o.sx / o.n, t.sy / t.n - o.sy / o.n);
+        let (mut sxx, mut syy, mut sxy) = (t.sxx + o.sxx, t.syy + o.syy, t.sxy + o.sxy);
+        if common_x.is_nan() {
+            sxx += t.n * o.n * tmp_x * tmp_x / n;
+        }
+        if common_y.is_nan() {
+            syy += t.n * o.n * tmp_y * tmp_y / n;
+        }
+        if common_x.is_nan() && common_y.is_nan() {
+            sxy += t.n * o.n * tmp_x * tmp_y / n;
+        } else if !sx.is_finite() || !sy.is_finite() {
+            sxy = f64::NAN;
+        }
+        let inf = f64::is_infinite;
+        if (inf(sx) || inf(sxx)) && !inf(t.sx) && !inf(o.sx) || (inf(sy) || inf(syy)) && !inf(t.sy) && !inf(o.sy) || inf(sxy) && !inf(t.sx) && !inf(o.sx) && !inf(t.sy) && !inf(o.sy) {
+            return Err(float_overflow_error());
+        }
+        if sxx.is_infinite() {
+            sxx = f64::NAN;
+        }
+        if syy.is_infinite() {
+            syy = f64::NAN;
+        }
+        if sxy.is_infinite() {
+            sxy = f64::NAN;
+        }
+        *self = RegrAccum { n, sx, sxx, sy, syy, sxy, common_x, common_y, count: t.count + o.count };
+        Ok(())
     }
 
     /// float8_regr_accum(Y, X)

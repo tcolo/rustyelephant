@@ -23,6 +23,8 @@ pub struct Config {
     pub cpu_tuple: f64,
     pub cpu_index_tuple: f64,
     pub cpu_operator: f64,
+    /// min_eager_agg_group_size
+    pub min_group: f64,
     /// in pages
     pub cache: f64,
     /// in bytes
@@ -59,6 +61,7 @@ impl Config {
             cpu_tuple: num("cpu_tuple_cost", 0.01),
             cpu_index_tuple: num("cpu_index_tuple_cost", 0.005),
             cpu_operator: num("cpu_operator_cost", 0.0025),
+            min_group: num("min_eager_agg_group_size", 8.0),
             cache: mem("effective_cache_size", BLCKSZ, 4294967296.0) / BLCKSZ,
             work_mem,
             hash_mem: work_mem * num("hash_mem_multiplier", 2.0),
@@ -139,7 +142,7 @@ impl Config {
         let one = |n: &Node| self.expr(n, est, subplan);
         let below = |n: &Node| children(n).iter().map(one).sum::<Qual>();
         match n {
-            Node::Var { .. } | Node::Const { .. } | Node::Param { .. } | Node::Below(_) | Node::Aggref { .. } | Node::WindowFunc { .. } | Node::Over { .. } => Qual::default(),
+            Node::Var { .. } | Node::Const { .. } | Node::Param { .. } | Node::Below(_) | Node::Partial(..) | Node::Aggref { .. } | Node::WindowFunc { .. } | Node::Over { .. } => Qual::default(),
             Node::Raw(s, _) => subplan(s, None),
             Node::Any(kind, test) => {
                 let mut text = None;
@@ -468,6 +471,29 @@ impl Config {
             run += self.seq_page * (bytes / BLCKSZ).ceil();
         }
         (0.0, run)
+    }
+
+    /// get_agg_clause_costs() of one aggregate, without its arguments: what
+    /// its transition (or combine) function costs, what makes its result,
+    /// and the memory of its state
+    pub fn agg_state(&self, oid: u32, split: crate::plan::Split) -> (Qual, Qual, f64) {
+        use crate::plan::Split;
+        let (Some(row), Some(p)) = (crate::pgcat::aggregate(oid), crate::pgcat::partial_aggregate(oid)) else { return Default::default() };
+        let cost = |f: u32| if f == 0 { Qual::default() } else { self.ops(crate::selfuncs::function_cost(f)) };
+        let (trans, fin) = match split {
+            Split::Partial => (cost(row.transfn), cost(p.serialfn)),
+            Split::Final => (cost(p.combinefn) + cost(p.deserialfn), cost(row.finalfn)),
+            _ => (cost(row.transfn), cost(row.finalfn)),
+        };
+        let known = p.transspace as f64;
+        let space = if row.transtype == crate::pgcat::INTERNALOID {
+            if known > 0.0 { known } else { 8192.0 }
+        } else if crate::pgcat::type_row(row.transtype).is_some_and(|t| !t.byval) {
+            maxalign(if known > 0.0 { known } else { crate::selfuncs::type_width(row.transtype, -1) as f64 }) + 16.0
+        } else {
+            0.0
+        };
+        (trans, fin, space)
     }
 
     /// cost_agg(): `strategy` 'p' plain, 's' sorted, 'h' hashed, 'm' mixed

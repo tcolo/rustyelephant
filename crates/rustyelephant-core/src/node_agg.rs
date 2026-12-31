@@ -15,9 +15,13 @@
 //! (array_agg_transfn/finalfn), varlena.c (string_agg_transfn/finalfn) and
 //! any_value_transfn. Internal-typed states are Rust structs.
 //!
-//! Not ported: moving-aggregate (inverse transition), combine and
-//! serialization functions (no parallel aggregation), and the aggregates
-//! over types rustyelephant lacks. The ordered-set and hypothetical-set
+//! For partial aggregation the combine functions are here, too
+//! (float8_combine, float8_regr_combine, int4_avg_combine, numeric_combine,
+//! numeric_poly_combine, interval_avg_combine, array_agg_combine,
+//! string_agg_combine). What the serialization functions do is one function
+//! for all internal states, into a record.
+//!
+//! Not ported: the aggregates over types rustyelephant lacks. The ordered-set and hypothetical-set
 //! aggregates are in orderedset.rs.
 //!
 //! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
@@ -122,6 +126,9 @@ pub struct AggDef {
     pub init: Option<Datum>,
     /// the json aggregates: which one, and its argument types
     pub json: Option<(crate::adt::json::AggKind, Vec<DataType>)>,
+    /// the combine function, if there is one that can be called, and is it
+    /// strict?
+    pub combine: Option<(&'static str, bool)>,
     /// of a user's aggregate: calls of its functions
     pub calls: Option<Box<Calls>>,
     pub simple: Option<Simple>,
@@ -147,6 +154,8 @@ pub enum Simple {
 pub struct Calls {
     pub trans: BExpr,
     pub finish: Option<BExpr>,
+    /// the combine function, of two states
+    pub combine: Option<BExpr>,
     /// its state may be changed by the final function
     pub writes: bool,
     /// the moving-aggregate implementation, and the inverse transition
@@ -194,6 +203,7 @@ pub fn agg_def(aggfnoid: u32, input: &[DataType]) -> PgResult<Option<AggDef>> {
         trans_type,
         init,
         json: crate::adt::json::AggKind::from_src(tf.src).map(|k| (k, input.to_vec())),
+        combine: combine_function(aggfnoid, trans_type),
         calls: None,
         set,
         simple: match tf.src {
@@ -293,6 +303,172 @@ pub fn advance_moving(def: &AggDef, g: &mut PerGroup, count: &mut i64, args: &[D
     }
     *count += 1;
     Ok(())
+}
+
+// ----------------------------------------------------------------------
+// partial aggregation
+
+/// The combine function, if partial aggregates can be made and their states
+/// given to another node (hasNonPartialAggs, hasNonSerialAggs)
+fn combine_function(aggfnoid: u32, trans_type: u32) -> Option<(&'static str, bool)> {
+    let p = crate::pgcat::partial_aggregate(aggfnoid)?;
+    let f = crate::pgcat::proc_row(p.combinefn)?;
+    if trans_type == INTERNALOID && (p.serialfn == 0 || p.deserialfn == 0) {
+        return None;
+    }
+    let known = match f.src {
+        "float8_combine" | "float8_regr_combine" | "int4_avg_combine" | "int8pl" => true,
+        "numeric_combine" | "numeric_avg_combine" | "numeric_poly_combine" | "int8_avg_combine" | "interval_avg_combine" | "array_agg_combine" | "array_agg_array_combine" | "string_agg_combine" => trans_type == INTERNALOID,
+        src => trans_type != INTERNALOID && has_transfn(src, &[]),
+    };
+    known.then_some((f.src, f.strict))
+}
+
+/// finalize_partialaggregate(): the state of a group, for `combine`
+pub fn partial(g: &PerGroup) -> Datum {
+    match &g.value {
+        TransValue::Datum(d) => d.clone(),
+        TransValue::Internal(i) => serialize(i),
+    }
+}
+
+/// numeric_serialize() and the like
+fn serialize(i: &Internal) -> Datum {
+    let n = |v: i64| Datum::Int8(v);
+    let wide = |v: i128| [n((v >> 64) as i64), n(v as i64)];
+    let vals = match i {
+        Internal::Numeric(s) => vec![n(0), Datum::Bool(s.calc_sum_x2), n(s.n), Datum::Numeric(s.sum_x.clone()), Datum::Numeric(s.sum_x2.clone()), n(s.nan), n(s.pinf), n(s.ninf)],
+        Internal::Int128(s) => [n(1), Datum::Bool(s.calc_sum_x2), n(s.n)].into_iter().chain(wide(s.sum_x)).chain(wide(s.sum_x2)).collect(),
+        Internal::Interval(s) => vec![n(2), n(s.n), Datum::Interval(s.sum_x), n(s.pinf), n(s.ninf)],
+        Internal::ArrayBuild(items) => std::iter::once(n(3)).chain(items.iter().cloned()).collect(),
+        Internal::StringAgg { buf, cursor } => vec![n(4), Datum::Text(buf.clone()), n(*cursor as i64)],
+        Internal::ByteaAgg { buf, cursor } => vec![n(5), Datum::Bytea(std::sync::Arc::new(buf.clone())), n(*cursor as i64)],
+        // (they have no combine functions)
+        Internal::Json(_) => return Datum::Null,
+    };
+    crate::types::RecordVal::of_type(vals, 0)
+}
+
+/// numeric_deserialize() and the like
+fn deserialize(d: &Datum) -> Option<Internal> {
+    let Datum::Record(r) = d else { return None };
+    let v = &r.vals;
+    let n = |i: usize| v.get(i).map_or(0, int_arg);
+    let wide = |i: usize| ((n(i) as i128) << 64) | (n(i + 1) as u64 as i128);
+    let numeric = |i: usize| if let Some(Datum::Numeric(x)) = v.get(i) { x.clone() } else { Numeric::zero() };
+    let squares = || matches!(v.get(1), Some(Datum::Bool(true)));
+    Some(match (n(0), v.get(1)) {
+        (0, _) => Internal::Numeric(NumericAggState { calc_sum_x2: squares(), n: n(2), sum_x: numeric(3), sum_x2: numeric(4), nan: n(5), pinf: n(6), ninf: n(7) }),
+        (1, _) => Internal::Int128(Int128AggState { calc_sum_x2: squares(), n: n(2), sum_x: wide(3), sum_x2: wide(5) }),
+        (2, _) => Internal::Interval(IntervalAggState { n: n(1), sum_x: if let Some(Datum::Interval(x)) = v.get(2) { *x } else { Interval::default() }, pinf: n(3), ninf: n(4) }),
+        (3, _) => Internal::ArrayBuild(v[1..].to_vec()),
+        (4, Some(Datum::Text(s))) => Internal::StringAgg { buf: s.clone(), cursor: n(2) as usize },
+        (5, Some(Datum::Bytea(b))) => Internal::ByteaAgg { buf: b.to_vec(), cursor: n(2) as usize },
+        _ => return None,
+    })
+}
+
+/// advance_combine_function(): take in the state of another node
+pub fn combine(def: &AggDef, g: &mut PerGroup, other: &Datum, arg_type: &DataType, ctx: &ExecCtx) -> PgResult<()> {
+    let Some((src, strict)) = def.combine else { return pg_err!(code::INTERNAL_ERROR, "aggregate {} has no combine function", def.aggfnoid) };
+    if def.trans_type == INTERNALOID {
+        let Some(other) = deserialize(other) else { return Ok(()) };
+        match internal_mut(&mut g.value) {
+            None => g.value = TransValue::Internal(Box::new(other)),
+            Some(mine) => merge(mine, other)?,
+        }
+        return Ok(());
+    }
+    if strict {
+        if other.is_null() {
+            return Ok(());
+        }
+        if g.no_trans_value {
+            g.value = TransValue::Datum(other.clone());
+            g.no_trans_value = false;
+            return Ok(());
+        }
+        if g.value.is_null() {
+            return Ok(());
+        }
+    }
+    let old = std::mem::replace(&mut g.value, TransValue::Datum(Datum::Null)).datum().clone();
+    if let Some(c) = &def.calls {
+        let Some(e) = &c.combine else { return pg_err!(code::INTERNAL_ERROR, "aggregate {} has no combine function", def.aggfnoid) };
+        g.value = TransValue::Datum(eval(e, &vec![old, other.clone()], ctx, None)?);
+        return Ok(());
+    }
+    g.value = match src {
+        "int8pl" => TransValue::Datum(Datum::Int8(int_arg(&old).checked_add(int_arg(other)).ok_or_else(bigint_range)?)),
+        "int4_avg_combine" => {
+            let ((n1, s1), (n2, s2)) = (int8_array(&old)?, int8_array(other)?);
+            TransValue::Datum(ArrayVal::new(vec![Datum::Int8(n1.wrapping_add(n2)), Datum::Int8(s1.wrapping_add(s2))], &DataType::Int8))
+        }
+        "float8_combine" => {
+            let mut acc = Accum::from_array(&float_array(&old));
+            acc.combine(&Accum::from_array(&float_array(other)))?;
+            to_float_array(&acc.to_array())
+        }
+        "float8_regr_combine" => {
+            let mut acc = RegrAccum::from_array(&float_array(&old));
+            acc.combine(&RegrAccum::from_array(&float_array(other)))?;
+            to_float_array(&acc.to_array())
+        }
+        src => {
+            // (a function that is a transition function, too)
+            let with = AggDef { transfn: src, transfn_strict: strict, json: None, simple: None, ..def.clone() };
+            transfn(&with, TransValue::Datum(old), std::slice::from_ref(other), arg_type)?
+        }
+    };
+    Ok(())
+}
+
+/// numeric_combine(), numeric_poly_combine(), interval_avg_combine(),
+/// array_agg_combine(), string_agg_combine()
+fn merge(mine: &mut Internal, other: Internal) -> PgResult<()> {
+    match (mine, other) {
+        (Internal::Numeric(a), Internal::Numeric(b)) => {
+            a.nan += b.nan;
+            a.pinf += b.pinf;
+            a.ninf += b.ninf;
+            if b.n > 0 {
+                a.n += b.n;
+                a.sum_x = a.sum_x.add(&b.sum_x)?;
+                a.sum_x2 = a.sum_x2.add(&b.sum_x2)?;
+            }
+        }
+        (Internal::Int128(a), Internal::Int128(b)) => {
+            a.n += b.n;
+            a.sum_x += b.sum_x;
+            a.sum_x2 += b.sum_x2;
+        }
+        (Internal::Interval(a), Internal::Interval(b)) => {
+            a.pinf += b.pinf;
+            a.ninf += b.ninf;
+            if b.n > 0 {
+                a.n += b.n;
+                a.sum_x = crate::datetime::interval_add(&a.sum_x, &b.sum_x)?;
+            }
+        }
+        (Internal::ArrayBuild(a), Internal::ArrayBuild(b)) => {
+            if let (Some(Datum::Array(_)), Some(_)) = (a.first(), b.first()) {
+                crate::adt::arrays::check_accumulated(a, &b[0])?;
+            }
+            a.extend(b);
+        }
+        (Internal::StringAgg { buf, .. }, Internal::StringAgg { buf: more, .. }) => crate::memory::append(buf, &more)?,
+        (Internal::ByteaAgg { buf, .. }, Internal::ByteaAgg { buf: more, .. }) => {
+            crate::memory::check_enlarge_len(buf.len(), more.len())?;
+            buf.extend_from_slice(&more);
+        }
+        _ => return pg_err!(code::INTERNAL_ERROR, "partial aggregates of different kinds"),
+    }
+    Ok(())
+}
+
+/// The type of the state that `partial` gives (mark_partial_aggref())
+pub fn state_type(def: &AggDef) -> DataType {
+    if def.trans_type == INTERNALOID { DataType::Bytea } else { DataType::from_oid(def.trans_type).unwrap_or(DataType::Bytea) }
 }
 
 /// finalize_aggregate(). `direct`: the direct arguments of an ordered-set
@@ -647,7 +823,7 @@ pub fn call(oid: u32, args: &[Datum], ty: &DataType) -> PgResult<Datum> {
     if has_finalfn(p.src) {
         return finalfn(p.src, &state, ty);
     }
-    let def = AggDef { aggfnoid: oid, transfn: p.src, transfn_strict: p.strict, finalfn: None, finalfn_strict: false, trans_type: ty.oid(), init: None, json: None, simple: None, calls: None, set: None };
+    let def = AggDef { aggfnoid: oid, transfn: p.src, transfn_strict: p.strict, finalfn: None, finalfn_strict: false, trans_type: ty.oid(), init: None, json: None, simple: None, combine: None, calls: None, set: None };
     // (int8inc() has no other argument)
     Ok(transfn(&def, state, if args.len() > 1 { &args[1..] } else { args }, ty)?.datum().clone())
 }

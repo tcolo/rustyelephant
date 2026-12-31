@@ -404,6 +404,27 @@ impl<'a> Coster<'a> {
         } else if keys.is_empty() {
             target.iter().chain(own(ex)).for_each(|n| refs(n, &mut need));
         }
+        if ex.split == Split::Final {
+            // (the states that partial aggregates made)
+            let mut aggs = Vec::new();
+            for n in target.iter().chain(&ex.filter) {
+                n.clone().map(&mut |x| {
+                    if matches!(x, Node::Aggref { .. }) {
+                        aggs.push(norm(x));
+                    }
+                    None
+                });
+            }
+            for n in ex.children.iter().flat_map(|c| &c.output) {
+                if let n @ Node::Partial(..) = norm(n)
+                    && let Node::Partial(x, _) = &n
+                    && aggs.contains(x)
+                    && !need.contains(&n)
+                {
+                    need.push(n);
+                }
+            }
+        }
         ex.after.iter().for_each(|x| params(&x.2, &mut need));
         // Aggref and window functions take their arguments from below
         let mut rels = self.cost(ex, &target, &need, limit, outer);
@@ -1006,8 +1027,9 @@ impl<'a> Coster<'a> {
         for a in &aggs {
             let Node::Aggref { aggfnoid, direct, args, distinct, filter, .. } = a else { continue };
             let Some(row) = pgcat::aggregate(*aggfnoid) else { continue };
-            if row.finalfn != 0 {
-                fin = fin + self.ops(crate::selfuncs::function_cost(row.finalfn));
+            let (t, f, m) = self.conf.agg_state(*aggfnoid, ex.split);
+            if ex.split != Split::Partial {
+                fin = fin + f;
             }
             fin = fin + self.exprs(direct.iter().flatten());
             let state = (row.transfn, args, *distinct, filter);
@@ -1015,12 +1037,14 @@ impl<'a> Coster<'a> {
                 continue;
             }
             states.push(state);
-            trans = trans + self.ops(crate::selfuncs::function_cost(row.transfn)) + self.exprs(args) + filter.as_ref().map_or(Qual::default(), |f| self.expr(f));
-            if row.transtype == pgcat::INTERNALOID {
-                space += 128.0;
-            } else if pgcat::type_row(row.transtype).is_some_and(|t| !t.byval) {
-                space += ((type_width(row.transtype, -1) as f64) / 8.0).ceil() * 8.0 + 16.0;
+            trans = trans + t;
+            if ex.split != Split::Final {
+                trans = trans + self.exprs(args) + filter.as_ref().map_or(Qual::default(), |f| self.expr(f));
             }
+            if ex.split == Split::Partial {
+                fin = fin + f;
+            }
+            space += m;
         }
         let n = states.len();
         let sets = ex.props.iter().find_map(|p| if let Prop::Sets(s) = &p.1 { Some(s) } else { None });

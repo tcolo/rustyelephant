@@ -845,6 +845,7 @@ fn read_settings(settings: &BTreeMap<String, String>) -> Settings {
             distinctkeys: on("enable_distinct_reordering"),
             partwise_join: set("enable_partitionwise_join"),
             partwise_agg: set("enable_partitionwise_aggregate"),
+            eager: set("enable_eager_aggregate"),
             pruning: on("enable_partition_pruning"),
         },
         choices: None,

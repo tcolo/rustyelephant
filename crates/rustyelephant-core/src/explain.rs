@@ -412,6 +412,10 @@ struct Ex {
     looked_up: bool,
     /// a LATERAL item, or Memoize over one
     lateral: bool,
+    /// an Append of joins of partitions, or of their groups
+    of_joins: bool,
+    /// a partial aggregation, or one that finishes it
+    split: Split,
     /// a bitmap of several indexes: what it costs, which share of the table
     /// it has and how many pages the indexes have
     tree: Option<(f64, f64, f64)>,
@@ -479,14 +483,17 @@ impl Ex {
     /// its table (use_physical_tlist()), unless its rows are kept (`small`:
     /// CP_SMALL_TLIST), and a join those that are read above it.
     /// `exact`: which columns the node above wants
-    fn show_columns(&mut self, exact: Option<&[usize]>, small: bool) {
+    /// `part`: below an Append of joins, whose tables are partitions
+    fn show_columns(&mut self, exact: Option<&[usize]>, small: bool, part: bool) {
         let kept = matches!(self.sname, "Hash" | "Sort" | "Incremental Sort" | "Materialize" | "Memoize");
         let passes = kept || matches!(self.sname, "Limit" | "LockRows");
         if passes && self.children.len() == 1 && self.children[0].output.len() == self.output.len() {
-            self.children[0].show_columns(exact, small || kept);
+            self.children[0].show_columns(exact, small || kept, part);
             self.seen = self.children[0].seen.clone();
         } else {
             let scan = self.is_scan && self.sname != "Subquery Scan";
+            let small = small || (scan && part);
+            let part = part && self.sname != "Subquery Scan" || self.of_joins;
             self.seen = match exact {
                 Some(e) if !scan || small => Some(e.to_vec()),
                 _ if scan && !small => None,
@@ -497,11 +504,11 @@ impl Ex {
                 let joins = matches!(self.sname, "Hash Join" | "Merge Join" | "Nested Loop");
                 // (create_append_plan(): CP_EXACT_TLIST)
                 let exact = matches!(self.sname, "Append" | "Merge Append") && c.tlist.is_some();
-                c.show_columns(if joins || exact { None } else { wants.as_deref() }, exact);
+                c.show_columns(if joins || exact { None } else { wants.as_deref() }, exact, part);
             }
         }
         for (_, _, x) in self.before.iter_mut().chain(&mut self.after) {
-            x.show_columns(None, false);
+            x.show_columns(None, false, false);
         }
     }
 
@@ -1903,7 +1910,7 @@ impl Explainer<'_> {
                         out = o;
                     }
                 }
-                let mut ex = Ex { children, projects: false, no_output: true, ..Ex::new(append_name(a), p) };
+                let mut ex = Ex { children, members: true, projects: false, no_output: true, of_joins: true, ..Ex::new(append_name(a), p) };
                 self.append_order(a, &mut ex, &out, env);
                 shown(ex, out)
             }
@@ -1929,7 +1936,7 @@ impl Explainer<'_> {
                 };
                 let maps = Some(a.parts.iter().map(map).collect());
                 let vars = Some((first, self.vars.len() - first));
-                let mut ex = Ex { children, projects: false, maps, vars, tables, ..Ex::new(append_name(a), p) };
+                let mut ex = Ex { children, projects: false, maps, vars, tables, of_joins: true, ..Ex::new(append_name(a), p) };
                 self.append_order(a, &mut ex, &out, env);
                 shown(ex, out)
             }
@@ -2472,6 +2479,8 @@ impl Explainer<'_> {
                 // the columns below, if there are no expressions
                 let read = group_keys.iter().enumerate().filter(|(k, _)| how.by.as_ref().is_none_or(|b| b.contains(k))).map(|k| k.1).chain(aggs.iter().flat_map(|a| a.args.iter().chain(a.order.iter().map(|k| &k.expr)).chain(&a.filter)));
                 let read: Option<Vec<usize>> = read.map(|e| if let BExpr::Column(c) = e { Some(*c) } else { None }).collect();
+                // (create_rel_agg_info(): in the order of the relation)
+                let read = read.filter(|_| !(how.by.is_none() && aggs.iter().any(|a| a.split == Split::Partial)));
                 ex.wants = read.map(|v| {
                     v.into_iter().fold(vec![], |mut v: Vec<usize>, c| {
                         if !v.contains(&c) {
@@ -2480,6 +2489,13 @@ impl Explainer<'_> {
                         v
                     })
                 });
+                ex.split = aggs.iter().map(|a| a.split).find(|s| *s != Split::Column).unwrap_or_default();
+                let first = match ex.split {
+                    Split::Partial => "Partial ",
+                    Split::Final => "Finalize ",
+                    _ => "",
+                };
+                ex.pname.insert_str(0, first);
                 let mut out: Vec<Node> = keys.into_iter().map(below).collect();
                 if !sets.is_empty() {
                     out.push(Node::Raw("?".into(), DataType::Int4));
@@ -2656,13 +2672,25 @@ impl Explainer<'_> {
 
     /// An aggregate call over the Agg node's input
     fn aggregate(&mut self, a: &AggSpec, cols: &[Node], keys: &[Node], env: &Env) -> Node {
+        // (that of a partial one below)
+        if a.split == Split::Final
+            && let [BExpr::Column(c)] = &a.args[..]
+            && let Some(Node::Partial(x, _)) = cols.get(*c).map(crate::selfuncs::strip)
+        {
+            return (**x).clone();
+        }
+        let n = self.aggregate_call(a, cols, keys, env);
+        if a.split == Split::Partial { Node::Partial(Box::new(n), crate::node_agg::state_type(&a.def)) } else { n }
+    }
+
+    fn aggregate_call(&mut self, a: &AggSpec, cols: &[Node], keys: &[Node], env: &Env) -> Node {
         let reg = self.reg;
         let same = |x: &AggSpec| x.def == a.def && x.distinct == a.distinct && x.args.len() == a.args.len() && x.order.len() == a.order.len() && x.filter.is_some() == a.filter.is_some();
         let found = reg.aggs.iter().find(|(x, _)| x == a).or_else(|| {
             reg.aggs.iter().find(|(x, _)| same(x) && x.args.iter().zip(&a.args).chain(x.filter.iter().zip(&a.filter)).all(|(p, q)| shape(p).expr == shape(q).expr))
         });
         // (a column that depends on the GROUP BY keys)
-        if found.is_none() && let [x @ BExpr::Column(_)] = &a.args[..] {
+        if a.split == Split::Column && let [x @ BExpr::Column(_)] = &a.args[..] {
             return self.expr(x, cols, env);
         }
         // (count(x) of what is never NULL)
@@ -2670,7 +2698,14 @@ impl Explainer<'_> {
             let filter = a.filter.as_ref().map(|f| Box::new(self.expr(f, cols, env)));
             return Node::Aggref { aggfnoid: 2803, name: "count".into(), direct: None, args: vec![], order: vec![], distinct: false, filter, declared: vec![], ret: 20 };
         }
-        let Some((_, Node::Aggref { aggfnoid, name, direct, order, distinct, declared, ret, args, .. })) = found else { return Node::Raw("?".into(), a.result_type.clone()) };
+        let Some((_, Node::Aggref { aggfnoid, name, direct, order, distinct, declared, ret, args, .. })) = found else {
+            // (only the costs are wanted, and nothing is known of the names)
+            let id = a.def.aggfnoid;
+            let name = pgcat::proc_row(id).map_or(String::new(), |p| p.name.to_string());
+            let args = a.args.iter().map(|x| self.expr(x, cols, env)).collect();
+            let filter = a.filter.as_ref().map(|f| Box::new(self.expr(f, cols, env)));
+            return Node::Aggref { aggfnoid: id, name, direct: None, args, order: vec![], distinct: a.distinct, filter, declared: vec![], ret: a.result_type.oid() };
+        };
         // the arguments as the call has them, without the casts to the
         // transition function's types
         let args = a
@@ -3128,7 +3163,11 @@ impl Printer<'_> {
                 self.w.text("Strategy", s);
             }
             if ex.sname == "Aggregate" {
-                self.w.text("Partial Mode", "Simple");
+                self.w.text("Partial Mode", match ex.split {
+                    Split::Partial => "Partial",
+                    Split::Final => "Finalize",
+                    _ => "Simple",
+                });
             }
             if let Some(o) = ex.operation {
                 self.w.text("Operation", o);
@@ -3425,6 +3464,11 @@ impl Printer<'_> {
             // show_indexsearches_info()
             self.w.raw("Index Searches", &i.searches.to_string());
         }
+        // ExplainMissingMembers()
+        let parts = matches!(ex.sname, "Append" | "Merge Append");
+        if parts && !text && !ex.props.iter().any(|p| p.0 == "Subplans Removed") {
+            self.w.raw("Subplans Removed", "0");
+        }
         if !ex.before.is_empty() || !ex.children.is_empty() || !ex.after.is_empty() {
             self.w.open("Plans", Some("Plans"), false);
             for (rel, name, x) in &ex.before {
@@ -3432,7 +3476,7 @@ impl Printer<'_> {
             }
             for (i, x) in ex.children.iter().enumerate() {
                 let rel = match i {
-                    _ if ex.members => "Member",
+                    _ if ex.members || parts || matches!(ex.sname, "BitmapAnd" | "BitmapOr") => "Member",
                     _ if ex.sname == "Subquery Scan" => "Subquery",
                     0 => "Outer",
                     _ => "Inner",
@@ -3499,7 +3543,7 @@ pub struct Statement<'a> {
 /// columns
 pub fn estimate(cat: &Catalog, s: &crate::optimizer::Settings, p: &Plan, width: usize) -> (crate::costsize::Cost, Vec<(crate::selfuncs::ColInfo, DataType)>) {
     let (ex, cols) = estimated(cat, s, p, width);
-    (ex.cost, cols)
+        (ex.cost, cols)
 }
 
 /// Does the right side of an INTERSECT have fewer groups than the left one?
@@ -3567,7 +3611,7 @@ pub fn explain(cat: &Catalog, reg: &Registry, o: Options, st: &Statement) -> Vec
         cost::Coster::new(cat, st.settings).node(&mut ex, None, 0.0);
     }
     if o.verbose {
-        ex.show_columns(None, false);
+        ex.show_columns(None, false, false);
     }
     let several = e.rtable > 1;
     let w = Writer { format: o.format, buf: String::new(), indent: 0, groups: vec![false] };

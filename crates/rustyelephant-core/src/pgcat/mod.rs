@@ -234,6 +234,32 @@ pub fn aggregate(oid: u32) -> Option<&'static PgAggregate> {
     data::AGGREGATES.iter().find(|a| a.func == oid)
 }
 
+/// What partial aggregation needs of an aggregate
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Partial {
+    pub combinefn: u32,
+    pub serialfn: u32,
+    pub deserialfn: u32,
+    pub transspace: i32,
+}
+
+/// The rest of the pg_aggregate row
+pub fn partial_aggregate(oid: u32) -> Option<Partial> {
+    static ROWS: std::sync::OnceLock<HashMap<u32, Partial>> = std::sync::OnceLock::new();
+    if let Some((_, a)) = user_aggregate(oid) {
+        return Some(Partial { combinefn: a.combinefn, serialfn: a.serialfn, deserialfn: a.deserialfn, transspace: a.transspace });
+    }
+    let rows = ROWS.get_or_init(|| {
+        let of = |line: &str| {
+            let c: Vec<&str> = line.split('\t').collect();
+            let n = |i: usize| c.get(i)?.parse::<u32>().ok();
+            Some((n(0)?, Partial { combinefn: n(5)?, serialfn: n(6)?, deserialfn: n(7)?, transspace: c.get(17)?.parse().ok()? }))
+        };
+        include_str!("rows/pg_aggregate.tsv").lines().filter_map(of).collect()
+    });
+    rows.get(&oid).copied()
+}
+
 pub fn user_aggregate(oid: u32) -> Option<(&'static PgAggregate, std::sync::Arc<crate::aggregatecmds::Agg>)> {
     USER_PROCS.with(|u| u.borrow().iter().find(|p| p.row.oid == oid).and_then(|p| p.agg.clone()))
 }

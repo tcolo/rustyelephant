@@ -2704,7 +2704,7 @@ impl<'a> Binder<'a> {
         }
         const ANY_VALUE: u32 = 6291;
         let Some(def) = crate::node_agg::agg_def(ANY_VALUE, std::slice::from_ref(ty))? else { return Ok(None) };
-        let spec = AggSpec { def, direct: vec![], within: false, args: vec![BExpr::Column(idx)], distinct: false, filter: None, order: vec![], arg_type: ty.clone(), result_type: ty.clone() };
+        let spec = AggSpec { split: Split::Column, def, direct: vec![], within: false, args: vec![BExpr::Column(idx)], distinct: false, filter: None, order: vec![], arg_type: ty.clone(), result_type: ty.clone() };
         let table = t.oid;
         if self.view_depth == 0 {
             self.keyed.insert(table);
@@ -5936,6 +5936,7 @@ impl Binder<'_> {
             Node::Param { index, .. } => Ok((BExpr::Param(index), ty)),
             Node::Bound { expr, .. } => Ok((expr, ty)),
             Node::Raw(..) | Node::Below(_) | Node::Any(..) | Node::Call { .. } | Node::Over { .. } => pg_err!(code::INTERNAL_ERROR, "an EXPLAIN node in a query"),
+            Node::Partial(x, _) => self.exec_node(*x),
             Node::Aggref { aggfnoid, name, direct, args, order, distinct, filter, declared, ret } => {
                 let kept = self.explain.is_some().then(|| Node::Aggref {
                     aggfnoid,
@@ -6316,7 +6317,7 @@ impl Binder<'_> {
             Some(f) => Some(self.exec_node(*f)?.0),
             None => None,
         };
-        let spec = AggSpec { def, direct, within, args: out, distinct, filter, order: sort, arg_type: want.get(ndirect).cloned().unwrap_or(DataType::Int8), result_type: result_type.clone() };
+        let spec = AggSpec { split: Split::Simple, def, direct, within, args: out, distinct, filter, order: sort, arg_type: want.get(ndirect).cloned().unwrap_or(DataType::Int8), result_type: result_type.clone() };
         let Some(ctx) = self.scope().agg.as_mut() else { return pg_err!(code::INTERNAL_ERROR, "Aggref outside an aggregated query") };
         let ngroups = ctx.group_exprs.len();
         let idx = match ctx.aggs.iter().position(|a| a == &spec) {
@@ -6351,10 +6352,10 @@ impl Binder<'_> {
         // the owner of the aggregate may call them, and they are not what
         // the query depends on
         let saved = (self.called.clone(), self.called_by_operator.clone(), self.explain.take());
-        let plain = self.aggregate_calls(oid, input, direct, [a.transfn, 0, a.finalfn], a.finalextra, a.finalmodify, a.transtype, &a.init);
+        let plain = self.aggregate_calls(oid, input, direct, [a.transfn, 0, a.finalfn, a.combinefn], a.finalextra, a.finalmodify, a.transtype, &a.init);
         // initialize_peragg()
         let moving = if a.minvtransfn != 0 && a.mtranstype != pgcat::INTERNALOID && !(a.mfinalmodify == 'w' && a.finalmodify != 'w') {
-            self.aggregate_calls(oid, input, direct, [a.mtransfn, a.minvtransfn, a.mfinalfn], a.mfinalextra, a.mfinalmodify, a.mtranstype, &a.minit).map(Some)
+            self.aggregate_calls(oid, input, direct, [a.mtransfn, a.minvtransfn, a.mfinalfn, 0], a.mfinalextra, a.mfinalmodify, a.mtranstype, &a.minit).map(Some)
         } else {
             Ok(None)
         };
@@ -6366,9 +6367,10 @@ impl Binder<'_> {
         Ok(Some(def))
     }
 
-    /// `functions`: the transition, inverse transition and final function
+    /// `functions`: the transition, inverse transition, final and combine
+    /// function
     #[allow(clippy::too_many_arguments)]
-    fn aggregate_calls(&mut self, oid: u32, input: &[DataType], direct: usize, functions: [u32; 3], extra: bool, modify: char, transtype: u32, init: &Option<String>) -> PgResult<Option<(crate::node_agg::AggDef, Option<BExpr>)>> {
+    fn aggregate_calls(&mut self, oid: u32, input: &[DataType], direct: usize, functions: [u32; 4], extra: bool, modify: char, transtype: u32, init: &Option<String>) -> PgResult<Option<(crate::node_agg::AggDef, Option<BExpr>)>> {
         use pgcat::parse_coerce::{enforce_generic_type_consistency, is_polymorphic_type};
         let Some(proc) = pgcat::proc_row(oid) else { return Ok(None) };
         let oids: Vec<u32> = input.iter().map(DataType::oid).collect();
@@ -6376,7 +6378,7 @@ impl Binder<'_> {
         let resolve = |t: u32| if is_polymorphic_type(t) { enforce_generic_type_consistency(&oids, &mut proc.args.to_vec(), t, false) } else { Ok(t) };
         let trans_type = resolve(transtype)?;
         let (Some(state), Some(result)) = (DataType::from_oid(trans_type), DataType::from_oid(resolve(proc.ret)?)) else { return Ok(None) };
-        let [trans, inverse, finish] = functions;
+        let [trans, inverse, finish, combine] = functions;
         let mut call = |f: u32, args: Vec<(BExpr, DataType)>, ret: &DataType| -> PgResult<BExpr> {
             let declared = pgcat::proc_row(f).map_or(&[][..], |p| p.args);
             let mut nodes = Vec::new();
@@ -6400,6 +6402,7 @@ impl Binder<'_> {
         if extra {
             last.extend(input.iter().map(|t| (BExpr::Const(Datum::Null), t.clone())));
         }
+        let combine_call = if combine != 0 { Some(call(combine, vec![(BExpr::Column(0), state.clone()), (BExpr::Column(1), state.clone())], &state)?) } else { None };
         let finish_call = if finish != 0 { Some(call(finish, last, &result)?) } else { None };
         let strict = |f: u32| pgcat::proc_row(f).is_some_and(|p| p.strict);
         let init = match init {
@@ -6409,8 +6412,8 @@ impl Binder<'_> {
         if strict(trans) && init.is_none() && !input.first().is_some_and(|t| t.oid() == trans_type || pgcat::parse_coerce::is_binary_coercible(t.oid(), trans_type)) {
             return pg_err!("42P13", "aggregate {oid} needs to have compatible input type and transition type");
         }
-        let calls = crate::node_agg::Calls { trans: trans_call, finish: finish_call, writes: modify == 'w', moving: None };
-        let def = crate::node_agg::AggDef { aggfnoid: oid, transfn: "", transfn_strict: strict(trans), finalfn: None, finalfn_strict: finish != 0 && strict(finish), trans_type, init, json: None, simple: None, set: None, calls: Some(Box::new(calls)) };
+        let calls = crate::node_agg::Calls { trans: trans_call, finish: finish_call, combine: combine_call, writes: modify == 'w', moving: None };
+        let def = crate::node_agg::AggDef { aggfnoid: oid, transfn: "", transfn_strict: strict(trans), finalfn: None, finalfn_strict: finish != 0 && strict(finish), trans_type, init, json: None, simple: None, set: None, combine: if combine != 0 { Some(("", strict(combine))) } else { None }, calls: Some(Box::new(calls)) };
         Ok(Some((def, inverse)))
     }
 
@@ -6471,7 +6474,7 @@ impl Binder<'_> {
             if let (DataType::Char(_), Some(w @ DataType::Char(_))) = (&result_type, want.first()) {
                 result_type = w.clone();
             }
-            WinKind::Agg(Box::new(AggSpec {
+            WinKind::Agg(Box::new(AggSpec { split: Split::Simple,
                 direct: vec![],
                 within: false,
                 def,

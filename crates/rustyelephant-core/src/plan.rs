@@ -210,8 +210,23 @@ pub struct WinFunc {
     pub ty: DataType,
 }
 
+/// AggSplit
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Split {
+    #[default]
+    Simple,
+    /// AGGSPLIT_INITIAL_SERIAL: the result is the state
+    Partial,
+    /// AGGSPLIT_FINAL_DESERIAL: the argument is such a state
+    Final,
+    /// no aggregate, but the value of a column that depends on the GROUP BY
+    /// keys
+    Column,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AggSpec {
+    pub split: Split,
     /// pg_aggregate's transition and final functions (node_agg)
     pub def: crate::node_agg::AggDef,
     /// the direct arguments of an ordered-set aggregate, over the GROUP BY
